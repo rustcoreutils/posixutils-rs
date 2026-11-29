@@ -526,9 +526,12 @@ impl Archive {
 /// the system itself follows before it gives up.
 const MAX_SYMLINKS: usize = 40;
 
-/// The file that writing to `path` writes: `path` itself, or the file it
-/// leads to through symbolic links, which need not exist yet. A link's
-/// target is taken relative to the directory the link is in.
+/// The name of the file that writing to `path` writes: `path` itself, or
+/// the file it leads to through symbolic links, which need not exist yet.
+/// A link's target is taken relative to the directory the link is in.
+///
+/// This reads the links; it does not ask the system whether they may be
+/// followed. See [`replace_archive`] for what has to come first.
 fn file_named_by(path: &Path) -> std::io::Result<std::path::PathBuf> {
     let mut path = path.to_path_buf();
     for _ in 0..MAX_SYMLINKS {
@@ -553,6 +556,64 @@ fn file_named_by(path: &Path) -> std::io::Result<std::path::PathBuf> {
 
 /// Replace the archive that `path` names with `bytes`; see
 /// [`Archive::save`].
+///
+/// The rename that replaces it acts on a name, and when `path` is a
+/// symbolic link the name wanted is the one of the file the link leads to.
+/// Finding that name by reading the link is not enough to act on: in a
+/// directory anyone may write, like `/tmp`, the link may be someone
+/// else's, pointed at a file of the user's, and the system refuses to
+/// follow such a link for exactly that reason -- a refusal that reading
+/// the link by hand would step around. So the link is followed by the
+/// system first, by opening `path` for writing, which also settles
+/// whether the archive may be written and creates it where the link leads
+/// if it is not there yet. Only then is the file's name worked out, and it
+/// is used only if it is the very file the system reached.
+#[cfg(unix)]
+fn replace_archive(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    // Neither a FIFO nor a terminal named as the archive holds the open up
+    // or becomes the controlling terminal.
+    let flags = libc::O_NONBLOCK | libc::O_NOCTTY;
+
+    let named = match std::fs::symlink_metadata(path) {
+        Ok(named) => named,
+        // No such name: the archive is created under it.
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return plib::io::write_atomic(path, bytes);
+        }
+        Err(e) => return Err(e),
+    };
+    if !named.file_type().is_symlink() {
+        // The name is the archive itself, which must be one the user may
+        // write -- and still itself: O_NOFOLLOW refuses a link put in its
+        // place since.
+        OpenOptions::new()
+            .write(true)
+            .custom_flags(flags | libc::O_NOFOLLOW)
+            .open(path)?;
+        return plib::io::write_atomic(path, bytes);
+    }
+
+    let reached = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .custom_flags(flags)
+        .open(path)?
+        .metadata()?;
+    let file = file_named_by(path)?;
+    let found = std::fs::symlink_metadata(&file)?;
+    if (found.dev(), found.ino()) != (reached.dev(), reached.ino()) {
+        return Err(std::io::Error::other(gettext(
+            "the symbolic link changed while the archive was being written",
+        )));
+    }
+    plib::io::write_atomic(&file, bytes)
+}
+
+/// Replace the archive that `path` names with `bytes`; see
+/// [`Archive::save`]. The file a symbolic link leads to is the one
+/// replaced, and one that may not be written is refused.
+#[cfg(not(unix))]
 fn replace_archive(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let file = file_named_by(path)?;
     match OpenOptions::new().write(true).open(&file) {

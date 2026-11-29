@@ -1541,6 +1541,27 @@ fn test_ar_writes_through_a_symlink_to_the_archive() {
     assert!(!out.status.success());
     assert!(String::from_utf8_lossy(&out.stderr).starts_with("ar: loop1.a: "));
     assert!(is_link("loop1.a") && is_link("loop2.a"));
+
+    // So are a link to something that is no file, and one into a directory
+    // that does not exist; neither leaves anything behind.
+    symlink("sub", at("todir.a")).unwrap();
+    symlink("nodir/new.a", at("nowhere.a")).unwrap();
+    for name in ["todir.a", "nowhere.a"] {
+        let out = ar_in(dir.path(), &["-rc", name, "a.txt"]);
+        assert!(!out.status.success(), "{name}");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.starts_with(&format!("ar: {name}: ")),
+            "{name}: {stderr}"
+        );
+        assert!(is_link(name), "{name}");
+    }
+    assert!(!at("nodir").exists());
+    let in_sub: Vec<_> = fs::read_dir(at("sub"))
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
+    assert_eq!(in_sub, ["far.a"]);
 }
 
 // Table 1-1 again: an existing regular file is written with its permission

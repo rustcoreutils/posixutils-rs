@@ -91,6 +91,9 @@ fn ar_compare_approx_test(
     let result = ar_run_on_scratch(args, stdout, stderr, previous_contents, result_file);
     let archive = object::read::archive::ArchiveFile::parse(&*result).unwrap();
     let correct_archive = object::read::archive::ArchiveFile::parse(correct_contents).unwrap();
+    // The same number of members, or the pairing below stops at the shorter
+    // list and passes an archive that lacks some, or has some to spare.
+    assert_eq!(archive.members().count(), correct_archive.members().count());
     for (entry, correct_entry) in archive.members().zip(correct_archive.members()) {
         let entry = entry.unwrap();
         let correct_entry = correct_entry.unwrap();
@@ -403,6 +406,7 @@ fn test_ar_replace_create_archive() {
             "tests/ar/replace_create1.a",
             "tests/ar/lib1.o",
             "tests/ar/lib4.o",
+            "tests/ar/lib5.o",
         ],
         "",
         "ar: creating tests/ar/replace_create1.a\n",
@@ -421,6 +425,7 @@ fn test_ar_replace_create_archive_dont_report_creation() {
             "tests/ar/replace_create2.a",
             "tests/ar/lib1.o",
             "tests/ar/lib4.o",
+            "tests/ar/lib5.o",
         ],
         "",
         "",
@@ -2109,4 +2114,104 @@ fn test_ar_reads_blank_header_fields_as_zero() {
         String::from_utf8_lossy(&out.stderr),
         "ar: garbage.a: malformed archive\n"
     );
+}
+
+// -u: "files in the archive shall be replaced only if the corresponding file
+// has a modification time that is at least as new as the modification time
+// of the file in the archive." Older is left; as new and newer are
+// replaced; a file not in the archive is added whatever its age.
+#[test]
+fn test_ar_update_replaces_only_what_is_not_older() {
+    use std::time::{Duration, SystemTime};
+    let dir = plib::tmp::TempDir::new().unwrap();
+    let archived = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+    let write = |name: &str, text: &str, mtime: SystemTime| {
+        let path = dir.path().join(name);
+        fs::write(&path, text).unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(mtime)
+            .unwrap();
+    };
+    write("a.txt", "first\n", archived);
+    ar_in_ok(dir.path(), &["-rc", "u.a", "a.txt"]);
+
+    write("a.txt", "older\n", archived - Duration::from_secs(60));
+    assert_eq!(
+        ar_in_ok(dir.path(), &["-r", "-u", "-v", "u.a", "a.txt"]),
+        b""
+    );
+    assert_eq!(ar_in_ok(dir.path(), &["-p", "u.a"]), b"first\n");
+
+    write("a.txt", "same age\n", archived);
+    assert_eq!(
+        ar_in_ok(dir.path(), &["-ruv", "u.a", "a.txt"]),
+        b"r - a.txt\n"
+    );
+    assert_eq!(ar_in_ok(dir.path(), &["-p", "u.a"]), b"same age\n");
+
+    write("a.txt", "newer\n", archived + Duration::from_secs(60));
+    write("b.txt", "added\n", archived - Duration::from_secs(3600));
+    assert_eq!(
+        ar_in_ok(dir.path(), &["-ruv", "u.a", "a.txt", "b.txt"]),
+        b"r - a.txt\na - b.txt\n"
+    );
+    assert_eq!(ar_in_ok(dir.path(), &["-p", "u.a"]), b"newer\nadded\n");
+
+    // Without -u the older file replaces the newer member.
+    write(
+        "a.txt",
+        "older still\n",
+        archived - Duration::from_secs(120),
+    );
+    ar_in_ok(dir.path(), &["-r", "u.a", "a.txt"]);
+    assert_eq!(
+        ar_in_ok(dir.path(), &["-p", "u.a", "a.txt"]),
+        b"older still\n"
+    );
+}
+
+// Members may share a name: -q appends without looking. "Each file and
+// posname operand shall match only the first file in the archive having a
+// name that is the same as the last component of the operand" (84382-84383).
+#[test]
+fn test_ar_operand_matches_the_first_member_of_its_name() {
+    let dir = plib::tmp::TempDir::new().unwrap();
+    let at = |name: &str| dir.path().join(name);
+    fs::write(at("a.txt"), "first\n").unwrap();
+    fs::write(at("b.txt"), "between\n").unwrap();
+    ar_in_ok(dir.path(), &["-qc", "d.a", "a.txt", "b.txt"]);
+    fs::write(at("a.txt"), "second\n").unwrap();
+    ar_in_ok(dir.path(), &["-q", "d.a", "a.txt"]);
+
+    assert_eq!(
+        ar_in_ok(dir.path(), &["-t", "d.a"]),
+        b"a.txt\nb.txt\na.txt\n"
+    );
+    assert_eq!(ar_in_ok(dir.path(), &["-t", "d.a", "a.txt"]), b"a.txt\n");
+    assert_eq!(ar_in_ok(dir.path(), &["-p", "d.a", "a.txt"]), b"first\n");
+
+    let out = at("out");
+    fs::create_dir(&out).unwrap();
+    ar_in_ok(&out, &["-x", "../d.a", "a.txt"]);
+    assert_eq!(fs::read(out.join("a.txt")).unwrap(), b"first\n");
+
+    // A posname is the first of its name too: this lands after the first
+    // a.txt, ahead of b.txt.
+    fs::write(at("c.txt"), "new\n").unwrap();
+    ar_in_ok(dir.path(), &["-r", "-a", "a.txt", "d.a", "c.txt"]);
+    assert_eq!(
+        ar_in_ok(dir.path(), &["-t", "d.a"]),
+        b"a.txt\nc.txt\nb.txt\na.txt\n"
+    );
+
+    // -d takes the first and leaves the second.
+    ar_in_ok(dir.path(), &["-d", "d.a", "a.txt"]);
+    assert_eq!(
+        ar_in_ok(dir.path(), &["-t", "d.a"]),
+        b"c.txt\nb.txt\na.txt\n"
+    );
+    assert_eq!(ar_in_ok(dir.path(), &["-p", "d.a", "a.txt"]), b"second\n");
 }

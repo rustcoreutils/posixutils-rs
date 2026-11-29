@@ -58,7 +58,8 @@ pub struct Member<'a> {
     pub data: &'a [u8],
     /// The names the archive's symbol table lists for this member, in the
     /// order they are to appear there -- or `None` for a member that is not
-    /// an object file. An object that exports nothing has `Some(&[])`.
+    /// an object file. An object that exports nothing has `Some(&[])`: an
+    /// archive has a symbol table when any member is an object.
     pub symbols: Option<&'a [String]>,
 }
 
@@ -134,6 +135,11 @@ pub fn write_archive<W: Write>(
 /// with its header, its data and the newline that keeps the next header on
 /// an even offset.
 ///
+/// The symbol table is written when at least one member is an object file
+/// (POSIX 84372-84373), even one that exports nothing, and not otherwise:
+/// its count is binary, and an archive made of printable files is to be
+/// printable itself (84369-84370).
+///
 /// The pad byte follows the data and is not counted in the header's size
 /// field: a reader that counted it would hand the newline back as part of
 /// the member.
@@ -154,7 +160,9 @@ fn write_sysv<W: Write>(w: &mut W, members: &[Member<'_>]) -> io::Result<()> {
 
     // The offsets the symbol table records must allow for the "//" member
     // sitting between it and the first file member.
-    write_sysv_symtab(w, &infos, names.member_bytes())?;
+    if members.iter().any(|m| m.symbols.is_some()) {
+        write_sysv_symtab(w, &infos, names.member_bytes())?;
+    }
     names.write(w)?;
     for (i, member) in members.iter().enumerate() {
         write_header(
@@ -744,6 +752,56 @@ mod tests {
         let mut out = Vec::new();
         write_header(&mut out, &name_field, &member.header(0)).unwrap();
         assert_eq!(&out[28..40], b"9999991000  ");
+    }
+
+    /// POSIX 84369-84373: the symbol table is for object files, and an
+    /// archive of printable files is printable. With no object among the
+    /// members there is no "/" member: the first header is the first
+    /// member's.
+    #[test]
+    fn sysv_archive_without_an_object_has_no_symbol_table() {
+        let member = Member {
+            name: b"a.txt",
+            mtime: 1,
+            uid: 2,
+            gid: 3,
+            mode: 0o100644,
+            data: b"alpha\n",
+            symbols: None,
+        };
+        let mut out = Vec::new();
+        write_archive(&mut out, Layout::SysV, &[member]).unwrap();
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            "!<arch>\na.txt/          1           2     3     100644  6         `\nalpha\n"
+        );
+
+        let mut out = Vec::new();
+        write_archive(&mut out, Layout::SysV, &[]).unwrap();
+        assert_eq!(out, MAGIC);
+    }
+
+    /// An object that exports no symbol is an object all the same, and the
+    /// archive has its symbol table, empty.
+    #[test]
+    fn sysv_object_without_symbols_has_an_empty_symbol_table() {
+        let member = Member {
+            name: b"o.o",
+            mtime: 0,
+            uid: 0,
+            gid: 0,
+            mode: 0o100644,
+            data: b"xy",
+            symbols: Some(&[]),
+        };
+        let mut out = Vec::new();
+        write_archive(&mut out, Layout::SysV, &[member]).unwrap();
+        let mut want = Vec::new();
+        want.extend(b"!<arch>\n");
+        want.extend(b"/               0           0     0     0       4         `\n");
+        want.extend([0, 0, 0, 0]);
+        want.extend(b"o.o/            0           0     0     100644  2         `\nxy");
+        assert_eq!(out, want);
     }
 
     // The Darwin tests compare against archives written by

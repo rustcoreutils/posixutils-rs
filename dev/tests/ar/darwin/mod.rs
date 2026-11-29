@@ -220,10 +220,9 @@ fn archive_without_a_macho_object_is_system_v() {
     let dir = fixture_dir();
     ar_in_ok(dir.path(), &["-rc", "text.a", "t3.txt", "t8.txt"]);
     let bytes = archive_in(dir.path(), "text.a");
-    let archive = object::read::archive::ArchiveFile::parse(&*bytes).unwrap();
-    assert_eq!(archive.kind(), object::read::archive::ArchiveKind::Gnu);
-    // "name/" in the header, and the data as it was: nothing appended.
-    assert!(bytes.windows(7).any(|w| w == b"t3.txt/"));
+    // The first member's header follows the magic, its name ended by a
+    // '/' as System V has it, and the data is as it was: nothing appended.
+    assert!(bytes.starts_with(b"!<arch>\nt3.txt/ "));
     assert_eq!(ar_in_ok(dir.path(), &["-p", "text.a", "t3.txt"]), b"abc");
 
     // Adding a Mach-O object makes it a Darwin archive.
@@ -269,4 +268,43 @@ fn darwin_archive_links() {
         .status()
         .expect("run the linked program");
     assert!(run.success());
+}
+
+// strip rewrites a System V archive, stripping its ELF members and leaving
+// the others as they are. An object it leaves alone is still an object, and
+// the symbol table it regenerates lists that member's symbols: they used to
+// be dropped, and the archive could no longer be linked against.
+#[test]
+fn strip_keeps_the_index_of_a_macho_member_in_a_system_v_archive() {
+    let dir = plib::tmp::TempDir::new().unwrap();
+    let path = dir.path().join("sysv.a");
+    {
+        let file = fs::File::create(&path).unwrap();
+        let mut builder = ar::GnuBuilder::new(file, vec![b"one.o".to_vec()]);
+        let header = ar::Header::new(b"one.o".to_vec(), ONE.len() as u64);
+        builder.append(&header, ONE).unwrap();
+    }
+    let strip = std::process::Command::new(env!("CARGO_BIN_EXE_strip"))
+        .arg(&path)
+        .output()
+        .expect("run strip");
+    assert!(
+        strip.status.success(),
+        "{}",
+        String::from_utf8_lossy(&strip.stderr)
+    );
+
+    let bytes = fs::read(&path).unwrap();
+    let archive = object::read::archive::ArchiveFile::parse(&*bytes).unwrap();
+    assert_eq!(archive.kind(), object::read::archive::ArchiveKind::Gnu);
+    let mut index: Vec<String> = archive
+        .symbols()
+        .unwrap()
+        .expect("a symbol table")
+        .map(|s| String::from_utf8_lossy(s.unwrap().name()).into_owned())
+        .collect();
+    index.sort();
+    assert_eq!(index, ["_one_data", "_one_fn"]);
+    let member = archive.members().next().unwrap().unwrap();
+    assert_eq!(member.data(&*bytes).unwrap(), ONE);
 }

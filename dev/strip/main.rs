@@ -362,11 +362,11 @@ struct StrippedMember {
     gid: u32,
     mode: u32,
     data: Vec<u8>,
-    /// Symbol names exported by the stripped payload (text/data/TLS only),
-    /// or `None` for a member that was not stripped because it is not an
-    /// ELF object. Used to regenerate the `"/"` archive symbol-table member
-    /// so the resulting archive is still usable for link editing per POSIX
-    /// 84371-84376.
+    /// Symbol names the member exports, as it is written: after stripping
+    /// for an ELF object, as found for an object of another format, and
+    /// `None` for a member that is no object file. Used to regenerate the
+    /// `"/"` archive symbol-table member so the resulting archive is still
+    /// usable for link editing per POSIX 84371-84376.
     symbols: Option<Vec<String>>,
 }
 
@@ -412,7 +412,11 @@ fn strip_archive(data: &[u8], opts: &Options, display: &str) -> StripResult {
             let symbols = armap::member_symbols(&new_data);
             (new_data, symbols)
         } else {
-            (data, None)
+            // A member left as it is may still be an object, of a format
+            // strip does not rewrite, and the symbol table lists its
+            // symbols with the rest.
+            let symbols = armap::member_symbols(&data);
+            (data, symbols)
         };
         let mut member = StrippedMember {
             identifier: header.identifier().to_vec(),

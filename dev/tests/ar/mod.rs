@@ -1337,3 +1337,52 @@ fn test_ar_unreadable_member_is_named_and_nothing_is_written() {
     assert!(!out.status.success());
     assert_eq!(fs::read(dir.path().join("x.a")).unwrap(), before);
 }
+
+/// Whether `bytes` is text a terminal or printer shows as written: tabs,
+/// newlines and the printable ASCII characters.
+fn is_printable(bytes: &[u8]) -> bool {
+    bytes
+        .iter()
+        .all(|&b| b == b'\t' || b == b'\n' || (0x20..=0x7e).contains(&b))
+}
+
+// POSIX 84369-84370: "If an archive consists entirely of printable files, the
+// entire archive shall be printable." The symbol table is for object files
+// (84372-84373) and an archive without one has no table: it used to be
+// written regardless, empty, as a count of four NUL bytes.
+#[test]
+fn test_ar_archive_of_text_files_is_printable() {
+    let dir = plib::tmp::TempDir::new().unwrap();
+    fs::write(dir.path().join("a.txt"), "alpha\n").unwrap();
+    fs::write(dir.path().join("b.txt"), "bravo\tcharlie\n").unwrap();
+    ar_in_ok(dir.path(), &["-rc", "t.a", "a.txt", "b.txt"]);
+    let archive = fs::read(dir.path().join("t.a")).unwrap();
+    assert!(
+        is_printable(&archive),
+        "{:?}",
+        String::from_utf8_lossy(&archive)
+    );
+    assert!(archive.starts_with(b"!<arch>\na.txt/"));
+
+    // strip rewrites the archive and leaves it as it was.
+    let strip = Command::new(env!("CARGO_BIN_EXE_strip"))
+        .arg(dir.path().join("t.a"))
+        .output()
+        .expect("run strip");
+    assert!(
+        strip.status.success(),
+        "{}",
+        String::from_utf8_lossy(&strip.stderr)
+    );
+    assert_eq!(fs::read(dir.path().join("t.a")).unwrap(), archive);
+
+    // The members still read back, and an archive emptied of them is the
+    // magic alone.
+    assert_eq!(
+        ar_in_ok(dir.path(), &["-p", "t.a", "b.txt"]),
+        b"bravo\tcharlie\n"
+    );
+    ar_in_ok(dir.path(), &["-d", "t.a", "a.txt", "b.txt"]);
+    assert_eq!(fs::read(dir.path().join("t.a")).unwrap(), b"!<arch>\n");
+    assert_eq!(ar_in_ok(dir.path(), &["-t", "t.a"]), b"");
+}

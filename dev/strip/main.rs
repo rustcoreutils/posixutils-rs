@@ -443,11 +443,11 @@ fn strip_archive(data: &[u8], opts: &Options, display: &str) -> StripResult {
             gid: m.gid.into(),
             mode: m.mode.into(),
             data: &m.data,
-            symbols: &m.symbols,
+            symbols: Some(&m.symbols),
         })
         .collect();
     let mut result = Vec::new();
-    plib::archive::write_archive(&mut result, &written)?;
+    plib::archive::write_archive(&mut result, plib::archive::Layout::SysV, &written)?;
     Ok(result)
 }
 

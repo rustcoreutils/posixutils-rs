@@ -7,18 +7,23 @@
 // SPDX-License-Identifier: MIT
 //
 
-//! System V (`ar`) archive helpers shared by `ar`, `strip`, and `nm`.
+//! The layout of an `ar` archive, shared by `ar` and `strip`.
 //!
 //! POSIX (RATIONALE 84538-84542) does not mandate a particular `ar` archive
-//! format, but in practice the System V layout — magic `"!<arch>\n"`, 60-byte
-//! ASCII member headers, optional `"/"` symbol-table member, optional `"//"`
-//! long-name string-table member — is the lingua franca on Linux/Unix.
+//! format. Two are written here, both beginning with the magic `"!<arch>\n"`
+//! and holding each member behind a 60-byte ASCII header ([`Layout`]):
 //!
-//! This module owns the byte layout of an archive, so that `ar` (which
-//! builds archives) and `strip` (which rewrites them after changing members)
-//! emit identical output: [`write_archive`] takes the members in order and
-//! writes the whole file -- the `"/"` symbol table, the `"//"` name table,
-//! each member's header, data and alignment pad.
+//! - **System V**, the format of GNU and Linux: a `"/"` symbol-table member,
+//!   a `"//"` member for names too long for the header, and members padded
+//!   to an even offset.
+//! - **Darwin**, the BSD format as macOS uses it: a `"__.SYMDEF"`
+//!   symbol-table member, every name stored in front of its member's data,
+//!   and everything aligned to eight bytes. Apple's linker reads no other.
+//!
+//! This module owns the byte layout, so that `ar` (which builds archives)
+//! and `strip` (which rewrites them after changing members) emit identical
+//! output: [`write_archive`] takes the members in order and writes the whole
+//! file.
 //!
 //! Reading symbol names from object-file member payloads requires an
 //! object-file parser; callers do that with whatever parser they already
@@ -52,8 +57,44 @@ pub struct Member<'a> {
     /// The member's contents. Its length is the size the header records.
     pub data: &'a [u8],
     /// The names the archive's symbol table lists for this member, in the
-    /// order they are to appear there.
-    pub symbols: &'a [String],
+    /// order they are to appear there -- or `None` for a member that is not
+    /// an object file. An object that exports nothing has `Some(&[])`.
+    pub symbols: Option<&'a [String]>,
+}
+
+impl Member<'_> {
+    /// The member's symbol names; none for a member that is not an object.
+    fn symbol_names(&self) -> &[String] {
+        self.symbols.unwrap_or_default()
+    }
+
+    /// The header fields of this member, recording `size` bytes.
+    fn header(&self, size: u64) -> HeaderFields {
+        HeaderFields {
+            mtime: self.mtime,
+            uid: self.uid,
+            gid: self.gid,
+            mode: self.mode,
+            size,
+        }
+    }
+}
+
+/// Which of the two archive formats to write.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Layout {
+    /// The System V format, which GNU and Linux use.
+    SysV,
+    /// The BSD format as macOS writes it, the only one Apple's linker
+    /// accepts.
+    ///
+    /// A member is stored padded with newlines to a multiple of eight bytes,
+    /// and the padding is part of the member: the linker steps from one
+    /// member to the next by its recorded size, rounded, so the size has to
+    /// include it. An object file is already such a multiple. A file that is
+    /// not -- a text file, say -- comes back out of the archive with the
+    /// newlines appended.
+    Darwin,
 }
 
 /// What the `"/"` symbol table needs to know of a member: its size, which
@@ -76,7 +117,19 @@ impl MemberInfo<'_> {
     }
 }
 
-/// Write a whole archive: the magic, the `"/"` symbol table, the `"//"`
+/// Write a whole archive holding `members`, in order, in the format `layout`.
+pub fn write_archive<W: Write>(
+    w: &mut W,
+    layout: Layout,
+    members: &[Member<'_>],
+) -> io::Result<()> {
+    match layout {
+        Layout::SysV => write_sysv(w, members),
+        Layout::Darwin => write_darwin(w, members),
+    }
+}
+
+/// Write a System V archive: the magic, the `"/"` symbol table, the `"//"`
 /// long-name table when a name needs it, then each of `members` in order
 /// with its header, its data and the newline that keeps the next header on
 /// an even offset.
@@ -84,7 +137,7 @@ impl MemberInfo<'_> {
 /// The pad byte follows the data and is not counted in the header's size
 /// field: a reader that counted it would hand the newline back as part of
 /// the member.
-pub fn write_archive<W: Write>(w: &mut W, members: &[Member<'_>]) -> io::Result<()> {
+fn write_sysv<W: Write>(w: &mut W, members: &[Member<'_>]) -> io::Result<()> {
     w.write_all(MAGIC)?;
 
     let mut names = NameTable::new();
@@ -95,7 +148,7 @@ pub fn write_archive<W: Write>(w: &mut W, members: &[Member<'_>]) -> io::Result<
         .iter()
         .map(|m| MemberInfo {
             size: m.data.len() as u64,
-            symbols: m.symbols,
+            symbols: m.symbol_names(),
         })
         .collect();
 
@@ -104,7 +157,11 @@ pub fn write_archive<W: Write>(w: &mut W, members: &[Member<'_>]) -> io::Result<
     write_sysv_symtab(w, &infos, names.member_bytes())?;
     names.write(w)?;
     for (i, member) in members.iter().enumerate() {
-        write_member_header(w, &format_name_field(member.name, names.offset(i))?, member)?;
+        write_header(
+            w,
+            &format_name_field(member.name, names.offset(i))?,
+            &member.header(member.data.len() as u64),
+        )?;
         w.write_all(member.data)?;
         if !member.data.len().is_multiple_of(2) {
             w.write_all(b"\n")?;
@@ -113,13 +170,151 @@ pub fn write_archive<W: Write>(w: &mut W, members: &[Member<'_>]) -> io::Result<
     Ok(())
 }
 
+/// The name of the Darwin symbol-table member.
+const DARWIN_SYMDEF: &[u8] = b"__.SYMDEF";
+
+/// The newlines a Darwin member's data is padded with.
+const DARWIN_DATA_PAD: &[u8; 8] = b"\n\n\n\n\n\n\n\n";
+
+/// How many bytes bring `len` up to a multiple of eight.
+fn pad_to_8(len: u64) -> u64 {
+    (8 - len % 8) % 8
+}
+
+/// The length a Darwin member's name occupies in front of its data: the
+/// name, then NUL bytes up to an eight-byte boundary. Every header starts
+/// on such a boundary, so the padding depends on the name alone.
+fn darwin_name_len(name: &[u8]) -> u64 {
+    let len = name.len() as u64;
+    len + pad_to_8(MEMBER_HEADER_SIZE + len)
+}
+
+/// The bytes of a Darwin member behind its header: the padded name, then
+/// the data padded to eight bytes. This is the size its header records.
+fn darwin_member_size(member: &Member<'_>) -> u64 {
+    let data = member.data.len() as u64;
+    darwin_name_len(member.name) + data + pad_to_8(data)
+}
+
+/// Write the header of a Darwin member named `name` and then the name
+/// itself, NUL-padded. The header's name field is `"#1/<n>"`, `n` being the
+/// padded name's length, which `fields.size` must already include.
+fn write_darwin_header<W: Write>(w: &mut W, name: &[u8], fields: &HeaderFields) -> io::Result<()> {
+    let padded = darwin_name_len(name);
+    write_header(
+        w,
+        &pad_metadata_field::<16>(&format!("#1/{padded}"))?,
+        fields,
+    )?;
+    w.write_all(name)?;
+    w.write_all(&[0u8; 8][..(padded - name.len() as u64) as usize])
+}
+
+/// Write a Darwin archive: the magic, the `"__.SYMDEF"` symbol table, then
+/// each of `members` in order. See [`Layout::Darwin`].
+///
+/// The symbol table is always present, since the linker refuses an archive
+/// without one. Its body is, in little-endian 32-bit words: the byte length
+/// of the entries; an entry per symbol, of the name's offset in the string
+/// table and the offset in the file of the header of the member defining
+/// it; the byte length of the string table; then the NUL-terminated names,
+/// and NUL bytes to an eight-byte boundary. The bytes are those llvm-ar
+/// writes for the same members.
+fn write_darwin<W: Write>(w: &mut W, members: &[Member<'_>]) -> io::Result<()> {
+    if members.iter().any(|m| m.name.contains(&0)) {
+        // The name is read back up to its first NUL.
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "archive member name contains a NUL byte",
+        ));
+    }
+
+    // The string table, and for each symbol where its name is in it and
+    // which member defines it.
+    let mut strings: Vec<u8> = Vec::new();
+    let mut entries: Vec<(usize, usize)> = Vec::new();
+    for (index, member) in members.iter().enumerate() {
+        for symbol in member.symbol_names() {
+            entries.push((strings.len(), index));
+            strings.extend(symbol.as_bytes());
+            strings.push(0);
+        }
+    }
+    if strings.is_empty() && members.iter().any(|m| m.symbols.is_some()) {
+        // Objects that export nothing: llvm-ar writes three NULs for the
+        // string table rather than an empty one.
+        strings.extend([0, 0, 0]);
+    }
+    let unpadded = (4 + 8 * entries.len() + 4 + strings.len()) as u64;
+    let body_len = unpadded + pad_to_8(unpadded);
+
+    // Where each member's header falls, the symbol table coming first.
+    let symdef_size = darwin_name_len(DARWIN_SYMDEF) + body_len;
+    let mut offset = MAGIC.len() as u64 + MEMBER_HEADER_SIZE + symdef_size;
+    let mut header_offsets = Vec::with_capacity(members.len());
+    for member in members {
+        header_offsets.push(offset);
+        offset += MEMBER_HEADER_SIZE + darwin_member_size(member);
+    }
+
+    let word = |value: u64| {
+        u32::try_from(value).map(u32::to_le_bytes).map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "archive too large for a 32-bit symbol table",
+            )
+        })
+    };
+    let mut body = Vec::with_capacity(body_len as usize);
+    body.extend(word(8 * entries.len() as u64)?);
+    for (string_offset, index) in entries {
+        body.extend(word(string_offset as u64)?);
+        body.extend(word(header_offsets[index])?);
+    }
+    body.extend(word(strings.len() as u64)?);
+    body.extend(&strings);
+    body.resize(body_len as usize, 0);
+
+    w.write_all(MAGIC)?;
+    let symdef = HeaderFields {
+        mtime: 0,
+        uid: 0,
+        gid: 0,
+        mode: 0,
+        size: symdef_size,
+    };
+    write_darwin_header(w, DARWIN_SYMDEF, &symdef)?;
+    w.write_all(&body)?;
+    for member in members {
+        write_darwin_header(w, member.name, &member.header(darwin_member_size(member)))?;
+        w.write_all(member.data)?;
+        w.write_all(&DARWIN_DATA_PAD[..pad_to_8(member.data.len() as u64) as usize])?;
+    }
+    Ok(())
+}
+
+/// The fields of a member header that follow its name.
+#[derive(Debug, Clone, Copy)]
+struct HeaderFields {
+    /// Last modification time, in seconds since the Epoch.
+    mtime: u64,
+    /// Owner user ID.
+    uid: u64,
+    /// Owner group ID.
+    gid: u64,
+    /// File mode, as `st_mode` has it.
+    mode: u64,
+    /// The number of bytes that follow the header and belong to the member.
+    size: u64,
+}
+
 /// The first user or group ID too wide for the header's six-character field.
 const ID_FIELD_LIMIT: u64 = 1_000_000;
 
-/// Write the 60-byte header of `member`, whose name field is `name_field`:
-/// the name, then the modification time, user ID and group ID in decimal,
-/// the mode in octal and the size in decimal, each left-justified in its
-/// field and padded with spaces, then the two-byte terminator.
+/// Write a 60-byte member header whose name field is `name_field`: the
+/// name, then the modification time, user ID and group ID in decimal, the
+/// mode in octal and the size in decimal, each left-justified in its field
+/// and padded with spaces, then the two-byte terminator.
 ///
 /// A user or group ID of seven digits or more does not fit its field and is
 /// written modulo [`ID_FIELD_LIMIT`], as llvm-ar writes it. Nothing reads
@@ -127,21 +322,21 @@ const ID_FIELD_LIMIT: u64 = 1_000_000;
 /// such a user owns -- on a host whose IDs come from a directory service,
 /// all of them. The size has no such reduction: a member too large for its
 /// field is an error.
-fn write_member_header<W: Write>(
+fn write_header<W: Write>(
     w: &mut W,
     name_field: &[u8; 16],
-    member: &Member<'_>,
+    fields: &HeaderFields,
 ) -> io::Result<()> {
     w.write_all(name_field)?;
-    w.write_all(&pad_metadata_field::<12>(&member.mtime.to_string())?)?;
+    w.write_all(&pad_metadata_field::<12>(&fields.mtime.to_string())?)?;
     w.write_all(&pad_metadata_field::<6>(
-        &(member.uid % ID_FIELD_LIMIT).to_string(),
+        &(fields.uid % ID_FIELD_LIMIT).to_string(),
     )?)?;
     w.write_all(&pad_metadata_field::<6>(
-        &(member.gid % ID_FIELD_LIMIT).to_string(),
+        &(fields.gid % ID_FIELD_LIMIT).to_string(),
     )?)?;
-    w.write_all(&pad_metadata_field::<8>(&format!("{:o}", member.mode))?)?;
-    w.write_all(&pad_metadata_field::<10>(&member.data.len().to_string())?)?;
+    w.write_all(&pad_metadata_field::<8>(&format!("{:o}", fields.mode))?)?;
+    w.write_all(&pad_metadata_field::<10>(&fields.size.to_string())?)?;
     w.write_all(TERMINATOR)
 }
 
@@ -482,7 +677,7 @@ mod tests {
                 gid: 3,
                 mode: 0o100644,
                 data: b"abc",
-                symbols: &[],
+                symbols: None,
             },
             Member {
                 name: b"a_sixteen_byte_x",
@@ -491,11 +686,11 @@ mod tests {
                 gid: 6,
                 mode: 0o100755,
                 data: b"wxyz",
-                symbols: &symbols,
+                symbols: Some(&symbols),
             },
         ];
         let mut out = Vec::new();
-        write_archive(&mut out, &members).unwrap();
+        write_archive(&mut out, Layout::SysV, &members).unwrap();
 
         let mut want = Vec::new();
         want.extend(b"!<arch>\n");
@@ -530,10 +725,11 @@ mod tests {
             gid: 2_000_000,
             mode: 0o100644,
             data: b"",
-            symbols: &[],
+            symbols: None,
         };
+        let name_field = format_name_field(b"f", None).unwrap();
         let mut out = Vec::new();
-        write_member_header(&mut out, &format_name_field(b"f", None).unwrap(), &member).unwrap();
+        write_header(&mut out, &name_field, &member.header(0)).unwrap();
         assert_eq!(
             String::from_utf8_lossy(&out),
             "f/              0           2345670     100644  0         `\n"
@@ -546,8 +742,187 @@ mod tests {
             ..member
         };
         let mut out = Vec::new();
-        write_member_header(&mut out, &format_name_field(b"f", None).unwrap(), &member).unwrap();
+        write_header(&mut out, &name_field, &member.header(0)).unwrap();
         assert_eq!(&out[28..40], b"9999991000  ");
+    }
+
+    // The Darwin tests compare against archives written by
+    // `llvm-ar --format=darwin rcD`, whose bytes are quoted here.
+
+    /// A text member: its name is stored NUL-padded in front of the data,
+    /// and its three bytes are padded with newlines to eight, inside the
+    /// size the header records.
+    #[test]
+    fn darwin_text_member_matches_llvm_ar() {
+        let member = Member {
+            name: b"t3.txt",
+            mtime: 0,
+            uid: 0,
+            gid: 0,
+            mode: 0o644,
+            data: b"abc",
+            symbols: None,
+        };
+        let mut out = Vec::new();
+        write_archive(&mut out, Layout::Darwin, &[member]).unwrap();
+        let want: &[u8] = b"!<arch>\n#1/12           0           0     0     0       20     \
+            \x20  `\n__.SYMDEF\0\0\0\0\0\0\0\0\0\0\0#1/12           0       \
+            \x20   0     0     644     20        `\nt3.txt\0\0\0\0\0\0abc\n\n\
+            \n\n\n";
+        assert_eq!(String::from_utf8_lossy(&out), String::from_utf8_lossy(want));
+        assert_eq!(out, want);
+    }
+
+    /// An archive with no members still has its symbol table, empty.
+    #[test]
+    fn darwin_empty_archive_matches_llvm_ar() {
+        let mut out = Vec::new();
+        write_archive(&mut out, Layout::Darwin, &[]).unwrap();
+        let want: &[u8] = b"!<arch>\n#1/12           0           0     0     0       20     \
+            \x20  `\n__.SYMDEF\0\0\0\0\0\0\0\0\0\0\0";
+        assert_eq!(out, want);
+    }
+
+    /// The symbol table: an entry per symbol pointing at the header of the
+    /// member that defines it, then the string table. Checked up to the end
+    /// of the first member's header and name, which is as far as the bytes
+    /// depend on anything but the names, sizes and metadata given here.
+    #[test]
+    fn darwin_symbol_table_matches_llvm_ar() {
+        let symbols = ["_one_data".to_string(), "_one_fn".to_string()];
+        let data = [0u8; 648];
+        let member = Member {
+            name: b"one_arm64.o",
+            mtime: 0,
+            uid: 0,
+            gid: 0,
+            mode: 0o644,
+            data: &data,
+            symbols: Some(&symbols),
+        };
+        let mut out = Vec::new();
+        write_archive(&mut out, Layout::Darwin, &[member]).unwrap();
+        let want: &[u8] = b"!<arch>\n#1/12           0           0     0     0       60     \
+            \x20  `\n__.SYMDEF\0\0\0\x10\0\0\0\0\0\0\0\x80\0\0\0\n\0\0\0\x80\
+            \0\0\0\x12\0\0\0_one_data\0_one_fn\0\0\0\0\0\0\0#1/12           \
+            0           0     0     644     660       `\none_arm64.o\0";
+        assert_eq!(&out[..200], want);
+        assert_eq!(out.len(), 200 + 648);
+    }
+
+    /// An object that exports no symbol: the entries are empty and the
+    /// string table is three NUL bytes, as llvm-ar has it.
+    #[test]
+    fn darwin_object_without_symbols_matches_llvm_ar() {
+        let data = [0u8; 672];
+        let member = Member {
+            name: b"nosym_arm64.o",
+            mtime: 0,
+            uid: 0,
+            gid: 0,
+            mode: 0o644,
+            data: &data,
+            symbols: Some(&[]),
+        };
+        let mut out = Vec::new();
+        write_archive(&mut out, Layout::Darwin, &[member]).unwrap();
+        let want: &[u8] = b"!<arch>\n#1/12           0           0     0     0       28     \
+            \x20  `\n__.SYMDEF\0\0\0\0\0\0\0\x03\0\0\0\0\0\0\0\0\0\0\0";
+        assert_eq!(&out[..96], want);
+    }
+
+    /// The header fields of the Darwin member whose header is at `at`:
+    /// the length of its padded name and the size it records.
+    fn darwin_header_at(archive: &[u8], at: usize) -> (usize, usize) {
+        let field = |from: usize, to: usize| {
+            std::str::from_utf8(&archive[at + from..at + to])
+                .unwrap()
+                .trim_end()
+                .to_string()
+        };
+        assert_eq!(&archive[at + 58..at + 60], TERMINATOR, "header at {at}");
+        let name = field(0, 16);
+        let name_len = name
+            .strip_prefix("#1/")
+            .expect("a #1/ name")
+            .parse()
+            .unwrap();
+        (name_len, field(48, 58).parse().unwrap())
+    }
+
+    /// Every header is on an eight-byte boundary and so is every member's
+    /// data, whatever the lengths of the names and of the data; the name
+    /// and the data read back, the data with its newline padding; and each
+    /// symbol-table entry points at the header of its member.
+    #[test]
+    fn darwin_alignment_holds_for_every_name_and_data_length() {
+        for name_len in 1..=20usize {
+            for data_len in 0..=17usize {
+                let name = vec![b'n'; name_len];
+                let data = vec![b'd'; data_len];
+                let symbols = ["_s".to_string()];
+                let member = |symbols| Member {
+                    name: &name,
+                    mtime: 1,
+                    uid: 2,
+                    gid: 3,
+                    mode: 0o100644,
+                    data: &data,
+                    symbols,
+                };
+                let members = [member(None), member(Some(&symbols[..]))];
+                let mut out = Vec::new();
+                write_archive(&mut out, Layout::Darwin, &members).unwrap();
+
+                // The symbol table, then the two members.
+                let (symdef_name, symdef_size) = darwin_header_at(&out, 8);
+                assert_eq!(&out[68..68 + symdef_name], b"__.SYMDEF\0\0\0");
+                let mut at = 8 + 60 + symdef_size;
+                let mut headers = Vec::new();
+                for _ in 0..2 {
+                    assert_eq!(at % 8, 0, "name {name_len}, data {data_len}");
+                    headers.push(at);
+                    let (padded_name, size) = darwin_header_at(&out, at);
+                    let body = at + 60;
+                    assert_eq!((body + padded_name) % 8, 0);
+                    assert_eq!(&out[body..body + name_len], &name[..]);
+                    assert!(out[body + name_len..body + padded_name]
+                        .iter()
+                        .all(|&b| b == 0));
+                    let stored = &out[body + padded_name..body + size];
+                    assert_eq!(stored.len() % 8, 0);
+                    assert_eq!(&stored[..data_len], &data[..]);
+                    assert!(stored[data_len..].iter().all(|&b| b == b'\n'));
+                    at = body + size;
+                }
+                assert_eq!(at, out.len());
+
+                // One entry, for the second member.
+                let word = |i: usize| u32::from_le_bytes(out[i..i + 4].try_into().unwrap());
+                let table = 68 + symdef_name;
+                assert_eq!(word(table), 8);
+                assert_eq!(word(table + 4), 0);
+                assert_eq!(word(table + 8) as usize, headers[1]);
+                assert_eq!(word(table + 12), 3);
+                assert_eq!(&out[table + 16..table + 19], b"_s\0");
+            }
+        }
+    }
+
+    /// A name is read back up to its first NUL, so one holding a NUL cannot
+    /// be stored.
+    #[test]
+    fn darwin_rejects_a_name_with_a_nul() {
+        let member = Member {
+            name: b"a\0b",
+            mtime: 0,
+            uid: 0,
+            gid: 0,
+            mode: 0,
+            data: b"",
+            symbols: None,
+        };
+        assert!(write_archive(&mut Vec::new(), Layout::Darwin, &[member]).is_err());
     }
 
     #[test]

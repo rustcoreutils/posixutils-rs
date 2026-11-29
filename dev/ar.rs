@@ -248,7 +248,7 @@ impl ArchiveMember {
             gid: self.gid,
             mode: self.mode,
             data: &self.data,
-            symbols: &self.symbols,
+            symbols: Some(&self.symbols),
         }
     }
 }
@@ -311,7 +311,7 @@ impl Archive {
             .iter()
             .map(ArchiveMember::as_archive_member)
             .collect();
-        plib::archive::write_archive(writer, &members)?;
+        plib::archive::write_archive(writer, plib::archive::Layout::SysV, &members)?;
         Ok(())
     }
 

@@ -13,6 +13,56 @@ use plib::testing::{run_test, run_test_with_checker, TestPlan};
 use std::fs;
 use std::process::Command;
 
+/// The archive a fixture test works on: a private copy, in a fresh directory,
+/// of the tracked fixture `result_file` names, so that no test writes into the
+/// source tree and a failing one leaves nothing behind there.
+///
+/// `previous_contents` is what the archive holds before the command runs; when
+/// empty there is no archive yet and the command creates it. Returns the
+/// directory (which removes itself when dropped) and the copy's path.
+fn ar_scratch_archive(
+    result_file: &str,
+    previous_contents: &[u8],
+) -> (plib::tmp::TempDir, std::path::PathBuf) {
+    let dir = plib::tmp::TempDir::new().unwrap();
+    let name = std::path::Path::new(result_file).file_name().unwrap();
+    let archive = dir.path().join(name);
+    if !previous_contents.is_empty() {
+        fs::write(&archive, previous_contents).expect("could not write the scratch archive");
+    }
+    (dir, archive)
+}
+
+/// Run ar with `args`, the archive `result_file` replaced by its scratch copy
+/// in the arguments and in the expected diagnostics, and return the archive
+/// the command left.
+fn ar_run_on_scratch(
+    args: &[&str],
+    stdout: &str,
+    stderr: &str,
+    previous_contents: &[u8],
+    result_file: &str,
+) -> Vec<u8> {
+    let (_dir, archive) = ar_scratch_archive(result_file, previous_contents);
+    let scratch = archive.to_str().unwrap();
+    assert!(
+        args.contains(&result_file),
+        "the arguments must name {result_file}"
+    );
+    run_test(TestPlan {
+        cmd: "ar".to_string(),
+        args: args
+            .iter()
+            .map(|s| s.replace(result_file, scratch))
+            .collect(),
+        stdin_data: "".to_string(),
+        expected_out: stdout.to_string(),
+        expected_err: stderr.replace(result_file, scratch),
+        expected_exit_code: 0,
+    });
+    fs::read(&archive).expect("could not open result file")
+}
+
 fn ar_compare_test(
     args: &[&str],
     stdout: &str,
@@ -21,20 +71,7 @@ fn ar_compare_test(
     previous_contents: &[u8],
     result_file: &str,
 ) {
-    run_test(TestPlan {
-        cmd: "ar".to_string(),
-        args: args.iter().map(|s| s.to_string()).collect(),
-        stdin_data: "".to_string(),
-        expected_out: stdout.to_string(),
-        expected_err: stderr.to_string(),
-        expected_exit_code: 0,
-    });
-    let result = fs::read(result_file).expect("could not open result file");
-    if previous_contents.is_empty() {
-        fs::remove_file(result_file).expect("could not remove result file");
-    } else {
-        fs::write(result_file, previous_contents).expect("could not reset result file");
-    }
+    let result = ar_run_on_scratch(args, stdout, stderr, previous_contents, result_file);
     assert_eq!(result, correct_contents);
 }
 
@@ -49,21 +86,7 @@ fn ar_compare_approx_test(
     previous_contents: &[u8],
     result_file: &str,
 ) {
-    run_test(TestPlan {
-        cmd: "ar".to_string(),
-        args: args.iter().map(|s| s.to_string()).collect(),
-        stdin_data: "".to_string(),
-        expected_out: stdout.to_string(),
-        expected_err: stderr.to_string(),
-        expected_exit_code: 0,
-    });
-
-    let result = fs::read(result_file).expect("could not open result file");
-    if previous_contents.is_empty() {
-        fs::remove_file(result_file).expect("could not remove result file");
-    } else {
-        fs::write(result_file, previous_contents).expect("could not reset result file");
-    }
+    let result = ar_run_on_scratch(args, stdout, stderr, previous_contents, result_file);
     let archive = object::read::archive::ArchiveFile::parse(&*result).unwrap();
     let correct_archive = object::read::archive::ArchiveFile::parse(correct_contents).unwrap();
     for (entry, correct_entry) in archive.members().zip(correct_archive.members()) {

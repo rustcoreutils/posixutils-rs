@@ -1386,3 +1386,87 @@ fn test_ar_archive_of_text_files_is_printable() {
     assert_eq!(fs::read(dir.path().join("t.a")).unwrap(), b"!<arch>\n");
     assert_eq!(ar_in_ok(dir.path(), &["-t", "t.a"]), b"");
 }
+
+// XBD 12.2, Guideline 11: the order of options does not matter. The mode
+// option used to have to be the first argument: `ar -v -t` and `ar -c -r`
+// were refused.
+#[test]
+fn test_ar_options_in_any_order() {
+    let dir = plib::tmp::TempDir::new().unwrap();
+    fs::write(dir.path().join("a.txt"), "alpha\n").unwrap();
+    fs::write(dir.path().join("b.txt"), "bravo\n").unwrap();
+
+    ar_in_ok(dir.path(), &["-c", "-r", "x.a", "a.txt", "b.txt"]);
+    assert_eq!(ar_in_ok(dir.path(), &["-t", "x.a"]), b"a.txt\nb.txt\n");
+
+    let long = ar_in_ok(dir.path(), &["-t", "-v", "x.a"]);
+    assert_eq!(long.iter().filter(|&&b| b == b'\n').count(), 2);
+    for args in [
+        &["-v", "-t", "x.a"][..],
+        &["-vt", "x.a"],
+        &["vt", "x.a"],
+        &["-t", "x.a", "-v"],
+    ] {
+        assert_eq!(ar_in_ok(dir.path(), args), long, "{args:?}");
+    }
+
+    ar_in_ok(dir.path(), &["-v", "-d", "x.a", "a.txt"]);
+    assert_eq!(ar_in_ok(dir.path(), &["-t", "x.a"]), b"b.txt\n");
+}
+
+// A command line that lacks an operand is a usage error: a diagnostic, the
+// usage line and exit status 2, whatever the mode. `ar -m` used to panic.
+#[test]
+fn test_ar_missing_operand_is_a_usage_error() {
+    let dir = plib::tmp::TempDir::new().unwrap();
+    for (args, message) in [
+        (&["-d"][..], "missing archive operand"),
+        (&["-m"], "missing archive operand"),
+        (&["-p"], "missing archive operand"),
+        (&["-q"], "missing archive operand"),
+        (&["-r"], "missing archive operand"),
+        (&["-t"], "missing archive operand"),
+        (&["-x"], "missing archive operand"),
+        (&["-m", "-a"], "missing posname operand"),
+        (&["-r", "-b"], "missing posname operand"),
+        (&["-r", "-a", "pos"], "missing archive operand"),
+        (&["-r", "x.a"], "no file operands specified"),
+    ] {
+        let out = ar_in(dir.path(), args);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(2), "{args:?}: {stderr}");
+        assert!(stderr.contains(message), "{args:?}: {stderr}");
+        assert!(stderr.contains("Usage: ar "), "{args:?}: {stderr}");
+        assert!(!stderr.contains("panicked"), "{args:?}: {stderr}");
+        assert!(out.stdout.is_empty(), "{args:?}");
+    }
+    assert!(fs::read_dir(dir.path()).unwrap().next().is_none());
+}
+
+// -q takes a file name that is not UTF-8, as every other mode does: its
+// operands used to be declared as text, and such a name was refused.
+#[cfg(unix)]
+#[test]
+fn test_ar_quick_append_takes_a_non_utf8_name() {
+    let dir = plib::tmp::TempDir::new().unwrap();
+    let name: &[u8] = b"f\xff.o";
+    if plib::testing::create_non_utf8(dir.path(), name, |p| fs::write(p, "x\n")).is_none() {
+        return;
+    }
+    let out = Command::new(env!("CARGO_BIN_EXE_ar"))
+        .args(["-q", "-c", "q.a"])
+        .arg(plib::testing::os_bytes(name))
+        .current_dir(dir.path())
+        .output()
+        .expect("run ar");
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let bytes = fs::read(dir.path().join("q.a")).unwrap();
+    let archive = object::read::archive::ArchiveFile::parse(&*bytes).unwrap();
+    let member = archive.members().next().unwrap().unwrap();
+    assert_eq!(member.name(), name);
+    assert_eq!(member.data(&*bytes).unwrap(), b"x\n");
+}

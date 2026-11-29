@@ -2050,3 +2050,63 @@ fn test_ar_carries_on_past_an_operand_not_in_the_archive() {
     assert_eq!(String::from_utf8_lossy(&out.stderr), missing);
     assert_eq!(fs::read(dir.path().join("base.a")).unwrap(), before);
 }
+
+/// A member header: `name` in the 16-byte name field, then the date, user
+/// ID, group ID and mode fields as given, and the size of `data`.
+fn ar_raw_member(name: &str, fields: [&str; 4], data: &[u8]) -> Vec<u8> {
+    let [date, uid, gid, mode] = fields;
+    let mut member = format!(
+        "{name:<16}{date:<12}{uid:<6}{gid:<6}{mode:<8}{:<10}`\n",
+        data.len()
+    )
+    .into_bytes();
+    member.extend(data);
+    if data.len() % 2 == 1 {
+        member.push(b'\n');
+    }
+    member
+}
+
+// A header's date, owner and mode may be left blank: some archivers write
+// them so, and GNU ar reads a blank field as zero. Such an archive used to
+// be refused whole as "invalid archive format". A field that holds
+// something other than a number is still a malformed archive.
+#[test]
+fn test_ar_reads_blank_header_fields_as_zero() {
+    let dir = plib::tmp::TempDir::new().unwrap();
+    let mut blank = b"!<arch>\n".to_vec();
+    blank.extend(ar_raw_member("x.txt/", ["", "", "", ""], b"hello\n"));
+    blank.extend(ar_raw_member("y.txt/", ["12", "", "34", "644"], b"world\n"));
+    fs::write(dir.path().join("blank.a"), &blank).unwrap();
+
+    assert_eq!(ar_in_ok(dir.path(), &["-t", "blank.a"]), b"x.txt\ny.txt\n");
+    assert_eq!(ar_in_ok(dir.path(), &["-p", "blank.a"]), b"hello\nworld\n");
+    let out = Command::new(env!("CARGO_BIN_EXE_ar"))
+        .args(["-tv", "blank.a"])
+        .current_dir(dir.path())
+        .env("LC_ALL", "C")
+        .env("TZ", "UTC0")
+        .output()
+        .expect("run ar");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "--------- 0/0 6 Jan  1 00:00 1970 x.txt\n\
+         rw-r--r-- 0/34 6 Jan  1 00:00 1970 y.txt\n"
+    );
+
+    // Rewritten, the blanks are zeros.
+    ar_in_ok(dir.path(), &["-m", "blank.a", "x.txt"]);
+    let rewritten = fs::read(dir.path().join("blank.a")).unwrap();
+    let text = String::from_utf8_lossy(&rewritten);
+    assert!(text.contains("x.txt/          0           0     0     0       6         `\n"));
+
+    let mut garbage = b"!<arch>\n".to_vec();
+    garbage.extend(ar_raw_member("x.txt/", ["0", "zz", "0", "644"], b"hello\n"));
+    fs::write(dir.path().join("garbage.a"), &garbage).unwrap();
+    let out = ar_in(dir.path(), &["-t", "garbage.a"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(
+        String::from_utf8_lossy(&out.stderr),
+        "ar: garbage.a: malformed archive\n"
+    );
+}

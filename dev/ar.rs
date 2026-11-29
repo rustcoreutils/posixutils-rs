@@ -419,9 +419,8 @@ impl Archive {
 
         for member in parsed_archive.members() {
             let member = member.map_err(|_| malformed())?;
-            bsd_layout |= member
-                .header()
-                .is_some_and(|header| header.name.starts_with(b"#1/"));
+            let raw = member.header();
+            bsd_layout |= raw.is_some_and(|header| header.name.starts_with(b"#1/"));
 
             let data = member.data(file_data).map_err(|_| malformed())?;
             let name = name_from_bytes(member.name());
@@ -429,10 +428,12 @@ impl Archive {
 
             members.push(ArchiveMember {
                 name,
-                date: member.date().ok_or_else(malformed)?,
-                uid: member.uid().ok_or_else(malformed)?,
-                gid: member.gid().ok_or_else(malformed)?,
-                mode: member.mode().ok_or_else(malformed)?,
+                date: header_number(member.date(), raw.map(|h| &h.date[..]))
+                    .ok_or_else(malformed)?,
+                uid: header_number(member.uid(), raw.map(|h| &h.uid[..])).ok_or_else(malformed)?,
+                gid: header_number(member.gid(), raw.map(|h| &h.gid[..])).ok_or_else(malformed)?,
+                mode: header_number(member.mode(), raw.map(|h| &h.mode[..]))
+                    .ok_or_else(malformed)?,
                 data: data.to_vec(),
                 symbols,
             });
@@ -556,6 +557,19 @@ impl Archive {
     fn get_member(&self, index: usize) -> &ArchiveMember {
         &self.members[index]
     }
+}
+
+/// The value of a numeric field of a member header: what was `parsed` from
+/// it, or 0 for a field that is all spaces. Some archivers leave the date,
+/// the owner or the mode blank, and a blank says nothing was recorded --
+/// GNU ar reads it as zero too. A field holding anything else that is not
+/// a number is `None`: the archive is malformed.
+fn header_number(parsed: Option<u64>, field: Option<&[u8]>) -> Option<u64> {
+    parsed.or_else(|| {
+        field
+            .is_some_and(|field| field.iter().all(|&b| b == b' '))
+            .then_some(0)
+    })
 }
 
 /// The most symbolic links followed from one name to its file, as many as

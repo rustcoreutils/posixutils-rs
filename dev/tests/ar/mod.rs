@@ -1262,3 +1262,76 @@ fn test_ar_print_write_error_on_full_device() {
 fn help_write_error_on_full_device() {
     plib::testing::assert_write_error_message_on_full_device("ar", &["--help"], b"", 1);
 }
+
+/// Run ar in the directory `dir` with `args`, in the C locale so that the
+/// system's error texts are the ones the tests name.
+fn ar_in(dir: &std::path::Path, args: &[&str]) -> std::process::Output {
+    Command::new(env!("CARGO_BIN_EXE_ar"))
+        .args(args)
+        .current_dir(dir)
+        .env("LC_ALL", "C")
+        .output()
+        .expect("run ar")
+}
+
+/// `ar_in`, the command required to succeed with nothing on standard error;
+/// returns its standard output.
+fn ar_in_ok(dir: &std::path::Path, args: &[&str]) -> Vec<u8> {
+    let out = ar_in(dir, args);
+    assert!(
+        out.status.success() && out.stderr.is_empty(),
+        "ar {args:?}: {:?}, stderr {:?}",
+        out.status,
+        String::from_utf8_lossy(&out.stderr)
+    );
+    out.stdout
+}
+
+// A member's size is the number of bytes read from the file, not the size
+// stat reported for it. The two differ for a file that grows while ar reads
+// it and for the files of procfs, which stat as empty: the header then
+// claimed 0 bytes, the data followed anyway, and every later header was
+// misplaced -- an archive no ar could read, written with exit status 0.
+#[cfg(target_os = "linux")]
+#[test]
+fn test_ar_member_size_is_the_bytes_read() {
+    let Ok(version) = fs::read("/proc/version") else {
+        return;
+    };
+    assert!(!version.is_empty());
+    assert_eq!(fs::metadata("/proc/version").unwrap().len(), 0);
+
+    let dir = plib::tmp::TempDir::new().unwrap();
+    fs::write(dir.path().join("a.txt"), "alpha\n").unwrap();
+    ar_in_ok(dir.path(), &["-rc", "p.a", "/proc/version", "a.txt"]);
+
+    assert_eq!(ar_in_ok(dir.path(), &["-t", "p.a"]), b"version\na.txt\n");
+    assert_eq!(ar_in_ok(dir.path(), &["-p", "p.a", "version"]), version);
+    assert_eq!(ar_in_ok(dir.path(), &["-p", "p.a", "a.txt"]), b"alpha\n");
+}
+
+// A file operand that cannot be read is reported by its name, and nothing is
+// written: the archive is neither created nor changed.
+#[test]
+fn test_ar_unreadable_member_is_named_and_nothing_is_written() {
+    let dir = plib::tmp::TempDir::new().unwrap();
+    fs::write(dir.path().join("a.txt"), "alpha\n").unwrap();
+    fs::create_dir(dir.path().join("subdir")).unwrap();
+
+    for operand in ["nosuch.o", "subdir"] {
+        let out = ar_in(dir.path(), &["-rc", "x.a", "a.txt", operand]);
+        assert!(!out.status.success(), "{operand}");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.starts_with(&format!("ar: {operand}: ")),
+            "{operand}: {stderr}"
+        );
+        assert!(!dir.path().join("x.a").exists(), "{operand}");
+    }
+
+    ar_in_ok(dir.path(), &["-rc", "x.a", "a.txt"]);
+    let before = fs::read(dir.path().join("x.a")).unwrap();
+    let out = ar_in(dir.path(), &["-r", "x.a", "nosuch.o"]);
+    assert!(!out.status.success());
+    assert_eq!(fs::read(dir.path().join("x.a")).unwrap(), before);
+}

@@ -14,7 +14,8 @@ use clap::{Parser, Subcommand};
 use gettextrs::gettext;
 use plib::diag;
 use std::ffi::{OsStr, OsString};
-use std::io::{stdout, Write};
+use std::fs::{File, Metadata, OpenOptions};
+use std::io::{stdout, Read, Write};
 use std::path::Path;
 
 #[derive(clap::Args)]
@@ -164,33 +165,50 @@ struct ArchiveMember {
     uid: u64,
     gid: u64,
     mode: u64,
-    size: u64,
     data: Vec<u8>,
     symbols: Vec<String>,
     symbol_bytes: u64,
 }
 
+/// Open the file `path` to read it whole, and say what it is. O_NONBLOCK
+/// keeps the open of a FIFO from waiting for a writer before the caller
+/// rejects it, and O_NOCTTY keeps a terminal from becoming the controlling
+/// one.
+fn open_to_read(path: &Path) -> std::io::Result<(File, Metadata)> {
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY);
+    }
+    let file = options.open(path)?;
+    let metadata = file.metadata()?;
+    Ok((file, metadata))
+}
+
+/// The contents and metadata of the regular file `path`, both taken from
+/// the one open file: the name is resolved once, so the metadata describes
+/// the file whose bytes these are.
+fn read_regular_file(path: &Path) -> std::io::Result<(Vec<u8>, Metadata)> {
+    let (mut file, metadata) = open_to_read(path)?;
+    if !metadata.is_file() {
+        return Err(std::io::Error::other(gettext("not an ordinary file")));
+    }
+    let mut data = Vec::new();
+    file.read_to_end(&mut data)?;
+    Ok((data, metadata))
+}
+
 impl ArchiveMember {
     fn read(file_path: &Path) -> ArResult<Self> {
-        if !file_path.exists() {
-            return Err(format!(
-                "{}: {}",
-                file_path.display(),
-                gettext("No such file or directory")
-            )
-            .into());
-        }
-
-        if !file_path.is_file() {
-            return Err(format!("{}: {}", file_path.display(), gettext("Is a directory")).into());
-        }
-
-        let file_metadata = file_path.metadata()?;
-        // we already checked that the path is to a file so unwrap is safe
+        let (data, file_metadata) = read_regular_file(file_path)
+            .map_err(|e| format!("{}: {}", file_path.display(), plib::diag::io_error_text(&e)))?;
+        // A regular file was read through this path, so it has a last
+        // component.
         let name = file_path.file_name().unwrap().to_os_string();
 
         let (uid, gid, mode) = owner_and_mode(&file_metadata);
-        let data = std::fs::read(file_path)?;
         let symbols = member_symbols(&data);
         let symbol_bytes = symbols.iter().map(|s| s.len() as u64 + 1).sum::<u64>();
 
@@ -210,11 +228,19 @@ impl ArchiveMember {
             uid,
             gid,
             mode,
-            size: file_metadata.len(),
             data,
             symbols,
             symbol_bytes,
         })
+    }
+
+    /// The member's size in bytes: what the header records, and what the
+    /// symbol table's offsets are computed from. It is the length of the
+    /// data and nothing else -- the size `stat` gave for the file is not
+    /// kept, since a file that grows while it is read, or one of procfs's,
+    /// has more bytes than it said.
+    fn size(&self) -> u64 {
+        self.data.len() as u64
     }
 
     fn write<W: Write>(&self, writer: &mut W, long_name_offset: Option<usize>) -> ArResult<()> {
@@ -232,7 +258,7 @@ impl ArchiveMember {
         writer.write_all(&pad_metadata_with_spaces::<6>(self.uid.to_string())?)?;
         writer.write_all(&pad_metadata_with_spaces::<6>(self.gid.to_string())?)?;
         writer.write_all(&pad_metadata_with_spaces::<8>(format!("{:o}", self.mode))?)?;
-        writer.write_all(&pad_metadata_with_spaces::<10>(self.size.to_string())?)?;
+        writer.write_all(&pad_metadata_with_spaces::<10>(self.size().to_string())?)?;
         writer.write_all(&object::archive::TERMINATOR)?;
         writer.write_all(&self.data)?;
         if !self.data.len().is_multiple_of(2) {
@@ -297,7 +323,6 @@ impl Archive {
                 uid: member.uid().ok_or(gettext("invalid archive format"))?,
                 gid: member.gid().ok_or(gettext("invalid archive format"))?,
                 mode: member.mode().ok_or(gettext("invalid archive format"))?,
-                size: data.len() as u64,
                 data: data.to_vec(),
                 symbols,
                 symbol_bytes,
@@ -337,7 +362,7 @@ impl Archive {
             .members
             .iter()
             .map(|m| plib::archive::MemberInfo {
-                size: m.size,
+                size: m.size(),
                 symbols: m.symbols.clone(),
             })
             .collect();
@@ -348,7 +373,7 @@ impl Archive {
     fn insert(&mut self, members: Vec<ArchiveMember>, position: InsertPosition) {
         let added_bytes = members
             .iter()
-            .map(|m| MEMBER_HEADER_SIZE + m.size)
+            .map(|m| MEMBER_HEADER_SIZE + m.size())
             .sum::<u64>();
         self.archive_size += added_bytes;
         self.symbol_count += members.iter().map(|m| m.symbols.len() as u64).sum::<u64>();
@@ -396,11 +421,11 @@ impl Archive {
         let old_member = &self.members[pos];
         self.symbol_bytes -= old_member.symbol_bytes;
         self.symbol_count -= old_member.symbols.len() as u64;
-        self.archive_size -= MEMBER_HEADER_SIZE + old_member.size;
+        self.archive_size -= MEMBER_HEADER_SIZE + old_member.size();
 
         self.symbol_bytes += member.symbol_bytes;
         self.symbol_count += member.symbols.len() as u64;
-        self.archive_size += MEMBER_HEADER_SIZE + member.size;
+        self.archive_size += MEMBER_HEADER_SIZE + member.size();
 
         self.members[pos] = member;
     }
@@ -409,7 +434,7 @@ impl Archive {
         let member = &self.members[pos];
         self.symbol_bytes -= member.symbol_bytes;
         self.symbol_count -= member.symbols.len() as u64;
-        self.archive_size -= MEMBER_HEADER_SIZE + member.size;
+        self.archive_size -= MEMBER_HEADER_SIZE + member.size();
         self.members.remove(pos);
     }
 
@@ -767,7 +792,7 @@ fn list_member(member: &ArchiveMember, verbose: bool) {
             format_mode(member.mode),
             member.uid,
             member.gid,
-            member.size,
+            member.size(),
             date,
             member.name.to_string_lossy()
         );

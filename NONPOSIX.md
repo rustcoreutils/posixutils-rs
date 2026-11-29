@@ -59,6 +59,20 @@ utility below:
  * `-s` is accepted with `-r` and `-q` (`ar rcs`), where POSIX allows it only
    with `-p`, `-t` and `-x`.  It changes nothing: `ar` writes the symbol table
    whenever it writes the archive.
+ * An archive is replaced, not rewritten in place: the new archive is written
+   beside the old one and renamed over it, so that a reader never sees part of
+   one.  XCU 1.1.1.4 has an existing file truncated and written with its owner
+   unchanged; here the name is given a new file, so another hard link to the
+   archive keeps the old contents, and an archive that belonged to someone
+   else becomes the user's.  The mode is carried over, a symbolic link to the
+   archive is followed, and an archive the user may not write is refused.
+ * An archive that holds a Mach-O object is written in the format Apple's
+   linker requires, in which every member is padded with `<newline>`s to a
+   multiple of eight bytes and the padding is part of the member.  An object
+   file is such a multiple already; a file that is not, added beside the
+   objects, is given back by `-p` and `-x` with those `<newline>`s appended,
+   as it is from an archive `llvm-ar` writes in that format.  Every other
+   archive holds its members byte for byte.
 
 ### at
 

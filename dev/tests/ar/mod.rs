@@ -1726,3 +1726,44 @@ fn test_ar_list_and_extract_name_the_operand() {
         b"x - a.txt\nx - b.txt\n"
     );
 }
+
+// A GNU thin archive ("!<thin>") holds the names of its members and not
+// their contents. ar does not read that format, and says so: it used to
+// take each member for an empty file -- listing it with size 0, printing
+// nothing for it, and on any change rewriting the archive as an ordinary
+// one made of empty members, all with exit status 0.
+#[test]
+fn test_ar_refuses_a_thin_archive() {
+    let dir = plib::tmp::TempDir::new().unwrap();
+    fs::write(dir.path().join("a.txt"), "alpha\n").unwrap();
+    // A thin archive of one member, a.txt, as GNU `ar rcT` writes it.
+    let mut thin = b"!<thin>\n".to_vec();
+    thin.extend(b"a.txt/          0           0     0     644     6         `\n");
+    fs::write(dir.path().join("thin.a"), &thin).unwrap();
+
+    for args in [
+        &["-t", "thin.a"][..],
+        &["-tv", "thin.a"],
+        &["-p", "thin.a"],
+        &["-x", "thin.a"],
+        &["-d", "thin.a", "a.txt"],
+        &["-m", "thin.a", "a.txt"],
+        &["-q", "thin.a", "a.txt"],
+        &["-r", "thin.a", "a.txt"],
+        &["-ts", "thin.a"],
+    ] {
+        let out = ar_in(dir.path(), args);
+        assert_eq!(out.status.code(), Some(1), "{args:?}");
+        assert_eq!(
+            String::from_utf8_lossy(&out.stderr),
+            "ar: thin.a: thin archives are not supported\n",
+            "{args:?}"
+        );
+        assert!(out.stdout.is_empty(), "{args:?}");
+        assert_eq!(
+            fs::read(dir.path().join("thin.a")).unwrap(),
+            thin,
+            "{args:?}"
+        );
+    }
+}

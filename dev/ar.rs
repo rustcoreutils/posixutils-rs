@@ -371,6 +371,18 @@ impl Archive {
 
         let file_data = std::fs::read(path)?;
         let parsed_archive = object::read::archive::ArchiveFile::parse(&*file_data)?;
+        // A thin archive names its members' files rather than holding them;
+        // read as an ordinary one, each member would be an empty file. That
+        // format is GNU's and is not read here, which has to be said rather
+        // than left to show as an archive of nothing.
+        if parsed_archive.is_thin() {
+            return Err(format!(
+                "{}: {}",
+                path.display(),
+                gettext("thin archives are not supported")
+            )
+            .into());
+        }
         let mut members = Vec::new();
         // A BSD archive is known by its "__.SYMDEF" symbol table, or, when
         // it has none, by a member whose name is stored in front of its

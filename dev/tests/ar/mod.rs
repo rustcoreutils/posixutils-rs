@@ -2093,8 +2093,22 @@ fn test_ar_reads_blank_header_fields_as_zero() {
         .env("TZ", "UTC0")
         .output()
         .expect("run ar");
+    let long = String::from_utf8_lossy(&out.stdout);
+    let lines: Vec<&str> = long.lines().collect();
+    assert_eq!(lines.len(), 2, "{long}");
+    assert!(
+        lines[0].starts_with("--------- 0/0 6 ") && lines[0].ends_with(" x.txt"),
+        "{long}"
+    );
+    assert!(
+        lines[1].starts_with("rw-r--r-- 0/34 6 ") && lines[1].ends_with(" y.txt"),
+        "{long}"
+    );
+    // The dates, where TZ is known to be honoured: a blank date is the
+    // Epoch, and 12 is twelve seconds after it.
+    #[cfg(unix)]
     assert_eq!(
-        String::from_utf8_lossy(&out.stdout),
+        long,
         "--------- 0/0 6 Jan  1 00:00 1970 x.txt\n\
          rw-r--r-- 0/34 6 Jan  1 00:00 1970 y.txt\n"
     );

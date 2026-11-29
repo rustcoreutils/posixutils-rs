@@ -10,149 +10,225 @@
 mod armap;
 
 use armap::member_symbols;
-use clap::{Parser, Subcommand};
+use clap::{CommandFactory, Parser};
 use gettextrs::gettext;
 use plib::diag;
 use std::ffi::{OsStr, OsString};
-use std::io::{stdout, Write};
+use std::fs::{File, Metadata, OpenOptions};
+use std::io::{stdout, Read, Write};
 use std::path::Path;
 
+/// The option that says what to do. Exactly one is given.
 #[derive(clap::Args)]
-#[group(required = false, multiple = false)]
-struct InsertArgs {
-    #[arg(short = 'a', help = gettext("Insert the files after the specified member"))]
+#[group(required = true, multiple = false)]
+struct ModeArgs {
+    #[arg(short = 'd', help = gettext("Delete one or more files from the archive"))]
+    delete: bool,
+
+    #[arg(short = 'm', help = gettext("Move named files within the archive"))]
+    move_members: bool,
+
+    #[arg(short = 'p', help = gettext("Print the contents of the files in the archive"))]
+    print: bool,
+
+    #[arg(short = 'q', help = gettext("Append files to the archive without checking for duplicates"))]
+    quick_append: bool,
+
+    #[arg(short = 'r', help = gettext("Replace or add files to the archive"))]
+    replace: bool,
+
+    #[arg(short = 't', help = gettext("List the contents of the archive"))]
+    list: bool,
+
+    #[arg(short = 'x', help = gettext("Extract files from the archive"))]
+    extract: bool,
+}
+
+/// What to do, as [`ModeArgs`] says it.
+enum Mode {
+    Delete,
+    Move,
+    Print,
+    QuickAppend,
+    Replace,
+    List,
+    Extract,
+}
+
+impl ModeArgs {
+    fn mode(&self) -> Mode {
+        if self.delete {
+            Mode::Delete
+        } else if self.move_members {
+            Mode::Move
+        } else if self.print {
+            Mode::Print
+        } else if self.quick_append {
+            Mode::QuickAppend
+        } else if self.replace {
+            Mode::Replace
+        } else if self.list {
+            Mode::List
+        } else {
+            // The group requires one of the seven.
+            Mode::Extract
+        }
+    }
+}
+
+// The modes each modifier does not go with, by the names of `ModeArgs`'s
+// fields. POSIX gives each mode its own synopsis; a modifier outside it is
+// refused rather than ignored.
+
+/// -a, -b and -i position members: with -m and -r only.
+const NOT_MOVE_OR_REPLACE: [&str; 5] = ["delete", "print", "quick_append", "list", "extract"];
+/// -c is about creating the archive: with -q and -r only.
+const NOT_QUICK_OR_REPLACE: [&str; 5] = ["delete", "move_members", "print", "list", "extract"];
+/// -u: with -r only.
+const NOT_REPLACE: [&str; 6] = [
+    "delete",
+    "move_members",
+    "print",
+    "quick_append",
+    "list",
+    "extract",
+];
+/// -C and -T are about the files extracted: with -x only.
+const NOT_EXTRACT: [&str; 6] = [
+    "delete",
+    "move_members",
+    "print",
+    "quick_append",
+    "replace",
+    "list",
+];
+/// -s: with every mode but -d and -m.
+const DELETE_OR_MOVE: [&str; 2] = ["delete", "move_members"];
+
+// The options are one flat set, so that they may be given in any order and
+// grouped as the user likes (XBD 12.2, Guidelines 5 and 11): `-t -v`,
+// `-v -t` and `-vt` are the same command.
+/// ar - create and maintain library archives
+#[derive(Parser)]
+#[command(
+    version,
+    about = gettext("ar - create and maintain library archives"),
+    override_usage = "ar -d|-m|-p|-q|-r|-t|-x [OPTIONS] [POSNAME] ARCHIVE [FILE]..."
+)]
+struct Args {
+    #[command(flatten)]
+    mode: ModeArgs,
+
+    #[arg(
+        short = 'a',
+        conflicts_with = "insert_before",
+        conflicts_with_all = NOT_MOVE_OR_REPLACE,
+        help = gettext("Insert the files after the member POSNAME")
+    )]
     insert_after: bool,
 
-    #[arg(short = 'b', short_alias = 'i', help = gettext("Insert the files before the specified member"))]
+    #[arg(
+        short = 'b',
+        short_alias = 'i',
+        conflicts_with_all = NOT_MOVE_OR_REPLACE,
+        help = gettext("Insert the files before the member POSNAME")
+    )]
     insert_before: bool,
-}
 
-#[derive(clap::Args)]
-struct DeleteArgs {
-    #[arg(short = 'v', help = gettext("Give verbose output"))]
-    verbose: bool,
+    #[arg(
+        short = 'c',
+        conflicts_with_all = NOT_QUICK_OR_REPLACE,
+        help = gettext("Suppress archive creation diagnostics")
+    )]
+    no_create_message: bool,
 
-    archive: OsString,
-    files: Vec<OsString>,
-}
+    #[arg(
+        short = 'C',
+        conflicts_with_all = NOT_EXTRACT,
+        help = gettext("Do not replace existing files")
+    )]
+    dont_replace_files: bool,
 
-#[derive(clap::Args)]
-struct MoveArgs {
-    #[arg(short = 'v', help = gettext("Give verbose output"))]
-    verbose: bool,
-
-    #[command(flatten)]
-    insert_args: InsertArgs,
-
-    files: Vec<OsString>,
-}
-
-#[derive(clap::Args)]
-struct PrintArgs {
-    #[arg(short = 'v', help = gettext("Give verbose output"))]
-    verbose: bool,
-
-    #[arg(short = 's', help = gettext("Force regeneration of the archive's symbol table"))]
+    // With -p, -t and -x this forces the symbol table to be regenerated.
+    // With -q and -r it is accepted for `ar rcs` / `ar qs` and changes
+    // nothing: the symbol table is written whenever the archive is.
+    #[arg(
+        short = 's',
+        conflicts_with_all = DELETE_OR_MOVE,
+        help = gettext("Force regeneration of the archive's symbol table")
+    )]
     regenerate_symbol_table: bool,
 
-    archive: OsString,
-    files: Vec<OsString>,
-}
+    #[arg(
+        short = 'T',
+        conflicts_with_all = NOT_EXTRACT,
+        help = gettext("Allow truncation of file names from the archive")
+    )]
+    allow_truncation: bool,
 
-#[derive(clap::Args)]
-struct QuickAppendArgs {
-    #[arg(short = 'c', help = gettext("Suppress archive creation diagnostics"))]
-    no_create_message: bool,
-
-    // Accepted for `ar rcs` / `ar qs`: the symbol table is always written.
-    #[arg(short = 's', help = gettext("Write the archive's symbol table (always done)"))]
-    symbol_table: bool,
-
-    #[arg(short = 'v', help = gettext("Give verbose output"))]
-    verbose: bool,
-
-    archive: String,
-    files: Vec<String>,
-}
-
-#[derive(clap::Args)]
-struct ReplaceArgs {
-    #[arg(short = 'c', help = gettext("Suppress archive creation diagnostics"))]
-    no_create_message: bool,
-
-    // Accepted for `ar rcs` / `ar qs`: the symbol table is always written.
-    #[arg(short = 's', help = gettext("Write the archive's symbol table (always done)"))]
-    symbol_table: bool,
-
-    #[arg(short = 'u', help = gettext("Update older files in the archive"))]
+    #[arg(
+        short = 'u',
+        conflicts_with_all = NOT_REPLACE,
+        help = gettext("Update older files in the archive")
+    )]
     update_if_not_newer: bool,
 
     #[arg(short = 'v', help = gettext("Give verbose output"))]
     verbose: bool,
 
-    #[command(flatten)]
-    insert_args: InsertArgs,
-
-    files: Vec<OsString>,
+    /// POSNAME when -a, -b or -i is given, then ARCHIVE, then the FILEs.
+    #[arg(value_name = "OPERAND")]
+    operands: Vec<OsString>,
 }
 
-#[derive(clap::Args)]
-struct ListArgs {
-    #[arg(short = 'v', help = gettext("Give verbose output"))]
-    verbose: bool,
-
-    #[arg(short = 's', help = gettext("Force regeneration of the archive's symbol table"))]
-    regenerate_symbol_table: bool,
-
-    archive: OsString,
-    files: Vec<OsString>,
+/// The operands, told apart: `[posname] archive [file...]`.
+struct Operands<'a> {
+    /// The member -a, -b or -i positions files against.
+    posname: Option<&'a OsStr>,
+    archive: &'a Path,
+    files: &'a [OsString],
 }
 
-#[derive(clap::Args)]
-struct ExtractArgs {
-    #[arg(short = 'v', help = gettext("Give verbose output"))]
-    verbose: bool,
-
-    #[arg(short = 's', help = gettext("Force regeneration of the archive's symbol table"))]
-    regenerate_symbol_table: bool,
-
-    #[arg(short = 'C', help = gettext("Do not replace existing files"))]
-    dont_replace_files: bool,
-
-    #[arg(short = 'T', help = gettext("Allow truncation of file names from the archive"))]
-    allow_truncation: bool,
-
-    archive: OsString,
-    files: Vec<OsString>,
+impl Args {
+    /// The operands by their roles, or the text of the usage error when one
+    /// that the options call for is missing. The position option decides
+    /// whether the first operand is a posname, which is why clap cannot
+    /// name the operands itself.
+    fn operands(&self) -> Result<Operands<'_>, String> {
+        let mut rest = self.operands.as_slice();
+        let posname = if self.insert_after || self.insert_before {
+            let Some((posname, after)) = rest.split_first() else {
+                return Err(gettext("missing posname operand"));
+            };
+            rest = after;
+            Some(posname.as_os_str())
+        } else {
+            None
+        };
+        let Some((archive, files)) = rest.split_first() else {
+            return Err(gettext("missing archive operand"));
+        };
+        // POSIX leaves -r with no files on an existing archive undefined;
+        // it is refused, rather than taken as a request to do nothing.
+        if self.mode.replace && files.is_empty() {
+            return Err(gettext("no file operands specified"));
+        }
+        Ok(Operands {
+            posname,
+            archive: Path::new(archive),
+            files,
+        })
+    }
 }
 
-#[derive(Subcommand)]
-enum Commands {
-    #[command(name = "-d", about = gettext("Delete one or more files from the archive"))]
-    Delete(DeleteArgs),
-    #[command(name = "-m", about = gettext("Move named files within the archive"))]
-    Move(MoveArgs),
-    #[command(name = "-p", about = gettext("Print the contents of the files in the archive"))]
-    Print(PrintArgs),
-    #[command(name = "-q", about = gettext("Append files to the archive without checking for duplicates"))]
-    QuickAppend(QuickAppendArgs),
-    #[command(name = "-r", about = gettext("Replace or add files to the archive"))]
-    Replace(ReplaceArgs),
-    #[command(name = "-t", about = gettext("List the contents of the archive"))]
-    List(ListArgs),
-    #[command(name = "-x", about = gettext("Extract files from the archive"))]
-    Extract(ExtractArgs),
+/// Report a usage error clap could not see for itself, in clap's form and
+/// with its exit status.
+fn usage_error(message: &str) -> ! {
+    plib::optarg::exit(
+        Args::command().error(clap::error::ErrorKind::MissingRequiredArgument, message),
+    )
 }
 
-/// ar - create and maintain library archives
-#[derive(Parser)]
-#[command(version, about = gettext("ar - create and maintain library archives"))]
-struct Args {
-    #[command(subcommand)]
-    command: Commands,
-}
-
-const MEMBER_HEADER_SIZE: u64 = 60;
 const DATE_FORMAT: &str = "%b %e %H:%M %Y";
 
 type ArResult<T> = Result<T, Box<dyn std::error::Error>>;
@@ -164,39 +240,89 @@ struct ArchiveMember {
     uid: u64,
     gid: u64,
     mode: u64,
-    size: u64,
-    data: Vec<u8>,
-    symbols: Vec<String>,
-    symbol_bytes: u64,
+    contents: Contents,
+}
+
+/// A member's contents: a stretch of a buffer that the members share.
+///
+/// An archive is read into memory once, and each of its members is a
+/// stretch of what was read rather than a copy of it; a file being added
+/// is the whole of its own buffer. So listing a large archive holds it in
+/// memory once, not twice.
+#[derive(Default)]
+struct Contents {
+    buffer: std::rc::Rc<Vec<u8>>,
+    range: std::ops::Range<usize>,
+}
+
+impl Contents {
+    /// All of `data`.
+    fn whole(data: Vec<u8>) -> Self {
+        Contents {
+            range: 0..data.len(),
+            buffer: std::rc::Rc::new(data),
+        }
+    }
+
+    fn bytes(&self) -> &[u8] {
+        &self.buffer[self.range.clone()]
+    }
+}
+
+/// The error "PATH: REASON", which names the file a failure is about.
+fn path_error(path: &Path, reason: &str) -> Box<dyn std::error::Error> {
+    format!("{}: {}", path.display(), reason).into()
+}
+
+/// [`path_error`] for a failed system call on `path`, the reason being the
+/// system's own text for it.
+fn io_path_error(path: &Path, e: &std::io::Error) -> Box<dyn std::error::Error> {
+    path_error(path, &plib::diag::io_error_text(e))
+}
+
+/// Open the file `path` to read it whole, and say what it is. O_NONBLOCK
+/// keeps the open of a FIFO from waiting for a writer before the caller
+/// rejects it, and O_NOCTTY keeps a terminal from becoming the controlling
+/// one.
+fn open_to_read(path: &Path) -> std::io::Result<(File, Metadata)> {
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY);
+    }
+    let file = options.open(path)?;
+    let metadata = file.metadata()?;
+    Ok((file, metadata))
+}
+
+/// The contents and metadata of the regular file `path`, both taken from
+/// the one open file: the name is resolved once, so the metadata describes
+/// the file whose bytes these are.
+fn read_regular_file(path: &Path) -> std::io::Result<(Vec<u8>, Metadata)> {
+    let (mut file, metadata) = open_to_read(path)?;
+    if !metadata.is_file() {
+        return Err(std::io::Error::other(gettext("not an ordinary file")));
+    }
+    let mut data = Vec::new();
+    file.read_to_end(&mut data)?;
+    Ok((data, metadata))
 }
 
 impl ArchiveMember {
     fn read(file_path: &Path) -> ArResult<Self> {
-        if !file_path.exists() {
-            return Err(format!(
-                "{}: {}",
-                file_path.display(),
-                gettext("No such file or directory")
-            )
-            .into());
-        }
-
-        if !file_path.is_file() {
-            return Err(format!("{}: {}", file_path.display(), gettext("Is a directory")).into());
-        }
-
-        let file_metadata = file_path.metadata()?;
-        // we already checked that the path is to a file so unwrap is safe
+        let (data, file_metadata) =
+            read_regular_file(file_path).map_err(|e| io_path_error(file_path, &e))?;
+        // A regular file was read through this path, so it has a last
+        // component.
         let name = file_path.file_name().unwrap().to_os_string();
 
         let (uid, gid, mode) = owner_and_mode(&file_metadata);
-        let data = std::fs::read(file_path)?;
-        let symbols = member_symbols(&data);
-        let symbol_bytes = symbols.iter().map(|s| s.len() as u64 + 1).sum::<u64>();
 
-        // The archive date field is the member's mtime as Unix epoch seconds
-        // (#A1). The previous `t.elapsed()` stored the file's *age*, producing
-        // dates near 1970-01-01 on `ar -tv` and breaking `ar -ru`.
+        // The archive's date field is the member's mtime in seconds since
+        // the Epoch -- not the file's age, which `ar -tv` would show as a
+        // date near 1970 and `ar -ru` would compare wrongly.
         let date = file_metadata
             .modified()
             .ok()
@@ -210,36 +336,49 @@ impl ArchiveMember {
             uid,
             gid,
             mode,
-            size: file_metadata.len(),
-            data,
-            symbols,
-            symbol_bytes,
+            contents: Contents::whole(data),
         })
     }
 
-    fn write<W: Write>(&self, writer: &mut W, long_name_offset: Option<usize>) -> ArResult<()> {
-        // format definition taken from: https://en.wikipedia.org/wiki/Ar_(Unix)
+    /// The member's contents.
+    fn data(&self) -> &[u8] {
+        self.contents.bytes()
+    }
 
-        // Since we are using the System V (or GNU) archive format, the data section
-        // needs to be 2 byte aligned, if it isn't we add a newline as filler.
-        //
-        // #A13: the header `size` field is the *payload* size. The alignment pad
-        // written below is not part of the member and must not be counted, or
-        // every reader hands the pad byte back as data -- `ar -x` then writes a
-        // file one byte too long, and each rewrite appends another newline.
-        writer.write_all(&format_name_for_header(&self.name, long_name_offset)?)?;
-        writer.write_all(&pad_metadata_with_spaces::<12>(self.date.to_string())?)?;
-        writer.write_all(&pad_metadata_with_spaces::<6>(self.uid.to_string())?)?;
-        writer.write_all(&pad_metadata_with_spaces::<6>(self.gid.to_string())?)?;
-        writer.write_all(&pad_metadata_with_spaces::<8>(format!("{:o}", self.mode))?)?;
-        writer.write_all(&pad_metadata_with_spaces::<10>(self.size.to_string())?)?;
-        writer.write_all(&object::archive::TERMINATOR)?;
-        writer.write_all(&self.data)?;
-        if !self.data.len().is_multiple_of(2) {
-            writer.write_all(b"\n")?;
+    /// The member's size in bytes: what the header records, and what the
+    /// symbol table's offsets are computed from. It is the length of the
+    /// data and nothing else -- the size `stat` gave for the file is not
+    /// kept, since a file that grows while it is read, or one of procfs's,
+    /// has more bytes than it said.
+    fn size(&self) -> u64 {
+        self.data().len() as u64
+    }
+
+    /// Whether the member is a Mach-O object file, which only Apple's
+    /// linker links -- and which it will take only from an archive in the
+    /// Darwin layout.
+    fn is_macho(&self) -> bool {
+        matches!(
+            object::FileKind::parse(self.data()),
+            Ok(object::FileKind::MachO32 | object::FileKind::MachO64)
+        )
+    }
+
+    /// The member as `plib::archive` writes it, with `symbols` as the names
+    /// the symbol table lists for it.
+    fn as_archive_member<'a>(
+        &'a self,
+        symbols: Option<&'a [Vec<u8>]>,
+    ) -> plib::archive::Member<'a> {
+        plib::archive::Member {
+            name: self.name.as_encoded_bytes(),
+            mtime: self.date,
+            uid: self.uid,
+            gid: self.gid,
+            mode: self.mode,
+            data: self.data(),
+            symbols,
         }
-
-        Ok(())
     }
 }
 
@@ -252,119 +391,171 @@ enum InsertPosition {
 #[derive(Default)]
 struct Archive {
     members: Vec<ArchiveMember>,
-    symbol_count: u64,
-    symbol_bytes: u64,
-    archive_size: u64,
+    /// Whether the archive was read in the BSD layout, which it then keeps.
+    bsd_layout: bool,
 }
 
 impl Archive {
+    /// The archive in the file `path`, which must exist.
     fn read_from_file(path: &Path) -> ArResult<Self> {
-        if !path.exists() {
-            return Err(format!(
-                "{}: {}",
-                path.display(),
-                gettext("No such file or directory")
-            )
-            .into());
-        }
+        let (file_data, _) = read_regular_file(path).map_err(|e| io_path_error(path, &e))?;
+        Self::parse(path, file_data)
+    }
 
-        if !path.is_file() {
-            return Err(format!("{}: {}", path.display(), gettext("Is a directory")).into());
+    /// The archive in the file `path`, or an empty one when there is no
+    /// such file, as -q and -r create it; the diagnostic that says so goes
+    /// to standard error unless `quiet` (-c).
+    ///
+    /// The file is opened and the answer taken from that, rather than asked
+    /// of the name beforehand: only "no such file" means there is none, and
+    /// a file that is there but cannot be read is an error, not an archive
+    /// to start afresh.
+    fn read_or_create(path: &Path, quiet: bool) -> ArResult<Self> {
+        match read_regular_file(path) {
+            Ok((file_data, _)) => Self::parse(path, file_data),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                if !quiet {
+                    eprintln!("ar: {} {}", gettext("creating"), path.display());
+                }
+                Ok(Archive::default())
+            }
+            Err(e) => Err(io_path_error(path, &e)),
         }
+    }
 
-        let file_data = std::fs::read(path)?;
-        let parsed_archive = object::read::archive::ArchiveFile::parse(&*file_data)?;
+    /// The archive that is the contents `file_data` of the file `path`.
+    /// The members are stretches of `file_data`, which they keep.
+    fn parse(path: &Path, file_data: Vec<u8>) -> ArResult<Self> {
+        let malformed = || path_error(path, &gettext("malformed archive"));
+        let buffer = std::rc::Rc::new(file_data);
+        let file_data: &[u8] = &buffer;
+        let parsed_archive = object::read::archive::ArchiveFile::parse(file_data)
+            .map_err(|_| path_error(path, &gettext("file format not recognized")))?;
+        // A thin archive names its members' files rather than holding them;
+        // read as an ordinary one, each member would be an empty file. That
+        // format is GNU's and is not read here, which has to be said rather
+        // than left to show as an archive of nothing.
+        if parsed_archive.is_thin() {
+            return Err(path_error(
+                path,
+                &gettext("thin archives are not supported"),
+            ));
+        }
         let mut members = Vec::new();
-        let mut archive_symbol_count = 0;
-        let mut archive_symbol_bytes = 0;
-        let mut archive_size = 0;
+        // A BSD archive is known by its "__.SYMDEF" symbol table, or, when
+        // it has none, by a member whose name is stored in front of its
+        // data ("#1/<length>").
+        let mut bsd_layout = matches!(
+            parsed_archive.kind(),
+            object::read::archive::ArchiveKind::Bsd | object::read::archive::ArchiveKind::Bsd64
+        );
 
         for member in parsed_archive.members() {
-            let member = member.map_err(|_| gettext("invalid archive format"))?;
+            let member = member.map_err(|_| malformed())?;
+            let raw = member.header();
+            bsd_layout |= raw.is_some_and(|header| header.name.starts_with(b"#1/"));
 
-            let data = member.data(&*file_data)?;
+            // Checked to lie within the file; then kept as where it lies.
+            member.data(file_data).map_err(|_| malformed())?;
+            let (offset, size) = member.file_range();
+            let range = offset as usize..(offset + size) as usize;
             let name = name_from_bytes(member.name());
-            let symbols = member_symbols(data);
-
-            archive_symbol_count += symbols.len() as u64;
-            let symbol_bytes = member_symbol_bytes(&symbols);
-            archive_symbol_bytes += symbol_bytes;
-            archive_size += MEMBER_HEADER_SIZE + data.len() as u64;
 
             members.push(ArchiveMember {
                 name,
-                date: member.date().ok_or(gettext("invalid archive format"))?,
-                uid: member.uid().ok_or(gettext("invalid archive format"))?,
-                gid: member.gid().ok_or(gettext("invalid archive format"))?,
-                mode: member.mode().ok_or(gettext("invalid archive format"))?,
-                size: data.len() as u64,
-                data: data.to_vec(),
-                symbols,
-                symbol_bytes,
+                date: header_number(member.date(), raw.map(|h| &h.date[..]))
+                    .ok_or_else(malformed)?,
+                uid: header_number(member.uid(), raw.map(|h| &h.uid[..])).ok_or_else(malformed)?,
+                gid: header_number(member.gid(), raw.map(|h| &h.gid[..])).ok_or_else(malformed)?,
+                mode: header_number(member.mode(), raw.map(|h| &h.mode[..]))
+                    .ok_or_else(malformed)?,
+                contents: Contents {
+                    buffer: buffer.clone(),
+                    range,
+                },
             });
         }
         Ok(Archive {
             members,
-            symbol_count: archive_symbol_count,
-            symbol_bytes: archive_symbol_bytes,
-            archive_size,
+            bsd_layout,
         })
     }
 
+    /// The format the archive is written in. POSIX leaves the format to
+    /// the implementation but requires an archive of object files to be
+    /// usable for link editing (84366-84367), and a Mach-O object is linked
+    /// by Apple's linker, which reads the Darwin layout and no other. So an
+    /// archive holding a Mach-O object is written in that layout, and so is
+    /// one that was read in the BSD layout, which it keeps whatever is left
+    /// in it. Every other archive is System V.
+    ///
+    /// The choice follows the contents and not the host, so that the same
+    /// members give the same archive wherever it is built.
+    fn layout(&self) -> plib::archive::Layout {
+        if self.bsd_layout || self.members.iter().any(ArchiveMember::is_macho) {
+            plib::archive::Layout::Darwin
+        } else {
+            plib::archive::Layout::SysV
+        }
+    }
+
+    /// Write the archive: its bytes are `plib::archive`'s to lay out, shared
+    /// with `strip`.
     fn write<W: Write>(&self, writer: &mut W) -> ArResult<()> {
-        writer.write_all(&object::archive::MAGIC)?;
-
-        // Build the System V "//" long-name string table for any member name
-        // longer than 15 bytes (#A6). Shared with `strip` via plib so both
-        // tools emit the same layout (#ST10).
-        let mut names = plib::archive::NameTable::new();
-        for m in &self.members {
-            names.push(m.name.as_encoded_bytes());
-        }
-
-        // Member offsets recorded in the symbol table must account for the
-        // "//" member sitting between it and the first file member.
-        self.write_symbol_table(writer, names.member_bytes())?;
-        names.write(writer)?;
-        for (i, member) in self.members.iter().enumerate() {
-            member.write(writer, names.offset(i))?;
-        }
+        // What each member exports is found by reading it as an object
+        // file. That is done here, where the symbol table is written, and
+        // not where the archive is read: listing, printing and extracting
+        // need no symbol and parse no member.
+        let symbols: Vec<Option<Vec<Vec<u8>>>> = self
+            .members
+            .iter()
+            .map(|member| member_symbols(member.data()))
+            .collect();
+        let members: Vec<plib::archive::Member<'_>> = self
+            .members
+            .iter()
+            .zip(&symbols)
+            .map(|(member, symbols)| member.as_archive_member(symbols.as_deref()))
+            .collect();
+        plib::archive::write_archive(writer, self.layout(), &members)?;
         Ok(())
     }
 
-    fn write_symbol_table<W: Write>(&self, writer: &mut W, prefix_bytes: u64) -> ArResult<()> {
-        let members: Vec<plib::archive::MemberInfo> = self
-            .members
-            .iter()
-            .map(|m| plib::archive::MemberInfo {
-                size: m.size,
-                symbols: m.symbols.clone(),
-            })
-            .collect();
-        plib::archive::write_sysv_symtab(writer, &members, prefix_bytes)?;
-        Ok(())
+    /// Replace the archive `path` names with this one.
+    ///
+    /// The new archive is written beside the old and renamed over it, so
+    /// that a reader finds one or the other, whole, and a failure part way
+    /// leaves the old one as it was. Two things a plain rename over `path`
+    /// would get wrong are seen to first (XCU 1.1.1.4, Table 1-1):
+    ///
+    /// - `path` may be a symbolic link. Writing a file through a link
+    ///   writes the file the link leads to; a rename over the link would
+    ///   replace the link and leave the archive it named untouched. The
+    ///   rename goes to the file at the end of the links.
+    /// - The archive may be one the user may not write. A rename needs
+    ///   only the directory's permission, and would replace it regardless.
+    ///
+    /// A hard link to the old archive keeps the old contents: the name is
+    /// given a new file.
+    fn save(&self, path: &Path) -> ArResult<()> {
+        let mut bytes = Vec::new();
+        self.write(&mut bytes)?;
+        replace_archive(path, &bytes).map_err(|e| io_path_error(path, &e))
     }
 
     fn insert(&mut self, members: Vec<ArchiveMember>, position: InsertPosition) {
-        let added_bytes = members
-            .iter()
-            .map(|m| MEMBER_HEADER_SIZE + m.size)
-            .sum::<u64>();
-        self.archive_size += added_bytes;
-        self.symbol_count += members.iter().map(|m| m.symbols.len() as u64).sum::<u64>();
-        self.symbol_bytes += members.iter().map(|m| m.symbol_bytes).sum::<u64>();
-        let added_members = members.len() as u64;
+        let added_members = members.len();
         match position {
             InsertPosition::After(index) => {
                 // we need to reverse the members to insert them in the order they were given
                 let mut reversed = members;
                 reversed.reverse();
                 self.members.extend(reversed);
-                self.members[index + 1..].rotate_right(added_members as usize);
+                self.members[index + 1..].rotate_right(added_members);
             }
             InsertPosition::Before(index) => {
                 self.members.extend(members);
-                self.members[index..].rotate_right(added_members as usize);
+                self.members[index..].rotate_right(added_members);
             }
             InsertPosition::End => {
                 self.members.extend(members);
@@ -393,29 +584,16 @@ impl Archive {
     }
 
     fn replace(&mut self, pos: usize, member: ArchiveMember) {
-        let old_member = &self.members[pos];
-        self.symbol_bytes -= old_member.symbol_bytes;
-        self.symbol_count -= old_member.symbols.len() as u64;
-        self.archive_size -= MEMBER_HEADER_SIZE + old_member.size;
-
-        self.symbol_bytes += member.symbol_bytes;
-        self.symbol_count += member.symbols.len() as u64;
-        self.archive_size += MEMBER_HEADER_SIZE + member.size;
-
         self.members[pos] = member;
     }
 
     fn delete(&mut self, pos: usize) {
-        let member = &self.members[pos];
-        self.symbol_bytes -= member.symbol_bytes;
-        self.symbol_count -= member.symbols.len() as u64;
-        self.archive_size -= MEMBER_HEADER_SIZE + member.size;
         self.members.remove(pos);
     }
 
     fn member_index(&self, name: &OsStr) -> Option<usize> {
         // POSIX 84379-84380: the comparison of a file operand to archive
-        // member names uses the LAST pathname component of the operand (#A2),
+        // member names uses the LAST pathname component of the operand,
         // so `ar -d arc sub/foo.o` matches the member `foo.o`.
         let basename = Path::new(name).file_name().unwrap_or(name);
         self.members
@@ -428,27 +606,121 @@ impl Archive {
     }
 }
 
-/// Generates a byte array of length N, from the input string padding it with spaces.
-/// If the input string is longer than N, an error is returned.
-fn pad_metadata_with_spaces<const N: usize>(s: String) -> ArResult<[u8; N]> {
-    if s.len() > N {
-        return Err(gettext("file metadata cannot fit into archive format").into());
-    }
-    let mut result = [b' '; N];
-    for (i, byte) in s.as_bytes().iter().enumerate() {
-        result[i] = *byte;
-    }
-    Ok(result)
+/// The value of a numeric field of a member header: what was `parsed` from
+/// it, or 0 for a field that is all spaces. Some archivers leave the date,
+/// the owner or the mode blank, and a blank says nothing was recorded --
+/// GNU ar reads it as zero too. A field holding anything else that is not
+/// a number is `None`: the archive is malformed.
+fn header_number(parsed: Option<u64>, field: Option<&[u8]>) -> Option<u64> {
+    parsed.or_else(|| {
+        field
+            .is_some_and(|field| field.iter().all(|&b| b == b' '))
+            .then_some(0)
+    })
 }
 
-/// Generates a byte array of length 16, from the input OsStr padding it with spaces.
-/// We use the System V (or GNU) archive format, which requires the name to be a maximum
-/// of 15 bytes, followed by a '/' character and space padding.
-fn format_name_for_header(name: &OsStr, long_name_offset: Option<usize>) -> ArResult<[u8; 16]> {
-    Ok(plib::archive::format_name_field(
-        name.as_encoded_bytes(),
-        long_name_offset,
-    )?)
+/// The most symbolic links followed from one name to its file, as many as
+/// the system itself follows before it gives up.
+const MAX_SYMLINKS: usize = 40;
+
+/// The name of the file that writing to `path` writes: `path` itself, or
+/// the file it leads to through symbolic links, which need not exist yet.
+/// A link's target is taken relative to the directory the link is in.
+///
+/// This reads the links; it does not ask the system whether they may be
+/// followed. See [`replace_archive`] for what has to come first.
+fn file_named_by(path: &Path) -> std::io::Result<std::path::PathBuf> {
+    let mut path = path.to_path_buf();
+    for _ in 0..MAX_SYMLINKS {
+        match std::fs::symlink_metadata(&path) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                let target = std::fs::read_link(&path)?;
+                path = match path.parent() {
+                    Some(dir) => dir.join(target),
+                    None => target,
+                };
+            }
+            Ok(_) => return Ok(path),
+            // No such file: it is about to be created under this name.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(path),
+            Err(e) => return Err(e),
+        }
+    }
+    Err(std::io::Error::other(gettext(
+        "too many levels of symbolic links",
+    )))
+}
+
+/// Replace the archive that `path` names with `bytes`; see
+/// [`Archive::save`].
+///
+/// The rename that replaces it acts on a name, and when `path` is a
+/// symbolic link the name wanted is the one of the file the link leads to.
+/// Finding that name by reading the link is not enough to act on: in a
+/// directory anyone may write, like `/tmp`, the link may be someone
+/// else's, pointed at a file of the user's, and the system refuses to
+/// follow such a link for exactly that reason -- a refusal that reading
+/// the link by hand would step around. So the link is followed by the
+/// system first, by opening `path` for writing, which also settles
+/// whether the archive may be written and creates it where the link leads
+/// if it is not there yet. Only then is the file's name worked out, and it
+/// is used only if it is the very file the system reached.
+#[cfg(unix)]
+fn replace_archive(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    // Neither a FIFO nor a terminal named as the archive holds the open up
+    // or becomes the controlling terminal.
+    let flags = libc::O_NONBLOCK | libc::O_NOCTTY;
+
+    let named = match std::fs::symlink_metadata(path) {
+        Ok(named) => named,
+        // No such name: the archive is created under it.
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return plib::io::write_atomic(path, bytes);
+        }
+        Err(e) => return Err(e),
+    };
+    if !named.file_type().is_symlink() {
+        // The name is the archive itself, which must be one the user may
+        // write -- and still itself: O_NOFOLLOW refuses a link put in its
+        // place since.
+        OpenOptions::new()
+            .write(true)
+            .custom_flags(flags | libc::O_NOFOLLOW)
+            .open(path)?;
+        return plib::io::write_atomic(path, bytes);
+    }
+
+    let reached = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .custom_flags(flags)
+        .open(path)?
+        .metadata()?;
+    let file = file_named_by(path)?;
+    let found = std::fs::symlink_metadata(&file)?;
+    if (found.dev(), found.ino()) != (reached.dev(), reached.ino()) {
+        return Err(std::io::Error::other(gettext(
+            "the symbolic link changed while the archive was being written",
+        )));
+    }
+    plib::io::write_atomic(&file, bytes)
+}
+
+/// Replace the archive that `path` names with `bytes`; see
+/// [`Archive::save`]. The file a symbolic link leads to is the one
+/// replaced, and one that may not be written is refused.
+#[cfg(not(unix))]
+fn replace_archive(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let file = file_named_by(path)?;
+    match OpenOptions::new().write(true).open(&file) {
+        // The archive is there and may be written: go on to replace it.
+        Ok(_) => {}
+        // There is none: it is being created.
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    plib::io::write_atomic(&file, bytes)
 }
 
 /// A member name from the archive's bytes.
@@ -481,215 +753,138 @@ fn owner_and_mode(meta: &std::fs::Metadata) -> (u64, u64, u64) {
     (0, 0, mode as u64)
 }
 
-fn member_symbol_bytes(member_symbols: &[String]) -> u64 {
-    // we add 1 for the null terminator that is required for each symbol
-    // in the archives symbol table
-    member_symbols.iter().map(|s| s.len() as u64 + 1).sum()
-}
-
-fn delete_cmd(args: DeleteArgs) -> ArResult<()> {
-    let archive_path = Path::new(&args.archive);
+fn delete_cmd(args: &Args, operands: &Operands) -> ArResult<()> {
+    let archive_path = operands.archive;
     let mut archive = Archive::read_from_file(archive_path)?;
-    for file in &args.files {
-        if let Some(index) = archive.member_index(OsStr::new(&file)) {
+    for file in operands.files {
+        if let Some(index) = archive.member_index(file) {
             if args.verbose {
-                println!("d - {}", file.to_string_lossy());
+                put_action(b'd', file)?;
             }
             archive.delete(index);
         }
     }
-    let mut buf = Vec::new();
-    archive.write(&mut buf)?;
-    plib::io::write_atomic(archive_path, &buf)?;
+    archive.save(archive_path)?;
     Ok(())
 }
 
-fn move_cmd(args: MoveArgs) -> ArResult<()> {
-    if args.insert_args.insert_after || args.insert_args.insert_before {
-        if args.files.len() < 2 {
-            return Err(gettext("missing archive operand").into());
-        }
+fn move_cmd(args: &Args, operands: &Operands) -> ArResult<()> {
+    let archive_path = operands.archive;
+    let mut archive = Archive::read_from_file(archive_path)?;
 
-        let posname = &args.files[0];
-        let archive_path = Path::new(&args.files[1]);
-        let mut archive = Archive::read_from_file(archive_path)?;
-
+    if let Some(posname) = operands.posname {
         if archive.member_index(posname).is_none() {
-            return Err(format!(
-                "{}: {}",
-                posname.to_string_lossy(),
-                gettext("No such file or directory")
-            )
-            .into());
+            return Err(not_in_archive(posname).into());
         }
-        for file in args.files.iter().skip(2) {
-            let target = archive.member_index(posname).unwrap();
-            let index = archive.member_index(file);
-            if let Some(index) = index {
-                if args.verbose {
-                    println!("m - {}", file.to_string_lossy());
-                }
-                if args.insert_args.insert_after {
-                    archive.move_after(index, target);
-                } else if args.insert_args.insert_before {
-                    archive.move_before(index, target);
-                }
-            } else {
-                return Err(format!(
-                    "{} {} {}",
-                    gettext("no entry"),
-                    file.to_string_lossy(),
-                    gettext("in archive")
-                )
-                .into());
-            }
+    }
+    for file in operands.files {
+        // A wrong operand stops -m before anything is written.
+        let Some(index) = archive.member_index(file) else {
+            return Err(not_in_archive(file).into());
+        };
+        if args.verbose {
+            put_action(b'm', file)?;
         }
+        // The posname is in the archive, and a move takes nothing out.
+        match operands.posname.and_then(|p| archive.member_index(p)) {
+            Some(target) if args.insert_after => archive.move_after(index, target),
+            Some(target) => archive.move_before(index, target),
+            None => archive.move_to_end(index),
+        }
+    }
 
-        let mut buf = Vec::new();
-        archive.write(&mut buf)?;
-        plib::io::write_atomic(archive_path, &buf)?;
-    } else {
-        let archive_path = Path::new(&args.files[0]);
-        let mut archive = Archive::read_from_file(archive_path)?;
+    archive.save(archive_path)?;
+    Ok(())
+}
 
-        for file in args.files.iter().skip(1) {
-            let index = archive.member_index(file);
-            if let Some(index) = index {
-                if args.verbose {
-                    println!("m - {}", file.to_string_lossy());
-                }
-                archive.move_to_end(index);
-            } else {
-                return Err(format!(
-                    "{} {} {}",
-                    gettext("no entry"),
-                    file.to_string_lossy(),
-                    gettext("in archive")
-                )
-                .into());
-            }
-        }
-        let mut buf = Vec::new();
-        archive.write(&mut buf)?;
-        plib::io::write_atomic(archive_path, &buf)?;
+/// The text of the diagnostic for a file operand, or a posname, that names
+/// no member of the archive.
+fn not_in_archive(name: &OsStr) -> String {
+    format!(
+        "{}: {}",
+        name.to_string_lossy(),
+        gettext("not found in archive")
+    )
+}
+
+/// Write `parts` to standard output, one after the other and as they are.
+///
+/// A file name is bytes and need not be text in any encoding, so a line
+/// that carries one is put together from bytes rather than formatted: what
+/// `ar -t` writes is then the member's name, which can be given back as an
+/// operand. A failed write is the common "write error" diagnostic.
+fn put(parts: &[&[u8]]) -> ArResult<()> {
+    let mut out = stdout().lock();
+    for part in parts {
+        out.write_all(part).map_err(diag::WriteError)?;
     }
     Ok(())
 }
 
-/// The diagnostic for a failed write to standard output.
-fn write_error(e: std::io::Error) -> Box<dyn std::error::Error> {
-    format!(
-        "{}: {}",
-        gettext("write error"),
-        plib::diag::io_error_text(&e)
-    )
-    .into()
+/// Write the line `"<letter> - <name>\n"` that -v gives for each file a
+/// mode acts on.
+fn put_action(letter: u8, name: &OsStr) -> ArResult<()> {
+    put(&[&[letter], b" - ", name.as_encoded_bytes(), b"\n"])
 }
 
-fn print_cmd(args: PrintArgs) -> ArResult<()> {
-    let archive_path = Path::new(&args.archive);
+fn print_cmd(args: &Args, operands: &Operands) -> ArResult<()> {
+    let archive_path = operands.archive;
     let archive = Archive::read_from_file(archive_path)?;
 
-    if args.files.is_empty() {
+    if operands.files.is_empty() {
         for member in &archive.members {
             if args.verbose {
-                print!("\n<{}>\n\n", member.name.to_string_lossy());
+                put(&[b"\n<", member.name.as_encoded_bytes(), b">\n\n"])?;
             }
-            stdout().write_all(&member.data).map_err(write_error)?;
+            put(&[member.data()])?;
         }
-        return Ok(());
     } else {
-        for file in &args.files {
+        for file in operands.files {
             if let Some(index) = archive.member_index(file) {
                 let member = archive.get_member(index);
                 if args.verbose {
-                    // POSIX STDOUT 84476-84479 (#A8): when file operands are
+                    // POSIX STDOUT 84476-84479: when file operands are
                     // given, the prefix is the operand, not the member name.
-                    print!("\n<{}>\n\n", file.to_string_lossy());
+                    put(&[b"\n<", file.as_encoded_bytes(), b">\n\n"])?;
                 }
-                stdout().write_all(&member.data).map_err(write_error)?;
+                put(&[member.data()])?;
             } else {
-                diag::error(&format!(
-                    "{}: {}",
-                    file.to_string_lossy(),
-                    gettext("No such file or directory")
-                ));
+                diag::error(&not_in_archive(file));
             }
         }
     }
     if args.regenerate_symbol_table {
-        let mut buf = Vec::new();
-        archive.write(&mut buf)?;
-        plib::io::write_atomic(archive_path, &buf)?;
+        archive.save(archive_path)?;
     }
 
     Ok(())
 }
 
-fn quick_append_cmd(args: QuickAppendArgs) -> ArResult<()> {
+fn quick_append_cmd(args: &Args, operands: &Operands) -> ArResult<()> {
     // the verbose flag is not specified to do anything for this command
 
-    let archive_path = Path::new(&args.archive);
-    let mut archive = if archive_path.exists() {
-        Archive::read_from_file(archive_path)?
-    } else {
-        if !args.no_create_message {
-            eprintln!("ar: {} {}", gettext("creating"), archive_path.display());
-        }
-        Archive::default()
-    };
+    let archive_path = operands.archive;
+    let mut archive = Archive::read_or_create(archive_path, args.no_create_message)?;
 
     let mut members = Vec::new();
-    for file in args.files {
-        members.push(ArchiveMember::read(Path::new(&file))?);
+    for file in operands.files {
+        members.push(ArchiveMember::read(Path::new(file))?);
     }
 
     archive.insert(members, InsertPosition::End);
 
-    let mut buf = Vec::new();
-    archive.write(&mut buf)?;
-    plib::io::write_atomic(archive_path, &buf)?;
+    archive.save(archive_path)?;
 
     Ok(())
 }
 
-fn replace_cmd(args: ReplaceArgs) -> ArResult<()> {
-    let special_insert_position = args.insert_args.insert_before || args.insert_args.insert_after;
-
-    let archive_path = if special_insert_position {
-        if args.files.len() < 2 {
-            return Err(gettext("missing archive operand").into());
-        }
-        Path::new(&args.files[1])
-    } else {
-        if args.files.is_empty() {
-            return Err(gettext("missing archive operand").into());
-        }
-        Path::new(&args.files[0])
-    };
-
-    // #A11: distinguish "no file operands" from "missing archive". POSIX leaves
-    // `-r` with no files (on an existing archive) undefined; we reject it with a
-    // clear message and non-zero exit rather than the misleading
-    // "missing archive operand" or a silent no-op.
-    let files_start = special_insert_position as usize + 1;
-    if args.files.len() <= files_start {
-        return Err(gettext("no file operands specified").into());
-    }
-
-    let mut archive = if archive_path.exists() {
-        Archive::read_from_file(archive_path)?
-    } else {
-        if !args.no_create_message {
-            eprintln!("ar: {} {}", gettext("creating"), archive_path.display());
-        }
-        Archive::default()
-    };
+fn replace_cmd(args: &Args, operands: &Operands) -> ArResult<()> {
+    let archive_path = operands.archive;
+    let mut archive = Archive::read_or_create(archive_path, args.no_create_message)?;
     let mut to_be_added = Vec::new();
-    for file in args.files.iter().skip(special_insert_position as usize + 1) {
-        let member = ArchiveMember::read(Path::new(&file))?;
-        let file_name = Path::new(file).file_name().unwrap();
-        if let Some(index) = archive.member_index(file_name) {
+    for file in operands.files {
+        let member = ArchiveMember::read(Path::new(file))?;
+        if let Some(index) = archive.member_index(file) {
             if args.update_if_not_newer {
                 let current_member = archive.get_member(index);
                 if current_member.date > member.date {
@@ -697,36 +892,27 @@ fn replace_cmd(args: ReplaceArgs) -> ArResult<()> {
                 }
             }
             if args.verbose {
-                println!("r - {}", file.to_string_lossy());
+                put_action(b'r', file)?;
             }
             archive.replace(index, member);
         } else {
             if args.verbose {
-                println!("a - {}", file.to_string_lossy());
+                put_action(b'a', file)?;
             }
             to_be_added.push(member);
         }
     }
 
-    let insert_position = if special_insert_position {
-        let posname = &args.files[0];
-        if let Some(position) = archive.member_index(posname) {
-            if args.insert_args.insert_after {
-                InsertPosition::After(position)
-            } else {
-                InsertPosition::Before(position)
-            }
-        } else {
-            InsertPosition::End
-        }
-    } else {
-        InsertPosition::End
+    // A posname that names no member positions nothing: the files go to
+    // the end.
+    let insert_position = match operands.posname.and_then(|p| archive.member_index(p)) {
+        Some(position) if args.insert_after => InsertPosition::After(position),
+        Some(position) => InsertPosition::Before(position),
+        None => InsertPosition::End,
     };
 
     archive.insert(to_be_added, insert_position);
-    let mut buf = Vec::new();
-    archive.write(&mut buf)?;
-    plib::io::write_atomic(archive_path, &buf)?;
+    archive.save(archive_path)?;
 
     Ok(())
 }
@@ -742,8 +928,8 @@ fn format_mode(mode: u64) -> String {
     )
     .into_bytes();
 
-    // setuid / setgid / sticky bits, rendered in the exec positions like ls
-    // (#A9): lowercase when the exec bit is also set, uppercase otherwise.
+    // setuid / setgid / sticky bits, rendered in the exec positions like ls:
+    // lowercase when the exec bit is also set, uppercase otherwise.
     if mode & 0o4000 != 0 {
         s[2] = if s[2] == b'x' { b's' } else { b'S' };
     }
@@ -757,52 +943,50 @@ fn format_mode(mode: u64) -> String {
     String::from_utf8(s).unwrap()
 }
 
-fn list_member(member: &ArchiveMember, verbose: bool) {
+/// Write the -t line for `member`, under the name `shown`: the operand that
+/// selected it when there were file operands, and its name in the archive
+/// when there were none (POSIX 84487-84491, 84498-84499).
+fn list_member(member: &ArchiveMember, shown: &OsStr, verbose: bool) -> ArResult<()> {
+    let name = shown.as_encoded_bytes();
+    if !verbose {
+        return put(&[name, b"\n"]);
+    }
     // Honor LC_TIME and TZ via libc strftime; chrono's format is locale-blind.
     let date =
         plib::locale::strftime(DATE_FORMAT, member.date as i64).unwrap_or_else(|_| String::new());
-    if verbose {
-        println!(
-            "{} {}/{} {} {} {}",
-            format_mode(member.mode),
-            member.uid,
-            member.gid,
-            member.size,
-            date,
-            member.name.to_string_lossy()
-        );
-    } else {
-        println!("{}", member.name.to_string_lossy());
-    }
+    let details = format!(
+        "{} {}/{} {} {} ",
+        format_mode(member.mode),
+        member.uid,
+        member.gid,
+        member.size(),
+        date,
+    );
+    put(&[details.as_bytes(), name, b"\n"])
 }
 
-fn list_cmd(args: ListArgs) -> ArResult<()> {
-    let archive_path = Path::new(&args.archive);
+fn list_cmd(args: &Args, operands: &Operands) -> ArResult<()> {
+    let archive_path = operands.archive;
     let archive = Archive::read_from_file(archive_path)?;
 
-    if args.files.is_empty() {
+    if operands.files.is_empty() {
         for member in &archive.members {
-            list_member(member, args.verbose);
+            list_member(member, &member.name, args.verbose)?;
         }
     } else {
-        for file in args.files {
-            if let Some(index) = archive.member_index(&file) {
-                list_member(archive.get_member(index), args.verbose);
+        for file in operands.files {
+            if let Some(index) = archive.member_index(file) {
+                list_member(archive.get_member(index), file, args.verbose)?;
             } else {
-                return Err(format!(
-                    "{}: {}",
-                    file.to_string_lossy(),
-                    gettext("No such file or directory")
-                )
-                .into());
+                // Reported, and counted as an error; the operands after it
+                // are still dealt with.
+                diag::error(&not_in_archive(file));
             }
         }
     }
 
     if args.regenerate_symbol_table {
-        let mut buf = Vec::new();
-        archive.write(&mut buf)?;
-        plib::io::write_atomic(archive_path, &buf)?;
+        archive.save(archive_path)?;
     }
     Ok(())
 }
@@ -922,13 +1106,17 @@ fn names_something_else(name: &OsStr) -> bool {
     })
 }
 
+/// Extract `member` into the current directory. `operand` is the file
+/// operand that selected it, if there were file operands: -v names that,
+/// and otherwise the file created (POSIX 84516-84519).
 fn extract_member(
     member: &ArchiveMember,
+    operand: Option<&OsStr>,
     dont_replace: bool,
     verbose: bool,
     allow_truncation: bool,
 ) -> ArResult<()> {
-    // POSIX 84418-84421 (#A4): extracting a name longer than NAME_MAX is an
+    // POSIX 84418-84421: extracting a name longer than NAME_MAX is an
     // error by default; -T allows the name to be truncated to fit.
     let name_max = name_max_for_cwd();
     let out_name: OsString = if name_len(&member.name) > name_max {
@@ -957,54 +1145,63 @@ fn extract_member(
     }
 
     let file_path = Path::new(&out_name);
-    if file_path.exists() && dont_replace {
-        return Ok(());
+    let mut options = OpenOptions::new();
+    options.write(true);
+    if dont_replace {
+        // -C: create the file only if nothing has the name. Asked of the
+        // system in the one call, so that nothing can take the name between
+        // a look and the creation, and so that a name which is a symbolic
+        // link is taken, wherever the link leads.
+        options.create_new(true);
+    } else {
+        options.create(true).truncate(true);
     }
+    let mut file = match options.open(file_path) {
+        Ok(file) => file,
+        Err(e) if dont_replace && e.kind() == std::io::ErrorKind::AlreadyExists => return Ok(()),
+        Err(e) => return Err(io_path_error(file_path, &e)),
+    };
     if verbose {
-        println!("x - {}", out_name.to_string_lossy());
+        put_action(b'x', operand.unwrap_or(&out_name))?;
     }
-    let mut out_file = std::fs::File::create(file_path)?;
-    out_file.write_all(&member.data)?;
-    Ok(())
+    file.write_all(member.data())
+        .map_err(|e| io_path_error(file_path, &e))
 }
 
-fn extract_cmd(args: ExtractArgs) -> ArResult<()> {
-    let archive_path = Path::new(&args.archive);
+fn extract_cmd(args: &Args, operands: &Operands) -> ArResult<()> {
+    let archive_path = operands.archive;
     let archive = Archive::read_from_file(archive_path)?;
 
-    if args.files.is_empty() {
+    if operands.files.is_empty() {
         for member in &archive.members {
             extract_member(
                 member,
+                None,
                 args.dont_replace_files,
                 args.verbose,
                 args.allow_truncation,
             )?;
         }
     } else {
-        for file in args.files {
-            if let Some(index) = archive.member_index(&file) {
+        for file in operands.files {
+            if let Some(index) = archive.member_index(file) {
                 extract_member(
                     archive.get_member(index),
+                    Some(file),
                     args.dont_replace_files,
                     args.verbose,
                     args.allow_truncation,
                 )?;
             } else {
-                return Err(format!(
-                    "{}: {}",
-                    file.to_string_lossy(),
-                    gettext("No such file or directory")
-                )
-                .into());
+                // Reported, and counted as an error; the operands after it
+                // are still dealt with.
+                diag::error(&not_in_archive(file));
             }
         }
     }
 
     if args.regenerate_symbol_table {
-        let mut buf = Vec::new();
-        archive.write(&mut buf)?;
-        plib::io::write_atomic(archive_path, &buf)?;
+        archive.save(archive_path)?;
     }
 
     Ok(())
@@ -1013,40 +1210,27 @@ fn extract_cmd(args: ExtractArgs) -> ArResult<()> {
 /// The seven mode letters; one of these is the "key" that selects the operation.
 const MODE_LETTERS: &[u8] = b"dmpqrtx";
 
-/// Split a bundled key token such as `-rv`/`-tv`/`-dv` into separate `-r -v`
-/// tokens before clap sees them (#A3). XBD 12.2 requires grouped single-char
-/// options to be equivalent to separate ones, but the mode flags are clap
-/// subcommands, so a literal `-rv` token would not match any subcommand. Only
-/// the first argument (the ar key) is rewritten; `-a`/`-b`/`-i` posname
-/// operands remain separate tokens and are untouched.
+/// Give the traditional key its '-'. The first argument may be written as
+/// the option letters alone (`ar cr lib.a x.o`, `ar rcs ...`, `ar t lib.a`),
+/// as Makefiles, libtool and automake's archiver probe write it; it means
+/// the same letters behind a '-'. A first argument is such a key when it is
+/// all letters and one of them is a mode letter.
 ///
-/// The key may also be given in the traditional form without the leading
-/// '-' (`ar cr lib.a x.o`, `ar rcs ...`), as Makefiles, libtool and automake's
-/// archiver probe write it; it means the same letters with a '-'.
+/// Nothing else needs doing here: the options are one flat set, so clap
+/// takes them grouped or apart and in any order.
 fn canonicalize_args(mut args: Vec<OsString>) -> Vec<OsString> {
-    if args.len() < 2 {
-        return args;
-    }
-    let bytes = args[1].as_encoded_bytes();
-    let letters = match bytes.first() {
-        // Need "-" + at least two letters; leave "-d", "--", "--long" to clap.
-        Some(b'-') if bytes.len() > 2 && bytes[1] != b'-' => &bytes[1..],
-        Some(b'-') | None => return args,
-        Some(_) => bytes,
-    };
-    if !letters.iter().all(u8::is_ascii_alphabetic) {
-        return args;
-    }
-    let Some(mode_pos) = letters.iter().position(|c| MODE_LETTERS.contains(c)) else {
+    let Some(key) = args.get_mut(1) else {
         return args;
     };
-    let mut replacement = vec![OsString::from(format!("-{}", letters[mode_pos] as char))];
-    for (i, c) in letters.iter().enumerate() {
-        if i != mode_pos {
-            replacement.push(OsString::from(format!("-{}", *c as char)));
-        }
+    let letters = key.as_encoded_bytes();
+    let is_key = !letters.is_empty()
+        && letters.iter().all(u8::is_ascii_alphabetic)
+        && letters.iter().any(|c| MODE_LETTERS.contains(c));
+    if is_key {
+        let mut dashed = OsString::from("-");
+        dashed.push(&*key);
+        *key = dashed;
     }
-    args.splice(1..2, replacement);
     args
 }
 
@@ -1055,17 +1239,22 @@ fn main() {
     let args = plib::optarg::parse_from::<Args>(plib::optarg::keep_leading_equals::<Args>(
         canonicalize_args(std::env::args_os().collect()),
     ));
-    let result = match args.command {
-        Commands::Delete(args) => delete_cmd(args),
-        Commands::Move(args) => move_cmd(args),
-        Commands::Print(args) => print_cmd(args),
-        Commands::QuickAppend(args) => quick_append_cmd(args),
-        Commands::Replace(args) => replace_cmd(args),
-        Commands::List(args) => list_cmd(args),
-        Commands::Extract(args) => extract_cmd(args),
+    let operands = args
+        .operands()
+        .unwrap_or_else(|message| usage_error(&message));
+    let result = match args.mode.mode() {
+        Mode::Delete => delete_cmd(&args, &operands),
+        Mode::Move => move_cmd(&args, &operands),
+        Mode::Print => print_cmd(&args, &operands),
+        Mode::QuickAppend => quick_append_cmd(&args, &operands),
+        Mode::Replace => replace_cmd(&args, &operands),
+        Mode::List => list_cmd(&args, &operands),
+        Mode::Extract => extract_cmd(&args, &operands),
     };
     match result {
-        Err(err) => diag::error(&format!("{}", err)),
+        // The system's text for a failed call, without the "(os error N)"
+        // Rust appends to it.
+        Err(err) => diag::error(&diag::error_text(err.as_ref())),
         // Member contents need not end in a <newline>, and what is left in the
         // line buffer at exit is flushed with its error discarded.
         Ok(()) => {
@@ -1073,4 +1262,225 @@ fn main() {
         }
     }
     std::process::exit(diag::exit_status());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::error::ErrorKind;
+
+    /// Parse `words` as ar's arguments, as `main` does.
+    fn parse(words: &[&str]) -> Result<Args, clap::Error> {
+        let argv = std::iter::once("ar")
+            .chain(words.iter().copied())
+            .map(OsString::from)
+            .collect();
+        Args::try_parse_from(canonicalize_args(argv))
+    }
+
+    /// The kind of error `words` is refused with, if it is.
+    fn refusal(words: &[&str]) -> Option<ErrorKind> {
+        parse(words).err().map(|e| e.kind())
+    }
+
+    /// The operands of `words`, or the usage error for them.
+    fn operands(words: &[&str]) -> Result<(Option<String>, String, Vec<String>), String> {
+        let args = parse(words).unwrap_or_else(|e| panic!("{words:?}: {e}"));
+        let operands = args.operands()?;
+        let text = |s: &OsStr| s.to_string_lossy().into_owned();
+        Ok((
+            operands.posname.map(text),
+            text(operands.archive.as_os_str()),
+            operands.files.iter().map(|f| text(f)).collect(),
+        ))
+    }
+
+    // The conflicts are declared by name; a misspelt one is found here
+    // rather than when a user first gives the option.
+    #[test]
+    fn the_option_definitions_are_consistent() {
+        Args::command().debug_assert();
+    }
+
+    // XBD 12.2, Guidelines 5 and 11: options may be grouped behind one '-'
+    // and given in any order. The mode used to have to come first.
+    #[test]
+    fn options_are_taken_in_any_order_and_grouping() {
+        for words in [
+            &["-t", "-v", "a"][..],
+            &["-v", "-t", "a"],
+            &["-tv", "a"],
+            &["-vt", "a"],
+            &["tv", "a"],
+            &["vt", "a"],
+            &["-t", "a", "-v"],
+            &["a", "-t", "-v"],
+        ] {
+            let args = parse(words).unwrap_or_else(|e| panic!("{words:?}: {e}"));
+            assert!(args.mode.list && args.verbose, "{words:?}");
+            assert_eq!(args.operands, ["a"], "{words:?}");
+        }
+        for words in [
+            &["-r", "-c", "-u", "-v", "a", "f"][..],
+            &["-c", "-r", "-v", "-u", "a", "f"],
+            &["-v", "-u", "-c", "-r", "a", "f"],
+            &["-cruv", "a", "f"],
+            &["cruv", "a", "f"],
+            &["-vucr", "a", "f"],
+        ] {
+            let args = parse(words).unwrap_or_else(|e| panic!("{words:?}: {e}"));
+            assert!(args.mode.replace, "{words:?}");
+            assert!(
+                args.no_create_message && args.update_if_not_newer && args.verbose,
+                "{words:?}"
+            );
+            assert_eq!(args.operands, ["a", "f"], "{words:?}");
+        }
+    }
+
+    // The key without its '-', as build systems write it.
+    #[test]
+    fn the_traditional_key_needs_no_hyphen() {
+        for (key, mode) in [
+            ("cr", "r"),
+            ("rcs", "r"),
+            ("cru", "r"),
+            ("cq", "q"),
+            ("t", "t"),
+        ] {
+            let args = parse(&[key, "lib.a", "x.o"]).unwrap_or_else(|e| panic!("{key}: {e}"));
+            assert_eq!(args.mode.replace, mode == "r", "{key}");
+            assert_eq!(args.mode.quick_append, mode == "q", "{key}");
+            assert_eq!(args.mode.list, mode == "t", "{key}");
+        }
+        // A first word that is not all letters, or has no mode letter, is
+        // an operand, and the mode is then missing.
+        assert_eq!(
+            refusal(&["lib.a", "x.o"]),
+            Some(ErrorKind::MissingRequiredArgument)
+        );
+        assert_eq!(
+            refusal(&["cv", "lib.a"]),
+            Some(ErrorKind::MissingRequiredArgument)
+        );
+    }
+
+    // -a, -b and -i take the first operand as the posname.
+    #[test]
+    fn operands_are_posname_archive_files() {
+        assert_eq!(
+            operands(&["-t", "arc", "f1", "f2"]),
+            Ok((None, "arc".into(), vec!["f1".into(), "f2".into()]))
+        );
+        for words in [
+            &["-r", "-a", "pos", "arc", "f"][..],
+            &["-ra", "pos", "arc", "f"],
+            &["-r", "-b", "pos", "arc", "f"],
+            &["-ri", "pos", "arc", "f"],
+            &["rav", "pos", "arc", "f"],
+            &["-m", "-a", "pos", "arc", "f"],
+            &["-mb", "pos", "arc", "f"],
+        ] {
+            assert_eq!(
+                operands(words),
+                Ok((Some("pos".into()), "arc".into(), vec!["f".into()])),
+                "{words:?}"
+            );
+        }
+        assert_eq!(
+            operands(&["-m", "-a", "pos", "arc"]),
+            Ok((Some("pos".into()), "arc".into(), vec![]))
+        );
+    }
+
+    // An operand the options call for and the command line lacks is a usage
+    // error -- for every mode. `ar -m` used to index an empty list.
+    #[test]
+    fn a_missing_operand_is_a_usage_error() {
+        for mode in ["-d", "-m", "-p", "-q", "-r", "-t", "-x"] {
+            assert_eq!(
+                operands(&[mode]),
+                Err("missing archive operand".to_string()),
+                "{mode}"
+            );
+        }
+        for words in [&["-r", "-a"][..], &["-m", "-b"], &["-m", "-i"]] {
+            assert_eq!(
+                operands(words),
+                Err("missing posname operand".to_string()),
+                "{words:?}"
+            );
+        }
+        assert_eq!(
+            operands(&["-r", "-a", "pos"]),
+            Err("missing archive operand".to_string())
+        );
+        // -r wants a file; the other modes do without.
+        assert_eq!(
+            operands(&["-r", "arc"]),
+            Err("no file operands specified".to_string())
+        );
+        assert_eq!(
+            operands(&["-r", "-a", "pos", "arc"]),
+            Err("no file operands specified".to_string())
+        );
+        for mode in ["-d", "-m", "-p", "-q", "-t", "-x"] {
+            assert_eq!(operands(&[mode, "arc"]), Ok((None, "arc".into(), vec![])));
+        }
+    }
+
+    #[test]
+    fn exactly_one_mode_is_given() {
+        assert_eq!(
+            refusal(&["-v", "arc"]),
+            Some(ErrorKind::MissingRequiredArgument)
+        );
+        assert_eq!(refusal(&[]), Some(ErrorKind::MissingRequiredArgument));
+        for words in [
+            &["-d", "-t", "arc"][..],
+            &["-rx", "arc", "f"],
+            &["-tt", "arc"],
+        ] {
+            assert_eq!(
+                refusal(words),
+                Some(ErrorKind::ArgumentConflict),
+                "{words:?}"
+            );
+        }
+    }
+
+    // Each mode takes the modifiers of its POSIX synopsis (and -s with -q
+    // and -r, for `ar rcs`), and refuses the rest.
+    #[test]
+    fn each_mode_takes_its_own_modifiers() {
+        let allowed = [
+            ('d', "v"),
+            ('m', "vabi"),
+            ('p', "vs"),
+            ('q', "csv"),
+            ('r', "csuvabi"),
+            ('t', "vs"),
+            ('x', "vsCT"),
+        ];
+        for (mode, modifiers) in allowed {
+            for modifier in "abicCsTuv".chars() {
+                let words = [format!("-{mode}"), format!("-{modifier}")];
+                let words = [&words[0], &words[1], "pos", "arc", "f"];
+                let expected =
+                    (!modifiers.contains(modifier)).then_some(ErrorKind::ArgumentConflict);
+                assert_eq!(refusal(&words), expected, "-{mode} -{modifier}");
+            }
+        }
+        // -a and -b (or -i) are one choice.
+        for words in [
+            &["-r", "-a", "-b", "p", "arc", "f"][..],
+            &["-mai", "p", "arc", "f"],
+        ] {
+            assert_eq!(
+                refusal(words),
+                Some(ErrorKind::ArgumentConflict),
+                "{words:?}"
+            );
+        }
+    }
 }

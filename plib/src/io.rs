@@ -196,6 +196,11 @@ fn open_parent(path: &Path) -> io::Result<(OwnedFd, CString)> {
     Ok((unsafe { OwnedFd::from_raw_fd(dirfd) }, name))
 }
 
+/// The most bytes handed to one `write` call, which bounds how long a
+/// caught signal waits for it: about a millisecond's copying.
+#[cfg(unix)]
+const WRITE_PIECE: usize = 1 << 20;
+
 /// Fill the temporary `tmp` with `bytes`, sync it, give it `mode`, and rename
 /// it over `name` in `dir`.
 #[cfg(unix)]
@@ -206,8 +211,19 @@ fn publish(
     bytes: &[u8],
     mode: Option<u32>,
 ) -> io::Result<()> {
-    tmp.file.write_all(bytes)?;
+    #[cfg(test)]
+    cleanup::test_hook::at(cleanup::test_hook::CREATED);
+    // In pieces, not one `write` of the lot. A signal that has a handler is
+    // delivered when the system call under way returns, and a `write` to a
+    // file is not cut short for it as it is for a signal that kills
+    // outright: one call for a large file would put the handler off -- and
+    // with it the user's interrupt -- until all of it had been copied.
+    for piece in bytes.chunks(WRITE_PIECE) {
+        tmp.file.write_all(piece)?;
+    }
     tmp.file.sync_all()?;
+    #[cfg(test)]
+    cleanup::test_hook::at(cleanup::test_hook::WRITTEN);
 
     // Before the rename, so the file is never visible at `path` under the
     // temporary's 0600.
@@ -220,17 +236,222 @@ fn publish(
         return Err(io::Error::last_os_error());
     }
     tmp.renamed = true;
+    #[cfg(test)]
+    cleanup::test_hook::at(cleanup::test_hook::RENAMED);
     Ok(())
 }
 
+/// Removing the temporary when a signal ends the process.
+///
+/// A temporary is unlinked when its [`TempAt`] is dropped, which a process
+/// killed by a signal never gets to: an interrupted `ar` left a partial
+/// `.tmpXXXXXX` beside the archive. POSIX names what a utility may do about
+/// that (XCU 1.4, ASYNCHRONOUS EVENTS): "catch the signal, perform some
+/// additional processing (such as deleting temporary files), restore the
+/// default signal action, and resignal itself." That is done here, for as
+/// long as a temporary exists and no longer. The signal is not blocked or
+/// put off: the process dies of it at once, by it, and its wait status says
+/// so.
+///
+/// Only a signal whose action is the default is caught. One the process
+/// was started ignoring (`nohup`) stays ignored, and one the utility has
+/// its own handler for stays the utility's -- which can call
+/// [`unlink_temporary_in_signal_handler`](super::unlink_temporary_in_signal_handler)
+/// itself.
+#[cfg(unix)]
+mod cleanup {
+    use std::os::fd::RawFd;
+    use std::ptr;
+    use std::sync::atomic::{AtomicI32, AtomicPtr, AtomicUsize, Ordering::SeqCst};
+    use std::sync::{Mutex, MutexGuard};
+
+    /// The signals that end a process and that a user or the system sends
+    /// to do so.
+    const SIGNALS: [libc::c_int; 4] = [libc::SIGINT, libc::SIGHUP, libc::SIGTERM, libc::SIGQUIT];
+
+    /// Held from arming to disarming: there is one temporary to remove at
+    /// a time, and one set of saved signal actions to put back. Never
+    /// touched by the handler.
+    static WRITER: Mutex<()> = Mutex::new(());
+
+    // What the handler removes: the name NAME in the directory DIRFD, if it
+    // is still the file open as TMPFD. NAME is null when there is nothing
+    // to remove; it is set last and cleared first, so that a handler which
+    // finds it set finds the other two in place.
+    static DIRFD: AtomicI32 = AtomicI32::new(-1);
+    static TMPFD: AtomicI32 = AtomicI32::new(-1);
+    static NAME: AtomicPtr<libc::c_char> = AtomicPtr::new(ptr::null_mut());
+    /// How many handlers are reading the three above this instant.
+    static IN_HANDLER: AtomicUsize = AtomicUsize::new(0);
+
+    /// The handler, installed for the signals that had the default action,
+    /// from creation until dropped; the actions it replaced are then put
+    /// back.
+    pub(super) struct Armed {
+        replaced: [Option<libc::sigaction>; SIGNALS.len()],
+        _writer: MutexGuard<'static, ()>,
+    }
+
+    impl Armed {
+        pub(super) fn new() -> Armed {
+            let writer = WRITER
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let mut replaced = [None; SIGNALS.len()];
+            for (slot, &signal) in replaced.iter_mut().zip(&SIGNALS) {
+                // SAFETY: plain C structures, for which all-zero is valid;
+                // `sigaction` reads `new` and writes `old`, both live.
+                unsafe {
+                    let mut old: libc::sigaction = std::mem::zeroed();
+                    // Ask first and install only over the default: an
+                    // ignored signal is not caught even for a moment.
+                    if libc::sigaction(signal, ptr::null(), &mut old) != 0
+                        || old.sa_sigaction != libc::SIG_DFL
+                    {
+                        continue;
+                    }
+                    let mut new: libc::sigaction = std::mem::zeroed();
+                    let handler: extern "C" fn(libc::c_int) = on_signal;
+                    new.sa_sigaction = handler as libc::sighandler_t;
+                    libc::sigemptyset(&mut new.sa_mask);
+                    if libc::sigaction(signal, &new, ptr::null_mut()) == 0 {
+                        *slot = Some(old);
+                    }
+                }
+            }
+            Armed {
+                replaced,
+                _writer: writer,
+            }
+        }
+    }
+
+    impl Drop for Armed {
+        fn drop(&mut self) {
+            for (old, &signal) in self.replaced.iter().zip(&SIGNALS) {
+                if let Some(old) = old {
+                    // SAFETY: `old` is the action `sigaction` reported.
+                    unsafe { libc::sigaction(signal, old, ptr::null_mut()) };
+                }
+            }
+        }
+    }
+
+    /// Tell the handler about the temporary `name` in the directory
+    /// `dirfd`, open as `tmpfd`. All three must stay as they are until
+    /// [`forget`] returns.
+    pub(super) fn watch(dirfd: RawFd, tmpfd: RawFd, name: *const libc::c_char) {
+        DIRFD.store(dirfd, SeqCst);
+        TMPFD.store(tmpfd, SeqCst);
+        NAME.store(name.cast_mut(), SeqCst);
+    }
+
+    /// Have the handler forget the temporary. On return no handler is
+    /// looking at the name or the descriptors, which may then be freed and
+    /// closed: one that began before this cleared the name is waited for,
+    /// and since it ends the process the wait does not return.
+    pub(super) fn forget() {
+        NAME.store(ptr::null_mut(), SeqCst);
+        while IN_HANDLER.load(SeqCst) != 0 {
+            std::thread::yield_now();
+        }
+    }
+
+    /// Unlink the temporary, if there is one and its name still refers to
+    /// the file that was created under it. After the rename the name is
+    /// gone, or is some other file's, and is left alone.
+    ///
+    /// Async-signal-safe: atomic loads, `fstat`, `fstatat` and `unlinkat`.
+    pub(super) fn unlink_in_handler() {
+        IN_HANDLER.fetch_add(1, SeqCst);
+        let name = NAME.load(SeqCst);
+        if !name.is_null() {
+            let (dirfd, tmpfd) = (DIRFD.load(SeqCst), TMPFD.load(SeqCst));
+            // SAFETY: `watch`'s caller keeps the name and the descriptors
+            // alive until `forget` has seen IN_HANDLER at zero; the stat
+            // buffers are plain C structures written by the calls.
+            unsafe {
+                let mut created: libc::stat = std::mem::zeroed();
+                let mut named: libc::stat = std::mem::zeroed();
+                if libc::fstat(tmpfd, &mut created) == 0
+                    && libc::fstatat(dirfd, name, &mut named, libc::AT_SYMLINK_NOFOLLOW) == 0
+                    && created.st_dev == named.st_dev
+                    && created.st_ino == named.st_ino
+                {
+                    libc::unlinkat(dirfd, name, 0);
+                }
+            }
+        }
+        IN_HANDLER.fetch_sub(1, SeqCst);
+    }
+
+    /// Remove the temporary, then die of `signal` as if it had never been
+    /// caught.
+    extern "C" fn on_signal(signal: libc::c_int) {
+        unlink_in_handler();
+        // SAFETY: all async-signal-safe. The signal is blocked while its
+        // handler runs, so the one raised here is delivered when it is
+        // unblocked, with the default action just restored.
+        unsafe {
+            libc::signal(signal, libc::SIG_DFL);
+            libc::raise(signal);
+            let mut this: libc::sigset_t = std::mem::zeroed();
+            libc::sigemptyset(&mut this);
+            libc::sigaddset(&mut this, signal);
+            libc::pthread_sigmask(libc::SIG_UNBLOCK, &this, ptr::null_mut());
+            // Not reached, unless the system discards the signal (as it
+            // does a default-action one sent to a namespace's init).
+            libc::_exit(128 + signal);
+        }
+    }
+
+    /// For the tests: raise a signal at a chosen point of a write.
+    #[cfg(test)]
+    pub(super) mod test_hook {
+        use std::sync::atomic::{AtomicI32, Ordering::SeqCst};
+
+        /// The temporary exists and is empty.
+        pub const CREATED: i32 = 1;
+        /// The temporary is written and synced.
+        pub const WRITTEN: i32 = 2;
+        /// The temporary has been renamed over the target.
+        pub const RENAMED: i32 = 3;
+
+        pub static STAGE: AtomicI32 = AtomicI32::new(0);
+        pub static SIGNAL: AtomicI32 = AtomicI32::new(0);
+
+        /// Raise SIGNAL if `stage` is the one chosen.
+        pub fn at(stage: i32) {
+            if STAGE.load(SeqCst) == stage {
+                // SAFETY: `raise` of a signal number the test chose.
+                unsafe { libc::raise(SIGNAL.load(SeqCst)) };
+            }
+        }
+    }
+}
+
+/// Unlink the temporary that [`write_atomic`] (or [`write_atomic_mode`], or
+/// [`write_atomic_named`]) is writing at this moment, if there is one. For
+/// the signal handler of a utility that catches a terminating signal
+/// itself: `write_atomic` leaves that signal to the utility, which then has
+/// the temporary to remove before it exits. Async-signal-safe.
+#[cfg(unix)]
+pub fn unlink_temporary_in_signal_handler() {
+    cleanup::unlink_in_handler();
+}
+
 /// A temporary file made with `mode` and `O_EXCL` under a fresh name in the
-/// directory `dir`, removed from it again when dropped unless it was renamed.
+/// directory `dir`, removed from it again when dropped unless it was renamed
+/// -- and, while it exists, when a signal ends the process (see `cleanup`).
 #[cfg(unix)]
 struct TempAt<'a> {
     dir: BorrowedFd<'a>,
     name: CString,
     file: fs::File,
     renamed: bool,
+    // Declared last, so dropped last: the handlers stay until the
+    // temporary is gone and its descriptor closed.
+    _armed: cleanup::Armed,
 }
 
 #[cfg(unix)]
@@ -253,16 +474,26 @@ impl<'a> TempAt<'a> {
             | libc::O_NOFOLLOW
             | libc::O_NOCTTY
             | libc::O_CLOEXEC;
+        // The handlers go in before the file exists, so that there is no
+        // moment at which the file is there and a signal would leave it. A
+        // signal in the few instructions between the `openat` returning and
+        // `watch` finds nothing to remove; signals are not put off to close
+        // that, since a blocked signal is a process that cannot be stopped.
+        let armed = cleanup::Armed::new();
         let fd = unsafe { libc::openat(dir.as_raw_fd(), name.as_ptr(), flags, mode) };
         if fd < 0 {
             return Err(io::Error::last_os_error());
         }
         let file = unsafe { fs::File::from_raw_fd(fd) };
+        // The name's bytes are on the heap and stay where they are when the
+        // `CString` moves into the `TempAt`.
+        cleanup::watch(dir.as_raw_fd(), fd, name.as_ptr());
         Ok(TempAt {
             dir,
             name,
             file,
             renamed: false,
+            _armed: armed,
         })
     }
 }
@@ -281,6 +512,10 @@ impl Drop for TempAt<'_> {
         if !self.renamed {
             unsafe { libc::unlinkat(self.dir.as_raw_fd(), self.name.as_ptr(), 0) };
         }
+        // After the unlink, so that a signal between the two finds the name
+        // gone rather than a file nobody will remove; and before the name
+        // is freed and the descriptor closed, as fields, below.
+        cleanup::forget();
     }
 }
 
@@ -806,5 +1041,199 @@ mod tests {
         distinct.sort();
         distinct.dedup();
         assert_eq!(distinct.len(), names.len(), "{names:?}");
+    }
+
+    /// The variable that tells a re-run of this test binary it is the child
+    /// of one of the signal tests, and what to do.
+    #[cfg(unix)]
+    const SIGNAL_CHILD: &str = "PLIB_WRITE_ATOMIC_SIGNAL_CHILD";
+
+    #[cfg(unix)]
+    const SIGNALS: [libc::c_int; 4] = [libc::SIGINT, libc::SIGHUP, libc::SIGTERM, libc::SIGQUIT];
+
+    /// The action in force for `signal`.
+    #[cfg(unix)]
+    fn signal_action(signal: libc::c_int) -> libc::sighandler_t {
+        unsafe {
+            let mut old: libc::sigaction = std::mem::zeroed();
+            assert_eq!(libc::sigaction(signal, std::ptr::null(), &mut old), 0);
+            old.sa_sigaction
+        }
+    }
+
+    /// Run the test `test` of this binary again as a child, told `task`
+    /// through [`SIGNAL_CHILD`]. Signal actions are per process, so each
+    /// case has a process to itself. The child starts with the default
+    /// action for the four signals -- whatever this process inherited --
+    /// except `ignored`, which it starts ignoring, as under `nohup`.
+    #[cfg(unix)]
+    fn signal_child(test: &str, task: &str, ignored: Option<libc::c_int>) -> std::process::Output {
+        use std::os::unix::process::CommandExt;
+        let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+        command
+            .args([test, "--exact", "--nocapture", "--test-threads=1"])
+            .env(SIGNAL_CHILD, task);
+        // SAFETY: `signal` is async-signal-safe, which is all that may run
+        // between fork and exec.
+        unsafe {
+            command.pre_exec(move || {
+                for signal in SIGNALS {
+                    let action = if Some(signal) == ignored {
+                        libc::SIG_IGN
+                    } else {
+                        libc::SIG_DFL
+                    };
+                    libc::signal(signal, action);
+                }
+                Ok(())
+            });
+        }
+        command.output().unwrap()
+    }
+
+    /// The names in `dir`, sorted.
+    #[cfg(unix)]
+    fn names_in(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        names
+    }
+
+    /// XCU 1.4, ASYNCHRONOUS EVENTS: a utility "may catch the signal,
+    /// perform some additional processing (such as deleting temporary
+    /// files), restore the default signal action, and resignal itself."
+    /// Killed while its temporary existed, `write_atomic` left the partial
+    /// file beside the target. Now the process dies of the signal as
+    /// before, at once, and leaves the target alone in its directory: with
+    /// its old contents if the signal came before the rename, and the new
+    /// ones after it.
+    #[cfg(unix)]
+    #[test]
+    fn write_atomic_removes_its_temporary_when_a_signal_ends_the_process() {
+        use cleanup::test_hook::{CREATED, RENAMED, SIGNAL, STAGE, WRITTEN};
+        use std::os::unix::process::ExitStatusExt;
+        use std::sync::atomic::Ordering::SeqCst;
+        const TEST: &str =
+            "io::tests::write_atomic_removes_its_temporary_when_a_signal_ends_the_process";
+
+        if let Some(task) = std::env::var_os(SIGNAL_CHILD) {
+            // The child: "<stage> <signal> <named|plain> <dir>".
+            let task = task.into_string().unwrap();
+            let mut words = task.splitn(4, ' ');
+            let stage: i32 = words.next().unwrap().parse().unwrap();
+            let signal: i32 = words.next().unwrap().parse().unwrap();
+            let named = words.next().unwrap() == "named";
+            let target = Path::new(words.next().unwrap()).join("target");
+            // SIGQUIT's default action dumps core: not here.
+            let no_core = libc::rlimit {
+                rlim_cur: 0,
+                rlim_max: 0,
+            };
+            unsafe { libc::setrlimit(libc::RLIMIT_CORE, &no_core) };
+            SIGNAL.store(signal, SeqCst);
+            STAGE.store(stage, SeqCst);
+            let written = if named {
+                write_atomic_named(&target, std::ffi::OsStr::new("named.tmp"), b"new", 0o644)
+            } else {
+                write_atomic(&target, b"new")
+            };
+            // Reached only if the signal did not end the process.
+            written.unwrap();
+            return;
+        }
+
+        for named in ["plain", "named"] {
+            for signal in SIGNALS {
+                for stage in [CREATED, WRITTEN, RENAMED] {
+                    let dir = crate::tmp::tempdir().unwrap();
+                    let target = dir.path().join("target");
+                    fs::write(&target, b"old").unwrap();
+                    let task = format!("{stage} {signal} {named} {}", dir.path().display());
+                    let out = signal_child(TEST, &task, None);
+                    let case = format!(
+                        "{named}, signal {signal}, stage {stage}: {}",
+                        String::from_utf8_lossy(&out.stderr)
+                    );
+                    assert_eq!(out.status.signal(), Some(signal), "{case}");
+                    assert_eq!(names_in(dir.path()), ["target"], "{case}");
+                    let expected: &[u8] = if stage == RENAMED { b"new" } else { b"old" };
+                    assert_eq!(fs::read(&target).unwrap(), expected, "{case}");
+                }
+            }
+        }
+    }
+
+    /// The handler is there only while a temporary is, and only for the
+    /// signals that had the default action: a signal the process ignores
+    /// stays ignored and the write goes through, a handler the caller
+    /// installed is the one that runs and is still installed afterwards,
+    /// and a write that fails puts back what it found as one that succeeds
+    /// does.
+    #[cfg(unix)]
+    #[test]
+    fn write_atomic_leaves_signal_actions_as_it_found_them() {
+        use cleanup::test_hook::{SIGNAL, STAGE, WRITTEN};
+        use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+        const TEST: &str = "io::tests::write_atomic_leaves_signal_actions_as_it_found_them";
+        static CAUGHT: AtomicBool = AtomicBool::new(false);
+        extern "C" fn callers_handler(_: libc::c_int) {
+            CAUGHT.store(true, SeqCst);
+        }
+
+        if let Some(task) = std::env::var_os(SIGNAL_CHILD) {
+            let task = task.into_string().unwrap();
+            let (kind, dir) = task.split_once(' ').unwrap();
+            let target = Path::new(dir).join("target");
+            let callers: extern "C" fn(libc::c_int) = callers_handler;
+            let callers = callers as libc::sighandler_t;
+            let mut expected = [libc::SIG_DFL; 4];
+            match kind {
+                // Started ignoring SIGHUP, which then arrives mid-write.
+                "ignored" => {
+                    expected[1] = libc::SIG_IGN;
+                    SIGNAL.store(libc::SIGHUP, SeqCst);
+                    STAGE.store(WRITTEN, SeqCst);
+                }
+                // The caller handles SIGINT, which then arrives mid-write.
+                "handled" => {
+                    unsafe { libc::signal(libc::SIGINT, callers) };
+                    expected[0] = callers;
+                    SIGNAL.store(libc::SIGINT, SeqCst);
+                    STAGE.store(WRITTEN, SeqCst);
+                }
+                // No signal; the write fails or succeeds.
+                "failed" | "succeeded" => {}
+                other => panic!("{other}"),
+            }
+            assert_eq!(SIGNALS.map(signal_action), expected, "before");
+
+            if kind == "failed" {
+                let missing = Path::new(dir).join("no-such-dir/target");
+                assert!(write_atomic(&missing, b"new").is_err());
+            } else {
+                write_atomic(&target, b"new").unwrap();
+                assert_eq!(fs::read(&target).unwrap(), b"new");
+            }
+            assert_eq!(SIGNALS.map(signal_action), expected, "after");
+            assert_eq!(CAUGHT.load(SeqCst), kind == "handled");
+            return;
+        }
+
+        for kind in ["ignored", "handled", "failed", "succeeded"] {
+            let dir = crate::tmp::tempdir().unwrap();
+            fs::write(dir.path().join("target"), b"old").unwrap();
+            let ignored = (kind == "ignored").then_some(libc::SIGHUP);
+            let out = signal_child(TEST, &format!("{kind} {}", dir.path().display()), ignored);
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            assert!(
+                out.status.success() && stdout.contains("1 passed"),
+                "{kind}: {stdout}{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert_eq!(names_in(dir.path()), ["target"], "{kind}");
+        }
     }
 }

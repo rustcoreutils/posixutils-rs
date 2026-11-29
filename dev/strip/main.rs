@@ -362,10 +362,12 @@ struct StrippedMember {
     gid: u32,
     mode: u32,
     data: Vec<u8>,
-    /// Symbol names exported by the stripped payload (text/data/TLS only).
-    /// Used to regenerate the `"/"` archive symbol-table member so the
-    /// resulting archive is still usable for link editing per POSIX 84371-84376.
-    symbols: Vec<String>,
+    /// Symbol names the member exports, as it is written: after stripping
+    /// for an ELF object, as found for an object of another format, and
+    /// `None` for a member that is no object file. Used to regenerate the
+    /// `"/"` archive symbol-table member so the resulting archive is still
+    /// usable for link editing per POSIX 84371-84376.
+    symbols: Option<Vec<Vec<u8>>>,
 }
 
 fn strip_archive(data: &[u8], opts: &Options, display: &str) -> StripResult {
@@ -410,7 +412,11 @@ fn strip_archive(data: &[u8], opts: &Options, display: &str) -> StripResult {
             let symbols = armap::member_symbols(&new_data);
             (new_data, symbols)
         } else {
-            (data, Vec::new())
+            // A member left as it is may still be an object, of a format
+            // strip does not rewrite, and the symbol table lists its
+            // symbols with the rest.
+            let symbols = armap::member_symbols(&data);
+            (data, symbols)
         };
         let mut member = StrippedMember {
             identifier: header.identifier().to_vec(),
@@ -430,66 +436,25 @@ fn strip_archive(data: &[u8], opts: &Options, display: &str) -> StripResult {
         members.push(member);
     }
 
-    // Emit: magic + "/" symbol-table member (regenerated per POSIX 84371-84376) +
-    // member-by-member { 60-byte header, payload, optional NUL pad to keep
-    // 2-byte alignment }.
-    let mut result = Vec::new();
-    result.write_all(plib::archive::MAGIC)?;
-
-    let infos: Vec<plib::archive::MemberInfo> = members
+    // The archive is written afresh: the "/" symbol table is regenerated
+    // from the stripped members (POSIX 84371-84376), and a name longer than
+    // the header's field goes into the "//" name table. The layout is
+    // plib's, shared with `ar`.
+    let written: Vec<plib::archive::Member<'_>> = members
         .iter()
-        .map(|m| plib::archive::MemberInfo {
-            size: m.data.len() as u64,
-            symbols: m.symbols.clone(),
+        .map(|m| plib::archive::Member {
+            name: &m.identifier,
+            mtime: m.mtime,
+            uid: m.uid.into(),
+            gid: m.gid.into(),
+            mode: m.mode.into(),
+            data: &m.data,
+            symbols: m.symbols.as_deref(),
         })
         .collect();
-
-    // #ST10: names longer than the 16-byte header field go into a System V
-    // "//" string-table member. The `ar` crate resolves long names on read, so
-    // truncating them here silently renamed members. Shared with `dev/ar.rs`
-    // through plib so both tools emit the same layout.
-    let mut names = plib::archive::NameTable::new();
-    for m in &members {
-        names.push(&m.identifier);
-    }
-
-    plib::archive::write_sysv_symtab(&mut result, &infos, names.member_bytes())?;
-    names.write(&mut result)?;
-
-    for (i, m) in members.iter().enumerate() {
-        write_member(&mut result, m, names.offset(i))?;
-    }
-
+    let mut result = Vec::new();
+    plib::archive::write_archive(&mut result, plib::archive::Layout::SysV, &written)?;
     Ok(result)
-}
-
-fn write_member(
-    w: &mut Vec<u8>,
-    m: &StrippedMember,
-    long_name_offset: Option<usize>,
-) -> Result<(), Box<dyn std::error::Error>> {
-    w.write_all(&plib::archive::format_name_field(
-        &m.identifier,
-        long_name_offset,
-    )?)?;
-    w.write_all(&plib::archive::pad_metadata_field::<12>(
-        &m.mtime.to_string(),
-    )?)?;
-    w.write_all(&plib::archive::pad_metadata_field::<6>(&m.uid.to_string())?)?;
-    w.write_all(&plib::archive::pad_metadata_field::<6>(&m.gid.to_string())?)?;
-    w.write_all(&plib::archive::pad_metadata_field::<8>(&format!(
-        "{:o}",
-        m.mode
-    ))?)?;
-    w.write_all(&plib::archive::pad_metadata_field::<10>(
-        &m.data.len().to_string(),
-    )?)?;
-    w.write_all(plib::archive::TERMINATOR)?;
-    w.write_all(&m.data)?;
-    if !m.data.len().is_multiple_of(2) {
-        w.write_all(b"\n")?;
-    }
-    Ok(())
 }
 
 fn is_elf(data: &[u8]) -> bool {

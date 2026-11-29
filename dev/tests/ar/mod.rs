@@ -1,0 +1,1241 @@
+//
+// Copyright (c) 2024-2026 Jeff Garzik
+//
+// This file is part of the posixutils-rs project covered under
+// the MIT License.  For the full license text, please see the LICENSE
+// file in the root directory of this project.
+// SPDX-License-Identifier: MIT
+//
+
+#[cfg(target_os = "linux")]
+use crate::c_compiler;
+use plib::testing::{run_test, run_test_with_checker, TestPlan};
+use std::fs;
+use std::process::Command;
+
+fn ar_compare_test(
+    args: &[&str],
+    stdout: &str,
+    stderr: &str,
+    correct_contents: &[u8],
+    previous_contents: &[u8],
+    result_file: &str,
+) {
+    run_test(TestPlan {
+        cmd: "ar".to_string(),
+        args: args.iter().map(|s| s.to_string()).collect(),
+        stdin_data: "".to_string(),
+        expected_out: stdout.to_string(),
+        expected_err: stderr.to_string(),
+        expected_exit_code: 0,
+    });
+    let result = fs::read(result_file).expect("could not open result file");
+    if previous_contents.is_empty() {
+        fs::remove_file(result_file).expect("could not remove result file");
+    } else {
+        fs::write(result_file, previous_contents).expect("could not reset result file");
+    }
+    assert_eq!(result, correct_contents);
+}
+
+/// Tests the ar command with the given arguments and expected output.
+/// It approximates equality by disregarding member metadata like date, uid, gid, and mode.
+/// It's used for tests where the exact metadata is not important, for example for replacing members.
+fn ar_compare_approx_test(
+    args: &[&str],
+    stdout: &str,
+    stderr: &str,
+    correct_contents: &[u8],
+    previous_contents: &[u8],
+    result_file: &str,
+) {
+    run_test(TestPlan {
+        cmd: "ar".to_string(),
+        args: args.iter().map(|s| s.to_string()).collect(),
+        stdin_data: "".to_string(),
+        expected_out: stdout.to_string(),
+        expected_err: stderr.to_string(),
+        expected_exit_code: 0,
+    });
+
+    let result = fs::read(result_file).expect("could not open result file");
+    if previous_contents.is_empty() {
+        fs::remove_file(result_file).expect("could not remove result file");
+    } else {
+        fs::write(result_file, previous_contents).expect("could not reset result file");
+    }
+    let archive = object::read::archive::ArchiveFile::parse(&*result).unwrap();
+    let correct_archive = object::read::archive::ArchiveFile::parse(correct_contents).unwrap();
+    for (entry, correct_entry) in archive.members().zip(correct_archive.members()) {
+        let entry = entry.unwrap();
+        let correct_entry = correct_entry.unwrap();
+
+        assert_eq!(entry.name(), correct_entry.name());
+        assert_eq!(entry.data(&*result), correct_entry.data(correct_contents));
+    }
+}
+
+fn ar_print_test(args: &[&str], stdout_bytes: &[u8]) {
+    run_test_with_checker(
+        TestPlan {
+            cmd: "ar".to_string(),
+            args: args.iter().map(|s| s.to_string()).collect(),
+            stdin_data: "".to_string(),
+            expected_out: "".to_string(),
+            expected_err: "".to_string(),
+            expected_exit_code: 0,
+        },
+        |_, output| {
+            assert!(output.status.success());
+            assert_eq!(output.stdout, stdout_bytes);
+        },
+    );
+}
+
+#[test]
+fn test_ar_delete_one() {
+    ar_compare_test(
+        &["-d", "tests/ar/delete_one.a", "lib3.o"],
+        "",
+        "",
+        include_bytes!("delete_one.correct.a"),
+        include_bytes!("delete_one.a"),
+        "tests/ar/delete_one.a",
+    );
+}
+
+#[test]
+fn test_ar_delete_multiple() {
+    ar_compare_test(
+        &[
+            "-d",
+            "tests/ar/delete_multiple.a",
+            "lib4.o",
+            "lib2.o",
+            "lib6.o",
+        ],
+        "",
+        "",
+        include_bytes!("delete_multiple.correct.a"),
+        include_bytes!("delete_multiple.a"),
+        "tests/ar/delete_multiple.a",
+    );
+}
+
+#[test]
+fn test_ar_delete_verbose() {
+    ar_compare_test(
+        &["-d", "-v", "tests/ar/delete_verbose.a", "lib1.o"],
+        "d - lib1.o\n",
+        "",
+        include_bytes!("delete_verbose.correct.a"),
+        include_bytes!("delete_verbose.a"),
+        "tests/ar/delete_verbose.a",
+    );
+}
+
+#[test]
+fn test_ar_move_to_end() {
+    ar_compare_test(
+        &["-m", "tests/ar/move_to_end.a", "lib4.o", "lib2.o"],
+        "",
+        "",
+        include_bytes!("move_to_end.correct.a"),
+        include_bytes!("move_to_end.a"),
+        "tests/ar/move_to_end.a",
+    );
+}
+
+#[test]
+fn test_ar_move_after() {
+    ar_compare_test(
+        &[
+            "-m",
+            "-a",
+            "lib3.o",
+            "tests/ar/move_after.a",
+            "lib2.o",
+            "lib4.o",
+        ],
+        "",
+        "",
+        include_bytes!("move_after.correct.a"),
+        include_bytes!("move_after.a"),
+        "tests/ar/move_after.a",
+    );
+}
+
+#[test]
+fn test_ar_move_before() {
+    ar_compare_test(
+        &[
+            "-m",
+            "-b",
+            "lib3.o",
+            "tests/ar/move_before.a",
+            "lib2.o",
+            "lib4.o",
+        ],
+        "",
+        "",
+        include_bytes!("move_before.correct.a"),
+        include_bytes!("move_before.a"),
+        "tests/ar/move_before.a",
+    );
+}
+
+// -p
+#[test]
+fn test_ar_print_all() {
+    ar_print_test(
+        &["-p", "tests/ar/print.a"],
+        include_bytes!("print_all.correct"),
+    );
+}
+
+#[test]
+fn test_ar_print_some() {
+    ar_print_test(
+        &["-p", "tests/ar/print.a", "lib1.o", "lib5.o", "lib2.o"],
+        include_bytes!("print_some.correct"),
+    );
+}
+
+#[test]
+fn test_ar_print_verbose() {
+    ar_print_test(
+        &["-p", "-v", "tests/ar/print.a"],
+        include_bytes!("print_verbose.correct"),
+    );
+}
+
+// -q
+#[test]
+fn test_ar_quick_append() {
+    ar_compare_approx_test(
+        &[
+            "-q",
+            "tests/ar/quick_append.a",
+            "tests/ar/lib2.o",
+            "tests/ar/lib6.o",
+        ],
+        "",
+        "",
+        include_bytes!("quick_append.correct.a"),
+        include_bytes!("quick_append.a"),
+        "tests/ar/quick_append.a",
+    );
+}
+
+#[test]
+fn test_ar_quick_append_create_archive() {
+    ar_compare_approx_test(
+        &[
+            "-q",
+            "tests/ar/quick_append_create.a",
+            "tests/ar/lib1.o",
+            "tests/ar/lib4.o",
+        ],
+        "",
+        "ar: creating tests/ar/quick_append_create.a\n",
+        include_bytes!("quick_append_create.correct.a"),
+        &[],
+        "tests/ar/quick_append_create.a",
+    )
+}
+
+#[test]
+fn test_ar_quick_append_create_archive_dont_report_creation() {
+    ar_compare_approx_test(
+        &[
+            "-q",
+            "-c",
+            "tests/ar/quick_append_create2.a",
+            "tests/ar/lib1.o",
+            "tests/ar/lib4.o",
+        ],
+        "",
+        "",
+        include_bytes!("quick_append_create.correct.a"),
+        &[],
+        "tests/ar/quick_append_create2.a",
+    )
+}
+
+#[test]
+fn test_ar_replace() {
+    ar_compare_approx_test(
+        &[
+            "-r",
+            "tests/ar/replace.a",
+            "tests/ar/lib7.o",
+            "tests/ar/lib8.o",
+        ],
+        "",
+        "",
+        include_bytes!("replace.correct.a"),
+        include_bytes!("replace.a"),
+        "tests/ar/replace.a",
+    );
+}
+
+#[test]
+fn test_ar_replace_verbose() {
+    ar_compare_approx_test(
+        &[
+            "-r",
+            "-v",
+            "tests/ar/replace_verbose.a",
+            "tests/ar/lib7.o",
+            "tests/ar/lib8.o",
+        ],
+        "r - tests/ar/lib7.o\nr - tests/ar/lib8.o\n",
+        "",
+        include_bytes!("replace.correct.a"),
+        include_bytes!("replace_verbose.a"),
+        "tests/ar/replace_verbose.a",
+    );
+}
+
+#[test]
+fn test_ar_replace_missing() {
+    ar_compare_approx_test(
+        &[
+            "-r",
+            "tests/ar/replace_missing.a",
+            "tests/ar/lib2.o",
+            "tests/ar/lib6.o",
+        ],
+        "",
+        "",
+        include_bytes!("replace_missing.correct.a"),
+        include_bytes!("replace_missing.a"),
+        "tests/ar/replace_missing.a",
+    );
+}
+
+#[test]
+fn test_ar_replace_missing_insert_before() {
+    ar_compare_approx_test(
+        &[
+            "-r",
+            "-b",
+            "lib3.o",
+            "tests/ar/replace_missing_insert_before.a",
+            "tests/ar/lib2.o",
+            "tests/ar/lib6.o",
+        ],
+        "",
+        "",
+        include_bytes!("replace_missing_insert_before.correct.a"),
+        include_bytes!("replace_missing_insert_before.a"),
+        "tests/ar/replace_missing_insert_before.a",
+    );
+}
+
+#[test]
+fn test_ar_replace_missing_insert_after() {
+    ar_compare_approx_test(
+        &[
+            "-r",
+            "-a",
+            "lib3.o",
+            "tests/ar/replace_missing_insert_after.a",
+            "tests/ar/lib2.o",
+            "tests/ar/lib6.o",
+        ],
+        "",
+        "",
+        include_bytes!("replace_missing_insert_after.correct.a"),
+        include_bytes!("replace_missing_insert_after.a"),
+        "tests/ar/replace_missing_insert_after.a",
+    );
+}
+
+#[test]
+fn test_ar_replace_missing_verbose() {
+    ar_compare_approx_test(
+        &[
+            "-r",
+            "-v",
+            "tests/ar/replace_missing_verbose.a",
+            "tests/ar/lib2.o",
+            "tests/ar/lib6.o",
+        ],
+        "a - tests/ar/lib2.o\na - tests/ar/lib6.o\n",
+        "",
+        include_bytes!("replace_missing.correct.a"),
+        include_bytes!("replace_missing_verbose.a"),
+        "tests/ar/replace_missing_verbose.a",
+    );
+}
+
+#[test]
+fn test_ar_replace_create_archive() {
+    ar_compare_approx_test(
+        &[
+            "-r",
+            "tests/ar/replace_create1.a",
+            "tests/ar/lib1.o",
+            "tests/ar/lib4.o",
+        ],
+        "",
+        "ar: creating tests/ar/replace_create1.a\n",
+        include_bytes!("replace_create.correct.a"),
+        &[],
+        "tests/ar/replace_create1.a",
+    );
+}
+
+#[test]
+fn test_ar_replace_create_archive_dont_report_creation() {
+    ar_compare_approx_test(
+        &[
+            "-r",
+            "-c",
+            "tests/ar/replace_create2.a",
+            "tests/ar/lib1.o",
+            "tests/ar/lib4.o",
+        ],
+        "",
+        "",
+        include_bytes!("replace_create.correct.a"),
+        &[],
+        "tests/ar/replace_create2.a",
+    );
+}
+
+#[test]
+fn test_ar_list() {
+    run_test(TestPlan {
+        cmd: "ar".to_string(),
+        args: vec!["-t".to_string(), "tests/ar/list.a".to_string()],
+        stdin_data: "".to_string(),
+        expected_out: "lib1.o\nlib4.o\nlib5.o\n".to_string(),
+        expected_err: "".to_string(),
+        expected_exit_code: 0,
+    });
+}
+
+#[test]
+fn test_ar_list_some() {
+    run_test(TestPlan {
+        cmd: "ar".to_string(),
+        args: vec![
+            "-t".to_string(),
+            "tests/ar/list.a".to_string(),
+            "lib4.o".to_string(),
+        ],
+        stdin_data: "".to_string(),
+        expected_out: "lib4.o\n".to_string(),
+        expected_err: "".to_string(),
+        expected_exit_code: 0,
+    });
+}
+
+// ELF-specific: the static function must be a local ELF symbol.
+#[cfg(target_os = "linux")]
+#[test]
+fn test_ar_index_lists_only_global_symbols() {
+    // The archive index listed static functions and tables too.
+    let dir = plib::tmp::TempDir::new().unwrap();
+    fs::write(
+        dir.path().join("s.c"),
+        "static int hidden(int x){return x*3;}\nint shown(int x){return hidden(x);}\n",
+    )
+    .unwrap();
+    assert!(c_compiler()
+        .current_dir(dir.path())
+        .args(["-O0", "-c", "-o", "s.o", "s.c"])
+        .status()
+        .expect("cc")
+        .success());
+    let arc = dir.path().join("lib.a");
+    assert!(Command::new(env!("CARGO_BIN_EXE_ar"))
+        .args(["-r", "-c", arc.to_str().unwrap()])
+        .arg(dir.path().join("s.o"))
+        .status()
+        .expect("ar")
+        .success());
+    let bytes = fs::read(&arc).unwrap();
+    let archive = object::read::archive::ArchiveFile::parse(&*bytes).unwrap();
+    let index: Vec<String> = archive
+        .symbols()
+        .unwrap()
+        .expect("archive must have a symbol index")
+        .map(|s| String::from_utf8_lossy(s.unwrap().name()).into_owned())
+        .collect();
+    assert_eq!(index, ["shown"]);
+}
+
+/// Run ar with `args`, asserting success and returning its stdout.
+fn ar_ok(args: &[&std::ffi::OsStr]) -> String {
+    let out = Command::new(env!("CARGO_BIN_EXE_ar"))
+        .args(args)
+        .output()
+        .expect("ar");
+    assert!(
+        out.status.success(),
+        "ar {:?}: {}",
+        args,
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8(out.stdout).unwrap()
+}
+
+// The traditional key form without a leading '-', as Makefiles, libtool and
+// automake's archiver-interface probe write it: `ar cr`, `ar cq`, `ar rcs`,
+// `ar cru`, `ar t`.
+#[test]
+fn test_ar_dashless_key() {
+    let dir = plib::tmp::TempDir::new().unwrap();
+    let lib1 = std::path::Path::new("tests/ar/lib1.o").as_os_str();
+    let lib4 = std::path::Path::new("tests/ar/lib4.o").as_os_str();
+    for key in ["cr", "cq", "rcs", "cru"] {
+        let arc = dir.path().join(format!("{key}.a"));
+        let arc = arc.as_os_str();
+        ar_ok(&[key.as_ref(), arc, lib1, lib4]);
+        assert_eq!(ar_ok(&["t".as_ref(), arc]), "lib1.o\nlib4.o\n", "{key}");
+        assert_eq!(ar_ok(&["-t".as_ref(), arc]), "lib1.o\nlib4.o\n", "{key}");
+    }
+}
+
+#[test]
+fn test_ar_tv_date_uses_mtime_not_age() {
+    // #A1: the archive date field is the member's mtime (Unix epoch), so
+    // `ar -tv` shows the real year, not 1970 (the old file-age bug).
+    use std::io::Write;
+    use std::time::{Duration, SystemTime};
+    let dir = plib::tmp::TempDir::new().unwrap();
+    let f = dir.path().join("member.txt");
+    {
+        let mut file = fs::File::create(&f).unwrap();
+        file.write_all(b"hello world payload").unwrap();
+        // 1_600_000_000 = 2020-09-13 UTC.
+        file.set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(1_600_000_000))
+            .unwrap();
+    }
+    let arc = dir.path().join("a.a");
+    let create = std::process::Command::new(env!("CARGO_BIN_EXE_ar"))
+        .args(["-r", "-c", arc.to_str().unwrap(), f.to_str().unwrap()])
+        .output()
+        .expect("run ar -r");
+    assert!(
+        create.status.success(),
+        "ar -r failed: {}",
+        String::from_utf8_lossy(&create.stderr)
+    );
+
+    let tv = std::process::Command::new(env!("CARGO_BIN_EXE_ar"))
+        .args(["-t", "-v", arc.to_str().unwrap()])
+        .env("TZ", "UTC")
+        .output()
+        .expect("run ar -t -v");
+    assert!(
+        tv.status.success(),
+        "ar -t -v failed: {}",
+        String::from_utf8_lossy(&tv.stderr)
+    );
+    let out = String::from_utf8_lossy(&tv.stdout);
+    assert!(
+        out.contains("2020"),
+        "ar -tv date must reflect the member mtime (2020): {}",
+        out
+    );
+    assert!(
+        !out.contains("1970"),
+        "ar -tv date must not show the 1970 file-age bug: {}",
+        out
+    );
+}
+
+/// The abbreviated month names in force under `LC_ALL=locale`, from the
+/// system's own locale data.
+///
+/// glibc falls back to the C locale, silently and with a zero exit status,
+/// when a locale is not installed -- so this cannot answer "is it installed",
+/// only "what does it render". The caller compares against C, which is the
+/// question that matters: a locale rendering a month the way C does can prove
+/// nothing about LC_TIME either way.
+fn abbreviated_months(locale: &str) -> Option<Vec<String>> {
+    let out = std::process::Command::new("locale")
+        .arg("abmon")
+        .env("LC_ALL", locale)
+        .output()
+        .ok()?;
+    let line = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    let months: Vec<String> = line.split(';').map(str::to_string).collect();
+    (months.len() == 12).then_some(months)
+}
+
+// #A7: `ar -tv` renders the member date through `plib::locale::strftime` with
+// "%b %e %H:%M %Y". `%b` is the one locale-sensitive conversion in that format,
+// so LC_TIME selects the month name. `test_ar_tv_date_uses_mtime_not_age` pins
+// TZ and the year but no LC_*, which is the gap this closes.
+//
+// Behind `posixutils_test_all`: it needs a locale beyond the C/POSIX pair,
+// which a stripped-down CI image need not have.
+#[test]
+#[cfg_attr(not(feature = "posixutils_test_all"), ignore)]
+fn test_ar_tv_date_follows_lc_time() {
+    use std::io::Write;
+    use std::time::{Duration, SystemTime};
+
+    // 1_600_000_000 is 2020-09-13 UTC, so the month is September.
+    const MTIME: u64 = 1_600_000_000;
+    const SEPTEMBER: usize = 8;
+
+    let c_months = abbreviated_months("C").expect("the C locale always resolves");
+    let candidates = ["fr_FR.UTF-8", "fr_FR.utf8", "de_DE.UTF-8", "de_DE.utf8"];
+    let Some((locale, months)) = candidates
+        .into_iter()
+        .filter_map(|name| abbreviated_months(name).map(|m| (name, m)))
+        .find(|(_, m)| m[SEPTEMBER] != c_months[SEPTEMBER])
+    else {
+        eprintln!("skipping: no installed locale renders September differently from C");
+        return;
+    };
+
+    let dir = plib::tmp::TempDir::new().unwrap();
+    let f = dir.path().join("member.txt");
+    {
+        let mut file = fs::File::create(&f).unwrap();
+        file.write_all(b"payload").unwrap();
+        file.set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(MTIME))
+            .unwrap();
+    }
+    let arc = dir.path().join("a.a");
+    let create = std::process::Command::new(env!("CARGO_BIN_EXE_ar"))
+        .args(["-r", "-c", arc.to_str().unwrap(), f.to_str().unwrap()])
+        .output()
+        .expect("run ar -r");
+    assert!(
+        create.status.success(),
+        "ar -r failed: {}",
+        String::from_utf8_lossy(&create.stderr)
+    );
+
+    let list = |lc: &str| -> String {
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_ar"))
+            .args(["-t", "-v", arc.to_str().unwrap()])
+            .env("TZ", "UTC")
+            .env("LC_ALL", lc)
+            .env("LC_TIME", lc)
+            .output()
+            .expect("run ar -t -v");
+        assert!(
+            out.status.success(),
+            "ar -t -v failed under {lc}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).to_string()
+    };
+
+    let in_c = list("C");
+    let localized = list(locale);
+
+    assert!(
+        in_c.contains(&c_months[SEPTEMBER]),
+        "under C the month must render as {:?}: {in_c}",
+        c_months[SEPTEMBER]
+    );
+    assert!(
+        localized.contains(&months[SEPTEMBER]),
+        "under {locale} the month must render as {:?}: {localized}",
+        months[SEPTEMBER]
+    );
+    assert_ne!(
+        in_c, localized,
+        "LC_TIME must change the rendering, not just be accepted"
+    );
+}
+
+#[test]
+fn test_ar_delete_matches_basename() {
+    // #A2: a file operand is matched to a member by its last pathname
+    // component, so `ar -d arc some/dir/foo.o` deletes the member `foo.o`.
+    let dir = plib::tmp::TempDir::new().unwrap();
+    let f = dir.path().join("foo.o");
+    fs::write(&f, b"member contents").unwrap();
+    let arc = dir.path().join("a.a");
+    assert!(std::process::Command::new(env!("CARGO_BIN_EXE_ar"))
+        .args(["-r", "-c", arc.to_str().unwrap(), f.to_str().unwrap()])
+        .output()
+        .expect("run ar -r")
+        .status
+        .success());
+
+    let del = std::process::Command::new(env!("CARGO_BIN_EXE_ar"))
+        .args(["-d", arc.to_str().unwrap(), "some/dir/foo.o"])
+        .output()
+        .expect("run ar -d");
+    assert!(
+        del.status.success(),
+        "ar -d failed: {}",
+        String::from_utf8_lossy(&del.stderr)
+    );
+
+    let bytes = fs::read(&arc).unwrap();
+    let archive = object::read::archive::ArchiveFile::parse(&*bytes).unwrap();
+    assert_eq!(
+        archive.members().count(),
+        0,
+        "the basename-matched member should have been deleted"
+    );
+}
+
+#[test]
+fn test_ar_bundled_mode_flags() {
+    // #A3: grouped mode+modifier flags like -rc/-tv/-dv must work (XBD 12.2).
+    let dir = plib::tmp::TempDir::new().unwrap();
+    let f = dir.path().join("m.o");
+    fs::write(&f, b"some object bytes").unwrap();
+    let arc = dir.path().join("b.a");
+
+    let create = std::process::Command::new(env!("CARGO_BIN_EXE_ar"))
+        .args(["-rc", arc.to_str().unwrap(), f.to_str().unwrap()])
+        .output()
+        .expect("run ar -rc");
+    assert!(
+        create.status.success(),
+        "ar -rc (bundled) must work: {}",
+        String::from_utf8_lossy(&create.stderr)
+    );
+
+    let tv = std::process::Command::new(env!("CARGO_BIN_EXE_ar"))
+        .args(["-tv", arc.to_str().unwrap()])
+        .output()
+        .expect("run ar -tv");
+    assert!(
+        tv.status.success(),
+        "ar -tv (bundled) must work: {}",
+        String::from_utf8_lossy(&tv.stderr)
+    );
+    assert!(String::from_utf8_lossy(&tv.stdout).contains("m.o"));
+
+    let dv = std::process::Command::new(env!("CARGO_BIN_EXE_ar"))
+        .args(["-dv", arc.to_str().unwrap(), "m.o"])
+        .output()
+        .expect("run ar -dv");
+    assert!(
+        dv.status.success(),
+        "ar -dv (bundled) must work: {}",
+        String::from_utf8_lossy(&dv.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&dv.stdout), "d - m.o\n");
+}
+
+/// Build an archive from `(name, contents)` pairs and return (dir, archive path).
+fn ar_make_archive(members: &[(&str, &[u8])]) -> (plib::tmp::TempDir, std::path::PathBuf) {
+    let dir = plib::tmp::TempDir::new().unwrap();
+    let mut argv = vec!["-r".to_string(), "-c".to_string()];
+    let arc = dir.path().join("a.a");
+    argv.push(arc.to_str().unwrap().to_string());
+    for (name, data) in members {
+        let p = dir.path().join(name);
+        fs::write(&p, data).unwrap();
+        argv.push(p.to_str().unwrap().to_string());
+    }
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_ar"))
+        .args(&argv)
+        .output()
+        .expect("run ar -rc");
+    assert!(
+        out.status.success(),
+        "ar -rc failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    (dir, arc)
+}
+
+#[test]
+fn test_ar_odd_length_member_roundtrip() {
+    // #A13: the header `size` field is the payload size; the 2-byte alignment
+    // pad is not part of the member. Counting the pad made `ar -x` write an
+    // extra trailing newline for every odd-length member.
+    let payload: &[u8] = b"odd";
+    assert_eq!(payload.len() % 2, 1, "fixture must be odd-length");
+    let (dir, arc) = ar_make_archive(&[("odd.txt", payload), ("even.txt", b"even")]);
+
+    let xdir = dir.path().join("x");
+    fs::create_dir(&xdir).unwrap();
+    let x = std::process::Command::new(env!("CARGO_BIN_EXE_ar"))
+        .args(["-x", arc.to_str().unwrap()])
+        .current_dir(&xdir)
+        .output()
+        .expect("run ar -x");
+    assert!(
+        x.status.success(),
+        "ar -x failed: {}",
+        String::from_utf8_lossy(&x.stderr)
+    );
+
+    let extracted = fs::read(xdir.join("odd.txt")).unwrap();
+    assert_eq!(
+        extracted,
+        payload,
+        "odd-length member must extract byte-identical (got {} bytes, want {})",
+        extracted.len(),
+        payload.len()
+    );
+    assert_eq!(fs::read(xdir.join("even.txt")).unwrap(), b"even");
+}
+
+#[test]
+fn test_ar_odd_length_member_size_field_excludes_pad() {
+    // #A13, at the byte level: the ASCII size field must read the payload
+    // length, with the pad newline following the payload uncounted.
+    let (_dir, arc) = ar_make_archive(&[("odd.txt", b"odd")]);
+    let raw = fs::read(&arc).unwrap();
+    let text = String::from_utf8_lossy(&raw);
+    let hdr = text
+        .find("odd.txt/")
+        .expect("member header must be present in the archive");
+    // Header layout after the 16-byte name: 12 date + 6 uid + 6 gid + 8 mode,
+    // then the 10-byte size field.
+    let size_at = hdr + 16 + 12 + 6 + 6 + 8;
+    let size_field = text[size_at..size_at + 10].trim();
+    assert_eq!(
+        size_field, "3",
+        "size field must be the unpadded payload length, got {:?}",
+        size_field
+    );
+}
+
+#[test]
+fn test_ar_repeated_rewrite_is_stable() {
+    // #A13: mis-counting the pad byte made each rewrite re-read the pad as
+    // payload, growing every odd-length member by one newline per pass.
+    let (dir, arc) = ar_make_archive(&[("odd.txt", b"odd")]);
+    let extra = dir.path().join("extra.txt");
+    fs::write(&extra, b"even").unwrap();
+
+    // Sample the size *before* the first rewrite: the pad byte is absorbed on
+    // pass one and the archive is stable thereafter, so a post-rewrite-only
+    // sample would miss the growth entirely.
+    let mut sizes = vec![fs::metadata(&arc).unwrap().len()];
+    for _ in 0..3 {
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_ar"))
+            .args(["-r", arc.to_str().unwrap(), extra.to_str().unwrap()])
+            .output()
+            .expect("run ar -r");
+        assert!(
+            out.status.success(),
+            "ar -r failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        sizes.push(fs::metadata(&arc).unwrap().len());
+    }
+    // extra.txt is added once on the first pass, so allow that one delta and
+    // require every later pass to be a no-op in size terms.
+    assert!(
+        sizes[1..].iter().all(|s| *s == sizes[1]),
+        "archive size must not grow across repeated rewrites: {:?}",
+        sizes
+    );
+
+    // The odd-length member must still be exactly its original payload.
+    let xdir = dir.path().join("x");
+    fs::create_dir(&xdir).unwrap();
+    let x = std::process::Command::new(env!("CARGO_BIN_EXE_ar"))
+        .args(["-x", arc.to_str().unwrap(), "odd.txt"])
+        .current_dir(&xdir)
+        .output()
+        .expect("run ar -x");
+    assert!(
+        x.status.success(),
+        "ar -x failed: {}",
+        String::from_utf8_lossy(&x.stderr)
+    );
+    assert_eq!(
+        fs::read(xdir.join("odd.txt")).unwrap(),
+        b"odd",
+        "odd-length member must survive repeated archive rewrites unchanged"
+    );
+}
+
+#[test]
+fn test_ar_list_missing_operand_names_the_operand() {
+    // #A14: `ar -t arc nosuch.o` must name the missing operand, not the
+    // archive (which exists and was read successfully).
+    let (_dir, arc) = ar_make_archive(&[("present.o", b"data")]);
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_ar"))
+        .args(["-t", arc.to_str().unwrap(), "nosuch.o"])
+        .output()
+        .expect("run ar -t");
+    assert!(!out.status.success(), "missing operand must fail");
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        err.contains("nosuch.o"),
+        "diagnostic must name the missing operand: {}",
+        err
+    );
+}
+
+#[test]
+fn test_ar_move_verbose() {
+    // #A5: ar -m -v reports each moved member as "m - <name>".
+    let dir = plib::tmp::TempDir::new().unwrap();
+    let a = dir.path().join("a.o");
+    let b = dir.path().join("b.o");
+    fs::write(&a, b"aaaa").unwrap();
+    fs::write(&b, b"bbbb").unwrap();
+    let arc = dir.path().join("mv.a");
+    assert!(std::process::Command::new(env!("CARGO_BIN_EXE_ar"))
+        .args([
+            "-rc",
+            arc.to_str().unwrap(),
+            a.to_str().unwrap(),
+            b.to_str().unwrap()
+        ])
+        .output()
+        .expect("ar -rc")
+        .status
+        .success());
+
+    let mv = std::process::Command::new(env!("CARGO_BIN_EXE_ar"))
+        .args(["-m", "-v", arc.to_str().unwrap(), "a.o"])
+        .output()
+        .expect("ar -m -v");
+    assert!(
+        mv.status.success(),
+        "ar -m -v failed: {}",
+        String::from_utf8_lossy(&mv.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&mv.stdout), "m - a.o\n");
+}
+
+#[test]
+fn test_ar_extract_long_name_truncation() {
+    // #A4: extracting a member whose name exceeds NAME_MAX errors by default
+    // and is truncated with -T. Build the long-name archive with the ar crate
+    // (a real file with a 300-byte name can't exist on disk).
+    let dir = plib::tmp::TempDir::new().unwrap();
+    let longname = format!("{}.o", "x".repeat(300));
+    let data = b"member-data";
+    let arc = dir.path().join("long.a");
+    {
+        let f = fs::File::create(&arc).unwrap();
+        let mut builder = ar::GnuBuilder::new(f, vec![longname.clone().into_bytes()]);
+        let header = ar::Header::new(longname.clone().into_bytes(), data.len() as u64);
+        builder.append(&header, &data[..]).unwrap();
+    }
+
+    // Without -T: error, no file created.
+    let no_t = std::process::Command::new(env!("CARGO_BIN_EXE_ar"))
+        .args(["-x", arc.to_str().unwrap()])
+        .current_dir(dir.path())
+        .output()
+        .expect("ar -x");
+    assert!(
+        !no_t.status.success(),
+        "extract of an over-long name must fail without -T"
+    );
+    assert!(
+        String::from_utf8_lossy(&no_t.stderr).contains("too long"),
+        "diagnostic should mention the name is too long: {}",
+        String::from_utf8_lossy(&no_t.stderr)
+    );
+
+    // With -T: name is truncated to NAME_MAX and the file is created.
+    let with_t = std::process::Command::new(env!("CARGO_BIN_EXE_ar"))
+        .args(["-x", "-T", arc.to_str().unwrap()])
+        .current_dir(dir.path())
+        .output()
+        .expect("ar -x -T");
+    assert!(
+        with_t.status.success(),
+        "extract with -T must succeed: {}",
+        String::from_utf8_lossy(&with_t.stderr)
+    );
+    // The first 255 bytes of the name are all 'x'.
+    let truncated = dir.path().join("x".repeat(255));
+    assert!(
+        truncated.exists(),
+        "the truncated-name file should have been created"
+    );
+}
+
+/// NTFS limits a name to 255 UTF-16 units, not bytes: a name of 100 CJK
+/// characters (300 bytes) fits, and `-T` cuts a longer one at a character.
+#[cfg(windows)]
+#[test]
+fn test_ar_extract_name_max_counts_characters_on_windows() {
+    let extract = |name: &str, truncate: bool| {
+        let dir = plib::tmp::TempDir::new().unwrap();
+        let arc = dir.path().join("cjk.a");
+        {
+            let f = fs::File::create(&arc).unwrap();
+            let mut builder = ar::GnuBuilder::new(f, vec![name.as_bytes().to_vec()]);
+            let header = ar::Header::new(name.as_bytes().to_vec(), 4);
+            builder.append(&header, &b"data"[..]).unwrap();
+        }
+        let mut args = vec!["-x"];
+        if truncate {
+            args.push("-T");
+        }
+        args.push(arc.to_str().unwrap());
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_ar"))
+            .args(&args)
+            .current_dir(dir.path())
+            .output()
+            .expect("ar -x");
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        dir
+    };
+
+    let fits = "\u{6f22}".repeat(100);
+    let dir = extract(&fits, false);
+    assert!(dir.path().join(&fits).exists(), "a 100-character name fits");
+
+    let long = "\u{6f22}".repeat(300);
+    let dir = extract(&long, true);
+    let cut = "\u{6f22}".repeat(255);
+    assert!(
+        dir.path().join(&cut).exists(),
+        "-T keeps 255 whole characters"
+    );
+}
+
+#[test]
+fn test_ar_long_member_name() {
+    // #A6: a member name longer than 15 bytes is stored via a "//" long-name
+    // table (POSIX: valid filenames must not be rejected), and round-trips
+    // through list/parse/extract.
+    let dir = plib::tmp::TempDir::new().unwrap();
+    let longname = "this_is_a_long_member_name.o"; // 28 bytes > 15
+    let f = dir.path().join(longname);
+    fs::write(&f, b"payload-bytes-here").unwrap();
+    let arc = dir.path().join("l.a");
+    let create = std::process::Command::new(env!("CARGO_BIN_EXE_ar"))
+        .args(["-rc", arc.to_str().unwrap(), f.to_str().unwrap()])
+        .output()
+        .expect("ar -rc");
+    assert!(
+        create.status.success(),
+        "ar -rc failed for a long name: {}",
+        String::from_utf8_lossy(&create.stderr)
+    );
+
+    // ar -t lists the full name.
+    let t = std::process::Command::new(env!("CARGO_BIN_EXE_ar"))
+        .args(["-t", arc.to_str().unwrap()])
+        .output()
+        .expect("ar -t");
+    assert!(t.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&t.stdout),
+        format!("{}\n", longname)
+    );
+
+    // The archive parses and the member name/data are preserved.
+    let bytes = fs::read(&arc).unwrap();
+    let archive = object::read::archive::ArchiveFile::parse(&*bytes).unwrap();
+    let m = archive.members().next().unwrap().unwrap();
+    assert_eq!(m.name(), longname.as_bytes());
+    assert_eq!(m.data(&*bytes).unwrap(), b"payload-bytes-here");
+
+    // Extract recreates the file under its full name.
+    let exdir = dir.path().join("ex");
+    fs::create_dir(&exdir).unwrap();
+    let x = std::process::Command::new(env!("CARGO_BIN_EXE_ar"))
+        .args(["-x", arc.to_str().unwrap()])
+        .current_dir(&exdir)
+        .output()
+        .expect("ar -x");
+    assert!(
+        x.status.success(),
+        "ar -x failed: {}",
+        String::from_utf8_lossy(&x.stderr)
+    );
+    assert_eq!(
+        fs::read(exdir.join(longname)).unwrap(),
+        b"payload-bytes-here"
+    );
+}
+
+#[test]
+fn test_ar_print_verbose_uses_operand_prefix() {
+    // #A8: with file operands, the -pv prefix is the operand, not the member.
+    let dir = plib::tmp::TempDir::new().unwrap();
+    let f = dir.path().join("m.o");
+    fs::write(&f, b"PAYLOAD").unwrap();
+    let arc = dir.path().join("p.a");
+    assert!(std::process::Command::new(env!("CARGO_BIN_EXE_ar"))
+        .args(["-rc", arc.to_str().unwrap(), f.to_str().unwrap()])
+        .output()
+        .expect("ar -rc")
+        .status
+        .success());
+
+    // Operand with a directory prefix; matches member m.o by basename.
+    let pv = std::process::Command::new(env!("CARGO_BIN_EXE_ar"))
+        .args(["-p", "-v", arc.to_str().unwrap(), "sub/m.o"])
+        .output()
+        .expect("ar -p -v");
+    assert!(pv.status.success());
+    let out = String::from_utf8_lossy(&pv.stdout);
+    assert!(
+        out.contains("<sub/m.o>"),
+        "the -pv prefix must be the operand, got: {}",
+        out
+    );
+    assert!(out.contains("PAYLOAD"));
+}
+
+// The set-user-ID bit is the subject; Windows has no such mode bit.
+#[cfg(unix)]
+#[test]
+fn test_ar_tv_shows_setuid_bit() {
+    // #A9: the -tv mode column renders setuid/setgid/sticky like ls.
+    use std::os::unix::fs::PermissionsExt;
+    let dir = plib::tmp::TempDir::new().unwrap();
+    let f = dir.path().join("s.o");
+    fs::write(&f, b"x").unwrap();
+    fs::set_permissions(&f, fs::Permissions::from_mode(0o4755)).unwrap();
+    let arc = dir.path().join("s.a");
+    assert!(std::process::Command::new(env!("CARGO_BIN_EXE_ar"))
+        .args(["-rc", arc.to_str().unwrap(), f.to_str().unwrap()])
+        .output()
+        .expect("ar -rc")
+        .status
+        .success());
+
+    let tv = std::process::Command::new(env!("CARGO_BIN_EXE_ar"))
+        .args(["-tv", arc.to_str().unwrap()])
+        .output()
+        .expect("ar -tv");
+    assert!(tv.status.success());
+    let out = String::from_utf8_lossy(&tv.stdout);
+    assert!(
+        out.contains("rwsr-xr-x"),
+        "setuid bit must render as 's': {}",
+        out
+    );
+}
+
+#[test]
+fn test_ar_replace_no_files_errors() {
+    // #A11: -r with no file operands is a clear error, not a silent no-op or a
+    // misleading "missing archive operand".
+    let dir = plib::tmp::TempDir::new().unwrap();
+    let arc = dir.path().join("r.a");
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_ar"))
+        .args(["-r", arc.to_str().unwrap()])
+        .output()
+        .expect("ar -r");
+    assert!(
+        !out.status.success(),
+        "ar -r with no file operands must error"
+    );
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("no file operands"),
+        "diagnostic should mention missing file operands: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+/// A one-member archive in the BSD layout, whose `#1/len` header puts the
+/// member's name -- any bytes at all -- in front of its data.
+fn ar_bsd_archive(name: &[u8], data: &[u8]) -> Vec<u8> {
+    fn field(v: &[u8], n: usize) -> Vec<u8> {
+        let mut f = v.to_vec();
+        f.resize(n, b' ');
+        f
+    }
+    let mut out = b"!<arch>\n".to_vec();
+    out.extend(field(format!("#1/{}", name.len()).as_bytes(), 16));
+    out.extend(field(b"0", 12));
+    out.extend(field(b"0", 6));
+    out.extend(field(b"0", 6));
+    out.extend(field(b"100644", 8));
+    out.extend(field((name.len() + data.len()).to_string().as_bytes(), 10));
+    out.extend(b"`\n");
+    out.extend(name);
+    out.extend(data);
+    if out.len() % 2 == 1 {
+        out.push(b'\n');
+    }
+    out
+}
+
+/// `ar -x` creates a member under the current directory, never elsewhere: a
+/// name that is a path out of it (`../`, absolute, or on Windows a drive, a
+/// stream or a device) is refused.
+#[test]
+fn test_ar_x_refuses_a_member_name_that_leaves_the_directory() {
+    let mut names = vec![
+        &b"../evil.o"[..],
+        b"/tmp/evil.o",
+        b"sub/evil.o",
+        b".",
+        b"..",
+    ];
+    if cfg!(windows) {
+        names.extend([&b"..\\evil.o"[..], b"C:evil.o", b"evil.o:stream"]);
+        // Device names, which open the device whatever the extension, and
+        // with the trailing dots and spaces Windows strips.
+        names.extend([
+            &b"CON"[..],
+            b"nul",
+            b"AUX.o",
+            b"COM1",
+            b"lpt9.txt",
+            b"PRN.",
+            b"NUL ",
+        ]);
+    }
+    for name in names {
+        let dir = plib::tmp::TempDir::new().unwrap();
+        let xdir = dir.path().join("x");
+        fs::create_dir(&xdir).unwrap();
+        fs::create_dir(xdir.join("sub")).unwrap();
+        let arc = dir.path().join("t.a");
+        fs::write(&arc, ar_bsd_archive(name, b"PAYLOAD\n")).unwrap();
+
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_ar"))
+            .args(["-x", arc.to_str().unwrap()])
+            .current_dir(&xdir)
+            .output()
+            .expect("run ar -x");
+        let shown = String::from_utf8_lossy(name);
+        assert!(!out.status.success(), "{shown}: ar -x must fail");
+        // Refused for its name -- not by some later failure to create it,
+        // which is all that stops a device name under Wine.
+        assert!(
+            String::from_utf8_lossy(&out.stderr)
+                .contains("member name is not a file name in the current directory"),
+            "{shown}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(!dir.path().join("evil.o").exists(), "{shown} escaped");
+        assert!(!xdir.join("sub/evil.o").exists(), "{shown} went into sub/");
+        assert!(!xdir.join("evil.o").exists(), "{shown} was written");
+    }
+}
+
+// A failed write of member contents to standard output is "ar: write error:
+// REASON", with the system's text for the error.
+#[cfg(target_os = "linux")]
+#[test]
+fn test_ar_print_write_error_on_full_device() {
+    let archive = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/ar/print.a");
+    plib::testing::assert_write_error_message_on_full_device("ar", &["-p", archive], b"", 1);
+    plib::testing::assert_write_error_message_on_full_device(
+        "ar",
+        &["-p", archive, "lib1.o"],
+        b"",
+        1,
+    );
+}
+
+// A failed write of the help text is a write error, not a silent success.
+#[cfg(target_os = "linux")]
+#[test]
+fn help_write_error_on_full_device() {
+    plib::testing::assert_write_error_message_on_full_device("ar", &["--help"], b"", 1);
+}

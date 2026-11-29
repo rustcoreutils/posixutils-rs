@@ -601,7 +601,7 @@ fn delete_cmd(args: &Args, operands: &Operands) -> ArResult<()> {
     for file in operands.files {
         if let Some(index) = archive.member_index(file) {
             if args.verbose {
-                println!("d - {}", file.to_string_lossy());
+                put_action(b'd', file)?;
             }
             archive.delete(index);
         }
@@ -635,7 +635,7 @@ fn move_cmd(args: &Args, operands: &Operands) -> ArResult<()> {
             .into());
         };
         if args.verbose {
-            println!("m - {}", file.to_string_lossy());
+            put_action(b'm', file)?;
         }
         // The posname is in the archive, and a move takes nothing out.
         match operands.posname.and_then(|p| archive.member_index(p)) {
@@ -649,14 +649,24 @@ fn move_cmd(args: &Args, operands: &Operands) -> ArResult<()> {
     Ok(())
 }
 
-/// The diagnostic for a failed write to standard output.
-fn write_error(e: std::io::Error) -> Box<dyn std::error::Error> {
-    format!(
-        "{}: {}",
-        gettext("write error"),
-        plib::diag::io_error_text(&e)
-    )
-    .into()
+/// Write `parts` to standard output, one after the other and as they are.
+///
+/// A file name is bytes and need not be text in any encoding, so a line
+/// that carries one is put together from bytes rather than formatted: what
+/// `ar -t` writes is then the member's name, which can be given back as an
+/// operand. A failed write is the common "write error" diagnostic.
+fn put(parts: &[&[u8]]) -> ArResult<()> {
+    let mut out = stdout().lock();
+    for part in parts {
+        out.write_all(part).map_err(diag::WriteError)?;
+    }
+    Ok(())
+}
+
+/// Write the line `"<letter> - <name>\n"` that -v gives for each file a
+/// mode acts on.
+fn put_action(letter: u8, name: &OsStr) -> ArResult<()> {
+    put(&[&[letter], b" - ", name.as_encoded_bytes(), b"\n"])
 }
 
 fn print_cmd(args: &Args, operands: &Operands) -> ArResult<()> {
@@ -666,9 +676,9 @@ fn print_cmd(args: &Args, operands: &Operands) -> ArResult<()> {
     if operands.files.is_empty() {
         for member in &archive.members {
             if args.verbose {
-                print!("\n<{}>\n\n", member.name.to_string_lossy());
+                put(&[b"\n<", member.name.as_encoded_bytes(), b">\n\n"])?;
             }
-            stdout().write_all(&member.data).map_err(write_error)?;
+            put(&[&member.data])?;
         }
         return Ok(());
     } else {
@@ -678,9 +688,9 @@ fn print_cmd(args: &Args, operands: &Operands) -> ArResult<()> {
                 if args.verbose {
                     // POSIX STDOUT 84476-84479 (#A8): when file operands are
                     // given, the prefix is the operand, not the member name.
-                    print!("\n<{}>\n\n", file.to_string_lossy());
+                    put(&[b"\n<", file.as_encoded_bytes(), b">\n\n"])?;
                 }
-                stdout().write_all(&member.data).map_err(write_error)?;
+                put(&[&member.data])?;
             } else {
                 diag::error(&format!(
                     "{}: {}",
@@ -743,12 +753,12 @@ fn replace_cmd(args: &Args, operands: &Operands) -> ArResult<()> {
                 }
             }
             if args.verbose {
-                println!("r - {}", file.to_string_lossy());
+                put_action(b'r', file)?;
             }
             archive.replace(index, member);
         } else {
             if args.verbose {
-                println!("a - {}", file.to_string_lossy());
+                put_action(b'a', file)?;
             }
             to_be_added.push(member);
         }
@@ -794,23 +804,23 @@ fn format_mode(mode: u64) -> String {
     String::from_utf8(s).unwrap()
 }
 
-fn list_member(member: &ArchiveMember, verbose: bool) {
+fn list_member(member: &ArchiveMember, verbose: bool) -> ArResult<()> {
+    let name = member.name.as_encoded_bytes();
+    if !verbose {
+        return put(&[name, b"\n"]);
+    }
     // Honor LC_TIME and TZ via libc strftime; chrono's format is locale-blind.
     let date =
         plib::locale::strftime(DATE_FORMAT, member.date as i64).unwrap_or_else(|_| String::new());
-    if verbose {
-        println!(
-            "{} {}/{} {} {} {}",
-            format_mode(member.mode),
-            member.uid,
-            member.gid,
-            member.size(),
-            date,
-            member.name.to_string_lossy()
-        );
-    } else {
-        println!("{}", member.name.to_string_lossy());
-    }
+    let details = format!(
+        "{} {}/{} {} {} ",
+        format_mode(member.mode),
+        member.uid,
+        member.gid,
+        member.size(),
+        date,
+    );
+    put(&[details.as_bytes(), name, b"\n"])
 }
 
 fn list_cmd(args: &Args, operands: &Operands) -> ArResult<()> {
@@ -819,12 +829,12 @@ fn list_cmd(args: &Args, operands: &Operands) -> ArResult<()> {
 
     if operands.files.is_empty() {
         for member in &archive.members {
-            list_member(member, args.verbose);
+            list_member(member, args.verbose)?;
         }
     } else {
         for file in operands.files {
             if let Some(index) = archive.member_index(file) {
-                list_member(archive.get_member(index), args.verbose);
+                list_member(archive.get_member(index), args.verbose)?;
             } else {
                 return Err(format!(
                     "{}: {}",
@@ -996,7 +1006,7 @@ fn extract_member(
         return Ok(());
     }
     if verbose {
-        println!("x - {}", out_name.to_string_lossy());
+        put_action(b'x', &out_name)?;
     }
     let mut out_file = std::fs::File::create(file_path)?;
     out_file.write_all(&member.data)?;

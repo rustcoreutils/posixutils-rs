@@ -1609,3 +1609,59 @@ fn test_ar_replaces_the_archive_keeping_its_mode() {
     assert_eq!(mode & 0o7777, 0o640);
     assert_eq!(ar_in_ok(dir.path(), &["-t", "other.a"]), b"a.txt\nb.txt\n");
 }
+
+// A file name is bytes, and ar writes it as it is. One that is not UTF-8
+// used to come out with U+FFFD in place of the bytes that were not, so that
+// what `ar -t` printed was not the member's name and could not be given
+// back as an operand.
+#[cfg(unix)]
+#[test]
+fn test_ar_writes_a_non_utf8_name_as_its_bytes() {
+    let dir = plib::tmp::TempDir::new().unwrap();
+    let name: &[u8] = b"f\xff.o";
+    if plib::testing::create_non_utf8(dir.path(), name, |p| fs::write(p, "x\n")).is_none() {
+        return;
+    }
+    let run = |args: &[&str], with_name: bool| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_ar"));
+        command
+            .args(args)
+            .current_dir(dir.path())
+            .env("LC_ALL", "C");
+        if with_name {
+            command.arg(plib::testing::os_bytes(name));
+        }
+        let out = command.output().expect("run ar");
+        assert!(
+            out.status.success() && out.stderr.is_empty(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        out.stdout
+    };
+
+    assert_eq!(run(&["-rcv", "n.a"], true), b"a - f\xff.o\n");
+    assert_eq!(run(&["-rv", "n.a"], true), b"r - f\xff.o\n");
+    assert_eq!(run(&["-t", "n.a"], false), b"f\xff.o\n");
+    assert_eq!(run(&["-t", "n.a"], true), b"f\xff.o\n");
+    assert!(run(&["-tv", "n.a"], false).ends_with(b" f\xff.o\n"));
+    assert_eq!(run(&["-pv", "n.a"], false), b"\n<f\xff.o>\n\nx\n");
+    assert_eq!(run(&["-pv", "n.a"], true), b"\n<f\xff.o>\n\nx\n");
+    assert_eq!(run(&["-mv", "n.a"], true), b"m - f\xff.o\n");
+
+    let out_dir = dir.path().join("out");
+    fs::create_dir(&out_dir).unwrap();
+    let extracted = Command::new(env!("CARGO_BIN_EXE_ar"))
+        .args(["-xv", "../n.a"])
+        .current_dir(&out_dir)
+        .output()
+        .expect("run ar");
+    assert_eq!(extracted.stdout, b"x - f\xff.o\n");
+    assert_eq!(
+        fs::read(out_dir.join(plib::testing::os_bytes(name))).unwrap(),
+        b"x\n"
+    );
+
+    assert_eq!(run(&["-dv", "n.a"], true), b"d - f\xff.o\n");
+    assert_eq!(run(&["-t", "n.a"], false), b"");
+}

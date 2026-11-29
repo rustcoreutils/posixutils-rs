@@ -1861,3 +1861,41 @@ fn test_ar_diagnostics_name_the_file_and_the_reason() {
     assert_eq!(out.status.code(), Some(1));
     fs::set_permissions(&closed, fs::Permissions::from_mode(0o755)).unwrap();
 }
+
+// -C: "Prevent extracted files from replacing like-named files in the file
+// system." The name was looked up and the file then created, as two steps:
+// a file appearing in between was truncated all the same, and the lookup
+// followed links, so that a link to nowhere counted as no file and its
+// target was created through it. The file is now created only if the name
+// is free, in one step.
+#[cfg(unix)]
+#[test]
+fn test_ar_extract_no_replace_leaves_what_is_there() {
+    use std::os::unix::fs::symlink;
+    let dir = ar_text_dir();
+    let out = dir.path().join("out");
+    fs::create_dir(&out).unwrap();
+    fs::write(out.join("a.txt"), "mine\n").unwrap();
+    symlink("../target", out.join("b.txt")).unwrap();
+
+    assert_eq!(ar_in_ok(&out, &["-x", "-C", "-v", "../base.a"]), b"");
+    assert_eq!(fs::read(out.join("a.txt")).unwrap(), b"mine\n");
+    assert!(fs::symlink_metadata(out.join("b.txt"))
+        .unwrap()
+        .file_type()
+        .is_symlink());
+    assert!(!dir.path().join("target").exists());
+
+    // A name that is free is extracted, and reported.
+    fs::remove_file(out.join("a.txt")).unwrap();
+    assert_eq!(ar_in_ok(&out, &["-xCv", "../base.a"]), b"x - a.txt\n");
+    assert_eq!(fs::read(out.join("a.txt")).unwrap(), b"alpha\n");
+
+    // Without -C the file is replaced.
+    fs::write(out.join("a.txt"), "mine\n").unwrap();
+    assert_eq!(
+        ar_in_ok(&out, &["-xv", "../base.a", "a.txt"]),
+        b"x - a.txt\n"
+    );
+    assert_eq!(fs::read(out.join("a.txt")).unwrap(), b"alpha\n");
+}

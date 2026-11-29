@@ -1092,14 +1092,26 @@ fn extract_member(
     }
 
     let file_path = Path::new(&out_name);
-    if file_path.exists() && dont_replace {
-        return Ok(());
+    let mut options = OpenOptions::new();
+    options.write(true);
+    if dont_replace {
+        // -C: create the file only if nothing has the name. Asked of the
+        // system in the one call, so that nothing can take the name between
+        // a look and the creation, and so that a name which is a symbolic
+        // link is taken, wherever the link leads.
+        options.create_new(true);
+    } else {
+        options.create(true).truncate(true);
     }
+    let mut file = match options.open(file_path) {
+        Ok(file) => file,
+        Err(e) if dont_replace && e.kind() == std::io::ErrorKind::AlreadyExists => return Ok(()),
+        Err(e) => return Err(io_path_error(file_path, &e)),
+    };
     if verbose {
         put_action(b'x', operand.unwrap_or(&out_name))?;
     }
-    std::fs::File::create(file_path)
-        .and_then(|mut file| file.write_all(&member.data))
+    file.write_all(&member.data)
         .map_err(|e| io_path_error(file_path, &e))
 }
 

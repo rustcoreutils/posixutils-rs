@@ -92,6 +92,9 @@ pub fn unregister_cleanup(path: &Path) {
 /// ONLY async-signal-safe operations — atomic loads from `CLEANUP_SLOTS`,
 /// `unlink`, and `_exit` — with no mutex acquisition or allocation.
 extern "C" fn sigint_cleanup_handler(_sig: libc::c_int) {
+    // A temporary `write_atomic` is writing is not in the slots below: it
+    // is that function's own, and it leaves SIGINT to this handler.
+    crate::io::unlink_temporary_in_signal_handler();
     for slot in CLEANUP_SLOTS.iter() {
         let p = slot.load(Ordering::Acquire);
         if !p.is_null() {

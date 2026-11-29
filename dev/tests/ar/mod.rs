@@ -1686,3 +1686,43 @@ fn test_ar_writes_a_non_utf8_name_as_its_bytes() {
     assert_eq!(run(&["-dv", "n.a"], true), b"d - f\xff.o\n");
     assert_eq!(run(&["-t", "n.a"], false), b"");
 }
+
+// POSIX STDOUT, 84487-84491 and 84516-84519: the name -t and -x -v write is
+// "the operand specified on the command line, if file operands were
+// specified", and the member's name only when there were none. They wrote
+// the member's name in both cases, where -p -v, -d -v and -r -v already
+// wrote the operand.
+#[cfg(unix)]
+#[test]
+fn test_ar_list_and_extract_name_the_operand() {
+    let dir = ar_text_dir();
+    assert_eq!(
+        ar_in_ok(dir.path(), &["-t", "base.a", "./a.txt", "sub/dir/b.txt"]),
+        b"./a.txt\nsub/dir/b.txt\n"
+    );
+    let long = String::from_utf8(ar_in_ok(dir.path(), &["-tv", "base.a", "./b.txt"])).unwrap();
+    assert!(long.ends_with(" ./b.txt\n"), "{long}");
+    assert!(long.starts_with("rw-"), "{long}");
+
+    let out_dir = dir.path().join("out");
+    fs::create_dir(&out_dir).unwrap();
+    assert_eq!(
+        ar_in_ok(
+            &out_dir,
+            &["-xv", "../base.a", "./a.txt", "elsewhere/b.txt"]
+        ),
+        b"x - ./a.txt\nx - elsewhere/b.txt\n"
+    );
+    // The files are created in the current directory under the members'
+    // names, whatever path the operand had.
+    assert_eq!(fs::read(out_dir.join("a.txt")).unwrap(), b"alpha\n");
+    assert_eq!(fs::read(out_dir.join("b.txt")).unwrap(), b"bravo\n");
+    assert!(!out_dir.join("elsewhere").exists());
+
+    // Without operands, the members' names.
+    assert_eq!(ar_in_ok(dir.path(), &["-t", "base.a"]), b"a.txt\nb.txt\n");
+    assert_eq!(
+        ar_in_ok(&out_dir, &["-xv", "../base.a"]),
+        b"x - a.txt\nx - b.txt\n"
+    );
+}

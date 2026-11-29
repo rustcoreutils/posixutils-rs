@@ -865,8 +865,11 @@ fn format_mode(mode: u64) -> String {
     String::from_utf8(s).unwrap()
 }
 
-fn list_member(member: &ArchiveMember, verbose: bool) -> ArResult<()> {
-    let name = member.name.as_encoded_bytes();
+/// Write the -t line for `member`, under the name `shown`: the operand that
+/// selected it when there were file operands, and its name in the archive
+/// when there were none (POSIX 84487-84491, 84498-84499).
+fn list_member(member: &ArchiveMember, shown: &OsStr, verbose: bool) -> ArResult<()> {
+    let name = shown.as_encoded_bytes();
     if !verbose {
         return put(&[name, b"\n"]);
     }
@@ -890,12 +893,12 @@ fn list_cmd(args: &Args, operands: &Operands) -> ArResult<()> {
 
     if operands.files.is_empty() {
         for member in &archive.members {
-            list_member(member, args.verbose)?;
+            list_member(member, &member.name, args.verbose)?;
         }
     } else {
         for file in operands.files {
             if let Some(index) = archive.member_index(file) {
-                list_member(archive.get_member(index), args.verbose)?;
+                list_member(archive.get_member(index), file, args.verbose)?;
             } else {
                 return Err(format!(
                     "{}: {}",
@@ -1028,8 +1031,12 @@ fn names_something_else(name: &OsStr) -> bool {
     })
 }
 
+/// Extract `member` into the current directory. `operand` is the file
+/// operand that selected it, if there were file operands: -v names that,
+/// and otherwise the file created (POSIX 84516-84519).
 fn extract_member(
     member: &ArchiveMember,
+    operand: Option<&OsStr>,
     dont_replace: bool,
     verbose: bool,
     allow_truncation: bool,
@@ -1067,7 +1074,7 @@ fn extract_member(
         return Ok(());
     }
     if verbose {
-        put_action(b'x', &out_name)?;
+        put_action(b'x', operand.unwrap_or(&out_name))?;
     }
     let mut out_file = std::fs::File::create(file_path)?;
     out_file.write_all(&member.data)?;
@@ -1082,6 +1089,7 @@ fn extract_cmd(args: &Args, operands: &Operands) -> ArResult<()> {
         for member in &archive.members {
             extract_member(
                 member,
+                None,
                 args.dont_replace_files,
                 args.verbose,
                 args.allow_truncation,
@@ -1092,6 +1100,7 @@ fn extract_cmd(args: &Args, operands: &Operands) -> ArResult<()> {
             if let Some(index) = archive.member_index(file) {
                 extract_member(
                     archive.get_member(index),
+                    Some(file),
                     args.dont_replace_files,
                     args.verbose,
                     args.allow_truncation,

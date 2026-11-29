@@ -240,10 +240,33 @@ struct ArchiveMember {
     uid: u64,
     gid: u64,
     mode: u64,
-    data: Vec<u8>,
-    /// The names the symbol table lists for the member; `None` when it is
-    /// not an object file.
-    symbols: Option<Vec<Vec<u8>>>,
+    contents: Contents,
+}
+
+/// A member's contents: a stretch of a buffer that the members share.
+///
+/// An archive is read into memory once, and each of its members is a
+/// stretch of what was read rather than a copy of it; a file being added
+/// is the whole of its own buffer. So listing a large archive holds it in
+/// memory once, not twice.
+#[derive(Default)]
+struct Contents {
+    buffer: std::rc::Rc<Vec<u8>>,
+    range: std::ops::Range<usize>,
+}
+
+impl Contents {
+    /// All of `data`.
+    fn whole(data: Vec<u8>) -> Self {
+        Contents {
+            range: 0..data.len(),
+            buffer: std::rc::Rc::new(data),
+        }
+    }
+
+    fn bytes(&self) -> &[u8] {
+        &self.buffer[self.range.clone()]
+    }
 }
 
 /// The error "PATH: REASON", which names the file a failure is about.
@@ -296,7 +319,6 @@ impl ArchiveMember {
         let name = file_path.file_name().unwrap().to_os_string();
 
         let (uid, gid, mode) = owner_and_mode(&file_metadata);
-        let symbols = member_symbols(&data);
 
         // The archive date field is the member's mtime as Unix epoch seconds
         // (#A1). The previous `t.elapsed()` stored the file's *age*, producing
@@ -314,9 +336,13 @@ impl ArchiveMember {
             uid,
             gid,
             mode,
-            data,
-            symbols,
+            contents: Contents::whole(data),
         })
+    }
+
+    /// The member's contents.
+    fn data(&self) -> &[u8] {
+        self.contents.bytes()
     }
 
     /// The member's size in bytes: what the header records, and what the
@@ -325,7 +351,7 @@ impl ArchiveMember {
     /// kept, since a file that grows while it is read, or one of procfs's,
     /// has more bytes than it said.
     fn size(&self) -> u64 {
-        self.data.len() as u64
+        self.data().len() as u64
     }
 
     /// Whether the member is a Mach-O object file, which only Apple's
@@ -333,21 +359,25 @@ impl ArchiveMember {
     /// Darwin layout.
     fn is_macho(&self) -> bool {
         matches!(
-            object::FileKind::parse(&*self.data),
+            object::FileKind::parse(self.data()),
             Ok(object::FileKind::MachO32 | object::FileKind::MachO64)
         )
     }
 
-    /// The member as `plib::archive` writes it.
-    fn as_archive_member(&self) -> plib::archive::Member<'_> {
+    /// The member as `plib::archive` writes it, with `symbols` as the names
+    /// the symbol table lists for it.
+    fn as_archive_member<'a>(
+        &'a self,
+        symbols: Option<&'a [Vec<u8>]>,
+    ) -> plib::archive::Member<'a> {
         plib::archive::Member {
             name: self.name.as_encoded_bytes(),
             mtime: self.date,
             uid: self.uid,
             gid: self.gid,
             mode: self.mode,
-            data: &self.data,
-            symbols: self.symbols.as_deref(),
+            data: self.data(),
+            symbols,
         }
     }
 }
@@ -369,7 +399,7 @@ impl Archive {
     /// The archive in the file `path`, which must exist.
     fn read_from_file(path: &Path) -> ArResult<Self> {
         let (file_data, _) = read_regular_file(path).map_err(|e| io_path_error(path, &e))?;
-        Self::parse(path, &file_data)
+        Self::parse(path, file_data)
     }
 
     /// The archive in the file `path`, or an empty one when there is no
@@ -382,7 +412,7 @@ impl Archive {
     /// to start afresh.
     fn read_or_create(path: &Path, quiet: bool) -> ArResult<Self> {
         match read_regular_file(path) {
-            Ok((file_data, _)) => Self::parse(path, &file_data),
+            Ok((file_data, _)) => Self::parse(path, file_data),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 if !quiet {
                     eprintln!("ar: {} {}", gettext("creating"), path.display());
@@ -394,8 +424,11 @@ impl Archive {
     }
 
     /// The archive that is the contents `file_data` of the file `path`.
-    fn parse(path: &Path, file_data: &[u8]) -> ArResult<Self> {
+    /// The members are stretches of `file_data`, which they keep.
+    fn parse(path: &Path, file_data: Vec<u8>) -> ArResult<Self> {
         let malformed = || path_error(path, &gettext("malformed archive"));
+        let buffer = std::rc::Rc::new(file_data);
+        let file_data: &[u8] = &buffer;
         let parsed_archive = object::read::archive::ArchiveFile::parse(file_data)
             .map_err(|_| path_error(path, &gettext("file format not recognized")))?;
         // A thin archive names its members' files rather than holding them;
@@ -422,9 +455,11 @@ impl Archive {
             let raw = member.header();
             bsd_layout |= raw.is_some_and(|header| header.name.starts_with(b"#1/"));
 
-            let data = member.data(file_data).map_err(|_| malformed())?;
+            // Checked to lie within the file; then kept as where it lies.
+            member.data(file_data).map_err(|_| malformed())?;
+            let (offset, size) = member.file_range();
+            let range = offset as usize..(offset + size) as usize;
             let name = name_from_bytes(member.name());
-            let symbols = member_symbols(data);
 
             members.push(ArchiveMember {
                 name,
@@ -434,8 +469,10 @@ impl Archive {
                 gid: header_number(member.gid(), raw.map(|h| &h.gid[..])).ok_or_else(malformed)?,
                 mode: header_number(member.mode(), raw.map(|h| &h.mode[..]))
                     .ok_or_else(malformed)?,
-                data: data.to_vec(),
-                symbols,
+                contents: Contents {
+                    buffer: buffer.clone(),
+                    range,
+                },
             });
         }
         Ok(Archive {
@@ -465,10 +502,20 @@ impl Archive {
     /// Write the archive: its bytes are `plib::archive`'s to lay out, shared
     /// with `strip`.
     fn write<W: Write>(&self, writer: &mut W) -> ArResult<()> {
+        // What each member exports is found by reading it as an object
+        // file. That is done here, where the symbol table is written, and
+        // not where the archive is read: listing, printing and extracting
+        // need no symbol and parse no member.
+        let symbols: Vec<Option<Vec<Vec<u8>>>> = self
+            .members
+            .iter()
+            .map(|member| member_symbols(member.data()))
+            .collect();
         let members: Vec<plib::archive::Member<'_>> = self
             .members
             .iter()
-            .map(ArchiveMember::as_archive_member)
+            .zip(&symbols)
+            .map(|(member, symbols)| member.as_archive_member(symbols.as_deref()))
             .collect();
         plib::archive::write_archive(writer, self.layout(), &members)?;
         Ok(())
@@ -789,7 +836,7 @@ fn print_cmd(args: &Args, operands: &Operands) -> ArResult<()> {
             if args.verbose {
                 put(&[b"\n<", member.name.as_encoded_bytes(), b">\n\n"])?;
             }
-            put(&[&member.data])?;
+            put(&[member.data()])?;
         }
     } else {
         for file in operands.files {
@@ -800,7 +847,7 @@ fn print_cmd(args: &Args, operands: &Operands) -> ArResult<()> {
                     // given, the prefix is the operand, not the member name.
                     put(&[b"\n<", file.as_encoded_bytes(), b">\n\n"])?;
                 }
-                put(&[&member.data])?;
+                put(&[member.data()])?;
             } else {
                 diag::error(&not_in_archive(file));
             }
@@ -1117,7 +1164,7 @@ fn extract_member(
     if verbose {
         put_action(b'x', operand.unwrap_or(&out_name))?;
     }
-    file.write_all(&member.data)
+    file.write_all(member.data())
         .map_err(|e| io_path_error(file_path, &e))
 }
 

@@ -14,14 +14,16 @@
 //! ASCII member headers, optional `"/"` symbol-table member, optional `"//"`
 //! long-name string-table member — is the lingua franca on Linux/Unix.
 //!
-//! This module centralises the byte-layout of the optional `"/"` member so
-//! that `ar` (which generates archives from scratch) and `strip` (which
-//! rewrites archives after modifying members) emit identical output.
+//! This module owns the byte layout of an archive, so that `ar` (which
+//! builds archives) and `strip` (which rewrites them after changing members)
+//! emit identical output: [`write_archive`] takes the members in order and
+//! writes the whole file -- the `"/"` symbol table, the `"//"` name table,
+//! each member's header, data and alignment pad.
 //!
 //! Reading symbol names from object-file member payloads requires an
 //! object-file parser; callers do that with whatever parser they already
 //! use (the `object` crate is the typical choice in this repo) and pass
-//! the resulting [`MemberInfo`] list here for serialization.
+//! the names here in each [`Member`].
 
 use std::io::{self, Write};
 
@@ -34,28 +36,104 @@ pub const MAGIC: &[u8; 8] = b"!<arch>\n";
 /// The 2-byte terminator that follows every member header: `` "`\n" ``.
 pub const TERMINATOR: &[u8; 2] = b"`\n";
 
-/// Per-member info needed to emit a `"/"` symbol-table member.
-#[derive(Debug, Clone)]
-pub struct MemberInfo {
-    /// Payload size in bytes (the file size as written into the archive,
-    /// *before* any odd-byte newline padding).
-    pub size: u64,
-    /// Symbol names exported by this member (text/data/TLS symbols only).
-    /// Order is preserved in the emitted symbol-table member.
-    pub symbols: Vec<String>,
+/// One member of an archive to be written by [`write_archive`].
+#[derive(Debug, Clone, Copy)]
+pub struct Member<'a> {
+    /// The member's name: a file name, as bytes.
+    pub name: &'a [u8],
+    /// Last modification time, in seconds since the Epoch.
+    pub mtime: u64,
+    /// Owner user ID.
+    pub uid: u64,
+    /// Owner group ID.
+    pub gid: u64,
+    /// File mode, as `st_mode` has it.
+    pub mode: u64,
+    /// The member's contents. Its length is the size the header records.
+    pub data: &'a [u8],
+    /// The names the archive's symbol table lists for this member, in the
+    /// order they are to appear there.
+    pub symbols: &'a [String],
 }
 
-impl MemberInfo {
+/// What the `"/"` symbol table needs to know of a member: its size, which
+/// places the members after it, and its symbol names.
+#[derive(Debug, Clone, Copy)]
+struct MemberInfo<'a> {
+    /// Payload size in bytes (the file size as written into the archive,
+    /// *before* any odd-byte newline padding).
+    size: u64,
+    /// Symbol names exported by this member. Order is preserved in the
+    /// emitted symbol-table member.
+    symbols: &'a [String],
+}
+
+impl MemberInfo<'_> {
     /// Number of bytes the member's symbol names contribute to the
     /// symbol-table string region (each name plus a NUL terminator).
-    pub fn symbol_bytes(&self) -> u64 {
+    fn symbol_bytes(&self) -> u64 {
         self.symbols.iter().map(|s| s.len() as u64 + 1).sum()
     }
 }
 
+/// Write a whole archive: the magic, the `"/"` symbol table, the `"//"`
+/// long-name table when a name needs it, then each of `members` in order
+/// with its header, its data and the newline that keeps the next header on
+/// an even offset.
+///
+/// The pad byte follows the data and is not counted in the header's size
+/// field: a reader that counted it would hand the newline back as part of
+/// the member.
+pub fn write_archive<W: Write>(w: &mut W, members: &[Member<'_>]) -> io::Result<()> {
+    w.write_all(MAGIC)?;
+
+    let mut names = NameTable::new();
+    for member in members {
+        names.push(member.name);
+    }
+    let infos: Vec<MemberInfo<'_>> = members
+        .iter()
+        .map(|m| MemberInfo {
+            size: m.data.len() as u64,
+            symbols: m.symbols,
+        })
+        .collect();
+
+    // The offsets the symbol table records must allow for the "//" member
+    // sitting between it and the first file member.
+    write_sysv_symtab(w, &infos, names.member_bytes())?;
+    names.write(w)?;
+    for (i, member) in members.iter().enumerate() {
+        write_member_header(w, &format_name_field(member.name, names.offset(i))?, member)?;
+        w.write_all(member.data)?;
+        if !member.data.len().is_multiple_of(2) {
+            w.write_all(b"\n")?;
+        }
+    }
+    Ok(())
+}
+
+/// Write the 60-byte header of `member`, whose name field is `name_field`:
+/// the name, then the modification time, user ID and group ID in decimal,
+/// the mode in octal and the size in decimal, each left-justified in its
+/// field and padded with spaces, then the two-byte terminator.
+fn write_member_header<W: Write>(
+    w: &mut W,
+    name_field: &[u8; 16],
+    member: &Member<'_>,
+) -> io::Result<()> {
+    w.write_all(name_field)?;
+    w.write_all(&pad_metadata_field::<12>(&member.mtime.to_string())?)?;
+    w.write_all(&pad_metadata_field::<6>(&member.uid.to_string())?)?;
+    w.write_all(&pad_metadata_field::<6>(&member.gid.to_string())?)?;
+    w.write_all(&pad_metadata_field::<8>(&format!("{:o}", member.mode))?)?;
+    w.write_all(&pad_metadata_field::<10>(&member.data.len().to_string())?)?;
+    w.write_all(TERMINATOR)
+}
+
 /// Pad an ASCII metadata field with trailing spaces to fixed width `N`.
 /// Returns an error if `s` is longer than `N`.
-pub fn pad_metadata_field<const N: usize>(s: &str) -> io::Result<[u8; N]> {
+fn pad_metadata_field<const N: usize>(s: &str) -> io::Result<[u8; N]> {
     if s.len() > N {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -74,42 +152,30 @@ pub fn pad_metadata_field<const N: usize>(s: &str) -> io::Result<[u8; N]> {
 /// Longest member name that fits inline in the 16-byte header name field.
 /// The System V layout stores short names as `"<name>/"`, so one byte of the
 /// field is spent on the terminator.
-pub const MAX_INLINE_NAME: usize = 15;
+const MAX_INLINE_NAME: usize = 15;
 
 /// Builder for the System V `"//"` long-name string-table member.
 ///
 /// Member names longer than [`MAX_INLINE_NAME`] cannot fit the 16-byte header
 /// field. System V stores them in a dedicated `"//"` member as `"<name>/\n"`
 /// records, and the owning member's name field then carries `"/<offset>"`.
-/// Both `ar` (building archives) and `strip` (rewriting them) must agree on
-/// this layout, which is why it lives here rather than in either utility.
 ///
 /// Push every member name in archive order, then use [`NameTable::offset`]
-/// when writing each member header:
-///
-/// ```
-/// use plib::archive::NameTable;
-/// let mut names = NameTable::new();
-/// names.push(b"short.o");
-/// names.push(b"a_very_long_member_name.o");
-/// assert_eq!(names.offset(0), None);        // stored inline
-/// assert_eq!(names.offset(1), Some(0));     // stored in the "//" member
-/// assert!(!names.is_empty());
-/// ```
+/// when writing each member header.
 #[derive(Debug, Default, Clone)]
-pub struct NameTable {
+struct NameTable {
     table: Vec<u8>,
     offsets: Vec<Option<usize>>,
 }
 
 impl NameTable {
     /// Create an empty table.
-    pub fn new() -> Self {
+    fn new() -> Self {
         Self::default()
     }
 
     /// Record the next member's name, in archive order.
-    pub fn push(&mut self, name: &[u8]) {
+    fn push(&mut self, name: &[u8]) {
         if name.len() > MAX_INLINE_NAME {
             self.offsets.push(Some(self.table.len()));
             self.table.extend_from_slice(name);
@@ -121,12 +187,13 @@ impl NameTable {
 
     /// Offset into the `"//"` member for the `i`-th pushed name, or `None`
     /// when the name is short enough to be stored inline.
-    pub fn offset(&self, i: usize) -> Option<usize> {
+    fn offset(&self, i: usize) -> Option<usize> {
         self.offsets.get(i).copied().flatten()
     }
 
     /// True when no pushed name required the string table.
-    pub fn is_empty(&self) -> bool {
+    #[cfg(test)]
+    fn is_empty(&self) -> bool {
         self.table.is_empty()
     }
 
@@ -136,7 +203,7 @@ impl NameTable {
     /// Pass this as `prefix_bytes` to [`write_sysv_symtab`] so symbol-table
     /// offsets account for the `"//"` member sitting between the `"/"` member
     /// and the first file member.
-    pub fn member_bytes(&self) -> u64 {
+    fn member_bytes(&self) -> u64 {
         if self.table.is_empty() {
             0
         } else {
@@ -145,7 +212,7 @@ impl NameTable {
     }
 
     /// Write the `"//"` member. Writes nothing when the table is empty.
-    pub fn write<W: Write>(&self, w: &mut W) -> io::Result<()> {
+    fn write<W: Write>(&self, w: &mut W) -> io::Result<()> {
         if self.table.is_empty() {
             return Ok(());
         }
@@ -168,7 +235,7 @@ impl NameTable {
 ///
 /// `long_name_offset` comes from [`NameTable::offset`]: `None` stores the name
 /// inline as `"<name>/"`, `Some(off)` stores the reference `"/<off>"`.
-pub fn format_name_field(name: &[u8], long_name_offset: Option<usize>) -> io::Result<[u8; 16]> {
+fn format_name_field(name: &[u8], long_name_offset: Option<usize>) -> io::Result<[u8; 16]> {
     let mut field = [b' '; 16];
     match long_name_offset {
         Some(offset) => {
@@ -217,9 +284,9 @@ pub fn format_name_field(name: &[u8], long_name_offset: Option<usize>) -> io::Re
 /// any bytes between this member and the first file member — e.g. a `"//"`
 /// long-name string-table member — shifting the offsets so they stay correct;
 /// pass 0 when there is no such prefix.
-pub fn write_sysv_symtab<W: Write>(
+fn write_sysv_symtab<W: Write>(
     w: &mut W,
-    members: &[MemberInfo],
+    members: &[MemberInfo<'_>],
     prefix_bytes: u64,
 ) -> io::Result<()> {
     let symbol_count: u64 = members.iter().map(|m| m.symbols.len() as u64).sum();
@@ -240,7 +307,7 @@ pub fn write_sysv_symtab<W: Write>(
         MAGIC.len() as u64 + MEMBER_HEADER_SIZE + table_size as u64 + prefix_bytes;
 
     for member in members {
-        for symbol in &member.symbols {
+        for symbol in member.symbols {
             let off: u32 = next_member_offset.try_into().map_err(|_| {
                 io::Error::new(
                     io::ErrorKind::InvalidInput,
@@ -368,9 +435,10 @@ mod tests {
 
     #[test]
     fn one_member_one_symbol() {
-        let members = vec![MemberInfo {
+        let symbols = ["main".to_string()];
+        let members = [MemberInfo {
             size: 100,
-            symbols: vec!["main".to_string()],
+            symbols: &symbols,
         }];
         let mut out = Vec::new();
         write_sysv_symtab(&mut out, &members, 0).unwrap();
@@ -386,11 +454,61 @@ mod tests {
         assert_eq!(payload[13], 0); // pad byte
     }
 
+    /// A whole archive, byte for byte: the symbol table, the name table,
+    /// an odd-sized member with its pad, and a member whose name is in the
+    /// name table.
+    #[test]
+    fn whole_archive_layout() {
+        let symbols = ["sym".to_string()];
+        let members = [
+            Member {
+                name: b"odd.txt",
+                mtime: 1,
+                uid: 2,
+                gid: 3,
+                mode: 0o100644,
+                data: b"abc",
+                symbols: &[],
+            },
+            Member {
+                name: b"a_sixteen_byte_x",
+                mtime: 4,
+                uid: 5,
+                gid: 6,
+                mode: 0o100755,
+                data: b"wxyz",
+                symbols: &symbols,
+            },
+        ];
+        let mut out = Vec::new();
+        write_archive(&mut out, &members).unwrap();
+
+        let mut want = Vec::new();
+        want.extend(b"!<arch>\n");
+        // "/": one symbol, in the second member, whose header is at
+        // 8 + (60 + 12) + (60 + 18) + (60 + 3 + 1) = 222.
+        want.extend(b"/               0           0     0     0       12        `\n");
+        want.extend([0, 0, 0, 1, 0, 0, 0, 222]);
+        want.extend(b"sym\0");
+        want.extend(b"//                                              18        `\n");
+        want.extend(b"a_sixteen_byte_x/\n");
+        want.extend(b"odd.txt/        1           2     3     100644  3         `\n");
+        want.extend(b"abc\n");
+        want.extend(b"/0              4           5     6     100755  4         `\n");
+        want.extend(b"wxyz");
+        assert_eq!(
+            String::from_utf8_lossy(&out),
+            String::from_utf8_lossy(&want)
+        );
+        assert_eq!(out, want);
+    }
+
     #[test]
     fn member_info_symbol_bytes() {
+        let symbols = ["a".to_string(), "bc".to_string()];
         let m = MemberInfo {
             size: 0,
-            symbols: vec!["a".to_string(), "bc".to_string()],
+            symbols: &symbols,
         };
         assert_eq!(m.symbol_bytes(), 2 + 3); // "a\0" + "bc\0"
     }
@@ -400,14 +518,15 @@ mod tests {
         // Two members, the first one odd-sized. The symbol-table offset
         // for the second member's symbol must include the 1-byte newline
         // pad between member 0's payload and member 1's header.
-        let members = vec![
+        let (m0, m1) = (["m0".to_string()], ["m1".to_string()]);
+        let members = [
             MemberInfo {
                 size: 7, // odd → +1 pad byte before member 1's header
-                symbols: vec!["m0".to_string()],
+                symbols: &m0,
             },
             MemberInfo {
                 size: 10, // even
-                symbols: vec!["m1".to_string()],
+                symbols: &m1,
             },
         ];
         let mut out = Vec::new();

@@ -153,7 +153,8 @@ struct Args {
     command: Commands,
 }
 
-const MEMBER_HEADER_SIZE: u64 = 60;
+use plib::archive::MEMBER_HEADER_SIZE;
+
 const DATE_FORMAT: &str = "%b %e %H:%M %Y";
 
 type ArResult<T> = Result<T, Box<dyn std::error::Error>>;
@@ -243,29 +244,17 @@ impl ArchiveMember {
         self.data.len() as u64
     }
 
-    fn write<W: Write>(&self, writer: &mut W, long_name_offset: Option<usize>) -> ArResult<()> {
-        // format definition taken from: https://en.wikipedia.org/wiki/Ar_(Unix)
-
-        // Since we are using the System V (or GNU) archive format, the data section
-        // needs to be 2 byte aligned, if it isn't we add a newline as filler.
-        //
-        // #A13: the header `size` field is the *payload* size. The alignment pad
-        // written below is not part of the member and must not be counted, or
-        // every reader hands the pad byte back as data -- `ar -x` then writes a
-        // file one byte too long, and each rewrite appends another newline.
-        writer.write_all(&format_name_for_header(&self.name, long_name_offset)?)?;
-        writer.write_all(&pad_metadata_with_spaces::<12>(self.date.to_string())?)?;
-        writer.write_all(&pad_metadata_with_spaces::<6>(self.uid.to_string())?)?;
-        writer.write_all(&pad_metadata_with_spaces::<6>(self.gid.to_string())?)?;
-        writer.write_all(&pad_metadata_with_spaces::<8>(format!("{:o}", self.mode))?)?;
-        writer.write_all(&pad_metadata_with_spaces::<10>(self.size().to_string())?)?;
-        writer.write_all(&object::archive::TERMINATOR)?;
-        writer.write_all(&self.data)?;
-        if !self.data.len().is_multiple_of(2) {
-            writer.write_all(b"\n")?;
+    /// The member as `plib::archive` writes it.
+    fn as_archive_member(&self) -> plib::archive::Member<'_> {
+        plib::archive::Member {
+            name: self.name.as_encoded_bytes(),
+            mtime: self.date,
+            uid: self.uid,
+            gid: self.gid,
+            mode: self.mode,
+            data: &self.data,
+            symbols: &self.symbols,
         }
-
-        Ok(())
     }
 }
 
@@ -336,37 +325,15 @@ impl Archive {
         })
     }
 
+    /// Write the archive: its layout is `plib::archive`'s, shared with
+    /// `strip`.
     fn write<W: Write>(&self, writer: &mut W) -> ArResult<()> {
-        writer.write_all(&object::archive::MAGIC)?;
-
-        // Build the System V "//" long-name string table for any member name
-        // longer than 15 bytes (#A6). Shared with `strip` via plib so both
-        // tools emit the same layout (#ST10).
-        let mut names = plib::archive::NameTable::new();
-        for m in &self.members {
-            names.push(m.name.as_encoded_bytes());
-        }
-
-        // Member offsets recorded in the symbol table must account for the
-        // "//" member sitting between it and the first file member.
-        self.write_symbol_table(writer, names.member_bytes())?;
-        names.write(writer)?;
-        for (i, member) in self.members.iter().enumerate() {
-            member.write(writer, names.offset(i))?;
-        }
-        Ok(())
-    }
-
-    fn write_symbol_table<W: Write>(&self, writer: &mut W, prefix_bytes: u64) -> ArResult<()> {
-        let members: Vec<plib::archive::MemberInfo> = self
+        let members: Vec<plib::archive::Member<'_>> = self
             .members
             .iter()
-            .map(|m| plib::archive::MemberInfo {
-                size: m.size(),
-                symbols: m.symbols.clone(),
-            })
+            .map(ArchiveMember::as_archive_member)
             .collect();
-        plib::archive::write_sysv_symtab(writer, &members, prefix_bytes)?;
+        plib::archive::write_archive(writer, &members)?;
         Ok(())
     }
 
@@ -451,29 +418,6 @@ impl Archive {
     fn get_member(&self, index: usize) -> &ArchiveMember {
         &self.members[index]
     }
-}
-
-/// Generates a byte array of length N, from the input string padding it with spaces.
-/// If the input string is longer than N, an error is returned.
-fn pad_metadata_with_spaces<const N: usize>(s: String) -> ArResult<[u8; N]> {
-    if s.len() > N {
-        return Err(gettext("file metadata cannot fit into archive format").into());
-    }
-    let mut result = [b' '; N];
-    for (i, byte) in s.as_bytes().iter().enumerate() {
-        result[i] = *byte;
-    }
-    Ok(result)
-}
-
-/// Generates a byte array of length 16, from the input OsStr padding it with spaces.
-/// We use the System V (or GNU) archive format, which requires the name to be a maximum
-/// of 15 bytes, followed by a '/' character and space padding.
-fn format_name_for_header(name: &OsStr, long_name_offset: Option<usize>) -> ArResult<[u8; 16]> {
-    Ok(plib::archive::format_name_field(
-        name.as_encoded_bytes(),
-        long_name_offset,
-    )?)
 }
 
 /// A member name from the archive's bytes.

@@ -113,10 +113,20 @@ pub fn write_archive<W: Write>(w: &mut W, members: &[Member<'_>]) -> io::Result<
     Ok(())
 }
 
+/// The first user or group ID too wide for the header's six-character field.
+const ID_FIELD_LIMIT: u64 = 1_000_000;
+
 /// Write the 60-byte header of `member`, whose name field is `name_field`:
 /// the name, then the modification time, user ID and group ID in decimal,
 /// the mode in octal and the size in decimal, each left-justified in its
 /// field and padded with spaces, then the two-byte terminator.
+///
+/// A user or group ID of seven digits or more does not fit its field and is
+/// written modulo [`ID_FIELD_LIMIT`], as llvm-ar writes it. Nothing reads
+/// the IDs back but `ar -tv`, and the alternative is to refuse every file
+/// such a user owns -- on a host whose IDs come from a directory service,
+/// all of them. The size has no such reduction: a member too large for its
+/// field is an error.
 fn write_member_header<W: Write>(
     w: &mut W,
     name_field: &[u8; 16],
@@ -124,8 +134,12 @@ fn write_member_header<W: Write>(
 ) -> io::Result<()> {
     w.write_all(name_field)?;
     w.write_all(&pad_metadata_field::<12>(&member.mtime.to_string())?)?;
-    w.write_all(&pad_metadata_field::<6>(&member.uid.to_string())?)?;
-    w.write_all(&pad_metadata_field::<6>(&member.gid.to_string())?)?;
+    w.write_all(&pad_metadata_field::<6>(
+        &(member.uid % ID_FIELD_LIMIT).to_string(),
+    )?)?;
+    w.write_all(&pad_metadata_field::<6>(
+        &(member.gid % ID_FIELD_LIMIT).to_string(),
+    )?)?;
     w.write_all(&pad_metadata_field::<8>(&format!("{:o}", member.mode))?)?;
     w.write_all(&pad_metadata_field::<10>(&member.data.len().to_string())?)?;
     w.write_all(TERMINATOR)
@@ -501,6 +515,39 @@ mod tests {
             String::from_utf8_lossy(&want)
         );
         assert_eq!(out, want);
+    }
+
+    /// The header has six characters for a user or group ID. One that
+    /// needs more is written modulo 1000000, as llvm-ar writes it; refusing
+    /// it left `ar` unable to archive any file of a user whose ID has seven
+    /// digits.
+    #[test]
+    fn wide_user_and_group_ids_are_reduced_to_the_field() {
+        let member = Member {
+            name: b"f",
+            mtime: 0,
+            uid: 1_234_567,
+            gid: 2_000_000,
+            mode: 0o100644,
+            data: b"",
+            symbols: &[],
+        };
+        let mut out = Vec::new();
+        write_member_header(&mut out, &format_name_field(b"f", None).unwrap(), &member).unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&out),
+            "f/              0           2345670     100644  0         `\n"
+        );
+
+        // An ID that fits is written as it is.
+        let member = Member {
+            uid: 999_999,
+            gid: 1000,
+            ..member
+        };
+        let mut out = Vec::new();
+        write_member_header(&mut out, &format_name_field(b"f", None).unwrap(), &member).unwrap();
+        assert_eq!(&out[28..40], b"9999991000  ");
     }
 
     #[test]

@@ -153,8 +153,6 @@ struct Args {
     command: Commands,
 }
 
-use plib::archive::MEMBER_HEADER_SIZE;
-
 const DATE_FORMAT: &str = "%b %e %H:%M %Y";
 
 type ArResult<T> = Result<T, Box<dyn std::error::Error>>;
@@ -168,7 +166,6 @@ struct ArchiveMember {
     mode: u64,
     data: Vec<u8>,
     symbols: Vec<String>,
-    symbol_bytes: u64,
 }
 
 /// Open the file `path` to read it whole, and say what it is. O_NONBLOCK
@@ -211,7 +208,6 @@ impl ArchiveMember {
 
         let (uid, gid, mode) = owner_and_mode(&file_metadata);
         let symbols = member_symbols(&data);
-        let symbol_bytes = symbols.iter().map(|s| s.len() as u64 + 1).sum::<u64>();
 
         // The archive date field is the member's mtime as Unix epoch seconds
         // (#A1). The previous `t.elapsed()` stored the file's *age*, producing
@@ -231,7 +227,6 @@ impl ArchiveMember {
             mode,
             data,
             symbols,
-            symbol_bytes,
         })
     }
 
@@ -267,9 +262,6 @@ enum InsertPosition {
 #[derive(Default)]
 struct Archive {
     members: Vec<ArchiveMember>,
-    symbol_count: u64,
-    symbol_bytes: u64,
-    archive_size: u64,
 }
 
 impl Archive {
@@ -290,9 +282,6 @@ impl Archive {
         let file_data = std::fs::read(path)?;
         let parsed_archive = object::read::archive::ArchiveFile::parse(&*file_data)?;
         let mut members = Vec::new();
-        let mut archive_symbol_count = 0;
-        let mut archive_symbol_bytes = 0;
-        let mut archive_size = 0;
 
         for member in parsed_archive.members() {
             let member = member.map_err(|_| gettext("invalid archive format"))?;
@@ -300,11 +289,6 @@ impl Archive {
             let data = member.data(&*file_data)?;
             let name = name_from_bytes(member.name());
             let symbols = member_symbols(data);
-
-            archive_symbol_count += symbols.len() as u64;
-            let symbol_bytes = member_symbol_bytes(&symbols);
-            archive_symbol_bytes += symbol_bytes;
-            archive_size += MEMBER_HEADER_SIZE + data.len() as u64;
 
             members.push(ArchiveMember {
                 name,
@@ -314,15 +298,9 @@ impl Archive {
                 mode: member.mode().ok_or(gettext("invalid archive format"))?,
                 data: data.to_vec(),
                 symbols,
-                symbol_bytes,
             });
         }
-        Ok(Archive {
-            members,
-            symbol_count: archive_symbol_count,
-            symbol_bytes: archive_symbol_bytes,
-            archive_size,
-        })
+        Ok(Archive { members })
     }
 
     /// Write the archive: its layout is `plib::archive`'s, shared with
@@ -338,25 +316,18 @@ impl Archive {
     }
 
     fn insert(&mut self, members: Vec<ArchiveMember>, position: InsertPosition) {
-        let added_bytes = members
-            .iter()
-            .map(|m| MEMBER_HEADER_SIZE + m.size())
-            .sum::<u64>();
-        self.archive_size += added_bytes;
-        self.symbol_count += members.iter().map(|m| m.symbols.len() as u64).sum::<u64>();
-        self.symbol_bytes += members.iter().map(|m| m.symbol_bytes).sum::<u64>();
-        let added_members = members.len() as u64;
+        let added_members = members.len();
         match position {
             InsertPosition::After(index) => {
                 // we need to reverse the members to insert them in the order they were given
                 let mut reversed = members;
                 reversed.reverse();
                 self.members.extend(reversed);
-                self.members[index + 1..].rotate_right(added_members as usize);
+                self.members[index + 1..].rotate_right(added_members);
             }
             InsertPosition::Before(index) => {
                 self.members.extend(members);
-                self.members[index..].rotate_right(added_members as usize);
+                self.members[index..].rotate_right(added_members);
             }
             InsertPosition::End => {
                 self.members.extend(members);
@@ -385,23 +356,10 @@ impl Archive {
     }
 
     fn replace(&mut self, pos: usize, member: ArchiveMember) {
-        let old_member = &self.members[pos];
-        self.symbol_bytes -= old_member.symbol_bytes;
-        self.symbol_count -= old_member.symbols.len() as u64;
-        self.archive_size -= MEMBER_HEADER_SIZE + old_member.size();
-
-        self.symbol_bytes += member.symbol_bytes;
-        self.symbol_count += member.symbols.len() as u64;
-        self.archive_size += MEMBER_HEADER_SIZE + member.size();
-
         self.members[pos] = member;
     }
 
     fn delete(&mut self, pos: usize) {
-        let member = &self.members[pos];
-        self.symbol_bytes -= member.symbol_bytes;
-        self.symbol_count -= member.symbols.len() as u64;
-        self.archive_size -= MEMBER_HEADER_SIZE + member.size();
         self.members.remove(pos);
     }
 
@@ -448,12 +406,6 @@ fn owner_and_mode(meta: &std::fs::Metadata) -> (u64, u64, u64) {
     const S_IFREG: u32 = 0o100000;
     let mode = S_IFREG | plib::perm::mode_of(&meta.permissions());
     (0, 0, mode as u64)
-}
-
-fn member_symbol_bytes(member_symbols: &[String]) -> u64 {
-    // we add 1 for the null terminator that is required for each symbol
-    // in the archives symbol table
-    member_symbols.iter().map(|s| s.len() as u64 + 1).sum()
 }
 
 fn delete_cmd(args: DeleteArgs) -> ArResult<()> {

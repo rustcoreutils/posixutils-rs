@@ -713,23 +713,13 @@ fn move_cmd(args: &Args, operands: &Operands) -> ArResult<()> {
 
     if let Some(posname) = operands.posname {
         if archive.member_index(posname).is_none() {
-            return Err(format!(
-                "{}: {}",
-                posname.to_string_lossy(),
-                gettext("No such file or directory")
-            )
-            .into());
+            return Err(not_in_archive(posname).into());
         }
     }
     for file in operands.files {
+        // A wrong operand stops -m before anything is written.
         let Some(index) = archive.member_index(file) else {
-            return Err(format!(
-                "{} {} {}",
-                gettext("no entry"),
-                file.to_string_lossy(),
-                gettext("in archive")
-            )
-            .into());
+            return Err(not_in_archive(file).into());
         };
         if args.verbose {
             put_action(b'm', file)?;
@@ -744,6 +734,16 @@ fn move_cmd(args: &Args, operands: &Operands) -> ArResult<()> {
 
     archive.save(archive_path)?;
     Ok(())
+}
+
+/// The text of the diagnostic for a file operand, or a posname, that names
+/// no member of the archive.
+fn not_in_archive(name: &OsStr) -> String {
+    format!(
+        "{}: {}",
+        name.to_string_lossy(),
+        gettext("not found in archive")
+    )
 }
 
 /// Write `parts` to standard output, one after the other and as they are.
@@ -788,11 +788,7 @@ fn print_cmd(args: &Args, operands: &Operands) -> ArResult<()> {
                 }
                 put(&[&member.data])?;
             } else {
-                diag::error(&format!(
-                    "{}: {}",
-                    file.to_string_lossy(),
-                    gettext("No such file or directory")
-                ));
+                diag::error(&not_in_archive(file));
             }
         }
     }
@@ -921,12 +917,9 @@ fn list_cmd(args: &Args, operands: &Operands) -> ArResult<()> {
             if let Some(index) = archive.member_index(file) {
                 list_member(archive.get_member(index), file, args.verbose)?;
             } else {
-                return Err(format!(
-                    "{}: {}",
-                    file.to_string_lossy(),
-                    gettext("No such file or directory")
-                )
-                .into());
+                // Reported, and counted as an error; the operands after it
+                // are still dealt with.
+                diag::error(&not_in_archive(file));
             }
         }
     }
@@ -1139,12 +1132,9 @@ fn extract_cmd(args: &Args, operands: &Operands) -> ArResult<()> {
                     args.allow_truncation,
                 )?;
             } else {
-                return Err(format!(
-                    "{}: {}",
-                    file.to_string_lossy(),
-                    gettext("No such file or directory")
-                )
-                .into());
+                // Reported, and counted as an error; the operands after it
+                // are still dealt with.
+                diag::error(&not_in_archive(file));
             }
         }
     }

@@ -2006,3 +2006,47 @@ fn test_ar_indexes_a_symbol_whose_name_is_not_utf8() {
         .expect("a symbol table")
         .any(|s| s.unwrap().name() == renamed));
 }
+
+// A file operand that names no member is reported, and the rest of the
+// operands are still dealt with; the exit status says an error occurred.
+// -p did that already. -t and -x stopped at the first such operand, leaving
+// the members named after it unlisted or unextracted.
+#[cfg(unix)]
+#[test]
+fn test_ar_carries_on_past_an_operand_not_in_the_archive() {
+    let dir = ar_text_dir();
+    let missing = "ar: nosuch.o: not found in archive\n";
+    let run = |cwd: &std::path::Path, args: &[&str]| {
+        let out = ar_in(cwd, args);
+        assert_eq!(out.status.code(), Some(1), "{args:?}");
+        assert_eq!(String::from_utf8_lossy(&out.stderr), missing, "{args:?}");
+        out.stdout
+    };
+
+    assert_eq!(
+        run(dir.path(), &["-t", "base.a", "a.txt", "nosuch.o", "b.txt"]),
+        b"a.txt\nb.txt\n"
+    );
+    assert_eq!(
+        run(dir.path(), &["-p", "base.a", "nosuch.o", "b.txt"]),
+        b"bravo\n"
+    );
+    let out_dir = dir.path().join("out");
+    fs::create_dir(&out_dir).unwrap();
+    assert_eq!(
+        run(
+            &out_dir,
+            &["-xv", "../base.a", "nosuch.o", "a.txt", "b.txt"]
+        ),
+        b"x - a.txt\nx - b.txt\n"
+    );
+    assert_eq!(fs::read(out_dir.join("b.txt")).unwrap(), b"bravo\n");
+
+    // -m changes the archive, and changes nothing when an operand is wrong.
+    let before = fs::read(dir.path().join("base.a")).unwrap();
+    assert_eq!(run(dir.path(), &["-m", "base.a", "a.txt", "nosuch.o"]), b"");
+    assert_eq!(fs::read(dir.path().join("base.a")).unwrap(), before);
+    let out = ar_in(dir.path(), &["-m", "-a", "nosuch.o", "base.a", "a.txt"]);
+    assert_eq!(String::from_utf8_lossy(&out.stderr), missing);
+    assert_eq!(fs::read(dir.path().join("base.a")).unwrap(), before);
+}

@@ -7,6 +7,8 @@
 // SPDX-License-Identifier: MIT
 //
 
+mod darwin;
+
 #[cfg(target_os = "linux")]
 use crate::c_compiler;
 use plib::testing::{run_test, run_test_with_checker, TestPlan};

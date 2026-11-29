@@ -165,7 +165,9 @@ struct ArchiveMember {
     gid: u64,
     mode: u64,
     data: Vec<u8>,
-    symbols: Vec<String>,
+    /// The names the symbol table lists for the member; `None` when it is
+    /// not an object file.
+    symbols: Option<Vec<String>>,
 }
 
 /// Open the file `path` to read it whole, and say what it is. O_NONBLOCK
@@ -239,6 +241,16 @@ impl ArchiveMember {
         self.data.len() as u64
     }
 
+    /// Whether the member is a Mach-O object file, which only Apple's
+    /// linker links -- and which it will take only from an archive in the
+    /// Darwin layout.
+    fn is_macho(&self) -> bool {
+        matches!(
+            object::FileKind::parse(&*self.data),
+            Ok(object::FileKind::MachO32 | object::FileKind::MachO64)
+        )
+    }
+
     /// The member as `plib::archive` writes it.
     fn as_archive_member(&self) -> plib::archive::Member<'_> {
         plib::archive::Member {
@@ -248,7 +260,7 @@ impl ArchiveMember {
             gid: self.gid,
             mode: self.mode,
             data: &self.data,
-            symbols: Some(&self.symbols),
+            symbols: self.symbols.as_deref(),
         }
     }
 }
@@ -262,6 +274,8 @@ enum InsertPosition {
 #[derive(Default)]
 struct Archive {
     members: Vec<ArchiveMember>,
+    /// Whether the archive was read in the BSD layout, which it then keeps.
+    bsd_layout: bool,
 }
 
 impl Archive {
@@ -282,9 +296,19 @@ impl Archive {
         let file_data = std::fs::read(path)?;
         let parsed_archive = object::read::archive::ArchiveFile::parse(&*file_data)?;
         let mut members = Vec::new();
+        // A BSD archive is known by its "__.SYMDEF" symbol table, or, when
+        // it has none, by a member whose name is stored in front of its
+        // data ("#1/<length>").
+        let mut bsd_layout = matches!(
+            parsed_archive.kind(),
+            object::read::archive::ArchiveKind::Bsd | object::read::archive::ArchiveKind::Bsd64
+        );
 
         for member in parsed_archive.members() {
             let member = member.map_err(|_| gettext("invalid archive format"))?;
+            bsd_layout |= member
+                .header()
+                .is_some_and(|header| header.name.starts_with(b"#1/"));
 
             let data = member.data(&*file_data)?;
             let name = name_from_bytes(member.name());
@@ -300,18 +324,39 @@ impl Archive {
                 symbols,
             });
         }
-        Ok(Archive { members })
+        Ok(Archive {
+            members,
+            bsd_layout,
+        })
     }
 
-    /// Write the archive: its layout is `plib::archive`'s, shared with
-    /// `strip`.
+    /// The format the archive is written in. POSIX leaves the format to
+    /// the implementation but requires an archive of object files to be
+    /// usable for link editing (84366-84367), and a Mach-O object is linked
+    /// by Apple's linker, which reads the Darwin layout and no other. So an
+    /// archive holding a Mach-O object is written in that layout, and so is
+    /// one that was read in the BSD layout, which it keeps whatever is left
+    /// in it. Every other archive is System V.
+    ///
+    /// The choice follows the contents and not the host, so that the same
+    /// members give the same archive wherever it is built.
+    fn layout(&self) -> plib::archive::Layout {
+        if self.bsd_layout || self.members.iter().any(ArchiveMember::is_macho) {
+            plib::archive::Layout::Darwin
+        } else {
+            plib::archive::Layout::SysV
+        }
+    }
+
+    /// Write the archive: its bytes are `plib::archive`'s to lay out, shared
+    /// with `strip`.
     fn write<W: Write>(&self, writer: &mut W) -> ArResult<()> {
         let members: Vec<plib::archive::Member<'_>> = self
             .members
             .iter()
             .map(ArchiveMember::as_archive_member)
             .collect();
-        plib::archive::write_archive(writer, plib::archive::Layout::SysV, &members)?;
+        plib::archive::write_archive(writer, self.layout(), &members)?;
         Ok(())
     }
 

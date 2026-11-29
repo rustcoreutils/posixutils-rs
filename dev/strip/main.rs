@@ -362,10 +362,12 @@ struct StrippedMember {
     gid: u32,
     mode: u32,
     data: Vec<u8>,
-    /// Symbol names exported by the stripped payload (text/data/TLS only).
-    /// Used to regenerate the `"/"` archive symbol-table member so the
-    /// resulting archive is still usable for link editing per POSIX 84371-84376.
-    symbols: Vec<String>,
+    /// Symbol names exported by the stripped payload (text/data/TLS only),
+    /// or `None` for a member that was not stripped because it is not an
+    /// ELF object. Used to regenerate the `"/"` archive symbol-table member
+    /// so the resulting archive is still usable for link editing per POSIX
+    /// 84371-84376.
+    symbols: Option<Vec<String>>,
 }
 
 fn strip_archive(data: &[u8], opts: &Options, display: &str) -> StripResult {
@@ -410,7 +412,7 @@ fn strip_archive(data: &[u8], opts: &Options, display: &str) -> StripResult {
             let symbols = armap::member_symbols(&new_data);
             (new_data, symbols)
         } else {
-            (data, Vec::new())
+            (data, None)
         };
         let mut member = StrippedMember {
             identifier: header.identifier().to_vec(),
@@ -443,7 +445,7 @@ fn strip_archive(data: &[u8], opts: &Options, display: &str) -> StripResult {
             gid: m.gid.into(),
             mode: m.mode.into(),
             data: &m.data,
-            symbols: Some(&m.symbols),
+            symbols: m.symbols.as_deref(),
         })
         .collect();
     let mut result = Vec::new();

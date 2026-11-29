@@ -320,9 +320,9 @@ impl ArchiveMember {
 
         let (uid, gid, mode) = owner_and_mode(&file_metadata);
 
-        // The archive date field is the member's mtime as Unix epoch seconds
-        // (#A1). The previous `t.elapsed()` stored the file's *age*, producing
-        // dates near 1970-01-01 on `ar -tv` and breaking `ar -ru`.
+        // The archive's date field is the member's mtime in seconds since
+        // the Epoch -- not the file's age, which `ar -tv` would show as a
+        // date near 1970 and `ar -ru` would compare wrongly.
         let date = file_metadata
             .modified()
             .ok()
@@ -593,7 +593,7 @@ impl Archive {
 
     fn member_index(&self, name: &OsStr) -> Option<usize> {
         // POSIX 84379-84380: the comparison of a file operand to archive
-        // member names uses the LAST pathname component of the operand (#A2),
+        // member names uses the LAST pathname component of the operand,
         // so `ar -d arc sub/foo.o` matches the member `foo.o`.
         let basename = Path::new(name).file_name().unwrap_or(name);
         self.members
@@ -843,7 +843,7 @@ fn print_cmd(args: &Args, operands: &Operands) -> ArResult<()> {
             if let Some(index) = archive.member_index(file) {
                 let member = archive.get_member(index);
                 if args.verbose {
-                    // POSIX STDOUT 84476-84479 (#A8): when file operands are
+                    // POSIX STDOUT 84476-84479: when file operands are
                     // given, the prefix is the operand, not the member name.
                     put(&[b"\n<", file.as_encoded_bytes(), b">\n\n"])?;
                 }
@@ -928,8 +928,8 @@ fn format_mode(mode: u64) -> String {
     )
     .into_bytes();
 
-    // setuid / setgid / sticky bits, rendered in the exec positions like ls
-    // (#A9): lowercase when the exec bit is also set, uppercase otherwise.
+    // setuid / setgid / sticky bits, rendered in the exec positions like ls:
+    // lowercase when the exec bit is also set, uppercase otherwise.
     if mode & 0o4000 != 0 {
         s[2] = if s[2] == b'x' { b's' } else { b'S' };
     }
@@ -1116,7 +1116,7 @@ fn extract_member(
     verbose: bool,
     allow_truncation: bool,
 ) -> ArResult<()> {
-    // POSIX 84418-84421 (#A4): extracting a name longer than NAME_MAX is an
+    // POSIX 84418-84421: extracting a name longer than NAME_MAX is an
     // error by default; -T allows the name to be truncated to fit.
     let name_max = name_max_for_cwd();
     let out_name: OsString = if name_len(&member.name) > name_max {

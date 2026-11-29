@@ -527,7 +527,7 @@ fn test_ar_dashless_key() {
 
 #[test]
 fn test_ar_tv_date_uses_mtime_not_age() {
-    // #A1: the archive date field is the member's mtime (Unix epoch), so
+    // The archive date field is the member's mtime (Unix epoch), so
     // `ar -tv` shows the real year, not 1970 (the old file-age bug).
     use std::io::Write;
     use std::time::{Duration, SystemTime};
@@ -593,7 +593,7 @@ fn abbreviated_months(locale: &str) -> Option<Vec<String>> {
     (months.len() == 12).then_some(months)
 }
 
-// #A7: `ar -tv` renders the member date through `plib::locale::strftime` with
+// `ar -tv` renders the member date through `plib::locale::strftime` with
 // "%b %e %H:%M %Y". `%b` is the one locale-sensitive conversion in that format,
 // so LC_TIME selects the month name. `test_ar_tv_date_uses_mtime_not_age` pins
 // TZ and the year but no LC_*, which is the gap this closes.
@@ -677,7 +677,7 @@ fn test_ar_tv_date_follows_lc_time() {
 
 #[test]
 fn test_ar_delete_matches_basename() {
-    // #A2: a file operand is matched to a member by its last pathname
+    // A file operand is matched to a member by its last pathname
     // component, so `ar -d arc some/dir/foo.o` deletes the member `foo.o`.
     let dir = plib::tmp::TempDir::new().unwrap();
     let f = dir.path().join("foo.o");
@@ -711,7 +711,7 @@ fn test_ar_delete_matches_basename() {
 
 #[test]
 fn test_ar_bundled_mode_flags() {
-    // #A3: grouped mode+modifier flags like -rc/-tv/-dv must work (XBD 12.2).
+    // Grouped mode+modifier flags like -rc/-tv/-dv must work (XBD 12.2).
     let dir = plib::tmp::TempDir::new().unwrap();
     let f = dir.path().join("m.o");
     fs::write(&f, b"some object bytes").unwrap();
@@ -775,7 +775,7 @@ fn ar_make_archive(members: &[(&str, &[u8])]) -> (plib::tmp::TempDir, std::path:
 
 #[test]
 fn test_ar_odd_length_member_roundtrip() {
-    // #A13: the header `size` field is the payload size; the 2-byte alignment
+    // The header `size` field is the payload size; the 2-byte alignment
     // pad is not part of the member. Counting the pad made `ar -x` write an
     // extra trailing newline for every odd-length member.
     let payload: &[u8] = b"odd";
@@ -808,7 +808,7 @@ fn test_ar_odd_length_member_roundtrip() {
 
 #[test]
 fn test_ar_odd_length_member_size_field_excludes_pad() {
-    // #A13, at the byte level: the ASCII size field must read the payload
+    // At the byte level: the ASCII size field must read the payload
     // length, with the pad newline following the payload uncounted.
     let (_dir, arc) = ar_make_archive(&[("odd.txt", b"odd")]);
     let raw = fs::read(&arc).unwrap();
@@ -829,7 +829,7 @@ fn test_ar_odd_length_member_size_field_excludes_pad() {
 
 #[test]
 fn test_ar_repeated_rewrite_is_stable() {
-    // #A13: mis-counting the pad byte made each rewrite re-read the pad as
+    // Mis-counting the pad byte made each rewrite re-read the pad as
     // payload, growing every odd-length member by one newline per pass.
     let (dir, arc) = ar_make_archive(&[("odd.txt", b"odd")]);
     let extra = dir.path().join("extra.txt");
@@ -881,7 +881,7 @@ fn test_ar_repeated_rewrite_is_stable() {
 
 #[test]
 fn test_ar_list_missing_operand_names_the_operand() {
-    // #A14: `ar -t arc nosuch.o` must name the missing operand, not the
+    // `ar -t arc nosuch.o` must name the missing operand, not the
     // archive (which exists and was read successfully).
     let (_dir, arc) = ar_make_archive(&[("present.o", b"data")]);
     let out = std::process::Command::new(env!("CARGO_BIN_EXE_ar"))
@@ -899,7 +899,7 @@ fn test_ar_list_missing_operand_names_the_operand() {
 
 #[test]
 fn test_ar_move_verbose() {
-    // #A5: ar -m -v reports each moved member as "m - <name>".
+    // `ar -m -v` reports each moved member as "m - <name>".
     let dir = plib::tmp::TempDir::new().unwrap();
     let a = dir.path().join("a.o");
     let b = dir.path().join("b.o");
@@ -932,7 +932,7 @@ fn test_ar_move_verbose() {
 
 #[test]
 fn test_ar_extract_long_name_truncation() {
-    // #A4: extracting a member whose name exceeds NAME_MAX errors by default
+    // Extracting a member whose name exceeds NAME_MAX errors by default
     // and is truncated with -T. Build the long-name archive with the ar crate
     // (a real file with a 300-byte name can't exist on disk).
     let dir = plib::tmp::TempDir::new().unwrap();
@@ -1028,7 +1028,7 @@ fn test_ar_extract_name_max_counts_characters_on_windows() {
 
 #[test]
 fn test_ar_long_member_name() {
-    // #A6: a member name longer than 15 bytes is stored via a "//" long-name
+    // A member name longer than 15 bytes is stored via a "//" long-name
     // table (POSIX: valid filenames must not be rejected), and round-trips
     // through list/parse/extract.
     let dir = plib::tmp::TempDir::new().unwrap();
@@ -1085,7 +1085,7 @@ fn test_ar_long_member_name() {
 
 #[test]
 fn test_ar_print_verbose_uses_operand_prefix() {
-    // #A8: with file operands, the -pv prefix is the operand, not the member.
+    // With file operands, the -pv prefix is the operand, not the member.
     let dir = plib::tmp::TempDir::new().unwrap();
     let f = dir.path().join("m.o");
     fs::write(&f, b"PAYLOAD").unwrap();
@@ -1116,7 +1116,7 @@ fn test_ar_print_verbose_uses_operand_prefix() {
 #[cfg(unix)]
 #[test]
 fn test_ar_tv_shows_setuid_bit() {
-    // #A9: the -tv mode column renders setuid/setgid/sticky like ls.
+    // The -tv mode column renders setuid/setgid/sticky like ls.
     use std::os::unix::fs::PermissionsExt;
     let dir = plib::tmp::TempDir::new().unwrap();
     let f = dir.path().join("s.o");
@@ -1145,7 +1145,7 @@ fn test_ar_tv_shows_setuid_bit() {
 
 #[test]
 fn test_ar_replace_no_files_errors() {
-    // #A11: -r with no file operands is a clear error, not a silent no-op or a
+    // -r with no file operands is a clear error, not a silent no-op or a
     // misleading "missing archive operand".
     let dir = plib::tmp::TempDir::new().unwrap();
     let arc = dir.path().join("r.a");

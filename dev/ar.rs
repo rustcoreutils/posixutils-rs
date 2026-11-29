@@ -777,7 +777,6 @@ fn print_cmd(args: &Args, operands: &Operands) -> ArResult<()> {
             }
             put(&[&member.data])?;
         }
-        return Ok(());
     } else {
         for file in operands.files {
             if let Some(index) = archive.member_index(file) {

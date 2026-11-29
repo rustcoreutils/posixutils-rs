@@ -1899,3 +1899,60 @@ fn test_ar_extract_no_replace_leaves_what_is_there() {
     );
     assert_eq!(fs::read(out.join("a.txt")).unwrap(), b"alpha\n");
 }
+
+/// The names in the symbol table of the archive `path`; `None` when it has
+/// no table.
+fn ar_index_of(path: &std::path::Path) -> Option<Vec<String>> {
+    let bytes = fs::read(path).unwrap();
+    let archive = object::read::archive::ArchiveFile::parse(&*bytes).unwrap();
+    let symbols = archive.symbols().unwrap()?;
+    Some(
+        symbols
+            .map(|s| String::from_utf8_lossy(s.unwrap().name()).into_owned())
+            .collect(),
+    )
+}
+
+// -s: "Force the regeneration of the archive symbol table even if ar is not
+// invoked with an option that modifies the archive contents", for an
+// archive whose table was stripped or never written. With -p and no file
+// operands the archive was printed and the table left as it was: that
+// branch returned before reaching the regeneration.
+#[test]
+fn test_ar_s_regenerates_the_symbol_table() {
+    let lib1: &[u8] = include_bytes!("lib1.o");
+    let dir = plib::tmp::TempDir::new().unwrap();
+    // An archive of an object file with no symbol table, as another tool
+    // may leave it.
+    let without_table = |name: &str| {
+        let path = dir.path().join(name);
+        let file = fs::File::create(&path).unwrap();
+        let mut builder = ar::Builder::new(file);
+        let header = ar::Header::new(b"lib1.o".to_vec(), lib1.len() as u64);
+        builder.append(&header, lib1).unwrap();
+        path
+    };
+    let expected = ["factorial", "lib1_init", "print_factorial"];
+
+    for (name, args) in [
+        ("p.a", &["-p", "-s", "p.a"][..]),
+        ("p1.a", &["-ps", "p1.a", "lib1.o"]),
+        ("t.a", &["-ts", "t.a"]),
+        ("t1.a", &["-t", "-s", "t1.a", "lib1.o"]),
+        ("x.a", &["-xs", "x.a"]),
+    ] {
+        let path = without_table(name);
+        assert_eq!(ar_index_of(&path), None, "{name}");
+        let out = ar_in(dir.path(), args);
+        assert!(out.status.success(), "{args:?}");
+        let mut index = ar_index_of(&path).unwrap_or_else(|| panic!("{args:?}: no table"));
+        index.sort();
+        assert_eq!(index, expected, "{args:?}");
+    }
+
+    // Without -s a mode that only reads leaves the archive alone.
+    let path = without_table("plain.a");
+    let before = fs::read(&path).unwrap();
+    ar_in_ok(dir.path(), &["-t", "plain.a"]);
+    assert_eq!(fs::read(&path).unwrap(), before);
+}

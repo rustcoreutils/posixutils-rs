@@ -367,7 +367,7 @@ struct StrippedMember {
     /// `None` for a member that is no object file. Used to regenerate the
     /// `"/"` archive symbol-table member so the resulting archive is still
     /// usable for link editing per POSIX 84371-84376.
-    symbols: Option<Vec<String>>,
+    symbols: Option<Vec<Vec<u8>>>,
 }
 
 fn strip_archive(data: &[u8], opts: &Options, display: &str) -> StripResult {

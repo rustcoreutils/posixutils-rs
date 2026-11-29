@@ -1956,3 +1956,53 @@ fn test_ar_s_regenerates_the_symbol_table() {
     ar_in_ok(dir.path(), &["-t", "plain.a"]);
     assert_eq!(fs::read(&path).unwrap(), before);
 }
+
+// A symbol's name is bytes, like a file's, and the symbol table lists it
+// whatever they are. One that is not UTF-8 used to be left out of the
+// table, so that nothing could be resolved to it through the archive.
+#[test]
+fn test_ar_indexes_a_symbol_whose_name_is_not_utf8() {
+    // lib1.o with one byte of its string table changed. The name
+    // "factorial" is stored as the tail of "print_factorial", so the one
+    // byte renames both symbols.
+    let mut object = include_bytes!("lib1.o").to_vec();
+    let at = object
+        .windows(10)
+        .position(|w| w == b"factorial\0")
+        .expect("the symbol's name");
+    object[at + 1] = 0xff;
+    let renamed: &[u8] = b"f\xffctorial";
+
+    let dir = plib::tmp::TempDir::new().unwrap();
+    fs::write(dir.path().join("odd.o"), &object).unwrap();
+    ar_in_ok(dir.path(), &["-rc", "odd.a", "odd.o"]);
+
+    let bytes = fs::read(dir.path().join("odd.a")).unwrap();
+    let archive = object::read::archive::ArchiveFile::parse(&*bytes).unwrap();
+    let mut index: Vec<Vec<u8>> = archive
+        .symbols()
+        .unwrap()
+        .expect("a symbol table")
+        .map(|s| s.unwrap().name().to_vec())
+        .collect();
+    index.sort();
+    assert_eq!(index, [renamed, b"lib1_init", b"print_f\xffctorial"]);
+
+    // strip regenerates the table, and keeps it.
+    let strip = Command::new(env!("CARGO_BIN_EXE_strip"))
+        .arg(dir.path().join("odd.a"))
+        .output()
+        .expect("run strip");
+    assert!(
+        strip.status.success(),
+        "{}",
+        String::from_utf8_lossy(&strip.stderr)
+    );
+    let bytes = fs::read(dir.path().join("odd.a")).unwrap();
+    let archive = object::read::archive::ArchiveFile::parse(&*bytes).unwrap();
+    assert!(archive
+        .symbols()
+        .unwrap()
+        .expect("a symbol table")
+        .any(|s| s.unwrap().name() == renamed));
+}

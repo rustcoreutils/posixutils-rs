@@ -59,13 +59,14 @@ pub struct Member<'a> {
     /// The names the archive's symbol table lists for this member, in the
     /// order they are to appear there -- or `None` for a member that is not
     /// an object file. An object that exports nothing has `Some(&[])`: an
-    /// archive has a symbol table when any member is an object.
-    pub symbols: Option<&'a [String]>,
+    /// archive has a symbol table when any member is an object. A name is
+    /// bytes, as the object file has it.
+    pub symbols: Option<&'a [Vec<u8>]>,
 }
 
 impl Member<'_> {
     /// The member's symbol names; none for a member that is not an object.
-    fn symbol_names(&self) -> &[String] {
+    fn symbol_names(&self) -> &[Vec<u8>] {
         self.symbols.unwrap_or_default()
     }
 
@@ -107,7 +108,7 @@ struct MemberInfo<'a> {
     size: u64,
     /// Symbol names exported by this member. Order is preserved in the
     /// emitted symbol-table member.
-    symbols: &'a [String],
+    symbols: &'a [Vec<u8>],
 }
 
 impl MemberInfo<'_> {
@@ -244,7 +245,7 @@ fn write_darwin<W: Write>(w: &mut W, members: &[Member<'_>]) -> io::Result<()> {
     for (index, member) in members.iter().enumerate() {
         for symbol in member.symbol_names() {
             entries.push((strings.len(), index));
-            strings.extend(symbol.as_bytes());
+            strings.extend(symbol);
             strings.push(0);
         }
     }
@@ -532,7 +533,7 @@ fn write_sysv_symtab<W: Write>(
                 )
             })?;
             offsets.extend_from_slice(&off.to_be_bytes());
-            name_blob.extend(symbol.as_bytes());
+            name_blob.extend(symbol);
             name_blob.push(0);
         }
         // System V archives pad each member payload to a 2-byte boundary
@@ -652,7 +653,7 @@ mod tests {
 
     #[test]
     fn one_member_one_symbol() {
-        let symbols = ["main".to_string()];
+        let symbols = [b"main".to_vec()];
         let members = [MemberInfo {
             size: 100,
             symbols: &symbols,
@@ -676,7 +677,7 @@ mod tests {
     /// name table.
     #[test]
     fn whole_archive_layout() {
-        let symbols = ["sym".to_string()];
+        let symbols = [b"sym".to_vec()];
         let members = [
             Member {
                 name: b"odd.txt",
@@ -847,7 +848,7 @@ mod tests {
     /// depend on anything but the names, sizes and metadata given here.
     #[test]
     fn darwin_symbol_table_matches_llvm_ar() {
-        let symbols = ["_one_data".to_string(), "_one_fn".to_string()];
+        let symbols = [b"_one_data".to_vec(), b"_one_fn".to_vec()];
         let data = [0u8; 648];
         let member = Member {
             name: b"one_arm64.o",
@@ -918,7 +919,7 @@ mod tests {
             for data_len in 0..=17usize {
                 let name = vec![b'n'; name_len];
                 let data = vec![b'd'; data_len];
-                let symbols = ["_s".to_string()];
+                let symbols = [b"_s".to_vec()];
                 let member = |symbols| Member {
                     name: &name,
                     mtime: 1,
@@ -985,7 +986,7 @@ mod tests {
 
     #[test]
     fn member_info_symbol_bytes() {
-        let symbols = ["a".to_string(), "bc".to_string()];
+        let symbols = [b"a".to_vec(), b"bc".to_vec()];
         let m = MemberInfo {
             size: 0,
             symbols: &symbols,
@@ -998,7 +999,7 @@ mod tests {
         // Two members, the first one odd-sized. The symbol-table offset
         // for the second member's symbol must include the 1-byte newline
         // pad between member 0's payload and member 1's header.
-        let (m0, m1) = (["m0".to_string()], ["m1".to_string()]);
+        let (m0, m1) = ([b"m0".to_vec()], [b"m1".to_vec()]);
         let members = [
             MemberInfo {
                 size: 7, // odd → +1 pad byte before member 1's header

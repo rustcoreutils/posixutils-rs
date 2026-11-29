@@ -243,7 +243,7 @@ struct ArchiveMember {
     data: Vec<u8>,
     /// The names the symbol table lists for the member; `None` when it is
     /// not an object file.
-    symbols: Option<Vec<String>>,
+    symbols: Option<Vec<Vec<u8>>>,
 }
 
 /// The error "PATH: REASON", which names the file a failure is about.

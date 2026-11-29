@@ -246,6 +246,17 @@ struct ArchiveMember {
     symbols: Option<Vec<String>>,
 }
 
+/// The error "PATH: REASON", which names the file a failure is about.
+fn path_error(path: &Path, reason: &str) -> Box<dyn std::error::Error> {
+    format!("{}: {}", path.display(), reason).into()
+}
+
+/// [`path_error`] for a failed system call on `path`, the reason being the
+/// system's own text for it.
+fn io_path_error(path: &Path, e: &std::io::Error) -> Box<dyn std::error::Error> {
+    path_error(path, &plib::diag::io_error_text(e))
+}
+
 /// Open the file `path` to read it whole, and say what it is. O_NONBLOCK
 /// keeps the open of a FIFO from waiting for a writer before the caller
 /// rejects it, and O_NOCTTY keeps a terminal from becoming the controlling
@@ -278,8 +289,8 @@ fn read_regular_file(path: &Path) -> std::io::Result<(Vec<u8>, Metadata)> {
 
 impl ArchiveMember {
     fn read(file_path: &Path) -> ArResult<Self> {
-        let (data, file_metadata) = read_regular_file(file_path)
-            .map_err(|e| format!("{}: {}", file_path.display(), plib::diag::io_error_text(&e)))?;
+        let (data, file_metadata) =
+            read_regular_file(file_path).map_err(|e| io_path_error(file_path, &e))?;
         // A regular file was read through this path, so it has a last
         // component.
         let name = file_path.file_name().unwrap().to_os_string();
@@ -355,33 +366,47 @@ struct Archive {
 }
 
 impl Archive {
+    /// The archive in the file `path`, which must exist.
     fn read_from_file(path: &Path) -> ArResult<Self> {
-        if !path.exists() {
-            return Err(format!(
-                "{}: {}",
-                path.display(),
-                gettext("No such file or directory")
-            )
-            .into());
-        }
+        let (file_data, _) = read_regular_file(path).map_err(|e| io_path_error(path, &e))?;
+        Self::parse(path, &file_data)
+    }
 
-        if !path.is_file() {
-            return Err(format!("{}: {}", path.display(), gettext("Is a directory")).into());
+    /// The archive in the file `path`, or an empty one when there is no
+    /// such file, as -q and -r create it; the diagnostic that says so goes
+    /// to standard error unless `quiet` (-c).
+    ///
+    /// The file is opened and the answer taken from that, rather than asked
+    /// of the name beforehand: only "no such file" means there is none, and
+    /// a file that is there but cannot be read is an error, not an archive
+    /// to start afresh.
+    fn read_or_create(path: &Path, quiet: bool) -> ArResult<Self> {
+        match read_regular_file(path) {
+            Ok((file_data, _)) => Self::parse(path, &file_data),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                if !quiet {
+                    eprintln!("ar: {} {}", gettext("creating"), path.display());
+                }
+                Ok(Archive::default())
+            }
+            Err(e) => Err(io_path_error(path, &e)),
         }
+    }
 
-        let file_data = std::fs::read(path)?;
-        let parsed_archive = object::read::archive::ArchiveFile::parse(&*file_data)?;
+    /// The archive that is the contents `file_data` of the file `path`.
+    fn parse(path: &Path, file_data: &[u8]) -> ArResult<Self> {
+        let malformed = || path_error(path, &gettext("malformed archive"));
+        let parsed_archive = object::read::archive::ArchiveFile::parse(file_data)
+            .map_err(|_| path_error(path, &gettext("file format not recognized")))?;
         // A thin archive names its members' files rather than holding them;
         // read as an ordinary one, each member would be an empty file. That
         // format is GNU's and is not read here, which has to be said rather
         // than left to show as an archive of nothing.
         if parsed_archive.is_thin() {
-            return Err(format!(
-                "{}: {}",
-                path.display(),
-                gettext("thin archives are not supported")
-            )
-            .into());
+            return Err(path_error(
+                path,
+                &gettext("thin archives are not supported"),
+            ));
         }
         let mut members = Vec::new();
         // A BSD archive is known by its "__.SYMDEF" symbol table, or, when
@@ -393,21 +418,21 @@ impl Archive {
         );
 
         for member in parsed_archive.members() {
-            let member = member.map_err(|_| gettext("invalid archive format"))?;
+            let member = member.map_err(|_| malformed())?;
             bsd_layout |= member
                 .header()
                 .is_some_and(|header| header.name.starts_with(b"#1/"));
 
-            let data = member.data(&*file_data)?;
+            let data = member.data(file_data).map_err(|_| malformed())?;
             let name = name_from_bytes(member.name());
             let symbols = member_symbols(data);
 
             members.push(ArchiveMember {
                 name,
-                date: member.date().ok_or(gettext("invalid archive format"))?,
-                uid: member.uid().ok_or(gettext("invalid archive format"))?,
-                gid: member.gid().ok_or(gettext("invalid archive format"))?,
-                mode: member.mode().ok_or(gettext("invalid archive format"))?,
+                date: member.date().ok_or_else(malformed)?,
+                uid: member.uid().ok_or_else(malformed)?,
+                gid: member.gid().ok_or_else(malformed)?,
+                mode: member.mode().ok_or_else(malformed)?,
                 data: data.to_vec(),
                 symbols,
             });
@@ -467,8 +492,7 @@ impl Archive {
     fn save(&self, path: &Path) -> ArResult<()> {
         let mut bytes = Vec::new();
         self.write(&mut bytes)?;
-        replace_archive(path, &bytes)
-            .map_err(|e| format!("{}: {}", path.display(), plib::diag::io_error_text(&e)).into())
+        replace_archive(path, &bytes).map_err(|e| io_path_error(path, &e))
     }
 
     fn insert(&mut self, members: Vec<ArchiveMember>, position: InsertPosition) {
@@ -784,14 +808,7 @@ fn quick_append_cmd(args: &Args, operands: &Operands) -> ArResult<()> {
     // the verbose flag is not specified to do anything for this command
 
     let archive_path = operands.archive;
-    let mut archive = if archive_path.exists() {
-        Archive::read_from_file(archive_path)?
-    } else {
-        if !args.no_create_message {
-            eprintln!("ar: {} {}", gettext("creating"), archive_path.display());
-        }
-        Archive::default()
-    };
+    let mut archive = Archive::read_or_create(archive_path, args.no_create_message)?;
 
     let mut members = Vec::new();
     for file in operands.files {
@@ -807,14 +824,7 @@ fn quick_append_cmd(args: &Args, operands: &Operands) -> ArResult<()> {
 
 fn replace_cmd(args: &Args, operands: &Operands) -> ArResult<()> {
     let archive_path = operands.archive;
-    let mut archive = if archive_path.exists() {
-        Archive::read_from_file(archive_path)?
-    } else {
-        if !args.no_create_message {
-            eprintln!("ar: {} {}", gettext("creating"), archive_path.display());
-        }
-        Archive::default()
-    };
+    let mut archive = Archive::read_or_create(archive_path, args.no_create_message)?;
     let mut to_be_added = Vec::new();
     for file in operands.files {
         let member = ArchiveMember::read(Path::new(file))?;
@@ -1088,9 +1098,9 @@ fn extract_member(
     if verbose {
         put_action(b'x', operand.unwrap_or(&out_name))?;
     }
-    let mut out_file = std::fs::File::create(file_path)?;
-    out_file.write_all(&member.data)?;
-    Ok(())
+    std::fs::File::create(file_path)
+        .and_then(|mut file| file.write_all(&member.data))
+        .map_err(|e| io_path_error(file_path, &e))
 }
 
 fn extract_cmd(args: &Args, operands: &Operands) -> ArResult<()> {
@@ -1180,7 +1190,9 @@ fn main() {
         Mode::Extract => extract_cmd(&args, &operands),
     };
     match result {
-        Err(err) => diag::error(&format!("{}", err)),
+        // The system's text for a failed call, without the "(os error N)"
+        // Rust appends to it.
+        Err(err) => diag::error(&diag::error_text(err.as_ref())),
         // Member contents need not end in a <newline>, and what is left in the
         // line buffer at exit is flushed with its error discarded.
         Ok(()) => {

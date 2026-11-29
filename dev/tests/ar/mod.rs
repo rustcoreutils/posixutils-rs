@@ -1767,3 +1767,97 @@ fn test_ar_refuses_a_thin_archive() {
         );
     }
 }
+
+// A diagnostic about a file names the file and gives the system's reason
+// for the failure, as every other utility does. Failures used to be
+// reported without the name ("ar: Permission denied (os error 13)") --
+// useless after `ar -r lib.a *.o` -- and with Rust's "(os error N)" on the
+// end; and a file that is not an archive was reported in a parser's words.
+#[cfg(unix)]
+#[test]
+fn test_ar_diagnostics_name_the_file_and_the_reason() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = ar_text_dir();
+    let at = |name: &str| dir.path().join(name);
+    let stderr_of = |args: &[&str]| {
+        let out = ar_in(dir.path(), args);
+        assert_eq!(out.status.code(), Some(1), "{args:?}");
+        String::from_utf8(out.stderr).unwrap()
+    };
+
+    // Not archives.
+    fs::write(at("junk.a"), "not an archive\n").unwrap();
+    fs::write(at("empty.a"), "").unwrap();
+    for name in ["junk.a", "empty.a"] {
+        for mode in ["-t", "-q", "-r"] {
+            assert_eq!(
+                stderr_of(&[mode, name, "a.txt"]),
+                format!("ar: {name}: file format not recognized\n"),
+                "{mode} {name}"
+            );
+        }
+        assert!(
+            fs::read(at(name)).unwrap().len() < 20,
+            "{name} was rewritten"
+        );
+    }
+    // An archive cut short in the middle of a member.
+    let whole = fs::read(at("base.a")).unwrap();
+    fs::write(at("cut.a"), &whole[..whole.len() - 10]).unwrap();
+    assert_eq!(
+        stderr_of(&["-t", "cut.a"]),
+        "ar: cut.a: malformed archive\n"
+    );
+
+    // No such archive, for the modes that do not create one; a directory.
+    for mode in ["-t", "-p", "-x", "-d", "-m"] {
+        assert_eq!(
+            stderr_of(&[mode, "nosuch.a"]),
+            "ar: nosuch.a: No such file or directory\n",
+            "{mode}"
+        );
+    }
+    fs::create_dir(at("dir.a")).unwrap();
+    for mode in ["-t", "-q", "-r"] {
+        assert_eq!(
+            stderr_of(&[mode, "dir.a", "a.txt"]),
+            "ar: dir.a: not an ordinary file\n",
+            "{mode}"
+        );
+    }
+
+    // Files the user may not read, and a directory that cannot be written.
+    fs::copy(at("base.a"), at("secret.a")).unwrap();
+    fs::copy(at("a.txt"), at("secret.o")).unwrap();
+    for name in ["secret.a", "secret.o"] {
+        fs::set_permissions(at(name), fs::Permissions::from_mode(0o000)).unwrap();
+    }
+    if fs::read(at("secret.a")).is_ok() {
+        // The superuser reads and writes what it likes.
+        return;
+    }
+    for mode in ["-t", "-q", "-r"] {
+        assert_eq!(
+            stderr_of(&[mode, "secret.a", "a.txt"]),
+            "ar: secret.a: Permission denied\n",
+            "{mode}"
+        );
+    }
+    for mode in ["-q", "-r"] {
+        assert_eq!(
+            stderr_of(&[mode, "base.a", "a.txt", "secret.o"]),
+            "ar: secret.o: Permission denied\n",
+            "{mode}"
+        );
+    }
+    let closed = at("closed");
+    fs::create_dir(&closed).unwrap();
+    fs::set_permissions(&closed, fs::Permissions::from_mode(0o555)).unwrap();
+    let out = ar_in(&closed, &["-x", "../base.a", "a.txt"]);
+    assert_eq!(
+        String::from_utf8_lossy(&out.stderr),
+        "ar: a.txt: Permission denied\n"
+    );
+    assert_eq!(out.status.code(), Some(1));
+    fs::set_permissions(&closed, fs::Permissions::from_mode(0o755)).unwrap();
+}

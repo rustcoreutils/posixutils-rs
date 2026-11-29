@@ -1470,3 +1470,142 @@ fn test_ar_quick_append_takes_a_non_utf8_name() {
     assert_eq!(member.name(), name);
     assert_eq!(member.data(&*bytes).unwrap(), b"x\n");
 }
+
+/// A directory holding three text files and the archive `base.a` of the
+/// first two.
+#[cfg(unix)]
+fn ar_text_dir() -> plib::tmp::TempDir {
+    let dir = plib::tmp::TempDir::new().unwrap();
+    for (name, text) in [
+        ("a.txt", "alpha\n"),
+        ("b.txt", "bravo\n"),
+        ("c.txt", "charlie\n"),
+    ] {
+        fs::write(dir.path().join(name), text).unwrap();
+    }
+    ar_in_ok(dir.path(), &["-rc", "base.a", "a.txt", "b.txt"]);
+    dir
+}
+
+// XCU 1.1.1.4, Table 1-1: writing a file whose name is a symbolic link is
+// done "as if the target of the symbolic link ... had been named". The
+// archive is replaced by renaming a new file over it, and the rename used to
+// land on the link: the link became a regular file and the archive it named
+// was left as it had been.
+#[cfg(unix)]
+#[test]
+fn test_ar_writes_through_a_symlink_to_the_archive() {
+    use std::os::unix::fs::symlink;
+    let dir = ar_text_dir();
+    let at = |name: &str| dir.path().join(name);
+    let is_link = |name: &str| {
+        fs::symlink_metadata(at(name))
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    };
+
+    // A link beside the archive.
+    symlink("base.a", at("link.a")).unwrap();
+    ar_in_ok(dir.path(), &["-d", "link.a", "a.txt"]);
+    assert!(is_link("link.a"));
+    assert_eq!(ar_in_ok(dir.path(), &["-t", "base.a"]), b"b.txt\n");
+
+    // A link in another directory, to a relative name, through a second link.
+    fs::create_dir(at("sub")).unwrap();
+    symlink("../link.a", at("sub/far.a")).unwrap();
+    ar_in_ok(dir.path(), &["-q", "sub/far.a", "c.txt"]);
+    assert!(is_link("sub/far.a") && is_link("link.a"));
+    assert_eq!(ar_in_ok(dir.path(), &["-t", "base.a"]), b"b.txt\nc.txt\n");
+
+    // A link to an absolute name.
+    symlink(at("base.a"), at("abs.a")).unwrap();
+    ar_in_ok(dir.path(), &["-r", "abs.a", "a.txt"]);
+    assert!(is_link("abs.a"));
+    assert_eq!(
+        ar_in_ok(dir.path(), &["-t", "base.a"]),
+        b"b.txt\nc.txt\na.txt\n"
+    );
+
+    // A link to a file that does not exist: the file is created.
+    symlink("new.a", at("dangling.a")).unwrap();
+    ar_in_ok(dir.path(), &["-rc", "dangling.a", "a.txt"]);
+    assert!(is_link("dangling.a"));
+    assert!(!is_link("new.a"));
+    assert_eq!(ar_in_ok(dir.path(), &["-t", "new.a"]), b"a.txt\n");
+
+    // Links that lead nowhere are an error, not a hang.
+    symlink("loop2.a", at("loop1.a")).unwrap();
+    symlink("loop1.a", at("loop2.a")).unwrap();
+    let out = ar_in(dir.path(), &["-rc", "loop1.a", "a.txt"]);
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).starts_with("ar: loop1.a: "));
+    assert!(is_link("loop1.a") && is_link("loop2.a"));
+}
+
+// Table 1-1 again: an existing regular file is written with its permission
+// bits unchanged -- which for a file without write permission means it is
+// not written. Replacing by rename needs only the directory's permission,
+// and a read-only archive used to be modified all the same.
+#[cfg(unix)]
+#[test]
+fn test_ar_refuses_an_archive_it_may_not_write() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = ar_text_dir();
+    let archive = dir.path().join("base.a");
+    fs::set_permissions(&archive, fs::Permissions::from_mode(0o444)).unwrap();
+    if fs::OpenOptions::new().write(true).open(&archive).is_ok() {
+        // The superuser writes what it likes.
+        return;
+    }
+    let before = fs::read(&archive).unwrap();
+
+    for args in [
+        &["-d", "base.a", "a.txt"][..],
+        &["-q", "base.a", "c.txt"],
+        &["-r", "base.a", "c.txt"],
+        &["-m", "base.a", "a.txt"],
+        &["-t", "-s", "base.a"],
+    ] {
+        let out = ar_in(dir.path(), args);
+        assert!(!out.status.success(), "{args:?}");
+        assert!(
+            String::from_utf8_lossy(&out.stderr).ends_with("ar: base.a: Permission denied\n"),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(fs::read(&archive).unwrap(), before, "{args:?}");
+        let mode = fs::metadata(&archive).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o444, "{args:?}");
+    }
+    // Reading it is no trouble.
+    assert_eq!(ar_in_ok(dir.path(), &["-t", "base.a"]), b"a.txt\nb.txt\n");
+
+    // Nothing was left beside it.
+    let mut names: Vec<_> = fs::read_dir(dir.path())
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .collect();
+    names.sort();
+    assert_eq!(names, ["a.txt", "b.txt", "base.a", "c.txt"]);
+}
+
+// The archive is replaced whole, by a rename: a reader sees the old archive
+// or the new one and never part of one. The price is that the name is given
+// a new file, so another hard link to the old one keeps the old contents,
+// and the archive's mode is carried over to the new file.
+#[cfg(unix)]
+#[test]
+fn test_ar_replaces_the_archive_keeping_its_mode() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = ar_text_dir();
+    let archive = dir.path().join("base.a");
+    fs::set_permissions(&archive, fs::Permissions::from_mode(0o640)).unwrap();
+    fs::hard_link(&archive, dir.path().join("other.a")).unwrap();
+
+    ar_in_ok(dir.path(), &["-d", "base.a", "a.txt"]);
+    assert_eq!(ar_in_ok(dir.path(), &["-t", "base.a"]), b"b.txt\n");
+    let mode = fs::metadata(&archive).unwrap().permissions().mode();
+    assert_eq!(mode & 0o7777, 0o640);
+    assert_eq!(ar_in_ok(dir.path(), &["-t", "other.a"]), b"a.txt\nb.txt\n");
+}

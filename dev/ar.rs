@@ -436,6 +436,29 @@ impl Archive {
         Ok(())
     }
 
+    /// Replace the archive `path` names with this one.
+    ///
+    /// The new archive is written beside the old and renamed over it, so
+    /// that a reader finds one or the other, whole, and a failure part way
+    /// leaves the old one as it was. Two things a plain rename over `path`
+    /// would get wrong are seen to first (XCU 1.1.1.4, Table 1-1):
+    ///
+    /// - `path` may be a symbolic link. Writing a file through a link
+    ///   writes the file the link leads to; a rename over the link would
+    ///   replace the link and leave the archive it named untouched. The
+    ///   rename goes to the file at the end of the links.
+    /// - The archive may be one the user may not write. A rename needs
+    ///   only the directory's permission, and would replace it regardless.
+    ///
+    /// A hard link to the old archive keeps the old contents: the name is
+    /// given a new file.
+    fn save(&self, path: &Path) -> ArResult<()> {
+        let mut bytes = Vec::new();
+        self.write(&mut bytes)?;
+        replace_archive(path, &bytes)
+            .map_err(|e| format!("{}: {}", path.display(), plib::diag::io_error_text(&e)).into())
+    }
+
     fn insert(&mut self, members: Vec<ArchiveMember>, position: InsertPosition) {
         let added_members = members.len();
         match position {
@@ -499,6 +522,49 @@ impl Archive {
     }
 }
 
+/// The most symbolic links followed from one name to its file, as many as
+/// the system itself follows before it gives up.
+const MAX_SYMLINKS: usize = 40;
+
+/// The file that writing to `path` writes: `path` itself, or the file it
+/// leads to through symbolic links, which need not exist yet. A link's
+/// target is taken relative to the directory the link is in.
+fn file_named_by(path: &Path) -> std::io::Result<std::path::PathBuf> {
+    let mut path = path.to_path_buf();
+    for _ in 0..MAX_SYMLINKS {
+        match std::fs::symlink_metadata(&path) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                let target = std::fs::read_link(&path)?;
+                path = match path.parent() {
+                    Some(dir) => dir.join(target),
+                    None => target,
+                };
+            }
+            Ok(_) => return Ok(path),
+            // No such file: it is about to be created under this name.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(path),
+            Err(e) => return Err(e),
+        }
+    }
+    Err(std::io::Error::other(gettext(
+        "too many levels of symbolic links",
+    )))
+}
+
+/// Replace the archive that `path` names with `bytes`; see
+/// [`Archive::save`].
+fn replace_archive(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let file = file_named_by(path)?;
+    match OpenOptions::new().write(true).open(&file) {
+        // The archive is there and may be written: go on to replace it.
+        Ok(_) => {}
+        // There is none: it is being created.
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    plib::io::write_atomic(&file, bytes)
+}
+
 /// A member name from the archive's bytes.
 #[cfg(unix)]
 fn name_from_bytes(bytes: &[u8]) -> OsString {
@@ -540,9 +606,7 @@ fn delete_cmd(args: &Args, operands: &Operands) -> ArResult<()> {
             archive.delete(index);
         }
     }
-    let mut buf = Vec::new();
-    archive.write(&mut buf)?;
-    plib::io::write_atomic(archive_path, &buf)?;
+    archive.save(archive_path)?;
     Ok(())
 }
 
@@ -581,9 +645,7 @@ fn move_cmd(args: &Args, operands: &Operands) -> ArResult<()> {
         }
     }
 
-    let mut buf = Vec::new();
-    archive.write(&mut buf)?;
-    plib::io::write_atomic(archive_path, &buf)?;
+    archive.save(archive_path)?;
     Ok(())
 }
 
@@ -629,9 +691,7 @@ fn print_cmd(args: &Args, operands: &Operands) -> ArResult<()> {
         }
     }
     if args.regenerate_symbol_table {
-        let mut buf = Vec::new();
-        archive.write(&mut buf)?;
-        plib::io::write_atomic(archive_path, &buf)?;
+        archive.save(archive_path)?;
     }
 
     Ok(())
@@ -657,9 +717,7 @@ fn quick_append_cmd(args: &Args, operands: &Operands) -> ArResult<()> {
 
     archive.insert(members, InsertPosition::End);
 
-    let mut buf = Vec::new();
-    archive.write(&mut buf)?;
-    plib::io::write_atomic(archive_path, &buf)?;
+    archive.save(archive_path)?;
 
     Ok(())
 }
@@ -705,9 +763,7 @@ fn replace_cmd(args: &Args, operands: &Operands) -> ArResult<()> {
     };
 
     archive.insert(to_be_added, insert_position);
-    let mut buf = Vec::new();
-    archive.write(&mut buf)?;
-    plib::io::write_atomic(archive_path, &buf)?;
+    archive.save(archive_path)?;
 
     Ok(())
 }
@@ -781,9 +837,7 @@ fn list_cmd(args: &Args, operands: &Operands) -> ArResult<()> {
     }
 
     if args.regenerate_symbol_table {
-        let mut buf = Vec::new();
-        archive.write(&mut buf)?;
-        plib::io::write_atomic(archive_path, &buf)?;
+        archive.save(archive_path)?;
     }
     Ok(())
 }
@@ -983,9 +1037,7 @@ fn extract_cmd(args: &Args, operands: &Operands) -> ArResult<()> {
     }
 
     if args.regenerate_symbol_table {
-        let mut buf = Vec::new();
-        archive.write(&mut buf)?;
-        plib::io::write_atomic(archive_path, &buf)?;
+        archive.save(archive_path)?;
     }
 
     Ok(())

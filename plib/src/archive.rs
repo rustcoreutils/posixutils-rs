@@ -65,11 +65,6 @@ pub struct Member<'a> {
 }
 
 impl Member<'_> {
-    /// The member's symbol names; none for a member that is not an object.
-    fn symbol_names(&self) -> &[Vec<u8>] {
-        self.symbols.unwrap_or_default()
-    }
-
     /// The header fields of this member, recording `size` bytes.
     fn header(&self, size: u64) -> HeaderFields {
         HeaderFields {
@@ -99,24 +94,66 @@ pub enum Layout {
     Darwin,
 }
 
-/// What the `"/"` symbol table needs to know of a member: its size, which
-/// places the members after it, and its symbol names.
+/// What laying out a symbol table needs to know of a member: the sizes
+/// that place the members after it, and its symbol names.
 #[derive(Debug, Clone, Copy)]
 struct MemberInfo<'a> {
-    /// Payload size in bytes (the file size as written into the archive,
-    /// *before* any odd-byte newline padding).
+    /// The member's name.
+    name: &'a [u8],
+    /// The length of the member's data, before any padding.
     size: u64,
-    /// Symbol names exported by this member. Order is preserved in the
-    /// emitted symbol-table member.
-    symbols: &'a [Vec<u8>],
+    /// The member's symbol names, in the order the table lists them;
+    /// `None` when it is not an object file.
+    symbols: Option<&'a [Vec<u8>]>,
 }
 
 impl MemberInfo<'_> {
-    /// Number of bytes the member's symbol names contribute to the
-    /// symbol-table string region (each name plus a NUL terminator).
-    fn symbol_bytes(&self) -> u64 {
-        self.symbols.iter().map(|s| s.len() as u64 + 1).sum()
+    /// The member's symbol names; none for a member that is not an object.
+    fn symbol_names(&self) -> &[Vec<u8>] {
+        self.symbols.unwrap_or_default()
     }
+}
+
+impl<'a> From<&Member<'a>> for MemberInfo<'a> {
+    fn from(member: &Member<'a>) -> Self {
+        MemberInfo {
+            name: member.name,
+            size: member.data.len() as u64,
+            symbols: member.symbols,
+        }
+    }
+}
+
+/// The offset in the archive from which a member's header cannot be
+/// recorded in the 32 bits a symbol table ordinarily gives it. An archive
+/// with a member at or past it gets the table with 64-bit fields instead:
+/// `"/SYM64/"` in the System V layout, `"__.SYMDEF_64"` in the Darwin one.
+const WIDE_OFFSETS_FROM: u64 = 1 << 32;
+
+/// Append `value` to `table` as one field of a symbol table: 8 bytes when
+/// `wide` and 4 otherwise, big-endian in the System V layout and
+/// little-endian in the Darwin one.
+fn push_field(table: &mut Vec<u8>, value: u64, wide: bool, big_endian: bool) -> io::Result<()> {
+    if wide {
+        table.extend(if big_endian {
+            value.to_be_bytes()
+        } else {
+            value.to_le_bytes()
+        });
+        return Ok(());
+    }
+    let value = u32::try_from(value).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "archive symbol table field does not fit in 32 bits",
+        )
+    })?;
+    table.extend(if big_endian {
+        value.to_be_bytes()
+    } else {
+        value.to_le_bytes()
+    });
+    Ok(())
 }
 
 /// Write a whole archive holding `members`, in order, in the format `layout`.
@@ -151,18 +188,16 @@ fn write_sysv<W: Write>(w: &mut W, members: &[Member<'_>]) -> io::Result<()> {
     for member in members {
         names.push(member.name);
     }
-    let infos: Vec<MemberInfo<'_>> = members
-        .iter()
-        .map(|m| MemberInfo {
-            size: m.data.len() as u64,
-            symbols: m.symbol_names(),
-        })
-        .collect();
+    let infos: Vec<MemberInfo<'_>> = members.iter().map(MemberInfo::from).collect();
 
     // The offsets the symbol table records must allow for the "//" member
     // sitting between it and the first file member.
     if members.iter().any(|m| m.symbols.is_some()) {
-        write_sysv_symtab(w, &infos, names.member_bytes())?;
+        w.write_all(&sysv_symtab(
+            &infos,
+            names.member_bytes(),
+            WIDE_OFFSETS_FROM,
+        )?)?;
     }
     names.write(w)?;
     for (i, member) in members.iter().enumerate() {
@@ -199,10 +234,10 @@ fn darwin_name_len(name: &[u8]) -> u64 {
 }
 
 /// The bytes of a Darwin member behind its header: the padded name, then
-/// the data padded to eight bytes. This is the size its header records.
-fn darwin_member_size(member: &Member<'_>) -> u64 {
-    let data = member.data.len() as u64;
-    darwin_name_len(member.name) + data + pad_to_8(data)
+/// its `data_len` bytes of data padded to eight bytes. This is the size its
+/// header records.
+fn darwin_member_size(name: &[u8], data_len: u64) -> u64 {
+    darwin_name_len(name) + data_len + pad_to_8(data_len)
 }
 
 /// Write the header of a Darwin member named `name` and then the name
@@ -219,16 +254,8 @@ fn write_darwin_header<W: Write>(w: &mut W, name: &[u8], fields: &HeaderFields) 
     w.write_all(&[0u8; 8][..(padded - name.len() as u64) as usize])
 }
 
-/// Write a Darwin archive: the magic, the `"__.SYMDEF"` symbol table, then
-/// each of `members` in order. See [`Layout::Darwin`].
-///
-/// The symbol table is always present, since the linker refuses an archive
-/// without one. Its body is, in little-endian 32-bit words: the byte length
-/// of the entries; an entry per symbol, of the name's offset in the string
-/// table and the offset in the file of the header of the member defining
-/// it; the byte length of the string table; then the NUL-terminated names,
-/// and NUL bytes to an eight-byte boundary. The bytes are those llvm-ar
-/// writes for the same members.
+/// Write a Darwin archive: the magic, the symbol table, then each of
+/// `members` in order. See [`Layout::Darwin`].
 fn write_darwin<W: Write>(w: &mut W, members: &[Member<'_>]) -> io::Result<()> {
     if members.iter().any(|m| m.name.contains(&0)) {
         // The name is read back up to its first NUL.
@@ -237,14 +264,41 @@ fn write_darwin<W: Write>(w: &mut W, members: &[Member<'_>]) -> io::Result<()> {
             "archive member name contains a NUL byte",
         ));
     }
+    let infos: Vec<MemberInfo<'_>> = members.iter().map(MemberInfo::from).collect();
 
+    w.write_all(MAGIC)?;
+    w.write_all(&darwin_symdef(&infos, WIDE_OFFSETS_FROM)?)?;
+    for member in members {
+        let size = darwin_member_size(member.name, member.data.len() as u64);
+        write_darwin_header(w, member.name, &member.header(size))?;
+        w.write_all(member.data)?;
+        w.write_all(&DARWIN_DATA_PAD[..pad_to_8(member.data.len() as u64) as usize])?;
+    }
+    Ok(())
+}
+
+/// The Darwin symbol-table member for `members`, header and name included:
+/// what follows the magic and precedes the first member.
+///
+/// It is always present, since the linker refuses an archive without one.
+/// Its body is a sequence of little-endian fields: the byte length of the
+/// entries; an entry per symbol, of the name's offset in the string table
+/// and the offset in the file of the header of the member defining it; the
+/// byte length of the string table; then the NUL-terminated names, and NUL
+/// bytes to an eight-byte boundary. The bytes are those llvm-ar writes for
+/// the same members.
+///
+/// The member is `"__.SYMDEF"` with 32-bit fields, unless that puts a
+/// member's header at or past `wide_from`: then it is `"__.SYMDEF_64"`,
+/// with 64-bit ones.
+fn darwin_symdef(members: &[MemberInfo<'_>], wide_from: u64) -> io::Result<Vec<u8>> {
     // The string table, and for each symbol where its name is in it and
     // which member defines it.
     let mut strings: Vec<u8> = Vec::new();
-    let mut entries: Vec<(usize, usize)> = Vec::new();
+    let mut entries: Vec<(u64, usize)> = Vec::new();
     for (index, member) in members.iter().enumerate() {
         for symbol in member.symbol_names() {
-            entries.push((strings.len(), index));
+            entries.push((strings.len() as u64, index));
             strings.extend(symbol);
             strings.push(0);
         }
@@ -254,52 +308,54 @@ fn write_darwin<W: Write>(w: &mut W, members: &[Member<'_>]) -> io::Result<()> {
         // string table rather than an empty one.
         strings.extend([0, 0, 0]);
     }
-    let unpadded = (4 + 8 * entries.len() + 4 + strings.len()) as u64;
-    let body_len = unpadded + pad_to_8(unpadded);
 
-    // Where each member's header falls, the symbol table coming first.
-    let symdef_size = darwin_name_len(DARWIN_SYMDEF) + body_len;
-    let mut offset = MAGIC.len() as u64 + MEMBER_HEADER_SIZE + symdef_size;
-    let mut header_offsets = Vec::with_capacity(members.len());
-    for member in members {
-        header_offsets.push(offset);
-        offset += MEMBER_HEADER_SIZE + darwin_member_size(member);
-    }
-
-    let word = |value: u64| {
-        u32::try_from(value).map(u32::to_le_bytes).map_err(|_| {
-            io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "archive too large for a 32-bit symbol table",
-            )
-        })
+    // The member's name, the length of its body, and where each member's
+    // header then falls, for fields of `width` bytes.
+    let layout = |width: u64| {
+        let name: &'static [u8] = if width == 8 {
+            b"__.SYMDEF_64"
+        } else {
+            DARWIN_SYMDEF
+        };
+        let unpadded = width + 2 * width * entries.len() as u64 + width + strings.len() as u64;
+        let body_len = unpadded + pad_to_8(unpadded);
+        let mut offset = MAGIC.len() as u64 + MEMBER_HEADER_SIZE + darwin_name_len(name) + body_len;
+        let headers: Vec<u64> = members
+            .iter()
+            .map(|member| {
+                let at = offset;
+                offset += MEMBER_HEADER_SIZE + darwin_member_size(member.name, member.size);
+                at
+            })
+            .collect();
+        (name, body_len, headers)
     };
-    let mut body = Vec::with_capacity(body_len as usize);
-    body.extend(word(8 * entries.len() as u64)?);
-    for (string_offset, index) in entries {
-        body.extend(word(string_offset as u64)?);
-        body.extend(word(header_offsets[index])?);
+    let (mut name, mut body_len, mut headers) = layout(4);
+    let wide = headers.last().is_some_and(|&last| last >= wide_from);
+    if wide {
+        (name, body_len, headers) = layout(8);
     }
-    body.extend(word(strings.len() as u64)?);
-    body.extend(&strings);
-    body.resize(body_len as usize, 0);
 
-    w.write_all(MAGIC)?;
+    let mut out = Vec::new();
     let symdef = HeaderFields {
         mtime: 0,
         uid: 0,
         gid: 0,
         mode: 0,
-        size: symdef_size,
+        size: darwin_name_len(name) + body_len,
     };
-    write_darwin_header(w, DARWIN_SYMDEF, &symdef)?;
-    w.write_all(&body)?;
-    for member in members {
-        write_darwin_header(w, member.name, &member.header(darwin_member_size(member)))?;
-        w.write_all(member.data)?;
-        w.write_all(&DARWIN_DATA_PAD[..pad_to_8(member.data.len() as u64) as usize])?;
+    write_darwin_header(&mut out, name, &symdef)?;
+    let body_at = out.len();
+    let entry_len = if wide { 16 } else { 8 };
+    push_field(&mut out, entry_len * entries.len() as u64, wide, false)?;
+    for (string_offset, index) in entries {
+        push_field(&mut out, string_offset, wide, false)?;
+        push_field(&mut out, headers[index], wide, false)?;
     }
-    Ok(())
+    push_field(&mut out, strings.len() as u64, wide, false)?;
+    out.extend(&strings);
+    out.resize(body_at + body_len as usize, 0);
+    Ok(out)
 }
 
 /// The fields of a member header that follow its name.
@@ -484,86 +540,76 @@ fn format_name_field(name: &[u8], long_name_offset: Option<usize>) -> io::Result
     Ok(field)
 }
 
-/// Write a System V `"/"` archive symbol-table member to `w`.
+/// The System V symbol-table member for `members`, header included: what
+/// follows the magic.
 ///
-/// The caller is responsible for emitting the archive magic before this
-/// call and the file-member contents after it. The byte layout is:
+/// Its body is big-endian: the number of symbols; for each symbol the
+/// offset in the file of the header of the member defining it; then the
+/// NUL-terminated names in the same order, and a NUL to an even length.
 ///
-/// 1. Member header (60 bytes ASCII): name `"/"` padded to 16, mtime 0,
-///    uid 0, gid 0, mode 0, size = N. Trailer `"`\n"`.
-/// 2. 4 bytes big-endian: total number of symbols.
-/// 3. For each symbol: 4 bytes big-endian member offset (absolute, from the
-///    archive magic).
-/// 4. For each symbol: NUL-terminated name.
-/// 5. Optional NUL pad to keep total payload 2-byte aligned.
+/// The offsets assume the table comes right after the magic and is followed
+/// by `prefix_bytes` of something else -- the `"//"` name table -- and then
+/// by `members` in order, each padded to an even length.
 ///
-/// Member offsets assume the symbol-table member comes immediately after the
-/// archive magic, followed by `members` in order. `prefix_bytes` accounts for
-/// any bytes between this member and the first file member — e.g. a `"//"`
-/// long-name string-table member — shifting the offsets so they stay correct;
-/// pass 0 when there is no such prefix.
-fn write_sysv_symtab<W: Write>(
-    w: &mut W,
+/// The member is `"/"` with 32-bit fields, unless that puts a member's
+/// header at or past `wide_from`: then it is `"/SYM64/"`, with 64-bit ones,
+/// as GNU ar and llvm-ar write it.
+fn sysv_symtab(
     members: &[MemberInfo<'_>],
     prefix_bytes: u64,
-) -> io::Result<()> {
-    let symbol_count: u64 = members.iter().map(|m| m.symbols.len() as u64).sum();
-    let symbol_bytes: u64 = members.iter().map(|m| m.symbol_bytes()).sum();
+    wide_from: u64,
+) -> io::Result<Vec<u8>> {
+    let symbols = || members.iter().flat_map(|m| m.symbol_names());
+    let symbol_count = symbols().count() as u64;
+    let name_bytes: u64 = symbols().map(|s| s.len() as u64 + 1).sum();
 
-    let mut table_size = (4 + symbol_count * 4 + symbol_bytes) as u32;
-    // 2-byte alignment for the member payload.
-    if !table_size.is_multiple_of(2) {
-        table_size += 1;
+    // The length of the table's body, and where each member's header then
+    // falls, for fields of `width` bytes.
+    let layout = |width: u64| {
+        let unpadded = width + symbol_count * width + name_bytes;
+        let table_size = unpadded + unpadded % 2;
+        let mut offset = MAGIC.len() as u64 + MEMBER_HEADER_SIZE + table_size + prefix_bytes;
+        let headers: Vec<u64> = members
+            .iter()
+            .map(|member| {
+                let at = offset;
+                // The pad byte follows the data and precedes the next
+                // header, uncounted in the member's size.
+                offset += MEMBER_HEADER_SIZE + member.size + member.size % 2;
+                at
+            })
+            .collect();
+        (table_size, headers)
+    };
+    let (mut table_size, mut headers) = layout(4);
+    let wide = headers.last().is_some_and(|&last| last >= wide_from);
+    if wide {
+        (table_size, headers) = layout(8);
     }
 
-    let mut offsets = Vec::with_capacity(symbol_count as usize * 4);
-    let mut name_blob = Vec::with_capacity(symbol_bytes as usize);
-    // Offsets are computed in u64 and narrowed to the table's 32-bit field per
-    // symbol; an archive large enough to overflow u32 (>4 GiB) cannot be
-    // represented by a SysV symbol table, so error rather than truncate.
-    let mut next_member_offset =
-        MAGIC.len() as u64 + MEMBER_HEADER_SIZE + table_size as u64 + prefix_bytes;
-
-    for member in members {
-        for symbol in member.symbols {
-            let off: u32 = next_member_offset.try_into().map_err(|_| {
-                io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "archive too large for 32-bit SysV symbol-table offsets",
-                )
-            })?;
-            offsets.extend_from_slice(&off.to_be_bytes());
-            name_blob.extend(symbol);
-            name_blob.push(0);
+    let mut out = Vec::new();
+    let table = HeaderFields {
+        mtime: 0,
+        uid: 0,
+        gid: 0,
+        mode: 0,
+        size: table_size,
+    };
+    let name = if wide { "/SYM64/" } else { "/" };
+    write_header(&mut out, &pad_metadata_field::<16>(name)?, &table)?;
+    let body_at = out.len();
+    push_field(&mut out, symbol_count, wide, true)?;
+    for (member, &header) in members.iter().zip(&headers) {
+        for _ in member.symbol_names() {
+            push_field(&mut out, header, wide, true)?;
         }
-        // System V archives pad each member payload to a 2-byte boundary
-        // (typically with `\n`). The pad byte sits AFTER `member.size` and
-        // BEFORE the next member's header, so the offset of the next
-        // member's header advances by the unpadded payload plus the pad
-        // byte (if the payload size is odd).
-        let padded = member.size + (member.size % 2);
-        next_member_offset += MEMBER_HEADER_SIZE + padded;
     }
-
-    let mut payload = Vec::with_capacity(table_size as usize);
-    payload.extend(&(symbol_count as u32).to_be_bytes());
-    payload.extend(&offsets);
-    payload.extend(&name_blob);
-    if payload.len() % 2 != 0 {
-        payload.push(0);
+    for symbol in symbols() {
+        out.extend(symbol);
+        out.push(0);
     }
-
-    // Member header for the "/" member.
-    w.write_all(&pad_metadata_field::<16>("/")?)?;
-    w.write_all(&pad_metadata_field::<12>("0")?)?;
-    w.write_all(&pad_metadata_field::<6>("0")?)?;
-    w.write_all(&pad_metadata_field::<6>("0")?)?;
-    w.write_all(&pad_metadata_field::<8>("0")?)?;
-    w.write_all(&pad_metadata_field::<10>(&table_size.to_string())?)?;
-    w.write_all(TERMINATOR)?;
-    w.write_all(&payload)?;
-
-    Ok(())
+    out.resize(body_at + table_size as usize, 0);
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -639,8 +685,7 @@ mod tests {
 
     #[test]
     fn empty_archive_symbol_table_minimal() {
-        let mut out = Vec::new();
-        write_sysv_symtab(&mut out, &[], 0).unwrap();
+        let out = sysv_symtab(&[], 0, WIDE_OFFSETS_FROM).unwrap();
         // Header is 60 bytes; payload is 4 bytes (count = 0).
         assert_eq!(out.len(), 60 + 4);
         // Count of symbols, big-endian.
@@ -655,11 +700,11 @@ mod tests {
     fn one_member_one_symbol() {
         let symbols = [b"main".to_vec()];
         let members = [MemberInfo {
+            name: b"m",
             size: 100,
-            symbols: &symbols,
+            symbols: Some(&symbols),
         }];
-        let mut out = Vec::new();
-        write_sysv_symtab(&mut out, &members, 0).unwrap();
+        let out = sysv_symtab(&members, 0, WIDE_OFFSETS_FROM).unwrap();
         // Payload: 4 (count) + 4 (offset) + 5 ("main\0") = 13, padded to 14.
         let payload_start = 60;
         let payload = &out[payload_start..];
@@ -968,6 +1013,120 @@ mod tests {
         }
     }
 
+    // The 64-bit tables. The references are llvm-ar's again, made to write
+    // them for small archives with SYM64_THRESHOLD=0; the tests ask for
+    // the same by passing 0 as the offset the wide table starts from.
+
+    /// The System V "/SYM64/" table: the count and the offsets in 64 bits,
+    /// big-endian.
+    #[test]
+    fn sysv_wide_symbol_table_matches_llvm_ar() {
+        let symbols = [
+            b"lib1_init".to_vec(),
+            b"factorial".to_vec(),
+            b"print_factorial".to_vec(),
+        ];
+        let members = [MemberInfo {
+            name: b"lib1.o",
+            size: 1640,
+            symbols: Some(&symbols),
+        }];
+        let want: &[u8] = b"/SYM64/         0           0     0     0       68        `\n\0\0\
+            \0\0\0\0\0\x03\0\0\0\0\0\0\0\x88\0\0\0\0\0\0\0\x88\0\0\0\0\0\0\0\
+            \x88lib1_init\0factorial\0print_factorial\0";
+        assert_eq!(sysv_symtab(&members, 0, 0).unwrap(), want);
+    }
+
+    /// The Darwin "__.SYMDEF_64" table: every field in 64 bits,
+    /// little-endian. Its name is twelve bytes and needs no padding.
+    #[test]
+    fn darwin_wide_symbol_table_matches_llvm_ar() {
+        let symbols = [b"_one_data".to_vec(), b"_one_fn".to_vec()];
+        let members = [MemberInfo {
+            name: b"one.o",
+            size: 648,
+            symbols: Some(&symbols),
+        }];
+        let want: &[u8] = b"#1/12           0           0     0     0       84        `\n__.\
+            SYMDEF_64 \0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\x98\0\0\0\0\0\0\0\n\0\0\
+            \0\0\0\0\0\x98\0\0\0\0\0\0\0\x12\0\0\0\0\0\0\0_one_data\0_one_fn\
+            \0\0\0\0\0\0\0";
+        assert_eq!(darwin_symdef(&members, 0).unwrap(), want);
+    }
+
+    /// Two members, the first of `first_size` bytes and the second defining
+    /// the symbol `_s`: enough to put a header wherever a test wants it
+    /// without there being that much data.
+    fn two_members(first_size: u64, symbols: &[Vec<u8>]) -> [MemberInfo<'_>; 2] {
+        [
+            MemberInfo {
+                name: b"a",
+                size: first_size,
+                symbols: None,
+            },
+            MemberInfo {
+                name: b"b",
+                size: 8,
+                symbols: Some(symbols),
+            },
+        ]
+    }
+
+    /// The System V table has 32-bit offsets for as long as every header is
+    /// below 4 GiB, and is "/SYM64/" from the archive whose last header is
+    /// at 4 GiB exactly. The switch used to be an error instead.
+    #[test]
+    fn sysv_symbol_table_widens_at_four_gigabytes() {
+        const FOUR_GIB: u64 = 1 << 32;
+        let symbols = [b"_s".to_vec()];
+        // Narrow: the table's body is 4 + 4 + 3 bytes, padded to 12, so the
+        // first header is at 8 + 60 + 12 and the second 60 + first_size on.
+        let second_header = |first_size: u64| 8 + 60 + 12 + 60 + first_size;
+
+        let below = FOUR_GIB - 2 - second_header(0);
+        let table = sysv_symtab(&two_members(below, &symbols), 0, WIDE_OFFSETS_FROM).unwrap();
+        assert_eq!(&table[..16], b"/               ");
+        assert_eq!(table[60..64], [0, 0, 0, 1]);
+        assert_eq!(table[64..68], ((FOUR_GIB - 2) as u32).to_be_bytes());
+
+        let at = FOUR_GIB - second_header(0);
+        let table = sysv_symtab(&two_members(at, &symbols), 0, WIDE_OFFSETS_FROM).unwrap();
+        assert_eq!(&table[..16], b"/SYM64/         ");
+        assert_eq!(table[60..68], 1u64.to_be_bytes());
+        // The wider table is 8 + 8 + 3 bytes, padded to 20: 8 more, and the
+        // members move along by as much.
+        assert_eq!(table[68..76], (FOUR_GIB + 8).to_be_bytes());
+        assert_eq!(&table[76..79], b"_s\0");
+        assert_eq!(table.len(), 60 + 20);
+    }
+
+    /// The same for the Darwin table, which becomes "__.SYMDEF_64".
+    #[test]
+    fn darwin_symbol_table_widens_at_four_gigabytes() {
+        const FOUR_GIB: u64 = 1 << 32;
+        let symbols = [b"_s".to_vec()];
+        // Narrow: name 12, body 4 + 8 + 4 + 3 padded to 24; then the first
+        // member, whose name pads to 4.
+        let second_header = |first_size: u64| 8 + 60 + 12 + 24 + 60 + 4 + first_size;
+
+        let below = FOUR_GIB - 8 - second_header(0);
+        let table = darwin_symdef(&two_members(below, &symbols), WIDE_OFFSETS_FROM).unwrap();
+        assert_eq!(&table[60..72], b"__.SYMDEF\0\0\0");
+        assert_eq!(table[72..76], 8u32.to_le_bytes());
+        assert_eq!(table[80..84], ((FOUR_GIB - 8) as u32).to_le_bytes());
+
+        let at = FOUR_GIB - second_header(0);
+        let table = darwin_symdef(&two_members(at, &symbols), WIDE_OFFSETS_FROM).unwrap();
+        assert_eq!(&table[60..72], b"__.SYMDEF_64");
+        assert_eq!(table[72..80], 16u64.to_le_bytes());
+        assert_eq!(table[80..88], 0u64.to_le_bytes());
+        // The wider body is 8 + 16 + 8 + 3 padded to 40: 16 more.
+        assert_eq!(table[88..96], (FOUR_GIB + 16).to_le_bytes());
+        assert_eq!(table[96..104], 3u64.to_le_bytes());
+        assert_eq!(&table[104..107], b"_s\0");
+        assert_eq!(table.len(), 60 + 12 + 40);
+    }
+
     /// A name is read back up to its first NUL, so one holding a NUL cannot
     /// be stored.
     #[test]
@@ -985,16 +1144,6 @@ mod tests {
     }
 
     #[test]
-    fn member_info_symbol_bytes() {
-        let symbols = [b"a".to_vec(), b"bc".to_vec()];
-        let m = MemberInfo {
-            size: 0,
-            symbols: &symbols,
-        };
-        assert_eq!(m.symbol_bytes(), 2 + 3); // "a\0" + "bc\0"
-    }
-
-    #[test]
     fn odd_sized_member_pad_advances_next_offset() {
         // Two members, the first one odd-sized. The symbol-table offset
         // for the second member's symbol must include the 1-byte newline
@@ -1002,16 +1151,17 @@ mod tests {
         let (m0, m1) = ([b"m0".to_vec()], [b"m1".to_vec()]);
         let members = [
             MemberInfo {
+                name: b"m0",
                 size: 7, // odd → +1 pad byte before member 1's header
-                symbols: &m0,
+                symbols: Some(&m0),
             },
             MemberInfo {
+                name: b"m1",
                 size: 10, // even
-                symbols: &m1,
+                symbols: Some(&m1),
             },
         ];
-        let mut out = Vec::new();
-        write_sysv_symtab(&mut out, &members, 0).unwrap();
+        let out = sysv_symtab(&members, 0, WIDE_OFFSETS_FROM).unwrap();
         let payload = &out[60..];
         // Count = 2.
         assert_eq!(&payload[0..4], &[0, 0, 0, 2]);

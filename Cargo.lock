@@ -1309,6 +1309,7 @@ dependencies = [
  "gettext-rs",
  "libc",
  "plib",
+ "unix-lzw",
 ]
 
 [[package]]

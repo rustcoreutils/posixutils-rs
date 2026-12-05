@@ -14,7 +14,6 @@ use flate2::Compression;
 use gettextrs::gettext;
 use plib::diag;
 use plib::io::input_stream;
-use plib::lzw::{UnixLZWReader, UnixLZWWriter};
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, File};
 use std::io::{self, IsTerminal, Read, Write};
@@ -753,12 +752,16 @@ fn check_path_max(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
-/// Compress data using LZW algorithm
+/// Compress data using LZW algorithm, with codes of up to `bits` bits
+/// (default 16); `bits` is already validated.
 fn compress_lzw(data: &[u8], bits: Option<u32>) -> io::Result<Vec<u8>> {
-    let mut encoder = UnixLZWWriter::new(bits);
-    let mut out = encoder.write(data)?;
-    out.extend_from_slice(&encoder.close()?);
-    Ok(out)
+    match bits {
+        None => Ok(unix_lzw::compress(data)),
+        Some(bits) => {
+            let bits = u8::try_from(bits).map_err(|_| io::ErrorKind::InvalidInput)?;
+            unix_lzw::compress_with_max_bits(data, bits)
+        }
+    }
 }
 
 /// Compress data using DEFLATE/gzip algorithm
@@ -771,17 +774,7 @@ fn compress_gzip(data: &[u8], level: Option<u32>) -> io::Result<Vec<u8>> {
 
 /// Decompress data using LZW algorithm
 fn decompress_lzw(data: &[u8]) -> io::Result<Vec<u8>> {
-    let cursor = io::Cursor::new(data.to_vec());
-    let mut decoder = UnixLZWReader::new(Box::new(cursor));
-    let mut output = Vec::new();
-    loop {
-        let buf = decoder.read()?;
-        if buf.is_empty() {
-            break;
-        }
-        output.extend_from_slice(&buf);
-    }
-    Ok(output)
+    unix_lzw::decompress(data)
 }
 
 /// Decompress data using DEFLATE/gzip algorithm

@@ -17,7 +17,8 @@
 //!
 //! - **Simple utilities** (ar, nm, strings, strip, etc.): use [`init_locale`]
 //!   in `main`, then call [`error`] / [`warning`] with already-`gettext`'d
-//!   strings. At exit, return [`exit_status`].
+//!   strings, or [`error_path`] for an error about a file. At exit, return
+//!   [`exit_status`].
 //!
 //! - **Parser-style utilities** (yacc, lex, cc): also call [`set_source`]
 //!   for each input file and use [`error_at`] / [`warning_at`] with a
@@ -29,6 +30,7 @@
 use std::cell::RefCell;
 use std::fmt;
 use std::io::{self, Write};
+use std::path::Path;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 /// Source position for line/column-tracked diagnostics.
@@ -413,14 +415,52 @@ pub fn error_text(e: &(dyn std::error::Error + 'static)) -> String {
 /// Output format: `"<util>: <msg>"`.
 pub fn error(msg: &str) {
     ERROR_COUNT.fetch_add(1, Ordering::SeqCst);
-    write_plain("error", msg);
+    write_plain("error", msg.as_bytes());
+}
+
+/// Emit an error diagnostic about the file `path`, as [`error`] does:
+/// `"<util>: <path>: <reason>"`.
+///
+/// The pathname is written as its bytes, so a name that is not UTF-8 is
+/// the one the user gave, where `Path::display` would put U+FFFD in place
+/// of each byte that does not decode -- and name a file that does not
+/// exist.
+pub fn error_path(path: &Path, reason: &str) {
+    ERROR_COUNT.fetch_add(1, Ordering::SeqCst);
+    write_plain("error", &path_message(path, reason));
+}
+
+/// `PATH: REASON`, the pathname as its bytes.
+fn path_message(path: &Path, reason: &str) -> Vec<u8> {
+    let mut msg = path_bytes(path).into_owned();
+    msg.extend_from_slice(b": ");
+    msg.extend_from_slice(reason.as_bytes());
+    msg
+}
+
+/// The bytes that name `path`. On Windows a pathname is UTF-16, and one
+/// that is not valid Unicode has no faithful UTF-8 form; it is written
+/// lossily there.
+fn path_bytes(path: &Path) -> std::borrow::Cow<'_, [u8]> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        std::borrow::Cow::Borrowed(path.as_os_str().as_bytes())
+    }
+    #[cfg(not(unix))]
+    {
+        match path.to_string_lossy() {
+            std::borrow::Cow::Borrowed(s) => std::borrow::Cow::Borrowed(s.as_bytes()),
+            std::borrow::Cow::Owned(s) => std::borrow::Cow::Owned(s.into_bytes()),
+        }
+    }
 }
 
 /// Emit a warning diagnostic with no source-position information.
 /// Output format: `"<util>: warning: <msg>"`.
 pub fn warning(msg: &str) {
     WARNING_COUNT.fetch_add(1, Ordering::SeqCst);
-    write_plain("warning", msg);
+    write_plain("warning", msg.as_bytes());
 }
 
 /// Emit an error at the given source position.
@@ -441,20 +481,26 @@ fn util_prefix() -> String {
     UTIL_NAME.with(|s| s.borrow().clone())
 }
 
-fn write_plain(level: &str, msg: &str) {
-    let util = util_prefix();
-    let mut out = io::stderr().lock();
-    let _ = if util.is_empty() {
-        if level == "error" {
-            writeln!(out, "{}", msg)
-        } else {
-            writeln!(out, "{}: {}", level, msg)
-        }
-    } else if level == "error" {
-        writeln!(out, "{}: {}", util, msg)
-    } else {
-        writeln!(out, "{}: {}: {}", util, level, msg)
-    };
+fn write_plain(level: &str, msg: &[u8]) {
+    let line = plain_line(&util_prefix(), level, msg);
+    let _ = io::stderr().lock().write_all(&line);
+}
+
+/// `"<util>: [<level>: ]<msg>\n"`; the level is left out for an error, and
+/// the utility's name when none was given.
+fn plain_line(util: &str, level: &str, msg: &[u8]) -> Vec<u8> {
+    let mut line = Vec::new();
+    if !util.is_empty() {
+        line.extend_from_slice(util.as_bytes());
+        line.extend_from_slice(b": ");
+    }
+    if level != "error" {
+        line.extend_from_slice(level.as_bytes());
+        line.extend_from_slice(b": ");
+    }
+    line.extend_from_slice(msg);
+    line.push(b'\n');
+    line
 }
 
 fn write_at(pos: Position, level: &str, msg: &str) {
@@ -470,6 +516,32 @@ fn write_at(pos: Position, level: &str, msg: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn plain_line_prefixes_the_utility_and_any_level_but_error() {
+        assert_eq!(plain_line("asa", "error", b"bad"), b"asa: bad\n");
+        assert_eq!(plain_line("asa", "warning", b"odd"), b"asa: warning: odd\n");
+        assert_eq!(plain_line("", "error", b"bad"), b"bad\n");
+        assert_eq!(plain_line("", "warning", b"odd"), b"warning: odd\n");
+    }
+
+    #[test]
+    fn path_message_names_the_file() {
+        assert_eq!(
+            path_message(Path::new("dir/f"), "No such file or directory"),
+            b"dir/f: No such file or directory"
+        );
+    }
+
+    // A pathname that is not UTF-8 is written as its own bytes, not with
+    // U+FFFD in place of the byte that does not decode.
+    #[cfg(unix)]
+    #[test]
+    fn path_message_keeps_a_non_utf8_name_byte_for_byte() {
+        use std::os::unix::ffi::OsStrExt;
+        let path = Path::new(std::ffi::OsStr::from_bytes(b"n\xe9"));
+        assert_eq!(path_message(path, "gone"), b"n\xe9: gone");
+    }
 
     #[test]
     fn write_error_reads_as_a_write_error_boxed_or_inside_io_error() {

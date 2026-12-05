@@ -139,11 +139,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             Err(Failure::Input(e)) => {
                 // What came before the failure, before the diagnostic.
                 flush_or_exit(&mut out);
-                plib::diag::error(&format!(
-                    "{}: {}",
-                    filename.display(),
-                    plib::diag::io_error_text(&e)
-                ));
+                plib::diag::error_path(filename, &plib::diag::io_error_text(&e));
             }
             Err(Failure::Output(e)) => write_error_exit(&e),
         }

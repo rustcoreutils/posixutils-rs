@@ -605,3 +605,17 @@ fn asa_lc_ctype_alone_selects_the_character_set() {
     assert_eq!(out.stdout, b"hello\n");
     assert!(out.status.success(), "status {:?}", out.status);
 }
+
+// A diagnostic names the operand as its bytes, even one that is not UTF-8.
+#[cfg(unix)]
+#[test]
+fn asa_diagnostic_names_a_non_utf8_operand_as_given() {
+    let name = plib::testing::os_bytes(b"no-such-\xe9");
+    let out = plib::testing::run_test_base_os("asa", &[name], b"", &[]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(
+        out.stderr.starts_with(b"asa: no-such-\xe9: "),
+        "stderr {:?}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}

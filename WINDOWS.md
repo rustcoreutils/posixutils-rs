@@ -158,7 +158,7 @@ Windows (or the crate is split), never stubbed.
 `#[cfg(unix)]` in `plib/src/lib.rs`; a crate that needs one ports that module
 (or the part it uses) first, as its own commit, with the module's unit tests
 running on Windows. Ported so far: `diag`, `io` (including the terminal for
-prompts), `locale` (characters, case and `strftime`), `lzw`, `regex`, `testing`,
+prompts), `locale` (characters, case and `strftime`), `regex`, `testing`,
 `archive`, `cscan`, `linediff`, `perm` (a file's mode, both platforms), `tmp`. Still
 Unix-only: `curuser`, `exec`, `group`, `modestr`, `platform`, `priority`,
 `projectdir`, `sccsfile`, `syslog`, `test_expr`, `tty`, `user`, `utmpx`.

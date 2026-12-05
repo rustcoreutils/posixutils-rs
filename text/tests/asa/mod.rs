@@ -378,7 +378,7 @@ fn asa_alternating_spacing() {
 }
 
 // ---------------------------------------------------------------------------
-// Operands, `-`, `--` and error paths (audit "Test coverage signal")
+// Operands, `-`, `--` and error paths
 // ---------------------------------------------------------------------------
 
 use std::io::Write;
@@ -402,8 +402,9 @@ fn tmp_file(name: &str, content: &str) -> plib::testing::TempFile {
 
 #[test]
 fn asa_nonexistent_file_errors() {
-    let (_, stderr, code) = asa_run(&["no-such-file-xyz"]);
+    let (stdout, stderr, code) = asa_run(&["no-such-file-xyz"]);
     assert_eq!(code, 1, "a missing operand must exit non-zero");
+    assert_eq!(stdout, "", "nothing is written for a missing operand");
     assert!(
         stderr.contains("no-such-file-xyz"),
         "the diagnostic must name the file, got {stderr:?}"
@@ -412,15 +413,16 @@ fn asa_nonexistent_file_errors() {
 
 #[test]
 fn asa_continues_past_a_missing_file() {
-    // POSIX CONSEQUENCES OF ERRORS is Default, but the historical behavior is
-    // to process the remaining operands and still exit non-zero.
+    // CONSEQUENCES OF ERRORS is Default, which requires it (XCU 1.4): a
+    // diagnostic, then the next operand, and an exit status that reports
+    // the error.
     let good = tmp_file("good", " kept\n");
-    let (stdout, _, code) = asa_run(&["no-such-file-xyz", good.to_str().unwrap()]);
+    let (stdout, stderr, code) = asa_run(&["no-such-file-xyz", good.to_str().unwrap()]);
     assert_eq!(code, 1);
-    assert!(
-        stdout.contains("kept"),
-        "later operands must still be processed, got {stdout:?}"
-    );
+    // Exactly the later file's output: no stray <newline> for the one that
+    // could not be opened.
+    assert_eq!(stdout, "kept\n");
+    assert!(stderr.contains("no-such-file-xyz"), "stderr {stderr:?}");
 }
 
 #[test]
@@ -443,6 +445,7 @@ fn asa_dash_interleaved_with_files() {
     let out = child.wait_with_output().expect("wait asa");
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert_eq!(stdout, "first\nsecond\nthird\n", "got {stdout:?}");
+    assert!(out.status.success(), "status {:?}", out.status);
 }
 
 /// `asa args` run in `dir`, for operands named relative to it.
@@ -535,4 +538,110 @@ fn asa_dies_by_sigpipe_on_a_closed_pipe() {
     let big = " line of a long report\n".repeat(200_000);
     let f = tmp_file("big", &big);
     plib::testing::assert_dies_by_sigpipe("asa", &[f.to_str().unwrap()]);
+}
+
+// A file whose last line has no <newline> still ends that line before the
+// next file begins.
+#[test]
+fn asa_unterminated_last_line_then_next_file() {
+    let a = tmp_file("a", " a");
+    let b = tmp_file("b", "+b\n");
+    let (stdout, _, code) = asa_run(&[a.to_str().unwrap(), b.to_str().unwrap()]);
+    assert_eq!((stdout.as_str(), code), ("a\nb\n", 0));
+}
+
+// An empty operand writes nothing, and the next file's first line is still
+// the first of its input.
+#[test]
+fn asa_empty_file_between_files() {
+    let a = tmp_file("a", " a\n");
+    let empty = tmp_file("empty", "");
+    let b = tmp_file("b", "+b\n");
+    let (stdout, _, code) = asa_run(&[
+        a.to_str().unwrap(),
+        empty.to_str().unwrap(),
+        b.to_str().unwrap(),
+    ]);
+    assert_eq!((stdout.as_str(), code), ("a\nb\n", 0));
+}
+
+// In a UTF-8 locale a byte that begins no character is a character of its
+// own: it is the control character, and goes.
+#[test]
+fn asa_invalid_first_byte_in_utf8_locale() {
+    let Some(locale) = utf8_locale() else {
+        return;
+    };
+    let out = plib::testing::run_test_base_with_env(
+        "asa",
+        &[],
+        b"\xffhello\n+x\n\xe6\x97\n y\n",
+        &[("LC_ALL", &locale)],
+    );
+    assert_eq!(out.stdout, b"hello\rx\n\x97\ny\n");
+    assert!(out.status.success(), "status {:?}", out.status);
+}
+
+// LC_CTYPE alone, with LC_ALL unset, decides what a character is.
+#[test]
+fn asa_lc_ctype_alone_selects_the_character_set() {
+    let Some(locale) = utf8_locale() else {
+        return;
+    };
+    let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_asa"));
+    plib::testing::clear_env(&mut cmd).env("LC_CTYPE", &locale);
+    let mut child = cmd
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn asa");
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all("éhello\n".as_bytes())
+        .unwrap();
+    let out = child.wait_with_output().expect("wait asa");
+    assert_eq!(out.stdout, b"hello\n");
+    assert!(out.status.success(), "status {:?}", out.status);
+}
+
+// A diagnostic names the operand as its bytes, even one that is not UTF-8.
+#[cfg(unix)]
+#[test]
+fn asa_diagnostic_names_a_non_utf8_operand_as_given() {
+    let name = plib::testing::os_bytes(b"no-such-\xe9");
+    let out = plib::testing::run_test_base_os("asa", &[name], b"", &[]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(
+        out.stderr.starts_with(b"asa: no-such-\xe9: "),
+        "stderr {:?}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+// --help says what asa is and how to call it; the internals the source
+// documents are not part of it.
+#[test]
+fn asa_long_help_is_the_summary_and_usage() {
+    let (stdout, _, code) = asa_run(&["--help"]);
+    assert_eq!(code, 0);
+    assert!(
+        stdout.starts_with("asa - interpret carriage-control characters\n\nUsage: asa"),
+        "stdout {stdout:?}"
+    );
+}
+
+// A line far longer than any read is copied through whole, and the next
+// line's '+' still replaces its <newline>.
+#[test]
+fn asa_line_longer_than_the_read_buffer() {
+    let long = "x".repeat(1 << 20);
+    let f = tmp_file("long", &format!(" {long}\n+over\n"));
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_asa"))
+        .arg(f.to_str().unwrap())
+        .output()
+        .expect("run asa");
+    assert!(out.status.success(), "status {:?}", out.status);
+    assert!(out.stdout == format!("{long}\rover\n").as_bytes());
 }

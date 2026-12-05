@@ -1697,3 +1697,103 @@ fn zcat_invoked_by_non_utf8_name() {
     assert!(output.status.success(), "{output:?}");
     assert_eq!(output.stdout, b"hello\n");
 }
+
+/// Run the binary `cmd args`, feeding it `input`; its output.
+fn pipe_through(cmd: &str, args: &[&str], input: &[u8]) -> std::process::Output {
+    let mut child = std::process::Command::new(plib::testing::get_binary_path(cmd))
+        .args(args)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let input = input.to_vec();
+    let writer = std::thread::spawn(move || stdin.write_all(&input));
+    let output = child.wait_with_output().unwrap();
+    writer.join().unwrap().unwrap();
+    output
+}
+
+// Empty input compresses to the header alone, as ncompress has it; it made
+// compress panic.
+#[test]
+fn compress_empty_input_writes_the_header() {
+    let output = pipe_through("compress", &["-c"], b"");
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(output.stdout, [0x1f, 0x9d, 0x90]);
+    let back = pipe_through("compress", &["-dc"], &output.stdout);
+    assert!(back.status.success(), "{back:?}");
+    assert!(back.stdout.is_empty());
+}
+
+/// Bytes that fill any string table: every code width is reached, and the
+/// table is full and cleared.
+fn noisy_text(len: usize) -> Vec<u8> {
+    let mut x: u32 = 1;
+    (0..len)
+        .map(|i| {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            if (i / 50_000) % 2 == 0 {
+                b'a' + (x % 6) as u8
+            } else {
+                x as u8
+            }
+        })
+        .collect()
+}
+
+// Every -b width round-trips through compress -d, with the table filled and
+// cleared.
+#[test]
+fn compress_every_width_round_trips() {
+    let data = noisy_text(300_000);
+    for bits in 9..=16 {
+        let b = bits.to_string();
+        let z = pipe_through("compress", &["-c", "-b", &b], &data);
+        assert!(z.status.success(), "-b {bits}: {z:?}");
+        assert_eq!(z.stdout[2], 0x80 | bits as u8, "-b {bits} header");
+        let back = pipe_through("compress", &["-dc"], &z.stdout);
+        assert!(back.status.success(), "-b {bits}");
+        assert!(back.stdout == data, "-b {bits} round trip");
+    }
+}
+
+/// `gzip -dc` of `z`, or `None` if gzip cannot be run or fails.
+fn gunzip(z: &[u8]) -> Option<Vec<u8>> {
+    let mut gzip = std::process::Command::new("gzip")
+        .arg("-dc")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .ok()?;
+    let mut stdin = gzip.stdin.take()?;
+    let z = z.to_vec();
+    let writer = std::thread::spawn(move || stdin.write_all(&z));
+    let back = gzip.wait_with_output().ok()?;
+    let _ = writer.join();
+    back.status.success().then_some(back.stdout)
+}
+
+// gzip reads .Z, so a stream it cannot read is one other systems cannot.
+// At -b 9 compress once wrote 9-bit codes past the point where every
+// decoder reads 10. A width gzip refuses even for one byte is one it does
+// not support (FreeBSD's and macOS's gzip refuse below 12), and is
+// skipped, as is the whole test where gzip is not installed.
+#[test]
+fn gzip_reads_compress_output_at_every_width() {
+    let data = noisy_text(300_000);
+    for bits in 9..=16 {
+        let b = bits.to_string();
+        let one = pipe_through("compress", &["-c", "-b", &b], b"x").stdout;
+        if gunzip(&one).as_deref() != Some(b"x") {
+            eprintln!("gzip does not read -b {bits}; skipped");
+            continue;
+        }
+        let z = pipe_through("compress", &["-c", "-b", &b], &data).stdout;
+        assert!(gunzip(&z) == Some(data.clone()), "gzip reads -b {bits}");
+    }
+}

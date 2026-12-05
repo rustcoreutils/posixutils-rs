@@ -761,10 +761,14 @@ pub fn mb_char_slices(bytes: &[u8]) -> Vec<&[u8]> {
 /// valid text for `regexec`, which then reports no match at all.
 pub fn next_char_offset(bytes: &[u8], pos: usize) -> Option<usize> {
     let rest = bytes.get(pos..).filter(|rest| !rest.is_empty())?;
-    // No encoding has a character longer than this.
-    const MAX_CHAR_LEN: usize = 16;
     Some(pos + mb_char_len_fn()(&rest[..rest.len().min(MAX_CHAR_LEN)]))
 }
+
+/// The most bytes one character can take in any encoding a locale may
+/// select: [`next_char_offset`] needs no more than this many to tell where
+/// a character ends, so a reader that streams its input need hold only
+/// this much to find the first character of a line.
+pub const MAX_CHAR_LEN: usize = 16;
 
 /// The byte ranges of `bytes` that lie between the sequences the C runtime
 /// cannot decode to a `wchar_t` under the current `LC_CTYPE`, in order, an

@@ -9,6 +9,7 @@
 
 use clap::{CommandFactory, Parser};
 use gettextrs::gettext;
+use plib::locale::MAX_CHAR_LEN;
 use plib::optarg::OptionArguments;
 use plib::regex::{Regex, RegexFlags};
 use std::{
@@ -86,9 +87,8 @@ fn is_word_char(ch: &[u8]) -> bool {
 /// Whether `line[start..end]` stands as a word for `-w`: no word constituent just before it
 /// or just after it.
 fn is_word_at(line: &[u8], start: usize, end: usize) -> bool {
-    // No character is longer than this; a window that starts inside one still ends with the
-    // whole character before `start`.
-    const MAX_CHAR_LEN: usize = 16;
+    // No character is longer than MAX_CHAR_LEN; a window that starts inside one still ends
+    // with the whole character before `start`.
     let before = &line[start.saturating_sub(MAX_CHAR_LEN)..start];
     let after = &line[end..line.len().min(end + MAX_CHAR_LEN)];
     let word_before = plib::locale::mb_char_slices(before)

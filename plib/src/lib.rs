@@ -23,7 +23,6 @@ pub mod group;
 pub mod io;
 pub mod linediff;
 pub mod locale;
-pub mod lzw;
 #[cfg(unix)]
 pub mod madefs;
 #[cfg(unix)]

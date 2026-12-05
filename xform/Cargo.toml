@@ -9,6 +9,7 @@ rust-version.workspace = true
 
 [dependencies]
 plib = { path = "../plib" }
+unix-lzw = { path = "../unix-lzw" }
 clap.workspace = true
 libc.workspace = true
 gettext-rs.workspace = true

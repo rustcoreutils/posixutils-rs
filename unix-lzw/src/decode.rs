@@ -267,7 +267,8 @@ enum State {
 /// its data without error, and only some corruption is detectable.
 ///
 /// An error from the inner reader is returned as it is, and the read can be
-/// retried. A format error ([`io::ErrorKind::InvalidData`]) is final: every
+/// retried; one that comes after a read has decoded some bytes is returned
+/// by the next read, after those bytes. A format error ([`io::ErrorKind::InvalidData`]) is final: every
 /// later read returns it again.
 ///
 /// ```
@@ -289,6 +290,11 @@ pub struct Decoder<R: Read> {
     codes: CodeReader,
     /// Decoded bytes not yet returned, last first.
     stack: Vec<u8>,
+    /// The header's code width, once read.
+    max_bits: Option<u8>,
+    /// An error from the inner reader that came after output a read
+    /// returned; the next read returns it.
+    deferred: Option<io::Error>,
 }
 
 impl<R: Read> Decoder<R> {
@@ -299,16 +305,15 @@ impl<R: Read> Decoder<R> {
             state: State::Header([0; 3], 0),
             codes: CodeReader::new(),
             stack: Vec::new(),
+            max_bits: None,
+            deferred: None,
         }
     }
 
     /// The largest code width the stream's header announces, once it has
     /// been read.
     pub fn max_bits(&self) -> Option<u8> {
-        match &self.state {
-            State::Codes(stream) => Some(stream.max_bits),
-            _ => None,
-        }
+        self.max_bits
     }
 
     /// The inner reader.
@@ -339,7 +344,11 @@ impl<R: Read> Decoder<R> {
                     }
                     self.state = match *len {
                         0 => State::Done,
-                        3 => State::Codes(Box::new(Stream::new(*header)?)),
+                        3 => {
+                            let stream = Stream::new(*header)?;
+                            self.max_bits = Some(stream.max_bits);
+                            State::Codes(Box::new(stream))
+                        }
                         _ => return Err(invalid("not in compressed format")),
                     };
                 }
@@ -359,6 +368,9 @@ impl<R: Read> Decoder<R> {
 
 impl<R: Read> Read for Decoder<R> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if let Some(e) = self.deferred.take() {
+            return Err(e);
+        }
         let mut n = 0;
         while n < buf.len() {
             if !self.stack.is_empty() {
@@ -381,8 +393,12 @@ impl<R: Read> Read for Decoder<R> {
                     if e.kind() == io::ErrorKind::InvalidData {
                         self.state = State::Failed(e.kind(), e.to_string());
                     }
-                    // What was decoded before the error is returned first.
+                    // What was decoded before the error is returned first,
+                    // and the error by the next read.
                     if n > 0 {
+                        if e.kind() != io::ErrorKind::InvalidData {
+                            self.deferred = Some(e);
+                        }
                         break;
                     }
                     return Err(e);
@@ -520,11 +536,10 @@ mod tests {
         let z = crate::compress_with_max_bits(b"x", 12).unwrap();
         let mut decoder = Decoder::new(&z[..]);
         assert_eq!(decoder.max_bits(), None);
-        decoder.read_to_end(&mut Vec::new()).unwrap();
-        // Done: the header's width is gone with the stream.
-        let mut decoder = Decoder::new(&z[..]);
         decoder.read_exact(&mut [0u8; 1]).unwrap();
         assert_eq!(decoder.max_bits(), Some(12));
+        decoder.read_to_end(&mut Vec::new()).unwrap();
+        assert_eq!(decoder.max_bits(), Some(12), "after the end");
     }
 
     #[test]
@@ -532,5 +547,58 @@ mod tests {
         let mut decoder = Decoder::new(&b"\x1f\x9d\x90\x61\x00"[..]);
         assert_eq!(decoder.read(&mut []).unwrap(), 0);
         assert_eq!(decoder.max_bits(), None);
+    }
+
+    /// Hands out `data`, then fails once with `error`, then reports the end.
+    struct FailsOnce {
+        data: Vec<u8>,
+        error: Option<io::ErrorKind>,
+    }
+
+    impl Read for FailsOnce {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            if !self.data.is_empty() {
+                let n = buf.len().min(self.data.len());
+                buf[..n].copy_from_slice(&self.data[..n]);
+                self.data.drain(..n);
+                return Ok(n);
+            }
+            match self.error.take() {
+                Some(kind) => Err(kind.into()),
+                None => Ok(0),
+            }
+        }
+    }
+
+    #[test]
+    fn an_inner_error_after_some_output_is_not_lost() {
+        let text = b"a line of text, and another line of text\n".repeat(50);
+        let z = crate::compress(&text);
+        let mut decoder = Decoder::new(FailsOnce {
+            data: z[..z.len() / 2].to_vec(),
+            error: Some(io::ErrorKind::ConnectionReset),
+        });
+        let mut out = vec![0u8; text.len()];
+        let n = decoder.read(&mut out).unwrap();
+        assert!(n > 0 && text.starts_with(&out[..n]));
+        let err = decoder.read(&mut out).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::ConnectionReset);
+        // Reported once, like any inner error. Reading on, the codes read
+        // before it are decoded, and the inner reader's end ends the stream.
+        let mut rest = out[..n].to_vec();
+        decoder.read_to_end(&mut rest).unwrap();
+        assert!(rest.len() > n && text.starts_with(&rest));
+    }
+
+    #[test]
+    fn read_to_end_fails_when_the_inner_reader_fails() {
+        let text = b"0123456789".repeat(500);
+        let z = crate::compress(&text);
+        let mut decoder = Decoder::new(FailsOnce {
+            data: z[..z.len() - 3].to_vec(),
+            error: Some(io::ErrorKind::ConnectionReset),
+        });
+        let err = decoder.read_to_end(&mut Vec::new()).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::ConnectionReset);
     }
 }

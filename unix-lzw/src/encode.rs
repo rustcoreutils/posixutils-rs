@@ -267,6 +267,7 @@ impl Lzw {
     }
 
     /// End the stream: the pending string's code, then the last byte.
+    /// Calling it again adds nothing.
     pub(crate) fn finish(&mut self, out: &mut Vec<u8>) {
         if let Some(ent) = self.ent.take() {
             self.write_data_code(ent, out);
@@ -290,8 +291,11 @@ impl Lzw {
 ///
 /// LZW has no way to end a code early, so [`flush`](Write::flush) writes
 /// out only the complete bytes compressed so far; the stream is complete
-/// only once [`finish`](Encoder::finish) has returned. An encoder dropped
-/// without it finishes the stream on a best-effort basis, ignoring errors.
+/// only once [`finish`](Encoder::finish) or
+/// [`try_finish`](Encoder::try_finish) has returned `Ok`. An encoder
+/// dropped before either was called finishes the stream on a best-effort
+/// basis, ignoring errors; one dropped after a failed finish, or while the
+/// thread panics, writes nothing more.
 ///
 /// ```
 /// use std::io::Write;
@@ -305,11 +309,14 @@ impl Lzw {
 /// ```
 #[derive(Debug)]
 pub struct Encoder<W: Write> {
-    /// `None` once finished.
+    /// `None` once [`finish`](Encoder::finish) has returned it.
     inner: Option<W>,
     lzw: Lzw,
     /// Compressed bytes not yet written to `inner`.
     pending: Vec<u8>,
+    /// The last code is in `pending`: no more input, and nothing for
+    /// `Drop` to do.
+    ended: bool,
 }
 
 impl<W: Write> Encoder<W> {
@@ -344,6 +351,7 @@ impl<W: Write> Encoder<W> {
             inner: Some(inner),
             lzw,
             pending,
+            ended: false,
         }
     }
 
@@ -366,17 +374,29 @@ impl<W: Write> Encoder<W> {
     ///
     /// # Errors
     ///
-    /// Any error the inner writer returns. The stream is then incomplete.
+    /// Any error the inner writer returns. The stream is then incomplete,
+    /// and the writer is dropped with the encoder; to retry, use
+    /// [`try_finish`](Encoder::try_finish).
     pub fn finish(mut self) -> io::Result<W> {
-        self.finish_stream()?;
+        self.try_finish()?;
         Ok(self
             .inner
             .take()
             .expect("an encoder holds its writer until finished"))
     }
 
-    fn finish_stream(&mut self) -> io::Result<()> {
+    /// Complete the stream, write all of it to the inner writer, and flush
+    /// that, keeping the encoder. After this has been called the encoder
+    /// takes no more input; calling it again writes what is left, so it
+    /// can be retried after an error such as
+    /// [`WouldBlock`](io::ErrorKind::WouldBlock).
+    ///
+    /// # Errors
+    ///
+    /// Any error the inner writer returns.
+    pub fn try_finish(&mut self) -> io::Result<()> {
         self.lzw.finish(&mut self.pending);
+        self.ended = true;
         self.write_pending()?;
         self.get_mut().flush()
     }
@@ -407,7 +427,15 @@ impl<W: Write> Encoder<W> {
 impl<W: Write> Write for Encoder<W> {
     /// Compress up to 64 KiB of `buf`, after writing out what earlier calls
     /// compressed. An error from the inner writer leaves `buf` untaken.
+    /// After [`try_finish`](Encoder::try_finish) this fails with
+    /// [`InvalidInput`](io::ErrorKind::InvalidInput).
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if self.ended {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "the .Z stream is already finished",
+            ));
+        }
         self.write_pending()?;
         let taken = buf.len().min(WRITE_CHUNK);
         self.lzw.update(&buf[..taken], &mut self.pending);
@@ -424,8 +452,8 @@ impl<W: Write> Write for Encoder<W> {
 
 impl<W: Write> Drop for Encoder<W> {
     fn drop(&mut self) {
-        if self.inner.is_some() {
-            let _ = self.finish_stream();
+        if self.inner.is_some() && !self.ended && !std::thread::panicking() {
+            let _ = self.try_finish();
         }
     }
 }
@@ -605,5 +633,76 @@ mod tests {
             encoder.write_all(b"ab").unwrap();
         }
         assert_eq!(sink, compress_all(b"ab", 16));
+    }
+
+    /// Fails its first `refusals` writes with `WouldBlock`, then takes all.
+    struct Busy {
+        refusals: usize,
+        out: Vec<u8>,
+    }
+
+    impl Write for Busy {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            if self.refusals > 0 {
+                self.refusals -= 1;
+                return Err(io::ErrorKind::WouldBlock.into());
+            }
+            self.out.extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn try_finish_can_be_retried() {
+        let data = b"the end of the stream, the end of the stream";
+        let mut encoder = Encoder::new(Busy {
+            refusals: 0,
+            out: Vec::new(),
+        });
+        encoder.write_all(data).unwrap();
+        encoder.get_mut().refusals = 2;
+        for _ in 0..2 {
+            let err = encoder.try_finish().unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::WouldBlock);
+        }
+        encoder.try_finish().unwrap();
+        encoder.try_finish().unwrap();
+        assert_eq!(encoder.finish().unwrap().out, compress_all(data, 16));
+    }
+
+    #[test]
+    fn a_finished_stream_takes_no_more_input() {
+        let mut encoder = Encoder::new(Vec::new());
+        encoder.write_all(b"abc").unwrap();
+        encoder.try_finish().unwrap();
+        let err = encoder.write(b"d").unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(encoder.finish().unwrap(), compress_all(b"abc", 16));
+    }
+
+    /// Counts its writes, all of which fail.
+    struct CountedFailure<'a>(&'a std::cell::Cell<usize>);
+
+    impl Write for CountedFailure<'_> {
+        fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+            self.0.set(self.0.get() + 1);
+            Err(io::ErrorKind::BrokenPipe.into())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn drop_does_not_write_after_a_failed_finish() {
+        let writes = std::cell::Cell::new(0);
+        let encoder = Encoder::new(CountedFailure(&writes));
+        assert!(encoder.finish().is_err());
+        assert_eq!(writes.get(), 1, "only finish wrote");
     }
 }

@@ -19,7 +19,9 @@ fn round_trip() -> io::Result<()> {
 ```
 
 - `Encoder<W: Write>` and `Decoder<R: Read>` stream, in constant memory
-  (about 420 KiB and 260 KiB), in time linear in the input.
+  (about 420 KiB and 260 KiB), in time linear in the input. Over a
+  non-blocking writer, `Encoder::try_finish` can be retried until the
+  stream is complete.
 - `compress`, `compress_with_max_bits` and `decompress` work on slices.
 - Code widths from 9 to 16 bits, as `compress -b`.
 

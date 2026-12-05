@@ -1,0 +1,17 @@
+[package]
+name = "unix-lzw"
+version = "0.10.0"
+authors = ["Jeff Garzik"]
+description = "Read and write the .Z format of Unix compress(1): streaming LZW encoder and decoder, byte-exact with ncompress"
+readme = "README.md"
+keywords = ["lzw", "compress", "ncompress", "unix", "decompression"]
+categories = ["compression", "encoding"]
+repository.workspace = true
+license.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+
+[lints]
+workspace = true

@@ -631,3 +631,17 @@ fn asa_long_help_is_the_summary_and_usage() {
         "stdout {stdout:?}"
     );
 }
+
+// A line far longer than any read is copied through whole, and the next
+// line's '+' still replaces its <newline>.
+#[test]
+fn asa_line_longer_than_the_read_buffer() {
+    let long = "x".repeat(1 << 20);
+    let f = tmp_file("long", &format!(" {long}\n+over\n"));
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_asa"))
+        .arg(f.to_str().unwrap())
+        .output()
+        .expect("run asa");
+    assert!(out.status.success(), "status {:?}", out.status);
+    assert!(out.stdout == format!("{long}\rover\n").as_bytes());
+}

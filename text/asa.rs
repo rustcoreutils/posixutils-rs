@@ -15,19 +15,6 @@ use gettextrs::gettext;
 use plib::io::input_reader;
 use plib::locale::next_char_offset;
 
-/// asa - interpret carriage-control characters
-///
-/// POSIX.2024 COMPLIANCE:
-/// - Interprets first character of each line as carriage-control character
-/// - Supported control characters per POSIX:
-///   - ' ' (space): Single spacing (advance one line)
-///   - '0': Double spacing (advance two lines with blank line before)
-///   - '1': New page (form-feed character)
-///   - '+': Overprint (carriage return without line advance)
-/// - Special rule: '+' as first character of first line treated as space
-/// - Extension: '-' for triple-spacing (non-POSIX)
-/// - Processes multiple files sequentially, each with independent state
-/// - Reads from stdin if no files specified or "-" given
 #[derive(Parser)]
 #[command(version, about = gettext("asa - interpret carriage-control characters"))]
 struct Args {
@@ -120,7 +107,7 @@ fn asa_file<W: Write>(pathname: &Path, out: &mut W) -> Result<(), Failure> {
     asa_stream(&mut reader, out)
 }
 
-fn main() -> Result<(), Box<dyn std::error::Error>> {
+fn main() {
     plib::diag::init_locale("asa");
 
     let mut args = plib::optarg::parse::<Args>();

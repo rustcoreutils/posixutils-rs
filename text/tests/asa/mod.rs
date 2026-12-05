@@ -619,3 +619,15 @@ fn asa_diagnostic_names_a_non_utf8_operand_as_given() {
         String::from_utf8_lossy(&out.stderr)
     );
 }
+
+// --help says what asa is and how to call it; the internals the source
+// documents are not part of it.
+#[test]
+fn asa_long_help_is_the_summary_and_usage() {
+    let (stdout, _, code) = asa_run(&["--help"]);
+    assert_eq!(code, 0);
+    assert!(
+        stdout.starts_with("asa - interpret carriage-control characters\n\nUsage: asa"),
+        "stdout {stdout:?}"
+    );
+}

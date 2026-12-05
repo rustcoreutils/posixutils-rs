@@ -57,7 +57,9 @@
 //! stream's codes at 10 bits once its string table is full; ncompress
 //! keeps writing 9-bit codes, and defines one string more than a decoder
 //! does. This encoder writes what decoders read: the decoders of
-//! ncompress, of gzip and of this crate read its 9-bit output back exactly.
+//! ncompress, of GNU gzip and of this crate read its 9-bit output back
+//! exactly. (The gzip of FreeBSD and macOS reads no stream below 12 bits,
+//! from any encoder.)
 //!
 //! # The format
 //!

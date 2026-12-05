@@ -1761,31 +1761,39 @@ fn compress_every_width_round_trips() {
     }
 }
 
+/// `gzip -dc` of `z`, or `None` if gzip cannot be run or fails.
+fn gunzip(z: &[u8]) -> Option<Vec<u8>> {
+    let mut gzip = std::process::Command::new("gzip")
+        .arg("-dc")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .ok()?;
+    let mut stdin = gzip.stdin.take()?;
+    let z = z.to_vec();
+    let writer = std::thread::spawn(move || stdin.write_all(&z));
+    let back = gzip.wait_with_output().ok()?;
+    let _ = writer.join();
+    back.status.success().then_some(back.stdout)
+}
+
 // gzip reads .Z, so a stream it cannot read is one other systems cannot.
 // At -b 9 compress once wrote 9-bit codes past the point where every
-// decoder reads 10. Skipped where gzip is not installed.
+// decoder reads 10. A width gzip refuses even for one byte is one it does
+// not support (FreeBSD's and macOS's gzip refuse below 12), and is
+// skipped, as is the whole test where gzip is not installed.
 #[test]
 fn gzip_reads_compress_output_at_every_width() {
-    let Ok(probe) = std::process::Command::new("gzip").arg("--version").output() else {
-        return;
-    };
-    if !probe.status.success() {
-        return;
-    }
     let data = noisy_text(300_000);
     for bits in 9..=16 {
         let b = bits.to_string();
+        let one = pipe_through("compress", &["-c", "-b", &b], b"x").stdout;
+        if gunzip(&one).as_deref() != Some(b"x") {
+            eprintln!("gzip does not read -b {bits}; skipped");
+            continue;
+        }
         let z = pipe_through("compress", &["-c", "-b", &b], &data).stdout;
-        let mut gzip = std::process::Command::new("gzip")
-            .arg("-dc")
-            .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::piped())
-            .spawn()
-            .unwrap();
-        let mut stdin = gzip.stdin.take().unwrap();
-        let writer = std::thread::spawn(move || stdin.write_all(&z));
-        let back = gzip.wait_with_output().unwrap();
-        let _ = writer.join();
-        assert!(back.stdout == data, "gzip reads -b {bits}");
+        assert!(gunzip(&z) == Some(data.clone()), "gzip reads -b {bits}");
     }
 }

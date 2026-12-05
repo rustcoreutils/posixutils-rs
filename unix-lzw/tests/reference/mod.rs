@@ -44,8 +44,11 @@ fn have_ncompress() -> bool {
     String::from_utf8_lossy(&text).contains("(N)compress")
 }
 
-fn have_gzip() -> bool {
-    filter("gzip", &["-dc"], &unix_lzw::compress(b"x")).as_deref() == Some(b"x")
+/// Whether gzip is installed and reads streams of `bits`-bit codes; the
+/// gzip of FreeBSD and macOS reads none below 12.
+fn gzip_reads(bits: u8) -> bool {
+    let one = unix_lzw::compress_with_max_bits(b"x", bits).unwrap();
+    filter("gzip", &["-dc"], &one).as_deref() == Some(b"x")
 }
 
 #[test]
@@ -81,12 +84,12 @@ fn ncompress_writes_what_the_encoder_writes_and_each_reads_the_other() {
 
 #[test]
 fn gzip_reads_what_the_encoder_writes() {
-    if !have_gzip() {
-        eprintln!("gzip is not installed; skipped");
-        return;
-    }
-    for (name, data) in corpus().into_iter().filter(|(_, d)| !d.is_empty()) {
-        for bits in unix_lzw::MIN_BITS..=unix_lzw::MAX_BITS {
+    for bits in unix_lzw::MIN_BITS..=unix_lzw::MAX_BITS {
+        if !gzip_reads(bits) {
+            eprintln!("gzip is not installed or does not read {bits} bits; skipped");
+            continue;
+        }
+        for (name, data) in corpus().into_iter().filter(|(_, d)| !d.is_empty()) {
             let ours = unix_lzw::compress_with_max_bits(&data, bits).unwrap();
             let back = filter("gzip", &["-dc"], &ours);
             assert!(

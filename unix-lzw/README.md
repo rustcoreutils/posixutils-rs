@@ -31,7 +31,9 @@ fn round_trip() -> io::Result<()> {
   Linux distributions and the BSDs, at every width from 10 to 16 bits.
 - **At 9 bits** ncompress writes streams that no decoder reads back once the
   string table fills, its own included. This encoder writes what decoders
-  read; ncompress, gzip and this crate decode its 9-bit output exactly.
+  read; ncompress, GNU gzip and this crate decode its 9-bit output
+  exactly. (The gzip of FreeBSD and macOS reads no stream below 12 bits,
+  from any encoder.)
 - **Decoding** follows ncompress's decoder, streams without block mode
   (compress 2.0 and 3.0) included, and reports what it cannot decode as
   `io::ErrorKind::InvalidData`.

@@ -378,7 +378,7 @@ fn asa_alternating_spacing() {
 }
 
 // ---------------------------------------------------------------------------
-// Operands, `-`, `--` and error paths (audit "Test coverage signal")
+// Operands, `-`, `--` and error paths
 // ---------------------------------------------------------------------------
 
 use std::io::Write;
@@ -412,8 +412,9 @@ fn asa_nonexistent_file_errors() {
 
 #[test]
 fn asa_continues_past_a_missing_file() {
-    // POSIX CONSEQUENCES OF ERRORS is Default, but the historical behavior is
-    // to process the remaining operands and still exit non-zero.
+    // CONSEQUENCES OF ERRORS is Default, which requires it (XCU 1.4): a
+    // diagnostic, then the next operand, and an exit status that reports
+    // the error.
     let good = tmp_file("good", " kept\n");
     let (stdout, _, code) = asa_run(&["no-such-file-xyz", good.to_str().unwrap()]);
     assert_eq!(code, 1);

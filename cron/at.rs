@@ -389,8 +389,13 @@ mod timespec {
     /// A parsed timespec.
     #[derive(Debug, PartialEq)]
     pub enum Timespec {
-        /// `now`, optionally followed by an increment.
-        Now(Option<Increment>),
+        /// `now`, optionally followed by an increment -- or by a date and
+        /// then an optional increment, which the grammar lacks but the
+        /// standard's own EXAMPLES use (`at now tomorrow`).
+        Now {
+            date: Option<Date>,
+            increment: Option<Increment>,
+        },
         /// `time [date] [increment]`.
         At {
             time: Time,
@@ -689,9 +694,16 @@ mod timespec {
 
         /// timespec : time | time date | time increment
         ///          | time date increment | nowspec
+        ///
+        /// nowspec  : "now" | "now" increment, and also "now" date and
+        ///            "now" date increment
         fn timespec(&mut self) -> Result<Timespec, Error> {
             let time = match self.keyword(LEAD_WORDS) {
-                Some(Lead::Now) => return Ok(Timespec::Now(self.increment()?)),
+                Some(Lead::Now) => {
+                    let date = self.date()?;
+                    let increment = self.increment()?;
+                    return Ok(Timespec::Now { date, increment });
+                }
                 Some(Lead::Noon) => Time {
                     clock: NaiveTime::MIN + chrono::TimeDelta::hours(12),
                     zone: None,
@@ -919,9 +931,22 @@ mod timespec {
             default_zone: Zone,
         ) -> Result<DateTime<Utc>, Error> {
             let when = match self {
-                Timespec::Now(increment) => {
+                Timespec::Now {
+                    date: None,
+                    increment,
+                } => {
                     let wall = default_zone.wall_clock(now);
                     add_increment(Start::Instant(now, wall), default_zone, *increment)?
+                }
+                Timespec::Now {
+                    date: Some(date),
+                    increment,
+                } => {
+                    // The current time of day, on the day the date names.
+                    let wall = default_zone.wall_clock(now);
+                    let day = resolve_date(Some(date), wall.time(), wall)?;
+                    let start = Start::Wall(NaiveDateTime::new(day, wall.time()));
+                    add_increment(start, default_zone, *increment)?
                 }
                 Timespec::At {
                     time,
@@ -1149,7 +1174,13 @@ mod timespec {
         fn keywords_ignore_case() {
             assert_eq!(time_only("NOON"), at(12, 0));
             assert_eq!(time_only("Midnight"), at(0, 0));
-            assert_eq!(parse("NOW"), Ok(Timespec::Now(None)));
+            assert_eq!(
+                parse("NOW"),
+                Ok(Timespec::Now {
+                    date: None,
+                    increment: None
+                })
+            );
         }
 
         #[test]
@@ -1226,7 +1257,9 @@ mod timespec {
         #[test]
         fn increments() {
             let inc = |input: &str| match parse(input) {
-                Ok(Timespec::At { increment, .. }) | Ok(Timespec::Now(increment)) => increment,
+                Ok(Timespec::At { increment, .. }) | Ok(Timespec::Now { increment, .. }) => {
+                    increment
+                }
                 other => panic!("{input:?}: {other:?}"),
             };
             let plus = |count, period| Some(Increment { count, period });
@@ -1281,10 +1314,21 @@ mod timespec {
             );
             assert_eq!(
                 spec("now + 1day"),
-                Timespec::Now(Some(Increment {
-                    count: 1,
-                    period: Period::Day
-                }))
+                Timespec::Now {
+                    date: None,
+                    increment: Some(Increment {
+                        count: 1,
+                        period: Period::Day
+                    })
+                }
+            );
+            // EXAMPLES item 4.
+            assert_eq!(
+                spec("now tomorrow"),
+                Timespec::Now {
+                    date: Some(Date::Tomorrow),
+                    increment: None
+                }
             );
             assert_eq!(
                 spec("5 pm FRIday"),
@@ -1476,6 +1520,18 @@ mod timespec {
         fn now_is_the_current_instant() {
             assert_eq!(eval("now"), ok("2026-12-06T05:25:39"));
             assert_eq!(eval("now + 2 hours"), ok("2026-12-06T07:25:39"));
+        }
+
+        /// `now date`: the current time of day on the day the date names.
+        #[test]
+        fn now_with_a_date_keeps_the_time_of_day() {
+            assert_eq!(eval("now tomorrow"), ok("2026-12-07T05:25:39"));
+            assert_eq!(eval("now today"), ok("2026-12-06T05:25:39"));
+            assert_eq!(eval("now tue"), ok("2026-12-08T05:25:39"));
+            assert_eq!(eval("now sun"), ok("2026-12-06T05:25:39"));
+            assert_eq!(eval("now tomorrow + 1 hour"), ok("2026-12-07T06:25:39"));
+            assert_eq!(eval("now jan 2, 2027"), ok("2027-01-02T05:25:39"));
+            assert_eq!(eval("now dec 1"), Err(ErrorKind::TooLate));
         }
 
         /// Dates are days in the job's timezone, not in UTC.

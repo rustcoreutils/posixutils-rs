@@ -1143,3 +1143,13 @@ fn test_at_schedules_past_2106() {
         ("job 1 at Fri Dec 31 23:59:00 9999\n".to_string(), Some(0))
     );
 }
+
+/// `now` followed by a date, as in the standard's `at now tomorrow <
+/// my.daily` (EXAMPLES item 4), schedules the current time of day on that
+/// date.
+#[test]
+fn test_at_now_tomorrow() {
+    let (stderr, status) = submit_at(&["now", "tomorrow"]);
+    assert!(stderr.starts_with("job 1 at "), "{stderr:?}");
+    assert_eq!(status, Some(0));
+}

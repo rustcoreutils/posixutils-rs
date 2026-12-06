@@ -1128,3 +1128,18 @@ fn test_at_t_accepts_a_leap_second() {
     assert_eq!(stderr, "at: invalid time format: '210001011200.6'\n");
     assert_eq!(status, Some(1));
 }
+
+/// A time past early 2106 -- where seconds since the epoch leave 32 bits --
+/// is scheduled; the spool name counts minutes.  It used to be refused at
+/// submission after the timespec had been accepted.
+#[test]
+fn test_at_schedules_past_2106() {
+    assert_eq!(
+        submit_at(&["noon", "jan", "1,", "2200"]),
+        ("job 1 at Wed Jan  1 12:00:00 2200\n".to_string(), Some(0))
+    );
+    assert_eq!(
+        submit_at(&["-t", "999912312359"]),
+        ("job 1 at Fri Dec 31 23:59:00 9999\n".to_string(), Some(0))
+    );
+}

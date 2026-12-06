@@ -113,9 +113,14 @@ pub fn at(
         return Err(format!("{}: {}", gettext("Access denied for user"), user.name).into());
     }
 
+    // Check that the time can be written into a spool name before a job
+    // number is taken for it.
+    if exec_minute(execution_time).is_none() {
+        return Err(gettext("date out of range").into());
+    }
     let jobno = next_job_id()?;
-    let job_filename = job_file_name(jobno, queue, execution_time)
-        .ok_or_else(|| gettext("Failed to generate file name for job"))?;
+    let job_filename =
+        job_file_name(jobno, queue, execution_time).ok_or_else(|| gettext("date out of range"))?;
 
     let job = Job::new(
         &user,
@@ -385,16 +390,20 @@ pub fn parse_at_job_name(name: &str) -> Option<AtJobName> {
     })
 }
 
-/// Return name for job number
-///
-/// None if DateTime < [DateTime::UNIX_EPOCH]
-pub fn job_file_name(next_job: u32, queue: Option<char>, time: &DateTime<Utc>) -> Option<String> {
-    let duration = time.signed_duration_since(DateTime::UNIX_EPOCH);
-    let duration_seconds = u32::try_from(duration.num_seconds()).ok()? / 60;
-    let queue = queue.unwrap_or('a');
-    let result = format!("{queue}{next_job:05x}{duration_seconds:08x}");
+/// The minute `time` falls in, counted from the epoch: the last eight hex
+/// digits of a spool file name.  `None` before the epoch or past the year
+/// 10000, which eight hex digits of minutes cannot reach.
+fn exec_minute(time: &DateTime<Utc>) -> Option<u32> {
+    u32::try_from(time.timestamp().div_euclid(60)).ok()
+}
 
-    Some(result)
+/// The spool file name of job `next_job` in `queue`, to run at `time`.
+///
+/// `None` when `time` has no [`exec_minute`].
+pub fn job_file_name(next_job: u32, queue: Option<char>, time: &DateTime<Utc>) -> Option<String> {
+    let minute = exec_minute(time)?;
+    let queue = queue.unwrap_or('a');
+    Some(format!("{queue}{next_job:05x}{minute:08x}"))
 }
 
 #[derive(Debug)]
@@ -743,6 +752,23 @@ mod tests {
         assert_eq!(parsed.queue, 'b');
         assert_eq!(parsed.job_id, 0x1a);
         assert_eq!(parsed.exec_minute, 1_700_000_040 / 60);
+    }
+
+    #[test]
+    fn job_names_reach_past_2106() {
+        use super::{job_file_name, parse_at_job_name};
+        use chrono::{DateTime, TimeZone, Utc};
+
+        // 2^32 seconds is early 2106; the name counts minutes.
+        for (y, m, d) in [(2106, 3, 1), (2200, 1, 1), (9999, 12, 31)] {
+            let t = Utc.with_ymd_and_hms(y, m, d, 12, 0, 0).unwrap();
+            let name = job_file_name(1, None, &t).expect("a name");
+            let parsed = parse_at_job_name(&name).expect("it parses back");
+            assert_eq!(parsed.exec_minute as i64 * 60, t.timestamp());
+        }
+        assert!(
+            job_file_name(1, None, &DateTime::<Utc>::from_timestamp(-60, 0).unwrap()).is_none()
+        );
     }
 
     #[test]

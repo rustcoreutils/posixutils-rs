@@ -200,7 +200,7 @@ fn at_main() -> Result<(), Box<dyn std::error::Error>> {
             // Name the file, and render the errno through `io_error_text`:
             // `io::Error`'s own Display appends " (os error 2)", which no
             // other utility on the system says.
-            let mut file = File::open(&path)
+            let mut file = open_as_invoking_user(&path)
                 .map_err(|e| format!("{}: {}", path.display(), plib::diag::io_error_text(&e)))?;
 
             let mut buf = Vec::new();
@@ -215,6 +215,38 @@ fn at_main() -> Result<(), Box<dyn std::error::Error>> {
     let _ = at(args.queue, &time, cmd, args.mail).inspect_err(|err| print_err_and_exit(1, err));
 
     Ok(())
+}
+
+/// Open `path` for reading with the access of the user who ran `at`.
+///
+/// In an `at` installed set-uid or set-gid, opening `-f file` with the
+/// effective ids would read any file the privileged owner may -- and the
+/// contents would come back to the user, since the job runs as the user and
+/// its output is mailed to them.  So the effective ids are set to the real
+/// ones for the open, and restored before the job is written to the spool.
+fn open_as_invoking_user(path: &Path) -> std::io::Result<File> {
+    if plib::curuser::real_and_effective_ids_match() {
+        return File::open(path);
+    }
+    // SAFETY: these calls take and return plain integers.  The group is
+    // changed first and restored last, since dropping the user id first
+    // could leave no permission to change the group.
+    unsafe {
+        let (euid, egid) = (libc::geteuid(), libc::getegid());
+        if libc::setegid(libc::getgid()) != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        if libc::seteuid(libc::getuid()) != 0 {
+            let err = std::io::Error::last_os_error();
+            libc::setegid(egid);
+            return Err(err);
+        }
+        let opened = File::open(path);
+        if libc::seteuid(euid) != 0 || libc::setegid(egid) != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        opened
+    }
 }
 
 /// A job in the spool, as `-l` and `-r` see it.

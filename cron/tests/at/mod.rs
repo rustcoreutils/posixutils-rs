@@ -388,15 +388,24 @@ fn submit_and_read_script(env: &[(&str, &str)], args: &[&str]) -> (String, Strin
         String::from_utf8_lossy(&out.stderr)
     );
 
-    let entry = fs::read_dir(&spool)
-        .unwrap()
-        .next()
-        .expect("a job file must be written")
-        .unwrap();
-    let name = entry.file_name().to_string_lossy().to_string();
-    let body = fs::read_to_string(entry.path()).unwrap();
+    let job = only_job_file(&spool);
+    let name = job.file_name().unwrap().to_string_lossy().to_string();
+    let body = fs::read_to_string(&job).unwrap();
     let first = body.lines().next().unwrap_or_default().to_string();
     (first, name)
+}
+
+/// The path of the one job file in `spool`.  The job-number sequence file,
+/// `.SEQ`, lives there too and is not a job; taking the first directory
+/// entry found it about as often as the job.
+fn only_job_file(spool: &Path) -> std::path::PathBuf {
+    let jobs: Vec<_> = fs::read_dir(spool)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| !p.file_name().unwrap().to_string_lossy().starts_with('.'))
+        .collect();
+    assert_eq!(jobs.len(), 1, "expected exactly one job file: {jobs:?}");
+    jobs.into_iter().next().unwrap()
 }
 
 fn whoami() -> String {
@@ -727,12 +736,7 @@ fn test_at_non_utf8_environment_and_directory() {
     let out = child.wait_with_output().unwrap();
     assert!(out.status.success(), "at failed: {out:?}");
 
-    let job = fs::read_dir(&spool)
-        .unwrap()
-        .next()
-        .unwrap()
-        .unwrap()
-        .path();
+    let job = only_job_file(&spool);
     let run = std::process::Command::new("/bin/sh")
         .arg(&job)
         .env_clear()

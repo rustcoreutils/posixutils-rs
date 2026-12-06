@@ -193,9 +193,16 @@ fn publish_job(dir: &Path, name: &str, script: &[u8]) -> io::Result<()> {
     Ok(())
 }
 
-/// Structure to represent future job or script to be saved
+/// An at-job, to be written to the spool as a script.
+///
+/// The script is run by `sh`; `crond` feeds it to `/bin/sh` on standard
+/// input.  The SHELL variable does not choose another interpreter: the
+/// standard allows "use sh" for a SHELL that names some other shell, and the
+/// script's own lines that restore the environment are `sh` syntax that
+/// `csh` or `fish` could not run.  SHELL is still carried into the job's
+/// environment with every other variable, and a job that wants another
+/// interpreter runs it itself, as the standard's APPLICATION USAGE shows.
 pub struct Job {
-    shell: String,
     user_uid: u32,
     user_gid: u32,
     user_name: String,
@@ -208,19 +215,13 @@ pub struct Job {
 
 impl Job {
     pub fn new(
-        User {
-            shell,
-            uid,
-            gid,
-            name,
-        }: &User,
+        User { uid, gid, name }: &User,
         call_place: PathBuf,
         env: std::env::VarsOs,
         cmd: impl Into<Vec<u8>>,
         mail: bool,
     ) -> Self {
         Self {
-            shell: shell.to_owned(),
             user_uid: *uid,
             user_gid: *gid,
             user_name: name.to_owned(),
@@ -235,7 +236,6 @@ impl Job {
     /// directory need not be valid UTF-8.
     pub fn into_script(self) -> Vec<u8> {
         let Self {
-            shell,
             user_uid,
             user_gid,
             user_name,
@@ -246,7 +246,7 @@ impl Job {
         } = self;
 
         let mut script = format!(
-            "#!{shell}\n# atrun uid={user_uid} gid={user_gid}\n# mail {user_name} {}\numask {:03o}\n",
+            "# atrun uid={user_uid} gid={user_gid}\n# mail {user_name} {}\numask {:03o}\n",
             if mail { 1 } else { 0 },
             current_umask(),
         )
@@ -564,36 +564,20 @@ pub fn is_user_allowed(user: &str) -> bool {
 /// The invoking user, resolved from the real uid via `getpwuid(getuid())`.
 ///
 /// Identity is taken from the kernel-reported real uid, never from the
-/// spoofable `$LOGNAME`/`getlogin()` (audit #X2).
+/// spoofable `$LOGNAME`/`getlogin()`.
 pub struct User {
     pub name: String,
-    pub shell: String,
     pub uid: u32,
     pub gid: u32,
 }
 
 impl User {
     pub fn current() -> Option<Self> {
-        const DEFAULT_SHELL: &str = "/bin/sh";
-
         // SAFETY: getuid never fails.
         let pw = plib::user::get_by_uid(unsafe { getuid() })?;
         let name = pw.name.into_string().ok()?;
 
-        // #B6: POSIX (batch.md 86991-86994) makes `SHELL` authoritative for
-        // the command interpreter that runs an at-job, and mandates that
-        // when it is "unset or null, sh shall be used". Consulting the
-        // passwd shell first inverted that -- and left the unset case
-        // running the login shell rather than sh, which the spec does not
-        // permit. The passwd entry is no longer consulted for job
-        // execution; only `$SHELL`, then `sh`.
-        let shell = match std::env::var("SHELL") {
-            Ok(v) if !v.is_empty() => v,
-            _ => DEFAULT_SHELL.to_owned(),
-        };
-
         Some(Self {
-            shell,
             uid: pw.uid,
             gid: pw.gid,
             name,

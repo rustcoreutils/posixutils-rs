@@ -353,8 +353,8 @@ fn test_multi_operand_timespec() {
 // SHELL / TZ environment semantics
 // ============================================================================
 
-/// Submit one job with the given env and return the generated script's first
-/// line (the `#!` interpreter line) plus the spool filename.
+/// Submit one job with the given env and return the generated script plus the
+/// spool filename.
 fn submit_and_read_script(env: &[(&str, &str)], args: &[&str]) -> (String, String) {
     let _guard = TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
     let dir = tempdir().expect("tempdir");
@@ -372,11 +372,7 @@ fn submit_and_read_script(env: &[(&str, &str)], args: &[&str]) -> (String, Strin
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
     for (k, v) in env {
-        if v.is_empty() && *k == "__UNSET_SHELL" {
-            cmd.env_remove("SHELL");
-        } else {
-            cmd.env(k, v);
-        }
+        cmd.env(k, v);
     }
     let mut child = cmd.spawn().expect("spawn at");
     use std::io::Write;
@@ -391,8 +387,7 @@ fn submit_and_read_script(env: &[(&str, &str)], args: &[&str]) -> (String, Strin
     let job = only_job_file(&spool);
     let name = job.file_name().unwrap().to_string_lossy().to_string();
     let body = fs::read_to_string(&job).unwrap();
-    let first = body.lines().next().unwrap_or_default().to_string();
-    (first, name)
+    (body, name)
 }
 
 /// The path of the one job file in `spool`.  The job-number sequence file,
@@ -417,26 +412,23 @@ fn whoami() -> String {
         .into_owned()
 }
 
+/// An at-job is run by sh whatever SHELL says -- one of the choices the
+/// SHELL entry of ENVIRONMENT VARIABLES allows -- so the script names no
+/// interpreter.  It used to begin `#!$SHELL`, a line crond never read, since
+/// it feeds every job to /bin/sh.  SHELL itself is kept in the job's
+/// environment like any other variable.
 #[test]
-fn test_at_shell_env_selects_the_interpreter() {
-    // #B6: POSIX (batch.md 86991-86993) makes SHELL authoritative for the
-    // command interpreter, and mandates `sh` when it is unset or null. The
-    // passwd shell used to win, so SHELL was consulted only when the passwd
-    // entry had none -- and an unset SHELL ran the login shell rather than sh.
-    let (shebang, _) =
+fn test_at_job_script_is_for_sh_and_keeps_shell_in_its_environment() {
+    let (script, _) =
         submit_and_read_script(&[("SHELL", "/bin/zsh")], &["-m", "now", "+", "1", "hour"]);
-    assert_eq!(shebang, "#!/bin/zsh", "SHELL must select the interpreter");
-}
-
-#[test]
-fn test_at_unset_shell_falls_back_to_sh() {
-    // "If the variable is unset or null, sh shall be used" (86992).
-    let (shebang, _) =
-        submit_and_read_script(&[("__UNSET_SHELL", "")], &["-m", "now", "+", "1", "hour"]);
-    assert_eq!(shebang, "#!/bin/sh", "an unset SHELL must yield sh");
-
-    let (shebang, _) = submit_and_read_script(&[("SHELL", "")], &["-m", "now", "+", "1", "hour"]);
-    assert_eq!(shebang, "#!/bin/sh", "a null SHELL must yield sh");
+    assert!(
+        script.starts_with("# atrun uid="),
+        "the script must not name an interpreter: {script:?}"
+    );
+    assert!(
+        script.contains("\nSHELL='/bin/zsh'; export SHELL\n"),
+        "SHELL must be carried in the environment: {script:?}"
+    );
 }
 
 #[test]

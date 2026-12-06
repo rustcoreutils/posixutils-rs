@@ -772,12 +772,25 @@ mod timespec {
 
         /// The longest timezone name the input starts with, ignoring case.
         /// The names are those of the IANA database, which include `UTC`.
+        ///
+        /// A name that ends in a digit -- `GMT+0`, `Etc/GMT+1` -- may not be
+        /// followed by another digit: in `17 gmt+05 minutes` the `+0` is the
+        /// start of an increment, not part of the zone.
         fn zone(&mut self) -> Option<Tz> {
             self.skip_space();
             let rest = self.rest();
+            let splits_a_number = |name: &str| {
+                name.ends_with(|c: char| c.is_ascii_digit())
+                    && rest
+                        .as_bytes()
+                        .get(name.len())
+                        .is_some_and(u8::is_ascii_digit)
+            };
             let zone = chrono_tz::TZ_VARIANTS
                 .iter()
-                .filter(|tz| starts_with_ignore_case(rest, tz.name()))
+                .filter(|tz| {
+                    starts_with_ignore_case(rest, tz.name()) && !splits_a_number(tz.name())
+                })
                 .max_by_key(|tz| tz.name().len())?;
             self.pos += zone.name().len();
             Some(*zone)
@@ -1150,6 +1163,29 @@ mod timespec {
                 Some(chrono_tz::America::New_York)
             );
             assert_eq!(kind_of("14 Not/AZone"), ErrorKind::Trailing);
+            assert_eq!(
+                time_only("9am Etc/GMT+10").zone,
+                Some(chrono_tz::Etc::GMTPlus10)
+            );
+        }
+
+        /// A zone name ending in a digit does not take the first digit of a
+        /// following increment.
+        #[test]
+        fn timezone_does_not_split_an_increment() {
+            for (input, count) in [("1700gmt+05minutes", 5), ("17 GMT+01 hours", 1)] {
+                match parse(input) {
+                    Ok(Timespec::At {
+                        time,
+                        increment: Some(inc),
+                        ..
+                    }) => {
+                        assert_eq!(time.zone, Some(chrono_tz::GMT), "{input}");
+                        assert_eq!(inc.count, count, "{input}");
+                    }
+                    other => panic!("{input:?}: {other:?}"),
+                }
+            }
         }
 
         #[test]

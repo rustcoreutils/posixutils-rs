@@ -1008,3 +1008,43 @@ fn test_at_list_skips_a_malformed_spool_name() {
         "2\tThu Nov  4 05:53:00 2100\n"
     );
 }
+
+/// `-r` with an operand that names no job still removes the others: XCU 1.4
+/// has a utility diagnose the operand and go on to the next.  It used to stop
+/// at the first failure, leaving later jobs queued.
+#[test]
+fn test_at_remove_continues_past_a_missing_job() {
+    let _guard = TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = tempdir().expect("tempdir");
+    let spool = dir.path().join("spool");
+    fs::create_dir_all(&spool).unwrap();
+    let at = |args: &[&str]| {
+        std::process::Command::new(plib::testing::get_binary_path("at"))
+            .args(args)
+            .env("AT_JOB_DIR", &spool)
+            .env("AT_ALLOW", "/nonexistent/posixutils/at.allow")
+            .env("AT_DENY", "/dev/null")
+            .env("TZ", "UTC")
+            .output()
+            .expect("spawn at")
+    };
+    assert!(at(&["-f", "/dev/null", "noon", "JAN1,2100"])
+        .status
+        .success());
+    assert!(at(&["-f", "/dev/null", "noon", "JAN2,2100"])
+        .status
+        .success());
+
+    let out = at(&["-r", "1", "99", "2"]);
+    assert_eq!(
+        String::from_utf8_lossy(&out.stderr),
+        "at: no such job: 99\n"
+    );
+    assert_eq!(out.status.code(), Some(1));
+    let left: Vec<String> = fs::read_dir(&spool)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|name| name != ".SEQ")
+        .collect();
+    assert!(left.is_empty(), "jobs 1 and 2 must both be gone: {left:?}");
+}

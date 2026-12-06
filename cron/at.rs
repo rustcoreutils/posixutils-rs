@@ -253,54 +253,46 @@ fn jobs_in_queue(queue_name: char, jobs: &BTreeMap<u32, JobInfo>) -> Vec<&JobInf
         .collect()
 }
 
-/// Removes jobs with the given job IDs
+/// Remove the jobs `job_ids` name.
+///
+/// A job that cannot be removed is diagnosed and the rest are still tried:
+/// "the utility shall issue a diagnostic message to standard error and
+/// continue processing the next operand in sequence" (XCU 1.4, CONSEQUENCES
+/// OF ERRORS).  The diagnostics decide the exit status.
 fn remove_jobs(job_ids: &[u32]) -> Result<(), String> {
     let job_dir = get_job_dir()?;
-    let path = Path::new(&job_dir);
-    // get a list of all jobs
-    let jobs = list_jobs(path);
+    let dir = Path::new(&job_dir);
+    let jobs = list_jobs(dir);
 
-    // SAFETY: getuid() never fails.
-    let uid = unsafe { libc::getuid() };
-
-    // Go through all the job identifiers
-    for job_id in job_ids {
-        if let Some(job_info) = jobs.get(job_id) {
-            let file_path = path.join(&job_info.file_name);
-
-            // Only the job's owner (or root) may remove it (audit #A7).
-            let meta = fs::symlink_metadata(&file_path).map_err(|e| {
-                format!(
-                    "{} {}: {}",
-                    gettext("Could not stat job"),
-                    job_id,
-                    plib::diag::io_error_text(&e)
-                )
-            })?;
-            if uid != 0 && meta.uid() != uid {
-                return Err(format!("you do not own job {}", job_id));
-            }
-
-            // Delete the file
-            if let Err(e) = fs::remove_file(&file_path) {
-                return Err(format!(
-                    "Could not delete a file {}: {}",
-                    job_info.file_name, e
-                ));
-            }
-        } else {
-            return Err(format!(
-                "{} {}",
-                gettext("The job with ID was not found:"),
-                job_id
-            ));
+    for &job_id in job_ids {
+        if let Err(message) = remove_job(dir, &jobs, job_id) {
+            plib::diag::error(&message);
         }
     }
     Ok(())
 }
 
+/// Remove the one job `job_id`, if it exists and the user may remove it.
+fn remove_job(dir: &Path, jobs: &BTreeMap<u32, JobInfo>, job_id: u32) -> Result<(), String> {
+    let job = jobs
+        .get(&job_id)
+        .ok_or_else(|| format!("{}: {job_id}", gettext("no such job")))?;
+    let file_path = dir.join(&job.file_name);
+    let io_error = |e: std::io::Error| format!("{job_id}: {}", plib::diag::io_error_text(&e));
+
+    // Only the job's owner, or a privileged user, may remove it.
+    let meta = fs::symlink_metadata(&file_path).map_err(io_error)?;
+    // SAFETY: getuid() never fails.
+    let uid = unsafe { libc::getuid() };
+    if uid != 0 && meta.uid() != uid {
+        return Err(format!("{}: {job_id}", gettext("you do not own job")));
+    }
+
+    fs::remove_file(&file_path).map_err(io_error)
+}
+
 /// Format the execution time in the user's timezone as `date +"%a %b %e %T %Y"`
-/// (audit #A4/#A14), e.g. `Thu Dec 12 10:44:00 2024`.
+/// e.g. `Thu Dec 12 10:44:00 2024`.
 fn format_execution_time(epoch_seconds: i64) -> String {
     plib::locale::strftime("%a %b %e %H:%M:%S %Y", epoch_seconds)
         .unwrap_or_else(|_| "Invalid time".to_string())

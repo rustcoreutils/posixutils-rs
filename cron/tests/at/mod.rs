@@ -1078,3 +1078,48 @@ fn test_at_job_numbers_wrap_and_skip_queued_jobs() {
     assert_eq!(submit(), "job 1048575 at Fri Jan  1 12:00:00 2100\n");
     assert_eq!(submit(), "job 3 at Fri Jan  1 12:00:00 2100\n");
 }
+
+/// Commands that are not valid UTF-8 -- from standard input or from `-f` --
+/// go into the job byte for byte.  Both used to be refused with "stream did
+/// not contain valid UTF-8".
+#[test]
+fn test_at_non_utf8_commands_are_kept() {
+    use std::io::Write;
+
+    let _guard = TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = tempdir().expect("tempdir");
+    let commands = b"echo caf\xe9\n";
+    let script = dir.path().join("script");
+    fs::write(&script, commands).unwrap();
+
+    for from_file in [false, true] {
+        let spool = dir.path().join(format!("spool-{from_file}"));
+        fs::create_dir_all(&spool).unwrap();
+        let mut cmd = std::process::Command::new(plib::testing::get_binary_path("at"));
+        if from_file {
+            cmd.arg("-f").arg(&script);
+        }
+        let mut child = cmd
+            .args(["noon", "JAN1,2100"])
+            .env("AT_JOB_DIR", &spool)
+            .env("AT_ALLOW", "/nonexistent/posixutils/at.allow")
+            .env("AT_DENY", "/dev/null")
+            .stdin(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("spawn at");
+        let mut stdin = child.stdin.take().unwrap();
+        if !from_file {
+            stdin.write_all(commands).unwrap();
+        }
+        drop(stdin);
+        let out = child.wait_with_output().unwrap();
+        assert!(out.status.success(), "from_file={from_file}: {out:?}");
+
+        let job = fs::read(only_job_file(&spool)).unwrap();
+        assert!(
+            job.ends_with(commands),
+            "from_file={from_file}: the job must end with the commands verbatim"
+        );
+    }
+}

@@ -103,7 +103,7 @@ pub fn print_err_and_exit(exit_code: i32, err: impl std::fmt::Display) -> ! {
 pub fn at(
     queue: Option<char>,
     execution_time: &DateTime<Utc>,
-    cmd: impl Into<String>,
+    cmd: impl Into<Vec<u8>>,
     mail: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     // Check access before anything touches the spool: a denied user must
@@ -201,7 +201,8 @@ pub struct Job {
     user_name: String,
     env: std::env::VarsOs,
     call_place: PathBuf,
-    cmd: String,
+    /// The user's commands, as bytes: a shell script need not be UTF-8.
+    cmd: Vec<u8>,
     mail: bool,
 }
 
@@ -215,7 +216,7 @@ impl Job {
         }: &User,
         call_place: PathBuf,
         env: std::env::VarsOs,
-        cmd: impl Into<String>,
+        cmd: impl Into<Vec<u8>>,
         mail: bool,
     ) -> Self {
         Self {
@@ -273,7 +274,7 @@ impl Job {
         script.extend_from_slice(
             b" || {\n\techo 'Execution directory inaccessible' >&2\n\texit 1 \n}\n",
         );
-        script.extend_from_slice(cmd.as_bytes());
+        script.extend_from_slice(&cmd);
         script
     }
 }
@@ -602,43 +603,44 @@ impl User {
 
 /// Read at-job commands from standard input.
 ///
-/// Prompts are written only when standard input is a terminal (audit #A10):
+/// Prompts are written only when standard input is a terminal:
 /// in a pipeline the banner, the `at> ` prompts and `<EOT>` would otherwise be
 /// interleaved into stdout, which POSIX reserves for the `-l` listing.
 ///
 /// `prog` names the invoking utility so `batch` does not announce itself as
-/// `at` (#B8).
+/// `at`.
 ///
 /// Shared by `at` and `batch`. `batch` used to carry its own copy that never
 /// cleared the line buffer between `read_line` calls, so every line was
 /// re-appended to the accumulated command and earlier lines executed more than
-/// once (#B9).
+/// once.
+///
+/// The commands are read as bytes: "a text file consisting of commands
+/// acceptable to the shell" is text in the user's locale, which need not be
+/// UTF-8.
 pub fn read_commands_from_stdin(
     prog: &str,
     time: &chrono::DateTime<chrono::Utc>,
-) -> std::io::Result<String> {
+) -> std::io::Result<Vec<u8>> {
     use std::io::{BufRead, IsTerminal, Read, Write};
 
     let stdin = std::io::stdin();
-    let mut cmd = String::new();
+    let mut cmd = Vec::new();
 
     if stdin.is_terminal() {
         let mut out = std::io::stdout().lock();
         writeln!(out, "{} {}", prog, time.to_rfc2822())?;
-        let mut line = String::new();
         loop {
             write!(out, "{}> ", prog)?;
             out.flush()?;
-            line.clear();
-            if stdin.lock().read_line(&mut line)? == 0 {
+            if stdin.lock().read_until(b'\n', &mut cmd)? == 0 {
                 break;
             }
-            cmd.push_str(&line);
         }
         writeln!(out, "<EOT>")?;
         out.flush()?;
     } else {
-        stdin.lock().read_to_string(&mut cmd)?;
+        stdin.lock().read_to_end(&mut cmd)?;
     }
 
     Ok(cmd)

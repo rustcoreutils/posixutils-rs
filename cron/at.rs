@@ -203,8 +203,8 @@ fn at_main() -> Result<(), Box<dyn std::error::Error>> {
             let mut file = File::open(&path)
                 .map_err(|e| format!("{}: {}", path.display(), plib::diag::io_error_text(&e)))?;
 
-            let mut buf = String::new();
-            file.read_to_string(&mut buf)
+            let mut buf = Vec::new();
+            file.read_to_end(&mut buf)
                 .map_err(|e| format!("{}: {}", path.display(), plib::diag::io_error_text(&e)))?;
 
             buf

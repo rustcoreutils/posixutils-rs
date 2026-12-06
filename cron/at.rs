@@ -179,7 +179,11 @@ fn at_main() -> Result<(), Box<dyn std::error::Error>> {
         }
         (None, true) => print_err_and_exit(1, gettext("you need a timespec or the -t option")),
         (Some(time_arg), true) => {
-            timespec::not_in_the_past(time::parse_time_posix(time_arg)?, Utc::now())?
+            // The `touch -t` form, read in the user's timezone.
+            let seconds = plib::date_arg::parse_posix_t(time_arg)?;
+            let when = chrono::DateTime::from_timestamp(seconds, 0)
+                .ok_or_else(|| gettext("date out of range"))?;
+            timespec::not_in_the_past(when, Utc::now())?
         }
         (None, false) => {
             // "All of the timespec operands are interpreted as if they were
@@ -362,95 +366,6 @@ where
     }
 
     queues
-}
-
-mod time {
-    use chrono::{DateTime, Datelike, Local, NaiveDate, TimeZone, Utc};
-    use gettextrs::gettext;
-
-    // Copy from `touch`
-    pub fn parse_time_posix(time: &str) -> Result<DateTime<Utc>, Box<dyn std::error::Error>> {
-        let mut time = String::from(time);
-        let mut seconds = String::from("0");
-
-        // split into YYYYMMDDhhmm and [.SS] components
-        let mut tmp_time = String::new();
-
-        if let Some((t, secs)) = time.split_once('.') {
-            tmp_time = t.to_string();
-            seconds = secs.to_string();
-        }
-
-        if !tmp_time.is_empty() {
-            time = tmp_time;
-        }
-
-        // extract date and time elements, with length implying format
-        let tmp_year;
-        let (year_str, month_str, day_str, hour_str, minute_str) = match time.len() {
-            // format: MMDDhhmm[.SS]
-            8 => {
-                tmp_year = Utc::now().year().to_string();
-                (
-                    tmp_year.as_str(),
-                    &time[0..2],
-                    &time[2..4],
-                    &time[4..6],
-                    &time[6..8],
-                )
-            }
-
-            // format: YYMMDDhhmm[.SS]
-            10 => {
-                let mut yearling = time[0..2].parse::<u32>()?;
-                if yearling <= 68 {
-                    yearling += 2000;
-                } else {
-                    yearling += 1900;
-                }
-                tmp_year = yearling.to_string();
-                (
-                    tmp_year.as_str(),
-                    &time[2..4],
-                    &time[4..6],
-                    &time[6..8],
-                    &time[8..10],
-                )
-            }
-
-            // format: YYYYMMDDhhmm[.SS]
-            12 => (
-                &time[0..4],
-                &time[4..6],
-                &time[6..8],
-                &time[8..10],
-                &time[10..12],
-            ),
-            _ => {
-                return Err(gettext("Invalid time format").into());
-            }
-        };
-
-        // convert strings to integers
-        let year = year_str.parse::<i32>()?;
-        let month = month_str.parse::<u32>()?;
-        let day = day_str.parse::<u32>()?;
-        let hour = hour_str.parse::<u32>()?;
-        let minute = minute_str.parse::<u32>()?;
-        let secs = seconds.parse::<u32>()?;
-
-        // The -t time_arg names a wall-clock time in the user's timezone
-        // (honoring TZ via the local timezone); convert it to an absolute
-        // instant for storage (audit #A5).
-        let naive = NaiveDate::from_ymd_opt(year, month, day)
-            .and_then(|d| d.and_hms_opt(hour, minute, secs))
-            .ok_or_else(|| gettext("Invalid time"))?;
-        let dt = Local
-            .from_local_datetime(&naive)
-            .single()
-            .ok_or_else(|| gettext("Invalid or ambiguous local time"))?;
-        Ok(dt.with_timezone(&Utc))
-    }
 }
 
 /// The `timespec` operand: a parser for the grammar on the POSIX `at` page,

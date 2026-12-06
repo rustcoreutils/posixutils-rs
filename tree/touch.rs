@@ -7,7 +7,6 @@
 // SPDX-License-Identifier: MIT
 //
 
-use chrono::{Datelike, Local, NaiveDate, TimeZone};
 use clap::Parser;
 use gettextrs::gettext;
 use plib::date_arg;
@@ -87,43 +86,7 @@ fn systemtime_to_ts(t: SystemTime) -> libc::timespec {
 
 /// Parse the `-t` POSIX `[[CC]YY]MMDDhhmm[.SS]` form, interpreted in the local timezone.
 fn parse_posix_time(input: &str) -> Result<libc::timespec, String> {
-    let (date_str, secs) = match input.split_once('.') {
-        Some((d, s)) => {
-            let s: u32 = s
-                .parse()
-                .map_err(|_| gettext!("invalid time format: '{}'", input))?;
-            (d, s)
-        }
-        None => (input, 0),
-    };
-
-    if !date_str.bytes().all(|b| b.is_ascii_digit()) {
-        return Err(gettext!("invalid time format: '{}'", input));
-    }
-
-    let g = |a: usize, b: usize| date_str[a..b].parse::<u32>().unwrap();
-    let (year, month, day, hour, minute) = match date_str.len() {
-        8 => (Local::now().year(), g(0, 2), g(2, 4), g(4, 6), g(6, 8)),
-        10 => {
-            let yy = g(0, 2);
-            let year = if yy <= 68 { 2000 + yy } else { 1900 + yy } as i32;
-            (year, g(2, 4), g(4, 6), g(6, 8), g(8, 10))
-        }
-        12 => (g(0, 4) as i32, g(4, 6), g(6, 8), g(8, 10), g(10, 12)),
-        _ => return Err(gettext!("invalid time format: '{}'", input)),
-    };
-
-    // POSIX allows SS in [00,60]; clamp a leap second to 59 (chrono has no plain leap instant).
-    let secs = secs.min(59);
-
-    let naive = NaiveDate::from_ymd_opt(year, month, day)
-        .and_then(|d| d.and_hms_opt(hour, minute, secs))
-        .ok_or_else(|| gettext!("invalid time: '{}'", input))?;
-    let dt = Local
-        .from_local_datetime(&naive)
-        .single()
-        .ok_or_else(|| gettext!("invalid time: '{}'", input))?;
-    Ok(mk_ts(dt.timestamp(), 0))
+    Ok(mk_ts(date_arg::parse_posix_t(input)?, 0))
 }
 
 /// The (atime, mtime) the time options request. For `-r`, the two come from the reference file's

@@ -1115,3 +1115,16 @@ fn test_at_non_utf8_commands_are_kept() {
         );
     }
 }
+
+/// `-t` takes the `touch -t` form, through the parser `touch` uses: a
+/// leap second of 60 is accepted (as 59), and a malformed one refused.
+#[test]
+fn test_at_t_accepts_a_leap_second() {
+    assert_eq!(
+        submit_at(&["-t", "210001011200.60"]),
+        ("job 1 at Fri Jan  1 12:00:59 2100\n".to_string(), Some(0))
+    );
+    let (stderr, status) = submit_at(&["-t", "210001011200.6"]);
+    assert_eq!(stderr, "at: invalid time format: '210001011200.6'\n");
+    assert_eq!(status, Some(1));
+}

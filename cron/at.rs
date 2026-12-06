@@ -217,17 +217,7 @@ fn at_main() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-/// Checks if the file name matches the job format
-fn is_job_file(file_name: &str) -> bool {
-    file_name.len() == 14
-        && file_name
-            .chars()
-            .next()
-            .map(|c| c.is_ascii_alphabetic())
-            .unwrap_or(false)
-}
-
-/// Structure representing a job
+/// A job in the spool, as `-l` and `-r` see it.
 #[derive(Debug)]
 struct JobInfo {
     id: u32,
@@ -238,30 +228,23 @@ struct JobInfo {
 
 impl Display for JobInfo {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        // POSIX -l format: "%s\t%s\n", at_job_id, <date> (audit #A4).
+        // POSIX -l format: "%s\t%s\n", at_job_id, <date>.
         write!(f, "{}\t{}", self.id, self.formatted_time)
     }
 }
 
-/// Parses the file name and returns JobInfo
-fn parse_job_file(file_name: &str) -> Option<(u32, JobInfo)> {
-    let queue = &file_name.chars().next().unwrap();
-    let job_id_str = &file_name[1..6];
-    let time_str = &file_name[6..14];
-
-    let job_id = u32::from_str_radix(job_id_str, 16).ok()?;
-    let duration_seconds = u32::from_str_radix(time_str, 16).ok()? * 60;
-    let formatted_time = format_execution_time(duration_seconds);
-
-    Some((
-        job_id,
-        JobInfo {
-            id: job_id,
-            queue: *queue,
+impl JobInfo {
+    /// The job a spool file name describes, if it is one.
+    fn from_file_name(file_name: &str) -> Option<Self> {
+        let job = cron::spool::parse_at_job_name(file_name)?;
+        let epoch_seconds = i64::try_from(job.exec_minute.checked_mul(60)?).ok()?;
+        Some(JobInfo {
+            id: job.job_id,
+            queue: job.queue,
             file_name: file_name.to_string(),
-            formatted_time,
-        },
-    ))
+            formatted_time: format_execution_time(epoch_seconds),
+        })
+    }
 }
 
 fn jobs_in_queue(queue_name: char, jobs: &BTreeMap<u32, JobInfo>) -> Vec<&JobInfo> {
@@ -318,8 +301,8 @@ fn remove_jobs(job_ids: &[u32]) -> Result<(), String> {
 
 /// Format the execution time in the user's timezone as `date +"%a %b %e %T %Y"`
 /// (audit #A4/#A14), e.g. `Thu Dec 12 10:44:00 2024`.
-fn format_execution_time(epoch_seconds: u32) -> String {
-    plib::locale::strftime("%a %b %e %H:%M:%S %Y", epoch_seconds as i64)
+fn format_execution_time(epoch_seconds: i64) -> String {
+    plib::locale::strftime("%a %b %e %H:%M:%S %Y", epoch_seconds)
         .unwrap_or_else(|_| "Invalid time".to_string())
 }
 
@@ -333,10 +316,8 @@ where
     if let Ok(entries) = fs::read_dir(dir) {
         for entry in entries.flatten() {
             if let Ok(file_name) = entry.file_name().into_string() {
-                if is_job_file(&file_name) {
-                    if let Some((job_id, job_info)) = parse_job_file(&file_name) {
-                        queues.insert(job_id, job_info);
-                    }
+                if let Some(job) = JobInfo::from_file_name(&file_name) {
+                    queues.insert(job.id, job);
                 }
             }
         }

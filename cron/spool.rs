@@ -350,14 +350,17 @@ pub struct AtJobName {
 
 /// Parse an at-spool filename (`<queue><jobid:05x><minutes:08x>`), rejecting the
 /// `.SEQ` sequence file, temporary files, and anything malformed.
+///
+/// A spool is a directory others may be able to write to, so a name is
+/// checked byte by byte before it is sliced: a multibyte character across a
+/// field boundary used to panic `at -l` and crond.
 pub fn parse_at_job_name(name: &str) -> Option<AtJobName> {
-    if name.len() != 14 {
+    let (&queue, digits) = name.as_bytes().split_first()?;
+    if name.len() != 14 || !queue.is_ascii_alphabetic() || !digits.iter().all(u8::is_ascii_hexdigit)
+    {
         return None;
     }
-    let queue = name.chars().next()?;
-    if !queue.is_ascii_alphabetic() {
-        return None;
-    }
+    let queue = char::from(queue);
     let job_id = u32::from_str_radix(&name[1..6], 16).ok()?;
     let exec_minute = u64::from_str_radix(&name[6..14], 16).ok()?;
     Some(AtJobName {
@@ -657,5 +660,10 @@ mod tests {
         assert!(parse_at_job_name("a00001.SEQ").is_none());
         assert!(parse_at_job_name("too-short").is_none());
         assert!(parse_at_job_name("100001041a0e81").is_none()); // non-alpha queue
+                                                                // A multibyte character straddling a field boundary.
+        assert!(parse_at_job_name("a0000\u{e9}0000000").is_none());
+        // from_str_radix would take a sign.
+        assert!(parse_at_job_name("a+0001041a0e81").is_none());
+        assert!(parse_at_job_name("a0000g041a0e81").is_none());
     }
 }

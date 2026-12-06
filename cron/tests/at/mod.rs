@@ -977,3 +977,30 @@ fn test_at_failed_write_leaves_no_job() {
         .collect();
     assert!(left.is_empty(), "nothing but .SEQ may remain: {left:?}");
 }
+
+/// A spool entry with a job-like name that is not one -- here a multibyte
+/// character across the boundary of the job-number field -- is passed over;
+/// it used to make `at -l` panic.
+#[test]
+fn test_at_list_skips_a_malformed_spool_name() {
+    let _guard = TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = tempdir().expect("tempdir");
+    let spool = dir.path().join("spool");
+    fs::create_dir_all(&spool).unwrap();
+    fs::write(spool.join("a0000\u{e9}0000000"), "").unwrap();
+    fs::write(spool.join("a+0001041a0e81"), "").unwrap();
+    fs::write(spool.join("a00002041a0e81"), "").unwrap();
+
+    let out = std::process::Command::new(plib::testing::get_binary_path("at"))
+        .arg("-l")
+        .env("AT_JOB_DIR", &spool)
+        .env("TZ", "UTC")
+        .env("LC_ALL", "C")
+        .output()
+        .expect("spawn at");
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "2\tThu Nov  4 05:53:00 2100\n"
+    );
+}

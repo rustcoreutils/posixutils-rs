@@ -885,3 +885,35 @@ fn test_at_calendar_increments_keep_the_time_of_day() {
         ("job 1 at Mon Feb  1 12:00:00 2100\n".to_string(), Some(0))
     );
 }
+
+// ============================================================================
+// Spool handling
+// ============================================================================
+
+/// The job-number sequence file lives in the spool even when `AT_JOB_DIR`
+/// has no trailing slash; it used to be created beside it, as `<dir>.SEQ`.
+#[test]
+fn test_at_sequence_file_is_inside_the_spool() {
+    let _guard = TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = tempdir().expect("tempdir");
+    let spool = dir.path().join("spool");
+    fs::create_dir_all(&spool).unwrap();
+
+    let out = std::process::Command::new(plib::testing::get_binary_path("at"))
+        .args(["-f", "/dev/null", "noon", "JAN1,2100"])
+        .env("AT_JOB_DIR", &spool)
+        .env("AT_ALLOW", "/nonexistent/posixutils/at.allow")
+        .env("AT_DENY", "/dev/null")
+        .output()
+        .expect("spawn at");
+    assert!(out.status.success(), "{out:?}");
+
+    assert!(
+        spool.join(".SEQ").is_file(),
+        "the sequence file must be in the spool"
+    );
+    assert!(
+        !dir.path().join("spool.SEQ").exists(),
+        "nothing may be written beside the spool"
+    );
+}

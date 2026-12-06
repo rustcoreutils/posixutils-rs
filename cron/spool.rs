@@ -131,7 +131,7 @@ pub fn at(
     let mut file_opt = std::fs::OpenOptions::new();
     file_opt.read(true).write(true).create_new(true).mode(0o600);
 
-    let file_path = PathBuf::from(format!("{}/{job_filename}", get_job_dir()?));
+    let file_path = Path::new(&get_job_dir()?).join(&job_filename);
 
     let mut file = file_opt
         .open(&file_path)
@@ -385,7 +385,13 @@ impl std::fmt::Display for NextJobError {
 impl std::error::Error for NextJobError {}
 
 pub fn next_job_id() -> Result<u32, Box<dyn std::error::Error>> {
-    let job_file_number = format!("{}.SEQ", get_job_dir()?);
+    // A path join, not string concatenation: an `AT_JOB_DIR` given without a
+    // trailing slash used to put the sequence file beside the spool, as
+    // `<dir>.SEQ`, rather than in it.
+    let job_file_number = Path::new(&get_job_dir()?)
+        .join(".SEQ")
+        .to_string_lossy()
+        .into_owned();
     // Every failure below is about this one file, and the caller is `main`,
     // which cannot name it. Bind the constructor once rather than repeating
     // the path at eight sites.

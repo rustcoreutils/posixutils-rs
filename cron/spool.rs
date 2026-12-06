@@ -391,6 +391,8 @@ pub enum NextJobError {
         path: String,
         err: std::num::ParseIntError,
     },
+    /// Every job number is held by a job still in the spool.
+    Exhausted { path: String },
 }
 
 impl std::fmt::Display for NextJobError {
@@ -406,20 +408,53 @@ impl std::fmt::Display for NextJobError {
             NextJobError::FromStr { path, err } => {
                 write!(f, "{path}: {}: {err}", gettext("invalid job number"))
             }
+            NextJobError::Exhausted { path } => {
+                write!(f, "{path}: {}", gettext("every job number is in use"))
+            }
         }
     }
 }
 
 impl std::error::Error for NextJobError {}
 
+/// The largest job number: a spool file name has five hex digits for it.
+const MAX_JOB_ID: u32 = 0xfffff;
+
+/// The job number to hand out after `prev`: the next one, counting from 1 to
+/// [`MAX_JOB_ID`] and then from 1 again, that no job in `taken` holds.
+///
+/// "The at_job_id shall be assigned by the system when the job is scheduled
+/// such that it uniquely identifies a particular job" -- so a number still
+/// held by a queued job is skipped, however long ago it was handed out.
+fn next_free_job_id(prev: u32, taken: &HashSet<u32>) -> Option<u32> {
+    let mut id = prev;
+    for _ in 0..MAX_JOB_ID {
+        id = id % MAX_JOB_ID + 1;
+        if !taken.contains(&id) {
+            return Some(id);
+        }
+    }
+    None
+}
+
+/// The job numbers of the jobs in the spool directory `dir`.
+fn job_ids_in(dir: &Path) -> io::Result<HashSet<u32>> {
+    let mut ids = HashSet::new();
+    for entry in fs::read_dir(dir)? {
+        let name = entry?.file_name();
+        if let Some(job) = name.to_str().and_then(parse_at_job_name) {
+            ids.insert(job.job_id);
+        }
+    }
+    Ok(ids)
+}
+
 pub fn next_job_id() -> Result<u32, Box<dyn std::error::Error>> {
+    let dir = PathBuf::from(get_job_dir()?);
     // A path join, not string concatenation: an `AT_JOB_DIR` given without a
     // trailing slash used to put the sequence file beside the spool, as
     // `<dir>.SEQ`, rather than in it.
-    let job_file_number = Path::new(&get_job_dir()?)
-        .join(".SEQ")
-        .to_string_lossy()
-        .into_owned();
+    let job_file_number = dir.join(".SEQ").to_string_lossy().into_owned();
     // Every failure below is about this one file, and the caller is `main`,
     // which cannot name it. Bind the constructor once rather than repeating
     // the path at eight sites.
@@ -437,8 +472,8 @@ pub fn next_job_id() -> Result<u32, Box<dyn std::error::Error>> {
         .map_err(io_err)?;
 
     // Hold an exclusive lock across the read-modify-write so concurrent `at`
-    // invocations cannot hand out the same job id (audit #A11). The lock is
-    // released when `file` is dropped.
+    // invocations cannot hand out the same job id. The lock is released when
+    // `file` is dropped.
     // SAFETY: the fd is valid for the lifetime of `file`; flock with LOCK_EX is
     // a blocking exclusive lock and we check the return value.
     if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } != 0 {
@@ -456,8 +491,13 @@ pub fn next_job_id() -> Result<u32, Box<dyn std::error::Error>> {
         })?,
     };
 
-    // Limit range of jobs to 2^20 jobs
-    let next_job_id = (1 + prev) % 0xfffff;
+    let taken = job_ids_in(&dir).map_err(|err| NextJobError::Io {
+        path: dir.display().to_string(),
+        err,
+    })?;
+    let next_job_id = next_free_job_id(prev, &taken).ok_or_else(|| NextJobError::Exhausted {
+        path: dir.display().to_string(),
+    })?;
 
     file.rewind().map_err(io_err)?;
     file.set_len(0).map_err(io_err)?;
@@ -639,6 +679,37 @@ mod tests {
         assert!(!is_shell_name(b""));
         assert!(!is_shell_name(b"a-b"));
         assert!(!is_shell_name(b"a\xff"));
+    }
+
+    #[test]
+    fn job_ids_count_from_one_and_wrap() {
+        use super::{next_free_job_id, MAX_JOB_ID};
+        use std::collections::HashSet;
+
+        let none = HashSet::new();
+        assert_eq!(next_free_job_id(0, &none), Some(1));
+        assert_eq!(next_free_job_id(41, &none), Some(42));
+        assert_eq!(next_free_job_id(MAX_JOB_ID - 1, &none), Some(MAX_JOB_ID));
+        assert_eq!(next_free_job_id(MAX_JOB_ID, &none), Some(1));
+        // A corrupt sequence file beyond the range still lands in it.
+        assert_eq!(
+            next_free_job_id(u32::MAX, &none),
+            Some(u32::MAX % MAX_JOB_ID + 1)
+        );
+    }
+
+    #[test]
+    fn job_ids_still_queued_are_skipped() {
+        use super::{next_free_job_id, MAX_JOB_ID};
+        use std::collections::HashSet;
+
+        let taken: HashSet<u32> = [1, 2, 4].into_iter().collect();
+        assert_eq!(next_free_job_id(MAX_JOB_ID, &taken), Some(3));
+        assert_eq!(next_free_job_id(0, &taken), Some(3));
+        assert_eq!(next_free_job_id(3, &taken), Some(5));
+
+        let all: HashSet<u32> = (1..=MAX_JOB_ID).collect();
+        assert_eq!(next_free_job_id(7, &all), None);
     }
 
     #[test]

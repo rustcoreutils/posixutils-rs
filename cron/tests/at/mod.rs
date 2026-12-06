@@ -1048,3 +1048,33 @@ fn test_at_remove_continues_past_a_missing_job() {
         .collect();
     assert!(left.is_empty(), "jobs 1 and 2 must both be gone: {left:?}");
 }
+
+/// Job numbers run from 1 to 0xfffff and then wrap, and a number a queued
+/// job still holds is never handed out again.  It used to be: the counter
+/// wrapped to 0 without looking at the spool, so two jobs could share a
+/// number and `-l`, keyed by number, showed only one of them.
+#[test]
+fn test_at_job_numbers_wrap_and_skip_queued_jobs() {
+    let _guard = TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = tempdir().expect("tempdir");
+    let spool = dir.path().join("spool");
+    fs::create_dir_all(&spool).unwrap();
+    fs::write(spool.join(".SEQ"), "ffffe").unwrap();
+    fs::write(spool.join("a00001041a0e81"), "").unwrap();
+    fs::write(spool.join("b00002041a0e81"), "").unwrap();
+
+    let submit = || {
+        let out = std::process::Command::new(plib::testing::get_binary_path("at"))
+            .args(["-f", "/dev/null", "noon", "JAN1,2100"])
+            .env("AT_JOB_DIR", &spool)
+            .env("AT_ALLOW", "/nonexistent/posixutils/at.allow")
+            .env("AT_DENY", "/dev/null")
+            .env("TZ", "UTC")
+            .env("LC_ALL", "C")
+            .output()
+            .expect("spawn at");
+        String::from_utf8_lossy(&out.stderr).into_owned()
+    };
+    assert_eq!(submit(), "job 1048575 at Fri Jan  1 12:00:00 2100\n");
+    assert_eq!(submit(), "job 3 at Fri Jan  1 12:00:00 2100\n");
+}

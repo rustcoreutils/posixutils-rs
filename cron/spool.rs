@@ -290,9 +290,13 @@ impl Job {
 /// This reads the `# mail <user> <0|1>` header line [`Job::into_script`]
 /// writes, and only its flag: the mail goes to the job file's owner, never
 /// to a name the script carries.
+///
+/// Jobs queued by an earlier `at` begin with a `#!` line before the header;
+/// it is skipped, so their request is still honored.
 pub fn script_requests_mail(script: &[u8]) -> bool {
-    script
-        .split(|&b| b == b'\n')
+    let mut lines = script.split(|&b| b == b'\n').peekable();
+    let _legacy_interpreter_line = lines.next_if(|line| line.starts_with(b"#!"));
+    lines
         .take(2)
         .filter_map(|line| line.strip_prefix(b"# mail "))
         .any(|rest| rest.ends_with(b" 1"))
@@ -704,6 +708,13 @@ mod tests {
                 Job::new(&user, "/".into(), std::env::vars_os(), "true\n", mail).into_script();
             assert_eq!(script_requests_mail(&script), mail);
         }
+        // A job queued by an earlier `at`, whose header follows a `#!` line.
+        assert!(script_requests_mail(
+            b"#!/bin/sh\n# atrun uid=1 gid=1\n# mail u 1\numask 022\n"
+        ));
+        assert!(!script_requests_mail(
+            b"#!/bin/sh\n# atrun uid=1 gid=1\n# mail u 0\numask 022\n"
+        ));
         // Only the header counts, not a command that looks like it.
         assert!(!script_requests_mail(
             b"# atrun uid=1 gid=1\n# mail u 0\numask 022\n# mail u 1\n"

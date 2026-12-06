@@ -1041,13 +1041,17 @@ mod timespec {
                 day,
                 year: None,
             }) => {
-                let this_year = calendar_day(today.year(), *month, *day)?;
-                let passed = NaiveDateTime::new(this_year, clock) < now;
-                if passed && month.number_from_month() != today.month() {
-                    calendar_day(today.year() + 1, *month, *day)
+                // A month earlier in the year than this one has passed, so it
+                // means next year -- decided before the day is looked up, so
+                // `feb 29` after February of a common year is the leap day
+                // of the next year.  The current month or a later one is
+                // this year; a day of this month already gone is too late.
+                let year = if month.number_from_month() < today.month() {
+                    today.year() + 1
                 } else {
-                    Ok(this_year)
-                }
+                    today.year()
+                };
+                calendar_day(year, *month, *day)
             }
         }
     }
@@ -1413,6 +1417,16 @@ mod timespec {
             assert_eq!(eval("noon jan 1, 2020"), Err(ErrorKind::TooLate));
             assert_eq!(eval("noon feb 29, 2028"), ok("2028-02-29T12:00:00"));
             assert_eq!(eval("noon feb 29, 2027"), Err(ErrorKind::NoSuchDate));
+            // Without a year, a passed February 29 is next year's, even when
+            // this year has none.
+            assert_eq!(
+                eval_at("2027-03-10T00:00:00Z", "noon feb 29"),
+                ok("2028-02-29T12:00:00")
+            );
+            assert_eq!(
+                eval_at("2027-01-10T00:00:00Z", "noon feb 29"),
+                Err(ErrorKind::NoSuchDate)
+            );
             assert_eq!(eval("noon apr 31, 2100"), Err(ErrorKind::NoSuchDate));
         }
 

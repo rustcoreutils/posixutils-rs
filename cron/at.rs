@@ -147,7 +147,7 @@ fn at_main() -> Result<(), Box<dyn std::error::Error>> {
             );
         }
 
-        let list = list_jobs(get_job_dir()?);
+        let list = list_jobs(get_job_dir()?, real_uid());
         // No early return on an empty spool: it used to fire *before* the
         // requested ids were looked up, so `at -l 99999` against an empty
         // spool said nothing at all and exited 0. An id that is not there is
@@ -262,7 +262,7 @@ fn jobs_in_queue(queue_name: char, jobs: &BTreeMap<u32, JobInfo>) -> Vec<&JobInf
 fn remove_jobs(job_ids: &[u32]) -> Result<(), String> {
     let job_dir = get_job_dir()?;
     let dir = Path::new(&job_dir);
-    let jobs = list_jobs(dir);
+    let jobs = list_jobs(dir, real_uid());
 
     for &job_id in job_ids {
         if let Err(message) = remove_job(dir, &jobs, job_id) {
@@ -272,23 +272,16 @@ fn remove_jobs(job_ids: &[u32]) -> Result<(), String> {
     Ok(())
 }
 
-/// Remove the one job `job_id`, if it exists and the user may remove it.
+/// Remove the one job `job_id` from `jobs`, the jobs the user may see.
+///
+/// Those are the only jobs the user may remove, so another user's job is
+/// "no such job" here, as it is to `-l`.
 fn remove_job(dir: &Path, jobs: &BTreeMap<u32, JobInfo>, job_id: u32) -> Result<(), String> {
     let job = jobs
         .get(&job_id)
         .ok_or_else(|| format!("{}: {job_id}", gettext("no such job")))?;
-    let file_path = dir.join(&job.file_name);
-    let io_error = |e: std::io::Error| format!("{job_id}: {}", plib::diag::io_error_text(&e));
-
-    // Only the job's owner, or a privileged user, may remove it.
-    let meta = fs::symlink_metadata(&file_path).map_err(io_error)?;
-    // SAFETY: getuid() never fails.
-    let uid = unsafe { libc::getuid() };
-    if uid != 0 && meta.uid() != uid {
-        return Err(format!("{}: {job_id}", gettext("you do not own job")));
-    }
-
-    fs::remove_file(&file_path).map_err(io_error)
+    fs::remove_file(dir.join(&job.file_name))
+        .map_err(|e| format!("{job_id}: {}", plib::diag::io_error_text(&e)))
 }
 
 /// Format the execution time in the user's timezone as `date +"%a %b %e %T %Y"`
@@ -298,8 +291,23 @@ fn format_execution_time(epoch_seconds: i64) -> String {
         .unwrap_or_else(|_| "Invalid time".to_string())
 }
 
-/// Scans the directory, collects the jobs
-fn list_jobs<P>(dir: P) -> BTreeMap<u32, JobInfo>
+/// The invoking user's real uid: the identity `-l` and `-r` act for, even in
+/// an `at` installed set-uid.
+fn real_uid() -> u32 {
+    // SAFETY: getuid() never fails.
+    unsafe { libc::getuid() }
+}
+
+/// Whether the user `viewer` may list and remove a job owned by `owner`.
+///
+/// `-l` reports "all jobs scheduled for the invoking user"; a privileged
+/// user sees every job, as historic implementations allow.
+fn may_see(owner: u32, viewer: u32) -> bool {
+    viewer == 0 || owner == viewer
+}
+
+/// The jobs in the spool directory `dir` that the user `viewer` may see.
+fn list_jobs<P>(dir: P, viewer: u32) -> BTreeMap<u32, JobInfo>
 where
     P: AsRef<Path>,
 {
@@ -307,10 +315,16 @@ where
 
     if let Ok(entries) = fs::read_dir(dir) {
         for entry in entries.flatten() {
-            if let Ok(file_name) = entry.file_name().into_string() {
-                if let Some(job) = JobInfo::from_file_name(&file_name) {
-                    queues.insert(job.id, job);
-                }
+            // DirEntry::metadata does not follow a symbolic link.
+            let (Ok(file_name), Ok(meta)) = (entry.file_name().into_string(), entry.metadata())
+            else {
+                continue;
+            };
+            if !may_see(meta.uid(), viewer) {
+                continue;
+            }
+            if let Some(job) = JobInfo::from_file_name(&file_name) {
+                queues.insert(job.id, job);
             }
         }
     }
@@ -1580,5 +1594,23 @@ mod timespec {
                 ok("3000-11-05T05:53:00")
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::may_see;
+
+    #[test]
+    fn a_user_sees_only_their_own_jobs() {
+        assert!(may_see(1000, 1000));
+        assert!(!may_see(1001, 1000));
+        assert!(!may_see(0, 1000));
+    }
+
+    #[test]
+    fn a_privileged_user_sees_every_job() {
+        assert!(may_see(1000, 0));
+        assert!(may_see(0, 0));
     }
 }

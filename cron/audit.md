@@ -16,9 +16,10 @@ function; what is missing is the end-to-end assertion.
 - [ ] **Job actually executing at its time (#A2/#X1)** — needs a running `crond`
   and a writable spool. `CRON_SPOOL_DIR` is a compile-time constant, so the
   round-trip tests skip unless the real spool is writable.
-- [ ] **`at -r` ownership enforcement (#A7)** — needs two distinct users to
-  submit as. The enforcement is present in `at.rs` and was re-verified
-  2026-08-08; only the two-user test is missing.
+- [ ] **`at -l`/`at -r` ownership filtering (#A7)** — needs two distinct
+  users to submit as. Both options act only on the jobs the invoking user
+  owns (all jobs for root); the rule is unit-tested as a pure function, and
+  only the two-user test is missing.
 - [ ] **`at`/`batch` spool execution (#X1)** — needs a running daemon.
 
 Per the maintainer's decision these are skip-gated rather than silently

@@ -871,3 +871,17 @@ fn test_at_past_time_is_too_late() {
         assert_eq!(status, Some(1), "{timespec:?}");
     }
 }
+
+/// A month or a year is a calendar step: it used to be a fixed 30.4 or
+/// 365.25 days, so `noon + 1 year` ran at 18:00.
+#[test]
+fn test_at_calendar_increments_keep_the_time_of_day() {
+    assert_eq!(
+        submit_at(&["noon", "JAN1,2100", "+", "1", "year"]),
+        ("job 1 at Sat Jan  1 12:00:00 2101\n".to_string(), Some(0))
+    );
+    assert_eq!(
+        submit_at(&["noon", "JAN1,2100", "next", "month"]),
+        ("job 1 at Mon Feb  1 12:00:00 2100\n".to_string(), Some(0))
+    );
+}

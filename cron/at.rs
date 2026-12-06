@@ -916,21 +916,6 @@ mod timespec {
         }
     }
 
-    impl Increment {
-        /// The increment as a fixed length of time.
-        fn to_duration(self) -> Option<chrono::TimeDelta> {
-            let seconds: i64 = match self.period {
-                Period::Minute => 60,
-                Period::Hour => 60 * 60,
-                Period::Day => 60 * 60 * 24,
-                Period::Week => 60 * 60 * 24 * 7,
-                Period::Month => 2_628_000,
-                Period::Year => 31_557_600,
-            };
-            chrono::TimeDelta::try_seconds(seconds.checked_mul(i64::from(self.count))?)
-        }
-    }
-
     /// The timezone a timespec is evaluated in: the user's (TZ), or the one
     /// the timespec named.
     #[derive(Debug, Clone, Copy, PartialEq)]
@@ -987,7 +972,10 @@ mod timespec {
             default_zone: Zone,
         ) -> Result<DateTime<Utc>, Error> {
             let when = match self {
-                Timespec::Now(increment) => add_increment(now, *increment)?,
+                Timespec::Now(increment) => {
+                    let wall = default_zone.wall_clock(now);
+                    add_increment(Start::Instant(now, wall), default_zone, *increment)?
+                }
                 Timespec::At {
                     time,
                     date,
@@ -996,8 +984,8 @@ mod timespec {
                     let zone = time.zone.map_or(default_zone, Zone::Named);
                     let now_wall = zone.wall_clock(start_of_minute(now));
                     let day = resolve_date(date.as_ref(), time.clock, now_wall)?;
-                    let when = zone.resolve(NaiveDateTime::new(day, time.clock))?;
-                    add_increment(when, *increment)?
+                    let wall = NaiveDateTime::new(day, time.clock);
+                    add_increment(Start::Wall(wall), zone, *increment)?
                 }
             };
             not_in_the_past(when, now)
@@ -1020,16 +1008,65 @@ mod timespec {
         Error::bare(ErrorKind::OutOfRange)
     }
 
+    /// Where an increment is counted from.
+    #[derive(Clone, Copy)]
+    enum Start {
+        /// A known instant, and the wall clock in the job's zone at it.
+        Instant(DateTime<Utc>, NaiveDateTime),
+        /// A wall-clock time in the job's zone, not yet resolved.
+        Wall(NaiveDateTime),
+    }
+
+    /// The instant `increment` names, counted from `start` in `zone`.
+    ///
+    /// Minutes and hours are lengths of time and are added to the instant.
+    /// Days, weeks, months and years are calendar steps and are added to the
+    /// wall clock, so `noon + 1 year` is noon, and `0900 + 1 day` is 09:00
+    /// across a daylight-saving change.  A month step that lands past the
+    /// end of a month stops at its last day.
     fn add_increment(
-        when: DateTime<Utc>,
+        start: Start,
+        zone: Zone,
         increment: Option<Increment>,
     ) -> Result<DateTime<Utc>, Error> {
-        match increment {
-            None => Ok(when),
-            Some(inc) => inc
-                .to_duration()
-                .and_then(|d| when.checked_add_signed(d))
-                .ok_or_else(out_of_range),
+        let wall = match start {
+            Start::Instant(_, wall) | Start::Wall(wall) => wall,
+        };
+        let instant = || match start {
+            Start::Instant(instant, _) => Ok(instant),
+            Start::Wall(wall) => zone.resolve(wall),
+        };
+        let Some(Increment { count, period }) = increment else {
+            return instant();
+        };
+        let count = u64::from(count);
+        let add_minutes = |minutes: Option<u64>| {
+            let minutes =
+                i64::try_from(minutes.ok_or_else(out_of_range)?).map_err(|_| out_of_range())?;
+            let delta = chrono::TimeDelta::try_minutes(minutes).ok_or_else(out_of_range)?;
+            instant()?
+                .checked_add_signed(delta)
+                .ok_or_else(out_of_range)
+        };
+        let add_days = |days: Option<u64>| {
+            let days = Days::new(days.ok_or_else(out_of_range)?);
+            zone.resolve(wall.checked_add_days(days).ok_or_else(out_of_range)?)
+        };
+        let add_months = |months: Option<u64>| {
+            let months =
+                u32::try_from(months.ok_or_else(out_of_range)?).map_err(|_| out_of_range())?;
+            let wall = wall
+                .checked_add_months(chrono::Months::new(months))
+                .ok_or_else(out_of_range)?;
+            zone.resolve(wall)
+        };
+        match period {
+            Period::Minute => add_minutes(Some(count)),
+            Period::Hour => add_minutes(count.checked_mul(60)),
+            Period::Day => add_days(Some(count)),
+            Period::Week => add_days(count.checked_mul(7)),
+            Period::Month => add_months(Some(count)),
+            Period::Year => add_months(count.checked_mul(12)),
         }
     }
 
@@ -1491,6 +1528,75 @@ mod timespec {
                 eval_in(NOW, ny, "0130 nov 7, 2027"),
                 ok("2027-11-07T05:30:00")
             );
+        }
+
+        #[test]
+        fn calendar_increments_keep_the_time_of_day() {
+            assert_eq!(
+                eval("noon jan 1, 2100 + 1 month"),
+                ok("2100-02-01T12:00:00")
+            );
+            assert_eq!(eval("noon jan 1, 2100 + 1 year"), ok("2101-01-01T12:00:00"));
+            assert_eq!(
+                eval("noon jan 1, 2100 + 2 weeks"),
+                ok("2100-01-15T12:00:00")
+            );
+            assert_eq!(eval("noon jan 1, 2100 next day"), ok("2100-01-02T12:00:00"));
+            assert_eq!(eval("now + 1 month"), ok("2027-01-06T05:25:39"));
+            assert_eq!(eval("now next year"), ok("2027-12-06T05:25:39"));
+            // A month step past the end of a month stops at its last day.
+            assert_eq!(
+                eval("noon jan 31, 2027 + 1 month"),
+                ok("2027-02-28T12:00:00")
+            );
+        }
+
+        #[test]
+        fn length_increments_add_time() {
+            assert_eq!(
+                eval("noon jan 1, 2100 + 90 minutes"),
+                ok("2100-01-01T13:30:00")
+            );
+            assert_eq!(
+                eval("noon jan 1, 2100 + 36 hours"),
+                ok("2100-01-03T00:00:00")
+            );
+        }
+
+        #[test]
+        fn increments_across_a_daylight_saving_change() {
+            let ny = Zone::Named(chrono_tz::America::New_York);
+            // 09:00 EST on the 13th; 09:00 EDT on the 14th; 24 hours later
+            // is 10:00 EDT.
+            assert_eq!(
+                eval_in(NOW, ny, "0900 mar 13, 2027 + 1 day"),
+                ok("2027-03-14T13:00:00")
+            );
+            assert_eq!(
+                eval_in(NOW, ny, "0900 mar 13, 2027 + 24 hours"),
+                ok("2027-03-14T14:00:00")
+            );
+            // A calendar step out of the skipped hour lands on a real time;
+            // a length of time cannot start from it.
+            assert_eq!(
+                eval_in(NOW, ny, "0230 mar 14, 2027 + 1 day"),
+                ok("2027-03-15T06:30:00")
+            );
+            assert_eq!(
+                eval_in(NOW, ny, "0230 mar 14, 2027 + 30 minutes"),
+                Err(ErrorKind::NonexistentTime)
+            );
+        }
+
+        #[test]
+        fn huge_increments_are_out_of_range() {
+            for input in [
+                "now + 4294967295 years",
+                "now + 4294967295 weeks",
+                "now + 4294967295 hours",
+            ] {
+                assert_eq!(eval(input), Err(ErrorKind::OutOfRange), "{input}");
+            }
         }
 
         #[test]

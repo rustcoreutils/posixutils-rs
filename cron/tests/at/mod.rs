@@ -917,3 +917,26 @@ fn test_at_sequence_file_is_inside_the_spool() {
         "nothing may be written beside the spool"
     );
 }
+
+/// A user `at.allow` does not name is refused before anything touches the
+/// spool: not even the job-number sequence file may be created.
+#[test]
+fn test_at_denied_user_leaves_the_spool_untouched() {
+    let _guard = TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = tempdir().expect("tempdir");
+    let spool = dir.path().join("spool");
+    fs::create_dir_all(&spool).unwrap();
+    let allow = dir.path().join("at.allow");
+    fs::write(&allow, "definitely-not-this-user\n").unwrap();
+
+    let out = std::process::Command::new(plib::testing::get_binary_path("at"))
+        .args(["-f", "/dev/null", "noon", "JAN1,2100"])
+        .env("AT_JOB_DIR", &spool)
+        .env("AT_ALLOW", &allow)
+        .env_remove("AT_DENY")
+        .output()
+        .expect("spawn at");
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    let left: Vec<_> = fs::read_dir(&spool).unwrap().collect();
+    assert!(left.is_empty(), "the spool must be untouched: {left:?}");
+}

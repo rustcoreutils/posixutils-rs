@@ -107,14 +107,16 @@ pub fn at(
     cmd: impl Into<String>,
     mail: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let jobno = next_job_id()?;
-    let job_filename = job_file_name(jobno, queue, execution_time)
-        .ok_or_else(|| gettext("Failed to generate file name for job"))?;
-
+    // Check access before anything touches the spool: a denied user must
+    // not even advance the job-number sequence.
     let user = User::current().ok_or_else(|| gettext("Failed to get current user"))?;
     if !is_user_allowed(&user.name) {
         return Err(format!("{}: {}", gettext("Access denied for user"), user.name).into());
     }
+
+    let jobno = next_job_id()?;
+    let job_filename = job_file_name(jobno, queue, execution_time)
+        .ok_or_else(|| gettext("Failed to generate file name for job"))?;
 
     let job = Job::new(
         &user,

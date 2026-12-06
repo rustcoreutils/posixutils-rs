@@ -528,58 +528,15 @@ fn rename_pinned(source: &PinnedEntry, target: &PinnedEntry, replace: Replace) -
     }
 }
 
-/// A rename that fails with EEXIST rather than replace anything: `renameat2(RENAME_NOREPLACE)`.
-/// `None` when the kernel lacks it (ENOSYS), the filesystem does not support it (EINVAL), or a
-/// seccomp filter that does not know it refuses it (EPERM); the plain rename that follows then
-/// reports any genuine EINVAL or EPERM again.
-#[cfg(target_os = "linux")]
+/// A rename that fails with EEXIST rather than replace anything; `None` where the system or
+/// filesystem does not offer one (see [`plib::io::rename_exclusive_at`]).
 fn rename_exclusive(source: &PinnedEntry, target: &PinnedEntry) -> Option<io::Result<()>> {
-    let ret = unsafe {
-        libc::syscall(
-            libc::SYS_renameat2,
-            source.dir_fd(),
-            source.name().as_ptr(),
-            target.dir_fd(),
-            target.name().as_ptr(),
-            libc::RENAME_NOREPLACE,
-        )
-    };
-    if ret == 0 {
-        return Some(Ok(()));
-    }
-    let e = io::Error::last_os_error();
-    match e.raw_os_error() {
-        Some(libc::ENOSYS) | Some(libc::EINVAL) | Some(libc::EPERM) => None,
-        _ => Some(Err(e)),
-    }
-}
-
-/// `renameatx_np(RENAME_EXCL)`; `None` where the filesystem does not support it.
-#[cfg(target_vendor = "apple")]
-fn rename_exclusive(source: &PinnedEntry, target: &PinnedEntry) -> Option<io::Result<()>> {
-    let ret = unsafe {
-        libc::renameatx_np(
-            source.dir_fd(),
-            source.name().as_ptr(),
-            target.dir_fd(),
-            target.name().as_ptr(),
-            libc::RENAME_EXCL,
-        )
-    };
-    if ret == 0 {
-        return Some(Ok(()));
-    }
-    let e = io::Error::last_os_error();
-    match e.raw_os_error() {
-        Some(libc::ENOTSUP) | Some(libc::EINVAL) | Some(libc::ENOSYS) => None,
-        _ => Some(Err(e)),
-    }
-}
-
-/// No exclusive rename on this system.
-#[cfg(not(any(target_os = "linux", target_vendor = "apple")))]
-fn rename_exclusive(_source: &PinnedEntry, _target: &PinnedEntry) -> Option<io::Result<()>> {
-    None
+    plib::io::rename_exclusive_at(
+        source.dir_fd(),
+        source.name(),
+        target.dir_fd(),
+        target.name(),
+    )
 }
 
 /// Step 5: remove the destination, in the directory it was pinned in. A directory is removed

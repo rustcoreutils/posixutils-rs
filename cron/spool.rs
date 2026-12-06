@@ -182,18 +182,41 @@ fn publish_job(dir: &Path, name: &str, script: &[u8]) -> io::Result<()> {
     temp.as_file().sync_all()?;
 
     let path = dir.join(name);
-    fs::hard_link(temp.path(), &path)?;
-    // While both names exist the file has two links, and crond's trust
-    // check passes it over; once the temporary name is gone it is a job.
-    if let Err(e) = temp.close() {
-        let _ = fs::remove_file(&path);
-        return Err(e);
-    }
+    publish_name(temp, &path)?;
     // Make the new name itself durable.  Not every filesystem can sync a
     // directory, and the job is already in place, so a failure here is not
     // worth failing the submission for.
     if let Ok(d) = fs::File::open(dir) {
         let _ = d.sync_all();
+    }
+    Ok(())
+}
+
+/// Give the finished temporary file `temp` its job name, `path`, never
+/// replacing a file already there.
+///
+/// Where the system has an exclusive rename this is one step, so a job is
+/// either not in the spool or complete in it, whenever `at` is stopped.
+/// Elsewhere it is a hard link and an unlink of the temporary name: while
+/// both names exist the file has two links and crond's trust check passes it
+/// over, and an `at` killed in that window leaves it so.
+fn publish_name(temp: plib::tmp::NamedTempFile, path: &Path) -> io::Result<()> {
+    let c_path = |p: &Path| {
+        std::ffi::CString::new(p.as_os_str().as_bytes())
+            .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))
+    };
+    let (from, to) = (c_path(temp.path())?, c_path(path)?);
+    if let Some(renamed) = plib::io::rename_exclusive_at(libc::AT_FDCWD, &from, libc::AT_FDCWD, &to)
+    {
+        renamed?;
+        // The temporary name is gone; dropping `temp` must not remove the job.
+        temp.keep();
+        return Ok(());
+    }
+    fs::hard_link(temp.path(), path)?;
+    if let Err(e) = temp.close() {
+        let _ = fs::remove_file(path);
+        return Err(e);
     }
     Ok(())
 }

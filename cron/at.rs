@@ -7,6 +7,7 @@
 // SPDX-License-Identifier: MIT
 //
 
+use chrono::Utc;
 use clap::Parser;
 use cron::spool::{at, get_job_dir, print_err_and_exit, read_commands_from_stdin};
 use gettextrs::gettext;
@@ -177,11 +178,14 @@ fn at_main() -> Result<(), Box<dyn std::error::Error>> {
             return Err(gettext("a timespec and the -t option cannot be used together").into())
         }
         (None, true) => print_err_and_exit(1, gettext("you need a timespec or the -t option")),
-        (Some(time_arg), true) => time::parse_time_posix(time_arg)?,
+        (Some(time_arg), true) => {
+            timespec::not_in_the_past(time::parse_time_posix(time_arg)?, Utc::now())?
+        }
         (None, false) => {
             // "All of the timespec operands are interpreted as if they were
             // separated by <space> characters and concatenated."
-            timespec::parse(&args.operands.join(" "))?.to_date_time()?
+            timespec::parse(&args.operands.join(" "))?
+                .to_date_time(Utc::now(), timespec::Zone::Local)?
         }
     };
 
@@ -517,9 +521,21 @@ mod timespec {
         ExpectedPeriod,
         Trailing,
         OutOfRange,
+        NoSuchDate,
+        NonexistentTime,
+        TooLate,
     }
 
     impl Error {
+        /// An error about the timespec as a whole rather than some part of
+        /// its text.
+        fn bare(kind: ErrorKind) -> Self {
+            Error {
+                kind,
+                rest: String::new(),
+            }
+        }
+
         #[cfg(test)]
         pub fn kind(&self) -> ErrorKind {
             self.kind
@@ -540,6 +556,11 @@ mod timespec {
                 ),
                 ErrorKind::Trailing => gettext("unexpected text in timespec"),
                 ErrorKind::OutOfRange => gettext("date out of range"),
+                ErrorKind::NoSuchDate => gettext("no such date"),
+                ErrorKind::NonexistentTime => {
+                    gettext("no such local time (skipped by a daylight-saving change)")
+                }
+                ErrorKind::TooLate => gettext("too late: that time has already passed"),
             };
             if self.rest.is_empty() {
                 write!(f, "{what}")
@@ -910,96 +931,159 @@ mod timespec {
         }
     }
 
-    impl Date {
-        fn to_naive_date(&self) -> Option<NaiveDate> {
+    /// The timezone a timespec is evaluated in: the user's (TZ), or the one
+    /// the timespec named.
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    pub enum Zone {
+        Local,
+        Named(Tz),
+    }
+
+    impl Zone {
+        /// The wall-clock reading of `instant` in this zone.
+        fn wall_clock(self, instant: DateTime<Utc>) -> NaiveDateTime {
             match self {
-                Date::MonthDay { month, day, year } => NaiveDate::from_ymd_opt(
-                    year.unwrap_or_else(|| Utc::now().year()),
-                    month.number_from_month(),
-                    *day,
-                ),
-                Date::Weekday(day) => {
-                    let now = Utc::now();
-                    let n = if day.num_days_from_sunday() > now.weekday().number_from_sunday() {
-                        1
-                    } else {
-                        2
-                    };
-                    NaiveDate::from_weekday_of_month_opt(now.year(), now.month(), *day, n)
-                }
-                Date::Today => Some(Utc::now().date_naive()),
-                Date::Tomorrow => Utc::now()
-                    .checked_add_days(Days::new(1))
-                    .map(|t| t.date_naive()),
+                Zone::Local => instant.with_timezone(&Local).naive_local(),
+                Zone::Named(tz) => instant.with_timezone(&tz).naive_local(),
             }
+        }
+
+        /// The instant a wall-clock reading in this zone names.  A reading
+        /// that occurs twice, when clocks go back, is the earlier of the two;
+        /// one that never occurs, when clocks go forward, is an error.
+        fn resolve(self, naive: NaiveDateTime) -> Result<DateTime<Utc>, Error> {
+            let instant = match self {
+                Zone::Local => Local
+                    .from_local_datetime(&naive)
+                    .earliest()
+                    .map(|dt| dt.with_timezone(&Utc)),
+                Zone::Named(tz) => tz
+                    .from_local_datetime(&naive)
+                    .earliest()
+                    .map(|dt| dt.with_timezone(&Utc)),
+            };
+            instant.ok_or_else(|| Error::bare(ErrorKind::NonexistentTime))
         }
     }
 
-    /// Interpret a wall-clock datetime in `zone`, or in the user's timezone
-    /// (TZ) when the timespec named none.
-    fn zone_resolve(naive: NaiveDateTime, zone: Option<Tz>) -> Option<DateTime<Utc>> {
-        match zone {
-            Some(tz) => tz
-                .from_local_datetime(&naive)
-                .single()
-                .map(|dt| dt.with_timezone(&Utc)),
-            None => Local
-                .from_local_datetime(&naive)
-                .single()
-                .map(|dt| dt.with_timezone(&Utc)),
-        }
+    /// `instant` with its seconds dropped.  Jobs are scheduled to the minute,
+    /// so a time in the current minute is not in the past.
+    fn start_of_minute(instant: DateTime<Utc>) -> DateTime<Utc> {
+        let seconds = instant.timestamp().div_euclid(60) * 60;
+        DateTime::from_timestamp(seconds, 0).unwrap_or(instant)
     }
 
     impl Timespec {
-        /// The absolute instant the timespec names.
-        pub fn to_date_time(&self) -> Result<DateTime<Utc>, Error> {
-            self.evaluate().ok_or(Error {
-                kind: ErrorKind::OutOfRange,
-                rest: String::new(),
-            })
-        }
-
-        fn evaluate(&self) -> Option<DateTime<Utc>> {
-            match self {
-                Timespec::Now(increment) => match increment {
-                    None => Some(Utc::now()),
-                    Some(inc) => Utc::now().checked_add_signed(inc.to_duration()?),
-                },
+        /// The absolute instant the timespec names, given the current instant
+        /// and the zone to use when the timespec names none.
+        ///
+        /// A time with no date is today if it is still to come, else tomorrow.
+        /// A month and day with no year is this year, or next year if it has
+        /// passed in an earlier month.  Any other time that has already passed
+        /// is refused as too late.
+        pub fn to_date_time(
+            &self,
+            now: DateTime<Utc>,
+            default_zone: Zone,
+        ) -> Result<DateTime<Utc>, Error> {
+            let when = match self {
+                Timespec::Now(increment) => add_increment(now, *increment)?,
                 Timespec::At {
                     time,
-                    date: None,
+                    date,
                     increment,
                 } => {
-                    // A bare time is today if it is still to come, else
-                    // tomorrow.
-                    let today = Local::now().date_naive();
-                    let mut when = zone_resolve(NaiveDateTime::new(today, time.clock), time.zone)?;
-                    if when <= Utc::now() {
-                        let tomorrow = today.checked_add_days(Days::new(1))?;
-                        when = zone_resolve(NaiveDateTime::new(tomorrow, time.clock), time.zone)?;
-                    }
-                    match increment {
-                        None => Some(when),
-                        Some(inc) => when.checked_add_signed(inc.to_duration()?),
-                    }
+                    let zone = time.zone.map_or(default_zone, Zone::Named);
+                    let now_wall = zone.wall_clock(start_of_minute(now));
+                    let day = resolve_date(date.as_ref(), time.clock, now_wall)?;
+                    let when = zone.resolve(NaiveDateTime::new(day, time.clock))?;
+                    add_increment(when, *increment)?
                 }
-                Timespec::At {
-                    time,
-                    date: Some(date),
-                    increment,
-                } => {
-                    let day = date.to_naive_date()?;
-                    let mut when = zone_resolve(NaiveDateTime::new(day, time.clock), time.zone)?;
-                    if let Some(inc) = increment {
-                        when = when.checked_add_signed(inc.to_duration()?)?;
-                    }
-                    if when < Utc::now() {
-                        when = when.checked_add_months(chrono::Months::new(12))?;
-                    }
-                    Some(when)
+            };
+            not_in_the_past(when, now)
+        }
+    }
+
+    /// `when`, unless it is before the current minute.
+    pub fn not_in_the_past(
+        when: DateTime<Utc>,
+        now: DateTime<Utc>,
+    ) -> Result<DateTime<Utc>, Error> {
+        if when < start_of_minute(now) {
+            Err(Error::bare(ErrorKind::TooLate))
+        } else {
+            Ok(when)
+        }
+    }
+
+    fn out_of_range() -> Error {
+        Error::bare(ErrorKind::OutOfRange)
+    }
+
+    fn add_increment(
+        when: DateTime<Utc>,
+        increment: Option<Increment>,
+    ) -> Result<DateTime<Utc>, Error> {
+        match increment {
+            None => Ok(when),
+            Some(inc) => inc
+                .to_duration()
+                .and_then(|d| when.checked_add_signed(d))
+                .ok_or_else(out_of_range),
+        }
+    }
+
+    /// The calendar day `date` names, for a job at `clock`, when the wall
+    /// clock in the job's zone reads `now`.
+    fn resolve_date(
+        date: Option<&Date>,
+        clock: NaiveTime,
+        now: NaiveDateTime,
+    ) -> Result<NaiveDate, Error> {
+        let today = now.date();
+        let still_today = clock >= now.time();
+        let after = |days: u64| {
+            today
+                .checked_add_days(Days::new(days))
+                .ok_or_else(out_of_range)
+        };
+        match date {
+            None if still_today => Ok(today),
+            None | Some(Date::Tomorrow) => after(1),
+            Some(Date::Today) => Ok(today),
+            Some(Date::Weekday(day)) => {
+                let ahead =
+                    (7 + day.num_days_from_monday() - today.weekday().num_days_from_monday()) % 7;
+                if ahead == 0 && !still_today {
+                    after(7)
+                } else {
+                    after(u64::from(ahead))
+                }
+            }
+            Some(Date::MonthDay {
+                month,
+                day,
+                year: Some(year),
+            }) => calendar_day(*year, *month, *day),
+            Some(Date::MonthDay {
+                month,
+                day,
+                year: None,
+            }) => {
+                let this_year = calendar_day(today.year(), *month, *day)?;
+                let passed = NaiveDateTime::new(this_year, clock) < now;
+                if passed && month.number_from_month() != today.month() {
+                    calendar_day(today.year() + 1, *month, *day)
+                } else {
+                    Ok(this_year)
                 }
             }
         }
+    }
+
+    fn calendar_day(year: i32, month: Month, day: u32) -> Result<NaiveDate, Error> {
+        NaiveDate::from_ymd_opt(year, month.number_from_month(), day)
+            .ok_or_else(|| Error::bare(ErrorKind::NoSuchDate))
     }
 
     #[cfg(test)]
@@ -1286,15 +1370,136 @@ mod timespec {
             }
         }
 
+        /// Sunday, 6 December 2026, 05:25:39 UTC.
+        const NOW: &str = "2026-12-06T05:25:39Z";
+
+        /// Evaluate `input` at the instant `now` (RFC 3339), in `zone` when
+        /// the timespec names none; the result is RFC 3339 in UTC.
+        fn eval_in(now: &str, zone: Zone, input: &str) -> Result<String, ErrorKind> {
+            let now = DateTime::parse_from_rfc3339(now).unwrap().to_utc();
+            let spec = parse(input).unwrap_or_else(|e| panic!("{input:?}: {e}"));
+            spec.to_date_time(now, zone)
+                .map(|when| when.format("%Y-%m-%dT%H:%M:%S").to_string())
+                .map_err(|e| e.kind())
+        }
+
+        fn eval_at(now: &str, input: &str) -> Result<String, ErrorKind> {
+            eval_in(now, Zone::Named(chrono_tz::UTC), input)
+        }
+
+        fn eval(input: &str) -> Result<String, ErrorKind> {
+            eval_at(NOW, input)
+        }
+
+        fn ok(when: &str) -> Result<String, ErrorKind> {
+            Ok(when.to_string())
+        }
+
+        #[test]
+        fn bare_time_is_today_if_still_to_come_else_tomorrow() {
+            assert_eq!(eval("noon"), ok("2026-12-06T12:00:00"));
+            assert_eq!(eval("0500"), ok("2026-12-07T05:00:00"));
+            // The current minute has not passed: the job runs at once.
+            assert_eq!(eval("0525"), ok("2026-12-06T05:25:00"));
+            assert_eq!(eval("0524"), ok("2026-12-07T05:24:00"));
+        }
+
+        #[test]
+        fn today_and_tomorrow() {
+            assert_eq!(eval("noon today"), ok("2026-12-06T12:00:00"));
+            assert_eq!(eval("0000 today"), Err(ErrorKind::TooLate));
+            assert_eq!(eval("0000 tomorrow"), ok("2026-12-07T00:00:00"));
+        }
+
+        #[test]
+        fn weekday_is_the_next_one() {
+            // NOW is a Sunday.
+            assert_eq!(eval("noon mon"), ok("2026-12-07T12:00:00"));
+            assert_eq!(eval("noon tue"), ok("2026-12-08T12:00:00"));
+            assert_eq!(eval("noon friday"), ok("2026-12-11T12:00:00"));
+            assert_eq!(eval("noon sat"), ok("2026-12-12T12:00:00"));
+            // Today's own weekday: today if the time is still to come, else a
+            // week on.
+            assert_eq!(eval("noon sun"), ok("2026-12-06T12:00:00"));
+            assert_eq!(eval("0500 sun"), ok("2026-12-13T05:00:00"));
+        }
+
+        #[test]
+        fn month_and_day_without_a_year() {
+            assert_eq!(eval("noon dec 25"), ok("2026-12-25T12:00:00"));
+            // Passed, in an earlier month: next year.
+            assert_eq!(eval("noon jan 1"), ok("2027-01-01T12:00:00"));
+            assert_eq!(eval("noon nov 30"), ok("2027-11-30T12:00:00"));
+            // Passed, in the current month: too late, not a year from now.
+            assert_eq!(eval("noon dec 1"), Err(ErrorKind::TooLate));
+            assert_eq!(eval("0500 dec 6"), Err(ErrorKind::TooLate));
+            assert_eq!(eval("0525 dec 6"), ok("2026-12-06T05:25:00"));
+        }
+
+        #[test]
+        fn month_day_and_year() {
+            assert_eq!(eval("noon jan 1, 2027"), ok("2027-01-01T12:00:00"));
+            assert_eq!(eval("noon jan 1, 2020"), Err(ErrorKind::TooLate));
+            assert_eq!(eval("noon feb 29, 2028"), ok("2028-02-29T12:00:00"));
+            assert_eq!(eval("noon feb 29, 2027"), Err(ErrorKind::NoSuchDate));
+            assert_eq!(eval("noon apr 31, 2100"), Err(ErrorKind::NoSuchDate));
+        }
+
+        #[test]
+        fn increment_may_carry_a_past_date_into_the_future() {
+            assert_eq!(eval("noon dec 1 + 1 week"), ok("2026-12-08T12:00:00"));
+            assert_eq!(eval("noon dec 1 + 1 day"), Err(ErrorKind::TooLate));
+        }
+
+        #[test]
+        fn now_is_the_current_instant() {
+            assert_eq!(eval("now"), ok("2026-12-06T05:25:39"));
+            assert_eq!(eval("now + 2 hours"), ok("2026-12-06T07:25:39"));
+        }
+
+        /// Dates are days in the job's timezone, not in UTC.
+        #[test]
+        fn dates_are_local_to_the_zone() {
+            // 20:00 UTC on the 6th is 05:00 on the 7th in Tokyo.
+            let tokyo = Zone::Named(chrono_tz::Asia::Tokyo);
+            let now = "2026-12-06T20:00:00Z";
+            assert_eq!(eval_in(now, tokyo, "noon today"), ok("2026-12-07T03:00:00"));
+            assert_eq!(eval_in(now, tokyo, "noon"), ok("2026-12-07T03:00:00"));
+            assert_eq!(eval_in(now, tokyo, "noon mon"), ok("2026-12-07T03:00:00"));
+            assert_eq!(
+                eval_in(now, tokyo, "noon tomorrow"),
+                ok("2026-12-08T03:00:00")
+            );
+            // A zone named in the timespec overrides the default.
+            assert_eq!(
+                eval_in(now, tokyo, "1200 utc today"),
+                Err(ErrorKind::TooLate)
+            );
+        }
+
+        #[test]
+        fn daylight_saving_changes() {
+            let ny = Zone::Named(chrono_tz::America::New_York);
+            // Clocks go forward at 02:00 on 14 March 2027: 02:30 never occurs.
+            assert_eq!(
+                eval_in(NOW, ny, "0230 mar 14, 2027"),
+                Err(ErrorKind::NonexistentTime)
+            );
+            // Clocks go back at 02:00 on 7 November 2027: 01:30 occurs twice,
+            // and the first (EDT, UTC-4) is taken.
+            assert_eq!(
+                eval_in(NOW, ny, "0130 nov 7, 2027"),
+                ok("2027-11-07T05:30:00")
+            );
+        }
+
         #[test]
         fn explicit_date_evaluates_in_the_named_zone() {
-            let when = parse("1800utc NOV4,3000").unwrap().to_date_time().unwrap();
-            assert_eq!(when.to_rfc3339(), "3000-11-04T18:00:00+00:00");
-            let when = parse("5:53am utc nov 4, 3000 + 1 day")
-                .unwrap()
-                .to_date_time()
-                .unwrap();
-            assert_eq!(when.to_rfc3339(), "3000-11-05T05:53:00+00:00");
+            assert_eq!(eval("1800utc NOV4,3000"), ok("3000-11-04T18:00:00"));
+            assert_eq!(
+                eval("5:53am utc nov 4, 3000 + 1 day"),
+                ok("3000-11-05T05:53:00")
+            );
         }
     }
 }

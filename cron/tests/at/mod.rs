@@ -350,7 +350,7 @@ fn test_multi_operand_timespec() {
 }
 
 // ============================================================================
-// SHELL / TZ environment semantics -- audit #B6
+// SHELL / TZ environment semantics
 // ============================================================================
 
 /// Submit one job with the given env and return the generated script's first
@@ -432,13 +432,13 @@ fn test_at_unset_shell_falls_back_to_sh() {
 
 #[test]
 fn test_at_tz_determines_the_absolute_execution_time() {
-    // #B6/#A5 (batch.md 86996-87000): the same wall-clock timespec submitted
+    // (POSIX at.md 84998-85002): the same wall-clock timespec submitted
     // under different TZ values must resolve to different absolute instants.
     // The spool filename encodes the execution minute, so it is the only
     // observable that distinguishes them -- the submission notice is printed
     // in local time and reads identically in every zone.
     fn minute_of(tz: &str) -> u64 {
-        let (_, name) = submit_and_read_script(&[("TZ", tz)], &["-t", "202701011200.00"]);
+        let (_, name) = submit_and_read_script(&[("TZ", tz)], &["-t", "210001011200.00"]);
         u64::from_str_radix(&name[6..14], 16).expect("filename encodes the minute in hex")
     }
 
@@ -853,6 +853,21 @@ fn test_at_malformed_timespec_is_diagnosed_not_a_panic() {
         let (stderr, status) = submit_at(timespec);
         assert!(stderr.starts_with("at: "), "{timespec:?}: {stderr:?}");
         assert!(!stderr.contains("panicked"), "{timespec:?}: {stderr:?}");
+        assert_eq!(status, Some(1), "{timespec:?}");
+    }
+}
+
+/// A time that has already passed is refused, not moved a year on: the old
+/// code scheduled `noon JAN1,2020` for 2021, which was still past, so the job
+/// ran at once.
+#[test]
+fn test_at_past_time_is_too_late() {
+    for timespec in [&["noon", "JAN1,2020"][..], &["-t", "202001010000"]] {
+        let (stderr, status) = submit_at(timespec);
+        assert_eq!(
+            stderr, "at: too late: that time has already passed\n",
+            "{timespec:?}"
+        );
         assert_eq!(status, Some(1), "{timespec:?}");
     }
 }

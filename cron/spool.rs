@@ -21,7 +21,6 @@ use std::{
     env, fs,
     io::{self, ErrorKind, Read, Seek, Write},
     os::unix::ffi::OsStrExt,
-    os::unix::fs::OpenOptionsExt,
     os::unix::io::AsRawFd,
     path::{Path, PathBuf},
     process,
@@ -127,38 +126,17 @@ pub fn at(
     )
     .into_script();
 
-    // Create the job file restricted to the owner from the start, so there is no
-    // window in which it is readable by others (the script embeds the user's
-    // environment).
-    let mut file_opt = std::fs::OpenOptions::new();
-    file_opt.read(true).write(true).create_new(true).mode(0o600);
-
-    let file_path = Path::new(&get_job_dir()?).join(&job_filename);
-
-    let mut file = file_opt
-        .open(&file_path)
-        .map_err(|e| format!("{}: {}", file_path.display(), plib::diag::io_error_text(&e)))?;
-
-    // Own the job file to the submitting (real) user. crond resolves an at-job's
-    // run-as identity from the file's owner, so a set-uid-root `at` must not
-    // leave root-owned jobs that would then be executed as root.
-    // SAFETY: fchown on our just-created fd; getuid/getgid never fail.
-    unsafe {
-        if libc::fchown(file.as_raw_fd(), libc::getuid(), libc::getgid()) != 0 {
-            return Err(format!(
-                "{}: {}",
-                file_path.display(),
-                plib::diag::io_error_text(&std::io::Error::last_os_error())
-            )
-            .into());
-        }
-    }
-
-    file.write_all(&job)?;
+    let dir = PathBuf::from(get_job_dir()?);
+    publish_job(&dir, &job_filename, &job).map_err(|e| {
+        format!(
+            "{}: {}",
+            dir.join(&job_filename).display(),
+            plib::diag::io_error_text(&e)
+        )
+    })?;
 
     // POSIX: the submission notice "job %s at %s\n" is written to standard error,
-    // with the date as `date +"%a %b %e %T %Y"` adjusted to the user's timezone
-    // (audit #A3/#A14/#B2; timezone per #A5/#B4).
+    // with the date as `date +"%a %b %e %T %Y"` adjusted to the user's timezone.
     eprintln!(
         "job {} at {}",
         jobno,
@@ -167,6 +145,51 @@ pub fn at(
             .format("%a %b %e %H:%M:%S %Y")
     );
 
+    Ok(())
+}
+
+/// Put `script` into the spool directory `dir` as the job file `name`, all
+/// or nothing.
+///
+/// crond runs any correctly named job file whose minute has come, so a job
+/// must never be visible half-written, and a failed write must leave nothing
+/// behind: "If neither the -l nor the -r option was specified, the job shall
+/// not be scheduled" (CONSEQUENCES OF ERRORS).  The script is written to a
+/// temporary whose name begins with '.', which is never a job name; it is
+/// given to the submitting user, flushed to disk, and only then linked under
+/// its job name.  `link` refuses to replace an existing file, so a clash
+/// with a queued job is an error rather than an overwrite.
+///
+/// The temporary is created mode 0600, so the user's environment, which the
+/// script carries, is never readable by anyone else.
+fn publish_job(dir: &Path, name: &str, script: &[u8]) -> io::Result<()> {
+    let mut temp = plib::tmp::Builder::new().prefix(".at").tempfile_in(dir)?;
+
+    // Own the job to the submitting (real) user. crond takes an at-job's
+    // run-as identity from the file's owner, so a set-uid-root `at` must not
+    // leave root-owned jobs that would then be executed as root.
+    // SAFETY: fchown on an open descriptor; getuid/getgid never fail.
+    if unsafe { libc::fchown(temp.as_file().as_raw_fd(), getuid(), libc::getgid()) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+
+    temp.write_all(script)?;
+    temp.as_file().sync_all()?;
+
+    let path = dir.join(name);
+    fs::hard_link(temp.path(), &path)?;
+    // While both names exist the file has two links, and crond's trust
+    // check passes it over; once the temporary name is gone it is a job.
+    if let Err(e) = temp.close() {
+        let _ = fs::remove_file(&path);
+        return Err(e);
+    }
+    // Make the new name itself durable.  Not every filesystem can sync a
+    // directory, and the job is already in place, so a failure here is not
+    // worth failing the submission for.
+    if let Ok(d) = fs::File::open(dir) {
+        let _ = d.sync_all();
+    }
     Ok(())
 }
 

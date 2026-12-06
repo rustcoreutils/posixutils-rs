@@ -940,3 +940,40 @@ fn test_at_denied_user_leaves_the_spool_untouched() {
     let left: Vec<_> = fs::read_dir(&spool).unwrap().collect();
     assert!(left.is_empty(), "the spool must be untouched: {left:?}");
 }
+
+/// A job that cannot be written in full is not scheduled at all
+/// (CONSEQUENCES OF ERRORS).  The job file used to be created under its final
+/// name and then written, so a failed write left a truncated script behind
+/// that crond would run.  The file-size limit stands in for a full disk.
+#[test]
+fn test_at_failed_write_leaves_no_job() {
+    let _guard = TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = tempdir().expect("tempdir");
+    let spool = dir.path().join("spool");
+    fs::create_dir_all(&spool).unwrap();
+    let big = dir.path().join("big");
+    fs::write(&big, "echo line of a long job\n".repeat(10_000)).unwrap();
+
+    // SIGXFSZ is ignored so the write fails with EFBIG instead of killing at;
+    // a disposition of "ignore" survives exec.
+    let out = std::process::Command::new("/bin/sh")
+        .arg("-c")
+        .arg("trap '' XFSZ; ulimit -f 64; exec \"$0\" -f \"$1\" noon JAN1,2100")
+        .arg(plib::testing::get_binary_path("at"))
+        .arg(&big)
+        .env("AT_JOB_DIR", &spool)
+        .env("AT_ALLOW", "/nonexistent/posixutils/at.allow")
+        .env("AT_DENY", "/dev/null")
+        .output()
+        .expect("spawn sh");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{stderr}");
+    assert!(stderr.starts_with("at: "), "{stderr:?}");
+
+    let left: Vec<String> = fs::read_dir(&spool)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|name| name != ".SEQ")
+        .collect();
+    assert!(left.is_empty(), "nothing but .SEQ may remain: {left:?}");
+}

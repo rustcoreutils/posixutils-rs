@@ -36,11 +36,13 @@ struct Run {
 }
 
 impl Run {
-    /// The single job file written into the spool.
+    /// The single job file written into the spool.  The job-number sequence
+    /// file, `.SEQ`, lives there too and is not a job.
     fn job_name(&self) -> String {
         let mut names: Vec<String> = fs::read_dir(self.dir.path().join("spool"))
             .unwrap()
             .map(|e| e.unwrap().file_name().to_string_lossy().to_string())
+            .filter(|name| !name.starts_with('.'))
             .collect();
         assert_eq!(names.len(), 1, "expected exactly one job file: {:?}", names);
         names.pop().unwrap()

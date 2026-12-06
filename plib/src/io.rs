@@ -817,8 +817,108 @@ fn open_free_std_fds() {
     }
 }
 
+/// Rename `from_name` in directory `from_dir` to `to_name` in `to_dir` (each
+/// directory an open descriptor, or `libc::AT_FDCWD`), failing with EEXIST
+/// rather than replace anything already at the target: Linux
+/// `renameat2(RENAME_NOREPLACE)`, macOS `renameatx_np(RENAME_EXCL)`.
+///
+/// `None` when the system or filesystem has no such rename -- ENOSYS, or
+/// EINVAL/ENOTSUP from a filesystem without it, or EPERM from a seccomp
+/// filter that does not know the call.  The caller then falls back to
+/// whatever it does elsewhere, which reports a genuine EINVAL or EPERM again.
+#[cfg(target_os = "linux")]
+pub fn rename_exclusive_at(
+    from_dir: libc::c_int,
+    from_name: &std::ffi::CStr,
+    to_dir: libc::c_int,
+    to_name: &std::ffi::CStr,
+) -> Option<io::Result<()>> {
+    // SAFETY: both names are NUL-terminated and outlive the call.
+    let ret = unsafe {
+        libc::syscall(
+            libc::SYS_renameat2,
+            from_dir,
+            from_name.as_ptr(),
+            to_dir,
+            to_name.as_ptr(),
+            libc::RENAME_NOREPLACE,
+        )
+    };
+    if ret == 0 {
+        return Some(Ok(()));
+    }
+    let e = io::Error::last_os_error();
+    match e.raw_os_error() {
+        Some(libc::ENOSYS) | Some(libc::EINVAL) | Some(libc::EPERM) => None,
+        _ => Some(Err(e)),
+    }
+}
+
+/// See the Linux version.
+#[cfg(target_vendor = "apple")]
+pub fn rename_exclusive_at(
+    from_dir: libc::c_int,
+    from_name: &std::ffi::CStr,
+    to_dir: libc::c_int,
+    to_name: &std::ffi::CStr,
+) -> Option<io::Result<()>> {
+    // SAFETY: both names are NUL-terminated and outlive the call.
+    let ret = unsafe {
+        libc::renameatx_np(
+            from_dir,
+            from_name.as_ptr(),
+            to_dir,
+            to_name.as_ptr(),
+            libc::RENAME_EXCL,
+        )
+    };
+    if ret == 0 {
+        return Some(Ok(()));
+    }
+    let e = io::Error::last_os_error();
+    match e.raw_os_error() {
+        Some(libc::ENOTSUP) | Some(libc::EINVAL) | Some(libc::ENOSYS) => None,
+        _ => Some(Err(e)),
+    }
+}
+
+/// No exclusive rename on this system.
+#[cfg(all(unix, not(any(target_os = "linux", target_vendor = "apple"))))]
+pub fn rename_exclusive_at(
+    _from_dir: libc::c_int,
+    _from_name: &std::ffi::CStr,
+    _to_dir: libc::c_int,
+    _to_name: &std::ffi::CStr,
+) -> Option<io::Result<()>> {
+    None
+}
+
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
+    #[test]
+    fn rename_exclusive_at_never_replaces() {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        let dir = crate::tmp::Builder::new().tempdir().unwrap();
+        let (a, b) = (dir.path().join("a"), dir.path().join("b"));
+        let c = |p: &Path| CString::new(p.as_os_str().as_bytes()).unwrap();
+        fs::write(&a, "new").unwrap();
+        fs::write(&b, "old").unwrap();
+        if let Some(result) =
+            super::rename_exclusive_at(libc::AT_FDCWD, &c(&a), libc::AT_FDCWD, &c(&b))
+        {
+            assert_eq!(result.unwrap_err().raw_os_error(), Some(libc::EEXIST));
+            assert_eq!(fs::read_to_string(&b).unwrap(), "old");
+            fs::remove_file(&b).unwrap();
+            super::rename_exclusive_at(libc::AT_FDCWD, &c(&a), libc::AT_FDCWD, &c(&b))
+                .unwrap()
+                .unwrap();
+            assert!(!a.exists());
+            assert_eq!(fs::read_to_string(&b).unwrap(), "new");
+        }
+    }
+
     use super::*;
 
     #[test]

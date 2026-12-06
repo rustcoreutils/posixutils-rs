@@ -80,6 +80,10 @@ utility below:
  * `AT_JOB_DIR` — override the job spool directory.
 
    All three are honored only when the real and effective user IDs match.
+ * A date may follow `now` in a timespec, optionally followed by an
+   increment: `at now tomorrow` runs at the current time of day tomorrow.
+   The grammar allows only an increment after `now`; the standard's own
+   EXAMPLES use `at now tomorrow`, as historic implementations accept.
 
 ### awk
 

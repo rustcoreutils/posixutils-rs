@@ -337,7 +337,7 @@ fn loadavg_1min() -> Option<f64> {
 /// Run one at-spool job (its script provided as `content`) as `owner`. Returns
 /// true once the worker has been forked; the caller then unlinks the file so it
 /// cannot run twice (audit #X1).
-fn run_at_job(content: &str, owner: &UserInfo) -> bool {
+fn run_at_job(content: &[u8], owner: &UserInfo) -> bool {
     // SAFETY: fork() is checked; the child performs only fork-safe work.
     let pid = unsafe { libc::fork() };
     if pid < 0 {
@@ -382,7 +382,7 @@ fn run_at_job(content: &str, owner: &UserInfo) -> bool {
     let _sigpipe = plib::io::SigPipeIgnored::new();
 
     if let Some(mut stdin) = child.stdin.take() {
-        let _ = stdin.write_all(content.as_bytes());
+        let _ = stdin.write_all(content);
     }
     let output = match child.wait_with_output() {
         Ok(o) => o,
@@ -391,10 +391,41 @@ fn run_at_job(content: &str, owner: &UserInfo) -> bool {
 
     let mut combined = output.stdout;
     combined.extend_from_slice(&output.stderr);
-    if !combined.is_empty() {
-        cron::job::mail_output(&owner.name, "at job output", &combined);
+    if let Some(body) = at_job_mail(combined, cron::spool::script_requests_mail(content)) {
+        cron::job::mail_output(&owner.name, "at job output", &body);
     }
     std::process::exit(output.status.code().unwrap_or(0));
+}
+
+/// The mail to send the owner of an at-job that wrote `output`, if any.
+///
+/// Output is always mailed.  When the job asked for mail (`at -m`, and every
+/// batch job) a notice is sent even if there is none: "Mail shall be sent
+/// even if the job produces no output."
+fn at_job_mail(output: Vec<u8>, requested: bool) -> Option<Vec<u8>> {
+    if !output.is_empty() {
+        Some(output)
+    } else if requested {
+        Some(format!("{}\n", gettext("Your at job has completed.")).into_bytes())
+    } else {
+        None
+    }
+}
+
+/// The script of the at-job file `path` and the user it runs as, if the file
+/// can be trusted: a regular, single-link file, not group- or
+/// other-writable, opened without following a symbolic link.  The run-as
+/// identity is the file's owner, who must have a passwd entry.
+///
+/// The script is read as bytes.  Read as a `String`, a job that was not
+/// UTF-8 failed here and was skipped, silently, every minute for ever --
+/// though `at` had accepted it.
+fn load_at_job(path: &Path) -> Option<(Vec<u8>, UserInfo)> {
+    let (mut file, meta) = open_trusted(path, &TrustPolicy::at_spool()).ok()?;
+    let owner = UserInfo::from_uid(meta.uid())?;
+    let mut content = Vec::new();
+    file.read_to_end(&mut content).ok()?;
+    Some((content, owner))
 }
 
 /// Scan the at spool and run every job whose execution minute has arrived,
@@ -431,18 +462,9 @@ fn run_due_at_jobs() {
         }
 
         let path = entry.path();
-        // Trust the file (regular, single link, not group/other-writable,
-        // O_NOFOLLOW) and take the run-as identity from its owner uid.
-        let Ok((mut file, meta)) = open_trusted(&path, &TrustPolicy::at_spool()) else {
-            continue; // untrusted; leave it in place
+        let Some((content, owner)) = load_at_job(&path) else {
+            continue; // untrusted or unreadable; leave it in place
         };
-        let Some(owner) = UserInfo::from_uid(meta.uid()) else {
-            continue; // owner has no passwd entry
-        };
-        let mut content = String::new();
-        if file.read_to_string(&mut content).is_err() {
-            continue;
-        }
 
         if run_at_job(&content, &owner) {
             let _ = fs::remove_file(&path);
@@ -568,7 +590,32 @@ fn run_reboot_jobs() -> Result<(), Box<dyn Error>> {
 
 #[cfg(test)]
 mod tests {
-    use super::due_window;
+    use super::{at_job_mail, due_window, load_at_job};
+
+    #[test]
+    fn at_job_output_is_mailed_and_m_mails_even_without_output() {
+        assert_eq!(at_job_mail(b"hi\n".to_vec(), false), Some(b"hi\n".to_vec()));
+        assert_eq!(at_job_mail(b"hi\n".to_vec(), true), Some(b"hi\n".to_vec()));
+        assert_eq!(at_job_mail(Vec::new(), false), None);
+        let notice = at_job_mail(Vec::new(), true).expect("-m mails without output");
+        assert!(!notice.is_empty());
+    }
+
+    #[test]
+    fn at_job_that_is_not_utf8_is_loaded() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = plib::tmp::tempdir().unwrap();
+        let path = dir.path().join("a00001041a0e81");
+        let script = b"#!/bin/sh\necho caf\xe9\n";
+        std::fs::write(&path, script).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+        let (content, owner) = load_at_job(&path).expect("a trusted job file loads");
+        assert_eq!(content, script);
+        // SAFETY: getuid() never fails.
+        assert_eq!(owner.uid, unsafe { libc::getuid() });
+    }
 
     #[test]
     fn window_single_new_minute() {

@@ -7,12 +7,14 @@
 // SPDX-License-Identifier: MIT
 //
 
-//! The date-time operand of `touch -d` and `date -d`.
+//! The date-time operand of `touch -d` and `date -d`, and the `touch -t` /
+//! `at -t` operand.
 //!
-//! One grammar serves both utilities: the POSIX `touch -d` form (extended
-//! ISO 8601), that form without seconds or followed by ` UTC` / ` GMT`, the
-//! RFC 5322 date `date -R` prints, and `@SECONDS`.  This is not GNU's
-//! free-form date parser, and is not meant to grow into one.
+//! One grammar serves `touch -d` and `date -d`: the POSIX `touch -d` form
+//! (extended ISO 8601), that form without seconds or followed by ` UTC` /
+//! ` GMT`, the RFC 5322 date `date -R` prints, and `@SECONDS`.  This is not
+//! GNU's free-form date parser, and is not meant to grow into one.
+//! [`parse_posix_t`] reads the separate `[[CC]YY]MMDDhhmm[.SS]` form.
 
 use chrono::{
     DateTime, Datelike, FixedOffset, Local, MappedLocalTime, NaiveDate, NaiveDateTime, TimeZone,
@@ -153,6 +155,52 @@ fn digits(field: &str, len: std::ops::RangeInclusive<usize>) -> Option<u32> {
     field.parse().ok()
 }
 
+/// Parse the `touch -t` operand, `[[CC]YY]MMDDhhmm[.SS]`, as a time in the local zone
+/// (`TZ`), returning seconds since the epoch.  `at -t` takes the same form.
+///
+/// Without a century, YY from 69 to 99 is 19YY and from 00 to 68 is 20YY; without a year,
+/// the year is the current one in the local zone.  SS may be 60, for a leap second, which
+/// is taken as 59: an instant has no leap second.  A time the fall-back hour repeats or the
+/// spring-forward gap skips is handled as in [`local_instant`].
+pub fn parse_posix_t(input: &str) -> Result<i64, String> {
+    let invalid_format = || gettext!("invalid time format: '{}'", input);
+    let (date, secs) = match input.split_once('.') {
+        Some((date, secs)) => {
+            let secs = digits(secs, 2..=2)
+                .filter(|&s| s <= 60)
+                .ok_or_else(invalid_format)?;
+            (date, secs.min(59))
+        }
+        None => (input, 0),
+    };
+    if !date.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(invalid_format());
+    }
+    // Every byte is an ASCII digit, so any two-byte slice is a number.
+    let field = |at: usize| digits(&date[at..at + 2], 2..=2).unwrap_or(0);
+    let (year, rest) = match date.len() {
+        8 => (Local::now().year(), 0),
+        10 => {
+            let yy = field(0) as i32;
+            (if yy <= 68 { 2000 + yy } else { 1900 + yy }, 2)
+        }
+        12 => ((field(0) * 100 + field(2)) as i32, 4),
+        _ => return Err(invalid_format()),
+    };
+    let (month, day, hour, minute) = (
+        field(rest),
+        field(rest + 2),
+        field(rest + 4),
+        field(rest + 6),
+    );
+
+    NaiveDate::from_ymd_opt(year, month, day)
+        .and_then(|d| d.and_hms_opt(hour, minute, secs))
+        .and_then(|naive| local_instant(&naive))
+        .map(|dt| dt.timestamp())
+        .ok_or_else(|| gettext!("invalid time: '{}'", input))
+}
+
 /// Parse the extended ISO 8601 form `YYYY-MM-DDThh:mm[:SS[.frac]][zone]`: `T` or a space
 /// separator, `.`/`,` fractional seconds, and a zone of `Z` or `+hh:mm` / `-hh:mm`. Without a
 /// zone the value is read as `zoneless` says. POSIX requires the seconds; leaving them out is
@@ -217,6 +265,49 @@ fn split_zone(s: &str) -> Option<(&str, Option<FixedOffset>)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `parse_posix_t` reads the local zone; the tests that pin instants
+    /// use operands whose answer is the same in every zone, or compare two.
+    #[test]
+    fn posix_t_forms() {
+        let full = parse_posix_t("200001011200").unwrap();
+        assert_eq!(parse_posix_t("0001011200"), Ok(full), "YY 00 is 2000");
+        assert_eq!(parse_posix_t("200001011200.00"), Ok(full));
+        assert_eq!(parse_posix_t("200001011200.30"), Ok(full + 30));
+        // A leap second is the last second of its minute.
+        assert_eq!(parse_posix_t("200001011200.60"), Ok(full + 59));
+        let y1969 = parse_posix_t("6901011200").unwrap();
+        assert_eq!(parse_posix_t("196901011200"), Ok(y1969), "YY 69 is 1969");
+        let this_year = Local::now().year();
+        assert_eq!(
+            parse_posix_t("01011200"),
+            parse_posix_t(&format!("{this_year}01011200")),
+            "no year is this year"
+        );
+    }
+
+    #[test]
+    fn posix_t_rejects_malformed_operands() {
+        for bad in [
+            "",
+            "2000010112",
+            "20000101120",
+            "2000010112000",
+            "200001011200.",
+            "200001011200.6",
+            "200001011200.061",
+            "200001011200.61",
+            "200001011200.+1",
+            "2000-1011200",
+            "200013011200",
+            "200002301200",
+            "200001012400",
+            "200001011260",
+            "2000010112é",
+        ] {
+            assert!(parse_posix_t(bad).is_err(), "{bad:?} must be rejected");
+        }
+    }
 
     fn utc(input: &str) -> Option<Instant> {
         parse(input, Zoneless::Utc).ok()

@@ -21,7 +21,6 @@ use std::{
     env, fs,
     io::{self, ErrorKind, Read, Seek, Write},
     os::unix::ffi::OsStrExt,
-    os::unix::fs::OpenOptionsExt,
     os::unix::io::AsRawFd,
     path::{Path, PathBuf},
     process,
@@ -104,17 +103,24 @@ pub fn print_err_and_exit(exit_code: i32, err: impl std::fmt::Display) -> ! {
 pub fn at(
     queue: Option<char>,
     execution_time: &DateTime<Utc>,
-    cmd: impl Into<String>,
+    cmd: impl Into<Vec<u8>>,
     mail: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let jobno = next_job_id()?;
-    let job_filename = job_file_name(jobno, queue, execution_time)
-        .ok_or_else(|| gettext("Failed to generate file name for job"))?;
-
+    // Check access before anything touches the spool: a denied user must
+    // not even advance the job-number sequence.
     let user = User::current().ok_or_else(|| gettext("Failed to get current user"))?;
     if !is_user_allowed(&user.name) {
         return Err(format!("{}: {}", gettext("Access denied for user"), user.name).into());
     }
+
+    // Check that the time can be written into a spool name before a job
+    // number is taken for it.
+    if exec_minute(execution_time).is_none() {
+        return Err(gettext("date out of range").into());
+    }
+    let jobno = next_job_id()?;
+    let job_filename =
+        job_file_name(jobno, queue, execution_time).ok_or_else(|| gettext("date out of range"))?;
 
     let job = Job::new(
         &user,
@@ -125,38 +131,17 @@ pub fn at(
     )
     .into_script();
 
-    // Create the job file restricted to the owner from the start, so there is no
-    // window in which it is readable by others (the script embeds the user's
-    // environment).
-    let mut file_opt = std::fs::OpenOptions::new();
-    file_opt.read(true).write(true).create_new(true).mode(0o600);
-
-    let file_path = PathBuf::from(format!("{}/{job_filename}", get_job_dir()?));
-
-    let mut file = file_opt
-        .open(&file_path)
-        .map_err(|e| format!("{}: {}", file_path.display(), plib::diag::io_error_text(&e)))?;
-
-    // Own the job file to the submitting (real) user. crond resolves an at-job's
-    // run-as identity from the file's owner, so a set-uid-root `at` must not
-    // leave root-owned jobs that would then be executed as root.
-    // SAFETY: fchown on our just-created fd; getuid/getgid never fail.
-    unsafe {
-        if libc::fchown(file.as_raw_fd(), libc::getuid(), libc::getgid()) != 0 {
-            return Err(format!(
-                "{}: {}",
-                file_path.display(),
-                plib::diag::io_error_text(&std::io::Error::last_os_error())
-            )
-            .into());
-        }
-    }
-
-    file.write_all(&job)?;
+    let dir = PathBuf::from(get_job_dir()?);
+    publish_job(&dir, &job_filename, &job).map_err(|e| {
+        format!(
+            "{}: {}",
+            dir.join(&job_filename).display(),
+            plib::diag::io_error_text(&e)
+        )
+    })?;
 
     // POSIX: the submission notice "job %s at %s\n" is written to standard error,
-    // with the date as `date +"%a %b %e %T %Y"` adjusted to the user's timezone
-    // (audit #A3/#A14/#B2; timezone per #A5/#B4).
+    // with the date as `date +"%a %b %e %T %Y"` adjusted to the user's timezone.
     eprintln!(
         "job {} at {}",
         jobno,
@@ -168,33 +153,103 @@ pub fn at(
     Ok(())
 }
 
-/// Structure to represent future job or script to be saved
+/// Put `script` into the spool directory `dir` as the job file `name`, all
+/// or nothing.
+///
+/// crond runs any correctly named job file whose minute has come, so a job
+/// must never be visible half-written, and a failed write must leave nothing
+/// behind: "If neither the -l nor the -r option was specified, the job shall
+/// not be scheduled" (CONSEQUENCES OF ERRORS).  The script is written to a
+/// temporary whose name begins with '.', which is never a job name; it is
+/// given to the submitting user, flushed to disk, and only then linked under
+/// its job name.  `link` refuses to replace an existing file, so a clash
+/// with a queued job is an error rather than an overwrite.
+///
+/// The temporary is created mode 0600, so the user's environment, which the
+/// script carries, is never readable by anyone else.
+fn publish_job(dir: &Path, name: &str, script: &[u8]) -> io::Result<()> {
+    let mut temp = plib::tmp::Builder::new().prefix(".at").tempfile_in(dir)?;
+
+    // Own the job to the submitting (real) user. crond takes an at-job's
+    // run-as identity from the file's owner, so a set-uid-root `at` must not
+    // leave root-owned jobs that would then be executed as root.
+    // SAFETY: fchown on an open descriptor; getuid/getgid never fail.
+    if unsafe { libc::fchown(temp.as_file().as_raw_fd(), getuid(), libc::getgid()) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+
+    temp.write_all(script)?;
+    temp.as_file().sync_all()?;
+
+    let path = dir.join(name);
+    publish_name(temp, &path)?;
+    // Make the new name itself durable.  Not every filesystem can sync a
+    // directory, and the job is already in place, so a failure here is not
+    // worth failing the submission for.
+    if let Ok(d) = fs::File::open(dir) {
+        let _ = d.sync_all();
+    }
+    Ok(())
+}
+
+/// Give the finished temporary file `temp` its job name, `path`, never
+/// replacing a file already there.
+///
+/// Where the system has an exclusive rename this is one step, so a job is
+/// either not in the spool or complete in it, whenever `at` is stopped.
+/// Elsewhere it is a hard link and an unlink of the temporary name: while
+/// both names exist the file has two links and crond's trust check passes it
+/// over, and an `at` killed in that window leaves it so.
+fn publish_name(temp: plib::tmp::NamedTempFile, path: &Path) -> io::Result<()> {
+    let c_path = |p: &Path| {
+        std::ffi::CString::new(p.as_os_str().as_bytes())
+            .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))
+    };
+    let (from, to) = (c_path(temp.path())?, c_path(path)?);
+    if let Some(renamed) = plib::io::rename_exclusive_at(libc::AT_FDCWD, &from, libc::AT_FDCWD, &to)
+    {
+        renamed?;
+        // The temporary name is gone; dropping `temp` must not remove the job.
+        temp.keep();
+        return Ok(());
+    }
+    fs::hard_link(temp.path(), path)?;
+    if let Err(e) = temp.close() {
+        let _ = fs::remove_file(path);
+        return Err(e);
+    }
+    Ok(())
+}
+
+/// An at-job, to be written to the spool as a script.
+///
+/// The script is run by `sh`; `crond` feeds it to `/bin/sh` on standard
+/// input.  The SHELL variable does not choose another interpreter: the
+/// standard allows "use sh" for a SHELL that names some other shell, and the
+/// script's own lines that restore the environment are `sh` syntax that
+/// `csh` or `fish` could not run.  SHELL is still carried into the job's
+/// environment with every other variable, and a job that wants another
+/// interpreter runs it itself, as the standard's APPLICATION USAGE shows.
 pub struct Job {
-    shell: String,
     user_uid: u32,
     user_gid: u32,
     user_name: String,
     env: std::env::VarsOs,
     call_place: PathBuf,
-    cmd: String,
+    /// The user's commands, as bytes: a shell script need not be UTF-8.
+    cmd: Vec<u8>,
     mail: bool,
 }
 
 impl Job {
     pub fn new(
-        User {
-            shell,
-            uid,
-            gid,
-            name,
-        }: &User,
+        User { uid, gid, name }: &User,
         call_place: PathBuf,
         env: std::env::VarsOs,
-        cmd: impl Into<String>,
+        cmd: impl Into<Vec<u8>>,
         mail: bool,
     ) -> Self {
         Self {
-            shell: shell.to_owned(),
             user_uid: *uid,
             user_gid: *gid,
             user_name: name.to_owned(),
@@ -209,7 +264,6 @@ impl Job {
     /// directory need not be valid UTF-8.
     pub fn into_script(self) -> Vec<u8> {
         let Self {
-            shell,
             user_uid,
             user_gid,
             user_name,
@@ -220,14 +274,14 @@ impl Job {
         } = self;
 
         let mut script = format!(
-            "#!{shell}\n# atrun uid={user_uid} gid={user_gid}\n# mail {user_name} {}\numask {:03o}\n",
+            "# atrun uid={user_uid} gid={user_gid}\n# mail {user_name} {}\numask {:03o}\n",
             if mail { 1 } else { 0 },
             current_umask(),
         )
         .into_bytes();
 
         // Environment values and the working directory are single-quoted so
-        // spaces and shell metacharacters survive intact (audit #A8).  A name
+        // spaces and shell metacharacters survive intact.  A name
         // the shell cannot assign is left out: written out, it would be a
         // command instead.
         for (key, value) in env {
@@ -248,9 +302,27 @@ impl Job {
         script.extend_from_slice(
             b" || {\n\techo 'Execution directory inaccessible' >&2\n\texit 1 \n}\n",
         );
-        script.extend_from_slice(cmd.as_bytes());
+        script.extend_from_slice(&cmd);
         script
     }
+}
+
+/// Whether an at-job script asks for mail when the job has run: `at -m`,
+/// and every `batch` job.
+///
+/// This reads the `# mail <user> <0|1>` header line [`Job::into_script`]
+/// writes, and only its flag: the mail goes to the job file's owner, never
+/// to a name the script carries.
+///
+/// Jobs queued by an earlier `at` begin with a `#!` line before the header;
+/// it is skipped, so their request is still honored.
+pub fn script_requests_mail(script: &[u8]) -> bool {
+    let mut lines = script.split(|&b| b == b'\n').peekable();
+    let _legacy_interpreter_line = lines.next_if(|line| line.starts_with(b"#!"));
+    lines
+        .take(2)
+        .filter_map(|line| line.strip_prefix(b"# mail "))
+        .any(|rest| rest.ends_with(b" 1"))
 }
 
 /// Whether `name` is a shell variable name: a letter or underscore, then
@@ -325,14 +397,17 @@ pub struct AtJobName {
 
 /// Parse an at-spool filename (`<queue><jobid:05x><minutes:08x>`), rejecting the
 /// `.SEQ` sequence file, temporary files, and anything malformed.
+///
+/// A spool is a directory others may be able to write to, so a name is
+/// checked byte by byte before it is sliced: a multibyte character across a
+/// field boundary used to panic `at -l` and crond.
 pub fn parse_at_job_name(name: &str) -> Option<AtJobName> {
-    if name.len() != 14 {
+    let (&queue, digits) = name.as_bytes().split_first()?;
+    if name.len() != 14 || !queue.is_ascii_alphabetic() || !digits.iter().all(u8::is_ascii_hexdigit)
+    {
         return None;
     }
-    let queue = name.chars().next()?;
-    if !queue.is_ascii_alphabetic() {
-        return None;
-    }
+    let queue = char::from(queue);
     let job_id = u32::from_str_radix(&name[1..6], 16).ok()?;
     let exec_minute = u64::from_str_radix(&name[6..14], 16).ok()?;
     Some(AtJobName {
@@ -342,16 +417,20 @@ pub fn parse_at_job_name(name: &str) -> Option<AtJobName> {
     })
 }
 
-/// Return name for job number
-///
-/// None if DateTime < [DateTime::UNIX_EPOCH]
-pub fn job_file_name(next_job: u32, queue: Option<char>, time: &DateTime<Utc>) -> Option<String> {
-    let duration = time.signed_duration_since(DateTime::UNIX_EPOCH);
-    let duration_seconds = u32::try_from(duration.num_seconds()).ok()? / 60;
-    let queue = queue.unwrap_or('a');
-    let result = format!("{queue}{next_job:05x}{duration_seconds:08x}");
+/// The minute `time` falls in, counted from the epoch: the last eight hex
+/// digits of a spool file name.  `None` before the epoch or past the year
+/// 10000, which eight hex digits of minutes cannot reach.
+fn exec_minute(time: &DateTime<Utc>) -> Option<u32> {
+    u32::try_from(time.timestamp().div_euclid(60)).ok()
+}
 
-    Some(result)
+/// The spool file name of job `next_job` in `queue`, to run at `time`.
+///
+/// `None` when `time` has no [`exec_minute`].
+pub fn job_file_name(next_job: u32, queue: Option<char>, time: &DateTime<Utc>) -> Option<String> {
+    let minute = exec_minute(time)?;
+    let queue = queue.unwrap_or('a');
+    Some(format!("{queue}{next_job:05x}{minute:08x}"))
 }
 
 #[derive(Debug)]
@@ -363,6 +442,8 @@ pub enum NextJobError {
         path: String,
         err: std::num::ParseIntError,
     },
+    /// Every job number is held by a job still in the spool.
+    Exhausted { path: String },
 }
 
 impl std::fmt::Display for NextJobError {
@@ -378,14 +459,53 @@ impl std::fmt::Display for NextJobError {
             NextJobError::FromStr { path, err } => {
                 write!(f, "{path}: {}: {err}", gettext("invalid job number"))
             }
+            NextJobError::Exhausted { path } => {
+                write!(f, "{path}: {}", gettext("every job number is in use"))
+            }
         }
     }
 }
 
 impl std::error::Error for NextJobError {}
 
+/// The largest job number: a spool file name has five hex digits for it.
+const MAX_JOB_ID: u32 = 0xfffff;
+
+/// The job number to hand out after `prev`: the next one, counting from 1 to
+/// [`MAX_JOB_ID`] and then from 1 again, that no job in `taken` holds.
+///
+/// "The at_job_id shall be assigned by the system when the job is scheduled
+/// such that it uniquely identifies a particular job" -- so a number still
+/// held by a queued job is skipped, however long ago it was handed out.
+fn next_free_job_id(prev: u32, taken: &HashSet<u32>) -> Option<u32> {
+    let mut id = prev;
+    for _ in 0..MAX_JOB_ID {
+        id = id % MAX_JOB_ID + 1;
+        if !taken.contains(&id) {
+            return Some(id);
+        }
+    }
+    None
+}
+
+/// The job numbers of the jobs in the spool directory `dir`.
+fn job_ids_in(dir: &Path) -> io::Result<HashSet<u32>> {
+    let mut ids = HashSet::new();
+    for entry in fs::read_dir(dir)? {
+        let name = entry?.file_name();
+        if let Some(job) = name.to_str().and_then(parse_at_job_name) {
+            ids.insert(job.job_id);
+        }
+    }
+    Ok(ids)
+}
+
 pub fn next_job_id() -> Result<u32, Box<dyn std::error::Error>> {
-    let job_file_number = format!("{}.SEQ", get_job_dir()?);
+    let dir = PathBuf::from(get_job_dir()?);
+    // A path join, not string concatenation: an `AT_JOB_DIR` given without a
+    // trailing slash used to put the sequence file beside the spool, as
+    // `<dir>.SEQ`, rather than in it.
+    let job_file_number = dir.join(".SEQ").to_string_lossy().into_owned();
     // Every failure below is about this one file, and the caller is `main`,
     // which cannot name it. Bind the constructor once rather than repeating
     // the path at eight sites.
@@ -403,8 +523,8 @@ pub fn next_job_id() -> Result<u32, Box<dyn std::error::Error>> {
         .map_err(io_err)?;
 
     // Hold an exclusive lock across the read-modify-write so concurrent `at`
-    // invocations cannot hand out the same job id (audit #A11). The lock is
-    // released when `file` is dropped.
+    // invocations cannot hand out the same job id. The lock is released when
+    // `file` is dropped.
     // SAFETY: the fd is valid for the lifetime of `file`; flock with LOCK_EX is
     // a blocking exclusive lock and we check the return value.
     if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } != 0 {
@@ -422,8 +542,13 @@ pub fn next_job_id() -> Result<u32, Box<dyn std::error::Error>> {
         })?,
     };
 
-    // Limit range of jobs to 2^20 jobs
-    let next_job_id = (1 + prev) % 0xfffff;
+    let taken = job_ids_in(&dir).map_err(|err| NextJobError::Io {
+        path: dir.display().to_string(),
+        err,
+    })?;
+    let next_job_id = next_free_job_id(prev, &taken).ok_or_else(|| NextJobError::Exhausted {
+        path: dir.display().to_string(),
+    })?;
 
     file.rewind().map_err(io_err)?;
     file.set_len(0).map_err(io_err)?;
@@ -489,36 +614,20 @@ pub fn is_user_allowed(user: &str) -> bool {
 /// The invoking user, resolved from the real uid via `getpwuid(getuid())`.
 ///
 /// Identity is taken from the kernel-reported real uid, never from the
-/// spoofable `$LOGNAME`/`getlogin()` (audit #X2).
+/// spoofable `$LOGNAME`/`getlogin()`.
 pub struct User {
     pub name: String,
-    pub shell: String,
     pub uid: u32,
     pub gid: u32,
 }
 
 impl User {
     pub fn current() -> Option<Self> {
-        const DEFAULT_SHELL: &str = "/bin/sh";
-
         // SAFETY: getuid never fails.
         let pw = plib::user::get_by_uid(unsafe { getuid() })?;
         let name = pw.name.into_string().ok()?;
 
-        // #B6: POSIX (batch.md 86991-86994) makes `SHELL` authoritative for
-        // the command interpreter that runs an at-job, and mandates that
-        // when it is "unset or null, sh shall be used". Consulting the
-        // passwd shell first inverted that -- and left the unset case
-        // running the login shell rather than sh, which the spec does not
-        // permit. The passwd entry is no longer consulted for job
-        // execution; only `$SHELL`, then `sh`.
-        let shell = match std::env::var("SHELL") {
-            Ok(v) if !v.is_empty() => v,
-            _ => DEFAULT_SHELL.to_owned(),
-        };
-
         Some(Self {
-            shell,
             uid: pw.uid,
             gid: pw.gid,
             name,
@@ -528,43 +637,44 @@ impl User {
 
 /// Read at-job commands from standard input.
 ///
-/// Prompts are written only when standard input is a terminal (audit #A10):
+/// Prompts are written only when standard input is a terminal:
 /// in a pipeline the banner, the `at> ` prompts and `<EOT>` would otherwise be
 /// interleaved into stdout, which POSIX reserves for the `-l` listing.
 ///
 /// `prog` names the invoking utility so `batch` does not announce itself as
-/// `at` (#B8).
+/// `at`.
 ///
 /// Shared by `at` and `batch`. `batch` used to carry its own copy that never
 /// cleared the line buffer between `read_line` calls, so every line was
 /// re-appended to the accumulated command and earlier lines executed more than
-/// once (#B9).
+/// once.
+///
+/// The commands are read as bytes: "a text file consisting of commands
+/// acceptable to the shell" is text in the user's locale, which need not be
+/// UTF-8.
 pub fn read_commands_from_stdin(
     prog: &str,
     time: &chrono::DateTime<chrono::Utc>,
-) -> std::io::Result<String> {
+) -> std::io::Result<Vec<u8>> {
     use std::io::{BufRead, IsTerminal, Read, Write};
 
     let stdin = std::io::stdin();
-    let mut cmd = String::new();
+    let mut cmd = Vec::new();
 
     if stdin.is_terminal() {
         let mut out = std::io::stdout().lock();
         writeln!(out, "{} {}", prog, time.to_rfc2822())?;
-        let mut line = String::new();
         loop {
             write!(out, "{}> ", prog)?;
             out.flush()?;
-            line.clear();
-            if stdin.lock().read_line(&mut line)? == 0 {
+            if stdin.lock().read_until(b'\n', &mut cmd)? == 0 {
                 break;
             }
-            cmd.push_str(&line);
         }
         writeln!(out, "<EOT>")?;
         out.flush()?;
     } else {
-        stdin.lock().read_to_string(&mut cmd)?;
+        stdin.lock().read_to_end(&mut cmd)?;
     }
 
     Ok(cmd)
@@ -608,6 +718,64 @@ mod tests {
     }
 
     #[test]
+    fn mail_request_round_trips_through_the_script() {
+        use super::{script_requests_mail, Job, User};
+
+        for mail in [false, true] {
+            let user = User {
+                name: "someone".to_string(),
+                uid: 1000,
+                gid: 1000,
+            };
+            let script =
+                Job::new(&user, "/".into(), std::env::vars_os(), "true\n", mail).into_script();
+            assert_eq!(script_requests_mail(&script), mail);
+        }
+        // A job queued by an earlier `at`, whose header follows a `#!` line.
+        assert!(script_requests_mail(
+            b"#!/bin/sh\n# atrun uid=1 gid=1\n# mail u 1\numask 022\n"
+        ));
+        assert!(!script_requests_mail(
+            b"#!/bin/sh\n# atrun uid=1 gid=1\n# mail u 0\numask 022\n"
+        ));
+        // Only the header counts, not a command that looks like it.
+        assert!(!script_requests_mail(
+            b"# atrun uid=1 gid=1\n# mail u 0\numask 022\n# mail u 1\n"
+        ));
+    }
+
+    #[test]
+    fn job_ids_count_from_one_and_wrap() {
+        use super::{next_free_job_id, MAX_JOB_ID};
+        use std::collections::HashSet;
+
+        let none = HashSet::new();
+        assert_eq!(next_free_job_id(0, &none), Some(1));
+        assert_eq!(next_free_job_id(41, &none), Some(42));
+        assert_eq!(next_free_job_id(MAX_JOB_ID - 1, &none), Some(MAX_JOB_ID));
+        assert_eq!(next_free_job_id(MAX_JOB_ID, &none), Some(1));
+        // A corrupt sequence file beyond the range still lands in it.
+        assert_eq!(
+            next_free_job_id(u32::MAX, &none),
+            Some(u32::MAX % MAX_JOB_ID + 1)
+        );
+    }
+
+    #[test]
+    fn job_ids_still_queued_are_skipped() {
+        use super::{next_free_job_id, MAX_JOB_ID};
+        use std::collections::HashSet;
+
+        let taken: HashSet<u32> = [1, 2, 4].into_iter().collect();
+        assert_eq!(next_free_job_id(MAX_JOB_ID, &taken), Some(3));
+        assert_eq!(next_free_job_id(0, &taken), Some(3));
+        assert_eq!(next_free_job_id(3, &taken), Some(5));
+
+        let all: HashSet<u32> = (1..=MAX_JOB_ID).collect();
+        assert_eq!(next_free_job_id(7, &all), None);
+    }
+
+    #[test]
     fn at_job_name_roundtrips() {
         use super::{job_file_name, parse_at_job_name};
         use chrono::{DateTime, Utc};
@@ -621,10 +789,32 @@ mod tests {
     }
 
     #[test]
+    fn job_names_reach_past_2106() {
+        use super::{job_file_name, parse_at_job_name};
+        use chrono::{DateTime, TimeZone, Utc};
+
+        // 2^32 seconds is early 2106; the name counts minutes.
+        for (y, m, d) in [(2106, 3, 1), (2200, 1, 1), (9999, 12, 31)] {
+            let t = Utc.with_ymd_and_hms(y, m, d, 12, 0, 0).unwrap();
+            let name = job_file_name(1, None, &t).expect("a name");
+            let parsed = parse_at_job_name(&name).expect("it parses back");
+            assert_eq!(parsed.exec_minute as i64 * 60, t.timestamp());
+        }
+        assert!(
+            job_file_name(1, None, &DateTime::<Utc>::from_timestamp(-60, 0).unwrap()).is_none()
+        );
+    }
+
+    #[test]
     fn at_job_name_rejects_seq_and_garbage() {
         use super::parse_at_job_name;
         assert!(parse_at_job_name("a00001.SEQ").is_none());
         assert!(parse_at_job_name("too-short").is_none());
         assert!(parse_at_job_name("100001041a0e81").is_none()); // non-alpha queue
+                                                                // A multibyte character straddling a field boundary.
+        assert!(parse_at_job_name("a0000\u{e9}0000000").is_none());
+        // from_str_radix would take a sign.
+        assert!(parse_at_job_name("a+0001041a0e81").is_none());
+        assert!(parse_at_job_name("a0000g041a0e81").is_none());
     }
 }

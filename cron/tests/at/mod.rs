@@ -62,7 +62,7 @@ fn test1() {
     let file = "test_files/at/cmd_for_job.txt".to_string();
     let args = ["05:53amNOV4,2100", "-f", &file];
 
-    // The submission notice goes to standard error (audit #A3).
+    // The submission notice goes to standard error.
     let expected_error = "job 1 at Thu Nov  4 05:53:00 2100\n";
 
     run_test_at(&args, "", expected_error, 0);
@@ -266,7 +266,7 @@ fn test10() {
     let args2 = ["midnightNOV4,2099", "-f", &file];
     run_test_at(&args2, "", "job 2 at Wed Nov  4 00:00:00 2099\n", 0);
 
-    // POSIX -l format: "%s\t%s\n", at_job_id, <date> (audit #A4).
+    // POSIX -l format: "%s\t%s\n", at_job_id, <date>.
     let args3 = ["-l", "-q", "b"];
     let expected_output3 = "1\tThu Nov  4 00:00:00 2100\n";
     run_test_at(&args3, expected_output3, "", 0);
@@ -328,7 +328,7 @@ fn remove_requires_operand() {
 }
 
 // A timespec spread across multiple operands is concatenated and parsed as one,
-// per the grammar where white space merely delimits tokens (audit #A1). This is
+// per the grammar where white space merely delimits tokens. This is
 // equivalent to test1's single-operand "05:53amNOV4,2100".
 #[test]
 fn test_multi_operand_timespec() {
@@ -350,11 +350,11 @@ fn test_multi_operand_timespec() {
 }
 
 // ============================================================================
-// SHELL / TZ environment semantics -- audit #B6
+// SHELL / TZ environment semantics
 // ============================================================================
 
-/// Submit one job with the given env and return the generated script's first
-/// line (the `#!` interpreter line) plus the spool filename.
+/// Submit one job with the given env and return the generated script plus the
+/// spool filename.
 fn submit_and_read_script(env: &[(&str, &str)], args: &[&str]) -> (String, String) {
     let _guard = TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
     let dir = tempdir().expect("tempdir");
@@ -372,11 +372,7 @@ fn submit_and_read_script(env: &[(&str, &str)], args: &[&str]) -> (String, Strin
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
     for (k, v) in env {
-        if v.is_empty() && *k == "__UNSET_SHELL" {
-            cmd.env_remove("SHELL");
-        } else {
-            cmd.env(k, v);
-        }
+        cmd.env(k, v);
     }
     let mut child = cmd.spawn().expect("spawn at");
     use std::io::Write;
@@ -388,15 +384,23 @@ fn submit_and_read_script(env: &[(&str, &str)], args: &[&str]) -> (String, Strin
         String::from_utf8_lossy(&out.stderr)
     );
 
-    let entry = fs::read_dir(&spool)
+    let job = only_job_file(&spool);
+    let name = job.file_name().unwrap().to_string_lossy().to_string();
+    let body = fs::read_to_string(&job).unwrap();
+    (body, name)
+}
+
+/// The path of the one job file in `spool`.  The job-number sequence file,
+/// `.SEQ`, lives there too and is not a job; taking the first directory
+/// entry found it about as often as the job.
+fn only_job_file(spool: &Path) -> std::path::PathBuf {
+    let jobs: Vec<_> = fs::read_dir(spool)
         .unwrap()
-        .next()
-        .expect("a job file must be written")
-        .unwrap();
-    let name = entry.file_name().to_string_lossy().to_string();
-    let body = fs::read_to_string(entry.path()).unwrap();
-    let first = body.lines().next().unwrap_or_default().to_string();
-    (first, name)
+        .map(|e| e.unwrap().path())
+        .filter(|p| !p.file_name().unwrap().to_string_lossy().starts_with('.'))
+        .collect();
+    assert_eq!(jobs.len(), 1, "expected exactly one job file: {jobs:?}");
+    jobs.into_iter().next().unwrap()
 }
 
 fn whoami() -> String {
@@ -408,37 +412,34 @@ fn whoami() -> String {
         .into_owned()
 }
 
+/// An at-job is run by sh whatever SHELL says -- one of the choices the
+/// SHELL entry of ENVIRONMENT VARIABLES allows -- so the script names no
+/// interpreter.  It used to begin `#!$SHELL`, a line crond never read, since
+/// it feeds every job to /bin/sh.  SHELL itself is kept in the job's
+/// environment like any other variable.
 #[test]
-fn test_at_shell_env_selects_the_interpreter() {
-    // #B6: POSIX (batch.md 86991-86993) makes SHELL authoritative for the
-    // command interpreter, and mandates `sh` when it is unset or null. The
-    // passwd shell used to win, so SHELL was consulted only when the passwd
-    // entry had none -- and an unset SHELL ran the login shell rather than sh.
-    let (shebang, _) =
+fn test_at_job_script_is_for_sh_and_keeps_shell_in_its_environment() {
+    let (script, _) =
         submit_and_read_script(&[("SHELL", "/bin/zsh")], &["-m", "now", "+", "1", "hour"]);
-    assert_eq!(shebang, "#!/bin/zsh", "SHELL must select the interpreter");
-}
-
-#[test]
-fn test_at_unset_shell_falls_back_to_sh() {
-    // "If the variable is unset or null, sh shall be used" (86992).
-    let (shebang, _) =
-        submit_and_read_script(&[("__UNSET_SHELL", "")], &["-m", "now", "+", "1", "hour"]);
-    assert_eq!(shebang, "#!/bin/sh", "an unset SHELL must yield sh");
-
-    let (shebang, _) = submit_and_read_script(&[("SHELL", "")], &["-m", "now", "+", "1", "hour"]);
-    assert_eq!(shebang, "#!/bin/sh", "a null SHELL must yield sh");
+    assert!(
+        script.starts_with("# atrun uid="),
+        "the script must not name an interpreter: {script:?}"
+    );
+    assert!(
+        script.contains("\nSHELL='/bin/zsh'; export SHELL\n"),
+        "SHELL must be carried in the environment: {script:?}"
+    );
 }
 
 #[test]
 fn test_at_tz_determines_the_absolute_execution_time() {
-    // #B6/#A5 (batch.md 86996-87000): the same wall-clock timespec submitted
+    // (POSIX at.md 84998-85002): the same wall-clock timespec submitted
     // under different TZ values must resolve to different absolute instants.
     // The spool filename encodes the execution minute, so it is the only
     // observable that distinguishes them -- the submission notice is printed
     // in local time and reads identically in every zone.
     fn minute_of(tz: &str) -> u64 {
-        let (_, name) = submit_and_read_script(&[("TZ", tz)], &["-t", "202701011200.00"]);
+        let (_, name) = submit_and_read_script(&[("TZ", tz)], &["-t", "210001011200.00"]);
         u64::from_str_radix(&name[6..14], 16).expect("filename encodes the minute in hex")
     }
 
@@ -727,12 +728,7 @@ fn test_at_non_utf8_environment_and_directory() {
     let out = child.wait_with_output().unwrap();
     assert!(out.status.success(), "at failed: {out:?}");
 
-    let job = fs::read_dir(&spool)
-        .unwrap()
-        .next()
-        .unwrap()
-        .unwrap()
-        .path();
+    let job = only_job_file(&spool);
     let run = std::process::Command::new("/bin/sh")
         .arg(&job)
         .env_clear()
@@ -751,4 +747,409 @@ fn test_at_non_utf8_environment_and_directory() {
 #[test]
 fn help_write_error_on_full_device() {
     plib::testing::assert_write_error_message_on_full_device("at", &["--help"], b"", 1);
+}
+
+// ============================================================================
+// timespec grammar
+// ============================================================================
+
+/// Submit `/dev/null` as a job at `timespec` and return the submission notice
+/// (or the diagnostic) and the exit status.
+fn submit_at(timespec: &[&str]) -> (String, Option<i32>) {
+    let mut args = vec!["-f", "/dev/null"];
+    args.extend_from_slice(timespec);
+    let out = at_command(&args, "");
+    (
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+        out.status.code(),
+    )
+}
+
+/// A wallclock time with no `:` used to swallow everything after it, so the
+/// job was scheduled today and the date silently ignored.
+#[test]
+fn test_at_wallclock_time_keeps_its_date() {
+    assert_eq!(
+        submit_at(&["5pm", "JAN1,2100"]),
+        ("job 1 at Fri Jan  1 17:00:00 2100\n".to_string(), Some(0))
+    );
+    assert_eq!(
+        submit_at(&["0815am", "jan", "1,", "2100"]),
+        ("job 1 at Fri Jan  1 08:15:00 2100\n".to_string(), Some(0))
+    );
+}
+
+/// 12am is midnight and 12pm noon; a wallclock hour above 12 is refused.
+#[test]
+fn test_at_twelve_am_and_pm() {
+    assert_eq!(
+        submit_at(&["12am", "JAN1,2100"]),
+        ("job 1 at Fri Jan  1 00:00:00 2100\n".to_string(), Some(0))
+    );
+    assert_eq!(
+        submit_at(&["12:30pm", "JAN1,2100"]),
+        ("job 1 at Fri Jan  1 12:30:00 2100\n".to_string(), Some(0))
+    );
+    let (stderr, status) = submit_at(&["13am", "JAN1,2100"]);
+    assert!(stderr.starts_with("at: invalid hour"), "{stderr:?}");
+    assert_eq!(status, Some(1));
+}
+
+/// A time of digits alone followed by a date -- the shape of the standard's
+/// `at -m 0730 tomorrow` -- used to panic.
+#[test]
+fn test_at_digit_time_followed_by_a_date() {
+    assert_eq!(
+        submit_at(&["0730", "JAN1,2100"]),
+        ("job 1 at Fri Jan  1 07:30:00 2100\n".to_string(), Some(0))
+    );
+    assert_eq!(
+        submit_at(&["9", "jan", "1,2100"]),
+        ("job 1 at Fri Jan  1 09:00:00 2100\n".to_string(), Some(0))
+    );
+}
+
+/// Keywords are matched without regard to case, full names are accepted, and
+/// tokens may run together, as in the standard's `8 :15amjan24`.
+#[test]
+fn test_at_keywords_ignore_case_and_may_run_together() {
+    assert_eq!(
+        submit_at(&["8", ":15amjan24,2100"]),
+        ("job 1 at Sun Jan 24 08:15:00 2100\n".to_string(), Some(0))
+    );
+    assert_eq!(
+        submit_at(&["NOON", "January", "24,", "2100"]),
+        ("job 1 at Sun Jan 24 12:00:00 2100\n".to_string(), Some(0))
+    );
+    assert_eq!(
+        submit_at(&["17", "UTC", "jan24,2100", "+", "30minutes"]),
+        ("job 1 at Sun Jan 24 17:30:00 2100\n".to_string(), Some(0))
+    );
+}
+
+/// `time increment` with no date is part of the grammar.
+#[test]
+fn test_at_time_with_increment_and_no_date() {
+    let (stderr, status) = submit_at(&["noon", "+", "1", "day"]);
+    assert!(stderr.starts_with("job 1 at "), "{stderr:?}");
+    assert_eq!(status, Some(0));
+}
+
+/// Input that used to slice a string out of bounds, or inside a character,
+/// is diagnosed rather than crashing.
+#[test]
+fn test_at_malformed_timespec_is_diagnosed_not_a_panic() {
+    for timespec in [
+        &["5x"][..],
+        &["5:30x"],
+        &["é"],
+        &["noon€"],
+        &["1453", "tomorrowé"],
+    ] {
+        let (stderr, status) = submit_at(timespec);
+        assert!(stderr.starts_with("at: "), "{timespec:?}: {stderr:?}");
+        assert!(!stderr.contains("panicked"), "{timespec:?}: {stderr:?}");
+        assert_eq!(status, Some(1), "{timespec:?}");
+    }
+}
+
+/// A time that has already passed is refused, not moved a year on: the old
+/// code scheduled `noon JAN1,2020` for 2021, which was still past, so the job
+/// ran at once.
+#[test]
+fn test_at_past_time_is_too_late() {
+    for timespec in [&["noon", "JAN1,2020"][..], &["-t", "202001010000"]] {
+        let (stderr, status) = submit_at(timespec);
+        assert_eq!(
+            stderr, "at: too late: that time has already passed\n",
+            "{timespec:?}"
+        );
+        assert_eq!(status, Some(1), "{timespec:?}");
+    }
+}
+
+/// A month or a year is a calendar step: it used to be a fixed 30.4 or
+/// 365.25 days, so `noon + 1 year` ran at 18:00.
+#[test]
+fn test_at_calendar_increments_keep_the_time_of_day() {
+    assert_eq!(
+        submit_at(&["noon", "JAN1,2100", "+", "1", "year"]),
+        ("job 1 at Sat Jan  1 12:00:00 2101\n".to_string(), Some(0))
+    );
+    assert_eq!(
+        submit_at(&["noon", "JAN1,2100", "next", "month"]),
+        ("job 1 at Mon Feb  1 12:00:00 2100\n".to_string(), Some(0))
+    );
+}
+
+// ============================================================================
+// Spool handling
+// ============================================================================
+
+/// The job-number sequence file lives in the spool even when `AT_JOB_DIR`
+/// has no trailing slash; it used to be created beside it, as `<dir>.SEQ`.
+#[test]
+fn test_at_sequence_file_is_inside_the_spool() {
+    let _guard = TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = tempdir().expect("tempdir");
+    let spool = dir.path().join("spool");
+    fs::create_dir_all(&spool).unwrap();
+
+    let out = std::process::Command::new(plib::testing::get_binary_path("at"))
+        .args(["-f", "/dev/null", "noon", "JAN1,2100"])
+        .env("AT_JOB_DIR", &spool)
+        .env("AT_ALLOW", "/nonexistent/posixutils/at.allow")
+        .env("AT_DENY", "/dev/null")
+        .output()
+        .expect("spawn at");
+    assert!(out.status.success(), "{out:?}");
+
+    assert!(
+        spool.join(".SEQ").is_file(),
+        "the sequence file must be in the spool"
+    );
+    assert!(
+        !dir.path().join("spool.SEQ").exists(),
+        "nothing may be written beside the spool"
+    );
+}
+
+/// A user `at.allow` does not name is refused before anything touches the
+/// spool: not even the job-number sequence file may be created.
+#[test]
+fn test_at_denied_user_leaves_the_spool_untouched() {
+    let _guard = TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = tempdir().expect("tempdir");
+    let spool = dir.path().join("spool");
+    fs::create_dir_all(&spool).unwrap();
+    let allow = dir.path().join("at.allow");
+    fs::write(&allow, "definitely-not-this-user\n").unwrap();
+
+    let out = std::process::Command::new(plib::testing::get_binary_path("at"))
+        .args(["-f", "/dev/null", "noon", "JAN1,2100"])
+        .env("AT_JOB_DIR", &spool)
+        .env("AT_ALLOW", &allow)
+        .env_remove("AT_DENY")
+        .output()
+        .expect("spawn at");
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    let left: Vec<_> = fs::read_dir(&spool).unwrap().collect();
+    assert!(left.is_empty(), "the spool must be untouched: {left:?}");
+}
+
+/// A job that cannot be written in full is not scheduled at all
+/// (CONSEQUENCES OF ERRORS).  The job file used to be created under its final
+/// name and then written, so a failed write left a truncated script behind
+/// that crond would run.  The file-size limit stands in for a full disk.
+#[test]
+fn test_at_failed_write_leaves_no_job() {
+    let _guard = TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = tempdir().expect("tempdir");
+    let spool = dir.path().join("spool");
+    fs::create_dir_all(&spool).unwrap();
+    let big = dir.path().join("big");
+    fs::write(&big, "echo line of a long job\n".repeat(10_000)).unwrap();
+
+    // SIGXFSZ is ignored so the write fails with EFBIG instead of killing at;
+    // a disposition of "ignore" survives exec.
+    let out = std::process::Command::new("/bin/sh")
+        .arg("-c")
+        .arg("trap '' XFSZ; ulimit -f 64; exec \"$0\" -f \"$1\" noon JAN1,2100")
+        .arg(plib::testing::get_binary_path("at"))
+        .arg(&big)
+        .env("AT_JOB_DIR", &spool)
+        .env("AT_ALLOW", "/nonexistent/posixutils/at.allow")
+        .env("AT_DENY", "/dev/null")
+        .output()
+        .expect("spawn sh");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{stderr}");
+    assert!(stderr.starts_with("at: "), "{stderr:?}");
+
+    let left: Vec<String> = fs::read_dir(&spool)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|name| name != ".SEQ")
+        .collect();
+    assert!(left.is_empty(), "nothing but .SEQ may remain: {left:?}");
+}
+
+/// A spool entry with a job-like name that is not one -- here a multibyte
+/// character across the boundary of the job-number field -- is passed over;
+/// it used to make `at -l` panic.
+#[test]
+fn test_at_list_skips_a_malformed_spool_name() {
+    let _guard = TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = tempdir().expect("tempdir");
+    let spool = dir.path().join("spool");
+    fs::create_dir_all(&spool).unwrap();
+    fs::write(spool.join("a0000\u{e9}0000000"), "").unwrap();
+    fs::write(spool.join("a+0001041a0e81"), "").unwrap();
+    fs::write(spool.join("a00002041a0e81"), "").unwrap();
+
+    let out = std::process::Command::new(plib::testing::get_binary_path("at"))
+        .arg("-l")
+        .env("AT_JOB_DIR", &spool)
+        .env("TZ", "UTC")
+        .env("LC_ALL", "C")
+        .output()
+        .expect("spawn at");
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "2\tThu Nov  4 05:53:00 2100\n"
+    );
+}
+
+/// `-r` with an operand that names no job still removes the others: XCU 1.4
+/// has a utility diagnose the operand and go on to the next.  It used to stop
+/// at the first failure, leaving later jobs queued.
+#[test]
+fn test_at_remove_continues_past_a_missing_job() {
+    let _guard = TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = tempdir().expect("tempdir");
+    let spool = dir.path().join("spool");
+    fs::create_dir_all(&spool).unwrap();
+    let at = |args: &[&str]| {
+        std::process::Command::new(plib::testing::get_binary_path("at"))
+            .args(args)
+            .env("AT_JOB_DIR", &spool)
+            .env("AT_ALLOW", "/nonexistent/posixutils/at.allow")
+            .env("AT_DENY", "/dev/null")
+            .env("TZ", "UTC")
+            .output()
+            .expect("spawn at")
+    };
+    assert!(at(&["-f", "/dev/null", "noon", "JAN1,2100"])
+        .status
+        .success());
+    assert!(at(&["-f", "/dev/null", "noon", "JAN2,2100"])
+        .status
+        .success());
+
+    let out = at(&["-r", "1", "99", "2"]);
+    assert_eq!(
+        String::from_utf8_lossy(&out.stderr),
+        "at: no such job: 99\n"
+    );
+    assert_eq!(out.status.code(), Some(1));
+    let left: Vec<String> = fs::read_dir(&spool)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|name| name != ".SEQ")
+        .collect();
+    assert!(left.is_empty(), "jobs 1 and 2 must both be gone: {left:?}");
+}
+
+/// Job numbers run from 1 to 0xfffff and then wrap, and a number a queued
+/// job still holds is never handed out again.  It used to be: the counter
+/// wrapped to 0 without looking at the spool, so two jobs could share a
+/// number and `-l`, keyed by number, showed only one of them.
+#[test]
+fn test_at_job_numbers_wrap_and_skip_queued_jobs() {
+    let _guard = TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = tempdir().expect("tempdir");
+    let spool = dir.path().join("spool");
+    fs::create_dir_all(&spool).unwrap();
+    fs::write(spool.join(".SEQ"), "ffffe").unwrap();
+    fs::write(spool.join("a00001041a0e81"), "").unwrap();
+    fs::write(spool.join("b00002041a0e81"), "").unwrap();
+
+    let submit = || {
+        let out = std::process::Command::new(plib::testing::get_binary_path("at"))
+            .args(["-f", "/dev/null", "noon", "JAN1,2100"])
+            .env("AT_JOB_DIR", &spool)
+            .env("AT_ALLOW", "/nonexistent/posixutils/at.allow")
+            .env("AT_DENY", "/dev/null")
+            .env("TZ", "UTC")
+            .env("LC_ALL", "C")
+            .output()
+            .expect("spawn at");
+        String::from_utf8_lossy(&out.stderr).into_owned()
+    };
+    assert_eq!(submit(), "job 1048575 at Fri Jan  1 12:00:00 2100\n");
+    assert_eq!(submit(), "job 3 at Fri Jan  1 12:00:00 2100\n");
+}
+
+/// Commands that are not valid UTF-8 -- from standard input or from `-f` --
+/// go into the job byte for byte.  Both used to be refused with "stream did
+/// not contain valid UTF-8".
+#[test]
+fn test_at_non_utf8_commands_are_kept() {
+    use std::io::Write;
+
+    let _guard = TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = tempdir().expect("tempdir");
+    let commands = b"echo caf\xe9\n";
+    let script = dir.path().join("script");
+    fs::write(&script, commands).unwrap();
+
+    for from_file in [false, true] {
+        let spool = dir.path().join(format!("spool-{from_file}"));
+        fs::create_dir_all(&spool).unwrap();
+        let mut cmd = std::process::Command::new(plib::testing::get_binary_path("at"));
+        if from_file {
+            cmd.arg("-f").arg(&script);
+        }
+        let mut child = cmd
+            .args(["noon", "JAN1,2100"])
+            .env("AT_JOB_DIR", &spool)
+            .env("AT_ALLOW", "/nonexistent/posixutils/at.allow")
+            .env("AT_DENY", "/dev/null")
+            .stdin(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("spawn at");
+        let mut stdin = child.stdin.take().unwrap();
+        if !from_file {
+            stdin.write_all(commands).unwrap();
+        }
+        drop(stdin);
+        let out = child.wait_with_output().unwrap();
+        assert!(out.status.success(), "from_file={from_file}: {out:?}");
+
+        let job = fs::read(only_job_file(&spool)).unwrap();
+        assert!(
+            job.ends_with(commands),
+            "from_file={from_file}: the job must end with the commands verbatim"
+        );
+    }
+}
+
+/// `-t` takes the `touch -t` form, through the parser `touch` uses: a
+/// leap second of 60 is accepted (as 59), and a malformed one refused.
+#[test]
+fn test_at_t_accepts_a_leap_second() {
+    assert_eq!(
+        submit_at(&["-t", "210001011200.60"]),
+        ("job 1 at Fri Jan  1 12:00:59 2100\n".to_string(), Some(0))
+    );
+    let (stderr, status) = submit_at(&["-t", "210001011200.6"]);
+    assert_eq!(stderr, "at: invalid time format: '210001011200.6'\n");
+    assert_eq!(status, Some(1));
+}
+
+/// A time past early 2106 -- where seconds since the epoch leave 32 bits --
+/// is scheduled; the spool name counts minutes.  It used to be refused at
+/// submission after the timespec had been accepted.
+#[test]
+fn test_at_schedules_past_2106() {
+    assert_eq!(
+        submit_at(&["noon", "jan", "1,", "2200"]),
+        ("job 1 at Wed Jan  1 12:00:00 2200\n".to_string(), Some(0))
+    );
+    assert_eq!(
+        submit_at(&["-t", "999912312359"]),
+        ("job 1 at Fri Dec 31 23:59:00 9999\n".to_string(), Some(0))
+    );
+}
+
+/// `now` followed by a date, as in the standard's `at now tomorrow <
+/// my.daily` (EXAMPLES item 4), schedules the current time of day on that
+/// date.
+#[test]
+fn test_at_now_tomorrow() {
+    let (stderr, status) = submit_at(&["now", "tomorrow"]);
+    assert!(stderr.starts_with("job 1 at "), "{stderr:?}");
+    assert_eq!(status, Some(0));
 }

@@ -391,10 +391,25 @@ fn run_at_job(content: &[u8], owner: &UserInfo) -> bool {
 
     let mut combined = output.stdout;
     combined.extend_from_slice(&output.stderr);
-    if !combined.is_empty() {
-        cron::job::mail_output(&owner.name, "at job output", &combined);
+    if let Some(body) = at_job_mail(combined, cron::spool::script_requests_mail(content)) {
+        cron::job::mail_output(&owner.name, "at job output", &body);
     }
     std::process::exit(output.status.code().unwrap_or(0));
+}
+
+/// The mail to send the owner of an at-job that wrote `output`, if any.
+///
+/// Output is always mailed.  When the job asked for mail (`at -m`, and every
+/// batch job) a notice is sent even if there is none: "Mail shall be sent
+/// even if the job produces no output."
+fn at_job_mail(output: Vec<u8>, requested: bool) -> Option<Vec<u8>> {
+    if !output.is_empty() {
+        Some(output)
+    } else if requested {
+        Some(format!("{}\n", gettext("Your at job has completed.")).into_bytes())
+    } else {
+        None
+    }
 }
 
 /// The script of the at-job file `path` and the user it runs as, if the file
@@ -575,7 +590,16 @@ fn run_reboot_jobs() -> Result<(), Box<dyn Error>> {
 
 #[cfg(test)]
 mod tests {
-    use super::{due_window, load_at_job};
+    use super::{at_job_mail, due_window, load_at_job};
+
+    #[test]
+    fn at_job_output_is_mailed_and_m_mails_even_without_output() {
+        assert_eq!(at_job_mail(b"hi\n".to_vec(), false), Some(b"hi\n".to_vec()));
+        assert_eq!(at_job_mail(b"hi\n".to_vec(), true), Some(b"hi\n".to_vec()));
+        assert_eq!(at_job_mail(Vec::new(), false), None);
+        let notice = at_job_mail(Vec::new(), true).expect("-m mails without output");
+        assert!(!notice.is_empty());
+    }
 
     #[test]
     fn at_job_that_is_not_utf8_is_loaded() {

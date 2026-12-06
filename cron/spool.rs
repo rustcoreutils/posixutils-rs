@@ -253,7 +253,7 @@ impl Job {
         .into_bytes();
 
         // Environment values and the working directory are single-quoted so
-        // spaces and shell metacharacters survive intact (audit #A8).  A name
+        // spaces and shell metacharacters survive intact.  A name
         // the shell cannot assign is left out: written out, it would be a
         // command instead.
         for (key, value) in env {
@@ -277,6 +277,20 @@ impl Job {
         script.extend_from_slice(&cmd);
         script
     }
+}
+
+/// Whether an at-job script asks for mail when the job has run: `at -m`,
+/// and every `batch` job.
+///
+/// This reads the `# mail <user> <0|1>` header line [`Job::into_script`]
+/// writes, and only its flag: the mail goes to the job file's owner, never
+/// to a name the script carries.
+pub fn script_requests_mail(script: &[u8]) -> bool {
+    script
+        .split(|&b| b == b'\n')
+        .take(2)
+        .filter_map(|line| line.strip_prefix(b"# mail "))
+        .any(|rest| rest.ends_with(b" 1"))
 }
 
 /// Whether `name` is a shell variable name: a letter or underscore, then
@@ -665,6 +679,26 @@ mod tests {
         assert!(!is_shell_name(b""));
         assert!(!is_shell_name(b"a-b"));
         assert!(!is_shell_name(b"a\xff"));
+    }
+
+    #[test]
+    fn mail_request_round_trips_through_the_script() {
+        use super::{script_requests_mail, Job, User};
+
+        for mail in [false, true] {
+            let user = User {
+                name: "someone".to_string(),
+                uid: 1000,
+                gid: 1000,
+            };
+            let script =
+                Job::new(&user, "/".into(), std::env::vars_os(), "true\n", mail).into_script();
+            assert_eq!(script_requests_mail(&script), mail);
+        }
+        // Only the header counts, not a command that looks like it.
+        assert!(!script_requests_mail(
+            b"# atrun uid=1 gid=1\n# mail u 0\numask 022\n# mail u 1\n"
+        ));
     }
 
     #[test]

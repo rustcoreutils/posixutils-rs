@@ -62,7 +62,7 @@ fn test1() {
     let file = "test_files/at/cmd_for_job.txt".to_string();
     let args = ["05:53amNOV4,2100", "-f", &file];
 
-    // The submission notice goes to standard error (audit #A3).
+    // The submission notice goes to standard error.
     let expected_error = "job 1 at Thu Nov  4 05:53:00 2100\n";
 
     run_test_at(&args, "", expected_error, 0);
@@ -266,7 +266,7 @@ fn test10() {
     let args2 = ["midnightNOV4,2099", "-f", &file];
     run_test_at(&args2, "", "job 2 at Wed Nov  4 00:00:00 2099\n", 0);
 
-    // POSIX -l format: "%s\t%s\n", at_job_id, <date> (audit #A4).
+    // POSIX -l format: "%s\t%s\n", at_job_id, <date>.
     let args3 = ["-l", "-q", "b"];
     let expected_output3 = "1\tThu Nov  4 00:00:00 2100\n";
     run_test_at(&args3, expected_output3, "", 0);
@@ -328,7 +328,7 @@ fn remove_requires_operand() {
 }
 
 // A timespec spread across multiple operands is concatenated and parsed as one,
-// per the grammar where white space merely delimits tokens (audit #A1). This is
+// per the grammar where white space merely delimits tokens. This is
 // equivalent to test1's single-operand "05:53amNOV4,2100".
 #[test]
 fn test_multi_operand_timespec() {
@@ -751,4 +751,108 @@ fn test_at_non_utf8_environment_and_directory() {
 #[test]
 fn help_write_error_on_full_device() {
     plib::testing::assert_write_error_message_on_full_device("at", &["--help"], b"", 1);
+}
+
+// ============================================================================
+// timespec grammar
+// ============================================================================
+
+/// Submit `/dev/null` as a job at `timespec` and return the submission notice
+/// (or the diagnostic) and the exit status.
+fn submit_at(timespec: &[&str]) -> (String, Option<i32>) {
+    let mut args = vec!["-f", "/dev/null"];
+    args.extend_from_slice(timespec);
+    let out = at_command(&args, "");
+    (
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+        out.status.code(),
+    )
+}
+
+/// A wallclock time with no `:` used to swallow everything after it, so the
+/// job was scheduled today and the date silently ignored.
+#[test]
+fn test_at_wallclock_time_keeps_its_date() {
+    assert_eq!(
+        submit_at(&["5pm", "JAN1,2100"]),
+        ("job 1 at Fri Jan  1 17:00:00 2100\n".to_string(), Some(0))
+    );
+    assert_eq!(
+        submit_at(&["0815am", "jan", "1,", "2100"]),
+        ("job 1 at Fri Jan  1 08:15:00 2100\n".to_string(), Some(0))
+    );
+}
+
+/// 12am is midnight and 12pm noon; a wallclock hour above 12 is refused.
+#[test]
+fn test_at_twelve_am_and_pm() {
+    assert_eq!(
+        submit_at(&["12am", "JAN1,2100"]),
+        ("job 1 at Fri Jan  1 00:00:00 2100\n".to_string(), Some(0))
+    );
+    assert_eq!(
+        submit_at(&["12:30pm", "JAN1,2100"]),
+        ("job 1 at Fri Jan  1 12:30:00 2100\n".to_string(), Some(0))
+    );
+    let (stderr, status) = submit_at(&["13am", "JAN1,2100"]);
+    assert!(stderr.starts_with("at: invalid hour"), "{stderr:?}");
+    assert_eq!(status, Some(1));
+}
+
+/// A time of digits alone followed by a date -- the shape of the standard's
+/// `at -m 0730 tomorrow` -- used to panic.
+#[test]
+fn test_at_digit_time_followed_by_a_date() {
+    assert_eq!(
+        submit_at(&["0730", "JAN1,2100"]),
+        ("job 1 at Fri Jan  1 07:30:00 2100\n".to_string(), Some(0))
+    );
+    assert_eq!(
+        submit_at(&["9", "jan", "1,2100"]),
+        ("job 1 at Fri Jan  1 09:00:00 2100\n".to_string(), Some(0))
+    );
+}
+
+/// Keywords are matched without regard to case, full names are accepted, and
+/// tokens may run together, as in the standard's `8 :15amjan24`.
+#[test]
+fn test_at_keywords_ignore_case_and_may_run_together() {
+    assert_eq!(
+        submit_at(&["8", ":15amjan24,2100"]),
+        ("job 1 at Sun Jan 24 08:15:00 2100\n".to_string(), Some(0))
+    );
+    assert_eq!(
+        submit_at(&["NOON", "January", "24,", "2100"]),
+        ("job 1 at Sun Jan 24 12:00:00 2100\n".to_string(), Some(0))
+    );
+    assert_eq!(
+        submit_at(&["17", "UTC", "jan24,2100", "+", "30minutes"]),
+        ("job 1 at Sun Jan 24 17:30:00 2100\n".to_string(), Some(0))
+    );
+}
+
+/// `time increment` with no date is part of the grammar.
+#[test]
+fn test_at_time_with_increment_and_no_date() {
+    let (stderr, status) = submit_at(&["noon", "+", "1", "day"]);
+    assert!(stderr.starts_with("job 1 at "), "{stderr:?}");
+    assert_eq!(status, Some(0));
+}
+
+/// Input that used to slice a string out of bounds, or inside a character,
+/// is diagnosed rather than crashing.
+#[test]
+fn test_at_malformed_timespec_is_diagnosed_not_a_panic() {
+    for timespec in [
+        &["5x"][..],
+        &["5:30x"],
+        &["é"],
+        &["noon€"],
+        &["1453", "tomorrowé"],
+    ] {
+        let (stderr, status) = submit_at(timespec);
+        assert!(stderr.starts_with("at: "), "{timespec:?}: {stderr:?}");
+        assert!(!stderr.contains("panicked"), "{timespec:?}: {stderr:?}");
+        assert_eq!(status, Some(1), "{timespec:?}");
+    }
 }

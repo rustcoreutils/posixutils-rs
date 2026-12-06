@@ -10,7 +10,6 @@
 use clap::Parser;
 use cron::spool::{at, get_job_dir, print_err_and_exit, read_commands_from_stdin};
 use gettextrs::gettext;
-use timespec::Timespec;
 
 use std::{
     collections::BTreeMap,
@@ -19,7 +18,6 @@ use std::{
     io::Read,
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
-    str::FromStr,
 };
 
 /// at - execute commands at a later time
@@ -181,17 +179,9 @@ fn at_main() -> Result<(), Box<dyn std::error::Error>> {
         (None, true) => print_err_and_exit(1, gettext("you need a timespec or the -t option")),
         (Some(time_arg), true) => time::parse_time_posix(time_arg)?,
         (None, false) => {
-            // Operands are concatenated and all white space stripped, per the
-            // timespec grammar where white space merely delimits tokens (#A1).
-            let timespec: String = args
-                .operands
-                .iter()
-                .flat_map(|s| s.chars())
-                .filter(|c| !c.is_whitespace())
-                .collect();
-            Timespec::from_str(&timespec)?
-                .to_date_time()
-                .ok_or_else(|| gettext("Failed to parse `timespec`: date out of range?"))?
+            // "All of the timespec operands are interpreted as if they were
+            // separated by <space> characters and concatenated."
+            timespec::parse(&args.operands.join(" "))?.to_date_time()?
         }
     };
 
@@ -440,83 +430,67 @@ mod time {
     }
 }
 
+/// The `timespec` operand: a parser for the grammar on the POSIX `at` page,
+/// and the evaluation of the parsed form to an absolute instant.
+///
+/// The grammar's tokens may run together (`8 :15amjan24` is one of the
+/// standard's own examples), so there is no separate lexer: the parser reads
+/// the input left to right and, at each point, takes the longest token the
+/// grammar allows there.  White space only separates tokens, and every
+/// keyword is matched without regard to case.
 mod timespec {
-    use gettextrs::gettext;
-    use std::str::FromStr;
+    use std::fmt;
 
     use chrono::{
-        DateTime, Datelike, Days, Local, NaiveDate, NaiveDateTime, NaiveTime, TimeZone, Utc,
+        DateTime, Datelike, Days, Local, Month, NaiveDate, NaiveDateTime, NaiveTime, TimeZone, Utc,
+        Weekday,
     };
+    use chrono_tz::Tz;
+    use gettextrs::gettext;
 
-    use crate::tokens::{
-        AmPm, DayNumber, DayOfWeek, Hr24Clock, Hr24ClockHour, Minute, Month, TimezoneName,
-        TokenParsingError, WallClock, WallClockHour, YearNumber,
-    };
-
+    /// A parsed timespec.
     #[derive(Debug, PartialEq)]
-    pub enum TimespecParsingError {
-        IncPeriodPatternNotFound(String),
-        IncrementParsing {
-            err: std::num::ParseIntError,
-            input: String,
+    pub enum Timespec {
+        /// `now`, optionally followed by an increment.
+        Now(Option<Increment>),
+        /// `time [date] [increment]`.
+        At {
+            time: Time,
+            date: Option<Date>,
+            increment: Option<Increment>,
         },
-        IncrementPatternNotFound(String),
-        DateTokenParsing(TokenParsingError),
-        DatePatternNotFound(String),
-        TimeTokenParsing(TokenParsingError),
-        TimePatternNotFound(String),
-        NowspecParsing(String),
-        NowspecPatternNotFound(String),
-        TimespecPatternNotFound(String),
     }
 
-    impl std::fmt::Display for TimespecParsingError {
-        /// Every variant used to render as "Failed to parse token in str",
-        /// which is why the `Debug` form was the only informative one -- and
-        /// why it was what a user saw. Each variant now names what it was
-        /// reading and the text it choked on. Note `write!`, not `writeln!`:
-        /// a `Display` impl that ends the line makes every caller that adds
-        /// its own newline emit a blank one.
-        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            match self {
-                Self::IncPeriodPatternNotFound(s) => {
-                    write!(f, "{}: '{s}'", gettext("not an increment period"))
-                }
-                Self::IncrementParsing { err, input } => {
-                    write!(f, "{}: '{input}': {err}", gettext("invalid increment"))
-                }
-                Self::IncrementPatternNotFound(s) => {
-                    write!(f, "{}: '{s}'", gettext("not an increment"))
-                }
-                Self::DateTokenParsing(err) => {
-                    write!(f, "{}: {err}", gettext("invalid date"))
-                }
-                Self::DatePatternNotFound(s) => {
-                    write!(f, "{}: '{s}'", gettext("not a date"))
-                }
-                Self::TimeTokenParsing(err) => {
-                    write!(f, "{}: {err}", gettext("invalid time"))
-                }
-                Self::TimePatternNotFound(s) => {
-                    write!(f, "{}: '{s}'", gettext("not a time"))
-                }
-                Self::NowspecParsing(s) => {
-                    write!(f, "{}: '{s}'", gettext("invalid 'now' specification"))
-                }
-                Self::NowspecPatternNotFound(s) => {
-                    write!(f, "{}: '{s}'", gettext("not a 'now' specification"))
-                }
-                Self::TimespecPatternNotFound(s) => {
-                    write!(f, "{}: '{s}'", gettext("not a timespec"))
-                }
-            }
-        }
-    }
-
-    impl std::error::Error for TimespecParsingError {}
-
+    /// The `time` part: a wall-clock time, and the timezone it is in when the
+    /// user named one.
     #[derive(Debug, PartialEq)]
-    pub enum IncPeriod {
+    pub struct Time {
+        pub clock: NaiveTime,
+        pub zone: Option<Tz>,
+    }
+
+    /// The `date` part.
+    #[derive(Debug, PartialEq)]
+    pub enum Date {
+        MonthDay {
+            month: Month,
+            day: u32,
+            year: Option<i32>,
+        },
+        Weekday(Weekday),
+        Today,
+        Tomorrow,
+    }
+
+    /// `+ count period`, or `next period` (a count of one).
+    #[derive(Debug, PartialEq, Clone, Copy)]
+    pub struct Increment {
+        pub count: u32,
+        pub period: Period,
+    }
+
+    #[derive(Debug, PartialEq, Clone, Copy)]
+    pub enum Period {
         Minute,
         Hour,
         Day,
@@ -525,306 +499,447 @@ mod timespec {
         Year,
     }
 
-    impl FromStr for IncPeriod {
-        type Err = TimespecParsingError;
+    /// What went wrong, and the text that was left when it did.
+    #[derive(Debug, PartialEq)]
+    pub struct Error {
+        kind: ErrorKind,
+        rest: String,
+    }
 
-        fn from_str(s: &str) -> Result<Self, Self::Err> {
-            let result = match s {
-                "minute" | "minutes" => Self::Minute,
-                "hour" | "hours" => Self::Hour,
-                "day" | "days" => Self::Day,
-                "week" | "weeks" => Self::Week,
-                "month" | "months" => Self::Month,
-                "year" | "years" => Self::Year,
-                _ => Err(TimespecParsingError::IncPeriodPatternNotFound(s.to_owned()))?,
-            };
+    #[derive(Debug, PartialEq, Clone, Copy)]
+    pub enum ErrorKind {
+        ExpectedTime,
+        BadHour,
+        BadMinute,
+        BadDay,
+        BadYear,
+        BadIncrement,
+        ExpectedPeriod,
+        Trailing,
+        OutOfRange,
+    }
 
-            Ok(result)
+    impl Error {
+        #[cfg(test)]
+        pub fn kind(&self) -> ErrorKind {
+            self.kind
         }
     }
 
-    #[derive(Debug, PartialEq)]
-    pub enum Increment {
-        Next(IncPeriod),
-        Plus { number: u16, period: IncPeriod },
+    impl fmt::Display for Error {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            let what = match self.kind {
+                ErrorKind::ExpectedTime => gettext("not a time"),
+                ErrorKind::BadHour => gettext("invalid hour"),
+                ErrorKind::BadMinute => gettext("invalid minute"),
+                ErrorKind::BadDay => gettext("invalid day of the month"),
+                ErrorKind::BadYear => gettext("invalid year (four digits expected)"),
+                ErrorKind::BadIncrement => gettext("invalid increment"),
+                ErrorKind::ExpectedPeriod => gettext(
+                    "not an increment period (minutes, hours, days, weeks, months or years)",
+                ),
+                ErrorKind::Trailing => gettext("unexpected text in timespec"),
+                ErrorKind::OutOfRange => gettext("date out of range"),
+            };
+            if self.rest.is_empty() {
+                write!(f, "{what}")
+            } else {
+                write!(f, "{what}: '{}'", self.rest)
+            }
+        }
+    }
+
+    impl std::error::Error for Error {}
+
+    #[derive(Clone, Copy)]
+    enum Lead {
+        Now,
+        Noon,
+        Midnight,
+    }
+
+    #[derive(Clone, Copy)]
+    enum Half {
+        Am,
+        Pm,
+    }
+
+    #[derive(Clone, Copy)]
+    enum DateWord {
+        Today,
+        Tomorrow,
+        Weekday(Weekday),
+        Month(Month),
+    }
+
+    const LEAD_WORDS: &[(&str, Lead)] = &[
+        ("now", Lead::Now),
+        ("noon", Lead::Noon),
+        ("midnight", Lead::Midnight),
+    ];
+
+    /// The `am_pm` values of the POSIX locale.
+    const HALF_WORDS: &[(&str, Half)] = &[("am", Half::Am), ("pm", Half::Pm)];
+
+    /// `today`, `tomorrow`, and the `day`, `abday`, `mon` and `abmon` values of
+    /// the POSIX locale.
+    const DATE_WORDS: &[(&str, DateWord)] = &[
+        ("today", DateWord::Today),
+        ("tomorrow", DateWord::Tomorrow),
+        ("sunday", DateWord::Weekday(Weekday::Sun)),
+        ("monday", DateWord::Weekday(Weekday::Mon)),
+        ("tuesday", DateWord::Weekday(Weekday::Tue)),
+        ("wednesday", DateWord::Weekday(Weekday::Wed)),
+        ("thursday", DateWord::Weekday(Weekday::Thu)),
+        ("friday", DateWord::Weekday(Weekday::Fri)),
+        ("saturday", DateWord::Weekday(Weekday::Sat)),
+        ("sun", DateWord::Weekday(Weekday::Sun)),
+        ("mon", DateWord::Weekday(Weekday::Mon)),
+        ("tue", DateWord::Weekday(Weekday::Tue)),
+        ("wed", DateWord::Weekday(Weekday::Wed)),
+        ("thu", DateWord::Weekday(Weekday::Thu)),
+        ("fri", DateWord::Weekday(Weekday::Fri)),
+        ("sat", DateWord::Weekday(Weekday::Sat)),
+        ("january", DateWord::Month(Month::January)),
+        ("february", DateWord::Month(Month::February)),
+        ("march", DateWord::Month(Month::March)),
+        ("april", DateWord::Month(Month::April)),
+        ("may", DateWord::Month(Month::May)),
+        ("june", DateWord::Month(Month::June)),
+        ("july", DateWord::Month(Month::July)),
+        ("august", DateWord::Month(Month::August)),
+        ("september", DateWord::Month(Month::September)),
+        ("october", DateWord::Month(Month::October)),
+        ("november", DateWord::Month(Month::November)),
+        ("december", DateWord::Month(Month::December)),
+        ("jan", DateWord::Month(Month::January)),
+        ("feb", DateWord::Month(Month::February)),
+        ("mar", DateWord::Month(Month::March)),
+        ("apr", DateWord::Month(Month::April)),
+        ("jun", DateWord::Month(Month::June)),
+        ("jul", DateWord::Month(Month::July)),
+        ("aug", DateWord::Month(Month::August)),
+        ("sep", DateWord::Month(Month::September)),
+        ("oct", DateWord::Month(Month::October)),
+        ("nov", DateWord::Month(Month::November)),
+        ("dec", DateWord::Month(Month::December)),
+    ];
+
+    /// `inc_period`, singular and plural.
+    const PERIOD_WORDS: &[(&str, Period)] = &[
+        ("minute", Period::Minute),
+        ("minutes", Period::Minute),
+        ("hour", Period::Hour),
+        ("hours", Period::Hour),
+        ("day", Period::Day),
+        ("days", Period::Day),
+        ("week", Period::Week),
+        ("weeks", Period::Week),
+        ("month", Period::Month),
+        ("months", Period::Month),
+        ("year", Period::Year),
+        ("years", Period::Year),
+    ];
+
+    /// Whether `s` begins with the ASCII word `prefix`, ignoring case.  A match
+    /// covers only ASCII bytes, so slicing `s` after it stays on a character
+    /// boundary.
+    fn starts_with_ignore_case(s: &str, prefix: &str) -> bool {
+        s.len() >= prefix.len()
+            && s.as_bytes()[..prefix.len()].eq_ignore_ascii_case(prefix.as_bytes())
+    }
+
+    /// The value of a string of ASCII digits short enough not to overflow.
+    fn digits_value(digits: &str) -> u32 {
+        digits.bytes().fold(0, |n, b| n * 10 + u32::from(b - b'0'))
+    }
+
+    /// Parse a whole timespec.  The operands are joined with spaces first, as
+    /// the standard says they are "interpreted as if they were separated by
+    /// <space> characters and concatenated".
+    pub fn parse(input: &str) -> Result<Timespec, Error> {
+        let mut parser = Parser { input, pos: 0 };
+        let spec = parser.timespec()?;
+        if !parser.at_end() {
+            return Err(parser.error(ErrorKind::Trailing));
+        }
+        Ok(spec)
+    }
+
+    struct Parser<'a> {
+        input: &'a str,
+        pos: usize,
+    }
+
+    impl<'a> Parser<'a> {
+        fn rest(&self) -> &'a str {
+            &self.input[self.pos..]
+        }
+
+        fn error(&self, kind: ErrorKind) -> Error {
+            self.error_from(self.pos, kind)
+        }
+
+        fn error_from(&self, start: usize, kind: ErrorKind) -> Error {
+            Error {
+                kind,
+                rest: self.input[start..].trim().to_string(),
+            }
+        }
+
+        fn skip_space(&mut self) {
+            let rest = self.rest();
+            self.pos += rest.len() - rest.trim_start().len();
+        }
+
+        fn at_end(&mut self) -> bool {
+            self.skip_space();
+            self.pos == self.input.len()
+        }
+
+        /// Consume the longest of `words` the input starts with.
+        fn keyword<T: Copy>(&mut self, words: &[(&str, T)]) -> Option<T> {
+            self.skip_space();
+            let rest = self.rest();
+            let (word, value) = words
+                .iter()
+                .filter(|(word, _)| starts_with_ignore_case(rest, word))
+                .max_by_key(|(word, _)| word.len())?;
+            self.pos += word.len();
+            Some(*value)
+        }
+
+        /// Consume the punctuation character `c`, if it is next.
+        fn punct(&mut self, c: char) -> bool {
+            self.skip_space();
+            if self.rest().starts_with(c) {
+                self.pos += c.len_utf8();
+                true
+            } else {
+                false
+            }
+        }
+
+        /// Consume the longest run of ASCII digits, if one is next.
+        fn digits(&mut self) -> Option<&'a str> {
+            self.skip_space();
+            let rest = self.rest();
+            let len = rest.bytes().take_while(u8::is_ascii_digit).count();
+            if len == 0 {
+                return None;
+            }
+            self.pos += len;
+            Some(&rest[..len])
+        }
+
+        /// timespec : time | time date | time increment
+        ///          | time date increment | nowspec
+        fn timespec(&mut self) -> Result<Timespec, Error> {
+            let time = match self.keyword(LEAD_WORDS) {
+                Some(Lead::Now) => return Ok(Timespec::Now(self.increment()?)),
+                Some(Lead::Noon) => Time {
+                    clock: NaiveTime::MIN + chrono::TimeDelta::hours(12),
+                    zone: None,
+                },
+                Some(Lead::Midnight) => Time {
+                    clock: NaiveTime::MIN,
+                    zone: None,
+                },
+                None => self.time()?,
+            };
+            let date = self.date()?;
+            let increment = self.increment()?;
+            Ok(Timespec::At {
+                time,
+                date,
+                increment,
+            })
+        }
+
+        /// A clock time: one or two digits of hour with an optional `:minute`,
+        /// or four digits of hour and minute; then an optional `am`/`pm` and an
+        /// optional timezone name.
+        fn time(&mut self) -> Result<Time, Error> {
+            self.skip_space();
+            let start = self.pos;
+            let Some(digits) = self.digits() else {
+                return Err(self.error(ErrorKind::ExpectedTime));
+            };
+            let (hour, minute) = match digits.len() {
+                1 | 2 => {
+                    let minute = if self.punct(':') { self.minute()? } else { 0 };
+                    (digits_value(digits), minute)
+                }
+                4 => {
+                    let minute = digits_value(&digits[2..]);
+                    if minute > 59 {
+                        return Err(self.error_from(start, ErrorKind::BadMinute));
+                    }
+                    (digits_value(&digits[..2]), minute)
+                }
+                _ => return Err(self.error_from(start, ErrorKind::ExpectedTime)),
+            };
+
+            // A wallclock hour is 1 to 12, and 12 is the first hour of its
+            // half of the day: 12am is midnight, 12pm is noon.
+            let hour = match self.keyword(HALF_WORDS) {
+                Some(half) => {
+                    if !(1..=12).contains(&hour) {
+                        return Err(self.error_from(start, ErrorKind::BadHour));
+                    }
+                    let base = match half {
+                        Half::Am => 0,
+                        Half::Pm => 12,
+                    };
+                    hour % 12 + base
+                }
+                None if hour > 23 => return Err(self.error_from(start, ErrorKind::BadHour)),
+                None => hour,
+            };
+
+            let clock = NaiveTime::from_hms_opt(hour, minute, 0)
+                .ok_or_else(|| self.error_from(start, ErrorKind::BadHour))?;
+            Ok(Time {
+                clock,
+                zone: self.zone(),
+            })
+        }
+
+        /// minute : one or two digits, 0 to 59.
+        fn minute(&mut self) -> Result<u32, Error> {
+            self.skip_space();
+            let start = self.pos;
+            match self.digits() {
+                Some(d) if d.len() <= 2 && digits_value(d) <= 59 => Ok(digits_value(d)),
+                _ => Err(self.error_from(start, ErrorKind::BadMinute)),
+            }
+        }
+
+        /// The longest timezone name the input starts with, ignoring case.
+        /// The names are those of the IANA database, which include `UTC`.
+        fn zone(&mut self) -> Option<Tz> {
+            self.skip_space();
+            let rest = self.rest();
+            let zone = chrono_tz::TZ_VARIANTS
+                .iter()
+                .filter(|tz| starts_with_ignore_case(rest, tz.name()))
+                .max_by_key(|tz| tz.name().len())?;
+            self.pos += zone.name().len();
+            Some(*zone)
+        }
+
+        /// date : month_name day_number | month_name day_number "," year_number
+        ///      | day_of_week | "today" | "tomorrow"
+        fn date(&mut self) -> Result<Option<Date>, Error> {
+            let date = match self.keyword(DATE_WORDS) {
+                None => return Ok(None),
+                Some(DateWord::Today) => Date::Today,
+                Some(DateWord::Tomorrow) => Date::Tomorrow,
+                Some(DateWord::Weekday(day)) => Date::Weekday(day),
+                Some(DateWord::Month(month)) => {
+                    let day = self.day()?;
+                    let year = if self.punct(',') {
+                        Some(self.year()?)
+                    } else {
+                        None
+                    };
+                    Date::MonthDay { month, day, year }
+                }
+            };
+            Ok(Some(date))
+        }
+
+        /// day_number : one or two digits, 1 to 31.  Whether the day exists in
+        /// its month is checked once the year is known.
+        fn day(&mut self) -> Result<u32, Error> {
+            self.skip_space();
+            let start = self.pos;
+            match self.digits() {
+                Some(d) if d.len() <= 2 && (1..=31).contains(&digits_value(d)) => {
+                    Ok(digits_value(d))
+                }
+                _ => Err(self.error_from(start, ErrorKind::BadDay)),
+            }
+        }
+
+        /// year_number : four digits.
+        fn year(&mut self) -> Result<i32, Error> {
+            self.skip_space();
+            let start = self.pos;
+            match self.digits() {
+                Some(d) if d.len() == 4 => Ok(digits_value(d) as i32),
+                _ => Err(self.error_from(start, ErrorKind::BadYear)),
+            }
+        }
+
+        /// increment : "+" inc_number inc_period | "next" inc_period
+        fn increment(&mut self) -> Result<Option<Increment>, Error> {
+            self.skip_space();
+            let start = self.pos;
+            let count = if self.punct('+') {
+                match self.digits() {
+                    Some(d) => d
+                        .parse::<u32>()
+                        .map_err(|_| self.error_from(start, ErrorKind::BadIncrement))?,
+                    None => return Err(self.error_from(start, ErrorKind::BadIncrement)),
+                }
+            } else if self.keyword(&[("next", ())]).is_some() {
+                1
+            } else {
+                return Ok(None);
+            };
+            let period = self
+                .keyword(PERIOD_WORDS)
+                .ok_or_else(|| self.error(ErrorKind::ExpectedPeriod))?;
+            Ok(Some(Increment { count, period }))
+        }
     }
 
     impl Increment {
-        pub fn to_duration(&self) -> std::time::Duration {
-            fn increment_date(number: Option<u16>, period: &IncPeriod) -> std::time::Duration {
-                let number = u64::from(number.unwrap_or(1));
-
-                match period {
-                    IncPeriod::Minute => std::time::Duration::from_secs(60 * number),
-                    IncPeriod::Hour => std::time::Duration::from_secs((60 * 60) * number),
-                    IncPeriod::Day => std::time::Duration::from_secs((60 * 60 * 24) * number),
-                    IncPeriod::Week => std::time::Duration::from_secs((60 * 60 * 24 * 7) * number),
-                    IncPeriod::Month => std::time::Duration::from_secs(2628000 * number),
-                    IncPeriod::Year => std::time::Duration::from_secs(31557600 * number),
-                }
-            }
-
-            match self {
-                Increment::Next(period) => increment_date(None, period),
-                Increment::Plus { number, period } => increment_date(Some(*number), period),
-            }
-        }
-    }
-
-    impl FromStr for Increment {
-        type Err = TimespecParsingError;
-
-        fn from_str(s: &str) -> Result<Self, Self::Err> {
-            let result = match s.starts_with("+") {
-                true => {
-                    let number: u16 = s
-                        .chars()
-                        .skip(1)
-                        .take_while(|this| this.is_numeric())
-                        .collect::<String>()
-                        .parse()
-                        .map_err(|err| TimespecParsingError::IncrementParsing {
-                            err,
-                            input: s.to_owned(),
-                        })?;
-
-                    let period = s
-                        .chars()
-                        .skip(1)
-                        .skip_while(|this| this.is_numeric())
-                        .collect::<String>()
-                        .parse::<IncPeriod>()?;
-
-                    Self::Plus { number, period }
-                }
-                false => match s.starts_with("next") {
-                    true => Self::Next(IncPeriod::from_str(&s.replace("next", ""))?),
-                    false => Err(TimespecParsingError::IncrementPatternNotFound(s.to_owned()))?,
-                },
+        /// The increment as a fixed length of time.
+        fn to_duration(self) -> Option<chrono::TimeDelta> {
+            let seconds: i64 = match self.period {
+                Period::Minute => 60,
+                Period::Hour => 60 * 60,
+                Period::Day => 60 * 60 * 24,
+                Period::Week => 60 * 60 * 24 * 7,
+                Period::Month => 2_628_000,
+                Period::Year => 31_557_600,
             };
-
-            Ok(result)
+            chrono::TimeDelta::try_seconds(seconds.checked_mul(i64::from(self.count))?)
         }
-    }
-
-    #[derive(Debug, PartialEq)]
-    pub enum Date {
-        MontDay {
-            month_name: Month,
-            day_number: DayNumber,
-        },
-        MontDayYear {
-            month_name: Month,
-            day_number: DayNumber,
-            year_number: YearNumber,
-        },
-        DayOfWeek(DayOfWeek),
-        Today,
-        Tomorrow,
     }
 
     impl Date {
-        pub fn to_naive_date(&self) -> Option<chrono::NaiveDate> {
+        fn to_naive_date(&self) -> Option<NaiveDate> {
             match self {
-                Date::MontDay {
-                    month_name,
-                    day_number,
-                } => NaiveDate::from_ymd_opt(
-                    Utc::now().year(),
-                    u32::from(month_name.0) + 1,
-                    day_number.0.get().into(),
+                Date::MonthDay { month, day, year } => NaiveDate::from_ymd_opt(
+                    year.unwrap_or_else(|| Utc::now().year()),
+                    month.number_from_month(),
+                    *day,
                 ),
-                Date::MontDayYear {
-                    month_name,
-                    day_number,
-                    year_number,
-                } => NaiveDate::from_ymd_opt(
-                    year_number.0.into(),
-                    u32::from(month_name.0) + 1,
-                    day_number.0.get().into(),
-                ),
-                Date::DayOfWeek(day_of_week) => {
+                Date::Weekday(day) => {
                     let now = Utc::now();
-
-                    // Check if date should be in current week or next
-                    let n = match day_of_week.0.num_days_from_sunday()
-                        > now.weekday().number_from_sunday()
-                    {
-                        true => 1,
-                        false => 2,
+                    let n = if day.num_days_from_sunday() > now.weekday().number_from_sunday() {
+                        1
+                    } else {
+                        2
                     };
-
-                    NaiveDate::from_weekday_of_month_opt(now.year(), now.month(), day_of_week.0, n)
+                    NaiveDate::from_weekday_of_month_opt(now.year(), now.month(), *day, n)
                 }
                 Date::Today => Some(Utc::now().date_naive()),
                 Date::Tomorrow => Utc::now()
                     .checked_add_days(Days::new(1))
-                    .map(|this| this.date_naive()),
+                    .map(|t| t.date_naive()),
             }
         }
     }
 
-    impl FromStr for Date {
-        type Err = TimespecParsingError;
-
-        fn from_str(s: &str) -> Result<Self, Self::Err> {
-            let result = match s {
-                "today" => Self::Today,
-                "tomorrow" => Self::Tomorrow,
-                _ => match s.contains(",") {
-                    true => {
-                        let parts = s.split(',').collect::<Vec<_>>();
-
-                        if parts.len() != 2 {
-                            Err(TimespecParsingError::DatePatternNotFound(s.to_owned()))?
-                        }
-
-                        let (month_name, day_number) = parse_month_and_day(parts[0])?;
-                        let year_number = YearNumber::from_str(parts[1])
-                            .map_err(TimespecParsingError::DateTokenParsing)?;
-
-                        Self::MontDayYear {
-                            month_name,
-                            day_number,
-                            year_number,
-                        }
-                    }
-                    false => match DayOfWeek::from_str(s) {
-                        Ok(day) => Self::DayOfWeek(day),
-                        Err(_) => {
-                            let (month_name, day_number) = parse_month_and_day(s)?;
-
-                            Self::MontDay {
-                                month_name,
-                                day_number,
-                            }
-                        }
-                    },
-                },
-            };
-
-            fn parse_month_and_day(s: &str) -> Result<(Month, DayNumber), TimespecParsingError> {
-                let month = s
-                    .chars()
-                    .take_while(|this| !this.is_numeric())
-                    .collect::<String>()
-                    .parse::<Month>()
-                    .map_err(TimespecParsingError::DateTokenParsing)?;
-
-                let day = s
-                    .chars()
-                    .skip_while(|this| !this.is_numeric())
-                    .collect::<String>()
-                    .parse::<DayNumber>()
-                    .map_err(TimespecParsingError::DateTokenParsing)?;
-
-                Ok((month, day))
-            }
-
-            Ok(result)
-        }
-    }
-
-    #[derive(Debug, PartialEq)]
-    pub enum Time {
-        Midnight,
-        Noon,
-        Hr24clockHour(Hr24Clock),
-        Hr24clockHourTimezone {
-            hr24_clock: Hr24Clock,
-            timezone: TimezoneName,
-        },
-        Hr24clockHourMinute {
-            hour: Hr24ClockHour,
-            minute: Minute,
-        },
-        Hr24clockHourMinuteTimezone {
-            hour: Hr24ClockHour,
-            minute: Minute,
-            timezone: TimezoneName,
-        },
-        WallclockHour {
-            clock: WallClock,
-            am: AmPm,
-        },
-        WallclockHourTimezone {
-            clock: WallClock,
-            am: AmPm,
-            timezone: TimezoneName,
-        },
-        WallclockHourMinute {
-            clock: WallClockHour,
-            minute: Minute,
-            am: AmPm,
-        },
-        WallclockHourMinuteTimezone {
-            clock: WallClockHour,
-            minute: Minute,
-            am: AmPm,
-            timezone: TimezoneName,
-        },
-    }
-
-    impl Time {
-        /// The wall-clock time the user typed, with no timezone conversion. Any
-        /// timezone suffix is applied later by [`Timespec::to_date_time`] once
-        /// the date is known (audit #A5/#A6).
-        fn base_naive_time(&self) -> Option<NaiveTime> {
-            fn to_24(hour: u8, am: &AmPm) -> u32 {
-                match am {
-                    AmPm::Am => u32::from(hour),
-                    AmPm::Pm => u32::from(hour) + 12,
-                }
-            }
-
-            match self {
-                Time::Midnight => NaiveTime::from_hms_opt(0, 0, 0),
-                Time::Noon => NaiveTime::from_hms_opt(12, 0, 0),
-                Time::Hr24clockHour(c) | Time::Hr24clockHourTimezone { hr24_clock: c, .. } => {
-                    let Hr24Clock([hour, minute]) = c;
-                    NaiveTime::from_hms_opt(u32::from(*hour), u32::from(*minute), 0)
-                }
-                Time::Hr24clockHourMinute { hour, minute }
-                | Time::Hr24clockHourMinuteTimezone { hour, minute, .. } => {
-                    let Hr24ClockHour(hour) = hour;
-                    let Minute(minute) = minute;
-                    NaiveTime::from_hms_opt(u32::from(*hour), u32::from(*minute), 0)
-                }
-                Time::WallclockHour { clock, am }
-                | Time::WallclockHourTimezone { clock, am, .. } => {
-                    let WallClock { hour, minutes } = clock;
-                    NaiveTime::from_hms_opt(to_24(hour.get(), am), u32::from(*minutes), 0)
-                }
-                Time::WallclockHourMinute { clock, minute, am }
-                | Time::WallclockHourMinuteTimezone {
-                    clock, minute, am, ..
-                } => {
-                    let WallClockHour(hour) = clock;
-                    let Minute(minute) = minute;
-                    NaiveTime::from_hms_opt(to_24(hour.get(), am), u32::from(*minute), 0)
-                }
-            }
-        }
-
-        /// The timezone suffix the user attached to the time, if any.
-        fn timezone(&self) -> Option<&TimezoneName> {
-            match self {
-                Time::Hr24clockHourTimezone { timezone, .. }
-                | Time::Hr24clockHourMinuteTimezone { timezone, .. }
-                | Time::WallclockHourTimezone { timezone, .. }
-                | Time::WallclockHourMinuteTimezone { timezone, .. } => Some(timezone),
-                _ => None,
-            }
-        }
-    }
-
-    /// Interpret a naive wall-clock datetime in `tz` — or, when no timezone
-    /// suffix was given, in the user's local timezone (honoring TZ) — and return
-    /// the absolute instant (audit #A5/#A6).
-    fn zone_resolve(naive: NaiveDateTime, tz: Option<&TimezoneName>) -> Option<DateTime<Utc>> {
-        match tz {
-            Some(name) => name
-                .to_timezone()?
+    /// Interpret a wall-clock datetime in `zone`, or in the user's timezone
+    /// (TZ) when the timespec named none.
+    fn zone_resolve(naive: NaiveDateTime, zone: Option<Tz>) -> Option<DateTime<Utc>> {
+        match zone {
+            Some(tz) => tz
                 .from_local_datetime(&naive)
                 .single()
                 .map(|dt| dt.with_timezone(&Utc)),
@@ -835,1592 +950,351 @@ mod timespec {
         }
     }
 
-    impl FromStr for Time {
-        type Err = TimespecParsingError;
-
-        fn from_str(s: &str) -> Result<Self, Self::Err> {
-            match s {
-                "noon" => return Ok(Self::Noon),
-                "midnight" => return Ok(Self::Midnight),
-                _ => (),
-            };
-
-            if let Ok(hour) = Hr24Clock::from_str(s) {
-                return Ok(Self::Hr24clockHour(hour));
-            }
-
-            if let Some((possible_hour, other)) = s.split_once(':') {
-                if let Ok(clock) = WallClockHour::from_str(possible_hour) {
-                    let minute = other
-                        .chars()
-                        .take_while(|this: &char| this.is_numeric())
-                        .collect::<String>();
-                    let minutes_len = minute.len();
-                    let minute = Minute::from_str(&minute)
-                        .map_err(TimespecParsingError::TimeTokenParsing)?;
-
-                    let other = other.chars().skip(minutes_len).collect::<String>();
-
-                    if let Ok(am) = AmPm::from_str(&other) {
-                        return Ok(Self::WallclockHourMinute { clock, minute, am });
-                    }
-
-                    let am = AmPm::from_str(&other[..2])
-                        .map_err(TimespecParsingError::TimeTokenParsing)?;
-                    let timezone = TimezoneName::from_str(&other[2..])
-                        .map_err(TimespecParsingError::TimeTokenParsing)?;
-
-                    return Ok(Self::WallclockHourMinuteTimezone {
-                        clock,
-                        minute,
-                        am,
-                        timezone,
-                    });
-                }
-
-                if let Ok(hour) = Hr24ClockHour::from_str(possible_hour) {
-                    let result = match Minute::from_str(other) {
-                        Ok(minute) => Self::Hr24clockHourMinute { hour, minute },
-                        Err(_) => {
-                            let minute = other
-                                .chars()
-                                .take_while(|this| this.is_numeric())
-                                .collect::<String>()
-                                .parse::<Minute>()
-                                .map_err(TimespecParsingError::TimeTokenParsing)?;
-
-                            let timezone = other
-                                .chars()
-                                .skip_while(|this| this.is_numeric())
-                                .collect::<String>()
-                                .parse::<TimezoneName>()
-                                .map_err(TimespecParsingError::TimeTokenParsing)?;
-
-                            Self::Hr24clockHourMinuteTimezone {
-                                hour,
-                                minute,
-                                timezone,
-                            }
-                        }
-                    };
-
-                    return Ok(result);
-                }
-            }
-
-            let number = s
-                .chars()
-                .take_while(|this| this.is_numeric())
-                .collect::<String>();
-            let other = s
-                .chars()
-                .skip_while(|this| this.is_numeric())
-                .collect::<String>();
-
-            if let Ok(clock) = WallClock::from_str(&number) {
-                if let Ok(am) = AmPm::from_str(&other[..2]) {
-                    let timezone = TimezoneName::from_str(&other[2..]);
-                    if let Ok(timezone) = timezone {
-                        return Ok(Self::WallclockHourTimezone {
-                            clock,
-                            am,
-                            timezone,
-                        });
-                    } else {
-                        return Ok(Self::WallclockHour { clock, am });
-                    }
-                }
-            }
-
-            if let Ok(hr24_clock) = Hr24Clock::from_str(&number) {
-                let timezone = TimezoneName::from_str(&other);
-
-                if let Ok(timezone) = timezone {
-                    return Ok(Self::Hr24clockHourTimezone {
-                        hr24_clock,
-                        timezone,
-                    });
-                }
-            }
-
-            Err(TimespecParsingError::TimePatternNotFound(s.to_owned()))
-        }
-    }
-
-    #[derive(Debug, PartialEq)]
-    pub enum Nowspec {
-        Now,
-        NowIncrement(Increment),
-    }
-
-    impl FromStr for Nowspec {
-        type Err = TimespecParsingError;
-
-        fn from_str(s: &str) -> Result<Self, Self::Err> {
-            const NOW: &str = "now";
-
-            let result = match s {
-                NOW => Self::Now,
-                _ if s.starts_with(NOW) => {
-                    let (_, increment) = s
-                        .split_once(NOW)
-                        .ok_or(TimespecParsingError::NowspecParsing(s.to_owned()))?;
-
-                    Self::NowIncrement(Increment::from_str(increment)?)
-                }
-                _ => Err(TimespecParsingError::NowspecPatternNotFound(s.to_owned()))?,
-            };
-
-            Ok(result)
-        }
-    }
-
-    #[derive(Debug, PartialEq)]
-    pub enum Timespec {
-        Time(Time),
-        TimeDate {
-            time: Time,
-            date: Date,
-        },
-        TimeDateIncrement {
-            time: Time,
-            date: Date,
-            increment: Increment,
-        },
-        Nowspec(Nowspec),
-    }
-
-    impl FromStr for Timespec {
-        type Err = TimespecParsingError;
-
-        fn from_str(s: &str) -> Result<Self, Self::Err> {
-            if let Ok(time) = Time::from_str(s) {
-                return Ok(Self::Time(time));
-            }
-
-            if let Ok(time) = Nowspec::from_str(s) {
-                return Ok(Self::Nowspec(time));
-            }
-
-            let string_length = s.len();
-            let mut time_index = 0;
-
-            for slice_index in (0..string_length).rev() {
-                let time = Time::from_str(&s[..slice_index]);
-                if time.is_ok() {
-                    time_index = slice_index;
-                    break;
-                }
-
-                if slice_index == 0 {
-                    Err(TimespecParsingError::TimespecPatternNotFound(s.to_owned()))?;
-                }
-            }
-
-            let time = Time::from_str(&s[..time_index])?;
-
-            let mut date_index = 0;
-            for slice_index in (time_index..=string_length).rev() {
-                let date = Date::from_str(&s[time_index..slice_index]);
-                if date.is_ok() {
-                    date_index = slice_index;
-                    break;
-                }
-
-                if slice_index == time_index {
-                    Err(TimespecParsingError::TimespecPatternNotFound(s.to_owned()))?;
-                }
-            }
-
-            let date = Date::from_str(&s[time_index..date_index])?;
-
-            if date_index != string_length {
-                let increment = Increment::from_str(&s[date_index..])?;
-
-                return Ok(Self::TimeDateIncrement {
-                    time,
-                    date,
-                    increment,
-                });
-            }
-
-            Ok(Self::TimeDate { time, date })
-        }
-    }
-
     impl Timespec {
-        pub fn to_date_time(&self) -> Option<DateTime<Utc>> {
-            let date_time = match self {
-                Timespec::Time(time) => {
-                    // A bare time is today if still in the future, else tomorrow,
-                    // interpreted in the user's timezone (audit #A5).
-                    let nt = time.base_naive_time()?;
-                    let tz = time.timezone();
-                    let today = Local::now().date_naive();
-                    let candidate = zone_resolve(NaiveDateTime::new(today, nt), tz)?;
-                    if candidate <= Utc::now() {
-                        let tomorrow = today.checked_add_days(Days::new(1))?;
-                        zone_resolve(NaiveDateTime::new(tomorrow, nt), tz)?
-                    } else {
-                        candidate
-                    }
-                }
-                Timespec::TimeDate { time, date } => {
-                    let nt = time.base_naive_time()?;
-                    let nd = date.to_naive_date()?;
-                    let date_time = zone_resolve(NaiveDateTime::new(nd, nt), time.timezone())?;
-                    if date_time < Utc::now() {
-                        date_time.checked_add_months(chrono::Months::new(12))?
-                    } else {
-                        date_time
-                    }
-                }
-                Timespec::TimeDateIncrement {
-                    time,
-                    date,
-                    increment,
-                } => {
-                    let nt = time.base_naive_time()?;
-                    let nd = date.to_naive_date()?;
-                    let date_time = zone_resolve(NaiveDateTime::new(nd, nt), time.timezone())?
-                        .checked_add_signed(
-                            chrono::TimeDelta::from_std(increment.to_duration()).ok()?,
-                        )?;
-                    if date_time < Utc::now() {
-                        date_time.checked_add_months(chrono::Months::new(12))?
-                    } else {
-                        date_time
-                    }
-                }
-                Timespec::Nowspec(nowspec) => match nowspec {
-                    // "now" is the current absolute instant.
-                    Nowspec::Now => Utc::now(),
-                    Nowspec::NowIncrement(increment) => Utc::now().checked_add_signed(
-                        chrono::TimeDelta::from_std(increment.to_duration()).ok()?,
-                    )?,
-                },
-            };
-
-            Some(date_time)
-        }
-    }
-
-    #[cfg(test)]
-    mod test {
-        use std::num::NonZero;
-
-        use super::*;
-
-        // increment
-        #[test]
-        fn increment_period_simple() {
-            let actual = Increment::from_str("+1day");
-
-            assert_eq!(
-                Ok(Increment::Plus {
-                    number: 1,
-                    period: IncPeriod::Day
-                }),
-                actual
-            )
-        }
-
-        #[test]
-        fn increment_period_two_numbers() {
-            let actual = Increment::from_str("+12days");
-
-            assert_eq!(
-                Ok(Increment::Plus {
-                    number: 12,
-                    period: IncPeriod::Day
-                }),
-                actual
-            )
-        }
-
-        #[test]
-        fn increment_period_next() {
-            let actual = Increment::from_str("nextday");
-
-            assert_eq!(Ok(Increment::Next(IncPeriod::Day)), actual)
-        }
-
-        #[test]
-        fn increment_period_no_number_after_sign() {
-            let actual = Increment::from_str("+day");
-
-            assert!(actual.is_err())
-        }
-
-        #[test]
-        fn increment_period_empty() {
-            let actual = Increment::from_str("");
-
-            assert_eq!(
-                Err(TimespecParsingError::IncrementPatternNotFound(String::new())),
-                actual
-            )
-        }
-
-        #[test]
-        fn increment_period_next_no_perid_fails() {
-            let actual = Increment::from_str("next");
-
-            assert_eq!(
-                Err(TimespecParsingError::IncPeriodPatternNotFound(String::new())),
-                actual
-            )
-        }
-
-        // nowspec
-
-        #[test]
-        fn nowspec_simple_now() {
-            let actual = Nowspec::from_str("now");
-
-            assert_eq!(Ok(Nowspec::Now), actual)
-        }
-
-        #[test]
-        fn nowspec_incremented_number() {
-            let actual = Nowspec::from_str("now+1day");
-
-            assert_eq!(
-                Ok(Nowspec::NowIncrement(Increment::Plus {
-                    number: 1,
-                    period: IncPeriod::Day
-                })),
-                actual
-            );
-        }
-
-        #[test]
-        fn nowspec_incremented_by_next() {
-            let actual = Nowspec::from_str("nownextday");
-
-            assert_eq!(
-                Ok(Nowspec::NowIncrement(Increment::Next(IncPeriod::Day))),
-                actual
-            );
-        }
-
-        // time
-
-        #[test]
-        fn time_simple_24_hour_single_number() {
-            let actual = Time::from_str("1");
-
-            assert_eq!(Ok(Time::Hr24clockHour(Hr24Clock([1, 0]))), actual)
-        }
-
-        #[test]
-        fn time_24_hour_full() {
-            let actual = Time::from_str("1453");
-
-            assert_eq!(Ok(Time::Hr24clockHour(Hr24Clock([14, 53]))), actual)
-        }
-
-        #[test]
-        fn time_24_hour_noon() {
-            let actual = Time::from_str("noon");
-
-            assert_eq!(Ok(Time::Noon), actual)
-        }
-
-        #[test]
-        fn time_24_hour_midnight() {
-            let actual = Time::from_str("midnight");
-
-            assert_eq!(Ok(Time::Midnight), actual)
-        }
-
-        #[test]
-        fn time_24_hour_plus_timezone() {
-            let actual = Time::from_str("1453UTC");
-
-            assert_eq!(
-                Ok(Time::Hr24clockHourTimezone {
-                    hr24_clock: Hr24Clock([14, 53]),
-                    timezone: TimezoneName("UTC".to_owned())
-                }),
-                actual
-            )
-        }
-
-        #[test]
-        fn time_24_hour_plus_timezone_2_digits() {
-            let actual = Time::from_str("14UTC");
-
-            assert_eq!(
-                Ok(Time::Hr24clockHourTimezone {
-                    hr24_clock: Hr24Clock([14, 00]),
-                    timezone: TimezoneName("UTC".to_owned())
-                }),
-                actual
-            )
-        }
-
-        #[test]
-        fn time_hr24clock_hour_plus_minute() {
-            let actual = Time::from_str("14:53");
-
-            assert_eq!(
-                Ok(Time::Hr24clockHourMinute {
-                    hour: Hr24ClockHour(14),
-                    minute: Minute(53)
-                }),
-                actual
-            )
-        }
-
-        #[test]
-        fn time_hr24clock_hour_plus_minute_timezone() {
-            let actual = Time::from_str("14:53UTC");
-
-            assert_eq!(
-                Ok(Time::Hr24clockHourMinuteTimezone {
-                    hour: Hr24ClockHour(14),
-                    minute: Minute(53),
-                    timezone: TimezoneName("UTC".to_owned())
-                }),
-                actual
-            )
-        }
-
-        #[test]
-        fn time_wallclock_hr_min_am() {
-            let actual = Time::from_str("0500am");
-
-            assert_eq!(
-                Ok(Time::WallclockHour {
-                    clock: WallClock {
-                        hour: NonZero::new(5).expect("valid"),
-                        minutes: 0
-                    },
-                    am: AmPm::Am
-                }),
-                actual
-            )
-        }
-
-        #[test]
-        fn time_wallclock_hr_min_plus_am_timezone() {
-            let actual = Time::from_str("0500amUTC");
-
-            assert_eq!(
-                Ok(Time::WallclockHourTimezone {
-                    clock: WallClock {
-                        hour: NonZero::new(5).expect("valid"),
-                        minutes: 0
-                    },
-                    am: AmPm::Am,
-                    timezone: TimezoneName("UTC".to_owned())
-                }),
-                actual
-            )
-        }
-
-        #[test]
-        fn time_wallclock_hour_minute_am() {
-            let actual = Time::from_str("05:53am");
-
-            assert_eq!(
-                Ok(Time::WallclockHourMinute {
-                    clock: WallClockHour(NonZero::new(5).expect("valid")),
-                    minute: Minute(53),
-                    am: AmPm::Am,
-                }),
-                actual
-            )
-        }
-
-        #[test]
-        fn time_wallclock_hour_minute_am_timezone() {
-            let actual = Time::from_str("05:53amUTC");
-
-            assert_eq!(
-                Ok(Time::WallclockHourMinuteTimezone {
-                    clock: WallClockHour(NonZero::new(5).expect("valid")),
-                    minute: Minute(53),
-                    am: AmPm::Am,
-                    timezone: TimezoneName("UTC".to_owned())
-                }),
-                actual
-            )
-        }
-
-        // date
-
-        #[test]
-        fn date_month_name_day_number() {
-            let actual = Date::from_str("NOV4");
-
-            assert_eq!(
-                Ok(Date::MontDay {
-                    month_name: Month(10),
-                    day_number: DayNumber(NonZero::new(4).expect("valid"))
-                }),
-                actual
-            );
-        }
-
-        #[test]
-        fn date_month_name_day_number_year_number() {
-            let actual = Date::from_str("NOV4,2024");
-
-            assert_eq!(
-                Ok(Date::MontDayYear {
-                    month_name: Month(10),
-                    day_number: DayNumber(NonZero::new(4).expect("valid")),
-                    year_number: YearNumber(2024)
-                }),
-                actual
-            );
-        }
-
-        #[test]
-        fn date_day_of_week() {
-            let actual = Date::from_str("MON");
-
-            assert_eq!(Ok(Date::DayOfWeek(DayOfWeek(chrono::Weekday::Mon))), actual);
-        }
-
-        #[test]
-        fn date_today() {
-            let actual = Date::from_str("today");
-
-            assert_eq!(Ok(Date::Today), actual);
-        }
-
-        #[test]
-        fn date_tomorrow() {
-            let actual = Date::from_str("tomorrow");
-
-            assert_eq!(Ok(Date::Tomorrow), actual);
-        }
-
-        // timespec
-
-        #[test]
-        fn timespec_time_24_hour_full() {
-            let actual = Timespec::from_str("1453");
-
-            assert_eq!(
-                Ok(Timespec::Time(Time::Hr24clockHour(Hr24Clock([14, 53])))),
-                actual
-            )
-        }
-
-        #[test]
-        fn timespec_time_24_hour_plus_timezone_2_digits() {
-            let actual = Timespec::from_str("14UTC");
-
-            assert_eq!(
-                Ok(Timespec::Time(Time::Hr24clockHourTimezone {
-                    hr24_clock: Hr24Clock([14, 00]),
-                    timezone: TimezoneName("UTC".to_owned())
-                })),
-                actual
-            )
-        }
-
-        #[test]
-        fn timespec_time_hr24clock_hour_plus_minute() {
-            let actual = Timespec::from_str("14:53");
-
-            assert_eq!(
-                Ok(Timespec::Time(Time::Hr24clockHourMinute {
-                    hour: Hr24ClockHour(14),
-                    minute: Minute(53)
-                })),
-                actual
-            )
-        }
-
-        #[test]
-        fn timespec_time_wallclock_hour_minute_am_timezone() {
-            let actual = Timespec::from_str("05:53amUTC");
-
-            assert_eq!(
-                Ok(Timespec::Time(Time::WallclockHourMinuteTimezone {
-                    clock: WallClockHour(NonZero::new(5).expect("valid")),
-                    minute: Minute(53),
-                    am: AmPm::Am,
-                    timezone: TimezoneName("UTC".to_owned())
-                })),
-                actual
-            )
-        }
-
-        #[test]
-        fn timespec_nowspec() {
-            let actual = Timespec::from_str("now");
-
-            assert_eq!(Ok(Timespec::Nowspec(Nowspec::Now)), actual)
-        }
-
-        #[test]
-        fn timespec_time_date() {
-            let actual = Timespec::from_str("05:53amUTCtoday");
-
-            assert_eq!(
-                Ok(Timespec::TimeDate {
-                    time: Time::WallclockHourMinuteTimezone {
-                        clock: WallClockHour(NonZero::new(5).expect("valid")),
-                        minute: Minute(53),
-                        am: AmPm::Am,
-                        timezone: TimezoneName("UTC".to_owned())
-                    },
-                    date: Date::Today
-                }),
-                actual
-            )
-        }
-
-        #[test]
-        fn timespec_time_date_harder() {
-            let actual = Timespec::from_str("05:53amUTCNOV4,2024");
-
-            assert_eq!(
-                Ok(Timespec::TimeDate {
-                    time: Time::WallclockHourMinuteTimezone {
-                        clock: WallClockHour(NonZero::new(5).expect("valid")),
-                        minute: Minute(53),
-                        am: AmPm::Am,
-                        timezone: TimezoneName("UTC".to_owned())
-                    },
-                    date: Date::MontDayYear {
-                        month_name: Month(10),
-                        day_number: DayNumber(NonZero::new(4).expect("valid")),
-                        year_number: YearNumber(2024)
-                    }
-                }),
-                actual
-            )
-        }
-
-        #[test]
-        fn timespec_time_date_harder_plus_increment() {
-            let actual = Timespec::from_str("05:53amUTCNOV4,2024+1day");
-
-            assert_eq!(
-                Ok(Timespec::TimeDateIncrement {
-                    time: Time::WallclockHourMinuteTimezone {
-                        clock: WallClockHour(NonZero::new(5).expect("valid")),
-                        minute: Minute(53),
-                        am: AmPm::Am,
-                        timezone: TimezoneName("UTC".to_owned())
-                    },
-                    date: Date::MontDayYear {
-                        month_name: Month(10),
-                        day_number: DayNumber(NonZero::new(4).expect("valid")),
-                        year_number: YearNumber(2024)
-                    },
-                    increment: Increment::Plus {
-                        number: 1,
-                        period: IncPeriod::Day
-                    }
-                }),
-                actual
-            )
-        }
-
-        #[test]
-        fn timespec_time_date_harder_to_date_time() {
-            let timespec = Timespec::TimeDate {
-                time: Time::WallclockHourMinute {
-                    clock: WallClockHour(NonZero::new(5).expect("valid")),
-                    minute: Minute(53),
-                    am: AmPm::Am,
-                },
-                date: Date::MontDayYear {
-                    month_name: Month(10),
-                    day_number: DayNumber(NonZero::new(4).expect("valid")),
-                    year_number: YearNumber(3000),
-                },
-            };
-
-            // No timezone suffix ⇒ interpreted in the local timezone.
-            let naive = NaiveDateTime::new(
-                NaiveDate::from_ymd_opt(3000, 11, 4).unwrap(),
-                NaiveTime::from_hms_opt(5, 53, 0).unwrap(),
-            );
-            let expected = Local
-                .from_local_datetime(&naive)
-                .single()
-                .unwrap()
-                .with_timezone(&Utc);
-
-            assert_eq!(Some(expected), timespec.to_date_time())
-        }
-
-        #[test]
-        fn timespec_time_date_harder_plus_increment_to_date_time() {
-            let timespec = Timespec::TimeDateIncrement {
-                time: Time::WallclockHourMinute {
-                    clock: WallClockHour(NonZero::new(5).expect("valid")),
-                    minute: Minute(53),
-                    am: AmPm::Am,
-                },
-                date: Date::MontDayYear {
-                    month_name: Month(10),
-                    day_number: DayNumber(NonZero::new(4).expect("valid")),
-                    year_number: YearNumber(3000),
-                },
-                increment: Increment::Plus {
-                    number: 1,
-                    period: IncPeriod::Day,
-                },
-            };
-
-            // No timezone suffix ⇒ local interpretation, plus a 1-day increment.
-            let naive = NaiveDateTime::new(
-                NaiveDate::from_ymd_opt(3000, 11, 4).unwrap(),
-                NaiveTime::from_hms_opt(5, 53, 0).unwrap(),
-            );
-            let expected = Local
-                .from_local_datetime(&naive)
-                .single()
-                .unwrap()
-                .with_timezone(&Utc)
-                + chrono::TimeDelta::days(1);
-
-            assert_eq!(Some(expected), timespec.to_date_time())
-        }
-
-        #[test]
-        fn timespec_to_date_time_wallclock_hour_minute_with_timezone() {
-            let timespec = Timespec::TimeDate {
-                time: Time::WallclockHourMinuteTimezone {
-                    clock: WallClockHour(NonZero::new(5).expect("valid")),
-                    minute: Minute(53),
-                    am: AmPm::Am,
-                    timezone: TimezoneName("UTC".to_owned()),
-                },
-                date: Date::MontDayYear {
-                    month_name: Month(10),
-                    day_number: DayNumber(NonZero::new(4).expect("valid")),
-                    year_number: YearNumber(3000),
-                },
-            };
-
-            // UTC suffix ⇒ the absolute instant is exactly the wall clock in UTC.
-            let expected = DateTime::parse_from_rfc3339("3000-11-04T05:53:00Z")
-                .expect("expected is valid")
-                .to_utc();
-
-            assert_eq!(Some(expected), timespec.to_date_time())
-        }
-
-        #[test]
-        fn timespec_to_date_time_wallclock_hour_with_timezone() {
-            let timespec = Timespec::TimeDate {
-                time: Time::WallclockHourTimezone {
-                    clock: WallClock {
-                        hour: NonZero::new(5).expect("valid"),
-                        minutes: 53,
-                    },
-                    am: AmPm::Am,
-                    timezone: TimezoneName("UTC".to_owned()),
-                },
-                date: Date::MontDayYear {
-                    month_name: Month(10),
-                    day_number: DayNumber(NonZero::new(4).expect("valid")),
-                    year_number: YearNumber(3000),
-                },
-            };
-
-            // UTC suffix ⇒ the absolute instant is exactly the wall clock in UTC.
-            let expected = DateTime::parse_from_rfc3339("3000-11-04T05:53:00Z")
-                .expect("expected is valid")
-                .to_utc();
-
-            assert_eq!(Some(expected), timespec.to_date_time())
-        }
-
-        #[test]
-        fn timespec_to_date_time_hr24clock_hour_minute_with_timezone() {
-            let timespec = Timespec::TimeDate {
-                time: Time::Hr24clockHourMinuteTimezone {
-                    hour: Hr24ClockHour(5),
-                    minute: Minute(53),
-
-                    timezone: TimezoneName("UTC".to_owned()),
-                },
-                date: Date::MontDayYear {
-                    month_name: Month(10),
-                    day_number: DayNumber(NonZero::new(4).expect("valid")),
-                    year_number: YearNumber(3000),
-                },
-            };
-
-            // UTC suffix ⇒ the absolute instant is exactly the wall clock in UTC.
-            let expected = DateTime::parse_from_rfc3339("3000-11-04T05:53:00Z")
-                .expect("expected is valid")
-                .to_utc();
-
-            assert_eq!(Some(expected), timespec.to_date_time())
-        }
-
-        #[test]
-        fn timespec_to_date_time_hr24clock_hour_with_timezone() {
-            let timespec = Timespec::TimeDate {
-                time: Time::Hr24clockHourTimezone {
-                    hr24_clock: Hr24Clock([5, 53]),
-                    timezone: TimezoneName("UTC".to_owned()),
-                },
-                date: Date::MontDayYear {
-                    month_name: Month(10),
-                    day_number: DayNumber(NonZero::new(4).expect("valid")),
-                    year_number: YearNumber(3000),
-                },
-            };
-
-            // UTC suffix ⇒ the absolute instant is exactly the wall clock in UTC.
-            let expected = DateTime::parse_from_rfc3339("3000-11-04T05:53:00Z")
-                .expect("expected is valid")
-                .to_utc();
-
-            assert_eq!(Some(expected), timespec.to_date_time())
-        }
-
-        #[test]
-        fn timezone_name_accepts_utc_case_insensitively() {
-            assert_eq!(
-                TimezoneName::from_str("utc"),
-                Ok(TimezoneName("UTC".to_owned()))
-            );
-            assert_eq!(
-                TimezoneName::from_str("UtC"),
-                Ok(TimezoneName("UTC".to_owned()))
-            );
-            assert!(TimezoneName::from_str("Not/AZone").is_err());
-        }
-
-        #[test]
-        fn timespec_lowercase_utc_suffix_is_absolute() {
-            // A lowercase `utc` suffix is honored, and the instant is exactly the
-            // wall clock in UTC regardless of the host timezone (audit #A6).
-            let ts = Timespec::from_str("1800utcNOV4,3000").unwrap();
-            let expected = DateTime::parse_from_rfc3339("3000-11-04T18:00:00Z")
-                .unwrap()
-                .to_utc();
-            assert_eq!(Some(expected), ts.to_date_time());
-        }
-    }
-}
-
-mod tokens {
-    use std::{num::NonZero, str::FromStr};
-
-    use chrono_tz::Tz;
-
-    #[derive(Debug, PartialEq)]
-    pub enum TokenParsingError {
-        H24HourParsing {
-            err: std::num::ParseIntError,
-            input: String,
-        },
-        H24HourOverflow(&'static str),
-        H24HourPatternNotFound(String),
-        WallClockParsing {
-            err: std::num::ParseIntError,
-            input: String,
-        },
-        WallClockOverflow(&'static str),
-        WallClockPatternNotFound(String),
-        MinuteParsing {
-            err: std::num::ParseIntError,
-            input: String,
-        },
-        MinuteOverflow,
-        DayNumberParsing {
-            err: std::num::ParseIntError,
-            input: String,
-        },
-        DayNumberOverflow,
-        YearNumberParsing {
-            err: std::num::ParseIntError,
-            input: String,
-        },
-        YearNumberInvalid,
-        TimezonePatternNotFound(String),
-        MonthPatternNotFound(String),
-        DayOfWeekPatternNotFound(String),
-        AmPmPatternNotFound(String),
-    }
-
-    impl std::fmt::Display for TokenParsingError {
-        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            match self {
-                TokenParsingError::H24HourParsing { err: _, input } => {
-                    write!(f, "Failed to parse `hr24clock_hour` token in `{input}`")
-                }
-                TokenParsingError::H24HourOverflow(who) => write!(
-                    f,
-                    "Failed to parse `hr24clock_hour` token due overflow in `{who}`"
-                ),
-                TokenParsingError::H24HourPatternNotFound(input) => {
-                    write!(f, "Failed to find `hr24clock_hour` token in `{input}`")
-                }
-                TokenParsingError::WallClockParsing { err: _, input } => {
-                    write!(f, "Failed to parse `wallclock_hour` token in `{input}`")
-                }
-                TokenParsingError::WallClockOverflow(who) => write!(
-                    f,
-                    "Failed to parse `wallclock_hour` token due overflow in `{who}`"
-                ),
-                TokenParsingError::WallClockPatternNotFound(input) => {
-                    write!(f, "Failed to find `wallclock_hour` token in `{input}`")
-                }
-                TokenParsingError::MinuteParsing { err: _, input } => {
-                    write!(f, "Failed to parse `minute` token in `{input}`")
-                }
-                TokenParsingError::MinuteOverflow => {
-                    write!(f, "Failed to parse `minute` token due overflow")
-                }
-                TokenParsingError::DayNumberParsing { err: _, input } => {
-                    write!(f, "Failed to parse `day_number` token in `{input}`")
-                }
-                TokenParsingError::DayNumberOverflow => {
-                    write!(f, "Failed to parse `day_number` token due overflow")
-                }
-                TokenParsingError::YearNumberParsing { err: _, input } => {
-                    write!(f, "Failed to parse `year_number` token in `{input}`")
-                }
-                TokenParsingError::YearNumberInvalid => write!(
-                    f,
-                    "Failed to parse `year_number` token. Year should be 4 digit number"
-                ),
-                TokenParsingError::TimezonePatternNotFound(input) => {
-                    write!(f, "Failed to find `timezone_name` token in `{input}`")
-                }
-                TokenParsingError::MonthPatternNotFound(input) => {
-                    write!(f, "Failed to find `month_name` token in `{input}`")
-                }
-                TokenParsingError::DayOfWeekPatternNotFound(input) => {
-                    write!(f, "Failed to find `day_of_week` token in `{input}`")
-                }
-                TokenParsingError::AmPmPatternNotFound(input) => {
-                    write!(f, "Failed to find `am_pm` token in `{input}`")
-                }
-            }
-        }
-    }
-
-    /// An `Hr24clockHour` is a one, two, or four-digit number. A one-digit
-    /// or two-digit number constitutes an `Hr24clockHour`. An `Hr24clockHour`
-    /// may be any of the single digits `[0,9]`, or may be double digits, ranging
-    /// from `[00,23]`. If an `Hr24clockHour` is a four-digit number, the
-    /// first two digits shall be a valid `Hr24clockHour`, while the last two
-    /// represent the number of minutes, from `[00,59]`.
-    #[derive(Debug, PartialEq)]
-    pub struct Hr24Clock(pub(crate) [u8; 2]);
-
-    #[cfg(test)]
-    impl Hr24Clock {
-        pub fn into_inner(self) -> [u8; 2] {
-            self.0
-        }
-    }
-
-    impl FromStr for Hr24Clock {
-        type Err = TokenParsingError;
-
-        fn from_str(s: &str) -> Result<Self, Self::Err> {
-            let chars_count = s.chars().count();
-
-            let result = match chars_count {
-                1 | 2 => {
-                    let hour =
-                        u8::from_str(s).map_err(|err| TokenParsingError::H24HourParsing {
-                            err,
-                            input: s.to_owned(),
-                        })?;
-                    if hour > 23 {
-                        Err(TokenParsingError::H24HourOverflow("hour"))?
-                    }
-
-                    [hour, 0]
-                }
-                4 => {
-                    let hour = &s[..2];
-                    let minutes = &s[2..];
-
-                    let hour =
-                        u8::from_str(hour).map_err(|err| TokenParsingError::H24HourParsing {
-                            err,
-                            input: s.to_owned(),
-                        })?;
-                    let minutes =
-                        u8::from_str(minutes).map_err(|err| TokenParsingError::H24HourParsing {
-                            err,
-                            input: s.to_owned(),
-                        })?;
-
-                    if hour > 23 {
-                        Err(TokenParsingError::H24HourOverflow("hour"))?
-                    }
-
-                    if minutes > 59 {
-                        Err(TokenParsingError::H24HourOverflow("minute"))?
-                    }
-
-                    [hour, minutes]
-                }
-                _ => Err(TokenParsingError::H24HourPatternNotFound(s.to_owned()))?,
-            };
-
-            Ok(Self(result))
-        }
-    }
-
-    #[derive(Debug, PartialEq)]
-    pub struct Hr24ClockHour(pub(crate) u8);
-
-    impl FromStr for Hr24ClockHour {
-        type Err = TokenParsingError;
-
-        fn from_str(s: &str) -> Result<Self, Self::Err> {
-            let number = u8::from_str(s).map_err(|err| TokenParsingError::H24HourParsing {
-                err,
-                input: s.to_owned(),
-            })?;
-
-            if number > 23 {
-                Err(TokenParsingError::H24HourOverflow("hour"))?
-            }
-
-            Ok(Self(number))
-        }
-    }
-
-    /// A `WallclockHour` is a one, two-digit, or four-digit number.
-    /// A one-digit or two-digit number constitutes a `WallclockHour`.
-    /// A `WallclockHour` may be any of the single digits `[1..=9]`, or may
-    /// be double digits, ranging from `[01..=12]`. If a `WallclockHour`
-    /// is a four-digit number, the first two digits shall be a valid
-    /// `WallclockHour`, while the last two represent the number of
-    /// minutes, from `[00..=59]`.
-    #[derive(Debug, PartialEq)]
-    pub struct WallClock {
-        pub(crate) hour: NonZero<u8>,
-        pub(crate) minutes: u8,
-    }
-
-    #[cfg(test)]
-    impl WallClock {
-        pub fn into_inner(self) -> (NonZero<u8>, u8) {
-            (self.hour, self.minutes)
-        }
-    }
-
-    impl FromStr for WallClock {
-        type Err = TokenParsingError;
-
-        fn from_str(s: &str) -> Result<Self, Self::Err> {
-            let chars_count = s.chars().count();
-
-            let result = match chars_count {
-                1 | 2 => {
-                    let hour = NonZero::<u8>::from_str(s).map_err(|err| {
-                        TokenParsingError::WallClockParsing {
-                            err,
-                            input: s.to_owned(),
-                        }
-                    })?;
-
-                    if hour.get() > 23 {
-                        Err(TokenParsingError::WallClockOverflow("hour"))?
-                    }
-
-                    Self { hour, minutes: 0 }
-                }
-                4 => {
-                    let hour = &s[..2];
-                    let minutes = &s[2..];
-
-                    let hour = NonZero::<u8>::from_str(hour).map_err(|err| {
-                        TokenParsingError::WallClockParsing {
-                            err,
-                            input: s.to_owned(),
-                        }
-                    })?;
-                    let minutes = u8::from_str(minutes).map_err(|err| {
-                        TokenParsingError::WallClockParsing {
-                            err,
-                            input: s.to_owned(),
-                        }
-                    })?;
-
-                    if hour.get() > 23 {
-                        Err(TokenParsingError::WallClockOverflow("hour"))?
-                    }
-
-                    if minutes > 59 {
-                        Err(TokenParsingError::WallClockOverflow("minute"))?
-                    }
-
-                    Self { hour, minutes }
-                }
-                _ => Err(TokenParsingError::WallClockPatternNotFound(s.to_owned()))?,
-            };
-
-            Ok(result)
-        }
-    }
-
-    #[derive(Debug, PartialEq)]
-    pub struct WallClockHour(pub(crate) NonZero<u8>);
-
-    impl FromStr for WallClockHour {
-        type Err = TokenParsingError;
-
-        fn from_str(s: &str) -> Result<Self, Self::Err> {
-            let number =
-                NonZero::from_str(s).map_err(|err| TokenParsingError::WallClockParsing {
-                    err,
-                    input: s.to_owned(),
-                })?;
-
-            if number.get() > 12 {
-                Err(TokenParsingError::WallClockOverflow("hour"))?
-            }
-
-            Ok(Self(number))
-        }
-    }
-
-    /// A `Minute` is a one or two-digit number whose value
-    /// can be `[0..=9]` or` [00..=59]`.
-    #[derive(Debug, PartialEq)]
-    pub struct Minute(pub(crate) u8);
-
-    #[cfg(test)]
-    impl Minute {
-        pub fn into_inner(self) -> u8 {
-            self.0
-        }
-    }
-
-    impl FromStr for Minute {
-        type Err = TokenParsingError;
-
-        fn from_str(s: &str) -> Result<Self, Self::Err> {
-            let minute = u8::from_str(s).map_err(|err| TokenParsingError::MinuteParsing {
-                err,
-                input: s.to_owned(),
-            })?;
-
-            if minute > 59 {
-                Err(TokenParsingError::MinuteOverflow)?
-            }
-
-            Ok(Self(minute))
-        }
-    }
-
-    #[derive(Debug, PartialEq)]
-    pub struct DayNumber(pub(crate) NonZero<u8>);
-
-    impl FromStr for DayNumber {
-        type Err = TokenParsingError;
-
-        fn from_str(s: &str) -> Result<Self, Self::Err> {
-            let number =
-                NonZero::from_str(s).map_err(|err| TokenParsingError::DayNumberParsing {
-                    err,
-                    input: s.to_owned(),
-                })?;
-
-            if number.get() > 31 {
-                Err(TokenParsingError::DayNumberOverflow)?;
-            }
-
-            Ok(Self(number))
-        }
-    }
-
-    /// A `YearNumber` is a four-digit number representing the year A.D., in
-    /// which the at_job is to be run.
-    #[derive(Debug, PartialEq)]
-    pub struct YearNumber(pub(crate) u16);
-
-    impl FromStr for YearNumber {
-        type Err = TokenParsingError;
-
-        fn from_str(s: &str) -> Result<Self, Self::Err> {
-            let year = u16::from_str(s).map_err(|err| TokenParsingError::YearNumberParsing {
-                err,
-                input: s.to_owned(),
-            })?;
-            if !(1970..=9999).contains(&year) {
-                // it should be 4 number, so yeah...
-                Err(TokenParsingError::YearNumberInvalid)?
-            }
-
-            Ok(Self(year))
-        }
-    }
-
-    /// The name of an optional timezone suffix to the time field, in an
-    /// implementation-defined format.
-    #[derive(Debug, PartialEq)]
-    pub struct TimezoneName(pub(crate) String);
-
-    impl FromStr for TimezoneName {
-        type Err = TokenParsingError;
-
-        fn from_str(s: &str) -> Result<Self, Self::Err> {
-            // POSIX mandates that `utc` be recognized case-insensitively; any
-            // other IANA timezone name chrono-tz knows is also accepted (audit
-            // #A6). Anything else is not a timezone suffix.
-            if s.is_empty() {
-                return Err(TokenParsingError::TimezonePatternNotFound(s.to_owned()));
-            }
-            if s.eq_ignore_ascii_case("utc") {
-                return Ok(Self("UTC".to_owned()));
-            }
-            match s.parse::<Tz>() {
-                Ok(_) => Ok(Self(s.to_owned())),
-                Err(_) => Err(TokenParsingError::TimezonePatternNotFound(s.to_owned())),
-            }
-        }
-    }
-
-    impl TimezoneName {
-        /// Resolve the suffix to a concrete timezone (audit #A6).
-        pub fn to_timezone(&self) -> Option<Tz> {
-            if self.0.eq_ignore_ascii_case("utc") {
-                return Some(chrono_tz::UTC);
-            }
-            self.0.parse::<Tz>().ok()
-        }
-    }
-
-    /// One of the values from the mon or abmon keywords in the LC_TIME
-    /// locale category.
-    #[derive(Debug, PartialEq)]
-    pub struct Month(pub(crate) u8);
-
-    impl FromStr for Month {
-        type Err = TokenParsingError;
-
-        fn from_str(s: &str) -> Result<Self, Self::Err> {
-            let number = match s {
-                "JAN" => 0,
-                "FEB" => 1,
-                "MAR" => 2,
-                "APR" => 3,
-                "MAY" => 4,
-                "JUN" => 5,
-                "JUL" => 6,
-                "AUG" => 7,
-                "SEP" => 8,
-                "OCT" => 9,
-                "NOV" => 10,
-                "DEC" => 11,
-                _ => Err(TokenParsingError::MonthPatternNotFound(s.to_owned()))?,
-            };
-
-            Ok(Self(number))
-        }
-    }
-
-    /// One of the values from the day or abday keywords in the LC_TIME
-    /// locale category.
-    #[derive(Debug, PartialEq)]
-    pub struct DayOfWeek(pub(crate) chrono::Weekday);
-
-    impl FromStr for DayOfWeek {
-        type Err = TokenParsingError;
-
-        fn from_str(s: &str) -> Result<Self, Self::Err> {
-            let day = match s {
-                "SUN" => chrono::Weekday::Sun,
-                "MON" => chrono::Weekday::Mon,
-                "TUE" => chrono::Weekday::Tue,
-                "WED" => chrono::Weekday::Wed,
-                "THU" => chrono::Weekday::Thu,
-                "FRI" => chrono::Weekday::Fri,
-                "SAT" => chrono::Weekday::Sat,
-                _ => Err(TokenParsingError::DayOfWeekPatternNotFound(s.to_owned()))?,
-            };
-
-            Ok(Self(day))
-        }
-    }
-
-    /// One of the values from the am_pm keyword in the LC_TIME locale
-    /// category.
-    #[derive(Debug, PartialEq, Clone, Copy)]
-    pub enum AmPm {
-        Am,
-        Pm,
-    }
-
-    impl FromStr for AmPm {
-        type Err = TokenParsingError;
-
-        fn from_str(s: &str) -> Result<Self, Self::Err> {
-            Ok(match s.to_lowercase().as_str() {
-                "am" => Self::Am,
-                "pm" => Self::Pm,
-                _ => Err(TokenParsingError::AmPmPatternNotFound(s.to_owned()))?,
+        /// The absolute instant the timespec names.
+        pub fn to_date_time(&self) -> Result<DateTime<Utc>, Error> {
+            self.evaluate().ok_or(Error {
+                kind: ErrorKind::OutOfRange,
+                rest: String::new(),
             })
         }
+
+        fn evaluate(&self) -> Option<DateTime<Utc>> {
+            match self {
+                Timespec::Now(increment) => match increment {
+                    None => Some(Utc::now()),
+                    Some(inc) => Utc::now().checked_add_signed(inc.to_duration()?),
+                },
+                Timespec::At {
+                    time,
+                    date: None,
+                    increment,
+                } => {
+                    // A bare time is today if it is still to come, else
+                    // tomorrow.
+                    let today = Local::now().date_naive();
+                    let mut when = zone_resolve(NaiveDateTime::new(today, time.clock), time.zone)?;
+                    if when <= Utc::now() {
+                        let tomorrow = today.checked_add_days(Days::new(1))?;
+                        when = zone_resolve(NaiveDateTime::new(tomorrow, time.clock), time.zone)?;
+                    }
+                    match increment {
+                        None => Some(when),
+                        Some(inc) => when.checked_add_signed(inc.to_duration()?),
+                    }
+                }
+                Timespec::At {
+                    time,
+                    date: Some(date),
+                    increment,
+                } => {
+                    let day = date.to_naive_date()?;
+                    let mut when = zone_resolve(NaiveDateTime::new(day, time.clock), time.zone)?;
+                    if let Some(inc) = increment {
+                        when = when.checked_add_signed(inc.to_duration()?)?;
+                    }
+                    if when < Utc::now() {
+                        when = when.checked_add_months(chrono::Months::new(12))?;
+                    }
+                    Some(when)
+                }
+            }
+        }
     }
 
     #[cfg(test)]
-    mod test {
+    mod tests {
         use super::*;
 
-        #[test]
-        fn hour24_empty_char() {
-            let actual = Hr24Clock::from_str("").map(Hr24Clock::into_inner);
+        fn at(hour: u32, minute: u32) -> Time {
+            Time {
+                clock: NaiveTime::from_hms_opt(hour, minute, 0).unwrap(),
+                zone: None,
+            }
+        }
 
+        fn time_only(input: &str) -> Time {
+            match parse(input) {
+                Ok(Timespec::At {
+                    time,
+                    date: None,
+                    increment: None,
+                }) => time,
+                other => panic!("{input:?}: expected a bare time, got {other:?}"),
+            }
+        }
+
+        fn kind_of(input: &str) -> ErrorKind {
+            parse(input)
+                .expect_err(&format!("{input:?} must be rejected"))
+                .kind()
+        }
+
+        #[test]
+        fn hr24_clock_forms() {
+            assert_eq!(time_only("1"), at(1, 0));
+            assert_eq!(time_only("0"), at(0, 0));
+            assert_eq!(time_only("23"), at(23, 0));
+            assert_eq!(time_only("1453"), at(14, 53));
+            assert_eq!(time_only("0000"), at(0, 0));
+            assert_eq!(time_only("14:53"), at(14, 53));
+            assert_eq!(time_only("8 :15"), at(8, 15));
+            assert_eq!(time_only("8:5"), at(8, 5));
+        }
+
+        #[test]
+        fn hr24_clock_ranges() {
+            assert_eq!(kind_of("24"), ErrorKind::BadHour);
+            assert_eq!(kind_of("2400"), ErrorKind::BadHour);
+            assert_eq!(kind_of("2360"), ErrorKind::BadMinute);
+            assert_eq!(kind_of("12:60"), ErrorKind::BadMinute);
+            assert_eq!(kind_of("12:123"), ErrorKind::BadMinute);
+            assert_eq!(kind_of("123"), ErrorKind::ExpectedTime);
+            assert_eq!(kind_of("12345"), ErrorKind::ExpectedTime);
+        }
+
+        #[test]
+        fn wallclock_twelve_is_the_first_hour_of_its_half() {
+            assert_eq!(time_only("12am"), at(0, 0));
+            assert_eq!(time_only("12pm"), at(12, 0));
+            assert_eq!(time_only("12:30am"), at(0, 30));
+            assert_eq!(time_only("1230pm"), at(12, 30));
+            assert_eq!(time_only("1am"), at(1, 0));
+            assert_eq!(time_only("11pm"), at(23, 0));
+            assert_eq!(time_only("0815am"), at(8, 15));
+            assert_eq!(time_only("5 PM"), at(17, 0));
+        }
+
+        #[test]
+        fn wallclock_hour_is_one_to_twelve() {
+            assert_eq!(kind_of("13am"), ErrorKind::BadHour);
+            assert_eq!(kind_of("0am"), ErrorKind::BadHour);
+            assert_eq!(kind_of("00:30pm"), ErrorKind::BadHour);
+            assert_eq!(kind_of("2300pm"), ErrorKind::BadHour);
+        }
+
+        #[test]
+        fn keywords_ignore_case() {
+            assert_eq!(time_only("NOON"), at(12, 0));
+            assert_eq!(time_only("Midnight"), at(0, 0));
+            assert_eq!(parse("NOW"), Ok(Timespec::Now(None)));
+        }
+
+        #[test]
+        fn timezone_suffix() {
+            let utc = Some(chrono_tz::UTC);
+            assert_eq!(time_only("1453utc").zone, utc);
+            assert_eq!(time_only("14:53 UTC").zone, utc);
+            assert_eq!(time_only("5pmUtC").zone, utc);
             assert_eq!(
-                Err(TokenParsingError::H24HourPatternNotFound("".to_owned())),
-                actual
-            )
+                time_only("9am America/New_York").zone,
+                Some(chrono_tz::America::New_York)
+            );
+            assert_eq!(kind_of("14 Not/AZone"), ErrorKind::Trailing);
         }
 
         #[test]
-        fn hour24_single_char_ok() {
-            for value in 0..=9 {
-                let actual = Hr24Clock::from_str(&value.to_string()).map(Hr24Clock::into_inner);
-
-                assert_eq!(Ok([value, 0,]), actual)
-            }
-        }
-
-        #[test]
-        fn hour24_single_char_not_a_number() {
-            let actual = Hr24Clock::from_str("a").map(Hr24Clock::into_inner);
-
-            assert!(actual.is_err())
-        }
-
-        #[test]
-        fn hour24_two_chars_ok() {
-            for hour in 10..23 {
-                let actual = Hr24Clock::from_str(&hour.to_string()).map(Hr24Clock::into_inner);
-
-                assert_eq!(Ok([hour, 0]), actual)
-            }
-        }
-
-        #[test]
-        fn hour24_two_chars_out_of_range() {
-            let actual = Hr24Clock::from_str("24").map(Hr24Clock::into_inner);
-
-            assert_eq!(Err(TokenParsingError::H24HourOverflow("hour")), actual)
-        }
-
-        #[test]
-        fn hour24_two_chars_not_a_number() {
-            let actual = Hr24Clock::from_str("aa").map(Hr24Clock::into_inner);
-
-            assert!(actual.is_err())
-        }
-
-        #[test]
-        fn hour24_four_chars() {
-            for hour in 10..23 {
-                for minute in 0..10 {
-                    let actual =
-                        Hr24Clock::from_str(&format!("{hour}0{minute}")).map(Hr24Clock::into_inner);
-
-                    assert_eq!(Ok([hour, minute]), actual)
-                }
-
-                for minute in 10..=59 {
-                    let actual =
-                        Hr24Clock::from_str(&format!("{hour}{minute}")).map(Hr24Clock::into_inner);
-
-                    assert_eq!(Ok([hour, minute]), actual)
-                }
-            }
-        }
-
-        #[test]
-        fn hour24_four_chars_out_of_range() {
-            let actual = Hr24Clock::from_str("2400").map(Hr24Clock::into_inner);
-
-            assert_eq!(Err(TokenParsingError::H24HourOverflow("hour")), actual);
-
-            let actual = Hr24Clock::from_str("2360").map(Hr24Clock::into_inner);
-
-            assert_eq!(Err(TokenParsingError::H24HourOverflow("minute")), actual);
-        }
-
-        #[test]
-        fn hour24_four_chars_not_a_number() {
-            let actual = Hr24Clock::from_str("aaaa").map(Hr24Clock::into_inner);
-
-            assert!(actual.is_err())
-        }
-
-        #[test]
-        fn wallclock_hour_empty_char() {
-            let actual = WallClock::from_str("").map(WallClock::into_inner);
-
+        fn dates() {
+            let date = |input: &str| match parse(input) {
+                Ok(Timespec::At { date, .. }) => date,
+                other => panic!("{input:?}: {other:?}"),
+            };
+            let month_day = |month, day, year| Some(Date::MonthDay { month, day, year });
+            assert_eq!(date("noon jan 24"), month_day(Month::January, 24, None));
+            assert_eq!(date("noon January 24"), month_day(Month::January, 24, None));
             assert_eq!(
-                Err(TokenParsingError::WallClockPatternNotFound("".to_owned())),
-                actual
-            )
+                date("noon NOV4,2100"),
+                month_day(Month::November, 4, Some(2100))
+            );
+            assert_eq!(
+                date("noon nov 4 , 2100"),
+                month_day(Month::November, 4, Some(2100))
+            );
+            assert_eq!(date("noon MAY 1"), month_day(Month::May, 1, None));
+            assert_eq!(date("noon friday"), Some(Date::Weekday(Weekday::Fri)));
+            assert_eq!(date("noon FRI"), Some(Date::Weekday(Weekday::Fri)));
+            assert_eq!(date("noon Today"), Some(Date::Today));
+            assert_eq!(date("noon tomorrow"), Some(Date::Tomorrow));
+            assert_eq!(date("noon"), None);
         }
 
         #[test]
-        fn wallclock_hour_single_char_ok() {
-            for value in 1..=9 {
-                let actual = WallClock::from_str(&value.to_string()).map(WallClock::into_inner);
-
-                assert_eq!(
-                    Ok((NonZero::new(value).expect("not a zero"), 0_u8,)),
-                    actual
-                )
-            }
+        fn bad_dates() {
+            assert_eq!(kind_of("noon jan"), ErrorKind::BadDay);
+            assert_eq!(kind_of("noon jan 0"), ErrorKind::BadDay);
+            assert_eq!(kind_of("noon jan 32"), ErrorKind::BadDay);
+            assert_eq!(kind_of("noon jan 1,21"), ErrorKind::BadYear);
+            assert_eq!(kind_of("noon jan 1,"), ErrorKind::BadYear);
+            assert_eq!(kind_of("noon thursdays"), ErrorKind::Trailing);
         }
 
         #[test]
-        fn wallclock_hour_single_char_not_a_number() {
-            let actual = WallClock::from_str("a").map(WallClock::into_inner);
-
-            assert!(actual.is_err())
+        fn increments() {
+            let inc = |input: &str| match parse(input) {
+                Ok(Timespec::At { increment, .. }) | Ok(Timespec::Now(increment)) => increment,
+                other => panic!("{input:?}: {other:?}"),
+            };
+            let plus = |count, period| Some(Increment { count, period });
+            assert_eq!(inc("now + 1 day"), plus(1, Period::Day));
+            assert_eq!(inc("now+12DAYS"), plus(12, Period::Day));
+            assert_eq!(inc("now next week"), plus(1, Period::Week));
+            assert_eq!(inc("noon + 1 minute"), plus(1, Period::Minute));
+            assert_eq!(inc("noon tomorrow + 2 hours"), plus(2, Period::Hour));
+            assert_eq!(inc("noon next month"), plus(1, Period::Month));
+            assert_eq!(inc("noon +1years"), plus(1, Period::Year));
         }
 
         #[test]
-        fn wallclock_hour_two_chars_ok() {
-            for hour in 10..23 {
-                let actual = WallClock::from_str(&hour.to_string()).map(WallClock::into_inner);
-
-                assert_eq!(Ok((NonZero::new(hour).expect("not a zero"), 0)), actual)
-            }
+        fn bad_increments() {
+            assert_eq!(kind_of("now + day"), ErrorKind::BadIncrement);
+            assert_eq!(kind_of("now + 3 fortnights"), ErrorKind::ExpectedPeriod);
+            assert_eq!(kind_of("now next"), ErrorKind::ExpectedPeriod);
+            assert_eq!(kind_of("now + 99999999999 days"), ErrorKind::BadIncrement);
         }
 
+        /// Every spelling in EXAMPLES item 5 of the POSIX `at` page, plus
+        /// item 1's, parse to what they say.
         #[test]
-        fn wallclock_hour_two_chars_out_of_range() {
-            let actual = WallClock::from_str("24").map(WallClock::into_inner);
+        fn posix_examples() {
+            let spec = |input: &str| parse(input).unwrap_or_else(|e| panic!("{input:?}: {e}"));
 
-            assert_eq!(Err(TokenParsingError::WallClockOverflow("hour")), actual)
-        }
-
-        #[test]
-        fn wallclock_hour_two_chars_not_a_number() {
-            let actual = WallClock::from_str("aa").map(WallClock::into_inner);
-
-            assert!(actual.is_err())
-        }
-
-        #[test]
-        fn wallclock_hour_four_chars() {
-            for hour in 10..23 {
-                for minute in 0..10 {
-                    let actual =
-                        WallClock::from_str(&format!("{hour}0{minute}")).map(WallClock::into_inner);
-
-                    assert_eq!(
-                        Ok((NonZero::new(hour).expect("not a zero"), minute)),
-                        actual
-                    )
+            let jan24 = Some(Date::MonthDay {
+                month: Month::January,
+                day: 24,
+                year: None,
+            });
+            assert_eq!(
+                spec("0815am Jan 24"),
+                Timespec::At {
+                    time: at(8, 15),
+                    date: jan24,
+                    increment: None
                 }
+            );
+            let jan24 = Some(Date::MonthDay {
+                month: Month::January,
+                day: 24,
+                year: None,
+            });
+            assert_eq!(
+                spec("8 :15amjan24"),
+                Timespec::At {
+                    time: at(8, 15),
+                    date: jan24,
+                    increment: None
+                }
+            );
+            assert_eq!(
+                spec("now + 1day"),
+                Timespec::Now(Some(Increment {
+                    count: 1,
+                    period: Period::Day
+                }))
+            );
+            assert_eq!(
+                spec("5 pm FRIday"),
+                Timespec::At {
+                    time: at(17, 0),
+                    date: Some(Date::Weekday(Weekday::Fri)),
+                    increment: None
+                }
+            );
+            assert_eq!(
+                spec("17\n    utc+\n    30minutes"),
+                Timespec::At {
+                    time: Time {
+                        clock: NaiveTime::from_hms_opt(17, 0, 0).unwrap(),
+                        zone: Some(chrono_tz::UTC)
+                    },
+                    date: None,
+                    increment: Some(Increment {
+                        count: 30,
+                        period: Period::Minute
+                    })
+                }
+            );
+            assert_eq!(
+                spec("0730 tomorrow"),
+                Timespec::At {
+                    time: at(7, 30),
+                    date: Some(Date::Tomorrow),
+                    increment: None
+                }
+            );
+            assert_eq!(spec("2pm + 1 week"), spec("2pm next week"));
+        }
 
-                for minute in 10..=59 {
-                    let actual =
-                        WallClock::from_str(&format!("{hour}{minute}")).map(WallClock::into_inner);
+        /// The date and increment after a time are never dropped.
+        #[test]
+        fn nothing_after_the_time_is_ignored() {
+            for input in [
+                "5pm tomorrow",
+                "5pm + 1 day",
+                "12am JAN1,2100",
+                "9 tomorrow",
+            ] {
+                match parse(input) {
+                    Ok(Timespec::At {
+                        date: None,
+                        increment: None,
+                        ..
+                    }) => panic!("{input:?}: date and increment were dropped"),
+                    Ok(_) => {}
+                    Err(e) => panic!("{input:?}: {e}"),
+                }
+            }
+        }
 
-                    assert_eq!(
-                        Ok((NonZero::new(hour).expect("not a zero"), minute)),
-                        actual
-                    )
+        /// Inputs that used to slice a string out of bounds or inside a
+        /// character are diagnosed instead.
+        #[test]
+        fn malformed_input_is_an_error_not_a_panic() {
+            for input in [
+                "",
+                "5x",
+                "5:30x",
+                "é",
+                "noon€",
+                "1453 tomorrow é",
+                "+",
+                ":",
+                ",",
+                "12:",
+                "now +",
+            ] {
+                assert!(parse(input).is_err(), "{input:?} must be rejected");
+            }
+        }
+
+        /// No timezone name begins with a word that can follow a time, or the
+        /// longest-token rule would read the word as a zone.
+        #[test]
+        fn no_timezone_name_shadows_a_keyword() {
+            let words = DATE_WORDS
+                .iter()
+                .map(|(w, _)| *w)
+                .chain(PERIOD_WORDS.iter().map(|(w, _)| *w))
+                .chain(["next"]);
+            for word in words {
+                for tz in chrono_tz::TZ_VARIANTS.iter() {
+                    assert!(
+                        !starts_with_ignore_case(word, tz.name()),
+                        "timezone {} would shadow {word:?}",
+                        tz.name()
+                    );
                 }
             }
         }
 
         #[test]
-        fn wallclock_hour_four_chars_out_of_range() {
-            let actual = WallClock::from_str("2400").map(WallClock::into_inner);
-
-            assert_eq!(Err(TokenParsingError::WallClockOverflow("hour")), actual);
-
-            let actual = WallClock::from_str("2360").map(WallClock::into_inner);
-
-            assert_eq!(Err(TokenParsingError::WallClockOverflow("minute")), actual);
-        }
-
-        #[test]
-        fn wallclock_hour_four_chars_not_a_number() {
-            let actual = WallClock::from_str("aaaa").map(WallClock::into_inner);
-
-            assert!(actual.is_err())
-        }
-
-        #[test]
-        fn wallclock_hour_singe_char_zero_fails() {
-            let actual = WallClock::from_str("0").map(WallClock::into_inner);
-
-            assert!(actual.is_err())
-        }
-
-        #[test]
-        fn wallclock_hour_two_chars_zero_fails() {
-            let actual = WallClock::from_str("00").map(WallClock::into_inner);
-
-            assert!(actual.is_err())
-        }
-
-        #[test]
-        fn wallclock_hour_four_chars_zero_fails() {
-            let actual = WallClock::from_str("0035").map(WallClock::into_inner);
-
-            assert!(actual.is_err())
-        }
-
-        #[test]
-        fn minute_empty_char() {
-            let actual = Minute::from_str("").map(Minute::into_inner);
-
-            assert!(actual.is_err())
-        }
-
-        #[test]
-        fn minute_single_char_ok() {
-            for value in 1..=9 {
-                let actual = Minute::from_str(&value.to_string()).map(Minute::into_inner);
-
-                assert_eq!(Ok(value), actual)
-            }
-        }
-
-        #[test]
-        fn minute_single_char_not_a_number() {
-            let actual = Minute::from_str("a").map(Minute::into_inner);
-
-            assert!(actual.is_err())
-        }
-
-        #[test]
-        fn minute_two_chars_ok() {
-            for value in 10..=59 {
-                let actual = Minute::from_str(&value.to_string()).map(Minute::into_inner);
-
-                assert_eq!(Ok(value), actual)
-            }
-        }
-
-        #[test]
-        fn minute_two_chars_out_of_range() {
-            let actual = Minute::from_str("60").map(Minute::into_inner);
-
-            assert_eq!(Err(TokenParsingError::MinuteOverflow), actual)
-        }
-
-        #[test]
-        fn minute_two_chars_not_a_number() {
-            let actual = Minute::from_str("aa").map(Minute::into_inner);
-
-            assert!(actual.is_err())
+        fn explicit_date_evaluates_in_the_named_zone() {
+            let when = parse("1800utc NOV4,3000").unwrap().to_date_time().unwrap();
+            assert_eq!(when.to_rfc3339(), "3000-11-04T18:00:00+00:00");
+            let when = parse("5:53am utc nov 4, 3000 + 1 day")
+                .unwrap()
+                .to_date_time()
+                .unwrap();
+            assert_eq!(when.to_rfc3339(), "3000-11-05T05:53:00+00:00");
         }
     }
 }

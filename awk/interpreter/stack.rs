@@ -8,7 +8,7 @@
 //
 
 use std::cell::UnsafeCell;
-use std::marker::PhantomData;
+use std::mem::MaybeUninit;
 
 use super::array::{Array, Key, KeyIterator, ValueIndex};
 use super::value::{AwkRefType, AwkValue, AwkValueVariant};
@@ -155,63 +155,48 @@ impl From<AwkValue> for StackValue {
 pub(crate) struct CallFrame<'i> {
     pub(crate) function_name: &'i str,
     pub(crate) source_locations: &'i [SourceLocation],
-    pub(crate) bp: *mut StackValue,
-    pub(crate) sp: *mut StackValue,
+    pub(crate) bp: usize,
     pub(crate) ip: isize,
     pub(crate) instructions: &'i [OpCode],
 }
 
 /// The backing buffer of the operand stack: room for `capacity` uninitialized
-/// `StackValue` slots.  The memory is allocated but not written, so unused
-/// pages of a deep stack cost nothing.  Every initialized slot lives in the
-/// active `Stack`'s `[root_bp, sp)` range and is dropped by `Stack::drop`
-/// before `StackMemory` can be reused or dropped.
+/// `StackValue` slots.  Allocated uninitialized so unused pages of a deep
+/// stack cost nothing.  Every initialized slot lives in the active `Stack`'s
+/// `[0, sp)` range and is dropped by `Stack::drop` before `StackMemory` can
+/// be reused or dropped.
 pub(crate) struct StackMemory {
-    base: *mut StackValue,
-    capacity: usize,
+    slots: Box<[UnsafeCell<MaybeUninit<StackValue>>]>,
 }
 
 impl StackMemory {
     pub(crate) fn new(capacity: usize) -> Self {
         assert!(capacity > 0);
-        let layout = std::alloc::Layout::array::<StackValue>(capacity).expect("stack too large");
-        // SAFETY: the layout is not empty (StackValue is not zero-sized, and
-        // capacity is positive).
-        let base = unsafe { std::alloc::alloc(layout) }.cast::<StackValue>();
-        if base.is_null() {
-            std::alloc::handle_alloc_error(layout);
-        }
-        Self { base, capacity }
-    }
-}
-
-impl Drop for StackMemory {
-    fn drop(&mut self) {
-        // SAFETY: `Stack` borrows `StackMemory` mutably and drops every live
-        // element in `[root_bp, sp)` in its own `Drop` impl before this runs.
-        unsafe {
-            let layout = std::alloc::Layout::array::<StackValue>(self.capacity).unwrap();
-            std::alloc::dealloc(self.base.cast(), layout);
-        }
+        // SAFETY: `UnsafeCell<MaybeUninit<StackValue>>` requires no
+        // initialization (every byte pattern is valid for `MaybeUninit`).
+        let slots = unsafe {
+            Box::<[UnsafeCell<MaybeUninit<StackValue>>]>::new_uninit_slice(capacity).assume_init()
+        };
+        Self { slots }
     }
 }
 
 /// # Invariants
-/// - `root_bp`, `bp`, `sp`, and `stack_end` are pointers into the same
-///   contiguously allocated `StackMemory` buffer, with `root_bp <= bp <= sp <= stack_end`
-/// - slots in `[root_bp, sp)` are initialized `StackValue`s
-/// - slots in `[sp, stack_end)` are uninitialized
+/// - `0 <= bp <= sp <= slots.len()`
+/// - slots in `[0, sp)` are initialized `StackValue`s
+/// - slots in `[sp, slots.len())` are uninitialized
+/// - `slots` is held as a shared slice `&'s [UnsafeCell<...>]` so pushing or
+///   popping at `sp` never invalidates raw pointers to `StackValue::Value`
+///   slots below `sp` under Stacked Borrows
 pub(crate) struct Stack<'i, 's> {
     pub(crate) current_function_name: &'i str,
     pub(crate) ip: isize,
     pub(crate) instructions: &'i [OpCode],
     pub(crate) source_locations: &'i [SourceLocation],
-    pub(crate) sp: *mut StackValue,
-    pub(crate) bp: *mut StackValue,
-    root_bp: *mut StackValue,
-    pub(crate) stack_end: *mut StackValue,
+    pub(crate) sp: usize,
+    pub(crate) bp: usize,
+    slots: &'s [UnsafeCell<MaybeUninit<StackValue>>],
     pub(crate) call_frames: Vec<CallFrame<'i>>,
-    _memory: PhantomData<&'s mut StackMemory>,
 }
 
 /// Safe interface to work with the program stack.
@@ -222,10 +207,10 @@ impl<'i, 's> Stack<'i, 's> {
     #[inline(always)]
     pub(crate) fn pop(&mut self) -> Option<StackValue> {
         if self.sp != self.bp {
-            unsafe {
-                self.sp = self.sp.sub(1);
-                Some(std::ptr::read(self.sp))
-            }
+            self.sp -= 1;
+            // SAFETY: `slots[self.sp]` was initialized by `push` and is no
+            // longer referenced by any slot above it.
+            Some(unsafe { (*self.slots[self.sp].get()).assume_init_read() })
         } else {
             None
         }
@@ -238,11 +223,11 @@ impl<'i, 's> Stack<'i, 's> {
     /// `value` has to be valid at least until the value preceding it is popped
     #[inline(always)]
     pub(crate) unsafe fn push(&mut self, value: StackValue) -> Result<(), String> {
-        if self.sp == self.stack_end {
+        if self.sp == self.slots.len() {
             Err("stack overflow".to_string())
         } else {
-            std::ptr::write(self.sp, value);
-            self.sp = self.sp.add(1);
+            (*self.slots[self.sp].get()).write(value);
+            self.sp += 1;
             Ok(())
         }
     }
@@ -295,8 +280,9 @@ impl<'i, 's> Stack<'i, 's> {
 
     #[inline(always)]
     pub(crate) fn get_mut_value_ptr(&mut self, index: usize) -> Option<*mut AwkValue> {
-        if unsafe { self.sp.offset_from(self.bp) } > index as isize {
-            let value = unsafe { &*self.bp.add(index) };
+        if self.sp - self.bp > index {
+            // SAFETY: `self.bp + index < self.sp`, so this slot is initialized.
+            let value = unsafe { (*self.slots[self.bp + index].get()).assume_init_ref() };
             match value {
                 StackValue::Value(val) => Some(val.get()),
                 StackValue::ValueRef(val_ref) => Some(*val_ref),
@@ -314,7 +300,7 @@ impl<'i, 's> Stack<'i, 's> {
     /// `Array::iterator_count`.
     pub(crate) fn unwind_iterators(&mut self) {
         self.call_frames.clear();
-        self.bp = self.root_bp;
+        self.bp = 0;
         while let Some(sv) = self.pop() {
             if let StackValue::Iterator(iter) = sv {
                 // SAFETY: values are popped in LIFO order before any local
@@ -333,11 +319,13 @@ impl<'i, 's> Stack<'i, 's> {
     /// variable has meanwhile become an array the alias is kept, and the
     /// assignment reports an array used in scalar context.
     pub(crate) fn local_scalar_ref_ptr(&mut self, index: usize) -> Option<*mut AwkValue> {
-        if unsafe { self.sp.offset_from(self.bp) } <= index as isize {
+        if self.sp - self.bp <= index {
             return None;
         }
-        let slot = unsafe { &mut *self.bp.add(index) };
-        if let StackValue::UninitializedRef(caller_var) = slot {
+        let slot_ptr = self.slots[self.bp + index].get();
+        // Inspect through a shared reference first so we do not invalidate
+        // any live raw pointer to an existing `StackValue::Value` in this slot.
+        if let StackValue::UninitializedRef(caller_var) = unsafe { (*slot_ptr).assume_init_ref() } {
             // valid by stack invariance: the caller's variable outlives this frame
             let caller_var = unsafe { &mut **caller_var };
             match caller_var.value {
@@ -351,7 +339,11 @@ impl<'i, 's> Stack<'i, 's> {
                 value: caller_var.value.clone(),
                 ref_type: AwkRefType::None,
             };
-            *slot = StackValue::Value(UnsafeCell::new(local));
+            // SAFETY: this slot held `UninitializedRef` (not `Value`), so no
+            // raw pointer aliases inside it.
+            unsafe {
+                (*slot_ptr).write(StackValue::Value(UnsafeCell::new(local)));
+            }
         }
         self.get_mut_value_ptr(index)
     }
@@ -409,15 +401,14 @@ impl<'i, 's> Stack<'i, 's> {
 
     #[inline]
     pub(crate) fn call_function(&mut self, function: &'i Function) {
-        unsafe { assert!(self.sp.offset_from(self.bp) >= function.parameters_count as isize) };
+        assert!(self.sp - self.bp >= function.parameters_count);
         // A parameter bound to the caller's unset variable stays an
         // `UninitializedRef` to it, so that using the parameter as an array
         // makes the caller's variable that array; `local_scalar_ref_ptr`
         // ends the alias when the parameter is assigned as a scalar.
-        let new_bp = unsafe { self.sp.sub(function.parameters_count) };
+        let new_bp = self.sp - function.parameters_count;
         let caller_frame = CallFrame {
             bp: self.bp,
-            sp: new_bp,
             ip: self.ip,
             instructions: self.instructions,
             source_locations: self.source_locations,
@@ -437,14 +428,9 @@ impl<'i, 's> Stack<'i, 's> {
             .call_frames
             .pop()
             .expect("tried to restore caller when there is none");
-        // Drop callee parameters and locals in LIFO order so `[root_bp, sp)`
+        // Pop and drop callee parameters and locals in LIFO order so `[0, sp)`
         // stays the exact initialized region.
-        while self.sp != caller_frame.sp {
-            unsafe {
-                self.sp = self.sp.sub(1);
-                std::ptr::drop_in_place(self.sp);
-            }
-        }
+        while self.pop().is_some() {}
         self.bp = caller_frame.bp;
         self.instructions = caller_frame.instructions;
         self.source_locations = caller_frame.source_locations;
@@ -453,20 +439,15 @@ impl<'i, 's> Stack<'i, 's> {
     }
 
     pub(crate) fn new(main: &'i Action, memory: &'s mut StackMemory) -> Self {
-        let bp = memory.base;
-        // one past the end pointers are safe
-        let stack_end = unsafe { bp.add(memory.capacity) };
         Self {
             current_function_name: "<start>",
             instructions: &main.instructions,
             source_locations: &main.debug_info.source_locations,
             ip: 0,
-            bp,
-            sp: bp,
-            root_bp: bp,
-            stack_end,
+            bp: 0,
+            sp: 0,
+            slots: &memory.slots,
             call_frames: Vec::new(),
-            _memory: PhantomData,
         }
     }
 }

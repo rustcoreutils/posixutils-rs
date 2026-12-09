@@ -1576,8 +1576,10 @@ fn process_file(
         // Output assembly
         let asm_file = args.output.clone().unwrap_or_else(|| format!("{}.s", stem));
         if asm_file == "-" {
-            // Write to stdout
-            print!("{}", asm);
+            // Write to stdout without panicking on EPIPE/ENOSPC so scratch cleanup runs.
+            let mut stdout = io::stdout().lock();
+            stdout.write_all(asm.as_bytes())?;
+            stdout.flush()?;
         } else {
             let mut file = File::create(&asm_file)?;
             file.write_all(asm.as_bytes())?;
@@ -3789,9 +3791,25 @@ fn position_independence(args: &Args, target: &Target) -> target::PositionIndepe
 /// choose rather than the shell's.
 const COMPILER_STACK_BYTES: usize = 256 * 1024 * 1024;
 
+fn run_compiler_thread() -> i32 {
+    match compile_main() {
+        Ok(()) => 0,
+        Err(e) => {
+            if let Some(io_err) = e.downcast_ref::<io::Error>() {
+                eprintln!("c17: {}", plib::diag::io_error_text(io_err));
+            } else {
+                eprintln!("c17: {e}");
+            }
+            1
+        }
+    }
+}
+
 fn main() -> ! {
+    plib::io::ensure_std_fds_open();
     // `RUST_MIN_STACK` is honoured, so a build that needs still more has a way
-    // to say so without a rebuild.
+    // to say so without a rebuild. Fall back to the default stack size if a
+    // tight `RLIMIT_AS` or overcommit policy refuses the large reservation.
     let stack = std::env::var("RUST_MIN_STACK")
         .ok()
         .and_then(|v| v.parse().ok())
@@ -3801,13 +3819,8 @@ fn main() -> ! {
     // carry back across the join anyway.
     std::thread::Builder::new()
         .stack_size(stack)
-        .spawn(|| match compile_main() {
-            Ok(()) => 0,
-            Err(e) => {
-                eprintln!("c17: {e}");
-                1
-            }
-        })
+        .spawn(run_compiler_thread)
+        .or_else(|_| std::thread::Builder::new().spawn(run_compiler_thread))
         .expect("failed to start the compiler thread")
         .join()
         .map(std::process::exit)

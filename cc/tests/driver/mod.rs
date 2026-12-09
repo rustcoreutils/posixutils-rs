@@ -2560,3 +2560,24 @@ fn driver_dash_mf_dash_writes_to_stdout() {
         "-MF - must not create a file named '-'"
     );
 }
+
+/// Top-level I/O failures (such as an unusable `TMPDIR`) must not leak Rust's
+/// `(os error N)` parenthetical to the user.
+#[test]
+fn driver_tmpdir_error_omits_os_error_parenthetical() {
+    let w = WorkDir::new("bad_tmpdir");
+    let src = w.write("a.c", "int main(void) { return 0; }\n");
+    let bad_tmp = w.join("no_such_tmpdir");
+
+    let out = Command::new(env!("CARGO_BIN_EXE_c17"))
+        .args(["-c", &s(&src), "-o", &s(&w.join("a.o"))])
+        .env("TMPDIR", &bad_tmp)
+        .output()
+        .expect("failed to run c17");
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !stderr.contains("(os error"),
+        "raw Rust errno parenthetical leaked: {stderr:?}"
+    );
+}

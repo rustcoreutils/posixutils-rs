@@ -669,6 +669,24 @@ fn test_bc_math_library_accuracy() {
         ("scale=2\ne(10)\n", "22026.46\n"),
         ("scale=5\ne(10)\n", "22026.46579\n"),
         ("scale=5\nl(100)\n", "4.60517\n"),
+        // Large arguments to e() need guard digits proportional to log10(e^x),
+        // not just log2(x), and a() must reduce iteratively so large inputs
+        // converge quickly rather than stalling near 1.
+        (
+            "scale=20\ne(50)\n",
+            "5184705528587072464087.45332293348538482746\n",
+        ),
+        (
+            "scale=20\ne(100)\n",
+            "26881171418161354484126255515800135873611118.77374192241519160861\n",
+        ),
+        ("scale=2\ne(50)\n", "5184705528587072464087.45\n"),
+        (
+            "scale=5\ne(100)\n",
+            "26881171418161354484126255515800135873611118.77374\n",
+        ),
+        ("scale=20\na(10^15)\n", "1.57079632679489561923\n"),
+        ("scale=20\na(-10^15)\n", "-1.57079632679489561923\n"),
     ];
     for (program, expected) in cases {
         test_bc_with_math_library(&format!("{program}quit\n"), expected);
@@ -679,6 +697,17 @@ fn test_bc_math_library_accuracy() {
 #[test]
 fn test_bc_pow_zero_scale() {
     test_bc("scale=5\n2.5^0\nquit\n", "1\n");
+}
+
+// Trivial bases (0, 1, -1) stay O(1) in size for arbitrarily large exponents
+// and must not trip the working-digit exponent cap.
+#[test]
+fn test_bc_pow_trivial_bases_large_exponent() {
+    test_bc(
+        "1^10000000\n0^10000000\n(-1)^10000000\n(-1)^10000001\n1^100000000000000000000\n(-1)^100000000000000000001\nscale=3\n1.00^10000000\n(-1)^-10000001\nscale(0.00^10000000)\nquit\n",
+        "1\n0\n1\n-1\n1\n-1\n1.000\n-1.000\n3\n",
+    );
+    bc_runtime_error("0^-10000000", "runtime error (line 1): division by zero");
 }
 
 // Regression: `quit` inside a `for` body within a function definition must not
@@ -704,6 +733,81 @@ fn test_bc_quit_after_a_runtime_error() {
         expected_out: String::new(),
         expected_err: String::from("bc: runtime error (line 1): division by zero\n"),
         expected_exit_code: 1,
+    });
+}
+
+/// POSIX: `quit` stops execution at the point it is read, even inside an
+/// `if`, `for`, or `while` statement — so a `while (1)` loop containing an
+/// unexecuted `if (0) quit` must terminate immediately rather than looping
+/// forever, and statements inside the enclosing construct must not execute.
+#[test]
+fn test_bc_quit_in_nested_control_flow() {
+    test_bc("if (1) { 1; if (0) quit; 2 }\n3\n", "");
+    test_bc("for (i = 0; i < 3; i++) { i; if (0) quit }\n3\n", "");
+    test_bc("while (1) { 1; if (0) quit }\n3\n", "");
+    test_bc("{ 1; if (0) quit; 2 }\n3\n", "1\n");
+}
+
+/// POSIX NUMBER requires at least one digit, so a bare `.` is a lexical error
+/// rather than zero, while `.5`, `5.`, and `.\<newline>5` remain valid.
+#[test]
+fn test_bc_bare_dot_is_rejected() {
+    for program in [".\n", "1 + .\n"] {
+        let output = plib::testing::run_test_base("bc", &[], program.as_bytes());
+        assert_eq!(output.status.code(), Some(1), "{program:?} should fail");
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains("illegal character '.'"),
+            "unexpected stderr for {program:?}: {:?}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    test_bc(".5\n5.\n.\\\n5\n", "0.5\n5\n0.5\n");
+}
+
+/// Duplicate parameter or auto names of the same kind (scalar or array) are
+/// rejected at definition time, while a scalar and array of the same letter
+/// belong to distinct namespaces and remain allowed.
+#[test]
+fn test_bc_duplicate_function_variables_rejected() {
+    for program in [
+        "define f(a, a) {\nreturn(a)\n}\n",
+        "define f(a[], a[]) {\nreturn(0)\n}\n",
+        "define f() {\nauto a, a\nreturn(a)\n}\n",
+        "define f() {\nauto a[], a[]\nreturn(0)\n}\n",
+        "define f(a) {\nauto a\nreturn(a)\n}\n",
+        "define f(a[]) {\nauto a[]\nreturn(0)\n}\n",
+    ] {
+        let output = plib::testing::run_test_base("bc", &[], program.as_bytes());
+        assert_eq!(output.status.code(), Some(1), "{program:?} should fail");
+        assert!(
+            !output.stderr.is_empty(),
+            "{program:?} should report a diagnostic"
+        );
+    }
+    test_bc(
+        "define f(a, a[]) {\nreturn(a + a[0])\n}\nb[0] = 10\nf(5, b[])\n",
+        "15\n",
+    );
+    test_bc(
+        "define f(a) {\nauto a[]\na[0] = 10\nreturn(a + a[0])\n}\nf(5)\n",
+        "15\n",
+    );
+    test_bc(
+        "define f() {\nauto a, a[]\na = 5\na[0] = 10\nreturn(a + a[0])\n}\nf()\n",
+        "15\n",
+    );
+}
+
+/// Repeating `-l` on the command line is accepted like standard getopt flags.
+#[test]
+fn test_bc_repeated_math_library_flag() {
+    run_test(TestPlan {
+        cmd: String::from("bc"),
+        args: vec!["-l".to_string(), "-l".to_string()],
+        stdin_data: String::from("scale\nquit\n"),
+        expected_out: String::from("20\n"),
+        expected_err: String::new(),
+        expected_exit_code: 0,
     });
 }
 

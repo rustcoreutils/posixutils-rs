@@ -775,7 +775,8 @@ impl<'a> Parser<'a> {
     // ---- functions ---------------------------------------------------
 
     /// `a` or `a[]` in a parameter or auto list.
-    fn parse_variable(&mut self) -> PResult<Variable> {
+    fn parse_variable(&mut self) -> PResult<(Variable, (usize, usize))> {
+        let pos = self.here();
         let name = match self.peek() {
             Some(Token::Letter(c)) => *c,
             _ => return Err(self.expected("a variable name")),
@@ -784,12 +785,12 @@ impl<'a> Parser<'a> {
         if self.at(&Token::LBracket) {
             self.advance();
             self.expect(Token::RBracket, "']' after '[' in an array parameter")?;
-            return Ok(Variable::Array(name));
+            return Ok((Variable::Array(name), pos));
         }
-        Ok(Variable::Number(name))
+        Ok((Variable::Number(name), pos))
     }
 
-    fn parse_variable_list(&mut self) -> PResult<Vec<Variable>> {
+    fn parse_variable_list(&mut self) -> PResult<Vec<(Variable, (usize, usize))>> {
         let mut list = vec![self.parse_variable()?];
         while self.at(&Token::Comma) {
             self.advance();
@@ -806,11 +807,29 @@ impl<'a> Parser<'a> {
         };
         self.advance();
         self.expect(Token::LParen, "'(' after a function name")?;
-        let parameters = if self.at(&Token::RParen) {
+        let raw_parameters = if self.at(&Token::RParen) {
             Vec::new()
         } else {
             self.parse_variable_list()?
         };
+        let mut param_scalars = 0u32;
+        let mut param_arrays = 0u32;
+        let mut parameters = Vec::with_capacity(raw_parameters.len());
+        for (var, (line, col)) in raw_parameters {
+            let (mask, bit) = match var {
+                Variable::Number(c) => (&mut param_scalars, 1u32 << (c as u8 - b'a')),
+                Variable::Array(c) => (&mut param_arrays, 1u32 << (c as u8 - b'a')),
+            };
+            if (*mask & bit) != 0 {
+                return Err(Box::new(Diagnostic {
+                    message: "duplicate parameter name".to_string(),
+                    line,
+                    col,
+                }));
+            }
+            *mask |= bit;
+            parameters.push(var);
+        }
         self.expect(Token::RParen, "')'")?;
         // POSIX: `')' '{' NEWLINE opt_auto_define_list statement_list '}'`.
         // GNU bc also allows one newline before the `{`, and the body to
@@ -825,7 +844,36 @@ impl<'a> Parser<'a> {
         // single-letter variable references.
         if self.at(&Token::Auto) {
             self.advance();
-            locals = self.parse_variable_list()?;
+            let raw_locals = self.parse_variable_list()?;
+            let mut auto_scalars = 0u32;
+            let mut auto_arrays = 0u32;
+            locals.reserve(raw_locals.len());
+            for (var, (line, col)) in raw_locals {
+                let (param_mask, auto_mask, bit) = match var {
+                    Variable::Number(c) => {
+                        (param_scalars, &mut auto_scalars, 1u32 << (c as u8 - b'a'))
+                    }
+                    Variable::Array(c) => {
+                        (param_arrays, &mut auto_arrays, 1u32 << (c as u8 - b'a'))
+                    }
+                };
+                if (param_mask & bit) != 0 {
+                    return Err(Box::new(Diagnostic {
+                        message: "variable in both parameter and auto lists".to_string(),
+                        line,
+                        col,
+                    }));
+                }
+                if (*auto_mask & bit) != 0 {
+                    return Err(Box::new(Diagnostic {
+                        message: "duplicate auto variable name".to_string(),
+                        line,
+                        col,
+                    }));
+                }
+                *auto_mask |= bit;
+                locals.push(var);
+            }
             if self.at_statement_separator() {
                 self.advance();
             } else if !self.at(&Token::RBrace) {

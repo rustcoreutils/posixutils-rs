@@ -187,14 +187,17 @@ fn should_print(expr: &ExprInstruction) -> bool {
 ///
 /// POSIX (XCU bc, "on entry to a function, the old values of the names that
 /// appear as parameters and as automatic variables shall be pushed onto a
-/// stack ... references to any of these names from other functions that are
-/// called from this function also refer to the new value") describes dynamic
-/// scoping. Saving the old value and writing the new one into the global slot
-/// gives exactly that, and leaves name lookup with nothing to search.
-#[derive(Default)]
+/// Saved watermarks for one active function call on the interpreter's flat
+/// dynamic-scoping save stacks (`saved_vars` and `saved_arrays`).
+///
+/// Storing saved caller bindings in flat stacks avoids heap allocations per
+/// function call while preserving POSIX dynamic scoping ("On entry to a
+/// function, the old values of the names that appear as parameters and as
+/// automatic variables shall be pushed onto a stack").
+#[derive(Clone, Copy)]
 struct CallFrame {
-    variables: Vec<(usize, Number)>,
-    arrays: Vec<(usize, Array)>,
+    var_base: usize,
+    arr_base: usize,
 }
 
 /// A storage location a named expression refers to: a variable, or one
@@ -223,8 +226,11 @@ enum ControlFlow {
 pub struct Interpreter {
     variables: NameMap<Number>,
     array_variables: NameMap<Array>,
-    functions: NameMap<Function>,
+    functions: NameMap<Option<Rc<Function>>>,
     call_frames: Vec<CallFrame>,
+    saved_vars: Vec<(usize, Number)>,
+    saved_arrays: Vec<(usize, Array)>,
+    pending_bindings: Vec<Binding>,
     scale: u64,
     ibase: u64,
     obase: u64,
@@ -240,6 +246,9 @@ impl Default for Interpreter {
             array_variables: Default::default(),
             functions: Default::default(),
             call_frames: Vec::new(),
+            saved_vars: Vec::new(),
+            saved_arrays: Vec::new(),
+            pending_bindings: Vec::new(),
             scale: 0,
             ibase: 10,
             obase: 10,
@@ -350,12 +359,13 @@ impl Interpreter {
         let Some(frame) = self.call_frames.pop() else {
             return;
         };
-        // Restore in reverse: a name used both as a parameter and as an auto
-        // was saved twice, and only the first save holds the caller's value.
-        for (slot, value) in frame.variables.into_iter().rev() {
+        // Restore in reverse (LIFO) order back to the frame's watermarks.
+        while self.saved_vars.len() > frame.var_base {
+            let (slot, value) = self.saved_vars.pop().expect("len > var_base");
             self.variables[slot] = value;
         }
-        for (slot, array) in frame.arrays.into_iter().rev() {
+        while self.saved_arrays.len() > frame.arr_base {
+            let (slot, array) = self.saved_arrays.pop().expect("len > arr_base");
             self.array_variables[slot] = array;
         }
     }
@@ -383,10 +393,9 @@ impl Interpreter {
         out: &mut OutputWriter,
     ) -> ExecutionResult<Number> {
         let saved_instruction_counter = self.instruction_counter;
-        let function = &self.functions[name_index(name)].clone();
-        if function.name == '\0' {
+        let Some(function) = self.functions[name_index(name)].clone() else {
             return Err("undefined function".into());
-        }
+        };
         if args.len() != function.parameters.len() {
             return Err("wrong number of arguments".into());
         }
@@ -394,36 +403,50 @@ impl Interpreter {
         // Evaluate every argument before binding any of them: the argument
         // expressions belong to the caller's scope, and a parameter's name may
         // be one a later argument reads.
-        let mut bindings = Vec::with_capacity(args.len());
+        let bind_base = self.pending_bindings.len();
         for (arg, param) in args.iter().zip(function.parameters.iter()) {
             match (arg, param) {
                 (FunctionArgument::Expr(expr), Variable::Number(name)) => {
-                    let value = self.eval_expr(expr, out)?;
-                    bindings.push(Binding::Number(name_index(*name), value));
+                    match self.eval_expr(expr, out) {
+                        Ok(value) => self
+                            .pending_bindings
+                            .push(Binding::Number(name_index(*name), value)),
+                        Err(e) => {
+                            self.pending_bindings.truncate(bind_base);
+                            return Err(e);
+                        }
+                    }
                 }
                 (FunctionArgument::ArrayVariable(arg_name), Variable::Array(param_name)) => {
                     // Arrays are passed by value, taken from whatever the name
                     // is bound to now -- which may be a caller's local.
                     let array = self.array_variables[name_index(*arg_name)].clone();
-                    bindings.push(Binding::Array(name_index(*param_name), array));
+                    self.pending_bindings
+                        .push(Binding::Array(name_index(*param_name), array));
                 }
-                _ => return Err("argument does not match parameter".into()),
+                _ => {
+                    self.pending_bindings.truncate(bind_base);
+                    return Err("argument does not match parameter".into());
+                }
             }
         }
         // set the instruction counter to 0 only after the arguments have been processed.
         // this way errors in the argument expression will be reported at the call site
         self.instruction_counter = 0;
 
-        let mut call_frame = CallFrame::default();
-        for binding in bindings {
+        let call_frame = CallFrame {
+            var_base: self.saved_vars.len(),
+            arr_base: self.saved_arrays.len(),
+        };
+        for binding in self.pending_bindings.drain(bind_base..) {
             match binding {
                 Binding::Number(slot, value) => {
                     let old = std::mem::replace(&mut self.variables[slot], value);
-                    call_frame.variables.push((slot, old));
+                    self.saved_vars.push((slot, old));
                 }
                 Binding::Array(slot, array) => {
                     let old = std::mem::replace(&mut self.array_variables[slot], array);
-                    call_frame.arrays.push((slot, old));
+                    self.saved_arrays.push((slot, old));
                 }
             }
         }
@@ -432,19 +455,18 @@ impl Interpreter {
                 Variable::Number(name) => {
                     let slot = name_index(*name);
                     let old = std::mem::take(&mut self.variables[slot]);
-                    call_frame.variables.push((slot, old));
+                    self.saved_vars.push((slot, old));
                 }
                 Variable::Array(name) => {
                     let slot = name_index(*name);
                     let old = std::mem::take(&mut self.array_variables[slot]);
-                    call_frame.arrays.push((slot, old));
+                    self.saved_arrays.push((slot, old));
                 }
             }
         }
-        let body = function.body.clone();
 
         self.call_frames.push(call_frame);
-        for stmt in body.iter() {
+        for stmt in function.body.iter() {
             let evaluated_statement = self.eval_stmt(stmt, out).map_err(|e| {
                 e.add_call(
                     function.name,
@@ -843,7 +865,7 @@ impl Interpreter {
                     return Ok(());
                 }
 
-                self.functions[name_index(name)] = function;
+                self.functions[name_index(name)] = Some(Rc::new(function));
             } else {
                 // POSIX: `quit` stops execution at the point where it occurs in
                 // the input, even inside an `if`, `for`, `while`, or compound

@@ -231,6 +231,9 @@ pub struct Number(BigDecimal);
 
 impl Number {
     fn rescale(self, new_scale: u64) -> Self {
+        if self.0.fractional_digit_count() == new_scale as i64 {
+            return self;
+        }
         Self(self.0.with_scale(new_scale as i64))
     }
 
@@ -257,6 +260,24 @@ impl Number {
         assert!(!s.is_empty(), "parsed number has no digits");
         assert!((2..=16).contains(&base), "base must be in the range 2..=16");
 
+        // Fast path for the overwhelmingly common case: small base-10 integers
+        // (up to 18 digits fit in u64 without overflow).
+        if base == 10 && s.len() <= 18 {
+            let mut val: u64 = 0;
+            let mut all_dec_digits = true;
+            for &c in s.as_bytes() {
+                if c.is_ascii_digit() {
+                    val = val * 10 + u64::from(c - b'0');
+                } else {
+                    all_dec_digits = false;
+                    break;
+                }
+            }
+            if all_dec_digits {
+                return Ok(Self(BigDecimal::from(val)));
+            }
+        }
+
         for c in s.bytes() {
             if c != b'.' && to_digit(c) >= base as u8 {
                 return Err("invalid digit for the current ibase");
@@ -274,14 +295,15 @@ impl Number {
         } else {
             read_digits(int, base)
         };
+        if fraction.is_empty() {
+            return Ok(Self(BigDecimal::new(integer_part, 0)));
+        }
         // In regards to the scale of parsed values, the standard doesn't specify.
         // The following matches the GNU implementation, which sets the scale
         // to the number of fractional digits in the string, regardless of the base
         let scale = fraction.len() as u32;
         let ten_to_scale = BigInt::from(10u8).pow(scale);
-        let fractional_part = if fraction.is_empty() {
-            BigInt::zero()
-        } else if base == 10 {
+        let fractional_part = if base == 10 {
             read_digits(fraction, base)
         } else {
             // The fraction is digits / base^scale, truncated to `scale`
@@ -306,6 +328,15 @@ impl Number {
         }
 
         let scale = self.scale();
+        if scale == 0 {
+            let (unscaled, _) = self.0.abs().with_scale(0).into_bigint_and_exponent();
+            let mut result = String::new();
+            if self.0.is_negative() {
+                result.push('-');
+            }
+            push_integer_digits(&mut result, &unscaled, base);
+            return result;
+        }
         let magnitude = self.0.abs().with_scale(scale as i64);
         let (unscaled, _) = magnitude.into_bigint_and_exponent();
         // Every operation that sets a scale holds it to MAX_WORKING_DIGITS,
@@ -325,9 +356,6 @@ impl Number {
             push_integer_digits(&mut result, &integer_part, base);
         }
 
-        if scale == 0 {
-            return result;
-        }
         result.push('.');
         let count = fractional_digits_for(base, scale);
         // floor(fraction * base^count), the first `count` digits of the
@@ -361,12 +389,22 @@ impl Number {
 
     pub fn add(self, other: &Number) -> Number {
         let scale = self.scale().max(other.scale());
-        Self((self.0 + &other.0).with_scale(scale as i64))
+        let sum = self.0 + &other.0;
+        if sum.fractional_digit_count() == scale as i64 {
+            Self(sum)
+        } else {
+            Self(sum.with_scale(scale as i64))
+        }
     }
 
     pub fn sub(self, other: &Number) -> Number {
         let scale = self.scale().max(other.scale());
-        Self((self.0 - &other.0).with_scale(scale as i64))
+        let diff = self.0 - &other.0;
+        if diff.fractional_digit_count() == scale as i64 {
+            Self(diff)
+        } else {
+            Self(diff.with_scale(scale as i64))
+        }
     }
 
     pub fn mul(self, other: &Number, scale: u64) -> NumericResult {

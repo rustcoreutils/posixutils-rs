@@ -121,15 +121,84 @@ fn basename_suffix_with_trailing_slash() {
     basename_case(&["src/dir/", "ir"], "d\n");
 }
 
-// A leading-hyphen operand is a valid string, not an option.
+// Unknown leading-hyphen flags before `--` must be rejected as invalid options.
 #[test]
-fn basename_leading_hyphen_operand() {
-    basename_case(&["-n"], "-n\n");
+fn basename_unknown_option_rejected() {
+    for flag in ["-n", "-z", "--unknown"] {
+        let out = std::process::Command::new(plib::testing::get_binary_path("basename"))
+            .arg(flag)
+            .output()
+            .unwrap();
+        assert_ne!(
+            out.status.code(),
+            Some(0),
+            "expected error for basename {flag}"
+        );
+        assert!(
+            out.stdout.is_empty(),
+            "unexpected stdout for basename {flag}: {:?}",
+            out.stdout
+        );
+    }
 }
 
 #[test]
 fn basename_double_dash_then_hyphen() {
     basename_case(&["--", "-n"], "-n\n");
+    basename_case(&["--", "-h"], "-h\n");
+    basename_case(&["--", "--help"], "--help\n");
+    basename_case(&["--", "-V"], "-V\n");
+    basename_case(&["--", "--version"], "--version\n");
+    basename_case(&["--", "-a", "-b"], "-a\n");
+    basename_case(&["--", "foo-h", "-h"], "foo\n");
+}
+
+// Once the pathname operand has been seen, option parsing stops so a suffix
+// matching `-h`, `-V`, `--help`, or `--version` is treated as a suffix.
+#[test]
+fn basename_suffix_resembling_help_or_version() {
+    basename_case(&["foo-h", "-h"], "foo\n");
+    basename_case(&["foo-V", "-V"], "foo\n");
+    basename_case(&["foo--help", "--help"], "foo\n");
+    basename_case(&["foo--version", "--version"], "foo\n");
+    basename_case(&["-", "-"], "-\n");
+    basename_case(&["-"], "-\n");
+}
+
+#[test]
+fn basename_edge_cases() {
+    // Empty suffix leaves component intact.
+    basename_case(&["/usr/bin/env", ""], "env\n");
+    // Suffix longer than component leaves component intact.
+    basename_case(&["a", "abc"], "a\n");
+    // Multiple leading/trailing slashes and `.` final component.
+    basename_case(&["//foo"], "foo\n");
+    basename_case(&["///foo///"], "foo\n");
+    basename_case(&["a/b/."], ".\n");
+    // Newline in directory prefix only (not in output) is allowed.
+    basename_case(&["a\nb/c"], "c\n");
+    // Newline removed by suffix stripping (not in output) is allowed.
+    basename_case(&["foo\nbar", "\nbar"], "foo\n");
+
+    // Missing operands and extra operands must fail.
+    for bad in [&[][..], &["--"], &["a", "b", "c"], &["--", "a", "b", "c"]] {
+        let out = std::process::Command::new(plib::testing::get_binary_path("basename"))
+            .args(bad)
+            .output()
+            .unwrap();
+        assert_ne!(out.status.code(), Some(0), "expected error for {bad:?}");
+        assert!(out.stdout.is_empty(), "unexpected stdout for {bad:?}");
+    }
+
+    // --help / -h / --version / -V before the first operand still succeed.
+    for flag in ["-h", "--help", "-V", "--version"] {
+        let out = std::process::Command::new(plib::testing::get_binary_path("basename"))
+            .arg(flag)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(0), "flag={flag}");
+        assert!(!out.stdout.is_empty(), "flag={flag}");
+    }
 }
 
 // FUTURE DIRECTIONS: an embedded <newline> in the output is treated as an error.

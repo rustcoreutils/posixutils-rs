@@ -286,3 +286,47 @@ fn test_batch_unwritable_spool_names_utility_path_and_reason() {
     );
     assert_ne!(out.status.code(), Some(0));
 }
+
+#[test]
+fn test_batch_rejects_options_and_operands() {
+    // POSIX batch specifies OPTIONS: None and OPERANDS: None.
+    // Unknown flags and unexpected operands must fail without queuing a job.
+    for args in [&["-z"][..], &["now"], &["--", "extra"]] {
+        let r = run("batch", args, "true\n");
+        assert_ne!(
+            r.code, 0,
+            "expected failure for batch {args:?}, got stdout={:?} stderr={:?}",
+            r.stdout, r.stderr
+        );
+        assert!(
+            !r.stderr.is_empty(),
+            "expected diagnostic on stderr for batch {args:?}"
+        );
+        assert_eq!(
+            fs::read_dir(r.dir.path().join("spool")).unwrap().count(),
+            0,
+            "no job may be filed for invalid args {args:?}"
+        );
+    }
+}
+
+#[test]
+fn test_batch_accepts_double_dash_and_help_version() {
+    // POSIX XBD 12.2 Guideline 10: `--` with no operands must succeed.
+    let r = run("batch", &["--"], "true\n");
+    assert_eq!(r.code, 0, "batch -- failed: {}", r.stderr);
+    assert!(r.job_name().starts_with('b'));
+
+    // Project-wide convention (NONPOSIX.md): -h/--help and -V/--version print
+    // to stdout, exit 0, and do not read stdin or file a job.
+    for flag in ["-h", "--help", "-V", "--version"] {
+        let r = run("batch", &[flag], "true\n");
+        assert_eq!(r.code, 0, "batch {flag} failed: {}", r.stderr);
+        assert!(!r.stdout.is_empty(), "batch {flag} produced empty stdout");
+        assert_eq!(
+            fs::read_dir(r.dir.path().join("spool")).unwrap().count(),
+            0,
+            "batch {flag} must not queue a job"
+        );
+    }
+}

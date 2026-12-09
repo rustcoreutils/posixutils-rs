@@ -2461,3 +2461,102 @@ fn driver_runpath_directory_with_comma() {
         assert_eq!(run_exe(&use_exe), 0, "runtime rpath did not resolve libfoo");
     }
 }
+
+/// Error counts from a failing `.S` operand under `-E` must be reset before
+/// the next operand runs, so a subsequent valid file is not falsely diagnosed
+/// as failing preprocessing too.
+#[test]
+fn driver_asm_error_state_does_not_leak_to_next_operand() {
+    let w = WorkDir::new("asm_noleak");
+    let bad = w.write("bad.S", "#error boom_in_S\n");
+    let good = w.write("good.c", "int ok_after_bad_s = 1;\n");
+
+    let r = run_c17(&["-E", &s(&bad), &s(&good)]);
+    assert!(!r.success);
+    assert!(
+        r.stdout.contains("ok_after_bad_s"),
+        "good.c should still be preprocessed after bad.S:\n{}",
+        r.stdout
+    );
+    assert!(
+        !r.stderr.contains("good.c"),
+        "stale error count from bad.S poisoned good.c:\n{}",
+        r.stderr
+    );
+}
+
+/// `-S` stops before assembly, so plain `.s` operands must not be handed to
+/// `as`, and `.S` operands must be preprocessed without assembling.
+#[test]
+fn driver_dash_s_does_not_assemble_asm_operands() {
+    let w = WorkDir::new("s_no_asm");
+    let bad_asm = w.write("not_asm.s", "this is not valid assembly !!!\n");
+    let r = run_c17(&["-S", &s(&bad_asm)]);
+    assert!(
+        r.success,
+        "-S must not invoke the assembler on a .s operand:\n{}",
+        r.stderr
+    );
+}
+
+/// `-S -o` with several sources, and `-c -o` with multiple inputs including
+/// assembly operands, must warn (and fail under `-Werror`) rather than
+/// silently overwriting the single output file.
+#[test]
+fn driver_warns_on_single_output_for_multiple_s_or_asm_inputs() {
+    let w = WorkDir::new("multi_s_asm");
+    let a = w.write("a.c", "int a(void) { return 1; }\n");
+    let b = w.write("b.c", "int b(void) { return 2; }\n");
+    let asm = w.write("c.s", "\t.text\n");
+    let out_s = w.join("out.s");
+    let out_o = w.join("out.o");
+
+    let r = run_c17(&["-S", "-o", &s(&out_s), &s(&a), &s(&b)]);
+    assert!(r.success, "{}", r.stderr);
+    assert!(
+        r.stderr.contains("warning") && r.stderr.contains("-o"),
+        "expected -S -o multi-source warning, got:\n{}",
+        r.stderr
+    );
+    let r = run_c17(&["-Werror", "-S", "-o", &s(&out_s), &s(&a), &s(&b)]);
+    assert!(
+        !r.success,
+        "-Werror must reject -S -o with multiple sources"
+    );
+
+    let r = run_c17(&["-c", "-o", &s(&out_o), &s(&a), &s(&asm)]);
+    assert!(r.success, "{}", r.stderr);
+    assert!(
+        r.stderr.contains("warning") && r.stderr.contains("-o"),
+        "expected -c -o warning when mixing .c and .s, got:\n{}",
+        r.stderr
+    );
+}
+
+/// `-MF -` writes the dependency rule to standard output rather than creating
+/// a file named `-`.
+#[test]
+fn driver_dash_mf_dash_writes_to_stdout() {
+    let w = WorkDir::new("mf_dash");
+    let src = w.write("a.c", "int x;\n");
+
+    let out = Command::new(env!("CARGO_BIN_EXE_c17"))
+        .args(["-M", "-MF", "-", &s(&src)])
+        .current_dir(w.path())
+        .output()
+        .expect("failed to run c17");
+    assert!(
+        out.status.success(),
+        "-M -MF - failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains("a.o:"),
+        "expected dependency rule on stdout, got: {stdout:?}"
+    );
+    assert!(
+        !w.join("-").exists(),
+        "-MF - must not create a file named '-'"
+    );
+}

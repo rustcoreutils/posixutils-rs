@@ -1312,7 +1312,7 @@ fn dependency_target(args: &Args, source: &str) -> String {
 /// for an object the build had asked to put in `build/`.
 fn dependency_sink(args: &Args, source: &str) -> Option<std::path::PathBuf> {
     if let Some(file) = &args.deps_file {
-        return Some(std::path::PathBuf::from(file));
+        return (file != "-").then(|| std::path::PathBuf::from(file));
     }
     let output = args.output.as_deref().filter(|p| *p != "-");
     if args.dependencies_replace_output() {
@@ -3990,23 +3990,30 @@ fn compile_main() -> Result<(), Box<dyn std::error::Error>> {
         .iter()
         .filter(|o| o.kind == OperandKind::Source)
         .count();
+    let compile_count = operands
+        .iter()
+        .filter(|o| matches!(o.kind, OperandKind::Source | OperandKind::Asm))
+        .count();
 
-    if args.verbose
-        && operands
-            .iter()
-            .any(|o| matches!(o.kind, OperandKind::Source | OperandKind::Asm))
-    {
+    if args.verbose && compile_count > 0 {
         eprint!("{}", include_search_list(&args, &target));
     }
 
-    // A single -o names one output. With -c and several sources it would name
-    // each of them in turn, so every object but the last is overwritten. The
-    // spec leaves this unspecified (88338-88343); say so rather than silently
-    // producing one object.
-    if args.compile_only && args.output.is_some() && source_count > 1 {
+    // A single -o names one output. With -c or -S and several inputs it would
+    // name each of them in turn, so every output but the last is overwritten.
+    // The spec leaves `-c -o` with several inputs unspecified (88338-88343);
+    // say so rather than silently producing one file.
+    if args.compile_only && args.output.is_some() && compile_count > 1 {
         refused |= driver_leniency(&format!(
             "{} ({})",
             gettext("-o applies only to the last source operand with -c"),
+            compile_count
+        ));
+    }
+    if args.asm_only && args.output.is_some() && source_count > 1 {
+        refused |= driver_leniency(&format!(
+            "{} ({})",
+            gettext("-o applies only to the last source operand with -S"),
             source_count
         ));
     }
@@ -4019,8 +4026,10 @@ fn compile_main() -> Result<(), Box<dyn std::error::Error>> {
     // partial answer worth writing, so refuse instead. `-MF` names the same
     // single file for the same reason, and `-o` also stands in for it here
     // (`dependency_sink`), so both spellings are caught.
-    let deps_to_one_file =
-        args.deps_file.is_some() || args.output.as_deref().is_some_and(|p| p != "-");
+    let deps_to_one_file = match args.deps_file.as_deref() {
+        Some(p) => p != "-",
+        None => args.output.as_deref().is_some_and(|p| p != "-"),
+    };
     if args.dependencies_replace_output() && deps_to_one_file && source_count > 1 {
         eprintln!(
             "c17: {} ({})",
@@ -4109,6 +4118,20 @@ fn compile_main() -> Result<(), Box<dyn std::error::Error>> {
                         failed = true;
                     }
                 }
+                diag::reset_counts();
+            }
+            OperandKind::Asm if args.asm_only => {
+                // `-S` stops before assembly: plain `.s` needs nothing, while
+                // `.S` is still preprocessed for errors and `-MD` rules.
+                if args.lang_of(&op.path) == Lang::AsmCpp {
+                    let result = preprocess_asm(&op.path, &args, &target);
+                    diag::finish_unit();
+                    if let Err(e) = result {
+                        eprintln!("c17: {}: {}", op.path, plib::diag::io_error_text(&e));
+                        failed = true;
+                    }
+                    diag::reset_counts();
+                }
             }
             OperandKind::Asm => {
                 let result = assemble_operand(&op.path, &args, &target, scratch.path(), idx);
@@ -4121,6 +4144,7 @@ fn compile_main() -> Result<(), Box<dyn std::error::Error>> {
                         failed = true;
                     }
                 }
+                diag::reset_counts();
             }
             OperandKind::Source => {
                 let obj_name = source_object_name(&op.path, &args, scratch.path(), idx);

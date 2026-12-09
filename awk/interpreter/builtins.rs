@@ -369,32 +369,32 @@ pub(crate) fn call_simple_builtin(
 ) -> Result<FieldsState, String> {
     match function {
         BuiltinFunction::Atan2 => {
-            let x = stack.pop_scalar_value()?.scalar_as_f64();
-            let y = stack.pop_scalar_value()?.scalar_as_f64();
+            let x = stack.pop_f64()?;
+            let y = stack.pop_f64()?;
             stack.push_value(y.atan2(x))?;
         }
         BuiltinFunction::Cos => {
-            let value = stack.pop_scalar_value()?.scalar_as_f64();
+            let value = stack.pop_f64()?;
             stack.push_value(value.cos())?;
         }
         BuiltinFunction::Sin => {
-            let value = stack.pop_scalar_value()?.scalar_as_f64();
+            let value = stack.pop_f64()?;
             stack.push_value(value.sin())?;
         }
         BuiltinFunction::Exp => {
-            let value = stack.pop_scalar_value()?.scalar_as_f64();
+            let value = stack.pop_f64()?;
             stack.push_value(value.exp())?;
         }
         BuiltinFunction::Log => {
-            let value = stack.pop_scalar_value()?.scalar_as_f64();
+            let value = stack.pop_f64()?;
             stack.push_value(value.ln())?;
         }
         BuiltinFunction::Sqrt => {
-            let value = stack.pop_scalar_value()?.scalar_as_f64();
+            let value = stack.pop_f64()?;
             stack.push_value(value.sqrt())?;
         }
         BuiltinFunction::Int => {
-            let value = stack.pop_scalar_value()?.scalar_as_f64();
+            let value = stack.pop_f64()?;
             stack.push_value(value.trunc())?;
         }
         BuiltinFunction::Index => {
@@ -452,9 +452,9 @@ pub(crate) fn call_simple_builtin(
             let n = if argc == 2 {
                 None
             } else {
-                Some(stack.pop_scalar_value()?.scalar_as_f64().trunc() as i64)
+                Some(stack.pop_f64()?.trunc() as i64)
             };
-            let m = stack.pop_scalar_value()?.scalar_as_f64().trunc() as i64;
+            let m = stack.pop_f64()?.trunc() as i64;
             let s = stack
                 .pop_scalar_value()?
                 .scalar_to_string(&global_env.convfmt)?;

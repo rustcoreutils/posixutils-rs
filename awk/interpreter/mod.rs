@@ -547,7 +547,7 @@ impl Interpreter {
             }
             BuiltinFunction::Srand => {
                 let seed = if argc == 1 {
-                    stack.pop_scalar_value()?.scalar_as_f64() as u64
+                    stack.pop_f64()? as u64
                 } else {
                     SystemTime::now()
                         .duration_since(SystemTime::UNIX_EPOCH)
@@ -593,12 +593,7 @@ impl Interpreter {
         let result = self.run_internal(functions, record, &mut stack, global_env, main_input);
         match result {
             Err(err) => Err(stack_trace(err, stack, &self.source_map)),
-            Ok(result) => {
-                if !matches!(result, ExecutionResult::Expression(_)) {
-                    stack.unwind_iterators();
-                }
-                Ok(result)
-            }
+            Ok(result) => Ok(result),
         }
     }
 
@@ -635,8 +630,8 @@ impl Interpreter {
                     numeric_op!(stack,  %);
                 }
                 OpCode::Pow => {
-                    let rhs = stack.pop_scalar_value()?.scalar_as_f64();
-                    let lhs = stack.pop_scalar_value()?.scalar_as_f64();
+                    let rhs = stack.pop_f64()?;
+                    let lhs = stack.pop_f64()?;
                     stack.push_value(lhs.powf(rhs))?;
                 }
                 OpCode::Le => {
@@ -684,15 +679,15 @@ impl Interpreter {
                     stack.push_value(bool_to_f64(result))?;
                 }
                 OpCode::Negate => {
-                    let value = stack.pop_scalar_value()?.scalar_as_f64();
+                    let value = stack.pop_f64()?;
                     stack.push_value(-value)?;
                 }
                 OpCode::Not => {
-                    let value = stack.pop_scalar_value()?.scalar_as_bool();
+                    let value = stack.pop_bool()?;
                     stack.push_value(bool_to_f64(!value))?;
                 }
                 OpCode::ToBool => {
-                    let value = stack.pop_scalar_value()?.scalar_as_bool();
+                    let value = stack.pop_bool()?;
                     stack.push_value(bool_to_f64(value))?;
                 }
                 OpCode::PostInc => {
@@ -790,8 +785,8 @@ impl Interpreter {
                     unsafe { &mut *iter.array }.as_array()?.end_iterator();
                 }
                 OpCode::AsNumber => {
-                    let val = stack.pop_scalar_value()?;
-                    stack.push_value(val.scalar_as_f64())?;
+                    let val = stack.pop_f64()?;
+                    stack.push_value(val)?;
                 }
                 OpCode::GetGlobal(index) => {
                     if index == SpecialVar::Nf as u32 {
@@ -809,7 +804,7 @@ impl Interpreter {
                     unsafe { stack.push(StackValue::from_var(value))? };
                 }
                 OpCode::GetField => {
-                    let index = record_index(stack.pop_scalar_value()?.scalar_as_f64())?;
+                    let index = record_index(stack.pop_f64()?)?;
                     if index > 0 {
                         self.sync_record_fields(record, global_env)?;
                     }
@@ -839,7 +834,7 @@ impl Interpreter {
                     unsafe { stack.push_ref(value)? };
                 }
                 OpCode::FieldRef => {
-                    let index = record_index(stack.pop_scalar_value()?.scalar_as_f64())?;
+                    let index = record_index(stack.pop_f64()?)?;
                     if index > 0 {
                         self.sync_record_fields(record, global_env)?;
                     }
@@ -908,14 +903,12 @@ impl Interpreter {
                     array.clear();
                 }
                 OpCode::JumpIfFalse(offset) => {
-                    let condition = stack.pop_scalar_value()?.scalar_as_bool();
-                    if !condition {
+                    if !stack.pop_bool()? {
                         ip_increment = offset as isize;
                     }
                 }
                 OpCode::JumpIfTrue(offset) => {
-                    let condition = stack.pop_scalar_value()?.scalar_as_bool();
-                    if condition {
+                    if stack.pop_bool()? {
                         ip_increment = offset as isize;
                     }
                 }
@@ -973,7 +966,7 @@ impl Interpreter {
                 OpCode::Next => return Ok(ExecutionResult::Next),
                 OpCode::NextFile => return Ok(ExecutionResult::NextFile),
                 OpCode::Exit => {
-                    let exit_code = stack.pop_scalar_value()?.scalar_as_f64();
+                    let exit_code = stack.pop_f64()?;
                     return Ok(ExecutionResult::Exit(Some(exit_code as i32)));
                 }
                 OpCode::ExitKeepingStatus => return Ok(ExecutionResult::Exit(None)),

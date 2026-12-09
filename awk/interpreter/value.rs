@@ -22,7 +22,7 @@ use crate::regex::Regex;
 pub(crate) enum AwkValueVariant {
     Number(f64),
     String(AwkString),
-    Array(Array),
+    Array(Box<Array>),
     /// A compiled ERE pushed by `OpCode::PushEre` directly for `~`, `!~`,
     /// `match`, `sub`, `gsub`, or `split` (never stored in a variable).
     Regex(Rc<Regex>),
@@ -128,7 +128,7 @@ impl AwkValue {
         match &mut self.value {
             AwkValueVariant::Array(array) => Ok(array),
             value @ AwkValueVariant::Uninitialized => {
-                *value = AwkValueVariant::Array(Array::default());
+                *value = AwkValueVariant::Array(Box::default());
                 if let AwkValueVariant::Array(array) = value {
                     Ok(array)
                 } else {
@@ -251,7 +251,7 @@ impl From<&str> for AwkValue {
 impl From<Array> for AwkValue {
     fn from(value: Array) -> Self {
         Self {
-            value: AwkValueVariant::Array(value),
+            value: AwkValueVariant::Array(Box::new(value)),
             ref_type: AwkRefType::None,
         }
     }

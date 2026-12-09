@@ -681,6 +681,17 @@ fn test_bc_pow_zero_scale() {
     test_bc("scale=5\n2.5^0\nquit\n", "1\n");
 }
 
+// Trivial bases (0, 1, -1) stay O(1) in size for arbitrarily large exponents
+// and must not trip the working-digit exponent cap.
+#[test]
+fn test_bc_pow_trivial_bases_large_exponent() {
+    test_bc(
+        "1^10000000\n0^10000000\n(-1)^10000000\n(-1)^10000001\n1^100000000000000000000\n(-1)^100000000000000000001\nscale=3\n1.00^10000000\n(-1)^-10000001\nscale(0.00^10000000)\nquit\n",
+        "1\n0\n1\n-1\n1\n-1\n1.000\n-1.000\n3\n",
+    );
+    bc_runtime_error("0^-10000000", "runtime error (line 1): division by zero");
+}
+
 // Regression: `quit` inside a `for` body within a function definition must not
 // panic. Per bc semantics quit takes effect when the definition is read, so
 // the statements after the definition are never executed (matches GNU bc).

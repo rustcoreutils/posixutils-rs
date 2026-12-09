@@ -483,6 +483,7 @@ impl Interpreter {
             }
         }
         self.pop_call_frame();
+        self.instruction_counter = saved_instruction_counter;
         // from the POSIX standard:
         // > the value of the function shall be the value of the expression
         // > in the parentheses of the return statement or shall be zero

@@ -395,19 +395,55 @@ impl Number {
         }
 
         let a = self.scale();
+        // Per POSIX: if b == 0, scale is min(a*0, max(scale, a)) == 0, so
+        // x^0 is always 1 with scale 0 (e.g. `scale=5; 2.5^0` is "1").
+        if other.is_zero() {
+            return Ok(Self(BigDecimal::one()));
+        }
+        let neg_exp = other.0.is_negative();
+        if neg_exp && self.is_zero() {
+            return Err("division by zero");
+        }
+
+        // Bases 0, 1, and -1 never grow in magnitude, so arbitrarily large
+        // exponents are O(1) and must not trip the digit-count cap.
+        let is_zero = self.is_zero();
+        let is_one = !is_zero && self.0 == 1;
+        let is_neg_one = !is_zero && !is_one && self.0 == -1;
+        if is_zero || is_one || is_neg_one {
+            let b_sat = other.0.to_i64().map(i64::unsigned_abs).unwrap_or(u64::MAX);
+            let result_scale = if neg_exp {
+                scale
+            } else {
+                u64::min(a.saturating_mul(b_sat), u64::max(scale, a))
+            };
+            if result_scale > MAX_WORKING_DIGITS {
+                return Err("number too large");
+            }
+            let base_val = if is_zero {
+                Number::zero()
+            } else if is_neg_one {
+                let (exp_int, _) = other.0.with_scale(0).into_bigint_and_exponent();
+                if exp_int.magnitude().bit(0) {
+                    Self(BigDecimal::from(-1))
+                } else {
+                    Self(BigDecimal::one())
+                }
+            } else {
+                Self(BigDecimal::one())
+            };
+            return Ok(base_val.rescale(result_scale));
+        }
+
         let exponent = other.0.to_i64().ok_or("exponent is too large")?;
         let b = exponent.unsigned_abs();
         // Per POSIX: if b >= 0 the scale is min(a*b, max(scale, a)); if b < 0
-        // it is the scale register. b == 0 takes the first branch, giving a
-        // scale of 0 (so e.g. `scale=5; 2.5^0` is "1", not "1.00000").
+        // it is the scale register.
         let result_scale = if exponent >= 0 {
             u64::min(a.saturating_mul(b), u64::max(scale, a))
         } else {
             scale
         };
-        if exponent < 0 && self.is_zero() {
-            return Err("division by zero");
-        }
         // The result has roughly `b * digits(self)` digits. Refuse the ones
         // that could not be held in memory rather than looping toward them.
         if b.saturating_mul(self.0.digits()) > MAX_WORKING_DIGITS {
@@ -887,8 +923,13 @@ mod tests {
             Err("exponent is too large")
         );
         assert_eq!(
-            Number::from(1).pow(&Number::from(10_000_000_000u64), 0),
+            Number::from(10).pow(&Number::from(10_000_000_000u64), 0),
             Err("exponent is too large")
+        );
+        // Trivial bases stay O(1) without looping or tripping the digit cap.
+        assert_eq!(
+            Number::from(1).pow(&Number::from(10_000_000_000u64), 0),
+            Ok(Number::from(1))
         );
     }
 

@@ -1312,7 +1312,7 @@ fn dependency_target(args: &Args, source: &str) -> String {
 /// for an object the build had asked to put in `build/`.
 fn dependency_sink(args: &Args, source: &str) -> Option<std::path::PathBuf> {
     if let Some(file) = &args.deps_file {
-        return Some(std::path::PathBuf::from(file));
+        return (file != "-").then(|| std::path::PathBuf::from(file));
     }
     let output = args.output.as_deref().filter(|p| *p != "-");
     if args.dependencies_replace_output() {
@@ -1576,8 +1576,10 @@ fn process_file(
         // Output assembly
         let asm_file = args.output.clone().unwrap_or_else(|| format!("{}.s", stem));
         if asm_file == "-" {
-            // Write to stdout
-            print!("{}", asm);
+            // Write to stdout without panicking on EPIPE/ENOSPC so scratch cleanup runs.
+            let mut stdout = io::stdout().lock();
+            stdout.write_all(asm.as_bytes())?;
+            stdout.flush()?;
         } else {
             let mut file = File::create(&asm_file)?;
             file.write_all(asm.as_bytes())?;
@@ -1786,7 +1788,9 @@ fn link_objects(
                 link_cmd.arg(format!("-l{}", l));
             }
             LinkItem::RunPath(d) => {
-                link_cmd.arg(format!("-Wl,-rpath,{}", d));
+                // Pass via `-Xlinker` rather than `-Wl,-rpath,<d>` so commas in
+                // the directory path are not split into extra linker options.
+                link_cmd.args(["-Xlinker", "-rpath", "-Xlinker", d]);
             }
             LinkItem::Flag(f) => {
                 link_cmd.arg(f);
@@ -2172,15 +2176,39 @@ fn preprocess_args_from(raw_args: Vec<String>) -> Result<Vec<String>, String> {
     let mut werror_errors = Vec::new();
     // `-f[no-]omit-frame-pointer`, last one wins; only `-pg` asks.
     let mut omit_frame_pointer = false;
+    // `-undef` / `--undef` seen in option position (not as an option's value
+    // or after `--`).
+    let mut undef = false;
+    // Index of the real `--` option terminator in `result`, if any.
+    let mut double_dash_idx: Option<usize> = None;
+
+    if let Some(prog) = raw_args.first() {
+        result.push(prog.clone());
+        i = 1;
+    }
 
     while i < raw_args.len() {
         let arg = &raw_args[i];
+        if arg == "--" {
+            double_dash_idx = Some(result.len());
+            result.push(arg.clone());
+            i += 1;
+            while i < raw_args.len() {
+                if let Some(l) = lang {
+                    lang_overrides.push(format!("--c17-x={l}:{}", raw_args[i]));
+                }
+                result.push(raw_args[i].clone());
+                i += 1;
+            }
+            break;
+        }
         let f_spelling = two_dash_prefix_map(arg);
         let arg = f_spelling.as_ref().unwrap_or(arg);
         let spelled = clap_spelling(arg);
         match arg.as_str() {
             "-fomit-frame-pointer" => omit_frame_pointer = true,
             "-fno-omit-frame-pointer" => omit_frame_pointer = false,
+            "-undef" | "--undef" => undef = true,
             _ => {}
         }
 
@@ -2678,7 +2706,6 @@ fn preprocess_args_from(raw_args: Vec<String>) -> Result<Vec<String>, String> {
     trailer.extend(stack_clash_params);
     // The option macros below are gcc's predefined ones, which `-undef`
     // leaves out as it does the rest.
-    let undef = raw_args.iter().any(|a| a == "-undef");
     if let Some(level) = stack_protector {
         trailer.push(format!("--c17-stack-protector={}", level.option()));
         // gcc's `__SSP__` family, defined as gcc defines it.
@@ -2694,10 +2721,7 @@ fn preprocess_args_from(raw_args: Vec<String>) -> Result<Vec<String>, String> {
         trailer.push("-D".to_string());
         trailer.push("__SUPPORT_SNAN__".to_string());
     }
-    let at = result
-        .iter()
-        .position(|a| a == "--")
-        .unwrap_or(result.len());
+    let at = double_dash_idx.unwrap_or(result.len());
     result.splice(at..at, trailer);
     Ok(result)
 }
@@ -2816,10 +2840,15 @@ fn query_sysroot(raw_args: &[String]) -> Option<&str> {
     let mut dir = None;
     let mut it = raw_args.iter().skip(1);
     while let Some(arg) = it.next() {
+        if arg == "--" {
+            break;
+        }
         if let Some(d) = arg.strip_prefix("--sysroot=") {
             dir = Some(d);
         } else if arg == "--sysroot" {
             dir = it.next().map(String::as_str);
+        } else if takes_next_word(arg) {
+            let _ = it.next();
         }
     }
     dir
@@ -2831,10 +2860,15 @@ fn query_target(raw_args: &[String]) -> Target {
     let mut triple = None;
     let mut it = raw_args.iter().skip(1);
     while let Some(arg) = it.next() {
+        if arg == "--" {
+            break;
+        }
         if let Some(t) = arg.strip_prefix("--target=") {
             triple = Some(t);
         } else if arg == "--target" {
             triple = it.next().map(String::as_str);
+        } else if takes_next_word(arg) {
+            let _ = it.next();
         }
     }
     let Some(triple) = triple else {
@@ -3757,9 +3791,25 @@ fn position_independence(args: &Args, target: &Target) -> target::PositionIndepe
 /// choose rather than the shell's.
 const COMPILER_STACK_BYTES: usize = 256 * 1024 * 1024;
 
+fn run_compiler_thread() -> i32 {
+    match compile_main() {
+        Ok(()) => 0,
+        Err(e) => {
+            if let Some(io_err) = e.downcast_ref::<io::Error>() {
+                eprintln!("c17: {}", plib::diag::io_error_text(io_err));
+            } else {
+                eprintln!("c17: {e}");
+            }
+            1
+        }
+    }
+}
+
 fn main() -> ! {
+    plib::io::ensure_std_fds_open();
     // `RUST_MIN_STACK` is honoured, so a build that needs still more has a way
-    // to say so without a rebuild.
+    // to say so without a rebuild. Fall back to the default stack size if a
+    // tight `RLIMIT_AS` or overcommit policy refuses the large reservation.
     let stack = std::env::var("RUST_MIN_STACK")
         .ok()
         .and_then(|v| v.parse().ok())
@@ -3769,13 +3819,8 @@ fn main() -> ! {
     // carry back across the join anyway.
     std::thread::Builder::new()
         .stack_size(stack)
-        .spawn(|| match compile_main() {
-            Ok(()) => 0,
-            Err(e) => {
-                eprintln!("c17: {e}");
-                1
-            }
-        })
+        .spawn(run_compiler_thread)
+        .or_else(|_| std::thread::Builder::new().spawn(run_compiler_thread))
         .expect("failed to start the compiler thread")
         .join()
         .map(std::process::exit)
@@ -3958,23 +4003,30 @@ fn compile_main() -> Result<(), Box<dyn std::error::Error>> {
         .iter()
         .filter(|o| o.kind == OperandKind::Source)
         .count();
+    let compile_count = operands
+        .iter()
+        .filter(|o| matches!(o.kind, OperandKind::Source | OperandKind::Asm))
+        .count();
 
-    if args.verbose
-        && operands
-            .iter()
-            .any(|o| matches!(o.kind, OperandKind::Source | OperandKind::Asm))
-    {
+    if args.verbose && compile_count > 0 {
         eprint!("{}", include_search_list(&args, &target));
     }
 
-    // A single -o names one output. With -c and several sources it would name
-    // each of them in turn, so every object but the last is overwritten. The
-    // spec leaves this unspecified (88338-88343); say so rather than silently
-    // producing one object.
-    if args.compile_only && args.output.is_some() && source_count > 1 {
+    // A single -o names one output. With -c or -S and several inputs it would
+    // name each of them in turn, so every output but the last is overwritten.
+    // The spec leaves `-c -o` with several inputs unspecified (88338-88343);
+    // say so rather than silently producing one file.
+    if args.compile_only && args.output.is_some() && compile_count > 1 {
         refused |= driver_leniency(&format!(
             "{} ({})",
             gettext("-o applies only to the last source operand with -c"),
+            compile_count
+        ));
+    }
+    if args.asm_only && args.output.is_some() && source_count > 1 {
+        refused |= driver_leniency(&format!(
+            "{} ({})",
+            gettext("-o applies only to the last source operand with -S"),
             source_count
         ));
     }
@@ -3987,8 +4039,10 @@ fn compile_main() -> Result<(), Box<dyn std::error::Error>> {
     // partial answer worth writing, so refuse instead. `-MF` names the same
     // single file for the same reason, and `-o` also stands in for it here
     // (`dependency_sink`), so both spellings are caught.
-    let deps_to_one_file =
-        args.deps_file.is_some() || args.output.as_deref().is_some_and(|p| p != "-");
+    let deps_to_one_file = match args.deps_file.as_deref() {
+        Some(p) => p != "-",
+        None => args.output.as_deref().is_some_and(|p| p != "-"),
+    };
     if args.dependencies_replace_output() && deps_to_one_file && source_count > 1 {
         eprintln!(
             "c17: {} ({})",
@@ -4077,6 +4131,20 @@ fn compile_main() -> Result<(), Box<dyn std::error::Error>> {
                         failed = true;
                     }
                 }
+                diag::reset_counts();
+            }
+            OperandKind::Asm if args.asm_only => {
+                // `-S` stops before assembly: plain `.s` needs nothing, while
+                // `.S` is still preprocessed for errors and `-MD` rules.
+                if args.lang_of(&op.path) == Lang::AsmCpp {
+                    let result = preprocess_asm(&op.path, &args, &target);
+                    diag::finish_unit();
+                    if let Err(e) = result {
+                        eprintln!("c17: {}: {}", op.path, plib::diag::io_error_text(&e));
+                        failed = true;
+                    }
+                    diag::reset_counts();
+                }
             }
             OperandKind::Asm => {
                 let result = assemble_operand(&op.path, &args, &target, scratch.path(), idx);
@@ -4089,6 +4157,7 @@ fn compile_main() -> Result<(), Box<dyn std::error::Error>> {
                         failed = true;
                     }
                 }
+                diag::reset_counts();
             }
             OperandKind::Source => {
                 let obj_name = source_object_name(&op.path, &args, scratch.path(), idx);

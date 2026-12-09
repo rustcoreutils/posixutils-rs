@@ -2320,3 +2320,264 @@ fn c17_non_utf8_argument_is_reported() {
 fn help_write_error_on_full_device() {
     plib::testing::assert_write_error_message_on_full_device("c17", &["--help"], b"", 1);
 }
+
+/// POSIX XBD 12.2 Guideline 10: `--` ends option processing, so every word
+/// after it is an operand and must not be rewritten, rejected as an unknown
+/// option, or acted on as a driver query by `preprocess_args_from`.
+#[test]
+fn driver_double_dash_terminates_options() {
+    let w = WorkDir::new("double_dash");
+    w.write("-funknown.c", "int fu(void) { return 1; }\n");
+    w.write("-Wl,bad.c", "int wl(void) { return 2; }\n");
+    w.write("-dumpmachine", "int dm(void) { return 3; }\n");
+    w.write("-o", "int oo(void) { return 4; }\n");
+
+    let run_in = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_c17"))
+            .args(args)
+            .current_dir(w.path())
+            .output()
+            .expect("failed to run c17")
+    };
+
+    for (args, expected_obj) in [
+        (&["-c", "--", "-funknown.c"][..], "-funknown.o"),
+        (&["-c", "--", "-Wl,bad.c"][..], "-Wl,bad.o"),
+        (
+            &["-c", "-x", "c", "--", "-dumpmachine"][..],
+            "-dumpmachine.o",
+        ),
+        (&["-c", "-x", "c", "--", "-o"][..], "-o.o"),
+    ] {
+        let out = run_in(args);
+        assert!(
+            out.status.success(),
+            "c17 {args:?} failed: stdout={:?} stderr={:?}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            w.join(expected_obj).exists(),
+            "c17 {args:?} did not create {expected_obj}"
+        );
+    }
+}
+
+/// An option's value (`-o --`, `-o -undef`) must not be mistaken for a bare
+/// `--` terminator or `-undef` flag during argument preprocessing.
+#[test]
+fn driver_option_values_do_not_trigger_flag_scans() {
+    let w = WorkDir::new("optval_isolation");
+    w.write("a.c", "int a(void) { return 1; }\n");
+    w.write(
+        "ssp.c",
+        "#ifdef __SSP__\nint has_ssp = __SSP__;\n#else\nint no_ssp = 1;\n#endif\n",
+    );
+
+    let run_in = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_c17"))
+            .args(args)
+            .current_dir(w.path())
+            .output()
+            .expect("failed to run c17")
+    };
+
+    // `-g` is appended to the trailer spliced before `--`; `-o --` names a
+    // file, not the option terminator, so `-g` must not be spliced between
+    // `-o` and `--`.
+    let out = run_in(&["-g", "-c", "-o", "--", "a.c"]);
+    assert!(
+        out.status.success(),
+        "c17 -g -c -o -- a.c failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(w.join("--").exists(), "expected output file '--'");
+    assert!(
+        !w.join("-g").exists(),
+        "trailer '-g' was stolen as -o value"
+    );
+
+    // `-o -undef` names an output file, not the `-undef` flag, so
+    // `-fstack-protector` must still predefine `__SSP__`.
+    let out = run_in(&["-fstack-protector", "-E", "-o", "-undef", "ssp.c"]);
+    assert!(
+        out.status.success(),
+        "c17 -fstack-protector -E -o -undef ssp.c failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let body = std::fs::read_to_string(w.join("-undef")).expect("expected '-undef'");
+    assert!(
+        body.contains("has_ssp"),
+        "`-o -undef` falsely suppressed __SSP__:\n{body}"
+    );
+}
+
+/// POSIX `-R directory` permits commas in directory names; passing it via
+/// `-Wl,-rpath,<dir>` splits on commas and injects spurious linker arguments.
+#[test]
+fn driver_runpath_directory_with_comma() {
+    let w = WorkDir::new("rpath_comma");
+    let comma_dir = w.join("dir,with,comma");
+    std::fs::create_dir_all(&comma_dir).expect("mkdir");
+    let src = w.write("main.c", "int main(void) { return 0; }\n");
+    let exe = w.join("prog");
+
+    let r = run_c17(&["-R", &s(&comma_dir), "-o", &s(&exe), &s(&src)]);
+    assert!(
+        r.success,
+        "-R with a comma in the directory path failed:\n{}",
+        r.stderr
+    );
+    assert_eq!(run_exe(&exe), 0);
+
+    #[cfg(target_os = "linux")]
+    {
+        let lib_src = w.write("libfoo.c", "int foo_fn(void) { return 42; }\n");
+        let lib_so = comma_dir.join("libfoo.so");
+        let r = run_c17(&["-G", "-o", &s(&lib_so), &s(&lib_src)]);
+        assert!(r.success, "failed to build libfoo.so:\n{}", r.stderr);
+
+        let user_src = w.write(
+            "usefoo.c",
+            "int foo_fn(void);\nint main(void) { return foo_fn() - 42; }\n",
+        );
+        let use_exe = w.join("usefoo");
+        let r = run_c17(&[
+            "-L",
+            &s(&comma_dir),
+            "-R",
+            &s(&comma_dir),
+            "-o",
+            &s(&use_exe),
+            &s(&user_src),
+            "-l",
+            "foo",
+        ]);
+        assert!(
+            r.success,
+            "failed to link against libfoo.so in comma dir:\n{}",
+            r.stderr
+        );
+        assert_eq!(run_exe(&use_exe), 0, "runtime rpath did not resolve libfoo");
+    }
+}
+
+/// Error counts from a failing `.S` operand under `-E` must be reset before
+/// the next operand runs, so a subsequent valid file is not falsely diagnosed
+/// as failing preprocessing too.
+#[test]
+fn driver_asm_error_state_does_not_leak_to_next_operand() {
+    let w = WorkDir::new("asm_noleak");
+    let bad = w.write("bad.S", "#error boom_in_S\n");
+    let good = w.write("good.c", "int ok_after_bad_s = 1;\n");
+
+    let r = run_c17(&["-E", &s(&bad), &s(&good)]);
+    assert!(!r.success);
+    assert!(
+        r.stdout.contains("ok_after_bad_s"),
+        "good.c should still be preprocessed after bad.S:\n{}",
+        r.stdout
+    );
+    assert!(
+        !r.stderr.contains("good.c"),
+        "stale error count from bad.S poisoned good.c:\n{}",
+        r.stderr
+    );
+}
+
+/// `-S` stops before assembly, so plain `.s` operands must not be handed to
+/// `as`, and `.S` operands must be preprocessed without assembling.
+#[test]
+fn driver_dash_s_does_not_assemble_asm_operands() {
+    let w = WorkDir::new("s_no_asm");
+    let bad_asm = w.write("not_asm.s", "this is not valid assembly !!!\n");
+    let r = run_c17(&["-S", &s(&bad_asm)]);
+    assert!(
+        r.success,
+        "-S must not invoke the assembler on a .s operand:\n{}",
+        r.stderr
+    );
+}
+
+/// `-S -o` with several sources, and `-c -o` with multiple inputs including
+/// assembly operands, must warn (and fail under `-Werror`) rather than
+/// silently overwriting the single output file.
+#[test]
+fn driver_warns_on_single_output_for_multiple_s_or_asm_inputs() {
+    let w = WorkDir::new("multi_s_asm");
+    let a = w.write("a.c", "int a(void) { return 1; }\n");
+    let b = w.write("b.c", "int b(void) { return 2; }\n");
+    let asm = w.write("c.s", "\t.text\n");
+    let out_s = w.join("out.s");
+    let out_o = w.join("out.o");
+
+    let r = run_c17(&["-S", "-o", &s(&out_s), &s(&a), &s(&b)]);
+    assert!(r.success, "{}", r.stderr);
+    assert!(
+        r.stderr.contains("warning") && r.stderr.contains("-o"),
+        "expected -S -o multi-source warning, got:\n{}",
+        r.stderr
+    );
+    let r = run_c17(&["-Werror", "-S", "-o", &s(&out_s), &s(&a), &s(&b)]);
+    assert!(
+        !r.success,
+        "-Werror must reject -S -o with multiple sources"
+    );
+
+    let r = run_c17(&["-c", "-o", &s(&out_o), &s(&a), &s(&asm)]);
+    assert!(r.success, "{}", r.stderr);
+    assert!(
+        r.stderr.contains("warning") && r.stderr.contains("-o"),
+        "expected -c -o warning when mixing .c and .s, got:\n{}",
+        r.stderr
+    );
+}
+
+/// `-MF -` writes the dependency rule to standard output rather than creating
+/// a file named `-`.
+#[test]
+fn driver_dash_mf_dash_writes_to_stdout() {
+    let w = WorkDir::new("mf_dash");
+    let src = w.write("a.c", "int x;\n");
+
+    let out = Command::new(env!("CARGO_BIN_EXE_c17"))
+        .args(["-M", "-MF", "-", &s(&src)])
+        .current_dir(w.path())
+        .output()
+        .expect("failed to run c17");
+    assert!(
+        out.status.success(),
+        "-M -MF - failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains("a.o:"),
+        "expected dependency rule on stdout, got: {stdout:?}"
+    );
+    assert!(
+        !w.join("-").exists(),
+        "-MF - must not create a file named '-'"
+    );
+}
+
+/// Top-level I/O failures (such as an unusable `TMPDIR`) must not leak Rust's
+/// `(os error N)` parenthetical to the user.
+#[test]
+fn driver_tmpdir_error_omits_os_error_parenthetical() {
+    let w = WorkDir::new("bad_tmpdir");
+    let src = w.write("a.c", "int main(void) { return 0; }\n");
+    let bad_tmp = w.join("no_such_tmpdir");
+
+    let out = Command::new(env!("CARGO_BIN_EXE_c17"))
+        .args(["-c", &s(&src), "-o", &s(&w.join("a.o"))])
+        .env("TMPDIR", &bad_tmp)
+        .output()
+        .expect("failed to run c17");
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !stderr.contains("(os error"),
+        "raw Rust errno parenthetical leaked: {stderr:?}"
+    );
+}

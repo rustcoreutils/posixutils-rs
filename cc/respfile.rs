@@ -20,18 +20,25 @@
 //   to the working directory;
 // - an `@file` that cannot be read stays as written, an ordinary argument.
 //
-// gcc stops a runaway after 2000 expansions; this refuses the cycle itself,
-// which is the only way a finite set of files can expand forever.
+// gcc stops a runaway after 2000 expansions; enforce both cycle detection
+// (for direct self-inclusion) and the same 2000-expansion cap (for non-cyclic
+// exponential DAGs).
 
 use std::path::PathBuf;
 
+/// Maximum number of `@file` expansions per invocation, matching libiberty's
+/// `expandargv` cap so non-cyclic exponential DAGs fail fast.
+const MAX_EXPANSIONS: usize = 2000;
+
 /// Expand every `@file` in `argv`, leaving `argv[0]` alone.
 ///
-/// The error names a response file that includes itself.
+/// Fails on a cyclic inclusion or once more than `MAX_EXPANSIONS` response
+/// files are expanded.
 pub fn expand(argv: Vec<String>) -> Result<Vec<String>, String> {
     let mut it = argv.into_iter();
     let mut out: Vec<String> = it.next().into_iter().collect();
-    expand_into(it, &mut Vec::new(), &mut out)?;
+    let mut expansions = 0usize;
+    expand_into(it, &mut Vec::new(), &mut expansions, &mut out)?;
     Ok(out)
 }
 
@@ -40,6 +47,7 @@ pub fn expand(argv: Vec<String>) -> Result<Vec<String>, String> {
 fn expand_into(
     args: impl IntoIterator<Item = String>,
     open: &mut Vec<PathBuf>,
+    expansions: &mut usize,
     out: &mut Vec<String>,
 ) -> Result<(), String> {
     for arg in args {
@@ -55,8 +63,17 @@ fn expand_into(
         if open.contains(&key) {
             return Err(format!("response file includes itself: {name}"));
         }
+        *expansions += 1;
+        if *expansions > MAX_EXPANSIONS {
+            return Err("error: too many @-files encountered".to_string());
+        }
         open.push(key);
-        expand_into(split(&String::from_utf8_lossy(&bytes)), open, out)?;
+        expand_into(
+            split(&String::from_utf8_lossy(&bytes)),
+            open,
+            expansions,
+            out,
+        )?;
         open.pop();
     }
     Ok(())
@@ -192,5 +209,21 @@ mod tests {
         std::fs::write(&b, format!("-DB @{}", a.display())).unwrap();
         let err = expand(argv(&[&format!("@{}", a.display())])).unwrap_err();
         assert!(err.contains("response file includes itself"), "{err}");
+    }
+
+    #[test]
+    fn expand_caps_exponential_dag() {
+        let dir = scratch();
+        let mut prev = dir.path().join("f0");
+        std::fs::write(&prev, "-DA=1").unwrap();
+        for k in 1..=12 {
+            let next = dir.path().join(format!("f{k}"));
+            std::fs::write(&next, format!("@{} @{}", prev.display(), prev.display())).unwrap();
+            prev = next;
+        }
+        // 2^12 = 4096 expansions with no cycle must hit the cap rather than
+        // growing exponentially.
+        let err = expand(argv(&[&format!("@{}", prev.display())])).unwrap_err();
+        assert!(err.contains("too many @-files"), "{err}");
     }
 }

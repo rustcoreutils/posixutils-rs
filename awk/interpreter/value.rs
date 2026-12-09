@@ -13,7 +13,7 @@ use std::rc::Rc;
 use super::array::Array;
 use super::format::{fmt_write_signed_f64, FormatArgs, I64_LIMIT};
 use super::string::AwkString;
-use super::{bool_to_f64, is_integer, sprintf, strtod};
+use super::{is_integer, sprintf, strtod};
 use crate::program::SpecialVar;
 use crate::regex::Regex;
 
@@ -22,11 +22,10 @@ use crate::regex::Regex;
 pub(crate) enum AwkValueVariant {
     Number(f64),
     String(AwkString),
-    Array(Array),
-    Regex {
-        ere: Rc<Regex>,
-        matches_record: bool,
-    },
+    Array(Box<Array>),
+    /// A compiled ERE pushed by `OpCode::PushEre` directly for `~`, `!~`,
+    /// `match`, `sub`, `gsub`, or `split` (never stored in a variable).
+    Regex(Rc<Regex>),
     Uninitialized,
     UninitializedScalar,
 }
@@ -66,8 +65,9 @@ impl AwkValue {
             AwkValueVariant::Number(x) => *x,
             AwkValueVariant::String(s) => strtod(s.as_str()),
             AwkValueVariant::UninitializedScalar => 0.0,
-            AwkValueVariant::Regex { matches_record, .. } => bool_to_f64(*matches_record),
-            AwkValueVariant::Array(_) | AwkValueVariant::Uninitialized => {
+            AwkValueVariant::Regex(_)
+            | AwkValueVariant::Array(_)
+            | AwkValueVariant::Uninitialized => {
                 panic!("not a scalar")
             }
         }
@@ -83,9 +83,10 @@ impl AwkValue {
                     !s.is_empty()
                 }
             }
-            AwkValueVariant::Regex { matches_record, .. } => *matches_record,
             AwkValueVariant::UninitializedScalar => false,
-            AwkValueVariant::Array(_) | AwkValueVariant::Uninitialized => {
+            AwkValueVariant::Regex(_)
+            | AwkValueVariant::Array(_)
+            | AwkValueVariant::Uninitialized => {
                 panic!("not a scalar")
             }
         }
@@ -97,15 +98,16 @@ impl AwkValue {
                 if is_integer(num) {
                     Ok(integer_to_string(num).into())
                 } else {
-                    sprintf(num_fmt, &mut [num.into()], num_fmt)
+                    // Use the default floating-point format for any nested `%s`
+                    // conversion so a `%s` inside CONVFMT or OFMT cannot recurse.
+                    sprintf(num_fmt, &mut [num.into()], "%.6g")
                 }
             }
             AwkValueVariant::String(s) => Ok(s),
-            AwkValueVariant::Regex { matches_record, .. } => {
-                Ok(if matches_record { "1" } else { "0" }.into())
-            }
             AwkValueVariant::UninitializedScalar => Ok(AwkString::default()),
-            AwkValueVariant::Array(_) | AwkValueVariant::Uninitialized => {
+            AwkValueVariant::Regex(_)
+            | AwkValueVariant::Array(_)
+            | AwkValueVariant::Uninitialized => {
                 panic!("not a scalar")
             }
         }
@@ -126,7 +128,7 @@ impl AwkValue {
         match &mut self.value {
             AwkValueVariant::Array(array) => Ok(array),
             value @ AwkValueVariant::Uninitialized => {
-                *value = AwkValueVariant::Array(Array::default());
+                *value = AwkValueVariant::Array(Box::default());
                 if let AwkValueVariant::Array(array) = value {
                     Ok(array)
                 } else {
@@ -173,7 +175,7 @@ impl AwkValue {
     /// value of anything else, a number converted with `convfmt`.
     pub(crate) fn into_ere(self, convfmt: &str) -> Result<Rc<Regex>, String> {
         match self.value {
-            AwkValueVariant::Regex { ere, .. } => Ok(ere),
+            AwkValueVariant::Regex(ere) => Ok(ere),
             AwkValueVariant::String(s) => Regex::dynamic(&s),
             AwkValueVariant::UninitializedScalar => Regex::dynamic(""),
             AwkValueVariant::Number(_) => Regex::dynamic(&self.scalar_to_string(convfmt)?),
@@ -196,25 +198,10 @@ impl AwkValue {
     }
 
     /// The ERE `ere` as the operand of `~` or of a builtin taking an ERE,
-    /// which uses only the expression: unlike [`Self::from_ere`], it is not
-    /// matched against $0.
+    /// which uses only the expression without matching against `$0`.
     pub(crate) fn ere_operand(ere: Rc<Regex>) -> Self {
         Self {
-            value: AwkValueVariant::Regex {
-                ere,
-                matches_record: false,
-            },
-            ref_type: AwkRefType::None,
-        }
-    }
-
-    pub(crate) fn from_ere(ere: Rc<Regex>, record: &str) -> Self {
-        let matches_record = ere.matches(record);
-        Self {
-            value: AwkValueVariant::Regex {
-                ere,
-                matches_record,
-            },
+            value: AwkValueVariant::Regex(ere),
             ref_type: AwkRefType::None,
         }
     }
@@ -264,7 +251,7 @@ impl From<&str> for AwkValue {
 impl From<Array> for AwkValue {
     fn from(value: Array) -> Self {
         Self {
-            value: AwkValueVariant::Array(value),
+            value: AwkValueVariant::Array(Box::new(value)),
             ref_type: AwkRefType::None,
         }
     }

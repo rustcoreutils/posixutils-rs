@@ -8,7 +8,7 @@
 //
 
 use std::cell::UnsafeCell;
-use std::rc::Rc;
+use std::mem::MaybeUninit;
 
 use super::array::{Array, Key, KeyIterator, ValueIndex};
 use super::value::{AwkRefType, AwkValue, AwkValueVariant};
@@ -51,25 +51,26 @@ pub(crate) enum StackValue {
     ArrayElementRef(ArrayElementRef),
     UninitializedRef(*mut AwkValue),
     Iterator(ArrayIterator),
-    Invalid,
 }
 
 impl StackValue {
     /// # Safety
     /// the caller has to ensure that the value is valid and dereferencable
+    #[inline(always)]
     pub(crate) unsafe fn value_ref(&mut self) -> &mut AwkValue {
         match self {
             StackValue::Value(val) => val.get_mut(),
             StackValue::ValueRef(val_ref) => &mut **val_ref,
             StackValue::UninitializedRef(val_ref) => &mut **val_ref,
             StackValue::ArrayElementRef(array_element_ref) => &mut *array_element_ref.element(),
-            _ => unreachable!("invalid stack value"),
+            StackValue::Iterator(_) => unreachable!("invalid stack value"),
         }
     }
 
     /// # Safety
     /// if the `StackValue` is an `ArrayElementRef`, the caller has to ensure that the
     /// array is dereferencable
+    #[inline(always)]
     pub(crate) unsafe fn unwrap_ptr(self) -> *mut AwkValue {
         match self {
             StackValue::ValueRef(ptr) => ptr,
@@ -82,6 +83,7 @@ impl StackValue {
         }
     }
 
+    #[inline(always)]
     pub(crate) fn unwrap_array_iterator(self) -> ArrayIterator {
         match self {
             StackValue::Iterator(array_iterator) => array_iterator,
@@ -91,6 +93,7 @@ impl StackValue {
 
     /// # Safety
     /// pointers inside the `StackValue` have to be valid and dereferencable
+    #[inline(always)]
     pub(crate) unsafe fn into_owned(self) -> AwkValue {
         match self {
             StackValue::Value(val) => val.into_inner(),
@@ -99,12 +102,13 @@ impl StackValue {
             StackValue::ArrayElementRef(array_element_ref) => (*array_element_ref.element())
                 .clone()
                 .into_ref(AwkRefType::None),
-            _ => unreachable!("invalid stack value"),
+            StackValue::Iterator(_) => unreachable!("invalid stack value"),
         }
     }
 
     /// # Safety
     /// pointers inside the `StackValue` have to be valid and dereferencable
+    #[inline(always)]
     pub(crate) unsafe fn ensure_value_is_scalar(&mut self) -> Result<(), String> {
         self.value_ref().ensure_value_is_scalar()
     }
@@ -112,11 +116,16 @@ impl StackValue {
     /// # Safety
     /// `value` has to be a valid pointer at least until the value preceding it
     /// on the stack is popped
+    #[inline(always)]
     pub(crate) unsafe fn from_var(value: *mut AwkValue) -> Self {
         let value_ref = &mut *value;
-        match value_ref.value {
+        match &value_ref.value {
             AwkValueVariant::Array(_) => StackValue::ValueRef(value),
             AwkValueVariant::Uninitialized => StackValue::UninitializedRef(value),
+            AwkValueVariant::Number(x) => StackValue::Value(UnsafeCell::new(AwkValue {
+                value: AwkValueVariant::Number(*x),
+                ref_type: AwkRefType::None,
+            })),
             _ => StackValue::Value(UnsafeCell::new(value_ref.clone())),
         }
     }
@@ -132,86 +141,61 @@ impl StackValue {
                 StackValue::ArrayElementRef(array_element_ref.clone())
             }
             StackValue::Iterator(iterator) => StackValue::Iterator(iterator.clone()),
-            StackValue::Invalid => StackValue::Invalid,
         }
     }
 }
 
 impl From<AwkValue> for StackValue {
+    #[inline(always)]
     fn from(value: AwkValue) -> Self {
         StackValue::Value(UnsafeCell::new(value))
     }
 }
 
 pub(crate) struct CallFrame<'i> {
-    pub(crate) function_name: Rc<str>,
+    pub(crate) function_name: &'i str,
     pub(crate) source_locations: &'i [SourceLocation],
-    pub(crate) bp: *mut StackValue,
-    pub(crate) sp: *mut StackValue,
+    pub(crate) bp: usize,
     pub(crate) ip: isize,
     pub(crate) instructions: &'i [OpCode],
 }
 
-/// The memory of the operand stack: room for `capacity` values, of which
-/// only those ever pushed are initialized.  The room is allocated but not
-/// written, so the pages of a deep stack a program never reaches cost
-/// nothing, and a program may recurse deeply without every run paying to
-/// initialize the whole stack.
+/// The backing buffer of the operand stack: room for `capacity` uninitialized
+/// `StackValue` slots.  Allocated uninitialized so unused pages of a deep
+/// stack cost nothing.  Every initialized slot lives in the active `Stack`'s
+/// `[0, sp)` range and is dropped by `Stack::drop` before `StackMemory` can
+/// be reused or dropped.
 pub(crate) struct StackMemory {
-    base: *mut StackValue,
-    capacity: usize,
-    /// One past the last value ever pushed; everything before it is
-    /// initialized.
-    initialized_end: *mut StackValue,
+    slots: Box<[UnsafeCell<MaybeUninit<StackValue>>]>,
 }
 
 impl StackMemory {
     pub(crate) fn new(capacity: usize) -> Self {
-        let layout = std::alloc::Layout::array::<StackValue>(capacity).expect("stack too large");
-        // SAFETY: the layout is not empty (StackValue is not zero-sized, and
-        // capacity is positive)
-        let base = unsafe { std::alloc::alloc(layout) }.cast::<StackValue>();
-        if base.is_null() {
-            std::alloc::handle_alloc_error(layout);
-        }
-        Self {
-            base,
-            capacity,
-            initialized_end: base,
-        }
-    }
-}
-
-impl Drop for StackMemory {
-    fn drop(&mut self) {
-        // SAFETY: the values in [base, initialized_end) are initialized, and
-        // base was allocated with this layout
-        unsafe {
-            let initialized = self.initialized_end.offset_from(self.base) as usize;
-            std::ptr::drop_in_place(std::ptr::slice_from_raw_parts_mut(self.base, initialized));
-            let layout = std::alloc::Layout::array::<StackValue>(self.capacity).unwrap();
-            std::alloc::dealloc(self.base.cast(), layout);
-        }
+        assert!(capacity > 0);
+        // SAFETY: `UnsafeCell<MaybeUninit<StackValue>>` requires no
+        // initialization (every byte pattern is valid for `MaybeUninit`).
+        let slots = unsafe {
+            Box::<[UnsafeCell<MaybeUninit<StackValue>>]>::new_uninit_slice(capacity).assume_init()
+        };
+        Self { slots }
     }
 }
 
 /// # Invariants
-/// - `sp` and `bp` are pointers into the same
-///   contiguously allocated chunk of memory
-/// - `stack_end` is one past the last valid pointer
-///   of the allocated memory starting at `bp`
-/// - values in the range [`bp`, `sp`) can be accessed safely
-/// - values before `*initialized_end` are initialized; `sp` never passes
-///   it, as values are pushed one at a time
+/// - `0 <= bp <= sp <= slots.len()`
+/// - slots in `[0, sp)` are initialized `StackValue`s
+/// - slots in `[sp, slots.len())` are uninitialized
+/// - `slots` is held as a shared slice `&'s [UnsafeCell<...>]` so pushing or
+///   popping at `sp` never invalidates raw pointers to `StackValue::Value`
+///   slots below `sp` under Stacked Borrows
 pub(crate) struct Stack<'i, 's> {
-    pub(crate) current_function_name: Rc<str>,
+    pub(crate) current_function_name: &'i str,
     pub(crate) ip: isize,
     pub(crate) instructions: &'i [OpCode],
     pub(crate) source_locations: &'i [SourceLocation],
-    pub(crate) sp: *mut StackValue,
-    pub(crate) bp: *mut StackValue,
-    pub(crate) stack_end: *mut StackValue,
-    pub(crate) initialized_end: &'s mut *mut StackValue,
+    pub(crate) sp: usize,
+    pub(crate) bp: usize,
+    slots: &'s [UnsafeCell<MaybeUninit<StackValue>>],
     pub(crate) call_frames: Vec<CallFrame<'i>>,
 }
 
@@ -220,12 +204,13 @@ impl<'i, 's> Stack<'i, 's> {
     /// pops the `StackValue` on top of the stack.
     /// # Returns
     /// The top stack value if there is one. `None` otherwise
+    #[inline(always)]
     pub(crate) fn pop(&mut self) -> Option<StackValue> {
         if self.sp != self.bp {
-            let mut value = StackValue::Invalid;
-            self.sp = unsafe { self.sp.sub(1) };
-            unsafe { core::ptr::swap(&mut value, self.sp) };
-            Some(value)
+            self.sp -= 1;
+            // SAFETY: `slots[self.sp]` was initialized by `push` and is no
+            // longer referenced by any slot above it.
+            Some(unsafe { (*self.slots[self.sp].get()).assume_init_read() })
         } else {
             None
         }
@@ -236,22 +221,18 @@ impl<'i, 's> Stack<'i, 's> {
     /// returns an error in case of stack overflow
     /// # Safety
     /// `value` has to be valid at least until the value preceding it is popped
+    #[inline(always)]
     pub(crate) unsafe fn push(&mut self, value: StackValue) -> Result<(), String> {
-        if self.sp == self.stack_end {
+        if self.sp == self.slots.len() {
             Err("stack overflow".to_string())
         } else {
-            if self.sp < *self.initialized_end {
-                *self.sp = value;
-            } else {
-                // a slot never used before: nothing to drop
-                std::ptr::write(self.sp, value);
-                *self.initialized_end = self.sp.add(1);
-            }
-            self.sp = self.sp.add(1);
+            (*self.slots[self.sp].get()).write(value);
+            self.sp += 1;
             Ok(())
         }
     }
 
+    #[inline(always)]
     pub(crate) fn pop_scalar_value(&mut self) -> Result<AwkValue, String> {
         let mut value = self.pop().expect("empty stack");
         // safe by type invariance
@@ -261,9 +242,47 @@ impl<'i, 's> Stack<'i, 's> {
         }
     }
 
+    /// Pop a scalar value and return its numeric (`f64`) value directly,
+    /// avoiding `AwkValue` moves/clones on the common `Number` path.
+    #[inline(always)]
+    pub(crate) fn pop_f64(&mut self) -> Result<f64, String> {
+        let mut sv = self.pop().expect("empty stack");
+        if let StackValue::Value(val) = &sv {
+            // SAFETY: `sv` is uniquely owned here.
+            if let AwkValueVariant::Number(x) = unsafe { &*val.get() }.value {
+                return Ok(x);
+            }
+        }
+        // SAFETY: stack values on the operand stack are valid and dereferencable.
+        unsafe {
+            sv.ensure_value_is_scalar()?;
+            Ok(sv.value_ref().scalar_as_f64())
+        }
+    }
+
+    /// Pop a scalar value and return its truth value directly, avoiding
+    /// `AwkValue` moves/clones on the common `Number` path.
+    #[inline(always)]
+    pub(crate) fn pop_bool(&mut self) -> Result<bool, String> {
+        let mut sv = self.pop().expect("empty stack");
+        if let StackValue::Value(val) = &sv {
+            // SAFETY: `sv` is uniquely owned here.
+            if let AwkValueVariant::Number(x) = unsafe { &*val.get() }.value {
+                return Ok(x != 0.0);
+            }
+        }
+        // SAFETY: stack values on the operand stack are valid and dereferencable.
+        unsafe {
+            sv.ensure_value_is_scalar()?;
+            Ok(sv.value_ref().scalar_as_bool())
+        }
+    }
+
+    #[inline(always)]
     pub(crate) fn get_mut_value_ptr(&mut self, index: usize) -> Option<*mut AwkValue> {
-        if unsafe { self.sp.offset_from(self.bp) } >= index as isize {
-            let value = unsafe { &*self.bp.add(index) };
+        if self.sp - self.bp > index {
+            // SAFETY: `self.bp + index < self.sp`, so this slot is initialized.
+            let value = unsafe { (*self.slots[self.bp + index].get()).assume_init_ref() };
             match value {
                 StackValue::Value(val) => Some(val.get()),
                 StackValue::ValueRef(val_ref) => Some(*val_ref),
@@ -275,6 +294,24 @@ impl<'i, 's> Stack<'i, 's> {
         }
     }
 
+    /// Unwind remaining frames in LIFO order, dropping all initialized stack
+    /// slots and ending any active `for-in` iterators so an early `next`,
+    /// `nextfile`, `exit`, or runtime error does not leak memory or
+    /// `Array::iterator_count`.
+    pub(crate) fn unwind_iterators(&mut self) {
+        self.call_frames.clear();
+        self.bp = 0;
+        while let Some(sv) = self.pop() {
+            if let StackValue::Iterator(iter) = sv {
+                // SAFETY: values are popped in LIFO order before any local
+                // array below them, and globals outlive the stack.
+                if let Ok(array) = unsafe { &mut *iter.array }.as_array() {
+                    array.end_iterator();
+                }
+            }
+        }
+    }
+
     /// Returns a pointer to local `index` for assigning it as a scalar.  A
     /// parameter that still aliases the caller's unset variable stops
     /// aliasing it here: the caller's variable becomes a scalar, as in gawk,
@@ -282,11 +319,13 @@ impl<'i, 's> Stack<'i, 's> {
     /// variable has meanwhile become an array the alias is kept, and the
     /// assignment reports an array used in scalar context.
     pub(crate) fn local_scalar_ref_ptr(&mut self, index: usize) -> Option<*mut AwkValue> {
-        if unsafe { self.sp.offset_from(self.bp) } <= index as isize {
+        if self.sp - self.bp <= index {
             return None;
         }
-        let slot = unsafe { &mut *self.bp.add(index) };
-        if let StackValue::UninitializedRef(caller_var) = slot {
+        let slot_ptr = self.slots[self.bp + index].get();
+        // Inspect through a shared reference first so we do not invalidate
+        // any live raw pointer to an existing `StackValue::Value` in this slot.
+        if let StackValue::UninitializedRef(caller_var) = unsafe { (*slot_ptr).assume_init_ref() } {
             // valid by stack invariance: the caller's variable outlives this frame
             let caller_var = unsafe { &mut **caller_var };
             match caller_var.value {
@@ -300,26 +339,23 @@ impl<'i, 's> Stack<'i, 's> {
                 value: caller_var.value.clone(),
                 ref_type: AwkRefType::None,
             };
-            *slot = StackValue::Value(UnsafeCell::new(local));
+            // SAFETY: this slot held `UninitializedRef` (not `Value`), so no
+            // raw pointer aliases inside it.
+            unsafe {
+                (*slot_ptr).write(StackValue::Value(UnsafeCell::new(local)));
+            }
         }
         self.get_mut_value_ptr(index)
     }
 
-    pub(crate) fn pop_value(&mut self) -> AwkValue {
-        // safe by type invariance
-        unsafe {
-            let value = self.pop().expect("empty stack");
-            value.into_owned()
-        }
-    }
-
-    /// Pops the reference on top of the stack, then the scalar value under it.
-    pub(crate) fn pop_scalar_under_ref(&mut self) -> Result<(AwkValue, &mut AwkValue), String> {
+    /// Pops the reference on top of the stack as a raw pointer, then the scalar
+    /// value under it.
+    pub(crate) fn pop_scalar_under_ref_ptr(&mut self) -> Result<(AwkValue, *mut AwkValue), String> {
         let reference = self.pop().expect("empty stack");
         let value = self.pop_scalar_value()?;
         // safe by type invariance: a reference points to a variable, a field
         // or an array element, never to the stack slots popped here
-        Ok((value, unsafe { &mut *reference.unwrap_ptr() }))
+        Ok((value, unsafe { reference.unwrap_ptr() }))
     }
 
     /// Pops the variable on top of the stack that is used as an array: a
@@ -338,11 +374,12 @@ impl<'i, 's> Stack<'i, 's> {
         unsafe { &mut *self.pop_array_ptr()? }.as_array()
     }
 
-    pub(crate) fn pop_ref(&mut self) -> &mut AwkValue {
+    pub(crate) fn pop_ref_ptr(&mut self) -> *mut AwkValue {
         // safe by type invariance
-        unsafe { &mut *self.pop().expect("empty stack").unwrap_ptr() }
+        unsafe { self.pop().expect("empty stack").unwrap_ptr() }
     }
 
+    #[inline(always)]
     pub(crate) fn push_value<V: Into<AwkValue>>(&mut self, value: V) -> Result<(), String> {
         // a `StackValue::Value` is always valid, so this is safe
         unsafe { self.push(StackValue::from(value.into())) }
@@ -352,30 +389,32 @@ impl<'i, 's> Stack<'i, 's> {
     /// # Safety
     /// `value_ptr` has to be safe to access at least until the value preceding it
     /// on the stack is popped.
+    #[inline(always)]
     pub(crate) unsafe fn push_ref(&mut self, value_ptr: *mut AwkValue) -> Result<(), String> {
         self.push(StackValue::ValueRef(value_ptr))
     }
 
+    #[inline(always)]
     pub(crate) fn next_instruction(&mut self) -> Option<OpCode> {
         self.instructions.get(self.ip as usize).copied()
     }
 
+    #[inline]
     pub(crate) fn call_function(&mut self, function: &'i Function) {
-        unsafe { assert!(self.sp.offset_from(self.bp) >= function.parameters_count as isize) };
+        assert!(self.sp - self.bp >= function.parameters_count);
         // A parameter bound to the caller's unset variable stays an
         // `UninitializedRef` to it, so that using the parameter as an array
         // makes the caller's variable that array; `local_scalar_ref_ptr`
         // ends the alias when the parameter is assigned as a scalar.
-        let new_bp = unsafe { self.sp.sub(function.parameters_count) };
+        let new_bp = self.sp - function.parameters_count;
         let caller_frame = CallFrame {
             bp: self.bp,
-            sp: new_bp,
             ip: self.ip,
             instructions: self.instructions,
             source_locations: self.source_locations,
-            function_name: self.current_function_name.clone(),
+            function_name: self.current_function_name,
         };
-        self.current_function_name = function.name.clone();
+        self.current_function_name = &function.name;
         self.call_frames.push(caller_frame);
         self.bp = new_bp;
         self.ip = 0;
@@ -383,13 +422,16 @@ impl<'i, 's> Stack<'i, 's> {
         self.source_locations = &function.debug_info.source_locations;
     }
 
+    #[inline]
     pub(crate) fn restore_caller(&mut self) {
         let caller_frame = self
             .call_frames
             .pop()
             .expect("tried to restore caller when there is none");
+        // Pop and drop callee parameters and locals in LIFO order so `[0, sp)`
+        // stays the exact initialized region.
+        while self.pop().is_some() {}
         self.bp = caller_frame.bp;
-        self.sp = caller_frame.sp;
         self.instructions = caller_frame.instructions;
         self.source_locations = caller_frame.source_locations;
         self.current_function_name = caller_frame.function_name;
@@ -397,20 +439,22 @@ impl<'i, 's> Stack<'i, 's> {
     }
 
     pub(crate) fn new(main: &'i Action, memory: &'s mut StackMemory) -> Self {
-        let bp = memory.base;
-        // one past the end pointers are safe
-        let stack_end = unsafe { bp.add(memory.capacity) };
         Self {
-            current_function_name: "<start>".into(),
+            current_function_name: "<start>",
             instructions: &main.instructions,
             source_locations: &main.debug_info.source_locations,
             ip: 0,
-            bp,
-            sp: bp,
-            stack_end,
-            initialized_end: &mut memory.initialized_end,
+            bp: 0,
+            sp: 0,
+            slots: &memory.slots,
             call_frames: Vec::new(),
         }
+    }
+}
+
+impl Drop for Stack<'_, '_> {
+    fn drop(&mut self) {
+        self.unwind_iterators();
     }
 }
 
@@ -447,8 +491,8 @@ impl ExecutionResult {
 
 macro_rules! numeric_op {
     ($stack:expr, $op:tt) => {
-        let rhs = $stack.pop_scalar_value()?.scalar_as_f64();
-        let lhs = $stack.pop_scalar_value()?.scalar_as_f64();
+        let rhs = $stack.pop_f64()?;
+        let lhs = $stack.pop_f64()?;
         $stack.push_value(lhs $op rhs)?;
     };
 }

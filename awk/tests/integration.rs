@@ -175,7 +175,7 @@ fn test_awk_case_mapping() {
 }
 
 #[test]
-fn test_awk_getline_pipe_advances_nr() {
+fn test_awk_getline_pipe_leaves_nr_unchanged() {
     test_awk!(getline_pipe_nr);
 }
 
@@ -3136,4 +3136,451 @@ fn awk_regex_rs_in_a_full_read_ends_the_record_at_once() {
         .as_deref(),
         Some("got a\n")
     );
+}
+
+// A %s format in CONVFMT or OFMT must not recurse indefinitely when
+// formatting a non-integer number.
+#[test]
+fn awk_string_convfmt_or_ofmt_does_not_overflow_stack() {
+    assert_awk_cases(&[
+        ("BEGIN { CONVFMT = \"%s\"; print (1.5 \"\") }", "", "1.5\n"),
+        ("BEGIN { OFMT = \"%s\"; print 1.5 }", "", "1.5\n"),
+        ("BEGIN { OFMT = \"[%s]\"; print 1.5 }", "", "[1.5]\n"),
+    ]);
+}
+
+// -v must validate its assignment, reject arrays and invalid FS/RS cleanly
+// (no panic), preserve relative order with -F, allow repeated -F, stop
+// option parsing at the first operand, and accept non-UTF-8 arguments in a
+// single-byte locale.
+#[test]
+fn awk_cli_options_and_v_validation() {
+    // Invalid ERE in -v FS= must exit 1 with a diagnostic, never panic.
+    let (_, stderr, status) = awk_args(&["-v", "FS=[[", "BEGIN { print 1 }"], "");
+    assert_eq!(status, Some(1), "stderr: {stderr}");
+    assert!(!stderr.contains("panicked"), "stderr: {stderr}");
+
+    // Malformed -v assignment must be rejected.
+    for bad in ["foo", "1=2", "=1"] {
+        let (_, stderr, status) = awk_args(&["-v", bad, "BEGIN { print 1 }"], "");
+        assert_eq!(status, Some(1), "bad={bad} stderr={stderr}");
+    }
+
+    // Assigning a scalar to an array via -v or operand must fail cleanly.
+    let (_, stderr, status) = awk_args(&["-v", "ARGV=1", "BEGIN { print 1 }"], "");
+    assert_eq!(status, Some(1), "stderr: {stderr}");
+    let (_, stderr, status) = awk_args(&["-v", "ENVIRON=1", "BEGIN { print 1 }"], "");
+    assert_eq!(status, Some(1), "stderr: {stderr}");
+    let (_, stderr, status) = awk_args(&["BEGIN { a[1]=1 } { print }", "a=hello", "/dev/null"], "");
+    assert_eq!(status, Some(1), "stderr: {stderr}");
+
+    // -F and -v FS= are applied in command-line order; repeated -F keeps the last.
+    let (stdout, stderr, status) = awk_args(&["-F:", "-v", "FS=,", "{ print $1, $2 }"], "a:b,c\n");
+    assert_eq!(
+        (stdout.as_str(), stderr.as_str(), status),
+        ("a:b c\n", "", Some(0))
+    );
+    let (stdout, stderr, status) = awk_args(&["-v", "FS=,", "-F:", "{ print $1, $2 }"], "a:b,c\n");
+    assert_eq!(
+        (stdout.as_str(), stderr.as_str(), status),
+        ("a b,c\n", "", Some(0))
+    );
+    let (stdout, stderr, status) = awk_args(&["-F:", "-F,", "{ print $1, $2 }"], "a:b,c\n");
+    assert_eq!(
+        (stdout.as_str(), stderr.as_str(), status),
+        ("a:b c\n", "", Some(0))
+    );
+
+    // Option parsing stops at the program operand, so hyphen-prefixed arguments
+    // after the program become ARGV operands.
+    let (stdout, stderr, status) =
+        awk_args(&["BEGIN { print ARGC, ARGV[1], ARGV[2] }", "-x", "-v"], "");
+    assert_eq!(
+        (stdout.as_str(), stderr.as_str(), status),
+        ("3 -x -v\n", "", Some(0))
+    );
+
+    // Assigning to a function name via -v must fail cleanly.
+    let (_, stderr, status) = awk_args(&["-v", "f=1", "function f() {} BEGIN {}"], "");
+    assert_eq!(status, Some(1), "stderr: {stderr}");
+
+    // Non-UTF-8 CLI arguments pass through byte-for-byte in the C locale.
+    use std::ffi::OsString;
+    use std::os::unix::ffi::OsStringExt;
+    let out = std::process::Command::new(plib::testing::get_binary_path("awk"))
+        .env("LC_ALL", "C")
+        .arg("BEGIN { print ARGV[1] }")
+        .arg(OsString::from_vec(vec![b'a', 0xff, b'b']))
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0));
+    assert_eq!(out.stdout, vec![b'a', 0xff, b'b', b'\n']);
+}
+
+// Non-lvalue targets in sub/gsub and non-array RHS of `in` must be compile
+// errors (not panics); `in` on an uninitialized local parameter must make it
+// an array; `getline` into an array must fail; `for (SPECIAL in a)` must keep
+// updating the special variable; and `next`/`exit` from a function called
+// inside `for (k in a)` must not leak the array's active-iterator count.
+#[test]
+fn awk_lvalue_array_and_iterator_soundness() {
+    for bad in [
+        "BEGIN { sub(/a/, \"b\", \"abc\") }",
+        "BEGIN { gsub(/a/, \"b\", 1 + 2) }",
+        "BEGIN { print (1 in 2) }",
+    ] {
+        let (_, stderr, status) = awk_args(&[bad], "");
+        assert_eq!(status, Some(1), "bad={bad} stderr={stderr}");
+        assert!(!stderr.contains("panicked"), "bad={bad} stderr={stderr}");
+    }
+
+    assert_awk_cases(&[
+        // `in` on an uninitialized function parameter promotes it to an array.
+        (
+            "function f(a) { return (\"k\" in a) } BEGIN { print f(x); x[\"k\"] = 1; print f(x) }",
+            "",
+            "0\n1\n",
+        ),
+        // `for (OFS in a)` must update OFS via assign(), keeping its special-var behavior.
+        (
+            "BEGIN { a[\":\"] = 1; for (OFS in a) {} print \"x\", \"y\"; OFS = \",\"; print \"x\", \"y\" }",
+            "",
+            "x:y\nx,y\n",
+        ),
+        // `for (NF in a)` must rebuild $0 and keep NF's special-var behavior.
+        (
+            "{ a[1] = 1; for (NF in a) {} print $0; NF = 0; print \"[\" $0 \"]\" }",
+            "p q r\n",
+            "p\n[]\n",
+        ),
+        // `next` inside a function called from `for (k in a)` must unwind the iterator
+        // so later deletions reclaim holes properly.
+        (
+            "function bail() { next }\n\
+             { a[NR] = 1; for (k in a) { delete a[k]; bail() } }\n\
+             END { print length(a) }",
+            "1\n2\n3\n",
+            "0\n",
+        ),
+    ]);
+
+    // `getline` into an array variable must error rather than overwrite it.
+    for prog in [
+        "BEGIN { a[1] = 1; getline a }",
+        "BEGIN { a[1] = 1; getline a < \"/dev/null\" }",
+        "BEGIN { a[1] = 1; \"echo hi\" | getline a }",
+    ] {
+        let (_, stderr, status) = awk_args(&[prog], "hi\n");
+        assert_eq!(status, Some(1), "prog={prog} stderr={stderr}");
+    }
+}
+
+// In a UTF-8 locale, invalid UTF-8 bytes must pass through unchanged alongside
+// valid UTF-8 characters (not double-encoded), and concatenated octal escapes
+// in strings and EREs must form raw bytes decoded in the current locale.
+#[test]
+fn awk_utf8_invalid_bytes_and_octal_escapes() {
+    use std::io::Write;
+    let Some(locale) = plib::testing::utf8_locale() else {
+        return;
+    };
+    let bin = plib::testing::get_binary_path("awk");
+
+    let run = |prog: &str, input: &[u8]| {
+        let mut child = std::process::Command::new(&bin)
+            .env("LC_ALL", &locale)
+            .arg(prog)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdin.take().unwrap().write_all(input).unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        out.stdout
+    };
+
+    // Pass through valid UTF-8 + stray 0xFF byte intact, and match valid UTF-8 on that line.
+    let mixed = b"caf\xc3\xa9 \xff\n";
+    assert_eq!(run("{ print }", mixed), mixed);
+    assert_eq!(
+        run("{ gsub(/café/, \"tea\"); print }", mixed),
+        b"tea \xff\n"
+    );
+
+    // Concatenated octal escapes produce raw UTF-8 bytes in UTF-8 locale (POSIX 85621).
+    assert_eq!(
+        run("BEGIN { s = \"\\303\\251\"; print s, length(s) }", b""),
+        b"\xc3\xa9 1\n"
+    );
+    // And in an ERE, /\303\251/ matches the UTF-8 character é.
+    assert_eq!(
+        run("/\\303\\251/ { print \"matched\" }", "café\n".as_bytes()),
+        b"matched\n"
+    );
+    // Octal value > 0377 wraps to one byte, matching C/gawk/mawk.
+    assert_eq!(run("BEGIN { printf \"%s\", \"\\400\" }", b""), b"\x00");
+}
+
+// Grammar & compiler conformance: multi-dimensional delete, multi-dimensional
+// `in` inside compound expressions, `printf` with no arguments rejected (not
+// misparsed as `print f`), postfix ++/-- only on lvalues (`1 ++b`), assignment
+// on the RHS of &&/||/comparison, duplicate parameter rejection, RSTART in
+// append optimization, and next/nextfile disallowed in BEGIN/END.
+#[test]
+fn awk_grammar_and_compiler_fixes() {
+    assert_awk_cases(&[
+        // Multi-dimensional delete a[1, 2]
+        (
+            "BEGIN { a[1,2] = \"x\"; a[1,3] = \"y\"; delete a[1,2]; print ((1,2) in a), ((1,3) in a) }",
+            "",
+            "0 1\n",
+        ),
+        // Multi-dimensional `in` inside compound expressions
+        (
+            "BEGIN { a[1,2] = 1; print ((1,2) in a && 1), (!(1,2) in a), ((1,2) in a ? \"Y\" : \"N\"), ((1,2) in a == 1) }",
+            "",
+            "1 0 Y 1\n",
+        ),
+        // Postfix ++/-- must not attach to non-lvalue `1`, so `1 ++b` is `1 (++b)`.
+        ("BEGIN { b = 2; print 1 ++b, b }", "", "13 3\n"),
+        ("BEGIN { b = 2; print 1 --b, b }", "", "11 1\n"),
+        // Assignment on RHS of &&, ||, != (matches POSIX grammar / gawk / mawk)
+        ("gsub(/[a-z]/, \"@\") && $0 = $1", "abc def\n", "@@@\n"),
+        (
+            "BEGIN { one = 0; x = (one != one = 1); print x, one }",
+            "",
+            "1 1\n",
+        ),
+        (
+            "BEGIN { a = 0; b = 0; c = 1; print (1 && b = 0 && c), b }",
+            "",
+            "0 0\n",
+        ),
+        // Append optimization must not reorder RSTART read past match().
+        (
+            "BEGIN { RSTART = 0; RSTART = RSTART match(\"abc\", /b/); print RSTART }",
+            "",
+            "02\n",
+        ),
+    ]);
+
+    // Bare `printf` without arguments must be a syntax error, not `print f`.
+    for bad in [
+        "BEGIN { printf }",
+        "BEGIN { printf() }",
+        // `(1, 2) inx` must not parse as `(1, 2) in x`.
+        "BEGIN { x[1,2] = 1; print (1,2) inx }",
+        // Duplicate parameter names must be rejected.
+        "function f(a, a) { return a } BEGIN { print f(1, 2) }",
+        // `next` and `nextfile` in BEGIN/END must be rejected.
+        "BEGIN { next }",
+        "END { next }",
+        "BEGIN { nextfile }",
+        "END { nextfile }",
+        "function f() { next } BEGIN { f() }",
+        "function f() { nextfile } END { f() }",
+    ] {
+        let (_, stderr, status) = awk_args(&[bad], "");
+        assert_eq!(status, Some(1), "bad={bad} stderr={stderr}");
+    }
+}
+
+// POSIX semantics: && and || yield numeric 0/1; standalone /ere/ evaluates to
+// numeric 0/1; cmd | getline leaves NR and FNR unchanged; RS="" with FS="\0"
+// splits on NUL or newline without failing CString regex creation; and
+// close("/dev/stdout") returns -1 when not opened by redirection.
+#[test]
+fn awk_logical_ere_getline_fs_and_close_semantics() {
+    assert_awk_cases(&[
+        // && and || always return numeric 0 or 1 (POSIX Table 3-1).
+        (
+            "BEGIN { print (1 && 5), (1 && \"hi\"), (1 && \"\"), (0 || \"hi\"), (0 || \"\"), (0 || 0) }",
+            "",
+            "1 1 0 1 0 0\n",
+        ),
+        // Standalone /ere/ evaluates to numeric 1 or 0 (POSIX 85654).
+        (
+            "{ split(\"1.0\", a); print (/foo/ == a[1]) }",
+            "foo\n",
+            "1\n",
+        ),
+        (
+            "{ CONVFMT = \"%e\"; print (/foo/ > 0.5) }",
+            "foo\n",
+            "1\n",
+        ),
+        (
+            "{ x = /foo/; print (\"foo\" ~ x), (\"1\" ~ x) }",
+            "foo\n",
+            "0 1\n",
+        ),
+        // cmd | getline must not modify NR or FNR (POSIX 85922-85933).
+        (
+            "BEGIN { \"echo a\" | getline x; print x, NR, FNR; close(\"echo a\") }",
+            "",
+            "a 0 0\n",
+        ),
+        // Paragraph mode (RS="") with single-char FS="\0" must not fail regex CString.
+        (
+            "BEGIN { FS = \"\\0\"; RS = \"\" } { print $1, $2 }",
+            "hi\0ho\n\n",
+            "hi ho\n",
+        ),
+        // close("/dev/stdout") returns -1 if never opened via redirection.
+        (
+            "BEGIN { a = close(\"/dev/stdout\"); print \"x\" > \"/dev/stdout\"; b = close(\"/dev/stdout\"); c = close(\"/dev/stdout\"); print a, b, c }",
+            "",
+            "x\n-1 0 -1\n",
+        ),
+    ]);
+}
+
+// printf %a/%A must format 0.0 as 0x0p+0, emit exponent digit 0 when
+// exponent is 0 (1.0 -> 0x1p+0), compute exact width when no radix point is
+// emitted, round to nearest even at reduced precision, and %c must ignore
+// precision.
+#[test]
+fn awk_printf_hex_float_and_char_precision() {
+    assert_awk_cases(&[
+        (
+            "BEGIN { printf \"%a %a\\n\", 0, -0.0 }",
+            "",
+            "0x0p+0 -0x0p+0\n",
+        ),
+        ("BEGIN { printf \"%a %A\\n\", 1, 1 }", "", "0x1p+0 0X1P+0\n"),
+        (
+            "BEGIN { printf \"[%8a][%#8a]\\n\", 2, 2 }",
+            "",
+            "[  0x1p+1][ 0x1.p+1]\n",
+        ),
+        (
+            "BEGIN { printf \"%.1a %.0a\\n\", 1.999, 1.5 }",
+            "",
+            "0x2.0p+0 0x2p+0\n",
+        ),
+        ("BEGIN { printf \"%.3a\\n\", 0.0 }", "", "0x0.000p+0\n"),
+        (
+            "BEGIN { printf \"[%.0c][%3.0c][%-3.0c]\\n\", \"a\", 65, \"b\" }",
+            "",
+            "[a][  A][b  ]\n",
+        ),
+    ]);
+}
+
+// length(array) must run in O(1) without cloning the array, length(unset) must
+// leave unset usable as an array, and passing an array as an ERE or split()
+// field-separator argument must report a runtime error rather than panicking.
+#[test]
+fn awk_length_match_gsub_and_split_array_handling() {
+    assert_awk_cases(&[
+        // Calling length(arr) on every insert must stay O(N), not O(N^2).
+        (
+            "BEGIN { for (i = 1; i <= 20000; i++) { a[i] = i; s += length(a) } print s }",
+            "",
+            "200010000\n",
+        ),
+        // length(unset) returns 0 without forcing unset to become a scalar.
+        (
+            "BEGIN { n = length(u); u[1] = \"ok\"; print n, length(u), u[1] }",
+            "",
+            "0 1 ok\n",
+        ),
+        // match() and gsub() on strings and numbers work without cloning strings.
+        (
+            "BEGIN { s = \"abc123def\"; p = match(s, /[0-9]+/); print p, RSTART, RLENGTH; x = 12345; n = gsub(/[24]/, \"X\", x); print n, x }",
+            "",
+            "4 4 3\n2 1X3X5\n",
+        ),
+    ]);
+
+    for bad in [
+        "BEGIN { a[1] = \":\"; split(\"x:y\", b, a) }",
+        "BEGIN { a[1] = \"x\"; print (\"x\" ~ a) }",
+        "BEGIN { a[1] = \"x\"; match(\"x\", a) }",
+        "BEGIN { a[1] = \"x\"; s = \"x\"; gsub(a, \"y\", s) }",
+    ] {
+        let (_, stderr, status) = awk_args(&[bad], "");
+        assert_eq!(status, Some(1), "bad={bad} stderr={stderr}");
+        assert!(
+            !stderr.contains("panicked"),
+            "unexpected panic for {bad}: {stderr}"
+        );
+    }
+}
+
+// Lazy field splitting must preserve POSIX FS snapshot semantics on record
+// reads and $0 assignments, sync NF in END blocks and NF assignments, and
+// handle mid-expression $0 mutations (e.g. $2 = ($0 = ...)) cleanly.
+#[test]
+fn awk_lazy_field_splitting_semantics() {
+    assert_awk_cases(&[
+        // FS changed before first field reference splits the current record
+        // with the FS that was active when the record was read (POSIX 85552).
+        (
+            "{ FS = \":\"; print $1, NF }",
+            "a b:c\nd e:f\n",
+            "a 2\nd e 2\n",
+        ),
+        // Same snapshot rule after assigning $0.
+        (
+            "{ $0 = \"a b:c\"; FS = \":\"; print $1, NF }",
+            "x\n",
+            "a 2\n",
+        ),
+        // END reading NF and $1 when no rule ever touched fields.
+        (
+            "{ n++ } END { print n, NF, $1, $3 }",
+            "one two three\nfour five six\n",
+            "2 3 four six\n",
+        ),
+        // Modifying NF without prior field access splits first, then rebuilds $0.
+        ("{ NF = 2; print $0 }", "alpha beta gamma\n", "alpha beta\n"),
+        // Multiple gsub() on $0 followed by field & NF access.
+        (
+            "{ gsub(/a/, \"A\"); gsub(/b/, \"B\"); print $1, $2, NF }",
+            "ab ba\n",
+            "AB BA 2\n",
+        ),
+        // Assigning to $0 inside an expression that already took a ref to $2.
+        (
+            "{ $2 = ($0 = \"x y z\"); print $0, \"|\", NF }",
+            "1 2 3 4\n",
+            "x x y z z | 3\n",
+        ),
+        // Assigning to $0 inside an expression that took a ref to a higher field.
+        (
+            "{ $5 = ($0 = \"p q\"); print NF, $1, $2, $5 }",
+            "1 2 3\n",
+            "5 p q p q\n",
+        ),
+        // Mutating $0 inside a `for (NF in a)` loop.
+        (
+            "BEGIN { a[1] = 1 } { for (NF in a) { $0 = \"u v w\" } print $0, NF }",
+            "x y z\n",
+            "u v w 3\n",
+        ),
+        // sub() whose replacement mutates $0 while targeting $2.
+        (
+            "{ sub(/y/, ($0 = \"x y z\"), $2); print $0 }",
+            "a b c\n",
+            "x x y z z\n",
+        ),
+    ]);
+
+    // Trailing NF=99 operand after an input file whose fields were never read
+    // in rules must not be overwritten by END reading NF or $1.
+    let tmp = plib::tmp::TempDir::new().unwrap();
+    let path = tmp.path().join("in.txt");
+    std::fs::write(&path, "a b c\n").unwrap();
+    let f = path.to_str().unwrap();
+    let (stdout, stderr, status) = awk_args(&["END { print NF, $1 }", f, "NF=99"], "");
+    assert_eq!(status, Some(0), "stderr={stderr}");
+    assert_eq!(stdout, "99 a\n");
 }

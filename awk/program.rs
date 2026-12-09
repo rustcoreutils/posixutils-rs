@@ -38,6 +38,7 @@ pub enum OpCode {
     // unary operations
     Negate,
     Not,
+    ToBool,
     PostInc,
     PostDec,
     PreInc,

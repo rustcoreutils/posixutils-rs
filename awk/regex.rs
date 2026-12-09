@@ -130,10 +130,9 @@ fn awk_escape(escape: &[u8]) -> Option<(Vec<u8>, usize)> {
             let code = escape[..digits]
                 .iter()
                 .fold(0u32, |code, digit| code * 8 + u32::from(digit - b'0'));
-            // as in a string, the character with that code point, which is the
-            // byte itself in a single-byte locale
-            let c = char::from_u32(code)?;
-            return Some((charset::encode(&c.to_string()).into_owned(), digits));
+            // POSIX 85619-85625: each octal escape yields one raw byte so
+            // concatenated escapes (e.g. /\303\251/) form multi-byte chars.
+            return Some((vec![(code & 0xff) as u8], digits));
         }
         _ => return None,
     };
@@ -358,13 +357,16 @@ impl Regex {
         let bytes = charset::encode(string);
         let string_offsets = match bytes {
             Cow::Borrowed(_) => None,
-            Cow::Owned(_) => Some(
-                string
-                    .char_indices()
-                    .map(|(i, _)| i)
-                    .chain([string.len()])
-                    .collect(),
-            ),
+            Cow::Owned(_) => {
+                let mut offsets = Vec::with_capacity(bytes.len() + 1);
+                for (str_idx, ch) in string.char_indices() {
+                    for _ in 0..charset::encoded_char_len(ch) {
+                        offsets.push(str_idx);
+                    }
+                }
+                offsets.push(string.len());
+                Some(offsets)
+            }
         };
         MatchIter {
             has_nul: bytes.contains(&0),

@@ -7,29 +7,24 @@
 // SPDX-License-Identifier: MIT
 //
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::fmt::Write;
 use std::rc::Rc;
 
 use super::string::AwkString;
-use super::value::{AwkRefType, AwkValue, AwkValueRef};
+use super::value::{AwkRefType, AwkValue, AwkValueRef, AwkValueVariant};
 use super::{maybe_numeric_string, GlobalEnv};
 use crate::regex::Regex;
 
+#[derive(Clone)]
 pub(crate) enum FieldSeparator {
     Default,
-    Char(u8),
+    Char(char),
+    /// Single-character FS in paragraph mode (RS == ""), where `<newline>` is
+    /// always a field separator alongside the character itself (POSIX 85595).
+    CharOrNewline(char),
     Ere(Rc<Regex>),
     Null,
-}
-
-/// Escape a character for use in an ERE pattern.
-pub(crate) fn ere_escape_char(c: char) -> String {
-    if "\\^$.|?*+()[]{}".contains(c) {
-        format!("\\{}", c)
-    } else {
-        c.to_string()
-    }
 }
 
 /// Build the stored value for field `index` from its text. POSIX 85511: a field
@@ -47,7 +42,7 @@ fn make_field(value: AwkString, index: u32) -> AwkValue {
 /// Splits a record into fields and calls the provided closure for each field.
 /// If the record is a numeric string, fields will be numeric strings if appropriate.
 pub(crate) fn split_record<S: FnMut(usize, AwkString) -> Result<(), String>>(
-    record: AwkString,
+    record: &str,
     field_separator: &FieldSeparator,
     mut store_result: S,
 ) -> Result<(), String> {
@@ -61,14 +56,18 @@ pub(crate) fn split_record<S: FnMut(usize, AwkString) -> Result<(), String>>(
             .enumerate()
             .try_for_each(|(i, s)| store_result(i, string(s))),
         FieldSeparator::Char(c) => record
-            .split(*c as char)
+            .split(*c)
+            .enumerate()
+            .try_for_each(|(i, s)| store_result(i, string(s))),
+        FieldSeparator::CharOrNewline(c) => record
+            .split([*c, '\n'])
             .enumerate()
             .try_for_each(|(i, s)| store_result(i, string(s))),
         FieldSeparator::Ere(re) => {
             let mut split_start = 0;
             let mut index = 0;
             // An empty match separates nothing (gawk and mawk agree).
-            let separators = re.match_locations(&record).filter(|m| m.start != m.end);
+            let separators = re.match_locations(record).filter(|m| m.start != m.end);
             for separator_range in separators {
                 store_result(index, string(&record[split_start..separator_range.start]))?;
                 split_start = separator_range.end;
@@ -94,11 +93,15 @@ impl TryFrom<AwkString> for FieldSeparator {
             Ok(FieldSeparator::Null)
         } else if value.as_str() == " " {
             Ok(FieldSeparator::Default)
-        } else if value.len() == 1 {
-            Ok(FieldSeparator::Char(*value.as_bytes().first().unwrap()))
         } else {
-            let ere = Regex::new(value.try_into()?)?;
-            Ok(FieldSeparator::Ere(Rc::from(ere)))
+            let mut chars = value.chars();
+            match (chars.next(), chars.next()) {
+                (Some(c), None) => Ok(FieldSeparator::Char(c)),
+                _ => {
+                    let ere = Regex::new(value.try_into()?)?;
+                    Ok(FieldSeparator::Ere(Rc::from(ere)))
+                }
+            }
         }
     }
 }
@@ -111,9 +114,6 @@ pub(crate) enum FieldsState {
 }
 
 pub(crate) struct Record {
-    /// The text of `$0`, which a regular expression alone in a pattern
-    /// is matched against.
-    pub(crate) record: RefCell<AwkString>,
     /// Field storage, grown on demand. Each field lives in its own `Box`, so a
     /// raw pointer obtained from a cell stays valid even when the outer `Vec` is
     /// reallocated by a later growth — the operand stack holds such pointers
@@ -124,7 +124,14 @@ pub(crate) struct Record {
     pub(crate) last_field: RefCell<usize>,
     /// The most fields a record had when split from its text, which bounds
     /// the fields an assignment may create (see [`Self::check_growth`]).
-    split_fields: std::cell::Cell<usize>,
+    split_fields: Cell<usize>,
+    /// Whether `fields[1..=last_field]` reflect the current `$0`. False after
+    /// reading a new record or assigning `$0`, until a numbered field or `NF`
+    /// is actually accessed (lazy field splitting per POSIX 85552-85560).
+    fields_split: Cell<bool>,
+    /// Snapshot of the effective `FS` at the time `$0` was read or assigned,
+    /// used when lazy splitting runs later even if `FS` has since changed.
+    pending_fs: RefCell<Option<FieldSeparator>>,
 }
 
 impl Record {
@@ -165,7 +172,7 @@ impl Record {
     #[allow(clippy::vec_box)] // boxed for pointer stability; see `fields`
     fn fill_fields(
         fields: &mut Vec<Box<AwkValueRef>>,
-        record: AwkString,
+        record: &str,
         field_separator: &FieldSeparator,
         previous_last_field: usize,
     ) -> Result<usize, String> {
@@ -179,7 +186,11 @@ impl Record {
                 let next = fields.len();
                 fields.push(Record::new_field_cell(next));
             }
-            *fields[field_index].get_mut() = make_field(s, field_index as u32);
+            // SAFETY: fields[field_index] is a boxed UnsafeCell; writing via
+            // `.get()` preserves any raw field pointers held on the stack.
+            unsafe {
+                *fields[field_index].get() = make_field(s, field_index as u32);
+            }
             last_field = field_index;
             Ok(())
         })?;
@@ -194,16 +205,14 @@ impl Record {
     /// therefore grows to a high-water mark but never shrinks. Only fields up to
     /// `previous_last` are touched, since everything above it is already
     /// uninitialized.
-    fn clear_fields_above(fields: &mut [Box<AwkValueRef>], new_last: usize, previous_last: usize) {
+    fn clear_fields_above(fields: &[Box<AwkValueRef>], new_last: usize, previous_last: usize) {
         let upper = previous_last.min(fields.len().saturating_sub(1));
-        for (idx, cell) in fields
-            .iter_mut()
-            .enumerate()
-            .take(upper + 1)
-            .skip(new_last + 1)
-        {
-            *cell.get_mut() =
-                AwkValue::uninitialized_scalar().into_ref(AwkRefType::Field(idx as u32));
+        for (idx, cell) in fields.iter().enumerate().take(upper + 1).skip(new_last + 1) {
+            // SAFETY: see `fill_fields`.
+            unsafe {
+                *cell.get() =
+                    AwkValue::uninitialized_scalar().into_ref(AwkRefType::Field(idx as u32));
+            }
         }
     }
 
@@ -231,22 +240,91 @@ impl Record {
         }
     }
 
-    pub(crate) fn reset(
-        &mut self,
-        record: String,
-        field_separator: &FieldSeparator,
-    ) -> Result<(), String> {
+    /// Match `ere` against the current `$0` text without cloning `$0`.
+    pub(crate) fn matches_ere(&self, ere: &Regex) -> bool {
+        let fields = self.fields.borrow();
+        // SAFETY: fields[0] is always initialized and holds a String or
+        // UninitializedScalar; no mutable alias to fields[0] exists here.
+        match unsafe { &(*fields[0].get()).value } {
+            AwkValueVariant::String(s) => ere.matches(s.as_str()),
+            AwkValueVariant::UninitializedScalar => ere.matches(""),
+            _ => unreachable!("$0 must be a string or uninitialized scalar"),
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn is_split(&self) -> bool {
+        self.fields_split.get()
+    }
+
+    /// Replace `$0` with `record` and snapshot `field_separator` for lazy
+    /// field splitting when a numbered field or `NF` is later accessed.
+    pub(crate) fn reset(&mut self, record: String, field_separator: &FieldSeparator) {
         let record = maybe_numeric_string(record);
-        let previous_last_field = *self.last_field.get_mut();
-        let fields = self.fields.get_mut();
-        let last_field =
-            Self::fill_fields(fields, record.clone(), field_separator, previous_last_field)?;
+        *self.fields.get_mut()[0].get_mut() = AwkValue::field_ref(record, 0);
+        *self.pending_fs.get_mut() = Some(field_separator.clone());
+        self.fields_split.set(false);
+    }
+
+    /// Mark `$0` as modified after an assignment to `$0` (e.g. `$0 = ...`,
+    /// `sub`/`gsub` on `$0`, or `getline`) and snapshot `FS` for lazy splitting.
+    pub(crate) fn mark_dirty(&self, global_env: &mut GlobalEnv) -> Result<(), String> {
+        {
+            let fields = self.fields.borrow();
+            // SAFETY: no mutable reference to fields[0] is active.
+            let cell = unsafe { &mut *fields[0].get() };
+            if !matches!(cell.value, AwkValueVariant::String(_)) {
+                let s = cell.clone().scalar_to_string(&global_env.convfmt)?;
+                cell.value = AwkValueVariant::String(s);
+            }
+        }
+        let fs = global_env.effective_fs()?.clone();
+        *self.pending_fs.borrow_mut() = Some(fs);
+        self.fields_split.set(false);
+        Ok(())
+    }
+
+    /// Split `$0` into numbered fields using the snapshotted `FS` if it has
+    /// not yet been split. Returns `Ok(Some(nf))` when a split was performed
+    /// (so the caller can sync `NF`) or `Ok(None)` if already split.
+    pub(crate) fn ensure_split(&self) -> Result<Option<usize>, String> {
+        if self.fields_split.get() {
+            return Ok(None);
+        }
+        let previous_last_field = *self.last_field.borrow();
+        let mut fields = self.fields.borrow_mut();
+        // Move `$0`'s value out temporarily so `fill_fields` can borrow `&str`
+        // while mutating `fields` without cloning `$0`.
+        let record_val = unsafe {
+            std::mem::replace(
+                &mut (*fields[0].get()).value,
+                AwkValueVariant::UninitializedScalar,
+            )
+        };
+        let record_str = match &record_val {
+            AwkValueVariant::String(s) => s.as_str(),
+            AwkValueVariant::UninitializedScalar => "",
+            _ => unreachable!("$0 must be a string or uninitialized scalar"),
+        };
+        let split_res = {
+            let pending_fs = self.pending_fs.borrow();
+            let fs = pending_fs
+                .as_ref()
+                .expect("pending_fs must be set when !fields_split");
+            Self::fill_fields(&mut fields, record_str, fs, previous_last_field)
+        };
+        // Always restore `$0` before propagating any error.
+        unsafe {
+            (*fields[0].get()).value = record_val;
+        }
+        let last_field = split_res?;
         self.split_fields
             .set(self.split_fields.get().max(last_field));
-        *fields[0].get_mut() = AwkValue::field_ref(record.clone(), 0);
-        *self.record.get_mut() = record;
-        *self.last_field.get_mut() = last_field;
-        Ok(())
+        drop(fields);
+        *self.last_field.borrow_mut() = last_field;
+        *self.pending_fs.borrow_mut() = None;
+        self.fields_split.set(true);
+        Ok(Some(last_field))
     }
 
     /// # Safety
@@ -257,6 +335,7 @@ impl Record {
         last_field: usize,
         truncate_fields: bool,
     ) -> Result<(), String> {
+        debug_assert!(self.fields_split.get());
         if last_field > Self::MAX_FIELDS {
             return Err("too many fields".to_string());
         }
@@ -277,13 +356,12 @@ impl Record {
                 fields.push(Self::new_field_cell(next));
             }
             if truncate_fields {
-                Self::clear_fields_above(fields.as_mut_slice(), last_field, previous_last_field);
+                Self::clear_fields_above(fields.as_slice(), last_field, previous_last_field);
             }
         }
         if last_field == 0 {
             let record_str = maybe_numeric_string(String::new());
-            *self.fields.borrow()[0].get() = AwkValue::field_ref(record_str.clone(), 0);
-            *self.record.borrow_mut() = record_str;
+            *self.fields.borrow()[0].get() = AwkValue::field_ref(record_str, 0);
             *self.last_field.borrow_mut() = 0;
             return Ok(());
         }
@@ -306,31 +384,7 @@ impl Record {
         // Most other implementations don't really handle this case. Here we just
         // mark it as a numeric string if appropriate
         let record_str = maybe_numeric_string(new_record);
-        *self.fields.borrow()[0].get() = AwkValue::field_ref(record_str.clone(), 0);
-        *self.record.borrow_mut() = record_str;
-        *self.last_field.borrow_mut() = last_field;
-        Ok(())
-    }
-
-    /// # Safety
-    /// The caller has to ensure that there are no active references to the fields
-    /// The record is split with the FS in effect, which in paragraph mode
-    /// (RS = "") also separates fields at newlines.
-    pub(crate) unsafe fn recompute_fields(&self, global_env: &mut GlobalEnv) -> Result<(), String> {
-        let record_str = self.read_field(0).scalar_to_string(&global_env.convfmt)?;
-        let previous_last_field = *self.last_field.borrow();
-        let mut fields = self.fields.borrow_mut();
-        let last_field = Self::fill_fields(
-            &mut fields,
-            record_str.clone(),
-            global_env.effective_fs()?,
-            previous_last_field,
-        )?;
-        self.split_fields
-            .set(self.split_fields.get().max(last_field));
-        *fields[0].get_mut() = AwkValue::field_ref(record_str.clone(), 0);
-        drop(fields);
-        *self.record.borrow_mut() = record_str;
+        *self.fields.borrow()[0].get() = AwkValue::field_ref(record_str, 0);
         *self.last_field.borrow_mut() = last_field;
         Ok(())
     }
@@ -351,10 +405,11 @@ impl Default for Record {
         // Only `$0` is allocated up front; numbered fields grow on demand.
         let fields = vec![Record::new_field_cell(0)];
         Self {
-            record: AwkString::default().into(),
             fields: RefCell::new(fields),
             last_field: 0.into(),
             split_fields: 0.into(),
+            fields_split: Cell::new(true),
+            pending_fs: RefCell::new(None),
         }
     }
 }

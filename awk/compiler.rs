@@ -262,26 +262,26 @@ fn is_octal_digit(c: char) -> bool {
 /// expression keeps the escape; a backslash before a newline is a
 /// continuation and removed with it; a backslash at the end stays.
 pub fn escape_string_contents(s: &str) -> Result<Rc<str>, String> {
-    let mut result = String::new();
+    let mut bytes = Vec::with_capacity(s.len());
     let mut chars = s.chars().peekable();
     while let Some(c) = chars.next() {
         match c {
             '\\' => {
                 let Some(next_char) = chars.next() else {
-                    result.push('\\');
+                    bytes.push(b'\\');
                     break;
                 };
-                let escaped_char = match next_char {
-                    '"' => '"',
-                    '/' => '/',
-                    'a' => '\x07',
-                    'b' => '\x08',
-                    'f' => '\x0C',
-                    'n' => '\n',
-                    'r' => '\r',
-                    't' => '\t',
-                    'v' => '\x0B',
-                    '\\' => '\\',
+                match next_char {
+                    '"' => bytes.push(b'"'),
+                    '/' => bytes.push(b'/'),
+                    'a' => bytes.push(0x07),
+                    'b' => bytes.push(0x08),
+                    'f' => bytes.push(0x0C),
+                    'n' => bytes.push(b'\n'),
+                    'r' => bytes.push(b'\r'),
+                    't' => bytes.push(b'\t'),
+                    'v' => bytes.push(0x0B),
+                    '\\' => bytes.push(b'\\'),
                     '\n' => continue,
                     n if is_octal_digit(n) => {
                         let mut char_code = n.to_digit(8).unwrap();
@@ -295,19 +295,20 @@ pub fn escape_string_contents(s: &str) -> Result<Rc<str>, String> {
                                 }
                             }
                         }
-                        char::from_u32(char_code).ok_or("invalid character".to_string())?
+                        // POSIX 85619-85625: each octal escape yields one raw byte so
+                        // concatenated escapes (e.g. "\303\251") form multi-byte chars.
+                        bytes.push((char_code & 0xff) as u8);
                     }
                     other => {
-                        result.push('\\');
-                        other
+                        bytes.push(b'\\');
+                        crate::charset::encode_char(other, &mut bytes);
                     }
-                };
-                result.push(escaped_char);
+                }
             }
-            other => result.push(other),
+            other => crate::charset::encode_char(other, &mut bytes),
         }
     }
-    Ok(result.into())
+    Ok(crate::charset::decode(bytes).into())
 }
 
 fn post_increment(val: &Cell<u32>) -> u32 {
@@ -325,17 +326,33 @@ fn parse_float(val: &str) -> f64 {
     .0
 }
 
-fn lvalue_to_scalar_ref(instructions: &mut [OpCode]) {
-    let last_ref = instructions
-        .last_mut()
-        .expect("lvalue expression has no instructions");
+fn try_lvalue_to_scalar_ref(instructions: &mut [OpCode]) -> bool {
+    let Some(last_ref) = instructions.last_mut() else {
+        return false;
+    };
     match *last_ref {
-        OpCode::GetGlobal(ref id) => *last_ref = OpCode::GlobalScalarRef(*id),
-        OpCode::GetLocal(ref id) => *last_ref = OpCode::LocalScalarRef(*id),
+        OpCode::GetGlobal(id) => *last_ref = OpCode::GlobalScalarRef(id),
+        OpCode::GetLocal(id) => *last_ref = OpCode::LocalScalarRef(id),
         OpCode::GetField => *last_ref = OpCode::FieldRef,
         OpCode::IndexArrayGetValue => *last_ref = OpCode::IndexArrayGetRef,
-        _ => unreachable!(),
+        _ => return false,
     }
+    true
+}
+
+fn lvalue_to_scalar_ref(instructions: &mut [OpCode]) {
+    assert!(
+        try_lvalue_to_scalar_ref(instructions),
+        "expected lvalue instruction"
+    );
+}
+
+/// Whether `expr` is syntactically a plain lvalue (variable, array element, or field).
+fn is_lvalue_expr(expr: Pair<Rule>) -> bool {
+    let Some(binary) = plain_binary_expr(expr) else {
+        return false;
+    };
+    only_child(binary, Rule::lvalue).is_some()
 }
 
 /// The only child of `pair`, if it has exactly one and it is a `kind`.
@@ -396,6 +413,7 @@ fn append_statement_parts(stmt: Pair<Rule>) -> Option<(Pair<Rule>, Pairs<Rule>)>
                 | Rule::piped_getline
                 | Rule::sub
                 | Rule::gsub
+                | Rule::match_fn
                 | Rule::split
         )
     };
@@ -554,6 +572,7 @@ struct Compiler {
     last_global_var_id: Cell<u32>,
     last_global_function_id: Cell<u32>,
     in_function: bool,
+    in_begin_or_end: bool,
     loop_stack: Vec<LoopStubs>,
 }
 
@@ -632,6 +651,7 @@ impl Default for Compiler {
             last_global_function_id: Cell::new(0),
             loop_stack: Vec::new(),
             in_function: false,
+            in_begin_or_end: false,
         }
     }
 }
@@ -704,6 +724,29 @@ impl Compiler {
             Rule::expr => {
                 let mut instructions = Instructions::default();
                 self.compile_expr(primary, &mut instructions, locals)?;
+                Ok(Expr::new(ExprKind::Number, instructions))
+            }
+            Rule::assignment | Rule::print_assignment => {
+                let mut instructions = Instructions::default();
+                self.compile_assignment(primary, &mut instructions, locals)?;
+                Ok(Expr::new(ExprKind::Number, instructions))
+            }
+            Rule::multidimensional_in => {
+                let mut instructions = Instructions::default();
+                let mut inner = primary.into_inner();
+                let index = inner.next().unwrap();
+                let next = inner.next().unwrap();
+                let name = if next.as_rule() == Rule::in_op {
+                    inner.next().unwrap()
+                } else {
+                    next
+                };
+                let get_instruction = self
+                    .get_var(name.as_str(), locals)
+                    .map_err(|msg| pest_error_from_span(name.as_span(), msg))?;
+                instructions.push(get_instruction, name.line_col());
+                self.compile_array_index(index.into_inner(), &mut instructions, locals)?;
+                instructions.push(OpCode::In, name.line_col());
                 Ok(Expr::new(ExprKind::Number, instructions))
             }
             Rule::ere => {
@@ -802,7 +845,9 @@ impl Compiler {
                 let mut inner = primary.into_inner();
                 let function = inner.next().unwrap();
                 let mut args = Vec::new();
+                let mut arg_is_lvalue = Vec::new();
                 for arg in inner {
+                    arg_is_lvalue.push(is_lvalue_expr(arg.clone()));
                     let mut arg_instructions = Instructions::default();
                     self.compile_expr(arg, &mut arg_instructions, locals)?;
                     args.push(arg_instructions);
@@ -827,6 +872,20 @@ impl Compiler {
                     self.ere_operand(arg);
                 }
                 if (fn_info.min_args..=fn_info.max_args).contains(&argc) {
+                    if matches!(
+                        fn_info.function,
+                        BuiltinFunction::Sub | BuiltinFunction::Gsub
+                    ) && argc == 3
+                        && !arg_is_lvalue[2]
+                    {
+                        return Err(pest_error_from_span(
+                            span,
+                            format!(
+                                "third argument to '{}' must be an lvalue",
+                                function.as_str()
+                            ),
+                        ));
+                    }
                     let (mut instructions, argc) =
                         normalize_builtin_function_arguments(fn_info.function, args, line_col);
                     instructions.push(
@@ -934,28 +993,38 @@ impl Compiler {
         match op.as_rule() {
             Rule::and => {
                 instructions.push(
-                    OpCode::JumpIfFalse(rhs.instructions.len() as i32 + 2),
+                    OpCode::JumpIfFalse(rhs.instructions.len() as i32 + 3),
                     op.line_col(),
                 );
                 instructions.extend(rhs.instructions);
+                instructions.push(OpCode::ToBool, op.line_col());
                 instructions.push(OpCode::Jump(2), op.line_col());
                 instructions.push(OpCode::PushZero, op.line_col());
                 return Ok(Expr::new(ExprKind::Number, instructions));
             }
             Rule::or => {
                 instructions.push(
-                    OpCode::JumpIfTrue(rhs.instructions.len() as i32 + 2),
+                    OpCode::JumpIfTrue(rhs.instructions.len() as i32 + 3),
                     op.line_col(),
                 );
                 instructions.extend(rhs.instructions);
+                instructions.push(OpCode::ToBool, op.line_col());
                 instructions.push(OpCode::Jump(2), op.line_col());
                 instructions.push(OpCode::PushOne, op.line_col());
                 return Ok(Expr::new(ExprKind::Number, instructions));
             }
             Rule::in_op => {
+                if !matches!(
+                    rhs.instructions.opcodes[..],
+                    [OpCode::GetGlobal(_) | OpCode::GetLocal(_)]
+                ) {
+                    return Err(pest_error_from_span(
+                        op.as_span(),
+                        "right operand of 'in' must be an array name".to_string(),
+                    ));
+                }
                 let lhs_instructions = instructions;
                 let mut instructions = rhs.instructions;
-                lvalue_to_scalar_ref(&mut instructions.opcodes);
                 instructions.extend(lhs_instructions);
                 instructions.push(OpCode::In, op.line_col());
                 return Ok(Expr::new(ExprKind::Number, instructions));
@@ -1173,17 +1242,6 @@ impl Compiler {
                 let expr = self.compile_simple_binary_expr(expr.into_inner(), locals)?;
                 instructions.extend(expr.instructions);
             }
-            Rule::multidimensional_in => {
-                let mut inner = expr.into_inner();
-                let index = inner.next().unwrap();
-                let name = inner.next().unwrap();
-                let get_instruction = self
-                    .get_var(name.as_str(), locals)
-                    .map_err(|msg| pest_error_from_span(name.as_span(), msg))?;
-                instructions.push(get_instruction, name.line_col());
-                self.compile_array_index(index.into_inner(), instructions, locals)?;
-                instructions.push(OpCode::In, name.line_col());
-            }
             other => {
                 unreachable!("encountered {:?} while compiling binary expression", other)
             }
@@ -1241,6 +1299,36 @@ impl Compiler {
         Ok(Expr::new(ExprKind::Number, instructions))
     }
 
+    fn compile_assignment(
+        &self,
+        expr: Pair<Rule>,
+        instructions: &mut Instructions,
+        locals: &LocalMap,
+    ) -> Result<(), PestError> {
+        let mut inner = expr.into_inner();
+        self.compile_lvalue(inner.next().unwrap(), instructions, locals)?;
+        lvalue_to_scalar_ref(&mut instructions.opcodes);
+        let assignment_op = first_child(inner.next().unwrap());
+        if assignment_op.as_rule() != Rule::assign {
+            instructions.push(OpCode::Dup, assignment_op.line_col());
+            self.compile_expr(inner.next().unwrap(), instructions, locals)?;
+            match assignment_op.as_rule() {
+                Rule::add_assign => instructions.push(OpCode::Add, assignment_op.line_col()),
+                Rule::sub_assign => instructions.push(OpCode::Sub, assignment_op.line_col()),
+                Rule::mul_assign => instructions.push(OpCode::Mul, assignment_op.line_col()),
+                Rule::div_assign => instructions.push(OpCode::Div, assignment_op.line_col()),
+                Rule::mod_assign => instructions.push(OpCode::Mod, assignment_op.line_col()),
+                Rule::pow_assign => instructions.push(OpCode::Pow, assignment_op.line_col()),
+                _ => unreachable!(),
+            }
+        } else {
+            self.compile_expr(inner.next().unwrap(), instructions, locals)?;
+        }
+
+        instructions.push(OpCode::Assign, assignment_op.line_col());
+        Ok(())
+    }
+
     fn compile_expr(
         &self,
         expr: Pair<Rule>,
@@ -1250,39 +1338,7 @@ impl Compiler {
         let expr = first_child(expr);
         match expr.as_rule() {
             Rule::assignment | Rule::print_assignment => {
-                let mut inner = expr.into_inner();
-                self.compile_lvalue(inner.next().unwrap(), instructions, locals)?;
-                lvalue_to_scalar_ref(&mut instructions.opcodes);
-                let assignment_op = first_child(inner.next().unwrap());
-                if assignment_op.as_rule() != Rule::assign {
-                    instructions.push(OpCode::Dup, assignment_op.line_col());
-                    self.compile_expr(inner.next().unwrap(), instructions, locals)?;
-                    match assignment_op.as_rule() {
-                        Rule::add_assign => {
-                            instructions.push(OpCode::Add, assignment_op.line_col())
-                        }
-                        Rule::sub_assign => {
-                            instructions.push(OpCode::Sub, assignment_op.line_col())
-                        }
-                        Rule::mul_assign => {
-                            instructions.push(OpCode::Mul, assignment_op.line_col())
-                        }
-                        Rule::div_assign => {
-                            instructions.push(OpCode::Div, assignment_op.line_col())
-                        }
-                        Rule::mod_assign => {
-                            instructions.push(OpCode::Mod, assignment_op.line_col())
-                        }
-                        Rule::pow_assign => {
-                            instructions.push(OpCode::Pow, assignment_op.line_col())
-                        }
-                        _ => unreachable!(),
-                    }
-                } else {
-                    self.compile_expr(inner.next().unwrap(), instructions, locals)?;
-                }
-
-                instructions.push(OpCode::Assign, assignment_op.line_col());
+                self.compile_assignment(expr, instructions, locals)?;
             }
             Rule::ternary_expr | Rule::ternary_print_expr => {
                 let line_col = expr.line_col();
@@ -1365,8 +1421,8 @@ impl Compiler {
                     .get_var(name.as_str(), locals)
                     .map_err(|msg| pest_error_from_span(name.as_span(), msg))?;
                 instructions.push(get_instruction, stmt_line_col);
-                if let Some(index) = inner.next() {
-                    self.compile_expr(index, instructions, locals)?;
+                if inner.peek().is_some() {
+                    self.compile_array_index(inner, instructions, locals)?;
                     instructions.push(OpCode::DeleteElement, stmt_line_col);
                 } else {
                     instructions.push(OpCode::ClearArray, stmt_line_col);
@@ -1726,11 +1782,23 @@ impl Compiler {
             Rule::ut_foreach => self.compile_for_each(stmt, instructions, locals),
             Rule::simple_statement => self.compile_simple_statement(stmt, instructions, locals),
             Rule::nextfile => {
+                if self.in_begin_or_end {
+                    return Err(pest_error_from_span(
+                        stmt.as_span(),
+                        "nextfile statement not allowed in BEGIN or END".to_string(),
+                    ));
+                }
                 self.end_for_in_loops(instructions, stmt.line_col());
                 instructions.push(OpCode::NextFile, stmt.line_col());
                 Ok(())
             }
             Rule::next => {
+                if self.in_begin_or_end {
+                    return Err(pest_error_from_span(
+                        stmt.as_span(),
+                        "next statement not allowed in BEGIN or END".to_string(),
+                    ));
+                }
                 self.end_for_in_loops(instructions, stmt.line_col());
                 instructions.push(OpCode::Next, stmt.line_col());
                 Ok(())
@@ -1890,7 +1958,15 @@ impl Compiler {
                     }
                     _ => {}
                 }
-                param_map.insert(param.as_str().to_string(), parameters_count as u32);
+                if param_map
+                    .insert(param.as_str().to_string(), parameters_count as u32)
+                    .is_some()
+                {
+                    return Err(pest_error_from_span(
+                        param.as_span(),
+                        format!("duplicate parameter '{}'", param.as_str()),
+                    ));
+                }
                 parameters_count += 1;
             }
             inner.next().unwrap()
@@ -1899,8 +1975,9 @@ impl Compiler {
         };
         let mut instructions = Instructions::default();
         self.in_function = true;
-        self.compile_action(body, &mut instructions, &param_map)?;
+        let compile_result = self.compile_action(body, &mut instructions, &param_map);
         self.in_function = false;
+        compile_result?;
 
         // ensure that functions always return
         if !matches!(instructions.opcodes.last(), Some(OpCode::Return)) {
@@ -2120,11 +2197,13 @@ pub fn compile_program(sources: &[SourceFile]) -> Result<Program, CompilerErrors
                 Rule::begin_action | Rule::end_action => {
                     let is_begin_action = item.as_rule() == Rule::begin_action;
                     let mut instructions = Instructions::default();
+                    compiler.in_begin_or_end = true;
                     let result = compiler.compile_action(
                         first_child(item),
                         &mut instructions,
                         &HashMap::new(),
                     );
+                    compiler.in_begin_or_end = false;
                     if let Err(err) = result {
                         errors.push(err);
                     }
@@ -2741,7 +2820,7 @@ mod test {
         assert_eq!(
             instructions,
             vec![
-                OpCode::GlobalScalarRef(FIRST_GLOBAL_VAR),
+                OpCode::GetGlobal(FIRST_GLOBAL_VAR),
                 OpCode::PushConstant(0),
                 OpCode::In
             ]
@@ -2864,8 +2943,9 @@ mod test {
             instructions,
             vec![
                 OpCode::PushConstant(0),
-                OpCode::JumpIfFalse(3),
+                OpCode::JumpIfFalse(4),
                 OpCode::PushConstant(1),
+                OpCode::ToBool,
                 OpCode::Jump(2),
                 OpCode::PushZero,
             ]
@@ -2882,10 +2962,11 @@ mod test {
                 OpCode::PushConstant(0),
                 OpCode::PushConstant(1),
                 OpCode::Lt,
-                OpCode::JumpIfFalse(5),
+                OpCode::JumpIfFalse(6),
                 OpCode::PushConstant(2),
                 OpCode::PushConstant(3),
                 OpCode::Ge,
+                OpCode::ToBool,
                 OpCode::Jump(2),
                 OpCode::PushZero,
             ]
@@ -2908,8 +2989,9 @@ mod test {
             instructions,
             vec![
                 OpCode::PushConstant(0),
-                OpCode::JumpIfTrue(3),
+                OpCode::JumpIfTrue(4),
                 OpCode::PushConstant(1),
+                OpCode::ToBool,
                 OpCode::Jump(2),
                 OpCode::PushOne,
             ]
@@ -2926,10 +3008,11 @@ mod test {
                 OpCode::PushConstant(0),
                 OpCode::PushConstant(1),
                 OpCode::Lt,
-                OpCode::JumpIfTrue(5),
+                OpCode::JumpIfTrue(6),
                 OpCode::PushConstant(2),
                 OpCode::PushConstant(3),
                 OpCode::Ge,
+                OpCode::ToBool,
                 OpCode::Jump(2),
                 OpCode::PushOne,
             ]
@@ -3504,14 +3587,14 @@ mod test {
 
     #[test]
     fn test_compile_next() {
-        let (instructions, _) = compile_stmt("next;");
-        assert_eq!(instructions, vec![OpCode::Next]);
+        let program = compile_correct_program("{ next; }");
+        assert_eq!(program.rules[0].action.instructions, vec![OpCode::Next]);
     }
 
     #[test]
     fn test_compile_nextfile() {
-        let (instructions, _) = compile_stmt("nextfile;");
-        assert_eq!(instructions, vec![OpCode::NextFile]);
+        let program = compile_correct_program("{ nextfile; }");
+        assert_eq!(program.rules[0].action.instructions, vec![OpCode::NextFile]);
     }
 
     #[test]

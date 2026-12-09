@@ -217,6 +217,14 @@ impl FormatArgs {
         Ok(())
     }
 
+    /// Copy of these format args with precision cleared (for `%c`).
+    pub fn without_precision(&self) -> Self {
+        Self {
+            precision: None,
+            ..self.clone()
+        }
+    }
+
     /// An error if the room the conversion `specifier` takes at least
     /// cannot be allocated: its width, and its precision except for `%s`
     /// and `%c`, where it is the most characters to write.
@@ -484,23 +492,46 @@ pub fn fmt_write_hex_float(
 
     let bits = value.to_bits();
     let biased_exponent = ((bits >> 52) & 0x7ff) as i64;
-    let (exponent, first_digit) = if biased_exponent == 0 {
-        // subnormal number
-        (-1022, '0')
+    let raw_fraction = bits & 0x000f_ffff_ffff_ffff;
+    let (exponent, mut sig) = if biased_exponent == 0 && raw_fraction == 0 {
+        // Zero has exponent 0 (0x0p+0 / -0x0p+0).
+        (0, 0u64)
+    } else if biased_exponent == 0 {
+        // Subnormal number
+        (-1022, raw_fraction)
     } else {
-        (biased_exponent - 1023, '1')
+        (biased_exponent - 1023, (1u64 << 52) | raw_fraction)
     };
+
+    // Round to nearest even when explicit precision is less than 13 hex digits.
+    if let Some(precision) = args.precision {
+        if precision < 13 && sig != 0 {
+            let shift = (13 - precision) * 4;
+            let kept = sig >> shift;
+            let rem = sig & ((1u64 << shift) - 1);
+            let half = 1u64 << (shift - 1);
+            let round_up = rem > half || (rem == half && (kept & 1) != 0);
+            sig = (kept + u64::from(round_up)) << shift;
+        }
+    }
+
+    let first_digit = char::from(b'0' + (sig >> 52) as u8);
+    let fraction = sig & 0x000f_ffff_ffff_ffff;
+
     let exponent_sign = if exponent < 0 { '-' } else { '+' };
     let mut exponent_buffer = [0u8; 4];
-    let exponent_buffer_length = number_to_digits(
+    let mut exponent_buffer_length = number_to_digits(
         &mut exponent_buffer,
         exponent.unsigned_abs(),
         10,
         &BASE_10_DIGITS,
     );
+    if exponent_buffer_length == 0 {
+        exponent_buffer[exponent_buffer.len() - 1] = b'0';
+        exponent_buffer_length = 1;
+    }
     let exponent_buffer_start = exponent_buffer.len() - exponent_buffer_length;
 
-    let fraction = bits & 0x000f_ffff_ffff_ffff;
     // leading 0s are significant in this case
     let mut fraction_buffer = [b'0'; 13];
     let x_char;
@@ -529,8 +560,14 @@ pub fn fmt_write_hex_float(
         extra_trailing_zeros = 0;
     };
 
-    let number_length =
-        sign.len() + 4 + fraction_buffer_length + extra_trailing_zeros + 2 + exponent_buffer_length;
+    let has_radix = fraction_buffer_length != 0 || args.alternative_form;
+    let number_length = sign.len()
+        + 3
+        + usize::from(has_radix)
+        + fraction_buffer_length
+        + extra_trailing_zeros
+        + 2
+        + exponent_buffer_length;
 
     let copy_fraction = |target: &mut String| {
         if fraction_buffer_length != 0 {

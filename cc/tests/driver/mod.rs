@@ -2320,3 +2320,94 @@ fn c17_non_utf8_argument_is_reported() {
 fn help_write_error_on_full_device() {
     plib::testing::assert_write_error_message_on_full_device("c17", &["--help"], b"", 1);
 }
+
+/// POSIX XBD 12.2 Guideline 10: `--` ends option processing, so every word
+/// after it is an operand and must not be rewritten, rejected as an unknown
+/// option, or acted on as a driver query by `preprocess_args_from`.
+#[test]
+fn driver_double_dash_terminates_options() {
+    let w = WorkDir::new("double_dash");
+    w.write("-funknown.c", "int fu(void) { return 1; }\n");
+    w.write("-Wl,bad.c", "int wl(void) { return 2; }\n");
+    w.write("-dumpmachine", "int dm(void) { return 3; }\n");
+    w.write("-o", "int oo(void) { return 4; }\n");
+
+    let run_in = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_c17"))
+            .args(args)
+            .current_dir(w.path())
+            .output()
+            .expect("failed to run c17")
+    };
+
+    for (args, expected_obj) in [
+        (&["-c", "--", "-funknown.c"][..], "-funknown.o"),
+        (&["-c", "--", "-Wl,bad.c"][..], "-Wl,bad.o"),
+        (
+            &["-c", "-x", "c", "--", "-dumpmachine"][..],
+            "-dumpmachine.o",
+        ),
+        (&["-c", "-x", "c", "--", "-o"][..], "-o.o"),
+    ] {
+        let out = run_in(args);
+        assert!(
+            out.status.success(),
+            "c17 {args:?} failed: stdout={:?} stderr={:?}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            w.join(expected_obj).exists(),
+            "c17 {args:?} did not create {expected_obj}"
+        );
+    }
+}
+
+/// An option's value (`-o --`, `-o -undef`) must not be mistaken for a bare
+/// `--` terminator or `-undef` flag during argument preprocessing.
+#[test]
+fn driver_option_values_do_not_trigger_flag_scans() {
+    let w = WorkDir::new("optval_isolation");
+    w.write("a.c", "int a(void) { return 1; }\n");
+    w.write(
+        "ssp.c",
+        "#ifdef __SSP__\nint has_ssp = __SSP__;\n#else\nint no_ssp = 1;\n#endif\n",
+    );
+
+    let run_in = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_c17"))
+            .args(args)
+            .current_dir(w.path())
+            .output()
+            .expect("failed to run c17")
+    };
+
+    // `-g` is appended to the trailer spliced before `--`; `-o --` names a
+    // file, not the option terminator, so `-g` must not be spliced between
+    // `-o` and `--`.
+    let out = run_in(&["-g", "-c", "-o", "--", "a.c"]);
+    assert!(
+        out.status.success(),
+        "c17 -g -c -o -- a.c failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(w.join("--").exists(), "expected output file '--'");
+    assert!(
+        !w.join("-g").exists(),
+        "trailer '-g' was stolen as -o value"
+    );
+
+    // `-o -undef` names an output file, not the `-undef` flag, so
+    // `-fstack-protector` must still predefine `__SSP__`.
+    let out = run_in(&["-fstack-protector", "-E", "-o", "-undef", "ssp.c"]);
+    assert!(
+        out.status.success(),
+        "c17 -fstack-protector -E -o -undef ssp.c failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let body = std::fs::read_to_string(w.join("-undef")).expect("expected '-undef'");
+    assert!(
+        body.contains("has_ssp"),
+        "`-o -undef` falsely suppressed __SSP__:\n{body}"
+    );
+}

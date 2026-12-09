@@ -2172,15 +2172,39 @@ fn preprocess_args_from(raw_args: Vec<String>) -> Result<Vec<String>, String> {
     let mut werror_errors = Vec::new();
     // `-f[no-]omit-frame-pointer`, last one wins; only `-pg` asks.
     let mut omit_frame_pointer = false;
+    // `-undef` / `--undef` seen in option position (not as an option's value
+    // or after `--`).
+    let mut undef = false;
+    // Index of the real `--` option terminator in `result`, if any.
+    let mut double_dash_idx: Option<usize> = None;
+
+    if let Some(prog) = raw_args.first() {
+        result.push(prog.clone());
+        i = 1;
+    }
 
     while i < raw_args.len() {
         let arg = &raw_args[i];
+        if arg == "--" {
+            double_dash_idx = Some(result.len());
+            result.push(arg.clone());
+            i += 1;
+            while i < raw_args.len() {
+                if let Some(l) = lang {
+                    lang_overrides.push(format!("--c17-x={l}:{}", raw_args[i]));
+                }
+                result.push(raw_args[i].clone());
+                i += 1;
+            }
+            break;
+        }
         let f_spelling = two_dash_prefix_map(arg);
         let arg = f_spelling.as_ref().unwrap_or(arg);
         let spelled = clap_spelling(arg);
         match arg.as_str() {
             "-fomit-frame-pointer" => omit_frame_pointer = true,
             "-fno-omit-frame-pointer" => omit_frame_pointer = false,
+            "-undef" | "--undef" => undef = true,
             _ => {}
         }
 
@@ -2678,7 +2702,6 @@ fn preprocess_args_from(raw_args: Vec<String>) -> Result<Vec<String>, String> {
     trailer.extend(stack_clash_params);
     // The option macros below are gcc's predefined ones, which `-undef`
     // leaves out as it does the rest.
-    let undef = raw_args.iter().any(|a| a == "-undef");
     if let Some(level) = stack_protector {
         trailer.push(format!("--c17-stack-protector={}", level.option()));
         // gcc's `__SSP__` family, defined as gcc defines it.
@@ -2694,10 +2717,7 @@ fn preprocess_args_from(raw_args: Vec<String>) -> Result<Vec<String>, String> {
         trailer.push("-D".to_string());
         trailer.push("__SUPPORT_SNAN__".to_string());
     }
-    let at = result
-        .iter()
-        .position(|a| a == "--")
-        .unwrap_or(result.len());
+    let at = double_dash_idx.unwrap_or(result.len());
     result.splice(at..at, trailer);
     Ok(result)
 }
@@ -2816,10 +2836,15 @@ fn query_sysroot(raw_args: &[String]) -> Option<&str> {
     let mut dir = None;
     let mut it = raw_args.iter().skip(1);
     while let Some(arg) = it.next() {
+        if arg == "--" {
+            break;
+        }
         if let Some(d) = arg.strip_prefix("--sysroot=") {
             dir = Some(d);
         } else if arg == "--sysroot" {
             dir = it.next().map(String::as_str);
+        } else if takes_next_word(arg) {
+            let _ = it.next();
         }
     }
     dir
@@ -2831,10 +2856,15 @@ fn query_target(raw_args: &[String]) -> Target {
     let mut triple = None;
     let mut it = raw_args.iter().skip(1);
     while let Some(arg) = it.next() {
+        if arg == "--" {
+            break;
+        }
         if let Some(t) = arg.strip_prefix("--target=") {
             triple = Some(t);
         } else if arg == "--target" {
             triple = it.next().map(String::as_str);
+        } else if takes_next_word(arg) {
+            let _ = it.next();
         }
     }
     let Some(triple) = triple else {

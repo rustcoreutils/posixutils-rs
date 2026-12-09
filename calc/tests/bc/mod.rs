@@ -707,6 +707,18 @@ fn test_bc_quit_after_a_runtime_error() {
     });
 }
 
+/// POSIX: `quit` stops execution at the point it is read, even inside an
+/// `if`, `for`, or `while` statement — so a `while (1)` loop containing an
+/// unexecuted `if (0) quit` must terminate immediately rather than looping
+/// forever, and statements inside the enclosing construct must not execute.
+#[test]
+fn test_bc_quit_in_nested_control_flow() {
+    test_bc("if (1) { 1; if (0) quit; 2 }\n3\n", "");
+    test_bc("for (i = 0; i < 3; i++) { i; if (0) quit }\n3\n", "");
+    test_bc("while (1) { 1; if (0) quit }\n3\n", "");
+    test_bc("{ 1; if (0) quit; 2 }\n3\n", "1\n");
+}
+
 #[test]
 fn test_bc_arrays_are_passed_to_function_by_value() {
     test_bc!(arrays_are_passed_to_function_by_value)

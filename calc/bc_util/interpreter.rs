@@ -844,6 +844,15 @@ impl Interpreter {
 
                 self.functions[name_index(name)] = function;
             } else {
+                // POSIX: `quit` stops execution at the point where it occurs in
+                // the input, even inside an `if`, `for`, `while`, or compound
+                // statement. Check before evaluating so constructs like
+                // `while (1) { if (0) quit }` terminate immediately instead of
+                // executing the enclosing statement.
+                if contains_quit(&stmt) {
+                    self.has_quit = true;
+                    return Ok(());
+                }
                 let control_flow = self.eval_stmt(&stmt, out).map_err(|e| {
                     e.global_source(
                         program.source_locations[self.instruction_counter],
@@ -861,11 +870,7 @@ impl Interpreter {
                     }
                     _ => {}
                 }
-                // we can't trust the return value of eval_stmt because
-                // unexecuted branches will not return ControlFlow::Quit,
-                // but we need still need to stop execution
-                if contains_quit(&stmt) || self.has_quit {
-                    self.has_quit = true;
+                if self.has_quit {
                     return Ok(());
                 }
             }

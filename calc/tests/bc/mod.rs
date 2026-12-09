@@ -719,6 +719,69 @@ fn test_bc_quit_in_nested_control_flow() {
     test_bc("{ 1; if (0) quit; 2 }\n3\n", "1\n");
 }
 
+/// POSIX NUMBER requires at least one digit, so a bare `.` is a lexical error
+/// rather than zero, while `.5`, `5.`, and `.\<newline>5` remain valid.
+#[test]
+fn test_bc_bare_dot_is_rejected() {
+    for program in [".\n", "1 + .\n"] {
+        let output = plib::testing::run_test_base("bc", &[], program.as_bytes());
+        assert_eq!(output.status.code(), Some(1), "{program:?} should fail");
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains("illegal character '.'"),
+            "unexpected stderr for {program:?}: {:?}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    test_bc(".5\n5.\n.\\\n5\n", "0.5\n5\n0.5\n");
+}
+
+/// Duplicate parameter or auto names of the same kind (scalar or array) are
+/// rejected at definition time, while a scalar and array of the same letter
+/// belong to distinct namespaces and remain allowed.
+#[test]
+fn test_bc_duplicate_function_variables_rejected() {
+    for program in [
+        "define f(a, a) {\nreturn(a)\n}\n",
+        "define f(a[], a[]) {\nreturn(0)\n}\n",
+        "define f() {\nauto a, a\nreturn(a)\n}\n",
+        "define f() {\nauto a[], a[]\nreturn(0)\n}\n",
+        "define f(a) {\nauto a\nreturn(a)\n}\n",
+        "define f(a[]) {\nauto a[]\nreturn(0)\n}\n",
+    ] {
+        let output = plib::testing::run_test_base("bc", &[], program.as_bytes());
+        assert_eq!(output.status.code(), Some(1), "{program:?} should fail");
+        assert!(
+            !output.stderr.is_empty(),
+            "{program:?} should report a diagnostic"
+        );
+    }
+    test_bc(
+        "define f(a, a[]) {\nreturn(a + a[0])\n}\nb[0] = 10\nf(5, b[])\n",
+        "15\n",
+    );
+    test_bc(
+        "define f(a) {\nauto a[]\na[0] = 10\nreturn(a + a[0])\n}\nf(5)\n",
+        "15\n",
+    );
+    test_bc(
+        "define f() {\nauto a, a[]\na = 5\na[0] = 10\nreturn(a + a[0])\n}\nf()\n",
+        "15\n",
+    );
+}
+
+/// Repeating `-l` on the command line is accepted like standard getopt flags.
+#[test]
+fn test_bc_repeated_math_library_flag() {
+    run_test(TestPlan {
+        cmd: String::from("bc"),
+        args: vec!["-l".to_string(), "-l".to_string()],
+        stdin_data: String::from("scale\nquit\n"),
+        expected_out: String::from("20\n"),
+        expected_err: String::new(),
+        expected_exit_code: 0,
+    });
+}
+
 #[test]
 fn test_bc_arrays_are_passed_to_function_by_value() {
     test_bc!(arrays_are_passed_to_function_by_value)

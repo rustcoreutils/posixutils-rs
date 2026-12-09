@@ -26,7 +26,7 @@ mod bc_util;
 #[derive(Parser)]
 #[command(version, about = gettext("bc - arbitrary-precision arithmetic language"))]
 struct Args {
-    #[arg(short = 'l')]
+    #[arg(short = 'l', action = clap::ArgAction::SetTrue, overrides_with = "define_math_functions")]
     define_math_functions: bool,
 
     files: Vec<OsString>,

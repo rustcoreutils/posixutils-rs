@@ -97,7 +97,9 @@ impl AwkValue {
                 if is_integer(num) {
                     Ok(integer_to_string(num).into())
                 } else {
-                    sprintf(num_fmt, &mut [num.into()], num_fmt)
+                    // Use the default floating-point format for any nested `%s`
+                    // conversion so a `%s` inside CONVFMT or OFMT cannot recurse.
+                    sprintf(num_fmt, &mut [num.into()], "%.6g")
                 }
             }
             AwkValueVariant::String(s) => Ok(s),

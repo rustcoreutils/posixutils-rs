@@ -3137,3 +3137,14 @@ fn awk_regex_rs_in_a_full_read_ends_the_record_at_once() {
         Some("got a\n")
     );
 }
+
+// A %s format in CONVFMT or OFMT must not recurse indefinitely when
+// formatting a non-integer number.
+#[test]
+fn awk_string_convfmt_or_ofmt_does_not_overflow_stack() {
+    assert_awk_cases(&[
+        ("BEGIN { CONVFMT = \"%s\"; print (1.5 \"\") }", "", "1.5\n"),
+        ("BEGIN { OFMT = \"%s\"; print 1.5 }", "", "1.5\n"),
+        ("BEGIN { OFMT = \"[%s]\"; print 1.5 }", "", "[1.5]\n"),
+    ]);
+}

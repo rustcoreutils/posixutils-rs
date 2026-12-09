@@ -1099,11 +1099,20 @@ pub fn interpret(
                 &mut global_env,
                 &mut main_input,
             )?;
-            if let ExecutionResult::Exit(status) = begin_result {
-                // `exit` in BEGIN skips the input, but not the END actions
-                exit_status = status.unwrap_or(exit_status);
-                main_input.finish();
-                break;
+            match begin_result {
+                ExecutionResult::Exit(status) => {
+                    // `exit` in BEGIN skips the input, but not the END actions
+                    exit_status = status.unwrap_or(exit_status);
+                    main_input.finish();
+                    break;
+                }
+                ExecutionResult::Next => {
+                    return Err("next statement cannot be used in BEGIN".to_string());
+                }
+                ExecutionResult::NextFile => {
+                    return Err("nextfile statement cannot be used in BEGIN".to_string());
+                }
+                ExecutionResult::Expression(_) => {}
             }
         }
 
@@ -1229,9 +1238,18 @@ pub fn interpret(
                 &mut global_env,
                 &mut main_input,
             )?;
-            if let ExecutionResult::Exit(status) = end_result {
-                exit_status = status.unwrap_or(exit_status);
-                break;
+            match end_result {
+                ExecutionResult::Exit(status) => {
+                    exit_status = status.unwrap_or(exit_status);
+                    break;
+                }
+                ExecutionResult::Next => {
+                    return Err("next statement cannot be used in END".to_string());
+                }
+                ExecutionResult::NextFile => {
+                    return Err("nextfile statement cannot be used in END".to_string());
+                }
+                ExecutionResult::Expression(_) => {}
             }
         }
 

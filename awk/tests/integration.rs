@@ -3327,3 +3327,67 @@ fn awk_utf8_invalid_bytes_and_octal_escapes() {
     // Octal value > 0377 wraps to one byte, matching C/gawk/mawk.
     assert_eq!(run("BEGIN { printf \"%s\", \"\\400\" }", b""), b"\x00");
 }
+
+// Grammar & compiler conformance: multi-dimensional delete, multi-dimensional
+// `in` inside compound expressions, `printf` with no arguments rejected (not
+// misparsed as `print f`), postfix ++/-- only on lvalues (`1 ++b`), assignment
+// on the RHS of &&/||/comparison, duplicate parameter rejection, RSTART in
+// append optimization, and next/nextfile disallowed in BEGIN/END.
+#[test]
+fn awk_grammar_and_compiler_fixes() {
+    assert_awk_cases(&[
+        // Multi-dimensional delete a[1, 2]
+        (
+            "BEGIN { a[1,2] = \"x\"; a[1,3] = \"y\"; delete a[1,2]; print ((1,2) in a), ((1,3) in a) }",
+            "",
+            "0 1\n",
+        ),
+        // Multi-dimensional `in` inside compound expressions
+        (
+            "BEGIN { a[1,2] = 1; print ((1,2) in a && 1), (!(1,2) in a), ((1,2) in a ? \"Y\" : \"N\"), ((1,2) in a == 1) }",
+            "",
+            "1 0 Y 1\n",
+        ),
+        // Postfix ++/-- must not attach to non-lvalue `1`, so `1 ++b` is `1 (++b)`.
+        ("BEGIN { b = 2; print 1 ++b, b }", "", "13 3\n"),
+        ("BEGIN { b = 2; print 1 --b, b }", "", "11 1\n"),
+        // Assignment on RHS of &&, ||, != (matches POSIX grammar / gawk / mawk)
+        ("gsub(/[a-z]/, \"@\") && $0 = $1", "abc def\n", "@@@\n"),
+        (
+            "BEGIN { one = 0; x = (one != one = 1); print x, one }",
+            "",
+            "1 1\n",
+        ),
+        (
+            "BEGIN { a = 0; b = 0; c = 1; print (1 && b = 0 && c), b }",
+            "",
+            "0 0\n",
+        ),
+        // Append optimization must not reorder RSTART read past match().
+        (
+            "BEGIN { RSTART = 0; RSTART = RSTART match(\"abc\", /b/); print RSTART }",
+            "",
+            "02\n",
+        ),
+    ]);
+
+    // Bare `printf` without arguments must be a syntax error, not `print f`.
+    for bad in [
+        "BEGIN { printf }",
+        "BEGIN { printf() }",
+        // `(1, 2) inx` must not parse as `(1, 2) in x`.
+        "BEGIN { x[1,2] = 1; print (1,2) inx }",
+        // Duplicate parameter names must be rejected.
+        "function f(a, a) { return a } BEGIN { print f(1, 2) }",
+        // `next` and `nextfile` in BEGIN/END must be rejected.
+        "BEGIN { next }",
+        "END { next }",
+        "BEGIN { nextfile }",
+        "END { nextfile }",
+        "function f() { next } BEGIN { f() }",
+        "function f() { nextfile } END { f() }",
+    ] {
+        let (_, stderr, status) = awk_args(&[bad], "");
+        assert_eq!(status, Some(1), "bad={bad} stderr={stderr}");
+    }
+}

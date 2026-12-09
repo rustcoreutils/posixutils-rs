@@ -3148,3 +3148,71 @@ fn awk_string_convfmt_or_ofmt_does_not_overflow_stack() {
         ("BEGIN { OFMT = \"[%s]\"; print 1.5 }", "", "[1.5]\n"),
     ]);
 }
+
+// -v must validate its assignment, reject arrays and invalid FS/RS cleanly
+// (no panic), preserve relative order with -F, allow repeated -F, stop
+// option parsing at the first operand, and accept non-UTF-8 arguments in a
+// single-byte locale.
+#[test]
+fn awk_cli_options_and_v_validation() {
+    // Invalid ERE in -v FS= must exit 1 with a diagnostic, never panic.
+    let (_, stderr, status) = awk_args(&["-v", "FS=[[", "BEGIN { print 1 }"], "");
+    assert_eq!(status, Some(1), "stderr: {stderr}");
+    assert!(!stderr.contains("panicked"), "stderr: {stderr}");
+
+    // Malformed -v assignment must be rejected.
+    for bad in ["foo", "1=2", "=1"] {
+        let (_, stderr, status) = awk_args(&["-v", bad, "BEGIN { print 1 }"], "");
+        assert_eq!(status, Some(1), "bad={bad} stderr={stderr}");
+    }
+
+    // Assigning a scalar to an array via -v or operand must fail cleanly.
+    let (_, stderr, status) = awk_args(&["-v", "ARGV=1", "BEGIN { print 1 }"], "");
+    assert_eq!(status, Some(1), "stderr: {stderr}");
+    let (_, stderr, status) = awk_args(&["-v", "ENVIRON=1", "BEGIN { print 1 }"], "");
+    assert_eq!(status, Some(1), "stderr: {stderr}");
+    let (_, stderr, status) = awk_args(&["BEGIN { a[1]=1 } { print }", "a=hello", "/dev/null"], "");
+    assert_eq!(status, Some(1), "stderr: {stderr}");
+
+    // -F and -v FS= are applied in command-line order; repeated -F keeps the last.
+    let (stdout, stderr, status) = awk_args(&["-F:", "-v", "FS=,", "{ print $1, $2 }"], "a:b,c\n");
+    assert_eq!(
+        (stdout.as_str(), stderr.as_str(), status),
+        ("a:b c\n", "", Some(0))
+    );
+    let (stdout, stderr, status) = awk_args(&["-v", "FS=,", "-F:", "{ print $1, $2 }"], "a:b,c\n");
+    assert_eq!(
+        (stdout.as_str(), stderr.as_str(), status),
+        ("a b,c\n", "", Some(0))
+    );
+    let (stdout, stderr, status) = awk_args(&["-F:", "-F,", "{ print $1, $2 }"], "a:b,c\n");
+    assert_eq!(
+        (stdout.as_str(), stderr.as_str(), status),
+        ("a:b c\n", "", Some(0))
+    );
+
+    // Option parsing stops at the program operand, so hyphen-prefixed arguments
+    // after the program become ARGV operands.
+    let (stdout, stderr, status) =
+        awk_args(&["BEGIN { print ARGC, ARGV[1], ARGV[2] }", "-x", "-v"], "");
+    assert_eq!(
+        (stdout.as_str(), stderr.as_str(), status),
+        ("3 -x -v\n", "", Some(0))
+    );
+
+    // Assigning to a function name via -v must fail cleanly.
+    let (_, stderr, status) = awk_args(&["-v", "f=1", "function f() {} BEGIN {}"], "");
+    assert_eq!(status, Some(1), "stderr: {stderr}");
+
+    // Non-UTF-8 CLI arguments pass through byte-for-byte in the C locale.
+    use std::ffi::OsString;
+    use std::os::unix::ffi::OsStringExt;
+    let out = std::process::Command::new(plib::testing::get_binary_path("awk"))
+        .env("LC_ALL", "C")
+        .arg("BEGIN { print ARGV[1] }")
+        .arg(OsString::from_vec(vec![b'a', 0xff, b'b']))
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0));
+    assert_eq!(out.stdout, vec![b'a', 0xff, b'b', b'\n']);
+}

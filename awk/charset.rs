@@ -103,17 +103,6 @@ pub fn decode(bytes: Vec<u8>) -> String {
     }
 }
 
-/// The awk string for text that arrived already decoded as UTF-8 (the
-/// program text, operands and environment, as the standard library hands
-/// them over).
-pub fn decode_utf8(text: String) -> String {
-    if single_byte() && !text.is_ascii() {
-        latin1(text.as_bytes())
-    } else {
-        text
-    }
-}
-
 /// One `char` per byte, with the byte's value as its code point.
 fn latin1(bytes: &[u8]) -> String {
     bytes.iter().map(|&b| char::from(b)).collect()

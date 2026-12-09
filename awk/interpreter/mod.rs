@@ -990,31 +990,53 @@ fn parse_assignment(s: &str) -> Option<(&str, &str)> {
     }
 }
 
+/// A command-line `-F` or `-v` option, kept in command-line order.
+pub enum CliAssignment {
+    FieldSeparator(String),
+    Assignment(String),
+}
+
 fn set_globals_with_assignment_arguments(
     interpreter: &mut Interpreter,
     globals: &HashMap<String, u32>,
+    function_names: &std::collections::HashSet<String>,
     global_env: &mut GlobalEnv,
-    assignments: &[String],
+    assignments: &[CliAssignment],
 ) -> Result<(), String> {
-    assignments
-        .iter()
-        .filter_map(|s| parse_assignment(s))
-        .filter_map(|(var, value)| globals.get(var).copied().map(|index| (index, value)))
-        .try_for_each(|(global_index, value)| {
-            let value = escape_string_contents(value)?;
-            interpreter.globals[global_index as usize]
-                .get_mut()
-                .assign(maybe_numeric_string(value), global_env)
-                .expect("failed to assign value");
-            Ok(())
-        })
+    for assignment in assignments {
+        match assignment {
+            CliAssignment::FieldSeparator(separator) => {
+                // POSIX: `-F sepstring` is equivalent to `-v FS=sepstring`, so the
+                // separator undergoes the same escape processing (e.g. `-F '\t'` is a
+                // tab), matching the -v path below.
+                let separator = escape_string_contents(separator)?;
+                interpreter.globals[SpecialVar::Fs as usize]
+                    .get_mut()
+                    .assign(AwkString::from(separator), global_env)?;
+            }
+            CliAssignment::Assignment(s) => {
+                let Some((var, value)) = parse_assignment(s) else {
+                    return Err(gettextrs::gettext!("invalid -v assignment '{}'", s));
+                };
+                if function_names.contains(var) {
+                    return Err(format!("'{}' is a function, not a variable", var));
+                }
+                let value = escape_string_contents(value)?;
+                if let Some(&global_index) = globals.get(var) {
+                    let target = interpreter.globals[global_index as usize].get_mut();
+                    target.ensure_value_is_scalar()?;
+                    target.assign(maybe_numeric_string(value), global_env)?;
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 pub fn interpret(
     program: Program,
     args: &[String],
-    assignments: &[String],
-    separator: Option<String>,
+    cli_assignments: &[CliAssignment],
 ) -> Result<i32, String> {
     let args = iter::once(("0".to_string(), AwkValue::from("awk")))
         .chain(args.iter().enumerate().map(|(index, s)| {
@@ -1040,24 +1062,21 @@ pub fn interpret(
     let mut range_pattern_started = vec![false; program.rules.len()];
     let mut exit_status = 0;
 
+    let function_names: std::collections::HashSet<String> = program
+        .functions
+        .iter()
+        .map(|f| f.name.to_string())
+        .collect();
+
     set_globals_with_assignment_arguments(
         &mut interpreter,
         &program.globals,
+        &function_names,
         &mut global_env,
-        assignments,
+        cli_assignments,
     )?;
 
-    if let Some(separator) = separator {
-        // POSIX: `-F sepstring` is equivalent to `-v FS=sepstring`, so the
-        // separator undergoes the same escape processing (e.g. `-F '\t'` is a
-        // tab), matching the -v path above.
-        let separator = escape_string_contents(&separator)?;
-        interpreter.globals[SpecialVar::Fs as usize]
-            .get_mut()
-            .assign(AwkString::from(separator), &mut global_env)?;
-    }
-
-    let mut main_input = MainInput::new(program.globals);
+    let mut main_input = MainInput::new(program.globals, function_names);
     // the run proper; whatever ends it, the output awk has collected is
     // written out
     let result = (|| -> Result<i32, String> {

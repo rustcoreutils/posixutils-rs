@@ -330,3 +330,191 @@ fn test_batch_accepts_double_dash_and_help_version() {
         );
     }
 }
+
+#[test]
+fn test_batch_denied_user_fails_before_reading_stdin() {
+    // A denied user must be rejected immediately without blocking on stdin
+    // or prompting for commands. Keep stdin open and verify batch exits fast.
+    let dir = tempdir().unwrap();
+    let spool = dir.path().join("spool");
+    fs::create_dir_all(&spool).unwrap();
+    let allow = dir.path().join("at.allow");
+    fs::write(&allow, "definitely-not-this-user\n").unwrap();
+
+    let mut child = Command::new(plib::testing::get_binary_path("batch"))
+        .env("AT_JOB_DIR", &spool)
+        .env("AT_ALLOW", &allow)
+        .env_remove("AT_DENY")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn batch");
+
+    let _keep_stdin_open = child.stdin.take();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break Some(status);
+        }
+        if std::time::Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            break None;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    };
+
+    let status = status.expect("batch blocked reading stdin instead of denying access upfront");
+    assert_ne!(status.code(), Some(0));
+    assert_eq!(fs::read_dir(&spool).unwrap().count(), 0);
+}
+
+#[test]
+fn test_batch_at_deny_and_missing_access_files() {
+    let dir = tempdir().unwrap();
+    let spool = dir.path().join("spool");
+    fs::create_dir_all(&spool).unwrap();
+    let missing_allow = dir.path().join("no-such-at.allow");
+    let deny = dir.path().join("at.deny");
+
+    // Listed in at.deny (no at.allow): refused.
+    fs::write(&deny, format!("{}\n", whoami())).unwrap();
+    let mut child = Command::new(plib::testing::get_binary_path("batch"))
+        .env("AT_JOB_DIR", &spool)
+        .env("AT_ALLOW", &missing_allow)
+        .env("AT_DENY", &deny)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.as_mut().unwrap().write_all(b"true\n").unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert_ne!(out.status.code(), Some(0));
+    assert_eq!(fs::read_dir(&spool).unwrap().count(), 0);
+
+    // Neither file exists: non-root users are refused (POSIX XSI).
+    if unsafe { libc::getuid() } != 0 {
+        let missing_deny = dir.path().join("no-such-at.deny");
+        let mut child = Command::new(plib::testing::get_binary_path("batch"))
+            .env("AT_JOB_DIR", &spool)
+            .env("AT_ALLOW", &missing_allow)
+            .env("AT_DENY", &missing_deny)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdin.as_mut().unwrap().write_all(b"true\n").unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert_ne!(out.status.code(), Some(0));
+        assert_eq!(fs::read_dir(&spool).unwrap().count(), 0);
+    }
+
+    // Empty at.deny (no at.allow): global usage permitted (POSIX XSI).
+    fs::write(&deny, "").unwrap();
+    let mut child = Command::new(plib::testing::get_binary_path("batch"))
+        .env("AT_JOB_DIR", &spool)
+        .env("AT_ALLOW", &missing_allow)
+        .env("AT_DENY", &deny)
+        .env("TZ", "UTC")
+        .env("LC_ALL", "C")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.as_mut().unwrap().write_all(b"true\n").unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "empty at.deny must allow submission: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+fn test_batch_mail_flag_non_utf8_commands_and_tz() {
+    let dir = tempdir().unwrap();
+    let spool = dir.path().join("spool");
+    fs::create_dir_all(&spool).unwrap();
+    let allow = dir.path().join("at.allow");
+    fs::write(&allow, format!("{}\n", whoami())).unwrap();
+
+    let payload = b"echo \xff\xfe\n";
+    let mut child = Command::new(plib::testing::get_binary_path("batch"))
+        .env("AT_JOB_DIR", &spool)
+        .env("AT_ALLOW", &allow)
+        .env_remove("AT_DENY")
+        .env("TZ", "UTC")
+        .env("LC_ALL", "C")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.as_mut().unwrap().write_all(payload).unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.starts_with("job 1 at ") && stderr.ends_with('\n'),
+        "unexpected stderr notice: {stderr:?}"
+    );
+
+    let job_file = fs::read_dir(&spool)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .find(|p| !p.file_name().unwrap().to_string_lossy().starts_with('.'))
+        .expect("job file");
+    let raw = fs::read(&job_file).unwrap();
+    assert!(
+        cron::spool::script_requests_mail(&raw),
+        "batch must request mail (-m)"
+    );
+    assert!(
+        raw.ends_with(payload),
+        "non-UTF-8 command bytes must be preserved verbatim"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn test_batch_non_utf8_spool_dir() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+
+    let dir = tempdir().unwrap();
+    let spool = dir.path().join(OsStr::from_bytes(b"spool_\xff"));
+    fs::create_dir_all(&spool).unwrap();
+    let allow = dir.path().join("at.allow");
+    fs::write(&allow, format!("{}\n", whoami())).unwrap();
+
+    let mut child = Command::new(plib::testing::get_binary_path("batch"))
+        .env("AT_JOB_DIR", &spool)
+        .env("AT_ALLOW", &allow)
+        .env_remove("AT_DENY")
+        .env("TZ", "UTC")
+        .env("LC_ALL", "C")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.as_mut().unwrap().write_all(b"true\n").unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "batch failed with non-UTF-8 AT_JOB_DIR: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(spool.join(".SEQ").exists());
+}

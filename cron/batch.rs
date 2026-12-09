@@ -9,7 +9,7 @@
 
 use chrono::Utc;
 use clap::Parser;
-use cron::spool::{at, read_commands_from_stdin};
+use cron::spool::{at, check_user_access, read_commands_from_stdin};
 use gettextrs::gettext;
 
 #[derive(Parser)]
@@ -42,6 +42,9 @@ fn batch_main() -> Result<(), Box<dyn std::error::Error>> {
         eprintln!("{}", err);
         std::process::exit(1);
     });
+
+    // Verify authorization before reading stdin or prompting interactively.
+    check_user_access()?;
 
     // batch is `at now`: schedule for the current absolute instant (audit #B4).
     let time = Utc::now();

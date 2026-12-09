@@ -42,7 +42,7 @@ pub const DEFAULT_DIRECTORY: &str = "/var/spool/atjobs/";
 /// Returns the path to the jobs directory, adjusted for the operating system.
 /// On Linux: checks the `AT_JOB_DIR` environment variable, then predefined directories.
 /// On macOS: checks or creates the `/var/at/jobs` directory.
-pub fn get_job_dir() -> Result<String, String> {
+pub fn get_job_dir() -> Result<PathBuf, String> {
     // Check `AT_JOB_DIR` environment variable, under the same guard as the
     // allow/deny overrides: this one redirects where jobs are *written*, so an
     // `at` running with elevated privilege must ignore it entirely.
@@ -53,8 +53,9 @@ pub fn get_job_dir() -> Result<String, String> {
     {
         // Check the predefined spool directories
         for dir in SPOOL_DIRECTORIES {
-            if Path::new(dir).exists() {
-                return Ok(dir.to_string());
+            let p = Path::new(dir);
+            if p.exists() {
+                return Ok(p.to_path_buf());
             }
         }
 
@@ -70,7 +71,7 @@ pub fn get_job_dir() -> Result<String, String> {
             }
         }
 
-        Ok(DEFAULT_DIRECTORY.to_string())
+        Ok(default_path.to_path_buf())
     }
     #[cfg(target_os = "macos")]
     {
@@ -86,7 +87,7 @@ pub fn get_job_dir() -> Result<String, String> {
             }
         }
 
-        Ok(MACOS_DIRECTORY.to_string())
+        Ok(macos_path.to_path_buf())
     }
 }
 
@@ -99,6 +100,19 @@ pub fn print_err_and_exit(exit_code: i32, err: impl std::fmt::Display) -> ! {
     process::exit(exit_code)
 }
 
+/// Resolve the invoking user and check `at.allow` / `at.deny` authorization.
+pub fn check_user_access() -> Result<User, String> {
+    let user = User::current().ok_or_else(|| gettext("Failed to get current user"))?;
+    if !is_user_allowed(&user.name) {
+        return Err(format!(
+            "{}: {}",
+            gettext("Access denied for user"),
+            user.name
+        ));
+    }
+    Ok(user)
+}
+
 /// Submit `cmd` to the at spool for execution at `execution_time` in `queue`.
 pub fn at(
     queue: Option<char>,
@@ -108,10 +122,7 @@ pub fn at(
 ) -> Result<(), Box<dyn std::error::Error>> {
     // Check access before anything touches the spool: a denied user must
     // not even advance the job-number sequence.
-    let user = User::current().ok_or_else(|| gettext("Failed to get current user"))?;
-    if !is_user_allowed(&user.name) {
-        return Err(format!("{}: {}", gettext("Access denied for user"), user.name).into());
-    }
+    let user = check_user_access()?;
 
     // Check that the time can be written into a spool name before a job
     // number is taken for it.
@@ -131,7 +142,7 @@ pub fn at(
     )
     .into_script();
 
-    let dir = PathBuf::from(get_job_dir()?);
+    let dir = get_job_dir()?;
     publish_job(&dir, &job_filename, &job).map_err(|e| {
         format!(
             "{}: {}",
@@ -141,14 +152,16 @@ pub fn at(
     })?;
 
     // POSIX: the submission notice "job %s at %s\n" is written to standard error,
-    // with the date as `date +"%a %b %e %T %Y"` adjusted to the user's timezone.
-    eprintln!(
-        "job {} at {}",
-        jobno,
-        execution_time
-            .with_timezone(&chrono::Local)
-            .format("%a %b %e %H:%M:%S %Y")
-    );
+    // with the date as `date +"%a %b %e %T %Y"` adjusted to the user's timezone
+    // and honoring LC_TIME.
+    let formatted_date = plib::locale::strftime("%a %b %e %H:%M:%S %Y", execution_time.timestamp())
+        .unwrap_or_else(|_| {
+            execution_time
+                .with_timezone(&chrono::Local)
+                .format("%a %b %e %H:%M:%S %Y")
+                .to_string()
+        });
+    eprintln!("job {} at {}", jobno, formatted_date);
 
     Ok(())
 }
@@ -366,7 +379,7 @@ fn current_umask() -> libc::mode_t {
 /// must not fabricate the spool). Mirrors [`get_job_dir`]'s search order.
 pub fn at_spool_dir_readonly() -> Option<PathBuf> {
     if let Some(env_dir) = job_dir_override() {
-        return Some(PathBuf::from(env_dir));
+        return Some(env_dir);
     }
 
     #[cfg(target_os = "linux")]
@@ -501,16 +514,18 @@ fn job_ids_in(dir: &Path) -> io::Result<HashSet<u32>> {
 }
 
 pub fn next_job_id() -> Result<u32, Box<dyn std::error::Error>> {
-    let dir = PathBuf::from(get_job_dir()?);
+    let dir = get_job_dir()?;
     // A path join, not string concatenation: an `AT_JOB_DIR` given without a
     // trailing slash used to put the sequence file beside the spool, as
-    // `<dir>.SEQ`, rather than in it.
-    let job_file_number = dir.join(".SEQ").to_string_lossy().into_owned();
+    // `<dir>.SEQ`, rather than in it. Keep as PathBuf so non-UTF-8 spool paths
+    // open verbatim.
+    let seq_path = dir.join(".SEQ");
+    let seq_display = seq_path.display().to_string();
     // Every failure below is about this one file, and the caller is `main`,
     // which cannot name it. Bind the constructor once rather than repeating
     // the path at eight sites.
     let io_err = |err| NextJobError::Io {
-        path: job_file_number.clone(),
+        path: seq_display.clone(),
         err,
     };
 
@@ -519,7 +534,7 @@ pub fn next_job_id() -> Result<u32, Box<dyn std::error::Error>> {
         .write(true)
         .create(true)
         .truncate(false)
-        .open(&job_file_number)
+        .open(&seq_path)
         .map_err(io_err)?;
 
     // Hold an exclusive lock across the read-modify-write so concurrent `at`
@@ -537,7 +552,7 @@ pub fn next_job_id() -> Result<u32, Box<dyn std::error::Error>> {
     let prev = match buf.trim() {
         "" => 0,
         s => u32::from_str_radix(s, 16).map_err(|err| NextJobError::FromStr {
-            path: job_file_number.clone(),
+            path: seq_display.clone(),
             err,
         })?,
     };
@@ -574,12 +589,12 @@ fn read_user_file(file_path: &str) -> std::io::Result<HashSet<String>> {
 /// the wider hole of the two — the allow/deny pair only decides whether the
 /// invoking user may submit, whereas this decides which directory a set-uid or
 /// set-gid `at` writes jobs into.
-fn job_dir_override() -> Option<String> {
+fn job_dir_override() -> Option<PathBuf> {
     if !plib::curuser::real_and_effective_ids_match() {
         return None;
     }
-    let dir = env::var("AT_JOB_DIR").ok()?;
-    Path::new(&dir).exists().then_some(dir)
+    let dir = PathBuf::from(env::var_os("AT_JOB_DIR")?);
+    dir.exists().then_some(dir)
 }
 
 /// Locations of the at.allow / at.deny files. The implementation-defined

@@ -9,7 +9,9 @@
 
 use chrono::Utc;
 use clap::Parser;
-use cron::spool::{at, get_job_dir, print_err_and_exit, read_commands_from_stdin};
+use cron::spool::{
+    at, check_user_access, get_job_dir, print_err_and_exit, read_commands_from_stdin,
+};
 use gettextrs::gettext;
 
 use std::{
@@ -192,6 +194,9 @@ fn at_main() -> Result<(), Box<dyn std::error::Error>> {
                 .to_date_time(Utc::now(), timespec::Zone::Local)?
         }
     };
+
+    // Verify authorization before reading commands from stdin or `-f`.
+    check_user_access()?;
 
     let cmd = match args.file {
         Some(path) => {

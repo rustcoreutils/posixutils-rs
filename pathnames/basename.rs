@@ -21,26 +21,28 @@ use plib::diag;
     about = gettext("basename - return non-directory portion of a pathname")
 )]
 struct Args {
-    #[arg(allow_hyphen_values = true)]
-    pathname: OsString,
-
-    #[arg(allow_hyphen_values = true)]
-    suffix: Option<OsString>,
+    /// Pathname operand, optionally followed by a suffix operand.
+    #[arg(
+        required = true,
+        trailing_var_arg = true,
+        value_name = "STRING [SUFFIX]"
+    )]
+    operands: Vec<OsString>,
 }
 
 /// Compute the basename of `string`, removing `suffix` if present, following the
 /// POSIX.1-2024 6-step algorithm operating on raw bytes.
-fn basename_bytes(string: &[u8], suffix: Option<&[u8]>) -> Vec<u8> {
+fn basename_bytes<'a>(string: &'a [u8], suffix: Option<&[u8]>) -> &'a [u8] {
     // Step 1: a null string yields a null string (implementation choice; the
     // standard permits "." or null).
     if string.is_empty() {
-        return Vec::new();
+        return b"";
     }
 
     // Steps 2 & 3: if the string consists entirely of <slash> characters, the
     // result is a single <slash>. (This also covers the "//" case.)
     if string.iter().all(|&b| b == b'/') {
-        return vec![b'/'];
+        return b"/";
     }
 
     // Step 4: remove any trailing <slash> characters.
@@ -58,19 +60,30 @@ fn basename_bytes(string: &[u8], suffix: Option<&[u8]>) -> Vec<u8> {
 
     // Step 6: remove the suffix, but only if it differs from the whole result
     // and is a proper suffix of it.
-    let mut result = comp.to_vec();
     if let Some(suf) = suffix {
-        if !suf.is_empty() && result != suf && result.ends_with(suf) {
-            result.truncate(result.len() - suf.len());
+        if !suf.is_empty() && comp != suf {
+            if let Some(stripped) = comp.strip_suffix(suf) {
+                return stripped;
+            }
         }
     }
 
-    result
+    comp
 }
 
 fn show_basename(args: &Args) {
-    let suffix = args.suffix.as_ref().map(|s| s.as_bytes());
-    let result = basename_bytes(args.pathname.as_bytes(), suffix);
+    if args.operands.len() > 2 {
+        diag::error(&format!(
+            "{} '{}'",
+            gettext("extra operand"),
+            args.operands[2].to_string_lossy()
+        ));
+        return;
+    }
+
+    let pathname = args.operands[0].as_bytes();
+    let suffix = args.operands.get(1).map(|s| s.as_bytes());
+    let result = basename_bytes(pathname, suffix);
 
     // FUTURE DIRECTIONS: treat an embedded <newline> in the output as an error.
     if result.contains(&b'\n') {
@@ -79,7 +92,7 @@ fn show_basename(args: &Args) {
     }
 
     let mut out = io::stdout().lock();
-    if let Err(e) = out.write_all(&result).and_then(|_| out.write_all(b"\n")) {
+    if let Err(e) = out.write_all(result).and_then(|_| out.write_all(b"\n")) {
         diag::error(&format!(
             "{}: {}",
             gettext("write error"),

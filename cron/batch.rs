@@ -8,12 +8,21 @@
 //
 
 use chrono::Utc;
-use cron::spool::{at, print_err_and_exit, read_commands_from_stdin};
+use clap::Parser;
+use cron::spool::{at, check_user_access, read_commands_from_stdin};
+use gettextrs::gettext;
+
+#[derive(Parser)]
+#[command(
+    version,
+    about = gettext("batch - schedule commands to be executed in a batch queue")
+)]
+struct Args {}
 
 fn main() -> std::process::ExitCode {
     // Registers the utility name as well as setting the locale. batch used raw
-    // gettextrs, so `print_err_and_exit` had no prefix to print and every
-    // failure arrived unattributed.
+    // gettextrs, so diagnostics had no prefix to print and every failure
+    // arrived unattributed.
     plib::diag::init_locale("batch");
 
     match batch_main() {
@@ -26,13 +35,24 @@ fn main() -> std::process::ExitCode {
 }
 
 fn batch_main() -> Result<(), Box<dyn std::error::Error>> {
+    let _args = plib::optarg::try_parse::<Args>().unwrap_or_else(|err| {
+        if !err.use_stderr() {
+            plib::optarg::exit(err);
+        }
+        eprintln!("{}", err);
+        std::process::exit(1);
+    });
+
+    // Verify authorization before reading stdin or prompting interactively.
+    check_user_access()?;
+
     // batch is `at now`: schedule for the current absolute instant (audit #B4).
     let time = Utc::now();
 
     let cmd = read_commands_from_stdin("batch", &time)?;
 
     // batch is equivalent to `at -q b -m now`.
-    let _ = at(Some('b'), &time, cmd, true).inspect_err(|err| print_err_and_exit(1, err));
+    at(Some('b'), &time, cmd, true)?;
 
     Ok(())
 }

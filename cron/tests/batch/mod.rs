@@ -54,6 +54,21 @@ impl Run {
     }
 }
 
+/// Feed `data` to `child`'s stdin and close the pipe, ignoring `BrokenPipe`
+/// when the child exits before reading stdin (e.g. invalid arguments, `--help`,
+/// or access denied).
+fn write_stdin(child: &mut std::process::Child, data: &[u8]) {
+    if let Some(mut stdin) = child.stdin.take() {
+        if let Err(e) = stdin.write_all(data) {
+            assert_eq!(
+                e.kind(),
+                std::io::ErrorKind::BrokenPipe,
+                "unexpected stdin write error: {e}"
+            );
+        }
+    }
+}
+
 /// Run `bin` with `stdin_data`, spool redirected into a fresh tempdir.
 fn run(bin: &str, args: &[&str], stdin_data: &str) -> Run {
     let dir = tempdir().unwrap();
@@ -75,12 +90,7 @@ fn run(bin: &str, args: &[&str], stdin_data: &str) -> Run {
         .stderr(Stdio::piped())
         .spawn()
         .expect("spawn");
-    child
-        .stdin
-        .as_mut()
-        .unwrap()
-        .write_all(stdin_data.as_bytes())
-        .unwrap();
+    write_stdin(&mut child, stdin_data.as_bytes());
     let out = child.wait_with_output().unwrap();
     Run {
         code: out.status.code().unwrap_or(-1),
@@ -215,7 +225,7 @@ fn test_batch_respects_the_allow_file() {
         .stderr(Stdio::piped())
         .spawn()
         .expect("spawn batch");
-    child.stdin.as_mut().unwrap().write_all(b"true\n").unwrap();
+    write_stdin(&mut child, b"true\n");
     let out = child.wait_with_output().unwrap();
 
     assert_ne!(out.status.code(), Some(0), "a denied user must fail");
@@ -247,7 +257,6 @@ fn test_batch_unwritable_spool_names_utility_path_and_reason() {
     std::fs::set_permissions(&spool, std::fs::Permissions::from_mode(0o500)).unwrap();
 
     let out = {
-        use std::io::Write;
         let mut child = std::process::Command::new(plib::testing::get_binary_path("batch"))
             .env("AT_JOB_DIR", &spool)
             .env("AT_ALLOW", &allow)
@@ -258,7 +267,7 @@ fn test_batch_unwritable_spool_names_utility_path_and_reason() {
             .stderr(std::process::Stdio::piped())
             .spawn()
             .expect("spawn batch");
-        child.stdin.as_mut().unwrap().write_all(b"true\n").unwrap();
+        write_stdin(&mut child, b"true\n");
         child.wait_with_output().unwrap()
     };
 
@@ -389,7 +398,7 @@ fn test_batch_at_deny_and_missing_access_files() {
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
-    child.stdin.as_mut().unwrap().write_all(b"true\n").unwrap();
+    write_stdin(&mut child, b"true\n");
     let out = child.wait_with_output().unwrap();
     assert_ne!(out.status.code(), Some(0));
     assert_eq!(fs::read_dir(&spool).unwrap().count(), 0);
@@ -406,7 +415,7 @@ fn test_batch_at_deny_and_missing_access_files() {
             .stderr(Stdio::piped())
             .spawn()
             .unwrap();
-        child.stdin.as_mut().unwrap().write_all(b"true\n").unwrap();
+        write_stdin(&mut child, b"true\n");
         let out = child.wait_with_output().unwrap();
         assert_ne!(out.status.code(), Some(0));
         assert_eq!(fs::read_dir(&spool).unwrap().count(), 0);
@@ -425,7 +434,7 @@ fn test_batch_at_deny_and_missing_access_files() {
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
-    child.stdin.as_mut().unwrap().write_all(b"true\n").unwrap();
+    write_stdin(&mut child, b"true\n");
     let out = child.wait_with_output().unwrap();
     assert_eq!(
         out.status.code(),
@@ -455,7 +464,7 @@ fn test_batch_mail_flag_non_utf8_commands_and_tz() {
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
-    child.stdin.as_mut().unwrap().write_all(payload).unwrap();
+    write_stdin(&mut child, payload);
     let out = child.wait_with_output().unwrap();
     assert_eq!(
         out.status.code(),
@@ -508,7 +517,7 @@ fn test_batch_non_utf8_spool_dir() {
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
-    child.stdin.as_mut().unwrap().write_all(b"true\n").unwrap();
+    write_stdin(&mut child, b"true\n");
     let out = child.wait_with_output().unwrap();
     assert_eq!(
         out.status.code(),

@@ -291,11 +291,6 @@ impl Record {
         if self.fields_split.get() {
             return Ok(None);
         }
-        let fs = self
-            .pending_fs
-            .borrow_mut()
-            .take()
-            .expect("pending_fs must be set when !fields_split");
         let previous_last_field = *self.last_field.borrow();
         let mut fields = self.fields.borrow_mut();
         // Move `$0`'s value out temporarily so `fill_fields` can borrow `&str`
@@ -311,7 +306,13 @@ impl Record {
             AwkValueVariant::UninitializedScalar => "",
             _ => unreachable!("$0 must be a string or uninitialized scalar"),
         };
-        let split_res = Self::fill_fields(&mut fields, record_str, &fs, previous_last_field);
+        let split_res = {
+            let pending_fs = self.pending_fs.borrow();
+            let fs = pending_fs
+                .as_ref()
+                .expect("pending_fs must be set when !fields_split");
+            Self::fill_fields(&mut fields, record_str, fs, previous_last_field)
+        };
         // Always restore `$0` before propagating any error.
         unsafe {
             (*fields[0].get()).value = record_val;
@@ -321,6 +322,7 @@ impl Record {
             .set(self.split_fields.get().max(last_field));
         drop(fields);
         *self.last_field.borrow_mut() = last_field;
+        *self.pending_fs.borrow_mut() = None;
         self.fields_split.set(true);
         Ok(Some(last_field))
     }

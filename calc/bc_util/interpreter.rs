@@ -183,10 +183,6 @@ fn should_print(expr: &ExprInstruction) -> bool {
     )
 }
 
-/// The global values a call displaced, to be put back when it returns.
-///
-/// POSIX (XCU bc, "on entry to a function, the old values of the names that
-/// appear as parameters and as automatic variables shall be pushed onto a
 /// Saved watermarks for one active function call on the interpreter's flat
 /// dynamic-scoping save stacks (`saved_vars` and `saved_arrays`).
 ///

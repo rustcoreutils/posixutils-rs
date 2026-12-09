@@ -1786,7 +1786,9 @@ fn link_objects(
                 link_cmd.arg(format!("-l{}", l));
             }
             LinkItem::RunPath(d) => {
-                link_cmd.arg(format!("-Wl,-rpath,{}", d));
+                // Pass via `-Xlinker` rather than `-Wl,-rpath,<d>` so commas in
+                // the directory path are not split into extra linker options.
+                link_cmd.args(["-Xlinker", "-rpath", "-Xlinker", d]);
             }
             LinkItem::Flag(f) => {
                 link_cmd.arg(f);

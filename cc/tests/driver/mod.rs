@@ -2411,3 +2411,53 @@ fn driver_option_values_do_not_trigger_flag_scans() {
         "`-o -undef` falsely suppressed __SSP__:\n{body}"
     );
 }
+
+/// POSIX `-R directory` permits commas in directory names; passing it via
+/// `-Wl,-rpath,<dir>` splits on commas and injects spurious linker arguments.
+#[test]
+fn driver_runpath_directory_with_comma() {
+    let w = WorkDir::new("rpath_comma");
+    let comma_dir = w.join("dir,with,comma");
+    std::fs::create_dir_all(&comma_dir).expect("mkdir");
+    let src = w.write("main.c", "int main(void) { return 0; }\n");
+    let exe = w.join("prog");
+
+    let r = run_c17(&["-R", &s(&comma_dir), "-o", &s(&exe), &s(&src)]);
+    assert!(
+        r.success,
+        "-R with a comma in the directory path failed:\n{}",
+        r.stderr
+    );
+    assert_eq!(run_exe(&exe), 0);
+
+    #[cfg(target_os = "linux")]
+    {
+        let lib_src = w.write("libfoo.c", "int foo_fn(void) { return 42; }\n");
+        let lib_so = comma_dir.join("libfoo.so");
+        let r = run_c17(&["-G", "-o", &s(&lib_so), &s(&lib_src)]);
+        assert!(r.success, "failed to build libfoo.so:\n{}", r.stderr);
+
+        let user_src = w.write(
+            "usefoo.c",
+            "int foo_fn(void);\nint main(void) { return foo_fn() - 42; }\n",
+        );
+        let use_exe = w.join("usefoo");
+        let r = run_c17(&[
+            "-L",
+            &s(&comma_dir),
+            "-R",
+            &s(&comma_dir),
+            "-o",
+            &s(&use_exe),
+            &s(&user_src),
+            "-l",
+            "foo",
+        ]);
+        assert!(
+            r.success,
+            "failed to link against libfoo.so in comma dir:\n{}",
+            r.stderr
+        );
+        assert_eq!(run_exe(&use_exe), 0, "runtime rpath did not resolve libfoo");
+    }
+}

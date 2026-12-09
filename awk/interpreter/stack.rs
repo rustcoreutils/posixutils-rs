@@ -323,14 +323,6 @@ impl<'i, 's> Stack<'i, 's> {
         self.get_mut_value_ptr(index)
     }
 
-    pub(crate) fn pop_value(&mut self) -> AwkValue {
-        // safe by type invariance
-        unsafe {
-            let value = self.pop().expect("empty stack");
-            value.into_owned()
-        }
-    }
-
     /// Pops the reference on top of the stack, then the scalar value under it.
     pub(crate) fn pop_scalar_under_ref(&mut self) -> Result<(AwkValue, &mut AwkValue), String> {
         let reference = self.pop().expect("empty stack");

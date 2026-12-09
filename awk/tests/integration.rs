@@ -3473,3 +3473,44 @@ fn awk_printf_hex_float_and_char_precision() {
         ),
     ]);
 }
+
+// length(array) must run in O(1) without cloning the array, length(unset) must
+// leave unset usable as an array, and passing an array as an ERE or split()
+// field-separator argument must report a runtime error rather than panicking.
+#[test]
+fn awk_length_match_gsub_and_split_array_handling() {
+    assert_awk_cases(&[
+        // Calling length(arr) on every insert must stay O(N), not O(N^2).
+        (
+            "BEGIN { for (i = 1; i <= 20000; i++) { a[i] = i; s += length(a) } print s }",
+            "",
+            "200010000\n",
+        ),
+        // length(unset) returns 0 without forcing unset to become a scalar.
+        (
+            "BEGIN { n = length(u); u[1] = \"ok\"; print n, length(u), u[1] }",
+            "",
+            "0 1 ok\n",
+        ),
+        // match() and gsub() on strings and numbers work without cloning strings.
+        (
+            "BEGIN { s = \"abc123def\"; p = match(s, /[0-9]+/); print p, RSTART, RLENGTH; x = 12345; n = gsub(/[24]/, \"X\", x); print n, x }",
+            "",
+            "4 4 3\n2 1X3X5\n",
+        ),
+    ]);
+
+    for bad in [
+        "BEGIN { a[1] = \":\"; split(\"x:y\", b, a) }",
+        "BEGIN { a[1] = \"x\"; print (\"x\" ~ a) }",
+        "BEGIN { a[1] = \"x\"; match(\"x\", a) }",
+        "BEGIN { a[1] = \"x\"; s = \"x\"; gsub(a, \"y\", s) }",
+    ] {
+        let (_, stderr, status) = awk_args(&[bad], "");
+        assert_eq!(status, Some(1), "bad={bad} stderr={stderr}");
+        assert!(
+            !stderr.contains("panicked"),
+            "unexpected panic for {bad}: {stderr}"
+        );
+    }
+}

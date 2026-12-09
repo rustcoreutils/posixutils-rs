@@ -19,7 +19,7 @@ use super::format::{
 use super::io::wait_status;
 use super::output::write_stdout;
 use super::record::{split_record, FieldSeparator, FieldsState};
-use super::stack::Stack;
+use super::stack::{Stack, StackValue};
 use super::string::AwkString;
 use super::value::{AwkValue, AwkValueVariant};
 use super::{swap_with_default, GlobalEnv};
@@ -207,18 +207,18 @@ pub(crate) fn builtin_match(
     stack: &mut Stack,
     global_env: &mut GlobalEnv,
 ) -> Result<(f64, f64), String> {
-    let ere = stack.pop_value().into_ere(&global_env.convfmt)?;
+    let ere = stack.pop_scalar_value()?.into_ere(&global_env.convfmt)?;
     let string = stack
         .pop_scalar_value()?
         .scalar_to_string(&global_env.convfmt)?;
-    let text = string.as_str().to_owned();
-    let mut locations = ere.match_locations(&text);
+    let text = string.as_str();
+    let mut locations = ere.match_locations(text);
     let start;
     let len;
     if let Some(first_match) = locations.next() {
         // RSTART/RLENGTH are measured in characters, not bytes.
-        let cstart = byte_offset_to_char_count(&text, first_match.start);
-        let cend = byte_offset_to_char_count(&text, first_match.end);
+        let cstart = byte_offset_to_char_count(text, first_match.start);
+        let cend = byte_offset_to_char_count(text, first_match.end);
         start = cstart as i64 + 1;
         len = (cend - cstart) as i64;
     } else {
@@ -304,7 +304,7 @@ pub(crate) fn builtin_split(
     let separator = if argc == 2 {
         None
     } else {
-        let sep_val = stack.pop_value();
+        let sep_val = stack.pop_scalar_value()?;
         if matches!(&sep_val.value, AwkValueVariant::Regex(_)) {
             Some(FieldSeparator::Ere(sep_val.into_ere(&global_env.convfmt)?))
         } else {
@@ -338,15 +338,20 @@ pub(crate) fn builtin_gsub(
     let repl = stack
         .pop_scalar_value()?
         .scalar_to_string(&global_env.convfmt)?;
-    let ere = stack.pop_value().into_ere(&global_env.convfmt)?;
+    let ere = stack.pop_scalar_value()?.into_ere(&global_env.convfmt)?;
     let in_str = stack.pop_ref();
     in_str.ensure_value_is_scalar()?;
-    let (result, count) = gsub(
-        &ere,
-        &repl,
-        &in_str.clone().scalar_to_string(&global_env.convfmt)?,
-        is_sub,
-    )?;
+    let owned_text;
+    let text: &str = match &in_str.value {
+        AwkValueVariant::String(s) => s.as_str(),
+        AwkValueVariant::UninitializedScalar => "",
+        AwkValueVariant::Number(n) => {
+            owned_text = AwkValue::from(*n).scalar_to_string(&global_env.convfmt)?;
+            owned_text.as_str()
+        }
+        _ => unreachable!("ensure_value_is_scalar checked above"),
+    };
+    let (result, count) = gsub(&ere, &repl, text, is_sub)?;
     // with nothing replaced the target keeps its value and type, and a field
     // is not assigned, which would rebuild the record
     let result = if count == 0 {
@@ -411,17 +416,34 @@ pub(crate) fn call_simple_builtin(
             stack.push_value(index)?;
         }
         BuiltinFunction::Length => {
-            let value = stack.pop_value();
-            match &value.value {
-                AwkValueVariant::Array(array) => {
-                    stack.push_value(array.len() as f64)?;
+            let mut sv = stack.pop().expect("empty stack");
+            let len = if matches!(sv, StackValue::UninitializedRef(_)) {
+                0
+            } else {
+                // SAFETY: values on the operand stack are valid and dereferencable.
+                let value = unsafe { sv.value_ref() };
+                match &value.value {
+                    AwkValueVariant::Array(array) => array.len(),
+                    AwkValueVariant::String(s) => {
+                        if s.is_ascii() {
+                            s.len()
+                        } else {
+                            s.chars().count()
+                        }
+                    }
+                    AwkValueVariant::Uninitialized | AwkValueVariant::UninitializedScalar => 0,
+                    AwkValueVariant::Number(n) => {
+                        let s = AwkValue::from(*n).scalar_to_string(&global_env.convfmt)?;
+                        if s.is_ascii() {
+                            s.len()
+                        } else {
+                            s.chars().count()
+                        }
+                    }
+                    AwkValueVariant::Regex(_) => unreachable!("regex passed to length()"),
                 }
-                _ => {
-                    // length() counts characters, not bytes.
-                    let value_str = value.scalar_to_string(&global_env.convfmt)?;
-                    stack.push_value(value_str.chars().count() as f64)?;
-                }
-            }
+            };
+            stack.push_value(len as f64)?;
         }
         BuiltinFunction::Split => return builtin_split(stack, global_env, argc),
         BuiltinFunction::Sprintf => {

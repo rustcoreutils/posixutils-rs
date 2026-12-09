@@ -3514,3 +3514,73 @@ fn awk_length_match_gsub_and_split_array_handling() {
         );
     }
 }
+
+// Lazy field splitting must preserve POSIX FS snapshot semantics on record
+// reads and $0 assignments, sync NF in END blocks and NF assignments, and
+// handle mid-expression $0 mutations (e.g. $2 = ($0 = ...)) cleanly.
+#[test]
+fn awk_lazy_field_splitting_semantics() {
+    assert_awk_cases(&[
+        // FS changed before first field reference splits the current record
+        // with the FS that was active when the record was read (POSIX 85552).
+        (
+            "{ FS = \":\"; print $1, NF }",
+            "a b:c\nd e:f\n",
+            "a 2\nd e 2\n",
+        ),
+        // Same snapshot rule after assigning $0.
+        (
+            "{ $0 = \"a b:c\"; FS = \":\"; print $1, NF }",
+            "x\n",
+            "a 2\n",
+        ),
+        // END reading NF and $1 when no rule ever touched fields.
+        (
+            "{ n++ } END { print n, NF, $1, $3 }",
+            "one two three\nfour five six\n",
+            "2 3 four six\n",
+        ),
+        // Modifying NF without prior field access splits first, then rebuilds $0.
+        ("{ NF = 2; print $0 }", "alpha beta gamma\n", "alpha beta\n"),
+        // Multiple gsub() on $0 followed by field & NF access.
+        (
+            "{ gsub(/a/, \"A\"); gsub(/b/, \"B\"); print $1, $2, NF }",
+            "ab ba\n",
+            "AB BA 2\n",
+        ),
+        // Assigning to $0 inside an expression that already took a ref to $2.
+        (
+            "{ $2 = ($0 = \"x y z\"); print $0, \"|\", NF }",
+            "1 2 3 4\n",
+            "x x y z z | 3\n",
+        ),
+        // Assigning to $0 inside an expression that took a ref to a higher field.
+        (
+            "{ $5 = ($0 = \"p q\"); print NF, $1, $2, $5 }",
+            "1 2 3\n",
+            "5 p q p q\n",
+        ),
+        // Mutating $0 inside a `for (NF in a)` loop.
+        (
+            "BEGIN { a[1] = 1 } { for (NF in a) { $0 = \"u v w\" } print $0, NF }",
+            "x y z\n",
+            "u v w 3\n",
+        ),
+        // sub() whose replacement mutates $0 while targeting $2.
+        (
+            "{ sub(/y/, ($0 = \"x y z\"), $2); print $0 }",
+            "a b c\n",
+            "x x y z z\n",
+        ),
+    ]);
+
+    // Trailing NF=99 operand after an input file whose fields were never read
+    // in rules must not be overwritten by END reading NF or $1.
+    let tmp = plib::tmp::TempDir::new().unwrap();
+    let path = tmp.path().join("in.txt");
+    std::fs::write(&path, "a b c\n").unwrap();
+    let f = path.to_str().unwrap();
+    let (stdout, stderr, status) = awk_args(&["END { print NF, $1 }", f, "NF=99"], "");
+    assert_eq!(status, Some(0), "stderr={stderr}");
+    assert_eq!(stdout, "99 a\n");
+}

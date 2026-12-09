@@ -320,7 +320,7 @@ pub(crate) fn builtin_split(
 
     if !s.is_empty() {
         split_record(
-            s,
+            &s,
             separator.iter().next().unwrap_or(&global_env.fs),
             |i, s| array.set((i + 1).to_string(), s).map(|_| ()),
         )?;
@@ -330,16 +330,14 @@ pub(crate) fn builtin_split(
     Ok(FieldsState::Ok)
 }
 
-pub(crate) fn builtin_gsub(
+pub(crate) fn builtin_gsub_on_target(
     stack: &mut Stack,
     global_env: &mut GlobalEnv,
+    ere: &Regex,
+    repl: &str,
+    in_str: &mut AwkValue,
     is_sub: bool,
 ) -> Result<FieldsState, String> {
-    let repl = stack
-        .pop_scalar_value()?
-        .scalar_to_string(&global_env.convfmt)?;
-    let ere = stack.pop_scalar_value()?.into_ere(&global_env.convfmt)?;
-    let in_str = stack.pop_ref();
     in_str.ensure_value_is_scalar()?;
     let owned_text;
     let text: &str = match &in_str.value {
@@ -351,7 +349,7 @@ pub(crate) fn builtin_gsub(
         }
         _ => unreachable!("ensure_value_is_scalar checked above"),
     };
-    let (result, count) = gsub(&ere, &repl, text, is_sub)?;
+    let (result, count) = gsub(ere, repl, text, is_sub)?;
     // with nothing replaced the target keeps its value and type, and a field
     // is not assigned, which would rebuild the record
     let result = if count == 0 {
@@ -476,9 +474,6 @@ pub(crate) fn call_simple_builtin(
                 .scalar_to_string(&global_env.convfmt)?;
             let uppered: String = value.chars().map(plib::locale::to_upper).collect();
             stack.push_value(uppered)?;
-        }
-        BuiltinFunction::Gsub | BuiltinFunction::Sub => {
-            return builtin_gsub(stack, global_env, function == BuiltinFunction::Sub)
         }
         BuiltinFunction::Print => {
             write_stdout(&print_to_string(stack, argc, global_env)?)?;

@@ -9,7 +9,8 @@
 
 use array::Array;
 use builtins::{
-    builtin_match, builtin_sprintf, call_simple_builtin, print_to_string, run_system, sprintf,
+    builtin_gsub_on_target, builtin_match, builtin_sprintf, call_simple_builtin, print_to_string,
+    run_system, sprintf,
 };
 use io::{ReadFiles, ReadPipes, RecordSeparator, WriteFiles, WritePipes};
 use main_input::MainInput;
@@ -340,6 +341,46 @@ impl Interpreter {
         Ok(())
     }
 
+    /// Lazily split `record` if its numbered fields are pending, and sync `NF`.
+    fn sync_record_fields(
+        &self,
+        record: &Record,
+        global_env: &mut GlobalEnv,
+    ) -> Result<(), String> {
+        if let Some(last_field) = record.ensure_split()? {
+            // SAFETY: `self.globals` is never borrowed mutably while executing,
+            // and `SpecialVar::Nf` is always a valid global slot.
+            let nf = unsafe { &mut *self.globals[SpecialVar::Nf as usize].get() };
+            nf.value = AwkValueVariant::Number(last_field as f64);
+            global_env.nf = last_field;
+        }
+        Ok(())
+    }
+
+    /// Before mutating through a previously obtained lvalue pointer, ensure
+    /// `record` is split if the lvalue targets a numbered field (`$1..`) or
+    /// `NF` (e.g. `$2 = ($0 = "a b c")` or `for (NF in a) { $0 = ... }`).
+    #[inline]
+    fn ensure_split_for_lvalue(
+        &self,
+        lvalue_ptr: *mut AwkValue,
+        record: &Record,
+        global_env: &mut GlobalEnv,
+    ) -> Result<(), String> {
+        if !record.is_split() {
+            // SAFETY: `lvalue_ptr` is valid by stack invariance; read only the
+            // `Copy` `ref_type` before `sync_record_fields` writes `fields[1..]`.
+            let ref_type = unsafe { (*lvalue_ptr).ref_type };
+            if matches!(
+                ref_type,
+                AwkRefType::Field(1..) | AwkRefType::SpecialGlobalVar(SpecialVar::Nf)
+            ) {
+                self.sync_record_fields(record, global_env)?;
+            }
+        }
+        Ok(())
+    }
+
     /// Execute a `CallBuiltin` opcode: dispatch to the I/O, getline, and other
     /// builtins that need interpreter state (`self`), the current input file, or
     /// the operand stack. Returns the resulting [`FieldsState`] so the caller can
@@ -350,6 +391,7 @@ impl Interpreter {
         &mut self,
         function: BuiltinFunction,
         argc: u16,
+        record: &Record,
         stack: &mut Stack<'a, 'a>,
         global_env: &mut GlobalEnv,
         main_input: &mut MainInput,
@@ -437,8 +479,10 @@ impl Interpreter {
             BuiltinFunction::GetLine => {
                 // read before taking the target, which may be a global the
                 // main input sets (FILENAME, FNR)
-                let next_record = main_input.next_record(&self.globals, global_env)?;
-                let var = stack.pop_ref();
+                let next_record = main_input.next_record(&self.globals, global_env, record)?;
+                let var_ptr = stack.pop_ref_ptr();
+                self.ensure_split_for_lvalue(var_ptr, record, global_env)?;
+                let var = unsafe { &mut *var_ptr };
                 var.ensure_value_is_scalar()?;
                 if let Some(next_record) = next_record {
                     fields_state = var.assign(maybe_numeric_string(next_record), global_env)?;
@@ -452,7 +496,9 @@ impl Interpreter {
             }
             BuiltinFunction::GetLineFromFile | BuiltinFunction::GetLineFromPipe => {
                 // the file or command is under the target, which is evaluated after it
-                let (filename, var) = stack.pop_scalar_under_ref()?;
+                let (filename, var_ptr) = stack.pop_scalar_under_ref_ptr()?;
+                self.ensure_split_for_lvalue(var_ptr, record, global_env)?;
+                let var = unsafe { &mut *var_ptr };
                 var.ensure_value_is_scalar()?;
                 let filename = filename.scalar_to_string(&global_env.convfmt)?;
                 if function == BuiltinFunction::GetLineFromPipe
@@ -511,6 +557,23 @@ impl Interpreter {
                 stack.push_value(self.rand_seed as f64)?;
                 self.rand_seed = seed;
                 self.rng = SmallRng::seed_from_u64(self.rand_seed);
+            }
+            BuiltinFunction::Gsub | BuiltinFunction::Sub => {
+                let repl = stack
+                    .pop_scalar_value()?
+                    .scalar_to_string(&global_env.convfmt)?;
+                let ere = stack.pop_scalar_value()?.into_ere(&global_env.convfmt)?;
+                let in_str_ptr = stack.pop_ref_ptr();
+                self.ensure_split_for_lvalue(in_str_ptr, record, global_env)?;
+                let in_str = unsafe { &mut *in_str_ptr };
+                fields_state = builtin_gsub_on_target(
+                    stack,
+                    global_env,
+                    &ere,
+                    &repl,
+                    in_str,
+                    function == BuiltinFunction::Sub,
+                )?;
             }
             other => fields_state = call_simple_builtin(other, argc, stack, global_env)?,
         }
@@ -633,37 +696,44 @@ impl Interpreter {
                     stack.push_value(bool_to_f64(value))?;
                 }
                 OpCode::PostInc => {
-                    let lvalue = stack.pop_ref();
+                    let lvalue_ptr = stack.pop_ref_ptr();
+                    self.ensure_split_for_lvalue(lvalue_ptr, record, global_env)?;
+                    let lvalue = unsafe { &mut *lvalue_ptr };
                     lvalue.ensure_value_is_scalar()?;
                     let expr_result = lvalue.scalar_as_f64();
                     fields_state = lvalue.assign(expr_result + 1.0, global_env)?;
                     stack.push_value(expr_result)?;
                 }
                 OpCode::PostDec => {
-                    let lvalue = stack.pop_ref();
+                    let lvalue_ptr = stack.pop_ref_ptr();
+                    self.ensure_split_for_lvalue(lvalue_ptr, record, global_env)?;
+                    let lvalue = unsafe { &mut *lvalue_ptr };
                     lvalue.ensure_value_is_scalar()?;
                     let expr_result = lvalue.scalar_as_f64();
                     fields_state = lvalue.assign(expr_result - 1.0, global_env)?;
                     stack.push_value(expr_result)?;
                 }
                 OpCode::PreInc => {
-                    let lvalue = stack.pop_ref();
+                    let lvalue_ptr = stack.pop_ref_ptr();
+                    self.ensure_split_for_lvalue(lvalue_ptr, record, global_env)?;
+                    let lvalue = unsafe { &mut *lvalue_ptr };
                     lvalue.ensure_value_is_scalar()?;
                     let expr_result = lvalue.scalar_as_f64() + 1.0;
                     fields_state = lvalue.assign(expr_result, global_env)?;
                     stack.push_value(expr_result)?;
                 }
                 OpCode::PreDec => {
-                    let lvalue = stack.pop_ref();
+                    let lvalue_ptr = stack.pop_ref_ptr();
+                    self.ensure_split_for_lvalue(lvalue_ptr, record, global_env)?;
+                    let lvalue = unsafe { &mut *lvalue_ptr };
                     lvalue.ensure_value_is_scalar()?;
                     let expr_result = lvalue.scalar_as_f64() - 1.0;
                     fields_state = lvalue.assign(expr_result, global_env)?;
                     stack.push_value(expr_result)?;
                 }
                 OpCode::CreateGlobalIterator(index) => {
-                    let iter_var = stack.pop_ref();
-                    iter_var.ensure_value_is_scalar()?;
-                    let iter_var = iter_var as *mut AwkValue;
+                    let iter_var = stack.pop_ref_ptr();
+                    unsafe { &mut *iter_var }.ensure_value_is_scalar()?;
                     let array = self.globals[index as usize].get();
                     let key_iter = unsafe { &mut *array }.as_array()?.key_iter();
                     // both iter_var and array are valid until the stack value is popped.
@@ -678,9 +748,8 @@ impl Interpreter {
                     };
                 }
                 OpCode::CreateLocalIterator(index) => {
-                    let iter_var = stack.pop_ref();
-                    iter_var.ensure_value_is_scalar()?;
-                    let iter_var = iter_var as *mut AwkValue;
+                    let iter_var = stack.pop_ref_ptr();
+                    unsafe { &mut *iter_var }.ensure_value_is_scalar()?;
                     let array = stack
                         .get_mut_value_ptr(index as usize)
                         .expect("invalid local index");
@@ -702,6 +771,7 @@ impl Interpreter {
                     // The pointer value is valid by stack invariance
                     let array = unsafe { &mut *iter.array }.as_array()?;
                     if let Some(key) = array.key_iter_next(&mut iter.key_iter) {
+                        self.ensure_split_for_lvalue(iter.iter_var, record, global_env)?;
                         unsafe {
                             // `iter_var` is valid by stack invariance; assign through
                             // `assign()` so special variables (OFS, NF, ...) keep their
@@ -723,10 +793,13 @@ impl Interpreter {
                     let val = stack.pop_scalar_value()?;
                     stack.push_value(val.scalar_as_f64())?;
                 }
-                OpCode::GetGlobal(index) => unsafe {
+                OpCode::GetGlobal(index) => {
+                    if index == SpecialVar::Nf as u32 {
+                        self.sync_record_fields(record, global_env)?;
+                    }
                     // globals outlive the stack, so this is safe even if the global is an array
-                    stack.push(StackValue::from_var(self.globals[index as usize].get()))?
-                },
+                    unsafe { stack.push(StackValue::from_var(self.globals[index as usize].get()))? }
+                }
                 OpCode::GetLocal(index) => {
                     let value = stack
                         .get_mut_value_ptr(index as usize)
@@ -737,6 +810,9 @@ impl Interpreter {
                 }
                 OpCode::GetField => {
                     let index = record_index(stack.pop_scalar_value()?.scalar_as_f64())?;
+                    if index > 0 {
+                        self.sync_record_fields(record, global_env)?;
+                    }
                     stack.push_value(record.read_field(index))?;
                 }
                 OpCode::IndexArrayGetValue => {
@@ -747,10 +823,13 @@ impl Interpreter {
                     let element = array.get_value(key.into())?.clone();
                     stack.push_value(element)?
                 }
-                OpCode::GlobalScalarRef(index) => unsafe {
+                OpCode::GlobalScalarRef(index) => {
+                    if index == SpecialVar::Nf as u32 {
+                        self.sync_record_fields(record, global_env)?;
+                    }
                     // globals outlive the stack, so this is safe
-                    stack.push_ref(self.globals[index as usize].get())?
-                },
+                    unsafe { stack.push_ref(self.globals[index as usize].get())? }
+                }
                 OpCode::LocalScalarRef(index) => {
                     let value = stack
                         .local_scalar_ref_ptr(index as usize)
@@ -761,6 +840,9 @@ impl Interpreter {
                 }
                 OpCode::FieldRef => {
                     let index = record_index(stack.pop_scalar_value()?.scalar_as_f64())?;
+                    if index > 0 {
+                        self.sync_record_fields(record, global_env)?;
+                    }
                     record.check_growth(index)?;
                     // The boxed cell keeps this pointer valid across later field
                     // growth, and fields outlive the stack, so this is safe.
@@ -786,7 +868,9 @@ impl Interpreter {
                 }
                 OpCode::Assign => {
                     let value = stack.pop_scalar_value()?;
-                    let lvalue = stack.pop_ref();
+                    let lvalue_ptr = stack.pop_ref_ptr();
+                    self.ensure_split_for_lvalue(lvalue_ptr, record, global_env)?;
+                    let lvalue = unsafe { &mut *lvalue_ptr };
                     lvalue.ensure_value_is_scalar()?;
                     fields_state = lvalue.assign(value.clone(), global_env)?;
                     stack.push_value(value)?;
@@ -795,7 +879,9 @@ impl Interpreter {
                     let tail = stack
                         .pop_scalar_value()?
                         .scalar_to_string(&global_env.convfmt)?;
-                    let lvalue = stack.pop_ref();
+                    let lvalue_ptr = stack.pop_ref_ptr();
+                    self.ensure_split_for_lvalue(lvalue_ptr, record, global_env)?;
+                    let lvalue = unsafe { &mut *lvalue_ptr };
                     lvalue.ensure_value_is_scalar()?;
                     match &mut lvalue.value {
                         // the compiler only appends to plain variables, so
@@ -842,7 +928,7 @@ impl Interpreter {
                 }
                 OpCode::CallBuiltin { function, argc } => {
                     fields_state =
-                        self.call_builtin(function, argc, stack, global_env, main_input)?;
+                        self.call_builtin(function, argc, record, stack, global_env, main_input)?;
                 }
                 OpCode::PushConstant(index) => match &self.constants[index as usize] {
                     Constant::Number(num) => stack.push_value(*num)?,
@@ -850,7 +936,7 @@ impl Interpreter {
                     // POSIX 85654: a standalone /ere/ evaluates to the numeric
                     // result of `$0 ~ /ere/` (1 or 0).
                     Constant::Regex(ere) => {
-                        stack.push_value(bool_to_f64(ere.matches(&record.record.borrow())))?
+                        stack.push_value(bool_to_f64(record.matches_ere(ere)))?
                     }
                 },
                 OpCode::PushEre(index) => match &self.constants[index as usize] {
@@ -903,10 +989,7 @@ impl Interpreter {
                     // no need to recompute anything
                 }
                 FieldsState::RecordChanged => {
-                    // there are no active field references at this point, so this is safe
-                    unsafe { record.recompute_fields(global_env)? };
-                    let nf = unsafe { &mut *self.globals[SpecialVar::Nf as usize].get() };
-                    nf.assign(record.get_last_field() as f64, global_env)?;
+                    record.mark_dirty(global_env)?;
                 }
                 FieldsState::FieldChanged { changed_field } => {
                     // there are no active field references at this point, so this is safe
@@ -1120,13 +1203,10 @@ pub fn interpret(
         }
 
         'record_loop: while let Some(record) =
-            main_input.next_record(&interpreter.globals, &mut global_env)?
+            main_input.next_record(&interpreter.globals, &mut global_env, &current_record)?
         {
             let fs = global_env.effective_fs()?;
-            current_record.reset(record, fs)?;
-            interpreter.globals[SpecialVar::Nf as usize].get_mut().value =
-                AwkValue::from(current_record.get_last_field() as f64).value;
-            global_env.nf = current_record.get_last_field();
+            current_record.reset(record, fs);
 
             global_env.fnr = global_env.fnr.saturating_add(1);
             global_env.nr = global_env.nr.saturating_add(1);

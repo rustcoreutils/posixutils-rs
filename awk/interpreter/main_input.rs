@@ -8,6 +8,7 @@
 //
 
 use super::io::{FileStream, StdinRecordReader};
+use super::record::Record;
 use super::value::{AwkValue, AwkValueRef, AwkValueVariant};
 use super::{maybe_numeric_string, parse_assignment, GlobalEnv};
 use crate::compiler::escape_string_contents;
@@ -82,6 +83,7 @@ impl MainInput {
         &mut self,
         globals: &[AwkValueRef],
         global_env: &mut GlobalEnv,
+        record: &Record,
     ) -> Result<Option<String>, String> {
         loop {
             if let Some(reader) = &mut self.reader {
@@ -97,7 +99,7 @@ impl MainInput {
                 }
                 self.reader = None;
             }
-            if self.finished || !self.open_next_file(globals, global_env)? {
+            if self.finished || !self.open_next_file(globals, global_env, record)? {
                 self.finished = true;
                 return Ok(None);
             }
@@ -121,6 +123,7 @@ impl MainInput {
         &mut self,
         globals: &[AwkValueRef],
         global_env: &mut GlobalEnv,
+        record: &Record,
     ) -> Result<bool, String> {
         loop {
             let argc = unsafe { &*global(globals, SpecialVar::Argc) }.scalar_as_f64();
@@ -147,6 +150,12 @@ impl MainInput {
                 }
                 let value = maybe_numeric_string(escape_string_contents(value)?);
                 if let Some(&index) = self.program_globals.get(var) {
+                    // If an operand sets NF after a record whose fields were
+                    // lazily deferred, split it first so a later END block does
+                    // not overwrite this assignment when accessing $1 or NF.
+                    if index == SpecialVar::Nf as u32 {
+                        record.ensure_split()?;
+                    }
                     let target = unsafe { &mut *globals[index as usize].get() };
                     target.ensure_value_is_scalar()?;
                     target.assign(value, global_env)?;

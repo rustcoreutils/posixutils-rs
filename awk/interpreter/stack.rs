@@ -323,13 +323,14 @@ impl<'i, 's> Stack<'i, 's> {
         self.get_mut_value_ptr(index)
     }
 
-    /// Pops the reference on top of the stack, then the scalar value under it.
-    pub(crate) fn pop_scalar_under_ref(&mut self) -> Result<(AwkValue, &mut AwkValue), String> {
+    /// Pops the reference on top of the stack as a raw pointer, then the scalar
+    /// value under it.
+    pub(crate) fn pop_scalar_under_ref_ptr(&mut self) -> Result<(AwkValue, *mut AwkValue), String> {
         let reference = self.pop().expect("empty stack");
         let value = self.pop_scalar_value()?;
         // safe by type invariance: a reference points to a variable, a field
         // or an array element, never to the stack slots popped here
-        Ok((value, unsafe { &mut *reference.unwrap_ptr() }))
+        Ok((value, unsafe { reference.unwrap_ptr() }))
     }
 
     /// Pops the variable on top of the stack that is used as an array: a
@@ -348,9 +349,9 @@ impl<'i, 's> Stack<'i, 's> {
         unsafe { &mut *self.pop_array_ptr()? }.as_array()
     }
 
-    pub(crate) fn pop_ref(&mut self) -> &mut AwkValue {
+    pub(crate) fn pop_ref_ptr(&mut self) -> *mut AwkValue {
         // safe by type invariance
-        unsafe { &mut *self.pop().expect("empty stack").unwrap_ptr() }
+        unsafe { self.pop().expect("empty stack").unwrap_ptr() }
     }
 
     pub(crate) fn push_value<V: Into<AwkValue>>(&mut self, value: V) -> Result<(), String> {

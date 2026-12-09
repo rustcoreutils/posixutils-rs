@@ -55,8 +55,7 @@ impl Test {
 
     fn add_record(mut self, record_string: &str) -> Self {
         self.record
-            .reset(record_string.to_string(), &FieldSeparator::Default)
-            .expect("could not split record");
+            .reset(record_string.to_string(), &FieldSeparator::Default);
         self
     }
 
@@ -72,6 +71,7 @@ impl Test {
             debug_info: Default::default(),
             instructions: self.instructions,
         };
+        let mut global_env = GlobalEnv::default();
 
         let execution_result = interpreter
             .run(
@@ -79,10 +79,14 @@ impl Test {
                 &self.functions,
                 &mut self.record,
                 &mut stack,
-                &mut GlobalEnv::default(),
+                &mut global_env,
                 &mut MainInput::exhausted(),
             )
             .expect("execution generated an error");
+
+        interpreter
+            .sync_record_fields(&self.record, &mut global_env)
+            .expect("could not split record");
 
         let globals = interpreter
             .globals

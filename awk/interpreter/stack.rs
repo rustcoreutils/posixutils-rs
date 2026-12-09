@@ -262,7 +262,7 @@ impl<'i, 's> Stack<'i, 's> {
     }
 
     pub(crate) fn get_mut_value_ptr(&mut self, index: usize) -> Option<*mut AwkValue> {
-        if unsafe { self.sp.offset_from(self.bp) } >= index as isize {
+        if unsafe { self.sp.offset_from(self.bp) } > index as isize {
             let value = unsafe { &*self.bp.add(index) };
             match value {
                 StackValue::Value(val) => Some(val.get()),
@@ -272,6 +272,24 @@ impl<'i, 's> Stack<'i, 's> {
             }
         } else {
             None
+        }
+    }
+
+    /// Unwind remaining frames in LIFO order and end any active `for-in`
+    /// iterators so an early `next`, `nextfile`, or `exit` from inside a
+    /// called function does not leak `Array::iterator_count`.
+    pub(crate) fn unwind_iterators(&mut self) {
+        let root_bp = self.call_frames.first().map_or(self.bp, |f| f.bp);
+        self.call_frames.clear();
+        self.bp = root_bp;
+        while let Some(sv) = self.pop() {
+            if let StackValue::Iterator(iter) = sv {
+                // SAFETY: values are popped in LIFO order before any local
+                // array below them, and globals outlive the stack.
+                if let Ok(array) = unsafe { &mut *iter.array }.as_array() {
+                    array.end_iterator();
+                }
+            }
         }
     }
 

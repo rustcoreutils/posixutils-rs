@@ -325,17 +325,33 @@ fn parse_float(val: &str) -> f64 {
     .0
 }
 
-fn lvalue_to_scalar_ref(instructions: &mut [OpCode]) {
-    let last_ref = instructions
-        .last_mut()
-        .expect("lvalue expression has no instructions");
+fn try_lvalue_to_scalar_ref(instructions: &mut [OpCode]) -> bool {
+    let Some(last_ref) = instructions.last_mut() else {
+        return false;
+    };
     match *last_ref {
-        OpCode::GetGlobal(ref id) => *last_ref = OpCode::GlobalScalarRef(*id),
-        OpCode::GetLocal(ref id) => *last_ref = OpCode::LocalScalarRef(*id),
+        OpCode::GetGlobal(id) => *last_ref = OpCode::GlobalScalarRef(id),
+        OpCode::GetLocal(id) => *last_ref = OpCode::LocalScalarRef(id),
         OpCode::GetField => *last_ref = OpCode::FieldRef,
         OpCode::IndexArrayGetValue => *last_ref = OpCode::IndexArrayGetRef,
-        _ => unreachable!(),
+        _ => return false,
     }
+    true
+}
+
+fn lvalue_to_scalar_ref(instructions: &mut [OpCode]) {
+    assert!(
+        try_lvalue_to_scalar_ref(instructions),
+        "expected lvalue instruction"
+    );
+}
+
+/// Whether `expr` is syntactically a plain lvalue (variable, array element, or field).
+fn is_lvalue_expr(expr: Pair<Rule>) -> bool {
+    let Some(binary) = plain_binary_expr(expr) else {
+        return false;
+    };
+    only_child(binary, Rule::lvalue).is_some()
 }
 
 /// The only child of `pair`, if it has exactly one and it is a `kind`.
@@ -802,7 +818,9 @@ impl Compiler {
                 let mut inner = primary.into_inner();
                 let function = inner.next().unwrap();
                 let mut args = Vec::new();
+                let mut arg_is_lvalue = Vec::new();
                 for arg in inner {
+                    arg_is_lvalue.push(is_lvalue_expr(arg.clone()));
                     let mut arg_instructions = Instructions::default();
                     self.compile_expr(arg, &mut arg_instructions, locals)?;
                     args.push(arg_instructions);
@@ -827,6 +845,20 @@ impl Compiler {
                     self.ere_operand(arg);
                 }
                 if (fn_info.min_args..=fn_info.max_args).contains(&argc) {
+                    if matches!(
+                        fn_info.function,
+                        BuiltinFunction::Sub | BuiltinFunction::Gsub
+                    ) && argc == 3
+                        && !arg_is_lvalue[2]
+                    {
+                        return Err(pest_error_from_span(
+                            span,
+                            format!(
+                                "third argument to '{}' must be an lvalue",
+                                function.as_str()
+                            ),
+                        ));
+                    }
                     let (mut instructions, argc) =
                         normalize_builtin_function_arguments(fn_info.function, args, line_col);
                     instructions.push(
@@ -953,9 +985,17 @@ impl Compiler {
                 return Ok(Expr::new(ExprKind::Number, instructions));
             }
             Rule::in_op => {
+                if !matches!(
+                    rhs.instructions.opcodes[..],
+                    [OpCode::GetGlobal(_) | OpCode::GetLocal(_)]
+                ) {
+                    return Err(pest_error_from_span(
+                        op.as_span(),
+                        "right operand of 'in' must be an array name".to_string(),
+                    ));
+                }
                 let lhs_instructions = instructions;
                 let mut instructions = rhs.instructions;
-                lvalue_to_scalar_ref(&mut instructions.opcodes);
                 instructions.extend(lhs_instructions);
                 instructions.push(OpCode::In, op.line_col());
                 return Ok(Expr::new(ExprKind::Number, instructions));
@@ -2741,7 +2781,7 @@ mod test {
         assert_eq!(
             instructions,
             vec![
-                OpCode::GlobalScalarRef(FIRST_GLOBAL_VAR),
+                OpCode::GetGlobal(FIRST_GLOBAL_VAR),
                 OpCode::PushConstant(0),
                 OpCode::In
             ]

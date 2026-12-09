@@ -3216,3 +3216,61 @@ fn awk_cli_options_and_v_validation() {
     assert_eq!(out.status.code(), Some(0));
     assert_eq!(out.stdout, vec![b'a', 0xff, b'b', b'\n']);
 }
+
+// Non-lvalue targets in sub/gsub and non-array RHS of `in` must be compile
+// errors (not panics); `in` on an uninitialized local parameter must make it
+// an array; `getline` into an array must fail; `for (SPECIAL in a)` must keep
+// updating the special variable; and `next`/`exit` from a function called
+// inside `for (k in a)` must not leak the array's active-iterator count.
+#[test]
+fn awk_lvalue_array_and_iterator_soundness() {
+    for bad in [
+        "BEGIN { sub(/a/, \"b\", \"abc\") }",
+        "BEGIN { gsub(/a/, \"b\", 1 + 2) }",
+        "BEGIN { print (1 in 2) }",
+    ] {
+        let (_, stderr, status) = awk_args(&[bad], "");
+        assert_eq!(status, Some(1), "bad={bad} stderr={stderr}");
+        assert!(!stderr.contains("panicked"), "bad={bad} stderr={stderr}");
+    }
+
+    assert_awk_cases(&[
+        // `in` on an uninitialized function parameter promotes it to an array.
+        (
+            "function f(a) { return (\"k\" in a) } BEGIN { print f(x); x[\"k\"] = 1; print f(x) }",
+            "",
+            "0\n1\n",
+        ),
+        // `for (OFS in a)` must update OFS via assign(), keeping its special-var behavior.
+        (
+            "BEGIN { a[\":\"] = 1; for (OFS in a) {} print \"x\", \"y\"; OFS = \",\"; print \"x\", \"y\" }",
+            "",
+            "x:y\nx,y\n",
+        ),
+        // `for (NF in a)` must rebuild $0 and keep NF's special-var behavior.
+        (
+            "{ a[1] = 1; for (NF in a) {} print $0; NF = 0; print \"[\" $0 \"]\" }",
+            "p q r\n",
+            "p\n[]\n",
+        ),
+        // `next` inside a function called from `for (k in a)` must unwind the iterator
+        // so later deletions reclaim holes properly.
+        (
+            "function bail() { next }\n\
+             { a[NR] = 1; for (k in a) { delete a[k]; bail() } }\n\
+             END { print length(a) }",
+            "1\n2\n3\n",
+            "0\n",
+        ),
+    ]);
+
+    // `getline` into an array variable must error rather than overwrite it.
+    for prog in [
+        "BEGIN { a[1] = 1; getline a }",
+        "BEGIN { a[1] = 1; getline a < \"/dev/null\" }",
+        "BEGIN { a[1] = 1; \"echo hi\" | getline a }",
+    ] {
+        let (_, stderr, status) = awk_args(&[prog], "hi\n");
+        assert_eq!(status, Some(1), "prog={prog} stderr={stderr}");
+    }
+}

@@ -443,6 +443,7 @@ impl Interpreter {
                 // main input sets (FILENAME, FNR)
                 let next_record = main_input.next_record(&self.globals, global_env)?;
                 let var = stack.pop_ref();
+                var.ensure_value_is_scalar()?;
                 if let Some(next_record) = next_record {
                     fields_state = var.assign(maybe_numeric_string(next_record), global_env)?;
                     // `getline` (from the main input) advances both NR and FNR.
@@ -456,6 +457,7 @@ impl Interpreter {
             BuiltinFunction::GetLineFromFile | BuiltinFunction::GetLineFromPipe => {
                 // the file or command is under the target, which is evaluated after it
                 let (filename, var) = stack.pop_scalar_under_ref()?;
+                var.ensure_value_is_scalar()?;
                 let filename = filename.scalar_to_string(&global_env.convfmt)?;
                 if function == BuiltinFunction::GetLineFromPipe
                     && !self.read_pipes.is_open(&filename)
@@ -532,9 +534,15 @@ impl Interpreter {
         main_input: &mut MainInput,
     ) -> Result<ExecutionResult, String> {
         let mut stack = Stack::new(action, stack);
-        match self.run_internal(functions, record, &mut stack, global_env, main_input) {
+        let result = self.run_internal(functions, record, &mut stack, global_env, main_input);
+        match result {
             Err(err) => Err(stack_trace(err, stack, &self.source_map)),
-            Ok(result) => Ok(result),
+            Ok(result) => {
+                if !matches!(result, ExecutionResult::Expression(_)) {
+                    stack.unwind_iterators();
+                }
+                Ok(result)
+            }
         }
     }
 
@@ -698,8 +706,10 @@ impl Interpreter {
                     let array = unsafe { &mut *iter.array }.as_array()?;
                     if let Some(key) = array.key_iter_next(&mut iter.key_iter) {
                         unsafe {
-                            // `iter_var` is a valid by stack invariance
-                            *iter.iter_var = key.to_string().into();
+                            // `iter_var` is valid by stack invariance; assign through
+                            // `assign()` so special variables (OFS, NF, ...) keep their
+                            // ref_type and update global_env / fields_state.
+                            fields_state = (*iter.iter_var).assign(key.to_string(), global_env)?;
                             // we only modified the key iterator, so `iter` is still valid
                             stack.push(StackValue::Iterator(iter))?;
                         }

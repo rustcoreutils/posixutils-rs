@@ -3274,3 +3274,56 @@ fn awk_lvalue_array_and_iterator_soundness() {
         assert_eq!(status, Some(1), "prog={prog} stderr={stderr}");
     }
 }
+
+// In a UTF-8 locale, invalid UTF-8 bytes must pass through unchanged alongside
+// valid UTF-8 characters (not double-encoded), and concatenated octal escapes
+// in strings and EREs must form raw bytes decoded in the current locale.
+#[test]
+fn awk_utf8_invalid_bytes_and_octal_escapes() {
+    use std::io::Write;
+    let Some(locale) = plib::testing::utf8_locale() else {
+        return;
+    };
+    let bin = plib::testing::get_binary_path("awk");
+
+    let run = |prog: &str, input: &[u8]| {
+        let mut child = std::process::Command::new(&bin)
+            .env("LC_ALL", &locale)
+            .arg(prog)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdin.take().unwrap().write_all(input).unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        out.stdout
+    };
+
+    // Pass through valid UTF-8 + stray 0xFF byte intact, and match valid UTF-8 on that line.
+    let mixed = b"caf\xc3\xa9 \xff\n";
+    assert_eq!(run("{ print }", mixed), mixed);
+    assert_eq!(
+        run("{ gsub(/café/, \"tea\"); print }", mixed),
+        b"tea \xff\n"
+    );
+
+    // Concatenated octal escapes produce raw UTF-8 bytes in UTF-8 locale (POSIX 85621).
+    assert_eq!(
+        run("BEGIN { s = \"\\303\\251\"; print s, length(s) }", b""),
+        b"\xc3\xa9 1\n"
+    );
+    // And in an ERE, /\303\251/ matches the UTF-8 character é.
+    assert_eq!(
+        run("/\\303\\251/ { print \"matched\" }", "café\n".as_bytes()),
+        b"matched\n"
+    );
+    // Octal value > 0377 wraps to one byte, matching C/gawk/mawk.
+    assert_eq!(run("BEGIN { printf \"%s\", \"\\400\" }", b""), b"\x00");
+}

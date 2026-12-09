@@ -262,26 +262,26 @@ fn is_octal_digit(c: char) -> bool {
 /// expression keeps the escape; a backslash before a newline is a
 /// continuation and removed with it; a backslash at the end stays.
 pub fn escape_string_contents(s: &str) -> Result<Rc<str>, String> {
-    let mut result = String::new();
+    let mut bytes = Vec::with_capacity(s.len());
     let mut chars = s.chars().peekable();
     while let Some(c) = chars.next() {
         match c {
             '\\' => {
                 let Some(next_char) = chars.next() else {
-                    result.push('\\');
+                    bytes.push(b'\\');
                     break;
                 };
-                let escaped_char = match next_char {
-                    '"' => '"',
-                    '/' => '/',
-                    'a' => '\x07',
-                    'b' => '\x08',
-                    'f' => '\x0C',
-                    'n' => '\n',
-                    'r' => '\r',
-                    't' => '\t',
-                    'v' => '\x0B',
-                    '\\' => '\\',
+                match next_char {
+                    '"' => bytes.push(b'"'),
+                    '/' => bytes.push(b'/'),
+                    'a' => bytes.push(0x07),
+                    'b' => bytes.push(0x08),
+                    'f' => bytes.push(0x0C),
+                    'n' => bytes.push(b'\n'),
+                    'r' => bytes.push(b'\r'),
+                    't' => bytes.push(b'\t'),
+                    'v' => bytes.push(0x0B),
+                    '\\' => bytes.push(b'\\'),
                     '\n' => continue,
                     n if is_octal_digit(n) => {
                         let mut char_code = n.to_digit(8).unwrap();
@@ -295,19 +295,20 @@ pub fn escape_string_contents(s: &str) -> Result<Rc<str>, String> {
                                 }
                             }
                         }
-                        char::from_u32(char_code).ok_or("invalid character".to_string())?
+                        // POSIX 85619-85625: each octal escape yields one raw byte so
+                        // concatenated escapes (e.g. "\303\251") form multi-byte chars.
+                        bytes.push((char_code & 0xff) as u8);
                     }
                     other => {
-                        result.push('\\');
-                        other
+                        bytes.push(b'\\');
+                        crate::charset::encode_char(other, &mut bytes);
                     }
-                };
-                result.push(escaped_char);
+                }
             }
-            other => result.push(other),
+            other => crate::charset::encode_char(other, &mut bytes),
         }
     }
-    Ok(result.into())
+    Ok(crate::charset::decode(bytes).into())
 }
 
 fn post_increment(val: &Cell<u32>) -> u32 {

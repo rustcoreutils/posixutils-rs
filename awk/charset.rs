@@ -92,15 +92,65 @@ pub fn single_byte() -> bool {
     SINGLE_BYTE.load(Ordering::Relaxed)
 }
 
+/// Private-use code point range (`U+10F800..=U+10F87F`) used in UTF-8 mode to
+/// carry raw invalid UTF-8 bytes (`0x80..=0xFF`) without corrupting them or
+/// adjacent valid UTF-8 characters when converting back to bytes.
+const RAW_BYTE_BASE: u32 = 0x10_F800;
+
+/// Decode a raw-byte sentinel back to its original byte (`0x80..=0xFF`), if `c`
+/// is one.
+fn raw_byte_from_char(c: char) -> Option<u8> {
+    let cp = c as u32;
+    if (RAW_BYTE_BASE..RAW_BYTE_BASE + 128).contains(&cp) {
+        Some((cp - RAW_BYTE_BASE + 0x80) as u8)
+    } else {
+        None
+    }
+}
+
 /// The awk string for the bytes `bytes`.
 pub fn decode(bytes: Vec<u8>) -> String {
     if single_byte() {
+        if bytes.is_ascii() {
+            // SAFETY: every ASCII byte sequence is valid UTF-8.
+            return unsafe { String::from_utf8_unchecked(bytes) };
+        }
         return latin1(&bytes);
     }
     match String::from_utf8(bytes) {
         Ok(s) => s,
-        Err(e) => latin1(e.as_bytes()),
+        Err(e) => decode_utf8_lossless(e.as_bytes()),
     }
+}
+
+/// The awk string for a byte slice, avoiding an intermediate `Vec<u8>` copy.
+pub fn decode_slice(bytes: &[u8]) -> String {
+    if single_byte() {
+        if bytes.is_ascii() {
+            // SAFETY: every ASCII byte sequence is valid UTF-8.
+            return unsafe { std::str::from_utf8_unchecked(bytes) }.to_owned();
+        }
+        return latin1(bytes);
+    }
+    match std::str::from_utf8(bytes) {
+        Ok(s) => s.to_owned(),
+        Err(_) => decode_utf8_lossless(bytes),
+    }
+}
+
+/// Decode `bytes` in UTF-8 mode while preserving valid UTF-8 runs and stashing
+/// each invalid byte (`0x80..=0xFF`) in the private-use sentinel range so
+/// [`encode`] writes it back verbatim.
+fn decode_utf8_lossless(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len());
+    for chunk in bytes.utf8_chunks() {
+        out.push_str(chunk.valid());
+        for &b in chunk.invalid() {
+            debug_assert!(b >= 0x80);
+            out.push(char::from_u32(RAW_BYTE_BASE + u32::from(b - 0x80)).unwrap());
+        }
+    }
+    out
 }
 
 /// One `char` per byte, with the byte's value as its code point.
@@ -114,12 +164,47 @@ pub fn byte_of(c: char) -> u8 {
     c as u32 as u8
 }
 
+/// Number of encoded bytes `c` produces in [`encode`].
+pub fn encoded_char_len(c: char) -> usize {
+    if single_byte() || raw_byte_from_char(c).is_some() {
+        1
+    } else {
+        c.len_utf8()
+    }
+}
+
+/// Append the encoded bytes of a single awk character `c` to `out`.
+pub fn encode_char(c: char, out: &mut Vec<u8>) {
+    if single_byte() {
+        out.push(byte_of(c));
+    } else if let Some(b) = raw_byte_from_char(c) {
+        out.push(b);
+    } else {
+        let mut buf = [0u8; 4];
+        out.extend_from_slice(c.encode_utf8(&mut buf).as_bytes());
+    }
+}
+
 /// The bytes awk writes for the string `s`.
 pub fn encode(s: &str) -> Cow<'_, [u8]> {
-    if single_byte() && !s.is_ascii() {
-        Cow::Owned(s.chars().map(byte_of).collect())
+    if single_byte() {
+        if !s.is_ascii() {
+            Cow::Owned(s.chars().map(byte_of).collect())
+        } else {
+            Cow::Borrowed(s.as_bytes())
+        }
     } else {
-        Cow::Borrowed(s.as_bytes())
+        // Every U+10F800..=U+10F87F sentinel encodes with UTF-8 lead byte 0xF4,
+        // so normal UTF-8 strings take the zero-copy borrowed fast path.
+        if !s.as_bytes().contains(&0xF4) || !s.chars().any(|c| raw_byte_from_char(c).is_some()) {
+            Cow::Borrowed(s.as_bytes())
+        } else {
+            let mut out = Vec::with_capacity(s.len());
+            for c in s.chars() {
+                encode_char(c, &mut out);
+            }
+            Cow::Owned(out)
+        }
     }
 }
 
@@ -145,5 +230,13 @@ mod tests {
     fn byte_of_keeps_the_low_eight_bits() {
         assert_eq!(byte_of('\u{c8}'), 0xc8);
         assert_eq!(byte_of('\u{141}'), 0x41);
+    }
+
+    #[test]
+    fn utf8_lossless_round_trips_mixed_valid_and_invalid_bytes() {
+        let input = b"caf\xc3\xa9 \x80\xff end".to_vec();
+        let decoded = decode_utf8_lossless(&input);
+        assert!(decoded.starts_with("café "));
+        assert_eq!(encode(&decoded).as_ref(), input.as_slice());
     }
 }

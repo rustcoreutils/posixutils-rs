@@ -42,11 +42,6 @@ impl TryFrom<AwkString> for RecordSeparator {
     }
 }
 
-/// The awk string for the bytes of a record.
-fn bytes_to_string(buf: Vec<u8>) -> String {
-    charset::decode(buf)
-}
-
 /// The path awk opens for the file name `name`.
 fn path_of(name: &str) -> PathBuf {
     PathBuf::from(OsStr::from_bytes(&charset::encode(name)))
@@ -198,7 +193,7 @@ impl<S: Read> RecordInput<S> {
     /// Returns the `len` bytes after `pos` as a record, and moves `pos`
     /// past them and the `skip` bytes of the separator after them.
     fn take_record(&mut self, len: usize, skip: usize) -> String {
-        let record = bytes_to_string(self.pending()[..len].to_vec());
+        let record = charset::decode_slice(&self.pending()[..len]);
         self.pos += len + skip;
         record
     }

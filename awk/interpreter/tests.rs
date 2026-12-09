@@ -893,7 +893,7 @@ fn test_builtin_sprintf_with_float_args_hex_format() {
     );
     assert_eq!(
         test_sprintf("%10.3a", vec![Constant::Number(255.34)]),
-        "0x1.feap+7"
+        "0x1.febp+7"
     );
 }
 

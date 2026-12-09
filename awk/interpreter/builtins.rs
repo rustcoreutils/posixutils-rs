@@ -142,7 +142,9 @@ fn format_one_conversion(
                 _ => char_for_code(value.scalar_as_f64()),
             };
             let ch_str = ch.to_string();
-            fmt_write_string(result, &ch_str, args);
+            // Precision does not apply to %c (only field width and '-').
+            let c_args = args.without_precision();
+            fmt_write_string(result, &ch_str, &c_args);
         }
         's' => {
             let value = value.scalar_to_string(float_format)?;

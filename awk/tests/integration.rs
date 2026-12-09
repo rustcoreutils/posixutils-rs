@@ -3441,3 +3441,35 @@ fn awk_logical_ere_getline_fs_and_close_semantics() {
         ),
     ]);
 }
+
+// printf %a/%A must format 0.0 as 0x0p+0, emit exponent digit 0 when
+// exponent is 0 (1.0 -> 0x1p+0), compute exact width when no radix point is
+// emitted, round to nearest even at reduced precision, and %c must ignore
+// precision.
+#[test]
+fn awk_printf_hex_float_and_char_precision() {
+    assert_awk_cases(&[
+        (
+            "BEGIN { printf \"%a %a\\n\", 0, -0.0 }",
+            "",
+            "0x0p+0 -0x0p+0\n",
+        ),
+        ("BEGIN { printf \"%a %A\\n\", 1, 1 }", "", "0x1p+0 0X1P+0\n"),
+        (
+            "BEGIN { printf \"[%8a][%#8a]\\n\", 2, 2 }",
+            "",
+            "[  0x1p+1][ 0x1.p+1]\n",
+        ),
+        (
+            "BEGIN { printf \"%.1a %.0a\\n\", 1.999, 1.5 }",
+            "",
+            "0x2.0p+0 0x2p+0\n",
+        ),
+        ("BEGIN { printf \"%.3a\\n\", 0.0 }", "", "0x0.000p+0\n"),
+        (
+            "BEGIN { printf \"[%.0c][%3.0c][%-3.0c]\\n\", \"a\", 65, \"b\" }",
+            "",
+            "[a][  A][b  ]\n",
+        ),
+    ]);
+}

@@ -1,6 +1,6 @@
 BEGIN {
-    # `cmd | getline` advances NR (but not FNR); `getline < file` advances
-    # neither.
+    # POSIX 85922-85953: neither `cmd | getline` nor `getline < file`
+    # modifies NR or FNR (matching gawk and mawk).
     "echo a" | getline x
     print x, NR, FNR
     "echo b" | getline y

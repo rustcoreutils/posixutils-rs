@@ -33,11 +33,14 @@ impl TryFrom<AwkString> for RecordSeparator {
     fn try_from(value: AwkString) -> Result<Self, Self::Error> {
         if value.is_empty() {
             Ok(RecordSeparator::Null)
-        } else if value.len() == 1 {
-            Ok(RecordSeparator::Char(value.as_bytes()[0]))
         } else {
-            let ere = Regex::new(value.try_into()?)?;
-            Ok(RecordSeparator::Ere(ere))
+            let encoded = charset::encode(&value);
+            if encoded.len() == 1 {
+                Ok(RecordSeparator::Char(encoded[0]))
+            } else {
+                let ere = Regex::new(value.try_into()?)?;
+                Ok(RecordSeparator::Ere(ere))
+            }
         }
     }
 }
@@ -337,6 +340,8 @@ impl Default for StdinRecordReader {
 #[derive(Default)]
 pub struct WriteFiles {
     files: HashMap<String, BufWriter<File>>,
+    stdout_opened: bool,
+    stderr_opened: bool,
 }
 
 /// An output file name that stands for one of awk's own outputs, which awk
@@ -370,11 +375,15 @@ fn file_write_error(filename: &str, e: &std::io::Error) -> String {
 impl WriteFiles {
     pub fn write(&mut self, filename: &str, contents: &str, append: bool) -> Result<(), String> {
         match StandardOutput::named(filename) {
-            Some(StandardOutput::Stdout) => return output::write_stdout(contents),
+            Some(StandardOutput::Stdout) => {
+                self.stdout_opened = true;
+                return output::write_stdout(contents);
+            }
             Some(StandardOutput::Stderr) => {
+                self.stderr_opened = true;
                 return std::io::stderr()
                     .write_all(&charset::encode(contents))
-                    .map_err(|e| file_write_error(filename, &e))
+                    .map_err(|e| file_write_error(filename, &e));
             }
             None => {}
         }
@@ -430,7 +439,20 @@ impl WriteFiles {
     pub fn close_file(&mut self, filename: &str) -> Option<i32> {
         let status = |ok: bool| if ok { 0 } else { -1 };
         match StandardOutput::named(filename) {
-            Some(_) => self.flush_file(filename).map(status),
+            Some(StandardOutput::Stdout) => {
+                if !self.stdout_opened {
+                    return None;
+                }
+                self.stdout_opened = false;
+                Some(status(output::flush_stdout().is_ok()))
+            }
+            Some(StandardOutput::Stderr) => {
+                if !self.stderr_opened {
+                    return None;
+                }
+                self.stderr_opened = false;
+                Some(0)
+            }
             None => self
                 .files
                 .remove(filename)
@@ -504,6 +526,20 @@ pub(crate) fn wait_status(status: libc::c_int) -> i32 {
     }
 }
 
+/// Mark a `popen` pipe's descriptor `FD_CLOEXEC` so later `system()` children
+/// do not inherit open pipe ends and block `close()`.
+fn set_pipe_cloexec(file: *mut libc::FILE) {
+    unsafe {
+        let fd = libc::fileno(file);
+        if fd >= 0 {
+            let flags = libc::fcntl(fd, libc::F_GETFD);
+            if flags >= 0 {
+                libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC);
+            }
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct WritePipes {
     pipes: HashMap<Rc<str>, *mut libc::FILE>,
@@ -523,6 +559,7 @@ impl WritePipes {
                     }
                     file
                 };
+                set_pipe_cloexec(file);
                 e.insert(file);
                 file
             }
@@ -610,6 +647,7 @@ impl PipeRecordReader {
         if pipe.is_null() {
             return Err("failed to open pipe".to_string());
         }
+        set_pipe_cloexec(pipe);
         // SAFETY: the descriptor is the pipe's, open until pclose, which
         // closes it; ManuallyDrop keeps the File from closing it too
         let file = std::mem::ManuallyDrop::new(unsafe { File::from_raw_fd(libc::fileno(pipe)) });

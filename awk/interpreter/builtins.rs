@@ -303,7 +303,7 @@ pub(crate) fn builtin_split(
         None
     } else {
         let sep_val = stack.pop_value();
-        if matches!(&sep_val.value, AwkValueVariant::Regex { .. }) {
+        if matches!(&sep_val.value, AwkValueVariant::Regex(_)) {
             Some(FieldSeparator::Ere(sep_val.into_ere(&global_env.convfmt)?))
         } else {
             let sep_str = sep_val.scalar_to_string(&global_env.convfmt)?;

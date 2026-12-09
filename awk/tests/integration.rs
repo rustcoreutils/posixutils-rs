@@ -175,7 +175,7 @@ fn test_awk_case_mapping() {
 }
 
 #[test]
-fn test_awk_getline_pipe_advances_nr() {
+fn test_awk_getline_pipe_leaves_nr_unchanged() {
     test_awk!(getline_pipe_nr);
 }
 
@@ -3390,4 +3390,54 @@ fn awk_grammar_and_compiler_fixes() {
         let (_, stderr, status) = awk_args(&[bad], "");
         assert_eq!(status, Some(1), "bad={bad} stderr={stderr}");
     }
+}
+
+// POSIX semantics: && and || yield numeric 0/1; standalone /ere/ evaluates to
+// numeric 0/1; cmd | getline leaves NR and FNR unchanged; RS="" with FS="\0"
+// splits on NUL or newline without failing CString regex creation; and
+// close("/dev/stdout") returns -1 when not opened by redirection.
+#[test]
+fn awk_logical_ere_getline_fs_and_close_semantics() {
+    assert_awk_cases(&[
+        // && and || always return numeric 0 or 1 (POSIX Table 3-1).
+        (
+            "BEGIN { print (1 && 5), (1 && \"hi\"), (1 && \"\"), (0 || \"hi\"), (0 || \"\"), (0 || 0) }",
+            "",
+            "1 1 0 1 0 0\n",
+        ),
+        // Standalone /ere/ evaluates to numeric 1 or 0 (POSIX 85654).
+        (
+            "{ split(\"1.0\", a); print (/foo/ == a[1]) }",
+            "foo\n",
+            "1\n",
+        ),
+        (
+            "{ CONVFMT = \"%e\"; print (/foo/ > 0.5) }",
+            "foo\n",
+            "1\n",
+        ),
+        (
+            "{ x = /foo/; print (\"foo\" ~ x), (\"1\" ~ x) }",
+            "foo\n",
+            "0 1\n",
+        ),
+        // cmd | getline must not modify NR or FNR (POSIX 85922-85933).
+        (
+            "BEGIN { \"echo a\" | getline x; print x, NR, FNR; close(\"echo a\") }",
+            "",
+            "a 0 0\n",
+        ),
+        // Paragraph mode (RS="") with single-char FS="\0" must not fail regex CString.
+        (
+            "BEGIN { FS = \"\\0\"; RS = \"\" } { print $1, $2 }",
+            "hi\0ho\n\n",
+            "hi ho\n",
+        ),
+        // close("/dev/stdout") returns -1 if never opened via redirection.
+        (
+            "BEGIN { a = close(\"/dev/stdout\"); print \"x\" > \"/dev/stdout\"; b = close(\"/dev/stdout\"); c = close(\"/dev/stdout\"); print a, b, c }",
+            "",
+            "x\n-1 0 -1\n",
+        ),
+    ]);
 }

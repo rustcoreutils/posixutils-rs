@@ -993,20 +993,22 @@ impl Compiler {
         match op.as_rule() {
             Rule::and => {
                 instructions.push(
-                    OpCode::JumpIfFalse(rhs.instructions.len() as i32 + 2),
+                    OpCode::JumpIfFalse(rhs.instructions.len() as i32 + 3),
                     op.line_col(),
                 );
                 instructions.extend(rhs.instructions);
+                instructions.push(OpCode::ToBool, op.line_col());
                 instructions.push(OpCode::Jump(2), op.line_col());
                 instructions.push(OpCode::PushZero, op.line_col());
                 return Ok(Expr::new(ExprKind::Number, instructions));
             }
             Rule::or => {
                 instructions.push(
-                    OpCode::JumpIfTrue(rhs.instructions.len() as i32 + 2),
+                    OpCode::JumpIfTrue(rhs.instructions.len() as i32 + 3),
                     op.line_col(),
                 );
                 instructions.extend(rhs.instructions);
+                instructions.push(OpCode::ToBool, op.line_col());
                 instructions.push(OpCode::Jump(2), op.line_col());
                 instructions.push(OpCode::PushOne, op.line_col());
                 return Ok(Expr::new(ExprKind::Number, instructions));
@@ -2941,8 +2943,9 @@ mod test {
             instructions,
             vec![
                 OpCode::PushConstant(0),
-                OpCode::JumpIfFalse(3),
+                OpCode::JumpIfFalse(4),
                 OpCode::PushConstant(1),
+                OpCode::ToBool,
                 OpCode::Jump(2),
                 OpCode::PushZero,
             ]
@@ -2959,10 +2962,11 @@ mod test {
                 OpCode::PushConstant(0),
                 OpCode::PushConstant(1),
                 OpCode::Lt,
-                OpCode::JumpIfFalse(5),
+                OpCode::JumpIfFalse(6),
                 OpCode::PushConstant(2),
                 OpCode::PushConstant(3),
                 OpCode::Ge,
+                OpCode::ToBool,
                 OpCode::Jump(2),
                 OpCode::PushZero,
             ]
@@ -2985,8 +2989,9 @@ mod test {
             instructions,
             vec![
                 OpCode::PushConstant(0),
-                OpCode::JumpIfTrue(3),
+                OpCode::JumpIfTrue(4),
                 OpCode::PushConstant(1),
+                OpCode::ToBool,
                 OpCode::Jump(2),
                 OpCode::PushOne,
             ]
@@ -3003,10 +3008,11 @@ mod test {
                 OpCode::PushConstant(0),
                 OpCode::PushConstant(1),
                 OpCode::Lt,
-                OpCode::JumpIfTrue(5),
+                OpCode::JumpIfTrue(6),
                 OpCode::PushConstant(2),
                 OpCode::PushConstant(3),
                 OpCode::Ge,
+                OpCode::ToBool,
                 OpCode::Jump(2),
                 OpCode::PushOne,
             ]

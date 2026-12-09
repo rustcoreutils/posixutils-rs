@@ -16,7 +16,7 @@ use main_input::MainInput;
 pub use output::{flush_stdout, stdout_write_error};
 use rand::rngs::SmallRng;
 use rand::{Rng, SeedableRng};
-use record::{ere_escape_char, record_index, FieldSeparator, FieldsState, Record};
+use record::{record_index, FieldSeparator, FieldsState, Record};
 use stack::{
     compare_op, numeric_op, ArrayElementRef, ArrayIterator, ExecutionResult, Stack, StackMemory,
     StackValue,
@@ -203,14 +203,10 @@ impl GlobalEnv {
             return Ok(cached);
         }
         let combined = match &self.fs {
-            FieldSeparator::Default | FieldSeparator::Null => None,
-            FieldSeparator::Char(c) => {
-                let escaped = ere_escape_char(*c as char);
-                let pattern = format!("\n|{}", escaped);
-                Some(FieldSeparator::Ere(Rc::new(Regex::new(
-                    charset::to_cstring(&pattern)?,
-                )?)))
+            FieldSeparator::Default | FieldSeparator::Null | FieldSeparator::CharOrNewline(_) => {
+                None
             }
+            FieldSeparator::Char(c) => Some(FieldSeparator::CharOrNewline(*c)),
             FieldSeparator::Ere(re) => {
                 let pattern = format!("\n|{}", re.pattern());
                 Some(FieldSeparator::Ere(Rc::new(Regex::new(
@@ -477,12 +473,9 @@ impl Interpreter {
                 };
                 match maybe_next_record {
                     Ok(Some(next_record)) => {
+                        // POSIX 85922-85953: neither `cmd | getline` nor
+                        // `getline < file` modifies NR or FNR.
                         fields_state = var.assign(maybe_numeric_string(next_record), global_env)?;
-                        // `cmd | getline` advances NR (but not FNR), like
-                        // historical awk; `getline < file` touches neither.
-                        if function == BuiltinFunction::GetLineFromPipe {
-                            self.bump_counter(SpecialVar::Nr, global_env)?;
-                        }
                         stack.push_value(1.0)?;
                     }
                     Ok(None) => {
@@ -634,6 +627,10 @@ impl Interpreter {
                 OpCode::Not => {
                     let value = stack.pop_scalar_value()?.scalar_as_bool();
                     stack.push_value(bool_to_f64(!value))?;
+                }
+                OpCode::ToBool => {
+                    let value = stack.pop_scalar_value()?.scalar_as_bool();
+                    stack.push_value(bool_to_f64(value))?;
                 }
                 OpCode::PostInc => {
                     let lvalue = stack.pop_ref();
@@ -847,11 +844,13 @@ impl Interpreter {
                     fields_state =
                         self.call_builtin(function, argc, stack, global_env, main_input)?;
                 }
-                OpCode::PushConstant(index) => match self.constants[index as usize].clone() {
-                    Constant::Number(num) => stack.push_value(num)?,
-                    Constant::String(s) => stack.push_value(AwkString::from(s))?,
+                OpCode::PushConstant(index) => match &self.constants[index as usize] {
+                    Constant::Number(num) => stack.push_value(*num)?,
+                    Constant::String(s) => stack.push_value(AwkString::from(s.clone()))?,
+                    // POSIX 85654: a standalone /ere/ evaluates to the numeric
+                    // result of `$0 ~ /ere/` (1 or 0).
                     Constant::Regex(ere) => {
-                        stack.push_value(AwkValue::from_ere(ere, &record.record.borrow()))?
+                        stack.push_value(bool_to_f64(ere.matches(&record.record.borrow())))?
                     }
                 },
                 OpCode::PushEre(index) => match &self.constants[index as usize] {

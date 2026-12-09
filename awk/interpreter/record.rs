@@ -18,18 +18,12 @@ use crate::regex::Regex;
 
 pub(crate) enum FieldSeparator {
     Default,
-    Char(u8),
+    Char(char),
+    /// Single-character FS in paragraph mode (RS == ""), where `<newline>` is
+    /// always a field separator alongside the character itself (POSIX 85595).
+    CharOrNewline(char),
     Ere(Rc<Regex>),
     Null,
-}
-
-/// Escape a character for use in an ERE pattern.
-pub(crate) fn ere_escape_char(c: char) -> String {
-    if "\\^$.|?*+()[]{}".contains(c) {
-        format!("\\{}", c)
-    } else {
-        c.to_string()
-    }
 }
 
 /// Build the stored value for field `index` from its text. POSIX 85511: a field
@@ -61,7 +55,11 @@ pub(crate) fn split_record<S: FnMut(usize, AwkString) -> Result<(), String>>(
             .enumerate()
             .try_for_each(|(i, s)| store_result(i, string(s))),
         FieldSeparator::Char(c) => record
-            .split(*c as char)
+            .split(*c)
+            .enumerate()
+            .try_for_each(|(i, s)| store_result(i, string(s))),
+        FieldSeparator::CharOrNewline(c) => record
+            .split([*c, '\n'])
             .enumerate()
             .try_for_each(|(i, s)| store_result(i, string(s))),
         FieldSeparator::Ere(re) => {
@@ -94,11 +92,15 @@ impl TryFrom<AwkString> for FieldSeparator {
             Ok(FieldSeparator::Null)
         } else if value.as_str() == " " {
             Ok(FieldSeparator::Default)
-        } else if value.len() == 1 {
-            Ok(FieldSeparator::Char(*value.as_bytes().first().unwrap()))
         } else {
-            let ere = Regex::new(value.try_into()?)?;
-            Ok(FieldSeparator::Ere(Rc::from(ere)))
+            let mut chars = value.chars();
+            match (chars.next(), chars.next()) {
+                (Some(c), None) => Ok(FieldSeparator::Char(c)),
+                _ => {
+                    let ere = Regex::new(value.try_into()?)?;
+                    Ok(FieldSeparator::Ere(Rc::from(ere)))
+                }
+            }
         }
     }
 }

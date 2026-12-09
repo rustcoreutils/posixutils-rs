@@ -669,6 +669,24 @@ fn test_bc_math_library_accuracy() {
         ("scale=2\ne(10)\n", "22026.46\n"),
         ("scale=5\ne(10)\n", "22026.46579\n"),
         ("scale=5\nl(100)\n", "4.60517\n"),
+        // Large arguments to e() need guard digits proportional to log10(e^x),
+        // not just log2(x), and a() must reduce iteratively so large inputs
+        // converge quickly rather than stalling near 1.
+        (
+            "scale=20\ne(50)\n",
+            "5184705528587072464087.45332293348538482746\n",
+        ),
+        (
+            "scale=20\ne(100)\n",
+            "26881171418161354484126255515800135873611118.77374192241519160861\n",
+        ),
+        ("scale=2\ne(50)\n", "5184705528587072464087.45\n"),
+        (
+            "scale=5\ne(100)\n",
+            "26881171418161354484126255515800135873611118.77374\n",
+        ),
+        ("scale=20\na(10^15)\n", "1.57079632679489561923\n"),
+        ("scale=20\na(-10^15)\n", "-1.57079632679489561923\n"),
     ];
     for (program, expected) in cases {
         test_bc_with_math_library(&format!("{program}quit\n"), expected);

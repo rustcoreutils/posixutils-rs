@@ -16,9 +16,8 @@ use gettextrs::gettext;
 
 use std::{
     collections::BTreeMap,
-    fmt::Display,
     fs::{self, File},
-    io::Read,
+    io::{self, Read, Write},
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
 };
@@ -156,19 +155,19 @@ fn at_main() -> Result<(), Box<dyn std::error::Error>> {
         // reported whether the spool is empty or merely lacks it.
         if let Some(queue) = args.queue {
             for job in jobs_in_queue(queue, &list) {
-                println!("{}", job);
+                print_job(job);
             }
         } else if !ids.is_empty() {
             for id in ids {
                 if let Some(job) = list.get(&id) {
-                    println!("{}", job);
+                    print_job(job);
                 } else {
                     plib::diag::error(&format!("no such job: {id}"));
                 }
             }
         } else {
             for job in list.values() {
-                println!("{}", job);
+                print_job(job);
             }
         }
         return Ok(());
@@ -264,13 +263,19 @@ struct JobInfo {
     id: u32,
     queue: char,
     file_name: String,
-    formatted_time: String,
+    /// The execution time, in the encoding of `LC_TIME`.
+    formatted_time: Vec<u8>,
 }
 
-impl Display for JobInfo {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        // POSIX -l format: "%s\t%s\n", at_job_id, <date>.
-        write!(f, "{}\t{}", self.id, self.formatted_time)
+/// Write `job` as a line of the -l listing: POSIX "%s\t%s\n", at_job_id,
+/// <date>. The date is in the encoding of `LC_TIME`, so the line is bytes.
+fn print_job(job: &JobInfo) {
+    let mut line = format!("{}\t", job.id).into_bytes();
+    line.extend_from_slice(&job.formatted_time);
+    line.push(b'\n');
+    if let Err(e) = io::stdout().write_all(&line) {
+        plib::diag::write_error(&e);
+        std::process::exit(1);
     }
 }
 
@@ -326,10 +331,10 @@ fn remove_job(dir: &Path, jobs: &BTreeMap<u32, JobInfo>, job_id: u32) -> Result<
 }
 
 /// Format the execution time in the user's timezone as `date +"%a %b %e %T %Y"`
-/// e.g. `Thu Dec 12 10:44:00 2024`.
-fn format_execution_time(epoch_seconds: i64) -> String {
-    plib::locale::strftime("%a %b %e %H:%M:%S %Y", epoch_seconds)
-        .unwrap_or_else(|_| "Invalid time".to_string())
+/// e.g. `Thu Dec 12 10:44:00 2024`, in the encoding of `LC_TIME`.
+fn format_execution_time(epoch_seconds: i64) -> Vec<u8> {
+    plib::locale::strftime_bytes("%a %b %e %H:%M:%S %Y", epoch_seconds)
+        .unwrap_or_else(|_| b"Invalid time".to_vec())
 }
 
 /// The invoking user's real uid: the identity `-l` and `-r` act for, even in

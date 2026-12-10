@@ -153,15 +153,21 @@ pub fn at(
 
     // POSIX: the submission notice "job %s at %s\n" is written to standard error,
     // with the date as `date +"%a %b %e %T %Y"` adjusted to the user's timezone
-    // and honoring LC_TIME.
-    let formatted_date = plib::locale::strftime("%a %b %e %H:%M:%S %Y", execution_time.timestamp())
-        .unwrap_or_else(|_| {
-            execution_time
-                .with_timezone(&chrono::Local)
-                .format("%a %b %e %H:%M:%S %Y")
-                .to_string()
-        });
-    eprintln!("job {} at {}", jobno, formatted_date);
+    // and honoring LC_TIME, in that locale's encoding.
+    let formatted_date =
+        plib::locale::strftime_bytes("%a %b %e %H:%M:%S %Y", execution_time.timestamp())
+            .unwrap_or_else(|_| {
+                execution_time
+                    .with_timezone(&chrono::Local)
+                    .format("%a %b %e %H:%M:%S %Y")
+                    .to_string()
+                    .into_bytes()
+            });
+    let mut notice = format!("job {jobno} at ").into_bytes();
+    notice.extend_from_slice(&formatted_date);
+    notice.push(b'\n');
+    // The job is queued whether or not the notice can be written.
+    let _ = std::io::stderr().write_all(&notice);
 
     Ok(())
 }

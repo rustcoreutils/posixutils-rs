@@ -409,3 +409,34 @@ fn who_non_utf8_file_operand() {
         .unwrap();
     assert!(output.status.success(), "{output:?}");
 }
+
+// LC_TIME names are written in the locale's own encoding: under a Latin-1
+// locale a February login shows f\xe9vr., not an empty time field.
+#[test]
+fn who_latin1_month_name() {
+    if !UTMPX_FIXTURE_WORKS {
+        eprintln!("skipping: this platform cannot read a substituted utmpx database");
+        return;
+    }
+    let Some(env) = plib::testing::latin1_french_locale() else {
+        return;
+    };
+    let dir = plib::tmp::TempDir::new().unwrap();
+    let mut record = utmpx_record(libc::USER_PROCESS, "alice", "pts/9");
+    // 2020-02-15 12:00 UTC.
+    record.ut_tv.tv_sec = 1_581_768_000 as _;
+    let fixture = utmpx_fixture(dir.path(), &[record]);
+
+    let output = std::process::Command::new(plib::testing::get_binary_path("who"))
+        .arg(&fixture)
+        .env("TZ", "UTC")
+        .envs(env.iter().map(|(k, v)| (k.as_str(), v.as_str())))
+        .output()
+        .expect("run who");
+    assert!(output.status.success(), "{output:?}");
+    assert!(
+        output.stdout.windows(4).any(|w| w == b"f\xe9vr"),
+        "{:?}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+}

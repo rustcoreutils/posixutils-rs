@@ -7,6 +7,7 @@
 // SPDX-License-Identifier: MIT
 //
 
+use std::io::{self, Write};
 use std::os::unix::fs::MetadataExt;
 use std::path::PathBuf;
 
@@ -73,13 +74,14 @@ struct Args {
 }
 
 // Convert timestamp into the POSIX who time format. Uses libc strftime via
-// plib so LC_TIME (month names) and TZ are honored (#W4).
-fn fmt_timestamp(ts: libc::time_t) -> String {
+// plib so LC_TIME (month names) and TZ are honored (#W4); the result is in the
+// encoding of LC_TIME, not necessarily UTF-8.
+fn fmt_timestamp(ts: libc::time_t) -> Vec<u8> {
     // No-op where time_t is i64 (Linux/macOS), a widening on 32-bit time_t
     // targets; mirrors plib::locale::strftime's own handling.
     #[allow(clippy::useless_conversion)]
     let secs = i64::from(ts);
-    plib::locale::strftime("%b %e %H:%M", secs).unwrap_or_default()
+    plib::locale::strftime_bytes("%b %e %H:%M", secs).unwrap_or_default()
 }
 
 // Get terminal state for -T option: + (write allowed), - (write denied), ? (unknown)
@@ -173,49 +175,45 @@ fn exit_field(typ: libc::c_short, exit_status: Option<(i16, i16)>) -> Option<Str
 }
 
 fn print_fmt_short(args: &Args, entry: &Utmpx, line: &str) {
-    let mut out = format!(
-        "{:<16} {:<12} {}",
-        display_name(entry.typ, &entry.user),
-        line,
-        fmt_timestamp(entry.timestamp)
-    );
-    if args.idle_time {
-        out.push_str(&format!(" {} {:>5}", get_idle_time(line), entry.pid));
-        let comment = get_comment_field(entry);
-        if !comment.is_empty() {
-            out.push(' ');
-            out.push_str(&comment);
-        }
-    }
-    if let Some(exit) = exit_field(entry.typ, entry.exit_status) {
-        out.push(' ');
-        out.push_str(&exit);
-    }
-    println!("{}", out);
+    let head = format!("{:<16} {:<12} ", display_name(entry.typ, &entry.user), line);
+    print_line(args, entry, line, head);
 }
 
 fn print_fmt_term(args: &Args, entry: &Utmpx, line: &str) {
     let term_state = get_terminal_state(line);
-    let mut out = format!(
-        "{:<16} {} {:<12} {}",
+    let head = format!(
+        "{:<16} {} {:<12} ",
         display_name(entry.typ, &entry.user),
         term_state,
-        line,
-        fmt_timestamp(entry.timestamp)
+        line
     );
+    print_line(args, entry, line, head);
+}
+
+// Write `head`, then the time, then the -u and <exit> fields. The time is in
+// the encoding of LC_TIME, so the line is assembled as bytes.
+fn print_line(args: &Args, entry: &Utmpx, line: &str, head: String) {
+    let mut out = head.into_bytes();
+    out.extend_from_slice(&fmt_timestamp(entry.timestamp));
+    let mut tail = String::new();
     if args.idle_time {
-        out.push_str(&format!(" {} {:>5}", get_idle_time(line), entry.pid));
+        tail.push_str(&format!(" {} {:>5}", get_idle_time(line), entry.pid));
         let comment = get_comment_field(entry);
         if !comment.is_empty() {
-            out.push(' ');
-            out.push_str(&comment);
+            tail.push(' ');
+            tail.push_str(&comment);
         }
     }
     if let Some(exit) = exit_field(entry.typ, entry.exit_status) {
-        out.push(' ');
-        out.push_str(&exit);
+        tail.push(' ');
+        tail.push_str(&exit);
     }
-    println!("{}", out);
+    tail.push('\n');
+    out.extend_from_slice(tail.as_bytes());
+    if let Err(e) = io::stdout().write_all(&out) {
+        plib::diag::write_error(&e);
+        std::process::exit(1);
+    }
 }
 
 fn current_terminal() -> Option<String> {

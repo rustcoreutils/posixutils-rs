@@ -1153,3 +1153,38 @@ fn test_at_now_tomorrow() {
     assert!(stderr.starts_with("job 1 at "), "{stderr:?}");
     assert_eq!(status, Some(0));
 }
+
+// LC_TIME names are written in the locale's own encoding: under a Latin-1
+// locale the submission notice and the -l listing of a February job show
+// f\xe9vr., not an English or "Invalid time" date.
+#[test]
+fn test_at_latin1_month_name() {
+    let _lock = TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(locale) = plib::testing::latin1_french_locale() else {
+        return;
+    };
+    let (_temp_dir, dir_path) = setup_test_env();
+    fs::create_dir(&dir_path).expect("Unable to create test directory");
+
+    let mut env: Vec<(&str, &str)> = vec![
+        ("AT_JOB_DIR", &dir_path),
+        ("TZ", "UTC"),
+        ("AT_ALLOW", "/nonexistent/posixutils/at.allow"),
+        ("AT_DENY", "/dev/null"),
+    ];
+    env.extend(locale.iter().map(|(k, v)| (k.as_str(), v.as_str())));
+    let has_fevr = |bytes: &[u8]| bytes.windows(4).any(|w| w == b"f\xe9vr");
+
+    let submit = plib::testing::run_test_base_with_env(
+        "at",
+        &["-t".to_string(), "210002151200".to_string()],
+        b"true\n",
+        &env,
+    );
+    assert!(submit.status.success(), "{submit:?}");
+    assert!(has_fevr(&submit.stderr), "{submit:?}");
+
+    let list = plib::testing::run_test_base_with_env("at", &["-l".to_string()], b"", &env);
+    assert!(list.status.success(), "{list:?}");
+    assert!(has_fevr(&list.stdout), "{list:?}");
+}

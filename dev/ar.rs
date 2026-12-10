@@ -952,17 +952,16 @@ fn list_member(member: &ArchiveMember, shown: &OsStr, verbose: bool) -> ArResult
         return put(&[name, b"\n"]);
     }
     // Honor LC_TIME and TZ via libc strftime; chrono's format is locale-blind.
-    let date =
-        plib::locale::strftime(DATE_FORMAT, member.date as i64).unwrap_or_else(|_| String::new());
+    // The date is in the encoding of LC_TIME, not necessarily UTF-8.
+    let date = plib::locale::strftime_bytes(DATE_FORMAT, member.date as i64).unwrap_or_default();
     let details = format!(
-        "{} {}/{} {} {} ",
+        "{} {}/{} {} ",
         format_mode(member.mode),
         member.uid,
         member.gid,
         member.size(),
-        date,
     );
-    put(&[details.as_bytes(), name, b"\n"])
+    put(&[details.as_bytes(), &date, b" ", name, b"\n"])
 }
 
 fn list_cmd(args: &Args, operands: &Operands) -> ArResult<()> {

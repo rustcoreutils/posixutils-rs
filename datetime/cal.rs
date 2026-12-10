@@ -11,6 +11,7 @@ use chrono::{Datelike, TimeZone, Utc};
 use clap::Parser;
 use gettextrs::gettext;
 use plib::{diag, locale};
+use std::io::{self, Write};
 use std::process;
 
 /// English fallback month names, used when the locale lookup fails.
@@ -133,155 +134,292 @@ fn days_in_month(year: u32, month: u32) -> Vec<u32> {
 #[derive(Parser)]
 #[command(version, about = gettext("cal - print a calendar"))]
 struct Args {
-    #[arg(
-        value_parser = clap::value_parser!(u32).range(1..=9999),
-        help = gettext(
-            "Specify the month to be displayed, represented as a decimal integer from 1 (January) to 12 (December)"
-        )
-    )]
-    month: Option<u32>,
+    #[arg(help = gettext(
+        "Specify the month to be displayed, represented as a decimal integer from 1 (January) to 12 (December)"
+    ))]
+    month: Option<String>,
 
-    #[arg(
-        value_parser = clap::value_parser!(u32).range(1..=9999),
-        help = gettext(
-            "Specify the year for which the calendar is displayed, represented as a decimal integer from 1 to 9999"
-        )
-    )]
-    year: Option<u32>,
+    #[arg(help = gettext(
+        "Specify the year for which the calendar is displayed, represented as a decimal integer from 1 to 9999"
+    ))]
+    year: Option<String>,
 }
 
-/// Localized full month name (`%B`) for `month` (1–12), honoring `LC_TIME`.
-/// The name is year-independent, so a fixed safe date (the 15th at noon, where
-/// a timezone offset can never shift it into an adjacent month) is used. Falls
-/// back to the English name on any locale/format error.
-fn month_name(month: u32) -> String {
+/// What to print: the operands, read as POSIX reads them.
+enum Request {
+    /// No operands: the current month, in the timezone `TZ` names.
+    CurrentMonth,
+    /// One operand: all twelve months of the year.
+    Year(u32),
+    /// Two operands: one month of one year.
+    Month { month: u32, year: u32 },
+}
+
+/// A year operand, a decimal integer from 1 to 9999.
+fn parse_year(text: &str) -> Result<u32, String> {
+    match text.parse::<u32>() {
+        Ok(n) if (1..=9999).contains(&n) => Ok(n),
+        _ => Err(format!(
+            "{} '{text}': {}",
+            gettext("invalid year"),
+            gettext("must be between 1 and 9999")
+        )),
+    }
+}
+
+/// A month operand, a decimal integer from 1 to 12.
+fn parse_month(text: &str) -> Result<u32, String> {
+    match text.parse::<u32>() {
+        Ok(n) if (1..=12).contains(&n) => Ok(n),
+        _ => Err(format!(
+            "{} '{text}': {}",
+            gettext("invalid month"),
+            gettext("must be between 1 and 12")
+        )),
+    }
+}
+
+impl Request {
+    /// The request the operands make; a lone operand is the year.
+    fn from_args(args: Args) -> Result<Self, String> {
+        Ok(match (args.month, args.year) {
+            (None, _) => Request::CurrentMonth,
+            (Some(year), None) => Request::Year(parse_year(&year)?),
+            (Some(month), Some(year)) => Request::Month {
+                month: parse_month(&month)?,
+                year: parse_year(&year)?,
+            },
+        })
+    }
+}
+
+/// Localized full month name (`%B`) for `month` (1–12), honoring `LC_TIME`,
+/// in the locale's own encoding. The name is year-independent, so a fixed
+/// safe date (the 15th at noon, where a timezone offset can never shift it
+/// into an adjacent month) is used. Falls back to the English name on any
+/// locale/format error.
+fn month_name(month: u32) -> Vec<u8> {
     if let Some(dt) = Utc.with_ymd_and_hms(2001, month, 15, 12, 0, 0).single() {
-        if let Ok(name) = locale::strftime("%B", dt.timestamp()) {
+        if let Ok(name) = locale::strftime_bytes("%B", dt.timestamp()) {
             if !name.is_empty() {
                 return name;
             }
         }
     }
-    MONTH_NAMES[(month - 1) as usize].to_string()
+    MONTH_NAMES[(month - 1) as usize].as_bytes().to_vec()
 }
 
-/// Two-character weekday abbreviations, Sunday first, honoring `LC_TIME`
-/// (e.g. `"Su Mo Tu We Th Fr Sa"` in the C locale). The reference weekday is
-/// read back via `%w` so the alignment is correct under any `TZ`. Falls back to
-/// the English header on any locale/format error.
-fn weekday_header() -> String {
-    const FALLBACK: &str = "Su Mo Tu We Th Fr Sa";
+/// The weekday header, Sunday first, honoring `LC_TIME` (e.g.
+/// `"Su Mo Tu We Th Fr Sa"` in the C locale), in the locale's own encoding:
+/// each abbreviation cut and padded to the two columns a day number takes.
+/// The reference weekday is read back via `%w` so the alignment is correct
+/// under any `TZ`. Falls back to the English header on any locale/format
+/// error.
+fn weekday_header() -> Vec<u8> {
+    const FALLBACK: &[u8] = b"Su Mo Tu We Th Fr Sa";
     // A noon four weeks after the epoch; read its local weekday (0 = Sunday).
     let base: i64 = 28 * 86400 + 43200;
-    let wd0 = match locale::strftime("%w", base)
+    let wd0 = match locale::strftime_bytes("%w", base)
         .ok()
-        .and_then(|s| s.trim().parse::<i64>().ok())
+        .and_then(|s| std::str::from_utf8(&s).ok()?.trim().parse::<i64>().ok())
     {
         Some(w) => w,
-        None => return FALLBACK.to_string(),
+        None => return FALLBACK.to_vec(),
     };
 
-    let mut cols = Vec::with_capacity(7);
+    let mut header = Vec::new();
     for slot in 0..7 {
         let epoch = base + (slot - wd0).rem_euclid(7) * 86400;
-        let abbr: String = match locale::strftime("%a", epoch) {
-            Ok(name) => name.chars().take(2).collect(),
-            Err(_) => return FALLBACK.to_string(),
+        let abbr = match locale::strftime_bytes("%a", epoch) {
+            Ok(name) if !name.is_empty() => name,
+            _ => return FALLBACK.to_vec(),
         };
-        if abbr.is_empty() {
-            return FALLBACK.to_string();
+        if slot > 0 {
+            header.push(b' ');
         }
-        cols.push(abbr);
+        let (abbr, width) = truncate_to_width(&abbr, DAY_WIDTH);
+        header.resize(header.len() + (DAY_WIDTH - width), b' ');
+        header.extend_from_slice(&abbr);
     }
-    cols.join(" ")
+    header
 }
 
-fn print_month(month: u32, year: u32) {
-    println!("    {} {}", month_name(month), year);
-    println!("{}", weekday_header());
+/// Columns a day number takes.
+const DAY_WIDTH: usize = 2;
+/// Columns a month takes: seven days and the blanks between them.
+const MONTH_WIDTH: usize = 7 * DAY_WIDTH + 6;
+/// Blanks between the months of a row of the year calendar.
+const GUTTER: usize = 2;
+/// Months in a row of the year calendar.
+const MONTHS_PER_ROW: usize = 3;
 
-    let days = days_in_month(year, month);
-    let first_day = days[0];
-    let start_weekday = day_of_week(year, month, first_day);
-
-    // Print initial padding
-    for _ in 0..start_weekday {
-        print!("   ");
+/// The longest prefix of `text` that fits in `width` columns, cut between
+/// characters, and the columns it takes.
+fn truncate_to_width(text: &[u8], width: usize) -> (Vec<u8>, usize) {
+    let mut kept = Vec::with_capacity(text.len());
+    let mut used = 0;
+    for ch in locale::mb_char_slices(text) {
+        let w = locale::display_width(ch);
+        if used + w > width {
+            break;
+        }
+        kept.extend_from_slice(ch);
+        used += w;
     }
+    (kept, used)
+}
 
-    let mut current_weekday = start_weekday;
-    for &day in &days {
-        print!("{:2} ", day);
-        current_weekday += 1;
+/// `text` centered in exactly `width` columns, cut to fit; any odd blank goes
+/// on the right.
+fn center(text: &[u8], width: usize) -> Vec<u8> {
+    let (text, used) = truncate_to_width(text, width);
+    let left = (width - used) / 2;
+    let mut line = vec![b' '; left];
+    line.extend_from_slice(&text);
+    line.resize(line.len() + (width - used - left), b' ');
+    line
+}
 
-        // Handle September 1752 gap: after day 2, next is day 14
-        // We need to add padding for the missing days 3-13
-        if year == 1752 && month == 9 && day == 2 {
-            // After day 2 (Thursday), we jump to day 14 (Saturday)
-            // Day 2 is at position 4 (Thursday), day 14 should be at position 6 (Saturday)
-            // So we need to advance to Saturday position
-            if current_weekday.is_multiple_of(7) {
-                println!();
-            }
-            // Add padding to move from Friday (position 5) to Saturday (position 6)
-            // Actually, we need to calculate where day 14 falls
-            let day14_weekday = day_of_week(1752, 9, 14);
-            while current_weekday % 7 != day14_weekday {
-                print!("   ");
-                current_weekday += 1;
-                if current_weekday.is_multiple_of(7) {
-                    println!();
+/// The week rows of `month` in `year`, each exactly [`MONTH_WIDTH`]
+/// columns: each day under its weekday, so the days September 1752 lacks
+/// leave no hole.
+fn week_rows(month: u32, year: u32) -> Vec<Vec<u8>> {
+    let mut rows = Vec::new();
+    let mut row = Vec::with_capacity(MONTH_WIDTH);
+    for day in days_in_month(year, month) {
+        let column = day_of_week(year, month, day) as usize;
+        if column == 0 && !row.is_empty() {
+            rows.push(std::mem::take(&mut row));
+        }
+        // Cell `column` starts at column * (DAY_WIDTH + 1).
+        row.resize(column * (DAY_WIDTH + 1), b' ');
+        row.extend_from_slice(format!("{day:>DAY_WIDTH$}").as_bytes());
+    }
+    rows.push(row);
+    for row in &mut rows {
+        row.resize(MONTH_WIDTH, b' ');
+    }
+    rows
+}
+
+/// The lines of one month: `title` centered, the weekday header, the weeks.
+/// Every line is exactly [`MONTH_WIDTH`] columns.
+fn month_block(month: u32, year: u32, title: &[u8], weekdays: &[u8]) -> Vec<Vec<u8>> {
+    let mut lines = vec![center(title, MONTH_WIDTH), weekdays.to_vec()];
+    lines.extend(week_rows(month, year));
+    lines
+}
+
+/// Append `line` and a newline to `out`, without the trailing blanks the
+/// fixed-width layout pads it with.
+fn push_line(out: &mut Vec<u8>, line: &[u8]) {
+    let end = line.iter().rposition(|&b| b != b' ').map_or(0, |i| i + 1);
+    out.extend_from_slice(&line[..end]);
+    out.push(b'\n');
+}
+
+/// One month, titled with its name and year.
+fn render_month(month: u32, year: u32) -> Vec<u8> {
+    let year_text = format!(" {year}");
+    // Cut the name, not the year, if the title is too wide.
+    let (mut title, _) = truncate_to_width(&month_name(month), MONTH_WIDTH - year_text.len());
+    title.extend_from_slice(year_text.as_bytes());
+
+    let mut out = Vec::new();
+    for line in month_block(month, year, &title, &weekday_header()) {
+        push_line(&mut out, &line);
+    }
+    out
+}
+
+/// All twelve months of `year`, three to a row under the year.
+fn render_year(year: u32) -> Vec<u8> {
+    let width = MONTHS_PER_ROW * MONTH_WIDTH + (MONTHS_PER_ROW - 1) * GUTTER;
+    let weekdays = weekday_header();
+    let mut out = Vec::new();
+    push_line(&mut out, &center(year.to_string().as_bytes(), width));
+
+    let months: Vec<u32> = (1..=12).collect();
+    for row in months.chunks(MONTHS_PER_ROW) {
+        out.push(b'\n');
+        let blocks: Vec<Vec<Vec<u8>>> = row
+            .iter()
+            .map(|&m| month_block(m, year, &month_name(m), &weekdays))
+            .collect();
+        let height = blocks.iter().map(Vec::len).max().unwrap_or(0);
+        for i in 0..height {
+            let mut line = Vec::with_capacity(width);
+            for (n, block) in blocks.iter().enumerate() {
+                if n > 0 {
+                    line.resize(line.len() + GUTTER, b' ');
+                }
+                match block.get(i) {
+                    Some(text) => line.extend_from_slice(text),
+                    None => line.resize(line.len() + MONTH_WIDTH, b' '),
                 }
             }
-            continue;
-        }
-
-        if current_weekday.is_multiple_of(7) {
-            println!();
+            push_line(&mut out, &line);
         }
     }
-
-    // Final newline if we didn't end on a Sunday
-    if !current_weekday.is_multiple_of(7) {
-        println!();
-    }
-}
-
-fn print_year(year: u32) {
-    for month in 1..=12 {
-        print_month(month, year);
-        println!();
-    }
+    out
 }
 
 fn main() {
     diag::init_locale("cal");
 
-    let mut args = plib::optarg::parse::<Args>();
-
-    // If no arguments are provided, display the current month
-    if args.month.is_none() && args.year.is_none() {
-        let now = chrono::Local::now();
-        args.month = Some(now.month());
-        args.year = Some(now.year() as u32);
-
-    // If only one argument is provided, assume it is the entire year
-    } else if args.month.is_some() && args.year.is_none() {
-        args.year = args.month;
-        args.month = None;
-    }
-
-    let year = args
-        .year
-        .expect("year should be set by argument parsing logic");
-
-    if let Some(month) = args.month {
-        if month > 12 {
-            diag::error(&gettext("month must be between 1 and 12"));
+    let request = match Request::from_args(plib::optarg::parse::<Args>()) {
+        Ok(request) => request,
+        Err(msg) => {
+            diag::error(&msg);
             process::exit(1);
         }
-        print_month(month, year);
-    } else {
-        print_year(year);
+    };
+
+    let text = match request {
+        Request::CurrentMonth => {
+            let now = chrono::Local::now();
+            // The current year is far inside 1..=9999.
+            render_month(now.month(), now.year().unsigned_abs())
+        }
+        Request::Year(year) => render_year(year),
+        Request::Month { month, year } => render_month(month, year),
+    };
+    if let Err(e) = io::stdout()
+        .write_all(&text)
+        .and_then(|()| io::stdout().flush())
+    {
+        diag::write_error(&e);
+        process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // The test process never calls setlocale, so these run in the C locale:
+    // one column a byte, a byte above ASCII included.
+
+    #[test]
+    fn truncate_cuts_at_the_width() {
+        assert_eq!(truncate_to_width(b"f\xe9vrier", 3), (b"f\xe9v".to_vec(), 3));
+        assert_eq!(truncate_to_width(b"May", 20), (b"May".to_vec(), 3));
+        assert_eq!(truncate_to_width(b"", 2), (Vec::new(), 0));
+    }
+
+    #[test]
+    fn center_pads_to_exactly_the_width() {
+        assert_eq!(center(b"abc", 6), b" abc  ");
+        assert_eq!(center(b"abcdefgh", 4), b"abcd");
+        assert_eq!(center(b"", 2), b"  ");
+    }
+
+    #[test]
+    fn week_rows_are_month_width() {
+        for (month, year) in [(9, 1752), (2, 2026), (1, 1), (12, 9999)] {
+            for row in week_rows(month, year) {
+                assert_eq!(row.len(), MONTH_WIDTH, "{month}/{year}");
+            }
+        }
     }
 }

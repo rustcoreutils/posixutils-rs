@@ -608,13 +608,13 @@ fn fmt_size(info: &ListEntryInfo) -> Vec<u8> {
 }
 
 fn fmt_mtime_trad(info: &ListEntryInfo) -> Vec<u8> {
-    format_time_traditional(info.entry.mtime).into_bytes()
+    format_time_traditional(info.entry.mtime)
 }
 
 /// Bare `%T`. Rule 8: the default keyword is mtime and the default subformat is
 /// `%b %e %H:%M %Y`.
 fn fmt_mtime_posix(info: &ListEntryInfo) -> Vec<u8> {
-    strftime_or_secs(info.entry.mtime, DEFAULT_TIME_SUBFORMAT).into_bytes()
+    strftime_or_secs(info.entry.mtime, DEFAULT_TIME_SUBFORMAT)
 }
 
 fn fmt_username(info: &ListEntryInfo) -> Vec<u8> {
@@ -1188,7 +1188,7 @@ fn keyword_value(info: &ListEntryInfo, field: &str, conversion: char) -> Keyword
         return match seconds {
             // Only `T` renders a calendar time; s/d yield the raw seconds.
             Some(secs) if conversion == 'T' => {
-                KeywordValue::Value(strftime_or_secs(secs, subformat).into_bytes())
+                KeywordValue::Value(strftime_or_secs(secs, subformat))
             }
             Some(secs) => KeywordValue::Value(secs.to_string().into_bytes()),
             None => KeywordValue::Absent,
@@ -1367,8 +1367,8 @@ pub(crate) fn format_mode_symbolic(mode: u32, entry_type: EntryType) -> String {
     s
 }
 
-/// Format time in traditional ls -l style
-pub(crate) fn format_time_traditional(mtime: i64) -> String {
+/// Format time in traditional ls -l style, in the encoding of LC_TIME
+pub(crate) fn format_time_traditional(mtime: i64) -> Vec<u8> {
     // POSIX `ls -l`-style time, formatted via libc strftime (localtime_r), so TZ
     // and LC_TIME take effect: date+time when recent, date+year otherwise.
     use std::time::{SystemTime, UNIX_EPOCH};
@@ -1382,7 +1382,7 @@ pub(crate) fn format_time_traditional(mtime: i64) -> String {
     let recent = (0..six_months).contains(&age);
 
     let fmt = if recent { "%b %e %H:%M" } else { "%b %e  %Y" };
-    plib::locale::strftime(fmt, mtime).unwrap_or_else(|_| mtime.to_string())
+    plib::locale::strftime_bytes(fmt, mtime).unwrap_or_else(|_| mtime.to_string().into_bytes())
 }
 
 /// The default subformat of the listopt `T` conversion (POSIX pax EXTENDED
@@ -1390,10 +1390,11 @@ pub(crate) fn format_time_traditional(mtime: i64) -> String {
 /// and never traded against the time of day.
 const DEFAULT_TIME_SUBFORMAT: &str = "%b %e %H:%M %Y";
 
-/// Render `secs` through `subformat`, TZ- and LC_TIME-aware via strftime,
-/// falling back to the raw seconds if the subformat cannot be rendered.
-fn strftime_or_secs(secs: i64, subformat: &str) -> String {
-    plib::locale::strftime(subformat, secs).unwrap_or_else(|_| secs.to_string())
+/// Render `secs` through `subformat`, TZ- and LC_TIME-aware via strftime, in
+/// the encoding of LC_TIME, falling back to the raw seconds if the subformat
+/// cannot be rendered.
+fn strftime_or_secs(secs: i64, subformat: &str) -> Vec<u8> {
+    plib::locale::strftime_bytes(subformat, secs).unwrap_or_else(|_| secs.to_string().into_bytes())
 }
 
 #[cfg(test)]
@@ -2214,7 +2215,7 @@ mod tests {
         // The exact value is timezone-dependent (strftime via localtime_r), so
         // assert the shape the subformat asks for rather than a fixed UTC
         // instant. An ISO 8601 layout is now reachable as a `T` subformat.
-        let result = strftime_or_secs(1704067200, "%Y-%m-%dT%H:%M:%S");
+        let result = String::from_utf8(strftime_or_secs(1704067200, "%Y-%m-%dT%H:%M:%S")).unwrap();
         assert_eq!(result.len(), 19, "unexpected ISO length: {result}");
         assert_eq!(&result[4..5], "-");
         assert_eq!(&result[7..8], "-");
@@ -2225,7 +2226,8 @@ mod tests {
         );
 
         // The POSIX default subformat always carries a four-digit year.
-        let default = strftime_or_secs(1704067200, DEFAULT_TIME_SUBFORMAT);
+        let default =
+            String::from_utf8(strftime_or_secs(1704067200, DEFAULT_TIME_SUBFORMAT)).unwrap();
         assert!(
             default.ends_with("2023") || default.ends_with("2024"),
             "default subformat must end in the year: {default}"

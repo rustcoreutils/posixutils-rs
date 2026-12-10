@@ -15,7 +15,7 @@ use crate::{
 use std::{
     cmp::Ordering,
     ffi::{OsStr, OsString},
-    io,
+    io::{self, Write},
     os::unix::{
         ffi::OsStrExt,
         fs::{FileTypeExt, MetadataExt},
@@ -33,7 +33,7 @@ pub struct Entry {
     file_info: FileInfo,
     blocks: u64,
     time: SystemTime,
-    time_string: String,
+    time_string: Vec<u8>, // LC_TIME encoding, not necessarily UTF-8
 
     file_name_raw: OsString,   // Actual file name, might not be valid UTF-8
     file_name_display: String, // File name to be displayed
@@ -136,7 +136,7 @@ impl Entry {
             }
         };
 
-        let mut file_name_width = display_width(&file_name_display);
+        let mut file_name_width = plib::locale::str_display_width(&file_name_display);
         if suffix.is_some() {
             file_name_width += 1;
         }
@@ -341,8 +341,11 @@ impl Entry {
         //
         // As for the alignment, <number of links>, <size> or <device info>,
         // <date and time> are right-aligned and the rest are left-aligned.
-        println!(
-            "{}{}{} {:>num_links_width$}{}{} {:>file_size_width$} {:>time_width$} {}",
+        //
+        // The date is in the encoding of `LC_TIME`, not necessarily UTF-8, so the
+        // line is assembled as bytes and padded by display width.
+        let mut line = format!(
+            "{}{}{} {:>num_links_width$}{}{} {:>file_size_width$} ",
             inode_str,
             blocks_str,
             long_format_data.file_mode,
@@ -350,9 +353,18 @@ impl Entry {
             owner_name,
             group_name,
             file_info,
-            self.time_string,
-            file_name
-        );
+        )
+        .into_bytes();
+        let time_pad = time_width.saturating_sub(plib::locale::display_width(&self.time_string));
+        line.resize(line.len() + time_pad, b' ');
+        line.extend_from_slice(&self.time_string);
+        line.push(b' ');
+        line.extend_from_slice(file_name.as_bytes());
+        line.push(b'\n');
+        if let Err(e) = io::stdout().write_all(&line) {
+            plib::diag::write_error(&e);
+            std::process::exit(1);
+        }
     }
 
     /// Comparison key for sorting based on just the file name.
@@ -452,7 +464,7 @@ impl Entry {
             ),
         };
 
-        let time_width = self.time_string.chars().count();
+        let time_width = plib::locale::display_width(&self.time_string);
 
         LongFormatPadding {
             blocks_str_width,
@@ -746,27 +758,6 @@ fn get_system_time(
     Ok(time)
 }
 
-/// Display width of a string in terminal columns, summing libc `wcwidth` per character so
-/// East-Asian wide characters count as 2 and zero-width characters as 0. Requires `LC_CTYPE` to
-/// have been set. Non-printable characters (`wcwidth` < 0) count as 1 (they are normally already
-/// replaced by `?` under `-q`).
-fn display_width(s: &str) -> usize {
-    // `wcwidth` is not surfaced by the `libc` crate on all targets, so declare it directly.
-    extern "C" {
-        fn wcwidth(c: libc::wchar_t) -> libc::c_int;
-    }
-    s.chars()
-        .map(|c| {
-            let w = unsafe { wcwidth(c as libc::wchar_t) };
-            if w < 0 {
-                1
-            } else {
-                w as usize
-            }
-        })
-        .sum()
-}
-
 /// True if `path` carries an ACL (an "alternate access method") that says more than its mode;
 /// used to append the `+` flag to the `-l` mode string. When `path` is a symbolic link, `follow`
 /// picks whether the link itself or the file it names is asked.
@@ -798,7 +789,7 @@ fn collate_names(a: &OsStr, b: &OsStr) -> Ordering {
 fn get_time_and_time_string(
     metadata: &ftw::Metadata,
     file_time_option: &FileTimeOption,
-) -> io::Result<(SystemTime, String)> {
+) -> io::Result<(SystemTime, Vec<u8>)> {
     let time = get_system_time(metadata, file_time_option)?;
 
     // The recent-vs-old format is chosen relative to the *displayed* timestamp (so `-c`/`-u`
@@ -818,7 +809,7 @@ fn get_time_and_time_string(
         Ok(d) => d.as_secs() as i64,
         Err(e) => -(e.duration().as_secs() as i64),
     };
-    let time_string = plib::locale::strftime(dt_format, epoch_secs)?;
+    let time_string = plib::locale::strftime_bytes(dt_format, epoch_secs)?;
 
     Ok((time, time_string))
 }

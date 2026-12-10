@@ -156,13 +156,16 @@ fn print_verbose<W: Write>(
     let mtime = format_time_traditional(entry.mtime);
     let path = &entry.path;
 
-    // The fixed columns are text; the name and the link target are bytes, so
-    // the line is assembled rather than formatted in one go.
+    // The fixed columns are text; the date (in the encoding of LC_TIME), the
+    // name and the link target are bytes, so the line is assembled rather than
+    // formatted in one go.
     write!(
         writer,
-        "{} {:>3} {:>8} {:>8} {:>8} {} ",
-        mode_str, nlink, owner, group, size, mtime
+        "{} {:>3} {:>8} {:>8} {:>8} ",
+        mode_str, nlink, owner, group, size
     )?;
+    writer.write_all(&mtime)?;
+    writer.write_all(b" ")?;
     crate::escape::write_name(writer, path, crate::escape::stdout_style())?;
     write_link_suffix(writer, entry, linked_to)?;
     writer.write_all(b"\n")?;

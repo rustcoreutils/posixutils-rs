@@ -7,7 +7,7 @@
 // SPDX-License-Identifier: MIT
 //
 
-use plib::testing::{run_test_with_checker, run_test_with_checker_and_env, TestPlan};
+use plib::testing::{run_test_with_checker_and_env, TestPlan};
 
 // Pin name-asserting tests to the C locale so month/weekday names are
 // deterministic regardless of the developer's or CI's environment locale.
@@ -101,7 +101,7 @@ fn test_cal_basic_month_year() {
 #[test]
 fn test_cal_full_year() {
     // Display full year
-    cal_test_contains(&["2024"], &["January 2024", "December 2024"]);
+    cal_test_contains(&["2024"], &["2024", "January", "December"]);
 }
 
 #[test]
@@ -124,66 +124,16 @@ fn test_cal_september_1752_has_gap() {
 }
 
 #[test]
-fn test_cal_september_1752_no_day_3() {
-    // Day 3 should not appear in September 1752
-    // We check that " 3 " does not appear (with spaces to avoid matching "13", "23", "30")
-    let str_args: Vec<String> = vec!["9".to_string(), "1752".to_string()];
-
-    run_test_with_checker(
-        TestPlan {
-            cmd: String::from("cal"),
-            args: str_args,
-            stdin_data: String::new(),
-            expected_out: String::new(),
-            expected_err: String::new(),
-            expected_exit_code: 0,
-        },
-        |_, output| {
-            let stdout = String::from_utf8_lossy(&output.stdout);
-            // Check days 3-13 don't exist as standalone day numbers
-            // Skip header lines and check day rows
-            let lines: Vec<&str> = stdout.lines().collect();
-            for line in lines.iter().skip(2) {
-                // Parse day numbers from this line
-                for token in line.split_whitespace() {
-                    if let Ok(day) = token.parse::<u32>() {
-                        assert!(
-                            !(3..=13).contains(&day),
-                            "Day {} should not exist in September 1752",
-                            day
-                        );
-                    }
-                }
-            }
-        },
-    );
-}
-
-#[test]
-fn test_cal_september_1752_day_count() {
-    // September 1752 should have exactly 19 days (1, 2, 14-30)
-    let str_args: Vec<String> = vec!["9".to_string(), "1752".to_string()];
-
-    run_test_with_checker(
-        TestPlan {
-            cmd: String::from("cal"),
-            args: str_args,
-            stdin_data: String::new(),
-            expected_out: String::new(),
-            expected_err: String::new(),
-            expected_exit_code: 0,
-        },
-        |_, output| {
-            let stdout = String::from_utf8_lossy(&output.stdout);
-            // Count numeric day values (skip month name and day headers)
-            let day_count: usize = stdout
-                .lines()
-                .skip(2)
-                .flat_map(|line| line.split_whitespace())
-                .filter(|s| s.parse::<u32>().is_ok())
-                .count();
-            assert_eq!(day_count, 19, "September 1752 should have 19 days");
-        },
+fn test_cal_september_1752_exact() {
+    // Days 3-13 never happened; 2 is a Wednesday and 14 the next day.
+    cal_test_exact(
+        &["9", "1752"],
+        "   September 1752
+Su Mo Tu We Th Fr Sa
+       1  2 14 15 16
+17 18 19 20 21 22 23
+24 25 26 27 28 29 30
+",
     );
 }
 
@@ -239,38 +189,90 @@ fn test_cal_feb_2023_no_leap() {
 }
 
 // ============================================================================
-// Day-of-week verification tests
+// Day-of-week and exact layout
 // ============================================================================
+
+/// `cal ARGS` in the C locale must print exactly `expected`.
+fn cal_test_exact(args: &[&str], expected: &str) {
+    let args: Vec<String> = args.iter().map(|s| s.to_string()).collect();
+    let output = plib::testing::run_test_base_with_env("cal", &args, b"", C_LOCALE);
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(String::from_utf8_lossy(&output.stdout), expected);
+}
 
 #[test]
 fn test_cal_jan_1_year_1_saturday() {
-    // January 1, year 1 should be Saturday (last column)
-    let str_args: Vec<String> = vec!["1".to_string(), "1".to_string()];
-
-    run_test_with_checker(
-        TestPlan {
-            cmd: String::from("cal"),
-            args: str_args,
-            stdin_data: String::new(),
-            expected_out: String::new(),
-            expected_err: String::new(),
-            expected_exit_code: 0,
-        },
-        |_, output| {
-            let stdout = String::from_utf8_lossy(&output.stdout);
-            let lines: Vec<&str> = stdout.lines().collect();
-            // Day 1 should be on Saturday (last column in first data row)
-            if lines.len() > 2 {
-                let first_week = lines[2];
-                // Check that "1" appears at the end (Saturday position)
-                assert!(
-                    first_week.trim().ends_with("1"),
-                    "Jan 1, year 1 should be Saturday. Got: '{}'",
-                    first_week
-                );
-            }
-        },
+    // The Julian calendar, proleptic back to year 1: 1 January 1 is a Saturday.
+    cal_test_exact(
+        &["1", "1"],
+        "     January 1
+Su Mo Tu We Th Fr Sa
+                   1
+ 2  3  4  5  6  7  8
+ 9 10 11 12 13 14 15
+16 17 18 19 20 21 22
+23 24 25 26 27 28 29
+30 31
+",
     );
+}
+
+#[test]
+fn test_cal_month_exact() {
+    // The title centered over the 20 columns, no trailing blanks.
+    cal_test_exact(
+        &["2", "2026"],
+        "   February 2026
+Su Mo Tu We Th Fr Sa
+ 1  2  3  4  5  6  7
+ 8  9 10 11 12 13 14
+15 16 17 18 19 20 21
+22 23 24 25 26 27 28
+",
+    );
+}
+
+#[test]
+fn test_cal_year_exact() {
+    // Three months to a row under the centered year; a row is as tall as its
+    // tallest month.
+    cal_test_exact(&["2026"], include_str!("year2026.txt"));
+}
+
+#[test]
+fn test_cal_small_lone_operand_is_a_year() {
+    // POSIX APPLICATION USAGE: `cal 83` refers to A.D. 83.
+    let args = vec!["12".to_string()];
+    let output = plib::testing::run_test_base_with_env("cal", &args, b"", C_LOCALE);
+    let out = String::from_utf8_lossy(&output.stdout);
+    assert_eq!(out.lines().next().map(str::trim), Some("12"), "{out}");
+    assert!(out.contains("December"), "{out}");
+}
+
+#[test]
+fn test_cal_no_operands_is_the_current_month() {
+    let output = plib::testing::run_test_base_with_env("cal", &[], b"", C_LOCALE);
+    assert!(output.status.success(), "{output:?}");
+    let out = String::from_utf8_lossy(&output.stdout);
+    // This workspace's own date: the same clock and TZ rules on every host.
+    let date = std::process::Command::new(plib::testing::get_binary_path("date"))
+        .arg("+%B %Y")
+        .env("LC_ALL", "C")
+        .output()
+        .expect("run date");
+    let today = String::from_utf8_lossy(&date.stdout);
+    // `date` and `cal` read the clock moments apart; a month boundary in
+    // between is the only way these can differ.
+    assert_eq!(
+        out.lines().next().map(str::trim),
+        Some(today.trim()),
+        "{out}"
+    );
+}
+
+#[test]
+fn test_cal_write_error() {
+    plib::testing::assert_write_error_on_full_device("cal", &["2026"], b"", 1);
 }
 
 // ============================================================================
@@ -314,13 +316,13 @@ fn test_cal_non_numeric_year() {
 #[test]
 fn test_cal_year_1_minimum() {
     // Year 1 (minimum valid year)
-    cal_test_contains(&["1"], &["January 1", "December 1"]);
+    cal_test_contains(&["1"], &["January", "December"]);
 }
 
 #[test]
 fn test_cal_year_9999_maximum() {
     // Year 9999 (maximum valid year)
-    cal_test_contains(&["9999"], &["January 9999", "December 9999"]);
+    cal_test_contains(&["9999"], &["9999", "January", "December"]);
 }
 
 // ============================================================================
@@ -411,4 +413,99 @@ fn test_cal_lc_time_french_month_name() {
             );
         },
     );
+}
+
+// ============================================================================
+// Non-UTF-8 LC_TIME: names are written in the locale's own encoding
+// ============================================================================
+
+/// `cal ARGS` under the French ISO-8859-1 locale, or `None` where the
+/// platform has no POSIX locale names.
+fn cal_latin1(args: &[&str]) -> Option<Vec<u8>> {
+    let env = plib::testing::latin1_french_locale()?;
+    let pairs: Vec<(&str, &str)> = env.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+    let args: Vec<String> = args.iter().map(|s| s.to_string()).collect();
+    let output = plib::testing::run_test_base_with_env("cal", &args, b"", &pairs);
+    assert!(output.status.success(), "cal failed: {output:?}");
+    Some(output.stdout)
+}
+
+fn contains(haystack: &[u8], needle: &[u8]) -> bool {
+    haystack.windows(needle.len()).any(|w| w == needle)
+}
+
+#[test]
+fn test_cal_latin1_year_grid_is_aligned() {
+    // f\xe9vrier is seven columns in seven bytes: centered as such, and
+    // every line of the year stays within 3 * 20 + 2 * 2 columns.
+    let Some(out) = cal_latin1(&["2026"]) else {
+        return;
+    };
+    for line in out.split(|&b| b == b'\n') {
+        assert!(line.len() <= 64, "{:?}", String::from_utf8_lossy(line));
+        assert!(!line.ends_with(b" "), "{:?}", String::from_utf8_lossy(line));
+    }
+    // Each name centered in 20 columns, a 2-column gutter between months.
+    let titles = [
+        &b"      janvier       "[..],
+        b"  ",
+        b"      f\xe9vrier       ",
+        b"  ",
+        b"        mars",
+    ]
+    .concat();
+    assert!(
+        contains(&out, &titles),
+        "{:?}",
+        String::from_utf8_lossy(&out)
+    );
+}
+
+#[test]
+fn test_cal_latin1_month_names_are_not_replaced_by_english() {
+    for (month, name) in [
+        ("2", &b"f\xe9vrier"[..]),
+        ("8", b"ao\xfbt"),
+        ("12", b"d\xe9cembre"),
+    ] {
+        let Some(out) = cal_latin1(&[month, "2026"]) else {
+            return;
+        };
+        assert!(
+            contains(&out, name),
+            "month {month}: expected the Latin-1 name, got {:?}",
+            String::from_utf8_lossy(&out)
+        );
+    }
+}
+
+// ============================================================================
+// Operand diagnostics name the operand as POSIX reads it
+// ============================================================================
+
+fn cal_stderr(args: &[&str]) -> String {
+    let args: Vec<String> = args.iter().map(|s| s.to_string()).collect();
+    let output = plib::testing::run_test_base_with_env("cal", &args, b"", C_LOCALE);
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert!(output.stdout.is_empty(), "{output:?}");
+    String::from_utf8_lossy(&output.stderr).into_owned()
+}
+
+#[test]
+fn test_cal_lone_operand_is_diagnosed_as_the_year() {
+    for arg in ["0", "10000", "x"] {
+        let err = cal_stderr(&[arg]);
+        assert!(
+            err.starts_with("cal: ") && err.contains("year") && !err.contains("MONTH"),
+            "cal {arg}: {err}"
+        );
+    }
+}
+
+#[test]
+fn test_cal_bad_month_and_year_operands_are_named() {
+    assert!(cal_stderr(&["13", "2024"]).contains("month"));
+    assert!(cal_stderr(&["abc", "2024"]).contains("month"));
+    assert!(cal_stderr(&["1", "0"]).contains("year"));
+    assert!(cal_stderr(&["1", "xyz"]).contains("year"));
 }

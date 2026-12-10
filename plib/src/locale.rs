@@ -695,6 +695,19 @@ pub fn strftime_bytes(fmt: &str, epoch_secs: i64) -> io::Result<Vec<u8>> {
     crate::timefmt::format_time(fmt, epoch_secs, false).map(String::into_bytes)
 }
 
+/// The number of terminal columns the characters of `text` occupy: the sum
+/// of [`wcwidth_char`] over its Unicode characters, where a character
+/// `wcwidth` calls unprintable counts as one column.
+///
+/// For text that is already Unicode, such as a name decoded for display:
+/// unlike [`display_width`], it does not re-read the bytes under
+/// `LC_CTYPE`, so in the C locale a CJK character is one column, not three.
+pub fn str_display_width(text: &str) -> usize {
+    text.chars()
+        .map(|c| usize::try_from(wcwidth_char(c)).unwrap_or(1))
+        .sum()
+}
+
 /// The number of terminal columns `bytes` occupy under the current
 /// `LC_CTYPE`: the sum of [`wcwidth_char`] over its characters, where a
 /// byte that does not decode, or a character `wcwidth` calls unprintable,
@@ -1351,6 +1364,15 @@ mod unix_tests {
         assert_eq!(display_width(b"f\xe9vrier"), 7);
         assert_eq!(display_width(b"Feb"), 3);
         assert_eq!(display_width(b""), 0);
+    }
+
+    #[test]
+    fn str_display_width_counts_characters_not_bytes() {
+        let _guard = crate::locale_test_lock();
+        // The C locale: wcwidth calls each CJK character unprintable, one
+        // column; display_width would count its three bytes.
+        assert_eq!(str_display_width("日本"), 2);
+        assert_eq!(str_display_width("zz"), 2);
     }
 
     #[test]

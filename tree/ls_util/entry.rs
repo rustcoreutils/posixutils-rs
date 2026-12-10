@@ -136,7 +136,7 @@ impl Entry {
             }
         };
 
-        let mut file_name_width = plib::locale::display_width(file_name_display.as_bytes());
+        let mut file_name_width = plib::locale::str_display_width(&file_name_display);
         if suffix.is_some() {
             file_name_width += 1;
         }

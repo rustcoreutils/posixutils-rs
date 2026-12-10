@@ -1324,3 +1324,26 @@ fn test_ls_l_latin1_month_name() {
         String::from_utf8_lossy(&output.stdout)
     );
 }
+
+// File-name widths come from the name's Unicode characters, not from its
+// bytes re-read under LC_CTYPE: in the C locale 日本 is two columns (one
+// per character), so `-C` pads it no wider than "zz".
+#[test]
+fn test_ls_c_name_width_counts_characters() {
+    let test_dir = format!("{}/test_ls_c_name_width", env!("CARGO_TARGET_TMPDIR"));
+    let _ = fs::remove_dir_all(&test_dir);
+    fs::create_dir(&test_dir).unwrap();
+    fs::File::create(format!("{test_dir}/日本")).unwrap();
+    fs::File::create(format!("{test_dir}/zz")).unwrap();
+
+    let output = plib::testing::run_test_base_with_env(
+        "ls",
+        &["-C".to_string(), test_dir.clone()],
+        b"",
+        &[("LC_ALL", "C"), ("COLUMNS", "80")],
+    );
+    fs::remove_dir_all(&test_dir).unwrap();
+
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "zz  日本\n");
+}

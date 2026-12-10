@@ -78,7 +78,7 @@ struct Args {
 // encoding of LC_TIME, not necessarily UTF-8.
 fn fmt_timestamp(ts: libc::time_t) -> Vec<u8> {
     // No-op where time_t is i64 (Linux/macOS), a widening on 32-bit time_t
-    // targets; mirrors plib::locale::strftime's own handling.
+    // targets; mirrors plib::locale::strftime_bytes's own handling.
     #[allow(clippy::useless_conversion)]
     let secs = i64::from(ts);
     plib::locale::strftime_bytes("%b %e %H:%M", secs).unwrap_or_default()

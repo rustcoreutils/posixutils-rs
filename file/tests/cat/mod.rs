@@ -225,3 +225,64 @@ fn cat_stops_at_the_first_write_error() {
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert_eq!(stderr.matches("write error").count(), 1, "{stderr}");
 }
+
+/// `sh -c SCRIPT` with the file-size limit at 64 KiB, so a cat that copies a
+/// file into itself is stopped instead of filling the disk.
+#[cfg(unix)]
+fn cat_in_capped_shell(script: &str, file: &std::path::Path) -> std::process::Output {
+    std::process::Command::new("sh")
+        .args(["-c", &format!("ulimit -f 128; {script}"), "sh"])
+        .arg(file)
+        .env("CAT", plib::testing::get_binary_path("cat"))
+        .env("LC_ALL", "C")
+        .output()
+        .expect("run sh")
+}
+
+/// POSIX STDOUT: if standard output is a regular file that is also an
+/// input, "the implementation may treat this as an error". Copying it would
+/// append the file to itself until the disk filled.
+#[cfg(unix)]
+#[test]
+fn cat_refuses_an_input_that_is_the_output() {
+    let dir = tempdir().unwrap();
+    let f = dir.path().join("f");
+    for script in [
+        r#""$CAT" "$1" >> "$1""#,
+        r#""$CAT" < "$1" >> "$1""#,
+        r#""$CAT" - < "$1" >> "$1""#,
+    ] {
+        fs::write(&f, "x\n").unwrap();
+        let output = cat_in_capped_shell(script, &f);
+        assert_eq!(output.status.code(), Some(1), "{script}: {output:?}");
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains("input file is output file"),
+            "{script}: {output:?}"
+        );
+        assert_eq!(fs::read(&f).unwrap(), b"x\n", "{script}");
+    }
+}
+
+/// The other operands are still copied, and an input already read to its
+/// end (here, emptied by the shell's truncation) is no error: nothing of it
+/// remains to be copied onto itself.
+#[cfg(unix)]
+#[test]
+fn cat_same_file_check_spares_other_operands_and_empty_input() {
+    let dir = tempdir().unwrap();
+    let (f, g) = (dir.path().join("f"), dir.path().join("g"));
+    fs::write(&g, "g\n").unwrap();
+
+    fs::write(&f, "x\n").unwrap();
+    let output = cat_in_capped_shell(
+        &format!(r#""$CAT" {} "$1" {} >> "$1""#, g.display(), g.display()),
+        &f,
+    );
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert_eq!(fs::read(&f).unwrap(), b"x\ng\ng\n");
+
+    fs::write(&f, "x\n").unwrap();
+    let output = cat_in_capped_shell(r#""$CAT" "$1" > "$1""#, &f);
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    assert_eq!(fs::read(&f).unwrap(), b"");
+}

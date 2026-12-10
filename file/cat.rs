@@ -12,7 +12,6 @@ use std::path::{Path, PathBuf};
 
 use clap::Parser;
 use gettextrs::gettext;
-use plib::io::input_stream;
 use plib::BUFSZ;
 
 #[derive(Parser)]
@@ -84,6 +83,33 @@ fn render_into(out: &mut Vec<u8>, data: &[u8], render: Render) {
     }
 }
 
+/// An open input operand: a file, or standard input for `-`. Concrete
+/// rather than a `Box<dyn Read>`, so its descriptor can be compared with
+/// standard output's.
+enum Input {
+    File(std::fs::File),
+    Stdin(io::StdinLock<'static>),
+}
+
+impl Read for Input {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        match self {
+            Input::File(f) => f.read(buf),
+            Input::Stdin(s) => s.read(buf),
+        }
+    }
+}
+
+/// Open `pathname`, or take standard input for `-`. Standard input is never
+/// closed and reopened, so each `-` continues where the last one stopped.
+fn input_stream(pathname: &Path) -> io::Result<Input> {
+    if pathname.as_os_str() == "-" {
+        Ok(Input::Stdin(io::stdin().lock()))
+    } else {
+        std::fs::File::open(pathname).map(Input::File)
+    }
+}
+
 /// Why an operand was not copied in full. Both are diagnosed where they
 /// happen: an input failure names the operand, an output failure standard
 /// output.
@@ -94,15 +120,63 @@ enum Failure {
     Output,
 }
 
-/// Copy one input file to standard output.
-fn cat_file(pathname: &Path, render: Render) -> Result<(), Failure> {
-    let mut file = match input_stream(pathname, true) {
+/// The device and inode of standard output, when it is a regular file: the
+/// one kind of output an input can be copied onto.
+#[cfg(unix)]
+fn regular_stdout_id() -> Option<(u64, u64)> {
+    use std::os::fd::AsFd;
+    use std::os::unix::fs::MetadataExt;
+    let out = std::fs::File::from(io::stdout().as_fd().try_clone_to_owned().ok()?);
+    let meta = out.metadata().ok()?;
+    meta.is_file().then(|| (meta.dev(), meta.ino()))
+}
+
+/// Whether `fd`, an input, is the regular file standard output is, with
+/// bytes left to read. POSIX STDOUT lets cat "treat this as an error": the
+/// copy would append the file to itself without end. An input already at its
+/// end -- `cat f > f`, where the shell emptied f -- has nothing to copy and is
+/// no error, as in GNU cat.
+#[cfg(unix)]
+fn is_unread_output(fd: std::os::fd::BorrowedFd<'_>, stdout_id: Option<(u64, u64)>) -> bool {
+    use std::io::Seek;
+    use std::os::unix::fs::MetadataExt;
+    let Some(out) = stdout_id else {
+        return false;
+    };
+    // A duplicate shares the open file description, and with it the offset.
+    let Ok(mut input) = fd.try_clone_to_owned().map(std::fs::File::from) else {
+        return false;
+    };
+    let Ok(meta) = input.metadata() else {
+        return false;
+    };
+    (meta.dev(), meta.ino()) == out && input.stream_position().is_ok_and(|pos| pos < meta.len())
+}
+
+/// Copy one input file to standard output; `stdout_id` is
+/// [`regular_stdout_id`].
+fn cat_file(pathname: &Path, render: Render, stdout_id: Option<(u64, u64)>) -> Result<(), Failure> {
+    let mut file = match input_stream(pathname) {
         Ok(f) => f,
         Err(e) => {
             plib::diag::error_path(pathname, &plib::diag::io_error_text(&e));
             return Err(Failure::Input);
         }
     };
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsFd;
+        let unread_output = match &file {
+            Input::File(f) => is_unread_output(f.as_fd(), stdout_id),
+            Input::Stdin(s) => is_unread_output(s.as_fd(), stdout_id),
+        };
+        if unread_output {
+            plib::diag::error_path(pathname, &gettext("input file is output file"));
+            return Err(Failure::Input);
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = stdout_id;
     let mut buffer = [0; BUFSZ];
     let stdout = io::stdout();
     let mut handle = stdout.lock();
@@ -154,10 +228,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         ends: args.show_ends,
     };
 
+    #[cfg(unix)]
+    let stdout_id = regular_stdout_id();
+    #[cfg(not(unix))]
+    let stdout_id = None;
+
     let mut exit_code = 0;
 
     for filename in &args.files {
-        match cat_file(filename, render) {
+        match cat_file(filename, render, stdout_id) {
             Ok(()) => {}
             Err(Failure::Input) => exit_code = 1,
             // Writing the rest would only repeat the diagnostic, or append

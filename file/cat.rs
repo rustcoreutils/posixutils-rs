@@ -12,7 +12,6 @@ use std::path::{Path, PathBuf};
 
 use clap::Parser;
 use gettextrs::gettext;
-use plib::BUFSZ;
 
 #[derive(Parser)]
 #[command(version, about = gettext("cat - concatenate and print files"))]
@@ -34,6 +33,10 @@ struct Args {
     #[arg(help = gettext("Files to read as input. Use '-' or no-args for stdin"))]
     files: Vec<PathBuf>,
 }
+
+/// Bytes read and written at a time: GNU cat's size, large enough that the
+/// per-call cost of a read and a write is lost in the copying.
+const COPY_BUFSZ: usize = 128 * 1024;
 
 /// How bytes are written out.
 #[derive(Clone, Copy)]
@@ -177,7 +180,7 @@ fn cat_file(pathname: &Path, render: Render, stdout_id: Option<(u64, u64)>) -> R
     }
     #[cfg(not(unix))]
     let _ = stdout_id;
-    let mut buffer = [0; BUFSZ];
+    let mut buffer = vec![0; COPY_BUFSZ];
     let stdout = io::stdout();
     let mut handle = stdout.lock();
     let mut rendered = Vec::new();
@@ -186,6 +189,7 @@ fn cat_file(pathname: &Path, render: Render, stdout_id: Option<(u64, u64)>) -> R
         let n_read = match file.read(&mut buffer[..]) {
             Ok(0) => break,
             Ok(n) => n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
             Err(e) => {
                 plib::diag::error_path(pathname, &plib::diag::io_error_text(&e));
                 return Err(Failure::Input);

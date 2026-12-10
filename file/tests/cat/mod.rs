@@ -286,3 +286,24 @@ fn cat_same_file_check_spares_other_operands_and_empty_input() {
     assert_eq!(output.status.code(), Some(0), "{output:?}");
     assert_eq!(fs::read(&f).unwrap(), b"");
 }
+
+/// A file several buffers long, of every byte value, is copied byte for
+/// byte, with and without -u, from a file operand and from standard input.
+#[test]
+fn cat_copies_a_large_binary_file_exactly() {
+    let dir = tempdir().unwrap();
+    let f = dir.path().join("big");
+    // 3 MiB plus an odd tail, so no read lines up with the end.
+    let body: Vec<u8> = (0..(3 << 20) + 12_345u32)
+        .map(|n| (n.wrapping_mul(2_654_435_761) >> 13) as u8)
+        .collect();
+    fs::write(&f, &body).unwrap();
+    let path = f.to_str().unwrap();
+    cat_test_bytes(&[path], b"", &body);
+    cat_test_bytes(&["-u", path], b"", &body);
+    // Standard input arrives a KiB at a time with a pause between, so a
+    // smaller piece of it keeps the test fast; it still outgrows a pipe.
+    let piece = &body[..200 * 1024];
+    cat_test_bytes(&[], piece, piece);
+    cat_test_bytes(&["-u", "-"], piece, piece);
+}

@@ -17,8 +17,9 @@
 //! - `strings` — [`isprint`] decides what counts as a printable byte under
 //!   the current `LC_CTYPE`; replaces the previous `char::is_whitespace`
 //!   heuristic (which incorrectly accepted `\n`).
-//! - `ar` `-tv` — [`strftime`] formats archive member mtimes under `LC_TIME`
-//!   and `TZ`, replacing chrono's locale-blind UTC formatter.
+//! - `ar`, `at`, `batch`, `cal`, `ls`, `pax`, `vi`, `who` — [`strftime_bytes`]
+//!   formats dates under `LC_TIME` and `TZ`, in the locale's own encoding, and
+//!   [`display_width`] measures them.
 //! - `nm` — [`strcoll`] enables the default symbol-name sort to follow
 //!   `LC_COLLATE` (consumed when nm's sort lands).
 //!
@@ -46,7 +47,7 @@
 //!
 //! Every public function splits ASCII from the rest the same way on both
 //! platforms; only the private helpers that answer each half are per-platform.
-//! [`strftime`] formats with [`crate::timefmt`]: `TZ` as the C runtime reads
+//! [`strftime_bytes`] formats with [`crate::timefmt`]: `TZ` as the C runtime reads
 //! it, and the POSIX locale's names, `LC_TIME` having no Windows meaning.
 
 use std::ffi::CString;
@@ -694,13 +695,6 @@ pub fn strftime_bytes(fmt: &str, epoch_secs: i64) -> io::Result<Vec<u8>> {
     crate::timefmt::format_time(fmt, epoch_secs, false).map(String::into_bytes)
 }
 
-/// [`strftime_bytes`] as a `String`, failing with `InvalidData` when the
-/// locale's encoding made the result something other than UTF-8.
-pub fn strftime(fmt: &str, epoch_secs: i64) -> io::Result<String> {
-    String::from_utf8(strftime_bytes(fmt, epoch_secs)?)
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
-}
-
 /// The number of terminal columns `bytes` occupy under the current
 /// `LC_CTYPE`: the sum of [`wcwidth_char`] over its characters, where a
 /// byte that does not decode, or a character `wcwidth` calls unprintable,
@@ -1331,16 +1325,16 @@ mod unix_tests {
 
     #[test]
     fn strftime_year_at_epoch() {
-        let s = strftime("%Y", 0).unwrap();
+        let s = strftime_bytes("%Y", 0).unwrap();
         // Unix epoch is 1970 in any sane timezone; the year string must
         // contain "1970" or "1969" (in negative-UTC timezones the local
         // date wraps back). Either is acceptable.
-        assert!(s == "1970" || s == "1969", "got {}", s);
+        assert!(s == b"1970" || s == b"1969", "got {s:?}");
     }
 
     #[test]
     fn strftime_nul_in_format_errors() {
-        assert!(strftime("%Y\0%m", 0).is_err());
+        assert!(strftime_bytes("%Y\0%m", 0).is_err());
     }
 
     #[test]

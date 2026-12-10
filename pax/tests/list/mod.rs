@@ -696,3 +696,48 @@ fn test_list_write_error_on_full_device() {
     plib::testing::assert_write_error_message_on_full_device("pax", &["-f", archive], b"", 1);
     plib::testing::assert_write_error_message_on_full_device("pax", &["-v", "-f", archive], b"", 1);
 }
+
+// LC_TIME names are written in the locale's own encoding: under a Latin-1
+// locale a February member lists as f\xe9vr. in both the -v listing and the
+// listopt %T conversion, not as raw seconds.
+#[test]
+fn test_list_latin1_month_name() {
+    let Some(locale) = plib::testing::latin1_french_locale() else {
+        return;
+    };
+    let temp = TempDir::new().unwrap();
+    let src_dir = temp.path().join("source");
+    let archive = temp.path().join("test.tar");
+    fs::create_dir(&src_dir).unwrap();
+    let file = src_dir.join("feb.txt");
+    fs::write(&file, b"payload").unwrap();
+    // 2020-02-15 12:00 UTC.
+    set_mtime(&file, unix_time(1_581_768_000, 0));
+    let output = run_pax_in_dir(
+        &[
+            "-w",
+            "-x",
+            "ustar",
+            "-f",
+            archive.to_str().unwrap(),
+            "feb.txt",
+        ],
+        &src_dir,
+    );
+    assert_success(&output, "pax write");
+
+    let mut vars: Vec<(&str, &str)> = vec![("TZ", "UTC")];
+    vars.extend(locale.iter().map(|(k, v)| (k.as_str(), v.as_str())));
+    for args in [
+        &["-v", "-f", archive.to_str().unwrap()][..],
+        &["-o", "listopt=%T %n", "-f", archive.to_str().unwrap()],
+    ] {
+        let output = run_pax_with_env(args, &vars);
+        assert_success(&output, "pax list");
+        assert!(
+            output.stdout.windows(4).any(|w| w == b"f\xe9vr"),
+            "{args:?}: {:?}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+    }
+}

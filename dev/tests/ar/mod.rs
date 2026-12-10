@@ -598,7 +598,7 @@ fn abbreviated_months(locale: &str) -> Option<Vec<String>> {
     (months.len() == 12).then_some(months)
 }
 
-// `ar -tv` renders the member date through `plib::locale::strftime` with
+// `ar -tv` renders the member date through `plib::locale::strftime_bytes` with
 // "%b %e %H:%M %Y". `%b` is the one locale-sensitive conversion in that format,
 // so LC_TIME selects the month name. `test_ar_tv_date_uses_mtime_not_age` pins
 // TZ and the year but no LC_*, which is the gap this closes.
@@ -677,6 +677,47 @@ fn test_ar_tv_date_follows_lc_time() {
     assert_ne!(
         in_c, localized,
         "LC_TIME must change the rendering, not just be accepted"
+    );
+}
+
+// LC_TIME names are written in the locale's own encoding: under a Latin-1
+// locale `ar -tv` dates a February member f\xe9vr., not with an empty field.
+#[test]
+fn test_ar_tv_latin1_month_name() {
+    use std::io::Write;
+    use std::time::{Duration, SystemTime};
+
+    let Some(locale) = plib::testing::latin1_french_locale() else {
+        return;
+    };
+    let dir = plib::tmp::TempDir::new().unwrap();
+    let f = dir.path().join("member.txt");
+    {
+        let mut file = fs::File::create(&f).unwrap();
+        file.write_all(b"payload").unwrap();
+        // 2020-02-15 12:00 UTC.
+        file.set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(1_581_768_000))
+            .unwrap();
+    }
+    let arc = dir.path().join("a.a");
+    assert!(std::process::Command::new(env!("CARGO_BIN_EXE_ar"))
+        .args(["-r", "-c", arc.to_str().unwrap(), f.to_str().unwrap()])
+        .output()
+        .expect("run ar -r")
+        .status
+        .success());
+
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_ar"))
+        .args(["-t", "-v", arc.to_str().unwrap()])
+        .env("TZ", "UTC")
+        .envs(locale.iter().map(|(k, v)| (k.as_str(), v.as_str())))
+        .output()
+        .expect("run ar -t -v");
+    assert!(out.status.success(), "{out:?}");
+    assert!(
+        out.stdout.windows(4).any(|w| w == b"f\xe9vr"),
+        "{:?}",
+        String::from_utf8_lossy(&out.stdout)
     );
 }
 

@@ -714,7 +714,8 @@ pub fn str_display_width(text: &str) -> usize {
 /// counts as one column.
 pub fn display_width(bytes: &[u8]) -> usize {
     if bytes.is_ascii() {
-        return bytes.len();
+        // wcwidth gives NUL no width, as the decoding path below finds.
+        return bytes.iter().filter(|&&b| b != 0).count();
     }
     let mut decoder = MbDecoder::new();
     let mut width: usize = decoder
@@ -1364,6 +1365,7 @@ mod unix_tests {
         assert_eq!(display_width(b"f\xe9vrier"), 7);
         assert_eq!(display_width(b"Feb"), 3);
         assert_eq!(display_width(b""), 0);
+        assert_eq!(display_width(b"a\0"), 1, "NUL takes no column");
     }
 
     #[test]

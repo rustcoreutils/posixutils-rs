@@ -391,6 +391,60 @@ pub fn utf8_locale() -> Option<String> {
     }
 }
 
+/// The environment that selects a French locale in ISO-8859-1, whose
+/// `LC_TIME` names are not UTF-8 (`f\xe9vrier`, `ao\xfbt`, `d\xe9cembre`),
+/// for tests that a utility writes such names byte for byte.
+///
+/// - Linux: the locale is compiled once, by the system's `localedef`, into
+///   `<target>/<profile>/test-locales`, and selected through `LOCPATH`. A
+///   host that cannot compile it fails the test: few hosts install a
+///   non-UTF-8 locale, so a test that skipped without one would never run.
+/// - macOS: the system ships `fr_FR.ISO8859-1`; missing, the test fails.
+/// - Other systems: `None`. Windows gives a POSIX locale name no meaning.
+pub fn latin1_french_locale() -> Option<Vec<(String, String)>> {
+    #[cfg(target_os = "linux")]
+    {
+        const NAME: &str = "fr_FR.ISO-8859-1";
+        let dir = binary_dir().join("test-locales");
+        let target = dir.join(NAME);
+        if !target.join("LC_TIME").exists() {
+            std::fs::create_dir_all(&dir).expect("create the test-locales directory");
+            // Concurrent test binaries may race here: each compiles into its
+            // own directory, and the first rename wins.
+            let staging = dir.join(format!("{NAME}.{}", std::process::id()));
+            let status = Command::new("localedef")
+                .args(["-i", "fr_FR", "-f", "ISO-8859-1"])
+                .arg(&staging)
+                .stdout(Stdio::null())
+                .status()
+                .expect("run localedef to build fr_FR.ISO-8859-1");
+            // localedef exits 1 for warnings with the locale written.
+            assert!(
+                staging.join("LC_TIME").exists(),
+                "localedef -i fr_FR -f ISO-8859-1 failed ({status}); \
+                 install the glibc locale sources (/usr/share/i18n)"
+            );
+            if std::fs::rename(&staging, &target).is_err() {
+                let _ = std::fs::remove_dir_all(&staging);
+            }
+        }
+        Some(vec![
+            ("LOCPATH".to_string(), dir.to_string_lossy().into_owned()),
+            ("LC_ALL".to_string(), NAME.to_string()),
+        ])
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let name =
+            locale_matching(&["fr_FR.ISO8859-1"]).expect("macOS ships the fr_FR.ISO8859-1 locale");
+        Some(vec![("LC_ALL".to_string(), name)])
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        None
+    }
+}
+
 /// The text a utility reports when it cannot open `path`, which must not
 /// exist: the system's own words for the failed open, as
 /// [`crate::diag::io_error_text`] gives them. They differ between systems

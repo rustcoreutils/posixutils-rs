@@ -50,7 +50,6 @@
 //! it, and the POSIX locale's names, `LC_TIME` having no Windows meaning.
 
 use std::ffi::CString;
-#[cfg(unix)]
 use std::io;
 #[cfg(windows)]
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -621,16 +620,21 @@ pub fn strcoll_bytes(a: &[u8], b: &[u8]) -> std::cmp::Ordering {
     cmp.cmp(&0)
 }
 
-/// Format a unix epoch timestamp using libc `strftime(3)`.
+/// Format a unix epoch timestamp using libc `strftime(3)`, as the bytes it
+/// writes.
 ///
 /// `fmt` is the strftime conversion string (e.g. `"%b %e %H:%M %Y"`). The
 /// time is interpreted in the local timezone via `localtime_r(3)`, so `TZ`
 /// (and `LC_TIME` for month/day names) take effect.
 ///
-/// Returns an `io::Error` if `fmt` contains an interior NUL byte or if
-/// `localtime_r` reports failure.
+/// The result is in the encoding of the current locale, which need not be
+/// UTF-8: `février` is `f\xe9vrier` under `fr_FR.ISO-8859-1`. Write it out
+/// as it is; measure it with [`display_width`].
+///
+/// Returns an `io::Error` if `fmt` contains an interior NUL byte, if
+/// `localtime_r` reports failure, or if the result exceeds 64 KiB.
 #[cfg(unix)]
-pub fn strftime(fmt: &str, epoch_secs: i64) -> io::Result<String> {
+pub fn strftime_bytes(fmt: &str, epoch_secs: i64) -> io::Result<Vec<u8>> {
     let cfmt = CString::new(fmt).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
 
     // SAFETY: tm is a POD struct that we initialize via localtime_r; the
@@ -653,11 +657,14 @@ pub fn strftime(fmt: &str, epoch_secs: i64) -> io::Result<String> {
         ));
     }
 
-    // libc strftime writes up to `maxsize - 1` bytes plus a NUL; if the
-    // output exactly fills the buffer it can return 0 and leave the buffer
-    // contents unspecified. Start with a generous buffer; grow on 0 return.
+    // strftime returns 0 both when the buffer is too small and when the
+    // result is legitimately empty (`%p` in a locale without AM/PM). Tell
+    // them apart with a sentinel first byte: any success, an empty one
+    // included, writes the terminating NUL at offset 0 at the latest, while a
+    // buffer too small leaves the sentinel or partial output there.
     let mut buf = vec![0u8; 256];
     loop {
+        buf[0] = 1;
         // SAFETY: buf is sized appropriately; cfmt and tm are valid.
         let n = unsafe {
             libc::strftime(
@@ -667,13 +674,10 @@ pub fn strftime(fmt: &str, epoch_secs: i64) -> io::Result<String> {
                 &tm,
             )
         };
-        if n > 0 {
+        if n > 0 || buf[0] == 0 {
             buf.truncate(n);
-            return String::from_utf8(buf)
-                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e));
+            return Ok(buf);
         }
-        // n == 0 means the buffer was too small (or the format expanded to
-        // 0 bytes, which we treat the same way — grow and retry).
         if buf.len() >= 65536 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -686,8 +690,33 @@ pub fn strftime(fmt: &str, epoch_secs: i64) -> io::Result<String> {
 
 /// Format a unix epoch timestamp in local time; see [`crate::timefmt`].
 #[cfg(windows)]
-pub fn strftime(fmt: &str, epoch_secs: i64) -> std::io::Result<String> {
-    crate::timefmt::format_time(fmt, epoch_secs, false)
+pub fn strftime_bytes(fmt: &str, epoch_secs: i64) -> io::Result<Vec<u8>> {
+    crate::timefmt::format_time(fmt, epoch_secs, false).map(String::into_bytes)
+}
+
+/// [`strftime_bytes`] as a `String`, failing with `InvalidData` when the
+/// locale's encoding made the result something other than UTF-8.
+pub fn strftime(fmt: &str, epoch_secs: i64) -> io::Result<String> {
+    String::from_utf8(strftime_bytes(fmt, epoch_secs)?)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+}
+
+/// The number of terminal columns `bytes` occupy under the current
+/// `LC_CTYPE`: the sum of [`wcwidth_char`] over its characters, where a
+/// byte that does not decode, or a character `wcwidth` calls unprintable,
+/// counts as one column.
+pub fn display_width(bytes: &[u8]) -> usize {
+    if bytes.is_ascii() {
+        return bytes.len();
+    }
+    let mut decoder = MbDecoder::new();
+    let mut width: usize = decoder
+        .decode(bytes)
+        .into_iter()
+        .map(|c| c.map_or(1, |c| usize::try_from(wcwidth_char(c)).unwrap_or(1)))
+        .sum();
+    width += decoder.pending();
+    width
 }
 
 /// Return `true` if `response` is an affirmative answer under the current `LC_MESSAGES`.
@@ -1312,6 +1341,44 @@ mod unix_tests {
     #[test]
     fn strftime_nul_in_format_errors() {
         assert!(strftime("%Y\0%m", 0).is_err());
+    }
+
+    #[test]
+    fn strftime_bytes_empty_result_is_not_an_error() {
+        // strftime returns 0 for an empty result as for a buffer too small;
+        // an empty format must come back empty, not grow to the 64 KiB cap.
+        assert_eq!(strftime_bytes("", 0).unwrap(), b"");
+    }
+
+    #[test]
+    fn display_width_counts_undecodable_bytes_as_one_column() {
+        let _guard = crate::locale_test_lock();
+        // The C locale: 0xE9 (Latin-1 e-acute) is one column either way.
+        assert_eq!(display_width(b"f\xe9vrier"), 7);
+        assert_eq!(display_width(b"Feb"), 3);
+        assert_eq!(display_width(b""), 0);
+    }
+
+    #[test]
+    fn display_width_wide_characters_after_setlocale() {
+        let _guard = crate::locale_test_lock();
+
+        let saved = unsafe { libc::setlocale(libc::LC_ALL, std::ptr::null()) };
+        let saved =
+            (!saved.is_null()).then(|| unsafe { std::ffi::CStr::from_ptr(saved) }.to_owned());
+
+        let utf8 = std::ffi::CString::new("C.UTF-8").unwrap();
+        let ok = unsafe { libc::setlocale(libc::LC_ALL, utf8.as_ptr()) };
+        let wide = display_width("9月".as_bytes());
+        let truncated = display_width(b"\xe6\x9c");
+
+        if let Some(saved) = saved {
+            unsafe { libc::setlocale(libc::LC_ALL, saved.as_ptr()) };
+        }
+        if !ok.is_null() {
+            assert_eq!(wide, 3, "9 is one column, 月 two");
+            assert_eq!(truncated, 2, "an incomplete sequence is a column a byte");
+        }
     }
 
     #[test]

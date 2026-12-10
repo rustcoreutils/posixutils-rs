@@ -134,21 +134,63 @@ fn days_in_month(year: u32, month: u32) -> Vec<u32> {
 #[derive(Parser)]
 #[command(version, about = gettext("cal - print a calendar"))]
 struct Args {
-    #[arg(
-        value_parser = clap::value_parser!(u32).range(1..=9999),
-        help = gettext(
-            "Specify the month to be displayed, represented as a decimal integer from 1 (January) to 12 (December)"
-        )
-    )]
-    month: Option<u32>,
+    #[arg(help = gettext(
+        "Specify the month to be displayed, represented as a decimal integer from 1 (January) to 12 (December)"
+    ))]
+    month: Option<String>,
 
-    #[arg(
-        value_parser = clap::value_parser!(u32).range(1..=9999),
-        help = gettext(
-            "Specify the year for which the calendar is displayed, represented as a decimal integer from 1 to 9999"
-        )
-    )]
-    year: Option<u32>,
+    #[arg(help = gettext(
+        "Specify the year for which the calendar is displayed, represented as a decimal integer from 1 to 9999"
+    ))]
+    year: Option<String>,
+}
+
+/// What to print: the operands, read as POSIX reads them.
+enum Request {
+    /// No operands: the current month, in the timezone `TZ` names.
+    CurrentMonth,
+    /// One operand: all twelve months of the year.
+    Year(u32),
+    /// Two operands: one month of one year.
+    Month { month: u32, year: u32 },
+}
+
+/// A year operand, a decimal integer from 1 to 9999.
+fn parse_year(text: &str) -> Result<u32, String> {
+    match text.parse::<u32>() {
+        Ok(n) if (1..=9999).contains(&n) => Ok(n),
+        _ => Err(format!(
+            "{} '{text}': {}",
+            gettext("invalid year"),
+            gettext("must be between 1 and 9999")
+        )),
+    }
+}
+
+/// A month operand, a decimal integer from 1 to 12.
+fn parse_month(text: &str) -> Result<u32, String> {
+    match text.parse::<u32>() {
+        Ok(n) if (1..=12).contains(&n) => Ok(n),
+        _ => Err(format!(
+            "{} '{text}': {}",
+            gettext("invalid month"),
+            gettext("must be between 1 and 12")
+        )),
+    }
+}
+
+impl Request {
+    /// The request the operands make; a lone operand is the year.
+    fn from_args(args: Args) -> Result<Self, String> {
+        Ok(match (args.month, args.year) {
+            (None, _) => Request::CurrentMonth,
+            (Some(year), None) => Request::Year(parse_year(&year)?),
+            (Some(month), Some(year)) => Request::Month {
+                month: parse_month(&month)?,
+                year: parse_year(&year)?,
+            },
+        })
+    }
 }
 
 /// Localized full month name (`%B`) for `month` (1–12), honoring `LC_TIME`,
@@ -273,31 +315,21 @@ fn print_year(year: u32) {
 fn main() {
     diag::init_locale("cal");
 
-    let mut args = plib::optarg::parse::<Args>();
-
-    // If no arguments are provided, display the current month
-    if args.month.is_none() && args.year.is_none() {
-        let now = chrono::Local::now();
-        args.month = Some(now.month());
-        args.year = Some(now.year() as u32);
-
-    // If only one argument is provided, assume it is the entire year
-    } else if args.month.is_some() && args.year.is_none() {
-        args.year = args.month;
-        args.month = None;
-    }
-
-    let year = args
-        .year
-        .expect("year should be set by argument parsing logic");
-
-    if let Some(month) = args.month {
-        if month > 12 {
-            diag::error(&gettext("month must be between 1 and 12"));
+    let request = match Request::from_args(plib::optarg::parse::<Args>()) {
+        Ok(request) => request,
+        Err(msg) => {
+            diag::error(&msg);
             process::exit(1);
         }
-        print_month(month, year);
-    } else {
-        print_year(year);
+    };
+
+    match request {
+        Request::CurrentMonth => {
+            let now = chrono::Local::now();
+            // The current year is far inside 1..=9999.
+            print_month(now.month(), now.year().unsigned_abs());
+        }
+        Request::Year(year) => print_year(year),
+        Request::Month { month, year } => print_month(month, year),
     }
 }

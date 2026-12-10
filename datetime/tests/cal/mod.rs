@@ -449,3 +449,34 @@ fn test_cal_latin1_month_names_are_not_replaced_by_english() {
         );
     }
 }
+
+// ============================================================================
+// Operand diagnostics name the operand as POSIX reads it
+// ============================================================================
+
+fn cal_stderr(args: &[&str]) -> String {
+    let args: Vec<String> = args.iter().map(|s| s.to_string()).collect();
+    let output = plib::testing::run_test_base_with_env("cal", &args, b"", C_LOCALE);
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert!(output.stdout.is_empty(), "{output:?}");
+    String::from_utf8_lossy(&output.stderr).into_owned()
+}
+
+#[test]
+fn test_cal_lone_operand_is_diagnosed_as_the_year() {
+    for arg in ["0", "10000", "x"] {
+        let err = cal_stderr(&[arg]);
+        assert!(
+            err.starts_with("cal: ") && err.contains("year") && !err.contains("MONTH"),
+            "cal {arg}: {err}"
+        );
+    }
+}
+
+#[test]
+fn test_cal_bad_month_and_year_operands_are_named() {
+    assert!(cal_stderr(&["13", "2024"]).contains("month"));
+    assert!(cal_stderr(&["abc", "2024"]).contains("month"));
+    assert!(cal_stderr(&["1", "0"]).contains("year"));
+    assert!(cal_stderr(&["1", "xyz"]).contains("year"));
+}

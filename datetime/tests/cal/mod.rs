@@ -258,7 +258,8 @@ fn test_cal_no_operands_is_the_current_month() {
     let output = plib::testing::run_test_base_with_env("cal", &[], b"", C_LOCALE);
     assert!(output.status.success(), "{output:?}");
     let out = String::from_utf8_lossy(&output.stdout);
-    let date = std::process::Command::new("date")
+    // This workspace's own date: the same clock and TZ rules on every host.
+    let date = std::process::Command::new(plib::testing::get_binary_path("date"))
         .arg("+%B %Y")
         .env("LC_ALL", "C")
         .output()

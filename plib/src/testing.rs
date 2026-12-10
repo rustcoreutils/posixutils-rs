@@ -241,30 +241,38 @@ pub fn run_test_base_os(
 
     let mut child = spawn_with_retry(&mut command, cmd);
 
-    // Separate the mutable borrow of stdin from the child process
-    if let Some(mut stdin) = child.stdin.take() {
-        let chunk_size = 1024; // Arbitrary chunk size, adjust if needed
-        for chunk in stdin_data.chunks(chunk_size) {
-            // Write each chunk
-            if let Err(e) = stdin.write_all(chunk) {
-                eprintln!("Error writing to stdin: {}", e);
-                break;
-            }
-            // Flush after writing each chunk
-            if let Err(e) = stdin.flush() {
-                eprintln!("Error flushing stdin: {}", e);
-                break;
-            }
+    // Feed stdin from its own thread while wait_with_output drains stdout and
+    // stderr. Written first and read after, a utility whose output outgrew the
+    // pipe buffer blocked on its write while this blocked on the next chunk of
+    // its input, and the test hung.
+    let feeder = child.stdin.take().map(|mut stdin| {
+        let stdin_data = stdin_data.to_vec();
+        thread::spawn(move || {
+            let chunk_size = 1024; // Arbitrary chunk size, adjust if needed
+            for chunk in stdin_data.chunks(chunk_size) {
+                // Write each chunk
+                if let Err(e) = stdin.write_all(chunk) {
+                    eprintln!("Error writing to stdin: {}", e);
+                    break;
+                }
+                // Flush after writing each chunk
+                if let Err(e) = stdin.flush() {
+                    eprintln!("Error flushing stdin: {}", e);
+                    break;
+                }
 
-            // Sleep briefly to avoid CPU spinning
-            thread::sleep(Duration::from_millis(10));
-        }
-        // Explicitly drop stdin to close the pipe
-        drop(stdin);
+                // Sleep briefly to avoid CPU spinning
+                thread::sleep(Duration::from_millis(10));
+            }
+            // Dropping stdin here closes the pipe.
+        })
+    });
+
+    let output = child.wait_with_output().expect("failed to wait for child");
+    if let Some(feeder) = feeder {
+        feeder.join().expect("stdin feeder thread panicked");
     }
-
-    // Ensure we wait for the process to complete after writing to stdin
-    child.wait_with_output().expect("failed to wait for child")
+    output
 }
 
 /// Run a test command (without custom environment variables)

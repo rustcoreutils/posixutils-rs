@@ -396,7 +396,8 @@ pub fn utf8_locale() -> Option<String> {
 /// for tests that a utility writes such names byte for byte.
 ///
 /// - Linux: the locale is compiled once, by the system's `localedef`, into
-///   `<target>/<profile>/test-locales`, and selected through `LOCPATH`. A
+///   `<target>/<profile>/test-locales/<glibc>`, and selected through
+///   `LOCPATH`. A
 ///   host that cannot compile it fails the test: few hosts install a
 ///   non-UTF-8 locale, so a test that skipped without one would never run.
 /// - macOS: the system ships `fr_FR.ISO8859-1`; missing, the test fails.
@@ -426,12 +427,35 @@ pub fn latin1_french_locale() -> Option<Vec<(String, String)>> {
     }
 }
 
-/// Compile `fr_FR.ISO-8859-1` into `<target>/<profile>/test-locales`, unless
-/// a test binary already has, and return that directory, for `LOCPATH`.
+/// Compile `fr_FR.ISO-8859-1` into `<target>/<profile>/test-locales/<glibc>`,
+/// unless a test binary already has, and return that directory, for
+/// `LOCPATH`.
+///
+/// The directory is named after the `localedef` that compiles it: a locale
+/// compiled by another glibc release may not load, and setlocale would then
+/// fall back to C without a word, so a target directory kept across a glibc
+/// upgrade gets a fresh copy.
 #[cfg(target_os = "linux")]
 fn build_latin1_french_locale() -> PathBuf {
     const NAME: &str = "fr_FR.ISO-8859-1";
-    let dir = binary_dir().join("test-locales");
+    let version = Command::new("localedef")
+        .arg("--version")
+        .output()
+        .expect("run localedef --version");
+    let version: String = String::from_utf8_lossy(&version.stdout)
+        .lines()
+        .next()
+        .unwrap_or_default()
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '.' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let dir = binary_dir().join("test-locales").join(version);
     let target = dir.join(NAME);
     if !target.join("LC_TIME").exists() {
         std::fs::create_dir_all(&dir).expect("create the test-locales directory");

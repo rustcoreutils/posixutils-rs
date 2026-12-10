@@ -405,29 +405,10 @@ pub fn latin1_french_locale() -> Option<Vec<(String, String)>> {
     #[cfg(target_os = "linux")]
     {
         const NAME: &str = "fr_FR.ISO-8859-1";
-        let dir = binary_dir().join("test-locales");
-        let target = dir.join(NAME);
-        if !target.join("LC_TIME").exists() {
-            std::fs::create_dir_all(&dir).expect("create the test-locales directory");
-            // Concurrent test binaries may race here: each compiles into its
-            // own directory, and the first rename wins.
-            let staging = dir.join(format!("{NAME}.{}", std::process::id()));
-            let status = Command::new("localedef")
-                .args(["-i", "fr_FR", "-f", "ISO-8859-1"])
-                .arg(&staging)
-                .stdout(Stdio::null())
-                .status()
-                .expect("run localedef to build fr_FR.ISO-8859-1");
-            // localedef exits 1 for warnings with the locale written.
-            assert!(
-                staging.join("LC_TIME").exists(),
-                "localedef -i fr_FR -f ISO-8859-1 failed ({status}); \
-                 install the glibc locale sources (/usr/share/i18n)"
-            );
-            if std::fs::rename(&staging, &target).is_err() {
-                let _ = std::fs::remove_dir_all(&staging);
-            }
-        }
+        // Once per process: the threads of one test binary share a pid, and
+        // so would share the staging directory below.
+        static BUILT: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+        let dir = BUILT.get_or_init(build_latin1_french_locale);
         Some(vec![
             ("LOCPATH".to_string(), dir.to_string_lossy().into_owned()),
             ("LC_ALL".to_string(), NAME.to_string()),
@@ -443,6 +424,37 @@ pub fn latin1_french_locale() -> Option<Vec<(String, String)>> {
     {
         None
     }
+}
+
+/// Compile `fr_FR.ISO-8859-1` into `<target>/<profile>/test-locales`, unless
+/// a test binary already has, and return that directory, for `LOCPATH`.
+#[cfg(target_os = "linux")]
+fn build_latin1_french_locale() -> PathBuf {
+    const NAME: &str = "fr_FR.ISO-8859-1";
+    let dir = binary_dir().join("test-locales");
+    let target = dir.join(NAME);
+    if !target.join("LC_TIME").exists() {
+        std::fs::create_dir_all(&dir).expect("create the test-locales directory");
+        // Concurrent test binaries may race here: each compiles into its own
+        // directory, and the first rename wins.
+        let staging = dir.join(format!("{NAME}.{}", std::process::id()));
+        let status = Command::new("localedef")
+            .args(["-i", "fr_FR", "-f", "ISO-8859-1"])
+            .arg(&staging)
+            .stdout(Stdio::null())
+            .status()
+            .expect("run localedef to build fr_FR.ISO-8859-1");
+        // localedef exits 1 for warnings with the locale written.
+        assert!(
+            staging.join("LC_TIME").exists(),
+            "localedef -i fr_FR -f ISO-8859-1 failed ({status}); \
+             install the glibc locale sources (/usr/share/i18n)"
+        );
+        if std::fs::rename(&staging, &target).is_err() {
+            let _ = std::fs::remove_dir_all(&staging);
+        }
+    }
+    dir
 }
 
 /// The text a utility reports when it cannot open `path`, which must not

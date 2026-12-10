@@ -1292,3 +1292,35 @@ fn test_ls_recursive_trailing_slash_symlink() {
 fn help_write_error_on_full_device() {
     plib::testing::assert_write_error_message_on_full_device("ls", &["--help"], b"", 1);
 }
+
+// LC_TIME names are written in the locale's own encoding: under a Latin-1
+// locale the month of `ls -l` is f\xe9vr., not an error for the whole listing.
+#[test]
+fn test_ls_l_latin1_month_name() {
+    let Some(env) = plib::testing::latin1_french_locale() else {
+        return;
+    };
+    let env: Vec<(&str, &str)> = env.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+    let test_dir = format!(
+        "{}/test_ls_l_latin1_month_name",
+        env!("CARGO_TARGET_TMPDIR")
+    );
+    let _ = fs::remove_dir_all(&test_dir);
+    fs::create_dir(&test_dir).unwrap();
+    let file = format!("{test_dir}/f");
+    // 15 February 2020: old enough for the "%b %e  %Y" form.
+    fs::File::create(&file)
+        .unwrap()
+        .set_modified(std::time::UNIX_EPOCH + Duration::from_secs(1_581_768_000))
+        .unwrap();
+
+    let output = plib::testing::run_test_base_with_env("ls", &["-l".to_string(), file], b"", &env);
+    fs::remove_dir_all(&test_dir).unwrap();
+
+    assert!(output.status.success(), "{output:?}");
+    assert!(
+        output.stdout.windows(4).any(|w| w == b"f\xe9vr"),
+        "{:?}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+}

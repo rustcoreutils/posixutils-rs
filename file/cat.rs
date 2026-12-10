@@ -92,11 +92,7 @@ fn cat_file(pathname: &Path, render: Render) -> bool {
     let mut file = match input_stream(pathname, true) {
         Ok(f) => f,
         Err(e) => {
-            eprintln!(
-                "cat: {}: {}",
-                pathname.display(),
-                plib::diag::io_error_text(&e)
-            );
+            plib::diag::error_path(pathname, &plib::diag::io_error_text(&e));
             return true;
         }
     };
@@ -110,11 +106,7 @@ fn cat_file(pathname: &Path, render: Render) -> bool {
             Ok(0) => break,
             Ok(n) => n,
             Err(e) => {
-                eprintln!(
-                    "cat: {}: {}",
-                    pathname.display(),
-                    plib::diag::io_error_text(&e)
-                );
+                plib::diag::error_path(pathname, &plib::diag::io_error_text(&e));
                 return true;
             }
         };
@@ -132,11 +124,7 @@ fn cat_file(pathname: &Path, render: Render) -> bool {
         // device only at exit, where a write error is lost. It is also what
         // -u asks for.
         if let Err(e) = handle.write_all(data).and_then(|()| handle.flush()) {
-            eprintln!(
-                "cat: {}: {}",
-                gettext("write error"),
-                plib::diag::io_error_text(&e)
-            );
+            plib::diag::write_error(&e);
             return true;
         }
     }

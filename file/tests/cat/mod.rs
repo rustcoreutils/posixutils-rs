@@ -184,3 +184,24 @@ fn cat_v_across_file_operands() {
 fn help_write_error_on_full_device() {
     plib::testing::assert_write_error_message_on_full_device("cat", &["--help"], b"", 1);
 }
+
+/// A diagnostic names the operand by its bytes: `\xff` is not replaced by
+/// U+FFFD, which would name a file that does not exist.
+#[cfg(unix)]
+#[test]
+fn cat_diagnostic_names_a_non_utf8_operand_by_its_bytes() {
+    let dir = tempdir().unwrap();
+    let mut name = dir.path().as_os_str().as_encoded_bytes().to_vec();
+    name.extend_from_slice(b"/\xff");
+    let output = plib::testing::run_test_base_os(
+        "cat",
+        &[plib::testing::os_bytes(&name)],
+        b"",
+        &[("LC_ALL", "C")],
+    );
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let mut want = b"cat: ".to_vec();
+    want.extend_from_slice(&name);
+    want.extend_from_slice(b": ");
+    assert!(output.stderr.starts_with(&want), "{output:?}");
+}

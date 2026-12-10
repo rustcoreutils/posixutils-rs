@@ -555,13 +555,13 @@ pub fn remove(info: &RecoverInfo) {
 }
 
 /// The mail `notify` sends (95222-95225): the file's name, when it was
-/// preserved, and an ex command that recovers it.
-fn notice(user: &str, orig: Option<&Path>, secs: u64) -> String {
+/// preserved (`when`, from [`local_time`], in the encoding of `LC_TIME`), and
+/// an ex command that recovers it.
+fn notice(user: &str, orig: Option<&Path>, when: &[u8]) -> Vec<u8> {
     let fname = orig
         .map(|p| p.display().to_string())
         .unwrap_or_else(|| "an unnamed buffer".to_string())
         .replace(['\n', '\r'], " ");
-    let when = local_time(secs);
     let command = match orig {
         // Quoted for the shell: in single quotes, a quote as '\''.
         Some(p) => format!(
@@ -572,19 +572,23 @@ fn notice(user: &str, orig: Option<&Path>, secs: u64) -> String {
         ),
         None => "ex -r".to_string(),
     };
-    format!(
+    let mut body = format!(
         "From: vi\nTo: {user}\nSubject: editor recovery\n\n\
-         A copy of an edit session for {fname} was saved at {when}.\n\
-         To recover it, run:\n\n    {command}\n"
+         A copy of an edit session for {fname} was saved at "
     )
+    .into_bytes();
+    body.extend_from_slice(when);
+    body.extend_from_slice(format!(".\nTo recover it, run:\n\n    {command}\n").as_bytes());
+    body
 }
 
-/// `secs` since the epoch as a local date and time, as date(1) writes it.
-fn local_time(secs: u64) -> String {
+/// `secs` since the epoch as a local date and time, as date(1) writes it, in
+/// the encoding of `LC_TIME`.
+fn local_time(secs: u64) -> Vec<u8> {
     i64::try_from(secs)
         .ok()
-        .and_then(|t| plib::locale::strftime("%a %b %e %H:%M:%S %Z %Y", t).ok())
-        .unwrap_or_else(|| format!("{secs} seconds after the epoch"))
+        .and_then(|t| plib::locale::strftime_bytes("%a %b %e %H:%M:%S %Z %Y", t).ok())
+        .unwrap_or_else(|| format!("{secs} seconds after the epoch").into_bytes())
 }
 
 /// Best-effort email notification that a buffer was preserved.
@@ -599,7 +603,7 @@ pub fn notify(orig: Option<&Path>) {
     if user.contains(['\n', '\r']) {
         return;
     }
-    let body = notice(&user, orig, now_secs());
+    let body = notice(&user, orig, &local_time(now_secs()));
     for prog in ["/usr/sbin/sendmail", "/usr/lib/sendmail", "sendmail"] {
         if let Ok(mut child) = Command::new(prog)
             .arg("-t")
@@ -609,7 +613,7 @@ pub fn notify(orig: Option<&Path>) {
             .spawn()
         {
             if let Some(mut sin) = child.stdin.take() {
-                let _ = sin.write_all(body.as_bytes());
+                let _ = sin.write_all(&body);
             }
             let _ = child.wait();
             return;
@@ -683,10 +687,22 @@ mod tests {
 
     #[test]
     fn test_notice_names_file_time_and_command() {
-        let body = notice("u", Some(Path::new("/x/it's")), 0);
+        let body = notice("u", Some(Path::new("/x/it's")), &local_time(0));
+        let body = String::from_utf8(body).unwrap();
         assert!(body.contains("/x/it's was saved at "), "{body}");
         assert!(body.contains("1970") || body.contains("1969"), "{body}");
         assert!(body.contains("ex -r '/x/it'\\''s'"), "{body}");
+    }
+
+    #[test]
+    fn test_notice_keeps_a_date_that_is_not_utf8() {
+        // LC_TIME may be Latin-1: the date goes into the mail byte for byte.
+        let body = notice("u", None, b"sam. f\xe9vr. 15 12:00:00 UTC 2020");
+        assert!(
+            body.windows(8).any(|w| w == b"f\xe9vr. 15"),
+            "{:?}",
+            String::from_utf8_lossy(&body)
+        );
     }
 
     #[test]

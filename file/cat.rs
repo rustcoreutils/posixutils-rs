@@ -84,16 +84,23 @@ fn render_into(out: &mut Vec<u8>, data: &[u8], render: Render) {
     }
 }
 
-/// Copy one input file to standard output. Diagnostics are emitted here so a
-/// read/open error is attributed to the input file while a write error is
-/// attributed to standard output (not the input filename). Returns true if an
-/// error occurred.
-fn cat_file(pathname: &Path, render: Render) -> bool {
+/// Why an operand was not copied in full. Both are diagnosed where they
+/// happen: an input failure names the operand, an output failure standard
+/// output.
+enum Failure {
+    /// The operand could not be opened or read; the next one is still tried.
+    Input,
+    /// Standard output failed; nothing more can be written.
+    Output,
+}
+
+/// Copy one input file to standard output.
+fn cat_file(pathname: &Path, render: Render) -> Result<(), Failure> {
     let mut file = match input_stream(pathname, true) {
         Ok(f) => f,
         Err(e) => {
             plib::diag::error_path(pathname, &plib::diag::io_error_text(&e));
-            return true;
+            return Err(Failure::Input);
         }
     };
     let mut buffer = [0; BUFSZ];
@@ -107,7 +114,7 @@ fn cat_file(pathname: &Path, render: Render) -> bool {
             Ok(n) => n,
             Err(e) => {
                 plib::diag::error_path(pathname, &plib::diag::io_error_text(&e));
-                return true;
+                return Err(Failure::Input);
             }
         };
 
@@ -125,11 +132,11 @@ fn cat_file(pathname: &Path, render: Render) -> bool {
         // -u asks for.
         if let Err(e) = handle.write_all(data).and_then(|()| handle.flush()) {
             plib::diag::write_error(&e);
-            return true;
+            return Err(Failure::Output);
         }
     }
 
-    false
+    Ok(())
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -150,8 +157,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut exit_code = 0;
 
     for filename in &args.files {
-        if cat_file(filename, render) {
-            exit_code = 1;
+        match cat_file(filename, render) {
+            Ok(()) => {}
+            Err(Failure::Input) => exit_code = 1,
+            // Writing the rest would only repeat the diagnostic, or append
+            // later files after a hole if the device recovered.
+            Err(Failure::Output) => std::process::exit(1),
         }
     }
 

@@ -205,3 +205,23 @@ fn cat_diagnostic_names_a_non_utf8_operand_by_its_bytes() {
     want.extend_from_slice(b": ");
     assert!(output.stderr.starts_with(&want), "{output:?}");
 }
+
+/// Once standard output has failed, cat stops: it neither diagnoses the
+/// failure once per remaining operand nor appends later files after a hole.
+#[cfg(target_os = "linux")]
+#[test]
+fn cat_stops_at_the_first_write_error() {
+    let dir = tempdir().unwrap();
+    let (a, b) = (dir.path().join("a"), dir.path().join("b"));
+    fs::write(&a, "one\n").unwrap();
+    fs::write(&b, "two\n").unwrap();
+    let output = std::process::Command::new(plib::testing::get_binary_path("cat"))
+        .args([&a, &b, &a])
+        .env("LC_ALL", "C")
+        .stdout(fs::File::create("/dev/full").unwrap())
+        .output()
+        .expect("run cat");
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(stderr.matches("write error").count(), 1, "{stderr}");
+}

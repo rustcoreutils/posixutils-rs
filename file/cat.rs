@@ -75,7 +75,6 @@ const KERNEL_COPY_CHUNK: usize = 1 << 20;
 #[cfg(any(target_os = "linux", target_os = "android"))]
 fn kernel_copy(file: &Input) -> bool {
     use std::os::fd::{AsFd, AsRawFd};
-    use std::os::unix::fs::FileTypeExt;
 
     let input = match file {
         Input::File(f) => f.as_fd(),
@@ -83,22 +82,18 @@ fn kernel_copy(file: &Input) -> bool {
         // for COPY_BUFSZ bytes, more than its capacity, which bypasses it.
         Input::Stdin(s) => s.as_fd(),
     };
-    let Ok(kind) = input
-        .try_clone_to_owned()
-        .map(std::fs::File::from)
-        .and_then(|f| f.metadata())
-        .map(|m| m.file_type())
-    else {
+    let Some(st) = fstat(input) else {
         return false;
     };
+    let (regular, fifo) = (is_regular(&st), st.st_mode & libc::S_IFMT == libc::S_IFIFO);
     let (in_fd, out_fd) = (input.as_raw_fd(), io::stdout().as_fd().as_raw_fd());
     loop {
         // SAFETY: both descriptors are open for the duration of the call; a
         // null offset means each file's own offset is used and advanced.
         let moved = unsafe {
-            if kind.is_file() {
+            if regular {
                 libc::sendfile(out_fd, in_fd, std::ptr::null_mut(), KERNEL_COPY_CHUNK)
-            } else if kind.is_fifo() {
+            } else if fifo {
                 libc::splice(
                     in_fd,
                     std::ptr::null_mut(),
@@ -190,15 +185,33 @@ enum Failure {
     Output,
 }
 
+/// `fstat` of `fd`, which takes no descriptor of its own: a duplicate to
+/// read the metadata from could fail at the descriptor limit, and the check
+/// that needs the answer would then be skipped.
+#[cfg(unix)]
+fn fstat(fd: std::os::fd::BorrowedFd<'_>) -> Option<libc::stat> {
+    use std::os::fd::AsRawFd;
+    let mut st = std::mem::MaybeUninit::<libc::stat>::uninit();
+    // SAFETY: `fd` is open for the duration of the call, and fstat fills
+    // `st` when it returns 0.
+    (unsafe { libc::fstat(fd.as_raw_fd(), st.as_mut_ptr()) } == 0)
+        .then(|| unsafe { st.assume_init() })
+}
+
+/// Whether `st` describes a regular file.
+#[cfg(unix)]
+fn is_regular(st: &libc::stat) -> bool {
+    st.st_mode & libc::S_IFMT == libc::S_IFREG
+}
+
 /// The device and inode of standard output, when it is a regular file: the
 /// one kind of output an input can be copied onto.
 #[cfg(unix)]
 fn regular_stdout_id() -> Option<(u64, u64)> {
     use std::os::fd::AsFd;
-    use std::os::unix::fs::MetadataExt;
-    let out = std::fs::File::from(io::stdout().as_fd().try_clone_to_owned().ok()?);
-    let meta = out.metadata().ok()?;
-    meta.is_file().then(|| (meta.dev(), meta.ino()))
+    let st = fstat(io::stdout().as_fd())?;
+    #[allow(clippy::unnecessary_cast)] // dev_t and ino_t vary by platform
+    is_regular(&st).then_some((st.st_dev as u64, st.st_ino as u64))
 }
 
 /// Whether `fd`, an input, is the regular file standard output is, with
@@ -208,19 +221,16 @@ fn regular_stdout_id() -> Option<(u64, u64)> {
 /// no error, as in GNU cat.
 #[cfg(unix)]
 fn is_unread_output(fd: std::os::fd::BorrowedFd<'_>, stdout_id: Option<(u64, u64)>) -> bool {
-    use std::io::Seek;
-    use std::os::unix::fs::MetadataExt;
-    let Some(out) = stdout_id else {
+    use std::os::fd::AsRawFd;
+    let (Some(out), Some(st)) = (stdout_id, fstat(fd)) else {
         return false;
     };
-    // A duplicate shares the open file description, and with it the offset.
-    let Ok(mut input) = fd.try_clone_to_owned().map(std::fs::File::from) else {
-        return false;
-    };
-    let Ok(meta) = input.metadata() else {
-        return false;
-    };
-    (meta.dev(), meta.ino()) == out && input.stream_position().is_ok_and(|pos| pos < meta.len())
+    #[allow(clippy::unnecessary_cast)] // dev_t and ino_t vary by platform
+    let same = (st.st_dev as u64, st.st_ino as u64) == out;
+    // SAFETY: lseek on an open descriptor; SEEK_CUR by 0 only reads the
+    // offset.
+    let pos = unsafe { libc::lseek(fd.as_raw_fd(), 0, libc::SEEK_CUR) };
+    same && pos >= 0 && pos < st.st_size
 }
 
 /// Copy one input file to standard output; `stdout_id` is

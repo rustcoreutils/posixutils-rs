@@ -358,3 +358,50 @@ fn cat_into_a_regular_file_truncating_or_appending() {
     want.extend_from_slice(&body);
     assert_eq!(fs::read(&out).unwrap(), want);
 }
+
+/// Near the descriptor limit the same-file check still runs: identifying
+/// the files takes no spare descriptor, which a check built on a duplicate
+/// would lack, and then skip itself and copy without end. Spawned directly,
+/// not through sh: a shell may hold descriptors of its own above the limit.
+#[cfg(target_os = "linux")]
+#[test]
+fn cat_same_file_check_needs_no_spare_descriptor() {
+    use std::os::unix::process::CommandExt;
+
+    let dir = tempdir().unwrap();
+    let f = dir.path().join("f");
+    fs::write(&f, "x\n").unwrap();
+    let append = fs::OpenOptions::new().append(true).open(&f).unwrap();
+    let mut command = std::process::Command::new(plib::testing::get_binary_path("cat"));
+    command.arg(&f).env("LC_ALL", "C").stdout(append);
+    // SAFETY: only async-signal-safe calls between fork and exec.
+    unsafe {
+        command.pre_exec(|| {
+            // Standard input, output and error, and one more for the operand.
+            let files = libc::rlimit {
+                rlim_cur: 4,
+                rlim_max: 4,
+            };
+            // A cap, so a runaway copy stops with EFBIG instead of filling
+            // the disk.
+            let size = libc::rlimit {
+                rlim_cur: 20 << 20,
+                rlim_max: 20 << 20,
+            };
+            if libc::setrlimit(libc::RLIMIT_NOFILE, &files) != 0
+                || libc::setrlimit(libc::RLIMIT_FSIZE, &size) != 0
+            {
+                return Err(std::io::Error::last_os_error());
+            }
+            libc::signal(libc::SIGXFSZ, libc::SIG_IGN);
+            Ok(())
+        });
+    }
+    let output = command.output().expect("run cat");
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("input file is output file"),
+        "{output:?}"
+    );
+    assert_eq!(fs::read(&f).unwrap(), b"x\n");
+}

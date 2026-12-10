@@ -257,8 +257,12 @@ fn cat_file(pathname: &Path, render: Render, stdout_id: Option<(u64, u64)>) -> R
     }
     #[cfg(not(unix))]
     let _ = stdout_id;
+    // -u asks for each piece to be written as soon as it is read.
+    let copy_in_kernel = render.is_plain() && !render.unbuffered;
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    let _ = copy_in_kernel;
     #[cfg(any(target_os = "linux", target_os = "android"))]
-    if render.is_plain() && !render.unbuffered {
+    if copy_in_kernel {
         // Anything still in standard output's buffer goes first, or the kernel
         // copy would overtake it.
         if let Err(e) = io::stdout().flush() {

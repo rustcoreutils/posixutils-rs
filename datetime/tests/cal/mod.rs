@@ -412,3 +412,40 @@ fn test_cal_lc_time_french_month_name() {
         },
     );
 }
+
+// ============================================================================
+// Non-UTF-8 LC_TIME: names are written in the locale's own encoding
+// ============================================================================
+
+/// `cal ARGS` under the French ISO-8859-1 locale, or `None` where the
+/// platform has no POSIX locale names.
+fn cal_latin1(args: &[&str]) -> Option<Vec<u8>> {
+    let env = plib::testing::latin1_french_locale()?;
+    let pairs: Vec<(&str, &str)> = env.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+    let args: Vec<String> = args.iter().map(|s| s.to_string()).collect();
+    let output = plib::testing::run_test_base_with_env("cal", &args, b"", &pairs);
+    assert!(output.status.success(), "cal failed: {output:?}");
+    Some(output.stdout)
+}
+
+fn contains(haystack: &[u8], needle: &[u8]) -> bool {
+    haystack.windows(needle.len()).any(|w| w == needle)
+}
+
+#[test]
+fn test_cal_latin1_month_names_are_not_replaced_by_english() {
+    for (month, name) in [
+        ("2", &b"f\xe9vrier"[..]),
+        ("8", b"ao\xfbt"),
+        ("12", b"d\xe9cembre"),
+    ] {
+        let Some(out) = cal_latin1(&[month, "2026"]) else {
+            return;
+        };
+        assert!(
+            contains(&out, name),
+            "month {month}: expected the Latin-1 name, got {:?}",
+            String::from_utf8_lossy(&out)
+        );
+    }
+}

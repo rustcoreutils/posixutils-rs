@@ -11,6 +11,7 @@ use chrono::{Datelike, TimeZone, Utc};
 use clap::Parser;
 use gettextrs::gettext;
 use plib::{diag, locale};
+use std::io::{self, Write};
 use std::process;
 
 /// English fallback month names, used when the locale lookup fails.
@@ -150,55 +151,70 @@ struct Args {
     year: Option<u32>,
 }
 
-/// Localized full month name (`%B`) for `month` (1–12), honoring `LC_TIME`.
-/// The name is year-independent, so a fixed safe date (the 15th at noon, where
-/// a timezone offset can never shift it into an adjacent month) is used. Falls
-/// back to the English name on any locale/format error.
-fn month_name(month: u32) -> String {
+/// Localized full month name (`%B`) for `month` (1–12), honoring `LC_TIME`,
+/// in the locale's own encoding. The name is year-independent, so a fixed
+/// safe date (the 15th at noon, where a timezone offset can never shift it
+/// into an adjacent month) is used. Falls back to the English name on any
+/// locale/format error.
+fn month_name(month: u32) -> Vec<u8> {
     if let Some(dt) = Utc.with_ymd_and_hms(2001, month, 15, 12, 0, 0).single() {
-        if let Ok(name) = locale::strftime("%B", dt.timestamp()) {
+        if let Ok(name) = locale::strftime_bytes("%B", dt.timestamp()) {
             if !name.is_empty() {
                 return name;
             }
         }
     }
-    MONTH_NAMES[(month - 1) as usize].to_string()
+    MONTH_NAMES[(month - 1) as usize].as_bytes().to_vec()
 }
 
 /// Two-character weekday abbreviations, Sunday first, honoring `LC_TIME`
-/// (e.g. `"Su Mo Tu We Th Fr Sa"` in the C locale). The reference weekday is
-/// read back via `%w` so the alignment is correct under any `TZ`. Falls back to
-/// the English header on any locale/format error.
-fn weekday_header() -> String {
-    const FALLBACK: &str = "Su Mo Tu We Th Fr Sa";
+/// (e.g. `"Su Mo Tu We Th Fr Sa"` in the C locale), in the locale's own
+/// encoding. The reference weekday is read back via `%w` so the alignment is
+/// correct under any `TZ`. Falls back to the English header on any
+/// locale/format error.
+fn weekday_header() -> Vec<u8> {
+    const FALLBACK: &[u8] = b"Su Mo Tu We Th Fr Sa";
     // A noon four weeks after the epoch; read its local weekday (0 = Sunday).
     let base: i64 = 28 * 86400 + 43200;
-    let wd0 = match locale::strftime("%w", base)
+    let wd0 = match locale::strftime_bytes("%w", base)
         .ok()
-        .and_then(|s| s.trim().parse::<i64>().ok())
+        .and_then(|s| std::str::from_utf8(&s).ok()?.trim().parse::<i64>().ok())
     {
         Some(w) => w,
-        None => return FALLBACK.to_string(),
+        None => return FALLBACK.to_vec(),
     };
 
-    let mut cols = Vec::with_capacity(7);
+    let mut header = Vec::new();
     for slot in 0..7 {
         let epoch = base + (slot - wd0).rem_euclid(7) * 86400;
-        let abbr: String = match locale::strftime("%a", epoch) {
-            Ok(name) => name.chars().take(2).collect(),
-            Err(_) => return FALLBACK.to_string(),
+        let abbr = match locale::strftime_bytes("%a", epoch) {
+            Ok(name) => name,
+            Err(_) => return FALLBACK.to_vec(),
         };
         if abbr.is_empty() {
-            return FALLBACK.to_string();
+            return FALLBACK.to_vec();
         }
-        cols.push(abbr);
+        if slot > 0 {
+            header.push(b' ');
+        }
+        for ch in locale::mb_char_slices(&abbr).into_iter().take(2) {
+            header.extend_from_slice(ch);
+        }
     }
-    cols.join(" ")
+    header
 }
 
 fn print_month(month: u32, year: u32) {
-    println!("    {} {}", month_name(month), year);
-    println!("{}", weekday_header());
+    let mut out = io::stdout();
+    let mut head = b"    ".to_vec();
+    head.extend_from_slice(&month_name(month));
+    head.extend_from_slice(format!(" {year}\n").as_bytes());
+    head.extend_from_slice(&weekday_header());
+    head.push(b'\n');
+    if let Err(e) = out.write_all(&head) {
+        diag::write_error(&e);
+        process::exit(1);
+    }
 
     let days = days_in_month(year, month);
     let first_day = days[0];

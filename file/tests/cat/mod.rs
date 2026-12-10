@@ -307,3 +307,45 @@ fn cat_copies_a_large_binary_file_exactly() {
     cat_test_bytes(&[], piece, piece);
     cat_test_bytes(&["-u", "-"], piece, piece);
 }
+
+/// Into a regular file, opened to truncate or to append (where Linux
+/// refuses sendfile and the read/write loop takes over), the copy is exact,
+/// and operands follow one another in order.
+#[cfg(unix)]
+#[test]
+fn cat_into_a_regular_file_truncating_or_appending() {
+    let dir = tempdir().unwrap();
+    let (a, b, out) = (
+        dir.path().join("a"),
+        dir.path().join("b"),
+        dir.path().join("out"),
+    );
+    let body: Vec<u8> = (0..300_000u32).map(|n| (n % 251) as u8).collect();
+    fs::write(&a, &body).unwrap();
+    fs::write(&b, b"tail\n").unwrap();
+    let run = |script: &str| {
+        let status = std::process::Command::new("sh")
+            .args(["-c", script, "sh"])
+            .args([&a, &b, &out])
+            .env("CAT", plib::testing::get_binary_path("cat"))
+            .status()
+            .expect("run sh");
+        assert!(status.success(), "{script}");
+    };
+
+    run(r#""$CAT" "$1" "$2" > "$3""#);
+    let mut want = body.clone();
+    want.extend_from_slice(b"tail\n");
+    assert_eq!(fs::read(&out).unwrap(), want);
+
+    run(r#""$CAT" "$2" "$1" >> "$3""#);
+    want.extend_from_slice(b"tail\n");
+    want.extend_from_slice(&body);
+    assert_eq!(fs::read(&out).unwrap(), want);
+
+    // Standard input that is a regular file, after a file operand.
+    run(r#""$CAT" "$2" - < "$1" > "$3""#);
+    let mut want = b"tail\n".to_vec();
+    want.extend_from_slice(&body);
+    assert_eq!(fs::read(&out).unwrap(), want);
+}

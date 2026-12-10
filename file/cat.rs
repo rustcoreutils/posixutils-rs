@@ -19,8 +19,7 @@ struct Args {
     #[arg(
         short,
         long,
-        default_value_t = true,
-        help = gettext("Disable output buffering (a no-op, for POSIX compat)")
+        help = gettext("Write each piece of input as soon as it is read")
     )]
     unbuffered: bool,
 
@@ -45,11 +44,79 @@ struct Render {
     nonprinting: bool,
     /// `-e`: a `$` before each newline.
     ends: bool,
+    /// `-u`: each piece written as soon as it is read.
+    unbuffered: bool,
 }
 
 impl Render {
+    /// The bytes are written as they are read.
     fn is_plain(self) -> bool {
         !self.nonprinting && !self.ends
+    }
+}
+
+/// Bytes asked of one sendfile or splice call. Nothing is staged in this
+/// process, so a call can move far more than [`COPY_BUFSZ`].
+#[cfg(any(target_os = "linux", target_os = "android"))]
+const KERNEL_COPY_CHUNK: usize = 1 << 20;
+
+/// Copy the rest of `file` to standard output inside the kernel, where Linux
+/// can: sendfile from a regular file, splice from a pipe. Returns whether the
+/// whole of `file` was copied that way.
+///
+/// `false` hands the rest to the read/write loop: when neither call applies,
+/// when one is refused (a terminal takes no splice), and on any error. A
+/// failed call moves no bytes and leaves the offsets where they were, so the
+/// loop starts exactly where this stopped, and meets a real error again on
+/// the side it belongs to -- a read error naming the operand, a write error
+/// standard output. One call cannot tell which of its two ends failed.
+///
+/// Not used for `-u`, which asks for each piece to be written as it is read.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn kernel_copy(file: &Input) -> bool {
+    use std::os::fd::{AsFd, AsRawFd};
+    use std::os::unix::fs::FileTypeExt;
+
+    let input = match file {
+        Input::File(f) => f.as_fd(),
+        // The lock's buffer is always empty here: every read through it asks
+        // for COPY_BUFSZ bytes, more than its capacity, which bypasses it.
+        Input::Stdin(s) => s.as_fd(),
+    };
+    let Ok(kind) = input
+        .try_clone_to_owned()
+        .map(std::fs::File::from)
+        .and_then(|f| f.metadata())
+        .map(|m| m.file_type())
+    else {
+        return false;
+    };
+    let (in_fd, out_fd) = (input.as_raw_fd(), io::stdout().as_fd().as_raw_fd());
+    loop {
+        // SAFETY: both descriptors are open for the duration of the call; a
+        // null offset means each file's own offset is used and advanced.
+        let moved = unsafe {
+            if kind.is_file() {
+                libc::sendfile(out_fd, in_fd, std::ptr::null_mut(), KERNEL_COPY_CHUNK)
+            } else if kind.is_fifo() {
+                libc::splice(
+                    in_fd,
+                    std::ptr::null_mut(),
+                    out_fd,
+                    std::ptr::null_mut(),
+                    KERNEL_COPY_CHUNK,
+                    0,
+                )
+            } else {
+                return false;
+            }
+        };
+        match moved {
+            0 => return true,
+            n if n > 0 => continue,
+            _ if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted => continue,
+            _ => return false,
+        }
     }
 }
 
@@ -180,6 +247,19 @@ fn cat_file(pathname: &Path, render: Render, stdout_id: Option<(u64, u64)>) -> R
     }
     #[cfg(not(unix))]
     let _ = stdout_id;
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    if render.is_plain() && !render.unbuffered {
+        // Anything still in standard output's buffer goes first, or the kernel
+        // copy would overtake it.
+        if let Err(e) = io::stdout().flush() {
+            plib::diag::write_error(&e);
+            return Err(Failure::Output);
+        }
+        if kernel_copy(&file) {
+            return Ok(());
+        }
+    }
+
     let mut buffer = vec![0; COPY_BUFSZ];
     let stdout = io::stdout();
     let mut handle = stdout.lock();
@@ -230,6 +310,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let render = Render {
         nonprinting: args.show_nonprinting || args.show_ends,
         ends: args.show_ends,
+        unbuffered: args.unbuffered,
     };
 
     #[cfg(unix)]

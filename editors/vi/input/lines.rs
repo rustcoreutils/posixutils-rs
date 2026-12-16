@@ -115,6 +115,25 @@ pub fn read_some(chunk: &mut [u8]) -> io::Result<usize> {
     read_stdin(chunk)
 }
 
+/// Whether input arrives within `timeout_ms`: bytes already queued, or
+/// standard input readable.  Reads nothing, and a signal ends the wait
+/// as if nothing came.
+pub fn input_ready(timeout_ms: i32) -> bool {
+    {
+        let p = pending();
+        if p.start < p.buf.len() {
+            return true;
+        }
+    }
+    let mut fd = libc::pollfd {
+        fd: libc::STDIN_FILENO,
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    // SAFETY: one initialised pollfd.
+    unsafe { libc::poll(&mut fd, 1, timeout_ms) > 0 }
+}
+
 /// Give back `bytes`, read but not used, to be read again first.
 pub fn unread(bytes: &[u8]) {
     if bytes.is_empty() {

@@ -490,6 +490,23 @@ fn test_pty_vi_survives_a_stop_signal() {
     assert_eq!(std::fs::read_to_string(&path).unwrap(), "bc\n");
 }
 
+/// A cursor key whose bytes arrive in two reads -- as over a slow link --
+/// is still one key, which text input ignores; read as <ESC> and two
+/// commands, it would end the input and the `Y` after it would yank.
+#[test]
+fn test_pty_vi_split_cursor_key_is_one_key() {
+    let (_td, path) = fixture("split.txt", "a\n");
+    let mut vi = ViPtySession::new(&path, 25, 80);
+    vi.sleep_ms(500);
+    vi.keys("iX\x1b");
+    vi.sleep_ms(30);
+    vi.keys("[B");
+    vi.sleep_ms(200);
+    vi.keys("Y\x1b:wq\r");
+    assert!(vi.wait());
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "XYa\n");
+}
+
 /// Test: ^C in command mode discards the partial command (count).
 #[test]
 fn test_pty_vi_interrupt_cancels_count() {

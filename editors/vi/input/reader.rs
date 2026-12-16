@@ -13,6 +13,11 @@ use super::key::Key;
 use crate::error::{Result, ViError};
 use std::io;
 
+/// How long a lone <ESC> waits for the rest of an escape sequence, in
+/// milliseconds: long enough for a sequence split by a slow link, short
+/// enough that leaving text input is not felt to lag.
+const ESC_WAIT_MS: i32 = 100;
+
 /// Reads key events from standard input.
 pub struct InputReader {
     /// Buffer for reading bytes.
@@ -45,13 +50,20 @@ impl InputReader {
     pub fn read_key(&mut self) -> Result<Key> {
         let b = self.read_byte()?;
 
-        // An escape sequence, if what follows the ESC (already here, not
-        // still to come) is one.  Otherwise the ESC is a key of its own and
-        // the bytes after it are keys too: ESC then `j` typed or pasted fast
-        // is ESC and `j`, not an unknown Alt-j that loses both.
-        // A terminal writes a sequence whole, so only bytes already read
-        // count: a sequence's parse never waits for more input.
+        // An escape sequence, if what follows the ESC is one.  Otherwise
+        // the ESC is a key of its own and the bytes after it are keys too:
+        // ESC then `j` typed or pasted fast is ESC and `j`, not an unknown
+        // Alt-j that loses both.  A terminal writes a sequence whole, but a
+        // slow link can deliver it in parts, so a lone ESC waits a moment
+        // (ESC_WAIT_MS) for more; once bytes follow it, the parse uses only
+        // those and never waits again.
         if b == 27 {
+            if self.pos == self.len && super::lines::input_ready(ESC_WAIT_MS) {
+                if let Err(e) = self.refill() {
+                    self.put_back(&[27]);
+                    return Err(e);
+                }
+            }
             let at = self.pos;
             if let Some(key) = self.parse_escape_sequence() {
                 return Ok(key);
@@ -76,20 +88,7 @@ impl InputReader {
             return Ok(b);
         }
 
-        // Every byte read is used: empty the buffer before a read that can
-        // fail, so a failed read does not hand back the last bytes again.
-        self.pos = 0;
-        self.len = 0;
-        self.len = match super::lines::read_some(&mut self.buffer) {
-            Ok(n) => n,
-            // A signal (SIGWINCH/SIGCONT/SIGINT) interrupted the read; surface
-            // it so the caller can service the pending signal and redraw.
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => {
-                return Err(ViError::Interrupted);
-            }
-            Err(e) => return Err(ViError::Io(e)),
-        };
-
+        self.refill()?;
         if self.len == 0 {
             // End of input: not an interrupt, which only asks for a redraw.
             return Err(ViError::Io(io::ErrorKind::UnexpectedEof.into()));
@@ -98,6 +97,23 @@ impl InputReader {
         let b = self.buffer[self.pos];
         self.pos += 1;
         Ok(b)
+    }
+
+    /// Read more input into the buffer, every byte of which has been used;
+    /// none at end of input.
+    fn refill(&mut self) -> Result<()> {
+        // Empty the buffer before a read that can fail, so a failed read
+        // does not hand back the last bytes again.
+        self.pos = 0;
+        self.len = 0;
+        self.len = match super::lines::read_some(&mut self.buffer) {
+            Ok(n) => n,
+            // A signal (SIGWINCH/SIGCONT/SIGINT) interrupted the read; surface
+            // it so the caller can service the pending signal and redraw.
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => return Err(ViError::Interrupted),
+            Err(e) => return Err(ViError::Io(e)),
+        };
+        Ok(())
     }
 
     /// Return `bytes` to the front of what is still to be read.

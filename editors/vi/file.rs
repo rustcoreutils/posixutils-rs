@@ -327,50 +327,6 @@ impl WriteStats {
     }
 }
 
-/// Write buffer range to a shell command.
-pub fn write_shell_input(
-    buffer: &Buffer,
-    start: usize,
-    end: usize,
-    command: &str,
-) -> Result<String> {
-    use std::io::Write as IoWrite;
-    use std::process::{Command, Stdio};
-
-    let _stop = crate::signals::StopDefault::new();
-    let mut child = Command::new("sh")
-        .arg("-c")
-        .arg(command)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()?;
-
-    // The filter may stop reading before we finish writing; that is its
-    // choice, reported as EPIPE, not a reason to take the signal.
-    let _sigpipe = plib::io::SigPipeIgnored::new();
-
-    // Write buffer content to stdin
-    if let Some(stdin) = child.stdin.as_mut() {
-        for line_num in start..=end {
-            if let Some(line) = buffer.line(line_num) {
-                stdin.write_all(&crate::bytes::encode(line.content()))?;
-                stdin.write_all(b"\n")?;
-            }
-        }
-    }
-
-    let output = child.wait_with_output()?;
-
-    if !output.status.success() {
-        return Err(ViError::InvalidCommand(
-            String::from_utf8_lossy(&output.stderr).to_string(),
-        ));
-    }
-
-    Ok(crate::bytes::decode(&output.stdout))
-}
-
 /// Get file information.
 pub fn file_info(path: &Path) -> Result<FileInfo> {
     if !path.exists() {

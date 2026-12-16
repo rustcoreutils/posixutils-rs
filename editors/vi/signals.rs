@@ -155,6 +155,16 @@ pub fn install_hangup_handlers() {
     install(libc::SIGTERM, handle_hangup);
 }
 
+/// Ignore SIGPIPE for good, so that a write to a pipe with no reader is an
+/// EPIPE error and never ends the session with the buffer unsaved: `:w
+/// !cmd`, a `!` filter or `:r !cmd` whose program stops reading, `ex`
+/// printing into a pipeline that has closed.  Children get the default
+/// back (`std::process::Command` restores it in the child).
+pub fn ignore_broken_pipes() {
+    // SAFETY: setting a disposition to SIG_IGN.
+    unsafe { libc::signal(libc::SIGPIPE, libc::SIG_IGN) };
+}
+
 /// Install the ex-mode handler for SIGINT, which ex acts on itself (POSIX ex,
 /// ASYNCHRONOUS EVENTS). Idempotent.
 pub fn install_ex_handlers() {

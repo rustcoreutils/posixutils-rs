@@ -1071,7 +1071,7 @@ impl Editor {
 
             // Print prompt unless silent, stdin is not a tty, or `prompt` unset.
             if !self.silent_mode && stdin_is_tty && self.options.prompt {
-                print!(":");
+                write!(stdout, ":")?;
                 stdout.flush()?;
             }
 
@@ -4570,8 +4570,11 @@ impl Editor {
 
     /// Execute :w !command - write buffer/range to command stdin.
     fn execute_shell_write(&mut self, range: &AddressRange, command: &str) -> Result<()> {
-        // Resolve range
-        let (start, end) = self.resolve_range(range)?;
+        // POSIX ex `write`: the default range is the whole buffer, for a
+        // program as for a file.
+        let (start, end) = self
+            .write_line_range(range)?
+            .unwrap_or((1, self.buffer.line_count()));
 
         // Collect lines to write
         let mut text = String::new();

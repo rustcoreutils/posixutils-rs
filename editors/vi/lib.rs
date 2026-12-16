@@ -102,6 +102,7 @@ pub fn run_editor(invoked_as: InvokedAs, args: &[String]) -> i32 {
     // removed behind the user's back, however old: as in historical ex and
     // nvi, only recovering one removes it.
     signals::install_hangup_handlers();
+    signals::ignore_broken_pipes();
 
     let mut opts = parse_args(invoked_as, args);
     let prog_name = invoked_as.name();

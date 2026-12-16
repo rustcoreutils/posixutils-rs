@@ -145,3 +145,23 @@ fn test_write_to_a_name_makes_it_the_alternate() {
     let (out, err, _) = run(dir.path(), &["-s"], "r b\n!echo %\nq!\n");
     assert_eq!(out.lines().last(), Some("b"), "{err}");
 }
+
+/// `:w !cmd` to a command that exits without reading all its input is
+/// the command's choice: ex is not killed by SIGPIPE, and goes on.
+#[test]
+fn test_ex_write_to_command_that_stops_reading() {
+    let mut content = String::new();
+    for i in 0..200_000 {
+        content.push_str(&format!("line {i}\n"));
+    }
+    let (code, err, dir) = super::ex_run(&content, &["-s"], "w !true\n1s/^/X/\nw out.txt\nq\n");
+    assert_eq!(code, 0, "ex must survive the closed pipe: {err}");
+    let out = std::fs::read_to_string(dir.path().join("out.txt")).unwrap();
+    assert!(out.starts_with("Xline 0\n"));
+}
+
+/// POSIX ex `write`: `w !cmd` with no range writes the whole buffer.
+#[test]
+fn test_ex_write_to_command_defaults_to_the_whole_buffer() {
+    assert_eq!(ok("a\nb\nc\n", "2\nw !cat\nq\n"), "b\na\nb\nc\n");
+}

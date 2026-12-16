@@ -208,11 +208,9 @@ impl ShellExecutor {
         // draining the child's stdout until the write finishes, so writing
         // inline deadlocks as soon as the child's output fills the pipe buffer:
         // each side waits for the other, and `:1,$!cat` on a large buffer hangs
-        // the editor.
-        // Held until after the join below: a command that exits early (`!head`)
-        // closes this pipe, and the feeder thread must see EPIPE rather than
-        // the process taking the signal and losing the buffer.
-        let _sigpipe = plib::io::SigPipeIgnored::new();
+        // the editor.  A command that exits early (`!head`) closes this
+        // pipe, and the feeder sees EPIPE (see
+        // `signals::ignore_broken_pipes`).
 
         let feeder = child.stdin.take().map(|mut stdin| {
             // The bytes the buffer stands for, escaped bytes as themselves.
@@ -274,11 +272,22 @@ impl ShellExecutor {
             .spawn()
             .map_err(|e| ViError::ShellError(format!("failed to spawn command: {}", e)))?;
 
-        // Write input to stdin
+        // Write input to stdin.  A command that exits without reading all
+        // its input (`true`, `head`) gives us EPIPE; that is the command's
+        // choice, not an error.
         if let Some(mut stdin) = child.stdin.take() {
-            stdin
-                .write_all(&crate::bytes::encode(input))
-                .map_err(|e| ViError::ShellError(format!("failed to write to command: {}", e)))?;
+            match stdin.write_all(&crate::bytes::encode(input)) {
+                Err(e) if e.kind() != std::io::ErrorKind::BrokenPipe => {
+                    // Closed first, so a child reading to the end exits.
+                    drop(stdin);
+                    let _ = child.wait();
+                    return Err(ViError::ShellError(format!(
+                        "failed to write to command: {}",
+                        e
+                    )));
+                }
+                _ => {}
+            }
         }
 
         // Wait for completion

@@ -164,3 +164,40 @@ fn test_suspend_without_job_control_does_not_stop() {
     assert_eq!(String::from_utf8_lossy(&out.stdout), "a\n");
     assert_eq!(out.status.code(), Some(0));
 }
+
+/// ex printing into a pipeline whose reader has gone gets EPIPE, not
+/// SIGPIPE: the session goes on, and the script's later edits are saved.
+#[test]
+fn test_ex_survives_printing_to_a_closed_pipe() {
+    let dir = TempDir::new().unwrap();
+    let file = dir.path().join("f.txt");
+    let mut text = String::new();
+    for i in 0..100_000 {
+        text.push_str(&format!("line {i}\n"));
+    }
+    fs::write(&file, &text).unwrap();
+    let mut child = Command::new(get_binary_path("ex"))
+        .arg("-s")
+        .arg(&file)
+        .env("TMPDIR", dir.path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    // Read one line of the output, then close it.
+    let mut out = BufReader::new(child.stdout.take().unwrap());
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"%p\n1d\nw\nq\n")
+        .unwrap();
+    let mut first = String::new();
+    out.read_line(&mut first).unwrap();
+    assert_eq!(first, "line 0\n");
+    drop(out);
+    let status = child.wait().unwrap();
+    assert!(status.code().is_some(), "ex was killed: {status:?}");
+    assert!(fs::read_to_string(&file).unwrap().starts_with("line 1\n"));
+}

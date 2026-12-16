@@ -372,11 +372,11 @@ impl Buffer {
     /// Split everything `reader` holds into buffer lines, and say how many
     /// bytes that was.
     ///
-    /// Bytes, not text: ed edits any file, and reading it as UTF-8 refused
-    /// one byte that was not -- after `e` had already taken its name, so a
-    /// later `w` wrote an empty buffer over it.  A last line without a
-    /// newline gets one, as historical ed does, or text appended after it
-    /// would be glued onto it; the count is still of the bytes read.
+    /// Bytes, not text: ed edits any file, and reading it as UTF-8 would refuse
+    /// one with a byte that is not -- after `e` has already taken its name, so
+    /// a later `w` would write an empty buffer over it.  A last line without a
+    /// newline gets one, as historical ed does, or text appended after it would
+    /// be glued onto it; the count is still of the bytes read.
     fn split_lines<R: BufRead>(mut reader: R) -> io::Result<(Vec<Vec<u8>>, usize)> {
         let mut lines = Vec::new();
         let mut byte_count = 0;

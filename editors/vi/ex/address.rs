@@ -17,11 +17,9 @@ use crate::error::{Result, ViError};
 
 /// Everything address resolution needs from the editor.
 ///
-/// Previously `resolve` took only `(&Buffer, usize)`, which is why marks could
-/// not be resolved (#X16) and why line 0 could not be permitted for the
-/// insert-class commands (#X15) — neither piece of state was reachable. Passing
-/// a context keeps the call sites one-liners and gives later additions somewhere
-/// to go.
+/// Marks and whether line 0 is permitted (for the insert-class commands) live
+/// outside the buffer. Passing a context keeps the call sites one-liners and
+/// gives later additions somewhere to go.
 pub struct AddrCtx<'a> {
     /// The buffer being addressed.
     pub buffer: &'a Buffer,
@@ -39,7 +37,7 @@ pub struct AddrCtx<'a> {
     /// The `magic` edit option.
     pub magic: bool,
     /// The `wrapscan` edit option: whether a search goes on past the end of
-    /// the buffer (POSIX 94492, 94504).
+    /// the buffer.
     pub wrapscan: bool,
 }
 
@@ -146,7 +144,7 @@ impl Address {
             Address::Last => Ok(buffer.line_count().max(1)),
             Address::Line(n) => {
                 // Line 0 is legal only where the command inserts *after* the
-                // address, in which case it means "before line 1" (#X15).
+                // address, in which case it means "before line 1".
                 let too_small = *n == 0 && !ctx.allow_zero;
                 if too_small || *n > buffer.line_count() {
                     Err(ViError::InvalidAddress(format!("line {}", n)))
@@ -199,7 +197,7 @@ impl Address {
                 Err(ViError::PatternNotFound(pattern.clone()))
             }
             Address::Mark(c) => {
-                // `''` is the previous-context mark (95142).
+                // `''` is the previous-context mark.
                 let idx = crate::buffer::mark_slot(*c).ok_or(ViError::MarkNotSet(*c))?;
                 match ctx.marks.then(|| buffer.mark(idx)).flatten() {
                     Some(pos) if pos.line >= 1 && pos.line <= buffer.line_count() => Ok(pos.line),
@@ -216,9 +214,8 @@ impl Address {
 
 /// `line` moved by `offset`, if that is a line of a buffer of `last` lines.
 ///
-/// Checked: an offset too large for the arithmetic is out of range, where
-/// the `i32` it used to be parsed into wrapped `+18446744073709551615` to
-/// `-1` and addressed the line before.
+/// Checked: an offset too large for the arithmetic is out of range, rather
+/// than wrapping (`+18446744073709551615` must not address the line before).
 fn offset_line(line: usize, offset: i64, last: usize) -> Result<usize> {
     i64::try_from(line)
         .ok()
@@ -251,7 +248,7 @@ impl Address {
 
 impl Address {
     /// Whether using this address is a jump that sets the previous-context
-    /// mark (POSIX 95144-95147): `$`, a positive line number, a search or a
+    /// mark: `$`, a positive line number, a search or a
     /// mark -- with any offset.
     pub fn is_jump(&self) -> bool {
         match self {
@@ -303,7 +300,7 @@ pub struct AddressRange {
     /// POSIX: `;` sets the current line to the first address before the second
     /// is evaluated, so `2;+1` is line 3. With `,` the second address is still
     /// evaluated against the *original* current line, so `2,+1` is
-    /// current+1 (#X10). Both used to behave like `;`.
+    /// current+1.
     pub semi: bool,
 }
 
@@ -375,7 +372,7 @@ impl AddressRange {
             None => ctx.current,
         };
 
-        // `;` re-bases the second address on the first; `,` does not (#X10).
+        // `;` re-bases the second address on the first; `,` does not.
         let end = match &self.end {
             Some(addr) => {
                 if self.semi {
@@ -401,7 +398,7 @@ impl AddressRange {
 /// the trailing delimiter be omitted.
 ///
 /// Neither `\delim` nor a delimiter inside a bracket expression ends the
-/// RE (95689-95695): `/x\/y/` and `/[/]/` are one pattern each.  Finding the
+/// RE: `/x\/y/` and `/[/]/` are one pattern each.  Finding the
 /// first delimiter character, as before, split both.
 pub fn scan_pattern(input: &str, delim: char) -> (String, &str) {
     let mut pattern = String::new();
@@ -485,7 +482,7 @@ pub fn parse_address(input: &str) -> Option<(Address, &str)> {
         }
         '\'' | '`' => {
             // Mark. Both `'x` and `` `x `` are accepted. Slice by char
-            // boundary: `&input[2..]` panicked on a multibyte mark (#X30).
+            // boundary: `&input[2..]` panicked on a multibyte mark.
             let mut it = input.char_indices();
             it.next()?; // the quote
             let (_, mark) = it.next()?;
@@ -573,9 +570,8 @@ pub fn parse_address_range(input: &str) -> (AddressRange, &str) {
 
     // Accumulate every `addr[,;]addr[,;]addr...` in the chain rather than
     // handling a single separator. POSIX discards all but the last two
-    // addresses (#X17); previously `1,2,3p` reached the command splitter with a
-    // leading `,` still attached and died as "Invalid command". `ed` does the
-    // same thing in `normalize_addrvec` (ed/parser.rs).
+    // addresses, so `1,2,3p` is `2,3p`. `ed` does the same thing in
+    // `normalize_addrvec` (ed/parser.rs).
     let mut addrs: Vec<Option<Address>> = Vec::new();
     let mut seps: Vec<char> = Vec::new();
     let mut rest = input;

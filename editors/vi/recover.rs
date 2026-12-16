@@ -147,7 +147,7 @@ pub fn recover_dir(base: &str) -> io::Result<Rc<RecoverDir>> {
 
 /// Open and verify an existing recovery directory. `O_NOFOLLOW` refuses a
 /// symlink outright, so a planted link is never followed (a path-based chmod
-/// before the check used to tighten whatever directory a link named).
+/// before the check would tighten whatever directory a link named).
 fn open_dir(path: PathBuf) -> io::Result<Rc<RecoverDir>> {
     let cpath = CString::new(path.as_os_str().as_bytes())
         .map_err(|_| io::Error::from_raw_os_error(libc::EINVAL))?;
@@ -554,7 +554,7 @@ pub fn remove(info: &RecoverInfo) {
     info.dir.unlink(&info.name);
 }
 
-/// The mail `notify` sends (95222-95225): the file's name, when it was
+/// The mail `notify` sends (POSIX ex `preserve`): the file's name, when it was
 /// preserved (`when`, from [`local_time`], in the encoding of `LC_TIME`), and
 /// an ex command that recovers it.
 fn notice(user: &str, orig: Option<&Path>, when: &[u8]) -> Vec<u8> {

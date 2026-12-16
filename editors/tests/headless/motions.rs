@@ -9,7 +9,7 @@
 
 //! vi motions: the commands that had none (`W B E + - <CR> <space> ^N ^P
 //! ^H ^J`), the motions operators lacked (`/ ? n N [[ ]] ; ,`), and the
-//! boundaries `{ } [[ ]]` land on (vi 120909-120992).
+//! boundaries `{ } [[ ]]` land on (POSIX vi).
 
 use vi_rs::Editor;
 
@@ -89,7 +89,7 @@ fn test_operator_with_find_repeat() {
 
 #[test]
 fn test_operator_with_sections() {
-    // 120914-120917: line-wise, through the boundary line.
+    // POSIX vi `[[`: line-wise, through the boundary line.
     assert_eq!(text("a\nb\n{\nc\n", "d]]"), "c\n");
     assert_eq!(text("x\n{\nb\nc\n", "Gd[["), "x\n");
 }
@@ -111,8 +111,8 @@ fn test_paragraph_lands_on_the_blank_line() {
 
 #[test]
 fn test_delete_paragraph_is_line_wise_through_the_boundary() {
-    // 120914-120917: from a line start, d} takes whole lines up to and
-    // including the boundary line.
+    // From a line start, d} takes whole lines up to and including the boundary
+    // line.
     assert_eq!(text("a\nb\n\nc\n", "d}"), "c\n");
     // From mid-line, up to but not including the boundary's first
     // character -- so through the newline before it.
@@ -146,7 +146,7 @@ fn test_huge_count_does_not_panic() {
 
 #[test]
 fn test_replace_with_newline() {
-    // 121498-121506: count characters become count new lines.
+    // POSIX vi `r`: count characters become count new lines.
     assert_eq!(run("abcd\n", "lr\r"), ("a\ncd\n".to_string(), 2, 0));
     assert_eq!(run("abcd\n", "l2r\r"), ("a\n\nd\n".to_string(), 3, 0));
     assert_eq!(text("  abcd\n", ":set ai\r3lr\r"), "  a\n  cd\n");

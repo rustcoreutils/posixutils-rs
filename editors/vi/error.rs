@@ -74,10 +74,10 @@ pub enum ViError {
     CountOutOfRange,
     /// `:pop` or `^T` with nothing left to return to.
     TagStackEmpty,
-    /// `:unmap` naming something that is not in that mode's map list
-    /// (95457-95462). Carries the `lhs` and whether `!` was given.
+    /// `:unmap` naming something that is not in that mode's map list (POSIX ex
+    /// `unmap`). Carries the `lhs` and whether `!` was given.
     NoSuchMap(String, bool),
-    /// `:una` naming something that is not an abbreviation (95436-95437).
+    /// `:una` naming something that is not an abbreviation.
     NoSuchAbbreviation(String),
     /// Invalid line number.
     InvalidLine(usize),

@@ -18,11 +18,9 @@ use crate::error::{Result, ViError};
 
 /// How an operator's region relates to the motion's endpoints.
 ///
-/// This is the piece of information every operator needs and none of them
-/// had: the motions computed `linewise` correctly, the dispatcher returned
-/// only the position, and each operator then hardcoded a character-mode
-/// range.  Inclusivity was not represented at all outside a special case for
-/// `cw`, so `de`, `d$`, `df` and `d%` all stopped one character short.
+/// Every operator needs this to build its range: linewise or characterwise,
+/// and inclusive or not -- without inclusivity `de`, `d$`, `df` and `d%`
+/// would stop one character short.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum MotionClass {
     /// The region stops just before the character the motion landed on.
@@ -223,9 +221,8 @@ pub fn move_to_line_end(buffer: &Buffer, count: usize) -> Result<MotionResult> {
         let new_pos = Position::new(target_line, new_col);
 
         // POSIX (vi, "Move to End-of-Line"): inclusive, whatever the count.
-        // The old "line-wise when starting at or before the first non-blank"
-        // branch was the exclusive-motion adjustment misapplied here; an
-        // inclusive motion is never subject to it.
+        // The exclusive-motion adjustment ("line-wise when starting at or
+        // before the first non-blank") never applies to an inclusive motion.
         let range = Range::chars(pos, new_pos);
         return Ok(MotionResult::with_range(new_pos, range).inclusive());
     }
@@ -430,10 +427,10 @@ pub fn move_sentence_backward(buffer: &Buffer, count: usize) -> Result<MotionRes
 /// pairs (the `paragraphs` and `sections` options) that mark one.
 #[derive(Debug, Clone, Copy)]
 pub enum Boundary<'a> {
-    /// A section boundary (vi 120521-120533): a form feed or `{` first, a
+    /// A section boundary: a form feed or `{` first, a
     /// `sections` macro, the first and last lines.
     Section { sections: &'a str },
-    /// A paragraph boundary (120534-120542): a section boundary, a
+    /// A paragraph boundary: a section boundary, a
     /// `paragraphs` macro, or a run of blank lines.
     Paragraph {
         sections: &'a str,
@@ -491,7 +488,7 @@ impl Boundary<'_> {
 }
 
 /// Move to the start of the `count`th next (`]]`, `}`) or previous (`[[`,
-/// `{`) boundary (vi 120909-120947, 120983-120992).  Past the last
+/// `{`) boundary.  Past the last
 /// boundary forward is the last line -- its last character unless it is
 /// empty -- and backward the first character of the buffer.
 ///

@@ -125,7 +125,8 @@ fn test_vi_m_accepts_quote_mark() {
 
 #[test]
 fn test_vi_address_with_bar_prints_and_sets_context_mark() {
-    // 94553-94561: `:3|` is not 6.a -- it is an implied print, which jumps.
+    // POSIX ex, Command Line Parsing: `:3|` is not 6.a -- it is an implied
+    // print, which jumps.
     let mut e = editor("a\nb\nc\n");
     e.execute_keys(":3|\r''").unwrap();
     assert_eq!(e.get_cursor().line, 1);
@@ -133,7 +134,7 @@ fn test_vi_address_with_bar_prints_and_sets_context_mark() {
 
 #[test]
 fn test_quit_twice_with_files_left() {
-    // 95262-95264: with files left, `:q` is an error -- unless the command
+    // POSIX ex `quit`: with files left, `:q` is an error -- unless the command
     // before it was a quit too.
     let dir = plib::tmp::TempDir::new().unwrap();
     let (f, g) = (dir.path().join("f"), dir.path().join("g"));
@@ -174,7 +175,7 @@ fn on_two_files(dir: &plib::tmp::TempDir) -> Editor {
 
 #[test]
 fn test_wq_and_zz_follow_the_quit_rules() {
-    // 95497, 95537-95540: write, then quit as `:q` would.
+    // POSIX ex `wq` and `xit`: write, then quit as `:q` would.
     let dir = plib::tmp::TempDir::new().unwrap();
     let mut e = on_two_files(&dir);
     e.execute_keys(":wq\r").unwrap();

@@ -15,11 +15,11 @@
 //! plus the number of blocks -- about the square root of the length --
 //! wherever it lands.
 //!
-//! Editors splice anywhere.  A plain `Vec` made every edit near the front
-//! move every line after it (`g/re/d` over a large file was quadratic); a
-//! gap buffer fixed edits that cluster, but not an edit that alternates
-//! between two places, which is what `g/^/m0` does: reversing 200 000 lines
-//! moved the gap the length of the buffer twice per line, 10 s.
+//! Editors splice anywhere.  A plain `Vec` makes every edit near the front
+//! move every line after it (`g/re/d` over a large file is quadratic); a
+//! gap buffer handles edits that cluster, but not an edit that alternates
+//! between two places, which is what `g/^/m0` does: it moves the gap the
+//! length of the buffer twice per line.
 
 /// The size blocks are cut to.  A block is kept between a quarter of this
 /// and twice it, except a lone block, which may be shorter.

@@ -9,12 +9,12 @@
 
 //! Commands over large buffers stay linear.
 //!
-//! Each case was quadratic once: `:m`/`:t` undo copied every line between
-//! source and destination (`g/^/m0` on 20 000 lines ran out of 8 GB), and
-//! `:g` renumbered every line it had still to visit after each edit
-//! (`g/^/d` on 200 000 lines took 25 s).  The bounds are generous -- an
-//! unoptimized build on a loaded machine must pass -- and far below what
-//! the quadratic versions take at these sizes.
+//! Each case guards a quadratic trap: `:m`/`:t` undo copying every line
+//! between source and destination (`g/^/m0` exhausts memory), and `:g`
+//! renumbering every line it has still to visit after each edit
+//! (`g/^/d`).  The bounds are generous -- an unoptimized build on a loaded
+//! machine must pass -- and far below what a quadratic version takes at
+//! these sizes.
 
 use super::addresses::ok;
 use std::time::{Duration, Instant};
@@ -29,7 +29,7 @@ fn timed(content: &str, script: &str) -> String {
     let took = start.elapsed();
     assert!(
         took < Duration::from_secs(30),
-        "{script:?} took {took:?}: quadratic again?"
+        "{script:?} took {took:?}: quadratic?"
     );
     out
 }

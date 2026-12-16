@@ -278,7 +278,6 @@ fn test_pty_vi_long_line_wrapping() {
 }
 
 /// Test: vi survives a terminal resize (SIGWINCH) and remains responsive.
-/// Regression test for audit #V1 (SIGWINCH not handled).
 #[test]
 fn test_pty_vi_resize_survives_and_saves() {
     let td = tempdir().unwrap();
@@ -332,7 +331,6 @@ fn test_pty_vi_resize_survives_and_saves() {
 }
 
 /// Test: ^C in command mode discards the partial command (count).
-/// Regression test for audit #V8 (interrupt silently ignored).
 #[test]
 fn test_pty_vi_interrupt_cancels_count() {
     let td = tempdir().unwrap();
@@ -354,7 +352,7 @@ fn test_pty_vi_interrupt_cancels_count() {
     assert_eq!(contents, "L2\nL3\n", "interrupt should cancel the count");
 }
 
-/// Test: sentence motion `)` works as a delete target (#V6).
+/// Test: sentence motion `)` works as a delete target.
 #[test]
 fn test_pty_vi_sentence_motion_delete() {
     let td = tempdir().unwrap();
@@ -373,7 +371,7 @@ fn test_pty_vi_sentence_motion_delete() {
     assert_eq!(contents, "Two.  Three.\n");
 }
 
-/// Test: `_` moves to the first non-blank of the line (#V7).
+/// Test: `_` moves to the first non-blank of the line.
 #[test]
 fn test_pty_vi_underscore_first_nonblank() {
     let td = tempdir().unwrap();
@@ -393,8 +391,7 @@ fn test_pty_vi_underscore_first_nonblank() {
 
 #[test]
 fn test_pty_vi_substitute_char_saves_to_register() {
-    // #V17: `s` was handled in the pre-parser fast path, so it saved nothing
-    // to a register, recorded no undo, and ignored a count. Here `3s` must
+    // `s` saves to a register, records undo and takes a count. Here `3s` must
     // replace three characters AND leave them in the unnamed register, so a
     // following `p` can put them back.
     let td = tempdir().unwrap();
@@ -420,8 +417,8 @@ fn test_pty_vi_substitute_char_saves_to_register() {
 
 #[test]
 fn test_pty_vi_nul_reinserts_previous_input() {
-    // #V15: a NUL in insert mode re-inserts the text from the previous insert
-    // session. It needs cross-session storage, which is why it was deferred.
+    // A NUL in insert mode re-inserts the text from the previous insert
+    // session.
     let td = tempdir().unwrap();
     let file_path = td.path().join("test.txt");
     std::fs::write(&file_path, "").unwrap();
@@ -445,11 +442,11 @@ fn test_pty_vi_nul_reinserts_previous_input() {
     );
 }
 
-/// #V22: a TAB byte typed at a real terminal must reach the buffer.
+/// A TAB byte typed at a real terminal must reach the buffer.
 ///
 /// This has to be a PTY test. `Editor::execute_keys` does its own
 /// byte-to-`Key` translation, so a headless test never touches
-/// `Key::from_byte` — which is exactly where TAB was being swallowed.
+/// `Key::from_byte` — which is exactly where TAB must become `Key::Tab`.
 #[test]
 fn test_pty_vi_tab_is_inserted() {
     let td = tempdir().unwrap();
@@ -471,8 +468,8 @@ fn test_pty_vi_tab_is_inserted() {
     );
 }
 
-/// #V23: `^V` followed by ESC inserts a literal ESC rather than leaving
-/// insert mode. Driven through the PTY so the escape byte goes through
+/// `^V` followed by ESC inserts a literal ESC rather than leaving insert mode.
+/// Driven through the PTY so the escape byte goes through
 /// `InputReader::read_key`, which headless tests bypass.
 #[test]
 fn test_pty_vi_ctrl_v_inserts_literal_escape() {
@@ -505,7 +502,7 @@ fn test_pty_vi_ctrl_v_inserts_literal_escape() {
     );
 }
 
-/// #V21: `>>` shifts by one shiftwidth, not by `shiftwidth` tab characters.
+/// `>>` shifts by one shiftwidth, not by `shiftwidth` tab characters.
 #[test]
 fn test_pty_vi_shift_right_is_one_shiftwidth() {
     let td = tempdir().unwrap();
@@ -527,9 +524,8 @@ fn test_pty_vi_shift_right_is_one_shiftwidth() {
     );
 }
 
-/// #V25/#V26: autoindent and `^D` driven through a real terminal, so the
-/// 0x14/0x04 bytes go through `Key::from_byte` rather than the headless
-/// translator.
+/// Autoindent and `^D` driven through a real terminal, so the 0x14/0x04 bytes
+/// go through `Key::from_byte` rather than the headless translator.
 #[test]
 fn test_pty_vi_autoindent_and_ctrl_d() {
     let td = tempdir().unwrap();
@@ -555,10 +551,9 @@ fn test_pty_vi_autoindent_and_ctrl_d() {
 }
 
 /// `:vi[sual]` in ex command mode takes `[1addr][type][count]`
-/// (ex.md §95472-95490): the addressed line becomes the current line and the
-/// count sets the `window` edit option. The command used to be parsed as a bare
-/// `ExCommand::Visual` with its arguments discarded, so `:5vi` entered visual
-/// mode with the cursor wherever it already was.
+/// (POSIX ex `visual`): the addressed line becomes the current line and the
+/// count sets the `window` edit option, so `:5vi` enters visual mode on line 5,
+/// not with the cursor wherever it already was.
 #[test]
 fn test_pty_ex_visual_honours_address_and_count() {
     let dir = TempDir::new().unwrap();
@@ -603,11 +598,11 @@ fn test_pty_ex_visual_honours_address_and_count() {
 
 /// POSIX requires vi to preserve a modified buffer on SIGHUP/SIGTERM.
 ///
-/// The handlers were installed with `libc::signal`, whose BSD semantics
-/// include SA_RESTART: an interrupted `read` is restarted by the kernel
-/// rather than returning EINTR, so the visual loop -- which services signals
-/// only when a read comes back interrupted -- never noticed the flag and the
-/// unsaved buffer went with the process.
+/// The handlers must not be installed with `libc::signal`, whose BSD semantics
+/// include SA_RESTART: an interrupted `read` is restarted by the kernel rather
+/// than returning EINTR, so the visual loop -- which services signals only when
+/// a read comes back interrupted -- would never notice the flag and the unsaved
+/// buffer would go with the process.
 #[test]
 fn test_pty_vi_preserves_the_buffer_on_sigterm() {
     let td = tempdir().unwrap();
@@ -668,11 +663,11 @@ fn test_pty_vi_preserves_the_buffer_on_sigterm() {
 }
 
 /// `:!command` puts the terminal back in cooked mode for the child and then
-/// restores it. It restored unconditionally, and `disable_raw_mode` reports
-/// success whether or not it had anything to do -- so in ex, which is never
-/// in raw mode, the "restore" put the terminal *into* raw mode. The tty then
-/// stopped translating CR and delivering whole lines, and the next command
-/// never arrived: the session hung.
+/// restores it -- only if it was raw. `disable_raw_mode` reports success
+/// whether or not it had anything to do, so in ex, which is never in raw mode,
+/// an unconditional "restore" would put the terminal *into* raw mode. The tty
+/// would then stop translating CR and delivering whole lines, and the next
+/// command would never arrive: the session hangs.
 #[test]
 fn test_pty_ex_is_not_left_in_raw_mode_after_a_shell_command() {
     let td = tempdir().unwrap();
@@ -741,10 +736,10 @@ fn test_pty_ex_is_not_left_in_raw_mode_after_a_shell_command() {
 
 /// A parameterized cursor key must be consumed whole.
 ///
-/// `parse_csi_sequence` stopped at the first byte that was not a digit or
-/// `~`, leaving the rest in the input stream to be read as ordinary commands:
-/// Ctrl-Right (`ESC [ 1 ; 5 C`) delivered `5C`, and `C` changes to the end of
-/// the line -- a destructive edit produced by pressing an arrow key.
+/// Stopping at the first byte that is not a digit or `~` would leave the rest
+/// in the input stream to be read as ordinary commands: Ctrl-Right
+/// (`ESC [ 1 ; 5 C`) would deliver `5C`, and `C` changes to the end of the line
+/// -- a destructive edit produced by pressing an arrow key.
 #[test]
 fn test_pty_vi_parameterized_cursor_key_does_not_edit() {
     let td = tempdir().unwrap();
@@ -867,8 +862,8 @@ fn test_pty_vi_map_and_abbreviation() {
 }
 
 /// `:map Q :wq^V^M` end to end: the mapping people actually write, whose
-/// carriage return can only be entered with a `^V` and which used to be
-/// unenterable because `^V` never reached the command line.
+/// carriage return can only be entered with a `^V`, so `^V` must reach the
+/// command line.
 #[test]
 fn test_pty_vi_map_with_a_quoted_carriage_return() {
     let td = tempdir().unwrap();

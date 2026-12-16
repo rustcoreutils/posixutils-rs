@@ -12,11 +12,11 @@
 /// Round `byte_offset` down to the nearest character boundary, clamping to the
 /// end of `content`.
 ///
-/// This is the primitive the cursor model was missing.  Normalising a column
-/// with a bare `min()` lowers an out-of-range offset but leaves an in-range
-/// one alone, so a mid-character offset stayed representable and the next
-/// slice panicked.  (`str::floor_char_boundary` is still unstable in the
-/// Rust version this crate targets.)
+/// The cursor model normalises columns with this.  A bare `min()` lowers an
+/// out-of-range offset but leaves an in-range one alone, so a mid-character
+/// offset would stay representable and the next slice would panic.
+/// (`str::floor_char_boundary` is still unstable in the Rust version this
+/// crate targets.)
 pub fn floor_char_boundary(content: &str, byte_offset: usize) -> usize {
     let mut offset = byte_offset.min(content.len());
     while offset > 0 && !content.is_char_boundary(offset) {
@@ -118,10 +118,10 @@ pub fn display_col(content: &str, byte_offset: usize, tabstop: usize) -> usize {
 /// Render an indent of `width` display columns as tabs followed by spaces.
 ///
 /// This is the form POSIX prescribes for autoindent (ex `autoindent`,
-/// 95739-95741: "using first as many <tab> characters as possible, as
+/// "using first as many <tab> characters as possible, as
 /// determined by the editor option tabstop, and then using <space>
 /// characters"), and it is permitted when shifting, where leading blanks may be
-/// "changed into other <blank> characters" (95631).
+/// "changed into other <blank> characters".
 pub fn render_indent(width: usize, tabstop: usize) -> String {
     let ts = tabstop.max(1);
     let tabs = width / ts;

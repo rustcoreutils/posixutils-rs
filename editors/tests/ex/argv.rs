@@ -7,8 +7,8 @@
 // SPDX-License-Identifier: MIT
 //
 
-//! The command line: XBD 12.2 option syntax (ex 94191-94192), `-r`
-//! (94198-94209, 94444-94451) and `-t` with file operands (94460-94469).
+//! The command line: XBD 12.2 Utility Syntax Guidelines, `-r` and `-t` with
+//! file operands (POSIX ex, OPTIONS and Initialization in ex and vi).
 
 use plib::testing::get_binary_path;
 use plib::tmp::TempDir;
@@ -92,7 +92,7 @@ fn test_bad_options_are_errors() {
 
 #[test]
 fn test_recover_lists_before_reading_exrc() {
-    // 94207-94209: .exrc is ignored; a command in it must not run.
+    // POSIX ex, OPTIONS: .exrc is ignored; a command in it must not run.
     let dir = TempDir::new().unwrap();
     fs::write(dir.path().join(".exrc"), "!echo EXRC-RAN\n").unwrap();
     let (out, _, code) = run(dir.path(), &["-r"], "");
@@ -103,7 +103,7 @@ fn test_recover_lists_before_reading_exrc() {
 
 #[test]
 fn test_recover_without_saved_data_edits_the_file() {
-    // 94449-94451: a message, then the edit proceeds as usual.
+    // A message, then the edit proceeds as usual.
     let dir = with_file("a\nb\n");
     let (out, err, code) = run(dir.path(), &["-s", "-r", "f"], "%p\nq!\n");
     assert_eq!((out.as_str(), code), ("a\nb\n", 0), "{err}");
@@ -163,7 +163,7 @@ fn test_recover_command_without_saved_data_edits_the_file() {
 
 #[test]
 fn test_c_runs_from_the_last_line() {
-    // 94454-94455, for a recovered file too.
+    // POSIX ex, Initialization in ex and vi, for a recovered file too.
     let dir = with_file("a\nb\nc\n");
     let d = dir.path();
     assert_eq!(run(d, &["-s", "-c", ".p", "f"], "q!\n").0, "c\n");
@@ -173,7 +173,7 @@ fn test_c_runs_from_the_last_line() {
 
 #[test]
 fn test_c_runs_before_the_tag_movement() {
-    // 94458-94459: -c from the last line, then the tag moves the cursor.
+    // -c from the last line, then the tag moves the cursor.
     let dir = with_file("a\nb\nc\n");
     let d = dir.path();
     fs::write(d.join("tags"), "t\tf\t/^b$/\n").unwrap();
@@ -211,7 +211,7 @@ fn test_recovered_file_keeps_its_operand_name() {
 
 #[test]
 fn test_directory_operand_gives_an_empty_buffer() {
-    // 94952-94953: editing goes on, with nothing in the buffer.
+    // POSIX ex `edit`: editing goes on, with nothing in the buffer.
     let dir = TempDir::new().unwrap();
     fs::create_dir(dir.path().join("d")).unwrap();
     let (out, err, _) = run(dir.path(), &["-s", "d"], "a\nX\n.\n%p\nq!\n");
@@ -250,7 +250,7 @@ fn test_unreadable_file_starts_readonly_so_it_is_not_overwritten() {
 
 #[test]
 fn test_readonly_set_by_the_user_survives_an_edit() {
-    // 95861-95863.
+    // POSIX ex `readonly` edit option.
     let dir = with_file("a\n");
     fs::write(dir.path().join("g"), "g\n").unwrap();
     let (out, _, _) = run(dir.path(), &["-s", "f"], "set ro\ne g\nset readonly?\nq!\n");

@@ -11,9 +11,9 @@
 //! answers `:s///c` reads) and for visual mode's keys alike.
 //!
 //! Read with `read(2)` itself, so that a signal reaches the editor: std's
-//! buffered line reads retry an interrupted read, and a hangup or interrupt
-//! arriving while ex waited for a line went unnoticed until the next line
-//! came -- which, after a hangup, it never does.  The one buffer serves both
+//! buffered line reads retry an interrupted read, so a hangup or interrupt
+//! arriving while ex waits for a line would go unnoticed until the next line
+//! comes -- which, after a hangup, it never does.  The one buffer serves both
 //! modes, so input typed ahead is neither lost nor reordered when `Q` or
 //! `:vi` switches between them.
 
@@ -93,7 +93,7 @@ pub fn read_line(out: &mut Vec<u8>) -> io::Result<usize> {
     }
 }
 
-/// Drop a partly entered line, as an interrupt does (94297-94299).
+/// Drop a partly entered line, as an interrupt does.
 pub fn discard_partial() {
     let mut p = pending();
     let end = p.buf.len();

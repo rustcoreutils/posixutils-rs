@@ -11,7 +11,7 @@
 //!
 //! Lines carry an identity ([`LineId`]) for as long as they exist: through
 //! in-place edits, moves, and an undo that puts them back.  Everything that
-//! must follow a line -- marks (POSIX 95138), a held position, the lines a
+//! must follow a line -- marks, a held position, the lines a
 //! `:g` has still to visit, the line `U` restores -- names it by identity,
 //! so no edit has to renumber anything.
 //!
@@ -257,7 +257,7 @@ impl Buffer {
     }
 
     /// `u`: reverse the last command that changed the buffer, *including
-    /// undo* (POSIX 95442), so a second `u` puts the change back.
+    /// undo*, so a second `u` puts the change back.
     pub fn undo_toggle(&mut self) -> Result<UndoReport> {
         let (group, was_undo) = self.history.take_for_toggle()?;
         Ok(self.reverse(group, was_undo))
@@ -350,7 +350,7 @@ impl Buffer {
         }
     }
 
-    /// Put the cursor where `u` leaves it (vi.md 121548-121565).
+    /// Put the cursor where `u` leaves it.
     fn place_after_undo(&mut self, report: &UndoReport) {
         self.set_line(report.line);
         match (report.kind, report.changed_column) {
@@ -372,7 +372,7 @@ impl Buffer {
     }
 
     /// `U`: restore the current line to what it was when it became the
-    /// current line (vi.md 121567-121572).  A second `U` undoes the first.
+    /// current line.  A second `U` undoes the first.
     pub fn restore_line(&mut self) -> Result<()> {
         let idx = self.cursor.line.wrapping_sub(1);
         let entry = self.lines.get(idx).ok_or(ViError::NothingToUndo)?;
@@ -461,7 +461,7 @@ impl Buffer {
 
     /// Move lines `start..=end` to follow line `after` (numbered as before
     /// the move, and outside the range; 0 for the top).  A moved line is the
-    /// same line, and keeps its marks (POSIX 95138).  Returns the moved
+    /// same line, and keeps its marks.  Returns the moved
     /// lines' new first line number.
     pub fn move_lines(&mut self, start: usize, end: usize, after: usize) -> usize {
         let moved = self.splice_entries(start - 1, end, Vec::new());
@@ -1209,7 +1209,7 @@ mod tests {
 
     #[test]
     fn test_a_mark_set_again_is_not_overridden_by_undo() {
-        // POSIX 95447-95448: "unless it was reset subsequent to the
+        // "unless it was reset subsequent to the
         // deletion".
         let mut buf = Buffer::from_text("a\nb\nc");
         buf.set_mark(0, Position::new(2, 0));

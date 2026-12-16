@@ -393,9 +393,8 @@ impl CommandParser {
             // The motion carries the *product*, not just the count typed after
             // the operator.  POSIX multiplies the two ("2d3w" deletes six
             // words), and the operator+motion path reads only this count --
-            // so passing count2 alone made `2dw` delete one word and `2d3w`
-            // delete three.  The doubled forms (`dd`, `yy`, `cc`) read
-            // `cmd.count` instead, which is why they were always right.
+            // count2 alone would make `2dw` delete one word.  The doubled
+            // forms (`dd`, `yy`, `cc`) read `cmd.count` instead.
             let mut motion = MotionCommand::new(m).with_count(count);
             motion.has_count = has_count;
             if let Some(c) = self.char_arg {

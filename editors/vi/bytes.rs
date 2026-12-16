@@ -10,8 +10,8 @@
 //! Bytes in, the same bytes out.
 //!
 //! vi holds text as `String`, but the files it edits are bytes, and not every
-//! file is UTF-8.  Reading them as UTF-8 refused any file with one byte that
-//! was not.  Instead, every place bytes enter the editor (files, command
+//! file is UTF-8.  Reading them as UTF-8 would refuse any file with one byte
+//! that is not.  Instead, every place bytes enter the editor (files, command
 //! output, recovery files, ex commands and arguments) decodes them with
 //! [`decode`], and every place they leave encodes with [`encode`]:
 //!

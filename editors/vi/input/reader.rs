@@ -121,9 +121,9 @@ impl InputReader {
     /// (0x30-0x3F) and intermediate bytes (0x20-0x2F), then exactly one final
     /// byte (0x40-0x7E).
     ///
-    /// Stopping at the first byte that was not a digit or `~` left the rest of
-    /// the sequence in the input stream, where it was read as ordinary
-    /// commands: a Ctrl-Right arrow (`ESC [ 1 ; 5 C`) delivered `5C`, which
+    /// Stopping at the first byte that is not a digit or `~` would leave the
+    /// rest of the sequence in the input stream, to be read as ordinary
+    /// commands: a Ctrl-Right arrow (`ESC [ 1 ; 5 C`) would deliver `5C`, which
     /// changes to the end of the line -- a destructive edit from a cursor key.
     fn parse_csi_sequence(&mut self) -> Option<Key> {
         let mut params: Vec<u8> = Vec::new();

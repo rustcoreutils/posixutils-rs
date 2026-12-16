@@ -388,10 +388,10 @@ enum CaseMode {
 ///
 /// Supports `&` (whole match), `\1`-`\9` (back-references), `\&` (literal `&`),
 /// `\\` (literal backslash), `~` (the previous replacement, passed in as
-/// `prev`), the POSIX case escapes `\u \l \U \L \e \E` (ex.md
-/// §95726-95732), and a carriage return -- `\`-escaped, or `^V`-quoted in
-/// vi -- as a line split.  With `magic` off, `&` and `~` are literal and
-/// `\&` and `\~` are the special ones (95712-95714).
+/// `prev`), the POSIX case escapes `\u \l \U \L \e \E` (POSIX ex, Replacement
+/// Strings), and a carriage return -- `\`-escaped, or `^V`-quoted in vi -- as a
+/// line split.  With `magic` off, `&` and `~` are literal and `\&` and `\~` are
+/// the special ones.
 fn build_replacement(
     template: &str,
     input: &str,
@@ -450,11 +450,11 @@ fn build_replacement(
                 let text = input[m.start..m.end].to_string();
                 push(&mut result, &text, &mut sticky, &mut one_shot);
             }
-            // `~` stands for the previous replacement text (ex.md §95724).
+            // `~` stands for the previous replacement text.
             '~' => push(&mut result, prev, &mut sticky, &mut one_shot),
-            // POSIX 95369-95371: a carriage return entered in the
-            // replacement -- `^V^M` in open or vi mode, `\` and a newline in
-            // ex -- splits the line there, and is itself discarded.
+            // POSIX ex `substitute`: a carriage return entered in the
+            // replacement -- `^V^M` in open or vi mode, `\` and a newline in ex
+            // -- splits the line there, and is itself discarded.
             '\r' => result.push('\n'),
             // vi keeps a `^V` on the command line with the character it
             // quotes; here it quotes that character, and a quoted carriage
@@ -464,8 +464,8 @@ fn build_replacement(
                 Some(q) => push(&mut result, &q.to_string(), &mut sticky, &mut one_shot),
                 None => {}
             },
-            // POSIX 95724: after a backslash, any character but these is
-            // itself -- `\n` is `n`, `\t` is `t`.
+            // POSIX ex, Replacement Strings: after a backslash, any character
+            // but these is itself -- `\n` is `n`, `\t` is `t`.
             '\\' => match chars.next() {
                 Some('\r') | Some('\n') => result.push('\n'),
                 Some('&') => push(&mut result, "&", &mut sticky, &mut one_shot),
@@ -503,8 +503,7 @@ fn build_replacement(
 
 /// Substitute engine for :s command.
 #[derive(Debug)]
-/// Everything `:s` needs, replacing what had grown to seven positional
-/// parameters.
+/// Everything `:s` needs, gathered in one struct.
 pub struct SubstituteConfig<'a> {
     /// The BRE to match.
     pub pattern: &'a str,
@@ -526,7 +525,7 @@ pub struct SubstituteConfig<'a> {
     pub ignorecase: bool,
     /// The `magic` edit option.
     pub magic: bool,
-    /// Previous replacement text, which `~` expands to (ex.md §95724).
+    /// Previous replacement text, which `~` expands to.
     pub prev_replacement: &'a str,
 }
 

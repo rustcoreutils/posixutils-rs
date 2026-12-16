@@ -252,7 +252,7 @@ impl<R: BufRead, W: Write> Editor<R, W> {
             )));
         }
 
-        // Byte for byte: decoding it as text changed bytes that were not.
+        // Byte for byte: decoding it as text would change bytes that are not.
         Ok(output.stdout)
     }
 
@@ -1289,11 +1289,9 @@ impl<R: BufRead, W: Write> Editor<R, W> {
 
         for ch in flags.chars() {
             match ch {
-                // POSIX (ed, `s`) writes the count before the flag letters,
-                // but historical eds accept either order.  What is never
-                // valid is a second run of digits: `s/x/y/2p3` used to
-                // collect every digit anywhere in the suffix and silently
-                // become count 23.
+                // POSIX (ed, `s`) writes the count before the flag letters, but
+                // historical eds accept either order.  What is never valid is a
+                // second run of digits: `s/x/y/2p3` is an error, not count 23.
                 '0'..='9' => {
                     if digits_done {
                         return Err(EdError::Syntax(format!(
@@ -1327,7 +1325,7 @@ impl<R: BufRead, W: Write> Editor<R, W> {
             let count: usize = digits
                 .parse()
                 .map_err(|_| EdError::Syntax("substitute count out of range".to_string()))?;
-            // There is no zeroth occurrence: `s/a/b/0` used to act as 1.
+            // There is no zeroth occurrence: `s/a/b/0` is an error.
             if count == 0 {
                 return Err(EdError::Syntax(
                     "substitute count must be positive".to_string(),
@@ -1363,9 +1361,8 @@ impl<R: BufRead, W: Write> Editor<R, W> {
         // POSIX: Save one undo record for the entire global operation.
         // Paired here rather than inside the body: the body writes to
         // `self.writer` with `?` in several places, and an I/O error there
-        // used to skip `end_global()` and leave the buffer permanently
-        // "inside a global", which silently disabled undo for the rest of
-        // the session.
+        // must not skip `end_global()`: a buffer left "inside a global"
+        // silently disables undo for the rest of the session.
         self.buf.begin_global();
         let outcome = self.run_global_commands(&global_commands, &marked);
         self.buf.end_global();

@@ -126,10 +126,10 @@ extern "C" fn handle_hangup(_: libc::c_int) {
 /// This is the whole point of not using `libc::signal`: on the platforms this
 /// targets it has BSD semantics, which include `SA_RESTART`, so the kernel
 /// restarts an interrupted `read` instead of returning `EINTR`.  The editor's
-/// input loop services signals only when a read comes back interrupted, so
-/// with `SA_RESTART` the flags set below were never observed until the user
-/// happened to press a key -- and SIGHUP/SIGTERM, which have no key coming,
-/// took the unsaved buffer with them.
+/// input loop services signals only when a read comes back interrupted, so with
+/// `SA_RESTART` the flags set below are not observed until the user happens to
+/// press a key -- and SIGHUP/SIGTERM, which have no key coming, would take the
+/// unsaved buffer with them.
 fn install(signum: libc::c_int, handler: extern "C" fn(libc::c_int)) {
     make_wake_pipe();
     unsafe {
@@ -148,8 +148,8 @@ pub fn install_hangup_handlers() {
     install(libc::SIGTERM, handle_hangup);
 }
 
-/// Install the ex-mode handler for SIGINT, which ex acts on itself
-/// (94292-94306). Idempotent.
+/// Install the ex-mode handler for SIGINT, which ex acts on itself (POSIX ex,
+/// ASYNCHRONOUS EVENTS). Idempotent.
 pub fn install_ex_handlers() {
     install(libc::SIGINT, handle_sigint);
 }

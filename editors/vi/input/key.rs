@@ -55,10 +55,8 @@ impl Key {
     pub fn from_byte(b: u8) -> Self {
         match b {
             0 => Key::Ctrl('@'),
-            // TAB must become Key::Tab, not Ctrl('i'). The catch-all 1..=26 arm
-            // below used to swallow it, so Key::Tab was never constructed and
-            // the `Key::Tab` arm in insert mode was unreachable: a typed TAB
-            // fell through to the ignore-everything-else arm (#V22). Byte 10
+            // TAB must become Key::Tab, not Ctrl('i'), ahead of the catch-all
+            // 1..=26 arm below, or insert mode never sees a typed TAB. Byte 10
             // deliberately stays Ctrl('j') — insert mode matches that name.
             9 => Key::Tab,
             13 => Key::Enter, // CR (carriage return) is Enter key
@@ -77,10 +75,8 @@ impl Key {
     ///
     /// Used wherever text has to be turned back into keystrokes — a `:map`
     /// right-hand side, a register executed by `@`, the test harness — so that
-    /// all of them agree with what a terminal actually delivers. Doing it by
-    /// hand is how the two open-coded copies of this drifted: neither produced
-    /// [`Key::Tab`] for a TAB, which is the same defect as #V22, and one turned
-    /// DEL into a `Char` rather than [`Key::Backspace`].
+    /// all of them agree with what a terminal actually delivers: a TAB is
+    /// [`Key::Tab`] and DEL is [`Key::Backspace`].
     ///
     /// A non-ASCII `char` is its own [`Key::Char`]; `from_byte` never sees one,
     /// since the reader decodes UTF-8 before this point.
@@ -102,10 +98,10 @@ impl Key {
 
     /// The character this key produces when entered literally after `^V`.
     ///
-    /// POSIX 121870-121872 allows "any subsequent character" to be entered as a
-    /// literal, "removing any special meaning that it may have to the editor in
-    /// text input mode". Returns `None` for keys with no character
-    /// representation (arrows, function keys, `Unknown`).
+    /// POSIX vi (`^V` in input mode) allows "any subsequent character" to be
+    /// entered as a literal, "removing any special meaning that it may have to
+    /// the editor in text input mode". Returns `None` for keys with no
+    /// character representation (arrows, function keys, `Unknown`).
     pub fn literal_char(&self) -> Option<char> {
         match *self {
             Key::Char(c) => Some(c),
@@ -207,12 +203,10 @@ mod tests {
         assert_eq!(Key::from_byte(127), Key::Backspace);
     }
 
-    /// #V22: byte 9 must be `Key::Tab`, not `Ctrl('i')`.
-    ///
-    /// The 1..=26 arm used to swallow TAB, so `Key::Tab` was never constructed
-    /// anywhere and insert mode's `Key::Tab` arm was dead code. This asserts
-    /// the mapping directly because `Editor::execute_keys` has its own
-    /// byte-to-key translation — a headless test cannot reach `from_byte`.
+    /// Byte 9 must be `Key::Tab`, not `Ctrl('i')`, or insert mode's `Key::Tab`
+    /// arm is dead code. This asserts the mapping directly because
+    /// `Editor::execute_keys` has its own byte-to-key translation — a headless
+    /// test cannot reach `from_byte`.
     #[test]
     fn test_from_byte_tab_is_not_ctrl_i() {
         assert_eq!(Key::from_byte(9), Key::Tab);
@@ -222,7 +216,7 @@ mod tests {
         assert_eq!(Key::from_byte(13), Key::Enter);
     }
 
-    /// #V23: the literal-character mapping used by `^V`.
+    /// The literal-character mapping used by `^V`.
     #[test]
     fn test_literal_char() {
         assert_eq!(Key::Char('x').literal_char(), Some('x'));
@@ -252,9 +246,7 @@ mod tests {
     }
 
     /// Text turned back into keystrokes must name the same keys a terminal
-    /// delivers. The two open-coded copies this replaced did not: both made a
-    /// TAB into `Ctrl('i')` rather than `Key::Tab`, which is #V22 over again,
-    /// and one left DEL as a `Char`.
+    /// delivers: a TAB is `Key::Tab`, not `Ctrl('i')`, and DEL is not a `Char`.
     #[test]
     fn test_from_map_char_agrees_with_from_byte() {
         for b in 0u8..=127 {

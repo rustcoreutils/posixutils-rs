@@ -81,10 +81,10 @@ pub fn display_col_to_byte_offset(s: &str, display_col: usize, tabstop: usize) -
 
     for c in s.chars() {
         let width = char_width(c, current_display, tabstop);
-        // The character that *occupies* the requested column, not the one
-        // after it: a tab spans several columns, and stopping only once the
-        // running total had passed `display_col` skipped over it, making every
-        // column of a tab but its first unreachable.
+        // The character that *occupies* the requested column, not the one after
+        // it: a tab spans several columns, and stopping only once the running
+        // total passes `display_col` would skip over it, making every column of
+        // a tab but its first unreachable.
         if current_display + width > display_col {
             return byte_offset;
         }
@@ -138,9 +138,8 @@ pub fn truncate_to_width(s: &str, max_width: usize, tabstop: usize) -> String {
 ///
 /// Distinct from [`expand_for_display`], which turns a TAB into spaces — right
 /// for a buffer line, wrong here, where a TAB *is* the key being described and
-/// has to stay visible. Distinct too from `ex`'s `:list` form, which POSIX
-/// pins to octal escapes and a trailing `$` (95237-95244) for that command
-/// only.
+/// has to stay visible. Distinct too from `ex`'s `:list` form, which POSIX pins
+/// to octal escapes and a trailing `$` for that command only.
 ///
 /// The caret form applies to ASCII controls alone. `char::is_control` is also
 /// true of the C1 range U+0080-U+009F, and `c as u8` truncates those to a

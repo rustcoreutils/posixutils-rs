@@ -17,7 +17,7 @@
 //!
 //! A splice keeps the lines it removed, identities included, so undoing it
 //! puts back the very lines that went: marks on them come back with them
-//! (POSIX 95447-95448) and a moved line is the same line.  The inverse of a
+//! (POSIX ex `undo`) and a moved line is the same line.  The inverse of a
 //! splice is a splice, so undo and redo are one operation.
 
 use crate::buffer::{Entry, LineId, Position};
@@ -32,8 +32,7 @@ pub struct Splice {
     pub(crate) added: usize,
 }
 
-/// What kind of command a group is, for where `u` leaves the cursor
-/// (vi.md 121548-121565).
+/// What kind of command a group is, for where `u` leaves the cursor.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GroupKind {
     /// A vi command that is not text input.
@@ -75,7 +74,7 @@ pub struct History {
     /// Nesting depth of [`History::begin_group`]; the outermost wins.
     depth: usize,
     /// The current line, by identity, as it was when it became current,
-    /// for `U` (vi.md 121567-121569).
+    /// for `U`.
     original: Option<(LineId, String)>,
 }
 
@@ -150,7 +149,7 @@ impl History {
     /// Close what the open group has recorded so far as a command of its
     /// own, and go on recording into an empty group.  An undo inside one
     /// command -- `u` in a map, a buffer execution or a `:g` list --
-    /// reverses the change made just before it (95442), and the open
+    /// reverses the change made just before it, and the open
     /// group's changes, recorded by index, must not outlive a reversal they
     /// did not see.
     fn close_open_changes(&mut self) {
@@ -165,7 +164,7 @@ impl History {
     }
 
     /// The last command, to reverse whichever way it went: `u` after an
-    /// undo redoes (95442).  Also says whether reversing it is an undo.
+    /// undo redoes.  Also says whether reversing it is an undo.
     pub(crate) fn take_for_toggle(&mut self) -> Result<(Group, bool)> {
         self.close_open_changes();
         let group = self.last.take().ok_or(ViError::NothingToUndo)?;
@@ -240,8 +239,7 @@ impl History {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct UndoReport {
     /// The line: the first added or changed, else the one before the
-    /// first deleted (0 for none), else 1 (vi.md 121548-121549, ex.md
-    /// 95449-95453).
+    /// first deleted (0 for none), else 1 (POSIX vi `u`, ex `undo`).
     pub line: usize,
     /// For a change to one line in place, the first column that differs.
     pub changed_column: Option<usize>,

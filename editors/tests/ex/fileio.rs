@@ -94,7 +94,7 @@ fn test_ex_yank_put_keeps_cr() {
 
 #[test]
 fn test_ex_read_shell_output_folds_crlf() {
-    // 95283-95284: a <carriage-return><newline> pair in program output is
+    // POSIX ex `read`: a <carriage-return><newline> pair in program output is
     // one <newline>; a lone <carriage-return> is text.  (A file `:r` reads
     // keeps its CRs: see above.)
     let dir = TempDir::new().unwrap();

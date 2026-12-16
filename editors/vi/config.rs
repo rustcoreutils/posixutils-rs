@@ -50,9 +50,8 @@ pub fn is_same_file_as_home_exrc(path: &str) -> bool {
 /// in both cases, and a rejected-for-safety `.exrc` should not be reported as
 /// an I/O failure.
 ///
-/// Returns `Err` only when the file exists but could not be read (#X21). The
-/// two used to be conflated as `None`, so an unreadable `.exrc` was silently
-/// ignored and the user got no hint that their configuration had not loaded.
+/// Returns `Err` only when the file exists but could not be read, so an
+/// unreadable `.exrc` is reported rather than silently ignored.
 pub fn read_safe_exrc(path: &str) -> io::Result<Option<String>> {
     let mut file = match fs::OpenOptions::new()
         .read(true)
@@ -132,8 +131,8 @@ mod tests {
 
     #[test]
     fn test_read_safe_exrc_unreadable_is_err() {
-        // #X21: an .exrc that exists but cannot be read must be distinguishable
-        // from one that is absent or was deliberately skipped for safety --
+        // An .exrc that exists but cannot be read must be distinguishable from
+        // one that is absent or was deliberately skipped for safety --
         // otherwise a mis-permissioned config is silently ignored.
         //
         // Skipped as root, which can read a mode-000 file regardless.

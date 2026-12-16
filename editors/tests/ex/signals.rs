@@ -7,8 +7,8 @@
 // SPDX-License-Identifier: MIT
 //
 
-//! Signals while ex waits for input (94291-94316), and `:so`/`:@` nested
-//! without end.
+//! Signals while ex waits for input (POSIX ex, ASYNCHRONOUS EVENTS), and
+//! `:so`/`:@` nested without end.
 
 use super::addresses::ex;
 use plib::testing::get_binary_path;
@@ -87,7 +87,7 @@ fn test_hangup_while_reading_preserves_and_exits() {
 
 #[test]
 fn test_interrupt_with_piped_input_exits_without_writing() {
-    // 94292-94293: stdin not a terminal -- no write, a non-zero exit.
+    // Stdin not a terminal -- no write, a non-zero exit.
     let (code, file, _dir) = signal_while_reading("a\n", "s/a/INT/\n.p\n", "INT", libc::SIGINT);
     assert_eq!(code, 1);
     assert_eq!(file, "a\n");
@@ -132,8 +132,8 @@ fn test_interrupt_at_a_confirmation_prompt_aborts() {
 
 #[test]
 fn test_suspend_without_job_control_does_not_stop() {
-    // 95403-95404.  ex runs as the leader of a session of its own, so its
-    // process group is the session's -- no job-control shell made it -- and
+    // POSIX ex `suspend`.  ex runs as the leader of a session of its own, so
+    // its process group is the session's -- no job-control shell made it -- and
     // it must not stop itself (it would stay stopped, and this test hang).
     use std::os::unix::process::CommandExt;
     let dir = TempDir::new().unwrap();

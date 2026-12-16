@@ -174,11 +174,10 @@ fn test_ex_read_file() {
 
 #[test]
 fn test_ex_write_file() {
-    // Writes to a path that does not yet exist. This previously wrote to a
-    // NamedTempFile, which *creates* the file -- it only passed because ex was
-    // missing POSIX write rule 3 (§95507: a named target that is not the
-    // current pathname and already exists must fail). Verified against vim -e,
-    // which likewise refuses that write.
+    // Writes to a path that does not yet exist, not a NamedTempFile: that
+    // *creates* the file, and POSIX ex `write` rule 3 (a named target that is
+    // not the current pathname and already exists must fail) refuses the write.
+    // Verified against vim -e, which likewise refuses that write.
     let dir = TempDir::new().unwrap();
     let path = dir.path().join("written.txt");
     let path_str = path.to_string_lossy().to_string();
@@ -197,7 +196,7 @@ fn test_ex_write_file() {
 }
 
 // ============================================================================
-// POSIX write rules (ex.md §95502-95519) -- audit #X22/#X24/#X27/#X29
+// POSIX ex `write` rules
 // ============================================================================
 
 /// Run ex over `content` with `script`; returns (exit code, stderr, tempdir).
@@ -234,9 +233,8 @@ fn ex_run(content: &str, args: &[&str], script: &str) -> (i32, String, TempDir) 
 
 #[test]
 fn test_ex_write_range_writes_only_that_range() {
-    // #X24: `fn write` took the range as a bool and discarded it, so a partial
-    // write silently wrote the ENTIRE buffer with no diagnostic. Byte-for-byte
-    // agreement with `vim -e` was confirmed for this case.
+    // A partial write writes only the addressed lines, not the ENTIRE buffer.
+    // Byte-for-byte agreement with `vim -e` was confirmed for this case.
     let (code, err, dir) = ex_run(
         "L1\nL2\nL3\nL4\nL5\nL6\nL7\nL8\n",
         &["-s"],
@@ -253,8 +251,8 @@ fn test_ex_write_range_writes_only_that_range() {
 
 #[test]
 fn test_ex_write_range_over_existing_file_is_never_forced() {
-    // Rule 6 (§95514): a partial write to an existing file must fail, and --
-    // unlike rules 1/2/3/5 -- `!` does not override it (§95516-95518).
+    // Rule 6: a partial write to an existing file must fail, and -- unlike
+    // rules 1/2/3/5 -- `!` does not override it.
     let (code, err, dir) = ex_run(
         "L1\nL2\nL3\n",
         &["-s"],
@@ -272,7 +270,7 @@ fn test_ex_write_range_over_existing_file_is_never_forced() {
 
 #[test]
 fn test_ex_write_existing_other_file_requires_force() {
-    // Rule 3 (§95507). Matches vim -e, which also refuses without '!'.
+    // Rule 3. Matches vim -e, which also refuses without '!'.
     let (code, err, dir) = ex_run("L1\n", &["-s"], "w other.txt\nw other.txt\nq!\n");
     assert_ne!(code, 0, "second write to the now-existing file must fail");
     assert!(err.contains("exists"), "unexpected diagnostic: {}", err);
@@ -287,22 +285,22 @@ fn test_ex_write_existing_other_file_requires_force() {
 
 #[test]
 fn test_ex_set_readonly_blocks_write() {
-    // #X27: `:set ro` was disconnected from the write check, which consulted
-    // only the -R flag, so `:set ro` then `:w` silently succeeded.
+    // The write check consults `:set ro`, not only the -R flag, so `:set ro`
+    // then `:w` must fail.
     let (code, err, _dir) = ex_run("L1\n", &["-s"], "set ro\nw\nq!\n");
     assert_ne!(code, 0, "readonly must block the write");
     assert!(err.to_lowercase().contains("read-only"), "got: {}", err);
 
     let (code, err, _dir) = ex_run("L1\n", &["-s"], "set ro\nset wa\nw\nq\n");
-    assert_eq!(code, 0, "writeany must override readonly (§95518): {}", err);
+    assert_eq!(code, 0, "writeany must override readonly: {}", err);
 
     let (code, err, _dir) = ex_run("L1\n", &["-s"], "set ro\nw!\nq\n");
-    assert_eq!(code, 0, "'!' must override readonly (§95516): {}", err);
+    assert_eq!(code, 0, "'!' must override readonly: {}", err);
 }
 
 #[test]
 fn test_ex_xit_on_unmodified_buffer_does_not_write() {
-    // #X29 (§95537): xit on a buffer unmodified since the last complete write
+    // POSIX ex `xit`: on a buffer unmodified since the last complete write it
     // is equivalent to quit; `:wq` by contrast always writes.
     let dir = TempDir::new().unwrap();
     let input = dir.path().join("in.txt");
@@ -529,7 +527,7 @@ fn run_ex_with_env(
 }
 
 // ============================================================================
-// EXINIT / .exrc startup configuration (audit #X3, #V9)
+// EXINIT / .exrc startup configuration
 //
 // Per POSIX, EXINIT and .exrc are consulted only in interactive mode; with -s
 // (or a non-terminal stdin) they are suppressed. The piped-stdin harness runs
@@ -540,7 +538,7 @@ fn run_ex_with_env(
 
 #[test]
 fn test_ex_silent_suppresses_exinit() {
-    // #X3: with -s (the piped harness), EXINIT is ignored.
+    // With -s (the piped harness), EXINIT is ignored.
     let home = TempDir::new().unwrap();
     let (stdout, _stderr, code) = run_ex_with_env(
         "set number?\nq!\n",
@@ -555,7 +553,7 @@ fn test_ex_silent_suppresses_exinit() {
 }
 
 /// Recovery round-trip: `:preserve` saves the buffer; `ex -r file` restores it.
-/// Regression test for audit #X2 (preserve) and #V4/#X5 (-r recovery).
+/// Covers both `:preserve` and `-r` recovery.
 #[test]
 fn test_ex_preserve_and_recover_roundtrip() {
     let rec = TempDir::new().unwrap();
@@ -614,7 +612,7 @@ fn test_ex_preserve_and_recover_roundtrip() {
 }
 
 /// Tag lookup: `ex -t tag` opens the file and jumps to the definition; `:tag`
-/// does the same from the command line. Regression test for #X8/#V5.
+/// does the same from the command line.
 #[test]
 fn test_ex_tag_lookup() {
     let dir = TempDir::new().unwrap();
@@ -762,14 +760,14 @@ fn test_source_keeps_a_quoted_carriage_return() {
     );
 }
 
-/// Abbreviations belong to "open and visual text input mode" (94870). Ex text
-/// input mode -- what `:a`, `:i` and `:c` enter -- is neither, so text typed
-/// there is not abbreviated. It is a separate code path today; this pins it, so
-/// a later refactor that unified the two could not start expanding here by
-/// accident.
+/// Abbreviations belong to "open and visual text input mode" (POSIX ex
+/// `abbreviate`). Ex text input mode -- what `:a`, `:i` and `:c` enter -- is
+/// neither, so text typed there is not abbreviated. It is a separate code path
+/// today; this pins it, so a later refactor that unified the two could not
+/// start expanding here by accident.
 ///
-/// The colon line itself is not expanded either, which 96498-96499 permits and
-/// 96500-96509 makes the safe choice: expanding the first argument of `:ab` or
+/// The colon line itself is not expanded either, which the POSIX ex rationale
+/// permits and makes the safe choice: expanding the first argument of `:ab` or
 /// `:una` produces two behaviours POSIX forbids outright.
 #[test]
 fn test_ex_input_mode_does_not_abbreviate() {
@@ -805,13 +803,14 @@ fn test_ex_input_mode_does_not_abbreviate() {
 }
 
 // ============================================================================
-// Address fidelity (audit #X4 trailing delimiter, #X9 offsets)
+// Address fidelity (trailing delimiter, offsets)
 // ============================================================================
 
 #[test]
 fn test_ex_address_search_strips_delimiter() {
     // /re/ must not include the trailing delimiter in the pattern.
-    // A lone address prints its line (POSIX 94561), then `p` again.
+    // A lone address prints its line (POSIX ex, Command Line Parsing), then `p`
+    // again.
     ex_test(
         "a\napple\nbanana\ncherry\n.\n/cherry/\np\nq!\n",
         "cherry\ncherry\n",
@@ -834,14 +833,14 @@ fn test_ex_address_offset_range() {
 }
 
 // ============================================================================
-// Address resolution -- audit #X10/#X15/#X16/#X17/#X25/#X30
+// Address resolution
 // ============================================================================
 
 #[test]
 fn test_ex_semicolon_rebases_second_address_comma_does_not() {
-    // #X10: `;` sets the current line to the first address before evaluating
-    // the second; `,` leaves the second relative to the original current line.
-    // Both used to behave like `;`. Verified against vim -e.
+    // `;` sets the current line to the first address before evaluating the
+    // second; `,` leaves the second relative to the original current line.
+    // Verified against vim -e.
     //
     // Buffer is 6 lines, current line starts at 1.
     //   3;+1p -> 3,4   (the +1 is relative to 3)
@@ -858,23 +857,21 @@ fn test_ex_semicolon_rebases_second_address_comma_does_not() {
 
 #[test]
 fn test_ex_excess_leading_addresses_are_discarded() {
-    // #X17: POSIX keeps only the last two addresses. `1,2,3p` previously left a
-    // stray leading ',' for the command splitter and died as "Invalid command".
-    // vim -e prints L2,L3 for this.
+    // POSIX keeps only the last two addresses, so `1,2,3p` prints L2,L3, as
+    // vim -e does.
     ex_test_with_file("L1\nL2\nL3\nL4\n", "1,2,3p\nq!\n", "L2\nL3\n");
 }
 
 #[test]
 fn test_ex_mark_usable_as_address() {
-    // #X16: Address::Mark::resolve was a stub returning MarkNotSet because the
-    // resolver had no access to the editor's mark table.
+    // A mark address resolves through the editor's mark table.
     ex_test_with_file("L1\nL2\nL3\n", "2ma a\n'ap\nq!\n", "L2\n");
 }
 
 #[test]
 fn test_ex_line_zero_address_for_read() {
-    // #X15: line 0 is legal for the commands that insert *after* an address,
-    // where it means "before the first line". `0r` used to fail outright.
+    // Line 0 is legal for the commands that insert *after* an address, where it
+    // means "before the first line", so `0r` works.
     let dir = TempDir::new().unwrap();
     let extra = dir.path().join("extra.txt");
     fs::write(&extra, "INSERTED\n").unwrap();
@@ -888,9 +885,8 @@ fn test_ex_line_zero_address_for_read() {
 
 #[test]
 fn test_ex_append_honors_non_literal_addresses() {
-    // #X25: the parser extracted a raw usize and could only read a literal
-    // Address::Line(n), falling back to line 1 for everything else -- so `$a`
-    // appended after line 1. Now matches vim -e exactly.
+    // Every address form resolves, not only a literal line number: `$a` appends
+    // after the last line, not line 1. Matches vim -e exactly.
     ex_test_with_file(
         "L1\nL2\nL3\n",
         "$a\nAPPENDED\n.\n1,$p\nq!\n",
@@ -906,8 +902,8 @@ fn test_ex_append_honors_non_literal_addresses() {
 
 #[test]
 fn test_ex_multibyte_mark_name_does_not_panic() {
-    // #X30: parse_address sliced &input[2..] after reading a char, which is not
-    // a char boundary for a multibyte mark name -- that panicked.
+    // A multibyte mark name must not panic: the address parser must slice on a
+    // char boundary.
     let (code, _err, _dir) = ex_run("L1\n", &["-s"], "'\u{e9}p\nq!\n");
     assert!(
         code == 0 || code == 1,
@@ -917,13 +913,14 @@ fn test_ex_multibyte_mark_name_does_not_panic() {
 }
 
 // ============================================================================
-// substitute -- audit #X12/#X26/#X28
+// substitute
 // ============================================================================
 
 #[test]
 fn test_ex_substitute_case_conversion_spec_examples() {
-    // The POSIX spec ships these worked examples (ex.md §95726-95732). They
-    // exercise \u, \U, \e, back-references and the `p` flag at once:
+    // The POSIX spec ships these worked examples (POSIX ex, Replacement
+    // Strings). They exercise \u, \U, \e, back-references and the `p` flag at
+    // once:
     //
     //   :s/\<.at\>/\u&/gp      -> The Cat Sat on the Mat.
     //   :s/S\(.*\)M/S\U\1\eM/p  -> The Cat SAT ON THE Mat.
@@ -931,10 +928,9 @@ fn test_ex_substitute_case_conversion_spec_examples() {
     // The spec's first pattern uses \< and \>, which are a GNU regex
     // extension rather than POSIX BRE -- BSD libc (macOS) spells word
     // boundaries [[:<:]]/[[:>:]] and rejects these, so the substitution
-    // silently did nothing there and the test failed on macOS only. A bracket
-    // expression selects the same three words and keeps the expected output
-    // byte-identical, while still exercising everything the example is
-    // actually here to test.
+    // silently does nothing there. A bracket expression selects the same three
+    // words and keeps the expected output byte-identical, while still
+    // exercising everything the example is actually here to test.
     ex_test_with_file(
         "The cat sat on the mat.\n",
         "s/[csm]at/\\u&/gp\nq!\n",
@@ -949,15 +945,14 @@ fn test_ex_substitute_case_conversion_spec_examples() {
 
 #[test]
 fn test_ex_substitute_print_flag_emits_the_line() {
-    // #X26: `p` and `c` were parsed and stored but dead -- needs_confirm() and
-    // should_print() had zero call sites, so `:s/../../p` printed nothing.
+    // The `p` flag prints the substituted line.
     ex_test_with_file("aaa\nbbb\n", "1s/aaa/ZZZ/p\nq!\n", "ZZZ\n");
 }
 
 #[test]
 fn test_ex_substitute_number_and_list_flags() {
     // `#` prefixes the line number; `l` shows the line unambiguously with a
-    // trailing '$'. Neither was even parsed before.
+    // trailing '$'.
     ex_test_with_file(
         "aaa\nbbb\naaa\n",
         "1,$s/aaa/ZZZ/#\nq!\n",
@@ -968,17 +963,17 @@ fn test_ex_substitute_number_and_list_flags() {
 
 #[test]
 fn test_ex_substitute_empty_pattern_reuses_last_regex() {
-    // #X12/#X28: an empty pattern reuses the last RE (ex.md §95700). The
-    // parser used to reject `s//x/` outright as NoPreviousSubstitution, which
-    // is a decision only the editor can make.
+    // An empty pattern reuses the last RE (POSIX ex, Regular Expressions). The
+    // parser must not reject `s//x/` as NoPreviousSubstitution: that is a
+    // decision only the editor can make.
     ex_test_with_file(
         "aaa\nbbb\naaa\n",
         "/bbb/\ns//REPLACED/\n1,$p\nq!\n",
         "bbb\naaa\nREPLACED\naaa\n",
     );
 
-    // And a substitute's own pattern becomes the last RE (#X28), so a later
-    // empty pattern picks it up.
+    // And a substitute's own pattern becomes the last RE, so a later empty
+    // pattern picks it up.
     ex_test_with_file(
         "one two\nthree two\n",
         "1s/two/2/\n2s//2/\n1,$p\nq!\n",
@@ -989,7 +984,7 @@ fn test_ex_substitute_empty_pattern_reuses_last_regex() {
 #[test]
 fn test_ex_substitute_tilde_reuses_previous_replacement() {
     // `~` in the replacement expands to the previous substitute's replacement
-    // (ex.md §95713-95714).
+    // (POSIX ex, Replacement Strings).
     ex_test_with_file(
         "aaa\nbbb\n",
         "1s/aaa/XY/\n2s/bbb/~Z/\n1,$p\nq!\n",
@@ -1010,8 +1005,8 @@ fn test_ex_substitute_numeric_count() {
 
 #[test]
 fn test_ex_substitute_confirm_flag_reads_stdin() {
-    // #X26: the `c` flag was dead. POSIX/historical ex reads the answer from
-    // standard input, in batch as well as interactively, so a script can
+    // The `c` flag: POSIX/historical ex reads the answer from standard input,
+    // in batch as well as interactively, so a script can
     // answer inline. 'y' accepts, anything else declines.
     let (code, _err, dir) = ex_run(
         "aaa\nbbb\naaa\n",
@@ -1027,15 +1022,15 @@ fn test_ex_substitute_confirm_flag_reads_stdin() {
 }
 
 // ============================================================================
-// substitute with newline in the replacement -- audit #X12 remainder
+// substitute with newline in the replacement
 // ============================================================================
 
 #[test]
 fn test_ex_substitute_newline_splits_line() {
-    // #X12: a replacement containing a newline splits one line into several.
-    // replace_line would have stuffed the newline into a single Line.
-    // Assert on the line *count* via `nu`, not just the printed text: a single
-    // Line that merely contains a newline prints identically to two Lines, so
+    // A replacement containing a newline splits one line into several, not a
+    // single Line holding a newline. Assert on the line *count* via `nu`, not
+    // just the printed text: a single Line that merely contains a newline
+    // prints identically to two Lines, so
     // a plain `p` comparison cannot tell the split apart from buffer
     // corruption.
     ex_test_with_file(
@@ -1047,12 +1042,10 @@ fn test_ex_substitute_newline_splits_line() {
 
 #[test]
 fn test_ex_substitute_newline_is_undoable() {
-    // The reason this was deferred: ChangeKind::Replace is a within-line
-    // delete_char loop and cannot express a change in line count, so `u`
-    // would have corrupted the buffer. ChangeKind::ReplaceLines now does.
-    // Assert the intermediate state too: the buffer must actually reach 3
-    // lines before the undo, otherwise this passes trivially against a build
-    // where no split ever happened.
+    // Undo must restore the line count, which a within-line change record
+    // cannot express. Assert the intermediate state too: the buffer must
+    // actually reach 3 lines before the undo, otherwise this passes trivially
+    // against a build where no split ever happened.
     ex_test_with_file(
         "a-b\nc-d\n",
         "1s/-/\\\n/\n$=\nu\n$=\n1,$nu\nq!\n",
@@ -1077,8 +1070,8 @@ fn test_ex_backslash_newline_continues_the_command() {
     // newline, so the command spans two input lines:
     //     s/-/\
     //     /
-    // The reader used to cut the command at the newline, leaving the trailing
-    // '/' to parse as a bare search ("No previous search pattern").
+    // The reader must not cut the command at the newline, or the trailing '/'
+    // parses as a bare search ("No previous search pattern").
     ex_test_with_file(
         "a-b\nc-d\n",
         "1s/-/\\\n/\n1,$nu\nq!\n",
@@ -1087,14 +1080,14 @@ fn test_ex_backslash_newline_continues_the_command() {
 }
 
 // ============================================================================
-// Remaining ex deferrals -- audit #X18/#X23
+// `~` and `:r !cmd`
 // ============================================================================
 
 #[test]
 fn test_ex_tilde_uses_last_regex_with_previous_replacement() {
-    // #X18: `~` pairs the previous substitute's REPLACEMENT with the last RE,
-    // which may have come from a search. That is what distinguishes it from
-    // `&`, which reuses the previous pattern.
+    // `~` pairs the previous substitute's REPLACEMENT with the last RE, which
+    // may have come from a search. That is what distinguishes it from `&`,
+    // which reuses the previous pattern.
     //
     // s/foo/XX/ then /bar/ then 2~  ->  line 2 becomes "XX two"
     ex_test_with_file(
@@ -1113,10 +1106,9 @@ fn test_ex_tilde_uses_last_regex_with_previous_replacement() {
 
 #[test]
 fn test_ex_read_shell_command_inherits_stdin() {
-    // #X23: `:r !cmd` handed the child Stdio::null(), so a command that reads
-    // stdin got nothing. POSIX (ex.md §95278-95280) says the program's stdin
-    // "shall be set to the standard input of the ex program when it was
-    // invoked". Here `cat` must therefore see the remaining script text.
+    // POSIX ex `read` says the program's stdin "shall be set to the standard
+    // input of the ex program when it was invoked". Here `cat` must therefore
+    // see the remaining script text.
     let (code, _err, dir) = ex_run("L1\n", &["-s"], "r !echo INSERTED\nw out.txt\nq!\n");
     assert_eq!(code, 0);
     let out = fs::read_to_string(dir.path().join("out.txt")).unwrap();
@@ -1128,13 +1120,12 @@ fn test_ex_read_shell_command_inherits_stdin() {
 }
 
 // ============================================================================
-// Command modifier/arg gaps (audit line 345) -- part 1
+// Command modifiers and arguments -- part 1
 // ============================================================================
 
 #[test]
 fn test_ex_join_follows_posix_rules() {
-    // ex.md §95060-95070. The old implementation collapsed all of this into
-    // "trim leading spaces, add one space".
+    // POSIX ex `join` rules, not just "trim leading spaces, add one space".
     //
     // Rule 4: current line ends in '.' -> two spaces.
     ex_test_with_file(
@@ -1152,8 +1143,8 @@ fn test_ex_join_follows_posix_rules() {
 
 #[test]
 fn test_ex_join_bang_does_not_modify_lines() {
-    // §95060-95061: `j!` joins with no modification of any line, so the
-    // leading whitespace survives verbatim.
+    // `j!` joins with no modification of any line, so the leading whitespace
+    // survives verbatim.
     ex_test_with_file(
         "End of sentence.\n   next line\n",
         "1,2j!\n1l\nq!\n",
@@ -1164,7 +1155,7 @@ fn test_ex_join_bang_does_not_modify_lines() {
 #[test]
 fn test_ex_quit_warns_while_more_files_remain() {
     // POSIX: `:q` warns while files remain in the argument list; `:q!` does
-    // not. Previously `:q` ignored the argument list entirely.
+    // not.
     let dir = TempDir::new().unwrap();
     let a = dir.path().join("a.txt");
     let b = dir.path().join("b.txt");
@@ -1189,15 +1180,14 @@ fn test_ex_quit_warns_while_more_files_remain() {
 }
 
 // ============================================================================
-// Command modifier/arg gaps -- part 2
+// Command modifiers and arguments -- part 2
 // ============================================================================
 
 #[test]
 fn test_ex_list_uses_posix_escapes() {
-    // ex.md §95237-95244: XBD Table 5-1 escapes, three-digit octal for other
-    // non-printables, '$' at end of line and '\$' for a literal '$'.
-    // `:l` previously used ^I-style caret notation and escaped neither
-    // backslash nor '$', so its output was not unambiguous.
+    // POSIX ex `print`/`list`: XBD Table 5-1 escapes, three-digit octal for
+    // other non-printables, '$' at end of line and '\$' for a literal '$', so
+    // the output is unambiguous.
     ex_test_with_file("a\tb\n", "1l\nq!\n", "a\\tb$\n");
     ex_test_with_file("a\\b\n", "1l\nq!\n", "a\\\\b$\n");
     ex_test_with_file("cost $5\n", "1l\nq!\n", "cost \\$5$\n");
@@ -1207,13 +1197,12 @@ fn test_ex_list_uses_posix_escapes() {
 
 #[test]
 fn test_ex_at_at_repeats_last_buffer() {
-    // `@@` means "repeat the last executed buffer". The parser accepted '@'
-    // as a buffer *name*, so it failed with `Buffer "@" is empty`.
+    // `@@` means "repeat the last executed buffer", not a buffer *named* '@'.
     ex_test_with_file("s/o/O/\nooo\n", "1y a\n2\n@a\n@@\n2p\nq!\n", "ooo\nOOo\n");
 }
 
 // ============================================================================
-// Command modifier/arg gaps -- part 3 (the `!` modifier and z/o/f/! arguments)
+// Command modifiers and arguments -- part 3 (`!` and z/o/f/! arguments)
 // ============================================================================
 
 /// Run ex and return (stdout, stderr) without asserting on either.
@@ -1240,9 +1229,9 @@ fn ex_output(args: &[&str], stdin: &str) -> (String, String) {
 
 #[test]
 fn test_ex_bang_is_rejected_on_commands_that_do_not_take_one() {
-    // ex.md §94854-94857 defines '!' as a modifier only for the commands whose
-    // synopsis spells it. The parser used to fold '!' into the command *name*,
-    // so a bang on any other command was silently swallowed.
+    // POSIX ex, Command Descriptions defines '!' as a modifier only for the
+    // commands whose synopsis spells it; on any other command it must not be
+    // silently swallowed.
     let (_, err) = ex_output(&["-s"], "pwd!\nq!\n");
     assert!(
         !err.is_empty(),
@@ -1257,8 +1246,8 @@ fn test_ex_bang_is_rejected_on_commands_that_do_not_take_one() {
 #[test]
 fn test_ex_bang_must_be_adjacent_to_the_command_name() {
     // "the '!' character shall only act as a modifier if there is no <blank>
-    // between it and the command name" (§94854-94857). With a blank, `:q !`
-    // is not the forced quit, so a modified buffer must still refuse.
+    // between it and the command name". With a blank, `:q !` is not the forced
+    // quit, so a modified buffer must still refuse.
     let (_, err) = ex_output(&["-s"], "a\nx\n.\nq !\n");
     assert!(
         !err.is_empty(),
@@ -1268,11 +1257,11 @@ fn test_ex_bang_must_be_adjacent_to_the_command_name() {
 
 #[test]
 fn test_ex_read_bang_runs_a_command_rather_than_forcing() {
-    // `read` is one of the three commands whose '!' is not a modifier
-    // (§94854-94857, §95268): `:r!cmd` reads the command's output.
+    // `read` is one of the three commands whose '!' is not a modifier: `:r!cmd`
+    // reads the command's output.
     ex_test("r!echo hello\n1,$p\nq!\n", "hello\n");
-    // ...and a <backslash> suppresses that meaning (§95285-95286), so this
-    // names a file rather than a command.
+    // ...and a <backslash> suppresses that meaning, so this names a file rather
+    // than a command.
     let (_, err) = ex_output(&["-s"], "r\\!nosuchfile\nq!\n");
     assert!(
         !err.is_empty(),
@@ -1282,10 +1271,11 @@ fn test_ex_read_bang_runs_a_command_rather_than_forcing() {
 
 #[test]
 fn test_ex_append_bang_toggles_autoindent() {
-    // §94894-94896: '!' toggles the autoindent edit option for the duration of
-    // the command only, and §94705-94707 has ex supply the autoindent
-    // characters as the input prompt. With autoindent off, `:a!` turns it on,
-    // so both appended lines pick up the indent of the line they follow.
+    // POSIX ex `append`: '!' toggles the autoindent edit option for the
+    // duration of the command only, and Input Editing has ex supply the
+    // autoindent characters as the input prompt. With autoindent off, `:a!`
+    // turns it on, so both appended lines pick up the indent of the line they
+    // follow.
     ex_test_with_file(
         "    base\n",
         "1a!\none\ntwo\n.\n1,$p\nq!\n",
@@ -1305,7 +1295,7 @@ fn test_ex_append_bang_toggles_autoindent() {
     );
     // The `.` terminator is still recognised while indent is being supplied
     // (the autoindent characters are a prompt, not input), and a line holding
-    // nothing but autoindent is discarded (§94742-94743).
+    // nothing but autoindent is discarded (POSIX ex, Input Editing).
     ex_test_with_file(
         "    base\n",
         "1a!\none\n\ntwo\n.\n1,$p\nq!\n",
@@ -1317,7 +1307,7 @@ fn test_ex_append_bang_toggles_autoindent() {
 fn test_ex_change_count_extends_the_range() {
     // `c[hange][!][count]` -- count is "equivalent to specifying an additional
     // address ... equal to the last address specified plus count-1"
-    // (§94785-94789), so `1c2` replaces lines 1 and 2.
+    // (POSIX ex, Command Descriptions), so `1c2` replaces lines 1 and 2.
     ex_test_with_file(
         "one\ntwo\nthree\n",
         "1c2\nNEW\n.\n1,$p\nq!\n",
@@ -1327,15 +1317,14 @@ fn test_ex_change_count_extends_the_range() {
 
 #[test]
 fn test_ex_z_repeated_type_characters_scroll_further() {
-    // §95562-95592 defines the displacement in terms of the *number* of type
-    // characters, so `z--` is not `z-`. Only the first character used to be
-    // read, making every repeat a no-op.
+    // POSIX ex `z` defines the displacement in terms of the *number* of type
+    // characters, so `z--` is not `z-`.
     let file = "l1\nl2\nl3\nl4\nl5\nl6\nl7\nl8\nl9\n";
     // `6z-2` -> decrement by (1 x 2) - 1 = 1, so start at line 5, 2 lines.
     ex_test_with_file(file, "6z-2\nq!\n", "l5\nl6\n");
     // `6z--2` -> decrement by (2 x 2) - 1 = 3, so start at line 3, 2 lines.
     ex_test_with_file(file, "6z--2\nq!\n", "l3\nl4\n");
-    // `.` may not be repeated (§95572).
+    // `.` may not be repeated.
     let (_, err) = ex_output(&["-s"], "a\nx\n.\n1z..\nq!\n");
     assert!(!err.is_empty(), "`z..` should be an error");
 }
@@ -1343,19 +1332,19 @@ fn test_ex_z_repeated_type_characters_scroll_further() {
 #[test]
 fn test_ex_z_past_the_end_is_an_error() {
     // "If incrementing the current line would cause it to be greater than the
-    // last line in the edit buffer, it shall be an error." (§95552-95553)
+    // last line in the edit buffer, it shall be an error."
     let (_, err) = ex_output(&["-s"], "a\nonly\n.\n$\nz\nq!\n");
     assert!(!err.is_empty(), "`z` on the last line should be an error");
-    // Likewise running off the front (§95564).
+    // Likewise running off the front.
     let (_, err) = ex_output(&["-s"], "a\na\nb\nc\n.\n1z-5\nq!\n");
     assert!(!err.is_empty(), "`1z-5` should be an error");
 }
 
 #[test]
 fn test_ex_shell_escape_warns_about_unsaved_changes() {
-    // §95607-95608: "a warning message shall be written if the edit buffer has
+    // POSIX ex `!`: "a warning message shall be written if the edit buffer has
     // been modified since the last complete write, and the warn edit option is
-    // set". The `warn` option was read nowhere in the crate.
+    // set".
     let (out, _) = ex_output(&["-s"], "a\nx\n.\n!true\nq!\n");
     assert!(
         out.contains("No write since last change"),
@@ -1377,14 +1366,13 @@ fn test_ex_shell_escape_warns_about_unsaved_changes() {
 }
 
 // ============================================================================
-// Command modifier/arg gaps -- part 4 (argument lists and +command)
+// Command modifiers and arguments -- part 4 (argument lists and +command)
 // ============================================================================
 
 #[test]
 fn test_ex_edit_accepts_a_plus_command() {
-    // `e[dit][!][+command][file]` (§94946). The whole argument string used to
-    // be taken as the filename, so this opened a file literally named
-    // "+2 <path>".
+    // `e[dit][!][+command][file]`: the +command is not part of the filename, so
+    // this does not open a file literally named "+2 <path>".
     let dir = TempDir::new().unwrap();
     let path = dir.path().join("three.txt");
     fs::write(&path, "one\ntwo\nthree\n").unwrap();
@@ -1402,7 +1390,7 @@ fn test_ex_edit_accepts_a_plus_command() {
 #[test]
 fn test_ex_edit_plus_command_blanks_can_be_escaped() {
     // "<blank> characters within the +command can be escaped by preceding them
-    // with a <backslash> character" (§94954-94955).
+    // with a <backslash> character" (POSIX ex `edit`).
     let dir = TempDir::new().unwrap();
     let path = dir.path().join("f.txt");
     fs::write(&path, "alpha\nbeta\n").unwrap();
@@ -1426,8 +1414,8 @@ fn test_ex_edit_plus_command_blanks_can_be_escaped() {
 #[test]
 fn test_ex_next_replaces_the_argument_list() {
     // "Set the argument list to the specified filenames ... set the current
-    // pathname to the first filename specified" (§95181-95184). The file list
-    // was discarded outright, so `:n a b` behaved as a plain `:n`.
+    // pathname to the first filename specified" (POSIX ex `next`), so `:n a b`
+    // is not a plain `:n`.
     let dir = TempDir::new().unwrap();
     let a = dir.path().join("a.txt");
     let b = dir.path().join("b.txt");
@@ -1449,7 +1437,7 @@ fn test_ex_next_replaces_the_argument_list() {
 #[test]
 fn test_ex_next_honours_autowrite() {
     // "it shall be an error, unless the file is successfully written as
-    // specified by the autowrite option" (§95178-95180).
+    // specified by the autowrite option".
     let dir = TempDir::new().unwrap();
     let a = dir.path().join("a.txt");
     let b = dir.path().join("b.txt");
@@ -1481,20 +1469,20 @@ fn test_ex_next_honours_autowrite() {
 }
 
 // ============================================================================
-// `:z` regressions found by review
+// `:z` edge cases
 // ============================================================================
 
 #[test]
 fn test_ex_z_zero_count_does_not_panic() {
     // `repeats * count - 1` and `(repeats + 1) * count - 1` underflow `usize`
-    // when count is 0, aborting the editor and losing the buffer in any build
-    // with overflow checks. A literal `z-0` reaches it, and so does `z-` after
-    // `:set scroll=0`, since the default count is `2 * scroll`.
+    // when count is 0, which would abort the editor and lose the buffer in any
+    // build with overflow checks. A literal `z-0` reaches it, and so does `z-`
+    // after `:set scroll=0`, since the default count is `2 * scroll`.
     //
-    // POSIX 95574 step 1: "If count is zero, nothing shall be written."
-    // In a release build the subtraction wraps rather than panicking, and the
-    // huge displacement then fails the bounds check -- so the observable
-    // symptom is a spurious *error*. Asserting the specified outcome (nothing
+    // POSIX ex `z` step 1: "If count is zero, nothing shall be written." In a
+    // release build the subtraction would wrap rather than panic, and the huge
+    // displacement then fail the bounds check -- so the observable symptom
+    // would be a spurious *error*. Asserting the specified outcome (nothing
     // written, nothing diagnosed) catches both builds.
     for cmd in ["1z-0", "1z^0", "1z+0", "1z.0"] {
         let (out, err) = ex_output(&["-s"], &format!("a\na\nb\nc\n.\n{cmd}\nq!\n"));
@@ -1515,11 +1503,10 @@ fn test_ex_z_zero_count_does_not_panic() {
 
 #[test]
 fn test_ex_z_plus_starts_the_following_screenful() {
-    // ex.md §95567-95571: for `+` the specified line is incremented by
+    // POSIX ex `z`: for `+` the specified line is incremented by
     // `(((number of '+') - 1) x count) + 1` and lines are written "starting at
-    // the new value of line". The single-`+` arm computed that value, used it
-    // for the bounds check, then discarded it -- so `z+` re-displayed the line
-    // the user was already on and never reached the end of the screenful.
+    // the new value of line" -- so `z+` does not re-display the line the user
+    // is already on, and reaches the end of the screenful.
     let file = "l1\nl2\nl3\nl4\nl5\nl6\nl7\nl8\nl9\n";
     ex_test_with_file(file, "1z+3\nq!\n", "l2\nl3\nl4\n");
     // Two `+` characters displace by ((2-1) x count) + 1, unchanged.
@@ -1530,10 +1517,10 @@ fn test_ex_z_plus_starts_the_following_screenful() {
 
 #[test]
 fn test_ex_z_blank_before_the_type_is_an_error() {
-    // ex.md §95554-95555: "If there are <blank> characters between the type
-    // argument and the preceding z command name or optional '!' character, it
-    // shall be an error." The blank made `parse_z_args` miss the type entirely
-    // and fall through to its count branch, so `z -` silently scrolled forward.
+    // POSIX ex `z`: "If there are <blank> characters between the type argument
+    // and the preceding z command name or optional '!' character, it shall be
+    // an error." So `z -` must not be read as a count and silently scroll
+    // forward.
     for cmd in ["z -", "z .", "z  +", "z!  -"] {
         let (_, err) = ex_output(&["-s"], &format!("a\na\nb\nc\n.\n{cmd}\nq!\n"));
         assert!(
@@ -1546,14 +1533,13 @@ fn test_ex_z_blank_before_the_type_is_an_error() {
 }
 
 // ============================================================================
-// Argument splitting and text input, from review
+// Argument splitting and text input
 // ============================================================================
 
 #[test]
 fn test_ex_next_honours_escaped_blanks_in_filenames() {
-    // `split_plus_command` honours `\ ` per §94954-94955 and then the operands
-    // were split with `split_whitespace`, which tore `my\ file.txt` into two
-    // and left the backslash on the first, so `:n` opened a file named `my\`.
+    // An escaped blank (`\ `, POSIX ex `edit`) stays inside an operand, so
+    // `my\ file.txt` is one file, not two with `:n` opening one named `my\`.
     let dir = TempDir::new().unwrap();
     let spaced = dir.path().join("my file.txt");
     let plain = dir.path().join("plain.txt");
@@ -1574,10 +1560,10 @@ fn test_ex_next_honours_escaped_blanks_in_filenames() {
 
 #[test]
 fn test_ex_read_backslash_only_escapes_a_bang() {
-    // §95285-95286 gives the <backslash> one job: suppressing the
-    // `!`-means-command reading. Stripping it unconditionally renamed every
-    // path, so `:r \tmp/x` looked for `tmp/x`.
-    // Unescaped, `!` marks the rest as a command to run.
+    // POSIX ex `read` gives the <backslash> one job: suppressing the
+    // `!`-means-command reading. Stripping it unconditionally would rename
+    // every path, so `:r \tmp/x` would look for `tmp/x`. Unescaped, `!` marks
+    // the rest as a command to run.
     ex_test("r !echo hello\n1,$p\nq!\n", "hello\n");
 
     // Escaped, it names a file instead -- so this must *not* run echo, and must
@@ -1594,7 +1580,7 @@ fn test_ex_read_backslash_only_escapes_a_bang() {
 
     // A backslash before anything else is part of the pathname, not an escape.
     // The file below exists; naming it with a leading backslash must not find
-    // it, which is what stripping the backslash unconditionally used to do.
+    // it, which is what stripping the backslash unconditionally would do.
     let dir = TempDir::new().unwrap();
     let real = dir.path().join("x");
     fs::write(&real, "CONTENT\n").unwrap();
@@ -1621,10 +1607,10 @@ fn test_ex_read_backslash_only_escapes_a_bang() {
 
 #[test]
 fn test_ex_autoindent_keeps_a_line_typed_as_blanks() {
-    // §94742-94743 discards a line with "no characters other than autoindent
-    // characters". The autoindent prefix is held apart from what the user
-    // types, so that condition is "the user entered nothing" -- testing the
-    // trimmed input also discarded a line deliberately typed as spaces.
+    // POSIX ex, Input Editing discards a line with "no characters other than
+    // autoindent characters". The autoindent prefix is held apart from what the
+    // user types, so that condition is "the user entered nothing" -- testing
+    // the trimmed input would also discard a line deliberately typed as spaces.
     ex_test_with_file(
         "    base\n",
         "1a!\none\n  \ntwo\n.\n1,$p\nq!\n",
@@ -1637,9 +1623,8 @@ fn test_ex_autoindent_keeps_a_line_typed_as_blanks() {
 // ============================================================================
 //
 // POSIX: ex begins on the *last* line of the edit buffer; vi begins on the
-// first. Starting ex on line 1 made every command with a defaulted or relative
-// address act on the wrong end of the file -- `:t.` appended after line 1
-// instead of after the last line. Cross-checked against /usr/bin/ex.
+// first, so `:t.` appends after the last line, not after line 1. Cross-checked
+// against /usr/bin/ex.
 
 #[test]
 fn test_ex_starts_on_the_last_line() {
@@ -1662,11 +1647,11 @@ fn test_ex_starts_on_the_last_line_of_a_single_line_file() {
 }
 
 /// The "Press ENTER ... to continue" pause after a shell escape exists so a
-/// visual-mode user can read the output before vi redraws the screen. It ran
-/// in ex too, where it consumed a byte of the *command stream*: after
-/// `!true`, the `1` of a following `1p` was swallowed, and swallowing the `q`
-/// of a `q!` left a bare `!` behind -- the interactive shell, which takes the
-/// terminal and hangs the session.
+/// visual-mode user can read the output before vi redraws the screen. It must
+/// not run in ex, where it would consume a byte of the *command stream*: after
+/// `!true`, the `1` of a following `1p` would be swallowed, and swallowing the
+/// `q` of a `q!` would leave a bare `!` behind -- the interactive shell, which
+/// takes the terminal and hangs the session.
 ///
 /// Two lines, so a stolen `1` is visible: without it `p` prints the current
 /// line, which is the last one appended.

@@ -82,7 +82,7 @@ fn test_lone_search_address_moves_and_prints() {
 
 #[test]
 fn test_lone_address_prints_its_line() {
-    // POSIX 94561: the implied command is print.
+    // POSIX ex, Command Line Parsing: the implied command is print.
     assert_eq!(ok(ABCD, "2\nq!\n"), "b\n");
     assert_eq!(ok(ABCD, "$\nq!\n"), "d\n");
     // The implied print is of every addressed line.
@@ -91,14 +91,14 @@ fn test_lone_address_prints_its_line() {
 
 #[test]
 fn test_empty_line_prints_next_line() {
-    // POSIX 94566-94569: no address and no command is `.+1p`.
+    // POSIX ex, Command Line Parsing: no address and no command is `.+1p`.
     assert_eq!(ok(ABCD, "1\n\n\nq!\n"), "a\nb\nc\n");
 }
 
 #[test]
 fn test_failed_substitute_is_an_error_and_stops_the_script() {
-    // POSIX 95361: no match "shall be an error"; with stdin not a terminal
-    // the script stops before `w` (96009-96011).
+    // POSIX ex `substitute`: no match "shall be an error"; with stdin not a
+    // terminal the script stops before `w` (CONSEQUENCES OF ERRORS).
     let (_, _, code, file) = ex("a\nb\n", "s/zzz/y/\n1d\nw\nq\n");
     assert_ne!(code, 0);
     assert_eq!(file, "a\nb\n");
@@ -120,8 +120,8 @@ fn test_address_offset_overflow_is_an_error() {
 
 #[test]
 fn test_error_with_piped_stdin_stops_even_without_s() {
-    // POSIX 96009-96011 is keyed to standard input not being a terminal,
-    // not to -s: the `w` after the failed command must not run.
+    // POSIX ex, CONSEQUENCES OF ERRORS is keyed to standard input not being a
+    // terminal, not to -s: the `w` after the failed command must not run.
     let dir = TempDir::new().unwrap();
     fs::write(dir.path().join("f"), "a\nb\n").unwrap();
     let mut child = Command::new(get_binary_path("ex"))
@@ -148,7 +148,7 @@ fn test_error_with_piped_stdin_stops_even_without_s() {
 
 #[test]
 fn test_global_with_no_commands_prints_each_line() {
-    // POSIX 95011-95012, and 94561: the implied command is print.
+    // POSIX ex `global` and Command Line Parsing: the implied command is print.
     assert_eq!(ok("a\nxb\nc\nxd\n", "g/x/\nq!\n"), "xb\nxd\n");
 }
 

@@ -818,10 +818,8 @@ fn test_cursor_bounds() {
 
 #[test]
 fn test_s_and_upper_s_behave_as_change_operators() {
-    // #V17: `s`/`S` were handled in the pre-parser fast path, so they saved
-    // nothing to a register and recorded no undo. They are now `c` over an
-    // implied range, so they must be indistinguishable from it -- including
-    // undo behavior.
+    // `s`/`S` are `c` over an implied range, so they must be indistinguishable
+    // from it -- register contents and undo behavior included.
     let mut via_c = Editor::new_headless();
     via_c.execute_keys("iabcdef\x1b0").unwrap();
     via_c.execute_keys("clX\x1b").unwrap();
@@ -846,8 +844,7 @@ fn test_s_and_upper_s_behave_as_change_operators() {
 
 #[test]
 fn test_s_accepts_a_count() {
-    // The fast path ignored counts entirely, even though 's' was already in
-    // the command parser's table.
+    // `s` takes a count like any other command.
     let mut editor = Editor::new_headless();
     editor.execute_keys("iabcdef\x1b0").unwrap();
     editor.execute_keys("3sX\x1b").unwrap();
@@ -871,9 +868,9 @@ fn test_upper_s_substitutes_whole_lines() {
 
 #[test]
 fn test_insert_honors_configured_erase_and_kill_chars() {
-    // #V12: insert mode hardcoded ^H/^U. POSIX vi honors the terminal's
-    // `stty erase` and `stty kill` characters, which are now read from the
-    // termios captured before raw mode and carried into the insert session.
+    // POSIX vi honors the terminal's `stty erase` and `stty kill` characters,
+    // not just ^H/^U. They are read from the termios captured before raw mode
+    // and carried into the insert session.
     //
     // Driven at the InsertState level because a headless editor has no
     // terminal to read termios from -- the PTY suite covers the wiring.
@@ -906,16 +903,14 @@ fn test_insert_honors_configured_erase_and_kill_chars() {
 }
 
 // ============================================================================
-// Undo of operators (#V19 and the defects found with it)
+// Undo of operators
 // ============================================================================
 
-/// #V19. A change operator recorded no undo for the text it removed, so `u`
-/// popped an unrelated older change and `apply_inverse` deleted characters that
-/// were never inserted -- emptying the line.
+/// A change operator records undo for the text it removes, or `u` pops an
+/// unrelated older change and deletes characters that were never inserted.
 ///
-/// POSIX (ex `undo`, 95443) treats a change plus its insert session as a single
-/// command, so *one* `u` restores the original. The audit entry said "a second
-/// `u`"; that expectation was itself wrong.
+/// POSIX ex `undo` treats a change plus its insert session as a single command,
+/// so *one* `u` restores the original, not a second `u`.
 #[test]
 fn test_undo_after_change_operator_restores_the_original_text() {
     let mut editor = Editor::new_headless();
@@ -934,7 +929,7 @@ fn test_undo_after_change_operator_restores_the_original_text() {
 }
 
 /// POSIX: `u` reverses "the last command that modified the contents of the edit
-/// buffer, **including undo**" (95442), so it is its own inverse.
+/// buffer, **including undo**" (POSIX ex `undo`), so it is its own inverse.
 #[test]
 fn test_undo_is_its_own_inverse() {
     let mut editor = Editor::new_headless();
@@ -953,7 +948,7 @@ fn test_undo_is_its_own_inverse() {
     assert_eq!(editor.get_buffer_text().trim_end(), "abcdef");
 }
 
-/// `d`/`dd` recorded no undo either, though the audit ticked them CONFORM.
+/// `d`/`dd` record undo too.
 #[test]
 fn test_undo_after_delete_restores_the_text() {
     let mut editor = Editor::new_headless();
@@ -977,8 +972,7 @@ fn test_undo_after_delete_restores_the_text() {
     assert_eq!(editor.get_buffer_text().trim_end(), "hello world");
 }
 
-/// `C` (change to end of line) took the pre-parser fast path and recorded
-/// nothing at all.
+/// `C` (change to end of line) records undo like any change.
 #[test]
 fn test_undo_after_change_to_end_of_line() {
     let mut editor = Editor::new_headless();
@@ -991,9 +985,7 @@ fn test_undo_after_change_to_end_of_line() {
     assert_eq!(editor.get_buffer_text().trim_end(), "keep this tail");
 }
 
-/// `J` recorded nothing, and `ChangeKind::Join` is inert in both `apply_change`
-/// and `apply_inverse`, so a join could not have been undone even if recorded
-/// that way.
+/// `J` records undo, and its record must restore the lines it joined.
 #[test]
 fn test_undo_after_join_restores_the_lines() {
     let mut editor = Editor::new_headless();

@@ -12,15 +12,15 @@
 //!
 //! Storage and lookup only; the expansion itself belongs to the input pipeline.
 //!
-//! The one rule worth reading the spec for is **shortest match wins**. POSIX
-//! 96622-96632 records that historical vi behaved differently depending on the
-//! order two overlapping maps were defined in — with `ab` and `abc` both
-//! mapped, entering `ab` either fired immediately or hung waiting for a `c`,
-//! depending which was defined first — and concludes: "For consistency and
-//! simplicity of specification, POSIX.1-2024 requires that the shortest match
-//! be used at all times." So a completed left-hand side fires even when a
-//! longer one also starts with it, and [`MapMatch::Partial`] can only ever mean
-//! "a strict prefix of something, and equal to nothing".
+//! The one rule worth reading the spec for is **shortest match wins**. The
+//! POSIX ex rationale for `map` records that historical vi behaved differently
+//! depending on the order two overlapping maps were defined in — with `ab` and
+//! `abc` both mapped, entering `ab` either fired immediately or hung waiting
+//! for a `c`, depending which was defined first — and concludes: "For
+//! consistency and simplicity of specification, POSIX.1-2024 requires that the
+//! shortest match be used at all times." So a completed left-hand side fires
+//! even when a longer one also starts with it, and [`MapMatch::Partial`] can
+//! only ever mean "a strict prefix of something, and equal to nothing".
 
 use crate::input::Key;
 use crate::ui::caret_notation;
@@ -38,12 +38,11 @@ fn keys_text(keys: &[Key]) -> String {
 
 /// How many leading keys `lhs` and `rhs` share.
 ///
-/// This is the count of right-hand-side keys that must **not** be remapped:
-/// "if the characters in lhs occur as prefix characters in rhs, those
-/// characters shall not be remapped" (95120-95121). POSIX 96613-96616 gives
-/// the worked example — with `:map ab abcd`, "the characters 'ab' were used as
-/// is and were not remapped, but the characters 'cd' were mapped if
-/// appropriate".
+/// This is the count of right-hand-side keys that must **not** be remapped: "if
+/// the characters in lhs occur as prefix characters in rhs, those characters
+/// shall not be remapped" (POSIX ex `map`). The rationale gives the worked
+/// example — with `:map ab abcd`, "the characters 'ab' were used as is and were
+/// not remapped, but the characters 'cd' were mapped if appropriate".
 fn common_prefix_len(lhs: &[Key], rhs: &[Key]) -> usize {
     lhs.iter()
         .zip(rhs.iter())
@@ -58,13 +57,13 @@ pub struct MapEntry {
     pub lhs: Vec<Key>,
     /// What is entered in its place.
     pub rhs: Vec<Key>,
-    /// Leading `rhs` keys exempt from further mapping (95120-95121).
+    /// Leading `rhs` keys exempt from further mapping.
     pub no_remap_prefix: usize,
 }
 
 /// Which mode's map table a command refers to: `:map` or `:map!`.
 ///
-/// POSIX 95089-95092: appending `!` makes the mapping effective "during open or
+/// POSIX ex `map`: appending `!` makes the mapping effective "during open or
 /// visual text input mode rather than open or visual command mode. This allows
 /// lhs to have two different map definitions at the same time".
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -76,8 +75,8 @@ pub enum MapMode {
 }
 
 impl MapMode {
-    /// `map!` / `unmap!` address the text input mode map list (95090-95092);
-    /// without the bang they address the command mode list.
+    /// `map!` / `unmap!` address the text input mode map list; without the bang
+    /// they address the command mode list.
     pub fn for_bang(bang: bool) -> Self {
         if bang {
             MapMode::Insert
@@ -96,7 +95,7 @@ pub enum MapMatch {
     /// needed before this can be resolved.
     Partial,
     /// Equal to the entry at this index. Returned even when a longer entry also
-    /// starts with these keys — shortest match wins (96632).
+    /// starts with these keys — shortest match wins.
     Full(usize),
 }
 
@@ -127,7 +126,7 @@ impl MapTable {
     }
 
     /// Remove a mapping. `false` when there was none, which POSIX makes an
-    /// error for `:unmap` (95457-95462).
+    /// error for `:unmap`.
     pub fn remove(&mut self, lhs: &[Key]) -> bool {
         match self.index_of(lhs) {
             Some(i) => {
@@ -144,8 +143,8 @@ impl MapTable {
 
     /// Classify the keys held so far.
     ///
-    /// An exact match wins over a longer entry that also starts with `prefix`
-    /// (96632), so this checks for equality first and only then for extension.
+    /// An exact match wins over a longer entry that also starts with `prefix`,
+    /// so this checks for equality first and only then for extension.
     pub fn probe(&self, prefix: &[Key]) -> MapMatch {
         if prefix.is_empty() {
             return MapMatch::NoMatch;
@@ -166,8 +165,7 @@ impl MapTable {
 
     /// One line per entry for the listing form, `lhs` then `rhs`.
     ///
-    /// POSIX says only "write the current list" (95081-95082); the layout is
-    /// ours.
+    /// POSIX says only "write the current list"; the layout is ours.
     pub fn list(&self) -> Vec<String> {
         self.entries
             .iter()
@@ -191,9 +189,9 @@ pub struct AbbrevEntry {
     pub rhs: Vec<Key>,
     /// Leading `rhs` keys exempt from further abbreviation.
     ///
-    /// POSIX does not specify this. It is the map prefix rule (95120-95121)
-    /// applied by analogy, and the minimal thing that stops `:ab foo foo`
-    /// looping while preserving the re-expansion 96473-96476 requires.
+    /// POSIX does not specify this. It is the map prefix rule applied by
+    /// analogy, and the minimal thing that stops `:ab foo foo` looping while
+    /// preserving the re-expansion the POSIX ex rationale requires.
     pub no_reabbrev: usize,
 }
 
@@ -224,7 +222,7 @@ impl AbbrevTable {
     }
 
     /// Remove an abbreviation. `false` when there was none, which POSIX makes
-    /// an error for `:una` (95436-95437).
+    /// an error for `:una`.
     pub fn remove(&mut self, lhs: &str) -> bool {
         match self.entries.iter().position(|e| e.lhs == lhs) {
             Some(i) => {
@@ -240,7 +238,7 @@ impl AbbrevTable {
         self.entries.iter().find(|e| e.lhs == word)
     }
 
-    /// One line per entry for the listing form (94864).
+    /// One line per entry for the listing form.
     pub fn list(&self) -> Vec<String> {
         self.entries
             .iter()
@@ -295,22 +293,21 @@ pub fn keys_from_text(text: &str) -> Vec<Key> {
 /// with a flag for characters entered literally after a `^V`. The triggering
 /// character is *not* in it yet.
 ///
-/// POSIX 94874-94884 defines the set in three cases, by what precedes the word
-/// character that the trigger followed:
+/// POSIX ex `abbreviate` defines the set in three cases, by what precedes the
+/// word character that the trigger followed:
 ///
 /// 1. nothing — the set is that word character alone;
 /// 2. a word character — the set is the run of word characters ending there;
 /// 3. anything else — the set is the run of characters that are neither
 ///    <blank> nor word characters, plus the trailing word character.
 ///
-/// `None` when no check is due: the last input character has to be an
-/// unescaped word character, since an escaped one "shall not" take part
-/// (94870-94871).
+/// `None` when no check is due: the last input character has to be an unescaped
+/// word character, since an escaped one "shall not" take part.
 ///
 /// The rules can only ever produce a string ending in a word character with at
-/// most one word/non-word transition in it, which is the shape 96482-96484
-/// describes — "the lhs must end with a word character, there can be no
-/// transitions from word to non-word ... other than between the last and
+/// most one word/non-word transition in it, which is the shape the POSIX ex
+/// rationale describes — "the lhs must end with a word character, there can be
+/// no transitions from word to non-word ... other than between the last and
 /// next-to-last characters, and there can be no <blank> characters". That is
 /// why `:ab (p X` fires and `:ab (pp X` never can.
 pub fn abbrev_candidate(log: &[(char, bool)]) -> Option<String> {
@@ -353,7 +350,7 @@ mod tests {
         keys_from_text(s)
     }
 
-    /// POSIX 96622-96632, the case the rationale works through by name: with
+    /// The case the POSIX ex rationale for `map` works through by name: with
     /// `ab` and `abc` both mapped, `ab` must fire immediately. Historical vi
     /// got this right or wrong depending on definition order, so both orders
     /// are asserted -- testing one would pass against the historical bug.
@@ -393,8 +390,8 @@ mod tests {
         assert_eq!(t.probe(&[]), MapMatch::NoMatch);
     }
 
-    /// POSIX 96613-96616's worked example: `:map ab abcd` leaves `ab` alone and
-    /// remaps `cd`.
+    /// The POSIX ex rationale's worked example: `:map ab abcd` leaves `ab`
+    /// alone and remaps `cd`.
     #[test]
     fn test_no_remap_prefix_is_the_common_prefix() {
         let mut t = MapTable::default();
@@ -435,8 +432,8 @@ mod tests {
         assert_eq!(t.probe(&k("q")), MapMatch::NoMatch);
     }
 
-    /// The two tables are independent, which is what 95089-95092 means by "lhs
-    /// to have two different map definitions at the same time".
+    /// The two tables are independent, which is what POSIX ex `map` means by
+    /// "lhs to have two different map definitions at the same time".
     #[test]
     fn test_command_and_insert_tables_are_independent() {
         let mut m = Maps::default();
@@ -476,31 +473,31 @@ mod tests {
         assert!(out[2].starts_with("z "), "{out:?}");
     }
 
-    /// POSIX 94875-94884 defines the checked set in three cases. 96489-96495
-    /// then gives worked examples of which abbreviations can and cannot fire,
-    /// which is unusually direct test data: `:ab (p`, `:ab p` and `:ab ((p`
-    /// work, `:ab (` and `:ab (pp` never do.
+    /// POSIX ex `abbreviate` defines the checked set in three cases. The
+    /// rationale then gives worked examples of which abbreviations can and
+    /// cannot fire, which is unusually direct test data: `:ab (p`, `:ab p` and
+    /// `:ab ((p` work, `:ab (` and `:ab (pp` never do.
     #[test]
     fn test_abbrev_candidate_rules() {
         let log = |s: &str| -> Vec<(char, bool)> { s.chars().map(|c| (c, false)).collect() };
 
-        // Rule 1 (94875-94876): nothing before the word character.
+        // Rule 1: nothing before the word character.
         assert_eq!(abbrev_candidate(&log("a")).as_deref(), Some("a"));
 
-        // Rule 2 (94877-94880): a word character before it, so the set is the
-        // run of word characters.
+        // Rule 2: a word character before it, so the set is the run of word
+        // characters.
         assert_eq!(abbrev_candidate(&log("foo")).as_deref(), Some("foo"));
         assert_eq!(abbrev_candidate(&log("x foo")).as_deref(), Some("foo"));
         assert_eq!(abbrev_candidate(&log("(foo")).as_deref(), Some("foo"));
 
-        // Rule 3 (94881-94884): a non-word, non-<blank> character before it, so
-        // the set is that run plus the trailing word character. This is what
-        // makes `(p` and `((p` reachable.
+        // Rule 3: a non-word, non-<blank> character before it, so the set is
+        // that run plus the trailing word character. This is what makes `(p`
+        // and `((p` reachable.
         assert_eq!(abbrev_candidate(&log("(p")).as_deref(), Some("(p"));
         assert_eq!(abbrev_candidate(&log("((p")).as_deref(), Some("((p"));
         assert_eq!(abbrev_candidate(&log("x ((p")).as_deref(), Some("((p"));
 
-        // The shapes 96482-96484 says can never be produced, and so can never
+        // The shapes the rationale says can never be produced, and so can never
         // fire: a set that does not end in a word character, and one with a
         // word/non-word transition anywhere but at the end.
         assert_eq!(abbrev_candidate(&log("(")), None, "must end in a word char");
@@ -512,8 +509,8 @@ mod tests {
         assert_eq!(abbrev_candidate(&log(" ")), None);
     }
 
-    /// 94870-94871: a character escaped by a `^V` takes no part -- neither as
-    /// the trigger's predecessor nor inside the set.
+    /// A character escaped by a `^V` takes no part -- neither as the trigger's
+    /// predecessor nor inside the set.
     #[test]
     fn test_abbrev_candidate_stops_at_an_escaped_character() {
         // The final `o` was entered literally, so no check is due at all.

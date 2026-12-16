@@ -17,9 +17,9 @@ use super::*;
 // ============================================================================
 //
 // POSIX (ex, `copy`/`move`) gives the destination as an address, so `$`, `.`,
-// `.+2`, a mark and a search are all valid. It was parsed with a plain integer
-// parse, so everything but a decimal literal failed outright -- `:1m$`
-// answered "invalid line number". Cross-checked against /usr/bin/ex.
+// `.+2`, a mark and a search are all valid, not just a decimal literal --
+// `:1m$` must not answer "invalid line number". Cross-checked against
+// /usr/bin/ex.
 
 #[test]
 fn test_ex_move_to_last_line() {
@@ -79,10 +79,9 @@ fn test_vi_starts_on_the_first_line() {
 // ============================================================================
 //
 // The parser computes `cmd.count` as count1*count2, which POSIX requires
-// ("2d3w" deletes six words), but set `motion.count` to count2 alone -- and
-// the operator+motion path reads only the motion's count. The doubled forms
-// (`dd`, `yy`, `cc`) read `cmd.count` and were always right, which is why the
-// discrepancy went unnoticed.
+// ("2d3w" deletes six words), and the operator+motion path must honor it, not
+// count2 alone. The doubled forms (`dd`, `yy`, `cc`) read `cmd.count`, so only
+// the motion forms can tell the two apart.
 
 #[test]
 fn test_count_before_operator_applies_to_the_motion() {
@@ -202,7 +201,7 @@ fn test_yank_lines_shorthand_agrees_with_yy() {
 // `apply_inverse` rebuilds by position and length without checking what is
 // actually there, so a mutation that records nothing does not merely fail to
 // undo -- the next `u` pops an unrelated older change and destroys whatever
-// now sits at its position (the warning on `record_removal`, audit #V19).
+// now sits at its position (the warning on `record_removal`).
 //
 // `check_undoable` is therefore a check on the *absence* of that hazard: if a
 // command changed the buffer, one `u` must put it back exactly.
@@ -369,9 +368,8 @@ fn test_undo_restores_repeated_and_counted_edits() {
     assert_all_undoable(&["3rZ", "2~", "2dd", "3>>", "2J", "2sZ"]);
 }
 
-/// `.` after an insert used to re-enter insert mode without ever closing the
-/// group it opened, so every later change joined that stale group and one `u`
-/// reversed the rest of the session.
+/// `.` after an insert must close the undo group it opens, or every later
+/// change joins that stale group and one `u` reverses the rest of the session.
 #[test]
 fn test_undo_after_dot_repeat_reverses_only_the_last_command() {
     let mut editor = Editor::new_headless();
@@ -553,13 +551,9 @@ fn test_generated_single_commands_are_undoable() {
 // Motion classification: inclusive, exclusive, linewise
 // ============================================================================
 //
-// An operator's region depends on how the motion is classified. The motions
-// computed `linewise` correctly and `execute_motion_get_pos` threw it away by
-// returning only the position, and every operator+motion path then hardcoded
-// a character-mode range -- so `dj` deleted from the cursor column on one line
-// to the cursor column on the next instead of both whole lines. Nothing
-// tracked inclusivity at all outside a special case for `cw`, so every
-// inclusive motion came up one character short.
+// An operator's region depends on how the motion is classified: `dj` deletes
+// both whole lines, not from the cursor column on one line to the cursor column
+// on the next, and an inclusive motion must not come up one character short.
 
 #[test]
 fn test_delete_to_end_of_word_is_inclusive() {
@@ -791,10 +785,10 @@ fn test_operator_with_an_unset_mark_changes_nothing() {
     assert_eq!(editor.get_buffer_text(), "one\ntwo\n");
 }
 
-/// Filtering a buffer through a command writes all of the input before
-/// reading any of the output. Once the child's output fills the pipe buffer
-/// (~64 KB) it blocks writing, while the editor is still blocked writing its
-/// input -- both wait for the other and the editor hangs.
+/// Filtering a buffer through a command must not write all of the input before
+/// reading any of the output. Once the child's output fills the pipe buffer it
+/// blocks writing, while the editor would still be blocked writing its input --
+/// both wait for the other and the editor hangs.
 ///
 /// Run on a worker thread so a regression fails the suite instead of hanging
 /// it.
@@ -909,9 +903,8 @@ fn test_first_non_blank_on_an_all_blank_line() {
     );
 }
 
-/// `#` in a shell command expands to the alternate file. `open` captured the
-/// "previous" current file *after* `set_current_file` had already replaced
-/// it, so `#` expanded to the file just opened -- the same as `%`.
+/// `#` in a shell command expands to the alternate file -- the current file
+/// from *before* the open, not the file just opened (that is `%`).
 #[test]
 fn test_alternate_file_expands_to_the_previous_file() {
     let dir = plib::tmp::tempdir().unwrap();

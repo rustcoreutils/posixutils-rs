@@ -106,7 +106,7 @@ pub fn run_editor(invoked_as: InvokedAs, args: &[String]) -> i32 {
     let mut opts = parse_args(invoked_as, args);
     let prog_name = invoked_as.name();
 
-    // -r with no file and no -t (94207-94209): every other option, EXINIT
+    // -r with no file and no -t (POSIX ex, OPTIONS): every other option, EXINIT
     // and .exrc are ignored; list what can be recovered and exit.
     if opts.recover && opts.files.is_empty() && opts.tag.is_none() {
         let recs = recover::list(&recover::default_base());
@@ -166,10 +166,10 @@ pub fn run_editor(invoked_as: InvokedAs, args: &[String]) -> i32 {
         // Continue anyway - don't fail on config errors
     }
 
-    // The first file to edit (94432-94443): the tag's, else the first
-    // operand.  With -r each file is recovered the first time it is edited
-    // (94444-94451); the -c commands run in the first buffer loaded from a
-    // file that exists, before the tag's movement (94452-94459).
+    // The first file to edit (POSIX ex, Initialization in ex and vi): the
+    // tag's, else the first operand.  With -r each file is recovered the first
+    // time it is edited; the -c commands run in the first buffer loaded from a
+    // file that exists, before the tag's movement.
     editor.set_initial_commands(prog_name, std::mem::take(&mut opts.commands));
     if opts.recover {
         editor.recover_on_first_edit(&opts.files, opts.tag.is_some());
@@ -206,7 +206,7 @@ struct EditorOptions {
     silent_mode: bool,
     /// Read-only mode (-R).
     readonly: bool,
-    /// Initial commands to execute (-c or +command), in order (94196-94197).
+    /// Initial commands to execute (-c or +command), in order.
     commands: Vec<String>,
     /// Recover a previously-preserved buffer (-r).
     recover: bool,
@@ -216,17 +216,17 @@ struct EditorOptions {
     window: Option<usize>,
     /// Files to edit.
     files: Vec<String>,
-    /// The first command-line error, reported unless `-r` lists (which
-    /// ignores every other option, 94207-94209).
+    /// The first command-line error, reported unless `-r` lists (which ignores
+    /// every other option).
     error: Option<String>,
 }
 
-/// Parse the command line as XBD 12.2 utility syntax (ex 94191-94192):
-/// options may be grouped (`-sR`), an option-argument attached (`-c1p`,
-/// `-w5`) or separate, `--` ends the options, and so does the first
-/// operand.  `+command` is `-c command` (`+` may delimit an option, and
-/// `+` alone goes to the last line), and `-`, whose meaning is
-/// unspecified, is the historical `-s`.
+/// Parse the command line as XBD 12.2 Utility Syntax Guidelines (POSIX ex):
+/// options may be grouped (`-sR`), an option-argument attached (`-c1p`, `-w5`)
+/// or separate, `--` ends the options, and so does the first operand.
+/// `+command` is `-c command` (`+` may delimit an option, and `+` alone goes to
+/// the last line), and `-`, whose meaning is unspecified, is the historical
+/// `-s`.
 fn parse_args(invoked_as: InvokedAs, args: &[String]) -> EditorOptions {
     let mut opts = EditorOptions {
         start_in_ex_mode: invoked_as == InvokedAs::Ex,
@@ -295,7 +295,7 @@ fn parse_args(invoked_as: InvokedAs, args: &[String]) -> EditorOptions {
                             };
                             match c {
                                 'c' => opts.commands.push(value),
-                                // 94223-94224: one -t only.
+                                // POSIX ex, OPTIONS: one -t only.
                                 't' if opts.tag.is_some() => {
                                     fail(&mut opts, "only one -t option is allowed".to_string())
                                 }

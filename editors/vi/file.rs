@@ -32,14 +32,14 @@ pub struct FileManager {
     arg_list: Vec<PathBuf>,
     /// Current index in argument list.
     arg_index: usize,
-    /// The reference is before the first file (after `-t`, 94465-94468):
-    /// the next file is the first.
+    /// The reference is before the first file (after `-t`): the next file is
+    /// the first.
     before_first: bool,
     /// Whether current file is read-only.
     readonly: bool,
     /// Whether the current pathname was changed by `:f` or `:r` since the last
-    /// successful write. POSIX ex write rule 5 (ex.md §95510-95513) makes a
-    /// write to a changed-and-existing pathname fail until forced.
+    /// successful write. POSIX ex `write` rule 5 makes a write to a
+    /// changed-and-existing pathname fail until forced.
     pathname_changed: bool,
 }
 
@@ -129,8 +129,9 @@ impl FileManager {
         self.current_file = path;
     }
 
-    /// Note a file argument to `:r`, `:w` or `:x` (94372-94377): it becomes
-    /// the current pathname if there is none, and otherwise the alternate.
+    /// Note a file argument to `:r`, `:w` or `:x` (POSIX ex, Initialization in
+    /// ex and vi): it becomes the current pathname if there is none, and
+    /// otherwise the alternate.
     pub fn note_file_argument(&mut self, path: &Path) {
         if self.current_file.is_none() {
             self.current_file = Some(path.to_path_buf());

@@ -12,10 +12,10 @@
 //! Everything the editor acts on arrives here: keys the user typed, keys a
 //! `:map` expansion produced, and keys an `@` buffer execution produced. POSIX
 //! describes the last of those as behaving "as if the contents of the named
-//! buffer were entered as standard input" (vi.md 121171), and requires the same
+//! buffer were entered as standard input" (POSIX vi `@`), and requires the same
 //! of an abbreviation's replacement — historical practice was that such
 //! characters "were logically pushed onto the terminal input queue, and were
-//! not a simple replacement" (ex.md 96473-96475). One queue is how all three
+//! not a simple replacement" (POSIX ex rationale). One queue is how all three
 //! come to mean the same thing.
 //!
 //! The queue also holds the keys of a partially matched left-hand side. A
@@ -39,11 +39,11 @@ pub enum KeySource {
 impl KeySource {
     /// Whether an error should discard the rest of this key's run.
     ///
-    /// vi.md 120624-120627: on an error, "if the vi command resulted from a map
-    /// expansion, all characters from that map expansion shall be discarded",
-    /// and if from a buffer execution, "no further commands caused by the
-    /// execution of the buffer shall be executed". Typed keys have no run to
-    /// discard — the user is still at the keyboard.
+    /// POSIX vi, Command Descriptions: on an error, "if the vi command resulted
+    /// from a map expansion, all characters from that map expansion shall be
+    /// discarded", and if from a buffer execution, "no further commands caused
+    /// by the execution of the buffer shall be executed". Typed keys have no
+    /// run to discard — the user is still at the keyboard.
     pub fn is_expansion(self) -> bool {
         !matches!(self, KeySource::Typed)
     }
@@ -57,8 +57,8 @@ pub struct QueuedKey {
     /// Whether this key may begin a `:map` match.
     ///
     /// Cleared for the leading run of a replacement that repeats its own
-    /// left-hand side (95120-95121), for a whole replacement when `remap` is
-    /// unset (95871-95875), and for the key after a `^V` (95097-95098).
+    /// left-hand side, for a whole replacement when `remap` is unset, and for
+    /// the key after a `^V` (POSIX ex `map`).
     pub remappable: bool,
     /// Whether this key may trigger an abbreviation check.
     pub abbrevable: bool,
@@ -82,8 +82,8 @@ impl QueuedKey {
 #[derive(Debug)]
 pub struct InputQueue {
     queue: VecDeque<QueuedKey>,
-    /// Keys held back because they are a strict prefix of some `:map`
-    /// left-hand side (95116-95118).
+    /// Keys held back because they are a strict prefix of some `:map` left-hand
+    /// side.
     partial: Vec<QueuedKey>,
     /// A command-mode `^V` is pending, so the next key matches no map.
     literal_next: bool,
@@ -192,7 +192,8 @@ impl InputQueue {
             || self.partial.iter().any(|k| k.source.is_expansion())
     }
 
-    /// Discard everything pending, for vi.md 120624-120627.
+    /// Discard everything pending after an error in a map expansion or buffer
+    /// execution.
     pub fn discard(&mut self) {
         self.queue.clear();
         self.partial.clear();

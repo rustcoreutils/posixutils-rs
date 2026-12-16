@@ -8,7 +8,7 @@
 //
 
 //! Counts on the text input commands: `[count] a i A I o O R C` repeat
-//! the input (vi 121193-121204, 121352-121361, 121423-121436, 121507).
+//! the input (POSIX vi).
 
 use vi_rs::Editor;
 
@@ -141,7 +141,8 @@ fn test_replace_word_and_line_erase_restore() {
 
 #[test]
 fn test_erase_stops_where_input_began() {
-    // 121802: erasing before the start point is an error; the text stays.
+    // POSIX vi `^H`: erasing before the start point is an error; the text
+    // stays.
     assert_eq!(text("abc\n", "lRx\x08\x08\x1b"), "abc\n");
     assert_eq!(text("abc\n", "A\x08\x08\x1b"), "abc\n");
 }
@@ -160,8 +161,8 @@ fn test_count_open_autoindents_every_copy() {
 
 #[test]
 fn test_autoindent_on_newline_in_append() {
-    // 95745-95749: a <newline> typed in `A` on an indented line indents
-    // the new line like it.
+    // POSIX ex `autoindent`: a <newline> typed in `A` on an indented line
+    // indents the new line like it.
     assert_eq!(text("  ab\n", ":set ai\rAx\ry\x1b"), "  abx\n  y\n");
     assert_eq!(text("  ab\n", ":set ai\r^li\ry\x1b"), "  a\n  yb\n");
 }

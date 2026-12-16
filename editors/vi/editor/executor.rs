@@ -30,7 +30,7 @@ impl Editor {
     ) -> Result<()> {
         let current = self.buffer.cursor().line;
 
-        // Range/count interaction per ex.md §95043-95057.
+        // Range/count interaction per POSIX ex `join`.
         //   count, no address     -> (., . + count)
         //   count, one address    -> (addr, addr + count)
         //   count, two addresses  -> (addr1, addr2 + count - 1)
@@ -55,7 +55,7 @@ impl Editor {
             return Ok(()); // Nothing to join
         }
 
-        // Build the joined line following ex.md §95060-95070 exactly.
+        // Build the joined line following POSIX ex `join` exactly.
         //
         // `j!` joins with no modification at all. Otherwise, for each
         // subsequent line: discard leading blanks; skip the line if that left
@@ -165,7 +165,7 @@ impl Editor {
         file: Option<&str>,
     ) -> Result<()> {
         let current = self.buffer.cursor().line;
-        // #X15: `0r file` is legal -- line 0 means "insert before line 1".
+        // `0r file` is legal -- line 0 means "insert before line 1".
         let insert_after = if range.explicit {
             let (_, end) = range.resolve(&self.addr_ctx_allow_zero())?;
             end
@@ -179,7 +179,7 @@ impl Editor {
             .ok_or(ViError::NoFileName)?;
 
         let raw = std::fs::read(crate::bytes::path(&path)).map_err(ViError::Io)?;
-        // 94372-94377: a file argument is the current pathname if there is
+        // A file argument is the current pathname if there is
         // none, and otherwise the alternate.
         if let Some(f) = file {
             self.files.note_file_argument(&crate::bytes::path(f));
@@ -204,9 +204,9 @@ impl Editor {
     pub(super) fn execute_ex_mark(&mut self, line: Option<usize>, name: char) -> Result<()> {
         let target_line = line.unwrap_or_else(|| self.buffer.cursor().line);
 
-        // 95130-95132: a lowercase letter, `` ` `` or `'`.
+        // A lowercase letter, `` ` `` or `'`.
         let slot = crate::buffer::mark_slot(name).ok_or(ViError::MarkNotSet(name))?;
-        // 95135-95137: at the first non-blank, else the last character.
+        // At the first non-blank, else the last character.
         let column = self
             .buffer
             .line(target_line)
@@ -218,7 +218,7 @@ impl Editor {
 
     /// Execute :z command - adjust window display.
     ///
-    /// `z[!][type ...][count][flags]` (95550-95595). `repeats` is how many times
+    /// `z[!][type ...][count][flags]`. `repeats` is how many times
     /// the type character was given: POSIX defines the displacement in terms of
     /// that number, so `z--` and `z++` move further than `z-` and `z+`.
     pub(super) fn execute_ex_z(
@@ -232,7 +232,7 @@ impl Editor {
         // "If count is specified, the value of the window edit option shall be
         // set to count. If count is omitted, it shall default to 2 times the
         // value of the scroll edit option, or if ! was specified, the number of
-        // lines in the display minus 1." (95556-95558)
+        // lines in the display minus 1."
         let count = match count {
             Some(n) => {
                 self.options.window = n;
@@ -243,7 +243,7 @@ impl Editor {
                 .max(1),
             None => 2 * self.options.scroll,
         };
-        // "If count is zero, nothing shall be written" (95574). Every type's
+        // "If count is zero, nothing shall be written". Every type's
         // displacement formula also degenerates at zero -- `repeats * count - 1`
         // and `(repeats + 1) * count - 1` would underflow `usize`, aborting the
         // editor in a build with overflow checks and wrapping into a spurious
@@ -274,8 +274,8 @@ impl Editor {
         let start_line = match ztype {
             // "(((number of '+' characters) -1) x count) +1", and lines are
             // written "starting at the new value of line" -- including for a
-            // single `+`, whose displacement is 1. Returning `target_line` here
-            // re-displayed the line the user was already on.
+            // single `+`, whose displacement is 1, so `target_line` itself is
+            // not shown again.
             Some('+') => {
                 let advance = (repeats - 1).saturating_mul(count) + 1;
                 let start = target_line + advance;
@@ -349,8 +349,7 @@ impl Editor {
         width: usize,
     ) -> Result<()> {
         // The count is a number of lines, as for any command; the width is
-        // how many `<`/`>` were typed (95628-95649).  The count used to
-        // multiply the width instead -- and overflow on a large one.
+        // how many `<`/`>` were typed.
         let (first, last) = self.counted_lines(range, count)?;
         // "Lines to be shifted shall be copied into the unnamed buffer."
         let _ = crate::command::yank(
@@ -397,8 +396,7 @@ impl Editor {
         width: usize,
     ) -> Result<()> {
         // The count is a number of lines, as for any command; the width is
-        // how many `<`/`>` were typed (95628-95649).  The count used to
-        // multiply the width instead -- and overflow on a large one.
+        // how many `<`/`>` were typed.
         let (first, last) = self.counted_lines(range, count)?;
         // "Lines to be shifted shall be copied into the unnamed buffer."
         let _ = crate::command::yank(
@@ -529,7 +527,7 @@ impl Editor {
     }
 
     /// Context for the commands that insert *after* an address, where line 0 is
-    /// legal and means "before the first line" (#X15).
+    /// legal and means "before the first line".
     pub(super) fn addr_ctx_allow_zero(&self) -> AddrCtx<'_> {
         self.addr_ctx_allow_zero_at(self.buffer.cursor().line)
     }
@@ -552,9 +550,8 @@ impl Editor {
     /// Returns `None` when no address was given, so the caller can apply its own
     /// default. `allow_zero` permits line 0, meaning "before the first line".
     ///
-    /// These commands used to receive a `usize` that the *parser* had extracted,
-    /// and the parser could only read a literal `Address::Line(n)` -- every other
-    /// address form fell back to line 1 (#X25).
+    /// The editor, not the parser, resolves it, so every address form works,
+    /// not only a literal line number.
     pub(super) fn resolve_target_line(
         &self,
         range: &AddressRange,
@@ -623,7 +620,7 @@ impl Editor {
 }
 
 /// Decrement `line` by `delta`, or fail as POSIX requires when the result
-/// would be less than 1 (95564, 95590).
+/// would be less than 1.
 fn decrement_or_err(line: usize, delta: usize) -> Result<usize> {
     line.checked_sub(delta)
         .filter(|n| *n >= 1)

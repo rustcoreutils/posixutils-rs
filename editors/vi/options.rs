@@ -170,7 +170,7 @@ impl Default for Options {
             term: std::env::var("TERM").unwrap_or_else(|_| "xterm".to_string()),
 
             // Shell
-            // 95905-95909: from SHELL, or `sh` if that is unset or empty.
+            // From SHELL, or `sh` if that is unset or empty.
             shell: std::env::var("SHELL")
                 .ok()
                 .filter(|s| !s.is_empty())
@@ -205,9 +205,8 @@ impl Options {
     /// Parse and apply a `:set` command argument.
     ///
     /// POSIX (ex, `set`): `set [option[=[value]] ...]` -- the arguments are
-    /// <blank>-separated, which is how an ordinary `.exrc` line is written.
-    /// The whole argument used to be treated as one option name, so
-    /// `set ai number` reported an unknown option called "ai number".
+    /// <blank>-separated, which is how an ordinary `.exrc` line is written:
+    /// `set ai number` sets two options.
     pub fn set(&mut self, arg: &str) -> Result<Option<String>> {
         let arg = arg.trim();
 
@@ -334,8 +333,8 @@ impl Options {
                     .parse()
                     .map_err(|_| ViError::InvalidOption(format!("{}={}", name, value)))?;
             }
-            // 95904 (and paragraphs likewise): character pairs, so an odd
-            // number of characters is an error.
+            // `sections` (and `paragraphs` likewise): character pairs, so an
+            // odd number of characters is an error.
             "paragraphs" | "sections" if !value.chars().count().is_multiple_of(2) => {
                 return Err(ViError::InvalidOption(format!("{}={}", name, value)));
             }

@@ -54,9 +54,9 @@ fn parse_command(input: &str, flags: &mut ExFlags) -> Result<ExCommand> {
         });
     }
 
-    // The command name (POSIX 94572-94600): a prefix of a command's name,
+    // The command name: a prefix of a command's name,
     // ambiguities resolved as the standard's table says; `ka`, `dp` and `sg`
-    // split as 94575-94587 say.
+    // split as POSIX ex, Command Line Parsing says.
     let name =
         command_name(rest).ok_or_else(|| ViError::InvalidCommand(first_word(rest).to_string()))?;
     let cmd_name = name.canon.to_string();
@@ -76,9 +76,9 @@ fn parse_command(input: &str, flags: &mut ExFlags) -> Result<ExCommand> {
         joined = format!("{} {}", name.split_off, after_bang);
         joined.as_str()
     };
-    // Now the trailing <blank>s, by the rule this command follows. POSIX
-    // 94657-94659 gives <control>-V escaping to these four commands and
-    // <backslash> escaping to every other, so only these four may keep a
+    // Now the trailing <blank>s, by the rule this command follows. POSIX ex,
+    // Command Line Parsing gives <control>-V escaping to these four commands
+    // and <backslash> escaping to every other, so only these four may keep a
     // trailing <blank> -- and only a quoted one.
     let args = raw_args.trim_start();
     let args = match cmd_name.as_str() {
@@ -86,7 +86,7 @@ fn parse_command(input: &str, flags: &mut ExFlags) -> Result<ExCommand> {
         _ => args.trim_end(),
     };
 
-    // `[count][flags]` (94650: no blank needed, `d22p`), for the commands
+    // `[count][flags]` (no blank needed, `d22p`), for the commands
     // whose synopsis ends in them.  What is left over is an error, not
     // ignored: `1p x` is not `1p`.
     let mut count_flags = |args: &str| -> Result<Option<usize>> {
@@ -118,7 +118,7 @@ fn parse_command(input: &str, flags: &mut ExFlags) -> Result<ExCommand> {
         // Quit commands
         "quit" => Ok(ExCommand::Quit { force }),
 
-        // Edit commands: `e[dit][!][+command][file]` (94946).
+        // Edit commands: `e[dit][!][+command][file]`.
         "edit" => {
             let (command, file) = split_plus_command(args);
             Ok(ExCommand::Edit {
@@ -135,10 +135,10 @@ fn parse_command(input: &str, flags: &mut ExFlags) -> Result<ExCommand> {
         // Read command
         //
         // `read` is one of the three commands (with `write` and `!`) whose `!`
-        // is not a modifier at all (94854-94857): it marks the rest of the line
+        // is not a modifier at all: it marks the rest of the line
         // as a program to run rather than a file to read, whether or not a
         // <blank> separates it from the command name. A <backslash> escape
-        // suppresses that meaning (95285-95286).
+        // suppresses that meaning.
         "read" => {
             let shell_command = if force {
                 Some(args)
@@ -152,7 +152,7 @@ fn parse_command(input: &str, flags: &mut ExFlags) -> Result<ExCommand> {
                 })
             } else {
                 // The <backslash> has exactly one job here: suppressing the
-                // `!`-means-command reading (95285-95286). Stripping it from
+                // `!`-means-command reading. Stripping it from
                 // every argument renamed ordinary relative paths, so `:r \tmp/x`
                 // looked for `tmp/x` and reported a path the user never typed.
                 let file = match args.strip_prefix('\\') {
@@ -303,9 +303,8 @@ fn parse_command(input: &str, flags: &mut ExFlags) -> Result<ExCommand> {
         }),
         "pwd" => Ok(ExCommand::Pwd),
 
-        // Arg list commands: `n[ext][!][+command][file ...]` (95177). The file
-        // list, when given, replaces the argument list (95181-95184); it used
-        // to be discarded entirely, so `:n a b` was a plain `:n`.
+        // Arg list commands: `n[ext][!][+command][file ...]`. The file
+        // list, when given, replaces the argument list.
         "next" => {
             let (command, rest) = split_plus_command(args);
             Ok(ExCommand::Next {
@@ -323,12 +322,12 @@ fn parse_command(input: &str, flags: &mut ExFlags) -> Result<ExCommand> {
         "redo" => Ok(ExCommand::Redo),
 
         // Mapping commands. Here `!` selects text input mode rather than
-        // forcing anything (95090-95092).
+        // forcing anything.
         "map" => parse_map(args, MapMode::for_bang(force)),
         "unmap" => {
             let (lhs, _) = take_ctrlv_field(args);
             if lhs.is_empty() {
-                // 95456: `unm[ap][!] lhs` -- the operand is not optional.
+                // `unm[ap][!] lhs` -- the operand is not optional.
                 return Err(ViError::InvalidCommand("unmap: missing lhs".to_string()));
             }
             Ok(ExCommand::Unmap {
@@ -339,7 +338,7 @@ fn parse_command(input: &str, flags: &mut ExFlags) -> Result<ExCommand> {
 
         // Abbreviations
         "abbreviate" => match split_ctrlv_pair(args) {
-            // 94864: "If lhs and rhs are not specified, write the current list
+            // "If lhs and rhs are not specified, write the current list
             // of abbreviations and do nothing more."
             None => Ok(ExCommand::AbbrevList),
             Some((lhs, rhs)) if rhs.is_empty() => Err(ViError::InvalidCommand(format!(
@@ -351,7 +350,7 @@ fn parse_command(input: &str, flags: &mut ExFlags) -> Result<ExCommand> {
         "unabbreviate" => {
             let (lhs, _) = take_ctrlv_field(args);
             if lhs.is_empty() {
-                // 95435: `una[bbrev] lhs` -- the operand is not optional.
+                // `una[bbrev] lhs` -- the operand is not optional.
                 return Err(ViError::InvalidCommand(
                     "unabbreviate: missing lhs".to_string(),
                 ));
@@ -396,7 +395,7 @@ fn parse_command(input: &str, flags: &mut ExFlags) -> Result<ExCommand> {
         }
 
         // Text input commands. `!` toggles the autoindent edit option for the
-        // duration of the command (94894-94896, 94910-94912, 95034-95036).
+        // duration of the command.
         "append" => Ok(ExCommand::Append {
             range,
             toggle_autoindent: force,
@@ -414,8 +413,8 @@ fn parse_command(input: &str, flags: &mut ExFlags) -> Result<ExCommand> {
         // Visual and open mode commands.
         //
         // `vi[sual]` has two synopses: in open or visual mode it behaves as
-        // `edit` (95473-95474), otherwise it is
-        // `[1addr] vi[sual][type][count][flags]` (95472). Only the executor
+        // `edit`, otherwise it is
+        // `[1addr] vi[sual][type][count][flags]`. Only the executor
         // knows which mode is current, so the arguments are carried through
         // unparsed rather than guessed at here — `+` is both a `+command`
         // introducer and a window type character.
@@ -443,7 +442,7 @@ fn parse_command(input: &str, flags: &mut ExFlags) -> Result<ExCommand> {
 
         // Shift left/right
         // `<[< ...][count][flags]`: each further `<` adds a shiftwidth; the
-        // count is how many lines (95628-95649).
+        // count is how many lines.
         "<" | ">" => {
             let ch = if cmd_name == "<" { '<' } else { '>' };
             let more = args.chars().take_while(|&c| c == ch).count();
@@ -490,7 +489,7 @@ fn parse_command(input: &str, flags: &mut ExFlags) -> Result<ExCommand> {
         }
 
         // Repeat substitute with the LAST RE rather than the previous
-        // substitute's pattern (#X18). `&` reuses both pattern and
+        // substitute's pattern. `&` reuses both pattern and
         // replacement; `~` reuses the replacement but takes the pattern from
         // the most recent RE, whether that came from a search or a substitute.
         "~" => {
@@ -547,7 +546,7 @@ fn accepts_force(cmd: &str) -> bool {
 
 /// Drop trailing whitespace that is not `<control>-V`-escaped.
 ///
-/// For the four commands where `^V` quotes (94657-94659). A quoted trailing
+/// For the four commands where `^V` quotes. A quoted trailing
 /// <blank> or CR is an argument character and has to survive — `:map Q :wq^V^M`
 /// is the whole reason the map command is useful — while genuine trailing
 /// whitespace still goes.
@@ -572,7 +571,7 @@ fn trim_end_unquoted(input: &str) -> &str {
 ///
 /// "In both lhs and rhs, any character may be escaped with a <control>-V, in
 /// which case the character shall not be used to delimit lhs from rhs, and the
-/// escaping <control>-V shall be discarded" (95086-95088, 94868-94869). So a
+/// escaping <control>-V shall be discarded". So a
 /// quoted <blank> is part of the field, and the `^V` itself never is.
 ///
 /// `split_whitespace` cannot express this: it would cut `^V<space>` in half and
@@ -601,8 +600,8 @@ fn take_ctrlv_field(input: &str) -> (String, &str) {
 /// Split a `[lhs rhs]` argument for `:map` and `:ab`, honoring `^V` quoting.
 ///
 /// `None` when there are no arguments at all, which is the listing form —
-/// `:map` writes the current map list (95080-95083) and `:ab` the abbreviation
-/// list (94864). Without this distinction an empty argument and a request to
+/// `:map` writes the current map list and `:ab` the abbreviation
+/// list. Without this distinction an empty argument and a request to
 /// list are the same parse.
 fn split_ctrlv_pair(args: &str) -> Option<(String, String)> {
     let args = args.trim_start();
@@ -684,9 +683,9 @@ fn parse_substitute(range: AddressRange, args: &str) -> Result<ExCommand> {
     // s[/pattern/replacement/][flags][count]
     //
     // A bare `s`, and an empty pattern (`s//repl/`), both mean "reuse the last
-    // regular expression" (ex.md §95700). Both used to be rejected outright as
-    // NoPreviousSubstitution, which is a decision only the editor can make --
-    // it is the one that knows whether a previous RE exists. An empty
+    // regular expression". Whether that is NoPreviousSubstitution is a
+    // decision only the editor can make -- it is the one that knows whether
+    // a previous RE exists. An empty
     // `pattern` is therefore passed through and resolved at execution time.
     let args = args.trim_start();
 
@@ -704,8 +703,8 @@ fn parse_substitute(range: AddressRange, args: &str) -> Result<ExCommand> {
     }
 
     // The pattern and replacement end at an unescaped delimiter -- not at an
-    // escaped one, nor (in the pattern) one inside a bracket expression
-    // (95689-95695, 95358-95361).  Splitting at every delimiter character
+    // escaped one, nor (in the pattern) one inside a bracket expression.
+    // Splitting at every delimiter character
     // made `s/x/a\/b/` substitute `a\` and drop `b` as flags.
     let delim = args.chars().next().unwrap();
     let (pattern, rest) = scan_pattern(&args[delim.len_utf8()..], delim);
@@ -778,7 +777,7 @@ fn parse_global(range: AddressRange, args: &str, invert: bool) -> Result<ExComma
 
     // The pattern ends at an unescaped delimiter outside any bracket
     // expression; the commands are everything after it.  With no closing
-    // delimiter there are no commands, which print (95011-95012).
+    // delimiter there are no commands, which print.
     let delim = args.chars().next().unwrap();
     let (pattern, command) = scan_pattern(&args[delim.len_utf8()..], delim);
 
@@ -793,7 +792,7 @@ fn parse_global(range: AddressRange, args: &str, invert: bool) -> Result<ExComma
 /// Parse map command.
 fn parse_map(args: &str, mode: MapMode) -> Result<ExCommand> {
     match split_ctrlv_pair(args) {
-        // 95080-95083: with no lhs and rhs, `map!` writes the text input mode
+        // With no lhs and rhs, `map!` writes the text input mode
         // list and `map` the command mode one, and does nothing more.
         None => Ok(ExCommand::MapList { mode }),
         Some((lhs, rhs)) if rhs.is_empty() => Err(ViError::InvalidCommand(format!(
@@ -844,8 +843,8 @@ fn first_word(input: &str) -> &str {
 /// Split a leading `+command` argument from `args`.
 ///
 /// "The +command option shall be <blank>-delimited; <blank> characters within
-/// the +command can be escaped by preceding them with a <backslash> character"
-/// (94954-94955). Returns the command with those escapes removed, and the rest
+/// the +command can be escaped by preceding them with a <backslash> character".
+/// Returns the command with those escapes removed, and the rest
 /// of the argument string.
 pub(crate) fn split_plus_command(args: &str) -> (Option<String>, &str) {
     let Some(body) = args.strip_prefix('+') else {
@@ -860,7 +859,7 @@ pub(crate) fn split_plus_command(args: &str) -> (Option<String>, &str) {
 }
 
 /// Take one <blank>-delimited field from the front of `s`, removing the
-/// <backslash> escapes that protect a <blank> from ending it (94954-94955).
+/// <backslash> escapes that protect a <blank> from ending it.
 ///
 /// Returns the unescaped field and the remainder with leading <blank>s removed.
 /// A `file_name` field keeps its `\%`, `\#` and `\\` for the editor's `%`
@@ -872,7 +871,7 @@ fn take_escaped_field(s: &str, file_name: bool) -> (String, &str) {
     for (i, c) in s.char_indices() {
         if escaped {
             // `\%` and `\#` stay escaped: the editor expands the field's
-            // unescaped `%` and `#` (94666-94669) when it runs.
+            // unescaped `%` and `#` when it runs.
             // (`\\` too, so `\\%` -- a backslash, then the name -- stays
             // apart from `\%`.)
             if file_name && matches!(c, '%' | '#' | '\\') {
@@ -911,7 +910,7 @@ fn split_escaped_fields(s: &str) -> Vec<String> {
     fields
 }
 
-/// Parse the `/pattern/` argument of the `open` command (95212-95216).
+/// Parse the `/pattern/` argument of the `open` command.
 ///
 /// The trailing delimiter may be omitted, an empty pattern means "the last
 /// regular expression used in the editor", and the delimiter may be any
@@ -941,18 +940,18 @@ fn parse_open_pattern(args: &str) -> Option<String> {
 /// Returns `(type character, how many of it were given, count)`. The count of
 /// type characters matters: POSIX defines `-` and `^` as decrementing by
 /// `((number of characters) x count) - 1` and `+` as incrementing by
-/// `((number of characters) - 1) x count + 1` (95562-95592), so `z--` and `z++`
-/// are not the same as `z-` and `z+`. Only the first character used to be read,
-/// which made every repeat a no-op.
+/// `((number of characters) - 1) x count + 1`, so `z--` and `z++`
+/// are not the same as `z-` and `z+`.
 ///
-/// "If there are <blank> characters between the type argument and the preceding
-/// z command name or optional '!' character, it shall be an error" (95554-95555).
+/// "If there are <blank> characters between the type argument and the
+/// preceding z command name or optional '!' character, it shall be an
+/// error".
 fn parse_z_args(args: &str) -> Result<(Option<char>, usize, Option<usize>)> {
     const TYPES: [char; 5] = ['+', '-', '.', '=', '^'];
 
     // "If there are <blank> characters between the type argument and the
-    // preceding z command name or optional '!' character, it shall be an error"
-    // (95554-95555). This is why `args` arrives untrimmed. A <blank> before a
+    // preceding z command name or optional '!' character, it shall be an
+    // error". This is why `args` arrives untrimmed. A <blank> before a
     // *count* is still legal -- the rule names only the type argument.
     let trimmed = args.trim_start();
     if trimmed.len() != args.len() && trimmed.starts_with(TYPES) {
@@ -1083,9 +1082,9 @@ mod tests {
     // :map / :ab argument parsing
     // ========================================================================
 
-    /// 95080-95083 and 94864: with no arguments these list, and "do nothing
-    /// more". They used to parse to a `Map`/`Abbreviate` with an empty lhs,
-    /// which is indistinguishable from a malformed definition.
+    /// With no arguments these list, and "do nothing more": not a
+    /// `Map`/`Abbreviate` with an empty lhs, which is indistinguishable from
+    /// a malformed definition.
     #[test]
     fn test_map_and_ab_with_no_arguments_are_the_listing_form() {
         assert!(matches!(
@@ -1110,8 +1109,7 @@ mod tests {
         ));
     }
 
-    /// `!` selects the text input mode list rather than forcing anything
-    /// (95089-95092).
+    /// `!` selects the text input mode list rather than forcing anything.
     #[test]
     fn test_map_bang_selects_the_text_input_table() {
         let ExCommand::Map { mode, .. } = parse_ex_command("map! jk x").unwrap() else {
@@ -1128,7 +1126,7 @@ mod tests {
         assert_eq!(mode, MapMode::Insert);
     }
 
-    /// 95086-95088: "any character may be escaped with a <control>-V, in which
+    /// "any character may be escaped with a <control>-V, in which
     /// case the character shall not be used to delimit lhs from rhs, and the
     /// escaping <control>-V shall be discarded".
     #[test]
@@ -1161,7 +1159,8 @@ mod tests {
         assert_eq!(rhs, "X");
     }
 
-    /// 94657-94659 gives <control>-V escaping to these four commands and
+    /// POSIX ex, Command Line Parsing gives <control>-V escaping to these four
+    /// commands and
     /// <backslash> escaping to every other, so the trailing-blank rule differs
     /// by command. An unquoted trailing blank still goes; a quoted one stays.
     #[test]
@@ -1186,8 +1185,8 @@ mod tests {
     }
 
     /// `:ab` takes no `!` (its synopsis has none), and the operands that POSIX
-    /// does not make optional are required: `unm[ap][!] lhs` (95456) and
-    /// `una[bbrev] lhs` (95435). A definition with no replacement is not the
+    /// does not make optional are required: `unm[ap][!] lhs` and
+    /// `una[bbrev] lhs`. A definition with no replacement is not the
     /// listing form either.
     #[test]
     fn test_map_and_ab_argument_errors() {
@@ -1206,8 +1205,8 @@ mod tests {
     }
 
     /// `g` may be delimited by any character, including a multi-byte one.
-    /// `parse_substitute` already steps by `len_utf8()`; `parse_global` used a
-    /// bare `[1..]`, which slices through a multi-byte delimiter and panics.
+    /// Step by `len_utf8()`, as `parse_substitute` does: a bare `[1..]` slices
+    /// through a multi-byte delimiter and panics.
     #[test]
     fn test_parse_global_multibyte_delimiter() {
         let cmd = parse_ex_command("g\u{b5}foo\u{b5}d").unwrap();

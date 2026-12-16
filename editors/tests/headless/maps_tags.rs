@@ -16,8 +16,8 @@ use super::*;
 // ============================================================================
 
 /// `:map` and `:ab` define; `:unmap` and `:una` remove; the no-argument forms
-/// list (95080-95083, 94864). Expansion is not wired up yet, so what is
-/// observable here is that a definition is stored and comes back.
+/// list (POSIX ex `map` and `abbreviate`). These tests check that a definition
+/// is stored and comes back.
 #[test]
 fn test_map_and_ab_define_and_list() {
     let mut editor = Editor::new_headless();
@@ -36,7 +36,7 @@ fn test_map_and_ab_define_and_list() {
     assert!(msg.contains("teh") && msg.contains("the"), "got {msg:?}");
 }
 
-/// 95089-95092: the `!` form is a separate list, so one lhs can hold two
+/// POSIX ex `map`: the `!` form is a separate list, so one lhs can hold two
 /// definitions at once, and `:map` must not show the `:map!` one.
 #[test]
 fn test_map_bang_is_a_separate_list() {
@@ -61,8 +61,8 @@ fn test_map_bang_is_a_separate_list() {
 }
 
 /// Removing something that is not there is an error for both commands
-/// (95457-95462 for `unmap`, 95436-95437 for `una`), and `:unmap!` addresses
-/// only the text input list.
+/// (POSIX ex `unmap` and `unabbreviate`), and `:unmap!` addresses only the text
+/// input list.
 #[test]
 fn test_unmap_and_una_report_a_missing_entry() {
     let mut editor = Editor::new_headless();
@@ -110,7 +110,7 @@ fn test_the_error_flag_does_not_outlive_its_message() {
 }
 
 /// The `^V` quoting proved at the ex-command-line level in
-/// `test_ctrl_v_on_the_ex_line_quotes_the_next_key` now has somewhere to land:
+/// `test_ctrl_v_on_the_ex_line_quotes_the_next_key` carries into a map:
 /// `:map Q :wq^V^M` must store a carriage return, which the listing shows as
 /// `^M` rather than ending the line.
 #[test]
@@ -295,7 +295,7 @@ fn test_pop_refuses_a_modified_buffer_without_losing_the_entry() {
         "and the edit survives"
     );
 
-    // The entry is still there: undo the change and the pop now works.
+    // The entry is still there: undo the change and the pop works.
     editor.execute_keys(":w\n").unwrap();
     editor.execute_keys(":pop\n").unwrap();
     assert!(
@@ -341,12 +341,12 @@ fn test_tags_on_an_empty_stack_is_not_an_error() {
 
 /// A `^V` typed on the colon line quotes the next key, which is the only way to
 /// get a CR into a map's replacement -- `:map Q :wq^V^M` is the commonest
-/// mapping there is. `Key::Ctrl('v')` used to fall into `handle_ex_key`'s
-/// catch-all and vanish, so the sequence could not be entered at all.
+/// mapping there is. `Key::Ctrl('v')` must not fall into `handle_ex_key`'s
+/// catch-all and vanish.
 ///
 /// The observable half of that is here: a quoted Enter is a character in the
 /// command line, not the end of it. That the quoting survives all the way into
-/// the stored replacement is asserted once `:map` is implemented.
+/// the stored replacement is asserted by the `:map Q :wq^V^M` test.
 #[test]
 fn test_ctrl_v_on_the_ex_line_quotes_the_next_key() {
     let mut editor = Editor::new_headless();
@@ -406,8 +406,9 @@ fn test_backspace_erases_a_quoted_pair_on_the_ex_line() {
 // ============================================================================
 
 /// The basic case, and the count case beside it. A count is part of the
-/// command, not an argument to it, and 96607-96608 requires that a digit lhs
-/// work at all -- so expansion is not suppressed while a count is accumulating.
+/// command, not an argument to it, and the POSIX ex rationale for `map`
+/// requires that a digit lhs work at all -- so expansion is not suppressed
+/// while a count is accumulating.
 #[test]
 fn test_command_map_expands() {
     let mut editor = Editor::new_headless();
@@ -425,10 +426,10 @@ fn test_command_map_expands() {
     );
 }
 
-/// 96598-96600, the case POSIX pins by name: "if the character 'x' was mapped
-/// to 'y', the command fx searched for the 'x' character, not the 'y'
-/// character. POSIX.1-2024 requires this behavior." The same holds everywhere
-/// the vi parser is waiting for an argument rather than a command.
+/// The case the POSIX ex rationale for `map` pins by name: "if the character
+/// 'x' was mapped to 'y', the command fx searched for the 'x' character, not
+/// the 'y' character. POSIX.1-2024 requires this behavior." The same holds
+/// everywhere the vi parser is waiting for an argument rather than a command.
 #[test]
 fn test_no_expansion_in_argument_position() {
     let mut editor = Editor::new_headless();
@@ -453,8 +454,8 @@ fn test_no_expansion_in_argument_position() {
     );
 }
 
-/// 95097-95098: a `^V`-escaped character "shall not be part of a match to an
-/// lhs". 96600-96606 makes that required from the second character on and
+/// POSIX ex `map`: a `^V`-escaped character "shall not be part of a match to an
+/// lhs". The rationale makes that required from the second character on and
 /// permitted for the first; it is implemented uniformly.
 #[test]
 fn test_ctrl_v_suppresses_a_command_map() {
@@ -471,8 +472,8 @@ fn test_ctrl_v_suppresses_a_command_map() {
 }
 
 /// A multi-key lhs holds its keys until the match resolves. POSIX leaves the
-/// wait unspecified (95116-95118); under shortest-match a held prefix can only
-/// be a strict prefix, so waiting for the next keystroke always resolves it.
+/// wait unspecified; under shortest-match a held prefix can only be a strict
+/// prefix, so waiting for the next keystroke always resolves it.
 #[test]
 fn test_multi_key_map_waits_for_the_rest() {
     let mut editor = Editor::new_headless();
@@ -512,8 +513,8 @@ fn test_a_failed_prefix_releases_its_keys_for_a_later_match() {
     );
 }
 
-/// vi.md 120624: "If the vi command resulted from a map expansion, all
-/// characters from that map expansion shall be discarded."
+/// POSIX vi, Command Descriptions: "If the vi command resulted from a map
+/// expansion, all characters from that map expansion shall be discarded."
 #[test]
 fn test_an_error_discards_the_rest_of_the_expansion() {
     let mut editor = Editor::new_headless();
@@ -549,7 +550,7 @@ fn test_an_error_discards_the_rest_of_the_expansion() {
 // :map! expansion, and @ through the same queue
 // ============================================================================
 
-/// 95107-95109: in text input mode the lhs is matched "as any part of text
+/// POSIX ex `map`: in text input mode the lhs is matched "as any part of text
 /// entered", and the replacement acts as if it had been entered instead. The
 /// classic use is leaving insert mode without reaching for <escape>.
 #[test]
@@ -565,8 +566,8 @@ fn test_text_input_map_expands() {
     assert_eq!(editor.get_buffer_text(), "fooalpha\n");
 }
 
-/// 95089-95092: the same lhs can mean one thing in command mode and another in
-/// text input mode, and each table is consulted only in its own mode.
+/// POSIX ex `map`: the same lhs can mean one thing in command mode and another
+/// in text input mode, and each table is consulted only in its own mode.
 #[test]
 fn test_the_two_map_tables_apply_in_their_own_modes() {
     let mut editor = Editor::new_headless();
@@ -583,7 +584,7 @@ fn test_the_two_map_tables_apply_in_their_own_modes() {
     assert_eq!(editor.get_buffer_text(), "XYtwo\nthree\n");
 }
 
-/// 95110-95111: "If any character in the input text is escaped using a
+/// POSIX ex `map`: "If any character in the input text is escaped using a
 /// <control>-V character, that character shall not be part of a match to an
 /// lhs."
 #[test]
@@ -600,10 +601,9 @@ fn test_ctrl_v_suppresses_a_text_input_map() {
     );
 }
 
-/// vi.md 121171: an `@` buffer behaves "as if the contents of the named buffer
+/// POSIX vi `@`: an `@` buffer behaves "as if the contents of the named buffer
 /// were entered as standard input" -- which is what makes its characters
-/// subject to maps. They used to run through a separate path that no map could
-/// see.
+/// subject to maps.
 #[test]
 fn test_buffer_execution_is_subject_to_maps() {
     let mut editor = Editor::new_headless();
@@ -623,10 +623,10 @@ fn test_buffer_execution_is_subject_to_maps() {
     );
 }
 
-/// vi.md 121176-121177: "If a count is specified, behave as if that count were
-/// entered as user input *before* the characters from the @ buffer were
-/// entered." Running the buffer `count` times is a different thing: with `dw`
-/// in the register, `3@a` is `3dw` -- one command over three words -- not three
+/// POSIX vi `@`: "If a count is specified, behave as if that count were entered
+/// as user input *before* the characters from the @ buffer were entered."
+/// Running the buffer `count` times is a different thing: with `dw` in the
+/// register, `3@a` is `3dw` -- one command over three words -- not three
 /// separate `dw`s, and the two differ as soon as a count interacts.
 #[test]
 fn test_buffer_execution_count_is_entered_before_the_buffer() {
@@ -648,9 +648,9 @@ fn test_buffer_execution_count_is_entered_before_the_buffer() {
     );
 }
 
-/// vi.md 121022-121024: "Commands (other than commands that enter text input
-/// mode) executed as a result of map expansions, shall not change the value of
-/// the last repeatable command." So `.` repeats what the user last did by
+/// POSIX vi `.`: "Commands (other than commands that enter text input mode)
+/// executed as a result of map expansions, shall not change the value of the
+/// last repeatable command." So `.` repeats what the user last did by
 /// hand, not what a map did on their behalf.
 #[test]
 fn test_a_map_expansion_does_not_become_the_dot_command() {
@@ -679,8 +679,8 @@ fn test_a_map_expansion_does_not_become_the_dot_command() {
 // Abbreviations
 // ============================================================================
 
-/// 94870-94873: a non-word character entered after a word character triggers a
-/// check against the text input so far, and a match is replaced.
+/// POSIX ex `abbreviate`: a non-word character entered after a word character
+/// triggers a check against the text input so far, and a match is replaced.
 #[test]
 fn test_abbreviation_expands() {
     let mut editor = Editor::new_headless();
@@ -704,8 +704,8 @@ fn test_abbreviation_triggered_by_escape() {
     assert_eq!(editor.get_mode(), Mode::Command);
 }
 
-/// 96489-96495 works these through by name. `(p`, `p` and `((p` can fire
-/// because the rules can produce those sets; `(` and `(pp` never can.
+/// The POSIX ex rationale works these through by name. `(p`, `p` and `((p` can
+/// fire because the rules can produce those sets; `(` and `(pp` never can.
 #[test]
 fn test_the_abbreviations_posix_says_do_and_do_not_work() {
     for (lhs, typed, expect) in [
@@ -728,7 +728,7 @@ fn test_the_abbreviations_posix_says_do_and_do_not_work() {
     }
 }
 
-/// 94870-94871: a `^V`-escaped trigger is text, not a trigger.
+/// A `^V`-escaped trigger is text, not a trigger.
 #[test]
 fn test_ctrl_v_suppresses_an_abbreviation() {
     let mut editor = Editor::new_headless();
@@ -739,8 +739,8 @@ fn test_ctrl_v_suppresses_an_abbreviation() {
     assert_eq!(editor.get_buffer_text(), "teh \n");
 }
 
-/// 96471-96476: the replacement is "logically pushed onto the terminal input
-/// queue", so it is itself subject to map expansion -- not a plain text
+/// POSIX ex rationale: the replacement is "logically pushed onto the terminal
+/// input queue", so it is itself subject to map expansion -- not a plain text
 /// substitution.
 #[test]
 fn test_an_abbreviation_replacement_is_itself_expanded() {
@@ -759,7 +759,7 @@ fn test_an_abbreviation_replacement_is_itself_expanded() {
 
 /// An abbreviation whose replacement begins with its own left-hand side must
 /// not re-trigger on itself. POSIX does not say this; it is the map prefix rule
-/// (95120-95121) applied by analogy, and without it `:ab foo foo` hangs.
+/// applied by analogy, and without it `:ab foo foo` hangs.
 #[test]
 fn test_a_self_referential_abbreviation_does_not_loop() {
     let mut editor = Editor::new_headless();
@@ -770,10 +770,10 @@ fn test_a_self_referential_abbreviation_does_not_loop() {
     assert_eq!(editor.get_buffer_text(), "foo \n");
 }
 
-/// 96496-96509. Historical vi expanded abbreviations on the colon line, with
-/// two results POSIX calls out as "not permitted ... because they clearly
-/// violate the expectations of the user": `:ab foo bar` then `:ab foo baz`
-/// registering baz for *bar*, and `:una foo2` deleting foo1.
+/// POSIX ex rationale for `abbreviate`. Historical vi expanded abbreviations on
+/// the colon line, with two results POSIX calls out as "not permitted ...
+/// because they clearly violate the expectations of the user": `:ab foo bar`
+/// then `:ab foo baz` registering baz for *bar*, and `:una foo2` deleting foo1.
 #[test]
 fn test_the_colon_line_behaviours_posix_forbids() {
     let mut editor = Editor::new_headless();
@@ -800,9 +800,10 @@ fn test_the_colon_line_behaviours_posix_forbids() {
     );
 }
 
-/// 95443-95445: "commands resulting from buffer executions and mapped character
-/// expansions, are considered single commands" for undo. So one `u` reverses
-/// everything a map did, however many commands its replacement contained.
+/// POSIX ex `undo`: "commands resulting from buffer executions and mapped
+/// character expansions, are considered single commands" for undo. So one `u`
+/// reverses everything a map did, however many commands its replacement
+/// contained.
 #[test]
 fn test_a_map_expansion_undoes_as_one_command() {
     let mut editor = Editor::new_headless();
@@ -821,8 +822,8 @@ fn test_a_map_expansion_undoes_as_one_command() {
 }
 
 /// The nesting case the depth counter exists for: a mapped command that opens
-/// its own undo group. A bare flag let the inner `end_group` close the outer
-/// one, leaving half the expansion outside the group.
+/// its own undo group. A bare flag would let the inner `end_group` close the
+/// outer one, leaving half the expansion outside the group.
 #[test]
 fn test_a_mapped_change_command_undoes_as_one_command() {
     let mut editor = Editor::new_headless();
@@ -845,9 +846,9 @@ fn test_a_mapped_change_command_undoes_as_one_command() {
 
 /// `^T` returns to where the last tag jump started, the companion to `^]`.
 ///
-/// Not POSIX -- the only non-POSIX command-mode key in the editor. vi.md
-/// 121838-121840 gives `^T` a meaning in *text input* mode only, where it
-/// shifts the autoindent; that is untouched, and
+/// Not POSIX -- the only non-POSIX command-mode key in the editor. POSIX vi
+/// gives `^T` a meaning in *text input* mode only, where it shifts the
+/// autoindent; that is untouched, and
 /// `test_ctrl_t_indents_at_cursor_to_shiftwidth_boundary` and
 /// `test_ctrl_t_is_recorded_in_the_insert_session` fail if it stops being.
 #[test]
@@ -873,8 +874,8 @@ fn test_ctrl_t_pops_the_tag_stack() {
         .contains("tag stack empty"));
 }
 
-/// ex.md 96616-96617: a map defined in terms of itself loops, and POSIX
-/// "requires conformance to historical practice, and that such loops be
+/// POSIX ex rationale for `map`: a map defined in terms of itself loops, and
+/// POSIX "requires conformance to historical practice, and that such loops be
 /// interruptible". The escape is therefore a signal, not a depth cap -- a cap
 /// would refuse a mapping the spec says must work.
 ///
@@ -886,10 +887,9 @@ fn test_ctrl_t_pops_the_tag_stack() {
 ///
 /// The editor is given its own interrupt flag rather than the process-wide
 /// SIGINT one. The drain consumes the flag with a `swap(false)`, and every
-/// test in this binary drains on every keystroke, so arming the global raced
-/// the whole suite for it -- this test failed about one run in seven, and
-/// always with the expansion having run because some other test's keystroke
-/// read the flag first.
+/// test in this binary drains on every keystroke, so arming the global would
+/// race the whole suite for it: some other test's keystroke could read the flag
+/// first.
 #[test]
 fn test_sigint_abandons_a_map_expansion() {
     use std::sync::atomic::{AtomicBool, Ordering};

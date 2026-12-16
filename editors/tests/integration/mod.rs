@@ -297,7 +297,7 @@ fn test_motion_paragraph_forward() {
         },
     )
     .unwrap();
-    // POSIX 120988-120992: to the next paragraph boundary, the blank line.
+    // POSIX vi `}`: to the next paragraph boundary, the blank line.
     assert_eq!(result.position.line, 2);
 }
 
@@ -1799,9 +1799,8 @@ fn test_ex_append_parsing() {
     assert!(result.is_ok());
     assert!(matches!(result.unwrap(), ExCommand::Append { .. }));
 
-    // Test with line number. The command now carries the whole AddressRange
-    // rather than a pre-extracted usize -- the parser could only read a literal
-    // Address::Line(n) and fell back to line 1 for every other form (#X25).
+    // Test with line number. The command carries the whole AddressRange rather
+    // than a pre-extracted usize, so every address form survives.
     let result = parse_ex_command("5a");
     assert!(result.is_ok());
     if let Ok(ExCommand::Append { range, .. }) = result {

@@ -13,14 +13,13 @@
 use super::*;
 
 // ============================================================================
-// #V21 / #V22 / #V23 / #V24 — shift width, TAB, ^V literal, ^T
+// Shift width, TAB, ^V literal, ^T
 // ============================================================================
 
 /// `>>` shifts by one shiftwidth, not by `shiftwidth` tabs.
 ///
-/// `shiftwidth` was being passed into `shift_right`'s repeat-**count**
-/// parameter, so the default `shiftwidth = 8` produced `"\t".repeat(8)` — eight
-/// tab characters, 64 columns — on every `>>`.
+/// `shiftwidth` is a width, not `shift_right`'s repeat-**count**: the default
+/// `shiftwidth = 8` must not produce eight tab characters on every `>>`.
 #[test]
 fn test_shift_right_inserts_one_shiftwidth_not_eight_tabs() {
     let mut editor = Editor::new_headless();
@@ -80,9 +79,8 @@ fn test_shift_left_clamps_at_column_zero() {
     assert_eq!(editor.get_buffer_text().lines().next().unwrap(), "hello");
 }
 
-/// #V22: a typed TAB must reach the buffer. `Key::Tab` was unreachable —
-/// `from_byte` mapped byte 9 to `Ctrl('i')`, which had no arm — so TAB fell
-/// through the ignore-everything-else arm and vanished.
+/// A typed TAB must reach the buffer, not fall through the
+/// ignore-everything-else arm as `Ctrl('i')`.
 #[test]
 fn test_tab_inserts_a_tab_in_insert_mode() {
     let mut editor = Editor::new_headless();
@@ -92,8 +90,8 @@ fn test_tab_inserts_a_tab_in_insert_mode() {
     assert_eq!(editor.get_buffer_text().trim_end(), "a\tb");
 }
 
-/// #V23: `^V` takes the next character literally, ESC included, rather than
-/// letting it end the insert session.
+/// `^V` takes the next character literally, ESC included, rather than letting
+/// it end the insert session.
 #[test]
 fn test_ctrl_v_inserts_literal_escape() {
     let mut editor = Editor::new_headless();
@@ -116,9 +114,9 @@ fn test_ctrl_v_inserts_literal_control_char() {
     assert_eq!(editor.get_buffer_text().trim_end(), "X\x04Y");
 }
 
-/// POSIX 121875-121877: a `^V` before a <newline> is *discarded* and the
-/// newline behaves normally, so this must split the line rather than insert a
-/// literal carriage return.
+/// POSIX vi `^V` in input mode: a `^V` before a <newline> is *discarded* and
+/// the newline behaves normally, so this must split the line rather than insert
+/// a literal carriage return.
 #[test]
 fn test_ctrl_v_before_newline_is_discarded() {
     let mut editor = Editor::new_headless();
@@ -140,7 +138,7 @@ fn test_ctrl_v_consumes_only_one_key() {
     assert_eq!(editor.get_buffer_text().trim_end(), "aa");
 }
 
-/// `^Q` is the spec's synonym for `^V` (121874).
+/// `^Q` is the spec's synonym for `^V`.
 #[test]
 fn test_ctrl_q_is_a_synonym_for_ctrl_v() {
     let mut editor = Editor::new_headless();
@@ -151,7 +149,6 @@ fn test_ctrl_q_is_a_synonym_for_ctrl_v() {
 }
 
 /// A literal inserted via `^V` is part of the insert session, so `.` repeats it.
-/// The old empty `^V` arm never touched `inserted_text`.
 #[test]
 fn test_ctrl_v_literal_is_recorded_for_dot_repeat() {
     let mut editor = Editor::new_headless();
@@ -167,8 +164,8 @@ fn test_ctrl_v_literal_is_recorded_for_dot_repeat() {
     );
 }
 
-/// #V24: `^T` inserts blanks at the *cursor* up to the next shiftwidth
-/// boundary, not a single tab at column 0.
+/// `^T` inserts blanks at the *cursor* up to the next shiftwidth boundary, not
+/// a single tab at column 0.
 #[test]
 fn test_ctrl_t_indents_at_cursor_to_shiftwidth_boundary() {
     let mut editor = Editor::new_headless();
@@ -201,13 +198,11 @@ fn test_ctrl_t_is_recorded_in_the_insert_session() {
     );
 }
 
-/// #V27: `u` after an insert session must remove exactly what was typed.
+/// `u` after an insert session must remove exactly what was typed.
 ///
-/// `InsertState::start_pos` was captured before `enter_insert_mode`
-/// repositioned the cursor, so it was only right for `i`. For `A` it named the
-/// pre-command column, and the undo record then deleted that many characters
-/// from the wrong place: `Axy<ESC>u` on "base" left "sexy" — two characters
-/// removed from column 0 instead of the two that were appended.
+/// `InsertState::start_pos` must name where typing starts, not the pre-command
+/// column: for `A`, `Axy<ESC>u` on "base" must not leave "sexy" — two
+/// characters removed from column 0 instead of the two that were appended.
 #[test]
 fn test_undo_after_append_removes_only_the_appended_text() {
     for (keys, typed) in [
@@ -236,7 +231,8 @@ fn test_undo_after_append_removes_only_the_appended_text() {
 }
 
 /// `^U` in insert mode deletes back to the start of the *insert*, not past it
-/// into pre-existing text. This shares the `start_pos` anchor with #V27.
+/// into pre-existing text. This shares the `start_pos` anchor with the test
+/// above.
 #[test]
 fn test_ctrl_u_stops_at_the_start_of_the_insert() {
     let mut editor = Editor::new_headless();
@@ -249,14 +245,10 @@ fn test_ctrl_u_stops_at_the_start_of_the_insert() {
 }
 
 // ============================================================================
-// #V20 — U (undo current line)
+// U (undo current line)
 // ============================================================================
 
 /// `U` restores the line to its state when the cursor arrived on it.
-///
-/// It could never restore anything before: `line_original` was only written by
-/// `save_line_original`, which had no production callers, so `U` always
-/// reported "Nothing to undo".
 #[test]
 fn test_upper_u_restores_line_after_deletions() {
     let mut editor = Editor::new_headless();
@@ -274,7 +266,7 @@ fn test_upper_u_restores_line_after_deletions() {
         editor.get_buffer_text().lines().next().unwrap(),
         "hello world"
     );
-    // POSIX 121571-121572: first column, not first non-blank.
+    // POSIX vi `U`: first column, not first non-blank.
     assert_eq!(editor.get_cursor().column, 0);
 }
 
@@ -312,7 +304,7 @@ fn test_upper_u_is_its_own_inverse() {
     );
 }
 
-/// `U` is a buffer-modifying command, so `u` reverses it (POSIX 95442).
+/// `U` is a buffer-modifying command, so `u` reverses it (POSIX ex `undo`).
 #[test]
 fn test_lowercase_u_reverses_an_upper_u() {
     let mut editor = Editor::new_headless();
@@ -332,8 +324,8 @@ fn test_lowercase_u_reverses_an_upper_u() {
     );
 }
 
-/// Leaving a line and coming back re-snapshots it, so `U` no longer reaches
-/// back past the return.
+/// Leaving a line and coming back re-snapshots it, so `U` does not reach back
+/// past the return.
 #[test]
 fn test_upper_u_resnapshots_when_the_cursor_returns_to_a_line() {
     let mut editor = Editor::new_headless();
@@ -368,7 +360,7 @@ fn test_upper_u_on_unchanged_line_is_a_noop() {
 
 /// `U` follows the line itself, not its number: after `J` the current line
 /// is the same line, so `U` gives it back its text from when it became the
-/// current line (vi.md 121567-121569), and `u` still restores the join.
+/// current line (POSIX vi `U`), and `u` still restores the join.
 #[test]
 fn test_upper_u_restores_the_joined_line() {
     let mut editor = Editor::new_headless();
@@ -395,12 +387,11 @@ fn test_upper_u_does_not_reach_a_deleted_line() {
 }
 
 // ============================================================================
-// #V25 / #V26 — autoindent and ^D
+// Autoindent and ^D
 // ============================================================================
 
 /// `o`/`O` indent the new line to match the line the command was issued on
-/// (POSIX 121501-121502). `options.autoindent` was parsed but never read, so
-/// none of this happened before.
+/// (POSIX vi).
 #[test]
 fn test_autoindent_o_derives_indent_from_originating_line() {
     let mut editor = Editor::new_headless();
@@ -423,8 +414,7 @@ fn test_autoindent_unset_leaves_new_line_flush() {
     assert_eq!(editor.get_buffer_text(), "\tindented\nNEW\n");
 }
 
-/// A <newline> in input mode carries the indent onto the next line
-/// (121826-121827).
+/// A <newline> in input mode carries the indent onto the next line.
 #[test]
 fn test_autoindent_is_carried_across_newline() {
     let mut editor = Editor::new_headless();
@@ -437,8 +427,8 @@ fn test_autoindent_is_carried_across_newline() {
 }
 
 /// "Any autoindent characters entered on newly created lines that have no
-/// other non-<newline> characters shall be deleted" on ESC (121912-121913) —
-/// so `o<ESC>` leaves an empty line, not a line full of whitespace.
+/// other non-<newline> characters shall be deleted" on ESC — so `o<ESC>` leaves
+/// an empty line, not a line full of whitespace.
 #[test]
 fn test_autoindent_only_line_is_emptied_on_escape() {
     let mut editor = Editor::new_headless();
@@ -451,8 +441,8 @@ fn test_autoindent_only_line_is_emptied_on_escape() {
 }
 
 /// `^D` moves back to the column after the previous shiftwidth boundary
-/// (121781-121782), in display columns. With two tabs (16 columns at
-/// tabstop 8) and shiftwidth 4, one `^D` leaves 12 columns.
+/// in display columns. With two tabs (16 columns at tabstop 8) and shiftwidth
+/// 4, one `^D` leaves 12 columns.
 #[test]
 fn test_ctrl_d_backs_up_one_shiftwidth() {
     let mut editor = Editor::new_headless();
@@ -466,7 +456,7 @@ fn test_ctrl_d_backs_up_one_shiftwidth() {
     assert_eq!(editor.get_buffer_text(), "\t\tbase\n\t    X\n");
 }
 
-/// `0^D` discards the whole autoindent and the `0` itself (121777).
+/// `0^D` discards the whole autoindent and the `0` itself.
 #[test]
 fn test_zero_ctrl_d_clears_the_whole_indent() {
     let mut editor = Editor::new_headless();
@@ -481,7 +471,7 @@ fn test_zero_ctrl_d_clears_the_whole_indent() {
 /// The one behavior that distinguishes `^^D` from `0^D`: both clear the
 /// current line's indent, but after `^^D` "the autoindent level for the next
 /// input line shall be derived from the same line from which the autoindent
-/// level for the current input line was derived" (121779-121780).
+/// level for the current input line was derived".
 #[test]
 fn test_caret_ctrl_d_restores_the_indent_on_the_next_line() {
     let mut editor = Editor::new_headless();
@@ -512,7 +502,7 @@ fn test_zero_ctrl_d_does_not_restore_the_indent_on_the_next_line() {
 }
 
 /// When the cursor does not follow autoindent characters, `^D` "shall have no
-/// special meaning" (121776) — it is appended like any other input character.
+/// special meaning" — it is appended like any other input character.
 #[test]
 fn test_ctrl_d_after_typed_text_has_no_special_meaning() {
     let mut editor = Editor::new_headless();
@@ -524,7 +514,7 @@ fn test_ctrl_d_after_typed_text_has_no_special_meaning() {
 }
 
 /// In column 1 with nothing to erase, `^D` "shall be discarded and no further
-/// action taken" (121774-121775) — it must not insert a literal.
+/// action taken" — it must not insert a literal.
 #[test]
 fn test_ctrl_d_in_column_one_is_discarded() {
     let mut editor = Editor::new_headless();
@@ -536,13 +526,12 @@ fn test_ctrl_d_in_column_one_is_discarded() {
 }
 
 // ============================================================================
-// `:file` informational message (ex.md §94981-94987)
+// `:file` informational message (POSIX ex `file`)
 // ============================================================================
 
 /// The message must carry the current pathname (or say there is none), the
 /// current line and the line count (or say the buffer is empty), and the fact
-/// that the buffer has been modified. It used to report only the name, a `[+]`
-/// marker and a percentage, with no current line number at all.
+/// that the buffer has been modified.
 #[test]
 fn test_file_info_reports_position_and_state() {
     let mut editor = Editor::new_headless();
@@ -575,13 +564,12 @@ fn test_file_info_reports_modification() {
 }
 
 // ============================================================================
-// `:vi[sual]` as `edit` (ex.md §95473-95474)
+// `:vi[sual]` as `edit` (POSIX ex `visual`)
 // ============================================================================
 
 /// "If ex is currently in open or visual mode, the Synopsis and behavior of the
 /// visual command shall be the same as the edit command", which includes its
-/// `[+command][file]` arguments. `:vi` used to parse to a bare `Visual` with the
-/// arguments thrown away.
+/// `[+command][file]` arguments, which `:vi` must not throw away.
 #[test]
 fn test_visual_command_in_visual_mode_edits_a_file() {
     let dir = plib::tmp::tempdir().unwrap();
@@ -606,7 +594,7 @@ fn test_visual_command_in_visual_mode_edits_a_file() {
 }
 
 // ============================================================================
-// Phase 1 — crash & hang stoppers
+// Crash & hang stoppers
 // ============================================================================
 
 /// `:s` with a `\n` in the replacement splits one line into several. The loop
@@ -621,7 +609,7 @@ fn test_ex_substitute_newline_terminates() {
     std::thread::spawn(move || {
         let mut editor = Editor::new_headless();
         editor.set_buffer_text("a\n");
-        // POSIX 95369-95371: in vi a `^V`-escaped carriage return splits.
+        // POSIX ex `substitute`: in vi a `^V`-escaped carriage return splits.
         let r = editor.execute_keys(":1s/^/\x16\r/\r");
         let _ = tx.send(r.map(|()| editor.get_buffer_text()));
     });
@@ -638,8 +626,8 @@ fn test_ex_substitute_newline_terminates() {
 
 /// An ex command that fails must report on the status line and leave the editor
 /// running. Propagating the error out of `handle_key` unwinds to `run_editor`,
-/// which prints and exits — so visual-mode `:q` on a modified buffer used to
-/// quit vi and discard the unsaved work it was supposed to be protecting.
+/// which prints and exits — so visual-mode `:q` on a modified buffer would quit
+/// vi and discard the unsaved work it is supposed to be protecting.
 #[test]
 fn test_visual_quit_on_modified_buffer_warns_without_quitting() {
     let mut editor = Editor::new_headless();
@@ -682,7 +670,7 @@ fn test_failing_ex_commands_do_not_quit_the_editor() {
     }
 }
 
-/// `:d`/`:y` accept an explicit count. A count of zero used to reach
+/// `:d`/`:y` accept an explicit count. A count of zero must not reach
 /// `start + count - 1` unguarded.
 #[test]
 fn test_ex_delete_and_yank_reject_zero_count() {
@@ -709,13 +697,13 @@ fn test_ex_delete_and_yank_reject_zero_count() {
 }
 
 // ============================================================================
-// Phase 8 — the cursor and every range endpoint stay on a character boundary
+// The cursor and every range endpoint stay on a character boundary
 // ============================================================================
 //
 // `Position::column` is a 0-indexed *byte* offset (buffer/position.rs), which
-// is what the renderer assumes too. But `clamp_column` normalised with a bare
-// `min()`, which lowers an out-of-range column and otherwise leaves it alone --
-// so a mid-character byte offset was representable, and the next slice panicked.
+// is what the renderer assumes too. Clamping with a bare `min()` lowers an
+// out-of-range column and otherwise leaves it alone -- so a mid-character byte
+// offset would survive, and the next slice panic.
 
 #[test]
 fn test_multibyte_toggle_case_does_not_panic() {
@@ -742,8 +730,8 @@ fn test_multibyte_change_word_does_not_panic() {
     assert_eq!(editor.get_buffer_text(), "Z x\n");
 }
 
-/// `p` used to back the cursor up one *byte* to land on the last character it
-/// pasted, leaving it inside a multi-byte character; the next `x` then panicked
+/// `p` backs the cursor up one *character*, not one *byte*, to land on the last
+/// character it pasted; inside a multi-byte character the next `x` would panic
 /// in `String::remove`.
 #[test]
 fn test_multibyte_put_then_delete_does_not_panic() {
@@ -785,9 +773,8 @@ fn test_cursor_stays_on_a_character_boundary() {
     }
 }
 
-/// `r` and `~` reached into the buffer through `line_mut`, which bypasses the
-/// dirty flag as well as undo -- so `rX` then `:q` exited with no warning and
-/// the edit was lost silently.
+/// `r` and `~` must mark the buffer dirty and record undo, or `rX` then `:q`
+/// exits with no warning and the edit is lost silently.
 #[test]
 fn test_replace_char_marks_buffer_modified() {
     let mut editor = Editor::new_headless();
@@ -818,9 +805,7 @@ fn test_toggle_case_marks_buffer_modified() {
 ///
 /// Deterministic (fixed-seed LCG, no `rand` dependency), so any failure is
 /// reproducible from the reported case.  The committed case count is sized to
-/// keep the suite fast; raising it to 200_000 with sequences of up to 40 keys
-/// is what turned up the `L`, `Y` and text-object defects fixed alongside it,
-/// and is clean at that depth.
+/// keep the suite fast; raise it for a deeper run.
 #[test]
 fn test_generated_keys_over_multibyte_text_never_panic() {
     // Excludes anything that can reach the filesystem or the shell: ':' (ex
@@ -884,7 +869,7 @@ fn test_generated_keys_over_multibyte_text_never_panic() {
 }
 
 // ============================================================================
-// Phase 9 — search reports byte offsets like everything else
+// Search reports byte offsets like everything else
 // ============================================================================
 //
 // `Position::column` is a byte offset everywhere in the editor, but
@@ -979,12 +964,11 @@ fn test_global_substitute_does_not_reanchor_dollar() {
 }
 
 // ============================================================================
-// Phase 9b — counts that mean characters, not bytes
+// Counts that mean characters, not bytes
 // ============================================================================
 
-/// `3s` substitutes three *characters*. The end column added a character
-/// count to a byte offset and then clamped it with a character count, so on
-/// multi-byte text it consumed the wrong span.
+/// `3s` substitutes three *characters*: the end column must not mix a character
+/// count with a byte offset, or on multi-byte text it consumes the wrong span.
 #[test]
 fn test_substitute_count_counts_characters() {
     let mut editor = Editor::new_headless();
@@ -1001,8 +985,8 @@ fn test_substitute_count_past_end_of_line_is_clamped() {
     assert_eq!(editor.get_buffer_text(), "Z\n");
 }
 
-/// `cw` extends the range past the last character of the word. Adding one
-/// *byte* landed inside that character when it was multi-byte.
+/// `cw` extends the range past the last character of the word: one *character*,
+/// not one *byte*, which would land inside a multi-byte one.
 #[test]
 fn test_change_word_includes_a_multibyte_final_character() {
     let mut editor = Editor::new_headless();
@@ -1081,15 +1065,14 @@ fn test_pipe_column_is_not_a_byte_offset_on_multibyte() {
 }
 
 // ============================================================================
-// Phase 10 — `:g` must survive the renumbering its own commands cause
+// `:g` must survive the renumbering its own commands cause
 // ============================================================================
 //
 // POSIX marks the lines matching the pattern first, then runs the command list
 // against each in order. Every command that inserts, removes or relocates
-// lines renumbers the marks not yet visited. The code compensated only when
-// `command.trim().starts_with('d')` -- a test that misses `.d`, `.,.+1d`, `j`,
-// `m` and everything else -- so the loop then addressed unrelated lines and
-// destroyed them. Marks are now followed through the buffer's edit journal.
+// lines renumbers the marks not yet visited, so marks are followed through the
+// buffer's edit journal -- for `.d`, `.,.+1d`, `j`, `m` and everything else,
+// not just a command starting with `d`.
 
 #[test]
 fn test_ex_global_delete_with_explicit_current_address() {
@@ -1189,7 +1172,7 @@ fn test_undo_inside_a_map_undoes_the_maps_own_change() {
     editor.execute_keys(":map q ddu\n").unwrap();
     editor.execute_keys("2Gq").unwrap();
     assert_eq!(editor.get_buffer_text(), "1\n2\n3\n4\n5\nX\n");
-    // The last change was that undo, so `u` puts the `dd` back (95442).
+    // The last change was that undo, so `u` puts the `dd` back.
     editor.execute_keys("u").unwrap();
     assert_eq!(editor.get_buffer_text(), "1\n3\n4\n5\nX\n");
     editor.execute_keys("u").unwrap();

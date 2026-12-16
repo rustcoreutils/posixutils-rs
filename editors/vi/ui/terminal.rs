@@ -83,10 +83,9 @@ impl Terminal {
         // enables the line discipline's VLNEXT "literal next" handling even
         // with ICANON off: the driver eats the `^V` and passes the following
         // byte through itself, so vi never sees the `^V` and reads the next
-        // byte as an ordinary key. `^V ESC` then left insert mode instead of
-        // inserting a literal ESC. Linux only applies VLNEXT under ICANON,
-        // which is already cleared above, which is why this went unnoticed
-        // there.
+        // byte as an ordinary key, so `^V ESC` would leave insert mode instead
+        // of inserting a literal ESC. Linux only applies VLNEXT under ICANON,
+        // which is already cleared above.
         raw.c_lflag &= !(ECHO | ICANON | ISIG | IEXTEN);
 
         // Control characters: read returns after 1 byte, no timeout
@@ -116,10 +115,9 @@ impl Terminal {
 
     /// Whether the terminal is currently in raw mode.
     ///
-    /// `disable_raw_mode` returns `Ok` whether or not it had anything to do,
-    /// so callers that tried to remember the previous state with `.is_ok()`
-    /// always concluded "it was raw" -- and then put a *cooked* ex terminal
-    /// into raw mode, where it stopped delivering whole lines.
+    /// `disable_raw_mode` returns `Ok` whether or not it had anything to do, so
+    /// its result cannot tell a caller the previous state; restoring raw mode
+    /// on a *cooked* ex terminal would stop it delivering whole lines.
     pub fn is_raw_mode(&self) -> bool {
         self.raw_mode
     }
@@ -143,8 +141,7 @@ impl Terminal {
     /// The terminal's `stty erase` character, if one is configured.
     ///
     /// Read from the termios captured before raw mode was entered, so it
-    /// reflects the user's actual settings rather than a hardcoded `^H`
-    /// (#V12).
+    /// reflects the user's actual settings rather than a fixed `^H`.
     pub fn erase_char(&self) -> Option<char> {
         self.cc_char(termios::VERASE)
     }

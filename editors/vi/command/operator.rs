@@ -130,8 +130,7 @@ pub fn yank(
 
 /// Copy the lines about to be shifted into the unnamed buffer, in line mode.
 ///
-/// POSIX 95633/95645 (ex `<`/`>`) and 121138/121151 (vi `<`/`>`) all require
-/// this; it was missing entirely.
+/// POSIX ex and vi `<`/`>` all require this.
 fn save_shift_lines(
     buffer: &Buffer,
     start_line: usize,
@@ -153,9 +152,9 @@ fn save_shift_lines(
 /// Shift right operator (>).
 ///
 /// `shiftwidth` is the number of display columns to shift by, not a repeat
-/// count: POSIX 121149-121151 says `>` shifts "one shiftwidth ... as described
+/// count: POSIX vi `>` shifts "one shiftwidth ... as described
 /// by the ex > command", and the ex command's amount is the number of command
-/// characters times `shiftwidth` (95640-95642). The `count` prefix selects the
+/// characters times `shiftwidth`. The `count` prefix selects the
 /// *text region* instead, which the caller has already resolved into `range`.
 pub fn shift_right(
     buffer: &mut Buffer,
@@ -171,7 +170,7 @@ pub fn shift_right(
 
     for line_num in start_line..=end_line {
         if let Some(line) = buffer.line(line_num) {
-            // "Empty lines shall not be changed" (95643-95644).
+            // "Empty lines shall not be changed".
             if line.is_empty() {
                 continue;
             }
@@ -197,7 +196,7 @@ pub fn shift_right(
 ///
 /// See `shift_right` for why `shiftwidth` is a column count and not a repeat
 /// count. Shifting past column 0 clamps rather than eating text: only leading
-/// <blank> characters may be deleted or changed (95630-95632).
+/// <blank> characters may be deleted or changed.
 pub fn shift_left(
     buffer: &mut Buffer,
     range: Range,
@@ -472,9 +471,9 @@ mod tests {
         assert_eq!(buf.line(2).unwrap().content(), "world");
     }
 
-    // #V21: shiftwidth is a column count, not a repeat count, and it is
-    // independent of tabstop. With sw=4 and ts=8 the two hardcoded 8s in the
-    // pre-fix code gave the wrong answer in both directions.
+    // Shiftwidth is a column count, not a repeat count, and it is
+    // independent of tabstop; sw=4 with ts=8 tells them apart in both
+    // directions.
     #[test]
     fn test_shift_right_shiftwidth_differs_from_tabstop() {
         let mut buf = Buffer::from_text("hello");
@@ -502,8 +501,7 @@ mod tests {
         assert_eq!(buf.line(1).unwrap().content(), "    hello");
     }
 
-    // Shifting left past column 0 clamps; only leading blanks may be removed
-    // (POSIX 95630-95632). The pre-fix code stripped up to 64 columns.
+    // Shifting left past column 0 clamps; only leading blanks may be removed.
     #[test]
     fn test_shift_left_clamps_at_column_zero() {
         let mut buf = Buffer::from_text("  hello");
@@ -514,7 +512,7 @@ mod tests {
         assert_eq!(buf.line(1).unwrap().content(), "hello");
     }
 
-    // "Empty lines shall not be changed" (POSIX 95643-95644).
+    // "Empty lines shall not be changed".
     #[test]
     fn test_shift_right_leaves_empty_lines_alone() {
         let mut buf = Buffer::from_text("hello\n\nworld");
@@ -528,8 +526,7 @@ mod tests {
         assert_eq!(buf.line(3).unwrap().content(), "\tworld");
     }
 
-    // The unshifted lines go to the unnamed buffer in line mode
-    // (POSIX 95633-95634, 121138, 121151). This was missing entirely.
+    // The unshifted lines go to the unnamed buffer in line mode.
     #[test]
     fn test_shift_saves_unshifted_lines_to_unnamed_buffer() {
         let mut buf = Buffer::from_text("hello\nworld");

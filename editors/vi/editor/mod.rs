@@ -65,13 +65,13 @@ pub struct LastSubstitution {
 }
 
 /// Whether `access(path, W_OK)` says the file may not be written -- not
-/// merely that it does not exist (95855-95858).
+/// merely that it does not exist.
 fn lacks_write_permission(path: &Path) -> bool {
     use std::os::unix::ffi::OsStrExt;
     let Ok(c) = std::ffi::CString::new(path.as_os_str().as_bytes()) else {
         return false;
     };
-    // Not unset by privilege (95860): with uid 0, which access() lets
+    // Not unset by privilege: with uid 0, which access() lets
     // write anything, judge by the mode as for an unprivileged owner,
     // group member or other.
     // SAFETY: geteuid and getegid take no arguments.
@@ -230,20 +230,20 @@ pub struct Editor {
     nesting: usize,
     /// A count of commands run (ex and vi), and the number of the last
     /// quit, wq, xit or ZZ: `:q` again right after one quits with files
-    /// left to edit (95262-95264).
+    /// left to edit.
     command_serial: u64,
     last_quit_serial: Option<u64>,
     /// Whether `readonly` is set only because the last file edited may not
     /// be written -- so the next edit may unset it, where it keeps a
-    /// `:set readonly` the user made (95861-95863).
+    /// `:set readonly` the user made.
     readonly_from_file: bool,
     /// Files (as [`crate::recover::path_key`]s) to recover the first time
-    /// they are edited: `-r`'s operands (94444-94451), and `:recover`'s.
+    /// they are edited: `-r`'s operands, and `:recover`'s.
     recover_pending: Vec<PathBuf>,
     /// `-r -t`: recover the next file edited, the tag's.
     recover_next_edit: bool,
-    /// `-c` commands, waiting for the first edit of a file that exists
-    /// (94452-94459), and the name to report their errors under.
+    /// `-c` commands, waiting for the first edit of a file that exists, and
+    /// the name to report their errors under.
     initial_commands: Vec<String>,
     initial_prog: &'static str,
     /// An operator waiting for the `/` or `?` prompt that is its motion.
@@ -279,14 +279,14 @@ pub struct Editor {
     input: InputQueue,
     /// An undo group is open around the expansion currently being consumed.
     ///
-    /// POSIX 95443-95445: "commands resulting from buffer executions and mapped
+    /// "commands resulting from buffer executions and mapped
     /// character expansions, are considered single commands" for undo, so one
     /// `u` reverses the whole of what a map did.
     expansion_group: bool,
     /// A `^V` on the ex command line is pending, so the next key is quoted.
     ///
-    /// Only the four commands POSIX gives `<control>-V` escaping to
-    /// (94657-94659) make use of it, but the colon line cannot know which
+    /// Only the four commands POSIX gives `<control>-V` escaping to make
+    /// use of it, but the colon line cannot know which
     /// command is being typed until Enter, so it quotes for all of them and
     /// lets the parser decide.
     ex_pending_literal: bool,
@@ -302,9 +302,9 @@ pub struct Editor {
     /// A signal handler can only write to a `static`, so the real one is
     /// `signals::SIGINT_RECEIVED` and that is the default. Naming it here
     /// rather than reaching for the global from inside the input drain makes
-    /// the interrupt a property of *this* editor: two editors in one process
-    /// no longer consume each other's interrupts, which is exactly what two
-    /// tests running in parallel are.
+    /// the interrupt a property of *this* editor: two editors in one process,
+    /// such as two tests running in parallel, do not consume each other's
+    /// interrupts.
     interrupt: &'static AtomicBool,
     /// Whether editor should quit.
     should_quit: bool,
@@ -319,12 +319,12 @@ pub struct Editor {
     /// Last substitution for & command.
     last_substitution: Option<LastSubstitution>,
     /// The last regular expression used anywhere in the editor -- by a search
-    /// or by a substitute. An empty `:s//repl/` pattern reuses it (#X28).
+    /// or by a substitute. An empty `:s//repl/` pattern reuses it.
     last_regex: Option<String>,
     /// Lines echoed by the most recent substitute's `p`/`l`/`#` flags.
     substitute_output: Vec<String>,
     /// Text from the previous insert session; a NUL in insert mode re-inserts
-    /// it (#V15).
+    /// it.
     previous_insert: String,
     /// Last command for . (dot) repeat.
     last_command: Option<LastCommand>,
@@ -334,10 +334,10 @@ pub struct Editor {
     ex_insert_mode: Option<ExInsertMode>,
     /// Whether autoindent applies to the ex text input currently being
     /// collected: the `autoindent` edit option, toggled by a `!` on the
-    /// `a`/`i`/`c` command (94894-94896).
+    /// `a`/`i`/`c` command.
     ex_insert_autoindent: bool,
     /// The autoindent characters ex supplies as the prompt for the next input
-    /// line (94705-94707). Held apart from what the user types, so the `.`
+    /// line. Held apart from what the user types, so the `.`
     /// terminator is still recognised on an indented line.
     ex_insert_indent: String,
     /// Accumulated text for ex insert mode.
@@ -352,10 +352,10 @@ pub struct Editor {
     /// The print flags of the ex command running now, for print, number
     /// and list to fold into their output.
     pending_flags: ExFlags,
-    /// Whether a `|` ended the ex command now running (94553-94557).
+    /// Whether a `|` ended the ex command now running.
     ex_by_bar: bool,
     /// The flags an implied print uses (number, list): set by the last
-    /// print, number or list command, or the last flags given (94561).
+    /// print, number or list command, or the last flags given.
     remembered_print: (bool, bool),
     /// Silent/batch mode (suppress prompts and messages).
     silent_mode: bool,
@@ -605,9 +605,8 @@ impl Editor {
     /// Set read-only mode.
     ///
     /// POSIX describes `-R` as setting the `readonly` *edit option*, and the
-    /// `write` rules are written against that option (ex.md §95506), so `-R`
-    /// and `:set ro` must be the same state. Keeping only the `FileManager`
-    /// flag left `:set ro` unable to block a write (#X27).
+    /// `write` rules are written against that option, so `-R` and `:set ro`
+    /// must be the same state, or `:set ro` could not block a write.
     pub fn set_readonly(&mut self, readonly: bool) {
         self.files.set_readonly(readonly);
         self.options.readonly = readonly;
@@ -692,7 +691,7 @@ impl Editor {
         for c in keys.chars() {
             // `Key::from_map_char` is the one translation from text to
             // keystrokes; open-coding it here is how this copy came to disagree
-            // with `Key::from_byte` about TAB (#V22) and DEL.
+            // with `Key::from_byte` about TAB and DEL.
             self.handle_key(Key::from_map_char(c))?;
         }
         Ok(())
@@ -711,7 +710,7 @@ impl Editor {
     /// Open a file for editing.
     pub fn open(&mut self, path: &str) -> Result<()> {
         let path_buf = crate::bytes::path(path);
-        // 94952-94953: a file that cannot be read (a directory, no
+        // A file that cannot be read (a directory, no
         // permission) gives an empty buffer, and editing goes on.
         let (mut new_buffer, unreadable) = match read_file(&path_buf) {
             Ok(buffer) => (buffer, None),
@@ -742,7 +741,7 @@ impl Editor {
         }
 
         self.replace_buffer(new_buffer);
-        // 94361-94363: a new file is the current pathname, the outgoing one
+        // A new file is the current pathname, the outgoing one
         // the alternate (`#`); editing the same file again (`:e!`) leaves
         // both as they were.
         if self.files.current_file() != Some(path_buf.as_path()) {
@@ -759,19 +758,19 @@ impl Editor {
         };
         self.buffer.set_line(start_line);
         self.buffer.move_to_first_non_blank();
-        // POSIX 95159-95164: a newly loaded buffer gets its previous-context
+        // A newly loaded buffer gets its previous-context
         // mark where editing starts -- in ex mode, only if it is not empty.
         if !self.ex_standalone_mode || !self.buffer.is_empty() {
             self.set_context_mark(self.buffer.cursor());
         }
         if was_recovered {
-            // Recovered contents are not the file's (94446-94447).
+            // Recovered contents are not the file's.
             self.buffer.mark_modified();
         }
         if let Some(note) = recover_note {
             self.set_message(&note);
         }
-        // 95853-95858: readonly starts set with -R, or for a file this
+        // Readonly starts set with -R, or for a file this
         // process may not write -- or could not read, whose empty buffer
         // must not be written over it unforced.  A readonly the user set
         // stays.
@@ -788,7 +787,7 @@ impl Editor {
             }
             self.set_error(&msg);
         }
-        // 94452-94459: the -c commands run in the first buffer loaded from
+        // The -c commands run in the first buffer loaded from
         // an existing file (or recovered), from its last line.
         if ((exists && unreadable.is_none()) || was_recovered) && !self.initial_commands.is_empty()
         {
@@ -861,7 +860,7 @@ impl Editor {
     /// `arg`, a file argument, with unescaped `%` and `#` replaced by the
     /// current and alternate pathnames; `\%`, `\#` and `\\` are the
     /// characters (see [`crate::shell::expand`]).
-    /// An error if a name it needs is not set (94666-94669).
+    /// An error if a name it needs is not set.
     fn expand_file_arg(&self, arg: &str) -> Result<String> {
         let current = self.files.current_file().map(crate::bytes::from_path);
         let alternate = self.files.alternate_file().map(crate::bytes::from_path);
@@ -929,7 +928,7 @@ impl Editor {
             ExCommand::Source { file } => ExCommand::Source {
                 file: self.expand_file_arg(&file)?,
             },
-            // In open or visual mode `:vi` is `:e` (95472-95474), and its
+            // In open or visual mode `:vi` is `:e`, and its
             // arguments end in a file name.
             ExCommand::Visual { range, force, args } if !self.ex_standalone_mode => {
                 let (command, file) = crate::ex::parser::split_plus_command(args.trim());
@@ -997,8 +996,8 @@ impl Editor {
 
         while !self.should_quit {
             // A signal that came during the last command: a hangup ends the
-            // session (94312-94316), and so does an interrupt when standard
-            // input is not a terminal (94292-94293).
+            // session, and so does an interrupt when standard
+            // input is not a terminal.
             if self.ex_signal_ends_session(stdin_is_tty) {
                 break;
             }
@@ -1021,7 +1020,7 @@ impl Editor {
                         break;
                     }
                     ExRead::Line => {}
-                    // 94297-94299: the lines entered so far go into the
+                    // The lines entered so far go into the
                     // buffer, the partial one is dropped, and it is back to
                     // the command prompt.
                     ExRead::Interrupted => {
@@ -1121,7 +1120,7 @@ impl Editor {
                         }
                     }
                 }
-                // 94300-94304: an interrupted command is abandoned with a
+                // An interrupted command is abandoned with a
                 // message; on a terminal that is not an error.
                 Err(ViError::Interrupted) if stdin_is_tty => {
                     crate::bytes::eprintln("Interrupted");
@@ -1132,7 +1131,7 @@ impl Editor {
                     // occurred").
                     crate::bytes::eprintln(&e.to_string());
                     self.exit_code = 1;
-                    // POSIX 96009-96011: with standard input not a terminal,
+                    // With standard input not a terminal,
                     // an error ends the session -- no later write, no more
                     // commands -- whether or not -s was given.  On a
                     // terminal the user sees the message and goes on.
@@ -1183,9 +1182,9 @@ impl Editor {
     }
 
     /// Act on a hangup or interrupt received in ex mode.  A hangup preserves
-    /// the buffer and ends the session, non-zero (94312-94316); so does an
-    /// interrupt with standard input not a terminal, without writing
-    /// (94292-94293).  An interrupt on a terminal is reported, and noted in
+    /// the buffer and ends the session, non-zero; so does an
+    /// interrupt with standard input not a terminal, without writing.
+    /// An interrupt on a terminal is reported, and noted in
     /// `ex_interrupted` for the read to return to its prompt.  Returns
     /// whether the session is over.
     fn ex_signal_ends_session(&mut self, tty: bool) -> bool {
@@ -1299,7 +1298,7 @@ impl Editor {
 
     /// After `-t`: the argument list is the file operands, with the tag's
     /// file put first and current -- or, if the tag gave no file, the
-    /// reference before the first operand (94460-94469).
+    /// reference before the first operand.
     pub fn set_args_after_tag(&mut self, files: &[String]) {
         let operands = to_paths(files);
         match self.files.current_file().map(|p| p.to_path_buf()) {
@@ -1326,7 +1325,7 @@ impl Editor {
     /// Dispatch queued keys until the queue empties or a match needs more input.
     fn drain_input(&mut self) -> Result<()> {
         loop {
-            // ex.md 96616-96617: a map defined in terms of itself loops, POSIX
+            // A map defined in terms of itself loops; the ex RATIONALE
             // "requires conformance to historical practice, and that such loops
             // be interruptible". So the escape is a signal, not a depth cap --
             // a cap would refuse a mapping the spec says must work.
@@ -1342,7 +1341,7 @@ impl Editor {
             };
             self.input.set_current(q.source);
 
-            // 95443-95445: everything one expansion produces is one command for
+            // Everything one expansion produces is one command for
             // `u`. Opened on the first expansion key and closed when the queue
             // drains, so nested groups an inner command opens (a change
             // operator and its insert session, say) nest rather than closing
@@ -1375,8 +1374,9 @@ impl Editor {
                 Mode::Ex => self.handle_ex_key(q.key),
             };
 
-            // vi.md 120619-120627. `self.is_error` has to be consulted as well
-            // as the `Result`: most of `execute_command` reports through
+            // An error aborts what the command would have led to (POSIX vi,
+            // Command Descriptions). `self.is_error` has to be consulted as
+            // well as the `Result`: most of `execute_command` reports through
             // `set_error` rather than returning `Err`, so testing the `Result`
             // alone would miss the majority of vi command errors.
             if result.is_err() || self.is_error {
@@ -1391,12 +1391,12 @@ impl Editor {
 
     /// Which `:map` table applies right now, or `None` where no map does.
     ///
-    /// POSIX scopes both tables to "open or visual" mode (95090-95092): command
-    /// mode takes `:map`, text input mode takes `:map!`. Two contexts are
-    /// deliberately absent. The colon line is one — 96496-96509 permits not
-    /// expanding there and forbids the two behaviours that expanding the first
-    /// argument of `:ab`/`:una` historically caused, so not expanding is both
-    /// the safe reading and the simple one. Ex text input mode (`:a`, `:i`,
+    /// POSIX scopes both tables to "open or visual" mode: command mode takes
+    /// `:map`, text input mode takes `:map!`. Two contexts are deliberately
+    /// absent. The colon line is one — the ex RATIONALE permits not expanding
+    /// there and forbids the two behaviours that expanding the first argument
+    /// of `:ab`/`:una` historically caused, so not expanding is both the safe
+    /// reading and the simple one. Ex text input mode (`:a`, `:i`,
     /// `:c`) is the other: it is neither open nor visual, and it does not reach
     /// this function at all, since `handle_ex_key` owns it.
     fn active_map_mode(&self) -> Option<MapMode> {
@@ -1409,15 +1409,15 @@ impl Editor {
 
     /// Whether a left-hand side may be matched at this point in a command.
     ///
-    /// 95094-95095 says a command-mode map fires when its lhs is entered "as
-    /// any part of a vi command (but not as part of the arguments to the
-    /// command)", and 96598-96600 gives the case that pins it: with `x` mapped
-    /// to `y`, "the command fx searched for the 'x' character, not the 'y'
-    /// character. POSIX.1-2024 requires this behavior."
+    /// POSIX ex `map` says a command-mode map fires when its lhs is entered
+    /// "as any part of a vi command (but not as part of the arguments to the
+    /// command)", and the ex RATIONALE gives the case that pins it: with `x`
+    /// mapped to `y`, "the command fx searched for the 'x' character, not the
+    /// 'y' character. POSIX.1-2024 requires this behavior."
     ///
     /// `CommandParser` already knows when it is waiting for an argument, so
     /// this is a question about its state and needs no bookkeeping of its own.
-    /// A count is *not* an argument: 96607-96608 requires that a digit lhs
+    /// A count is *not* an argument: the RATIONALE requires that a digit lhs
     /// work, so `Count` and `Operator` stay eligible.
     fn in_argument_position(&self) -> bool {
         matches!(
@@ -1429,8 +1429,8 @@ impl Editor {
     /// The next key to act on, expanding maps along the way.
     ///
     /// `None` means the keys in hand are a strict prefix of some left-hand side
-    /// and the match cannot be resolved without more input (95116-95118, where
-    /// the wait is explicitly unspecified). Under shortest-match that can only
+    /// and the match cannot be resolved without more input (POSIX ex `map`
+    /// leaves the wait unspecified). Under shortest-match that can only
     /// happen when nothing has matched exactly, so waiting for the next
     /// keystroke resolves it and no timer is needed.
     fn next_input_key(&mut self) -> Option<QueuedKey> {
@@ -1447,7 +1447,7 @@ impl Editor {
             let Some(mode) = self.active_map_mode() else {
                 return Some(self.flush_before(q));
             };
-            // 95110-95111: in text input mode too, "if any character in the
+            // In text input mode too, "if any character in the
             // input text is escaped using a <control>-V character, that
             // character shall not be part of a match to an lhs".
             // `process_insert_key` owns that flag and consumes it on the very
@@ -1460,8 +1460,8 @@ impl Editor {
                 return Some(self.flush_before(q));
             }
 
-            // A command-mode `^V` means the next key matches no lhs
-            // (95097-95098, permitted for the first character by 96600-96603).
+            // A command-mode `^V` means the next key matches no lhs (POSIX
+            // ex `map`; the ex RATIONALE permits it for the first character).
             if mode == MapMode::Command
                 && matches!(q.key, Key::Ctrl('v') | Key::Ctrl('q'))
                 && self.input.partial().is_empty()
@@ -1499,7 +1499,7 @@ impl Editor {
 
     /// Expand an abbreviation if this key triggers one.
     ///
-    /// POSIX 94870-94873: "In open and visual text input mode, if a non-word or
+    /// "In open and visual text input mode, if a non-word or
     /// <ESC> character that is not escaped by a <control>-V character is
     /// entered after a word character, a check shall be made for a set of
     /// characters matching lhs, in the text input entered during this command.
@@ -1512,7 +1512,7 @@ impl Editor {
         if !q.abbrevable || !matches!(self.mode, Mode::Insert(_) | Mode::Replace | Mode::Open) {
             return Ok(false);
         }
-        // A key consumed after `^V` is text, not a trigger (94870-94871).
+        // A key consumed after `^V` is text, not a trigger.
         let Some(state) = self.insert_state.as_ref() else {
             return Ok(false);
         };
@@ -1521,9 +1521,9 @@ impl Editor {
         }
 
         // Only keys that actually enter text, plus <ESC>. The erase and kill
-        // commands are non-word characters by a literal reading of 94870, but
-        // they are editing commands rather than entered text, and historical
-        // vi does not check on them.
+        // commands are non-word characters by a literal reading of POSIX ex
+        // `abbreviate`, but they are editing commands rather than entered
+        // text, and historical vi does not check on them.
         let triggers = match q.key {
             Key::Escape | Key::Ctrl('[') => true,
             Key::Char(c) => !crate::command::is_word_char(c),
@@ -1551,7 +1551,7 @@ impl Editor {
         crate::mode::erase_input(&mut self.buffer, &mut state, n);
         self.insert_state = Some(state);
 
-        // 96473-96476: the replacement is "logically pushed onto the terminal
+        // The replacement is "logically pushed onto the terminal
         // input queue", not substituted -- so it is itself subject to maps and
         // to further abbreviation. The trigger goes back behind it, to be
         // entered after the replacement as POSIX describes.
@@ -1580,10 +1580,10 @@ impl Editor {
     /// Put a matched map's replacement at the front of the queue.
     fn expand_map(&mut self, mode: MapMode, index: usize) {
         let entry = self.maps.table(mode).entry(index);
-        // 95119-95121: the replacement is itself remapped, "except that if the
+        // The replacement is itself remapped, "except that if the
         // characters in lhs occur as prefix characters in rhs, those characters
         // shall not be remapped". With `remap` unset the whole replacement is
-        // exempt, which is 95874-95875's "only a one-step translation".
+        // exempt, which is the `remap` option's "only a one-step translation".
         let exempt = if self.options.remap {
             entry.no_remap_prefix
         } else {
@@ -1605,10 +1605,10 @@ impl Editor {
 
     /// Discard everything an erroring command should not have led to.
     ///
-    /// vi.md 120619-120627 in one place: alert the terminal, drop any partially
-    /// entered command, drop the rest of a map expansion, and stop a buffer
-    /// execution. The queue holds all three kinds of pending key, so one
-    /// `discard` covers the last two.
+    /// The error rules of POSIX vi, Command Descriptions, in one place: alert
+    /// the terminal, drop any partially entered command, drop the rest of a
+    /// map expansion, and stop a buffer execution. The queue holds all three
+    /// kinds of pending key, so one `discard` covers the last two.
     fn abort_expansion(&mut self) {
         if self.input.is_expanding() {
             let _ = self.terminal.bell();
@@ -1631,7 +1631,7 @@ impl Editor {
         // Note the current line for `U` before this command can change it.
         // Between commands nothing touches the buffer, so a line noted here
         // for the first time is as it was when it became current -- which
-        // is what POSIX 121567-121568 restores.
+        // is what POSIX vi `U` restores.
         self.buffer.sync_line_original();
 
         // Handle control key commands first.  The scrolling ones take the
@@ -1697,12 +1697,12 @@ impl Editor {
                 //
                 // The error must be reported, not discarded: `goto_tag`
                 // returns `Err(FileModified)` when the tag lives in another
-                // file and this one has unsaved changes, and swallowing it
-                // made `^]` do nothing at all, silently. It must also not
+                // file and this one has unsaved changes; swallowing it would
+                // make `^]` silently do nothing. It must also not
                 // escape -- an `Err` out of `handle_key` unwinds to
                 // `run_editor`, which prints and exits the editor.
                 if let Some(tag) = self.word_under_cursor() {
-                    // 95148: ^] sets the previous-context mark -- in this
+                    // ^] sets the previous-context mark -- in this
                     // buffer; a jump to another file starts afresh there.
                     let before = self.buffer.cursor();
                     let generation = self.buffer_generation;
@@ -1724,7 +1724,7 @@ impl Editor {
                 // to ^] above.
                 //
                 // Not POSIX, and the only non-POSIX command-mode key here:
-                // vi.md 121838-121840 gives ^T a meaning in *text input* mode
+                // POSIX vi gives ^T a meaning in *text input* mode
                 // only, where it shifts the autoindent and `mode::insert`
                 // implements it. This arm is reached in command mode alone, so
                 // the two do not collide. See NONPOSIX.md.
@@ -1735,8 +1735,7 @@ impl Editor {
             }
             Key::Ctrl('^') => {
                 // Edit the alternate file. This discards the buffer, so it
-                // needs the same warning `:e` gives -- it used to open
-                // unconditionally and the unsaved work went with it.
+                // needs the same warning `:e` gives, or unsaved work is lost.
                 if self.buffer.is_modified() {
                     self.set_error("No write since last change");
                 } else if let Some(alt) = self.files.alternate_file() {
@@ -1803,7 +1802,7 @@ impl Editor {
         // reverses the removal and the typed text together.
         self.buffer.begin_group(GroupKind::Vi);
 
-        // vi.md 121552-121553: after undoing C, c, O, o, R, S or s the
+        // After undoing C, c, O, o, R, S or s the
         // column is the one the command was entered at.
         let keep_column = matches!(
             kind,
@@ -1819,7 +1818,7 @@ impl Editor {
 
         if let Ok(mut state) = entered {
             // Carry the terminal's erase/kill characters and the previous
-            // insertion into the session (#V12, #V15).
+            // insertion into the session.
             state.erase_char = self.terminal.erase_char();
             state.kill_char = self.terminal.kill_char();
             state.previous_insert = self.previous_insert.clone();
@@ -1851,7 +1850,7 @@ impl Editor {
                 // Exited insert mode
                 self.mode = Mode::Command;
                 // Remember this session's text so a NUL in the next one can
-                // re-insert it (#V15).
+                // re-insert it.
                 if !state.inserted_text.is_empty() {
                     self.previous_insert = state.inserted_text.clone();
                 }
@@ -1885,13 +1884,12 @@ impl Editor {
 
         // A pending ^V quotes this key, whatever it is. Both the marker and the
         // quoted character go into `ex_input`: the ex parser needs the marker
-        // to tell an escaped <blank> from a delimiting one (94657-94659), and
-        // discards it once it has (95086-95088).
+        // to tell an escaped <blank> from a delimiting one, and
+        // discards it once it has.
         //
-        // Without this there was no way to type a ^V on the colon line at all.
-        // `Key::Ctrl('v')` fell into the `_ => {}` arm below and vanished, so
-        // `:map Q :wq^V^M` -- the most common mapping there is -- could not be
-        // entered. In ex standalone mode the 0x16 byte is already in the line
+        // This is how a ^V is typed on the colon line, as `:map Q :wq^V^M`
+        // -- the most common mapping there is -- needs. In ex standalone
+        // mode the 0x16 byte is already in the line
         // read from stdin, so both paths reach the parser in the same shape.
         if self.ex_pending_literal {
             self.ex_pending_literal = false;
@@ -1926,7 +1924,7 @@ impl Editor {
                     ('?', Some('?')) => self.ex_search(&input[1..], '?', SearchDirection::Backward),
                     _ => self.execute_ex_input(&input),
                 };
-                // POSIX 95151: a `/` or `?` that moves the cursor sets the
+                // A `/` or `?` that moves the cursor sets the
                 // previous-context mark to where it was.
                 if matches!(self.ex_prompt, '/' | '?')
                     && outcome.is_ok()
@@ -2019,7 +2017,7 @@ impl Editor {
     /// Enter ex text input mode, seeding the first input line's autoindent.
     ///
     /// "If the autoindent edit option is set, ex shall prompt for input using
-    /// autoindent characters" (94705-94707), and a `!` on the command toggles
+    /// autoindent characters", and a `!` on the command toggles
     /// the option for the duration of that command only.
     fn begin_ex_insert(&mut self, mode: ExInsertMode, toggle_autoindent: bool) {
         self.ex_insert_autoindent = self.options.autoindent != toggle_autoindent;
@@ -2052,7 +2050,7 @@ impl Editor {
     /// autoindent characters on the line, all characters on the line shall be
     /// discarded. Prompt for text input on a new line ... If the autoindent edit
     /// option is set, an appropriate number of autoindent characters shall be
-    /// added as a prefix to the line." (94742-94746)
+    /// added as a prefix to the line."
     fn accept_ex_insert_line(&mut self, typed: &str) -> Result<bool> {
         // The terminator is tested against what the user actually entered: the
         // autoindent characters are a prompt ex supplied, not input, so an
@@ -2069,8 +2067,8 @@ impl Editor {
         // "If there are no characters other than autoindent characters on the
         // line, all characters on the line shall be discarded." Since `typed`
         // excludes the autoindent prefix, that condition is exactly "the user
-        // entered nothing" -- testing `trim()` instead also threw away a line
-        // the user deliberately typed as blanks.
+        // entered nothing" -- testing `trim()` instead would also discard a
+        // line the user deliberately typed as blanks.
         let line = if typed.is_empty() {
             String::new()
         } else {
@@ -2158,7 +2156,7 @@ impl Editor {
 
     /// Execute a parsed command from the parser.
     fn execute_command(&mut self, cmd: &crate::command::ParsedCommand) -> Result<()> {
-        // POSIX 95148-95152: these commands set the previous-context mark
+        // These commands set the previous-context mark
         // to where the cursor was (as commands; as an operator's motion they
         // go through `execute_motion` instead).  `' G H L M z` only when the
         // current line changes (rule 6); the rest when the line or column
@@ -2261,9 +2259,9 @@ impl Editor {
             'X' => {
                 // POSIX (vi, "Delete Character Before Cursor"): "If there are
                 // no characters before the cursor in the line, it shall be an
-                // error."  It used `delete_char_before`, which joins with the
+                // error."  So not `delete_char_before`, which joins with the
                 // previous line -- right for an insert-mode backspace, wrong
-                // here -- so `X` at column 0 silently merged two lines.
+                // here.
                 let mut deleted = String::new();
                 for _ in 0..count {
                     if self.buffer.cursor().column == 0 {
@@ -2292,16 +2290,14 @@ impl Editor {
             'c' => {
                 self.execute_change(cmd)?;
             }
-            // #V17: `s` and `S` are `c` over an implied range. They used to be
-            // handled in the pre-parser fast path, which meant they saved
-            // nothing to a register, recorded no undo, and accepted neither a
-            // count (`3s`) nor a register prefix (`"as`) -- even though both
-            // keys were already in the command parser's table.
+            // `s` and `S` are `c` over an implied range, so they save to a
+            // register, record undo, and take a count (`3s`) and a register
+            // prefix (`"as`) like any other change.
             's' | 'S' => {
                 self.execute_substitute_command(cmd)?;
             }
-            // Text input: a count repeats the input (121196, 121355, 121426,
-            // 121510).  `A` is `$[count]a`, `I` is `^[count]i`.
+            // Text input: a count repeats the input (POSIX vi `a`, `i`, `o`,
+            // `R`).  `A` is `$[count]a`, `I` is `^[count]i`.
             'i' => self.enter_insert_counted(InsertKind::Insert, count),
             'a' => self.enter_insert_counted(InsertKind::Append, count),
             'I' => self.enter_insert_counted(InsertKind::InsertBol, count),
@@ -2309,7 +2305,7 @@ impl Editor {
             'o' => self.enter_insert_counted(InsertKind::OpenBelow, count),
             'O' => self.enter_insert_counted(InsertKind::OpenAbove, count),
             'R' => self.enter_insert_counted(InsertKind::Replace, count),
-            // `[buffer][count] C` is `[buffer][count] c$` (121252-121254).
+            // `[buffer][count] C` is `[buffer][count] c$`.
             'C' => {
                 let mut change = cmd.clone();
                 change.command = 'c';
@@ -2326,7 +2322,7 @@ impl Editor {
             }
             // Undo
             // POSIX: `u` reverses the last command that modified the buffer,
-            // "including undo" (ex undo, 95442), so pressing it twice returns
+            // "including undo" (POSIX ex `undo`), so pressing it twice returns
             // to where you started.
             'u' => match self.buffer.undo_toggle() {
                 Ok(_) => self.set_message("1 change undone"),
@@ -2347,7 +2343,7 @@ impl Editor {
             }
             // Mark
             'm' => {
-                // 95130-95134: a lowercase letter, `` ` `` or `'`.
+                // A lowercase letter, `` ` `` or `'`.
                 if let Some(slot) = cmd.char_arg.and_then(crate::buffer::mark_slot) {
                     self.buffer.set_mark(slot, self.buffer.cursor());
                 }
@@ -2473,7 +2469,7 @@ impl Editor {
 
     /// Save the last command for dot repeat.
     ///
-    /// vi.md 121022-121024: "Commands (other than commands that enter text
+    /// "Commands (other than commands that enter text
     /// input mode) executed as a result of map expansions, shall not change the
     /// value of the last repeatable command." So `.` after a map that deleted a
     /// line repeats whatever the user last did by hand, not the map's `dd`.
@@ -2529,7 +2525,7 @@ impl Editor {
                         cmd.count = count;
                         cmd.has_count = true;
                         if let Some(ref mut mot) = cmd.motion {
-                            // The motion now carries the full count, so the
+                            // The motion carries the full count, so the
                             // repeat has to overwrite it rather than reset it
                             // to 1 and rely on cmd.count.
                             mot.count = count;
@@ -2611,7 +2607,7 @@ impl Editor {
         // Save as last macro register
         self.last_macro_register = Some(register);
 
-        // 121171-121173: "Behave as if the contents of the named buffer were
+        // "Behave as if the contents of the named buffer were
         // entered as standard input. After each line of a line-mode buffer, and
         // all but the last line of a character mode buffer, behave as if a
         // <newline> were entered as standard input."
@@ -2629,7 +2625,7 @@ impl Editor {
             }
         }
 
-        // 121176-121177: "If a count is specified, behave as if that count were
+        // "If a count is specified, behave as if that count were
         // entered as user input *before* the characters from the @ buffer were
         // entered." Running the buffer `count` times is a different thing --
         // `3@a` with `a` holding `dw` means `3dw`, one command over three
@@ -2652,10 +2648,10 @@ impl Editor {
             source: KeySource::BufferExecution,
         }));
 
-        // Queued rather than executed: 121171's "as if ... entered as standard
-        // input" is what makes buffer contents subject to maps, and what makes
-        // 121174-121175 ("no more characters resulting from the execution of
-        // this command shall be processed") the same rule as a map expansion's.
+        // Queued rather than executed: POSIX vi `@`'s "as if ... entered as
+        // standard input" is what makes buffer contents subject to maps, and
+        // what makes its "no more characters resulting from the execution of
+        // this command shall be processed" the same rule as a map expansion's.
         self.input.push_front(keys.into_iter());
         Ok(())
     }
@@ -2736,7 +2732,7 @@ impl Editor {
             // `s` takes a count of *characters*.  Walk that many character
             // boundaries forward rather than adding the count to a byte
             // offset and clamping it with a character count -- two different
-            // units, neither of which was the byte offset a Range needs.
+            // units, neither of which is the byte offset a Range needs.
             let end_col = self
                 .buffer
                 .line(cursor.line)
@@ -2788,9 +2784,8 @@ impl Editor {
                 let start = self.buffer.cursor();
                 // POSIX (vi, "Change"): "if the motion command is `w` or `W`
                 // and the cursor is on a non-<blank>", `cw` behaves as `ce`,
-                // so the blanks after the word survive.  The non-blank
-                // precondition was missing, so `cw` on a blank wrongly
-                // consumed to the end of the *next* word.
+                // so the blanks after the word survive.  On a blank, `cw`
+                // changes only up to the start of the next word.
                 let on_non_blank = self
                     .buffer
                     .char_at_cursor()
@@ -2901,9 +2896,8 @@ impl Editor {
 
     /// Line number for a screen-relative motion (`H`, `M`, `L`).
     ///
-    /// Extracted so the operator form dispatches the same way as the bare
-    /// form; `dH` and `dL` used to fall through to "no motion" and silently
-    /// do nothing.
+    /// Shared so the operator form (`dH`, `dL`) dispatches the same way as
+    /// the bare form.
     fn screen_relative_line(&self, which: char, count: usize) -> usize {
         let top = self.screen.top_line();
         let rows = self.terminal.size().rows as usize;
@@ -2920,9 +2914,8 @@ impl Editor {
 
     /// Run a motion, keeping its classification.
     ///
-    /// The dispatcher used to discard everything but the position, so no
-    /// operator could tell a linewise motion from a characterwise one or an
-    /// inclusive one from an exclusive one.
+    /// Operators need more than the position: whether the motion is linewise
+    /// or characterwise, inclusive or exclusive.
     fn execute_motion(
         &self,
         mot: &crate::command::MotionCommand,
@@ -3134,9 +3127,8 @@ impl Editor {
     /// The region an operator acts on, given where it started and how the
     /// motion is classified.
     ///
-    /// This is the single place that turns a motion into a range.  Every
-    /// operator used to build `BufferMode::Character` unconditionally, which
-    /// is why `dj` deleted part of two lines instead of both of them.
+    /// This is the single place that turns a motion into a range, so every
+    /// operator honours the motion's kind: `dj` deletes both lines whole.
     fn operator_region(
         &self,
         start: Position,
@@ -3239,9 +3231,8 @@ impl Editor {
     fn execute_put(&mut self, before: bool, count: usize, register: Option<char>) -> Result<()> {
         use crate::command::{put_after, put_before};
 
-        // `put_after`/`put_before` already default to the unnamed register, so
-        // hardcoding `None` here was the only thing stopping `"ap` from
-        // reaching the register the user named.
+        // `put_after`/`put_before` default to the unnamed register, so pass
+        // the named one through for `"ap`.
         let result = if before {
             put_before(&mut self.buffer, &self.registers, register, count)?
         } else {
@@ -3301,7 +3292,7 @@ impl Editor {
             input.to_string()
         };
 
-        // One line, any number of commands (POSIX 94545-94646): `|`
+        // One line, any number of commands: `|`
         // separates them, by rules that depend on the command.  An error
         // stops the rest of the line.
         let mut after_bar = false;
@@ -3310,17 +3301,17 @@ impl Editor {
             if seg.comment {
                 break;
             }
-            // 94300-94304: an interrupt aborts the command running -- a
+            // An interrupt aborts the command running -- a
             // `:g`, `:so` or `:@` included, whose commands come through here.
             if self.ex_standalone_mode && crate::signals::take(self.interrupt) {
                 return Err(ViError::Interrupted);
             }
             // Inside a global, nothing more runs once the buffer has been
-            // replaced (95006-95008), not even the rest of this line.
+            // replaced, not even the rest of this line.
             if self.in_global && self.buffer_generation != generation {
                 return Err(Self::buffer_replaced());
             }
-            // 94557: an empty command after a `|` runs nothing.
+            // An empty command after a `|` runs nothing.
             if after_bar && seg.command.trim().is_empty() {
                 break;
             }
@@ -3337,7 +3328,7 @@ impl Editor {
     /// took from the rest of its line.
     ///
     /// `by_bar` says a `|` ended it: in open or visual mode a line of
-    /// addresses alone moves the cursor only when a newline ends it (94555),
+    /// addresses alone moves the cursor only when a newline ends it,
     /// and otherwise prints.
     fn execute_one_ex_command(
         &mut self,
@@ -3376,7 +3367,7 @@ impl Editor {
             _ => None,
         };
 
-        // POSIX 95142-95158: the previous-context mark is set to where we
+        // The previous-context mark is set to where we
         // are before a command that addresses `$`, a line number, a search
         // or a mark -- unless that is just a move in visual mode (6.a) --
         // and before z, undo, global and v; but not if the command fails.
@@ -3410,7 +3401,7 @@ impl Editor {
 
         self.pending_flags = flags;
         self.ex_by_bar = by_bar;
-        // One ex command is one command for `u` (95442).
+        // One ex command is one command for `u`.
         self.buffer.begin_group(GroupKind::Ex);
         let result = self.execute_ex(cmd);
         self.buffer.end_group();
@@ -3424,7 +3415,7 @@ impl Editor {
         }
         self.apply_ex_result(result)?;
 
-        // 94640-94642: the rest of the line is the text of an `a`, `c` or
+        // The rest of the line is the text of an `a`, `c` or
         // `i`, as if typed, and ends it.
         if let Some(text) = text {
             if self.ex_insert_mode.is_some() {
@@ -3433,7 +3424,7 @@ impl Editor {
             }
         }
 
-        // 94561-94564: print, number and list set the flags a later implied
+        // Print, number and list set the flags a later implied
         // print uses -- to nothing, `#` and `l`, plus their own flags; any
         // other command's #, p and l flags are remembered too.
         let print_cmd = print_kind.is_some();
@@ -3524,7 +3515,7 @@ impl Editor {
         let cmd = self.expand_file_args(cmd)?;
         match cmd {
             ExCommand::Quit { force } => {
-                // 95262-95264: with files left in the argument list, quit is
+                // With files left in the argument list, quit is
                 // an error -- unless forced, or the command before it was a
                 // quit too.  The modified-buffer check is in quit().
                 let again = self.quit_was_last();
@@ -3548,11 +3539,11 @@ impl Editor {
                 force,
                 xit,
             } => {
-                // wq is write then quit, and xit quit or wq (95497,
-                // 95537-95540): the quit rules apply after any write.
+                // wq is write then quit, and xit quit or wq (POSIX ex `wq`,
+                // `xit`): the quit rules apply after any write.
                 let again = self.quit_was_last();
-                // #X29: `xit` on a buffer unmodified since the last complete
-                // write is just `quit` (ex.md §95537); only `wq` always writes.
+                // `xit` on a buffer unmodified since the last complete
+                // write is just `quit`; only `wq` always writes.
                 if xit && !self.buffer.is_modified() {
                     self.check_more_files(force, again)?;
                     self.quit(force)?;
@@ -3601,7 +3592,7 @@ impl Editor {
             ExCommand::GotoAddress { range } => {
                 if !self.ex_standalone_mode && !self.ex_by_bar {
                     // Open or visual mode: the current line is set to the
-                    // last address (94555).  A line number past either end
+                    // last address.  A line number past either end
                     // goes to that end, as vi always has: `:0` and `:999`
                     // are the usual ways to reach the first and last lines.
                     let last = match (&range.end, &range.start) {
@@ -3614,7 +3605,7 @@ impl Editor {
                     self.buffer.move_to_first_non_blank();
                     return Ok(ExResult::Continue);
                 }
-                // POSIX 94561: the implied command is print, of every line
+                // The implied command is print, of every line
                 // addressed.  Resolved once: a search address searches.
                 let (first, last) = self.resolve_range(&range)?;
                 let lines = self.lines_for_output(first, last);
@@ -3623,7 +3614,7 @@ impl Editor {
                 Ok(ExResult::CommandOutput(lines))
             }
             ExCommand::Empty => {
-                // POSIX 94561-94569: in ex mode an empty command prints --
+                // In ex mode an empty command prints --
                 // the current line inside a global, the next line outside
                 // one, failing (and leaving the current line alone) past the
                 // end of the buffer.
@@ -3656,9 +3647,9 @@ impl Editor {
                 Ok(ExResult::StatusMessage(info))
             }
             ExCommand::Undo => {
-                // POSIX 95442: `u` undoes the last change *including an
+                // `u` undoes the last change *including an
                 // undo*, so a second `u` redoes -- as vi's `u` does -- and the
-                // current line is where the change was (95449-95454).
+                // current line is where the change was.
                 self.buffer.undo_toggle()?;
                 self.buffer.move_to_first_non_blank();
                 Ok(ExResult::Continue)
@@ -3673,7 +3664,7 @@ impl Editor {
                 command,
             } => {
                 // "an error, unless the file is successfully written as
-                // specified by the autowrite option" (95178-95180).
+                // specified by the autowrite option".
                 if !force && self.buffer.is_modified() {
                     if self.options.autowrite {
                         let lines = self.write_line_range(&crate::ex::AddressRange::empty())?;
@@ -3727,11 +3718,11 @@ impl Editor {
                 }
             }
             ExCommand::Recover { file, force } => {
-                // 95293-95294: without `!`, a modified buffer is an error.
+                // Without `!`, a modified buffer is an error.
                 if !force && self.buffer.is_modified() {
                     return Err(ViError::FileModified);
                 }
-                // 95295-95299: the named file, or the current one; edited as
+                // The named file, or the current one; edited as
                 // by `:e`, from its saved contents if there are any.
                 let path = match file {
                     Some(f) => f.clone(),
@@ -3805,8 +3796,8 @@ impl Editor {
                 let current = self.buffer.cursor().line;
                 let resolved = range.resolve(&self.addr_ctx_at(current))?;
                 // "count ... shall be equivalent to specifying an additional
-                // address ... equal to the last address specified plus count-1"
-                // (94785-94789).
+                // address ... equal to the last address specified plus
+                // count-1".
                 let end = match count {
                     Some(n) if n >= 1 => (resolved.1 + n - 1).min(self.buffer.line_count()),
                     _ => resolved.1,
@@ -3874,9 +3865,9 @@ impl Editor {
                 Ok(ExResult::Continue)
             }
             ExCommand::Cd { path, force } => {
-                // 94925-94926: without `!`, changing directory with a modified
+                // Without `!`, changing directory with a modified
                 // buffer and a relative current pathname is an error, since the
-                // buffer could no longer be written back to where it came from.
+                // buffer could not then be written back to where it came from.
                 let relative_pathname = self.files.current_file().is_some_and(|p| !p.is_absolute());
                 if !force && self.buffer.is_modified() && relative_pathname {
                     return Err(ViError::FileModified);
@@ -3899,7 +3890,7 @@ impl Editor {
             ExCommand::Open { range, pattern } => {
                 let line = self.resolve_target_line(&range, false)?;
                 // "If pattern is empty ... or not specified, the last regular
-                // expression used in the editor shall be used" (95212-95214).
+                // expression used in the editor shall be used".
                 if let Some(pattern) = pattern {
                     self.search
                         .set_pattern(&pattern, crate::search::SearchDirection::Forward)?;
@@ -3953,7 +3944,7 @@ impl Editor {
             ExCommand::TildeSubstitute { range, flags } => {
                 // `~` pairs the previous *replacement* with the last RE, which
                 // may have come from a search rather than a substitute -- that
-                // is what distinguishes it from `&` (#X18).
+                // is what distinguishes it from `&`.
                 let pattern = self
                     .last_regex()
                     .ok_or(ViError::NoPreviousSearch)?
@@ -3975,16 +3966,13 @@ impl Editor {
                 self.goto_tag(&tag, force)?;
                 Ok(ExResult::Continue)
             }
-            // Parsed but not implemented. These returned `Continue` through the
-            // wildcard below, so the editor accepted `:map x dd` in silence and
-            // the user had no way to learn the mapping was never made.
             ExCommand::Map { lhs, rhs, mode } => {
                 self.maps
                     .table_mut(mode)
                     .set(keys_from_text(&lhs), keys_from_text(&rhs));
                 Ok(ExResult::Continue)
             }
-            // 95080-95083: with no arguments, write the list for this mode and
+            // With no arguments, write the list for this mode and
             // do nothing more.
             ExCommand::MapList { mode } => {
                 Ok(ExResult::CommandOutput(self.maps.table(mode).list()))
@@ -3993,7 +3981,7 @@ impl Editor {
                 if self.maps.table_mut(mode).remove(&keys_from_text(&lhs)) {
                     Ok(ExResult::Continue)
                 } else {
-                    // 95457-95462: removing something that is not in that
+                    // Removing something that is not in that
                     // mode's list "shall be an error".
                     Err(ViError::NoSuchMap(lhs, mode == MapMode::Insert))
                 }
@@ -4002,13 +3990,13 @@ impl Editor {
                 self.maps.abbrev.set(lhs, keys_from_text(&rhs));
                 Ok(ExResult::Continue)
             }
-            // 94864: with no arguments, write the list and do nothing more.
+            // With no arguments, write the list and do nothing more.
             ExCommand::AbbrevList => Ok(ExResult::CommandOutput(self.maps.abbrev.list())),
             ExCommand::Unabbreviate { lhs } => {
                 if self.maps.abbrev.remove(&lhs) {
                     Ok(ExResult::Continue)
                 } else {
-                    // 95436-95437: "If lhs is not an entry in the current list
+                    // "If lhs is not an entry in the current list
                     // of abbreviations ... it shall be an error."
                     Err(ViError::NoSuchAbbreviation(lhs))
                 }
@@ -4023,14 +4011,12 @@ impl Editor {
                 &self.tag_stack,
             ))),
             // No wildcard, deliberately: every variant is named, so a new
-            // `ExCommand` is a compile error rather than another command that
-            // silently does nothing. A `_ =>` arm here is what let `:map`,
-            // `:unmap`, `:ab`, `:una`, `:pop` and `:tags` all return success
-            // while doing nothing, for as long as they did.
+            // `ExCommand` is a compile error rather than a command that
+            // silently does nothing.
         }
     }
 
-    /// `e[dit][!][+command][file]` (94946-94957).
+    /// `e[dit][!][+command][file]`.
     fn edit_file(&mut self, file: Option<&str>, force: bool, command: Option<&str>) -> Result<()> {
         if !force && self.buffer.is_modified() {
             return Err(ViError::FileModified);
@@ -4044,14 +4030,14 @@ impl Editor {
     }
 
     /// Run a `+command` argument, "immediately after the contents of the edit
-    /// buffer have been replaced and the current line and column have been set"
-    /// (94956-94957).
+    /// buffer have been replaced and the current line and column have been
+    /// set".
     fn run_plus_command(&mut self, command: Option<&str>) -> Result<()> {
         let Some(command) = command else {
             return Ok(());
         };
         // A `+command` is specified, so the current line starts at the last
-        // line of the buffer (94961-94963) before the command runs.
+        // line of the buffer before the command runs.
         let last = self.buffer.line_count();
         if last > 0 {
             self.buffer.set_line(last);
@@ -4063,8 +4049,8 @@ impl Editor {
     /// `vi[sual]`, whose synopsis depends on the current mode.
     ///
     /// "If ex is currently in open or visual mode, the Synopsis and behavior of
-    /// the visual command shall be the same as the edit command" (95473-95474);
-    /// otherwise it is `[1addr] vi[sual][type][count][flags]` (95472) and enters
+    /// the visual command shall be the same as the edit command";
+    /// otherwise it is `[1addr] vi[sual][type][count][flags]` and enters
     /// visual mode with the addressed line placed as `type` directs.
     fn execute_ex_visual(
         &mut self,
@@ -4090,8 +4076,7 @@ impl Editor {
             None => args,
         };
         // "If count is specified, the value of the window edit option shall be
-        // set to count ... before being used by the type character"
-        // (95478-95480).
+        // set to count ... before being used by the type character".
         if let Ok(count) = rest.trim().parse::<usize>() {
             if count >= 1 {
                 self.options.window = count;
@@ -4103,7 +4088,7 @@ impl Editor {
         self.buffer.move_to_first_non_blank();
 
         // "If type is not specified, it shall be as if a type of '+' was
-        // specified" (95481-95489).
+        // specified".
         let window = self.options.window.max(1);
         let top = match vtype.unwrap_or('+') {
             // Beginning of the line at the top of the display.
@@ -4208,9 +4193,8 @@ impl Editor {
             let exinit = crate::bytes::from_os(&exinit_os);
             if !exinit.is_empty() {
                 // One command line: `|` separates its commands by the usual
-                // rules, so a `map` or `g` in EXINIT keeps its `|`s --
-                // splitting at every `|` broke both.  An error ends it
-                // (94684-94687).
+                // rules, so a `map` or `g` in EXINIT keeps its `|`s.  An
+                // error ends it.
                 let _ = self.execute_ex_input(&exinit);
             }
         } else {
@@ -4225,7 +4209,7 @@ impl Editor {
                         // Absent or deliberately skipped for safety: silent.
                         Ok(None) => {}
                         // Exists but unreadable -- say so rather than start up
-                        // as though the user had no configuration (#X21).
+                        // as though the user had no configuration.
                         Err(e) => {
                             eprintln!("{}: {}", exrc_path, e);
                         }
@@ -4257,14 +4241,13 @@ impl Editor {
     ///
     /// "In addition, a warning message shall be written if the edit buffer has
     /// been modified since the last complete write, and the warn edit option is
-    /// set." (95607-95608) The `warn` option existed but was read nowhere, so
-    /// `:!cmd` on a modified buffer said nothing.
+    /// set."
     fn execute_shell_command(&mut self, command: &str) -> Result<()> {
         let warn = self.options.warn && self.buffer.is_modified();
 
         // Temporarily restore terminal to cooked mode.  Remember whether it
         // was raw to begin with: ex never is, and re-enabling unconditionally
-        // left it raw afterwards, where it stopped delivering whole lines.
+        // would leave it raw, where it stops delivering whole lines.
         let was_raw = self.terminal.is_raw_mode();
         self.terminal.disable_raw_mode()?;
 
@@ -4274,7 +4257,7 @@ impl Editor {
             }
             println!("[No write since last change]");
         }
-        // 95600-95601: a command `%`, `#` or `!` changed is shown, after a
+        // A command `%`, `#` or `!` changed is shown, after a
         // `!`, as it will run.
         if !command.is_empty() && self.ex_standalone_mode && !self.silent_mode {
             if let Ok((expanded, true)) = self.shell().expand_command(command) {
@@ -4294,7 +4277,7 @@ impl Editor {
             // :!command - execute command
             self.shell().execute(command)
         };
-        // 95616: once a program has run -- not after `:sh`.
+        // Once a program has run -- not after `:sh`.
         if result.is_ok() && !command.is_empty() {
             self.ex_bang_done();
         }
@@ -4336,7 +4319,7 @@ impl Editor {
         }
     }
 
-    /// 95616: in ex mode, a `!` once the program of a `!` command is done --
+    /// In ex mode, a `!` once the program of a `!` command is done --
     /// an informational message, so not under `-s`.
     fn ex_bang_done(&self) {
         if self.ex_standalone_mode && !self.silent_mode {
@@ -4346,13 +4329,10 @@ impl Editor {
 
     /// Execute :r !command - read command output into buffer.
     fn execute_shell_read(&mut self, line: Option<usize>, command: &str) -> Result<()> {
-        // #V18: the child inherits our stdin now (#X23), so it must not find
-        // the terminal in raw mode. `execute_shell_command` already brackets
-        // its child this way; this path did not.
-        // `disable_raw_mode` reports success whether or not it had anything
-        // to do, so `.is_ok()` was always true -- in ex, which is never raw,
-        // that switched the terminal *into* raw mode and it stopped
-        // delivering whole lines.
+        // The child inherits our stdin, so it must not find the terminal in
+        // raw mode, as in `execute_shell_command`.  Ask `is_raw_mode` what to
+        // restore: `disable_raw_mode` reports success whether or not it had
+        // anything to do, and ex, which is never raw, must stay cooked.
         let was_raw = self.terminal.is_raw_mode();
         self.terminal.disable_raw_mode()?;
         let output = self.shell().execute_capture(command);
@@ -4360,7 +4340,7 @@ impl Editor {
             let _ = self.terminal.enable_raw_mode();
         }
         let output = output?;
-        // The output goes in whatever the exit status (95279-95280); a
+        // The output goes in whatever the exit status; a
         // failure is reported, after it.
         let failed = (!output.success).then(|| format!("shell returned {}", output.exit_code));
 
@@ -4371,7 +4351,7 @@ impl Editor {
         let line_count = lines.len();
         self.insert_lines_after(insert_line, &lines)?;
 
-        // 95287-95289: the first line read in visual or open mode, the
+        // The first line read in visual or open mode, the
         // last in ex.
         if line_count > 0 {
             let at = if self.ex_standalone_mode {
@@ -4407,11 +4387,11 @@ impl Editor {
         // Run filter
         let output = self.shell().filter(command, &input)?;
         self.ex_bang_done();
-        // The output replaces the lines whatever the exit status
-        // (95609-95610); a failure is reported, after.
+        // The output replaces the lines whatever the exit status; a failure
+        // is reported, after.
         let failed = (!output.success).then(|| format!("shell returned {}", output.exit_code));
 
-        // 95614-95615: the lines replaced go to the unnamed buffer, in
+        // The lines replaced go to the unnamed buffer, in
         // line mode.
         self.registers
             .set_unnamed(RegisterContent::new(input.clone(), true));
@@ -4423,7 +4403,7 @@ impl Editor {
             split_lines(&text).map(Line::from).collect(),
         );
 
-        // 95620-95625: the last line read in; with none, the line before
+        // The last line read in; with none, the line before
         // the range, or the first line.
         let line = if read_in > 0 {
             start + read_in - 1
@@ -4457,7 +4437,8 @@ impl Editor {
         }
 
         // Temporarily restore terminal to cooked mode, remembering whether it
-        // was raw: ex never is, and re-enabling unconditionally left it raw.
+        // was raw: ex never is, and re-enabling unconditionally would leave
+        // it raw.
         let was_raw = self.terminal.is_raw_mode();
         self.terminal.disable_raw_mode()?;
         if was_raw {
@@ -4499,8 +4480,7 @@ impl Editor {
 
     /// The lines a `[2addr] cmd [count]` command acts on.  POSIX: with a
     /// count, `count` lines starting at the last line addressed -- `1p 2` is
-    /// lines 1 and 2 (the count used to be ignored whenever an address was
-    /// given).
+    /// lines 1 and 2.
     fn counted_lines(&self, range: &AddressRange, count: Option<usize>) -> Result<(usize, usize)> {
         let current = self.buffer.cursor().line;
         let (start, end) = if range.explicit {
@@ -4543,7 +4523,7 @@ impl Editor {
 
     /// Lines `start..=end` as `print` writes them, with the `number` and
     /// `list` edit options -- or, with no command of its own, the remembered
-    /// print flags (POSIX 94561-94564).
+    /// print flags.
     fn lines_for_output(&self, start: usize, end: usize) -> Vec<String> {
         let (number, list) = self.remembered_print;
         self.format_lines(
@@ -4554,7 +4534,7 @@ impl Editor {
         )
     }
 
-    /// Lines `start..=end`: numbered as `"%6d  "` (POSIX 95236) and listed
+    /// Lines `start..=end`: numbered as `"%6d  "` and listed
     /// unambiguously as the flags ask.
     fn format_lines(&self, start: usize, end: usize, number: bool, list: bool) -> Vec<String> {
         let mut lines = Vec::new();
@@ -4598,7 +4578,7 @@ impl Editor {
         };
 
         // Compiled as every RE the editor matches is: the edit options
-        // apply, and an empty pattern is the last RE (94995) -- compiled raw,
+        // apply, and an empty pattern is the last RE -- compiled raw,
         // `g//d` matched every line and deleted the buffer.  The pattern then
         // becomes the last RE, so `g/re/s//X/` means `re`.
         let pattern = if pattern.is_empty() {
@@ -4621,7 +4601,7 @@ impl Editor {
             .ok_or(ViError::NoPreviousSearch)?;
 
         // POSIX marks the matching lines first and then runs the command
-        // list against each, in order (95001-95004).  The marks are the
+        // list against each, in order.  The marks are the
         // lines themselves, by identity, so they follow every insertion,
         // removal and move the commands make, at no cost per edit; a line an
         // earlier command removed is skipped.
@@ -4647,7 +4627,7 @@ impl Editor {
                 };
                 hint = line_num;
                 self.buffer.set_line(line_num);
-                // POSIX 95005-95008: an error, or the buffer being replaced
+                // An error, or the buffer being replaced
                 // (by `:e`, say), ends the global and is reported.  Going on
                 // ran the rest of the list against whatever the buffer had
                 // become.  (`execute_ex_input` checks the generation between
@@ -4673,7 +4653,7 @@ impl Editor {
     }
 
     /// Replace the edit buffer, and count it: a global running when the
-    /// buffer is replaced must stop (95006-95008), and checks this count.
+    /// buffer is replaced must stop, and checks this count.
     fn replace_buffer(&mut self, buffer: Buffer) {
         self.buffer = buffer;
         self.buffer_generation += 1;
@@ -4702,10 +4682,10 @@ impl Editor {
     /// `su[spend][!]`.
     ///
     /// "These commands shall be affected by the autowrite and writeany edit
-    /// options" (95405): with `autowrite` set and a modified buffer, write it
+    /// options": with `autowrite` set and a modified buffer, write it
     /// out before suspending unless `!` was given.
     fn execute_ex_suspend(&mut self, force: bool) -> Result<()> {
-        // 95403-95404: only if the invoking shell has job control -- else no
+        // Only if the invoking shell has job control -- else no
         // one would ever continue the stopped editor.
         if !job_control_enabled() {
             self.set_message("suspend: no job control in the invoking shell");
@@ -4763,7 +4743,7 @@ impl Editor {
     }
 
     /// Set the previous-context mark (`'`/`` ` ``) to `pos`: done before a
-    /// jump, so `''` returns to where it started (POSIX 95142-95166).
+    /// jump, so `''` returns to where it started.
     fn set_context_mark(&mut self, pos: Position) {
         self.buffer.set_mark(crate::buffer::CONTEXT_MARK, pos);
     }
@@ -4777,9 +4757,8 @@ impl Editor {
         flags: &SubstituteFlags,
     ) -> Result<()> {
         // An empty pattern reuses the last RE used in the editor -- from a
-        // search or a previous substitute (ex.md §95700). Only the editor can
-        // resolve that, which is why the parser now forwards an empty pattern
-        // instead of rejecting it.
+        // search or a previous substitute. Only the editor can resolve that,
+        // so the parser forwards an empty pattern instead of rejecting it.
         let pattern = if pattern.is_empty() {
             self.last_regex()
                 .ok_or(ViError::NoPreviousSubstitution)?
@@ -4820,8 +4799,8 @@ impl Editor {
             end = (start + n - 1).min(self.buffer.line_count());
         }
         let mut total_count = 0;
-        // The last line a substitution changed: the current line afterwards
-        // (95396), so `1s/a/X/|p` prints the changed line.
+        // The last line a substitution changed: the current line afterwards,
+        // so `1s/a/X/|p` prints the changed line.
         let mut last_changed = None;
         let mut printed: Vec<String> = Vec::new();
         // `\n` in the replacement inserts lines mid-iteration, so walk the
@@ -4899,7 +4878,7 @@ impl Editor {
         }
 
         if total_count == 0 {
-            // POSIX 95361: an error "if the substitution fails on every
+            // An error "if the substitution fails on every
             // addressed line" -- except as one pass of a global, where, as in
             // historical ex and nvi, a line without a match is no error and
             // `g/foo/s/bar/baz/` goes on to the next line.
@@ -4916,7 +4895,7 @@ impl Editor {
                 replacement: replacement.to_string(),
                 global: flags.global,
             });
-            // #X28: the substitute pattern becomes the last RE, so a following
+            // The substitute pattern becomes the last RE, so a following
             // bare `n` or `//` reuses it.
             self.set_last_regex(pattern);
         }
@@ -4925,7 +4904,7 @@ impl Editor {
         Ok(())
     }
 
-    /// The last RE used by a search or substitute (#X28).
+    /// The last RE used by a search or substitute.
     fn last_regex(&self) -> Option<&str> {
         self.last_regex.as_deref().or_else(|| self.search.pattern())
     }
@@ -4982,7 +4961,7 @@ impl Editor {
         }
     }
 
-    /// Render a line in `list` form, per ex.md §95237-95244, folded into
+    /// Render a line in `list` form, per POSIX ex `print`, folded into
     /// rows of at most `width` columns, each but the last ending in `\`
     /// ("Long lines shall be folded, with the point of folding indicated by
     /// <newline> preceded by <backslash>"):
@@ -5056,11 +5035,9 @@ impl Editor {
     /// Execute an ex `write`.
     ///
     /// `lines` is `Some((start, end))` when an explicit address range was given,
-    /// i.e. only part of the buffer is being written. It used to be flattened to
-    /// a bool and then discarded, so `:1,5w out` silently wrote the *whole*
-    /// buffer (#X24).
+    /// i.e. only part of the buffer is being written.
     ///
-    /// Implements the numbered rules in ex.md §95502-95519. Rules 2, 3 and 5 are
+    /// Implements the numbered rules of POSIX ex `write`. Rules 2, 3 and 5 are
     /// overridable by `!` or the `writeany` option; rule 6 is overridable by
     /// neither, which is why it is checked last and ignores both.
     fn write(
@@ -5100,7 +5077,7 @@ impl Editor {
         }
 
         // Rule 6: a partial write over an existing file. Not overridable by `!`
-        // or `writeany` -- it is absent from both lists in §95516-95518.
+        // or `writeany` -- `write` leaves it out of both lists.
         if lines.is_some() && exists {
             return Err(ViError::PartialWriteExists(path.display().to_string()));
         }
@@ -5117,7 +5094,7 @@ impl Editor {
         }
         self.files.clear_pathname_changed();
 
-        // 94372-94377: a file argument is the current pathname if there is
+        // A file argument is the current pathname if there is
         // none, and otherwise the alternate.
         if named {
             self.files.note_file_argument(&path);
@@ -5140,7 +5117,7 @@ impl Editor {
 
     /// Write and quit.
     fn write_and_quit(&mut self) -> Result<()> {
-        // ZZ is :x (95537-95540), quit rules and all.
+        // ZZ is :x, quit rules and all.
         let again = self.quit_was_last();
         if self.buffer.is_modified() {
             self.write(None, None, false, false)?;
@@ -5149,7 +5126,7 @@ impl Editor {
         self.quit(true)
     }
 
-    /// 95262-95264: with files left in the argument list, quitting is an
+    /// With files left in the argument list, quitting is an
     /// error -- unless forced, or `again`, the command before was a quit.
     fn check_more_files(&self, force: bool, again: bool) -> Result<()> {
         if !force && !again && self.files.has_more_files() {
@@ -5374,7 +5351,7 @@ impl Editor {
 
             // "For purposes of the display only, the editor shall behave as if
             // a '^' character was entered, and the cursor shall be positioned
-            // as if overwriting the '^' character" (121878-121880). Nothing
+            // as if overwriting the '^' character". Nothing
             // enters the buffer, so we draw over the cell and step back onto
             // it. Safe without extra bookkeeping because this is a full redraw
             // per keystroke — the next refresh erases the '^'.
@@ -5434,7 +5411,7 @@ impl Editor {
     /// Get file info string.
     /// The `:f` / `^G` informational message.
     ///
-    /// 94981-94987 lists what it must contain: the current pathname, or that
+    /// POSIX ex `file` lists what it must hold: the current pathname, or that
     /// there is none; the current line number and the number of lines in the
     /// buffer, or that the buffer is empty; the fact that the buffer has been
     /// modified since the last complete write, if so; and the fact that the
@@ -5481,10 +5458,9 @@ impl Editor {
 
     /// Discard the current message.
     ///
-    /// `is_error` describes `message`, so the two have to be cleared together.
-    /// Four sites used to assign `self.message = None` on its own, leaving the
-    /// flag set from a message that no longer existed — after which a command
-    /// that succeeded silently still read as having failed.
+    /// `is_error` describes `message`, so the two have to be cleared together:
+    /// a flag left set from a discarded message makes a command that succeeded
+    /// silently read as having failed.
     fn clear_message(&mut self) {
         self.message = None;
         self.is_error = false;
@@ -5579,7 +5555,7 @@ impl Editor {
 
     /// `[count] r<CR>`: the `count` characters at the cursor become `count`
     /// new lines, all empty but the last, which takes the rest of the line
-    /// -- autoindented like it if `autoindent` is set (121498-121506).
+    /// -- autoindented like it if `autoindent` is set.
     fn replace_with_newlines(&mut self, count: usize) -> Result<()> {
         let cursor = self.buffer.cursor();
         let Some(content) = self
@@ -5776,7 +5752,7 @@ impl Editor {
         let taglength = self.options.taglength;
 
         let Some(m) = crate::tags::lookup(&files, tag, taglength) else {
-            // 95413: "it shall be an error".
+            // "it shall be an error".
             return Err(ViError::InvalidCommand(format!("tag not found: {}", tag)));
         };
 
@@ -5796,7 +5772,7 @@ impl Editor {
             .map(|(path, _)| path.as_str() == m.file.as_str())
             .unwrap_or(false);
         if !already_open {
-            // 95419-95423: only replacing the buffer with another file
+            // Only replacing the buffer with another file
             // refuses a modified one, and `!` overrides that.  A tag in the
             // current file just moves the cursor, modified or not.
             if !force && self.buffer.is_modified() {
@@ -5823,7 +5799,7 @@ impl Editor {
         // Move to the definition.
         match m.address {
             crate::tags::TagAddress::Line(n) => {
-                // 95425-95426: a line past the end is an error.
+                // A line past the end is an error.
                 if n == 0 || n > self.buffer.line_count() {
                     return Err(ViError::InvalidAddress(format!("tag line {}", n)));
                 }
@@ -5831,7 +5807,7 @@ impl Editor {
                 self.buffer.move_to_first_non_blank();
             }
             crate::tags::TagAddress::Pattern(pat) => {
-                // 95417-95418: the pattern is an RE used in the editor -- the
+                // The pattern is an RE used in the editor -- the
                 // last RE from now on.  Compiled without `magic`, as
                 // historical vi searched tags: ctags writes the source line
                 // with only `\` and `/` escaped, so its `*` and `[` are text.

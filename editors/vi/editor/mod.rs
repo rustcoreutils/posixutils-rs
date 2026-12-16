@@ -5306,28 +5306,37 @@ impl Editor {
             return Err(ViError::ReadOnly);
         }
 
+        // Rules 3, 5 and 6 refuse a file that exists: the error each gives,
+        // when one applies.
+        //
         // Rule 3: writing to a named file that is not the current pathname and
         // already exists would clobber an unrelated file.
-        if !overridable && named && !is_current && exists {
-            return Err(ViError::FileExists(path.display().to_string()));
-        }
-
         // Rule 5: the current pathname was changed by `:f` or `:r` and the file
         // exists -- writing would clobber a file the user did not edit. A
         // successful write clears the flag, so later writes do not re-fail.
-        if !overridable && !named && self.files.pathname_changed() && exists {
-            return Err(ViError::FileExists(path.display().to_string()));
-        }
-
         // Rule 6: a partial write over an existing file. Not overridable by `!`
         // or `writeany` -- `write` leaves it out of both lists.
-        if lines.is_some() && exists {
-            return Err(ViError::PartialWriteExists(path.display().to_string()));
-        }
+        let shown = || path.display().to_string();
+        let must_be_new = if lines.is_some() {
+            Some(ViError::PartialWriteExists(shown()))
+        } else if !overridable
+            && ((named && !is_current) || (!named && self.files.pathname_changed()))
+        {
+            Some(ViError::FileExists(shown()))
+        } else {
+            None
+        };
+        let must_be_new = match must_be_new {
+            Some(e) if exists => return Err(e),
+            rule => rule,
+        };
 
-        // Unforced, the edit file must still be as it was read or last
-        // written: a write over another program's change would lose it.
         let expect = match &self.disk {
+            // The file was not there just now: the open makes it, and
+            // refuses one something else put there since.
+            _ if must_be_new.is_some() => Expect::Stamp(None),
+            // Unforced, the edit file must still be as it was read or last
+            // written: a write over another program's change would lose it.
             Some((seen, stamp)) if !overridable && *seen == path => Expect::Stamp(*stamp),
             _ => Expect::Anything,
         };
@@ -5339,6 +5348,10 @@ impl Editor {
         }
         let written = match write_lines(&self.buffer, &path, lines, append, expect) {
             Ok(written) => written,
+            // Made since the check above: refused by the same rule.
+            Err(ViError::FileChanged(_)) if must_be_new.is_some() => {
+                return Err(must_be_new.expect("guarded"));
+            }
             Err(e @ ViError::WriteIncomplete(..)) if is_current => {
                 // The edit file may now be part new, part old: the buffer
                 // is the only whole copy.  Modified, so that a quit refuses;

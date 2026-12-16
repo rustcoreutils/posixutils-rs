@@ -401,8 +401,17 @@ fn open_for_write(path: &Path, append: bool, expect: Expect) -> Result<File> {
             return Err(changed());
         }
         if dangling {
-            // Create the file the link names, through the link.
-            return Ok(options.clone().create(true).open(path)?);
+            // Create the file the link names, through the link: the kernel
+            // follows it, under its rules for links in shared directories.
+            let file = options.clone().create(true).open(path)?;
+            // No O_EXCL through a link, so nothing makes the file new: one
+            // with something in it is not the one this open made.
+            if let Expect::Stamp(None) = expect {
+                if file.metadata()?.len() != 0 {
+                    return Err(changed());
+                }
+            }
+            return Ok(file);
         }
         match options.clone().create_new(true).open(path) {
             Ok(file) => return Ok(file),

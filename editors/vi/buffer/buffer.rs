@@ -1323,6 +1323,27 @@ mod tests {
         assert_eq!(buf.cursor(), Position::new(2, 1));
     }
 
+    /// One level of undo: only the last command is kept, and it toggles.
+    #[test]
+    fn test_history_keeps_only_the_last_command() {
+        let mut buf = Buffer::from_text("a");
+        for c in ['b', 'c', 'd'] {
+            buf.begin_group(GroupKind::Vi);
+            buf.insert_str(&c.to_string());
+            buf.end_group();
+        }
+        assert_eq!(buf.to_string(), "bcda\n");
+        buf.undo().unwrap();
+        assert_eq!(buf.to_string(), "bca\n");
+        assert!(buf.undo().is_err());
+        assert!(buf.can_redo());
+        buf.redo().unwrap();
+        assert!(buf.redo().is_err());
+        buf.undo_toggle().unwrap();
+        buf.undo_toggle().unwrap();
+        assert_eq!(buf.to_string(), "bcda\n");
+    }
+
     #[test]
     fn test_text_input_undo_keeps_the_entry_column() {
         let mut buf = Buffer::from_text("  abc def");

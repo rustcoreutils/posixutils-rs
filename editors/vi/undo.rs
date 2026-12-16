@@ -13,9 +13,7 @@
 //! whole lines, or an edit of one line in place -- and the buffer records
 //! each as a [`Splice`] here as it makes it.  Nothing outside the buffer
 //! describes its own edits, so an edit cannot go unrecorded or be recorded
-//! wrongly: the hand-written records this replaces were the source of a
-//! long run of undo bugs (an unrecorded removal made the next `u` destroy
-//! unrelated text).
+//! wrongly.
 //!
 //! A splice keeps the lines it removed, identities included, so undoing it
 //! puts back the very lines that went: marks on them come back with them
@@ -56,22 +54,26 @@ pub struct Group {
     pub(crate) kind: GroupKind,
 }
 
-/// The undo and redo history of one edit buffer.
+/// The undo history of one edit buffer: the last command, either way.
 ///
-/// Each entry is one *command*: POSIX (ex `undo`, 95442-95445) makes a
-/// global, a visual-mode command, a buffer execution and a map expansion
-/// each a single command, and a change operator is a removal plus a text
-/// input session.
+/// POSIX has one level of undo: `u` reverses the last command that changed
+/// the buffer, including an undo.  Only the last command is reachable --
+/// done, to undo, or undone, to redo -- so that is all this keeps, and a
+/// long session's history costs no more than its last command.
+///
+/// A command is one entry: POSIX makes a global, a visual-mode command, a
+/// buffer execution and a map expansion each a single command, and a
+/// change operator is a removal plus a text input session.
 #[derive(Debug, Default)]
 pub struct History {
-    undo: Vec<Group>,
-    redo: Vec<Group>,
+    /// The last command, as it can be reversed now.
+    last: Option<Group>,
+    /// Whether `last` is an undone command, which reversing redoes.
+    undone: bool,
     /// The command being recorded, while one is.
     open: Option<Group>,
     /// Nesting depth of [`History::begin_group`]; the outermost wins.
     depth: usize,
-    /// Whether the last change was an undo, so `u` alternates (95442).
-    last_was_undo: bool,
     /// The current line, by identity, as it was when it became current,
     /// for `U` (vi.md 121567-121569).
     original: Option<(LineId, String)>,
@@ -91,8 +93,8 @@ impl History {
         }
     }
 
-    /// End the current command's group.  One that changed nothing leaves
-    /// no entry, which `u` would otherwise consume silently.
+    /// End the current command's group.  One that changed nothing is not
+    /// a command for `u`, which reverses the last that did.
     pub fn end_group(&mut self) {
         if self.depth == 0 {
             return;
@@ -102,8 +104,14 @@ impl History {
             return;
         }
         if let Some(group) = self.open.take().filter(|g| !g.splices.is_empty()) {
-            self.undo.push(group);
+            self.settle(group);
         }
+    }
+
+    /// Make `group`, a command just done, the last command.
+    fn settle(&mut self, group: Group) {
+        self.last = Some(group);
+        self.undone = false;
     }
 
     /// Set the kind of the open group, once the command knows what it is
@@ -116,11 +124,9 @@ impl History {
 
     /// Record a change.  Outside any group it is a command by itself.
     pub(crate) fn record(&mut self, splice: Splice, cursor: Position) {
-        self.redo.clear();
-        self.last_was_undo = false;
         match &mut self.open {
             Some(group) => group.splices.push(splice),
-            None => self.undo.push(Group {
+            None => self.settle(Group {
                 splices: vec![splice],
                 entry: cursor,
                 kind: GroupKind::Vi,
@@ -154,56 +160,57 @@ impl History {
                 entry: group.entry,
                 kind: group.kind,
             };
-            self.undo.push(done);
+            self.settle(done);
         }
     }
 
-    /// The command to undo.  `u` after an undo redoes (95442), so this is
-    /// the last undone command then.
+    /// The last command, to reverse whichever way it went: `u` after an
+    /// undo redoes (95442).  Also says whether reversing it is an undo.
     pub(crate) fn take_for_toggle(&mut self) -> Result<(Group, bool)> {
         self.close_open_changes();
-        if self.last_was_undo {
-            Ok((self.take_redo()?, false))
-        } else {
-            Ok((self.take_undo()?, true))
-        }
+        let group = self.last.take().ok_or(ViError::NothingToUndo)?;
+        Ok((group, !self.undone))
     }
 
+    /// The last command, to undo; an error if it is undone already.
     pub(crate) fn take_undo(&mut self) -> Result<Group> {
         self.close_open_changes();
-        self.undo.pop().ok_or(ViError::NothingToUndo)
+        if self.undone {
+            return Err(ViError::NothingToUndo);
+        }
+        self.last.take().ok_or(ViError::NothingToUndo)
     }
 
+    /// The last command, to redo; an error unless it is undone.
     pub(crate) fn take_redo(&mut self) -> Result<Group> {
         self.close_open_changes();
-        self.redo.pop().ok_or(ViError::AtFirstChange)
+        if !self.undone {
+            return Err(ViError::AtFirstChange);
+        }
+        self.last.take().ok_or(ViError::AtFirstChange)
     }
 
-    /// File the inverse of a command just reversed: on the redo stack if
-    /// it was an undo, else back on the undo stack.
+    /// File the inverse of a command just reversed, as the last command:
+    /// undone if the reversal was an undo.
     pub(crate) fn file(&mut self, inverse: Group, was_undo: bool) {
-        if was_undo {
-            self.redo.push(inverse);
-        } else {
-            self.undo.push(inverse);
-        }
-        self.last_was_undo = was_undo;
+        self.last = Some(inverse);
+        self.undone = was_undo;
     }
 
     /// The number of changes in the last command recorded.
     #[cfg(test)]
     pub(crate) fn last_group_len(&self) -> usize {
-        self.undo.last().map_or(0, |g| g.splices.len())
+        self.last.as_ref().map_or(0, |g| g.splices.len())
     }
 
-    /// Whether there is anything to undo.
+    /// Whether there is a command to undo.
     pub fn can_undo(&self) -> bool {
-        !self.undo.is_empty()
+        self.last.is_some() && !self.undone
     }
 
-    /// Whether there is anything to redo.
+    /// Whether there is an undone command to redo.
     pub fn can_redo(&self) -> bool {
-        !self.redo.is_empty()
+        self.last.is_some() && self.undone
     }
 
     /// Note line `id` as the current line.  When it was not already, its

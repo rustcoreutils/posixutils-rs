@@ -104,6 +104,19 @@ impl ViPtySession {
         write_keys(&mut self.writer, s);
     }
 
+    /// Send raw bytes to vi.
+    fn bytes(&mut self, b: &[u8]) {
+        self.writer.write_all(b).unwrap();
+        self.writer.flush().unwrap();
+    }
+
+    /// Send signal `sig` to vi.
+    fn signal(&self, sig: libc::c_int) {
+        let pid = self.child.process_id().expect("child pid") as i32;
+        // SAFETY: kill(2) on the child this session spawned.
+        unsafe { libc::kill(pid, sig) };
+    }
+
     /// Sleep for the given number of milliseconds.
     fn sleep_ms(&self, ms: u64) {
         thread::sleep(Duration::from_millis(ms));
@@ -328,6 +341,51 @@ fn test_pty_vi_resize_survives_and_saves() {
         "vi should survive resize and save; got {:?}",
         contents
     );
+}
+
+/// A signal that interrupts vi's wait for a key does not replay the keys
+/// read before it.
+#[test]
+fn test_pty_vi_signal_does_not_replay_keys() {
+    let td = tempdir().unwrap();
+    let file_path = td.path().join("replay.txt");
+    std::fs::write(&file_path, "abcdef\n").unwrap();
+
+    let mut vi = ViPtySession::new(&file_path, 25, 80);
+    vi.sleep_ms(500);
+    vi.keys("x");
+    vi.sleep_ms(200);
+    for _ in 0..3 {
+        vi.signal(libc::SIGWINCH);
+        vi.sleep_ms(100);
+    }
+    vi.keys(":wq\r");
+    vi.wait();
+
+    let contents = std::fs::read_to_string(&file_path).unwrap();
+    assert_eq!(contents, "bcdef\n", "a signal replayed the `x`");
+}
+
+/// A signal between the bytes of one character loses neither half.
+#[test]
+fn test_pty_vi_signal_inside_a_character_keeps_it_whole() {
+    let td = tempdir().unwrap();
+    let file_path = td.path().join("utf8split.txt");
+    std::fs::write(&file_path, "x\n").unwrap();
+
+    let mut vi = ViPtySession::new(&file_path, 25, 80);
+    vi.sleep_ms(500);
+    vi.keys("i");
+    vi.bytes(&[0xc3]);
+    vi.sleep_ms(200);
+    vi.signal(libc::SIGWINCH);
+    vi.sleep_ms(200);
+    vi.bytes(&[0xa9]);
+    vi.keys("\x1b:wq\r");
+    vi.wait();
+
+    let contents = std::fs::read_to_string(&file_path).unwrap();
+    assert_eq!(contents, "\u{e9}x\n");
 }
 
 /// Test: ^C in command mode discards the partial command (count).

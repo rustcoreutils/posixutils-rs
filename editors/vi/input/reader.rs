@@ -76,8 +76,10 @@ impl InputReader {
             return Ok(b);
         }
 
-        // Read more bytes
+        // Every byte read is used: empty the buffer before a read that can
+        // fail, so a failed read does not hand back the last bytes again.
         self.pos = 0;
+        self.len = 0;
         self.len = match super::lines::read_some(&mut self.buffer) {
             Ok(n) => n,
             // A signal (SIGWINCH/SIGCONT/SIGINT) interrupted the read; surface
@@ -96,6 +98,18 @@ impl InputReader {
         let b = self.buffer[self.pos];
         self.pos += 1;
         Ok(b)
+    }
+
+    /// Return `bytes` to the front of what is still to be read.
+    fn put_back(&mut self, bytes: &[u8]) {
+        let rest = self.buffer[self.pos..self.len].to_vec();
+        let all = [bytes, &rest].concat();
+        let n = all.len().min(self.buffer.len());
+        self.buffer[..n].copy_from_slice(&all[..n]);
+        self.pos = 0;
+        self.len = n;
+        // What does not fit waits in the shared queue, in order.
+        super::lines::unread(&all[n..]);
     }
 
     /// The next byte already read, if there is one; never reads more.
@@ -211,13 +225,20 @@ impl InputReader {
             _ => return Ok(Key::Unknown),
         };
 
-        for byte in bytes.iter_mut().take(len).skip(1) {
-            *byte = self.read_byte()?;
+        for i in 1..len {
+            match self.read_byte() {
+                Ok(b) => bytes[i] = b,
+                Err(e) => {
+                    // A signal (or end of input) between the bytes of one
+                    // character: keep what was read, so the next read
+                    // starts the character over rather than losing it.
+                    self.put_back(&bytes[..i]);
+                    return Err(e);
+                }
+            }
         }
 
-        // An undecodable byte is bad input, not a reason to end the session:
-        // propagating the error unwound out of the visual loop and exited vi
-        // *without* preserving the buffer.
+        // An undecodable byte is bad input, not a reason to end the session.
         let Ok(s) = std::str::from_utf8(&bytes[..len]) else {
             return Ok(Key::Unknown);
         };

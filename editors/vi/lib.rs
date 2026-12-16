@@ -20,6 +20,7 @@ pub mod editor;
 pub mod error;
 pub mod ex;
 pub mod file;
+pub mod gap;
 pub mod input;
 pub mod maps;
 pub mod mode;

@@ -141,19 +141,27 @@ impl History {
             })
     }
 
-    /// Drop the open group's last record: the edit it saved for changed
-    /// nothing after all.
-    pub(crate) fn forget_last(&mut self) {
-        if let Some(group) = &mut self.open {
-            group.splices.pop();
-        } else {
-            self.undo.pop();
+    /// Close what the open group has recorded so far as a command of its
+    /// own, and go on recording into an empty group.  An undo inside one
+    /// command -- `u` in a map, a buffer execution or a `:g` list --
+    /// reverses the change made just before it (95442), and the open
+    /// group's changes, recorded by index, must not outlive a reversal they
+    /// did not see.
+    fn close_open_changes(&mut self) {
+        if let Some(group) = self.open.as_mut().filter(|g| !g.splices.is_empty()) {
+            let done = Group {
+                splices: std::mem::take(&mut group.splices),
+                entry: group.entry,
+                kind: group.kind,
+            };
+            self.undo.push(done);
         }
     }
 
     /// The command to undo.  `u` after an undo redoes (95442), so this is
     /// the last undone command then.
     pub(crate) fn take_for_toggle(&mut self) -> Result<(Group, bool)> {
+        self.close_open_changes();
         if self.last_was_undo {
             Ok((self.take_redo()?, false))
         } else {
@@ -162,10 +170,12 @@ impl History {
     }
 
     pub(crate) fn take_undo(&mut self) -> Result<Group> {
+        self.close_open_changes();
         self.undo.pop().ok_or(ViError::NothingToUndo)
     }
 
     pub(crate) fn take_redo(&mut self) -> Result<Group> {
+        self.close_open_changes();
         self.redo.pop().ok_or(ViError::AtFirstChange)
     }
 
@@ -178,6 +188,12 @@ impl History {
             self.undo.push(inverse);
         }
         self.last_was_undo = was_undo;
+    }
+
+    /// The number of changes in the last command recorded.
+    #[cfg(test)]
+    pub(crate) fn last_group_len(&self) -> usize {
+        self.undo.last().map_or(0, |g| g.splices.len())
     }
 
     /// Whether there is anything to undo.

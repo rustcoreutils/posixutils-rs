@@ -326,16 +326,18 @@ fn delete_chars(buffer: &mut Buffer, range: Range) -> Result<Position> {
     Ok(buffer.cursor())
 }
 
+/// The lines of `text`, `count` times over, to put in one splice.
+fn repeated_lines(text: &str, count: usize) -> Vec<crate::buffer::Line> {
+    let lines: Vec<&str> = split_lines(text).collect();
+    (0..count)
+        .flat_map(|_| lines.iter().map(|l| crate::buffer::Line::from(*l)))
+        .collect()
+}
+
 /// Put lines after current line.
 fn put_lines_after(buffer: &mut Buffer, text: &str, count: usize) -> Result<Position> {
     let after_line = buffer.cursor().line;
-
-    for _ in 0..count {
-        for (i, line) in split_lines(text).enumerate() {
-            let insert_at = after_line + i;
-            buffer.insert_line_after(insert_at, crate::buffer::Line::from(line));
-        }
-    }
+    buffer.insert_lines_after(after_line, repeated_lines(text, count));
 
     // Move to first non-blank of first inserted line
     buffer.set_line(after_line + 1);
@@ -347,13 +349,7 @@ fn put_lines_after(buffer: &mut Buffer, text: &str, count: usize) -> Result<Posi
 /// Put lines before current line.
 fn put_lines_before(buffer: &mut Buffer, text: &str, count: usize) -> Result<Position> {
     let before_line = buffer.cursor().line;
-
-    for _ in 0..count {
-        for (i, line) in split_lines(text).enumerate() {
-            let insert_at = before_line + i - 1;
-            buffer.insert_line_after(insert_at, crate::buffer::Line::from(line));
-        }
-    }
+    buffer.insert_lines_after(before_line.saturating_sub(1), repeated_lines(text, count));
 
     // Move to first non-blank of first inserted line
     buffer.set_line(before_line);
@@ -377,10 +373,8 @@ fn put_chars_after(buffer: &mut Buffer, text: &str, count: usize) -> Result<Posi
         }
     }
 
-    // Insert text
-    for _ in 0..count {
-        buffer.insert_str(text);
-    }
+    // The text, `count` times, as one insertion.
+    buffer.insert_str(&text.repeat(count));
 
     // Position on last inserted character
     let new_pos = buffer.cursor();
@@ -397,10 +391,8 @@ fn put_chars_after(buffer: &mut Buffer, text: &str, count: usize) -> Result<Posi
 fn put_chars_before(buffer: &mut Buffer, text: &str, count: usize) -> Result<Position> {
     let start_pos = buffer.cursor();
 
-    // Insert text at cursor
-    for _ in 0..count {
-        buffer.insert_str(text);
-    }
+    // The text, `count` times, as one insertion at the cursor.
+    buffer.insert_str(&text.repeat(count));
 
     // Position cursor at start of inserted text
     buffer.set_cursor(start_pos);

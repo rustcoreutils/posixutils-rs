@@ -1173,3 +1173,62 @@ fn test_put_after_last_character_goes_after_it() {
     assert_eq!(e.get_buffer_text(), "x\u{e9}\u{e9}\u{e9}\n");
     assert_eq!(e.get_cursor().column, 5);
 }
+
+// ============================================================================
+// Undo inside one command, and no-op commands
+// ============================================================================
+
+/// A `u` inside a map undoes the change the map made just before it, not
+/// the command before the map: the map's `dd` is the last change.
+#[test]
+fn test_undo_inside_a_map_undoes_the_maps_own_change() {
+    let mut editor = Editor::new_headless();
+    editor.set_buffer_text("1\n2\n3\n4\n5");
+
+    editor.execute_keys("GoX\x1b").unwrap();
+    editor.execute_keys(":map q ddu\n").unwrap();
+    editor.execute_keys("2Gq").unwrap();
+    assert_eq!(editor.get_buffer_text(), "1\n2\n3\n4\n5\nX\n");
+    // The last change was that undo, so `u` puts the `dd` back (95442).
+    editor.execute_keys("u").unwrap();
+    assert_eq!(editor.get_buffer_text(), "1\n3\n4\n5\nX\n");
+    editor.execute_keys("u").unwrap();
+    assert_eq!(editor.get_buffer_text(), "1\n2\n3\n4\n5\nX\n");
+}
+
+/// A command that changes nothing is not the last change: after `u`, a
+/// `~` on a digit leaves `u` still redoing.
+#[test]
+fn test_a_command_that_changes_nothing_keeps_the_undo_toggle() {
+    let mut editor = Editor::new_headless();
+    editor.set_buffer_text("a1b\nz");
+
+    editor.execute_keys("dd").unwrap();
+    editor.execute_keys("u").unwrap();
+    assert_eq!(editor.get_buffer_text(), "a1b\nz\n");
+    editor.execute_keys("0l~").unwrap();
+    assert_eq!(editor.get_buffer_text(), "a1b\nz\n");
+    editor.execute_keys("u").unwrap();
+    assert_eq!(editor.get_buffer_text(), "z\n");
+    editor.execute_keys(":redo\n").unwrap();
+    assert_eq!(editor.get_buffer_text(), "z\n");
+}
+
+/// Undo of a large line put is not quadratic.
+#[test]
+fn test_undo_of_a_large_put_is_fast() {
+    let text: String = (0..50_000).map(|i| format!("line {i}\n")).collect();
+    let mut editor = Editor::new_headless();
+    editor.set_buffer_text(&text);
+
+    let start = std::time::Instant::now();
+    editor.execute_keys("yGp").unwrap();
+    assert_eq!(editor.get_buffer_text().lines().count(), 100_000);
+    editor.execute_keys("u").unwrap();
+    assert_eq!(editor.get_buffer_text(), text);
+    assert!(
+        start.elapsed() < std::time::Duration::from_secs(30),
+        "took {:?}",
+        start.elapsed()
+    );
+}

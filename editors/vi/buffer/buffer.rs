@@ -149,16 +149,8 @@ impl Buffer {
         if at == end && new.is_empty() {
             return Vec::new();
         }
-        if let Some(gone) = &mut self.gone {
-            for e in &new {
-                gone.remove(&e.id);
-            }
-        }
         let added = new.len();
-        let removed = self.lines.splice(at, end, new);
-        if let Some(gone) = &mut self.gone {
-            gone.extend(removed.iter().map(|e| e.id));
-        }
+        let removed = self.store(at, end, new);
         self.history.record(
             Splice {
                 at,
@@ -168,6 +160,22 @@ impl Buffer {
             self.cursor,
         );
         self.modified = true;
+        removed
+    }
+
+    /// Replace the lines at indices `at..end` in the store, unrecorded,
+    /// keeping the set of removed lines while one is kept.  Every change to
+    /// the lines, recorded or a reversal, goes through here.
+    fn store(&mut self, at: usize, end: usize, new: Vec<Entry>) -> Vec<Entry> {
+        if let Some(gone) = &mut self.gone {
+            for e in &new {
+                gone.remove(&e.id);
+            }
+        }
+        let removed = self.lines.splice(at, end, new);
+        if let Some(gone) = &mut self.gone {
+            gone.extend(removed.iter().map(|e| e.id));
+        }
         removed
     }
 
@@ -185,24 +193,26 @@ impl Buffer {
     fn edit<R>(&mut self, idx: usize, f: impl FnOnce(&mut Line) -> R) -> Option<R> {
         let entry = self.lines.get(idx)?;
         let id = entry.id;
-        let recorded = !self.history.covers(idx, id);
-        let before = recorded.then(|| entry.clone());
-        if let Some(old) = before.clone() {
-            self.history.record(
-                Splice {
-                    at: idx,
-                    removed: vec![old],
-                    added: 1,
-                },
-                self.cursor,
-            );
-        }
+        let covered = self.history.covers(idx, id);
+        let before = (!covered).then(|| entry.clone());
         let line = &mut self.lines.get_mut(idx)?.line;
         let result = f(line);
         match before {
-            // Nothing changed after all: no record, no modification.
-            Some(old) if old.line == *line => self.history.forget_last(),
-            _ => self.modified = true,
+            // Nothing changed: not a change, for `u` or for the file.  A
+            // record made first would have cleared the redo list.
+            Some(old) if old.line == *line => {}
+            Some(old) => {
+                self.history.record(
+                    Splice {
+                        at: idx,
+                        removed: vec![old],
+                        added: 1,
+                    },
+                    self.cursor,
+                );
+                self.modified = true;
+            }
+            None => self.modified = true,
         }
         Some(result)
     }
@@ -269,7 +279,7 @@ impl Buffer {
             let at = splice.at.min(self.lines.len());
             let restored = splice.removed.len();
             put_back.extend(splice.removed.iter().map(|e| (e.id, at)));
-            let taken = self.lines.splice(at, at + splice.added, splice.removed);
+            let taken = self.store(at, at + splice.added, splice.removed);
             if restored == 0 && !taken.is_empty() {
                 let prev = at.checked_sub(1).and_then(|i| self.lines.get(i));
                 before_gap.push((prev.map(|e| e.id), at));
@@ -293,15 +303,18 @@ impl Buffer {
         self.modified = true;
 
         let line = self
-            .first_line_of(&put_back)
+            .first_index_of(&put_back)
+            .map(|i| i + 1)
             .or_else(|| {
-                before_gap
+                if before_gap.iter().any(|(id, _)| id.is_none()) {
+                    return Some(0);
+                }
+                let prev: Vec<(LineId, usize)> = before_gap
                     .iter()
-                    .filter_map(|&(id, hint)| match id {
-                        Some(id) => self.index_of(id, hint).map(|i| i + 1),
-                        None => Some(0),
-                    })
-                    .min()
+                    .filter_map(|&(id, at)| Some((id?, at)))
+                    .collect();
+                // The line before the gap is line (its index + 1).
+                self.first_index_of(&prev).map(|i| i + 1)
             })
             .unwrap_or(1);
         let report = UndoReport {
@@ -322,20 +335,18 @@ impl Buffer {
         report
     }
 
-    /// The lowest line number among `ids` (each with a hint of where it
-    /// is) that still exist.
-    fn first_line_of(&self, ids: &[(LineId, usize)]) -> Option<usize> {
-        if ids.len() <= 64 {
+    /// The lowest index among `ids` (each with a hint of where it is) that
+    /// still exist.  A few are looked for from their hints; many, in one
+    /// pass over the buffer, since a line a later reversal removed is
+    /// looked for everywhere.
+    fn first_index_of(&self, ids: &[(LineId, usize)]) -> Option<usize> {
+        if ids.len() <= 16 {
             ids.iter()
                 .filter_map(|&(id, hint)| self.index_of(id, hint))
                 .min()
-                .map(|i| i + 1)
         } else {
             let set: HashSet<LineId> = ids.iter().map(|&(id, _)| id).collect();
-            self.lines
-                .iter()
-                .position(|e| set.contains(&e.id))
-                .map(|i| i + 1)
+            self.lines.iter().position(|e| set.contains(&e.id))
         }
     }
 
@@ -627,15 +638,40 @@ impl Buffer {
         }
     }
 
-    /// Insert a string at the cursor position.
+    /// Insert a string at the cursor position, leaving the cursor after
+    /// it.  One edit of the cursor line, and one splice for the lines a
+    /// newline in `s` makes, however long `s` is.
     pub fn insert_str(&mut self, s: &str) {
-        for c in s.chars() {
-            if c == '\n' {
-                self.insert_newline();
-            } else {
-                self.insert_char(c);
-            }
+        if s.is_empty() {
+            return;
         }
+        self.ensure_a_line();
+        let idx = self.cursor.line - 1;
+        let col = self.cursor.column;
+        let mut parts = s.split('\n');
+        let first = parts.next().unwrap_or_default();
+        let rest: Vec<&str> = parts.collect();
+        let Some(last) = rest.last() else {
+            if self.edit(idx, |l| l.insert_str(col, first)).is_some() {
+                self.cursor.column += first.len();
+            }
+            return;
+        };
+        let column = last.len();
+        let Some(tail) = self.edit(idx, |l| {
+            let tail = l.split_off(col);
+            l.push_str(first);
+            tail
+        }) else {
+            return;
+        };
+        let count = rest.len();
+        let mut new: Vec<Line> = rest.iter().map(|t| Line::from(*t)).collect();
+        if let Some(end) = new.last_mut() {
+            end.insert_str(column, tail.content());
+        }
+        self.splice_lines(idx + 1, idx + 1, new);
+        self.cursor = Position::new(idx + 1 + count, column);
     }
 
     /// Insert a newline at the cursor, splitting the line.
@@ -1240,6 +1276,51 @@ mod tests {
         let report = buf.undo().unwrap();
         assert_eq!(report.changed_column, Some(2));
         assert_eq!(buf.cursor(), Position::new(1, 2));
+    }
+
+    /// A group of many separate insertions undoes in linear time and
+    /// leaves the cursor before the gap.
+    #[test]
+    fn test_undo_of_many_insertions_is_not_quadratic() {
+        let text: String = (0..40_000).map(|i| format!("{i}\n")).collect();
+        let mut buf = Buffer::from_text(&text);
+        let start = std::time::Instant::now();
+        buf.begin_group(GroupKind::Vi);
+        for i in 0..40_000 {
+            buf.insert_line_after(1 + i, Line::from("x"));
+        }
+        buf.end_group();
+        buf.undo().unwrap();
+        assert_eq!(buf.to_string(), text);
+        assert_eq!(buf.cursor().line, 1);
+        assert!(start.elapsed() < std::time::Duration::from_secs(20));
+    }
+
+    /// Inserting text with newlines into a line is one edit and one
+    /// splice, not one saved copy of the line per character.
+    #[test]
+    fn test_insert_str_is_one_edit_and_one_splice() {
+        let mut buf = Buffer::from_text("headTAIL");
+        buf.set_cursor(Position::new(1, 4));
+        buf.begin_group(GroupKind::Vi);
+        buf.insert_str("a\nb\nc");
+        buf.end_group();
+        assert_eq!(buf.to_string(), "heada\nb\ncTAIL\n");
+        assert_eq!(buf.cursor(), Position::new(3, 1));
+        assert!(buf.history.last_group_len() <= 2);
+        buf.undo().unwrap();
+        assert_eq!(buf.to_string(), "headTAIL\n");
+
+        let mut buf = Buffer::from_text("ab");
+        buf.set_cursor(Position::new(1, 1));
+        buf.insert_str("XY");
+        assert_eq!(buf.to_string(), "aXYb\n");
+        assert_eq!(buf.cursor(), Position::new(1, 3));
+
+        let mut buf = Buffer::new();
+        buf.insert_str("p\nq");
+        assert_eq!(buf.to_string(), "p\nq\n");
+        assert_eq!(buf.cursor(), Position::new(2, 1));
     }
 
     #[test]

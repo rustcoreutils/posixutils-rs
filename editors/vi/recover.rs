@@ -342,6 +342,10 @@ fn now_secs() -> u64 {
 pub struct Session {
     file: Option<(Rc<RecoverDir>, CString)>,
     kept: bool,
+    /// The file, open and locked while this session has it: a running
+    /// editor's file is not one to recover (see [`in_use`]).  The lock
+    /// goes with the process, however it ends.
+    lock: Option<File>,
 }
 
 impl Session {
@@ -370,6 +374,9 @@ impl Session {
                 Err(e) => return Err(e),
             }
         };
+        // Locked before it takes the name, so the name is never unlocked.
+        // Where there are no locks, it is not.
+        let _ = lock(&f, libc::LOCK_EX);
         let written = write_snapshot(&mut f, key.as_deref(), text).and_then(|()| {
             // SAFETY: both names are in the directory the descriptor holds.
             let r = unsafe {
@@ -390,6 +397,7 @@ impl Session {
             dir.unlink(&tmp);
             return Err(e);
         }
+        self.lock = Some(f);
         Ok(dir.path_of(name))
     }
 
@@ -403,6 +411,7 @@ impl Session {
         if let Some((dir, name)) = self.file.take() {
             dir.unlink(&name);
         }
+        self.lock = None;
         self.kept = false;
     }
 
@@ -414,6 +423,8 @@ impl Session {
                 dir.unlink(&name);
             }
         }
+        // A kept file is anyone's to recover now.
+        self.lock = None;
         self.kept = false;
     }
 
@@ -421,6 +432,11 @@ impl Session {
     /// buffer is written, so that it is not lost before.
     pub fn adopt(&mut self, info: &RecoverInfo) {
         self.retire();
+        self.lock = info
+            .dir
+            .open(&info.name)
+            .ok()
+            .filter(|f| lock(f, libc::LOCK_EX).is_ok());
         self.file = Some((Rc::clone(&info.dir), info.name.clone()));
         self.kept = true;
     }
@@ -439,6 +455,25 @@ impl Drop for Session {
             self.retire();
         }
     }
+}
+
+/// Lock `f` (`flock`, `op`), without waiting.
+fn lock(f: &File, op: libc::c_int) -> io::Result<()> {
+    // SAFETY: flock on an open descriptor.
+    if unsafe { libc::flock(f.as_raw_fd(), op | libc::LOCK_NB) } == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+/// Whether `name` is the file of an editor still running, which holds it
+/// locked: its buffer is not lost, and not to be taken from under it.  On
+/// a file system with no locks, no file is.
+fn in_use(dir: &RecoverDir, name: &CStr) -> bool {
+    dir.open(name).is_ok_and(|f| {
+        lock(&f, libc::LOCK_SH).is_err_and(|e| e.kind() == io::ErrorKind::WouldBlock)
+    })
 }
 
 /// A name for a new session's recovery file, for the file `orig`: unique
@@ -600,7 +635,7 @@ pub fn list(base: &str) -> Vec<RecoverInfo> {
         return out;
     };
     for name in dir.names().unwrap_or_default() {
-        if name.to_bytes().starts_with(b"recover.") {
+        if name.to_bytes().starts_with(b"recover.") && !in_use(&dir, &name) {
             if let Ok(info) = read_header(&dir, &name) {
                 out.push(info);
             }

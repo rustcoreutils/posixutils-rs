@@ -287,3 +287,52 @@ fn test_recovery_survives_a_session_that_does_not_write() {
     let (out, _, _) = run(d.path(), &["-r"], "");
     assert!(out.contains("No files to recover"), "{out}");
 }
+
+/// Whether a recovery file is anywhere under `dir`.
+fn has_recovery_file(dir: &Path) -> bool {
+    fs::read_dir(dir).unwrap().flatten().any(|e| {
+        let path = e.path();
+        if path.is_dir() {
+            has_recovery_file(&path)
+        } else {
+            e.file_name().to_string_lossy().starts_with("recover.")
+        }
+    })
+}
+
+/// The recovery file of an editor still running is its own, not one to
+/// recover: `-r` neither lists nor takes it, until that editor is gone.
+#[test]
+fn test_a_running_sessions_file_is_not_recoverable() {
+    let d = with_file("a\n");
+    let mut live = Command::new(get_binary_path("ex"))
+        .args(["-s", "f"])
+        .current_dir(d.path())
+        .env("HOME", d.path())
+        .env("TMPDIR", d.path())
+        .env_remove("EXINIT")
+        .env_remove("USER")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut stdin = live.stdin.take().unwrap();
+    stdin.write_all(b"s/a/LIVE/\npreserve\n").unwrap();
+    let start = std::time::Instant::now();
+    while !has_recovery_file(d.path()) {
+        assert!(start.elapsed().as_secs() < 10, "no recovery file");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+
+    let (out, _, _) = run(d.path(), &["-r"], "");
+    assert!(out.contains("No files to recover"), "{out}");
+    let (out, _, _) = run(d.path(), &["-s", "-r", "f"], "%p\nq!\n");
+    assert_eq!(out, "a\n", "took the running session's file");
+
+    stdin.write_all(b"q\n").unwrap();
+    drop(stdin);
+    assert!(live.wait().unwrap().success());
+    let (out, _, _) = run(d.path(), &["-s", "-r", "f"], "%p\nq!\n");
+    assert_eq!(out, "LIVE\n");
+}

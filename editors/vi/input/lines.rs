@@ -116,8 +116,8 @@ pub fn read_some(chunk: &mut [u8]) -> io::Result<usize> {
 }
 
 /// Whether input arrives within `timeout_ms`: bytes already queued, or
-/// standard input readable.  Reads nothing, and a signal ends the wait
-/// as if nothing came.
+/// standard input readable.  Reads nothing.  A signal ends the wait as if
+/// input came, so the caller goes on to the read that reports it.
 pub fn input_ready(timeout_ms: i32) -> bool {
     {
         let p = pending();
@@ -125,13 +125,25 @@ pub fn input_ready(timeout_ms: i32) -> bool {
             return true;
         }
     }
-    let mut fd = libc::pollfd {
-        fd: libc::STDIN_FILENO,
-        events: libc::POLLIN,
-        revents: 0,
-    };
-    // SAFETY: one initialised pollfd.
-    unsafe { libc::poll(&mut fd, 1, timeout_ms) > 0 }
+    // A signal ends the wait too, whether it came before the poll (its byte
+    // waits in the wake pipe, left there for the read that follows to
+    // report) or during it.
+    let wake = crate::signals::wake_fd();
+    let mut fds = [
+        libc::pollfd {
+            fd: libc::STDIN_FILENO,
+            events: libc::POLLIN,
+            revents: 0,
+        },
+        libc::pollfd {
+            fd: wake,
+            events: libc::POLLIN,
+            revents: 0,
+        },
+    ];
+    let count = if wake >= 0 { 2 } else { 1 };
+    // SAFETY: `fds` holds `count` initialised entries.
+    unsafe { libc::poll(fds.as_mut_ptr(), count, timeout_ms) != 0 }
 }
 
 /// Give back `bytes`, read but not used, to be read again first.

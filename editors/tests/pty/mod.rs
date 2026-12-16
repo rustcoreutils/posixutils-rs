@@ -27,19 +27,25 @@ fn write_keys<W: Write>(w: &mut W, s: &str) {
     w.flush().unwrap();
 }
 
-/// Spawn a detached thread to continuously drain output from reader.
-/// The thread runs until the reader returns EOF or error.
-fn spawn_reader_drain<R: Read + Send + 'static>(mut reader: R) {
+/// Everything vi wrote to the terminal so far.
+type Screen = std::sync::Arc<std::sync::Mutex<Vec<u8>>>;
+
+/// Spawn a detached thread to continuously drain output from reader, so vi
+/// never blocks writing.  The thread runs until the reader returns EOF or
+/// error, and keeps what it reads in the `Screen` returned.
+fn spawn_reader_drain<R: Read + Send + 'static>(mut reader: R) -> Screen {
+    let screen = Screen::default();
+    let kept = screen.clone();
     thread::spawn(move || {
         let mut buf = [0u8; 4096];
         loop {
             match reader.read(&mut buf) {
-                Ok(0) => break, // EOF
-                Ok(_) => {}     // Discard output
-                Err(_) => break,
+                Ok(0) | Err(_) => break,
+                Ok(n) => kept.lock().unwrap().extend_from_slice(&buf[..n]),
             }
         }
     });
+    screen
 }
 
 /// Wait for child process to exit with timeout; returns whether it did.
@@ -64,6 +70,7 @@ fn wait_with_timeout(
 struct ViPtySession {
     child: Box<dyn portable_pty::Child + Send + Sync>,
     writer: Box<dyn Write + Send>,
+    screen: Screen,
 }
 
 impl ViPtySession {
@@ -121,10 +128,14 @@ impl ViPtySession {
         drop(pair.slave);
 
         let reader = pair.master.try_clone_reader().unwrap();
-        spawn_reader_drain(reader);
+        let screen = spawn_reader_drain(reader);
         let writer = pair.master.take_writer().unwrap();
 
-        Self { child, writer }
+        Self {
+            child,
+            writer,
+            screen,
+        }
     }
 
     /// Send key sequence to vi.
@@ -143,6 +154,12 @@ impl ViPtySession {
         let pid = self.child.process_id().expect("child pid") as i32;
         // SAFETY: kill(2) on the child this session spawned.
         unsafe { libc::kill(pid, sig) };
+    }
+
+    /// Whether vi has written `text` to the terminal.
+    fn shown(&self, text: &str) -> bool {
+        let screen = self.screen.lock().unwrap();
+        screen.windows(text.len()).any(|w| w == text.as_bytes())
     }
 
     /// Sleep for the given number of milliseconds.
@@ -604,6 +621,39 @@ fn test_pty_vi_pause_saves_for_recovery() {
     vi.wait();
     assert_eq!(std::fs::read_to_string(&path).unwrap(), "original\n");
     assert_eq!(recovered(td.path(), &path), "recovered me\n");
+}
+
+/// A save for recovery that fails says so, on the screen, at once.
+#[test]
+fn test_pty_vi_failed_recovery_save_is_shown() {
+    let (td, path) = fixture("idle.txt", "original\n");
+    let mut vi = ViPtySession::with_tmpdir(&path, td.path());
+    vi.sleep_ms(500);
+    vi.keys(":set directory=/nonexistent/dir\rx");
+    vi.sleep_ms(4800);
+    let shown = vi.shown("cannot save for recovery");
+    vi.keys(":q!\r");
+    assert!(vi.wait());
+    assert!(shown, "the failure was not shown");
+}
+
+/// A signal that comes while vi is busy with a command is acted on as soon
+/// as the command is done, not after the pause that saves for recovery.
+#[test]
+fn test_pty_vi_signal_while_busy_is_not_delayed() {
+    let (td, path) = fixture("busy.txt", "abc\n");
+    let mut vi = ViPtySession::with_tmpdir(&path, td.path());
+    vi.sleep_ms(500);
+    vi.keys("x:r !sleep 1\r");
+    vi.sleep_ms(300);
+    vi.signal(libc::SIGTERM);
+    let start = std::time::Instant::now();
+    assert!(vi.wait());
+    assert!(
+        start.elapsed() < Duration::from_millis(2500),
+        "took {:?}",
+        start.elapsed()
+    );
 }
 
 /// Typing without a pause is saved for recovery too, every so many

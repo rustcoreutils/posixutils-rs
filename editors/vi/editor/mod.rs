@@ -1130,7 +1130,9 @@ impl Editor {
             }
             // The prompt first: the user may be some time answering it.
             if stdin_is_tty {
-                self.snapshot_when_idle(false);
+                if let Some(e) = self.snapshot_when_idle(false) {
+                    crate::bytes::eprintln(&e);
+                }
             }
 
             // Read a line of input
@@ -1300,7 +1302,12 @@ impl Editor {
             self.terminal.set_signal_keys(!literal)?;
             // After the terminal is set for the next key: it may be typed
             // during the wait.
-            self.snapshot_when_idle(reader.has_buffered() || self.input.has_queued());
+            if let Some(e) =
+                self.snapshot_when_idle(reader.has_buffered() || self.input.has_queued())
+            {
+                self.set_error(&e);
+                self.refresh_screen()?;
+            }
 
             match reader.read_key() {
                 Ok(key) => self.handle_key(key),
@@ -4875,18 +4882,21 @@ impl Editor {
     /// pauses -- no input for `SNAPSHOT_IDLE_MS` -- or after many changes
     /// with no pause, so a crash, a kill or a lost terminal costs little.
     /// `queued`: keys are already waiting, so there is no pause yet.
-    fn snapshot_when_idle(&mut self, queued: bool) {
+    /// Returns why a save failed, for the caller to show at once: the user
+    /// must know the work is not safe.
+    fn snapshot_when_idle(&mut self, queued: bool) -> Option<String> {
         if queued || !self.snapshot_stale() {
-            return;
+            return None;
         }
         let behind = self.buffer.changes().saturating_sub(self.snapshot_changes);
         // A big buffer takes longer to save: more changes between saves.
         let bound = SNAPSHOT_CHANGES.max(self.buffer.line_count() as u64 / 50);
         if behind >= bound || !crate::input::lines::input_ready(SNAPSHOT_IDLE_MS) {
             if let Err(e) = self.snapshot() {
-                self.set_error(&format!("cannot save for recovery: {e}"));
+                return Some(format!("cannot save for recovery: {e}"));
             }
         }
+        None
     }
 
     /// Execute :cd command - change directory.

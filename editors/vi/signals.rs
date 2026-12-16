@@ -56,6 +56,12 @@ fn make_wake_pipe() {
     WAKE_WRITE.store(fds[1], Ordering::SeqCst);
 }
 
+/// The read end of the pipe a signal handler writes a byte to, so a poll
+/// on it wakes; -1 before the handlers are installed.
+pub fn wake_fd() -> libc::c_int {
+    WAKE_READ.load(Ordering::SeqCst)
+}
+
 /// Wait until standard input can be read (`Ok`) or a signal has come since
 /// the last wait (`Err` of kind `Interrupted`).
 pub fn wait_for_input() -> std::io::Result<()> {

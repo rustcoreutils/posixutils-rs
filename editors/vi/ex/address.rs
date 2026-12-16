@@ -154,47 +154,15 @@ impl Address {
             }
             Address::SearchForward { pattern, compiled } => {
                 let regex = ctx.compile(pattern, compiled)?;
-                for line_num in (current + 1)..=buffer.line_count() {
-                    if let Some(line) = buffer.line(line_num) {
-                        if regex.is_match(line.content()) {
-                            return Ok(line_num);
-                        }
-                    }
-                }
-                // Wrap around, if wrapscan allows
-                let wrap = if ctx.wrapscan { 1..current } else { 1..1 };
-                for line_num in wrap {
-                    if let Some(line) = buffer.line(line_num) {
-                        if regex.is_match(line.content()) {
-                            return Ok(line_num);
-                        }
-                    }
-                }
-                Err(ViError::PatternNotFound(pattern.clone()))
+                search_order(current, buffer.line_count(), true, ctx.wrapscan)
+                    .find(|&n| buffer.line(n).is_some_and(|l| regex.is_match(l.content())))
+                    .ok_or_else(|| ViError::PatternNotFound(pattern.clone()))
             }
             Address::SearchBackward { pattern, compiled } => {
                 let regex = ctx.compile(pattern, compiled)?;
-                for line_num in (1..current).rev() {
-                    if let Some(line) = buffer.line(line_num) {
-                        if regex.is_match(line.content()) {
-                            return Ok(line_num);
-                        }
-                    }
-                }
-                // Wrap around, if wrapscan allows
-                let wrap = if ctx.wrapscan {
-                    current + 1..buffer.line_count() + 1
-                } else {
-                    1..1
-                };
-                for line_num in wrap.rev() {
-                    if let Some(line) = buffer.line(line_num) {
-                        if regex.is_match(line.content()) {
-                            return Ok(line_num);
-                        }
-                    }
-                }
-                Err(ViError::PatternNotFound(pattern.clone()))
+                search_order(current, buffer.line_count(), false, ctx.wrapscan)
+                    .find(|&n| buffer.line(n).is_some_and(|l| regex.is_match(l.content())))
+                    .ok_or_else(|| ViError::PatternNotFound(pattern.clone()))
             }
             Address::Mark(c) => {
                 // `''` is the previous-context mark.
@@ -209,6 +177,27 @@ impl Address {
                 offset_line(base.resolve(ctx)?, *offset, buffer.line_count())
             }
         }
+    }
+}
+
+/// The lines a search address looks at, in order, from line `current` of
+/// `last`: forward from the line after it to the end, or backward from the
+/// line before it to the start, and with `wrap` (the wrapscan option) on
+/// round from the other end up to and including the current line (POSIX
+/// ex, Addressing in ex).
+fn search_order(
+    current: usize,
+    last: usize,
+    forward: bool,
+    wrap: bool,
+) -> Box<dyn Iterator<Item = usize>> {
+    let current = current.min(last);
+    let wrapped = if wrap { current } else { 0 };
+    if forward {
+        Box::new((current + 1..=last).chain(1..=wrapped))
+    } else {
+        let wrapped = if wrap { current.max(1) } else { last + 1 };
+        Box::new((1..current).rev().chain((wrapped..=last).rev()))
     }
 }
 
@@ -631,6 +620,19 @@ pub fn parse_address_range(input: &str) -> (AddressRange, &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_search_order_wraps_to_the_current_line() {
+        let order = |cur, last, fwd, wrap| search_order(cur, last, fwd, wrap).collect::<Vec<_>>();
+        assert_eq!(order(2, 4, true, true), [3, 4, 1, 2]);
+        assert_eq!(order(2, 4, true, false), [3, 4]);
+        assert_eq!(order(2, 4, false, true), [1, 4, 3, 2]);
+        assert_eq!(order(2, 4, false, false), [1]);
+        assert_eq!(order(4, 4, true, true), [1, 2, 3, 4]);
+        assert_eq!(order(1, 1, false, true), [1]);
+        assert!(order(0, 0, true, true).is_empty());
+        assert!(order(0, 0, false, true).is_empty());
+    }
 
     #[test]
     fn test_parse_current() {

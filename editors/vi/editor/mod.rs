@@ -3862,16 +3862,7 @@ impl Editor {
                 files,
                 command,
             } => {
-                // "an error, unless the file is successfully written as
-                // specified by the autowrite option".
-                if !force && self.buffer.is_modified() {
-                    if self.options.autowrite {
-                        let lines = self.write_line_range(&crate::ex::AddressRange::empty())?;
-                        self.write(None, lines, false, false)?;
-                    } else {
-                        return Err(ViError::FileModified);
-                    }
-                }
+                self.autowrite_or_refuse(force)?;
                 let path = if files.is_empty() {
                     self.files.next_file()?
                 } else {
@@ -3885,17 +3876,13 @@ impl Editor {
                 Ok(ExResult::Continue)
             }
             ExCommand::Previous { force } => {
-                if !force && self.buffer.is_modified() {
-                    return Err(ViError::FileModified);
-                }
+                self.autowrite_or_refuse(force)?;
                 let path = self.files.prev_file()?;
                 self.open(&crate::bytes::from_path(&path))?;
                 Ok(ExResult::Continue)
             }
             ExCommand::Rewind { force } => {
-                if !force && self.buffer.is_modified() {
-                    return Err(ViError::FileModified);
-                }
+                self.autowrite_or_refuse(force)?;
                 let path = self.files.rewind()?;
                 self.open(&crate::bytes::from_path(&path))?;
                 Ok(ExResult::Continue)
@@ -3946,6 +3933,9 @@ impl Editor {
                 env!("CARGO_PKG_DESCRIPTION")
             ))),
             ExCommand::Shell { command } => {
+                // `!` here is the command, not a force: it cannot prevent
+                // the write (POSIX ex, autowrite).
+                self.autowrite(false)?;
                 self.execute_shell_command(&command)?;
                 Ok(ExResult::Continue)
             }
@@ -4918,6 +4908,28 @@ impl Editor {
         Ok(())
     }
 
+    /// With the `autowrite` option set, write a buffer modified since its
+    /// last complete write, as `:w` with no arguments would, unless the
+    /// command was forced; a failed write fails the command (POSIX ex,
+    /// autowrite).  For the commands it affects (`next`, `rewind`, `tag`,
+    /// `suspend`, `!` with no range).
+    fn autowrite(&mut self, force: bool) -> Result<()> {
+        if !force && self.options.autowrite && self.buffer.is_modified() {
+            self.write(None, None, false, false)?;
+        }
+        Ok(())
+    }
+
+    /// For a command that gives up the buffer: a modified one is an error
+    /// unless forced, or written by [`Self::autowrite`].
+    fn autowrite_or_refuse(&mut self, force: bool) -> Result<()> {
+        self.autowrite(force)?;
+        if !force && self.buffer.is_modified() {
+            return Err(ViError::FileModified);
+        }
+        Ok(())
+    }
+
     /// Execute :suspend or :stop command - suspend the editor.
     /// `su[spend][!]`.
     ///
@@ -4931,10 +4943,7 @@ impl Editor {
             self.set_message("suspend: no job control in the invoking shell");
             return Ok(());
         }
-        if !force && self.options.autowrite && self.buffer.is_modified() {
-            let lines = self.write_line_range(&crate::ex::AddressRange::empty())?;
-            self.write(None, lines, false, false)?;
-        }
+        self.autowrite(force)?;
 
         // The whole process group stops, as for a typed suspend
         // character, so a wrapper (`git commit`, `sudo vi`) stops with it
@@ -6014,9 +6023,7 @@ impl Editor {
             // Only replacing the buffer with another file
             // refuses a modified one, and `!` overrides that.  A tag in the
             // current file just moves the cursor, modified or not.
-            if !force && self.buffer.is_modified() {
-                return Err(ViError::FileModified);
-            }
+            self.autowrite_or_refuse(force)?;
             self.open(&m.file)?;
         }
 
@@ -6092,8 +6099,8 @@ impl Editor {
         // Refuse before popping, so `:w` and a second `:pop` still work. This
         // is the one failure the user can recover from; every other one below
         // discards the entry.
-        if !same_file && self.buffer.is_modified() {
-            return Err(ViError::FileModified);
+        if !same_file {
+            self.autowrite_or_refuse(false)?;
         }
 
         // Pop before opening. If the file has been deleted since the jump, the

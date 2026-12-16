@@ -1768,3 +1768,57 @@ fn ex_invoked_by_non_utf8_name() {
         .unwrap();
     assert!(output.status.success(), "{output:?}");
 }
+
+/// `rewind`, `!` with no range and `tag` write a modified buffer first
+/// when `autowrite` is set (POSIX ex, autowrite); `!` appended to
+/// `rewind` prevents the write, and to `!` cannot.
+#[test]
+fn test_ex_autowrite_commands() {
+    let dir = TempDir::new().unwrap();
+    let a = dir.path().join("a.txt");
+    let b = dir.path().join("b.txt");
+    let path = |p: &std::path::Path| p.to_string_lossy().to_string();
+    let reset = || {
+        fs::write(&a, "AAA\n").unwrap();
+        fs::write(&b, "BBB\n").unwrap();
+    };
+
+    reset();
+    let (out, err) = ex_output(
+        &["-s", &path(&a), &path(&b)],
+        "n\nset autowrite\ns/B/X/\nrew\n1,$p\nq!\n",
+    );
+    assert_eq!(out, "AAA\n", "{err}");
+    assert_eq!(fs::read_to_string(&b).unwrap(), "XBB\n");
+
+    reset();
+    ex_output(
+        &["-s", &path(&a), &path(&b)],
+        "n\nset autowrite\ns/B/X/\nrew!\nq!\n",
+    );
+    assert_eq!(fs::read_to_string(&b).unwrap(), "BBB\n", "rew! wrote");
+
+    reset();
+    ex_output(&["-s", &path(&a)], "set autowrite\ns/A/X/\n!true\nq!\n");
+    assert_eq!(fs::read_to_string(&a).unwrap(), "XAA\n", "! did not write");
+
+    reset();
+    fs::write(
+        dir.path().join("tags"),
+        format!("tb\t{}\t/BBB/\n", path(&b)),
+    )
+    .unwrap();
+    let (out, err) = ex_output(
+        &["-s", &path(&a)],
+        &format!(
+            "set autowrite tags={}\ns/A/X/\ntag tb\n.p\nq!\n",
+            path(&dir.path().join("tags"))
+        ),
+    );
+    assert_eq!(out, "BBB\n", "{err}");
+    assert_eq!(
+        fs::read_to_string(&a).unwrap(),
+        "XAA\n",
+        "tag did not write"
+    );
+}

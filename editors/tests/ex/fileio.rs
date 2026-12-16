@@ -416,3 +416,39 @@ fn test_ex_write_past_the_file_size_limit() {
         }
     }
 }
+
+/// The edit file a symbolic link to a file not there yet: `w` creates the
+/// file through the link, as it always did.
+#[test]
+fn test_ex_write_through_a_dangling_symlink() {
+    let dir = TempDir::new().unwrap();
+    std::os::unix::fs::symlink("target.txt", dir.path().join("link")).unwrap();
+    let mut child = Command::new(get_binary_path("ex"))
+        .args(["-s", "link"])
+        .current_dir(dir.path())
+        .env("TMPDIR", dir.path())
+        .env_remove("USER")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"a\nX\n.\nw\nq\n")
+        .unwrap();
+    let start = std::time::Instant::now();
+    while child.try_wait().unwrap().is_none() {
+        if start.elapsed() > std::time::Duration::from_secs(10) {
+            let _ = child.kill();
+            panic!("`w` through a dangling link hung");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert_eq!(
+        fs::read_to_string(dir.path().join("target.txt")).unwrap(),
+        "X\n"
+    );
+}

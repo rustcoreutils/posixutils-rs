@@ -5328,7 +5328,18 @@ impl Editor {
         if is_current && !append && self.snapshot_stale() {
             let _ = self.snapshot();
         }
-        let written = write_lines(&self.buffer, &path, lines, append, expect)?;
+        let written = match write_lines(&self.buffer, &path, lines, append, expect) {
+            Ok(written) => written,
+            Err(e @ ViError::WriteIncomplete(..)) if is_current => {
+                // The edit file may now be part new, part old: the buffer
+                // is the only whole copy.  Modified, so that a quit refuses;
+                // saved for recovery, whatever the last snapshot was.
+                self.buffer.mark_modified();
+                let _ = self.snapshot();
+                return Err(e);
+            }
+            Err(e) => return Err(e),
+        };
         if is_current {
             self.disk = Some((path.clone(), Some(written.stamp)));
         }

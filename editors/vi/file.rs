@@ -341,21 +341,26 @@ pub fn write_lines(
     if regular && !append {
         reserve(&file, length)?;
     }
-    let mut writer = BufWriter::new(&file);
-    let mut count = 0;
-    for line in lines() {
-        writer.write_all(&line)?;
-        writer.write_all(b"\n")?;
-        count += 1;
-    }
-    writer.flush()?;
-    drop(writer);
-    if regular {
-        if !append {
-            file.set_len(length)?;
+    // From here on, a failure may leave the file part written.
+    let count = (|| -> std::io::Result<usize> {
+        let mut writer = BufWriter::new(&file);
+        let mut count = 0;
+        for line in lines() {
+            writer.write_all(&line)?;
+            writer.write_all(b"\n")?;
+            count += 1;
         }
-        file.sync_all()?;
-    }
+        writer.flush()?;
+        drop(writer);
+        if regular {
+            if !append {
+                file.set_len(length)?;
+            }
+            file.sync_all()?;
+        }
+        Ok(count)
+    })()
+    .map_err(|e| ViError::WriteIncomplete(path.display().to_string(), e))?;
     Ok(Written {
         stats: WriteStats {
             lines: count,
@@ -373,6 +378,9 @@ fn open_for_write(path: &Path, append: bool, expect: Expect) -> Result<File> {
     let mut options = OpenOptions::new();
     options.write(true).append(append);
     let changed = || ViError::FileChanged(path.display().to_string());
+    // Set when a name is there to O_EXCL but not to a plain open: a
+    // symbolic link to a file that does not exist.
+    let mut dangling = false;
     loop {
         // An existing file first, so that one created here is known to
         // be new: then nothing else can have put it there.
@@ -392,10 +400,17 @@ fn open_for_write(path: &Path, append: bool, expect: Expect) -> Result<File> {
             // The file vi read is gone: it was removed or renamed.
             return Err(changed());
         }
+        if dangling {
+            // Create the file the link names, through the link.
+            return Ok(options.clone().create(true).open(path)?);
+        }
         match options.clone().create_new(true).open(path) {
             Ok(file) => return Ok(file),
-            // Created by something else between the two opens: look again.
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            // Created by something else between the two opens, or a link
+            // to nothing (O_EXCL never follows one): look again.
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                dangling = std::fs::symlink_metadata(path).is_ok_and(|m| m.is_symlink());
+            }
             Err(e) => return Err(e.into()),
         }
     }
@@ -412,8 +427,15 @@ fn reserve(file: &File, length: u64) -> Result<()> {
             return Err(ViError::Io(std::io::ErrorKind::FileTooLarge.into()));
         };
         if length > 0 {
-            // SAFETY: an open descriptor; posix_fallocate returns an errno.
-            let err = unsafe { libc::posix_fallocate(file.as_raw_fd(), 0, length) };
+            let err = loop {
+                // SAFETY: an open descriptor; posix_fallocate returns an
+                // errno.
+                match unsafe { libc::posix_fallocate(file.as_raw_fd(), 0, length) } {
+                    // A signal came: it is the editor's to act on later.
+                    libc::EINTR => continue,
+                    err => break err,
+                }
+            };
             match err {
                 0 => {}
                 // No reservation on this file system: write without one.

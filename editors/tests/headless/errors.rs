@@ -169,3 +169,24 @@ fn test_counted_change_to_end_from_an_empty_line() {
     editor.execute_keys("CX\x1b");
     assert_eq!(editor.get_buffer_text(), "X\nfoo\n");
 }
+
+/// A write of the edit file that fails part way leaves the buffer
+/// modified, even one that was not: the file may be damaged, and the
+/// buffer is the only whole copy.  (`/dev/full` fails every write.)
+#[cfg(target_os = "linux")]
+#[test]
+fn test_a_failed_write_leaves_the_buffer_modified() {
+    // Never read /dev/full: it reads as endless zeros.  Name it as the edit
+    // file, and leave the buffer unmodified by a complete write elsewhere.
+    let mut editor = Editor::new_headless();
+    editor.set_buffer_text("text");
+    editor.execute_keys(":f /dev/full\r:w! /dev/null\r");
+    editor.execute_keys(":q\r");
+    assert!(editor.should_quit(), "the buffer was not left unmodified");
+    let mut editor = Editor::new_headless();
+    editor.set_buffer_text("text");
+    editor.execute_keys(":f /dev/full\r:w! /dev/null\r:w!\r");
+    assert!(editor.is_error_message());
+    editor.execute_keys(":q\r");
+    assert!(!editor.should_quit(), "`:q` lost the buffer");
+}

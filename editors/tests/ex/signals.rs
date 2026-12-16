@@ -33,6 +33,7 @@ fn signal_while_reading(
     let dir = TempDir::new().unwrap();
     fs::write(dir.path().join("f"), content).unwrap();
     let mut child = Command::new(get_binary_path("ex"))
+        .env_remove("USER")
         .args(["-s", "f"])
         .current_dir(dir.path())
         .env("HOME", dir.path())
@@ -139,6 +140,7 @@ fn test_suspend_without_job_control_does_not_stop() {
     let dir = TempDir::new().unwrap();
     fs::write(dir.path().join("f"), "a\n").unwrap();
     let mut cmd = Command::new(get_binary_path("ex"));
+    cmd.env_remove("USER");
     cmd.args(["-s", "f"])
         .current_dir(dir.path())
         .env("HOME", dir.path())
@@ -177,6 +179,7 @@ fn test_ex_survives_printing_to_a_closed_pipe() {
     }
     fs::write(&file, &text).unwrap();
     let mut child = Command::new(get_binary_path("ex"))
+        .env_remove("USER")
         .arg("-s")
         .arg(&file)
         .env("TMPDIR", dir.path())

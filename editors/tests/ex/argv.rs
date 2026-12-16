@@ -26,6 +26,8 @@ pub(super) fn run(dir: &Path, args: &[&str], script: &str) -> (String, String, i
         .env("HOME", dir)
         .env("TMPDIR", dir)
         .env_remove("EXINIT")
+        // `preserve` mails the user named by USER: not from a test.
+        .env_remove("USER")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -257,36 +259,14 @@ fn test_readonly_set_by_the_user_survives_an_edit() {
     assert_eq!(out, "readonly\n");
 }
 
-/// `run`, with `USER` unset so that `preserve` sends no mail.
-fn run_unmailed(dir: &Path, args: &[&str], script: &str) -> (String, i32) {
-    let mut child = Command::new(get_binary_path("ex"))
-        .args(args)
-        .current_dir(dir)
-        .env("HOME", dir)
-        .env("TMPDIR", dir)
-        .env_remove("EXINIT")
-        .env_remove("USER")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .expect("spawn ex");
-    let _ = child.stdin.as_mut().unwrap().write_all(script.as_bytes());
-    let out = child.wait_with_output().expect("wait for ex");
-    (
-        String::from_utf8_lossy(&out.stdout).into_owned(),
-        out.status.code().unwrap_or(-1),
-    )
-}
-
 /// `preserve` is a complete write (POSIX ex, ASYNCHRONOUS EVENTS): `q`
 /// then quits without complaint, and the buffer is there to recover.
 #[test]
 fn test_preserve_is_a_complete_write() {
     let d = with_file("a\n");
-    let (_, code) = run_unmailed(d.path(), &["-s", "f"], "s/a/SAVED/\npreserve\nq\n");
+    let (_, _, code) = run(d.path(), &["-s", "f"], "s/a/SAVED/\npreserve\nq\n");
     assert_eq!(code, 0);
-    let (out, _) = run_unmailed(d.path(), &["-s", "-r", "f"], "%p\nq!\n");
+    let (out, _, _) = run(d.path(), &["-s", "-r", "f"], "%p\nq!\n");
     assert_eq!(out, "SAVED\n");
 }
 
@@ -295,15 +275,15 @@ fn test_preserve_is_a_complete_write() {
 #[test]
 fn test_recovery_survives_a_session_that_does_not_write() {
     let d = with_file("a\n");
-    run_unmailed(d.path(), &["-s", "f"], "s/a/SAVED/\npreserve\nq!\n");
-    run_unmailed(d.path(), &["-s", "-r", "f"], "q!\n");
-    let (out, _) = run_unmailed(d.path(), &["-s", "-r", "f"], "%p\nq!\n");
+    run(d.path(), &["-s", "f"], "s/a/SAVED/\npreserve\nq!\n");
+    run(d.path(), &["-s", "-r", "f"], "q!\n");
+    let (out, _, _) = run(d.path(), &["-s", "-r", "f"], "%p\nq!\n");
     assert_eq!(out, "SAVED\n");
 
     // Written, it is gone.
-    run_unmailed(d.path(), &["-s", "-r", "f"], "wq\n");
-    let (out, _) = run_unmailed(d.path(), &["-s", "-r", "f"], "%p\nq!\n");
+    run(d.path(), &["-s", "-r", "f"], "wq\n");
+    let (out, _, _) = run(d.path(), &["-s", "-r", "f"], "%p\nq!\n");
     assert_eq!(out, "SAVED\n", "the file holds it now");
-    let (out, _) = run_unmailed(d.path(), &["-r"], "");
+    let (out, _, _) = run(d.path(), &["-r"], "");
     assert!(out.contains("No files to recover"), "{out}");
 }

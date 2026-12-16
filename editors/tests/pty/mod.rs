@@ -103,6 +103,8 @@ impl ViPtySession {
             .unwrap();
 
         let mut cmd = CommandBuilder::new(env!("CARGO_BIN_EXE_vi"));
+        // A preserve mails the user named by USER: not from a test.
+        cmd.env_remove("USER");
         cmd.arg(file_path);
         cmd.env("TERM", "vt100");
         if let Some(tmpdir) = tmpdir {
@@ -334,6 +336,8 @@ fn test_pty_vi_resize_survives_and_saves() {
         .unwrap();
 
     let mut cmd = CommandBuilder::new(env!("CARGO_BIN_EXE_vi"));
+    // A preserve mails the user named by USER: not from a test.
+    cmd.env_remove("USER");
     cmd.arg(&file_path);
     cmd.env("TERM", "vt100");
     let mut child = pair.slave.spawn_command(cmd).unwrap();
@@ -868,6 +872,8 @@ fn test_pty_ex_visual_honours_address_and_count() {
         .unwrap();
 
     let mut cmd = CommandBuilder::new(plib::testing::get_binary_path("ex"));
+    // A preserve mails the user named by USER: not from a test.
+    cmd.env_remove("USER");
     cmd.arg(&path);
     cmd.env("TERM", "vt100");
     let mut child = pair.slave.spawn_command(cmd).unwrap();
@@ -920,6 +926,8 @@ fn test_pty_vi_preserves_the_buffer_on_sigterm() {
         .unwrap();
 
     let mut cmd = CommandBuilder::new(env!("CARGO_BIN_EXE_vi"));
+    // A preserve mails the user named by USER: not from a test.
+    cmd.env_remove("USER");
     cmd.arg(&file_path);
     cmd.env("TERM", "vt100");
     cmd.env("TMPDIR", recover_home.path());
@@ -991,6 +999,8 @@ fn test_pty_ex_is_not_left_in_raw_mode_after_a_shell_command() {
         .unwrap();
 
     let mut cmd = CommandBuilder::new(ex_path);
+    // A preserve mails the user named by USER: not from a test.
+    cmd.env_remove("USER");
     cmd.arg(&file_path);
     cmd.env("TERM", "vt100");
     let mut child = pair.slave.spawn_command(cmd).unwrap();
@@ -1054,6 +1064,8 @@ fn test_pty_vi_parameterized_cursor_key_does_not_edit() {
         .unwrap();
 
     let mut cmd = CommandBuilder::new(env!("CARGO_BIN_EXE_vi"));
+    // A preserve mails the user named by USER: not from a test.
+    cmd.env_remove("USER");
     cmd.arg(&file_path);
     cmd.env("TERM", "vt100");
     let mut child = pair.slave.spawn_command(cmd).unwrap();
@@ -1095,6 +1107,8 @@ fn test_pty_vi_survives_invalid_utf8_input() {
         .unwrap();
 
     let mut cmd = CommandBuilder::new(env!("CARGO_BIN_EXE_vi"));
+    // A preserve mails the user named by USER: not from a test.
+    cmd.env_remove("USER");
     cmd.arg(&file_path);
     cmd.env("TERM", "vt100");
     let mut child = pair.slave.spawn_command(cmd).unwrap();

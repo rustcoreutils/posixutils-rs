@@ -209,6 +209,7 @@ fn ex_run(content: &str, args: &[&str], script: &str) -> (i32, String, TempDir) 
     argv.push(input.to_string_lossy().to_string());
 
     let mut child = Command::new(get_binary_path("ex"))
+        .env_remove("USER")
         .args(&argv)
         .current_dir(dir.path())
         .env("TMPDIR", dir.path())
@@ -311,6 +312,7 @@ fn test_ex_xit_on_unmodified_buffer_does_not_write() {
     std::thread::sleep(std::time::Duration::from_millis(1100));
 
     let mut child = Command::new(get_binary_path("ex"))
+        .env_remove("USER")
         .args(["-s", input.to_str().unwrap()])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -499,6 +501,7 @@ fn run_ex_with_env(
 ) -> (String, String, i32) {
     let bin = get_binary_path("ex");
     let mut cmd = Command::new(bin);
+    cmd.env_remove("USER");
     cmd.arg("-s")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -566,6 +569,7 @@ fn test_ex_preserve_and_recover_roundtrip() {
 
     // 1) Append a line and :preserve the buffer.
     let mut cmd = Command::new(&bin);
+    cmd.env_remove("USER");
     cmd.arg("-s")
         .arg(&file)
         .env("TMPDIR", recdir)
@@ -593,6 +597,7 @@ fn test_ex_preserve_and_recover_roundtrip() {
 
     // 2) Recover the buffer and print it.
     let mut cmd = Command::new(&bin);
+    cmd.env_remove("USER");
     cmd.arg("-s")
         .arg("-r")
         .arg(&file)
@@ -631,6 +636,7 @@ fn test_ex_tag_lookup() {
 
     // -t main: jump to the pattern address and print the current line.
     let mut cmd = Command::new(&bin);
+    cmd.env_remove("USER");
     cmd.arg("-s")
         .arg("-t")
         .arg("main")
@@ -648,6 +654,7 @@ fn test_ex_tag_lookup() {
 
     // :tag helper: line-number address.
     let mut cmd = Command::new(&bin);
+    cmd.env_remove("USER");
     cmd.arg("-s")
         .arg(dir.path().join("src.c"))
         .current_dir(dir.path())
@@ -688,6 +695,7 @@ fn test_ex_tag_pop_and_tags() {
     let bin = get_binary_path("ex");
     let run = |script: &[u8]| {
         let mut cmd = Command::new(&bin);
+        cmd.env_remove("USER");
         cmd.arg("-s")
             .arg("src.c")
             .current_dir(dir.path())
@@ -739,6 +747,7 @@ fn test_source_keeps_a_quoted_carriage_return() {
 
     let bin = get_binary_path("ex");
     let mut cmd = Command::new(&bin);
+    cmd.env_remove("USER");
     cmd.arg("-s")
         .arg(&path)
         .current_dir(dir.path())
@@ -777,6 +786,7 @@ fn test_ex_input_mode_does_not_abbreviate() {
 
     let bin = get_binary_path("ex");
     let mut cmd = Command::new(&bin);
+    cmd.env_remove("USER");
     cmd.arg("-s")
         .arg(&path)
         .current_dir(dir.path())
@@ -1163,6 +1173,7 @@ fn test_ex_quit_warns_while_more_files_remain() {
     fs::write(&b, "B\n").unwrap();
 
     let mut child = Command::new(get_binary_path("ex"))
+        .env_remove("USER")
         .args(["-s", a.to_str().unwrap(), b.to_str().unwrap()])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -1208,6 +1219,7 @@ fn test_ex_at_at_repeats_last_buffer() {
 /// Run ex and return (stdout, stderr) without asserting on either.
 fn ex_output(args: &[&str], stdin: &str) -> (String, String) {
     let mut child = Command::new(get_binary_path("ex"))
+        .env_remove("USER")
         .args(args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())

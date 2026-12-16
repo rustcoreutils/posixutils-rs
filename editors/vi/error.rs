@@ -79,6 +79,8 @@ pub enum ViError {
     NoSuchMap(String, bool),
     /// `:una` naming something that is not an abbreviation.
     NoSuchAbbreviation(String),
+    /// Maps that expand into one another without ever yielding a key.
+    MapLoop,
     /// Invalid line number.
     InvalidLine(usize),
     /// Invalid pattern.
@@ -127,6 +129,7 @@ impl fmt::Display for ViError {
                 write!(f, "no {} mode map for: {}", list, lhs)
             }
             ViError::NoSuchAbbreviation(lhs) => write!(f, "no such abbreviation: {}", lhs),
+            ViError::MapLoop => write!(f, "map expands without end"),
             ViError::InvalidLine(n) => write!(f, "Invalid line: {}", n),
             ViError::InvalidPattern(s) => write!(f, "Invalid pattern: {}", s),
             ViError::ShellError(s) => write!(f, "Shell error: {}", s),

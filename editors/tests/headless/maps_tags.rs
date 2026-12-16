@@ -928,3 +928,27 @@ fn test_editor_watches_the_process_sigint_flag_by_default() {
         "the default interrupt source must be the flag the signal handler writes"
     );
 }
+
+/// Maps that only expand into one another, never yielding a key, are an
+/// error rather than a hang; maps that yield keys are left to the
+/// interrupt.
+#[test]
+fn test_maps_that_never_yield_a_key_are_an_error() {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut editor = Editor::new_headless();
+        editor.set_buffer_text("abc");
+        editor.execute_keys(":map a b\r:map b a\r");
+        editor.execute_keys("a");
+        let failed = editor.is_error_message();
+        editor.execute_keys("x");
+        let _ = tx.send((failed, editor.get_buffer_text()));
+    });
+    match rx.recv_timeout(std::time::Duration::from_secs(10)) {
+        Ok((failed, text)) => {
+            assert!(failed, "the loop was not reported");
+            assert_eq!(text, "bc\n");
+        }
+        Err(_) => panic!("`:map a b` with `:map b a` hung"),
+    }
+}

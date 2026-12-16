@@ -35,6 +35,10 @@ use crate::ui::{Screen, Terminal, TerminalSize};
 use crate::undo::GroupKind;
 use std::path::{Path, PathBuf};
 
+/// How many map expansions in a row may yield no key before the maps are
+/// taken to loop (see `Editor::next_input_key`).
+const MAX_FRUITLESS_EXPANSIONS: usize = 1000;
+
 /// Split a `/`- or `?`-style search body into `(pattern, offset)`.
 ///
 /// The pattern runs up to the first unescaped `delim`; `\<delim>` becomes a
@@ -1405,8 +1409,8 @@ impl Editor {
         loop {
             // A map defined in terms of itself loops; the ex RATIONALE
             // "requires conformance to historical practice, and that such loops
-            // be interruptible". So the escape is a signal, not a depth cap --
-            // a cap would refuse a mapping the spec says must work.
+            // be interruptible".  A loop that yields keys can be a mapping
+            // that works, so its escape is the interrupt, checked here.
             if crate::signals::take(self.interrupt) {
                 self.on_interrupt();
                 return;
@@ -1525,6 +1529,12 @@ impl Editor {
     /// happen when nothing has matched exactly, so waiting for the next
     /// keystroke resolves it and no timer is needed.
     fn next_input_key(&mut self) -> Option<QueuedKey> {
+        // Expansions since the last key this returned.  Maps that only
+        // ever expand into one another yield none, and no use of such maps
+        // can work, so past a bound they are an error (historic vi, and
+        // vim's maxmapdepth).  A loop that does yield keys is the
+        // interrupt's to stop.
+        let mut fruitless = 0;
         loop {
             let Some(q) = self.input.pop() else {
                 // Nothing more is coming from an expansion, so a held prefix
@@ -1565,6 +1575,11 @@ impl Editor {
             let keys: Vec<Key> = self.input.partial().iter().map(|k| k.key).collect();
             match self.maps.table(mode).probe(&keys) {
                 MapMatch::Full(i) => {
+                    fruitless += 1;
+                    if fruitless > MAX_FRUITLESS_EXPANSIONS {
+                        self.command_failed(&ViError::MapLoop);
+                        return None;
+                    }
                     self.expand_map(mode, i);
                     self.input.clear_partial();
                 }

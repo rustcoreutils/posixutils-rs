@@ -42,15 +42,22 @@ fn spawn_reader_drain<R: Read + Send + 'static>(mut reader: R) {
     });
 }
 
-/// Wait for child process to exit with timeout.
-fn wait_with_timeout(child: &mut Box<dyn portable_pty::Child + Send + Sync>, timeout: Duration) {
+/// Wait for child process to exit with timeout; returns whether it did.
+/// One that does not is killed, so a runaway vi does not outlive its test.
+fn wait_with_timeout(
+    child: &mut Box<dyn portable_pty::Child + Send + Sync>,
+    timeout: Duration,
+) -> bool {
     let start = std::time::Instant::now();
     while start.elapsed() < timeout {
         if let Ok(Some(_)) = child.try_wait() {
-            return;
+            return true;
         }
         thread::sleep(Duration::from_millis(50));
     }
+    let _ = child.kill();
+    let _ = child.wait();
+    false
 }
 
 /// Helper struct for PTY-based vi tests.
@@ -122,9 +129,9 @@ impl ViPtySession {
         thread::sleep(Duration::from_millis(ms));
     }
 
-    /// Wait for vi to exit with a timeout.
-    fn wait(mut self) {
-        wait_with_timeout(&mut self.child, Duration::from_secs(5));
+    /// Wait for vi to exit with a timeout; returns whether it did.
+    fn wait(mut self) -> bool {
+        wait_with_timeout(&mut self.child, Duration::from_secs(5))
     }
 }
 
@@ -386,6 +393,101 @@ fn test_pty_vi_signal_inside_a_character_keeps_it_whole() {
 
     let contents = std::fs::read_to_string(&file_path).unwrap();
     assert_eq!(contents, "\u{e9}x\n");
+}
+
+/// Write `text` to a file in a new temporary directory, for one session.
+fn fixture(name: &str, text: &str) -> (TempDir, std::path::PathBuf) {
+    let td = tempdir().unwrap();
+    let path = td.path().join(name);
+    std::fs::write(&path, text).unwrap();
+    (td, path)
+}
+
+/// ^C stops a map that loops forever, and editing goes on.
+#[test]
+fn test_pty_vi_interrupt_stops_a_looping_map() {
+    let (_td, path) = fixture("maploop.txt", "abc\n");
+    let mut vi = ViPtySession::new(&path, 25, 80);
+    vi.sleep_ms(500);
+    vi.keys(":map q 0q\r");
+    vi.sleep_ms(100);
+    vi.keys("q");
+    vi.sleep_ms(300);
+    vi.keys("\x03");
+    vi.sleep_ms(300);
+    vi.keys("x:wq\r");
+    assert!(vi.wait(), "vi did not stop the loop");
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "bc\n");
+}
+
+/// ^C stops a long `:g`.
+#[test]
+fn test_pty_vi_interrupt_stops_a_long_global() {
+    let text: String = (0..20_000).map(|i| format!("line {i}\n")).collect();
+    let (td, path) = fixture("global.txt", &text);
+    let other = td.path().join("other.txt");
+    let mut vi = ViPtySession::new(&path, 25, 80);
+    vi.sleep_ms(500);
+    vi.keys(&format!(":g/^/w! {}\r", other.display()));
+    vi.sleep_ms(500);
+    vi.keys("\x03");
+    vi.sleep_ms(300);
+    vi.keys("1Gx:wq\r");
+    assert!(vi.wait(), "vi did not stop the global");
+    let saved = std::fs::read_to_string(&path).unwrap();
+    assert!(saved.starts_with("ine 0\n"), "got {:?}", &saved[..20]);
+}
+
+/// ^C in text input mode is <ESC>, and ^C on the colon line abandons it.
+#[test]
+fn test_pty_vi_interrupt_ends_input_and_abandons_the_colon_line() {
+    let (_td, path) = fixture("input.txt", "abc\n");
+    let mut vi = ViPtySession::new(&path, 25, 80);
+    vi.sleep_ms(500);
+    vi.keys("iZZ");
+    vi.sleep_ms(100);
+    vi.keys("\x03");
+    vi.sleep_ms(200);
+    vi.keys("x");
+    vi.sleep_ms(100);
+    vi.keys(":s/a/Q/");
+    vi.sleep_ms(100);
+    vi.keys("\x03");
+    vi.sleep_ms(200);
+    vi.keys(":wq\r");
+    assert!(vi.wait());
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "Zabc\n");
+}
+
+/// ^\ (the quit character) does not kill vi with the edits unsaved.
+#[test]
+fn test_pty_vi_quit_character_does_not_kill_vi() {
+    let (_td, path) = fixture("quit.txt", "abc\n");
+    let mut vi = ViPtySession::new(&path, 25, 80);
+    vi.sleep_ms(500);
+    vi.keys("x");
+    vi.sleep_ms(100);
+    vi.keys("\x1c");
+    vi.sleep_ms(200);
+    vi.keys(":wq\r");
+    assert!(vi.wait());
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "bc\n");
+}
+
+/// A SIGTSTP is serviced, not left to stop vi with the terminal raw; vi
+/// goes on afterwards.
+#[test]
+fn test_pty_vi_survives_a_stop_signal() {
+    let (_td, path) = fixture("tstp.txt", "abc\n");
+    let mut vi = ViPtySession::new(&path, 25, 80);
+    vi.sleep_ms(500);
+    vi.signal(libc::SIGTSTP);
+    vi.sleep_ms(200);
+    vi.signal(libc::SIGCONT);
+    vi.sleep_ms(200);
+    vi.keys("x:wq\r");
+    assert!(vi.wait());
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "bc\n");
 }
 
 /// Test: ^C in command mode discards the partial command (count).

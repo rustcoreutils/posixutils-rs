@@ -100,6 +100,8 @@ pub static SIGCONT_RECEIVED: AtomicBool = AtomicBool::new(false);
 pub static SIGINT_RECEIVED: AtomicBool = AtomicBool::new(false);
 /// Set on hangup or termination (SIGHUP/SIGTERM): preserve the buffer and exit.
 pub static HANGUP_RECEIVED: AtomicBool = AtomicBool::new(false);
+/// Set when vi is to stop (SIGTSTP): the terminal is put back first.
+pub static SIGTSTP_RECEIVED: AtomicBool = AtomicBool::new(false);
 
 extern "C" fn handle_sigwinch(_: libc::c_int) {
     SIGWINCH_RECEIVED.store(true, Ordering::SeqCst);
@@ -113,6 +115,11 @@ extern "C" fn handle_sigcont(_: libc::c_int) {
 
 extern "C" fn handle_sigint(_: libc::c_int) {
     SIGINT_RECEIVED.store(true, Ordering::SeqCst);
+    wake();
+}
+
+extern "C" fn handle_sigtstp(_: libc::c_int) {
+    SIGTSTP_RECEIVED.store(true, Ordering::SeqCst);
     wake();
 }
 
@@ -159,6 +166,24 @@ pub fn install_visual_handlers() {
     install(libc::SIGWINCH, handle_sigwinch);
     install(libc::SIGCONT, handle_sigcont);
     install(libc::SIGINT, handle_sigint);
+    // A stop is serviced by the editor, which puts the terminal back first.
+    install(libc::SIGTSTP, handle_sigtstp);
+}
+
+/// Stop this process's group now, as the suspend character does, and
+/// return once it is continued.  The stop signal's own handler, if any, is
+/// set aside for the duration, so it stops rather than being caught.
+pub fn stop_now() {
+    // SAFETY: sigaction and kill on this process's own group.
+    unsafe {
+        let mut dfl: libc::sigaction = std::mem::zeroed();
+        dfl.sa_sigaction = libc::SIG_DFL;
+        libc::sigemptyset(&mut dfl.sa_mask);
+        let mut old: libc::sigaction = std::mem::zeroed();
+        libc::sigaction(libc::SIGTSTP, &dfl, &mut old);
+        libc::kill(0, libc::SIGTSTP);
+        libc::sigaction(libc::SIGTSTP, &old, std::ptr::null_mut());
+    }
 }
 
 /// Atomically read and clear a signal flag.

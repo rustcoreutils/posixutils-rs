@@ -13,7 +13,8 @@ use crate::error::{Result, ViError};
 use std::io::{self, Write};
 use std::os::unix::io::AsRawFd;
 use termios::{
-    tcsetattr, Termios, ECHO, ICANON, ICRNL, IEXTEN, ISIG, IXON, OPOST, TCSAFLUSH, VMIN, VTIME,
+    tcsetattr, Termios, ECHO, ICANON, ICRNL, IEXTEN, ISIG, IXON, OPOST, TCSAFLUSH, VMIN, VQUIT,
+    VTIME,
 };
 
 /// Terminal size.
@@ -76,8 +77,8 @@ impl Terminal {
         // Output flags: disable OPOST (post-processing)
         raw.c_oflag &= !(OPOST);
 
-        // Local flags: disable ECHO, ICANON (canonical mode), ISIG (signals)
-        // and IEXTEN (implementation-defined input processing).
+        // Local flags: disable ECHO, ICANON (canonical mode) and IEXTEN
+        // (implementation-defined input processing).
         //
         // IEXTEN matters for `^V`. On BSD-derived systems, including macOS, it
         // enables the line discipline's VLNEXT "literal next" handling even
@@ -86,7 +87,28 @@ impl Terminal {
         // byte as an ordinary key, so `^V ESC` would leave insert mode instead
         // of inserting a literal ESC. Linux only applies VLNEXT under ICANON,
         // which is already cleared above.
-        raw.c_lflag &= !(ECHO | ICANON | ISIG | IEXTEN);
+        raw.c_lflag &= !(ECHO | ICANON | IEXTEN);
+
+        // ISIG stays on, so the interrupt character is SIGINT the moment it
+        // is typed, and can stop a command that is running (POSIX ex,
+        // ASYNCHRONOUS EVENTS; the ex rationale requires map loops be
+        // interruptible).  The suspend character stays a signal too.  Every
+        // other signal character is disabled: quit would kill vi with the
+        // edits unsaved, and the BSD delayed-suspend and status characters
+        // are `^Y` and `^T`, which are vi commands.
+        raw.c_lflag |= ISIG;
+        raw.c_cc[VQUIT] = libc::_POSIX_VDISABLE;
+        #[cfg(any(
+            target_vendor = "apple",
+            target_os = "freebsd",
+            target_os = "netbsd",
+            target_os = "openbsd",
+            target_os = "dragonfly"
+        ))]
+        {
+            raw.c_cc[libc::VDSUSP] = libc::_POSIX_VDISABLE;
+            raw.c_cc[libc::VSTATUS] = libc::_POSIX_VDISABLE;
+        }
 
         // Control characters: read returns after 1 byte, no timeout
         raw.c_cc[VMIN] = 1;
@@ -348,6 +370,7 @@ impl Drop for Terminal {
 mod tests {
     use super::*;
     use std::sync::Mutex;
+    use termios::{VINTR, VSUSP};
 
     // Env vars are process-global; serialize tests that modify COLUMNS/LINES
     static ENV_LOCK: Mutex<()> = Mutex::new(());
@@ -433,6 +456,9 @@ mod tests {
         original.c_lflag = !0;
         original.c_iflag = !0;
         original.c_oflag = !0;
+        original.c_cc[VINTR] = 3;
+        original.c_cc[VQUIT] = 0x1c;
+        original.c_cc[VSUSP] = 26;
 
         let raw = Terminal::raw_termios(original);
 
@@ -443,7 +469,10 @@ mod tests {
         );
         assert_eq!(raw.c_lflag & ICANON, 0, "ICANON must be cleared");
         assert_eq!(raw.c_lflag & ECHO, 0, "ECHO must be cleared");
-        assert_eq!(raw.c_lflag & ISIG, 0, "ISIG must be cleared");
+        assert_eq!(raw.c_lflag & ISIG, ISIG, "ISIG must be set: ^C interrupts");
+        assert_eq!(raw.c_cc[VQUIT], libc::_POSIX_VDISABLE, "quit must be off");
+        assert_eq!(raw.c_cc[VINTR], original.c_cc[VINTR], "interrupt is kept");
+        assert_eq!(raw.c_cc[VSUSP], original.c_cc[VSUSP], "suspend is kept");
         assert_eq!(
             raw.c_iflag & (ICRNL | IXON),
             0,

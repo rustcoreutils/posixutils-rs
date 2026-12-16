@@ -80,3 +80,62 @@ fn test_a_failed_repeat_keeps_the_command_to_repeat() {
     editor.execute_keys(".");
     assert_eq!(editor.get_buffer_text(), "dz\n");
 }
+
+/// The interrupt character in text input mode is <ESC> (POSIX ex,
+/// ASYNCHRONOUS EVENTS), and `^V` quotes it.
+#[test]
+fn test_interrupt_ends_text_input_like_escape() {
+    let mut editor = Editor::new_headless();
+    editor.set_buffer_text("abc");
+    editor.execute_keys("iZZ\x03");
+    assert_eq!(editor.get_mode(), Mode::Command);
+    editor.execute_keys("x");
+    assert_eq!(editor.get_buffer_text(), "Zabc\n");
+
+    editor.execute_keys("i\x16\x03\x1b");
+    assert_eq!(editor.get_buffer_text(), "Z\x03abc\n");
+}
+
+/// On the colon line the interrupt character abandons the line.
+#[test]
+fn test_interrupt_abandons_the_colon_line() {
+    let mut editor = Editor::new_headless();
+    editor.set_buffer_text("abc");
+    editor.execute_keys(":s/a/Q/\x03");
+    assert_eq!(editor.get_mode(), Mode::Command);
+    editor.execute_keys("x");
+    assert_eq!(editor.get_buffer_text(), "bc\n");
+}
+
+/// In ex text input the lines completed so far go into the buffer, and the
+/// partial one does not.
+#[test]
+fn test_interrupt_keeps_completed_ex_input_lines() {
+    let mut editor = Editor::new_headless();
+    editor.set_buffer_text("top");
+    editor.execute_keys(":a\rone\rtw\x03");
+    assert_eq!(editor.get_mode(), Mode::Command);
+    assert_eq!(editor.get_buffer_text(), "top\none\n");
+}
+
+/// `:a` typed in vi reads its text on the colon line, up to the `.`.
+#[test]
+fn test_ex_text_input_from_vi_reads_lines_until_dot() {
+    let mut editor = Editor::new_headless();
+    editor.set_buffer_text("top");
+    editor.execute_keys(":a\rone\rtwo\r.\r");
+    assert_eq!(editor.get_mode(), Mode::Command);
+    assert_eq!(editor.get_buffer_text(), "top\none\ntwo\n");
+    editor.execute_keys("x");
+    assert_eq!(editor.get_buffer_text(), "top\none\nwo\n");
+}
+
+/// In command mode it discards the partial command.
+#[test]
+fn test_interrupt_discards_the_partial_command() {
+    let mut editor = Editor::new_headless();
+    editor.set_buffer_text("a\nb\nc");
+    editor.execute_keys("2d\x03");
+    editor.execute_keys("dd");
+    assert_eq!(editor.get_buffer_text(), "b\nc\n");
+}

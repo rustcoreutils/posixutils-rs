@@ -1248,7 +1248,9 @@ impl Editor {
     /// Service any pending asynchronous signals. Returns `true` if at least one
     /// was handled (the loop should redraw and keep running).
     fn handle_pending_signals(&mut self) -> Result<bool> {
-        use crate::signals::{take, HANGUP_RECEIVED, SIGCONT_RECEIVED, SIGWINCH_RECEIVED};
+        use crate::signals::{
+            take, HANGUP_RECEIVED, SIGCONT_RECEIVED, SIGTSTP_RECEIVED, SIGWINCH_RECEIVED,
+        };
 
         if take(&HANGUP_RECEIVED) {
             // Hangup/termination: preserve the buffer and exit.
@@ -1260,6 +1262,10 @@ impl Editor {
 
         let mut handled = false;
 
+        if take(&SIGTSTP_RECEIVED) {
+            self.suspend_terminal()?;
+            handled = true;
+        }
         if take(&SIGCONT_RECEIVED) {
             // Resumed from job-control stop: re-establish terminal state.
             self.terminal.enable_raw_mode()?;
@@ -1273,17 +1279,75 @@ impl Editor {
             handled = true;
         }
         if take(self.interrupt) {
-            self.interrupt_command();
+            self.on_interrupt();
             handled = true;
         }
         Ok(handled)
     }
 
-    /// Handle an interrupt in command mode: discard any partial command and
-    /// alert the terminal (POSIX vi command-mode interrupt behavior).
-    fn interrupt_command(&mut self) {
-        self.parser.reset();
+    /// The interrupt character, or SIGINT, in open or visual mode (POSIX ex,
+    /// ASYNCHRONOUS EVENTS).  Whatever was queued -- the rest of a map
+    /// expansion, keys typed ahead -- is discarded.  In text input mode it
+    /// is <ESC>, and the terminal is not alerted (ex rationale); on the
+    /// colon or search line the line is abandoned; ex text input keeps its
+    /// completed lines and drops the partial one; in command mode the
+    /// partial command is discarded.  Those last three alert the terminal.
+    fn on_interrupt(&mut self) {
+        self.input.discard();
+        self.close_expansion_group();
+        match self.mode {
+            Mode::Insert(_) | Mode::Replace | Mode::Open if self.insert_state.is_some() => {
+                if let Err(e) = self.handle_insert_key(Key::Escape) {
+                    self.command_failed(&e);
+                }
+                return;
+            }
+            Mode::Ex if self.ex_insert_mode.is_some() => {
+                self.ex_input.clear();
+                let resolved = self.finalize_ex_insert();
+                self.mode = Mode::Command;
+                if let Err(e) = resolved {
+                    self.set_error(&e.to_string());
+                }
+            }
+            Mode::Ex => {
+                self.ex_input.clear();
+                self.ex_pending_literal = false;
+                self.pending_search_op = None;
+                self.ex_prompt = ':';
+                self.mode = Mode::Command;
+            }
+            _ => self.parser.reset(),
+        }
         let _ = self.terminal.bell();
+    }
+
+    /// An error if an interrupt has come: a long command polls this, so the
+    /// interrupt stops it (POSIX ex, ASYNCHRONOUS EVENTS).  What it changed
+    /// so far stays, and `u` undoes it as one command.
+    fn check_interrupt(&self) -> Result<()> {
+        match crate::signals::take(self.interrupt) {
+            true => Err(ViError::Interrupted),
+            false => Ok(()),
+        }
+    }
+
+    /// Put the terminal back as it was before vi, stop, and on being
+    /// continued take the terminal again and redraw it whole.
+    fn suspend_terminal(&mut self) -> Result<()> {
+        let visual = !self.ex_standalone_mode;
+        if visual {
+            self.terminal.leave_alternate_screen()?;
+            self.terminal.disable_raw_mode()?;
+        }
+        crate::signals::stop_now();
+        if visual {
+            self.terminal.enable_raw_mode()?;
+            self.terminal.enter_alternate_screen()?;
+            self.terminal.refresh_size()?;
+            self.terminal.clear_screen()?;
+        }
+        Ok(())
     }
 
     /// Write the buffer to a recovery file if it has unsaved changes, mailing
@@ -1344,7 +1408,7 @@ impl Editor {
             // be interruptible". So the escape is a signal, not a depth cap --
             // a cap would refuse a mapping the spec says must work.
             if crate::signals::take(self.interrupt) {
-                self.abort_expansion();
+                self.on_interrupt();
                 return;
             }
 
@@ -1705,9 +1769,9 @@ impl Editor {
                 return Ok(());
             }
             Key::Ctrl('c') => {
-                // Interrupt (raw mode delivers ^C as a byte): discard the
-                // partial command and ring the bell.
-                self.interrupt_command();
+                // The interrupt character arriving as a key: from a
+                // terminal without signals, or a test.
+                self.on_interrupt();
                 return Ok(());
             }
             Key::Ctrl('l') => {
@@ -1870,6 +1934,17 @@ impl Editor {
         // which dispatches to one of them.
         self.buffer.sync_line_original();
 
+        // The interrupt character as a key, unless `^V` quotes it.
+        if key == Key::Ctrl('c')
+            && self
+                .insert_state
+                .as_ref()
+                .is_some_and(|s| !s.pending_literal)
+        {
+            self.on_interrupt();
+            return Ok(());
+        }
+
         if let Some(mut state) = self.insert_state.take() {
             let should_exit =
                 match process_insert_key(&mut self.buffer, key, &mut state, &self.options) {
@@ -1939,6 +2014,7 @@ impl Editor {
             Key::Ctrl('v') | Key::Ctrl('q') => {
                 self.ex_pending_literal = true;
             }
+            Key::Ctrl('c') => self.on_interrupt(),
             Key::Enter => {
                 let input = std::mem::take(&mut self.ex_input);
                 self.mode = Mode::Command;
@@ -1970,6 +2046,11 @@ impl Editor {
                 self.ex_prompt = ':';
                 if let Err(e) = outcome {
                     self.set_error(&e.to_string());
+                }
+                // `:a`, `:i` and `:c` read their text on this line, until
+                // the `.` that ends it.
+                if self.ex_insert_mode.is_some() {
+                    self.mode = Mode::Ex;
                 }
             }
             Key::Escape => {
@@ -2123,9 +2204,13 @@ impl Editor {
     /// Handle a key in ex text input mode (:a, :i, :c).
     fn handle_ex_insert_key(&mut self, key: Key) -> Result<()> {
         match key {
+            Key::Ctrl('c') => self.on_interrupt(),
             Key::Enter => {
                 let typed = std::mem::take(&mut self.ex_input);
                 self.accept_ex_insert_line(&typed)?;
+                if self.ex_insert_mode.is_none() {
+                    self.mode = Mode::Command;
+                }
             }
             Key::Escape => {
                 // Cancel ex insert mode
@@ -2177,9 +2262,18 @@ impl Editor {
                 }
             };
             self.buffer.end_group();
-            if !lines.is_empty() {
-                self.buffer.set_line(first);
-            }
+            // POSIX ex `append`, `change`, `insert`: the last line input;
+            // with none, the specified line for `a`, the line before it for
+            // `i` and `c` -- or the first line, or none in an empty buffer.
+            let current = match (lines.len(), mode) {
+                (0, ExInsertMode::Append(line)) => line,
+                (0, ExInsertMode::Insert(line)) => line.saturating_sub(1),
+                (0, ExInsertMode::Change { start, .. }) => start.saturating_sub(1),
+                (n, _) => first + n - 1,
+            };
+            self.buffer
+                .set_line(current.clamp(1, self.buffer.line_count().max(1)));
+            self.buffer.move_to_first_non_blank();
 
             self.set_message(&format!("{} lines", lines.len()));
         }
@@ -3334,9 +3428,7 @@ impl Editor {
             }
             // An interrupt aborts the command running -- a
             // `:g`, `:so` or `:@` included, whose commands come through here.
-            if self.ex_standalone_mode && crate::signals::take(self.interrupt) {
-                return Err(ViError::Interrupted);
-            }
+            self.check_interrupt()?;
             // Inside a global, nothing more runs once the buffer has been
             // replaced, not even the rest of this line.
             if self.in_global && self.buffer_generation != generation {
@@ -4653,6 +4745,7 @@ impl Editor {
             // is nearly always just after it.
             let mut hint = start;
             for &id in &pending {
+                self.check_interrupt()?;
                 let Some(line_num) = self.buffer.line_of(id, hint) else {
                     continue;
                 };
@@ -4727,26 +4820,10 @@ impl Editor {
             self.write(None, lines, false, false)?;
         }
 
-        // Only restore terminal if we're in visual mode (raw mode active)
-        if !self.ex_standalone_mode {
-            self.terminal.disable_raw_mode()?;
-        }
-
-        // Stop the job -- the editor's whole process group, as a typed
-        // susp character would, so a wrapper (`git commit`, `sudo vi`)
-        // stops with it and the shell can continue them together.
-        // SAFETY: kill(0, ...) signals this process's group.
-        unsafe {
-            libc::kill(0, libc::SIGTSTP);
-        }
-
-        // Re-enable terminal handling if we were in visual mode
-        if !self.ex_standalone_mode {
-            self.terminal.enable_raw_mode()?;
-            self.terminal.clear_screen()?;
-        }
-
-        Ok(())
+        // The whole process group stops, as for a typed suspend
+        // character, so a wrapper (`git commit`, `sudo vi`) stops with it
+        // and the shell can continue them together.
+        self.suspend_terminal()
     }
 
     /// Search for next match.
@@ -4841,6 +4918,7 @@ impl Editor {
         let mut aborted = false;
 
         while line_num <= end && !aborted {
+            self.check_interrupt()?;
             if let Some(line) = self.buffer.line(line_num) {
                 let content = line.content().to_string();
                 let (new_content, count) = if sub.needs_confirm() && !sub.is_count_only() {

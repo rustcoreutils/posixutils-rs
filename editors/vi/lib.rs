@@ -12,6 +12,7 @@
 //! This library provides a complete vi editor implementation following
 //! the POSIX specification.
 
+pub mod block;
 pub mod buffer;
 pub mod bytes;
 pub mod command;
@@ -20,7 +21,6 @@ pub mod editor;
 pub mod error;
 pub mod ex;
 pub mod file;
-pub mod gap;
 pub mod input;
 pub mod maps;
 pub mod mode;

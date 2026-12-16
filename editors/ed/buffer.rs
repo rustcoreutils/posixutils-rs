@@ -30,10 +30,9 @@ struct Line {
     text: Vec<u8>,
 }
 
-/// The buffer's lines: a gap buffer, shared with vi, so edits clustered
-/// around a moving position (a global's passes walk down the buffer) cost
-/// O(1) each rather than moving every later line.
-type LineStore = vi_rs::gap::GapVec<Line>;
+/// The buffer's lines, in the block store shared with vi: a splice anywhere
+/// costs about the square root of the buffer's length, not the length.
+type LineStore = vi_rs::block::BlockVec<Line>;
 
 /// Undo record storing previous buffer state.
 #[derive(Clone, Debug)]

@@ -21,8 +21,8 @@
 
 use super::line::{ceil_char_boundary, floor_char_boundary, Line};
 use super::position::{BufferMode, Position, Range};
+use crate::block::BlockVec;
 use crate::error::{Result, ViError};
-use crate::gap::GapVec;
 use crate::undo::{Group, GroupKind, History, Splice, UndoReport};
 use std::collections::HashSet;
 
@@ -49,7 +49,7 @@ struct Anchor {
 /// The edit buffer containing the text being edited.
 #[derive(Debug)]
 pub struct Buffer {
-    lines: GapVec<Entry>,
+    lines: BlockVec<Entry>,
     /// The identity the next new line gets.
     next_id: u64,
     /// Current cursor position.
@@ -113,7 +113,7 @@ impl Buffer {
 
     /// Create a buffer from text content.
     pub fn from_text(text: &str) -> Self {
-        let lines: GapVec<Entry> = split_lines(text)
+        let lines: BlockVec<Entry> = split_lines(text)
             .enumerate()
             .map(|(i, l)| Entry {
                 id: LineId(i as u64),

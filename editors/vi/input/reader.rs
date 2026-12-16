@@ -80,6 +80,11 @@ impl InputReader {
         Ok(Key::from_byte(b))
     }
 
+    /// Whether bytes already read wait to be taken as keys.
+    pub fn has_buffered(&self) -> bool {
+        self.pos < self.len
+    }
+
     /// Read a single byte from input.
     fn read_byte(&mut self) -> Result<u8> {
         if self.pos < self.len {

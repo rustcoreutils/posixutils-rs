@@ -134,6 +134,9 @@ impl Terminal {
 
         self.original_termios = Some(original);
         self.apply_raw(TCSAFLUSH)?;
+        if let Ok(mut saved) = RESTORE_ON_PANIC.lock() {
+            *saved = Some(original);
+        }
 
         self.raw_mode = true;
         crate::signals::catch_stop(true);
@@ -199,6 +202,9 @@ impl Terminal {
         }
 
         self.raw_mode = false;
+        if let Ok(mut saved) = RESTORE_ON_PANIC.lock() {
+            *saved = None;
+        }
         crate::signals::catch_stop(false);
         Ok(())
     }
@@ -403,6 +409,28 @@ impl Default for Terminal {
             signal_keys: true,
         })
     }
+}
+
+/// The settings to put back should vi panic while it has the terminal raw:
+/// the panic hook cannot reach the `Terminal`.
+static RESTORE_ON_PANIC: std::sync::Mutex<Option<Termios>> = std::sync::Mutex::new(None);
+
+/// Have a panic give the terminal back -- the settings the user had, the
+/// normal screen -- before its message is written, so that the message is
+/// seen and the shell is usable.  The editor then saves the buffer for
+/// recovery as the panic unwinds (`Editor`'s `Drop`).
+pub fn install_panic_hook() {
+    let previous = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let saved = RESTORE_ON_PANIC.try_lock().ok().and_then(|mut s| s.take());
+        if let Some(original) = saved {
+            let _ = tcsetattr(io::stdin().as_raw_fd(), TCSAFLUSH, &original);
+            let mut stdout = io::stdout();
+            let _ = stdout.write_all(b"\x1b[?1049l\r\n");
+            let _ = stdout.flush();
+        }
+        previous(info);
+    }));
 }
 
 impl Drop for Terminal {

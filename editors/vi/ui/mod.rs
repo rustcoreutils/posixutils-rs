@@ -22,4 +22,4 @@ pub use display::{
 };
 pub use screen::Screen;
 pub use status::StatusLine;
-pub use terminal::{Terminal, TerminalSize};
+pub use terminal::{install_panic_hook, Terminal, TerminalSize};

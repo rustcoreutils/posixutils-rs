@@ -77,6 +77,7 @@ pub fn default_base() -> String {
 /// that descriptor (`openat`, `unlinkat`, `fdopendir`), so what is checked is
 /// what is used: if any directory above it can be renamed by someone else,
 /// the name may come to mean another directory, but the descriptor cannot.
+#[derive(Debug)]
 pub struct RecoverDir {
     path: PathBuf,
     fd: OwnedFd,
@@ -325,17 +326,126 @@ fn now_secs() -> u64 {
         .unwrap_or(0)
 }
 
-/// Write `text` to a new recovery file under `base` for the (optional) original
-/// path. Returns the path of the recovery file.
+/// The recovery file of one edit buffer: the last snapshot of it, saved
+/// while the editor runs, so that an editor killed, crashed or cut off
+/// loses at most what changed since.
 ///
-/// The original path is recorded as its [`path_key`], so `vi -r` finds it
-/// from any directory, through `..` or a symbolic link to its directory.
-pub fn preserve(orig: Option<&Path>, text: &str, base: &str) -> io::Result<PathBuf> {
-    let key = orig.map(path_key);
-    let orig = key.as_deref();
-    let dir = recover_dir(base)?;
-    let pid = std::process::id();
-    let secs = now_secs();
+/// Each save writes the whole buffer under a temporary name and renames it
+/// over the session's file, so the file is always one whole snapshot.  The
+/// file is removed when the buffer is written in full ([`Session::clear`])
+/// or given up ([`Session::retire`], and when the session is dropped) --
+/// unless it is kept: preserved by the user or on a hangup, or recovered
+/// with `-r` and not yet written ([`Session::keep`], [`Session::adopt`]).
+/// A session dropped while the thread panics keeps its file, the crash
+/// being what the file is for.
+#[derive(Debug, Default)]
+pub struct Session {
+    file: Option<(Rc<RecoverDir>, CString)>,
+    kept: bool,
+}
+
+impl Session {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Save `text`, the buffer for `orig`, as this session's recovery file
+    /// under `base`, in place of what it held; returns the file's path.
+    pub fn save(&mut self, base: &str, orig: Option<&Path>, text: &str) -> io::Result<PathBuf> {
+        let key = orig.map(path_key);
+        if self.file.is_none() {
+            let dir = recover_dir(base)?;
+            let name = session_name(key.as_deref())?;
+            self.file = Some((dir, name));
+        }
+        let (dir, name) = self.file.as_ref().expect("set just above");
+        // Whole under another name first: a save cut short by a crash or a
+        // full disk leaves the last snapshot as it was.
+        let mut n = 0u32;
+        let (tmp, mut f) = loop {
+            let tmp = c_name(&format!(".save.{}.{}", std::process::id(), n))?;
+            match dir.create(&tmp) {
+                Ok(f) => break (tmp, f),
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists && n < 100 => n += 1,
+                Err(e) => return Err(e),
+            }
+        };
+        let written = write_snapshot(&mut f, key.as_deref(), text).and_then(|()| {
+            // SAFETY: both names are in the directory the descriptor holds.
+            let r = unsafe {
+                libc::renameat(
+                    dir.fd.as_raw_fd(),
+                    tmp.as_ptr(),
+                    dir.fd.as_raw_fd(),
+                    name.as_ptr(),
+                )
+            };
+            if r == 0 {
+                Ok(())
+            } else {
+                Err(io::Error::last_os_error())
+            }
+        });
+        if let Err(e) = written {
+            dir.unlink(&tmp);
+            return Err(e);
+        }
+        Ok(dir.path_of(name))
+    }
+
+    /// Keep the file when the session ends: preserved.
+    pub fn keep(&mut self) {
+        self.kept = true;
+    }
+
+    /// The buffer was written in full: the file is not needed, even kept.
+    pub fn clear(&mut self) {
+        if let Some((dir, name)) = self.file.take() {
+            dir.unlink(&name);
+        }
+        self.kept = false;
+    }
+
+    /// The buffer is given up, for another or at the end: its file goes,
+    /// unless kept.
+    pub fn retire(&mut self) {
+        if let Some((dir, name)) = self.file.take() {
+            if !self.kept {
+                dir.unlink(&name);
+            }
+        }
+        self.kept = false;
+    }
+
+    /// Take `info`, just recovered, as this session's file: kept until the
+    /// buffer is written, so that it is not lost before.
+    pub fn adopt(&mut self, info: &RecoverInfo) {
+        self.retire();
+        self.file = Some((Rc::clone(&info.dir), info.name.clone()));
+        self.kept = true;
+    }
+
+    /// Whether `info` is this session's own file.
+    pub fn holds(&self, info: &RecoverInfo) -> bool {
+        self.file
+            .as_ref()
+            .is_some_and(|(dir, name)| dir.path == info.dir.path && *name == info.name)
+    }
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        if !std::thread::panicking() {
+            self.retire();
+        }
+    }
+}
+
+/// A name for a new session's recovery file, for the file `orig`: unique
+/// to this process by a counter, and to it among processes by its id.
+fn session_name(orig: Option<&Path>) -> io::Result<CString> {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    static SESSIONS: AtomicU32 = AtomicU32::new(0);
     let name = orig
         .and_then(|p| p.file_name())
         .and_then(|s| s.to_str())
@@ -350,48 +460,47 @@ pub fn preserve(orig: Option<&Path>, text: &str, base: &str) -> io::Result<PathB
             }
         })
         .collect();
-    // A name already taken -- a second preserve within the same second, or
-    // something planted -- gets a numeric suffix rather than being reused.
-    let mut n = 0u32;
-    let (name, mut f) = loop {
-        let name = match n {
-            0 => c_name(&format!("recover.{}.{}.{}", safe, pid, secs))?,
-            _ => c_name(&format!("recover.{}.{}.{}.{}", safe, pid, secs, n))?,
-        };
-        match dir.create(&name) {
-            Ok(f) => break (name, f),
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists && n < 100 => n += 1,
-            Err(e) => return Err(e),
-        }
-    };
-    let written = (|| -> io::Result<()> {
-        writeln!(f, "{}", MAGIC)?;
-        // The pathname as its bytes, so a name that is not UTF-8 recovers
-        // to the same file -- with `\` and newline escaped, so a name holding
-        // a newline cannot end the field or forge the `---` that starts the
-        // body.
-        f.write_all(b"path: ")?;
-        if let Some(p) = orig {
-            f.write_all(&escape_field(p.as_os_str().as_bytes()))?;
-        }
-        f.write_all(b"\n")?;
-        writeln!(f, "time: {}", secs)?;
-        writeln!(f, "user: {}", std::env::var("USER").unwrap_or_default())?;
-        writeln!(f, "---")?;
-        // The buffer as the bytes it stands for (see `crate::bytes`).
-        f.write_all(&crate::bytes::encode(text))?;
-        if !text.is_empty() && !text.ends_with('\n') {
-            writeln!(f)?;
-        }
-        // On disk before it is reported saved: this runs on a hangup.
-        f.sync_all()
-    })();
-    if let Err(e) = written {
-        // A short file would be offered by `vi -r` as a whole buffer.
-        dir.unlink(&name);
-        return Err(e);
+    let pid = std::process::id();
+    let secs = now_secs();
+    match SESSIONS.fetch_add(1, Ordering::Relaxed) {
+        0 => c_name(&format!("recover.{}.{}.{}", safe, pid, secs)),
+        n => c_name(&format!("recover.{}.{}.{}.{}", safe, pid, secs, n)),
     }
-    Ok(dir.path_of(&name))
+}
+
+/// Write the recovery file for `orig` holding `text` to `f`, and sync it.
+fn write_snapshot(f: &mut File, orig: Option<&Path>, text: &str) -> io::Result<()> {
+    writeln!(f, "{}", MAGIC)?;
+    // The pathname as its bytes, so a name that is not UTF-8 recovers to
+    // the same file -- with `\` and newline escaped, so a name holding a
+    // newline cannot end the field or forge the `---` that starts the body.
+    f.write_all(b"path: ")?;
+    if let Some(p) = orig {
+        f.write_all(&escape_field(p.as_os_str().as_bytes()))?;
+    }
+    f.write_all(b"\n")?;
+    writeln!(f, "time: {}", now_secs())?;
+    writeln!(f, "user: {}", std::env::var("USER").unwrap_or_default())?;
+    writeln!(f, "---")?;
+    // The buffer as the bytes it stands for (see `crate::bytes`).
+    f.write_all(&crate::bytes::encode(text))?;
+    if !text.is_empty() && !text.ends_with('\n') {
+        writeln!(f)?;
+    }
+    // On the disk before it counts as saved.
+    f.sync_all()
+}
+
+/// Write `text` to a new recovery file under `base` for the (optional) original
+/// path, kept after this process. Returns the path of the recovery file.
+///
+/// The original path is recorded as its [`path_key`], so `vi -r` finds it
+/// from any directory, through `..` or a symbolic link to its directory.
+pub fn preserve(orig: Option<&Path>, text: &str, base: &str) -> io::Result<PathBuf> {
+    let mut session = Session::new();
+    let path = session.save(base, orig, text)?;
+    session.keep();
+    Ok(path)
 }
 
 /// A header field's bytes with `\` and newline escaped as `\\` and `\n`.

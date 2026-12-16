@@ -35,6 +35,14 @@ use crate::ui::{Screen, Terminal, TerminalSize};
 use crate::undo::GroupKind;
 use std::path::{Path, PathBuf};
 
+/// How long a pause in input, in milliseconds, before a changed buffer is
+/// saved for recovery.
+const SNAPSHOT_IDLE_MS: i32 = 4000;
+
+/// How many changes with no pause before a changed buffer is saved for
+/// recovery anyway (at the least; more for a big buffer).
+const SNAPSHOT_CHANGES: u64 = 200;
+
 /// How many map expansions in a row may yield no key before the maps are
 /// taken to loop (see `Editor::next_input_key`).
 const MAX_FRUITLESS_EXPANSIONS: usize = 1000;
@@ -245,6 +253,10 @@ pub struct Editor {
     /// (`None`, there was no file).  A write to it, unforced, checks the
     /// file is still that (see `file::Expect`).
     disk: Option<(PathBuf, Option<crate::file::FileStamp>)>,
+    /// The buffer's recovery file (see `recover::Session`).
+    session: crate::recover::Session,
+    /// `buffer.changes()` when the buffer was last snapshot, or loaded.
+    snapshot_changes: u64,
     /// Files (as [`crate::recover::path_key`]s) to recover the first time
     /// they are edited: `-r`'s operands, and `:recover`'s.
     recover_pending: Vec<PathBuf>,
@@ -369,6 +381,18 @@ pub struct Editor {
     silent_mode: bool,
 }
 
+impl Drop for Editor {
+    /// A panic unwinding through the editor is a crash: what the user had
+    /// is saved for recovery, and they are told, as on a hangup.  (The panic
+    /// hook has already given the terminal back: see
+    /// `ui::install_panic_hook`.)
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            self.preserve_buffer();
+        }
+    }
+}
+
 impl Editor {
     /// Create a new editor.
     ///
@@ -411,6 +435,8 @@ impl Editor {
             last_quit_serial: None,
             readonly_from_file: false,
             disk: None,
+            session: crate::recover::Session::new(),
+            snapshot_changes: 0,
             recover_pending: Vec::new(),
             recover_next_edit: false,
             initial_commands: Vec::new(),
@@ -478,6 +504,8 @@ impl Editor {
             last_quit_serial: None,
             readonly_from_file: false,
             disk: None,
+            session: crate::recover::Session::new(),
+            snapshot_changes: 0,
             recover_pending: Vec::new(),
             recover_next_edit: false,
             initial_commands: Vec::new(),
@@ -548,6 +576,8 @@ impl Editor {
             last_quit_serial: None,
             readonly_from_file: false,
             disk: None,
+            session: crate::recover::Session::new(),
+            snapshot_changes: 0,
             recover_pending: Vec::new(),
             recover_next_edit: false,
             initial_commands: Vec::new(),
@@ -738,11 +768,14 @@ impl Editor {
         let recovered = self.take_recovery(&path_buf);
         let mut recover_note = None;
         let mut was_recovered = false;
+        let mut adopt = None;
         match recovered {
             Recovery::NotAsked => {}
             Recovery::Found { body, info, older } => {
                 new_buffer = Buffer::from_text(&body);
-                crate::recover::remove(&info);
+                // The recovery file stays until the buffer is written: removed
+                // now, a crash before then would lose the only copy.
+                adopt = Some(info);
                 was_recovered = true;
                 let mut note = format!("Recovered {path}");
                 if older > 0 {
@@ -758,6 +791,9 @@ impl Editor {
         }
 
         self.replace_buffer(new_buffer);
+        if let Some(info) = adopt {
+            self.session.adopt(&info);
+        }
         // A new file is the current pathname, the outgoing one
         // the alternate (`#`); editing the same file again (`:e!`) leaves
         // both as they were.
@@ -831,7 +867,12 @@ impl Editor {
         if !asked {
             return Recovery::NotAsked;
         }
-        let mut found = crate::recover::find_all_for(&self.options.directory, path).into_iter();
+        // This session's own file is the buffer as it is, not a recovery.
+        let mut found = crate::recover::find_all_for(&self.options.directory, path)
+            .into_iter()
+            .filter(|i| !self.session.holds(i))
+            .collect::<Vec<_>>()
+            .into_iter();
         let Some(info) = found.next() else {
             return Recovery::None;
         };
@@ -1087,6 +1128,10 @@ impl Editor {
                 write!(stdout, ":")?;
                 stdout.flush()?;
             }
+            // The prompt first: the user may be some time answering it.
+            if stdin_is_tty {
+                self.snapshot_when_idle(false);
+            }
 
             // Read a line of input
             let mut line = String::new();
@@ -1253,6 +1298,9 @@ impl Editor {
                     .as_ref()
                     .is_some_and(|s| s.pending_literal);
             self.terminal.set_signal_keys(!literal)?;
+            // After the terminal is set for the next key: it may be typed
+            // during the wait.
+            self.snapshot_when_idle(reader.has_buffered() || self.input.has_queued());
 
             match reader.read_key() {
                 Ok(key) => self.handle_key(key),
@@ -1389,18 +1437,10 @@ impl Editor {
         if !self.buffer.is_modified() {
             return None;
         }
-        let orig = self.files.current_file().map(|p| p.to_path_buf());
-        match crate::recover::preserve(
-            orig.as_deref(),
-            &self.buffer.as_text(),
-            &self.options.directory,
-        ) {
-            Ok(path) => {
-                crate::recover::notify(orig.as_deref());
-                Some(path)
-            }
-            Err(_) => None,
-        }
+        let path = self.snapshot().ok()?;
+        self.session.keep();
+        crate::recover::notify(self.files.current_file());
+        Some(path)
     }
 
     /// After `-t`: the argument list is the file operands, with the tag's
@@ -3863,14 +3903,13 @@ impl Editor {
             ExCommand::Args => Ok(ExResult::StatusMessage(self.files.format_args())),
             ExCommand::Preserve => {
                 // :preserve always saves the buffer (independent of modified).
-                let orig = self.files.current_file().map(|p| p.to_path_buf());
-                match crate::recover::preserve(
-                    orig.as_deref(),
-                    &self.buffer.as_text(),
-                    &self.options.directory,
-                ) {
+                match self.snapshot() {
                     Ok(_) => {
-                        crate::recover::notify(orig.as_deref());
+                        self.session.keep();
+                        crate::recover::notify(self.files.current_file());
+                        // The saving `preserve` does is a complete write
+                        // (POSIX ex, ASYNCHRONOUS EVENTS).
+                        self.buffer.mark_saved();
                         Ok(ExResult::StatusMessage("File preserved".to_string()))
                     }
                     Err(e) => Ok(ExResult::Error(format!("preserve failed: {}", e))),
@@ -4820,6 +4859,44 @@ impl Editor {
     fn replace_buffer(&mut self, buffer: Buffer) {
         self.buffer = buffer;
         self.buffer_generation += 1;
+        // The recovery file was the buffer's given up.
+        self.session.retire();
+        self.snapshot_changes = self.buffer.changes();
+    }
+
+    /// Whether the buffer has changed since its last snapshot, or since it
+    /// was loaded or written.
+    fn snapshot_stale(&self) -> bool {
+        self.buffer.is_modified() && self.buffer.changes() != self.snapshot_changes
+    }
+
+    /// Save the buffer to its recovery file.
+    fn snapshot(&mut self) -> std::io::Result<PathBuf> {
+        let orig = self.files.current_file().map(|p| p.to_path_buf());
+        self.snapshot_changes = self.buffer.changes();
+        self.session.save(
+            &self.options.directory,
+            orig.as_deref(),
+            &self.buffer.as_text(),
+        )
+    }
+
+    /// Snapshot a buffer changed since its last snapshot when the user
+    /// pauses -- no input for `SNAPSHOT_IDLE_MS` -- or after many changes
+    /// with no pause, so a crash, a kill or a lost terminal costs little.
+    /// `queued`: keys are already waiting, so there is no pause yet.
+    fn snapshot_when_idle(&mut self, queued: bool) {
+        if queued || !self.snapshot_stale() {
+            return;
+        }
+        let behind = self.buffer.changes().saturating_sub(self.snapshot_changes);
+        // A big buffer takes longer to save: more changes between saves.
+        let bound = SNAPSHOT_CHANGES.max(self.buffer.line_count() as u64 / 50);
+        if behind >= bound || !crate::input::lines::input_ready(SNAPSHOT_IDLE_MS) {
+            if let Err(e) = self.snapshot() {
+                self.set_error(&format!("cannot save for recovery: {e}"));
+            }
+        }
     }
 
     /// Execute :cd command - change directory.
@@ -5236,6 +5313,12 @@ impl Editor {
             Some((seen, stamp)) if !overridable && *seen == path => Expect::Stamp(*stamp),
             _ => Expect::Anything,
         };
+        // Before the edit file is written over, the buffer is saved for
+        // recovery: a write that fails part way may have cost the file its
+        // old contents, and the buffer is then the only copy.
+        if is_current && !append && self.snapshot_stale() {
+            let _ = self.snapshot();
+        }
         let written = write_lines(&self.buffer, &path, lines, append, expect)?;
         if is_current {
             self.disk = Some((path.clone(), Some(written.stamp)));
@@ -5245,6 +5328,7 @@ impl Editor {
         // file other than a terminal (POSIX ex, ASYNCHRONOUS EVENTS).
         if lines.is_none() && !written.to_terminal {
             self.buffer.mark_saved();
+            self.session.clear();
         }
         let stats = written.stats;
         self.files.clear_pathname_changed();

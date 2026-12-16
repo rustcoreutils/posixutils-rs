@@ -76,6 +76,22 @@ impl ViPtySession {
     /// `.exrc`. Startup configuration is read only when vi is *not* in silent
     /// mode, so a PTY session is the only place it can be exercised.
     fn with_home(file_path: &Path, rows: u16, cols: u16, home: Option<&Path>) -> Self {
+        Self::spawn(file_path, rows, cols, home, None)
+    }
+
+    /// As [`ViPtySession::new`], with `TMPDIR` -- where the recovery files
+    /// go -- set to `tmpdir`, so a test sees only its own.
+    fn with_tmpdir(file_path: &Path, tmpdir: &Path) -> Self {
+        Self::spawn(file_path, 25, 80, None, Some(tmpdir))
+    }
+
+    fn spawn(
+        file_path: &Path,
+        rows: u16,
+        cols: u16,
+        home: Option<&Path>,
+        tmpdir: Option<&Path>,
+    ) -> Self {
         let pty_system = native_pty_system();
         let pair = pty_system
             .openpty(PtySize {
@@ -89,6 +105,9 @@ impl ViPtySession {
         let mut cmd = CommandBuilder::new(env!("CARGO_BIN_EXE_vi"));
         cmd.arg(file_path);
         cmd.env("TERM", "vt100");
+        if let Some(tmpdir) = tmpdir {
+            cmd.env("TMPDIR", tmpdir);
+        }
         if let Some(home) = home {
             cmd.env("HOME", home);
             // EXINIT wins over $HOME/.exrc, so it must not leak in from the
@@ -539,6 +558,73 @@ fn test_pty_vi_write_to_terminal_is_not_a_save() {
     vi.keys("x:wq\r");
     assert!(vi.wait());
     assert_eq!(std::fs::read_to_string(&path).unwrap(), "\n");
+}
+
+/// `ex -s -r file` with `TMPDIR` set to `tmpdir`, printing the buffer:
+/// what is recovered.
+fn recovered(tmpdir: &Path, file: &Path) -> String {
+    let mut child = std::process::Command::new(plib::testing::get_binary_path("ex"))
+        .args(["-s", "-r"])
+        .arg(file)
+        .env("TMPDIR", tmpdir)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(b"%p\nq!\n").unwrap();
+    String::from_utf8(child.wait_with_output().unwrap().stdout).unwrap()
+}
+
+/// Whether there is any recovery file under `tmpdir`.
+fn any_recovery_file(tmpdir: &Path) -> bool {
+    let out = std::process::Command::new(plib::testing::get_binary_path("ex"))
+        .arg("-r")
+        .env("TMPDIR", tmpdir)
+        .stdin(std::process::Stdio::null())
+        .output()
+        .unwrap();
+    !String::from_utf8_lossy(&out.stdout).contains("No files to recover")
+}
+
+/// A changed buffer is saved for recovery when the user pauses, so vi
+/// killed outright loses nothing typed before the pause.
+#[test]
+fn test_pty_vi_pause_saves_for_recovery() {
+    let (td, path) = fixture("idle.txt", "original\n");
+    let mut vi = ViPtySession::with_tmpdir(&path, td.path());
+    vi.sleep_ms(500);
+    vi.keys("ccrecovered me\x1b");
+    vi.sleep_ms(4800);
+    vi.signal(libc::SIGKILL);
+    vi.wait();
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "original\n");
+    assert_eq!(recovered(td.path(), &path), "recovered me\n");
+}
+
+/// Typing without a pause is saved for recovery too, every so many
+/// changes; and a session that ends cleanly leaves no recovery file.
+#[test]
+fn test_pty_vi_changes_save_for_recovery_and_exit_cleans_up() {
+    let (td, path) = fixture("busy.txt", "\n");
+    let mut vi = ViPtySession::with_tmpdir(&path, td.path());
+    vi.sleep_ms(500);
+    vi.keys(&format!("i{}", "x".repeat(300)));
+    vi.sleep_ms(500);
+    vi.signal(libc::SIGKILL);
+    vi.wait();
+    assert!(recovered(td.path(), &path).starts_with(&"x".repeat(200)));
+
+    for quit in [":q!\r", ":wq\r"] {
+        let (td, path) = fixture("busy.txt", "\n");
+        let mut vi = ViPtySession::with_tmpdir(&path, td.path());
+        vi.sleep_ms(500);
+        vi.keys(&format!("i{}\x1b", "x".repeat(300)));
+        vi.sleep_ms(300);
+        vi.keys(quit);
+        assert!(vi.wait());
+        assert!(!any_recovery_file(td.path()), "left after {quit:?}");
+    }
 }
 
 /// Test: ^C in command mode discards the partial command (count).

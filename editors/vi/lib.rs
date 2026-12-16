@@ -103,6 +103,7 @@ pub fn run_editor(invoked_as: InvokedAs, args: &[String]) -> i32 {
     // nvi, only recovering one removes it.
     signals::install_hangup_handlers();
     signals::survive_write_failures();
+    ui::install_panic_hook();
 
     let mut opts = parse_args(invoked_as, args);
     let prog_name = invoked_as.name();

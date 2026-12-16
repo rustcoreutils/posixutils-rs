@@ -56,6 +56,9 @@ pub struct Buffer {
     cursor: Position,
     /// Whether the buffer has been modified.
     modified: bool,
+    /// Changes made to the lines so far, recorded or not: what has changed
+    /// since some moment is the difference.
+    changes: u64,
     /// The marks `a`-`z`, then the previous-context mark (`'`/`` ` ``).
     marks: [Option<Anchor>; MARK_SLOTS],
     /// Positions held for callers ([`Buffer::hold`]), a stack.
@@ -125,6 +128,7 @@ impl Buffer {
             lines,
             cursor: Position::start(),
             modified: false,
+            changes: 0,
             marks: [None; MARK_SLOTS],
             held: Vec::new(),
             gone: None,
@@ -173,6 +177,7 @@ impl Buffer {
             }
         }
         let removed = self.lines.splice(at, end, new);
+        self.changes += 1;
         if let Some(gone) = &mut self.gone {
             gone.extend(removed.iter().map(|e| e.id));
         }
@@ -197,6 +202,7 @@ impl Buffer {
         let before = (!covered).then(|| entry.clone());
         let line = &mut self.lines.get_mut(idx)?.line;
         let result = f(line);
+        self.changes += 1;
         match before {
             // Nothing changed: not a change, for `u` or for the file.  A
             // record made first would have cleared the redo list.
@@ -515,6 +521,11 @@ impl Buffer {
     /// Check if buffer is modified.
     pub fn is_modified(&self) -> bool {
         self.modified
+    }
+
+    /// Changes made to the lines so far.
+    pub fn changes(&self) -> u64 {
+        self.changes
     }
 
     /// Mark buffer as saved.

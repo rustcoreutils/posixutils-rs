@@ -120,11 +120,23 @@ pub fn path(text: &str) -> PathBuf {
 /// Write editor text and a newline to standard output as the bytes it
 /// stands for: an escaped byte goes out as itself, not as the private-use
 /// character that holds it.
+///
+/// These are the editor's only ways to print.  A failed write is ignored,
+/// where `println!` would panic: standard output may be a pipe whose reader
+/// has gone, and that must not end the session.
 pub fn println(text: &str) {
     use std::io::Write;
     let mut out = std::io::stdout().lock();
     let _ = out.write_all(&encode(text));
     let _ = out.write_all(b"\n");
+}
+
+/// As [`println`], without the newline, and flushed: a prompt.
+pub fn print(text: &str) {
+    use std::io::Write;
+    let mut out = std::io::stdout().lock();
+    let _ = out.write_all(&encode(text));
+    let _ = out.flush();
 }
 
 /// As [`println`], to standard error.

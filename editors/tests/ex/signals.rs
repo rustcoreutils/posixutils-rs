@@ -194,13 +194,14 @@ fn test_ex_survives_printing_to_a_closed_pipe() {
         .stdin
         .take()
         .unwrap()
-        .write_all(b"%p\n1d\nw\nq\n")
+        .write_all(b"%p\n1d\n!true\nw\nq\n")
         .unwrap();
     let mut first = String::new();
     out.read_line(&mut first).unwrap();
     assert_eq!(first, "line 0\n");
     drop(out);
     let status = child.wait().unwrap();
-    assert!(status.code().is_some(), "ex was killed: {status:?}");
+    // `!true` prints its warning to the closed pipe too.
+    assert!(status.success(), "{status:?}");
     assert!(fs::read_to_string(&file).unwrap().starts_with("line 1\n"));
 }

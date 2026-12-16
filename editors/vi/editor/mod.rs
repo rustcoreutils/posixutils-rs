@@ -849,7 +849,7 @@ impl Editor {
             self.buffer.move_to_first_non_blank();
             for cmd in &commands {
                 if let Err(e) = self.execute_ex_input(cmd) {
-                    eprintln!("{}: {}", self.initial_prog, e);
+                    crate::bytes::eprintln(&format!("{}: {}", self.initial_prog, e));
                 }
             }
         }
@@ -1245,7 +1245,7 @@ impl Editor {
                 }
                 Err(e) => {
                     if !self.silent_mode {
-                        eprintln!("Read error: {}", e);
+                        crate::bytes::eprintln(&format!("Read error: {}", e));
                     }
                     self.should_quit = true;
                     self.exit_code = 1;
@@ -4406,7 +4406,7 @@ impl Editor {
                         // Exists but unreadable -- say so rather than start up
                         // as though the user had no configuration.
                         Err(e) => {
-                            eprintln!("{}: {}", exrc_path, e);
+                            crate::bytes::eprintln(&format!("{}: {}", exrc_path, e));
                         }
                     }
                 }
@@ -4423,7 +4423,7 @@ impl Editor {
                     }
                     Ok(None) => {}
                     Err(e) => {
-                        eprintln!("{}: {}", local_exrc, e);
+                        crate::bytes::eprintln(&format!("{}: {}", local_exrc, e));
                     }
                 }
             }
@@ -4448,9 +4448,9 @@ impl Editor {
 
         if warn {
             if was_raw {
-                println!();
+                crate::bytes::println("");
             }
-            println!("[No write since last change]");
+            crate::bytes::println("[No write since last change]");
         }
         // A command `%`, `#` or `!` changed is shown, after a
         // `!`, as it will run.
@@ -4463,7 +4463,7 @@ impl Editor {
         // A blank line before the output on the screen; not in ex, where it
         // would be a stray line of output.
         if was_raw {
-            println!();
+            crate::bytes::println("");
         }
         let result = if command.is_empty() {
             // :shell - start interactive shell
@@ -4485,9 +4485,7 @@ impl Editor {
         // the `q` of a following `q!`, leaving a bare `!`, which starts an
         // interactive shell and hangs the session.
         if was_raw && result.is_ok() {
-            use std::io::{self, Write};
-            print!("\nPress ENTER or type command to continue");
-            io::stdout().flush()?;
+            crate::bytes::print("\nPress ENTER or type command to continue");
             let mut buf = [0u8; 1];
             let _ = crate::input::lines::read_some(&mut buf);
         }
@@ -4518,7 +4516,7 @@ impl Editor {
     /// an informational message, so not under `-s`.
     fn ex_bang_done(&self) {
         if self.ex_standalone_mode && !self.silent_mode {
-            println!("!");
+            crate::bytes::println("!");
         }
     }
 
@@ -4640,7 +4638,7 @@ impl Editor {
         let was_raw = self.terminal.is_raw_mode();
         self.terminal.disable_raw_mode()?;
         if was_raw {
-            println!(); // Blank line before output, on the screen
+            crate::bytes::println(""); // Blank line before output, on the screen
         }
 
         let result = self.shell().write_to(command, &text);
@@ -4650,9 +4648,7 @@ impl Editor {
         // read consumes a byte of the *command stream*: see
         // `execute_shell_command`.
         if was_raw && result.is_ok() {
-            use std::io::{self, Write};
-            print!("\nPress ENTER or type command to continue");
-            io::stdout().flush()?;
+            crate::bytes::print("\nPress ENTER or type command to continue");
             let mut buf = [0u8; 1];
             let _ = crate::input::lines::read_some(&mut buf);
         }

@@ -12,6 +12,10 @@
 //! This library provides a complete vi editor implementation following
 //! the POSIX specification.
 
+// Print through `bytes::{print, println, eprintln}`, never the std macros:
+// they panic when a write fails, as it does to a pipe whose reader is gone.
+#![deny(clippy::print_stdout, clippy::print_stderr)]
+
 pub mod block;
 pub mod buffer;
 pub mod bytes;
@@ -113,9 +117,9 @@ pub fn run_editor(invoked_as: InvokedAs, args: &[String]) -> i32 {
     if opts.recover && opts.files.is_empty() && opts.tag.is_none() {
         let recs = recover::list(&recover::default_base());
         if recs.is_empty() {
-            println!("No files to recover");
+            bytes::println("No files to recover");
         } else {
-            println!("Recoverable files:");
+            bytes::println("Recoverable files:");
             for r in &recs {
                 bytes::println(&format!(
                     "  {}",
@@ -126,7 +130,7 @@ pub fn run_editor(invoked_as: InvokedAs, args: &[String]) -> i32 {
         return 0;
     }
     if let Some(e) = &opts.error {
-        eprintln!("{}: {}", prog_name, e);
+        bytes::eprintln(&format!("{}: {}", prog_name, e));
         return 1;
     }
 
@@ -143,7 +147,7 @@ pub fn run_editor(invoked_as: InvokedAs, args: &[String]) -> i32 {
     let mut editor = match Editor::new(opts.start_in_ex_mode, opts.silent_mode) {
         Ok(e) => e,
         Err(e) => {
-            eprintln!("{}: failed to initialize: {}", prog_name, e);
+            bytes::eprintln(&format!("{}: failed to initialize: {}", prog_name, e));
             return 1;
         }
     };
@@ -163,7 +167,7 @@ pub fn run_editor(invoked_as: InvokedAs, args: &[String]) -> i32 {
     // EXINIT and .exrc are not consulted.
     if !opts.silent_mode {
         if let Err(e) = editor.load_startup_config() {
-            eprintln!("{}: startup config: {}", prog_name, e);
+            bytes::eprintln(&format!("{}: startup config: {}", prog_name, e));
         }
         // Continue anyway - don't fail on config errors
     }
@@ -180,12 +184,12 @@ pub fn run_editor(invoked_as: InvokedAs, args: &[String]) -> i32 {
         // A tag that cannot be found is a diagnostic, as for `:tag`;
         // editing goes on.
         if let Err(e) = editor.tag(tag) {
-            eprintln!("{}: {}", prog_name, e);
+            bytes::eprintln(&format!("{}: {}", prog_name, e));
         }
         editor.set_args_after_tag(&opts.files);
     } else if !opts.files.is_empty() {
         if let Err(e) = editor.open_files(opts.files) {
-            eprintln!("{}: {}", prog_name, e);
+            bytes::eprintln(&format!("{}: {}", prog_name, e));
             return 1;
         }
     }
@@ -194,7 +198,7 @@ pub fn run_editor(invoked_as: InvokedAs, args: &[String]) -> i32 {
     match editor.run() {
         Ok(code) => code,
         Err(e) => {
-            eprintln!("{}: {}", prog_name, e);
+            bytes::eprintln(&format!("{}: {}", prog_name, e));
             1
         }
     }
@@ -254,8 +258,12 @@ fn parse_args(invoked_as: InvokedAs, args: &[String]) -> EditorOptions {
                 break;
             }
             "--version" => {
-                println!("{} {}", env!("CARGO_PKG_NAME"), env!("CARGO_PKG_VERSION"));
-                println!("{}", env!("CARGO_PKG_DESCRIPTION"));
+                bytes::println(&format!(
+                    "{} {}",
+                    env!("CARGO_PKG_NAME"),
+                    env!("CARGO_PKG_VERSION")
+                ));
+                bytes::println(env!("CARGO_PKG_DESCRIPTION"));
                 process::exit(0);
             }
             "--help" => {
@@ -330,41 +338,44 @@ fn print_usage(program: &str, invoked_as: InvokedAs) {
         "vi"
     };
 
-    println!("Usage: {} [options] [file...]", program);
-    println!();
-    println!("{}", env!("CARGO_PKG_DESCRIPTION"));
-    println!();
-    println!("Options:");
-    println!("  -R              Read-only mode");
-    println!("  -c command      Execute command after opening");
-    println!("  -r [file...]    Recover files; with no file, list recoverable ones");
-    println!("  -t tagstring    Edit the file containing tagstring");
-    println!("  -w size         Set the window option");
-    println!("  +command        Same as -c command");
+    bytes::println(&format!("Usage: {} [options] [file...]", program));
+    bytes::println("");
+    bytes::println(env!("CARGO_PKG_DESCRIPTION"));
+    bytes::println("");
+    bytes::println("Options:");
+    bytes::println("  -R              Read-only mode");
+    bytes::println("  -c command      Execute command after opening");
+    bytes::println("  -r [file...]    Recover files; with no file, list recoverable ones");
+    bytes::println("  -t tagstring    Edit the file containing tagstring");
+    bytes::println("  -w size         Set the window option");
+    bytes::println("  +command        Same as -c command");
 
     if invoked_as == InvokedAs::Ex {
-        println!("  -s              Silent (batch) mode");
-        println!("  -v              Start in visual mode");
+        bytes::println("  -s              Silent (batch) mode");
+        bytes::println("  -v              Start in visual mode");
     }
 
-    println!("  --version       Print version information");
-    println!("  --help, -h      Print this help message");
-    println!();
+    bytes::println("  --version       Print version information");
+    bytes::println("  --help, -h      Print this help message");
+    bytes::println("");
 
     if invoked_as == InvokedAs::Ex {
-        println!("In {} mode, enter commands at the ':' prompt.", name);
-        println!("Use 'visual' or 'vi' command to enter visual mode.");
+        bytes::println(&format!(
+            "In {} mode, enter commands at the ':' prompt.",
+            name
+        ));
+        bytes::println("Use 'visual' or 'vi' command to enter visual mode.");
     } else {
-        println!("While editing:");
-        println!("  :q              Quit");
-        println!("  :w              Write file");
-        println!("  :wq             Write and quit");
-        println!("  :q!             Quit without saving");
-        println!("  i               Enter insert mode");
-        println!("  ESC             Return to command mode");
-        println!("  /pattern        Search forward");
-        println!("  ?pattern        Search backward");
-        println!("  Q               Enter ex mode");
-        println!("  :help           Show help");
+        bytes::println("While editing:");
+        bytes::println("  :q              Quit");
+        bytes::println("  :w              Write file");
+        bytes::println("  :wq             Write and quit");
+        bytes::println("  :q!             Quit without saving");
+        bytes::println("  i               Enter insert mode");
+        bytes::println("  ESC             Return to command mode");
+        bytes::println("  /pattern        Search forward");
+        bytes::println("  ?pattern        Search backward");
+        bytes::println("  Q               Enter ex mode");
+        bytes::println("  :help           Show help");
     }
 }

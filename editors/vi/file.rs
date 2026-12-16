@@ -234,76 +234,197 @@ impl FileManager {
     }
 }
 
-/// Read a file into a buffer.
+/// What vi last saw of a file on disk: which file it was, and when and to
+/// what size it was last changed.  A file whose stamp differs has been
+/// changed, or replaced, by something other than this editor since.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FileStamp {
+    dev: u64,
+    ino: u64,
+    mtime: i64,
+    mtime_nsec: i64,
+    size: u64,
+}
+
+impl FileStamp {
+    /// The stamp of an open file.
+    fn of(file: &File) -> std::io::Result<Self> {
+        use std::os::unix::fs::MetadataExt;
+        let m = file.metadata()?;
+        Ok(Self {
+            dev: m.dev(),
+            ino: m.ino(),
+            mtime: m.mtime(),
+            mtime_nsec: m.mtime_nsec(),
+            size: m.size(),
+        })
+    }
+}
+
+/// Read a file into a buffer, with the stamp of what was read: `None` if
+/// there was no file.
 ///
 /// Only a file that is not there is a new, empty buffer. Any other failure is
 /// reported: `Path::exists` is false whenever `stat` fails, so testing it
 /// opened a file behind an unsearchable directory as an empty buffer.
-pub fn read_file(path: &Path) -> Result<Buffer> {
-    match fs::read(path) {
-        Ok(bytes) => Ok(Buffer::from_text(&crate::bytes::decode(&bytes))),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Buffer::new()),
-        Err(e) => Err(e.into()),
-    }
-}
-
-/// Write buffer to a file.
-pub fn write_file(buffer: &Buffer, path: &Path, append: bool) -> Result<WriteStats> {
-    let file = if append {
-        OpenOptions::new().create(true).append(true).open(path)?
-    } else {
-        File::create(path)?
+pub fn read_file(path: &Path) -> Result<(Buffer, Option<FileStamp>)> {
+    use std::io::Read;
+    let mut file = match File::open(path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((Buffer::new(), None)),
+        Err(e) => return Err(e.into()),
     };
-
-    let mut writer = BufWriter::new(file);
-    let mut bytes = 0;
-    let lines = buffer.line_count();
-
-    for line_num in 1..=lines {
-        if let Some(line) = buffer.line(line_num) {
-            let content = crate::bytes::encode(line.content());
-            writer.write_all(&content)?;
-            writer.write_all(b"\n")?;
-            bytes += content.len() + 1;
-        }
-    }
-
-    writer.flush()?;
-
-    Ok(WriteStats { lines, bytes })
+    // The stamp before the read: a change made during it then shows.
+    let stamp = FileStamp::of(&file)?;
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)?;
+    Ok((
+        Buffer::from_text(&crate::bytes::decode(&bytes)),
+        Some(stamp),
+    ))
 }
 
-/// Write a range of buffer lines to a file.
-pub fn write_range(
+/// What is to be checked of a file before it is overwritten: that it is
+/// still as vi last saw it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Expect {
+    /// No check (`!`, the `writeany` option, a file other than the edit
+    /// file, or one vi has no record of).
+    Anything,
+    /// The file as vi last read or wrote it -- `None`, no file at all.
+    Stamp(Option<FileStamp>),
+}
+
+/// The outcome of a write.
+#[derive(Debug, Clone, Copy)]
+pub struct Written {
+    /// What was written.
+    pub stats: WriteStats,
+    /// The file as written.
+    pub stamp: FileStamp,
+    /// Whether it went to a terminal, which is not a complete write (POSIX
+    /// ex, ASYNCHRONOUS EVENTS).
+    pub to_terminal: bool,
+}
+
+/// Write buffer lines -- `lines`, or all -- to `path`, appending or
+/// replacing its contents.
+///
+/// A file is written in place, through a symbolic link if `path` is one,
+/// so its hard links, owner and permissions stay as they were.  When the
+/// contents are replaced, the space for the new contents is reserved
+/// first where the system can (a full file system or a file-size limit is
+/// then an error with the file untouched), the new bytes go over the old
+/// from the start, the file is cut to their length, and it is synced to
+/// the disk: a write that returns success has the contents on the disk,
+/// and any failure is an error.  With `expect` a stamp, a file that is no
+/// longer as vi last saw it is not touched.
+pub fn write_lines(
     buffer: &Buffer,
     path: &Path,
-    start: usize,
-    end: usize,
+    lines: Option<(usize, usize)>,
     append: bool,
-) -> Result<WriteStats> {
-    let file = if append {
-        OpenOptions::new().create(true).append(true).open(path)?
-    } else {
-        File::create(path)?
+    expect: Expect,
+) -> Result<Written> {
+    let (start, end) = lines.unwrap_or((1, buffer.line_count()));
+    let lines = || {
+        (start..=end)
+            .filter_map(|n| buffer.line(n))
+            .map(|l| crate::bytes::encode(l.content()))
     };
+    let file = open_for_write(path, append, expect)?;
+    let regular = file.metadata()?.file_type().is_file();
+    // SAFETY: isatty on an open descriptor.
+    let to_terminal = unsafe { libc::isatty(std::os::fd::AsRawFd::as_raw_fd(&file)) } == 1;
 
-    let mut writer = BufWriter::new(file);
-    let mut bytes = 0;
-    let mut lines = 0;
+    let length: u64 = lines().map(|l| l.len() as u64 + 1).sum();
+    if regular && !append {
+        reserve(&file, length)?;
+    }
+    let mut writer = BufWriter::new(&file);
+    let mut count = 0;
+    for line in lines() {
+        writer.write_all(&line)?;
+        writer.write_all(b"\n")?;
+        count += 1;
+    }
+    writer.flush()?;
+    drop(writer);
+    if regular {
+        if !append {
+            file.set_len(length)?;
+        }
+        file.sync_all()?;
+    }
+    Ok(Written {
+        stats: WriteStats {
+            lines: count,
+            bytes: length as usize,
+        },
+        stamp: FileStamp::of(&file)?,
+        to_terminal,
+    })
+}
 
-    for line_num in start..=end {
-        if let Some(line) = buffer.line(line_num) {
-            let content = crate::bytes::encode(line.content());
-            writer.write_all(&content)?;
-            writer.write_all(b"\n")?;
-            bytes += content.len() + 1;
-            lines += 1;
+/// Open `path` to be written, not truncated: created if it is not there,
+/// positioned at its end to append.  With `expect` a stamp, an error if
+/// the file is not the one vi last saw, or is there when vi saw none.
+fn open_for_write(path: &Path, append: bool, expect: Expect) -> Result<File> {
+    let mut options = OpenOptions::new();
+    options.write(true).append(append);
+    let changed = || ViError::FileChanged(path.display().to_string());
+    loop {
+        // An existing file first, so that one created here is known to
+        // be new: then nothing else can have put it there.
+        match options.open(path) {
+            Ok(file) => {
+                if let Expect::Stamp(seen) = expect {
+                    if seen != Some(FileStamp::of(&file)?) {
+                        return Err(changed());
+                    }
+                }
+                return Ok(file);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
+        if let Expect::Stamp(Some(_)) = expect {
+            // The file vi read is gone: it was removed or renamed.
+            return Err(changed());
+        }
+        match options.clone().create_new(true).open(path) {
+            Ok(file) => return Ok(file),
+            // Created by something else between the two opens: look again.
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e.into()),
         }
     }
+}
 
-    writer.flush()?;
-
-    Ok(WriteStats { lines, bytes })
+/// Reserve `length` bytes of disk for `file`, so that writing that many
+/// cannot run out of space part way.  Where the file system or the system
+/// cannot reserve, nothing is done.
+fn reserve(file: &File, length: u64) -> Result<()> {
+    #[cfg(any(target_os = "linux", target_os = "android", target_os = "freebsd"))]
+    {
+        use std::os::fd::AsRawFd;
+        let Ok(length) = libc::off_t::try_from(length) else {
+            return Err(ViError::Io(std::io::ErrorKind::FileTooLarge.into()));
+        };
+        if length > 0 {
+            // SAFETY: an open descriptor; posix_fallocate returns an errno.
+            let err = unsafe { libc::posix_fallocate(file.as_raw_fd(), 0, length) };
+            match err {
+                0 => {}
+                // No reservation on this file system: write without one.
+                libc::EOPNOTSUPP | libc::EINVAL | libc::ENODEV | libc::ESPIPE => {}
+                _ => return Err(std::io::Error::from_raw_os_error(err).into()),
+            }
+        }
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "freebsd")))]
+    let _ = (file, length);
+    Ok(())
 }
 
 /// Statistics from a write operation.
@@ -385,7 +506,8 @@ mod tests {
         writeln!(tmp, "line two").unwrap();
         writeln!(tmp, "line three").unwrap();
 
-        let buffer = read_file(tmp.path()).unwrap();
+        let (buffer, stamp) = read_file(tmp.path()).unwrap();
+        assert!(stamp.is_some());
         assert_eq!(buffer.line_count(), 3);
         assert_eq!(buffer.line(1).unwrap().content(), "line one");
         assert_eq!(buffer.line(2).unwrap().content(), "line two");
@@ -411,7 +533,8 @@ mod tests {
     #[test]
     fn test_read_nonexistent_file() {
         // Reading a nonexistent file returns an empty buffer (new file case)
-        let buffer = read_file(Path::new("/nonexistent/file/path")).unwrap();
+        let (buffer, stamp) = read_file(Path::new("/nonexistent/file/path")).unwrap();
+        assert!(stamp.is_none());
         // Empty buffer has no lines yet (will get populated when editing)
         assert_eq!(buffer.line_count(), 0);
     }
@@ -421,11 +544,13 @@ mod tests {
         let buffer = Buffer::from_text("hello\nworld");
         let tmp = NamedTempFile::new().unwrap();
 
-        let stats = write_file(&buffer, tmp.path(), false).unwrap();
+        let stats = write_lines(&buffer, tmp.path(), None, false, Expect::Anything)
+            .unwrap()
+            .stats;
         assert_eq!(stats.lines, 2);
 
         // Read back and verify
-        let read_buffer = read_file(tmp.path()).unwrap();
+        let (read_buffer, _) = read_file(tmp.path()).unwrap();
         assert_eq!(read_buffer.line_count(), 2);
         assert_eq!(read_buffer.line(1).unwrap().content(), "hello");
         assert_eq!(read_buffer.line(2).unwrap().content(), "world");
@@ -436,10 +561,12 @@ mod tests {
         let buffer = Buffer::from_text("one\ntwo\nthree\nfour");
         let tmp = NamedTempFile::new().unwrap();
 
-        let stats = write_range(&buffer, tmp.path(), 2, 3, false).unwrap();
+        let stats = write_lines(&buffer, tmp.path(), Some((2, 3)), false, Expect::Anything)
+            .unwrap()
+            .stats;
         assert_eq!(stats.lines, 2);
 
-        let read_buffer = read_file(tmp.path()).unwrap();
+        let (read_buffer, _) = read_file(tmp.path()).unwrap();
         assert_eq!(read_buffer.line_count(), 2);
         assert_eq!(read_buffer.line(1).unwrap().content(), "two");
         assert_eq!(read_buffer.line(2).unwrap().content(), "three");
@@ -451,9 +578,9 @@ mod tests {
         let mut tmp = NamedTempFile::new().unwrap();
         writeln!(tmp, "existing").unwrap();
 
-        write_file(&buffer, tmp.path(), true).unwrap();
+        write_lines(&buffer, tmp.path(), None, true, Expect::Anything).unwrap();
 
-        let read_buffer = read_file(tmp.path()).unwrap();
+        let (read_buffer, _) = read_file(tmp.path()).unwrap();
         assert_eq!(read_buffer.line_count(), 2);
         assert_eq!(read_buffer.line(1).unwrap().content(), "existing");
         assert_eq!(read_buffer.line(2).unwrap().content(), "appended");

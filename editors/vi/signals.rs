@@ -155,14 +155,28 @@ pub fn install_hangup_handlers() {
     install(libc::SIGTERM, handle_hangup);
 }
 
-/// Ignore SIGPIPE for good, so that a write to a pipe with no reader is an
-/// EPIPE error and never ends the session with the buffer unsaved: `:w
-/// !cmd`, a `!` filter or `:r !cmd` whose program stops reading, `ex`
-/// printing into a pipeline that has closed.  Children get the default
-/// back (`std::process::Command` restores it in the child).
-pub fn ignore_broken_pipes() {
-    // SAFETY: setting a disposition to SIG_IGN.
-    unsafe { libc::signal(libc::SIGPIPE, libc::SIG_IGN) };
+extern "C" fn handle_write_failure(_: libc::c_int) {}
+
+/// Make a failed write an error, never the end of the session with the
+/// buffer unsaved.  SIGPIPE: a write to a pipe with no reader is then
+/// EPIPE -- `:w !cmd`, a `!` filter or `:r !cmd` whose program stops
+/// reading, ex printing into a pipeline that has closed.  SIGXFSZ: a write
+/// past the file-size limit is EFBIG.  Caught rather than ignored, as a
+/// caught signal goes back to the default across `exec`, so the programs
+/// vi runs start as they would anywhere.
+pub fn survive_write_failures() {
+    for signum in [libc::SIGPIPE, libc::SIGXFSZ] {
+        // SAFETY: an all-zero sigaction is valid; its handler and mask are
+        // then set through the API.
+        unsafe {
+            let mut action: libc::sigaction = std::mem::zeroed();
+            let handler: extern "C" fn(libc::c_int) = handle_write_failure;
+            action.sa_sigaction = handler as usize;
+            libc::sigemptyset(&mut action.sa_mask);
+            action.sa_flags = libc::SA_RESTART;
+            libc::sigaction(signum, &action, std::ptr::null_mut());
+        }
+    }
 }
 
 /// Install the ex-mode handler for SIGINT, which ex acts on itself (POSIX ex,

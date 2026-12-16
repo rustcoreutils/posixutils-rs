@@ -48,6 +48,9 @@ pub enum ViError {
     MoreFiles,
     /// Target file exists and is not the current pathname (write rules 3/5).
     FileExists(String),
+    /// The file to be written is no longer as it was read or last written:
+    /// something else changed it.
+    FileChanged(String),
     /// Partial write over an existing file (write rule 6; not overridable).
     PartialWriteExists(String),
     /// Invalid option.
@@ -109,6 +112,9 @@ impl fmt::Display for ViError {
             ViError::ReadOnly => write!(f, "Read-only mode"),
             ViError::MoreFiles => write!(f, "No write since last change (more files to edit)"),
             ViError::FileExists(p) => write!(f, "File exists: {} (use ! to override)", p),
+            ViError::FileChanged(p) => {
+                write!(f, "{}: changed since it was read (use ! to override)", p)
+            }
             ViError::PartialWriteExists(p) => {
                 write!(f, "File exists: {} (partial write cannot be forced)", p)
             }

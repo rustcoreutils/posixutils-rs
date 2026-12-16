@@ -42,7 +42,7 @@ pub use command::{
 pub use editor::{Editor, ExInsertMode, FindCommand, LastCommand};
 pub use error::{Result, ViError};
 pub use ex::{parse_ex_command, Address, AddressRange, ExCommand, ExResult};
-pub use file::{read_file, write_file, FileInfo, FileManager, WriteStats};
+pub use file::{read_file, write_lines, Expect, FileInfo, FileManager, FileStamp, WriteStats};
 pub use input::{InputReader, Key};
 pub use mode::{enter_insert_mode, process_insert_key, InsertKind, InsertState, Mode};
 pub use options::Options;
@@ -102,7 +102,7 @@ pub fn run_editor(invoked_as: InvokedAs, args: &[String]) -> i32 {
     // removed behind the user's back, however old: as in historical ex and
     // nvi, only recovering one removes it.
     signals::install_hangup_handlers();
-    signals::ignore_broken_pipes();
+    signals::survive_write_failures();
 
     let mut opts = parse_args(invoked_as, args);
     let prog_name = invoked_as.name();

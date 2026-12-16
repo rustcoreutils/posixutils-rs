@@ -324,3 +324,95 @@ fn test_ex_non_utf8_current_pathname_is_kept() {
     assert_eq!(code, 0, "{}", String::from_utf8_lossy(&out));
     assert_eq!(out, b"one\none\ntwo\ntwo\n");
 }
+
+/// A file changed by something else since ex read it is not written over
+/// without `!`, which writes it.
+#[test]
+fn test_ex_write_refuses_a_file_changed_since_read() {
+    let (code, err, dir) = super::ex_run(
+        "a\n",
+        &["-s"],
+        "!printf 'changed elsewhere\\n' > in.txt\ns/a/b/\nw\n",
+    );
+    assert_ne!(code, 0);
+    assert!(err.contains("changed since it was read"), "{err}");
+    let path = dir.path().join("in.txt");
+    assert_eq!(fs::read_to_string(&path).unwrap(), "changed elsewhere\n");
+
+    let (code, err, dir) = super::ex_run(
+        "a\n",
+        &["-s"],
+        "!printf 'changed elsewhere\\n' > in.txt\ns/a/b/\nw!\nq\n",
+    );
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(
+        fs::read_to_string(dir.path().join("in.txt")).unwrap(),
+        "b\n"
+    );
+}
+
+/// A write past the file-size limit is an error, not death by SIGXFSZ;
+/// where the system can reserve the space first, the file is not touched.
+/// (With standard input not a terminal, ex then exits: POSIX ex, CONSEQUENCES
+/// OF ERRORS.)
+#[test]
+fn test_ex_write_past_the_file_size_limit() {
+    use std::os::unix::process::CommandExt;
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("f.txt");
+    fs::write(&path, "original\n").unwrap();
+    let mut child = Command::new(get_binary_path("ex"))
+        .arg("-s")
+        .arg(&path)
+        .current_dir(dir.path())
+        .env("TMPDIR", dir.path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn_with_limit()
+        .unwrap();
+    // Far more than the limit.
+    let script = "1,$d\n0a\n".to_string()
+        + &"0123456789012345678901234567890123456789\n".repeat(1000)
+        + ".\nw\nq!\n";
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(script.as_bytes())
+        .unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(
+        out.status.code().is_some(),
+        "ex was killed: {:?}",
+        out.status
+    );
+    assert_ne!(out.status.code(), Some(0));
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("too large"), "{err}");
+    #[cfg(any(target_os = "linux", target_os = "android", target_os = "freebsd"))]
+    assert_eq!(fs::read_to_string(&path).unwrap(), "original\n");
+
+    /// Spawn with a 4 KiB file-size limit.
+    trait SpawnWithLimit {
+        fn spawn_with_limit(&mut self) -> std::io::Result<std::process::Child>;
+    }
+    impl SpawnWithLimit for Command {
+        fn spawn_with_limit(&mut self) -> std::io::Result<std::process::Child> {
+            // SAFETY: setrlimit is async-signal-safe.
+            unsafe {
+                self.pre_exec(|| {
+                    let limit = libc::rlimit {
+                        rlim_cur: 4096,
+                        rlim_max: 4096,
+                    };
+                    if libc::setrlimit(libc::RLIMIT_FSIZE, &limit) != 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    Ok(())
+                })
+            };
+            self.spawn()
+        }
+    }
+}

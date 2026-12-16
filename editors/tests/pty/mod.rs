@@ -524,6 +524,23 @@ fn test_pty_vi_literal_next_takes_signal_characters() {
     assert_eq!(std::fs::read(&path).unwrap(), b"\x03\x1aa\n");
 }
 
+/// A write to a terminal is not a complete write (POSIX ex, ASYNCHRONOUS
+/// EVENTS): after `:w! /dev/tty` the buffer is still modified, and `:q`
+/// refuses.
+#[test]
+fn test_pty_vi_write_to_terminal_is_not_a_save() {
+    let (_td, path) = fixture("tty.txt", "ab\n");
+    let mut vi = ViPtySession::new(&path, 25, 80);
+    vi.sleep_ms(500);
+    vi.keys("x:w! /dev/tty\r");
+    vi.sleep_ms(300);
+    vi.keys("\r:q\r");
+    vi.sleep_ms(300);
+    vi.keys("x:wq\r");
+    assert!(vi.wait());
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "\n");
+}
+
 /// Test: ^C in command mode discards the partial command (count).
 #[test]
 fn test_pty_vi_interrupt_cancels_count() {

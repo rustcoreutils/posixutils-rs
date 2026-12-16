@@ -23,7 +23,7 @@ use crate::error::{Result, ViError};
 use crate::ex::cmdline::ExFlags;
 use crate::ex::command::{strip_line_terminator, MapMode, SubstituteFlags, CTRL_V};
 use crate::ex::{AddressRange, ExCommand, ExResult};
-use crate::file::{read_file, write_file, write_range, FileManager};
+use crate::file::{read_file, write_lines, Expect, FileManager};
 use crate::input::{InputQueue, InputReader, Key, KeySource, QueuedKey};
 use crate::maps::{keys_from_text, MapMatch};
 use crate::mode::{enter_insert_mode, process_insert_key, InsertKind, InsertState, Mode};
@@ -241,6 +241,10 @@ pub struct Editor {
     /// be written -- so the next edit may unset it, where it keeps a
     /// `:set readonly` the user made.
     readonly_from_file: bool,
+    /// The edit file as last read or written: its pathname, and its stamp
+    /// (`None`, there was no file).  A write to it, unforced, checks the
+    /// file is still that (see `file::Expect`).
+    disk: Option<(PathBuf, Option<crate::file::FileStamp>)>,
     /// Files (as [`crate::recover::path_key`]s) to recover the first time
     /// they are edited: `-r`'s operands, and `:recover`'s.
     recover_pending: Vec<PathBuf>,
@@ -406,6 +410,7 @@ impl Editor {
             command_serial: 0,
             last_quit_serial: None,
             readonly_from_file: false,
+            disk: None,
             recover_pending: Vec::new(),
             recover_next_edit: false,
             initial_commands: Vec::new(),
@@ -472,6 +477,7 @@ impl Editor {
             command_serial: 0,
             last_quit_serial: None,
             readonly_from_file: false,
+            disk: None,
             recover_pending: Vec::new(),
             recover_next_edit: false,
             initial_commands: Vec::new(),
@@ -541,6 +547,7 @@ impl Editor {
             command_serial: 0,
             last_quit_serial: None,
             readonly_from_file: false,
+            disk: None,
             recover_pending: Vec::new(),
             recover_next_edit: false,
             initial_commands: Vec::new(),
@@ -717,8 +724,14 @@ impl Editor {
         // A file that cannot be read (a directory, no
         // permission) gives an empty buffer, and editing goes on.
         let (mut new_buffer, unreadable) = match read_file(&path_buf) {
-            Ok(buffer) => (buffer, None),
-            Err(e) => (Buffer::new(), Some(e)),
+            Ok((buffer, stamp)) => {
+                self.disk = Some((path_buf.clone(), stamp));
+                (buffer, None)
+            }
+            Err(e) => {
+                self.disk = None;
+                (Buffer::new(), Some(e))
+            }
         };
         let exists = path_buf.exists();
         // -r or :recover: saved contents in place of the file's, if any.
@@ -5217,16 +5230,23 @@ impl Editor {
             return Err(ViError::PartialWriteExists(path.display().to_string()));
         }
 
-        let stats = match lines {
-            Some((start, end)) => write_range(&self.buffer, &path, start, end, append)?,
-            None => write_file(&self.buffer, &path, append)?,
+        // Unforced, the edit file must still be as it was read or last
+        // written: a write over another program's change would lose it.
+        let expect = match &self.disk {
+            Some((seen, stamp)) if !overridable && *seen == path => Expect::Stamp(*stamp),
+            _ => Expect::Anything,
         };
+        let written = write_lines(&self.buffer, &path, lines, append, expect)?;
+        if is_current {
+            self.disk = Some((path.clone(), Some(written.stamp)));
+        }
 
-        // Only a complete write means the buffer is saved; a partial write
-        // leaves the buffer modified.
-        if lines.is_none() {
+        // Only a complete write means the buffer is saved: all of it, to a
+        // file other than a terminal (POSIX ex, ASYNCHRONOUS EVENTS).
+        if lines.is_none() && !written.to_terminal {
             self.buffer.mark_saved();
         }
+        let stats = written.stats;
         self.files.clear_pathname_changed();
 
         // A file argument is the current pathname if there is

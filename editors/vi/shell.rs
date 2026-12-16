@@ -210,7 +210,7 @@ impl ShellExecutor {
         // each side waits for the other, and `:1,$!cat` on a large buffer hangs
         // the editor.  A command that exits early (`!head`) closes this
         // pipe, and the feeder sees EPIPE (see
-        // `signals::ignore_broken_pipes`).
+        // `signals::survive_write_failures`).
 
         let feeder = child.stdin.take().map(|mut stdin| {
             // The bytes the buffer stands for, escaped bytes as themselves.

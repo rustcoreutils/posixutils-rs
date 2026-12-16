@@ -807,7 +807,7 @@ fn test_file_read() {
     writeln!(tmp, "test content").unwrap();
     writeln!(tmp, "line two").unwrap();
 
-    let buffer = file::read_file(tmp.path()).unwrap();
+    let (buffer, _) = file::read_file(tmp.path()).unwrap();
     assert_eq!(buffer.line_count(), 2);
     assert_eq!(buffer.line(1).unwrap().content(), "test content");
 }
@@ -816,7 +816,7 @@ fn test_file_read() {
 fn test_file_read_nonexistent() {
     use std::path::Path;
 
-    let buffer = file::read_file(Path::new("/nonexistent/file")).unwrap();
+    let (buffer, _) = file::read_file(Path::new("/nonexistent/file")).unwrap();
     assert_eq!(buffer.line_count(), 0); // New file case
 }
 
@@ -828,7 +828,9 @@ fn test_file_write() {
     let buffer = Buffer::from_text("hello\nworld");
     let output = NamedTempFile::new().unwrap();
 
-    let stats = file::write_file(&buffer, output.path(), false).unwrap();
+    let stats = file::write_lines(&buffer, output.path(), None, false, file::Expect::Anything)
+        .unwrap()
+        .stats;
     assert_eq!(stats.lines, 2);
 
     let content = fs::read_to_string(output.path()).unwrap();
@@ -844,13 +846,71 @@ fn test_file_write_range() {
     let buffer = Buffer::from_text("one\ntwo\nthree\nfour");
     let output = NamedTempFile::new().unwrap();
 
-    let stats = file::write_range(&buffer, output.path(), 2, 3, false).unwrap();
+    let stats = file::write_lines(
+        &buffer,
+        output.path(),
+        Some((2, 3)),
+        false,
+        file::Expect::Anything,
+    )
+    .unwrap()
+    .stats;
     assert_eq!(stats.lines, 2);
 
     let content = fs::read_to_string(output.path()).unwrap();
     assert!(content.contains("two"));
     assert!(content.contains("three"));
     assert!(!content.contains("one"));
+}
+
+/// A write expecting the file as it was read refuses one changed since,
+/// and leaves it as it is.
+#[test]
+fn test_file_write_refuses_a_file_changed_since_read() {
+    use std::fs;
+    let dir = plib::tmp::TempDir::new().unwrap();
+    let path = dir.path().join("f");
+    fs::write(&path, "old\n").unwrap();
+    let (buffer, stamp) = file::read_file(&path).unwrap();
+    fs::write(&path, "changed elsewhere\n").unwrap();
+    let result = file::write_lines(&buffer, &path, None, false, file::Expect::Stamp(stamp));
+    assert!(matches!(result, Err(vi_rs::ViError::FileChanged(_))));
+    assert_eq!(fs::read_to_string(&path).unwrap(), "changed elsewhere\n");
+
+    // A file there when vi saw none was put there by something else.
+    let fresh = dir.path().join("g");
+    fs::write(&fresh, "made elsewhere\n").unwrap();
+    let result = file::write_lines(&buffer, &fresh, None, false, file::Expect::Stamp(None));
+    assert!(matches!(result, Err(vi_rs::ViError::FileChanged(_))));
+
+    // The stamp a write returns is what the next write expects.
+    let (_, stamp) = file::read_file(&path).unwrap();
+    let written =
+        file::write_lines(&buffer, &path, None, false, file::Expect::Stamp(stamp)).unwrap();
+    file::write_lines(
+        &buffer,
+        &path,
+        None,
+        false,
+        file::Expect::Stamp(Some(written.stamp)),
+    )
+    .unwrap();
+    assert_eq!(fs::read_to_string(&path).unwrap(), "old\n");
+}
+
+/// A file is written in place: a hard link sees the new contents, and
+/// shorter contents leave none of the old behind.
+#[test]
+fn test_file_write_in_place() {
+    use std::fs;
+    let dir = plib::tmp::TempDir::new().unwrap();
+    let path = dir.path().join("f");
+    let link = dir.path().join("link");
+    fs::write(&path, "a much longer old line\nand another\n").unwrap();
+    fs::hard_link(&path, &link).unwrap();
+    let buffer = Buffer::from_text("short");
+    file::write_lines(&buffer, &path, None, false, file::Expect::Anything).unwrap();
+    assert_eq!(fs::read_to_string(&link).unwrap(), "short\n");
 }
 
 // ============================================================================

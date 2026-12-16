@@ -16,6 +16,7 @@ mod bytes;
 mod conformance;
 mod counts;
 mod editing;
+mod errors;
 mod excmd;
 mod maps_tags;
 mod motions;
@@ -33,7 +34,7 @@ fn test_insert_hello_world() {
     let mut editor = Editor::new_headless();
 
     // Type: iHello World<ESC>
-    editor.execute_keys("iHello World\x1b").unwrap();
+    editor.execute_keys("iHello World\x1b");
 
     assert_eq!(editor.get_buffer_text().trim(), "Hello World");
     assert!(matches!(editor.get_mode(), Mode::Command));
@@ -44,7 +45,7 @@ fn test_insert_multiple_lines() {
     let mut editor = Editor::new_headless();
 
     // Type: iLine 1<Enter>Line 2<Enter>Line 3<ESC>
-    editor.execute_keys("iLine 1\nLine 2\nLine 3\x1b").unwrap();
+    editor.execute_keys("iLine 1\nLine 2\nLine 3\x1b");
 
     let text = editor.get_buffer_text();
     assert!(text.contains("Line 1"));
@@ -58,7 +59,7 @@ fn test_append_mode() {
     editor.set_buffer_text("Hello");
 
     // a appends after cursor, add " World"
-    editor.execute_keys("$a World\x1b").unwrap();
+    editor.execute_keys("$a World\x1b");
 
     assert_eq!(editor.get_buffer_text().trim(), "Hello World");
 }
@@ -69,7 +70,7 @@ fn test_append_end_of_line() {
     editor.set_buffer_text("Hello");
 
     // A appends at end of line
-    editor.execute_keys("A World\x1b").unwrap();
+    editor.execute_keys("A World\x1b");
 
     assert_eq!(editor.get_buffer_text().trim(), "Hello World");
 }
@@ -80,7 +81,7 @@ fn test_insert_at_beginning() {
     editor.set_buffer_text("World");
 
     // I inserts at first non-blank
-    editor.execute_keys("IHello \x1b").unwrap();
+    editor.execute_keys("IHello \x1b");
 
     assert_eq!(editor.get_buffer_text().trim(), "Hello World");
 }
@@ -91,7 +92,7 @@ fn test_open_line_below() {
     editor.set_buffer_text("Line 1\nLine 3");
 
     // o opens line below
-    editor.execute_keys("oLine 2\x1b").unwrap();
+    editor.execute_keys("oLine 2\x1b");
 
     let text = editor.get_buffer_text();
     assert!(text.contains("Line 1"));
@@ -105,7 +106,7 @@ fn test_open_line_above() {
     editor.set_buffer_text("Line 2\nLine 3");
 
     // O opens line above
-    editor.execute_keys("OLine 1\x1b").unwrap();
+    editor.execute_keys("OLine 1\x1b");
 
     let text = editor.get_buffer_text();
     let lines: Vec<&str> = text.lines().collect();
@@ -123,19 +124,19 @@ fn test_hjkl_motions() {
     editor.set_cursor(Position::new(1, 0));
 
     // Move right
-    editor.execute_keys("ll").unwrap();
+    editor.execute_keys("ll");
     assert_eq!(editor.get_cursor().column, 2);
 
     // Move down
-    editor.execute_keys("j").unwrap();
+    editor.execute_keys("j");
     assert_eq!(editor.get_cursor().line, 2);
 
     // Move left
-    editor.execute_keys("h").unwrap();
+    editor.execute_keys("h");
     assert_eq!(editor.get_cursor().column, 1);
 
     // Move up
-    editor.execute_keys("k").unwrap();
+    editor.execute_keys("k");
     assert_eq!(editor.get_cursor().line, 1);
 }
 
@@ -146,15 +147,15 @@ fn test_word_motions() {
     editor.set_cursor(Position::new(1, 0));
 
     // w moves to next word
-    editor.execute_keys("w").unwrap();
+    editor.execute_keys("w");
     assert_eq!(editor.get_cursor().column, 4); // "two"
 
     // Move again
-    editor.execute_keys("w").unwrap();
+    editor.execute_keys("w");
     assert_eq!(editor.get_cursor().column, 8); // "three"
 
     // b moves back
-    editor.execute_keys("b").unwrap();
+    editor.execute_keys("b");
     assert_eq!(editor.get_cursor().column, 4); // "two"
 }
 
@@ -165,15 +166,15 @@ fn test_line_motions() {
     editor.set_cursor(Position::new(1, 5));
 
     // 0 goes to start of line
-    editor.execute_keys("0").unwrap();
+    editor.execute_keys("0");
     assert_eq!(editor.get_cursor().column, 0);
 
     // ^ goes to first non-blank
-    editor.execute_keys("^").unwrap();
+    editor.execute_keys("^");
     assert_eq!(editor.get_cursor().column, 2);
 
     // $ goes to end of line
-    editor.execute_keys("$").unwrap();
+    editor.execute_keys("$");
     assert!(editor.get_cursor().column > 5);
 }
 
@@ -183,15 +184,15 @@ fn test_goto_line() {
     editor.set_buffer_text("Line 1\nLine 2\nLine 3\nLine 4\nLine 5");
 
     // G goes to last line
-    editor.execute_keys("G").unwrap();
+    editor.execute_keys("G");
     assert_eq!(editor.get_cursor().line, 5);
 
     // 1G goes to first line
-    editor.execute_keys("1G").unwrap();
+    editor.execute_keys("1G");
     assert_eq!(editor.get_cursor().line, 1);
 
     // 3G goes to line 3
-    editor.execute_keys("3G").unwrap();
+    editor.execute_keys("3G");
     assert_eq!(editor.get_cursor().line, 3);
 }
 
@@ -202,11 +203,11 @@ fn test_find_char() {
     editor.set_cursor(Position::new(1, 0));
 
     // fo finds 'o'
-    editor.execute_keys("fo").unwrap();
+    editor.execute_keys("fo");
     assert_eq!(editor.get_cursor().column, 4); // first 'o' in "Hello"
 
     // ; repeats find
-    editor.execute_keys(";").unwrap();
+    editor.execute_keys(";");
     assert_eq!(editor.get_cursor().column, 7); // 'o' in "World"
 }
 
@@ -221,7 +222,7 @@ fn test_delete_char() {
     editor.set_cursor(Position::new(1, 0));
 
     // x deletes char under cursor
-    editor.execute_keys("x").unwrap();
+    editor.execute_keys("x");
     assert_eq!(editor.get_buffer_text().trim(), "ello");
 }
 
@@ -232,7 +233,7 @@ fn test_delete_char_before() {
     editor.set_cursor(Position::new(1, 4)); // on 'o'
 
     // X deletes char before cursor
-    editor.execute_keys("X").unwrap();
+    editor.execute_keys("X");
     assert_eq!(editor.get_buffer_text().trim(), "Helo");
 }
 
@@ -243,7 +244,7 @@ fn test_delete_word() {
     editor.set_cursor(Position::new(1, 0));
 
     // dw deletes word
-    editor.execute_keys("dw").unwrap();
+    editor.execute_keys("dw");
     assert_eq!(editor.get_buffer_text().trim(), "World");
 }
 
@@ -254,7 +255,7 @@ fn test_delete_line() {
     editor.set_cursor(Position::new(2, 0));
 
     // dd deletes current line
-    editor.execute_keys("dd").unwrap();
+    editor.execute_keys("dd");
 
     let text = editor.get_buffer_text();
     assert!(text.contains("Line 1"));
@@ -269,7 +270,7 @@ fn test_delete_multiple_lines() {
     editor.set_cursor(Position::new(2, 0));
 
     // 2dd deletes 2 lines
-    editor.execute_keys("2dd").unwrap();
+    editor.execute_keys("2dd");
 
     let text = editor.get_buffer_text();
     assert!(text.contains("Line 1"));
@@ -285,7 +286,7 @@ fn test_delete_to_end_of_line() {
     editor.set_cursor(Position::new(1, 5)); // on space
 
     // D deletes to end of line
-    editor.execute_keys("D").unwrap();
+    editor.execute_keys("D");
     assert_eq!(editor.get_buffer_text().trim(), "Hello");
 }
 
@@ -300,7 +301,7 @@ fn test_change_word() {
     editor.set_cursor(Position::new(1, 0));
 
     // cw changes word
-    editor.execute_keys("cwGoodbye\x1b").unwrap();
+    editor.execute_keys("cwGoodbye\x1b");
     assert_eq!(editor.get_buffer_text().trim(), "Goodbye World");
 }
 
@@ -311,7 +312,7 @@ fn test_change_line() {
     editor.set_cursor(Position::new(1, 0));
 
     // cc changes entire line
-    editor.execute_keys("ccNew Line\x1b").unwrap();
+    editor.execute_keys("ccNew Line\x1b");
 
     let text = editor.get_buffer_text();
     assert!(text.contains("New Line"));
@@ -326,7 +327,7 @@ fn test_substitute_char() {
     editor.set_cursor(Position::new(1, 0));
 
     // s substitutes char
-    editor.execute_keys("sJ\x1b").unwrap();
+    editor.execute_keys("sJ\x1b");
     assert_eq!(editor.get_buffer_text().trim(), "Jello");
 }
 
@@ -341,14 +342,14 @@ fn test_yank_and_put() {
     editor.set_cursor(Position::new(1, 0));
 
     // yy yanks line
-    editor.execute_keys("yy").unwrap();
+    editor.execute_keys("yy");
 
     // Verify register has content
     let reg = editor.get_unnamed_register();
     assert!(reg.is_some());
 
     // p puts after
-    editor.execute_keys("p").unwrap();
+    editor.execute_keys("p");
 
     let text = editor.get_buffer_text();
     // Should have "Hello" twice now
@@ -362,10 +363,10 @@ fn test_yank_word_and_put() {
     editor.set_cursor(Position::new(1, 0));
 
     // yw yanks word
-    editor.execute_keys("yw").unwrap();
+    editor.execute_keys("yw");
 
     // Move to end and put
-    editor.execute_keys("$p").unwrap();
+    editor.execute_keys("$p");
 
     let text = editor.get_buffer_text();
     assert!(text.contains("Hello"));
@@ -378,7 +379,7 @@ fn test_named_register() {
     editor.set_cursor(Position::new(1, 0));
 
     // "ayy yanks to register a
-    editor.execute_keys("\"ayy").unwrap();
+    editor.execute_keys("\"ayy");
 
     // Verify register a has content
     let reg = editor.get_register('a');
@@ -393,7 +394,7 @@ fn test_yank_to_end_of_line() {
     editor.set_cursor(Position::new(1, 0));
 
     // y$ yanks from cursor to end of line (inclusive)
-    editor.execute_keys("y$").unwrap();
+    editor.execute_keys("y$");
 
     // Verify unnamed register has content
     let reg = editor.get_unnamed_register();
@@ -413,7 +414,7 @@ fn test_yank_char_motion() {
     editor.set_cursor(Position::new(1, 0));
 
     // yl yanks 1 character
-    editor.execute_keys("yl").unwrap();
+    editor.execute_keys("yl");
 
     // Verify unnamed register has 'H'
     let reg = editor.get_unnamed_register();
@@ -431,11 +432,11 @@ fn test_undo_insert() {
     let mut editor = Editor::new_headless();
 
     // Insert text
-    editor.execute_keys("iHello\x1b").unwrap();
+    editor.execute_keys("iHello\x1b");
     assert!(editor.get_buffer_text().contains("Hello"));
 
     // Undo
-    editor.execute_keys("u").unwrap();
+    editor.execute_keys("u");
 
     // Buffer should be empty or back to original
     let text = editor.get_buffer_text();
@@ -448,11 +449,11 @@ fn test_undo_delete() {
     editor.set_buffer_text("Hello World");
 
     // Delete first character
-    editor.execute_keys("x").unwrap();
+    editor.execute_keys("x");
     assert!(editor.get_buffer_text().starts_with("ello"));
 
     // Undo single char delete
-    editor.execute_keys("u").unwrap();
+    editor.execute_keys("u");
     assert!(editor.get_buffer_text().starts_with("Hello"));
 }
 
@@ -466,11 +467,11 @@ fn test_dot_repeat_delete() {
     editor.set_buffer_text("Line 1\nLine 2\nLine 3");
 
     // dd deletes line
-    editor.execute_keys("dd").unwrap();
+    editor.execute_keys("dd");
     assert!(!editor.get_buffer_text().contains("Line 1"));
 
     // . repeats
-    editor.execute_keys(".").unwrap();
+    editor.execute_keys(".");
     assert!(!editor.get_buffer_text().contains("Line 2"));
 }
 
@@ -481,11 +482,11 @@ fn test_dot_repeat_insert() {
     editor.set_cursor(Position::new(1, 0));
 
     // Insert "X" at beginning
-    editor.execute_keys("iX\x1b").unwrap();
+    editor.execute_keys("iX\x1b");
     assert!(editor.get_buffer_text().starts_with("X"));
 
     // Move down and repeat
-    editor.execute_keys("j0.").unwrap();
+    editor.execute_keys("j0.");
 
     let text = editor.get_buffer_text();
     let lines: Vec<&str> = text.lines().collect();
@@ -501,11 +502,11 @@ fn test_dot_with_count() {
     editor.set_cursor(Position::new(1, 0));
 
     // x deletes one char
-    editor.execute_keys("x").unwrap();
+    editor.execute_keys("x");
     assert_eq!(editor.get_buffer_text().trim(), "aaaa");
 
     // 3. repeats x three times
-    editor.execute_keys("3.").unwrap();
+    editor.execute_keys("3.");
     assert_eq!(editor.get_buffer_text().trim(), "a");
 }
 
@@ -520,7 +521,7 @@ fn test_execute_register_simple() {
 
     // Yank line "x" into register a using yy
     editor.set_buffer_text("x");
-    editor.execute_keys("\"ayy").unwrap();
+    editor.execute_keys("\"ayy");
 
     let reg_a = editor.get_register('a');
     assert!(reg_a.is_some(), "Register a should have content");
@@ -530,7 +531,7 @@ fn test_execute_register_simple() {
     editor.set_buffer_text("Hello");
     editor.set_cursor(Position::new(1, 0));
 
-    editor.execute_keys("@a").unwrap();
+    editor.execute_keys("@a");
 
     assert!(
         editor.get_buffer_text().starts_with("ello"),
@@ -543,11 +544,11 @@ fn test_execute_register_repeat() {
     let mut editor = Editor::new_headless();
 
     editor.set_buffer_text("x");
-    editor.execute_keys("\"ayy").unwrap();
+    editor.execute_keys("\"ayy");
 
     editor.set_buffer_text("Hello");
     editor.set_cursor(Position::new(1, 0));
-    editor.execute_keys("2@a").unwrap();
+    editor.execute_keys("2@a");
 
     assert!(
         !editor.get_buffer_text().starts_with("He"),
@@ -566,7 +567,7 @@ fn test_search_forward() {
     editor.set_cursor(Position::new(1, 0));
 
     // /World<Enter> searches forward
-    editor.execute_keys("/World\n").unwrap();
+    editor.execute_keys("/World\n");
 
     // Cursor should be on "World"
     assert_eq!(editor.get_cursor().column, 6);
@@ -579,13 +580,13 @@ fn test_search_next() {
     editor.set_cursor(Position::new(1, 0));
 
     // Search for "one"
-    editor.execute_keys("/one\n").unwrap();
+    editor.execute_keys("/one\n");
 
     // First "one" is at 0, search finds next
     let first_pos = editor.get_cursor().column;
 
     // n finds next
-    editor.execute_keys("n").unwrap();
+    editor.execute_keys("n");
     let second_pos = editor.get_cursor().column;
 
     assert!(second_pos > first_pos);
@@ -601,7 +602,7 @@ fn test_ex_substitute() {
     editor.set_buffer_text("Hello World");
 
     // :s/World/Universe/<Enter>
-    editor.execute_keys(":s/World/Universe/\n").unwrap();
+    editor.execute_keys(":s/World/Universe/\n");
 
     assert!(editor.get_buffer_text().contains("Universe"));
     assert!(!editor.get_buffer_text().contains("World"));
@@ -613,7 +614,7 @@ fn test_ex_substitute_global() {
     editor.set_buffer_text("one one one");
 
     // :s/one/two/g<Enter>
-    editor.execute_keys(":s/one/two/g\n").unwrap();
+    editor.execute_keys(":s/one/two/g\n");
 
     let text = editor.get_buffer_text();
     assert!(!text.contains("one"));
@@ -626,7 +627,7 @@ fn test_ex_delete() {
     editor.set_buffer_text("Line 1\nLine 2\nLine 3");
 
     // :d<Enter> deletes current line (line 1)
-    editor.execute_keys(":d\n").unwrap();
+    editor.execute_keys(":d\n");
 
     let text = editor.get_buffer_text();
     // Current line (Line 1) should be deleted
@@ -642,7 +643,7 @@ fn test_ex_goto() {
     editor.set_cursor(Position::new(1, 0));
 
     // :3<Enter> goes to line 3
-    editor.execute_keys(":3\n").unwrap();
+    editor.execute_keys(":3\n");
 
     assert_eq!(editor.get_cursor().line, 3);
 }
@@ -658,7 +659,7 @@ fn test_replace_char() {
     editor.set_cursor(Position::new(1, 0));
 
     // rJ replaces H with J
-    editor.execute_keys("rJ").unwrap();
+    editor.execute_keys("rJ");
 
     assert_eq!(editor.get_buffer_text().trim(), "Jello");
 }
@@ -673,11 +674,11 @@ fn test_replace_multiple() {
     // `test_replace_char_with_a_count_replaces_that_many` and
     // `test_replace_char_past_end_of_line_changes_nothing` cover that; what is
     // under test here is that repeated *single* replacements accumulate.
-    editor.execute_keys("rx").unwrap();
+    editor.execute_keys("rx");
     assert_eq!(editor.get_buffer_text().trim(), "xaaa");
 
     // Multiple single replacements work
-    editor.execute_keys("lrx").unwrap();
+    editor.execute_keys("lrx");
     assert_eq!(editor.get_buffer_text().trim(), "xxaa");
 }
 
@@ -692,7 +693,7 @@ fn test_join_lines() {
     editor.set_cursor(Position::new(1, 0));
 
     // J joins lines
-    editor.execute_keys("J").unwrap();
+    editor.execute_keys("J");
 
     let text = editor.get_buffer_text();
     assert!(text.contains("Hello World") || text.contains("Hello  World"));
@@ -709,14 +710,14 @@ fn test_set_and_jump_to_mark() {
     editor.set_cursor(Position::new(2, 3));
 
     // ma sets mark a
-    editor.execute_keys("ma").unwrap();
+    editor.execute_keys("ma");
 
     // Go somewhere else
-    editor.execute_keys("1G").unwrap();
+    editor.execute_keys("1G");
     assert_eq!(editor.get_cursor().line, 1);
 
     // 'a jumps to mark a (line)
-    editor.execute_keys("'a").unwrap();
+    editor.execute_keys("'a");
     assert_eq!(editor.get_cursor().line, 2);
 }
 
@@ -730,7 +731,7 @@ fn test_complex_edit_sequence() {
     editor.set_buffer_text("Hello World");
 
     // Complex edit: delete "World", insert "Universe"
-    editor.execute_keys("wcwUniverse\x1b").unwrap();
+    editor.execute_keys("wcwUniverse\x1b");
 
     assert_eq!(editor.get_buffer_text().trim(), "Hello Universe");
 }
@@ -740,15 +741,13 @@ fn test_multiple_operations() {
     let mut editor = Editor::new_headless();
 
     // Create a file with multiple lines, edit various parts
-    editor
-        .execute_keys("iFirst line\nSecond line\nThird line\x1b")
-        .unwrap();
+    editor.execute_keys("iFirst line\nSecond line\nThird line\x1b");
 
     // Go to line 2, delete it
-    editor.execute_keys("2Gdd").unwrap();
+    editor.execute_keys("2Gdd");
 
     // Go to line 1, append " - edited"
-    editor.execute_keys("1GA - edited\x1b").unwrap();
+    editor.execute_keys("1GA - edited\x1b");
 
     let text = editor.get_buffer_text();
     assert!(text.contains("First line - edited"));
@@ -762,13 +761,13 @@ fn test_yank_delete_put_workflow() {
     editor.set_buffer_text("AAA\nBBB\nCCC");
 
     // Yank first line
-    editor.execute_keys("yy").unwrap();
+    editor.execute_keys("yy");
 
     // Go to last line
-    editor.execute_keys("G").unwrap();
+    editor.execute_keys("G");
 
     // Put after
-    editor.execute_keys("p").unwrap();
+    editor.execute_keys("p");
 
     let text = editor.get_buffer_text();
     let lines: Vec<&str> = text.lines().collect();
@@ -786,9 +785,9 @@ fn test_empty_buffer_operations() {
     let mut editor = Editor::new_headless();
 
     // Operations on empty buffer shouldn't crash
-    editor.execute_keys("dd").unwrap();
-    editor.execute_keys("x").unwrap();
-    editor.execute_keys("yy").unwrap();
+    editor.execute_keys("dd");
+    editor.execute_keys("x");
+    editor.execute_keys("yy");
 }
 
 #[test]
@@ -797,7 +796,7 @@ fn test_escape_cancels_command() {
     editor.set_buffer_text("Hello");
 
     // Start delete command, then escape
-    editor.execute_keys("d\x1b").unwrap();
+    editor.execute_keys("d\x1b");
 
     // Buffer should be unchanged
     assert_eq!(editor.get_buffer_text().trim(), "Hello");
@@ -810,7 +809,7 @@ fn test_cursor_bounds() {
     editor.set_cursor(Position::new(1, 0));
 
     // Try to move past end of line
-    editor.execute_keys("llllllllll").unwrap();
+    editor.execute_keys("llllllllll");
 
     // Cursor should be clamped
     assert!(editor.get_cursor().column <= 2);
@@ -821,17 +820,17 @@ fn test_s_and_upper_s_behave_as_change_operators() {
     // `s`/`S` are `c` over an implied range, so they must be indistinguishable
     // from it -- register contents and undo behavior included.
     let mut via_c = Editor::new_headless();
-    via_c.execute_keys("iabcdef\x1b0").unwrap();
-    via_c.execute_keys("clX\x1b").unwrap();
+    via_c.execute_keys("iabcdef\x1b0");
+    via_c.execute_keys("clX\x1b");
     let c_after = via_c.get_buffer_text();
-    via_c.execute_keys("u").unwrap();
+    via_c.execute_keys("u");
     let c_undone = via_c.get_buffer_text();
 
     let mut via_s = Editor::new_headless();
-    via_s.execute_keys("iabcdef\x1b0").unwrap();
-    via_s.execute_keys("sX\x1b").unwrap();
+    via_s.execute_keys("iabcdef\x1b0");
+    via_s.execute_keys("sX\x1b");
     let s_after = via_s.get_buffer_text();
-    via_s.execute_keys("u").unwrap();
+    via_s.execute_keys("u");
     let s_undone = via_s.get_buffer_text();
 
     assert_eq!(s_after, c_after, "`s` must match `cl`");
@@ -846,17 +845,17 @@ fn test_s_and_upper_s_behave_as_change_operators() {
 fn test_s_accepts_a_count() {
     // `s` takes a count like any other command.
     let mut editor = Editor::new_headless();
-    editor.execute_keys("iabcdef\x1b0").unwrap();
-    editor.execute_keys("3sX\x1b").unwrap();
+    editor.execute_keys("iabcdef\x1b0");
+    editor.execute_keys("3sX\x1b");
     assert_eq!(editor.get_buffer_text().trim_end(), "Xdef");
 }
 
 #[test]
 fn test_upper_s_substitutes_whole_lines() {
     let mut editor = Editor::new_headless();
-    editor.execute_keys("iL1\nL2\nL3\x1b").unwrap();
-    editor.execute_keys("1G").unwrap();
-    editor.execute_keys("SX\x1b").unwrap();
+    editor.execute_keys("iL1\nL2\nL3\x1b");
+    editor.execute_keys("1G");
+    editor.execute_keys("SX\x1b");
     let text = editor.get_buffer_text();
     assert!(text.contains('X'), "S must replace the line: {:?}", text);
     assert!(
@@ -914,13 +913,13 @@ fn test_insert_honors_configured_erase_and_kill_chars() {
 #[test]
 fn test_undo_after_change_operator_restores_the_original_text() {
     let mut editor = Editor::new_headless();
-    editor.execute_keys("iabcdef\x1b0").unwrap();
+    editor.execute_keys("iabcdef\x1b0");
     assert_eq!(editor.get_buffer_text().trim_end(), "abcdef");
 
-    editor.execute_keys("clX\x1b").unwrap();
+    editor.execute_keys("clX\x1b");
     assert_eq!(editor.get_buffer_text().trim_end(), "Xbcdef");
 
-    editor.execute_keys("u").unwrap();
+    editor.execute_keys("u");
     assert_eq!(
         editor.get_buffer_text().trim_end(),
         "abcdef",
@@ -933,18 +932,18 @@ fn test_undo_after_change_operator_restores_the_original_text() {
 #[test]
 fn test_undo_is_its_own_inverse() {
     let mut editor = Editor::new_headless();
-    editor.execute_keys("iabcdef\x1b0").unwrap();
-    editor.execute_keys("clX\x1b").unwrap();
+    editor.execute_keys("iabcdef\x1b0");
+    editor.execute_keys("clX\x1b");
 
-    editor.execute_keys("u").unwrap();
+    editor.execute_keys("u");
     assert_eq!(editor.get_buffer_text().trim_end(), "abcdef");
-    editor.execute_keys("u").unwrap();
+    editor.execute_keys("u");
     assert_eq!(
         editor.get_buffer_text().trim_end(),
         "Xbcdef",
         "a second `u` must reverse the first"
     );
-    editor.execute_keys("u").unwrap();
+    editor.execute_keys("u");
     assert_eq!(editor.get_buffer_text().trim_end(), "abcdef");
 }
 
@@ -954,9 +953,9 @@ fn test_undo_after_delete_restores_the_text() {
     let mut editor = Editor::new_headless();
     editor.set_buffer_text("alpha\nbeta\ngamma");
 
-    editor.execute_keys("dd").unwrap();
+    editor.execute_keys("dd");
     assert!(!editor.get_buffer_text().contains("alpha"));
-    editor.execute_keys("u").unwrap();
+    editor.execute_keys("u");
     assert!(
         editor.get_buffer_text().contains("alpha"),
         "dd must be undoable, got {:?}",
@@ -965,10 +964,10 @@ fn test_undo_after_delete_restores_the_text() {
 
     let mut editor = Editor::new_headless();
     editor.set_buffer_text("hello world");
-    editor.execute_keys("dw").unwrap();
+    editor.execute_keys("dw");
     let after = editor.get_buffer_text();
     assert_ne!(after.trim_end(), "hello world");
-    editor.execute_keys("u").unwrap();
+    editor.execute_keys("u");
     assert_eq!(editor.get_buffer_text().trim_end(), "hello world");
 }
 
@@ -977,11 +976,11 @@ fn test_undo_after_delete_restores_the_text() {
 fn test_undo_after_change_to_end_of_line() {
     let mut editor = Editor::new_headless();
     editor.set_buffer_text("keep this tail");
-    editor.execute_keys("0").unwrap();
-    editor.execute_keys("wCgone\x1b").unwrap();
+    editor.execute_keys("0");
+    editor.execute_keys("wCgone\x1b");
     assert!(editor.get_buffer_text().contains("gone"));
 
-    editor.execute_keys("u").unwrap();
+    editor.execute_keys("u");
     assert_eq!(editor.get_buffer_text().trim_end(), "keep this tail");
 }
 
@@ -991,11 +990,11 @@ fn test_undo_after_join_restores_the_lines() {
     let mut editor = Editor::new_headless();
     editor.set_buffer_text("first\nsecond");
 
-    editor.execute_keys("J").unwrap();
+    editor.execute_keys("J");
     let joined = editor.get_buffer_text();
     assert_eq!(joined.lines().count(), 1, "J should join, got {joined:?}");
 
-    editor.execute_keys("u").unwrap();
+    editor.execute_keys("u");
     let restored = editor.get_buffer_text();
     assert_eq!(restored.lines().count(), 2, "got {restored:?}");
     assert!(restored.contains("first") && restored.contains("second"));
@@ -1007,9 +1006,9 @@ fn test_undo_after_join_restores_the_lines() {
 fn test_empty_insert_session_leaves_no_undo_entry() {
     let mut editor = Editor::new_headless();
     editor.set_buffer_text("unchanged");
-    editor.execute_keys("i\x1b").unwrap();
+    editor.execute_keys("i\x1b");
     // Nothing was typed, so there is nothing to undo; `u` must not damage the
     // buffer whether it reports an error or does nothing.
-    let _ = editor.execute_keys("u");
+    editor.execute_keys("u");
     assert_eq!(editor.get_buffer_text().trim_end(), "unchanged");
 }

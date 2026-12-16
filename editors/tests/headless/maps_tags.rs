@@ -23,15 +23,15 @@ fn test_map_and_ab_define_and_list() {
     let mut editor = Editor::new_headless();
     editor.set_buffer_text("alpha\n");
 
-    editor.execute_keys(":map q dd\n").unwrap();
+    editor.execute_keys(":map q dd\n");
     assert!(!editor.is_error_message(), "{:?}", editor.get_message());
 
-    editor.execute_keys(":map\n").unwrap();
+    editor.execute_keys(":map\n");
     let msg = editor.get_message().unwrap_or_default().to_string();
     assert!(msg.contains('q') && msg.contains("dd"), "got {msg:?}");
 
-    editor.execute_keys(":ab teh the\n").unwrap();
-    editor.execute_keys(":ab\n").unwrap();
+    editor.execute_keys(":ab teh the\n");
+    editor.execute_keys(":ab\n");
     let msg = editor.get_message().unwrap_or_default().to_string();
     assert!(msg.contains("teh") && msg.contains("the"), "got {msg:?}");
 }
@@ -42,21 +42,21 @@ fn test_map_and_ab_define_and_list() {
 fn test_map_bang_is_a_separate_list() {
     let mut editor = Editor::new_headless();
     editor.set_buffer_text("alpha\n");
-    editor.execute_keys(":map q dd\n").unwrap();
-    editor.execute_keys(":map! q xyz\n").unwrap();
+    editor.execute_keys(":map q dd\n");
+    editor.execute_keys(":map! q xyz\n");
 
-    editor.execute_keys(":map\n").unwrap();
+    editor.execute_keys(":map\n");
     let msg = editor.get_message().unwrap_or_default().to_string();
     assert!(msg.contains("dd") && !msg.contains("xyz"), "got {msg:?}");
 
-    editor.execute_keys(":map!\n").unwrap();
+    editor.execute_keys(":map!\n");
     let msg = editor.get_message().unwrap_or_default().to_string();
     assert!(msg.contains("xyz") && !msg.contains("dd"), "got {msg:?}");
 
     // Removing from one list leaves the other alone.
-    editor.execute_keys(":unmap q\n").unwrap();
+    editor.execute_keys(":unmap q\n");
     assert!(!editor.is_error_message(), "{:?}", editor.get_message());
-    editor.execute_keys(":map!\n").unwrap();
+    editor.execute_keys(":map!\n");
     assert!(editor.get_message().unwrap_or_default().contains("xyz"));
 }
 
@@ -68,20 +68,20 @@ fn test_unmap_and_una_report_a_missing_entry() {
     let mut editor = Editor::new_headless();
     editor.set_buffer_text("alpha\n");
 
-    editor.execute_keys(":unmap nosuch\n").unwrap();
+    editor.execute_keys(":unmap nosuch\n");
     assert!(editor.is_error_message(), "{:?}", editor.get_message());
-    editor.execute_keys(":una nosuch\n").unwrap();
+    editor.execute_keys(":una nosuch\n");
     assert!(editor.is_error_message(), "{:?}", editor.get_message());
 
     // Defined in the command list only, so the `!` form must still fail.
-    editor.execute_keys(":map q dd\n").unwrap();
-    editor.execute_keys(":unmap! q\n").unwrap();
+    editor.execute_keys(":map q dd\n");
+    editor.execute_keys(":unmap! q\n");
     assert!(
         editor.is_error_message(),
         "unmap! addresses the text input list; got {:?}",
         editor.get_message()
     );
-    editor.execute_keys(":unmap q\n").unwrap();
+    editor.execute_keys(":unmap q\n");
     assert!(!editor.is_error_message(), "{:?}", editor.get_message());
 }
 
@@ -95,13 +95,13 @@ fn test_the_error_flag_does_not_outlive_its_message() {
     let mut editor = Editor::new_headless();
     editor.set_buffer_text("alpha\n");
 
-    editor.execute_keys(":unmap nosuch\n").unwrap();
+    editor.execute_keys(":unmap nosuch\n");
     assert!(editor.is_error_message(), "the failure is reported");
 
     // Any subsequent command that succeeds discards the message; the flag
     // must go with it.  (`0`: on a one-line buffer `j` fails, which is an
     // error of its own.)
-    editor.execute_keys("0").unwrap();
+    editor.execute_keys("0");
     assert!(editor.get_message().is_none(), "the message is gone");
     assert!(
         !editor.is_error_message(),
@@ -118,11 +118,11 @@ fn test_ctrl_v_quoted_cr_survives_into_the_stored_map() {
     let mut editor = Editor::new_headless();
     editor.set_buffer_text("alpha\n");
     // The quoted Enter is a CR in the replacement; a second Enter submits.
-    editor.execute_keys(":map Q :wq\x16\n").unwrap();
-    editor.execute_keys("\n").unwrap();
+    editor.execute_keys(":map Q :wq\x16\n");
+    editor.execute_keys("\n");
     assert!(!editor.is_error_message(), "{:?}", editor.get_message());
 
-    editor.execute_keys(":map\n").unwrap();
+    editor.execute_keys(":map\n");
     let msg = editor.get_message().unwrap_or_default().to_string();
     assert!(
         msg.contains(":wq^M"),
@@ -178,14 +178,14 @@ fn test_pop_returns_within_the_same_file() {
     let mut editor = Editor::new_headless();
     set_tags_option(&mut editor, dir.path());
     editor.open(&a).unwrap();
-    editor.execute_keys("3G").unwrap();
-    editor.execute_keys("1G").unwrap();
+    editor.execute_keys("3G");
+    editor.execute_keys("1G");
     assert_eq!(editor.get_cursor().line, 1);
 
-    editor.execute_keys(":tag local\n").unwrap();
+    editor.execute_keys(":tag local\n");
     assert_eq!(editor.get_cursor().line, 3, "jumped to the definition");
 
-    editor.execute_keys(":pop\n").unwrap();
+    editor.execute_keys(":pop\n");
     assert_eq!(editor.get_cursor().line, 1, "and back to where we started");
 }
 
@@ -196,16 +196,16 @@ fn test_pop_returns_across_files() {
     let mut editor = Editor::new_headless();
     set_tags_option(&mut editor, dir.path());
     editor.open(&a).unwrap();
-    editor.execute_keys("4G").unwrap();
+    editor.execute_keys("4G");
 
-    editor.execute_keys(":tag helper\n").unwrap();
+    editor.execute_keys(":tag helper\n");
     assert!(
         editor.get_buffer_text().contains("bravo"),
         "should be in b.c now, got {:?}",
         editor.get_buffer_text()
     );
 
-    editor.execute_keys(":pop\n").unwrap();
+    editor.execute_keys(":pop\n");
     assert!(
         editor.get_buffer_text().contains("four"),
         "should be back in a.c, got {:?}",
@@ -224,13 +224,13 @@ fn test_ctrl_bracket_pushes_the_tag_stack() {
     editor.open(&a).unwrap();
     // Put the cursor on the word `local` on line 3... start from line 1 and
     // write the word there so `^]` has something to read.
-    editor.execute_keys("1Gcwlocal\x1b").unwrap();
-    editor.execute_keys("0").unwrap();
+    editor.execute_keys("1Gcwlocal\x1b");
+    editor.execute_keys("0");
 
-    editor.execute_keys("\x1d").unwrap(); // ^]
+    editor.execute_keys("\x1d"); // ^]
     assert_eq!(editor.get_cursor().line, 3, "^] jumped to the definition");
 
-    editor.execute_keys(":pop\n").unwrap();
+    editor.execute_keys(":pop\n");
     assert_eq!(editor.get_cursor().line, 1, ":pop undid the ^] jump");
 }
 
@@ -243,10 +243,10 @@ fn test_a_failed_tag_lookup_does_not_push() {
     set_tags_option(&mut editor, dir.path());
     editor.open(&a).unwrap();
 
-    editor.execute_keys(":tag nosuchtag\n").unwrap();
+    editor.execute_keys(":tag nosuchtag\n");
     assert!(editor.is_error_message(), "a missing tag reports an error");
 
-    editor.execute_keys(":pop\n").unwrap();
+    editor.execute_keys(":pop\n");
     assert!(
         editor.is_error_message(),
         "the stack must still be empty; got {:?}",
@@ -263,7 +263,7 @@ fn test_a_failed_tag_lookup_does_not_push() {
 fn test_pop_on_an_empty_stack_reports_itself() {
     let mut editor = Editor::new_headless();
     editor.set_buffer_text("alpha\n");
-    editor.execute_keys(":pop\n").unwrap();
+    editor.execute_keys(":pop\n");
     assert!(editor.is_error_message());
     assert!(
         editor
@@ -284,11 +284,11 @@ fn test_pop_refuses_a_modified_buffer_without_losing_the_entry() {
     let mut editor = Editor::new_headless();
     set_tags_option(&mut editor, dir.path());
     editor.open(&a).unwrap();
-    editor.execute_keys("2G").unwrap();
-    editor.execute_keys(":tag helper\n").unwrap();
+    editor.execute_keys("2G");
+    editor.execute_keys(":tag helper\n");
 
-    editor.execute_keys("iEDITED\x1b").unwrap();
-    editor.execute_keys(":pop\n").unwrap();
+    editor.execute_keys("iEDITED\x1b");
+    editor.execute_keys(":pop\n");
     assert!(editor.is_error_message(), "a modified buffer refuses");
     assert!(
         editor.get_buffer_text().contains("EDITED"),
@@ -296,8 +296,8 @@ fn test_pop_refuses_a_modified_buffer_without_losing_the_entry() {
     );
 
     // The entry is still there: undo the change and the pop works.
-    editor.execute_keys(":w\n").unwrap();
-    editor.execute_keys(":pop\n").unwrap();
+    editor.execute_keys(":w\n");
+    editor.execute_keys(":pop\n");
     assert!(
         editor.get_buffer_text().contains("one"),
         "the retry must return to a.c, so the entry was kept; got {:?}",
@@ -313,10 +313,10 @@ fn test_tags_lists_the_stack() {
     let mut editor = Editor::new_headless();
     set_tags_option(&mut editor, dir.path());
     editor.open(&a).unwrap();
-    editor.execute_keys("2G").unwrap();
-    editor.execute_keys(":tag helper\n").unwrap();
+    editor.execute_keys("2G");
+    editor.execute_keys(":tag helper\n");
 
-    editor.execute_keys(":tags\n").unwrap();
+    editor.execute_keys(":tags\n");
     let msg = editor.get_message().unwrap_or_default().to_string();
     assert!(!editor.is_error_message(), "listing is not a failure");
     assert!(
@@ -331,7 +331,7 @@ fn test_tags_lists_the_stack() {
 fn test_tags_on_an_empty_stack_is_not_an_error() {
     let mut editor = Editor::new_headless();
     editor.set_buffer_text("alpha\n");
-    editor.execute_keys(":tags\n").unwrap();
+    editor.execute_keys(":tags\n");
     assert!(!editor.is_error_message());
     assert!(editor
         .get_message()
@@ -353,7 +353,7 @@ fn test_ctrl_v_on_the_ex_line_quotes_the_next_key() {
     editor.set_buffer_text("alpha\n");
 
     // :map Q :wq^V<Enter> -- the ^V makes the Enter a quoted CR.
-    editor.execute_keys(":map Q :wq\x16\n").unwrap();
+    editor.execute_keys(":map Q :wq\x16\n");
     assert_eq!(
         editor.get_mode(),
         Mode::Ex,
@@ -366,7 +366,7 @@ fn test_ctrl_v_on_the_ex_line_quotes_the_next_key() {
     );
 
     // An unquoted Enter does submit it, and the definition takes.
-    editor.execute_keys("\n").unwrap();
+    editor.execute_keys("\n");
     assert_eq!(editor.get_mode(), Mode::Command);
     assert!(
         !editor.is_error_message(),
@@ -384,8 +384,8 @@ fn test_backspace_erases_a_quoted_pair_on_the_ex_line() {
     // Type `:ab x ` then a quoted space, erase it, then finish with a real
     // replacement. If the erase left the stray ^V behind, the lhs would not be
     // `x` and the diagnostic would name something else.
-    editor.execute_keys(":ab x \x16 \x7f").unwrap();
-    editor.execute_keys("y\n").unwrap();
+    editor.execute_keys(":ab x \x16 \x7f");
+    editor.execute_keys("y\n");
     assert!(
         !editor.is_error_message(),
         "should have parsed as an abbreviation; got {:?}",
@@ -393,7 +393,7 @@ fn test_backspace_erases_a_quoted_pair_on_the_ex_line() {
     );
     // And the lhs really is `x`: removing exactly `x` succeeds, which it could
     // not if the erase had left the stray ^V attached to it.
-    editor.execute_keys(":una x\n").unwrap();
+    editor.execute_keys(":una x\n");
     assert!(
         !editor.is_error_message(),
         "the lhs should be exactly `x`; got {:?}",
@@ -413,12 +413,12 @@ fn test_backspace_erases_a_quoted_pair_on_the_ex_line() {
 fn test_command_map_expands() {
     let mut editor = Editor::new_headless();
     editor.set_buffer_text("one\ntwo\nthree\nfour\n");
-    editor.execute_keys(":map q dd\n").unwrap();
+    editor.execute_keys(":map q dd\n");
 
-    editor.execute_keys("q").unwrap();
+    editor.execute_keys("q");
     assert_eq!(editor.get_buffer_text(), "two\nthree\nfour\n");
 
-    editor.execute_keys("2q").unwrap();
+    editor.execute_keys("2q");
     assert_eq!(
         editor.get_buffer_text(),
         "four\n",
@@ -434,19 +434,19 @@ fn test_command_map_expands() {
 fn test_no_expansion_in_argument_position() {
     let mut editor = Editor::new_headless();
     editor.set_buffer_text("axbycz\n");
-    editor.execute_keys(":map x y\n").unwrap();
+    editor.execute_keys(":map x y\n");
 
     // f takes a character argument: it must find the literal `x` at column 1.
-    editor.execute_keys("0fx").unwrap();
+    editor.execute_keys("0fx");
     assert_eq!(editor.get_cursor().column, 1, "fx must find x, not y");
 
     // r takes one too: `rx` must write an `x`.
-    editor.execute_keys("0rx").unwrap();
+    editor.execute_keys("0rx");
     assert_eq!(&editor.get_buffer_text()[..1], "x");
 
     // And a register name after `"` is an argument, not a command.
     editor.set_buffer_text("alpha\nbravo\n");
-    editor.execute_keys("\"xyy").unwrap();
+    editor.execute_keys("\"xyy");
     assert_eq!(
         editor.get_register('x').map(|r| r.text.clone()),
         Some("alpha\n".to_string()),
@@ -461,9 +461,9 @@ fn test_no_expansion_in_argument_position() {
 fn test_ctrl_v_suppresses_a_command_map() {
     let mut editor = Editor::new_headless();
     editor.set_buffer_text("one\ntwo\n");
-    editor.execute_keys(":map q dd\n").unwrap();
+    editor.execute_keys(":map q dd\n");
 
-    editor.execute_keys("\x16q").unwrap();
+    editor.execute_keys("\x16q");
     assert_eq!(
         editor.get_buffer_text(),
         "one\ntwo\n",
@@ -478,15 +478,15 @@ fn test_ctrl_v_suppresses_a_command_map() {
 fn test_multi_key_map_waits_for_the_rest() {
     let mut editor = Editor::new_headless();
     editor.set_buffer_text("one\ntwo\nthree\n");
-    editor.execute_keys(":map ab dd\n").unwrap();
+    editor.execute_keys(":map ab dd\n");
 
     // `a` alone is a prefix: nothing happens yet, and in particular the `a`
     // has not entered insert mode.
-    editor.execute_keys("a").unwrap();
+    editor.execute_keys("a");
     assert_eq!(editor.get_buffer_text(), "one\ntwo\nthree\n");
     assert_eq!(editor.get_mode(), Mode::Command, "held, not dispatched");
 
-    editor.execute_keys("b").unwrap();
+    editor.execute_keys("b");
     assert_eq!(editor.get_buffer_text(), "two\nthree\n");
 }
 
@@ -498,14 +498,14 @@ fn test_a_failed_prefix_releases_its_keys_for_a_later_match() {
     let mut editor = Editor::new_headless();
     editor.set_buffer_text("one\ntwo\nthree\n");
     // `ax` is a prefix of nothing, but `x` on its own is mapped.
-    editor.execute_keys(":map ax dd\n").unwrap();
-    editor.execute_keys(":map x dd\n").unwrap();
+    editor.execute_keys(":map ax dd\n");
+    editor.execute_keys(":map x dd\n");
 
     // `a` holds as a prefix of `ax`; `y` fails the match. The `a` is then
     // dispatched (append, entering insert mode) and the `y` goes back to the
     // front of the queue rather than being dropped or acted on out of order,
     // so it is inserted as text after the first character.
-    editor.execute_keys("ay\x1b").unwrap();
+    editor.execute_keys("ay\x1b");
     assert_eq!(
         editor.get_buffer_text(),
         "oyne\ntwo\nthree\n",
@@ -522,9 +522,9 @@ fn test_an_error_discards_the_rest_of_the_expansion() {
     // `5rZ` on a two-character line is an error -- POSIX makes a count larger
     // than the characters left on the line fail with the line unchanged -- so
     // the `dd` behind it must never run.
-    editor.execute_keys(":map q 5rZdd\n").unwrap();
+    editor.execute_keys(":map q 5rZdd\n");
 
-    editor.execute_keys("q").unwrap();
+    editor.execute_keys("q");
     assert!(
         editor.is_error_message(),
         "the 5rZ must have failed; got {:?}",
@@ -540,9 +540,9 @@ fn test_an_error_discards_the_rest_of_the_expansion() {
     // it is the discarding that is conditional, not the failure.
     let mut editor = Editor::new_headless();
     editor.set_buffer_text("ab\ntwo\n");
-    editor.execute_keys("5rZ").unwrap();
+    editor.execute_keys("5rZ");
     assert!(editor.is_error_message());
-    editor.execute_keys("dd").unwrap();
+    editor.execute_keys("dd");
     assert_eq!(editor.get_buffer_text(), "two\n");
 }
 
@@ -558,10 +558,10 @@ fn test_text_input_map_expands() {
     let mut editor = Editor::new_headless();
     editor.set_buffer_text("alpha\n");
     // jk leaves insert mode.
-    editor.execute_keys(":map! jk \x16\x1b\n").unwrap();
-    editor.execute_keys("\n").unwrap();
+    editor.execute_keys(":map! jk \x16\x1b\n");
+    editor.execute_keys("\n");
 
-    editor.execute_keys("ifoojk").unwrap();
+    editor.execute_keys("ifoojk");
     assert_eq!(editor.get_mode(), Mode::Command, "jk must have left insert");
     assert_eq!(editor.get_buffer_text(), "fooalpha\n");
 }
@@ -572,15 +572,15 @@ fn test_text_input_map_expands() {
 fn test_the_two_map_tables_apply_in_their_own_modes() {
     let mut editor = Editor::new_headless();
     editor.set_buffer_text("one\ntwo\nthree\n");
-    editor.execute_keys(":map q dd\n").unwrap();
-    editor.execute_keys(":map! q XY\n").unwrap();
+    editor.execute_keys(":map q dd\n");
+    editor.execute_keys(":map! q XY\n");
 
     // Command mode takes the `:map` definition.
-    editor.execute_keys("q").unwrap();
+    editor.execute_keys("q");
     assert_eq!(editor.get_buffer_text(), "two\nthree\n");
 
     // Text input mode takes the `:map!` one.
-    editor.execute_keys("iq\x1b").unwrap();
+    editor.execute_keys("iq\x1b");
     assert_eq!(editor.get_buffer_text(), "XYtwo\nthree\n");
 }
 
@@ -591,9 +591,9 @@ fn test_the_two_map_tables_apply_in_their_own_modes() {
 fn test_ctrl_v_suppresses_a_text_input_map() {
     let mut editor = Editor::new_headless();
     editor.set_buffer_text("alpha\n");
-    editor.execute_keys(":map! q XY\n").unwrap();
+    editor.execute_keys(":map! q XY\n");
 
-    editor.execute_keys("i\x16q\x1b").unwrap();
+    editor.execute_keys("i\x16q\x1b");
     assert_eq!(
         editor.get_buffer_text(),
         "qalpha\n",
@@ -608,14 +608,14 @@ fn test_ctrl_v_suppresses_a_text_input_map() {
 fn test_buffer_execution_is_subject_to_maps() {
     let mut editor = Editor::new_headless();
     editor.set_buffer_text("one\ntwo\nthree\n");
-    editor.execute_keys(":map q dd\n").unwrap();
+    editor.execute_keys(":map q dd\n");
     // Put a `q` into register a by yanking a line that holds one.
     editor.set_buffer_text("q\none\ntwo\nthree\n");
-    editor.execute_keys("\"ayy").unwrap();
-    editor.execute_keys("dd").unwrap();
+    editor.execute_keys("\"ayy");
+    editor.execute_keys("dd");
 
     // @a enters `q`, which the map turns into `dd`.
-    editor.execute_keys("@a").unwrap();
+    editor.execute_keys("@a");
     assert_eq!(
         editor.get_buffer_text(),
         "two\nthree\n",
@@ -633,14 +633,14 @@ fn test_buffer_execution_count_is_entered_before_the_buffer() {
     let mut editor = Editor::new_headless();
     // Register a holds `x`, which deletes one character.
     editor.set_buffer_text("x\nabcdef\n");
-    editor.execute_keys("\"ayy").unwrap();
-    editor.execute_keys("dd").unwrap();
+    editor.execute_keys("\"ayy");
+    editor.execute_keys("dd");
 
     // `3@a` must mean `3x`, deleting three characters with one command, so a
     // single `u` puts all three back.
-    editor.execute_keys("3@a").unwrap();
+    editor.execute_keys("3@a");
     assert_eq!(editor.get_buffer_text(), "def\n");
-    editor.execute_keys("u").unwrap();
+    editor.execute_keys("u");
     assert_eq!(
         editor.get_buffer_text(),
         "abcdef\n",
@@ -656,18 +656,18 @@ fn test_buffer_execution_count_is_entered_before_the_buffer() {
 fn test_a_map_expansion_does_not_become_the_dot_command() {
     let mut editor = Editor::new_headless();
     editor.set_buffer_text("abcd\nefgh\nijkl\nmnop\n");
-    editor.execute_keys(":map q dd\n").unwrap();
+    editor.execute_keys(":map q dd\n");
 
     // Do something repeatable by hand.
-    editor.execute_keys("x").unwrap();
+    editor.execute_keys("x");
     assert_eq!(editor.get_buffer_text(), "bcd\nefgh\nijkl\nmnop\n");
 
     // Now run the map, whose `dd` must not become the `.` command.
-    editor.execute_keys("q").unwrap();
+    editor.execute_keys("q");
     assert_eq!(editor.get_buffer_text(), "efgh\nijkl\nmnop\n");
 
     // `.` repeats the hand-typed `x`, not the map's `dd`.
-    editor.execute_keys(".").unwrap();
+    editor.execute_keys(".");
     assert_eq!(
         editor.get_buffer_text(),
         "fgh\nijkl\nmnop\n",
@@ -685,9 +685,9 @@ fn test_a_map_expansion_does_not_become_the_dot_command() {
 fn test_abbreviation_expands() {
     let mut editor = Editor::new_headless();
     editor.set_buffer_text("\n");
-    editor.execute_keys(":ab teh the\n").unwrap();
+    editor.execute_keys(":ab teh the\n");
 
-    editor.execute_keys("iteh \x1b").unwrap();
+    editor.execute_keys("iteh \x1b");
     assert_eq!(editor.get_buffer_text(), "the \n");
 }
 
@@ -697,9 +697,9 @@ fn test_abbreviation_expands() {
 fn test_abbreviation_triggered_by_escape() {
     let mut editor = Editor::new_headless();
     editor.set_buffer_text("\n");
-    editor.execute_keys(":ab teh the\n").unwrap();
+    editor.execute_keys(":ab teh the\n");
 
-    editor.execute_keys("iteh\x1b").unwrap();
+    editor.execute_keys("iteh\x1b");
     assert_eq!(editor.get_buffer_text(), "the\n");
     assert_eq!(editor.get_mode(), Mode::Command);
 }
@@ -718,8 +718,8 @@ fn test_the_abbreviations_posix_says_do_and_do_not_work() {
     ] {
         let mut editor = Editor::new_headless();
         editor.set_buffer_text("\n");
-        editor.execute_keys(&format!(":ab {lhs} REPL\n")).unwrap();
-        editor.execute_keys(typed).unwrap();
+        editor.execute_keys(&format!(":ab {lhs} REPL\n"));
+        editor.execute_keys(typed);
         assert_eq!(
             editor.get_buffer_text(),
             expect,
@@ -733,9 +733,9 @@ fn test_the_abbreviations_posix_says_do_and_do_not_work() {
 fn test_ctrl_v_suppresses_an_abbreviation() {
     let mut editor = Editor::new_headless();
     editor.set_buffer_text("\n");
-    editor.execute_keys(":ab teh the\n").unwrap();
+    editor.execute_keys(":ab teh the\n");
 
-    editor.execute_keys("iteh\x16 \x1b").unwrap();
+    editor.execute_keys("iteh\x16 \x1b");
     assert_eq!(editor.get_buffer_text(), "teh \n");
 }
 
@@ -746,10 +746,10 @@ fn test_ctrl_v_suppresses_an_abbreviation() {
 fn test_an_abbreviation_replacement_is_itself_expanded() {
     let mut editor = Editor::new_headless();
     editor.set_buffer_text("\n");
-    editor.execute_keys(":ab aa b\n").unwrap();
-    editor.execute_keys(":map! b ZZ\n").unwrap();
+    editor.execute_keys(":ab aa b\n");
+    editor.execute_keys(":map! b ZZ\n");
 
-    editor.execute_keys("iaa \x1b").unwrap();
+    editor.execute_keys("iaa \x1b");
     assert_eq!(
         editor.get_buffer_text(),
         "ZZ \n",
@@ -764,9 +764,9 @@ fn test_an_abbreviation_replacement_is_itself_expanded() {
 fn test_a_self_referential_abbreviation_does_not_loop() {
     let mut editor = Editor::new_headless();
     editor.set_buffer_text("\n");
-    editor.execute_keys(":ab foo foo\n").unwrap();
+    editor.execute_keys(":ab foo foo\n");
 
-    editor.execute_keys("ifoo \x1b").unwrap();
+    editor.execute_keys("ifoo \x1b");
     assert_eq!(editor.get_buffer_text(), "foo \n");
 }
 
@@ -780,19 +780,19 @@ fn test_the_colon_line_behaviours_posix_forbids() {
     editor.set_buffer_text("\n");
 
     // Redefining `foo` must redefine `foo`, not define an entry for `bar`.
-    editor.execute_keys(":ab foo bar\n").unwrap();
-    editor.execute_keys(":ab foo baz\n").unwrap();
-    editor.execute_keys("ifoo \x1b").unwrap();
+    editor.execute_keys(":ab foo bar\n");
+    editor.execute_keys(":ab foo baz\n");
+    editor.execute_keys("ifoo \x1b");
     assert_eq!(editor.get_buffer_text(), "baz \n");
 
     // `:una foo2` must delete foo2, leaving foo1 alone.
     let mut editor = Editor::new_headless();
     editor.set_buffer_text("\n");
-    editor.execute_keys(":ab foo1 bar\n").unwrap();
-    editor.execute_keys(":ab foo2 bar\n").unwrap();
-    editor.execute_keys(":una foo2\n").unwrap();
+    editor.execute_keys(":ab foo1 bar\n");
+    editor.execute_keys(":ab foo2 bar\n");
+    editor.execute_keys(":una foo2\n");
     assert!(!editor.is_error_message(), "{:?}", editor.get_message());
-    editor.execute_keys(":una foo1\n").unwrap();
+    editor.execute_keys(":una foo1\n");
     assert!(
         !editor.is_error_message(),
         "foo1 must still exist; got {:?}",
@@ -808,12 +808,12 @@ fn test_the_colon_line_behaviours_posix_forbids() {
 fn test_a_map_expansion_undoes_as_one_command() {
     let mut editor = Editor::new_headless();
     editor.set_buffer_text("one\ntwo\nthree\nfour\n");
-    editor.execute_keys(":map q dddd\n").unwrap();
+    editor.execute_keys(":map q dddd\n");
 
-    editor.execute_keys("q").unwrap();
+    editor.execute_keys("q");
     assert_eq!(editor.get_buffer_text(), "three\nfour\n");
 
-    editor.execute_keys("u").unwrap();
+    editor.execute_keys("u");
     assert_eq!(
         editor.get_buffer_text(),
         "one\ntwo\nthree\nfour\n",
@@ -830,13 +830,13 @@ fn test_a_mapped_change_command_undoes_as_one_command() {
     editor.set_buffer_text("alpha bravo\n");
     // `cw` opens a group for the change and the insert session it starts; the
     // trailing `x` is a second command inside the same expansion.
-    editor.execute_keys(":map q cwZZ\x16\x1bx\n").unwrap();
-    editor.execute_keys("\n").unwrap();
+    editor.execute_keys(":map q cwZZ\x16\x1bx\n");
+    editor.execute_keys("\n");
 
-    editor.execute_keys("q").unwrap();
+    editor.execute_keys("q");
     assert_ne!(editor.get_buffer_text(), "alpha bravo\n", "the map ran");
 
-    editor.execute_keys("u").unwrap();
+    editor.execute_keys("u");
     assert_eq!(
         editor.get_buffer_text(),
         "alpha bravo\n",
@@ -857,16 +857,16 @@ fn test_ctrl_t_pops_the_tag_stack() {
     let mut editor = Editor::new_headless();
     set_tags_option(&mut editor, dir.path());
     editor.open(&a).unwrap();
-    editor.execute_keys("2G").unwrap();
+    editor.execute_keys("2G");
 
-    editor.execute_keys(":tag local\n").unwrap();
+    editor.execute_keys(":tag local\n");
     assert_eq!(editor.get_cursor().line, 3);
 
-    editor.execute_keys("\x14").unwrap(); // ^T
+    editor.execute_keys("\x14"); // ^T
     assert_eq!(editor.get_cursor().line, 2, "^T returned to the origin");
 
     // On an empty stack it reports rather than doing nothing silently.
-    editor.execute_keys("\x14").unwrap();
+    editor.execute_keys("\x14");
     assert!(editor.is_error_message());
     assert!(editor
         .get_message()
@@ -902,10 +902,10 @@ fn test_sigint_abandons_a_map_expansion() {
     let mut editor = Editor::new_headless();
     editor.set_interrupt_source(interrupt);
     editor.set_buffer_text("alpha\nbravo\n");
-    editor.execute_keys(":map q dd\n").unwrap();
+    editor.execute_keys(":map q dd\n");
 
     interrupt.store(true, Ordering::SeqCst);
-    editor.execute_keys("q").unwrap();
+    editor.execute_keys("q");
     assert_eq!(
         editor.get_buffer_text(),
         "alpha\nbravo\n",
@@ -914,7 +914,7 @@ fn test_sigint_abandons_a_map_expansion() {
 
     // The flag is consumed, so the editor works normally again.
     assert!(!interrupt.load(Ordering::SeqCst));
-    editor.execute_keys("q").unwrap();
+    editor.execute_keys("q");
     assert_eq!(editor.get_buffer_text(), "bravo\n");
 }
 

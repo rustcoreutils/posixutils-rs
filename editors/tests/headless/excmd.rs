@@ -21,16 +21,16 @@ fn editor(text: &str) -> Editor {
 #[test]
 fn test_colon_line_number_past_either_end_clamps() {
     let mut e = editor("a\nb\nc\n");
-    e.execute_keys(":999\r").unwrap();
+    e.execute_keys(":999\r");
     assert_eq!(e.get_cursor().line, 3);
-    e.execute_keys(":0\r").unwrap();
+    e.execute_keys(":0\r");
     assert_eq!(e.get_cursor().line, 1);
 }
 
 #[test]
 fn test_colon_search_address_runs_its_command() {
     let mut e = editor("a\nb\nc\n");
-    e.execute_keys(":/b/d\r").unwrap();
+    e.execute_keys(":/b/d\r");
     assert_eq!(e.get_buffer_text(), "a\nc\n");
 }
 
@@ -39,7 +39,7 @@ fn test_slash_prompt_is_a_search() {
     let mut e = editor("a\nb/d\nc\n");
     // At the `/` prompt `b/d` is the pattern `b` and an offset: still a
     // search, never an ex command.
-    e.execute_keys("/b\\/d\r").unwrap();
+    e.execute_keys("/b\\/d\r");
     assert_eq!(e.get_cursor().line, 2);
     assert_eq!(e.get_buffer_text(), "a\nb/d\nc\n");
 }
@@ -47,30 +47,31 @@ fn test_slash_prompt_is_a_search() {
 #[test]
 fn test_failed_command_does_not_change_the_search_pattern() {
     let mut e = editor("b\nc\nb\nc\n");
-    e.execute_keys("/b\r").unwrap();
+    e.execute_keys("/b\r");
     // A line that fails to parse runs nothing, its address included.
-    e.execute_keys(":/c/zzz\r").unwrap();
-    e.execute_keys("1Gn").unwrap();
+    e.execute_keys(":/c/zzz\r");
+    e.execute_keys("1Gn");
     assert_eq!(e.get_cursor().line, 3, "n searched for something else");
 }
 
 #[test]
 fn test_failed_ampersand_stays_on_the_status_line() {
     let mut e = editor("foo\nbar\n");
-    e.execute_keys(":s/foo/x/\r").unwrap();
+    e.execute_keys(":s/foo/x/\r");
     // No `foo` on line 2: an error message, not the end of the session.
-    assert!(e.execute_keys("j&").is_ok());
+    e.execute_keys("j&");
+    assert!(e.is_error_message() && !e.should_quit());
     assert_eq!(e.get_buffer_text(), "x\nbar\n");
 }
 
 #[test]
 fn test_global_keeps_the_search_direction() {
     let mut e = editor("x\nfoo\nx\nfoo\nx\n");
-    e.execute_keys("G?foo\r").unwrap();
+    e.execute_keys("G?foo\r");
     // The global's RE becomes the last RE; the direction stays backward.
-    e.execute_keys(":g/x/p\r").unwrap();
+    e.execute_keys(":g/x/p\r");
     assert_eq!(e.get_cursor().line, 5);
-    e.execute_keys("n").unwrap();
+    e.execute_keys("n");
     // Backward from line 5 is line 3; forward would have wrapped to 1.
     assert_eq!(e.get_cursor().line, 3);
 }
@@ -79,7 +80,7 @@ fn test_global_keeps_the_search_direction() {
 fn test_vi_mark_follows_its_line() {
     let mut e = editor("a\nb\nc\nd\n");
     // Mark `b`, delete the line above it, and go back to the mark.
-    e.execute_keys("jmakdd'a").unwrap();
+    e.execute_keys("jmakdd'a");
     assert_eq!(e.get_cursor().line, 1);
     assert_eq!(e.get_buffer_text(), "b\nc\nd\n");
 }
@@ -87,24 +88,24 @@ fn test_vi_mark_follows_its_line() {
 #[test]
 fn test_vi_previous_context_mark() {
     let mut e = editor("a\nb\nc\nd\n");
-    e.execute_keys("3G").unwrap();
-    e.execute_keys("1G''").unwrap();
+    e.execute_keys("3G");
+    e.execute_keys("1G''");
     assert_eq!(e.get_cursor().line, 3);
-    e.execute_keys("``").unwrap();
+    e.execute_keys("``");
     assert_eq!(e.get_cursor().line, 1);
 }
 
 #[test]
 fn test_vi_multi_line_join_undo_restores_mark() {
     let mut e = editor("a\nb\nc\nd\n");
-    e.execute_keys("3Gmx1G3Ju'x").unwrap();
+    e.execute_keys("3Gmx1G3Ju'x");
     assert_eq!(e.get_cursor().line, 3);
 }
 
 #[test]
 fn test_vi_undo_of_shift_keeps_mark() {
     let mut e = editor("a\nb\nc\n");
-    e.execute_keys("2Gma>>u1G'a").unwrap();
+    e.execute_keys("2Gma>>u1G'a");
     assert_eq!(e.get_cursor().line, 2);
 }
 
@@ -112,14 +113,14 @@ fn test_vi_undo_of_shift_keeps_mark() {
 fn test_vi_g_without_line_change_keeps_context_mark() {
     // Rule 6: `G` sets `''` only when the current line changes.
     let mut e = editor("a\nb\n  c\n");
-    e.execute_keys("2G3G$G''").unwrap();
+    e.execute_keys("2G3G$G''");
     assert_eq!(e.get_cursor().line, 2);
 }
 
 #[test]
 fn test_vi_m_accepts_quote_mark() {
     let mut e = editor("a\nb\nc\n");
-    e.execute_keys("3Gm'1G`'").unwrap();
+    e.execute_keys("3Gm'1G`'");
     assert_eq!(e.get_cursor().line, 3);
 }
 
@@ -128,7 +129,7 @@ fn test_vi_address_with_bar_prints_and_sets_context_mark() {
     // POSIX ex, Command Line Parsing: `:3|` is not 6.a -- it is an implied
     // print, which jumps.
     let mut e = editor("a\nb\nc\n");
-    e.execute_keys(":3|\r''").unwrap();
+    e.execute_keys(":3|\r''");
     assert_eq!(e.get_cursor().line, 1);
 }
 
@@ -146,15 +147,15 @@ fn test_quit_twice_with_files_left() {
     ];
     let mut e = Editor::new_headless();
     e.open_files(names.clone()).unwrap();
-    e.execute_keys(":q\r").unwrap();
+    e.execute_keys(":q\r");
     assert!(!e.should_quit(), "files left: the first :q refuses");
-    e.execute_keys(":q\r").unwrap();
+    e.execute_keys(":q\r");
     assert!(e.should_quit(), "a second :q in a row quits");
 
     // A command in between starts the count again.
     let mut e = Editor::new_headless();
     e.open_files(names).unwrap();
-    e.execute_keys(":q\r0:q\r").unwrap();
+    e.execute_keys(":q\r0:q\r");
     assert!(!e.should_quit());
 }
 
@@ -178,14 +179,14 @@ fn test_wq_and_zz_follow_the_quit_rules() {
     // POSIX ex `wq` and `xit`: write, then quit as `:q` would.
     let dir = plib::tmp::TempDir::new().unwrap();
     let mut e = on_two_files(&dir);
-    e.execute_keys(":wq\r").unwrap();
+    e.execute_keys(":wq\r");
     assert!(!e.should_quit(), "files left");
-    e.execute_keys(":wq\r").unwrap();
+    e.execute_keys(":wq\r");
     assert!(e.should_quit());
     let mut e = on_two_files(&dir);
-    e.execute_keys("ZZ").unwrap();
+    e.execute_keys("ZZ");
     assert!(!e.should_quit(), "files left");
-    e.execute_keys("ZZ").unwrap();
+    e.execute_keys("ZZ");
     assert!(e.should_quit());
 }
 
@@ -193,6 +194,6 @@ fn test_wq_and_zz_follow_the_quit_rules() {
 fn test_a_search_between_quits_counts() {
     let dir = plib::tmp::TempDir::new().unwrap();
     let mut e = on_two_files(&dir);
-    e.execute_keys(":q\r/f\r:q\r").unwrap();
+    e.execute_keys(":q\r/f\r:q\r");
     assert!(!e.should_quit(), "the search came between");
 }

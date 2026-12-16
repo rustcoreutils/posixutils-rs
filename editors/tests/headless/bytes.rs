@@ -22,7 +22,7 @@ fn edit(content: &[u8], keys: &str) -> Vec<u8> {
     fs::write(&path, content).unwrap();
     let mut editor = Editor::new_headless();
     editor.open(path.to_str().unwrap()).unwrap();
-    editor.execute_keys(keys).unwrap();
+    editor.execute_keys(keys);
     editor.execute_initial_command("w").unwrap();
     fs::read(&path).unwrap()
 }

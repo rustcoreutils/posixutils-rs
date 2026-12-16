@@ -680,21 +680,21 @@ impl Editor {
         self.should_quit
     }
 
-    /// Process a single key (public for testing).
-    pub fn process_key(&mut self, key: Key) -> Result<()> {
+    /// Process a single key (public for testing).  A command that fails
+    /// reports in the session, as at the terminal: see `is_error_message`.
+    pub fn process_key(&mut self, key: Key) {
         self.handle_key(key)
     }
 
     /// Execute a sequence of keys from a string (for testing).
     /// Special characters: \x1b = Escape, \n = Enter
-    pub fn execute_keys(&mut self, keys: &str) -> Result<()> {
+    pub fn execute_keys(&mut self, keys: &str) {
         for c in keys.chars() {
             // `Key::from_map_char` is the one translation from text to
-            // keystrokes; open-coding it here is how this copy came to disagree
-            // with `Key::from_byte` about TAB and DEL.
-            self.handle_key(Key::from_map_char(c))?;
+            // keystrokes, so this agrees with `Key::from_byte` about TAB and
+            // DEL.
+            self.handle_key(Key::from_map_char(c));
         }
-        Ok(())
     }
 
     /// Get register content (for testing).
@@ -974,16 +974,26 @@ impl Editor {
         crate::signals::install_visual_handlers();
 
         let result = self.visual_main_loop();
+        // Commands never end the loop with an error; the terminal failing
+        // does, and the edits must survive it.
+        if result.is_err() {
+            self.preserve_buffer();
+        }
 
-        self.terminal.leave_alternate_screen()?;
-        self.terminal.disable_raw_mode()?;
+        // Both, whatever the other does: a terminal left in raw mode is
+        // unusable.
+        let left = self.terminal.leave_alternate_screen();
+        let cooked = self.terminal.disable_raw_mode();
+        result?;
+        left?;
+        cooked?;
 
         // Check if we should switch to ex mode (Q was pressed)
         if self.ex_standalone_mode && !self.should_quit {
             return self.run_ex_mode();
         }
 
-        result.map(|_| self.exit_code)
+        Ok(self.exit_code)
     }
 
     /// Run in ex (line) mode.
@@ -1218,7 +1228,7 @@ impl Editor {
             self.refresh_screen()?;
 
             match reader.read_key() {
-                Ok(key) => self.handle_key(key)?,
+                Ok(key) => self.handle_key(key),
                 // A signal interrupted the read: service it and redraw.
                 Err(ViError::Interrupted) => {
                     self.handle_pending_signals()?;
@@ -1317,13 +1327,17 @@ impl Editor {
     /// map that fires puts its replacement in front of whatever was waiting.
     /// Draining here rather than in the read loop is what makes the headless
     /// harness and the real editor take the same path.
-    fn handle_key(&mut self, key: Key) -> Result<()> {
+    ///
+    /// Every key enters here, and a command that fails is
+    /// reported here (see [`Editor::command_failed`]): no command error
+    /// ends the session.
+    fn handle_key(&mut self, key: Key) {
         self.input.push_typed(key);
         self.drain_input()
     }
 
     /// Dispatch queued keys until the queue empties or a match needs more input.
-    fn drain_input(&mut self) -> Result<()> {
+    fn drain_input(&mut self) {
         loop {
             // A map defined in terms of itself loops; the ex RATIONALE
             // "requires conformance to historical practice, and that such loops
@@ -1331,13 +1345,13 @@ impl Editor {
             // a cap would refuse a mapping the spec says must work.
             if crate::signals::take(self.interrupt) {
                 self.abort_expansion();
-                return Ok(());
+                return;
             }
 
             let Some(q) = self.next_input_key() else {
                 self.input.set_current(KeySource::Typed);
                 self.close_expansion_group();
-                return Ok(());
+                return;
             };
             self.input.set_current(q.source);
 
@@ -1353,8 +1367,13 @@ impl Editor {
 
             // An abbreviation fires *before* its trigger is inserted, so the
             // check goes here rather than inside `process_insert_key`.
-            if self.expand_abbreviation(&q)? {
-                continue;
+            match self.expand_abbreviation(&q) {
+                Ok(true) => continue,
+                Ok(false) => {}
+                Err(e) => {
+                    self.command_failed(&e);
+                    continue;
+                }
             }
 
             // Clear any previous message
@@ -1379,14 +1398,22 @@ impl Editor {
             // well as the `Result`: most of `execute_command` reports through
             // `set_error` rather than returning `Err`, so testing the `Result`
             // alone would miss the majority of vi command errors.
-            if result.is_err() || self.is_error {
+            if let Err(e) = result {
+                self.command_failed(&e);
+            } else if self.is_error {
                 self.abort_expansion();
             }
-            if result.is_err() {
-                self.close_expansion_group();
-            }
-            result?;
         }
+    }
+
+    /// A command failed: the error boundary for every key.  POSIX vi
+    /// (Command Descriptions in vi): the terminal is alerted, the command
+    /// stops, a partially entered command and the rest of a map expansion
+    /// are discarded -- and the session goes on, with its edits.
+    fn command_failed(&mut self, e: &ViError) {
+        self.set_error(&e.to_string());
+        let _ = self.terminal.bell();
+        self.abort_expansion();
     }
 
     /// Which `:map` table applies right now, or `None` where no map does.
@@ -1844,7 +1871,15 @@ impl Editor {
         self.buffer.sync_line_original();
 
         if let Some(mut state) = self.insert_state.take() {
-            let should_exit = process_insert_key(&mut self.buffer, key, &mut state, &self.options)?;
+            let should_exit =
+                match process_insert_key(&mut self.buffer, key, &mut state, &self.options) {
+                    Ok(exit) => exit,
+                    Err(e) => {
+                        // The session goes on after a failed key.
+                        self.insert_state = Some(state);
+                        return Err(e);
+                    }
+                };
 
             if should_exit {
                 // Exited insert mode
@@ -2512,7 +2547,10 @@ impl Editor {
                     // The command may fail before input begins; then it must
                     // not replace what `.` repeats.
                     let save = self.last_command.take();
-                    self.execute_command(&cmd)?;
+                    if let Err(e) = self.execute_command(&cmd) {
+                        self.last_command = save;
+                        return Err(e);
+                    }
                     if self.insert_state.is_some() {
                         self.type_input(&text)?;
                     } else {
@@ -2534,8 +2572,9 @@ impl Editor {
                     }
                     // Execute the saved command (but don't save it again)
                     let save = self.last_command.take();
-                    self.execute_command(&cmd)?;
+                    let result = self.execute_command(&cmd);
                     self.last_command = save;
+                    result?;
                 }
                 LastCommand::Simple {
                     command,
@@ -2552,8 +2591,9 @@ impl Editor {
                     };
                     // Execute the simple command
                     let save = self.last_command.take();
-                    self.execute_command(&cmd)?;
+                    let result = self.execute_command(&cmd);
                     self.last_command = save;
+                    result?;
                 }
             }
         }
@@ -2681,7 +2721,7 @@ impl Editor {
                 // d + motion
                 let start = self.buffer.cursor();
                 let res = self.execute_motion(mot);
-                if let Some(range) = self.operator_region(start, mot, res.as_ref()) {
+                if let Some(range) = self.operator_region(start, mot, res)? {
                     let result =
                         delete(&mut self.buffer, range, &mut self.registers, cmd.register)?;
                     self.buffer.set_cursor(result.cursor);
@@ -2709,7 +2749,7 @@ impl Editor {
                 // y + motion
                 let start = self.buffer.cursor();
                 let res = self.execute_motion(mot);
-                if let Some(range) = self.operator_region(start, mot, res.as_ref()) {
+                if let Some(range) = self.operator_region(start, mot, res)? {
                     let _ = yank(&self.buffer, range, &mut self.registers, cmd.register);
                 }
             }
@@ -2791,13 +2831,21 @@ impl Editor {
                     .char_at_cursor()
                     .is_some_and(|c| !c.is_whitespace());
                 let res = if on_non_blank && mot.motion == 'w' {
-                    motion::move_word_end(&self.buffer, mot.count).ok()
+                    motion::move_word_end(&self.buffer, mot.count)
                 } else if on_non_blank && mot.motion == 'W' {
-                    motion::move_bigword_end(&self.buffer, mot.count).ok()
+                    motion::move_bigword_end(&self.buffer, mot.count)
                 } else {
                     self.execute_motion(mot)
                 };
-                if let Some(range) = self.operator_region(start, mot, res.as_ref()) {
+                // `c$` (so `C`) on an empty line has no region, and still
+                // changes it: text input begins where it stands.
+                let empty_line = self
+                    .buffer
+                    .line(self.buffer.cursor().line)
+                    .is_none_or(|l| l.is_empty());
+                if mot.motion == '$' && empty_line {
+                    self.enter_insert(InsertKind::Change);
+                } else if let Some(range) = self.operator_region(start, mot, res)? {
                     let result =
                         change(&mut self.buffer, range, &mut self.registers, cmd.register)?;
                     // The change's cursor may be clamped; text goes in
@@ -2808,15 +2856,6 @@ impl Editor {
                     if result.enter_insert {
                         self.enter_insert(InsertKind::Change);
                     }
-                } else if mot.motion == '$'
-                    && self
-                        .buffer
-                        .line(self.buffer.cursor().line)
-                        .is_none_or(|l| l.is_empty())
-                {
-                    // `c$` (so `C`) on an empty line has no region, and
-                    // still changes it: text input begins where it stands.
-                    self.enter_insert(InsertKind::Change);
                 }
             }
         }
@@ -2859,30 +2898,28 @@ impl Editor {
             } else {
                 // > + motion or < + motion
                 let start = self.buffer.cursor();
-                if let Some(end) = self.execute_motion_get_pos(mot) {
-                    let start_line = start.line.min(end.line);
-                    let end_line = start.line.max(end.line);
-                    let range =
-                        Range::lines(Position::new(start_line, 0), Position::new(end_line, 0));
-                    if is_right {
-                        let result = shift_right(
-                            &mut self.buffer,
-                            range,
-                            self.options.shiftwidth,
-                            self.options.tabstop,
-                            &mut self.registers,
-                        )?;
-                        self.buffer.set_cursor(result.cursor);
-                    } else {
-                        let result = shift_left(
-                            &mut self.buffer,
-                            range,
-                            self.options.shiftwidth,
-                            self.options.tabstop,
-                            &mut self.registers,
-                        )?;
-                        self.buffer.set_cursor(result.cursor);
-                    }
+                let end = self.execute_motion_get_pos(mot)?;
+                let start_line = start.line.min(end.line);
+                let end_line = start.line.max(end.line);
+                let range = Range::lines(Position::new(start_line, 0), Position::new(end_line, 0));
+                if is_right {
+                    let result = shift_right(
+                        &mut self.buffer,
+                        range,
+                        self.options.shiftwidth,
+                        self.options.tabstop,
+                        &mut self.registers,
+                    )?;
+                    self.buffer.set_cursor(result.cursor);
+                } else {
+                    let result = shift_left(
+                        &mut self.buffer,
+                        range,
+                        self.options.shiftwidth,
+                        self.options.tabstop,
+                        &mut self.registers,
+                    )?;
+                    self.buffer.set_cursor(result.cursor);
                 }
             }
         }
@@ -2890,7 +2927,7 @@ impl Editor {
     }
 
     /// Execute a motion and return the resulting position.
-    fn execute_motion_get_pos(&self, mot: &crate::command::MotionCommand) -> Option<Position> {
+    fn execute_motion_get_pos(&self, mot: &crate::command::MotionCommand) -> Result<Position> {
         self.execute_motion(mot).map(|r| r.position)
     }
 
@@ -2919,9 +2956,8 @@ impl Editor {
     fn execute_motion(
         &self,
         mot: &crate::command::MotionCommand,
-    ) -> Option<crate::command::motion::MotionResult> {
+    ) -> Result<crate::command::motion::MotionResult> {
         self.motion(mot.motion, mot.count, mot.has_count, mot.char_arg)
-            .ok()
     }
 
     /// The one table of vi motions: where motion `m` (with `count`, and
@@ -3133,9 +3169,13 @@ impl Editor {
         &self,
         start: Position,
         mot: &crate::command::MotionCommand,
-        res: Option<&crate::command::motion::MotionResult>,
-    ) -> Option<Range> {
+        motion: Result<crate::command::motion::MotionResult>,
+    ) -> Result<Option<Range>> {
         use crate::command::motion::MotionClass;
+
+        // A motion that fails is the operator's error -- except `w`/`W`,
+        // whose failure to advance past the last word still leaves a region.
+        let res = motion.as_ref().ok();
 
         // POSIX (vi, "Delete"): "If the motion command is `w` or `W`, and the
         // last word on the line is being deleted, the region shall end at the
@@ -3161,13 +3201,13 @@ impl Editor {
             let end_col = self.buffer.line(clamp_line).map(|l| l.len()).unwrap_or(0);
             let end = Position::new(clamp_line, end_col);
             if end <= start {
-                return None;
+                return Ok(None);
             }
-            return Some(Range::new(start, end, BufferMode::Character));
+            return Ok(Some(Range::new(start, end, BufferMode::Character)));
         }
 
-        let res = res?;
-        Some(match res.class {
+        let res = motion?;
+        Ok(Some(match res.class {
             MotionClass::Linewise => Range::lines(start, res.position),
             MotionClass::Inclusive => {
                 // Character ranges are end-exclusive, so "inclusive" means
@@ -3190,7 +3230,7 @@ impl Editor {
                 }
             }
             MotionClass::Exclusive => Range::new(start, res.position, BufferMode::Character),
-        })
+        }))
     }
 
     /// Execute filter operator (! with motion).
@@ -3205,17 +3245,8 @@ impl Editor {
             } else {
                 // ! + motion - determine lines from motion
                 let start_line = self.buffer.cursor().line;
-                if let Some(end_pos) = self.execute_motion_get_pos(mot) {
-                    let end_line = end_pos.line;
-                    if start_line <= end_line {
-                        (start_line, end_line)
-                    } else {
-                        (end_line, start_line)
-                    }
-                } else {
-                    self.set_error("Invalid motion");
-                    return Ok(());
-                }
+                let end_line = self.execute_motion_get_pos(mot)?.line;
+                (start_line.min(end_line), start_line.max(end_line))
             };
 
             // Store the range for later use and enter ex mode with ! prefix

@@ -25,7 +25,7 @@ use super::*;
 fn test_ex_move_to_last_line() {
     let mut editor = Editor::new_headless();
     editor.set_buffer_text("X1\na\nX2\nb\n");
-    editor.execute_keys(":1m$\n").unwrap();
+    editor.execute_keys(":1m$\n");
     assert_eq!(editor.get_buffer_text(), "a\nX2\nb\nX1\n");
 }
 
@@ -33,7 +33,7 @@ fn test_ex_move_to_last_line() {
 fn test_ex_copy_to_last_line() {
     let mut editor = Editor::new_headless();
     editor.set_buffer_text("X1\na\n");
-    editor.execute_keys(":1t$\n").unwrap();
+    editor.execute_keys(":1t$\n");
     assert_eq!(editor.get_buffer_text(), "X1\na\nX1\n");
 }
 
@@ -41,7 +41,7 @@ fn test_ex_copy_to_last_line() {
 fn test_ex_move_to_zero_still_works() {
     let mut editor = Editor::new_headless();
     editor.set_buffer_text("a\nb\nc\n");
-    editor.execute_keys(":3m0\n").unwrap();
+    editor.execute_keys(":3m0\n");
     assert_eq!(editor.get_buffer_text(), "c\na\nb\n");
 }
 
@@ -49,8 +49,8 @@ fn test_ex_move_to_zero_still_works() {
 fn test_ex_move_to_relative_address() {
     let mut editor = Editor::new_headless();
     editor.set_buffer_text("a\nb\nc\nd\n");
-    editor.execute_keys(":1\n").unwrap();
-    editor.execute_keys(":1m.+2\n").unwrap();
+    editor.execute_keys(":1\n");
+    editor.execute_keys(":1m.+2\n");
     assert_eq!(editor.get_buffer_text(), "b\nc\na\nd\n");
 }
 
@@ -58,7 +58,7 @@ fn test_ex_move_to_relative_address() {
 fn test_ex_copy_to_search_address() {
     let mut editor = Editor::new_headless();
     editor.set_buffer_text("one\ntwo\nthree\n");
-    editor.execute_keys(":1t/three/\n").unwrap();
+    editor.execute_keys(":1t/three/\n");
     assert_eq!(editor.get_buffer_text(), "one\ntwo\nthree\none\n");
 }
 
@@ -87,7 +87,7 @@ fn test_vi_starts_on_the_first_line() {
 fn test_count_before_operator_applies_to_the_motion() {
     let mut editor = Editor::new_headless();
     editor.set_buffer_text("one two three four\n");
-    editor.execute_keys("2dw").unwrap();
+    editor.execute_keys("2dw");
     assert_eq!(editor.get_buffer_text(), "three four\n");
 }
 
@@ -95,7 +95,7 @@ fn test_count_before_operator_applies_to_the_motion() {
 fn test_counts_before_and_after_operator_multiply() {
     let mut editor = Editor::new_headless();
     editor.set_buffer_text("a b c d e f g\n");
-    editor.execute_keys("2d3w").unwrap();
+    editor.execute_keys("2d3w");
     assert_eq!(editor.get_buffer_text(), "g\n");
 }
 
@@ -103,7 +103,7 @@ fn test_counts_before_and_after_operator_multiply() {
 fn test_count_before_operator_applies_to_yank() {
     let mut editor = Editor::new_headless();
     editor.set_buffer_text("one two three\n");
-    editor.execute_keys("2yw").unwrap();
+    editor.execute_keys("2yw");
     assert_eq!(
         editor.get_unnamed_register().map(|r| r.text.as_str()),
         Some("one two ")
@@ -116,10 +116,10 @@ fn test_count_before_operator_applies_to_yank() {
 fn test_put_uses_the_named_register() {
     let mut editor = Editor::new_headless();
     editor.set_buffer_text("alpha\nbeta\n");
-    editor.execute_keys("\"ayy").unwrap();
-    editor.execute_keys("j").unwrap();
-    editor.execute_keys("\"add").unwrap();
-    editor.execute_keys("\"ap").unwrap();
+    editor.execute_keys("\"ayy");
+    editor.execute_keys("j");
+    editor.execute_keys("\"add");
+    editor.execute_keys("\"ap");
     assert_eq!(editor.get_buffer_text(), "alpha\nbeta\n");
 }
 
@@ -127,8 +127,8 @@ fn test_put_uses_the_named_register() {
 fn test_put_before_uses_the_named_register() {
     let mut editor = Editor::new_headless();
     editor.set_buffer_text("one\ntwo\n");
-    editor.execute_keys("\"byy").unwrap();
-    editor.execute_keys("j\"bP").unwrap();
+    editor.execute_keys("\"byy");
+    editor.execute_keys("j\"bP");
     assert_eq!(editor.get_buffer_text(), "one\none\ntwo\n");
 }
 
@@ -137,9 +137,9 @@ fn test_put_before_uses_the_named_register() {
 fn test_named_register_is_not_clobbered_by_an_unnamed_delete() {
     let mut editor = Editor::new_headless();
     editor.set_buffer_text("keep\ntrash\ntail\n");
-    editor.execute_keys("\"kyy").unwrap();
-    editor.execute_keys("jdd").unwrap();
-    editor.execute_keys("\"kp").unwrap();
+    editor.execute_keys("\"kyy");
+    editor.execute_keys("jdd");
+    editor.execute_keys("\"kp");
     assert!(
         editor.get_buffer_text().matches("keep").count() == 2,
         "expected the k register to still hold \"keep\": {:?}",
@@ -154,7 +154,7 @@ fn test_named_register_is_not_clobbered_by_an_unnamed_delete() {
 fn test_delete_char_uses_the_named_register() {
     let mut editor = Editor::new_headless();
     editor.set_buffer_text("abc\n");
-    editor.execute_keys("\"qx").unwrap();
+    editor.execute_keys("\"qx");
     assert_eq!(editor.get_register('q').map(|r| r.text.as_str()), Some("a"));
 }
 
@@ -162,7 +162,7 @@ fn test_delete_char_uses_the_named_register() {
 fn test_delete_char_before_uses_the_named_register() {
     let mut editor = Editor::new_headless();
     editor.set_buffer_text("abc\n");
-    editor.execute_keys("$\"qX").unwrap();
+    editor.execute_keys("$\"qX");
     assert_eq!(editor.get_register('q').map(|r| r.text.as_str()), Some("b"));
 }
 
@@ -170,7 +170,7 @@ fn test_delete_char_before_uses_the_named_register() {
 fn test_delete_to_end_of_line_uses_the_named_register() {
     let mut editor = Editor::new_headless();
     editor.set_buffer_text("hello world\n");
-    editor.execute_keys("ll\"qD").unwrap();
+    editor.execute_keys("ll\"qD");
     assert_eq!(
         editor.get_register('q').map(|r| r.text.as_str()),
         Some("llo world")
@@ -181,11 +181,11 @@ fn test_delete_to_end_of_line_uses_the_named_register() {
 fn test_yank_lines_shorthand_agrees_with_yy() {
     let mut a = Editor::new_headless();
     a.set_buffer_text("one\ntwo\n");
-    a.execute_keys("\"qyy").unwrap();
+    a.execute_keys("\"qyy");
 
     let mut b = Editor::new_headless();
     b.set_buffer_text("one\ntwo\n");
-    b.execute_keys("\"qY").unwrap();
+    b.execute_keys("\"qY");
 
     assert_eq!(
         a.get_register('q').map(|r| r.text.as_str()),
@@ -213,19 +213,25 @@ fn check_undoable(setup: &str, keys: &str) -> Result<(), String> {
     editor.set_buffer_text(setup);
     let before = editor.get_buffer_text();
 
-    editor
-        .execute_keys(keys)
-        .map_err(|e| format!("{:?} errored: {}", keys, e))?;
+    editor.execute_keys(keys);
+    if editor.is_error_message() {
+        return Err(format!("{:?} errored: {:?}", keys, editor.get_message()));
+    }
     // Leave insert mode, so the change is complete.
-    let _ = editor.execute_keys("\x1b");
+    editor.execute_keys("\x1b");
     let after = editor.get_buffer_text();
     if after == before {
         return Err(format!("{:?} did not change the buffer", keys));
     }
 
-    editor
-        .execute_keys("u")
-        .map_err(|e| format!("{:?} then u errored: {}", keys, e))?;
+    editor.execute_keys("u");
+    if editor.is_error_message() {
+        return Err(format!(
+            "{:?} then u errored: {:?}",
+            keys,
+            editor.get_message()
+        ));
+    }
     let undone = editor.get_buffer_text();
     if undone != before {
         return Err(format!(
@@ -280,14 +286,14 @@ fn test_undo_restores_shift_left() {
     for keys in ["<<", "2<<"] {
         let mut editor = Editor::new_headless();
         editor.set_buffer_text(setup);
-        editor.execute_keys(keys).unwrap();
+        editor.execute_keys(keys);
         assert_ne!(
             editor.get_buffer_text(),
             setup,
             "{:?} changed nothing",
             keys
         );
-        editor.execute_keys("u").unwrap();
+        editor.execute_keys("u");
         assert_eq!(editor.get_buffer_text(), setup, "{:?} did not undo", keys);
     }
 }
@@ -299,18 +305,18 @@ fn test_undo_restores_shift_left() {
 fn test_undo_reverses_only_the_last_command_and_is_its_own_inverse() {
     let mut editor = Editor::new_headless();
     editor.set_buffer_text(UNDO_SETUP);
-    editor.execute_keys("ddp").unwrap();
+    editor.execute_keys("ddp");
     let after_put = editor.get_buffer_text();
     assert_eq!(after_put, "gamma delta\nalpha beta\nepsilon zeta\n");
 
-    editor.execute_keys("u").unwrap();
+    editor.execute_keys("u");
     assert_eq!(
         editor.get_buffer_text(),
         "gamma delta\nepsilon zeta\n",
         "the first u must undo the put, not the whole sequence"
     );
 
-    editor.execute_keys("u").unwrap();
+    editor.execute_keys("u");
     assert_eq!(
         editor.get_buffer_text(),
         after_put,
@@ -337,19 +343,19 @@ fn test_undo_restores_ex_edits() {
 fn test_undo_restores_ex_put_and_shift_left() {
     let mut editor = Editor::new_headless();
     editor.set_buffer_text(UNDO_SETUP);
-    editor.execute_keys("yy").unwrap();
+    editor.execute_keys("yy");
     let before = editor.get_buffer_text();
-    editor.execute_keys(":2pu\n").unwrap();
+    editor.execute_keys(":2pu\n");
     assert_ne!(editor.get_buffer_text(), before);
-    editor.execute_keys("u").unwrap();
+    editor.execute_keys("u");
     assert_eq!(editor.get_buffer_text(), before);
 
     let indented = "\talpha\n\tbeta\n";
     let mut editor = Editor::new_headless();
     editor.set_buffer_text(indented);
-    editor.execute_keys(":1,2<\n").unwrap();
+    editor.execute_keys(":1,2<\n");
     assert_ne!(editor.get_buffer_text(), indented);
-    editor.execute_keys("u").unwrap();
+    editor.execute_keys("u");
     assert_eq!(editor.get_buffer_text(), indented);
 }
 
@@ -374,14 +380,14 @@ fn test_undo_restores_repeated_and_counted_edits() {
 fn test_undo_after_dot_repeat_reverses_only_the_last_command() {
     let mut editor = Editor::new_headless();
     editor.set_buffer_text(UNDO_SETUP);
-    editor.execute_keys("iX\x1b").unwrap();
-    editor.execute_keys(".").unwrap();
+    editor.execute_keys("iX\x1b");
+    editor.execute_keys(".");
     let after_repeat = editor.get_buffer_text();
 
-    editor.execute_keys("dd").unwrap();
+    editor.execute_keys("dd");
     assert_ne!(editor.get_buffer_text(), after_repeat);
 
-    editor.execute_keys("u").unwrap();
+    editor.execute_keys("u");
     assert_eq!(
         editor.get_buffer_text(),
         after_repeat,
@@ -394,11 +400,11 @@ fn test_undo_after_dot_repeat_reverses_only_the_last_command() {
 fn test_undo_after_ex_command_reverses_only_that_command() {
     let mut editor = Editor::new_headless();
     editor.set_buffer_text(UNDO_SETUP);
-    editor.execute_keys("iX\x1b").unwrap();
+    editor.execute_keys("iX\x1b");
     let after_insert = editor.get_buffer_text();
 
-    editor.execute_keys(":2d\n").unwrap();
-    editor.execute_keys("u").unwrap();
+    editor.execute_keys(":2d\n");
+    editor.execute_keys("u");
     assert_eq!(editor.get_buffer_text(), after_insert);
 }
 
@@ -407,9 +413,9 @@ fn test_undo_after_ex_command_reverses_only_that_command() {
 fn test_undo_after_global_reverses_the_whole_command() {
     let mut editor = Editor::new_headless();
     editor.set_buffer_text("Xa\nXb\nXc\nd\n");
-    editor.execute_keys(":g/X/d\n").unwrap();
+    editor.execute_keys(":g/X/d\n");
     assert_eq!(editor.get_buffer_text(), "d\n");
-    editor.execute_keys("u").unwrap();
+    editor.execute_keys("u");
     assert_eq!(editor.get_buffer_text(), "Xa\nXb\nXc\nd\n");
 }
 
@@ -506,19 +512,21 @@ fn test_generated_single_commands_are_undoable() {
         let mut editor = Editor::new_headless();
         editor.set_buffer_text(setup);
         // Fill the unnamed register so `p`/`P`/`:pu` are not no-ops.
-        let _ = editor.execute_keys("yy");
-        let _ = editor.execute_keys(lead);
+        editor.execute_keys("yy");
+        editor.execute_keys(lead);
         let before = editor.get_buffer_text();
 
-        if editor.execute_keys(keys).is_err() {
+        editor.execute_keys(keys);
+        if editor.is_error_message() {
             continue; // an invalid command here is not an undo failure
         }
-        let _ = editor.execute_keys("\x1b");
+        editor.execute_keys("\x1b");
         if editor.get_buffer_text() == before {
             continue; // nothing to undo
         }
 
-        if editor.execute_keys("u").is_err() {
+        editor.execute_keys("u");
+        if editor.is_error_message() {
             failures.push(format!("{:?} after {:?}: u errored", keys, lead));
             continue;
         }
@@ -561,7 +569,7 @@ fn test_delete_to_end_of_word_is_inclusive() {
     // character of the word.
     let mut editor = Editor::new_headless();
     editor.set_buffer_text("one two\n");
-    editor.execute_keys("de").unwrap();
+    editor.execute_keys("de");
     assert_eq!(editor.get_buffer_text(), " two\n");
 }
 
@@ -569,7 +577,7 @@ fn test_delete_to_end_of_word_is_inclusive() {
 fn test_delete_to_end_of_line_is_inclusive() {
     let mut editor = Editor::new_headless();
     editor.set_buffer_text("hello world\n");
-    editor.execute_keys("d$").unwrap();
+    editor.execute_keys("d$");
     assert_eq!(editor.get_buffer_text(), "\n");
 }
 
@@ -577,7 +585,7 @@ fn test_delete_to_end_of_line_is_inclusive() {
 fn test_yank_to_end_of_line_is_inclusive() {
     let mut editor = Editor::new_headless();
     editor.set_buffer_text("hello\n");
-    editor.execute_keys("y$").unwrap();
+    editor.execute_keys("y$");
     assert_eq!(
         editor.get_unnamed_register().map(|r| r.text.as_str()),
         Some("hello")
@@ -588,7 +596,7 @@ fn test_yank_to_end_of_line_is_inclusive() {
 fn test_find_char_forward_is_inclusive() {
     let mut editor = Editor::new_headless();
     editor.set_buffer_text("hello world\n");
-    editor.execute_keys("dfo").unwrap();
+    editor.execute_keys("dfo");
     assert_eq!(editor.get_buffer_text(), " world\n");
 }
 
@@ -596,7 +604,7 @@ fn test_find_char_forward_is_inclusive() {
 fn test_till_char_forward_is_inclusive_of_the_char_before() {
     let mut editor = Editor::new_headless();
     editor.set_buffer_text("hello world\n");
-    editor.execute_keys("dto").unwrap();
+    editor.execute_keys("dto");
     assert_eq!(editor.get_buffer_text(), "o world\n");
 }
 
@@ -605,7 +613,7 @@ fn test_till_char_forward_is_inclusive_of_the_char_before() {
 fn test_find_char_backward_is_exclusive() {
     let mut editor = Editor::new_headless();
     editor.set_buffer_text("hello world\n");
-    editor.execute_keys("$dFo").unwrap();
+    editor.execute_keys("$dFo");
     assert_eq!(editor.get_buffer_text(), "hello wd\n");
 }
 
@@ -613,7 +621,7 @@ fn test_find_char_backward_is_exclusive() {
 fn test_match_bracket_is_inclusive() {
     let mut editor = Editor::new_headless();
     editor.set_buffer_text("(abc)x\n");
-    editor.execute_keys("d%").unwrap();
+    editor.execute_keys("d%");
     assert_eq!(editor.get_buffer_text(), "x\n");
 }
 
@@ -621,7 +629,7 @@ fn test_match_bracket_is_inclusive() {
 fn test_delete_down_is_linewise() {
     let mut editor = Editor::new_headless();
     editor.set_buffer_text("one\ntwo\nthree\n");
-    editor.execute_keys("ldj").unwrap();
+    editor.execute_keys("ldj");
     assert_eq!(editor.get_buffer_text(), "three\n");
 }
 
@@ -629,7 +637,7 @@ fn test_delete_down_is_linewise() {
 fn test_delete_up_is_linewise() {
     let mut editor = Editor::new_headless();
     editor.set_buffer_text("one\ntwo\nthree\n");
-    editor.execute_keys("jjldk").unwrap();
+    editor.execute_keys("jjldk");
     assert_eq!(editor.get_buffer_text(), "one\n");
 }
 
@@ -637,7 +645,7 @@ fn test_delete_up_is_linewise() {
 fn test_delete_to_line_is_linewise() {
     let mut editor = Editor::new_headless();
     editor.set_buffer_text("one\ntwo\nthree\n");
-    editor.execute_keys("jldG").unwrap();
+    editor.execute_keys("jldG");
     assert_eq!(editor.get_buffer_text(), "one\n");
 }
 
@@ -645,7 +653,7 @@ fn test_delete_to_line_is_linewise() {
 fn test_yank_down_is_linewise() {
     let mut editor = Editor::new_headless();
     editor.set_buffer_text("one\ntwo\nthree\n");
-    editor.execute_keys("lyj").unwrap();
+    editor.execute_keys("lyj");
     assert_eq!(
         editor.get_unnamed_register().map(|r| r.linewise),
         Some(true),
@@ -663,7 +671,7 @@ fn test_change_word_on_a_blank_is_not_change_to_end_of_word() {
     // On a blank, `cw` is an ordinary `w`: the region runs to the start of the
     // next word, so all three blanks go. The `ce` substitution would instead
     // have consumed "bcd".
-    editor.execute_keys("lcwZ\x1b").unwrap();
+    editor.execute_keys("lcwZ\x1b");
     assert_eq!(editor.get_buffer_text(), "aZbcd efg\n");
 }
 
@@ -671,7 +679,7 @@ fn test_change_word_on_a_blank_is_not_change_to_end_of_word() {
 fn test_change_word_on_a_non_blank_keeps_the_following_blanks() {
     let mut editor = Editor::new_headless();
     editor.set_buffer_text("one   two\n");
-    editor.execute_keys("cwZ\x1b").unwrap();
+    editor.execute_keys("cwZ\x1b");
     assert_eq!(editor.get_buffer_text(), "Z   two\n");
 }
 
@@ -700,12 +708,12 @@ fn test_every_parseable_motion_works_as_an_operator_target() {
         editor.set_buffer_text(setup);
         // Sit in the middle and set mark `a` on the first line, so backward
         // and mark motions have somewhere to go.
-        editor.execute_keys("ma").unwrap();
-        editor.execute_keys("jjl").unwrap();
+        editor.execute_keys("ma");
+        editor.execute_keys("jjl");
 
         let before = editor.get_buffer_text();
-        let outcome = editor.execute_keys(keys);
-        if outcome.is_ok() && editor.get_buffer_text() == before {
+        editor.execute_keys(keys);
+        if !editor.is_error_message() && editor.get_buffer_text() == before {
             silent.push(format!("{:?} ({}) did nothing", keys, what));
         }
     }
@@ -725,8 +733,8 @@ fn test_line_relative_motions_are_linewise_as_operator_targets() {
 
     let mut editor = Editor::new_headless();
     editor.set_buffer_text(setup);
-    editor.execute_keys("jl").unwrap();
-    editor.execute_keys("d+").unwrap();
+    editor.execute_keys("jl");
+    editor.execute_keys("d+");
     assert_eq!(
         editor.get_buffer_text(),
         "one\nfour\n",
@@ -735,8 +743,8 @@ fn test_line_relative_motions_are_linewise_as_operator_targets() {
 
     let mut editor = Editor::new_headless();
     editor.set_buffer_text(setup);
-    editor.execute_keys("jjl").unwrap();
-    editor.execute_keys("d-").unwrap();
+    editor.execute_keys("jjl");
+    editor.execute_keys("d-");
     assert_eq!(
         editor.get_buffer_text(),
         "one\nfour\n",
@@ -745,8 +753,8 @@ fn test_line_relative_motions_are_linewise_as_operator_targets() {
 
     let mut editor = Editor::new_headless();
     editor.set_buffer_text(setup);
-    editor.execute_keys("jl").unwrap();
-    editor.execute_keys("d_").unwrap();
+    editor.execute_keys("jl");
+    editor.execute_keys("d_");
     assert_eq!(
         editor.get_buffer_text(),
         "one\nthree\nfour\n",
@@ -761,18 +769,18 @@ fn test_mark_motions_as_operator_targets() {
     // `'a` addresses the line, so the region is whole lines.
     let mut editor = Editor::new_headless();
     editor.set_buffer_text(setup);
-    editor.execute_keys("ma").unwrap();
-    editor.execute_keys("jj").unwrap();
-    editor.execute_keys("d'a").unwrap();
+    editor.execute_keys("ma");
+    editor.execute_keys("jj");
+    editor.execute_keys("d'a");
     assert_eq!(editor.get_buffer_text(), "four\n");
 
     // A backtick mark addresses the character, so the region is exclusive.
     let mut editor = Editor::new_headless();
     editor.set_buffer_text("abcdef\n");
-    editor.execute_keys("ll").unwrap();
-    editor.execute_keys("ma").unwrap();
-    editor.execute_keys("$").unwrap();
-    editor.execute_keys("d`a").unwrap();
+    editor.execute_keys("ll");
+    editor.execute_keys("ma");
+    editor.execute_keys("$");
+    editor.execute_keys("d`a");
     assert_eq!(editor.get_buffer_text(), "abf\n");
 }
 
@@ -781,7 +789,7 @@ fn test_mark_motions_as_operator_targets() {
 fn test_operator_with_an_unset_mark_changes_nothing() {
     let mut editor = Editor::new_headless();
     editor.set_buffer_text("one\ntwo\n");
-    let _ = editor.execute_keys("d'z");
+    editor.execute_keys("d'z");
     assert_eq!(editor.get_buffer_text(), "one\ntwo\n");
 }
 
@@ -804,9 +812,11 @@ fn test_shell_filter_does_not_deadlock_on_a_large_buffer() {
 
         let mut editor = Editor::new_headless();
         editor.set_buffer_text(&text);
-        let r = editor
-            .execute_keys(":%!cat\n")
-            .map(|()| (editor.get_buffer_text().lines().count(), expected_lines));
+        editor.execute_keys(":%!cat\n");
+        let r = match editor.is_error_message() {
+            true => Err(editor.get_message().unwrap_or_default().to_string()),
+            false => Ok((editor.get_buffer_text().lines().count(), expected_lines)),
+        };
         let _ = tx.send(r);
     });
 
@@ -826,9 +836,11 @@ fn test_shell_filter_tolerates_a_command_that_stops_reading() {
         let text: String = (0..20_000).map(|i| format!("line {}\n", i)).collect();
         let mut editor = Editor::new_headless();
         editor.set_buffer_text(&text);
-        let r = editor
-            .execute_keys(":%!head -1\n")
-            .map(|()| editor.get_buffer_text());
+        editor.execute_keys(":%!head -1\n");
+        let r = match editor.is_error_message() {
+            true => Err(editor.get_message().unwrap_or_default().to_string()),
+            false => Ok(editor.get_buffer_text()),
+        };
         let _ = tx.send(r);
     });
 
@@ -848,7 +860,7 @@ fn test_shell_filter_tolerates_a_command_that_stops_reading() {
 #[test]
 fn test_set_accepts_several_options_on_one_line() {
     let mut editor = Editor::new_headless();
-    editor.execute_keys(":set ai number\n").unwrap();
+    editor.execute_keys(":set ai number\n");
     assert!(editor.options().autoindent, "ai should be on");
     assert!(editor.options().number, "number should be on");
     assert!(
@@ -861,7 +873,7 @@ fn test_set_accepts_several_options_on_one_line() {
 #[test]
 fn test_set_accepts_several_options_with_values() {
     let mut editor = Editor::new_headless();
-    editor.execute_keys(":set sw=4 ts=2 ai\n").unwrap();
+    editor.execute_keys(":set sw=4 ts=2 ai\n");
     assert_eq!(editor.options().shiftwidth, 4);
     assert_eq!(editor.options().tabstop, 2);
     assert!(editor.options().autoindent);
@@ -874,7 +886,7 @@ fn test_set_accepts_several_options_with_values() {
 fn test_replace_char_with_a_count_replaces_that_many() {
     let mut editor = Editor::new_headless();
     editor.set_buffer_text("abcdef\n");
-    editor.execute_keys("3rZ").unwrap();
+    editor.execute_keys("3rZ");
     assert_eq!(editor.get_buffer_text(), "ZZZdef\n");
 }
 
@@ -884,7 +896,7 @@ fn test_replace_char_with_a_count_replaces_that_many() {
 fn test_replace_char_past_end_of_line_changes_nothing() {
     let mut editor = Editor::new_headless();
     editor.set_buffer_text("ab\n");
-    let _ = editor.execute_keys("5rZ");
+    editor.execute_keys("5rZ");
     assert_eq!(editor.get_buffer_text(), "ab\n");
 }
 
@@ -894,8 +906,8 @@ fn test_replace_char_past_end_of_line_changes_nothing() {
 fn test_first_non_blank_on_an_all_blank_line() {
     let mut editor = Editor::new_headless();
     editor.set_buffer_text("    \n");
-    editor.execute_keys("$").unwrap();
-    editor.execute_keys("^").unwrap();
+    editor.execute_keys("$");
+    editor.execute_keys("^");
     assert_eq!(
         editor.get_cursor().column,
         3,
@@ -917,7 +929,7 @@ fn test_alternate_file_expands_to_the_previous_file() {
     editor.open(first.to_str().unwrap()).unwrap();
     editor.open(second.to_str().unwrap()).unwrap();
 
-    editor.execute_keys(":r !echo #\n").unwrap();
+    editor.execute_keys(":r !echo #\n");
     let text = editor.get_buffer_text();
     assert!(
         text.contains("first.txt"),
@@ -945,9 +957,9 @@ fn test_ctrl_caret_warns_before_discarding_a_modified_buffer() {
     let mut editor = Editor::new_headless();
     editor.open(first.to_str().unwrap()).unwrap();
     editor.open(second.to_str().unwrap()).unwrap();
-    editor.execute_keys("iEDITED\x1b").unwrap();
+    editor.execute_keys("iEDITED\x1b");
 
-    editor.execute_keys("\x1e").unwrap(); // Ctrl-^
+    editor.execute_keys("\x1e"); // Ctrl-^
     assert!(
         editor.get_buffer_text().contains("EDITED"),
         "the modified buffer must survive; got {:?}",
@@ -970,7 +982,7 @@ fn test_ctrl_caret_warns_before_discarding_a_modified_buffer() {
 fn test_delete_word_on_the_last_word_of_a_line() {
     let mut editor = Editor::new_headless();
     editor.set_buffer_text("one two\n");
-    editor.execute_keys("wdw").unwrap();
+    editor.execute_keys("wdw");
     assert_eq!(editor.get_buffer_text(), "one \n");
 }
 
@@ -979,7 +991,7 @@ fn test_delete_word_on_the_last_word_of_a_line() {
 fn test_delete_word_does_not_join_lines() {
     let mut editor = Editor::new_headless();
     editor.set_buffer_text("one two\nthree four\n");
-    editor.execute_keys("wdw").unwrap();
+    editor.execute_keys("wdw");
     assert_eq!(editor.get_buffer_text(), "one \nthree four\n");
 }
 
@@ -987,7 +999,7 @@ fn test_delete_word_does_not_join_lines() {
 fn test_yank_word_on_the_last_word_of_a_line() {
     let mut editor = Editor::new_headless();
     editor.set_buffer_text("one two\nthree\n");
-    editor.execute_keys("wyw").unwrap();
+    editor.execute_keys("wyw");
     assert_eq!(
         editor.get_unnamed_register().map(|r| r.text.as_str()),
         Some("two")
@@ -1005,7 +1017,7 @@ fn test_yank_word_on_the_last_word_of_a_line() {
 fn test_delete_word_with_a_count_may_cross_lines() {
     let mut editor = Editor::new_headless();
     editor.set_buffer_text("one two\nthree four\n");
-    editor.execute_keys("d3w").unwrap();
+    editor.execute_keys("d3w");
     assert_eq!(editor.get_buffer_text(), "four\n");
 }
 
@@ -1013,7 +1025,7 @@ fn test_delete_word_with_a_count_may_cross_lines() {
 fn test_yank_word_with_a_count_may_cross_lines() {
     let mut editor = Editor::new_headless();
     editor.set_buffer_text("one two\nthree four\n");
-    editor.execute_keys("y3w").unwrap();
+    editor.execute_keys("y3w");
     assert_eq!(
         editor.get_unnamed_register().map(|r| r.text.as_str()),
         Some("one two\nthree ")
@@ -1025,7 +1037,7 @@ fn test_yank_word_with_a_count_may_cross_lines() {
 fn test_delete_word_with_a_count_still_stops_at_end_of_line() {
     let mut editor = Editor::new_headless();
     editor.set_buffer_text("one two\nthree four\n");
-    editor.execute_keys("d2w").unwrap();
+    editor.execute_keys("d2w");
     assert_eq!(
         editor.get_buffer_text(),
         "\nthree four\n",
@@ -1040,8 +1052,8 @@ fn test_delete_word_with_a_count_still_stops_at_end_of_line() {
 fn test_undo_after_change_with_a_linewise_motion() {
     let mut editor = Editor::new_headless();
     editor.set_buffer_text("aaa\nbbb\nccc\n");
-    editor.execute_keys("cjX\x1b").unwrap();
-    editor.execute_keys("u").unwrap();
+    editor.execute_keys("cjX\x1b");
+    editor.execute_keys("u");
     assert_eq!(editor.get_buffer_text(), "aaa\nbbb\nccc\n");
 }
 
@@ -1053,9 +1065,9 @@ fn test_undo_after_shift_with_a_motion() {
     for keys in [">j", ">G", "j>k"] {
         let mut editor = Editor::new_headless();
         editor.set_buffer_text("aaa\nbbb\nccc\n");
-        editor.execute_keys(keys).unwrap();
+        editor.execute_keys(keys);
         assert_ne!(editor.get_buffer_text(), "aaa\nbbb\nccc\n");
-        editor.execute_keys("u").unwrap();
+        editor.execute_keys("u");
         assert_eq!(
             editor.get_buffer_text(),
             "aaa\nbbb\nccc\n",
@@ -1072,7 +1084,7 @@ fn test_undo_after_shift_with_a_motion() {
 fn test_match_bracket_is_inclusive_backwards_too() {
     let mut editor = Editor::new_headless();
     editor.set_buffer_text("(abc)\n");
-    editor.execute_keys("$d%").unwrap();
+    editor.execute_keys("$d%");
     assert_eq!(editor.get_buffer_text(), "\n");
 }
 
@@ -1082,7 +1094,7 @@ fn test_find_char_backward_inclusive_forms_keep_the_cursor_char() {
     // the backward-inclusive fix does not change them.
     let mut editor = Editor::new_headless();
     editor.set_buffer_text("hello world\n");
-    editor.execute_keys("$dFo").unwrap();
+    editor.execute_keys("$dFo");
     assert_eq!(editor.get_buffer_text(), "hello wd\n");
 }
 
@@ -1092,9 +1104,9 @@ fn test_find_char_backward_inclusive_forms_keep_the_cursor_char() {
 fn test_search_does_not_reanchor_caret_mid_line() {
     let mut editor = Editor::new_headless();
     editor.set_buffer_text("abc\nzzz\n");
-    let r = editor.execute_keys("/^b\n");
+    editor.execute_keys("/^b\n");
     assert!(
-        r.is_err() || editor.is_error_message(),
+        editor.is_error_message(),
         "`^b` must not match mid-line; cursor went to line {} col {}",
         editor.get_cursor().line,
         editor.get_cursor().column
@@ -1105,10 +1117,10 @@ fn test_search_does_not_reanchor_caret_mid_line() {
 fn test_backward_search_does_not_reanchor_caret_mid_line() {
     let mut editor = Editor::new_headless();
     editor.set_buffer_text("abc\nzzz\n");
-    editor.execute_keys("G$").unwrap();
-    let r = editor.execute_keys("?^b\n");
+    editor.execute_keys("G$");
+    editor.execute_keys("?^b\n");
     assert!(
-        r.is_err() || editor.is_error_message(),
+        editor.is_error_message(),
         "`^b` must not match mid-line; cursor went to line {} col {}",
         editor.get_cursor().line,
         editor.get_cursor().column
@@ -1121,7 +1133,7 @@ fn test_pipe_column_inside_a_tab_lands_on_the_tab() {
     let mut editor = Editor::new_headless();
     editor.set_buffer_text("a\tbc\n");
     // With tabstop 8 the tab spans display columns 2-8, so 5 is inside it.
-    editor.execute_keys("5|").unwrap();
+    editor.execute_keys("5|");
     assert_eq!(
         editor.get_cursor().column,
         1,

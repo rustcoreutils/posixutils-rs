@@ -15,7 +15,7 @@ use vi_rs::Editor;
 fn run(text: &str, keys: &str) -> (String, usize, usize) {
     let mut e = Editor::new_headless();
     e.set_buffer_text(text);
-    e.execute_keys(keys).unwrap();
+    e.execute_keys(keys);
     let c = e.get_cursor();
     (e.get_buffer_text(), c.line, c.column)
 }

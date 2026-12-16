@@ -16,7 +16,7 @@ use vi_rs::Editor;
 fn run(text: &str, keys: &str) -> (String, usize, usize) {
     let mut e = Editor::new_headless();
     e.set_buffer_text(text);
-    e.execute_keys(keys).unwrap();
+    e.execute_keys(keys);
     let c = e.get_cursor();
     (e.get_buffer_text(), c.line, c.column)
 }
@@ -55,7 +55,7 @@ fn test_line_motions() {
 fn test_line_motion_past_the_end_is_an_error() {
     let mut e = Editor::new_headless();
     e.set_buffer_text("a\nb\n");
-    e.execute_keys("5+").unwrap();
+    e.execute_keys("5+");
     assert_eq!(e.get_cursor().line, 1);
     assert!(e.is_error_message());
 }
@@ -140,7 +140,7 @@ fn test_count_on_g_motion() {
 fn test_huge_count_does_not_panic() {
     let mut e = Editor::new_headless();
     e.set_buffer_text("a\n");
-    e.execute_keys("99999999999999999999999j").unwrap();
+    e.execute_keys("99999999999999999999999j");
     assert_eq!(e.get_cursor().line, 1);
 }
 
@@ -166,7 +166,7 @@ fn test_count_before_scroll_is_not_left_for_the_next_command() {
     // ^F takes the 2; the `x` after it deletes one character, not two.
     let mut e = Editor::new_headless();
     e.set_buffer_text("abc\n");
-    e.execute_keys("2\x06x").unwrap();
+    e.execute_keys("2\x06x");
     assert_eq!(e.get_buffer_text(), "bc\n");
     // Two screens are further than one.
     let one = at(&t, "\x06").0;
@@ -200,9 +200,9 @@ fn test_count_on_dot_reaches_g() {
 fn test_huge_counts_terminate() {
     let mut e = Editor::new_headless();
     e.set_buffer_text("a x\nb x\n");
-    e.execute_keys("/x\r").unwrap();
+    e.execute_keys("/x\r");
     // `n` from off a match: the cycle starts at the first match.
-    e.execute_keys("1G0").unwrap();
+    e.execute_keys("1G0");
     for keys in [
         "99999999999999999999\x04",
         "99999999999999999999\x06",
@@ -214,7 +214,7 @@ fn test_huge_counts_terminate() {
         "99999999999999999999~",
         "99999999999999999999x",
     ] {
-        e.execute_keys(keys).unwrap();
+        e.execute_keys(keys);
     }
 }
 
@@ -223,7 +223,7 @@ fn test_erasing_the_search_prompt_leaves_it() {
     let mut e = Editor::new_headless();
     e.set_buffer_text("a\n");
     // Backspace over `/`, then `x`: a command, not text for the prompt.
-    e.execute_keys("ab\x1b/\x7fx").unwrap();
+    e.execute_keys("ab\x1b/\x7fx");
     assert_eq!(e.get_buffer_text(), "a\n");
 }
 

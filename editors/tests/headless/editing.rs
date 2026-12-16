@@ -25,7 +25,7 @@ fn test_shift_right_inserts_one_shiftwidth_not_eight_tabs() {
     let mut editor = Editor::new_headless();
     editor.set_buffer_text("hello");
 
-    editor.execute_keys(">>").unwrap();
+    editor.execute_keys(">>");
 
     let line = editor.get_buffer_text().lines().next().unwrap().to_string();
     assert_eq!(
@@ -46,7 +46,7 @@ fn test_shift_left_removes_one_shiftwidth() {
     // Two tabs = 16 columns; one `<<` at shiftwidth 8 must leave 8.
     editor.set_buffer_text("\t\thello");
 
-    editor.execute_keys("<<").unwrap();
+    editor.execute_keys("<<");
 
     let line = editor.get_buffer_text().lines().next().unwrap().to_string();
     assert_eq!(line, "\thello", "got {line:?}");
@@ -58,8 +58,8 @@ fn test_shift_right_honors_set_shiftwidth() {
     let mut editor = Editor::new_headless();
     editor.set_buffer_text("hello");
 
-    editor.execute_keys(":set sw=4\n").unwrap();
-    editor.execute_keys(">>").unwrap();
+    editor.execute_keys(":set sw=4\n");
+    editor.execute_keys(">>");
 
     let line = editor.get_buffer_text().lines().next().unwrap().to_string();
     assert_eq!(
@@ -74,7 +74,7 @@ fn test_shift_left_clamps_at_column_zero() {
     let mut editor = Editor::new_headless();
     editor.set_buffer_text("  hello");
 
-    editor.execute_keys("<<").unwrap();
+    editor.execute_keys("<<");
 
     assert_eq!(editor.get_buffer_text().lines().next().unwrap(), "hello");
 }
@@ -85,7 +85,7 @@ fn test_shift_left_clamps_at_column_zero() {
 fn test_tab_inserts_a_tab_in_insert_mode() {
     let mut editor = Editor::new_headless();
 
-    editor.execute_keys("ia\tb\x1b").unwrap();
+    editor.execute_keys("ia\tb\x1b");
 
     assert_eq!(editor.get_buffer_text().trim_end(), "a\tb");
 }
@@ -97,7 +97,7 @@ fn test_ctrl_v_inserts_literal_escape() {
     let mut editor = Editor::new_headless();
 
     // i ^V ESC ESC  -> one literal 0x1b in the buffer, then leave insert mode.
-    editor.execute_keys("i\x16\x1b\x1b").unwrap();
+    editor.execute_keys("i\x16\x1b\x1b");
 
     assert_eq!(editor.get_buffer_text().trim_end(), "\x1b");
     assert!(matches!(editor.get_mode(), Mode::Command));
@@ -109,7 +109,7 @@ fn test_ctrl_v_inserts_literal_escape() {
 fn test_ctrl_v_inserts_literal_control_char() {
     let mut editor = Editor::new_headless();
 
-    editor.execute_keys("iX\x16\x04Y\x1b").unwrap();
+    editor.execute_keys("iX\x16\x04Y\x1b");
 
     assert_eq!(editor.get_buffer_text().trim_end(), "X\x04Y");
 }
@@ -121,7 +121,7 @@ fn test_ctrl_v_inserts_literal_control_char() {
 fn test_ctrl_v_before_newline_is_discarded() {
     let mut editor = Editor::new_headless();
 
-    editor.execute_keys("iA\x16\nB\x1b").unwrap();
+    editor.execute_keys("iA\x16\nB\x1b");
 
     let text = editor.get_buffer_text();
     let lines: Vec<&str> = text.lines().collect();
@@ -133,7 +133,7 @@ fn test_ctrl_v_before_newline_is_discarded() {
 fn test_ctrl_v_consumes_only_one_key() {
     let mut editor = Editor::new_headless();
 
-    editor.execute_keys("i\x16aa\x1b").unwrap();
+    editor.execute_keys("i\x16aa\x1b");
 
     assert_eq!(editor.get_buffer_text().trim_end(), "aa");
 }
@@ -143,7 +143,7 @@ fn test_ctrl_v_consumes_only_one_key() {
 fn test_ctrl_q_is_a_synonym_for_ctrl_v() {
     let mut editor = Editor::new_headless();
 
-    editor.execute_keys("i\x11\x1b\x1b").unwrap();
+    editor.execute_keys("i\x11\x1b\x1b");
 
     assert_eq!(editor.get_buffer_text().trim_end(), "\x1b");
 }
@@ -153,8 +153,8 @@ fn test_ctrl_q_is_a_synonym_for_ctrl_v() {
 fn test_ctrl_v_literal_is_recorded_for_dot_repeat() {
     let mut editor = Editor::new_headless();
 
-    editor.execute_keys("i\x16\x02\x1b").unwrap();
-    editor.execute_keys(".").unwrap();
+    editor.execute_keys("i\x16\x02\x1b");
+    editor.execute_keys(".");
 
     let text = editor.get_buffer_text();
     assert_eq!(
@@ -169,11 +169,11 @@ fn test_ctrl_v_literal_is_recorded_for_dot_repeat() {
 #[test]
 fn test_ctrl_t_indents_at_cursor_to_shiftwidth_boundary() {
     let mut editor = Editor::new_headless();
-    editor.execute_keys(":set sw=4\n").unwrap();
+    editor.execute_keys(":set sw=4\n");
 
     // Type "ab", then ^T: the cursor is at column 2, so the next 4-column
     // boundary is 4, i.e. two blanks. Then type "c".
-    editor.execute_keys("iab\x14c\x1b").unwrap();
+    editor.execute_keys("iab\x14c\x1b");
 
     assert_eq!(editor.get_buffer_text().trim_end(), "ab  c");
 }
@@ -184,13 +184,13 @@ fn test_ctrl_t_indents_at_cursor_to_shiftwidth_boundary() {
 fn test_ctrl_t_is_recorded_in_the_insert_session() {
     let mut editor = Editor::new_headless();
     editor.set_buffer_text("base");
-    editor.execute_keys(":set sw=4\n").unwrap();
+    editor.execute_keys(":set sw=4\n");
 
-    editor.execute_keys("A\x14x\x1b").unwrap();
+    editor.execute_keys("A\x14x\x1b");
     let after = editor.get_buffer_text().trim_end().to_string();
     assert_ne!(after, "base", "^T + x must have changed the line");
 
-    editor.execute_keys("u").unwrap();
+    editor.execute_keys("u");
     assert_eq!(
         editor.get_buffer_text().trim_end(),
         "base",
@@ -214,14 +214,14 @@ fn test_undo_after_append_removes_only_the_appended_text() {
         let mut editor = Editor::new_headless();
         editor.set_buffer_text("base");
 
-        editor.execute_keys(keys).unwrap();
+        editor.execute_keys(keys);
         assert_eq!(
             editor.get_buffer_text().trim_end(),
             typed,
             "typing {keys:?} produced the wrong text"
         );
 
-        editor.execute_keys("u").unwrap();
+        editor.execute_keys("u");
         assert_eq!(
             editor.get_buffer_text().trim_end(),
             "base",
@@ -239,7 +239,7 @@ fn test_ctrl_u_stops_at_the_start_of_the_insert() {
     editor.set_buffer_text("keep");
 
     // Append "junk", then ^U: only "junk" may go.
-    editor.execute_keys("Ajunk\x15\x1b").unwrap();
+    editor.execute_keys("Ajunk\x15\x1b");
 
     assert_eq!(editor.get_buffer_text().trim_end(), "keep");
 }
@@ -254,14 +254,14 @@ fn test_upper_u_restores_line_after_deletions() {
     let mut editor = Editor::new_headless();
     editor.set_buffer_text("hello world\nsecond line");
 
-    editor.execute_keys("xxx").unwrap();
+    editor.execute_keys("xxx");
     assert_eq!(
         editor.get_buffer_text().lines().next().unwrap(),
         "lo world",
         "three x's should have removed three characters"
     );
 
-    editor.execute_keys("U").unwrap();
+    editor.execute_keys("U");
     assert_eq!(
         editor.get_buffer_text().lines().next().unwrap(),
         "hello world"
@@ -277,10 +277,10 @@ fn test_upper_u_restores_line_after_insert_session() {
     let mut editor = Editor::new_headless();
     editor.set_buffer_text("original");
 
-    editor.execute_keys("iABC\x1b").unwrap();
+    editor.execute_keys("iABC\x1b");
     assert_eq!(editor.get_buffer_text().trim_end(), "ABCoriginal");
 
-    editor.execute_keys("U").unwrap();
+    editor.execute_keys("U");
     assert_eq!(editor.get_buffer_text().trim_end(), "original");
 }
 
@@ -290,13 +290,13 @@ fn test_upper_u_is_its_own_inverse() {
     let mut editor = Editor::new_headless();
     editor.set_buffer_text("hello");
 
-    editor.execute_keys("x").unwrap();
+    editor.execute_keys("x");
     assert_eq!(editor.get_buffer_text().trim_end(), "ello");
 
-    editor.execute_keys("U").unwrap();
+    editor.execute_keys("U");
     assert_eq!(editor.get_buffer_text().trim_end(), "hello");
 
-    editor.execute_keys("U").unwrap();
+    editor.execute_keys("U");
     assert_eq!(
         editor.get_buffer_text().trim_end(),
         "ello",
@@ -310,13 +310,13 @@ fn test_lowercase_u_reverses_an_upper_u() {
     let mut editor = Editor::new_headless();
     editor.set_buffer_text("hello");
 
-    editor.execute_keys("xx").unwrap();
+    editor.execute_keys("xx");
     assert_eq!(editor.get_buffer_text().trim_end(), "llo");
 
-    editor.execute_keys("U").unwrap();
+    editor.execute_keys("U");
     assert_eq!(editor.get_buffer_text().trim_end(), "hello");
 
-    editor.execute_keys("u").unwrap();
+    editor.execute_keys("u");
     assert_eq!(
         editor.get_buffer_text().trim_end(),
         "llo",
@@ -331,12 +331,12 @@ fn test_upper_u_resnapshots_when_the_cursor_returns_to_a_line() {
     let mut editor = Editor::new_headless();
     editor.set_buffer_text("first line\nsecond line");
 
-    editor.execute_keys("xx").unwrap();
+    editor.execute_keys("xx");
     assert_eq!(editor.get_buffer_text().lines().next().unwrap(), "rst line");
 
     // Leave the line and come back: the snapshot is retaken from "rst line".
-    editor.execute_keys("jk").unwrap();
-    editor.execute_keys("U").unwrap();
+    editor.execute_keys("jk");
+    editor.execute_keys("U");
 
     assert_eq!(
         editor.get_buffer_text().lines().next().unwrap(),
@@ -351,7 +351,7 @@ fn test_upper_u_on_unchanged_line_is_a_noop() {
     let mut editor = Editor::new_headless();
     editor.set_buffer_text("untouched\nsecond");
 
-    let _ = editor.execute_keys("U");
+    editor.execute_keys("U");
     assert_eq!(
         editor.get_buffer_text().lines().next().unwrap(),
         "untouched"
@@ -366,11 +366,11 @@ fn test_upper_u_restores_the_joined_line() {
     let mut editor = Editor::new_headless();
     editor.set_buffer_text("one\ntwo\nthree");
 
-    editor.execute_keys("J").unwrap();
+    editor.execute_keys("J");
     assert_eq!(editor.get_buffer_text(), "one two\nthree\n");
-    editor.execute_keys("U").unwrap();
+    editor.execute_keys("U");
     assert_eq!(editor.get_buffer_text(), "one\nthree\n");
-    editor.execute_keys("uu").unwrap();
+    editor.execute_keys("uu");
     assert_eq!(editor.get_buffer_text(), "one\nthree\n");
 }
 
@@ -381,8 +381,8 @@ fn test_upper_u_does_not_reach_a_deleted_line() {
     let mut editor = Editor::new_headless();
     editor.set_buffer_text("one\ntwo");
 
-    editor.execute_keys("xdd").unwrap();
-    editor.execute_keys("U").unwrap();
+    editor.execute_keys("xdd");
+    editor.execute_keys("U");
     assert_eq!(editor.get_buffer_text(), "two\n");
 }
 
@@ -396,9 +396,9 @@ fn test_upper_u_does_not_reach_a_deleted_line() {
 fn test_autoindent_o_derives_indent_from_originating_line() {
     let mut editor = Editor::new_headless();
     editor.set_buffer_text("\tindented");
-    editor.execute_keys(":set ai\n").unwrap();
+    editor.execute_keys(":set ai\n");
 
-    editor.execute_keys("oNEW\x1b").unwrap();
+    editor.execute_keys("oNEW\x1b");
 
     assert_eq!(editor.get_buffer_text(), "\tindented\n\tNEW\n");
 }
@@ -409,7 +409,7 @@ fn test_autoindent_unset_leaves_new_line_flush() {
     let mut editor = Editor::new_headless();
     editor.set_buffer_text("\tindented");
 
-    editor.execute_keys("oNEW\x1b").unwrap();
+    editor.execute_keys("oNEW\x1b");
 
     assert_eq!(editor.get_buffer_text(), "\tindented\nNEW\n");
 }
@@ -419,9 +419,9 @@ fn test_autoindent_unset_leaves_new_line_flush() {
 fn test_autoindent_is_carried_across_newline() {
     let mut editor = Editor::new_headless();
     editor.set_buffer_text("\tbase");
-    editor.execute_keys(":set ai\n").unwrap();
+    editor.execute_keys(":set ai\n");
 
-    editor.execute_keys("oONE\nTWO\x1b").unwrap();
+    editor.execute_keys("oONE\nTWO\x1b");
 
     assert_eq!(editor.get_buffer_text(), "\tbase\n\tONE\n\tTWO\n");
 }
@@ -433,9 +433,9 @@ fn test_autoindent_is_carried_across_newline() {
 fn test_autoindent_only_line_is_emptied_on_escape() {
     let mut editor = Editor::new_headless();
     editor.set_buffer_text("\tbase");
-    editor.execute_keys(":set ai\n").unwrap();
+    editor.execute_keys(":set ai\n");
 
-    editor.execute_keys("o\x1b").unwrap();
+    editor.execute_keys("o\x1b");
 
     assert_eq!(editor.get_buffer_text(), "\tbase\n\n");
 }
@@ -447,10 +447,10 @@ fn test_autoindent_only_line_is_emptied_on_escape() {
 fn test_ctrl_d_backs_up_one_shiftwidth() {
     let mut editor = Editor::new_headless();
     editor.set_buffer_text("\t\tbase");
-    editor.execute_keys(":set ai\n").unwrap();
-    editor.execute_keys(":set sw=4\n").unwrap();
+    editor.execute_keys(":set ai\n");
+    editor.execute_keys(":set sw=4\n");
 
-    editor.execute_keys("o\x04X\x1b").unwrap();
+    editor.execute_keys("o\x04X\x1b");
 
     // 12 columns at tabstop 8 renders as one tab plus four spaces.
     assert_eq!(editor.get_buffer_text(), "\t\tbase\n\t    X\n");
@@ -461,9 +461,9 @@ fn test_ctrl_d_backs_up_one_shiftwidth() {
 fn test_zero_ctrl_d_clears_the_whole_indent() {
     let mut editor = Editor::new_headless();
     editor.set_buffer_text("\t\tbase");
-    editor.execute_keys(":set ai\n").unwrap();
+    editor.execute_keys(":set ai\n");
 
-    editor.execute_keys("o0\x04X\x1b").unwrap();
+    editor.execute_keys("o0\x04X\x1b");
 
     assert_eq!(editor.get_buffer_text(), "\t\tbase\nX\n");
 }
@@ -476,9 +476,9 @@ fn test_zero_ctrl_d_clears_the_whole_indent() {
 fn test_caret_ctrl_d_restores_the_indent_on_the_next_line() {
     let mut editor = Editor::new_headless();
     editor.set_buffer_text("\t\tbase");
-    editor.execute_keys(":set ai\n").unwrap();
+    editor.execute_keys(":set ai\n");
 
-    editor.execute_keys("o^\x04A\nB\x1b").unwrap();
+    editor.execute_keys("o^\x04A\nB\x1b");
 
     assert_eq!(
         editor.get_buffer_text(),
@@ -494,9 +494,9 @@ fn test_caret_ctrl_d_restores_the_indent_on_the_next_line() {
 fn test_zero_ctrl_d_does_not_restore_the_indent_on_the_next_line() {
     let mut editor = Editor::new_headless();
     editor.set_buffer_text("\t\tbase");
-    editor.execute_keys(":set ai\n").unwrap();
+    editor.execute_keys(":set ai\n");
 
-    editor.execute_keys("o0\x04A\nB\x1b").unwrap();
+    editor.execute_keys("o0\x04A\nB\x1b");
 
     assert_eq!(editor.get_buffer_text(), "\t\tbase\nA\nB\n");
 }
@@ -508,7 +508,7 @@ fn test_ctrl_d_after_typed_text_has_no_special_meaning() {
     let mut editor = Editor::new_headless();
     editor.set_buffer_text("");
 
-    editor.execute_keys("iabc\x04\x1b").unwrap();
+    editor.execute_keys("iabc\x04\x1b");
 
     assert_eq!(editor.get_buffer_text().trim_end(), "abc\u{4}");
 }
@@ -520,7 +520,7 @@ fn test_ctrl_d_in_column_one_is_discarded() {
     let mut editor = Editor::new_headless();
     editor.set_buffer_text("");
 
-    editor.execute_keys("i\x04X\x1b").unwrap();
+    editor.execute_keys("i\x04X\x1b");
 
     assert_eq!(editor.get_buffer_text().trim_end(), "X");
 }
@@ -536,7 +536,7 @@ fn test_ctrl_d_in_column_one_is_discarded() {
 fn test_file_info_reports_position_and_state() {
     let mut editor = Editor::new_headless();
     editor.set_buffer_text("one\ntwo\nthree\n");
-    editor.execute_keys(":2\n:f\n").unwrap();
+    editor.execute_keys(":2\n:f\n");
 
     let msg = editor.get_message().unwrap_or_default().to_string();
     assert!(
@@ -557,7 +557,7 @@ fn test_file_info_reports_position_and_state() {
 fn test_file_info_reports_modification() {
     let mut editor = Editor::new_headless();
     editor.set_buffer_text("one\n");
-    editor.execute_keys("ix\x1b:f\n").unwrap();
+    editor.execute_keys("ix\x1b:f\n");
 
     let msg = editor.get_message().unwrap_or_default().to_string();
     assert!(msg.contains("[Modified]"), "expected [Modified] in {msg:?}");
@@ -577,9 +577,7 @@ fn test_visual_command_in_visual_mode_edits_a_file() {
     std::fs::write(&path, "one\ntwo\nthree\n").unwrap();
 
     let mut editor = Editor::new_headless();
-    editor
-        .execute_keys(&format!(":vi +2 {}\n", path.display()))
-        .unwrap();
+    editor.execute_keys(&format!(":vi +2 {}\n", path.display()));
 
     assert!(
         editor.get_buffer_text().contains("three"),
@@ -610,8 +608,12 @@ fn test_ex_substitute_newline_terminates() {
         let mut editor = Editor::new_headless();
         editor.set_buffer_text("a\n");
         // POSIX ex `substitute`: in vi a `^V`-escaped carriage return splits.
-        let r = editor.execute_keys(":1s/^/\x16\r/\r");
-        let _ = tx.send(r.map(|()| editor.get_buffer_text()));
+        editor.execute_keys(":1s/^/\x16\r/\r");
+        let r = match editor.is_error_message() {
+            true => Err(editor.get_message().unwrap_or_default().to_string()),
+            false => Ok(editor.get_buffer_text()),
+        };
+        let _ = tx.send(r);
     });
 
     match rx.recv_timeout(std::time::Duration::from_secs(10)) {
@@ -631,11 +633,9 @@ fn test_ex_substitute_newline_terminates() {
 #[test]
 fn test_visual_quit_on_modified_buffer_warns_without_quitting() {
     let mut editor = Editor::new_headless();
-    editor.execute_keys("ihello\x1b").unwrap();
+    editor.execute_keys("ihello\x1b");
 
-    editor
-        .execute_keys(":q\n")
-        .expect("`:q` on a modified buffer must not propagate an error");
+    editor.execute_keys(":q\n");
 
     assert!(
         !editor.should_quit(),
@@ -655,11 +655,9 @@ fn test_visual_quit_on_modified_buffer_warns_without_quitting() {
 fn test_failing_ex_commands_do_not_quit_the_editor() {
     for cmd in [":e /nonexistent/nope\n", ":n\n", ":zzzz\n"] {
         let mut editor = Editor::new_headless();
-        editor.execute_keys("ihello\x1b").unwrap();
+        editor.execute_keys("ihello\x1b");
 
-        editor
-            .execute_keys(cmd)
-            .unwrap_or_else(|e| panic!("{:?} propagated an error: {}", cmd, e));
+        editor.execute_keys(cmd);
         assert!(!editor.should_quit(), "{:?} quit the editor", cmd);
         assert_eq!(
             editor.get_buffer_text().trim(),
@@ -678,9 +676,7 @@ fn test_ex_delete_and_yank_reject_zero_count() {
         let mut editor = Editor::new_headless();
         editor.set_buffer_text("one\ntwo\nthree\n");
 
-        editor
-            .execute_keys(cmd)
-            .unwrap_or_else(|e| panic!("{:?} propagated an error: {}", cmd, e));
+        editor.execute_keys(cmd);
         assert!(
             editor.is_error_message(),
             "{:?} should be rejected, got message {:?}",
@@ -710,7 +706,7 @@ fn test_multibyte_toggle_case_does_not_panic() {
     let mut editor = Editor::new_headless();
     editor.set_buffer_text("héllo\n");
     // Three toggles, each advancing one *character*: h, é, l.
-    editor.execute_keys("~~~").unwrap();
+    editor.execute_keys("~~~");
     assert_eq!(editor.get_buffer_text(), "HÉLlo\n");
 }
 
@@ -718,7 +714,7 @@ fn test_multibyte_toggle_case_does_not_panic() {
 fn test_multibyte_substitute_char_does_not_panic() {
     let mut editor = Editor::new_headless();
     editor.set_buffer_text("éx\n");
-    editor.execute_keys("sZ\x1b").unwrap();
+    editor.execute_keys("sZ\x1b");
     assert_eq!(editor.get_buffer_text(), "Zx\n");
 }
 
@@ -726,7 +722,7 @@ fn test_multibyte_substitute_char_does_not_panic() {
 fn test_multibyte_change_word_does_not_panic() {
     let mut editor = Editor::new_headless();
     editor.set_buffer_text("café x\n");
-    editor.execute_keys("cwZ\x1b").unwrap();
+    editor.execute_keys("cwZ\x1b");
     assert_eq!(editor.get_buffer_text(), "Z x\n");
 }
 
@@ -737,8 +733,8 @@ fn test_multibyte_change_word_does_not_panic() {
 fn test_multibyte_put_then_delete_does_not_panic() {
     let mut editor = Editor::new_headless();
     editor.set_buffer_text("aébc\n");
-    editor.execute_keys("lxp").unwrap();
-    editor.execute_keys("x").unwrap();
+    editor.execute_keys("lxp");
+    editor.execute_keys("x");
     assert!(
         editor.get_buffer_text().is_char_boundary(0),
         "buffer must remain valid UTF-8"
@@ -755,10 +751,8 @@ fn test_cursor_stays_on_a_character_boundary() {
     ] {
         let mut editor = Editor::new_headless();
         editor.set_buffer_text("héllo wörld — naïve\n");
-        editor.execute_keys("ll").unwrap();
-        editor
-            .execute_keys(keys)
-            .unwrap_or_else(|e| panic!("{:?} errored: {}", keys, e));
+        editor.execute_keys("ll");
+        editor.execute_keys(keys);
 
         let text = editor.get_buffer_text();
         let cursor = editor.get_cursor();
@@ -779,8 +773,8 @@ fn test_cursor_stays_on_a_character_boundary() {
 fn test_replace_char_marks_buffer_modified() {
     let mut editor = Editor::new_headless();
     editor.set_buffer_text("hello\n");
-    editor.execute_keys("rX").unwrap();
-    editor.execute_keys(":q\n").unwrap();
+    editor.execute_keys("rX");
+    editor.execute_keys(":q\n");
     assert!(
         !editor.should_quit(),
         "`r` must mark the buffer modified so `:q` warns"
@@ -791,8 +785,8 @@ fn test_replace_char_marks_buffer_modified() {
 fn test_toggle_case_marks_buffer_modified() {
     let mut editor = Editor::new_headless();
     editor.set_buffer_text("hello\n");
-    editor.execute_keys("~").unwrap();
-    editor.execute_keys(":q\n").unwrap();
+    editor.execute_keys("~");
+    editor.execute_keys(":q\n");
     assert!(
         !editor.should_quit(),
         "`~` must mark the buffer modified so `:q` warns"
@@ -846,9 +840,9 @@ fn test_generated_keys_over_multibyte_text_never_panic() {
         let mut editor = Editor::new_headless();
         editor.set_buffer_text(seed);
         // Errors are fine (many sequences are invalid); panics are not.
-        let _ = editor.execute_keys(&keys);
+        editor.execute_keys(&keys);
         // Always leave insert mode, so the next assertion sees a settled state.
-        let _ = editor.execute_keys("\x1b");
+        editor.execute_keys("\x1b");
 
         let text = editor.get_buffer_text();
         let cursor = editor.get_cursor();
@@ -882,7 +876,7 @@ fn test_generated_keys_over_multibyte_text_never_panic() {
 fn test_search_forward_reports_a_byte_column() {
     let mut editor = Editor::new_headless();
     editor.set_buffer_text("aé bcd\n");
-    editor.execute_keys("/bcd\n").unwrap();
+    editor.execute_keys("/bcd\n");
     // a=0, é=1..2, space=3, b=4.
     assert_eq!(editor.get_cursor().column, 4);
 }
@@ -891,7 +885,7 @@ fn test_search_forward_reports_a_byte_column() {
 fn test_search_backward_reports_a_byte_column() {
     let mut editor = Editor::new_headless();
     editor.set_buffer_text("aé bcd é xy\n");
-    editor.execute_keys("$?bcd\n").unwrap();
+    editor.execute_keys("$?bcd\n");
     assert_eq!(editor.get_cursor().column, 4);
 }
 
@@ -900,9 +894,9 @@ fn test_search_backward_reports_a_byte_column() {
 fn test_search_then_operate_hits_the_match() {
     let mut editor = Editor::new_headless();
     editor.set_buffer_text("aé bcd\n");
-    editor.execute_keys("/bcd\n").unwrap();
+    editor.execute_keys("/bcd\n");
     // The cursor is on the match, so `D` truncates exactly at it.
-    editor.execute_keys("D").unwrap();
+    editor.execute_keys("D");
     assert_eq!(editor.get_buffer_text(), "aé \n");
 }
 
@@ -912,7 +906,7 @@ fn test_search_then_operate_hits_the_match() {
 fn test_search_finds_an_empty_line() {
     let mut editor = Editor::new_headless();
     editor.set_buffer_text("one\n\nthree\n");
-    editor.execute_keys("/^$\n").unwrap();
+    editor.execute_keys("/^$\n");
     assert_eq!(editor.get_cursor().line, 2);
 }
 
@@ -921,22 +915,22 @@ fn test_search_next_and_previous_on_multibyte_lines() {
     let mut editor = Editor::new_headless();
     editor.set_buffer_text("aé x\nbö x\ncü x\n");
     // Each line is "<ascii><2-byte> x", so the x sits at byte 4, not char 3.
-    editor.execute_keys("/x\n").unwrap();
+    editor.execute_keys("/x\n");
     assert_eq!(
         (editor.get_cursor().line, editor.get_cursor().column),
         (1, 4)
     );
-    editor.execute_keys("n").unwrap();
+    editor.execute_keys("n");
     assert_eq!(
         (editor.get_cursor().line, editor.get_cursor().column),
         (2, 4)
     );
-    editor.execute_keys("n").unwrap();
+    editor.execute_keys("n");
     assert_eq!(
         (editor.get_cursor().line, editor.get_cursor().column),
         (3, 4)
     );
-    editor.execute_keys("N").unwrap();
+    editor.execute_keys("N");
     assert_eq!(
         (editor.get_cursor().line, editor.get_cursor().column),
         (2, 4)
@@ -950,7 +944,7 @@ fn test_search_next_and_previous_on_multibyte_lines() {
 fn test_global_substitute_does_not_reanchor_caret() {
     let mut editor = Editor::new_headless();
     editor.set_buffer_text("abc\n");
-    editor.execute_keys(":s/^/> /g\n").unwrap();
+    editor.execute_keys(":s/^/> /g\n");
     assert_eq!(editor.get_buffer_text(), "> abc\n");
 }
 
@@ -959,7 +953,7 @@ fn test_global_substitute_does_not_reanchor_caret() {
 fn test_global_substitute_does_not_reanchor_dollar() {
     let mut editor = Editor::new_headless();
     editor.set_buffer_text("abc\n");
-    editor.execute_keys(":s/$/!/g\n").unwrap();
+    editor.execute_keys(":s/$/!/g\n");
     assert_eq!(editor.get_buffer_text(), "abc!\n");
 }
 
@@ -973,7 +967,7 @@ fn test_global_substitute_does_not_reanchor_dollar() {
 fn test_substitute_count_counts_characters() {
     let mut editor = Editor::new_headless();
     editor.set_buffer_text("héllo\n");
-    editor.execute_keys("3sZ\x1b").unwrap();
+    editor.execute_keys("3sZ\x1b");
     assert_eq!(editor.get_buffer_text(), "Zlo\n");
 }
 
@@ -981,7 +975,7 @@ fn test_substitute_count_counts_characters() {
 fn test_substitute_count_past_end_of_line_is_clamped() {
     let mut editor = Editor::new_headless();
     editor.set_buffer_text("éx\n");
-    editor.execute_keys("9sZ\x1b").unwrap();
+    editor.execute_keys("9sZ\x1b");
     assert_eq!(editor.get_buffer_text(), "Z\n");
 }
 
@@ -991,7 +985,7 @@ fn test_substitute_count_past_end_of_line_is_clamped() {
 fn test_change_word_includes_a_multibyte_final_character() {
     let mut editor = Editor::new_headless();
     editor.set_buffer_text("café x\n");
-    editor.execute_keys("cwZ\x1b").unwrap();
+    editor.execute_keys("cwZ\x1b");
     assert_eq!(editor.get_buffer_text(), "Z x\n");
 }
 
@@ -1002,8 +996,8 @@ fn test_change_word_includes_a_multibyte_final_character() {
 fn test_insert_delete_word_before_cursor_on_multibyte() {
     let mut editor = Editor::new_headless();
     editor.set_buffer_text("");
-    editor.execute_keys("ihéllo wörld\x17").unwrap();
-    editor.execute_keys("\x1b").unwrap();
+    editor.execute_keys("ihéllo wörld\x17");
+    editor.execute_keys("\x1b");
     // trim only the newline -- the trailing blank is exactly what `^W` keeps.
     assert_eq!(
         editor.get_buffer_text().trim_end_matches('\n'),
@@ -1016,8 +1010,8 @@ fn test_insert_delete_word_before_cursor_on_multibyte() {
 fn test_insert_delete_line_does_not_eat_the_previous_line() {
     let mut editor = Editor::new_headless();
     editor.set_buffer_text("keep\n");
-    editor.execute_keys("A\nhéllo wörld\x15").unwrap();
-    editor.execute_keys("\x1b").unwrap();
+    editor.execute_keys("A\nhéllo wörld\x15");
+    editor.execute_keys("\x1b");
     assert_eq!(
         editor.get_buffer_text(),
         "keep\n\n",
@@ -1036,7 +1030,7 @@ fn test_pipe_moves_to_a_display_column() {
     // column 9 and 'c' column 10. As a character index, column 9 would run
     // past the four characters and clamp to 'c'.
     editor.set_buffer_text("a\tbc\n");
-    editor.execute_keys("9|").unwrap();
+    editor.execute_keys("9|");
     assert_eq!(editor.get_cursor().column, 2, "column 9 is 'b' at byte 2");
 }
 
@@ -1045,7 +1039,7 @@ fn test_pipe_display_column_with_consecutive_tabs() {
     let mut editor = Editor::new_headless();
     // Two tabs span columns 1-8 and 9-16; 'x' is column 17.
     editor.set_buffer_text("\t\tx\n");
-    editor.execute_keys("9|").unwrap();
+    editor.execute_keys("9|");
     assert_eq!(
         editor.get_cursor().column,
         1,
@@ -1060,7 +1054,7 @@ fn test_pipe_column_is_not_a_byte_offset_on_multibyte() {
     let mut editor = Editor::new_headless();
     editor.set_buffer_text("héllo\n");
     // h=1, é=2, l=3 -- and 'l' sits at byte 3 because é is two bytes.
-    editor.execute_keys("3|").unwrap();
+    editor.execute_keys("3|");
     assert_eq!(editor.get_cursor().column, 3);
 }
 
@@ -1078,7 +1072,7 @@ fn test_pipe_column_is_not_a_byte_offset_on_multibyte() {
 fn test_ex_global_delete_with_explicit_current_address() {
     let mut editor = Editor::new_headless();
     editor.set_buffer_text("a\nX\nb\nX\nc\n");
-    editor.execute_keys(":g/X/.d\n").unwrap();
+    editor.execute_keys(":g/X/.d\n");
     assert_eq!(editor.get_buffer_text(), "a\nb\nc\n");
 }
 
@@ -1086,7 +1080,7 @@ fn test_ex_global_delete_with_explicit_current_address() {
 fn test_ex_global_bare_delete_still_works() {
     let mut editor = Editor::new_headless();
     editor.set_buffer_text("a\nX\nb\nX\nc\n");
-    editor.execute_keys(":g/X/d\n").unwrap();
+    editor.execute_keys(":g/X/d\n");
     assert_eq!(editor.get_buffer_text(), "a\nb\nc\n");
 }
 
@@ -1094,7 +1088,7 @@ fn test_ex_global_bare_delete_still_works() {
 fn test_ex_global_delete_two_lines_per_match() {
     let mut editor = Editor::new_headless();
     editor.set_buffer_text("X\ngone\nkeep\nX\ngone\nkeep\n");
-    editor.execute_keys(":g/X/.,.+1d\n").unwrap();
+    editor.execute_keys(":g/X/.,.+1d\n");
     assert_eq!(editor.get_buffer_text(), "keep\nkeep\n");
 }
 
@@ -1102,7 +1096,7 @@ fn test_ex_global_delete_two_lines_per_match() {
 fn test_ex_global_join_does_not_lose_lines() {
     let mut editor = Editor::new_headless();
     editor.set_buffer_text("X\ntail\nkeep\nX\ntail\n");
-    editor.execute_keys(":g/X/j\n").unwrap();
+    editor.execute_keys(":g/X/j\n");
     assert_eq!(editor.get_buffer_text(), "X tail\nkeep\nX tail\n");
 }
 
@@ -1110,7 +1104,7 @@ fn test_ex_global_join_does_not_lose_lines() {
 fn test_ex_global_move_to_top() {
     let mut editor = Editor::new_headless();
     editor.set_buffer_text("a\nX1\nb\nX2\nc\n");
-    editor.execute_keys(":g/X/m0\n").unwrap();
+    editor.execute_keys(":g/X/m0\n");
     assert_eq!(editor.get_buffer_text(), "X2\nX1\na\nb\nc\n");
 }
 
@@ -1118,7 +1112,7 @@ fn test_ex_global_move_to_top() {
 fn test_ex_global_substitute_that_adds_lines() {
     let mut editor = Editor::new_headless();
     editor.set_buffer_text("aXb\ncXd\n");
-    editor.execute_keys(":g/X/s/X/-/\n").unwrap();
+    editor.execute_keys(":g/X/s/X/-/\n");
     assert_eq!(editor.get_buffer_text(), "a-b\nc-d\n");
 }
 
@@ -1129,7 +1123,7 @@ fn test_ex_global_substitute_that_adds_lines() {
 fn test_ex_global_move_to_last_line() {
     let mut editor = Editor::new_headless();
     editor.set_buffer_text("X1\na\nX2\nb\n");
-    editor.execute_keys(":g/X/m$\n").unwrap();
+    editor.execute_keys(":g/X/m$\n");
     assert_eq!(editor.get_buffer_text(), "a\nb\nX1\nX2\n");
 }
 
@@ -1137,7 +1131,7 @@ fn test_ex_global_move_to_last_line() {
 fn test_ex_global_copy_to_last_line() {
     let mut editor = Editor::new_headless();
     editor.set_buffer_text("X1\na\nX2\nb\n");
-    editor.execute_keys(":g/X/t$\n").unwrap();
+    editor.execute_keys(":g/X/t$\n");
     assert_eq!(editor.get_buffer_text(), "X1\na\nX2\nb\nX1\nX2\n");
 }
 
@@ -1147,12 +1141,12 @@ fn test_put_after_last_character_goes_after_it() {
     // and the cursor lands on the last character put.
     let mut e = Editor::new_headless();
     e.set_buffer_text("abc\n");
-    e.execute_keys("lD$p").unwrap();
+    e.execute_keys("lD$p");
     assert_eq!(e.get_buffer_text(), "abc\n");
     assert_eq!(e.get_cursor().column, 2);
     let mut e = Editor::new_headless();
     e.set_buffer_text("x\u{e9}\n");
-    e.execute_keys("ly$P$p").unwrap();
+    e.execute_keys("ly$P$p");
     assert_eq!(e.get_buffer_text(), "x\u{e9}\u{e9}\u{e9}\n");
     assert_eq!(e.get_cursor().column, 5);
 }
@@ -1168,14 +1162,14 @@ fn test_undo_inside_a_map_undoes_the_maps_own_change() {
     let mut editor = Editor::new_headless();
     editor.set_buffer_text("1\n2\n3\n4\n5");
 
-    editor.execute_keys("GoX\x1b").unwrap();
-    editor.execute_keys(":map q ddu\n").unwrap();
-    editor.execute_keys("2Gq").unwrap();
+    editor.execute_keys("GoX\x1b");
+    editor.execute_keys(":map q ddu\n");
+    editor.execute_keys("2Gq");
     assert_eq!(editor.get_buffer_text(), "1\n2\n3\n4\n5\nX\n");
     // The last change was that undo, so `u` puts the `dd` back.
-    editor.execute_keys("u").unwrap();
+    editor.execute_keys("u");
     assert_eq!(editor.get_buffer_text(), "1\n3\n4\n5\nX\n");
-    editor.execute_keys("u").unwrap();
+    editor.execute_keys("u");
     assert_eq!(editor.get_buffer_text(), "1\n2\n3\n4\n5\nX\n");
 }
 
@@ -1186,14 +1180,14 @@ fn test_a_command_that_changes_nothing_keeps_the_undo_toggle() {
     let mut editor = Editor::new_headless();
     editor.set_buffer_text("a1b\nz");
 
-    editor.execute_keys("dd").unwrap();
-    editor.execute_keys("u").unwrap();
+    editor.execute_keys("dd");
+    editor.execute_keys("u");
     assert_eq!(editor.get_buffer_text(), "a1b\nz\n");
-    editor.execute_keys("0l~").unwrap();
+    editor.execute_keys("0l~");
     assert_eq!(editor.get_buffer_text(), "a1b\nz\n");
-    editor.execute_keys("u").unwrap();
+    editor.execute_keys("u");
     assert_eq!(editor.get_buffer_text(), "z\n");
-    editor.execute_keys(":redo\n").unwrap();
+    editor.execute_keys(":redo\n");
     assert_eq!(editor.get_buffer_text(), "z\n");
 }
 
@@ -1205,9 +1199,9 @@ fn test_undo_of_a_large_put_is_fast() {
     editor.set_buffer_text(&text);
 
     let start = std::time::Instant::now();
-    editor.execute_keys("yGp").unwrap();
+    editor.execute_keys("yGp");
     assert_eq!(editor.get_buffer_text().lines().count(), 100_000);
-    editor.execute_keys("u").unwrap();
+    editor.execute_keys("u");
     assert_eq!(editor.get_buffer_text(), text);
     assert!(
         start.elapsed() < std::time::Duration::from_secs(30),

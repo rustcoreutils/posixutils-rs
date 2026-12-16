@@ -28,29 +28,6 @@ impl Editor {
         count: Option<usize>,
         force: bool,
     ) -> Result<()> {
-        // `:j` reaches at least one line past its start (that is the whole
-        // point), and a count extends it further -- so the snapshot span has
-        // to cover the joined-away lines, not just the addressed range.
-        let (first, last) = if range.explicit {
-            self.resolve_range(range)?
-        } else {
-            let cur = self.buffer.cursor().line;
-            (cur, cur)
-        };
-        let span_end = last
-            .max(first.saturating_add(1))
-            .max(first.saturating_add(count.unwrap_or(0)));
-        self.splice_around(first, span_end.min(self.buffer.line_count()), |ed| {
-            ed.execute_ex_join_inner(range, count, force)
-        })
-    }
-
-    fn execute_ex_join_inner(
-        &mut self,
-        range: &AddressRange,
-        count: Option<usize>,
-        force: bool,
-    ) -> Result<()> {
         let current = self.buffer.cursor().line;
 
         // Range/count interaction per ex.md §95043-95057.
@@ -112,13 +89,9 @@ impl Editor {
             }
         }
 
-        // Delete lines from end to start+1 (in reverse to preserve line numbers)
-        for line_num in (start + 1..=end).rev() {
-            self.buffer.delete_line(line_num);
-        }
-
-        // Replace the first line with the joined result
-        let _ = self.buffer.replace_line(start, &result);
+        // The first line becomes the joined line, and stays the same line.
+        self.buffer
+            .replace_lines(start, end, vec![Line::from(result.as_str())]);
 
         self.buffer.set_line(start);
 
@@ -133,64 +106,31 @@ impl Editor {
         line: Option<usize>,
         register: Option<char>,
     ) -> Result<()> {
-        let at = line.unwrap_or(self.buffer.cursor().line).max(1);
-        self.splice_around(at, at, |ed| ed.execute_ex_put_inner(line, register))
-    }
-
-    fn execute_ex_put_inner(&mut self, line: Option<usize>, register: Option<char>) -> Result<()> {
         let target_line = line.unwrap_or_else(|| self.buffer.cursor().line);
         let reg = register.unwrap_or('"');
 
         let content = self.registers.get(reg).ok_or(ViError::BufferEmpty(reg))?;
 
-        // Insert lines after target
-        let lines: Vec<&str> = split_lines(&content.text).collect();
-        for (i, line_text) in lines.iter().enumerate() {
-            self.buffer
-                .insert_line_after(target_line + i, Line::from(*line_text));
-        }
-
-        self.buffer.set_line(target_line + lines.len());
+        let lines: Vec<Line> = split_lines(&content.text).map(Line::from).collect();
+        let count = lines.len();
+        self.buffer.insert_lines_after(target_line, lines);
+        self.buffer.set_line(target_line + count);
         Ok(())
     }
 
     /// Execute :copy command - copy lines to destination.
     pub(super) fn execute_ex_copy(&mut self, range: &AddressRange, dest: &Address) -> Result<()> {
-        let (first, last) = self.affected_span(range, dest)?;
-        self.splice_around(first, last, |ed| ed.execute_ex_copy_inner(range, dest))
-    }
-
-    /// The contiguous run of lines a `:copy`/`:move` can disturb: the source
-    /// range and the destination together.
-    fn affected_span(&self, range: &AddressRange, dest: &Address) -> Result<(usize, usize)> {
-        let (start, end) = self.resolve_range(range)?;
-        let d = dest.resolve(&self.addr_ctx_allow_zero())?;
-        Ok((start.min(d.saturating_add(1)).max(1), end.max(d)))
-    }
-
-    fn execute_ex_copy_inner(&mut self, range: &AddressRange, dest: &Address) -> Result<()> {
         // Resolved here, not at parse time: `$`, `.` and a search all depend
         // on the buffer.  `allow_zero` because the destination names the line
         // to insert *after*, so 0 means "before the first line".
         let current = self.buffer.cursor().line;
         let (start, end) = range.resolve(&self.addr_ctx_at(current))?;
 
-        // Collect the lines to copy
-        let mut lines_to_copy = Vec::new();
-        for line_num in start..=end {
-            if let Some(line) = self.buffer.line(line_num) {
-                lines_to_copy.push(line.content().to_string());
-            }
-        }
-
-        // Insert after destination line
+        let copies: Vec<Line> = self.buffer.line_range(start, end).cloned().collect();
+        let count = copies.len();
         let insert_after = dest.resolve(&self.addr_ctx_allow_zero_at(current))?;
-        for (i, line_text) in lines_to_copy.iter().enumerate() {
-            self.buffer
-                .insert_line_after(insert_after + i, Line::from(line_text.as_str()));
-        }
-
-        self.buffer.set_line(insert_after + lines_to_copy.len());
+        self.buffer.insert_lines_after(insert_after, copies);
+        self.buffer.set_line(insert_after + count);
 
         let copy_count = end - start + 1;
         self.set_message(&format!("{} lines copied", copy_count));
@@ -199,11 +139,6 @@ impl Editor {
 
     /// Execute :move command - move lines to destination.
     pub(super) fn execute_ex_move(&mut self, range: &AddressRange, dest: &Address) -> Result<()> {
-        let (first, last) = self.affected_span(range, dest)?;
-        self.splice_around(first, last, |ed| ed.execute_ex_move_inner(range, dest))
-    }
-
-    fn execute_ex_move_inner(&mut self, range: &AddressRange, dest: &Address) -> Result<()> {
         let current = self.buffer.cursor().line;
         let (start, end) = range.resolve(&self.addr_ctx_at(current))?;
         let dest = dest.resolve(&self.addr_ctx_allow_zero_at(current))?;
@@ -424,17 +359,10 @@ impl Editor {
             &mut self.registers,
             None,
         );
-        self.splice_around(first, last, |ed| {
-            ed.execute_ex_shift_left_inner(first, last, width)
-        })
+        self.ex_shift_left_lines(first, last, width)
     }
 
-    fn execute_ex_shift_left_inner(
-        &mut self,
-        start: usize,
-        end: usize,
-        width: usize,
-    ) -> Result<()> {
+    fn ex_shift_left_lines(&mut self, start: usize, end: usize, width: usize) -> Result<()> {
         let shift_amount = width.saturating_mul(self.options.shiftwidth);
 
         for line_num in start..=end {
@@ -479,17 +407,10 @@ impl Editor {
             &mut self.registers,
             None,
         );
-        self.splice_around(first, last, |ed| {
-            ed.execute_ex_shift_right_inner(first, last, width)
-        })
+        self.ex_shift_right_lines(first, last, width)
     }
 
-    fn execute_ex_shift_right_inner(
-        &mut self,
-        start: usize,
-        end: usize,
-        width: usize,
-    ) -> Result<()> {
+    fn ex_shift_right_lines(&mut self, start: usize, end: usize, width: usize) -> Result<()> {
         let shift_amount = width.saturating_mul(self.options.shiftwidth);
 
         for line_num in start..=end {
@@ -593,7 +514,7 @@ impl Editor {
         AddrCtx {
             buffer: &self.buffer,
             current,
-            marks: self.buffer.marks(),
+            marks: true,
             allow_zero: false,
             last_regex: self.last_regex(),
             ignorecase: self.options.ignorecase,
@@ -653,18 +574,6 @@ impl Editor {
 
     /// Execute ex delete command (:d).
     pub(super) fn execute_ex_delete(
-        &mut self,
-        range: &AddressRange,
-        register: Option<char>,
-        count: Option<usize>,
-    ) -> Result<()> {
-        let (start, last) = self.counted_lines(range, count)?;
-        self.splice_around(start, last, |ed| {
-            ed.execute_ex_delete_inner(range, register, count)
-        })
-    }
-
-    fn execute_ex_delete_inner(
         &mut self,
         range: &AddressRange,
         register: Option<char>,

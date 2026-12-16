@@ -504,41 +504,30 @@ fn test_register_unnamed() {
 #[test]
 fn test_undo_insert() {
     let mut buffer = Buffer::from_text("original line");
-    let mut undo = UndoManager::new();
 
-    let pos = buffer.cursor();
     buffer.insert_char('X');
-    undo.record_insert(pos, "X", false);
-
     assert_eq!(buffer.line(1).unwrap().content(), "Xoriginal line");
 
-    let _ = undo.undo(&mut buffer).unwrap();
+    buffer.undo().unwrap();
     assert_eq!(buffer.line(1).unwrap().content(), "original line");
 }
 
 #[test]
 fn test_undo_redo() {
     let mut buffer = Buffer::from_text("original");
-    let mut undo = UndoManager::new();
 
-    let pos = buffer.cursor();
     buffer.insert_char('X');
-    undo.record_insert(pos, "X", false);
-
-    let _ = undo.undo(&mut buffer).unwrap();
+    buffer.undo().unwrap();
     assert_eq!(buffer.line(1).unwrap().content(), "original");
 
-    let _ = undo.redo(&mut buffer).unwrap();
+    buffer.redo().unwrap();
     assert_eq!(buffer.line(1).unwrap().content(), "Xoriginal");
 }
 
 #[test]
 fn test_undo_nothing_to_undo() {
     let mut buffer = Buffer::from_text("test");
-    let mut undo = UndoManager::new();
-
-    let result = undo.undo(&mut buffer);
-    assert!(result.is_err());
+    assert!(buffer.undo().is_err());
 }
 
 // ============================================================================

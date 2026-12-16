@@ -82,8 +82,7 @@ pub struct InsertState {
     /// `inserted_text`, which would misread a `0` typed on a previous line.
     pub last_input_char: Option<char>,
     /// The line the session types on, numbered when it began, and its text
-    /// then: the session's undo record is that line against the lines it
-    /// has become.
+    /// then.
     pub first_line: usize,
     pub orig_line: String,
     /// For `R`: per character typed, the character it overwrote, so an
@@ -219,7 +218,7 @@ pub fn enter_insert_mode(
     // `start_pos` was captured before the match, i.e. before the cursor was
     // repositioned, so it was only correct for `i` (and `c`/`s`, which do not
     // move here). For `a`, `I`, `A`, `o` and `O` it named the pre-command
-    // cursor, and both consumers -- the undo record in `handle_insert_key` and
+    // cursor, and its consumers -- the undo record that was and
     // the `^U` floor in `delete_to_line_start` -- then worked from the wrong
     // column. `A` was the worst case: `Axy<ESC>u` on "base" removed two
     // characters from column 0 and left "sexy".

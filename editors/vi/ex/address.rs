@@ -11,7 +11,7 @@
 //!
 //! Addresses specify line numbers or patterns for ex commands.
 
-use crate::buffer::{Buffer, Position};
+use crate::buffer::Buffer;
 use crate::bytes::TextRegex;
 use crate::error::{Result, ViError};
 
@@ -27,8 +27,8 @@ pub struct AddrCtx<'a> {
     pub buffer: &'a Buffer,
     /// The current line, i.e. what `.` resolves to.
     pub current: usize,
-    /// Mark table, indexed `a`..`z`, then the previous-context mark.
-    pub marks: &'a [Option<Position>; crate::buffer::MARK_SLOTS],
+    /// Whether marks resolve: `'a` and `''` name the buffer's marks.
+    pub marks: bool,
     /// Permit line 0. POSIX allows it for the commands that insert *after* an
     /// address (`a`, `i`, `r`, `put`), where 0 means "before the first line".
     pub allow_zero: bool,
@@ -46,12 +46,10 @@ pub struct AddrCtx<'a> {
 impl<'a> AddrCtx<'a> {
     /// Context for the common case: no marks available, line 0 rejected.
     pub fn simple(buffer: &'a Buffer, current: usize) -> Self {
-        const NO_MARKS: [Option<Position>; crate::buffer::MARK_SLOTS] =
-            [None; crate::buffer::MARK_SLOTS];
         Self {
             buffer,
             current,
-            marks: &NO_MARKS,
+            marks: false,
             allow_zero: false,
             last_regex: None,
             ignorecase: false,
@@ -203,7 +201,7 @@ impl Address {
             Address::Mark(c) => {
                 // `''` is the previous-context mark (95142).
                 let idx = crate::buffer::mark_slot(*c).ok_or(ViError::MarkNotSet(*c))?;
-                match ctx.marks[idx] {
+                match ctx.marks.then(|| buffer.mark(idx)).flatten() {
                     Some(pos) if pos.line >= 1 && pos.line <= buffer.line_count() => Ok(pos.line),
                     _ => Err(ViError::MarkNotSet(*c)),
                 }

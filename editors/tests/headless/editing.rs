@@ -366,23 +366,32 @@ fn test_upper_u_on_unchanged_line_is_a_noop() {
     );
 }
 
-/// After a command that changes the line count the snapshot is abandoned, so
-/// `U` reports nothing to undo rather than overwriting an unrelated line.
+/// `U` follows the line itself, not its number: after `J` the current line
+/// is the same line, so `U` gives it back its text from when it became the
+/// current line (vi.md 121567-121569), and `u` still restores the join.
 #[test]
-fn test_upper_u_refuses_after_the_line_count_changes() {
+fn test_upper_u_restores_the_joined_line() {
     let mut editor = Editor::new_headless();
     editor.set_buffer_text("one\ntwo\nthree");
 
-    // Join lines 1 and 2, then ask U to restore.
     editor.execute_keys("J").unwrap();
-    let joined = editor.get_buffer_text();
-    let _ = editor.execute_keys("U");
+    assert_eq!(editor.get_buffer_text(), "one two\nthree\n");
+    editor.execute_keys("U").unwrap();
+    assert_eq!(editor.get_buffer_text(), "one\nthree\n");
+    editor.execute_keys("uu").unwrap();
+    assert_eq!(editor.get_buffer_text(), "one\nthree\n");
+}
 
-    assert_eq!(
-        editor.get_buffer_text(),
-        joined,
-        "U must not touch the buffer once the line numbering has shifted"
-    );
+/// A line that arrived in place of a deleted one is a different line: `U`
+/// on it has nothing to restore, and leaves the buffer alone.
+#[test]
+fn test_upper_u_does_not_reach_a_deleted_line() {
+    let mut editor = Editor::new_headless();
+    editor.set_buffer_text("one\ntwo");
+
+    editor.execute_keys("xdd").unwrap();
+    editor.execute_keys("U").unwrap();
+    assert_eq!(editor.get_buffer_text(), "two\n");
 }
 
 // ============================================================================

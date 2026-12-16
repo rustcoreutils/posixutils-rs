@@ -18,6 +18,7 @@ mod cmdline;
 mod fileio;
 mod global;
 mod marks;
+mod scaling;
 mod shell;
 mod signals;
 

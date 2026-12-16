@@ -54,7 +54,7 @@ pub use ui::{
     expand_for_display, string_width, truncate_to_width, Screen, StatusLine, Terminal,
     TerminalSize,
 };
-pub use undo::{Change, ChangeKind, UndoManager};
+pub use undo::{GroupKind, History, UndoReport};
 
 use std::io::IsTerminal;
 use std::process;

@@ -16,6 +16,7 @@ mod executor;
 
 use std::sync::atomic::AtomicBool;
 
+use crate::buffer::LineId;
 use crate::buffer::{split_lines, Buffer, BufferMode, Line, Position, Range};
 use crate::command::{CommandParser, ParserState};
 use crate::error::{Result, ViError};
@@ -31,7 +32,7 @@ use crate::register::{RegisterContent, Registers};
 use crate::search::{SearchDirection, SearchState, SubstituteConfig, Substitutor};
 use crate::shell::ShellExecutor;
 use crate::ui::{Screen, Terminal, TerminalSize};
-use crate::undo::UndoManager;
+use crate::undo::GroupKind;
 use std::path::{Path, PathBuf};
 
 /// Split a `/`- or `?`-style search body into `(pattern, offset)`.
@@ -260,8 +261,6 @@ pub struct Editor {
     options: Options,
     /// Register storage.
     registers: Registers,
-    /// Undo manager.
-    undo: UndoManager,
     /// Search state.
     search: SearchState,
     /// File manager.
@@ -413,7 +412,6 @@ impl Editor {
             ex_prompt: ':',
             options,
             registers: Registers::new(),
-            undo: UndoManager::new(),
             search: SearchState::new(),
             files: FileManager::new(),
             terminal,
@@ -480,7 +478,6 @@ impl Editor {
             ex_prompt: ':',
             options,
             registers: Registers::new(),
-            undo: UndoManager::new(),
             search: SearchState::new(),
             files: FileManager::new(),
             terminal: Terminal::new_dummy(),
@@ -550,7 +547,6 @@ impl Editor {
             ex_prompt: ':',
             options,
             registers: Registers::new(),
-            undo: UndoManager::new(),
             search: SearchState::new(),
             files: FileManager::new(),
             terminal: Terminal::new_dummy(),
@@ -768,7 +764,6 @@ impl Editor {
         if !self.ex_standalone_mode || !self.buffer.is_empty() {
             self.set_context_mark(self.buffer.cursor());
         }
-        self.undo.clear();
         if was_recovered {
             // Recovered contents are not the file's (94446-94447).
             self.buffer.mark_modified();
@@ -1353,7 +1348,7 @@ impl Editor {
             // operator and its insert session, say) nest rather than closing
             // this one early.
             if q.source.is_expansion() && !self.expansion_group {
-                self.undo.begin_group();
+                self.buffer.begin_group(GroupKind::Vi);
                 self.expansion_group = true;
             }
 
@@ -1368,12 +1363,7 @@ impl Editor {
                 self.clear_message();
             }
 
-            // Marks a command drops go to the undo record it makes; any left
-            // over from before are not this command's.  Not between the keys
-            // of an insert session: its drops belong to the record its ESC
-            // makes.
             if matches!(self.mode, Mode::Command) {
-                self.buffer.take_dropped_marks();
                 // Every vi command begins here, `:`, `/` and ^^ among them.
                 if self.parser.is_ready() {
                     self.command_serial += 1;
@@ -1632,19 +1622,17 @@ impl Editor {
     fn close_expansion_group(&mut self) {
         if self.expansion_group {
             self.expansion_group = false;
-            self.undo.end_group();
+            self.buffer.end_group();
         }
     }
 
     /// Handle a key in command mode.
     fn handle_command_key(&mut self, key: Key) -> Result<()> {
-        // Snapshot the current line for `U` before this command can change it
-        // (#V20). Between commands nothing touches the buffer, so the content
-        // here is the content as of when the cursor arrived on the line —
-        // which is exactly what POSIX 121567-121568 restores. The `:` keystroke
-        // is itself a command key, so ex commands get the right pre-command
-        // snapshot for free.
-        self.undo.sync_line_original(&self.buffer);
+        // Note the current line for `U` before this command can change it.
+        // Between commands nothing touches the buffer, so a line noted here
+        // for the first time is as it was when it became current -- which
+        // is what POSIX 121567-121568 restores.
+        self.buffer.sync_line_original();
 
         // Handle control key commands first.  The scrolling ones take the
         // count typed before them (a count left in the parser would
@@ -1801,16 +1789,6 @@ impl Editor {
         Ok(())
     }
 
-    /// Run `f` as one undo group, closed whether or not it fails.  An insert
-    /// session `f` opens holds the group open itself until its ESC, so the
-    /// operator and the text typed are one `u` (and no group leaks).
-    fn grouped(&mut self, f: impl FnOnce(&mut Self) -> Result<()>) -> Result<()> {
-        self.undo.begin_group();
-        let result = f(self);
-        self.undo.end_group();
-        result
-    }
-
     /// Enter insert mode.
     fn enter_insert(&mut self, kind: InsertKind) {
         self.enter_insert_counted(kind, 1);
@@ -1823,21 +1801,21 @@ impl Editor {
         // already (c/s/S/C), this nests inside it: the operator closes its
         // level, and ESC closes this one and with it the group, so one `u`
         // reverses the removal and the typed text together.
-        self.undo.begin_group();
+        self.buffer.begin_group(GroupKind::Vi);
 
-        // `o` and `O` create their line inside `enter_insert_mode`, which used
-        // to run before the group existed -- so `oZ` then `u` removed the `Z`
-        // and left the blank line behind.  Record that line as part of the
-        // session.
-        let opens_a_line = matches!(kind, InsertKind::OpenBelow | InsertKind::OpenAbove);
-        let line = self.buffer.cursor().line;
-        let entered = if opens_a_line {
-            self.splice_around(line, line, |ed| {
-                enter_insert_mode(&mut ed.buffer, kind, &ed.options)
-            })
-        } else {
-            enter_insert_mode(&mut self.buffer, kind, &self.options)
-        };
+        // vi.md 121552-121553: after undoing C, c, O, o, R, S or s the
+        // column is the one the command was entered at.
+        let keep_column = matches!(
+            kind,
+            InsertKind::OpenBelow
+                | InsertKind::OpenAbove
+                | InsertKind::Change
+                | InsertKind::Substitute
+                | InsertKind::Replace
+        );
+        self.buffer
+            .set_group_kind(GroupKind::TextInput { keep_column });
+        let entered = enter_insert_mode(&mut self.buffer, kind, &self.options);
 
         if let Ok(mut state) = entered {
             // Carry the terminal's erase/kill characters and the previous
@@ -1855,7 +1833,7 @@ impl Editor {
         } else {
             // Nothing will close the group otherwise, and a leaked group
             // swallows every later change into the same `u`.
-            self.undo.end_group();
+            self.buffer.end_group();
         }
     }
 
@@ -1864,7 +1842,7 @@ impl Editor {
         // See `handle_command_key` — these two are the complete set of entry
         // points, since every key reaches the editor through `drain_input`,
         // which dispatches to one of them.
-        self.undo.sync_line_original(&self.buffer);
+        self.buffer.sync_line_original();
 
         if let Some(mut state) = self.insert_state.take() {
             let should_exit = process_insert_key(&mut self.buffer, key, &mut state, &self.options)?;
@@ -1877,8 +1855,7 @@ impl Editor {
                 if !state.inserted_text.is_empty() {
                     self.previous_insert = state.inserted_text.clone();
                 }
-                self.record_insert_session(&state);
-                self.undo.end_group();
+                self.buffer.end_group();
                 // Save for . (dot) repeat: the command that began the
                 // session, if one did, so `.` repeats its change as well.
                 let text = state.inserted_text.clone();
@@ -1897,26 +1874,6 @@ impl Editor {
         }
 
         Ok(())
-    }
-
-    /// Record an insert session for undo: the line it began on, against
-    /// the lines that became of it -- whatever it typed, erased, overwrote
-    /// (`R`) or repeated (a count), and however many lines it split into.
-    fn record_insert_session(&mut self, state: &InsertState) {
-        let first = state.first_line;
-        let last = self.buffer.cursor().line.max(first);
-        let new: Vec<String> = (first..=last)
-            .filter_map(|n| self.buffer.line(n))
-            .map(|l| l.content().to_string())
-            .collect();
-        if new.len() != 1 || new[0] != state.orig_line {
-            self.undo.note_dropped(self.buffer.take_dropped_marks());
-            self.undo.record_replace_lines(
-                Position::new(first, state.start_pos.column),
-                std::slice::from_ref(&state.orig_line),
-                &new,
-            );
-        }
     }
 
     /// Handle a key in ex mode.
@@ -2166,45 +2123,29 @@ impl Editor {
             self.ex_insert_indent.clear();
             let lines = std::mem::take(&mut self.ex_insert_text);
 
-            match mode {
+            // One command for `u`, whatever it took out and put in.
+            self.buffer.begin_group(GroupKind::Ex);
+            let new = || lines.iter().map(|l| Line::from(l.as_str())).collect();
+            let first = match mode {
                 ExInsertMode::Append(line) => {
-                    // Insert after specified line
-                    for (i, content) in lines.iter().enumerate() {
-                        self.buffer
-                            .insert_line_after(line + i, Line::from(content.as_str()));
-                    }
-                    if !lines.is_empty() {
-                        self.buffer.set_line(line + 1);
-                    }
+                    self.buffer.insert_lines_after(line, new());
+                    line + 1
                 }
                 ExInsertMode::Insert(line) => {
-                    // Insert before specified line
-                    let insert_at = if line > 0 { line - 1 } else { 0 };
-                    for (i, content) in lines.iter().enumerate() {
-                        self.buffer
-                            .insert_line_after(insert_at + i, Line::from(content.as_str()));
-                    }
-                    if !lines.is_empty() {
-                        self.buffer.set_line(line);
-                    }
+                    self.buffer
+                        .insert_lines_after(line.saturating_sub(1), new());
+                    line.max(1)
                 }
                 ExInsertMode::Change { start, end } => {
-                    // Delete the range first
-                    for _ in start..=end {
-                        if start <= self.buffer.line_count() {
-                            self.buffer.delete_line(start);
-                        }
-                    }
-                    // Insert new text
-                    let insert_at = start.saturating_sub(1);
-                    for (i, content) in lines.iter().enumerate() {
-                        self.buffer
-                            .insert_line_after(insert_at + i, Line::from(content.as_str()));
-                    }
-                    if !lines.is_empty() {
-                        self.buffer.set_line(start);
-                    }
+                    self.buffer.delete_lines(start, end);
+                    self.buffer
+                        .insert_lines_after(start.saturating_sub(1), new());
+                    start
                 }
+            };
+            self.buffer.end_group();
+            if !lines.is_empty() {
+                self.buffer.set_line(first);
             }
 
             self.set_message(&format!("{} lines", lines.len()));
@@ -2258,7 +2199,16 @@ impl Editor {
         result
     }
 
+    /// Run one vi command as one command for `u`: whatever it changes,
+    /// however, is one undo group.
     fn execute_command_inner(&mut self, cmd: &crate::command::ParsedCommand) -> Result<()> {
+        self.buffer.begin_group(GroupKind::Vi);
+        let result = self.execute_command_body(cmd);
+        self.buffer.end_group();
+        result
+    }
+
+    fn execute_command_body(&mut self, cmd: &crate::command::ParsedCommand) -> Result<()> {
         let count = cmd.count;
 
         // An operator whose motion is a search reads it at the `/` or `?`
@@ -2293,57 +2243,45 @@ impl Editor {
             }
             // Delete commands
             'x' => {
-                // Snapshot the line rather than record a flat delete: with a
-                // count that runs off the end of the line the cursor is
-                // clamped part-way through the loop, so the recorded position
-                // no longer described the text and `u` put it back displaced.
-                let line = self.buffer.cursor().line;
-                let register = cmd.register;
-                self.splice_around(line, line, |ed| {
-                    let mut deleted = String::new();
-                    for _ in 0..count {
-                        match ed.buffer.delete_char() {
-                            Some(c) => deleted.push(c),
-                            None => break,
-                        }
+                let mut deleted = String::new();
+                for _ in 0..count {
+                    match self.buffer.delete_char() {
+                        Some(c) => deleted.push(c),
+                        None => break,
                     }
-                    if !deleted.is_empty() {
-                        // Through the register policy, not straight to the
-                        // small-delete slot: writing there directly is what
-                        // made `"qx` ignore the register the user named.
-                        ed.registers
-                            .delete(register, RegisterContent::new(deleted, false), true);
-                    }
-                    Ok(())
-                })?;
+                }
+                if !deleted.is_empty() {
+                    // Through the register policy, not straight to the
+                    // small-delete slot: writing there directly is what
+                    // made `"qx` ignore the register the user named.
+                    self.registers
+                        .delete(cmd.register, RegisterContent::new(deleted, false), true);
+                }
             }
             'X' => {
                 // POSIX (vi, "Delete Character Before Cursor"): "If there are
                 // no characters before the cursor in the line, it shall be an
                 // error."  It used `delete_char_before`, which joins with the
                 // previous line -- right for an insert-mode backspace, wrong
-                // here -- so `X` at column 0 silently merged two lines and no
-                // within-line undo record could express it.
-                let line = self.buffer.cursor().line;
-                let register = cmd.register;
-                self.splice_around(line, line, |ed| {
-                    let mut deleted = String::new();
-                    for _ in 0..count {
-                        if ed.buffer.cursor().column == 0 {
-                            break;
-                        }
-                        if let Some(c) = ed.buffer.delete_char_before() {
-                            deleted.push(c);
-                        }
+                // here -- so `X` at column 0 silently merged two lines.
+                let mut deleted = String::new();
+                for _ in 0..count {
+                    if self.buffer.cursor().column == 0 {
+                        break;
                     }
-                    if !deleted.is_empty() {
-                        // Accumulated in reverse order.
-                        let del_text: String = deleted.chars().rev().collect();
-                        ed.registers
-                            .delete(register, RegisterContent::new(del_text, false), true);
+                    if let Some(c) = self.buffer.delete_char_before() {
+                        deleted.push(c);
                     }
-                    Ok(())
-                })?;
+                }
+                if !deleted.is_empty() {
+                    // Accumulated in reverse order.
+                    let del_text: String = deleted.chars().rev().collect();
+                    self.registers.delete(
+                        cmd.register,
+                        RegisterContent::new(del_text, false),
+                        true,
+                    );
+                }
             }
             'd' => {
                 self.execute_delete(cmd)?;
@@ -2390,50 +2328,21 @@ impl Editor {
             // POSIX: `u` reverses the last command that modified the buffer,
             // "including undo" (ex undo, 95442), so pressing it twice returns
             // to where you started.
-            'u' => match self.undo.undo_toggle(&mut self.buffer) {
-                Ok(pos) => {
-                    self.buffer.set_cursor(pos);
-                    self.set_message("1 change undone");
-                }
+            'u' => match self.buffer.undo_toggle() {
+                Ok(_) => self.set_message("1 change undone"),
                 Err(e) => self.set_error(&e.to_string()),
             },
-            'U' => {
-                let line = self.buffer.cursor().line;
-                match self.undo.restore_line(&mut self.buffer, line) {
-                    Ok(_) => self.set_message("Line restored"),
-                    Err(e) => self.set_error(&e.to_string()),
-                }
-            }
+            'U' => match self.buffer.restore_line() {
+                Ok(_) => self.set_message("Line restored"),
+                Err(e) => self.set_error(&e.to_string()),
+            },
             // Join
             'J' => {
-                // Recorded as a line-run replacement: `ChangeKind::Join` exists
-                // but both `apply_change` and `apply_inverse` fall through its
-                // arm, so a join recorded that way could never be undone.
-                let first = self.buffer.cursor().line;
-                let mut joined = 0usize;
-                let before: Vec<String> = (0..=count)
-                    .filter_map(|i| self.buffer.line(first + i))
-                    .map(|l| l.content().to_string())
-                    .collect();
                 for _ in 0..count {
                     let line = self.buffer.cursor().line;
                     if line < self.buffer.line_count() {
                         let _ = self.buffer.join_lines(line, true);
-                        joined += 1;
                     }
-                }
-                if joined > 0 {
-                    let after: Vec<String> = self
-                        .buffer
-                        .line(first)
-                        .map(|l| vec![l.content().to_string()])
-                        .unwrap_or_default();
-                    self.undo.note_dropped(self.buffer.take_dropped_marks());
-                    self.undo.record_replace_lines(
-                        Position::new(first, 0),
-                        &before[..(joined + 1).min(before.len())],
-                        &after,
-                    );
                 }
             }
             // Mark
@@ -2473,7 +2382,6 @@ impl Editor {
                     } else if c == '\r' || c == '\n' {
                         self.replace_with_newlines(count)?;
                     } else {
-                        self.undo.begin_group();
                         for i in 0..count {
                             self.replace_char(c);
                             if i + 1 < count {
@@ -2486,15 +2394,11 @@ impl Editor {
                                 }
                             }
                         }
-                        self.undo.end_group();
                     }
                 }
             }
             // Toggle case
             '~' => {
-                // One command, one undo: without the group each toggled
-                // character was its own change, so `2~` needed two `u`s.
-                self.undo.begin_group();
                 for _ in 0..count {
                     let before = self.buffer.cursor();
                     self.toggle_case();
@@ -2502,20 +2406,14 @@ impl Editor {
                         break;
                     }
                 }
-                self.undo.end_group();
             }
             // Delete to end of line
             'D' => {
-                let line = self.buffer.cursor().line;
-                let register = cmd.register;
-                self.splice_around(line, line, |ed| {
-                    let deleted = ed.buffer.delete_to_end_of_line();
-                    if !deleted.is_empty() {
-                        ed.registers
-                            .delete(register, RegisterContent::new(deleted, false), true);
-                    }
-                    Ok(())
-                })?;
+                let deleted = self.buffer.delete_to_end_of_line();
+                if !deleted.is_empty() {
+                    self.registers
+                        .delete(cmd.register, RegisterContent::new(deleted, false), true);
+                }
             }
             // Shift left/right operators
             '>' | '<' => {
@@ -2762,78 +2660,11 @@ impl Editor {
         Ok(())
     }
 
-    /// Run `f`, recording whatever it did to the run of lines starting at
-    /// `first` as a single undoable change.
-    ///
-    /// `apply_inverse` rebuilds by position and length without checking what
-    /// is there, so a mutation that records nothing does not merely fail to
-    /// undo: the next `u` pops an unrelated older change and destroys whatever
-    /// now occupies its position (audit #V19).  Snapshotting the affected run
-    /// before and after means the caller does not have to describe its edit at
-    /// all, which is what makes this usable for the commands whose hand-built
-    /// records were wrong or missing -- `:m`, `:t`, `:j`, `:pu`, the shifts,
-    /// `p`/`P`, `r` and `~`.
-    ///
-    /// `last` is the last line the edit is expected to touch; pass a
-    /// contiguous superset when the affected region is not contiguous, as
-    /// `:m` needs.
-    pub(super) fn splice_around<T>(
-        &mut self,
-        first: usize,
-        last: usize,
-        f: impl FnOnce(&mut Self) -> Result<T>,
-    ) -> Result<T> {
-        let first = first.max(1);
-        let snapshot = |ed: &Self, upto: usize| -> Vec<String> {
-            (first..=upto)
-                .filter_map(|n| ed.buffer.line(n).map(|l| l.content().to_string()))
-                .collect()
-        };
-
-        let before_total = self.buffer.line_count();
-        let old = snapshot(self, last.min(before_total));
-
-        let result = f(self)?;
-
-        // The run may have grown or shrunk; follow the change in line count.
-        let delta = self.buffer.line_count() as isize - before_total as isize;
-        let new_last = (last as isize + delta).max(first as isize - 1) as usize;
-        let new = snapshot(self, new_last.min(self.buffer.line_count()));
-
-        if old != new {
-            self.undo.note_dropped(self.buffer.take_dropped_marks());
-            self.undo
-                .record_replace_lines(Position::new(first, 0), &old, &new);
-        }
-        Ok(result)
-    }
-
-    /// Insert `lines` after line `after` (0: before line 1) as one undoable
-    /// change.
+    /// Insert `lines` after line `after` (0: before line 1).
     pub(super) fn insert_lines_after(&mut self, after: usize, lines: &[&str]) -> Result<()> {
-        self.splice_around(after + 1, after, |ed| {
-            for (i, text) in lines.iter().enumerate() {
-                ed.buffer.insert_line_after(after + i, Line::from(*text));
-            }
-            Ok(())
-        })
-    }
-
-    /// Record what an operator removed, so `u` can put it back.
-    ///
-    /// Every operator that removes text must call this: `apply_inverse` rebuilds
-    /// by position and length without checking what is actually there, so an
-    /// unrecorded removal does not merely fail to undo — the next `u` pops an
-    /// unrelated older change and destroys whatever now sits at its position
-    /// (audit #V19).
-    fn record_removal(&mut self, range: Range, result: &crate::command::OperatorResult) {
-        if let Some(text) = result.affected_text.as_deref() {
-            if !text.is_empty() {
-                let linewise = range.mode == BufferMode::Line;
-                self.undo.note_dropped(self.buffer.take_dropped_marks());
-                self.undo.record_delete(range.start, text, linewise);
-            }
-        }
+        self.buffer
+            .insert_lines_after(after, lines.iter().map(|t| Line::from(*t)).collect());
+        Ok(())
     }
 
     /// Execute delete command.
@@ -2849,7 +2680,6 @@ impl Editor {
                 let end = Position::new(end_line, 0);
                 let range = Range::lines(start, end);
                 let result = delete(&mut self.buffer, range, &mut self.registers, cmd.register)?;
-                self.record_removal(range, &result);
                 self.buffer.set_cursor(result.cursor);
             } else {
                 // d + motion
@@ -2858,7 +2688,6 @@ impl Editor {
                 if let Some(range) = self.operator_region(start, mot, res.as_ref()) {
                     let result =
                         delete(&mut self.buffer, range, &mut self.registers, cmd.register)?;
-                    self.record_removal(range, &result);
                     self.buffer.set_cursor(result.cursor);
                 }
             }
@@ -2925,24 +2754,17 @@ impl Editor {
             Range::chars(cursor, Position::new(cursor.line, end_col))
         };
 
-        // Snapshot rather than `record_removal`, for the reason given in the
-        // `cc` branch: `S` empties its lines instead of removing them.
-        let register = cmd.register;
         let kind = if cmd.command == 'S' {
             InsertKind::Change
         } else {
             InsertKind::Insert
         };
-        self.grouped(|ed| {
-            let result = ed.splice_around(range.start.line, range.end.line, |ed| {
-                change(&mut ed.buffer, range, &mut ed.registers, register)
-            })?;
-            ed.buffer.set_cursor(result.cursor);
-            if result.enter_insert {
-                ed.enter_insert(kind);
-            }
-            Ok(())
-        })
+        let result = change(&mut self.buffer, range, &mut self.registers, cmd.register)?;
+        self.buffer.set_cursor(result.cursor);
+        if result.enter_insert {
+            self.enter_insert(kind);
+        }
+        Ok(())
     }
 
     fn execute_change(&mut self, cmd: &crate::command::ParsedCommand) -> Result<()> {
@@ -2956,23 +2778,11 @@ impl Editor {
                 let start = Position::new(start_line, 0);
                 let end = Position::new(end_line, 0);
                 let range = Range::lines(start, end);
-                // The operator and the insert session it opens are one command,
-                // so a single `u` reverses both.
-                // A snapshot, not `record_removal`: `change_lines` *empties*
-                // the first line rather than removing it, so recording a
-                // linewise delete made `u` re-insert the original lines and
-                // leave the emptied one behind as a stray blank.
-                let register = cmd.register;
-                self.grouped(|ed| {
-                    let result = ed.splice_around(start_line, end_line, |ed| {
-                        change(&mut ed.buffer, range, &mut ed.registers, register)
-                    })?;
-                    ed.buffer.set_cursor(result.cursor);
-                    if result.enter_insert {
-                        ed.enter_insert(InsertKind::Change);
-                    }
-                    Ok(())
-                })?;
+                let result = change(&mut self.buffer, range, &mut self.registers, cmd.register)?;
+                self.buffer.set_cursor(result.cursor);
+                if result.enter_insert {
+                    self.enter_insert(InsertKind::Change);
+                }
             } else {
                 // c + motion
                 let start = self.buffer.cursor();
@@ -2993,27 +2803,16 @@ impl Editor {
                     self.execute_motion(mot)
                 };
                 if let Some(range) = self.operator_region(start, mot, res.as_ref()) {
-                    // Snapshot, not `record_removal`: the region can now be
-                    // line-wise (`cj`, `c'a`, `cH`), and `change_lines` empties
-                    // the first line instead of removing it -- so a linewise
-                    // delete record makes `u` restore the lines *and* leave the
-                    // emptied one behind.  Same reasoning as the `cc` arm.
-                    let register = cmd.register;
-                    self.grouped(|ed| {
-                        let result =
-                            ed.splice_around(range.start_line(), range.end_line(), |ed| {
-                                change(&mut ed.buffer, range, &mut ed.registers, register)
-                            })?;
-                        // The change's cursor may be clamped; text goes in
-                        // where the deleted text began, which may be past
-                        // the end of the line.
-                        ed.buffer.set_line(range.start.line);
-                        ed.buffer.set_column_for_insert(range.start.column);
-                        if result.enter_insert {
-                            ed.enter_insert(InsertKind::Change);
-                        }
-                        Ok(())
-                    })?;
+                    let result =
+                        change(&mut self.buffer, range, &mut self.registers, cmd.register)?;
+                    // The change's cursor may be clamped; text goes in
+                    // where the deleted text began, which may be past
+                    // the end of the line.
+                    self.buffer.set_line(range.start.line);
+                    self.buffer.set_column_for_insert(range.start.column);
+                    if result.enter_insert {
+                        self.enter_insert(InsertKind::Change);
+                    }
                 } else if mot.motion == '$'
                     && self
                         .buffer
@@ -3031,35 +2830,6 @@ impl Editor {
 
     /// Execute shift command (> or <).
     fn execute_shift(&mut self, cmd: &crate::command::ParsedCommand) -> Result<()> {
-        // `shift_right`/`shift_left` report no affected text, so there is
-        // nothing for a hand-built undo record to describe -- snapshot the
-        // rewritten run instead.
-        //
-        // The span has to come from the *motion*, not from `count` lines below
-        // the cursor: `>j`, `>G` and `>k` all shift lines the cursor-relative
-        // span does not cover, and an undo record over the wrong lines leaves
-        // the buffer in a state that is neither before nor after the command.
-        let cursor = self.buffer.cursor().line;
-        let (first, last) = match &cmd.motion {
-            // `>>`/`<<`: `count` lines from the cursor.
-            Some(mot) if mot.motion == cmd.command => (
-                cursor,
-                (cursor + cmd.count.max(1) - 1).min(self.buffer.line_count()),
-            ),
-            Some(mot) => {
-                let end = self
-                    .execute_motion(mot)
-                    .map(|r| r.position.line)
-                    .unwrap_or(cursor);
-                (cursor.min(end), cursor.max(end))
-            }
-            None => (cursor, cursor),
-        };
-        let cmd = cmd.clone();
-        self.splice_around(first, last.max(first), |ed| ed.execute_shift_inner(&cmd))
-    }
-
-    fn execute_shift_inner(&mut self, cmd: &crate::command::ParsedCommand) -> Result<()> {
         use crate::command::{shift_left, shift_right};
 
         if let Some(mot) = &cmd.motion {
@@ -3467,19 +3237,6 @@ impl Editor {
 
     /// Execute put command.
     fn execute_put(&mut self, before: bool, count: usize, register: Option<char>) -> Result<()> {
-        // Like the shifts, `put_after`/`put_before` report no affected text.
-        let line = self.buffer.cursor().line;
-        self.splice_around(line, line, |ed| {
-            ed.execute_put_inner(before, count, register)
-        })
-    }
-
-    fn execute_put_inner(
-        &mut self,
-        before: bool,
-        count: usize,
-        register: Option<char>,
-    ) -> Result<()> {
         use crate::command::{put_after, put_before};
 
         // `put_after`/`put_before` already default to the unnamed register, so
@@ -3596,10 +3353,6 @@ impl Editor {
             self.command_serial += 1;
         }
         let (cmd, flags) = crate::ex::parser::parse_ex_line(command)?;
-        // Marks this command drops go to the undo record it makes; any left
-        // over from before are not its.
-        self.buffer.take_dropped_marks();
-
         // A search address is a search: its RE becomes the last RE used,
         // and the search pattern for `n`, before the command runs -- so the
         // `s//X/` of `/b/s//X/` means `b`.  Only once the line has parsed:
@@ -3657,7 +3410,10 @@ impl Editor {
 
         self.pending_flags = flags;
         self.ex_by_bar = by_bar;
+        // One ex command is one command for `u` (95442).
+        self.buffer.begin_group(GroupKind::Ex);
         let result = self.execute_ex(cmd);
+        self.buffer.end_group();
         self.pending_flags = ExFlags::default();
         let before_now = if jumps { self.buffer.release() } else { None };
         let result = result?;
@@ -3902,15 +3658,13 @@ impl Editor {
             ExCommand::Undo => {
                 // POSIX 95442: `u` undoes the last change *including an
                 // undo*, so a second `u` redoes -- as vi's `u` does -- and the
-                // current line is where the change was (95450).
-                let pos = self.undo.undo_toggle(&mut self.buffer)?;
-                self.buffer
-                    .set_line(pos.line.clamp(1, self.buffer.line_count().max(1)));
+                // current line is where the change was (95449-95454).
+                self.buffer.undo_toggle()?;
                 self.buffer.move_to_first_non_blank();
                 Ok(ExResult::Continue)
             }
             ExCommand::Redo => {
-                self.undo.redo(&mut self.buffer)?;
+                self.buffer.redo()?;
                 Ok(ExResult::Continue)
             }
             ExCommand::Next {
@@ -4657,27 +4411,17 @@ impl Editor {
         // (95609-95610); a failure is reported, after.
         let failed = (!output.success).then(|| format!("shell returned {}", output.exit_code));
 
-        // Replace the range with the output as one whole-line change, so
-        // `u` swaps the lines back rather than rebuilding them character by
-        // character.
         // 95614-95615: the lines replaced go to the unnamed buffer, in
         // line mode.
         self.registers
             .set_unnamed(RegisterContent::new(input.clone(), true));
         let text = output.stdout_string();
         let read_in = split_lines(&text).count();
-        self.splice_around(start, end, |ed| {
-            for _ in start..=end {
-                ed.buffer.delete_line(start);
-            }
-            // `insert_line_after(0, ..)` inserts before the first line.
-            let insert_pos = start.saturating_sub(1);
-            for (i, line) in split_lines(&text).enumerate() {
-                ed.buffer
-                    .insert_line_after(insert_pos + i, Line::from(line));
-            }
-            Ok(())
-        })?;
+        self.buffer.delete_lines(start, end);
+        self.buffer.insert_lines_after(
+            start.saturating_sub(1),
+            split_lines(&text).map(Line::from).collect(),
+        );
 
         // 95620-95625: the last line read in; with none, the line before
         // the range, or the first line.
@@ -4876,50 +4620,33 @@ impl Editor {
             .cloned()
             .ok_or(ViError::NoPreviousSearch)?;
 
-        // Collect matching line numbers first (to avoid mutation during iteration)
-        let mut matching_lines = Vec::new();
-        for line_num in start..=end {
-            if let Some(line) = self.buffer.line(line_num) {
-                let matches = regex.is_match(line.content());
-                if matches != invert {
-                    matching_lines.push(line_num);
-                }
-            }
-        }
+        // POSIX marks the matching lines first and then runs the command
+        // list against each, in order (95001-95004).  The marks are the
+        // lines themselves, by identity, so they follow every insertion,
+        // removal and move the commands make, at no cost per edit; a line an
+        // earlier command removed is skipped.
+        let pending: Vec<LineId> = (start..=end)
+            .filter(|&n| {
+                self.buffer
+                    .line(n)
+                    .is_some_and(|l| regex.is_match(l.content()) != invert)
+            })
+            .filter_map(|n| self.buffer.line_id(n))
+            .collect();
 
-        // Execute the command on each matching line.
-        //
-        // POSIX marks the matching lines first and then runs the command list
-        // against each, in order.  Every command that inserts, removes or
-        // relocates lines renumbers the marks not yet visited, so follow them
-        // through the buffer's edit journal rather than by line number.  This
-        // used to reverse the list when the command text began with 'd',
-        // which missed `.d`, `.,.+1d`, `j` and everything else that changes
-        // the line count -- the loop then addressed unrelated lines and
-        // deleted them.  Reversing is not an option in general anyway: it
-        // would reverse the output of a `p` and the resulting order of an `m`.
-        //
-        // A mark is `None` once the command that ran on an earlier match
-        // deleted its text.
-        let mut pending: Vec<Option<usize>> = matching_lines.into_iter().map(Some).collect();
-
-        // POSIX (ex, `undo`, 95443) makes a global a single command, so one
-        // `u` must reverse all of it -- not just the last line it touched.
-        self.undo.begin_group();
-        self.buffer.begin_line_tracking();
+        let tracking = self.buffer.track_gone();
         let was_in_global = std::mem::replace(&mut self.in_global, true);
         let generation = self.buffer_generation;
         let outcome = (|| -> Result<()> {
-            for idx in 0..pending.len() {
-                let Some(line_num) = pending[idx] else {
+            // Each mark is looked for from where the last one was: the next
+            // is nearly always just after it.
+            let mut hint = start;
+            for &id in &pending {
+                let Some(line_num) = self.buffer.line_of(id, hint) else {
                     continue;
                 };
-                if line_num == 0 || line_num > self.buffer.line_count() {
-                    continue;
-                }
-
+                hint = line_num;
                 self.buffer.set_line(line_num);
-                let mark = self.buffer.edit_log_len();
                 // POSIX 95005-95008: an error, or the buffer being replaced
                 // (by `:e`, say), ends the global and is reported.  Going on
                 // ran the rest of the list against whatever the buffer had
@@ -4929,22 +4656,14 @@ impl Editor {
                 if self.buffer_generation != generation {
                     return Err(Self::buffer_replaced());
                 }
-
-                let edits: Vec<_> = self.buffer.edits_since(mark).to_vec();
-                if !edits.is_empty() {
-                    for slot in &mut pending[idx + 1..] {
-                        for edit in &edits {
-                            *slot = slot.and_then(|line| edit.remap(line));
-                        }
-                    }
-                }
             }
             Ok(())
         })();
         // One way out, whatever happened.
         self.in_global = was_in_global;
-        self.buffer.end_line_tracking();
-        self.undo.end_group();
+        if tracking {
+            self.buffer.untrack_gone();
+        }
         outcome
     }
 
@@ -5133,24 +4852,14 @@ impl Editor {
 
                 if count > 0 && !sub.is_count_only() {
                     // A replacement containing `\n` splits the line into
-                    // several. `replace_line` would stuff the newline into a
-                    // single Line and corrupt the buffer's invariant, and the
-                    // within-line undo record cannot express a line-count
-                    // change -- hence the linewise path (#X12).
+                    // several; the first part stays the same line.
                     if new_content.contains('\n') {
-                        let parts: Vec<String> =
-                            new_content.split('\n').map(|s| s.to_string()).collect();
-                        self.undo.note_dropped(self.buffer.take_dropped_marks());
-                        self.undo.record_replace_lines(
-                            Position::new(line_num, 0),
-                            std::slice::from_ref(&content),
-                            &parts,
+                        let parts: Vec<&str> = new_content.split('\n').collect();
+                        self.buffer.replace_lines(
+                            line_num,
+                            line_num,
+                            parts.iter().map(|p| Line::from(*p)).collect(),
                         );
-                        self.buffer.delete_lines(line_num, line_num);
-                        for (i, part) in parts.iter().enumerate() {
-                            self.buffer
-                                .insert_line_after(line_num - 1 + i, Line::from(part.as_str()));
-                        }
                         // Later lines in the range have shifted down by the
                         // number of extra lines introduced here. Step over
                         // every part we just wrote: landing back on the first
@@ -5162,13 +4871,6 @@ impl Editor {
                         line_num += parts.len();
                         continue;
                     }
-                    self.undo.note_dropped(self.buffer.take_dropped_marks());
-                    self.undo.record_replace(
-                        Position::new(line_num, 0),
-                        &content,
-                        &new_content,
-                        false,
-                    );
                     self.buffer.replace_line(line_num, &new_content)?;
                     last_changed = Some(line_num);
 
@@ -5875,15 +5577,6 @@ impl Editor {
         Ok(())
     }
 
-    /// Replace character at cursor (r command).
-    fn replace_char(&mut self, c: char) {
-        let line = self.buffer.cursor().line;
-        let _ = self.splice_around(line, line, |ed| {
-            ed.replace_char_inner(c);
-            Ok(())
-        });
-    }
-
     /// `[count] r<CR>`: the `count` characters at the cursor become `count`
     /// new lines, all empty but the last, which takes the rest of the line
     /// -- autoindented like it if `autoindent` is set (121498-121506).
@@ -5910,20 +5603,18 @@ impl Editor {
         lines.extend(std::iter::repeat_n(String::new(), count - 1));
         lines.push(format!("{indent}{}", &content[rest_at..]));
         let line = cursor.line;
-        self.splice_around(line, line, |ed| {
-            ed.buffer.replace_line(line, &lines[0])?;
-            for (i, text) in lines[1..].iter().enumerate() {
-                ed.buffer
-                    .insert_line_after(line + i, Line::from(text.as_str()));
-            }
-            Ok(())
-        })?;
+        self.buffer.replace_lines(
+            line,
+            line,
+            lines.iter().map(|t| Line::from(t.as_str())).collect(),
+        );
         self.buffer.set_line(line + count);
         self.buffer.move_to_first_non_blank();
         Ok(())
     }
 
-    fn replace_char_inner(&mut self, c: char) {
+    /// Replace character at cursor (r command).
+    fn replace_char(&mut self, c: char) {
         let cursor = self.buffer.cursor();
         let Some(line) = self.buffer.line(cursor.line) else {
             return;
@@ -5932,10 +5623,6 @@ impl Editor {
         if col >= line.len() {
             return;
         }
-        // Rebuild through `replace_line` rather than reaching in with
-        // `line_mut`, which edits behind the buffer's back: `r` set neither
-        // the modified flag nor any undo record, so `rX` then `:q` exited
-        // with no warning and the edit was simply lost.
         let end = line.next_char_offset(col).unwrap_or(line.len());
         let mut updated = String::with_capacity(line.len());
         updated.push_str(&line.content()[..col]);
@@ -5946,14 +5633,6 @@ impl Editor {
 
     /// Toggle case of character at cursor (~ command).
     fn toggle_case(&mut self) {
-        let line = self.buffer.cursor().line;
-        let _ = self.splice_around(line, line, |ed| {
-            ed.toggle_case_inner();
-            Ok(())
-        });
-    }
-
-    fn toggle_case_inner(&mut self) {
         let cursor = self.buffer.cursor();
         let char_at = self
             .buffer

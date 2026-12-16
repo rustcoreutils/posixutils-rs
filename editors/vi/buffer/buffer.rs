@@ -1,5 +1,5 @@
 //
-// Copyright (c) 2025 Jeff Garzik
+// Copyright (c) 2025-2026 Jeff Garzik
 //
 // This file is part of the posixutils-rs project covered under
 // the MIT License.  For the full license text, please see the LICENSE
@@ -7,42 +7,65 @@
 // SPDX-License-Identifier: MIT
 //
 
-//! Edit buffer implementation using a line-based structure.
+//! The edit buffer.
+//!
+//! Lines carry an identity ([`LineId`]) for as long as they exist: through
+//! in-place edits, moves, and an undo that puts them back.  Everything that
+//! must follow a line -- marks (POSIX 95138), a held position, the lines a
+//! `:g` has still to visit, the line `U` restores -- names it by identity,
+//! so no edit has to renumber anything.
+//!
+//! Every change goes through one of two primitives, [`Buffer::splice_entries`]
+//! (whole lines) and [`Buffer::edit`] (one line in place), and both record
+//! the change in the buffer's undo journal ([`History`]) as they make it.
 
 use super::line::{ceil_char_boundary, floor_char_boundary, Line};
 use super::position::{BufferMode, Position, Range};
 use crate::error::{Result, ViError};
+use crate::gap::GapVec;
+use crate::undo::{Group, GroupKind, History, Splice, UndoReport};
+use std::collections::HashSet;
+
+/// A line's identity, kept while the line exists.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct LineId(u64);
+
+/// A line and its identity.
+#[derive(Debug, Clone)]
+pub struct Entry {
+    pub(crate) id: LineId,
+    pub(crate) line: Line,
+}
+
+/// A position that follows its line: the line by identity, and where it
+/// was last seen, to start looking from.
+#[derive(Debug, Clone, Copy)]
+struct Anchor {
+    id: LineId,
+    column: usize,
+    hint: usize,
+}
 
 /// The edit buffer containing the text being edited.
 #[derive(Debug)]
 pub struct Buffer {
-    /// Lines in the buffer.
-    lines: Vec<Line>,
+    lines: GapVec<Entry>,
+    /// The identity the next new line gets.
+    next_id: u64,
     /// Current cursor position.
     cursor: Position,
     /// Whether the buffer has been modified.
     modified: bool,
-    /// Structural changes recorded while something is tracking line numbers.
-    edits: Vec<LineEdit>,
-    /// Nesting depth of line-reference tracking.  Edits are journalled only
-    /// while a tracker is active, so the log cannot grow without bound.
-    track_depth: usize,
     /// The marks `a`-`z`, then the previous-context mark (`'`/`` ` ``).
-    /// Kept here, where every structural edit passes, so each mark follows
-    /// its line (POSIX 95138): before, they were bare line numbers in the
-    /// editor and `'a` named whatever line had moved into the slot.
-    marks: [Option<Position>; MARK_SLOTS],
-    /// Marks dropped because their line went, since the last
-    /// `take_dropped_marks`: what an undo of that change gives back.  Each
-    /// is numbered as the buffer stood at that last call, which is where an
-    /// undo of the change puts the lines back.
-    dropped: Vec<(usize, Position)>,
-    /// The structural edits since the last `take_dropped_marks`, to number
-    /// a dropped mark as the buffer stood then.
-    since_take: Vec<LineEdit>,
-    /// Positions held for callers ([`Buffer::hold`]), a stack: followed
-    /// through edits as marks are, but not marks.
-    held: Vec<Option<Position>>,
+    marks: [Option<Anchor>; MARK_SLOTS],
+    /// Positions held for callers ([`Buffer::hold`]), a stack.
+    held: Vec<Option<Anchor>>,
+    /// While a caller tracks lines by identity ([`Buffer::track_gone`]):
+    /// the identities of lines removed since, so asking where one of them
+    /// is costs nothing rather than a search of the whole buffer.
+    gone: Option<HashSet<LineId>>,
+    /// The undo journal.
+    history: History,
 }
 
 /// Slots in the mark table: `a`-`z`, then the previous-context mark.
@@ -60,86 +83,6 @@ pub fn mark_slot(name: char) -> Option<usize> {
     }
 }
 
-/// A structural change to the buffer's line numbering.
-///
-/// Commands that hold on to line numbers across an edit -- `:g` collects the
-/// lines matching its pattern before running anything -- need to know how
-/// those numbers moved.  Compensating with the change in line *count* covers
-/// insertion and deletion but not relocation: `:g/re/m$` leaves the count
-/// alone while renumbering every match not yet visited.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum LineEdit {
-    /// `count` lines inserted immediately after line `after` (0 = before the
-    /// first line).
-    Insert { after: usize, count: usize },
-    /// Lines `start..=end` removed.
-    Delete { start: usize, end: usize },
-    /// Lines `start..=end` replaced by `count` lines starting at `start`.
-    Replace {
-        start: usize,
-        end: usize,
-        count: usize,
-    },
-    /// The whole buffer was replaced; every line reference is void.
-    Reset,
-}
-
-impl LineEdit {
-    /// Where `line` ends up after this edit, or `None` if its text is gone.
-    pub fn remap(&self, line: usize) -> Option<usize> {
-        match *self {
-            LineEdit::Insert { after, count } => {
-                Some(if line > after { line + count } else { line })
-            }
-            LineEdit::Delete { start, end } => {
-                if line >= start && line <= end {
-                    None
-                } else if line > end {
-                    Some(line - (end - start + 1))
-                } else {
-                    Some(line)
-                }
-            }
-            LineEdit::Replace { start, end, count } => {
-                if line >= start && line <= end {
-                    None
-                } else if line > end {
-                    Some(line + count - (end - start + 1))
-                } else {
-                    Some(line)
-                }
-            }
-            LineEdit::Reset => None,
-        }
-    }
-
-    /// Where `line`, numbered as after this edit, was before it; `None` if
-    /// the edit made it (an inserted line).  A line of a replacement maps
-    /// to the replaced line at the same offset, or the last of them.
-    fn unmap(&self, line: usize) -> Option<usize> {
-        match *self {
-            LineEdit::Insert { after, count } => match line {
-                l if l <= after => Some(l),
-                l if l > after + count => Some(l - count),
-                _ => None,
-            },
-            LineEdit::Delete { start, end } => Some(if line >= start {
-                line + (end - start + 1)
-            } else {
-                line
-            }),
-            LineEdit::Replace { start, end, count } => Some(if line < start {
-                line
-            } else if line >= start + count {
-                line - count + (end - start + 1)
-            } else {
-                start + (line - start).min(end - start)
-            }),
-            LineEdit::Reset => None,
-        }
-    }
-}
-
 /// Snap a character-mode span to character boundaries: the start rounds down
 /// and the end rounds up, so the span never bisects a character from either
 /// side.
@@ -153,59 +96,356 @@ fn snap_span(line: &Line, start: usize, end: usize) -> (usize, usize) {
     (start, end)
 }
 
+/// The first byte offset at which `a` and `b` differ, on a character
+/// boundary of both.
+fn first_difference(a: &str, b: &str) -> usize {
+    a.char_indices()
+        .zip(b.chars())
+        .find(|&((_, x), y)| x != y)
+        .map_or(a.len().min(b.len()), |((i, _), _)| i)
+}
+
 impl Buffer {
     /// Create an empty buffer.
     pub fn new() -> Self {
-        Self {
-            lines: Vec::new(),
-            cursor: Position::start(),
-            modified: false,
-            edits: Vec::new(),
-            track_depth: 0,
-            marks: [None; MARK_SLOTS],
-            dropped: Vec::new(),
-            since_take: Vec::new(),
-            held: Vec::new(),
-        }
+        Self::from_text("")
     }
 
     /// Create a buffer from text content.
     pub fn from_text(text: &str) -> Self {
-        let lines: Vec<Line> = split_lines(text).map(Line::from).collect();
-
+        let lines: GapVec<Entry> = split_lines(text)
+            .enumerate()
+            .map(|(i, l)| Entry {
+                id: LineId(i as u64),
+                line: Line::from(l),
+            })
+            .collect();
         Self {
+            next_id: lines.len() as u64,
             lines,
             cursor: Position::start(),
             modified: false,
-            edits: Vec::new(),
-            track_depth: 0,
             marks: [None; MARK_SLOTS],
-            dropped: Vec::new(),
-            since_take: Vec::new(),
             held: Vec::new(),
+            gone: None,
+            history: History::default(),
         }
     }
 
-    /// Mark slot `slot` (see [`MARK_SLOTS`]), if set.
+    // ---- the two primitives every change goes through ----
+
+    /// A new line, with a new identity.
+    fn fresh(&mut self, line: Line) -> Entry {
+        let id = LineId(self.next_id);
+        self.next_id += 1;
+        Entry { id, line }
+    }
+
+    /// Replace the lines at indices `at..end` (from 0, clamped) with `new`,
+    /// recording the change; returns the lines removed.
+    fn splice_entries(&mut self, at: usize, end: usize, new: Vec<Entry>) -> Vec<Entry> {
+        let at = at.min(self.lines.len());
+        let end = end.clamp(at, self.lines.len());
+        if at == end && new.is_empty() {
+            return Vec::new();
+        }
+        if let Some(gone) = &mut self.gone {
+            for e in &new {
+                gone.remove(&e.id);
+            }
+        }
+        let added = new.len();
+        let removed = self.lines.splice(at, end, new);
+        if let Some(gone) = &mut self.gone {
+            gone.extend(removed.iter().map(|e| e.id));
+        }
+        self.history.record(
+            Splice {
+                at,
+                removed: removed.clone(),
+                added,
+            },
+            self.cursor,
+        );
+        self.modified = true;
+        removed
+    }
+
+    /// [`Buffer::splice_entries`] for new lines.
+    fn splice_lines(&mut self, at: usize, end: usize, new: Vec<Line>) -> Vec<Line> {
+        let new = new.into_iter().map(|l| self.fresh(l)).collect();
+        self.splice_entries(at, end, new)
+            .into_iter()
+            .map(|e| e.line)
+            .collect()
+    }
+
+    /// Change the line at index `idx` (from 0) in place, recording the
+    /// change.  The line keeps its identity, and with it its marks.
+    fn edit<R>(&mut self, idx: usize, f: impl FnOnce(&mut Line) -> R) -> Option<R> {
+        let entry = self.lines.get(idx)?;
+        let id = entry.id;
+        let recorded = !self.history.covers(idx, id);
+        let before = recorded.then(|| entry.clone());
+        if let Some(old) = before.clone() {
+            self.history.record(
+                Splice {
+                    at: idx,
+                    removed: vec![old],
+                    added: 1,
+                },
+                self.cursor,
+            );
+        }
+        let line = &mut self.lines.get_mut(idx)?.line;
+        let result = f(line);
+        match before {
+            // Nothing changed after all: no record, no modification.
+            Some(old) if old.line == *line => self.history.forget_last(),
+            _ => self.modified = true,
+        }
+        Some(result)
+    }
+
+    // ---- undo ----
+
+    /// Begin one command's undo group (see [`History::begin_group`]).
+    pub fn begin_group(&mut self, kind: GroupKind) {
+        self.history.begin_group(self.cursor, kind);
+    }
+
+    /// End the current command's undo group.
+    pub fn end_group(&mut self) {
+        self.history.end_group();
+    }
+
+    /// Set the kind of the command being recorded.
+    pub fn set_group_kind(&mut self, kind: GroupKind) {
+        self.history.set_kind(kind);
+    }
+
+    /// Whether there is anything to undo.
+    pub fn can_undo(&self) -> bool {
+        self.history.can_undo()
+    }
+
+    /// Whether there is anything to redo.
+    pub fn can_redo(&self) -> bool {
+        self.history.can_redo()
+    }
+
+    /// Reverse the last command.
+    pub fn undo(&mut self) -> Result<UndoReport> {
+        let group = self.history.take_undo()?;
+        Ok(self.reverse(group, true))
+    }
+
+    /// Re-apply the last undone command.
+    pub fn redo(&mut self) -> Result<UndoReport> {
+        let group = self.history.take_redo()?;
+        Ok(self.reverse(group, false))
+    }
+
+    /// `u`: reverse the last command that changed the buffer, *including
+    /// undo* (POSIX 95442), so a second `u` puts the change back.
+    pub fn undo_toggle(&mut self) -> Result<UndoReport> {
+        let (group, was_undo) = self.history.take_for_toggle()?;
+        Ok(self.reverse(group, was_undo))
+    }
+
+    /// Apply the inverse of every change in `group`, last first, file the
+    /// inverse for the opposite command, and place the cursor.
+    fn reverse(&mut self, group: Group, was_undo: bool) -> UndoReport {
+        let single = group.splices.len() == 1
+            && group.splices[0].added == 1
+            && group.splices[0].removed.len() == 1;
+        let mut inverse = Vec::with_capacity(group.splices.len());
+        // The lines put back, each with where it went, and for a change
+        // that only took lines out, the line before the gap.
+        let mut put_back: Vec<(LineId, usize)> = Vec::new();
+        let mut before_gap: Vec<(Option<LineId>, usize)> = Vec::new();
+        let mut changed_column = None;
+        for splice in group.splices.into_iter().rev() {
+            let at = splice.at.min(self.lines.len());
+            let restored = splice.removed.len();
+            put_back.extend(splice.removed.iter().map(|e| (e.id, at)));
+            let taken = self.lines.splice(at, at + splice.added, splice.removed);
+            if restored == 0 && !taken.is_empty() {
+                let prev = at.checked_sub(1).and_then(|i| self.lines.get(i));
+                before_gap.push((prev.map(|e| e.id), at));
+            }
+            if single && taken.len() == 1 {
+                if let Some(now) = self.lines.get(at) {
+                    if now.id == taken[0].id {
+                        changed_column = Some(first_difference(
+                            now.line.content(),
+                            taken[0].line.content(),
+                        ));
+                    }
+                }
+            }
+            inverse.push(Splice {
+                at,
+                removed: taken,
+                added: restored,
+            });
+        }
+        self.modified = true;
+
+        let line = self
+            .first_line_of(&put_back)
+            .or_else(|| {
+                before_gap
+                    .iter()
+                    .filter_map(|&(id, hint)| match id {
+                        Some(id) => self.index_of(id, hint).map(|i| i + 1),
+                        None => Some(0),
+                    })
+                    .min()
+            })
+            .unwrap_or(1);
+        let report = UndoReport {
+            line,
+            changed_column,
+            kind: group.kind,
+            entry: group.entry,
+        };
+        self.history.file(
+            Group {
+                splices: inverse,
+                entry: group.entry,
+                kind: group.kind,
+            },
+            was_undo,
+        );
+        self.place_after_undo(&report);
+        report
+    }
+
+    /// The lowest line number among `ids` (each with a hint of where it
+    /// is) that still exist.
+    fn first_line_of(&self, ids: &[(LineId, usize)]) -> Option<usize> {
+        if ids.len() <= 64 {
+            ids.iter()
+                .filter_map(|&(id, hint)| self.index_of(id, hint))
+                .min()
+                .map(|i| i + 1)
+        } else {
+            let set: HashSet<LineId> = ids.iter().map(|&(id, _)| id).collect();
+            self.lines
+                .iter()
+                .position(|e| set.contains(&e.id))
+                .map(|i| i + 1)
+        }
+    }
+
+    /// Put the cursor where `u` leaves it (vi.md 121548-121565).
+    fn place_after_undo(&mut self, report: &UndoReport) {
+        self.set_line(report.line);
+        match (report.kind, report.changed_column) {
+            (GroupKind::Ex, _) => self.move_to_first_non_blank(),
+            (GroupKind::TextInput { keep_column: true }, _) => self.set_column(report.entry.column),
+            (_, Some(column)) => self.set_column(column),
+            _ => self.move_to_first_non_blank(),
+        }
+    }
+
+    /// Note the current line for `U`: call between commands.
+    pub fn sync_line_original(&mut self) {
+        let Some(entry) = self.lines.get(self.cursor.line.wrapping_sub(1)) else {
+            return;
+        };
+        let (id, line) = (entry.id, &entry.line);
+        self.history
+            .sync_original(id, || line.content().to_string());
+    }
+
+    /// `U`: restore the current line to what it was when it became the
+    /// current line (vi.md 121567-121572).  A second `U` undoes the first.
+    pub fn restore_line(&mut self) -> Result<()> {
+        let idx = self.cursor.line.wrapping_sub(1);
+        let entry = self.lines.get(idx).ok_or(ViError::NothingToUndo)?;
+        let id = entry.id;
+        let current = entry.line.content().to_string();
+        let original = self
+            .history
+            .original(id)
+            .ok_or(ViError::NothingToUndo)?
+            .to_string();
+        if current != original {
+            self.edit(idx, |l| l.set_content(&original));
+            self.history.set_original(id, current);
+        }
+        self.set_column(0);
+        Ok(())
+    }
+
+    // ---- identity ----
+
+    /// The identity of line `line_num` (from 1).
+    pub fn line_id(&self, line_num: usize) -> Option<LineId> {
+        self.lines.get(line_num.checked_sub(1)?).map(|e| e.id)
+    }
+
+    /// The index (from 0) of line `id`, looking outward from index `hint`.
+    fn index_of(&self, id: LineId, hint: usize) -> Option<usize> {
+        if self.gone.as_ref().is_some_and(|g| g.contains(&id)) {
+            return None;
+        }
+        self.lines.position_near(hint, |e| e.id == id)
+    }
+
+    /// Where line `id` is now (from 1), looking outward from line `hint`;
+    /// `None` once it is gone.
+    pub fn line_of(&self, id: LineId, hint: usize) -> Option<usize> {
+        self.index_of(id, hint.saturating_sub(1)).map(|i| i + 1)
+    }
+
+    /// Start noting removed lines, so [`Buffer::line_of`] answers for a
+    /// removed line at once.  Returns whether this call started it; only
+    /// that caller should [`Buffer::untrack_gone`].
+    pub fn track_gone(&mut self) -> bool {
+        let start = self.gone.is_none();
+        if start {
+            self.gone = Some(HashSet::new());
+        }
+        start
+    }
+
+    /// Stop noting removed lines.
+    pub fn untrack_gone(&mut self) {
+        self.gone = None;
+    }
+
+    fn anchor(&self, pos: Position) -> Option<Anchor> {
+        let hint = pos.line.checked_sub(1)?;
+        let id = self.lines.get(hint)?.id;
+        Some(Anchor {
+            id,
+            column: pos.column,
+            hint,
+        })
+    }
+
+    fn resolve(&self, anchor: &Anchor) -> Option<Position> {
+        let i = self.index_of(anchor.id, anchor.hint)?;
+        Some(Position::new(i + 1, anchor.column))
+    }
+
+    // ---- marks and held positions ----
+
+    /// Mark slot `slot` (see [`MARK_SLOTS`]): where its line is now, if it
+    /// is set and its line exists.
     pub fn mark(&self, slot: usize) -> Option<Position> {
-        self.marks.get(slot).copied().flatten()
+        self.resolve(self.marks.get(slot)?.as_ref()?)
     }
 
     /// Set mark slot `slot` to `pos`.
     pub fn set_mark(&mut self, slot: usize, pos: Position) {
+        let anchor = self.anchor(pos);
         if let Some(m) = self.marks.get_mut(slot) {
-            *m = Some(pos);
+            *m = anchor;
         }
-    }
-
-    /// The marks on lines `start..=end`, as (slot, where).
-    fn marks_in(&self, start: usize, end: usize) -> Vec<(usize, Position)> {
-        self.marks
-            .iter()
-            .enumerate()
-            .filter_map(|(slot, m)| m.map(|p| (slot, p)))
-            .filter(|(_, p)| p.line >= start && p.line <= end)
-            .collect()
     }
 
     /// Move lines `start..=end` to follow line `after` (numbered as before
@@ -213,130 +453,28 @@ impl Buffer {
     /// same line, and keeps its marks (POSIX 95138).  Returns the moved
     /// lines' new first line number.
     pub fn move_lines(&mut self, start: usize, end: usize, after: usize) -> usize {
-        // Lift the moved lines' marks off first, so the delete does not drop
-        // them, and set them again where the lines land.
-        let marks = self.marks_in(start, end);
-        for &(slot, _) in &marks {
-            self.marks[slot] = None;
-        }
-        let mut held = Vec::new();
-        for (i, h) in self.held.iter_mut().enumerate() {
-            if let Some(p) = h.filter(|p| (start..=end).contains(&p.line)) {
-                held.push((i, p));
-                *h = None;
-            }
-        }
-        let moved: Vec<Line> = self.lines.drain(start - 1..end).collect();
-        self.push_edit(LineEdit::Delete { start, end });
+        let moved = self.splice_entries(start - 1, end, Vec::new());
         let count = moved.len();
         let after = if after > end { after - count } else { after };
-        self.lines.splice(after..after, moved);
-        self.push_edit(LineEdit::Insert { after, count });
-        let landed = |pos: Position| Position::new(pos.line - start + after + 1, pos.column);
-        for (slot, pos) in marks {
-            self.marks[slot] = Some(landed(pos));
-        }
-        for (i, pos) in held {
-            self.held[i] = Some(landed(pos));
-        }
-        self.modified = true;
+        self.splice_entries(after, after, moved);
         after + 1
     }
 
     /// Hold `pos`, to be followed through the edits that come, as a mark's
     /// line is, until the matching [`Buffer::release`].  Holds nest.
     pub fn hold(&mut self, pos: Position) {
-        self.held.push(Some(pos));
+        let anchor = self.anchor(pos);
+        self.held.push(anchor);
     }
 
     /// Release the latest hold: where its position is now, or `None` if its
     /// line went.
     pub fn release(&mut self) -> Option<Position> {
-        self.held.pop().flatten()
+        let anchor = self.held.pop().flatten()?;
+        self.resolve(&anchor)
     }
 
-    /// The whole mark table, for address resolution.
-    pub fn marks(&self) -> &[Option<Position>; MARK_SLOTS] {
-        &self.marks
-    }
-
-    /// The marks dropped since the last call, as (slot, where it was).
-    pub fn take_dropped_marks(&mut self) -> Vec<(usize, Position)> {
-        self.since_take.clear();
-        std::mem::take(&mut self.dropped)
-    }
-
-    /// Put back marks a change dropped, now that undo has restored their
-    /// lines (POSIX 95139-95140) -- each only if it has not been set again
-    /// since and its line is there.
-    pub fn restore_marks(&mut self, marks: &[(usize, Position)]) {
-        for &(slot, pos) in marks {
-            if self.marks.get(slot) == Some(&None) && pos.line <= self.lines.len() {
-                self.marks[slot] = Some(pos);
-            }
-        }
-    }
-
-    /// Start recording structural changes so a caller can keep line numbers
-    /// valid across edits.  Nests; the log is discarded when the last tracker
-    /// finishes, so it never grows without bound.
-    pub fn begin_line_tracking(&mut self) {
-        self.track_depth += 1;
-    }
-
-    /// Stop recording structural changes.
-    pub fn end_line_tracking(&mut self) {
-        self.track_depth = self.track_depth.saturating_sub(1);
-        if self.track_depth == 0 {
-            self.edits.clear();
-        }
-    }
-
-    /// How many structural changes have been recorded so far.
-    pub fn edit_log_len(&self) -> usize {
-        self.edits.len()
-    }
-
-    /// The structural changes recorded since `mark`.
-    pub fn edits_since(&self, mark: usize) -> &[LineEdit] {
-        self.edits.get(mark..).unwrap_or(&[])
-    }
-
-    /// Record a structural change, if anything is watching.
-    fn push_edit(&mut self, edit: LineEdit) {
-        // Marks follow every edit; a mark whose line is gone is dropped, and
-        // kept aside for an undo to give back.  A replacement keeps a mark
-        // on its first line, which survives (a delete that joins lines).
-        for (slot, mark) in self.marks.iter_mut().enumerate() {
-            let Some(pos) = *mark else { continue };
-            let kept_first = matches!(edit, LineEdit::Replace { start, count, .. }
-                if count > 0 && pos.line == start);
-            match edit.remap(pos.line) {
-                _ if kept_first => {}
-                Some(line) => *mark = Some(Position::new(line, pos.column)),
-                None => {
-                    // Numbered as the buffer stood at the last take; a mark
-                    // on a line this run of edits made has nowhere to go.
-                    let was = self
-                        .since_take
-                        .iter()
-                        .rev()
-                        .try_fold(pos.line, |line, e| e.unmap(line));
-                    if let Some(line) = was {
-                        self.dropped.push((slot, Position::new(line, pos.column)));
-                    }
-                    *mark = None;
-                }
-            }
-        }
-        for held in &mut self.held {
-            *held = held.and_then(|p| Some(Position::new(edit.remap(p.line)?, p.column)));
-        }
-        self.since_take.push(edit);
-        if self.track_depth > 0 {
-            self.edits.push(edit);
-        }
-    }
+    // ---- queries ----
 
     /// Check if buffer is empty.
     pub fn is_empty(&self) -> bool {
@@ -380,24 +518,7 @@ impl Buffer {
 
     /// Get a reference to a line (1-indexed).
     pub fn line(&self, line_num: usize) -> Option<&Line> {
-        if line_num == 0 || line_num > self.lines.len() {
-            None
-        } else {
-            Some(&self.lines[line_num - 1])
-        }
-    }
-
-    /// Get a mutable reference to a line (1-indexed).
-    ///
-    /// Private: handing out `&mut Line` lets a caller edit text without the
-    /// buffer noticing, so such an edit sets neither the modified flag nor an
-    /// undo record.  Mutate through the `&mut self` methods below instead.
-    fn line_mut(&mut self, line_num: usize) -> Option<&mut Line> {
-        if line_num == 0 || line_num > self.lines.len() {
-            None
-        } else {
-            Some(&mut self.lines[line_num - 1])
-        }
+        self.lines.get(line_num.checked_sub(1)?).map(|e| &e.line)
     }
 
     /// Get the current line.
@@ -410,6 +531,8 @@ impl Buffer {
         self.current_line()
             .and_then(|line| line.char_at(self.cursor.column))
     }
+
+    // ---- cursor ----
 
     /// Set cursor position, clamping to valid bounds.
     pub fn set_cursor(&mut self, pos: Position) {
@@ -462,6 +585,18 @@ impl Buffer {
         }
     }
 
+    /// Keep the cursor on a line after lines `start..` (from 1) went.
+    fn cursor_after_removal(&mut self, start: usize) {
+        if self.is_empty() {
+            self.cursor = Position::start();
+        } else if self.cursor.line > self.lines.len() {
+            self.cursor.line = self.lines.len();
+        } else if self.cursor.line >= start {
+            self.cursor.line = start.min(self.lines.len());
+        }
+        self.clamp_column();
+    }
+
     /// Move cursor to first non-blank on current line.
     pub fn move_to_first_non_blank(&mut self) {
         if let Some(line) = self.line(self.cursor.line) {
@@ -470,20 +605,25 @@ impl Buffer {
         }
     }
 
-    /// Insert a character at the cursor position.
-    pub fn insert_char(&mut self, c: char) {
+    // ---- character edits ----
+
+    /// Make sure there is a line to type on.
+    fn ensure_a_line(&mut self) {
         if self.is_empty() {
-            self.lines.push(Line::new());
-            self.push_edit(LineEdit::Insert { after: 0, count: 1 });
+            self.splice_lines(0, 0, vec![Line::new()]);
             self.cursor = Position::new(1, 0);
         }
+    }
 
+    /// Insert a character at the cursor position.
+    pub fn insert_char(&mut self, c: char) {
+        self.ensure_a_line();
         let col = self.cursor.column;
-        let line_idx = self.cursor.line - 1;
-        if line_idx < self.lines.len() {
-            self.lines[line_idx].insert_char(col, c);
+        if self
+            .edit(self.cursor.line - 1, |l| l.insert_char(col, c))
+            .is_some()
+        {
             self.cursor.column += c.len_utf8();
-            self.modified = true;
         }
     }
 
@@ -501,54 +641,30 @@ impl Buffer {
     /// Insert a newline at the cursor, splitting the line.
     pub fn insert_newline(&mut self) {
         if self.is_empty() {
-            self.lines.push(Line::new());
-            self.lines.push(Line::new());
-            self.push_edit(LineEdit::Insert { after: 0, count: 2 });
+            self.splice_lines(0, 0, vec![Line::new(), Line::new()]);
             self.cursor = Position::new(2, 0);
-            self.modified = true;
             return;
         }
-
-        let line_idx = self.cursor.line - 1;
+        let idx = self.cursor.line - 1;
         let col = self.cursor.column;
-
-        // Split the current line
-        let new_line = self.lines[line_idx].split_off(col);
-
-        // Insert the new line after
-        self.lines.insert(line_idx + 1, new_line);
-        self.push_edit(LineEdit::Insert {
-            after: line_idx + 1,
-            count: 1,
-        });
-
-        // Move cursor to start of new line
+        let Some(tail) = self.edit(idx, |l| l.split_off(col)) else {
+            return;
+        };
+        self.splice_lines(idx + 1, idx + 1, vec![tail]);
         self.cursor.line += 1;
         self.cursor.column = 0;
-        self.modified = true;
     }
 
     /// Delete the character at the cursor.
     pub fn delete_char(&mut self) -> Option<char> {
-        if self.is_empty() {
-            return None;
-        }
-
         let col = self.cursor.column;
-        let line_idx = self.cursor.line - 1;
-        if line_idx >= self.lines.len() {
+        let idx = self.cursor.line.checked_sub(1)?;
+        if col >= self.lines.get(idx)?.line.len() {
             return None;
         }
-
-        let line_len = self.lines[line_idx].len();
-        if col < line_len {
-            let deleted = self.lines[line_idx].delete_char(col);
-            self.modified = true;
-            self.clamp_column();
-            deleted
-        } else {
-            None
-        }
+        let deleted = self.edit(idx, |l| l.delete_char(col)).flatten();
+        self.clamp_column();
+        deleted
     }
 
     /// Delete the character at the cursor and leave the column where it is,
@@ -556,84 +672,39 @@ impl Buffer {
     /// character, where `delete_char` would clamp it).
     pub fn delete_char_at_insert(&mut self) -> Option<char> {
         let col = self.cursor.column;
-        let line = self.lines.get_mut(self.cursor.line.checked_sub(1)?)?;
-        if col >= line.len() {
+        let idx = self.cursor.line.checked_sub(1)?;
+        if col >= self.lines.get(idx)?.line.len() {
             return None;
         }
-        let gone = line.delete_char(col);
-        self.modified = true;
-        gone
+        self.edit(idx, |l| l.delete_char(col)).flatten()
     }
 
     /// Delete the character before the cursor (backspace).
     pub fn delete_char_before(&mut self) -> Option<char> {
-        if self.is_empty() {
-            return None;
-        }
-
+        let idx = self.cursor.line.checked_sub(1)?;
+        let line = &self.lines.get(idx)?.line;
         if self.cursor.column > 0 {
-            // Delete within line
-            let line_idx = self.cursor.line - 1;
-            if line_idx >= self.lines.len() {
-                return None;
-            }
-
-            // Find start of previous character
-            let content = self.lines[line_idx].content().to_string();
-            let mut offset = self.cursor.column;
-            while offset > 0 && !content.is_char_boundary(offset - 1) {
-                offset -= 1;
-            }
-            offset = offset.saturating_sub(1);
+            let offset = line.prev_char_offset(self.cursor.column).unwrap_or(0);
             self.cursor.column = offset;
-            let deleted = self.lines[line_idx].delete_char(offset);
-            self.modified = true;
-            deleted
-        } else if self.cursor.line > 1 {
-            // Join with previous line
-            let current_idx = self.cursor.line - 1;
-            let current_line = self.lines.remove(current_idx);
-            self.push_edit(LineEdit::Delete {
-                start: current_idx + 1,
-                end: current_idx + 1,
+            self.edit(idx, |l| l.delete_char(offset)).flatten()
+        } else if idx > 0 {
+            // Join with the previous line, which keeps its identity.
+            let removed = self.splice_lines(idx, idx + 1, Vec::new());
+            let join_col = self.lines.get(idx - 1)?.line.len();
+            self.edit(idx - 1, |l| {
+                for r in &removed {
+                    l.join(r);
+                }
             });
-            let prev_line = &mut self.lines[current_idx - 1];
-            let join_col = prev_line.len();
-            prev_line.join(&current_line);
             self.cursor.line -= 1;
             self.cursor.column = join_col;
-            self.modified = true;
             Some('\n')
         } else {
             None
         }
     }
 
-    /// Delete a line (1-indexed).
-    pub fn delete_line(&mut self, line_num: usize) -> Option<Line> {
-        if line_num == 0 || line_num > self.lines.len() {
-            return None;
-        }
-
-        let line = self.lines.remove(line_num - 1);
-        self.push_edit(LineEdit::Delete {
-            start: line_num,
-            end: line_num,
-        });
-        self.modified = true;
-
-        // Adjust cursor
-        if self.is_empty() {
-            self.cursor = Position::start();
-        } else if self.cursor.line > self.lines.len() {
-            self.cursor.line = self.lines.len();
-            self.clamp_column();
-        } else {
-            self.clamp_column();
-        }
-
-        Some(line)
-    }
+    // ---- line edits ----
 
     /// Delete a range of lines (1-indexed, inclusive).
     pub fn delete_lines(&mut self, start: usize, end: usize) -> Vec<Line> {
@@ -642,34 +713,22 @@ impl Buffer {
         if start > end {
             return Vec::new();
         }
-
-        let deleted: Vec<Line> = self.lines.drain((start - 1)..end).collect();
-        self.push_edit(LineEdit::Delete { start, end });
-        self.modified = true;
-
-        // Adjust cursor
-        if self.is_empty() {
-            self.cursor = Position::start();
-        } else if self.cursor.line > self.lines.len() {
-            self.cursor.line = self.lines.len();
-            self.clamp_column();
-        } else if self.cursor.line >= start {
-            self.cursor.line = start.min(self.lines.len());
-            self.clamp_column();
-        }
-
+        let deleted = self.splice_lines(start - 1, end, Vec::new());
+        self.cursor_after_removal(start);
         deleted
     }
 
     /// Insert a line after the given line number (0 = before first line).
     pub fn insert_line_after(&mut self, line_num: usize, line: Line) {
         let idx = line_num.min(self.lines.len());
-        self.lines.insert(idx, line);
-        self.push_edit(LineEdit::Insert {
-            after: idx,
-            count: 1,
-        });
-        self.modified = true;
+        self.splice_lines(idx, idx, vec![line]);
+    }
+
+    /// Insert lines after the given line number (0 = before first line),
+    /// as one change.
+    pub fn insert_lines_after(&mut self, line_num: usize, lines: Vec<Line>) {
+        let idx = line_num.min(self.lines.len());
+        self.splice_lines(idx, idx, lines);
     }
 
     /// Insert an empty line below the given line number (1-indexed).
@@ -677,12 +736,7 @@ impl Buffer {
         if line_num == 0 || line_num > self.lines.len() {
             return Err(ViError::InvalidLine(line_num));
         }
-        self.lines.insert(line_num, Line::new());
-        self.push_edit(LineEdit::Insert {
-            after: line_num,
-            count: 1,
-        });
-        self.modified = true;
+        self.splice_lines(line_num, line_num, vec![Line::new()]);
         Ok(())
     }
 
@@ -691,60 +745,58 @@ impl Buffer {
         if line_num == 0 || line_num > self.lines.len() {
             return Err(ViError::InvalidLine(line_num));
         }
-        self.lines.insert(line_num - 1, Line::new());
-        self.push_edit(LineEdit::Insert {
-            after: line_num - 1,
-            count: 1,
-        });
-        self.modified = true;
+        self.splice_lines(line_num - 1, line_num - 1, vec![Line::new()]);
         Ok(())
     }
 
-    /// Append a line at the end.
-    pub fn append_line(&mut self, line: Line) {
-        let after = self.lines.len();
-        self.lines.push(line);
-        self.push_edit(LineEdit::Insert { after, count: 1 });
-        self.modified = true;
+    /// Replace a line's content.  The line stays the same line.
+    pub fn replace_line(&mut self, line_num: usize, content: &str) -> Result<()> {
+        line_num
+            .checked_sub(1)
+            .and_then(|idx| self.edit(idx, |l| l.set_content(content)))
+            .ok_or_else(|| ViError::InvalidAddress(format!("line {} out of range", line_num)))
     }
 
-    /// Replace a line's content.
-    pub fn replace_line(&mut self, line_num: usize, content: &str) -> Result<()> {
-        if let Some(line) = self.line_mut(line_num) {
-            line.set_content(content);
-            self.modified = true;
-            Ok(())
-        } else {
-            Err(ViError::InvalidAddress(format!(
-                "line {} out of range",
-                line_num
-            )))
+    /// Replace lines `start..=end` (1-indexed) with `new`.  The first line
+    /// stays the same line, as in a substitute that splits it, when both
+    /// sides have one; the rest are new.
+    pub fn replace_lines(&mut self, start: usize, end: usize, new: Vec<Line>) {
+        let start = start.max(1);
+        let end = end.min(self.lines.len());
+        let mut new = new.into_iter();
+        if start <= end {
+            if let Some(first) = new.next() {
+                self.edit(start - 1, |l| *l = first);
+                self.splice_lines(start, end, new.collect());
+                return;
+            }
         }
+        self.splice_lines(start - 1, end.max(start - 1), new.collect());
     }
 
     /// Clear the current line (make it empty).
     pub fn clear_line(&mut self) {
-        if let Some(line) = self.line_mut(self.cursor.line) {
-            line.set_content("");
-            self.cursor.column = 0;
-            self.modified = true;
+        if let Some(idx) = self.cursor.line.checked_sub(1) {
+            if self.edit(idx, Line::clear).is_some() {
+                self.cursor.column = 0;
+            }
         }
     }
 
     /// Delete from cursor to end of current line.
     pub fn delete_to_end_of_line(&mut self) -> String {
-        let cursor_line = self.cursor.line;
-        let cursor_col = self.cursor.column;
-        if let Some(line) = self.line_mut(cursor_line) {
-            let content = line.content().to_string();
-            if cursor_col < content.len() {
-                let deleted = content[cursor_col..].to_string();
-                line.set_content(&content[..cursor_col]);
-                self.modified = true;
-                return deleted;
+        let col = self.cursor.column;
+        let Some(idx) = self.cursor.line.checked_sub(1) else {
+            return String::new();
+        };
+        self.edit(idx, |l| {
+            if col < l.len() {
+                l.split_off(col).content().to_string()
+            } else {
+                String::new()
             }
-        }
-        String::new()
+        })
+        .unwrap_or_default()
     }
 
     /// Get text in a range.
@@ -758,10 +810,10 @@ impl Buffer {
                 use std::fmt::Write;
                 let start = range.start_line().max(1);
                 let end = range.end_line().min(self.lines.len());
-                self.lines[(start - 1)..end]
-                    .iter()
-                    .fold(String::new(), |mut acc, l| {
-                        writeln!(acc, "{}", l.content()).unwrap();
+                self.lines
+                    .range(start - 1, end)
+                    .fold(String::new(), |mut acc, e| {
+                        writeln!(acc, "{}", e.line.content()).unwrap();
                         acc
                     })
             }
@@ -818,46 +870,25 @@ impl Buffer {
                 self.delete_lines(range.start_line(), range.end_line());
             }
             BufferMode::Character => {
+                let first = range.start.line - 1;
                 if range.start.line == range.end.line {
-                    // Single line deletion
-                    if let Some(line) = self.line_mut(range.start.line) {
-                        let (start, end) = snap_span(line, range.start.column, range.end.column);
-                        line.delete_range(start, end);
-                        self.modified = true;
-                    }
-                } else {
-                    // Multi-line deletion
-                    let start_line_idx = range.start.line - 1;
-                    let end_line_idx = range.end.line - 1;
-
-                    // Get the parts to keep
-                    let prefix = if let Some(line) = self.lines.get(start_line_idx) {
-                        let col = line.snap_column(range.start.column.min(line.len()));
-                        line.content()[..col].to_string()
-                    } else {
-                        String::new()
-                    };
-
-                    let suffix = if let Some(line) = self.lines.get(end_line_idx) {
-                        let col = ceil_char_boundary(line.content(), range.end.column);
-                        line.content()[col..].to_string()
-                    } else {
-                        String::new()
-                    };
-
-                    // Remove the lines in range
-                    self.lines.drain(start_line_idx..=end_line_idx);
-
-                    // Insert merged line
-                    let merged = Line::from(format!("{}{}", prefix, suffix));
-                    self.lines.insert(start_line_idx, merged);
-                    self.push_edit(LineEdit::Replace {
-                        start: start_line_idx + 1,
-                        end: end_line_idx + 1,
-                        count: 1,
+                    self.edit(first, |l| {
+                        let (start, end) = snap_span(l, range.start.column, range.end.column);
+                        l.delete_range(start, end);
                     });
-
-                    self.modified = true;
+                } else {
+                    // The first line keeps its identity and takes the end
+                    // of the last; the lines from the second on go.
+                    let suffix = self.line(range.end.line).map_or(String::new(), |l| {
+                        let col = ceil_char_boundary(l.content(), range.end.column);
+                        l.content()[col..].to_string()
+                    });
+                    self.splice_lines(first + 1, range.end.line, Vec::new());
+                    self.edit(first, |l| {
+                        let col = l.snap_column(range.start.column.min(l.len()));
+                        l.split_off(col);
+                        l.push_str(&suffix);
+                    });
                 }
 
                 // Adjust cursor
@@ -874,64 +905,41 @@ impl Buffer {
         if line_num == 0 || line_num >= self.lines.len() {
             return Err(ViError::InvalidAddress("cannot join last line".to_string()));
         }
-
-        let next_line = self.lines.remove(line_num); // Remove line at line_num (0-indexed: line_num)
-        self.push_edit(LineEdit::Delete {
-            start: line_num + 1,
-            end: line_num + 1,
+        let next = self
+            .splice_lines(line_num, line_num + 1, Vec::new())
+            .pop()
+            .unwrap_or_default();
+        let join_col = self.lines.get(line_num - 1).map_or(0, |e| e.line.len());
+        self.edit(line_num - 1, |current| {
+            if add_space && !current.is_empty() && !next.is_empty() {
+                current.push(' ');
+            }
+            current.push_str(next.content().trim_start());
         });
-        let current = &mut self.lines[line_num - 1];
-
-        let join_col = current.len();
-
-        // Add space if needed
-        if add_space && !current.is_empty() && !next_line.is_empty() {
-            current.push(' ');
-        }
-
-        // Skip leading whitespace from next line
-        let next_content = next_line.content().trim_start();
-        current.push_str(next_content);
-
         self.cursor.column = join_col;
-        self.modified = true;
-
         Ok(())
     }
 
     /// Get all text as a string.
     pub fn as_text(&self) -> String {
-        if self.is_empty() {
-            String::new()
-        } else {
-            self.lines
-                .iter()
-                .map(|l| l.content())
-                .collect::<Vec<_>>()
-                .join("\n")
-                + "\n"
+        let mut text = String::new();
+        for e in self.lines.iter() {
+            text.push_str(e.line.content());
+            text.push('\n');
         }
+        text
     }
 
     /// Iterate over lines.
-    pub fn iter_lines(&self) -> impl Iterator<Item = &Line> {
-        self.lines.iter()
+    pub fn iter_lines(&self) -> impl DoubleEndedIterator<Item = &Line> {
+        self.lines.iter().map(|e| &e.line)
     }
 
-    /// Clear the buffer.
-    pub fn clear(&mut self) {
-        self.lines.clear();
-        self.push_edit(LineEdit::Reset);
-        self.cursor = Position::start();
-        self.modified = true;
-    }
-
-    /// Replace all content with new text.
-    pub fn set_text(&mut self, text: &str) {
-        self.lines = split_lines(text).map(Line::from).collect();
-        self.push_edit(LineEdit::Reset);
-        self.cursor = Position::start();
-        self.modified = true;
+    /// Lines `start..=end` (1-indexed, clamped).
+    pub fn line_range(&self, start: usize, end: usize) -> impl DoubleEndedIterator<Item = &Line> {
+        self.lines
+            .range(start.saturating_sub(1), end)
+            .map(|e| &e.line)
     }
 }
 
@@ -961,6 +969,7 @@ pub fn split_lines(text: &str) -> impl Iterator<Item = &str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::undo::GroupKind;
 
     #[test]
     fn test_empty_buffer() {
@@ -1034,10 +1043,10 @@ mod tests {
     }
 
     #[test]
-    fn test_delete_line() {
+    fn test_delete_lines() {
         let mut buf = Buffer::from_text("one\ntwo\nthree");
-        let deleted = buf.delete_line(2);
-        assert_eq!(deleted.unwrap().content(), "two");
+        let deleted = buf.delete_lines(2, 2);
+        assert_eq!(deleted[0].content(), "two");
         assert_eq!(buf.line_count(), 2);
         assert_eq!(buf.line(2).unwrap().content(), "three");
     }
@@ -1098,5 +1107,150 @@ mod tests {
 
         buf.mark_saved();
         assert!(!buf.is_modified());
+    }
+
+    fn text(buf: &Buffer) -> String {
+        buf.as_text()
+    }
+
+    #[test]
+    fn test_typing_on_a_line_is_one_record() {
+        let mut buf = Buffer::from_text("ab");
+        buf.begin_group(GroupKind::Vi);
+        for c in "xyz".chars() {
+            buf.insert_char(c);
+        }
+        buf.end_group();
+        assert_eq!(text(&buf), "xyzab\n");
+        let group = buf.history.take_undo().unwrap();
+        assert_eq!(group.splices.len(), 1);
+    }
+
+    #[test]
+    fn test_a_change_that_changes_nothing_leaves_no_record() {
+        let mut buf = Buffer::from_text("same");
+        buf.replace_line(1, "same").unwrap();
+        assert!(!buf.can_undo());
+        assert!(!buf.is_modified());
+    }
+
+    #[test]
+    fn test_undo_redo_and_the_toggle() {
+        let mut buf = Buffer::from_text("a\nb");
+        buf.delete_lines(1, 1);
+        buf.undo().unwrap();
+        assert_eq!(text(&buf), "a\nb\n");
+        buf.redo().unwrap();
+        assert_eq!(text(&buf), "b\n");
+        // `u` alternates: undo, then redo, then undo.
+        buf.undo_toggle().unwrap();
+        assert_eq!(text(&buf), "a\nb\n");
+        buf.undo_toggle().unwrap();
+        assert_eq!(text(&buf), "b\n");
+        buf.undo_toggle().unwrap();
+        assert_eq!(text(&buf), "a\nb\n");
+        assert!(buf.undo().is_err());
+    }
+
+    #[test]
+    fn test_a_new_change_clears_redo() {
+        let mut buf = Buffer::from_text("a\nb");
+        buf.delete_lines(1, 1);
+        buf.undo().unwrap();
+        buf.insert_line_after(1, Line::from("c"));
+        assert!(!buf.can_redo());
+    }
+
+    #[test]
+    fn test_undo_brings_back_the_marks_of_lines_it_restores() {
+        let mut buf = Buffer::from_text("a\nb\nc");
+        buf.set_mark(0, Position::new(2, 0));
+        buf.delete_lines(2, 2);
+        assert_eq!(buf.mark(0), None);
+        buf.undo().unwrap();
+        assert_eq!(buf.mark(0), Some(Position::new(2, 0)));
+    }
+
+    #[test]
+    fn test_a_mark_set_again_is_not_overridden_by_undo() {
+        // POSIX 95447-95448: "unless it was reset subsequent to the
+        // deletion".
+        let mut buf = Buffer::from_text("a\nb\nc");
+        buf.set_mark(0, Position::new(2, 0));
+        buf.delete_lines(2, 2);
+        buf.set_mark(0, Position::new(1, 0));
+        buf.undo().unwrap();
+        assert_eq!(buf.mark(0), Some(Position::new(1, 0)));
+    }
+
+    #[test]
+    fn test_a_moved_line_keeps_its_mark_and_undo_moves_it_back() {
+        let mut buf = Buffer::from_text("a\nb\nc\nd");
+        buf.set_mark(1, Position::new(2, 0));
+        buf.begin_group(GroupKind::Ex);
+        assert_eq!(buf.move_lines(2, 2, 4), 4);
+        buf.end_group();
+        assert_eq!(text(&buf), "a\nc\nd\nb\n");
+        assert_eq!(buf.mark(1), Some(Position::new(4, 0)));
+        buf.undo().unwrap();
+        assert_eq!(text(&buf), "a\nb\nc\nd\n");
+        assert_eq!(buf.mark(1), Some(Position::new(2, 0)));
+    }
+
+    #[test]
+    fn test_an_edited_line_keeps_its_mark() {
+        let mut buf = Buffer::from_text("a\nb");
+        buf.set_mark(2, Position::new(2, 0));
+        buf.replace_lines(2, 2, vec![Line::from("x"), Line::from("y")]);
+        buf.insert_line_after(0, Line::from("top"));
+        assert_eq!(buf.mark(2), Some(Position::new(3, 0)));
+    }
+
+    #[test]
+    fn test_line_of_finds_a_line_by_identity() {
+        let mut buf = Buffer::from_text("a\nb\nc");
+        let id = buf.line_id(3).unwrap();
+        buf.insert_line_after(0, Line::from("z"));
+        assert_eq!(buf.line_of(id, 1), Some(4));
+        assert!(buf.track_gone());
+        assert!(!buf.track_gone());
+        buf.delete_lines(4, 4);
+        assert_eq!(buf.line_of(id, 4), None);
+        buf.untrack_gone();
+    }
+
+    #[test]
+    fn test_undo_cursor_follows_the_change() {
+        // Lines put back: the first of them.
+        let mut buf = Buffer::from_text("a\nb\nc\nd");
+        buf.delete_lines(2, 3);
+        buf.set_line(1);
+        let report = buf.undo().unwrap();
+        assert_eq!(report.line, 2);
+        assert_eq!(buf.cursor().line, 2);
+
+        // Lines taken out: the line before them.
+        let mut buf = Buffer::from_text("a\nb");
+        buf.insert_line_after(1, Line::from("new"));
+        assert_eq!(buf.undo().unwrap().line, 1);
+
+        // One line changed in place: the first column that differs.
+        let mut buf = Buffer::from_text("abcdef");
+        buf.replace_line(1, "abXdef").unwrap();
+        let report = buf.undo().unwrap();
+        assert_eq!(report.changed_column, Some(2));
+        assert_eq!(buf.cursor(), Position::new(1, 2));
+    }
+
+    #[test]
+    fn test_text_input_undo_keeps_the_entry_column() {
+        let mut buf = Buffer::from_text("  abc def");
+        buf.set_column(6);
+        buf.begin_group(GroupKind::TextInput { keep_column: true });
+        buf.insert_line_below(1).unwrap();
+        buf.end_group();
+        buf.set_line(2);
+        buf.undo().unwrap();
+        assert_eq!(buf.cursor(), Position::new(1, 6));
     }
 }

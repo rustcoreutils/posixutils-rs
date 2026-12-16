@@ -101,6 +101,7 @@ impl ShellExecutor {
     ///
     /// This is used for `:!command` - execute and display output.
     pub fn execute(&mut self, command: &str) -> Result<ShellOutput> {
+        let _stop = crate::signals::StopDefault::new();
         let (expanded, _) = self.expand_command(command)?;
         Self::validate_command(&expanded)?;
 
@@ -127,6 +128,7 @@ impl ShellExecutor {
     ///
     /// This is used for `:r !command` - read output into buffer.
     pub fn execute_capture(&mut self, command: &str) -> Result<ShellOutput> {
+        let _stop = crate::signals::StopDefault::new();
         let (expanded, _) = self.expand_command(command)?;
         Self::validate_command(&expanded)?;
 
@@ -176,6 +178,7 @@ impl ShellExecutor {
     ///
     /// This is used for `:[range]!command` - filter lines through command.
     pub fn filter(&mut self, command: &str, input: &str) -> Result<ShellOutput> {
+        let _stop = crate::signals::StopDefault::new();
         let (expanded, _) = self.expand_command(command)?;
         Self::validate_command(&expanded)?;
 
@@ -255,6 +258,7 @@ impl ShellExecutor {
     ///
     /// This is used for `:w !command` - write buffer to command.
     pub fn write_to(&mut self, command: &str, input: &str) -> Result<ShellOutput> {
+        let _stop = crate::signals::StopDefault::new();
         let (expanded, _) = self.expand_command(command)?;
         Self::validate_command(&expanded)?;
 
@@ -293,6 +297,7 @@ impl ShellExecutor {
     ///
     /// This is used for `:shell` - spawn interactive shell.
     pub fn interactive(&mut self) -> Result<ShellOutput> {
+        let _stop = crate::signals::StopDefault::new();
         // An interactive shell needs a terminal to be interactive *with*.
         // Started without one it inherits the editor's piped stdin, competes
         // for the controlling terminal and stops -- which reads as the editor

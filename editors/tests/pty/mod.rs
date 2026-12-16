@@ -507,6 +507,23 @@ fn test_pty_vi_split_cursor_key_is_one_key() {
     assert_eq!(std::fs::read_to_string(&path).unwrap(), "XYa\n");
 }
 
+/// `^V` takes the next key literally, the interrupt and suspend
+/// characters too (POSIX vi `<control>-V`): with them signals, a `^V`
+/// before them must still insert them.
+#[test]
+fn test_pty_vi_literal_next_takes_signal_characters() {
+    let (_td, path) = fixture("lit.txt", "a\n");
+    let mut vi = ViPtySession::new(&path, 25, 80);
+    vi.sleep_ms(500);
+    for key in ["i", "\x16", "\x03", "\x16", "\x1a", "\x1b"] {
+        vi.keys(key);
+        vi.sleep_ms(100);
+    }
+    vi.keys(":wq\r");
+    assert!(vi.wait());
+    assert_eq!(std::fs::read(&path).unwrap(), b"\x03\x1aa\n");
+}
+
 /// Test: ^C in command mode discards the partial command (count).
 #[test]
 fn test_pty_vi_interrupt_cancels_count() {

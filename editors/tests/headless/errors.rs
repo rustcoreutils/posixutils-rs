@@ -139,3 +139,33 @@ fn test_interrupt_discards_the_partial_command() {
     editor.execute_keys("dd");
     assert_eq!(editor.get_buffer_text(), "b\nc\n");
 }
+
+/// A `!` filter abandoned on the colon line -- by interrupt, <ESC> or
+/// erasing the prompt -- leaves no range behind for a later `:!` to
+/// filter.
+#[test]
+fn test_an_abandoned_filter_leaves_no_range_behind() {
+    // `!!` leaves `!` on the line, so erasing the prompt takes two.
+    for abandon in ["\x03", "\x1b", "\x7f\x7f"] {
+        let mut editor = Editor::new_headless();
+        editor.set_buffer_text("a\nb");
+        editor.execute_keys(&format!("!!{abandon}"));
+        assert_eq!(editor.get_mode(), Mode::Command, "after {abandon:?}");
+        editor.execute_keys(":!true\r");
+        assert_eq!(editor.get_buffer_text(), "a\nb\n", "after {abandon:?}");
+    }
+}
+
+/// `C` with a count on an empty line changes to the end of a later line.
+#[test]
+fn test_counted_change_to_end_from_an_empty_line() {
+    let mut editor = Editor::new_headless();
+    editor.set_buffer_text("\nfoo\nbar");
+    editor.execute_keys("2CX\x1b");
+    assert_eq!(editor.get_buffer_text(), "X\nbar\n");
+
+    let mut editor = Editor::new_headless();
+    editor.set_buffer_text("\nfoo");
+    editor.execute_keys("CX\x1b");
+    assert_eq!(editor.get_buffer_text(), "X\nfoo\n");
+}

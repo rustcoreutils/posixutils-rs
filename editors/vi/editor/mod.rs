@@ -1231,6 +1231,16 @@ impl Editor {
         while !self.should_quit && !self.ex_standalone_mode {
             self.refresh_screen()?;
 
+            // After `^V` the next key is taken literally, the interrupt and
+            // suspend characters too (POSIX vi `<control>-V`), so for that
+            // one key they are not signals.
+            let literal = self.ex_pending_literal
+                || self
+                    .insert_state
+                    .as_ref()
+                    .is_some_and(|s| s.pending_literal);
+            self.terminal.set_signal_keys(!literal)?;
+
             match reader.read_key() {
                 Ok(key) => self.handle_key(key),
                 // A signal interrupted the read: service it and redraw.
@@ -1272,7 +1282,7 @@ impl Editor {
         }
         if take(&SIGCONT_RECEIVED) {
             // Resumed from job-control stop: re-establish terminal state.
-            self.terminal.enable_raw_mode()?;
+            self.terminal.reassert_raw_mode()?;
             self.terminal.enter_alternate_screen()?;
             self.terminal.refresh_size()?;
             handled = true;
@@ -1314,16 +1324,22 @@ impl Editor {
                     self.set_error(&e.to_string());
                 }
             }
-            Mode::Ex => {
-                self.ex_input.clear();
-                self.ex_pending_literal = false;
-                self.pending_search_op = None;
-                self.ex_prompt = ':';
-                self.mode = Mode::Command;
-            }
+            Mode::Ex => self.abandon_colon_line(),
             _ => self.parser.reset(),
         }
         let _ = self.terminal.bell();
+    }
+
+    /// Leave the colon or search line without running it, and drop all
+    /// that the command which opened it left waiting for it: the operator
+    /// of a search motion, the range of a `!` filter.
+    fn abandon_colon_line(&mut self) {
+        self.ex_input.clear();
+        self.ex_pending_literal = false;
+        self.pending_search_op = None;
+        self.pending_filter = None;
+        self.ex_prompt = ':';
+        self.mode = Mode::Command;
     }
 
     /// An error if an interrupt has come: a long command polls this, so the
@@ -2068,13 +2084,7 @@ impl Editor {
                     self.mode = Mode::Ex;
                 }
             }
-            Key::Escape => {
-                self.ex_input.clear();
-                self.ex_pending_literal = false;
-                self.pending_search_op = None;
-                self.ex_prompt = ':';
-                self.mode = Mode::Command;
-            }
+            Key::Escape => self.abandon_colon_line(),
             Key::Backspace | Key::Delete => {
                 // Erasing the prompt itself -- nothing for `:`, the `/` or
                 // `?` a search line starts with -- leaves the line.
@@ -2084,10 +2094,7 @@ impl Editor {
                     self.ex_input.chars().count() <= 1
                 };
                 if at_prompt {
-                    self.ex_input.clear();
-                    self.pending_search_op = None;
-                    self.ex_prompt = ':';
-                    self.mode = Mode::Command;
+                    self.abandon_colon_line();
                 } else {
                     // A quoted character is two chars in the buffer but one
                     // keystroke to the user, so erase both.
@@ -2946,13 +2953,14 @@ impl Editor {
                 } else {
                     self.execute_motion(mot)
                 };
-                // `c$` (so `C`) on an empty line has no region, and still
-                // changes it: text input begins where it stands.
+                // `c$` (so `C`) on an empty line, with no count to take it
+                // to later lines, has no region, and still changes the
+                // line: text input begins where it stands.
                 let empty_line = self
                     .buffer
                     .line(self.buffer.cursor().line)
                     .is_none_or(|l| l.is_empty());
-                if mot.motion == '$' && empty_line {
+                if mot.motion == '$' && empty_line && res.is_err() {
                     self.enter_insert(InsertKind::Change);
                 } else if let Some(range) = self.operator_region(start, mot, res)? {
                     let result =

@@ -166,27 +166,111 @@ pub fn install_visual_handlers() {
     install(libc::SIGWINCH, handle_sigwinch);
     install(libc::SIGCONT, handle_sigcont);
     install(libc::SIGINT, handle_sigint);
-    // A stop is serviced by the editor, which puts the terminal back first.
-    install(libc::SIGTSTP, handle_sigtstp);
+}
+
+/// Whether vi catches the stop signal, to put the terminal back before it
+/// stops: while the terminal is raw (see `Terminal::enable_raw_mode`), and
+/// only then.  With the terminal as the user had it, ex mode and `:!`
+/// commands stop by the default action, with nothing to put back.
+pub fn catch_stop(on: bool) {
+    if on {
+        install(libc::SIGTSTP, handle_sigtstp);
+    } else {
+        // SAFETY: sigaction with a default-action record.
+        unsafe {
+            let dfl = default_action();
+            libc::sigaction(libc::SIGTSTP, &dfl, std::ptr::null_mut());
+        }
+    }
+}
+
+/// A `sigaction` record for the default action.
+fn default_action() -> libc::sigaction {
+    // SAFETY: an all-zero sigaction is a valid value, and its mask is then
+    // set empty through the API.
+    unsafe {
+        let mut dfl: libc::sigaction = std::mem::zeroed();
+        dfl.sa_sigaction = libc::SIG_DFL;
+        libc::sigemptyset(&mut dfl.sa_mask);
+        dfl
+    }
+}
+
+/// While one of these lives, the stop signal takes its default action.
+///
+/// Held while vi waits for a child.  The suspend character stops the whole
+/// foreground group, the child too; caught, it would leave vi blocked in
+/// `wait` for a child that never ends, and the shell never given the
+/// terminal back.  By default, vi stops with the child, and both are
+/// continued together.
+pub struct StopDefault {
+    old: libc::sigaction,
+}
+
+impl StopDefault {
+    pub fn new() -> Self {
+        let dfl = default_action();
+        // SAFETY: an all-zero sigaction is a valid value to read into.
+        let mut old: libc::sigaction = unsafe { std::mem::zeroed() };
+        // SAFETY: sigaction with valid records.
+        unsafe { libc::sigaction(libc::SIGTSTP, &dfl, &mut old) };
+        Self { old }
+    }
+}
+
+impl Default for StopDefault {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Drop for StopDefault {
+    fn drop(&mut self) {
+        // SAFETY: restores the record read in `new`.
+        unsafe { libc::sigaction(libc::SIGTSTP, &self.old, std::ptr::null_mut()) };
+    }
 }
 
 /// Stop this process's group now, as the suspend character does, and
 /// return once it is continued.  The stop signal's own handler, if any, is
 /// set aside for the duration, so it stops rather than being caught.
 pub fn stop_now() {
-    // SAFETY: sigaction and kill on this process's own group.
-    unsafe {
-        let mut dfl: libc::sigaction = std::mem::zeroed();
-        dfl.sa_sigaction = libc::SIG_DFL;
-        libc::sigemptyset(&mut dfl.sa_mask);
-        let mut old: libc::sigaction = std::mem::zeroed();
-        libc::sigaction(libc::SIGTSTP, &dfl, &mut old);
-        libc::kill(0, libc::SIGTSTP);
-        libc::sigaction(libc::SIGTSTP, &old, std::ptr::null_mut());
-    }
+    let _stop = StopDefault::new();
+    // SAFETY: kill on this process's own group.
+    unsafe { libc::kill(0, libc::SIGTSTP) };
 }
 
 /// Atomically read and clear a signal flag.
 pub fn take(flag: &AtomicBool) -> bool {
     flag.swap(false, Ordering::SeqCst)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn stop_disposition() -> libc::sighandler_t {
+        // SAFETY: a query only; `old` is written by the call.
+        unsafe {
+            let mut old: libc::sigaction = std::mem::zeroed();
+            libc::sigaction(libc::SIGTSTP, std::ptr::null(), &mut old);
+            old.sa_sigaction
+        }
+    }
+
+    /// The stop signal is caught only while vi asks (raw mode), and takes
+    /// its default action while a `StopDefault` lives, as during a child.
+    #[test]
+    fn test_stop_is_caught_only_when_asked() {
+        let caught = handle_sigtstp as extern "C" fn(libc::c_int) as libc::sighandler_t;
+        catch_stop(true);
+        assert_eq!(stop_disposition(), caught);
+        {
+            let _stop = StopDefault::new();
+            assert_eq!(stop_disposition(), libc::SIG_DFL);
+        }
+        assert_eq!(stop_disposition(), caught);
+        catch_stop(false);
+        assert_eq!(stop_disposition(), libc::SIG_DFL);
+    }
 }

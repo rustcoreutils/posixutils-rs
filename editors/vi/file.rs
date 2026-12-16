@@ -337,6 +337,7 @@ pub fn write_shell_input(
     use std::io::Write as IoWrite;
     use std::process::{Command, Stdio};
 
+    let _stop = crate::signals::StopDefault::new();
     let mut child = Command::new("sh")
         .arg("-c")
         .arg(command)

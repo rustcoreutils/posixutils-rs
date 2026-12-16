@@ -13,8 +13,8 @@ use crate::error::{Result, ViError};
 use std::io::{self, Write};
 use std::os::unix::io::AsRawFd;
 use termios::{
-    tcsetattr, Termios, ECHO, ICANON, ICRNL, IEXTEN, ISIG, IXON, OPOST, TCSAFLUSH, VMIN, VQUIT,
-    VTIME,
+    tcsetattr, Termios, ECHO, ICANON, ICRNL, IEXTEN, ISIG, IXON, OPOST, TCSAFLUSH, TCSANOW, VMIN,
+    VQUIT, VTIME,
 };
 
 /// Terminal size.
@@ -40,6 +40,10 @@ pub struct Terminal {
     size: TerminalSize,
     /// Whether raw mode is enabled.
     raw_mode: bool,
+    /// Whether, in raw mode, the interrupt and suspend characters are
+    /// signals; off for the one key after a `^V`, which takes them
+    /// literally.
+    signal_keys: bool,
 }
 
 impl Terminal {
@@ -50,6 +54,7 @@ impl Terminal {
             original_termios: None,
             size,
             raw_mode: false,
+            signal_keys: true,
         })
     }
 
@@ -60,6 +65,7 @@ impl Terminal {
             original_termios: None,
             size: TerminalSize::default(),
             raw_mode: false,
+            signal_keys: true,
         }
     }
 
@@ -127,11 +133,48 @@ impl Terminal {
         let original = Termios::from_fd(stdin_fd).map_err(ViError::Io)?;
 
         self.original_termios = Some(original);
-
-        let raw = Self::raw_termios(original);
-        tcsetattr(stdin_fd, TCSAFLUSH, &raw).map_err(ViError::Io)?;
+        self.apply_raw(TCSAFLUSH)?;
 
         self.raw_mode = true;
+        crate::signals::catch_stop(true);
+        Ok(())
+    }
+
+    /// Set the terminal to vi's raw settings, as `signal_keys` has them,
+    /// `when` as `tcsetattr` takes it.
+    fn apply_raw(&self, when: libc::c_int) -> Result<()> {
+        let Some(original) = self.original_termios else {
+            return Ok(());
+        };
+        let mut raw = Self::raw_termios(original);
+        if !self.signal_keys {
+            raw.c_lflag &= !ISIG;
+        }
+        tcsetattr(io::stdin().as_raw_fd(), when, &raw).map_err(ViError::Io)
+    }
+
+    /// Set vi's raw settings again, after a stop: whatever had the terminal
+    /// in the meantime may have changed them.
+    pub fn reassert_raw_mode(&mut self) -> Result<()> {
+        if self.raw_mode {
+            self.apply_raw(TCSANOW)?;
+            crate::signals::catch_stop(true);
+            Ok(())
+        } else {
+            self.enable_raw_mode()
+        }
+    }
+
+    /// Whether the interrupt and suspend characters are signals (`on`) or
+    /// keys like any other.  Typeahead is kept.
+    pub fn set_signal_keys(&mut self, on: bool) -> Result<()> {
+        if self.signal_keys == on {
+            return Ok(());
+        }
+        self.signal_keys = on;
+        if self.raw_mode {
+            self.apply_raw(TCSANOW)?;
+        }
         Ok(())
     }
 
@@ -156,6 +199,7 @@ impl Terminal {
         }
 
         self.raw_mode = false;
+        crate::signals::catch_stop(false);
         Ok(())
     }
 
@@ -356,6 +400,7 @@ impl Default for Terminal {
             original_termios: None,
             size: TerminalSize::default(),
             raw_mode: false,
+            signal_keys: true,
         })
     }
 }

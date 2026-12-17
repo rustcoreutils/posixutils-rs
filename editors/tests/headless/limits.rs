@@ -96,3 +96,21 @@ fn test_a_deleted_lines_mark_is_found_gone_at_once() {
     e.execute_keys("u1G'a");
     assert_eq!(e.get_cursor().line, 500_000);
 }
+
+/// A motion costs the distance it moves, not the length of the line: deep
+/// in a long line, keys that move a character or a word are instant.
+#[test]
+fn test_motions_deep_in_a_long_line_cost_the_distance() {
+    let mut e = editor(&format!("{}\n", "ab ".repeat(700_000)));
+    e.execute_keys("1000000l");
+    let start = Instant::now();
+    for _ in 0..200 {
+        e.execute_keys("lhwbeWBEfaFa");
+    }
+    assert_eq!(e.get_cursor().column, 999_999);
+    assert!(
+        start.elapsed() < Duration::from_secs(2),
+        "took {:?}",
+        start.elapsed()
+    );
+}

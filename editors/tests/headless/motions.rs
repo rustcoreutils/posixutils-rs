@@ -30,6 +30,25 @@ fn text(text: &str, keys: &str) -> String {
     run(text, keys).0
 }
 
+/// `B` at the start of a line goes back to the last bigword of a line
+/// before it, over blank lines.
+#[test]
+fn test_bigword_back_from_a_line_start() {
+    assert_eq!(at("a.b c.d\nx\n", "jB"), (1, 4));
+    assert_eq!(at("a.b c.d\n\n  \nx\n", "GB"), (1, 4));
+    assert_eq!(at("x\n", "B"), (1, 0));
+}
+
+/// `b`, `e`, `E` and `)` over multi-byte text land on character starts.
+#[test]
+fn test_word_motions_over_multibyte_text() {
+    assert_eq!(at("\u{e9}t\u{e9} \u{e9}t\u{e9}\n", "$b"), (1, 6));
+    assert_eq!(at("\u{e9}t\u{e9} \u{e9}t\u{e9}\n", "e"), (1, 3));
+    assert_eq!(at("\u{e9}t\u{e9} \u{e9}t\u{e9}\n", "ee"), (1, 9));
+    assert_eq!(at("\u{e9}t\u{e9} \u{e9}t\u{e9}\n", "EE"), (1, 9));
+    assert_eq!(at("x\n\u{e9}\u{e9}\u{e9}\n", ")"), (2, 4));
+}
+
 #[test]
 fn test_bigword_commands() {
     assert_eq!(at("a.b c.d e\n", "W"), (1, 4));

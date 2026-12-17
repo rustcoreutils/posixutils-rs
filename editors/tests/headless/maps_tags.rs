@@ -234,6 +234,20 @@ fn test_ctrl_bracket_pushes_the_tag_stack() {
     assert_eq!(editor.get_cursor().line, 1, ":pop undid the ^] jump");
 }
 
+/// `^]` takes the word the cursor is on, its place a byte offset: after a
+/// multi-byte character it is still the word under the cursor.
+#[test]
+fn test_ctrl_bracket_reads_the_word_after_multibyte_text() {
+    let (dir, a, _b) = tag_fixture();
+    let mut editor = Editor::new_headless();
+    set_tags_option(&mut editor, dir.path());
+    editor.open(&a).unwrap();
+    editor.execute_keys("1Gcc\u{e9}\u{e9} local\x1b");
+    editor.execute_keys("0w");
+    editor.execute_keys("\x1d"); // ^]
+    assert_eq!(editor.get_cursor().line, 3, "^] jumped to the definition");
+}
+
 /// A tag that is not in the tags file moves nothing, so it must not push --
 /// otherwise a later `:pop` would "return" to a place we never left.
 #[test]

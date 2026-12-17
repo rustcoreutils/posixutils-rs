@@ -13,7 +13,7 @@ use super::text_object::{
     next_bigword_end, next_bigword_start, next_word_end, next_word_start, prev_bigword_start,
     prev_word_start,
 };
-use crate::buffer::{char_index_at_byte, Buffer, BufferMode, Position, Range};
+use crate::buffer::{Buffer, BufferMode, Position, Range};
 use crate::error::{Result, ViError};
 
 /// How an operator's region relates to the motion's endpoints.
@@ -95,12 +95,7 @@ pub fn move_left(buffer: &Buffer, count: usize) -> Result<MotionResult> {
     }
 
     let line = buffer.line(pos.line).ok_or(ViError::EmptyBuffer)?;
-    let content = line.content();
-    let chars: Vec<(usize, char)> = content.char_indices().collect();
-
-    let current_idx = char_index_at_byte(content, pos.column);
-    let new_idx = current_idx.saturating_sub(count);
-    let new_col = chars.get(new_idx).map(|(idx, _)| *idx).unwrap_or(0);
+    let new_col = line.chars_back(pos.column, count.max(1));
 
     let new_pos = Position::new(pos.line, new_col);
     let range = Range::chars(
@@ -120,16 +115,12 @@ pub fn move_right(buffer: &Buffer, count: usize) -> Result<MotionResult> {
         return Err(ViError::MotionFailed("Empty line".to_string()));
     }
 
-    let content = line.content();
-    let chars: Vec<(usize, char)> = content.char_indices().collect();
-
-    let current_idx = char_index_at_byte(content, pos.column);
-    if current_idx + 1 >= chars.len() {
+    // Up to `count` characters on, but no further than the last.
+    let last = line.last_char_offset();
+    if pos.column >= last {
         return Err(ViError::MotionFailed("Already at end of line".to_string()));
     }
-
-    let new_idx = (current_idx + count).min(chars.len() - 1);
-    let new_col = chars[new_idx].0;
+    let new_col = line.chars_forward(pos.column, count.max(1)).min(last);
 
     let new_pos = Position::new(pos.line, new_col);
     let range = Range::chars(pos, new_pos);
@@ -382,10 +373,7 @@ fn sentence_starts(buffer: &Buffer) -> Vec<Position> {
 /// Position of the last character in the buffer (for end-of-buffer clamping).
 fn buffer_end(buffer: &Buffer) -> Position {
     let last = buffer.line_count().max(1);
-    let col = buffer
-        .line(last)
-        .map(|l| l.content().chars().count().saturating_sub(1))
-        .unwrap_or(0);
+    let col = buffer.line(last).map(|l| l.last_char_offset()).unwrap_or(0);
     Position::new(last, col)
 }
 
@@ -586,23 +574,14 @@ pub fn find_char_backward(buffer: &Buffer, c: char, count: usize) -> Result<Moti
         return Err(ViError::MotionFailed(format!("'{}' not found", c)));
     }
 
-    let chars: Vec<(usize, char)> = content[..pos.column].char_indices().collect();
-    let mut found = 0;
-    let mut result_col = 0;
-
-    for (byte_idx, ch) in chars.iter().rev() {
-        if *ch == c {
-            found += 1;
-            if found == count {
-                result_col = *byte_idx;
-                break;
-            }
-        }
-    }
-
-    if found < count {
+    let Some((result_col, _)) = content[..pos.column]
+        .char_indices()
+        .rev()
+        .filter(|&(_, ch)| ch == c)
+        .nth(count.max(1) - 1)
+    else {
         return Err(ViError::MotionFailed(format!("'{}' not found", c)));
-    }
+    };
 
     let new_pos = Position::new(pos.line, result_col);
     let range = Range::chars(new_pos, pos);
@@ -617,15 +596,9 @@ pub fn till_char_forward(buffer: &Buffer, c: char, count: usize) -> Result<Motio
     let line = buffer
         .line(result.position.line)
         .ok_or(ViError::EmptyBuffer)?;
-    let content = line.content();
-    let chars: Vec<(usize, char)> = content.char_indices().collect();
-
-    let idx = char_index_at_byte(content, result.position.column);
-    if idx == 0 {
+    let Some(new_col) = line.prev_char_offset(result.position.column) else {
         return Err(ViError::MotionFailed("Character at cursor".to_string()));
-    }
-
-    let new_col = chars[idx - 1].0;
+    };
     let new_pos = Position::new(result.position.line, new_col);
     let range = Range::chars(buffer.cursor(), new_pos);
 
@@ -642,17 +615,14 @@ pub fn till_char_backward(buffer: &Buffer, c: char, count: usize) -> Result<Moti
     let line = buffer
         .line(result.position.line)
         .ok_or(ViError::EmptyBuffer)?;
-    let content = line.content();
-    let chars: Vec<(usize, char)> = content.char_indices().collect();
-
-    let idx = char_index_at_byte(content, result.position.column);
-    if idx + 1 >= chars.len() {
-        return Err(ViError::MotionFailed(
-            "No character after found".to_string(),
-        ));
-    }
-
-    let new_col = chars[idx + 1].0;
+    let new_col = match line.next_char_offset(result.position.column) {
+        Some(next) if next < line.len() => next,
+        _ => {
+            return Err(ViError::MotionFailed(
+                "No character after found".to_string(),
+            ))
+        }
+    };
     let new_pos = Position::new(result.position.line, new_col);
     let range = Range::chars(new_pos, buffer.cursor());
 
@@ -771,17 +741,15 @@ pub fn find_matching_bracket(buffer: &Buffer) -> Result<MotionResult> {
             } else {
                 content.len()
             };
-            let chars: Vec<(usize, char)> = content[..search_end].char_indices().collect();
-
-            for (byte_idx, c) in chars.iter().rev() {
-                if *c == close {
+            for (byte_idx, c) in content[..search_end].char_indices().rev() {
+                if c == close {
                     count -= 1;
                     if count == 0 {
-                        let new_pos = Position::new(line_num, *byte_idx);
+                        let new_pos = Position::new(line_num, byte_idx);
                         let range = Range::chars(new_pos, Position::new(pos.line, start_col));
                         return Ok(MotionResult::with_range(new_pos, range).inclusive());
                     }
-                } else if *c == open {
+                } else if c == open {
                     count += 1;
                 }
             }

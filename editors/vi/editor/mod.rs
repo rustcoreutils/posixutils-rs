@@ -2632,11 +2632,11 @@ impl Editor {
                     // `3rZ` changed one character rather than three.
                     let line = self.buffer.cursor().line;
                     let start = self.buffer.cursor().column;
+                    // Counted only as far as `count`.
                     let remaining = self
                         .buffer
                         .line(line)
-                        .map(|l| l.content()[start..].chars().count())
-                        .unwrap_or(0);
+                        .map_or(0, |l| l.content()[start..].chars().take(count).count());
                     // POSIX: a count larger than the characters left on the
                     // line is an error, and the line is unchanged.
                     if count > remaining {
@@ -6151,29 +6151,23 @@ impl Editor {
             return None;
         }
 
-        // Boundary-correct: `len() - 1` lands inside a trailing multi-byte
-        // character.
+        // The run of word characters the cursor is on, scanned out from it.
         let col = cursor.column.min(line.last_char_offset());
-        let chars: Vec<char> = content.chars().collect();
-
-        // Check if cursor is on a word character
-        if col >= chars.len() || !chars[col].is_alphanumeric() && chars[col] != '_' {
+        let word = |c: char| c.is_alphanumeric() || c == '_';
+        if !content[col..].chars().next().is_some_and(word) {
             return None;
         }
-
-        // Find start of word
-        let mut start = col;
-        while start > 0 && (chars[start - 1].is_alphanumeric() || chars[start - 1] == '_') {
-            start -= 1;
-        }
-
-        // Find end of word
-        let mut end = col;
-        while end < chars.len() && (chars[end].is_alphanumeric() || chars[end] == '_') {
-            end += 1;
-        }
-
-        Some(chars[start..end].iter().collect())
+        let start = content[..col]
+            .char_indices()
+            .rev()
+            .take_while(|&(_, c)| word(c))
+            .last()
+            .map_or(col, |(b, _)| b);
+        let end = content[col..]
+            .char_indices()
+            .find(|&(_, c)| !word(c))
+            .map_or(content.len(), |(b, _)| col + b);
+        Some(content[start..end].to_string())
     }
 
     /// Go to tag.

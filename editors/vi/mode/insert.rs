@@ -15,9 +15,7 @@
 //! - Cursor positioning based on insert kind
 
 use super::mode::InsertKind;
-use crate::buffer::{
-    char_index_at_byte, display_col, leading_blank_width, render_indent, Buffer, Position, Range,
-};
+use crate::buffer::{display_col, leading_blank_width, render_indent, Buffer, Position, Range};
 use crate::error::{Result, ViError};
 use crate::input::Key;
 use crate::options::Options;
@@ -166,17 +164,9 @@ pub fn enter_insert_mode(
             // 'a' - Append after cursor
             if let Some(line) = buffer.line(pos.line) {
                 if !line.is_empty() {
-                    let content = line.content();
-                    let chars: Vec<(usize, char)> = content.char_indices().collect();
-                    let idx = char_index_at_byte(content, pos.column);
-
-                    // Move one position forward if not at end
-                    if idx + 1 < chars.len() {
-                        buffer.set_column_for_insert(chars[idx + 1].0);
-                    } else {
-                        // At end of line, put cursor after last char
-                        buffer.set_column_for_insert(content.len());
-                    }
+                    // After the cursor's character: the next, or the end.
+                    let after = line.next_char_offset(pos.column).unwrap_or(line.len());
+                    buffer.set_column_for_insert(after);
                     state.return_column = Some(pos.column);
                 }
             }
@@ -497,39 +487,24 @@ fn delete_word_before(buffer: &mut Buffer, state: &mut InsertState) {
         Some(l) => l,
         None => return,
     };
-    let content = line.content().to_string();
-
-    // Find start of word before cursor
-    let chars: Vec<(usize, char)> = content[..pos.column].char_indices().collect();
-    if chars.is_empty() {
-        return;
-    }
-
-    let mut idx = chars.len() - 1;
-
-    // Skip trailing blanks
-    while idx > 0 && (chars[idx].1 == ' ' || chars[idx].1 == '\t') {
-        idx -= 1;
-    }
-
-    // Skip word characters
-    let is_word = chars[idx].1.is_alphanumeric() || chars[idx].1 == '_';
-    while idx > 0 {
-        let prev = chars[idx - 1].1;
-        if is_word && !(prev.is_alphanumeric() || prev == '_') {
-            break;
+    // The word before the cursor, and the blanks after it: scanned back from
+    // the cursor only as far as the word goes.
+    let before = &line.content()[..pos.column];
+    let blank = |c: char| c == ' ' || c == '\t';
+    let word = |c: char| c.is_alphanumeric() || c == '_';
+    let mut start = 0;
+    if let Some((b, c)) = before.char_indices().rev().find(|&(_, c)| !blank(c)) {
+        start = b;
+        for (b, d) in before[..b].char_indices().rev() {
+            if word(c) != word(d) || blank(d) {
+                break;
+            }
+            start = b;
         }
-        if !is_word && (prev.is_alphanumeric() || prev == '_' || prev == ' ' || prev == '\t') {
-            break;
-        }
-        idx -= 1;
     }
 
-    // `delete_char_before` removes one *character*, so the loop bound has to
-    // be a character count.  The byte distance back to `chars[idx].0`, which
-    // this used before, over-deletes on multi-byte text and can run off the
-    // line.
-    let delete_count = chars.len() - idx;
+    // A character count: `erase_one` removes one character.
+    let delete_count = before[start..].chars().count();
 
     // Erase the characters, one at a time so an `R` gets each original
     // back, and never past where input began.  `set_column_for_insert`, not

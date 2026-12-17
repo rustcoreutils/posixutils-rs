@@ -1615,20 +1615,18 @@ fn test_pty_vi_cursor_deep_in_a_tall_line_is_shown() {
     assert!(after, "the cursor's part of the line was not shown");
 }
 
-/// Drawing costs the screen, not the line: on a line far longer than the
-/// screen, each key's redraw comes as fast as on a short one.
-#[test]
-fn test_pty_vi_a_huge_line_draws_only_what_shows() {
-    let (td, path) = fixture("huge.txt", &format!("{}\n", "a".repeat(20_000_000)));
+/// Twenty `l` keys on a file of one line `len` bytes long: the time from
+/// each key until its redraw has come, in all and each in ms.
+fn redraw_times(name: &str, len: usize) -> (Duration, Vec<u128>) {
+    let (td, path) = fixture(name, &format!("{}\n", "a".repeat(len)));
     let mut vi = ViPtySession::with_tmpdir(&path, td.path());
     // Loading takes as long as the machine needs: time the keys only once
     // the file's name is shown, which comes after it.
     let start = std::time::Instant::now();
-    while !vi.shown("huge.txt") && start.elapsed() < Duration::from_secs(30) {
+    while !vi.shown(name) && start.elapsed() < Duration::from_secs(30) {
         thread::sleep(Duration::from_millis(10));
     }
     vi.sleep_ms(100);
-    // Each key, then the time until its redraw has come.
     let mut waited = Duration::ZERO;
     let mut each = Vec::new();
     for _ in 0..20 {
@@ -1646,8 +1644,20 @@ fn test_pty_vi_a_huge_line_draws_only_what_shows() {
     }
     vi.keys(":q\r");
     assert!(vi.wait());
+    (waited, each)
+}
+
+/// Drawing costs the screen, not the line: on a line far longer than the
+/// screen, each key's redraw comes about as fast as on a short one.  The
+/// short line, timed the same way in the same run, is the measure: how long
+/// a key takes to come back through a pty is the machine's, not vi's.
+#[test]
+fn test_pty_vi_a_huge_line_draws_only_what_shows() {
+    let (short, short_each) = redraw_times("short.txt", 100);
+    let (huge, huge_each) = redraw_times("huge.txt", 20_000_000);
     assert!(
-        waited < Duration::from_secs(2),
-        "20 redraws took {waited:?}, each in ms {each:?}"
+        huge < short * 2 + Duration::from_secs(1),
+        "20 redraws took {huge:?} on a huge line, {short:?} on a short one; \
+         each in ms {huge_each:?} and {short_each:?}"
     );
 }

@@ -467,6 +467,23 @@ fn test_search_then_z() {
     assert_eq!((e.get_top_line(), e.get_cursor().line), (38, 60));
 }
 
+/// `z+` and `z^` after a search page from the screen as the search left
+/// it -- showing the match -- "as if the z command was executed after the
+/// / command".
+#[test]
+fn test_search_then_z_pages_from_the_match() {
+    let mut e = Editor::new_headless();
+    e.set_buffer_text(&numbered(1000));
+    e.execute_keys("/^500$/z+\r");
+    assert!(e.get_top_line() > 500, "top {}", e.get_top_line());
+    e.execute_keys("1G/^500$/z^\r");
+    assert!(
+        e.get_top_line() < 500 && e.get_top_line() > 400,
+        "top {}",
+        e.get_top_line()
+    );
+}
+
 /// As a motion: an offset of zero is still an offset, so the region is
 /// whole lines; a `z` is an error.
 #[test]

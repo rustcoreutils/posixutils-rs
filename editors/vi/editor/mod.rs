@@ -3661,6 +3661,9 @@ impl Editor {
             }
         }
         if let Some((window, place)) = line.z {
+            // As if `z` ran after the search, as a key of its own: on the
+            // display the search leaves, showing the match.
+            self.follow_cursor();
             self.redraw_window(place, None, window)?;
         }
         Ok(())

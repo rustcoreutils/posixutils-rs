@@ -227,7 +227,7 @@ impl Screen {
         // Many rows of a long line: from what is kept, not a long walk.
         if cap > SPACING {
             if let Some(rows) = self.with_row_starts(text, cols, |r| r.rows) {
-                return rows;
+                return rows.min(cap);
             }
         }
         let mut rows = 1;
@@ -539,6 +539,19 @@ mod tests {
         let at = edited.len() / 2;
         let at = (at..).find(|&i| edited.is_char_boundary(i)).unwrap();
         assert_eq!(s.place(Text::of(&b, 1), 13, at), s.place(edited, 13, at));
+    }
+
+    /// `rows` stops at `cap` whether it walks the line or answers from the
+    /// kept row starts: a cap past their spacing is still a cap.
+    #[test]
+    fn test_rows_never_exceed_the_cap() {
+        let s = screen(24, 2);
+        let line = "x".repeat(LONG * 2);
+        let b = Buffer::from_text(&format!("{line}\n"));
+        let cap = SPACING + 1;
+        assert_eq!(s.rows(Text::of(&b, 1), 2, cap), cap);
+        assert_eq!(s.rows(line.as_str(), 2, cap), cap);
+        assert_eq!(s.rows(Text::of(&b, 1), 2, usize::MAX), LONG);
     }
 
     /// Leaving a tall line shown from part way down for the line after it

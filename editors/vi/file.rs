@@ -288,20 +288,32 @@ impl FileStamp {
 }
 
 /// Open a file to read text from -- to edit, `read` or `source` -- if it
-/// is one: a character or block device is refused, judged by what was
-/// opened.  A device need never end (/dev/zero, /dev/urandom), and its
-/// endless text would fill memory; a FIFO's end is up to its writer.
+/// is one: a character or block device other than the null device is
+/// refused, judged by what was opened.  A device need never end
+/// (/dev/zero, /dev/urandom, a terminal), and its endless text would fill
+/// memory; the null device ends at once.  A FIFO's end is up to its writer.
 pub fn open_to_read(path: &Path) -> std::io::Result<File> {
     use std::os::unix::fs::FileTypeExt;
     let file = File::open(path)?;
-    let kind = file.metadata()?.file_type();
-    if kind.is_char_device() || kind.is_block_device() {
+    let meta = file.metadata()?;
+    let kind = meta.file_type();
+    if (kind.is_char_device() || kind.is_block_device()) && !is_null_device(&meta) {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
             "is a device, not read",
         ));
     }
     Ok(file)
+}
+
+/// Whether a device is the null device, under whatever name it was opened.
+fn is_null_device(meta: &std::fs::Metadata) -> bool {
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
+    std::fs::metadata("/dev/null").is_ok_and(|null| {
+        null.file_type().is_char_device()
+            && meta.file_type().is_char_device()
+            && null.rdev() == meta.rdev()
+    })
 }
 
 /// Read a file into a buffer, with the stamp of what was read: `None` if

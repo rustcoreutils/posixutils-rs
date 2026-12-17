@@ -455,18 +455,75 @@ fn test_ex_write_through_a_dangling_symlink() {
 }
 
 /// A device is not read: one like /dev/zero never ends, and reading it
-/// would fill memory.  /dev/null stands in here, as a device safe to read
-/// should the refusal fail.  Writing to a device is still allowed.
+/// would fill memory.  The null device is the exception: it ends at once,
+/// and `ex /dev/null`, `:r /dev/null` and `:so /dev/null` are idioms.
+/// Writing to a device is still allowed.
 #[test]
 fn test_a_device_is_not_read() {
-    for script in ["r /dev/null\nq!\n", "so /dev/null\nq!\n"] {
-        let (_, err, code, _) = ex("x\n", script);
-        assert!(err.contains("device"), "{script:?}: {err:?}");
-        assert_ne!(code, 0, "{script:?}");
+    for script in [
+        "r /dev/null\nw\nq\n",
+        "so /dev/null\nq!\n",
+        "e! /dev/null\nq!\n",
+    ] {
+        let (_, err, code, file) = ex("x\n", script);
+        assert_eq!(
+            (err.as_str(), code, file.as_str()),
+            ("", 0, "x\n"),
+            "{script:?}"
+        );
     }
-    // `e` of a file it cannot read edits an empty buffer, and says why.
-    let (_, err, _, _) = ex("x\n", "e! /dev/null\nq!\n");
-    assert!(err.contains("device"), "{err:?}");
     let (_, err, code, _) = ex("x\n", "w! /dev/null\nq\n");
     assert_eq!((err.as_str(), code), ("", 0));
+}
+
+/// An endless device is refused, by `:r`, `:so` and `:e`.  The child's
+/// address space is capped, so a refusal that fails ends in an allocation
+/// failure, not in a machine out of memory.
+#[cfg(target_os = "linux")]
+#[test]
+fn test_an_endless_device_is_not_read() {
+    use std::os::unix::process::CommandExt;
+    for script in [
+        "r /dev/urandom\nq!\n",
+        "so /dev/urandom\nq!\n",
+        "e! /dev/urandom\nq!\n",
+    ] {
+        let dir = TempDir::new().unwrap();
+        fs::write(dir.path().join("f"), "x\n").unwrap();
+        let mut command = Command::new(get_binary_path("ex"));
+        command
+            .args(["-s", "f"])
+            .current_dir(dir.path())
+            .env("HOME", dir.path())
+            .env("TMPDIR", dir.path())
+            .env_remove("EXINIT")
+            .env_remove("USER")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        // SAFETY: setrlimit is async-signal-safe, and nothing else runs
+        // between fork and exec.
+        unsafe {
+            command.pre_exec(|| {
+                let cap = libc::rlimit {
+                    rlim_cur: 1 << 30,
+                    rlim_max: 1 << 30,
+                };
+                if libc::setrlimit(libc::RLIMIT_AS, &cap) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let mut child = command.spawn().expect("spawn ex");
+        child
+            .stdin
+            .as_mut()
+            .unwrap()
+            .write_all(script.as_bytes())
+            .unwrap();
+        let out = child.wait_with_output().expect("wait for ex");
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(err.contains("device"), "{script:?}: {err:?}");
+    }
 }

@@ -290,8 +290,31 @@ mod tests {
 
     /// The stop signal is caught only while vi asks (raw mode), and takes
     /// its default action while a `StopDefault` lives, as during a child.
+    ///
+    /// The disposition is the process's, and the tests running alongside
+    /// change it whenever they run a command: the check runs in a process
+    /// of its own, this test again with only itself to run.
     #[test]
     fn test_stop_is_caught_only_when_asked() {
+        const ALONE: &str = "VI_SIGNALS_TEST_ALONE";
+        if std::env::var_os(ALONE).is_some() {
+            check_stop_disposition();
+            return;
+        }
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "signals::tests::test_stop_is_caught_only_when_asked",
+                "--test-threads=1",
+                "--quiet",
+            ])
+            .env(ALONE, "1")
+            .status()
+            .unwrap();
+        assert!(status.success());
+    }
+
+    fn check_stop_disposition() {
         let caught = handle_sigtstp as extern "C" fn(libc::c_int) as libc::sighandler_t;
         catch_stop(true);
         assert_eq!(stop_disposition(), caught);

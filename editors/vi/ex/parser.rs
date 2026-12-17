@@ -105,6 +105,11 @@ fn parse_command(input: &str, flags: &mut ExFlags) -> Result<ExCommand> {
         Ok(count)
     };
 
+    if range.explicit && !crate::ex::cmdline::takes_addresses(&cmd_name) {
+        return Err(ViError::InvalidCommand(format!(
+            "{cmd_name} takes no address"
+        )));
+    }
     if force && !accepts_force(&cmd_name) {
         return Err(ViError::InvalidCommand(format!("{cmd_name}!")));
     }

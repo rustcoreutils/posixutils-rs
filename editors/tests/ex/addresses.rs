@@ -241,3 +241,13 @@ fn test_substitute_options_count_and_flags() {
         assert_eq!(f, "a\na\n", "{bad}");
     }
 }
+
+/// A command that takes no address is an error with one (POSIX ex,
+/// Addressing in ex).
+#[test]
+fn test_zero_address_commands_refuse_addresses() {
+    for cmd in ["1q", "2version", "1,2set ai", "%undo", "1args", ".file"] {
+        let (_, err, code, _) = ex("a\nb\n", &format!("{cmd}\nq!\n"));
+        assert!(code != 0 && !err.is_empty(), "{cmd}: exit {code}");
+    }
+}

@@ -83,6 +83,43 @@ const EXTENSIONS: &[(&str, &str)] = &[
     ("y", "yank"),
 ];
 
+/// Whether the command named `canon` (as [`resolve_name`] gives it) takes
+/// addresses.  One that takes none is an error with any (POSIX ex,
+/// Addressing in ex): those whose synopsis has no `[1addr]` or `[2addr]`,
+/// and the extensions that address nothing.
+pub fn takes_addresses(canon: &str) -> bool {
+    !matches!(
+        canon,
+        "abbreviate"
+            | "args"
+            | "chdir"
+            | "edit"
+            | "file"
+            | "map"
+            | "next"
+            | "preserve"
+            | "quit"
+            | "recover"
+            | "rewind"
+            | "set"
+            | "shell"
+            | "source"
+            | "stop"
+            | "suspend"
+            | "tag"
+            | "unabbreviate"
+            | "undo"
+            | "unmap"
+            | "version"
+            | "help"
+            | "pop"
+            | "previous"
+            | "pwd"
+            | "redo"
+            | "tags"
+    )
+}
+
 /// The command a typed name names: a POSIX command whose
 /// name it is a prefix of, no shorter than that name's shortest spelling.
 /// Where several qualify, the one with the longest shortest spelling wins,

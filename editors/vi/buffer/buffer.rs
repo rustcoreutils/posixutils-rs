@@ -119,11 +119,22 @@ impl Buffer {
 
     /// Create a buffer from text content.
     pub fn from_text(text: &str) -> Self {
-        let lines: BlockVec<Entry> = split_lines(text)
+        Self::from_lines(split_lines(text).map(Line::from))
+    }
+
+    /// Create a buffer of text read in -- a file's bytes, decoded a line at
+    /// a time ([`decode_lines`]).
+    pub fn from_bytes(bytes: &[u8]) -> Self {
+        Self::from_lines(decode_lines(bytes))
+    }
+
+    fn from_lines(lines: impl IntoIterator<Item = Line>) -> Self {
+        let lines: BlockVec<Entry> = lines
+            .into_iter()
             .enumerate()
-            .map(|(i, l)| Entry {
+            .map(|(i, line)| Entry {
                 id: LineId(i as u64),
-                line: Line::from(l),
+                line,
             })
             .collect();
         Self {
@@ -1075,10 +1086,41 @@ pub fn split_lines(text: &str) -> impl Iterator<Item = &str> {
         .map(|line| line.strip_suffix('\n').unwrap_or(line))
 }
 
+/// Text read in -- a file, a command's output -- as lines: split at each
+/// newline (the last line's is optional), and each line decoded on its own
+/// ([`crate::bytes::decode`]), so the text is never held whole as a
+/// string as well as in lines.  A newline byte is never part of a
+/// multibyte character, so this is the decoding of the whole, split.
+pub fn decode_lines(bytes: &[u8]) -> Vec<Line> {
+    bytes
+        .split_inclusive(|&b| b == b'\n')
+        .map(|l| Line::from(crate::bytes::decode(l.strip_suffix(b"\n").unwrap_or(l))))
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::undo::GroupKind;
+
+    #[test]
+    fn test_decode_lines_is_decode_then_split() {
+        for bytes in [
+            &b""[..],
+            b"\n",
+            b"a",
+            b"a\n\nb\n",
+            b"a\r\nb",
+            b"\xe2\x82\n\xff\n\xe2\x82\xac",
+            b"\xe2\x82",
+        ] {
+            let whole = crate::bytes::decode(bytes);
+            let split: Vec<&str> = split_lines(&whole).collect();
+            let lines = decode_lines(bytes);
+            let got: Vec<&str> = lines.iter().map(Line::content).collect();
+            assert_eq!(got, split, "{bytes:?}");
+        }
+    }
 
     #[test]
     fn test_empty_buffer() {

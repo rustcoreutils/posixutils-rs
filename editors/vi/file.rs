@@ -278,10 +278,7 @@ pub fn read_file(path: &Path) -> Result<(Buffer, Option<FileStamp>)> {
     let stamp = FileStamp::of(&file)?;
     let mut bytes = Vec::new();
     file.read_to_end(&mut bytes)?;
-    Ok((
-        Buffer::from_text(&crate::bytes::decode(&bytes)),
-        Some(stamp),
-    ))
+    Ok((Buffer::from_bytes(&bytes), Some(stamp)))
 }
 
 /// What is to be checked of a file before it is overwritten: that it is

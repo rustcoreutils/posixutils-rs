@@ -397,8 +397,13 @@ impl Default for Line {
 }
 
 impl From<String> for Line {
-    fn from(s: String) -> Self {
-        Line::from_string_trimmed(&s)
+    /// The string becomes the line, without a copy.
+    fn from(mut s: String) -> Self {
+        if s.ends_with('\n') {
+            s.pop();
+        }
+        debug_assert!(!s.contains('\n'), "a Line holds no newline");
+        Self { content: s }
     }
 }
 

@@ -419,16 +419,6 @@ pub struct ShellOutput {
     pub stdout: Vec<u8>,
 }
 
-impl ShellOutput {
-    /// Get stdout as editor text.
-    ///
-    /// Bytes that are not UTF-8 are escaped, not replaced, so the output can
-    /// go into the buffer and back out unchanged.
-    pub fn stdout_string(&self) -> String {
-        crate::bytes::decode(&self.stdout)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -509,7 +499,7 @@ mod tests {
         let mut exec = ShellExecutor::new("/bin/sh");
         let output = exec.execute_capture("echo hello").unwrap();
         assert!(output.success);
-        assert_eq!(output.stdout_string().trim(), "hello");
+        assert_eq!(crate::bytes::decode(&output.stdout).trim(), "hello");
     }
 
     #[test]
@@ -517,7 +507,10 @@ mod tests {
         let mut exec = ShellExecutor::new("/bin/sh");
         let output = exec.filter("sort", "banana\napple\ncherry\n").unwrap();
         assert!(output.success);
-        assert_eq!(output.stdout_string(), "apple\nbanana\ncherry\n");
+        assert_eq!(
+            crate::bytes::decode(&output.stdout),
+            "apple\nbanana\ncherry\n"
+        );
     }
 
     #[test]
@@ -525,6 +518,6 @@ mod tests {
         let mut exec = ShellExecutor::new("/bin/sh");
         let output = exec.filter("tr a-z A-Z", "hello world\n").unwrap();
         assert!(output.success);
-        assert_eq!(output.stdout_string(), "HELLO WORLD\n");
+        assert_eq!(crate::bytes::decode(&output.stdout), "HELLO WORLD\n");
     }
 }

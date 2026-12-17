@@ -14,7 +14,7 @@
 //! while remaining part of the same `Editor` type.
 
 use super::Editor;
-use crate::buffer::{split_lines, Line, Position, Range};
+use crate::buffer::{decode_lines, split_lines, Line, Position, Range};
 use crate::error::{Result, ViError};
 use crate::ex::address::{AddrCtx, Address};
 use crate::ex::command::{strip_line_terminator, SubstituteFlags};
@@ -184,19 +184,14 @@ impl Editor {
         if let Some(f) = file {
             self.files.note_file_argument(&crate::bytes::path(f));
         }
-        let content = crate::bytes::decode(&raw);
-
-        let lines: Vec<&str> = split_lines(&content).collect();
-        self.insert_lines_after(insert_after, &lines)?;
-        self.buffer.set_line(insert_after + lines.len());
-
         let bytes = raw.len();
-        self.set_message(&format!(
-            "\"{}\" {} lines, {} bytes",
-            path,
-            lines.len(),
-            bytes
-        ));
+        let lines = decode_lines(&raw);
+        drop(raw);
+        let count = lines.len();
+        self.buffer.insert_lines_after(insert_after, lines);
+        self.buffer.set_line(insert_after + count);
+
+        self.set_message(&format!("\"{}\" {} lines, {} bytes", path, count, bytes));
         Ok(())
     }
 

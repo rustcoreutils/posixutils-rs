@@ -1532,7 +1532,7 @@ fn test_shell_executor_execute_capture() {
     let mut exec = ShellExecutor::new("/bin/sh");
     let output = exec.execute_capture("echo hello").unwrap();
     assert!(output.success);
-    assert_eq!(output.stdout_string().trim(), "hello");
+    assert_eq!(output.stdout, b"hello\n");
 }
 
 #[test]
@@ -1540,7 +1540,7 @@ fn test_shell_executor_filter() {
     let mut exec = ShellExecutor::new("/bin/sh");
     let output = exec.filter("sort", "banana\napple\ncherry\n").unwrap();
     assert!(output.success);
-    assert_eq!(output.stdout_string(), "apple\nbanana\ncherry\n");
+    assert_eq!(output.stdout, b"apple\nbanana\ncherry\n");
 }
 
 #[test]
@@ -1548,7 +1548,7 @@ fn test_shell_executor_filter_uppercase() {
     let mut exec = ShellExecutor::new("/bin/sh");
     let output = exec.filter("tr a-z A-Z", "hello\n").unwrap();
     assert!(output.success);
-    assert_eq!(output.stdout_string(), "HELLO\n");
+    assert_eq!(output.stdout, b"HELLO\n");
 }
 
 #[test]

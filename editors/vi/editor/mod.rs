@@ -17,7 +17,7 @@ mod executor;
 use std::sync::atomic::AtomicBool;
 
 use crate::buffer::LineId;
-use crate::buffer::{split_lines, Buffer, BufferMode, Line, Position, Range};
+use crate::buffer::{decode_lines, Buffer, BufferMode, Line, Position, Range};
 use crate::command::{CommandParser, ParserState};
 use crate::error::{Result, ViError};
 use crate::ex::cmdline::ExFlags;
@@ -2869,13 +2869,6 @@ impl Editor {
         Ok(())
     }
 
-    /// Insert `lines` after line `after` (0: before line 1).
-    pub(super) fn insert_lines_after(&mut self, after: usize, lines: &[&str]) -> Result<()> {
-        self.buffer
-            .insert_lines_after(after, lines.iter().map(|t| Line::from(*t)).collect());
-        Ok(())
-    }
-
     /// Execute delete command.
     fn execute_delete(&mut self, cmd: &crate::command::ParsedCommand) -> Result<()> {
         use crate::command::delete;
@@ -4541,10 +4534,9 @@ impl Editor {
 
         // Insert output after specified line (or current line)
         let insert_line = line.unwrap_or_else(|| self.buffer.cursor().line);
-        let text = output.stdout_string();
-        let lines: Vec<&str> = split_lines(&text).collect();
+        let lines = decode_lines(&output.stdout);
         let line_count = lines.len();
-        self.insert_lines_after(insert_line, &lines)?;
+        self.buffer.insert_lines_after(insert_line, lines);
 
         // The first line read in visual or open mode, the
         // last in ex.
@@ -4589,14 +4581,12 @@ impl Editor {
         // The lines replaced go to the unnamed buffer, in
         // line mode.
         self.registers
-            .set_unnamed(RegisterContent::new(input.clone(), true));
-        let text = output.stdout_string();
-        let read_in = split_lines(&text).count();
+            .set_unnamed(RegisterContent::new(input, true));
+        let lines = decode_lines(&output.stdout);
+        let read_in = lines.len();
         self.buffer.delete_lines(start, end);
-        self.buffer.insert_lines_after(
-            start.saturating_sub(1),
-            split_lines(&text).map(Line::from).collect(),
-        );
+        self.buffer
+            .insert_lines_after(start.saturating_sub(1), lines);
 
         // The last line read in; with none, the line before
         // the range, or the first line.

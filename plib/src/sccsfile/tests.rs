@@ -726,8 +726,8 @@ fn checksum_sums_signed_bytes_and_accepts_either_sum() {
     assert!(!stored_checksum_matches(&file(1), 1));
 }
 
-/// A count above 99 999 is recorded as 99 999 (POSIX admin 84132-84133):
-/// the fields of the `^As` line are five digits wide.
+/// A count above 99 999 is recorded as 99 999 (POSIX admin, INPUT FILES): the
+/// fields of the `^As` line are five digits wide.
 #[test]
 fn delta_stats_are_recorded_capped_at_99999() {
     let stats = DeltaStats::new(100_005, 99_999, 7);
@@ -1033,9 +1033,9 @@ fn remove_delta_keeps_other_deltas_markers() {
     sccs.check_weave().unwrap();
 }
 
-/// The z-file is as POSIX describes it (get 99227-99230): "its contents
-/// shall be the binary process ID of the command ... that created it", and
-/// it "shall be created read-only". It lasts as long as the lock is held.
+/// The z-file is as POSIX describes it (get, OUTPUT FILES): "its contents shall
+/// be the binary process ID of the command ... that created it", and it "shall
+/// be created read-only". It lasts as long as the lock is held.
 #[test]
 fn the_z_file_holds_the_binary_process_id() {
     use std::os::unix::fs::PermissionsExt;

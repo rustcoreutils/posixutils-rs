@@ -758,7 +758,8 @@ fn var_multiple_send_vars() {
     assert!(output.status.success());
 }
 
-/// A `set` value may contain blanks when quoted (spec 104965, 104694-104699).
+/// A `set` value may contain blanks when quoted (POSIX mailx, Set Variables and
+/// Commands in mailx).
 #[test]
 fn set_value_may_contain_blanks() {
     let mbox = copy_test_data("testdata-single.mbox");

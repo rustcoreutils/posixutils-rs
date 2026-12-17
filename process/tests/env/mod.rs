@@ -112,7 +112,7 @@ fn env_double_dash() {
 }
 
 // With no utility operand, env writes the current environment to stdout, one
-// NAME=value per line (spec 94060-94062). The suite's other tests all use -i,
+// NAME=value per line (POSIX env, STDOUT). The suite's other tests all use -i,
 // so nothing exercised the inherited-environment dump.
 #[test]
 fn env_no_operand_dumps_inherited_environment() {

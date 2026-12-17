@@ -115,7 +115,7 @@ fn single_line(s: &str) -> String {
 }
 
 /// Prompt for the header fields the `asksub`, `askcc`, and `askbcc` variables
-/// request (spec 104582-104583, and the askcc/askbcc entries).
+/// request (POSIX mailx, Internal Variables in mailx).
 pub(crate) fn prompt_optional_headers(msg: &mut ComposedMessage, vars: &Variables) -> Result<()> {
     if msg.subject.is_empty() && vars.is_set("asksub") {
         if let Some(v) = crate::util::prompt_field("Subject", "")? {
@@ -383,7 +383,7 @@ pub fn save_dead_letter(msg: &ComposedMessage, vars: &Variables) {
         .open(&dead_path);
     if let Ok(mut file) = created {
         let _ = file.write_all(&msg.format());
-        // Informative notice -> stdout (spec STDOUT, 104412-104414).
+        // Informative notice -> stdout (POSIX mailx, STDOUT).
         println!("Message saved to {}", dead_path);
     }
 }
@@ -416,9 +416,10 @@ pub fn compose_reply(originals: &[Headers], form: ReplyForm, vars: &Variables) -
         add_sender(&mut msg, original);
     }
     if form == ReplyForm::Group {
-        // Whether To and Cc join a Reply-To is implementation-defined
-        // (spec 104911-104916); here they do. Unless `metoo` is set, the
-        // user's own login and alternates come out (spec 104926-104928).
+        // Whether To and Cc join a Reply-To is implementation-defined (POSIX
+        // mailx, Reply to a Message or a Message List); here they do. Unless
+        // `metoo` is set, the user's own login and alternates come out (same
+        // section).
         let include = |addr: &str| vars.is_set("metoo") || !vars.is_me(addr);
         for addr in crate::util::addresses(first.to()).filter(|a| include(a)) {
             msg.add_to(addr);

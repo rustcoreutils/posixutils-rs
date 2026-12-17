@@ -367,11 +367,11 @@ fn test_foreground_ok() {
 }
 
 // #T2: "the child's signal dispositions shall be the same as the disposition
-// that timeout inherited" (spec 117593-117598), except for the -s signal.
-// timeout installs SIG_IGN for SIGTTIN/SIGTTOU on itself while managing the
-// child, and used to reset both to SIG_DFL in the child unconditionally — so a
-// child launched under an already-ignoring parent came out with the wrong
-// disposition.
+// that timeout inherited" (POSIX timeout, ASYNCHRONOUS EVENTS), except for the
+// -s signal. timeout installs SIG_IGN for SIGTTIN/SIGTTOU on itself while
+// managing the child, and used to reset both to SIG_DFL in the child
+// unconditionally — so a child launched under an already-ignoring parent came
+// out with the wrong disposition.
 //
 // The probe reads the child's own /proc status: SigIgn is a bitmask of ignored
 // signals, so bit (signo-1) tells us what the child actually inherited.
@@ -439,9 +439,9 @@ fn test_child_does_not_inherit_ignored_sigttin_when_parent_does_not() {
 }
 
 // #T3: timeout forwards "the signal it received" to the child for any signal
-// whose default action is to terminate (spec 117587-117591), not just the five
-// it originally handled. A SIGUSR1 to timeout used to kill it silently and
-// orphan the child.
+// whose default action is to terminate (POSIX timeout, ASYNCHRONOUS EVENTS),
+// not just the five it originally handled. A SIGUSR1 to timeout used to kill it
+// silently and orphan the child.
 //
 // Send SIGUSR1 to timeout and require that the child sees it: the child traps
 // USR1 and prints a marker, so the marker proves forwarding rather than the

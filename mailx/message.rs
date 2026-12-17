@@ -81,8 +81,8 @@ impl Message {
         self.disposition == Disposition::Deleted
     }
 
-    /// Whether the message is `old`: seen before, and not new or read
-    /// (spec 104540).
+    /// Whether the message is `old`: seen before, and not new or read (POSIX
+    /// mailx, EXTENDED DESCRIPTION).
     pub fn is_old(&self) -> bool {
         self.read == ReadState::Unread
     }
@@ -116,8 +116,9 @@ pub struct Message {
     pub disposition: Disposition,
     /// Whether this message has been displayed
     pub displayed: bool,
-    /// Set by the `mbox`/`touch` commands: force this message into the secondary
-    /// mbox at quit even when the `hold` variable is set (spec 104853-104855).
+    /// Set by the `mbox`/`touch` commands: force this message into the
+    /// secondary mbox at quit even when the `hold` variable is set (POSIX
+    /// mailx, Direct Messages to mbox).
     pub force_mbox: bool,
 }
 
@@ -294,13 +295,12 @@ pub fn extract_login(addr: &str) -> String {
 /// The login name of a message's author, usable as a filename component.
 ///
 /// `Save`, `Copy`, `followup`, and `Followup` name a file after the author
-/// (spec 104958-104960), and the value comes straight out of a header the
-/// sender controls. It is checked against a conservative allow-list rather
-/// than a list of things to reject: a login is a login, and anything else --
-/// a path separator, a shell metacharacter, a leading `-` that would read as
-/// an option -- means the header is not naming one. Rejecting beats
-/// sanitizing, since a silently rewritten name is also a file the user did
-/// not ask for.
+/// (POSIX mailx, Save Messages), and the value comes straight out of a header
+/// the sender controls. It is checked against a conservative allow-list rather
+/// than a list of things to reject: a login is a login, and anything else -- a
+/// path separator, a shell metacharacter, a leading `-` that would read as an
+/// option -- means the header is not naming one. Rejecting beats sanitizing,
+/// since a silently rewritten name is also a file the user did not ask for.
 pub fn author_filename(from: &str) -> Result<String> {
     let login = extract_login(from);
     let acceptable = |c: char| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | '+');

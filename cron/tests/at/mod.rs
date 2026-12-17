@@ -433,11 +433,11 @@ fn test_at_job_script_is_for_sh_and_keeps_shell_in_its_environment() {
 
 #[test]
 fn test_at_tz_determines_the_absolute_execution_time() {
-    // (POSIX at.md 84998-85002): the same wall-clock timespec submitted
-    // under different TZ values must resolve to different absolute instants.
-    // The spool filename encodes the execution minute, so it is the only
-    // observable that distinguishes them -- the submission notice is printed
-    // in local time and reads identically in every zone.
+    // (POSIX at, ENVIRONMENT VARIABLES, TZ): the same wall-clock timespec
+    // submitted under different TZ values must resolve to different absolute
+    // instants. The spool filename encodes the execution minute, so it is the
+    // only observable that distinguishes them -- the submission notice is
+    // printed in local time and reads identically in every zone.
     fn minute_of(tz: &str) -> u64 {
         let (_, name) = submit_and_read_script(&[("TZ", tz)], &["-t", "210001011200.00"]);
         u64::from_str_radix(&name[6..14], 16).expect("filename encodes the minute in hex")

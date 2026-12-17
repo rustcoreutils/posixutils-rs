@@ -13,7 +13,7 @@ use std::fs;
 
 /// With no `-d` and neither variable set, lp must still choose a destination.
 ///
-/// POSIX 103086-103087: "If -d is not specified, and neither the LPDEST nor
+/// POSIX lp, OPTIONS (-d): "If -d is not specified, and neither the LPDEST nor
 /// PRINTER environment variable is set, an unspecified destination is used."
 /// The destination is unspecified; that one is used is not. This test
 /// previously asserted the opposite — that lp exits with "no destination
@@ -23,7 +23,8 @@ use std::fs;
 ///
 /// Reaching the default printer is not expected to succeed on a build machine,
 /// so the assertion is that lp got as far as *trying* it. Exiting non-zero
-/// there is conforming: ">0 No output device was available" (103158).
+/// there is conforming: ">0 No output device was available" (POSIX lp, EXIT
+/// STATUS).
 #[test]
 fn lp_no_destination_uses_the_default() {
     run_test_with_checker_and_env(
@@ -877,7 +878,7 @@ fn spawn_ipp_stub(job_id: i32, count: usize) -> Option<(String, std::thread::Joi
 }
 
 /// A job the printer accepts writes "request id is <dest>-<job-id>" to stdout
-/// (POSIX 103065, 103150-103152) and exits 0.
+/// (POSIX lp, DESCRIPTION and STDOUT) and exits 0.
 #[test]
 fn lp_successful_job_prints_request_id() {
     let Some((uri, handle)) = spawn_ipp_stub(4242, 1) else {

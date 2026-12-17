@@ -116,13 +116,14 @@ const fn cmd(name: &'static str, min: usize, ctx: u8, run: Handler) -> Cmd {
 ///
 /// Matching is case-sensitive, which is the whole point: `Copy`, `Save`,
 /// `Print`, `Type`, `Reply`, and `Followup` are distinct commands from their
-/// lowercase forms (spec 104734-104742, 104949-104961, 104876, 104893-104902,
-/// 104803-104813).
+/// lowercase forms (POSIX mailx: Copy Messages, Save Messages, Display Message
+/// with Header, Reply to a Message or a Message List, Follow Up Specified
+/// Messages).
 ///
-/// The start-up exclusions are spec 104557-104559 exactly: `!`, `edit`, `hold`,
-/// `mail`, `preserve`, `reply`, `Reply`, `Save`, `shell`, `visual`, `Copy`,
-/// `followup`, and `Followup`. Note that lowercase `copy` and `save` are
-/// *legal* there; only the capitalized forms are not.
+/// The start-up exclusions are POSIX mailx, Start-Up in mailx, exactly: `!`,
+/// `edit`, `hold`, `mail`, `preserve`, `reply`, `Reply`, `Save`, `shell`,
+/// `visual`, `Copy`, `followup`, and `Followup`. Note that lowercase `copy` and
+/// `save` are *legal* there; only the capitalized forms are not.
 const COMMANDS: &[Cmd] = &[
     cmd("alias", 1, ANY, |a, _, v, _| cmd_alias(a, v)),
     cmd("group", 1, ANY, |a, _, v, _| cmd_alias(a, v)),
@@ -205,7 +206,7 @@ const PUNCTUATION: &[Cmd] = &[
 /// Find the command `word` names, if any.
 ///
 /// A command may be entered as any prefix of its name at least `min` characters
-/// long (spec 104689-104693). The comparison is case-sensitive.
+/// long (POSIX mailx, Commands in mailx). The comparison is case-sensitive.
 fn lookup(word: &str, ctx: Context) -> Option<Result<&'static Cmd>> {
     let cmd = COMMANDS
         .iter()
@@ -217,8 +218,8 @@ fn lookup(word: &str, ctx: Context) -> Option<Result<&'static Cmd>> {
     })
 }
 
-/// `reply`/`Reply`, and `respond`/`Respond`: `flipr` swaps which spelling
-/// takes which form (spec 104899-104902).
+/// `reply`/`Reply`, and `respond`/`Respond`: `flipr` swaps which spelling takes
+/// which form (POSIX mailx, Reply to a Message or a Message List).
 fn cmd_reply_flipr(
     args: &str,
     mb: &mut Mailbox,
@@ -301,7 +302,8 @@ pub fn execute_in(
         return Ok(CommandResult::Continue);
     }
 
-    // Shell escape. Not valid in a start-up file (spec 104557-104559).
+    // Shell escape. Not valid in a start-up file (POSIX mailx, Start-Up in
+    // mailx).
     if let Some(rest) = line.strip_prefix('!') {
         if ctx == Context::Startup {
             return Err(ctx.reject("!"));
@@ -471,8 +473,8 @@ fn cmd_cd(args: &str) -> Result<CommandResult> {
 
 /// `Copy` and `Save`: file the messages under the author's name.
 ///
-/// The two differ only in whether the messages are then marked saved
-/// (spec 104738-104742, 104958-104961).
+/// The two differ only in whether the messages are then marked saved (POSIX
+/// mailx, Copy Messages and Save Messages).
 fn cmd_copy_author(
     args: &str,
     mb: &mut Mailbox,
@@ -704,7 +706,7 @@ fn cmd_help() -> Result<CommandResult> {
 }
 
 fn cmd_hold(args: &str, mb: &mut Mailbox, vars: &mut Variables) -> Result<CommandResult> {
-    // Allowed only in the system mailbox (spec 104831).
+    // Allowed only in the system mailbox (POSIX mailx, Hold Messages).
     if !mb.is_system_mailbox {
         return Err("hold: Allowed only in the system mailbox".into());
     }
@@ -811,7 +813,8 @@ fn cmd_mail(
 }
 
 fn cmd_mbox(args: &str, mb: &mut Mailbox, vars: &mut Variables) -> Result<CommandResult> {
-    // Allowed only in the system mailbox (spec 104853).
+    // Allowed only in the system mailbox (POSIX mailx, Direct Messages to
+    // mbox).
     if !mb.is_system_mailbox {
         return Err("mbox: Allowed only in the system mailbox".into());
     }
@@ -1013,7 +1016,8 @@ pub(crate) fn cmd_set(args: &str, vars: &mut Variables) -> Result<CommandResult>
     Ok(CommandResult::Continue)
 }
 
-/// The variable `arg` clears, if it is a `noname` form (spec 104963-104966).
+/// The variable `arg` clears, if it is a `noname` form (POSIX mailx, Set
+/// Variables).
 ///
 /// `no` is stripped when what follows names a variable that is set, or one of
 /// the binary internal variables even when unset: `set notify` does not unset
@@ -1026,7 +1030,8 @@ fn variable_being_cleared<'a>(arg: &'a str, vars: &Variables) -> Option<&'a str>
     (BOOLEAN_VARIABLES.contains(&rest) || vars.is_set(rest)).then_some(rest)
 }
 
-/// The internal variables that hold a boolean value (spec 104568-104681).
+/// The internal variables that hold a boolean value (POSIX mailx, Internal
+/// Variables in mailx).
 const BOOLEAN_VARIABLES: &[&str] = &[
     "allnet",
     "append",
@@ -1133,7 +1138,8 @@ fn cmd_top(args: &str, mb: &mut Mailbox, vars: &mut Variables) -> Result<Command
 }
 
 fn cmd_touch(args: &str, mb: &mut Mailbox, vars: &mut Variables) -> Result<CommandResult> {
-    // Allowed only in the system mailbox (spec 104853, touch grouping).
+    // Allowed only in the system mailbox (POSIX mailx, Direct Messages to mbox
+    // and Touch Messages).
     if !mb.is_system_mailbox {
         return Err("touch: Allowed only in the system mailbox".into());
     }
@@ -1143,7 +1149,8 @@ fn cmd_touch(args: &str, mb: &mut Mailbox, vars: &mut Variables) -> Result<Comma
     for num in msg_nums {
         if let Some(m) = mb.get_mut(num) {
             // touch marks a message read so it moves to the mbox at quit,
-            // overriding a set `hold` variable (grouped with mbox, spec 104627).
+            // overriding a set `hold` variable (grouped with mbox, POSIX mailx,
+            // Internal Variables in mailx).
             if m.read.is_unread() {
                 m.read = ReadState::Read;
             }

@@ -31,7 +31,7 @@ use plib::sccsfile::{paths, PfileEntry, SccsFile, ZLock};
 use crate::{pfile, sfio, zlock};
 
 /// The mode of a new s-file: "new SCCS files shall be given read-only
-/// permission mode" (POSIX admin 83996-83997).
+/// permission mode" (POSIX admin, DESCRIPTION).
 const NEW_SFILE_MODE: u32 = 0o444;
 
 /// An s-file held under its z-file lock, for the length of one change.

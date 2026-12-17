@@ -7,10 +7,10 @@
 // SPDX-License-Identifier: MIT
 //
 
-//! POSIX 105556-105562: an escaped newline in a command line stays in the
-//! command executed -- the backslash, the newline and the next line, less
-//! the next line's leading tab. Inside a macro expansion it is a single
-//! space, as anywhere else in the makefile.
+//! POSIX make, Makefile Syntax: an escaped newline in a command line stays in
+//! the command executed -- the backslash, the newline and the next line, less
+//! the next line's leading tab. Inside a macro expansion it is a single space,
+//! as anywhere else in the makefile.
 
 use crate::common::Dir;
 

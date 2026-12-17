@@ -106,7 +106,8 @@ fn mbox_rejected_outside_system_mailbox() {
     assert_eq!(output.status.code(), Some(0), "exit status");
 }
 
-/// Read state must survive a reopen, via the `Status:` header (spec 104625).
+/// Read state must survive a reopen, via the `Status:` header (POSIX mailx,
+/// Internal Variables in mailx: hold).
 #[test]
 fn read_state_survives_a_reopen() {
     let folder = create_temp_mbox(

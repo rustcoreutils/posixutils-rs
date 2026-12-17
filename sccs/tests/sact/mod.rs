@@ -129,7 +129,7 @@ fn sact_run(args: &[&str], cwd: &std::path::Path) -> Output {
 }
 
 /// Multiple operands are each prefixed with the pathname header
-/// `"\n%s:\n"` (spec 113793-113794). The existing tests use a single operand,
+/// `"\n%s:\n"` (POSIX sact, STDOUT). The existing tests use a single operand,
 /// so the header form was never exercised, and they assert with `contains`
 /// rather than pinning the exact bytes.
 #[test]
@@ -151,7 +151,7 @@ fn sact_multi_file_uses_the_pathname_header() {
     assert!(stdout.contains(&want_b), "got {stdout:?}");
 
     // Each activity line is "<old-sid> <new-sid> <user> <date> <time>"
-    // (113787-113792): five blank-separated fields.
+    // (POSIX sact, STDOUT): five blank-separated fields.
     for line in stdout
         .lines()
         .filter(|l| !l.is_empty() && !l.ends_with(':'))
@@ -214,7 +214,7 @@ fn sact_directory_operand_expands() {
 }
 
 /// #S1: EXIT STATUS is "0 Successful completion / >0 An error occurred"
-/// (113803-113805), and STDERR carries diagnostics (113796-113797).
+/// (POSIX sact), and STDERR carries diagnostics.
 ///
 /// A named operand that does not exist used to be silently ignored with exit
 /// 0, making `sact s.typo` byte-for-byte identical to `sact` on a real file

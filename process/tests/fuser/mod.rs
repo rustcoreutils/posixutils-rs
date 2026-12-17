@@ -25,8 +25,8 @@ mod with_user;
 
 /// Parse a `fuser` stdout PID list, asserting it is in the POSIX format.
 ///
-/// POSIX (fuser DESCRIPTION, 98794-98795) mandates that each process ID be
-/// written to standard output as:
+/// POSIX (fuser, DESCRIPTION) mandates that each process ID be written to
+/// standard output as:
 ///
 /// ```text
 /// " %1d", <process ID>

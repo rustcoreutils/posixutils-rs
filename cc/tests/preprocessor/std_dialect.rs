@@ -106,9 +106,9 @@ fn is_undefined(value: &str, macro_name: &str) -> bool {
 fn c17_version_macro_is_c17_whatever_std_says() {
     // C17 (ISO/IEC 9899:2018) is a defect-report revision of C11 that adds no
     // features, and it is the language POSIX.2024 binds the `c17` utility to
-    // (line 87830). It is what we compile, so it is what we report -- asking
-    // for an older revision does not change the answer, it only means the
-    // request could not be honoured.
+    // (c17, DESCRIPTION). It is what we compile, so it is what we report --
+    // asking for an older revision does not change the answer, it only means
+    // the request could not be honoured.
     assert_eq!(
         expand_under("std_default", None, "__STDC_VERSION__"),
         "201710L"

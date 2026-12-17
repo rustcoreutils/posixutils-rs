@@ -149,8 +149,9 @@ fn prompt_user(prompt: &str) -> bool {
 /// Combine per-file exit codes into a single, order-independent status.
 ///
 /// Severity order: 1 (error) outranks 2 (file not compressed because it would
-/// grow) outranks 0 (success). Both 1 and 2 are non-zero per spec 90511-90516;
-/// this just makes the final code deterministic regardless of file order.
+/// grow) outranks 0 (success). Both 1 and 2 are non-zero per POSIX compress,
+/// EXIT STATUS; this just makes the final code deterministic regardless of file
+/// order.
 fn merge_exit(current: i32, new: i32) -> i32 {
     match (current, new) {
         (1, _) | (_, 1) => 1,
@@ -162,11 +163,11 @@ fn merge_exit(current: i32, new: i32) -> i32 {
 /// Decide whether an output file that already exists may be replaced.
 ///
 /// Returns `true` to proceed with the write, `false` to skip it (the caller
-/// then returns a non-zero exit code). Per POSIX (90427-90432), the overwrite
-/// prompt is issued **only** when standard input is a terminal; when stdin is
-/// not a terminal and `-f` was not given, a diagnostic is written and the file
-/// is not overwritten, with no prompt (so a pipeline's input stream is never
-/// consumed by `read_line`).
+/// then returns a non-zero exit code). Per POSIX compress, OPTIONS (-f), the
+/// overwrite prompt is issued **only** when standard input is a terminal; when
+/// stdin is not a terminal and `-f` was not given, a diagnostic is written and
+/// the file is not overwritten, with no prompt (so a pipeline's input stream is
+/// never consumed by `read_line`).
 fn may_overwrite(output_path: &Path, force: bool) -> bool {
     if force {
         return true;
@@ -528,11 +529,11 @@ impl FileMetadata {
     }
 
     /// Give the output, through its still-open descriptor, the saved owner,
-    /// then mode, then times. Each is best effort: the spec (90389-90392)
-    /// asks for them only when the process has sufficient privilege, and
-    /// the output is already complete and correct, so a failure must not
-    /// turn into a non-zero exit. A step that fails leaves the output no
-    /// more open than the 0600 it was created with.
+    /// then mode, then times. Each is best effort: the spec (compress,
+    /// DESCRIPTION) asks for them only when the process has sufficient
+    /// privilege, and the output is already complete and correct, so a failure
+    /// must not turn into a non-zero exit. A step that fails leaves the output
+    /// no more open than the 0600 it was created with.
     ///
     /// The times go through the descriptor too, so neither the umask (which
     /// may have created the file without owner write) nor the mode set just
@@ -663,8 +664,8 @@ impl Input {
         drop(out);
 
         // If the input cannot be removed, back out the output so we do not
-        // leave both files behind, and report a non-zero status
-        // (spec 90393-90400).
+        // leave both files behind, and report a non-zero status (POSIX
+        // compress, DESCRIPTION).
         if let Err(e) = self.dir.unlink_if(&self.name, self.entry.id) {
             let _ = self.dir.unlink_if(out_name, out_id);
             diag::error(&format!(
@@ -716,9 +717,9 @@ fn create_output(dir: &Dir, name: &OsStr, path: &Path, force: bool) -> io::Resul
     dir.create(name).map(Some)
 }
 
-/// Warn about, but do not refuse, a multiply-linked input that is to be
-/// removed (spec 90403-90406), unless `-f` was given. Returns whether to
-/// go ahead.
+/// Warn about, but do not refuse, a multiply-linked input that is to be removed
+/// (POSIX compress, DESCRIPTION), unless `-f` was given. Returns whether to go
+/// ahead.
 /// `links` is the platform's own link-count type (`nlink_t` is 16 to 64
 /// bits wide depending on the target).
 fn check_hard_links(path: &Path, links: impl Into<u64>, force: bool) -> bool {
@@ -814,7 +815,7 @@ fn validate_bits(algo: Algorithm, bits: u32) -> io::Result<()> {
     match algo {
         Algorithm::Lzw => {
             // The LZW writer's default (no -b) emits 16-bit codes, and the
-            // RATIONALE (spec 90542-90544) encourages 15/16, so accept the full
+            // compress RATIONALE encourages 15/16, so accept the full
             // historical 9-16 range rather than the normative-DESCRIPTION 14.
             if !(9..=16).contains(&bits) {
                 return Err(io::Error::new(

@@ -643,7 +643,8 @@ fn admin_warns_when_the_body_has_no_id_keywords() {
     );
 }
 
-/// "The level number is optional, and defaults to 1" (POSIX 84017-84019).
+/// "The level number is optional, and defaults to 1" (POSIX admin, OPTIONS,
+/// -r).
 ///
 /// `admin -r2` stored the parsed SID verbatim, and `"2"` parses to a release
 /// with level 0. A level-0 SID is not a valid delta number, so the file was
@@ -800,10 +801,10 @@ fn x_file_symlink_is_not_followed() {
 
 /// Lines no s-file record accounts for -- in the delta table, inside a delta
 /// entry, in the flags -- are structural corruption. `admin -h` and `val`
-/// check the structure (POSIX admin 84107) and must report them, though the
-/// checksum is right; `get` still reads around them. `admin -z` recomputes
-/// the checksum and changes nothing else (84111): it used to re-serialize
-/// the file, silently deleting such lines.
+/// check the structure (POSIX admin, OPTIONS, -h) and must report them, though
+/// the checksum is right; `get` still reads around them. `admin -z` recomputes
+/// the checksum and changes nothing else (same section): it used to
+/// re-serialize the file, silently deleting such lines.
 #[test]
 fn admin_h_checks_structure_and_z_changes_only_the_checksum() {
     let tmp = TempDir::new().unwrap();
@@ -855,8 +856,8 @@ two\n\x01e\n\x01u\n\x01U\n\x01t\n\x01T\n\x01I 1\nbody %I%\n\x01E 1\n",
 }
 
 /// "Non-SCCS files and unreadable files shall be silently ignored" when a
-/// directory, or a list on standard input, names them (POSIX admin
-/// 84116-84123): an s-file the user cannot read is skipped without a
+/// directory, or a list on standard input, names them (POSIX admin,
+/// OPERANDS): an s-file the user cannot read is skipped without a
 /// diagnostic, and the others are still processed.
 #[test]
 fn unreadable_members_are_silently_ignored() {
@@ -899,7 +900,7 @@ fn unreadable_members_are_silently_ignored() {
 
 /// "If this file contains more than 99 999 lines, the number of lines
 /// recorded in the header for this file shall be 99 999 for this delta"
-/// (POSIX admin 84132-84133). The text itself is all kept.
+/// (POSIX admin, INPUT FILES). The text itself is all kept.
 #[test]
 fn admin_records_at_most_99999_lines() {
     let tmp = TempDir::new().unwrap();
@@ -916,7 +917,7 @@ fn admin_records_at_most_99999_lines() {
 }
 
 /// A `-y` comment of several lines is stored as several comment lines, as
-/// delta stores one (POSIX admin 84095-84096). Written as one record, the
+/// delta stores one (POSIX admin, OPTIONS, -y). Written as one record, the
 /// lines after the first were bare text in the delta table, which every
 /// reader skipped and the next rewrite deleted.
 #[test]
@@ -968,7 +969,7 @@ fn admin_rejects_values_that_would_break_the_header() {
 
 /// When the `v` flag names a validation program, admin runs it on the MRs of
 /// the initial delta, and "a diagnostic message shall be written if ... MR
-/// validation fails" (POSIX admin 84102-84106): no file is created.
+/// validation fails" (POSIX admin, OPTIONS, -m): no file is created.
 #[test]
 fn admin_runs_the_mr_validation_program() {
     let tmp = TempDir::new().unwrap();
@@ -997,7 +998,7 @@ fn admin_runs_the_mr_validation_program() {
 }
 
 /// With the `v` flag set on create, "the m option is also used even if its
-/// value is null" (POSIX admin 84077-84079): `-m ''` satisfies it. And on an
+/// value is null" (POSIX admin, OPTIONS, -f v): `-m ''` satisfies it. And on an
 /// existing file, `-m` is diagnosed by whether *that file* has the `v` flag,
 /// not by whether this command line sets it.
 #[test]
@@ -1022,9 +1023,9 @@ fn admin_m_follows_the_v_flag_of_the_file() {
 /// What `admin -i` stores comes back from `get -k` byte for byte, whatever it
 /// holds. Text is stored as text -- lines split at newlines only, so a CR
 /// stays; bytes that are not UTF-8 are text too (the locale decides what a
-/// character is, POSIX admin 84141) -- and so has its keywords expanded. Only
-/// what the line format cannot hold is encoded: a NUL, a line beginning with
-/// SOH, or a missing final newline.
+/// character is, POSIX admin, ENVIRONMENT VARIABLES) -- and so has its keywords
+/// expanded. Only what the line format cannot hold is encoded: a NUL, a line
+/// beginning with SOH, or a missing final newline.
 #[test]
 fn admin_i_round_trips_every_input() {
     let tmp = TempDir::new().unwrap();
@@ -1093,7 +1094,7 @@ fn admin_t_stores_descriptive_text_as_bytes() {
     );
 }
 
-/// `-i` names the text of one new file (POSIX admin 83983-83984): with more
+/// `-i` names the text of one new file (POSIX admin, SYNOPSIS): with more
 /// than one, the second would be created from an input already read. It is
 /// refused before anything is created.
 #[test]
@@ -1106,8 +1107,8 @@ fn admin_i_takes_one_new_file() {
 }
 
 /// `-dl<list>` unlocks the releases listed and leaves the others locked
-/// ("the l list flag gives a list of releases to be unlocked", POSIX admin
-/// 84080-84083); it used to delete the whole lock. `-dl` and `-dla` remove
+/// ("the l list flag gives a list of releases to be unlocked", POSIX admin,
+/// OPTIONS, -d); it used to delete the whole lock. `-dl` and `-dla` remove
 /// it. From a lock on every release (`l a`) single releases cannot be
 /// taken out, so that is refused and the file left alone.
 #[test]
@@ -1152,8 +1153,8 @@ fn admin_dl_unlocks_only_the_listed_releases() {
     assert_eq!(out.status.code(), Some(1), "a bad release list: {out:?}");
 }
 
-/// `-d` takes the flag names `-f` does (POSIX admin 84081): a letter that is
-/// not a flag is diagnosed, not silently accepted.
+/// `-d` takes the flag names `-f` does (POSIX admin, OPTIONS, -d): a letter
+/// that is not a flag is diagnosed, not silently accepted.
 #[test]
 fn admin_d_rejects_unrecognized_flags() {
     let tmp = TempDir::new().unwrap();
@@ -1174,7 +1175,7 @@ fn admin_d_rejects_unrecognized_flags() {
 
 /// Releases run from 1 to 9999. `-r0` made a file whose only delta, 0.1, lay
 /// below the floor, so `get -e` refused it forever; and the floor is "a
-/// number greater than 0 but less than 9 999" (POSIX admin 84033-84034).
+/// number greater than 0 but less than 9 999" (POSIX admin, OPTIONS, -f f).
 /// Each is refused, and nothing is created.
 #[test]
 fn admin_rejects_out_of_range_releases() {

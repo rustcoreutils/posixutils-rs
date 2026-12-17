@@ -21,7 +21,7 @@ than rediscover the choice.
 **Settled. Not a to-do, not an open conformance item, not awaiting a
 decision.** It is recorded here only so it stops being rediscovered.
 
-POSIX APPLICATION USAGE 88224 says outright that a compiler doing this is "not
+POSIX c17, APPLICATION USAGE, says outright that a compiler doing this is "not
 conforming to POSIX.1-2024", which is why it keeps reading like an open item to
 anyone coming to the spec fresh. `--trigraphs` implements translation phase 1
 exactly. The default is off because replacement reaches inside string

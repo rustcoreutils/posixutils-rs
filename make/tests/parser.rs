@@ -46,8 +46,8 @@ all:
 
     // Audit #88: `$($(X))` names the macro whose name `$(X)` spells. The inner
     // reference is not an identifier, so the name parse failed and the whole
-    // makefile was rejected with `BadMacroName` -- where POSIX 105833 makes
-    // even an unresolvable reference the empty string.
+    // makefile was rejected with `BadMacroName` -- where POSIX make, Macros,
+    // makes even an unresolvable reference the empty string.
     #[test]
     fn a_computed_macro_name_resolves() {
         let result = preprocess("X = Y\nY = hello\nall:\n\t@echo [$($(X))]\n")
@@ -88,9 +88,9 @@ all:
     }
 
     // Audit #7: backslash-newline continuation in a recipe line joins the two
-    // lines into one command line, the leading tab of the continuation
-    // removed. POSIX 105559-105562 keeps the backslash and the newline in
-    // the command executed; until the rule stage the newline is held as a
+    // lines into one command line, the leading tab of the continuation removed.
+    // POSIX make, Makefile Syntax, keeps the backslash and the newline in the
+    // command executed; until the rule stage the newline is held as a
     // private-use marker, U+E000, so the text stays one line.
     #[test]
     fn test_continuation_recipe() {
@@ -123,9 +123,9 @@ all:
         assert!(result.unwrap().text.contains("@echo ok"));
     }
 
-    // POSIX 105587-105600: a missing `include` is read as empty and recorded,
-    // so that once the makefiles are read a rule can make it; only then is it
-    // an error if nothing could.
+    // POSIX make, Include Lines: a missing `include` is read as empty and
+    // recorded, so that once the makefiles are read a rule can make it; only
+    // then is it an error if nothing could.
     #[test]
     fn test_include_missing_is_recorded() {
         let result = preprocess("include /nonexistent_xyz.mk\nall:\n\t@echo ok\n").unwrap();
@@ -183,7 +183,7 @@ all:
         assert!(result.is_err(), "expected an error, got: {result:?}");
     }
 
-    // POSIX 105772: a macro name may use any character of the portable
+    // POSIX make, Macros: a macro name may use any character of the portable
     // filename character set, `-` among them. binutils' top-level Makefile
     // defines `PGO-TRAINING-TARGETS`, and the line was a parse error.
     #[test]
@@ -253,7 +253,7 @@ all:
         assert_eq!(value_of("A ?= x\nall:\n\techo hi\n", "A"), "x");
     }
 
-    // POSIX 105746-105748: `!=` strips leading white space, drops one trailing
+    // POSIX make, Macros: `!=` strips leading white space, drops one trailing
     // <newline>, and turns every remaining <newline> into a <space>.
     #[test]
     fn test_shell_assignment_whitespace_rules() {
@@ -347,15 +347,15 @@ mod parse {
         assert_eq!(targets, vec!["build/x.o"]);
     }
 
-    // POSIX 105946: parentheses mean an archive member, and the name must
-    // survive whole for the archive-member mtime lookup.
+    // POSIX make, Libraries: parentheses mean an archive member, and the name
+    // must survive whole for the archive-member mtime lookup.
     #[test]
     fn test_archive_member_target() {
         let (targets, _, _) = only_rule("lib.a(mem.o): mem.c\n\techo hi\n");
         assert_eq!(targets, vec!["lib.a(mem.o)"]);
     }
 
-    // POSIX 105644: text after a <semicolon> is a command line.
+    // POSIX make, Target Rules: text after a <semicolon> is a command line.
     #[test]
     fn test_inline_command() {
         let (_, prerequisites, recipes) = only_rule("rule: dep ; echo inline\n");
@@ -363,9 +363,9 @@ mod parse {
         assert_eq!(recipes, vec!["echo inline"]);
     }
 
-    // POSIX 105911-105915: `target: ;` is the empty rule -- it has a command,
-    // and that command is empty. That distinction decides whether an inference
-    // rule is consulted for the target.
+    // POSIX make, Inference Rules: `target: ;` is the empty rule -- it has a
+    // command, and that command is empty. That distinction decides whether an
+    // inference rule is consulted for the target.
     #[test]
     fn test_empty_rule_has_a_command() {
         let (_, _, recipes) = only_rule("rule: ;\n");
@@ -379,16 +379,18 @@ mod parse {
         assert!(prerequisites.is_empty());
     }
 
-    // POSIX 105629: a command line reaches the shell verbatim, so `#` is not a
-    // comment there. This used to be a hard parse error.
+    // POSIX make, Makefile Execution: a command line reaches the shell
+    // verbatim, so `#` is not a comment there. This used to be a hard parse
+    // error.
     #[test]
     fn test_hash_survives_in_a_command() {
         let (_, _, recipes) = only_rule("all:\n\t@echo \"#!/bin/sh\"\n");
         assert_eq!(recipes, vec!["@echo \"#!/bin/sh\""]);
     }
 
-    // POSIX 105646: only a non-empty line that does not begin with <tab> or
-    // `#` begins a new entry, so a blank line inside a recipe does not end it.
+    // POSIX make, Target Rules: only a non-empty line that does not begin with
+    // <tab> or `#` begins a new entry, so a blank line inside a recipe does not
+    // end it.
     #[test]
     fn test_blank_line_does_not_end_a_recipe() {
         let (_, _, recipes) = only_rule("all:\n\tcmd1\n\n\tcmd2\n");
@@ -493,7 +495,7 @@ mod conditionals {
     }
 
     // The canonical "is it set?" idiom. It needs an undefined macro to expand
-    // to the empty string rather than error (POSIX 105833).
+    // to the empty string rather than error (POSIX make, Macros).
     #[test]
     fn comparing_an_undefined_macro_to_empty_works() {
         let src = "ifeq ($(UNSET),)\nR = empty\nendif\nall:\n\techo hi\n";
@@ -795,8 +797,8 @@ mod functions {
         assert!(preprocess("A = $(and 1,$(A))\nall:\n\t@echo $(A)\n").is_err());
     }
 
-    // Not a function, so a macro whose name has a blank in it -- which is
-    // not defined, and expands to nothing (POSIX 105833), as in GNU make.
+    // Not a function, so a macro whose name has a blank in it -- which is not
+    // defined, and expands to nothing (POSIX make, Macros), as in GNU make.
     #[test]
     fn an_unknown_function_name_is_an_undefined_macro() {
         let text = preprocess("all:\n\t@echo [$(nosuchthing foo)]\n")

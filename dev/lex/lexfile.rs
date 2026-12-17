@@ -219,7 +219,8 @@ fn strip_comments(line: &str, in_comment: &mut bool) -> String {
 }
 
 /// Warn (once per line) if a copied C-code line contains an ISO C trigraph.
-/// POSIX 101797: C-language code in the input shall not contain trigraphs.
+/// POSIX lex, EXTENDED DESCRIPTION: C-language code in the input shall not
+/// contain trigraphs.
 fn warn_on_trigraphs(state: &ParseState, line: &str) {
     let bytes = line.as_bytes();
     let mut i = 0;
@@ -854,7 +855,8 @@ fn parse_rule(state: &mut ParseState, line: &str) -> Result<ParsedRuleInfo, Stri
     // plain ASCII and stay legal.
     reject_non_ascii(state, &gettext("pattern"), &ere_raw)?;
 
-    // POSIX 101898-900: a NUL character in a pattern is undefined behavior.
+    // POSIX lex, Regular Expressions in lex: a NUL character in a pattern is
+    // undefined behavior.
     if has_nul_escape(&ere_raw) {
         state.warning(&gettext("NUL (\\0) in pattern has undefined behavior"));
     }

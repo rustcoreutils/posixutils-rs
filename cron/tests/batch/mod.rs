@@ -137,8 +137,8 @@ fn test_batch_uses_queue_b() {
 
 #[test]
 fn test_batch_submission_notice_goes_to_stderr() {
-    // POSIX at STDERR (85018): "job %s at %s\n". stdout is reserved for the
-    // -l listing, so nothing belongs there on submission.
+    // POSIX at, STDERR: "job %s at %s\n". stdout is reserved for the -l
+    // listing, so nothing belongs there on submission.
     let r = run("batch", &[], "true\n");
     assert_eq!(r.code, 0, "batch failed: {}", r.stderr);
     assert!(

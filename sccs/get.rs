@@ -79,9 +79,9 @@ struct Args {
 /// Find the delta to retrieve based on -r option.
 ///
 /// Implements the "SID Retrieved" column of the POSIX get(1) SID table
-/// (99233-99253). A release-only `-r R` is not merely a lookup: R may name a
-/// release that does not exist yet, in which case the retrieved delta comes
-/// from a neighbouring release (mR above, hR below).
+/// (EXTENDED DESCRIPTION). A release-only `-r R` is not merely a lookup: R may
+/// name a release that does not exist yet, in which case the retrieved delta
+/// comes from a neighbouring release (mR above, hR below).
 fn find_target_delta<'a>(
     sccs: &'a SccsFile,
     requested_sid: Option<&str>,
@@ -216,7 +216,7 @@ fn has_successor(sccs: &SccsFile, target: &DeltaEntry) -> bool {
 }
 
 /// Compute the SID of the delta to be created, i.e. the "SID of Delta to be
-/// Created" column of the POSIX get(1) SID table (99233-99253).
+/// Created" column of the POSIX get(1) SID table (EXTENDED DESCRIPTION).
 ///
 /// The table reduces to one rule plus one special case: branch off the
 /// retrieved delta whenever -b was given (and the b flag permits it) or the
@@ -259,7 +259,7 @@ fn compute_new_sid(
 
     // A release-only -r naming a release above the delta retrieved, which
     // is then the newest delta of the nearest release below. -b outranks
-    // both rows, per 99239.
+    // both rows, per the table's -b row.
     if !branching {
         if let Some(req) = requested_sid {
             if req.is_partial() && req.rel > target.sid.rel {
@@ -270,11 +270,11 @@ fn compute_new_sid(
                     .max()
                     .unwrap_or(0);
                 return if req.rel > newest_release {
-                    // "R > mR": the first delta of a new release (99237).
+                    // "R > mR": the first delta of a new release.
                     unless_pending(Sid::trunk(req.rel, 1))
                 } else {
                     // "R < mR and R does not exist": hR.mL.(mB+1).1, a
-                    // branch (99241). R.1 here would be a trunk delta
+                    // branch. R.1 here would be a trunk delta
                     // between two releases, made from neither's newest.
                     branch_off()
                 };
@@ -409,7 +409,7 @@ fn render_lfile(sccs: &SccsFile, applied_set: &HashSet<u16>) -> Vec<u8> {
         out.extend_from_slice(&d.user);
         out.push(b'\n');
         // "The comments and MR data shall follow on subsequent lines,
-        // indented one <tab>" (99209): in the order the s-file has them,
+        // indented one <tab>" (OUTPUT FILES): in the order the s-file has them,
         // MRs and then comments.
         let mrs = d.mr_numbers.iter().map(|mr| mr.as_bytes());
         for line in mrs.chain(d.comments.iter().map(|c| c.as_bytes())) {
@@ -546,8 +546,8 @@ fn process_file(
     }
 
     // The `d` flag names "the default delta number (SID) to be used by a get
-    // command" (POSIX 84036), so it stands in for -r when -r is absent. An
-    // explicit -r still outranks it.
+    // command" (POSIX admin, OPTIONS, -f d), so it stands in for -r when -r is
+    // absent. An explicit -r still outranks it.
     let default_sid = sccs.default_sid().map(|s| s.to_string());
     let requested_sid: Option<&str> = args.sid.as_deref().or(default_sid.as_deref());
 
@@ -567,7 +567,7 @@ fn process_file(
     // If editing, compute the new SID and check for the p-file edit lock.
     let new_sid = if let Some(txn) = &txn {
         // Ceiling, floor, locked releases and the authorized-user list are
-        // enforced here and not for a plain retrieval: POSIX 99077-99078
+        // enforced here and not for a plain retrieval: POSIX get, OPTIONS,
         // attaches them to -e. A refusal leaves no p-file entry behind, and
         // the lock goes when this function returns.
         let user = posixutils_sccs::username()?;

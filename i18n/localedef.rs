@@ -266,15 +266,15 @@ fn main() {
 
     if would_create {
         // LD-9. STDOUT is specified as "report all categories successfully
-        // processed" (102766) -- processed, not created -- so parsing and
-        // validating them earns the report even though no locale is produced.
+        // processed" -- processed, not created -- so parsing and validating
+        // them earns the report even though no locale is produced.
         for category in &definition.order {
             println!("{}", category);
         }
 
         // Say why the exit status is 3. An unexplained non-zero status is
-        // unhelpful, and STDERR is "used only for diagnostic messages" (102768)
-        // -- declining to do what was asked is exactly that.
+        // unhelpful, and STDERR is "used only for diagnostic messages" --
+        // declining to do what was asked is exactly that.
         eprintln!(
             "localedef: {}",
             gettext("creating locales is not supported by this implementation")
@@ -289,11 +289,11 @@ fn main() {
 
     // LD-1/LD-5. Exit 0 means "the locales were successfully created" and 1
     // means "warnings occurred and the locales were successfully created"
-    // (102792-102793). This implementation parses and validates a locale source
-    // but cannot compile one, so both would be false and neither is reachable.
-    // POSIX provides the honest answer: 3, "The capability to create new locales
-    // is not supported by the implementation" (102796), which 102680-102684
-    // makes an implementation-defined choice.
+    // (POSIX localedef, EXIT STATUS). This implementation parses and validates
+    // a locale source but cannot compile one, so both would be false and
+    // neither is reachable. POSIX provides the honest answer: 3, "The
+    // capability to create new locales is not supported by the implementation",
+    // which the DESCRIPTION makes an implementation-defined choice.
     //
     // It previously wrote an `LC_IDENTIFICATION` file holding the line
     // `locale: <name>` and exited 0, telling a script testing `$?` that a locale

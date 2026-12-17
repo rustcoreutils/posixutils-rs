@@ -241,7 +241,7 @@ fn what_run(args: &[&str]) -> Output {
 
 /// `@(#)` is not itself a terminator, so two patterns on one line yield a
 /// single identification string running to the newline. The terminator set is
-/// exactly `"`, `>`, <newline>, `\`, <NUL>, EOF (spec 122786-122788).
+/// exactly `"`, `>`, <newline>, `\`, <NUL>, EOF (POSIX what, DESCRIPTION).
 #[test]
 fn two_patterns_on_one_line_are_one_identification() {
     let td = plib::tmp::tempdir().unwrap();
@@ -257,7 +257,8 @@ fn two_patterns_on_one_line_are_one_identification() {
 }
 
 /// After a terminator, the search resumes looking for the next `@(#)`
-/// (122788-122789), so two idents on separate lines are both reported.
+/// (POSIX what, DESCRIPTION), so two idents on separate lines are both
+/// reported.
 #[test]
 fn search_resumes_after_a_terminator() {
     let td = plib::tmp::tempdir().unwrap();
@@ -272,8 +273,8 @@ fn search_resumes_after_a_terminator() {
 
 /// `-s` writes "at most one identification string for each file" and then
 /// stops reading *that* file, recommencing at the next operand
-/// (122793-122795). The existing `-s` test uses a single operand, so the
-/// per-file (rather than per-run) scope was never shown.
+/// (POSIX what, OPTIONS, -s). The existing `-s` test uses a single operand, so
+/// the per-file (rather than per-run) scope was never shown.
 #[test]
 fn silent_stops_per_file_not_per_run() {
     let td = plib::tmp::tempdir().unwrap();
@@ -289,7 +290,7 @@ fn silent_stops_per_file_not_per_run() {
     );
 }
 
-/// STDIN is "Not used" (122800-122801), so `-` is an ordinary pathname and
+/// STDIN is "Not used" (POSIX what), so `-` is an ordinary pathname and
 /// must be reported as an unopenable file rather than read from stdin.
 #[test]
 fn dash_operand_is_a_filename_not_stdin() {
@@ -307,8 +308,8 @@ fn output_names_dash(out: &Output) -> bool {
 }
 
 /// Exit status is 0 if any match was found anywhere, 1 otherwise
-/// (122822-122826) — it is not per-file. A run mixing a matching and a
-/// non-matching file therefore exits 0, and the non-matching file still gets
+/// (POSIX what, EXIT STATUS) — it is not per-file. A run mixing a matching and
+/// a non-matching file therefore exits 0, and the non-matching file still gets
 /// its header line.
 #[test]
 fn exit_status_is_zero_when_any_file_matches() {
@@ -332,9 +333,10 @@ fn exit_status_is_zero_when_any_file_matches() {
     );
 }
 
-/// "The input files shall be of any file type" (122803). An ELF object is the
-/// case `what` exists for; the ident is embedded via a string literal so the
-/// fixture is deterministic rather than depending on incidental bytes.
+/// "The input files shall be of any file type" (POSIX what, INPUT FILES). An
+/// ELF object is the case `what` exists for; the ident is embedded via a string
+/// literal so the fixture is deterministic rather than depending on incidental
+/// bytes.
 #[test]
 fn finds_identification_in_an_elf_object() {
     let td = plib::tmp::tempdir().unwrap();

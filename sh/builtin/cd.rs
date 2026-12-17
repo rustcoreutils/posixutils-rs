@@ -26,7 +26,7 @@ enum CdArgs<'a> {
         directory: Option<&'a ShStr>,
         handle_dot_dot_physically: bool,
         /// `-e`: with `-P` in effect, exit 1 if the directory changed but the
-        /// correct value of `PWD` could not be determined (POSIX 88723-88725).
+        /// correct value of `PWD` could not be determined (POSIX cd, OPTIONS).
         report_undeterminable_pwd: bool,
     },
     GoBack,
@@ -243,7 +243,7 @@ impl BuiltinUtility for Cd {
                     curr_path = match std::env::current_dir() {
                         Ok(dir) => dir.into_os_string(),
                         Err(_) => {
-                            // POSIX 88723-88725: this is exactly the `-e`
+                            // POSIX cd, OPTIONS: this is exactly the `-e`
                             // condition -- the directory changed and the
                             // correct PWD cannot be determined. The fallback
                             // below still runs, because leaving PWD describing

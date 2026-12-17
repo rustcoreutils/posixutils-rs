@@ -347,7 +347,7 @@ impl SccsFile {
     }
 
     /// Set the checksum line from the file as it stands, and change nothing
-    /// else: what `admin -z` does (POSIX admin 84111). Blank lines ahead of
+    /// else: what `admin -z` does (POSIX admin, OPTIONS). Blank lines ahead of
     /// the checksum line, which are not part of the file, go.
     pub fn recompute_checksum(&mut self) -> SccsResult<()> {
         let image = with_recomputed_checksum(&self.to_bytes());

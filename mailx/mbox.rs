@@ -48,8 +48,8 @@ pub(crate) fn parse(
 ) -> io::Result<(Vec<Message>, u64)> {
     let mut messages = Vec::new();
     let mut current: Option<Parsing> = None;
-    // A `From ` line begins a message only at the start of the file or after
-    // an empty line (spec 104427-104428); anywhere else it is message text.
+    // A `From ` line begins a message only at the start of the file or after an
+    // empty line (POSIX mailx, OUTPUT FILES); anywhere else it is message text.
     let mut after_blank = true;
     let mut consumed = 0;
     let mut buf = Vec::new();
@@ -169,9 +169,9 @@ fn header_line(msg: &mut Message, folding: bool, line: &[u8]) -> Section {
     Section::Headers { folding: true }
 }
 
-/// The read state a `Status:` value records: `R` is read, and `O` without
-/// it is seen but unread. Anything else says nothing, leaving the message
-/// `new` (spec 104491-104496).
+/// The read state a `Status:` value records: `R` is read, and `O` without it is
+/// seen but unread. Anything else says nothing, leaving the message `new`
+/// (POSIX mailx, EXTENDED DESCRIPTION).
 fn status_read_state(value: &str) -> Option<ReadState> {
     if value.contains('R') {
         Some(ReadState::Read)
@@ -201,7 +201,7 @@ fn finish(p: Parsing) -> Message {
     msg
 }
 
-/// Serialize messages from `store` in mbox format (spec 104420-104436).
+/// Serialize messages from `store` in mbox format (POSIX mailx, OUTPUT FILES).
 ///
 /// Each message is its `From ` line and header fields as stored, a
 /// regenerated `Status:`, an empty line, its body as stored -- `From `-quoted

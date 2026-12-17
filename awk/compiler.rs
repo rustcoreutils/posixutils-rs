@@ -295,8 +295,9 @@ pub fn escape_string_contents(s: &str) -> Result<Rc<str>, String> {
                                 }
                             }
                         }
-                        // POSIX 85619-85625: each octal escape yields one raw byte so
-                        // concatenated escapes (e.g. "\303\251") form multi-byte chars.
+                        // POSIX awk, Regular Expressions: each octal escape
+                        // yields one raw byte so concatenated escapes (e.g.
+                        // "\303\251") form multi-byte chars.
                         bytes.push((char_code & 0xff) as u8);
                     }
                     other => {

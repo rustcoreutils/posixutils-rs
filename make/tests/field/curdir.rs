@@ -7,7 +7,7 @@
 // SPDX-License-Identifier: MIT
 //
 
-//! POSIX 105884-105893: the `CURDIR` macro.
+//! POSIX make, Macros: the `CURDIR` macro.
 
 use crate::common::Dir;
 

@@ -769,8 +769,8 @@ fn write_helper_functions<W: Write>(output: &mut W, lexinfo: &LexInfo) -> io::Re
         writeln!(
             output,
             r#"/* input - read one character from input */
-/* POSIX 102013-102017 makes input() accessible to user code, so it is not
-   static; that also keeps a scanner which happens not to call it building
+/* POSIX lex, Actions in lex, makes input() accessible to user code, so it is
+   not static; that also keeps a scanner which happens not to call it building
    cleanly under -Wall -Werror (-Wunused-function fires only on statics). */
 int input(void)
 {{
@@ -803,8 +803,8 @@ int input(void)
  * Two paths: (1) if room before YYCURSOR, decrement and store there;
  *            (2) otherwise, shift buffer contents right to make room at start.
  * POSIX prototype is `int unput(int c)`; returns the pushed-back character.
- * POSIX 102018-102021 makes unput() accessible to user code, so it is not
- * static; that also keeps a scanner which happens not to call it building
+ * POSIX lex, Actions in lex, makes unput() accessible to user code, so it is
+ * not static; that also keeps a scanner which happens not to call it building
  * cleanly under -Wall -Werror (-Wunused-function fires only on statics).
  */
 int unput(int c)
@@ -1837,8 +1837,8 @@ fn write_default_yywrap_main<W: Write>(
     writeln!(output, "}}")?;
     writeln!(output)?;
 
-    // POSIX 102022-102031 says `yywrap()` and `main()` "shall appear only in
-    // the lex library accessible through the -l l operand", so that a
+    // POSIX lex, Actions in lex, says `yywrap()` and `main()` "shall appear
+    // only in the lex library accessible through the -l l operand", so that a
     // conforming application can redefine them. We emit defaults anyway
     // (nothing in this project ships a libl, and the generated yylex() calls
     // yywrap() on every EOF path), but each is now individually suppressible

@@ -74,7 +74,7 @@ struct SymInfo {
     undefined: bool,
 }
 
-/// The single-character symbol type, per POSIX STDOUT 108768-108779 plus the
+/// The single-character symbol type, per POSIX nm, STDOUT, plus the
 /// usual implementation extensions (`C` common, `r` read-only data).
 fn classify(symbol: &Symbol<'_, '_>, section_kinds: &HashMap<SectionIndex, SectionKind>) -> char {
     let mut kind = match symbol.section() {
@@ -181,7 +181,7 @@ fn collect_symbols(file: &object::File<'_>, args: &Args) -> Vec<SymInfo> {
         })
         .collect();
 
-    // POSIX STDOUT 108765-108766: sort by symbol name using the current
+    // POSIX nm, STDOUT: sort by symbol name using the current
     // locale's collation (#N5); -v sorts by value instead (#N9).
     if args.value_sort {
         out.sort_by(|a, b| {
@@ -224,7 +224,7 @@ fn fmt_value(value: u64, radix: OutputType) -> String {
 fn print_symbols(symbols: &[SymInfo], args: &Args, radix: OutputType, prefix: &str, width: usize) {
     for s in symbols {
         if args.portable {
-            // POSIX STDOUT 108784-108792: "<name> <type> <value> <size>" with
+            // POSIX nm, STDOUT: "<name> <type> <value> <size>" with
             // the library/object-name prefix glued to the name. Undefined
             // symbols carry blank value/size columns.
             let (value, size) = if s.undefined {
@@ -272,7 +272,7 @@ fn value_width(file: &object::File<'_>) -> usize {
 }
 
 fn process_input(args: &Args, path: &str, radix: OutputType, multiple: bool) -> Result<(), ()> {
-    // FUTURE DIRECTIONS 108854-108858 (#N17): refuse a pathname containing a
+    // POSIX nm, FUTURE DIRECTIONS (#N17): refuse a pathname containing a
     // newline rather than emit a corrupted, unparseable line.
     if path.contains('\n') {
         diag::error(&format!(
@@ -354,7 +354,7 @@ fn process_input(args: &Args, path: &str, radix: OutputType, multiple: bool) -> 
         show_object(&file, args, radix, &format!("{}: ", path));
     } else {
         // A header is written when more than one file operand is given
-        // (POSIX STDOUT 108800-108807).
+        // (POSIX nm, STDOUT).
         if multiple {
             println!("{}:", path);
         }

@@ -27,7 +27,7 @@ struct Args {
 }
 
 fn process_sfile(sfile: &Path, show_header: bool) -> io::Result<bool> {
-    // A named operand that does not exist is an error (EXIT STATUS 113805,
+    // A named operand that does not exist is an error (EXIT STATUS,
     // ">0 An error occurred"), not a quiet "no impending deltas". Without this
     // check `sact s.typo` was byte-for-byte indistinguishable from `sact` on a
     // real file with nothing checked out: no output, no diagnostic, exit 0.
@@ -85,7 +85,7 @@ fn main() -> ExitCode {
         if let Err(e) = process_sfile(path, show_header) {
             // STDERR is "used only for optional informative messages
             // concerning SCCS files with no impending deltas, and for
-            // diagnostic messages" (113796-113797) — so say what went wrong
+            // diagnostic messages" (STDERR) — so say what went wrong
             // rather than failing silently.
             diag::error_path("sact", path, &e.to_string());
             had_error = true;

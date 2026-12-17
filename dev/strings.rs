@@ -58,9 +58,9 @@ type StringsResult = Result<(), Box<dyn std::error::Error>>;
 /// the position as a string-terminator, matching the historical behaviour
 /// of `read_printable_char_utf8`.
 ///
-/// Per POSIX 115860-115861: `<newline>` and NUL terminate a printable string,
-/// so they (and every other control character) yield `None` here, which the
-/// outer loop interprets as a string boundary.
+/// Per POSIX strings, DESCRIPTION: `<newline>` and NUL terminate a printable
+/// string, so they (and every other control character) yield `None` here, which
+/// the outer loop interprets as a string boundary.
 ///
 /// When `Some(c)` is returned, `c.len_utf8()` equals the number of input
 /// bytes consumed (UTF-8 is byte-deterministic), so the caller can safely
@@ -91,7 +91,7 @@ fn read_printable_char(bytes: &[u8]) -> Option<char> {
 }
 
 fn print_string(s: &str, starting_offset: usize, format: Option<OffsetFormat>) {
-    // POSIX STDOUT 115906-115911 mandates exactly "%d %s" / "%o %s" / "%x %s"
+    // POSIX strings, STDOUT, mandates exactly "%d %s" / "%o %s" / "%x %s"
     // (no field-width padding).
     match format {
         Some(OffsetFormat::Decimal) => {
@@ -116,9 +116,10 @@ fn print_strings(bytes: &[u8], base: usize, options: OutputOptions) {
     let mut offset = 0;
     let mut print_buffer = String::new();
 
-    // POSIX 115860 counts printable *characters*, not bytes, so a run of three
-    // multi-byte characters is below a `-n 4` threshold even though it spans
-    // nine bytes (#S9). Track the byte length separately for the offset.
+    // POSIX strings, DESCRIPTION, counts printable *characters*, not bytes, so
+    // a run of three multi-byte characters is below a `-n 4` threshold even
+    // though it spans nine bytes (#S9). Track the byte length separately for
+    // the offset.
     let long_enough = |buf: &String| buf.chars().count() >= options.minimum_string_length;
 
     while offset < bytes.len() {
@@ -159,8 +160,8 @@ fn print_file(path: &OsString, output_options: OutputOptions) -> StringsResult {
             // skip empty sections
             if !section.kind().is_bss() {
                 // #S10: `-t` reports "the byte offset from the start of the
-                // file" (POSIX 115906), so each section's strings must be
-                // biased by where that section lives in the file. Sections
+                // file" (POSIX strings, STDOUT), so each section's strings must
+                // be biased by where that section lives in the file. Sections
                 // with no file backing contribute no meaningful offset.
                 let base = section
                     .file_range()
@@ -194,7 +195,7 @@ fn main() {
     diag::init_locale("strings");
     let args = plib::optarg::parse::<Args>();
     if args.input_files.is_empty() {
-        // POSIX OPERANDS 115878-115881: with no file operand, read stdin.
+        // POSIX strings, OPERANDS: with no file operand, read stdin.
         let mut bytes = Vec::new();
         match std::io::stdin().read_to_end(&mut bytes) {
             Ok(_) => print_strings(&bytes, 0, args.output_options),

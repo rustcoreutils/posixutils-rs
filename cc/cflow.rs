@@ -754,10 +754,10 @@ fn assemble_to_object(source: &str, display: &str) -> io::Result<Generated> {
 
 /// Preprocess a `.S` operand into a temporary `.s`.
 ///
-/// POSIX names only `.s` (88942); `.S` is the GCC convention for assembler
-/// that must go through the preprocessor first, and c17 accepts it, so cflow
-/// reads the same files the compiler does. The preprocessor settings match
-/// what [`process_file`] chooses for C source, `-D`/`-U`/`-I` included.
+/// POSIX cflow, OPERANDS, names only `.s`; `.S` is the GCC convention for
+/// assembler that must go through the preprocessor first, and c17 accepts it,
+/// so cflow reads the same files the compiler does. The preprocessor settings
+/// match what [`process_file`] chooses for C source, `-D`/`-U`/`-I` included.
 fn preprocess_assembler(
     file: &str,
     args: &Args,

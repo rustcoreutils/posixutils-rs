@@ -9,14 +9,14 @@
 
 //! The token pool of `-j maxjobs`, shared with sub-makes.
 //!
-//! POSIX 105360-105384: make creates a pool of up to maxjobs - 1 tokens, and
-//! a sub-make that the `MAKE` macro or a `+` command line starts, given the
+//! POSIX make, OPTIONS (-j): make creates a pool of up to maxjobs - 1 tokens,
+//! and a sub-make that the `MAKE` macro or a `+` command line starts, given the
 //! same `-j` in `MAKEFLAGS`, "shall use the same token pool as its invoking
 //! make". The pool a make shares is a pipe holding one byte per token, its
 //! descriptors named in `MAKEFLAGS` as GNU make names them
-//! (`--jobserver-auth=R,W`), so that GNU make and this one each take part
-//! in the other's pool. A make with no sub-makes to share with keeps its
-//! tokens in a counter.
+//! (`--jobserver-auth=R,W`), so that GNU make and this one each take part in
+//! the other's pool. A make with no sub-makes to share with keeps its tokens in
+//! a counter.
 
 use std::os::fd::RawFd;
 use std::sync::{Arc, Mutex, OnceLock};

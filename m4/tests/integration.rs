@@ -336,10 +336,10 @@ fn define_option_rejects_a_name_starting_with_a_digit() {
     });
 }
 
-// POSIX 103940 leaves an ifelse of fewer than three arguments unspecified, so
-// where to warn is a quality call, and GNU m4 draws it at exactly two: two
-// comparands with no branch warns, while one argument or none is silent. This
-// warned for all three.
+// POSIX m4, EXTENDED DESCRIPTION, leaves an ifelse of fewer than three
+// arguments unspecified, so where to warn is a quality call, and GNU m4 draws
+// it at exactly two: two comparands with no branch warns, while one argument or
+// none is silent. This warned for all three.
 #[test]
 fn ifelse_warns_at_two_arguments_but_not_fewer() {
     for args in ["ifelse()", "ifelse(a)"] {

@@ -345,7 +345,7 @@ pub fn setval_sizes(func: &Function) -> HashMap<PseudoId, Bits> {
 /// IR opcodes whose codegen lowering emits a libc call (e.g. `Memcpy`,
 /// `Memmove` on both arches). Without this, chordal coloring will happily put
 /// a live pseudo into a caller-saved register that the codegen helper's
-/// embedded libc call silently overwrites — see `memory/MEMORY.md`
+/// embedded libc call silently overwrites.
 pub fn find_call_positions(func: &Function, is_call_like: impl Fn(Opcode) -> bool) -> Vec<usize> {
     find_insn_positions(func, |insn| is_call_like(insn.op))
 }

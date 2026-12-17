@@ -71,7 +71,8 @@ Only one string may be given when deleting without squeezing repeats."
     }
 }
 
-/// Enforce POSIX's restriction on `[:class:]` in string2 (118121-118124).
+/// Enforce POSIX's restriction on `[:class:]` in string2 (tr, EXTENDED
+/// DESCRIPTION).
 ///
 /// > When both the -d and -s options are specified, any of the character class
 /// > names shall be accepted in string2. Otherwise, only character class names
@@ -153,7 +154,7 @@ fn tr(args: &Args) -> Result<(), Box<dyn std::error::Error>> {
         )?;
     }
 
-    // POSIX 118043/118045: `-c` complements the set of *values* (so a
+    // POSIX tr, OPTIONS: `-c` complements the set of *values* (so a
     // multi-byte character outside the set is replaced once per byte), `-C`
     // the set of *characters* as defined by LC_CTYPE (replaced once).
     let complement = args.complement_char || args.complement_val;
@@ -395,13 +396,14 @@ mod parsing {
         pub char: DataTypeWithData,
     }
 
-    /// One of POSIX's twelve character-class names (118116-118117).
+    /// One of POSIX's twelve character-class names (tr, EXTENDED
+    /// DESCRIPTION).
     ///
     /// Kept symbolic through parsing: membership is a *predicate* over the
     /// current `LC_CTYPE`, not a finite set of characters, and the
     /// `[:lower:]`/`[:upper:]` pair carries the case-conversion meaning of
-    /// 118125-118130. Expanding a class to characters at parse time — as this
-    /// did — destroys both.
+    /// POSIX tr, EXTENDED DESCRIPTION. Expanding a class to characters at parse
+    /// time — as this did — destroys both.
     #[derive(Clone, Copy, PartialEq, Eq, Debug)]
     pub enum ClassName {
         Alnum,
@@ -485,13 +487,15 @@ mod parsing {
         ///
         /// Used only where a class must be paired positionally with individual
         /// characters of string2 — a case POSIX calls out as having undefined
-        /// order (118159-118162) and discourages. Set membership and case
-        /// conversion use [`ClassName::contains`] instead and never enumerate.
+        /// order (tr, EXTENDED DESCRIPTION) and discourages. Set membership and
+        /// case conversion use [`ClassName::contains`] instead and never
+        /// enumerate.
         /// The class's members, in ascending order.
         ///
         /// Only a translation that spreads distinct replacements across a class
         /// needs these; the common many-to-one case keeps the class a
-        /// predicate. POSIX leaves the order unspecified (118133-4).
+        /// predicate. POSIX leaves the order unspecified (tr, EXTENDED
+        /// DESCRIPTION).
         ///
         /// The scan stops at the Basic Multilingual Plane. `LC_CTYPE` can put
         /// members above it, but a translation that pairs them positionally
@@ -1171,12 +1175,13 @@ mod setup {
 
     /// One `[=c=]`, answered by libc.
     ///
-    /// POSIX defines the equivalence class by `LC_COLLATE` (118137-118138), and
-    /// there is no portable call to enumerate one — but every POSIX regex
-    /// engine must implement `[[=c=]]` in a bracket expression, so ask it.
-    /// On glibc in a UTF-8 locale the class is a singleton, which is why this
-    /// changes no output here; on a platform or locale where it is not, this is
-    /// correct where a hardcoded "the class is the character itself" was not.
+    /// POSIX defines the equivalence class by `LC_COLLATE` (tr, EXTENDED
+    /// DESCRIPTION), and there is no portable call to enumerate one — but every
+    /// POSIX regex engine must implement `[[=c=]]` in a bracket expression, so
+    /// ask it. On glibc in a UTF-8 locale the class is a singleton, which is
+    /// why this changes no output here; on a platform or locale where it is
+    /// not, this is correct where a hardcoded "the class is the character
+    /// itself" was not.
     struct EquivMatcher {
         regex: Option<plib::regex::Regex>,
     }
@@ -1338,13 +1343,13 @@ mod setup {
     }
 
     /// Split out `[:lower:]`↔`[:upper:]` pairings that sit at the same relative
-    /// position in the two operand lists (POSIX 118123-118130).
+    /// position in the two operand lists (POSIX tr, EXTENDED DESCRIPTION).
     ///
     /// Only attempted when the lists align one operand to one operand: a class
     /// paired against individual characters has to be enumerated instead, which
-    /// is the case POSIX calls out as having undefined order (118159-118162).
-    /// Returns the folds plus the two lists with those operands removed, so the
-    /// remaining positional pairing is unaffected.
+    /// is the case POSIX calls out as having undefined order (tr,
+    /// EXTENDED DESCRIPTION). Returns the folds plus the two lists with those
+    /// operands removed, so the remaining positional pairing is unaffected.
     fn extract_case_folds(
         string1: &[Operand],
         string2: &[Operand],
@@ -1429,12 +1434,13 @@ mod setup {
                         ));
                     }
                     Operand::Class(name) => {
-                        // POSIX 118122-5 allows a class in string2 only as the
-                        // case-conversion counterpart of its converse at the
-                        // same relative position in string1. The pass that
-                        // extracts those pairs gives up when the two operand
-                        // lists differ in length, and is not attempted at all
-                        // under `-c`/`-C`, so an unpaired class arrives here.
+                        // POSIX tr, EXTENDED DESCRIPTION, allows a class in
+                        // string2 only as the case-conversion counterpart of
+                        // its converse at the same relative position in
+                        // string1. The pass that extracts those pairs gives up
+                        // when the two operand lists differ in length, and is
+                        // not attempted at all under `-c`/`-C`, so an unpaired
+                        // class arrives here.
                         return Err(Box::from(format!(
                             "character class '[:{}:]' is valid in string2 only as the \
                              case conversion counterpart of '[:{}:]' in string1",
@@ -1696,12 +1702,13 @@ mod setup {
                         );
                     } else {
                         // A character repeated in string1 is unspecified
-                        // (118151-2), and every repetition writes the same
-                        // table slot -- so only the last one is observable.
-                        // Pair that position directly: looping to reach it
-                        // meant `tr '[x*18446744073709551615]y' ab` never
-                        // returned, and stopping the loop early would pair the
-                        // first position instead, which is a different answer.
+                        // (POSIX tr, EXTENDED DESCRIPTION), and every
+                        // repetition writes the same table slot -- so only the
+                        // last one is observable. Pair that position directly:
+                        // looping to reach it meant
+                        // `tr '[x*18446744073709551615]y' ab` never returned,
+                        // and stopping the loop early would pair the first
+                        // position instead, which is a different answer.
                         let last = position.saturating_add(n.saturating_sub(1_usize));
                         let replacement = replacements.at(last);
                         add_normal_char_with_replacement(
@@ -1729,7 +1736,8 @@ mod setup {
                         // Every member maps to the same character, so the class
                         // stays a predicate: membership follows LC_CTYPE and
                         // nothing is enumerated. This is the case POSIX blesses
-                        // (118159-62, "map several characters into one").
+                        // (EXTENDED DESCRIPTION, "map several characters into
+                        // one").
                         class_rules.push(ClassRule {
                             name: *name,
                             replacement: constant.convert_to_replacement(),
@@ -1737,9 +1745,9 @@ mod setup {
                     } else {
                         // string2 spreads distinct characters across part of
                         // the class, so those members have to be paired one by
-                        // one. POSIX leaves the order unspecified (118133-4);
-                        // ascending is as good as any, and matches what the old
-                        // ASCII enumeration gave.
+                        // one. POSIX leaves the order unspecified (EXTENDED
+                        // DESCRIPTION); ascending is as good as any, and
+                        // matches what the old ASCII enumeration gave.
                         //
                         // Most members map to whichever element absorbs the
                         // slack -- the `[c*]` fill, or the trailing element --
@@ -2199,7 +2207,7 @@ mod setup {
     /// A `[:lower:]`↔`[:upper:]` pairing, applied as a *function* rather than a
     /// table.
     ///
-    /// POSIX 118125-118130: when `[:lower:]` appears in string1 and
+    /// POSIX tr, EXTENDED DESCRIPTION: when `[:lower:]` appears in string1 and
     /// `[:upper:]` in string2, "the arrays shall contain the characters from
     /// the toupper mapping in the LC_CTYPE category of the current locale".
     /// Materializing those arrays and pairing them by index — which is how case
@@ -2242,9 +2250,9 @@ mod setup {
     /// A `[:class:]` in string1 whose every member maps to the same character.
     ///
     /// The common shape -- `tr '[:space:]' ' '`, `tr -cs '[:alpha:]' '[\n*]'`
-    /// -- and the only one POSIX defines a meaning for (118159-62). Keeping it
-    /// a predicate is what makes class membership follow the locale instead of
-    /// stopping at ASCII.
+    /// -- and the only one POSIX defines a meaning for (tr, EXTENDED
+    /// DESCRIPTION). Keeping it a predicate is what makes class membership
+    /// follow the locale instead of stopping at ASCII.
     #[derive(Clone, Copy)]
     pub struct ClassRule {
         pub name: ClassName,
@@ -2678,8 +2686,8 @@ mod transformation {
                 None => input_char(lead, next_bytes, consumed),
             };
 
-            // POSIX 118172-4: squeezing happens *after* translation, on the
-            // character that is about to be written.
+            // POSIX tr, EXTENDED DESCRIPTION: squeezing happens *after*
+            // translation, on the character that is about to be written.
             let payload = written.payload;
             let width = written.number_of_bytes as usize;
             let squeeze_check = self

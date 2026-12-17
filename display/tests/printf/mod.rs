@@ -660,8 +660,8 @@ fn test_audit_p3_unsigned_full_range() {
 
 #[test]
 fn test_audit_p6_overflow_saturates() {
-    // #P6: POSIX 112020-112024 requires the accumulated value to be written;
-    // the EXAMPLES table (112117-112120) shows strtol()-style saturation
+    // #P6: POSIX printf, EXTENDED DESCRIPTION, requires the accumulated value
+    // to be written; the EXAMPLES table shows strtol()-style saturation
     // together with a diagnostic and a non-zero exit status.
     printf_status_test(&["%d", "9999999999999999999999"], "9223372036854775807", 1);
     printf_status_test(
@@ -681,12 +681,12 @@ fn test_audit_p6_overflow_saturates() {
 
 #[test]
 fn test_audit_p1_numbered_conversions() {
-    // #P1 / POSIX 111973-111981 (Austin Group Defect 1592): conversions can
-    // name the nth argument operand with "%n$".
+    // #P1 / POSIX printf, EXTENDED DESCRIPTION (Austin Group Defect 1592):
+    // conversions can name the nth argument operand with "%n$".
     printf_test(&["%2$s %1$s\n", "one", "two"], "two one\n");
     printf_test(&["%1$s%1$s", "x"], "xx");
-    // 112064-112066: gaps are allowed -- "%3$s %1$d\n" evaluates the first and
-    // third operands but not the second.
+    // POSIX printf, APPLICATION USAGE: gaps are allowed -- "%3$s %1$d\n"
+    // evaluates the first and third operands but not the second.
     printf_test(&["%3$s %1$d\n", "7", "skipped", "third"], "third 7\n");
     // %% may be mixed with the numbered form.
     printf_test(&["%1$s%%\n", "x"], "x%\n");
@@ -698,8 +698,9 @@ fn test_audit_p1_numbered_conversions() {
 
 #[test]
 fn test_audit_p1_numbered_conversions_format_reuse() {
-    // 111994-111996: on reuse, n refers to the nth operand following the
-    // highest-numbered operand consumed by the previous use of the format.
+    // POSIX printf, EXTENDED DESCRIPTION: on reuse, n refers to the nth operand
+    // following the highest-numbered operand consumed by the previous use of
+    // the format.
     printf_test(&["%1$s\n", "a", "b", "c"], "a\nb\nc\n");
     printf_test(&["[%1$s-%2$s]", "a", "b", "c", "d"], "[a-b][c-d]");
     printf_test(&["%2$s%1$s", "a", "b", "c", "d"], "badc");
@@ -707,8 +708,8 @@ fn test_audit_p1_numbered_conversions_format_reuse() {
 
 #[test]
 fn test_audit_p1_numbered_missing_operand() {
-    // 111998-112000: a missing operand for a numbered conversion should be
-    // diagnosed and should not exit zero.
+    // POSIX printf, EXTENDED DESCRIPTION: a missing operand for a numbered
+    // conversion should be diagnosed and should not exit zero.
     printf_status_test(&["%1$s %2$s\n", "only"], "only \n", 1);
     printf_status_test(&["%3$s", "a"], "", 1);
 }
@@ -728,9 +729,9 @@ fn test_audit_unnumbered_conversions_unchanged() {
 
 #[test]
 fn test_audit_p4_empty_precision_is_zero() {
-    // #P4 / XBD 3562-3563: "The precision shall take the form of a <period>
-    // ('.') followed by a decimal digit string; a null digit string is
-    // treated as zero."
+    // #P4 / XBD 5, File Format Notation: "The precision shall take the form of
+    // a <period> ('.') followed by a decimal digit string; a null digit string
+    // is treated as zero."
     printf_test(&["%.f", "10"], "10");
     printf_test(&["%.f", "2.7"], "3");
     printf_test(&["%.s", "abc"], "");
@@ -742,8 +743,8 @@ fn test_audit_p4_empty_precision_is_zero() {
 
 #[test]
 fn test_audit_p7_zero_value_precision_zero() {
-    // #P7 / XBD 3615-3616: "The result of converting a zero value with a
-    // precision of 0 shall be no characters."
+    // #P7 / XBD 5, File Format Notation: "The result of converting a zero value
+    // with a precision of 0 shall be no characters."
     printf_test(&["%.0d", "0"], "");
     printf_test(&["%.0i", "0"], "");
     printf_test(&["%.0o", "0"], "");
@@ -753,14 +754,15 @@ fn test_audit_p7_zero_value_precision_zero() {
     // Non-zero values are unaffected, and the field width still applies.
     printf_test(&["%.0d", "5"], "5");
     printf_test(&["%3.0d|", "0"], "   |");
-    // '#' still forces a leading zero for the o conversion (XBD 3574-3575).
+    // '#' still forces a leading zero for the o conversion (XBD 5, File Format
+    // Notation).
     printf_test(&["%#.0o", "0"], "0");
 }
 
 #[test]
 fn test_audit_p8_zero_flag_ignored_for_nonfinite() {
-    // #P8 / XBD 3580-3582: the '0' flag pads with leading zeros "except when
-    // converting an infinity or NaN".
+    // #P8 / XBD 5, File Format Notation: the '0' flag pads with leading zeros
+    // "except when converting an infinity or NaN".
     printf_test(&["%08f", "inf"], "     inf");
     printf_test(&["%08f", "nan"], "     nan");
     printf_test(&["%08.2f", "inf"], "     inf");
@@ -772,7 +774,8 @@ fn test_audit_p8_zero_flag_ignored_for_nonfinite() {
 
 #[test]
 fn test_audit_p9_nonfinite_styles() {
-    // #P9 / XBD 3627-3632: f produces "inf"/"nan", F produces "INF"/"NAN".
+    // #P9 / XBD 5, File Format Notation: f produces "inf"/"nan", F produces
+    // "INF"/"NAN".
     printf_test(&["%f", "nan"], "nan");
     printf_test(&["%F", "nan"], "NAN");
     printf_test(&["%f", "inf"], "inf");
@@ -788,9 +791,9 @@ fn test_audit_p9_nonfinite_styles() {
 
 #[test]
 fn test_audit_p10_alt_form_octal() {
-    // #P10 / XBD 3574-3575: '#' "shall increase the precision to force the
-    // first digit of the result to be a zero" -- it is not a prefix, so it
-    // must not add a zero to a result that already has one.
+    // #P10 / XBD 5, File Format Notation: '#' "shall increase the precision to
+    // force the first digit of the result to be a zero" -- it is not a prefix,
+    // so it must not add a zero to a result that already has one.
     printf_test(&["%#o", "8"], "010");
     printf_test(&["%#.1o", "8"], "010");
     printf_test(&["%#.3o", "8"], "010");
@@ -804,15 +807,16 @@ fn test_audit_p10_alt_form_octal() {
 
 #[test]
 fn test_audit_p14_hex_float_precision() {
-    // #P14 / XBD 3594-3598: with the precision missing, it "shall be
-    // sufficient for an exact representation of the value" -- not the
+    // #P14 / XBD 5, File Format Notation: with the precision missing, it "shall
+    // be sufficient for an exact representation of the value" -- not the
     // default of 6 used by the other floating-point conversions.
     printf_test(&["%a", "1"], "0x1p+0");
     printf_test(&["%a", "0.5"], "0x1p-1");
     printf_test(&["%a", "3.5"], "0x1.cp+1");
     printf_test(&["%a", "255"], "0x1.fep+7");
     printf_test(&["%a", "0"], "0x0p+0");
-    // XBD 3600-3602: A uses "ABCDEF" for the digits and X/P instead of x/p.
+    // XBD 5, File Format Notation: A uses "ABCDEF" for the digits and X/P
+    // instead of x/p.
     printf_test(&["%A", "3.5"], "0X1.CP+1");
     // An explicit precision rounds rather than truncating: 3.5 is 0x1.c,
     // so one fewer digit rounds up and carries into the leading digit.
@@ -881,9 +885,9 @@ fn printf_diag_test(args: &[&str], expected_out: &str, expected_code: i32, stder
 
 #[test]
 fn test_audit_p12_quoted_constant_trailing_bytes() {
-    // #P12 / POSIX EXAMPLES 112128-112141: "Since the last two arguments
-    // contain more characters than used for the conversion, a diagnostic
-    // message is generated and the exit status is non-zero."
+    // #P12 / POSIX printf, EXAMPLES: "Since the last two arguments contain more
+    // characters than used for the conversion, a diagnostic message is
+    // generated and the exit status is non-zero."
     printf_diag_test(&["%d", "'-3"], "45", 1, "not completely converted");
     printf_diag_test(&["%d", "\"+3"], "43", 1, "not completely converted");
     // A constant with nothing after it is clean.
@@ -948,9 +952,10 @@ fn test_audit_p5_write_error_exit_status() {
 
 #[test]
 fn test_audit_p11_octal_escape_range() {
-    // #P11 / POSIX 111944-111946: \ddd names "a byte with the numeric value
-    // specified by the octal number".  Three digits can exceed a byte; the
-    // low 8 bits are kept rather than an arbitrary value being produced.
+    // #P11 / POSIX printf, EXTENDED DESCRIPTION: \ddd names "a byte with the
+    // numeric value specified by the octal number".  Three digits can exceed a
+    // byte; the low 8 bits are kept rather than an arbitrary value being
+    // produced.
     printf_bytes_test(&["\\400"], &[0x00]);
     printf_bytes_test(&["\\777"], &[0xff]);
     printf_bytes_test(&["\\101"], b"A");
@@ -961,7 +966,8 @@ fn test_audit_p11_octal_escape_range() {
 
 #[test]
 fn test_audit_integer_operand_forms_unchanged() {
-    // Guard the operand grammar the parser rewrite touched (112013-112018).
+    // Guard the operand grammar the parser rewrite touched (POSIX printf,
+    // EXTENDED DESCRIPTION).
     printf_test(&["%d", "10"], "10");
     printf_test(&["%d", "010"], "8");
     printf_test(&["%d", "0x10"], "16");
@@ -969,8 +975,8 @@ fn test_audit_integer_operand_forms_unchanged() {
     printf_test(&["%d", "+3"], "3");
     printf_test(&["%d", "-3"], "-3");
     printf_test(&["%d", "'3"], "51");
-    // Spec EXAMPLES 112128-112141: the extra byte is not used by the
-    // conversion, so this diagnoses and exits non-zero (see #P12).
+    // POSIX printf, EXAMPLES: the extra byte is not used by the conversion, so
+    // this diagnoses and exits non-zero (see #P12).
     printf_status_test(&["%d", "\"+3"], "43", 1);
     printf_test(&["%d", "0"], "0");
     printf_test(&["%d", ""], "0");

@@ -1489,7 +1489,7 @@ fn test_mv_multi_source_nondir_target() {
     fs::remove_dir_all(test_dir).unwrap();
 }
 
-// POSIX 108049-108050: a non-directory source with a trailing-slash target_file is an error.
+// POSIX mv, DESCRIPTION: a non-directory source with a trailing-slash target_file is an error.
 #[test]
 fn test_mv_nondir_source_trailing_slash() {
     let test_dir = &format!(
@@ -1513,7 +1513,7 @@ fn test_mv_nondir_source_trailing_slash() {
     fs::remove_dir_all(test_dir).unwrap();
 }
 
-// A cross-filesystem move falls back to copying, and POSIX mv step 6 (108097-108099) requires
+// A cross-filesystem move falls back to copying, and POSIX mv, DESCRIPTION, step 6, requires
 // links in the hierarchy to be duplicated as links. The copy engine read the link target from a
 // field the walk had left unset, and panicked, leaving an empty directory at the destination.
 #[test]

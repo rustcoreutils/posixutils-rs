@@ -9,10 +9,10 @@
 
 //! The protection an s-file carries, and who may edit it.
 //!
-//! POSIX 99077-99078: "SCCS file protection specified via the ceiling, floor,
-//! and authorized user list stored in the SCCS file shall be enforced when the
-//! -e option is used." The `l` flag adds locked releases, against which "get
-//! -e ... fails" (84047-84048).
+//! POSIX get, OPTIONS, -e: "SCCS file protection specified via the ceiling,
+//! floor, and authorized user list stored in the SCCS file shall be enforced
+//! when the -e option is used." The `l` flag adds locked releases, against
+//! which "get -e ... fails" (admin, OPTIONS, -f l).
 //!
 //! Every one of these was parsed by the s-file reader, written back out
 //! faithfully, and reported by `prs` -- and consulted by nobody. A release
@@ -78,7 +78,7 @@ pub fn check_edit(sccs: &SccsFile, release: u16, login: &Login) -> Result<(), Re
 ///
 /// "If the list of users is empty, then anyone may add deltas. If login or
 /// group ID is preceded by a '!', the users so specified shall be denied
-/// permission to make deltas" (POSIX 84088-84090). A denial outranks an
+/// permission to make deltas" (POSIX admin, OPTIONS, -a). A denial outranks an
 /// allowance, and a list that names only denials admits nobody -- which is
 /// what CSSC does, and follows from the list being non-empty.
 pub fn is_authorized(users: &[Vec<u8>], login: &[u8]) -> bool {
@@ -107,8 +107,9 @@ pub fn is_authorized(users: &[Vec<u8>], login: &[u8]) -> bool {
 /// Whether one list entry covers `login`.
 ///
 /// "A group ID shall be equivalent to specifying all login names common to
-/// that group ID" (POSIX 84085-84086), so a numeric entry matches both the
-/// group's supplementary member list and any user whose primary group it is.
+/// that group ID" (POSIX admin, OPTIONS, -a), so a numeric entry matches both
+/// the group's supplementary member list and any user whose primary group it
+/// is.
 fn entry_matches(entry: &[u8], login: &[u8]) -> bool {
     if entry == login {
         return true;

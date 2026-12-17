@@ -9,9 +9,9 @@
 
 //! The layout of an `ar` archive, shared by `ar` and `strip`.
 //!
-//! POSIX (RATIONALE 84538-84542) does not mandate a particular `ar` archive
-//! format. Two are written here, both beginning with the magic `"!<arch>\n"`
-//! and holding each member behind a 60-byte ASCII header ([`Layout`]):
+//! POSIX (ar, RATIONALE) does not mandate a particular `ar` archive format. Two
+//! are written here, both beginning with the magic `"!<arch>\n"` and holding
+//! each member behind a 60-byte ASCII header ([`Layout`]):
 //!
 //! - **System V**, the format of GNU and Linux: a `"/"` symbol-table member,
 //!   a `"//"` member for names too long for the header, and members padded
@@ -174,9 +174,9 @@ pub fn write_archive<W: Write>(
 /// an even offset.
 ///
 /// The symbol table is written when at least one member is an object file
-/// (POSIX 84372-84373), even one that exports nothing, and not otherwise:
+/// (POSIX ar, DESCRIPTION), even one that exports nothing, and not otherwise:
 /// its count is binary, and an archive made of printable files is to be
-/// printable itself (84369-84370).
+/// printable itself.
 ///
 /// The pad byte follows the data and is not counted in the header's size
 /// field: a reader that counted it would hand the newline back as part of
@@ -800,10 +800,9 @@ mod tests {
         assert_eq!(&out[28..40], b"9999991000  ");
     }
 
-    /// POSIX 84369-84373: the symbol table is for object files, and an
+    /// POSIX ar, DESCRIPTION: the symbol table is for object files, and an
     /// archive of printable files is printable. With no object among the
-    /// members there is no "/" member: the first header is the first
-    /// member's.
+    /// members there is no "/" member: the first header is the first member's.
     #[test]
     fn sysv_archive_without_an_object_has_no_symbol_table() {
         let member = Member {

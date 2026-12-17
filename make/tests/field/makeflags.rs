@@ -7,8 +7,8 @@
 // SPDX-License-Identifier: MIT
 //
 
-//! `MAKEFLAGS` as a GNU make parent writes it, and as this make writes it
-//! for its own children (POSIX 105856-105865).
+//! `MAKEFLAGS` as a GNU make parent writes it, and as this make writes it for
+//! its own children (POSIX make, Macros).
 //!
 //! A Debian build runs `debian/rules` under GNU make, and the make it starts
 //! below inherits GNU's `MAKEFLAGS`. Flags this make does not implement are
@@ -82,8 +82,8 @@ fn macros_after_the_separator_are_command_line_macros() {
     run("w -- V=a\\ b", &[]).ok("[a b] [-- V=a\\ b]\n");
 }
 
-// POSIX 105856: command-line macros are added to MAKEFLAGS, quoted so that
-// a child make recovers the value.
+// POSIX make, Macros: command-line macros are added to MAKEFLAGS, quoted so
+// that a child make recovers the value.
 #[test]
 fn command_line_macros_are_passed_to_children() {
     let dir = Dir::new("makeflags_children");

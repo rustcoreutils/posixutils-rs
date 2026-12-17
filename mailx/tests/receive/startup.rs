@@ -33,7 +33,7 @@ fn startup_copy_is_diagnosed() {
 }
 
 /// Lowercase `copy`/`save` are legal in a start-up file; only the capitalized
-/// forms are not (spec 104557-104559).
+/// forms are not (POSIX mailx, Start-Up in mailx).
 #[test]
 fn startup_rejects_only_the_capitalized_file_commands() {
     for (line, rejected) in [

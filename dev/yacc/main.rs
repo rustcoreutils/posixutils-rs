@@ -206,7 +206,7 @@ fn run(opts: &Options) -> Result<(), YaccError> {
         ))
     })?;
 
-    // POSIX CONSEQUENCES OF ERRORS (123202-4): "summary information in the
+    // POSIX yacc, CONSEQUENCES OF ERRORS: "summary information in the
     // description file shall always be produced if the -v flag is present."
     // If a stage fails before codegen builds the full description, emit a
     // stub so a y.output still exists.

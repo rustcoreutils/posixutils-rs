@@ -54,7 +54,7 @@ struct Args {
     )]
     dereference: bool,
 
-    // Unlike -H and -L this carries no `requires = "recursive"`: the cp synopsis (POSIX 90580)
+    // Unlike -H and -L this carries no `requires = "recursive"`: the cp SYNOPSIS
     // allows -P in all three forms.
     #[arg(
         short = 'P',
@@ -118,9 +118,9 @@ struct Args {
 /// Resolves which of -H, -L and -P is in effect.
 ///
 /// `overrides_with_all` leaves at most one of the three set, so this is a straight mapping; the
-/// interesting part is the default. Without -R, POSIX 90610-90612 requires acting on what a link
-/// refers to. With -R and none of the three given, 90614-90615 leaves it unspecified, and both
-/// GNU and the BSDs behave as -P -- which is also the only choice that keeps a recursive copy
+/// interesting part is the default. Without -R, POSIX cp, DESCRIPTION, requires acting on what a
+/// link refers to. With -R and none of the three given, the same section leaves it unspecified, and
+/// both GNU and the BSDs behave as -P -- which is also the only choice that keeps a recursive copy
 /// inside the tree it was pointed at.
 fn deref_mode(args: &Args) -> DerefMode {
     let implied_p =
@@ -230,7 +230,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     };
 
-    // POSIX cp DESCRIPTION (90605-90606): "It shall be an error if target does not exist and more
+    // POSIX cp, DESCRIPTION: "It shall be an error if target does not exist and more
     // than two operands are specified, or if target exists and does not name a directory." Both
     // map to: more than one source with a target that is not an existing directory.
     if !dir_exists && sources.len() > 1 {

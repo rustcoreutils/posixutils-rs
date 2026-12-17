@@ -21,10 +21,10 @@ use std::{error::Error, io::Write, iter::Peekable, slice::Iter, sync::OnceLock};
 /// Receives each diagnostic, without a utility-name prefix or newline.
 pub type DiagSink<'a> = dyn FnMut(&str) + 'a;
 
-/// The locale's radix character, resolved once.  POSIX 111924-111926 makes
-/// `LC_NUMERIC` determine the character used by the e, E, f, g, and G
-/// conversions; Rust's own formatting is locale-independent and always emits
-/// a <period>, so the result is substituted after formatting.
+/// The locale's radix character, resolved once.  POSIX printf, ENVIRONMENT
+/// VARIABLES, makes `LC_NUMERIC` determine the character used by the e, E, f,
+/// g, and G conversions; Rust's own formatting is locale-independent and always
+/// emits a <period>, so the result is substituted after formatting.
 fn radix_char() -> &'static str {
     static RADIX: OnceLock<String> = OnceLock::new();
     RADIX.get_or_init(crate::locale::radix_char)
@@ -46,13 +46,13 @@ fn apply_radix_char(formatted: String) -> String {
 struct ConvSpec {
     // the conversion specifier character
     spec: char,
-    // the 1-based argument operand number of a "%n$" conversion (POSIX
-    // 111973-111981); None for an ordinary, unnumbered conversion
+    // the 1-based argument operand number of a "%n$" conversion (POSIX printf,
+    // EXTENDED DESCRIPTION); None for an ordinary, unnumbered conversion
     arg_number: Option<usize>,
     // the minimum field width
     width: Option<usize>,
-    // the width is a "*", taken from the next operand (an extension, as in
-    // dash and bash; POSIX 112045-112048 permits it)
+    // the width is a "*", taken from the next operand (an extension, as in dash
+    // and bash; POSIX printf, APPLICATION USAGE, permits it)
     width_from_arg: bool,
     // the precision
     precision: Option<usize>,
@@ -115,9 +115,9 @@ enum ParsedBackslashSequence {
     Undefined(u8),
 }
 
-/// Parse the `\ddd` escape of POSIX 111944-111946: one, two, or three octal
-/// digits naming "a byte with the numeric value specified by the octal
-/// number".
+/// Parse the `\ddd` escape of POSIX printf, EXTENDED DESCRIPTION: one, two, or
+/// three octal digits naming "a byte with the numeric value specified by the
+/// octal number".
 ///
 /// Three digits can name a value above 377, which does not fit the byte the
 /// spec calls for; the low 8 bits are kept (so `\400` is `\0`, as in every
@@ -222,8 +222,8 @@ fn escaped_char(
 }
 
 /// Recognize the `n$` prefix of a numbered conversion specification, POSIX
-/// 111973-111975: `"%n$"`, where n is a decimal integer in [1,{NL_ARGMAX}]
-/// giving the argument operand number.
+/// printf, EXTENDED DESCRIPTION: `"%n$"`, where n is a decimal integer in
+/// [1,{NL_ARGMAX}] giving the argument operand number.
 ///
 /// The iterator is positioned just past the introducing `'%'`.  A numbered
 /// prefix is recognized only when a run of digits is followed by `'$'`, so
@@ -360,10 +360,11 @@ fn tokenize_format_str(format: &[u8]) -> Result<Vec<Token>, Box<dyn Error>> {
                 }
                 ParseState::Precision => {
                     if current_byte == b'.' {
-                        // XBD 3562-3563: "The precision shall take the form of
-                        // a <period> ('.') followed by a decimal digit string;
-                        // a null digit string is treated as zero."  Commit to
-                        // zero now; any digits that follow overwrite it.
+                        // XBD 5, File Format Notation: "The precision shall
+                        // take the form of a <period> ('.') followed by a
+                        // decimal digit string; a null digit string is treated
+                        // as zero."  Commit to zero now; any digits that follow
+                        // overwrite it.
                         conv_spec.precision = Some(0);
                         state = ParseState::PrecisionValue;
 
@@ -520,8 +521,8 @@ fn justify_for(conv: &ConvSpec, zero_allowed: bool) -> Justify {
 }
 
 /// Format a signed integer (the `d` and `i` conversions) with all POSIX flags
-/// applied.  The `+` and <space> flags are meaningful only here: XBD 3569-3570
-/// define them in terms of a *signed* conversion.
+/// applied.  The `+` and <space> flags are meaningful only here: XBD 5, File
+/// Format Notation, defines them in terms of a *signed* conversion.
 fn format_integer_signed(conv: &ConvSpec, value: i64) -> Vec<Piece> {
     let sign_char = if value < 0 {
         Some(b'-')
@@ -539,8 +540,9 @@ fn format_integer_signed(conv: &ConvSpec, value: i64) -> Vec<Piece> {
 /// Format an integer with all POSIX flags applied.
 ///
 /// `magnitude` is the absolute value to render; `sign_char` is the sign (or
-/// <space>) to prepend, already decided by the caller, and is always `None`
-/// for the unsigned conversions `o`, `u`, `x`, and `X` (XBD 3607-3608).
+/// <space>) to prepend, already decided by the caller, and is always `None` for
+/// the unsigned conversions `o`, `u`, `x`, and `X` (XBD 5, File Format
+/// Notation).
 fn format_integer(
     conv: &ConvSpec,
     magnitude: u64,
@@ -548,8 +550,8 @@ fn format_integer(
     base: u32,
     upper: bool,
 ) -> Vec<Piece> {
-    // Convert to string in the appropriate base.  XBD 3615-3616: "The result
-    // of converting a zero value with a precision of 0 shall be no
+    // Convert to string in the appropriate base.  XBD 5, File Format Notation:
+    // "The result of converting a zero value with a precision of 0 shall be no
     // characters."
     let mut digits: String = if magnitude == 0 && conv.precision == Some(0) {
         String::new()
@@ -566,9 +568,10 @@ fn format_integer(
     // zeros.
     let zeros = conv.precision.unwrap_or(0).saturating_sub(digits.len());
 
-    // XBD 3574-3575: for the o conversion, '#' "shall increase the precision
-    // to force the first digit of the result to be a zero" — it is not a
-    // prefix, so it must not add a zero to a result that already has one.
+    // XBD 5, File Format Notation: for the o conversion, '#' "shall increase
+    // the precision to force the first digit of the result to be a zero" — it
+    // is not a prefix, so it must not add a zero to a result that already has
+    // one.
     if base == 8 && conv.alt_form && zeros == 0 && !digits.starts_with('0') {
         digits.insert(0, '0');
     }
@@ -588,7 +591,7 @@ fn format_integer(
     lead.extend(sign_char);
     lead.extend_from_slice(prefix);
 
-    // With a precision, the '0' flag is ignored (XBD 3580-3582).
+    // With a precision, the '0' flag is ignored (XBD 5, File Format Notation).
     let how = justify_for(conv, conv.precision.is_none());
     let body = Body {
         head: Vec::new(),
@@ -609,17 +612,18 @@ fn parse_float_arg(arg: &[u8]) -> Result<(f64, bool), String> {
         Err(_) => return Err(gettext("invalid UTF-8")),
     };
 
-    // strtod() skips leading blanks but stops at trailing ones, which are
-    // then "not completely converted" (POSIX 112020-112024).
+    // strtod() skips leading blanks but stops at trailing ones, which are then
+    // "not completely converted" (POSIX printf, EXTENDED DESCRIPTION).
     let arg_str = arg_str.trim_start();
 
     if arg_str.is_empty() {
         return Err(gettext("expected numeric value"));
     }
 
-    // Check for character constant: 'c or "c.  POSIX 112013-112018 attaches
-    // this extension to the integer conversions; accepting it here too is a
-    // superset, and matches every other implementation.
+    // Check for character constant: 'c or "c.  POSIX printf, EXTENDED
+    // DESCRIPTION, attaches this extension to the integer conversions;
+    // accepting it here too is a superset, and matches every other
+    // implementation.
     if (arg_str.starts_with('\'') || arg_str.starts_with('"')) && arg_str.len() >= 2 {
         let ch = arg_str.chars().nth(1).unwrap();
         return Ok((ch as u32 as f64, arg_str.chars().count() == 2));
@@ -781,8 +785,9 @@ fn format_general(value: f64, precision: usize, upper: bool, alt_form: bool) -> 
     }
 }
 
-/// Render an infinity or a NaN in the style XBD 3627-3632 prescribes: the
-/// lowercase conversions produce "inf"/"nan", the uppercase ones "INF"/"NAN".
+/// Render an infinity or a NaN in the style XBD 5, File Format Notation,
+/// prescribes: the lowercase conversions produce "inf"/"nan", the uppercase
+/// ones "INF"/"NAN".
 fn format_nonfinite(value: f64, upper: bool) -> Option<String> {
     if !value.is_finite() {
         let text = match (value.is_nan(), upper) {
@@ -810,9 +815,10 @@ const HEX_MANTISSA_DIGITS: usize = 13;
 
 /// Format a floating point number in hexadecimal format (%a/%A).
 ///
-/// `precision` is `None` when the format omitted it, which per XBD 3594-3598
-/// means "sufficient for an exact representation of the value" — for a binary
-/// FLT_RADIX that is the mantissa with its trailing zeros removed.
+/// `precision` is `None` when the format omitted it, which per XBD 5, File
+/// Format Notation, means "sufficient for an exact representation of the value"
+/// — for a binary FLT_RADIX that is the mantissa with its trailing zeros
+/// removed.
 fn format_hex_float(value: f64, precision: Option<usize>, upper: bool) -> String {
     if let Some(text) = format_nonfinite(value, upper) {
         return text;
@@ -855,17 +861,17 @@ fn format_hex_float(value: f64, precision: Option<usize>, upper: bool) -> String
         mantissa = (rounded & ((1_u64 << fraction_bits) - 1)) << shift;
     }
 
-    // XBD 3600-3601: "The letters "abcdef" shall be used for a conversion and
-    // the letters "ABCDEF" for A conversion."
+    // XBD 5, File Format Notation: "The letters "abcdef" shall be used for a
+    // conversion and the letters "ABCDEF" for A conversion."
     let mantissa_hex = if upper {
         format!("{mantissa:013X}")
     } else {
         format!("{mantissa:013x}")
     };
     let frac_part = match precision {
-        // XBD 3594-3598: with the precision missing and a binary FLT_RADIX,
-        // it "shall be sufficient for an exact representation of the value",
-        // and trailing zeros may be omitted.
+        // XBD 5, File Format Notation: with the precision missing and a binary
+        // FLT_RADIX, it "shall be sufficient for an exact representation of the
+        // value", and trailing zeros may be omitted.
         None => {
             let trimmed = mantissa_hex.trim_end_matches('0');
             if trimmed.is_empty() {
@@ -874,8 +880,8 @@ fn format_hex_float(value: f64, precision: Option<usize>, upper: bool) -> String
                 format!(".{trimmed}")
             }
         }
-        // XBD 3599: with a precision of zero and no '#' flag, no
-        // decimal-point character appears.
+        // XBD 5, File Format Notation: with a precision of zero and no '#'
+        // flag, no decimal-point character appears.
         Some(0) => String::new(),
         Some(prec) => {
             let mut digits = mantissa_hex
@@ -950,8 +956,9 @@ fn float_body(conv: &ConvSpec, abs_value: f64) -> Body {
         formatted
     };
 
-    // POSIX 111924-111926 / XBD 3623-3624: LC_NUMERIC determines the radix
-    // character.  Rust's formatting always produces a <period>.
+    // POSIX printf, ENVIRONMENT VARIABLES / XBD 5, File Format
+    // Notation: LC_NUMERIC determines the radix character.  Rust's formatting
+    // always produces a <period>.
     let formatted = apply_radix_char(formatted).into_bytes();
 
     // The excess zeros end the digits: they precede an exponent.  (A
@@ -1004,8 +1011,8 @@ fn format_float(conv: &ConvSpec, value: f64) -> Vec<Piece> {
         None
     };
 
-    // XBD 3580-3582: the '0' flag pads with leading zeros "except when
-    // converting an infinity or NaN".
+    // XBD 5, File Format Notation: the '0' flag pads with leading zeros "except
+    // when converting an infinity or NaN".
     let how = justify_for(conv, abs_value.is_finite());
     justify(
         sign_char.into_iter().collect(),
@@ -1074,7 +1081,8 @@ struct IntOperand {
     fully_consumed: bool,
 }
 
-/// Parse an integer argument according to POSIX rules (112013-112018):
+/// Parse an integer argument according to POSIX rules (printf, EXTENDED
+/// DESCRIPTION):
 /// - Leading + or - allowed
 /// - 0x or 0X prefix for hexadecimal
 /// - 0 prefix for octal
@@ -1094,8 +1102,9 @@ fn parse_integer_arg(arg: &[u8]) -> Result<IntOperand, String> {
         Err(_) => return Err(gettext("invalid UTF-8")),
     };
 
-    // A C integer constant may be preceded by blanks (strtol() skips them),
-    // but trailing bytes are "not completely converted" (112020-112024).
+    // A C integer constant may be preceded by blanks (strtol() skips them), but
+    // trailing bytes are "not completely converted" (POSIX printf, EXTENDED
+    // DESCRIPTION).
     let arg_str = arg_str.trim_start();
 
     // Blanks alone are not a constant.  (An operand that is empty to begin
@@ -1109,9 +1118,9 @@ fn parse_integer_arg(arg: &[u8]) -> Result<IntOperand, String> {
         let ch = arg_str.chars().nth(1).unwrap();
         return Ok(IntOperand {
             value: i128::from(u32::from(ch)),
-            // POSIX EXAMPLES 112128-112141: bytes beyond the quoted character
-            // are not used by the conversion, so a diagnostic is generated
-            // and the exit status is non-zero.
+            // POSIX printf, EXAMPLES: bytes beyond the quoted character are not
+            // used by the conversion, so a diagnostic is generated and the exit
+            // status is non-zero.
             fully_consumed: arg_str.chars().count() == 2,
         });
     }
@@ -1125,10 +1134,10 @@ fn parse_integer_arg(arg: &[u8]) -> Result<IntOperand, String> {
         (false, arg_str)
     };
 
-    // Split the magnitude into a radix and the run of digits valid for it.
-    // Only digits of the right radix are handed to the parser, so the sole
-    // remaining failure mode is a magnitude too large for i128 — which is
-    // saturated rather than rejected, per 112020-112024.
+    // Split the magnitude into a radix and the run of digits valid for it. Only
+    // digits of the right radix are handed to the parser, so the sole remaining
+    // failure mode is a magnitude too large for i128 — which is saturated
+    // rather than rejected, per POSIX printf, EXTENDED DESCRIPTION.
     let (radix, digits) = if let Some(hex) = num_str
         .strip_prefix("0x")
         .or_else(|| num_str.strip_prefix("0X"))
@@ -1156,9 +1165,9 @@ fn parse_integer_arg(arg: &[u8]) -> Result<IntOperand, String> {
     })
 }
 
-/// Evaluate an integer operand, emitting the diagnostics POSIX 112020-112024
-/// requires.  Returns the value and whether an error was reported; on error
-/// the caller still writes the accumulated value, as the spec directs.
+/// Evaluate an integer operand, emitting the diagnostics POSIX printf, EXTENDED
+/// DESCRIPTION, requires.  Returns the value and whether an error was reported;
+/// on error the caller still writes the accumulated value, as the spec directs.
 fn eval_integer_arg(arg: &[u8], diag: &mut DiagSink) -> (IntOperand, bool) {
     match parse_integer_arg(arg) {
         Ok(operand) => {
@@ -1187,9 +1196,9 @@ fn eval_integer_arg(arg: &[u8], diag: &mut DiagSink) -> (IntOperand, bool) {
     }
 }
 
-/// Report an operand whose value did not fit the conversion.  POSIX
-/// 112020-112024 requires the diagnostic alongside the saturated value; the
-/// wording follows the spec's own EXAMPLES table (112117-112120).
+/// Report an operand whose value did not fit the conversion.  POSIX printf,
+/// EXTENDED DESCRIPTION, requires the diagnostic alongside the saturated value;
+/// the wording follows the spec's own EXAMPLES table.
 fn report_overflow(arg: &[u8], diag: &mut DiagSink) {
     let arg_str = String::from_utf8_lossy(arg);
     diag(&format!("{arg_str}: {}", gettext("arithmetic overflow")));
@@ -1197,8 +1206,8 @@ fn report_overflow(arg: &[u8], diag: &mut DiagSink) {
 
 /// Format an argument under one of the unsigned conversions (`o`, `u`, `x`,
 /// `X`).  A negative operand is reinterpreted as its two's-complement bit
-/// pattern, matching `strtoul()` and XBD 3607-3608's "unsigned octal /
-/// unsigned decimal / unsigned hexadecimal notation".
+/// pattern, matching `strtoul()` and XBD 5, File Format Notation's "unsigned
+/// octal / unsigned decimal / unsigned hexadecimal notation".
 fn format_arg_uint_base(
     conv: &ConvSpec,
     arg: &[u8],
@@ -1232,9 +1241,9 @@ fn format_arg_uint_base(
     )
 }
 
-/// Format an argument under the signed conversions (`d`, `i`).  An
-/// out-of-range operand saturates to `i64::MIN`/`i64::MAX`, which is what
-/// `strtol()` returns and what the spec's EXAMPLES (112117-112120) show.
+/// Format an argument under the signed conversions (`d`, `i`).  An out-of-range
+/// operand saturates to `i64::MIN`/`i64::MAX`, which is what `strtol()` returns
+/// and what the spec's EXAMPLES show.
 fn format_arg_int(conv: &ConvSpec, arg: &[u8], diag: &mut DiagSink) -> (Vec<Piece>, bool) {
     let (operand, mut had_error) = eval_integer_arg(arg, diag);
 
@@ -1491,9 +1500,9 @@ pub fn printf(
         .iter()
         .any(|t| matches!(t, Token::Conversion(c) if c.spec != '%'));
 
-    // Operands consumed by previous uses of the format operand.  POSIX
-    // 111994-111996: on format reuse, the n of a "%n$" conversion refers to
-    // the nth operand *following* the highest-numbered operand the previous
+    // Operands consumed by previous uses of the format operand.  POSIX printf,
+    // EXTENDED DESCRIPTION: on format reuse, the n of a "%n$" conversion refers
+    // to the nth operand *following* the highest-numbered operand the previous
     // use consumed.
     let mut base = 0_usize;
 
@@ -1539,9 +1548,9 @@ pub fn printf(
                         highest_numbered = highest_numbered.max(n);
                         let index = base + n - 1;
                         if index >= arguments.len() {
-                            // POSIX 111998-112000: a missing operand for a
-                            // numbered conversion should be diagnosed and
-                            // should not exit zero.
+                            // POSIX printf, EXTENDED DESCRIPTION: a missing
+                            // operand for a numbered conversion should be
+                            // diagnosed and should not exit zero.
                             diag(&format!(
                                 "{} %{n}$",
                                 gettext("missing argument for conversion")
@@ -1601,9 +1610,9 @@ pub fn printf(
         base = consumed;
     }
 
-    // POSIX 112028-112030: a failed write is an error.  A buffered sink
-    // (standard output is line-buffered) still holds anything not ending in
-    // a <newline>, and its write error would otherwise be lost.
+    // POSIX printf, EXIT STATUS: a failed write is an error.  A buffered sink
+    // (standard output is line-buffered) still holds anything not ending in a
+    // <newline>, and its write error would otherwise be lost.
     output.flush()?;
 
     Ok(had_error)

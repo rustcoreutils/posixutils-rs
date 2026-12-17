@@ -155,7 +155,8 @@ fn read_into_body(msg: &mut ComposedMessage, args: &str, vars: &Variables) -> Re
     Ok(())
 }
 
-/// `~w`: write the body to a file, created or appended to (spec 105094-105097).
+/// `~w`: write the body to a file, created or appended to (POSIX mailx, Command
+/// Escapes in mailx).
 fn write_body(msg: &ComposedMessage, args: &str, vars: &Variables) -> Result<()> {
     let path = expand_local_prefixes(args, vars);
     crate::util::private_open()
@@ -296,7 +297,8 @@ fn parse_edited_message(content: &[u8], msg: &mut ComposedMessage) -> Result<()>
 
 /// `~h`: prompt for the Subject, To, Cc, and Bcc header fields.
 ///
-/// Only when standard input is a terminal (spec 105065).
+/// Only when standard input is a terminal (POSIX mailx, Command Escapes in
+/// mailx).
 fn prompt_headers(msg: &mut ComposedMessage) -> Result<()> {
     if !io::stdin().is_terminal() {
         return Ok(());
@@ -415,8 +417,8 @@ fn pipe_through_command(input: &[u8], cmd: &str, vars: &Variables) -> Result<Vec
 
 /// Execute a mailx command-level request from input mode (`~:` / `~_`).
 ///
-/// The one interpreter runs it (spec 105048-105049), and each command's
-/// context mask decides whether it is legal in input mode.
+/// The one interpreter runs it (POSIX mailx, Command Escapes in mailx), and
+/// each command's context mask decides whether it is legal in input mode.
 fn execute_input_mode_command(line: &str, vars: &mut Variables, interp: &mut Interp) -> Result<()> {
     // Input mode has no message store; commands needing one are excluded by
     // their context mask, so this scratch mailbox is never read from.

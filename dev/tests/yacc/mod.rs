@@ -828,9 +828,10 @@ expr : NUM
 
 #[test]
 fn test_yydebug_enabled_at_compile_without_t_flag() {
-    // POSIX 123150-4: "If YYDEBUG has a non-zero value, the debugging code
-    // shall be included." A parser generated WITHOUT -t must still honor a
-    // compile-time -DYYDEBUG=1 and emit a runtime trace when yydebug != 0.
+    // POSIX yacc, Debugging the Parser: "If YYDEBUG has a non-zero value, the
+    // debugging code shall be included." A parser generated WITHOUT -t must
+    // still honor a compile-time -DYYDEBUG=1 and emit a runtime trace when
+    // yydebug != 0.
     let grammar = r#"
 %{
 #include <stdio.h>
@@ -3764,7 +3765,7 @@ fn test_description_file_reports_table_limits() {
 
     assert!(
         desc.contains("Internal table limits"),
-        "description file must report internal table limits (POSIX 123740-3): {}",
+        "description file must report internal table limits (POSIX yacc, Description File): {}",
         desc
     );
 }
@@ -3809,8 +3810,8 @@ fn test_description_stub_write_failure_warns() {
 
 #[test]
 fn test_p_prefix_leaves_token_names_unmangled() {
-    // POSIX 123655-60: -p renames only the external names yacc produces, not
-    // user-declared token names (the lexer in another TU still says NUM).
+    // POSIX yacc, OPTIONS: -p renames only the external names yacc produces,
+    // not user-declared token names (the lexer in another TU still says NUM).
     let grammar = "%token NUM\n%%\nexpr : NUM ;\n";
     let code = gen_and_read(&["-p", "foo"], grammar, "y.tab.c");
 
@@ -3828,7 +3829,7 @@ fn test_p_prefix_leaves_token_names_unmangled() {
 
 #[test]
 fn test_multibyte_char_literal_rejected() {
-    // POSIX RATIONALE 124342-6: multi-byte characters must not be returned as
+    // POSIX yacc, RATIONALE: multi-byte characters must not be returned as
     // character literals. A char literal's token number is its byte value, so
     // a codepoint > 255 (here U+20AC '€') cannot be represented and is an error.
     let grammar = "%token NUM\n%%\nexpr : '\u{20ac}' | NUM ;\n";
@@ -4533,12 +4534,12 @@ s : A { printf("a\" $1 b"); z = $1; }
 
 #[test]
 fn test_default_value_applies_to_rules_that_have_an_action() {
-    // POSIX 123922: "By default, the value of a rule shall be the value of the
-    // first element in it." That default is not conditional on the rule having
-    // no action -- an action that never assigns $$ still gets it. Emitting the
-    // assignment only in the action-less branch left `yyval` holding the
-    // *previous* reduction's value, so `b` below came out as 100 (a's value)
-    // instead of 9.
+    // POSIX yacc, Grammar Rules in yacc: "By default, the value of a rule shall
+    // be the value of the first element in it." That default is not conditional
+    // on the rule having no action -- an action that never assigns $$ still
+    // gets it. Emitting the assignment only in the action-less branch left
+    // `yyval` holding the *previous* reduction's value, so `b` below came out
+    // as 100 (a's value) instead of 9.
     let grammar = r#"
 %{
 #include <stdio.h>
@@ -4679,8 +4680,8 @@ fn test_mid_rule_action_reads_values_to_its_left() {
     // non-terminal, and transform_action was handed *that* production's RHS
     // length (0) to resolve $n against. Every reference therefore landed past
     // the top of the value stack: `$1` emitted `yyvsp[1]` instead of
-    // `yyvsp[0]`, reading whatever was above the stack. POSIX 123914-15
-    // requires the action to reach values to its left.
+    // `yyvsp[0]`, reading whatever was above the stack. POSIX yacc, Grammar
+    // Rules in yacc, requires the action to reach values to its left.
     //
     // Positions in the rule below, counting mid-rule actions as elements:
     //   $1 = A, $2 = the first mid-rule action, $3 = B,
@@ -4823,8 +4824,8 @@ x : A A ;
 
 #[test]
 fn test_rule_precedence_comes_from_the_last_terminal() {
-    // POSIX 124050: a rule's precedence is that of "the last token or literal
-    // in the body of the rule". Taking the last terminal that *has* a
+    // POSIX yacc, Conflicts: a rule's precedence is that of "the last token or
+    // literal in the body of the rule". Taking the last terminal that *has* a
     // precedence instead let `e : e '+' FOO e` inherit '+' and silently
     // resolve a shift/reduce conflict. bison 3.8 reports 1 conflict here.
     let grammar = r#"

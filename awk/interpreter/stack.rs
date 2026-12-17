@@ -517,8 +517,9 @@ macro_rules! compare_op {
             (AwkValueVariant::UninitializedScalar, AwkValueVariant::UninitializedScalar) => {
                 $stack.push_value(bool_to_f64(0.0 $op 0.0))?;
             }
-            // POSIX 85481: an uninitialized value (including a nonexistent or
-            // empty field) compared with a number is compared numerically.
+            // POSIX awk, Expressions in awk: an uninitialized value (including
+            // a nonexistent or empty field) compared with a number is compared
+            // numerically.
             (AwkValueVariant::Number(n), AwkValueVariant::UninitializedScalar) => {
                 $stack.push_value(bool_to_f64(*n $op 0.0))?;
             }

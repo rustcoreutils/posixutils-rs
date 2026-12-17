@@ -270,8 +270,8 @@ fn corrupt_body(sfile: &std::path::Path, needle: &[u8]) {
 }
 
 /// The exit status is "a bit string where set bits are interpreted as follows"
-/// (spec 120325-120335). 0x20 (corrupted SCCS file) and 0x10 (cannot open file
-/// or file not SCCS) are distinct conditions and must not be conflated.
+/// (POSIX val, EXIT STATUS). 0x20 (corrupted SCCS file) and 0x10 (cannot open
+/// file or file not SCCS) are distinct conditions and must not be conflated.
 #[test]
 fn val_distinguishes_corrupted_from_unopenable() {
     let tmp = TempDir::new().unwrap();
@@ -298,8 +298,8 @@ fn val_distinguishes_corrupted_from_unopenable() {
     assert_eq!(out.status.code(), Some(0x10), "unopenable is also 0x10");
 }
 
-/// A missing file operand sets 0x80 (120328), which is why APPLICATION USAGE
-/// warns that `$?` cannot distinguish it from a signal.
+/// A missing file operand sets 0x80 (POSIX val, EXIT STATUS), which is why
+/// APPLICATION USAGE warns that `$?` cannot distinguish it from a signal.
 #[test]
 fn val_missing_file_argument_sets_high_bit() {
     let tmp = TempDir::new().unwrap();
@@ -308,9 +308,9 @@ fn val_missing_file_argument_sets_high_bit() {
 }
 
 /// "an aggregate code shall be returned: a logical OR of the codes generated
-/// for each command line and file processed" (120336-120338). Each existing
-/// test checks one bit in isolation; this checks that two conditions in one
-/// invocation OR together rather than the last one winning.
+/// for each command line and file processed" (POSIX val, EXIT STATUS). Each
+/// existing test checks one bit in isolation; this checks that two conditions
+/// in one invocation OR together rather than the last one winning.
 #[test]
 fn val_exit_status_ors_the_codes_of_all_operands() {
     let tmp = TempDir::new().unwrap();
@@ -341,7 +341,7 @@ fn val_exit_status_ors_the_codes_of_all_operands() {
     assert_eq!(out.status.code(), Some(0x20 | 0x10), "expected 0x30");
 }
 
-/// The spec's EXAMPLE (120345-120355): `val -` reads command lines from
+/// The spec's EXAMPLES (POSIX val): `val -` reads command lines from
 /// standard input, each line being a fresh argument list. The erroring lines
 /// are echoed with their diagnostic, and the final status is the OR across all
 /// of them.

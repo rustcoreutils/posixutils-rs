@@ -565,7 +565,7 @@ fn process_file(
         .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, gettext("Base SID not found")))?;
     let base_serial = base_delta.serial;
 
-    // Read g-file. Input must be a text file (POSIX delta 92274): what a
+    // Read g-file. Input must be a text file (POSIX delta, INPUT FILES): what a
     // text s-file cannot hold is refused, as historical SCCS refuses it,
     // rather than stored as something that reads back differently. The edit
     // stays pending, to be fixed and retried.

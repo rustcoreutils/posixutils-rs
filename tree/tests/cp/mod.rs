@@ -1024,7 +1024,7 @@ fn test_cp_preserve_keeps_setuid_same_owner() {
 }
 
 // `cp -p` must CLEAR S_ISUID/S_ISGID when the user/group ID cannot be duplicated
-// (POSIX cp 90720-90721). A non-root user copying a root-owned setuid file cannot chown the copy
+// (POSIX cp, OPTIONS, -p). A non-root user copying a root-owned setuid file cannot chown the copy
 // back to root, so the privileged bits must be dropped. Needs root + `NON_ROOT_USERNAME`.
 #[test]
 #[cfg_attr(
@@ -1128,7 +1128,7 @@ fn test_cp_issue199() {
 }
 
 // More than one source with a target that is not an existing directory must be an
-// error (POSIX cp 90605-90606), not a silent copy of only the first source.
+// error (POSIX cp, DESCRIPTION), not a silent copy of only the first source.
 #[test]
 fn test_cp_multi_source_nondir_target() {
     let test_dir = &format!(
@@ -1155,7 +1155,7 @@ fn test_cp_multi_source_nondir_target() {
 }
 
 // A per-file failure during `cp -R` must not abort the whole copy — same-level and
-// ancestor entries are still copied (POSIX cp 90829-90832). One unreadable file among several
+// ancestor entries are still copied (POSIX cp, RATIONALE). One unreadable file among several
 // readable siblings: all readable siblings must still be copied (regardless of readdir order),
 // and the exit status is non-zero.
 #[test]
@@ -1254,9 +1254,9 @@ fn test_cp_unreadable_subdir_does_not_misplace_siblings() {
     fs::remove_dir_all(test_dir).unwrap();
 }
 
-// POSIX 90699-90700 and step 3.a.iii: -f means "if the destination cannot be opened, unlink it
-// and try again". It is not a prompt. Prompting made `cp -f` read EOF from a script's stdin,
-// treat that as "no", and exit 0 with the destination never written.
+// POSIX cp, OPTIONS (-f) and DESCRIPTION step 3.a.iii: -f means "if the destination cannot be
+// opened, unlink it and try again". It is not a prompt. Prompting made `cp -f` read EOF from a
+// script's stdin, treat that as "no", and exit 0 with the destination never written.
 #[test]
 fn test_cp_f_does_not_prompt_without_tty() {
     if is_root() {
@@ -1288,7 +1288,7 @@ fn test_cp_f_does_not_prompt_without_tty() {
     fs::remove_dir_all(test_dir).unwrap();
 }
 
-// The prompt is a -i behavior (POSIX 90703-90705). An unwritable destination only changes its
+// The prompt is a -i behavior (POSIX cp, OPTIONS, -i). An unwritable destination only changes its
 // wording, as in GNU cp, and does not make -f prompt.
 #[test]
 fn test_cp_i_unwritable_prompt_wording() {
@@ -1328,7 +1328,7 @@ fn test_cp_i_unwritable_prompt_wording() {
 }
 
 // -P must act on the link itself, both for an operand and for links found during the walk
-// (POSIX 90621-90623). While -P was inert, `cp -RP` followed a symlinked directory and copied
+// (POSIX cp, DESCRIPTION). While -P was inert, `cp -RP` followed a symlinked directory and copied
 // the real files it pointed at, which is exactly what -P is passed to prevent.
 #[test]
 fn test_cp_rp_does_not_escape_source_tree() {
@@ -1379,7 +1379,7 @@ fn test_cp_rp_does_not_escape_source_tree() {
 }
 
 // -L acts on what the link refers to, for operands and for links met during the walk
-// (POSIX 90706-90708).
+// (POSIX cp, OPTIONS, -L).
 #[test]
 fn test_cp_rl_dereferences_symlink_in_hierarchy() {
     let test_dir = &format!(
@@ -1411,7 +1411,7 @@ fn test_cp_rl_dereferences_symlink_in_hierarchy() {
     fs::remove_dir_all(test_dir).unwrap();
 }
 
-// POSIX 90727-90728: more than one of -H, -L, -P is not an error, and the last one wins.
+// POSIX cp, OPTIONS: more than one of -H, -L, -P is not an error, and the last one wins.
 #[test]
 fn test_cp_deref_flags_last_wins() {
     let test_dir = &format!(
@@ -1450,7 +1450,7 @@ fn test_cp_deref_flags_last_wins() {
     fs::remove_dir_all(test_dir).unwrap();
 }
 
-// The cp synopsis (POSIX 90580) allows -P without -R; only -H and -L require it.
+// The POSIX cp SYNOPSIS allows -P without -R; only -H and -L require it.
 #[test]
 fn test_cp_p_without_r_is_accepted() {
     let test_dir = &format!(
@@ -1471,7 +1471,7 @@ fn test_cp_p_without_r_is_accepted() {
     fs::remove_dir_all(test_dir).unwrap();
 }
 
-// Without -R and without -P, cp acts on what the link refers to (POSIX 90610-90612), so a
+// Without -R and without -P, cp acts on what the link refers to (POSIX cp, DESCRIPTION), so a
 // dangling link is an error rather than something to recreate.
 #[test]
 fn test_cp_dangling_source_is_an_error() {
@@ -1562,9 +1562,9 @@ fn test_cp_special_same_file() {
     fs::remove_dir_all(test_dir).unwrap();
 }
 
-// POSIX 90682 step 4.a: the destination is created with the same file type as the source. mknod
-// with no type bits creates a regular file, so an unprivileged `cp -R /dev/zero t` used to
-// "succeed" with an empty regular file instead of failing.
+// POSIX cp, DESCRIPTION, step 4.a: the destination is created with the same file type as the
+// source. mknod with no type bits creates a regular file, so an unprivileged `cp -R /dev/zero t`
+// used to "succeed" with an empty regular file instead of failing.
 #[test]
 fn test_cp_special_device_keeps_its_type() {
     if is_root() {
@@ -1597,7 +1597,7 @@ fn test_cp_special_device_keeps_its_type() {
     fs::remove_dir_all(test_dir).unwrap();
 }
 
-// POSIX 90683-90685: a FIFO gets the source's permission bits, not a hard-coded 0644.
+// POSIX cp, DESCRIPTION, step 4.b: a FIFO gets the source's permission bits, not a hard-coded 0644.
 #[test]
 fn test_cp_special_fifo_mode_from_source() {
     let test_dir = &format!(
@@ -1739,7 +1739,7 @@ fn test_cp_into_self_existing_target() {
 }
 
 // A destination that is an existing symbolic link to a regular file is written *through*, as
-// POSIX 90658-90661 and GNU both do. Hardening the creating open must not change that.
+// POSIX cp, DESCRIPTION, and GNU both do. Hardening the creating open must not change that.
 #[test]
 fn test_cp_overwrites_symlink_target() {
     let test_dir = &format!(
@@ -1811,8 +1811,8 @@ fn test_cp_f_does_not_replace_directory() {
     fs::remove_dir_all(test_dir).unwrap();
 }
 
-// POSIX 90683-90685 gives a FIFO the source's permission bits. Those include the set-user-ID and
-// set-group-ID bits, which carry no privilege on a FIFO; GNU reproduces them too.
+// POSIX cp, DESCRIPTION, step 4.b, gives a FIFO the source's permission bits. Those include the
+// set-user-ID and set-group-ID bits, which carry no privilege on a FIFO; GNU reproduces them too.
 #[test]
 fn test_cp_special_fifo_keeps_set_id_bits() {
     let test_dir = &format!(

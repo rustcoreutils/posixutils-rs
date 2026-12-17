@@ -167,9 +167,9 @@ fn propagates_child_exit_status() {
     );
 }
 
-// EXIT STATUS (spec 118102-118106): 127 if the utility could not be found,
-// 126 if it was found but could not be invoked. The suite previously only
-// exercised clap's own argument errors, so neither mapping was asserted.
+// POSIX time, EXIT STATUS: 127 if the utility could not be found, 126 if it was
+// found but could not be invoked. The suite previously only exercised clap's
+// own argument errors, so neither mapping was asserted.
 #[test]
 fn reports_127_when_the_utility_is_not_found() {
     let output = run_test_base("time", &["/nonexistent/utility/xyz".to_string()], b"");

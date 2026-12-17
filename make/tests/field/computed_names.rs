@@ -7,8 +7,8 @@
 // SPDX-License-Identifier: MIT
 //
 
-//! POSIX 105801-105803: an inner macro expansion in a macro name is
-//! performed first, and its result names the macro.
+//! POSIX make, Macros: an inner macro expansion in a macro name is performed
+//! first, and its result names the macro.
 
 use crate::common::Dir;
 
@@ -69,10 +69,10 @@ fn a_computed_name_in_a_rule_line() {
     dir.make(&[]).ok("one two\n");
 }
 
-// POSIX 105803: an inner expansion in a macro name is performed first, and
-// `$@` is a macro. dpkg's tests of its own .mk files check each variable
-// with `test '$($@)' = '$(TEST_$@)'`; both sides expanded to nothing, so
-// every such check passed whatever the values were.
+// POSIX make, Macros: an inner expansion in a macro name is performed first,
+// and `$@` is a macro. dpkg's tests of its own .mk files check each variable
+// with `test '$($@)' = '$(TEST_$@)'`; both sides expanded to nothing, so every
+// such check passed whatever the values were.
 #[test]
 fn a_name_computed_from_an_automatic_macro() {
     let dir = Dir::new("computed_automatic");

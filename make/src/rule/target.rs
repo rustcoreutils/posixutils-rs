@@ -94,11 +94,12 @@ impl Target {
         while let Some(c) = source.peek() {
             match c {
                 c @ ('0'..='9' | 'a'..='z' | 'A'..='Z' | '_') => from.push(*c),
-                // XSI (POSIX 105941): a trailing `~` turns a suffix into a
-                // reference to an SCCS file, as in `.c~.o`. It is only ever the
-                // last character of a suffix -- accepting it anywhere else
-                // would make `.c~.o` ambiguous, and would swallow the rest of
-                // an ordinary target name that merely contains a tilde.
+                // XSI (POSIX make, Inference Rules): a trailing `~` turns a
+                // suffix into a reference to an SCCS file, as in `.c~.o`. It is
+                // only ever the last character of a suffix -- accepting it
+                // anywhere else would make `.c~.o` ambiguous, and would swallow
+                // the rest of an ordinary target name that merely contains a
+                // tilde.
                 '~' if !from.is_empty() => {
                     from.push('~');
                     source.next();

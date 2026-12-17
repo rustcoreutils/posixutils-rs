@@ -395,9 +395,9 @@ fn print_data<R: Read>(
         };
 
         // Render every type's line for this block, then print them as one
-        // group. POSIX 109196-109199 puts the input offset on "the first
-        // output line produced for each input block" -- one per block, not one
-        // per type -- and the three-type example at 109240-109245 shows the
+        // group. POSIX od, EXTENDED DESCRIPTION, puts the input offset on "the
+        // first output line produced for each input block" -- one per block,
+        // not one per type -- and the three-type example in EXAMPLES shows the
         // continuation lines blank where the offset would be.
         let scale = column_scale(specs);
         let lines: Vec<String> = specs
@@ -405,7 +405,7 @@ fn print_data<R: Read>(
             .map(|spec| render_line(spec, local_buf, scale))
             .collect();
 
-        // POSIX 109079-109082: "any number of groups of output lines, which
+        // POSIX od, OPTIONS (-v): "any number of groups of output lines, which
         // would be identical to the immediately preceding group of output
         // lines (except for the byte offsets), shall be replaced with a line
         // containing only an <asterisk>". The unit is the group, so a
@@ -460,20 +460,21 @@ fn print_data<R: Read>(
 /// Lay a chunk out as `num_bytes` bytes of memory, extending a short final
 /// chunk with null bytes.
 ///
-/// POSIX 109193-109195: "If, as a result of the specification of the -N option
-/// or end-of-file being reached on the last input file, input data only
-/// partially satisfies an output type, the input shall be extended
+/// POSIX od, EXTENDED DESCRIPTION: "If, as a result of the specification of the
+/// -N option or end-of-file being reached on the last input file, input data
+/// only partially satisfies an output type, the input shall be extended
 /// sufficiently with null bytes to write the last byte of the input."
 ///
 /// The nulls are appended *after* the input in memory, and that is what makes
 /// one implementation right on either byte order: on a little-endian host they
 /// become the high-order bytes of the value, on a big-endian host the
-/// low-order ones. The POSIX example at 109240-109245 is from a big-endian
+/// low-order ones. The POSIX od example in EXAMPLES is from a big-endian
 /// system and shows the padding at the opposite end for exactly this reason.
 ///
-/// The callers then read the result with `from_ne_bytes`, as 109149-109151
-/// requires -- the byte order "shall correspond to the order in which a
-/// constant of the corresponding type is stored in memory on the system".
+/// The callers then read the result with `from_ne_bytes`, as EXTENDED
+/// DESCRIPTION requires -- the byte order "shall correspond to the order in
+/// which a constant of the corresponding type is stored in memory on the
+/// system".
 fn extend_chunk<const N: usize>(chunk: &[u8], num_bytes: usize) -> [u8; N] {
     let mut buf = [0_u8; N];
     let n = chunk.len().min(num_bytes).min(N);
@@ -552,10 +553,11 @@ fn float_field(num_bytes: usize) -> usize {
 
 /// The size of this target's `long double`, which is what `-t fL` selects.
 ///
-/// POSIX 109138-109140: "If the c17 compiler is present on the system, these
-/// specifiers shall correspond to the sizes used by default in that compiler."
-/// We ship c17, so this follows its table (`cc/arch/mod.rs`): sixteen bytes
-/// everywhere except Apple's aarch64, where `long double` is a `double`.
+/// POSIX od, EXTENDED DESCRIPTION: "If the c17 compiler is present on the
+/// system, these specifiers shall correspond to the sizes used by default in
+/// that compiler." We ship c17, so this follows its table (`cc/arch/mod.rs`):
+/// sixteen bytes everywhere except Apple's aarch64, where `long double` is a
+/// `double`.
 fn long_double_size() -> usize {
     if cfg!(all(target_arch = "aarch64", target_os = "macos")) {
         8
@@ -899,11 +901,11 @@ fn field_text(spec: &TypeSpec, chunk: &[u8]) -> String {
         }
         'c' => match chunk[0] {
             b'\0' => "\\0".to_string(),
-            // POSIX (l. 109177): a <backslash> is exempt from the escape table
-            // and "shall be written as a single <backslash>" -- NOT as `\\`.
-            // Keeping the arm explicit (rather than letting the graphic
-            // character case below handle it) documents that omitting the
-            // escape is deliberate.
+            // POSIX od, EXTENDED DESCRIPTION: a <backslash> is exempt from the
+            // escape table and "shall be written as a single <backslash>" --
+            // NOT as `\\`. Keeping the arm explicit (rather than letting the
+            // graphic character case below handle it) documents that omitting
+            // the escape is deliberate.
             b'\\' => "\\".to_string(),
             b'\x07' => "\\a".to_string(),
             b'\x08' => "\\b".to_string(),
@@ -976,9 +978,9 @@ fn natural_field(spec: &TypeSpec) -> usize {
 ///
 /// Sharing it is what lines the types up: a type converting more bytes per
 /// field gets a proportionally wider field, so the same input byte sits in the
-/// same column on every line. POSIX 109189-109192 asks only that fields be
-/// "separated by one or more <blank> characters", so the alignment is a
-/// courtesy rather than a requirement -- but an unaligned multi-type dump is
+/// same column on every line. POSIX od, EXTENDED DESCRIPTION, asks only that
+/// fields be "separated by one or more <blank> characters", so the alignment is
+/// a courtesy rather than a requirement -- but an unaligned multi-type dump is
 /// most of the reason to ask for one.
 fn column_scale(specs: &[TypeSpec]) -> (usize, usize) {
     // Zero is the identity for the maximum below, so the first spec always
@@ -1035,8 +1037,8 @@ struct TypeSpec {
 
 /// The byte count a size letter names, which depends on the type character.
 ///
-/// POSIX 109071-2 gives `f` the letters `F`/`D`/`L` -- float, double, long
-/// double -- while 109073-5 gives `d`/`o`/`u`/`x` the letters `C`/`S`/`I`/`L`
+/// POSIX od, OPTIONS (-t), gives `f` the letters `F`/`D`/`L` -- float, double,
+/// long double -- while it gives `d`/`o`/`u`/`x` the letters `C`/`S`/`I`/`L`
 /// -- char, short, int, long. Sharing one table let `-t fD` match nothing and
 /// silently take the float default, so a double printed as two floats.
 fn size_letter(type_char: char, letter: char) -> Option<usize> {
@@ -1059,9 +1061,9 @@ fn size_letter(type_char: char, letter: char) -> Option<usize> {
 
 /// The byte count a type character converts when no size is written.
 ///
-/// POSIX 109141-3: for `d`, `o`, `u` and `x` the default is "the size of the
-/// underlying implementation's basic integer type" -- `int`, 4 bytes.
-/// 109152-4: for `f` it is "the number of bytes in the underlying
+/// POSIX od, EXTENDED DESCRIPTION: for `d`, `o`, `u` and `x` the default is
+/// "the size of the underlying implementation's basic integer type" -- `int`, 4
+/// bytes. For `f` it is "the number of bytes in the underlying
 /// implementation's basic double precision floating-point data type" -- 8.
 /// These were 2 and 4, so a bare `-t x` printed eight 2-byte fields where
 /// POSIX and every other od print four 4-byte ones.
@@ -1076,9 +1078,9 @@ fn default_size(type_char: char) -> usize {
 
 /// Reject a size the conversion cannot perform, naming the whole type string.
 ///
-/// POSIX 109143-7 requires `char`, `short`, `int` and `long` for the integer
-/// conversions -- and 1, 2, 4 and 8 "even if it provides no C-language types
-/// of those sizes" -- and 109155-7 requires `float`, `double` and `long
+/// POSIX od, EXTENDED DESCRIPTION, requires `char`, `short`, `int` and `long`
+/// for the integer conversions -- and 1, 2, 4 and 8 "even if it provides no
+/// C-language types of those sizes" -- and requires `float`, `double` and `long
 /// double` for `f`.
 fn validate_size(type_char: char, num_bytes: usize, spec: &str) -> Result<(), String> {
     let ok = match type_char {
@@ -1104,9 +1106,9 @@ fn validate_size(type_char: char, num_bytes: usize, spec: &str) -> Result<(), St
 
 /// Split one `-t` type string into the types it names.
 ///
-/// POSIX 109075-6: "Multiple types can be concatenated within the same
+/// POSIX od, OPTIONS (-t): "Multiple types can be concatenated within the same
 /// type_string", which is why this yields a vector -- the spec's own example
-/// at 109237 is `-t o2x2x`, three types in one string. The old parser took
+/// in EXAMPLES is `-t o2x2x`, three types in one string. The old parser took
 /// the first character as the type and *all* the rest as its size, so
 /// `o2x2x` collapsed to a single type whose size failed to parse and silently
 /// became the default.
@@ -1481,11 +1483,11 @@ mod tests {
         assert_eq!(x87_to_f64(&slot), f64::MIN_POSITIVE);
     }
 
-    // POSIX 109193-5 extends a short final chunk "with null bytes", appending
-    // them after the input *in memory*. Asserted on the byte array rather than
-    // on the integer it decodes to, because that is the one form of the claim
-    // that says nothing about byte order -- and so is checkable here, on a
-    // little-endian host, for the big-endian case as well.
+    // POSIX od, EXTENDED DESCRIPTION, extends a short final chunk "with null
+    // bytes", appending them after the input *in memory*. Asserted on the byte
+    // array rather than on the integer it decodes to, because that is the one
+    // form of the claim that says nothing about byte order -- and so is
+    // checkable here, on a little-endian host, for the big-endian case as well.
     #[test]
     fn extend_chunk_appends_nulls_after_the_input() {
         assert_eq!(

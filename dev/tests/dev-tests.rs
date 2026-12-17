@@ -442,11 +442,12 @@ fn test_strings_utf8_file() {
 
 #[test]
 fn test_strings_offsets_are_file_relative_for_objects() {
-    // #S10: POSIX 115906 defines -t's offset as "from the start of the file".
-    // Scanning an object file section-by-section previously restarted the
-    // count at 0 for every section, so offsets were section-relative.
-    // Self-validating: each reported offset must actually locate that string
-    // in the file, which pins the property without hardcoding numbers.
+    // #S10: POSIX strings, STDOUT, defines -t's offset as "from the start of
+    // the file". Scanning an object file section-by-section previously
+    // restarted the count at 0 for every section, so offsets were
+    // section-relative. Self-validating: each reported offset must actually
+    // locate that string in the file, which pins the property without
+    // hardcoding numbers.
     let path = "tests/strings/object.o";
     let bytes = fs::read(path).expect("object fixture");
     let args = vec!["-t".to_string(), "d".to_string(), path.to_string()];
@@ -485,9 +486,9 @@ fn test_strings_offsets_are_file_relative_for_objects() {
 
 #[test]
 fn test_strings_minimum_length_counts_characters_not_bytes() {
-    // #S9: POSIX 115860 counts printable *characters*. Three multi-byte
-    // characters span nine bytes, so a byte-based comparison wrongly cleared
-    // a `-n 4` threshold. GNU strings prints nothing here.
+    // #S9: POSIX strings, DESCRIPTION, counts printable *characters*. Three
+    // multi-byte characters span nine bytes, so a byte-based comparison wrongly
+    // cleared a `-n 4` threshold. GNU strings prints nothing here.
     let dir = plib::tmp::TempDir::new().unwrap();
     let f = dir.path().join("mb.bin");
     // Three EURO SIGNs (U+20AC): 3 characters, 9 bytes.
@@ -523,9 +524,9 @@ fn test_strings_minimum_length_counts_characters_not_bytes() {
 
 #[test]
 fn test_strings_newline_terminates_a_string() {
-    // #S2: POSIX 115860 -- a printable string is terminated by <newline> or
-    // NUL. The audit flagged that no fixture contained an embedded newline,
-    // so nothing pinned this behavior.
+    // #S2: POSIX strings, DESCRIPTION -- a printable string is terminated by
+    // <newline> or NUL. The audit flagged that no fixture contained an embedded
+    // newline, so nothing pinned this behavior.
     let dir = plib::tmp::TempDir::new().unwrap();
     let f = dir.path().join("nl.bin");
     fs::write(&f, b"abcd\nefgh\nijkl\n").unwrap();

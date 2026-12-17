@@ -115,7 +115,7 @@ fn parse_sid(s: &str) -> Result<Sid, String> {
 /// The highest release number.
 const MAX_RELEASE: u16 = 9999;
 
-/// Flag letters recognized by the `-f` option (POSIX admin 84028-84079).
+/// Flag letters recognized by the `-f` option (POSIX admin, OPTIONS, -f).
 ///
 /// `e`, the encoded-body marker, is not one of them: admin sets it when it
 /// stores a body encoded, and a body is read by it. Set or removed by hand it
@@ -151,7 +151,7 @@ fn parse_flag(flag: &OsStr) -> Result<SccsFlag, String> {
     let flag = SccsFlag::parse(flag_char, value).map_err(|e| e.to_string())?;
 
     // The ceiling is "a number less than or equal to 9 999" and the floor
-    // "a number greater than 0 but less than 9 999" (POSIX 84030-84034).
+    // "a number greater than 0 but less than 9 999" (POSIX admin, OPTIONS, -f).
     let out_of_range = |n: u16, range: &str| {
         format!(
             "{} '{}' {} ({})",
@@ -196,7 +196,8 @@ enum FlagRemoval {
     /// file ([`remove_flag`] refuses it if the file has no such flag).
     Flag(char),
     /// These releases from the `l` flag's list of locked releases: "the l
-    /// list flag gives a list of releases to be unlocked" (POSIX 84082-84083).
+    /// list flag gives a list of releases to be unlocked" (POSIX admin,
+    /// OPTIONS, -d).
     Unlock(Vec<u16>),
 }
 
@@ -301,9 +302,9 @@ fn create_new_sccs_file(path: &Path, params: NewFileParams) -> io::Result<()> {
     } = params;
 
     // Determine initial SID. "The level number is optional, and defaults to 1"
-    // (POSIX 84017-84019): `-r2` names release 2, not the level-0 SID `2.0`,
-    // which is not a valid delta number at all and would poison every later
-    // get and delta on the file.
+    // (POSIX admin, OPTIONS, -r): `-r2` names release 2, not the level-0 SID
+    // `2.0`, which is not a valid delta number at all and would poison every
+    // later get and delta on the file.
     let sid = match initial_sid {
         Some(s) => {
             let mut sid =
@@ -424,8 +425,8 @@ fn recompute_checksum(path: &Path) -> io::Result<()> {
     let txn = Txn::begin(path)?;
 
     // "Use of this option on a truly corrupted file may prevent future
-    // detection of the corruption" (POSIX 84112-84113): the file only has to
-    // parse, and only its checksum line changes.
+    // detection of the corruption" (POSIX admin, OPTIONS, -z): the file only
+    // has to parse, and only its checksum line changes.
     let mut sccs = txn.read_for_repair()?;
     sccs.recompute_checksum().map_err(invalid_data)?;
     txn.write(&sccs)
@@ -688,7 +689,7 @@ fn main() -> ExitCode {
             // -m and the v flag go together on create: "the application
             // shall ensure that the v flag is set" for -m, and with v "the m
             // option is also used even if its value is null" (POSIX
-            // 84077-84079, 84102-84106). MRs that are given are validated by
+            // admin, OPTIONS, -f v and -m). MRs that are given are validated by
             // the flag's program, if it names one.
             let mr_problem = match (v_flag_set, &args.mrlist) {
                 (None, Some(_)) => Some(mrs_need_v_flag()),

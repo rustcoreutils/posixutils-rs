@@ -938,11 +938,11 @@ fn assembler_fixture(dir: &TempDir, stem: &str) -> String {
     s.to_str().unwrap().to_string()
 }
 
-/// DESCRIPTION (88916): cflow "shall analyze a collection of object files or
-/// assembler, C-language, lex, or yacc source files".
+/// POSIX cflow, DESCRIPTION: cflow "shall analyze a collection of object files
+/// or assembler, C-language, lex, or yacc source files".
 ///
 /// A `.s` operand used to be refused outright with "assembly files not
-/// supported", which OPERANDS does not permit: 88942 says only that such a
+/// supported", which OPERANDS does not permit: it says only that such a
 /// file "may have more limited information extracted from them".
 #[test]
 fn cflow_processes_assembler_input() {
@@ -956,7 +956,7 @@ fn cflow_processes_assembler_input() {
     for name in ["main:", "f:", "helper:"] {
         assert!(stdout.contains(name), "expected {:?} in {:?}", name, stdout);
     }
-    // STDOUT (88976): object-derived definitions carry "the filename and
+    // POSIX cflow, STDOUT: object-derived definitions carry "the filename and
     // location counter under which the symbol appeared".
     assert!(
         stdout.contains("asmsrc.s ") && stdout.contains("text>"),
@@ -1305,7 +1305,7 @@ fn ctags_default_output_file_is_tags() {
 }
 
 /// XCU 1.1.1.4: a file a utility creates gets `S_IRUSR|S_IWUSR|S_IRGRP|
-/// S_IWGRP|S_IROTH|S_IWOTH` with the umask cleared. `ctags.md` states no
+/// S_IWGRP|S_IROTH|S_IWOTH` with the umask cleared. POSIX ctags states no
 /// override, so a fresh tags file is `0o666 & ~umask` — not the `0o600` it
 /// used to inherit from `write_atomic`'s temporary.
 ///
@@ -1397,9 +1397,10 @@ fn ctags_pattern_preserves_source_bytes() {
     );
 }
 
-/// ctags.md 91292: "the file shall be sorted by identifier". A plain append
-/// sorted only within the block it added, leaving the file a run of separately
-/// sorted blocks — which the binary search in vi/ex relies on not happening.
+/// POSIX ctags, OUTPUT FILES: "the file shall be sorted by identifier". A plain
+/// append sorted only within the block it added, leaving the file a run of
+/// separately sorted blocks — which the binary search in vi/ex relies on not
+/// happening.
 #[test]
 fn ctags_append_keeps_the_whole_file_sorted() {
     let dir = TempDir::new().unwrap();

@@ -692,9 +692,9 @@ fn cmd_equals() {
 
     let output = mailx(&["-n", "-N", "-f", mbox_path], "=\nquit\n");
     let stdout = String::from_utf8_lossy(&output.stdout);
-    // = prints the current message number. testdata.mbox has no `new`
-    // message but message 3 (`Status: O`) is unread, so the current
-    // message is the first unread = 3 (spec 104481-104482).
+    // = prints the current message number. testdata.mbox has no `new` message
+    // but message 3 (`Status: O`) is unread, so the current message is the
+    // first unread = 3 (POSIX mailx, EXTENDED DESCRIPTION).
     assert!(
         stdout.trim().lines().any(|l| l.trim() == "3"),
         "= should show the current message number (first unread = 3): {}",

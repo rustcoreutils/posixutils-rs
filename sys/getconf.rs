@@ -146,8 +146,8 @@ fn handle_confstr(
 /// Answer a `POSIX_V8_*` query with V8-spelled environment names.
 ///
 /// `POSIX_V8_WIDTH_RESTRICTED_ENVS` is a list of environment *names* meant to
-/// be fed back to `getconf -v` (c17.md 88129-88132). glibc has no V8 confstr,
-/// so the V8 query aliases the V7 one and the host answers
+/// be fed back to `getconf -v` (POSIX c17, Programming Environments). glibc has
+/// no V8 confstr, so the V8 query aliases the V7 one and the host answers
 /// `POSIX_V7_LP64_OFF64` -- a V7 name in reply to a V8 question. Austin Group
 /// Defect 1330 renamed the names without changing the environments they
 /// describe, so the two spellings denote the same thing and `getconf -v`
@@ -331,7 +331,8 @@ fn load_confstr_mapping() -> HashMap<&'static str, libc::c_int> {
                 "POSIX_V6_WIDTH_RESTRICTED_ENVS",
                 _CS_POSIX_V6_WIDTH_RESTRICTED_ENVS,
             ),
-            // POSIX_V7 and POSIX_V8 environment strings (c17, 88157-88176).
+            // POSIX_V7 and POSIX_V8 environment strings (POSIX c17, Programming
+            // Environments).
             //
             // Darwin's confstr never grew past Issue 6: it has no
             // _CS_POSIX_V7_* or _CS_POSIX_V8_* of its own. The environments
@@ -664,7 +665,8 @@ fn load_confstr_mapping() -> HashMap<&'static str, libc::c_int> {
                 _CS_POSIX_V7_LPBIG_OFFBIG_LIBS,
             ),
             ("POSIX_V7_LPBIG_OFFBIG_LIBS", _CS_POSIX_V7_LPBIG_OFFBIG_LIBS),
-            // POSIX_V8 environment strings (c17, 88157-88176).
+            // POSIX_V8 environment strings (POSIX c17, Programming
+            // Environments).
             //
             // POSIX.2024 is Issue 8, so V8 is the mandated spelling; Austin
             // Group Defect 1330 renamed the V7 names without changing the
@@ -778,20 +780,21 @@ fn lookup_limit_constant(var: &str) -> Option<i64> {
 /// Look up a programming-environment variable whose value is a fixed string
 /// rather than a `confstr`, `sysconf`, or `pathconf` query.
 ///
-/// The c17 utility description (Table 3-6, 88169-88179) requires `getconf` to
-/// answer the flags for the multi-threaded programming environment, which is
-/// orthogonal to the four type-size environments. There is no `confstr` key to
-/// delegate to: glibc declares no `_CS_POSIX_V*_THREADS_*` constant, its own
-/// `getconf` reports these names as unrecognized, and Darwin's `confstr` never
-/// grew past Issue 6. So the value is ours to state.
+/// The c17 utility description (Programming Environments, Table 3-6) requires
+/// `getconf` to answer the flags for the multi-threaded programming
+/// environment, which is orthogonal to the four type-size environments. There
+/// is no `confstr` key to delegate to: glibc declares no
+/// `_CS_POSIX_V*_THREADS_*` constant, its own `getconf` reports these names as
+/// unrecognized, and Darwin's `confstr` never grew past Issue 6. So the value
+/// is ours to state.
 ///
 /// `-pthread` is correct on every toolchain this runs on -- GCC and Clang both
 /// accept it as a compile flag and as a link flag -- and it is never wrong to
-/// pass. The RATIONALE (88350-88359) also permits a null string here, on the
-/// grounds that a single-threaded application may be a special case of a
-/// multi-threaded one; that is true of glibc since 2.34, but an empty answer
-/// tells a build nothing, whereas `-pthread` keeps working on the toolchains
-/// where threading still needs the flag.
+/// pass. The c17 RATIONALE also permits a null string here, on the grounds that
+/// a single-threaded application may be a special case of a multi-threaded one;
+/// that is true of glibc since 2.34, but an empty answer tells a build nothing,
+/// whereas `-pthread` keeps working on the toolchains where threading still
+/// needs the flag.
 fn lookup_string_constant(var: &str) -> Option<&'static str> {
     match var {
         // POSIX.1-2024 spelling, and the Issue 7 spelling it renamed.
@@ -803,8 +806,8 @@ fn lookup_string_constant(var: &str) -> Option<&'static str> {
     }
 }
 
-/// The sysconf queries for the four programming environments (c17,
-/// 88106-88176), under every issue's spelling.
+/// The sysconf queries for the four programming environments (POSIX c17,
+/// Programming Environments), under every issue's spelling.
 ///
 /// POSIX.2024 is Issue 8, so the mandated spelling is V8; the environments
 /// themselves are unchanged from V7, and no libc defines a separate `_SC_V8_*`

@@ -416,8 +416,8 @@ fn main() -> ExitCode {
 
     // Check PROJECTDIR if -d not specified and root_dir is still default.
     // The resolution lives in plib because `make` needs the same rule; this
-    // copy also dropped the spec's final branch (113899, "Otherwise, the value
-    // shall be used as a relative pathname"), so a value that was neither
+    // copy also dropped the spec's final branch (PROJECTDIR, "Otherwise, the
+    // value shall be used as a relative pathname"), so a value that was neither
     // absolute nor a user with src/source silently resolved to nothing.
     if root_dir == Path::new(".") {
         if let Some(dir) = plib::projectdir::from_env() {

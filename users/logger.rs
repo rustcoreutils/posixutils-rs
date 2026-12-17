@@ -79,7 +79,7 @@ fn main() -> ExitCode {
 
     let args = plib::optarg::parse::<Args>();
 
-    // Default priority is user.notice (POSIX 102902).
+    // Default priority is user.notice (POSIX logger, OPTIONS).
     let (facility, level) = match &args.priority {
         Some(p) => match parse_priority(p) {
             Ok(v) => v,

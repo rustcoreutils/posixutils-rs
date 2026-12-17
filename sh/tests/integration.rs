@@ -1821,10 +1821,11 @@ mod audit_regressions {
         );
     }
 
-    // POSIX 88722: "The following options shall be supported by the
-    // implementation", and 88723-88725 defines `-e`: with `-P` in effect, if
-    // the directory changed but the correct value of PWD cannot be determined,
-    // exit 1. Mandatory -- not XSI, not optional -- and cd rejected it.
+    // POSIX cd, OPTIONS: "The following options shall be supported by the
+    // implementation", and the same section defines `-e`: with `-P` in effect,
+    // if the directory changed but the correct value of PWD cannot be
+    // determined, exit 1. Mandatory -- not XSI, not optional -- and cd rejected
+    // it.
     #[test]
     fn cd_accepts_the_e_option() {
         run_successfully_and("cd -e /tmp && echo ok\n", |out| {
@@ -1853,7 +1854,7 @@ mod audit_regressions {
     #[test]
     fn cd_dash_e_exits_one_when_pwd_cannot_be_determined() {
         // The directory is removed out from under the shell, so the chdir
-        // succeeds and `getcwd` then fails -- exactly the condition 88723-5
+        // succeeds and `getcwd` then fails -- exactly the condition cd's `-e`
         // names. Without -e the status stays 0.
         let dir = plib::tmp::TempDir::new().unwrap();
         let victim = dir.path().join("victim");
@@ -1903,7 +1904,7 @@ mod audit_regressions {
 
     // #57: `{varname}<file` (IO_LOCATION) is not implemented, deliberately.
     //
-    // POSIX 80982-80986: "The shell *may* support an additional format used
+    // XCU 2.7, Redirection: "The shell *may* support an additional format used
     // for redirection: {location}redir-op word ... If this format is supported
     // its behavior is implementation-defined." Optional, and unconstrained if
     // taken up -- so implementing it means adopting ksh93/bash semantics
@@ -2339,7 +2340,7 @@ mod audit_regressions {
     #[cfg(target_os = "linux")]
     #[test]
     fn unrecoverable_read_error_exits_128() {
-        // sh.md: 128 when commands cannot be read.
+        // POSIX sh, EXIT STATUS: 128 when commands cannot be read.
         set_env_vars();
         expect_cli_exit_code(vec!["/proc/self/mem".to_string()], "", 128);
     }

@@ -194,9 +194,9 @@ impl DeltaStats {
 
 /// The `^As` line's `inserted/deleted/unchanged`, each count recorded as at
 /// most 99 999: "if this file contains more than 99 999 lines, the number of
-/// lines recorded in the header for this file shall be 99 999 for this
-/// delta" (POSIX admin 84132-84133). The struct keeps the true counts, which
-/// `delta` reports to the user.
+/// lines recorded in the header for this file shall be 99 999 for this delta"
+/// (POSIX admin, INPUT FILES). The struct keeps the true counts, which `delta`
+/// reports to the user.
 impl fmt::Display for DeltaStats {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let cap = |n: u32| n.min(Self::MAX_RECORDED);

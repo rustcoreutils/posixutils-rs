@@ -809,7 +809,7 @@ fn tr_repeat_construct_rejected_in_string1() {
 }
 
 // ---------------------------------------------------------------------------
-// string2 character-class restrictions (POSIX 118121-118124)
+// string2 character-class restrictions (POSIX tr, EXTENDED DESCRIPTION)
 // ---------------------------------------------------------------------------
 
 fn tr_expect_error(args: &[&str], stdin: &str) -> String {
@@ -899,10 +899,10 @@ fn tr_locale(args: &[&str], stdin: &[u8], locale: &str) -> Vec<u8> {
 
 #[test]
 fn tr_character_classes_follow_lc_ctype() {
-    // POSIX 118113-118114: a class represents the characters belonging to it
-    // "as defined by the current setting of the LC_CTYPE locale category".
-    // The classes used to be hardcoded ASCII, so U+00E9 survived a delete of
-    // [:alpha:] in every locale.
+    // POSIX tr, EXTENDED DESCRIPTION: a class represents the characters
+    // belonging to it "as defined by the current setting of the LC_CTYPE locale
+    // category". The classes used to be hardcoded ASCII, so U+00E9 survived a
+    // delete of [:alpha:] in every locale.
     let Some(loc) = plib::testing::utf8_locale() else {
         return;
     };
@@ -920,9 +920,9 @@ fn tr_character_classes_follow_lc_ctype() {
 
 #[test]
 fn tr_case_conversion_follows_the_locale() {
-    // POSIX 118125-118130: `[:lower:]` in string1 with `[:upper:]` in string2
-    // "shall be interpreted as a request for case conversion", using the
-    // toupper mapping of the current LC_CTYPE. This used to work only by
+    // POSIX tr, EXTENDED DESCRIPTION: `[:lower:]` in string1 with `[:upper:]`
+    // in string2 "shall be interpreted as a request for case conversion", using
+    // the toupper mapping of the current LC_CTYPE. This used to work only by
     // accident — both ASCII classes expand to 26 characters in the same order,
     // so pairing them by index happened to line up — and so did nothing for
     // characters outside ASCII.
@@ -952,8 +952,8 @@ fn tr_case_conversion_follows_the_locale() {
 
 #[test]
 fn tr_squeeze_uses_the_case_conversion_results() {
-    // POSIX 118178-118181: in a case conversion the last operand's array holds
-    // only the *results* of the mapping, so `-s` squeezes those.
+    // POSIX tr, EXTENDED DESCRIPTION: in a case conversion the last operand's
+    // array holds only the *results* of the mapping, so `-s` squeezes those.
     let Some(loc) = plib::testing::utf8_locale() else {
         return;
     };
@@ -965,11 +965,11 @@ fn tr_squeeze_uses_the_case_conversion_results() {
 
 #[test]
 fn tr_equivalence_class_comes_from_the_locale() {
-    // POSIX 118137-118138: `[=c=]` represents the characters "belonging to the
-    // same equivalence class as equiv, as defined by the current setting of the
-    // LC_COLLATE locale category". There is no portable call to enumerate one,
-    // so membership is asked of libc through a `[[=c=]]` bracket expression
-    // rather than assumed to be the character itself.
+    // POSIX tr, EXTENDED DESCRIPTION: `[=c=]` represents the characters
+    // "belonging to the same equivalence class as equiv, as defined by the
+    // current setting of the LC_COLLATE locale category". There is no portable
+    // call to enumerate one, so membership is asked of libc through a `[[=c=]]`
+    // bracket expression rather than assumed to be the character itself.
     //
     // On glibc in a UTF-8 locale that class really is a singleton — its own
     // regex engine matches only `e` for `[[=e=]]` — so U+00E9 survives. That is
@@ -988,10 +988,10 @@ fn tr_equivalence_class_comes_from_the_locale() {
 #[test]
 fn tr_ranges_use_code_point_order() {
     // Conforming, not a gap. tr's `c-c` is defined "In the POSIX locale ... as
-    // defined by the collation sequence" (118102), and XBD 9.3.5 (6552) settles
-    // the rest: "In other locales, a range expression has unspecified
-    // behavior". Code-point order *is* the collation order in the POSIX locale,
-    // so `a-b` is exactly {a, b} everywhere.
+    // defined by the collation sequence" (EXTENDED DESCRIPTION), and XBD 9.3.5,
+    // RE Bracket Expression, settles the rest: "In other locales, a range
+    // expression has unspecified behavior". Code-point order *is* the collation
+    // order in the POSIX locale, so `a-b` is exactly {a, b} everywhere.
     //
     // Following collation literally would be actively harmful: glibc's en_US
     // orders `a A á b B`, so `tr -d 'a-z'` would start deleting uppercase.
@@ -1004,7 +1004,7 @@ fn tr_ranges_use_code_point_order() {
 
 #[test]
 fn tr_lowercase_c_complements_values_uppercase_c_complements_characters() {
-    // POSIX 118043: `-c` complements "the set of values"; 118045: `-C`
+    // POSIX tr, OPTIONS: `-c` complements "the set of values"; `-C`
     // complements "the set of characters ... as defined by LC_CTYPE". They were
     // collapsed into one flag under a literal "How are these different?".
     //
@@ -1066,8 +1066,8 @@ fn tr_delete_keeps_multibyte_characters_whole() {
 
 #[test]
 fn tr_case_class_must_be_at_the_same_relative_position() {
-    // POSIX 118123-118124: `[:upper:]` is valid in string2 "only if the
-    // corresponding character class ... is specified in the same relative
+    // POSIX tr, EXTENDED DESCRIPTION: `[:upper:]` is valid in string2 "only if
+    // the corresponding character class ... is specified in the same relative
     // position in string1". Only the class *names* were checked before, because
     // parsing had already flattened classes to characters and the operand list
     // no longer recorded where they came from.
@@ -1352,8 +1352,8 @@ fn tr_class_membership_is_the_same_for_every_operation() {
 }
 
 // A `[:class:]` in string2 is valid only as the case-conversion counterpart of
-// its converse in string1, at the same relative position (POSIX 118122-118125).
-// When that pairing does not hold, it is an error -- not a panic.
+// its converse in string1, at the same relative position (POSIX tr, EXTENDED
+// DESCRIPTION). When that pairing does not hold, it is an error -- not a panic.
 //
 // `Replacements::build` asserted the case-conversion pass had removed every
 // class before it, but that pass gives up when the two operand lists differ in

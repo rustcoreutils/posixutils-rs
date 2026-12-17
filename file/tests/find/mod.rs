@@ -143,8 +143,8 @@ fn find_type_test() {
 
 // `-mtime n` is true when "the file modification time subtracted from the
 // initialization time, divided by 86 400 (with any remainder discarded), is n"
-// (98269) -- truncation, not the round-up that `-size` uses (98261). `n`, `+n`
-// and `-n` mean exactly, more than, and less than (98190-98195).
+// (POSIX find, OPERANDS, -mtime) -- truncation, not the round-up that `-size`
+// uses. `n`, `+n` and `-n` mean exactly, more than, and less than (OPERANDS).
 //
 // The fixtures under tests/find/other cannot test any of that: they are
 // checked in, so their mtime is checkout time and their age is whatever today
@@ -186,7 +186,7 @@ fn find_mtime_exact_newer_and_older() {
     // Less than n, the comparison no test exercised for any numeric primary.
     run_test_find_sorted(&[ds, "-type", "f", "-mtime", "-3"], &[d0, d1], "", 0);
 
-    // The boundary pair the RATIONALE calls out (98476-98480): the day
+    // The boundary pair POSIX find's EXAMPLES call out: the day
     // boundary and the local timezone play no part, only the 24-hour count.
     run_test_find_sorted(&[ds, "-type", "f", "-mtime", "+0"], &[d1, d3, d10], "", 0);
     run_test_find_sorted(&[ds, "-type", "f", "-mtime", "-1"], &[d0], "", 0);
@@ -515,7 +515,7 @@ fn find_ok_declined() {
 
 // --- -exec ... {} + aggregation (find-B) ---
 //
-// POSIX (find, ll. 98284-98298): pathnames "shall be aggregated into sets" and
+// POSIX (find, OPERANDS, -exec): pathnames "shall be aggregated into sets" and
 // the utility "invoked once for each set" -- the sets belong to the *primary*.
 // The order of invocations *between* different primaries is explicitly
 // unspecified, so these tests compare sorted output and never pin it.
@@ -595,8 +595,8 @@ fn find_exec_plus_empty_batch_not_invoked() {
 
 #[test]
 fn find_exec_plus_exit_status() {
-    // POSIX (l. 98402): a non-zero exit from a `+`-punctuated -exec makes find
-    // exit non-zero.
+    // POSIX find, EXIT STATUS: a non-zero exit from a `+`-punctuated -exec
+    // makes find exit non-zero.
     let tmp = make_fnmatch_dir(&["aaa"]);
     let dir = tmp.path();
     let ds = dir.to_str().unwrap();

@@ -21,16 +21,18 @@ pub(crate) enum FieldSeparator {
     Default,
     Char(char),
     /// Single-character FS in paragraph mode (RS == ""), where `<newline>` is
-    /// always a field separator alongside the character itself (POSIX 85595).
+    /// always a field separator alongside the character itself (POSIX awk,
+    /// Variables and Special Variables).
     CharOrNewline(char),
     Ere(Rc<Regex>),
     Null,
 }
 
-/// Build the stored value for field `index` from its text. POSIX 85511: a field
-/// created from `$0`/FS that "does not contain any characters" has the
-/// uninitialized value (so e.g. an empty field compares numerically equal to 0),
-/// while a non-empty field is a (possibly numeric) string.
+/// Build the stored value for field `index` from its text. POSIX awk, Variables
+/// and Special Variables: a field created from `$0`/FS that "does not contain
+/// any characters" has the uninitialized value (so e.g. an empty field compares
+/// numerically equal to 0), while a non-empty field is a (possibly numeric)
+/// string.
 fn make_field(value: AwkString, index: u32) -> AwkValue {
     if value.is_empty() {
         AwkValue::uninitialized_scalar().into_ref(AwkRefType::Field(index))
@@ -127,7 +129,8 @@ pub(crate) struct Record {
     split_fields: Cell<usize>,
     /// Whether `fields[1..=last_field]` reflect the current `$0`. False after
     /// reading a new record or assigning `$0`, until a numbered field or `NF`
-    /// is actually accessed (lazy field splitting per POSIX 85552-85560).
+    /// is actually accessed (lazy field splitting per POSIX awk, Variables and
+    /// Special Variables).
     fields_split: Cell<bool>,
     /// Snapshot of the effective `FS` at the time `$0` was read or assigned,
     /// used when lazy splitting runs later even if `FS` has since changed.

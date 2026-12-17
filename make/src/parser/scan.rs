@@ -28,11 +28,11 @@ pub(crate) struct RuleLine {
     pub target_pattern: Option<String>,
 }
 
-/// Drop a trailing comment. POSIX 105551: a `#` and everything after it, up to
-/// the newline, is a comment.
+/// Drop a trailing comment. POSIX make, Makefile Syntax: a `#` and everything
+/// after it, up to the newline, is a comment.
 ///
-/// Must not be applied to command lines — POSIX 105629 hands those to the shell
-/// verbatim, where `#` is meaningful (`@echo '#!/bin/sh'`).
+/// Must not be applied to command lines — POSIX make, Makefile Execution, hands
+/// those to the shell verbatim, where `#` is meaningful (`@echo '#!/bin/sh'`).
 ///
 /// A `#` after a backslash is a literal `#`, and the backslash goes (GNU
 /// make): libzstd writes `NUM_SYMBOL := \#`, and build-essential
@@ -95,8 +95,8 @@ pub(crate) fn split_words(s: &str) -> Vec<String> {
         .collect()
 }
 
-/// Split the prerequisite side on a `<semicolon>`. POSIX 105644: text after the
-/// semicolon is a command line.
+/// Split the prerequisite side on a `<semicolon>`. POSIX make, Target Rules:
+/// text after the semicolon is a command line.
 fn split_inline_command(rhs: &str) -> (&str, Option<String>) {
     match rhs.find(';') {
         Some(i) => (&rhs[..i], Some(rhs[i + 1..].trim_start().to_string())),
@@ -134,7 +134,8 @@ fn split_order_only(mut words: Vec<String>) -> (Vec<String>, Vec<String>) {
     }
 }
 
-/// Parse `target [target...]: [prerequisite...][; command]` (POSIX 105639).
+/// Parse `target [target...]: [prerequisite...][; command]` (POSIX make, Target
+/// Rules).
 ///
 /// Every character that is not a `<blank>`, `:`, `;` or `#` is an ordinary name
 /// character — including `/` (paths), `(` and `)` (archive members such as
@@ -265,8 +266,8 @@ mod tests {
         assert_eq!(r.prerequisites, vec!["sub/dir/in.c"]);
     }
 
-    // POSIX 105946: a name with parentheses is an archive member and must
-    // survive intact for the archive-member mtime lookup.
+    // POSIX make, Libraries: a name with parentheses is an archive member and
+    // must survive intact for the archive-member mtime lookup.
     #[test]
     fn keeps_archive_member_targets_intact() {
         assert_eq!(
@@ -282,8 +283,8 @@ mod tests {
         assert_eq!(r.inline.as_deref(), Some("echo hi"));
     }
 
-    // POSIX 105911-105915: `target: ;` is the empty rule -- it has a command,
-    // and that command is empty.
+    // POSIX make, Inference Rules: `target: ;` is the empty rule -- it has a
+    // command, and that command is empty.
     #[test]
     fn empty_rule_has_one_empty_command() {
         let r = rule("rule: ;");

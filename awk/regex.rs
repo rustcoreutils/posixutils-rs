@@ -130,8 +130,9 @@ fn awk_escape(escape: &[u8]) -> Option<(Vec<u8>, usize)> {
             let code = escape[..digits]
                 .iter()
                 .fold(0u32, |code, digit| code * 8 + u32::from(digit - b'0'));
-            // POSIX 85619-85625: each octal escape yields one raw byte so
-            // concatenated escapes (e.g. /\303\251/) form multi-byte chars.
+            // POSIX awk, Regular Expressions: each octal escape yields one raw
+            // byte so concatenated escapes (e.g. /\303\251/) form multi-byte
+            // chars.
             return Some((vec![(code & 0xff) as u8], digits));
         }
         _ => return None,

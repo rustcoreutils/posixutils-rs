@@ -14,8 +14,9 @@ use crate::common::{copy_test_data, mailx};
 /// A filename derived from a message header must never reach the shell.
 ///
 /// `Save`, `Copy`, `followup`, and `Followup` name their file after the author,
-/// and command-mode filenames get shell word expansion (spec 104709) -- so
-/// routing the two through one expander made a `From:` header a command line.
+/// and command-mode filenames get shell word expansion (POSIX mailx, Commands
+/// in mailx) -- so routing the two through one expander made a `From:` header a
+/// command line.
 #[test]
 fn author_derived_filename_never_reaches_the_shell() {
     for cmd in ["Save 1", "Copy 1", "followup 1\n."] {

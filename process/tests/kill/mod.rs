@@ -416,7 +416,7 @@ fn test_negative_pid_syntax() {
     });
 }
 
-// STDOUT format for `-l` (spec 101560-101562): "%s%c" per signal, where the
+// STDOUT format for `-l` (POSIX kill, STDOUT): "%s%c" per signal, where the
 // name is uppercase without the SIG prefix and the separator is a <newline> or
 // a <space>, with a <newline> after the last one. The existing tests only
 // assert that particular names appear.
@@ -453,8 +453,8 @@ fn test_list_all_signals_uses_posix_separator_format() {
     assert!(names.contains(&"HUP") && names.contains(&"KILL") && names.contains(&"TERM"));
 }
 
-// `kill -l exit_status` uses the other format, "%s\n" (101564-101565): exactly
-// one name and nothing else.
+// `kill -l exit_status` uses the other format, "%s\n" (POSIX kill, STDOUT):
+// exactly one name and nothing else.
 #[test]
 fn test_list_exit_status_prints_one_name_and_newline() {
     let kill_path = get_kill_binary_path();
@@ -491,7 +491,7 @@ fn test_list_option_does_not_consume_a_following_option() {
     );
 }
 
-// A negative pid addresses a process group (spec 101529-101531). The existing
+// A negative pid addresses a process group (POSIX kill, OPERANDS). The existing
 // test only checks that the syntax parses; this one puts a child into a process
 // group of its own and asserts the signal is actually delivered to the group.
 #[test]
@@ -521,10 +521,10 @@ fn test_negative_pid_signals_the_process_group() {
     let pgid = child.id() as i32;
     thread::sleep(Duration::from_millis(100));
 
-    // `--` before the negative operand, per spec 101524: "If the first pid
-    // operand is negative, it should be preceded by \"--\" to keep it from being
-    // interpreted as an option." (A negative pid that is *not* first needs no
-    // `--`; that form is covered by
+    // `--` before the negative operand, per POSIX kill, OPERANDS: "If the first
+    // pid operand is negative, it should be preceded by \"--\" to keep it from
+    // being interpreted as an option." (A negative pid that is *not* first
+    // needs no `--`; that form is covered by
     // `test_negative_pid_after_positive_needs_no_dash_dash`.)
     let kill_path = get_kill_binary_path();
     let output = Command::new(&kill_path)
@@ -545,10 +545,10 @@ fn test_negative_pid_signals_the_process_group() {
     );
 }
 
-// The spec's own EXAMPLE (101599-101601) is `kill -s KILL 100 -165`, sending
-// SIGKILL to pid 100 and to process group 165 — with no `--`. Only the *first*
-// pid operand needs the separator (101524), so a negative operand in any later
-// position must be accepted as a process group.
+// The spec's own EXAMPLE (POSIX kill, EXAMPLES) is `kill -s KILL 100 -165`,
+// sending SIGKILL to pid 100 and to process group 165 — with no `--`. Only the
+// *first* pid operand needs the separator (OPERANDS), so a negative operand in
+// any later position must be accepted as a process group.
 #[test]
 fn test_negative_pid_after_positive_needs_no_dash_dash() {
     let kill_path = get_kill_binary_path();

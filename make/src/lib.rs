@@ -305,8 +305,8 @@ impl Make {
     }
 
     /// The complete set of macro definitions and target descriptions, in
-    /// makefile syntax (POSIX 105395 mandates the content and leaves the format
-    /// unspecified).
+    /// makefile syntax (POSIX make, OPTIONS (-p), mandates the content and
+    /// leaves the format unspecified).
     ///
     /// Rendering it as makefile text rather than a bespoke format means the
     /// dump round-trips: `make -p` output is itself a makefile.
@@ -497,8 +497,8 @@ impl Make {
     }
 
     pub fn first_target(&self) -> Result<&Target, ErrorCode> {
-        // POSIX 105428: "the first target that make encounters that is not a
-        // special target or an inference rule shall be used."
+        // POSIX make, OPERANDS: "the first target that make encounters that is
+        // not a special target or an inference rule shall be used."
         //
         // A dot-target such as `.config` is neither a usable default nor an
         // inference rule, and a pattern rule is a template rather than a
@@ -534,7 +534,7 @@ impl Make {
             let stem = &name[..name.len() - target_suffix.len()];
             // The rule's `to`, as its target spells it, without the dot.
             let to_name = target_suffix.strip_prefix('.');
-            // POSIX 105920/105930: "The order in which the suffixes are
+            // POSIX make, Inference Rules: "The order in which the suffixes are
             // specified defines the order in which the inference rules ... are
             // used", so the search iterates `.SUFFIXES`, not the order the
             // rules happen to appear in the makefile (audit #47).
@@ -743,14 +743,14 @@ impl Make {
                     if self.retrieve_from_sccs(name.as_ref())? {
                         return Ok(true);
                     }
-                    // POSIX 105672: a prerequisite of `.PHONY` is a target
-                    // itself, so one with no rule of its own is a target
+                    // POSIX make, Target Rules: a prerequisite of `.PHONY` is a
+                    // target itself, so one with no rule of its own is a target
                     // with no commands, and `.DEFAULT` is not for it. It is
-                    // always out of date, so it is made, by doing nothing,
-                    // and its dependents are remade after it, as in GNU
-                    // make. binutils' top-level Makefile declares
-                    // `.PHONY: clean-stage1` with no rule, under `do-clean:
-                    // clean-stage1`.
+                    // always out of date, so it is made, by doing nothing, and
+                    // its dependents are remade after it, as in GNU make.
+                    // binutils' top-level Makefile declares
+                    // `.PHONY: clean-stage1` with no rule, under
+                    // `do-clean: clean-stage1`.
                     if self.attributes.is_phony(name.as_ref()) {
                         return Ok(true);
                     }
@@ -896,13 +896,13 @@ impl Make {
 
         let mut prerequisites = self.effective_prerequisites(rule, target, dispatch);
 
-        // POSIX 105929: "When no target rule with commands is found to update a
-        // target, the inference rules shall be checked." The rule that will
-        // actually run is the one that decides staleness, so its source joins
-        // the prerequisite list here, before the comparison. Looking it up only
-        // *after* the up-to-date test meant the standard `foo.o: foo.h` plus
-        // `.c.o:` idiom never saw `foo.c` at all, and a changed source never
-        // recompiled (audit #83).
+        // POSIX make, Inference Rules: "When no target rule with commands is
+        // found to update a target, the inference rules shall be checked." The
+        // rule that will actually run is the one that decides staleness, so its
+        // source joins the prerequisite list here, before the comparison.
+        // Looking it up only *after* the up-to-date test meant the standard
+        // `foo.o: foo.h` plus `.c.o:` idiom never saw `foo.c` at all, and a
+        // changed source never recompiled (audit #83).
         let inferred = match rule.recipes().count() {
             0 if !rule.is_double_colon() => self.find_inference_rule(target.as_ref()),
             _ => None,
@@ -1029,9 +1029,10 @@ impl Make {
 
     /// Retrieve `name` from SCCS if it has a history file and needs one.
     ///
-    /// POSIX 105699: an `SCCS/s.name` beside a target makes make compare the
-    /// two timestamps and run the `.SCCS_GET` commands when the target is
-    /// missing or older. Returns whether anything was retrieved.
+    /// POSIX make, Target Rules (.SCCS_GET): an `SCCS/s.name` beside a target
+    /// makes make compare the two timestamps and run the `.SCCS_GET` commands
+    /// when the target is missing or older. Returns whether anything was
+    /// retrieved.
     fn retrieve_from_sccs(&self, name: &str) -> Result<bool, ErrorCode> {
         let Some(rule) = self.sccs_get.as_ref() else {
             return Ok(false);
@@ -1337,8 +1338,8 @@ impl Make {
 
     /// File a single-target rule.
     ///
-    /// A second ordinary rule for a target is folded into the first
-    /// (POSIX 105653). A double-colon rule never is: each is independent,
+    /// A second ordinary rule for a target is folded into the first (POSIX
+    /// make, Target Rules). A double-colon rule never is: each is independent,
     /// with its own prerequisites and commands, and they run in the order
     /// written. GNU make refuses a target that has both kinds, as here.
     fn add_target_rule(&mut self, rule: Rule) -> Result<(), ErrorCode> {
@@ -1418,9 +1419,9 @@ impl Make {
 
     /// Bring every included file up to date, after the makefiles are read.
     ///
-    /// POSIX 105587-105600 ("delayed remaking"): once the makefiles have been
-    /// read, make uses any rule for an included file to create it or bring it
-    /// up to date, and the new contents are then used. Returns whether any
+    /// POSIX make, Include Lines ("delayed remaking"): once the makefiles have
+    /// been read, make uses any rule for an included file to create it or bring
+    /// it up to date, and the new contents are then used. Returns whether any
     /// included file changed, in which case the caller reads the makefiles
     /// again from the start.
     ///
@@ -1512,14 +1513,14 @@ enum Dispatch {
 ///
 /// Ordinarily that is just the two glued together: `foo` + `.c` is `foo.c`.
 ///
-/// XSI (POSIX 105941): a `~` suffix "refers to an SCCS file in the current
-/// directory", so `.c~` applied to `foo` names `s.foo.c` -- the history file --
-/// and not a file literally called `foo.c~`. The `s.` is a *prefix* where make
-/// otherwise thinks only in suffixes, which is the whole reason the `~`
-/// spelling exists.
+/// XSI (POSIX make, Inference Rules): a `~` suffix "refers to an SCCS file in
+/// the current directory", so `.c~` applied to `foo` names `s.foo.c` -- the
+/// history file -- and not a file literally called `foo.c~`. The `s.` is a
+/// *prefix* where make otherwise thinks only in suffixes, which is the whole
+/// reason the `~` spelling exists.
 ///
-/// Distinct from `.SCCS_GET` retrieval, which POSIX 105699 specifies against
-/// `SCCS/s.source_file`; see [`sccs_history`].
+/// Distinct from `.SCCS_GET` retrieval, which POSIX make, Target Rules,
+/// specifies against `SCCS/s.source_file`; see [`sccs_history`].
 pub(crate) fn suffix_source_name(stem: &str, source_suffix: &str) -> String {
     let Some(base) = source_suffix.strip_suffix('~') else {
         return format!("{stem}{source_suffix}");
@@ -1557,13 +1558,13 @@ fn inference_source(rule: &Rule, target: &Target) -> Option<String> {
 /// Written as makefile text so it goes through the same reader as anything
 /// else. `-r` (`config.clear`) suppresses it, as POSIX requires.
 ///
-/// POSIX 106035 lets an implementation "provide additional macros and
-/// rules", and two of GNU make's are here because sysvinit's Makefile
+/// POSIX make, Default Rules, lets an implementation "provide additional macros
+/// and rules", and two of GNU make's are here because sysvinit's Makefile
 /// cannot build without them: `.o:` links a program from its objects
 /// (`init: init.o init_utmp.o runlevellog.o` has no commands), and `.c.o`
 /// passes `$(CPPFLAGS)`, which sysvinit sets per object
-/// (`init.o: CPPFLAGS += $(SELINUX_DEF)`). With `CPPFLAGS` empty, `.c.o`
-/// gives what POSIX's gives.
+/// (`init.o: CPPFLAGS += $(SELINUX_DEF)`). With `CPPFLAGS` empty, `.c.o` gives
+/// what POSIX's gives.
 ///
 /// `.c:` links, as GNU make's `%: %.c` does, every prerequisite (`$^`)
 /// with `$(CPPFLAGS)` and `$(LDLIBS)`: libselinux links each of its utils
@@ -1632,17 +1633,18 @@ const BUILTIN_RULES: &str = r#"
 	mv lex.yy.c $@
 "#;
 
-/// The default `.SCCS_GET` recipe (POSIX 106038). `sccs` is taken from `PATH`,
-/// which is what the spec's own default rule names; this repo's `sccs/` build
-/// serves if it is installed there.
+/// The default `.SCCS_GET` recipe (POSIX make, Default Rules). `sccs` is taken
+/// from `PATH`, which is what the spec's own default rule names; this repo's
+/// `sccs/` build serves if it is installed there.
 const SCCS_GET_RULE: &str = ".SCCS_GET:\n\tsccs $(SCCSFLAGS) get $(SCCSGETFLAGS) $@\n";
 
 /// The macros those rules refer to. A makefile definition overrides them, so
 /// they are seeded first and only kept where the makefile is silent.
 ///
-/// The last five are GNU make's, which libzstd's Makefiles compile, link
-/// and clean with (`$(COMPILE.c) $(DEPFLAGS) $(OUTPUT_OPTION) $<`,
-/// `$(LINK.c) $^ -o $@`, `$(RM)`); POSIX 106035 allows additional macros.
+/// The last five are GNU make's, which libzstd's Makefiles compile, link and
+/// clean with (`$(COMPILE.c) $(DEPFLAGS) $(OUTPUT_OPTION) $<`,
+/// `$(LINK.c) $^ -o $@`, `$(RM)`); POSIX make, Default Rules, allows additional
+/// macros.
 const BUILTIN_MACROS: [(&str, &str); 17] = [
     ("CC", "c17"),
     ("CFLAGS", "-O 1"),
@@ -1777,17 +1779,18 @@ impl TryFrom<(Makefile, Config)> for Make {
                 make.inference_rules
                     .push(rule.with_suffixes(inference.from(), inference.to().unwrap_or("")));
             } else {
-                // POSIX 105653: several rules may name the same target, with
-                // prerequisites accumulating. The old lookup returned the first
-                // match and silently dropped the rest (audit #30).
+                // POSIX make, Target Rules: several rules may name the same
+                // target, with prerequisites accumulating. The old lookup
+                // returned the first match and silently dropped the rest (audit
+                // #30).
                 //
                 // Each target of a multi-target rule is folded in separately.
-                // POSIX 105643 makes the target side a `<blank>`-separated
-                // list of targets, each a target in its own right, so `a b: c`
-                // is `a: c` and `b: c`. Absorbing a later `a: extra` into the
-                // rule the two shared handed
-                // `extra` to `b` as well -- the same leak `.IGNORE: a` had
-                // before attributes were keyed by target (audit #84).
+                // POSIX make, Target Rules, makes the target side a
+                // `<blank>`-separated list of targets, each a target in its own
+                // right, so `a b: c` is `a: c` and `b: c`. Absorbing a later
+                // `a: extra` into the rule the two shared handed `extra` to `b`
+                // as well -- the same leak `.IGNORE: a` had before attributes
+                // were keyed by target (audit #84).
                 for rule in rule.split_targets() {
                     make.add_target_rule(rule)?;
                 }
@@ -1850,15 +1853,15 @@ fn index_target_vars(vars: &[TargetVar]) -> TargetVarIndex {
 /// POSIX names it `SCCS/s.source_file`, beside the target rather than beside
 /// the makefile, so a target with a directory part looks in that directory.
 ///
-/// When that finds nothing, the XSI `PROJECTDIR` (105471-82) names "a
-/// directory to be used to search for SCCS files **not found in the current
-/// directory**" -- a fallback, not a replacement, which is why it is tried
-/// second and why a local `SCCS/s.file` still wins. The search there is made
-/// "in the directory SCCS in the identified directory", singular, so the
-/// target's own directory part does not reappear under it.
+/// When that finds nothing, the XSI `PROJECTDIR` (POSIX make, ENVIRONMENT
+/// VARIABLES) names "a directory to be used to search for SCCS files **not
+/// found in the current directory**" -- a fallback, not a replacement, which is
+/// why it is tried second and why a local `SCCS/s.file` still wins. The search
+/// there is made "in the directory SCCS in the identified directory", singular,
+/// so the target's own directory part does not reappear under it.
 ///
 /// This does not touch the `~`-suffix rules' `s.foo.c` form in
-/// `suffix_source_name`: 105481-82 scopes `PROJECTDIR` to "files with a
+/// `suffix_source_name`: the same entry scopes `PROJECTDIR` to "files with a
 /// component named SCCS", and that form has none.
 fn sccs_history(name: &str, stats: &stat_cache::StatCache) -> Option<String> {
     let (dir, file) = match name.rfind('/') {
@@ -1878,9 +1881,10 @@ fn sccs_history(name: &str, stats: &stat_cache::StatCache) -> Option<String> {
 
 /// Whether `target` should be retrieved from its SCCS history.
 ///
-/// POSIX 105701: retrieve when the target is missing or the history is newer.
-/// POSIX 105704: "if the target is writable by anyone, make shall not retrieve
-/// a new version" -- a checked-out, editable file is left as it is.
+/// POSIX make, Target Rules (.SCCS_GET): retrieve when the target is missing or
+/// the history is newer, but "if the target is writable by anyone, make shall
+/// not retrieve a new version" -- a checked-out, editable file is left as it
+/// is.
 fn needs_sccs_get(target: &str, history: &str) -> bool {
     let Ok(metadata) = fs::metadata(target) else {
         return true;

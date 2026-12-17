@@ -71,7 +71,7 @@ static ORIGINAL_TERMIOS: LazyLock<Mutex<Option<libc::termios>>> =
     LazyLock::new(|| Mutex::new(None));
 
 /// The terminal's erase/kill characters, captured from termios before raw mode
-/// (spec 116758). Falls back to the POSIX defaults until then.
+/// (POSIX talk, DESCRIPTION). Falls back to the POSIX defaults until then.
 static KEYMAP: LazyLock<Mutex<KeyMap>> = LazyLock::new(|| Mutex::new(KeyMap::default()));
 
 /// Set by the SIGWINCH handler; the render loops re-query the terminal size and
@@ -702,7 +702,7 @@ fn spawn_input_thread(
         }
 
         // The erase/kill characters must come from the terminal's own settings
-        // (spec 116758), so capture them before we change anything.
+        // (POSIX talk, DESCRIPTION), so capture them before we change anything.
         if let Ok(mut guard) = KEYMAP.lock() {
             *guard = KeyMap::from_termios(&original_termios);
         }
@@ -811,11 +811,11 @@ fn spawn_input_thread(
 /// of the sender's buffer that the peer thread could never see updated.
 /// The terminal control sequences `talk` needs, resolved from `TERM`.
 ///
-/// The spec lists TERM in talk's ENVIRONMENT VARIABLES (116812-13): "Determine
-/// the name of the invoker's terminal type. If this variable is unset or null,
-/// an unspecified default terminal type shall be used." Every sequence here
-/// used to be a hard-coded ANSI literal, so a terminal that addresses its
-/// cursor differently got garbage.
+/// The spec lists TERM in talk's ENVIRONMENT VARIABLES: "Determine the name of
+/// the invoker's terminal type. If this variable is unset or null, an
+/// unspecified default terminal type shall be used." Every sequence here used
+/// to be a hard-coded ANSI literal, so a terminal that addresses its cursor
+/// differently got garbage.
 ///
 /// Only four capabilities are needed, and the ANSI literals remain as the
 /// "unspecified default" the spec allows: an unset TERM, or one with no
@@ -1048,10 +1048,10 @@ impl Window {
 
 /// The terminal's erase and kill characters.
 ///
-/// Spec 116758: "Typing the erase and kill characters shall affect the sender's
-/// terminal in the manner described by the termios interface". They therefore
-/// come from the terminal's own settings rather than being hardcoded, which is
-/// what audit #TK7 was about.
+/// POSIX talk, DESCRIPTION: "Typing the erase and kill characters shall affect
+/// the sender's terminal in the manner described by the termios interface".
+/// They therefore come from the terminal's own settings rather than being
+/// hardcoded, which is what audit #TK7 was about.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct KeyMap {
     erase: u8,
@@ -1077,25 +1077,25 @@ impl KeyMap {
     }
 }
 
-/// What the character-processing rules (spec 116755-116770) say to do with one
-/// character.
+/// What the character-processing rules (POSIX talk, DESCRIPTION) say to do with
+/// one character.
 #[derive(Debug, PartialEq, Eq)]
 enum Action {
-    /// 116756: alert the recipient's terminal.
+    /// Alert the recipient's terminal.
     Alert,
-    /// 116757: refresh the sender's screen regions. Local only — never sent.
+    /// Refresh the sender's screen regions. Local only — never sent.
     Refresh,
-    /// 116758: erase the preceding character.
+    /// Erase the preceding character.
     Erase,
-    /// 116758: discard the current line.
+    /// Discard the current line.
     Kill,
     /// End of line.
     Newline,
-    /// 116764: an LC_CTYPE `print` or `space` character, sent verbatim.
+    /// An LC_CTYPE `print` or `space` character, sent verbatim.
     Send(char),
-    /// 116769: any other non-printable, rendered as an implementation-defined
-    /// printable sequence. Uses the `^X` convention `write`(1) already uses
-    /// (see `render_line` in `users/write.rs`).
+    /// Any other non-printable, rendered as an implementation-defined printable
+    /// sequence. Uses the `^X` convention `write`(1) already uses (see
+    /// `render_line` in `users/write.rs`).
     Caret(char),
 }
 
@@ -1119,12 +1119,12 @@ fn classify(c: char, keys: &KeyMap) -> Action {
         // <tab> is in the `space` class but not `print`.
         '\t' => Action::Send(c),
         // Within ASCII, LC_CTYPE decides: anything not `print` is a control
-        // character and gets a printable stand-in (116769).
+        // character and gets a printable stand-in (POSIX talk, DESCRIPTION).
         _ if c.is_ascii() && !plib::locale::isprint(c) => Action::Caret(c),
         // Everything else passes through as its own bytes. Non-ASCII cannot be
-        // usefully re-encoded here -- RATIONALE 116855-116857 notes the two
-        // parties may not even share a language -- so it is the recipient's
-        // terminal that interprets it. This matches `write`'s `render_line`.
+        // usefully re-encoded here -- talk's RATIONALE notes the two parties
+        // may not even share a language -- so it is the recipient's terminal
+        // that interprets it. This matches `write`'s `render_line`.
         _ => Action::Send(c),
     }
 }
@@ -1197,7 +1197,7 @@ enum Origin {
 /// `io::stdout()` is what makes it testable.
 ///
 /// Returns the bytes to forward to the other side, which is empty for purely
-/// local effects such as Ctrl-L refresh (spec 116757).
+/// local effects such as Ctrl-L refresh (POSIX talk, DESCRIPTION).
 fn apply<W: Write>(
     c: char,
     keys: &KeyMap,
@@ -1207,11 +1207,12 @@ fn apply<W: Write>(
 ) -> io::Result<Vec<u8>> {
     match classify(c, keys) {
         Action::Alert => {
-            // 116756: "alerts the recipient's terminal". Typed locally it is
-            // forwarded rather than drawn; arriving from the peer it is what
-            // rings this terminal. Returning it either way meant the receive
-            // path, which discards the transmit half, swallowed the bell
-            // entirely, so ^G did nothing at all end to end.
+            // POSIX talk, DESCRIPTION: <alert> "alerts the recipient's
+            // terminal". Typed locally it is forwarded rather than drawn;
+            // arriving from the peer it is what rings this terminal. Returning
+            // it either way meant the receive path, which discards the transmit
+            // half, swallowed the bell entirely, so ^G did nothing at all end
+            // to end.
             match origin {
                 Origin::Local => Ok(vec![0x07]),
                 Origin::Peer => {
@@ -1243,9 +1244,9 @@ fn apply<W: Write>(
             Ok(ch.encode_utf8(&mut buf).as_bytes().to_vec())
         }
         Action::Caret(ch) => {
-            // 116769: send a printable stand-in rather than the raw control
-            // character, which historical implementations refuse for security
-            // reasons (RATIONALE 116866-116869).
+            // POSIX talk, DESCRIPTION: send a printable stand-in rather than
+            // the raw control character, which historical implementations
+            // refuse for security reasons (talk, RATIONALE).
             let (a, b) = caret_pair(ch);
             win.put(a, out)?;
             win.put(b, out)?;
@@ -1280,7 +1281,8 @@ fn handle_stdin_input(
                 eprintln!("Error reading from stdin: {}", io::Error::last_os_error());
                 break;
             }
-            // 116760: end-of-file terminates the local utility.
+            // POSIX talk, DESCRIPTION: end-of-file terminates the local
+            // utility.
             std::cmp::Ordering::Equal => break,
             _ => {}
         }
@@ -1935,8 +1937,9 @@ fn announce(
 }
 
 /// Translate a daemon ANNOUNCE response into an error for any non-success
-/// answer, so the caller stops instead of ringing forever (spec 123069: write
-/// shall fail when the user lacks the appropriate privileges; talk likewise).
+/// answer, so the caller stops instead of ringing forever (POSIX write,
+/// DESCRIPTION: write shall fail when the user lacks the appropriate
+/// privileges; talk likewise).
 fn check_announce_answer(res: &CtlRes) -> Result<(), TalkError> {
     match res.answer {
         Answer::Success => Ok(()),
@@ -2560,17 +2563,17 @@ mod tests {
     #[test]
     fn test_classify_follows_spec_rules() {
         let keys = KeyMap::default();
-        // 116756 / 116757: alert and Ctrl-L are special.
+        // Alert and Ctrl-L are special.
         assert_eq!(classify('\x07', &keys), Action::Alert);
         assert_eq!(classify('\x0c', &keys), Action::Refresh);
-        // 116758: erase and kill come from termios, not hardcoded.
+        // Erase and kill come from termios, not hardcoded.
         assert_eq!(classify('\x7f', &keys), Action::Erase);
         assert_eq!(classify('\x15', &keys), Action::Kill);
-        // 116764: print and space classes are sent verbatim.
+        // Print and space classes are sent verbatim.
         assert_eq!(classify('a', &keys), Action::Send('a'));
         assert_eq!(classify(' ', &keys), Action::Send(' '));
         assert_eq!(classify('\t', &keys), Action::Send('\t'));
-        // 116769: other non-printables become printable stand-ins.
+        // Other non-printables become printable stand-ins.
         assert_eq!(classify('\x01', &keys), Action::Caret('\x01'));
         assert_eq!(classify('\n', &keys), Action::Newline);
     }
@@ -2649,17 +2652,17 @@ mod tests {
     #[test]
     fn test_refresh_is_local_only_and_alert_is_forwarded() {
         let mut win = Window::new(1, 10, 20);
-        // Ctrl-L repaints locally and sends nothing (116757).
+        // Ctrl-L repaints locally and sends nothing.
         let (_, sent) = render("\x0c", &mut win);
         assert!(sent.is_empty(), "Ctrl-L must not be transmitted");
-        // The alert goes to the peer (116756).
+        // The alert goes to the peer.
         let (_, sent) = render("\x07", &mut win);
         assert_eq!(sent, vec![0x07]);
     }
 
     #[test]
     fn test_non_printable_sent_as_printable_sequence() {
-        // 116769 + RATIONALE 116866-116869: raw control characters are not
+        // POSIX talk, DESCRIPTION and RATIONALE: raw control characters are not
         // transmitted; a printable stand-in is.
         let mut win = Window::new(1, 10, 20);
         let (out, sent) = render("\x01", &mut win);
@@ -2671,8 +2674,7 @@ mod tests {
     fn test_multibyte_character_survives_round_trip() {
         // #TK10: non-ASCII must reach the peer as its own bytes, not narrowed
         // to one. It passes through regardless of the sender's LC_CTYPE, since
-        // only the recipient's terminal can interpret it (RATIONALE
-        // 116855-116857).
+        // only the recipient's terminal can interpret it (talk, RATIONALE).
         let mut win = Window::new(1, 10, 20);
         let (_, sent) = render("é", &mut win);
         assert_eq!(sent, "é".as_bytes());
@@ -2730,7 +2732,7 @@ mod tests {
     }
 
     // ========================================================================
-    // TERM (spec 116812-13)
+    // TERM (POSIX talk, ENVIRONMENT VARIABLES)
     // ========================================================================
 
     #[test]

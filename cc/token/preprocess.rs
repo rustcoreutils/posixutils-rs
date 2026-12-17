@@ -628,7 +628,7 @@ pub struct Preprocessor<'a> {
     lexer_mode: LexerMode,
 
     /// The input is already the output of `c17 -E`, so translation phases 1
-    /// through 4 must not run again (POSIX 87982-87983). See the allowlist in
+    /// through 4 must not run again (POSIX c17, OPERANDS). See the allowlist in
     /// `handle_directive`.
     preprocessed: bool,
 
@@ -681,9 +681,9 @@ pub struct Preprocessor<'a> {
 /// Where a linemarker says the text after it really came from.
 ///
 /// `c17 -E` writes `# N "file" flags` at every file transition, and POSIX
-/// 87981 makes that output a `.i` operand. Compiling one has to attribute
-/// diagnostics to the original file and line rather than to the position in
-/// the preprocessed text, which is what GCC does.
+/// c17, OPERANDS, makes that output a `.i` operand. Compiling one has to
+/// attribute diagnostics to the original file and line rather than to the
+/// position in the preprocessed text, which is what GCC does.
 ///
 /// The mapping is applied by rewriting token positions rather than by
 /// consulting a side table at diagnostic time: `Position` already carries a
@@ -1026,9 +1026,9 @@ impl PackAction {
 
     /// Spell the action back as the directive that produced it.
     ///
-    /// `-E` output is a `.i` operand (POSIX 87981), so what it writes for a
-    /// pragma has to be C that the compiler -- ours or anyone's -- will read
-    /// back. `encode` is an internal payload and was reaching the output.
+    /// `-E` output is a `.i` operand (POSIX c17, OPERANDS), so what it writes
+    /// for a pragma has to be C that the compiler -- ours or anyone's -- will
+    /// read back. `encode` is an internal payload and was reaching the output.
     pub fn to_pragma_text(self) -> String {
         match self {
             PackAction::Set(None) => "#pragma pack()".to_string(),

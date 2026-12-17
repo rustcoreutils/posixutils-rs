@@ -9,10 +9,10 @@
 
 //! A `$$` in a rule header is one `$` in the name it makes.
 //!
-//! POSIX 105799-105800: `$$` stands for a single `$`. A rule header is
-//! expanded once, as it is read, so `a$$b:` names the file `a$b`, and a
-//! macro whose value is `c$$$$d` gives the name `c$$d`. Every expected
-//! output here is GNU make 4.3's.
+//! POSIX make, Macros: `$$` stands for a single `$`. A rule header is expanded
+//! once, as it is read, so `a$$b:` names the file `a$b`, and a macro whose
+//! value is `c$$$$d` gives the name `c$$d`. Every expected output here is GNU
+//! make 4.3's.
 
 use crate::common::Dir;
 

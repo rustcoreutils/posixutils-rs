@@ -10,8 +10,8 @@
 //! Shared helpers for the SCCS integration tests.
 //!
 //! The SCCS utilities are working-directory sensitive by specification: `get`
-//! creates the g-file and l-file "in the current directory" (get, 99186-99194),
-//! while the p-, z- and x-files live beside the s-file (99214, 99228).
+//! creates the g-file and l-file "in the current directory" (get, OUTPUT
+//! FILES), while the p-, z- and x-files live beside the s-file (same section).
 //!
 //! `plib::testing::run_test` cannot set a working directory — `TestPlan` has no
 //! field for one — so a test using it has its working files created wherever

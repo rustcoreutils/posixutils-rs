@@ -7,7 +7,7 @@
 // SPDX-License-Identifier: MIT
 //
 
-//! POSIX 105804-105810: `$(string1:subst1=subst2)`.
+//! POSIX make, Macros: `$(string1:subst1=subst2)`.
 
 use crate::common::Dir;
 
@@ -25,10 +25,10 @@ fn an_empty_suffix_appends() {
     dir.make(&[]).ok("gzip-env.log keep.log\n");
 }
 
-// An internal macro takes a substitution like any other (POSIX 105804).
-// automake's `.texi.html` rule writes `$(@:.html=.htp)` and moves it to
-// `$@`; the substitution was dropped, so libffi's `make html` moved
-// libffi.html onto itself after deleting it.
+// An internal macro takes a substitution like any other (POSIX make, Macros).
+// automake's `.texi.html` rule writes `$(@:.html=.htp)` and moves it to `$@`;
+// the substitution was dropped, so libffi's `make html` moved libffi.html onto
+// itself after deleting it.
 #[test]
 fn an_internal_macro_takes_a_substitution() {
     let dir = Dir::new("subst_internal");

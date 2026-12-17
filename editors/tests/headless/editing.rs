@@ -1364,6 +1364,8 @@ fn test_reverse_case_crosses_lines() {
     // An empty line has no character to change; the buffer's end stops it.
     assert_eq!(edit("a\n\nbc\n", "9~"), ("A\n\nBC\n".into(), (3, 1)));
     assert_eq!(edit("ab\ncd\n", "l3~u").0, "ab\ncd\n");
+    // An empty line has no current character: nothing changes.
+    assert_eq!(edit("\nabc\n", "~"), ("\nabc\n".into(), (1, 0)));
 }
 
 /// The cursor after a character-mode put (POSIX vi, Put from Buffer

@@ -354,6 +354,10 @@ pub struct Editor {
     pending_search_op: Option<crate::command::ParsedCommand>,
     /// The current column, for the commands that keep it.
     column: CurrentColumn,
+    /// Where the cursor was when `column` was last set: a cursor moved
+    /// since by anything else -- a search, an ex command, a tag -- is at a
+    /// column of its own.
+    column_at: Position,
     /// Where the search typed for an operator's `/` or `?` motion ended,
     /// for that command only: a repeat (`.`) searches again.
     search_found: Option<Position>,
@@ -541,6 +545,7 @@ impl Editor {
             pending_search_op: None,
             search_found: None,
             column: CurrentColumn::Cursor,
+            column_at: Position::new(1, 0),
             ex_input: String::new(),
             ex_prompt: ':',
             options,
@@ -612,6 +617,7 @@ impl Editor {
             pending_search_op: None,
             search_found: None,
             column: CurrentColumn::Cursor,
+            column_at: Position::new(1, 0),
             ex_input: String::new(),
             ex_prompt: ':',
             options,
@@ -686,6 +692,7 @@ impl Editor {
             pending_search_op: None,
             search_found: None,
             column: CurrentColumn::Cursor,
+            column_at: Position::new(1, 0),
             ex_input: String::new(),
             ex_prompt: ':',
             options,
@@ -3553,6 +3560,9 @@ impl Editor {
                 }
                 if let Some(column) = column {
                     self.place_at_column(column);
+                } else if cmd.command == '$' {
+                    // `$` set the column to each line's end, from here.
+                    self.column_at = self.buffer.cursor();
                 }
                 if let (Some(c), 'f' | 'F' | 't' | 'T') = (cmd.char_arg, cmd.command) {
                     self.last_find = Some(FindCommand::new(cmd.command, c));
@@ -6228,10 +6238,11 @@ impl Editor {
     /// The current column, worked out from the cursor if the last command
     /// set it there; kept so, for the next command that keeps it.
     fn current_column(&mut self) -> CurrentColumn {
-        if self.column == CurrentColumn::Cursor {
-            let cursor = self.buffer.cursor();
+        let cursor = self.buffer.cursor();
+        if self.column == CurrentColumn::Cursor || cursor != self.column_at {
             let line = self.buffer.line(cursor.line).map_or("", |l| l.content());
             self.column = CurrentColumn::At(self.screen.column_of(line, cursor.column));
+            self.column_at = cursor;
         }
         self.column
     }
@@ -6248,6 +6259,7 @@ impl Editor {
             }
         };
         self.buffer.set_cursor(Position::new(line, byte));
+        self.column_at = self.buffer.cursor();
     }
 
     /// A scrolling or paging key -- `^B`, `^F`, `^D`, `^U`, `^E`, `^Y` --
@@ -6363,6 +6375,14 @@ impl Editor {
                 c
             }
         };
+        // An empty line has no current character to begin from.
+        if self
+            .buffer
+            .line(pos.line)
+            .is_none_or(|l| pos.column >= l.len())
+        {
+            return;
+        }
         // The characters from the cursor on, the next line's first after a
         // line's last (POSIX vi, Reverse Case), to the buffer's end.
         let mut left = count.max(1);

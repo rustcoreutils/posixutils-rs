@@ -557,6 +557,12 @@ fn test_j_and_k_keep_the_display_column() {
     assert_eq!(col("\u{1}x\nabcd\n", "j"), (2, 1));
     assert_eq!(col("abcd\n\u{1}x\n", "lj"), (2, 0));
     assert_eq!(col("abcd\n\u{1}x\n", "2lj"), (2, 1));
+    // A move by anything else -- a search, an ex command, `^^`, a tag --
+    // sets the column where it leaves the cursor.
+    let line = "aaaaaaaaaaaaaaaaaaaa foo\nbbbbbbbbbbbbbbbbbbbbbbbbbbb\n";
+    assert_eq!(col(line, "jk/foo\rj"), (2, 21));
+    assert_eq!(col(line, "5ljk:s/foo/fo/\rj"), (2, 0));
+    assert_eq!(col(line, "5ljk:2\r:1\rj"), (2, 0));
     // `k` alike.
     assert_eq!(col("abcdefghijk\na\tb\n", "j2lk"), (1, 8));
     // `^E` keeps it too, when the cursor has to move down with the screen.

@@ -1006,7 +1006,7 @@ fn test_yank_word_on_the_last_word_of_a_line() {
 }
 
 // ============================================================================
-// Code-review findings
+// Motion regions, undo after operators, and anchors mid-line
 // ============================================================================
 
 /// POSIX (vi, "Delete"): the `w`/`W` end-of-line rule applies when *the last

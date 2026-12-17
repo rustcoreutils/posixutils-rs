@@ -25,7 +25,8 @@ pub use motion::{
     MotionResult,
 };
 pub use operator::{
-    change, delete, put_after, put_before, shift_left, shift_right, yank, OperatorResult,
+    change, delete, put_after, put_before, shift_left, shift_lines, shift_right, yank,
+    OperatorResult,
 };
 pub use parser::{CommandParser, MotionCommand, ParsedCommand, ParserState};
 pub use text_object::{

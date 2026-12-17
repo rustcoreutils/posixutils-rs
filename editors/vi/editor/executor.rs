@@ -351,44 +351,7 @@ impl Editor {
         count: Option<usize>,
         width: usize,
     ) -> Result<()> {
-        // The count is a number of lines, as for any command; the width is
-        // how many `<`/`>` were typed.
-        let (first, last) = self.counted_lines(range, count)?;
-        // "Lines to be shifted shall be copied into the unnamed buffer."
-        let _ = crate::command::yank(
-            &self.buffer,
-            Range::lines(Position::new(first, 0), Position::new(last, 0)),
-            &mut self.registers,
-            None,
-        );
-        self.ex_shift_left_lines(first, last, width)
-    }
-
-    fn ex_shift_left_lines(&mut self, start: usize, end: usize, width: usize) -> Result<()> {
-        let shift_amount = width.saturating_mul(self.options.shiftwidth);
-
-        for line_num in start..=end {
-            if let Some(line) = self.buffer.line(line_num) {
-                let content = line.content().to_string();
-                // Count leading whitespace
-                let leading: usize = content
-                    .chars()
-                    .take_while(|c| c.is_whitespace())
-                    .map(|c| if c == '\t' { self.options.tabstop } else { 1 })
-                    .sum();
-
-                if leading > 0 {
-                    let new_indent = leading.saturating_sub(shift_amount);
-                    let trimmed = content.trim_start();
-                    let new_content = format!("{}{}", " ".repeat(new_indent), trimmed);
-                    let _ = self.buffer.replace_line(line_num, &new_content);
-                }
-            }
-        }
-
-        self.buffer.set_line(end);
-        self.buffer.move_to_first_non_blank();
-        Ok(())
+        self.execute_ex_shift(range, count, width, false)
     }
 
     /// Execute :> command - shift lines right.
@@ -398,34 +361,30 @@ impl Editor {
         count: Option<usize>,
         width: usize,
     ) -> Result<()> {
-        // The count is a number of lines, as for any command; the width is
-        // how many `<`/`>` were typed.
-        let (first, last) = self.counted_lines(range, count)?;
-        // "Lines to be shifted shall be copied into the unnamed buffer."
-        let _ = crate::command::yank(
-            &self.buffer,
-            Range::lines(Position::new(first, 0), Position::new(last, 0)),
-            &mut self.registers,
-            None,
-        );
-        self.ex_shift_right_lines(first, last, width)
+        self.execute_ex_shift(range, count, width, true)
     }
 
-    fn ex_shift_right_lines(&mut self, start: usize, end: usize, width: usize) -> Result<()> {
-        let shift_amount = width.saturating_mul(self.options.shiftwidth);
-
-        for line_num in start..=end {
-            if let Some(line) = self.buffer.line(line_num) {
-                let content = line.content().to_string();
-                // Don't shift empty lines
-                if !content.is_empty() {
-                    let new_content = format!("{}{}", " ".repeat(shift_amount), content);
-                    let _ = self.buffer.replace_line(line_num, &new_content);
-                }
-            }
-        }
-
-        self.buffer.set_line(end);
+    /// ex `<` and `>`: the count is a number of lines, as for any command;
+    /// the width is how many `<` or `>` were typed, each one `shiftwidth`.
+    /// The last line shifted becomes the current line.
+    fn execute_ex_shift(
+        &mut self,
+        range: &AddressRange,
+        count: Option<usize>,
+        width: usize,
+        right: bool,
+    ) -> Result<()> {
+        let (first, last) = self.counted_lines(range, count)?;
+        let columns = width.saturating_mul(self.options.shiftwidth);
+        crate::command::shift_lines(
+            &mut self.buffer,
+            (first, last),
+            columns,
+            right,
+            self.options.tabstop,
+            &mut self.registers,
+        )?;
+        self.buffer.set_line(last);
         self.buffer.move_to_first_non_blank();
         Ok(())
     }

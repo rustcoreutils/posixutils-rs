@@ -200,3 +200,17 @@ fn test_set_backup_is_an_unknown_option() {
     assert_ne!(code, 0);
     assert!(!err.is_empty());
 }
+
+/// ex `<` and `>` shift as vi's do: the leading blanks are rendered again,
+/// with tabs where they fit, by `shiftwidth` per `<` or `>`.
+#[test]
+fn test_ex_shift_renders_the_indent_as_vi_does() {
+    let (_, _, _, file) = ex("a\n", "set sw=8\n>\nw\nq\n");
+    assert_eq!(file, "\ta\n");
+    let (_, _, _, file) = ex("a\n", "set sw=4\n>>\nw\nq\n");
+    assert_eq!(file, "\ta\n");
+    let (_, _, _, file) = ex("\t\ta\n", "set sw=4\n<\nw\nq\n");
+    assert_eq!(file, "\t    a\n");
+    let (_, _, _, file) = ex("  \ta\n", "set sw=4\n<\nw\nq\n");
+    assert_eq!(file, "    a\n");
+}

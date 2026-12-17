@@ -128,34 +128,59 @@ pub fn yank(
     Ok(OperatorResult::cursor(cursor).with_text(text))
 }
 
-/// Copy the lines about to be shifted into the unnamed buffer, in line mode.
+/// Shift lines `start..=end` by `columns` display columns, to the right
+/// if `right`: the one shift, for ex and vi `<` and `>` alike.
 ///
-/// POSIX ex and vi `<`/`>` all require this.
-fn save_shift_lines(
-    buffer: &Buffer,
-    start_line: usize,
-    end_line: usize,
+/// POSIX ex `<` and `>`: "Only leading <blank> characters shall be deleted
+/// or changed into other <blank> characters"; the new indent is rendered
+/// with tabs where they fit.  An empty line is not changed, and a shift
+/// left stops at column 0.  The lines go first into the unnamed buffer, in
+/// line mode, as both commands require.
+pub fn shift_lines(
+    buffer: &mut Buffer,
+    (start, end): (usize, usize),
+    columns: usize,
+    right: bool,
+    tabstop: usize,
     registers: &mut Registers,
-) {
-    let mut text = String::new();
-    for line_num in start_line..=end_line {
-        if let Some(line) = buffer.line(line_num) {
-            text.push_str(line.content());
-            text.push('\n');
-        }
-    }
+) -> Result<()> {
+    let text: String = buffer
+        .line_range(start, end)
+        .flat_map(|l| [l.content(), "\n"])
+        .collect();
     if !text.is_empty() {
         registers.set_unnamed(RegisterContent::new(text, true));
     }
+    for line_num in start..=end {
+        let Some(line) = buffer.line(line_num) else {
+            continue;
+        };
+        let content = line.content();
+        let (width, offset) = leading_blank_width(content, tabstop);
+        if content.is_empty() || (!right && width == 0) {
+            continue;
+        }
+        let new_width = if right {
+            width.saturating_add(columns)
+        } else {
+            width.saturating_sub(columns)
+        };
+        let new_content = format!(
+            "{}{}",
+            render_indent(new_width, tabstop),
+            &content[offset..]
+        );
+        buffer.replace_line(line_num, &new_content)?;
+    }
+    Ok(())
 }
 
 /// Shift right operator (>).
 ///
 /// `shiftwidth` is the number of display columns to shift by, not a repeat
 /// count: POSIX vi `>` shifts "one shiftwidth ... as described
-/// by the ex > command", and the ex command's amount is the number of command
-/// characters times `shiftwidth`. The `count` prefix selects the
-/// *text region* instead, which the caller has already resolved into `range`.
+/// by the ex > command".  The `count` prefix selects the *text region*
+/// instead, which the caller has already resolved into `range`.
 pub fn shift_right(
     buffer: &mut Buffer,
     range: Range,
@@ -163,40 +188,14 @@ pub fn shift_right(
     tabstop: usize,
     registers: &mut Registers,
 ) -> Result<OperatorResult> {
-    let start_line = range.start_line();
-    let end_line = range.end_line();
-
-    save_shift_lines(buffer, start_line, end_line, registers);
-
-    for line_num in start_line..=end_line {
-        if let Some(line) = buffer.line(line_num) {
-            // "Empty lines shall not be changed".
-            if line.is_empty() {
-                continue;
-            }
-            let content = line.content().to_string();
-            let (width, offset) = leading_blank_width(&content, tabstop);
-            let new_content = format!(
-                "{}{}",
-                render_indent(width + shiftwidth, tabstop),
-                &content[offset..]
-            );
-            buffer.replace_line(line_num, &new_content)?;
-        }
-    }
-
-    // Move to first non-blank of first line
-    buffer.set_line(start_line);
+    let lines = (range.start_line(), range.end_line());
+    shift_lines(buffer, lines, shiftwidth, true, tabstop, registers)?;
+    buffer.set_line(lines.0);
     buffer.move_to_first_non_blank();
-
     Ok(OperatorResult::cursor(buffer.cursor()))
 }
 
-/// Shift left operator (<).
-///
-/// See `shift_right` for why `shiftwidth` is a column count and not a repeat
-/// count. Shifting past column 0 clamps rather than eating text: only leading
-/// <blank> characters may be deleted or changed.
+/// Shift left operator (<): as [`shift_right`], to the left.
 pub fn shift_left(
     buffer: &mut Buffer,
     range: Range,
@@ -204,35 +203,10 @@ pub fn shift_left(
     tabstop: usize,
     registers: &mut Registers,
 ) -> Result<OperatorResult> {
-    let start_line = range.start_line();
-    let end_line = range.end_line();
-
-    save_shift_lines(buffer, start_line, end_line, registers);
-
-    for line_num in start_line..=end_line {
-        if let Some(line) = buffer.line(line_num) {
-            let content = line.content().to_string();
-            if content.is_empty() {
-                continue;
-            }
-
-            let (width, offset) = leading_blank_width(&content, tabstop);
-            if width == 0 {
-                continue;
-            }
-            let new_content = format!(
-                "{}{}",
-                render_indent(width.saturating_sub(shiftwidth), tabstop),
-                &content[offset..]
-            );
-            buffer.replace_line(line_num, &new_content)?;
-        }
-    }
-
-    // Move to first non-blank of first line
-    buffer.set_line(start_line);
+    let lines = (range.start_line(), range.end_line());
+    shift_lines(buffer, lines, shiftwidth, false, tabstop, registers)?;
+    buffer.set_line(lines.0);
     buffer.move_to_first_non_blank();
-
     Ok(OperatorResult::cursor(buffer.cursor()))
 }
 

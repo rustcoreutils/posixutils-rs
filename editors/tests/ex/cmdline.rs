@@ -157,7 +157,7 @@ fn test_huge_count_is_an_error_not_a_panic() {
 #[test]
 fn test_shift_count_is_lines_and_repeats_are_width() {
     // POSIX ex `>`: `>>` is two shiftwidths; the count is lines.
-    assert_eq!(ok("a\nb\nc\n", "set sw=4\n1>>\n1p\nq!\n"), "        a\n");
+    assert_eq!(ok("a\nb\nc\n", "set sw=4\n1>>\n1p\nq!\n"), "\ta\n");
     assert_eq!(
         ok("a\nb\nc\n", "set sw=4\n1> 2\n%p\nq!\n"),
         "    a\n    b\nc\n"

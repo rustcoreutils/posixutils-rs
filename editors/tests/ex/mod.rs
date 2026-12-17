@@ -428,7 +428,7 @@ fn test_ex_version_command() {
 fn test_ex_shift_right() {
     ex_test(
         "a\nline one\nline two\n.\n1,2>\n1,$p\nq!\n",
-        "        line one\n        line two\n",
+        "\tline one\n\tline two\n",
     );
 }
 

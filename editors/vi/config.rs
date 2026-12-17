@@ -39,19 +39,33 @@ pub fn is_same_file_as_home_exrc(path: &str) -> bool {
 
 /// Open an .exrc file race-free, validate safety, and return its content.
 ///
+/// Which `.exrc`: the one in the home directory or the current one.  Only
+/// the first may be read by a privileged process whatever its owner.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Exrc {
+    Home,
+    Local,
+}
+
 /// The file is opened, through any symbolic link, and judged by fstat of
 /// what was opened, so what is checked is what is read.  O_NONBLOCK keeps a
 /// FIFO from blocking the open; it is no regular file, and not read.  Per
 /// POSIX the file must be:
 /// - A regular file
-/// - Owned by the real user ID, or the process has appropriate privileges
+/// - Owned by the real user ID, or, for the home directory's, the process
+///   has appropriate privileges
 /// - Not writable by group or others
+///
+/// A symbolic link is taken as its owner's word: it must belong to the
+/// owner of the file it names, so no one's link sends the editor to
+/// another user's file -- root's, say, holding lines someone else wrote.
+/// A path that is no link must be the file opened, not one swapped in.
 ///
 /// Returns `Ok(None)` when the file does not exist, or is not a regular
 /// file.  One that exists but is not read for ownership or permission
 /// reasons is an error (POSIX ex, Initialization in ex and vi), as is one
 /// that cannot be read.
-pub fn read_safe_exrc(path: &str) -> io::Result<Option<String>> {
+pub fn read_safe_exrc(path: &str, which: Exrc) -> io::Result<Option<String>> {
     let mut file = match fs::OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NONBLOCK)
@@ -69,9 +83,16 @@ pub fn read_safe_exrc(path: &str) -> io::Result<Option<String>> {
         return Ok(None);
     }
 
+    // The path as it stands now, after the open: the link that was
+    // followed, or the file itself.
+    let named = fs::symlink_metadata(path)?;
+    let id = |m: &fs::Metadata| (m.uid(), m.dev(), m.ino());
+    path_names_file(named.file_type().is_symlink(), id(&named), id(&metadata))?;
+
     // SAFETY: getuid and geteuid cannot fail and touch no memory.
     let (real, effective) = unsafe { (libc::getuid(), libc::geteuid()) };
-    if !owner_ok(metadata.uid(), real, effective) {
+    let privileged = which == Exrc::Home && effective == 0;
+    if metadata.uid() != real && !privileged {
         return Err(refused("is not owned by you"));
     }
 
@@ -88,12 +109,18 @@ pub fn read_safe_exrc(path: &str) -> io::Result<Option<String>> {
     Ok(Some(crate::bytes::decode(&content)))
 }
 
-/// Whether an `.exrc` owned by `owner` may be read: it is the real user's,
-/// or the process has appropriate privileges -- an effective user ID of 0
-/// -- so that a user who has taken on privileges still reads the `.exrc`
-/// in their home directory.
-fn owner_ok(owner: libc::uid_t, real: libc::uid_t, effective: libc::uid_t) -> bool {
-    owner == real || effective == 0
+/// Whether a path, `link` or not, with (owner, device, inode) `named`
+/// rightly names the file opened through it, `file`: a link must be its
+/// owner's, anything else that very file.
+fn path_names_file(link: bool, named: (u32, u64, u64), file: (u32, u64, u64)) -> io::Result<()> {
+    if link {
+        if named.0 != file.0 {
+            return Err(refused("is a link not made by its file's owner"));
+        }
+    } else if (named.1, named.2) != (file.1, file.2) {
+        return Err(refused("was replaced while being opened"));
+    }
+    Ok(())
 }
 
 /// The error for an `.exrc` not read for an ownership or permission reason.
@@ -117,7 +144,7 @@ mod tests {
         let p = dir.path().join(".exrc");
         write_mode(&p, "set number\n", 0o600);
         assert_eq!(
-            read_safe_exrc(p.to_str().unwrap()).unwrap(),
+            read_safe_exrc(p.to_str().unwrap(), Exrc::Local).unwrap(),
             Some("set number\n".to_string())
         );
     }
@@ -126,7 +153,7 @@ mod tests {
     /// reasons is an error (POSIX ex, Initialization in ex and vi), and
     /// says why.
     fn assert_refused(p: &std::path::Path, why: &str) {
-        match read_safe_exrc(p.to_str().unwrap()) {
+        match read_safe_exrc(p.to_str().unwrap(), Exrc::Local) {
             Err(e) => assert!(e.to_string().contains(why), "{e}"),
             r => panic!("expected an error saying {why:?}, got {r:?}"),
         }
@@ -157,12 +184,24 @@ mod tests {
         let p = dir.path().join(".exrc");
         std::os::unix::fs::symlink(&target, &p).unwrap();
         assert_eq!(
-            read_safe_exrc(p.to_str().unwrap()).unwrap(),
+            read_safe_exrc(p.to_str().unwrap(), Exrc::Local).unwrap(),
             Some("set number\n".to_string())
         );
         // ...and what it names is judged: here, writable by others.
         fs::set_permissions(&target, fs::Permissions::from_mode(0o602)).unwrap();
         assert_refused(&p, "writable");
+    }
+
+    /// A link must be made by the owner of what it names; a path that is
+    /// not a link must still be the file opened.
+    #[test]
+    fn test_path_names_file() {
+        assert!(path_names_file(true, (1000, 1, 2), (1000, 1, 9)).is_ok());
+        let e = path_names_file(true, (1000, 1, 2), (0, 1, 9)).unwrap_err();
+        assert!(e.to_string().contains("link"), "{e}");
+        assert!(path_names_file(false, (1000, 1, 9), (1000, 1, 9)).is_ok());
+        let e = path_names_file(false, (1000, 1, 8), (1000, 1, 9)).unwrap_err();
+        assert!(e.to_string().contains("replaced"), "{e}");
     }
 
     /// A FIFO is not a regular file: not read, and the open does not wait
@@ -174,16 +213,10 @@ mod tests {
         let c = std::ffi::CString::new(p.to_str().unwrap()).unwrap();
         // SAFETY: c is a valid NUL-terminated path.
         assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
-        assert_eq!(read_safe_exrc(p.to_str().unwrap()).unwrap(), None);
-    }
-
-    /// The real user's file, or any with appropriate privileges.
-    #[test]
-    fn test_owner_ok() {
-        assert!(owner_ok(1000, 1000, 1000));
-        assert!(!owner_ok(1001, 1000, 1000));
-        assert!(owner_ok(1001, 1000, 0));
-        assert!(owner_ok(1001, 0, 0));
+        assert_eq!(
+            read_safe_exrc(p.to_str().unwrap(), Exrc::Local).unwrap(),
+            None
+        );
     }
 
     #[test]
@@ -199,7 +232,7 @@ mod tests {
         let dir = plib::tmp::tempdir().unwrap();
         let p = dir.path().join(".exrc");
         write_mode(&p, "set number\n", 0o000);
-        let r = read_safe_exrc(p.to_str().unwrap());
+        let r = read_safe_exrc(p.to_str().unwrap(), Exrc::Local);
         assert!(
             r.is_err(),
             "exists-but-unreadable must be an error, got {:?}",
@@ -211,6 +244,9 @@ mod tests {
     fn test_read_safe_exrc_missing_is_none() {
         let dir = plib::tmp::tempdir().unwrap();
         let p = dir.path().join("does-not-exist");
-        assert_eq!(read_safe_exrc(p.to_str().unwrap()).unwrap(), None);
+        assert_eq!(
+            read_safe_exrc(p.to_str().unwrap(), Exrc::Local).unwrap(),
+            None
+        );
     }
 }

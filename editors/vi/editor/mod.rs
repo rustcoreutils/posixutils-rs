@@ -4734,7 +4734,7 @@ impl Editor {
             if let Ok(home) = std::env::var("HOME") {
                 if !home.is_empty() {
                     let exrc_path = format!("{}/.exrc", home);
-                    match crate::config::read_safe_exrc(&exrc_path) {
+                    match crate::config::read_safe_exrc(&exrc_path, crate::config::Exrc::Home) {
                         Ok(Some(content)) => {
                             if let Err(e) = self.execute_source_content(&content) {
                                 self.startup_error(&format!("{exrc_path}: {e}"));
@@ -4754,7 +4754,7 @@ impl Editor {
         if self.options.exrc {
             let local_exrc = ".exrc";
             if !crate::config::is_same_file_as_home_exrc(local_exrc) {
-                match crate::config::read_safe_exrc(local_exrc) {
+                match crate::config::read_safe_exrc(local_exrc, crate::config::Exrc::Local) {
                     Ok(Some(content)) => {
                         if let Err(e) = self.execute_source_content(&content) {
                             self.startup_error(&format!("{local_exrc}: {e}"));

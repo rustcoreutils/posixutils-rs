@@ -251,3 +251,19 @@ fn test_zero_address_commands_refuse_addresses() {
         assert!(code != 0 && !err.is_empty(), "{cmd}: exit {code}");
     }
 }
+
+/// Address offsets may be blank-separated, a number alone adds itself,
+/// and only the final value must be in the buffer (POSIX ex, Addressing
+/// in ex).
+#[test]
+fn test_address_offsets_sum_before_the_check() {
+    let five = "a\nb\nc\nd\ne\n";
+    let out = |script: &str| ex(five, &format!("{script}\nq!\n")).0;
+    assert_eq!(out("3+3-2p"), "d\n");
+    assert_eq!(out("1 +1p"), "b\n");
+    assert_eq!(out("2 1p"), "c\n");
+    assert_eq!(out("/c/ -1 p"), "b\n");
+    assert_eq!(out("1-1+2p"), "b\n");
+    let (_, err, code, _) = ex(five, "3+3p\nq!\n");
+    assert!(code != 0 && !err.is_empty());
+}

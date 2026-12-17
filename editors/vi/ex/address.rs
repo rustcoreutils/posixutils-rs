@@ -479,9 +479,10 @@ pub fn parse_address(input: &str) -> Option<(Address, &str)> {
             let rest = it.next().map(|(i, _)| &input[i..]).unwrap_or("");
             Some((Address::Mark(mark), rest))
         }
+        // The current line plus or minus: rule 7, and any offsets after
+        // it, summed.
         '+' | '-' => {
-            // Relative address
-            let (num, rest) = parse_offset(input);
+            let (num, rest) = parse_offsets(input)?;
             Some((Address::Relative(num), rest))
         }
         '0'..='9' => {
@@ -541,44 +542,17 @@ pub fn parse_offsets(input: &str) -> Option<(i64, &str)> {
     any.then_some((sum, rest))
 }
 
-/// Parse a relative offset (+n or -n).
-fn parse_offset(input: &str) -> (i64, &str) {
-    let mut chars = input.chars().peekable();
-    let sign = match chars.next() {
-        Some('+') => 1,
-        Some('-') => -1,
-        _ => return (0, input),
-    };
-
-    let rest = &input[1..];
-    let digits = rest.len() - rest.trim_start_matches(|c: char| c.is_ascii_digit()).len();
-    if digits > 0 {
-        // Too large for an offset is as out of range as any offset past the
-        // buffer: saturate, and let resolving report it.
-        let num = rest[..digits].parse::<i64>().unwrap_or(i64::MAX);
-        (sign * num, &rest[digits..])
-    } else {
-        // +/- without number means +1/-1
-        (sign, rest)
-    }
-}
-
-/// Parse one address together with any trailing `+n`/`-n` offsets.
-///
-/// `parse_address` deliberately stops at the base address, so every caller
-/// that wants `.+2` or `/re/-1` has to fold the offset in itself.  Both do it
-/// here.
+/// Parse one address together with any offsets after it, blank-separated
+/// or not.  The offsets are summed into one [`Address::Offset`], so only
+/// the final value is checked against the buffer (POSIX ex, Addressing in
+/// ex): `3+3-2` on five lines is line 4.
 pub fn parse_address_with_offset(input: &str) -> Option<(Address, &str)> {
-    let (addr, mut rest) = parse_address(input)?;
-    let mut addr = addr;
-    while rest.starts_with('+') || rest.starts_with('-') {
-        let (offset, next) = parse_offset(rest);
-        rest = next;
-        if offset != 0 {
-            addr = Address::Offset(Box::new(addr), offset);
-        }
-    }
-    Some((addr, rest))
+    let (addr, rest) = parse_address(input)?;
+    Some(match parse_offsets(rest) {
+        Some((sum, rest)) if sum != 0 => (Address::Offset(Box::new(addr), sum), rest),
+        Some((_, rest)) => (addr, rest),
+        None => (addr, rest),
+    })
 }
 
 /// Parse an address range.

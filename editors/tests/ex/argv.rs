@@ -336,3 +336,37 @@ fn test_a_running_sessions_file_is_not_recoverable() {
     let (out, _, _) = run(d.path(), &["-s", "-r", "f"], "%p\nq!\n");
     assert_eq!(out, "LIVE\n");
 }
+
+/// A file an editor has recovered is that editor's while it runs: a second
+/// `-r` does not take it too.
+#[test]
+fn test_a_recovered_file_is_not_recovered_twice() {
+    let d = with_file("a\n");
+    run(d.path(), &["-s", "f"], "s/a/SAVED/\npreserve\nq!\n");
+    let mut first = Command::new(get_binary_path("ex"))
+        .args(["-s", "-r", "f"])
+        .current_dir(d.path())
+        .env("HOME", d.path())
+        .env("TMPDIR", d.path())
+        .env_remove("EXINIT")
+        .env_remove("USER")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut stdin = first.stdin.take().unwrap();
+    // Once it prints the buffer, it has recovered it.
+    stdin.write_all(b"%p\n").unwrap();
+    let mut out = std::io::BufReader::new(first.stdout.take().unwrap());
+    let mut line = String::new();
+    std::io::BufRead::read_line(&mut out, &mut line).unwrap();
+    assert_eq!(line, "SAVED\n");
+
+    let (second, _, _) = run(d.path(), &["-s", "-r", "f"], "%p\nq!\n");
+    assert_eq!(second, "a\n", "recovered twice");
+
+    stdin.write_all(b"q!\n").unwrap();
+    drop(stdin);
+    first.wait().unwrap();
+}

@@ -430,13 +430,10 @@ impl Session {
 
     /// Take `info`, just recovered, as this session's file: kept until the
     /// buffer is written, so that it is not lost before.
-    pub fn adopt(&mut self, info: &RecoverInfo) {
+    /// `claimed` is the file as [`claim`] locked it.
+    pub fn adopt(&mut self, info: &RecoverInfo, claimed: File) {
         self.retire();
-        self.lock = info
-            .dir
-            .open(&info.name)
-            .ok()
-            .filter(|f| lock(f, libc::LOCK_EX).is_ok());
+        self.lock = Some(claimed);
         self.file = Some((Rc::clone(&info.dir), info.name.clone()));
         self.kept = true;
     }
@@ -467,13 +464,44 @@ fn lock(f: &File, op: libc::c_int) -> io::Result<()> {
     }
 }
 
+/// How long a lock that is held may take to come free before the holder
+/// counts as an editor that has the file.
+const LOCK_WAIT: std::time::Duration = std::time::Duration::from_millis(50);
+
+/// Lock `f` as [`lock`] does, waiting up to [`LOCK_WAIT`] while it is held.
+/// A lock is held for a moment by more than an editor: by another one's
+/// look at the file, and by a child process just made, which shares the
+/// open file until it starts its program.  Only a lock still held then is
+/// an editor's.  On a file system with no locks, `f` is taken as locked.
+fn lock_soon(f: &File, op: libc::c_int) -> io::Result<()> {
+    let deadline = std::time::Instant::now() + LOCK_WAIT;
+    loop {
+        match lock(f, op) {
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                if std::time::Instant::now() >= deadline {
+                    return Err(e);
+                }
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+            _ => return Ok(()),
+        }
+    }
+}
+
 /// Whether `name` is the file of an editor still running, which holds it
-/// locked: its buffer is not lost, and not to be taken from under it.  On
-/// a file system with no locks, no file is.
+/// locked: its buffer is not lost, and not to be taken from under it.
 fn in_use(dir: &RecoverDir, name: &CStr) -> bool {
-    dir.open(name).is_ok_and(|f| {
-        lock(&f, libc::LOCK_SH).is_err_and(|e| e.kind() == io::ErrorKind::WouldBlock)
-    })
+    dir.open(name)
+        .is_ok_and(|f| lock_soon(&f, libc::LOCK_SH).is_err())
+}
+
+/// Take `info` for this editor to recover, before reading it: the file,
+/// locked, for [`Session::adopt`].  An error of kind `WouldBlock` if
+/// another editor has it -- one that took it since it was listed.
+pub fn claim(info: &RecoverInfo) -> io::Result<File> {
+    let f = info.dir.open(&info.name)?;
+    lock_soon(&f, libc::LOCK_EX)?;
+    Ok(f)
 }
 
 /// A name for a new session's recovery file, for the file `orig`: unique

@@ -140,6 +140,7 @@ enum Recovery {
     Found {
         body: String,
         info: crate::recover::RecoverInfo,
+        claimed: std::fs::File,
         older: usize,
     },
     /// Nothing is saved for the file.
@@ -771,11 +772,16 @@ impl Editor {
         let mut adopt = None;
         match recovered {
             Recovery::NotAsked => {}
-            Recovery::Found { body, info, older } => {
+            Recovery::Found {
+                body,
+                info,
+                claimed,
+                older,
+            } => {
                 new_buffer = Buffer::from_text(&body);
                 // The recovery file stays until the buffer is written: removed
                 // now, a crash before then would lose the only copy.
-                adopt = Some(info);
+                adopt = Some((info, claimed));
                 was_recovered = true;
                 let mut note = format!("Recovered {path}");
                 if older > 0 {
@@ -791,8 +797,8 @@ impl Editor {
         }
 
         self.replace_buffer(new_buffer);
-        if let Some(info) = adopt {
-            self.session.adopt(&info);
+        if let Some((info, claimed)) = adopt {
+            self.session.adopt(&info, claimed);
         }
         // A new file is the current pathname, the outgoing one
         // the alternate (`#`); editing the same file again (`:e!`) leaves
@@ -873,13 +879,22 @@ impl Editor {
             .filter(|i| !self.session.holds(i))
             .collect::<Vec<_>>()
             .into_iter();
-        let Some(info) = found.next() else {
-            return Recovery::None;
+        // The newest that no other editor takes first.
+        let (info, claimed) = loop {
+            let Some(info) = found.next() else {
+                return Recovery::None;
+            };
+            match crate::recover::claim(&info) {
+                Ok(claimed) => break (info, claimed),
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => continue,
+                Err(e) => return Recovery::Failed(e),
+            }
         };
         match crate::recover::load_body(&info) {
             Ok(body) => Recovery::Found {
                 body,
                 info,
+                claimed,
                 older: found.count(),
             },
             Err(e) => Recovery::Failed(e),

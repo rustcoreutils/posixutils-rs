@@ -147,9 +147,8 @@ fn test_named_register_is_not_clobbered_by_an_unnamed_delete() {
     );
 }
 
-/// `x`, `X`, `D` and `Y` wrote straight to the small-delete or unnamed
-/// register, bypassing `Registers::delete`/`yank` and so ignoring `"x`.
-/// `yy` honoured it, which made `"ayy` and `"aY` disagree.
+/// `x`, `X`, `D` and `Y` store into the buffer named, as `yy` and `dd`
+/// do: `"ayy` and `"aY` agree.
 #[test]
 fn test_delete_char_uses_the_named_register() {
     let mut editor = Editor::new_headless();

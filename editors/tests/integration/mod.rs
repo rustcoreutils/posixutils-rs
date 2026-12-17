@@ -331,7 +331,7 @@ fn test_operator_delete_lines() {
     let mut registers = Registers::new();
 
     let range = Range::lines(Position::new(1, 0), Position::new(2, 0));
-    let _result = command::delete(&mut buffer, range, &mut registers, None).unwrap();
+    let _result = command::delete(&mut buffer, range, &mut registers, None, false).unwrap();
 
     assert_eq!(buffer.line_count(), 1);
     assert_eq!(buffer.line(1).unwrap().content(), "line three");
@@ -350,7 +350,7 @@ fn test_operator_delete_chars() {
         Position::new(1, 5),
         BufferMode::Character,
     );
-    let _result = command::delete(&mut buffer, range, &mut registers, None).unwrap();
+    let _result = command::delete(&mut buffer, range, &mut registers, None, false).unwrap();
 
     assert_eq!(buffer.line(1).unwrap().content(), " world");
 }
@@ -378,7 +378,7 @@ fn test_operator_change() {
         Position::new(1, 5),
         BufferMode::Character,
     );
-    let result = command::change(&mut buffer, range, &mut registers, None).unwrap();
+    let result = command::change(&mut buffer, range, &mut registers, None, false).unwrap();
 
     assert!(result.enter_insert);
     assert_eq!(buffer.line(1).unwrap().content(), " world");
@@ -455,20 +455,20 @@ fn test_register_named() {
 fn test_register_numbered_shift() {
     let mut registers = Registers::new();
 
-    registers.delete(
+    registers.store(
         None,
         RegisterContent::new("deleted1".to_string(), true),
-        false,
+        true,
     );
-    registers.delete(
+    registers.store(
         None,
         RegisterContent::new("deleted2".to_string(), true),
-        false,
+        true,
     );
-    registers.delete(
+    registers.store(
         None,
         RegisterContent::new("deleted3".to_string(), true),
-        false,
+        true,
     );
 
     assert_eq!(registers.get('1').unwrap().text, "deleted3");

@@ -58,6 +58,7 @@ pub fn delete(
     range: Range,
     registers: &mut Registers,
     register: Option<char>,
+    numbered: bool,
 ) -> Result<OperatorResult> {
     let text = buffer.get_text(range);
     if text.is_empty() {
@@ -65,11 +66,8 @@ pub fn delete(
     }
 
     let linewise = range.mode == BufferMode::Line;
-    let is_small = !linewise && !text.contains('\n');
-
-    // Store in register
     let content = RegisterContent::new(text.clone(), linewise);
-    registers.delete(register, content, is_small);
+    registers.store(register, content, numbered);
 
     // Perform the delete
     let cursor = if linewise {
@@ -87,14 +85,12 @@ pub fn change(
     range: Range,
     registers: &mut Registers,
     register: Option<char>,
+    numbered: bool,
 ) -> Result<OperatorResult> {
     let text = buffer.get_text(range);
     let linewise = range.mode == BufferMode::Line;
-    let is_small = !linewise && !text.contains('\n');
-
-    // Store in register
     let content = RegisterContent::new(text.clone(), linewise);
-    registers.delete(register, content, is_small);
+    registers.store(register, content, numbered);
 
     // Perform the delete and prepare for insert
     let cursor = if linewise {
@@ -383,7 +379,7 @@ mod tests {
         let mut regs = Registers::new();
 
         let range = Range::lines(Position::new(1, 0), Position::new(2, 0));
-        delete(&mut buf, range, &mut regs, None).unwrap();
+        delete(&mut buf, range, &mut regs, None, true).unwrap();
 
         assert_eq!(buf.line_count(), 1);
         assert_eq!(buf.line(1).unwrap().content(), "line3");
@@ -401,7 +397,7 @@ mod tests {
 
         // Range end is exclusive, so 0..5 deletes "hello"
         let range = Range::chars(Position::new(1, 0), Position::new(1, 5));
-        delete(&mut buf, range, &mut regs, None).unwrap();
+        delete(&mut buf, range, &mut regs, None, false).unwrap();
 
         assert_eq!(buf.line(1).unwrap().content(), " world");
     }
@@ -546,7 +542,7 @@ mod tests {
         let mut regs = Registers::new();
 
         let range = Range::lines(Position::new(1, 0), Position::new(2, 0));
-        let result = change(&mut buf, range, &mut regs, None).unwrap();
+        let result = change(&mut buf, range, &mut regs, None, false).unwrap();
 
         assert!(result.enter_insert);
         assert_eq!(buf.line_count(), 2);

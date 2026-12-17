@@ -551,7 +551,15 @@ impl Editor {
         let end_pos = Position::new(end, 0);
         let del_range = Range::lines(start_pos, end_pos);
 
-        let result = delete(&mut self.buffer, del_range, &mut self.registers, register)?;
+        // Text ex stores is in line mode, and only vi's `c` and `d` number
+        // it (POSIX ex, buffers).
+        let result = delete(
+            &mut self.buffer,
+            del_range,
+            &mut self.registers,
+            register,
+            false,
+        )?;
         self.buffer.set_cursor(result.cursor);
 
         let line_count = end - start + 1;

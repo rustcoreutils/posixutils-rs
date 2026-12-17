@@ -1295,3 +1295,51 @@ fn test_undo_of_a_large_put_is_fast() {
         start.elapsed()
     );
 }
+
+/// Numbered buffers (POSIX ex, buffers): a `c` or `d` of several lines,
+/// of whole lines, or by `%`, `` ` ``, `/`, `?`, `(`, `)`, `N`, `n`, `{` or
+/// `}` shifts 1-8 up and goes into 1 -- named or not; `.` after `"Np`
+/// takes the next buffer.
+#[test]
+fn test_numbered_buffers() {
+    let mut e = Editor::new_headless();
+    e.set_buffer_text("a\nb\nc\n");
+    e.execute_keys("\"add\"1p");
+    assert_eq!(e.get_buffer_text(), "b\na\nc\n");
+
+    let mut e = Editor::new_headless();
+    e.set_buffer_text("x(y)z\n");
+    e.execute_keys("ld%\"1P");
+    assert_eq!(e.get_buffer_text(), "x(y)z\n");
+    assert_eq!(e.get_register('1').map(|r| r.text.as_str()), Some("(y)"));
+
+    let mut e = Editor::new_headless();
+    e.set_buffer_text("a b\n");
+    e.execute_keys("d/b\r");
+    assert_eq!(e.get_register('1').map(|r| r.text.as_str()), Some("a "));
+    // A small delete by another motion is not numbered.
+    e.execute_keys("x");
+    assert_eq!(e.get_register('1').map(|r| r.text.as_str()), Some("a "));
+
+    let mut e = Editor::new_headless();
+    e.set_buffer_text("a\nb\nc\nd\n");
+    e.execute_keys("dddddd\"1p..");
+    assert_eq!(e.get_buffer_text(), "d\nc\nb\na\n");
+}
+
+/// Appending to a buffer sets its mode to the appended text's, and adds a
+/// line (POSIX ex, buffers).
+#[test]
+fn test_append_to_a_buffer_takes_the_new_mode() {
+    let mut e = Editor::new_headless();
+    e.set_buffer_text("one\ntwo three\n");
+    e.execute_keys("\"ayyj\"Ayw");
+    let a = e.get_register('a').unwrap();
+    assert_eq!((a.text.as_str(), a.linewise), ("one\ntwo ", false));
+
+    let mut e = Editor::new_headless();
+    e.set_buffer_text("one two\nx\n");
+    e.execute_keys("\"aywj\"Ayy");
+    let a = e.get_register('a').unwrap();
+    assert_eq!((a.text.as_str(), a.linewise), ("one \nx\n", true));
+}

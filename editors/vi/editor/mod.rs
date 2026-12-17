@@ -103,6 +103,27 @@ fn parse_search_line(body: &str, delim: char) -> Result<SearchLine> {
     })
 }
 
+/// Whether a vi `c` or `d` of `range`, by `motion`, goes to the numbered
+/// buffers (POSIX ex, buffers): a region in line mode or of characters
+/// from more than one line, or one a `%`, `` ` ``, `/`, `?` (motion `\0`),
+/// `(`, `)`, `N`, `n`, `{` or `}` defined.
+fn numbered_delete(motion: char, range: &Range) -> bool {
+    let lines = match range.mode {
+        BufferMode::Line => true,
+        // The end is exclusive: a region ending at a line's start has none
+        // of its characters.
+        BufferMode::Character => {
+            range.end.line > range.start.line + 1
+                || (range.end.line > range.start.line && range.end.column > 0)
+        }
+    };
+    lines
+        || matches!(
+            motion,
+            '%' | '`' | '/' | '?' | '\0' | '(' | ')' | 'N' | 'n' | '{' | '}'
+        )
+}
+
 /// Stores the last substitution for & and :& commands.
 #[derive(Debug, Clone)]
 pub struct LastSubstitution {
@@ -2609,11 +2630,10 @@ impl Editor {
                 let deleted = self.buffer.replace_span(pos.line, pos.column, end, "");
                 self.buffer.clamp_column();
                 if !deleted.is_empty() {
-                    // Through the register policy, not straight to the
-                    // small-delete slot: writing there directly is what
-                    // made `"qx` ignore the register the user named.
+                    // To the buffer named, if any, and the unnamed one; an
+                    // `x` is not a `c` or `d`, and is not numbered.
                     self.registers
-                        .delete(cmd.register, RegisterContent::new(deleted, false), true);
+                        .store(cmd.register, RegisterContent::new(deleted, false), false);
                 }
             }
             'X' => {
@@ -2631,7 +2651,7 @@ impl Editor {
                 self.buffer.set_column(start);
                 if !deleted.is_empty() {
                     self.registers
-                        .delete(cmd.register, RegisterContent::new(deleted, false), true);
+                        .store(cmd.register, RegisterContent::new(deleted, false), false);
                 }
             }
             'd' => {
@@ -2759,7 +2779,7 @@ impl Editor {
                 let deleted = self.buffer.delete_to_end_of_line();
                 if !deleted.is_empty() {
                     self.registers
-                        .delete(cmd.register, RegisterContent::new(deleted, false), true);
+                        .store(cmd.register, RegisterContent::new(deleted, false), false);
                 }
             }
             // Shift left/right operators
@@ -2886,10 +2906,22 @@ impl Editor {
                             mot.has_count = true;
                         }
                     }
+                    // A `p` or `P` from numbered buffer 1 to 8 repeats from
+                    // the next one (POSIX vi, Repeat), and that is what the
+                    // next `.` steps on from.
+                    let stepped =
+                        matches!(cmd.command, 'p' | 'P') && matches!(cmd.register, Some('1'..='8'));
+                    if stepped {
+                        cmd.register = cmd.register.map(|r| (r as u8 + 1) as char);
+                    }
                     // Execute the saved command (but don't save it again)
                     let save = self.last_command.take();
                     let result = self.execute_command(&cmd);
-                    self.last_command = save;
+                    self.last_command = if stepped {
+                        Some(LastCommand::Parsed(cmd))
+                    } else {
+                        save
+                    };
                     result?;
                 }
                 LastCommand::Simple {
@@ -3024,15 +3056,27 @@ impl Editor {
                 let start = Position::new(start_line, 0);
                 let end = Position::new(end_line, 0);
                 let range = Range::lines(start, end);
-                let result = delete(&mut self.buffer, range, &mut self.registers, cmd.register)?;
+                let result = delete(
+                    &mut self.buffer,
+                    range,
+                    &mut self.registers,
+                    cmd.register,
+                    true,
+                )?;
                 self.buffer.set_cursor(result.cursor);
             } else {
                 // d + motion
                 let start = self.buffer.cursor();
                 let res = self.execute_motion(mot);
                 if let Some(range) = self.operator_region(start, mot, res)? {
-                    let result =
-                        delete(&mut self.buffer, range, &mut self.registers, cmd.register)?;
+                    let numbered = numbered_delete(mot.motion, &range);
+                    let result = delete(
+                        &mut self.buffer,
+                        range,
+                        &mut self.registers,
+                        cmd.register,
+                        numbered,
+                    )?;
                     self.buffer.set_cursor(result.cursor);
                 }
             }
@@ -3104,7 +3148,14 @@ impl Editor {
         } else {
             InsertKind::Insert
         };
-        let result = change(&mut self.buffer, range, &mut self.registers, cmd.register)?;
+        let numbered = numbered_delete(cmd.command, &range);
+        let result = change(
+            &mut self.buffer,
+            range,
+            &mut self.registers,
+            cmd.register,
+            numbered,
+        )?;
         self.buffer.set_cursor(result.cursor);
         if result.enter_insert {
             self.enter_insert(kind);
@@ -3123,7 +3174,13 @@ impl Editor {
                 let start = Position::new(start_line, 0);
                 let end = Position::new(end_line, 0);
                 let range = Range::lines(start, end);
-                let result = change(&mut self.buffer, range, &mut self.registers, cmd.register)?;
+                let result = change(
+                    &mut self.buffer,
+                    range,
+                    &mut self.registers,
+                    cmd.register,
+                    true,
+                )?;
                 self.buffer.set_cursor(result.cursor);
                 if result.enter_insert {
                     self.enter_insert(InsertKind::Change);
@@ -3156,8 +3213,14 @@ impl Editor {
                 if mot.motion == '$' && empty_line && res.is_err() {
                     self.enter_insert(InsertKind::Change);
                 } else if let Some(range) = self.operator_region(start, mot, res)? {
-                    let result =
-                        change(&mut self.buffer, range, &mut self.registers, cmd.register)?;
+                    let numbered = numbered_delete(mot.motion, &range);
+                    let result = change(
+                        &mut self.buffer,
+                        range,
+                        &mut self.registers,
+                        cmd.register,
+                        numbered,
+                    )?;
                     // The change's cursor may be clamped; text goes in
                     // where the deleted text began, which may be past
                     // the end of the line.
@@ -3610,7 +3673,6 @@ impl Editor {
         };
         self.search.update_options(&self.options);
         self.search.set_pattern(pattern, dir)?;
-        self.registers.set_search(pattern);
         self.set_last_regex(pattern);
         Ok(())
     }
@@ -4987,7 +5049,6 @@ impl Editor {
         // as it was: a global is not a search forward.  Compiled once, there.
         self.search.update_options(&self.options);
         self.search.set_pattern(&pattern, self.search.direction())?;
-        self.registers.set_search(&pattern);
         self.set_last_regex(&pattern);
         let regex = self
             .search

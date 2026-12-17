@@ -7,20 +7,12 @@
 // SPDX-License-Identifier: MIT
 //
 
-//! Register management for vi.
-//!
-//! Registers store text for yank/delete/put operations.
-//!
-//! POSIX vi defines these registers:
-//! - Unnamed register ("): Default for most operations
-//! - Named registers (a-z): User-accessible registers
-//! - Numbered registers (1-9): Store previous deletes
-//!
-//! Uppercase named registers (A-Z) append to the corresponding lowercase register.
+//! The buffers text is yanked, deleted and put through (POSIX ex, the
+//! `buffer` term): the unnamed buffer, the named buffers `a` to `z` (`A` to
+//! `Z` append), and the numbered buffers `1` to `9`, which keep the last
+//! deletes of the kinds vi numbers.
 
-use std::collections::HashMap;
-
-/// Content stored in a register.
+/// The text of a buffer, and whether it is in line mode.
 #[derive(Debug, Clone)]
 pub struct RegisterContent {
     /// The text content.
@@ -44,197 +36,99 @@ impl RegisterContent {
     pub fn lines(text: String) -> Self {
         Self::new(text, true)
     }
+
+    /// Append `more` to this text, as an uppercase buffer name does: the
+    /// mode becomes `more`'s, and at least one line is added -- a new line
+    /// starts unless the text already ends one (POSIX ex, buffers).
+    fn append(&mut self, more: RegisterContent) {
+        if !self.text.is_empty() && !self.text.ends_with('\n') {
+            self.text.push('\n');
+        }
+        self.text.push_str(&more.text);
+        self.linewise = more.linewise;
+    }
 }
 
-/// Register storage.
-#[derive(Debug)]
+/// Every buffer.
+#[derive(Debug, Default)]
 pub struct Registers {
-    /// Named registers (a-z and ").
-    named: HashMap<char, RegisterContent>,
-    /// Numbered registers (1-9) for previous deletes.
+    /// The unnamed buffer.
+    unnamed: Option<RegisterContent>,
+    /// `a` to `z`.
+    named: [Option<RegisterContent>; 26],
+    /// `1` to `9`, most recent first.
     numbered: [Option<RegisterContent>; 9],
-    /// Small delete register (-).
-    small_delete: Option<RegisterContent>,
-    /// Last search pattern (/).
-    search_pattern: Option<String>,
-    /// Last inserted text (.).
-    last_insert: Option<String>,
-    /// Last executed command (:).
-    last_command: Option<String>,
-    /// Current file name (%).
-    file_name: Option<String>,
-    /// Alternate file name (#).
-    alt_file_name: Option<String>,
 }
 
 impl Registers {
     /// Create a new register storage.
     pub fn new() -> Self {
-        Self {
-            named: HashMap::new(),
-            numbered: Default::default(),
-            small_delete: None,
-            search_pattern: None,
-            last_insert: None,
-            last_command: None,
-            file_name: None,
-            alt_file_name: None,
-        }
+        Self::default()
     }
 
-    /// Get content from a register.
+    /// The buffer called `name`: `"` is the unnamed one, an uppercase
+    /// letter its lowercase buffer.
     pub fn get(&self, name: char) -> Option<&RegisterContent> {
         match name {
-            '"' => self.named.get(&'"'),
-            'a'..='z' => self.named.get(&name),
-            'A'..='Z' => self.named.get(&name.to_ascii_lowercase()),
-            '1'..='9' => {
-                let idx = (name as u8 - b'1') as usize;
-                self.numbered[idx].as_ref()
-            }
-            '-' => self.small_delete.as_ref(),
+            '"' => self.unnamed.as_ref(),
+            'a'..='z' | 'A'..='Z' => self.named[letter(name)].as_ref(),
+            '1'..='9' => self.numbered[(name as u8 - b'1') as usize].as_ref(),
             _ => None,
         }
     }
 
     /// Get the default (unnamed) register.
     pub fn get_unnamed(&self) -> Option<&RegisterContent> {
-        self.named.get(&'"')
-    }
-
-    /// Set content in a register.
-    pub fn set(&mut self, name: char, content: RegisterContent) {
-        match name {
-            '"' => {
-                self.named.insert('"', content);
-            }
-            'a'..='z' => {
-                self.named.insert(name, content);
-            }
-            'A'..='Z' => {
-                // Uppercase appends to lowercase
-                let lower = name.to_ascii_lowercase();
-                if let Some(existing) = self.named.get_mut(&lower) {
-                    existing.text.push_str(&content.text);
-                    // Linewise takes precedence if either is linewise
-                    existing.linewise = existing.linewise || content.linewise;
-                } else {
-                    self.named.insert(lower, content);
-                }
-            }
-            _ => {} // Ignore invalid register names
-        }
+        self.unnamed.as_ref()
     }
 
     /// Set the unnamed register.
     pub fn set_unnamed(&mut self, content: RegisterContent) {
-        self.named.insert('"', content);
+        self.unnamed = Some(content);
     }
 
-    /// Store a delete in numbered registers.
-    /// This shifts registers 1-8 to 2-9 and puts new content in 1.
-    pub fn push_delete(&mut self, content: RegisterContent) {
-        // Also set the unnamed register
-        self.set_unnamed(content.clone());
-
-        // Shift numbered registers
-        for i in (1..9).rev() {
-            self.numbered[i] = self.numbered[i - 1].take();
+    /// Put `content` in the buffer called `name`: `"` is the unnamed
+    /// one; a lowercase letter replaces a named buffer, an uppercase one
+    /// appends to it.  The numbered buffers are filled only by
+    /// [`Self::store`].
+    pub fn set(&mut self, name: char, content: RegisterContent) {
+        let slot = match name {
+            '"' => &mut self.unnamed,
+            'a'..='z' | 'A'..='Z' => &mut self.named[letter(name)],
+            _ => return,
+        };
+        match slot {
+            Some(existing) if name.is_ascii_uppercase() => existing.append(content),
+            _ => *slot = Some(content),
         }
-        self.numbered[0] = Some(content);
     }
 
-    /// Store a small delete (less than one line, not linewise).
-    pub fn set_small_delete(&mut self, content: RegisterContent) {
-        self.small_delete = Some(content.clone());
+    /// Keep `content`, yanked or deleted: in the unnamed buffer, in
+    /// buffer `target` if one was named, and with `numbered` -- a vi `c`
+    /// or `d` of the kind POSIX numbers -- in buffer 1, the numbered
+    /// buffers moving up one and 9 falling off.
+    pub fn store(&mut self, target: Option<char>, content: RegisterContent, numbered: bool) {
+        if numbered {
+            self.numbered.rotate_right(1);
+            self.numbered[0] = Some(content.clone());
+        }
+        if let Some(name) = target {
+            self.set(name, content.clone());
+        }
+        // An uppercase name appended: the unnamed buffer holds what was
+        // stored this time, as ever.
         self.set_unnamed(content);
     }
 
-    /// Store a yank operation.
-    /// Sets both the specified register and the unnamed register.
+    /// Store a yank: the unnamed buffer, and `register` if named.
     pub fn yank(&mut self, register: Option<char>, content: RegisterContent) {
-        self.set_unnamed(content.clone());
-        if let Some(name) = register {
-            self.set(name, content);
-        }
-    }
-
-    /// Store a delete operation.
-    /// For linewise deletes or deletes >= 1 line, use numbered registers.
-    /// For small character-wise deletes, use the small delete register.
-    pub fn delete(&mut self, register: Option<char>, content: RegisterContent, is_small: bool) {
-        if let Some(name) = register {
-            self.set(name, content.clone());
-            self.set_unnamed(content);
-        } else if is_small && !content.linewise {
-            self.set_small_delete(content);
-        } else {
-            self.push_delete(content);
-        }
-    }
-
-    /// Set the search pattern register.
-    pub fn set_search(&mut self, pattern: &str) {
-        self.search_pattern = Some(pattern.to_string());
-    }
-
-    /// Get the search pattern.
-    pub fn get_search(&self) -> Option<&str> {
-        self.search_pattern.as_deref()
-    }
-
-    /// Set the last inserted text.
-    pub fn set_last_insert(&mut self, text: &str) {
-        self.last_insert = Some(text.to_string());
-    }
-
-    /// Get the last inserted text.
-    pub fn get_last_insert(&self) -> Option<&str> {
-        self.last_insert.as_deref()
-    }
-
-    /// Set the last ex command.
-    pub fn set_last_command(&mut self, cmd: &str) {
-        self.last_command = Some(cmd.to_string());
-    }
-
-    /// Get the last ex command.
-    pub fn get_last_command(&self) -> Option<&str> {
-        self.last_command.as_deref()
-    }
-
-    /// Set the current file name.
-    pub fn set_file_name(&mut self, name: &str) {
-        self.file_name = Some(name.to_string());
-    }
-
-    /// Get the current file name.
-    pub fn get_file_name(&self) -> Option<&str> {
-        self.file_name.as_deref()
-    }
-
-    /// Set the alternate file name.
-    pub fn set_alt_file_name(&mut self, name: &str) {
-        self.alt_file_name = Some(name.to_string());
-    }
-
-    /// Get the alternate file name.
-    pub fn get_alt_file_name(&self) -> Option<&str> {
-        self.alt_file_name.as_deref()
-    }
-
-    /// Clear all registers.
-    pub fn clear(&mut self) {
-        self.named.clear();
-        self.numbered = Default::default();
-        self.small_delete = None;
+        self.store(register, content, false);
     }
 }
 
-impl Default for Registers {
-    fn default() -> Self {
-        Self::new()
-    }
+/// The index of letter `name`, either case.
+fn letter(name: char) -> usize {
+    (name.to_ascii_lowercase() as u8 - b'a') as usize
 }
 
 #[cfg(test)]
@@ -260,37 +154,51 @@ mod tests {
         assert_eq!(content.text, "test");
     }
 
+    /// Appending adds a line, and takes the appended text's mode.
     #[test]
     fn test_uppercase_appends() {
         let mut regs = Registers::new();
         regs.set('a', RegisterContent::chars("hello".to_string()));
-        regs.set('A', RegisterContent::chars(" world".to_string()));
-
+        regs.set('A', RegisterContent::chars("world".to_string()));
         let content = regs.get('a').unwrap();
-        assert_eq!(content.text, "hello world");
+        assert_eq!(
+            (content.text.as_str(), content.linewise),
+            ("hello\nworld", false)
+        );
+        regs.set('A', RegisterContent::lines("x\n".to_string()));
+        let content = regs.get('A').unwrap();
+        assert_eq!(
+            (content.text.as_str(), content.linewise),
+            ("hello\nworld\nx\n", true)
+        );
+        // Into an empty buffer, an uppercase name just stores.
+        regs.set('B', RegisterContent::chars("b".to_string()));
+        assert_eq!(regs.get('b').unwrap().text, "b");
     }
 
     #[test]
     fn test_numbered_registers_shift() {
         let mut regs = Registers::new();
-
-        regs.push_delete(RegisterContent::lines("line1\n".to_string()));
-        regs.push_delete(RegisterContent::lines("line2\n".to_string()));
-        regs.push_delete(RegisterContent::lines("line3\n".to_string()));
-
-        // Most recent is in register 1
-        assert_eq!(regs.get('1').unwrap().text, "line3\n");
-        assert_eq!(regs.get('2').unwrap().text, "line2\n");
-        assert_eq!(regs.get('3').unwrap().text, "line1\n");
+        for i in 1..=10 {
+            regs.store(None, RegisterContent::lines(format!("line{i}\n")), true);
+        }
+        // Most recent is in register 1; the first fell off 9.
+        assert_eq!(regs.get('1').unwrap().text, "line10\n");
+        assert_eq!(regs.get('2').unwrap().text, "line9\n");
+        assert_eq!(regs.get('9').unwrap().text, "line2\n");
     }
 
+    /// A named numbered store goes to both, and to the unnamed buffer.
     #[test]
-    fn test_small_delete() {
+    fn test_store_named_and_numbered() {
         let mut regs = Registers::new();
-        regs.set_small_delete(RegisterContent::chars("x".to_string()));
-
-        let content = regs.get('-').unwrap();
-        assert_eq!(content.text, "x");
+        regs.store(Some('a'), RegisterContent::lines("x\n".to_string()), true);
+        assert_eq!(regs.get('a').unwrap().text, "x\n");
+        assert_eq!(regs.get('1').unwrap().text, "x\n");
+        assert_eq!(regs.get_unnamed().unwrap().text, "x\n");
+        regs.store(None, RegisterContent::chars("y".to_string()), false);
+        assert_eq!(regs.get('1').unwrap().text, "x\n");
+        assert_eq!(regs.get_unnamed().unwrap().text, "y");
     }
 
     #[test]
@@ -301,13 +209,5 @@ mod tests {
         // Both named and unnamed should be set
         assert_eq!(regs.get('a').unwrap().text, "yanked");
         assert_eq!(regs.get_unnamed().unwrap().text, "yanked");
-    }
-
-    #[test]
-    fn test_search_register() {
-        let mut regs = Registers::new();
-        regs.set_search("pattern");
-
-        assert_eq!(regs.get_search(), Some("pattern"));
     }
 }

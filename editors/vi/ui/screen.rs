@@ -240,6 +240,36 @@ impl Screen {
         rows
     }
 
+    /// The current column (POSIX vi) the character at byte `byte` of
+    /// `line` gives: the last display column any portion of it occupies,
+    /// on a line of infinite width.  An empty line, or a byte past its
+    /// end, gives the last character's (0 for none).
+    pub fn column_of(&self, line: &str, byte: usize) -> usize {
+        let mut last = 0;
+        for cell in self.cells(line, usize::MAX, (0, 0)) {
+            last = cell.col + cell.width.max(1) - 1;
+            if cell.byte >= byte {
+                break;
+            }
+        }
+        last
+    }
+
+    /// The character the current column `column` puts the cursor on in
+    /// `line`: the one displayed in that column, or the last if the line
+    /// ends before it (POSIX vi, the display cursor column).  Its byte
+    /// offset; 0 for an empty line.
+    pub fn byte_at_column(&self, line: &str, column: usize) -> usize {
+        let mut at = 0;
+        for cell in self.cells(line, usize::MAX, (0, 0)) {
+            at = cell.byte;
+            if cell.col + cell.width.max(1) > column {
+                break;
+            }
+        }
+        at
+    }
+
     /// Where byte offset `byte` of a line lands, `cols` wide: its row and
     /// column.  Past the last character, the place after it -- the start of
     /// the next row if the last row is full.

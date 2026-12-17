@@ -527,3 +527,40 @@ fn test_dot_repeats_its_own_search_motion() {
     e.execute_keys("l.");
     assert_eq!(e.get_buffer_text(), "fbar foo bar\n");
 }
+
+/// `j` and `k` keep the current column, a display column (POSIX vi, the
+/// current column): through tabs, wide characters and shorter lines, and
+/// at every line's end after `$`.
+#[test]
+fn test_j_and_k_keep_the_display_column() {
+    let col = |text: &str, keys: &str| {
+        let mut e = Editor::new_headless();
+        e.set_buffer_text(text);
+        e.execute_keys(keys);
+        let c = e.get_cursor();
+        (c.line, c.column)
+    };
+    // `b` shows at column 8, after the tab; so does `i`.
+    assert_eq!(col("a\tb\nabcdefghijk\n", "2lj"), (2, 8));
+    // On the tab itself: its last column, 7.
+    assert_eq!(col("\tx\nabcdefghij\n", "j"), (2, 7));
+    // A shorter line on the way does not lose the column.
+    assert_eq!(col("abcdef\nab\nabcdef\n", "4ljj"), (3, 4));
+    assert_eq!(col("abcdef\nab\nabcdef\n", "4lj"), (2, 1));
+    // `$` holds to each line's end until a command sets the column.
+    assert_eq!(col("abc\nabcdef\nab\n", "$j"), (2, 5));
+    assert_eq!(col("abc\nabcdef\nab\n", "$jj"), (3, 1));
+    assert_eq!(col("abcdef\nabcdef\n", "$hj"), (2, 4));
+    // A control character shows as two columns (`^A`): `x` after it is
+    // at 2, and the character is wherever either of its columns is.
+    assert_eq!(col("\u{1}x\nabcd\n", "lj"), (2, 2));
+    assert_eq!(col("\u{1}x\nabcd\n", "j"), (2, 1));
+    assert_eq!(col("abcd\n\u{1}x\n", "lj"), (2, 0));
+    assert_eq!(col("abcd\n\u{1}x\n", "2lj"), (2, 1));
+    // `k` alike.
+    assert_eq!(col("abcdefghijk\na\tb\n", "j2lk"), (1, 8));
+    // `^E` keeps it too, when the cursor has to move down with the screen.
+    let text = format!("abcdef\nab\n{}", "abcdef\n".repeat(60));
+    assert_eq!(col(&text, "4l\x05"), (2, 1));
+    assert_eq!(col(&text, "4l\x05\x05"), (3, 4));
+}

@@ -124,6 +124,21 @@ fn numbered_delete(motion: char, range: &Range) -> bool {
         )
 }
 
+/// The current column (POSIX vi): a display column on a line of infinite
+/// width, which `j`, `k`, `^E` and `^Y` keep as they move the cursor from
+/// line to line.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum CurrentColumn {
+    /// The column of the character under the cursor, worked out only when
+    /// a command keeps it: most commands set the column, few keep it.
+    Cursor,
+    /// This display column.
+    At(usize),
+    /// Each line's last character, after `$`, until a command sets the
+    /// column.
+    End,
+}
+
 /// Stores the last substitution for & and :& commands.
 #[derive(Debug, Clone)]
 pub struct LastSubstitution {
@@ -337,6 +352,8 @@ pub struct Editor {
     prog: &'static str,
     /// An operator waiting for the `/` or `?` prompt that is its motion.
     pending_search_op: Option<crate::command::ParsedCommand>,
+    /// The current column, for the commands that keep it.
+    column: CurrentColumn,
     /// Where the search typed for an operator's `/` or `?` motion ended,
     /// for that command only: a repeat (`.`) searches again.
     search_found: Option<Position>,
@@ -516,6 +533,7 @@ impl Editor {
             prog: "vi",
             pending_search_op: None,
             search_found: None,
+            column: CurrentColumn::Cursor,
             ex_input: String::new(),
             ex_prompt: ':',
             options,
@@ -585,6 +603,7 @@ impl Editor {
             prog: "vi",
             pending_search_op: None,
             search_found: None,
+            column: CurrentColumn::Cursor,
             ex_input: String::new(),
             ex_prompt: ':',
             options,
@@ -657,6 +676,7 @@ impl Editor {
             prog: "vi",
             pending_search_op: None,
             search_found: None,
+            column: CurrentColumn::Cursor,
             ex_input: String::new(),
             ex_prompt: ':',
             options,
@@ -1985,25 +2005,21 @@ impl Editor {
             }
             let count = self.parser.get_count().max(1);
             self.parser.reset();
-            match key {
-                // A count of screens; for ^D and ^U a count of lines, kept
-                // as the `scroll` amount for the next.
-                Key::Ctrl('b') | Key::PageUp => self.page_up(count)?,
-                Key::Ctrl('f') | Key::PageDown => self.page_down(count)?,
-                Key::Ctrl('d') | Key::Ctrl('u') => {
-                    if has_count {
-                        self.options.scroll = count;
-                    }
-                    if key == Key::Ctrl('d') {
-                        self.scroll_down()?;
-                    } else {
-                        self.scroll_up()?;
-                    }
-                }
-                Key::Ctrl('e') => self.repeat_scroll(count, Self::scroll_line_down)?,
-                _ => self.repeat_scroll(count, Self::scroll_line_up)?,
+            // `^E` and `^Y` keep the current column, if they move the
+            // cursor; the paging keys set it, to the first non-blank.
+            let keep = matches!(key, Key::Ctrl('e') | Key::Ctrl('y'));
+            let column = keep.then(|| self.current_column());
+            if !keep {
+                self.column = CurrentColumn::Cursor;
             }
-            return Ok(());
+            let line = self.buffer.cursor().line;
+            let result = self.scroll_key(key, count, has_count);
+            if let Some(column) = column {
+                if self.buffer.cursor().line != line {
+                    self.place_at_column(column);
+                }
+            }
+            return result;
         }
         match key {
             Key::Ctrl('g') => {
@@ -2538,6 +2554,13 @@ impl Editor {
 
     /// Execute a parsed command from the parser.
     fn execute_command(&mut self, cmd: &crate::command::ParsedCommand) -> Result<()> {
+        // Every command but the few that keep it sets the current column:
+        // to where it leaves the cursor, or for `$`, to each line's end.
+        match cmd.command {
+            'j' | 'k' => {}
+            '$' => self.column = CurrentColumn::End,
+            _ => self.column = CurrentColumn::Cursor,
+        }
         // These commands set the previous-context mark
         // to where the cursor was (as commands; as an operator's motion they
         // go through `execute_motion` instead).  `' G H L M z` only when the
@@ -3505,11 +3528,16 @@ impl Editor {
     /// than an operator's motion; a motion that cannot move is an error.
     fn move_cursor(&mut self, cmd: &crate::command::ParsedCommand) {
         self.search.update_options(&self.options);
+        // `j` and `k` keep the current column: settled before they move.
+        let column = matches!(cmd.command, 'j' | 'k').then(|| self.current_column());
         match self.motion(cmd.command, cmd.count, cmd.has_count, cmd.char_arg) {
             Ok(res) => {
                 self.buffer.set_cursor(res.position);
                 if res.first_non_blank {
                     self.buffer.move_to_first_non_blank();
+                }
+                if let Some(column) = column {
+                    self.place_at_column(column);
                 }
                 if let (Some(c), 'f' | 'F' | 't' | 'T') = (cmd.char_arg, cmd.command) {
                     self.last_find = Some(FindCommand::new(cmd.command, c));
@@ -6147,6 +6175,55 @@ impl Editor {
             if (self.buffer.cursor(), self.screen.top_line()) == before {
                 break;
             }
+        }
+        Ok(())
+    }
+
+    /// The current column, worked out from the cursor if the last command
+    /// set it there; kept so, for the next command that keeps it.
+    fn current_column(&mut self) -> CurrentColumn {
+        if self.column == CurrentColumn::Cursor {
+            let cursor = self.buffer.cursor();
+            let line = self.buffer.line(cursor.line).map_or("", |l| l.content());
+            self.column = CurrentColumn::At(self.screen.column_of(line, cursor.column));
+        }
+        self.column
+    }
+
+    /// Put the cursor, on its line, on the character `column` shows (POSIX
+    /// vi, the display cursor column).
+    fn place_at_column(&mut self, column: CurrentColumn) {
+        let line = self.buffer.cursor().line;
+        let content = self.buffer.line(line).map_or("", |l| l.content());
+        let byte = match column {
+            CurrentColumn::At(c) => self.screen.byte_at_column(content, c),
+            CurrentColumn::End | CurrentColumn::Cursor => {
+                crate::buffer::prev_char_boundary(content, content.len()).unwrap_or(0)
+            }
+        };
+        self.buffer.set_cursor(Position::new(line, byte));
+    }
+
+    /// A scrolling or paging key -- `^B`, `^F`, `^D`, `^U`, `^E`, `^Y` --
+    /// with its count.
+    fn scroll_key(&mut self, key: Key, count: usize, has_count: bool) -> Result<()> {
+        match key {
+            // A count of screens; for ^D and ^U a count of lines, kept
+            // as the `scroll` amount for the next.
+            Key::Ctrl('b') | Key::PageUp => self.page_up(count)?,
+            Key::Ctrl('f') | Key::PageDown => self.page_down(count)?,
+            Key::Ctrl('d') | Key::Ctrl('u') => {
+                if has_count {
+                    self.options.scroll = count;
+                }
+                if key == Key::Ctrl('d') {
+                    self.scroll_down()?;
+                } else {
+                    self.scroll_up()?;
+                }
+            }
+            Key::Ctrl('e') => self.repeat_scroll(count, Self::scroll_line_down)?,
+            _ => self.repeat_scroll(count, Self::scroll_line_up)?,
         }
         Ok(())
     }

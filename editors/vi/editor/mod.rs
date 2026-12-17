@@ -2343,7 +2343,7 @@ impl Editor {
 
             // One command for `u`, whatever it took out and put in.
             self.buffer.begin_group(GroupKind::Ex);
-            let new = || lines.iter().map(|l| Line::from(l.as_str())).collect();
+            let new = || lines.iter().map(|l| Line::from(l.as_str()));
             let first = match mode {
                 ExInsertMode::Append(line) => {
                     self.buffer.insert_lines_after(line, new());
@@ -4534,9 +4534,10 @@ impl Editor {
 
         // Insert output after specified line (or current line)
         let insert_line = line.unwrap_or_else(|| self.buffer.cursor().line);
-        let lines = decode_lines(&output.stdout);
-        let line_count = lines.len();
-        self.buffer.insert_lines_after(insert_line, lines);
+        let before = self.buffer.line_count();
+        self.buffer
+            .insert_lines_after(insert_line, decode_lines(&output.stdout));
+        let line_count = self.buffer.line_count() - before;
 
         // The first line read in visual or open mode, the
         // last in ex.
@@ -4582,11 +4583,11 @@ impl Editor {
         // line mode.
         self.registers
             .set_unnamed(RegisterContent::new(input, true));
-        let lines = decode_lines(&output.stdout);
-        let read_in = lines.len();
         self.buffer.delete_lines(start, end);
+        let before = self.buffer.line_count();
         self.buffer
-            .insert_lines_after(start.saturating_sub(1), lines);
+            .insert_lines_after(start.saturating_sub(1), decode_lines(&output.stdout));
+        let read_in = self.buffer.line_count() - before;
 
         // The last line read in; with none, the line before
         // the range, or the first line.

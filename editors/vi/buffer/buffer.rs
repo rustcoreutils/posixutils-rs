@@ -234,7 +234,12 @@ impl Buffer {
     }
 
     /// [`Buffer::splice_entries`] for new lines.
-    fn splice_lines(&mut self, at: usize, end: usize, new: Vec<Line>) -> Vec<Line> {
+    fn splice_lines(
+        &mut self,
+        at: usize,
+        end: usize,
+        new: impl IntoIterator<Item = Line>,
+    ) -> Vec<Line> {
         let new = new.into_iter().map(|l| self.fresh(l)).collect();
         self.splice_entries(at, end, new)
             .into_iter()
@@ -846,7 +851,7 @@ impl Buffer {
 
     /// Insert lines after the given line number (0 = before first line),
     /// as one change.
-    pub fn insert_lines_after(&mut self, line_num: usize, lines: Vec<Line>) {
+    pub fn insert_lines_after(&mut self, line_num: usize, lines: impl IntoIterator<Item = Line>) {
         let idx = line_num.min(self.lines.len());
         self.splice_lines(idx, idx, lines);
     }
@@ -887,11 +892,11 @@ impl Buffer {
         if start <= end {
             if let Some(first) = new.next() {
                 self.edit(start - 1, |l| *l = first);
-                self.splice_lines(start, end, new.collect());
+                self.splice_lines(start, end, new);
                 return;
             }
         }
-        self.splice_lines(start - 1, end.max(start - 1), new.collect());
+        self.splice_lines(start - 1, end.max(start - 1), new);
     }
 
     /// Clear the current line (make it empty).
@@ -1091,11 +1096,11 @@ pub fn split_lines(text: &str) -> impl Iterator<Item = &str> {
 /// ([`crate::bytes::decode`]), so the text is never held whole as a
 /// string as well as in lines.  A newline byte is never part of a
 /// multibyte character, so this is the decoding of the whole, split.
-pub fn decode_lines(bytes: &[u8]) -> Vec<Line> {
+/// The lines come one at a time, to be stored as they come.
+pub fn decode_lines(bytes: &[u8]) -> impl Iterator<Item = Line> + '_ {
     bytes
         .split_inclusive(|&b| b == b'\n')
         .map(|l| Line::from(crate::bytes::decode(l.strip_suffix(b"\n").unwrap_or(l))))
-        .collect()
 }
 
 #[cfg(test)]
@@ -1116,7 +1121,7 @@ mod tests {
         ] {
             let whole = crate::bytes::decode(bytes);
             let split: Vec<&str> = split_lines(&whole).collect();
-            let lines = decode_lines(bytes);
+            let lines: Vec<Line> = decode_lines(bytes).collect();
             let got: Vec<&str> = lines.iter().map(Line::content).collect();
             assert_eq!(got, split, "{bytes:?}");
         }

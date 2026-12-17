@@ -185,10 +185,11 @@ impl Editor {
             self.files.note_file_argument(&crate::bytes::path(f));
         }
         let bytes = raw.len();
-        let lines = decode_lines(&raw);
+        let before = self.buffer.line_count();
+        self.buffer
+            .insert_lines_after(insert_after, decode_lines(&raw));
         drop(raw);
-        let count = lines.len();
-        self.buffer.insert_lines_after(insert_after, lines);
+        let count = self.buffer.line_count() - before;
         self.buffer.set_line(insert_after + count);
 
         self.set_message(&format!("\"{}\" {} lines, {} bytes", path, count, bytes));

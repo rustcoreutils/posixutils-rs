@@ -580,3 +580,27 @@ fn test_backward_search_on_a_long_line() {
     e.execute_keys("N");
     assert_eq!(e.get_cursor().column, 199_999);
 }
+
+/// Sentence boundaries (POSIX vi): a paragraph boundary, the first
+/// non-blank after one, and the first non-blank after `.`, `!` or `?`,
+/// closing characters, and two spaces or the end of the line.  Columns
+/// are bytes.
+#[test]
+fn test_sentence_boundaries() {
+    // A multibyte character before: `b` is at byte 5.
+    assert_eq!(at("\u{e9}.  b\n", ")"), (1, 5));
+    // A tab is not two spaces.
+    assert_eq!(at("a.\tb c.  d\n", ")"), (1, 9));
+    // Closers between the mark and the spaces; the end of a line ends it.
+    assert_eq!(at("a.)\"'  b\n", ")"), (1, 7));
+    assert_eq!(at("a.\n  b\n", ")"), (2, 2));
+    // A blank line, and a paragraphs macro line, are boundaries; then the
+    // first non-blank after them.
+    assert_eq!(at("a\n\n\n  b\n", ")"), (2, 0));
+    assert_eq!(at("a\n\n\n  b\n", "))"), (4, 2));
+    assert_eq!(at("a\n.PP\nb\n", ")"), (2, 0));
+    assert_eq!(at("a\n.PP\nb\n", "))"), (3, 0));
+    // Back, from the next line.
+    assert_eq!(at("a.  b\nc\n", "j("), (1, 4));
+    assert_eq!(at("a\n.PP\nb\n", "G("), (2, 0));
+}

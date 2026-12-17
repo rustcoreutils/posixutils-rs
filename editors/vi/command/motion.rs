@@ -317,57 +317,57 @@ pub fn move_bigword_end(buffer: &Buffer, count: usize) -> Result<MotionResult> {
     Ok(move_forward_by(buffer, count, next_bigword_end)?.inclusive())
 }
 
-/// Compute the start position of every sentence in the buffer, in order.
-///
-/// A sentence ends at `.`, `!`, or `?`, optionally followed by any number of
-/// `)`, `]`, `"`, or `'`, and then end-of-line, a tab, or two spaces; a blank
-/// line (paragraph boundary) also ends a sentence. Line 1 always starts one.
-fn sentence_starts(buffer: &Buffer) -> Vec<Position> {
-    let mut starts = vec![Position::new(1, 0)];
-    let mut want_start = false;
-    for line_num in 1..=buffer.line_count() {
-        let content = buffer.line(line_num).map(|l| l.content()).unwrap_or("");
-        let chars: Vec<char> = content.chars().collect();
-        if chars.is_empty() {
-            want_start = true;
+/// The sentence boundaries in a line's text (POSIX vi, sentence
+/// boundary): the first non-blank after `.`, `!` or `?`, any closing `)`,
+/// `]`, `"` and `'`, and two <space> characters or the end of the line --
+/// and the first non-blank of all if `pending`, the text before having
+/// left a boundary to come.  Byte columns; and whether a boundary is still
+/// to come after the line.  Every character looked for is ASCII, so a byte
+/// of one is never part of another.
+fn sentence_marks(content: &str, mut pending: bool) -> (Vec<usize>, bool) {
+    let b = content.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < b.len() {
+        if matches!(b[i], b' ' | b'\t') {
+            i += 1;
             continue;
         }
-        if want_start {
-            starts.push(Position::new(line_num, 0));
-            want_start = false;
+        if pending {
+            out.push(i);
+            pending = false;
         }
-        let mut i = 0;
-        while i < chars.len() {
-            if matches!(chars[i], '.' | '!' | '?') {
-                let mut j = i + 1;
-                while j < chars.len() && matches!(chars[j], ')' | ']' | '"' | '\'') {
-                    j += 1;
-                }
-                let ends = j >= chars.len()
-                    || chars[j] == '\t'
-                    || (chars[j] == ' ' && (j + 1 >= chars.len() || chars[j + 1] == ' '));
-                if ends {
-                    let mut k = j;
-                    while k < chars.len() && (chars[k] == ' ' || chars[k] == '\t') {
-                        k += 1;
-                    }
-                    if k < chars.len() {
-                        starts.push(Position::new(line_num, k));
-                    } else {
-                        want_start = true;
-                    }
-                    i = k.max(i + 1);
-                    continue;
-                }
+        if matches!(b[i], b'.' | b'!' | b'?') {
+            let mut j = i + 1;
+            while j < b.len() && matches!(b[j], b')' | b']' | b'"' | b'\'') {
+                j += 1;
             }
-            i += 1;
+            if j == b.len() || b[j..].starts_with(b"  ") {
+                pending = true;
+                i = j;
+                continue;
+            }
         }
+        i += 1;
     }
-    starts.sort();
-    starts.dedup();
-    // In order as found; one position may be found twice.
-    starts.dedup();
-    starts
+    (out, pending)
+}
+
+/// The sentence boundaries in line `n`, as byte columns in order: the
+/// line itself if it is a paragraph boundary (or the first), then those
+/// in its text.  Only line `n - 1` says whether the first non-blank is one,
+/// so a motion looks at no more lines than it passes.
+fn sentence_boundaries(buffer: &Buffer, n: usize, paragraph: Boundary<'_>) -> Vec<usize> {
+    let content = |n: usize| buffer.line(n).map_or("", |l| l.content());
+    let pending = n > 1
+        && (is_blank_line(buffer, n - 1)
+            || paragraph.starts_at(buffer, n - 1)
+            || sentence_marks(content(n - 1), false).1);
+    let (mut marks, _) = sentence_marks(content(n), pending);
+    if (n == 1 || paragraph.starts_at(buffer, n)) && marks.first() != Some(&0) {
+        marks.insert(0, 0);
+    }
+    marks
 }
 
 /// Position of the last character in the buffer (for end-of-buffer clamping).
@@ -377,30 +377,54 @@ fn buffer_end(buffer: &Buffer) -> Position {
     Position::new(last, col)
 }
 
-/// Move to the start of the next sentence (`)` command).
-pub fn move_sentence_forward(buffer: &Buffer, count: usize) -> Result<MotionResult> {
+/// Move to the `count`th sentence boundary after the cursor (`)`), or
+/// past the last to the buffer's last character.
+pub fn move_sentence_forward(
+    buffer: &Buffer,
+    count: usize,
+    paragraph: Boundary<'_>,
+) -> Result<MotionResult> {
     let cur = buffer.cursor();
-    let starts = sentence_starts(buffer);
-    // The `count`th start after the cursor, found by search: a step at a
-    // time costs the count times the sentences.
-    let after = starts.partition_point(|p| *p <= cur);
-    let pos = after
-        .checked_add(count.max(1) - 1)
-        .and_then(|i| starts.get(i).copied())
+    let mut left = count.max(1);
+    let pos = (cur.line..=buffer.line_count())
+        .flat_map(|n| {
+            sentence_boundaries(buffer, n, paragraph)
+                .into_iter()
+                .map(move |c| Position::new(n, c))
+        })
+        .filter(|p| *p > cur)
+        .find(|_| {
+            left -= 1;
+            left == 0
+        })
         .unwrap_or_else(|| buffer_end(buffer));
     let range = Range::chars(cur, pos);
     Ok(MotionResult::with_range(pos, range))
 }
 
-/// Move to the start of the current or previous sentence (`(` command).
-pub fn move_sentence_backward(buffer: &Buffer, count: usize) -> Result<MotionResult> {
+/// Move to the `count`th sentence boundary before the cursor (`(`), or
+/// before the first to the buffer's start.
+pub fn move_sentence_backward(
+    buffer: &Buffer,
+    count: usize,
+    paragraph: Boundary<'_>,
+) -> Result<MotionResult> {
     let cur = buffer.cursor();
-    let starts = sentence_starts(buffer);
-    // The `count`th start before the cursor, found by search.
-    let before = starts.partition_point(|p| *p < cur);
-    let pos = before
-        .checked_sub(count.max(1))
-        .map_or(Position::new(1, 0), |i| starts[i]);
+    let mut left = count.max(1);
+    let pos = (1..=cur.line.min(buffer.line_count()))
+        .rev()
+        .flat_map(|n| {
+            sentence_boundaries(buffer, n, paragraph)
+                .into_iter()
+                .rev()
+                .map(move |c| Position::new(n, c))
+        })
+        .filter(|p| *p < cur)
+        .find(|_| {
+            left -= 1;
+            left == 0
+        })
+        .unwrap_or(Position::new(1, 0));
     let range = Range::chars(pos, cur);
     Ok(MotionResult::with_range(pos, range))
 }
@@ -808,13 +832,18 @@ mod tests {
         assert_eq!(result.position.line, 1);
     }
 
+    const PARAGRAPH: Boundary<'static> = Boundary::Paragraph {
+        sections: "NHSHH HUnhsh",
+        paragraphs: "IPLPPPQPP LIpplpipbp",
+    };
+
     #[test]
     fn test_sentence_forward_two_spaces() {
         // POSIX: a sentence ends at .!? followed by two spaces (or EOL).
         let buf = Buffer::from_text("One.  Two.  Three.\n");
-        let r = move_sentence_forward(&buf, 1).unwrap();
+        let r = move_sentence_forward(&buf, 1, PARAGRAPH).unwrap();
         assert_eq!(r.position, Position::new(1, 6)); // start of "Two."
-        let r = move_sentence_forward(&buf, 2).unwrap();
+        let r = move_sentence_forward(&buf, 2, PARAGRAPH).unwrap();
         assert_eq!(r.position, Position::new(1, 12)); // start of "Three."
     }
 
@@ -822,7 +851,7 @@ mod tests {
     fn test_sentence_single_space_is_not_boundary() {
         // A single space after the period is not a sentence boundary.
         let buf = Buffer::from_text("One. Two.\n");
-        let r = move_sentence_forward(&buf, 1).unwrap();
+        let r = move_sentence_forward(&buf, 1, PARAGRAPH).unwrap();
         // No further sentence start: clamp to end of buffer.
         assert_eq!(r.position.line, 1);
         assert!(r.position.column >= 7);
@@ -832,15 +861,18 @@ mod tests {
     fn test_sentence_backward() {
         let mut buf = Buffer::from_text("One.  Two.  Three.\n");
         buf.set_cursor(Position::new(1, 13));
-        let r = move_sentence_backward(&buf, 1).unwrap();
+        let r = move_sentence_backward(&buf, 1, PARAGRAPH).unwrap();
         assert_eq!(r.position, Position::new(1, 12)); // back to "Three."
     }
 
     #[test]
     fn test_sentence_paragraph_boundary() {
-        // A blank line is a sentence boundary.
+        // A blank line is a paragraph boundary, and so a sentence boundary;
+        // so is the first non-blank after it.
         let buf = Buffer::from_text("first\n\nsecond\n");
-        let r = move_sentence_forward(&buf, 1).unwrap();
+        let r = move_sentence_forward(&buf, 1, PARAGRAPH).unwrap();
+        assert_eq!(r.position, Position::new(2, 0));
+        let r = move_sentence_forward(&buf, 2, PARAGRAPH).unwrap();
         assert_eq!(r.position, Position::new(3, 0));
     }
 

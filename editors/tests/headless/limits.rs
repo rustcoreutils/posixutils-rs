@@ -84,6 +84,18 @@ fn test_counted_sentence_motion_over_many_sentences() {
     assert_eq!(e.get_cursor().column, (N - 1) * 6);
 }
 
+/// `)` and `(` look only as far as the next boundary, not through the
+/// whole buffer at each press.
+#[test]
+fn test_sentence_motion_in_a_large_buffer() {
+    const N: usize = 1_000_000;
+    let mut e = editor(&"A b.\n".repeat(N));
+    timed(&mut e, &")".repeat(2_000), Duration::from_secs(10));
+    assert_eq!(e.get_cursor().line, 2_001);
+    timed(&mut e, &"(".repeat(1_000), Duration::from_secs(10));
+    assert_eq!(e.get_cursor().line, 1_001);
+}
+
 /// A mark whose line is gone is known to be gone: using it costs nothing,
 /// however large the buffer.
 #[test]

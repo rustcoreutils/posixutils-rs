@@ -3500,8 +3500,8 @@ impl Editor {
             '[' | ']' if char_arg != Some(m) => return Err(failed("not [[ or ]]")),
             '[' => motion::move_to_boundary(buf, count, false, section)?,
             ']' => motion::move_to_boundary(buf, count, true, section)?,
-            '(' => motion::move_sentence_backward(buf, count)?,
-            ')' => motion::move_sentence_forward(buf, count)?,
+            '(' => motion::move_sentence_backward(buf, count, paragraph)?,
+            ')' => motion::move_sentence_forward(buf, count, paragraph)?,
             '|' => motion::move_to_column(buf, count, self.options.tabstop)?,
             '%' => motion::find_matching_bracket(buf)?,
             // Screen-relative: line-wise, to the first non-blank.

@@ -191,6 +191,23 @@ fn push_caret(out: &mut String, c: char) -> usize {
     }
 }
 
+/// [`status_text`], but the end of `s`: the command line shows where the
+/// typing is.  Returns the text and its width.
+pub fn status_text_end(s: &str, max_width: usize) -> (String, usize) {
+    let mut glyphs: Vec<(String, usize)> = Vec::new();
+    let mut width = 0;
+    for c in s.chars().rev() {
+        let mut glyph = String::new();
+        let w = push_caret(&mut glyph, c);
+        if width + w > max_width {
+            break;
+        }
+        width += w;
+        glyphs.push((glyph, w));
+    }
+    (glyphs.into_iter().rev().map(|(g, _)| g).collect(), width)
+}
+
 /// Text that is not from the buffer -- a message, a file name, the command
 /// line -- as the screen shows it: in caret notation, so no character of
 /// it reaches the terminal as a control, cut to `max_width` columns.
@@ -235,6 +252,9 @@ mod tests {
         assert_eq!(status_text("a\tb", 80), ("a^Ib".into(), 4, false));
         // Cut before a glyph that would not fit whole.
         assert_eq!(status_text("ab\x01", 3), ("ab".into(), 2, true));
+        assert_eq!(status_text_end(":abc\x01", 4), ("bc^A".into(), 4));
+        assert_eq!(status_text_end(":abc\x01", 3), ("c^A".into(), 3));
+        assert_eq!(status_text_end(":ab", 80), (":ab".into(), 3));
         assert_eq!(status_text("\u{9b}", 80), ("\\302\\233".into(), 8, false));
     }
 

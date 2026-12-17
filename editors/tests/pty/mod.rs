@@ -1448,3 +1448,66 @@ fn test_pty_vi_pasted_text_is_not_redrawn_key_by_key() {
     );
     assert!(drawn < 200_000, "{drawn} bytes drawn for 2002 keys");
 }
+
+/// A command line wider than the screen shows its end, where the typing is.
+#[test]
+fn test_pty_vi_long_command_line_shows_its_end() {
+    let (td, path) = fixture("long.txt", "a\n");
+    let mut vi = ViPtySession::with_tmpdir(&path, td.path());
+    vi.sleep_ms(500);
+    vi.keys(&format!(":s/{}Z", "y".repeat(100)));
+    vi.sleep_ms(300);
+    let end = vi.shown("yyyZ");
+    vi.keys("\x1b:q!\r");
+    assert!(vi.wait());
+    assert!(end, "the end of the command line was not shown");
+}
+
+/// Output waiting for its key is drawn again after the screen is resized.
+#[test]
+fn test_pty_vi_waiting_output_survives_a_resize() {
+    let (td, path) = fixture("out.txt", "one\ntwo\nthree\n");
+    let mut vi = ViPtySession::with_tmpdir(&path, td.path());
+    vi.sleep_ms(500);
+    vi.keys(":1,3p\r");
+    vi.sleep_ms(300);
+    vi.signal(libc::SIGWINCH);
+    vi.sleep_ms(300);
+    let prompts = {
+        let screen = vi.screen.lock().unwrap();
+        let p = b"Press ENTER or type command to continue";
+        screen.windows(p.len()).filter(|w| w == p).count()
+    };
+    vi.keys(" :q!\r");
+    assert!(vi.wait());
+    assert!(
+        prompts >= 2,
+        "the output was not drawn again: {prompts} prompt(s)"
+    );
+}
+
+/// An error that comes while output waits for its key is shown, and is
+/// not taken away by that key.
+#[test]
+fn test_pty_vi_error_while_output_waits_is_shown() {
+    let (td, path) = fixture("out.txt", "one\ntwo\nthree\n");
+    let mut vi = ViPtySession::with_tmpdir(&path, td.path());
+    vi.sleep_ms(500);
+    vi.keys(":set directory=/nonexistent/dir\rx:1,3p\r");
+    vi.sleep_ms(4800);
+    let while_waiting = vi.shown("cannot save for recovery");
+    vi.keys(" ");
+    vi.sleep_ms(300);
+    let after = {
+        let screen = vi.screen.lock().unwrap();
+        let p = b"cannot save for recovery";
+        screen.windows(p.len()).filter(|w| w == p).count()
+    };
+    vi.keys(":q!\r");
+    assert!(vi.wait());
+    assert!(
+        while_waiting,
+        "the error was not shown while the output waited"
+    );
+    assert!(after >= 2, "the key took the error away");
+}

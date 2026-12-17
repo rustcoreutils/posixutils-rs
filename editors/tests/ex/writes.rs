@@ -50,6 +50,25 @@ fn test_a_write_to_a_name_read_in_fails() {
     );
 }
 
+/// The changed pathname goes with the buffer: after `:e` of another file
+/// a bare `:w` writes that file.
+#[test]
+fn test_an_edited_file_is_written_after_a_read_named_the_buffer() {
+    let dir = TempDir::new().unwrap();
+    fs::write(dir.path().join("p"), "precious\n").unwrap();
+    fs::write(dir.path().join("real"), "old\n").unwrap();
+    let (_, err, code) = run(dir.path(), &["-s"], "r p\ne! real\ns/old/new/\nw\nq\n");
+    assert_eq!((err.as_str(), code), ("", 0));
+    assert_eq!(
+        fs::read_to_string(dir.path().join("real")).unwrap(),
+        "new\n"
+    );
+    assert_eq!(
+        fs::read_to_string(dir.path().join("p")).unwrap(),
+        "precious\n"
+    );
+}
+
 /// `:[range]wq file` writes the lines and then quits as `:q` does: with
 /// the buffer modified since its last complete write, the quit fails.
 #[test]

@@ -120,13 +120,15 @@ impl FileManager {
         self.alternate_file.as_deref()
     }
 
-    /// Set the current file name.
+    /// Set the current file name; the old one becomes the alternate.  A
+    /// new current pathname starts unchanged: `:f`, which changes it, marks
+    /// it so afterwards.
     pub fn set_current_file(&mut self, path: Option<PathBuf>) {
-        // Move current to alternate
         if let Some(current) = self.current_file.take() {
             self.alternate_file = Some(current);
         }
         self.current_file = path;
+        self.pathname_changed = false;
     }
 
     /// Note a file argument to `:r`, `:w` or `:x` (POSIX ex, Initialization in

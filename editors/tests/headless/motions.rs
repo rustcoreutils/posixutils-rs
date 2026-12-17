@@ -563,6 +563,11 @@ fn test_j_and_k_keep_the_display_column() {
     assert_eq!(col(line, "jk/foo\rj"), (2, 21));
     assert_eq!(col(line, "5ljk:s/foo/fo/\rj"), (2, 0));
     assert_eq!(col(line, "5ljk:2\r:1\rj"), (2, 0));
+    // Even where that leaves the cursor where it was: on an empty line,
+    // `:2` sets the column to 0.
+    let empty = "aaaaaaaaaaaaaaaaaaaaaa\n\nbbbbbbbbbbbbbbbbbbbbbbbb\n";
+    assert_eq!(col(empty, "20lj:2\rj"), (3, 0));
+    assert_eq!(col(empty, "20lj/^$\rj"), (3, 0));
     // `k` alike.
     assert_eq!(col("abcdefghijk\na\tb\n", "j2lk"), (1, 8));
     // `^E` keeps it too, when the cursor has to move down with the screen.

@@ -2038,6 +2038,10 @@ impl Editor {
             }
             return result;
         }
+        if matches!(key, Key::Ctrl(']' | 't' | '^')) {
+            // A tag jump, its return and `^^` set the current column.
+            self.column = CurrentColumn::Cursor;
+        }
         match key {
             Key::Ctrl('g') => {
                 // Display file info
@@ -2298,6 +2302,9 @@ impl Editor {
             Key::Enter => {
                 let input = std::mem::take(&mut self.ex_input);
                 self.mode = Mode::Command;
+                // An ex command or a search sets the current column, even
+                // where it leaves the cursor as it was.
+                self.column = CurrentColumn::Cursor;
                 // A failing ex command reports on the status line; it must not
                 // propagate. `handle_key` unwinds all the way to `run_editor`,
                 // which prints and exits -- so letting `:q` on a modified

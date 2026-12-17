@@ -10,6 +10,7 @@
 //! ex file round-trips: reading a file and writing it back must not change
 //! the file's bytes.
 
+use super::addresses::ex;
 use plib::testing::get_binary_path;
 use plib::tmp::TempDir;
 use std::fs;
@@ -451,4 +452,21 @@ fn test_ex_write_through_a_dangling_symlink() {
         fs::read_to_string(dir.path().join("target.txt")).unwrap(),
         "X\n"
     );
+}
+
+/// A device is not read: one like /dev/zero never ends, and reading it
+/// would fill memory.  /dev/null stands in here, as a device safe to read
+/// should the refusal fail.  Writing to a device is still allowed.
+#[test]
+fn test_a_device_is_not_read() {
+    for script in ["r /dev/null\nq!\n", "so /dev/null\nq!\n"] {
+        let (_, err, code, _) = ex("x\n", script);
+        assert!(err.contains("device"), "{script:?}: {err:?}");
+        assert_ne!(code, 0, "{script:?}");
+    }
+    // `e` of a file it cannot read edits an empty buffer, and says why.
+    let (_, err, _, _) = ex("x\n", "e! /dev/null\nq!\n");
+    assert!(err.contains("device"), "{err:?}");
+    let (_, err, code, _) = ex("x\n", "w! /dev/null\nq\n");
+    assert_eq!((err.as_str(), code), ("", 0));
 }

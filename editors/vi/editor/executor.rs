@@ -184,7 +184,7 @@ impl Editor {
             .or_else(|| self.files.current_file().map(crate::bytes::from_path))
             .ok_or(ViError::NoFileName)?;
 
-        let input = std::fs::File::open(crate::bytes::path(&path)).map_err(ViError::Io)?;
+        let input = crate::file::open_to_read(&crate::bytes::path(&path)).map_err(ViError::Io)?;
         // The lines go in as they are read.  A read error ends them: what
         // was read stays, an edit like any other, and the error is reported.
         let mut lines = LineReader::new(std::io::BufReader::new(input));

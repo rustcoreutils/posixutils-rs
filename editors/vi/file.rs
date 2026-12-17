@@ -287,6 +287,23 @@ impl FileStamp {
     }
 }
 
+/// Open a file to read text from -- to edit, `read` or `source` -- if it
+/// is one: a character or block device is refused, judged by what was
+/// opened.  A device need never end (/dev/zero, /dev/urandom), and its
+/// endless text would fill memory; a FIFO's end is up to its writer.
+pub fn open_to_read(path: &Path) -> std::io::Result<File> {
+    use std::os::unix::fs::FileTypeExt;
+    let file = File::open(path)?;
+    let kind = file.metadata()?.file_type();
+    if kind.is_char_device() || kind.is_block_device() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "is a device, not read",
+        ));
+    }
+    Ok(file)
+}
+
 /// Read a file into a buffer, with the stamp of what was read: `None` if
 /// there was no file.
 ///
@@ -294,7 +311,7 @@ impl FileStamp {
 /// reported: `Path::exists` is false whenever `stat` fails, so testing it
 /// opened a file behind an unsearchable directory as an empty buffer.
 pub fn read_file(path: &Path) -> Result<(Buffer, Option<FileStamp>)> {
-    let file = match File::open(path) {
+    let file = match open_to_read(path) {
         Ok(file) => file,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((Buffer::new(), None)),
         Err(e) => return Err(e.into()),

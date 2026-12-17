@@ -4661,10 +4661,9 @@ impl Editor {
 
     /// Execute :source command - read and execute ex commands from file.
     fn execute_source(&mut self, file: &str) -> Result<()> {
-        use std::fs::File;
         use std::io::{BufRead, BufReader};
 
-        let file = File::open(crate::bytes::path(file)).map_err(ViError::Io)?;
+        let file = crate::file::open_to_read(&crate::bytes::path(file)).map_err(ViError::Io)?;
         let mut reader = BufReader::new(file);
 
         // Read to the `\n` and strip the terminator ourselves. `BufRead::lines`

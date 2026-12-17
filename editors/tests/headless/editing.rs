@@ -1343,3 +1343,47 @@ fn test_append_to_a_buffer_takes_the_new_mode() {
     let a = e.get_register('a').unwrap();
     assert_eq!((a.text.as_str(), a.linewise), ("one \nx\n", true));
 }
+
+/// The text and cursor (line, column) after `keys`.
+fn edit(text: &str, keys: &str) -> (String, (usize, usize)) {
+    let mut e = Editor::new_headless();
+    e.set_buffer_text(text);
+    e.execute_keys(keys);
+    let c = e.get_cursor();
+    (e.get_buffer_text(), (c.line, c.column))
+}
+
+/// `~` goes on past the end of a line: "the next character after the
+/// last non-<newline> on the line shall be the next character in the edit
+/// buffer" (POSIX vi, Reverse Case).  The cursor stays on the line of
+/// the last character changed; `u` undoes it all.
+#[test]
+fn test_reverse_case_crosses_lines() {
+    assert_eq!(edit("ab\ncd\n", "l3~"), ("aB\nCD\n".into(), (2, 1)));
+    assert_eq!(edit("ab\ncd\nef\n", "l2~"), ("aB\nCd\nef\n".into(), (2, 1)));
+    // An empty line has no character to change; the buffer's end stops it.
+    assert_eq!(edit("a\n\nbc\n", "9~"), ("A\n\nBC\n".into(), (3, 1)));
+    assert_eq!(edit("ab\ncd\n", "l3~u").0, "ab\ncd\n");
+}
+
+/// The cursor after a character-mode put (POSIX vi, Put from Buffer
+/// Following and Before): text from more than one line, or from a named
+/// buffer, leaves it on the first character put; text of one line from
+/// the unnamed buffer on the last.
+#[test]
+fn test_cursor_after_a_character_put() {
+    assert_eq!(edit("ab cd\n", "yw$p"), ("ab cdab \n".into(), (1, 7)));
+    assert_eq!(edit("ab cd\n", "\"ayw$\"ap"), ("ab cdab \n".into(), (1, 5)));
+    assert_eq!(edit("ab cd\n", "yw$P"), ("ab cab d\n".into(), (1, 6)));
+    assert_eq!(edit("ab cd\n", "\"ayw$\"aP"), ("ab cab d\n".into(), (1, 4)));
+    // From more than one line: its first character.
+    assert_eq!(edit("ab\ncd\n", "ld/d\rp"), ("adb\nc\n".into(), (1, 2)));
+    assert_eq!(edit("ab\ncd\n", "ld/d\rP"), ("ab\ncd\n".into(), (1, 1)));
+}
+
+/// `.` repeats a command; it is not an `f`, `F`, `t` or `T` of its own,
+/// so `;` still repeats the last one typed.
+#[test]
+fn test_dot_does_not_change_what_semicolon_repeats() {
+    assert_eq!(edit("abcabcabc\n", "dfcfb0.;"), ("abc\n".into(), (1, 1)));
+}

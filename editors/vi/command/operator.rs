@@ -222,7 +222,7 @@ pub fn put_after(
     let cursor = if content.linewise {
         put_lines_after(buffer, &content.text, count)?
     } else {
-        put_chars_after(buffer, &content.text, count)?
+        put_chars(buffer, &content.text, count, true, reg_name == '"')?
     };
 
     Ok(OperatorResult::cursor(cursor))
@@ -244,7 +244,7 @@ pub fn put_before(
     let cursor = if content.linewise {
         put_lines_before(buffer, &content.text, count)?
     } else {
-        put_chars_before(buffer, &content.text, count)?
+        put_chars(buffer, &content.text, count, false, reg_name == '"')?
     };
 
     Ok(OperatorResult::cursor(cursor))
@@ -326,46 +326,51 @@ fn put_lines_before(buffer: &mut Buffer, text: &str, count: usize) -> Result<Pos
     Ok(buffer.cursor())
 }
 
-/// Put characters after cursor.
-fn put_chars_after(buffer: &mut Buffer, text: &str, count: usize) -> Result<Position> {
+/// Put `text`, `count` times as one insertion, after the cursor or
+/// before it.  The cursor goes (POSIX vi, Put from Buffer Following and
+/// Before) to the first character put when the text is from more than one
+/// line or from a buffer with a name -- `unnamed` false -- and otherwise to
+/// the last.
+fn put_chars(
+    buffer: &mut Buffer,
+    text: &str,
+    count: usize,
+    after: bool,
+    unnamed: bool,
+) -> Result<Position> {
     let pos = buffer.cursor();
-    let text = crate::buffer::repeat::repeat(text, count)?;
-
-    // Move cursor right one position (put after)
-    if let Some(line) = buffer.line(pos.line) {
-        if !line.is_empty() {
-            // Past the last character is a text-input position:
-            // `set_column` would clamp it back onto that character, and the
-            // text would go in before it.
-            let at = line.next_char_offset(pos.column).unwrap_or(line.len());
-            buffer.set_column_for_insert(at);
+    let repeated = crate::buffer::repeat::repeat(text, count)?;
+    if after {
+        if let Some(line) = buffer.line(pos.line) {
+            if !line.is_empty() {
+                // Past the last character is a text-input position:
+                // `set_column` would clamp it back onto that character, and
+                // the text would go in before it.
+                let at = line.next_char_offset(pos.column).unwrap_or(line.len());
+                buffer.set_column_for_insert(at);
+            }
         }
     }
+    let start = buffer.cursor();
+    buffer.insert_str(&repeated);
+    let end = buffer.cursor();
 
-    // The text, `count` times, as one insertion.
-    buffer.insert_str(&text);
-
-    // Position on last inserted character
-    let new_pos = buffer.cursor();
-    if let Some(line) = buffer.line(new_pos.line) {
-        if let Some(col) = prev_char_boundary(line.content(), new_pos.column) {
-            buffer.set_column(col);
-        }
-    }
-
-    Ok(buffer.cursor())
-}
-
-/// Put characters before cursor.
-fn put_chars_before(buffer: &mut Buffer, text: &str, count: usize) -> Result<Position> {
-    let start_pos = buffer.cursor();
-
-    // The text, `count` times, as one insertion at the cursor.
-    buffer.insert_str(&crate::buffer::repeat::repeat(text, count)?);
-
-    // Position cursor at start of inserted text
-    buffer.set_cursor(start_pos);
-
+    let (line, at) = if text.contains('\n') || !unnamed {
+        (start.line, start.column)
+    } else {
+        let content = buffer.line(end.line).map_or("", |l| l.content());
+        let last = prev_char_boundary(content, end.column).unwrap_or(end.column);
+        (end.line, last)
+    };
+    // On a character: text put at a line's end that begins with a
+    // <newline> starts past the last one.
+    let content = buffer.line(line).map_or("", |l| l.content());
+    let at = if at >= content.len() {
+        prev_char_boundary(content, content.len()).unwrap_or(0)
+    } else {
+        at
+    };
+    buffer.set_cursor(Position::new(line, at));
     Ok(buffer.cursor())
 }
 

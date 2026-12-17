@@ -2846,7 +2846,12 @@ impl Editor {
             }
             // Repeat last command
             '.' => {
-                self.execute_dot_repeat(count)?;
+                // `.` is no `f`, `F`, `t` or `T` of its own: `;` and `,`
+                // still repeat the last one typed, whatever `.` repeats.
+                let find = self.last_find;
+                let result = self.execute_dot_repeat(count);
+                self.last_find = find;
+                result?;
             }
             // Execute register (macro)
             '@' => {
@@ -6350,36 +6355,50 @@ impl Editor {
     /// the last if the line ends there.
     fn toggle_case(&mut self, count: usize) {
         let pos = self.buffer.cursor();
-        let end = self.chars_forward(pos, count);
-        let Some(line) = self.buffer.line(pos.line) else {
-            return;
+        let reverse = |c: char| {
+            if c.is_uppercase() {
+                c.to_lowercase().next().unwrap_or(c)
+            } else if c.is_lowercase() {
+                c.to_uppercase().next().unwrap_or(c)
+            } else {
+                c
+            }
         };
-        let at_end = end >= line.len();
-        let toggled: String = line.content()[pos.column..end]
-            .chars()
-            .map(|c| {
-                if c.is_uppercase() {
-                    c.to_lowercase().next().unwrap_or(c)
-                } else if c.is_lowercase() {
-                    c.to_uppercase().next().unwrap_or(c)
-                } else {
-                    c
-                }
-            })
-            .collect();
-        if toggled.is_empty() {
-            return;
+        // The characters from the cursor on, the next line's first after a
+        // line's last (POSIX vi, Reverse Case), to the buffer's end.
+        let mut left = count.max(1);
+        let (mut line, mut column) = (pos.line, pos.column);
+        // Where the last one changed ends, and its line's length.
+        let mut last = None;
+        while left > 0 && line <= self.buffer.line_count() {
+            let content = self.buffer.line(line).map_or("", |l| l.content());
+            if column < content.len() {
+                let end = content[column..]
+                    .char_indices()
+                    .nth(left)
+                    .map_or(content.len(), |(i, _)| column + i);
+                let span = &content[column..end];
+                left -= span.chars().count();
+                let toggled: String = span.chars().map(reverse).collect();
+                let len = content.len() - span.len() + toggled.len();
+                self.buffer.replace_span(line, column, end, &toggled);
+                last = Some((line, column + toggled.len(), len));
+            }
+            line += 1;
+            column = 0;
         }
-        self.buffer
-            .replace_span(pos.line, pos.column, end, &toggled);
-        let past = pos.column + toggled.len();
-        let column = if at_end {
-            crate::buffer::prev_char_boundary(&toggled, toggled.len())
-                .map_or(pos.column, |i| pos.column + i)
-        } else {
-            past
+        // After the last character changed, on its line: or on it, at the
+        // line's end.
+        let Some((line, past, len)) = last else {
+            return;
         };
-        self.buffer.set_cursor(Position::new(pos.line, column));
+        let content = self.buffer.line(line).map_or("", |l| l.content());
+        let column = if past < len {
+            past
+        } else {
+            crate::buffer::prev_char_boundary(content, len).unwrap_or(0)
+        };
+        self.buffer.set_cursor(Position::new(line, column));
     }
 
     /// Repeat last substitution (& command).

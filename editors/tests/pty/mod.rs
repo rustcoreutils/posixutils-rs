@@ -1428,3 +1428,23 @@ fn test_pty_vi_set_tabstop_changes_the_display() {
     assert!(eight, "not drawn with tab stops of 8 at first");
     assert!(four, "`:set ts=4` did not redraw with tab stops of 4");
 }
+
+/// Keys that come faster than the screen can be drawn -- pasted text -- are
+/// acted on before the screen is drawn again, not with a full redraw each.
+#[test]
+fn test_pty_vi_pasted_text_is_not_redrawn_key_by_key() {
+    let (td, path) = fixture("paste.txt", "\n");
+    let mut vi = ViPtySession::with_tmpdir(&path, td.path());
+    vi.sleep_ms(500);
+    let before = vi.screen.lock().unwrap().len();
+    vi.keys(&format!("i{}\x1b", "x".repeat(2000)));
+    vi.sleep_ms(1000);
+    let drawn = vi.screen.lock().unwrap().len() - before;
+    vi.keys(":wq\r");
+    assert!(vi.wait());
+    assert_eq!(
+        fs::read_to_string(&path).unwrap(),
+        format!("{}\n", "x".repeat(2000))
+    );
+    assert!(drawn < 200_000, "{drawn} bytes drawn for 2002 keys");
+}

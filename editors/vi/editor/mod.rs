@@ -1315,7 +1315,15 @@ impl Editor {
         let mut reader = InputReader::new();
 
         while !self.should_quit && !self.ex_standalone_mode {
-            self.refresh_screen()?;
+            // Keys already waiting -- pasted text, a map's expansion -- are
+            // acted on before the screen is drawn again: drawn once when
+            // they run out, not once for each.
+            let waiting = reader.has_buffered()
+                || self.input.has_queued()
+                || crate::input::lines::input_ready(0);
+            if !waiting {
+                self.refresh_screen()?;
+            }
 
             // After `^V` the next key is taken literally, the interrupt and
             // suspend characters too (POSIX vi `<control>-V`), so for that

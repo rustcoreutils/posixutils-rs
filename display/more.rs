@@ -201,8 +201,8 @@ enum Command {
 /// All more errors
 ///
 /// `Display` is written by hand rather than derived so that every diagnostic
-/// passes through `gettext`, which POSIX 107344-107346 requires of
-/// `LC_MESSAGES`-affected text.  (Derive attributes are evaluated at compile
+/// passes through `gettext`, which POSIX more, ENVIRONMENT VARIABLES, requires
+/// of `LC_MESSAGES`-affected text.  (Derive attributes are evaluated at compile
 /// time and cannot call it.)
 #[derive(Debug, Clone, thiserror::Error)]
 enum MoreError {
@@ -516,14 +516,14 @@ fn glyph_width(c: char) -> usize {
     }
 }
 
-/// Render a non-printable character in the `ed` list format that POSIX
-/// 107450-107452 points at: the named escapes of XBD Table 5-1, otherwise one
-/// three-digit octal number per byte of the character.
+/// Render a non-printable character in the `ed` list format that POSIX more,
+/// EXTENDED DESCRIPTION, points at: the named escapes of XBD Table 5-1,
+/// otherwise one three-digit octal number per byte of the character.
 ///
-/// Unlike `ed`'s `l` command this does not escape a literal <backslash> or
-/// mark the end of line: `l` renders whole lines unambiguously, whereas 107450
-/// scopes escaping to "other non-printable characters" only.  Escaping every
-/// backslash in a pager would be noise.
+/// Unlike `ed`'s `l` command this does not escape a literal <backslash> or mark
+/// the end of line: `l` renders whole lines unambiguously, whereas more scopes
+/// escaping to "other non-printable characters" only.  Escaping every backslash
+/// in a pager would be noise.
 fn escape_glyph(glyph: Glyph, out: &mut Vec<char>) {
     let named = |c: char| -> Option<&'static str> {
         Some(match c {
@@ -551,8 +551,8 @@ fn escape_glyph(glyph: Glyph, out: &mut Vec<char>) {
     }
 }
 
-/// Resolve the overstrike conventions of POSIX 107432-107447 over a decoded
-/// line, producing the units to draw.
+/// Resolve the overstrike conventions of POSIX more, EXTENDED DESCRIPTION, over
+/// a decoded line, producing the units to draw.
 ///
 /// Bytes that are discarded (backspaces and the characters they erase) are
 /// attributed to the *following* unit, so that re-rendering from any byte
@@ -580,8 +580,8 @@ fn resolve_overstrike(glyphs: &[(Glyph, usize)], plain: bool) -> Vec<Piece> {
         let (glyph, len) = glyphs[i];
 
         // A backspace with nothing to erase, or one left over after the forms
-        // below: discard it together with the character it follows
-        // (107446-107447).
+        // below: discard it together with the character it follows (POSIX more,
+        // EXTENDED DESCRIPTION).
         if glyph == Glyph::Ch('\x08') {
             carried += len;
             if let Some(prev) = pieces.pop() {
@@ -645,7 +645,7 @@ fn resolve_overstrike(glyphs: &[(Glyph, usize)], plain: bool) -> Vec<Piece> {
 
             // <char> <backspace>*n <same char> -- embolden.  Further
             // <backspace>*n <same char> pairs are absorbed, so "a\ba\ba\ba" is
-            // a single emboldened 'a' (107443-107445).
+            // a single emboldened 'a' (POSIX more, EXTENDED DESCRIPTION).
             if glyphs.get(after).map(|g| g.0) == Some(glyph) {
                 let mut end = after + 1;
                 loop {
@@ -726,9 +726,10 @@ fn render_display_line(
         };
 
         // A <carriage-return> immediately before the <newline> that ends the
-        // line is ignored rather than written (107448-107449).  Anywhere else
-        // it is an ordinary non-printable.  Resolved here, before overstrike,
-        // so it can never take part in a backspace sequence.
+        // line is ignored rather than written (POSIX more, EXTENDED
+        // DESCRIPTION).  Anywhere else it is an ordinary non-printable.
+        // Resolved here, before overstrike, so it can never take part in a
+        // backspace sequence.
         if glyph == Glyph::Ch('\r') {
             match src.get(consumed + len) {
                 Some(b'\n') => {
@@ -760,10 +761,10 @@ fn render_display_line(
 
     let pieces = resolve_overstrike(&glyphs, opts.plain);
 
-    // Lay the pieces out, stopping at the column budget.  A piece is atomic:
-    // if its expansion does not fit it is not emitted and its bytes are not
+    // Lay the pieces out, stopping at the column budget.  A piece is atomic: if
+    // its expansion does not fit it is not emitted and its bytes are not
     // consumed, so it begins the next display line rather than being split or
-    // dropped (107452-107453).
+    // dropped (POSIX more, EXTENDED DESCRIPTION).
     let budget = cols.unwrap_or(usize::MAX);
     let mut cells: Vec<(char, StyleType)> = Vec::new();
     let mut bytes = 0usize;
@@ -1011,7 +1012,8 @@ struct SeekPositions {
     line_len: Option<usize>,
     /// Total size of the source in bytes, when it is knowable without reading
     /// everything.  `None` for a source whose length cannot be established up
-    /// front; POSIX 107631-107632 permits omitting the figures derived from it.
+    /// front; POSIX more, Display Position, permits omitting the figures
+    /// derived from it.
     total_bytes: Option<u64>,
     /// Source that handles info for creating [`SeekRead`] buffer
     source: Source,
@@ -1269,10 +1271,11 @@ impl SeekPositions {
     /// Percentage of the source preceding the current position, when the
     /// total size is known.
     ///
-    /// POSIX 107630-107632 asks for "what percentage of the file precedes the
-    /// current position", but permits omitting it when reading from standard
-    /// input.  Measuring in *bytes* rather than lines is what keeps this O(1):
-    /// a total line count cannot be had without reading the whole source.
+    /// POSIX more, Display Position, asks for "what percentage of the file
+    /// precedes the current position", but permits omitting it when reading
+    /// from standard input.  Measuring in *bytes* rather than lines is what
+    /// keeps this O(1): a total line count cannot be had without reading the
+    /// whole source.
     fn percent(&self) -> Option<u8> {
         let total = self.total_bytes()?;
         if total == 0 {
@@ -2042,7 +2045,7 @@ impl Terminal {
     fn resize(&mut self) -> Result<(), MoreError> {
         let (x, y) = term::terminal_size().map_err(|_| MoreError::SizeRead)?;
 
-        // POSIX 107336 and 107357: COLUMNS and LINES "override the
+        // POSIX more, ENVIRONMENT VARIABLES: COLUMNS and LINES "override the
         // system-selected" sizes.  They are consulted here, on every resize,
         // rather than only at startup, so a window change cannot silently
         // discard them.
@@ -2053,8 +2056,8 @@ impl Terminal {
             return Err(MoreError::TerminalOutput);
         }
 
-        // 107359: "The -n option shall take precedence over the LINES
-        // variable", bounded by the screen actually available.
+        // ENVIRONMENT VARIABLES, LINES: "The -n option shall take precedence
+        // over the LINES variable", bounded by the screen actually available.
         let mut lines = self.lines.unwrap_or(rows);
         if lines > rows || lines < 1 {
             lines = rows;
@@ -2268,8 +2271,8 @@ struct MoreControl {
     /// Last search has succeess match
     is_matched: bool,
     /// Set when a per-file error occurred that must affect the final exit
-    /// status without aborting the session (POSIX CONSEQUENCES OF ERRORS,
-    /// 107643-107646: the `:n` and `:p` commands).
+    /// status without aborting the session (POSIX more, CONSEQUENCES OF ERRORS:
+    /// the `:n` and `:p` commands).
     had_error: bool,
     /// Spill-backed view of standard input.  Present when stdin is the
     /// implicit content source (no file operands) or when `-` appears in the
@@ -2585,9 +2588,9 @@ impl MoreControl {
 
     /// Call editor for current file as child process and handle output
     fn invoke_editor(&mut self) -> Result<(), MoreError> {
-        // POSIX 107618-107620: vi and ex take "-c linenumber", where
-        // linenumber is the file line containing the display line at the top
-        // of the screen.
+        // POSIX more, Invoke Editor: vi and ex take "-c linenumber", where
+        // linenumber is the file line containing the display line at the top of
+        // the screen.
         let line_number = self.context.top_source_line().to_string();
         let Source::File(ref file_path) = self.context.current_source else {
             return Err(MoreError::FileRead("<none>".to_owned()));
@@ -2598,8 +2601,8 @@ impl MoreControl {
             DEFAULT_EDITOR.to_string()
         };
         let editor = editor.as_str();
-        // POSIX 107617-107618: "If the last pathname component in EDITOR is
-        // either vi or ex" -- so compare the basename, not the whole string,
+        // POSIX more, Invoke Editor: "If the last pathname component in EDITOR
+        // is either vi or ex" -- so compare the basename, not the whole string,
         // which would miss /usr/bin/vi.
         let is_editor_vi_or_ex =
             editor_name(Path::new(editor)).is_some_and(|name| name == "vi" || name == "ex");
@@ -2637,10 +2640,10 @@ impl MoreControl {
         };
         let parse_error = Err(MoreError::StringParse(tagstring.clone() + " ctags output"));
 
-        // POSIX 107607-107608: ":t tagstring" names *the tag*, so the lookup
+        // POSIX more, Go to Tag: ":t tagstring" names *the tag*, so the lookup
         // is a literal comparison against a tags file's first field -- not a
-        // regular-expression search, which would both mismatch tags
-        // containing regex metacharacters and match unrelated ones.
+        // regular-expression search, which would both mismatch tags containing
+        // regex metacharacters and match unrelated ones.
         let mut matched: Option<String> = None;
         let mut tags_path: Option<String> = None;
         for file in find_tags_files(Path::new(".")) {
@@ -2717,9 +2720,9 @@ impl MoreControl {
         if self.context.terminal_size.is_none() {
             return Err(MoreError::MissingTerminal);
         }
-        // POSIX 107628: the message includes "the name of the file currently
-        // being examined" -- the pathname as given, not just its last
-        // component, which would be ambiguous across directories.
+        // POSIX more, Display Position: the message includes "the name of the
+        // file currently being examined" -- the pathname as given, not just its
+        // last component, which would be ambiguous across directories.
         let mut filename = String::from("<error>");
         let mut file_size = 0;
         if let Source::File(path) = &self.context.current_source {
@@ -2736,11 +2739,12 @@ impl MoreControl {
         let current_line = self.context.seek_positions.current_source_line();
         let byte_number = self.context.seek_positions.current();
 
-        // POSIX 107631-107632: "If more is reading from standard input, or the
-        // file is shorter than a single screen, the line number, the byte
-        // number, the total bytes, and the percentage need not be written."
-        // Those figures are exactly the ones that need a known total size, so
-        // the short form is used precisely when the size is not knowable.
+        // POSIX more, Display Position: "If more is reading from standard
+        // input, or the file is shorter than a single screen, the line number,
+        // the byte number, the total bytes, and the percentage need not be
+        // written." Those figures are exactly the ones that need a known total
+        // size, so the short form is used precisely when the size is not
+        // knowable.
         let line = if let Some(percent) = self.context.seek_positions.percent() {
             format!(
                 "{} {}/{} {} {}/{} {}%",
@@ -2902,12 +2906,12 @@ impl MoreControl {
 
     /// Move `count` files in `direction` and examine what is found there.
     ///
-    /// POSIX CONSEQUENCES OF ERRORS (107643-107646): "If an error is
-    /// encountered accessing a file when using the :n command, more shall
-    /// attempt to examine the next file in the argument list, but the final
-    /// exit status shall be affected", and correspondingly for `:p`.  So a
-    /// file that cannot be opened is reported, remembered for the exit
-    /// status, and skipped -- it does not end the session.
+    /// POSIX more, CONSEQUENCES OF ERRORS: "If an error is encountered
+    /// accessing a file when using the :n command, more shall attempt to
+    /// examine the next file in the argument list, but the final exit status
+    /// shall be affected", and correspondingly for `:p`.  So a file that cannot
+    /// be opened is reported, remembered for the exit status, and skipped -- it
+    /// does not end the session.
     ///
     /// Returns true when the move ran past the end of the file list.
     fn examine_adjacent_file(
@@ -2948,8 +2952,8 @@ impl MoreControl {
             self.context.reset()?;
         }
 
-        // POSIX 107600-107602: the filename operand of `:e` is subject to
-        // shell word expansion.  "#" and "-" are more's own tokens and are
+        // POSIX more, Examine New File: the filename operand of `:e` is subject
+        // to shell word expansion.  "#" and "-" are more's own tokens and are
         // recognized before expansion.
         let file_string = if file_string.is_empty() || file_string == "#" || file_string == "-" {
             file_string
@@ -3025,10 +3029,11 @@ impl MoreControl {
 
     /// Execute [`Command`]
     fn execute(&mut self, command: Command) -> Result<(), MoreError> {
-        // POSIX 107563-107565: `''` returns "to the position from which the
-        // last large movement command was executed (where a 'large movement'
-        // is defined as any movement of more than a screenful of lines)".
-        // Rather than enumerate which commands qualify, measure the move.
+        // POSIX more, Return to Previous Position: `''` returns "to the
+        // position from which the last large movement command was executed
+        // (where a 'large movement' is defined as any movement of more than a
+        // screenful of lines)". Rather than enumerate which commands qualify,
+        // measure the move.
         let line_before = self.context.seek_positions.current_line();
         let track_movement = !matches!(command, Command::ReturnPreviousPosition);
 
@@ -3102,11 +3107,12 @@ impl MoreControl {
                 self.if_eof_and_prompt_goto_next_file()?;
             }
             Command::SkipForwardOneLine(count) => {
-                // POSIX 107528: "Display the screenful beginning with the line
-                // count lines after the last line on the current screen" --
-                // so the top moves past the whole current screen, not just by
-                // count lines.  scroll() clamps at the end of the file, which
-                // gives 107529-107530's "the last screenful shall be written".
+                // POSIX more, Skip Forward One Line: "Display the screenful
+                // beginning with the line count lines after the last line on
+                // the current screen" -- so the top moves past the whole
+                // current screen, not just by count lines.  scroll() clamps at
+                // the end of the file, which gives its "the last screenful
+                // shall be written".
                 let count = count.unwrap_or(1);
                 let screenful = self.context.screen_lines();
                 self.context
@@ -3250,8 +3256,9 @@ impl MoreControl {
                 self.commands_buffer.clear();
                 self.prompt = Some(Prompt::Error(error_str.clone()));
             }
-            // POSIX 107595-107597 (`:e`) and 107643-107646 (`:n`/`:p`): a
-            // file that cannot be accessed is reported, and more carries on.
+            // POSIX more, Examine New File (`:e`) and CONSEQUENCES OF ERRORS
+            // (`:n`/`:p`): a file that cannot be accessed is reported, and more
+            // carries on.
             MoreError::FileRead(_) => {
                 self.prompt = Some(Prompt::Error(error_str.clone()));
             }
@@ -3289,11 +3296,11 @@ impl MoreControl {
             let is_empty = remainder.is_empty();
             commands_str = remainder.clone();
 
-            // POSIX 107291-107293: "If any of the commands fail for any
-            // reason, an informational message to this effect shall be
-            // written, and no further commands specified using the -p option
-            // shall be executed for this file."  The remaining commands are
-            // kept, so the next file starts from the beginning of the list.
+            // POSIX more, OPTIONS (-p): "If any of the commands fail for any
+            // reason, an informational message to this effect shall be written,
+            // and no further commands specified using the -p option shall be
+            // executed for this file."  The remaining commands are kept, so the
+            // next file starts from the beginning of the list.
             if let Err(e) = self.execute(command) {
                 self.handle_error(e);
                 break;
@@ -3459,13 +3466,12 @@ extern "C" {
     fn wordfree(pwordexp: *mut WordExp);
 }
 
-/// Apply shell word expansions (XCU Section 2.6) to `word`, which POSIX
-/// 107592-107594 requires for the `:e` filename operand.
+/// Apply shell word expansions (XCU Section 2.6) to `word`, which POSIX more,
+/// Examine New File, requires for the `:e` filename operand.
 ///
-/// The spec leaves the effects unspecified when the expansion yields more
-/// than one pathname; treat that, like a failed expansion, as an error, so
-/// that 107595-107597's "the current file and screen shall not change"
-/// applies.
+/// The spec leaves the effects unspecified when the expansion yields more than
+/// one pathname; treat that, like a failed expansion, as an error, so that "the
+/// current file and screen shall not change" applies.
 #[cfg(unix)]
 fn word_expand(word: &str) -> Result<String, MoreError> {
     let failed = || MoreError::FileRead(word.to_owned());
@@ -3565,7 +3571,8 @@ fn word_expand(word: &str) -> Result<String, MoreError> {
     Ok(out)
 }
 
-/// Read a screen dimension from the environment, per POSIX 107336/107357.
+/// Read a screen dimension from the environment, per POSIX more, ENVIRONMENT
+/// VARIABLES (COLUMNS, LINES).
 ///
 /// A variable that is unset, empty, unparsable, or zero is treated as absent
 /// so that the system-selected size is used instead.
@@ -3578,10 +3585,10 @@ fn env_screen_size(name: &str) -> Option<u16> {
 
 /// Copy a source straight to standard output, honoring only `-s`.
 ///
-/// POSIX 107650: "When the standard output is not a terminal, only the -s
-/// filter-modification option is effective."  So this is a byte-for-byte
-/// copy: no decoding (arbitrary binary passes through unharmed), no line
-/// index, and nothing proportional to the input held in memory.
+/// POSIX more, APPLICATION USAGE: "When the standard output is not a terminal,
+/// only the -s filter-modification option is effective."  So this is a
+/// byte-for-byte copy: no decoding (arbitrary binary passes through unharmed),
+/// no line index, and nothing proportional to the input held in memory.
 fn filter_copy(reader: &mut dyn Read, squeeze: bool, out: &mut dyn Write) -> std::io::Result<u64> {
     if !squeeze {
         return std::io::copy(reader, out);
@@ -4117,8 +4124,8 @@ mod tests {
 
     #[test]
     fn word_expand_applies_shell_expansions() {
-        // POSIX 107592-107594: the `:e` filename is subject to shell word
-        // expansions.
+        // POSIX more, Examine New File: the `:e` filename is subject to shell
+        // word expansions.
         std::env::set_var("POSIXUTILS_MORE_TEST_VAR", "/tmp/expanded");
         assert_eq!(
             word_expand("$POSIXUTILS_MORE_TEST_VAR").unwrap(),
@@ -4202,8 +4209,8 @@ mod tests {
 
     #[test]
     fn render_expands_non_printable_characters() {
-        // POSIX 107450-107452: the ed(1) list format -- named escapes, then
-        // one three-digit octal number per byte.
+        // POSIX more, EXTENDED DESCRIPTION: the ed(1) list format -- named
+        // escapes, then one three-digit octal number per byte.
         assert_eq!(text_of(b"ccc\x01ddd\n"), "ccc\\001ddd");
         assert_eq!(text_of(b"a\x7fb\n"), "a\\177b");
         assert_eq!(text_of(b"a\x07b\n"), "a\\ab");
@@ -4226,8 +4233,8 @@ mod tests {
 
     #[test]
     fn render_ignores_carriage_return_at_end_of_line() {
-        // 107448-107449: a <carriage-return> ending a line is ignored rather
-        // than written as a non-printable character.
+        // POSIX more, EXTENDED DESCRIPTION: a <carriage-return> ending a line
+        // is ignored rather than written as a non-printable character.
         assert_eq!(text_of(b"zzz\r\n"), "zzz");
         assert_eq!(text_of(b"zzz\r"), "zzz");
         // Anywhere else it is an ordinary non-printable.
@@ -4236,7 +4243,8 @@ mod tests {
 
     #[test]
     fn render_resolves_overstrike() {
-        // 107432-107445. Underline, both orders.
+        // Overstrike (POSIX more, EXTENDED DESCRIPTION). Underline, both
+        // orders.
         let (text, styles, _) = render(b"A\x08_\n", None);
         assert_eq!(text, "A");
         assert_eq!(styles, vec![StyleType::Underscore]);
@@ -4249,7 +4257,7 @@ mod tests {
         let (_, styles, _) = render(b"_\x08_\n", None);
         assert_eq!(styles, vec![StyleType::Underscore]);
 
-        // Embolden, and "a\ba\ba\ba" is one emboldened 'a' (107443-107445).
+        // Embolden, and "a\ba\ba\ba" is one emboldened 'a'.
         let (text, styles, _) = render(b"a\x08a\n", None);
         assert_eq!(text, "a");
         assert_eq!(styles, vec![StyleType::Negative]);
@@ -4274,8 +4282,8 @@ mod tests {
 
     #[test]
     fn render_folds_without_splitting_or_dropping() {
-        // A unit that does not fit begins the next line rather than being
-        // split or discarded (107452-107453).
+        // A unit that does not fit begins the next line rather than being split
+        // or discarded (POSIX more, EXTENDED DESCRIPTION).
         let (text, _, bytes) = render(b"abcdefghij\n", Some(4));
         assert_eq!(text, "abcd");
         assert_eq!(bytes, 4);
@@ -4316,9 +4324,9 @@ mod tests {
     fn env_screen_size_rejects_unusable_values() {
         use super::env_screen_size;
 
-        // POSIX 107336/107357: COLUMNS and LINES override the system size.
-        // A variable that is unset, empty, unparsable, or zero is treated as
-        // absent so the system-selected size is used instead.
+        // POSIX more, ENVIRONMENT VARIABLES: COLUMNS and LINES override the
+        // system size. A variable that is unset, empty, unparsable, or zero is
+        // treated as absent so the system-selected size is used instead.
         std::env::set_var("POSIXUTILS_MORE_SIZE", "40");
         assert_eq!(env_screen_size("POSIXUTILS_MORE_SIZE"), Some(40));
         std::env::set_var("POSIXUTILS_MORE_SIZE", " 40 ");

@@ -12,11 +12,11 @@ use plib::testing::{run_test, run_test_u8, TestPlan, TestPlanU8};
 /// Pick the expectation for the host's byte order.
 ///
 /// od interprets a multi-byte field in the order the system stores one
-/// (POSIX 109149-109151), so every expectation below that covers a type wider
-/// than a byte has two forms. Branching them keeps the test meaningful on a
-/// big-endian host rather than merely skipped there; the big-endian forms were
-/// generated from a model of the field layout that was first validated against
-/// this binary on little-endian.
+/// (POSIX od, EXTENDED DESCRIPTION), so every expectation below that covers a
+/// type wider than a byte has two forms. Branching them keeps the test
+/// meaningful on a big-endian host rather than merely skipped there; the
+/// big-endian forms were generated from a model of the field layout that was
+/// first validated against this binary on little-endian.
 fn by_endian<'a>(little: &'a str, big: &'a str) -> &'a str {
     if cfg!(target_endian = "little") {
         little
@@ -389,10 +389,11 @@ fn test_od_plus_offset_operand() {
     );
 }
 
-// POSIX (od, l. 109177): for -t c a <backslash> byte "shall be written as a
-// single <backslash>" -- it is explicitly exempt from the escape table. It is
-// still right-aligned in the same 4-column field as every other conversion, so
-// emitting a 3-character field shifts the rest of the line left by one column.
+// POSIX od, EXTENDED DESCRIPTION: for -t c a <backslash> byte "shall be written
+// as a single <backslash>" -- it is explicitly exempt from the escape table. It
+// is still right-aligned in the same 4-column field as every other conversion,
+// so emitting a 3-character field shifts the rest of the line left by one
+// column.
 #[test]
 fn test_od_c_backslash_column_alignment() {
     od_test(&["-c", "-An"], "a\\b", "   a   \\   b\n");
@@ -437,7 +438,7 @@ fn test_od_skip_past_eof() {
 }
 
 // ---------------------------------------------------------------------------
-// -t f size suffixes (POSIX 109071-109072)
+// -t f size suffixes (POSIX od, OPTIONS)
 // ---------------------------------------------------------------------------
 
 /// Run od on raw bytes and return (stdout, stderr, exit code).
@@ -467,9 +468,9 @@ fn od_raw(args: &[&str], stdin: &[u8]) -> (String, String, Option<i32>) {
     )
 }
 
-// POSIX 109071-2: "The type specification character f can be followed by an
-// optional F, D, or L indicating that the conversion should be applied to an
-// item of type float, double, or long double".
+// POSIX od, OPTIONS (-t): "The type specification character f can be followed
+// by an optional F, D, or L indicating that the conversion should be applied to
+// an item of type float, double, or long double".
 //
 // `parse_type_bytes` had one size table, the C/S/I/L one that belongs to
 // d/o/u/x, so `D` matched nothing, fell through a failing `s.parse()`, and
@@ -500,12 +501,12 @@ fn od_float_size_suffix_selects_the_right_width() {
     assert_eq!(by_letter.split_whitespace().count(), 1);
 }
 
-// POSIX 109155-109157: the `f` conversion "shall support values of the
-// optional number of bytes to be converted corresponding to the number of
+// POSIX od, EXTENDED DESCRIPTION: the `f` conversion "shall support values of
+// the optional number of bytes to be converted corresponding to the number of
 // bytes in the C-language types float, double, and long double", spelled `F`,
 // `D` and `L`. `-t fL` was refused outright.
 //
-// 109138-109140 ties the sizes to the system's c17: "If the c17 compiler is
+// The same section ties the sizes to the system's c17: "If the c17 compiler is
 // present on the system, these specifiers shall correspond to the sizes used
 // by default in that compiler." So `long double` is whatever it is for this
 // target -- x87 80-bit on x86-64, IEEE binary128 on aarch64, and plain
@@ -654,8 +655,8 @@ fn od_diagnoses_a_malformed_type_size_rather_than_guessing() {
     }
 }
 
-// POSIX 109075-109076: "Multiple types can be concatenated within the same
-// type_string". The spec's own example at 109237 is `od -A o -t o2x2x -N 18`,
+// POSIX od, OPTIONS (-t): "Multiple types can be concatenated within the same
+// type_string". The spec's own example in EXAMPLES is `od -A o -t o2x2x -N 18`,
 // three types in one string.
 //
 // The parser took `chars.next()` as the type character and the whole rest as
@@ -664,10 +665,11 @@ fn od_diagnoses_a_malformed_type_size_rather_than_guessing() {
 #[test]
 fn od_concatenated_types_in_one_type_string() {
     // Concatenation is defined as equivalent to separate `-t` options, which is
-    // the whole of the claim 109075-6 makes. Asserted as an equivalence rather
-    // than against fixed text, so it pins the parsing without also pinning the
-    // column widths -- those are a separate question, and unspecified besides
-    // (109189-92 asks only for "one or more <blank> characters").
+    // the whole of the claim that sentence makes. Asserted as an equivalence
+    // rather than against fixed text, so it pins the parsing without also
+    // pinning the column widths -- those are a separate question, and
+    // unspecified besides (EXTENDED DESCRIPTION asks only for "one or more
+    // <blank> characters").
     let (concat, _, code) = od_raw(&["-An", "-t", "x1c"], b"AB");
     assert_eq!(code, Some(0));
     let (separate, _, _) = od_raw(&["-An", "-t", "x1", "-t", "c"], b"AB");
@@ -698,9 +700,9 @@ fn od_concatenated_types_in_one_type_string() {
     assert_eq!(lines[6], "0000022", "{stdout:?}");
 }
 
-// POSIX 109141-109143: for `d`, `o`, `u` and `x` the default size is "the size
-// of the underlying implementation's basic integer type" -- `int`, 4 bytes.
-// 109152-109154: for `f` it is the basic double precision type -- 8 bytes.
+// POSIX od, EXTENDED DESCRIPTION: for `d`, `o`, `u` and `x` the default size is
+// "the size of the underlying implementation's basic integer type" -- `int`, 4
+// bytes. For `f` it is the basic double precision type -- 8 bytes.
 //
 // The defaults were 2 and 4, so a bare `-t x` printed eight 2-byte fields
 // where POSIX and every other od print four 4-byte ones.
@@ -725,10 +727,10 @@ fn od_default_type_sizes_are_the_basic_c_types() {
     }
 }
 
-// POSIX 109193-109195: "If, as a result of the specification of the -N option
-// or end-of-file being reached on the last input file, input data only
-// partially satisfies an output type, the input shall be extended sufficiently
-// with null bytes to write the last byte of the input."
+// POSIX od, EXTENDED DESCRIPTION: "If, as a result of the specification of the
+// -N option or end-of-file being reached on the last input file, input data
+// only partially satisfies an output type, the input shall be extended
+// sufficiently with null bytes to write the last byte of the input."
 //
 // Every formatter zero-extended a short final chunk at the wrong end for the
 // lengths that needed a wider array -- 3, 5, 6 and 7. `arr[3..]` then
@@ -1119,10 +1121,10 @@ fn od_skip_works_on_a_file_whose_size_is_not_known() {
     assert_eq!(fields[1..], expected[..], "{stdout:?}");
 }
 
-// POSIX 109196-109199: "Unless -A n is specified, the *first* output line
-// produced for each input block shall be preceded by the input offset". One
-// offset per block, not one per type -- the spec's own three-type example at
-// 109240-109245 shows the continuation lines blank where the offset would be.
+// POSIX od, EXTENDED DESCRIPTION: "Unless -A n is specified, the *first* output
+// line produced for each input block shall be preceded by the input offset".
+// One offset per block, not one per type -- the spec's own three-type example
+// in EXAMPLES shows the continuation lines blank where the offset would be.
 //
 // The offset was printed on every type's line.
 #[test]
@@ -1209,7 +1211,7 @@ fn od_field_widths_are_shared_across_types() {
     assert_eq!(lines[0].len(), 50, "two 25-column groups");
 }
 
-// POSIX 109079-109082: "any number of groups of output lines, which would be
+// POSIX od, OPTIONS (-v): "any number of groups of output lines, which would be
 // identical to the immediately preceding group of output lines (except for the
 // byte offsets), shall be replaced with a line containing only an <asterisk>".
 //
@@ -1360,8 +1362,8 @@ fn od_fills_a_block_across_several_files() {
 
 #[test]
 fn od_integer_size_suffixes_are_unchanged() {
-    // The C/S/I/L table belongs to d/o/u/x (POSIX 109073-5) and must not have
-    // moved when `f` got its own.
+    // The C/S/I/L table belongs to d/o/u/x (POSIX od, OPTIONS) and must not
+    // have moved when `f` got its own.
     let bytes = [1u8, 0, 0, 0, 0, 0, 0, 0];
     for (letter, number) in [("dC", "d1"), ("dS", "d2"), ("dI", "d4"), ("dL", "d8")] {
         let (by_letter, _, _) = od_raw(&["-An", "-t", letter], &bytes);

@@ -58,6 +58,7 @@ pub fn delete(
     range: Range,
     registers: &mut Registers,
     register: Option<char>,
+    numbered: bool,
 ) -> Result<OperatorResult> {
     let text = buffer.get_text(range);
     if text.is_empty() {
@@ -65,11 +66,8 @@ pub fn delete(
     }
 
     let linewise = range.mode == BufferMode::Line;
-    let is_small = !linewise && !text.contains('\n');
-
-    // Store in register
     let content = RegisterContent::new(text.clone(), linewise);
-    registers.delete(register, content, is_small);
+    registers.store(register, content, numbered);
 
     // Perform the delete
     let cursor = if linewise {
@@ -87,14 +85,12 @@ pub fn change(
     range: Range,
     registers: &mut Registers,
     register: Option<char>,
+    numbered: bool,
 ) -> Result<OperatorResult> {
     let text = buffer.get_text(range);
     let linewise = range.mode == BufferMode::Line;
-    let is_small = !linewise && !text.contains('\n');
-
-    // Store in register
     let content = RegisterContent::new(text.clone(), linewise);
-    registers.delete(register, content, is_small);
+    registers.store(register, content, numbered);
 
     // Perform the delete and prepare for insert
     let cursor = if linewise {
@@ -128,35 +124,59 @@ pub fn yank(
     Ok(OperatorResult::cursor(cursor).with_text(text))
 }
 
-/// Copy the lines about to be shifted into the unnamed buffer, in line mode.
+/// Shift lines `start..=end` by `columns` display columns, to the right
+/// if `right`: the one shift, for ex and vi `<` and `>` alike.
 ///
-/// POSIX 95633/95645 (ex `<`/`>`) and 121138/121151 (vi `<`/`>`) all require
-/// this; it was missing entirely.
-fn save_shift_lines(
-    buffer: &Buffer,
-    start_line: usize,
-    end_line: usize,
+/// POSIX ex `<` and `>`: "Only leading <blank> characters shall be deleted
+/// or changed into other <blank> characters"; the new indent is rendered
+/// with tabs where they fit.  An empty line is not changed, and a shift
+/// left stops at column 0.  The lines go first into the unnamed buffer, in
+/// line mode, as both commands require.
+pub fn shift_lines(
+    buffer: &mut Buffer,
+    (start, end): (usize, usize),
+    columns: usize,
+    right: bool,
+    tabstop: usize,
     registers: &mut Registers,
-) {
-    let mut text = String::new();
-    for line_num in start_line..=end_line {
-        if let Some(line) = buffer.line(line_num) {
-            text.push_str(line.content());
-            text.push('\n');
-        }
-    }
+) -> Result<()> {
+    let text: String = buffer
+        .line_range(start, end)
+        .flat_map(|l| [l.content(), "\n"])
+        .collect();
     if !text.is_empty() {
         registers.set_unnamed(RegisterContent::new(text, true));
     }
+    for line_num in start..=end {
+        let Some(line) = buffer.line(line_num) else {
+            continue;
+        };
+        let content = line.content();
+        let (width, offset) = leading_blank_width(content, tabstop);
+        if content.is_empty() || (!right && width == 0) {
+            continue;
+        }
+        let new_width = if right {
+            width.saturating_add(columns)
+        } else {
+            width.saturating_sub(columns)
+        };
+        let new_content = format!(
+            "{}{}",
+            render_indent(new_width, tabstop),
+            &content[offset..]
+        );
+        buffer.replace_line(line_num, &new_content)?;
+    }
+    Ok(())
 }
 
 /// Shift right operator (>).
 ///
 /// `shiftwidth` is the number of display columns to shift by, not a repeat
-/// count: POSIX 121149-121151 says `>` shifts "one shiftwidth ... as described
-/// by the ex > command", and the ex command's amount is the number of command
-/// characters times `shiftwidth` (95640-95642). The `count` prefix selects the
-/// *text region* instead, which the caller has already resolved into `range`.
+/// count: POSIX vi `>` shifts "one shiftwidth ... as described
+/// by the ex > command".  The `count` prefix selects the *text region*
+/// instead, which the caller has already resolved into `range`.
 pub fn shift_right(
     buffer: &mut Buffer,
     range: Range,
@@ -164,40 +184,14 @@ pub fn shift_right(
     tabstop: usize,
     registers: &mut Registers,
 ) -> Result<OperatorResult> {
-    let start_line = range.start_line();
-    let end_line = range.end_line();
-
-    save_shift_lines(buffer, start_line, end_line, registers);
-
-    for line_num in start_line..=end_line {
-        if let Some(line) = buffer.line(line_num) {
-            // "Empty lines shall not be changed" (95643-95644).
-            if line.is_empty() {
-                continue;
-            }
-            let content = line.content().to_string();
-            let (width, offset) = leading_blank_width(&content, tabstop);
-            let new_content = format!(
-                "{}{}",
-                render_indent(width + shiftwidth, tabstop),
-                &content[offset..]
-            );
-            buffer.replace_line(line_num, &new_content)?;
-        }
-    }
-
-    // Move to first non-blank of first line
-    buffer.set_line(start_line);
+    let lines = (range.start_line(), range.end_line());
+    shift_lines(buffer, lines, shiftwidth, true, tabstop, registers)?;
+    buffer.set_line(lines.0);
     buffer.move_to_first_non_blank();
-
     Ok(OperatorResult::cursor(buffer.cursor()))
 }
 
-/// Shift left operator (<).
-///
-/// See `shift_right` for why `shiftwidth` is a column count and not a repeat
-/// count. Shifting past column 0 clamps rather than eating text: only leading
-/// <blank> characters may be deleted or changed (95630-95632).
+/// Shift left operator (<): as [`shift_right`], to the left.
 pub fn shift_left(
     buffer: &mut Buffer,
     range: Range,
@@ -205,35 +199,10 @@ pub fn shift_left(
     tabstop: usize,
     registers: &mut Registers,
 ) -> Result<OperatorResult> {
-    let start_line = range.start_line();
-    let end_line = range.end_line();
-
-    save_shift_lines(buffer, start_line, end_line, registers);
-
-    for line_num in start_line..=end_line {
-        if let Some(line) = buffer.line(line_num) {
-            let content = line.content().to_string();
-            if content.is_empty() {
-                continue;
-            }
-
-            let (width, offset) = leading_blank_width(&content, tabstop);
-            if width == 0 {
-                continue;
-            }
-            let new_content = format!(
-                "{}{}",
-                render_indent(width.saturating_sub(shiftwidth), tabstop),
-                &content[offset..]
-            );
-            buffer.replace_line(line_num, &new_content)?;
-        }
-    }
-
-    // Move to first non-blank of first line
-    buffer.set_line(start_line);
+    let lines = (range.start_line(), range.end_line());
+    shift_lines(buffer, lines, shiftwidth, false, tabstop, registers)?;
+    buffer.set_line(lines.0);
     buffer.move_to_first_non_blank();
-
     Ok(OperatorResult::cursor(buffer.cursor()))
 }
 
@@ -253,7 +222,7 @@ pub fn put_after(
     let cursor = if content.linewise {
         put_lines_after(buffer, &content.text, count)?
     } else {
-        put_chars_after(buffer, &content.text, count)?
+        put_chars(buffer, &content.text, count, true, reg_name == '"')?
     };
 
     Ok(OperatorResult::cursor(cursor))
@@ -275,7 +244,7 @@ pub fn put_before(
     let cursor = if content.linewise {
         put_lines_before(buffer, &content.text, count)?
     } else {
-        put_chars_before(buffer, &content.text, count)?
+        put_chars(buffer, &content.text, count, false, reg_name == '"')?
     };
 
     Ok(OperatorResult::cursor(cursor))
@@ -326,16 +295,16 @@ fn delete_chars(buffer: &mut Buffer, range: Range) -> Result<Position> {
     Ok(buffer.cursor())
 }
 
+/// The lines of `text`, `count` times over, to put in one splice.
+fn repeated_lines(text: &str, count: usize) -> Result<Vec<crate::buffer::Line>> {
+    let lines: Vec<&str> = split_lines(text).collect();
+    crate::buffer::repeat::repeat_lines(&lines, count)
+}
+
 /// Put lines after current line.
 fn put_lines_after(buffer: &mut Buffer, text: &str, count: usize) -> Result<Position> {
     let after_line = buffer.cursor().line;
-
-    for _ in 0..count {
-        for (i, line) in split_lines(text).enumerate() {
-            let insert_at = after_line + i;
-            buffer.insert_line_after(insert_at, crate::buffer::Line::from(line));
-        }
-    }
+    buffer.insert_lines_after(after_line, repeated_lines(text, count)?);
 
     // Move to first non-blank of first inserted line
     buffer.set_line(after_line + 1);
@@ -347,13 +316,8 @@ fn put_lines_after(buffer: &mut Buffer, text: &str, count: usize) -> Result<Posi
 /// Put lines before current line.
 fn put_lines_before(buffer: &mut Buffer, text: &str, count: usize) -> Result<Position> {
     let before_line = buffer.cursor().line;
-
-    for _ in 0..count {
-        for (i, line) in split_lines(text).enumerate() {
-            let insert_at = before_line + i - 1;
-            buffer.insert_line_after(insert_at, crate::buffer::Line::from(line));
-        }
-    }
+    let lines = repeated_lines(text, count)?;
+    buffer.insert_lines_after(before_line.saturating_sub(1), lines);
 
     // Move to first non-blank of first inserted line
     buffer.set_line(before_line);
@@ -362,49 +326,51 @@ fn put_lines_before(buffer: &mut Buffer, text: &str, count: usize) -> Result<Pos
     Ok(buffer.cursor())
 }
 
-/// Put characters after cursor.
-fn put_chars_after(buffer: &mut Buffer, text: &str, count: usize) -> Result<Position> {
+/// Put `text`, `count` times as one insertion, after the cursor or
+/// before it.  The cursor goes (POSIX vi, Put from Buffer Following and
+/// Before) to the first character put when the text is from more than one
+/// line or from a buffer with a name -- `unnamed` false -- and otherwise to
+/// the last.
+fn put_chars(
+    buffer: &mut Buffer,
+    text: &str,
+    count: usize,
+    after: bool,
+    unnamed: bool,
+) -> Result<Position> {
     let pos = buffer.cursor();
-
-    // Move cursor right one position (put after)
-    if let Some(line) = buffer.line(pos.line) {
-        if !line.is_empty() {
-            // Past the last character is a text-input position:
-            // `set_column` would clamp it back onto that character, and the
-            // text would go in before it.
-            let at = line.next_char_offset(pos.column).unwrap_or(line.len());
-            buffer.set_column_for_insert(at);
+    let repeated = crate::buffer::repeat::repeat(text, count)?;
+    if after {
+        if let Some(line) = buffer.line(pos.line) {
+            if !line.is_empty() {
+                // Past the last character is a text-input position:
+                // `set_column` would clamp it back onto that character, and
+                // the text would go in before it.
+                let at = line.next_char_offset(pos.column).unwrap_or(line.len());
+                buffer.set_column_for_insert(at);
+            }
         }
     }
+    let start = buffer.cursor();
+    buffer.insert_str(&repeated);
+    let end = buffer.cursor();
 
-    // Insert text
-    for _ in 0..count {
-        buffer.insert_str(text);
-    }
-
-    // Position on last inserted character
-    let new_pos = buffer.cursor();
-    if let Some(line) = buffer.line(new_pos.line) {
-        if let Some(col) = prev_char_boundary(line.content(), new_pos.column) {
-            buffer.set_column(col);
-        }
-    }
-
-    Ok(buffer.cursor())
-}
-
-/// Put characters before cursor.
-fn put_chars_before(buffer: &mut Buffer, text: &str, count: usize) -> Result<Position> {
-    let start_pos = buffer.cursor();
-
-    // Insert text at cursor
-    for _ in 0..count {
-        buffer.insert_str(text);
-    }
-
-    // Position cursor at start of inserted text
-    buffer.set_cursor(start_pos);
-
+    let (line, at) = if text.contains('\n') || !unnamed {
+        (start.line, start.column)
+    } else {
+        let content = buffer.line(end.line).map_or("", |l| l.content());
+        let last = prev_char_boundary(content, end.column).unwrap_or(end.column);
+        (end.line, last)
+    };
+    // On a character: text put at a line's end that begins with a
+    // <newline> starts past the last one.
+    let content = buffer.line(line).map_or("", |l| l.content());
+    let at = if at >= content.len() {
+        prev_char_boundary(content, content.len()).unwrap_or(0)
+    } else {
+        at
+    };
+    buffer.set_cursor(Position::new(line, at));
     Ok(buffer.cursor())
 }
 
@@ -418,7 +384,7 @@ mod tests {
         let mut regs = Registers::new();
 
         let range = Range::lines(Position::new(1, 0), Position::new(2, 0));
-        delete(&mut buf, range, &mut regs, None).unwrap();
+        delete(&mut buf, range, &mut regs, None, true).unwrap();
 
         assert_eq!(buf.line_count(), 1);
         assert_eq!(buf.line(1).unwrap().content(), "line3");
@@ -436,7 +402,7 @@ mod tests {
 
         // Range end is exclusive, so 0..5 deletes "hello"
         let range = Range::chars(Position::new(1, 0), Position::new(1, 5));
-        delete(&mut buf, range, &mut regs, None).unwrap();
+        delete(&mut buf, range, &mut regs, None, false).unwrap();
 
         assert_eq!(buf.line(1).unwrap().content(), " world");
     }
@@ -480,9 +446,9 @@ mod tests {
         assert_eq!(buf.line(2).unwrap().content(), "world");
     }
 
-    // #V21: shiftwidth is a column count, not a repeat count, and it is
-    // independent of tabstop. With sw=4 and ts=8 the two hardcoded 8s in the
-    // pre-fix code gave the wrong answer in both directions.
+    // Shiftwidth is a column count, not a repeat count, and it is
+    // independent of tabstop; sw=4 with ts=8 tells them apart in both
+    // directions.
     #[test]
     fn test_shift_right_shiftwidth_differs_from_tabstop() {
         let mut buf = Buffer::from_text("hello");
@@ -510,8 +476,7 @@ mod tests {
         assert_eq!(buf.line(1).unwrap().content(), "    hello");
     }
 
-    // Shifting left past column 0 clamps; only leading blanks may be removed
-    // (POSIX 95630-95632). The pre-fix code stripped up to 64 columns.
+    // Shifting left past column 0 clamps; only leading blanks may be removed.
     #[test]
     fn test_shift_left_clamps_at_column_zero() {
         let mut buf = Buffer::from_text("  hello");
@@ -522,7 +487,7 @@ mod tests {
         assert_eq!(buf.line(1).unwrap().content(), "hello");
     }
 
-    // "Empty lines shall not be changed" (POSIX 95643-95644).
+    // "Empty lines shall not be changed".
     #[test]
     fn test_shift_right_leaves_empty_lines_alone() {
         let mut buf = Buffer::from_text("hello\n\nworld");
@@ -536,8 +501,7 @@ mod tests {
         assert_eq!(buf.line(3).unwrap().content(), "\tworld");
     }
 
-    // The unshifted lines go to the unnamed buffer in line mode
-    // (POSIX 95633-95634, 121138, 121151). This was missing entirely.
+    // The unshifted lines go to the unnamed buffer in line mode.
     #[test]
     fn test_shift_saves_unshifted_lines_to_unnamed_buffer() {
         let mut buf = Buffer::from_text("hello\nworld");
@@ -583,7 +547,7 @@ mod tests {
         let mut regs = Registers::new();
 
         let range = Range::lines(Position::new(1, 0), Position::new(2, 0));
-        let result = change(&mut buf, range, &mut regs, None).unwrap();
+        let result = change(&mut buf, range, &mut regs, None, false).unwrap();
 
         assert!(result.enter_insert);
         assert_eq!(buf.line_count(), 2);

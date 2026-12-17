@@ -140,7 +140,7 @@ fn sccs_unknown_command_fails() {
 
 /// The driver resolves `SCCS/s.<name>` from a bare module name, and `-p`
 /// overrides the subdirectory while `-d` supplies a root prefix
-/// (spec 113889-113899).
+/// (POSIX sccs, ENVIRONMENT VARIABLES, PROJECTDIR).
 #[test]
 fn sccs_resolves_prefix_and_subdirectory_options() {
     let tmp = TempDir::new().unwrap();
@@ -214,8 +214,8 @@ fn sccs_passes_subcommand_options_through() {
     );
 }
 
-/// `edit` is "Equivalent to get -e" (113937) and `unedit` is its opposite
-/// (113949-113951).
+/// `edit` is "Equivalent to get -e" (POSIX sccs, EXTENDED DESCRIPTION) and
+/// `unedit` is its opposite (same section).
 #[test]
 fn sccs_edit_and_unedit_pseudo_commands() {
     let tmp = TempDir::new().unwrap();
@@ -245,7 +245,8 @@ fn sccs_edit_and_unedit_pseudo_commands() {
 }
 
 /// `create` makes an SCCS file from a like-named file and then renames the
-/// original "by prefixing the basenames with a comma" (113921-113924).
+/// original "by prefixing the basenames with a comma" (POSIX sccs, EXTENDED
+/// DESCRIPTION).
 #[test]
 fn sccs_create_renames_the_original_with_a_comma() {
     let tmp = TempDir::new().unwrap();
@@ -274,8 +275,8 @@ fn sccs_create_renames_the_original_with_a_comma() {
 }
 
 /// `tell` writes "a <newline>-separated list of the files being edited"
-/// (113947-113948); `info` lists them verbosely (113942); `clean` removes what
-/// can be recreated but leaves files being edited alone (113917-113920).
+/// (POSIX sccs, EXTENDED DESCRIPTION); `info` lists them verbosely; `clean`
+/// removes what can be recreated but leaves files being edited alone.
 #[test]
 fn sccs_tell_info_and_clean_pseudo_commands() {
     let tmp = TempDir::new().unwrap();
@@ -319,7 +320,7 @@ fn sccs_tell_info_and_clean_pseudo_commands() {
     );
 }
 
-/// `print` is "equivalent to sccs prs" (113946).
+/// `print` is "equivalent to sccs prs" (POSIX sccs, EXTENDED DESCRIPTION).
 #[test]
 fn sccs_print_pseudo_command() {
     let tmp = TempDir::new().unwrap();
@@ -339,7 +340,7 @@ fn sccs_print_pseudo_command() {
 }
 
 /// `delget` performs a delta and then a fresh, non-editable get
-/// (113925-113928).
+/// (POSIX sccs, EXTENDED DESCRIPTION).
 #[test]
 fn sccs_delget_pseudo_command() {
     let tmp = TempDir::new().unwrap();
@@ -371,9 +372,10 @@ fn sccs_delget_pseudo_command() {
     );
 }
 
-/// The pseudo-command set is the one POSIX lists (113901-113951). `enter` is a
-/// historical BSD extension and is *not* in it, so rejecting it is correct;
-/// this pins that the rejection is a clean diagnostic rather than a panic.
+/// The pseudo-command set is the one POSIX lists (EXTENDED DESCRIPTION).
+/// `enter` is a historical BSD extension and is *not* in it, so rejecting it is
+/// correct; this pins that the rejection is a clean diagnostic rather than a
+/// panic.
 #[test]
 fn sccs_rejects_a_non_posix_pseudo_command() {
     let tmp = TempDir::new().unwrap();

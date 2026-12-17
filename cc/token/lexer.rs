@@ -905,7 +905,7 @@ impl<'a, 'b> Tokenizer<'a, 'b> {
 
     /// Stop performing translation phase 2 (backslash-newline splicing).
     ///
-    /// For a `.i` operand, POSIX 87982-87983 says the processing `c17 -E`
+    /// For a `.i` operand, POSIX c17, OPERANDS, says the processing `c17 -E`
     /// already performed shall not be repeated, and splicing is part of it.
     pub fn without_splicing(mut self) -> Self {
         self.splice = false;

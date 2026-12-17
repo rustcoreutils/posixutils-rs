@@ -244,13 +244,13 @@ impl Rule {
 
     /// One rule per target.
     ///
-    /// POSIX 105643 makes the target side a `<blank>`-separated list of
-    /// targets, each one a target in its own right: `a b: c` is `a: c` and
-    /// `b: c`. The targets share the prerequisites and the commands, they do
-    /// not share a rule — GNU reads it the same way. Keeping them
-    /// in one made every later rule for *any* of them add prerequisites to all
-    /// the others, the same leak attributes had before they were keyed by
-    /// target (audit #84).
+    /// POSIX make, Target Rules, makes the target side a `<blank>`-separated
+    /// list of targets, each one a target in its own right: `a b: c` is `a: c`
+    /// and `b: c`. The targets share the prerequisites and the commands, they
+    /// do not share a rule — GNU reads it the same way. Keeping them in one
+    /// made every later rule for *any* of them add prerequisites to all the
+    /// others, the same leak attributes had before they were keyed by target
+    /// (audit #84).
     ///
     /// A `%` pattern rule is left whole: it is a template matched by name
     /// rather than a target, and splitting it would only give the pattern
@@ -275,9 +275,9 @@ impl Rule {
 
     /// Fold another rule for the same target into this one.
     ///
-    /// POSIX 105653: "A target that has prerequisites, but does not have any
-    /// commands, can be used to add to the prerequisite list for that target.
-    /// Only one target rule for any given target can contain commands."
+    /// POSIX make, Target Rules: "A target that has prerequisites, but does not
+    /// have any commands, can be used to add to the prerequisite list for that
+    /// target. Only one target rule for any given target can contain commands."
     ///
     /// Prerequisites accumulate, and are deliberately not deduplicated -- `$+`
     /// is defined to keep duplicates, and `$^` removes them at expansion time.
@@ -607,8 +607,8 @@ impl Rule {
             return Ok(());
         }
         let mut command = Command::new(shell);
-        // POSIX 105378-105384: a sub-make started through `$(MAKE)` or a `+`
-        // line uses this make's token pool, so it is given the pool's
+        // POSIX make, OPTIONS (-j): a sub-make started through `$(MAKE)` or a
+        // `+` line uses this make's token pool, so it is given the pool's
         // descriptors; every other command line runs without them.
         if always_run {
             if let Some(fds) = crate::jobserver::shared_descriptors() {
@@ -671,7 +671,7 @@ impl Rule {
     ) -> String {
         // `$@` is the target name; for an `archive(member)` target `$%` is the
         // member and `$@` is the archive name. A name has that form,
-        // `lib(member.o)` (POSIX 105946-105947), only when it ends with the
+        // `lib(member.o)` (POSIX make, Libraries), only when it ends with the
         // `)`, as GNU make reads it: `x$(B).o` is a file name.
         let target_name = target.as_ref();
         let (archive_name, member) = target_name
@@ -734,11 +734,11 @@ struct Step<'a> {
 
 /// The makefile macros a recipe's environment should carry.
 ///
-/// POSIX 105869: macros defined in a makefile "shall not be added to the
+/// POSIX make, Macros: macros defined in a makefile "shall not be added to the
 /// environment of make if they are not already in its environment", so a macro
 /// whose name make did not inherit is never exported. Whether an
-/// already-present variable is *updated* is unspecified (105871); we update it,
-/// matching GNU make -- except under `-e`, where the environment wins.
+/// already-present variable is *updated* is unspecified; we update it, matching
+/// GNU make -- except under `-e`, where the environment wins.
 ///
 /// `SHELL` is excluded outright: it selects the recipe shell and must not be
 /// handed to the child as an environment variable.
@@ -768,8 +768,8 @@ fn exported_macros(
         .entries()
         .filter(|(name, _)| *name != DEFAULT_SHELL_VAR)
         .filter(|(name, _)| {
-            // Inherited names keep their POSIX 105869 treatment; an explicit
-            // `export` adds a name make did not inherit (audit #74).
+            // Inherited names keep their POSIX treatment (make, Macros); an
+            // explicit `export` adds a name make did not inherit (audit #74).
             inherited.contains(*name) || export_all || exports.iter().any(|e| e == name)
         })
         .map(|(name, value)| {

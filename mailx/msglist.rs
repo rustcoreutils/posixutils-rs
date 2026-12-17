@@ -26,7 +26,7 @@ pub enum Want {
     Deleted,
 }
 
-/// One message specification (spec 104525-104546).
+/// One message specification (POSIX mailx, EXTENDED DESCRIPTION).
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Selector {
     /// `n`
@@ -64,9 +64,9 @@ enum Endpoint {
 
 impl Selector {
     fn parse(token: &str) -> Result<Selector> {
-        // A range is a pair of message numbers (spec 104533): `-` separates
-        // only when both halves name one, so an address such as
-        // `alpha-zeta@example.net` is not a range.
+        // A range is a pair of message numbers (POSIX mailx, EXTENDED
+        // DESCRIPTION): `-` separates only when both halves name one, so an
+        // address such as `alpha-zeta@example.net` is not a range.
         if let Some((start, end)) = token.split_once('-') {
             if let (Some(start), Some(end)) = (Endpoint::parse(start), Endpoint::parse(end)) {
                 return Ok(Selector::Range(start, end));
@@ -155,8 +155,8 @@ impl Selector {
 }
 
 impl Endpoint {
-    /// A plain number, or the `^`, `$` and `.` forms that stand for one
-    /// (spec 104525-104533).
+    /// A plain number, or the `^`, `$` and `.` forms that stand for one (POSIX
+    /// mailx, EXTENDED DESCRIPTION).
     fn parse(s: &str) -> Option<Endpoint> {
         match s {
             "^" => Some(Endpoint::First),
@@ -258,7 +258,8 @@ fn is_of_type(msg: &Message, kind: char) -> bool {
 }
 
 /// Whether `msg` is from `addr`, compared case-insensitively. With `allnet`
-/// only the login parts are compared (spec 104575-104577).
+/// only the login parts are compared (POSIX mailx, Internal Variables in
+/// mailx).
 fn is_from(msg: &Headers, addr: &str, allnet: bool) -> bool {
     if allnet {
         let login = extract_login(addr).to_lowercase();

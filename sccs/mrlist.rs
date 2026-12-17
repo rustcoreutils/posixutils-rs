@@ -34,7 +34,7 @@ pub fn parse(mrlist: Option<&OsStr>) -> Vec<MrNumber> {
 /// `utility: sfile: ...` on standard error. Returns whether the MRs passed.
 ///
 /// `delta` had this inline and `admin`, which must also validate the MRs of
-/// the delta it creates (POSIX admin 84102-84106), did not have it at all.
+/// the delta it creates (POSIX admin, OPTIONS, -m), did not have it at all.
 /// `program` is a pathname as the s-file stores it.
 pub fn validate(utility: &str, sfile: &Path, program: &[u8], mrs: &[MrNumber]) -> bool {
     let program = OsStr::from_bytes(program);

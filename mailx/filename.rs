@@ -14,10 +14,10 @@ use crate::variables::Variables;
 
 /// Resolve the filename notations that are mailx's own, not the shell's.
 ///
-/// `+folder` becomes the `folder` variable and a slash (spec 104705-104708);
-/// `%` is the system mailbox, `%user` that user's, `&` the secondary mbox; a
-/// leading `~` is the home directory. `#` needs the previously opened folder
-/// and is resolved by `file`.
+/// `+folder` becomes the `folder` variable and a slash (POSIX mailx, Commands
+/// in mailx); `%` is the system mailbox, `%user` that user's, `&` the secondary
+/// mbox; a leading `~` is the home directory. `#` needs the previously opened
+/// folder and is resolved by `file`.
 ///
 /// None of this involves the shell. That makes it the expansion for a name
 /// taken from message content -- `Save`, `Copy`, `followup` and `Followup`
@@ -52,10 +52,10 @@ pub fn expand_local_prefixes(name: &str, vars: &Variables) -> String {
 
 /// Resolve a filename typed in command mode.
 ///
-/// POSIX applies two transformations in sequence (spec 104704-104711): a
-/// leading unquoted `+` becomes the `folder` variable and a slash, then shell
-/// word expansion. mailx's own `%`, `%user`, and `&` notations are resolved
-/// first; `#` needs the previous folder, so `cmd_file` handles it.
+/// POSIX applies two transformations in sequence (POSIX mailx, Commands in
+/// mailx): a leading unquoted `+` becomes the `folder` variable and a slash,
+/// then shell word expansion. mailx's own `%`, `%user`, and `&` notations are
+/// resolved first; `#` needs the previous folder, so `cmd_file` handles it.
 ///
 /// Only one pathname may result; a name that expands to several, or that the
 /// shell cannot parse, is used as typed.
@@ -82,7 +82,8 @@ fn shell_expand(name: &str, vars: &Variables) -> Option<String> {
     let first = words.next()?;
     if words.next().is_some() {
         // More than one pathname where one is expected: effects are unspecified
-        // (spec 104710-104711), so leave the name alone rather than guess.
+        // (POSIX mailx, Commands in mailx), so leave the name alone rather than
+        // guess.
         return None;
     }
     Some(first.to_string())

@@ -147,13 +147,13 @@ fn write_atomic_with(path: &Path, bytes: &[u8], mode: Option<u32>) -> io::Result
 /// `write_atomic_mode`, the temporary having the fixed name `temp_name` in
 /// `path`'s directory rather than a fresh one.
 ///
-/// For a format that names its temporary, as SCCS names the x-file
-/// `x.<name>` (admin, POSIX 83997-84002). Whatever is at that name is
-/// removed first -- a temporary a crash left behind, or a symlink someone who
-/// can write the directory planted there -- and the temporary is then created
-/// with `O_EXCL|O_NOFOLLOW`, so it is always a new file and never the target
-/// of a link. The caller must hold whatever lock makes the name its own; SCCS
-/// holds the z-file.
+/// For a format that names its temporary, as SCCS names the x-file `x.<name>`
+/// (POSIX admin, DESCRIPTION). Whatever is at that name is removed first -- a
+/// temporary a crash left behind, or a symlink someone who can write the
+/// directory planted there -- and the temporary is then created with
+/// `O_EXCL|O_NOFOLLOW`, so it is always a new file and never the target of a
+/// link. The caller must hold whatever lock makes the name its own; SCCS holds
+/// the z-file.
 #[cfg(unix)]
 pub fn write_atomic_named(
     path: &Path,

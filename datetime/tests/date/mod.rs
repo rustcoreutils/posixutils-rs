@@ -184,8 +184,9 @@ fn test_format_literal_text_and_percent() {
     run_test_with_env(plan, &[("TZ", "UTC0")]);
 }
 
-// `%n` and `%t` are a <newline> and a <tab> (spec 91600-91603), and a
-// conversion may be embedded in surrounding literal text.
+// `%n` and `%t` are a <newline> and a <tab> (POSIX date, OPERANDS: +format is
+// interpreted as by XSH strftime()), and a conversion may be embedded in
+// surrounding literal text.
 #[test]
 fn test_format_newline_tab_and_embedded_conversion() {
     let mut plan = date_plan(&["+%n"]);

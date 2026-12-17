@@ -483,9 +483,9 @@ impl Archive {
 
     /// The format the archive is written in. POSIX leaves the format to
     /// the implementation but requires an archive of object files to be
-    /// usable for link editing (84366-84367), and a Mach-O object is linked
-    /// by Apple's linker, which reads the Darwin layout and no other. So an
-    /// archive holding a Mach-O object is written in that layout, and so is
+    /// usable for link editing (POSIX ar, DESCRIPTION), and a Mach-O object is
+    /// linked by Apple's linker, which reads the Darwin layout and no other. So
+    /// an archive holding a Mach-O object is written in that layout, and so is
     /// one that was read in the BSD layout, which it keeps whatever is left
     /// in it. Every other archive is System V.
     ///
@@ -592,7 +592,7 @@ impl Archive {
     }
 
     fn member_index(&self, name: &OsStr) -> Option<usize> {
-        // POSIX 84379-84380: the comparison of a file operand to archive
+        // POSIX ar, DESCRIPTION: the comparison of a file operand to archive
         // member names uses the LAST pathname component of the operand,
         // so `ar -d arc sub/foo.o` matches the member `foo.o`.
         let basename = Path::new(name).file_name().unwrap_or(name);
@@ -843,7 +843,7 @@ fn print_cmd(args: &Args, operands: &Operands) -> ArResult<()> {
             if let Some(index) = archive.member_index(file) {
                 let member = archive.get_member(index);
                 if args.verbose {
-                    // POSIX STDOUT 84476-84479: when file operands are
+                    // POSIX ar, STDOUT: when file operands are
                     // given, the prefix is the operand, not the member name.
                     put(&[b"\n<", file.as_encoded_bytes(), b">\n\n"])?;
                 }
@@ -945,7 +945,7 @@ fn format_mode(mode: u64) -> String {
 
 /// Write the -t line for `member`, under the name `shown`: the operand that
 /// selected it when there were file operands, and its name in the archive
-/// when there were none (POSIX 84487-84491, 84498-84499).
+/// when there were none (POSIX ar, STDOUT).
 fn list_member(member: &ArchiveMember, shown: &OsStr, verbose: bool) -> ArResult<()> {
     let name = shown.as_encoded_bytes();
     if !verbose {
@@ -1107,7 +1107,7 @@ fn names_something_else(name: &OsStr) -> bool {
 
 /// Extract `member` into the current directory. `operand` is the file
 /// operand that selected it, if there were file operands: -v names that,
-/// and otherwise the file created (POSIX 84516-84519).
+/// and otherwise the file created (POSIX ar, STDOUT).
 fn extract_member(
     member: &ArchiveMember,
     operand: Option<&OsStr>,
@@ -1115,7 +1115,7 @@ fn extract_member(
     verbose: bool,
     allow_truncation: bool,
 ) -> ArResult<()> {
-    // POSIX 84418-84421: extracting a name longer than NAME_MAX is an
+    // POSIX ar, OPTIONS (-T): extracting a name longer than NAME_MAX is an
     // error by default; -T allows the name to be truncated to fit.
     let name_max = name_max_for_cwd();
     let out_name: OsString = if name_len(&member.name) > name_max {

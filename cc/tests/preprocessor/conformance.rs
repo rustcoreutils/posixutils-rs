@@ -592,8 +592,8 @@ fn preprocessor_line_directive_accepts_valid_forms() {
 // ============================================================================
 
 /// A header next to the source, included with the `"..."` form, wins over the
-/// bundled one. c17.md 87905-87910 requires the including file's directory to
-/// be searched first; builtins used to pre-empt the whole search.
+/// bundled one. POSIX c17, OPTIONS (-I), requires the including file's
+/// directory to be searched first; builtins used to pre-empt the whole search.
 #[test]
 fn preprocessor_local_header_wins_over_builtin() {
     let dir = plib::tmp::Builder::new()
@@ -1140,9 +1140,9 @@ fn preprocessor_missing_include_is_still_an_error() {
 // #U5 — `-E` line markers
 // ============================================================================
 
-/// STDOUT (88032-88038): the `-E` output shall contain at least one
+/// POSIX c17, STDOUT: the `-E` output shall contain at least one
 /// `# <line> "<file>"` line for each file processed via `#include`.
-/// RATIONALE (88370-88374) names makefile dependency generation as the point.
+/// RATIONALE names makefile dependency generation as the point.
 /// None were emitted at all — the markers were discarded outright.
 #[test]
 fn preprocessor_emits_line_markers_for_includes() {
@@ -1248,12 +1248,12 @@ fn preprocessor_output_with_markers_still_compiles() {
 /// A `# N "file" flags` linemarker attributes what follows to the original
 /// file, not to the position in the preprocessed text.
 ///
-/// POSIX 87981 makes `c17 -E` output a `.i` operand, and every such file is
-/// built out of these markers. Nothing consumed one: `handle_directive` took a
-/// directive name only from an identifier, so a marker's leading number fell
-/// through to the "not a directive" arm and the whole line was swallowed. Every
-/// diagnostic about a preprocessed file therefore cited the `.i`. GCC reports
-/// `orig.c:42`, and so does c17 now.
+/// POSIX c17, OPERANDS, makes `c17 -E` output a `.i` operand, and every such
+/// file is built out of these markers. Nothing consumed one: `handle_directive`
+/// took a directive name only from an identifier, so a marker's leading number
+/// fell through to the "not a directive" arm and the whole line was swallowed.
+/// Every diagnostic about a preprocessed file therefore cited the `.i`. GCC
+/// reports `orig.c:42`, and so does c17 now.
 #[test]
 fn preprocessor_linemarker_sets_the_reported_position() {
     let dir = plib::tmp::Builder::new()

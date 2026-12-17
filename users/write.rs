@@ -98,7 +98,7 @@ fn render_line(bytes: &[u8]) -> Vec<u8> {
 }
 
 /// Best-effort double-alert of the *sender's* own terminal (stdout) once the
-/// connection is established (spec 123042-123044).
+/// connection is established (POSIX write, DESCRIPTION).
 fn alert_sender_terminal() {
     let stdout = io::stdout();
     let mut handle = stdout.lock();

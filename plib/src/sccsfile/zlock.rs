@@ -52,7 +52,7 @@ impl ZLock {
         // every later `get -e` / `delta` on that file failed with "being
         // edited" until somebody deleted it by hand: exactly the state the
         // registry exists to prevent.
-        // Created read-only (POSIX get 99230), which does not stop this
+        // Created read-only (POSIX get, OUTPUT FILES), which does not stop this
         // descriptor writing to it.
         let blocked = SigintBlock::begin();
         let mut f = std::fs::OpenOptions::new()
@@ -67,9 +67,9 @@ impl ZLock {
         // but a *failure* has to do the same by hand, or the file it just
         // created outlives the process that failed to fill it in.
         //
-        // "Its contents shall be the binary process ID of the command ...
-        // that created it" (POSIX get 99228-99229): the pid_t as it is in
-        // memory, written in one go, as SCCS writes it.
+        // "Its contents shall be the binary process ID of the command ... that
+        // created it" (POSIX get, OUTPUT FILES): the pid_t as it is in memory,
+        // written in one go, as SCCS writes it.
         let pid: libc::pid_t = unsafe { libc::getpid() };
         if let Err(e) = f.write_all(&pid.to_ne_bytes()) {
             unregister_cleanup(&zfile);

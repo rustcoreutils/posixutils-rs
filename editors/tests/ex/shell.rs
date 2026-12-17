@@ -16,7 +16,7 @@ use std::fs;
 
 #[test]
 fn test_read_keeps_output_of_a_failing_program() {
-    // 95279-95280: the output goes in whatever the exit status.
+    // POSIX ex `read`: the output goes in whatever the exit status.
     assert_eq!(ok("a\n", "r !echo x; exit 1\n%p\nq!\n"), "a\nx\n");
 }
 
@@ -30,7 +30,7 @@ fn test_read_takes_standard_error_too() {
 
 #[test]
 fn test_read_leaves_the_last_line_current_in_ex() {
-    // 95287-95289.
+    // POSIX ex `read`, current line in ex.
     assert_eq!(ok("a\nb\n", "1r !printf 'x\\ny\\n'\n.p\nq!\n"), "y\n");
 }
 
@@ -44,7 +44,7 @@ fn test_filter_keeps_output_and_stderr_of_a_failing_program() {
 
 #[test]
 fn test_filter_saves_lines_to_the_unnamed_buffer() {
-    // 95614-95615, in line mode: `put` brings them back as lines.
+    // POSIX ex `!`, in line mode: `put` brings them back as lines.
     assert_eq!(ok("a\nb\n", "1!tr a A\n$put\n%p\nq!\n"), "A\nb\na\n");
 }
 
@@ -80,7 +80,7 @@ fn test_no_blank_line_before_program_output_under_s() {
 
 #[test]
 fn test_percent_and_hash_in_file_arguments() {
-    // 94666-94669.
+    // POSIX ex, Command Line Parsing: `%` and `#`.
     let (_, err, code, _) = ex("a\n", "w %.bak\ne %.bak\nf\nq!\n");
     assert_eq!(code, 0, "{err}");
     let (out, _, _, _) = ex("a\n", "w %.bak\ne %.bak\ne! #\n.p\nq!\n");
@@ -127,7 +127,8 @@ fn test_next_makes_the_previous_file_the_alternate() {
 
 #[test]
 fn test_edit_again_keeps_the_alternate() {
-    // 94359-94364: only a file argument changes the names.
+    // POSIX ex, Initialization in ex and vi: only a file argument changes the
+    // names.
     let dir = two_files();
     let (out, err, _) = run(dir.path(), &["-s", "a"], "e b\ne!\ne #\n.p\nq\n");
     assert_eq!(out, "A\n", "{err}");
@@ -135,12 +136,32 @@ fn test_edit_again_keeps_the_alternate() {
 
 #[test]
 fn test_write_to_a_name_makes_it_the_alternate() {
-    // 94372-94377 rule 4b.
+    // POSIX ex, Initialization in ex and vi, rule 4b.
     let dir = two_files();
     let (out, err, _) = run(dir.path(), &["-s", "a"], "w x\n!echo #\nq\n");
     assert_eq!(out, "x\n", "{err}");
     // And `:r` of a name, with no current pathname, makes it current.
-    // (After the warning that the buffer is modified, 95607-95608.)
+    // (After the warning that the buffer is modified.)
     let (out, err, _) = run(dir.path(), &["-s"], "r b\n!echo %\nq!\n");
     assert_eq!(out.lines().last(), Some("b"), "{err}");
+}
+
+/// `:w !cmd` to a command that exits without reading all its input is
+/// the command's choice: ex is not killed by SIGPIPE, and goes on.
+#[test]
+fn test_ex_write_to_command_that_stops_reading() {
+    let mut content = String::new();
+    for i in 0..200_000 {
+        content.push_str(&format!("line {i}\n"));
+    }
+    let (code, err, dir) = super::ex_run(&content, &["-s"], "w !true\n1s/^/X/\nw out.txt\nq\n");
+    assert_eq!(code, 0, "ex must survive the closed pipe: {err}");
+    let out = std::fs::read_to_string(dir.path().join("out.txt")).unwrap();
+    assert!(out.starts_with("Xline 0\n"));
+}
+
+/// POSIX ex `write`: `w !cmd` with no range writes the whole buffer.
+#[test]
+fn test_ex_write_to_command_defaults_to_the_whole_buffer() {
+    assert_eq!(ok("a\nb\nc\n", "2\nw !cat\nq\n"), "b\na\nb\nc\n");
 }

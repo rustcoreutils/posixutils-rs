@@ -14,7 +14,7 @@
 //! while remaining part of the same `Editor` type.
 
 use super::Editor;
-use crate::buffer::{split_lines, Line, Position, Range};
+use crate::buffer::{split_lines, Line, LineReader, Position, Range};
 use crate::error::{Result, ViError};
 use crate::ex::address::{AddrCtx, Address};
 use crate::ex::command::{strip_line_terminator, SubstituteFlags};
@@ -28,32 +28,9 @@ impl Editor {
         count: Option<usize>,
         force: bool,
     ) -> Result<()> {
-        // `:j` reaches at least one line past its start (that is the whole
-        // point), and a count extends it further -- so the snapshot span has
-        // to cover the joined-away lines, not just the addressed range.
-        let (first, last) = if range.explicit {
-            self.resolve_range(range)?
-        } else {
-            let cur = self.buffer.cursor().line;
-            (cur, cur)
-        };
-        let span_end = last
-            .max(first.saturating_add(1))
-            .max(first.saturating_add(count.unwrap_or(0)));
-        self.splice_around(first, span_end.min(self.buffer.line_count()), |ed| {
-            ed.execute_ex_join_inner(range, count, force)
-        })
-    }
-
-    fn execute_ex_join_inner(
-        &mut self,
-        range: &AddressRange,
-        count: Option<usize>,
-        force: bool,
-    ) -> Result<()> {
         let current = self.buffer.cursor().line;
 
-        // Range/count interaction per ex.md §95043-95057.
+        // Range/count interaction per POSIX ex `join`.
         //   count, no address     -> (., . + count)
         //   count, one address    -> (addr, addr + count)
         //   count, two addresses  -> (addr1, addr2 + count - 1)
@@ -77,8 +54,19 @@ impl Editor {
         if start >= end || start > self.buffer.line_count() {
             return Ok(()); // Nothing to join
         }
+        self.join_lines(start, end, force);
+        self.buffer.set_line(start);
+        self.set_message(&format!("{} lines joined", end - start + 1));
+        Ok(())
+    }
 
-        // Build the joined line following ex.md §95060-95070 exactly.
+    /// Join lines `start..=end` into one, as ex `join` does, in one pass;
+    /// `force` is `j!`.  Returns the length of the first line as it was:
+    /// what follows it in the joined line was appended.
+    pub(super) fn join_lines(&mut self, start: usize, end: usize, force: bool) -> usize {
+        let first = self.buffer.line(start).map_or(0, |l| l.len());
+
+        // Build the joined line following POSIX ex `join` exactly.
         //
         // `j!` joins with no modification at all. Otherwise, for each
         // subsequent line: discard leading blanks; skip the line if that left
@@ -112,19 +100,10 @@ impl Editor {
             }
         }
 
-        // Delete lines from end to start+1 (in reverse to preserve line numbers)
-        for line_num in (start + 1..=end).rev() {
-            self.buffer.delete_line(line_num);
-        }
-
-        // Replace the first line with the joined result
-        let _ = self.buffer.replace_line(start, &result);
-
-        self.buffer.set_line(start);
-
-        let join_count = end - start;
-        self.set_message(&format!("{} lines joined", join_count + 1));
-        Ok(())
+        // The first line becomes the joined line, and stays the same line.
+        self.buffer
+            .replace_lines(start, end, vec![Line::from(result)]);
+        first
     }
 
     /// Execute :put command - put text from register after line.
@@ -133,64 +112,31 @@ impl Editor {
         line: Option<usize>,
         register: Option<char>,
     ) -> Result<()> {
-        let at = line.unwrap_or(self.buffer.cursor().line).max(1);
-        self.splice_around(at, at, |ed| ed.execute_ex_put_inner(line, register))
-    }
-
-    fn execute_ex_put_inner(&mut self, line: Option<usize>, register: Option<char>) -> Result<()> {
         let target_line = line.unwrap_or_else(|| self.buffer.cursor().line);
         let reg = register.unwrap_or('"');
 
         let content = self.registers.get(reg).ok_or(ViError::BufferEmpty(reg))?;
 
-        // Insert lines after target
-        let lines: Vec<&str> = split_lines(&content.text).collect();
-        for (i, line_text) in lines.iter().enumerate() {
-            self.buffer
-                .insert_line_after(target_line + i, Line::from(*line_text));
-        }
-
-        self.buffer.set_line(target_line + lines.len());
+        let lines: Vec<Line> = split_lines(&content.text).map(Line::from).collect();
+        let count = lines.len();
+        self.buffer.insert_lines_after(target_line, lines);
+        self.buffer.set_line(target_line + count);
         Ok(())
     }
 
     /// Execute :copy command - copy lines to destination.
     pub(super) fn execute_ex_copy(&mut self, range: &AddressRange, dest: &Address) -> Result<()> {
-        let (first, last) = self.affected_span(range, dest)?;
-        self.splice_around(first, last, |ed| ed.execute_ex_copy_inner(range, dest))
-    }
-
-    /// The contiguous run of lines a `:copy`/`:move` can disturb: the source
-    /// range and the destination together.
-    fn affected_span(&self, range: &AddressRange, dest: &Address) -> Result<(usize, usize)> {
-        let (start, end) = self.resolve_range(range)?;
-        let d = dest.resolve(&self.addr_ctx_allow_zero())?;
-        Ok((start.min(d.saturating_add(1)).max(1), end.max(d)))
-    }
-
-    fn execute_ex_copy_inner(&mut self, range: &AddressRange, dest: &Address) -> Result<()> {
         // Resolved here, not at parse time: `$`, `.` and a search all depend
         // on the buffer.  `allow_zero` because the destination names the line
         // to insert *after*, so 0 means "before the first line".
         let current = self.buffer.cursor().line;
         let (start, end) = range.resolve(&self.addr_ctx_at(current))?;
 
-        // Collect the lines to copy
-        let mut lines_to_copy = Vec::new();
-        for line_num in start..=end {
-            if let Some(line) = self.buffer.line(line_num) {
-                lines_to_copy.push(line.content().to_string());
-            }
-        }
-
-        // Insert after destination line
+        let copies: Vec<Line> = self.buffer.line_range(start, end).cloned().collect();
+        let count = copies.len();
         let insert_after = dest.resolve(&self.addr_ctx_allow_zero_at(current))?;
-        for (i, line_text) in lines_to_copy.iter().enumerate() {
-            self.buffer
-                .insert_line_after(insert_after + i, Line::from(line_text.as_str()));
-        }
-
-        self.buffer.set_line(insert_after + lines_to_copy.len());
+        self.buffer.insert_lines_after(insert_after, copies);
+        self.buffer.set_line(insert_after + count);
 
         let copy_count = end - start + 1;
         self.set_message(&format!("{} lines copied", copy_count));
@@ -199,11 +145,6 @@ impl Editor {
 
     /// Execute :move command - move lines to destination.
     pub(super) fn execute_ex_move(&mut self, range: &AddressRange, dest: &Address) -> Result<()> {
-        let (first, last) = self.affected_span(range, dest)?;
-        self.splice_around(first, last, |ed| ed.execute_ex_move_inner(range, dest))
-    }
-
-    fn execute_ex_move_inner(&mut self, range: &AddressRange, dest: &Address) -> Result<()> {
         let current = self.buffer.cursor().line;
         let (start, end) = range.resolve(&self.addr_ctx_at(current))?;
         let dest = dest.resolve(&self.addr_ctx_allow_zero_at(current))?;
@@ -230,7 +171,7 @@ impl Editor {
         file: Option<&str>,
     ) -> Result<()> {
         let current = self.buffer.cursor().line;
-        // #X15: `0r file` is legal -- line 0 means "insert before line 1".
+        // `0r file` is legal -- line 0 means "insert before line 1".
         let insert_after = if range.explicit {
             let (_, end) = range.resolve(&self.addr_ctx_allow_zero())?;
             end
@@ -243,25 +184,27 @@ impl Editor {
             .or_else(|| self.files.current_file().map(crate::bytes::from_path))
             .ok_or(ViError::NoFileName)?;
 
-        let raw = std::fs::read(crate::bytes::path(&path)).map_err(ViError::Io)?;
-        // 94372-94377: a file argument is the current pathname if there is
-        // none, and otherwise the alternate.
+        let input = crate::file::open_to_read(&crate::bytes::path(&path)).map_err(ViError::Io)?;
+        // The lines go in as they are read.  A read error ends them: what
+        // was read stays, an edit like any other, and the error is reported.
+        let mut lines = LineReader::new(std::io::BufReader::new(input));
+        let before = self.buffer.line_count();
+        self.buffer.insert_lines_after(insert_after, &mut lines);
+        let count = self.buffer.line_count() - before;
+        self.buffer.set_line(insert_after + count);
+        let bytes = lines.finish().map_err(ViError::Io)?;
+        // A file argument read is the current pathname if there is none,
+        // and otherwise the alternate; one that failed names nothing.  A
+        // pathname `read` installs is "changed by the read command": a
+        // write to it while the file exists fails (POSIX ex `write`), so a
+        // bare `:w` cannot overwrite the file that was read in.
         if let Some(f) = file {
-            self.files.note_file_argument(&crate::bytes::path(f));
+            if self.files.note_file_argument(&crate::bytes::path(f)) {
+                self.files.mark_pathname_changed();
+            }
         }
-        let content = crate::bytes::decode(&raw);
 
-        let lines: Vec<&str> = split_lines(&content).collect();
-        self.insert_lines_after(insert_after, &lines)?;
-        self.buffer.set_line(insert_after + lines.len());
-
-        let bytes = raw.len();
-        self.set_message(&format!(
-            "\"{}\" {} lines, {} bytes",
-            path,
-            lines.len(),
-            bytes
-        ));
+        self.set_message(&format!("\"{}\" {} lines, {} bytes", path, count, bytes));
         Ok(())
     }
 
@@ -269,9 +212,9 @@ impl Editor {
     pub(super) fn execute_ex_mark(&mut self, line: Option<usize>, name: char) -> Result<()> {
         let target_line = line.unwrap_or_else(|| self.buffer.cursor().line);
 
-        // 95130-95132: a lowercase letter, `` ` `` or `'`.
+        // A lowercase letter, `` ` `` or `'`.
         let slot = crate::buffer::mark_slot(name).ok_or(ViError::MarkNotSet(name))?;
-        // 95135-95137: at the first non-blank, else the last character.
+        // At the first non-blank, else the last character.
         let column = self
             .buffer
             .line(target_line)
@@ -283,7 +226,7 @@ impl Editor {
 
     /// Execute :z command - adjust window display.
     ///
-    /// `z[!][type ...][count][flags]` (95550-95595). `repeats` is how many times
+    /// `z[!][type ...][count][flags]`. `repeats` is how many times
     /// the type character was given: POSIX defines the displacement in terms of
     /// that number, so `z--` and `z++` move further than `z-` and `z+`.
     pub(super) fn execute_ex_z(
@@ -297,7 +240,7 @@ impl Editor {
         // "If count is specified, the value of the window edit option shall be
         // set to count. If count is omitted, it shall default to 2 times the
         // value of the scroll edit option, or if ! was specified, the number of
-        // lines in the display minus 1." (95556-95558)
+        // lines in the display minus 1."
         let count = match count {
             Some(n) => {
                 self.options.window = n;
@@ -308,7 +251,7 @@ impl Editor {
                 .max(1),
             None => 2 * self.options.scroll,
         };
-        // "If count is zero, nothing shall be written" (95574). Every type's
+        // "If count is zero, nothing shall be written". Every type's
         // displacement formula also degenerates at zero -- `repeats * count - 1`
         // and `(repeats + 1) * count - 1` would underflow `usize`, aborting the
         // editor in a build with overflow checks and wrapping into a spurious
@@ -339,8 +282,8 @@ impl Editor {
         let start_line = match ztype {
             // "(((number of '+' characters) -1) x count) +1", and lines are
             // written "starting at the new value of line" -- including for a
-            // single `+`, whose displacement is 1. Returning `target_line` here
-            // re-displayed the line the user was already on.
+            // single `+`, whose displacement is 1, so `target_line` itself is
+            // not shown again.
             Some('+') => {
                 let advance = (repeats - 1).saturating_mul(count) + 1;
                 let start = target_line + advance;
@@ -413,52 +356,7 @@ impl Editor {
         count: Option<usize>,
         width: usize,
     ) -> Result<()> {
-        // The count is a number of lines, as for any command; the width is
-        // how many `<`/`>` were typed (95628-95649).  The count used to
-        // multiply the width instead -- and overflow on a large one.
-        let (first, last) = self.counted_lines(range, count)?;
-        // "Lines to be shifted shall be copied into the unnamed buffer."
-        let _ = crate::command::yank(
-            &self.buffer,
-            Range::lines(Position::new(first, 0), Position::new(last, 0)),
-            &mut self.registers,
-            None,
-        );
-        self.splice_around(first, last, |ed| {
-            ed.execute_ex_shift_left_inner(first, last, width)
-        })
-    }
-
-    fn execute_ex_shift_left_inner(
-        &mut self,
-        start: usize,
-        end: usize,
-        width: usize,
-    ) -> Result<()> {
-        let shift_amount = width.saturating_mul(self.options.shiftwidth);
-
-        for line_num in start..=end {
-            if let Some(line) = self.buffer.line(line_num) {
-                let content = line.content().to_string();
-                // Count leading whitespace
-                let leading: usize = content
-                    .chars()
-                    .take_while(|c| c.is_whitespace())
-                    .map(|c| if c == '\t' { self.options.tabstop } else { 1 })
-                    .sum();
-
-                if leading > 0 {
-                    let new_indent = leading.saturating_sub(shift_amount);
-                    let trimmed = content.trim_start();
-                    let new_content = format!("{}{}", " ".repeat(new_indent), trimmed);
-                    let _ = self.buffer.replace_line(line_num, &new_content);
-                }
-            }
-        }
-
-        self.buffer.set_line(end);
-        self.buffer.move_to_first_non_blank();
-        Ok(())
+        self.execute_ex_shift(range, count, width, false)
     }
 
     /// Execute :> command - shift lines right.
@@ -468,42 +366,30 @@ impl Editor {
         count: Option<usize>,
         width: usize,
     ) -> Result<()> {
-        // The count is a number of lines, as for any command; the width is
-        // how many `<`/`>` were typed (95628-95649).  The count used to
-        // multiply the width instead -- and overflow on a large one.
-        let (first, last) = self.counted_lines(range, count)?;
-        // "Lines to be shifted shall be copied into the unnamed buffer."
-        let _ = crate::command::yank(
-            &self.buffer,
-            Range::lines(Position::new(first, 0), Position::new(last, 0)),
-            &mut self.registers,
-            None,
-        );
-        self.splice_around(first, last, |ed| {
-            ed.execute_ex_shift_right_inner(first, last, width)
-        })
+        self.execute_ex_shift(range, count, width, true)
     }
 
-    fn execute_ex_shift_right_inner(
+    /// ex `<` and `>`: the count is a number of lines, as for any command;
+    /// the width is how many `<` or `>` were typed, each one `shiftwidth`.
+    /// The last line shifted becomes the current line.
+    fn execute_ex_shift(
         &mut self,
-        start: usize,
-        end: usize,
+        range: &AddressRange,
+        count: Option<usize>,
         width: usize,
+        right: bool,
     ) -> Result<()> {
-        let shift_amount = width.saturating_mul(self.options.shiftwidth);
-
-        for line_num in start..=end {
-            if let Some(line) = self.buffer.line(line_num) {
-                let content = line.content().to_string();
-                // Don't shift empty lines
-                if !content.is_empty() {
-                    let new_content = format!("{}{}", " ".repeat(shift_amount), content);
-                    let _ = self.buffer.replace_line(line_num, &new_content);
-                }
-            }
-        }
-
-        self.buffer.set_line(end);
+        let (first, last) = self.counted_lines(range, count)?;
+        let columns = width.saturating_mul(self.options.shiftwidth);
+        crate::command::shift_lines(
+            &mut self.buffer,
+            (first, last),
+            columns,
+            right,
+            self.options.tabstop,
+            &mut self.registers,
+        )?;
+        self.buffer.set_line(last);
         self.buffer.move_to_first_non_blank();
         Ok(())
     }
@@ -593,7 +479,7 @@ impl Editor {
         AddrCtx {
             buffer: &self.buffer,
             current,
-            marks: self.buffer.marks(),
+            marks: true,
             allow_zero: false,
             last_regex: self.last_regex(),
             ignorecase: self.options.ignorecase,
@@ -608,7 +494,7 @@ impl Editor {
     }
 
     /// Context for the commands that insert *after* an address, where line 0 is
-    /// legal and means "before the first line" (#X15).
+    /// legal and means "before the first line".
     pub(super) fn addr_ctx_allow_zero(&self) -> AddrCtx<'_> {
         self.addr_ctx_allow_zero_at(self.buffer.cursor().line)
     }
@@ -631,9 +517,8 @@ impl Editor {
     /// Returns `None` when no address was given, so the caller can apply its own
     /// default. `allow_zero` permits line 0, meaning "before the first line".
     ///
-    /// These commands used to receive a `usize` that the *parser* had extracted,
-    /// and the parser could only read a literal `Address::Line(n)` -- every other
-    /// address form fell back to line 1 (#X25).
+    /// The editor, not the parser, resolves it, so every address form works,
+    /// not only a literal line number.
     pub(super) fn resolve_target_line(
         &self,
         range: &AddressRange,
@@ -658,18 +543,6 @@ impl Editor {
         register: Option<char>,
         count: Option<usize>,
     ) -> Result<()> {
-        let (start, last) = self.counted_lines(range, count)?;
-        self.splice_around(start, last, |ed| {
-            ed.execute_ex_delete_inner(range, register, count)
-        })
-    }
-
-    fn execute_ex_delete_inner(
-        &mut self,
-        range: &AddressRange,
-        register: Option<char>,
-        count: Option<usize>,
-    ) -> Result<()> {
         use crate::command::delete;
 
         let (start, end) = self.counted_lines(range, count)?;
@@ -678,7 +551,15 @@ impl Editor {
         let end_pos = Position::new(end, 0);
         let del_range = Range::lines(start_pos, end_pos);
 
-        let result = delete(&mut self.buffer, del_range, &mut self.registers, register)?;
+        // Text ex stores is in line mode, and only vi's `c` and `d` number
+        // it (POSIX ex, buffers).
+        let result = delete(
+            &mut self.buffer,
+            del_range,
+            &mut self.registers,
+            register,
+            false,
+        )?;
         self.buffer.set_cursor(result.cursor);
 
         let line_count = end - start + 1;
@@ -714,7 +595,7 @@ impl Editor {
 }
 
 /// Decrement `line` by `delta`, or fail as POSIX requires when the result
-/// would be less than 1 (95564, 95590).
+/// would be less than 1.
 fn decrement_or_err(line: usize, delta: usize) -> Result<usize> {
     line.checked_sub(delta)
         .filter(|n| *n >= 1)

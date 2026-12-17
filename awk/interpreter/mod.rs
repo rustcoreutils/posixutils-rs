@@ -519,8 +519,9 @@ impl Interpreter {
                 };
                 match maybe_next_record {
                     Ok(Some(next_record)) => {
-                        // POSIX 85922-85953: neither `cmd | getline` nor
-                        // `getline < file` modifies NR or FNR.
+                        // POSIX awk, Input/Output and General Functions:
+                        // neither `cmd | getline` nor `getline < file` modifies
+                        // NR or FNR.
                         fields_state = var.assign(maybe_numeric_string(next_record), global_env)?;
                         stack.push_value(1.0)?;
                     }
@@ -926,8 +927,8 @@ impl Interpreter {
                 OpCode::PushConstant(index) => match &self.constants[index as usize] {
                     Constant::Number(num) => stack.push_value(*num)?,
                     Constant::String(s) => stack.push_value(AwkString::from(s.clone()))?,
-                    // POSIX 85654: a standalone /ere/ evaluates to the numeric
-                    // result of `$0 ~ /ere/` (1 or 0).
+                    // POSIX awk, Regular Expressions: a standalone /ere/
+                    // evaluates to the numeric result of `$0 ~ /ere/` (1 or 0).
                     Constant::Regex(ere) => {
                         stack.push_value(bool_to_f64(record.matches_ere(ere)))?
                     }

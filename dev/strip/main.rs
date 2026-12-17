@@ -366,7 +366,7 @@ struct StrippedMember {
     /// for an ELF object, as found for an object of another format, and
     /// `None` for a member that is no object file. Used to regenerate the
     /// `"/"` archive symbol-table member so the resulting archive is still
-    /// usable for link editing per POSIX 84371-84376.
+    /// usable for link editing per POSIX ar, DESCRIPTION.
     symbols: Option<Vec<Vec<u8>>>,
 }
 
@@ -437,7 +437,7 @@ fn strip_archive(data: &[u8], opts: &Options, display: &str) -> StripResult {
     }
 
     // The archive is written afresh: the "/" symbol table is regenerated
-    // from the stripped members (POSIX 84371-84376), and a name longer than
+    // from the stripped members (POSIX ar, DESCRIPTION), and a name longer than
     // the header's field goes into the "//" name table. The layout is
     // plib's, shared with `ar`.
     let written: Vec<plib::archive::Member<'_>> = members

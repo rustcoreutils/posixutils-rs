@@ -7,8 +7,8 @@
 // SPDX-License-Identifier: MIT
 //
 
-//! The command line: XBD 12.2 option syntax (ex 94191-94192), `-r`
-//! (94198-94209, 94444-94451) and `-t` with file operands (94460-94469).
+//! The command line: XBD 12.2 Utility Syntax Guidelines, `-r` and `-t` with
+//! file operands (POSIX ex, OPTIONS and Initialization in ex and vi).
 
 use plib::testing::get_binary_path;
 use plib::tmp::TempDir;
@@ -26,6 +26,8 @@ pub(super) fn run(dir: &Path, args: &[&str], script: &str) -> (String, String, i
         .env("HOME", dir)
         .env("TMPDIR", dir)
         .env_remove("EXINIT")
+        // `preserve` mails the user named by USER: not from a test.
+        .env_remove("USER")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -92,7 +94,7 @@ fn test_bad_options_are_errors() {
 
 #[test]
 fn test_recover_lists_before_reading_exrc() {
-    // 94207-94209: .exrc is ignored; a command in it must not run.
+    // POSIX ex, OPTIONS: .exrc is ignored; a command in it must not run.
     let dir = TempDir::new().unwrap();
     fs::write(dir.path().join(".exrc"), "!echo EXRC-RAN\n").unwrap();
     let (out, _, code) = run(dir.path(), &["-r"], "");
@@ -103,7 +105,7 @@ fn test_recover_lists_before_reading_exrc() {
 
 #[test]
 fn test_recover_without_saved_data_edits_the_file() {
-    // 94449-94451: a message, then the edit proceeds as usual.
+    // A message, then the edit proceeds as usual.
     let dir = with_file("a\nb\n");
     let (out, err, code) = run(dir.path(), &["-s", "-r", "f"], "%p\nq!\n");
     assert_eq!((out.as_str(), code), ("a\nb\n", 0), "{err}");
@@ -163,7 +165,7 @@ fn test_recover_command_without_saved_data_edits_the_file() {
 
 #[test]
 fn test_c_runs_from_the_last_line() {
-    // 94454-94455, for a recovered file too.
+    // POSIX ex, Initialization in ex and vi, for a recovered file too.
     let dir = with_file("a\nb\nc\n");
     let d = dir.path();
     assert_eq!(run(d, &["-s", "-c", ".p", "f"], "q!\n").0, "c\n");
@@ -173,7 +175,7 @@ fn test_c_runs_from_the_last_line() {
 
 #[test]
 fn test_c_runs_before_the_tag_movement() {
-    // 94458-94459: -c from the last line, then the tag moves the cursor.
+    // -c from the last line, then the tag moves the cursor.
     let dir = with_file("a\nb\nc\n");
     let d = dir.path();
     fs::write(d.join("tags"), "t\tf\t/^b$/\n").unwrap();
@@ -211,7 +213,7 @@ fn test_recovered_file_keeps_its_operand_name() {
 
 #[test]
 fn test_directory_operand_gives_an_empty_buffer() {
-    // 94952-94953: editing goes on, with nothing in the buffer.
+    // POSIX ex `edit`: editing goes on, with nothing in the buffer.
     let dir = TempDir::new().unwrap();
     fs::create_dir(dir.path().join("d")).unwrap();
     let (out, err, _) = run(dir.path(), &["-s", "d"], "a\nX\n.\n%p\nq!\n");
@@ -250,9 +252,121 @@ fn test_unreadable_file_starts_readonly_so_it_is_not_overwritten() {
 
 #[test]
 fn test_readonly_set_by_the_user_survives_an_edit() {
-    // 95861-95863.
+    // POSIX ex `readonly` edit option.
     let dir = with_file("a\n");
     fs::write(dir.path().join("g"), "g\n").unwrap();
     let (out, _, _) = run(dir.path(), &["-s", "f"], "set ro\ne g\nset readonly?\nq!\n");
     assert_eq!(out, "readonly\n");
+}
+
+/// `preserve` is a complete write (POSIX ex, ASYNCHRONOUS EVENTS): `q`
+/// then quits without complaint, and the buffer is there to recover.
+#[test]
+fn test_preserve_is_a_complete_write() {
+    let d = with_file("a\n");
+    let (_, _, code) = run(d.path(), &["-s", "f"], "s/a/SAVED/\npreserve\nq\n");
+    assert_eq!(code, 0);
+    let (out, _, _) = run(d.path(), &["-s", "-r", "f"], "%p\nq!\n");
+    assert_eq!(out, "SAVED\n");
+}
+
+/// A recovered buffer's file stays until the buffer is written: a session
+/// that recovers and quits unwritten leaves it to recover again.
+#[test]
+fn test_recovery_survives_a_session_that_does_not_write() {
+    let d = with_file("a\n");
+    run(d.path(), &["-s", "f"], "s/a/SAVED/\npreserve\nq!\n");
+    run(d.path(), &["-s", "-r", "f"], "q!\n");
+    let (out, _, _) = run(d.path(), &["-s", "-r", "f"], "%p\nq!\n");
+    assert_eq!(out, "SAVED\n");
+
+    // Written, it is gone.
+    run(d.path(), &["-s", "-r", "f"], "wq\n");
+    let (out, _, _) = run(d.path(), &["-s", "-r", "f"], "%p\nq!\n");
+    assert_eq!(out, "SAVED\n", "the file holds it now");
+    let (out, _, _) = run(d.path(), &["-r"], "");
+    assert!(out.contains("No files to recover"), "{out}");
+}
+
+/// Whether a recovery file is anywhere under `dir`.
+fn has_recovery_file(dir: &Path) -> bool {
+    fs::read_dir(dir).unwrap().flatten().any(|e| {
+        let path = e.path();
+        if path.is_dir() {
+            has_recovery_file(&path)
+        } else {
+            e.file_name().to_string_lossy().starts_with("recover.")
+        }
+    })
+}
+
+/// The recovery file of an editor still running is its own, not one to
+/// recover: `-r` neither lists nor takes it, until that editor is gone.
+#[test]
+fn test_a_running_sessions_file_is_not_recoverable() {
+    let d = with_file("a\n");
+    let mut live = Command::new(get_binary_path("ex"))
+        .args(["-s", "f"])
+        .current_dir(d.path())
+        .env("HOME", d.path())
+        .env("TMPDIR", d.path())
+        .env_remove("EXINIT")
+        .env_remove("USER")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut stdin = live.stdin.take().unwrap();
+    stdin.write_all(b"s/a/LIVE/\npreserve\n").unwrap();
+    let start = std::time::Instant::now();
+    while !has_recovery_file(d.path()) {
+        assert!(start.elapsed().as_secs() < 10, "no recovery file");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+
+    let (out, _, _) = run(d.path(), &["-r"], "");
+    assert!(out.contains("No files to recover"), "{out}");
+    let (out, _, _) = run(d.path(), &["-s", "-r", "f"], "%p\nq!\n");
+    assert_eq!(out, "a\n", "took the running session's file");
+
+    stdin.write_all(b"q\n").unwrap();
+    drop(stdin);
+    assert!(live.wait().unwrap().success());
+    let (out, _, _) = run(d.path(), &["-s", "-r", "f"], "%p\nq!\n");
+    assert_eq!(out, "LIVE\n");
+}
+
+/// A file an editor has recovered is that editor's while it runs: a second
+/// `-r` does not take it too.
+#[test]
+fn test_a_recovered_file_is_not_recovered_twice() {
+    let d = with_file("a\n");
+    run(d.path(), &["-s", "f"], "s/a/SAVED/\npreserve\nq!\n");
+    let mut first = Command::new(get_binary_path("ex"))
+        .args(["-s", "-r", "f"])
+        .current_dir(d.path())
+        .env("HOME", d.path())
+        .env("TMPDIR", d.path())
+        .env_remove("EXINIT")
+        .env_remove("USER")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut stdin = first.stdin.take().unwrap();
+    // Once it prints the buffer, it has recovered it.
+    stdin.write_all(b"%p\n").unwrap();
+    let mut out = std::io::BufReader::new(first.stdout.take().unwrap());
+    let mut line = String::new();
+    std::io::BufRead::read_line(&mut out, &mut line).unwrap();
+    assert_eq!(line, "SAVED\n");
+
+    let (second, _, _) = run(d.path(), &["-s", "-r", "f"], "%p\nq!\n");
+    assert_eq!(second, "a\n", "recovered twice");
+
+    stdin.write_all(b"q!\n").unwrap();
+    drop(stdin);
+    first.wait().unwrap();
 }

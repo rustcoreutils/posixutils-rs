@@ -2095,8 +2095,8 @@ fn test_no_stats_without_verbose_or_table_sizes() {
 
 #[test]
 fn test_nul_escape_in_pattern_warns() {
-    // POSIX 101898-900: a NUL in a pattern is undefined behavior. lex should
-    // warn (non-fatally) for \0, \x00, \000, etc.
+    // POSIX lex, Regular Expressions in lex: a NUL in a pattern is undefined
+    // behavior. lex should warn (non-fatally) for \0, \x00, \000, etc.
     for pat in ["\\0", "\\x00", "\\000"] {
         let source = format!("%%\n{}    printf(\"X\\n\");\n%%\n", pat);
         let (combined, _ok) = run_lex_capture(&[], &source);
@@ -2111,7 +2111,8 @@ fn test_nul_escape_in_pattern_warns() {
 
 #[test]
 fn test_trigraph_in_code_block_warns() {
-    // POSIX 101797: C code in the input shall not contain trigraphs.
+    // POSIX lex, EXTENDED DESCRIPTION: C code in the input shall not contain
+    // trigraphs.
     let source = "%{\nint x = 1 ??! 2;\n%}\n%%\n[a-z]+ ;\n%%\n";
     let (combined, _ok) = run_lex_capture(&[], source);
     assert!(
@@ -2246,11 +2247,11 @@ int main() {
 
 #[test]
 fn test_default_main_and_yywrap_are_suppressible() {
-    // #L1/#L14: POSIX 102022-102031 says yywrap() and main() belong to the lex
-    // library so a conforming application can redefine them. We still emit
-    // defaults (the generated yylex() calls yywrap() on every EOF path), but
-    // each must be individually suppressible so an application supplying its
-    // own definitions in a SEPARATE translation unit does not hit duplicate
+    // #L1/#L14: POSIX lex, Actions in lex, says yywrap() and main() belong to
+    // the lex library so a conforming application can redefine them. We still
+    // emit defaults (the generated yylex() calls yywrap() on every EOF path),
+    // but each must be individually suppressible so an application supplying
+    // its own definitions in a SEPARATE translation unit does not hit duplicate
     // symbols. Before, `main` was guarded by the misnamed YY_SKIP_YYWRAP and
     // `yywrap` had no escape hatch at all.
     let lex_input = r#"

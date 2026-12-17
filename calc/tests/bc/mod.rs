@@ -166,9 +166,10 @@ fn test_bc_array_index_out_of_bounds() {
     );
 }
 
-/// POSIX 87080: bc "shall implement an arbitrary precision calculator". Nothing
-/// asserted that at a size a machine word cannot hold, which let `NONPOSIX.md`
-/// spend two years claiming bc used 128-bit fixed-width integers.
+/// POSIX bc, DESCRIPTION: bc "shall implement an arbitrary precision
+/// calculator". Nothing asserted that at a size a machine word cannot hold,
+/// which let `NONPOSIX.md` spend two years claiming bc used 128-bit fixed-width
+/// integers.
 #[test]
 fn test_bc_arbitrary_precision_past_any_machine_word() {
     test_bc(
@@ -949,8 +950,8 @@ fn test_bc_output_base_6() {
     test_bc!(output_base_6)
 }
 
-// POSIX 87479: a statement that is an expression writes its value "unless the
-// main operator is an assignment". The formal grammar (87208-87223) makes
+// POSIX bc, Operations in bc: a statement that is an expression writes its
+// value "unless the main operator is an assignment". The formal Grammar makes
 // `'(' expression ')'` a production distinct from
 // `named_expression ASSIGN_OP expression`, so a parenthesized assignment's
 // main operator is *not* an assignment and its value is written. Both .out

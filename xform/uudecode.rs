@@ -113,8 +113,9 @@ fn decode_historical_line(line: &[u8]) -> Vec<u8> {
 }
 
 fn decode_base64_line(line: &[u8]) -> io::Result<Vec<u8>> {
-    // Per spec (119899-119900), characters not in the Base64 alphabet (line breaks,
-    // stray whitespace, CR from CRLF transport, ...) are ignored by decoders.
+    // Per POSIX uuencode, STDOUT, characters not in the Base64 alphabet (line
+    // breaks, stray whitespace, CR from CRLF transport, ...) are ignored by
+    // decoders.
     let filtered: Vec<u8> = line
         .iter()
         .copied()
@@ -227,11 +228,11 @@ fn decode_file(args: &Args) -> io::Result<()> {
 /// and give a regular file the access permission bits of `mode`.
 ///
 /// Write permission on an existing file is checked by the open itself, so an
-/// unwritable file ends uudecode with an error (spec 119716-119718) with no
-/// window between a check and the open. Everything after the open goes
-/// through the descriptor: the file type is that of the file opened, and only
-/// a regular file is truncated and given the mode, so a device the pathname
-/// names is written but never changed.
+/// unwritable file ends uudecode with an error (POSIX uudecode, DESCRIPTION)
+/// with no window between a check and the open. Everything after the open goes
+/// through the descriptor: the file type is that of the file opened, and only a
+/// regular file is truncated and given the mode, so a device the pathname names
+/// is written but never changed.
 fn write_output(path: &Path, mode: u32, data: &[u8]) -> io::Result<()> {
     let mut file = open_output(path)?;
     let meta = file.metadata()?;
@@ -239,7 +240,8 @@ fn write_output(path: &Path, mode: u32, data: &[u8]) -> io::Result<()> {
         file.set_len(0)?;
         let mut perm = meta.permissions();
         plib::perm::set_mode(&mut perm, mode & ACCESS_PERMISSION_BITS);
-        // If the mode bits cannot be set, this is not an error (spec 119719-119720).
+        // If the mode bits cannot be set, this is not an error (POSIX uudecode,
+        // DESCRIPTION).
         let _ = file.set_permissions(perm);
     }
     file.write_all(data)

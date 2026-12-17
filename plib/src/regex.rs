@@ -52,7 +52,7 @@ use std::ptr;
 /// The C library's regex.
 #[cfg(unix)]
 mod ffi {
-    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    #[cfg(any(target_vendor = "apple", all(target_os = "linux", target_env = "gnu")))]
     pub use libc::REG_STARTEND;
     pub use libc::{
         regcomp, regerror, regex_t as RegexT, regexec, regfree, regmatch_t as RegMatchT,
@@ -131,6 +131,15 @@ fn matched(result: c_int) -> bool {
 /// [`Regex::exec`] then searches the pieces between such sequences itself.
 const REGEXEC_SEARCHES_UNDECODABLE: bool = cfg!(all(target_os = "linux", target_env = "gnu"));
 
+/// Whether a search from an offset sees the text before it, as
+/// [`Regex::captures_at_bytes`] means it to: where the C library's
+/// `regexec` has `REG_STARTEND` reading before `rm_so`.  Elsewhere the
+/// search starts afresh at the offset (Apple's `REG_STARTEND`, or the rest
+/// of the text on its own), and a word boundary (`\<`) can match at the
+/// offset inside a word.
+pub const SEARCH_FROM_SEES_CONTEXT: bool =
+    cfg!(any(windows, all(target_os = "linux", target_env = "gnu")));
+
 /// Maximum number of capture groups supported
 pub const MAX_CAPTURES: usize = 10;
 
@@ -174,6 +183,36 @@ impl RegexFlags {
             cflags |= REG_ICASE;
         }
         cflags
+    }
+}
+
+/// A text to search, held as the NUL-terminated string `regexec` reads,
+/// made once for any number of searches.
+#[derive(Debug, Clone)]
+pub struct Subject {
+    /// The text as a C string; or, when it holds a NUL of its own and so is
+    /// no C string, the text, which nothing matches in.
+    text: Result<CString, Vec<u8>>,
+}
+
+impl Subject {
+    pub fn new(text: &[u8]) -> Self {
+        Subject {
+            text: CString::new(text).map_err(|e| e.into_vec()),
+        }
+    }
+
+    /// The text.
+    pub fn bytes(&self) -> &[u8] {
+        match &self.text {
+            Ok(c) => c.as_bytes(),
+            Err(v) => v,
+        }
+    }
+
+    /// The text as a C string, unless it holds a NUL.
+    fn c_text(&self) -> Option<&CStr> {
+        self.text.as_deref().ok()
     }
 }
 
@@ -353,19 +392,7 @@ impl Regex {
     /// it finds nothing in is searched again a piece at a time by
     /// [`Regex::exec_runs`].
     fn exec(&self, text: &[u8], pmatch: &mut [RegMatchT], eflags: c_int) -> bool {
-        let Ok(c_text) = CString::new(text) else {
-            return false;
-        };
-        if self.exec_c(&c_text, pmatch, eflags) {
-            return true;
-        }
-        if REGEXEC_SEARCHES_UNDECODABLE {
-            return false;
-        }
-        match crate::locale::wchar_runs(text) {
-            Some(runs) => self.exec_runs(text, &runs, 0, pmatch, eflags),
-            None => false,
-        }
+        self.exec_subject(&Subject::new(text), 0, pmatch, eflags)
     }
 
     /// As [`Regex::exec`], for a match that starts at or after `from`, the
@@ -373,18 +400,34 @@ impl Regex {
     /// it is 0, and a word boundary at `from` looks at the character before
     /// it. Offsets are into `text`; `pmatch` must not be empty.
     fn exec_from(&self, text: &[u8], from: usize, pmatch: &mut [RegMatchT], eflags: c_int) -> bool {
-        if from == 0 {
-            return self.exec(text, pmatch, eflags);
-        }
-        let Ok(c_text) = CString::new(text) else {
+        self.exec_subject(&Subject::new(text), from, pmatch, eflags)
+    }
+
+    /// As [`Regex::exec_from`], on a [`Subject`]: its C string is made
+    /// once, for every search of it.  `pmatch` may be empty when `from` is
+    /// 0.
+    fn exec_subject(
+        &self,
+        subject: &Subject,
+        from: usize,
+        pmatch: &mut [RegMatchT],
+        eflags: c_int,
+    ) -> bool {
+        let Some(c_text) = subject.c_text() else {
             return false;
         };
-        if self.exec_c_from(&c_text, from, pmatch, eflags) {
+        let found = if from == 0 {
+            self.exec_c(c_text, pmatch, eflags)
+        } else {
+            self.exec_c_from(c_text, from, pmatch, eflags)
+        };
+        if found {
             return true;
         }
         if REGEXEC_SEARCHES_UNDECODABLE {
             return false;
         }
+        let text = subject.bytes();
         match crate::locale::wchar_runs(text) {
             Some(runs) => self.exec_runs(text, &runs, from, pmatch, eflags),
             None => false,
@@ -488,13 +531,46 @@ impl Regex {
         matched(result)
     }
 
-    /// As the `REG_STARTEND` version above, where the C library's
-    /// `regexec` has no such flag that reads the text before `rm_so`
-    /// (Apple's starts afresh there): the rest of the text is searched on
-    /// its own, with `REG_NOTBOL`. The character before `from` is then
-    /// unseen, and a word boundary at `from` is taken as if a non-word
-    /// character came before it.
-    #[cfg(not(any(windows, all(target_os = "linux", target_env = "gnu"))))]
+    /// Apple's `regexec` has `REG_STARTEND`, but starts afresh at
+    /// `rm_so`: the character before `from` is unseen, and a word boundary
+    /// at `from` is taken as if a non-word character came before it; with
+    /// `REG_NOTBOL`, `^` does not match there.  The flag still matters:
+    /// it gives the end of the text, which `regexec` would otherwise
+    /// measure afresh on every call, making a walk over a long line's
+    /// matches quadratic.  Offsets are into `text`, as the BSD
+    /// `regexec(3)` has them.
+    #[cfg(target_vendor = "apple")]
+    fn exec_c_from(
+        &self,
+        text: &CStr,
+        from: usize,
+        pmatch: &mut [RegMatchT],
+        eflags: c_int,
+    ) -> bool {
+        pmatch[0].rm_so = from as _;
+        pmatch[0].rm_eo = text.count_bytes() as _;
+        let result = unsafe {
+            regexec(
+                &self.raw,
+                text.as_ptr(),
+                pmatch.len(),
+                pmatch.as_mut_ptr(),
+                eflags | REG_NOTBOL | ffi::REG_STARTEND,
+            )
+        };
+        matched(result)
+    }
+
+    /// As the `REG_STARTEND` versions above, where the C library's
+    /// `regexec` has no such flag: the rest of the text is searched on its
+    /// own, with `REG_NOTBOL`. The character before `from` is then unseen,
+    /// and a word boundary at `from` is taken as if a non-word character
+    /// came before it.
+    #[cfg(not(any(
+        windows,
+        target_vendor = "apple",
+        all(target_os = "linux", target_env = "gnu")
+    )))]
     fn exec_c_from(
         &self,
         text: &CStr,
@@ -718,14 +794,21 @@ impl Regex {
 
     /// As [`Regex::captures_at`], over bytes.
     pub fn captures_at_bytes(&self, text: &[u8], offset: usize) -> Option<Vec<Match>> {
-        if offset > text.len() {
+        self.captures_in(&Subject::new(text), offset)
+    }
+
+    /// As [`Regex::captures_at_bytes`], on a [`Subject`]: for the many
+    /// searches of one text that walking its matches takes, each costing
+    /// the search and not a copy of the text as well.
+    pub fn captures_in(&self, subject: &Subject, offset: usize) -> Option<Vec<Match>> {
+        if offset > subject.bytes().len() {
             return None;
         }
         if self.empty {
             return Some(Self::empty_captures(offset));
         }
         let mut pmatch: [RegMatchT; MAX_CAPTURES] = unsafe { std::mem::zeroed() };
-        if !self.exec_from(text, offset, &mut pmatch, 0) {
+        if !self.exec_subject(subject, offset, &mut pmatch, 0) {
             return None;
         }
         Some(
@@ -948,6 +1031,21 @@ mod tests {
         assert_eq!(m.as_bytes(subject), subject);
     }
     use super::*;
+
+    /// A subject searched many times finds what a fresh search would; one
+    /// holding a NUL matches nothing.
+    #[test]
+    fn test_captures_in_a_subject() {
+        let re = Regex::bre("a").unwrap();
+        let subject = Subject::new(b"xaxa");
+        assert_eq!(subject.bytes(), b"xaxa");
+        let at = |from| re.captures_in(&subject, from).map(|c| c[0].start);
+        assert_eq!((at(0), at(2), at(4), at(5)), (Some(1), Some(3), None, None));
+        let start = Regex::bre("^x").unwrap();
+        assert_eq!(start.captures_in(&subject, 0).map(|c| c[0].start), Some(0));
+        assert_eq!(start.captures_in(&subject, 2), None);
+        assert!(re.captures_in(&Subject::new(b"a\0a"), 0).is_none());
+    }
 
     #[test]
     fn test_bre_simple_match() {

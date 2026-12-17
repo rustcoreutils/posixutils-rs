@@ -319,7 +319,8 @@ fn output_ends_with_newline() {
     });
 }
 
-/// The programming environments the `c17` page mandates (88106-88176).
+/// The programming environments the `c17` page mandates (Programming
+/// Environments).
 ///
 /// POSIX.2024 is Issue 8, so V8 is the required spelling; Austin Group Defect
 /// 1330 renamed the V7 names without changing the environments behind them.
@@ -360,8 +361,8 @@ fn posix_v8_programming_environments_match_v7() {
 }
 
 /// `WIDTH_RESTRICTED_ENVS` is the one that answers with environment *names*
-/// rather than flags, and 88129-88132 wants them "suitable for use with the
-/// getconf -v option".
+/// rather than flags, and POSIX c17, Programming Environments, wants them
+/// "suitable for use with the getconf -v option".
 ///
 /// No host has a V8 confstr: glibc answers a V8 query from its V7 constant and
 /// macOS from its V6 one, so the reply comes back in an earlier issue's

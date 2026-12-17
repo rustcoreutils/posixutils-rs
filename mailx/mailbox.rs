@@ -197,7 +197,8 @@ impl Mailbox {
 
     /// Message `num` as `print` shows it: its header fields as `discard`,
     /// `ignore` and `retain` allow -- or all of them, for the capitalized
-    /// `Print`/`Type` form (spec 104756) -- an empty line, and its body.
+    /// `Print`/`Type` form (POSIX mailx, Discard Header Fields) -- an empty
+    /// line, and its body.
     pub fn display(&self, num: usize, show_all_headers: bool, vars: &Variables) -> Result<Vec<u8>> {
         let mut output = Vec::new();
         for line in &self.headers(num)?.lines {
@@ -281,12 +282,12 @@ impl Mailbox {
         match msg.disposition {
             Disposition::Deleted => Fate::Discard,
             // `mbox` and `touch` send a message to mbox whatever `hold` says
-            // (spec 104853-104855).
+            // (POSIX mailx, Direct Messages to mbox).
             _ if msg.force_mbox => Fate::Mbox,
             // Without `keepsave` a saved message leaves the mailbox it was
-            // saved from (spec 104890-104892). With it, a system-mailbox
-            // message goes to mbox (spec 104638-104640) and a secondary
-            // folder keeps it.
+            // saved from (POSIX mailx, Quit). With it, a system-mailbox message
+            // goes to mbox (POSIX mailx, Internal Variables in mailx: keepsave)
+            // and a secondary folder keeps it.
             Disposition::Saved if !keepsave => Fate::Discard,
             Disposition::Saved if self.is_system_mailbox => Fate::Mbox,
             Disposition::Saved => Fate::Keep,
@@ -416,7 +417,8 @@ fn rewrite_mailbox(
 
     if messages.is_empty() && tail_len == 0 && !keep {
         // An emptied mailbox is removed unless `keep` is set, in which case it
-        // is truncated to zero length instead (spec 104636-104637).
+        // is truncated to zero length instead (POSIX mailx, Internal Variables
+        // in mailx).
         remove_locked(path, file)?;
         return Ok("removed");
     }
@@ -444,8 +446,8 @@ fn remove_locked<L>(path: &str, locks: L) -> io::Result<()> {
 /// Move read messages into the secondary mbox.
 ///
 /// `noappend`, the default, places them at the *beginning* of mbox; `append`
-/// puts them at the end (spec 104579-104580). Neither loses the mail already
-/// there.
+/// puts them at the end (POSIX mailx, Internal Variables in mailx). Neither
+/// loses the mail already there.
 fn migrate_to_mbox(
     path: &str,
     store: &Store,

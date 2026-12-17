@@ -106,8 +106,8 @@ fn spool_is_writable() -> bool {
 #[test]
 fn diagnostics_go_to_stderr_not_stdout() {
     // #C3: every error arm used println!, so diagnostics landed on stdout.
-    // STDOUT (90997-90998) is reserved for the `-l` listing; STDERR
-    // (90999-91000) is "used only for diagnostic messages".
+    // STDOUT is reserved for the `-l` listing; STDERR is "used only for
+    // diagnostic messages".
     //
     // Too many operands fails the same way for every user, privileged or not,
     // so this needs no spool access.
@@ -162,8 +162,8 @@ fn install_list_remove_round_trip() {
 #[test]
 fn no_operand_replaces_from_stdin() {
     // #C2: `crontab` with no option and no file operand reads the new crontab
-    // from standard input (SYNOPSIS 90911, DESCRIPTION 90914-90917). It used
-    // to print a usage error and exit 1.
+    // from standard input (POSIX crontab, SYNOPSIS and DESCRIPTION). It used to
+    // print a usage error and exit 1.
     if !spool_is_writable() {
         eprintln!("skipping: crontab spool is not writable by this user");
         return;

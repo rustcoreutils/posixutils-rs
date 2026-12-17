@@ -278,13 +278,13 @@ fn gencat_two_messages_in_a_set_do_not_overrun_the_array() {
 /// A field separator is a *single* `<blank>`; any further blanks belong to the
 /// message text.
 ///
-/// POSIX gencat (98956-98957): "the fields of a message text source line are
-/// separated by a single <blank> character. Any other <blank> characters are
-/// considered to be part of the subsequent field." Indented message text — the
-/// usual shape of menu and usage strings — must therefore survive into the
-/// catalog. `split_field` skipped the whole run of blanks, silently
-/// left-trimming every such message; the `splitn(2, char::is_whitespace)` it
-/// replaced kept them.
+/// POSIX gencat, EXTENDED DESCRIPTION: "the fields of a message text source
+/// line are separated by a single <blank> character. Any other <blank>
+/// characters are considered to be part of the subsequent field." Indented
+/// message text — the usual shape of menu and usage strings — must therefore
+/// survive into the catalog. `split_field` skipped the whole run of blanks,
+/// silently left-trimming every such message; the
+/// `splitn(2, char::is_whitespace)` it replaced kept them.
 #[test]
 fn gencat_keeps_blanks_after_the_first_separator() {
     let temp = plib::tmp::TempDir::new().unwrap();

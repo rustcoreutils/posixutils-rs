@@ -55,7 +55,7 @@ struct Args {
 
 /// The destination used when none is named.
 ///
-/// POSIX 103086-103087: "If −d is not specified, and neither the LPDEST nor
+/// POSIX lp, OPTIONS (-d): "If −d is not specified, and neither the LPDEST nor
 /// PRINTER environment variable is set, an unspecified destination is used."
 /// The destination is unspecified, but one *is* used — declining to select any
 /// and failing is not conforming. This is the implementation-defined choice:
@@ -66,7 +66,7 @@ const DEFAULT_DESTINATION: &str = "ipp://localhost/printers/default";
 /// Choose the destination from the option and the two environment variables.
 ///
 /// Split from the environment lookup so the precedence rules are testable
-/// without mutating process-global state: 103087-103088 makes `-d` take
+/// without mutating process-global state: POSIX lp, OPTIONS, makes `-d` take
 /// precedence over `LPDEST`, which takes precedence over `PRINTER`.
 fn choose_destination(dest: Option<&str>, lpdest: Option<&str>, printer: Option<&str>) -> String {
     if let Some(dest) = dest {
@@ -224,8 +224,9 @@ fn send_print_job(
         ));
     }
 
-    // Extract job-id from response. POSIX 103065 mandates a unique request ID,
-    // so a response lacking job-id is an error rather than a fabricated "-0".
+    // Extract job-id from response. POSIX lp, DESCRIPTION, mandates a unique
+    // request ID, so a response lacking job-id is an error rather than a
+    // fabricated "-0".
     let job_id = response
         .attributes()
         .groups_of(DelimiterTag::JobAttributes)
@@ -510,10 +511,11 @@ mod tests {
         assert!(!recipient_is_safe("a>b"));
     }
 
-    /// 103086-103087: with no `-d` and neither variable set, "an unspecified
-    /// destination is used" — a destination *is* selected. Returning an error
-    /// instead, as this did, means no destination is used at all, so `lp file`
-    /// on a machine with a working default printer failed outright.
+    /// POSIX lp, OPTIONS (-d): with no `-d` and neither variable set, "an
+    /// unspecified destination is used" — a destination *is* selected.
+    /// Returning an error instead, as this did, means no destination is used at
+    /// all, so `lp file` on a machine with a working default printer failed
+    /// outright.
     #[test]
     fn no_destination_falls_back_to_the_default() {
         assert_eq!(choose_destination(None, None, None), DEFAULT_DESTINATION);
@@ -524,8 +526,8 @@ mod tests {
         );
     }
 
-    /// 103087-103088: "-d dest shall take precedence over LPDEST, which in turn
-    /// shall take precedence over PRINTER."
+    /// POSIX lp, OPTIONS: "-d dest shall take precedence over LPDEST, which in
+    /// turn shall take precedence over PRINTER."
     #[test]
     fn destination_precedence_is_d_then_lpdest_then_printer() {
         assert_eq!(

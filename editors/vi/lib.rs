@@ -12,6 +12,11 @@
 //! This library provides a complete vi editor implementation following
 //! the POSIX specification.
 
+// Print through `bytes::{print, println, eprintln}`, never the std macros:
+// they panic when a write fails, as it does to a pipe whose reader is gone.
+#![deny(clippy::print_stdout, clippy::print_stderr)]
+
+pub mod block;
 pub mod buffer;
 pub mod bytes;
 pub mod command;
@@ -41,7 +46,9 @@ pub use command::{
 pub use editor::{Editor, ExInsertMode, FindCommand, LastCommand};
 pub use error::{Result, ViError};
 pub use ex::{parse_ex_command, Address, AddressRange, ExCommand, ExResult};
-pub use file::{read_file, write_file, FileInfo, FileManager, WriteStats};
+pub use file::{
+    read_file, write_lines, Expect, FileInfo, FileManager, FileStamp, WriteFailed, WriteStats,
+};
 pub use input::{InputReader, Key};
 pub use mode::{enter_insert_mode, process_insert_key, InsertKind, InsertState, Mode};
 pub use options::Options;
@@ -53,7 +60,7 @@ pub use ui::{
     expand_for_display, string_width, truncate_to_width, Screen, StatusLine, Terminal,
     TerminalSize,
 };
-pub use undo::{Change, ChangeKind, UndoManager};
+pub use undo::{GroupKind, History, UndoReport};
 
 use std::io::IsTerminal;
 use std::process;
@@ -101,18 +108,20 @@ pub fn run_editor(invoked_as: InvokedAs, args: &[String]) -> i32 {
     // removed behind the user's back, however old: as in historical ex and
     // nvi, only recovering one removes it.
     signals::install_hangup_handlers();
+    signals::survive_write_failures();
+    ui::install_panic_hook();
 
     let mut opts = parse_args(invoked_as, args);
     let prog_name = invoked_as.name();
 
-    // -r with no file and no -t (94207-94209): every other option, EXINIT
+    // -r with no file and no -t (POSIX ex, OPTIONS): every other option, EXINIT
     // and .exrc are ignored; list what can be recovered and exit.
     if opts.recover && opts.files.is_empty() && opts.tag.is_none() {
         let recs = recover::list(&recover::default_base());
         if recs.is_empty() {
-            println!("No files to recover");
+            bytes::println("No files to recover");
         } else {
-            println!("Recoverable files:");
+            bytes::println("Recoverable files:");
             for r in &recs {
                 bytes::println(&format!(
                     "  {}",
@@ -123,7 +132,7 @@ pub fn run_editor(invoked_as: InvokedAs, args: &[String]) -> i32 {
         return 0;
     }
     if let Some(e) = &opts.error {
-        eprintln!("{}: {}", prog_name, e);
+        bytes::eprintln(&format!("{}: {}", prog_name, e));
         return 1;
     }
 
@@ -140,7 +149,7 @@ pub fn run_editor(invoked_as: InvokedAs, args: &[String]) -> i32 {
     let mut editor = match Editor::new(opts.start_in_ex_mode, opts.silent_mode) {
         Ok(e) => e,
         Err(e) => {
-            eprintln!("{}: failed to initialize: {}", prog_name, e);
+            bytes::eprintln(&format!("{}: failed to initialize: {}", prog_name, e));
             return 1;
         }
     };
@@ -158,31 +167,29 @@ pub fn run_editor(invoked_as: InvokedAs, args: &[String]) -> i32 {
     // Load startup configuration (EXINIT or $HOME/.exrc) before editing the
     // first file. POSIX: in silent/batch mode (-s, or non-terminal stdin),
     // EXINIT and .exrc are not consulted.
+    editor.set_prog(prog_name);
     if !opts.silent_mode {
-        if let Err(e) = editor.load_startup_config() {
-            eprintln!("{}: startup config: {}", prog_name, e);
-        }
-        // Continue anyway - don't fail on config errors
+        editor.load_startup_config();
     }
 
-    // The first file to edit (94432-94443): the tag's, else the first
-    // operand.  With -r each file is recovered the first time it is edited
-    // (94444-94451); the -c commands run in the first buffer loaded from a
-    // file that exists, before the tag's movement (94452-94459).
-    editor.set_initial_commands(prog_name, std::mem::take(&mut opts.commands));
+    // The first file to edit (POSIX ex, Initialization in ex and vi): the
+    // tag's, else the first operand.  With -r each file is recovered the first
+    // time it is edited; the -c commands run in the first buffer loaded from a
+    // file that exists, before the tag's movement.
+    editor.set_initial_commands(std::mem::take(&mut opts.commands));
     if opts.recover {
         editor.recover_on_first_edit(&opts.files, opts.tag.is_some());
     }
     if let Some(tag) = &opts.tag {
-        // A tag that cannot be found is a diagnostic, as for `:tag`;
-        // editing goes on.
+        // A tag that cannot be found is an error, as for `:tag`; on a
+        // terminal, editing goes on.
         if let Err(e) = editor.tag(tag) {
-            eprintln!("{}: {}", prog_name, e);
+            editor.startup_error(&e.to_string());
         }
         editor.set_args_after_tag(&opts.files);
     } else if !opts.files.is_empty() {
         if let Err(e) = editor.open_files(opts.files) {
-            eprintln!("{}: {}", prog_name, e);
+            bytes::eprintln(&format!("{}: {}", prog_name, e));
             return 1;
         }
     }
@@ -191,7 +198,7 @@ pub fn run_editor(invoked_as: InvokedAs, args: &[String]) -> i32 {
     match editor.run() {
         Ok(code) => code,
         Err(e) => {
-            eprintln!("{}: {}", prog_name, e);
+            bytes::eprintln(&format!("{}: {}", prog_name, e));
             1
         }
     }
@@ -205,7 +212,7 @@ struct EditorOptions {
     silent_mode: bool,
     /// Read-only mode (-R).
     readonly: bool,
-    /// Initial commands to execute (-c or +command), in order (94196-94197).
+    /// Initial commands to execute (-c or +command), in order.
     commands: Vec<String>,
     /// Recover a previously-preserved buffer (-r).
     recover: bool,
@@ -215,17 +222,17 @@ struct EditorOptions {
     window: Option<usize>,
     /// Files to edit.
     files: Vec<String>,
-    /// The first command-line error, reported unless `-r` lists (which
-    /// ignores every other option, 94207-94209).
+    /// The first command-line error, reported unless `-r` lists (which ignores
+    /// every other option).
     error: Option<String>,
 }
 
-/// Parse the command line as XBD 12.2 utility syntax (ex 94191-94192):
-/// options may be grouped (`-sR`), an option-argument attached (`-c1p`,
-/// `-w5`) or separate, `--` ends the options, and so does the first
-/// operand.  `+command` is `-c command` (`+` may delimit an option, and
-/// `+` alone goes to the last line), and `-`, whose meaning is
-/// unspecified, is the historical `-s`.
+/// Parse the command line as XBD 12.2 Utility Syntax Guidelines (POSIX ex):
+/// options may be grouped (`-sR`), an option-argument attached (`-c1p`, `-w5`)
+/// or separate, `--` ends the options, and so does the first operand.
+/// `+command` is `-c command` (`+` may delimit an option, and `+` alone goes to
+/// the last line), and `-`, whose meaning is unspecified, is the historical
+/// `-s`.
 fn parse_args(invoked_as: InvokedAs, args: &[String]) -> EditorOptions {
     let mut opts = EditorOptions {
         start_in_ex_mode: invoked_as == InvokedAs::Ex,
@@ -251,8 +258,12 @@ fn parse_args(invoked_as: InvokedAs, args: &[String]) -> EditorOptions {
                 break;
             }
             "--version" => {
-                println!("{} {}", env!("CARGO_PKG_NAME"), env!("CARGO_PKG_VERSION"));
-                println!("{}", env!("CARGO_PKG_DESCRIPTION"));
+                bytes::println(&format!(
+                    "{} {}",
+                    env!("CARGO_PKG_NAME"),
+                    env!("CARGO_PKG_VERSION")
+                ));
+                bytes::println(env!("CARGO_PKG_DESCRIPTION"));
                 process::exit(0);
             }
             "--help" => {
@@ -294,7 +305,7 @@ fn parse_args(invoked_as: InvokedAs, args: &[String]) -> EditorOptions {
                             };
                             match c {
                                 'c' => opts.commands.push(value),
-                                // 94223-94224: one -t only.
+                                // POSIX ex, OPTIONS: one -t only.
                                 't' if opts.tag.is_some() => {
                                     fail(&mut opts, "only one -t option is allowed".to_string())
                                 }
@@ -327,41 +338,44 @@ fn print_usage(program: &str, invoked_as: InvokedAs) {
         "vi"
     };
 
-    println!("Usage: {} [options] [file...]", program);
-    println!();
-    println!("{}", env!("CARGO_PKG_DESCRIPTION"));
-    println!();
-    println!("Options:");
-    println!("  -R              Read-only mode");
-    println!("  -c command      Execute command after opening");
-    println!("  -r [file...]    Recover files; with no file, list recoverable ones");
-    println!("  -t tagstring    Edit the file containing tagstring");
-    println!("  -w size         Set the window option");
-    println!("  +command        Same as -c command");
+    bytes::println(&format!("Usage: {} [options] [file...]", program));
+    bytes::println("");
+    bytes::println(env!("CARGO_PKG_DESCRIPTION"));
+    bytes::println("");
+    bytes::println("Options:");
+    bytes::println("  -R              Read-only mode");
+    bytes::println("  -c command      Execute command after opening");
+    bytes::println("  -r [file...]    Recover files; with no file, list recoverable ones");
+    bytes::println("  -t tagstring    Edit the file containing tagstring");
+    bytes::println("  -w size         Set the window option");
+    bytes::println("  +command        Same as -c command");
 
     if invoked_as == InvokedAs::Ex {
-        println!("  -s              Silent (batch) mode");
-        println!("  -v              Start in visual mode");
+        bytes::println("  -s              Silent (batch) mode");
+        bytes::println("  -v              Start in visual mode");
     }
 
-    println!("  --version       Print version information");
-    println!("  --help, -h      Print this help message");
-    println!();
+    bytes::println("  --version       Print version information");
+    bytes::println("  --help, -h      Print this help message");
+    bytes::println("");
 
     if invoked_as == InvokedAs::Ex {
-        println!("In {} mode, enter commands at the ':' prompt.", name);
-        println!("Use 'visual' or 'vi' command to enter visual mode.");
+        bytes::println(&format!(
+            "In {} mode, enter commands at the ':' prompt.",
+            name
+        ));
+        bytes::println("Use 'visual' or 'vi' command to enter visual mode.");
     } else {
-        println!("While editing:");
-        println!("  :q              Quit");
-        println!("  :w              Write file");
-        println!("  :wq             Write and quit");
-        println!("  :q!             Quit without saving");
-        println!("  i               Enter insert mode");
-        println!("  ESC             Return to command mode");
-        println!("  /pattern        Search forward");
-        println!("  ?pattern        Search backward");
-        println!("  Q               Enter ex mode");
-        println!("  :help           Show help");
+        bytes::println("While editing:");
+        bytes::println("  :q              Quit");
+        bytes::println("  :w              Write file");
+        bytes::println("  :wq             Write and quit");
+        bytes::println("  :q!             Quit without saving");
+        bytes::println("  i               Enter insert mode");
+        bytes::println("  ESC             Return to command mode");
+        bytes::println("  /pattern        Search forward");
+        bytes::println("  ?pattern        Search backward");
+        bytes::println("  Q               Enter ex mode");
+        bytes::println("  :help           Show help");
     }
 }

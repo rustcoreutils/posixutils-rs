@@ -7,7 +7,7 @@
 // SPDX-License-Identifier: MIT
 //
 
-//! The ex command line (POSIX 94542-94646): `|` between commands,
+//! The ex command line (POSIX ex, Command Line Parsing): `|` between commands,
 //! abbreviated names, `"` comments, flags and counts after commands, and
 //! escaped delimiters in `s` and `g`.
 
@@ -42,8 +42,8 @@ fn test_escaped_vertical_line_is_literal() {
 
 #[test]
 fn test_append_text_after_vertical_line() {
-    // POSIX 94640-94642: a, c and i ended by `|` take the rest of the line as
-    // their text.
+    // POSIX ex, Command Line Parsing: a, c and i ended by `|` take the rest of
+    // the line as their text.
     assert_eq!(ok("a\nb\n", "1a|new\n%p\nq!\n"), "a\nnew\nb\n");
 }
 
@@ -90,13 +90,14 @@ fn test_counts_and_flags_after_commands() {
 
 #[test]
 fn test_number_format() {
-    // POSIX 95236: "%6d" and two blanks.
+    // POSIX ex `print`: "%6d" and two blanks.
     assert_eq!(ok(ABCD, "1,2nu\nq!\n"), "     1  a\n     2  b\n");
 }
 
 #[test]
 fn test_implied_print_remembers_flags() {
-    // POSIX 94561-94564: the last #, p and l flags apply to the implied print.
+    // POSIX ex, Command Line Parsing: the last #, p and l flags apply to the
+    // implied print.
     assert_eq!(ok(ABCD, "1nu\n2\nq!\n"), "     1  a\n     2  b\n");
 }
 
@@ -112,7 +113,7 @@ fn test_escaped_delimiter_in_substitute_and_global() {
 fn test_initial_command_is_one_command_line() {
     // `|` separates the commands of a -c command line (and of EXINIT, which
     // runs through the same path but is skipped when stdin is not a
-    // terminal, 94234) by the usual rules: a `map` keeps its ^V-quoted `|`.
+    // terminal) by the usual rules: a `map` keeps its ^V-quoted `|`.
     use plib::testing::get_binary_path;
     use std::io::Write;
     use std::process::{Command, Stdio};
@@ -155,8 +156,8 @@ fn test_huge_count_is_an_error_not_a_panic() {
 
 #[test]
 fn test_shift_count_is_lines_and_repeats_are_width() {
-    // POSIX 95628-95649: `>>` is two shiftwidths; the count is lines.
-    assert_eq!(ok("a\nb\nc\n", "set sw=4\n1>>\n1p\nq!\n"), "        a\n");
+    // POSIX ex `>`: `>>` is two shiftwidths; the count is lines.
+    assert_eq!(ok("a\nb\nc\n", "set sw=4\n1>>\n1p\nq!\n"), "\ta\n");
     assert_eq!(
         ok("a\nb\nc\n", "set sw=4\n1> 2\n%p\nq!\n"),
         "    a\n    b\nc\n"
@@ -167,7 +168,7 @@ fn test_shift_count_is_lines_and_repeats_are_width() {
 
 #[test]
 fn test_count_starts_at_the_last_address() {
-    // POSIX 94785-94788: `1,2d 2` is lines 2-3.
+    // POSIX ex, Command Descriptions: `1,2d 2` is lines 2-3.
     assert_eq!(ok(ABCD, "1,2d 2\n%p\nq!\n"), "a\nd\n");
     assert_eq!(ok(ABCD, "1,2p 2\nq!\n"), "b\nc\n");
 }

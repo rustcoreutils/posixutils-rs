@@ -12,11 +12,11 @@
 /// Round `byte_offset` down to the nearest character boundary, clamping to the
 /// end of `content`.
 ///
-/// This is the primitive the cursor model was missing.  Normalising a column
-/// with a bare `min()` lowers an out-of-range offset but leaves an in-range
-/// one alone, so a mid-character offset stayed representable and the next
-/// slice panicked.  (`str::floor_char_boundary` is still unstable in the
-/// Rust version this crate targets.)
+/// The cursor model normalises columns with this.  A bare `min()` lowers an
+/// out-of-range offset but leaves an in-range one alone, so a mid-character
+/// offset would stay representable and the next slice would panic.
+/// (`str::floor_char_boundary` is still unstable in the Rust version this
+/// crate targets.)
 pub fn floor_char_boundary(content: &str, byte_offset: usize) -> usize {
     let mut offset = byte_offset.min(content.len());
     while offset > 0 && !content.is_char_boundary(offset) {
@@ -118,10 +118,10 @@ pub fn display_col(content: &str, byte_offset: usize, tabstop: usize) -> usize {
 /// Render an indent of `width` display columns as tabs followed by spaces.
 ///
 /// This is the form POSIX prescribes for autoindent (ex `autoindent`,
-/// 95739-95741: "using first as many <tab> characters as possible, as
+/// "using first as many <tab> characters as possible, as
 /// determined by the editor option tabstop, and then using <space>
 /// characters"), and it is permitted when shifting, where leading blanks may be
-/// "changed into other <blank> characters" (95631).
+/// "changed into other <blank> characters".
 pub fn render_indent(width: usize, tabstop: usize) -> String {
     let ts = tabstop.max(1);
     let tabs = width / ts;
@@ -210,6 +210,23 @@ impl Line {
     /// Byte offset of the character before the one at `offset`.
     pub fn prev_char_offset(&self, offset: usize) -> Option<usize> {
         prev_char_boundary(&self.content, offset)
+    }
+
+    /// The byte offset `n` characters on from `offset`, or the line's end if
+    /// there are fewer.
+    pub fn chars_forward(&self, offset: usize, n: usize) -> usize {
+        let rest = self.content.get(offset..).unwrap_or_default();
+        offset + rest.char_indices().nth(n).map_or(rest.len(), |(i, _)| i)
+    }
+
+    /// The byte offset `n` characters back from `offset`, or 0 if there are
+    /// fewer.
+    pub fn chars_back(&self, offset: usize, n: usize) -> usize {
+        let before = &self.content[..offset.min(self.content.len())];
+        match n {
+            0 => before.len(),
+            n => before.char_indices().rev().nth(n - 1).map_or(0, |(i, _)| i),
+        }
     }
 
     /// Get the byte offset of the last character, or 0 if empty.
@@ -380,8 +397,13 @@ impl Default for Line {
 }
 
 impl From<String> for Line {
-    fn from(s: String) -> Self {
-        Line::from_string_trimmed(&s)
+    /// The string becomes the line, without a copy.
+    fn from(mut s: String) -> Self {
+        if s.ends_with('\n') {
+            s.pop();
+        }
+        debug_assert!(!s.contains('\n'), "a Line holds no newline");
+        Self { content: s }
     }
 }
 

@@ -9,7 +9,7 @@
 // Order-sensitive link-line reconstruction.
 //
 // c17 departs from XBD 12.2 to say the order of -L, -l, -R and the pathname
-// operands is significant (c17.md 87866-87867):
+// operands is significant (POSIX c17, OPTIONS):
 //
 //     "A library shall be searched when its name is encountered"
 //
@@ -50,9 +50,10 @@ pub enum LinkArg {
     Flag(String),
 }
 
-/// The libraries `-l` is required to find, c17.md 88057-88093.
+/// The libraries `-l` is required to find, POSIX c17, EXTENDED DESCRIPTION,
+/// Standard Libraries.
 ///
-/// The obligation is stronger than "forward the name and hope": 88089-88093
+/// The obligation is stronger than "forward the name and hope": that section
 /// says these *shall be found* when named, and that — except for the shared C
 /// library — they "need not exist as regular files". A conforming
 /// implementation therefore has to satisfy `-l xnet` on a system that puts the
@@ -62,7 +63,7 @@ pub const POSIX_STANDARD_LIBRARIES: &[&str] = &["c", "l", "m", "pthread", "rt", 
 
 /// The file forms a library can take, in the order worth probing.
 ///
-/// `.so` and `.a` are the two POSIX names (88924-88929). `.dylib` is
+/// `.so` and `.a` are the two POSIX names (c17, OPTIONS, -l). `.dylib` is
 /// macOS's shared form and `.tbd` its SDK link-time stub, both of which the
 /// linker resolves for `-l<name>`; a user who puts one in a `-L` directory has
 /// supplied that library, and probing only the POSIX pair would drop the `-l`
@@ -82,16 +83,16 @@ const LIBRARY_SUFFIXES: &[&str] = &["so", "a", "dylib", "tbd"];
 /// mechanism: on the platforms where these come up missing, the interfaces are
 /// in the C library, which the host driver links unconditionally.
 ///
-/// `lib_paths` is the `-L` directories seen *before* this `-l`, per 88925-88929
-/// — a later `-L` cannot satisfy an earlier `-l`.
+/// `lib_paths` is the `-L` directories seen *before* this `-l`, per c17,
+/// OPTIONS, -l — a later `-L` cannot satisfy an earlier `-l`.
 pub fn drop_standard_library(name: &str, lib_paths: &[String]) -> bool {
-    // 88090-88091 exempts one of the seven: "except for the shared library
-    // version of the c library, need not exist as regular files". libc is the
-    // one that does exist, so `-l c` is always forwarded and never decided by
-    // a probe. That matters on macOS, where none of the seven can be found as
-    // a file at all -- /usr/lib/libc.dylib has not been on disk since the
-    // dyld shared cache, only an SDK `.tbd` stub the driver resolves itself --
-    // so probing would have dropped even this one.
+    // The Standard Libraries section exempts one of the seven: "except for the
+    // shared library version of the c library, need not exist as regular
+    // files". libc is the one that does exist, so `-l c` is always forwarded
+    // and never decided by a probe. That matters on macOS, where none of the
+    // seven can be found as a file at all -- /usr/lib/libc.dylib has not been
+    // on disk since the dyld shared cache, only an SDK `.tbd` stub the driver
+    // resolves itself -- so probing would have dropped even this one.
     if name == "c" {
         return false;
     }
@@ -310,9 +311,9 @@ mod tests {
         assert!(!drop_standard_library("stdc++", &[]));
     }
 
-    /// 88090-88091 exempts libc from "need not exist as regular files": it is
-    /// the one of the seven the spec says does exist, so `-l c` is forwarded
-    /// unconditionally and never decided by a probe.
+    /// The Standard Libraries section exempts libc from "need not exist as
+    /// regular files": it is the one of the seven the spec says does exist, so
+    /// `-l c` is forwarded unconditionally and never decided by a probe.
     ///
     /// Asserted as the rule rather than by probing, because the probe is
     /// exactly what gets this wrong. On macOS none of the seven can be found

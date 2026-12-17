@@ -15,9 +15,7 @@
 //! - Cursor positioning based on insert kind
 
 use super::mode::InsertKind;
-use crate::buffer::{
-    char_index_at_byte, display_col, leading_blank_width, render_indent, Buffer, Position,
-};
+use crate::buffer::{display_col, leading_blank_width, render_indent, Buffer, Position, Range};
 use crate::error::{Result, ViError};
 use crate::input::Key;
 use crate::options::Options;
@@ -40,55 +38,57 @@ pub struct InsertState {
     /// it was entered literally after a `^V`.
     ///
     /// Abbreviation matching needs both. POSIX scopes the check to "the text
-    /// input entered during this command" (94872-94873), which `inserted_text`
-    /// already is, and excludes characters escaped by a `^V` (94870-94871),
+    /// input entered during this command" (POSIX ex `abbreviate`), which
+    /// `inserted_text` already is, and excludes characters escaped by a `^V`,
     /// which it does not record.
     pub input_log: Vec<(char, bool)>,
     /// Count for repeating insert.
     pub count: usize,
-    /// The terminal's `stty erase` character, when it differs from `^H` (#V12).
+    /// The terminal's `stty erase` character, when it differs from `^H`.
     pub erase_char: Option<char>,
-    /// The terminal's `stty kill` character, when it differs from `^U` (#V12).
+    /// The terminal's `stty kill` character, when it differs from `^U`.
     pub kill_char: Option<char>,
-    /// Text inserted by the *previous* insert session, which a NUL re-inserts
-    /// (#V15).
+    /// Text inserted by the *previous* insert session, which a NUL re-inserts.
     pub previous_insert: String,
-    /// A `^V`/`^Q` was entered and the next key is taken literally (#V23).
+    /// A `^V`/`^Q` was entered and the next key is taken literally.
     ///
     /// Lives here rather than on `Editor` so it dies with the insert session:
     /// a pending literal must not survive an ESC.
     pub pending_literal: bool,
-    /// Byte length of the autoindent prefix on the current input line (#V25).
+    /// Byte length of the autoindent prefix on the current input line.
     ///
-    /// These are the only characters `^D` may erase (121698-121702), and
-    /// distinguishing them from user-typed blanks is what makes `^D`'s
-    /// precondition (121772-121776) checkable at all.
+    /// These are the only characters `^D` may erase (POSIX vi, Input Mode
+    /// Commands), and distinguishing them from user-typed blanks is what makes
+    /// `^D`'s precondition checkable at all.
     pub ai_len: usize,
     /// The indent that the current input line's autoindent level was derived
     /// from.
     ///
     /// `^^D` discards the current line's indent but requires "the autoindent
     /// level for the next input line [to] be derived from the same line from
-    /// which the autoindent level for the current input line was derived"
-    /// (121779-121780) — so this survives the erase while `ai_len` does not.
+    /// which the autoindent level for the current input line was derived" — so
+    /// this survives the erase while `ai_len` does not.
     pub ai_source_indent: String,
     /// Whether the current line was newly created during this insert session.
     ///
-    /// On ESC, autoindent characters on such a line are deleted if nothing
-    /// else was typed there (121912-121913). Pre-existing lines are untouched.
+    /// On ESC, autoindent characters on such a line are deleted if nothing else
+    /// was typed there (POSIX vi `<ESC>` in input mode). Pre-existing lines are
+    /// untouched.
     pub ai_line_is_new: bool,
-    /// The last text-input character, for `^D`'s `'0'`/`'^'` prefix test
-    /// (121777-121778). Tracked explicitly rather than sniffed out of
-    /// `inserted_text`, which would misread a `0` typed on a previous line.
+    /// The last text-input character, for `^D`'s `'0'`/`'^'` prefix test.
+    /// Tracked explicitly rather than sniffed out of `inserted_text`, which
+    /// would misread a `0` typed on a previous line.
     pub last_input_char: Option<char>,
     /// The line the session types on, numbered when it began, and its text
-    /// then: the session's undo record is that line against the lines it
-    /// has become.
+    /// then.
     pub first_line: usize,
     pub orig_line: String,
     /// For `R`: per character typed, the character it overwrote, so an
     /// erase puts it back (`None`: it was added past the end).
     pub overwritten: Vec<Option<char>>,
+    /// Why the session's ending could not do all it was to -- the copies a
+    /// count asked for -- for the editor to report once it has ended.
+    pub failure: Option<ViError>,
 }
 
 impl InsertState {
@@ -112,21 +112,21 @@ impl InsertState {
             first_line: start_pos.line,
             orig_line: String::new(),
             overwritten: Vec::new(),
+            failure: None,
         }
     }
 
-    /// The `count - 1` copies of the input a count adds: each on a line of
-    /// its own for `o` and `O` (121425-121427), which starts with the same
-    /// autoindent as the line the command opened (121501-121502) -- all
-    /// that line held when the session began.
-    fn extra_copies(&self) -> String {
+    /// The `count - 1` copies of the input a count adds: each on a line of its
+    /// own for `o` and `O`, which starts with the same autoindent as the line
+    /// the command opened -- all that line held when the session began.
+    fn extra_copies(&self) -> Result<String> {
         let prefix = if matches!(self.kind, InsertKind::OpenBelow | InsertKind::OpenAbove) {
             format!("\n{}", self.orig_line)
         } else {
             String::new()
         };
         let one = prefix + &self.inserted_text;
-        one.repeat(self.count.saturating_sub(1))
+        crate::buffer::repeat::repeat(&one, self.count.saturating_sub(1))
     }
 
     /// Set return column for append operations.
@@ -145,9 +145,9 @@ pub fn enter_insert_mode(
     let pos = buffer.cursor();
     let mut state = InsertState::new(kind, pos, 1);
 
-    // `o`/`O` create a line, so with autoindent set it is "preceded by the
-    // same number of autoindent characters found on the line from which the
-    // command was executed" (121501-121502).
+    // `o`/`O` create a line, so with autoindent set it is "preceded by the same
+    // number of autoindent characters found on the line from which the command
+    // was executed" (POSIX vi).
     let source_indent = buffer
         .line(pos.line)
         .map(|l| {
@@ -164,17 +164,9 @@ pub fn enter_insert_mode(
             // 'a' - Append after cursor
             if let Some(line) = buffer.line(pos.line) {
                 if !line.is_empty() {
-                    let content = line.content();
-                    let chars: Vec<(usize, char)> = content.char_indices().collect();
-                    let idx = char_index_at_byte(content, pos.column);
-
-                    // Move one position forward if not at end
-                    if idx + 1 < chars.len() {
-                        buffer.set_column_for_insert(chars[idx + 1].0);
-                    } else {
-                        // At end of line, put cursor after last char
-                        buffer.set_column_for_insert(content.len());
-                    }
+                    // After the cursor's character: the next, or the end.
+                    let after = line.next_char_offset(pos.column).unwrap_or(line.len());
+                    buffer.set_column_for_insert(after);
                     state.return_column = Some(pos.column);
                 }
             }
@@ -214,15 +206,13 @@ pub fn enter_insert_mode(
         }
     }
 
-    // Re-anchor to where text will actually be typed (#V27).
+    // Re-anchor to where text will actually be typed.
     //
     // `start_pos` was captured before the match, i.e. before the cursor was
-    // repositioned, so it was only correct for `i` (and `c`/`s`, which do not
-    // move here). For `a`, `I`, `A`, `o` and `O` it named the pre-command
-    // cursor, and both consumers -- the undo record in `handle_insert_key` and
-    // the `^U` floor in `delete_to_line_start` -- then worked from the wrong
-    // column. `A` was the worst case: `Axy<ESC>u` on "base" removed two
-    // characters from column 0 and left "sexy".
+    // repositioned, so it is only correct for `i` (and `c`/`s`, which do not
+    // move here). For `a`, `I`, `A`, `o` and `O` it names the pre-command
+    // cursor, and its consumers -- the undo record and the `^U` floor in
+    // `delete_to_line_start` -- need the column typing starts at.
     state.start_pos = buffer.cursor();
     state.first_line = state.start_pos.line;
     state.orig_line = buffer
@@ -242,21 +232,20 @@ pub fn process_insert_key(
     opts: &Options,
 ) -> Result<bool> {
     // A pending ^V/^Q consumes this key literally, before any special meaning
-    // is consulted (POSIX 121870-121872).
+    // is consulted (POSIX vi `^V` in input mode).
     if state.pending_literal {
         state.pending_literal = false;
         // "If a <control>-V or <control>-Q is entered before a <control>-J or
         // <newline>, the <control>-V or <control>-Q character shall be
-        // discarded, and the <control>-J or <newline> shall behave as
-        // described in the <newline> command character" (121875-121877).
+        // discarded, and the <control>-J or <newline> shall behave as described
+        // in the <newline> command character".
         if matches!(key, Key::Enter | Key::Ctrl('j')) {
             insert_newline(buffer, state, opts);
             return Ok(false);
         }
         // Route through insert_char so `inserted_text` records the literal and
         // both '.' repeat and the insert-session undo entry pick it up. The
-        // `escaped` flag is what keeps it out of an abbreviation match
-        // (94870-94871).
+        // `escaped` flag is what keeps it out of an abbreviation match.
         if let Some(c) = key.literal_char() {
             insert_char_escaped(buffer, c, state, true);
         }
@@ -266,11 +255,11 @@ pub fn process_insert_key(
     match key {
         Key::Escape => {
             // Exit insert mode
-            finalize_insert(buffer, state);
+            state.failure = finalize_insert(buffer, state).err();
             return Ok(true);
         }
-        // A NUL re-inserts the text from the previous insert session (#V15).
-        // The reader maps byte 0 to Ctrl('@'), not Char('\0').
+        // A NUL re-inserts the text from the previous insert session. The
+        // reader maps byte 0 to Ctrl('@'), not Char('\0').
         Key::Ctrl('@') => {
             let previous = state.previous_insert.clone();
             for c in previous.chars() {
@@ -281,8 +270,8 @@ pub fn process_insert_key(
                 }
             }
         }
-        // Honor the terminal's configured erase/kill characters as well as the
-        // hardcoded ^H/^U, which only ever covered the common case (#V12).
+        // Honor the terminal's configured erase/kill characters as well as
+        // ^H/^U.
         Key::Char(c) if Some(c) == state.erase_char => {
             delete_char_before(buffer, state)?;
         }
@@ -320,15 +309,14 @@ pub fn process_insert_key(
             // Shift line left (dedent)
             erase_autoindent(buffer, state, opts);
         }
-        // ^V, and its synonym ^Q (121874), take the next character literally.
-        // Nothing enters the buffer here, so the current line and column are
-        // unchanged (121882-121883).
+        // ^V, and its synonym ^Q, take the next character literally. Nothing
+        // enters the buffer here, so the current line and column are unchanged.
         Key::Ctrl('v') | Key::Ctrl('q') => {
             state.pending_literal = true;
         }
         Key::Ctrl('[') => {
             // Also escape
-            finalize_insert(buffer, state);
+            state.failure = finalize_insert(buffer, state).err();
             return Ok(true);
         }
         _ => {
@@ -340,10 +328,10 @@ pub fn process_insert_key(
 }
 
 /// Write the autoindent prefix onto the (empty) current line and park the
-/// cursor after it, recording how much of the line is autoindent (#V25).
+/// cursor after it, recording how much of the line is autoindent.
 ///
 /// The prefix is re-rendered as tabs-then-spaces per the ex `autoindent`
-/// option (95739-95741). Does nothing when autoindent is unset.
+/// option. Does nothing when autoindent is unset.
 fn apply_autoindent(
     buffer: &mut Buffer,
     state: &mut InsertState,
@@ -366,10 +354,10 @@ fn apply_autoindent(
     state.ai_len = indent.len();
 }
 
-/// The leading blanks of the cursor's line, before the cursor: the indent
-/// of the line a <newline> typed now ends, which the next line takes
-/// (95745-95749) -- whether autoindent put it there or the line already had
-/// it (`A` on an indented line).
+/// The leading blanks of the cursor's line, before the cursor: the indent of
+/// the line a <newline> typed now ends, which the next line takes (POSIX ex
+/// `autoindent`) -- whether autoindent put it there or the line already had it
+/// (`A` on an indented line).
 fn indent_before_cursor(buffer: &Buffer) -> String {
     let pos = buffer.cursor();
     buffer
@@ -417,9 +405,9 @@ fn erase_floor(buffer: &Buffer, state: &InsertState) -> usize {
     }
 }
 
-/// Erase the input character before the cursor on this line, putting back
-/// the character an `R` overwrote with it.  `false` if there is none: input
-/// before where it began is not the session's to erase (121802).
+/// Erase the input character before the cursor on this line, putting back the
+/// character an `R` overwrote with it.  `false` if there is none: input before
+/// where it began is not the session's to erase.
 fn erase_one(buffer: &mut Buffer, state: &mut InsertState) -> bool {
     if buffer.cursor().column <= erase_floor(buffer, state) {
         return false;
@@ -466,12 +454,7 @@ fn delete_char_before(buffer: &mut Buffer, state: &mut InsertState) -> Result<()
                 .line(pos.line - 1)
                 .ok_or(ViError::InvalidLine(pos.line - 1))?;
             let join_col = prev_line.len();
-            // join_lines joins line_num with the line after it
-            // We want to join current line with previous, so we join pos.line - 1 with pos.line
-            // But the function removes line at line_num (0-indexed becomes line_num after 1-index conversion)
-            // Actually re-read: join_lines(line_num) joins line_num with next
-            // So we need to call with pos.line - 1 to join previous with current
-            buffer.join_lines(pos.line - 1, false)?;
+            buffer.join_with_next(pos.line - 1)?;
             buffer.set_line(pos.line - 1);
             buffer.set_column(join_col);
 
@@ -499,39 +482,24 @@ fn delete_word_before(buffer: &mut Buffer, state: &mut InsertState) {
         Some(l) => l,
         None => return,
     };
-    let content = line.content().to_string();
-
-    // Find start of word before cursor
-    let chars: Vec<(usize, char)> = content[..pos.column].char_indices().collect();
-    if chars.is_empty() {
-        return;
-    }
-
-    let mut idx = chars.len() - 1;
-
-    // Skip trailing blanks
-    while idx > 0 && (chars[idx].1 == ' ' || chars[idx].1 == '\t') {
-        idx -= 1;
-    }
-
-    // Skip word characters
-    let is_word = chars[idx].1.is_alphanumeric() || chars[idx].1 == '_';
-    while idx > 0 {
-        let prev = chars[idx - 1].1;
-        if is_word && !(prev.is_alphanumeric() || prev == '_') {
-            break;
+    // The word before the cursor, and the blanks after it: scanned back from
+    // the cursor only as far as the word goes.
+    let before = &line.content()[..pos.column];
+    let blank = |c: char| c == ' ' || c == '\t';
+    let word = |c: char| c.is_alphanumeric() || c == '_';
+    let mut start = 0;
+    if let Some((b, c)) = before.char_indices().rev().find(|&(_, c)| !blank(c)) {
+        start = b;
+        for (b, d) in before[..b].char_indices().rev() {
+            if word(c) != word(d) || blank(d) {
+                break;
+            }
+            start = b;
         }
-        if !is_word && (prev.is_alphanumeric() || prev == '_' || prev == ' ' || prev == '\t') {
-            break;
-        }
-        idx -= 1;
     }
 
-    // `delete_char_before` removes one *character*, so the loop bound has to
-    // be a character count.  The byte distance back to `chars[idx].0`, which
-    // this used before, over-deletes on multi-byte text and can run off the
-    // line.
-    let delete_count = chars.len() - idx;
+    // A character count: `erase_one` removes one character.
+    let delete_count = before[start..].chars().count();
 
     // Erase the characters, one at a time so an `R` gets each original
     // back, and never past where input began.  `set_column_for_insert`, not
@@ -576,8 +544,8 @@ fn delete_to_line_start(buffer: &mut Buffer, state: &mut InsertState) {
 
 /// Insert a newline, carrying the autoindent onto the new line.
 fn insert_newline(buffer: &mut Buffer, state: &mut InsertState, opts: &Options) {
-    // "If there are no characters other than autoindent characters on the
-    // line, all characters on the line shall be discarded" (121819-121820).
+    // "If there are no characters other than autoindent characters on the line,
+    // all characters on the line shall be discarded".
     let line_num = buffer.cursor().line;
     let typed_indent = indent_before_cursor(buffer);
     let only_autoindent = state.ai_len > 0
@@ -590,7 +558,7 @@ fn insert_newline(buffer: &mut Buffer, state: &mut InsertState, opts: &Options) 
     }
 
     // The indent the *next* line derives from. Normally the line just
-    // terminated; after `^^D` the source is preserved instead (121779-121780).
+    // terminated; after `^^D` the source is preserved instead.
     let source = if state.ai_source_indent.is_empty() || state.ai_len > 0 {
         if typed_indent.is_empty() {
             state.ai_source_indent.clone()
@@ -605,20 +573,17 @@ fn insert_newline(buffer: &mut Buffer, state: &mut InsertState, opts: &Options) 
     push_input(state, '\n', false);
     state.last_input_char = None;
 
-    // 121826-121827: the new line gets an autoindent prefix.
+    // The new line gets an autoindent prefix.
     apply_autoindent(buffer, state, opts, &source);
 }
 
 /// Insert blanks at the cursor up to the next shiftwidth boundary (Ctrl-T).
 ///
-/// POSIX 121843-121847: "Behave as if the user entered the minimum number of
-/// <blank> characters necessary to move the cursor forward to the column
-/// position after the next shiftwidth boundary", with the resulting column
-/// being `column + shiftwidth - ((column - 1) % shiftwidth)`.
-///
-/// The previous implementation inserted exactly one tab at *column 0* and
-/// never touched `state.inserted_text`, so it indented the wrong place by the
-/// wrong amount and `.`-repeat and undo both lost it (#V24).
+/// POSIX vi `^T`: "Behave as if the user entered the minimum number of <blank>
+/// characters necessary to move the cursor forward to the column position after
+/// the next shiftwidth boundary", with the resulting column being
+/// `column + shiftwidth - ((column - 1) % shiftwidth)`. The blanks go through
+/// `state.inserted_text`, so `.`-repeat and undo see them.
 fn indent_line(buffer: &mut Buffer, state: &mut InsertState, opts: &Options) {
     let sw = opts.shiftwidth.max(1);
     let ts = opts.tabstop.max(1);
@@ -650,28 +615,26 @@ fn indent_line(buffer: &mut Buffer, state: &mut InsertState, opts: &Options) {
     }
 }
 
-/// Erase autoindent characters (Ctrl-D), per POSIX 121767-121788.
+/// Erase autoindent characters (Ctrl-D), per POSIX vi `^D` in input mode.
 ///
 /// `^D` is defined **entirely** in terms of autoindent characters, which is why
-/// it depends on #V25. The previous implementation was the wrong model on all
-/// three counts the spec specifies:
+/// it depends on `ai_len`. The spec fixes three things:
 ///
 ///   1. *Precondition.* `^D` applies only when the cursor follows autoindent
 ///      characters, optionally plus one typed `'0'` or `'^'`. Otherwise it
-///      "shall have no special meaning" (121776) — i.e. the character is
-///      appended like any other input character — or is discarded in column 1
-///      (121774-121775). The old code had no precondition at all.
-///   2. *Target.* `^D` erases backwards from the **cursor**. The old code did
-///      an unconditional `set_column(0)` and deleted there, which is a `<<`.
-///   3. *Units.* Shiftwidth boundaries in display columns, not a hardcoded
+///      "shall have no special meaning" — i.e. the character is appended like
+///      any other input character — or is discarded in column 1.
+///   2. *Target.* `^D` erases backwards from the **cursor**, not from
+///      column 0 (that would be a `<<`).
+///   3. *Units.* Shiftwidth boundaries in display columns, not a fixed
 ///      "one tab or up to 8 spaces".
 ///
 /// Not implemented: "all of the glyphs on columns between the starting cursor
 /// position and (inclusively) the ending cursor position shall become
-/// erase-columns" (121783-121785). Erase-columns are a screen-model feature
-/// this renderer does not have — it redraws from the buffer on every keystroke,
-/// so erased characters simply disappear rather than persisting as overwritable
-/// glyphs. That is a display deviation only; the buffer contents match.
+/// erase-columns". Erase-columns are a screen-model feature this renderer does
+/// not have — it redraws from the buffer on every keystroke, so erased
+/// characters simply disappear rather than persisting as overwritable glyphs.
+/// That is a display deviation only; the buffer contents match.
 fn erase_autoindent(buffer: &mut Buffer, state: &mut InsertState, opts: &Options) {
     let sw = opts.shiftwidth.max(1);
     let pos = buffer.cursor();
@@ -685,7 +648,7 @@ fn erase_autoindent(buffer: &mut Buffer, state: &mut InsertState, opts: &Options
     let marker = matches!(state.last_input_char, Some('0') | Some('^'));
     let expected = state.ai_len + if marker { 1 } else { 0 };
     if state.ai_len == 0 || pos.column != expected {
-        // 121774-121776: no special meaning here.
+        // No special meaning here.
         if display_col(&content, pos.column, opts.tabstop) == 0 {
             return; // column 1 -> discard silently
         }
@@ -694,8 +657,8 @@ fn erase_autoindent(buffer: &mut Buffer, state: &mut InsertState, opts: &Options
     }
 
     // Erase the '0'/'^' itself; it was input, not autoindent. Re-read the line
-    // afterwards — using the pre-delete `content` here left the marker in the
-    // tail and it reappeared after the erased indent.
+    // afterwards — the pre-delete `content` still holds the marker in the tail,
+    // and it would reappear after the erased indent.
     if marker {
         buffer.delete_char_before();
         pop_input(state);
@@ -708,9 +671,8 @@ fn erase_autoindent(buffer: &mut Buffer, state: &mut InsertState, opts: &Options
     let ai = &content[..state.ai_len.min(content.len())];
     let ai_width = leading_blank_width(ai, opts.tabstop).0;
 
-    // '0' and '^' both go to column 1, discarding the whole indent
-    // (121777-121778); anything else backs up one shiftwidth boundary
-    // (121781-121782).
+    // '0' and '^' both go to column 1, discarding the whole indent; anything
+    // else backs up one shiftwidth boundary.
     let target_width = if marker {
         0
     } else {
@@ -725,7 +687,7 @@ fn erase_autoindent(buffer: &mut Buffer, state: &mut InsertState, opts: &Options
     state.ai_len = new_indent.len();
 
     // `^^D` keeps the source indent so the *next* line derives from the same
-    // line this one did (121779-121780). `0^D` does not.
+    // line this one did. `0^D` does not.
     if state.last_input_char == Some('0') {
         state.ai_source_indent.clear();
     }
@@ -733,11 +695,13 @@ fn erase_autoindent(buffer: &mut Buffer, state: &mut InsertState, opts: &Options
 }
 
 /// Finalize insert mode (handle repeat, position cursor).
-fn finalize_insert(buffer: &mut Buffer, state: &mut InsertState) {
+/// An error if the copies a count asks for are too much to add; the text
+/// typed stays, and the session ends all the same.
+fn finalize_insert(buffer: &mut Buffer, state: &mut InsertState) -> Result<()> {
     // "Any autoindent characters entered on newly created lines that have no
-    // other non-<newline> characters shall be deleted" (121912-121913). Only
-    // lines this session created qualify — a pre-existing indented line the
-    // user merely visited must keep its whitespace.
+    // other non-<newline> characters shall be deleted". Only lines this session
+    // created qualify — a pre-existing indented line the user merely visited
+    // must keep its whitespace.
     if state.ai_line_is_new && state.ai_len > 0 {
         let line_num = buffer.cursor().line;
         let is_blank = buffer
@@ -750,19 +714,28 @@ fn finalize_insert(buffer: &mut Buffer, state: &mut InsertState) {
         }
     }
 
-    // Handle count > 1 (repeat inserted text)
-    if state.count > 1 && !state.inserted_text.is_empty() {
-        for c in state.extra_copies().chars() {
-            if c == '\n' {
-                buffer.insert_newline();
-                continue;
+    // A count repeats the input: the copies go in as one insertion.
+    let copies = if state.count > 1 && !state.inserted_text.is_empty() {
+        state.extra_copies()
+    } else {
+        Ok(String::new())
+    };
+    if let Ok(copies) = &copies {
+        // `R`'s copies go on overwriting, as its input did: each character
+        // but a newline takes the place of one of the line's after the
+        // cursor, for as many as there are.
+        if state.kind == InsertKind::Replace && !copies.is_empty() {
+            let pos = buffer.cursor();
+            let over = copies.chars().filter(|&c| c != '\n').count();
+            let end = buffer
+                .line(pos.line)
+                .map_or(pos.column, |l| l.chars_forward(pos.column, over));
+            if end > pos.column {
+                buffer.delete_text(Range::chars(pos, Position::new(pos.line, end)));
+                buffer.set_column_for_insert(pos.column);
             }
-            // `R`'s copies go on overwriting, as its input did.
-            if state.kind == InsertKind::Replace {
-                buffer.delete_char_at_insert();
-            }
-            buffer.insert_char(c);
         }
+        buffer.insert_str(copies);
     }
 
     // Move cursor back one position (vi behavior)
@@ -771,25 +744,13 @@ fn finalize_insert(buffer: &mut Buffer, state: &mut InsertState) {
     let pos = buffer.cursor();
     if pos.column > 0 {
         if let Some(line) = buffer.line(pos.line) {
-            if line.is_empty() {
-                buffer.set_column(0);
-            } else {
-                let content = line.content();
-                let chars: Vec<(usize, char)> = content.char_indices().collect();
-
-                // If cursor is at or past end of line, move to last character
-                if pos.column >= content.len() {
-                    buffer.set_column(chars.last().map(|(idx, _)| *idx).unwrap_or(0));
-                } else {
-                    // Find current char index and move back one
-                    let idx = char_index_at_byte(content, pos.column);
-                    if idx > 0 {
-                        buffer.set_column(chars[idx - 1].0);
-                    }
-                }
-            }
+            let back = line
+                .prev_char_offset(pos.column.min(line.len()))
+                .unwrap_or(0);
+            buffer.set_column(back);
         }
     }
+    copies.map(|_| ())
 }
 
 #[cfg(test)]
@@ -896,7 +857,7 @@ mod tests {
         let mut state = InsertState::new(InsertKind::Insert, Position::new(1, 0), 1);
         seed_input(&mut state, "abc");
 
-        finalize_insert(&mut buf, &mut state);
+        finalize_insert(&mut buf, &mut state).unwrap();
         assert_eq!(buf.cursor().column, 2); // Moved back one
     }
 
@@ -909,7 +870,7 @@ mod tests {
         let mut state = InsertState::new(InsertKind::AppendEol, Position::new(1, 0), 1);
         seed_input(&mut state, "");
 
-        finalize_insert(&mut buf, &mut state);
+        finalize_insert(&mut buf, &mut state).unwrap();
         assert_eq!(buf.cursor().column, 4); // On 'o', the last character
     }
 
@@ -921,7 +882,7 @@ mod tests {
         seed_input(&mut state, "X");
         buf.insert_char('X'); // Simulate first insert
 
-        finalize_insert(&mut buf, &mut state);
+        finalize_insert(&mut buf, &mut state).unwrap();
         assert_eq!(buf.to_string(), "XXXhello\n");
     }
 }

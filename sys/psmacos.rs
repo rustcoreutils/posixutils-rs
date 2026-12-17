@@ -271,7 +271,7 @@ fn get_process_info(pid: pid_t, dev_map: &HashMap<u64, String>) -> Option<Proces
     let tty = get_tty_name(tty_dev, dev_map);
 
     // Reconstruct the full argument vector; fall back to "[comm]" in brackets
-    // (matching the Linux backend and POSIX 112547-112549) when unavailable.
+    // (matching the Linux backend and POSIX ps, STDOUT) when unavailable.
     let args = get_process_args(pid).unwrap_or_else(|| {
         if comm.is_empty() {
             String::new()

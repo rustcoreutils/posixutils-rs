@@ -148,9 +148,10 @@ fn doubled_escape(line: &[u8], escape_char: Option<char>) -> Option<&[u8]> {
 
 /// Perform a command escape, returning whether it ended the message.
 ///
-/// An error in an escape is diagnosed without abandoning the message (spec
-/// 105114-105119). `~q` saves the partial message and `~x` does not (spec
-/// 105081-105083, 105097); both end composition with [`Error::Aborted`].
+/// An error in an escape is diagnosed without abandoning the message (POSIX
+/// mailx, CONSEQUENCES OF ERRORS). `~q` saves the partial message and `~x` does
+/// not (POSIX mailx, Command Escapes in mailx); both end composition with
+/// [`Error::Aborted`].
 fn perform_escape(
     escape: &str,
     composed: &mut ComposedMessage,

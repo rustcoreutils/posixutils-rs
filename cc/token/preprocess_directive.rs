@@ -316,7 +316,7 @@ impl<'a> Preprocessor<'a> {
             None => {
                 // A number where a directive name belongs is the GCC
                 // linemarker `# N "file" flags` -- the form `c17 -E` writes
-                // and POSIX 87981 makes a `.i` operand.
+                // and POSIX c17, OPERANDS, makes a `.i` operand.
                 if directive_token.typ == TokenType::Number && !self.is_skipping() {
                     self.handle_linemarker(iter, &directive_token, output);
                     return;
@@ -335,7 +335,7 @@ impl<'a> Preprocessor<'a> {
             }
         };
 
-        // POSIX 87982-87983: the processing `c17 -E` already performed shall
+        // POSIX c17, OPERANDS: the processing `c17 -E` already performed shall
         // not be repeated. That is not a wholesale skip of translation phase
         // 4 -- GCC keeps a five-directive allowlist (libcpp's `IN_I` set), and
         // `#pragma pack` in particular has to keep working or a preprocessed
@@ -1231,7 +1231,7 @@ impl<'a> Preprocessor<'a> {
         }
 
         // The `"..."` form searches the including file's own directory first
-        // (c17.md 87905-87910), then proceeds as for the `<...>` form.
+        // (POSIX c17, OPTIONS, -I), then proceeds as for the `<...>` form.
         if !is_system && !is_include_next {
             let relative_path = Path::new(&self.current_dir).join(filename);
             if relative_path.exists() {

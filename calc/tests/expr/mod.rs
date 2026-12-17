@@ -373,7 +373,7 @@ fn expr_test_locale(locale: &str, args: &[&str], expected_out: &str, code: i32) 
 }
 
 // String comparison must use the collating sequence of the current locale
-// (POSIX 94588-94590), not byte order.
+// (POSIX expr, EXTENDED DESCRIPTION), not byte order.
 //
 // The discriminator is a case-crossing pair. In the C locale the collating
 // sequence is byte order, so 'B' (0x42) sorts before 'a' (0x61) and `a < B` is

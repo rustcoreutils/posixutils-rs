@@ -30,138 +30,9 @@ struct Line {
     text: Vec<u8>,
 }
 
-/// The buffer's lines, held as a gap buffer: one array with a run of empty
-/// slots (the gap) at the last edit, so edits at the gap are O(1) and moving
-/// it is one slice rotation over the distance moved.
-///
-/// ed's edits cluster around a moving position -- a global's passes walk
-/// down the buffer -- and with a plain `Vec` every edit near the front moved
-/// every line after it: `g/re/d` over a large file was quadratic.
-#[derive(Debug, Default)]
-struct LineStore {
-    /// Lines, with `None` in the gap `gap_start..gap_end` and nowhere else.
-    slots: Vec<Option<Line>>,
-    gap_start: usize,
-    gap_end: usize,
-}
-
-/// A copy holds the live lines alone: undo snapshots every command, and
-/// copying the gap too made each snapshot cost what the buffer once held.
-impl Clone for LineStore {
-    fn clone(&self) -> Self {
-        LineStore::from_vec(self.range(0, self.len()).cloned().collect())
-    }
-}
-
-impl LineStore {
-    fn from_vec(lines: Vec<Line>) -> Self {
-        let len = lines.len();
-        LineStore {
-            slots: lines.into_iter().map(Some).collect(),
-            gap_start: len,
-            gap_end: len,
-        }
-    }
-
-    fn gap_len(&self) -> usize {
-        self.gap_end - self.gap_start
-    }
-
-    fn len(&self) -> usize {
-        self.slots.len() - self.gap_len()
-    }
-
-    /// Line `i`, counting from 0.
-    fn get(&self, i: usize) -> Option<&Line> {
-        let slot = if i < self.gap_start {
-            i
-        } else {
-            i + self.gap_len()
-        };
-        self.slots.get(slot).and_then(Option::as_ref)
-    }
-
-    /// Lines `start..end`, counting from 0: the part before the gap, then
-    /// the part after it.
-    fn range(&self, start: usize, end: usize) -> impl Iterator<Item = &Line> {
-        let end = end.min(self.len());
-        let start = start.min(end);
-        let slot = |i: usize| {
-            if i < self.gap_start {
-                i
-            } else {
-                i + self.gap_len()
-            }
-        };
-        let split = self.gap_start.clamp(start, end);
-        self.slots[start..split]
-            .iter()
-            .chain(self.slots[slot(split)..slot(end).max(slot(split))].iter())
-            .flatten()
-    }
-
-    /// Put the gap before line `at`, counting from 0.
-    fn move_gap(&mut self, at: usize) {
-        let at = at.min(self.len());
-        let gap = self.gap_len();
-        if at < self.gap_start {
-            // [lines at..gap_start][gap] -> [gap][lines]
-            self.slots[at..self.gap_end].rotate_right(gap);
-        } else if at > self.gap_start {
-            // [gap][lines gap_end..] -> [lines][gap]
-            self.slots[self.gap_start..at + gap].rotate_left(gap);
-        }
-        self.gap_start = at;
-        self.gap_end = at + gap;
-    }
-
-    /// Make the gap at least `n` slots long, growing it geometrically.
-    fn reserve_gap(&mut self, n: usize) {
-        if self.gap_len() < n {
-            let extra = n.max(self.slots.len() / 2).max(16);
-            self.slots.splice(
-                self.gap_end..self.gap_end,
-                std::iter::repeat_with(|| None).take(extra),
-            );
-            self.gap_end += extra;
-        }
-    }
-
-    /// Replace lines `start..end` (counting from 0) with `new`, returning
-    /// the lines removed, in order.
-    fn splice(&mut self, start: usize, end: usize, new: Vec<Line>) -> Vec<Line> {
-        let start = start.min(self.len());
-        self.move_gap(start);
-        let count = end.saturating_sub(start).min(self.len() - start);
-        let removed = self.slots[self.gap_end..self.gap_end + count]
-            .iter_mut()
-            .filter_map(Option::take)
-            .collect();
-        self.gap_end += count;
-        // A buffer that was once large and has shrunk keeps no more than a
-        // gap the size of what is left.
-        if self.gap_len() > 2 * self.len() + 1024 {
-            *self = self.clone();
-            self.move_gap(start);
-        }
-        self.reserve_gap(new.len());
-        for line in new {
-            self.slots[self.gap_start] = Some(line);
-            self.gap_start += 1;
-        }
-        removed
-    }
-
-    /// The index (from 0) of the line with identity `id`, looking from
-    /// index `from` onward first, then before it.
-    fn position_near(&self, id: u64, from: usize) -> Option<usize> {
-        let len = self.len();
-        let from = from.min(len);
-        (from..len)
-            .chain(0..from)
-            .find(|&i| self.get(i).is_some_and(|l| l.id == id))
-    }
-}
+/// The buffer's lines, in the block store shared with vi: a splice anywhere
+/// costs about the square root of the buffer's length, not the length.
+type LineStore = vi_rs::block::BlockVec<Line>;
 
 /// Undo record storing previous buffer state.
 #[derive(Clone, Debug)]
@@ -274,7 +145,7 @@ impl Buffer {
         self.line_of_id_near(id, 1)
     }
 
-    /// `line_of_id`, looking from line `hint` onward first, then before it.
+    /// `line_of_id`, looking outward from line `hint`.
     ///
     /// A global visits its marked lines in order, and each is usually at or
     /// just after where the previous one was, so starting there keeps a
@@ -284,7 +155,7 @@ impl Buffer {
             return None;
         }
         self.lines
-            .position_near(id, hint.saturating_sub(1))
+            .position_near(hint.saturating_sub(1), |l| l.id == id)
             .map(|i| i + 1)
     }
 
@@ -501,11 +372,11 @@ impl Buffer {
     /// Split everything `reader` holds into buffer lines, and say how many
     /// bytes that was.
     ///
-    /// Bytes, not text: ed edits any file, and reading it as UTF-8 refused
-    /// one byte that was not -- after `e` had already taken its name, so a
-    /// later `w` wrote an empty buffer over it.  A last line without a
-    /// newline gets one, as historical ed does, or text appended after it
-    /// would be glued onto it; the count is still of the bytes read.
+    /// Bytes, not text: ed edits any file, and reading it as UTF-8 would refuse
+    /// one with a byte that is not -- after `e` has already taken its name, so
+    /// a later `w` would write an empty buffer over it.  A last line without a
+    /// newline gets one, as historical ed does, or text appended after it would
+    /// be glued onto it; the count is still of the bytes read.
     fn split_lines<R: BufRead>(mut reader: R) -> io::Result<(Vec<Vec<u8>>, usize)> {
         let mut lines = Vec::new();
         let mut byte_count = 0;
@@ -744,47 +615,6 @@ mod tests {
 
         assert!(buf.undo());
         assert_eq!(buf.line_count(), 1);
-    }
-
-    fn store(ids: &[u64]) -> LineStore {
-        LineStore::from_vec(
-            ids.iter()
-                .map(|&id| Line {
-                    id,
-                    text: format!("{id}\n").into_bytes(),
-                })
-                .collect(),
-        )
-    }
-
-    fn ids(s: &LineStore) -> Vec<u64> {
-        s.range(0, s.len()).map(|l| l.id).collect()
-    }
-
-    #[test]
-    fn test_line_store_splice_anywhere() {
-        let mut s = store(&[0, 1, 2, 3, 4]);
-        let removed = s.splice(1, 3, Vec::new());
-        assert_eq!(removed.iter().map(|l| l.id).collect::<Vec<_>>(), [1, 2]);
-        assert_eq!(ids(&s), [0, 3, 4]);
-        // The gap now sits at 1; edit behind it, then past the end.
-        s.splice(0, 0, store(&[9]).splice(0, 1, Vec::new()));
-        assert_eq!(ids(&s), [9, 0, 3, 4]);
-        s.splice(4, 4, store(&[7, 8]).splice(0, 2, Vec::new()));
-        assert_eq!(ids(&s), [9, 0, 3, 4, 7, 8]);
-        s.splice(2, 6, Vec::new());
-        assert_eq!(ids(&s), [9, 0]);
-        assert_eq!(s.get(1).map(|l| l.id), Some(0));
-        assert!(s.get(2).is_none());
-    }
-
-    #[test]
-    fn test_line_store_position_near_wraps() {
-        let mut s = store(&[5, 6, 7, 8]);
-        s.move_gap(2);
-        assert_eq!(s.position_near(6, 3), Some(1));
-        assert_eq!(s.position_near(8, 0), Some(3));
-        assert_eq!(s.position_near(9, 1), None);
     }
 
     #[test]

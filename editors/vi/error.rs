@@ -48,6 +48,12 @@ pub enum ViError {
     MoreFiles,
     /// Target file exists and is not the current pathname (write rules 3/5).
     FileExists(String),
+    /// A write that failed after it had begun to change the file, which may
+    /// now hold part of the new contents and part of the old.
+    WriteIncomplete(String, io::Error),
+    /// The file to be written is no longer as it was read or last written:
+    /// something else changed it.
+    FileChanged(String),
     /// Partial write over an existing file (write rule 6; not overridable).
     PartialWriteExists(String),
     /// Invalid option.
@@ -74,11 +80,15 @@ pub enum ViError {
     CountOutOfRange,
     /// `:pop` or `^T` with nothing left to return to.
     TagStackEmpty,
-    /// `:unmap` naming something that is not in that mode's map list
-    /// (95457-95462). Carries the `lhs` and whether `!` was given.
+    /// `:unmap` naming something that is not in that mode's map list (POSIX ex
+    /// `unmap`). Carries the `lhs` and whether `!` was given.
     NoSuchMap(String, bool),
-    /// `:una` naming something that is not an abbreviation (95436-95437).
+    /// `:una` naming something that is not an abbreviation.
     NoSuchAbbreviation(String),
+    /// Maps that expand into one another without ever yielding a key.
+    MapLoop,
+    /// What a count asks to add is more than one command may.
+    TextTooLong,
     /// Invalid line number.
     InvalidLine(usize),
     /// Invalid pattern.
@@ -107,6 +117,16 @@ impl fmt::Display for ViError {
             ViError::ReadOnly => write!(f, "Read-only mode"),
             ViError::MoreFiles => write!(f, "No write since last change (more files to edit)"),
             ViError::FileExists(p) => write!(f, "File exists: {} (use ! to override)", p),
+            ViError::WriteIncomplete(p, e) => {
+                write!(
+                    f,
+                    "{}: write failed part way, the file may be damaged: {}",
+                    p, e
+                )
+            }
+            ViError::FileChanged(p) => {
+                write!(f, "{}: changed since it was read (use ! to override)", p)
+            }
             ViError::PartialWriteExists(p) => {
                 write!(f, "File exists: {} (partial write cannot be forced)", p)
             }
@@ -127,6 +147,8 @@ impl fmt::Display for ViError {
                 write!(f, "no {} mode map for: {}", list, lhs)
             }
             ViError::NoSuchAbbreviation(lhs) => write!(f, "no such abbreviation: {}", lhs),
+            ViError::MapLoop => write!(f, "map expands without end"),
+            ViError::TextTooLong => write!(f, "Resulting text too long"),
             ViError::InvalidLine(n) => write!(f, "Invalid line: {}", n),
             ViError::InvalidPattern(s) => write!(f, "Invalid pattern: {}", s),
             ViError::ShellError(s) => write!(f, "Shell error: {}", s),

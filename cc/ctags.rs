@@ -398,11 +398,11 @@ fn main() -> ExitCode {
             println!("{}", tag.format_index());
         }
     } else if args.append {
-        // ctags.md 91292: "the file shall be sorted by identifier". A plain
-        // append satisfies that only within the block it adds — the file as a
-        // whole comes out as a run of separately-sorted blocks, which the
-        // binary search in vi/ex relies on not happening. So merge with what
-        // is already there and rewrite the whole file in order.
+        // POSIX ctags, OUTPUT FILES: "the file shall be sorted by identifier".
+        // A plain append satisfies that only within the block it adds — the
+        // file as a whole comes out as a run of separately-sorted blocks, which
+        // the binary search in vi/ex relies on not happening. So merge with
+        // what is already there and rewrite the whole file in order.
         let mut lines: Vec<String> = match fs::read(&args.tags_file) {
             Ok(existing) => existing
                 .iter()

@@ -405,8 +405,9 @@ fn delta_g_records_ignored() {
     assert!(content.contains("\x01g 2"), "should record ^Ag 2");
 }
 
-/// `-g list` takes "a list (see get for the definition of list)" (92229), so
-/// an element may be an inclusive SID range, not just a single SID.
+/// `-g list` takes "a list (see get for the definition of list)" (POSIX delta,
+/// OPTIONS, -g), so an element may be an inclusive SID range, not just a single
+/// SID.
 #[test]
 fn delta_g_accepts_a_sid_range() {
     let tmp = TempDir::new().unwrap();
@@ -585,8 +586,9 @@ fn delta_blocked_by_existing_zfile() {
 }
 
 /// A directory operand expands to the SCCS files inside it, and `-` reads the
-/// pathname list from standard input (92258+). The g-file is resolved against
-/// the current directory in both cases, matching `get`'s placement rule.
+/// pathname list from standard input (POSIX delta, OPERANDS). The g-file is
+/// resolved against the current directory in both cases, matching `get`'s
+/// placement rule.
 #[test]
 fn delta_directory_and_stdin_operands() {
     let tmp = TempDir::new().unwrap();
@@ -608,7 +610,8 @@ fn delta_directory_and_stdin_operands() {
         String::from_utf8_lossy(&out.stdout)
     );
 
-    // '-' operand: the list comes from stdin, so -y is required (92255).
+    // '-' operand: the list comes from stdin, so -y is required (POSIX delta,
+    // OPTIONS, -y).
     super::common::run_in("get", &["-e", "proj/s.mod"], tmp.path(), "");
     fs::write(tmp.path().join("mod"), "body3\n").unwrap();
     let out = super::common::run_in("delta", &["-yviastdin", "-"], tmp.path(), "proj/s.mod\n");
@@ -621,8 +624,9 @@ fn delta_directory_and_stdin_operands() {
 }
 
 /// "-r ... shall be necessary only if two or more outstanding get commands for
-/// editing on the same SCCS file were done by the same person" (92219-92224).
-/// Without it the ambiguity has to be diagnosed rather than guessed at.
+/// editing on the same SCCS file were done by the same person" (POSIX delta,
+/// OPTIONS, -r). Without it the ambiguity has to be diagnosed rather than
+/// guessed at.
 #[test]
 fn delta_r_selects_among_multiple_pending_edits() {
     let tmp = TempDir::new().unwrap();
@@ -1217,7 +1221,10 @@ fn delta_round_trips_an_overlapping_include_and_exclude() {
         String::from_utf8_lossy(&out.stderr)
     );
     let handed_out = fs::read_to_string(&gfile).unwrap();
-    assert_eq!(handed_out, "a\nb\nc\n", "-i outranks -x per POSIX 99084");
+    assert_eq!(
+        handed_out, "a\nb\nc\n",
+        "-i outranks -x per POSIX get, OPTIONS"
+    );
 
     fs::write(&gfile, format!("{handed_out}z\n")).unwrap();
     run_delta(&sfile, "four");
@@ -1393,8 +1400,8 @@ fn delta_and_rmdel_keep_overlapping_blocks_intact() {
 
 /// What a text s-file cannot hold, delta does not store: a file whose last
 /// line has no newline, or one holding a NUL. Input must be a text file
-/// (POSIX delta 92274), and historical SCCS refuses both ("No newline at end
-/// of file (de18)", and de14 for the NUL); storing them anyway gave back a
+/// (POSIX delta, INPUT FILES), and historical SCCS refuses both ("No newline at
+/// end of file (de18)", and de14 for the NUL); storing them anyway gave back a
 /// file one byte longer, or an s-file no other implementation can read. The
 /// s-file is untouched and the edit stays pending, to be fixed and retried.
 #[test]

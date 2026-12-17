@@ -165,8 +165,9 @@ fn test_localedef_reports_categories() {
             expected_exit_code: 3,
         },
         |_plan, output: &Output| {
-            // 102766 asks for the categories successfully *processed*, so the
-            // report survives even though no locale is created.
+            // POSIX localedef, STDOUT, asks for the categories successfully
+            // *processed*, so the report survives even though no locale is
+            // created.
             assert_eq!(output.status.code(), Some(3));
             let stdout = String::from_utf8_lossy(&output.stdout);
             assert!(stdout.contains("LC_NUMERIC"), "stdout report: {stdout:?}");
@@ -331,10 +332,10 @@ fn localedef_accepts_a_non_utf8_source() {
 /// A clean source must report "creating locales is not supported" and leave
 /// nothing behind.
 ///
-/// POSIX 102796 defines exit 3 as "The capability to create new locales is not
-/// supported by the implementation", and 102680-102684 makes that capability
-/// implementation-defined. This implementation parses and validates a locale
-/// source but cannot compile one, so 3 is the honest answer.
+/// POSIX localedef, EXIT STATUS, defines exit 3 as "The capability to create
+/// new locales is not supported by the implementation", and its DESCRIPTION
+/// makes that capability implementation-defined. This implementation parses and
+/// validates a locale source but cannot compile one, so 3 is the honest answer.
 ///
 /// It used to drop an `LC_IDENTIFICATION` marker holding the single line
 /// `locale: <name>` and exit **0**, whose defined meaning is "No errors occurred
@@ -364,8 +365,8 @@ fn localedef_reports_creation_unsupported_and_writes_nothing() {
         "no locale is created, so nothing may be written to {}",
         out.display()
     );
-    // 102766: "report all categories successfully processed" -- processed, not
-    // created, so the report still belongs on stdout.
+    // POSIX localedef, STDOUT: "report all categories successfully processed"
+    // -- processed, not created, so the report still belongs on stdout.
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(
         stdout.contains("LC_NUMERIC") && stdout.contains("LC_MESSAGES"),

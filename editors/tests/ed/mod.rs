@@ -411,7 +411,7 @@ fn test_ed_multiple_offsets() {
 }
 
 // ============================================================================
-// Phase 3: Comprehensive Line Operation Tests
+// Comprehensive Line Operation Tests
 // ============================================================================
 
 // --- Delete Command Tests ---
@@ -628,7 +628,7 @@ fn test_ed_search_wrap_forward() {
 }
 
 // ============================================================================
-// Phase 4: Substitute Command Tests
+// Substitute Command Tests
 // ============================================================================
 
 #[test]
@@ -770,7 +770,7 @@ fn test_ed_substitute_split_in_global_error() {
 }
 
 // ============================================================================
-// Phase 4: Undo Command Tests
+// Undo Command Tests
 // ============================================================================
 
 #[test]
@@ -849,7 +849,7 @@ fn test_ed_undo_restores_current_line() {
 }
 
 // ============================================================================
-// Phase 5: Comprehensive Global Command Tests
+// Comprehensive Global Command Tests
 // ============================================================================
 
 #[test]
@@ -1000,7 +1000,7 @@ fn test_ed_global_list_command() {
 }
 
 // ============================================================================
-// Phase 6: Help, Prompt, and Shell Command Tests
+// Help, Prompt, and Shell Command Tests
 // ============================================================================
 
 #[test]
@@ -1348,7 +1348,7 @@ fn test_ed_list_long_line_folding() {
 }
 
 // ============================================================================
-// POSIX Compliance: a/i/c with Input in Global Command Lists (Phase 3.5)
+// POSIX Compliance: a/i/c with Input in Global Command Lists
 // ============================================================================
 
 #[test]
@@ -1408,7 +1408,7 @@ fn test_ed_global_mixed_commands_with_append() {
 }
 
 // ============================================================================
-// POSIX BRE engine tests (audit #E1, #E9) — plib::regex / libc BRE
+// POSIX BRE engine tests — plib::regex / libc BRE
 // ============================================================================
 
 #[test]
@@ -1426,7 +1426,7 @@ fn test_ed_bre_interval_address() {
 
 #[test]
 fn test_ed_bre_backreference_pattern() {
-    // In-pattern back-reference \1 (unsupported by the old regex crate).
+    // In-pattern back-reference \1.
     ed_test("a\naabb\n.\ns/\\(.\\)\\1/X/\n1p\nQ\n", "Xbb\n");
 }
 
@@ -1444,7 +1444,7 @@ fn test_ed_sub_ampersand_whole_match() {
 
 #[test]
 fn test_ed_sub_count_flag() {
-    // Count flag replaces only the nth occurrence (#E9).
+    // Count flag replaces only the nth occurrence.
     ed_test("a\nbanana\n.\ns/a/X/2\n1p\nQ\n", "banXna\n");
 }
 
@@ -1456,13 +1456,13 @@ fn test_ed_sub_anchors() {
 
 #[test]
 fn test_ed_sub_identity_is_not_error() {
-    // #E3 precursor: a match whose replacement equals the match still counts
-    // as a substitution (no spurious '?'); the line prints unchanged.
+    // A match whose replacement equals the match still counts as a substitution
+    // (no spurious '?'); the line prints unchanged.
     ed_test("a\nxword\n.\ns/x/x/\n1p\nQ\n", "xword\n");
 }
 
 // ============================================================================
-// POSIX correctness tests (audit #E2-#E7) — exit status, EOF, G/V, addressing
+// POSIX correctness tests — exit status, EOF, G/V, addressing
 // ============================================================================
 
 // Helper: ed in silent mode asserting a specific exit code.
@@ -1479,58 +1479,58 @@ fn ed_test_code(stdin: &str, expected_out: &str, code: i32) {
 
 #[test]
 fn test_ed_exit_status_on_command_error() {
-    // #E2: an invalid command prints '?' and ed exits non-zero.
+    // An invalid command prints '?' and ed exits non-zero.
     ed_test_code("Z\nq\n", "?\n", 1);
 }
 
 #[test]
 fn test_ed_exit_status_clean_is_zero() {
-    // #E2: a clean session exits 0.
+    // A clean session exits 0.
     ed_test_code("a\nhi\n.\nw /dev/null\nq\n", "", 0);
 }
 
 #[test]
 fn test_ed_identity_substitute_marks_modified() {
-    // #E3: an identity substitution still modifies the buffer, so a plain `q`
-    // emits the unsaved-changes warning (and a non-zero exit status).
+    // An identity substitution still modifies the buffer, so a plain `q` emits
+    // the unsaved-changes warning (and a non-zero exit status).
     ed_test_code("a\nx\n.\ns/x/x/\nq\n", "?\n", 1);
 }
 
 #[test]
 fn test_ed_eof_acts_as_quit_warns_when_modified() {
-    // #E4: EOF in command mode acts as `q`; a modified buffer warns with '?'.
+    // EOF in command mode acts as `q`; a modified buffer warns with '?'.
     ed_test_code("a\nx\n.\n", "?\n", 1);
 }
 
 #[test]
 fn test_ed_eof_in_input_mode_terminates_then_quits() {
-    // #E5: EOF in input mode finalizes the pending append (buffer becomes
-    // modified), then EOF acts as `q` and warns.
+    // EOF in input mode finalizes the pending append (buffer becomes modified),
+    // then EOF acts as `q` and warns.
     ed_test_code("a\nAA\nBB\n", "?\n", 1);
 }
 
 #[test]
 fn test_ed_eof_in_input_mode_finalizes_append() {
-    // #E5: the lines collected in input mode are appended to the buffer.
+    // The lines collected in input mode are appended to the buffer.
     ed_test("a\nl1\n.\n1a\nAA\n.\n1,$p\nQ\n", "l1\nAA\n");
 }
 
 #[test]
 fn test_ed_global_interactive_forbids_append() {
-    // #E6: in the interactive G prompt, `a`/`c`/`i` are not allowed (first
-    // '?'); EOF then acts as `q` on the modified buffer (second '?').
+    // In the interactive G prompt, `a`/`c`/`i` are not allowed (first '?'); EOF
+    // then acts as `q` on the modified buffer (second '?').
     ed_test_code("a\nfoo\n.\nG/foo/\na\n", "foo\n?\n?\n", 1);
 }
 
 #[test]
 fn test_ed_intermediate_address_out_of_range_ok() {
-    // #E7: an intermediate offset value may be out of range; only the final
-    // resolved address is validated. 1-5+6 == line 2.
+    // An intermediate offset value may be out of range; only the final resolved
+    // address is validated. 1-5+6 == line 2.
     ed_test("a\nl1\nl2\nl3\nl4\nl5\n.\n1-5+6p\nQ\n", "l2\n");
 }
 
 // ============================================================================
-// Phase 2 — address arithmetic must never panic
+// Address arithmetic must never panic
 // ============================================================================
 //
 // ed writes its diagnostics ('?') to stdout and never writes to stderr except
@@ -1579,7 +1579,7 @@ fn ed_survives(script: &str) {
 /// harness does not set the child's working directory, so a write command
 /// would litter the source tree and `!` would fork a shell.
 const MALFORMED: &[&str] = &[
-    // Phase 2: address arithmetic.
+    // Address arithmetic.
     "99999999999999999999999p",
     "9223372036854775808p",
     "-99999999999999999999p",
@@ -1707,8 +1707,8 @@ fn test_ed_scroll_zero_count_is_error() {
 
 /// POSIX (ed, `m`): "It shall be an error if the address /address/ falls within
 /// the range of moved lines." The range is inclusive, so `dest == end` is an
-/// error -- it used to index past the drained vector and abort ed, losing the
-/// buffer. (GNU permits `dest == end` as a no-op; BSD and POSIX say error.)
+/// error, not an abort that loses the buffer. (GNU permits `dest == end` as a
+/// no-op; BSD and POSIX say error.)
 #[test]
 fn test_ed_move_dest_equal_to_end_is_error() {
     ed_test_code("a\n1\n2\n3\n.\n2,3m3\n1,$p\nQ\n", "?\n1\n2\n3\n", 1);
@@ -1732,7 +1732,7 @@ fn test_ed_move_dest_just_before_range_is_noop() {
 }
 
 // ============================================================================
-// Phase 3 — `w` / `wq` / `Wq`
+// `w` / `wq` / `Wq`
 // ============================================================================
 
 /// Run `ed` with a real working directory, so a test can assert on the files it
@@ -1766,9 +1766,9 @@ fn ed_in_dir(dir: &std::path::Path, args: &[&str], stdin: &str) -> (i32, String,
 /// `wq` must write the whole buffer to the remembered pathname and exit.
 ///
 /// The tokenizer takes everything after the command letter as one blob, so
-/// `wq` used to parse as `w` with the filename `"q"`: it wrote the buffer to a
-/// junk file, left the real file untouched, and did not quit -- silent data
-/// loss with exit 0.
+/// `wq` must not parse as `w` with the filename `"q"`: that writes the buffer
+/// to a junk file, leaves the real file untouched, and does not quit -- silent
+/// data loss with exit 0.
 #[test]
 fn test_ed_wq_writes_remembered_file_and_quits() {
     let dir = plib::tmp::tempdir().unwrap();
@@ -1840,13 +1840,12 @@ fn test_ed_wq_without_remembered_pathname_is_error() {
     );
 }
 
-/// `x` used to be a second, degraded spelling of write-quit. GNU and BSD both
-/// define `x` as something else entirely (put the cut buffer), and POSIX
-/// defines neither -- so with a real `wq`, shipping a third meaning is worse
-/// than answering '?'.
+/// `x` is not a spelling of write-quit. GNU and BSD both define `x` as
+/// something else entirely (put the cut buffer), and POSIX defines neither --
+/// so with a real `wq`, shipping a third meaning is worse than answering '?'.
 #[test]
 fn test_ed_x_command_is_not_recognized() {
-    // Give ed a remembered pathname, so `x` would succeed if it still meant
+    // Give ed a remembered pathname, so `x` would succeed if it meant
     // write-quit -- otherwise this passes for the unrelated NoFilename reason.
     let dir = plib::tmp::tempdir().unwrap();
     let target = dir.path().join("f.txt");
@@ -1864,14 +1863,14 @@ fn test_ed_x_command_is_not_recognized() {
 }
 
 // ============================================================================
-// Phase 4 — the quit warning must re-arm
+// The quit warning must re-arm
 // ============================================================================
 //
 // POSIX (ed, DESCRIPTION): ed warns when `e` or `q` would destroy a modified
 // buffer, "and shall continue in command mode with the current line number
 // unchanged. If the `e` or `q` command is repeated with no intervening
-// command, ed shall exit." The flag was set once and never cleared, so any
-// later `q` exited silently no matter how much had been edited since.
+// command, ed shall exit." So the warning re-arms: a later `q` must not exit
+// silently after further edits.
 
 #[test]
 fn test_ed_quit_warning_rearms_after_intervening_command() {
@@ -1899,9 +1898,9 @@ fn test_ed_quit_warning_rearms_after_further_editing() {
     ed_test_code("a\nfoo\n.\nq\na\nbar\n.\nq\nQ\n", "?\n?\n", 1);
 }
 
-/// The generic re-arm subsumes the old per-command clears after `e` and `w`,
-/// but only because every editing command is itself an intervening command.
-/// Pin that: force-edit, edit again, then `q` must still warn.
+/// The generic re-arm covers `e` and `w` without per-command clears, but only
+/// because every editing command is itself an intervening command. Pin that:
+/// force-edit, edit again, then `q` must still warn.
 #[test]
 fn test_ed_quit_warning_rearms_after_force_edit_then_edit() {
     let dir = plib::tmp::tempdir().unwrap();
@@ -1928,7 +1927,7 @@ fn test_ed_quit_after_write_exits_without_warning() {
 }
 
 // ============================================================================
-// Phase 5 — one command is one undo
+// One command is one undo
 // ============================================================================
 //
 // POSIX (ed, `u`): "The u command shall nullify the effect of the most recent
@@ -1936,9 +1935,8 @@ fn test_ed_quit_after_write_exits_without_warning() {
 // d, g, i, j, m, r, s, t, u, v, G, or V command." One `s` over a range is one
 // command, however many lines it rewrote.
 
-/// `execute_substitute` calls `buf.change()` once per matched line, and each
-/// call re-snapshotted the single undo slot, so `u` reverted only the last
-/// line. The earlier lines were unrecoverable.
+/// `execute_substitute` calls `buf.change()` once per matched line; one `u`
+/// must revert every line, not only the last.
 #[test]
 fn test_ed_undo_multiline_substitute_restores_every_line() {
     ed_test("a\nax\nay\naz\n.\n1,$s/a/B/\nu\n1,$p\nQ\n", "ax\nay\naz\n");
@@ -1997,7 +1995,7 @@ fn test_ed_substitute_valid_flag_combinations() {
 }
 
 // ============================================================================
-// Phase 6 — a/i/c in a `g` command list
+// `a`/`i`/`c` in a `g` command list
 // ============================================================================
 //
 // POSIX (ed, `g`): "The a, i, and c commands and associated input are
@@ -2007,11 +2005,9 @@ fn test_ed_substitute_valid_flag_combinations() {
 //
 // Every expectation below was cross-checked against /bin/ed on this machine.
 
-/// A bare `a` used to fall through to `execute_command`, which does not edit
-/// -- it sets `in_input_mode` and waits for stdin that the global loop never
-/// supplies. The pending command was overwritten on each match, and the mode
-/// leaked out of the global so the *following* script lines were swallowed as
-/// input text.
+/// A bare `a` must not wait for stdin that the global loop never supplies, and
+/// input mode must not leak out of the global and swallow the *following*
+/// script lines as input text.
 #[test]
 fn test_ed_global_bare_append_appends_nothing() {
     ed_test("a\nfoo\nfoo\n.\ng/foo/a\n1,$p\nQ\n", "foo\nfoo\n");
@@ -2060,7 +2056,7 @@ fn test_ed_global_change_with_continued_input_still_works() {
 }
 
 // ============================================================================
-// Phase 7 — marks follow their line
+// Marks follow their line
 // ============================================================================
 //
 // POSIX (ed, `k`) says only that `k` marks the addressed line; it does not say
@@ -2122,9 +2118,9 @@ fn test_ed_mark_on_changed_line_is_error() {
 }
 
 /// `^` anchors to the start of the line, so a global substitute must not
-/// re-anchor it at each restart. `s/^/> /g` produced "> a> b> c> " because
-/// `Regex::captures_at` searched the remaining substring without telling the
-/// regex engine that it was no longer at a beginning of line.
+/// re-anchor it at each restart: `s/^/> /g` must not produce "> a> b> c> ". A
+/// search of the remaining substring has to tell the regex engine it is not at
+/// a beginning of line.
 #[test]
 fn test_ed_global_substitute_does_not_reanchor_caret() {
     ed_test("a\nabc\n.\ns/^/> /g\n1,$p\nQ\n", "> abc\n");
@@ -2138,10 +2134,10 @@ fn test_ed_global_substitute_still_anchors_dollar() {
 /// POSIX (ed, ASYNCHRONOUS EVENTS): on SIGHUP, if the buffer is modified, ed
 /// writes it to `ed.hup` in the current directory before exiting.
 ///
-/// The handler was installed with `libc::signal`, whose BSD semantics include
-/// SA_RESTART, so the flag it set was never observed while ed sat blocked
-/// reading a command -- and on a hangup no further command is coming, so the
-/// buffer was simply lost.
+/// The handler must not be installed with `libc::signal`, whose BSD semantics
+/// include SA_RESTART: the flag it sets would never be observed while ed sits
+/// blocked reading a command -- and on a hangup no further command is coming,
+/// so the buffer would be lost.
 #[test]
 fn test_ed_writes_ed_hup_on_sighup() {
     use std::io::Write as _;
@@ -2184,9 +2180,8 @@ fn test_ed_writes_ed_hup_on_sighup() {
 }
 
 /// POSIX (ed, `n`): "shall write the line number, followed by a <tab>,
-/// followed by the line". The line number was padded into a six-character
-/// field, which is the `ex` convention, not ed's -- cross-checked against
-/// /bin/ed, which writes "1<tab>text".
+/// followed by the line". A six-character field is the `ex` convention, not
+/// ed's -- cross-checked against /bin/ed, which writes "1<tab>text".
 #[test]
 fn test_ed_number_format_is_number_tab_line() {
     ed_test("a\nfirst\nsecond\n.\n1,2n\nQ\n", "1\tfirst\n2\tsecond\n");
@@ -2201,9 +2196,9 @@ fn test_ed_number_flag_format_matches() {
 
 /// A command that changes nothing must leave the undo record alone.
 ///
-/// Grouping the substitute's per-line writes made the group snapshot when it
-/// *opened*, so a substitute that matched nothing overwrote the state `u` was
-/// holding and the previous edit became unrecoverable.
+/// A group that snapshots when it *opens* would let a substitute that matched
+/// nothing overwrite the state `u` holds, making the previous edit
+/// unrecoverable.
 #[test]
 fn test_ed_failed_substitute_does_not_destroy_the_undo_record() {
     ed_test_code(
@@ -2269,8 +2264,7 @@ fn test_ed_shell_write_to_a_command_that_stops_reading() {
         None,
         "ed was killed by a signal instead of reporting the failed write"
     );
-    // `?` is ed's diagnostic, and the buffer is still printable afterwards --
-    // which is the part that was lost.
+    // `?` is ed's diagnostic, and the buffer is still printable afterwards.
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(
         stdout.contains('?'),
@@ -2283,8 +2277,8 @@ fn test_ed_shell_write_to_a_command_that_stops_reading() {
     );
 }
 
-// XBD 12.2, Guideline 7: an option-argument may begin with '-'. Each option
-// below used to have the word after it refused as an unknown option.
+// XBD 12.2, Guideline 7: an option-argument may begin with '-', so the word
+// after each option below is its argument, not an unknown option.
 #[test]
 fn option_argument_may_begin_with_hyphen() {
     plib::testing::assert_hyphen_option_argument("ed", &["-p", "-zq", "--help"]);

@@ -529,8 +529,8 @@ fn prs_file(sfile: &Path, args: &Args) -> io::Result<bool> {
     }
 
     // Parse target SID if specified. With no SID, -r is "the most recently
-    // created delta" (POSIX 112228): the one with the highest serial, on
-    // the trunk or not.
+    // created delta" (POSIX prs, OPTIONS, -r): the one with the highest serial,
+    // on the trunk or not.
     let target_sid: Option<Sid> = match args.sid {
         Some(ref sid_str) if sid_str.is_empty() => {
             match sccs.live_deltas().max_by_key(|d| d.serial) {
@@ -562,7 +562,7 @@ fn prs_file(sfile: &Path, args: &Args) -> io::Result<bool> {
 
     // Determine which deltas to process
     // -e and -l are "created earlier than" and "created later than" the
-    // delta -r names (POSIX 112230-112233): by serial, the order of
+    // delta -r names (POSIX prs, OPTIONS): by serial, the order of
     // creation. SIDs do not order deltas in time, a branch being made after
     // the trunk deltas its SID sorts before. The delta named is the live one
     // of that SID, or with -a a removed one if no live one has it.
@@ -607,8 +607,8 @@ fn prs_file(sfile: &Path, args: &Args) -> io::Result<bool> {
 
             // Filter by cutoff. "No changes (deltas) to the SCCS file that
             // were created after the specified cutoff date-time shall be
-            // included in the output" (112241-112243) is unconditional, so it
-            // applies without -e/-l too — the synopsis at 112215 makes -e|-l
+            // included in the output" (OPTIONS, -c) is unconditional, so it
+            // applies without -e/-l too — the SYNOPSIS makes -e|-l
             // optional in the -c form. Only -l inverts the comparison, since
             // it asks for deltas at or later than the cutoff.
             if let Some(cutoff) = cutoff {

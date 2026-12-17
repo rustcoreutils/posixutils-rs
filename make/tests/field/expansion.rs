@@ -9,13 +9,12 @@
 
 //! How a macro reference expands: once, recursively, and never rescanned.
 //!
-//! POSIX 105776-105784: a delayed-expansion macro is expanded when it is
-//! referenced and its result scanned for further macros; an
-//! immediate-expansion macro's value is not scanned again. What a function
-//! returns is data, not makefile text: a `$` in `$(shell ...)` output or in
-//! a file name is a `$`. Every expected output here is GNU make 4.3's,
-//! except `:::=`, which GNU 4.3 does not have and which follows POSIX
-//! 105739-105740.
+//! POSIX make, Macros: a delayed-expansion macro is expanded when it is
+//! referenced and its result scanned for further macros; an immediate-expansion
+//! macro's value is not scanned again. What a function returns is data, not
+//! makefile text: a `$` in `$(shell ...)` output or in a file name is a `$`.
+//! Every expected output here is GNU make 4.3's, except `:::=`, which GNU 4.3
+//! does not have and which follows POSIX.
 
 use crate::common::Dir;
 
@@ -43,7 +42,7 @@ fn shell_output_from_a_call_keeps_its_dollars() {
     dir.make(&[]).ok("$$1\n");
 }
 
-/// POSIX 105741-105749: `!=` defines a delayed-expansion macro, so unlike
+/// POSIX make, Macros: `!=` defines a delayed-expansion macro, so unlike
 /// `$(shell ...)` its value is expanded when it is used.
 #[test]
 fn bang_output_is_expanded_when_used() {
@@ -90,8 +89,8 @@ fn a_function_sees_an_automatic_macro_through_a_macro() {
     dir.make(&[]).ok("all bll\n");
 }
 
-/// POSIX 105759-105761: appending to an immediate-expansion macro appends
-/// the evaluation of the new text, now.
+/// POSIX make, Macros: appending to an immediate-expansion macro appends the
+/// evaluation of the new text, now.
 #[test]
 fn appending_to_an_immediate_macro_expands_now() {
     let dir = Dir::new("expand_append_simple");
@@ -102,8 +101,8 @@ fn appending_to_an_immediate_macro_expands_now() {
     dir.make(&[]).ok("a one\n");
 }
 
-/// POSIX 105762-105764: appending to a delayed-expansion macro appends the
-/// text unevaluated.
+/// POSIX make, Macros: appending to a delayed-expansion macro appends the text
+/// unevaluated.
 #[test]
 fn appending_to_a_delayed_macro_expands_later() {
     let dir = Dir::new("expand_append_recursive");
@@ -150,8 +149,8 @@ fn an_immediate_macro_keeps_an_escaped_dollar() {
     dir.make(&[]).ok("$(B) $$(a) $$(b)\n");
 }
 
-/// POSIX 105739-105740 and 105799-105801: `:::=` expands now, leaving `$$`
-/// as it is, and defines a delayed-expansion macro.
+/// POSIX make, Macros: `:::=` expands now, leaving `$$` as it is, and defines a
+/// delayed-expansion macro.
 #[test]
 fn colon3_expands_now_and_again_when_used() {
     let dir = Dir::new("expand_colon3");
@@ -162,8 +161,8 @@ fn colon3_expands_now_and_again_when_used() {
     dir.make(&[]).ok("one $(Y)\n");
 }
 
-/// POSIX 105830-105832: macro expansions on the right-hand side of the `:`
-/// are expanded before it is examined.
+/// POSIX make, Macros: macro expansions on the right-hand side of the `:` are
+/// expanded before it is examined.
 #[test]
 fn a_substitution_expands_its_replacement() {
     let dir = Dir::new("expand_subst_nested");
@@ -185,8 +184,8 @@ fn a_substitution_can_be_computed() {
     dir.make(&[]).ok("a.o b.o a.s b.s\n");
 }
 
-/// POSIX 105785 asks for at least 100 levels of indirection; GNU make has
-/// no limit.
+/// POSIX make, Macros, asks for at least 100 levels of indirection; GNU make
+/// has no limit.
 #[test]
 fn a_long_chain_of_macros_expands() {
     let dir = Dir::new("expand_deep_chain");

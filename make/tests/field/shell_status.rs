@@ -8,7 +8,7 @@
 //
 
 //! A command that fails inside `$(shell ...)` or `!=` gives its output and
-//! nothing else: the status is not make's business (POSIX 105744-105748 says
+//! nothing else: the status is not make's business (POSIX make, Macros, says
 //! nothing of it for `!=`, and GNU make ignores it for both).
 
 use crate::common::Dir;
@@ -36,11 +36,11 @@ fn a_failing_shell_command_in_a_conditional_is_not_fatal() {
     dir.make(&[]).ok("yes\n");
 }
 
-/// POSIX 105744-105746: the command runs "as if it were passed as the
-/// argument to the system() interface", and only its standard output is
-/// captured, so what it writes to standard error reaches make's. libselinux
-/// runs `$(shell $(PKG_CONFIG) --cflags $(PCRE_MODULE))`, and pkg-config's
-/// "Package ... was not found" was lost. GNU make agrees for both forms.
+/// POSIX make, Macros: the command runs "as if it were passed as the argument
+/// to the system() interface", and only its standard output is captured, so
+/// what it writes to standard error reaches make's. libselinux runs
+/// `$(shell $(PKG_CONFIG) --cflags $(PCRE_MODULE))`, and pkg-config's "Package
+/// ... was not found" was lost. GNU make agrees for both forms.
 #[test]
 fn a_shell_command_writes_its_diagnostics_to_standard_error() {
     let dir = Dir::new("shell_stderr");

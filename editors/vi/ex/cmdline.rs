@@ -7,7 +7,7 @@
 // SPDX-License-Identifier: MIT
 //
 
-//! The ex command line (POSIX 94542-94646): where one command ends and the
+//! The ex command line: where one command ends and the
 //! next begins, what a command's name is, and the count and flags that may
 //! follow it.
 
@@ -63,8 +63,8 @@ const POSIX_NAMES: &[(&str, usize)] = &[
     ("z", 1),
 ];
 
-/// Names this implementation adds.  POSIX 94598-94600: they are tried only
-/// once no POSIX name matched, and only as spelled here.
+/// Names this implementation adds.  POSIX ex, Command Line Parsing: they are
+/// tried only once no POSIX name matched, and only as spelled here.
 const EXTENSIONS: &[(&str, &str)] = &[
     ("cd", "chdir"),
     ("help", "help"),
@@ -83,7 +83,44 @@ const EXTENSIONS: &[(&str, &str)] = &[
     ("y", "yank"),
 ];
 
-/// The command a typed name names (POSIX 94588-94597): a POSIX command whose
+/// Whether the command named `canon` (as [`resolve_name`] gives it) takes
+/// addresses.  One that takes none is an error with any (POSIX ex,
+/// Addressing in ex): those whose synopsis has no `[1addr]` or `[2addr]`,
+/// and the extensions that address nothing.
+pub fn takes_addresses(canon: &str) -> bool {
+    !matches!(
+        canon,
+        "abbreviate"
+            | "args"
+            | "chdir"
+            | "edit"
+            | "file"
+            | "map"
+            | "next"
+            | "preserve"
+            | "quit"
+            | "recover"
+            | "rewind"
+            | "set"
+            | "shell"
+            | "source"
+            | "stop"
+            | "suspend"
+            | "tag"
+            | "unabbreviate"
+            | "undo"
+            | "unmap"
+            | "version"
+            | "help"
+            | "pop"
+            | "previous"
+            | "pwd"
+            | "redo"
+            | "tags"
+    )
+}
+
+/// The command a typed name names: a POSIX command whose
 /// name it is a prefix of, no shorter than that name's shortest spelling.
 /// Where several qualify, the one with the longest shortest spelling wins,
 /// which is the standard's table of ambiguous prefixes (`su` is suspend,
@@ -106,7 +143,7 @@ pub fn resolve_name(typed: &str) -> Option<&'static str> {
 pub struct Name<'a> {
     /// The canonical name: a POSIX name in full, or an extension's.
     pub canon: &'static str,
-    /// Characters POSIX 94575-94587 split off the typed name and hands to the
+    /// Characters POSIX ex splits off the typed name and hands to the
     /// command as arguments: the mark of `ka`, the flags of `dp`, the options
     /// of `sg`.
     pub split_off: &'a str,
@@ -117,7 +154,7 @@ pub struct Name<'a> {
     pub rest: &'a str,
 }
 
-/// The command name at the start of `input` (POSIX 94572-94597).
+/// The command name at the start of `input`.
 pub fn command_name(input: &str) -> Option<Name<'_>> {
     let first = input.chars().next()?;
     if !first.is_ascii_alphabetic() {
@@ -160,11 +197,11 @@ pub fn command_name(input: &str) -> Option<Name<'_>> {
     if let Some(canon) = resolve_name(&lower) {
         return name(canon, "", false);
     }
-    // 94581-94583: `k` and a mark name is `mark` with that name.
+    // `k` and a mark name is `mark` with that name.
     if typed.len() == 2 && typed.starts_with('k') {
         return name("mark", &typed[1..], false);
     }
-    // 94575-94580: a prefix of `delete` followed by any of l, p (the other
+    // A prefix of `delete` followed by any of l, p (the other
     // flag characters end the alphabetic name by themselves) is `delete`
     // with those flags; the longest prefix of `delete` is the name.
     let del = typed
@@ -178,7 +215,7 @@ pub fn command_name(input: &str) -> Option<Name<'_>> {
             return name("delete", &typed[i..], true);
         }
     }
-    // 94584-94587: `s` followed by characters that are options to `s` is
+    // `s` followed by characters that are options to `s` is
     // `s` with those options and no pattern.
     if let Some(opts) = typed.strip_prefix('s') {
         if opts
@@ -238,7 +275,7 @@ impl ExFlags {
 }
 
 /// `[count][flags]` at the start of `args`: the count, the flags, and what
-/// follows.  `d22p` is not ambiguous (94650), so no blank is needed between
+/// follows.  `d22p` is not ambiguous, so no blank is needed between
 /// them.
 pub fn count_and_flags(args: &str) -> (Option<usize>, ExFlags, &str) {
     let args = args.trim_start();
@@ -266,7 +303,7 @@ pub struct Segment {
     /// (`\|`) removed.
     pub command: String,
     /// For `a`, `c` and `i` ended by `|`: the rest of the line, as their
-    /// text (94640-94642).
+    /// text.
     pub text: Option<String>,
     /// Whether a `|` ended this command.
     pub ended_by_bar: bool,
@@ -274,7 +311,7 @@ pub struct Segment {
     pub comment: bool,
 }
 
-/// Split a command line into its commands (POSIX 94545-94646).
+/// Split a command line into its commands.
 ///
 /// Where a command ends depends on what it is: `!`, `r !`, `w !`, `g` and
 /// `v` take the rest of the line; `s`, `g`, `v` and `open` first take their
@@ -431,7 +468,7 @@ fn next_command(line: &str) -> (Segment, Option<&str>) {
             None,
         );
     }
-    // 94640-94642: `a`, `c` and `i` take the rest of the line as their text.
+    // `a`, `c` and `i` take the rest of the line as their text.
     if matches!(name.canon, "append" | "change" | "insert") {
         return (
             Segment {

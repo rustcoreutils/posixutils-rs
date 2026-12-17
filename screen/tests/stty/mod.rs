@@ -70,9 +70,9 @@ fn test_stty_negation_operand_applied() {
 // written and wired up.
 //
 // Only two things here are POSIX requirements. The speed line's wording is
-// fixed -- "speed %d baud;" when the two speeds agree (116339-116344) -- and
-// the rest is "an unspecified subset of the information written for the -a
-// option" (116337-116338). So the second half asserts that a non-default shows
+// fixed -- "speed %d baud;" when the two speeds agree (POSIX stty, STDOUT) --
+// and the rest is "an unspecified subset of the information written for the -a
+// option" (same section). So the second half asserts that a non-default shows
 // up at all, not which ones do; pinning the selection would freeze our own
 // choice as though the spec demanded it.
 #[test]

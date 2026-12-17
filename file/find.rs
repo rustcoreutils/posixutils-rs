@@ -1080,7 +1080,7 @@ fn has_action(expr: &Expr) -> bool {
 /// Give every `-exec ... {} +` primary its own aggregation set, stamping each
 /// with the index of its batch.
 ///
-/// POSIX (find, ll. 98284-98298) aggregates pathnames into sets *per primary*,
+/// POSIX (find, OPERANDS, -exec) aggregates pathnames into sets *per primary*,
 /// so `-name a -exec u {} + -o -name b -exec u {} +` is two sets and two
 /// invocations even though the utility is identical. Identity therefore cannot
 /// be derived from the utility and its arguments; it has to be positional. The

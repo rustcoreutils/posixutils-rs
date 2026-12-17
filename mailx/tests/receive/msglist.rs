@@ -334,7 +334,8 @@ fn msglist_range_and_number() {
     assert!(output.status.success());
 }
 
-/// A hyphen inside an address is not a message range (spec 104533).
+/// A hyphen inside an address is not a message range (POSIX mailx, EXTENDED
+/// DESCRIPTION).
 #[test]
 fn hyphenated_address_is_not_a_range() {
     let mbox = create_temp_mbox(
@@ -374,7 +375,8 @@ fn hyphenated_address_is_not_a_range() {
     assert_eq!(output.status.code(), Some(0), "exit status");
 }
 
-/// `^`, `$`, and `.` are message numbers, so they may end a range (spec 104533).
+/// `^`, `$`, and `.` are message numbers, so they may end a range (POSIX mailx,
+/// EXTENDED DESCRIPTION).
 #[test]
 fn range_endpoints_accept_the_positional_forms() {
     let mbox = create_temp_mbox(

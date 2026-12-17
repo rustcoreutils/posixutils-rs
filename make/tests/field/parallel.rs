@@ -7,7 +7,7 @@
 // SPDX-License-Identifier: MIT
 //
 
-//! `-j maxjobs` (POSIX 105356-105386): up to maxjobs targets are updated at
+//! `-j maxjobs` (POSIX make, OPTIONS): up to maxjobs targets are updated at
 //! once for the whole run, not only for the first few prerequisites of a
 //! target. automake's `check-TESTS` has one target with hundreds of `.log`
 //! prerequisites, and libtool libraries one with hundreds of objects.
@@ -124,10 +124,10 @@ fn a_failed_job_under_j() {
     assert!(!dir.path("all").exists());
 }
 
-// POSIX 105378-105384: `-j` is passed to a sub-make in MAKEFLAGS, and the
-// sub-make uses the same token pool. Two sub-makes of 24 half-second jobs
-// each at -j8 take 3 s, never running more than 8 jobs between them. The
-// sub-makes used to run with no -j at all: 12 s.
+// POSIX make, OPTIONS (-j): `-j` is passed to a sub-make in MAKEFLAGS, and the
+// sub-make uses the same token pool. Two sub-makes of 24 half-second jobs each
+// at -j8 take 3 s, never running more than 8 jobs between them. The sub-makes
+// used to run with no -j at all: 12 s.
 #[test]
 fn sub_makes_share_the_job_slots() {
     let dir = Dir::new("parallel_sub_makes");

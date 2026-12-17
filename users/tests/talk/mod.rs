@@ -414,8 +414,8 @@ fn test_talk_two_peers_exchange_text() {
 
 #[test]
 fn test_talk_forwards_alert_but_not_refresh() {
-    // 116756: ^G "alerts the recipient's terminal", so it is forwarded.
-    // 116757: ^L redraws the *sender's* screen and is never transmitted.
+    // POSIX talk, DESCRIPTION: ^G "alerts the recipient's terminal", so it is
+    // forwarded. ^L redraws the *sender's* screen and is never transmitted.
     let _lock = acquire_lock();
     let (daemon, socket, mut a, b) = peers_or_skip!();
 
@@ -447,8 +447,9 @@ fn test_talk_forwards_alert_but_not_refresh() {
 
 #[test]
 fn test_talk_renders_control_characters_as_carets() {
-    // 116769: a non-printable is replaced by a printable stand-in rather than
-    // being sent raw. ^A is 0x01, so it is written as the two characters "^A".
+    // POSIX talk, DESCRIPTION: a non-printable is replaced by a printable
+    // stand-in rather than being sent raw. ^A is 0x01, so it is written as the
+    // two characters "^A".
     let _lock = acquire_lock();
     let (daemon, socket, mut a, b) = peers_or_skip!();
 
@@ -471,8 +472,9 @@ fn test_talk_renders_control_characters_as_carets() {
 
 #[test]
 fn test_talk_erase_and_kill_reach_the_peer() {
-    // 116758: erase removes the preceding character and kill discards the
-    // line; both are applied on *both* screens, so the peer must see them.
+    // POSIX talk, DESCRIPTION: erase removes the preceding character and kill
+    // discards the line; both are applied on *both* screens, so the peer must
+    // see them.
     let _lock = acquire_lock();
     let (daemon, socket, mut a, b) = peers_or_skip!();
 

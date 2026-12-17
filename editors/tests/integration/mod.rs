@@ -297,7 +297,7 @@ fn test_motion_paragraph_forward() {
         },
     )
     .unwrap();
-    // POSIX 120988-120992: to the next paragraph boundary, the blank line.
+    // POSIX vi `}`: to the next paragraph boundary, the blank line.
     assert_eq!(result.position.line, 2);
 }
 
@@ -331,7 +331,7 @@ fn test_operator_delete_lines() {
     let mut registers = Registers::new();
 
     let range = Range::lines(Position::new(1, 0), Position::new(2, 0));
-    let _result = command::delete(&mut buffer, range, &mut registers, None).unwrap();
+    let _result = command::delete(&mut buffer, range, &mut registers, None, false).unwrap();
 
     assert_eq!(buffer.line_count(), 1);
     assert_eq!(buffer.line(1).unwrap().content(), "line three");
@@ -350,7 +350,7 @@ fn test_operator_delete_chars() {
         Position::new(1, 5),
         BufferMode::Character,
     );
-    let _result = command::delete(&mut buffer, range, &mut registers, None).unwrap();
+    let _result = command::delete(&mut buffer, range, &mut registers, None, false).unwrap();
 
     assert_eq!(buffer.line(1).unwrap().content(), " world");
 }
@@ -378,7 +378,7 @@ fn test_operator_change() {
         Position::new(1, 5),
         BufferMode::Character,
     );
-    let result = command::change(&mut buffer, range, &mut registers, None).unwrap();
+    let result = command::change(&mut buffer, range, &mut registers, None, false).unwrap();
 
     assert!(result.enter_insert);
     assert_eq!(buffer.line(1).unwrap().content(), " world");
@@ -455,20 +455,20 @@ fn test_register_named() {
 fn test_register_numbered_shift() {
     let mut registers = Registers::new();
 
-    registers.delete(
+    registers.store(
         None,
         RegisterContent::new("deleted1".to_string(), true),
-        false,
+        true,
     );
-    registers.delete(
+    registers.store(
         None,
         RegisterContent::new("deleted2".to_string(), true),
-        false,
+        true,
     );
-    registers.delete(
+    registers.store(
         None,
         RegisterContent::new("deleted3".to_string(), true),
-        false,
+        true,
     );
 
     assert_eq!(registers.get('1').unwrap().text, "deleted3");
@@ -504,41 +504,30 @@ fn test_register_unnamed() {
 #[test]
 fn test_undo_insert() {
     let mut buffer = Buffer::from_text("original line");
-    let mut undo = UndoManager::new();
 
-    let pos = buffer.cursor();
     buffer.insert_char('X');
-    undo.record_insert(pos, "X", false);
-
     assert_eq!(buffer.line(1).unwrap().content(), "Xoriginal line");
 
-    let _ = undo.undo(&mut buffer).unwrap();
+    buffer.undo().unwrap();
     assert_eq!(buffer.line(1).unwrap().content(), "original line");
 }
 
 #[test]
 fn test_undo_redo() {
     let mut buffer = Buffer::from_text("original");
-    let mut undo = UndoManager::new();
 
-    let pos = buffer.cursor();
     buffer.insert_char('X');
-    undo.record_insert(pos, "X", false);
-
-    let _ = undo.undo(&mut buffer).unwrap();
+    buffer.undo().unwrap();
     assert_eq!(buffer.line(1).unwrap().content(), "original");
 
-    let _ = undo.redo(&mut buffer).unwrap();
+    buffer.redo().unwrap();
     assert_eq!(buffer.line(1).unwrap().content(), "Xoriginal");
 }
 
 #[test]
 fn test_undo_nothing_to_undo() {
     let mut buffer = Buffer::from_text("test");
-    let mut undo = UndoManager::new();
-
-    let result = undo.undo(&mut buffer);
-    assert!(result.is_err());
+    assert!(buffer.undo().is_err());
 }
 
 // ============================================================================
@@ -818,7 +807,7 @@ fn test_file_read() {
     writeln!(tmp, "test content").unwrap();
     writeln!(tmp, "line two").unwrap();
 
-    let buffer = file::read_file(tmp.path()).unwrap();
+    let (buffer, _) = file::read_file(tmp.path()).unwrap();
     assert_eq!(buffer.line_count(), 2);
     assert_eq!(buffer.line(1).unwrap().content(), "test content");
 }
@@ -827,7 +816,7 @@ fn test_file_read() {
 fn test_file_read_nonexistent() {
     use std::path::Path;
 
-    let buffer = file::read_file(Path::new("/nonexistent/file")).unwrap();
+    let (buffer, _) = file::read_file(Path::new("/nonexistent/file")).unwrap();
     assert_eq!(buffer.line_count(), 0); // New file case
 }
 
@@ -839,7 +828,9 @@ fn test_file_write() {
     let buffer = Buffer::from_text("hello\nworld");
     let output = NamedTempFile::new().unwrap();
 
-    let stats = file::write_file(&buffer, output.path(), false).unwrap();
+    let stats = file::write_lines(&buffer, output.path(), None, false, file::Expect::Anything)
+        .unwrap()
+        .stats;
     assert_eq!(stats.lines, 2);
 
     let content = fs::read_to_string(output.path()).unwrap();
@@ -855,13 +846,83 @@ fn test_file_write_range() {
     let buffer = Buffer::from_text("one\ntwo\nthree\nfour");
     let output = NamedTempFile::new().unwrap();
 
-    let stats = file::write_range(&buffer, output.path(), 2, 3, false).unwrap();
+    let stats = file::write_lines(
+        &buffer,
+        output.path(),
+        Some((2, 3)),
+        false,
+        file::Expect::Anything,
+    )
+    .unwrap()
+    .stats;
     assert_eq!(stats.lines, 2);
 
     let content = fs::read_to_string(output.path()).unwrap();
     assert!(content.contains("two"));
     assert!(content.contains("three"));
     assert!(!content.contains("one"));
+}
+
+/// A write expecting the file as it was read refuses one changed since,
+/// and leaves it as it is.
+#[test]
+fn test_file_write_refuses_a_file_changed_since_read() {
+    use std::fs;
+    let dir = plib::tmp::TempDir::new().unwrap();
+    let path = dir.path().join("f");
+    fs::write(&path, "old\n").unwrap();
+    let (buffer, stamp) = file::read_file(&path).unwrap();
+    fs::write(&path, "changed elsewhere\n").unwrap();
+    let result = file::write_lines(&buffer, &path, None, false, file::Expect::Stamp(stamp));
+    assert!(matches!(
+        result,
+        Err(file::WriteFailed {
+            error: vi_rs::ViError::FileChanged(_),
+            ..
+        })
+    ));
+    assert_eq!(fs::read_to_string(&path).unwrap(), "changed elsewhere\n");
+
+    // A file there when vi saw none was put there by something else.
+    let fresh = dir.path().join("g");
+    fs::write(&fresh, "made elsewhere\n").unwrap();
+    let result = file::write_lines(&buffer, &fresh, None, false, file::Expect::Stamp(None));
+    assert!(matches!(
+        result,
+        Err(file::WriteFailed {
+            error: vi_rs::ViError::FileChanged(_),
+            ..
+        })
+    ));
+
+    // The stamp a write returns is what the next write expects.
+    let (_, stamp) = file::read_file(&path).unwrap();
+    let written =
+        file::write_lines(&buffer, &path, None, false, file::Expect::Stamp(stamp)).unwrap();
+    file::write_lines(
+        &buffer,
+        &path,
+        None,
+        false,
+        file::Expect::Stamp(Some(written.stamp)),
+    )
+    .unwrap();
+    assert_eq!(fs::read_to_string(&path).unwrap(), "old\n");
+}
+
+/// A file is written in place: a hard link sees the new contents, and
+/// shorter contents leave none of the old behind.
+#[test]
+fn test_file_write_in_place() {
+    use std::fs;
+    let dir = plib::tmp::TempDir::new().unwrap();
+    let path = dir.path().join("f");
+    let link = dir.path().join("link");
+    fs::write(&path, "a much longer old line\nand another\n").unwrap();
+    fs::hard_link(&path, &link).unwrap();
+    let buffer = Buffer::from_text("short");
+    file::write_lines(&buffer, &path, None, false, file::Expect::Anything).unwrap();
+    assert_eq!(fs::read_to_string(&link).unwrap(), "short\n");
 }
 
 // ============================================================================
@@ -1159,90 +1220,65 @@ fn test_file_manager_alternate() {
 #[test]
 fn test_screen_scroll() {
     let mut screen = Screen::new(TerminalSize { rows: 24, cols: 80 });
-
-    // Create a buffer with 100 lines
-    let mut lines = String::new();
-    for i in 1..=100 {
-        if i > 1 {
-            lines.push('\n');
-        }
-        lines.push_str(&format!("Line {}", i));
-    }
+    let lines: String = (1..=100).map(|i| format!("Line {i}\n")).collect();
     let buffer = Buffer::from_text(&lines);
 
-    screen.scroll_to_line(10, &buffer);
-    assert!(screen.top_line() <= 10);
+    // Within the first screen: no scroll.  Past it: the line ends it.
+    screen.scroll_to(&buffer, Position::new(10, 0), 80);
+    assert_eq!(screen.top_line(), 1);
+    screen.scroll_to(&buffer, Position::new(30, 0), 80);
+    assert_eq!(screen.top_line(), 8);
 }
 
 #[test]
 fn test_screen_expand_tabs() {
     let screen = Screen::new(TerminalSize { rows: 24, cols: 80 });
-    let expanded = screen.expand_line("a\tb", 80);
-    assert_eq!(expanded.len(), 9); // 'a' + 7 spaces + 'b'
+    assert_eq!(screen.draw("a\tb", 80, 0, 1), ["a       b"]);
 }
 
 #[test]
 fn test_screen_wrapped_line_visibility() {
-    // Test that scroll_to_line ensures target line is visible when preceding lines wrap
+    // 5 text rows; line 1 wraps onto 7 rows of 10 columns.
     let mut screen = Screen::new(TerminalSize { rows: 6, cols: 10 });
-    // text_rows = 5 (minus status line)
-
-    // Create buffer with one very long line followed by target line
     let long_line = "this is a very long line that will wrap across multiple display rows";
     let buffer = Buffer::from_text(&format!("{}\nTarget line\nLine 3", long_line));
+    assert_eq!(screen.rows(long_line, 10, usize::MAX), 7);
 
-    // Scroll to line 2 (the target line)
-    screen.scroll_to_line(2, &buffer);
-
-    // The target line must be visible
-    // Since line 1 wraps to many rows, we should have scrolled down
-    // to ensure line 2 is on screen
-    assert!(screen.top_line() <= 2);
-
-    // Verify update_from_buffer renders correctly with offset
-    screen.update_from_buffer(&buffer);
+    // Line 2 shows on the last row, after the end of line 1.
+    screen.scroll_to(&buffer, Position::new(2, 0), 10);
+    assert_eq!((screen.top_line(), screen.top_line_offset()), (1, 3));
 }
 
 #[test]
 fn test_screen_wrapped_top_line_offset() {
-    // Test that top_line_offset correctly handles partial wrapped lines at top
+    // 3 text rows; line 1 wraps onto 7 rows.
     let mut screen = Screen::new(TerminalSize { rows: 4, cols: 10 });
-    // text_rows = 3
-
-    // Line wraps to 7 rows (70 chars / 10 cols)
-    let long_line = "1234567890123456789012345678901234567890123456789012345678901234567890";
+    let long_line = "1234567890".repeat(7);
     let buffer = Buffer::from_text(&format!("{}\nLine 2", long_line));
 
-    // Scroll to line 2
-    screen.scroll_to_line(2, &buffer);
-
-    // Since line 1 wraps to 7 rows and we have only 3 text rows,
-    // we should show the last few wrapped rows of line 1 plus line 2
-    assert_eq!(screen.top_line(), 1);
-    assert!(screen.top_line_offset() > 0);
-
-    screen.update_from_buffer(&buffer);
+    // The last two rows of line 1, then line 2.
+    screen.scroll_to(&buffer, Position::new(2, 0), 10);
+    assert_eq!((screen.top_line(), screen.top_line_offset()), (1, 5));
+    assert_eq!(
+        screen.draw(long_line.as_str(), 10, 5, 2),
+        ["1234567890", "1234567890"]
+    );
 }
 
 #[test]
 fn test_screen_scroll_up_clears_offset() {
-    // Test that scrolling to a line above top_line resets offset
     let mut screen = Screen::new(TerminalSize { rows: 10, cols: 10 });
-
-    let long_line = "this is a very long line that will wrap";
-    let mut lines = format!("{}\n", long_line);
+    let mut lines = "this is a very long line that will wrap\n".to_string();
     for i in 2..=20 {
-        lines.push_str(&format!("Line {}\n", i));
+        lines.push_str(&format!("Line {i}\n"));
     }
     let buffer = Buffer::from_text(&lines);
 
-    // Scroll to line 15
-    screen.scroll_to_line(15, &buffer);
-
-    // Now scroll back up to line 5
-    screen.scroll_to_line(5, &buffer);
-    assert!(screen.top_line() <= 5);
-    assert_eq!(screen.top_line_offset(), 0);
+    screen.scroll_to(&buffer, Position::new(15, 0), 10);
+    assert_eq!((screen.top_line(), screen.top_line_offset()), (7, 0));
+    // Back up above the screen: the line starts it, from its first row.
+    screen.scroll_to(&buffer, Position::new(5, 0), 10);
+    assert_eq!((screen.top_line(), screen.top_line_offset()), (5, 0));
 }
 
 // ============================================================================
@@ -1293,23 +1329,12 @@ fn test_buffer_delete_char_before_cursor() {
 }
 
 #[test]
-fn test_buffer_join_lines() {
-    let mut buffer = Buffer::from_text("hello\nworld");
-    buffer.set_cursor(Position::new(1, 0));
-
-    buffer.join_lines(1, true).unwrap();
+fn test_buffer_join_with_next_adds_nothing() {
+    let mut buffer = Buffer::from_text("hello\n  world");
+    buffer.join_with_next(1).unwrap();
     assert_eq!(buffer.line_count(), 1);
-    assert_eq!(buffer.line(1).unwrap().content(), "hello world");
-}
-
-#[test]
-fn test_buffer_join_lines_no_space() {
-    let mut buffer = Buffer::from_text("hello\nworld");
-    buffer.set_cursor(Position::new(1, 0));
-
-    buffer.join_lines(1, false).unwrap();
-    assert_eq!(buffer.line_count(), 1);
-    assert_eq!(buffer.line(1).unwrap().content(), "helloworld");
+    assert_eq!(buffer.line(1).unwrap().content(), "hello  world");
+    assert!(buffer.join_with_next(1).is_err(), "the last line");
 }
 
 // ============================================================================
@@ -1471,7 +1496,7 @@ fn test_shell_executor_execute_capture() {
     let mut exec = ShellExecutor::new("/bin/sh");
     let output = exec.execute_capture("echo hello").unwrap();
     assert!(output.success);
-    assert_eq!(output.stdout_string().trim(), "hello");
+    assert_eq!(output.stdout, b"hello\n");
 }
 
 #[test]
@@ -1479,7 +1504,7 @@ fn test_shell_executor_filter() {
     let mut exec = ShellExecutor::new("/bin/sh");
     let output = exec.filter("sort", "banana\napple\ncherry\n").unwrap();
     assert!(output.success);
-    assert_eq!(output.stdout_string(), "apple\nbanana\ncherry\n");
+    assert_eq!(output.stdout, b"apple\nbanana\ncherry\n");
 }
 
 #[test]
@@ -1487,7 +1512,7 @@ fn test_shell_executor_filter_uppercase() {
     let mut exec = ShellExecutor::new("/bin/sh");
     let output = exec.filter("tr a-z A-Z", "hello\n").unwrap();
     assert!(output.success);
-    assert_eq!(output.stdout_string(), "HELLO\n");
+    assert_eq!(output.stdout, b"HELLO\n");
 }
 
 #[test]
@@ -1810,9 +1835,8 @@ fn test_ex_append_parsing() {
     assert!(result.is_ok());
     assert!(matches!(result.unwrap(), ExCommand::Append { .. }));
 
-    // Test with line number. The command now carries the whole AddressRange
-    // rather than a pre-extracted usize -- the parser could only read a literal
-    // Address::Line(n) and fell back to line 1 for every other form (#X25).
+    // Test with line number. The command carries the whole AddressRange rather
+    // than a pre-extracted usize, so every address form survives.
     let result = parse_ex_command("5a");
     assert!(result.is_ok());
     if let Ok(ExCommand::Append { range, .. }) = result {

@@ -115,7 +115,7 @@ fn report_removed(cfg: &RmConfig, is_dir: bool, path: &Path) {
 }
 
 // rm shall refuse `.`/`..` (as the basename) and an operand resolving to the root directory
-// (POSIX rm DESCRIPTION 113360-113362, APPLICATION USAGE 113466-113468).
+// (POSIX rm, DESCRIPTION and APPLICATION USAGE).
 fn refuse_dot_dotdot_root(filepath: &Path) -> io::Result<()> {
     // The last component, trailing slashes aside, is exactly `.` or `..`.
     let dot_dotdot_pattern = regex::bytes::Regex::new(r"(?:^|/)\.{1,2}/*$").unwrap();
@@ -663,7 +663,7 @@ fn remove_nondir_at(
 
 /// Removes an empty directory (the `-d` option, without `-r`/`-R`), like `rmdir`.
 ///
-/// Per POSIX rm DESCRIPTION 113369-113370 and RATIONALE 113532-113535, `-d` proceeds straight to
+/// Per POSIX rm, DESCRIPTION and RATIONALE, `-d` proceeds straight to
 /// the removal step for a directory operand (no recursion); a non-empty directory fails with the
 /// `remove_dir`/`rmdir` error, avoiding the type-check race of deciding what to do by file type.
 fn rm_dir_empty(cfg: &RmConfig, filepath: &Path) -> io::Result<bool> {
@@ -721,8 +721,8 @@ fn rm_path(cfg: &RmConfig, filepath: &Path) -> io::Result<bool> {
     };
 
     if metadata.is_dir() {
-        // `-r`/`-R` take precedence over `-d` (113534-113535). With only `-d`, remove an empty
-        // directory like `rmdir`; otherwise the recursive path errors when `-r` is absent.
+        // `-r`/`-R` take precedence over `-d` (POSIX rm, RATIONALE). With only `-d`, remove an
+        // empty directory like `rmdir`; otherwise the recursive path errors when `-r` is absent.
         if cfg.args.dir && !cfg.args.recurse {
             rm_dir_empty(cfg, filepath)
         } else {
@@ -747,7 +747,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
 
     // POSIX rm SYNOPSIS form 1 requires at least one operand; only the `-f` form permits none, in
-    // which case rm is silent and successful (113405-113407).
+    // which case rm is silent and successful (POSIX rm, OPTIONS, -f).
     if cfg.args.files.is_empty() {
         if cfg.args.force {
             std::process::exit(0);

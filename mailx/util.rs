@@ -103,7 +103,7 @@ pub fn shell_program(vars: &Variables) -> &str {
 /// A command that runs `cmd` through the command interpreter.
 ///
 /// POSIX spells the invocation out: three arguments, `-c`, `--`, and the
-/// command string (spec 105043-105044, 104870-104872).
+/// command string (POSIX mailx, Command Escapes in mailx, and Pipe Message).
 pub fn shell_command(cmd: &str, vars: &Variables) -> Command {
     let mut command = Command::new(shell_program(vars));
     command.arg("-c").arg("--").arg(cmd);
@@ -155,7 +155,8 @@ pub fn shell_output_bytes(cmd: &str, vars: &Variables) -> Result<Vec<u8>> {
 
 /// Expand `!` to the previously run shell command.
 ///
-/// A backslash-escaped `\!` stands for a literal `!` (spec 105044-105046).
+/// A backslash-escaped `\!` stands for a literal `!` (POSIX mailx, Command
+/// Escapes in mailx).
 pub fn expand_bang(cmd: &str, previous: Option<&str>) -> String {
     let mut result = String::new();
     let mut chars = cmd.chars().peekable();
@@ -176,8 +177,9 @@ pub fn expand_bang(cmd: &str, previous: Option<&str>) -> String {
 
 /// Write `text`, paginating through `PAGER` when `crt` says it is long enough.
 ///
-/// Pagination only happens when standard output is a terminal (spec
-/// 104362-104367): a pager attached to a pipe would hang or corrupt the output.
+/// Pagination only happens when standard output is a terminal (POSIX mailx,
+/// ENVIRONMENT VARIABLES, PAGER): a pager attached to a pipe would hang or
+/// corrupt the output.
 pub fn page_or_print(text: &[u8], vars: &Variables) {
     let long_enough = vars
         .get_number("crt")

@@ -10,17 +10,17 @@
 //! `PROJECTDIR` resolution, shared by `make` and the `sccs` front end.
 //!
 //! Both utilities' XSI descriptions define the variable in the same words --
-//! `make` at spec 105471-82, `sccs` at 113894-99 -- and both had, or needed, a
-//! copy of the rule. One rule, one implementation: they drifted before the
-//! shared version existed, with `sccs` missing the final relative-pathname
-//! branch entirely.
+//! `make` and `sccs`, each under ENVIRONMENT VARIABLES -- and both had, or
+//! needed, a copy of the rule. One rule, one implementation: they drifted
+//! before the shared version existed, with `sccs` missing the final
+//! relative-pathname branch entirely.
 
 use std::env;
 use std::path::{Path, PathBuf};
 
 /// Resolve a `PROJECTDIR` *value* to the directory to search.
 ///
-/// Per spec 105474-78, in order:
+/// Per POSIX make and sccs, ENVIRONMENT VARIABLES (PROJECTDIR), in order:
 ///
 /// - a value beginning with `/` "shall be considered an absolute pathname";
 /// - otherwise the value "is treated as a user name and that user's initial
@@ -28,7 +28,7 @@ use std::path::{Path, PathBuf};
 ///   If such a directory is found, it shall be used";
 /// - "Otherwise, the value is used as a relative pathname."
 ///
-/// A null value yields `None`: spec 105479-80 makes an unset *or* null
+/// A null value yields `None`: the same entry makes an unset *or* null
 /// `PROJECTDIR` mean "search the current directory", which is what the callers
 /// already do when this returns nothing.
 pub fn resolve(value: &str) -> Option<PathBuf> {
@@ -62,8 +62,8 @@ pub fn from_env() -> Option<PathBuf> {
 /// The `SCCS` directory inside a resolved `PROJECTDIR`.
 ///
 /// "In all of the following cases, the search for SCCS files is made in the
-/// directory SCCS in the identified directory" (105473-74). Callers that want
-/// a history file append `s.<name>` to this.
+/// directory SCCS in the identified directory" (POSIX make, ENVIRONMENT
+/// VARIABLES). Callers that want a history file append `s.<name>` to this.
 pub fn sccs_dir(resolved: &Path) -> PathBuf {
     resolved.join("SCCS")
 }

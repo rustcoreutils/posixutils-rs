@@ -13,7 +13,8 @@ use crate::error::{Result, ViError};
 use std::io::{self, Write};
 use std::os::unix::io::AsRawFd;
 use termios::{
-    tcsetattr, Termios, ECHO, ICANON, ICRNL, IEXTEN, ISIG, IXON, OPOST, TCSAFLUSH, VMIN, VTIME,
+    tcsetattr, Termios, ECHO, ICANON, ICRNL, IEXTEN, ISIG, IXON, OPOST, TCSAFLUSH, TCSANOW, VMIN,
+    VQUIT, VTIME,
 };
 
 /// Terminal size.
@@ -39,6 +40,10 @@ pub struct Terminal {
     size: TerminalSize,
     /// Whether raw mode is enabled.
     raw_mode: bool,
+    /// Whether, in raw mode, the interrupt and suspend characters are
+    /// signals; off for the one key after a `^V`, which takes them
+    /// literally.
+    signal_keys: bool,
 }
 
 impl Terminal {
@@ -49,6 +54,7 @@ impl Terminal {
             original_termios: None,
             size,
             raw_mode: false,
+            signal_keys: true,
         })
     }
 
@@ -59,6 +65,7 @@ impl Terminal {
             original_termios: None,
             size: TerminalSize::default(),
             raw_mode: false,
+            signal_keys: true,
         }
     }
 
@@ -76,18 +83,38 @@ impl Terminal {
         // Output flags: disable OPOST (post-processing)
         raw.c_oflag &= !(OPOST);
 
-        // Local flags: disable ECHO, ICANON (canonical mode), ISIG (signals)
-        // and IEXTEN (implementation-defined input processing).
+        // Local flags: disable ECHO, ICANON (canonical mode) and IEXTEN
+        // (implementation-defined input processing).
         //
         // IEXTEN matters for `^V`. On BSD-derived systems, including macOS, it
         // enables the line discipline's VLNEXT "literal next" handling even
         // with ICANON off: the driver eats the `^V` and passes the following
         // byte through itself, so vi never sees the `^V` and reads the next
-        // byte as an ordinary key. `^V ESC` then left insert mode instead of
-        // inserting a literal ESC. Linux only applies VLNEXT under ICANON,
-        // which is already cleared above, which is why this went unnoticed
-        // there.
-        raw.c_lflag &= !(ECHO | ICANON | ISIG | IEXTEN);
+        // byte as an ordinary key, so `^V ESC` would leave insert mode instead
+        // of inserting a literal ESC. Linux only applies VLNEXT under ICANON,
+        // which is already cleared above.
+        raw.c_lflag &= !(ECHO | ICANON | IEXTEN);
+
+        // ISIG stays on, so the interrupt character is SIGINT the moment it
+        // is typed, and can stop a command that is running (POSIX ex,
+        // ASYNCHRONOUS EVENTS; the ex rationale requires map loops be
+        // interruptible).  The suspend character stays a signal too.  Every
+        // other signal character is disabled: quit would kill vi with the
+        // edits unsaved, and the BSD delayed-suspend and status characters
+        // are `^Y` and `^T`, which are vi commands.
+        raw.c_lflag |= ISIG;
+        raw.c_cc[VQUIT] = libc::_POSIX_VDISABLE;
+        #[cfg(any(
+            target_vendor = "apple",
+            target_os = "freebsd",
+            target_os = "netbsd",
+            target_os = "openbsd",
+            target_os = "dragonfly"
+        ))]
+        {
+            raw.c_cc[libc::VDSUSP] = libc::_POSIX_VDISABLE;
+            raw.c_cc[libc::VSTATUS] = libc::_POSIX_VDISABLE;
+        }
 
         // Control characters: read returns after 1 byte, no timeout
         raw.c_cc[VMIN] = 1;
@@ -106,20 +133,59 @@ impl Terminal {
         let original = Termios::from_fd(stdin_fd).map_err(ViError::Io)?;
 
         self.original_termios = Some(original);
-
-        let raw = Self::raw_termios(original);
-        tcsetattr(stdin_fd, TCSAFLUSH, &raw).map_err(ViError::Io)?;
+        self.apply_raw(TCSAFLUSH)?;
+        if let Ok(mut saved) = RESTORE_ON_PANIC.lock() {
+            *saved = Some(original);
+        }
 
         self.raw_mode = true;
+        crate::signals::catch_stop(true);
+        Ok(())
+    }
+
+    /// Set the terminal to vi's raw settings, as `signal_keys` has them,
+    /// `when` as `tcsetattr` takes it.
+    fn apply_raw(&self, when: libc::c_int) -> Result<()> {
+        let Some(original) = self.original_termios else {
+            return Ok(());
+        };
+        let mut raw = Self::raw_termios(original);
+        if !self.signal_keys {
+            raw.c_lflag &= !ISIG;
+        }
+        tcsetattr(io::stdin().as_raw_fd(), when, &raw).map_err(ViError::Io)
+    }
+
+    /// Set vi's raw settings again, after a stop: whatever had the terminal
+    /// in the meantime may have changed them.
+    pub fn reassert_raw_mode(&mut self) -> Result<()> {
+        if self.raw_mode {
+            self.apply_raw(TCSANOW)?;
+            crate::signals::catch_stop(true);
+            Ok(())
+        } else {
+            self.enable_raw_mode()
+        }
+    }
+
+    /// Whether the interrupt and suspend characters are signals (`on`) or
+    /// keys like any other.  Typeahead is kept.
+    pub fn set_signal_keys(&mut self, on: bool) -> Result<()> {
+        if self.signal_keys == on {
+            return Ok(());
+        }
+        self.signal_keys = on;
+        if self.raw_mode {
+            self.apply_raw(TCSANOW)?;
+        }
         Ok(())
     }
 
     /// Whether the terminal is currently in raw mode.
     ///
-    /// `disable_raw_mode` returns `Ok` whether or not it had anything to do,
-    /// so callers that tried to remember the previous state with `.is_ok()`
-    /// always concluded "it was raw" -- and then put a *cooked* ex terminal
-    /// into raw mode, where it stopped delivering whole lines.
+    /// `disable_raw_mode` returns `Ok` whether or not it had anything to do, so
+    /// its result cannot tell a caller the previous state; restoring raw mode
+    /// on a *cooked* ex terminal would stop it delivering whole lines.
     pub fn is_raw_mode(&self) -> bool {
         self.raw_mode
     }
@@ -136,6 +202,10 @@ impl Terminal {
         }
 
         self.raw_mode = false;
+        if let Ok(mut saved) = RESTORE_ON_PANIC.lock() {
+            *saved = None;
+        }
+        crate::signals::catch_stop(false);
         Ok(())
     }
 
@@ -143,8 +213,7 @@ impl Terminal {
     /// The terminal's `stty erase` character, if one is configured.
     ///
     /// Read from the termios captured before raw mode was entered, so it
-    /// reflects the user's actual settings rather than a hardcoded `^H`
-    /// (#V12).
+    /// reflects the user's actual settings rather than a fixed `^H`.
     pub fn erase_char(&self) -> Option<char> {
         self.cc_char(termios::VERASE)
     }
@@ -337,8 +406,31 @@ impl Default for Terminal {
             original_termios: None,
             size: TerminalSize::default(),
             raw_mode: false,
+            signal_keys: true,
         })
     }
+}
+
+/// The settings to put back should vi panic while it has the terminal raw:
+/// the panic hook cannot reach the `Terminal`.
+static RESTORE_ON_PANIC: std::sync::Mutex<Option<Termios>> = std::sync::Mutex::new(None);
+
+/// Have a panic give the terminal back -- the settings the user had, the
+/// normal screen -- before its message is written, so that the message is
+/// seen and the shell is usable.  The editor then saves the buffer for
+/// recovery as the panic unwinds (`Editor`'s `Drop`).
+pub fn install_panic_hook() {
+    let previous = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let saved = RESTORE_ON_PANIC.try_lock().ok().and_then(|mut s| s.take());
+        if let Some(original) = saved {
+            let _ = tcsetattr(io::stdin().as_raw_fd(), TCSAFLUSH, &original);
+            let mut stdout = io::stdout();
+            let _ = stdout.write_all(b"\x1b[?1049l\r\n");
+            let _ = stdout.flush();
+        }
+        previous(info);
+    }));
 }
 
 impl Drop for Terminal {
@@ -351,6 +443,7 @@ impl Drop for Terminal {
 mod tests {
     use super::*;
     use std::sync::Mutex;
+    use termios::{VINTR, VSUSP};
 
     // Env vars are process-global; serialize tests that modify COLUMNS/LINES
     static ENV_LOCK: Mutex<()> = Mutex::new(());
@@ -436,6 +529,9 @@ mod tests {
         original.c_lflag = !0;
         original.c_iflag = !0;
         original.c_oflag = !0;
+        original.c_cc[VINTR] = 3;
+        original.c_cc[VQUIT] = 0x1c;
+        original.c_cc[VSUSP] = 26;
 
         let raw = Terminal::raw_termios(original);
 
@@ -446,7 +542,10 @@ mod tests {
         );
         assert_eq!(raw.c_lflag & ICANON, 0, "ICANON must be cleared");
         assert_eq!(raw.c_lflag & ECHO, 0, "ECHO must be cleared");
-        assert_eq!(raw.c_lflag & ISIG, 0, "ISIG must be cleared");
+        assert_eq!(raw.c_lflag & ISIG, ISIG, "ISIG must be set: ^C interrupts");
+        assert_eq!(raw.c_cc[VQUIT], libc::_POSIX_VDISABLE, "quit must be off");
+        assert_eq!(raw.c_cc[VINTR], original.c_cc[VINTR], "interrupt is kept");
+        assert_eq!(raw.c_cc[VSUSP], original.c_cc[VSUSP], "suspend is kept");
         assert_eq!(
             raw.c_iflag & (ICRNL | IXON),
             0,

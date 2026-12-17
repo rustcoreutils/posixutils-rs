@@ -309,11 +309,12 @@ fn split_lines(input: &[u8]) -> Vec<&[u8]> {
 /// after that one separator. `None` for the second element means there was no
 /// <blank> at all.
 ///
-/// Exactly one byte is consumed, because 98956-98957 says "the fields of a
-/// message text source line are separated by a single <blank> character. Any
-/// other <blank> characters are considered to be part of the subsequent field."
-/// Skipping the whole run instead silently left-trimmed every indented message
-/// — menu and usage text, typically — out of the compiled catalog.
+/// Exactly one byte is consumed, because POSIX gencat, EXTENDED DESCRIPTION,
+/// says "the fields of a message text source line are separated by a single
+/// <blank> character. Any other <blank> characters are considered to be part of
+/// the subsequent field." Skipping the whole run instead silently left-trimmed
+/// every indented message — menu and usage text, typically — out of the
+/// compiled catalog.
 fn split_field(s: &[u8]) -> (&[u8], Option<&[u8]>) {
     match s.iter().position(|b| b.is_ascii_whitespace()) {
         None => (s, None),

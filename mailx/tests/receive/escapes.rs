@@ -227,7 +227,8 @@ fn tilde_pipe_survives_large_output() {
     }
 }
 
-/// `~w` names a pathname (spec 105094); it is not a shell word.
+/// `~w` names a pathname (POSIX mailx, Command Escapes in mailx); it is not a
+/// shell word.
 #[test]
 fn tilde_w_does_not_run_the_shell() {
     let dir = plib::tmp::TempDir::new().expect("temp dir");

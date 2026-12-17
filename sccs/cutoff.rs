@@ -14,12 +14,12 @@
 //! have, with nothing linking the two.
 //!
 //! The *comparisons* are deliberately not unified into one predicate. `get`
-//! drops deltas "created after the specified cutoff date-time" (POSIX 99062),
-//! so its boundary is exclusive; `prs -e`/`-l` select deltas "earlier than and
-//! including" / "later than and including" (112230-112232), so theirs are
-//! inclusive. Two functions named `delta_after_cutoff` with `>` and `>=` were
-//! not a drift to be reconciled — they are different questions, and naming
-//! them apart is what keeps them from being "fixed" into agreement.
+//! drops deltas "created after the specified cutoff date-time" (POSIX get,
+//! OPTIONS, -c), so its boundary is exclusive; `prs -e`/`-l` select deltas
+//! "earlier than and including" / "later than and including" (prs, OPTIONS), so
+//! theirs are inclusive. Two functions named `delta_after_cutoff` with `>` and
+//! `>=` were not a drift to be reconciled — they are different questions, and
+//! naming them apart is what keeps them from being "fixed" into agreement.
 
 use plib::sccsfile::{DeltaEntry, SccsDateTime};
 

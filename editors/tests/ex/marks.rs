@@ -7,8 +7,8 @@
 // SPDX-License-Identifier: MIT
 //
 
-//! Marks follow their lines (POSIX 95138-95141), come back with a line an
-//! undo restores, and the previous-context mark `'` (95142-95166).
+//! Marks follow their lines (POSIX ex `mark`), come back with a line an undo
+//! restores, and the previous-context mark `'`.
 
 use super::addresses::{ex, ok};
 
@@ -35,7 +35,7 @@ fn test_mark_survives_substitute_on_its_line() {
 
 #[test]
 fn test_undo_restores_mark_of_restored_line() {
-    // POSIX 95139-95140.
+    // POSIX ex `mark`.
     assert_eq!(ok(ABCD, "2k a\n2d\nu\n'ap\nq!\n"), "b\n");
 }
 
@@ -74,16 +74,15 @@ fn ex_in_tag_dir(
         .env("HOME", dir.path())
         .env("TMPDIR", dir.path())
         .env_remove("EXINIT")
+        // `preserve` mails the user named by USER: not from a test.
+        .env_remove("USER")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()
         .unwrap();
-    child
-        .stdin
-        .as_mut()
-        .unwrap()
-        .write_all(script.as_bytes())
-        .unwrap();
+    // Ex may end the session (after a startup error) before it reads, and
+    // the write then fails with EPIPE.
+    let _ = child.stdin.as_mut().unwrap().write_all(script.as_bytes());
     let out = child.wait_with_output().unwrap();
     (
         String::from_utf8(out.stdout).unwrap(),
@@ -93,7 +92,7 @@ fn ex_in_tag_dir(
 
 #[test]
 fn test_tag_in_current_file_ignores_modified_buffer() {
-    // POSIX 95419-95423: only another file's tag refuses a modified buffer.
+    // POSIX ex `tag`: only another file's tag refuses a modified buffer.
     let (out, code) = ex_with_tag(
         "a\nchar *p;\n",
         "f",
@@ -187,31 +186,34 @@ fn test_undo_of_move_among_repeated_lines() {
 
 #[test]
 fn test_mark_command_accepts_quote_marks() {
-    // POSIX 95130-95131: `'` and `` ` `` are marks too.
+    // POSIX ex `mark`: `'` and `` ` `` are marks too.
     assert_eq!(ok(ABCD, "3k '\n1\n2k `\n''p\nq!\n"), "a\nb\n");
 }
 
 #[test]
 fn test_mark_command_sets_first_non_blank() {
-    // 95135: `:k` marks the first non-blank; `` `a `` goes to it -- in ex,
-    // seen as the line; the column shows up in vi.
+    // `:k` marks the first non-blank; `` `a `` goes to it -- in ex, seen as the
+    // line; the column shows up in vi.
     assert_eq!(ok("  a\nb\n", "1k a\n'ap\nq!\n"), "  a\n");
 }
 
 #[test]
 fn test_destination_address_sets_context_mark() {
-    // 95144: `$` as the destination of `:m` is an ex address.
+    // `$` as the destination of `:m` is an ex address.
     assert_eq!(ok(ABCD, "2p\n.m$\n''p\nq!\n"), "b\nb\n");
 }
 
+/// A `-t` tag that is not found is an error; with standard input not a
+/// terminal, the session ends there, running no command (POSIX ex,
+/// CONSEQUENCES OF ERRORS).
 #[test]
-fn test_startup_tag_not_found_still_edits() {
-    let (out, _) = ex_in_tag_dir(
+fn test_startup_tag_not_found_is_an_error() {
+    let (out, code) = ex_in_tag_dir(
         &["-s", "-t", "nosuch"],
         "a\n",
         "f",
         "1",
         "a\nx\n.\n%p\nq!\n",
     );
-    assert_eq!(out, "x\n");
+    assert_eq!((out.as_str(), code), ("", 1));
 }

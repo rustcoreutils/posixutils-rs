@@ -102,9 +102,9 @@ pub fn translate_escape_sequences(input: &str) -> String {
 }
 
 /// Returns true if `input` contains an escape sequence denoting the NUL
-/// character (`\0`, `\00`, `\000`, `\x0`, `\x00`, ...). POSIX 101898-900: a
-/// NUL in a bracket expression / pattern gives undefined behavior, so callers
-/// warn about it.
+/// character (`\0`, `\00`, `\000`, `\x0`, `\x00`, ...). POSIX lex, Regular
+/// Expressions in lex: a NUL in a bracket expression / pattern gives undefined
+/// behavior, so callers warn about it.
 pub fn has_nul_escape(input: &str) -> bool {
     let chars: Vec<char> = input.chars().collect();
     let mut i = 0;

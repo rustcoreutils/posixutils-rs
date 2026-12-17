@@ -133,14 +133,14 @@ fn is_fresh_node(
 }
 
 /// Which symbolic links are acted on by what they refer to, rather than as links
-/// (POSIX cp 90609-90623).
+/// (POSIX cp, DESCRIPTION).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum DerefMode {
     /// `-P`: act on the link itself, whether it is an operand or was found during the walk.
     Never,
     /// `-H`: act on the referent of a link named as an operand, and on nothing else.
     CommandLineOnly,
-    /// `-L`, and the default when `-R` was not given (90610-90612).
+    /// `-L`, and the default when `-R` was not given (POSIX cp, DESCRIPTION).
     Always,
 }
 
@@ -180,7 +180,7 @@ pub struct CopyConfig {
     /// Diagnostic prefix (`"cp"` or `"mv"`) for messages emitted directly by the copy engine.
     pub prog: &'static str,
     /// When `true` (cp), a per-file failure is reported and the walk continues with same-level and
-    /// ancestor entries (POSIX cp CONSEQUENCES OF ERRORS, 90829-90832). When `false` (mv), the
+    /// ancestor entries (POSIX cp, RATIONALE). When `false` (mv), the
     /// first structural error stops the duplication so the source is not removed.
     pub continue_on_error: bool,
     /// What the copy may find at the destination operand itself.
@@ -662,7 +662,7 @@ struct CopiedFile {
 const ID_BITS: u32 = 0o6000;
 
 /// The mode -p gives the copy: the source's twelve permission bits, less set-user-ID and
-/// set-group-ID when the owner could not be duplicated (POSIX cp 90720-90721, mv 108104-108105).
+/// set-group-ID when the owner could not be duplicated (POSIX cp, OPTIONS, -p; mv, DESCRIPTION).
 fn preserved_mode(source_md: &impl MetadataExt, chown_ok: bool) -> libc::mode_t {
     let mut mode = source_md.mode() & 0o7777;
     if !chown_ok {
@@ -1317,7 +1317,7 @@ where
     let source_md = source.metadata().unwrap();
     let at_top_level = state.at_top_level;
     let deref_this_entry = cfg.deref.deref_entry(at_top_level);
-    // Act on the link itself only when the options say so (POSIX 90689).
+    // Act on the link itself only when the options say so (POSIX cp, DESCRIPTION, step 4.c).
     let act_on_link_itself = source.is_symlink().unwrap_or(false) && !deref_this_entry;
     let source_file_type = source_md.file_type();
     let source_is_dir = source_file_type == ftw::FileType::Directory;
@@ -1535,8 +1535,8 @@ where
             let (mut source_file, source_before_read) =
                 open_source(source, source_md, source_open_flags)?;
 
-            // 3.b. POSIX 90670-90671 asks for source_file's permission bits. The set-user-ID and
-            // set-group-ID bits are masked off: the copy belongs to whoever ran cp, so carrying
+            // 3.b. POSIX cp, DESCRIPTION, asks for source_file's permission bits. The set-user-ID
+            // and set-group-ID bits are masked off: the copy belongs to whoever ran cp, so carrying
             // them over would hand that user's privileges to anyone who can run it. Under -p the
             // file is created owner-only, because until the copy is complete and its owner
             // duplicated it holds another user's data under the invoker's ownership; the final
@@ -1628,8 +1628,8 @@ where
                 return Err(io::Error::other(err_str));
             }
 
-            // 3.a.i. The prompt belongs to -i alone (POSIX 90703-90705). -f is only step
-            // 3.a.iii -- "if the descriptor cannot be obtained, unlink and proceed" (90699-90700)
+            // 3.a.i. The prompt belongs to -i alone (POSIX cp, OPTIONS, -i). -f is only step
+            // 3.a.iii -- "if the descriptor cannot be obtained, unlink and proceed" (OPTIONS, -f)
             // -- so it must never prompt: with no terminal the prompt read EOF, took it for a
             // refusal, and exited 0 having copied nothing. An unwritable destination only
             // changes the wording, as it does in GNU cp.
@@ -2724,7 +2724,7 @@ where
                         if let Some(e) = preserve_error {
                             // A characteristics-duplication failure is never fatal: cp
                             // reports it and sets a non-zero exit status; mv reports it but
-                            // must NOT modify its exit status (108114-108115) and still
+                            // must NOT modify its exit status (POSIX mv, DESCRIPTION) and still
                             // completes the move.
                             eprintln!("{}: {}", cfg.prog, error_string(&e));
                             if cfg.continue_on_error {
@@ -2932,7 +2932,7 @@ fn copy_special_file(
 ) -> io::Result<()> {
     let is_fifo = source_file_type == ftw::FileType::Fifo;
 
-    // 4.b. A FIFO takes the source's permission bits (POSIX 90683-90685), all twelve of them:
+    // 4.b. A FIFO takes the source's permission bits (POSIX cp, DESCRIPTION), all twelve of them:
     // unlike a regular file a set-user-ID FIFO is inert, and GNU reproduces the bit too. For the
     // other special types the permissions are implementation-defined, so keep only the ordinary
     // nine. `mknodat` applies the umask, and `-p` sets the exact bits afterwards through

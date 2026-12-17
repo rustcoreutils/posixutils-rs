@@ -113,15 +113,15 @@ fn copy_hierarchy(
     verbose: bool,
 ) -> io::Result<CopiedOperand> {
     let copy_cfg = CopyConfig {
-        // `mv` already asked its own POSIX step-1 question (108060-108064) and step 5 removed the
-        // destination, so the copy engine must not ask again for the same file. `force` here
-        // carries only the cp step-3.a.iii meaning: unlink a destination that cannot be opened
+        // `mv` already asked its own step-1 question (POSIX mv, DESCRIPTION) and step 5
+        // removed the destination, so the copy engine must not ask again for the same file. `force`
+        // here carries only the cp step-3.a.iii meaning: unlink a destination that cannot be opened
         // and retry.
         force: true,
         interactive: false,
         no_clobber: false,
         link: false,
-        // POSIX mv step 6 (108097-108099): links are duplicated as links, including a link
+        // POSIX mv, DESCRIPTION, step 6: links are duplicated as links, including a link
         // named as an operand -- moving one across a filesystem must not turn it into a copy of
         // whatever it points at.
         deref: DerefMode::Never,
@@ -675,9 +675,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     } else {
         let source = &sources[0];
 
-        // First synopsis form (108049-108050): "if source_file names a non-directory file and
-        // target_file ends with a trailing <slash> character, mv shall treat this as an error and
-        // no source_file operands shall be processed."
+        // First synopsis form (POSIX mv, DESCRIPTION): "if source_file names a non-directory file
+        // and target_file ends with a trailing <slash> character, mv shall treat this as an error
+        // and no source_file operands shall be processed."
         if target.as_os_str().as_bytes().ends_with(b"/") {
             if let Ok(md) = fs::symlink_metadata(source) {
                 if !md.is_dir() {

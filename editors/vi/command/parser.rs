@@ -26,6 +26,8 @@ pub struct ParsedCommand {
     pub motion: Option<MotionCommand>,
     /// Extra character argument (for f, F, t, T, r, m, ', `).
     pub char_arg: Option<char>,
+    /// The count between `z` and its character: the new window size.
+    pub window: Option<usize>,
 }
 
 impl ParsedCommand {
@@ -38,6 +40,7 @@ impl ParsedCommand {
             command,
             motion: None,
             char_arg: None,
+            window: None,
         }
     }
 
@@ -67,6 +70,15 @@ impl ParsedCommand {
     }
 }
 
+/// An operator's `/` or `?` motion (motion `\0`): whether it searches the
+/// remembered direction, and its line offset.  It goes with the command,
+/// so `.` repeats this search and no other.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SearchMotion {
+    pub same_way: bool,
+    pub offset: Option<i64>,
+}
+
 /// Motion command for operators.
 #[derive(Debug, Clone)]
 pub struct MotionCommand {
@@ -78,6 +90,8 @@ pub struct MotionCommand {
     pub char_arg: Option<char>,
     /// Whether a count was given (`d3G` against `dG`).
     pub has_count: bool,
+    /// For motion `\0`, the search.
+    pub search: Option<SearchMotion>,
 }
 
 impl MotionCommand {
@@ -87,6 +101,7 @@ impl MotionCommand {
             motion,
             char_arg: None,
             has_count: false,
+            search: None,
         }
     }
 
@@ -265,6 +280,19 @@ impl CommandParser {
                     self.process_motion(c);
                 }
             }
+            // `[line] z [count] character`: digits after `z` are a count.
+            ParserState::WaitingChar
+                if self.command == Some('z')
+                    && c.is_ascii_digit()
+                    && (c != '0' || self.has_count2) =>
+            {
+                self.count2 = self
+                    .count2
+                    .saturating_mul(10)
+                    .saturating_add(c as usize - '0' as usize)
+                    .min(MAX_COUNT);
+                self.has_count2 = true;
+            }
             ParserState::WaitingChar => {
                 self.char_arg = Some(c);
                 self.state = ParserState::Complete;
@@ -309,7 +337,7 @@ impl CommandParser {
         let operators = ['c', 'd', 'y', '<', '>', '!'];
 
         // Commands that need a character argument
-        let char_commands = ['f', 'F', 't', 'T', 'r', 'm', '\'', '`', '@'];
+        let char_commands = ['f', 'F', 't', 'T', 'r', 'm', '\'', '`', '@', 'z'];
 
         // Simple commands (no motion, no char arg)
         // Note: '[' and ']' are NOT in this list because they need to parse as [[ and ]]
@@ -374,6 +402,13 @@ impl CommandParser {
         }
 
         let command = self.command?;
+        // `z`'s second count is the window, not a factor of the line.
+        if command == 'z' {
+            let mut cmd = ParsedCommand::new('z').with_count(self.count1, self.has_count1);
+            cmd.window = self.has_count2.then_some(self.count2);
+            cmd.char_arg = self.char_arg;
+            return Some(cmd);
+        }
         let has_count = self.has_count1 || self.has_count2;
         let count = if has_count {
             let c1 = if self.has_count1 { self.count1 } else { 1 };
@@ -393,9 +428,8 @@ impl CommandParser {
             // The motion carries the *product*, not just the count typed after
             // the operator.  POSIX multiplies the two ("2d3w" deletes six
             // words), and the operator+motion path reads only this count --
-            // so passing count2 alone made `2dw` delete one word and `2d3w`
-            // delete three.  The doubled forms (`dd`, `yy`, `cc`) read
-            // `cmd.count` instead, which is why they were always right.
+            // count2 alone would make `2dw` delete one word.  The doubled
+            // forms (`dd`, `yy`, `cc`) read `cmd.count` instead.
             let mut motion = MotionCommand::new(m).with_count(count);
             motion.has_count = has_count;
             if let Some(c) = self.char_arg {

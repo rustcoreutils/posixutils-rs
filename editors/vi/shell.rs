@@ -48,9 +48,8 @@ impl ShellExecutor {
         }
     }
 
-    /// Use `shell` as the program to run (the `shell` edit option, read
-    /// when a command runs, so `:set shell=` takes effect).  Empty means
-    /// `sh` (95905-95909).
+    /// Use `shell` as the program to run (the `shell` edit option, read when a
+    /// command runs, so `:set shell=` takes effect).  Empty means `sh`.
     pub fn set_program(&mut self, shell: &str) {
         shell.clone_into(&mut self.shell);
         if self.shell.is_empty() {
@@ -102,6 +101,7 @@ impl ShellExecutor {
     ///
     /// This is used for `:!command` - execute and display output.
     pub fn execute(&mut self, command: &str) -> Result<ShellOutput> {
+        let _stop = crate::signals::StopDefault::new();
         let (expanded, _) = self.expand_command(command)?;
         Self::validate_command(&expanded)?;
 
@@ -128,18 +128,19 @@ impl ShellExecutor {
     ///
     /// This is used for `:r !command` - read output into buffer.
     pub fn execute_capture(&mut self, command: &str) -> Result<ShellOutput> {
+        let _stop = crate::signals::StopDefault::new();
         let (expanded, _) = self.expand_command(command)?;
         Self::validate_command(&expanded)?;
 
         // Save as last command
         self.last_command = Some(expanded.clone());
 
-        // #X23: POSIX (ex.md §95278-95280) says the program's standard input
-        // "shall be set to the standard input of the ex program when it was
-        // invoked", so inherit it rather than handing the child /dev/null --
-        // that is what makes `:r !cat` and `:r !sed ...` work at all.
-        // 95279-95280: its standard output *and standard error* go into
-        // the buffer -- one pipe for both, so they keep their order.
+        // POSIX ex `read` says the program's standard input "shall be set to
+        // the standard input of the ex program when it was invoked", so inherit
+        // it rather than handing the child /dev/null -- that is what makes
+        // `:r !cat` and `:r !sed ...` work at all.
+        // Its standard output *and standard error* go into the buffer -- one
+        // pipe for both, so they keep their order.
         let (mut reader, writer) = std::io::pipe()
             .map_err(|e| ViError::ShellError(format!("failed to make a pipe: {}", e)))?;
         let err_writer = writer
@@ -177,14 +178,15 @@ impl ShellExecutor {
     ///
     /// This is used for `:[range]!command` - filter lines through command.
     pub fn filter(&mut self, command: &str, input: &str) -> Result<ShellOutput> {
+        let _stop = crate::signals::StopDefault::new();
         let (expanded, _) = self.expand_command(command)?;
         Self::validate_command(&expanded)?;
 
         // Save as last command
         self.last_command = Some(expanded.clone());
 
-        // 95609-95610: standard output and standard error replace the
-        // lines -- one pipe for both, so they keep their order.
+        // POSIX ex `!`: standard output and standard error replace the lines --
+        // one pipe for both, so they keep their order.
         let (mut reader, writer) = std::io::pipe()
             .map_err(|e| ViError::ShellError(format!("failed to make a pipe: {}", e)))?;
         let err_writer = writer
@@ -204,13 +206,11 @@ impl ShellExecutor {
 
         // Feed stdin from a separate thread.  `wait_with_output` cannot start
         // draining the child's stdout until the write finishes, so writing
-        // inline deadlocks as soon as the child's output fills the pipe
-        // buffer: each side waits for the other, and `:1,$!cat` on anything
-        // past ~64 KB hung the editor outright.
-        // Held until after the join below: a command that exits early (`!head`)
-        // closes this pipe, and the feeder thread must see EPIPE rather than
-        // the process taking the signal and losing the buffer.
-        let _sigpipe = plib::io::SigPipeIgnored::new();
+        // inline deadlocks as soon as the child's output fills the pipe buffer:
+        // each side waits for the other, and `:1,$!cat` on a large buffer hangs
+        // the editor.  A command that exits early (`!head`) closes this
+        // pipe, and the feeder sees EPIPE (see
+        // `signals::survive_write_failures`).
 
         let feeder = child.stdin.take().map(|mut stdin| {
             // The bytes the buffer stands for, escaped bytes as themselves.
@@ -256,6 +256,7 @@ impl ShellExecutor {
     ///
     /// This is used for `:w !command` - write buffer to command.
     pub fn write_to(&mut self, command: &str, input: &str) -> Result<ShellOutput> {
+        let _stop = crate::signals::StopDefault::new();
         let (expanded, _) = self.expand_command(command)?;
         Self::validate_command(&expanded)?;
 
@@ -271,11 +272,22 @@ impl ShellExecutor {
             .spawn()
             .map_err(|e| ViError::ShellError(format!("failed to spawn command: {}", e)))?;
 
-        // Write input to stdin
+        // Write input to stdin.  A command that exits without reading all
+        // its input (`true`, `head`) gives us EPIPE; that is the command's
+        // choice, not an error.
         if let Some(mut stdin) = child.stdin.take() {
-            stdin
-                .write_all(&crate::bytes::encode(input))
-                .map_err(|e| ViError::ShellError(format!("failed to write to command: {}", e)))?;
+            match stdin.write_all(&crate::bytes::encode(input)) {
+                Err(e) if e.kind() != std::io::ErrorKind::BrokenPipe => {
+                    // Closed first, so a child reading to the end exits.
+                    drop(stdin);
+                    let _ = child.wait();
+                    return Err(ViError::ShellError(format!(
+                        "failed to write to command: {}",
+                        e
+                    )));
+                }
+                _ => {}
+            }
         }
 
         // Wait for completion
@@ -294,6 +306,7 @@ impl ShellExecutor {
     ///
     /// This is used for `:shell` - spawn interactive shell.
     pub fn interactive(&mut self) -> Result<ShellOutput> {
+        let _stop = crate::signals::StopDefault::new();
         // An interactive shell needs a terminal to be interactive *with*.
         // Started without one it inherits the editor's piped stdin, competes
         // for the controlling terminal and stops -- which reads as the editor
@@ -323,10 +336,10 @@ impl ShellExecutor {
     }
 }
 
-/// Expand `text` per 94657-94672: unescaped `%` is the `current`
-/// pathname and `#` the `alternate` one -- an error if that is not set --
-/// and, when `last` is given (a shell command), `!` is the previous shell
-/// command.  `\` before one of them makes it the character, and in a file
+/// Expand `text` per POSIX ex, Command Line Parsing: unescaped `%` is the
+/// `current` pathname and `#` the `alternate` one -- an error if that is not
+/// set -- and, when `last` is given (a shell command), `!` is the previous
+/// shell command.  `\` before one of them makes it the character, and in a file
 /// name (no `last`) so does `\` before `\`.
 /// Returns the text and whether anything was substituted.
 pub fn expand(
@@ -377,7 +390,7 @@ pub fn expand(
 }
 
 /// A program's output with each <carriage-return><newline> pair made one
-/// <newline> (95283-95284, 95612-95614); a lone <carriage-return> stays.
+/// <newline> (POSIX ex `read` and `!`); a lone <carriage-return> stays.
 fn fold_crlf(bytes: Vec<u8>) -> Vec<u8> {
     if !bytes.windows(2).any(|w| w == b"\r\n") {
         return bytes;
@@ -404,16 +417,6 @@ pub struct ShellOutput {
     pub exit_code: i32,
     /// Captured stdout (empty if not captured).
     pub stdout: Vec<u8>,
-}
-
-impl ShellOutput {
-    /// Get stdout as editor text.
-    ///
-    /// Bytes that are not UTF-8 are escaped, not replaced, so the output can
-    /// go into the buffer and back out unchanged.
-    pub fn stdout_string(&self) -> String {
-        crate::bytes::decode(&self.stdout)
-    }
 }
 
 #[cfg(test)]
@@ -496,7 +499,7 @@ mod tests {
         let mut exec = ShellExecutor::new("/bin/sh");
         let output = exec.execute_capture("echo hello").unwrap();
         assert!(output.success);
-        assert_eq!(output.stdout_string().trim(), "hello");
+        assert_eq!(crate::bytes::decode(&output.stdout).trim(), "hello");
     }
 
     #[test]
@@ -504,7 +507,10 @@ mod tests {
         let mut exec = ShellExecutor::new("/bin/sh");
         let output = exec.filter("sort", "banana\napple\ncherry\n").unwrap();
         assert!(output.success);
-        assert_eq!(output.stdout_string(), "apple\nbanana\ncherry\n");
+        assert_eq!(
+            crate::bytes::decode(&output.stdout),
+            "apple\nbanana\ncherry\n"
+        );
     }
 
     #[test]
@@ -512,6 +518,6 @@ mod tests {
         let mut exec = ShellExecutor::new("/bin/sh");
         let output = exec.filter("tr a-z A-Z", "hello world\n").unwrap();
         assert!(output.success);
-        assert_eq!(output.stdout_string(), "HELLO WORLD\n");
+        assert_eq!(crate::bytes::decode(&output.stdout), "HELLO WORLD\n");
     }
 }

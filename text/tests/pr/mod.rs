@@ -390,10 +390,10 @@ fn pr_merge_of_empty_files() {
 #[test]
 fn pr_form_feed_and_pause_without_a_terminal() {
     // -f and -F both "use a <form-feed> for new pages, instead of the default
-    // behavior that uses a sequence of <newline> characters" (POSIX 111703,
-    // 111706). They differ only in the pause, and the pause is conditional:
-    // -f pauses "if standard output is a TTY device" (111852-111855), as does
-    // -p (111731). Standard output here is a pipe, so neither may pause -- and
+    // behavior that uses a sequence of <newline> characters" (POSIX pr,
+    // OPTIONS). They differ only in the pause, and the pause is conditional:
+    // -f pauses "if standard output is a TTY device" (RATIONALE), as does
+    // -p (OPTIONS). Standard output here is a pipe, so neither may pause -- and
     // pr must not block on /dev/tty just because it inherited a controlling
     // terminal, which is what `pr -f file > out` used to do, forever.
     let f = pr_tmp("ff", &"line\n".repeat(200));

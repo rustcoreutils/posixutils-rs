@@ -7,8 +7,8 @@
 // SPDX-License-Identifier: MIT
 //
 
-//! POSIX 105578-105607: an included file that a rule can make is made, and
-//! read once it has been ("delayed remaking").
+//! POSIX make, Include Lines: an included file that a rule can make is made,
+//! and read once it has been ("delayed remaking").
 
 use crate::common::Dir;
 
@@ -118,7 +118,7 @@ fn a_missing_include_nothing_makes_is_an_error() {
     assert!(run.stderr.contains("nosuch.mk"), "stderr: {}", run.stderr);
 }
 
-// POSIX 105572-105577: the line names one or more pathnames, separated by
+// POSIX make, Include Lines: the line names one or more pathnames, separated by
 // blanks.
 #[test]
 fn an_include_line_names_several_files() {

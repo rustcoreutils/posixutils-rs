@@ -16,12 +16,13 @@
 //! - N repeat in opposite direction
 //! - Pattern matching with BRE (Basic Regular Expressions)
 
-use crate::buffer::{floor_char_boundary, next_char_boundary, Buffer, Position};
-use crate::bytes::TextRegex;
+use crate::buffer::{next_char_boundary, prev_char_boundary, Buffer, Position};
+use crate::bytes::{TextRegex, TextSubject};
 use crate::error::{Result, ViError};
 use crate::ex::command::CTRL_V;
 use crate::options::Options;
 use plib::regex::{Match, RegexFlags};
+use std::borrow::Cow;
 
 /// Direction of search.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -127,122 +128,80 @@ impl SearchState {
         self.regex.is_some()
     }
 
-    /// Search forward from a position.
+    /// Search forward from a position: to the first match after the
+    /// cursor, or with wrapscan, round from the first line to the last
+    /// match before it (POSIX vi, Find Regular Expression).  Each line is
+    /// matched whole, so `^` and `$` are its ends.
     pub fn search_forward(&self, buffer: &Buffer, from: Position) -> Result<Position> {
         let regex = self.regex.as_ref().ok_or(ViError::NoPreviousSearch)?;
-
-        let line_count = buffer.line_count();
-        let start_line = from.line;
-        let start_col = from.column;
-
-        // Search from current position to end of file
-        for line_num in start_line..=line_count {
+        let first_at =
+            |content: &str, at: usize| regex.captures_at(content, at).map(|caps| caps[0].start);
+        let (start_line, start_col) = (from.line, from.column);
+        if let Some(line) = buffer.line(start_line) {
+            let content = line.content();
+            let after = next_char_boundary(content, start_col).unwrap_or(content.len());
+            if let Some(s) = first_at(content, after).filter(|&s| landing(content, s) > start_col) {
+                return Ok(Position::new(start_line, s));
+            }
+        }
+        let later = (start_line + 1)..=buffer.line_count();
+        let wrapped = if self.wrapscan { 1..start_line } else { 1..1 };
+        for line_num in later.chain(wrapped) {
             if let Some(line) = buffer.line(line_num) {
-                let content = line.content();
-                let search_start = if line_num == start_line {
-                    // Start after the character under the cursor.
-                    next_char_boundary(content, start_col).unwrap_or(content.len())
-                } else {
-                    0
-                };
-
-                // `<=`, not `<`: an empty line has search_start == len == 0,
-                // and a pattern like `^$` matches exactly there.
-                if search_start <= content.len() {
-                    // Past the start of the line the slice's first byte is not
-                    // a beginning of line, so `^` must not match there -- the
-                    // same rule `captures_at` needs, and for the same reason.
-                    let found = if search_start == 0 {
-                        regex.find(&content[search_start..])
-                    } else {
-                        regex.find_notbol(&content[search_start..])
-                    };
-                    if let Some(mat) = found {
-                        return Ok(Position::new(line_num, search_start + mat.start));
-                    }
+                if let Some(s) = first_at(line.content(), 0) {
+                    return Ok(Position::new(line_num, s));
                 }
             }
         }
-
-        // Wrap to beginning if wrapscan is on
         if self.wrapscan {
-            for line_num in 1..start_line {
-                if let Some(line) = buffer.line(line_num) {
-                    let content = line.content();
-                    if let Some(mat) = regex.find(content) {
-                        return Ok(Position::new(line_num, mat.start));
-                    }
-                }
-            }
-
-            // Check start line before the starting column
             if let Some(line) = buffer.line(start_line) {
-                let content = line.content();
-                let search_end = floor_char_boundary(content, start_col);
-                if search_end > 0 {
-                    if let Some(mat) = regex.find(&content[..search_end]) {
-                        return Ok(Position::new(start_line, mat.start));
-                    }
+                if let Some(s) = first_at(line.content(), 0).filter(|&s| s < start_col) {
+                    return Ok(Position::new(start_line, s));
                 }
             }
         }
-
         Err(ViError::PatternNotFound(
             self.pattern.clone().unwrap_or_default(),
         ))
     }
 
-    /// Search backward from a position.
+    /// Search backward from a position: to the last match before the
+    /// cursor, or with wrapscan, round from the last line to the first
+    /// match after it.  Each line is matched whole, as for
+    /// [`Self::search_forward`].
     pub fn search_backward(&self, buffer: &Buffer, from: Position) -> Result<Position> {
         let regex = self.regex.as_ref().ok_or(ViError::NoPreviousSearch)?;
-
-        let start_line = from.line;
-        let start_col = from.column;
-
-        // Search from current position to beginning of file
-        for line_num in (1..=start_line).rev() {
+        let last = |content: &str| regex.last_start_before(content, usize::MAX);
+        let (start_line, start_col) = (from.line, from.column);
+        if let Some(line) = buffer.line(start_line) {
+            if let Some(s) = regex.last_start_before(line.content(), start_col) {
+                return Ok(Position::new(start_line, s));
+            }
+        }
+        let earlier = (1..start_line).rev();
+        let wrap_to = if self.wrapscan {
+            buffer.line_count()
+        } else {
+            start_line
+        };
+        for line_num in earlier.chain(((start_line + 1)..=wrap_to).rev()) {
             if let Some(line) = buffer.line(line_num) {
-                let content = line.content();
-                let search_end = if line_num == start_line {
-                    floor_char_boundary(content, start_col)
-                } else {
-                    content.len()
-                };
-
-                // Find last match before search_end
-                if search_end > 0 {
-                    if let Some(pos) = find_last_match(regex, &content[..search_end]) {
-                        return Ok(Position::new(line_num, pos));
-                    }
+                if let Some(s) = last(line.content()) {
+                    return Ok(Position::new(line_num, s));
                 }
             }
         }
-
-        // Wrap to end if wrapscan is on
         if self.wrapscan {
-            let line_count = buffer.line_count();
-            for line_num in ((start_line + 1)..=line_count).rev() {
-                if let Some(line) = buffer.line(line_num) {
-                    let content = line.content();
-                    if let Some(pos) = find_last_match(regex, content) {
-                        return Ok(Position::new(line_num, pos));
-                    }
-                }
-            }
-
-            // Check start line after the starting column
             if let Some(line) = buffer.line(start_line) {
                 let content = line.content();
-                let search_start = next_char_boundary(content, start_col).unwrap_or(content.len());
-                if search_start < content.len() {
-                    // As above: this slice does not begin a line.
-                    if let Some(pos) = find_last_match_notbol(regex, &content[search_start..]) {
-                        return Ok(Position::new(start_line, search_start + pos));
-                    }
+                // Where the cursor lands grows with where the match
+                // begins: if the last does not land after the cursor, none
+                // does.
+                if let Some(s) = last(content).filter(|&s| landing(content, s) > start_col) {
+                    return Ok(Position::new(start_line, s));
                 }
             }
         }
-
         Err(ViError::PatternNotFound(
             self.pattern.clone().unwrap_or_default(),
         ))
@@ -331,45 +290,15 @@ fn convert_pattern(pattern: &str, magic: bool) -> String {
     result
 }
 
-/// Find the last match of a regex in a string.
-fn find_last_match(regex: &TextRegex, text: &str) -> Option<usize> {
-    let mut last_pos = None;
-    for mat in regex.find_iter(text) {
-        last_pos = Some(mat.start);
+/// Where the cursor goes for a match starting at byte `start` of a line:
+/// there, or for a match at the end of the line (an empty one, as for
+/// `$`), its last character.
+fn landing(content: &str, start: usize) -> usize {
+    if start < content.len() {
+        start
+    } else {
+        prev_char_boundary(content, content.len()).unwrap_or(0)
     }
-    last_pos
-}
-
-/// As [`find_last_match`], for a slice that does not begin a line: `^` must
-/// not match at its start.
-///
-/// There is no NOTBOL form of `find_iter`, so walk the slice by hand -- every
-/// step searches a remainder, which is never a beginning of line.
-fn find_last_match_notbol(regex: &TextRegex, text: &str) -> Option<usize> {
-    let mut last_pos = None;
-    let mut offset = 0usize;
-    while offset <= text.len() {
-        let Some(mat) = regex.find_notbol(&text[offset..]) else {
-            break;
-        };
-        let abs = offset + mat.start;
-        last_pos = Some(abs);
-        // Advance past this match, keeping `offset` on a character boundary so
-        // the next slice is valid; an empty match advances by one character.
-        let next = if mat.end > mat.start {
-            offset + mat.end
-        } else {
-            match text[abs..].chars().next() {
-                Some(c) => abs + c.len_utf8(),
-                None => break,
-            }
-        };
-        if next <= offset {
-            break;
-        }
-        offset = next;
-    }
-    last_pos
 }
 
 /// Pending case conversion applied to replacement text as it is emitted.
@@ -388,10 +317,10 @@ enum CaseMode {
 ///
 /// Supports `&` (whole match), `\1`-`\9` (back-references), `\&` (literal `&`),
 /// `\\` (literal backslash), `~` (the previous replacement, passed in as
-/// `prev`), the POSIX case escapes `\u \l \U \L \e \E` (ex.md
-/// §95726-95732), and a carriage return -- `\`-escaped, or `^V`-quoted in
-/// vi -- as a line split.  With `magic` off, `&` and `~` are literal and
-/// `\&` and `\~` are the special ones (95712-95714).
+/// `prev`), the POSIX case escapes `\u \l \U \L \e \E` (POSIX ex, Replacement
+/// Strings), and a carriage return -- `\`-escaped, or `^V`-quoted in vi -- as a
+/// line split.  With `magic` off, `&` and `~` are literal and `\&` and `\~` are
+/// the special ones.
 fn build_replacement(
     template: &str,
     input: &str,
@@ -450,11 +379,11 @@ fn build_replacement(
                 let text = input[m.start..m.end].to_string();
                 push(&mut result, &text, &mut sticky, &mut one_shot);
             }
-            // `~` stands for the previous replacement text (ex.md §95724).
+            // `~` stands for the previous replacement text.
             '~' => push(&mut result, prev, &mut sticky, &mut one_shot),
-            // POSIX 95369-95371: a carriage return entered in the
-            // replacement -- `^V^M` in open or vi mode, `\` and a newline in
-            // ex -- splits the line there, and is itself discarded.
+            // POSIX ex `substitute`: a carriage return entered in the
+            // replacement -- `^V^M` in open or vi mode, `\` and a newline in ex
+            // -- splits the line there, and is itself discarded.
             '\r' => result.push('\n'),
             // vi keeps a `^V` on the command line with the character it
             // quotes; here it quotes that character, and a quoted carriage
@@ -464,8 +393,8 @@ fn build_replacement(
                 Some(q) => push(&mut result, &q.to_string(), &mut sticky, &mut one_shot),
                 None => {}
             },
-            // POSIX 95724: after a backslash, any character but these is
-            // itself -- `\n` is `n`, `\t` is `t`.
+            // POSIX ex, Replacement Strings: after a backslash, any character
+            // but these is itself -- `\n` is `n`, `\t` is `t`.
             '\\' => match chars.next() {
                 Some('\r') | Some('\n') => result.push('\n'),
                 Some('&') => push(&mut result, "&", &mut sticky, &mut one_shot),
@@ -503,8 +432,7 @@ fn build_replacement(
 
 /// Substitute engine for :s command.
 #[derive(Debug)]
-/// Everything `:s` needs, replacing what had grown to seven positional
-/// parameters.
+/// Everything `:s` needs, gathered in one struct.
 pub struct SubstituteConfig<'a> {
     /// The BRE to match.
     pub pattern: &'a str,
@@ -514,19 +442,11 @@ pub struct SubstituteConfig<'a> {
     pub global: bool,
     /// `c` -- confirm each substitution.
     pub confirm: bool,
-    /// `p` -- print each changed line.
-    pub print: bool,
-    /// `l` -- print each changed line in unambiguous (`list`) form.
-    pub list: bool,
-    /// `#` -- print each changed line with its line number.
-    pub number: bool,
-    /// `n` -- report the match count without substituting.
-    pub count_only: bool,
     /// The `ignorecase` edit option.
     pub ignorecase: bool,
     /// The `magic` edit option.
     pub magic: bool,
-    /// Previous replacement text, which `~` expands to (ex.md §95724).
+    /// Previous replacement text, which `~` expands to.
     pub prev_replacement: &'a str,
 }
 
@@ -538,10 +458,6 @@ impl<'a> SubstituteConfig<'a> {
             replacement,
             global: false,
             confirm: false,
-            print: false,
-            list: false,
-            number: false,
-            count_only: false,
             ignorecase: false,
             magic: true,
             prev_replacement: "",
@@ -551,12 +467,6 @@ impl<'a> SubstituteConfig<'a> {
     /// Substitute every match on the line (`g`).
     pub fn with_global(mut self, v: bool) -> Self {
         self.global = v;
-        self
-    }
-
-    /// Report the match count without substituting (`n`).
-    pub fn with_count_only(mut self, v: bool) -> Self {
-        self.count_only = v;
         self
     }
 
@@ -576,14 +486,6 @@ pub struct Substitutor {
     global: bool,
     /// Confirm flag.
     confirm: bool,
-    /// Print flag.
-    print: bool,
-    /// List flag (`l`).
-    list: bool,
-    /// Number flag (`#`).
-    number: bool,
-    /// Count flag (count matches, don't substitute).
-    count_only: bool,
     /// Previous replacement, for `~`.
     prev_replacement: String,
     /// The `magic` edit option, for the replacement's `&` and `~`.
@@ -602,67 +504,16 @@ impl Substitutor {
             replacement: cfg.replacement.to_string(),
             global: cfg.global,
             confirm: cfg.confirm,
-            print: cfg.print,
-            list: cfg.list,
-            number: cfg.number,
-            count_only: cfg.count_only,
             prev_replacement: cfg.prev_replacement.to_string(),
             magic: cfg.magic,
         })
     }
 
-    /// Substitute in a single line.
-    /// Returns (new_line, substitution_count).
-    pub fn substitute_line(&self, line: &str) -> (String, usize) {
-        if self.count_only {
-            let count = self.regex.find_iter(line).len();
-            return (line.to_string(), count);
-        }
-
-        let mut result = String::new();
-        let mut last_end = 0usize;
-        let mut pos = 0usize;
-        let mut count = 0usize;
-
-        while let Some(caps) = self.regex.captures_at(line, pos) {
-            let m = caps[0];
-            let (ms, me) = (m.start, m.end);
-            result.push_str(&line[last_end..ms]);
-            result.push_str(&build_replacement(
-                &self.replacement,
-                line,
-                &caps,
-                &self.prev_replacement,
-                self.magic,
-            ));
-            last_end = me;
-            count += 1;
-
-            // Advance past this match, keeping `pos` on a char boundary.
-            let next = if me > ms {
-                me
-            } else {
-                line[me..]
-                    .chars()
-                    .next()
-                    .map(|c| me + c.len_utf8())
-                    .unwrap_or(me + 1)
-            };
-            if next > line.len() {
-                break;
-            }
-            pos = next;
-
-            if !self.global {
-                break;
-            }
-        }
-
-        if count == 0 {
-            return (line.to_string(), 0);
-        }
-        result.push_str(&line[last_end..]);
-        (result, count)
+    /// Substitute in a single line: the line as it becomes, and the
+    /// number of substitutions.  A line nothing changes is `line` itself,
+    /// borrowed: `:%s` on a large buffer copies only the lines it changes.
+    pub fn substitute_line<'a>(&self, line: &'a str) -> (Cow<'a, str>, usize) {
+        self.substitute_line_confirmed(line, |_, _, _| true)
     }
 
     /// Check if confirm mode is on.
@@ -670,25 +521,14 @@ impl Substitutor {
         self.confirm
     }
 
-    /// Check if print mode is on.
-    pub fn should_print(&self) -> bool {
-        self.print
-    }
-
-    /// True when the changed line should be shown in `list` (`l`) form.
-    pub fn should_list(&self) -> bool {
-        self.list
-    }
-
-    /// True when the changed line should be shown with its line number (`#`).
-    pub fn should_number(&self) -> bool {
-        self.number
-    }
-
     /// Substitute in a single line, asking `confirm` whether to apply each
-    /// match. Used for the `c` flag; `substitute_line` is the unconditional
-    /// form. Returns (new_line, substitutions_applied).
-    pub fn substitute_line_confirmed<F>(&self, line: &str, mut confirm: F) -> (String, usize)
+    /// match: the line as it becomes, and the number of substitutions.  A
+    /// line nothing changes is `line` itself, borrowed.
+    pub fn substitute_line_confirmed<'a, F>(
+        &self,
+        line: &'a str,
+        mut confirm: F,
+    ) -> (Cow<'a, str>, usize)
     where
         F: FnMut(&str, usize, usize) -> bool,
     {
@@ -697,7 +537,10 @@ impl Substitutor {
         let mut pos = 0usize;
         let mut count = 0usize;
 
-        while let Some(caps) = self.regex.captures_at(line, pos) {
+        // One subject for every search of the line: a long line with many
+        // matches is not copied once per match.
+        let subject = TextSubject::new(line);
+        while let Some(caps) = self.regex.captures_in(&subject, pos) {
             let m = caps[0];
             let (ms, me) = (m.start, m.end);
             result.push_str(&line[last_end..ms]);
@@ -734,13 +577,11 @@ impl Substitutor {
             }
         }
 
+        if count == 0 {
+            return (Cow::Borrowed(line), 0);
+        }
         result.push_str(&line[last_end..]);
-        (result, count)
-    }
-
-    /// Check if count-only mode is on.
-    pub fn is_count_only(&self) -> bool {
-        self.count_only
+        (Cow::Owned(result), count)
     }
 }
 
@@ -769,6 +610,37 @@ mod tests {
         // Search from line 3 should wrap to line 1
         let pos = search.search_forward(&buffer, Position::new(3, 0)).unwrap();
         assert_eq!(pos, Position::new(1, 0));
+    }
+
+    /// A search sees each line whole: `$` is the end of the line, never
+    /// where the cursor cuts it, and a match where the cursor already is
+    /// -- on an empty line, or `$` from the last character -- is not the
+    /// next one.
+    #[test]
+    fn test_search_sees_the_whole_line() {
+        let find = |text: &str, pat: &str, dir, at: (usize, usize)| {
+            let mut search = SearchState::new();
+            search.set_pattern(pat, dir).unwrap();
+            let from = Position::new(at.0, at.1);
+            match dir {
+                SearchDirection::Forward => search.search_forward(&make_buffer(text), from),
+                SearchDirection::Backward => search.search_backward(&make_buffer(text), from),
+            }
+            .ok()
+            .map(|p| (p.line, p.column))
+        };
+        use SearchDirection::{Backward, Forward};
+        // Backward from `c`: "ab" is not a line that ends in `b`.
+        assert_eq!(find("abc\n", "b$", Backward, (1, 2)), None);
+        assert_eq!(find("abc\nb\n", "b$", Backward, (1, 2)), Some((2, 0)));
+        // Forward, wrapping onto the start line: "a" is not a line either.
+        assert_eq!(find("ab\nzz\n", "a$", Forward, (1, 1)), None);
+        // Forward from an empty line: the next empty line, not this one.
+        assert_eq!(find("\nx\n\n", "^$", Forward, (1, 0)), Some((3, 0)));
+        // `$` from the last character is the next line's end.
+        assert_eq!(find("abc\nd\n", "$", Forward, (1, 2)), Some((2, 1)));
+        // Overlapping matches all count going backward.
+        assert_eq!(find("aaa\n", "aa", Backward, (1, 2)), Some((1, 1)));
     }
 
     #[test]
@@ -863,19 +735,6 @@ mod tests {
     }
 
     #[test]
-    fn test_substitute_count_only() {
-        let sub = Substitutor::new(
-            SubstituteConfig::new("foo", "bar")
-                .with_global(true)
-                .with_count_only(true),
-        )
-        .unwrap();
-        let (result, count) = sub.substitute_line("foo baz foo");
-        assert_eq!(result, "foo baz foo"); // Unchanged
-        assert_eq!(count, 2);
-    }
-
-    #[test]
     fn test_substitute_ampersand() {
         let sub = Substitutor::new(SubstituteConfig::new("foo", "[&]")).unwrap();
         let (result, _) = sub.substitute_line("foo bar");
@@ -888,6 +747,8 @@ mod tests {
         let (result, count) = sub.substitute_line("foo bar");
         assert_eq!(result, "foo bar");
         assert_eq!(count, 0);
+        // The line itself, not a copy.
+        assert!(matches!(result, Cow::Borrowed(_)));
     }
 
     #[test]

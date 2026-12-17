@@ -192,9 +192,10 @@ fn test_awk_high_field_assignment() {
 
 #[test]
 fn test_awk_uninitialized_field_comparison() {
-    // POSIX: nonexistent fields (85506) and empty fields from $0/FS (85511) have
-    // the uninitialized value, so they compare numerically equal to 0 while
-    // still being string-equal to "". Populated fields are unaffected.
+    // POSIX awk, Variables and Special Variables: nonexistent fields and empty
+    // fields from $0/FS have the uninitialized value, so they compare
+    // numerically equal to 0 while still being string-equal to "". Populated
+    // fields are unaffected.
     test_awk(
         vec![
             "-F".to_string(),
@@ -3314,7 +3315,8 @@ fn awk_utf8_invalid_bytes_and_octal_escapes() {
         b"tea \xff\n"
     );
 
-    // Concatenated octal escapes produce raw UTF-8 bytes in UTF-8 locale (POSIX 85621).
+    // Concatenated octal escapes produce raw UTF-8 bytes in UTF-8 locale (POSIX
+    // awk, Regular Expressions).
     assert_eq!(
         run("BEGIN { s = \"\\303\\251\"; print s, length(s) }", b""),
         b"\xc3\xa9 1\n"
@@ -3405,7 +3407,8 @@ fn awk_logical_ere_getline_fs_and_close_semantics() {
             "",
             "1 1 0 1 0 0\n",
         ),
-        // Standalone /ere/ evaluates to numeric 1 or 0 (POSIX 85654).
+        // Standalone /ere/ evaluates to numeric 1 or 0 (POSIX awk, Regular
+        // Expressions).
         (
             "{ split(\"1.0\", a); print (/foo/ == a[1]) }",
             "foo\n",
@@ -3421,7 +3424,8 @@ fn awk_logical_ere_getline_fs_and_close_semantics() {
             "foo\n",
             "0 1\n",
         ),
-        // cmd | getline must not modify NR or FNR (POSIX 85922-85933).
+        // cmd | getline must not modify NR or FNR (POSIX awk, Input/Output and
+        // General Functions).
         (
             "BEGIN { \"echo a\" | getline x; print x, NR, FNR; close(\"echo a\") }",
             "",
@@ -3522,7 +3526,8 @@ fn awk_length_match_gsub_and_split_array_handling() {
 fn awk_lazy_field_splitting_semantics() {
     assert_awk_cases(&[
         // FS changed before first field reference splits the current record
-        // with the FS that was active when the record was read (POSIX 85552).
+        // with the FS that was active when the record was read (POSIX awk,
+        // Variables and Special Variables).
         (
             "{ FS = \":\"; print $1, NF }",
             "a b:c\nd e:f\n",

@@ -30,10 +30,10 @@ use std::cell::{Cell, RefCell};
 /// process rather than report anything.
 const MAX_EXPANSION_DEPTH: usize = 200;
 
-/// How deep delayed-expansion macros may nest, one expanded inside the
-/// value of another. POSIX 105785 asks for at least 100 levels. Each level
-/// is a few stack frames, and a thread Rust starts, a test's among them, has
-/// 2 MiB of stack: in a debug build about 550 levels fill it.
+/// How deep delayed-expansion macros may nest, one expanded inside the value of
+/// another. POSIX make, Macros, asks for at least 100 levels. Each level is a
+/// few stack frames, and a thread Rust starts, a test's among them, has 2 MiB
+/// of stack: in a debug build about 550 levels fill it.
 pub(crate) const MAX_MACRO_NESTING: usize = 400;
 
 /// Per-expansion state shared by every nested `Ctx`.
@@ -452,11 +452,11 @@ fn f_join(a: &str, b: &str) -> String {
 }
 
 /// The shell running `command` for `$(shell ...)` or `!=`, "as if it were
-/// passed as the argument to the system() interface" (POSIX 105744-105746):
-/// only its standard output is captured, and it shares make's standard
-/// input and standard error, so its diagnostics are seen. libselinux's
-/// `$(shell $(PKG_CONFIG) --cflags ...)` said nothing when pkg-config could
-/// not find the package.
+/// passed as the argument to the system() interface" (POSIX make, Macros): only
+/// its standard output is captured, and it shares make's standard input and
+/// standard error, so its diagnostics are seen. libselinux's
+/// `$(shell $(PKG_CONFIG) --cflags ...)` said nothing when pkg-config could not
+/// find the package.
 pub(crate) fn shell_command(command: &str) -> std::process::Command {
     let mut shell = std::process::Command::new("sh");
     shell

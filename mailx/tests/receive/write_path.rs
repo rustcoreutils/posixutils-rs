@@ -84,7 +84,8 @@ fn quit_rewrite_preserves_inode() {
     assert_eq!(output.status.code(), Some(0), "exit status");
 }
 
-/// `noappend` places migrated messages at the *start* of mbox (spec 104579).
+/// `noappend` places migrated messages at the *start* of mbox (POSIX mailx,
+/// Internal Variables in mailx: append).
 ///
 /// It must never truncate mbox: the previously-saved mail has to survive.
 #[test]
@@ -223,7 +224,8 @@ fn quit_rewrite_preserves_delivered_tail() {
     assert_eq!(output.status.code(), Some(0), "exit status");
 }
 
-/// An emptied mailbox is removed, or truncated when `keep` is set (spec 104636).
+/// An emptied mailbox is removed, or truncated when `keep` is set (POSIX mailx,
+/// Internal Variables in mailx).
 #[test]
 fn emptied_mailbox_removed_unless_keep_is_set() {
     let one = "From alice@example.com Fri Nov 29 10:00:00 2024\n\
@@ -255,7 +257,8 @@ fn emptied_mailbox_removed_unless_keep_is_set() {
     assert_eq!(output.status.code(), Some(0), "exit status");
 }
 
-/// `append` places migrated messages after the existing mbox content (spec 104579).
+/// `append` places migrated messages after the existing mbox content (POSIX
+/// mailx, Internal Variables in mailx).
 #[test]
 fn append_places_migrated_messages_last() {
     let sys = create_temp_mbox(

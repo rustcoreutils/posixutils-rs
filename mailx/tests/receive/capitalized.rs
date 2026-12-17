@@ -27,8 +27,8 @@ pub(super) fn capitalized_fixture() -> NamedTempFile {
     )
 }
 
-/// `Print` and `Type` override `discard`; `print` and `type` honor it
-/// (spec 104756).
+/// `Print` and `Type` override `discard`; `print` and `type` honor it (POSIX
+/// mailx, Discard Header Fields).
 #[test]
 fn capitalized_print_overrides_discard() {
     for (cmd, want_secret) in [
@@ -58,7 +58,8 @@ fn capitalized_print_overrides_discard() {
     }
 }
 
-/// `Reply` addresses the sender; `reply` addresses everyone (spec 104905-104916).
+/// `Reply` addresses the sender; `reply` addresses everyone (POSIX mailx, Reply
+/// to a Message or a Message List).
 #[test]
 fn capitalized_reply_addresses_sender_only() {
     for (cmd, want_all) in [("reply 1", true), ("Reply 1", false), ("R 1", false)] {
@@ -93,7 +94,7 @@ fn capitalized_reply_addresses_sender_only() {
 }
 
 /// `Save` and `Copy` name a file after the author; only `Save` marks the
-/// message saved (spec 104738-104742, 104958-104961).
+/// message saved (POSIX mailx, Copy Messages and Save Messages).
 #[test]
 fn capitalized_save_and_copy_use_the_author_name() {
     for (cmd, want_saved) in [("Copy 1", false), ("Save 1", true), ("S 1", true)] {

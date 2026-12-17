@@ -61,7 +61,7 @@ impl DeltaEntry {
     }
 }
 
-/// The release list carried by the `l` flag (POSIX 84047-84054).
+/// The release list carried by the `l` flag (POSIX admin, OPTIONS).
 ///
 /// The `a` form locks *every* release, which is the opposite of locking none.
 /// Encoding `a` as an empty `Vec` made the two indistinguishable, so `:LK:`

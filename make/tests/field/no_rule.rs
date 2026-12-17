@@ -56,10 +56,10 @@ fn under_k_make_does_not_say_it_stops() {
     assert_eq!(run.code, Some(2));
 }
 
-/// POSIX 105672: a prerequisite of `.PHONY` is a target itself, so one with
-/// no rule is a target with no commands, not a missing file. binutils'
-/// top-level Makefile has `.PHONY: all-stage1 clean-stage1` and `do-clean:
-/// clean-stage1` with no rule for `clean-stage1`.
+/// POSIX make, Target Rules: a prerequisite of `.PHONY` is a target itself, so
+/// one with no rule is a target with no commands, not a missing file. binutils'
+/// top-level Makefile has `.PHONY: all-stage1 clean-stage1` and
+/// `do-clean: clean-stage1` with no rule for `clean-stage1`.
 #[test]
 fn a_phony_prerequisite_needs_no_rule() {
     let dir = Dir::new("norule_phony");

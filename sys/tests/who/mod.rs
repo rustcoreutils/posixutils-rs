@@ -306,10 +306,10 @@ fn run_who_on(fixture: &std::path::Path, args: &[&str]) -> String {
     String::from_utf8_lossy(&output.stdout).to_string()
 }
 
-// POSIX (XSI) 122974-122977: the -T state is '+' when the terminal allows
-// write access to other users, '-' when it denies it, and '?' when it cannot
-// be determined. Only '+' occurs on a live host, so all three were emitted by
-// code nothing had ever run.
+// POSIX (XSI) who, STDOUT: the -T state is '+' when the terminal allows write
+// access to other users, '-' when it denies it, and '?' when it cannot be
+// determined. Only '+' occurs on a live host, so all three were emitted by code
+// nothing had ever run.
 #[test]
 fn who_dash_t_writes_the_three_state_characters() {
     if !UTMPX_FIXTURE_WORKS {
@@ -350,7 +350,7 @@ fn who_dash_t_writes_the_three_state_characters() {
     assert_eq!(state_of("carol"), '?', "terminal does not exist: {out}");
 }
 
-// POSIX (XSI) 122970: "For the -b option, <line> shall be 'system boot'."
+// POSIX (XSI) who, STDOUT: "For the -b option, <line> shall be 'system boot'."
 // The <name> is explicitly unspecified, so only the line is pinned.
 #[test]
 fn who_dash_b_writes_a_system_boot_line() {

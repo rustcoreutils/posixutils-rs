@@ -192,10 +192,10 @@ fn makefile_list_and_realpath() {
 }
 
 // libselinux indents macro definitions inside a conditional with a <tab>:
-// `ifeq ($(USE_PCRE2),y)` / `<tab>PCRE_CFLAGS := -DUSE_PCRE2 ...`. A <tab>
-// line is a command line only in a rule (POSIX 105643-105646); elsewhere it
-// is read as any other line, as GNU make reads it. A blank line, a comment
-// or a conditional leaves a rule open; a macro definition closes it.
+// `ifeq ($(USE_PCRE2),y)` / `<tab>PCRE_CFLAGS := -DUSE_PCRE2 ...`. A <tab> line
+// is a command line only in a rule (POSIX make, Target Rules); elsewhere it is
+// read as any other line, as GNU make reads it. A blank line, a comment or a
+// conditional leaves a rule open; a macro definition closes it.
 #[test]
 fn a_tab_line_outside_a_rule_is_not_a_command_line() {
     let dir = Dir::new("up_tab_outside_rule");

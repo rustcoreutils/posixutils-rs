@@ -41,11 +41,10 @@ fn aux_name(sfile: &Path, letter: u8) -> OsString {
 
 /// Get the g-file (gotten file) path from an s-file path.
 ///
-/// The g-file "shall be created in the current directory" (get,
-/// 99186-99187), and "only the real user need have write permission in the
-/// current directory" (99190) — so the name is the s-file's basename minus
-/// the `s.` prefix, resolved against the caller's cwd, *not* against the
-/// s-file's directory.
+/// The g-file "shall be created in the current directory" (POSIX get, OUTPUT
+/// FILES), and "only the real user need have write permission in the current
+/// directory" — so the name is the s-file's basename minus the `s.` prefix,
+/// resolved against the caller's cwd, *not* against the s-file's directory.
 ///
 /// This previously derived a directory from the s-file (the parent of
 /// `SCCS/`, else the s-file's own directory). For the usual
@@ -96,8 +95,8 @@ pub fn zfile_from_sfile(sfile: &Path) -> PathBuf {
 
 /// Get the l-file (delta summary) path from an s-file.
 ///
-/// Like the g-file, "the l-file shall be created in the current directory
-/// if the -l option is used" (get, 99192-99194) — not beside the s-file.
+/// Like the g-file, "the l-file shall be created in the current directory if
+/// the -l option is used" (POSIX get, OUTPUT FILES) — not beside the s-file.
 pub fn lfile_from_sfile(sfile: &Path) -> PathBuf {
     PathBuf::from(aux_name(sfile, b'l'))
 }
@@ -162,9 +161,9 @@ pub fn expand_operands(operands: &[PathBuf]) -> Vec<PathBuf> {
     let mut out = Vec::new();
     if operands.len() == 1 && operands[0].as_os_str() == "-" {
         // "Non-SCCS files and unreadable files shall be silently ignored"
-        // (get 99128, delta 92266, unget 119264, admin 84123). A list piped
-        // from `ls` or `find` routinely names ordinary files, and
-        // diagnosing them would both spam stderr and fail the exit status.
+        // (POSIX get, delta, unget and admin, OPERANDS). A list piped from `ls`
+        // or `find` routinely names ordinary files, and diagnosing them would
+        // both spam stderr and fail the exit status.
         //
         // A pathname is bytes. Read as text, the list ended at the first
         // name that was not UTF-8, and the rest went unprocessed in silence.

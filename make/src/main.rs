@@ -64,8 +64,8 @@ const _: () = {
 #[command(
     version,
     about = gettext("make - maintain, update, and regenerate groups of programs"),
-    // A flag given twice is given once: MAKEFLAGS and the command line
-    // often both carry it (POSIX 105856), and GNU make accepts the repeat.
+    // A flag given twice is given once: MAKEFLAGS and the command line often
+    // both carry it (POSIX make, Macros), and GNU make accepts the repeat.
     args_override_self = true
 )]
 struct Args {
@@ -167,8 +167,8 @@ struct Args {
     targets: Vec<OsString>,
 }
 
-/// Write the database `-p` asks for: POSIX 105395, "the complete set of macro
-/// definitions and target descriptions".
+/// Write the database `-p` asks for: POSIX make, OPTIONS, "the complete set of
+/// macro definitions and target descriptions".
 fn print_database(make: &Make) {
     print!("{}", make.database());
 }
@@ -188,22 +188,21 @@ fn target_not_remade(target: &str) -> String {
 
 /// The single-letter options a parent make may pass down in `MAKEFLAGS`.
 ///
-/// `-f` and `-p` are left out by POSIX 105856 itself, `-C` belongs to the
-/// invocation, `-j` is passed with the token pool (`makeflags_jobs`), and a
-/// letter this make does not implement -- GNU's `w`, `B`, `R` and the rest
-/// -- is passed over when it arrives.
+/// `-f` and `-p` are left out by POSIX make, Macros (MAKEFLAGS), itself, `-C`
+/// belongs to the invocation, `-j` is passed with the token pool
+/// (`makeflags_jobs`), and a letter this make does not implement -- GNU's `w`,
+/// `B`, `R` and the rest -- is passed over when it arrives.
 const INHERITED_LETTERS: &str = "inqksSetr";
 
 /// Build the `MAKEFLAGS` value a sub-make should inherit.
 ///
-/// POSIX 105856-105865: make's options, and its command-line macro
-/// definitions "quoted in an implementation-defined manner such that when
-/// MAKEFLAGS is read by another instance of the make command, the original
-/// macro's value is recovered". The form is GNU make's, so that either make
-/// reads the other's: the option letters, then `--`, then the macros, with a
-/// blank or a backslash in a value escaped by a backslash. `jobs` is the
-/// `-j` and token pool words from `jobserver::setup`, which go between the
-/// two (POSIX 105378-105384).
+/// POSIX make, Macros: make's options, and its command-line macro definitions
+/// "quoted in an implementation-defined manner such that when MAKEFLAGS is read
+/// by another instance of the make command, the original macro's value is
+/// recovered". The form is GNU make's, so that either make reads the other's:
+/// the option letters, then `--`, then the macros, with a blank or a backslash
+/// in a value escaped by a backslash. `jobs` is the `-j` and token pool words
+/// from `jobserver::setup`, which go between the two (POSIX make, OPTIONS, -j).
 fn makeflags_for_children(config: &Config, jobs: &str, macros: &[String]) -> String {
     let mut out = String::new();
     for (flag, ch) in [
@@ -351,8 +350,8 @@ fn makeflags_jobs(flags: &str) -> (Option<usize>, Option<String>) {
 }
 
 /// Build the effective argument vector, seeding options and macros from the
-/// `MAKEFLAGS` environment variable ahead of the real command line, so that
-/// the command line wins (POSIX 105839-105851: source 1 before source 2).
+/// `MAKEFLAGS` environment variable ahead of the real command line, so that the
+/// command line wins (POSIX make, Macros: source 1 before source 2).
 fn args_with_makeflags() -> Vec<OsString> {
     let mut args: Vec<OsString> = env::args_os().collect();
     let Ok(flags) = env::var("MAKEFLAGS") else {
@@ -524,7 +523,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // -j maxjobs: a non-positive value is unspecified; treat it as 1 (no
     // parallelism). With none on the command line, a parent's comes from
-    // MAKEFLAGS, with its token pool (POSIX 105378-105384).
+    // MAKEFLAGS, with its token pool (POSIX make, OPTIONS).
     let (inherited_jobs, inherited_pool) = env::var("MAKEFLAGS")
         .map(|flags| makeflags_jobs(&flags))
         .unwrap_or_default();
@@ -574,20 +573,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     });
 
-    // POSIX 105856: make passes its options and command-line macros to
+    // POSIX make, Macros: make passes its options and command-line macros to
     // sub-makes through MAKEFLAGS. -f, -C and the target operands belong to
-    // this invocation (audit #40). The value replaces whatever was
-    // inherited; `-j` and the token pool are this make's own.
+    // this invocation (audit #40). The value replaces whatever was inherited;
+    // `-j` and the token pool are this make's own.
     env::set_var(
         "MAKEFLAGS",
         makeflags_for_children(&config, &job_flags, &cmdline_macros),
     );
 
-    // POSIX 105866: "all of the make utility command line macro definitions
-    // (except the MAKEFLAGS macro or the SHELL macro) shall be added to the
-    // environment of make". Putting them there is also what makes them visible
-    // to recipes, since a macro is exported only if make already inherited its
-    // name -- the rule that keeps *makefile* macros from leaking (audit #50).
+    // POSIX make, Macros: "all of the make utility command line macro
+    // definitions (except the MAKEFLAGS macro or the SHELL macro) shall be
+    // added to the environment of make". Putting them there is also what makes
+    // them visible to recipes, since a macro is exported only if make already
+    // inherited its name -- the rule that keeps *makefile* macros from leaking
+    // (audit #50).
     for definition in &cmdline_macros {
         let Some((name, value)) = definition.split_once('=') else {
             continue;
@@ -608,9 +608,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         false => posixutils_make::builtin_macros(),
     };
 
-    // Read the makefiles, then bring the files they include up to date; if
-    // any of those changed, read everything again (POSIX "delayed remaking",
-    // 105587-105600). The bound only stops a rule that changes its own
+    // Read the makefiles, then bring the files they include up to date; if any
+    // of those changed, read everything again (POSIX make, Include Lines,
+    // "delayed remaking"). The bound only stops a rule that changes its own
     // makefile on every run from looping forever.
     let mut restarts = 0;
     let make = loop {

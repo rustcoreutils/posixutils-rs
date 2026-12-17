@@ -108,8 +108,8 @@ pub(crate) fn restore_escaped_newlines(text: &str) -> String {
 }
 
 /// Inside a macro expansion in a command line, an escaped newline and the
-/// blanks after it are a single space, as anywhere else in the makefile
-/// (POSIX 105556-105559: the newline is kept only "after macro expansion").
+/// blanks after it are a single space, as anywhere else in the makefile (POSIX
+/// make, Makefile Syntax: the newline is kept only "after macro expansion").
 fn join_escaped_newlines(raw: &str) -> Cow<'_, str> {
     if !raw.contains(ESCAPED_NEWLINE) {
         return Cow::Borrowed(raw);
@@ -148,9 +148,9 @@ fn fold_one_line(lines: &[&str], i: &mut usize) -> (String, usize) {
         *i += 1;
         folded += 1;
         if is_recipe {
-            // POSIX 105559-105562: the command executed keeps the backslash,
-            // the newline and the next line, less a leading <tab>. The
-            // newline is held as a marker until the rule stage, because
+            // POSIX make, Makefile Syntax: the command executed keeps the
+            // backslash, the newline and the next line, less a leading <tab>.
+            // The newline is held as a marker until the rule stage, because
             // everything up to there works a line at a time.
             current.push('\\');
             current.push(ESCAPED_NEWLINE);
@@ -219,11 +219,11 @@ pub(crate) fn apply_substitution(value: &str, spec: &str) -> String {
                     word.to_string()
                 }
             } else if let Some(base) = word.strip_suffix(lhs) {
-                // Suffix form. An empty `subst1` is a suffix of every word,
-                // so `$(TESTS:=.log)` appends `.log` to each (POSIX
-                // 105806-105807). automake's test harness writes exactly that,
-                // and then runs `rm -f` on the result: returning the words
-                // unchanged deleted gzip's test scripts.
+                // Suffix form. An empty `subst1` is a suffix of every word, so
+                // `$(TESTS:=.log)` appends `.log` to each (POSIX make, Macros).
+                // automake's test harness writes exactly that, and then runs
+                // `rm -f` on the result: returning the words unchanged deleted
+                // gzip's test scripts.
                 format!("{base}{rhs}")
             } else {
                 word.to_string()
@@ -242,9 +242,9 @@ fn skip_blank(letters: &mut Peekable<impl Iterator<Item = char>>) {
     }
 }
 
-/// A character of a macro name. POSIX 105772: portable applications select
-/// macro names from the portable filename character set, which has `-` as
-/// well as letters, digits, `_` and `.`; binutils' top-level Makefile has
+/// A character of a macro name. POSIX make, Macros: portable applications
+/// select macro names from the portable filename character set, which has `-`
+/// as well as letters, digits, `_` and `.`; binutils' top-level Makefile has
 /// `PGO-TRAINING-TARGETS = ...`.
 fn suitable_ident(c: &char) -> bool {
     c.is_alphanumeric() || matches!(c, '_' | '.' | '-')
@@ -348,9 +348,9 @@ fn split_target_var(line: &str) -> Option<(&str, &str)> {
     None
 }
 
-/// Split a rule line before the `;` that begins its inline command (POSIX
-/// 105644), if it has one: the first `;` after the first `:`, outside every
-/// macro reference. The second part keeps the `;`.
+/// Split a rule line before the `;` that begins its inline command (POSIX make,
+/// Target Rules), if it has one: the first `;` after the first `:`, outside
+/// every macro reference. The second part keeps the `;`.
 fn split_inline_command(line: &str) -> (&str, &str) {
     let mut chars = top_level_chars(line);
     if !chars.any(|(_, c)| c == b':') {
@@ -477,12 +477,12 @@ pub(crate) fn escape_dollars(text: &str) -> Cow<'_, str> {
 
 /// Expand every macro reference in `text` onto `out`, once.
 ///
-/// POSIX 105776-105784: a delayed-expansion macro's value is expanded where
-/// it is referenced, its result scanned for further macros -- which is what
+/// POSIX make, Macros: a delayed-expansion macro's value is expanded where it
+/// is referenced, its result scanned for further macros -- which is what
 /// expanding the value recursively, straight onto `out`, does -- and an
 /// immediate-expansion macro's value, expanded when it was defined, is not
-/// scanned again. Nothing is rescanned: what a function returns, the output
-/// of `$(shell ...)` or a file name `$(wildcard ...)` found, is data.
+/// scanned again. Nothing is rescanned: what a function returns, the output of
+/// `$(shell ...)` or a file name `$(wildcard ...)` found, is data.
 ///
 /// The output is in "escaped form": a literal `$` is written `$$`, so text
 /// can be expanded in stages and each consumer turns `$$` into `$` once, at
@@ -584,7 +584,7 @@ fn expand_automatic(
     let value = escape_dollars(&value);
     match rest.strip_prefix(':') {
         // `$(@:.html=.htp)`: an internal macro is a macro, and takes a
-        // substitution like any other (POSIX 105804). automake's
+        // substitution like any other (POSIX make, Macros). automake's
         // `.texi.html` rule writes its output to `$(@:.html=.htp)` and then
         // moves it.
         Some(spec) => {
@@ -607,11 +607,11 @@ fn expand_to_string(text: &str, ctx: &func::Ctx) -> Result<String> {
 /// reference that is not an internal macro: a function call, a macro name,
 /// or a substitution `name:subst1=subst2`.
 ///
-/// POSIX 105801-105803 and 105830-105832: a reference inside the name or
-/// on the right-hand side of the `:` is expanded first, and the result
-/// examined. That covers a name computed in part, as automake writes it --
-/// `$(am__v_CC_$(V))` -- or wholly, `$($(X))`, and a computed substitution,
-/// `$(SRC:%.c=$(D)/%.o)`, as GNU make expands the whole reference text.
+/// POSIX make, Macros: a reference inside the name or on the right-hand side of
+/// the `:` is expanded first, and the result examined. That covers a name
+/// computed in part, as automake writes it -- `$(am__v_CC_$(V))` -- or wholly,
+/// `$($(X))`, and a computed substitution, `$(SRC:%.c=$(D)/%.o)`, as GNU make
+/// expands the whole reference text.
 fn expand_reference(
     raw: &str,
     open: char,
@@ -643,7 +643,7 @@ fn expand_reference(
         false => raw,
     };
     let (name, spec) = split_substitution(text);
-    // POSIX 105833 makes a reference to a macro that does not exist the
+    // POSIX make, Macros, makes a reference to a macro that does not exist the
     // empty string, and a name that expands to nothing names none.
     let name = name.trim();
     if name.is_empty() {
@@ -681,7 +681,8 @@ fn expand_macro(
             out.push_str(name);
             out.push(close);
         }
-        // POSIX 105833: an undefined macro is the empty string, not an error.
+        // POSIX make, Macros: an undefined macro is the empty string, not an
+        // error.
         return Ok(());
     };
     let value = found.value;
@@ -767,12 +768,12 @@ fn take_till_eol(letters: &mut Peekable<impl Iterator<Item = char>>) -> String {
 
 /// Where a macro definition came from.
 ///
-/// POSIX 105837-105847 numbers the sources -- 1 the command line, 2 MAKEFLAGS,
-/// 3 the environment, 4 the built-in rules -- and 105848 forbids a definition
-/// from overriding one from a lower-numbered (stronger) source. Recording the
-/// source is what lets one comparison answer every precedence question;
-/// without it the ordering is emergent, and every site that reaches for a
-/// macro has to re-derive it and can disagree.
+/// POSIX make, Macros, numbers the sources -- 1 the command line, 2 MAKEFLAGS,
+/// 3 the environment, 4 the built-in rules -- and forbids a definition from
+/// overriding one from a lower-numbered (stronger) source. Recording the source
+/// is what lets one comparison answer every precedence question; without it the
+/// ordering is emergent, and every site that reaches for a macro has to
+/// re-derive it and can disagree.
 ///
 /// Macros from MAKEFLAGS (source 2) arrive as command-line macros: they are
 /// merged into the argument list before parsing, and sources 1 and 2 differ
@@ -783,7 +784,7 @@ pub enum MacroSource {
     BuiltIn,
     /// Source 3: the environment make was started with.
     Environment,
-    /// Defined in the makefile. POSIX 105852-105855 puts this above source 4
+    /// Defined in the makefile. POSIX make, Macros, puts this above source 4
     /// always, above source 3 unless `-e`, and never above source 1 or 2.
     Makefile,
     /// Source 1 (and 2): a command-line macro operand.
@@ -799,8 +800,8 @@ impl MacroSource {
     /// Precedence, where higher wins.
     ///
     /// `-e` swaps the makefile and the environment, and *only* those two: a
-    /// command-line macro still outranks both (105855) and the built-ins still
-    /// rank below both.
+    /// command-line macro still outranks both (POSIX make, Macros) and the
+    /// built-ins still rank below both.
     fn rank(self, env_wins: bool) -> u8 {
         match self {
             MacroSource::BuiltIn => 0,
@@ -824,8 +825,8 @@ impl MacroSource {
     }
 }
 
-/// How a macro's value is used when the macro is referenced (POSIX
-/// 105730-105749).
+/// How a macro's value is used when the macro is referenced (POSIX make,
+/// Macros).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Flavour {
     /// Delayed expansion -- `=`, `?=`, `!=`, `:::=`, `define`, the
@@ -833,8 +834,8 @@ pub enum Flavour {
     /// the macro is referenced.
     Recursive,
     /// Immediate expansion -- `:=` and `::=`: the value was expanded when it
-    /// was assigned, each literal `$` written `$$`, and is not expanded
-    /// again (POSIX 105779-105781).
+    /// was assigned, each literal `$` written `$$`, and is not expanded again
+    /// (POSIX make, Macros).
     Simple,
 }
 
@@ -878,8 +879,8 @@ impl MacroTable {
 
     /// Assign, unless a stronger source already defined `name`.
     ///
-    /// Equal ranks assign, which is POSIX 105851: "Macro definitions from a
-    /// single source ... shall override previous macro definitions from the
+    /// Equal ranks assign, which is POSIX make, Macros: "Macro definitions from
+    /// a single source ... shall override previous macro definitions from the
     /// same source."
     fn set(&mut self, name: String, body: String, source: MacroSource, flavour: Flavour) {
         let env_wins = ENV_MACROS.load(Acquire);
@@ -1158,7 +1159,7 @@ fn parse_operator(text: &mut Peekable<impl Iterator<Item = char>>) -> Result<Ope
     }
 }
 
-/// POSIX 105746-105748: strip leading white space, drop a single trailing
+/// POSIX make, Macros (`!=`): strip leading white space, drop a single trailing
 /// <newline>, then turn every remaining <newline> into a <space>.
 fn shell_output_to_macro_value(raw: &str) -> String {
     let trimmed = raw.trim_start();
@@ -1168,11 +1169,10 @@ fn shell_output_to_macro_value(raw: &str) -> String {
 
 /// Turn each `$$` of expanded text into the `$` it stands for.
 ///
-/// Expansion writes a literal `$` as `$$` (see [`expand_into`]), so that
-/// text can be expanded in stages; what leaves make undoes it once. POSIX
-/// 105799-105800 makes `$$` a single `$`, so
-/// `$(shell test 5 -lt 8; echo $$?)` must run `echo $?`. The rule stage
-/// does the same to a command line itself.
+/// Expansion writes a literal `$` as `$$` (see [`expand_into`]), so that text
+/// can be expanded in stages; what leaves make undoes it once. POSIX make,
+/// Macros, makes `$$` a single `$`, so `$(shell test 5 -lt 8; echo $$?)` must
+/// run `echo $?`. The rule stage does the same to a command line itself.
 pub(crate) fn unescape_dollars(text: &str) -> String {
     text.replace("$$", "$")
 }
@@ -1188,7 +1188,7 @@ fn shell_assign(body: &str) -> Result<String> {
 }
 
 /// Turn a raw definition body into the value the operator assigns, and the
-/// flavour of the macro it defines (POSIX 105730-105764).
+/// flavour of the macro it defines (POSIX make, Macros).
 fn apply_operator(
     operator: Operator,
     name: &str,
@@ -1202,8 +1202,8 @@ fn apply_operator(
         Operator::Colon | Operator::Colon2 => {
             Ok((expand_text(&body, table, state)?, Flavour::Simple))
         }
-        // A delayed-expansion macro whose value is expanded now as well,
-        // with `$$` left as it is (POSIX 105739-105740, 105799-105801).
+        // A delayed-expansion macro whose value is expanded now as well, with
+        // `$$` left as it is (POSIX make, Macros).
         Operator::Colon3 => recursive(expand_text(&body, table, state)?),
         // A delayed-expansion macro too: the command's output is expanded
         // when the macro is, unlike what `$(shell ...)` returns.
@@ -1212,15 +1212,15 @@ fn apply_operator(
             recursive(shell_assign(&command)?)
         }
         // `?=` and `+=` ask what the macro is *now*, and the environment is a
-        // macro source (POSIX 105845) -- consulting only the table made
+        // macro source (POSIX make, Macros) -- consulting only the table made
         // `CC ?= gcc` ignore an inherited `CC=clang`, and `CC += -Wall` drop it
         // entirely (audit #73).
         Operator::QuestionMark => match existing_value(name, table) {
             Some(existing) => Ok(existing),
             None => recursive(body),
         },
-        // POSIX 105759-105764: what is appended to an immediate-expansion
-        // macro is evaluated now, to a delayed-expansion one when used.
+        // POSIX make, Macros: what is appended to an immediate-expansion macro
+        // is evaluated now, to a delayed-expansion one when used.
         Operator::Plus => match existing_value(name, table) {
             Some((existing, Flavour::Simple)) => {
                 let body = expand_text(&body, table, state)?;
@@ -1314,10 +1314,10 @@ pub struct VPathEntry {
 
 /// A file an `include` line named, whether or not it could be read.
 ///
-/// Kept so that once the makefiles are read, make can bring each one up to
-/// date and read the makefiles again if any changed (POSIX 105587-105600).
-/// An `include` whose file is still missing then, and that no rule can
-/// make, is an error; a `-include` (`optional`) is not.
+/// Kept so that once the makefiles are read, make can bring each one up to date
+/// and read the makefiles again if any changed (POSIX make, Include Lines). An
+/// `include` whose file is still missing then, and that no rule can make, is an
+/// error; a `-include` (`optional`) is not.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Include {
     pub path: String,
@@ -1394,8 +1394,9 @@ struct Branch {
 /// The macro naming the makefiles read so far (GNU make).
 pub const MAKEFILE_LIST: &str = "MAKEFILE_LIST";
 
-/// How deep `include` may nest before we call it a cycle. POSIX 105611 requires
-/// at least 16; the cap exists so a self-including file terminates.
+/// How deep `include` may nest before we call it a cycle. POSIX make, Include
+/// Lines, requires at least 16; the cap exists so a self-including file
+/// terminates.
 const MAX_INCLUDE_DEPTH: usize = 64;
 
 /// How deep `$(eval ...)` may re-enter the reader. Separate from the include
@@ -1423,9 +1424,9 @@ struct Reader {
     exports: Vec<String>,
     includes: Vec<Include>,
     target_vars: Vec<TargetVar>,
-    /// Whether a rule line was the last line read that was not blank, a
-    /// comment or a conditional: only then is a `<tab>` line a command line
-    /// (POSIX 105643-105646). See `handle_line`.
+    /// Whether a rule line was the last line read that was not blank, a comment
+    /// or a conditional: only then is a `<tab>` line a command line (POSIX
+    /// make, Target Rules). See `handle_line`.
     in_rule: bool,
     /// Shared by every expansion this reader performs, so recursion is bounded
     /// and `$(eval ...)` has somewhere to leave text.
@@ -1692,8 +1693,8 @@ impl Reader {
 
     /// Read the files an `include` line names.
     ///
-    /// POSIX 105572-105577: the expanded remainder of the line is split at
-    /// blanks into one or more pathnames, read in order, so
+    /// POSIX make, Include Lines: the expanded remainder of the line is split
+    /// at blanks into one or more pathnames, read in order, so
     /// `-include $(wildcard *.d)` reads every file the wildcard found.
     fn splice_include(&mut self, line: &str) -> Result<()> {
         let Some((path_spec, optional)) = parse_include_directive(line) else {
@@ -1709,12 +1710,12 @@ impl Reader {
 
     /// Read one included file, or note that it does not exist yet.
     ///
-    /// POSIX 105587-105600, the "delayed remaking" method: a file that does
-    /// not exist is read as empty, and once the makefiles have been read, any
-    /// rule for it is used to create it -- automake's
+    /// POSIX make, Include Lines, the "delayed remaking" method: a file that
+    /// does not exist is read as empty, and once the makefiles have been read,
+    /// any rule for it is used to create it -- automake's
     /// `include ./$(DEPDIR)/foo.Po` is made by `am--depfiles`. Whether a
-    /// missing file without a rule is an error is decided then, because a
-    /// rule later in the makefile may still supply it; see [`Include`].
+    /// missing file without a rule is an error is decided then, because a rule
+    /// later in the makefile may still supply it; see [`Include`].
     fn include_file(&mut self, path: String, optional: bool) -> Result<()> {
         if self.depth >= MAX_INCLUDE_DEPTH {
             return Err(PreprocError::IncludeFailed {
@@ -1825,23 +1826,23 @@ impl Reader {
 
     /// Handle one line; returns the index of the last line it consumed.
     fn handle_line(&mut self, lines: &[&str], i: usize) -> Result<usize> {
-        // Every line but a command line loses its comment first. POSIX 105629
-        // hands a command line to the shell verbatim, where `#` is meaningful;
-        // everywhere else a `#` ends the line. Stripping here rather than at
-        // `keep` time is what lets `ifeq ($(X),1)  # why` be read as a
-        // conditional at all -- the comment used to reach `parse_directive`
-        // as part of the condition, so the makefile failed outright, and
-        // `ifdef X  # why` silently took the `else` arm (audit #81).
+        // Every line but a command line loses its comment first. POSIX make,
+        // Makefile Execution, hands a command line to the shell verbatim, where
+        // `#` is meaningful; everywhere else a `#` ends the line. Stripping
+        // here rather than at `keep` time is what lets `ifeq ($(X),1)  # why`
+        // be read as a conditional at all -- the comment used to reach
+        // `parse_directive` as part of the condition, so the makefile failed
+        // outright, and `ifdef X  # why` silently took the `else` arm (audit
+        // #81).
         //
-        // A `<tab>` line is a command line only in a rule (POSIX 105643-
-        // 105646: the lines after a target entry's rule line that begin
-        // with a `<tab>`); anything else, a macro definition or a directive
-        // included, ends the rule. Elsewhere POSIX gives a `<tab>` line no
-        // meaning, and GNU make reads it as any other line, so it is read
-        // here without its indentation, its continuations joined as outside
-        // a command line. libselinux indents macro definitions inside
-        // conditionals, `ifeq ($(USE_PCRE2),y)` / `<tab>PCRE_CFLAGS :=
-        // -DUSE_PCRE2 ...`.
+        // A `<tab>` line is a command line only in a rule (POSIX make, Target
+        // Rules: the lines after a target entry's rule line that begin with a
+        // `<tab>`); anything else, a macro definition or a directive included,
+        // ends the rule. Elsewhere POSIX gives a `<tab>` line no meaning, and
+        // GNU make reads it as any other line, so it is read here without its
+        // indentation, its continuations joined as outside a command line.
+        // libselinux indents macro definitions inside conditionals,
+        // `ifeq ($(USE_PCRE2),y)` / `<tab>PCRE_CFLAGS := -DUSE_PCRE2 ...`.
         let detabbed;
         let raw = match lines[i].starts_with('\t') && !self.in_rule {
             true => {
@@ -2074,7 +2075,7 @@ pub fn preprocess(source: &str) -> Result<Preprocessed> {
     Ok(scanned)
 }
 
-/// POSIX 105884-105893: `CURDIR` is provided by make, set to the absolute
+/// POSIX make, Macros: `CURDIR` is provided by make, set to the absolute
 /// pathname of the working directory make was executed in.
 ///
 /// It ranks as a makefile definition, which places it exactly where the

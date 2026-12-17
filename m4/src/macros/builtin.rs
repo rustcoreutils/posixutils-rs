@@ -452,12 +452,12 @@ impl MacroImplementation for IfelseMacro {
     fn evaluate(&self, state: &mut State, stderr: &mut dyn Write, frame: StackFrame) -> Result<()> {
         let mut args_len = frame.args.len();
         if args_len < 3 {
-            // POSIX 103940 says ifelse "takes three or more arguments" and
-            // leaves fewer unspecified, so the warning is a quality question
-            // rather than a conformance one -- and GNU m4 draws the line at
-            // exactly two. Two comparands with no branch is a call that meant
-            // to do something and cannot; one argument, or none, reads as a
-            // placeholder and expands to nothing in silence.
+            // POSIX m4, EXTENDED DESCRIPTION, says ifelse "takes three or more
+            // arguments" and leaves fewer unspecified, so the warning is a
+            // quality question rather than a conformance one -- and GNU m4
+            // draws the line at exactly two. Two comparands with no branch is a
+            // call that meant to do something and cannot; one argument, or
+            // none, reads as a placeholder and expands to nothing in silence.
             if args_len == 2 {
                 state.emit_warning(
                     stderr,

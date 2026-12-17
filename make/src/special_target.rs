@@ -304,9 +304,9 @@ impl Processor<'_> {
         Ok(())
     }
 
-    /// POSIX 105663: with no prerequisites, "make shall behave as if the -i
-    /// option had been specified" -- a global option, not an attribute on
-    /// every target.
+    /// POSIX make, Target Rules (.IGNORE): with no prerequisites, "make shall
+    /// behave as if the -i option had been specified" -- a global option, not
+    /// an attribute on every target.
     fn process_ignore(mut self) -> Result<(), Error> {
         self.without_recipes()?;
 
@@ -351,9 +351,10 @@ impl Processor<'_> {
 
         Ok(())
     }
-    /// POSIX 105677: "a `.PHONY` special target with no prerequisites shall be
-    /// ignored". It used to fall through to the global modifier and mark every
-    /// rule phony, so nothing in the makefile was ever up to date (audit #77).
+    /// POSIX make, Target Rules: "a `.PHONY` special target with no
+    /// prerequisites shall be ignored". It used to fall through to the global
+    /// modifier and mark every rule phony, so nothing in the makefile was ever
+    /// up to date (audit #77).
     ///
     /// Subsequent occurrences add to the list, which is inherent: each marks
     /// the targets it names and nothing clears a flag.
@@ -363,8 +364,9 @@ impl Processor<'_> {
         Ok(())
     }
 
-    /// POSIX 105689: with no prerequisites, "all targets in the makefile shall
-    /// be treated as if specified with `.PRECIOUS`", which is a global flag.
+    /// POSIX make, Target Rules (.PRECIOUS): with no prerequisites, "all
+    /// targets in the makefile shall be treated as if specified with
+    /// `.PRECIOUS`", which is a global flag.
     fn process_precious(mut self) -> Result<(), Error> {
         if self.named_targets().is_empty() {
             self.make.config.precious = true;
@@ -398,9 +400,9 @@ impl Processor<'_> {
 
     /// `.SCCS_GET` names the recipe for retrieving a source file from SCCS.
     ///
-    /// POSIX 106037 gives a default; a makefile's own commands replace it. The
-    /// recipe used to be accepted, validated and then dropped, so retrieval
-    /// never happened either way (audit #61).
+    /// POSIX make, Default Rules, gives a default; a makefile's own commands
+    /// replace it. The recipe used to be accepted, validated and then dropped,
+    /// so retrieval never happened either way (audit #61).
     fn process_sccs_get(self) -> Result<(), Error> {
         self.without_prerequisites()?;
         self.with_recipes()?;

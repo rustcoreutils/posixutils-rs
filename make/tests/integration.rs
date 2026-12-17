@@ -151,10 +151,10 @@ mod arguments {
             .output()
             .expect("failed to run make");
         let stdout = String::from_utf8_lossy(&output.stdout);
-        // POSIX 105395: "the complete set of macro definitions and target
-        // descriptions"; the format is unspecified, so this is makefile syntax.
-        // POSIX Example 8 runs exactly this to view the built-in rules, so it
-        // must succeed on a makefile with no targets.
+        // POSIX make, OPTIONS (-p): "the complete set of macro definitions and
+        // target descriptions"; the format is unspecified, so this is makefile
+        // syntax. POSIX Example 8 runs exactly this to view the built-in rules,
+        // so it must succeed on a makefile with no targets.
         assert!(stdout.contains("# macros"), "stdout: {stdout}");
         assert!(stdout.contains("CC = c17"), "stdout: {stdout}");
         assert!(stdout.contains("# inference rules"), "stdout: {stdout}");
@@ -371,9 +371,9 @@ mod internal_macros {
         String::from_utf8_lossy(&output.stdout).to_string()
     }
 
-    // POSIX 105869: a macro defined in a makefile "shall not be added to the
-    // environment of make if they are not already in its environment". Wiring
-    // #36 made `Make::macros` non-empty for the first time, which turned
+    // POSIX make, Macros: a macro defined in a makefile "shall not be added to
+    // the environment of make if they are not already in its environment".
+    // Wiring #36 made `Make::macros` non-empty for the first time, which turned
     // `init_env`'s unconditional export into a live leak.
     #[test]
     fn makefile_macro_absent_from_env_is_not_exported() {
@@ -381,8 +381,8 @@ mod internal_macros {
         assert_eq!(stdout, "MYMACRO=[]\n", "stdout: {stdout}");
     }
 
-    // 105871 leaves updating an existing variable unspecified; we update it,
-    // matching GNU make.
+    // The same section leaves updating an existing variable unspecified; we
+    // update it, matching GNU make.
     #[test]
     fn makefile_macro_present_in_env_is_updated() {
         let stdout = run_env_export(Some(("MYMACRO", "fromenv")), &[]);
@@ -559,9 +559,9 @@ mod parsing {
 
     // A makefile holding nothing but an inference rule parses cleanly -- it is
     // `no_targets` in target_behavior that covers the parse-time failure -- but
-    // POSIX 105428 makes the default target the first one that is neither
-    // special nor an inference rule, and there is none here. So this fails at
-    // run time with exit 6, not at parse time with exit 4.
+    // POSIX make, OPERANDS, makes the default target the first one that is
+    // neither special nor an inference rule, and there is none here. So this
+    // fails at run time with exit 6, not at parse time with exit 4.
     #[test]
     fn suffixes_with_no_target() {
         run_test_helper(
@@ -1128,8 +1128,8 @@ mod special_targets {
                 // The fixture defines only an inference rule, so it has no
                 // default target and the target must be named. `make` with no
                 // operand used to fall back to the first inference rule and
-                // scan the working directory for anything matching; POSIX
-                // 105428 makes the default the first target that is not
+                // scan the working directory for anything matching; POSIX make,
+                // OPERANDS, makes the default the first target that is not
                 // special or an inference rule, and GNU agrees.
                 "suffixes_test.xfo",
             ],
@@ -1445,9 +1445,9 @@ mod build_graph {
         assert_eq!(code, Some(8), "expected a cycle diagnostic, not a hang");
     }
 
-    // Audit #30: POSIX 105653 lets several rules name one target, with
-    // prerequisites accumulating. Only the first was used, so `b` never built
-    // and the recipe never ran -- silently, with exit 0.
+    // Audit #30: POSIX make, Target Rules, lets several rules name one target,
+    // with prerequisites accumulating. Only the first was used, so `b` never
+    // built and the recipe never ran -- silently, with exit 0.
     #[test]
     fn prerequisites_accumulate_across_rules() {
         let (stdout, code) = run(&["-f", "tests/makefiles/graph/split_rules.mk", "all"]);
@@ -1570,9 +1570,9 @@ mod inference {
         let _ = fs::remove_file("star_probe.o");
     }
 
-    // Audit #47: POSIX 105920 -- ".SUFFIXES" order picks the rule, not the
-    // order the rules happen to appear in the makefile. Both orderings must
-    // agree, and both must pick .sh because it is listed first.
+    // Audit #47: POSIX make, Inference Rules -- ".SUFFIXES" order picks the
+    // rule, not the order the rules happen to appear in the makefile. Both
+    // orderings must agree, and both must pick .sh because it is listed first.
     #[test]
     fn suffixes_order_decides_not_rule_order() {
         with_files(&["ord_probe.c", "ord_probe.sh"], || {
@@ -1598,8 +1598,8 @@ mod inference {
         assert_eq!(code, Some(0));
     }
 
-    // POSIX 105428: the default is the first target that is not special or an
-    // inference rule, so a leading dot-target is skipped. GNU agrees.
+    // POSIX make, OPERANDS: the default is the first target that is not special
+    // or an inference rule, so a leading dot-target is skipped. GNU agrees.
     #[test]
     fn default_target_skips_a_dot_target() {
         let (stdout, code) = run(&["-f", "tests/makefiles/inference/dot_target.mk"]);
@@ -1705,7 +1705,7 @@ mod execution {
 
     // Audit #71: a command-line macro must beat a definition in the makefile,
     // including in a rule *header*. Appending the operand after the text left
-    // the header already expanded by the time it was read. POSIX 105866.
+    // the header already expanded by the time it was read. POSIX make, Macros.
     #[test]
     fn a_command_line_macro_overrides_a_rule_header() {
         let _ = std::fs::write(
@@ -1781,7 +1781,7 @@ mod execution {
         let _ = std::fs::remove_file("export_dir.mk");
     }
 
-    // Without the directive it stays out, per POSIX 105869.
+    // Without the directive it stays out, per POSIX make, Macros.
     #[test]
     fn a_macro_is_not_exported_without_the_directive() {
         let _ = std::fs::write(
@@ -1793,7 +1793,7 @@ mod execution {
         let _ = std::fs::remove_file("export_none.mk");
     }
 
-    // Audit #40: POSIX 105866 -- make passes its options down through
+    // Audit #40: POSIX make, Macros -- make passes its options down through
     // MAKEFLAGS. It was never constructed, so a sub-make saw nothing.
     #[test]
     fn makeflags_carries_options_to_children() {
@@ -1881,8 +1881,9 @@ mod builtins {
     #[test]
     fn builtin_c_to_o_rule_applies() {
         let _ = fs::write("builtin_probe.c", "int probe(void){return 0;}\n");
-        // CFLAGS defaults to POSIX's `-O 1` (spec line 106049), which c17 takes as
-        // two arguments and cc does not, so it is cleared alongside CC.
+        // CFLAGS defaults to POSIX's `-O 1` (POSIX make, Default Rules), which
+        // c17 takes as two arguments and cc does not, so it is cleared
+        // alongside CC.
         let (_, code) = run(&[
             "-f",
             "tests/makefiles/vpath/builtin.mk",
@@ -2268,9 +2269,9 @@ mod attributes {
         )
     }
 
-    // Audit #77: POSIX 105677 -- a `.PHONY` with no prerequisites shall be
-    // ignored. It used to fall through to the global modifier and mark every
-    // rule phony, so nothing in the makefile was ever up to date.
+    // Audit #77: POSIX make, Target Rules -- a `.PHONY` with no prerequisites
+    // shall be ignored. It used to fall through to the global modifier and mark
+    // every rule phony, so nothing in the makefile was ever up to date.
     #[test]
     fn a_bare_phony_is_ignored() {
         let dir = "bare_phony_probe";
@@ -2402,8 +2403,9 @@ mod sccs {
         let _ = fs::remove_dir_all(dir);
     }
 
-    // POSIX 105704: "if the target is writable by anyone, make shall not
-    // retrieve a new version" -- a checked-out file is the author's.
+    // POSIX make, Target Rules (.SCCS_GET): "if the target is writable by
+    // anyone, make shall not retrieve a new version" -- a checked-out file is
+    // the author's.
     #[test]
     fn a_writable_target_is_not_retrieved() {
         let dir = "sccs_writable_probe";
@@ -2434,8 +2436,8 @@ mod sccs {
         let _ = fs::remove_dir_all(dir);
     }
 
-    // The default recipe is POSIX 106038, and -r suppresses it with the rest
-    // of the built-ins.
+    // The default recipe is in POSIX make, Default Rules, and -r suppresses it
+    // with the rest of the built-ins.
     #[test]
     fn the_default_recipe_is_seeded_unless_dash_r() {
         let dir = "sccs_default_probe";
@@ -2454,15 +2456,16 @@ mod sccs {
     }
 }
 
-// XSI `~` suffix rules: POSIX 105941 -- "A <tilde> ('~') in the above rules
-// refers to an SCCS file in the current directory. Thus, the rule .c~.o would
-// transform an SCCS C-language source file into an object file (.o). Because
-// the s. of the SCCS files is a prefix, it is incompatible with make's suffix
-// point of view. Hence, the '~' is a way of changing any file reference into
-// an SCCS file reference."
+// XSI `~` suffix rules: POSIX make, Inference Rules -- "A <tilde> ('~') in the
+// above rules refers to an SCCS file in the current directory. Thus, the rule
+// .c~.o would transform an SCCS C-language source file into an object file
+// (.o). Because the s. of the SCCS files is a prefix, it is incompatible with
+// make's suffix point of view. Hence, the '~' is a way of changing any file
+// reference into an SCCS file reference."
 //
-// Distinct from `.SCCS_GET` retrieval (POSIX 105699), which POSIX specifies
-// against `SCCS/s.source_file`; here the history file sits beside the target.
+// Distinct from `.SCCS_GET` retrieval (POSIX make, Target Rules), which POSIX
+// specifies against `SCCS/s.source_file`; here the history file sits beside the
+// target.
 mod tilde_suffix_rules {
     use super::*;
     use std::fs;
@@ -2542,8 +2545,8 @@ mod tilde_suffix_rules {
         let _ = fs::remove_dir_all(dir);
     }
 
-    // The built-in `.c~.o` (POSIX 106086-106088) retrieves with $(GET) and
-    // then compiles the retrieved source.
+    // The built-in `.c~.o` (POSIX make, Default Rules) retrieves with $(GET)
+    // and then compiles the retrieved source.
     #[test]
     fn the_builtin_tilde_c_to_o_rule_applies() {
         let dir = "tilde_builtin_probe";
@@ -2639,11 +2642,11 @@ mod tilde_suffix_rules {
     }
 }
 
-// POSIX 105837-105855 numbers the macro sources: 1 command line, 2 MAKEFLAGS,
-// 3 environment, 4 the built-in rules. "Macro definitions from these sources
+// POSIX make, Macros, numbers the macro sources: 1 command line, 2 MAKEFLAGS, 3
+// environment, 4 the built-in rules. "Macro definitions from these sources
 // shall not override macro definitions from a lower-numbered source", and
-// makefile definitions sit between 3 and 4 -- above the environment unless
-// `-e` is given, and never above 1 or 2.
+// makefile definitions sit between 3 and 4 -- above the environment unless `-e`
+// is given, and never above 1 or 2.
 mod macro_sources {
     use super::*;
     use std::fs;
@@ -2727,8 +2730,8 @@ mod macro_sources {
         let (with_e, _, _) = run_env(&["-C", dir, "-e", "all"], &[("CC", "envcc")]);
         assert!(with_e.contains("CC=[envcc]"), "with -e: {with_e}");
 
-        // POSIX 105855: a makefile definition never overrides source 1, and a
-        // command-line macro is not demoted by -e either.
+        // POSIX make, Macros: a makefile definition never overrides source 1,
+        // and a command-line macro is not demoted by -e either.
         let (cmdline, _, _) = run_env(&["-C", dir, "-e", "CC=cmdcc", "all"], &[("CC", "envcc")]);
         assert!(
             cmdline.contains("CC=[cmdcc]"),
@@ -2740,8 +2743,8 @@ mod macro_sources {
     // `override` exists so a makefile can beat a command-line macro. Under -e
     // it lost to the environment instead: `settle_environment` saw an ordinary
     // `Makefile` source, which -e ranks below `Environment`. Command-line
-    // macros are also exported into make's own environment (POSIX 105866), so
-    // the -e + command-line case went the same way.
+    // macros are also exported into make's own environment (POSIX make,
+    // Macros), so the -e + command-line case went the same way.
     #[test]
     fn override_outranks_the_environment_and_the_command_line() {
         let dir = "macsrc_override_probe";
@@ -2786,8 +2789,8 @@ mod macro_sources {
     }
 
     // The environment is source 3 and the built-ins are source 4, so POSIX
-    // 105848 forbids a built-in from overriding the environment -- in every
-    // consumer, not just in the makefile's own expansions.
+    // make, Macros, forbids a built-in from overriding the environment -- in
+    // every consumer, not just in the makefile's own expansions.
     //
     // `resolve` weighed the environment live but never stored it, so
     // `into_macros` handed `Make` the built-in's value and everything
@@ -2859,8 +2862,8 @@ mod macro_sources {
     }
 }
 
-// XSI PROJECTDIR (spec 105471-82): a directory to search for SCCS files "not
-// found in the current directory".
+// XSI PROJECTDIR (POSIX make, ENVIRONMENT VARIABLES): a directory to search for
+// SCCS files "not found in the current directory".
 mod projectdir {
     use super::*;
     use std::fs;
@@ -2911,8 +2914,9 @@ mod projectdir {
     }
 
     /// "If the value of PROJECTDIR begins with a <slash>, it shall be
-    /// considered an absolute pathname" (105474-75), and the search is made
-    /// "in the directory SCCS in the identified directory" (105473-74).
+    /// considered an absolute pathname", and the search is made "in the
+    /// directory SCCS in the identified directory" (POSIX make, ENVIRONMENT
+    /// VARIABLES).
     #[test]
     fn an_absolute_projectdir_is_searched() {
         let dir = "pd_absolute_probe";
@@ -2927,8 +2931,9 @@ mod projectdir {
         let _ = fs::remove_dir_all(dir);
     }
 
-    /// "Otherwise, the value is used as a relative pathname" (105478) -- the
-    /// branch sccs had dropped, reached here because the value names no user.
+    /// "Otherwise, the value is used as a relative pathname" (POSIX make,
+    /// ENVIRONMENT VARIABLES) -- the branch sccs had dropped, reached here
+    /// because the value names no user.
     #[test]
     fn a_relative_projectdir_is_searched() {
         let dir = "pd_relative_probe";
@@ -2943,9 +2948,10 @@ mod projectdir {
         let _ = fs::remove_dir_all(dir);
     }
 
-    /// "If PROJECTDIR is not set or has a null value, the search for SCCS
-    /// files shall be made in the directory SCCS in the current directory"
-    /// (105479-80). A null value must not be treated as a relative pathname.
+    /// "If PROJECTDIR is not set or has a null value, the search for SCCS files
+    /// shall be made in the directory SCCS in the current directory" (POSIX
+    /// make, ENVIRONMENT VARIABLES). A null value must not be treated as a
+    /// relative pathname.
     #[test]
     fn a_null_projectdir_means_the_current_directory() {
         let dir = "pd_null_probe";
@@ -2960,8 +2966,8 @@ mod projectdir {
     }
 
     /// PROJECTDIR is a *fallback*: it names a directory to search for SCCS
-    /// files "not found in the current directory" (105472-73). A local
-    /// SCCS/s.file must still win.
+    /// files "not found in the current directory" (POSIX make, ENVIRONMENT
+    /// VARIABLES). A local SCCS/s.file must still win.
     #[test]
     fn a_local_sccs_directory_takes_precedence() {
         let dir = "pd_precedence_probe";

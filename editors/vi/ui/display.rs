@@ -81,10 +81,10 @@ pub fn display_col_to_byte_offset(s: &str, display_col: usize, tabstop: usize) -
 
     for c in s.chars() {
         let width = char_width(c, current_display, tabstop);
-        // The character that *occupies* the requested column, not the one
-        // after it: a tab spans several columns, and stopping only once the
-        // running total had passed `display_col` skipped over it, making every
-        // column of a tab but its first unreachable.
+        // The character that *occupies* the requested column, not the one after
+        // it: a tab spans several columns, and stopping only once the running
+        // total passes `display_col` would skip over it, making every column of
+        // a tab but its first unreachable.
         if current_display + width > display_col {
             return byte_offset;
         }
@@ -138,9 +138,8 @@ pub fn truncate_to_width(s: &str, max_width: usize, tabstop: usize) -> String {
 ///
 /// Distinct from [`expand_for_display`], which turns a TAB into spaces — right
 /// for a buffer line, wrong here, where a TAB *is* the key being described and
-/// has to stay visible. Distinct too from `ex`'s `:list` form, which POSIX
-/// pins to octal escapes and a trailing `$` (95237-95244) for that command
-/// only.
+/// has to stay visible. Distinct too from `ex`'s `:list` form, which POSIX pins
+/// to octal escapes and a trailing `$` for that command only.
 ///
 /// The caret form applies to ASCII controls alone. `char::is_control` is also
 /// true of the C1 range U+0080-U+009F, and `c as u8` truncates those to a
@@ -153,27 +152,79 @@ pub fn truncate_to_width(s: &str, max_width: usize, tabstop: usize) -> String {
 pub fn caret_notation(s: &str) -> String {
     let mut out = String::new();
     for c in s.chars() {
-        // A byte that is not UTF-8: its own octal escape.
-        if let Some(b) = crate::bytes::escaped_byte(c) {
-            out.push_str(&format!("\\{:03o}", b));
-            continue;
-        }
-        match c {
-            '\x7f' => out.push_str("^?"),
-            c if c.is_ascii_control() => {
-                out.push('^');
-                out.push((c as u8 ^ 0x40) as char);
-            }
-            c if c.is_control() => {
-                let mut buf = [0u8; 4];
-                for b in c.encode_utf8(&mut buf).as_bytes() {
-                    out.push_str(&format!("\\{:03o}", b));
-                }
-            }
-            c => out.push(c),
-        }
+        push_caret(&mut out, c);
     }
     out
+}
+
+/// Append `c` in caret notation ([`caret_notation`]) to `out`, and return
+/// how many columns that is.
+fn push_caret(out: &mut String, c: char) -> usize {
+    use std::fmt::Write as _;
+    // A byte that is not UTF-8: its own octal escape.
+    if let Some(b) = crate::bytes::escaped_byte(c) {
+        let _ = write!(out, "\\{:03o}", b);
+        return 4;
+    }
+    match c {
+        '\x7f' => {
+            out.push_str("^?");
+            2
+        }
+        c if c.is_ascii_control() => {
+            out.push('^');
+            out.push((c as u8 ^ 0x40) as char);
+            2
+        }
+        c if c.is_control() => {
+            let mut buf = [0u8; 4];
+            let bytes = c.encode_utf8(&mut buf).as_bytes();
+            for b in bytes.iter() {
+                let _ = write!(out, "\\{:03o}", b);
+            }
+            4 * bytes.len()
+        }
+        c => {
+            out.push(c);
+            1
+        }
+    }
+}
+
+/// [`status_text`], but the end of `s`: the command line shows where the
+/// typing is.  Returns the text and its width.
+pub fn status_text_end(s: &str, max_width: usize) -> (String, usize) {
+    let mut glyphs: Vec<(String, usize)> = Vec::new();
+    let mut width = 0;
+    for c in s.chars().rev() {
+        let mut glyph = String::new();
+        let w = push_caret(&mut glyph, c);
+        if width + w > max_width {
+            break;
+        }
+        width += w;
+        glyphs.push((glyph, w));
+    }
+    (glyphs.into_iter().rev().map(|(g, _)| g).collect(), width)
+}
+
+/// Text that is not from the buffer -- a message, a file name, the command
+/// line -- as the screen shows it: in caret notation, so no character of
+/// it reaches the terminal as a control, cut to `max_width` columns.
+/// Returns the text and its width, and whether it was cut.
+pub fn status_text(s: &str, max_width: usize) -> (String, usize, bool) {
+    let mut out = String::new();
+    let mut width = 0;
+    for c in s.chars() {
+        let mut glyph = String::new();
+        let w = push_caret(&mut glyph, c);
+        if width + w > max_width {
+            return (out, width, true);
+        }
+        out.push_str(&glyph);
+        width += w;
+    }
+    (out, width, false)
 }
 
 /// Expand a line for display (tabs and control chars).
@@ -191,6 +242,21 @@ pub fn expand_for_display(s: &str, tabstop: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_status_text_shows_controls_and_fits() {
+        assert_eq!(
+            status_text("a\x1b]0;x\x07", 80),
+            ("a^[]0;x^G".into(), 9, false)
+        );
+        assert_eq!(status_text("a\tb", 80), ("a^Ib".into(), 4, false));
+        // Cut before a glyph that would not fit whole.
+        assert_eq!(status_text("ab\x01", 3), ("ab".into(), 2, true));
+        assert_eq!(status_text_end(":abc\x01", 4), ("bc^A".into(), 4));
+        assert_eq!(status_text_end(":abc\x01", 3), ("c^A".into(), 3));
+        assert_eq!(status_text_end(":ab", 80), (":ab".into(), 3));
+        assert_eq!(status_text("\u{9b}", 80), ("\\302\\233".into(), 8, false));
+    }
 
     #[test]
     fn test_char_width() {

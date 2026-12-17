@@ -201,7 +201,8 @@ impl Display for Makefile {
 enum Line<'a> {
     /// A `<tab>`-indented command line, tab already removed.
     Command(&'a str),
-    /// Blank, or a comment; neither opens nor closes an entry (POSIX 105646).
+    /// Blank, or a comment; neither opens nor closes an entry (POSIX make,
+    /// Target Rules).
     Ignorable,
     /// A macro definition or include line, already handled upstream.
     Consumed,
@@ -211,9 +212,9 @@ enum Line<'a> {
 
 /// Classify one physical line.
 fn classify(line: &str) -> Line<'_> {
-    // POSIX 105645: all lines beginning with <tab> are command lines. Checked
-    // first, and never comment-stripped -- the shell sees them verbatim, where
-    // `#` is meaningful.
+    // POSIX make, Target Rules: all lines beginning with <tab> are command
+    // lines. Checked first, and never comment-stripped -- the shell sees them
+    // verbatim, where `#` is meaningful.
     if let Some(body) = line.strip_prefix('\t') {
         if body.trim().is_empty() {
             return Line::Ignorable;
@@ -319,8 +320,8 @@ impl Builder {
     /// A rule whose target list expanded to nothing names no target, and is
     /// dropped along with its command lines: `$(EXTRA_PROGRAMS): dep` with an
     /// empty `EXTRA_PROGRAMS` is a rule for nothing, which automake output
-    /// writes routinely. POSIX asks the application for a non-null list
-    /// (105643) but says nothing of one that expands to null; GNU make
+    /// writes routinely. POSIX asks the application for a non-null list (make,
+    /// Target Rules) but says nothing of one that expands to null; GNU make
     /// ignores it, and rejecting it failed the whole makefile.
     ///
     /// A `%` pattern rule without commands is dropped too. In GNU make it

@@ -164,7 +164,7 @@ fn driver_links_objects_without_dash_o() {
 // #U2 — a failing operand must not abort the remaining ones
 // ============================================================================
 
-/// CONSEQUENCES OF ERRORS (88185-88187): diagnose, keep compiling the other
+/// POSIX c17, CONSEQUENCES OF ERRORS: diagnose, keep compiling the other
 /// operands, do not link, exit non-zero.
 #[test]
 fn driver_continues_past_a_failing_operand() {
@@ -223,8 +223,8 @@ fn driver_error_state_does_not_leak_between_operands() {
 // #U10 — `-c -o` with several sources
 // ============================================================================
 
-/// The spec leaves this unspecified (88338-88343), so the behavior is not a
-/// defect — but it must not be silent.
+/// The spec leaves this unspecified (POSIX c17, RATIONALE), so the behavior is
+/// not a defect — but it must not be silent.
 #[test]
 fn driver_warns_on_dash_c_dash_o_with_multiple_sources() {
     let w = WorkDir::new("cowarn");
@@ -288,8 +288,8 @@ fn driver_early_exit_modes_do_not_link() {
 
 /// `-E` used to accept `-o` and then discard it: the preprocessed text went to
 /// stdout, no file appeared, and the exit status was 0. POSIX leaves the
-/// combination unspecified (88941-88942), but silently ignoring an option is
-/// not one of the available readings, and every build system running
+/// combination unspecified (POSIX c17, OPTIONS, -o), but silently ignoring an
+/// option is not one of the available readings, and every build system running
 /// `cc -E -o foo.i foo.c` assumes the gcc/clang behavior.
 #[test]
 fn driver_preprocess_honors_dash_o() {
@@ -309,7 +309,7 @@ fn driver_preprocess_honors_dash_o() {
     let body = std::fs::read_to_string(&out).unwrap();
     assert!(body.contains("frag"), "no preprocessed text in the file");
     assert!(body.contains("7"), "the macro was not expanded");
-    // STDOUT 88032-88038: the mandated line marker must survive the rerouting.
+    // POSIX c17, STDOUT: the mandated line marker must survive the rerouting.
     assert!(
         body.contains("# 1 \""),
         "no line marker in the file:\n{}",
@@ -357,9 +357,9 @@ fn driver_preprocess_dash_o_collects_every_source() {
     );
 }
 
-/// 87883-87885: with `-E`, "no compilation shall be performed". An assembler
-/// operand was dispatched to `as` regardless of the mode, so `c17 -E foo.s`
-/// assembled it and left a foo.o behind.
+/// POSIX c17, OPTIONS: with `-E`, "no compilation shall be performed". An
+/// assembler operand was dispatched to `as` regardless of the mode, so
+/// `c17 -E foo.s` assembled it and left a foo.o behind.
 #[test]
 fn driver_preprocess_does_not_assemble() {
     let w = WorkDir::new("easm");
@@ -647,9 +647,9 @@ fn driver_library_named_before_its_user_does_not_resolve() {
 // #C50 — the seven standard libraries shall be found
 // ============================================================================
 
-/// 88089-88093: `c`, `l`, `m`, `pthread`, `rt`, `xnet` and `y` *shall be
-/// found* when named as a `-l` option-argument, and — except for the shared C
-/// library — "need not exist as regular files".
+/// POSIX c17, Standard Libraries: `c`, `l`, `m`, `pthread`, `rt`, `xnet` and
+/// `y` *shall be found* when named as a `-l` option-argument, and — except for
+/// the shared C library — "need not exist as regular files".
 ///
 /// `xnet` and `y` exist on no glibc system and no macOS; their interfaces are
 /// in libc. c17 used to forward the name to the host linker, which answered
@@ -796,7 +796,8 @@ fn driver_dash_s_strips_symbols() {
 // #U6 — TMPDIR and scratch-file hygiene
 // ============================================================================
 
-/// Intermediates go under `TMPDIR` (XSI, 88020-88022) and leave nothing behind.
+/// Intermediates go under `TMPDIR` (POSIX c17, ENVIRONMENT VARIABLES, XSI) and
+/// leave nothing behind.
 #[test]
 fn driver_honors_tmpdir_and_cleans_up() {
     let w = WorkDir::new("tmpdir");
@@ -900,7 +901,7 @@ fn driver_source_does_not_clobber_a_like_named_object_operand() {
 // ============================================================================
 // #C140 — a `.i` operand is not preprocessed a second time
 //
-// POSIX 87981-87983: a `.i` is "a text file containing the output of c17 -E",
+// POSIX c17, OPERANDS: a `.i` is "a text file containing the output of c17 -E",
 // and "the processing already performed by c17 -E when the file was produced
 // shall not be repeated when the file is compiled."
 //
@@ -1095,8 +1096,8 @@ fn driver_dot_c_is_still_preprocessed() {
 /// `show_token` spells that payload `<PRAGMA pack:set:1>` -- a debug form, not
 /// C. The `-E` writer filtered the other internal markers but not this one, so
 /// `c17 -E` on any source using the pragma produced a file that neither c17
-/// nor gcc would compile. POSIX 87981 makes that output a `.i` operand, so
-/// this made the whole `.i` form unreachable for such a source.
+/// nor gcc would compile. POSIX c17, OPERANDS, makes that output a `.i`
+/// operand, so this made the whole `.i` form unreachable for such a source.
 #[test]
 fn driver_preprocess_writes_pragma_pack_as_a_directive() {
     let w = WorkDir::new("pp_pragma");

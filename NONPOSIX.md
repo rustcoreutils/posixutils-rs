@@ -829,7 +829,8 @@ value) m4 does as POSIX says instead:
    pattern rule (not for a `.PHONY` target).  libzstd picks `%.o : %.c` or
    `%.o : %.S` by which source there is, and builds its default target
    `lib-release:` from `%-release : %`.
- * Additional built-in rules and macros, which POSIX allows (106035):
+ * Additional built-in rules and macros, which POSIX allows (make, EXTENDED
+   DESCRIPTION):
    `.o:` links a program from its objects (`$(CC) $(LDFLAGS) $^ $(LDLIBS)
    -o $@`), and `.c.o` passes `$(CPPFLAGS)`; sysvinit's Makefile builds
    every program that way.  `.c:` links every prerequisite, as GNU make's
@@ -930,7 +931,8 @@ a `msgid_plural` entry; as in GNU msgfmt, which PO files are written for:
 
 ### od
 
- * **`-t fL` is converted through `double`.**  POSIX 109155-109157 requires the
+ * **`-t fL` is converted through `double`.**  POSIX od, EXTENDED
+   DESCRIPTION, requires the
    `f` conversion to support `long double`, and it does — `-t fL` selects the
    target's `long double` (the x87 80-bit format on x86-64, IEEE binary128 on
    aarch64, and `double` on Apple's aarch64, matching `c17`).  The *value* is
@@ -1282,7 +1284,8 @@ GNU tar.
    which characters are letters is a locale question rather than an encoding
    one.
 
- * **`-c` and `-C` differ**, as POSIX 118153-118158 specifies and as most
+ * **`-c` and `-C` differ**, as POSIX tr, EXTENDED DESCRIPTION, specifies
+   and as most
    implementations do not: `-c` complements the set of *values*, so a
    non-member multi-byte character is acted on once per byte, while `-C`
    complements the set of *characters* and acts on it once.
@@ -1293,10 +1296,10 @@ GNU tar.
    character itself it will be larger here too.
 
  * Adjacent octal escapes are separate bytes, so `\303\251` is two members and
-   not `é`.  The spec contradicts itself: 118095-118096 says a multi-byte
+   not `é`.  The spec contradicts itself: EXTENDED DESCRIPTION says a multi-byte
    character "require[s] multiple, concatenated escape sequences", while the
-   RATIONALE at 118258-118263 records that this was found ambiguous and settles
-   on octal escapes naming single byte values.  The RATIONALE's reading is the
+   RATIONALE records that this was found ambiguous and settles on octal
+   escapes naming single byte values.  The RATIONALE's reading is the
    one implemented, and it is what other implementations do.
 
 ### uname
@@ -1320,7 +1323,6 @@ No `uucp`, `uux` or `uustat` *options* are extensions.
 
  * `+command` — an initial ex command.
  * `-s` and `-v` are accepted by `vi`; POSIX defines them for `ex` only.
- * `set expandtab` / `et`, and `set backup`.
  * The ex commands `:pwd`, `:prev` / `:previous`, `:red` / `:redo`, and
    `:h` / `:help`.
  * A tag stack.  `:ta` / `:tag` and `^]` record the position they left;

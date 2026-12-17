@@ -11,24 +11,22 @@
 //!
 //! Addresses specify line numbers or patterns for ex commands.
 
-use crate::buffer::{Buffer, Position};
+use crate::buffer::Buffer;
 use crate::bytes::TextRegex;
 use crate::error::{Result, ViError};
 
 /// Everything address resolution needs from the editor.
 ///
-/// Previously `resolve` took only `(&Buffer, usize)`, which is why marks could
-/// not be resolved (#X16) and why line 0 could not be permitted for the
-/// insert-class commands (#X15) — neither piece of state was reachable. Passing
-/// a context keeps the call sites one-liners and gives later additions somewhere
-/// to go.
+/// Marks and whether line 0 is permitted (for the insert-class commands) live
+/// outside the buffer. Passing a context keeps the call sites one-liners and
+/// gives later additions somewhere to go.
 pub struct AddrCtx<'a> {
     /// The buffer being addressed.
     pub buffer: &'a Buffer,
     /// The current line, i.e. what `.` resolves to.
     pub current: usize,
-    /// Mark table, indexed `a`..`z`, then the previous-context mark.
-    pub marks: &'a [Option<Position>; crate::buffer::MARK_SLOTS],
+    /// Whether marks resolve: `'a` and `''` name the buffer's marks.
+    pub marks: bool,
     /// Permit line 0. POSIX allows it for the commands that insert *after* an
     /// address (`a`, `i`, `r`, `put`), where 0 means "before the first line".
     pub allow_zero: bool,
@@ -39,19 +37,17 @@ pub struct AddrCtx<'a> {
     /// The `magic` edit option.
     pub magic: bool,
     /// The `wrapscan` edit option: whether a search goes on past the end of
-    /// the buffer (POSIX 94492, 94504).
+    /// the buffer.
     pub wrapscan: bool,
 }
 
 impl<'a> AddrCtx<'a> {
     /// Context for the common case: no marks available, line 0 rejected.
     pub fn simple(buffer: &'a Buffer, current: usize) -> Self {
-        const NO_MARKS: [Option<Position>; crate::buffer::MARK_SLOTS] =
-            [None; crate::buffer::MARK_SLOTS];
         Self {
             buffer,
             current,
-            marks: &NO_MARKS,
+            marks: false,
             allow_zero: false,
             last_regex: None,
             ignorecase: false,
@@ -145,10 +141,11 @@ impl Address {
         let current = ctx.current;
         match self {
             Address::Current => Ok(current),
-            Address::Last => Ok(buffer.line_count().max(1)),
+            // 0 in an empty buffer, as `.` is.
+            Address::Last => Ok(buffer.line_count()),
             Address::Line(n) => {
                 // Line 0 is legal only where the command inserts *after* the
-                // address, in which case it means "before line 1" (#X15).
+                // address, in which case it means "before line 1".
                 let too_small = *n == 0 && !ctx.allow_zero;
                 if too_small || *n > buffer.line_count() {
                     Err(ViError::InvalidAddress(format!("line {}", n)))
@@ -158,52 +155,20 @@ impl Address {
             }
             Address::SearchForward { pattern, compiled } => {
                 let regex = ctx.compile(pattern, compiled)?;
-                for line_num in (current + 1)..=buffer.line_count() {
-                    if let Some(line) = buffer.line(line_num) {
-                        if regex.is_match(line.content()) {
-                            return Ok(line_num);
-                        }
-                    }
-                }
-                // Wrap around, if wrapscan allows
-                let wrap = if ctx.wrapscan { 1..current } else { 1..1 };
-                for line_num in wrap {
-                    if let Some(line) = buffer.line(line_num) {
-                        if regex.is_match(line.content()) {
-                            return Ok(line_num);
-                        }
-                    }
-                }
-                Err(ViError::PatternNotFound(pattern.clone()))
+                search_order(current, buffer.line_count(), true, ctx.wrapscan)
+                    .find(|&n| buffer.line(n).is_some_and(|l| regex.is_match(l.content())))
+                    .ok_or_else(|| ViError::PatternNotFound(pattern.clone()))
             }
             Address::SearchBackward { pattern, compiled } => {
                 let regex = ctx.compile(pattern, compiled)?;
-                for line_num in (1..current).rev() {
-                    if let Some(line) = buffer.line(line_num) {
-                        if regex.is_match(line.content()) {
-                            return Ok(line_num);
-                        }
-                    }
-                }
-                // Wrap around, if wrapscan allows
-                let wrap = if ctx.wrapscan {
-                    current + 1..buffer.line_count() + 1
-                } else {
-                    1..1
-                };
-                for line_num in wrap.rev() {
-                    if let Some(line) = buffer.line(line_num) {
-                        if regex.is_match(line.content()) {
-                            return Ok(line_num);
-                        }
-                    }
-                }
-                Err(ViError::PatternNotFound(pattern.clone()))
+                search_order(current, buffer.line_count(), false, ctx.wrapscan)
+                    .find(|&n| buffer.line(n).is_some_and(|l| regex.is_match(l.content())))
+                    .ok_or_else(|| ViError::PatternNotFound(pattern.clone()))
             }
             Address::Mark(c) => {
-                // `''` is the previous-context mark (95142).
+                // `''` is the previous-context mark.
                 let idx = crate::buffer::mark_slot(*c).ok_or(ViError::MarkNotSet(*c))?;
-                match ctx.marks[idx] {
+                match ctx.marks.then(|| buffer.mark(idx)).flatten() {
                     Some(pos) if pos.line >= 1 && pos.line <= buffer.line_count() => Ok(pos.line),
                     _ => Err(ViError::MarkNotSet(*c)),
                 }
@@ -216,12 +181,32 @@ impl Address {
     }
 }
 
+/// The lines a search address looks at, in order, from line `current` of
+/// `last`: forward from the line after it to the end, or backward from the
+/// line before it to the start, and with `wrap` (the wrapscan option) on
+/// round from the other end up to and including the current line (POSIX
+/// ex, Addressing in ex).
+fn search_order(
+    current: usize,
+    last: usize,
+    forward: bool,
+    wrap: bool,
+) -> Box<dyn Iterator<Item = usize>> {
+    let current = current.min(last);
+    let wrapped = if wrap { current } else { 0 };
+    if forward {
+        Box::new((current + 1..=last).chain(1..=wrapped))
+    } else {
+        let wrapped = if wrap { current.max(1) } else { last + 1 };
+        Box::new((1..current).rev().chain((wrapped..=last).rev()))
+    }
+}
+
 /// `line` moved by `offset`, if that is a line of a buffer of `last` lines.
 ///
-/// Checked: an offset too large for the arithmetic is out of range, where
-/// the `i32` it used to be parsed into wrapped `+18446744073709551615` to
-/// `-1` and addressed the line before.
-fn offset_line(line: usize, offset: i64, last: usize) -> Result<usize> {
+/// Checked: an offset too large for the arithmetic is out of range, rather
+/// than wrapping (`+18446744073709551615` must not address the line before).
+pub(crate) fn offset_line(line: usize, offset: i64, last: usize) -> Result<usize> {
     i64::try_from(line)
         .ok()
         .and_then(|l| l.checked_add(offset))
@@ -253,7 +238,7 @@ impl Address {
 
 impl Address {
     /// Whether using this address is a jump that sets the previous-context
-    /// mark (POSIX 95144-95147): `$`, a positive line number, a search or a
+    /// mark: `$`, a positive line number, a search or a
     /// mark -- with any offset.
     pub fn is_jump(&self) -> bool {
         match self {
@@ -305,7 +290,7 @@ pub struct AddressRange {
     /// POSIX: `;` sets the current line to the first address before the second
     /// is evaluated, so `2;+1` is line 3. With `,` the second address is still
     /// evaluated against the *original* current line, so `2,+1` is
-    /// current+1 (#X10). Both used to behave like `;`.
+    /// current+1.
     pub semi: bool,
 }
 
@@ -377,7 +362,7 @@ impl AddressRange {
             None => ctx.current,
         };
 
-        // `;` re-bases the second address on the first; `,` does not (#X10).
+        // `;` re-bases the second address on the first; `,` does not.
         let end = match &self.end {
             Some(addr) => {
                 if self.semi {
@@ -403,7 +388,7 @@ impl AddressRange {
 /// the trailing delimiter be omitted.
 ///
 /// Neither `\delim` nor a delimiter inside a bracket expression ends the
-/// RE (95689-95695): `/x\/y/` and `/[/]/` are one pattern each.  Finding the
+/// RE: `/x\/y/` and `/[/]/` are one pattern each.  Finding the
 /// first delimiter character, as before, split both.
 pub fn scan_pattern(input: &str, delim: char) -> (String, &str) {
     let mut pattern = String::new();
@@ -487,16 +472,17 @@ pub fn parse_address(input: &str) -> Option<(Address, &str)> {
         }
         '\'' | '`' => {
             // Mark. Both `'x` and `` `x `` are accepted. Slice by char
-            // boundary: `&input[2..]` panicked on a multibyte mark (#X30).
+            // boundary: `&input[2..]` panicked on a multibyte mark.
             let mut it = input.char_indices();
             it.next()?; // the quote
             let (_, mark) = it.next()?;
             let rest = it.next().map(|(i, _)| &input[i..]).unwrap_or("");
             Some((Address::Mark(mark), rest))
         }
+        // The current line plus or minus: rule 7, and any offsets after
+        // it, summed.
         '+' | '-' => {
-            // Relative address
-            let (num, rest) = parse_offset(input);
+            let (num, rest) = parse_offsets(input)?;
             Some((Address::Relative(num), rest))
         }
         '0'..='9' => {
@@ -524,44 +510,49 @@ fn parse_number(input: &str) -> Option<(usize, &str)> {
     Some((num, &input[end..]))
 }
 
-/// Parse a relative offset (+n or -n).
-fn parse_offset(input: &str) -> (i64, &str) {
-    let mut chars = input.chars().peekable();
-    let sign = match chars.next() {
-        Some('+') => 1,
-        Some('-') => -1,
-        _ => return (0, input),
-    };
-
-    let rest = &input[1..];
-    let digits = rest.len() - rest.trim_start_matches(|c: char| c.is_ascii_digit()).len();
-    if digits > 0 {
-        // Too large for an offset is as out of range as any offset past the
-        // buffer: saturate, and let resolving report it.
-        let num = rest[..digits].parse::<i64>().unwrap_or(i64::MAX);
-        (sign * num, &rest[digits..])
-    } else {
-        // +/- without number means +1/-1
-        (sign, rest)
+/// Address offsets (POSIX ex "Addressing in ex"), blanks between them
+/// allowed: `+n` and `-n` add and take away `n`, `+` and `-` alone one,
+/// and a number alone adds itself.  Their sum, and what follows them; or
+/// `None` if `input` does not begin with one.
+pub fn parse_offsets(input: &str) -> Option<(i64, &str)> {
+    let mut sum: i64 = 0;
+    let mut rest = input;
+    let mut any = false;
+    loop {
+        let t = rest.trim_start_matches([' ', '\t']);
+        let (sign, digits) = match t.strip_prefix(['+', '-']) {
+            Some(after) => (if t.starts_with('-') { -1 } else { 1 }, after),
+            None if t.starts_with(|c: char| c.is_ascii_digit()) => (1, t),
+            None => break,
+        };
+        let n = digits.len()
+            - digits
+                .trim_start_matches(|c: char| c.is_ascii_digit())
+                .len();
+        // Too large is as out of range as past the buffer: saturate.
+        let value = if n == 0 {
+            1
+        } else {
+            digits[..n].parse::<i64>().unwrap_or(i64::MAX)
+        };
+        sum = sum.saturating_add(sign * value);
+        rest = &digits[n..];
+        any = true;
     }
+    any.then_some((sum, rest))
 }
 
-/// Parse one address together with any trailing `+n`/`-n` offsets.
-///
-/// `parse_address` deliberately stops at the base address, so every caller
-/// that wants `.+2` or `/re/-1` has to fold the offset in itself.  Both do it
-/// here.
+/// Parse one address together with any offsets after it, blank-separated
+/// or not.  The offsets are summed into one [`Address::Offset`], so only
+/// the final value is checked against the buffer (POSIX ex, Addressing in
+/// ex): `3+3-2` on five lines is line 4.
 pub fn parse_address_with_offset(input: &str) -> Option<(Address, &str)> {
-    let (addr, mut rest) = parse_address(input)?;
-    let mut addr = addr;
-    while rest.starts_with('+') || rest.starts_with('-') {
-        let (offset, next) = parse_offset(rest);
-        rest = next;
-        if offset != 0 {
-            addr = Address::Offset(Box::new(addr), offset);
-        }
-    }
-    Some((addr, rest))
+    let (addr, rest) = parse_address(input)?;
+    Some(match parse_offsets(rest) {
+        Some((sum, rest)) if sum != 0 => (Address::Offset(Box::new(addr), sum), rest),
+        Some((_, rest)) => (addr, rest),
+        None => (addr, rest),
+    })
 }
 
 /// Parse an address range.
@@ -575,9 +566,8 @@ pub fn parse_address_range(input: &str) -> (AddressRange, &str) {
 
     // Accumulate every `addr[,;]addr[,;]addr...` in the chain rather than
     // handling a single separator. POSIX discards all but the last two
-    // addresses (#X17); previously `1,2,3p` reached the command splitter with a
-    // leading `,` still attached and died as "Invalid command". `ed` does the
-    // same thing in `normalize_addrvec` (ed/parser.rs).
+    // addresses, so `1,2,3p` is `2,3p`. `ed` does the same thing in
+    // `normalize_addrvec` (ed/parser.rs).
     let mut addrs: Vec<Option<Address>> = Vec::new();
     let mut seps: Vec<char> = Vec::new();
     let mut rest = input;
@@ -620,14 +610,9 @@ pub fn parse_address_range(input: &str) -> (AddressRange, &str) {
         _ => {
             let end = addrs.pop().flatten();
             let start = addrs.pop().flatten();
-            // An omitted address around a separator defaults per `ed`:
-            // `,` → line 1 on the left and `$`-relative current on the right;
-            // `;` → the current line.
-            let start = start.unwrap_or(if semi {
-                Address::Current
-            } else {
-                Address::Line(1)
-            });
+            // POSIX ex: an address omitted before or after `,` or `;` is
+            // the current line (ed's `,` meaning `1,$` is not ex's).
+            let start = start.unwrap_or(Address::Current);
             let end = end.unwrap_or(Address::Current);
             (AddressRange::range_semi(start, end, semi), rest)
         }
@@ -637,6 +622,19 @@ pub fn parse_address_range(input: &str) -> (AddressRange, &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_search_order_wraps_to_the_current_line() {
+        let order = |cur, last, fwd, wrap| search_order(cur, last, fwd, wrap).collect::<Vec<_>>();
+        assert_eq!(order(2, 4, true, true), [3, 4, 1, 2]);
+        assert_eq!(order(2, 4, true, false), [3, 4]);
+        assert_eq!(order(2, 4, false, true), [1, 4, 3, 2]);
+        assert_eq!(order(2, 4, false, false), [1]);
+        assert_eq!(order(4, 4, true, true), [1, 2, 3, 4]);
+        assert_eq!(order(1, 1, false, true), [1]);
+        assert!(order(0, 0, true, true).is_empty());
+        assert!(order(0, 0, false, true).is_empty());
+    }
 
     #[test]
     fn test_parse_current() {

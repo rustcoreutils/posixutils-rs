@@ -46,7 +46,7 @@ pub fn path(sfile: &Path) -> PathBuf {
 /// Only a [`Txn`](crate::txn::Txn), which holds the lock, can do this.
 ///
 /// The new p-file is written as the q-file, "a working copy of the p-file"
-/// (POSIX unget 119295-119296), and renamed into place, so the p-file is
+/// (POSIX unget, OUTPUT FILES), and renamed into place, so the p-file is
 /// never seen half written.
 ///
 /// An empty p-file and an absent one mean different things to `sact` and to

@@ -258,8 +258,8 @@ fn get_include_excluded_notation() {
 
 /// An -i/-x option-argument is a comma-separated list whose elements may be
 /// SID ranges: `<list> ::= <range> | <list> , <range>`, `<range> ::= SID |
-/// SID - SID` (99085-99087). A SID never contains '-', so the separator is
-/// unambiguous.
+/// SID - SID` (POSIX get, OPTIONS, -i). A SID never contains '-', so the
+/// separator is unambiguous.
 #[test]
 fn get_include_accepts_a_sid_range() {
     let tmp = TempDir::new().unwrap();
@@ -274,7 +274,7 @@ fn get_include_accepts_a_sid_range() {
     );
 
     // -i names the same two deltas as a range and wins: "forced to be
-    // applied" (99084) outranks "forced not to be applied".
+    // applied" (-i) outranks "forced not to be applied".
     let out = super::common::run_in(
         "get",
         &["-p", "-s", "-x1.2,1.3", "-i1.2-1.3", "s.multi"],
@@ -306,9 +306,9 @@ fn get_include_accepts_a_sid_range() {
 }
 
 /// "A diagnostic message shall be written if the first SID in the range is not
-/// an ancestor of the second SID in the range" (99090-99092). Retrieving some
-/// other version instead would silently hand back text nobody asked for, so
-/// the run stops.
+/// an ancestor of the second SID in the range" (POSIX get, OPTIONS, -i).
+/// Retrieving some other version instead would silently hand back text nobody
+/// asked for, so the run stops.
 #[test]
 fn get_rejects_a_range_that_is_not_an_ancestor_chain() {
     let tmp = TempDir::new().unwrap();
@@ -352,9 +352,9 @@ fn get_cutoff_excludes_newer_deltas() {
 }
 
 /// The cutoff's omitted trailing units default to their *maximum*, not their
-/// minimum: "-c 7502 is equivalent to -c 750228235959" (99063-99065). Getting
-/// this backwards would silently exclude every delta in the named period
-/// rather than including them.
+/// minimum: "-c 7502 is equivalent to -c 750228235959" (POSIX get, OPTIONS,
+/// -c). Getting this backwards would silently exclude every delta in the named
+/// period rather than including them.
 ///
 /// The fixture's deltas are 1.1 @ 25/12/12 22:24:47, 1.2 @ 22:24:57 and
 /// 1.3 @ 22:25:05, so a cutoff can separate them at second granularity.
@@ -386,15 +386,15 @@ fn get_cutoff_omitted_units_default_to_maximum() {
     );
 
     // "Any number of non-numeric characters may separate the various 2-digit
-    // pieces" (99066-99068).
+    // pieces" (POSIX get, OPTIONS, -c).
     assert_eq!(
         text(&["-p", "-s", "-c25/12/12 22:24:57", "s.multi"]),
         "line1\nline2\nline3\nline4\n",
         "a punctuated cutoff must parse the same as the bare digits"
     );
 
-    // Two-digit years in [69,99] are 19xx (99057-99058), so 1969 predates
-    // every delta and nothing is retrieved.
+    // Two-digit years in [69,99] are 19xx (POSIX get, OPTIONS, -c), so 1969
+    // predates every delta and nothing is retrieved.
     assert_eq!(
         text(&["-p", "-s", "-c69", "s.multi"]),
         "",
@@ -487,9 +487,9 @@ fn get_top_delta_in_release() {
     });
 }
 
-/// The g-file "shall be created in the current directory" (spec 99186-99187),
-/// and "only the real user need have write permission in the current
-/// directory" (99190).
+/// The g-file "shall be created in the current directory" (POSIX get, OUTPUT
+/// FILES), and "only the real user need have write permission in the current
+/// directory" (same section).
 ///
 /// `get` used to derive the g-file's directory from the s-file — the parent of
 /// `SCCS/`, else the s-file's own directory. For the usual
@@ -539,7 +539,7 @@ fn get_writes_the_gfile_into_the_current_directory() {
 }
 
 /// The l-file follows the same rule: "the l-file shall be created in the
-/// current directory if the -l option is used" (99192-99194).
+/// current directory if the -l option is used" (POSIX get, OUTPUT FILES).
 #[test]
 fn get_writes_the_lfile_into_the_current_directory() {
     let project = TempDir::new().unwrap();
@@ -573,7 +573,7 @@ fn get_writes_the_lfile_into_the_current_directory() {
 }
 
 /// The p-file, by contrast, is "created in the directory containing the SCCS
-/// file" (99214) — so the two rules really are different, and fixing the
+/// file" (OUTPUT FILES) — so the two rules really are different, and fixing the
 /// g-file must not have moved the p-file too.
 #[test]
 fn get_writes_the_pfile_beside_the_sfile() {
@@ -777,7 +777,8 @@ fn get_no_id_keywords_warning() {
 #[test]
 fn get_directory_and_stdin_operands() {
     // Directory operand: the s-file inside is retrieved, and the g-file lands
-    // in the current directory (99186-99187), not inside the directory.
+    // in the current directory (POSIX get, OUTPUT FILES), not inside the
+    // directory.
     let tmp = TempDir::new().unwrap();
     let dir = tmp.path().join("proj");
     std::fs::create_dir(&dir).unwrap();
@@ -822,9 +823,10 @@ fn get_directory_and_stdin_operands() {
     );
     assert!(tmp2.path().join("viastdin").exists());
 
-    // "Non-SCCS files and unreadable files shall be silently ignored" (99128).
-    // A list piped from `ls`/`find` names ordinary files as a matter of
-    // course; they must not produce a diagnostic or spoil the exit status.
+    // "Non-SCCS files and unreadable files shall be silently ignored" (POSIX
+    // get, OPERANDS). A list piped from `ls`/`find` names ordinary files as a
+    // matter of course; they must not produce a diagnostic or spoil the exit
+    // status.
     std::fs::write(tmp2.path().join("README"), "notes\n").unwrap();
     std::fs::remove_file(tmp2.path().join("viastdin")).unwrap();
     let out = super::common::run_in("get", &["-"], tmp2.path(), "README\ns.viastdin\n");
@@ -897,10 +899,10 @@ fn get_partial_sid_selects_within_a_release() {
 }
 
 /// The "SID of Delta to be Created" column of the POSIX get SID table
-/// (99233-99253). Each row picks between extending the retrieved delta's line
-/// and branching off it, and the two are not interchangeable: minting a trunk
-/// successor where the table calls for a branch silently collides with a SID
-/// that already exists.
+/// (EXTENDED DESCRIPTION). Each row picks between extending the retrieved
+/// delta's line and branching off it, and the two are not interchangeable:
+/// minting a trunk successor where the table calls for a branch silently
+/// collides with a SID that already exists.
 #[test]
 fn get_edit_new_sid_follows_the_posix_table() {
     let tmp = TempDir::new().unwrap();
@@ -937,32 +939,32 @@ fn get_edit_new_sid_follows_the_posix_table() {
             .replace('\n', " ")
     };
 
-    // R = mR: extend the trunk (99238).
+    // R = mR: extend the trunk.
     assert_eq!(
         announced(&["-e", "-g", "-r2", "s.tbl"]),
         "2.1 new delta 2.2"
     );
-    // R > mR: force the first delta of a new release (99237).
+    // R > mR: force the first delta of a new release.
     assert_eq!(
         announced(&["-e", "-g", "-r5", "s.tbl"]),
         "2.1 new delta 5.1"
     );
-    // R < mR with a trunk successor in a higher release: branch (99243).
+    // R < mR with a trunk successor in a higher release: branch.
     assert_eq!(
         announced(&["-e", "-g", "-r1", "s.tbl"]),
         "1.2 new delta 1.2.1.1"
     );
-    // R.L with a trunk successor: branch, not the already-taken 1.2 (99247).
+    // R.L with a trunk successor: branch, not the already-taken 1.2.
     assert_eq!(
         announced(&["-e", "-g", "-r1.1", "s.tbl"]),
         "1.1 new delta 1.1.1.1"
     );
-    // R.L with no trunk successor: extend the trunk (99245).
+    // R.L with no trunk successor: extend the trunk.
     assert_eq!(
         announced(&["-e", "-g", "-r2.1", "s.tbl"]),
         "2.1 new delta 2.2"
     );
-    // No SID at all: the trunk head of the newest release (99235).
+    // No SID at all: the trunk head of the newest release.
     assert_eq!(announced(&["-e", "-g", "s.tbl"]), "2.1 new delta 2.2");
 }
 
@@ -1126,8 +1128,8 @@ fn three_delta_file(dir: &std::path::Path, name: &str) -> String {
 }
 
 /// The `d` flag names "the default delta number (SID) to be used by a get
-/// command" (POSIX 84036). It was stored by admin, reported by prs, and
-/// ignored by get, which always retrieved the trunk head.
+/// command" (POSIX admin, OPTIONS, -f d). It was stored by admin, reported by
+/// prs, and ignored by get, which always retrieved the trunk head.
 #[test]
 fn get_uses_the_default_sid_flag() {
     let tmp = TempDir::new().unwrap();
@@ -1152,7 +1154,8 @@ fn get_uses_the_default_sid_flag() {
     assert_eq!(String::from_utf8_lossy(&out.stdout), "a\nb\nc\n");
 }
 
-/// "get -e against one of these locked releases fails" (POSIX 84047-84048).
+/// "get -e against one of these locked releases fails" (POSIX admin, OPTIONS,
+/// -f l).
 #[test]
 fn get_e_refuses_a_locked_release() {
     let tmp = TempDir::new().unwrap();
@@ -1197,7 +1200,8 @@ fn get_e_refuses_every_release_when_all_are_locked() {
 }
 
 /// The ceiling is "the highest release ... which may be retrieved by a get
-/// command for editing" (POSIX 84030-84032), enforced for -e per 99077-99078.
+/// command for editing" (POSIX admin, OPTIONS, -f c), enforced for -e per get,
+/// OPTIONS.
 #[test]
 fn get_e_refuses_a_release_above_the_ceiling() {
     let tmp = TempDir::new().unwrap();
@@ -1235,7 +1239,8 @@ fn get_e_refuses_a_release_above_the_ceiling() {
     );
 }
 
-/// The floor is the lowest release retrievable for editing (84033-84035).
+/// The floor is the lowest release retrievable for editing (POSIX admin,
+/// OPTIONS, -f f).
 #[test]
 fn get_e_refuses_a_release_below_the_floor() {
     let tmp = TempDir::new().unwrap();
@@ -1255,8 +1260,8 @@ fn get_e_refuses_a_release_below_the_floor() {
 
 /// "SCCS file protection specified via the ceiling, floor, and authorized user
 /// list stored in the SCCS file shall be enforced when the -e option is used"
-/// (POSIX 99077-99078). The list was written by admin -a, reported by prs, and
-/// consulted by nobody.
+/// (POSIX get, OPTIONS, -e). The list was written by admin -a, reported by prs,
+/// and consulted by nobody.
 #[test]
 fn get_e_refuses_a_user_not_on_the_authorized_list() {
     let tmp = TempDir::new().unwrap();
@@ -1290,7 +1295,7 @@ fn get_e_refuses_a_user_not_on_the_authorized_list() {
 }
 
 /// "If login or group ID is preceded by a '!', the users so specified shall be
-/// denied permission to make deltas" (POSIX 84089-84090).
+/// denied permission to make deltas" (POSIX admin, OPTIONS, -a).
 #[test]
 fn get_e_refuses_a_user_denied_with_a_bang() {
     let tmp = TempDir::new().unwrap();
@@ -1310,7 +1315,7 @@ fn get_e_refuses_a_user_denied_with_a_bang() {
 }
 
 /// A user named on the list may edit, and the numeric-group-ID form means
-/// every login in that group (POSIX 84085-84086).
+/// every login in that group (POSIX admin, OPTIONS, -a).
 #[test]
 fn get_e_allows_a_listed_user_and_a_listed_group() {
     let tmp = TempDir::new().unwrap();

@@ -164,11 +164,11 @@ impl SccsFile {
 
     /// Parse SCCS file from bytes, refusing any line no record accounts for.
     ///
-    /// [`from_bytes`](Self::from_bytes) reads around a stray line in the
-    /// delta table, in a delta entry or among the flags, so that `get` and
-    /// `prs` still work on a damaged file; this is for `admin -h` and `val`,
-    /// which "check the structure of the SCCS file" (POSIX admin 84107) and
-    /// must report it.
+    /// [`from_bytes`](Self::from_bytes) reads around a stray line in the delta
+    /// table, in a delta entry or among the flags, so that `get` and `prs`
+    /// still work on a damaged file; this is for `admin -h` and `val`, which
+    /// "check the structure of the SCCS file" (POSIX admin, OPTIONS) and must
+    /// report it.
     pub fn from_bytes_strict(data: &[u8]) -> SccsResult<Self> {
         SccsParser::new(data, true).parse()
     }
@@ -295,7 +295,7 @@ impl SccsFile {
     ///
     /// 1. The command line: a delta named by `-i` is applied, one named by
     ///    `-x` is not. Named by both, it is applied ("forced to be applied",
-    ///    POSIX get 99084).
+    ///    POSIX get, OPTIONS).
     /// 2. Then, from the newest delta to the oldest: a delta in the line of
     ///    predecessors from the target is applied, unless `-c` cuts it off;
     ///    any other is not. And each delta that is applied decides, for the
@@ -442,8 +442,8 @@ impl SccsFile {
     }
 
     /// Ceiling release, the highest release `get -e` may retrieve (`c` flag,
-    /// POSIX 84030-84032). "The default value for an unspecified c flag shall
-    /// be 9 999."
+    /// POSIX admin, OPTIONS). "The default value for an unspecified c flag
+    /// shall be 9 999."
     pub fn ceiling(&self) -> u16 {
         self.header
             .flags
@@ -455,9 +455,9 @@ impl SccsFile {
             .unwrap_or(9999)
     }
 
-    /// Floor release, the lowest release `get -e` may retrieve (`f` flag,
-    /// POSIX 84033-84035). "The default value for an unspecified f flag shall
-    /// be 1."
+    /// Floor release, the lowest release `get -e` may retrieve (`f` flag, POSIX
+    /// admin, OPTIONS). "The default value for an unspecified f flag shall be
+    /// 1."
     pub fn floor(&self) -> u16 {
         self.header
             .flags
@@ -469,7 +469,7 @@ impl SccsFile {
             .unwrap_or(1)
     }
 
-    /// Default SID for a `get` with no `-r` (`d` flag, POSIX 84036).
+    /// Default SID for a `get` with no `-r` (`d` flag, POSIX admin, OPTIONS).
     pub fn default_sid(&self) -> Option<Sid> {
         self.header.flags.iter().find_map(|f| match f {
             SccsFlag::DefaultSid(sid) => Some(*sid),
@@ -477,7 +477,7 @@ impl SccsFile {
         })
     }
 
-    /// Releases closed to further deltas (`l` flag, POSIX 84047-84054).
+    /// Releases closed to further deltas (`l` flag, POSIX admin, OPTIONS).
     pub fn locked_releases(&self) -> Option<&ReleaseLock> {
         self.header.flags.iter().find_map(|f| match f {
             SccsFlag::LockedReleases(lock) => Some(lock),
@@ -504,7 +504,7 @@ impl SccsFile {
 
     /// ID-keyword check (`i` flag). The outer `Option` is "flag absent" (the
     /// missing-keyword message is only a warning); the inner one is the
-    /// optional exact-match string. POSIX 84037-84043.
+    /// optional exact-match string. POSIX admin, OPTIONS.
     pub fn id_keyword_check(&self) -> Option<Option<&[u8]>> {
         self.header.flags.iter().find_map(|f| match f {
             SccsFlag::IdKeywordError(s) => Some(s.as_deref()),
@@ -532,9 +532,9 @@ impl SccsFile {
 
     /// Resolve a `-i`/`-x` list into delta serial numbers.
     ///
-    /// The grammar is POSIX 99085-99087: `<list> ::= <range> | <list> , <range>`
-    /// and `<range> ::= SID | SID - SID`. Separators are commas, spaces and
-    /// tabs.
+    /// The grammar is POSIX get, OPTIONS (-i):
+    /// `<list> ::= <range> | <list> , <range>` and
+    /// `<range> ::= SID | SID - SID`. Separators are commas, spaces and tabs.
     ///
     /// A malformed range is a hard error: silently recording the wrong list
     /// would bake the mistake into the delta table. So is a token that names

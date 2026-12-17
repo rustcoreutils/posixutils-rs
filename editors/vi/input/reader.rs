@@ -13,6 +13,11 @@ use super::key::Key;
 use crate::error::{Result, ViError};
 use std::io;
 
+/// How long a lone <ESC> waits for the rest of an escape sequence, in
+/// milliseconds: long enough for a sequence split by a slow link, short
+/// enough that leaving text input is not felt to lag.
+const ESC_WAIT_MS: i32 = 100;
+
 /// Reads key events from standard input.
 pub struct InputReader {
     /// Buffer for reading bytes.
@@ -45,13 +50,20 @@ impl InputReader {
     pub fn read_key(&mut self) -> Result<Key> {
         let b = self.read_byte()?;
 
-        // An escape sequence, if what follows the ESC (already here, not
-        // still to come) is one.  Otherwise the ESC is a key of its own and
-        // the bytes after it are keys too: ESC then `j` typed or pasted fast
-        // is ESC and `j`, not an unknown Alt-j that loses both.
-        // A terminal writes a sequence whole, so only bytes already read
-        // count: a sequence's parse never waits for more input.
+        // An escape sequence, if what follows the ESC is one.  Otherwise
+        // the ESC is a key of its own and the bytes after it are keys too:
+        // ESC then `j` typed or pasted fast is ESC and `j`, not an unknown
+        // Alt-j that loses both.  A terminal writes a sequence whole, but a
+        // slow link can deliver it in parts, so a lone ESC waits a moment
+        // (ESC_WAIT_MS) for more; once bytes follow it, the parse uses only
+        // those and never waits again.
         if b == 27 {
+            if self.pos == self.len && super::lines::input_ready(ESC_WAIT_MS) {
+                if let Err(e) = self.refill() {
+                    self.put_back(&[27]);
+                    return Err(e);
+                }
+            }
             let at = self.pos;
             if let Some(key) = self.parse_escape_sequence() {
                 return Ok(key);
@@ -68,6 +80,11 @@ impl InputReader {
         Ok(Key::from_byte(b))
     }
 
+    /// Whether bytes already read wait to be taken as keys.
+    pub fn has_buffered(&self) -> bool {
+        self.pos < self.len
+    }
+
     /// Read a single byte from input.
     fn read_byte(&mut self) -> Result<u8> {
         if self.pos < self.len {
@@ -76,18 +93,7 @@ impl InputReader {
             return Ok(b);
         }
 
-        // Read more bytes
-        self.pos = 0;
-        self.len = match super::lines::read_some(&mut self.buffer) {
-            Ok(n) => n,
-            // A signal (SIGWINCH/SIGCONT/SIGINT) interrupted the read; surface
-            // it so the caller can service the pending signal and redraw.
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => {
-                return Err(ViError::Interrupted);
-            }
-            Err(e) => return Err(ViError::Io(e)),
-        };
-
+        self.refill()?;
         if self.len == 0 {
             // End of input: not an interrupt, which only asks for a redraw.
             return Err(ViError::Io(io::ErrorKind::UnexpectedEof.into()));
@@ -96,6 +102,35 @@ impl InputReader {
         let b = self.buffer[self.pos];
         self.pos += 1;
         Ok(b)
+    }
+
+    /// Read more input into the buffer, every byte of which has been used;
+    /// none at end of input.
+    fn refill(&mut self) -> Result<()> {
+        // Empty the buffer before a read that can fail, so a failed read
+        // does not hand back the last bytes again.
+        self.pos = 0;
+        self.len = 0;
+        self.len = match super::lines::read_some(&mut self.buffer) {
+            Ok(n) => n,
+            // A signal (SIGWINCH/SIGCONT/SIGINT) interrupted the read; surface
+            // it so the caller can service the pending signal and redraw.
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => return Err(ViError::Interrupted),
+            Err(e) => return Err(ViError::Io(e)),
+        };
+        Ok(())
+    }
+
+    /// Return `bytes` to the front of what is still to be read.
+    fn put_back(&mut self, bytes: &[u8]) {
+        let rest = self.buffer[self.pos..self.len].to_vec();
+        let all = [bytes, &rest].concat();
+        let n = all.len().min(self.buffer.len());
+        self.buffer[..n].copy_from_slice(&all[..n]);
+        self.pos = 0;
+        self.len = n;
+        // What does not fit waits in the shared queue, in order.
+        super::lines::unread(&all[n..]);
     }
 
     /// The next byte already read, if there is one; never reads more.
@@ -121,9 +156,9 @@ impl InputReader {
     /// (0x30-0x3F) and intermediate bytes (0x20-0x2F), then exactly one final
     /// byte (0x40-0x7E).
     ///
-    /// Stopping at the first byte that was not a digit or `~` left the rest of
-    /// the sequence in the input stream, where it was read as ordinary
-    /// commands: a Ctrl-Right arrow (`ESC [ 1 ; 5 C`) delivered `5C`, which
+    /// Stopping at the first byte that is not a digit or `~` would leave the
+    /// rest of the sequence in the input stream, to be read as ordinary
+    /// commands: a Ctrl-Right arrow (`ESC [ 1 ; 5 C`) would deliver `5C`, which
     /// changes to the end of the line -- a destructive edit from a cursor key.
     fn parse_csi_sequence(&mut self) -> Option<Key> {
         let mut params: Vec<u8> = Vec::new();
@@ -211,13 +246,20 @@ impl InputReader {
             _ => return Ok(Key::Unknown),
         };
 
-        for byte in bytes.iter_mut().take(len).skip(1) {
-            *byte = self.read_byte()?;
+        for i in 1..len {
+            match self.read_byte() {
+                Ok(b) => bytes[i] = b,
+                Err(e) => {
+                    // A signal (or end of input) between the bytes of one
+                    // character: keep what was read, so the next read
+                    // starts the character over rather than losing it.
+                    self.put_back(&bytes[..i]);
+                    return Err(e);
+                }
+            }
         }
 
-        // An undecodable byte is bad input, not a reason to end the session:
-        // propagating the error unwound out of the visual loop and exited vi
-        // *without* preserving the buffer.
+        // An undecodable byte is bad input, not a reason to end the session.
         let Ok(s) = std::str::from_utf8(&bytes[..len]) else {
             return Ok(Key::Unknown);
         };

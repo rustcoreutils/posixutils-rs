@@ -12,12 +12,12 @@
 use super::address::{Address, AddressRange};
 
 /// `<control>-V`, which quotes the next character in a `map`, `unmap`,
-/// `abbreviate` or `unabbreviate` argument (94657-94659).
+/// `abbreviate` or `unabbreviate` argument.
 ///
 /// One definition because two sides have to agree on it: `handle_ex_key` writes
 /// the marker into the command line when the user types `^V`, and the parser
 /// reads it to tell an escaped <blank> from a delimiting one before discarding
-/// it (95086-95088).
+/// it.
 pub const CTRL_V: char = '\x16';
 
 /// Strip the line terminator from a command line read from a file or stdin,
@@ -26,12 +26,11 @@ pub const CTRL_V: char = '\x16';
 /// `map Q :wq^V^M` ends in a quoted carriage return that is part of the
 /// replacement, immediately followed by the real terminator. Anything that
 /// trims `\r` and `\n` off the end blindly — `str::lines`, `BufRead::lines`,
-/// `trim_end_matches` — eats the quoted one too, which silently turns the
+/// `trim_end_matches` — eats the quoted one too, which would turn the
 /// commonest mapping there is into one that does nothing.
 ///
 /// Only the terminator is removed; other trailing <blank>s are left for
-/// `parse_ex_command`, which decides what to do with them by command
-/// (94655-94659).
+/// `parse_ex_command`, which decides what to do with them by command.
 pub fn strip_line_terminator(line: &str) -> &str {
     let mut end = 0;
     let mut chars = line.char_indices();
@@ -67,9 +66,9 @@ pub enum ExCommand {
         range: AddressRange,
         file: Option<String>,
         force: bool,
-        /// True for `:x`/`:xit`, false for `:wq`. POSIX (ex.md §95537) makes
+        /// True for `:x`/`:xit`, false for `:wq`. POSIX makes
         /// `xit` on an unmodified buffer equivalent to `quit`, whereas `wq`
-        /// always writes (#X29).
+        /// always writes.
         xit: bool,
     },
     /// Edit file (:e, :edit).
@@ -77,7 +76,7 @@ pub enum ExCommand {
         file: Option<String>,
         force: bool,
         /// `e[dit][!][+command][file]`: an ex command to run once the buffer
-        /// has been replaced (94954-94957).
+        /// has been replaced.
         command: Option<String>,
     },
     /// Read file into buffer (:r, :read).
@@ -139,24 +138,27 @@ pub enum ExCommand {
     Join {
         range: AddressRange,
         count: Option<usize>,
-        /// `j!` -- join without modifying any line (ex.md §95060-95061).
+        /// `j!` -- join without modifying any line.
         force: bool,
     },
     /// Set options (:se, :set).
     Set { args: String },
     /// Show file info (Ctrl-G, :f, :file).
     File { new_name: Option<String> },
-    /// Addresses with no command (`:2`, `:1,3`, `:/re/`).  POSIX 94553-94569:
+    /// Addresses with no command (`:2`, `:1,3`, `:/re/`).  POSIX ex, Command
+    /// Line Parsing:
     /// in ex mode the implied command is print; in visual mode the current
     /// line becomes the last address.
     GotoAddress { range: AddressRange },
     /// An empty command line.  In ex mode, outside a global, it prints the
-    /// next line (POSIX 94566-94569); anywhere else it does nothing.
+    /// next line; anywhere else it does nothing.
     Empty,
     /// Mark line (:ma, :mark, :k).
     Mark { range: AddressRange, name: char },
-    /// Shell command (:!, :shell).
+    /// Shell command (:!).
     Shell { command: String },
+    /// An interactive shell (:shell).
+    Subshell,
     /// Shell read (:<n>r!command).
     ShellRead {
         range: AddressRange,
@@ -175,7 +177,7 @@ pub enum ExCommand {
     /// Change directory (:cd, :chdir).
     Cd {
         path: Option<String>,
-        /// `chd[ir]!` proceeds even with a modified buffer (94925-94926).
+        /// `chd[ir]!` proceeds even with a modified buffer.
         force: bool,
     },
     /// Push working directory (:pwd).
@@ -184,9 +186,9 @@ pub enum ExCommand {
     Next {
         force: bool,
         /// `n[ext][!][+command][file ...]`: when non-empty, these replace the
-        /// argument list (95181-95184).
+        /// argument list.
         files: Vec<String>,
-        /// An ex command to run once the buffer has been replaced (95194-95197).
+        /// An ex command to run once the buffer has been replaced.
         command: Option<String>,
     },
     /// Previous file in arg list (:N, :prev, :previous).
@@ -207,29 +209,29 @@ pub enum ExCommand {
     },
     /// Write the current map list (`:map` / `:map!` with no arguments).
     ///
-    /// A separate variant rather than an empty `lhs`, because 95080-95083 makes
-    /// the no-argument form a different command: it lists and "does nothing
-    /// more". The two were indistinguishable while both parsed to `Map`.
+    /// A separate variant rather than an empty `lhs`, because POSIX ex `map`
+    /// makes the no-argument form a different command: it lists and "does
+    /// nothing more".
     MapList { mode: MapMode },
     /// Unmap key sequence (:unmap).
     Unmap { lhs: String, mode: MapMode },
     /// Abbreviation (:ab, :abbreviate).
     Abbreviate { lhs: String, rhs: String },
-    /// Write the current abbreviation list (`:ab` with no arguments, 94864).
+    /// Write the current abbreviation list (`:ab` with no arguments).
     AbbrevList,
     /// Remove abbreviation (:una, :unabbreviate).
     Unabbreviate { lhs: String },
     /// Open tag (:ta, :tag).
     Tag {
         tag: String,
-        /// `ta[g]!` discards changes rather than refusing (95408).
+        /// `ta[g]!` discards changes rather than refusing.
         force: bool,
     },
     /// Pop the tag stack (:po, :pop). Custom, not in POSIX: the spec gives
     /// `:tag` and `^]` but no way back.
     Pop,
     /// List the tag stack (:tags). Custom, not in POSIX -- the `tags` the spec
-    /// defines (95941) is the `:set tags=` edit option naming the files `:tag`
+    /// defines is the `:set tags=` edit option naming the files `:tag`
     /// searches, not a command.
     Tags,
     /// Version (:ve, :version).
@@ -241,27 +243,24 @@ pub enum ExCommand {
     /// Recover a buffer saved by a previous session (:rec, :recover).
     Recover {
         file: Option<String>,
-        /// `rec[over]!` proceeds even with a modified buffer (95293-95294).
+        /// `rec[over]!` proceeds even with a modified buffer.
         force: bool,
     },
     /// Source file (execute ex commands from file) (:so, :source).
     Source { file: String },
     /// Append text after line (:a, :append).
     ///
-    /// Carries the whole `AddressRange` rather than a pre-extracted `usize`:
-    /// the parser could only pull a literal `Address::Line(n)` out and fell
-    /// back to line 1 for everything else, so `$a`, `.a`, `/re/a` and `'ma`
-    /// all silently targeted the wrong line (#X25).
+    /// Carries the whole `AddressRange` rather than a pre-extracted `usize`,
+    /// so `$a`, `.a`, `/re/a` and `'ma` resolve like any other address.
     Append {
         range: AddressRange,
-        /// `a!` toggles the autoindent edit option for this command only
-        /// (94894-94896).
+        /// `a!` toggles the autoindent edit option for this command only.
         toggle_autoindent: bool,
     },
     /// Insert text before line (:i, :insert).
     Insert {
         range: AddressRange,
-        /// `i!` toggles autoindent for this command only (95034-95036).
+        /// `i!` toggles autoindent for this command only.
         toggle_autoindent: bool,
     },
     /// Change lines (:c, :change).
@@ -269,7 +268,7 @@ pub enum ExCommand {
         range: AddressRange,
         /// `c[hange][!][count]`: count extends the range as an extra address.
         count: Option<usize>,
-        /// `c!` toggles autoindent for this command only (94910-94912).
+        /// `c!` toggles autoindent for this command only.
         toggle_autoindent: bool,
     },
     /// Enter visual mode, or re-edit a file (:vi, :visual).
@@ -277,7 +276,7 @@ pub enum ExCommand {
         range: AddressRange,
         force: bool,
         /// Raw arguments: `[type][count][flags]` in ex command mode, or
-        /// `[+command][file]` in open or visual mode (95472-95474). `+` is both
+        /// `[+command][file]` in open or visual mode. `+` is both
         /// a window type character and the `+command` introducer, so only the
         /// executor, which knows the current mode, can tell them apart.
         args: String,
@@ -285,8 +284,7 @@ pub enum ExCommand {
     /// Enter open mode (:o, :open).
     Open {
         range: AddressRange,
-        /// `o[pen] /pattern/`: `None` means "the last RE used in the editor"
-        /// (95212-95214).
+        /// `o[pen] /pattern/`: `None` means "the last RE used in the editor".
         pattern: Option<String>,
     },
     /// Adjust window (:z).
@@ -294,11 +292,11 @@ pub enum ExCommand {
         range: AddressRange,
         ztype: Option<char>,
         /// How many times the type character was repeated; `z--` and `z++`
-        /// scroll further than `z-` and `z+` (95562-95592).
+        /// scroll further than `z-` and `z+`.
         type_count: usize,
         count: Option<usize>,
         /// `z!` defaults count to the number of lines in the display minus one
-        /// rather than twice the scroll option (95556-95558).
+        /// rather than twice the scroll option.
         full_screen: bool,
     },
     /// Shift left (:<).
@@ -324,7 +322,7 @@ pub enum ExCommand {
     },
     /// Suspend editor (:suspend, :stop, :sus).
     Suspend {
-        /// `su[spend]!` suspends without an automatic write (95405).
+        /// `su[spend]!` suspends without an automatic write.
         force: bool,
     },
     /// Repeat substitute (:&).
@@ -336,7 +334,7 @@ pub enum ExCommand {
     ///
     /// Distinct from `&`: that reuses the previous *pattern* and replacement,
     /// while `~` takes the pattern from the most recent RE, which may have come
-    /// from a search (#X18).
+    /// from a search.
     TildeSubstitute {
         range: AddressRange,
         flags: SubstituteFlags,
@@ -350,39 +348,9 @@ pub struct SubstituteFlags {
     pub global: bool,
     /// Confirm each substitution.
     pub confirm: bool,
-    /// Print lines after substitution.
-    pub print: bool,
-    /// Count matches (don't substitute).
-    pub count: bool,
-    /// Case insensitive.
-    pub ignore_case: bool,
-    /// `l` -- print changed lines in unambiguous (list) form.
-    pub list: bool,
-    /// `#` -- print changed lines with line numbers.
-    pub number: bool,
     /// Trailing numeric count: operate on that many lines starting at the last
-    /// line of the address range (ex.md substitute synopsis).
+    /// line of the address range (POSIX ex `substitute` synopsis).
     pub line_count: Option<usize>,
-}
-
-impl SubstituteFlags {
-    /// Parse flags from a string.
-    pub fn parse(s: &str) -> Self {
-        let mut flags = Self::default();
-        for c in s.chars() {
-            match c {
-                'g' => flags.global = true,
-                'c' => flags.confirm = true,
-                'p' => flags.print = true,
-                'n' => flags.count = true,
-                'i' | 'I' => flags.ignore_case = true,
-                'l' => flags.list = true,
-                '#' => flags.number = true,
-                _ => {}
-            }
-        }
-        flags
-    }
 }
 
 /// Which map table a command addresses. Defined beside the tables themselves,
@@ -417,14 +385,6 @@ pub enum ExResult {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn test_substitute_flags() {
-        let flags = SubstituteFlags::parse("gc");
-        assert!(flags.global);
-        assert!(flags.confirm);
-        assert!(!flags.print);
-    }
 
     /// The terminator goes; a `^V`-escaped carriage return stays, because it is
     /// part of the argument. `map Q :wq^V^M` is the case that matters, and

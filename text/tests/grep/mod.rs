@@ -1503,9 +1503,10 @@ fn grep_ere_repetition_modifier() {
     // duplication symbols ('+', '*', '?', and intervals) can be suffixed by the
     // repetition modifier '?' ... in which case matching behavior for that
     // repetition shall be changed from the leftmost longest possible match to
-    // the leftmost shortest possible match" (XBD 9.4.6 rule 6, 6759-6765).
-    // This is distinct from "multiple adjacent duplication symbols" such as
-    // `a+*`, which remain undefined (6770-6771) and so are not tested here.
+    // the leftmost shortest possible match" (XBD 9.4.6, EREs Matching Multiple
+    // Characters, rule 6). This is distinct from "multiple adjacent duplication
+    // symbols" such as `a+*`, which remain undefined (same section) and so are
+    // not tested here.
     //
     // grep reports only *whether* a line matched, never the extent of the
     // match, so leftmost-longest vs leftmost-shortest is unobservable through

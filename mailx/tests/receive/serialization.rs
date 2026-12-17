@@ -12,7 +12,8 @@
 use crate::common::{create_temp_mbox, mailx};
 use plib::tmp::NamedTempFile;
 
-/// Saved messages must be separated by an empty line (spec 104420-104427).
+/// Saved messages must be separated by an empty line (POSIX mailx, OUTPUT
+/// FILES).
 ///
 /// The separator was smuggled through the message body, so it only appeared
 /// when the source file happened to have one -- never for the last message of a

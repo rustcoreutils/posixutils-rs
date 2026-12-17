@@ -1392,10 +1392,10 @@ fn is_printable(bytes: &[u8]) -> bool {
         .all(|&b| b == b'\t' || b == b'\n' || (0x20..=0x7e).contains(&b))
 }
 
-// POSIX 84369-84370: "If an archive consists entirely of printable files, the
-// entire archive shall be printable." The symbol table is for object files
-// (84372-84373) and an archive without one has no table: it used to be
-// written regardless, empty, as a count of four NUL bytes.
+// POSIX ar, DESCRIPTION: "If an archive consists entirely of printable files,
+// the entire archive shall be printable." The symbol table is for object files
+// and an archive without one has no table: it used to be written regardless,
+// empty, as a count of four NUL bytes.
 #[test]
 fn test_ar_archive_of_text_files_is_printable() {
     let dir = plib::tmp::TempDir::new().unwrap();
@@ -1733,7 +1733,7 @@ fn test_ar_writes_a_non_utf8_name_as_its_bytes() {
     assert_eq!(run(&["-t", "n.a"], false), b"");
 }
 
-// POSIX STDOUT, 84487-84491 and 84516-84519: the name -t and -x -v write is
+// POSIX ar, STDOUT: the name -t and -x -v write is
 // "the operand specified on the command line, if file operands were
 // specified", and the member's name only when there were none. They wrote
 // the member's name in both cases, where -p -v, -d -v and -r -v already
@@ -2230,7 +2230,8 @@ fn test_ar_update_replaces_only_what_is_not_older() {
 
 // Members may share a name: -q appends without looking. "Each file and
 // posname operand shall match only the first file in the archive having a
-// name that is the same as the last component of the operand" (84382-84383).
+// name that is the same as the last component of the operand" (POSIX ar,
+// DESCRIPTION).
 #[test]
 fn test_ar_operand_matches_the_first_member_of_its_name() {
     let dir = plib::tmp::TempDir::new().unwrap();

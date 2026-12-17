@@ -487,8 +487,8 @@ fn prs_line_statistics_are_five_digit_padded() {
     }
 }
 
-/// The `what`-string keywords. `:A:` is `:Z::Y: :M: :I::Z:` (spec 112350) and
-/// `:Z:` is the literal `@(#)` (112351).
+/// The `what`-string keywords. `:A:` is `:Z::Y: :M: :I::Z:` (POSIX prs, Data
+/// Keywords) and `:Z:` is the literal `@(#)`.
 ///
 /// *Recorded divergence:* when the module-type flag is unset, CSSC 1.4.1
 /// renders `:Y:` inside `:A:` as the literal `none` (`@(#)none p1 1.3@(#)`)
@@ -556,8 +556,8 @@ fn prs_operand_forms_and_exit_status() {
 
 /// The `-c` cutoff applies whether or not `-e`/`-l` is given: "No changes
 /// (deltas) to the SCCS file that were created after the specified cutoff
-/// date-time shall be included in the output" (112241-112243) is unconditional,
-/// and the synopsis at 112215 makes `[-e|-l]` optional in the `-c` form.
+/// date-time shall be included in the output" (OPTIONS, -c) is unconditional,
+/// and the SYNOPSIS makes `[-e|-l]` optional in the `-c` form.
 ///
 /// Uses the checked-in fixture, whose deltas are pinned at 25/12/12 22:24:47
 /// (1.1), 22:24:57 (1.2) and 22:25:05 (1.3), so the expectations do not depend
@@ -607,7 +607,7 @@ fn prs_cutoff_applies_without_e_or_l() {
 }
 
 /// The cutoff's year is always two digits with the [69,99]=19xx / [00,68]=20xx
-/// pivot (112236-112237). There is no 4-digit-year form to infer.
+/// pivot (POSIX prs, OPTIONS, -c). There is no 4-digit-year form to infer.
 #[test]
 fn prs_cutoff_year_is_always_two_digits() {
     let tmp = TempDir::new().unwrap();
@@ -666,10 +666,10 @@ fn prs_cutoff_invalid_field_rejected() {
     }
 }
 
-/// The `l a` flag locks *every* release (POSIX 84054). Encoding "all" as an
-/// empty release list made it indistinguishable from "no releases locked", so
-/// `:LK:` reported `none` for the most restrictive setting a file can carry —
-/// exactly inverted. CSSC prints `a` here.
+/// The `l a` flag locks *every* release (POSIX admin, OPTIONS, -f l). Encoding
+/// "all" as an empty release list made it indistinguishable from "no releases
+/// locked", so `:LK:` reported `none` for the most restrictive setting a file
+/// can carry — exactly inverted. CSSC prints `a` here.
 #[test]
 fn prs_lk_reports_a_when_all_releases_are_locked() {
     let tmp = TempDir::new().unwrap();

@@ -32,7 +32,7 @@ use std::io;
 /// stream it was registered as.
 ///
 /// `preprocessed` is a `.i` operand, whose phases 1 and 2 already ran (POSIX
-/// 87981-87983) and must not be repeated.
+/// c17, OPERANDS) and must not be repeated.
 pub fn source_tokens(
     buffer: &[u8],
     display_path: &str,

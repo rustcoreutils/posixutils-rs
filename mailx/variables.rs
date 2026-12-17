@@ -151,7 +151,8 @@ impl Variables {
     ///
     /// When `screen` is unset the spec asks for a value "based on the terminal
     /// type identified by the TERM environment variable, the window size, the
-    /// baud rate, or some combination of these" (104664-66).
+    /// baud rate, or some combination of these" (POSIX mailx, Internal
+    /// Variables in mailx).
     pub fn screen_lines(&self) -> NonZeroUsize {
         self.get_number("screen")
             .and_then(|n| usize::try_from(n).ok())
@@ -162,7 +163,7 @@ impl Variables {
     /// The command-escape character for input mode.
     ///
     /// `~` by default; `None` when `escape` is null, which disables command
-    /// escapes (spec 104610-104612).
+    /// escapes (POSIX mailx, Internal Variables in mailx).
     pub fn escape_char(&self) -> Option<char> {
         match self.get("escape") {
             None => Some('~'),
@@ -217,7 +218,8 @@ impl Variables {
         let mut result = Vec::new();
         for addr in addrs {
             // A leading unquoted backslash prevents expansion of this group
-            // member (spec 104720-104721): strip it and take the rest as-is.
+            // member (POSIX mailx, Declare Aliases): strip it and take the rest
+            // as-is.
             if let Some(literal) = addr.strip_prefix('\\') {
                 result.push(literal.to_string());
                 continue;
@@ -246,9 +248,10 @@ impl Variables {
     /// Whether `addr` names the user running mailx.
     ///
     /// This decides which recipients `reply` drops when `metoo` is unset, and
-    /// which messages `showto` displays by recipient. POSIX 104926 defines the
-    /// set as the user's login name plus the addresses declared with
-    /// `alternates`, compared case-insensitively (spec 104728).
+    /// which messages `showto` displays by recipient. POSIX mailx, Reply to a
+    /// Message or a Message List, defines the set as the user's login name plus
+    /// the addresses declared with `alternates`, compared case-insensitively
+    /// (POSIX mailx, Declare Alternatives).
     ///
     /// Whole names are compared, not substrings: a login of `ed` is not
     /// `edward@example.com`, and an unknown login matches nothing.
@@ -296,10 +299,10 @@ fn strip_one_quote_pair(s: &str) -> &str {
 
 /// Split a command argument string into words, honoring POSIX quoting.
 ///
-/// Per spec 104694-104703: an argument enclosed in a matched pair of double or
-/// single quotes keeps its whitespace and backslashes literally, each quote
-/// character is ordinary inside the other kind, and an unquoted backslash makes
-/// the next character literal.
+/// Per POSIX mailx, Commands in mailx: an argument enclosed in a matched pair
+/// of double or single quotes keeps its whitespace and backslashes literally,
+/// each quote character is ordinary inside the other kind, and an unquoted
+/// backslash makes the next character literal.
 pub fn split_args(line: &str) -> Vec<String> {
     let mut words = Vec::new();
     let mut word = String::new();

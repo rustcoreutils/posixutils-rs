@@ -67,8 +67,8 @@ fn renice_missing_increment() {
     renice_exit(vec!["-p", "0"], 2);
 }
 
-// `-g` selects process groups rather than processes (spec 113233-113236). The
-// suite exercised only the default (process) and `-u`'s failure path, so
+// `-g` selects process groups rather than processes (POSIX renice, OPTIONS).
+// The suite exercised only the default (process) and `-u`'s failure path, so
 // neither ID-type selector was proven to reach the syscall.
 //
 // The target is a process group created for this test, not our own: the test
@@ -137,7 +137,7 @@ fn renice_unknown_group_fails() {
     );
 }
 
-// `-u` accepts a user *name*, not just a numeric uid (spec 113238-113240).
+// `-u` accepts a user *name*, not just a numeric uid (POSIX renice, OPTIONS).
 // `renice_unknown_user` only proves the lookup fails for a bad name; this
 // proves it succeeds for a real one and reaches setpriority(PRIO_USER, ...).
 #[test]

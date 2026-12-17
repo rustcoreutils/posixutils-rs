@@ -39,10 +39,11 @@ fn char_literal_of(name: &str) -> Option<char> {
     chars.next().is_none().then_some(c)
 }
 
-/// POSIX RATIONALE 124342-6: multi-byte characters should be returned as tokens
+/// POSIX yacc, RATIONALE: multi-byte characters should be returned as tokens
 /// by the lexical analyzer, not written as multi-byte character literals. A
 /// literal's codepoint must therefore fit in a single byte (1..=255); 0 (NUL) is
-/// reserved for end-of-input, and POSIX 123781 forbids it outright.
+/// reserved for end-of-input, and POSIX yacc, Lexical Structure of the Grammar,
+/// forbids it outright.
 ///
 /// Both places a literal can appear -- a rule body and a
 /// `%token`/`%left`/`%right`/`%nonassoc` declaration -- go through here, so
@@ -557,13 +558,14 @@ impl Grammar {
                     let sym_id = self.get_or_add_symbol(sym)?;
                     rhs.push(sym_id);
 
-                    // POSIX 124050: a rule's precedence is that of "the last
-                    // token or literal in the body of the rule". A trailing
-                    // terminal without precedence therefore clears whatever an
-                    // earlier operator contributed -- taking the last terminal
-                    // that *has* precedence instead would silently resolve a
-                    // conflict the spec says to report. Non-terminals are
-                    // neither tokens nor literals, so they leave it alone.
+                    // POSIX yacc, Conflicts: a rule's precedence is that of
+                    // "the last token or literal in the body of the rule". A
+                    // trailing terminal without precedence therefore clears
+                    // whatever an earlier operator contributed -- taking the
+                    // last terminal that *has* precedence instead would
+                    // silently resolve a conflict the spec says to report.
+                    // Non-terminals are neither tokens nor literals, so they
+                    // leave it alone.
                     if self.symbols[sym_id].is_terminal {
                         last_terminal_prec = self.symbols[sym_id].precedence;
                     }
@@ -690,8 +692,8 @@ impl Grammar {
         // These are warnings, not errors: the rules involved are dead, but the
         // rest of the grammar is still a usable parser, and that is what other
         // yacc implementations generate. POSIX requires a diagnostic only for a
-        // non-terminal with no rules at all (123825-26), which is a separate
-        // check above.
+        // non-terminal with no rules at all (POSIX yacc, Declarations Section),
+        // which is a separate check above.
         for (id, sym) in self.symbols.iter().enumerate() {
             if sym.is_terminal || productive[id] || id == AUGMENTED_START {
                 continue;

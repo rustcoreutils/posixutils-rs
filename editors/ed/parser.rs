@@ -509,8 +509,8 @@ pub fn parse_tokens(mut tokens: Vec<Token>) -> EdResult<Parsed> {
     })
 }
 
-/// Commands that take no address (`e E f q Q h H P u !`) refuse one,
-/// including a bare separator: `5u` used to undo and `,q` to quit.
+/// Commands that take no address (`e E f q Q h H P u !`) refuse one, including
+/// a bare separator: `5u` and `,q` are errors.
 fn no_address(addrvec: &[Address], separator: Option<char>) -> EdResult<()> {
     if separator.is_some() || addrvec.iter().any(|a| a.info != AddressInfo::Null) {
         return Err(EdError::Syntax("unexpected address".to_string()));

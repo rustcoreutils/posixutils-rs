@@ -1282,10 +1282,10 @@ fn test_more_env_variable_combined() {
 // Audit regressions
 // ---------------------------------------------------------------------------
 
-/// Audit #7 / POSIX CONSEQUENCES OF ERRORS (107643-107646): "If an error is
-/// encountered accessing a file when using the :n command, more shall attempt
-/// to examine the next file in the argument list, but the final exit status
-/// shall be affected."
+/// Audit #7 / POSIX more, CONSEQUENCES OF ERRORS: "If an error is encountered
+/// accessing a file when using the :n command, more shall attempt to examine
+/// the next file in the argument list, but the final exit status shall be
+/// affected."
 #[test]
 fn test_audit_next_file_error_affects_exit_status() {
     run_test_more(
@@ -1370,7 +1370,7 @@ fn stand_in_vi(dir: &std::path::Path, record: &std::path::Path) -> std::path::Pa
     editor
 }
 
-/// Audit #10/#11 / POSIX 107617-107620: the editor is chosen by the *last
+/// Audit #10/#11 / POSIX more, Invoke Editor: the editor is chosen by the *last
 /// pathname component* of EDITOR, and vi/ex are invoked with `-c linenumber`.
 #[test]
 fn test_audit_invoke_editor_arguments() {
@@ -1446,8 +1446,8 @@ fn editor_args_after(content: &[u8], rows: u16, keys: &str) -> Vec<String> {
         .collect()
 }
 
-/// POSIX 107618-107620: `-c linenumber` names "the file line containing the
-/// display line currently displayed as the first line of the screen".
+/// POSIX more, Invoke Editor: `-c linenumber` names "the file line containing
+/// the display line currently displayed as the first line of the screen".
 #[cfg(unix)]
 #[test]
 fn test_pty_editor_line_is_the_top_line_of_the_screen() {
@@ -1516,12 +1516,12 @@ fn test_pty_renders_plain_lines() {
 #[cfg(unix)]
 #[test]
 fn test_pty_folds_without_losing_content() {
-    // A line longer than the display is folded, not truncated (POSIX
-    // 107427-107429). The fold *column* is deliberately not asserted here:
-    // the current parser gives back up to three columns per folded line (the
-    // `buffer_str` backoff in `find_next_line_len_with_skip`), so a 20-column
-    // terminal folds at 17. That is a defect, tracked separately; what must
-    // hold either way is that no byte is dropped.
+    // A line longer than the display is folded, not truncated (POSIX more,
+    // EXTENDED DESCRIPTION). The fold *column* is deliberately not asserted
+    // here: the current parser gives back up to three columns per folded line
+    // (the `buffer_str` backoff in `find_next_line_len_with_skip`), so a
+    // 20-column terminal folds at 17. That is a defect, tracked separately;
+    // what must hold either way is that no byte is dropped.
     const LINE: &str = "abcdefghijklmnopqrstuvwxyz0123";
     let path = render_fixture("fold.txt", format!("{LINE}\n").as_bytes());
     let Some(session) = MoreSession::spawn(&[path.to_str().unwrap()], &[], 10, 20) else {
@@ -1642,10 +1642,10 @@ fn test_pty_four_rows_back_to_the_first_screen() {
 #[cfg(unix)]
 #[test]
 fn test_pty_prompt_reports_percentage() {
-    // POSIX 107630: the prompt reports "what percentage of the file precedes
-    // the current position". It is computed from byte offsets against the
-    // source's total size, which is O(1) to obtain -- a line count would
-    // require reading the whole source.
+    // POSIX more, Display Position: the prompt reports "what percentage of the
+    // file precedes the current position". It is computed from byte offsets
+    // against the source's total size, which is O(1) to obtain -- a line count
+    // would require reading the whole source.
     let content: String = (1..=500).map(|n| format!("{n}\n")).collect();
     let path = render_fixture("percent.txt", content.as_bytes());
     let Some(mut session) = MoreSession::spawn(&[path.to_str().unwrap()], &[], 10, 40) else {
@@ -1682,9 +1682,9 @@ fn test_pty_prompt_reports_percentage() {
 
 #[test]
 fn test_filter_mode_squeezes_blank_lines() {
-    // POSIX 107650: "When the standard output is not a terminal, only the -s
-    // filter-modification option is effective." It previously had no effect
-    // there at all.
+    // POSIX more, APPLICATION USAGE: "When the standard output is not a
+    // terminal, only the -s filter-modification option is effective." It
+    // previously had no effect there at all.
     run_test_more(&["-s"], "a\n\n\n\nb\n\n\nc\n", "a\n\nb\n\nc\n", "", 0);
     // Without -s the input is reproduced exactly.
     run_test_more(&[], "a\n\n\n\nb\n\n\nc\n", "a\n\n\n\nb\n\n\nc\n", "", 0);
@@ -1692,9 +1692,10 @@ fn test_filter_mode_squeezes_blank_lines() {
 
 #[test]
 fn test_filter_mode_is_byte_exact() {
-    // 107253: when standard output is not a terminal more filters its input
-    // to standard output. That is a byte copy -- non-UTF-8 input used to fail
-    // with "Couldn't parse", because the filter path decoded every line.
+    // POSIX more, DESCRIPTION: when standard output is not a terminal more
+    // filters its input to standard output. That is a byte copy -- non-UTF-8
+    // input used to fail with "Couldn't parse", because the filter path decoded
+    // every line.
     let path = render_fixture("binary.txt", b"a\xff\xfeb\nsecond\n");
     let output = std::process::Command::new(plib::testing::get_binary_path("more"))
         .arg(&path)
@@ -1761,10 +1762,10 @@ fn test_pty_renders_full_width_non_ascii() {
 #[cfg(unix)]
 #[test]
 fn test_pty_equals_reports_source_line() {
-    // POSIX 107629: the `=` message reports "the line number in the file".
-    // Folding makes the display line larger than the source line, so the two
-    // must be tracked separately. Each source line here folds into three
-    // display lines in a 20-column terminal.
+    // POSIX more, Display Position: the `=` message reports "the line number in
+    // the file". Folding makes the display line larger than the source line, so
+    // the two must be tracked separately. Each source line here folds into
+    // three display lines in a 20-column terminal.
     let wide: String = (1..=6)
         .map(|n| format!("{}{}\n", n, "x".repeat(150)))
         .collect();

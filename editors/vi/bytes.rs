@@ -10,8 +10,8 @@
 //! Bytes in, the same bytes out.
 //!
 //! vi holds text as `String`, but the files it edits are bytes, and not every
-//! file is UTF-8.  Reading them as UTF-8 refused any file with one byte that
-//! was not.  Instead, every place bytes enter the editor (files, command
+//! file is UTF-8.  Reading them as UTF-8 would refuse any file with one byte
+//! that is not.  Instead, every place bytes enter the editor (files, command
 //! output, recovery files, ex commands and arguments) decodes them with
 //! [`decode`], and every place they leave encodes with [`encode`]:
 //!
@@ -120,11 +120,23 @@ pub fn path(text: &str) -> PathBuf {
 /// Write editor text and a newline to standard output as the bytes it
 /// stands for: an escaped byte goes out as itself, not as the private-use
 /// character that holds it.
+///
+/// These are the editor's only ways to print.  A failed write is ignored,
+/// where `println!` would panic: standard output may be a pipe whose reader
+/// has gone, and that must not end the session.
 pub fn println(text: &str) {
     use std::io::Write;
     let mut out = std::io::stdout().lock();
     let _ = out.write_all(&encode(text));
     let _ = out.write_all(b"\n");
+}
+
+/// As [`println`], without the newline, and flushed: a prompt.
+pub fn print(text: &str) {
+    use std::io::Write;
+    let mut out = std::io::stdout().lock();
+    let _ = out.write_all(&encode(text));
+    let _ = out.flush();
 }
 
 /// As [`println`], to standard error.
@@ -289,29 +301,83 @@ impl TextRegex {
     /// The whole match and every group, for a match at or after text offset
     /// `offset`.
     pub fn captures_at(&self, text: &str, offset: usize) -> Option<Vec<plib::regex::Match>> {
-        let enc = Encoded::new(text);
+        self.captures_in(&TextSubject::new(text), offset)
+    }
+
+    /// As [`TextRegex::captures_at`], on a text prepared once for the many
+    /// searches walking its matches takes.
+    pub fn captures_in(
+        &self,
+        subject: &TextSubject,
+        offset: usize,
+    ) -> Option<Vec<plib::regex::Match>> {
+        let enc = &subject.enc;
         let caps = self
             .regex
-            .captures_at_bytes(&enc.bytes, enc.encoded(offset))?;
+            .captures_in(&subject.subject, enc.encoded(offset))?;
         Some(caps.into_iter().map(|m| enc.to_text(m)).collect())
+    }
+
+    /// Where the last match that begins before text offset `limit` begins,
+    /// overlapping matches included, with `text` matched whole, so `^` and
+    /// `$` are its ends wherever a match lies.
+    ///
+    /// The leftmost match at or after an offset begins no earlier for a
+    /// later offset, so the last offset whose leftmost match begins before
+    /// `limit` is found by halving, in a few searches however many matches
+    /// the line holds.  Where a search from an offset cannot see the text
+    /// before it (`plib::regex::SEARCH_FROM_SEES_CONTEXT`), a word
+    /// boundary at that offset is judged as if a non-word character came
+    /// before it, as in every other search from an offset there.
+    pub fn last_start_before(&self, text: &str, limit: usize) -> Option<usize> {
+        let subject = TextSubject::new(text);
+        let bytes = subject.subject.bytes();
+        let limit = if limit > text.len() {
+            bytes.len() + 1
+        } else {
+            subject.enc.encoded(limit)
+        };
+        let first = |from: usize| {
+            self.regex
+                .captures_in(&subject.subject, from)
+                .map(|caps| caps[0].start)
+                .filter(|&s| s < limit)
+        };
+        // Most lines searched hold no match: one search says so.
+        let mut found = first(0)?;
+        // Where characters begin, and the end: where a match may begin.
+        let mut at = vec![0];
+        while let Some(next) = plib::locale::next_char_offset(bytes, *at.last().unwrap()) {
+            at.push(next);
+        }
+        // A match before limit is found from at[lo]; none from at[hi] on.
+        let (mut lo, mut hi) = (0, at.partition_point(|&b| b < limit));
+        while hi - lo > 1 {
+            let mid = lo + (hi - lo) / 2;
+            match first(at[mid]) {
+                Some(s) => (lo, found) = (mid, s),
+                None => hi = mid,
+            }
+        }
+        Some(subject.enc.floor(found))
     }
 
     /// Every non-overlapping match, left to right.
     pub fn find_iter(&self, text: &str) -> Vec<plib::regex::Match> {
-        let enc = Encoded::new(text);
+        let subject = TextSubject::new(text);
         let mut out = Vec::new();
         let mut pos = 0;
-        while pos <= enc.bytes.len() {
-            let Some(caps) = self.regex.captures_at_bytes(&enc.bytes, pos) else {
+        while pos <= text.len() {
+            let Some(caps) = self.captures_in(&subject, pos) else {
                 break;
             };
             let m = caps[0];
-            out.push(enc.to_text(m));
+            out.push(m);
             pos = if m.end > m.start {
                 m.end
             } else {
-                match plib::locale::next_char_offset(&enc.bytes, m.end) {
-                    Some(next) => next,
+                match text[m.end..].chars().next() {
+                    Some(c) => m.end + c.len_utf8(),
                     None => break,
                 }
             };
@@ -320,9 +386,58 @@ impl TextRegex {
     }
 }
 
+/// Editor text prepared once for many searches: encoded, and held as the
+/// string the C library searches.
+pub struct TextSubject<'t> {
+    enc: Encoded<'t>,
+    subject: plib::regex::Subject,
+}
+
+impl<'t> TextSubject<'t> {
+    pub fn new(text: &'t str) -> Self {
+        let enc = Encoded::new(text);
+        let subject = plib::regex::Subject::new(&enc.bytes);
+        TextSubject { enc, subject }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The last match start before every limit, overlapping matches and
+    /// word boundaries included, against the starts where a match begins
+    /// exactly -- where a search from an offset sees the text before it.
+    #[test]
+    fn test_last_start_before_every_limit() {
+        if !plib::regex::SEARCH_FROM_SEES_CONTEXT {
+            return;
+        }
+        let bre = plib::regex::RegexFlags::bre();
+        for pattern in ["a", "aa", "[a-z]*", "\\<f", "x$", "^a", "f\\>"] {
+            let re = TextRegex::new(pattern, bre).unwrap();
+            for text in ["", "aaa", "ab fxf aa", "\u{e9}a\u{e9}aa x", "fff ff f"] {
+                let starts: Vec<usize> = (0..=text.len())
+                    .filter(|&o| text.is_char_boundary(o))
+                    .filter(|&o| re.captures_at(text, o).is_some_and(|m| m[0].start == o))
+                    .collect();
+                for limit in
+                    (0..=text.len() + 1).filter(|&l| l > text.len() || text.is_char_boundary(l))
+                {
+                    let expected = starts.iter().copied().rfind(|&o| o < limit);
+                    assert_eq!(
+                        re.last_start_before(text, limit),
+                        expected,
+                        "{pattern:?} {text:?} {limit}"
+                    );
+                }
+            }
+        }
+        // The last start of a word before the end, not one inside a word.
+        let re = TextRegex::new("\\<f", bre).unwrap();
+        assert_eq!(re.last_start_before("ab fxf", usize::MAX), Some(3));
+        assert_eq!(re.last_start_before("fff", usize::MAX), Some(0));
+    }
 
     #[test]
     fn test_roundtrip_every_byte_pattern() {

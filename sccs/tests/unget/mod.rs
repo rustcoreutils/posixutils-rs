@@ -311,7 +311,7 @@ fn unget_dash_operand_reads_pathnames_from_stdin() {
 /// `-r` selects which of several pending edits to cancel, leaving the others
 /// in place. Two concurrent edits need both the `b` (branch) and `j` (joint
 /// edit) flags: without `b`, `get -e -b` is required to be ignored
-/// (spec 99079-99081), so there is only ever one entry to pick from.
+/// (POSIX get, OPTIONS, -b), so there is only ever one entry to pick from.
 #[test]
 fn unget_r_selects_one_of_several_pending_edits() {
     let tmp = TempDir::new().unwrap();
@@ -408,8 +408,8 @@ fn unget_r_with_unknown_sid_is_an_error() {
 ///        <login-name>, <date-time>, <i-value>, <x-value>
 ///
 /// with <i-value>/<x-value> being "" or " -i<list>" / " -x<list>"
-/// (99216-99226). That is exactly what a CSSC-written p-file contains, without
-/// needing CSSC on the host to produce one.
+/// (POSIX get, OUTPUT FILES). That is exactly what a CSSC-written p-file
+/// contains, without needing CSSC on the host to produce one.
 #[test]
 fn unget_reads_a_hand_written_pfile() {
     let tmp = TempDir::new().unwrap();
@@ -494,8 +494,8 @@ fn option_argument_may_begin_with_hyphen() {
 }
 
 /// The p-file is rewritten through its working copy, the q-file ("a q-file
-/// (a working copy of the p-file) may be created and deleted", POSIX unget
-/// 119295-119296): created afresh under that name and renamed into place.
+/// (a working copy of the p-file) may be created and deleted", POSIX unget,
+/// OUTPUT FILES): created afresh under that name and renamed into place.
 /// Whatever is at the q-file's name beforehand -- one left by a crash, or a
 /// symlink planted there -- is removed, never written through.
 #[test]

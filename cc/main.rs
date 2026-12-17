@@ -985,7 +985,7 @@ fn system_search(args: &Args) -> token::preprocess::SystemSearch<'_> {
 ///
 /// `-o` is honored here, as gcc and clang do and as every build system that
 /// runs `cc -E -o foo.i foo.c` assumes. POSIX leaves `-o` with `-E`
-/// unspecified (88941-88942) and its own EXAMPLE redirects with `>` instead,
+/// unspecified (OPTIONS, -o) and its own EXAMPLE redirects with `>` instead,
 /// so this is a compatibility choice rather than a conformance one.
 ///
 /// One sink serves the whole run: with several source operands the
@@ -1340,9 +1340,9 @@ fn pp_layout(
 
 /// Write the preprocessed token stream for `-E`.
 ///
-/// STDOUT (88032-88038) requires the output to carry at least one
+/// POSIX c17, STDOUT, requires the output to carry at least one
 /// `# <line> "<file>"` line for each file processed via #include, so that a
-/// consumer can attribute the text; RATIONALE (88370-88374) names makefile
+/// consumer can attribute the text; RATIONALE names makefile
 /// dependency generation as the purpose. The markers are gcc's, one for one;
 /// see [`token::ppoutput::write_preprocessed`].
 ///
@@ -1407,7 +1407,7 @@ fn process_file(
 ) -> io::Result<Compiled> {
     let (buffer, display_path) = read_operand(path)?;
 
-    // POSIX 87981-87983: a `.i` operand is the output of `c17 -E`, and the
+    // POSIX c17, OPERANDS: a `.i` operand is the output of `c17 -E`, and the
     // processing that produced it "shall not be repeated when the file is
     // compiled". Phases 1 and 2 are part of that processing, so neither runs
     // here; phase 4 is narrowed to GCC's allowlist inside the preprocessor.
@@ -1759,7 +1759,7 @@ fn link_objects(
     //
     // `-L` directories accumulate as we go, because a standard library is
     // resolved against the paths that precede its `-l` and no others
-    // (88925-88929).
+    // (POSIX c17, OPTIONS, -l).
     let mut lib_paths_so_far: Vec<String> = Vec::new();
     for item in link_line {
         match item {
@@ -3346,7 +3346,7 @@ fn is_source_file(path: &str) -> bool {
     path.ends_with(".c") || path.ends_with(".i") || path == "-"
 }
 
-/// A `.i` operand is already the output of `c17 -E` (POSIX 87981).
+/// A `.i` operand is already the output of `c17 -E` (POSIX c17, OPERANDS).
 ///
 /// Standard input is not one of these: like GCC, c17 reads `-` as ordinary
 /// C source, there being no suffix to say otherwise.
@@ -3992,7 +3992,7 @@ fn compile_main() -> Result<(), Box<dyn std::error::Error>> {
 
     // Classify operands in a single pass so that argument order survives.
     // The spec deviates from XBD 12.2 to make that order significant
-    // (87866-87867), and EXAMPLE 3 depends on it.
+    // (OPTIONS), and EXAMPLE 3 depends on it.
     let operands: Vec<Operand> = args
         .files
         .iter()
@@ -4014,7 +4014,7 @@ fn compile_main() -> Result<(), Box<dyn std::error::Error>> {
 
     // A single -o names one output. With -c or -S and several inputs it would
     // name each of them in turn, so every output but the last is overwritten.
-    // The spec leaves `-c -o` with several inputs unspecified (88338-88343);
+    // The spec leaves `-c -o` with several inputs unspecified (RATIONALE);
     // say so rather than silently producing one file.
     if args.compile_only && args.output.is_some() && compile_count > 1 {
         refused |= driver_leniency(&format!(
@@ -4068,8 +4068,9 @@ fn compile_main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     // One scratch directory for the whole run. `tempfile` places it under
-    // TMPDIR when that is set (XSI, 88020-88022) and removes the whole tree on
-    // drop, which is why no intermediate needs its own cleanup path.
+    // TMPDIR when that is set (XSI, ENVIRONMENT VARIABLES) and removes the
+    // whole tree on drop, which is why no intermediate needs its own cleanup
+    // path.
     let scratch = plib::tmp::Builder::new().prefix("c17-").tempdir()?;
 
     // Opened once, before the loop, so several source operands concatenate
@@ -4080,7 +4081,7 @@ fn compile_main() -> Result<(), Box<dyn std::error::Error>> {
     // `None` means the operand contributes nothing (`-c`, an early-exit mode,
     // or a language c17 does not compile).
     let mut operand_objects: Vec<Option<String>> = vec![None; operands.len()];
-    // CONSEQUENCES OF ERRORS (88185-88187): diagnose, keep compiling the
+    // POSIX c17, CONSEQUENCES OF ERRORS: diagnose, keep compiling the
     // remaining operands, skip the link, exit non-zero.
     let mut failed = false;
 
@@ -4117,10 +4118,10 @@ fn compile_main() -> Result<(), Box<dyn std::error::Error>> {
             }
             OperandKind::LinkerInput => operand_objects[idx] = Some(op.path.clone()),
             OperandKind::PassedOver => {}
-            // 87883-87885: with -E "no compilation shall be performed", so an
-            // assembler operand is never handed to `as`. One to preprocess
-            // (`.S`) is preprocessed and its text written, as gcc does; plain
-            // assembler is `PassedOver`.
+            // POSIX c17, OPTIONS: with -E "no compilation shall be performed",
+            // so an assembler operand is never handed to `as`. One to
+            // preprocess (`.S`) is preprocessed and its text written, as gcc
+            // does; plain assembler is `PassedOver`.
             OperandKind::Asm if args.preprocess_only || args.dependencies_replace_output() => {
                 let result = preprocess_asm_operand(&op.path, &args, &target, &mut pp_out);
                 diag::finish_unit();

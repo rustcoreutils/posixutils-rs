@@ -38,12 +38,11 @@ pub struct Options {
     // Edit options
     /// Autoindent new lines (autoindent/ai).
     pub autoindent: bool,
-    /// Auto-print current line after certain commands (autoprint/ap).
+    /// Write the current line after an ex command changes the buffer
+    /// (autoprint/ap).
     pub autoprint: bool,
     /// Auto write before commands (autowrite/aw).
     pub autowrite: bool,
-    /// Expand tabs to spaces (expandtab/et).
-    pub expandtab: bool,
     /// Case insensitive search (ignorecase/ic).
     pub ignorecase: bool,
     /// Magic characters in patterns (magic).
@@ -62,8 +61,6 @@ pub struct Options {
     pub flash: bool,
 
     // File options
-    /// Backup file extension (backup).
-    pub backup: bool,
     /// Source .exrc in current directory (exrc).
     pub exrc: bool,
     /// Write any buffer (writeany/wa).
@@ -137,7 +134,6 @@ impl Default for Options {
             autoindent: false,
             autoprint: true,
             autowrite: false,
-            expandtab: false,
             ignorecase: false,
             magic: true,
             readonly: false,
@@ -149,7 +145,6 @@ impl Default for Options {
             flash: false,
 
             // File
-            backup: false,
             exrc: false,
             writeany: false,
 
@@ -170,7 +165,7 @@ impl Default for Options {
             term: std::env::var("TERM").unwrap_or_else(|_| "xterm".to_string()),
 
             // Shell
-            // 95905-95909: from SHELL, or `sh` if that is unset or empty.
+            // From SHELL, or `sh` if that is unset or empty.
             shell: std::env::var("SHELL")
                 .ok()
                 .filter(|s| !s.is_empty())
@@ -205,9 +200,8 @@ impl Options {
     /// Parse and apply a `:set` command argument.
     ///
     /// POSIX (ex, `set`): `set [option[=[value]] ...]` -- the arguments are
-    /// <blank>-separated, which is how an ordinary `.exrc` line is written.
-    /// The whole argument used to be treated as one option name, so
-    /// `set ai number` reported an unknown option called "ai number".
+    /// <blank>-separated, which is how an ordinary `.exrc` line is written:
+    /// `set ai number` sets two options.
     pub fn set(&mut self, arg: &str) -> Result<Option<String>> {
         let arg = arg.trim();
 
@@ -276,7 +270,6 @@ impl Options {
             "autoindent" | "ai" => self.autoindent = value,
             "autoprint" | "ap" => self.autoprint = value,
             "autowrite" | "aw" => self.autowrite = value,
-            "expandtab" | "et" => self.expandtab = value,
             "ignorecase" | "ic" => self.ignorecase = value,
             "magic" => self.magic = value,
             "readonly" | "ro" => self.readonly = value,
@@ -284,7 +277,6 @@ impl Options {
             "wrapscan" | "ws" => self.wrapscan = value,
             "errorbells" | "eb" => self.errorbells = value,
             "flash" => self.flash = value,
-            "backup" => self.backup = value,
             "exrc" => self.exrc = value,
             "writeany" | "wa" => self.writeany = value,
             "timeout" => self.timeout = value,
@@ -334,8 +326,8 @@ impl Options {
                     .parse()
                     .map_err(|_| ViError::InvalidOption(format!("{}={}", name, value)))?;
             }
-            // 95904 (and paragraphs likewise): character pairs, so an odd
-            // number of characters is an error.
+            // `sections` (and `paragraphs` likewise): character pairs, so an
+            // odd number of characters is an error.
             "paragraphs" | "sections" if !value.chars().count().is_multiple_of(2) => {
                 return Err(ViError::InvalidOption(format!("{}={}", name, value)));
             }
@@ -369,7 +361,6 @@ impl Options {
             "autoindent" | "ai" => format!("{}autoindent", if self.autoindent { "" } else { "no" }),
             "autoprint" | "ap" => format!("{}autoprint", if self.autoprint { "" } else { "no" }),
             "autowrite" | "aw" => format!("{}autowrite", if self.autowrite { "" } else { "no" }),
-            "expandtab" | "et" => format!("{}expandtab", if self.expandtab { "" } else { "no" }),
             "ignorecase" | "ic" => format!("{}ignorecase", if self.ignorecase { "" } else { "no" }),
             "magic" => format!("{}magic", if self.magic { "" } else { "no" }),
             "readonly" | "ro" => format!("{}readonly", if self.readonly { "" } else { "no" }),
@@ -379,7 +370,6 @@ impl Options {
             "wrapscan" | "ws" => format!("{}wrapscan", if self.wrapscan { "" } else { "no" }),
             "errorbells" | "eb" => format!("{}errorbells", if self.errorbells { "" } else { "no" }),
             "flash" => format!("{}flash", if self.flash { "" } else { "no" }),
-            "backup" => format!("{}backup", if self.backup { "" } else { "no" }),
             "exrc" => format!("{}exrc", if self.exrc { "" } else { "no" }),
             "writeany" | "wa" => format!("{}writeany", if self.writeany { "" } else { "no" }),
             "paragraphs" => format!("paragraphs={}", self.paragraphs),
@@ -423,14 +413,9 @@ impl Options {
             "{}autowrite",
             if self.autowrite { "" } else { "no" }
         ));
-        items.push(format!("{}backup", if self.backup { "" } else { "no" }));
         items.push(format!(
             "{}errorbells",
             if self.errorbells { "" } else { "no" }
-        ));
-        items.push(format!(
-            "{}expandtab",
-            if self.expandtab { "" } else { "no" }
         ));
         items.push(format!("{}exrc", if self.exrc { "" } else { "no" }));
         items.push(format!("{}flash", if self.flash { "" } else { "no" }));
@@ -515,19 +500,10 @@ impl Options {
                 if self.autowrite { "" } else { "no" }
             ));
         }
-        if self.backup != defaults.backup {
-            changes.push(format!("{}backup", if self.backup { "" } else { "no" }));
-        }
         if self.errorbells != defaults.errorbells {
             changes.push(format!(
                 "{}errorbells",
                 if self.errorbells { "" } else { "no" }
-            ));
-        }
-        if self.expandtab != defaults.expandtab {
-            changes.push(format!(
-                "{}expandtab",
-                if self.expandtab { "" } else { "no" }
             ));
         }
         if self.exrc != defaults.exrc {

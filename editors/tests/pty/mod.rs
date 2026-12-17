@@ -539,7 +539,9 @@ fn test_pty_vi_split_cursor_key_is_one_key() {
     let mut vi = ViPtySession::new(&path, 25, 80);
     vi.sleep_ms(500);
     vi.keys("iX\x1b");
-    vi.sleep_ms(30);
+    // Long enough for the ESC to be read alone, and well inside the wait
+    // for the rest: a loaded machine can stretch a sleep by tens of ms.
+    vi.sleep_ms(5);
     vi.keys("[B");
     vi.sleep_ms(200);
     vi.keys("Y\x1b:wq\r");

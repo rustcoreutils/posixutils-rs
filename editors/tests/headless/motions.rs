@@ -243,3 +243,58 @@ fn test_count_on_n_wraps_around() {
     // Matches at (1,2) and (2,2): from the start, 3n is the first again.
     assert_eq!(at("a x\nb x\n", "/x\r1G03n"), (1, 2));
 }
+
+fn numbered(n: usize) -> String {
+    (1..=n).map(|i| format!("{i}\n")).collect()
+}
+
+/// ^F and ^B move the display by `count` times (window - 2) lines, and the
+/// cursor by the lines newly shown.
+#[test]
+fn test_page_forward_and_back_scroll_the_display() {
+    let mut e = Editor::new_headless();
+    e.set_buffer_text(&numbered(100));
+    e.execute_keys(":set window=10\r\x06");
+    assert_eq!((e.get_top_line(), e.get_cursor().line), (9, 9));
+    e.execute_keys("2\x06");
+    assert_eq!((e.get_top_line(), e.get_cursor().line), (25, 25));
+    e.execute_keys("\x02");
+    assert_eq!((e.get_top_line(), e.get_cursor().line), (17, 17));
+    e.execute_keys("9\x02");
+    assert_eq!((e.get_top_line(), e.get_cursor().line), (1, 1));
+}
+
+/// With a window under 3, ^F shows the lines after the display: none of the
+/// old lines remain, so the cursor goes to the first line shown.
+#[test]
+fn test_page_forward_with_a_small_window_shows_the_next_screen() {
+    let mut e = Editor::new_headless();
+    e.set_buffer_text(&numbered(100));
+    e.execute_keys(":set window=2\r\x06");
+    assert_eq!((e.get_top_line(), e.get_cursor().line), (24, 24));
+}
+
+/// ^F on the last line and ^B on the first are errors.
+#[test]
+fn test_paging_past_the_ends_is_an_error() {
+    let mut e = Editor::new_headless();
+    e.set_buffer_text(&numbered(3));
+    e.execute_keys("G\x06");
+    assert!(e.get_message().is_some(), "^F on the last line");
+    e.execute_keys("1G\x02");
+    assert!(e.get_message().is_some(), "^B on the first line");
+}
+
+/// ^D and ^U scroll the display with the cursor, and a count is kept for
+/// the next ^D or ^U.
+#[test]
+fn test_scroll_forward_and_back_move_the_display() {
+    let mut e = Editor::new_headless();
+    e.set_buffer_text(&numbered(100));
+    e.execute_keys("5\x04");
+    assert_eq!((e.get_top_line(), e.get_cursor().line), (6, 6));
+    e.execute_keys("\x04");
+    assert_eq!((e.get_top_line(), e.get_cursor().line), (11, 11));
+    e.execute_keys("\x15");
+    assert_eq!((e.get_top_line(), e.get_cursor().line), (6, 6));
+}

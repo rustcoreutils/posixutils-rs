@@ -707,6 +707,11 @@ impl Editor {
         self.buffer.set_cursor(pos);
     }
 
+    /// The buffer line at the top of the screen (for testing).
+    pub fn get_top_line(&self) -> usize {
+        self.screen.top_line()
+    }
+
     /// Get the current mode (for testing).
     pub fn get_mode(&self) -> Mode {
         self.mode
@@ -1863,10 +1868,10 @@ impl Editor {
             let count = self.parser.get_count().max(1);
             self.parser.reset();
             match key {
-                // A count of screens or lines; ^D and ^U make it the new
-                // `scroll` amount.
-                Key::Ctrl('b') | Key::PageUp => self.repeat_scroll(count, Self::page_up)?,
-                Key::Ctrl('f') | Key::PageDown => self.repeat_scroll(count, Self::page_down)?,
+                // A count of screens; for ^D and ^U a count of lines, kept
+                // as the `scroll` amount for the next.
+                Key::Ctrl('b') | Key::PageUp => self.page_up(count)?,
+                Key::Ctrl('f') | Key::PageDown => self.page_down(count)?,
                 Key::Ctrl('d') | Key::Ctrl('u') => {
                     if has_count {
                         self.options.scroll = count;
@@ -5802,14 +5807,112 @@ impl Editor {
         self.is_error = false;
     }
 
-    /// Page up (Ctrl-B).
-    fn page_up(&mut self) -> Result<()> {
-        let window = self.options.window.max(3);
-        let scroll = window.saturating_sub(2);
-        let current = self.buffer.cursor().line;
-        let new_line = current.saturating_sub(scroll).max(1);
-        self.buffer.set_line(new_line);
+    /// The lines the display shows, first and last, counted as whole
+    /// buffer lines.
+    fn displayed(&self) -> (usize, usize) {
+        let top = self.screen.top_line();
+        let rows = self.screen.text_rows().max(1);
+        (top, (top + rows - 1).min(self.buffer.line_count().max(1)))
+    }
+
+    /// Show the display from line `top`, and put the cursor on `line`, at
+    /// its first non-blank.
+    fn scroll_to(&mut self, top: usize, line: usize) {
+        self.screen.set_top_line(top.max(1));
+        self.buffer.set_line(line.max(1));
         self.buffer.move_to_first_non_blank();
+    }
+
+    /// Page backwards (`[count] ^B`): the display moves back `count` times
+    /// (window - 2) lines -- to end before its first line if the window is
+    /// under 3 -- and the cursor by the lines newly shown, or to the last
+    /// line shown if none of the old ones remain.
+    fn page_up(&mut self, count: usize) -> Result<()> {
+        let line = self.buffer.cursor().line;
+        if line <= 1 {
+            return Err(ViError::MotionFailed("Already at first line".to_string()));
+        }
+        let (top, _) = self.displayed();
+        let rows = self.screen.text_rows().max(1);
+        let back = match self.options.window {
+            w if w < 3 => rows,
+            w => count.saturating_mul(w - 2),
+        };
+        let new_top = top.saturating_sub(back).max(1);
+        let new_bottom = new_top + rows - 1;
+        let shown = top - new_top;
+        // Nowhere further to show: the cursor goes as far as it can.
+        let line = if shown == 0 {
+            new_top
+        } else if new_bottom < top {
+            new_bottom
+        } else {
+            line.saturating_sub(shown).clamp(new_top, new_bottom)
+        };
+        self.scroll_to(new_top, line);
+        Ok(())
+    }
+
+    /// Page forward (`[count] ^F`): the display moves on `count` times
+    /// (window - 2) lines -- to begin after its last line if the window is
+    /// under 3 -- keeping the buffer's last line on it, and the cursor by
+    /// the lines newly shown, or to the first line shown if none of the old
+    /// ones remain.
+    fn page_down(&mut self, count: usize) -> Result<()> {
+        let last = self.buffer.line_count();
+        let line = self.buffer.cursor().line;
+        if line >= last {
+            return Err(ViError::MotionFailed("Already at last line".to_string()));
+        }
+        let (top, bottom) = self.displayed();
+        let rows = self.screen.text_rows().max(1);
+        let new_top = match self.options.window {
+            w if w < 3 => bottom + 1,
+            w => top.saturating_add(count.saturating_mul(w - 2)),
+        }
+        .min(last);
+        let new_bottom = (new_top + rows - 1).min(last);
+        let shown = new_top - top;
+        let line = if shown == 0 {
+            new_bottom
+        } else if new_top > bottom {
+            new_top
+        } else {
+            line.saturating_add(shown).clamp(new_top, new_bottom)
+        };
+        self.scroll_to(new_top, line);
+        Ok(())
+    }
+
+    /// Scroll forward (`^D`): the cursor and the display move on `scroll`
+    /// lines, as far as the last line.
+    fn scroll_down(&mut self) -> Result<()> {
+        let last = self.buffer.line_count();
+        let line = self.buffer.cursor().line;
+        if line >= last {
+            return Err(ViError::MotionFailed("Already at last line".to_string()));
+        }
+        let n = self.options.scroll.max(1);
+        let (top, _) = self.displayed();
+        let rows = self.screen.text_rows().max(1);
+        // The display stops once it ends with the last line.
+        let new_top = top
+            .saturating_add(n)
+            .min(last.saturating_sub(rows - 1).max(top));
+        self.scroll_to(new_top, line.saturating_add(n).min(last));
+        Ok(())
+    }
+
+    /// Scroll backward (`^U`): the cursor and the display move back
+    /// `scroll` lines, as far as the first line.
+    fn scroll_up(&mut self) -> Result<()> {
+        let line = self.buffer.cursor().line;
+        if line <= 1 {
+            return Err(ViError::MotionFailed("Already at first line".to_string()));
+        }
+        let n = self.options.scroll.max(1);
+        let (top, _) = self.displayed();
+        self.scroll_to(top.saturating_sub(n), line.saturating_sub(n));
         Ok(())
     }
 
@@ -5822,39 +5925,6 @@ impl Editor {
                 break;
             }
         }
-        Ok(())
-    }
-
-    /// Page down (Ctrl-F).
-    fn page_down(&mut self) -> Result<()> {
-        let window = self.options.window.max(3);
-        let scroll = window.saturating_sub(2);
-        let current = self.buffer.cursor().line;
-        let max_line = self.buffer.line_count();
-        let new_line = current.saturating_add(scroll).min(max_line);
-        self.buffer.set_line(new_line);
-        self.buffer.move_to_first_non_blank();
-        Ok(())
-    }
-
-    /// Scroll down half page (Ctrl-D).
-    fn scroll_down(&mut self) -> Result<()> {
-        let scroll = self.options.scroll.max(1);
-        let current = self.buffer.cursor().line;
-        let max_line = self.buffer.line_count();
-        let new_line = current.saturating_add(scroll).min(max_line);
-        self.buffer.set_line(new_line);
-        self.buffer.move_to_first_non_blank();
-        Ok(())
-    }
-
-    /// Scroll up half page (Ctrl-U).
-    fn scroll_up(&mut self) -> Result<()> {
-        let scroll = self.options.scroll.max(1);
-        let current = self.buffer.cursor().line;
-        let new_line = current.saturating_sub(scroll).max(1);
-        self.buffer.set_line(new_line);
-        self.buffer.move_to_first_non_blank();
         Ok(())
     }
 

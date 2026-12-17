@@ -232,6 +232,11 @@ fn parse_command(input: &str, flags: &mut ExFlags) -> Result<ExCommand> {
             let (pattern, replacement, tail) = split_substitute(args);
             let (mut flags, rest) = subst_options(tail);
             flags.line_count = count_flags(rest)?;
+            // Neither a pattern nor a replacement -- `s`, `s//`, `s///` --
+            // repeats the last `s` command (POSIX ex, substitute), as `&`.
+            if pattern.is_empty() && replacement.is_empty() {
+                return Ok(ExCommand::RepeatSubstitute { range, flags });
+            }
             Ok(ExCommand::Substitute {
                 range,
                 pattern,
@@ -699,15 +704,14 @@ fn parse_write_quit(range: AddressRange, args: &str, force: bool, xit: bool) -> 
 /// regular expression". Whether that is NoPreviousSubstitution is a
 /// decision only the editor can make -- it is the one that knows whether
 /// a previous RE exists. An empty `pattern` is therefore passed through and
-/// resolved at execution time; a bare `s` has replacement `~`, the previous
-/// one.
+/// resolved at execution time.  A bare `s` has neither.
 fn split_substitute(args: &str) -> (String, String, &str) {
     let args = args.trim_start();
     // Bare `s`, optionally followed by options, count and flags: `s`,
     // `s g`, `s 3`.  No delimiter is alphanumeric.
     let bare = args.chars().next().is_none_or(|c| c.is_alphanumeric());
     if bare {
-        return (String::new(), "~".to_string(), args);
+        return (String::new(), String::new(), args);
     }
     // The pattern and replacement end at an unescaped delimiter -- not at an
     // escaped one, nor (in the pattern) one inside a bracket expression.

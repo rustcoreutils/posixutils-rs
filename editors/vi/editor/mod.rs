@@ -5207,8 +5207,19 @@ impl Editor {
         };
         let pattern = pattern.as_str();
 
-        // `~` alone as the replacement means "the previous replacement", which
-        // is how a bare `s` repeats the last substitution.
+        // "If the entire replacement pattern is '%', the last replacement
+        // pattern to an s command shall be used" (POSIX ex, substitute).
+        let replacement = if replacement == "%" {
+            self.last_substitution
+                .as_ref()
+                .map(|l| l.replacement.clone())
+                .ok_or(ViError::NoPreviousSubstitution)?
+        } else {
+            replacement.to_string()
+        };
+        let replacement = replacement.as_str();
+
+        // What `~` in a replacement stands for: the previous replacement.
         let prev_replacement = self
             .last_substitution
             .as_ref()

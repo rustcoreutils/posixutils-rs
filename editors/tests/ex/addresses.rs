@@ -267,3 +267,20 @@ fn test_address_offsets_sum_before_the_check() {
     let (_, err, code, _) = ex(five, "3+3p\nq!\n");
     assert!(code != 0 && !err.is_empty());
 }
+
+/// `s` with neither pattern nor replacement -- `s`, `s//`, `s///` --
+/// repeats the last `s` command, whatever was searched for since; a
+/// replacement that is `%` alone is the last one (POSIX ex, substitute).
+#[test]
+fn test_substitute_repeats_and_percent() {
+    let file = |script: &str| ex("ab\nab\n", &format!("{script}\nw\nq\n")).3;
+    assert_eq!(file("1s/a/X/\n2s//"), "Xb\nXb\n");
+    assert_eq!(file("1s/a/X/\n2s///"), "Xb\nXb\n");
+    assert_eq!(file("1s/a/X/\n/b/\n2s"), "Xb\nXb\n");
+    assert_eq!(file("1s/a/Y/\n2s/b/%/"), "Yb\naY\n");
+    assert_eq!(file("1s/a/Y/\n2s/b/\\%/"), "Yb\na%\n");
+    // An empty pattern alone is still the last RE.
+    assert_eq!(file("1s/a/X/\n/b/\n2s//Z/"), "Xb\naZ\n");
+    let (_, err, code, _) = ex("ab\n", "s/a/%/\nq!\n");
+    assert!(code != 0 && !err.is_empty());
+}

@@ -273,16 +273,20 @@ pub struct FileStamp {
 }
 
 impl FileStamp {
-    /// The stamp of an open file.
+    /// The stamp of an open file.  Anything but a regular file -- a
+    /// device, a FIFO -- is stamped by its identity alone: its times move
+    /// with every write anyone makes to it (the null device on macOS),
+    /// which is no change to what was read.
     fn of(file: &File) -> std::io::Result<Self> {
         use std::os::unix::fs::MetadataExt;
         let m = file.metadata()?;
+        let regular = m.file_type().is_file();
         Ok(Self {
             dev: m.dev(),
             ino: m.ino(),
-            mtime: m.mtime(),
-            mtime_nsec: m.mtime_nsec(),
-            size: m.size(),
+            mtime: if regular { m.mtime() } else { 0 },
+            mtime_nsec: if regular { m.mtime_nsec() } else { 0 },
+            size: if regular { m.size() } else { 0 },
         })
     }
 }
@@ -598,6 +602,15 @@ mod tests {
     use super::*;
     use plib::tmp::NamedTempFile;
     use std::io::Write as IoWrite;
+
+    /// A device's stamp is its identity alone: its times move with every
+    /// write anyone makes to it (the null device on macOS), which is no
+    /// change to what vi read.
+    #[test]
+    fn test_a_device_stamp_is_its_identity() {
+        let stamp = FileStamp::of(&File::open("/dev/null").unwrap()).unwrap();
+        assert_eq!((stamp.mtime, stamp.mtime_nsec, stamp.size), (0, 0, 0));
+    }
 
     #[test]
     fn test_read_file() {

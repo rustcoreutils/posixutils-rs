@@ -1621,9 +1621,16 @@ fn test_pty_vi_cursor_deep_in_a_tall_line_is_shown() {
 fn test_pty_vi_a_huge_line_draws_only_what_shows() {
     let (td, path) = fixture("huge.txt", &format!("{}\n", "a".repeat(20_000_000)));
     let mut vi = ViPtySession::with_tmpdir(&path, td.path());
-    vi.sleep_ms(1500);
+    // Loading takes as long as the machine needs: time the keys only once
+    // the file's name is shown, which comes after it.
+    let start = std::time::Instant::now();
+    while !vi.shown("huge.txt") && start.elapsed() < Duration::from_secs(30) {
+        thread::sleep(Duration::from_millis(10));
+    }
+    vi.sleep_ms(100);
     // Each key, then the time until its redraw has come.
     let mut waited = Duration::ZERO;
+    let mut each = Vec::new();
     for _ in 0..20 {
         let before = vi.screen.lock().unwrap().len();
         let start = std::time::Instant::now();
@@ -1635,11 +1642,12 @@ fn test_pty_vi_a_huge_line_draws_only_what_shows() {
         // The rest of the redraw.
         vi.sleep_ms(20);
         waited += start.elapsed();
+        each.push(start.elapsed().as_millis());
     }
     vi.keys(":q\r");
     assert!(vi.wait());
     assert!(
         waited < Duration::from_secs(2),
-        "20 redraws took {waited:?}"
+        "20 redraws took {waited:?}, each in ms {each:?}"
     );
 }

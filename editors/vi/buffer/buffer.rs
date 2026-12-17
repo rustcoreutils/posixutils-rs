@@ -1049,8 +1049,9 @@ impl Buffer {
         deleted
     }
 
-    /// Join a line with the next line.
-    pub fn join_lines(&mut self, line_num: usize, add_space: bool) -> Result<()> {
+    /// Join line `line_num` and the line after it with nothing between,
+    /// as ex `j!` does: a line break taken back.
+    pub fn join_with_next(&mut self, line_num: usize) -> Result<()> {
         if line_num == 0 || line_num >= self.lines.len() {
             return Err(ViError::InvalidAddress("cannot join last line".to_string()));
         }
@@ -1058,14 +1059,7 @@ impl Buffer {
             .splice_lines(line_num, line_num + 1, Vec::new())
             .pop()
             .unwrap_or_default();
-        let join_col = self.lines.get(line_num - 1).map_or(0, |e| e.line.len());
-        self.edit(line_num - 1, |current| {
-            if add_space && !current.is_empty() && !next.is_empty() {
-                current.push(' ');
-            }
-            current.push_str(next.content().trim_start());
-        });
-        self.cursor.column = join_col;
+        self.edit(line_num - 1, |current| current.push_str(next.content()));
         Ok(())
     }
 
@@ -1223,14 +1217,6 @@ mod tests {
         let deleted = buf.delete_text(range);
         assert_eq!(deleted, " world");
         assert_eq!(buf.line(1).unwrap().content(), "hello");
-    }
-
-    #[test]
-    fn test_join_lines() {
-        let mut buf = Buffer::from_text("hello\nworld");
-        buf.join_lines(1, true).unwrap();
-        assert_eq!(buf.line_count(), 1);
-        assert_eq!(buf.line(1).unwrap().content(), "hello world");
     }
 
     #[test]

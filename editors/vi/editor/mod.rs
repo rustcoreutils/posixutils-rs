@@ -2606,12 +2606,23 @@ impl Editor {
                 Ok(_) => self.set_message("Line restored"),
                 Err(e) => self.set_error(&e.to_string()),
             },
-            // Join
+            // POSIX vi `J`: ex `join` of `count` lines, two for no count or
+            // 1; the cursor on the first character appended, or the last
+            // character if none was.
             'J' => {
-                for _ in 0..count {
-                    let line = self.buffer.cursor().line;
-                    if line < self.buffer.line_count() {
-                        let _ = self.buffer.join_lines(line, true);
+                let line = self.buffer.cursor().line;
+                let last = self.buffer.line_count();
+                if line >= last {
+                    self.set_error("Cannot join the last line");
+                } else {
+                    let end = line.saturating_add(count.max(2) - 1).min(last);
+                    let first = self.join_lines(line, end, false);
+                    self.buffer.set_line(line);
+                    let joined = self.buffer.line(line).map_or(0, |l| l.len());
+                    if joined > first {
+                        self.buffer.set_column(first);
+                    } else {
+                        self.buffer.set_column(usize::MAX);
                     }
                 }
             }

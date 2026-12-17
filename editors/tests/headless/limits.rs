@@ -114,3 +114,18 @@ fn test_motions_deep_in_a_long_line_cost_the_distance() {
         start.elapsed()
     );
 }
+
+/// A count of `J` joins in one pass: the time is the text, not the count
+/// times the growing line.
+#[test]
+fn test_a_large_join_count_is_one_pass() {
+    let mut e = editor(&"word\n".repeat(100_000));
+    let start = Instant::now();
+    e.execute_keys("100000J");
+    assert_eq!(e.get_buffer_text().len(), 5 * 100_000);
+    assert!(
+        start.elapsed() < Duration::from_secs(2),
+        "took {:?}",
+        start.elapsed()
+    );
+}

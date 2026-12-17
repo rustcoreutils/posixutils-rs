@@ -454,12 +454,7 @@ fn delete_char_before(buffer: &mut Buffer, state: &mut InsertState) -> Result<()
                 .line(pos.line - 1)
                 .ok_or(ViError::InvalidLine(pos.line - 1))?;
             let join_col = prev_line.len();
-            // join_lines joins line_num with the line after it
-            // We want to join current line with previous, so we join pos.line - 1 with pos.line
-            // But the function removes line at line_num (0-indexed becomes line_num after 1-index conversion)
-            // Actually re-read: join_lines(line_num) joins line_num with next
-            // So we need to call with pos.line - 1 to join previous with current
-            buffer.join_lines(pos.line - 1, false)?;
+            buffer.join_with_next(pos.line - 1)?;
             buffer.set_line(pos.line - 1);
             buffer.set_column(join_col);
 

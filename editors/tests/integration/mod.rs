@@ -1329,23 +1329,12 @@ fn test_buffer_delete_char_before_cursor() {
 }
 
 #[test]
-fn test_buffer_join_lines() {
-    let mut buffer = Buffer::from_text("hello\nworld");
-    buffer.set_cursor(Position::new(1, 0));
-
-    buffer.join_lines(1, true).unwrap();
+fn test_buffer_join_with_next_adds_nothing() {
+    let mut buffer = Buffer::from_text("hello\n  world");
+    buffer.join_with_next(1).unwrap();
     assert_eq!(buffer.line_count(), 1);
-    assert_eq!(buffer.line(1).unwrap().content(), "hello world");
-}
-
-#[test]
-fn test_buffer_join_lines_no_space() {
-    let mut buffer = Buffer::from_text("hello\nworld");
-    buffer.set_cursor(Position::new(1, 0));
-
-    buffer.join_lines(1, false).unwrap();
-    assert_eq!(buffer.line_count(), 1);
-    assert_eq!(buffer.line(1).unwrap().content(), "helloworld");
+    assert_eq!(buffer.line(1).unwrap().content(), "hello  world");
+    assert!(buffer.join_with_next(1).is_err(), "the last line");
 }
 
 // ============================================================================

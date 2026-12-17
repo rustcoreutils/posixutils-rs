@@ -358,6 +358,83 @@ fn test_upper_u_on_unchanged_line_is_a_noop() {
     );
 }
 
+/// Backspace over a line break typed in the same insert takes the break
+/// back and nothing else: the blanks after it stay.
+#[test]
+fn test_backspace_over_a_typed_line_break_keeps_the_blanks() {
+    let mut e = Editor::new_headless();
+    e.set_buffer_text("ab  cd\n");
+    e.execute_keys("lli\r\x08\x1b");
+    assert_eq!(e.get_buffer_text(), "ab  cd\n");
+}
+
+/// `[count]J` is ex `join` of `count` lines (two with no count), the
+/// current line unchanged.
+#[test]
+fn test_join_count_is_the_lines_joined() {
+    let joined = |keys: &str| {
+        let mut e = Editor::new_headless();
+        e.set_buffer_text("a\nb\nc\nd\ne\n");
+        e.execute_keys(keys);
+        (e.get_buffer_text(), e.get_cursor().line)
+    };
+    assert_eq!(joined("J"), ("a b\nc\nd\ne\n".to_string(), 1));
+    assert_eq!(joined("1J"), ("a b\nc\nd\ne\n".to_string(), 1));
+    assert_eq!(joined("2J"), ("a b\nc\nd\ne\n".to_string(), 1));
+    assert_eq!(joined("3J"), ("a b c\nd\ne\n".to_string(), 1));
+    assert_eq!(joined("j9J"), ("a\nb c d e\n".to_string(), 2));
+}
+
+/// `J` spaces as ex `join` does: two spaces after a period, none before a
+/// `)` or after a trailing blank, leading blanks dropped, blank lines left
+/// out.
+#[test]
+fn test_join_spaces_as_ex_join_does() {
+    for text in [
+        "end.\nnext\n",
+        "f(\n)\n",
+        "a \nb\n",
+        "a\n   b\n",
+        "a\n\nb\n",
+    ] {
+        let mut vi = Editor::new_headless();
+        vi.set_buffer_text(text);
+        vi.execute_keys("J");
+        let mut ex = Editor::new_headless();
+        ex.set_buffer_text(text);
+        ex.execute_keys(":j\r");
+        assert_eq!(vi.get_buffer_text(), ex.get_buffer_text(), "{text:?}");
+    }
+}
+
+/// After `J` the cursor is on the first character appended, the space put
+/// between the lines if there is one; with nothing appended, on the line's
+/// last character.
+#[test]
+fn test_join_leaves_the_cursor_on_what_was_appended() {
+    let col = |text: &str| {
+        let mut e = Editor::new_headless();
+        e.set_buffer_text(text);
+        e.execute_keys("J");
+        e.get_cursor().column
+    };
+    assert_eq!(col("abc\ndef\n"), 3);
+    assert_eq!(col("a.\nb\n"), 2);
+    assert_eq!(col("f(\n)\n"), 2);
+    assert_eq!(col("abc\n\n"), 2);
+    assert_eq!(col("\u{e9}\u{e9}\n\n"), 2);
+}
+
+/// `J` on the last line is an error, and changes nothing.
+#[test]
+fn test_join_on_the_last_line_is_an_error() {
+    let mut e = Editor::new_headless();
+    e.set_buffer_text("a\nb\n");
+    e.execute_keys("GJ");
+    assert!(e.get_message().is_some());
+    assert_eq!(e.get_buffer_text(), "a\nb\n");
+}
+
 /// `U` follows the line itself, not its number: after `J` the current line
 /// is the same line, so `U` gives it back its text from when it became the
 /// current line (POSIX vi `U`), and `u` still restores the join.

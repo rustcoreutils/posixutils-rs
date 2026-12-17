@@ -54,6 +54,17 @@ impl Editor {
         if start >= end || start > self.buffer.line_count() {
             return Ok(()); // Nothing to join
         }
+        self.join_lines(start, end, force);
+        self.buffer.set_line(start);
+        self.set_message(&format!("{} lines joined", end - start + 1));
+        Ok(())
+    }
+
+    /// Join lines `start..=end` into one, as ex `join` does, in one pass;
+    /// `force` is `j!`.  Returns the length of the first line as it was:
+    /// what follows it in the joined line was appended.
+    pub(super) fn join_lines(&mut self, start: usize, end: usize, force: bool) -> usize {
+        let first = self.buffer.line(start).map_or(0, |l| l.len());
 
         // Build the joined line following POSIX ex `join` exactly.
         //
@@ -91,13 +102,8 @@ impl Editor {
 
         // The first line becomes the joined line, and stays the same line.
         self.buffer
-            .replace_lines(start, end, vec![Line::from(result.as_str())]);
-
-        self.buffer.set_line(start);
-
-        let join_count = end - start;
-        self.set_message(&format!("{} lines joined", join_count + 1));
-        Ok(())
+            .replace_lines(start, end, vec![Line::from(result)]);
+        first
     }
 
     /// Execute :put command - put text from register after line.

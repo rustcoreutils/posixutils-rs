@@ -107,3 +107,14 @@ fn test_numbered_list_folds_within_the_width() {
     let out = ok(&format!("{line}\n"), "set nu\nl\nq!\n");
     assert!(out.lines().all(|r| r.chars().count() <= 80), "{out:?}");
 }
+
+/// `global`, `v` and `undo` cannot be used in a global's commands (POSIX
+/// ex, global): each is an error, and nothing after it runs.
+#[test]
+fn test_global_rejects_global_v_and_undo() {
+    for cmd in ["g/a/g/b/d", "g/a/v/b/d", "g/a/s/a/X/|u", "g/a/global!/b/d"] {
+        let (_, err, code, file) = super::addresses::ex("a\nb\n", &format!("{cmd}\nw\nq\n"));
+        assert!(code != 0 && !err.is_empty(), "{cmd}: exit {code}");
+        assert_eq!(file, "a\nb\n", "{cmd}");
+    }
+}

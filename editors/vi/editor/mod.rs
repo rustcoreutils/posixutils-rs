@@ -3901,6 +3901,13 @@ impl Editor {
 
     /// Execute a parsed ex command.
     fn execute_ex(&mut self, cmd: ExCommand) -> Result<ExResult> {
+        // "The global, v, and undo commands cannot be used in commands"
+        // (POSIX ex, global).
+        if self.in_global && matches!(cmd, ExCommand::Global { .. } | ExCommand::Undo) {
+            return Err(ViError::InvalidCommand(
+                "global, v and undo cannot be used in a global".to_string(),
+            ));
+        }
         let cmd = self.expand_file_args(cmd)?;
         match cmd {
             ExCommand::Quit { force } => {

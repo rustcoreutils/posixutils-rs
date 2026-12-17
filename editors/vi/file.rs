@@ -165,45 +165,66 @@ impl FileManager {
         Ok(alt)
     }
 
-    /// Go to next file in argument list.  Returns its path; the edit that
-    /// opens it makes it the current pathname.
-    pub fn next_file(&mut self) -> Result<PathBuf> {
+    /// The index of the next file in the argument list -- the first, before
+    /// any has been edited -- without going there: a command checks it
+    /// before giving up the buffer, and only then [`Self::select`]s it.
+    pub fn next_index(&self) -> Result<usize> {
         if self.arg_list.is_empty() {
             return Err(ViError::NoFileName);
         }
         if self.before_first {
-            self.before_first = false;
+            Ok(self.arg_index)
         } else if self.arg_index + 1 >= self.arg_list.len() {
-            return Err(ViError::InvalidCommand("No more files".to_string()));
+            Err(ViError::InvalidCommand("No more files".to_string()))
         } else {
-            self.arg_index += 1;
+            Ok(self.arg_index + 1)
         }
-        let path = self.arg_list[self.arg_index].clone();
-        Ok(path)
     }
 
-    /// Go to previous file in argument list.
-    pub fn prev_file(&mut self) -> Result<PathBuf> {
+    /// The index of the previous file in the argument list.
+    pub fn prev_index(&self) -> Result<usize> {
         if self.arg_list.is_empty() {
             return Err(ViError::NoFileName);
         }
         if self.arg_index == 0 || self.before_first {
             return Err(ViError::InvalidCommand("Already at first file".to_string()));
         }
-        self.arg_index -= 1;
-        let path = self.arg_list[self.arg_index].clone();
-        Ok(path)
+        Ok(self.arg_index - 1)
     }
 
-    /// Rewind to first file in argument list.
-    pub fn rewind(&mut self) -> Result<PathBuf> {
+    /// The index of the first file in the argument list.
+    pub fn rewind_index(&self) -> Result<usize> {
         if self.arg_list.is_empty() {
             return Err(ViError::NoFileName);
         }
-        self.arg_index = 0;
+        Ok(0)
+    }
+
+    /// Make argument `index` (from one of the `*_index` methods) the one
+    /// being edited, and return its path.
+    pub fn select(&mut self, index: usize) -> PathBuf {
+        self.arg_index = index;
         self.before_first = false;
-        let path = self.arg_list[0].clone();
-        Ok(path)
+        self.arg_list[index].clone()
+    }
+
+    /// Go to the next file in the argument list.  Returns its path; the
+    /// edit that opens it makes it the current pathname.
+    pub fn next_file(&mut self) -> Result<PathBuf> {
+        let i = self.next_index()?;
+        Ok(self.select(i))
+    }
+
+    /// Go to the previous file in the argument list.
+    pub fn prev_file(&mut self) -> Result<PathBuf> {
+        let i = self.prev_index()?;
+        Ok(self.select(i))
+    }
+
+    /// Go to the first file in the argument list.
+    pub fn rewind(&mut self) -> Result<PathBuf> {
+        let i = self.rewind_index()?;
+        Ok(self.select(i))
     }
 
     /// Get count of remaining files.

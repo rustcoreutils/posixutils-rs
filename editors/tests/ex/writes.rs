@@ -80,3 +80,22 @@ fn test_a_failed_c_command_is_an_error() {
     assert!(!err.is_empty());
     assert_eq!(fs::read_to_string(dir.path().join("g")).unwrap(), "abc\n");
 }
+
+/// `next` and `previous` with no file to go to are errors before anything
+/// else: with `autowrite` set, the modified buffer is not written by the
+/// command that then fails.
+#[test]
+fn test_next_with_no_next_file_writes_nothing() {
+    for cmd in ["n", "prev"] {
+        let dir = TempDir::new().unwrap();
+        fs::write(dir.path().join("f"), "a\n").unwrap();
+        let script = format!("set autowrite\n1s/a/X/\n{cmd}\n");
+        let (_, err, code) = run(dir.path(), &["-s", "f"], &script);
+        assert!(code != 0 && !err.is_empty(), "{cmd}: exit {code}");
+        assert_eq!(
+            fs::read_to_string(dir.path().join("f")).unwrap(),
+            "a\n",
+            "{cmd}"
+        );
+    }
+}

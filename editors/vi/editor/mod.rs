@@ -4060,9 +4060,16 @@ impl Editor {
                 files,
                 command,
             } => {
+                // Where to go is checked first: a command that cannot go
+                // anywhere fails before any autowrite.
+                let next = if files.is_empty() {
+                    Some(self.files.next_index()?)
+                } else {
+                    None
+                };
                 self.autowrite_or_refuse(force)?;
-                let path = if files.is_empty() {
-                    self.files.next_file()?
+                let path = if let Some(i) = next {
+                    self.files.select(i)
                 } else {
                     // "Set the argument list to the specified filenames ... set
                     // the current pathname to the first filename specified."
@@ -4074,14 +4081,16 @@ impl Editor {
                 Ok(ExResult::Continue)
             }
             ExCommand::Previous { force } => {
+                let i = self.files.prev_index()?;
                 self.autowrite_or_refuse(force)?;
-                let path = self.files.prev_file()?;
+                let path = self.files.select(i);
                 self.open(&crate::bytes::from_path(&path))?;
                 Ok(ExResult::Continue)
             }
             ExCommand::Rewind { force } => {
+                let i = self.files.rewind_index()?;
                 self.autowrite_or_refuse(force)?;
-                let path = self.files.rewind()?;
+                let path = self.files.select(i);
                 self.open(&crate::bytes::from_path(&path))?;
                 Ok(ExResult::Continue)
             }

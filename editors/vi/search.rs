@@ -17,7 +17,7 @@
 //! - Pattern matching with BRE (Basic Regular Expressions)
 
 use crate::buffer::{next_char_boundary, prev_char_boundary, Buffer, Position};
-use crate::bytes::TextRegex;
+use crate::bytes::{TextRegex, TextSubject};
 use crate::error::{Result, ViError};
 use crate::ex::command::CTRL_V;
 use crate::options::Options;
@@ -171,16 +171,10 @@ impl SearchState {
     /// [`Self::search_forward`].
     pub fn search_backward(&self, buffer: &Buffer, from: Position) -> Result<Position> {
         let regex = self.regex.as_ref().ok_or(ViError::NoPreviousSearch)?;
-        let last_where = |content: &str, keep: &dyn Fn(usize) -> bool| {
-            regex
-                .match_starts(content)
-                .into_iter()
-                .filter(|&s| keep(s))
-                .last()
-        };
+        let last = |content: &str| regex.last_start_before(content, usize::MAX);
         let (start_line, start_col) = (from.line, from.column);
         if let Some(line) = buffer.line(start_line) {
-            if let Some(s) = last_where(line.content(), &|s| s < start_col) {
+            if let Some(s) = regex.last_start_before(line.content(), start_col) {
                 return Ok(Position::new(start_line, s));
             }
         }
@@ -192,7 +186,7 @@ impl SearchState {
         };
         for line_num in earlier.chain(((start_line + 1)..=wrap_to).rev()) {
             if let Some(line) = buffer.line(line_num) {
-                if let Some(s) = last_where(line.content(), &|_| true) {
+                if let Some(s) = last(line.content()) {
                     return Ok(Position::new(line_num, s));
                 }
             }
@@ -200,7 +194,10 @@ impl SearchState {
         if self.wrapscan {
             if let Some(line) = buffer.line(start_line) {
                 let content = line.content();
-                if let Some(s) = last_where(content, &|s| landing(content, s) > start_col) {
+                // Where the cursor lands grows with where the match
+                // begins: if the last does not land after the cursor, none
+                // does.
+                if let Some(s) = last(content).filter(|&s| landing(content, s) > start_col) {
                     return Ok(Position::new(start_line, s));
                 }
             }
@@ -516,50 +513,7 @@ impl Substitutor {
     /// number of substitutions.  A line nothing changes is `line` itself,
     /// borrowed: `:%s` on a large buffer copies only the lines it changes.
     pub fn substitute_line<'a>(&self, line: &'a str) -> (Cow<'a, str>, usize) {
-        let mut result = String::new();
-        let mut last_end = 0usize;
-        let mut pos = 0usize;
-        let mut count = 0usize;
-
-        while let Some(caps) = self.regex.captures_at(line, pos) {
-            let m = caps[0];
-            let (ms, me) = (m.start, m.end);
-            result.push_str(&line[last_end..ms]);
-            result.push_str(&build_replacement(
-                &self.replacement,
-                line,
-                &caps,
-                &self.prev_replacement,
-                self.magic,
-            ));
-            last_end = me;
-            count += 1;
-
-            // Advance past this match, keeping `pos` on a char boundary.
-            let next = if me > ms {
-                me
-            } else {
-                line[me..]
-                    .chars()
-                    .next()
-                    .map(|c| me + c.len_utf8())
-                    .unwrap_or(me + 1)
-            };
-            if next > line.len() {
-                break;
-            }
-            pos = next;
-
-            if !self.global {
-                break;
-            }
-        }
-
-        if count == 0 {
-            return (Cow::Borrowed(line), 0);
-        }
-        result.push_str(&line[last_end..]);
-        (Cow::Owned(result), count)
+        self.substitute_line_confirmed(line, |_, _, _| true)
     }
 
     /// Check if confirm mode is on.
@@ -568,8 +522,8 @@ impl Substitutor {
     }
 
     /// Substitute in a single line, asking `confirm` whether to apply each
-    /// match. Used for the `c` flag; `substitute_line` is the unconditional
-    /// form. Returns (new_line, substitutions_applied).
+    /// match: the line as it becomes, and the number of substitutions.  A
+    /// line nothing changes is `line` itself, borrowed.
     pub fn substitute_line_confirmed<'a, F>(
         &self,
         line: &'a str,
@@ -583,7 +537,10 @@ impl Substitutor {
         let mut pos = 0usize;
         let mut count = 0usize;
 
-        while let Some(caps) = self.regex.captures_at(line, pos) {
+        // One subject for every search of the line: a long line with many
+        // matches is not copied once per match.
+        let subject = TextSubject::new(line);
+        while let Some(caps) = self.regex.captures_in(&subject, pos) {
             let m = caps[0];
             let (ms, me) = (m.start, m.end);
             result.push_str(&line[last_end..ms]);

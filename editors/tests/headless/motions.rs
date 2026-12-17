@@ -564,3 +564,19 @@ fn test_j_and_k_keep_the_display_column() {
     assert_eq!(col(&text, "4l\x05"), (2, 1));
     assert_eq!(col(&text, "4l\x05\x05"), (3, 4));
 }
+
+/// `?` back from the end of a long line where a match begins at every
+/// character: the last before the cursor is found in a few searches, not
+/// one per match.
+#[test]
+fn test_backward_search_on_a_long_line() {
+    let mut e = Editor::new_headless();
+    e.set_buffer_text(&format!("{}\n", "ab".repeat(100_000)));
+    let start = std::time::Instant::now();
+    e.execute_keys("$?[a-z]*\r");
+    assert!(start.elapsed() < std::time::Duration::from_secs(30));
+    assert_eq!(e.get_cursor().column, 199_998);
+    // `N` turns forward: the next match is the next character.
+    e.execute_keys("N");
+    assert_eq!(e.get_cursor().column, 199_999);
+}

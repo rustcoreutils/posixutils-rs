@@ -12,7 +12,7 @@
 //! Each case guards a quadratic trap: `:m`/`:t` undo copying every line
 //! between source and destination (`g/^/m0` exhausts memory), and `:g`
 //! renumbering every line it has still to visit after each edit
-//! (`g/^/d`).  The bounds are generous -- an unoptimized build on a loaded
+//! (`g/^/d`), and `s///g` searching a long line afresh for each match.  The bounds are generous -- an unoptimized build on a loaded
 //! machine must pass -- and far below what a quadratic version takes at
 //! these sizes.
 
@@ -61,4 +61,13 @@ fn test_global_delete_over_a_large_file() {
         .filter(|i| !i.to_string().contains('1'))
         .count();
     assert_eq!(timed(&text, "g/1/d\n$=\nq!\n"), format!("{kept}\n"));
+}
+
+/// `s///g` over one long line with a match every other byte: each match
+/// searched for is a search of what is left, not a copy of the line.
+#[test]
+fn test_substitute_all_on_a_long_line() {
+    let line = "a ".repeat(500_000);
+    let out = timed(&format!("{line}\n"), "s/a/b/g\ns/b/&/gp\nq!\n");
+    assert_eq!(out, format!("{}\n", "b ".repeat(500_000)));
 }

@@ -177,6 +177,36 @@ impl RegexFlags {
     }
 }
 
+/// A text to search, held as the NUL-terminated string `regexec` reads,
+/// made once for any number of searches.
+#[derive(Debug, Clone)]
+pub struct Subject {
+    /// The text as a C string; or, when it holds a NUL of its own and so is
+    /// no C string, the text, which nothing matches in.
+    text: Result<CString, Vec<u8>>,
+}
+
+impl Subject {
+    pub fn new(text: &[u8]) -> Self {
+        Subject {
+            text: CString::new(text).map_err(|e| e.into_vec()),
+        }
+    }
+
+    /// The text.
+    pub fn bytes(&self) -> &[u8] {
+        match &self.text {
+            Ok(c) => c.as_bytes(),
+            Err(v) => v,
+        }
+    }
+
+    /// The text as a C string, unless it holds a NUL.
+    fn c_text(&self) -> Option<&CStr> {
+        self.text.as_deref().ok()
+    }
+}
+
 /// A match location within the input string.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Match {
@@ -353,19 +383,7 @@ impl Regex {
     /// it finds nothing in is searched again a piece at a time by
     /// [`Regex::exec_runs`].
     fn exec(&self, text: &[u8], pmatch: &mut [RegMatchT], eflags: c_int) -> bool {
-        let Ok(c_text) = CString::new(text) else {
-            return false;
-        };
-        if self.exec_c(&c_text, pmatch, eflags) {
-            return true;
-        }
-        if REGEXEC_SEARCHES_UNDECODABLE {
-            return false;
-        }
-        match crate::locale::wchar_runs(text) {
-            Some(runs) => self.exec_runs(text, &runs, 0, pmatch, eflags),
-            None => false,
-        }
+        self.exec_subject(&Subject::new(text), 0, pmatch, eflags)
     }
 
     /// As [`Regex::exec`], for a match that starts at or after `from`, the
@@ -373,18 +391,34 @@ impl Regex {
     /// it is 0, and a word boundary at `from` looks at the character before
     /// it. Offsets are into `text`; `pmatch` must not be empty.
     fn exec_from(&self, text: &[u8], from: usize, pmatch: &mut [RegMatchT], eflags: c_int) -> bool {
-        if from == 0 {
-            return self.exec(text, pmatch, eflags);
-        }
-        let Ok(c_text) = CString::new(text) else {
+        self.exec_subject(&Subject::new(text), from, pmatch, eflags)
+    }
+
+    /// As [`Regex::exec_from`], on a [`Subject`]: its C string is made
+    /// once, for every search of it.  `pmatch` may be empty when `from` is
+    /// 0.
+    fn exec_subject(
+        &self,
+        subject: &Subject,
+        from: usize,
+        pmatch: &mut [RegMatchT],
+        eflags: c_int,
+    ) -> bool {
+        let Some(c_text) = subject.c_text() else {
             return false;
         };
-        if self.exec_c_from(&c_text, from, pmatch, eflags) {
+        let found = if from == 0 {
+            self.exec_c(c_text, pmatch, eflags)
+        } else {
+            self.exec_c_from(c_text, from, pmatch, eflags)
+        };
+        if found {
             return true;
         }
         if REGEXEC_SEARCHES_UNDECODABLE {
             return false;
         }
+        let text = subject.bytes();
         match crate::locale::wchar_runs(text) {
             Some(runs) => self.exec_runs(text, &runs, from, pmatch, eflags),
             None => false,
@@ -718,14 +752,21 @@ impl Regex {
 
     /// As [`Regex::captures_at`], over bytes.
     pub fn captures_at_bytes(&self, text: &[u8], offset: usize) -> Option<Vec<Match>> {
-        if offset > text.len() {
+        self.captures_in(&Subject::new(text), offset)
+    }
+
+    /// As [`Regex::captures_at_bytes`], on a [`Subject`]: for the many
+    /// searches of one text that walking its matches takes, each costing
+    /// the search and not a copy of the text as well.
+    pub fn captures_in(&self, subject: &Subject, offset: usize) -> Option<Vec<Match>> {
+        if offset > subject.bytes().len() {
             return None;
         }
         if self.empty {
             return Some(Self::empty_captures(offset));
         }
         let mut pmatch: [RegMatchT; MAX_CAPTURES] = unsafe { std::mem::zeroed() };
-        if !self.exec_from(text, offset, &mut pmatch, 0) {
+        if !self.exec_subject(subject, offset, &mut pmatch, 0) {
             return None;
         }
         Some(
@@ -948,6 +989,21 @@ mod tests {
         assert_eq!(m.as_bytes(subject), subject);
     }
     use super::*;
+
+    /// A subject searched many times finds what a fresh search would; one
+    /// holding a NUL matches nothing.
+    #[test]
+    fn test_captures_in_a_subject() {
+        let re = Regex::bre("a").unwrap();
+        let subject = Subject::new(b"xaxa");
+        assert_eq!(subject.bytes(), b"xaxa");
+        let at = |from| re.captures_in(&subject, from).map(|c| c[0].start);
+        assert_eq!((at(0), at(2), at(4), at(5)), (Some(1), Some(3), None, None));
+        let start = Regex::bre("^x").unwrap();
+        assert_eq!(start.captures_in(&subject, 0).map(|c| c[0].start), Some(0));
+        assert_eq!(start.captures_in(&subject, 2), None);
+        assert!(re.captures_in(&Subject::new(b"a\0a"), 0).is_none());
+    }
 
     #[test]
     fn test_bre_simple_match() {

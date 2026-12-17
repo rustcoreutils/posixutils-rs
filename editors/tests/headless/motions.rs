@@ -412,3 +412,71 @@ fn test_z_count_sets_the_window() {
     );
     assert!(z("zx").2.is_some());
 }
+
+/// Cursor and message after `keys` on `text`.
+fn searched(text: &str, keys: &str) -> ((usize, usize), Option<String>) {
+    let mut e = Editor::new_headless();
+    e.set_buffer_text(text);
+    e.execute_keys(keys);
+    let c = e.get_cursor();
+    ((c.line, c.column), e.get_message().map(String::from))
+}
+
+/// `/re1/;/re2/` searches for `re2` from the match of `re1`.
+#[test]
+fn test_search_chains_with_semicolons() {
+    let text = "a\nb x\nc\nb\nx\n";
+    assert_eq!(searched(text, "/b/;/x/\r").0, (2, 2));
+    assert_eq!(searched(text, "/b/ ; /x/\r").0, (2, 2));
+    assert_eq!(searched(text, "/c/;/b/;/x/\r").0, (5, 0));
+}
+
+/// A line offset after the search is an ex address offset: `+` and `-`
+/// alone are one line, signs repeat, a bare number adds.
+#[test]
+fn test_search_line_offsets() {
+    let text = "a\nb\nc\nd\ne\n";
+    assert_eq!(searched(text, "/c/-\r").0, (2, 0));
+    assert_eq!(searched(text, "/c/+\r").0, (4, 0));
+    assert_eq!(searched(text, "/c/--\r").0, (1, 0));
+    assert_eq!(searched(text, "/c/2\r").0, (5, 0));
+    assert_eq!(searched(text, "/c/+1-1\r").0, (3, 0));
+    assert_eq!(searched(text, "/c/ +1\r").0, (4, 0));
+}
+
+/// An offset off either end of the buffer, or anything but blanks after
+/// the offset, is an error, and the cursor stays.
+#[test]
+fn test_search_line_errors() {
+    let text = "a\nb\nc\nd\ne\n";
+    for keys in ["/c/+5\r", "/c/-3\r", "/c/ junk\r", "/c/+1x\r", "/c/;x\r"] {
+        let (at, msg) = searched(text, keys);
+        assert_eq!(at, (1, 0), "{keys:?}");
+        assert!(msg.is_some(), "{keys:?}");
+    }
+}
+
+/// A `z` after the search is run where the search ends.
+#[test]
+fn test_search_then_z() {
+    let mut e = Editor::new_headless();
+    e.set_buffer_text(&numbered(100));
+    e.execute_keys("/^50$/z\r");
+    assert_eq!((e.get_top_line(), e.get_cursor().line), (50, 50));
+    e.execute_keys("1G/^60$/ z - \r");
+    assert_eq!((e.get_top_line(), e.get_cursor().line), (38, 60));
+}
+
+/// As a motion: an offset of zero is still an offset, so the region is
+/// whole lines; a `z` is an error.
+#[test]
+fn test_search_offset_motions() {
+    let text = "a\nb\nc\nd\n";
+    assert_eq!(super::motions::text(text, "d/c/+0\r"), "d\n");
+    assert_eq!(super::motions::text(text, "d/c/-\r"), "c\nd\n");
+    let mut e = Editor::new_headless();
+    e.set_buffer_text(text);
+    e.execute_keys("d/c/z.\r");
+    assert_eq!(e.get_buffer_text(), text);
+    assert!(e.get_message().is_some());
+}

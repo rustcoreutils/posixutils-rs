@@ -205,7 +205,7 @@ fn search_order(
 ///
 /// Checked: an offset too large for the arithmetic is out of range, rather
 /// than wrapping (`+18446744073709551615` must not address the line before).
-fn offset_line(line: usize, offset: i64, last: usize) -> Result<usize> {
+pub(crate) fn offset_line(line: usize, offset: i64, last: usize) -> Result<usize> {
     i64::try_from(line)
         .ok()
         .and_then(|l| l.checked_add(offset))
@@ -506,6 +506,38 @@ fn parse_number(input: &str) -> Option<(usize, &str)> {
 
     let num: usize = input[..end].parse().ok()?;
     Some((num, &input[end..]))
+}
+
+/// Address offsets (POSIX ex "Addressing in ex"), blanks between them
+/// allowed: `+n` and `-n` add and take away `n`, `+` and `-` alone one,
+/// and a number alone adds itself.  Their sum, and what follows them; or
+/// `None` if `input` does not begin with one.
+pub fn parse_offsets(input: &str) -> Option<(i64, &str)> {
+    let mut sum: i64 = 0;
+    let mut rest = input;
+    let mut any = false;
+    loop {
+        let t = rest.trim_start_matches([' ', '\t']);
+        let (sign, digits) = match t.strip_prefix(['+', '-']) {
+            Some(after) => (if t.starts_with('-') { -1 } else { 1 }, after),
+            None if t.starts_with(|c: char| c.is_ascii_digit()) => (1, t),
+            None => break,
+        };
+        let n = digits.len()
+            - digits
+                .trim_start_matches(|c: char| c.is_ascii_digit())
+                .len();
+        // Too large is as out of range as past the buffer: saturate.
+        let value = if n == 0 {
+            1
+        } else {
+            digits[..n].parse::<i64>().unwrap_or(i64::MAX)
+        };
+        sum = sum.saturating_add(sign * value);
+        rest = &digits[n..];
+        any = true;
+    }
+    any.then_some((sum, rest))
 }
 
 /// Parse a relative offset (+n or -n).

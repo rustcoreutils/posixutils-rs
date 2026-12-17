@@ -47,22 +47,70 @@ const SNAPSHOT_CHANGES: u64 = 200;
 /// taken to loop (see `Editor::next_input_key`).
 const MAX_FRUITLESS_EXPANSIONS: usize = 1000;
 
-/// Split a `/`- or `?`-style search body into `(pattern, offset)`.
-///
-/// The pattern runs up to the first unescaped `delim`; `\<delim>` becomes a
-/// literal delimiter in the pattern. Any `+n`/`-n` after the closing delimiter
-/// is returned as a signed line offset (0 if absent).
-fn split_search(body: &str, delim: char) -> (String, i64) {
-    // The same scan as an ex search address, so one RE reads the same at
-    // the `/` prompt as after `:` -- `\\/` and `[/]` included.
-    let (pattern, rest) = crate::ex::address::scan_pattern(body, delim);
-    let rest = rest.trim();
-    let offset = if rest.is_empty() {
-        0
-    } else {
-        rest.parse::<i64>().unwrap_or(0)
-    };
-    (pattern, offset)
+/// A vi `/` or `?` line (POSIX vi "Find Regular Expression"): one or
+/// more REs, the later ones each after `;` and the delimiter, then a line
+/// offset or a `z` command.
+#[derive(Debug)]
+struct SearchLine {
+    /// The REs in order; an empty one is the last RE used.
+    patterns: Vec<String>,
+    /// The line offset from the last match, if one was given.
+    offset: Option<i64>,
+    /// A `z` to run after: its window count and its character.
+    z: Option<(Option<usize>, char)>,
+}
+
+/// Parse the text of a `/` or `?` line after its first delimiter.
+fn parse_search_line(body: &str, delim: char) -> Result<SearchLine> {
+    let blanks = [' ', '\t'];
+    let extra = || ViError::InvalidCommand("Extra characters after the search".to_string());
+    let (first, mut rest) = crate::ex::address::scan_pattern(body, delim);
+    let mut patterns = vec![first];
+    while let Some(after) = rest.trim_start_matches(blanks).strip_prefix(';') {
+        let after = after.trim_start_matches(blanks);
+        let after = after.strip_prefix(delim).ok_or_else(extra)?;
+        let (pattern, next) = crate::ex::address::scan_pattern(after, delim);
+        patterns.push(pattern);
+        rest = next;
+    }
+    let (mut offset, mut z) = (None, None);
+    if let Some(after) = rest.trim_start_matches(blanks).strip_prefix('z') {
+        let after = after.trim_start_matches(blanks);
+        let digits = after.len() - after.trim_start_matches(|c: char| c.is_ascii_digit()).len();
+        let window = (digits > 0).then(|| {
+            after[..digits]
+                .parse::<usize>()
+                .map_or(crate::command::parser::MAX_COUNT, |n| {
+                    n.min(crate::command::parser::MAX_COUNT)
+                })
+        });
+        let after = after[digits..].trim_start_matches(blanks);
+        let mut chars = after.chars();
+        // No character: the <newline> that ended the line.
+        z = Some((window, chars.next().unwrap_or('\n')));
+        rest = chars.as_str();
+    } else if let Some((n, after)) = crate::ex::address::parse_offsets(rest) {
+        offset = Some(n);
+        rest = after;
+    }
+    if !rest.trim_matches(blanks).is_empty() {
+        return Err(extra());
+    }
+    Ok(SearchLine {
+        patterns,
+        offset,
+        z,
+    })
+}
+
+/// An operator's `/` or `?` motion (motion `\0`): whether it goes the
+/// remembered search direction, its line offset, and, for the command
+/// itself, where its search ended.  A repeat (`.`) searches again.
+#[derive(Debug, Clone, Copy)]
+struct SearchMotion {
+    same_way: bool,
+    offset: Option<i64>,
+    found: Option<Position>,
 }
 
 /// Stores the last substitution for & and :& commands.
@@ -278,9 +326,8 @@ pub struct Editor {
     initial_prog: &'static str,
     /// An operator waiting for the `/` or `?` prompt that is its motion.
     pending_search_op: Option<crate::command::ParsedCommand>,
-    /// An operator's `/re/+n` search motion (motion `\0`): whether it goes
-    /// the remembered search direction, and its line offset.
-    search_motion: Option<(bool, i64)>,
+    /// An operator's `/` or `?` search motion (motion `\0`).
+    search_motion: Option<SearchMotion>,
     /// Ex command line input.
     ex_input: String,
     /// The command-line prompt `ex_input` was opened with: `:` for an ex
@@ -2197,8 +2244,12 @@ impl Editor {
                     return Ok(());
                 }
                 let outcome = match (self.ex_prompt, input.chars().next()) {
-                    ('/', Some('/')) => self.ex_search(&input[1..], '/', SearchDirection::Forward),
-                    ('?', Some('?')) => self.ex_search(&input[1..], '?', SearchDirection::Backward),
+                    ('/', Some('/')) => {
+                        self.search_command(&input[1..], '/', SearchDirection::Forward)
+                    }
+                    ('?', Some('?')) => {
+                        self.search_command(&input[1..], '?', SearchDirection::Backward)
+                    }
                     _ => self.execute_ex_input(&input),
                 };
                 // A `/` or `?` that moves the cursor sets the
@@ -2249,9 +2300,10 @@ impl Editor {
 
     /// Run operator `op` over the search typed at its `/` or `?` prompt
     /// (`input`, with the prompt character first): from the cursor to the
-    /// match, exclusive -- or, with a line offset, whole lines to the line
-    /// it names.  The search sets the pattern `n` repeats; the operator is
-    /// recorded as `op` with the motion `n`, so `.` searches again.
+    /// last match, exclusive -- or, with a line offset, whole lines to the
+    /// line it names.  The search sets the pattern `n` repeats; the
+    /// operator is recorded with the motion `\0` (see [`SearchMotion`]),
+    /// so `.` searches again.
     fn search_as_motion(&mut self, mut op: crate::command::ParsedCommand, input: &str) {
         let delim = self.ex_prompt;
         self.ex_prompt = ':';
@@ -2264,25 +2316,37 @@ impl Editor {
             SearchDirection::Backward
         };
         let start = self.buffer.cursor();
-        let (_, offset) = split_search(body, delim);
-        let outcome = self.ex_search(body, delim, dir);
+        let outcome = self.search_line(body, delim, dir);
         self.buffer.set_cursor(start);
-        if let Err(e) = outcome {
-            self.set_error(&e.to_string());
-            return;
-        }
+        let (line, found) = match outcome {
+            Ok((line, _)) if line.z.is_some() => {
+                self.set_error("A search that is a motion takes no z");
+                return;
+            }
+            Ok(done) => done,
+            Err(e) => {
+                self.set_error(&e.to_string());
+                return;
+            }
+        };
         // An empty pattern reuses the last one but not its direction: the
-        // prompt says which way, so the motion is `N` if that differs.
+        // prompt says which way, so a repeat goes the way of `N` if that
+        // differs.
         let same_way = self.search.direction() == dir;
         if let Some(mot) = op.motion.as_mut() {
-            if offset == 0 {
-                mot.motion = if same_way { 'n' } else { 'N' };
-            } else {
-                mot.motion = '\0';
-                self.search_motion = Some((same_way, offset));
-            }
+            mot.motion = '\0';
         }
-        if let Err(e) = self.execute_command(&op) {
+        self.search_motion = Some(SearchMotion {
+            same_way,
+            offset: line.offset,
+            found: Some(found),
+        });
+        let outcome = self.execute_command(&op);
+        // Used once: a repeat searches again.
+        if let Some(m) = self.search_motion.as_mut() {
+            m.found = None;
+        }
+        if let Err(e) = outcome {
             self.set_error(&e.to_string());
         }
     }
@@ -3323,22 +3387,21 @@ impl Editor {
             // An operator's search motion with a line offset: whole lines
             // to the line it names (see `search_as_motion`).
             '\0' => {
-                let (same_way, offset) = self
+                let s = self
                     .search_motion
                     .ok_or_else(|| failed("no search to repeat"))?;
-                let found = if same_way {
-                    self.search.search(buf, cur)?
-                } else {
-                    self.search.search_opposite(buf, cur)?
+                let found = match s.found {
+                    Some(found) => found,
+                    None if s.same_way => self.search.search(buf, cur)?,
+                    None => self.search.search_opposite(buf, cur)?,
                 };
-                let line = i64::try_from(found.line)
-                    .unwrap_or(i64::MAX)
-                    .saturating_add(offset);
-                match usize::try_from(line) {
-                    Ok(line) if (1..=last).contains(&line) => {
+                match s.offset {
+                    None => MotionResult::pos(found),
+                    Some(offset) => {
+                        let line = crate::ex::address::offset_line(found.line, offset, last)
+                            .map_err(|_| failed("offset past the buffer"))?;
                         MotionResult::pos(Position::new(line, 0)).linewise()
                     }
-                    _ => return Err(failed("offset past the buffer")),
                 }
             }
             _ => return Err(ViError::InvalidCommand(format!("not a motion: {m}"))),
@@ -3522,18 +3585,53 @@ impl Editor {
         Ok(())
     }
 
-    fn ex_search(&mut self, body: &str, delim: char, dir: SearchDirection) -> Result<()> {
+    /// Run the searches of a `/` or `?` line, each from the match before
+    /// it: the line, parsed, and the last match, where the cursor is left.
+    /// On an error the cursor is where it was.
+    fn search_line(
+        &mut self,
+        body: &str,
+        delim: char,
+        dir: SearchDirection,
+    ) -> Result<(SearchLine, Position)> {
+        let line = parse_search_line(body, delim)?;
+        let start = self.buffer.cursor();
         self.search.update_options(&self.options);
-        let (pattern, offset) = split_search(body, delim);
-        if !pattern.is_empty() {
-            self.note_search(&pattern, delim)?;
+        for pattern in &line.patterns {
+            let step = if pattern.is_empty() {
+                Ok(())
+            } else {
+                self.note_search(pattern, delim)
+            }
+            .and_then(|()| self.search_next(dir));
+            if let Err(e) = step {
+                self.buffer.set_cursor(start);
+                return Err(e);
+            }
         }
-        self.search_next(dir)?;
-        if offset != 0 {
-            let target = (self.buffer.cursor().line as i64 + offset)
-                .clamp(1, self.buffer.line_count().max(1) as i64) as usize;
-            self.buffer.set_line(target);
-            self.buffer.move_to_first_non_blank();
+        Ok((line, self.buffer.cursor()))
+    }
+
+    /// A `/` or `?` line as a command: its searches, then its line offset
+    /// from the last match, or its `z`.
+    fn search_command(&mut self, body: &str, delim: char, dir: SearchDirection) -> Result<()> {
+        let start = self.buffer.cursor();
+        let (line, found) = self.search_line(body, delim, dir)?;
+        if let Some(offset) = line.offset {
+            let last = self.buffer.line_count().max(1);
+            match crate::ex::address::offset_line(found.line, offset, last) {
+                Ok(target) => {
+                    self.buffer.set_line(target);
+                    self.buffer.move_to_first_non_blank();
+                }
+                Err(e) => {
+                    self.buffer.set_cursor(start);
+                    return Err(e);
+                }
+            }
+        }
+        if let Some((window, place)) = line.z {
+            self.redraw_window(place, None, window)?;
         }
         Ok(())
     }

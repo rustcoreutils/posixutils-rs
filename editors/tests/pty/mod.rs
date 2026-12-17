@@ -1413,6 +1413,22 @@ fn test_pty_vi_ex_output_waits_for_a_key() {
     assert_eq!(fs::read_to_string(&path).unwrap(), "one\ntwo\nthree\n");
 }
 
+/// Output is shown even when the next key is already waiting -- typed
+/// ahead, or pasted -- and that key dismisses it rather than being obeyed.
+#[test]
+fn test_pty_vi_ex_output_typed_ahead_still_waits() {
+    let (td, path) = fixture("out.txt", "one\ntwo\nthree\n");
+    let mut vi = ViPtySession::with_tmpdir(&path, td.path());
+    vi.sleep_ms(500);
+    vi.keys(":1,3p\rx");
+    vi.sleep_ms(300);
+    let prompted = vi.shown("Press ENTER or type command to continue");
+    vi.keys(":wq\r");
+    assert!(vi.wait());
+    assert!(prompted, "the output was not shown");
+    assert_eq!(fs::read_to_string(&path).unwrap(), "one\ntwo\nthree\n");
+}
+
 /// `:set ts` redraws the text with the new tab stops.
 #[test]
 fn test_pty_vi_set_tabstop_changes_the_display() {
@@ -1510,4 +1526,51 @@ fn test_pty_vi_error_while_output_waits_is_shown() {
         "the error was not shown while the output waited"
     );
     assert!(after >= 2, "the key took the error away");
+}
+
+/// A cursor deep in a line taller than the screen is shown: the screen
+/// starts part way down the line.
+#[test]
+fn test_pty_vi_cursor_deep_in_a_tall_line_is_shown() {
+    // 24 text rows of 80 columns; the line takes 51.
+    let (td, path) = fixture("tall.txt", &format!("{}THE-END\n", "a".repeat(4000)));
+    let mut vi = ViPtySession::with_tmpdir(&path, td.path());
+    vi.sleep_ms(500);
+    let before = vi.shown("THE-END");
+    vi.keys("$");
+    vi.sleep_ms(300);
+    let after = vi.shown("THE-END");
+    vi.keys(":q\r");
+    assert!(vi.wait());
+    assert!(!before, "the end of the line showed at the start");
+    assert!(after, "the cursor's part of the line was not shown");
+}
+
+/// Drawing costs the screen, not the line: on a line far longer than the
+/// screen, each key's redraw comes as fast as on a short one.
+#[test]
+fn test_pty_vi_a_huge_line_draws_only_what_shows() {
+    let (td, path) = fixture("huge.txt", &format!("{}\n", "a".repeat(20_000_000)));
+    let mut vi = ViPtySession::with_tmpdir(&path, td.path());
+    vi.sleep_ms(1500);
+    // Each key, then the time until its redraw has come.
+    let mut waited = Duration::ZERO;
+    for _ in 0..20 {
+        let before = vi.screen.lock().unwrap().len();
+        let start = std::time::Instant::now();
+        vi.keys("l");
+        while vi.screen.lock().unwrap().len() == before && start.elapsed() < Duration::from_secs(2)
+        {
+            thread::sleep(Duration::from_millis(1));
+        }
+        // The rest of the redraw.
+        vi.sleep_ms(20);
+        waited += start.elapsed();
+    }
+    vi.keys(":q\r");
+    assert!(vi.wait());
+    assert!(
+        waited < Duration::from_secs(2),
+        "20 redraws took {waited:?}"
+    );
 }

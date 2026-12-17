@@ -7,74 +7,104 @@
 // SPDX-License-Identifier: MIT
 //
 
-//! Screen buffer for efficient display updates.
+//! Which part of the buffer the screen shows, and how a line is laid out
+//! in rows.
+//!
+//! A line longer than the screen is wide wraps onto further rows.  Every
+//! question about that -- how many rows a line takes, which row and column
+//! a character lands on, what the rows show -- is answered by one walk over
+//! the line ([`Screen::cells`]), and each stops as soon as it has its
+//! answer, so drawing costs the rows shown, not the length of the line.
+//!
+//! Where a row starts depends on every character before it, so on a long
+//! line the walk would cost the distance from its start each time.  The
+//! screen keeps where the rows of one long line start, worked out once for
+//! each state of the buffer ([`RowStarts`]); a walk begins at the nearest
+//! row start before what it wants.
 
-use super::display::{char_width, push_glyph, truncate_to_width};
-use super::terminal::{Terminal, TerminalSize};
-use crate::buffer::Buffer;
-use crate::error::Result;
-use std::io::{self, Write};
+use super::display::{char_width, push_glyph};
+use super::terminal::TerminalSize;
+use crate::buffer::{Buffer, Position};
+use std::cell::RefCell;
 
-/// A row in the screen buffer.
-#[derive(Debug, Clone)]
-struct ScreenRow {
-    /// Content of the row.
-    content: String,
-    /// Whether this row needs to be redrawn.
-    dirty: bool,
+/// A line to lay out: its text and, for a line of the buffer, which line of
+/// which state of the buffer it is, so what is worked out about it can be
+/// kept until the buffer changes.
+#[derive(Debug, Clone, Copy)]
+pub struct Text<'a> {
+    content: &'a str,
+    /// The buffer's stamp and the line's number.
+    key: Option<(u64, usize)>,
 }
 
-impl ScreenRow {
-    fn new() -> Self {
+impl<'a> Text<'a> {
+    /// Line `n` of `buffer`; past its end, an empty line.
+    pub fn of(buffer: &'a Buffer, n: usize) -> Self {
         Self {
-            content: String::new(),
-            dirty: true,
-        }
-    }
-
-    fn set(&mut self, content: &str) {
-        if self.content != content {
-            self.content = content.to_string();
-            self.dirty = true;
+            content: buffer.line(n).map_or("", |l| l.content()),
+            key: Some((buffer.stamp(), n)),
         }
     }
 }
 
-/// Screen buffer for managing display output.
+impl<'a> From<&'a str> for Text<'a> {
+    fn from(content: &'a str) -> Self {
+        Self { content, key: None }
+    }
+}
+
+/// A line this long or longer has its row starts kept.
+const LONG: usize = 8192;
+/// Kept row starts are at least this many bytes apart: a walk from one
+/// goes no further than this and a row to reach what it wants.
+const SPACING: usize = 4096;
+
+/// Where rows of one long line start.
+#[derive(Debug)]
+struct RowStarts {
+    /// Buffer stamp, line number, columns and tab stop it was worked out for.
+    key: (u64, usize, usize, usize),
+    /// Row starts as (byte, row), in order, the first (0, 0).
+    starts: Vec<(usize, usize)>,
+    /// The rows the line takes.
+    rows: usize,
+}
+
+/// Which part of the buffer the screen shows.
 pub struct Screen {
-    /// Screen rows.
-    rows: Vec<ScreenRow>,
     /// Terminal size.
     size: TerminalSize,
     /// First line of buffer shown on screen (1-indexed).
     top_line: usize,
-    /// Offset into wrapped rows of top_line (0-indexed).
-    /// When a buffer line wraps across multiple display rows,
-    /// this indicates which wrapped row to start displaying from.
+    /// The row of `top_line` the screen starts at (0-indexed): a line taller
+    /// than the screen is shown from part way down.
     top_line_offset: usize,
-    /// Message to display on status line.
-    message: String,
-    /// Whether message is an error.
-    message_is_error: bool,
     /// Tab stop width.
     tabstop: usize,
+    /// Where the rows of the last long line asked about start.
+    row_starts: RefCell<Option<RowStarts>>,
+}
+
+/// One character of a line, where it lands: its row and column (from 0),
+/// its byte offset in the line, and its width in columns.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Cell {
+    row: usize,
+    col: usize,
+    byte: usize,
+    ch: char,
+    width: usize,
 }
 
 impl Screen {
-    /// Create a new screen buffer.
+    /// Create a new screen.
     pub fn new(size: TerminalSize) -> Self {
-        let mut rows = Vec::with_capacity(size.rows as usize);
-        for _ in 0..size.rows {
-            rows.push(ScreenRow::new());
-        }
         Self {
-            rows,
             size,
             top_line: 1,
             top_line_offset: 0,
-            message: String::new(),
-            message_is_error: false,
             tabstop: 8,
+            row_starts: RefCell::new(None),
         }
     }
 
@@ -83,13 +113,9 @@ impl Screen {
         self.size
     }
 
-    /// Resize the screen buffer.
+    /// Take the terminal's new size.
     pub fn resize(&mut self, size: TerminalSize) {
         self.size = size;
-        self.rows.resize_with(size.rows as usize, ScreenRow::new);
-        for row in &mut self.rows {
-            row.dirty = true;
-        }
     }
 
     /// Get the top line number (1-indexed).
@@ -97,18 +123,15 @@ impl Screen {
         self.top_line
     }
 
-    /// Get the wrapped row offset within the top line (0-indexed).
+    /// Get the row of the top line the screen starts at (0-indexed).
     pub fn top_line_offset(&self) -> usize {
         self.top_line_offset
     }
 
-    /// Set the top line.
+    /// Show the screen from the start of line `line`.
     pub fn set_top_line(&mut self, line: usize) {
-        if self.top_line != line {
-            self.top_line = line.max(1);
-            self.top_line_offset = 0;
-            self.mark_all_dirty();
-        }
+        self.top_line = line.max(1);
+        self.top_line_offset = 0;
     }
 
     /// Get number of text rows (excluding status line).
@@ -118,336 +141,264 @@ impl Screen {
 
     /// Set tab stop width.
     pub fn set_tabstop(&mut self, tabstop: usize) {
-        if self.tabstop != tabstop {
-            self.tabstop = tabstop.max(1);
-            self.mark_all_dirty();
-        }
+        self.tabstop = tabstop.max(1);
     }
 
-    /// Get tab stop width.
-    pub fn tabstop(&self) -> usize {
-        self.tabstop
-    }
-
-    /// Mark all rows as dirty.
-    pub fn mark_all_dirty(&mut self) {
-        for row in &mut self.rows {
-            row.dirty = true;
-        }
-    }
-
-    /// Set a message to display.
-    pub fn set_message(&mut self, msg: &str, is_error: bool) {
-        self.message = msg.to_string();
-        self.message_is_error = is_error;
-    }
-
-    /// Clear the message.
-    pub fn clear_message(&mut self) {
-        self.message.clear();
-        self.message_is_error = false;
-    }
-
-    /// Scroll to make a line visible, accounting for wrapped lines.
-    pub fn scroll_to_line(&mut self, line: usize, buffer: &Buffer) {
-        let text_rows = self.text_rows();
-        if text_rows == 0 {
-            return;
-        }
-
-        let cols = self.size.cols as usize;
-
-        // If target line is above the current top line, scroll up to show it
-        if line < self.top_line {
-            self.top_line = line;
-            self.top_line_offset = 0;
-            self.mark_all_dirty();
-            return;
-        }
-
-        // Compute display row position of the target line relative to top_line
-        let mut display_row = 0;
-        let mut current_line = self.top_line;
-
-        // Skip wrapped rows from the top line offset
-        if let Some(top_content) = buffer.line(self.top_line) {
-            let wrapped_count = self.compute_wrapped_row_count(top_content.content(), cols);
-            if self.top_line_offset < wrapped_count {
-                display_row = wrapped_count - self.top_line_offset;
-            }
-            current_line += 1;
-        }
-
-        // Accumulate display rows until we reach the target line
-        while current_line < line && current_line <= buffer.line_count() {
-            if let Some(content) = buffer.line(current_line) {
-                display_row += self.compute_wrapped_row_count(content.content(), cols);
-            } else {
-                display_row += 1;
-            }
-            current_line += 1;
-        }
-
-        // Get wrapped row count for the target line
-        let target_wrapped_count = if let Some(content) = buffer.line(line) {
-            self.compute_wrapped_row_count(content.content(), cols)
-        } else {
-            1
-        };
-
-        // Check if the target line fits in the visible window
-        if display_row + target_wrapped_count <= text_rows {
-            // Target line is fully visible, no scroll needed
-            return;
-        }
-
-        // Target line is below the visible area; scroll down
-        // Position target line at the bottom of the screen
-        let mut new_top_line = line;
-        let mut new_top_offset = 0;
-        let mut rows_needed = target_wrapped_count;
-
-        // Walk backwards from target line to fill the screen
-        while rows_needed < text_rows && new_top_line > 1 {
-            let prev_line = new_top_line - 1;
-            if let Some(content) = buffer.line(prev_line) {
-                let prev_wrapped = self.compute_wrapped_row_count(content.content(), cols);
-                if rows_needed + prev_wrapped <= text_rows {
-                    rows_needed += prev_wrapped;
-                    new_top_line = prev_line;
-                } else {
-                    // This line doesn't fully fit; show partial
-                    new_top_offset = prev_wrapped - (text_rows - rows_needed);
-                    new_top_line = prev_line;
-                    break;
-                }
-            } else {
-                break;
-            }
-        }
-
-        if self.top_line != new_top_line || self.top_line_offset != new_top_offset {
-            self.top_line = new_top_line.max(1);
-            self.top_line_offset = new_top_offset;
-            self.mark_all_dirty();
-        }
-    }
-
-    /// Expand tabs and control characters for display.
-    /// Returns the expanded string, potentially longer than max_cols.
-    pub fn expand_line(&self, line: &str, max_cols: usize) -> String {
-        let mut result = String::new();
-        let mut col = 0;
-
-        for c in line.chars() {
-            if col >= max_cols {
-                break;
-            }
-
-            let width = char_width(c, col, self.tabstop);
-            if c == '\t' {
-                // A tab is cut to what fits; anything else fits whole or
-                // not at all.
-                let spaces = width.min(max_cols - col);
-                result.extend(std::iter::repeat_n(' ', spaces));
-                col += spaces;
-            } else if col + width <= max_cols {
-                col += push_glyph(&mut result, c, col, self.tabstop);
-            } else {
-                break;
-            }
-        }
-
-        result
-    }
-
-    /// Compute how many wrapped display rows a buffer line occupies.
-    fn compute_wrapped_row_count(&self, line: &str, max_cols: usize) -> usize {
-        if max_cols == 0 {
-            return 1;
-        }
-
-        let mut row_count = 0;
-        let mut col = 0;
-
-        for c in line.chars() {
-            let width = char_width(c, col, self.tabstop);
-
-            // If adding this character would exceed the line width, wrap
-            if col + width > max_cols && col > 0 {
-                row_count += 1;
+    /// The characters of `line` from byte `byte`, the start of row `row`,
+    /// laid out in rows `cols` wide: the one rule for wrapping.  A character
+    /// goes on the next row when it does not fit in what is left of this
+    /// one, unless the row is empty (a glyph wider than the screen has a row
+    /// to itself).
+    fn cells<'a>(
+        &self,
+        line: &'a str,
+        cols: usize,
+        (byte, row): (usize, usize),
+    ) -> impl Iterator<Item = Cell> + 'a {
+        let tabstop = self.tabstop;
+        let cols = cols.max(1);
+        let (mut row, mut col) = (row, 0);
+        line[byte..].char_indices().map(move |(at, ch)| {
+            let mut width = char_width(ch, col, tabstop);
+            if col > 0 && col + width > cols {
+                row += 1;
                 col = 0;
+                width = char_width(ch, col, tabstop);
             }
-
+            let cell = Cell {
+                row,
+                col,
+                byte: byte + at,
+                ch,
+                width,
+            };
             col += width;
-        }
-
-        // Count the final row
-        row_count + 1
+            cell
+        })
     }
 
-    /// Expand and wrap a line into multiple display rows.
-    /// Returns a vector of strings, each representing one wrapped display row.
-    pub fn expand_and_wrap_line(&self, line: &str, max_cols: usize) -> Vec<String> {
-        if max_cols == 0 {
-            return vec![String::new()];
-        }
-
-        let mut wrapped_rows = Vec::new();
-        let mut current_row = String::new();
-        let mut col = 0;
-
-        for c in line.chars() {
-            let width = char_width(c, col, self.tabstop);
-
-            // If adding this character would exceed the line width, wrap
-            if col + width > max_cols && col > 0 {
-                wrapped_rows.push(current_row.clone());
-                current_row.clear();
-                col = 0;
-            }
-
-            // Add the character to the current row
-            col += push_glyph(&mut current_row, c, col, self.tabstop);
-        }
-
-        // Add the final row if it has content
-        if !current_row.is_empty() || wrapped_rows.is_empty() {
-            wrapped_rows.push(current_row);
-        }
-
-        wrapped_rows
+    /// The row start of `text`, `cols` wide, nearest before what is wanted:
+    /// the last kept one for which `before` holds, or the line's start.
+    fn start(
+        &self,
+        text: Text<'_>,
+        cols: usize,
+        before: impl Fn(&(usize, usize)) -> bool,
+    ) -> (usize, usize) {
+        self.with_row_starts(text, cols, |r| {
+            r.starts[r.starts.partition_point(before).saturating_sub(1)]
+        })
+        .unwrap_or((0, 0))
     }
 
-    /// Update the screen from the buffer.
-    /// Handles line wrapping per POSIX requirements.
-    pub fn update_from_buffer(&mut self, buffer: &Buffer) {
-        let text_rows = self.text_rows();
-        let cols = self.size.cols as usize;
-
-        let mut screen_row = 0;
-        let mut buffer_line = self.top_line;
-        let mut skip_wrapped_rows = self.top_line_offset;
-
-        while screen_row < text_rows {
-            if buffer_line <= buffer.line_count() {
-                if let Some(line) = buffer.line(buffer_line) {
-                    // Expand and wrap the line
-                    let wrapped = self.expand_and_wrap_line(line.content(), cols);
-
-                    // Skip wrapped rows if we're starting mid-line
-                    for wrapped_row in wrapped.iter() {
-                        if skip_wrapped_rows > 0 {
-                            skip_wrapped_rows -= 1;
-                            continue;
-                        }
-                        if screen_row >= text_rows {
-                            break;
-                        }
-                        self.rows[screen_row].set(wrapped_row);
-                        screen_row += 1;
-                    }
-                    buffer_line += 1;
-                } else {
-                    self.rows[screen_row].set("~");
-                    screen_row += 1;
-                    buffer_line += 1;
+    /// `f` of the kept row starts of `text`, `cols` wide, worked out now
+    /// if they are not kept yet; `None` for a line that is not a long line
+    /// of the buffer.
+    fn with_row_starts<R>(
+        &self,
+        text: Text<'_>,
+        cols: usize,
+        f: impl FnOnce(&RowStarts) -> R,
+    ) -> Option<R> {
+        let (stamp, n) = text.key?;
+        if text.content.len() < LONG {
+            return None;
+        }
+        let key = (stamp, n, cols.max(1), self.tabstop);
+        let mut kept = self.row_starts.borrow_mut();
+        if kept.as_ref().is_none_or(|r| r.key != key) {
+            let mut starts = vec![(0, 0)];
+            let mut rows = 1;
+            for cell in self.cells(text.content, cols, (0, 0)) {
+                if cell.col == 0 && cell.byte >= starts[starts.len() - 1].0 + SPACING {
+                    starts.push((cell.byte, cell.row));
                 }
+                rows = cell.row + 1;
+            }
+            *kept = Some(RowStarts { key, starts, rows });
+        }
+        kept.as_ref().map(f)
+    }
+
+    /// The number of rows a line takes, `cols` wide -- or `cap`, if it
+    /// takes at least that many: counting stops there.
+    pub fn rows<'a>(&self, text: impl Into<Text<'a>>, cols: usize, cap: usize) -> usize {
+        let text = text.into();
+        // Every row, of a long line: from what is kept.
+        if cap == usize::MAX {
+            if let Some(rows) = self.with_row_starts(text, cols, |r| r.rows) {
+                return rows;
+            }
+        }
+        let mut rows = 1;
+        for cell in self.cells(text.content, cols, (0, 0)) {
+            rows = cell.row + 1;
+            if rows >= cap {
+                return cap;
+            }
+        }
+        rows
+    }
+
+    /// Where byte offset `byte` of a line lands, `cols` wide: its row and
+    /// column.  Past the last character, the place after it -- the start of
+    /// the next row if the last row is full.
+    pub fn place<'a>(&self, text: impl Into<Text<'a>>, cols: usize, byte: usize) -> (usize, usize) {
+        let text = text.into();
+        let from = self.start(text, cols, |&(b, _)| b <= byte);
+        let mut end = (from.1, 0);
+        for cell in self.cells(text.content, cols, from) {
+            if cell.byte >= byte {
+                return (cell.row, cell.col);
+            }
+            end = (cell.row, cell.col + cell.width);
+        }
+        if end.1 >= cols.max(1) {
+            (end.0 + 1, 0)
+        } else {
+            end
+        }
+    }
+
+    /// Rows `skip..skip + take` of a line, `cols` wide, as drawn: tabs as
+    /// spaces, controls in caret notation.  An empty line is one empty row.
+    pub fn draw<'a>(
+        &self,
+        text: impl Into<Text<'a>>,
+        cols: usize,
+        skip: usize,
+        take: usize,
+    ) -> Vec<String> {
+        let text = text.into();
+        let mut rows: Vec<String> = Vec::new();
+        if skip == 0 && take > 0 {
+            rows.push(String::new());
+        }
+        let from = self.start(text, cols, |&(_, r)| r <= skip);
+        for cell in self.cells(text.content, cols, from) {
+            if cell.row < skip {
+                continue;
+            }
+            let at = cell.row - skip;
+            if at >= take {
+                break;
+            }
+            while rows.len() <= at {
+                rows.push(String::new());
+            }
+            push_glyph(&mut rows[at], cell.ch, cell.col, self.tabstop);
+        }
+        rows
+    }
+
+    /// The last line that starts on the screen when it shows from row
+    /// `offset` of line `top`, lines laid out `cols` wide.  A line that
+    /// starts on the last row counts, though it goes on below.
+    pub fn bottom_from(&self, buffer: &Buffer, top: usize, offset: usize, cols: usize) -> usize {
+        let rows = self.text_rows().max(1);
+        let last = buffer.line_count().max(1);
+        let top = top.clamp(1, last);
+        let text = |n: usize| Text::of(buffer, n);
+        let mut used = self
+            .rows(text(top), cols, rows + offset)
+            .saturating_sub(offset);
+        let mut bottom = top;
+        while used < rows && bottom < last {
+            bottom += 1;
+            used += self.rows(text(bottom), cols, rows);
+        }
+        bottom
+    }
+
+    /// The last line that starts on the screen as it stands.
+    pub fn bottom_line(&self, buffer: &Buffer, cols: usize) -> usize {
+        self.bottom_from(buffer, self.top_line, self.top_line_offset, cols)
+    }
+
+    /// The highest top line from which line `line` is still whole on the
+    /// screen: lines before it fill what rows it leaves.
+    pub fn top_ending_with(&self, buffer: &Buffer, line: usize, cols: usize) -> usize {
+        let rows = self.text_rows().max(1);
+        let text = |n: usize| Text::of(buffer, n);
+        let mut used = self.rows(text(line), cols, rows);
+        let mut top = line.max(1);
+        while top > 1 {
+            let r = self.rows(text(top - 1), cols, rows + 1);
+            if used + r > rows {
+                break;
+            }
+            used += r;
+            top -= 1;
+        }
+        top
+    }
+
+    /// Scroll so the cursor at `pos` shows, lines laid out `cols` wide.
+    ///
+    /// A cursor above the screen starts it: its line from the top, or, if
+    /// that line is taller than the screen, from the cursor's row.  A cursor
+    /// below the screen ends it, on the last row.  Rows are counted only as
+    /// far as a screenful, so the cost is the screen, not the lines.
+    pub fn scroll_to(&mut self, buffer: &Buffer, pos: Position, cols: usize) {
+        let rows = self.text_rows();
+        if rows == 0 || cols == 0 {
+            return;
+        }
+        let text = |n: usize| Text::of(buffer, n);
+        let (cursor_row, _) = self.place(text(pos.line), cols, pos.column);
+
+        if pos.line < self.top_line
+            || (pos.line == self.top_line && cursor_row < self.top_line_offset)
+        {
+            self.top_line = pos.line.max(1);
+            self.top_line_offset = if cursor_row < rows { 0 } else { cursor_row };
+            return;
+        }
+
+        // The cursor's row on the screen as it stands.
+        let mut above = 0;
+        let mut n = self.top_line;
+        while n < pos.line && above < rows {
+            let r = self.rows(text(n), cols, rows + 1);
+            above += if n == self.top_line {
+                r.saturating_sub(self.top_line_offset)
             } else {
-                // Past end of buffer - show tilde
-                self.rows[screen_row].set("~");
-                screen_row += 1;
-                buffer_line += 1;
-            }
+                r
+            };
+            n += 1;
         }
-    }
-
-    /// Render the screen to the terminal.
-    pub fn render(&mut self, _terminal: &Terminal, cursor_row: u16, cursor_col: u16) -> Result<()> {
-        let mut output = String::new();
-
-        // Hide cursor during update
-        output.push_str("\x1b[?25l");
-
-        // Update dirty rows
-        for (row_idx, row) in self.rows.iter_mut().enumerate() {
-            if row.dirty {
-                // Move to row
-                output.push_str(&format!("\x1b[{};1H", row_idx + 1));
-                // Clear line
-                output.push_str("\x1b[K");
-                // Write content
-                output.push_str(&row.content);
-                row.dirty = false;
-            }
+        let at = if pos.line == self.top_line {
+            cursor_row - self.top_line_offset
+        } else {
+            above + cursor_row
+        };
+        if n == pos.line && at < rows {
+            return;
         }
 
-        // Draw status line (last row)
-        let status_row = self.size.rows;
-        output.push_str(&format!("\x1b[{};1H", status_row));
-        output.push_str("\x1b[K");
-        if !self.message.is_empty() {
-            // Truncate message to fit (using UTF-8 safe truncation)
-            let max_len = self.size.cols as usize;
-            let msg = truncate_to_width(&self.message, max_len, self.tabstop);
-            output.push_str(&msg);
+        // Below the screen: the cursor's row is the last.
+        let mut need = cursor_row + 1;
+        if need >= rows {
+            self.top_line = pos.line.max(1);
+            self.top_line_offset = need - rows;
+            return;
         }
-
-        // Position cursor
-        output.push_str(&format!("\x1b[{};{}H", cursor_row, cursor_col));
-
-        // Show cursor
-        output.push_str("\x1b[?25h");
-
-        // Write all at once
-        let mut stdout = io::stdout();
-        stdout.write_all(output.as_bytes())?;
-        stdout.flush()?;
-
-        Ok(())
-    }
-
-    /// Render a full refresh (all lines).
-    pub fn render_full(
-        &mut self,
-        terminal: &Terminal,
-        cursor_row: u16,
-        cursor_col: u16,
-    ) -> Result<()> {
-        self.mark_all_dirty();
-        self.render(terminal, cursor_row, cursor_col)
-    }
-
-    /// Calculate display column from buffer column (handling tabs).
-    pub fn buffer_col_to_display_col(&self, line: &str, buffer_col: usize) -> usize {
-        let mut display_col = 0;
-        let mut byte_pos = 0;
-
-        for c in line.chars() {
-            if byte_pos >= buffer_col {
+        let mut top = pos.line;
+        let mut offset = 0;
+        while need < rows && top > 1 {
+            let prev = top - 1;
+            let r = self.rows(text(prev), cols, rows + 1);
+            top = prev;
+            if need + r <= rows {
+                need += r;
+            } else {
+                // Only the end of this line shows.
+                offset = self.rows(text(prev), cols, usize::MAX) - (rows - need);
                 break;
             }
-            display_col += char_width(c, display_col, self.tabstop);
-            byte_pos += c.len_utf8();
         }
-
-        display_col
-    }
-
-    /// Calculate buffer column from display column.
-    pub fn display_col_to_buffer_col(&self, line: &str, display_col: usize) -> usize {
-        let mut current_display = 0;
-        let mut byte_pos = 0;
-
-        for c in line.chars() {
-            if current_display >= display_col {
-                break;
-            }
-            current_display += char_width(c, current_display, self.tabstop);
-            byte_pos += c.len_utf8();
-        }
-
-        byte_pos
+        self.top_line = top.max(1);
+        self.top_line_offset = offset;
     }
 }
 
@@ -461,91 +412,124 @@ impl Default for Screen {
 mod tests {
     use super::*;
 
-    #[test]
-    fn test_expand_line_simple() {
-        let screen = Screen::new(TerminalSize { rows: 24, cols: 80 });
-        let result = screen.expand_line("hello", 80);
-        assert_eq!(result, "hello");
+    fn screen(rows: u16, cols: u16) -> Screen {
+        Screen::new(TerminalSize { rows, cols })
     }
 
     #[test]
-    fn test_expand_line_tabs() {
-        let screen = Screen::new(TerminalSize { rows: 24, cols: 80 });
-        let result = screen.expand_line("a\tb", 80);
-        // Default tabstop is 8, so 'a' at col 0, tab fills cols 1-7, 'b' at col 8
-        assert_eq!(result, "a       b");
+    fn test_draw_short_and_empty_lines() {
+        let s = screen(24, 80);
+        assert_eq!(s.draw("hello", 80, 0, 5), ["hello"]);
+        assert_eq!(s.draw("", 80, 0, 5), [""]);
+        assert_eq!(s.draw("a\tb", 80, 0, 5), ["a       b"]);
     }
 
     #[test]
-    fn test_buffer_col_to_display_col() {
-        let screen = Screen::new(TerminalSize { rows: 24, cols: 80 });
-        // "a\tb" - 'a' is at buffer col 0, '\t' at 1, 'b' at 2
-        let display = screen.buffer_col_to_display_col("a\tb", 2);
-        // After 'a' (1 col) and tab (7 cols to reach col 8), we're at display col 8
-        assert_eq!(display, 8);
+    fn test_draw_wraps_and_takes_only_the_rows_asked() {
+        let s = screen(24, 10);
+        let line = "this is a very long line that should wrap";
+        assert_eq!(s.draw(line, 10, 0, 2), ["this is a ", "very long "]);
+        assert_eq!(s.draw(line, 10, 1, 1), ["very long "]);
+        assert_eq!(s.rows(line, 10, usize::MAX), 5);
+        assert_eq!(s.rows(line, 10, 3), 3);
     }
 
     #[test]
-    fn test_scroll_to_line() {
-        use crate::buffer::Buffer;
+    fn test_a_glyph_that_does_not_fit_goes_to_the_next_row() {
+        let s = screen(24, 10);
+        // ^A takes two columns: it does not fit in the last one.
+        let line = "abcdefghi\x01";
+        assert_eq!(s.draw(line, 10, 0, 5), ["abcdefghi", "^A"]);
+        assert_eq!(s.place(line, 10, 9), (1, 0));
+        // A tab at a row's start is a full tab stop.
+        assert_eq!(s.draw("ab\tcd\tef", 10, 0, 5), ["ab      cd", "        ef"]);
+    }
 
-        let mut screen = Screen::new(TerminalSize { rows: 10, cols: 80 });
-        // text_rows = 9 (minus status line)
+    #[test]
+    fn test_place_of_characters_and_the_end() {
+        let s = screen(24, 4);
+        assert_eq!(s.place("a\tb", 80, 2), (0, 8));
+        assert_eq!(s.place("abcdef", 4, 5), (1, 1));
+        // After a full last row: the start of the next.
+        assert_eq!(s.place("abcd", 4, 4), (1, 0));
+        assert_eq!(s.place("", 4, 0), (0, 0));
+    }
 
-        // Create a buffer with 100 lines
-        let mut lines = String::new();
-        for i in 1..=100 {
-            if i > 1 {
-                lines.push('\n');
-            }
-            lines.push_str(&format!("Line {}", i));
+    fn numbered(n: usize) -> Buffer {
+        let text: String = (1..=n).map(|i| format!("Line {i}\n")).collect();
+        Buffer::from_text(&text)
+    }
+
+    #[test]
+    fn test_scroll_to_follows_the_cursor() {
+        // 9 text rows.
+        let mut s = screen(10, 80);
+        let b = numbered(100);
+        s.scroll_to(&b, Position::new(5, 0), 80);
+        assert_eq!(s.top_line(), 1);
+        s.scroll_to(&b, Position::new(15, 0), 80);
+        assert_eq!(s.top_line(), 7);
+        s.scroll_to(&b, Position::new(3, 0), 80);
+        assert_eq!(s.top_line(), 3);
+    }
+
+    #[test]
+    fn test_scroll_to_a_cursor_deep_in_a_tall_line() {
+        // 4 text rows, 10 columns: the line takes 100 rows.
+        let mut s = screen(5, 10);
+        let b = Buffer::from_text(&format!("x\n{}\n", "a".repeat(1000)));
+        s.scroll_to(&b, Position::new(2, 555), 10);
+        assert_eq!((s.top_line(), s.top_line_offset()), (2, 52));
+        // Back up the line, above the screen: the cursor's row starts it.
+        s.scroll_to(&b, Position::new(2, 105), 10);
+        assert_eq!((s.top_line(), s.top_line_offset()), (2, 10));
+        // Near its start: the line from its start.
+        s.scroll_to(&b, Position::new(2, 5), 10);
+        assert_eq!((s.top_line(), s.top_line_offset()), (2, 0));
+    }
+
+    #[test]
+    fn test_scroll_to_shows_the_end_of_a_tall_line_above() {
+        // 4 text rows; line 1 takes 10 rows, the cursor is on line 2.
+        let mut s = screen(5, 10);
+        let b = Buffer::from_text(&format!("{}\ny\n", "a".repeat(100)));
+        s.scroll_to(&b, Position::new(2, 0), 10);
+        assert_eq!((s.top_line(), s.top_line_offset()), (1, 7));
+    }
+
+    /// What is worked out from kept row starts is what a walk from the
+    /// line's start gives, and an edit of the line is not answered from
+    /// starts kept for the text before it.
+    #[test]
+    fn test_kept_row_starts_agree_with_a_walk_from_the_start() {
+        let s = screen(24, 13);
+        let piece = "ab\tc\u{1}\u{4e2d}d \u{e9}xyz\t";
+        let line = piece.repeat(4000);
+        let mut b = Buffer::from_text(&format!("{line}\n"));
+        let keyed = Text::of(&b, 1);
+        let rows = s.rows(line.as_str(), 13, usize::MAX);
+        assert_eq!(s.rows(keyed, 13, usize::MAX), rows);
+        let bytes: Vec<usize> = line.char_indices().map(|(i, _)| i).step_by(997).collect();
+        for &at in bytes.iter().chain([line.len()].iter()) {
+            assert_eq!(
+                s.place(keyed, 13, at),
+                s.place(line.as_str(), 13, at),
+                "byte {at}"
+            );
         }
-        let buffer = Buffer::from_text(&lines);
-
-        // Line 5 should be visible without scrolling
-        screen.scroll_to_line(5, &buffer);
-        assert_eq!(screen.top_line(), 1);
-
-        // Line 15 requires scrolling
-        screen.scroll_to_line(15, &buffer);
-        assert_eq!(screen.top_line(), 7); // 15 - 9 + 1 = 7
-    }
-
-    #[test]
-    fn test_expand_and_wrap_line_short() {
-        let screen = Screen::new(TerminalSize { rows: 24, cols: 80 });
-        let wrapped = screen.expand_and_wrap_line("hello", 80);
-        assert_eq!(wrapped.len(), 1);
-        assert_eq!(wrapped[0], "hello");
-    }
-
-    #[test]
-    fn test_expand_and_wrap_line_long() {
-        let screen = Screen::new(TerminalSize { rows: 24, cols: 10 });
-        let long_line = "this is a very long line that should wrap";
-        let wrapped = screen.expand_and_wrap_line(long_line, 10);
-        // Should wrap into multiple rows
-        assert!(wrapped.len() > 1);
-        // First row should be 10 chars
-        assert_eq!(wrapped[0], "this is a ");
-        assert_eq!(wrapped[1], "very long ");
-    }
-
-    #[test]
-    fn test_expand_and_wrap_line_with_tabs() {
-        let screen = Screen::new(TerminalSize { rows: 24, cols: 10 });
-        let line_with_tabs = "ab\tcd\tef";
-        let wrapped = screen.expand_and_wrap_line(line_with_tabs, 10);
-        // Tab at position 2 expands to 6 spaces (to column 8)
-        // So: "ab      cd" (10 chars) wraps, then tab after "cd" continues
-        assert!(wrapped.len() >= 2);
-    }
-
-    #[test]
-    fn test_expand_and_wrap_empty_line() {
-        let screen = Screen::new(TerminalSize { rows: 24, cols: 80 });
-        let wrapped = screen.expand_and_wrap_line("", 80);
-        assert_eq!(wrapped.len(), 1);
-        assert_eq!(wrapped[0], "");
+        for skip in (0..rows).step_by(331) {
+            assert_eq!(
+                s.draw(keyed, 13, skip, 5),
+                s.draw(line.as_str(), 13, skip, 5),
+                "row {skip}"
+            );
+        }
+        // An edit: the first character goes, and every row after moves.
+        b.set_cursor(Position::new(1, 0));
+        b.delete_char();
+        let edited = &line[1..];
+        let at = edited.len() / 2;
+        let at = (at..).find(|&i| edited.is_char_boundary(i)).unwrap();
+        assert_eq!(s.place(Text::of(&b, 1), 13, at), s.place(edited, 13, at));
     }
 }

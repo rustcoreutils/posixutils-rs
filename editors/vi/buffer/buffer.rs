@@ -62,6 +62,8 @@ pub struct Buffer {
     /// Changes made to the lines so far, recorded or not: what has changed
     /// since some moment is the difference.
     changes: u64,
+    /// The identity of the text as it stands ([`Buffer::stamp`]).
+    stamp: u64,
     /// The marks `a`-`z`, then the previous-context mark (`'`/`` ` ``).
     marks: [Option<Anchor>; MARK_SLOTS],
     /// Positions held for callers ([`Buffer::hold`]), a stack.
@@ -72,6 +74,13 @@ pub struct Buffer {
     gone: Option<HashSet<LineId>>,
     /// The undo journal.
     history: History,
+}
+
+/// Where [`Buffer::stamp`] values come from: one count for every buffer.
+static STAMPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn next_stamp() -> u64 {
+    STAMPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 
 /// Slots in the mark table: `a`-`z`, then the previous-context mark.
@@ -139,6 +148,7 @@ impl Buffer {
             cursor: Position::start(),
             modified: false,
             changes: 0,
+            stamp: next_stamp(),
             marks: [None; MARK_SLOTS],
             held: Vec::new(),
             gone: None,
@@ -191,6 +201,7 @@ impl Buffer {
         let removed = self.lines.splice(at, end, new);
         let added = self.lines.len() + removed.len() - before;
         self.changes += 1;
+        self.stamp = next_stamp();
         if let Some(gone) = &mut self.gone {
             for e in self.lines.range(at, at + added) {
                 gone.remove(&e.id);
@@ -263,6 +274,7 @@ impl Buffer {
         let line = &mut self.lines.get_mut(idx)?.line;
         let result = f(line);
         self.changes += 1;
+        self.stamp = next_stamp();
         match before {
             // Nothing changed: not a change, for `u` or for the file.  A
             // record made first would have cleared the redo list.
@@ -590,6 +602,12 @@ impl Buffer {
     /// Changes made to the lines so far.
     pub fn changes(&self) -> u64 {
         self.changes
+    }
+
+    /// An identity of the text as it stands: no two states of any buffer
+    /// share one, so what is worked out from the text can be kept under it.
+    pub fn stamp(&self) -> u64 {
+        self.stamp
     }
 
     /// Mark buffer as saved.

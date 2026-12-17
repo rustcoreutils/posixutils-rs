@@ -31,7 +31,7 @@ use crate::options::Options;
 use crate::register::{RegisterContent, Registers};
 use crate::search::{SearchDirection, SearchState, SubstituteConfig, Substitutor};
 use crate::shell::ShellExecutor;
-use crate::ui::{Screen, Terminal, TerminalSize};
+use crate::ui::{Screen, Terminal, TerminalSize, Text};
 use crate::undo::GroupKind;
 use std::path::{Path, PathBuf};
 
@@ -405,6 +405,9 @@ impl Drop for Editor {
         }
     }
 }
+
+/// Width of a line number and the blanks after it ("%6d  ").
+const LINE_NUMBER_WIDTH: usize = 8;
 
 impl Editor {
     /// Create a new editor.
@@ -1326,11 +1329,12 @@ impl Editor {
         while !self.should_quit && !self.ex_standalone_mode {
             // Keys already waiting -- pasted text, a map's expansion -- are
             // acted on before the screen is drawn again: drawn once when
-            // they run out, not once for each.
+            // they run out, not once for each.  Output is shown all the
+            // same, as the next key is the one that dismisses it.
             let waiting = reader.has_buffered()
                 || self.input.has_queued()
                 || crate::input::lines::input_ready(0);
-            if !waiting {
+            if !waiting || self.output_due() {
                 self.refresh_screen()?;
             }
 
@@ -1591,6 +1595,10 @@ impl Editor {
                     self.command_serial += 1;
                 }
             }
+            // Where the display is follows the cursor every key, drawn or
+            // not -- typed ahead, pasted or from a map: `H`, `^F` and the
+            // rest read it.
+            self.follow_cursor();
             let result = match &self.mode {
                 Mode::Command => self.handle_command_key(q.key),
                 Mode::Insert(_) | Mode::Replace | Mode::Open => self.handle_insert_key(q.key),
@@ -3148,15 +3156,12 @@ impl Editor {
     /// Shared so the operator form (`dH`, `dL`) dispatches the same way as
     /// the bare form.
     fn screen_relative_line(&self, which: char, count: usize) -> usize {
-        let top = self.screen.top_line();
-        let rows = self.terminal.size().rows as usize;
+        let (top, bottom) = self.displayed();
         let target = match which {
             'H' => top.saturating_add(count.saturating_sub(1)),
-            'M' => top + rows / 2,
-            // -2 for the status line, `count` lines up from the bottom.
-            _ => (top + rows.saturating_sub(2))
-                .saturating_sub(count.saturating_sub(1))
-                .max(top),
+            'M' => top + (bottom - top) / 2,
+            // `count` lines up from the bottom.
+            _ => bottom.saturating_sub(count.saturating_sub(1)).max(top),
         };
         target.min(self.buffer.line_count()).max(1)
     }
@@ -3337,9 +3342,6 @@ impl Editor {
                 }
                 if let (Some(c), 'f' | 'F' | 't' | 'T') = (cmd.char_arg, cmd.command) {
                     self.last_find = Some(FindCommand::new(cmd.command, c));
-                }
-                if matches!(cmd.command, 'n' | 'N') {
-                    self.screen.scroll_to_line(res.position.line, &self.buffer);
                 }
             }
             Err(e) => {
@@ -5012,7 +5014,6 @@ impl Editor {
         };
 
         self.buffer.set_cursor(pos);
-        self.screen.scroll_to_line(pos.line, &self.buffer);
 
         Ok(())
     }
@@ -5491,77 +5492,45 @@ impl Editor {
         Ok(())
     }
 
-    /// Calculate which screen row the cursor should appear on, accounting for line wrapping.
-    /// Returns the screen row (1-indexed) or 0 if the cursor is not visible.
-    fn calculate_cursor_screen_row(
-        &self,
-        cursor_line: usize,
-        cursor_col: usize,
-        top_line: usize,
-        top_offset: usize,
-        max_rows: usize,
-        cols: usize,
-    ) -> usize {
-        if cursor_line < top_line {
-            return 0; // Cursor is above visible area
-        }
-
-        let mut screen_row = 1; // 1-indexed
-        let mut buffer_line = top_line;
-        let mut skip_wrapped_rows = top_offset;
-
-        // Walk through buffer lines until we reach the cursor line
-        while buffer_line < cursor_line && screen_row <= max_rows {
-            if let Some(line) = self.buffer.line(buffer_line) {
-                let wrapped = self.screen.expand_and_wrap_line(line.content(), cols);
-
-                // Skip wrapped rows from top_offset for the first line
-                if buffer_line == top_line && skip_wrapped_rows > 0 {
-                    let visible_rows = wrapped.len().saturating_sub(skip_wrapped_rows);
-                    screen_row += visible_rows;
-                    skip_wrapped_rows = 0;
-                } else {
-                    screen_row += wrapped.len();
-                }
-            } else {
-                screen_row += 1;
-            }
-            buffer_line += 1;
-        }
-
-        if buffer_line != cursor_line || screen_row > max_rows {
-            return 0; // Cursor line not reached or off-screen
-        }
-
-        // Now we're at the cursor line - find which wrapped row the cursor is on
-        if let Some(line) = self.buffer.line(cursor_line) {
-            let display_col = self
-                .screen
-                .buffer_col_to_display_col(line.content(), cursor_col);
-            let wrapped_row_index = display_col / cols;
-
-            // If this is the top line, account for offset
-            if cursor_line == top_line {
-                if wrapped_row_index < skip_wrapped_rows {
-                    return 0; // Cursor is in a wrapped row that's scrolled off
-                }
-                screen_row += wrapped_row_index - skip_wrapped_rows;
-            } else {
-                screen_row += wrapped_row_index;
-            }
-        }
-
-        if screen_row > max_rows {
-            0 // Off-screen
+    /// Width of a line on the screen: the terminal's, less the line number.
+    fn text_cols(&self) -> usize {
+        let cols = self.terminal.size().cols as usize;
+        if self.options.number {
+            cols.saturating_sub(LINE_NUMBER_WIDTH)
         } else {
-            screen_row
+            cols
+        }
+    }
+
+    /// Move the display, if need be, so the cursor is on it.
+    fn follow_cursor(&mut self) {
+        self.screen.resize(self.terminal.size());
+        let cursor = self.buffer.cursor();
+        let cols = self.text_cols();
+        self.screen.scroll_to(&self.buffer, cursor, cols);
+    }
+
+    /// Whether the status line `status` holds a message that is shown as
+    /// output instead: one too long for the line, or of more than one line.
+    fn message_is_output(&self, status: &str) -> bool {
+        let room = (self.terminal.size().cols as usize).saturating_sub(1);
+        self.message.is_some()
+            && self.mode != Mode::Ex
+            && (status.contains('\n') || crate::ui::status_text(status, room).2)
+    }
+
+    /// Whether the next refresh shows output: a message shown as output, or
+    /// one that came while output was waiting.
+    fn output_due(&self) -> bool {
+        match (&self.output_shown, &self.message) {
+            (Some(shown), Some(msg)) => *msg != shown.last,
+            (Some(_), None) => false,
+            (None, _) => self.message_is_output(&self.format_status()),
         }
     }
 
     /// Refresh the screen.
     fn refresh_screen(&mut self) -> Result<()> {
-        const LINE_NUMBER_WIDTH: usize = 8; // "%6d  " format
-
         let size = self.terminal.size();
         // Shown output stays until its key is read; a message that comes
         // meanwhile is shown after it.
@@ -5571,22 +5540,13 @@ impl Editor {
                 _ => Ok(()),
             };
         }
-        self.screen.resize(size);
-        self.screen
-            .scroll_to_line(self.buffer.cursor().line, &self.buffer);
+        self.follow_cursor();
+        let height = (size.rows as usize).saturating_sub(1); // Leave room for status
+        let avail_cols = self.text_cols();
+        let cursor = self.buffer.cursor();
 
         self.terminal.hide_cursor()?;
         self.terminal.move_cursor_home()?;
-
-        // Render buffer lines with wrapping
-        let top = self.screen.top_line();
-        let top_offset = self.screen.top_line_offset();
-        let height = (size.rows as usize).saturating_sub(1); // Leave room for status
-        let avail_cols = if self.options.number {
-            (size.cols as usize).saturating_sub(LINE_NUMBER_WIDTH)
-        } else {
-            size.cols as usize
-        };
 
         // Guard against zero or very small terminal width
         if avail_cols == 0 {
@@ -5596,55 +5556,47 @@ impl Editor {
             return Ok(());
         }
 
+        // The lines from the top, each drawn only as far as the rows left;
+        // the cursor's place noted as its line goes by.
+        let top = self.screen.top_line();
+        let mut skip = self.screen.top_line_offset();
         let mut screen_row = 0;
         let mut buffer_line = top;
-        let mut skip_wrapped_rows = top_offset;
-
+        let mut cursor_at = None;
         while screen_row < height {
-            self.terminal.move_cursor((screen_row + 1) as u16, 1)?;
-            self.terminal.clear_line_to_end()?;
-
-            if buffer_line <= self.buffer.line_count() {
-                if let Some(line) = self.buffer.line(buffer_line) {
-                    // Wrap the line
-                    let wrapped = self.screen.expand_and_wrap_line(line.content(), avail_cols);
-
-                    // Skip wrapped rows if we're starting mid-line
-                    for (wrap_idx, wrapped_row) in wrapped.iter().enumerate() {
-                        if skip_wrapped_rows > 0 {
-                            skip_wrapped_rows -= 1;
-                            continue;
-                        }
-                        if screen_row >= height {
-                            break;
-                        }
-
-                        // Move to the correct position
-                        self.terminal.move_cursor((screen_row + 1) as u16, 1)?;
-                        self.terminal.clear_line_to_end()?;
-
-                        // Line number prefix when option set (only on first wrapped row)
-                        if self.options.number && wrap_idx == 0 {
-                            self.terminal.write_str(&format!("{:6}  ", buffer_line))?;
-                        } else if self.options.number {
-                            // Indent continuation lines with same width as line numbers
-                            self.terminal.write_str(&" ".repeat(LINE_NUMBER_WIDTH))?;
-                        }
-
-                        self.terminal.write_str(wrapped_row)?;
-                        screen_row += 1;
-                    }
-                    buffer_line += 1;
-                } else {
-                    self.terminal.write_str("~")?;
-                    screen_row += 1;
-                    buffer_line += 1;
-                }
-            } else {
+            if buffer_line > self.buffer.line_count() {
+                self.terminal.move_cursor((screen_row + 1) as u16, 1)?;
+                self.terminal.clear_line_to_end()?;
                 self.terminal.write_str("~")?;
                 screen_row += 1;
                 buffer_line += 1;
+                continue;
             }
+            if buffer_line == cursor.line {
+                let text = Text::of(&self.buffer, buffer_line);
+                let (row, col) = self.screen.place(text, avail_cols, cursor.column);
+                if row >= skip && row - skip < height - screen_row {
+                    cursor_at = Some((screen_row + row - skip, col));
+                }
+            }
+            let text = Text::of(&self.buffer, buffer_line);
+            let rows = self
+                .screen
+                .draw(text, avail_cols, skip, height - screen_row);
+            for (i, text) in rows.iter().enumerate() {
+                self.terminal.move_cursor((screen_row + 1) as u16, 1)?;
+                self.terminal.clear_line_to_end()?;
+                // The number on the line's first row; its other rows indent.
+                if self.options.number && skip + i == 0 {
+                    self.terminal.write_str(&format!("{:6}  ", buffer_line))?;
+                } else if self.options.number {
+                    self.terminal.write_str(&" ".repeat(LINE_NUMBER_WIDTH))?;
+                }
+                self.terminal.write_str(text)?;
+                screen_row += 1;
+            }
+            skip = 0;
+            buffer_line += 1;
         }
 
         // The status line, as text that cannot reach the terminal as a
@@ -5655,47 +5607,26 @@ impl Editor {
             // The command line shows its end, where the typing is.
             crate::ui::status_text_end(&status, room)
         } else {
-            let (shown, width, cut) = crate::ui::status_text(&status, room);
-            if self.message.is_some() && (cut || status.contains('\n')) {
+            if self.message_is_output(&status) {
                 return self.show_output(&status, size.rows);
             }
+            let (shown, width, _) = crate::ui::status_text(&status, room);
             (shown, width)
         };
         self.terminal.move_cursor(size.rows, 1)?;
         self.terminal.clear_line_to_end()?;
         self.terminal.write_str(&shown)?;
 
-        // Position cursor
-        let cursor = self.buffer.cursor();
-
-        // Calculate the actual screen row considering line wrapping
-        let display_line = self.calculate_cursor_screen_row(
-            cursor.line,
-            cursor.column,
-            top,
-            top_offset,
-            height,
-            avail_cols,
-        ) as u16;
-
-        let cursor_line_content = self
-            .buffer
-            .line(cursor.line)
-            .map(|l| l.content())
-            .unwrap_or("");
-        let display_col_in_line = self
-            .screen
-            .buffer_col_to_display_col(cursor_line_content, cursor.column);
-
-        // Which wrapped row of the cursor's line are we on?
-        let display_col_in_wrapped_row = display_col_in_line % avail_cols;
-
-        // Add 1 for 1-indexed and add line number width if needed
-        let display_col = if self.options.number {
-            (display_col_in_wrapped_row + 1 + LINE_NUMBER_WIDTH) as u16
+        // The cursor where its character was drawn (1-indexed), past any
+        // line number.
+        let (row, col) = cursor_at.unwrap_or((0, 0));
+        let display_line = (row + 1) as u16;
+        let number_width = if self.options.number {
+            LINE_NUMBER_WIDTH
         } else {
-            (display_col_in_wrapped_row + 1) as u16
+            0
         };
+        let display_col = (col + 1 + number_width) as u16;
 
         if self.mode == Mode::Ex {
             // At the end of the command line as drawn.
@@ -5854,9 +5785,14 @@ impl Editor {
     /// The lines the display shows, first and last, counted as whole
     /// buffer lines.
     fn displayed(&self) -> (usize, usize) {
-        let top = self.screen.top_line();
-        let rows = self.screen.text_rows().max(1);
-        (top, (top + rows - 1).min(self.buffer.line_count().max(1)))
+        let top = self.screen.top_line().min(self.buffer.line_count().max(1));
+        (top, self.screen.bottom_line(&self.buffer, self.text_cols()))
+    }
+
+    /// The last line shown from top line `top`.
+    fn bottom_from(&self, top: usize) -> usize {
+        self.screen
+            .bottom_from(&self.buffer, top, 0, self.text_cols())
     }
 
     /// Show the display from line `top`, and put the cursor on `line`, at
@@ -5867,23 +5803,56 @@ impl Editor {
         self.buffer.move_to_first_non_blank();
     }
 
-    /// Page backwards (`[count] ^B`): the display moves back `count` times
-    /// (window - 2) lines -- to end before its first line if the window is
-    /// under 3 -- and the cursor by the lines newly shown, or to the last
-    /// line shown if none of the old ones remain.
+    /// The top line one page back from top line `top`: (window - 2) lines
+    /// back -- to end before `top` if the window is under 3 -- but no
+    /// further than keeps the first two lines of the old display on the new
+    /// one, so long lines that wrap leave none unshown between.
+    fn page_back_from(&self, top: usize) -> usize {
+        let cols = self.text_cols();
+        let ending = |line: usize| self.screen.top_ending_with(&self.buffer, line, cols);
+        match self.options.window {
+            _ if top <= 1 => 1,
+            w if w < 3 => ending(top - 1),
+            w => {
+                let keep = (top + 1).min(self.buffer.line_count().max(1));
+                top.saturating_sub(w - 2)
+                    .max(ending(keep).min(top - 1))
+                    .max(1)
+            }
+        }
+    }
+
+    /// The top line one page on from top line `top`: (window - 2) lines on
+    /// -- to begin after the display's last line if the window is under 3
+    /// -- but no further than keeps the last two lines of the old display
+    /// on the new one, so long lines that wrap leave none unshown between.
+    fn page_on_from(&self, top: usize) -> usize {
+        let bottom = self.bottom_from(top);
+        match self.options.window {
+            w if w < 3 => bottom + 1,
+            w => top
+                .saturating_add(w - 2)
+                .min(bottom.saturating_sub(1).max(top + 1)),
+        }
+    }
+
+    /// Page backwards (`[count] ^B`): the display moves back `count` pages
+    /// (see [`Self::page_back_from`]), and the cursor by the lines newly
+    /// shown, or to the last line shown if none of the old ones remain.
     fn page_up(&mut self, count: usize) -> Result<()> {
         let line = self.buffer.cursor().line;
         if line <= 1 {
             return Err(ViError::MotionFailed("Already at first line".to_string()));
         }
         let (top, _) = self.displayed();
-        let rows = self.screen.text_rows().max(1);
-        let back = match self.options.window {
-            w if w < 3 => rows,
-            w => count.saturating_mul(w - 2),
-        };
-        let new_top = top.saturating_sub(back).max(1);
-        let new_bottom = new_top + rows - 1;
+        let mut new_top = top;
+        for _ in 0..count.max(1) {
+            if new_top <= 1 {
+                break;
+            }
+            new_top = self.page_back_from(new_top);
+        }
+        let new_bottom = self.bottom_from(new_top);
         let shown = top - new_top;
         // Nowhere further to show: the cursor goes as far as it can.
         let line = if shown == 0 {
@@ -5897,11 +5866,10 @@ impl Editor {
         Ok(())
     }
 
-    /// Page forward (`[count] ^F`): the display moves on `count` times
-    /// (window - 2) lines -- to begin after its last line if the window is
-    /// under 3 -- keeping the buffer's last line on it, and the cursor by
-    /// the lines newly shown, or to the first line shown if none of the old
-    /// ones remain.
+    /// Page forward (`[count] ^F`): the display moves on `count` pages
+    /// (see [`Self::page_on_from`]), keeping the buffer's last line on it,
+    /// and the cursor by the lines newly shown, or to the first line shown
+    /// if none of the old ones remain.
     fn page_down(&mut self, count: usize) -> Result<()> {
         let last = self.buffer.line_count();
         let line = self.buffer.cursor().line;
@@ -5909,13 +5877,14 @@ impl Editor {
             return Err(ViError::MotionFailed("Already at last line".to_string()));
         }
         let (top, bottom) = self.displayed();
-        let rows = self.screen.text_rows().max(1);
-        let new_top = match self.options.window {
-            w if w < 3 => bottom + 1,
-            w => top.saturating_add(count.saturating_mul(w - 2)),
+        let mut new_top = top;
+        for _ in 0..count.max(1) {
+            if new_top >= last {
+                break;
+            }
+            new_top = self.page_on_from(new_top).min(last);
         }
-        .min(last);
-        let new_bottom = (new_top + rows - 1).min(last);
+        let new_bottom = self.bottom_from(new_top);
         let shown = new_top - top;
         let line = if shown == 0 {
             new_bottom
@@ -5938,11 +5907,11 @@ impl Editor {
         }
         let n = self.options.scroll.max(1);
         let (top, _) = self.displayed();
-        let rows = self.screen.text_rows().max(1);
         // The display stops once it ends with the last line.
-        let new_top = top
-            .saturating_add(n)
-            .min(last.saturating_sub(rows - 1).max(top));
+        let end = self
+            .screen
+            .top_ending_with(&self.buffer, last, self.text_cols());
+        let new_top = top.saturating_add(n).min(end.max(top));
         self.scroll_to(new_top, line.saturating_add(n).min(last));
         Ok(())
     }

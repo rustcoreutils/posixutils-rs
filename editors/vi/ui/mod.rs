@@ -20,6 +20,6 @@ pub use display::{
     byte_offset_to_display_col, caret_notation, char_width, display_col_to_byte_offset,
     expand_for_display, status_text, status_text_end, string_width, truncate_to_width,
 };
-pub use screen::Screen;
+pub use screen::{Screen, Text};
 pub use status::StatusLine;
 pub use terminal::{install_panic_hook, Terminal, TerminalSize};

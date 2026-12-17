@@ -317,3 +317,43 @@ fn test_scroll_forward_and_back_move_the_display() {
     e.execute_keys("\x15");
     assert_eq!((e.get_top_line(), e.get_cursor().line), (6, 6));
 }
+
+/// Keys typed ahead, or a map's, see the display where the cursor has
+/// taken it, though nothing was drawn between them.
+#[test]
+fn test_keys_typed_ahead_see_where_the_display_is() {
+    // 23 text rows: after G the display is lines 78 to 100.
+    assert_eq!(at(&numbered(100), "GH").0, 78);
+    assert_eq!(at(&numbered(100), "GM").0, 89);
+    assert_eq!(at(&numbered(100), "GL").0, 100);
+    let mut e = Editor::new_headless();
+    e.set_buffer_text(&numbered(100));
+    e.execute_keys("G\x02");
+    assert_eq!((e.get_top_line(), e.get_cursor().line), (57, 79));
+}
+
+/// A display left below the end of a buffer that shrank is not paged from:
+/// the cursor brings it back first.
+#[test]
+fn test_paging_after_the_buffer_shrinks_under_the_display() {
+    let mut e = Editor::new_headless();
+    e.set_buffer_text(&numbered(100));
+    e.execute_keys("\x06\x06");
+    assert_eq!(e.get_top_line(), 43);
+    e.execute_keys(":1,60d\r\x06");
+    assert_eq!((e.get_top_line(), e.get_cursor().line), (22, 22));
+}
+
+/// Lines that wrap fill the screen with fewer lines: `L` is the last line
+/// that starts on it, and ^F leaves none unshown.
+#[test]
+fn test_paging_over_lines_that_wrap() {
+    // Lines 1 to 5 take five rows each: lines 1 to 5 start on the screen.
+    let long = format!("{}\n", "x".repeat(400));
+    let text = long.repeat(5) + &numbered(20);
+    assert_eq!(at(&text, "L").0, 5);
+    let mut e = Editor::new_headless();
+    e.set_buffer_text(&text);
+    e.execute_keys("\x06");
+    assert_eq!((e.get_top_line(), e.get_cursor().line), (4, 4));
+}

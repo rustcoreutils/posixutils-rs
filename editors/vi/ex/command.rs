@@ -10,7 +10,6 @@
 //! Ex command definitions.
 
 use super::address::{Address, AddressRange};
-use crate::error::{Result, ViError};
 
 /// `<control>-V`, which quotes the next character in a `map`, `unmap`,
 /// `abbreviate` or `unabbreviate` argument.
@@ -349,44 +348,9 @@ pub struct SubstituteFlags {
     pub global: bool,
     /// Confirm each substitution.
     pub confirm: bool,
-    /// Print lines after substitution.
-    pub print: bool,
-    /// Count matches (don't substitute).
-    pub count: bool,
-    /// Case insensitive.
-    pub ignore_case: bool,
-    /// `l` -- print changed lines in unambiguous (list) form.
-    pub list: bool,
-    /// `#` -- print changed lines with line numbers.
-    pub number: bool,
     /// Trailing numeric count: operate on that many lines starting at the last
     /// line of the address range (POSIX ex `substitute` synopsis).
     pub line_count: Option<usize>,
-}
-
-impl SubstituteFlags {
-    /// Parse flags from a string; a flag it does not know is an error.
-    pub fn parse(s: &str) -> Result<Self> {
-        let mut flags = Self::default();
-        for c in s.chars() {
-            match c {
-                'g' => flags.global = true,
-                'c' => flags.confirm = true,
-                'p' => flags.print = true,
-                'n' => flags.count = true,
-                'i' | 'I' => flags.ignore_case = true,
-                'l' => flags.list = true,
-                '#' => flags.number = true,
-                ' ' | '\t' => {}
-                _ => {
-                    return Err(ViError::InvalidCommand(format!(
-                        "unknown substitute flag: {c}"
-                    )))
-                }
-            }
-        }
-        Ok(flags)
-    }
 }
 
 /// Which map table a command addresses. Defined beside the tables themselves,
@@ -421,14 +385,6 @@ pub enum ExResult {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn test_substitute_flags() {
-        let flags = SubstituteFlags::parse("gc").unwrap();
-        assert!(flags.global);
-        assert!(flags.confirm);
-        assert!(!flags.print);
-    }
 
     /// The terminator goes; a `^V`-escaped carriage return stays, because it is
     /// part of the argument. `map Q :wq^V^M` is the case that matters, and

@@ -514,14 +514,6 @@ pub struct SubstituteConfig<'a> {
     pub global: bool,
     /// `c` -- confirm each substitution.
     pub confirm: bool,
-    /// `p` -- print each changed line.
-    pub print: bool,
-    /// `l` -- print each changed line in unambiguous (`list`) form.
-    pub list: bool,
-    /// `#` -- print each changed line with its line number.
-    pub number: bool,
-    /// `n` -- report the match count without substituting.
-    pub count_only: bool,
     /// The `ignorecase` edit option.
     pub ignorecase: bool,
     /// The `magic` edit option.
@@ -538,10 +530,6 @@ impl<'a> SubstituteConfig<'a> {
             replacement,
             global: false,
             confirm: false,
-            print: false,
-            list: false,
-            number: false,
-            count_only: false,
             ignorecase: false,
             magic: true,
             prev_replacement: "",
@@ -551,12 +539,6 @@ impl<'a> SubstituteConfig<'a> {
     /// Substitute every match on the line (`g`).
     pub fn with_global(mut self, v: bool) -> Self {
         self.global = v;
-        self
-    }
-
-    /// Report the match count without substituting (`n`).
-    pub fn with_count_only(mut self, v: bool) -> Self {
-        self.count_only = v;
         self
     }
 
@@ -576,14 +558,6 @@ pub struct Substitutor {
     global: bool,
     /// Confirm flag.
     confirm: bool,
-    /// Print flag.
-    print: bool,
-    /// List flag (`l`).
-    list: bool,
-    /// Number flag (`#`).
-    number: bool,
-    /// Count flag (count matches, don't substitute).
-    count_only: bool,
     /// Previous replacement, for `~`.
     prev_replacement: String,
     /// The `magic` edit option, for the replacement's `&` and `~`.
@@ -602,10 +576,6 @@ impl Substitutor {
             replacement: cfg.replacement.to_string(),
             global: cfg.global,
             confirm: cfg.confirm,
-            print: cfg.print,
-            list: cfg.list,
-            number: cfg.number,
-            count_only: cfg.count_only,
             prev_replacement: cfg.prev_replacement.to_string(),
             magic: cfg.magic,
         })
@@ -615,11 +585,6 @@ impl Substitutor {
     /// number of substitutions.  A line nothing changes is `line` itself,
     /// borrowed: `:%s` on a large buffer copies only the lines it changes.
     pub fn substitute_line<'a>(&self, line: &'a str) -> (Cow<'a, str>, usize) {
-        if self.count_only {
-            let count = self.regex.find_iter(line).len();
-            return (Cow::Borrowed(line), count);
-        }
-
         let mut result = String::new();
         let mut last_end = 0usize;
         let mut pos = 0usize;
@@ -669,21 +634,6 @@ impl Substitutor {
     /// Check if confirm mode is on.
     pub fn needs_confirm(&self) -> bool {
         self.confirm
-    }
-
-    /// Check if print mode is on.
-    pub fn should_print(&self) -> bool {
-        self.print
-    }
-
-    /// True when the changed line should be shown in `list` (`l`) form.
-    pub fn should_list(&self) -> bool {
-        self.list
-    }
-
-    /// True when the changed line should be shown with its line number (`#`).
-    pub fn should_number(&self) -> bool {
-        self.number
     }
 
     /// Substitute in a single line, asking `confirm` whether to apply each
@@ -744,11 +694,6 @@ impl Substitutor {
         }
         result.push_str(&line[last_end..]);
         (Cow::Owned(result), count)
-    }
-
-    /// Check if count-only mode is on.
-    pub fn is_count_only(&self) -> bool {
-        self.count_only
     }
 }
 
@@ -867,19 +812,6 @@ mod tests {
         let sub = Substitutor::new(SubstituteConfig::new("foo", "bar").with_global(true)).unwrap();
         let (result, count) = sub.substitute_line("foo baz foo");
         assert_eq!(result, "bar baz bar");
-        assert_eq!(count, 2);
-    }
-
-    #[test]
-    fn test_substitute_count_only() {
-        let sub = Substitutor::new(
-            SubstituteConfig::new("foo", "bar")
-                .with_global(true)
-                .with_count_only(true),
-        )
-        .unwrap();
-        let (result, count) = sub.substitute_line("foo baz foo");
-        assert_eq!(result, "foo baz foo"); // Unchanged
         assert_eq!(count, 2);
     }
 

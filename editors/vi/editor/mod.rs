@@ -401,8 +401,6 @@ pub struct Editor {
     /// The last regular expression used anywhere in the editor -- by a search
     /// or by a substitute. An empty `:s//repl/` pattern reuses it.
     last_regex: Option<String>,
-    /// Lines echoed by the most recent substitute's `p`/`l`/`#` flags.
-    substitute_output: Vec<String>,
     /// Text from the previous insert session; a NUL in insert mode re-inserts
     /// it.
     previous_insert: String,
@@ -530,7 +528,6 @@ impl Editor {
             last_find: None,
             last_substitution: None,
             last_regex: None,
-            substitute_output: Vec::new(),
             previous_insert: String::new(),
             last_command: None,
             last_macro_register: None,
@@ -600,7 +597,6 @@ impl Editor {
             last_find: None,
             last_substitution: None,
             last_regex: None,
-            substitute_output: Vec::new(),
             previous_insert: String::new(),
             last_command: None,
             last_macro_register: None,
@@ -673,7 +669,6 @@ impl Editor {
             last_find: None,
             last_substitution: None,
             last_regex: None,
-            substitute_output: Vec::new(),
             previous_insert: String::new(),
             last_command: None,
             last_macro_register: None,
@@ -3968,14 +3963,10 @@ impl Editor {
                 replacement,
                 flags,
             } => {
+                // Its `#`, `l`, `p`, `+` and `-` flags are every command's,
+                // and write the current line afterwards.
                 self.substitute(&range, &pattern, &replacement, &flags)?;
-                // The p/l/# flags echo each changed line.
-                let printed = std::mem::take(&mut self.substitute_output);
-                if printed.is_empty() {
-                    Ok(ExResult::Continue)
-                } else {
-                    Ok(ExResult::CommandOutput(printed))
-                }
+                Ok(ExResult::Continue)
             }
             ExCommand::GotoAddress { range } => {
                 if !self.ex_standalone_mode && !self.ex_by_bar {
@@ -4337,12 +4328,7 @@ impl Editor {
                     .map(|l| l.replacement.clone())
                     .ok_or(ViError::NoPreviousSubstitution)?;
                 self.substitute(&range, &pattern, &replacement, &flags)?;
-                let printed = std::mem::take(&mut self.substitute_output);
-                if printed.is_empty() {
-                    Ok(ExResult::Continue)
-                } else {
-                    Ok(ExResult::CommandOutput(printed))
-                }
+                Ok(ExResult::Continue)
             }
             ExCommand::Tag { tag, force } => {
                 self.goto_tag(&tag, force)?;
@@ -5207,10 +5193,6 @@ impl Editor {
             replacement,
             global: flags.global,
             confirm: flags.confirm,
-            print: flags.print,
-            list: flags.list,
-            number: flags.number,
-            count_only: flags.count,
             ignorecase: self.options.ignorecase,
             magic: self.options.magic,
             prev_replacement: &prev_replacement,
@@ -5228,7 +5210,6 @@ impl Editor {
         // The last line a substitution changed: the current line afterwards,
         // so `1s/a/X/|p` prints the changed line.
         let mut last_changed = None;
-        let mut printed: Vec<String> = Vec::new();
         // `\n` in the replacement inserts lines mid-iteration, so walk the
         // range with an explicit cursor rather than a fixed `for` range.
         let mut line_num = start;
@@ -5239,7 +5220,7 @@ impl Editor {
             self.check_interrupt()?;
             if let Some(line) = self.buffer.line(line_num) {
                 let content = line.content();
-                let (new_content, count) = if sub.needs_confirm() && !sub.is_count_only() {
+                let (new_content, count) = if sub.needs_confirm() {
                     sub.substitute_line_confirmed(content, |line, s, e| {
                         if aborted {
                             return false;
@@ -5262,7 +5243,7 @@ impl Editor {
                     std::borrow::Cow::Borrowed(_) => None,
                 };
 
-                if let Some(new_content) = new_content.filter(|_| !sub.is_count_only()) {
+                if let Some(new_content) = new_content {
                     // A replacement containing `\n` splits the line into
                     // several; the first part stays the same line.
                     if new_content.contains('\n') {
@@ -5285,17 +5266,6 @@ impl Editor {
                     }
                     self.buffer.replace_line(line_num, &new_content)?;
                     last_changed = Some(line_num);
-
-                    // `p`, `l` and `#` echo each changed line; `l` uses the
-                    // unambiguous form and `#` prefixes the line number.
-                    if sub.should_print() || sub.should_list() || sub.should_number() {
-                        printed.extend(self.format_lines(
-                            line_num,
-                            line_num,
-                            sub.should_number(),
-                            sub.should_list(),
-                        ));
-                    }
                 }
                 total_count += count;
             }
@@ -5318,8 +5288,6 @@ impl Editor {
             if !self.in_global {
                 return Err(ViError::PatternNotFound(pattern.to_string()));
             }
-        } else if sub.is_count_only() {
-            self.set_message(&format!("{} matches", total_count));
         } else {
             self.set_message(&format!("{} substitutions", total_count));
             // Save for & command
@@ -5332,8 +5300,6 @@ impl Editor {
             // bare `n` or `//` reuses it.
             self.set_last_regex(pattern);
         }
-
-        self.substitute_output = printed;
         Ok(())
     }
 
@@ -6204,11 +6170,6 @@ impl Editor {
             let flags = SubstituteFlags {
                 global: last_sub.global,
                 confirm: false,
-                print: false,
-                count: false,
-                ignore_case: self.options.ignorecase,
-                list: false,
-                number: false,
                 line_count: None,
             };
             let range = AddressRange::current();

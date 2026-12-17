@@ -218,3 +218,26 @@ fn test_ex_shift_renders_the_indent_as_vi_does() {
     let (_, _, _, file) = ex("  \ta\n", "set sw=4\n<\nw\nq\n");
     assert_eq!(file, "    a\n");
 }
+
+/// `s`, `&` and `~` end in `[options][count][flags]`: the flags are those
+/// of every command, `+` and `-` included, and write the current line --
+/// the last one substituted -- once, after the command.
+#[test]
+fn test_substitute_options_count_and_flags() {
+    let out = |content: &str, script: &str| ex(content, &format!("{script}\nq!\n")).0;
+    assert_eq!(out("a\nb\nc\n", "1s/a/X/+\n.="), "b\n2\n");
+    assert_eq!(out("a\nba\nc\n", "%s/a/X/g-"), "X\n");
+    assert_eq!(out("a\na\nb\n", "%s/a/X/p"), "X\n");
+    assert_eq!(out("ab\n", "s/a/X/ #"), "     1  Xb\n");
+    let file = |content: &str, script: &str| ex(content, &format!("{script}\nw\nq\n")).3;
+    assert_eq!(file("a\na\na\n", "1s/a/X/g 2p"), "X\nX\na\n");
+    assert_eq!(file("a\na\na\n", "1s/a/X/\n&2"), "X\nX\na\n");
+    assert_eq!(file("aa\naa\naa\n", "1s/a/X/\n& 2"), "XX\nXa\naa\n");
+    assert_eq!(file("aa\naa\naa\n", "1s/a/X/\n&g 2"), "XX\nXX\naa\n");
+    assert_eq!(file("a\na\na\n", "1s/a/X/\n~ 2"), "X\nX\na\n");
+    for bad in ["s/a/b/2x", "s/a/b/pg", "&z"] {
+        let (_, err, code, f) = ex("a\na\n", &format!("{bad}\nw\nq\n"));
+        assert!(code != 0 && !err.is_empty(), "{bad}");
+        assert_eq!(f, "a\na\n", "{bad}");
+    }
+}

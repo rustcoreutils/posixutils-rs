@@ -223,7 +223,17 @@ fn parse_command(input: &str, flags: &mut ExFlags) -> Result<ExCommand> {
         }
 
         // Substitute command
-        "substitute" => parse_substitute(range, args),
+        "substitute" => {
+            let (pattern, replacement, tail) = split_substitute(args);
+            let (mut flags, rest) = subst_options(tail);
+            flags.line_count = count_flags(rest)?;
+            Ok(ExCommand::Substitute {
+                range,
+                pattern,
+                replacement,
+                flags,
+            })
+        }
 
         // Global commands. `g!` is the invert form, the same as `v`.
         "global" => parse_global(range, args, force),
@@ -482,7 +492,8 @@ fn parse_command(input: &str, flags: &mut ExFlags) -> Result<ExCommand> {
 
         // Repeat substitute (&)
         "&" => {
-            let flags = SubstituteFlags::parse(args)?;
+            let (mut flags, rest) = subst_options(args);
+            flags.line_count = count_flags(rest)?;
             Ok(ExCommand::RepeatSubstitute { range, flags })
         }
 
@@ -491,9 +502,8 @@ fn parse_command(input: &str, flags: &mut ExFlags) -> Result<ExCommand> {
         // replacement; `~` reuses the replacement but takes the pattern from
         // the most recent RE, whether that came from a search or a substitute.
         "~" => {
-            let (flags_str, line_count) = split_subst_flags(args);
-            let mut flags = SubstituteFlags::parse(&flags_str)?;
-            flags.line_count = line_count;
+            let (mut flags, rest) = subst_options(args);
+            flags.line_count = count_flags(rest)?;
             Ok(ExCommand::TildeSubstitute { range, flags })
         }
 
@@ -677,46 +687,45 @@ fn parse_write_quit(range: AddressRange, args: &str, force: bool, xit: bool) -> 
 }
 
 /// Parse substitute command.
-fn parse_substitute(range: AddressRange, args: &str) -> Result<ExCommand> {
-    // s[/pattern/replacement/][flags][count]
-    //
-    // A bare `s`, and an empty pattern (`s//repl/`), both mean "reuse the last
-    // regular expression". Whether that is NoPreviousSubstitution is a
-    // decision only the editor can make -- it is the one that knows whether
-    // a previous RE exists. An empty
-    // `pattern` is therefore passed through and resolved at execution time.
+/// Split `s` arguments, `[/pattern/repl/][options][count][flags]`, into the
+/// pattern, the replacement and what follows them.
+///
+/// A bare `s`, and an empty pattern (`s//repl/`), both mean "reuse the last
+/// regular expression". Whether that is NoPreviousSubstitution is a
+/// decision only the editor can make -- it is the one that knows whether
+/// a previous RE exists. An empty `pattern` is therefore passed through and
+/// resolved at execution time; a bare `s` has replacement `~`, the previous
+/// one.
+fn split_substitute(args: &str) -> (String, String, &str) {
     let args = args.trim_start();
-
-    // Bare `s`, optionally followed by flags/count: `s`, `s g`, `s 3`.
-    if args.is_empty() || args.chars().next().is_some_and(|c| c.is_alphanumeric()) {
-        let (flags, line_count) = split_subst_flags(args);
-        let mut flags = SubstituteFlags::parse(&flags)?;
-        flags.line_count = line_count;
-        return Ok(ExCommand::Substitute {
-            range,
-            pattern: String::new(),
-            replacement: "~".to_string(),
-            flags,
-        });
+    // Bare `s`, optionally followed by options, count and flags: `s`,
+    // `s g`, `s 3`.  No delimiter is alphanumeric.
+    let bare = args.chars().next().is_none_or(|c| c.is_alphanumeric());
+    if bare {
+        return (String::new(), "~".to_string(), args);
     }
-
     // The pattern and replacement end at an unescaped delimiter -- not at an
     // escaped one, nor (in the pattern) one inside a bracket expression.
-    // Splitting at every delimiter character
-    // made `s/x/a\/b/` substitute `a\` and drop `b` as flags.
     let delim = args.chars().next().unwrap();
     let (pattern, rest) = scan_pattern(&args[delim.len_utf8()..], delim);
     let (replacement, trailing) = scan_replacement(rest, delim);
-    let (flags_str, line_count) = split_subst_flags(trailing);
-    let mut flags = SubstituteFlags::parse(&flags_str)?;
-    flags.line_count = line_count;
+    (pattern, replacement, trailing)
+}
 
-    Ok(ExCommand::Substitute {
-        range,
-        pattern,
-        replacement,
-        flags,
-    })
+/// The options that open the tail of `s`, `&` and `~` -- `g` and `c` --
+/// and what follows them, the `[count][flags]` every command parses alike.
+fn subst_options(tail: &str) -> (SubstituteFlags, &str) {
+    let mut flags = SubstituteFlags::default();
+    let mut rest = tail.trim_start();
+    while let Some(c) = rest.chars().next() {
+        match c {
+            'g' => flags.global = true,
+            'c' => flags.confirm = true,
+            _ => break,
+        }
+        rest = rest[1..].trim_start();
+    }
+    (flags, rest)
 }
 
 /// An `s` replacement starting at `input`, up to its unescaped closing
@@ -745,23 +754,6 @@ fn scan_replacement(input: &str, delim: char) -> (String, &str) {
         }
     }
     (out, "")
-}
-
-/// Split a substitute suffix into its flag letters and a trailing numeric
-/// count, e.g. `"g3"` -> `("g", Some(3))`.
-fn split_subst_flags(s: &str) -> (String, Option<usize>) {
-    let s = s.trim();
-    let digits_at = s
-        .char_indices()
-        .position(|(_, c)| c.is_ascii_digit())
-        .and_then(|_| s.find(|c: char| c.is_ascii_digit()));
-    match digits_at {
-        Some(i) => {
-            let (flags, num) = s.split_at(i);
-            (flags.trim().to_string(), num.trim().parse().ok())
-        }
-        None => (s.to_string(), None),
-    }
 }
 
 /// Parse global command.

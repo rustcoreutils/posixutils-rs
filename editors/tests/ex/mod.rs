@@ -963,12 +963,9 @@ fn test_ex_substitute_print_flag_emits_the_line() {
 #[test]
 fn test_ex_substitute_number_and_list_flags() {
     // `#` prefixes the line number; `l` shows the line unambiguously with a
-    // trailing '$'.
-    ex_test_with_file(
-        "aaa\nbbb\naaa\n",
-        "1,$s/aaa/ZZZ/#\nq!\n",
-        "     1  ZZZ\n     3  ZZZ\n",
-    );
+    // trailing '$'.  As for any command, the flags write the current line
+    // after it -- for `s`, the last line substituted.
+    ex_test_with_file("aaa\nbbb\naaa\n", "1,$s/aaa/ZZZ/#\nq!\n", "     3  ZZZ\n");
     ex_test_with_file("aaa\n", "1s/aaa/A\tB/l\nq!\n", "A\\tB$\n");
 }
 

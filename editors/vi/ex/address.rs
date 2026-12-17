@@ -636,14 +636,9 @@ pub fn parse_address_range(input: &str) -> (AddressRange, &str) {
         _ => {
             let end = addrs.pop().flatten();
             let start = addrs.pop().flatten();
-            // An omitted address around a separator defaults per `ed`:
-            // `,` → line 1 on the left and `$`-relative current on the right;
-            // `;` → the current line.
-            let start = start.unwrap_or(if semi {
-                Address::Current
-            } else {
-                Address::Line(1)
-            });
+            // POSIX ex: an address omitted before or after `,` or `;` is
+            // the current line (ed's `,` meaning `1,$` is not ex's).
+            let start = start.unwrap_or(Address::Current);
             let end = end.unwrap_or(Address::Current);
             (AddressRange::range_semi(start, end, semi), rest)
         }

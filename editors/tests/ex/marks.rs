@@ -74,16 +74,15 @@ fn ex_in_tag_dir(
         .env("HOME", dir.path())
         .env("TMPDIR", dir.path())
         .env_remove("EXINIT")
+        // `preserve` mails the user named by USER: not from a test.
+        .env_remove("USER")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()
         .unwrap();
-    child
-        .stdin
-        .as_mut()
-        .unwrap()
-        .write_all(script.as_bytes())
-        .unwrap();
+    // Ex may end the session (after a startup error) before it reads, and
+    // the write then fails with EPIPE.
+    let _ = child.stdin.as_mut().unwrap().write_all(script.as_bytes());
     let out = child.wait_with_output().unwrap();
     (
         String::from_utf8(out.stdout).unwrap(),
@@ -204,14 +203,17 @@ fn test_destination_address_sets_context_mark() {
     assert_eq!(ok(ABCD, "2p\n.m$\n''p\nq!\n"), "b\nb\n");
 }
 
+/// A `-t` tag that is not found is an error; with standard input not a
+/// terminal, the session ends there, running no command (POSIX ex,
+/// CONSEQUENCES OF ERRORS).
 #[test]
-fn test_startup_tag_not_found_still_edits() {
-    let (out, _) = ex_in_tag_dir(
+fn test_startup_tag_not_found_is_an_error() {
+    let (out, code) = ex_in_tag_dir(
         &["-s", "-t", "nosuch"],
         "a\n",
         "f",
         "1",
         "a\nx\n.\n%p\nq!\n",
     );
-    assert_eq!(out, "x\n");
+    assert_eq!((out.as_str(), code), ("", 1));
 }

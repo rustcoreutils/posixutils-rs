@@ -37,6 +37,8 @@ pub(super) fn ex_env(
         .env("HOME", dir.path())
         .env("TMPDIR", dir.path())
         .env_remove("EXINIT")
+        // `preserve` mails the user named by USER: not from a test.
+        .env_remove("USER")
         .envs(env.iter().copied())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())

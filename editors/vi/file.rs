@@ -131,12 +131,15 @@ impl FileManager {
 
     /// Note a file argument to `:r`, `:w` or `:x` (POSIX ex, Initialization in
     /// ex and vi): it becomes the current pathname if there is none, and
-    /// otherwise the alternate.
-    pub fn note_file_argument(&mut self, path: &Path) {
+    /// otherwise the alternate.  Returns whether it became the current
+    /// pathname.
+    pub fn note_file_argument(&mut self, path: &Path) -> bool {
         if self.current_file.is_none() {
             self.current_file = Some(path.to_path_buf());
+            true
         } else {
             self.alternate_file = Some(path.to_path_buf());
+            false
         }
     }
 

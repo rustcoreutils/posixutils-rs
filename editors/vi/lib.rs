@@ -167,26 +167,24 @@ pub fn run_editor(invoked_as: InvokedAs, args: &[String]) -> i32 {
     // Load startup configuration (EXINIT or $HOME/.exrc) before editing the
     // first file. POSIX: in silent/batch mode (-s, or non-terminal stdin),
     // EXINIT and .exrc are not consulted.
+    editor.set_prog(prog_name);
     if !opts.silent_mode {
-        if let Err(e) = editor.load_startup_config() {
-            bytes::eprintln(&format!("{}: startup config: {}", prog_name, e));
-        }
-        // Continue anyway - don't fail on config errors
+        editor.load_startup_config();
     }
 
     // The first file to edit (POSIX ex, Initialization in ex and vi): the
     // tag's, else the first operand.  With -r each file is recovered the first
     // time it is edited; the -c commands run in the first buffer loaded from a
     // file that exists, before the tag's movement.
-    editor.set_initial_commands(prog_name, std::mem::take(&mut opts.commands));
+    editor.set_initial_commands(std::mem::take(&mut opts.commands));
     if opts.recover {
         editor.recover_on_first_edit(&opts.files, opts.tag.is_some());
     }
     if let Some(tag) = &opts.tag {
-        // A tag that cannot be found is a diagnostic, as for `:tag`;
-        // editing goes on.
+        // A tag that cannot be found is an error, as for `:tag`; on a
+        // terminal, editing goes on.
         if let Err(e) = editor.tag(tag) {
-            bytes::eprintln(&format!("{}: {}", prog_name, e));
+            editor.startup_error(&e.to_string());
         }
         editor.set_args_after_tag(&opts.files);
     } else if !opts.files.is_empty() {

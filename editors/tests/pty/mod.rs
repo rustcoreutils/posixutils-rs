@@ -171,6 +171,15 @@ impl ViPtySession {
     fn wait(mut self) -> bool {
         wait_with_timeout(&mut self.child, Duration::from_secs(5))
     }
+
+    /// Wait for vi to exit with a timeout; returns its exit status, or
+    /// `None` if it had to be killed.
+    fn wait_code(mut self) -> Option<u32> {
+        if !wait_with_timeout(&mut self.child, Duration::from_secs(5)) {
+            return None;
+        }
+        self.child.wait().ok().map(|s| s.exit_code())
+    }
 }
 
 /// Test: Insert text and save file.
@@ -1321,6 +1330,32 @@ fn test_pty_vi_exrc_map_with_a_quoted_carriage_return() {
         contents, "before\nchanged\n",
         "the .exrc mapping must have kept its carriage return"
     );
+}
+
+/// An error in `.exrc` is reported, ends the commands from that file, and
+/// makes the exit status non-zero; editing goes on at the terminal.
+#[test]
+fn test_pty_vi_exrc_error_is_reported_and_ends_the_file() {
+    let td = tempdir().unwrap();
+    let file_path = td.path().join("test.txt");
+    std::fs::write(&file_path, "text\n").unwrap();
+    let exrc = td.path().join(".exrc");
+    std::fs::write(&exrc, "set bogusopt\nmap Q :wq\x16\r\n").unwrap();
+    std::fs::set_permissions(&exrc, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+    let mut vi = ViPtySession::with_home(&file_path, 25, 80, Some(td.path()));
+    vi.sleep_ms(500);
+    assert!(
+        vi.shown("bogusopt"),
+        "the .exrc error must be reported: {:?}",
+        String::from_utf8_lossy(&vi.screen.lock().unwrap())
+    );
+    // The map after the error never ran: Q is not mapped.
+    vi.keys("Q");
+    vi.sleep_ms(100);
+    vi.keys(":q!\r");
+    assert_eq!(vi.wait_code(), Some(1));
+    assert_eq!(std::fs::read_to_string(&file_path).unwrap(), "text\n");
 }
 
 /// A `:w` that fails -- here at the file-size limit -- leaves the file as

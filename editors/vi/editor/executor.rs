@@ -194,9 +194,14 @@ impl Editor {
         self.buffer.set_line(insert_after + count);
         let bytes = lines.finish().map_err(ViError::Io)?;
         // A file argument read is the current pathname if there is none,
-        // and otherwise the alternate; one that failed names nothing.
+        // and otherwise the alternate; one that failed names nothing.  A
+        // pathname `read` installs is "changed by the read command": a
+        // write to it while the file exists fails (POSIX ex `write`), so a
+        // bare `:w` cannot overwrite the file that was read in.
         if let Some(f) = file {
-            self.files.note_file_argument(&crate::bytes::path(f));
+            if self.files.note_file_argument(&crate::bytes::path(f)) {
+                self.files.mark_pathname_changed();
+            }
         }
 
         self.set_message(&format!("\"{}\" {} lines, {} bytes", path, count, bytes));

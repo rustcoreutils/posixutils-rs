@@ -21,6 +21,7 @@ mod marks;
 mod scaling;
 mod shell;
 mod signals;
+mod writes;
 
 use plib::testing::{get_binary_path, run_test, TestPlan};
 use plib::tmp::{NamedTempFile, TempDir};

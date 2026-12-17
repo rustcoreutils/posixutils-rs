@@ -320,10 +320,10 @@ pub struct Editor {
     recover_pending: Vec<PathBuf>,
     /// `-r -t`: recover the next file edited, the tag's.
     recover_next_edit: bool,
-    /// `-c` commands, waiting for the first edit of a file that exists, and
-    /// the name to report their errors under.
+    /// `-c` commands, waiting for the first edit of a file that exists.
     initial_commands: Vec<String>,
-    initial_prog: &'static str,
+    /// The name startup errors are reported under: `vi` or `ex`.
+    prog: &'static str,
     /// An operator waiting for the `/` or `?` prompt that is its motion.
     pending_search_op: Option<crate::command::ParsedCommand>,
     /// An operator's `/` or `?` search motion (motion `\0`).
@@ -503,7 +503,7 @@ impl Editor {
             recover_pending: Vec::new(),
             recover_next_edit: false,
             initial_commands: Vec::new(),
-            initial_prog: "vi",
+            prog: "vi",
             pending_search_op: None,
             search_motion: None,
             ex_input: String::new(),
@@ -573,7 +573,7 @@ impl Editor {
             recover_pending: Vec::new(),
             recover_next_edit: false,
             initial_commands: Vec::new(),
-            initial_prog: "vi",
+            prog: "vi",
             pending_search_op: None,
             search_motion: None,
             ex_input: String::new(),
@@ -646,7 +646,7 @@ impl Editor {
             recover_pending: Vec::new(),
             recover_next_edit: false,
             initial_commands: Vec::new(),
-            initial_prog: "vi",
+            prog: "vi",
             pending_search_op: None,
             search_motion: None,
             ex_input: String::new(),
@@ -923,9 +923,12 @@ impl Editor {
             let commands = std::mem::take(&mut self.initial_commands);
             self.buffer.set_line(self.buffer.line_count().max(1));
             self.buffer.move_to_first_non_blank();
+            // An error ends the -c commands (POSIX ex, Command Line
+            // Parsing in ex): no further command from that source runs.
             for cmd in &commands {
                 if let Err(e) = self.execute_ex_input(cmd) {
-                    crate::bytes::eprintln(&format!("{}: {}", self.initial_prog, e));
+                    self.startup_error(&e.to_string());
+                    break;
                 }
             }
         }
@@ -981,11 +984,35 @@ impl Editor {
         self.recover_next_edit = tag;
     }
 
+    /// The name the editor reports its startup errors under: `vi` or `ex`.
+    pub fn set_prog(&mut self, prog: &'static str) {
+        self.prog = prog;
+    }
+
     /// `-c`: commands to run in the first buffer loaded from a file that
-    /// exists; errors are reported as `prog`'s.
-    pub fn set_initial_commands(&mut self, prog: &'static str, commands: Vec<String>) {
-        self.initial_prog = prog;
+    /// exists.
+    pub fn set_initial_commands(&mut self, commands: Vec<String>) {
         self.initial_commands = commands;
+    }
+
+    /// Report an error in what the editor does at startup: a `-c` or
+    /// `+command` command, EXINIT or an `.exrc` file, a `-t` tag.  It is an
+    /// error as any command's is: the exit status is non-zero, and with
+    /// standard input not a terminal, the session ends there, writing
+    /// nothing (POSIX ex, CONSEQUENCES OF ERRORS).
+    pub fn startup_error(&mut self, msg: &str) {
+        use std::io::IsTerminal;
+        // On standard error in ex; in vi, on the status line, where it
+        // shows: the screen would clear it from standard error at once.
+        if self.ex_standalone_mode {
+            crate::bytes::eprintln(&format!("{}: {}", self.prog, msg));
+        } else {
+            self.set_error(msg);
+        }
+        self.exit_code = 1;
+        if !std::io::stdin().is_terminal() {
+            self.should_quit = true;
+        }
     }
 
     /// The shell executor, set up for a command now: the `shell` option as
@@ -3907,7 +3934,9 @@ impl Editor {
                     let lines = self.write_line_range(&range)?;
                     self.write(file.as_deref(), lines, false, force)?;
                     self.check_more_files(force, again)?;
-                    self.quit(true)?;
+                    // A complete write has cleared `modified`; a partial one,
+                    // or one to a terminal, has not, and the quit fails.
+                    self.quit(force)?;
                 }
                 Ok(ExResult::Continue)
             }
@@ -4538,7 +4567,10 @@ impl Editor {
     /// Security requirements for .exrc:
     /// - Must be owned by the real user ID
     /// - Must NOT be writable by group or others
-    pub fn load_startup_config(&mut self) -> Result<()> {
+    ///
+    /// An error is reported as [`Editor::startup_error`], and ends the
+    /// commands from its source.
+    pub fn load_startup_config(&mut self) {
         // 1. Check EXINIT environment variable
         // Per POSIX: if EXINIT is set (even to empty), $HOME/.exrc is not sourced
         if let Some(exinit_os) = std::env::var_os("EXINIT") {
@@ -4548,7 +4580,9 @@ impl Editor {
                 // One command line: `|` separates its commands by the usual
                 // rules, so a `map` or `g` in EXINIT keeps its `|`s.  An
                 // error ends it.
-                let _ = self.execute_ex_input(&exinit);
+                if let Err(e) = self.execute_ex_input(&exinit) {
+                    self.startup_error(&format!("EXINIT: {e}"));
+                }
             }
         } else {
             // EXINIT not set — check $HOME/.exrc
@@ -4557,15 +4591,15 @@ impl Editor {
                     let exrc_path = format!("{}/.exrc", home);
                     match crate::config::read_safe_exrc(&exrc_path) {
                         Ok(Some(content)) => {
-                            let _ = self.execute_source_content(&content);
+                            if let Err(e) = self.execute_source_content(&content) {
+                                self.startup_error(&format!("{exrc_path}: {e}"));
+                            }
                         }
                         // Absent or deliberately skipped for safety: silent.
                         Ok(None) => {}
                         // Exists but unreadable -- say so rather than start up
                         // as though the user had no configuration.
-                        Err(e) => {
-                            crate::bytes::eprintln(&format!("{}: {}", exrc_path, e));
-                        }
+                        Err(e) => self.startup_error(&format!("{exrc_path}: {e}")),
                     }
                 }
             }
@@ -4577,17 +4611,15 @@ impl Editor {
             if !crate::config::is_same_file_as_home_exrc(local_exrc) {
                 match crate::config::read_safe_exrc(local_exrc) {
                     Ok(Some(content)) => {
-                        let _ = self.execute_source_content(&content);
+                        if let Err(e) = self.execute_source_content(&content) {
+                            self.startup_error(&format!("{local_exrc}: {e}"));
+                        }
                     }
                     Ok(None) => {}
-                    Err(e) => {
-                        crate::bytes::eprintln(&format!("{}: {}", local_exrc, e));
-                    }
+                    Err(e) => self.startup_error(&format!("{local_exrc}: {e}")),
                 }
             }
         }
-
-        Ok(())
     }
 
     /// Execute a shell command (:! or :shell).

@@ -38,7 +38,8 @@ pub struct Options {
     // Edit options
     /// Autoindent new lines (autoindent/ai).
     pub autoindent: bool,
-    /// Auto-print current line after certain commands (autoprint/ap).
+    /// Write the current line after an ex command changes the buffer
+    /// (autoprint/ap).
     pub autoprint: bool,
     /// Auto write before commands (autowrite/aw).
     pub autowrite: bool,

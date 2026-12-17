@@ -960,6 +960,40 @@ fn test_pty_ex_visual_honours_address_and_count() {
     );
 }
 
+/// Interactive ex has `autoprint` set: a change writes the current line.
+#[test]
+fn test_pty_ex_autoprints_by_default() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("lines.txt");
+    fs::write(&path, "one\ntwo\nthree\n").unwrap();
+
+    let pair = native_pty_system()
+        .openpty(PtySize {
+            rows: 10,
+            cols: 40,
+            pixel_width: 0,
+            pixel_height: 0,
+        })
+        .unwrap();
+    let mut cmd = CommandBuilder::new(plib::testing::get_binary_path("ex"));
+    // A preserve mails the user named by USER: not from a test.
+    cmd.env_remove("USER");
+    cmd.env_remove("EXINIT");
+    cmd.env("HOME", dir.path());
+    cmd.env("TERM", "vt100");
+    cmd.arg(&path);
+    let mut child = pair.slave.spawn_command(cmd).unwrap();
+    drop(pair.slave);
+    let screen = spawn_reader_drain(pair.master.try_clone_reader().unwrap());
+    let mut writer = pair.master.take_writer().unwrap();
+
+    write_keys(&mut writer, "2d\r");
+    write_keys(&mut writer, "q!\r");
+    assert!(wait_with_timeout(&mut child, Duration::from_secs(5)));
+    let shown = String::from_utf8_lossy(&screen.lock().unwrap()).into_owned();
+    assert!(shown.contains("three"), "{shown:?}");
+}
+
 /// POSIX requires vi to preserve a modified buffer on SIGHUP/SIGTERM.
 ///
 /// The handlers must not be installed with `libc::signal`, whose BSD semantics

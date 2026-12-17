@@ -14,6 +14,7 @@
 
 mod addresses;
 mod argv;
+mod autoprint;
 mod cmdline;
 mod fileio;
 mod global;

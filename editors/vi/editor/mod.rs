@@ -464,6 +464,8 @@ pub struct Editor {
     /// The flags an implied print uses (number, list): set by the last
     /// print, number or list command, or the last flags given.
     remembered_print: (bool, bool),
+    /// Running the commands of an `@` buffer: they do not autoprint.
+    in_execute: bool,
     /// Silent/batch mode (suppress prompts and messages).
     silent_mode: bool,
 }
@@ -500,6 +502,11 @@ impl Editor {
 
         editor.ex_standalone_mode = ex_mode;
         editor.silent_mode = silent;
+        // Batch use writes only what it is asked to: `-s` sets
+        // noautoprint, as it always has; `set ap` sets it again.
+        if silent {
+            editor.options.autoprint = false;
+        }
 
         Ok(editor)
     }
@@ -571,6 +578,7 @@ impl Editor {
             pending_flags: ExFlags::default(),
             ex_by_bar: false,
             remembered_print: (false, false),
+            in_execute: false,
             silent_mode: false,
         })
     }
@@ -641,6 +649,7 @@ impl Editor {
             pending_flags: ExFlags::default(),
             ex_by_bar: false,
             remembered_print: (false, false),
+            in_execute: false,
             silent_mode: true,
         })
     }
@@ -714,6 +723,7 @@ impl Editor {
             pending_flags: ExFlags::default(),
             ex_by_bar: false,
             remembered_print: (false, false),
+            in_execute: false,
             silent_mode: false,
         }
     }
@@ -3877,6 +3887,26 @@ impl Editor {
             self.buffer.hold(before);
         }
         let generation = self.buffer_generation;
+        // `autoprint` writes the current line after a command that changes
+        // the buffer -- in ex mode, outside `g`, `v` and `@`, for a command
+        // a <newline> ends that is not `a`, `c`, `i` or a `read` of a file,
+        // and has no flags to write it (POSIX ex, autoprint).
+        let autoprint = self.options.autoprint
+            && self.ex_standalone_mode
+            && !self.in_global
+            && !self.in_execute
+            && !by_bar
+            && !flags.any()
+            && !matches!(
+                cmd,
+                ExCommand::Global { .. }
+                    | ExCommand::Execute { .. }
+                    | ExCommand::Append { .. }
+                    | ExCommand::Change { .. }
+                    | ExCommand::Insert { .. }
+                    | ExCommand::Read { .. }
+            );
+        let changes = self.buffer.changes();
 
         self.pending_flags = flags;
         self.ex_by_bar = by_bar;
@@ -3893,6 +3923,15 @@ impl Editor {
             }
         }
         self.apply_ex_result(result)?;
+        if autoprint
+            && self.buffer_generation == generation
+            && self.buffer.changes() != changes
+            && !self.should_quit
+        {
+            let line = self.buffer.cursor().line;
+            let lines = self.lines_for_output(line, line);
+            self.apply_ex_result(ExResult::CommandOutput(lines))?;
+        }
 
         // The rest of the line is the text of an `a`, `c` or
         // `i`, as if typed, and ends it.
@@ -4420,7 +4459,10 @@ impl Editor {
                 Ok(ExResult::CommandOutput(vec![line_num.to_string()]))
             }
             ExCommand::Execute { range, buffer } => {
-                self.nested(|ed| ed.execute_ex_execute(&range, buffer))?;
+                let outer = std::mem::replace(&mut self.in_execute, true);
+                let result = self.nested(|ed| ed.execute_ex_execute(&range, buffer));
+                self.in_execute = outer;
+                result?;
                 Ok(ExResult::Continue)
             }
             ExCommand::Suspend { force } => {

@@ -5053,9 +5053,9 @@ impl Editor {
         while line_num <= end && !aborted {
             self.check_interrupt()?;
             if let Some(line) = self.buffer.line(line_num) {
-                let content = line.content().to_string();
+                let content = line.content();
                 let (new_content, count) = if sub.needs_confirm() && !sub.is_count_only() {
-                    sub.substitute_line_confirmed(&content, |line, s, e| {
+                    sub.substitute_line_confirmed(content, |line, s, e| {
                         if aborted {
                             return false;
                         }
@@ -5068,10 +5068,16 @@ impl Editor {
                         }
                     })
                 } else {
-                    sub.substitute_line(&content)
+                    sub.substitute_line(content)
+                };
+                // The changed text, if any: an unchanged line is not copied,
+                // and its borrow of the buffer ends here.
+                let new_content = match new_content {
+                    std::borrow::Cow::Owned(text) => Some(text),
+                    std::borrow::Cow::Borrowed(_) => None,
                 };
 
-                if count > 0 && !sub.is_count_only() {
+                if let Some(new_content) = new_content.filter(|_| !sub.is_count_only()) {
                     // A replacement containing `\n` splits the line into
                     // several; the first part stays the same line.
                     if new_content.contains('\n') {

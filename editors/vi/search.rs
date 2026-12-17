@@ -22,6 +22,7 @@ use crate::error::{Result, ViError};
 use crate::ex::command::CTRL_V;
 use crate::options::Options;
 use plib::regex::{Match, RegexFlags};
+use std::borrow::Cow;
 
 /// Direction of search.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -610,12 +611,13 @@ impl Substitutor {
         })
     }
 
-    /// Substitute in a single line.
-    /// Returns (new_line, substitution_count).
-    pub fn substitute_line(&self, line: &str) -> (String, usize) {
+    /// Substitute in a single line: the line as it becomes, and the
+    /// number of substitutions.  A line nothing changes is `line` itself,
+    /// borrowed: `:%s` on a large buffer copies only the lines it changes.
+    pub fn substitute_line<'a>(&self, line: &'a str) -> (Cow<'a, str>, usize) {
         if self.count_only {
             let count = self.regex.find_iter(line).len();
-            return (line.to_string(), count);
+            return (Cow::Borrowed(line), count);
         }
 
         let mut result = String::new();
@@ -658,10 +660,10 @@ impl Substitutor {
         }
 
         if count == 0 {
-            return (line.to_string(), 0);
+            return (Cow::Borrowed(line), 0);
         }
         result.push_str(&line[last_end..]);
-        (result, count)
+        (Cow::Owned(result), count)
     }
 
     /// Check if confirm mode is on.
@@ -687,7 +689,11 @@ impl Substitutor {
     /// Substitute in a single line, asking `confirm` whether to apply each
     /// match. Used for the `c` flag; `substitute_line` is the unconditional
     /// form. Returns (new_line, substitutions_applied).
-    pub fn substitute_line_confirmed<F>(&self, line: &str, mut confirm: F) -> (String, usize)
+    pub fn substitute_line_confirmed<'a, F>(
+        &self,
+        line: &'a str,
+        mut confirm: F,
+    ) -> (Cow<'a, str>, usize)
     where
         F: FnMut(&str, usize, usize) -> bool,
     {
@@ -733,8 +739,11 @@ impl Substitutor {
             }
         }
 
+        if count == 0 {
+            return (Cow::Borrowed(line), 0);
+        }
         result.push_str(&line[last_end..]);
-        (result, count)
+        (Cow::Owned(result), count)
     }
 
     /// Check if count-only mode is on.
@@ -887,6 +896,8 @@ mod tests {
         let (result, count) = sub.substitute_line("foo bar");
         assert_eq!(result, "foo bar");
         assert_eq!(count, 0);
+        // The line itself, not a copy.
+        assert!(matches!(result, Cow::Borrowed(_)));
     }
 
     #[test]

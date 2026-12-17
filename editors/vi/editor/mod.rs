@@ -294,6 +294,9 @@ pub struct Editor {
     message: Option<String>,
     /// Whether message is an error.
     is_error: bool,
+    /// The message is on the screen as output scrolled up from the bottom,
+    /// too long for the status line, waiting for a key to be read.
+    output_shown: bool,
     /// `:map`, `:map!` and `:ab` definitions.
     maps: crate::maps::Maps,
     /// Keys waiting to be acted on: typed, expanded, or from an `@` buffer.
@@ -454,6 +457,7 @@ impl Editor {
             screen: Screen::new(size),
             message: None,
             is_error: false,
+            output_shown: false,
             maps: crate::maps::Maps::default(),
             input: InputQueue::default(),
             expansion_group: false,
@@ -523,6 +527,7 @@ impl Editor {
             screen: Screen::new(size),
             message: None,
             is_error: false,
+            output_shown: false,
             maps: crate::maps::Maps::default(),
             input: InputQueue::default(),
             expansion_group: false,
@@ -595,6 +600,7 @@ impl Editor {
             screen: Screen::new(size),
             message: None,
             is_error: false,
+            output_shown: false,
             maps: crate::maps::Maps::default(),
             input: InputQueue::default(),
             expansion_group: false,
@@ -1325,6 +1331,15 @@ impl Editor {
             }
 
             match reader.read_key() {
+                // The key that ends shown output is read, not obeyed -- but
+                // a `:` starts the next command, as it says.
+                Ok(key) if self.output_shown => {
+                    self.output_shown = false;
+                    self.clear_message();
+                    if key == Key::Char(':') {
+                        self.handle_key(key);
+                    }
+                }
                 Ok(key) => self.handle_key(key),
                 // A signal interrupted the read: service it and redraw.
                 Err(ViError::Interrupted) => {
@@ -5514,6 +5529,10 @@ impl Editor {
     fn refresh_screen(&mut self) -> Result<()> {
         const LINE_NUMBER_WIDTH: usize = 8; // "%6d  " format
 
+        // Shown output stays until its key is read.
+        if self.output_shown {
+            return Ok(());
+        }
         let size = self.terminal.size();
         self.screen.resize(size);
         self.screen
@@ -5591,11 +5610,17 @@ impl Editor {
             }
         }
 
-        // Render status line
+        // The status line, as text that cannot reach the terminal as a
+        // control; a message too long for it is shown as output instead.
+        let status = self.format_status();
+        let (shown, status_width, cut) =
+            crate::ui::status_text(&status, (size.cols as usize).saturating_sub(1));
+        if self.mode != Mode::Ex && self.message.is_some() && (cut || status.contains('\n')) {
+            return self.show_output(&status, size.rows);
+        }
         self.terminal.move_cursor(size.rows, 1)?;
         self.terminal.clear_line_to_end()?;
-        let status = self.format_status();
-        self.terminal.write_str(&status)?;
+        self.terminal.write_str(&shown)?;
 
         // Position cursor
         let cursor = self.buffer.cursor();
@@ -5630,9 +5655,9 @@ impl Editor {
         };
 
         if self.mode == Mode::Ex {
-            // Cursor at command line
-            self.terminal
-                .move_cursor(size.rows, (self.ex_input.len() + 2) as u16)?;
+            // At the end of the command line as drawn.
+            let col = (status_width + 1).min(size.cols as usize);
+            self.terminal.move_cursor(size.rows, col as u16)?;
         } else {
             self.terminal.move_cursor(display_line, display_col)?;
 
@@ -5652,6 +5677,27 @@ impl Editor {
             }
         }
 
+        self.terminal.show_cursor()?;
+        self.terminal.flush()?;
+        Ok(())
+    }
+
+    /// Show `text`, ex output or a long message, scrolled up from the
+    /// bottom of the screen a line at a time -- each line in caret
+    /// notation, wrapped by the terminal -- and ask for a key.  The visual
+    /// loop reads the key ([`Editor::output_shown`]).
+    fn show_output(&mut self, text: &str, rows: u16) -> Result<()> {
+        self.terminal.move_cursor(rows, 1)?;
+        self.terminal.clear_line_to_end()?;
+        for (i, line) in text.split('\n').enumerate() {
+            if i > 0 {
+                self.terminal.write_str("\r\n")?;
+            }
+            self.terminal.write_str(&crate::ui::caret_notation(line))?;
+        }
+        self.terminal
+            .write_str("\r\nPress ENTER or type command to continue")?;
+        self.output_shown = true;
         self.terminal.show_cursor()?;
         self.terminal.flush()?;
         Ok(())

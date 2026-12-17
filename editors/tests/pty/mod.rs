@@ -1361,3 +1361,54 @@ fn test_pty_vi_write_after_a_failed_write() {
     assert!(exited, "vi did not quit; the screen ended {tail:?}");
     assert_eq!(fs::read_to_string(&path).unwrap(), "123456789\n");
 }
+
+/// Text vi shows that is not from the buffer -- a file name, a message, the
+/// command line being typed -- never sends the terminal a control
+/// character: a file named with an escape sequence is shown, not obeyed.
+#[test]
+fn test_pty_vi_shows_controls_in_names_and_command_lines() {
+    let (td, path) = fixture("n\x1b]0;PWN1\x07x", "abc\n");
+    let mut vi = ViPtySession::with_tmpdir(&path, td.path());
+    vi.sleep_ms(500);
+    // ^G, `:f` and a failed `:r` each show the name.
+    vi.keys("\x07");
+    vi.sleep_ms(200);
+    vi.keys(":f\r");
+    vi.sleep_ms(200);
+    vi.keys(":r nofile\x16\x1b]0;PWN2\x16\x07\r");
+    vi.sleep_ms(200);
+    // A command line being typed, with a literal escape in it.
+    vi.keys(":\x16\x1b]0;PWN3\x16\x07");
+    vi.sleep_ms(200);
+    let raw: Vec<bool> = (1..=3)
+        .map(|n| vi.shown(&format!("\x1b]0;PWN{n}")))
+        .collect();
+    let drawn = vi.shown("^[]0;PWN1^G");
+    vi.keys("\x1b:q!\r");
+    assert!(vi.wait());
+    assert_eq!(raw, [false; 3], "raw escape sequences reached the terminal");
+    assert!(drawn, "the name was not shown in caret notation");
+}
+
+/// Ex output of several lines in visual mode scrolls up the screen and
+/// waits for a key: the key is read, not obeyed, unless it is `:`, which
+/// starts the next command.
+#[test]
+fn test_pty_vi_ex_output_waits_for_a_key() {
+    let (td, path) = fixture("out.txt", "one\ntwo\nthree\n");
+    let mut vi = ViPtySession::with_tmpdir(&path, td.path());
+    vi.sleep_ms(500);
+    vi.keys(":1,3p\r");
+    vi.sleep_ms(300);
+    let prompted = vi.shown("Press ENTER or type command to continue");
+    let listed = vi.shown("one\r\ntwo\r\nthree");
+    // Read, not obeyed: no character is deleted.
+    vi.keys("x");
+    vi.sleep_ms(200);
+    vi.keys(":1,2p\r");
+    vi.sleep_ms(300);
+    vi.keys(":wq\r");
+    assert!(vi.wait());
+    assert!(prompted && listed, "the output was not shown");
+    assert_eq!(fs::read_to_string(&path).unwrap(), "one\ntwo\nthree\n");
+}

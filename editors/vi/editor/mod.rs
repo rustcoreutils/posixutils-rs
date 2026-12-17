@@ -4595,10 +4595,10 @@ impl Editor {
                                 self.startup_error(&format!("{exrc_path}: {e}"));
                             }
                         }
-                        // Absent or deliberately skipped for safety: silent.
+                        // Absent, or not a regular file.
                         Ok(None) => {}
-                        // Exists but unreadable -- say so rather than start up
-                        // as though the user had no configuration.
+                        // Exists but unreadable, or refused for its owner or
+                        // permissions: an error.
                         Err(e) => self.startup_error(&format!("{exrc_path}: {e}")),
                     }
                 }

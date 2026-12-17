@@ -45,13 +45,10 @@ pub fn is_same_file_as_home_exrc(path: &str) -> bool {
 /// - Owned by the real user ID (or process has appropriate privileges)
 /// - Not writable by group or others
 ///
-/// Returns `Ok(None)` when the file is deliberately skipped -- it does not
-/// exist, or it failed one of the safety checks above. Historical ex is silent
-/// in both cases, and a rejected-for-safety `.exrc` should not be reported as
-/// an I/O failure.
-///
-/// Returns `Err` only when the file exists but could not be read, so an
-/// unreadable `.exrc` is reported rather than silently ignored.
+/// Returns `Ok(None)` when the file does not exist, or is not a regular
+/// file.  One that exists but is not read for ownership or permission
+/// reasons -- the checks above, a symbolic link included -- is an error
+/// (POSIX ex, Initialization in ex and vi), as is one that cannot be read.
 pub fn read_safe_exrc(path: &str) -> io::Result<Option<String>> {
     let mut file = match fs::OpenOptions::new()
         .read(true)
@@ -59,10 +56,12 @@ pub fn read_safe_exrc(path: &str) -> io::Result<Option<String>> {
         .open(path)
     {
         Ok(f) => f,
-        // Absent, or a symlink refused by O_NOFOLLOW: nothing to load, and
-        // nothing worth reporting.
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(e) if e.raw_os_error() == Some(libc::ELOOP) => return Ok(None),
+        // O_NOFOLLOW refuses a symbolic link: not read for a permission
+        // reason.
+        Err(e) if e.raw_os_error() == Some(libc::ELOOP) => {
+            return Err(refused("is a symbolic link"));
+        }
         Err(e) => return Err(e),
     };
 
@@ -76,13 +75,13 @@ pub fn read_safe_exrc(path: &str) -> io::Result<Option<String>> {
     // Check ownership: must be owned by real user ID
     let real_uid = unsafe { libc::getuid() };
     if metadata.uid() != real_uid {
-        return Ok(None);
+        return Err(refused("is not owned by you"));
     }
 
     // Check permissions: not writable by group or others
     let mode = metadata.mode();
     if (mode & 0o022) != 0 {
-        return Ok(None);
+        return Err(refused("is writable by group or others"));
     }
 
     // Bytes, escaped as editor text where they are not UTF-8, as for every
@@ -90,6 +89,11 @@ pub fn read_safe_exrc(path: &str) -> io::Result<Option<String>> {
     let mut content = Vec::new();
     file.read_to_end(&mut content)?;
     Ok(Some(crate::bytes::decode(&content)))
+}
+
+/// The error for an `.exrc` not read for an ownership or permission reason.
+fn refused(why: &str) -> io::Error {
+    io::Error::new(io::ErrorKind::PermissionDenied, format!("{why}: not read"))
 }
 
 #[cfg(test)]
@@ -113,20 +117,40 @@ mod tests {
         );
     }
 
-    #[test]
-    fn test_read_safe_exrc_group_writable_rejected() {
-        let dir = plib::tmp::tempdir().unwrap();
-        let p = dir.path().join(".exrc");
-        write_mode(&p, "set number\n", 0o620);
-        assert_eq!(read_safe_exrc(p.to_str().unwrap()).unwrap(), None);
+    /// An `.exrc` that exists but is not read for ownership or permission
+    /// reasons is an error (POSIX ex, Initialization in ex and vi), and
+    /// says why.
+    fn assert_refused(p: &std::path::Path, why: &str) {
+        match read_safe_exrc(p.to_str().unwrap()) {
+            Err(e) => assert!(e.to_string().contains(why), "{e}"),
+            r => panic!("expected an error saying {why:?}, got {r:?}"),
+        }
     }
 
     #[test]
-    fn test_read_safe_exrc_other_writable_rejected() {
+    fn test_read_safe_exrc_group_writable_is_an_error() {
+        let dir = plib::tmp::tempdir().unwrap();
+        let p = dir.path().join(".exrc");
+        write_mode(&p, "set number\n", 0o620);
+        assert_refused(&p, "writable");
+    }
+
+    #[test]
+    fn test_read_safe_exrc_other_writable_is_an_error() {
         let dir = plib::tmp::tempdir().unwrap();
         let p = dir.path().join(".exrc");
         write_mode(&p, "set number\n", 0o602);
-        assert_eq!(read_safe_exrc(p.to_str().unwrap()).unwrap(), None);
+        assert_refused(&p, "writable");
+    }
+
+    #[test]
+    fn test_read_safe_exrc_symlink_is_an_error() {
+        let dir = plib::tmp::tempdir().unwrap();
+        let target = dir.path().join("target");
+        write_mode(&target, "set number\n", 0o600);
+        let p = dir.path().join(".exrc");
+        std::os::unix::fs::symlink(&target, &p).unwrap();
+        assert_refused(&p, "symbolic link");
     }
 
     #[test]
@@ -148,17 +172,6 @@ mod tests {
             "exists-but-unreadable must be an error, got {:?}",
             r
         );
-    }
-
-    #[test]
-    fn test_read_safe_exrc_insecure_is_silent_skip_not_error() {
-        // A file rejected by the ownership/permission checks is a security
-        // decision, not an I/O failure: historical ex is silent there, so it
-        // must stay Ok(None) rather than becoming Err.
-        let dir = plib::tmp::tempdir().unwrap();
-        let p = dir.path().join(".exrc");
-        write_mode(&p, "set number\n", 0o622);
-        assert_eq!(read_safe_exrc(p.to_str().unwrap()).unwrap(), None);
     }
 
     #[test]

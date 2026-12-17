@@ -129,3 +129,19 @@ fn test_a_large_join_count_is_one_pass() {
         start.elapsed()
     );
 }
+
+/// Text typed or pasted into a long line costs the text, not the line for
+/// every character: input does not lay the line out again each key.
+#[test]
+fn test_input_into_a_long_line_does_not_lay_it_out_each_key() {
+    let mut e = editor(&format!("{}\n", "x".repeat(200_000)));
+    let text = "y".repeat(20_000);
+    let start = Instant::now();
+    e.execute_keys(&format!("A{text}\x1b"));
+    assert_eq!(e.get_buffer_text().len(), 220_001);
+    assert!(
+        start.elapsed() < Duration::from_secs(2),
+        "took {:?}",
+        start.elapsed()
+    );
+}

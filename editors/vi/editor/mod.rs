@@ -1595,12 +1595,16 @@ impl Editor {
                     self.command_serial += 1;
                 }
             }
-            // Where the display is follows the cursor every key, drawn or
-            // not -- typed ahead, pasted or from a map: `H`, `^F` and the
-            // rest read it.
-            self.follow_cursor();
             let result = match &self.mode {
-                Mode::Command => self.handle_command_key(q.key),
+                // Where the display is follows the cursor before every vi
+                // command key, drawn or not -- typed ahead or from a map:
+                // `H`, `^F` and the rest read it.  Not before text input:
+                // a paste into a long line would lay it out again for every
+                // character.
+                Mode::Command => {
+                    self.follow_cursor();
+                    self.handle_command_key(q.key)
+                }
                 Mode::Insert(_) | Mode::Replace | Mode::Open => self.handle_insert_key(q.key),
                 Mode::Ex => self.handle_ex_key(q.key),
             };

@@ -224,8 +224,8 @@ impl Screen {
     /// takes at least that many: counting stops there.
     pub fn rows<'a>(&self, text: impl Into<Text<'a>>, cols: usize, cap: usize) -> usize {
         let text = text.into();
-        // Every row, of a long line: from what is kept.
-        if cap == usize::MAX {
+        // Many rows of a long line: from what is kept, not a long walk.
+        if cap > SPACING {
             if let Some(rows) = self.with_row_starts(text, cols, |r| r.rows) {
                 return rows;
             }
@@ -365,12 +365,14 @@ impl Screen {
         let mut above = 0;
         let mut n = self.top_line;
         while n < pos.line && above < rows {
-            let r = self.rows(text(n), cols, rows + 1);
-            above += if n == self.top_line {
-                r.saturating_sub(self.top_line_offset)
+            // The top line's rows from its offset on, counted far enough.
+            let skip = if n == self.top_line {
+                self.top_line_offset
             } else {
-                r
+                0
             };
+            let r = self.rows(text(n), cols, rows.saturating_add(skip) + 1);
+            above += r.saturating_sub(skip);
             n += 1;
         }
         let at = if pos.line == self.top_line {
@@ -537,5 +539,22 @@ mod tests {
         let at = edited.len() / 2;
         let at = (at..).find(|&i| edited.is_char_boundary(i)).unwrap();
         assert_eq!(s.place(Text::of(&b, 1), 13, at), s.place(edited, 13, at));
+    }
+
+    /// Leaving a tall line shown from part way down for the line after it
+    /// shows that line: the rows left of the tall line are counted whole.
+    #[test]
+    fn test_scroll_to_the_line_after_a_tall_line_shown_part_way() {
+        // 4 text rows, 10 columns: line 2 takes 100 rows.
+        let mut s = screen(5, 10);
+        let b = Buffer::from_text(&format!("x\n{}\ny\n", "a".repeat(1000)));
+        s.scroll_to(&b, Position::new(2, 555), 10);
+        assert_eq!((s.top_line(), s.top_line_offset()), (2, 52));
+        s.scroll_to(&b, Position::new(3, 0), 10);
+        assert_eq!((s.top_line(), s.top_line_offset()), (2, 97));
+        let mut s = screen(5, 10);
+        s.scroll_to(&b, Position::new(2, 25), 10);
+        s.scroll_to(&b, Position::new(3, 0), 10);
+        assert_eq!((s.top_line(), s.top_line_offset()), (2, 97));
     }
 }

@@ -28,7 +28,7 @@ pub use operator::{
     change, delete, put_after, put_before, shift_left, shift_lines, shift_right, yank,
     OperatorResult,
 };
-pub use parser::{CommandParser, MotionCommand, ParsedCommand, ParserState};
+pub use parser::{CommandParser, MotionCommand, ParsedCommand, ParserState, SearchMotion};
 pub use text_object::{
     is_blank, is_punct, is_word_char, next_bigword_end, next_bigword_start, next_word_end,
     next_word_start, prev_bigword_start, prev_word_start, word_end, word_start,

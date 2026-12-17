@@ -103,16 +103,6 @@ fn parse_search_line(body: &str, delim: char) -> Result<SearchLine> {
     })
 }
 
-/// An operator's `/` or `?` motion (motion `\0`): whether it goes the
-/// remembered search direction, its line offset, and, for the command
-/// itself, where its search ended.  A repeat (`.`) searches again.
-#[derive(Debug, Clone, Copy)]
-struct SearchMotion {
-    same_way: bool,
-    offset: Option<i64>,
-    found: Option<Position>,
-}
-
 /// Stores the last substitution for & and :& commands.
 #[derive(Debug, Clone)]
 pub struct LastSubstitution {
@@ -326,8 +316,9 @@ pub struct Editor {
     prog: &'static str,
     /// An operator waiting for the `/` or `?` prompt that is its motion.
     pending_search_op: Option<crate::command::ParsedCommand>,
-    /// An operator's `/` or `?` search motion (motion `\0`).
-    search_motion: Option<SearchMotion>,
+    /// Where the search typed for an operator's `/` or `?` motion ended,
+    /// for that command only: a repeat (`.`) searches again.
+    search_found: Option<Position>,
     /// Ex command line input.
     ex_input: String,
     /// The command-line prompt `ex_input` was opened with: `:` for an ex
@@ -503,7 +494,7 @@ impl Editor {
             initial_commands: Vec::new(),
             prog: "vi",
             pending_search_op: None,
-            search_motion: None,
+            search_found: None,
             ex_input: String::new(),
             ex_prompt: ':',
             options,
@@ -572,7 +563,7 @@ impl Editor {
             initial_commands: Vec::new(),
             prog: "vi",
             pending_search_op: None,
-            search_motion: None,
+            search_found: None,
             ex_input: String::new(),
             ex_prompt: ':',
             options,
@@ -644,7 +635,7 @@ impl Editor {
             initial_commands: Vec::new(),
             prog: "vi",
             pending_search_op: None,
-            search_motion: None,
+            search_found: None,
             ex_input: String::new(),
             ex_prompt: ':',
             options,
@@ -2357,17 +2348,15 @@ impl Editor {
         let same_way = self.search.direction() == dir;
         if let Some(mot) = op.motion.as_mut() {
             mot.motion = '\0';
+            mot.search = Some(crate::command::SearchMotion {
+                same_way,
+                offset: line.offset,
+            });
         }
-        self.search_motion = Some(SearchMotion {
-            same_way,
-            offset: line.offset,
-            found: Some(found),
-        });
+        self.search_found = Some(found);
         let outcome = self.execute_command(&op);
         // Used once: a repeat searches again.
-        if let Some(m) = self.search_motion.as_mut() {
-            m.found = None;
-        }
+        self.search_found = None;
         if let Err(e) = outcome {
             self.set_error(&e.to_string());
         }
@@ -3275,7 +3264,69 @@ impl Editor {
         &self,
         mot: &crate::command::MotionCommand,
     ) -> Result<crate::command::motion::MotionResult> {
-        self.motion(mot.motion, mot.count, mot.has_count, mot.char_arg)
+        match (mot.motion, mot.search) {
+            ('\0', Some(search)) => self.search_motion(search, mot.count),
+            _ => self.motion(mot.motion, mot.count, mot.has_count, mot.char_arg),
+        }
+    }
+
+    /// An operator's `/` or `?` motion: to the `count`th match -- the first
+    /// being where the typed search ended, or for a repeat, a new search --
+    /// exclusive; or with a line offset, whole lines to the line it names.
+    fn search_motion(
+        &self,
+        s: crate::command::SearchMotion,
+        count: usize,
+    ) -> Result<crate::command::motion::MotionResult> {
+        use crate::command::motion::MotionResult;
+        let buf = &self.buffer;
+        let found = self.search_matches(self.search_found, count, s.same_way)?;
+        Ok(match s.offset {
+            None => MotionResult::pos(found),
+            Some(offset) => {
+                let line =
+                    crate::ex::address::offset_line(found.line, offset, buf.line_count().max(1))
+                        .map_err(|_| ViError::InvalidCommand("offset past the buffer".into()))?;
+                MotionResult::pos(Position::new(line, 0)).linewise()
+            }
+        })
+    }
+
+    /// The `count`th match of the last search from the cursor, the
+    /// remembered direction or, unless `same_way`, the other; the first
+    /// is `first` if that is known.  With wrapscan the matches cycle: once
+    /// back at the first match, only the remainder of the count is left
+    /// to go.
+    fn search_matches(
+        &self,
+        first: Option<Position>,
+        count: usize,
+        same_way: bool,
+    ) -> Result<Position> {
+        let buf = &self.buffer;
+        let step = |pos| {
+            if same_way {
+                self.search.search(buf, pos)
+            } else {
+                self.search.search_opposite(buf, pos)
+            }
+        };
+        let mut pos = match first {
+            Some(p) => p,
+            None => step(buf.cursor())?,
+        };
+        let first = pos;
+        let mut left = count.max(1) - 1;
+        let mut cycle = 0usize;
+        while left > 0 {
+            pos = step(pos)?;
+            left -= 1;
+            cycle += 1;
+            if pos == first {
+                left %= cycle;
+            }
+        }
+        Ok(pos)
     }
 
     /// The one table of vi motions: where motion `m` (with `count`, and
@@ -3382,50 +3433,7 @@ impl Editor {
             }
             // The last search again, `count` times, the same way (`n`) or
             // the other (`N`).
-            'n' | 'N' => {
-                let step = |pos| {
-                    if m == 'n' {
-                        self.search.search(buf, pos)
-                    } else {
-                        self.search.search_opposite(buf, pos)
-                    }
-                };
-                // With wrapscan the matches cycle: once back at the first
-                // match, only the remainder of the count is left to go.
-                let mut pos = step(cur)?;
-                let first = pos;
-                let mut left = count - 1;
-                let mut cycle = 0usize;
-                while left > 0 {
-                    pos = step(pos)?;
-                    left -= 1;
-                    cycle += 1;
-                    if pos == first {
-                        left %= cycle;
-                    }
-                }
-                MotionResult::pos(pos)
-            }
-            // An operator's search motion with a line offset: whole lines
-            // to the line it names (see `search_as_motion`).
-            '\0' => {
-                let s = self
-                    .search_motion
-                    .ok_or_else(|| failed("no search to repeat"))?;
-                let found = match s.found {
-                    Some(found) => found,
-                    None if s.same_way => self.search.search(buf, cur)?,
-                    None => self.search.search_opposite(buf, cur)?,
-                };
-                match s.offset {
-                    None => MotionResult::pos(found),
-                    Some(offset) => {
-                        let line = crate::ex::address::offset_line(found.line, offset, last)
-                            .map_err(|_| failed("offset past the buffer"))?;
-                        MotionResult::pos(Position::new(line, 0)).linewise()
-                    }
-                }
-            }
+            'n' | 'N' => MotionResult::pos(self.search_matches(None, count, m == 'n')?),
             _ => return Err(ViError::InvalidCommand(format!("not a motion: {m}"))),
         })
     }

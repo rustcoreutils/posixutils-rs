@@ -70,6 +70,15 @@ impl ParsedCommand {
     }
 }
 
+/// An operator's `/` or `?` motion (motion `\0`): whether it searches the
+/// remembered direction, and its line offset.  It goes with the command,
+/// so `.` repeats this search and no other.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SearchMotion {
+    pub same_way: bool,
+    pub offset: Option<i64>,
+}
+
 /// Motion command for operators.
 #[derive(Debug, Clone)]
 pub struct MotionCommand {
@@ -81,6 +90,8 @@ pub struct MotionCommand {
     pub char_arg: Option<char>,
     /// Whether a count was given (`d3G` against `dG`).
     pub has_count: bool,
+    /// For motion `\0`, the search.
+    pub search: Option<SearchMotion>,
 }
 
 impl MotionCommand {
@@ -90,6 +101,7 @@ impl MotionCommand {
             motion,
             char_arg: None,
             has_count: false,
+            search: None,
         }
     }
 

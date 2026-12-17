@@ -480,3 +480,33 @@ fn test_search_offset_motions() {
     assert_eq!(e.get_buffer_text(), text);
     assert!(e.get_message().is_some());
 }
+
+/// A count on an operator's search counts matches, as `n` does, and `.`
+/// repeats it, with its own count if given.
+#[test]
+fn test_search_motion_counts() {
+    let text = "x foo foo foo foo\n";
+    assert_eq!(super::motions::text(text, "2d/foo\r"), "foo foo foo\n");
+    assert_eq!(super::motions::text(text, "d2/foo\r"), "foo foo foo\n");
+    assert_eq!(super::motions::text(text, "d/foo\r."), "foo foo foo\n");
+    assert_eq!(super::motions::text(text, "d/foo\r2."), "foo foo\n");
+    // With an offset, the count picks the match the offset counts from.
+    let lines = "a\nfoo\nb\nfoo\nc\n";
+    assert_eq!(super::motions::text(lines, "2d/foo/+0\r"), "c\n");
+}
+
+/// `.` repeats the operator search it recorded, not a later one that
+/// failed: no offset of that one.  The search is again, as `n`'s is, for
+/// the last RE -- which the failed command's search did set.
+#[test]
+fn test_dot_repeats_its_own_search_motion() {
+    let mut e = Editor::new_headless();
+    e.set_buffer_text("x foo bar foo bar\n");
+    e.execute_keys("d/foo\r");
+    assert_eq!(e.get_buffer_text(), "foo bar foo bar\n");
+    // Fails: the offset is past the buffer.  Nothing changes.
+    e.execute_keys("d/bar/+999\r");
+    assert_eq!(e.get_buffer_text(), "foo bar foo bar\n");
+    e.execute_keys("l.");
+    assert_eq!(e.get_buffer_text(), "fbar foo bar\n");
+}

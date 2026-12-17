@@ -307,6 +307,21 @@ pub struct Written {
     pub to_terminal: bool,
 }
 
+/// A write that failed: why, and the file as it stands after the attempt,
+/// if the write had opened it -- changed by the attempt, so what the next
+/// write is to expect.
+#[derive(Debug)]
+pub struct WriteFailed {
+    pub error: ViError,
+    pub stamp: Option<FileStamp>,
+}
+
+impl From<WriteFailed> for ViError {
+    fn from(failed: WriteFailed) -> Self {
+        failed.error
+    }
+}
+
 /// Write buffer lines -- `lines`, or all -- to `path`, appending or
 /// replacing its contents.
 ///
@@ -325,21 +340,37 @@ pub fn write_lines(
     lines: Option<(usize, usize)>,
     append: bool,
     expect: Expect,
-) -> Result<Written> {
+) -> std::result::Result<Written, WriteFailed> {
     let (start, end) = lines.unwrap_or((1, buffer.line_count()));
     let lines = || {
         (start..=end)
             .filter_map(|n| buffer.line(n))
             .map(|l| crate::bytes::encode(l.content()))
     };
-    let file = open_for_write(path, append, expect)?;
-    let regular = file.metadata()?.file_type().is_file();
+    let file =
+        open_for_write(path, append, expect).map_err(|error| WriteFailed { error, stamp: None })?;
+    let failed = |error: ViError| WriteFailed {
+        error,
+        stamp: FileStamp::of(&file).ok(),
+    };
+    let metadata = file.metadata().map_err(|e| failed(e.into()))?;
+    let regular = metadata.file_type().is_file();
     // SAFETY: isatty on an open descriptor.
     let to_terminal = unsafe { libc::isatty(std::os::fd::AsRawFd::as_raw_fd(&file)) } == 1;
 
     let length: u64 = lines().map(|l| l.len() as u64 + 1).sum();
     if regular && !append {
-        reserve(&file, length)?;
+        if let Err(e) = reserve(&file, length) {
+            // A reservation that failed may still have made the file
+            // longer: put it back as it was.
+            if let Err(e) = file.set_len(metadata.len()) {
+                return Err(failed(ViError::WriteIncomplete(
+                    path.display().to_string(),
+                    e,
+                )));
+            }
+            return Err(failed(e));
+        }
     }
     // From here on, a failure may leave the file part written.
     let count = (|| -> std::io::Result<usize> {
@@ -360,13 +391,13 @@ pub fn write_lines(
         }
         Ok(count)
     })()
-    .map_err(|e| ViError::WriteIncomplete(path.display().to_string(), e))?;
+    .map_err(|e| failed(ViError::WriteIncomplete(path.display().to_string(), e)))?;
     Ok(Written {
         stats: WriteStats {
             lines: count,
             bytes: length as usize,
         },
-        stamp: FileStamp::of(&file)?,
+        stamp: FileStamp::of(&file).map_err(|e| failed(e.into()))?,
         to_terminal,
     })
 }

@@ -1320,3 +1320,42 @@ fn test_pty_vi_exrc_map_with_a_quoted_carriage_return() {
         "the .exrc mapping must have kept its carriage return"
     );
 }
+
+/// A `:w` that fails -- here at the file-size limit -- leaves the file as
+/// one the next `:w` may write: not refused as changed by someone else.
+#[test]
+fn test_pty_vi_write_after_a_failed_write() {
+    // Over the limit already: reading it is not writing it.
+    let (td, path) = fixture("f.txt", &"0123456789\n".repeat(500));
+    let pair = native_pty_system()
+        .openpty(PtySize {
+            rows: 25,
+            cols: 80,
+            pixel_width: 0,
+            pixel_height: 0,
+        })
+        .unwrap();
+    // A 4 KiB limit on the files vi writes (`ulimit -f` counts 512-byte
+    // blocks).
+    let mut cmd = CommandBuilder::new("/bin/sh");
+    cmd.args(["-c", "ulimit -f 8 && exec \"$0\" \"$1\""]);
+    cmd.arg(env!("CARGO_BIN_EXE_vi"));
+    cmd.arg(&path);
+    cmd.env_remove("USER");
+    cmd.env("TERM", "vt100");
+    cmd.env("TMPDIR", td.path());
+    let mut child = pair.slave.spawn_command(cmd).unwrap();
+    drop(pair.slave);
+    let screen = spawn_reader_drain(pair.master.try_clone_reader().unwrap());
+    let mut writer = pair.master.take_writer().unwrap();
+
+    thread::sleep(Duration::from_millis(500));
+    write_keys(&mut writer, "x:w\r");
+    thread::sleep(Duration::from_millis(300));
+    write_keys(&mut writer, ":2,$d\r:w\r:q\r");
+    let exited = wait_with_timeout(&mut child, Duration::from_secs(5));
+    let shown = screen.lock().unwrap();
+    let tail = String::from_utf8_lossy(&shown[shown.len().saturating_sub(600)..]);
+    assert!(exited, "vi did not quit; the screen ended {tail:?}");
+    assert_eq!(fs::read_to_string(&path).unwrap(), "123456789\n");
+}

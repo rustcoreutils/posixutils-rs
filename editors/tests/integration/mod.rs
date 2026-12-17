@@ -874,14 +874,26 @@ fn test_file_write_refuses_a_file_changed_since_read() {
     let (buffer, stamp) = file::read_file(&path).unwrap();
     fs::write(&path, "changed elsewhere\n").unwrap();
     let result = file::write_lines(&buffer, &path, None, false, file::Expect::Stamp(stamp));
-    assert!(matches!(result, Err(vi_rs::ViError::FileChanged(_))));
+    assert!(matches!(
+        result,
+        Err(file::WriteFailed {
+            error: vi_rs::ViError::FileChanged(_),
+            ..
+        })
+    ));
     assert_eq!(fs::read_to_string(&path).unwrap(), "changed elsewhere\n");
 
     // A file there when vi saw none was put there by something else.
     let fresh = dir.path().join("g");
     fs::write(&fresh, "made elsewhere\n").unwrap();
     let result = file::write_lines(&buffer, &fresh, None, false, file::Expect::Stamp(None));
-    assert!(matches!(result, Err(vi_rs::ViError::FileChanged(_))));
+    assert!(matches!(
+        result,
+        Err(file::WriteFailed {
+            error: vi_rs::ViError::FileChanged(_),
+            ..
+        })
+    ));
 
     // The stamp a write returns is what the next write expects.
     let (_, stamp) = file::read_file(&path).unwrap();

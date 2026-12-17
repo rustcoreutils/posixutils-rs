@@ -46,7 +46,9 @@ pub use command::{
 pub use editor::{Editor, ExInsertMode, FindCommand, LastCommand};
 pub use error::{Result, ViError};
 pub use ex::{parse_ex_command, Address, AddressRange, ExCommand, ExResult};
-pub use file::{read_file, write_lines, Expect, FileInfo, FileManager, FileStamp, WriteStats};
+pub use file::{
+    read_file, write_lines, Expect, FileInfo, FileManager, FileStamp, WriteFailed, WriteStats,
+};
 pub use input::{InputReader, Key};
 pub use mode::{enter_insert_mode, process_insert_key, InsertKind, InsertState, Mode};
 pub use options::Options;

@@ -5350,19 +5350,29 @@ impl Editor {
         }
         let written = match write_lines(&self.buffer, &path, lines, append, expect) {
             Ok(written) => written,
-            // Made since the check above: refused by the same rule.
-            Err(ViError::FileChanged(_)) if must_be_new.is_some() => {
-                return Err(must_be_new.expect("guarded"));
+            Err(failed) => {
+                // The attempt changed the edit file: the next write expects
+                // it as this one left it, not as something else's change.
+                if let (true, Some(stamp)) = (is_current, failed.stamp) {
+                    self.disk = Some((path.clone(), Some(stamp)));
+                }
+                return Err(match failed.error {
+                    // Made since the check above: refused by the same rule.
+                    ViError::FileChanged(_) if must_be_new.is_some() => {
+                        must_be_new.expect("guarded")
+                    }
+                    e @ ViError::WriteIncomplete(..) if is_current => {
+                        // The edit file may now be part new, part old: the
+                        // buffer is the only whole copy.  Modified, so that
+                        // a quit refuses; saved for recovery, whatever the
+                        // last snapshot was.
+                        self.buffer.mark_modified();
+                        let _ = self.snapshot();
+                        e
+                    }
+                    e => e,
+                });
             }
-            Err(e @ ViError::WriteIncomplete(..)) if is_current => {
-                // The edit file may now be part new, part old: the buffer
-                // is the only whole copy.  Modified, so that a quit refuses;
-                // saved for recovery, whatever the last snapshot was.
-                self.buffer.mark_modified();
-                let _ = self.snapshot();
-                return Err(e);
-            }
-            Err(e) => return Err(e),
         };
         if is_current {
             self.disk = Some((path.clone(), Some(written.stamp)));

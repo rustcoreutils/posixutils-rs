@@ -1412,3 +1412,19 @@ fn test_pty_vi_ex_output_waits_for_a_key() {
     assert!(prompted && listed, "the output was not shown");
     assert_eq!(fs::read_to_string(&path).unwrap(), "one\ntwo\nthree\n");
 }
+
+/// `:set ts` redraws the text with the new tab stops.
+#[test]
+fn test_pty_vi_set_tabstop_changes_the_display() {
+    let (td, path) = fixture("tabs.txt", "a\tX\n");
+    let mut vi = ViPtySession::with_tmpdir(&path, td.path());
+    vi.sleep_ms(500);
+    let eight = vi.shown("a       X");
+    vi.keys(":set ts=4\r");
+    vi.sleep_ms(300);
+    let four = vi.shown("a   X");
+    vi.keys(":q\r");
+    assert!(vi.wait());
+    assert!(eight, "not drawn with tab stops of 8 at first");
+    assert!(four, "`:set ts=4` did not redraw with tab stops of 4");
+}

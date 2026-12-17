@@ -3775,7 +3775,10 @@ impl Editor {
                 Ok(ExResult::Continue)
             }
             ExCommand::Set { args } => {
-                if let Some(msg) = self.options.set(&args)? {
+                let shown = self.options.set(&args);
+                // The screen draws with the option's tab stops.
+                self.screen.set_tabstop(self.options.tabstop);
+                if let Some(msg) = shown? {
                     // Route query/display output through Output so it prints in ex mode
                     // (Message is for informational status, suppressed in -s mode)
                     Ok(ExResult::CommandOutput(

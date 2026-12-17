@@ -374,6 +374,8 @@ fn sentence_starts(buffer: &Buffer) -> Vec<Position> {
     }
     starts.sort();
     starts.dedup();
+    // In order as found; one position may be found twice.
+    starts.dedup();
     starts
 }
 
@@ -391,16 +393,13 @@ fn buffer_end(buffer: &Buffer) -> Position {
 pub fn move_sentence_forward(buffer: &Buffer, count: usize) -> Result<MotionResult> {
     let cur = buffer.cursor();
     let starts = sentence_starts(buffer);
-    let mut pos = cur;
-    for _ in 0..count.max(1) {
-        match starts.iter().copied().find(|p| *p > pos) {
-            Some(p) => pos = p,
-            None => {
-                pos = buffer_end(buffer);
-                break;
-            }
-        }
-    }
+    // The `count`th start after the cursor, found by search: a step at a
+    // time costs the count times the sentences.
+    let after = starts.partition_point(|p| *p <= cur);
+    let pos = after
+        .checked_add(count.max(1) - 1)
+        .and_then(|i| starts.get(i).copied())
+        .unwrap_or_else(|| buffer_end(buffer));
     let range = Range::chars(cur, pos);
     Ok(MotionResult::with_range(pos, range))
 }
@@ -409,16 +408,11 @@ pub fn move_sentence_forward(buffer: &Buffer, count: usize) -> Result<MotionResu
 pub fn move_sentence_backward(buffer: &Buffer, count: usize) -> Result<MotionResult> {
     let cur = buffer.cursor();
     let starts = sentence_starts(buffer);
-    let mut pos = cur;
-    for _ in 0..count.max(1) {
-        match starts.iter().copied().rev().find(|p| *p < pos) {
-            Some(p) => pos = p,
-            None => {
-                pos = Position::new(1, 0);
-                break;
-            }
-        }
-    }
+    // The `count`th start before the cursor, found by search.
+    let before = starts.partition_point(|p| *p < cur);
+    let pos = before
+        .checked_sub(count.max(1))
+        .map_or(Position::new(1, 0), |i| starts[i]);
     let range = Range::chars(pos, cur);
     Ok(MotionResult::with_range(pos, range))
 }

@@ -72,3 +72,13 @@ fn test_counted_char_commands_on_a_long_line() {
     timed(&mut e, &format!("{N}rb"), limit);
     assert_eq!(e.get_buffer_text(), format!("{}\n", "b".repeat(N)));
 }
+
+/// A counted `)` costs no more than one look through the sentences.
+#[test]
+fn test_counted_sentence_motion_over_many_sentences() {
+    const N: usize = 50_000;
+    let text = "A b.  ".repeat(N) + "\n";
+    let mut e = editor(&text);
+    timed(&mut e, &format!("{})", N - 1), Duration::from_secs(5));
+    assert_eq!(e.get_cursor().column, (N - 1) * 6);
+}

@@ -279,6 +279,8 @@ fn test_substitute_repeats_and_percent() {
     assert_eq!(file("1s/a/X/\n/b/\n2s"), "Xb\nXb\n");
     assert_eq!(file("1s/a/Y/\n2s/b/%/"), "Yb\naY\n");
     assert_eq!(file("1s/a/Y/\n2s/b/\\%/"), "Yb\na%\n");
+    // `%` as the delimiter, escaped, is a literal `%` too.
+    assert_eq!(file("1s/a/Y/\n2s%b%\\%%"), "Yb\na%\n");
     // An empty pattern alone is still the last RE.
     assert_eq!(file("1s/a/X/\n/b/\n2s//Z/"), "Xb\naZ\n");
     let (_, err, code, _) = ex("ab\n", "s/a/%/\nq!\n");

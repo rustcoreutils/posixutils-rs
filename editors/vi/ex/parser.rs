@@ -751,7 +751,9 @@ fn scan_replacement(input: &str, delim: char) -> (String, &str) {
         }
         if c == '\\' {
             match chars.next() {
-                Some((_, d)) if d == delim && !matches!(d, '&' | '~') => out.push(d),
+                // An escaped delimiter is that character, literally: kept
+                // escaped where it alone would mean something else.
+                Some((_, d)) if d == delim && !matches!(d, '&' | '~' | '%') => out.push(d),
                 Some((_, d)) => {
                     out.push('\\');
                     out.push(d);

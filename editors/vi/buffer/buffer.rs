@@ -122,13 +122,9 @@ impl Buffer {
         Self::from_lines(split_lines(text).map(Line::from))
     }
 
-    /// Create a buffer of text read in -- a file's bytes, decoded a line at
-    /// a time ([`decode_lines`]).
-    pub fn from_bytes(bytes: &[u8]) -> Self {
-        Self::from_lines(decode_lines(bytes))
-    }
-
-    fn from_lines(lines: impl IntoIterator<Item = Line>) -> Self {
+    /// Create a buffer of lines read in ([`super::LineReader`]), stored
+    /// as they come.
+    pub fn from_lines(lines: impl IntoIterator<Item = Line>) -> Self {
         let lines: BlockVec<Entry> = lines
             .into_iter()
             .enumerate()
@@ -152,23 +148,21 @@ impl Buffer {
 
     // ---- the two primitives every change goes through ----
 
-    /// A new line, with a new identity.
-    fn fresh(&mut self, line: Line) -> Entry {
-        let id = LineId(self.next_id);
-        self.next_id += 1;
-        Entry { id, line }
-    }
-
     /// Replace the lines at indices `at..end` (from 0, clamped) with `new`,
     /// recording the change; returns the lines removed.
-    fn splice_entries(&mut self, at: usize, end: usize, new: Vec<Entry>) -> Vec<Entry> {
+    fn splice_entries(
+        &mut self,
+        at: usize,
+        end: usize,
+        new: impl IntoIterator<Item = Entry>,
+    ) -> Vec<Entry> {
         let at = at.min(self.lines.len());
         let end = end.clamp(at, self.lines.len());
-        if at == end && new.is_empty() {
+        let mut new = new.into_iter().peekable();
+        if at == end && new.peek().is_none() {
             return Vec::new();
         }
-        let added = new.len();
-        let removed = self.store(at, end, new);
+        let (removed, added) = self.store(at, end, new);
         self.history.record(
             Splice {
                 at,
@@ -183,30 +177,36 @@ impl Buffer {
 
     /// Replace the lines at indices `at..end` in the store, unrecorded,
     /// keeping the set of removed lines while one is kept.  Every change to
-    /// the lines, recorded or a reversal, goes through here.
-    fn store(&mut self, at: usize, end: usize, new: Vec<Entry>) -> Vec<Entry> {
-        if let Some(gone) = &mut self.gone {
-            for e in &new {
-                gone.remove(&e.id);
-            }
-        }
-        // The lines anchors are on, to note which go and which come back.
-        let mut anchored: Vec<LineId> = self.anchors().map(|a| a.id).collect();
-        anchored.sort_unstable();
-        let came: Vec<LineId> = if anchored.is_empty() {
-            Vec::new()
-        } else {
-            new.iter()
-                .map(|e| e.id)
-                .filter(|id| anchored.binary_search(id).is_ok())
-                .collect()
-        };
+    /// the lines, recorded or a reversal, goes through here.  Returns the
+    /// lines removed and the number added; the new lines go into the store
+    /// as they come.
+    fn store(
+        &mut self,
+        at: usize,
+        end: usize,
+        new: impl IntoIterator<Item = Entry>,
+    ) -> (Vec<Entry>, usize) {
+        let before = self.lines.len();
+        let at = at.min(before);
         let removed = self.lines.splice(at, end, new);
+        let added = self.lines.len() + removed.len() - before;
         self.changes += 1;
         if let Some(gone) = &mut self.gone {
+            for e in self.lines.range(at, at + added) {
+                gone.remove(&e.id);
+            }
             gone.extend(removed.iter().map(|e| e.id));
         }
+        // The lines anchors are on, to note which went and which came back.
+        let mut anchored: Vec<LineId> = self.anchors().map(|a| a.id).collect();
+        anchored.sort_unstable();
         if !anchored.is_empty() {
+            let came: Vec<LineId> = self
+                .lines
+                .range(at, at + added)
+                .map(|e| e.id)
+                .filter(|id| anchored.binary_search(id).is_ok())
+                .collect();
             let went: Vec<LineId> = removed
                 .iter()
                 .map(|e| e.id)
@@ -221,7 +221,7 @@ impl Buffer {
                 }
             }
         }
-        removed
+        (removed, added)
     }
 
     /// The set marks and held positions.
@@ -240,11 +240,17 @@ impl Buffer {
         end: usize,
         new: impl IntoIterator<Item = Line>,
     ) -> Vec<Line> {
-        let new = new.into_iter().map(|l| self.fresh(l)).collect();
-        self.splice_entries(at, end, new)
-            .into_iter()
-            .map(|e| e.line)
-            .collect()
+        // New identities, numbered as the lines come.
+        let first = self.next_id;
+        let mut made = 0;
+        let new = new.into_iter().map(|line| {
+            let id = LineId(first + made);
+            made += 1;
+            Entry { id, line }
+        });
+        let removed = self.splice_entries(at, end, new);
+        self.next_id = first + made;
+        removed.into_iter().map(|e| e.line).collect()
     }
 
     /// Change the line at index `idx` (from 0) in place, recording the
@@ -339,7 +345,7 @@ impl Buffer {
             let at = splice.at.min(self.lines.len());
             let restored = splice.removed.len();
             put_back.extend(splice.removed.iter().map(|e| (e.id, at)));
-            let taken = self.store(at, at + splice.added, splice.removed);
+            let (taken, _) = self.store(at, at + splice.added, splice.removed);
             if restored == 0 && !taken.is_empty() {
                 let prev = at.checked_sub(1).and_then(|i| self.lines.get(i));
                 before_gap.push((prev.map(|e| e.id), at));
@@ -1091,41 +1097,10 @@ pub fn split_lines(text: &str) -> impl Iterator<Item = &str> {
         .map(|line| line.strip_suffix('\n').unwrap_or(line))
 }
 
-/// Text read in -- a file, a command's output -- as lines: split at each
-/// newline (the last line's is optional), and each line decoded on its own
-/// ([`crate::bytes::decode`]), so the text is never held whole as a
-/// string as well as in lines.  A newline byte is never part of a
-/// multibyte character, so this is the decoding of the whole, split.
-/// The lines come one at a time, to be stored as they come.
-pub fn decode_lines(bytes: &[u8]) -> impl Iterator<Item = Line> + '_ {
-    bytes
-        .split_inclusive(|&b| b == b'\n')
-        .map(|l| Line::from(crate::bytes::decode(l.strip_suffix(b"\n").unwrap_or(l))))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::undo::GroupKind;
-
-    #[test]
-    fn test_decode_lines_is_decode_then_split() {
-        for bytes in [
-            &b""[..],
-            b"\n",
-            b"a",
-            b"a\n\nb\n",
-            b"a\r\nb",
-            b"\xe2\x82\n\xff\n\xe2\x82\xac",
-            b"\xe2\x82",
-        ] {
-            let whole = crate::bytes::decode(bytes);
-            let split: Vec<&str> = split_lines(&whole).collect();
-            let lines: Vec<Line> = decode_lines(bytes).collect();
-            let got: Vec<&str> = lines.iter().map(Line::content).collect();
-            assert_eq!(got, split, "{bytes:?}");
-        }
-    }
 
     #[test]
     fn test_empty_buffer() {

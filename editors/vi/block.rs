@@ -47,8 +47,12 @@ impl<T> Default for BlockVec<T> {
 }
 
 impl<T> FromIterator<T> for BlockVec<T> {
+    /// The elements go into blocks as they come, never all into one vector
+    /// first.
     fn from_iter<I: IntoIterator<Item = T>>(iter: I) -> Self {
-        BlockVec::from_vec(iter.into_iter().collect())
+        let mut s = BlockVec::default();
+        s.splice(0, 0, iter);
+        s
     }
 }
 
@@ -130,8 +134,10 @@ impl<T> BlockVec<T> {
     }
 
     /// Replace elements `start..end` (clamped to the store) with `new`,
-    /// returning the elements removed, in order.
-    pub fn splice(&mut self, start: usize, end: usize, new: Vec<T>) -> Vec<T> {
+    /// returning the elements removed, in order.  The new elements go into
+    /// blocks as they come, so a long run of them is never held in one
+    /// vector as well.
+    pub fn splice(&mut self, start: usize, end: usize, new: impl IntoIterator<Item = T>) -> Vec<T> {
         let start = start.min(self.len);
         let end = end.clamp(start, self.len);
         let (first, offset) = self.locate(start);
@@ -148,51 +154,96 @@ impl<T> BlockVec<T> {
             }
         }
 
-        self.len = self.len - removed.len() + new.len();
-        self.blocks[first].splice(offset..offset, new);
-        self.rebalance(first, last);
-        removed
-    }
-
-    /// Restore the block invariants over blocks `first..=last`, the ones an
-    /// edit touched, and renumber from there.
-    fn rebalance(&mut self, first: usize, last: usize) {
-        // Blocks the removal emptied go, but there is always one block.
-        for b in (first..=last).rev() {
-            if self.blocks[b].is_empty() && self.blocks.len() > 1 {
+        // Blocks after the first that the removal emptied go.
+        for b in (first + 1..=last).rev() {
+            if self.blocks[b].is_empty() {
                 self.blocks.remove(b);
             }
         }
-        let mut at = first.min(self.blocks.len() - 1);
-        // The block an insertion went into is cut back to size.
-        if self.blocks[at].len() > 2 * BLOCK {
-            let big = std::mem::take(&mut self.blocks[at]);
-            let cut = chunks(big);
-            let n = cut.len();
-            self.blocks.splice(at..=at, cut);
-            at += n - 1;
+
+        // The new elements go in at `offset` in block `first`: what follows
+        // that point is set aside, the block filled up to twice a block,
+        // the rest cut into blocks of their own, and what was set aside put
+        // back after the last.
+        let tail = self.blocks[first].split_off(offset);
+        let mut new = new.into_iter();
+        let mut added = 0;
+        let room = (2 * BLOCK).saturating_sub(self.blocks[first].len());
+        for item in new.by_ref().take(room) {
+            self.blocks[first].push(item);
+            added += 1;
         }
-        // A block left small joins a neighbour: this one and the next, and
-        // the one before and this one.
-        self.merge_if_small(at);
-        if let Some(prev) = at.checked_sub(1) {
-            self.merge_if_small(prev);
+        let mut cut = Vec::new();
+        loop {
+            let block: Vec<T> = new.by_ref().take(BLOCK).collect();
+            if block.is_empty() {
+                break;
+            }
+            added += block.len();
+            cut.push(block);
         }
-        let from = first.saturating_sub(1).min(self.blocks.len() - 1);
-        self.renumber(from);
+        let last_new = first + cut.len();
+        self.blocks.splice(first + 1..first + 1, cut);
+        self.blocks[last_new].extend(tail);
+
+        self.len = self.len - removed.len() + added;
+        self.rebalance(first, last_new);
+        removed
+    }
+
+    /// Restore the block invariants around blocks `first..=last`, the ones
+    /// an edit touched, and renumber from there.
+    fn rebalance(&mut self, first: usize, last: usize) {
+        // An emptied block goes, but there is always one block.
+        let mut hi = last;
+        for b in (first..=last).rev() {
+            if self.blocks[b].is_empty() && self.blocks.len() > 1 {
+                self.blocks.remove(b);
+                hi = hi.saturating_sub(1);
+            }
+        }
+        // The touched blocks and a neighbour on each side.
+        let lo = first.saturating_sub(1).min(self.blocks.len() - 1);
+        let mut hi = (hi + 1).min(self.blocks.len() - 1);
+        // A block grown past twice the size is cut back.
+        let mut b = lo;
+        while b <= hi {
+            if self.blocks[b].len() > 2 * BLOCK {
+                let big = std::mem::take(&mut self.blocks[b]);
+                let cut = chunks(big);
+                let n = cut.len();
+                self.blocks.splice(b..=b, cut);
+                hi += n - 1;
+                b += n;
+            } else {
+                b += 1;
+            }
+        }
+        // A block left small joins a neighbour.
+        let mut b = lo;
+        while b < hi {
+            if self.merge_if_small(b) {
+                hi -= 1;
+            } else {
+                b += 1;
+            }
+        }
+        self.renumber(lo);
     }
 
     /// Merge blocks `b` and `b + 1` if either is under a quarter of a block
-    /// and together they fit in two.
-    fn merge_if_small(&mut self, b: usize) {
+    /// and together they fit in two; returns whether they were.
+    fn merge_if_small(&mut self, b: usize) -> bool {
         if b + 1 >= self.blocks.len() {
-            return;
+            return false;
         }
         let (x, y) = (self.blocks[b].len(), self.blocks[b + 1].len());
-        if (x < BLOCK / 4 || y < BLOCK / 4) && x + y <= 2 * BLOCK {
+        let merge = (x < BLOCK / 4 || y < BLOCK / 4) && x + y <= 2 * BLOCK;
+        if merge {
             let next = self.blocks.remove(b + 1);
             self.blocks[b].extend(next);
         }
+        merge
     }
 
     /// Recompute `starts` from block `from` on.
@@ -319,6 +370,34 @@ mod tests {
         check(&s);
     }
 
+    /// Splices of every size at every place keep the contents and the
+    /// invariants, checked against a plain vector.
+    #[test]
+    fn test_splices_keep_the_invariants() {
+        let mut s: BlockVec<u32> = BlockVec::default();
+        let mut model: Vec<u32> = Vec::new();
+        // A fixed pseudo-random sequence (xorshift), so the test repeats.
+        let mut x: u32 = 2_463_534_242;
+        let mut next = |n: usize| {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            x as usize % n.max(1)
+        };
+        let mut serial = 0;
+        for _ in 0..400 {
+            let start = next(model.len() + 1);
+            let end = start + next((model.len() - start).min(3000) + 1);
+            let n = [0, 1, 7, 300, 1500, 5000][next(6)];
+            let new: Vec<u32> = (serial..serial + n as u32).collect();
+            serial += n as u32;
+            let gone: Vec<u32> = model.splice(start..end, new.iter().copied()).collect();
+            assert_eq!(s.splice(start, end, new), gone);
+            check(&s);
+            assert_eq!(items(&s), model);
+        }
+    }
+
     #[test]
     fn test_position_near_looks_both_ways() {
         let s: BlockVec<u32> = (0..3000).collect();
@@ -338,7 +417,7 @@ mod tests {
         s.splice(0, 10, Vec::new());
         check(&s);
         assert!(s.is_empty());
-        s.splice(0, 0, (0..5000).collect());
+        s.splice(0, 0, 0..5000);
         check(&s);
         assert_eq!(s.len(), 5000);
     }

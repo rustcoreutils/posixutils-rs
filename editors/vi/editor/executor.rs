@@ -14,7 +14,7 @@
 //! while remaining part of the same `Editor` type.
 
 use super::Editor;
-use crate::buffer::{decode_lines, split_lines, Line, Position, Range};
+use crate::buffer::{split_lines, Line, LineReader, Position, Range};
 use crate::error::{Result, ViError};
 use crate::ex::address::{AddrCtx, Address};
 use crate::ex::command::{strip_line_terminator, SubstituteFlags};
@@ -178,19 +178,20 @@ impl Editor {
             .or_else(|| self.files.current_file().map(crate::bytes::from_path))
             .ok_or(ViError::NoFileName)?;
 
-        let raw = std::fs::read(crate::bytes::path(&path)).map_err(ViError::Io)?;
+        let input = std::fs::File::open(crate::bytes::path(&path)).map_err(ViError::Io)?;
         // A file argument is the current pathname if there is
         // none, and otherwise the alternate.
         if let Some(f) = file {
             self.files.note_file_argument(&crate::bytes::path(f));
         }
-        let bytes = raw.len();
+        // The lines go in as they are read.  A read error ends them: what
+        // was read stays, an edit like any other, and the error is reported.
+        let mut lines = LineReader::new(std::io::BufReader::new(input));
         let before = self.buffer.line_count();
-        self.buffer
-            .insert_lines_after(insert_after, decode_lines(&raw));
-        drop(raw);
+        self.buffer.insert_lines_after(insert_after, &mut lines);
         let count = self.buffer.line_count() - before;
         self.buffer.set_line(insert_after + count);
+        let bytes = lines.finish().map_err(ViError::Io)?;
 
         self.set_message(&format!("\"{}\" {} lines, {} bytes", path, count, bytes));
         Ok(())

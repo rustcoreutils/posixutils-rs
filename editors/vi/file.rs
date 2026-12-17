@@ -268,17 +268,17 @@ impl FileStamp {
 /// reported: `Path::exists` is false whenever `stat` fails, so testing it
 /// opened a file behind an unsearchable directory as an empty buffer.
 pub fn read_file(path: &Path) -> Result<(Buffer, Option<FileStamp>)> {
-    use std::io::Read;
-    let mut file = match File::open(path) {
+    let file = match File::open(path) {
         Ok(file) => file,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((Buffer::new(), None)),
         Err(e) => return Err(e.into()),
     };
     // The stamp before the read: a change made during it then shows.
     let stamp = FileStamp::of(&file)?;
-    let mut bytes = Vec::new();
-    file.read_to_end(&mut bytes)?;
-    Ok((Buffer::from_bytes(&bytes), Some(stamp)))
+    let mut lines = crate::buffer::LineReader::new(std::io::BufReader::new(file));
+    let buffer = Buffer::from_lines(&mut lines);
+    lines.finish()?;
+    Ok((buffer, Some(stamp)))
 }
 
 /// What is to be checked of a file before it is overwritten: that it is

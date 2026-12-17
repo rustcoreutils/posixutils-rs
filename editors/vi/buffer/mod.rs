@@ -15,13 +15,13 @@
 mod buffer;
 mod line;
 mod position;
+mod read;
 pub mod repeat;
 
-pub use buffer::{
-    decode_lines, mark_slot, split_lines, Buffer, Entry, LineId, CONTEXT_MARK, MARK_SLOTS,
-};
+pub use buffer::{mark_slot, split_lines, Buffer, Entry, LineId, CONTEXT_MARK, MARK_SLOTS};
 pub use line::{
     ceil_char_boundary, char_index_at_byte, display_col, floor_char_boundary, leading_blank_width,
     next_char_boundary, prev_char_boundary, render_indent, Line,
 };
 pub use position::{BufferMode, Position, Range};
+pub use read::{decode_lines, LineReader};

@@ -172,3 +172,31 @@ fn test_destination_search_address_is_the_last_re() {
     // After `t` the copy is current; `2s//X/` then uses the destination RE.
     assert_eq!(ok(ABCD, "1t/b/\n2s//X/\n%p\nq!\n"), "a\nX\na\nc\nd\n");
 }
+
+/// `$` in an empty buffer is line 0, as `.` is.
+#[test]
+fn test_last_line_of_an_empty_buffer_is_zero() {
+    let (out, _, code, _) = ex("", "$=\nq!\n");
+    assert_eq!((out.as_str(), code), ("0\n", 0));
+    let (_, _, code, file) = ex("", "$a\nx\n.\nw\nq\n");
+    assert_eq!((file.as_str(), code), ("x\n", 0));
+}
+
+/// A flag `s` does not know is an error, not ignored.
+#[test]
+fn test_unknown_substitute_flag_is_an_error() {
+    let (_, err, code, file) = ex("abc\n", "s/a/b/z\nw\nq\n");
+    assert_ne!(code, 0);
+    assert!(!err.is_empty());
+    assert_eq!(file, "abc\n");
+    let (_, _, code, file) = ex("abc\n", "s/a/b/ g 1\nw\nq\n");
+    assert_eq!((file.as_str(), code), ("bbc\n", 0));
+}
+
+/// There is no `backup` option.
+#[test]
+fn test_set_backup_is_an_unknown_option() {
+    let (_, err, code, _) = ex("a\n", "set backup\nq!\n");
+    assert_ne!(code, 0);
+    assert!(!err.is_empty());
+}

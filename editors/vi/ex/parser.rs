@@ -482,7 +482,7 @@ fn parse_command(input: &str, flags: &mut ExFlags) -> Result<ExCommand> {
 
         // Repeat substitute (&)
         "&" => {
-            let flags = SubstituteFlags::parse(args);
+            let flags = SubstituteFlags::parse(args)?;
             Ok(ExCommand::RepeatSubstitute { range, flags })
         }
 
@@ -492,7 +492,7 @@ fn parse_command(input: &str, flags: &mut ExFlags) -> Result<ExCommand> {
         // the most recent RE, whether that came from a search or a substitute.
         "~" => {
             let (flags_str, line_count) = split_subst_flags(args);
-            let mut flags = SubstituteFlags::parse(&flags_str);
+            let mut flags = SubstituteFlags::parse(&flags_str)?;
             flags.line_count = line_count;
             Ok(ExCommand::TildeSubstitute { range, flags })
         }
@@ -690,7 +690,7 @@ fn parse_substitute(range: AddressRange, args: &str) -> Result<ExCommand> {
     // Bare `s`, optionally followed by flags/count: `s`, `s g`, `s 3`.
     if args.is_empty() || args.chars().next().is_some_and(|c| c.is_alphanumeric()) {
         let (flags, line_count) = split_subst_flags(args);
-        let mut flags = SubstituteFlags::parse(&flags);
+        let mut flags = SubstituteFlags::parse(&flags)?;
         flags.line_count = line_count;
         return Ok(ExCommand::Substitute {
             range,
@@ -708,7 +708,7 @@ fn parse_substitute(range: AddressRange, args: &str) -> Result<ExCommand> {
     let (pattern, rest) = scan_pattern(&args[delim.len_utf8()..], delim);
     let (replacement, trailing) = scan_replacement(rest, delim);
     let (flags_str, line_count) = split_subst_flags(trailing);
-    let mut flags = SubstituteFlags::parse(&flags_str);
+    let mut flags = SubstituteFlags::parse(&flags_str)?;
     flags.line_count = line_count;
 
     Ok(ExCommand::Substitute {

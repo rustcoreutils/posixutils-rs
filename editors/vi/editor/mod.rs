@@ -2803,7 +2803,7 @@ impl Editor {
     fn is_repeatable_command(cmd: &crate::command::ParsedCommand) -> bool {
         matches!(
             cmd.command,
-            'x' | 'X' | 'd' | 'c' | 'p' | 'P' | 'J' | 'r' | '~' | 'D' | '>' | '<' | 'Y' | '!'
+            'x' | 'X' | 'd' | 'c' | 'p' | 'P' | 'J' | 'r' | '~' | 'D' | '>' | '<' | 'y' | 'Y' | '!'
         )
     }
 

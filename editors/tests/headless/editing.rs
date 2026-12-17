@@ -358,6 +358,15 @@ fn test_upper_u_on_unchanged_line_is_a_noop() {
     );
 }
 
+/// `.` repeats `y`, as POSIX lists it among the commands `.` repeats.
+#[test]
+fn test_dot_repeats_a_yank() {
+    let mut e = Editor::new_headless();
+    e.set_buffer_text("one two three\n");
+    e.execute_keys("yww.P");
+    assert_eq!(e.get_buffer_text(), "one two two three\n");
+}
+
 /// Backspace over a line break typed in the same insert takes the break
 /// back and nothing else: the blanks after it stay.
 #[test]

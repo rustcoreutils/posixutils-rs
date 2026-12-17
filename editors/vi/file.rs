@@ -538,20 +538,6 @@ pub struct FileInfo {
     pub readonly: bool,
 }
 
-/// Create a backup of a file.
-pub fn create_backup(path: &Path) -> Result<()> {
-    if path.exists() {
-        let mut backup_path = path.to_path_buf();
-        let name = backup_path
-            .file_name()
-            .map(|n| n.to_string_lossy().to_string())
-            .unwrap_or_default();
-        backup_path.set_file_name(format!("{}.bak", name));
-        fs::copy(path, backup_path)?;
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

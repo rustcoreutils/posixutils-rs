@@ -62,8 +62,6 @@ pub struct Options {
     pub flash: bool,
 
     // File options
-    /// Backup file extension (backup).
-    pub backup: bool,
     /// Source .exrc in current directory (exrc).
     pub exrc: bool,
     /// Write any buffer (writeany/wa).
@@ -149,7 +147,6 @@ impl Default for Options {
             flash: false,
 
             // File
-            backup: false,
             exrc: false,
             writeany: false,
 
@@ -283,7 +280,6 @@ impl Options {
             "wrapscan" | "ws" => self.wrapscan = value,
             "errorbells" | "eb" => self.errorbells = value,
             "flash" => self.flash = value,
-            "backup" => self.backup = value,
             "exrc" => self.exrc = value,
             "writeany" | "wa" => self.writeany = value,
             "timeout" => self.timeout = value,
@@ -378,7 +374,6 @@ impl Options {
             "wrapscan" | "ws" => format!("{}wrapscan", if self.wrapscan { "" } else { "no" }),
             "errorbells" | "eb" => format!("{}errorbells", if self.errorbells { "" } else { "no" }),
             "flash" => format!("{}flash", if self.flash { "" } else { "no" }),
-            "backup" => format!("{}backup", if self.backup { "" } else { "no" }),
             "exrc" => format!("{}exrc", if self.exrc { "" } else { "no" }),
             "writeany" | "wa" => format!("{}writeany", if self.writeany { "" } else { "no" }),
             "paragraphs" => format!("paragraphs={}", self.paragraphs),
@@ -422,7 +417,6 @@ impl Options {
             "{}autowrite",
             if self.autowrite { "" } else { "no" }
         ));
-        items.push(format!("{}backup", if self.backup { "" } else { "no" }));
         items.push(format!(
             "{}errorbells",
             if self.errorbells { "" } else { "no" }
@@ -513,9 +507,6 @@ impl Options {
                 "{}autowrite",
                 if self.autowrite { "" } else { "no" }
             ));
-        }
-        if self.backup != defaults.backup {
-            changes.push(format!("{}backup", if self.backup { "" } else { "no" }));
         }
         if self.errorbells != defaults.errorbells {
             changes.push(format!(

@@ -10,6 +10,7 @@
 //! Ex command definitions.
 
 use super::address::{Address, AddressRange};
+use crate::error::{Result, ViError};
 
 /// `<control>-V`, which quotes the next character in a `map`, `unmap`,
 /// `abbreviate` or `unabbreviate` argument.
@@ -364,8 +365,8 @@ pub struct SubstituteFlags {
 }
 
 impl SubstituteFlags {
-    /// Parse flags from a string.
-    pub fn parse(s: &str) -> Self {
+    /// Parse flags from a string; a flag it does not know is an error.
+    pub fn parse(s: &str) -> Result<Self> {
         let mut flags = Self::default();
         for c in s.chars() {
             match c {
@@ -376,10 +377,15 @@ impl SubstituteFlags {
                 'i' | 'I' => flags.ignore_case = true,
                 'l' => flags.list = true,
                 '#' => flags.number = true,
-                _ => {}
+                ' ' | '\t' => {}
+                _ => {
+                    return Err(ViError::InvalidCommand(format!(
+                        "unknown substitute flag: {c}"
+                    )))
+                }
             }
         }
-        flags
+        Ok(flags)
     }
 }
 
@@ -418,7 +424,7 @@ mod tests {
 
     #[test]
     fn test_substitute_flags() {
-        let flags = SubstituteFlags::parse("gc");
+        let flags = SubstituteFlags::parse("gc").unwrap();
         assert!(flags.global);
         assert!(flags.confirm);
         assert!(!flags.print);

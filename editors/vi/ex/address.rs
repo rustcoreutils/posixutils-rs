@@ -141,7 +141,8 @@ impl Address {
         let current = ctx.current;
         match self {
             Address::Current => Ok(current),
-            Address::Last => Ok(buffer.line_count().max(1)),
+            // 0 in an empty buffer, as `.` is.
+            Address::Last => Ok(buffer.line_count()),
             Address::Line(n) => {
                 // Line 0 is legal only where the command inserts *after* the
                 // address, in which case it means "before line 1".

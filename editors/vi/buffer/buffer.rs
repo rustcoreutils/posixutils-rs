@@ -594,7 +594,7 @@ impl Buffer {
     /// Snapping is what makes a mid-character cursor unrepresentable: `min`
     /// alone only lowers an out-of-range column, so any caller that computed
     /// one by byte arithmetic left it intact for the next slice to panic on.
-    fn clamp_column(&mut self) {
+    pub fn clamp_column(&mut self) {
         if let Some(line) = self.line(self.cursor.line) {
             let max_col = if line.is_empty() {
                 0
@@ -712,6 +712,26 @@ impl Buffer {
         let deleted = self.edit(idx, |l| l.delete_char(col)).flatten();
         self.clamp_column();
         deleted
+    }
+
+    /// Replace bytes `start..end` of line `line_num` with `with`, as one
+    /// edit however long either is, and return what was there.
+    pub fn replace_span(
+        &mut self,
+        line_num: usize,
+        start: usize,
+        end: usize,
+        with: &str,
+    ) -> String {
+        let Some(idx) = line_num.checked_sub(1) else {
+            return String::new();
+        };
+        self.edit(idx, |l| {
+            let removed = l.delete_range(start, end);
+            l.insert_str(start, with);
+            removed
+        })
+        .unwrap_or_default()
     }
 
     /// Delete the character at the cursor and leave the column where it is,

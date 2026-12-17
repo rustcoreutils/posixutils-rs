@@ -2470,13 +2470,12 @@ impl Editor {
             }
             // Delete commands
             'x' => {
-                let mut deleted = String::new();
-                for _ in 0..count {
-                    match self.buffer.delete_char() {
-                        Some(c) => deleted.push(c),
-                        None => break,
-                    }
-                }
+                // `count` characters from the cursor, as many as there
+                // are, in one edit.
+                let pos = self.buffer.cursor();
+                let end = self.chars_forward(pos, count);
+                let deleted = self.buffer.replace_span(pos.line, pos.column, end, "");
+                self.buffer.clamp_column();
                 if !deleted.is_empty() {
                     // Through the register policy, not straight to the
                     // small-delete slot: writing there directly is what
@@ -2491,23 +2490,16 @@ impl Editor {
                 // error."  So not `delete_char_before`, which joins with the
                 // previous line -- right for an insert-mode backspace, wrong
                 // here.
-                let mut deleted = String::new();
-                for _ in 0..count {
-                    if self.buffer.cursor().column == 0 {
-                        break;
-                    }
-                    if let Some(c) = self.buffer.delete_char_before() {
-                        deleted.push(c);
-                    }
-                }
+                let pos = self.buffer.cursor();
+                let start = self
+                    .buffer
+                    .line(pos.line)
+                    .map_or(pos.column, |l| l.chars_back(pos.column, count));
+                let deleted = self.buffer.replace_span(pos.line, start, pos.column, "");
+                self.buffer.set_column(start);
                 if !deleted.is_empty() {
-                    // Accumulated in reverse order.
-                    let del_text: String = deleted.chars().rev().collect();
-                    self.registers.delete(
-                        cmd.register,
-                        RegisterContent::new(del_text, false),
-                        true,
-                    );
+                    self.registers
+                        .delete(cmd.register, RegisterContent::new(deleted, false), true);
                 }
             }
             'd' => {
@@ -2607,31 +2599,18 @@ impl Editor {
                     } else if c == '\r' || c == '\n' {
                         self.replace_with_newlines(count)?;
                     } else {
-                        for i in 0..count {
-                            self.replace_char(c);
-                            if i + 1 < count {
-                                let col = self.buffer.cursor().column;
-                                let next =
-                                    self.buffer.line(line).and_then(|l| l.next_char_offset(col));
-                                match next {
-                                    Some(n) => self.buffer.set_column(n),
-                                    None => break,
-                                }
-                            }
-                        }
+                        // One edit, the cursor on the last character replaced.
+                        let pos = self.buffer.cursor();
+                        let end = self.chars_forward(pos, count);
+                        let with =
+                            crate::buffer::repeat::repeat(c.encode_utf8(&mut [0; 4]), count)?;
+                        self.buffer.replace_span(line, start, end, &with);
+                        self.buffer.set_column(start + with.len() - c.len_utf8());
                     }
                 }
             }
             // Toggle case
-            '~' => {
-                for _ in 0..count {
-                    let before = self.buffer.cursor();
-                    self.toggle_case();
-                    if self.buffer.cursor() == before {
-                        break;
-                    }
-                }
-            }
+            '~' => self.toggle_case(count),
             // Delete to end of line
             'D' => {
                 let deleted = self.buffer.delete_to_end_of_line();
@@ -5900,65 +5879,49 @@ impl Editor {
         Ok(())
     }
 
-    /// Replace character at cursor (r command).
-    fn replace_char(&mut self, c: char) {
-        let cursor = self.buffer.cursor();
-        let Some(line) = self.buffer.line(cursor.line) else {
-            return;
-        };
-        let col = cursor.column;
-        if col >= line.len() {
-            return;
-        }
-        let end = line.next_char_offset(col).unwrap_or(line.len());
-        let mut updated = String::with_capacity(line.len());
-        updated.push_str(&line.content()[..col]);
-        updated.push(c);
-        updated.push_str(&line.content()[end..]);
-        let _ = self.buffer.replace_line(cursor.line, &updated);
+    /// The byte offset `count` characters on from `pos` on its line, or the
+    /// line's end if there are fewer.
+    fn chars_forward(&self, pos: Position, count: usize) -> usize {
+        self.buffer
+            .line(pos.line)
+            .map_or(pos.column, |l| l.chars_forward(pos.column, count))
     }
 
-    /// Toggle case of character at cursor (~ command).
-    fn toggle_case(&mut self) {
-        let cursor = self.buffer.cursor();
-        let char_at = self
-            .buffer
-            .line(cursor.line)
-            .and_then(|line| line.char_at(cursor.column));
-
-        if let Some(c) = char_at {
-            let toggled = if c.is_uppercase() {
-                c.to_lowercase().next().unwrap_or(c)
-            } else if c.is_lowercase() {
-                c.to_uppercase().next().unwrap_or(c)
-            } else {
-                c
-            };
-            let Some(line) = self.buffer.line(cursor.line) else {
-                return;
-            };
-            let col = cursor.column;
-            let end = line.next_char_offset(col).unwrap_or(line.len());
-            let mut updated = String::with_capacity(line.len());
-            updated.push_str(&line.content()[..col]);
-            updated.push(toggled);
-            updated.push_str(&line.content()[end..]);
-            let _ = self.buffer.replace_line(cursor.line, &updated);
-
-            // Advance by the width of the character just written, not by one
-            // byte: `col + 1` landed inside the next character on any line
-            // with multi-byte text.  The replacement may differ in width from
-            // what it replaced, so measure it in `updated`.
-            let next = self
-                .buffer
-                .line(cursor.line)
-                .and_then(|l| l.next_char_offset(col));
-            if let Some(next) = next {
-                if next < updated.len() {
-                    self.buffer.set_cursor(Position::new(cursor.line, next));
+    /// `[count]~`: toggle the case of `count` characters from the cursor, as
+    /// many as the line has, in one edit; the cursor goes past them, or onto
+    /// the last if the line ends there.
+    fn toggle_case(&mut self, count: usize) {
+        let pos = self.buffer.cursor();
+        let end = self.chars_forward(pos, count);
+        let Some(line) = self.buffer.line(pos.line) else {
+            return;
+        };
+        let at_end = end >= line.len();
+        let toggled: String = line.content()[pos.column..end]
+            .chars()
+            .map(|c| {
+                if c.is_uppercase() {
+                    c.to_lowercase().next().unwrap_or(c)
+                } else if c.is_lowercase() {
+                    c.to_uppercase().next().unwrap_or(c)
+                } else {
+                    c
                 }
-            }
+            })
+            .collect();
+        if toggled.is_empty() {
+            return;
         }
+        self.buffer
+            .replace_span(pos.line, pos.column, end, &toggled);
+        let past = pos.column + toggled.len();
+        let column = if at_end {
+            crate::buffer::prev_char_boundary(&toggled, toggled.len())
+                .map_or(pos.column, |i| pos.column + i)
+        } else {
+            past
+        };
+        self.buffer.set_cursor(Position::new(pos.line, column));
     }
 
     /// Repeat last substitution (& command).

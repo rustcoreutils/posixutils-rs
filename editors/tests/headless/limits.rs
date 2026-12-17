@@ -11,12 +11,22 @@
 //! abort or a hang, and a count's cost grows with the text it changes,
 //! not with the count times the line.
 
+use std::time::{Duration, Instant};
 use vi_rs::Editor;
 
 fn editor(text: &str) -> Editor {
     let mut e = Editor::new_headless();
     e.set_buffer_text(text);
     e
+}
+
+/// Run `keys`, which must take well under `limit` -- far less than a cost
+/// of the count times the line would.
+fn timed(e: &mut Editor, keys: &str, limit: Duration) {
+    let start = Instant::now();
+    e.execute_keys(keys);
+    let took = start.elapsed();
+    assert!(took < limit, "{keys:?} took {took:?}");
 }
 
 #[test]
@@ -38,4 +48,27 @@ fn test_huge_count_put_is_an_error() {
     e.execute_keys("yl2000000000p");
     assert!(e.is_error_message());
     assert_eq!(e.get_buffer_text(), "abc\n");
+}
+
+#[test]
+fn test_counted_char_commands_on_a_long_line() {
+    const N: usize = 1_000_000;
+    let long = format!("{}\n", "a".repeat(N));
+    let limit = Duration::from_secs(5);
+
+    let mut e = editor(&long);
+    timed(&mut e, &format!("{N}x"), limit);
+    assert_eq!(e.get_buffer_text(), "\n");
+
+    let mut e = editor(&long);
+    timed(&mut e, &format!("${}X", N - 1), limit);
+    assert_eq!(e.get_buffer_text(), "a\n");
+
+    let mut e = editor(&long);
+    timed(&mut e, &format!("{N}~"), limit);
+    assert_eq!(e.get_buffer_text(), format!("{}\n", "A".repeat(N)));
+
+    let mut e = editor(&long);
+    timed(&mut e, &format!("{N}rb"), limit);
+    assert_eq!(e.get_buffer_text(), format!("{}\n", "b".repeat(N)));
 }

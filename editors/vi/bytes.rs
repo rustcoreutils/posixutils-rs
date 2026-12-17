@@ -321,12 +321,21 @@ impl TextRegex {
     /// Where the last match that begins before text offset `limit` begins,
     /// overlapping matches included, with `text` matched whole, so `^` and
     /// `$` are its ends wherever a match lies.
+    pub fn last_start_before(&self, text: &str, limit: usize) -> Option<usize> {
+        self.last_start_by(text, limit, plib::regex::SEARCH_FROM_SEES_CONTEXT)
+    }
+
+    /// [`TextRegex::last_start_before`], by halving where a search from
+    /// any offset sees the text before it, and otherwise by walking from
+    /// one match start to the next.
     ///
     /// The leftmost match at or after an offset begins no earlier for a
     /// later offset, so the last offset whose leftmost match begins before
-    /// `limit` is found by halving: a few searches, however many matches
-    /// the line holds.
-    pub fn last_start_before(&self, text: &str, limit: usize) -> Option<usize> {
+    /// `limit` is found in a few searches, however many matches the line
+    /// holds.  That needs a search from an arbitrary offset to be right:
+    /// one that cannot see the character before it may find a word start
+    /// inside a word.  The walk searches only from just past a match.
+    fn last_start_by(&self, text: &str, limit: usize, halve: bool) -> Option<usize> {
         let subject = TextSubject::new(text);
         let bytes = subject.subject.bytes();
         let limit = if limit > text.len() {
@@ -334,25 +343,32 @@ impl TextRegex {
         } else {
             subject.enc.encoded(limit)
         };
-        // Where characters begin, and the end: where a match may begin.
-        let mut at = vec![0];
-        while let Some(next) = plib::locale::next_char_offset(bytes, *at.last().unwrap()) {
-            at.push(next);
-        }
-        let first = |i: usize| {
+        let first = |from: usize| {
             self.regex
-                .captures_in(&subject.subject, at[i])
+                .captures_in(&subject.subject, from)
                 .map(|caps| caps[0].start)
                 .filter(|&s| s < limit)
         };
+        // Most lines searched hold no match: one search says so.
         let mut found = first(0)?;
-        // first(lo) is a match before limit; no offset from hi on has one.
-        let (mut lo, mut hi) = (0, at.partition_point(|&b| b < limit));
-        while hi - lo > 1 {
-            let mid = lo + (hi - lo) / 2;
-            match first(mid) {
-                Some(s) => (lo, found) = (mid, s),
-                None => hi = mid,
+        if halve {
+            // Where characters begin, and the end: where a match may begin.
+            let mut at = vec![0];
+            while let Some(next) = plib::locale::next_char_offset(bytes, *at.last().unwrap()) {
+                at.push(next);
+            }
+            // A match before limit is found from at[lo]; none from at[hi] on.
+            let (mut lo, mut hi) = (0, at.partition_point(|&b| b < limit));
+            while hi - lo > 1 {
+                let mid = lo + (hi - lo) / 2;
+                match first(at[mid]) {
+                    Some(s) => (lo, found) = (mid, s),
+                    None => hi = mid,
+                }
+            }
+        } else {
+            while let Some(s) = plib::locale::next_char_offset(bytes, found).and_then(&first) {
+                found = s;
             }
         }
         Some(subject.enc.floor(found))
@@ -400,6 +416,30 @@ impl<'t> TextSubject<'t> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Halving and walking find the same last match start, before every
+    /// limit, overlapping matches and word boundaries included.
+    #[test]
+    fn test_last_start_halving_agrees_with_the_walk() {
+        let bre = plib::regex::RegexFlags::bre();
+        for pattern in ["a", "aa", "[a-z]*", "\\<f", "x$", "^a", "f\\>"] {
+            let re = TextRegex::new(pattern, bre).unwrap();
+            for text in ["", "aaa", "ab fxf aa", "\u{e9}a\u{e9}aa x", "fff ff f"] {
+                for limit in
+                    (0..=text.len() + 1).filter(|&l| l > text.len() || text.is_char_boundary(l))
+                {
+                    assert_eq!(
+                        re.last_start_by(text, limit, true),
+                        re.last_start_by(text, limit, false),
+                        "{pattern:?} {text:?} {limit}"
+                    );
+                }
+            }
+        }
+        // The last start of a word before the end, not one inside a word.
+        let re = TextRegex::new("\\<f", bre).unwrap();
+        assert_eq!(re.last_start_before("ab fxf", usize::MAX), Some(3));
+    }
 
     #[test]
     fn test_roundtrip_every_byte_pattern() {

@@ -131,6 +131,14 @@ fn matched(result: c_int) -> bool {
 /// [`Regex::exec`] then searches the pieces between such sequences itself.
 const REGEXEC_SEARCHES_UNDECODABLE: bool = cfg!(all(target_os = "linux", target_env = "gnu"));
 
+/// Whether a search from an offset sees the text before it, as
+/// [`Regex::captures_at_bytes`] means it to: where the C library's
+/// `regexec` has `REG_STARTEND` reading before `rm_so`.  Elsewhere the
+/// rest of the text is searched on its own, and a word boundary (`\<`)
+/// can match at the offset inside a word.
+pub const SEARCH_FROM_SEES_CONTEXT: bool =
+    cfg!(any(windows, all(target_os = "linux", target_env = "gnu")));
+
 /// Maximum number of capture groups supported
 pub const MAX_CAPTURES: usize = 10;
 

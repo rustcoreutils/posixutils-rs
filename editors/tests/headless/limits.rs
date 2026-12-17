@@ -26,7 +26,8 @@ fn timed(e: &mut Editor, keys: &str, limit: Duration) {
     let start = Instant::now();
     e.execute_keys(keys);
     let took = start.elapsed();
-    assert!(took < limit, "{keys:?} took {took:?}");
+    let shown: String = keys.chars().take(40).collect();
+    assert!(took < limit, "{shown:?} took {took:?}");
 }
 
 #[test]
@@ -81,4 +82,17 @@ fn test_counted_sentence_motion_over_many_sentences() {
     let mut e = editor(&text);
     timed(&mut e, &format!("{})", N - 1), Duration::from_secs(5));
     assert_eq!(e.get_cursor().column, (N - 1) * 6);
+}
+
+/// A mark whose line is gone is known to be gone: using it costs nothing,
+/// however large the buffer.
+#[test]
+fn test_a_deleted_lines_mark_is_found_gone_at_once() {
+    let text = "x\n".repeat(1_000_000);
+    let mut e = editor(&text);
+    e.execute_keys("500000Gmadd");
+    timed(&mut e, &"'a".repeat(2_000), Duration::from_secs(5));
+    // Undo brings the line back, and its mark with it.
+    e.execute_keys("u1G'a");
+    assert_eq!(e.get_cursor().line, 500_000);
 }

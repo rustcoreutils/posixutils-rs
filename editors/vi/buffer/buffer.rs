@@ -27,7 +27,7 @@ use crate::undo::{Group, GroupKind, History, Splice, UndoReport};
 use std::collections::HashSet;
 
 /// A line's identity, kept while the line exists.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct LineId(u64);
 
 /// A line and its identity.
@@ -44,6 +44,9 @@ struct Anchor {
     id: LineId,
     column: usize,
     hint: usize,
+    /// The line is out of the buffer, so the anchor is nowhere: it is not
+    /// looked for.  An undo that puts the line back brings it back.
+    gone: bool,
 }
 
 /// The edit buffer containing the text being edited.
@@ -176,12 +179,47 @@ impl Buffer {
                 gone.remove(&e.id);
             }
         }
+        // The lines anchors are on, to note which go and which come back.
+        let mut anchored: Vec<LineId> = self.anchors().map(|a| a.id).collect();
+        anchored.sort_unstable();
+        let came: Vec<LineId> = if anchored.is_empty() {
+            Vec::new()
+        } else {
+            new.iter()
+                .map(|e| e.id)
+                .filter(|id| anchored.binary_search(id).is_ok())
+                .collect()
+        };
         let removed = self.lines.splice(at, end, new);
         self.changes += 1;
         if let Some(gone) = &mut self.gone {
             gone.extend(removed.iter().map(|e| e.id));
         }
+        if !anchored.is_empty() {
+            let went: Vec<LineId> = removed
+                .iter()
+                .map(|e| e.id)
+                .filter(|id| anchored.binary_search(id).is_ok())
+                .collect();
+            for a in self.anchors_mut() {
+                if went.contains(&a.id) {
+                    a.gone = true;
+                }
+                if came.contains(&a.id) {
+                    a.gone = false;
+                }
+            }
+        }
         removed
+    }
+
+    /// The set marks and held positions.
+    fn anchors(&self) -> impl Iterator<Item = &Anchor> {
+        self.marks.iter().chain(&self.held).flatten()
+    }
+
+    fn anchors_mut(&mut self) -> impl Iterator<Item = &mut Anchor> {
+        self.marks.iter_mut().chain(&mut self.held).flatten()
     }
 
     /// [`Buffer::splice_entries`] for new lines.
@@ -441,10 +479,14 @@ impl Buffer {
             id,
             column: pos.column,
             hint,
+            gone: false,
         })
     }
 
     fn resolve(&self, anchor: &Anchor) -> Option<Position> {
+        if anchor.gone {
+            return None;
+        }
         let i = self.index_of(anchor.id, anchor.hint)?;
         Some(Position::new(i + 1, anchor.column))
     }

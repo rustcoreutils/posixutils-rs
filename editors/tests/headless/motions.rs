@@ -357,3 +357,58 @@ fn test_paging_over_lines_that_wrap() {
     e.execute_keys("\x06");
     assert_eq!((e.get_top_line(), e.get_cursor().line), (4, 4));
 }
+
+/// Top line and cursor line after `keys` on 100 numbered lines, 23 text
+/// rows.
+fn z(keys: &str) -> (usize, usize, Option<String>) {
+    let mut e = Editor::new_headless();
+    e.set_buffer_text(&numbered(100));
+    e.execute_keys(keys);
+    (
+        e.get_top_line(),
+        e.get_cursor().line,
+        e.get_message().map(String::from),
+    )
+}
+
+/// `[line]z<CR>`, `z.` and `z-` put the line at the top, the middle (as `M`
+/// finds it) and the bottom of the display, and make it current.
+#[test]
+fn test_z_places_the_line() {
+    assert_eq!((z("50z\r").0, z("50z\r").1), (50, 50));
+    assert_eq!((z("50z.").0, z("50z.").1), (39, 50));
+    assert_eq!(z("50z.M").1, 50);
+    assert_eq!((z("50z-").0, z("50z-").1), (28, 50));
+    assert_eq!((z("500z\r").0, z("500z\r").1), (100, 100));
+    // No line: the current line.
+    assert_eq!((z("50Gz\r").0, z("50Gz\r").1), (50, 50));
+    // `+` with a line is <CR>.
+    assert_eq!((z("50z+").0, z("50z+").1), (50, 50));
+}
+
+/// `z+` with no line shows the lines after the display; `z^` the lines
+/// before it; past either end, an error.
+#[test]
+fn test_z_plus_and_caret_page() {
+    assert_eq!((z("z+").0, z("z+").1), (24, 24));
+    assert_eq!((z("50z\rz^").0, z("50z\rz^").1), (27, 49));
+    assert!(z("z^").2.is_some(), "no lines before the display");
+    assert!(z("Gz+").2.is_some(), "no lines after the display");
+    // `[line]z^`: the screen before the one that ends with `line`.
+    assert_eq!((z("50z^").0, z("50z^").1), (6, 28));
+}
+
+/// A count after `z` sets the window option; any other character after
+/// `z` is an error.
+#[test]
+fn test_z_count_sets_the_window() {
+    let mut e = Editor::new_headless();
+    e.set_buffer_text(&numbered(100));
+    e.execute_keys("z5\r:set window?\r");
+    assert!(
+        e.get_message().is_some_and(|m| m.contains("window=5")),
+        "{:?}",
+        e.get_message()
+    );
+    assert!(z("zx").2.is_some());
+}

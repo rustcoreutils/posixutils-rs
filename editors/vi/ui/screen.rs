@@ -319,12 +319,18 @@ impl Screen {
     /// screen: lines before it fill what rows it leaves.
     pub fn top_ending_with(&self, buffer: &Buffer, line: usize, cols: usize) -> usize {
         let rows = self.text_rows().max(1);
-        let text = |n: usize| Text::of(buffer, n);
-        let mut used = self.rows(text(line), cols, rows);
+        let own = self.rows(Text::of(buffer, line), cols, rows);
+        self.top_above(buffer, line, rows - own, cols)
+    }
+
+    /// The top line that puts as many whole lines before line `line` as
+    /// fit in `above` rows.
+    pub fn top_above(&self, buffer: &Buffer, line: usize, above: usize, cols: usize) -> usize {
+        let mut used = 0;
         let mut top = line.max(1);
         while top > 1 {
-            let r = self.rows(text(top - 1), cols, rows + 1);
-            if used + r > rows {
+            let r = self.rows(Text::of(buffer, top - 1), cols, above + 1);
+            if used + r > above {
                 break;
             }
             used += r;

@@ -2518,7 +2518,7 @@ impl Editor {
             // Redraw window command
             'z' => {
                 if let Some(arg) = cmd.char_arg {
-                    self.redraw_window(arg, count)?;
+                    self.redraw_window(arg, cmd.has_count.then_some(count), cmd.window)?;
                 }
             }
             // Delete commands
@@ -6085,38 +6085,81 @@ impl Editor {
         Ok(())
     }
 
-    /// Redraw window (z command).
-    fn redraw_window(&mut self, arg: char, count: usize) -> Result<()> {
-        let target_line = if count > 0 {
-            count.min(self.buffer.line_count())
-        } else {
-            self.buffer.cursor().line
-        };
-
-        let size = self.terminal.size();
-        let window_height = (size.rows as usize).saturating_sub(2);
-
-        match arg {
-            '\n' | '\r' | '+' => {
-                // Put target line at top of screen
-                self.screen.set_top_line(target_line);
-                self.buffer.set_line(target_line);
-            }
-            '.' => {
-                // Put target line in middle of screen
-                let top = target_line.saturating_sub(window_height / 2);
-                self.screen.set_top_line(top.max(1));
-                self.buffer.set_line(target_line);
-            }
-            '-' => {
-                // Put target line at bottom of screen
-                let top = target_line.saturating_sub(window_height - 1);
-                self.screen.set_top_line(top.max(1));
-                self.buffer.set_line(target_line);
-            }
-            _ => {}
+    /// POSIX vi `[line] z [count] character`: show line `line` -- the
+    /// current line if none is given, the last if past it -- at the top
+    /// (<newline>, <carriage-return>, or `+` with a line), in the middle
+    /// (`.`) or at the bottom (`-`) of the display, and make it current; or,
+    /// with no line, show the lines after the display (`+`) or before it
+    /// (`^`); `[line]z^` shows the screen before the one that ends with
+    /// `line`.  `count` sets the window option first.
+    ///
+    /// Where POSIX leaves the current line unchanged by `z+` and `z^` it
+    /// would be off the display, which the screen does not allow: it goes
+    /// to the line next to where it was -- the first line shown after
+    /// `z+`, the last before `z^`.
+    fn redraw_window(
+        &mut self,
+        arg: char,
+        line: Option<usize>,
+        window: Option<usize>,
+    ) -> Result<()> {
+        if !matches!(arg, '\r' | '\n' | '.' | '-' | '+' | '^') {
+            return Err(ViError::InvalidCommand(format!("z{arg}")));
         }
-
+        if let Some(w) = window {
+            self.options.window = w.max(1);
+        }
+        let last = self.buffer.line_count().max(1);
+        let given = line.map(|n| n.clamp(1, last));
+        let target = given.unwrap_or(self.buffer.cursor().line);
+        let cols = self.text_cols();
+        let rows = self.screen.text_rows().max(1);
+        let ending = |n: usize| self.screen.top_ending_with(&self.buffer, n, cols);
+        let (top, bottom) = self.displayed();
+        let (new_top, cursor) = match (arg, given) {
+            ('\r' | '\n', _) | ('+', Some(_)) => (target, target),
+            ('-', _) => (ending(target), target),
+            ('.', _) => {
+                let own = self.screen.rows(Text::of(&self.buffer, target), cols, rows);
+                let above = (rows - own) / 2;
+                (
+                    self.screen.top_above(&self.buffer, target, above, cols),
+                    target,
+                )
+            }
+            ('+', None) => {
+                if bottom >= last {
+                    return Err(ViError::MotionFailed(
+                        "No lines after the display".to_string(),
+                    ));
+                }
+                (bottom + 1, bottom + 1)
+            }
+            ('^', None) => {
+                if top <= 1 {
+                    return Err(ViError::MotionFailed(
+                        "No lines before the display".to_string(),
+                    ));
+                }
+                (ending(top - 1), top - 1)
+            }
+            (_, Some(n)) => {
+                // The display that ends with `n` starts at `t`; this one
+                // ends with `t` -- or is the first screen, if lines run out.
+                let t = ending(n);
+                let new_top = ending(t);
+                if new_top > 1 || self.bottom_from(1) == t {
+                    (new_top, self.bottom_from(new_top))
+                } else if top == 1 {
+                    (1, self.buffer.cursor().line)
+                } else {
+                    (1, (top - 1).min(self.bottom_from(1)))
+                }
+            }
+            _ => unreachable!("checked above"),
+        };
+        self.screen.set_top_line(new_top);
+        self.buffer.set_line(cursor);
         self.buffer.move_to_first_non_blank();
         Ok(())
     }

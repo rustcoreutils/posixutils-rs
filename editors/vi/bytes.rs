@@ -308,6 +308,27 @@ impl TextRegex {
         Some(caps.into_iter().map(|m| enc.to_text(m)).collect())
     }
 
+    /// Where a match begins, for each place one does, left to right --
+    /// overlapping matches included -- with `text` matched whole, so `^`
+    /// and `$` are its ends wherever a match lies.
+    pub fn match_starts(&self, text: &str) -> Vec<usize> {
+        let enc = Encoded::new(text);
+        let mut out = Vec::new();
+        let mut pos = 0;
+        while pos <= enc.bytes.len() {
+            let Some(caps) = self.regex.captures_at_bytes(&enc.bytes, pos) else {
+                break;
+            };
+            let m = caps[0];
+            out.push(enc.to_text(m).start);
+            match plib::locale::next_char_offset(&enc.bytes, m.start) {
+                Some(next) => pos = next,
+                None => break,
+            }
+        }
+        out
+    }
+
     /// Every non-overlapping match, left to right.
     pub fn find_iter(&self, text: &str) -> Vec<plib::regex::Match> {
         let enc = Encoded::new(text);

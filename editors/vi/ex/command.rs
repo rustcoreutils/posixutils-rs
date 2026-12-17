@@ -155,8 +155,10 @@ pub enum ExCommand {
     Empty,
     /// Mark line (:ma, :mark, :k).
     Mark { range: AddressRange, name: char },
-    /// Shell command (:!, :shell).
+    /// Shell command (:!).
     Shell { command: String },
+    /// An interactive shell (:shell).
+    Subshell,
     /// Shell read (:<n>r!command).
     ShellRead {
         range: AddressRange,

@@ -1814,27 +1814,30 @@ fn test_ex_autowrite_commands() {
     ex_output(&["-s", &path(&a)], "set autowrite\ns/A/X/\n!true\nq!\n");
     assert_eq!(fs::read_to_string(&a).unwrap(), "XAA\n", "! did not write");
 
-    // `shell` is not `!`: it writes nothing.
-    reset();
-    let mut child = Command::new(get_binary_path("ex"))
-        .env_remove("USER")
-        .args(["-s", &path(&a)])
-        .env("SHELL", "true")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .unwrap();
-    child
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(b"set autowrite\ns/A/X/\nsh\nq!\n")
-        .unwrap();
-    // With no terminal there is no shell either, but that is after the
-    // write would have been.
-    child.wait().unwrap();
-    assert_eq!(fs::read_to_string(&a).unwrap(), "AAA\n", "sh wrote");
+    // `shell` is not `!`: it writes nothing; a bare `!`, which also starts
+    // a shell, is `!` and writes.  With no terminal neither starts one,
+    // but that is after the write would be.
+    for (command, written) in [("sh", "AAA\n"), ("!", "XAA\n")] {
+        reset();
+        let mut child = Command::new(get_binary_path("ex"))
+            .env_remove("USER")
+            .args(["-s", &path(&a)])
+            .env("SHELL", "true")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let script = format!("set autowrite\ns/A/X/\n{command}\nq!\n");
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(script.as_bytes())
+            .unwrap();
+        child.wait().unwrap();
+        assert_eq!(fs::read_to_string(&a).unwrap(), written, "{command}");
+    }
 
     reset();
     fs::write(

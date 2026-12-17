@@ -288,9 +288,7 @@ fn parse_command(input: &str, flags: &mut ExFlags) -> Result<ExCommand> {
                 })
             }
         }
-        "shell" => Ok(ExCommand::Shell {
-            command: String::new(),
-        }),
+        "shell" => Ok(ExCommand::Subshell),
 
         // Directory commands
         "chdir" => Ok(ExCommand::Cd {

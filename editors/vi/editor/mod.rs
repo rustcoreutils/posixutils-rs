@@ -3941,12 +3941,14 @@ impl Editor {
             ))),
             ExCommand::Shell { command } => {
                 // `!` here is the command, not a force: it cannot prevent
-                // the write (POSIX ex, autowrite).  `shell`, the same
-                // command with no program, is not one autowrite affects.
-                if !command.is_empty() {
-                    self.autowrite(false)?;
-                }
+                // the write (POSIX ex, autowrite).
+                self.autowrite(false)?;
                 self.execute_shell_command(&command)?;
+                Ok(ExResult::Continue)
+            }
+            // Not one of the commands autowrite affects.
+            ExCommand::Subshell => {
+                self.execute_shell_command("")?;
                 Ok(ExResult::Continue)
             }
             ExCommand::ShellRead { range, command } => {

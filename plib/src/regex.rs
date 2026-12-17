@@ -52,7 +52,7 @@ use std::ptr;
 /// The C library's regex.
 #[cfg(unix)]
 mod ffi {
-    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    #[cfg(any(target_vendor = "apple", all(target_os = "linux", target_env = "gnu")))]
     pub use libc::REG_STARTEND;
     pub use libc::{
         regcomp, regerror, regex_t as RegexT, regexec, regfree, regmatch_t as RegMatchT,
@@ -134,8 +134,9 @@ const REGEXEC_SEARCHES_UNDECODABLE: bool = cfg!(all(target_os = "linux", target_
 /// Whether a search from an offset sees the text before it, as
 /// [`Regex::captures_at_bytes`] means it to: where the C library's
 /// `regexec` has `REG_STARTEND` reading before `rm_so`.  Elsewhere the
-/// rest of the text is searched on its own, and a word boundary (`\<`)
-/// can match at the offset inside a word.
+/// search starts afresh at the offset (Apple's `REG_STARTEND`, or the rest
+/// of the text on its own), and a word boundary (`\<`) can match at the
+/// offset inside a word.
 pub const SEARCH_FROM_SEES_CONTEXT: bool =
     cfg!(any(windows, all(target_os = "linux", target_env = "gnu")));
 
@@ -530,13 +531,46 @@ impl Regex {
         matched(result)
     }
 
-    /// As the `REG_STARTEND` version above, where the C library's
-    /// `regexec` has no such flag that reads the text before `rm_so`
-    /// (Apple's starts afresh there): the rest of the text is searched on
-    /// its own, with `REG_NOTBOL`. The character before `from` is then
-    /// unseen, and a word boundary at `from` is taken as if a non-word
-    /// character came before it.
-    #[cfg(not(any(windows, all(target_os = "linux", target_env = "gnu"))))]
+    /// Apple's `regexec` has `REG_STARTEND`, but starts afresh at
+    /// `rm_so`: the character before `from` is unseen, and a word boundary
+    /// at `from` is taken as if a non-word character came before it; with
+    /// `REG_NOTBOL`, `^` does not match there.  The flag still matters:
+    /// it gives the end of the text, which `regexec` would otherwise
+    /// measure afresh on every call, making a walk over a long line's
+    /// matches quadratic.  Offsets are into `text`, as the BSD
+    /// `regexec(3)` has them.
+    #[cfg(target_vendor = "apple")]
+    fn exec_c_from(
+        &self,
+        text: &CStr,
+        from: usize,
+        pmatch: &mut [RegMatchT],
+        eflags: c_int,
+    ) -> bool {
+        pmatch[0].rm_so = from as _;
+        pmatch[0].rm_eo = text.count_bytes() as _;
+        let result = unsafe {
+            regexec(
+                &self.raw,
+                text.as_ptr(),
+                pmatch.len(),
+                pmatch.as_mut_ptr(),
+                eflags | REG_NOTBOL | ffi::REG_STARTEND,
+            )
+        };
+        matched(result)
+    }
+
+    /// As the `REG_STARTEND` versions above, where the C library's
+    /// `regexec` has no such flag: the rest of the text is searched on its
+    /// own, with `REG_NOTBOL`. The character before `from` is then unseen,
+    /// and a word boundary at `from` is taken as if a non-word character
+    /// came before it.
+    #[cfg(not(any(
+        windows,
+        target_vendor = "apple",
+        all(target_os = "linux", target_env = "gnu")
+    )))]
     fn exec_c_from(
         &self,
         text: &CStr,

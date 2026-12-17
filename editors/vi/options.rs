@@ -42,8 +42,6 @@ pub struct Options {
     pub autoprint: bool,
     /// Auto write before commands (autowrite/aw).
     pub autowrite: bool,
-    /// Expand tabs to spaces (expandtab/et).
-    pub expandtab: bool,
     /// Case insensitive search (ignorecase/ic).
     pub ignorecase: bool,
     /// Magic characters in patterns (magic).
@@ -135,7 +133,6 @@ impl Default for Options {
             autoindent: false,
             autoprint: true,
             autowrite: false,
-            expandtab: false,
             ignorecase: false,
             magic: true,
             readonly: false,
@@ -272,7 +269,6 @@ impl Options {
             "autoindent" | "ai" => self.autoindent = value,
             "autoprint" | "ap" => self.autoprint = value,
             "autowrite" | "aw" => self.autowrite = value,
-            "expandtab" | "et" => self.expandtab = value,
             "ignorecase" | "ic" => self.ignorecase = value,
             "magic" => self.magic = value,
             "readonly" | "ro" => self.readonly = value,
@@ -364,7 +360,6 @@ impl Options {
             "autoindent" | "ai" => format!("{}autoindent", if self.autoindent { "" } else { "no" }),
             "autoprint" | "ap" => format!("{}autoprint", if self.autoprint { "" } else { "no" }),
             "autowrite" | "aw" => format!("{}autowrite", if self.autowrite { "" } else { "no" }),
-            "expandtab" | "et" => format!("{}expandtab", if self.expandtab { "" } else { "no" }),
             "ignorecase" | "ic" => format!("{}ignorecase", if self.ignorecase { "" } else { "no" }),
             "magic" => format!("{}magic", if self.magic { "" } else { "no" }),
             "readonly" | "ro" => format!("{}readonly", if self.readonly { "" } else { "no" }),
@@ -420,10 +415,6 @@ impl Options {
         items.push(format!(
             "{}errorbells",
             if self.errorbells { "" } else { "no" }
-        ));
-        items.push(format!(
-            "{}expandtab",
-            if self.expandtab { "" } else { "no" }
         ));
         items.push(format!("{}exrc", if self.exrc { "" } else { "no" }));
         items.push(format!("{}flash", if self.flash { "" } else { "no" }));
@@ -512,12 +503,6 @@ impl Options {
             changes.push(format!(
                 "{}errorbells",
                 if self.errorbells { "" } else { "no" }
-            ));
-        }
-        if self.expandtab != defaults.expandtab {
-            changes.push(format!(
-                "{}expandtab",
-                if self.expandtab { "" } else { "no" }
             ));
         }
         if self.exrc != defaults.exrc {

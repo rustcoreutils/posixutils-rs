@@ -1320,7 +1320,6 @@ No `uucp`, `uux` or `uustat` *options* are extensions.
 
  * `+command` — an initial ex command.
  * `-s` and `-v` are accepted by `vi`; POSIX defines them for `ex` only.
- * `set expandtab` / `et`.
  * The ex commands `:pwd`, `:prev` / `:previous`, `:red` / `:redo`, and
    `:h` / `:help`.
  * A tag stack.  `:ta` / `:tag` and `^]` record the position they left;

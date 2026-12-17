@@ -193,12 +193,14 @@ fn test_unknown_substitute_flag_is_an_error() {
     assert_eq!((file.as_str(), code), ("bbc\n", 0));
 }
 
-/// There is no `backup` option.
+/// There are no `backup` and `expandtab` options.
 #[test]
 fn test_set_backup_is_an_unknown_option() {
-    let (_, err, code, _) = ex("a\n", "set backup\nq!\n");
-    assert_ne!(code, 0);
-    assert!(!err.is_empty());
+    for opt in ["backup", "expandtab", "et"] {
+        let (_, err, code, _) = ex("a\n", &format!("set {opt}\nq!\n"));
+        assert_ne!(code, 0, "{opt}");
+        assert!(!err.is_empty(), "{opt}");
+    }
 }
 
 /// ex `<` and `>` shift as vi's do: the leading blanks are rendered again,

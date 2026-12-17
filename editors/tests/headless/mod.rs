@@ -18,6 +18,7 @@ mod counts;
 mod editing;
 mod errors;
 mod excmd;
+mod limits;
 mod maps_tags;
 mod motions;
 

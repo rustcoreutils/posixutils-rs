@@ -212,6 +212,23 @@ impl Line {
         prev_char_boundary(&self.content, offset)
     }
 
+    /// The byte offset `n` characters on from `offset`, or the line's end if
+    /// there are fewer.
+    pub fn chars_forward(&self, offset: usize, n: usize) -> usize {
+        let rest = self.content.get(offset..).unwrap_or_default();
+        offset + rest.char_indices().nth(n).map_or(rest.len(), |(i, _)| i)
+    }
+
+    /// The byte offset `n` characters back from `offset`, or 0 if there are
+    /// fewer.
+    pub fn chars_back(&self, offset: usize, n: usize) -> usize {
+        let before = &self.content[..offset.min(self.content.len())];
+        match n {
+            0 => before.len(),
+            n => before.char_indices().rev().nth(n - 1).map_or(0, |(i, _)| i),
+        }
+    }
+
     /// Get the byte offset of the last character, or 0 if empty.
     pub fn last_char_offset(&self) -> usize {
         if self.content.is_empty() {

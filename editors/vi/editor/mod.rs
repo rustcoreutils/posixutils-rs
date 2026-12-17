@@ -2082,6 +2082,9 @@ impl Editor {
                         count: state.count,
                     },
                 });
+                if let Some(e) = state.failure.take() {
+                    return Err(e);
+                }
             } else {
                 // Stay in insert mode
                 self.insert_state = Some(state);

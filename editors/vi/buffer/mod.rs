@@ -15,6 +15,7 @@
 mod buffer;
 mod line;
 mod position;
+pub mod repeat;
 
 pub use buffer::{mark_slot, split_lines, Buffer, Entry, LineId, CONTEXT_MARK, MARK_SLOTS};
 pub use line::{

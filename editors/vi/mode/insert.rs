@@ -16,7 +16,7 @@
 
 use super::mode::InsertKind;
 use crate::buffer::{
-    char_index_at_byte, display_col, leading_blank_width, render_indent, Buffer, Position,
+    char_index_at_byte, display_col, leading_blank_width, render_indent, Buffer, Position, Range,
 };
 use crate::error::{Result, ViError};
 use crate::input::Key;
@@ -88,6 +88,9 @@ pub struct InsertState {
     /// For `R`: per character typed, the character it overwrote, so an
     /// erase puts it back (`None`: it was added past the end).
     pub overwritten: Vec<Option<char>>,
+    /// Why the session's ending could not do all it was to -- the copies a
+    /// count asked for -- for the editor to report once it has ended.
+    pub failure: Option<ViError>,
 }
 
 impl InsertState {
@@ -111,20 +114,21 @@ impl InsertState {
             first_line: start_pos.line,
             orig_line: String::new(),
             overwritten: Vec::new(),
+            failure: None,
         }
     }
 
     /// The `count - 1` copies of the input a count adds: each on a line of its
     /// own for `o` and `O`, which starts with the same autoindent as the line
     /// the command opened -- all that line held when the session began.
-    fn extra_copies(&self) -> String {
+    fn extra_copies(&self) -> Result<String> {
         let prefix = if matches!(self.kind, InsertKind::OpenBelow | InsertKind::OpenAbove) {
             format!("\n{}", self.orig_line)
         } else {
             String::new()
         };
         let one = prefix + &self.inserted_text;
-        one.repeat(self.count.saturating_sub(1))
+        crate::buffer::repeat::repeat(&one, self.count.saturating_sub(1))
     }
 
     /// Set return column for append operations.
@@ -261,7 +265,7 @@ pub fn process_insert_key(
     match key {
         Key::Escape => {
             // Exit insert mode
-            finalize_insert(buffer, state);
+            state.failure = finalize_insert(buffer, state).err();
             return Ok(true);
         }
         // A NUL re-inserts the text from the previous insert session. The
@@ -322,7 +326,7 @@ pub fn process_insert_key(
         }
         Key::Ctrl('[') => {
             // Also escape
-            finalize_insert(buffer, state);
+            state.failure = finalize_insert(buffer, state).err();
             return Ok(true);
         }
         _ => {
@@ -721,7 +725,9 @@ fn erase_autoindent(buffer: &mut Buffer, state: &mut InsertState, opts: &Options
 }
 
 /// Finalize insert mode (handle repeat, position cursor).
-fn finalize_insert(buffer: &mut Buffer, state: &mut InsertState) {
+/// An error if the copies a count asks for are too much to add; the text
+/// typed stays, and the session ends all the same.
+fn finalize_insert(buffer: &mut Buffer, state: &mut InsertState) -> Result<()> {
     // "Any autoindent characters entered on newly created lines that have no
     // other non-<newline> characters shall be deleted". Only lines this session
     // created qualify — a pre-existing indented line the user merely visited
@@ -738,19 +744,28 @@ fn finalize_insert(buffer: &mut Buffer, state: &mut InsertState) {
         }
     }
 
-    // Handle count > 1 (repeat inserted text)
-    if state.count > 1 && !state.inserted_text.is_empty() {
-        for c in state.extra_copies().chars() {
-            if c == '\n' {
-                buffer.insert_newline();
-                continue;
+    // A count repeats the input: the copies go in as one insertion.
+    let copies = if state.count > 1 && !state.inserted_text.is_empty() {
+        state.extra_copies()
+    } else {
+        Ok(String::new())
+    };
+    if let Ok(copies) = &copies {
+        // `R`'s copies go on overwriting, as its input did: each character
+        // but a newline takes the place of one of the line's after the
+        // cursor, for as many as there are.
+        if state.kind == InsertKind::Replace && !copies.is_empty() {
+            let pos = buffer.cursor();
+            let over = copies.chars().filter(|&c| c != '\n').count();
+            let end = buffer
+                .line(pos.line)
+                .map_or(pos.column, |l| l.chars_forward(pos.column, over));
+            if end > pos.column {
+                buffer.delete_text(Range::chars(pos, Position::new(pos.line, end)));
+                buffer.set_column_for_insert(pos.column);
             }
-            // `R`'s copies go on overwriting, as its input did.
-            if state.kind == InsertKind::Replace {
-                buffer.delete_char_at_insert();
-            }
-            buffer.insert_char(c);
         }
+        buffer.insert_str(copies);
     }
 
     // Move cursor back one position (vi behavior)
@@ -759,25 +774,13 @@ fn finalize_insert(buffer: &mut Buffer, state: &mut InsertState) {
     let pos = buffer.cursor();
     if pos.column > 0 {
         if let Some(line) = buffer.line(pos.line) {
-            if line.is_empty() {
-                buffer.set_column(0);
-            } else {
-                let content = line.content();
-                let chars: Vec<(usize, char)> = content.char_indices().collect();
-
-                // If cursor is at or past end of line, move to last character
-                if pos.column >= content.len() {
-                    buffer.set_column(chars.last().map(|(idx, _)| *idx).unwrap_or(0));
-                } else {
-                    // Find current char index and move back one
-                    let idx = char_index_at_byte(content, pos.column);
-                    if idx > 0 {
-                        buffer.set_column(chars[idx - 1].0);
-                    }
-                }
-            }
+            let back = line
+                .prev_char_offset(pos.column.min(line.len()))
+                .unwrap_or(0);
+            buffer.set_column(back);
         }
     }
+    copies.map(|_| ())
 }
 
 #[cfg(test)]
@@ -884,7 +887,7 @@ mod tests {
         let mut state = InsertState::new(InsertKind::Insert, Position::new(1, 0), 1);
         seed_input(&mut state, "abc");
 
-        finalize_insert(&mut buf, &mut state);
+        finalize_insert(&mut buf, &mut state).unwrap();
         assert_eq!(buf.cursor().column, 2); // Moved back one
     }
 
@@ -897,7 +900,7 @@ mod tests {
         let mut state = InsertState::new(InsertKind::AppendEol, Position::new(1, 0), 1);
         seed_input(&mut state, "");
 
-        finalize_insert(&mut buf, &mut state);
+        finalize_insert(&mut buf, &mut state).unwrap();
         assert_eq!(buf.cursor().column, 4); // On 'o', the last character
     }
 
@@ -909,7 +912,7 @@ mod tests {
         seed_input(&mut state, "X");
         buf.insert_char('X'); // Simulate first insert
 
-        finalize_insert(&mut buf, &mut state);
+        finalize_insert(&mut buf, &mut state).unwrap();
         assert_eq!(buf.to_string(), "XXXhello\n");
     }
 }

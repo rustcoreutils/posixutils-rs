@@ -87,6 +87,8 @@ pub enum ViError {
     NoSuchAbbreviation(String),
     /// Maps that expand into one another without ever yielding a key.
     MapLoop,
+    /// What a count asks to add is more than one command may.
+    TextTooLong,
     /// Invalid line number.
     InvalidLine(usize),
     /// Invalid pattern.
@@ -146,6 +148,7 @@ impl fmt::Display for ViError {
             }
             ViError::NoSuchAbbreviation(lhs) => write!(f, "no such abbreviation: {}", lhs),
             ViError::MapLoop => write!(f, "map expands without end"),
+            ViError::TextTooLong => write!(f, "Resulting text too long"),
             ViError::InvalidLine(n) => write!(f, "Invalid line: {}", n),
             ViError::InvalidPattern(s) => write!(f, "Invalid pattern: {}", s),
             ViError::ShellError(s) => write!(f, "Shell error: {}", s),

@@ -567,7 +567,10 @@ fn test_j_and_k_keep_the_display_column() {
     // `:2` sets the column to 0.
     let empty = "aaaaaaaaaaaaaaaaaaaaaa\n\nbbbbbbbbbbbbbbbbbbbbbbbb\n";
     assert_eq!(col(empty, "20lj:2\rj"), (3, 0));
-    assert_eq!(col(empty, "20lj/^$\rj"), (3, 0));
+    // A command that fails moves nothing and sets no column.
+    assert_eq!(col(empty, "20lj/nomatch\rj"), (3, 20));
+    assert_eq!(col(empty, "20lj\x1ej"), (3, 20));
+    assert_eq!(col("ab\nabcdef\n", "$/nomatch\rj"), (2, 5));
     // `k` alike.
     assert_eq!(col("abcdefghijk\na\tb\n", "j2lk"), (1, 8));
     // `^E` keeps it too, when the cursor has to move down with the screen.

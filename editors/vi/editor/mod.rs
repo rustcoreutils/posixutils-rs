@@ -2038,10 +2038,6 @@ impl Editor {
             }
             return result;
         }
-        if matches!(key, Key::Ctrl(']' | 't' | '^')) {
-            // A tag jump, its return and `^^` set the current column.
-            self.column = CurrentColumn::Cursor;
-        }
         match key {
             Key::Ctrl('g') => {
                 // Display file info
@@ -2085,8 +2081,10 @@ impl Editor {
                     {
                         self.set_context_mark(before);
                     }
-                    if let Err(e) = outcome {
-                        self.set_error(&e.to_string());
+                    match outcome {
+                        // A tag jump sets the current column.
+                        Ok(_) => self.column = CurrentColumn::Cursor,
+                        Err(e) => self.set_error(&e.to_string()),
                     }
                 }
                 return Ok(());
@@ -2100,8 +2098,9 @@ impl Editor {
                 // only, where it shifts the autoindent and `mode::insert`
                 // implements it. This arm is reached in command mode alone, so
                 // the two do not collide. See NONPOSIX.md.
-                if let Err(e) = self.pop_tag() {
-                    self.set_error(&e.to_string());
+                match self.pop_tag() {
+                    Ok(_) => self.column = CurrentColumn::Cursor,
+                    Err(e) => self.set_error(&e.to_string()),
                 }
                 return Ok(());
             }
@@ -2112,8 +2111,9 @@ impl Editor {
                     self.set_error("No write since last change");
                 } else if let Some(alt) = self.files.alternate_file() {
                     let path = crate::bytes::from_path(alt);
-                    if let Err(e) = self.open(&path) {
-                        self.set_error(&e.to_string());
+                    match self.open(&path) {
+                        Ok(_) => self.column = CurrentColumn::Cursor,
+                        Err(e) => self.set_error(&e.to_string()),
                     }
                 } else {
                     self.set_error("No alternate file");
@@ -2302,9 +2302,6 @@ impl Editor {
             Key::Enter => {
                 let input = std::mem::take(&mut self.ex_input);
                 self.mode = Mode::Command;
-                // An ex command or a search sets the current column, even
-                // where it leaves the cursor as it was.
-                self.column = CurrentColumn::Cursor;
                 // A failing ex command reports on the status line; it must not
                 // propagate. `handle_key` unwinds all the way to `run_editor`,
                 // which prints and exits -- so letting `:q` on a modified
@@ -2335,8 +2332,11 @@ impl Editor {
                     self.set_context_mark(before);
                 }
                 self.ex_prompt = ':';
-                if let Err(e) = outcome {
-                    self.set_error(&e.to_string());
+                match outcome {
+                    // An ex command or a search sets the current column,
+                    // even where it leaves the cursor as it was.
+                    Ok(_) => self.column = CurrentColumn::Cursor,
+                    Err(e) => self.set_error(&e.to_string()),
                 }
                 // `:a`, `:i` and `:c` read their text on this line, until
                 // the `.` that ends it.

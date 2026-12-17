@@ -179,11 +179,6 @@ impl Editor {
             .ok_or(ViError::NoFileName)?;
 
         let input = std::fs::File::open(crate::bytes::path(&path)).map_err(ViError::Io)?;
-        // A file argument is the current pathname if there is
-        // none, and otherwise the alternate.
-        if let Some(f) = file {
-            self.files.note_file_argument(&crate::bytes::path(f));
-        }
         // The lines go in as they are read.  A read error ends them: what
         // was read stays, an edit like any other, and the error is reported.
         let mut lines = LineReader::new(std::io::BufReader::new(input));
@@ -192,6 +187,11 @@ impl Editor {
         let count = self.buffer.line_count() - before;
         self.buffer.set_line(insert_after + count);
         let bytes = lines.finish().map_err(ViError::Io)?;
+        // A file argument read is the current pathname if there is none,
+        // and otherwise the alternate; one that failed names nothing.
+        if let Some(f) = file {
+            self.files.note_file_argument(&crate::bytes::path(f));
+        }
 
         self.set_message(&format!("\"{}\" {} lines, {} bytes", path, count, bytes));
         Ok(())

@@ -190,3 +190,19 @@ fn test_a_failed_write_leaves_the_buffer_modified() {
     editor.execute_keys(":q\r");
     assert!(!editor.should_quit(), "`:q` lost the buffer");
 }
+
+/// A `:r` that fails names nothing: neither the buffer, if it had no name,
+/// nor the alternate file.
+#[test]
+fn test_a_failed_read_names_no_file() {
+    let dir = plib::tmp::TempDir::new().unwrap();
+    let sub = dir.path().join("sub");
+    std::fs::create_dir(&sub).unwrap();
+    let mut e = Editor::new_headless();
+    e.set_buffer_text("a\n");
+    e.execute_keys(&format!(":r {}\r", sub.display()));
+    assert!(e.get_message().is_some(), "reading a directory is an error");
+    e.execute_keys("\x07");
+    let info = e.get_message().unwrap_or_default().to_string();
+    assert!(!info.contains("sub"), "the buffer was named: {info}");
+}

@@ -39,29 +39,26 @@ pub fn is_same_file_as_home_exrc(path: &str) -> bool {
 
 /// Open an .exrc file race-free, validate safety, and return its content.
 ///
-/// Opens with O_NOFOLLOW to prevent symlink attacks, then validates via
-/// fstat on the open handle (no TOCTOU window). Per POSIX, the file must be:
-/// - A regular file (not a symlink, device, etc.)
-/// - Owned by the real user ID (or process has appropriate privileges)
+/// The file is opened, through any symbolic link, and judged by fstat of
+/// what was opened, so what is checked is what is read.  O_NONBLOCK keeps a
+/// FIFO from blocking the open; it is no regular file, and not read.  Per
+/// POSIX the file must be:
+/// - A regular file
+/// - Owned by the real user ID, or the process has appropriate privileges
 /// - Not writable by group or others
 ///
 /// Returns `Ok(None)` when the file does not exist, or is not a regular
 /// file.  One that exists but is not read for ownership or permission
-/// reasons -- the checks above, a symbolic link included -- is an error
-/// (POSIX ex, Initialization in ex and vi), as is one that cannot be read.
+/// reasons is an error (POSIX ex, Initialization in ex and vi), as is one
+/// that cannot be read.
 pub fn read_safe_exrc(path: &str) -> io::Result<Option<String>> {
     let mut file = match fs::OpenOptions::new()
         .read(true)
-        .custom_flags(libc::O_NOFOLLOW)
+        .custom_flags(libc::O_NONBLOCK)
         .open(path)
     {
         Ok(f) => f,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-        // O_NOFOLLOW refuses a symbolic link: not read for a permission
-        // reason.
-        Err(e) if e.raw_os_error() == Some(libc::ELOOP) => {
-            return Err(refused("is a symbolic link"));
-        }
         Err(e) => return Err(e),
     };
 
@@ -72,9 +69,9 @@ pub fn read_safe_exrc(path: &str) -> io::Result<Option<String>> {
         return Ok(None);
     }
 
-    // Check ownership: must be owned by real user ID
-    let real_uid = unsafe { libc::getuid() };
-    if metadata.uid() != real_uid {
+    // SAFETY: getuid and geteuid cannot fail and touch no memory.
+    let (real, effective) = unsafe { (libc::getuid(), libc::geteuid()) };
+    if !owner_ok(metadata.uid(), real, effective) {
         return Err(refused("is not owned by you"));
     }
 
@@ -89,6 +86,14 @@ pub fn read_safe_exrc(path: &str) -> io::Result<Option<String>> {
     let mut content = Vec::new();
     file.read_to_end(&mut content)?;
     Ok(Some(crate::bytes::decode(&content)))
+}
+
+/// Whether an `.exrc` owned by `owner` may be read: it is the real user's,
+/// or the process has appropriate privileges -- an effective user ID of 0
+/// -- so that a user who has taken on privileges still reads the `.exrc`
+/// in their home directory.
+fn owner_ok(owner: libc::uid_t, real: libc::uid_t, effective: libc::uid_t) -> bool {
+    owner == real || effective == 0
 }
 
 /// The error for an `.exrc` not read for an ownership or permission reason.
@@ -143,14 +148,42 @@ mod tests {
         assert_refused(&p, "writable");
     }
 
+    /// A symbolic link is followed: what it names is judged and read.
     #[test]
-    fn test_read_safe_exrc_symlink_is_an_error() {
+    fn test_read_safe_exrc_follows_a_symlink() {
         let dir = plib::tmp::tempdir().unwrap();
         let target = dir.path().join("target");
         write_mode(&target, "set number\n", 0o600);
         let p = dir.path().join(".exrc");
         std::os::unix::fs::symlink(&target, &p).unwrap();
-        assert_refused(&p, "symbolic link");
+        assert_eq!(
+            read_safe_exrc(p.to_str().unwrap()).unwrap(),
+            Some("set number\n".to_string())
+        );
+        // ...and what it names is judged: here, writable by others.
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o602)).unwrap();
+        assert_refused(&p, "writable");
+    }
+
+    /// A FIFO is not a regular file: not read, and the open does not wait
+    /// for a writer.
+    #[test]
+    fn test_read_safe_exrc_fifo_is_skipped() {
+        let dir = plib::tmp::tempdir().unwrap();
+        let p = dir.path().join(".exrc");
+        let c = std::ffi::CString::new(p.to_str().unwrap()).unwrap();
+        // SAFETY: c is a valid NUL-terminated path.
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+        assert_eq!(read_safe_exrc(p.to_str().unwrap()).unwrap(), None);
+    }
+
+    /// The real user's file, or any with appropriate privileges.
+    #[test]
+    fn test_owner_ok() {
+        assert!(owner_ok(1000, 1000, 1000));
+        assert!(!owner_ok(1001, 1000, 1000));
+        assert!(owner_ok(1001, 1000, 0));
+        assert!(owner_ok(1001, 0, 0));
     }
 
     #[test]

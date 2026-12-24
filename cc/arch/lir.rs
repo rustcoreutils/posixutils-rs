@@ -1237,8 +1237,10 @@ pub enum Directive {
     /// routine reads.
     CfiLsda { encoding: u8, sym: Symbol },
 
-    /// `.cfi_GNU_args_size n`: from here, the stack pointer sits `n` bytes
-    /// of outgoing arguments below where a landing pad expects it.
+    /// `DW_CFA_GNU_args_size` (0x2e) via `.cfi_escape`: from here, the stack
+    /// pointer sits `n` bytes of outgoing arguments below where a landing pad
+    /// expects it. Emitted as `.cfi_escape 0x2e,<uleb128>` so GNU `as` and
+    /// LLVM's integrated assembler both accept it on every target.
     CfiGnuArgsSize(i64),
 
     // ========================================================================
@@ -1861,7 +1863,22 @@ impl EmitAsm for Directive {
                 let _ = writeln!(out, "    .cfi_lsda {encoding:#x},{name}");
             }
             Directive::CfiGnuArgsSize(n) => {
-                let _ = writeln!(out, "    .cfi_GNU_args_size {n}");
+                // Emit DW_CFA_GNU_args_size (0x2e) + ULEB128(n) via .cfi_escape
+                // rather than .cfi_GNU_args_size, which GNU as does not recognize.
+                let mut v = u64::try_from(*n).expect("CfiGnuArgsSize must be non-negative");
+                let _ = write!(out, "    .cfi_escape 0x2e");
+                loop {
+                    let mut byte = (v & 0x7f) as u8;
+                    v >>= 7;
+                    if v != 0 {
+                        byte |= 0x80;
+                    }
+                    let _ = write!(out, ",{byte:#x}");
+                    if v == 0 {
+                        break;
+                    }
+                }
+                let _ = writeln!(out);
             }
 
             // Debug info

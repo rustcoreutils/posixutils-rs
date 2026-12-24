@@ -373,7 +373,10 @@ impl X86_64CodeGen {
         // The label `DW_AT_high_pc` names, before `.size` so it marks the end
         // of the code rather than a point after the directive.
         if self.base.emit_debug {
-            let end = format!(".Lfunc_end_{}", self.base.current_fn);
+            let end = format!(
+                ".L.func_end.{}",
+                crate::arch::lir::undecorated(&self.base.current_fn)
+            );
             self.push_lir(X86Inst::Directive(Directive::local_label(&end)));
             self.collect_fn_die(func, types, end);
         }

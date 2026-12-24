@@ -315,3 +315,32 @@ fn codegen_debug_qualifiers_are_modifier_dies() {
         .count();
     assert_eq!(consts_over_int, 1, "one const int DIE:\n{dies:#?}");
 }
+
+/// BECORE-5: the DWARF function-end label must not collide with any function's
+/// block labels (e.g. `a_1` vs `func_end_a` block 1).
+#[test]
+fn codegen_debug_func_end_label_does_not_collide_with_blocks() {
+    let src = r#"
+int a_1(int x) { return x + 1; }
+int func_end_a(int x) {
+    if (x) return 1;
+    if (x > 5) return 7;
+    return 2;
+}
+int main(void) { return a_1(0) + func_end_a(0) - 3; }
+"#;
+    let run = crate::common::compile_object_run("debug_func_end_collision", src, &["-g", "-O0"]);
+    assert!(
+        run.success,
+        "c17 -g -c failed on a_1 + func_end_a:\n{}",
+        run.stderr
+    );
+    if let Some(rc) = crate::common::compile_and_run_aarch64_with(
+        "debug_func_end_collision_a64",
+        src,
+        &["-g", "-O0"],
+        &[],
+    ) {
+        assert_eq!(rc, 0, "aarch64 -g -O0 failed");
+    }
+}

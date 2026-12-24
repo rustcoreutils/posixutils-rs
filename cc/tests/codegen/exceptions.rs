@@ -449,3 +449,42 @@ int main(void) {
 "#;
     run_everywhere("eh_restores_d8", src);
 }
+
+/// CALL-7: `-fexceptions` with a `cleanup` variable live across a call with
+/// stacked arguments must assemble with GNU `as` on both x86-64 and AArch64
+/// (`.cfi_escape 0x2e, <uleb128>` rather than `.cfi_GNU_args_size`) and run
+/// the cleanup handler when unwound.
+#[test]
+fn cleanup_with_stacked_args_assembles_and_unwinds() {
+    let src = r#"
+#include <pthread.h>
+
+static volatile int cleaned;
+static void cl(int *p) { cleaned += *p; }
+
+__attribute__((noinline))
+static long callee_many(long a, long b, long c, long d, long e,
+                        long f, long g, long h, long i, long j) {
+    long sum = a + b + c + d + e + f + g + h + i + j;
+    if (sum == 55)
+        pthread_exit((void *)0);
+    return sum;
+}
+
+static void *worker(void *arg) {
+    (void)arg;
+    int v __attribute__((cleanup(cl))) = 111;
+    long r = callee_many(1, 2, 3, 4, 5, 6, 7, 8, 9, 10);
+    return (void *)r;
+}
+
+int main(void) {
+    pthread_t t;
+    if (pthread_create(&t, 0, worker, 0))
+        return 2;
+    pthread_join(t, 0);
+    return cleaned == 111 ? 0 : 1;
+}
+"#;
+    run_everywhere("eh_stacked_args", src);
+}

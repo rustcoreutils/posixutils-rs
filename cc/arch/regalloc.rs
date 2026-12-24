@@ -2050,6 +2050,12 @@ where
     let mut colors: BTreeMap<PseudoId, R> = pre_colored.clone();
     let mut spilled: Vec<PseudoId> = Vec::new();
     let empty: std::collections::BTreeSet<R> = std::collections::BTreeSet::new();
+    for (&v, &r) in pre_colored {
+        assert!(
+            !forbidden.get(&v).is_some_and(|f| f.contains(&r)),
+            "internal compiler error: pre-colored vertex {v:?} cannot hold a forbidden register"
+        );
+    }
     for &v in order {
         if colors.contains_key(&v) {
             continue;

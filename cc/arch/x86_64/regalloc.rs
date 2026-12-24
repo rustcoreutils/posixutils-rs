@@ -2500,12 +2500,13 @@ impl RegAlloc {
             return;
         }
 
-        // Pre-colored vertices: any pseudo already mapped to a GP reg
-        // (ABI-pinned args from allocate_arguments) plus inline-asm
-        // operands pinned to one register (e.g. `"a"(x)` pins x
-        // to RAX). Add them to the graph so live conflicts are
-        // respected and the operand lands directly in the
-        // constraint-required register — no codegen move needed.
+        // Pre-colored vertices: ABI-pinned arguments already mapped to a GP
+        // register by `allocate_arguments`. Inline-asm single-register pins
+        // (`"a"`, `"d"`, etc.) are NOT pre-colored here: a pin is a point
+        // requirement at one instruction, not a constraint for the whole live
+        // range, so it is passed as a preferred color below and `forbidden`
+        // (calls, divisions, other clobbers, R10/R11 scratch) decides whether
+        // the register is legal.
         let mut pre_colored: BTreeMap<PseudoId, Reg> = BTreeMap::new();
         let mut all_vertices: std::collections::BTreeSet<PseudoId> = gp_candidates.clone();
         for (&pid, loc) in self.locations.iter() {
@@ -2514,117 +2515,7 @@ impl RegAlloc {
                 all_vertices.insert(pid);
             }
         }
-        // Each asm's outputs, by position: an asm writing its own pinned
-        // output -- a `"+a"` operand, live on both sides -- is the value
-        // arriving in that register, not something overwriting it.
-        // An `asm goto` output, though, has to be in its register: the jump
-        // skips any move after the template, so it is precolored as before.
-        let mut asm_outputs_at: HashMap<usize, Vec<PseudoId>> = HashMap::new();
-        let mut goto_outputs: HashSet<PseudoId> = HashSet::new();
-        for (pos, insn) in func.blocks.iter().flat_map(|b| &b.insns).enumerate() {
-            if let Some(asm) = insn.extra().asm_data.as_deref() {
-                let outputs = asm.outputs.iter().map(|o| o.pseudo);
-                if !asm.goto_labels.is_empty() {
-                    goto_outputs.extend(outputs.clone());
-                }
-                asm_outputs_at.insert(pos, outputs.collect());
-            }
-        }
-        let writes_it = |cp: &ConstraintPoint<Reg>, p: PseudoId, across: bool| {
-            exempt_from_clobber(cp, p, across)
-                || asm_outputs_at
-                    .get(&cp.position)
-                    .is_some_and(|outs| outs.contains(&p))
-        };
-        let allocatable = self.allocatable_regs();
         let asm_pins = collect_asm_fixed_precolors_x86_64(func);
-        let pinned: std::collections::BTreeSet<PseudoId> = asm_pins.keys().copied().collect();
-        let pins_clobbered = crate::arch::regalloc::constraint_clobbers(
-            &clobbering.points,
-            &clobbering.crossings,
-            &pinned,
-            writes_it,
-        );
-        let scratch_clobbered_pins: HashSet<PseudoId> = clobbering
-            .r10_r11_scratch
-            .iter()
-            .flat_map(|pos| clobbering.crossings[pos].touching())
-            .map(|(p, _)| p)
-            .filter(|p| pinned.contains(p))
-            .collect();
-        for (pid, reg) in asm_pins {
-            // Only pre-color if the pseudo is a GP candidate. The
-            // lowering already routes pinned-operand registers
-            // into the ConstraintPoint clobber set, so even if
-            // pre-coloring is skipped here the operand remains
-            // exempt via `involved_pseudos`.
-            if !gp_candidates.contains(&pid) {
-                continue;
-            }
-            // Nor into a register no pseudo may have: a register variable
-            // can pin its operand to %rsp or to a global register. The asm
-            // codegen moves the operand there itself.
-            if !allocatable.contains(&reg) {
-                continue;
-            }
-            // A pseudo touching any instruction that uses R10/R11 as codegen
-            // scratch cannot be precolored to R10/R11 (Spared::Nothing), even
-            // for an `asm goto` output.
-            if matches!(reg, Reg::R10 | Reg::R11) && scratch_clobbered_pins.contains(&pid) {
-                continue;
-            }
-            // Nor if something else writes that register while the pseudo
-            // is live -- the next `mulq` of three in a row, whose `"=a"` and
-            // `"=d"` outputs are pinned to the same two registers. Precolored,
-            // every product sat in %rax/%rdx and each asm overwrote the last
-            // one's; uncolored, the pseudo is placed like any other value,
-            // kept out of the register by that constraint point, and the asm
-            // codegen moves it in and out.
-            let overwritten = pins_clobbered
-                .get(&pid)
-                .is_some_and(|regs| regs.contains(&reg));
-            // Nor if another value already colored that register is live
-            // with it: an argument still in %rsi when the operand pinned to
-            // %rsi is copied in. `swap(x, y)` into `"S"(x), "D"(y)` wrote x
-            // over y before y was read.
-            let shares_register = by_pseudo.get(&pid).is_some_and(|interval| {
-                pre_colored.iter().any(|(&other, &r)| {
-                    r == reg
-                        && other != pid
-                        && by_pseudo
-                            .get(&other)
-                            .is_some_and(|o| interval.start < o.end && o.start < interval.end)
-                })
-            });
-            if (overwritten || shares_register)
-                && !pre_colored.contains_key(&pid)
-                && !goto_outputs.contains(&pid)
-            {
-                continue;
-            }
-            // If the pseudo is already pre-colored (ABI-pinned, or an
-            // earlier asm operand pinned it), `or_insert` keeps the
-            // existing register. We must mirror exactly that choice
-            // into `self.locations` — committing the asm-requested
-            // register when the allocator is going to honor the
-            // earlier pin would split codegen's view (`self.locations`)
-            // from coloring's view (`pre_colored`), causing
-            // Store/Load to address a register that doesn't hold the
-            // value.
-            //
-            // Phase 3's commit loop skips pre-colored vertices on the
-            // assumption that their locations are already in
-            // `self.locations` (true for ABI-pinned args, which
-            // `allocate_arguments` inserts before chordal runs).
-            // Inline-asm pin pre-colors arrive here without going
-            // through `allocate_arguments`, so we insert directly. If
-            // missed, `get_location` defaults to `Loc::Imm(0)` and
-            // every Store/Load involving the operand silently
-            // writes/reads zero.
-            let committed = *pre_colored.entry(pid).or_insert(reg);
-            all_vertices.insert(pid);
-            self.locations.insert(pid, Loc::Reg(committed));
-        }
 
         // GP coloring needs def-vs-src edges: some codegen lowerings
         // (notably x86_64 `cmov` for ternary `(cond)?a:b`) materialize
@@ -2695,11 +2586,20 @@ impl RegAlloc {
             &pre_colored,
             &forbidden,
             |v| {
-                if in_loop_set.contains(&v) {
-                    Some(callee_first_c.clone())
+                let base = if in_loop_set.contains(&v) {
+                    &callee_first_c
                 } else {
-                    Some(caller_first_c.clone())
+                    &caller_first_c
+                };
+                if let Some(&pin_reg) = asm_pins.get(&v) {
+                    if allocatable.contains(&pin_reg) {
+                        let mut pref = Vec::with_capacity(base.len() + 1);
+                        pref.push(pin_reg);
+                        pref.extend(base.iter().copied().filter(|&r| r != pin_reg));
+                        return Some(pref);
+                    }
                 }
+                Some(base.clone())
             },
         );
 

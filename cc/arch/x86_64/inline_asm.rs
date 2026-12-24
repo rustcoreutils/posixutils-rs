@@ -285,18 +285,19 @@ impl X86_64CodeGen {
         self.emit_asm_epilogue_moves(insn, asm_data, &build, &trampolines);
     }
 
-    /// For an `asm goto` with flag outputs, a label of c17's own for each
-    /// of its labels, paired with that label's block: the template jumps
-    /// there instead, and the flags are read into the outputs on the way,
-    /// as on the fall-through. Outputs are valid on every path out of an
-    /// `asm goto` (gcc's rule since gcc 11), and a flag output is written
-    /// after the template, which a jump out of it skips. Empty otherwise.
+    /// For an `asm goto` that needs post-template epilogue work (moved
+    /// outputs, SSE/x87 write-backs, or flag outputs), create a private
+    /// trampoline label per goto target: the template jumps to the trampoline,
+    /// which performs the same output moves and flag reads as the fall-through
+    /// before jumping to the target block. Outputs are valid on every path out
+    /// of an `asm goto` (gcc's rule since gcc 11). Empty when no epilogue work
+    /// is needed.
     fn asm_goto_trampolines(
         &mut self,
         asm_data: &AsmData,
         build: &AsmOperandBuild,
     ) -> Vec<(Label, Label)> {
-        if build.flag_outputs.is_empty() {
+        if asm_data.goto_labels.is_empty() || !Self::asm_has_epilogue_work(build) {
             return Vec::new();
         }
         asm_data
@@ -306,11 +307,22 @@ impl X86_64CodeGen {
                 let id = self.unique_label_counter;
                 self.unique_label_counter += 1;
                 (
-                    Label::internal("asm_goto_flags", id),
+                    Label::internal("asm_goto_tramp", id),
                     Label::block(&self.base.current_fn, bb.0),
                 )
             })
             .collect()
+    }
+
+    fn asm_has_epilogue_work(build: &AsmOperandBuild) -> bool {
+        let moved = build
+            .output_moves
+            .iter()
+            .any(|(_, r, loc, _)| *loc != Loc::Reg(*r))
+            || !build.remap_restore.is_empty()
+            || !build.sse_output_moves.is_empty()
+            || build.x87_store.is_some();
+        moved || !build.flag_outputs.is_empty()
     }
 
     /// A `Q` operand left without a register: the statement pins or
@@ -947,14 +959,9 @@ impl X86_64CodeGen {
     }
 
     /// Everything that must run once the template has finished: results copied
-    /// out of the registers the constraints forced them into.
-    fn emit_asm_epilogue_moves(
-        &mut self,
-        insn: &Instruction,
-        asm_data: &AsmData,
-        build: &AsmOperandBuild,
-        trampolines: &[(Label, Label)],
-    ) {
+    /// Emit the post-template output write-backs and flag reads on one exit
+    /// path (either the fall-through or an `asm goto` trampoline).
+    fn emit_asm_epilogue_body(&mut self, insn: &Instruction, build: &AsmOperandBuild) {
         let AsmOperandBuild {
             output_moves,
             remap_restore,
@@ -987,23 +994,6 @@ impl X86_64CodeGen {
         // scratch a float or double result is staged through.
         if let Some((_, op)) = x87_store {
             self.emit_x87_asm_pop(op.pseudo, op.size);
-        }
-
-        // These run only on the fall-through: a jump to an `asm goto` label
-        // skips them, and the output would reach the label unwritten. Such a
-        // statement has to have every output in its own register.
-        let moved = output_moves
-            .iter()
-            .any(|(_, r, loc, _)| *loc != Loc::Reg(*r))
-            || !remap_restore.is_empty()
-            || !sse_output_moves.is_empty()
-            || x87_store.is_some();
-        if moved && !asm_data.goto_labels.is_empty() {
-            crate::diag::error(
-                insn.pos.unwrap_or_default(),
-                "an asm goto output needs a register of its own, and this statement \
-                 has more register operands than c17 can give them",
-            );
         }
 
         // Move outputs out of the registers the template wrote -- a pinned
@@ -1040,8 +1030,19 @@ impl X86_64CodeGen {
         for (cond, loc, size) in flag_outputs.iter() {
             self.emit_flag_output(*cond, loc, *size, flag_temp, insn.pos);
         }
-        // An `asm goto`'s jumps read them too, each on its way to its label;
-        // no other output of one needs moving (refused above).
+    }
+
+    /// Emit the post-template epilogue moves on the fall-through path and, for
+    /// `asm goto` with trampolines, on each jumped-to label path as well.
+    fn emit_asm_epilogue_moves(
+        &mut self,
+        insn: &Instruction,
+        _asm_data: &AsmData,
+        build: &AsmOperandBuild,
+        trampolines: &[(Label, Label)],
+    ) {
+        self.emit_asm_epilogue_body(insn, build);
+
         if !trampolines.is_empty() {
             let id = self.unique_label_counter;
             self.unique_label_counter += 1;
@@ -1053,9 +1054,7 @@ impl X86_64CodeGen {
                 self.push_lir(X86Inst::Directive(Directive::BlockLabel(
                     trampoline.clone(),
                 )));
-                for (cond, loc, size) in flag_outputs.iter() {
-                    self.emit_flag_output(*cond, loc, *size, flag_temp, insn.pos);
-                }
+                self.emit_asm_epilogue_body(insn, build);
                 self.push_lir(X86Inst::Jmp {
                     target: target.clone(),
                 });
@@ -1065,8 +1064,7 @@ impl X86_64CodeGen {
 
         // Clobbers emit nothing here. A register clobber is a constraint the
         // allocator honours (`regalloc::get_constraint_info`), and a `"memory"`
-        // clobber makes the asm a barrier in the IR
-        // (`Instruction::is_memory_barrier`).
+        // clobber makes the asm a memory barrier in `ir::memloc`.
     }
 
     /// Write a flag output: `set<cond>` and a zero-extension, as gcc reads

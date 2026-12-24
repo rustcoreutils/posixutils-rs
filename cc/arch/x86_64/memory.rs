@@ -805,10 +805,9 @@ impl X86_64CodeGen {
     }
 
     /// Emit a struct copy (store of size > 64 bits)
-    /// The value is a symbol containing the source struct data
+    /// The value is a symbol or pointer containing the source struct data
     fn emit_struct_store(&mut self, insn: &Instruction, addr: PseudoId, value: PseudoId) {
-        let struct_size = insn.size.get(); // Size in bits
-        let num_qwords = struct_size.div_ceil(64);
+        let size_bytes = ByteSize::new(u64::from(insn.size.get() / 8));
 
         // Get source address (where the struct data is)
         let value_loc = self.get_location(value);
@@ -817,18 +816,25 @@ impl X86_64CodeGen {
 
         // Special case: if value is immediate 0, zero the struct instead of copying
         if let Loc::Imm(0) = value_loc {
-            self.emit_struct_zero(insn, addr, num_qwords);
+            self.emit_struct_zero(insn, addr, size_bytes);
             return;
         }
 
         // Load source address into R10
         match value_loc {
             Loc::Stack(offset) => {
-                // LIR: lea for source address
-                self.push_lir(X86Inst::Lea {
-                    addr: self.stack_mem(offset),
-                    dst: Reg::R10,
-                });
+                if self.pseudos.is_sym(value) {
+                    self.push_lir(X86Inst::Lea {
+                        addr: self.stack_mem(offset),
+                        dst: Reg::R10,
+                    });
+                } else {
+                    self.push_lir(X86Inst::Mov {
+                        size: OperandSize::B64,
+                        src: GpOperand::Mem(self.stack_mem(offset)),
+                        dst: GpOperand::Reg(Reg::R10),
+                    });
+                }
             }
             Loc::Reg(r) => {
                 if r != Reg::R10 {
@@ -922,11 +928,80 @@ impl X86_64CodeGen {
                         dst: Reg::R11,
                     });
                 }
+                if insn.offset != 0 {
+                    self.push_lir(X86Inst::Add {
+                        size: OperandSize::B64,
+                        src: GpOperand::Imm(insn.displacement()),
+                        dst: Reg::R11,
+                    });
+                }
             }
             _ => return,
         }
 
-        self.copy_eightbytes((Reg::R10, 0), (Reg::R11, 0), num_qwords);
+        self.copy_bytes((Reg::R10, 0), (Reg::R11, 0), size_bytes);
+    }
+
+    /// Copy exact `bytes` from `src` to `dst` in descending power-of-two chunks
+    /// so odd-sized aggregates never read or write past their end.
+    fn copy_bytes(&mut self, src: (Reg, i64), dst: (Reg, i64), bytes: ByteSize) {
+        let qwords = (bytes.get() / 8) as u32;
+        if qwords > 0 {
+            self.copy_eightbytes(src, dst, qwords);
+        }
+        let rem = bytes.get() % 8;
+        if rem == 0 {
+            return;
+        }
+        let base_off = i64::from(qwords) * 8;
+        let has_sse2 = self.base.isa.has_sse2();
+        let mut gp_tail = Vec::new();
+        for (off, chunk) in crate::ir::memexpand::block_chunks(ByteSize::new(rem)) {
+            if has_sse2 && matches!(chunk, crate::ir::memexpand::Chunk::B4) {
+                self.push_lir(X86Inst::MovFp {
+                    size: FpSize::Single,
+                    src: XmmOperand::Mem(MemAddr::BaseOffset {
+                        base: src.0,
+                        offset: src.1 + base_off + off,
+                    }),
+                    dst: XmmOperand::Reg(XmmReg::Xmm15),
+                });
+                self.push_lir(X86Inst::MovFp {
+                    size: FpSize::Single,
+                    src: XmmOperand::Reg(XmmReg::Xmm15),
+                    dst: XmmOperand::Mem(MemAddr::BaseOffset {
+                        base: dst.0,
+                        offset: dst.1 + base_off + off,
+                    }),
+                });
+            } else {
+                gp_tail.push((base_off + off, OperandSize::from_bits(chunk.bits())));
+            }
+        }
+        if !gp_tail.is_empty() {
+            debug_assert!(src.0 != Reg::Rax && dst.0 != Reg::Rax);
+            self.push_saved(Reg::Rax);
+            let adj = |base: Reg| if base == Reg::Rsp { 8 } else { 0 };
+            for (off, size) in gp_tail {
+                self.push_lir(X86Inst::Mov {
+                    size,
+                    src: GpOperand::Mem(MemAddr::BaseOffset {
+                        base: src.0,
+                        offset: src.1 + off + adj(src.0),
+                    }),
+                    dst: GpOperand::Reg(Reg::Rax),
+                });
+                self.push_lir(X86Inst::Mov {
+                    size,
+                    src: GpOperand::Reg(Reg::Rax),
+                    dst: GpOperand::Mem(MemAddr::BaseOffset {
+                        base: dst.0,
+                        offset: dst.1 + off + adj(dst.0),
+                    }),
+                });
+            }
+            self.pop_saved(Reg::Rax);
+        }
     }
 
     /// Copy `count` eightbytes from `src` to `dst`, each a base register
@@ -1111,16 +1186,31 @@ impl X86_64CodeGen {
     }
 
     /// Emit code to zero a struct (for struct = {0} initialization)
-    fn emit_struct_zero(&mut self, insn: &Instruction, addr: PseudoId, num_qwords: u32) {
+    fn emit_struct_zero(&mut self, insn: &Instruction, addr: PseudoId, size_bytes: ByteSize) {
         let addr_loc = self.get_location(addr);
 
         // Load destination address into R11
         match addr_loc {
             Loc::Stack(offset) => {
-                self.push_lir(X86Inst::Lea {
-                    addr: self.stack_mem(offset - insn.displacement()),
-                    dst: Reg::R11,
-                });
+                if self.pseudos.is_sym(addr) {
+                    self.push_lir(X86Inst::Lea {
+                        addr: self.stack_mem(offset - insn.displacement()),
+                        dst: Reg::R11,
+                    });
+                } else {
+                    self.push_lir(X86Inst::Mov {
+                        size: OperandSize::B64,
+                        src: GpOperand::Mem(self.stack_mem(offset)),
+                        dst: GpOperand::Reg(Reg::R11),
+                    });
+                    if insn.offset != 0 {
+                        self.push_lir(X86Inst::Add {
+                            size: OperandSize::B64,
+                            src: GpOperand::Imm(insn.displacement()),
+                            dst: Reg::R11,
+                        });
+                    }
+                }
             }
             Loc::Reg(r) => {
                 if insn.offset != 0 {
@@ -1171,11 +1261,10 @@ impl X86_64CodeGen {
             dst: GpOperand::Reg(Reg::R10),
         });
 
-        // Store zeros to each qword
-        for i in 0..num_qwords {
-            let byte_offset = (i * 8) as i64;
+        // Store exact zero chunks so odd-sized aggregates never overwrite neighbors
+        for (byte_offset, chunk) in crate::ir::memexpand::block_chunks(size_bytes) {
             self.push_lir(X86Inst::Mov {
-                size: OperandSize::B64,
+                size: OperandSize::from_bits(chunk.bits()),
                 src: GpOperand::Reg(Reg::R10),
                 dst: GpOperand::Mem(MemAddr::BaseOffset {
                     base: Reg::R11,

@@ -676,16 +676,16 @@ impl Aarch64CodeGen {
     }
 
     /// Emit a struct copy (store of size > 64 bits)
-    /// The value is a symbol containing the source struct data
+    /// The value is a symbol or pointer containing the source struct data
     fn emit_struct_store(&mut self, insn: &Instruction, addr: PseudoId, value: PseudoId) {
-        let num_qwords = insn.size.get().div_ceil(64);
+        let size_bytes = ByteSize::new(u64::from(insn.size.get() / 8));
 
         // Get source address (where the struct data is)
         let value_loc = self.get_location(value);
 
         // Special case: if value is immediate 0, zero the struct instead of copying
         if let Loc::Imm(0) = value_loc {
-            self.emit_struct_zero(insn, addr, num_qwords);
+            self.emit_struct_zero(insn, addr, size_bytes);
             return;
         }
 
@@ -694,6 +694,13 @@ impl Aarch64CodeGen {
 
         // Load source address into X16 (FP-relative for alloca safety)
         match value_loc {
+            Loc::Stack(offset) if !self.pseudos.is_sym(value) => {
+                self.push_lir(Aarch64Inst::Ldr {
+                    size: OperandSize::B64,
+                    addr: self.stack_mem(offset),
+                    dst: Reg::X16,
+                });
+            }
             ref loc @ (Loc::Stack(_) | Loc::IncomingArg(_)) => {
                 let (base, total_offset) = self.loc_addr_parts(loc).unwrap();
                 self.push_lir(Aarch64Inst::Add {
@@ -769,15 +776,24 @@ impl Aarch64CodeGen {
             }
             Loc::Global(ref name) => {
                 self.emit_load_addr(name, Reg::X17);
+                if insn.offset != 0 {
+                    self.push_lir(Aarch64Inst::Add {
+                        size: OperandSize::B64,
+                        src1: Reg::X17,
+                        src2: GpOperand::Imm(insn.displacement()),
+                        dst: Reg::X17,
+                    });
+                }
             }
             _ => return,
         }
 
-        // Copy qword by qword using X9 as temp
-        for i in 0..num_qwords {
-            let byte_offset = (i * 8) as i64;
+        // Copy exact power-of-two chunks using X9 as temp so odd-sized
+        // aggregates never read or write past their end.
+        for (byte_offset, chunk) in crate::ir::memexpand::block_chunks(size_bytes) {
+            let size = OperandSize::from_bits(chunk.bits());
             self.push_lir(Aarch64Inst::Ldr {
-                size: OperandSize::B64,
+                size,
                 addr: MemAddr::BaseOffset {
                     base: Reg::X16,
                     offset: byte_offset,
@@ -785,7 +801,7 @@ impl Aarch64CodeGen {
                 dst: Reg::X9,
             });
             self.push_lir(Aarch64Inst::Str {
-                size: OperandSize::B64,
+                size,
                 src: Reg::X9,
                 addr: MemAddr::BaseOffset {
                     base: Reg::X17,
@@ -796,11 +812,26 @@ impl Aarch64CodeGen {
     }
 
     /// Emit code to zero a struct (for struct = {0} initialization)
-    fn emit_struct_zero(&mut self, insn: &Instruction, addr: PseudoId, num_qwords: u32) {
+    fn emit_struct_zero(&mut self, insn: &Instruction, addr: PseudoId, size_bytes: ByteSize) {
         let addr_loc = self.get_location(addr);
 
         // Load destination address into X17
         match addr_loc {
+            Loc::Stack(offset) if !self.pseudos.is_sym(addr) => {
+                self.push_lir(Aarch64Inst::Ldr {
+                    size: OperandSize::B64,
+                    addr: self.stack_mem(offset),
+                    dst: Reg::X17,
+                });
+                if insn.offset != 0 {
+                    self.push_lir(Aarch64Inst::Add {
+                        size: OperandSize::B64,
+                        src1: Reg::X17,
+                        src2: GpOperand::Imm(insn.displacement()),
+                        dst: Reg::X17,
+                    });
+                }
+            }
             ref loc @ (Loc::Stack(_) | Loc::IncomingArg(_)) => {
                 let (base, base_off) = self.loc_addr_parts(loc).unwrap();
                 let total_offset = base_off + insn.displacement();
@@ -841,11 +872,10 @@ impl Aarch64CodeGen {
             _ => return,
         }
 
-        // Store zeros using XZR (zero register) - aarch64 has hardware zero reg!
-        for i in 0..num_qwords {
-            let byte_offset = (i * 8) as i64;
+        // Store exact zero chunks using XZR so odd-sized aggregates never overwrite neighbors
+        for (byte_offset, chunk) in crate::ir::memexpand::block_chunks(size_bytes) {
             self.push_lir(Aarch64Inst::Str {
-                size: OperandSize::B64,
+                size: OperandSize::from_bits(chunk.bits()),
                 src: Reg::Xzr,
                 addr: MemAddr::BaseOffset {
                     base: Reg::X17,

@@ -190,3 +190,52 @@ int main(int argc, char **argv)
 "#;
     compile_and_run_everywhere("zero_sized_aggregate", code);
 }
+
+/// Copying an odd-sized aggregate (not a multiple of eight bytes) via an IR
+/// `store` wider than 64 bits must move exact `block_chunks` bytes without
+/// overwriting adjacent stack locals or neighboring struct members.
+#[test]
+fn codegen_odd_sized_struct_store_preserves_neighbors() {
+    let code = r#"
+struct T17 { unsigned char s[16]; unsigned char a; };
+struct V22 { unsigned char lead[4]; struct T17 t; unsigned char tail; };
+struct Wrap { unsigned char lo[4]; struct T17 t; unsigned char hi[4]; };
+
+static struct Wrap g_wrap = {
+    { 0xA1, 0xA2, 0xA3, 0xA4 },
+    { { 0 }, 0 },
+    { 0xB1, 0xB2, 0xB3, 0xB4 },
+};
+
+__attribute__((noinline)) int check_local_and_global(const struct V22 *src) {
+    struct V22 guard1 = { { 1, 2, 3, 4 }, { "hihi", 47 }, 48 };
+    struct V22 dst = { { 7, 8, 9, 10 }, src->t, 50 };
+    struct V22 guard2 = { { 11, 12, 13, 14 }, { "yolo", 99 }, 100 };
+
+    if (guard1.lead[0] != 1 || guard1.lead[1] != 2
+        || guard1.lead[2] != 3 || guard1.lead[3] != 4)
+        return 1;
+    if (guard1.tail != 48) return 2;
+    if (dst.tail != 50) return 3;
+    if (dst.t.s[0] != 0x21 || dst.t.s[15] != 0x30 || dst.t.a != 0x77) return 4;
+    if (guard2.lead[0] != 11 || guard2.tail != 100) return 5;
+
+    g_wrap.t = src->t;
+    if (g_wrap.lo[0] != 0xA1 || g_wrap.lo[3] != 0xA4) return 6;
+    if (g_wrap.hi[0] != 0xB1 || g_wrap.hi[3] != 0xB4) return 7;
+    if (g_wrap.t.s[0] != 0x21 || g_wrap.t.a != 0x77) return 8;
+    return 0;
+}
+
+int main(void) {
+    struct V22 src = {
+        { 0xEE, 0xEE, 0xEE, 0xEE },
+        { { 0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28,
+            0x29, 0x2A, 0x2B, 0x2C, 0x2D, 0x2E, 0x2F, 0x30 }, 0x77 },
+        0xDD,
+    };
+    return check_local_and_global(&src);
+}
+"#;
+    compile_and_run_everywhere("odd_sized_struct_store", code);
+}

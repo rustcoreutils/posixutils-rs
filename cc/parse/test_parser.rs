@@ -10452,3 +10452,19 @@ x:
     parse_tu(src).unwrap();
     assert_eq!(crate::diag::error_count(), before);
 }
+
+#[test]
+fn test_knr_param_struct_tag_stays_in_function_scope() {
+    let src = r#"
+void func4(q)
+    struct p { int a; int b; int c; } *q;
+{
+    struct p local = *q;
+    (void)local.c;
+}
+struct p { int a; int b; int c; int d; };
+"#;
+    let before = crate::diag::error_count();
+    parse_tu(src).unwrap();
+    assert_eq!(crate::diag::error_count(), before);
+}

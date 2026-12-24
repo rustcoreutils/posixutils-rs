@@ -1372,3 +1372,28 @@ int main(void) {
 "#;
     compile_and_run_everywhere("parenthesized_array_abstract_declarator", code);
 }
+
+/// C17 6.2.1p4: tags declared inside K&R parameter declarations belong to the
+/// function's scope, remaining visible in its body without colliding with a
+/// file-scope tag of the same name after the definition.
+#[test]
+fn c89_knr_param_struct_tag_scope() {
+    let code = r#"
+int sum3(q)
+    struct p { int a; int b; int c; } *q;
+{
+    struct p copy = *q;
+    return copy.a + copy.b + copy.c;
+}
+
+struct p { int a; int b; int c; int d; };
+
+int main(void) {
+    struct p big = { 1, 2, 3, 4 };
+    if (sizeof(struct p) != 4 * sizeof(int)) return 1;
+    if (sum3(&big) != 6) return 2;
+    return 0;
+}
+"#;
+    compile_and_run_everywhere("knr_param_struct_tag_scope", code);
+}

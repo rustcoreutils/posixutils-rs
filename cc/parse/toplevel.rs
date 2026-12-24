@@ -362,11 +362,6 @@ impl Parser<'_> {
         super::target_attr::resolve_target_conflict(&mut attrs, pos);
         let mut params = params.unwrap_or_default();
         self.record_param_positions(name, &params);
-        let typ = self.parse_old_style_parameters(typ, &mut params)?;
-        if !self.report_sve_definition(name, typ, pos) {
-            self.check_parameters_complete(&params, pos);
-        }
-        self.check_identifier_list_against_prototype(name, typ, &params, pos);
         let func = self.types.get(typ);
         // An identifier list records no parameter types (C17 6.7.6.3p14).
         let param_style = if func.params.is_some() {
@@ -383,6 +378,14 @@ impl Parser<'_> {
         {
             diag::error(pos, &gettext("return type is an incomplete type"));
         }
+
+        let prior_proto = if param_style == ParamStyle::IdentifierList {
+            self.symbols
+                .lookup(name, crate::symbol::Namespace::Ordinary)
+                .and_then(|prior| self.types.get(prior.typ).params.clone())
+        } else {
+            None
+        };
 
         let form = match param_style {
             ParamStyle::Prototype => Redeclared::Declaration,
@@ -426,26 +429,39 @@ impl Parser<'_> {
         // it never saw.
         self.settle_declaration_facts(name, specs.storage_class);
 
-        // Bind the parameters in the function scope: each re-declares the
-        // symbol its parameter list made, since that is what any variably
-        // modified extent in a later parameter already resolved against.
+        // Enter the function's scope before parsing K&R parameter declarations
+        // (C17 6.2.1p4) so tags declared there stay visible in the body without
+        // leaking into file scope.
         self.symbols.enter_scope();
-        let last_param = params
-            .last()
-            .and_then(|raw| raw.symbol)
-            .map(|id| self.symbols.get(id).name);
-        let params = params
-            .iter()
-            .map(|raw| Parameter {
-                symbol: raw.symbol.map(|id| self.symbols.redeclare(id, raw.typ)),
-                typ: raw.typ,
-                vm_dims: raw.vm_dims.clone(),
-                discarded_dims: raw.discarded_dims.clone(),
-            })
-            .collect();
-        // Parse body without creating another scope
-        let body = self.parse_function_body(name, &attrs, typ, last_param)?;
+        let body_res = (|| -> ParseResult<(TypeId, Vec<Parameter>, Stmt)> {
+            let typ = self.parse_old_style_parameters(typ, &mut params)?;
+            if !self.report_sve_definition(name, typ, pos) {
+                self.check_parameters_complete(&params, pos);
+            }
+            self.check_identifier_list_against_prototype(prior_proto.as_deref(), &params, pos);
+
+            // Bind the parameters in the function scope: each re-declares the
+            // symbol its parameter list made, since that is what any variably
+            // modified extent in a later parameter already resolved against.
+            let last_param = params
+                .last()
+                .and_then(|raw| raw.symbol)
+                .map(|id| self.symbols.get(id).name);
+            let params = params
+                .iter()
+                .map(|raw| Parameter {
+                    symbol: raw.symbol.map(|id| self.symbols.redeclare(id, raw.typ)),
+                    typ: raw.typ,
+                    vm_dims: raw.vm_dims.clone(),
+                    discarded_dims: raw.discarded_dims.clone(),
+                })
+                .collect();
+            // Parse body without creating another scope
+            let body = self.parse_function_body(name, &attrs, typ, last_param)?;
+            Ok((typ, params, body))
+        })();
         self.symbols.leave_scope();
+        let (typ, params, body) = body_res?;
 
         Ok(FunctionDef {
             return_type,
@@ -492,21 +508,11 @@ impl Parser<'_> {
     /// with an `int` and read a `double`. gcc's errors.
     fn check_identifier_list_against_prototype(
         &mut self,
-        name: StringId,
-        typ: TypeId,
+        proto: Option<&[TypeId]>,
         params: &[RawParam],
         pos: Position,
     ) {
-        if self.types.get(typ).params.is_some() {
-            return;
-        }
-        let Some(prior) = self
-            .symbols
-            .lookup(name, crate::symbol::Namespace::Ordinary)
-        else {
-            return;
-        };
-        let Some(proto) = self.types.get(prior.typ).params.clone() else {
+        let Some(proto) = proto else {
             return;
         };
         if proto.len() != params.len() {

@@ -1538,6 +1538,9 @@ impl Aarch64CodeGen {
             None => return,
         };
 
+        let align = insn.alloca_align();
+        debug_assert!(align.is_power_of_two() && align >= 16);
+
         // Load size into X9 (scratch register)
         self.emit_move(size, Reg::X9, Bits::new(64));
 
@@ -1554,16 +1557,41 @@ impl Aarch64CodeGen {
             src2: GpOperand::Imm(-16),
             dst: Reg::X9,
         });
+        // For alignments above 16 bytes, reserve `(align - 16)` extra bytes so
+        // `emit_dynamic_allocation` keeps SP 16-byte aligned and stack-clash
+        // probed, then round the returned pointer up inside the reserved span.
+        if align > 16 {
+            self.push_lir(Aarch64Inst::Add {
+                size: OperandSize::B64,
+                src1: Reg::X9,
+                src2: GpOperand::Imm((align - 16) as i64),
+                dst: Reg::X9,
+            });
+        }
 
         // Subtract from stack pointer
         self.emit_dynamic_allocation();
 
-        // Return new stack pointer
+        // Return aligned pointer within the allocated span
         self.push_lir(Aarch64Inst::Mov {
             size: OperandSize::B64,
             src: GpOperand::Reg(Reg::SP),
             dst: Reg::X9,
         });
+        if align > 16 {
+            self.push_lir(Aarch64Inst::Add {
+                size: OperandSize::B64,
+                src1: Reg::X9,
+                src2: GpOperand::Imm((align - 1) as i64),
+                dst: Reg::X9,
+            });
+            self.push_lir(Aarch64Inst::And {
+                size: OperandSize::B64,
+                src1: Reg::X9,
+                src2: GpOperand::Imm(-(align as i64)),
+                dst: Reg::X9,
+            });
+        }
 
         // Store result
         let dst_loc = self.get_location(target);

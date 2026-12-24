@@ -684,12 +684,21 @@ impl<'a> super::linearize::Linearizer<'a> {
         // must release only the one that follows it.
         self.push_vla_mark();
 
-        // Emit Alloca instruction to allocate stack space
+        // Emit Alloca instruction to allocate stack space aligned to the
+        // larger of the element type's alignment, the VLA type's alignment,
+        // and any explicit `_Alignas` / `__attribute__((aligned))`.
+        let vla_align = self
+            .types
+            .align(typ)
+            .bytes()
+            .max(self.types.align(elem_type).bytes())
+            .max(u64::from(declarator.explicit_align.unwrap_or(0)));
         let alloca_result = self.alloc_pseudo();
         let alloca_insn = Instruction::new(Opcode::Alloca)
             .with_target(alloca_result)
             .with_src(total_size)
-            .with_type_and_size(self.types.void_ptr_id, self.ptr_bits());
+            .with_type_and_size(self.types.void_ptr_id, self.ptr_bits())
+            .with_alloca_align(vla_align);
         self.emit(alloca_insn);
         if !declarator.symbol_attrs.uninitialized {
             self.auto_var_init_vla(alloca_result, total_size);
@@ -704,14 +713,10 @@ impl<'a> super::linearize::Linearizer<'a> {
         // Create a pointer type for the VLA (pointer to element type)
         let ptr_type = self.types.pointer_to(elem_type);
 
-        // Register as a pointer variable, not as the array type
-        self.named_local(
-            sym_id,
-            unique_name,
-            ptr_type,
-            self.current_bb,
-            declarator.explicit_align,
-        );
+        // Register as a pointer variable, not as the array type. The VLA's
+        // explicit alignment applies to the allocated elements above, not to
+        // the hidden pointer slot holding their address.
+        self.named_local(sym_id, unique_name, ptr_type, self.current_bb, None);
 
         // Store the Alloca result (pointer) into the VLA symbol
         let store_insn = Instruction::store(alloca_result, sym_id, 0, ptr_type, self.ptr_bits());

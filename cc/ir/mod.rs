@@ -2026,6 +2026,8 @@ pub struct InsnExtra {
     pub fence_scope: FenceScope,
     /// For `LifetimeEnd`: the local whose lifetime ends.
     pub lifetime_of: Option<PseudoId>,
+    /// For `Alloca`: required alignment in bytes (0 means ABI default 16).
+    pub alloca_align: u64,
     /// For `Simd(Shuffle)`: the lanes it picks.
     pub shuffle: Option<ShuffleIndices>,
 }
@@ -2053,6 +2055,7 @@ static NO_EXTRA: InsnExtra = InsnExtra {
     atomic_width: None,
     fence_scope: FenceScope::Thread,
     lifetime_of: None,
+    alloca_align: 0,
     shuffle: None,
 };
 
@@ -2315,6 +2318,18 @@ impl Instruction {
                     )
                 })
         })
+    }
+
+    /// Set the required byte alignment of an `Alloca` instruction.
+    pub fn with_alloca_align(mut self, align: u64) -> Self {
+        self.extra_mut().alloca_align = align;
+        self
+    }
+
+    /// Required byte alignment of an `Alloca` instruction, at least the
+    /// 16-byte stack ABI minimum.
+    pub fn alloca_align(&self) -> u64 {
+        self.extra().alloca_align.max(16)
     }
 
     /// The order a `Fence` asks the hardware for: its own for a thread

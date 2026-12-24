@@ -2164,11 +2164,7 @@ impl<'a> Parser<'a> {
         if !e.typ.is_some_and(|t| self.types.is_integer(t)) {
             return;
         }
-        e.const_cache = match crate::constexpr::eval_noting_overflow(self, ConstScope::Standard, e)
-        {
-            Some((value, overflowed)) => super::ast::ConstCache::from_value(value, overflowed),
-            None => super::ast::ConstCache::NonConst,
-        };
+        e.const_cache = crate::constexpr::eval_for_cache(self, e);
     }
 
     /// Create a typed binary expression, computing result type from operands
@@ -2799,11 +2795,6 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_primary_expr(&mut self) -> ParseResult<Expr> {
-        let pos = self.current_pos();
-        self.with_nesting_guard(pos, Self::parse_primary_expr_inner)
-    }
-
-    fn parse_primary_expr_inner(&mut self) -> ParseResult<Expr> {
         match self.peek() {
             TokenType::Number => {
                 let token = self.consume();
@@ -3038,89 +3029,37 @@ impl<'a> Parser<'a> {
                 if self.is_special(b'(') {
                     // Parenthesized expression or cast
                     let paren_pos = self.current_pos();
+                    if self.nesting_depth >= crate::parse::parser::MAX_NESTING_DEPTH {
+                        return Err(ParseError::new(
+                            gettext("nesting depth limit exceeded"),
+                            paren_pos,
+                        ));
+                    }
+                    self.nesting_depth += 1;
                     self.advance();
 
                     // Check for statement expression: ({ ... })
                     // GNU extension allowing compound statements as expressions
-                    if self.is_special(b'{') {
-                        return self.parse_stmt_expr(paren_pos);
-                    }
-
-                    // Try to detect cast (type) or compound literal (type){...}
-                    if let Some((typ, dims)) = self.try_parse_type_name_vm() {
-                        self.expect_special(b')')?;
-
-                        // Check for compound literal: (type){ ... }
-                        if self.is_special(b'{') {
-                            return self.parse_compound_literal_tail(typ, dims, paren_pos);
+                    let res = if self.is_special(b'{') {
+                        self.parse_stmt_expr(paren_pos)
+                    } else if let Some((typ, dims)) = self.try_parse_type_name_vm() {
+                        // Cast (type) or compound literal (type){...}
+                        match self.expect_special(b')') {
+                            Err(err) => Err(err),
+                            Ok(()) if self.is_special(b'{') => {
+                                self.parse_compound_literal_tail(typ, dims, paren_pos)
+                            }
+                            Ok(()) => self.parse_cast_tail(typ, dims, paren_pos),
                         }
-
-                        // Regular cast expression
-                        let expr = self.parse_unary_expr()?;
-                        self.check_register_array_decay(&expr);
-                        // C17 6.5.4p2: a cast names a scalar type or `void`.
-                        // An array was converted as if it were its first
-                        // element's address. (A union stays: gcc casts to
-                        // one, and so does c17 -- see `cast_to_union`.)
-                        let vector = self.types.is_vector(typ)
-                            || expr.typ.is_some_and(|t| self.types.is_vector(t));
-                        match self.types.kind(typ) {
-                            TypeKind::Union => {
-                                let cast = self.cast_to_union(typ, expr, paren_pos);
-                                return Ok(self.with_type_name_extents(dims, cast));
-                            }
-                            // A vector's own rules, below.
-                            _ if vector => {}
-                            TypeKind::Array => {
-                                diag::error(paren_pos, &gettext("cast specifies array type"))
-                            }
-                            TypeKind::Function => {
-                                diag::error(paren_pos, &gettext("cast specifies function type"))
-                            }
-                            _ => self.check_cast_operand(typ, &expr, paren_pos),
+                    } else {
+                        // Regular parenthesized expression
+                        match self.parse_expression_raw() {
+                            Ok(expr) => self.expect_special(b')').map(|()| expr),
+                            Err(err) => Err(err),
                         }
-                        // gcc reinterprets the bits between a vector and a
-                        // same-sized integer or vector. A cast to `void`
-                        // reads nothing -- `(void)v;` is how an unused vector
-                        // is marked used.
-                        if let Some(from) = expr.typ {
-                            let from = self.lvalue_converted_type(from);
-                            let vector = self.types.is_vector(from) || self.types.is_vector(typ);
-                            if vector && self.types.kind(typ) != TypeKind::Void {
-                                self.check_vector_cast(from, typ, paren_pos);
-                            }
-                        }
-
-                        // Fold cast-to-Int128 of constant expressions into Int128Lit
-                        if self.types.kind(typ) == TypeKind::Int128 {
-                            if let Some(val) = self.eval_const_expr(&expr) {
-                                return Ok(Self::typed_expr(
-                                    ExprKind::Int128Lit(val),
-                                    typ,
-                                    paren_pos,
-                                ));
-                            }
-                        }
-
-                        // A cast yields a value, so a cast to a qualified type
-                        // is a cast to its unqualified version (C17 6.5.4p5,
-                        // footnote 108).
-                        let typ = self.types.unqualified(typ);
-                        let cast = Self::typed_expr(
-                            ExprKind::Cast {
-                                cast_type: typ,
-                                expr: Box::new(expr),
-                            },
-                            typ,
-                            paren_pos,
-                        );
-                        return Ok(self.with_type_name_extents(dims, cast));
-                    }
-
-                    // Regular parenthesized expression
-                    let expr = self.parse_expression_raw()?;
-                    self.expect_special(b')')?;
-                    Ok(expr)
+                    };
+                    self.nesting_depth -= 1;
+                    res
                 } else {
                     Err(ParseError::new(
                         "unexpected token in expression".to_string(),
@@ -3134,6 +3073,67 @@ impl<'a> Parser<'a> {
                 self.current_pos(),
             )),
         }
+    }
+
+    /// Finish a C cast expression `(type) unary` after `)` has been consumed.
+    /// Out-of-line so its locals do not bloat the stack frame of plain
+    /// parenthesized expressions `((...))`.
+    fn parse_cast_tail(
+        &mut self,
+        typ: TypeId,
+        dims: Vec<super::ast::Expr>,
+        paren_pos: Position,
+    ) -> ParseResult<Expr> {
+        let expr = self.parse_unary_expr()?;
+        self.check_register_array_decay(&expr);
+        // C17 6.5.4p2: a cast names a scalar type or `void`.
+        // An array was converted as if it were its first
+        // element's address. (A union stays: gcc casts to
+        // one, and so does c17 -- see `cast_to_union`.)
+        let vector = self.types.is_vector(typ) || expr.typ.is_some_and(|t| self.types.is_vector(t));
+        match self.types.kind(typ) {
+            TypeKind::Union => {
+                let cast = self.cast_to_union(typ, expr, paren_pos);
+                return Ok(self.with_type_name_extents(dims, cast));
+            }
+            // A vector's own rules, below.
+            _ if vector => {}
+            TypeKind::Array => diag::error(paren_pos, &gettext("cast specifies array type")),
+            TypeKind::Function => diag::error(paren_pos, &gettext("cast specifies function type")),
+            _ => self.check_cast_operand(typ, &expr, paren_pos),
+        }
+        // gcc reinterprets the bits between a vector and a
+        // same-sized integer or vector. A cast to `void`
+        // reads nothing -- `(void)v;` is how an unused vector
+        // is marked used.
+        if let Some(from) = expr.typ {
+            let from = self.lvalue_converted_type(from);
+            let vector = self.types.is_vector(from) || self.types.is_vector(typ);
+            if vector && self.types.kind(typ) != TypeKind::Void {
+                self.check_vector_cast(from, typ, paren_pos);
+            }
+        }
+
+        // Fold cast-to-Int128 of constant expressions into Int128Lit
+        if self.types.kind(typ) == TypeKind::Int128 {
+            if let Some(val) = self.eval_const_expr(&expr) {
+                return Ok(Self::typed_expr(ExprKind::Int128Lit(val), typ, paren_pos));
+            }
+        }
+
+        // A cast yields a value, so a cast to a qualified type
+        // is a cast to its unqualified version (C17 6.5.4p5,
+        // footnote 108).
+        let typ = self.types.unqualified(typ);
+        let cast = Self::typed_expr(
+            ExprKind::Cast {
+                cast_type: typ,
+                expr: Box::new(expr),
+            },
+            typ,
+            paren_pos,
+        );
+        Ok(self.with_type_name_extents(dims, cast))
     }
 
     /// Give a floating literal a zero real part, if it carried an imaginary

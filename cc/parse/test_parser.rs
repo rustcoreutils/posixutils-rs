@@ -10586,9 +10586,9 @@ fn test_type_table_preserves_real_target_and_unqualifies_vectors() {
 #[test]
 fn test_parser_nesting_depth_limit_reports_error_cleanly() {
     std::thread::Builder::new()
-        .stack_size(32 * 1024 * 1024)
+        .stack_size(256 * 1024 * 1024)
         .spawn(|| {
-            let depth = 1100;
+            let depth = 10_300;
             let src = format!("int x = {}1{};", "(".repeat(depth), ")".repeat(depth));
             let Err(err) = parse_tu(&src) else {
                 panic!("expected nesting depth error");

@@ -35,6 +35,16 @@ use crate::units::{Bits, ByteSize};
 
 use crate::types::{TypeId, TypeKind, TypeModifiers};
 
+/// Base object identified by pure (`&self`) static address evaluation without
+/// interning string literals into the module.
+#[derive(PartialEq, Eq)]
+enum PureStaticBase {
+    Global(String),
+    StringLit(String),
+    Utf16StringLit(Vec<u16>),
+    Utf32StringLit(Vec<u32>),
+}
+
 /// Whether [`Linearizer::store_string_units`] owes the destination's tail a
 /// zero fill.
 ///
@@ -2237,8 +2247,19 @@ impl<'a> super::linearize::Linearizer<'a> {
     /// Pure (`&self`) static address evaluation for an rvalue expression.
     /// Does not intern literals or mint compound-literal globals, so it can be
     /// called speculatively from `ConstEnv` without polluting the module.
-    pub(crate) fn eval_pure_rvalue_address(&self, expr: &Expr) -> Option<(String, i64)> {
+    fn eval_pure_rvalue_address(&self, expr: &Expr) -> Option<(PureStaticBase, i64)> {
         match &expr.kind {
+            ExprKind::StringLit(lit) => Some((PureStaticBase::StringLit(lit.clone()), 0)),
+            ExprKind::Utf16StringLit(units) => {
+                Some((PureStaticBase::Utf16StringLit(units.clone()), 0))
+            }
+            ExprKind::WideStringLit(units) | ExprKind::Utf32StringLit(units) => {
+                Some((PureStaticBase::Utf32StringLit(units.clone()), 0))
+            }
+            ExprKind::FuncName => Some((
+                PureStaticBase::StringLit(self.str(self.current_func_ident).to_string()),
+                0,
+            )),
             ExprKind::Cast {
                 cast_type,
                 expr: inner,
@@ -2284,9 +2305,22 @@ impl<'a> super::linearize::Linearizer<'a> {
 
     /// Pure (`&self`) static address evaluation for an lvalue designator
     /// (the operand of `&`, or the base of `.` / `[]`).
-    fn eval_pure_lvalue_address(&self, expr: &Expr) -> Option<(String, i64)> {
+    fn eval_pure_lvalue_address(&self, expr: &Expr) -> Option<(PureStaticBase, i64)> {
         match &expr.kind {
-            ExprKind::Ident(symbol_id) => Some((self.global_name_of(*symbol_id)?, 0)),
+            ExprKind::StringLit(lit) => Some((PureStaticBase::StringLit(lit.clone()), 0)),
+            ExprKind::Utf16StringLit(units) => {
+                Some((PureStaticBase::Utf16StringLit(units.clone()), 0))
+            }
+            ExprKind::WideStringLit(units) | ExprKind::Utf32StringLit(units) => {
+                Some((PureStaticBase::Utf32StringLit(units.clone()), 0))
+            }
+            ExprKind::FuncName => Some((
+                PureStaticBase::StringLit(self.str(self.current_func_ident).to_string()),
+                0,
+            )),
+            ExprKind::Ident(symbol_id) => {
+                Some((PureStaticBase::Global(self.global_name_of(*symbol_id)?), 0))
+            }
             ExprKind::Member { expr: base, member } => {
                 let (name, base_offset) = self.eval_pure_lvalue_address(base)?;
                 let (at, _) = crate::constexpr::member_at(self, base.typ?, *member)?;

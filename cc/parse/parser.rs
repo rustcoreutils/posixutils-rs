@@ -425,7 +425,10 @@ pub struct Parser<'a> {
     pub(super) nesting_depth: u32,
 }
 
-const MAX_NESTING_DEPTH: u32 = 1024;
+// Allow 10,000+ nested parentheses (GCC torture compile/limits-exprparen) on
+// the 256 MiB compiler thread stack (even in unoptimized debug builds) while
+// rejecting unbounded recursion cleanly.
+pub(super) const MAX_NESTING_DEPTH: u32 = 10_240;
 
 impl<'a> Parser<'a> {
     /// Create a new parser with a symbol table and type table.

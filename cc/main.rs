@@ -999,6 +999,10 @@ impl PreprocessSink {
         }
     }
 
+    fn flush(mut self) {
+        let _ = self.writer.flush();
+    }
+
     fn discard(self) {
         let path = self.file_path;
         drop(self.writer);
@@ -4244,6 +4248,8 @@ fn compile_main() -> Result<(), Box<dyn std::error::Error>> {
     // POSIX c17, CONSEQUENCES OF ERRORS: diagnose, keep compiling the
     // remaining operands, skip the link, exit non-zero.
     let mut failed = false;
+    let mut pp_failed = false;
+    let mut pp_wrote = false;
     let mut had_ice = false;
 
     let link_phase = !args.compile_only
@@ -4288,10 +4294,11 @@ fn compile_main() -> Result<(), Box<dyn std::error::Error>> {
                 let result = preprocess_asm_operand(&op.path, &args, &target, &mut *pp_out.writer);
                 diag::finish_unit();
                 match result {
-                    Ok(()) => {}
+                    Ok(()) => pp_wrote = true,
                     Err(e) => {
                         eprintln!("c17: {}: {}", op.path, plib::diag::io_error_text(&e));
                         failed = true;
+                        pp_failed = true;
                     }
                 }
                 diag::reset_counts();
@@ -4353,7 +4360,11 @@ fn compile_main() -> Result<(), Box<dyn std::error::Error>> {
                 // own diagnostics, ahead of the driver's verdict on it.
                 diag::finish_unit();
                 match result {
-                    Ok(Compiled::Nothing) => {}
+                    Ok(Compiled::Nothing) => {
+                        if args.preprocess_only || args.dependencies_replace_output() {
+                            pp_wrote = true;
+                        }
+                    }
                     Ok(Compiled::Object { path, temporary }) => {
                         if temporary {
                             operand_objects[idx] = Some(path);
@@ -4362,6 +4373,9 @@ fn compile_main() -> Result<(), Box<dyn std::error::Error>> {
                     Err(e) => {
                         eprintln!("c17: {}: {}", op.path, plib::diag::io_error_text(&e));
                         failed = true;
+                        if args.preprocess_only || args.dependencies_replace_output() {
+                            pp_failed = true;
+                        }
                     }
                 }
                 // Error state is global and sticky, so clear it before the
@@ -4373,6 +4387,7 @@ fn compile_main() -> Result<(), Box<dyn std::error::Error>> {
         if step.is_err() {
             had_ice = true;
             failed = true;
+            pp_failed = true;
             diag::reset_counts();
         }
     }
@@ -4393,8 +4408,14 @@ fn compile_main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     if failed {
-        // process::exit skips Drop, so clean up uncommitted outputs and scratch.
-        pp_out.discard();
+        // process::exit skips Drop, so flush valid `-E` output produced by
+        // other operands (e.g. `-E -o out missing.o ok.c`) and discard the
+        // `-o` file only when preprocessing itself failed or wrote nothing.
+        if pp_failed || !pp_wrote {
+            pp_out.discard();
+        } else {
+            pp_out.flush();
+        }
         drop(scratch);
         std::process::exit(if had_ice { 4 } else { 1 });
     }

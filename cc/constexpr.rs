@@ -251,13 +251,77 @@ fn has_float_operand(env: &impl ConstEnv, left: &Expr, right: &Expr) -> bool {
     })
 }
 
+/// Evaluate `expr` for populating `Expr::const_cache`.
+///
+/// Expressions whose value depends on a deferred builtin (`__builtin_constant_p`
+/// or `__builtin_object_size`) must stay `ConstCache::Unknown`, because the
+/// parser settles them for required constant expressions while the linearizer
+/// withholds the answer in runtime control flow so the optimizer can resolve
+/// them after inlining and constant propagation.
+pub(crate) fn eval_for_cache(env: &impl ConstEnv, expr: &Expr) -> crate::parse::ast::ConstCache {
+    struct CacheEnv<'a, E: ConstEnv> {
+        inner: &'a E,
+        hit_deferred: std::cell::Cell<bool>,
+    }
+
+    impl<E: ConstEnv> ConstEnv for CacheEnv<'_, E> {
+        fn types(&self) -> &TypeTable {
+            self.inner.types()
+        }
+
+        fn ident_value(&self, sym: SymbolId, scope: ConstScope) -> Option<i128> {
+            self.inner.ident_value(sym, scope)
+        }
+
+        fn deferred_builtin(&self, _settled: i128, _scope: ConstScope) -> Option<i128> {
+            self.hit_deferred.set(true);
+            None
+        }
+
+        fn float_ident_value(&self, sym: SymbolId, scope: ConstScope) -> Option<FloatVal> {
+            self.inner.float_ident_value(sym, scope)
+        }
+
+        fn subobject_value(&self, expr: &Expr, scope: ConstScope) -> Option<i128> {
+            self.inner.subobject_value(expr, scope)
+        }
+
+        fn float_subobject_value(&self, expr: &Expr, scope: ConstScope) -> Option<FloatVal> {
+            self.inner.float_subobject_value(expr, scope)
+        }
+
+        fn static_address_difference(
+            &self,
+            left: &Expr,
+            right: &Expr,
+            scope: ConstScope,
+        ) -> Option<i128> {
+            self.inner.static_address_difference(left, right, scope)
+        }
+
+        fn fp_rounding(&self) -> FpRounding {
+            self.inner.fp_rounding()
+        }
+    }
+
+    let cache_env = CacheEnv {
+        inner: env,
+        hit_deferred: std::cell::Cell::new(false),
+    };
+    match eval_noting_overflow(&cache_env, ConstScope::Standard, expr) {
+        Some((value, overflowed)) => crate::parse::ast::ConstCache::from_value(value, overflowed),
+        None if cache_env.hit_deferred.get() => crate::parse::ast::ConstCache::Unknown,
+        None => crate::parse::ast::ConstCache::NonConst,
+    }
+}
+
 /// Evaluate an integer constant expression, or `None` if it is not one.
 ///
 /// The answer is reduced to what the expression's own type can hold, which is
 /// what makes arithmetic wrap where C wraps and a cast convert where C
 /// converts. See [`normalize`].
 pub(crate) fn eval(env: &impl ConstEnv, scope: ConstScope, expr: &Expr) -> Option<i128> {
-    if scope == ConstScope::Standard {
+    if scope == ConstScope::Standard && env.fp_rounding() == FpRounding::ToNearest {
         if expr.const_cache == crate::parse::ast::ConstCache::NonConst {
             return None;
         }

@@ -236,12 +236,7 @@ impl<'a> super::linearize::Linearizer<'a> {
                 // so the name is still a reference to one defined elsewhere --
                 // or, made an alias, here -- with this declaration's
                 // attributes.
-                if !self
-                    .module
-                    .functions
-                    .iter()
-                    .any(|f| f.name == name && f.emit)
-                {
+                if !self.module.has_emitted_function(&name) {
                     self.module
                         .set_declared_symbol_attrs(&name, declarator.symbol_attrs.clone());
                     if declarator.fn_effect != crate::parse::ast::MemEffect::Unknown {
@@ -266,7 +261,7 @@ impl<'a> super::linearize::Linearizer<'a> {
             // `extern int i3 = 3;` in 6.9.2p4), defined below like any other.
             if storage_class.contains(TypeModifiers::EXTERN) && declarator.init.is_none() {
                 // Check if this symbol is already defined in globals
-                if self.module.globals.iter().any(|g| g.name == name) {
+                if self.module.has_global(&name) {
                     // An attribute on a declaration after the definition is
                     // still the object's, as in gcc.
                     self.module
@@ -3114,7 +3109,7 @@ impl<'a> super::linearize::Linearizer<'a> {
             .functions
             .iter()
             .any(|f| f.name == a.name && f.emit)
-            || self.module.globals.iter().any(|g| g.name == a.name);
+            || self.module.has_global(&a.name);
         if defined_here {
             match a.form {
                 AliasForm::Alias => crate::diag::error_args(

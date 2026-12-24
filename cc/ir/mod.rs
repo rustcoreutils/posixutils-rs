@@ -2997,6 +2997,44 @@ impl fmt::Display for InstructionDisplay<'_> {
                     write!(f, ", default => {}", default_bb)?;
                 }
             }
+            Opcode::Asm => {
+                if let Some(asm) = this.extra().asm_data.as_ref() {
+                    write!(f, " {:?}", asm.template)?;
+                    if !asm.outputs.is_empty() {
+                        write!(f, " : out(")?;
+                        for (i, out) in asm.outputs.iter().enumerate() {
+                            if i > 0 {
+                                write!(f, ", ")?;
+                            }
+                            write!(f, "{:?} {}", out.constraint, ctx.pseudo(out.pseudo))?;
+                        }
+                        write!(f, ")")?;
+                    }
+                    if !asm.inputs.is_empty() {
+                        write!(f, " : in(")?;
+                        for (i, inp) in asm.inputs.iter().enumerate() {
+                            if i > 0 {
+                                write!(f, ", ")?;
+                            }
+                            write!(f, "{:?} {}", inp.constraint, ctx.pseudo(inp.pseudo))?;
+                        }
+                        write!(f, ")")?;
+                    }
+                    if !asm.clobbers.is_empty() {
+                        write!(f, " : clobbers({:?})", asm.clobbers)?;
+                    }
+                    if !asm.goto_labels.is_empty() {
+                        write!(f, " : goto(")?;
+                        for (i, (bb, name)) in asm.goto_labels.iter().enumerate() {
+                            if i > 0 {
+                                write!(f, ", ")?;
+                            }
+                            write!(f, "{bb}({name})")?;
+                        }
+                        write!(f, ")")?;
+                    }
+                }
+            }
             Opcode::Load | Opcode::Store => {
                 for (i, src) in this.src.iter().enumerate() {
                     if i > 0 {
@@ -4329,11 +4367,11 @@ impl Module {
     pub fn apply_pragma_weak(&mut self, names: &[String]) {
         for name in names {
             let mut defined = false;
-            for func in self.functions.iter_mut().filter(|f| f.name == *name) {
+            if let Some(func) = self.function_mut(name) {
                 func.symbol_attrs.weak = true;
                 defined = true;
             }
-            for global in self.globals.iter_mut().filter(|g| g.name == *name) {
+            if let Some(global) = self.global_mut(name) {
                 global.symbol_attrs.weak = true;
                 defined = true;
             }
@@ -4492,6 +4530,32 @@ struct AppendIndex {
 }
 
 impl AppendIndex {
+    /// O(1) read-only lookup when kept up to date via [`Self::record`],
+    /// falling back to the unindexed tail if entries were pushed directly.
+    fn get<T>(&self, items: &[T], key: impl Fn(&T) -> &str, want: &str) -> Option<usize> {
+        if self.indexed <= items.len() {
+            if let Some(&i) = self.pos.get(want) {
+                if i < items.len() && key(&items[i]) == want {
+                    return Some(i);
+                }
+            }
+            if let Some(rel) = items[self.indexed..].iter().position(|x| key(x) == want) {
+                return Some(self.indexed + rel);
+            }
+            return None;
+        }
+        items.iter().position(|x| key(x) == want)
+    }
+
+    /// Record a freshly appended item at `index` so subsequent read-only
+    /// [`Self::get`] queries stay O(1).
+    fn record(&mut self, name: String, index: usize, new_len: usize) {
+        if self.indexed == index {
+            self.pos.entry(name).or_insert(index);
+            self.indexed = new_len;
+        }
+    }
+
     /// The position of the first item in `items` whose `key` is `want`.
     fn find<T>(&mut self, items: &[T], key: impl Fn(&T) -> &str, want: &str) -> Option<usize> {
         if self.indexed > items.len() {
@@ -4588,17 +4652,53 @@ impl Module {
             .find(&self.functions, |f| f.name.as_str(), &func.name);
         match found {
             Some(i) if !self.functions[i].emit => self.functions[i] = func,
-            _ => self.functions.push(func),
+            _ => {
+                let idx = self.functions.len();
+                let name = func.name.clone();
+                self.functions.push(func);
+                self.function_idx.record(name, idx, self.functions.len());
+            }
         }
     }
 
     /// Add a global variable
     pub fn add_global(&mut self, name: impl Into<String>, typ: TypeId, init: Initializer) {
-        self.globals.push(GlobalDef::new(name, typ, init));
+        let def = GlobalDef::new(name, typ, init);
+        let idx = self.globals.len();
+        let key = def.name.clone();
+        self.globals.push(def);
+        self.global_idx.record(key, idx, self.globals.len());
     }
 
-    /// The global named `name`, without a walk of every global: a unit with
-    /// 100,000 of them spent fifteen seconds finding each one.
+    /// O(1) read-only lookup of a defined global by name.
+    pub fn global(&self, name: &str) -> Option<&GlobalDef> {
+        let i = self
+            .global_idx
+            .get(&self.globals, |g| g.name.as_str(), name)?;
+        Some(&self.globals[i])
+    }
+
+    /// O(1) check whether a global named `name` is defined in this module.
+    pub fn has_global(&self, name: &str) -> bool {
+        self.global(name).is_some()
+    }
+
+    /// O(1) check whether an emitted function named `name` is defined here.
+    pub fn has_emitted_function(&self, name: &str) -> bool {
+        self.function_idx
+            .get(&self.functions, |f| f.name.as_str(), name)
+            .is_some_and(|i| self.functions[i].emit)
+    }
+
+    /// O(1) mutable lookup of a defined function by name.
+    fn function_mut(&mut self, name: &str) -> Option<&mut Function> {
+        let i = self
+            .function_idx
+            .find(&self.functions, |f| f.name.as_str(), name)?;
+        Some(&mut self.functions[i])
+    }
+
+    /// The global named `name` in O(1).
     fn global_mut(&mut self, name: &str) -> Option<&mut GlobalDef> {
         let i = self
             .global_idx
@@ -4639,7 +4739,7 @@ impl Module {
         name: &str,
         policy: crate::target::TlsPolicy,
     ) -> crate::target::TlsModel {
-        let defined = self.globals.iter().find(|g| g.name == name);
+        let defined = self.global(name);
         let declared = match defined {
             Some(g) => g.symbol_attrs.tls_model,
             None => self
@@ -4654,7 +4754,7 @@ impl Module {
     /// `warning` messages of a declaration after its definition: as in gcc,
     /// they apply to every call all the same.
     pub fn add_call_diagnostics(&mut self, name: &str, diags: &crate::parse::ast::CallDiagnostics) {
-        for func in self.functions.iter_mut().filter(|f| f.name == name) {
+        if let Some(func) = self.function_mut(name) {
             func.symbol_attrs.call_diagnostics.merge(diags);
         }
     }
@@ -4745,7 +4845,10 @@ impl Module {
         if is_thread_local {
             def.is_thread_local = true;
         }
+        let idx = self.globals.len();
+        let key = def.name.clone();
         self.globals.push(def);
+        self.global_idx.record(key, idx, self.globals.len());
     }
 
     /// Add a string literal and return its label

@@ -416,22 +416,17 @@ impl<'a> super::linearize::Linearizer<'a> {
                 // Its attributes are the symbol's, as at file scope: a
                 // visibility given here hides the reference, and a
                 // definition later in the unit inherits them.
-                if self.module.globals.iter().any(|g| g.name == name) {
+                if self.module.has_global(&name) {
                     self.module
                         .set_symbol_attrs(&name, declarator.symbol_attrs.clone());
-                } else if !self
-                    .module
-                    .functions
-                    .iter()
-                    .any(|f| f.name == name && f.emit)
-                {
+                } else if !self.module.has_emitted_function(&name) {
                     self.module
                         .set_declared_symbol_attrs(&name, declarator.symbol_attrs.clone());
                 } else {
                     self.module
                         .add_call_diagnostics(&name, &declarator.symbol_attrs.call_diagnostics);
                 }
-                if !is_block_scope_function && !self.module.globals.iter().any(|g| g.name == name) {
+                if !is_block_scope_function && !self.module.has_global(&name) {
                     self.module.extern_symbols.insert(name.clone());
                     self.module.extern_object_align.insert(
                         name.clone(),
@@ -2070,11 +2065,7 @@ impl<'a> super::linearize::Linearizer<'a> {
     /// "visible value" means.
     fn const_object_value(&self, symbol_id: crate::symbol::SymbolId) -> Option<i128> {
         let global_name = self.global_name_of(symbol_id)?;
-        let global = self
-            .module
-            .globals
-            .iter()
-            .find(|g| g.name == global_name && g.is_const)?;
+        let global = self.module.global(&global_name).filter(|g| g.is_const)?;
         match &global.init {
             crate::ir::Initializer::Int(v) => Some(*v),
             _ => None,
@@ -2092,11 +2083,7 @@ impl<'a> super::linearize::Linearizer<'a> {
     fn const_subobject_init(&self, expr: &Expr) -> Option<&crate::ir::Initializer> {
         let (symbol_id, offset) = self.const_subobject_place(expr)?;
         let global_name = self.global_name_of(symbol_id)?;
-        let global = self
-            .module
-            .globals
-            .iter()
-            .find(|g| g.name == global_name && g.is_const)?;
+        let global = self.module.global(&global_name).filter(|g| g.is_const)?;
         let size = self.types.byte_size(expr.typ?);
         let whole = self.types.byte_size(global.typ);
         initializer_leaf(&global.init, offset, size, whole)
@@ -2133,11 +2120,7 @@ impl<'a> super::linearize::Linearizer<'a> {
     /// [`Self::const_object_value`] for a floating `const` object.
     fn const_object_float_value(&self, symbol_id: crate::symbol::SymbolId) -> Option<FloatVal> {
         let global_name = self.global_name_of(symbol_id)?;
-        let global = self
-            .module
-            .globals
-            .iter()
-            .find(|g| g.name == global_name && g.is_const)?;
+        let global = self.module.global(&global_name).filter(|g| g.is_const)?;
         match &global.init {
             crate::ir::Initializer::Float(v) => Some(*v),
             crate::ir::Initializer::Int(v) => Some(FloatVal::from_i128(*v)),

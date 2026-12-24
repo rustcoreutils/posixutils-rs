@@ -283,7 +283,7 @@ impl<'a> Preprocessor<'a> {
         // token as a directive name and delete the rest of the line.
         match iter.peek() {
             None => return,
-            Some(next) if next.pos.newline => return,
+            Some(next) if next.pos.newline() => return,
             Some(_) => {}
         }
 
@@ -467,7 +467,7 @@ impl<'a> Preprocessor<'a> {
         let mut name = None;
         let mut end_pos = number.pos;
         if let Some(tok) = iter.peek() {
-            if !tok.pos.newline && tok.typ == TokenType::String {
+            if !tok.pos.newline() && tok.typ == TokenType::String {
                 if let TokenValue::String(spelled) = &tok.value {
                     name = Some(decode_string_spelling(spelled));
                 }
@@ -485,7 +485,7 @@ impl<'a> Preprocessor<'a> {
         // Where the text stood before the marker, which an entry is made from.
         let from = number.pos;
         while let Some(tok) = iter.peek() {
-            if tok.pos.newline {
+            if tok.pos.newline() {
                 break;
             }
             end_pos = tok.pos;
@@ -520,7 +520,7 @@ impl<'a> Preprocessor<'a> {
     /// `handle_directive`; this is that check applied to the operands.
     fn next_on_line(&self, iter: &mut TokenCursor) -> Option<Token> {
         match iter.peek() {
-            Some(token) if !token.pos.newline => iter.next(),
+            Some(token) if !token.pos.newline() => iter.next(),
             _ => None,
         }
     }
@@ -575,7 +575,7 @@ impl<'a> Preprocessor<'a> {
     /// about anything after them -- usually a stale `#endif MACRO` left from
     /// before comments were the convention -- in its `-Wendif-labels` group.
     fn warn_extra_tokens(&self, iter: &mut TokenCursor, directive: &str) {
-        if iter.peek().is_some_and(|t| !t.pos.newline) {
+        if iter.peek().is_some_and(|t| !t.pos.newline()) {
             let pos = iter.peek().map(|t| t.pos).unwrap_or_default();
             let template = "extra tokens at end of #{0} directive";
             if matches!(directive, "else" | "endif") {
@@ -595,7 +595,7 @@ impl<'a> Preprocessor<'a> {
     fn directive_line_text(directive: &str, line: &[Token], idents: &IdentTable) -> String {
         let mut out = format!("#{directive}");
         for (i, token) in line.iter().enumerate() {
-            if i == 0 || token.pos.whitespace {
+            if i == 0 || token.pos.whitespace() {
                 out.push(' ');
             }
             out.push_str(&show_token(token, idents));
@@ -643,7 +643,7 @@ impl<'a> Preprocessor<'a> {
 
     fn skip_to_eol(&self, iter: &mut TokenCursor) {
         while let Some(token) = iter.peek() {
-            if token.pos.newline {
+            if token.pos.newline() {
                 break;
             }
             iter.next();
@@ -692,7 +692,7 @@ impl<'a> Preprocessor<'a> {
         let mut variadic_name = None;
 
         if let Some(next) = iter.peek() {
-            if !next.pos.whitespace {
+            if !next.pos.whitespace() {
                 if let TokenValue::Special(code) = &next.value {
                     if *code == b'(' as u32 {
                         is_function = true;
@@ -798,7 +798,7 @@ impl<'a> Preprocessor<'a> {
         // defines `A` as `+1`, and so does this.
         if !is_function {
             if let Some(next) = iter.peek() {
-                if !next.pos.newline && !next.pos.whitespace {
+                if !next.pos.newline() && !next.pos.whitespace() {
                     diag::pedwarn_default(
                         next.pos,
                         &gettext("ISO C99 requires whitespace after the macro name"),
@@ -1436,7 +1436,7 @@ impl<'a> Preprocessor<'a> {
 
     /// A `#` that begins a line, i.e. one that introduces a directive.
     fn is_directive_hash(token: &Token) -> bool {
-        token.pos.newline && Self::is_punct(token, b'#' as u32)
+        token.pos.newline() && Self::is_punct(token, b'#' as u32)
     }
 
     fn is_punct(token: &Token, code: u32) -> bool {

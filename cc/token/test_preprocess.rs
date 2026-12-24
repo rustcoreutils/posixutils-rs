@@ -3023,7 +3023,7 @@ fn test_argument_takes_its_parameters_leading_space() {
             .iter()
             .filter(|t| !matches!(t.typ, TokenType::StreamBegin | TokenType::StreamEnd))
             .skip(1)
-            .map(|t| t.pos.whitespace)
+            .map(|t| t.pos.whitespace())
             .collect();
         assert_eq!(spacing, want, "{src:?}");
     }

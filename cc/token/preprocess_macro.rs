@@ -34,7 +34,7 @@ pub(super) fn replacement_lists_identical(a: &[MacroToken], b: &[MacroToken]) ->
 /// flag. Argument tokens are the ones that carry it in, since they come
 /// straight from the file and an argument list may span lines.
 fn clear_newline(mut token: Token) -> Token {
-    token.pos.newline = false;
+    token.pos.set_newline(false);
     token
 }
 
@@ -402,7 +402,7 @@ impl<'a> Preprocessor<'a> {
                                 body.push(MacroToken {
                                     typ: TokenType::Special,
                                     value: MacroTokenValue::Paste,
-                                    whitespace: token.pos.whitespace,
+                                    whitespace: token.pos.whitespace(),
                                     spelling: Spelling::Canonical,
                                 });
                                 i += 2;
@@ -422,7 +422,7 @@ impl<'a> Preprocessor<'a> {
                                         body.push(MacroToken {
                                             typ: TokenType::Special,
                                             value: MacroTokenValue::Stringify(param.index),
-                                            whitespace: token.pos.whitespace,
+                                            whitespace: token.pos.whitespace(),
                                             spelling: Spelling::Canonical,
                                         });
                                         found_param = true;
@@ -439,7 +439,7 @@ impl<'a> Preprocessor<'a> {
                                     body.push(MacroToken {
                                         typ: TokenType::Special,
                                         value: MacroTokenValue::Stringify(params.len()),
-                                        whitespace: token.pos.whitespace,
+                                        whitespace: token.pos.whitespace(),
                                         spelling: Spelling::Canonical,
                                     });
                                     i += 2;
@@ -462,7 +462,7 @@ impl<'a> Preprocessor<'a> {
                                         tokens,
                                         i + 1,
                                         true,
-                                        token.pos.whitespace,
+                                        token.pos.whitespace(),
                                         params,
                                         variadic_name,
                                         is_function,
@@ -494,7 +494,7 @@ impl<'a> Preprocessor<'a> {
                     body.push(MacroToken {
                         typ: TokenType::Special,
                         value: MacroTokenValue::Paste,
-                        whitespace: token.pos.whitespace,
+                        whitespace: token.pos.whitespace(),
                         spelling: Spelling::Canonical,
                     });
                     i += 1;
@@ -524,7 +524,7 @@ impl<'a> Preprocessor<'a> {
                                         tokens,
                                         i,
                                         false,
-                                        token.pos.whitespace,
+                                        token.pos.whitespace(),
                                         params,
                                         variadic_name,
                                         is_function,
@@ -588,7 +588,7 @@ impl<'a> Preprocessor<'a> {
                         body.push(MacroToken {
                             typ: TokenType::Ident,
                             value: MacroTokenValue::VaArgs,
-                            whitespace: token.pos.whitespace,
+                            whitespace: token.pos.whitespace(),
                             spelling: Spelling::Canonical,
                         });
                         i += 1;
@@ -602,7 +602,7 @@ impl<'a> Preprocessor<'a> {
                             body.push(MacroToken {
                                 typ: TokenType::Ident,
                                 value: MacroTokenValue::Param(param.index),
-                                whitespace: token.pos.whitespace,
+                                whitespace: token.pos.whitespace(),
                                 spelling: Spelling::Canonical,
                             });
                             found_param = true;
@@ -650,7 +650,7 @@ impl<'a> Preprocessor<'a> {
         MacroToken {
             typ: token.typ,
             value,
-            whitespace: token.pos.whitespace,
+            whitespace: token.pos.whitespace(),
             spelling: token.spelling,
         }
     }
@@ -666,7 +666,7 @@ impl<'a> Preprocessor<'a> {
     pub(super) fn tokens_to_message(&self, tokens: &[Token], idents: &IdentTable) -> String {
         let mut bytes: Vec<u8> = Vec::new();
         for token in tokens {
-            if !bytes.is_empty() && token.pos.whitespace {
+            if !bytes.is_empty() && token.pos.whitespace() {
                 bytes.push(b' ');
             }
             write_token(&mut bytes, token, idents);
@@ -685,7 +685,7 @@ impl<'a> Preprocessor<'a> {
     fn stringify_arg(&self, tokens: &[Token], idents: &IdentTable) -> String {
         let mut result = String::new();
         for token in tokens {
-            if !result.is_empty() && token.pos.whitespace {
+            if !result.is_empty() && token.pos.whitespace() {
                 result.push(' ');
             }
             // A comment `-C` kept in the argument is spelled as written; its
@@ -772,8 +772,10 @@ impl<'a> Preprocessor<'a> {
     /// comma is now inside a line.
     fn variadic_separator(commas: &[Token], j: usize) -> Token {
         let mut comma = commas[j - 1].clone();
-        comma.pos.whitespace |= comma.pos.newline;
-        comma.pos.newline = false;
+        comma
+            .pos
+            .set_whitespace(comma.pos.whitespace() || comma.pos.newline());
+        comma.pos.set_newline(false);
         comma
     }
 
@@ -962,7 +964,7 @@ impl<'a> Preprocessor<'a> {
     /// list.
     pub(super) fn is_file_directive(&self, token: &Token, iter: &TokenCursor) -> bool {
         matches!(token.value, TokenValue::Special(code) if code == b'#' as u32)
-            && token.pos.newline
+            && token.pos.newline()
             && iter.provenance() == Provenance::Main
     }
 
@@ -1186,8 +1188,8 @@ impl<'a> Preprocessor<'a> {
                             self.stringify_arg(&inner, idents)
                         };
                         let mut str_pos = *pos;
-                        str_pos.whitespace = mt.whitespace;
-                        str_pos.newline = false;
+                        str_pos.set_whitespace(mt.whitespace);
+                        str_pos.set_newline(false);
                         result.push(Token::with_value(
                             TokenType::String,
                             str_pos,
@@ -1232,8 +1234,8 @@ impl<'a> Preprocessor<'a> {
                     // line-initial `S(x)` a stringified token flagged as
                     // beginning a line, which `-E` then broke a line on.
                     let mut str_pos = *pos;
-                    str_pos.whitespace = mt.whitespace;
-                    str_pos.newline = false;
+                    str_pos.set_whitespace(mt.whitespace);
+                    str_pos.set_newline(false);
                     result.push(Token::with_value(
                         TokenType::String,
                         str_pos,
@@ -1277,10 +1279,10 @@ impl<'a> Preprocessor<'a> {
                                 // one, so the two-level `XSTR(x)`/`STR(x)`
                                 // idiom turned `1+2` into `"1 + 2"` while the
                                 // direct `STR(1+2)` was right.
-                                let whitespace = tok.pos.whitespace;
+                                let whitespace = tok.pos.whitespace();
                                 tok.pos = *pos;
-                                tok.pos.newline = false;
-                                tok.pos.whitespace = whitespace;
+                                tok.pos.set_newline(false);
+                                tok.pos.set_whitespace(whitespace);
                                 out.push(tok);
                             }
                             expanded_args[*idx] = Some(out);
@@ -1294,7 +1296,7 @@ impl<'a> Preprocessor<'a> {
                     // output, and libffi's `.org BASE` into `.org.Ltab`.
                     if !prev_was_paste {
                         if let Some(first) = result.get_mut(arg_start) {
-                            first.pos.whitespace = mt.whitespace;
+                            first.pos.set_whitespace(mt.whitespace);
                         }
                     }
                 }
@@ -1320,11 +1322,10 @@ impl<'a> Preprocessor<'a> {
                     for (j, arg) in args.iter().enumerate().skip(start) {
                         if j > start {
                             let mut comma = Self::variadic_separator(commas, j);
-                            comma.pos = Position {
-                                whitespace: comma.pos.whitespace,
-                                newline: false,
-                                ..*pos
-                            };
+                            let ws = comma.pos.whitespace();
+                            comma.pos = *pos;
+                            comma.pos.set_whitespace(ws);
+                            comma.pos.set_newline(false);
                             result.push(comma);
                         }
                         let expanded = self.preprocess(arg.clone(), idents);
@@ -1336,10 +1337,10 @@ impl<'a> Preprocessor<'a> {
                             // it with the macro body's position gave every
                             // argument a leading space, so `X(1,2,3)`
                             // expanded to `1 , 2 , 3`.
-                            let whitespace = tok.pos.whitespace;
+                            let whitespace = tok.pos.whitespace();
                             tok.pos = *pos;
-                            tok.pos.newline = false;
-                            tok.pos.whitespace = whitespace;
+                            tok.pos.set_newline(false);
+                            tok.pos.set_whitespace(whitespace);
                             result.push(tok);
                         }
                     }
@@ -1348,13 +1349,13 @@ impl<'a> Preprocessor<'a> {
                     // every other body token uses through
                     // `macro_token_to_token`.
                     if let Some(first) = result.get_mut(va_start) {
-                        first.pos.whitespace = mt.whitespace;
+                        first.pos.set_whitespace(mt.whitespace);
                     }
                 }
                 _ => {
                     let token = self.macro_token_to_token(mt, pos, idents);
                     let operand = PasteOperand {
-                        whitespace: token.pos.whitespace,
+                        whitespace: token.pos.whitespace(),
                         tokens: vec![token],
                         after_paste: prev_was_paste,
                     };
@@ -1388,8 +1389,8 @@ impl<'a> Preprocessor<'a> {
         // a line. Body tokens carry neither, since they were written somewhere
         // else entirely. gcc's `-E` output breaks the line in the same place.
         if let Some(first) = filtered.first_mut() {
-            first.pos.whitespace = pos.whitespace;
-            first.pos.newline = pos.newline;
+            first.pos.set_whitespace(pos.whitespace());
+            first.pos.set_newline(pos.newline());
         }
 
         Some(filtered)
@@ -1430,7 +1431,7 @@ impl<'a> Preprocessor<'a> {
         };
         *placemarker = tokens.is_empty().then_some(stood_with);
         if let Some(first) = tokens.first_mut() {
-            first.pos.whitespace = stood_with;
+            first.pos.set_whitespace(stood_with);
         }
         // Raw argument tokens, straight from the file. An argument may span
         // lines, and a token that still says it begins one would be read
@@ -1501,8 +1502,8 @@ impl<'a> Preprocessor<'a> {
             // operand was: the invocation's own spacing belongs to the first
             // token of the expansion, which `paste_one` need not produce.
             t.pos = *pos;
-            t.pos.newline = false;
-            t.pos.whitespace = left.pos.whitespace;
+            t.pos.set_newline(false);
+            t.pos.set_whitespace(left.pos.whitespace());
             t
         })
         .collect();
@@ -1560,8 +1561,8 @@ impl<'a> Preprocessor<'a> {
             _ => TokenType::Utf32Char,
         };
         let mut token = Token::with_value(typ, *pos, value);
-        token.pos.newline = false;
-        token.pos.whitespace = left.pos.whitespace;
+        token.pos.set_newline(false);
+        token.pos.set_whitespace(left.pos.whitespace());
         // `u8"..."` is a narrow string in every respect but its spelling, so
         // the prefix lives on the spelling flag rather than in the token type.
         if prefix == "u8" {
@@ -1640,8 +1641,8 @@ impl<'a> Preprocessor<'a> {
 
         // The first token inherits the invocation's spacing and line flag; see `expand_function_macro`.
         if let Some(first) = filtered.first_mut() {
-            first.pos.whitespace = pos.whitespace;
-            first.pos.newline = pos.newline;
+            first.pos.set_whitespace(pos.whitespace());
+            first.pos.set_newline(pos.newline());
         }
 
         Some(filtered)
@@ -1770,8 +1771,8 @@ impl<'a> Preprocessor<'a> {
         idents: &mut IdentTable,
     ) -> Token {
         let mut new_pos = *pos;
-        new_pos.whitespace = mt.whitespace;
-        new_pos.newline = false;
+        new_pos.set_whitespace(mt.whitespace);
+        new_pos.set_newline(false);
 
         let value = match &mt.value {
             MacroTokenValue::Number(n) => TokenValue::Number(n.clone()),

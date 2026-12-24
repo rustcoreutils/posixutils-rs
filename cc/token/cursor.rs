@@ -113,8 +113,10 @@ impl TokenCursor {
     /// an empty expansion swallow the following line break.
     fn with_pending_spacing(&mut self, mut token: Token) -> Token {
         if let Some((whitespace, newline)) = self.pending_spacing.take() {
-            token.pos.whitespace |= whitespace;
-            token.pos.newline |= newline;
+            token
+                .pos
+                .set_whitespace(token.pos.whitespace() || whitespace);
+            token.pos.set_newline(token.pos.newline() || newline);
         }
         token
     }

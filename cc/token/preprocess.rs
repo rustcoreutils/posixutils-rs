@@ -349,7 +349,7 @@ impl Macro {
                         MacroToken {
                             typ: token.typ,
                             value,
-                            whitespace: i > 0 && token.pos.whitespace,
+                            whitespace: i > 0 && token.pos.whitespace(),
                             spelling: token.spelling,
                         }
                     })
@@ -1711,7 +1711,7 @@ impl<'a> Preprocessor<'a> {
                 .into_iter()
                 .filter(|t| !matches!(t.typ, TokenType::StreamBegin | TokenType::StreamEnd))
                 .map(|mut t| {
-                    t.pos.newline = false;
+                    t.pos.set_newline(false);
                     t
                 })
                 .collect(),
@@ -1822,7 +1822,7 @@ impl<'a> Preprocessor<'a> {
         while let Some(token) = cursor.next_or_comment() {
             if token.typ == TokenType::Comment {
                 // `-C`: a comment of the text, where it stands.
-                on_directive_line &= !token.pos.newline;
+                on_directive_line &= !token.pos.newline();
                 if !on_directive_line && !self.is_skipping() && !self.in_if_condition {
                     output.push(token);
                 }
@@ -1929,8 +1929,8 @@ impl<'a> Preprocessor<'a> {
                                 }
                                 cursor.push_expansion(
                                     expanded,
-                                    token.pos.whitespace,
-                                    token.pos.newline,
+                                    token.pos.whitespace(),
+                                    token.pos.newline(),
                                 );
                                 continue;
                             }
@@ -1977,10 +1977,10 @@ impl<'a> Preprocessor<'a> {
             let from_file = cursor.provenance() == Provenance::Main;
             match self.try_expand_macro(&name, &token, cursor, idents) {
                 Some(expanded) if self.charge_expansion(token.pos) => {
-                    cursor.push_expansion(expanded, token.pos.whitespace, token.pos.newline);
+                    cursor.push_expansion(expanded, token.pos.whitespace(), token.pos.newline());
                 }
                 _ => {
-                    let (whitespace, newline) = (token.pos.whitespace, token.pos.newline);
+                    let (whitespace, newline) = (token.pos.whitespace(), token.pos.newline());
                     if from_file {
                         cursor.unread(vec![token]);
                     } else {
@@ -2091,7 +2091,7 @@ impl<'a> Preprocessor<'a> {
             return self.collect_to_eol(iter);
         }
         let mut tokens = Vec::new();
-        while iter.peek_or_comment().is_some_and(|t| !t.pos.newline) {
+        while iter.peek_or_comment().is_some_and(|t| !t.pos.newline()) {
             let Some(mut token) = iter.next_or_comment() else {
                 break;
             };
@@ -2105,7 +2105,7 @@ impl<'a> Preprocessor<'a> {
     fn collect_to_eol(&self, iter: &mut TokenCursor) -> Vec<Token> {
         let mut tokens = Vec::new();
         while let Some(token) = iter.peek() {
-            if token.pos.newline {
+            if token.pos.newline() {
                 break;
             }
             tokens.push(iter.next().unwrap());
@@ -2175,7 +2175,7 @@ impl<'a> Preprocessor<'a> {
     ) -> Option<PackAction> {
         let mut toks = Vec::new();
         while let Some(tok) = iter.peek() {
-            if tok.pos.newline && !toks.is_empty() {
+            if tok.pos.newline() && !toks.is_empty() {
                 break;
             }
             let reduced = match &tok.value {

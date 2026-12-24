@@ -915,8 +915,8 @@ impl<'a, 'b> Tokenizer<'a, 'b> {
     /// Get current position
     fn pos(&self) -> Position {
         let mut pos = Position::new(self.stream_id, self.line, self.col);
-        pos.newline = self.newline;
-        pos.whitespace = self.whitespace;
+        pos.set_newline(self.newline);
+        pos.set_whitespace(self.whitespace);
         pos
     }
 
@@ -1665,7 +1665,7 @@ impl<'a, 'b> Tokenizer<'a, 'b> {
         let is_punct = |c: u8| matches!(&token.value, TokenValue::Special(v) if *v == c as u32);
 
         // A `#` starting a line restarts the machine wherever it was.
-        if token.pos.newline && is_punct(b'#') {
+        if token.pos.newline() && is_punct(b'#') {
             return AfterHash;
         }
 
@@ -1734,15 +1734,15 @@ impl<'a, 'b> Tokenizer<'a, 'b> {
                 // A kept comment stands where it is, and is as transparent
                 // as a dropped one to the token after it.
                 Some(mut token) if token.typ == TokenType::Comment => {
-                    token.pos.newline = newline;
-                    token.pos.whitespace = whitespace;
+                    token.pos.set_newline(newline);
+                    token.pos.set_whitespace(whitespace);
                     token.pos.line_offset = line_offset;
                     self.newline |= newline;
                     tokens.push(token);
                 }
                 Some(mut token) => {
-                    token.pos.newline = newline;
-                    token.pos.whitespace = whitespace;
+                    token.pos.set_newline(newline);
+                    token.pos.set_whitespace(whitespace);
                     token.pos.line_offset = line_offset;
                     header_pos = self.next_header_name_pos(header_pos, &token);
                     tokens.push(token);
@@ -1760,7 +1760,7 @@ impl<'a, 'b> Tokenizer<'a, 'b> {
         // line no newline of its own, and every directive reads to the next
         // token that begins a line.
         let mut end = Token::new(TokenType::StreamEnd, self.pos());
-        end.pos.newline = true;
+        end.pos.set_newline(true);
         tokens.push(end);
 
         tokens
@@ -2115,7 +2115,7 @@ pub fn tokens_to_source_bytes(tokens: &[Token], strings: &StringTable) -> Vec<u8
         // preceded it. The assembler then reports a confident wrong location --
         // `#define`/`#if` above the first instruction shifted a `.S` diagnostic
         // three lines in the case that found this.
-        if token.pos.newline && !(after_comment && token.pos.line == last_line) {
+        if token.pos.newline() && !(after_comment && token.pos.line == last_line) {
             let spelling: Vec<u8> = result.split_off(start);
             while last_line < token.pos.line {
                 result.push(b'\n');
@@ -2127,7 +2127,7 @@ pub fn tokens_to_source_bytes(tokens: &[Token], strings: &StringTable) -> Vec<u8
             // Need a space if the original had whitespace, or if the adjacent
             // tokens would otherwise merge (both alphanumeric/underscore).
             let merges = |c: Option<u8>| c.is_some_and(|c| c.is_ascii_alphanumeric() || c == b'_');
-            if token.pos.whitespace || (merges(last_char) && merges(first_char)) {
+            if token.pos.whitespace() || (merges(last_char) && merges(first_char)) {
                 result.insert(start, b' ');
             }
         }

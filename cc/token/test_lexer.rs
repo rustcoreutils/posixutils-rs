@@ -258,7 +258,7 @@ fn test_newline_flag_first_token() {
     let (tokens, _) = tokenize_str("#define");
     // tokens[0] is STREAM_BEGIN, tokens[1] is the first real token '#'
     assert!(
-        tokens[1].pos.newline,
+        tokens[1].pos.newline(),
         "First token should have newline=true"
     );
 }
@@ -269,9 +269,9 @@ fn test_newline_flag_after_newline() {
     let (tokens, _) = tokenize_str("a\n#define");
     // tokens[0] is STREAM_BEGIN, tokens[1] is 'a', tokens[2] is '#'
     // First token's newline flag isn't constrained - just verify we can access it
-    let _ = tokens[1].pos.newline;
+    let _ = tokens[1].pos.newline();
     assert!(
-        tokens[2].pos.newline,
+        tokens[2].pos.newline(),
         "Token after newline should have newline=true"
     );
 }
@@ -768,7 +768,7 @@ fn test_unterminated_literal_yields_the_newline_it_ate() {
         .iter()
         .position(|t| show_token(t, &idents) == "#")
         .expect("the `#` must survive as its own token");
-    assert!(tokens[hash].pos.newline);
+    assert!(tokens[hash].pos.newline());
 }
 
 /// A non-ASCII byte outside a literal is lexed as its own single-character
@@ -1149,7 +1149,7 @@ fn test_multiline_comment_newline_flag() {
     // 'b' should NOT have newline=true (it follows comment on same logical line)
     // The comment was on the same line as 'a', so 'b' continues that line
     assert!(
-        !tokens[2].pos.newline,
+        !tokens[2].pos.newline(),
         "token after multiline comment should not have newline flag"
     );
 }
@@ -1552,7 +1552,10 @@ fn test_stream_end_begins_a_line() {
         let (tokens, _) = tokenize_str(src);
         let end = tokens.last().expect("a stream end");
         assert_eq!(end.typ, TokenType::StreamEnd, "{src:?}");
-        assert!(end.pos.newline, "{src:?}: stream end does not begin a line");
+        assert!(
+            end.pos.newline(),
+            "{src:?}: stream end does not begin a line"
+        );
     }
 }
 
@@ -1591,7 +1594,7 @@ fn test_null_character_is_whitespace() {
         .map(|t| show_token(t, &idents))
         .collect();
     assert_eq!(spelled, ["int", "x", ";"]);
-    assert!(tokens[2].pos.whitespace);
+    assert!(tokens[2].pos.whitespace());
 }
 
 /// Tokenize `input` and return the tokens with every diagnostic produced.
@@ -1730,7 +1733,7 @@ fn test_comments_kept_as_tokens() {
         .iter()
         .filter(|t| t.typ == TokenType::Comment)
         .map(|t| match &t.value {
-            TokenValue::String(s) => (s.clone(), t.pos.newline),
+            TokenValue::String(s) => (s.clone(), t.pos.newline()),
             _ => panic!("a comment without its text"),
         })
         .collect();
@@ -1743,12 +1746,16 @@ fn test_comments_kept_as_tokens() {
         ]
     );
     let hash = tokens.iter().find(|t| t.typ == TokenType::Special).unwrap();
-    assert!(hash.pos.newline && hash.pos.whitespace, "{:?}", hash.pos);
+    assert!(
+        hash.pos.newline() && hash.pos.whitespace(),
+        "{:?}",
+        hash.pos
+    );
     let int = tokens
         .iter()
         .find(|t| show_token(t, &strings) == "int")
         .unwrap();
-    assert!(int.pos.newline);
+    assert!(int.pos.newline());
 
     let mut strings = StringTable::new();
     let plain = Tokenizer::new(src.as_bytes(), 0, &mut strings).tokenize();

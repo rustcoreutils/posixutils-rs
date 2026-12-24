@@ -891,8 +891,8 @@ impl<I: LirInst + EmitAsm> CodeGenBase<I> {
             // An inline definition defines nothing: a name that has only
             // one is a reference to the symbol, like any other.
             if !referenced.contains(name)
-                || module.functions.iter().any(|f| f.name == *name && f.emit)
-                || module.globals.iter().any(|g| g.name == *name)
+                || module.has_emitted_function(name)
+                || module.has_global(name)
             {
                 continue;
             }

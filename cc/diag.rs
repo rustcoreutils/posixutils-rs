@@ -18,9 +18,46 @@ use crate::warn_options::{self, Verdict};
 
 // Source Position
 
+/// Packed newline/whitespace flags for [`Position`].
+///
+/// A 4-variant `#[repr(u8)]` enum gives `Option<Position>` a niche so both
+/// `Position` and `Option<Position>` stay 12 bytes even with a 32-bit
+/// `stream` ID (keeping `ir::Instruction` within 128 bytes).
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum PosFlags {
+    #[default]
+    None = 0,
+    Newline = 1,
+    Whitespace = 2,
+    Both = 3,
+}
+
+impl PosFlags {
+    #[inline]
+    fn from_bools(newline: bool, whitespace: bool) -> Self {
+        match (newline, whitespace) {
+            (false, false) => Self::None,
+            (true, false) => Self::Newline,
+            (false, true) => Self::Whitespace,
+            (true, true) => Self::Both,
+        }
+    }
+
+    #[inline]
+    fn newline(self) -> bool {
+        matches!(self, Self::Newline | Self::Both)
+    }
+
+    #[inline]
+    fn whitespace(self) -> bool {
+        matches!(self, Self::Whitespace | Self::Both)
+    }
+}
+
 /// Source position tracking for tokens and diagnostics.
 ///
-/// A compact structure attached to every token, tracking file, line,
+/// A compact 12-byte structure attached to every token, tracking file, line,
 /// column, and preprocessor state (whitespace, newline flags).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Position {
@@ -33,13 +70,10 @@ pub struct Position {
     pub col: u16,
     /// The bytes before the token on its physical line, up to 255: gcc's
     /// byte column less one, a tab counting as one. `-E` indents a line by
-    /// it, as gcc does; see `token::lexer::indentation`. Kept to a byte so
-    /// that it fits where the struct had padding.
+    /// it, as gcc does; see `token::lexer::indentation`.
     pub line_offset: u8,
-    /// Token preceded by newline
-    pub newline: bool,
-    /// Token preceded by whitespace
-    pub whitespace: bool,
+    /// Token preceded by newline / whitespace.
+    pub(crate) flags: PosFlags,
 }
 
 impl Position {
@@ -49,9 +83,28 @@ impl Position {
             line,
             col,
             line_offset: 0,
-            newline: false,
-            whitespace: false,
+            flags: PosFlags::None,
         }
+    }
+
+    #[inline]
+    pub fn newline(self) -> bool {
+        self.flags.newline()
+    }
+
+    #[inline]
+    pub fn whitespace(self) -> bool {
+        self.flags.whitespace()
+    }
+
+    #[inline]
+    pub fn set_newline(&mut self, v: bool) {
+        self.flags = PosFlags::from_bools(v, self.flags.whitespace());
+    }
+
+    #[inline]
+    pub fn set_whitespace(&mut self, v: bool) {
+        self.flags = PosFlags::from_bools(self.flags.newline(), v);
     }
 }
 

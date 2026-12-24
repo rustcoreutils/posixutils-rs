@@ -1146,3 +1146,80 @@ fn c99_sret_params_and_float16_complex() {
         }
     }
 }
+
+/// AAPCS64 HFA classification rules for structs with `_Complex` members,
+/// over-aligned padded single-float structs, and empty struct members:
+/// - `struct { _Complex double z; }` is a 2-double HFA (both halves travel)
+/// - `struct { _Complex double z[2]; }` is a 4-double HFA
+/// - `struct { float f; } __attribute__((aligned(16)))` has trailing padding,
+///   so it is NOT an HFA
+/// - `struct { float f; struct {} e; float g; }` skips the empty member and
+///   is a 2-float HFA
+#[test]
+fn c99_aarch64_hfa_complex_padded_and_empty_member_interop() {
+    let decls = r#"
+typedef struct { double _Complex z; } SC;
+typedef struct { double _Complex z[2]; } SC2;
+typedef struct { float _Complex c; } SFC;
+typedef struct { float f; } __attribute__((aligned(16))) PaddedF;
+struct Empty {};
+typedef struct { float f; struct Empty e; float g; } HfaEmpty;
+
+double sc_imag(SC a);
+SC sc_make(double r, double i);
+double sc2_sum(SC2 a);
+SFC sfc_make(float r, float i);
+float padded_f(PaddedF p, float extra);
+float hfa_empty_sum(HfaEmpty h, float extra);
+"#;
+    let callee = format!(
+        "{decls}\n{}",
+        r#"
+double sc_imag(SC a) { return __imag__ a.z; }
+SC sc_make(double r, double i) {
+    SC c;
+    __real__ c.z = r;
+    __imag__ c.z = i;
+    return c;
+}
+double sc2_sum(SC2 a) {
+    return __real__ a.z[0] + __imag__ a.z[0] * 10.0
+         + __real__ a.z[1] * 100.0 + __imag__ a.z[1] * 1000.0;
+}
+SFC sfc_make(float r, float i) {
+    SFC c;
+    __real__ c.c = r;
+    __imag__ c.c = i;
+    return c;
+}
+float padded_f(PaddedF p, float extra) { return p.f + extra * 10.0f; }
+float hfa_empty_sum(HfaEmpty h, float extra) { return h.f + h.g * 10.0f + extra * 100.0f; }
+"#
+    );
+    let caller = format!(
+        "{decls}\n{}",
+        r#"
+int main(void) {
+    SC a;
+    __real__ a.z = 1.0;
+    __imag__ a.z = 2.0;
+    if (sc_imag(a) != 2.0) return 1;
+    SC r = sc_make(7.0, 9.0);
+    if (__real__ r.z != 7.0 || __imag__ r.z != 9.0) return 2;
+    SC2 a2;
+    __real__ a2.z[0] = 1.0; __imag__ a2.z[0] = 2.0;
+    __real__ a2.z[1] = 3.0; __imag__ a2.z[1] = 4.0;
+    if (sc2_sum(a2) != 4321.0) return 3;
+    SFC fc = sfc_make(3.0f, 5.0f);
+    if (__real__ fc.c != 3.0f || __imag__ fc.c != 5.0f) return 4;
+    PaddedF pf = { 1.0f };
+    if (padded_f(pf, 2.0f) != 21.0f) return 5;
+    HfaEmpty he = { 1.0f, {}, 2.0f };
+    if (hfa_empty_sum(he, 3.0f) != 321.0f) return 6;
+    return 0;
+}
+"#
+    );
+    interop_host("hfa_edge_host", &callee, &caller);
+    interop_aarch64("hfa_edge_a64", &callee, &caller);
+}

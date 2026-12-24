@@ -85,12 +85,9 @@ impl Chunk {
 
     /// The unsigned integer type the chunk is moved as.
     pub(crate) fn typ(self, types: &TypeTable) -> TypeId {
-        match self {
-            Chunk::B8 => types.ulong_id,
-            Chunk::B4 => types.uint_id,
-            Chunk::B2 => types.ushort_id,
-            Chunk::B1 => types.uchar_id,
-        }
+        types
+            .unsigned_of_size(self.bytes() as usize)
+            .unwrap_or(types.ulong_id)
     }
 }
 
@@ -215,7 +212,7 @@ impl BlockOp {
 /// constant. Answers whether anything changed.
 pub fn run(func: &mut Function, types: &TypeTable) -> bool {
     let consts = ConstMap::new(func);
-    let size_t_bits = types.value_bits(types.ulong_id);
+    let size_t_bits = types.value_bits(types.size_t_id());
     let mut changed = false;
     for b in 0..func.blocks.len() {
         let insns = std::mem::take(&mut func.blocks[b].insns);
@@ -343,9 +340,10 @@ impl Fill {
             Some(byte) => ex.constant(i128::from(byte) * BYTE_REPEAT, typ),
             None => {
                 let word = self.word(ex);
+                let word_typ = Chunk::B8.typ(ex.types);
                 match chunk {
                     Chunk::B8 => word,
-                    _ => ex.convert(Opcode::Trunc, word, ex.types.ulong_id, typ),
+                    _ => ex.convert(Opcode::Trunc, word, word_typ, typ),
                 }
             }
         };
@@ -353,17 +351,18 @@ impl Fill {
         v
     }
 
-    /// `(unsigned long)(c & 0xff) * 0x0101010101010101`.
+    /// `(uint64_t)(c & 0xff) * 0x0101010101010101`.
     fn word(&mut self, ex: &mut Builder<'_>) -> PseudoId {
         if let Some(w) = self.word {
             return w;
         }
-        let (uint, ulong) = (ex.types.uint_id, ex.types.ulong_id);
+        let uint = ex.types.uint_id;
+        let u64_typ = Chunk::B8.typ(ex.types);
         let mask = ex.constant(0xff, uint);
         let byte = ex.binop(Opcode::And, self.c, mask, uint);
-        let wide = ex.convert(Opcode::Zext, byte, uint, ulong);
-        let repeat = ex.constant(BYTE_REPEAT, ulong);
-        let w = ex.binop(Opcode::Mul, wide, repeat, ulong);
+        let wide = ex.convert(Opcode::Zext, byte, uint, u64_typ);
+        let repeat = ex.constant(BYTE_REPEAT, u64_typ);
+        let w = ex.binop(Opcode::Mul, wide, repeat, u64_typ);
         self.word = Some(w);
         w
     }

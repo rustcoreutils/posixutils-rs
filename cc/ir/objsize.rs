@@ -511,7 +511,7 @@ impl<'w, 'a, 's> Walker<'w, 'a, 's> {
             (Opcode::Alloca, &[n]) => {
                 let n = Operand {
                     value: n,
-                    typ: self.ctx.types.ulong_id,
+                    typ: self.ctx.types.size_t_id(),
                 };
                 self.allocated(self.elements(n, 1), off)
             }
@@ -833,7 +833,7 @@ impl<'a, 's> Computer<'a, 's> {
         minimum: bool,
         size: &Size,
     ) -> PseudoId {
-        let size_t = self.types.ulong_id;
+        let size_t = self.types.size_t_id();
         match size {
             Size::Bytes(n) => {
                 Builder::new(self.func, self.types, pos, out).constant(size_constant(*n), size_t)
@@ -883,7 +883,7 @@ impl<'a, 's> Computer<'a, 's> {
         pos: Option<crate::token::lexer::Position>,
         extent: &Extent,
     ) -> PseudoId {
-        let size_t = self.types.ulong_id;
+        let size_t = self.types.size_t_id();
         if let Extent::Duplicate { call, s } = extent {
             let len = self.length_before(am, *call, *s);
             let mut b = Builder::new(self.func, self.types, pos, out);
@@ -943,7 +943,7 @@ impl<'a, 's> Computer<'a, 's> {
 
 /// `off` as a `size_t`, its run-time terms added in.
 fn offset(b: &mut Builder, off: &Offset) -> PseudoId {
-    let size_t = b.types.ulong_id;
+    let size_t = b.types.size_t_id();
     let mut at = b.constant(i128::from(off.bytes), size_t);
     for &term in &off.run {
         at = match term {
@@ -956,7 +956,7 @@ fn offset(b: &mut Builder, off: &Offset) -> PseudoId {
 
 /// `v` as a `size_t`, extended as its type says if it is narrower.
 fn widened(b: &mut Builder, v: Operand) -> PseudoId {
-    let size_t = b.types.ulong_id;
+    let size_t = b.types.size_t_id();
     if b.types.value_bits(v.typ) >= b.types.value_bits(size_t) {
         return v.value;
     }

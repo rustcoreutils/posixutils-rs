@@ -408,7 +408,8 @@ impl CmpFacts {
     /// `width` is how `id` itself is read. Everything below it is 0 or 1, and
     /// a 0-or-1 value is the same value through a copy of any width.
     pub(crate) fn relation(&self, consts: &ConstMap, id: PseudoId, width: u32) -> Option<Relation> {
-        self.relation_at(consts, id, width, 0)
+        let mut memo = HashMap::new();
+        self.relation_at(consts, id, width, 0, &mut memo)
     }
 
     fn relation_at(
@@ -417,6 +418,7 @@ impl CmpFacts {
         id: PseudoId,
         width: u32,
         depth: u32,
+        memo: &mut HashMap<PseudoId, (u32, Option<Relation>)>,
     ) -> Option<Relation> {
         if depth > MAX_RELATION_DEPTH {
             return None;
@@ -428,21 +430,40 @@ impl CmpFacts {
             None => {}
         }
         let root = consts.root(id, width);
-        let sub = |p: PseudoId| self.relation_at(consts, p, 1, depth + 1);
-        let derived = match self.combinators.get(&root).copied() {
-            Some(Combinator::And(a, b)) => and(sub(a)?, sub(b)?),
-            Some(Combinator::Or(a, b)) => or(sub(a)?, sub(b)?),
-            Some(Combinator::Select(c, t, f)) => {
-                let c = sub(c)?;
-                or(and(c, sub(t)?)?, and(not(c), sub(f)?)?)
+        if let Some(&(cached_depth, cached)) = memo.get(&root) {
+            if cached.is_some() || cached_depth <= depth {
+                return cached;
             }
-            Some(Combinator::Ne(a, b)) => against_zero(consts, a, b).and_then(sub),
-            Some(Combinator::Eq(a, b)) => against_zero(consts, a, b).and_then(sub).map(not),
+        }
+        let derived = match self.combinators.get(&root).copied() {
+            Some(Combinator::And(a, b)) => {
+                let a = self.relation_at(consts, a, 1, depth + 1, memo)?;
+                let b = self.relation_at(consts, b, 1, depth + 1, memo)?;
+                and(a, b)
+            }
+            Some(Combinator::Or(a, b)) => {
+                let a = self.relation_at(consts, a, 1, depth + 1, memo)?;
+                let b = self.relation_at(consts, b, 1, depth + 1, memo)?;
+                or(a, b)
+            }
+            Some(Combinator::Select(c, t, f)) => {
+                let c = self.relation_at(consts, c, 1, depth + 1, memo)?;
+                let t = self.relation_at(consts, t, 1, depth + 1, memo)?;
+                let f = self.relation_at(consts, f, 1, depth + 1, memo)?;
+                or(and(c, t)?, and(not(c), f)?)
+            }
+            Some(Combinator::Ne(a, b)) => against_zero(consts, a, b)
+                .and_then(|p| self.relation_at(consts, p, 1, depth + 1, memo)),
+            Some(Combinator::Eq(a, b)) => against_zero(consts, a, b)
+                .and_then(|p| self.relation_at(consts, p, 1, depth + 1, memo))
+                .map(not),
             None => None,
         };
         // A `SetNe`/`SetEq` is a comparison in its own right, and says
         // something about its operands even when they are not 0 or 1.
-        derived.or_else(|| self.get(root).map(normalize))
+        let result = derived.or_else(|| self.get(root).map(normalize));
+        memo.insert(root, (depth, result));
+        result
     }
 }
 
@@ -711,5 +732,49 @@ mod tests {
         let m = ConstMap::new(&f);
         assert_eq!(m.get(PseudoId(2)), None);
         assert_eq!(m.root(PseudoId(2), 32), PseudoId(2));
+    }
+
+    /// A shared DAG of `Select` combinators must run in linear time via
+    /// memoization instead of walking up to 3^16 paths (OPTS-12).
+    #[test]
+    fn relation_memoizes_shared_select_dag() {
+        let types = TypeTable::new(&Target::host());
+        let i32t = types.int_id;
+        let mut f = Function::new("dag", i32t);
+        f.add_pseudo(Pseudo::arg(PseudoId(1), 0));
+        f.add_pseudo(Pseudo::arg(PseudoId(2), 1));
+        f.add_pseudo(Pseudo::reg(PseudoId(3), 3));
+        let mut bb = BasicBlock::new(BasicBlockId(0));
+        bb.add_insn(Instruction::new(Opcode::Entry));
+        bb.add_insn(Instruction::compare(
+            Opcode::SetLt,
+            PseudoId(3),
+            (PseudoId(1), PseudoId(2)),
+            (i32t, Bits::new(32)),
+            (i32t, Bits::new(32)),
+        ));
+        let mut cur = PseudoId(3);
+        for level in 0..16u32 {
+            let next = PseudoId(10 + level);
+            f.add_pseudo(Pseudo::reg(next, 10 + level));
+            bb.add_insn(Instruction::select(
+                next,
+                cur,
+                cur,
+                cur,
+                i32t,
+                Bits::new(32),
+            ));
+            cur = next;
+        }
+        f.next_pseudo = 30;
+        f.add_block(bb);
+        f.entry = BasicBlockId(0);
+
+        let consts = ConstMap::new(&f);
+        let cmps = CmpFacts::new(&f, &consts);
+        // Without memoization this would evaluate 3^16 (~43M) recursive calls.
+        let rel = cmps.relation(&consts, cur, 32);
+        assert!(rel.is_some(), "shared Select DAG should resolve cleanly");
     }
 }

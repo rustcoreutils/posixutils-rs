@@ -286,16 +286,24 @@ impl AddrMap {
             // A callee reaches what has escaped, and nothing else: **a call
             // cannot touch a local whose address never left this function**,
             // whatever it does. What its effect adds is that a `pure` or
-            // `const` callee writes none of it. Its reads are not narrowed
-            // by the effect: no pass needs a `const` callee to read nothing.
-            Opcode::Call => Access {
-                reads: vec![Footprint::Escaped],
-                writes: if callee(insn).may_write() {
+            // `const` callee writes none of it. A hidden `sret` return always
+            // writes its destination buffer (`src[0]`), regardless of callee
+            // effect (OPTM-5). Its reads are not narrowed by the effect: no
+            // pass needs a `const` callee to read nothing.
+            Opcode::Call => {
+                let mut writes = if callee(insn).may_write() {
                     vec![Footprint::Escaped]
                 } else {
                     Vec::new()
-                },
-            },
+                };
+                if insn.returns_via_sret() {
+                    writes.push(object(0));
+                }
+                Access {
+                    reads: vec![Footprint::Escaped],
+                    writes,
+                }
+            }
 
             _ if !insn.op.may_access_memory() => Access::default(),
 
@@ -1387,6 +1395,54 @@ mod tests {
         assert_eq!(
             am.const_operand(PseudoId(10), 64),
             am.consts().get_at(PseudoId(10), 64, true)
+        );
+    }
+
+    /// A `pure` or `const` call that returns an aggregate via a hidden `sret`
+    /// pointer still writes the destination object in `src[0]` (OPTM-5).
+    #[test]
+    fn pure_sret_call_writes_sret_object() {
+        let types = host_types();
+        let mut f = Function::new("f", types.void_id);
+        let sym = PseudoId(1);
+        let addr = PseudoId(2);
+        f.add_pseudo(Pseudo::sym(sym, "sret_tmp".to_string()));
+        f.add_pseudo(Pseudo::reg(addr, 2));
+        f.add_local("sret_tmp", sym, types.long_id, None, None);
+        f.next_pseudo = 10;
+
+        let mut call = Instruction::call(
+            None,
+            "mk",
+            vec![addr],
+            vec![types.void_ptr_id],
+            types.void_id,
+            Bits::new(0),
+        );
+        call.extra_mut().abi_info = Some(Box::new(crate::ir::CallAbiInfo::new(
+            vec![],
+            crate::abi::ArgClass::Indirect {
+                align: crate::units::Align::of_bytes(8),
+                size_bytes: crate::units::ByteSize::new(32),
+            },
+        )));
+
+        let mut bb = BasicBlock::new(BasicBlockId(0));
+        bb.add_insn(Instruction::new(Opcode::Entry));
+        bb.add_insn(Instruction::sym_addr(addr, sym, types.void_ptr_id));
+        bb.add_insn(call);
+        f.blocks.push(bb);
+        f.entry = BasicBlockId(0);
+
+        let am = AddrMap::build(&f);
+        let access = am.access(&f, &f.blocks[0].insns[2], |_| MemEffect::Const);
+        assert!(
+            access
+                .writes
+                .iter()
+                .any(|fp| matches!(fp, Footprint::Object(loc) if loc.base == MemBase::Local(sym))),
+            "pure/const sret call must record a write to its sret destination: {:?}",
+            access.writes
         );
     }
 }

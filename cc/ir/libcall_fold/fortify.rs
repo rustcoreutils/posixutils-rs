@@ -249,13 +249,13 @@ fn counted_copy(row: &Fortified, insn: &Instruction, facts: &CallSite) -> Option
         return None;
     };
     let types = &insn.extra().arg_types;
-    let ulong = facts.types.ulong_id;
+    let size_t = facts.types.size_t_id();
     let call = NewCall {
         func: counted,
         args: vec![
             Operand::Value(insn.src[0], types[0]),
             Operand::Value(insn.src[s], types[s]),
-            Operand::Int(i128::from(len) + 1, ulong),
+            Operand::Int(i128::from(len) + 1, size_t),
             Operand::Value(insn.src[row.size], types[row.size]),
         ],
     };
@@ -361,7 +361,7 @@ fn largest(facts: &CallSite, p: PseudoId) -> Option<u128> {
         open: HashSet::new(),
         budget: MAX_WALK,
     };
-    let bits = facts.types.value_bits(facts.types.ulong_id);
+    let bits = facts.types.value_bits(facts.types.size_t_id());
     walk.of(p, bits.get(), false).flatten()
 }
 

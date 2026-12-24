@@ -188,9 +188,27 @@ pub fn run(func: &mut Function, types: &TypeTable) -> bool {
     true
 }
 
+/// Speculation budget for an arm collapsed into its predecessor (OPTS-7).
+/// Short-circuit diamonds (`a && b`, `(a || b) && (c || d)`) have only a few
+/// cheap operations; larger or multiply-heavy arms stay behind their branch.
+const MAX_ARM_INSNS: usize = 6;
+const MAX_ARM_COST: usize = 8;
+const MAX_MERGE_SELECTS: usize = 4;
+
+fn spec_cost(op: Opcode) -> usize {
+    match op {
+        Opcode::Nop | Opcode::PhiSource => 0,
+        Opcode::Mul => 3,
+        _ => 1,
+    }
+}
+
 /// Whether `pred` ends a diamond this pass can collapse.
 fn recognize(func: &Function, pred: BasicBlockId, known: &Speculation) -> Option<Diamond> {
     let p = func.get_block(pred)?;
+    if p.has_mid_block_edge() {
+        return None;
+    }
     let term = p.insns.last()?;
     if term.op != Opcode::Cbr {
         return None;
@@ -208,21 +226,33 @@ fn recognize(func: &Function, pred: BasicBlockId, known: &Speculation) -> Option
             Some(a) => a,
             None => continue,
         };
-        if a.parents != [pred] || a.addr_taken {
+        if a.parents != [pred] || a.addr_taken || a.has_mid_block_edge() {
             continue;
         }
         match a.insns.last() {
             Some(last) if last.op == Opcode::Br && last.bb_true == Some(merge) => {}
             _ => continue,
         }
-        // Everything but the terminator has to be safe to run unconditionally.
-        // A `PhiSource` is bookkeeping rather than a computation and is
-        // rewritten by `collapse`, so it is allowed through here.
-        let body_ok = a.insns[..a.insns.len() - 1].iter().all(|i| {
-            i.op == Opcode::PhiSource
-                || is_speculatable(i, known.types)
-                || known.relaxes(i, cond, arm_on_true)
-        });
+        // Everything but the terminator has to be safe to run unconditionally
+        // and cheap enough that speculating it does not pessimize cold arms.
+        let mut arm_insns = 0usize;
+        let mut arm_cost = 0usize;
+        let mut body_ok = true;
+        for i in &a.insns[..a.insns.len() - 1] {
+            if i.op == Opcode::PhiSource || i.op == Opcode::Nop {
+                continue;
+            }
+            if !(is_speculatable(i, known.types) || known.relaxes(i, cond, arm_on_true)) {
+                body_ok = false;
+                break;
+            }
+            arm_insns += 1;
+            arm_cost += spec_cost(i.op);
+            if arm_insns > MAX_ARM_INSNS || arm_cost > MAX_ARM_COST {
+                body_ok = false;
+                break;
+            }
+        }
         if !body_ok {
             continue;
         }
@@ -235,6 +265,9 @@ fn recognize(func: &Function, pred: BasicBlockId, known: &Speculation) -> Option
         let Some(selects) = merge_selects(func, pred, arm, merge, arm_on_true) else {
             continue;
         };
+        if selects.len() > MAX_MERGE_SELECTS {
+            continue;
+        }
         return Some(Diamond {
             pred,
             arm,
@@ -780,5 +813,54 @@ mod tests {
         let mut func = diamond(pure_arm());
         assert!(run(&mut func));
         assert!(!run(&mut func), "a second run must find nothing");
+    }
+
+    /// An arm that exceeds the speculation cost cap (e.g. many multiplies)
+    /// stays behind its branch instead of running unconditionally (OPTS-7).
+    #[test]
+    fn ifconv_refuses_expensive_arm() {
+        let types = TypeTable::new(&Target::host());
+        let int = types.int_id;
+        let mut func = diamond(pure_arm());
+        let arm = func.get_block_mut(BasicBlockId(1)).unwrap();
+        // Replace the single cheap op with 4 multiplies (cost 12 > MAX_ARM_COST).
+        arm.insns.remove(0);
+        let mut cur = PseudoId(0);
+        for k in 0..4u32 {
+            let dst = PseudoId(20 + k);
+            func.add_pseudo(Pseudo::reg(dst, 20 + k));
+            let mul = Instruction::binop(Opcode::Mul, dst, cur, PseudoId(1), int, Bits::new(32));
+            func.get_block_mut(BasicBlockId(1))
+                .unwrap()
+                .insns
+                .insert(k as usize, mul);
+            cur = dst;
+        }
+        func.next_pseudo = 30;
+        assert!(!run(&mut func), "expensive multiply arm must keep branch");
+        assert_eq!(func.blocks.len(), 3);
+    }
+
+    /// A predecessor with a mid-block edge (`asm goto`) must never be collapsed
+    /// (OPTS-12).
+    #[test]
+    fn ifconv_refuses_mid_block_edge_predecessor() {
+        let mut func = diamond(pure_arm());
+        let mut asm = Instruction::new(Opcode::Asm);
+        asm.extra_mut().asm_data = Some(Box::new(crate::ir::AsmData {
+            template: "jmp %l[out]".to_string(),
+            outputs: vec![],
+            inputs: vec![],
+            clobbers: vec![],
+            goto_labels: vec![(BasicBlockId(2), "out".to_string())],
+        }));
+        func.get_block_mut(BasicBlockId(0))
+            .unwrap()
+            .insns
+            .insert(1, asm);
+        assert!(
+            !run(&mut func),
+            "predecessor with asm goto mid-block edge must not be collapsed"
+        );
     }
 }

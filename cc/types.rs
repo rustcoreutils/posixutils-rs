@@ -1644,16 +1644,24 @@ impl TypeTable {
         }
     }
 
+    /// The target's `size_t` type (`Target::size_type()`).
+    pub fn size_t_id(&self) -> TypeId {
+        self.int_type_id(self.target.size_type())
+    }
+
     /// The unsigned integer type `bytes` wide, for moving an object's bits
     /// as a value; `None` for a width with no such type.
     pub fn unsigned_of_size(&self, bytes: usize) -> Option<TypeId> {
-        match bytes {
-            1 => Some(self.uchar_id),
-            2 => Some(self.ushort_id),
-            4 => Some(self.uint_id),
-            8 => Some(self.ulong_id),
-            _ => None,
-        }
+        let want = Bits::new(u32::try_from(bytes.checked_mul(8)?).ok()?);
+        [
+            self.uchar_id,
+            self.ushort_id,
+            self.uint_id,
+            self.ulong_id,
+            self.ulonglong_id,
+        ]
+        .into_iter()
+        .find(|&id| self.value_bits(id) == want)
     }
 
     /// A fresh identity for a tagless composite definition; see

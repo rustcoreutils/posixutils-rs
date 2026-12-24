@@ -176,7 +176,9 @@ pub(crate) trait SparseAnalysis {
 
     /// Total instruction evaluations before the solution is abandoned, for a
     /// lattice whose height alone does not bound the work.
-    const STEP_BUDGET: Option<usize> = None;
+    fn step_budget(&self, _func: &Function) -> Option<usize> {
+        None
+    }
 
     fn core(&self) -> &Sparse<Self::V>;
     fn core_mut(&mut self) -> &mut Sparse<Self::V>;
@@ -236,6 +238,7 @@ pub(crate) trait SparseAnalysis {
 
     /// Run to fixpoint. Returns whether the solve finished inside its budget.
     fn solve(&mut self, func: &Function) -> bool {
+        let budget = self.step_budget(func);
         self.mark_block(func, func.entry);
         for bb in &func.blocks {
             if bb.addr_taken {
@@ -243,7 +246,7 @@ pub(crate) trait SparseAnalysis {
             }
         }
         loop {
-            if Self::STEP_BUDGET.is_some_and(|max| self.core().steps > max) {
+            if budget.is_some_and(|max| self.core().steps > max) {
                 return false;
             }
             if let Some((_, to)) = self.core_mut().cfg_worklist.pop_front() {
@@ -460,7 +463,13 @@ mod tests {
     impl<const STARVED: bool> SparseAnalysis for Probe<STARVED> {
         type V = Flat;
 
-        const STEP_BUDGET: Option<usize> = if STARVED { Some(0) } else { None };
+        fn step_budget(&self, _func: &Function) -> Option<usize> {
+            if STARVED {
+                Some(0)
+            } else {
+                None
+            }
+        }
 
         fn core(&self) -> &Sparse<Flat> {
             &self.core

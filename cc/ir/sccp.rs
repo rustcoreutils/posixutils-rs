@@ -36,6 +36,7 @@
 use super::constfold::{eval_int, int_fold_arity, is_int_foldable, Outcomes};
 use super::dataflow::{Lattice, Selector, Sparse, SparseAnalysis};
 use super::facts::ConstMap;
+use super::objsize::Settle;
 use super::propagate::cbr_taken;
 use super::{BasicBlockId, Function, Instruction, Opcode, PseudoId};
 use std::collections::HashMap;
@@ -77,27 +78,31 @@ struct Solver {
     /// when the two sides are one value under two names.
     consts: ConstMap,
     /// Whether a `__builtin_constant_p` of a value not proved constant may
-    /// be answered 0 yet. See [`run_before_inlining`].
+    /// be answered 0 yet. See [`run_with_settle`].
     final_answers: bool,
     /// Each `__builtin_constant_p`'s target, with the operand it asks about.
     constant_p: HashMap<PseudoId, PseudoId>,
 }
 
-/// Run SCCP over `func`, returning whether anything changed.
+/// Run SCCP over `func`, settling all `__builtin_constant_p` calls.
 pub fn run(func: &mut Function) -> bool {
     solve(func, true)
 }
 
-/// [`run`], on a function not yet inlined into its callers.
+/// Run SCCP over `func` under the given deferred-builtin settlement policy.
 ///
-/// Every answer is final except one: `__builtin_constant_p` of a value not
-/// known here -- a parameter, chiefly -- is left unanswered, because inlining
-/// is what makes it known. gcc answers `inline int f(int x) { return
-/// __builtin_constant_p(x); }` with 1 where `f(1)` is inlined, and answering 0
-/// in `f`'s body before the inliner copies it would have settled that for
-/// every caller.
+/// With [`Settle::Known`], `__builtin_constant_p` is answered `1` whenever its
+/// operand is already proved constant, and left unanswered otherwise so later
+/// passes in the fixpoint loop (`instcombine`, `libcall_fold`, `loadfwd`,
+/// inlining) can still fold the operand to a constant. With
+/// [`Settle::Everything`], any remaining non-constant operand settles to `0`.
+pub fn run_with_settle(func: &mut Function, settle: Settle) -> bool {
+    solve(func, matches!(settle, Settle::Everything))
+}
+
+/// [`run_with_settle`] with [`Settle::Known`], for pre-inlining simplification.
 pub fn run_before_inlining(func: &mut Function) -> bool {
-    solve(func, false)
+    run_with_settle(func, Settle::Known)
 }
 
 fn solve(func: &mut Function, final_answers: bool) -> bool {

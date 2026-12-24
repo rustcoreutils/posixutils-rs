@@ -217,7 +217,7 @@ impl<'a> CallSite<'a> {
 
     /// The constant `p` holds, read as a `size_t`.
     pub(crate) fn size_t(&self, p: PseudoId) -> Option<u128> {
-        self.unsigned(p, self.types.value_bits(self.types.ulong_id).get())
+        self.unsigned(p, self.types.value_bits(self.types.size_t_id()).get())
     }
 
     /// Whether `a` and `b` are the same pointer: one value copied, or two
@@ -449,7 +449,7 @@ fn offset(b: &mut Builder, p: PseudoId, k: i64, typ: TypeId) -> PseudoId {
     if k == 0 {
         return p;
     }
-    let k = b.constant(i128::from(k), b.types.ulong_id);
+    let k = b.constant(i128::from(k), b.types.size_t_id());
     b.binop(Opcode::Add, p, k, typ)
 }
 

@@ -980,10 +980,19 @@ impl<'a> super::linearize::Linearizer<'a> {
                     // clamp at all, so `char s[1][3] = {"hello"}` stored five
                     // bytes into a three-byte object -- two of them past the
                     // whole local, not merely into the next row.
+                    // Only treat `elem_type` itself as the string destination
+                    // when it is a 1-D character/integer array (not e.g.
+                    // `char[2][3]`, where `"abc"` is a brace-elided
+                    // initializer for `elem_type[0]` and must recurse).
                     let string_element = (list.len() == 1
-                        && self.types.kind(elem_type) == TypeKind::Array)
-                        .then(|| Self::string_literal_units(&list[0].value.kind))
-                        .flatten();
+                        && list[0].designators.is_empty()
+                        && self.types.kind(elem_type) == TypeKind::Array
+                        && self
+                            .types
+                            .base_type(elem_type)
+                            .is_some_and(|e| self.types.is_integer(e)))
+                    .then(|| Self::string_literal_units(&list[0].value.kind))
+                    .flatten();
                     if let Some(units) = string_element {
                         self.store_string_units(
                             base_sym,

@@ -2441,13 +2441,15 @@ impl<'a> super::linearize::Linearizer<'a> {
                     let offset = elem_size
                         .checked_mul(element_index as u64)
                         .expect("an element of the array is inside it");
-                    // When a string literal initializes a char/wchar_t array element
-                    // (e.g., char names[3][4] = {"Sun", "Mon", "Tue"}), handle it
-                    // directly with the ARRAY type. Otherwise ast_init_list_to_ir
-                    // recurses and passes elem_type=char, causing the string to be
-                    // stored as a pointer instead of inline char data.
+                    // When a string literal initializes a 1-D char/wchar_t
+                    // array element (e.g., `char names[3][4] = {"Sun", "Mon"}`),
+                    // handle it directly with the ARRAY type. Otherwise
+                    // `ast_init_list_to_ir` recurses: for a 2-D+ array element
+                    // like `char[2][3]`, recursion descends to `char[3]` so
+                    // brace-elided strings clamp to the innermost array bound.
                     let is_string_for_char_array = elem_is_aggregate
                         && list.len() == 1
+                        && list[0].designators.is_empty()
                         && matches!(
                             list[0].value.kind,
                             ExprKind::StringLit(_)
@@ -2455,7 +2457,11 @@ impl<'a> super::linearize::Linearizer<'a> {
                                 | ExprKind::Utf16StringLit(_)
                                 | ExprKind::Utf32StringLit(_)
                         )
-                        && self.types.kind(elem_type) == TypeKind::Array;
+                        && self.types.kind(elem_type) == TypeKind::Array
+                        && self
+                            .types
+                            .base_type(elem_type)
+                            .is_some_and(|e| self.types.is_integer(e));
                     let elem_init = if is_string_for_char_array {
                         self.ast_init_to_ir(&list[0].value, elem_type)
                     } else if elem_is_aggregate {

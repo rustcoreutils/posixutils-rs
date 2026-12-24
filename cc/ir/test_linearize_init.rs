@@ -2484,3 +2484,17 @@ fn test_apply_pragma_weak() {
     assert!(module.declared_symbol_attrs["g"].weak);
     assert!(!module.declared_symbol_attrs.contains_key("f"));
 }
+
+#[test]
+fn test_multidim_local_char_array_brace_elided_string() {
+    // `"abc"` brace-elided into `char m[1][2][3]` must store bytes at offsets
+    // 0, 1, 2 (not at 0, 3 stepping by sizeof(char[3])).
+    let src = "int f(void) { char m[1][2][3] = { \"abc\" }; return m[0][0][2]; }\n";
+    let module = linearize_source(src, &Target::host());
+    let stores: Vec<i64> = insns_of(&module, "f")
+        .into_iter()
+        .filter(|i| i.op == Opcode::Store && i.size == Bits::new(8))
+        .map(|i| i.offset)
+        .collect();
+    assert_eq!(stores, vec![0, 1, 2]);
+}

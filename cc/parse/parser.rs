@@ -419,7 +419,13 @@ pub struct Parser<'a> {
     pub(super) local_labels: Vec<Vec<(StringId, u32)>>,
     /// The number the next `__label__` declaration takes.
     pub(super) next_local_label: u32,
+    /// Current recursive nesting depth (expressions, statements, initializer
+    /// lists, grouped declarators), capped to diagnose hostile inputs cleanly
+    /// instead of overflowing the compiler thread stack.
+    pub(super) nesting_depth: u32,
 }
+
+const MAX_NESTING_DEPTH: u32 = 1024;
 
 impl<'a> Parser<'a> {
     /// Create a new parser with a symbol table and type table.
@@ -485,6 +491,7 @@ impl<'a> Parser<'a> {
             switch_depth: 0,
             local_labels: Vec::new(),
             next_local_label: 0,
+            nesting_depth: 0,
             pack_current: None,
             pack_stack: Vec::new(),
             storage_order_current: StorageOrderPragma::Default,
@@ -492,6 +499,34 @@ impl<'a> Parser<'a> {
         };
         parser.declare_target_types();
         parser
+    }
+
+    /// Run `f` under the parser's recursion depth guard, returning a clean
+    /// diagnostic error if nesting exceeds `MAX_NESTING_DEPTH`.
+    pub(super) fn with_nesting_guard<T>(
+        &mut self,
+        pos: Position,
+        f: impl FnOnce(&mut Self) -> ParseResult<T>,
+    ) -> ParseResult<T> {
+        if self.nesting_depth >= MAX_NESTING_DEPTH {
+            return Err(ParseError::new(
+                gettext("nesting depth limit exceeded"),
+                pos,
+            ));
+        }
+        self.nesting_depth += 1;
+        let res = f(self);
+        self.nesting_depth -= 1;
+        res
+    }
+
+    /// Restore symbol-table and local-label scope depths to a saved snapshot
+    /// after catching a `ParseError` during recovery.
+    pub(super) fn restore_scope_depths(&mut self, sym_depth: u32, label_depth: usize) {
+        while self.symbols.depth() > sym_depth {
+            self.symbols.leave_scope();
+        }
+        self.local_labels.truncate(label_depth);
     }
 
     /// Evaluate library builtins as the command line says: whether the

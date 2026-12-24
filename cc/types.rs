@@ -1038,28 +1038,18 @@ impl Type {
         // Compare composite types (struct, union, enum)
         match (&self.composite, &other.composite) {
             (Some(a), Some(b)) => {
-                // A tag names the type. C17 6.2.7p1: completing a
-                // forward-declared struct does not create a second type, so
-                // `struct S;` and the later `struct S { int x; }` are one --
-                // but they are two `CompositeType` values, one incomplete with
-                // no members, and comparing those structurally called every
-                // function declared before the definition and defined after it
-                // a conflicting redeclaration.
-                //
-                // Different enum types stay incompatible even with the same
-                // underlying type, because their tags differ.
+                // Every interned tagged struct/union/enum carries the canonical
+                // TypeId of the tag declaration in its scope (`tag_type`).
+                // Comparing `tag_type` tells two distinct declarations of the
+                // same tag name in different scopes apart (C17 6.2.7p1) while
+                // still matching an incomplete forward declaration with its
+                // completion and with its qualified copies.
+                if let (Some(ta), Some(tb)) = (a.tag_type, b.tag_type) {
+                    return ta == tb;
+                }
                 match (a.tag, b.tag) {
-                    // One side still incomplete: this is a tag meeting its own
-                    // definition, so the tag is all there is to go on.
                     (Some(x), Some(y)) if !a.is_complete || !b.is_complete => x == y,
-                    // Both complete: the tag is necessary but not sufficient,
-                    // because a nested scope may declare a different type under
-                    // the same name. Comparing what they contain tells them
-                    // apart, and this predicate feeds accept/reject decisions
-                    // now, not only diagnostics.
                     (Some(x), Some(y)) => x == y && a == b,
-                    // Anonymous composites have nothing to name them, so they
-                    // are compared by what they contain.
                     _ => a == b,
                 }
             }
@@ -1275,9 +1265,16 @@ pub struct TypeTable {
     lookup: HashMap<TypeKey, TypeId>,
     /// The last identity [`TypeTable::fresh_anon_id`] handed out.
     next_anon_id: u32,
-    /// The qualified copies of each incomplete tagged type, by the tag's own
-    /// `TypeId`; see [`CompositeType::tag_type`].
-    forward_copies: HashMap<TypeId, Vec<TypeId>>,
+    /// All qualified copies of each tagged type, by the tag's own `TypeId`;
+    /// updated on tag completion and `transparent_union` attachment.
+    tag_copies: HashMap<TypeId, Vec<TypeId>>,
+    /// Cache mapping `(canonical_tag_type, modifiers_bits)` to its interned
+    /// `TypeId`, so repeated `const struct S` references do not clone the
+    /// member list into fresh `TypeId`s.
+    qualified_tag_cache: HashMap<(TypeId, u32), TypeId>,
+    /// The real `Target` this table was constructed for (preserving options
+    /// such as ISA, `plain_char`, `short_wchar`, and `branch_protection`).
+    target: Target,
     /// Pointer size in bits (target-dependent, defaults to 64 for LP64)
     pointer_width: u32,
     /// Target architecture for runtime type size calculations
@@ -1287,11 +1284,7 @@ pub struct TypeTable {
     /// The target's `__BIGGEST_ALIGNMENT__`, which a bare
     /// `__attribute__((aligned))` asks for. Copied from `Target`.
     biggest_alignment: u32,
-    /// Plain `char`'s signedness on the target (C17 6.2.5p15), as
-    /// [`CharSignedness::of`] decides it. Copied from `Target` at construction
-    /// rather than recomputed, because the table cannot reconstruct the
-    /// *requested* target -- `has_float128` rebuilds one with
-    /// `..Target::host()` and would answer for the host instead.
+    /// Plain `char`'s signedness on the target (C17 6.2.5p15).
     plain_char: CharSignedness,
 
     // Pre-computed common type IDs for fast access
@@ -1421,7 +1414,9 @@ impl TypeTable {
             types: Vec::with_capacity(DEFAULT_TYPE_TABLE_CAPACITY),
             lookup: HashMap::with_capacity(DEFAULT_TYPE_TABLE_CAPACITY),
             next_anon_id: 0,
-            forward_copies: HashMap::new(),
+            tag_copies: HashMap::new(),
+            qualified_tag_cache: HashMap::new(),
+            target: target.clone(),
             pointer_width: target.pointer_width,
             target_arch: target.arch,
             target_os: target.os,
@@ -1681,7 +1676,24 @@ impl TypeTable {
             self.lookup.insert(key, id);
             id
         } else {
-            // Types with composite data (structs) are not deduplicated
+            // Deduplicate qualified references to an already-interned tagged
+            // struct/union/enum so `const struct S` does not clone the member
+            // list on every reference.
+            if typ.explicit_align.is_none() {
+                if let Some(tag_id) = typ.composite.as_deref().and_then(|c| c.tag_type) {
+                    let mods = typ.modifiers.bits();
+                    if let Some(&existing_id) = self.qualified_tag_cache.get(&(tag_id, mods)) {
+                        return existing_id;
+                    }
+                    let id = TypeId(self.types.len() as u32);
+                    self.qualified_tag_cache.insert((tag_id, mods), id);
+                    if tag_id != id {
+                        self.tag_copies.entry(tag_id).or_default().push(id);
+                    }
+                    self.types.push(typ);
+                    return id;
+                }
+            }
             let id = TypeId(self.types.len() as u32);
             self.note_tag_type(&mut typ, id);
             self.types.push(typ);
@@ -1691,8 +1703,8 @@ impl TypeTable {
 
     /// Tie a tagged type being interned as `id` to the tag it stands for:
     /// the first one interned is the tag's own type, and every later one is a
-    /// copy of it. A copy of an incomplete tag is recorded, so that the tag's
-    /// definition completes it too. See [`CompositeType::tag_type`].
+    /// copy of it. Every copy is recorded so tag completion and
+    /// `transparent_union` updates reach all qualified views of the tag.
     fn note_tag_type(&mut self, typ: &mut Type, id: TypeId) {
         let Some(composite) = typ.composite.as_deref_mut() else {
             return;
@@ -1701,8 +1713,13 @@ impl TypeTable {
             return;
         }
         let tag_type = *composite.tag_type.get_or_insert(id);
-        if tag_type != id && !composite.is_complete {
-            self.forward_copies.entry(tag_type).or_default().push(id);
+        if typ.explicit_align.is_none() {
+            self.qualified_tag_cache
+                .entry((tag_type, typ.modifiers.bits()))
+                .or_insert(id);
+        }
+        if tag_type != id {
+            self.tag_copies.entry(tag_type).or_default().push(id);
         }
     }
 
@@ -1787,7 +1804,7 @@ impl TypeTable {
     /// qualifiers.
     fn complete_tag(&mut self, id: TypeId, composite: CompositeType, added: TypeModifiers) {
         let tag_type = self.composite(id).and_then(|c| c.tag_type).unwrap_or(id);
-        let copies = self.forward_copies.remove(&tag_type).unwrap_or_default();
+        let copies = self.tag_copies.get(&tag_type).cloned().unwrap_or_default();
         let composite = CompositeType {
             tag_type: Some(tag_type),
             ..composite
@@ -1997,8 +2014,17 @@ impl TypeTable {
     /// match structurally. Composites are never deduplicated, so the identity
     /// this preserves is the one the rest of the compiler already relies on.
     pub fn set_transparent_union(&mut self, id: TypeId) {
+        let tag_type = self.composite(id).and_then(|c| c.tag_type);
         if let Some(c) = self.types[id.0 as usize].composite.as_deref_mut() {
             c.transparent = true;
+        }
+        if let Some(tag_id) = tag_type {
+            let copies = self.tag_copies.get(&tag_id).cloned().unwrap_or_default();
+            for copy in std::iter::once(tag_id).chain(copies) {
+                if let Some(c) = self.types[copy.0 as usize].composite.as_deref_mut() {
+                    c.transparent = true;
+                }
+            }
         }
     }
 
@@ -4066,11 +4092,8 @@ impl TypeTable {
     /// offer the type there either, so a program using it would compile and
     /// then fail to link on every operation it performed.
     /// The target these types were built for.
-    ///
-    /// The arch and the OS are what anything here depends on; the rest of a
-    /// `Target` is derived from those two.
     pub fn target(&self) -> Target {
-        Target::new(self.target_arch, self.target_os)
+        self.target.clone()
     }
 
     /// The target's `__BIGGEST_ALIGNMENT__`; see
@@ -4094,19 +4117,11 @@ impl TypeTable {
 
     /// Whether `_Float64x` exists here; see `arch::has_float64x`.
     pub fn has_float64x(&self) -> bool {
-        crate::arch::has_float64x(&Target {
-            arch: self.target_arch,
-            os: self.target_os,
-            ..Target::host()
-        })
+        crate::arch::has_float64x(&self.target)
     }
 
     pub fn has_float128(&self) -> bool {
-        crate::arch::has_float128(&Target {
-            arch: self.target_arch,
-            os: self.target_os,
-            ..Target::host()
-        })
+        crate::arch::has_float128(&self.target)
     }
 
     /// Get long double size in bits based on target architecture
@@ -4459,12 +4474,9 @@ impl TypeTable {
             composite.base = Some(self.composite_type(x, y));
         }
         match composite.kind {
-            // A known size wins, then a variable one (6.2.7p3). "Unknown" is
-            // spelled both as no size and as zero; see
-            // `redeclaration_compatible`.
+            // A known size wins, then a variable one (6.2.7p3).
             TypeKind::Array => {
                 composite.extent = match (composite.extent, other.extent) {
-                    (ArrayExtent::Known(0), other @ ArrayExtent::Known(_)) => other,
                     (known @ ArrayExtent::Known(_), _) => known,
                     (_, known @ ArrayExtent::Known(_)) => known,
                     (ArrayExtent::Variable, _) | (_, ArrayExtent::Variable) => {
@@ -4556,7 +4568,7 @@ impl TypeTable {
     /// element type's: the inverse of [`Self::qualified_with`], which puts a
     /// qualifier of an array on its elements.
     pub fn unqualified_through_arrays(&mut self, id: TypeId) -> TypeId {
-        if self.kind(id) != TypeKind::Array {
+        if self.kind(id) != TypeKind::Array || self.is_vector(id) {
             return self.unqualified(id);
         }
         let Some(elem) = self.base_type(id) else {

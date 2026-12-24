@@ -176,6 +176,11 @@ impl<'a> Parser<'a> {
     /// Parse a brace-enclosed initializer list
     fn parse_initializer_list(&mut self) -> ParseResult<Expr> {
         let list_pos = self.current_pos();
+        self.with_nesting_guard(list_pos, Self::parse_initializer_list_inner)
+    }
+
+    fn parse_initializer_list_inner(&mut self) -> ParseResult<Expr> {
+        let list_pos = self.current_pos();
         self.expect_special(b'{')?;
 
         let mut elements = Vec::with_capacity(DEFAULT_INIT_CAPACITY);
@@ -2769,6 +2774,11 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_primary_expr(&mut self) -> ParseResult<Expr> {
+        let pos = self.current_pos();
+        self.with_nesting_guard(pos, Self::parse_primary_expr_inner)
+    }
+
+    fn parse_primary_expr_inner(&mut self) -> ParseResult<Expr> {
         match self.peek() {
             TokenType::Number => {
                 let token = self.consume();

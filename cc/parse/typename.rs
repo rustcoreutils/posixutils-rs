@@ -120,9 +120,12 @@ impl Parser<'_> {
     /// [`Self::try_parse_type_name_vm`] past its first token, with the
     /// enclosing declaration's attribute slots already set aside.
     fn parse_type_name_parts(&mut self) -> (TypeId, Vec<Expr>) {
+        let saved_sym_depth = self.symbols.depth();
+        let saved_label_depth = self.local_labels.len();
         let specs = match self.parse_declaration_specifiers(SpecContext::TypeName) {
             Ok(specs) => specs,
             Err(e) => {
+                self.restore_scope_depths(saved_sym_depth, saved_label_depth);
                 crate::diag::error(e.pos, &e.message);
                 self.resync_to_enclosing_paren();
                 return (self.types.int_id, Vec::new());
@@ -168,6 +171,7 @@ impl Parser<'_> {
             // identifier 'char'" where gcc says "size of unnamed array is
             // negative".
             Err(e) => {
+                self.restore_scope_depths(saved_sym_depth, saved_label_depth);
                 crate::diag::error(e.pos, &e.message);
                 self.resync_to_enclosing_paren();
                 (self.types.int_id, Vec::new())

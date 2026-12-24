@@ -1309,6 +1309,8 @@ impl<'a> Parser<'a> {
                     tally.note_data_type(idents.get(name_id), pos);
                     let tag_start = self.pos;
                     self.last_tag_reference = false;
+                    let saved_sym_depth = self.symbols.depth();
+                    let saved_label_depth = self.local_labels.len();
                     let parsed = if name_id == crate::kw::ENUM {
                         self.parse_enum_specifier()
                     } else {
@@ -1327,6 +1329,7 @@ impl<'a> Parser<'a> {
                         // still parses: in `*(struct { char x[n]; } *)p` the
                         // cast is still a cast to a pointer.
                         Err(e) if ctx == SpecContext::TypeName => {
+                            self.restore_scope_depths(saved_sym_depth, saved_label_depth);
                             diag::error(e.pos, &e.message);
                             self.skip_failed_tag_specifier(tag_start);
                             Resolved::Id(self.types.int_id)
@@ -1898,18 +1901,11 @@ impl Parser<'_> {
         // 6.2.7p3: an array of unknown size is compatible with a sized array
         // of the same element type -- the composite takes the known size. That
         // is how `extern int a[]; int a[3];` completes a declaration.
-        //
-        // "Unknown" is spelled two ways here, absent and zero, because the
-        // declarator paths do not agree on which; that also means a genuine
-        // `int a[0]` (the GNU zero-length array) is accepted against any size.
-        // Under-diagnosing that is the safe direction.
+        // A genuine GNU zero-length array (`Known(0)`) is a known size and is
+        // NOT compatible with `int a[5]`.
         if o.kind == TypeKind::Array && n.kind == TypeKind::Array {
-            let size_unknown = |extent| {
-                matches!(
-                    extent,
-                    ArrayExtent::Unknown | ArrayExtent::Variable | ArrayExtent::Known(0)
-                )
-            };
+            let size_unknown =
+                |extent| matches!(extent, ArrayExtent::Unknown | ArrayExtent::Variable);
             if size_unknown(o.extent) || size_unknown(n.extent) {
                 return match (o.base, n.base) {
                     (Some(a), Some(b)) => self.types.types_compatible(a, b),

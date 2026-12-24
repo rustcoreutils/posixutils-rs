@@ -195,7 +195,10 @@ impl Parser<'_> {
                 self.skip_extensions();
                 group_attributed = self.pos != group_start;
                 // For int (*p)[3]: we're now at *p), base_type is int
-                let inner = self.parse_declarator_level(self.types.void_id, ctx, true);
+                let group_pos = self.current_pos();
+                let inner = self.with_nesting_guard(group_pos, |p| {
+                    p.parse_declarator_level(p.types.void_id, ctx, true)
+                });
                 group_fn_type = std::mem::replace(&mut self.pending_fn_type, outer_fn_type);
                 let inner = inner?;
                 self.expect_special(b')')?;
@@ -798,34 +801,7 @@ impl Parser<'_> {
                 Some(param_name)
             };
 
-            // Keep the run-time dimensions of a variably-modified element
-            // type; without them `int a[n][m]` indexes with a row stride of
-            // zero.
-            //
-            // `vla_sizes` runs outermost-first over the whole declarator,
-            // while only the element type matters after the array-to-pointer
-            // adjustment. The outermost dimension is the one that may be
-            // absent (`int a[][m]`), and C17 6.7.6.2p1 requires every later
-            // dimension to be present, so the element type's variable
-            // dimensions are exactly the trailing entries.
-            let mut target = typ_id;
-            while self.types.kind(target) == TypeKind::Pointer {
-                let Some(next) = self.types.get(target).base else {
-                    break;
-                };
-                target = next;
-            }
-            let (vm_dims, discarded_dims) = if target != typ_id {
-                let want = self.types.variable_array_levels(target);
-                let skip = vla_sizes.len().saturating_sub(want);
-                // The leading entries are the dimensions the
-                // array-to-pointer adjustment removes. They are still
-                // evaluated on entry, so they are kept for their side
-                // effects -- see `Parameter::discarded_dims`.
-                (vla_sizes[skip..].to_vec(), vla_sizes[..skip].to_vec())
-            } else {
-                (Vec::new(), vla_sizes.clone())
-            };
+            let (vm_dims, discarded_dims) = self.split_param_vm_dims(typ_id, &vla_sizes);
 
             // C17 6.7.6.3p10: `void` may appear as a parameter only as the
             // unnamed sole item in the list -- and then it means the function
@@ -937,5 +913,30 @@ impl Parser<'_> {
             prototyped,
             star: None,
         })
+    }
+
+    /// Split a parameter's declarator VLA extents into `(vm_dims, discarded_dims)`
+    /// after array-to-pointer adjustment: trailing dimensions belong to the
+    /// pointed-to variably modified type, while leading dimensions removed by
+    /// array adjustment are kept in `discarded_dims` for their side effects.
+    pub(super) fn split_param_vm_dims(
+        &self,
+        adjusted_typ: TypeId,
+        vla_sizes: &[Expr],
+    ) -> (Vec<Expr>, Vec<Expr>) {
+        let mut target = adjusted_typ;
+        while self.types.kind(target) == TypeKind::Pointer {
+            let Some(next) = self.types.get(target).base else {
+                break;
+            };
+            target = next;
+        }
+        if target != adjusted_typ {
+            let want = self.types.variable_array_levels(target);
+            let skip = vla_sizes.len().saturating_sub(want);
+            (vla_sizes[skip..].to_vec(), vla_sizes[..skip].to_vec())
+        } else {
+            (Vec::new(), vla_sizes.to_vec())
+        }
     }
 }

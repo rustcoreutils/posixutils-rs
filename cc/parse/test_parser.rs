@@ -10468,3 +10468,128 @@ struct p { int a; int b; int c; int d; };
     parse_tu(src).unwrap();
     assert_eq!(crate::diag::error_count(), before);
 }
+
+#[test]
+fn test_distinct_scope_struct_tags_incompatible() {
+    let src = r#"
+struct S;
+void f(struct S *p);
+void g(void) {
+    struct S { int x; } s;
+    f(&s);
+}
+"#;
+    crate::diag::capture_diagnostics();
+    parse_tu(src).unwrap();
+    let lines = crate::diag::take_captured_diagnostics();
+    assert!(
+        lines
+            .iter()
+            .any(|l| l.contains("incompatible pointer type")),
+        "expected incompatible pointer warning for distinct struct S tags, got: {lines:?}"
+    );
+}
+
+#[test]
+fn test_transparent_union_propagates_to_qualified_copies() {
+    let src = r#"
+union U { int *i; long *l; };
+extern const union U cu;
+typedef union U TU __attribute__((transparent_union));
+const union U cu;
+"#;
+    let before = crate::diag::error_count();
+    parse_tu(src).unwrap();
+    assert_eq!(crate::diag::error_count(), before);
+}
+
+#[test]
+fn test_zero_length_array_conflicts_with_sized_redeclaration() {
+    let src = "extern int a[0];\nint a[5];\n";
+    crate::diag::capture_diagnostics();
+    parse_tu(src).unwrap();
+    let lines = crate::diag::take_captured_diagnostics();
+    assert!(
+        lines.iter().any(|l| l.contains("conflicting types")),
+        "expected conflicting types for extern int a[0]; int a[5];, got: {lines:?}"
+    );
+}
+
+#[test]
+fn test_knr_vla_parameter_binds_earlier_param_and_preserves_vm_dims() {
+    let src = r#"
+int f(n, a) int n; int a[n][n]; { return a[1][1] + (int)sizeof(a[0]); }
+int h(n, a) int n; int a[][n]; { return a[2][0]; }
+"#;
+    let before = crate::diag::error_count();
+    let (tu, _, _, _) = parse_tu(src).unwrap();
+    assert_eq!(crate::diag::error_count(), before);
+    for item in &tu.items {
+        if let ExternalDecl::FunctionDef(f) = item {
+            assert_eq!(
+                f.params[1].vm_dims.len(),
+                1,
+                "K&R VLA parameter should preserve inner vm_dims"
+            );
+        }
+    }
+}
+
+#[test]
+fn test_error_in_typename_does_not_leak_scope() {
+    let src = r#"
+void f(void) {
+    (void)sizeof(struct { int a[({ for (int zz = 0; zz < ; ) ; 1; })]; });
+}
+void g(void) {
+    int y = zz;
+    (void)y;
+}
+"#;
+    crate::diag::capture_diagnostics();
+    let _ = parse_tu(src);
+    let lines = crate::diag::take_captured_diagnostics();
+    assert!(
+        lines.iter().any(|l| l.contains("'zz' undeclared")),
+        "expected 'zz' to be undeclared in g() after error recovery in f(), got: {lines:?}"
+    );
+}
+
+#[test]
+fn test_type_table_preserves_real_target_and_unqualifies_vectors() {
+    let mut target = Target::new(crate::target::Arch::X86_64, crate::target::Os::Linux);
+    target.short_wchar = true;
+    target.plain_char = crate::target::CharSignedness::Unsigned;
+    let mut types = TypeTable::new(&target);
+    assert!(types.target().short_wchar);
+    assert_eq!(
+        types.target().plain_char,
+        crate::target::CharSignedness::Unsigned
+    );
+    let vec_ty = types.vector_of(types.int_id, 4, None);
+    let const_vec = types.qualified_with(vec_ty, TypeModifiers::CONST);
+    let unqual = types.unqualified_through_arrays(const_vec);
+    assert!(types.qualifiers(unqual).is_empty());
+    assert!(types.types_compatible_qualified(unqual, vec_ty));
+}
+
+#[test]
+fn test_parser_nesting_depth_limit_reports_error_cleanly() {
+    std::thread::Builder::new()
+        .stack_size(32 * 1024 * 1024)
+        .spawn(|| {
+            let depth = 1100;
+            let src = format!("int x = {}1{};", "(".repeat(depth), ")".repeat(depth));
+            let Err(err) = parse_tu(&src) else {
+                panic!("expected nesting depth error");
+            };
+            assert!(
+                err.message.contains("nesting depth limit exceeded"),
+                "unexpected error: {}",
+                err.message
+            );
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}

@@ -414,8 +414,9 @@ impl Parser<'_> {
             self.check_identifier_list_against_prototype(prior_proto.as_deref(), &params, pos);
 
             // Bind the parameters in the function scope: each re-declares the
-            // symbol its parameter list made, since that is what any variably
-            // modified extent in a later parameter already resolved against.
+            // symbol its parameter list made (skipping any K&R parameter
+            // already bound while parsing the K&R declaration list so it is
+            // visible to subsequent VLA parameter dimensions).
             let last_param = params
                 .last()
                 .and_then(|raw| raw.symbol)
@@ -423,7 +424,13 @@ impl Parser<'_> {
             let params = params
                 .iter()
                 .map(|raw| Parameter {
-                    symbol: raw.symbol.map(|id| self.symbols.redeclare(id, raw.typ)),
+                    symbol: raw.symbol.map(|id| {
+                        if self.symbols.current_scope_symbols().contains(&id) {
+                            id
+                        } else {
+                            self.symbols.redeclare(id, raw.typ)
+                        }
+                    }),
                     typ: raw.typ,
                     vm_dims: raw.vm_dims.clone(),
                     discarded_dims: raw.discarded_dims.clone(),
@@ -550,14 +557,17 @@ impl Parser<'_> {
             let knr_specs = self.parse_declaration_specifiers(SpecContext::Parameter)?;
             self.ignore_written_storage_order(knr_specs.written_order);
             let knr_type = knr_specs.ty;
+            let knr_vm_dims = knr_specs.vm_dims;
             let knr_base_id = self.intern_type_with_tag(&knr_type);
             loop {
                 let ParsedDeclarator {
                     name: decl_name,
                     typ: mut decl_typ,
+                    mut vla,
                     param_array_quals,
                     ..
                 } = self.parse_declarator(knr_base_id, DeclaratorContext::OldStyleParameter)?;
+                vla.extend(knr_vm_dims.iter().cloned());
                 self.check_parameter_specifiers(knr_type.modifiers, decl_name, knr_pos);
                 self.reject_address_space(decl_typ, "parameter", decl_name, knr_pos);
                 // C99 6.7.5.3: array/function params adjusted to pointers;
@@ -578,6 +588,7 @@ impl Parser<'_> {
                         ..Default::default()
                     });
                 }
+                let (vm_dims, discarded_dims) = self.split_param_vm_dims(decl_typ, &vla);
                 // The identifier list gave this name an implicit `int`; its
                 // real type arrives here, so this is the only place the
                 // stack-slot bound can be asked of it.
@@ -605,6 +616,16 @@ impl Parser<'_> {
                 for param in params.iter_mut() {
                     if param.name == Some(decl_name) {
                         param.typ = decl_typ;
+                        param.vm_dims = vm_dims.clone();
+                        param.discarded_dims = discarded_dims.clone();
+                        // Bind immediately in the function scope so later K&R
+                        // parameter declarations (e.g. `int a[n][n];`) can
+                        // reference earlier parameters (C17 6.2.1p4).
+                        if let Some(id) = param.symbol {
+                            if !self.symbols.current_scope_symbols().contains(&id) {
+                                self.symbols.redeclare(id, decl_typ);
+                            }
+                        }
                     }
                 }
                 if !self.is_special(b',') {

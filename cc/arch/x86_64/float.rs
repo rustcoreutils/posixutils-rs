@@ -1218,10 +1218,8 @@ impl X86_64CodeGen {
     /// Emit integer to float conversion
     pub(super) fn emit_int_to_float(&mut self, insn: &Instruction, types: &TypeTable) {
         // Use type-aware sizing: src_typ is the integer type, typ is the float type
-        let src_size = insn
-            .src_typ
-            .map_or(insn.src_size, |t| types.value_bits(t))
-            .max(Bits::new(32));
+        let raw_src_size = insn.src_typ.map_or(insn.src_size, |t| types.value_bits(t));
+        let src_size = raw_src_size.max(Bits::new(32));
         let src = match insn.src.first() {
             Some(&s) => s,
             None => return,
@@ -1241,8 +1239,39 @@ impl X86_64CodeGen {
         let fp_size = FpSize::from_type_or_bits(insn.typ, insn.size, types, &self.base.target);
         let is_unsigned_64 = insn.op == Opcode::UCvtF && src_size == Bits::new(64);
 
-        // Move integer to R10 first (scratch register)
-        self.emit_move(src, Reg::R10, src_size);
+        // Move integer to R10 first (scratch register) and normalize narrow
+        // (<32-bit) operands by the conversion's signedness (X86-1).
+        self.emit_move(src, Reg::R10, raw_src_size);
+        if raw_src_size < Bits::new(32) && raw_src_size.get() > 0 {
+            let narrow = if raw_src_size <= Bits::new(8) {
+                OperandSize::B8
+            } else {
+                OperandSize::B16
+            };
+            self.push_lir(if insn.op == Opcode::SCvtF {
+                X86Inst::Movsx {
+                    src_size: narrow,
+                    dst_size: OperandSize::B32,
+                    src: GpOperand::Reg(Reg::R10),
+                    dst: Reg::R10,
+                }
+            } else {
+                X86Inst::Movzx {
+                    src_size: narrow,
+                    dst_size: OperandSize::B32,
+                    src: GpOperand::Reg(Reg::R10),
+                    dst: Reg::R10,
+                }
+            });
+        } else if insn.op == Opcode::UCvtF && raw_src_size == Bits::new(32) {
+            // Ensure upper 32 bits are cleared even if `emit_move` elided a
+            // self-move from R10 before 64-bit `cvtsi2sdq`.
+            self.push_lir(X86Inst::Mov {
+                size: OperandSize::B32,
+                src: GpOperand::Reg(Reg::R10),
+                dst: GpOperand::Reg(Reg::R10),
+            });
+        }
 
         if is_unsigned_64 {
             // Unsigned 64-bit to float/double: cvtsi2sd treats input as signed,

@@ -1022,6 +1022,46 @@ impl X86_64CodeGen {
         self.emit_move(arg, dest_reg, arg_size);
     }
 
+    /// Extend a narrow (<32-bit) scalar integer return value in `%eax` to 32
+    /// bits according to its C type's signedness. The System V psABI leaves
+    /// bits above the return type's width undefined in `%eax` (X86-1).
+    fn extend_narrow_return_rax(&mut self, insn: &Instruction, types: &TypeTable) {
+        let Some(ty) = insn.typ else {
+            return;
+        };
+        if matches!(types.kind(ty), TypeKind::Struct | TypeKind::Union)
+            || types.is_complex(ty)
+            || types.is_float(ty)
+        {
+            return;
+        }
+        let bits = types.value_bits(ty);
+        if bits >= Bits::new(32) || bits.get() == 0 {
+            return;
+        }
+        let src_size = if bits <= Bits::new(8) {
+            OperandSize::B8
+        } else {
+            OperandSize::B16
+        };
+        let signed = !types.is_unsigned(ty) && types.kind(ty) != TypeKind::Bool;
+        self.push_lir(if signed {
+            X86Inst::Movsx {
+                src_size,
+                dst_size: OperandSize::B32,
+                src: GpOperand::Reg(Reg::Rax),
+                dst: Reg::Rax,
+            }
+        } else {
+            X86Inst::Movzx {
+                src_size,
+                dst_size: OperandSize::B32,
+                src: GpOperand::Reg(Reg::Rax),
+                dst: Reg::Rax,
+            }
+        });
+    }
+
     /// Handle call return value using ABI classification.
     pub(super) fn handle_call_return_value(&mut self, insn: &Instruction, types: &TypeTable) {
         let target = match insn.target {
@@ -1099,7 +1139,10 @@ impl X86_64CodeGen {
                     self.emit_fp_move_from_xmm(XmmReg::Xmm0, &dst_loc, fmt);
                     return;
                 }
-                // Integer return
+                // Integer return: foreign callees (psABI 3.2.3) leave upper
+                // bits of %eax unspecified for sub-32-bit scalar integers, so
+                // normalize to 32 bits by the C return type's signedness (X86-1).
+                self.extend_narrow_return_rax(insn, types);
                 self.emit_move_to_loc(Reg::Rax, &dst_loc, ret_size);
             }
             ArgClass::Indirect { .. } => {
@@ -1141,7 +1184,8 @@ impl X86_64CodeGen {
                 );
             }
             ArgClass::Extend { .. } => {
-                // Extended return value in RAX
+                // Normalize narrow integer return value in RAX (X86-1).
+                self.extend_narrow_return_rax(insn, types);
                 self.emit_move_to_loc(Reg::Rax, &dst_loc, ret_size);
             }
             ArgClass::X87 { .. } => {

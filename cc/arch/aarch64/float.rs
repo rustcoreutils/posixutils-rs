@@ -743,6 +743,7 @@ impl Aarch64CodeGen {
             None => return,
         };
 
+        let raw_src_size = insn.src_typ.map_or(insn.src_size, |t| types.value_bits(t));
         let src_size = Self::size_from_type(insn.src_typ, insn.src_size, types);
         let dst_size = Self::size_from_type(insn.typ, insn.size, types);
         let fp_size = self.fp_size_from_type(insn.typ, insn.size, types);
@@ -754,9 +755,34 @@ impl Aarch64CodeGen {
             _ => VReg::V16,
         };
 
-        // Load source to integer register
+        // Load source to integer register and explicitly extend narrow
+        // (<32-bit) operands so unspecified upper bits from foreign callees
+        // or parameters never reach `scvtf`/`ucvtf` (A64-1).
         let (scratch0, _, _) = Reg::scratch_regs();
-        self.emit_move(src, scratch0, src_size);
+        self.emit_move(src, scratch0, raw_src_size);
+        if raw_src_size < Bits::new(32) && raw_src_size.get() > 0 {
+            let signed = insn.op == Opcode::SCvtF;
+            self.push_lir(match (raw_src_size.get(), signed) {
+                (1..=8, true) => Aarch64Inst::Sxtb {
+                    dst_size: OperandSize::B32,
+                    src: scratch0,
+                    dst: scratch0,
+                },
+                (1..=8, false) => Aarch64Inst::Uxtb {
+                    src: scratch0,
+                    dst: scratch0,
+                },
+                (_, true) => Aarch64Inst::Sxth {
+                    dst_size: OperandSize::B32,
+                    src: scratch0,
+                    dst: scratch0,
+                },
+                (_, false) => Aarch64Inst::Uxth {
+                    src: scratch0,
+                    dst: scratch0,
+                },
+            });
+        }
 
         // Convert integer to float
         // scvtf/ucvtf: signed/unsigned int to float

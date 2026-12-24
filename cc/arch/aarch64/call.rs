@@ -1136,6 +1136,46 @@ impl Aarch64CodeGen {
         }
     }
 
+    /// Extend a narrow (<32-bit) scalar integer return value in `w0` to 32
+    /// bits according to its C type's signedness. AAPCS64 leaves upper bits of
+    /// `w0` unspecified for narrow integer returns from foreign callees (A64-1).
+    fn extend_narrow_return_x0(&mut self, insn: &Instruction, types: &TypeTable) {
+        let Some(ty) = insn.typ else {
+            return;
+        };
+        if matches!(types.kind(ty), TypeKind::Struct | TypeKind::Union)
+            || types.is_complex(ty)
+            || types.is_float(ty)
+        {
+            return;
+        }
+        let bits = types.value_bits(ty);
+        if bits >= Bits::new(32) || bits.get() == 0 {
+            return;
+        }
+        let signed = !types.is_unsigned(ty) && types.kind(ty) != TypeKind::Bool;
+        self.push_lir(match (bits.get(), signed) {
+            (1..=8, true) => Aarch64Inst::Sxtb {
+                dst_size: OperandSize::B32,
+                src: Reg::X0,
+                dst: Reg::X0,
+            },
+            (1..=8, false) => Aarch64Inst::Uxtb {
+                src: Reg::X0,
+                dst: Reg::X0,
+            },
+            (_, true) => Aarch64Inst::Sxth {
+                dst_size: OperandSize::B32,
+                src: Reg::X0,
+                dst: Reg::X0,
+            },
+            (_, false) => Aarch64Inst::Uxth {
+                src: Reg::X0,
+                dst: Reg::X0,
+            },
+        });
+    }
+
     /// Handle call return value using ABI classification.
     pub(super) fn handle_call_return_value(&mut self, insn: &Instruction, types: &TypeTable) {
         let target = match insn.target {
@@ -1179,7 +1219,8 @@ impl Aarch64CodeGen {
                     self.emit_fp_move_to_loc(VReg::V0, &dst_loc, insn.typ, ret_size, types);
                     return;
                 }
-                // Integer return
+                // Integer return: normalize narrow sub-32-bit return in w0 (A64-1).
+                self.extend_narrow_return_x0(insn, types);
                 self.emit_move_to_loc(Reg::X0, &dst_loc, ret_size);
             }
             ArgClass::Indirect { .. } => {
@@ -1196,6 +1237,7 @@ impl Aarch64CodeGen {
                 self.handle_hfa_return(&dst_loc, *count, *base);
             }
             ArgClass::Extend { .. } => {
+                self.extend_narrow_return_x0(insn, types);
                 self.emit_move_to_loc(Reg::X0, &dst_loc, ret_size);
             }
             ArgClass::X87 { .. } => {

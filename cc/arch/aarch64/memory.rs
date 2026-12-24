@@ -191,11 +191,25 @@ impl Aarch64CodeGen {
                     dst,
                 });
             }
-            ref l @ (Loc::Stack(_) | Loc::IncomingArg(_)) => {
-                // For sub-32-bit values, use sized load (ldrb/ldrh) which zero-extends.
-                // This avoids reading garbage from adjacent stack bytes.
+            ref l @ Loc::Stack(_) => {
+                // Spill slots (`!is_sym`) hold the full 32-bit sign/zero-extended
+                // value written by `emit_move_to_loc`; load at >= 32 bits so
+                // narrow signed spills keep their sign bits (A64-2).
+                let load_bits = if self.pseudos.is_sym(src) {
+                    actual_size.max(Bits::new(8))
+                } else {
+                    actual_size.max(Bits::new(32))
+                };
+                let load_size = OperandSize::from_bits(load_bits);
+                self.push_lir(Aarch64Inst::Ldr {
+                    size: load_size,
+                    addr: self.loc_mem(l).unwrap(),
+                    dst,
+                });
+            }
+            ref l @ Loc::IncomingArg(_) => {
+                // Incoming stack arguments may only occupy their declared width.
                 let load_size = OperandSize::from_bits(actual_size.max(Bits::new(8)));
-                // LIR: load from stack (FP-relative for alloca safety)
                 self.push_lir(Aarch64Inst::Ldr {
                     size: load_size,
                     addr: self.loc_mem(l).unwrap(),
@@ -298,8 +312,11 @@ impl Aarch64CodeGen {
                 });
             }
             Loc::Stack(offset) => {
-                // LIR: store to stack (FP-relative for alloca safety)
-                let op_size = OperandSize::from_bits(size);
+                // Every stack slot is at least 8 bytes wide and narrow values
+                // are held extended to 32 bits in registers; store at least 32
+                // bits so reloads (including Darwin argument setup) never read
+                // uninitialized upper bytes (A64-2).
+                let op_size = OperandSize::from_bits(size.max(Bits::new(32)));
                 self.push_lir(Aarch64Inst::Str {
                     size: op_size,
                     src,
@@ -1080,5 +1097,45 @@ mod tests {
                 dst: Reg::X10,
             }]
         ));
+    }
+
+    /// Narrow call returns and narrow compare/float-conversion operands must
+    /// explicitly extend upper bits on AArch64 (A64-1), and narrow spill slots
+    /// must store at least 32 bits so Darwin reloads never read uninitialized
+    /// upper bytes (A64-2).
+    #[test]
+    fn aarch64_narrow_returns_compares_converts_and_spills_extend_cleanly() {
+        let cmp_asm = crate::test_compile::asm_for(
+            "a64_1_narrow.c",
+            "unsigned char ret_uc(unsigned x);\n\
+             signed char ret_sc(unsigned x);\n\
+             int check(unsigned x) { return ret_uc(x) ? 1 : 0; }\n\
+             double cvt(unsigned x) { return (double)ret_sc(x); }\n\
+             int param_bool(unsigned char c) { return c ? 111 : 222; }\n",
+            &["--target=aarch64-linux-gnu", "-O2"],
+        );
+        assert!(
+            cmp_asm.contains("uxtb"),
+            "unsigned char return/compare must uxtb:\n{cmp_asm}"
+        );
+        assert!(
+            cmp_asm.contains("sxtb"),
+            "signed char return/convert must sxtb:\n{cmp_asm}"
+        );
+
+        let darwin_spill_asm = crate::test_compile::asm_for(
+            "a64_2_darwin_spill.c",
+            "void sink(int, int, int, int, int, int, int, int);\n\
+             void f(int a, int b, int c, int d, int e, int g, int h, int i) {\n\
+               short s1=a, s2=b, s3=c, s4=d, s5=e, s6=g, s7=h, s8=i;\n\
+               sink(s1, s2, s3, s4, s5, s6, s7, s8);\n\
+               sink(s8, s7, s6, s5, s4, s3, s2, s1);\n\
+             }\n",
+            &["--target=aarch64-apple-darwin", "-O2"],
+        );
+        assert!(
+            !darwin_spill_asm.contains("strh "),
+            "Darwin short spill must store 32-bit extended w-reg (str), not strh:\n{darwin_spill_asm}"
+        );
     }
 }

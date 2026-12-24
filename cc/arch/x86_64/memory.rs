@@ -56,8 +56,11 @@ impl X86_64CodeGen {
                 });
             }
             Loc::Stack(offset) => {
-                // For sub-32-bit values, use zero-extending load to avoid garbage in upper bits
-                if let Some(src_size) = narrow {
+                // Spill slots (`!is_sym`) hold the full 32-bit sign/zero-extended
+                // value written by `emit_move_to_loc`; reloading them at 32 bits
+                // preserves signed narrow values (`signed char`, `short`) (X86-1).
+                // Only `Sym` locals narrow-load with `movzx`.
+                if let Some(src_size) = narrow.filter(|_| self.pseudos.is_sym(src)) {
                     // LIR: zero-extending memory-to-register move
                     self.push_lir(X86Inst::Movzx {
                         src_size,
@@ -242,25 +245,12 @@ impl X86_64CodeGen {
                 });
             }
             Loc::Stack(offset) => {
-                if size < Bits::new(32) {
-                    // Sub-32-bit values: zero-extend to 32 bits, then store
-                    // full slot via store_to_stack_slot (which writes 64-bit)
-                    let scratch = if src == Reg::R10 { Reg::R11 } else { Reg::R10 };
-                    self.push_lir(X86Inst::Mov {
-                        size: OperandSize::B32,
-                        src: GpOperand::Reg(src),
-                        dst: GpOperand::Reg(scratch),
-                    });
-                    let mask = (1i64 << size.get()) - 1;
-                    self.push_lir(X86Inst::And {
-                        size: OperandSize::B32,
-                        src: GpOperand::Imm(mask),
-                        dst: scratch,
-                    });
-                    self.store_to_stack_slot(scratch, *offset);
-                } else {
-                    self.store_to_stack_slot(src, *offset);
-                }
+                // Every spill slot is at least 8 bytes wide and every narrow
+                // producer already holds its value extended to 32 bits by its
+                // C signedness. Store the full slot without masking so signed
+                // narrow spills (`signed char`, `short`) keep their sign bits
+                // across calls and reloads (X86-1).
+                self.store_to_stack_slot(src, *offset);
             }
             Loc::Xmm(xmm) => {
                 // Move from GP register to XMM register (used for Float16 rtlib returns)
@@ -1419,5 +1409,42 @@ mod tests {
             MemAddr::RipRelative(Symbol::global("g"))
         );
         assert!(cg.base.lir_buffer.is_empty());
+    }
+
+    /// Spilled `signed char` values must keep their sign extension across
+    /// calls, and narrow returns from foreign callees must be normalized in
+    /// `%eax` before use (X86-1).
+    #[test]
+    fn narrow_spill_preserves_sign_and_narrow_call_return_extends_eax() {
+        let spill_asm = crate::test_compile::asm_for(
+            "x86_1_spill.c",
+            "void sink(void);\n\
+             double f(int a, int b, int c, int d, int e, int g, int h) {\n\
+               signed char s1 = a, s2 = b, s3 = c, s4 = d, s5 = e, s6 = g, s7 = h;\n\
+               sink();\n\
+               return (double)s1 + s2 + s3 + s4 + s5 + s6 + s7;\n\
+             }\n",
+            &["--target=x86_64-linux-gnu", "-O2"],
+        );
+        assert!(
+            !spill_asm.contains("andl $255"),
+            "narrow signed spill must not zero-mask with andl $255:\n{spill_asm}"
+        );
+
+        let ret_asm = crate::test_compile::asm_for(
+            "x86_1_ret.c",
+            "signed char r(int x);\n\
+             unsigned short ru(int x);\n\
+             double f(int x) { return (double)r(x) + (double)ru(x); }\n",
+            &["--target=x86_64-linux-gnu", "-O2"],
+        );
+        assert!(
+            ret_asm.contains("movsbl %al, %eax"),
+            "signed char return must sign-extend %al -> %eax:\n{ret_asm}"
+        );
+        assert!(
+            ret_asm.contains("movzwl %ax, %eax"),
+            "unsigned short return must zero-extend %ax -> %eax:\n{ret_asm}"
+        );
     }
 }

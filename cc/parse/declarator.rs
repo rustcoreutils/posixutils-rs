@@ -633,12 +633,7 @@ impl Parser<'_> {
     /// parameter is the parameter's, and `void f(void (*cb)(void)
     /// __attribute__((noreturn)));` does not make `f` noreturn.
     pub(crate) fn parse_parameter_list(&mut self) -> ParseResult<ParameterList> {
-        let saved_align = self.pending_alignas.take();
-        let saved_align_kw = self.pending_alignas_kw.take();
-        let saved_fn_attrs = std::mem::take(&mut self.pending_fn_attrs);
-        let saved_symbol_attrs = std::mem::take(&mut self.pending_symbol_attrs);
-        let saved_written_attrs = std::mem::take(&mut self.pending_written_attrs);
-        let saved_fn_type = std::mem::take(&mut self.pending_fn_type);
+        let saved_decl_attrs = self.take_pending_decl_attrs();
         // The parameter scope is opened and closed here rather than inside, so
         // that it is balanced however the inner parse exits. It used to be left
         // open on the `?` paths and on the trailing-comma `return Err`.
@@ -654,12 +649,7 @@ impl Parser<'_> {
         self.star_in_params = enclosing_star;
         self.param_list_depth -= 1;
         self.symbols.leave_scope();
-        self.pending_alignas = saved_align;
-        self.pending_alignas_kw = saved_align_kw;
-        self.pending_fn_attrs = saved_fn_attrs;
-        self.pending_symbol_attrs = saved_symbol_attrs;
-        self.pending_written_attrs = saved_written_attrs;
-        self.pending_fn_type = saved_fn_type;
+        self.restore_pending_decl_attrs(saved_decl_attrs);
         result
     }
 

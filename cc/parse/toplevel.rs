@@ -279,38 +279,11 @@ impl Parser<'_> {
         seen.clone()
     }
 
-    /// Clear the `pending_*` state a previous declaration may have left
-    /// behind, at either scope: a declaration inside a function body
-    /// otherwise started from the enclosing definition's attributes, so a
-    /// local `void m(void);` inherited its `noinline` or `aligned`.
+    /// Clear all `pending_*` declaration attribute state from a single source
+    /// of truth (`take_pending_decl_attrs`) so no attribute can leak across
+    /// declarations.
     pub(super) fn reset_pending_declaration_state(&mut self) {
-        // Clear pending alignment from previous declaration
-        self.pending_alignas = None;
-        self.pending_alignas_kw = None;
-        // A mode that no declarator consumed belongs to no later declaration:
-        // leaving it set applied it to whatever came next.
-        self.pending_mode = None;
-        self.pending_transparent_union = None;
-        self.pending_packed = false;
-        self.pending_fn_attrs = Default::default();
-        self.pending_fn_type = Default::default();
-        // And any asm label the previous declaration left behind.
-        //
-        // `skip_extensions` collects one wherever it runs, which is most
-        // places a type specifier can appear, but only a declarator with
-        // linkage claims one -- so a label written on a struct definition, or
-        // in a shape this parser does not model at all, stays pending and is
-        // claimed by whatever is declared next. The symptom is an unrelated
-        // global emitted under someone else's assembler name.
-        self.pending_asm_label = None;
-        // Likewise the symbol attributes. A function *definition* takes its
-        // attributes through `pending_fn_attrs` and leaves these behind, so the
-        // next declaration to build an `InitDeclarator` claimed them: the
-        // variable after a `section(...)` function was emitted into that
-        // function's section, and the conflicting "ax"/"aw" flags made the
-        // assembler reject the file outright.
-        self.pending_symbol_attrs = Default::default();
-        self.pending_written_attrs.clear();
+        let _ = self.take_pending_decl_attrs();
     }
 
     pub(crate) fn parse_external_decl(&mut self) -> ParseResult<ExternalDecl> {

@@ -1718,32 +1718,27 @@ impl Parser<'_> {
             }
         }
 
-        // A mode or a vector width replaces the declared type, so each is
-        // held here and applied with the other type attributes once the type
-        // is final (`apply_pending_type_attrs`). Neither can be ignored: glibc
-        // declares `register_t` with `__mode__(__word__)`, and a vector left
-        // scalar would compute on one element. Only a recognised spelling is
-        // applied: one warned about as ignored is not.
-        match (recognised, name.trim_matches('_'), args.first()) {
-            (true, "mode", _) => match args.as_slice() {
-                [AttributeArg::Ident(m)] => self.pending_mode = Some((m.clone(), pos)),
-                [_] => diag::group_warning(
-                    ATTRIBUTE_WARNING,
-                    pos,
-                    &gettext("'mode' attribute ignored"),
-                ),
-                _ => diag::error(
-                    pos,
-                    &gettext("wrong number of arguments specified for 'mode' attribute"),
-                ),
-            },
-            (true, "vector_size", Some(AttributeArg::Int(n))) => {
-                self.pending_vector_size = Some((u64::try_from(*n).unwrap_or(u64::MAX), pos));
+        // Validate `mode`'s argument shape here so malformed spellings warn
+        // or error immediately and are not stored for application later.
+        if recognised && name.trim_matches('_') == "mode" {
+            match args.as_slice() {
+                [AttributeArg::Ident(_)] => {}
+                [_] => {
+                    diag::group_warning(
+                        ATTRIBUTE_WARNING,
+                        pos,
+                        &gettext("'mode' attribute ignored"),
+                    );
+                    return None;
+                }
+                _ => {
+                    diag::error(
+                        pos,
+                        &gettext("wrong number of arguments specified for 'mode' attribute"),
+                    );
+                    return None;
+                }
             }
-            (true, "aligned", Some(AttributeArg::Int(n))) => {
-                self.pending_attr_align = Some(*n as u32);
-            }
-            _ => {}
         }
         Some(Attribute::with_args(name, args))
     }
@@ -1820,6 +1815,13 @@ impl Parser<'_> {
             symbol_attrs: self.pending_symbol_attrs.clone(),
             written: self.pending_written_attrs.clone(),
             fn_type: self.pending_fn_type,
+            alignas: self.pending_alignas,
+            alignas_kw: self.pending_alignas_kw,
+            attr_align: self.pending_attr_align,
+            mode: self.pending_mode.clone(),
+            vector_size: self.pending_vector_size,
+            transparent_union: self.pending_transparent_union,
+            packed: self.pending_packed,
         }
     }
 
@@ -1830,7 +1832,15 @@ impl Parser<'_> {
         self.pending_symbol_attrs = spec.symbol_attrs.clone();
         self.pending_written_attrs = spec.written.clone();
         self.pending_fn_type = spec.fn_type;
+        self.pending_alignas = spec.alignas;
+        self.pending_alignas_kw = spec.alignas_kw;
+        self.pending_attr_align = spec.attr_align;
+        self.pending_mode = spec.mode.clone();
+        self.pending_vector_size = spec.vector_size;
+        self.pending_transparent_union = spec.transparent_union;
+        self.pending_packed = spec.packed;
         self.pending_declarator_align = None;
+        self.pending_asm_label = None;
     }
 
     pub(super) fn take_pending_fn_effect(&mut self) -> crate::parse::ast::MemEffect {
@@ -2843,6 +2853,21 @@ impl Parser<'_> {
         pos: Position,
         declarator_scoped: bool,
     ) {
+        for attr in &attrs.attrs {
+            if attr.is_named("mode") {
+                if let Some(AttributeArg::Ident(m)) = attr.args.first() {
+                    self.pending_mode = Some((m.clone(), pos));
+                }
+            } else if attr.is_named("vector_size") {
+                if let Some(AttributeArg::Int(n)) = attr.args.first() {
+                    self.pending_vector_size = Some((u64::try_from(*n).unwrap_or(u64::MAX), pos));
+                }
+            } else if attr.is_named("aligned") {
+                if let Some(AttributeArg::Int(n)) = attr.args.first() {
+                    self.pending_attr_align = Some(*n as u32);
+                }
+            }
+        }
         if declarator_scoped {
             if let Some(align) = attrs.get_alignment(self.types.biggest_alignment()) {
                 if align > 0 && align.is_power_of_two() {
@@ -2884,6 +2909,13 @@ pub(super) struct SpecifierAttrs {
     symbol_attrs: crate::parse::ast::SymbolAttrs,
     written: Vec<Attribute>,
     fn_type: FnTypeAttrs,
+    alignas: Option<u32>,
+    alignas_kw: Option<Position>,
+    attr_align: Option<u32>,
+    mode: Option<(String, Position)>,
+    vector_size: Option<(u64, Position)>,
+    transparent_union: Option<Position>,
+    packed: bool,
 }
 
 /// The attributes of a function *type* awaiting the declarator they belong

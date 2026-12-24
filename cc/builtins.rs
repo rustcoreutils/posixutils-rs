@@ -637,6 +637,7 @@ pub const SUPPORTED_BUILTINS: &[&str] = &[
     "__builtin___fprintf_chk",
     "__builtin___printf_chk",
     "__builtin___memcpy_chk",
+    "__builtin___mempcpy_chk",
     "__builtin___memmove_chk",
     "__builtin___memset_chk",
     "__builtin___stpcpy_chk",

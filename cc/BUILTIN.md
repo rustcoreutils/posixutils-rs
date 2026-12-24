@@ -42,7 +42,7 @@ Differences from gcc's answers:
 | `offsetof` | 1 | 0 | Tagged `BUILTIN` |
 | `__builtin_va_list` | 1 | 0 | It is a type, but listed |
 | `__c11_atomic_*`, `__builtin_flt_rounds` | 1 | 0 | clang builtins gcc lacks |
-| `__builtin___mempcpy_chk`, `__builtin___stpncpy_chk`, `__builtin___vsprintf_chk` | 0 | 1 | Work (glibc's fortified headers use them) but are not tagged |
+| `__builtin___stpncpy_chk`, `__builtin___vsprintf_chk` | 1 | 1 | Tagged and supported (glibc's fortified headers use them) |
 
 `-fno-builtin` does not change any answer.
 

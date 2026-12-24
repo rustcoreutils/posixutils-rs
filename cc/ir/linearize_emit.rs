@@ -3414,16 +3414,36 @@ impl<'a> super::linearize::Linearizer<'a> {
         let final_val = match op {
             AssignOp::Assign => rhs,
             _ => {
-                // Compound assignment - get current value and apply operation
+                // Compound assignment - get current value and apply operation.
+                // C17 6.3.1.1p2: a bit-field narrower than `int` promotes to
+                // `int` before the usual arithmetic conversions (e.g.
+                // `unsigned u7:7; u7 /= -1` divides as signed `int`).
                 let lhs = self.load_rmw_place(&place, target_typ);
-                // One helper owns the whole of C17 6.5.16.2p3's arithmetic,
-                // shared with the `_Atomic` lowering, which used to carry its
-                // own copy of these rules and disagree with this one.
+                let (eff_target_typ, lhs_conv) = match place.at {
+                    PlaceAt::Bitfield(_, bf, field_typ) => {
+                        let int_bits = self.types.value_bits(self.types.int_id).get();
+                        let promoted = if bf.bit_width < int_bits {
+                            self.types.int_id
+                        } else if bf.bit_width == int_bits {
+                            if self.types.is_unsigned(field_typ) {
+                                self.types.uint_id
+                            } else {
+                                self.types.int_id
+                            }
+                        } else {
+                            target_typ
+                        };
+                        let lhs = self.emit_convert(lhs, target_typ, promoted);
+                        (promoted, lhs)
+                    }
+                    _ => (target_typ, lhs),
+                };
                 let ca = CompoundAssign {
                     is_ptr_arith,
-                    ..CompoundAssign::new(op, target_typ, value_typ)
+                    ..CompoundAssign::new(op, eff_target_typ, value_typ)
                 };
-                self.compound_assign_value(&ca, lhs, rhs)
+                let res = self.compound_assign_value(&ca, lhs_conv, rhs);
+                self.emit_convert(res, eff_target_typ, target_typ)
             }
         };
 

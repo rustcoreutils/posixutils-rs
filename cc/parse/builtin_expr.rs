@@ -819,37 +819,35 @@ impl Parser<'_> {
                 Ok(Self::typed_expr(kind, self.types.int_id, token_pos))
             })()),
             crate::kw::BUILTIN_EXPECT => Some((|| {
-                // `__builtin_expect(expr, c)` is a branch-prediction hint, and
-                // c17 does not predict branches -- so its value is `expr`.
-                //
-                // The hint is still a function-like call, though, and its
-                // second argument is evaluated: gcc runs the side effects of
-                // `__builtin_expect(cond, z++)`. Dropping it on the floor,
-                // which is what this used to do, silently skipped them.
-                //
-                // A literal -- which is what `likely`/`unlikely` expand to
-                // almost everywhere -- has nothing to evaluate, so it is
-                // dropped as before rather than left as a dead operand in
-                // every hot path.
+                // `__builtin_expect(long expr, long c)` returns `long` (an
+                // rvalue, decaying arrays/functions and converting `expr` to
+                // `long`), and still evaluates `c` when it may have side effects.
                 self.expect_special(b'(')?;
                 let expr = self.parse_assignment_expr()?;
                 self.expect_special(b',')?;
                 let expected = self.parse_assignment_expr()?;
                 self.expect_special(b')')?;
-                if Self::is_literal_constant(&expected) {
-                    return Ok(expr);
-                }
-                let typ = expr.typ.unwrap_or(self.types.int_id);
+                self.check_register_array_decay(&expr);
+                let long_id = self.types.long_id;
                 let pos = expr.pos;
+                let cast_expr = Self::typed_expr(
+                    ExprKind::Cast {
+                        expr: Box::new(expr),
+                        cast_type: long_id,
+                    },
+                    long_id,
+                    pos,
+                );
+                if Self::is_literal_constant(&expected) {
+                    return Ok(cast_expr);
+                }
                 Ok(Self::typed_expr(
-                    ExprKind::Comma(vec![expected, expr]),
-                    typ,
+                    ExprKind::Comma(vec![expected, cast_expr]),
+                    long_id,
                     pos,
                 ))
             })()),
-            // `__builtin_expect_with_probability(expr, c, p)`: the hint with a
-            // probability, which has to be a constant in [0, 1]. Its value is
-            // `expr`, as for `__builtin_expect`.
+            // `__builtin_expect_with_probability(long expr, long c, double p)`
             crate::kw::BUILTIN_EXPECT_WITH_PROBABILITY => Some((|| {
                 self.expect_special(b'(')?;
                 let expr = self.parse_assignment_expr()?;
@@ -858,6 +856,7 @@ impl Parser<'_> {
                 self.expect_special(b',')?;
                 let probability = self.parse_assignment_expr()?;
                 self.expect_special(b')')?;
+                self.check_register_array_decay(&expr);
                 let in_range = crate::constexpr::eval_float(
                     &*self,
                     crate::constexpr::ConstScope::Standard,
@@ -871,14 +870,22 @@ impl Parser<'_> {
                         &gettext("probability must be a constant floating-point expression between 0 and 1"),
                     );
                 }
-                if Self::is_literal_constant(&expected) {
-                    return Ok(expr);
-                }
-                let typ = expr.typ.unwrap_or(self.types.int_id);
+                let long_id = self.types.long_id;
                 let pos = expr.pos;
+                let cast_expr = Self::typed_expr(
+                    ExprKind::Cast {
+                        expr: Box::new(expr),
+                        cast_type: long_id,
+                    },
+                    long_id,
+                    pos,
+                );
+                if Self::is_literal_constant(&expected) {
+                    return Ok(cast_expr);
+                }
                 Ok(Self::typed_expr(
-                    ExprKind::Comma(vec![expected, expr]),
-                    typ,
+                    ExprKind::Comma(vec![expected, cast_expr]),
+                    long_id,
                     pos,
                 ))
             })()),
@@ -1075,95 +1082,151 @@ impl Parser<'_> {
                     token_pos,
                 ))
             })()),
-            crate::kw::BUILTIN_OFFSETOF | crate::kw::OFFSETOF => Some((|| {
-                // __builtin_offsetof(type, member-designator)
-                // Returns the byte offset of a member within a struct/union
-                // member-designator can be .field or [index] chains
-                self.expect_special(b'(')?;
-                // Parse the type name
-                let type_id = self.parse_type_name()?;
-                self.expect_special(b',')?;
-                // Parse member-designator starting with field name (no dot prefix for first field)
-                // Subsequent components use .field or [index] syntax
-                let mut path = Vec::new();
-                // The indices that are not constants, by their place in
-                // `path`, where each stands as index 0.
-                let mut variable: Vec<(usize, Expr)> = Vec::new();
-                // Expect identifier for first member
-                let first_field = self.expect_identifier()?;
-                path.push(OffsetOfPath::Field(first_field));
-                // Parse subsequent designators
-                loop {
-                    if self.is_special(b'.') {
-                        self.advance();
-                        let field = self.expect_identifier()?;
-                        path.push(OffsetOfPath::Field(field));
-                    } else if self.is_special(b'[') {
-                        self.advance();
-                        let index_expr = self.parse_expression()?;
-                        let index_pos = index_expr.pos;
-                        self.expect_special(b']')?;
-                        if !index_expr.typ.is_some_and(|t| self.types.is_integer(t)) {
-                            return Err(ParseError::new(
-                                "array index in offsetof is not an integer",
-                                index_pos,
-                            ));
+            crate::kw::BUILTIN_OFFSETOF | crate::kw::OFFSETOF => {
+                Some((|| {
+                    // __builtin_offsetof(type, member-designator)
+                    // Returns the byte offset of a member within a struct/union
+                    // member-designator can be .field or [index] chains
+                    self.expect_special(b'(')?;
+                    // Parse the type name
+                    let type_id = self.parse_type_name()?;
+                    self.expect_special(b',')?;
+                    // Parse member-designator starting with field name (no dot prefix for first field)
+                    // Subsequent components use .field or [index] syntax
+                    let mut path = Vec::new();
+                    // The indices that are not constants, by their place in
+                    // `path`, where each stands as index 0.
+                    let mut variable: Vec<(usize, Expr)> = Vec::new();
+                    // Expect identifier for first member
+                    let first_field = self.expect_identifier()?;
+                    path.push(OffsetOfPath::Field(first_field));
+                    // Parse subsequent designators
+                    loop {
+                        if self.is_special(b'.') {
+                            self.advance();
+                            let field = self.expect_identifier()?;
+                            path.push(OffsetOfPath::Field(field));
+                        } else if self.is_special(b'[') {
+                            self.advance();
+                            let index_expr = self.parse_expression()?;
+                            let index_pos = index_expr.pos;
+                            self.expect_special(b']')?;
+                            if !index_expr.typ.is_some_and(|t| self.types.is_integer(t)) {
+                                return Err(ParseError::new(
+                                    "array index in offsetof is not an integer",
+                                    index_pos,
+                                ));
+                            }
+                            match self.eval_const_expr(&index_expr) {
+                                Some(index_val) => path.push(OffsetOfPath::Index(index_val as i64)),
+                                // A GNU extension: C17 7.19p3 makes the
+                                // designator one whose address is a constant.
+                                None => {
+                                    variable.push((path.len(), index_expr));
+                                    path.push(OffsetOfPath::Index(0));
+                                }
+                            }
+                        } else {
+                            break;
                         }
-                        match self.eval_const_expr(&index_expr) {
-                            Some(index_val) => path.push(OffsetOfPath::Index(index_val as i64)),
-                            // A GNU extension: C17 7.19p3 makes the
-                            // designator one whose address is a constant.
-                            None => {
-                                variable.push((path.len(), index_expr));
-                                path.push(OffsetOfPath::Index(0));
+                    }
+                    self.expect_special(b')')?;
+                    // C17 7.19p3: the member designator is one whose address
+                    // `&(t.member-designator)` is a constant -- so never a
+                    // bit-field.
+                    let mut current = type_id;
+                    let mut path_valid = true;
+                    // The element size each variable index scales by.
+                    let mut scales: Vec<(Expr, ByteSize)> = Vec::new();
+                    let mut variable = variable.into_iter().peekable();
+                    for (at, step) in path.iter().enumerate() {
+                        if let (OffsetOfPath::Index(_), Some(elem)) =
+                            (step, self.types.base_type(current))
+                        {
+                            if let Some((_, index)) = variable.next_if(|(place, _)| *place == at) {
+                                scales.push((index, self.types.byte_size(elem)));
                             }
                         }
-                    } else {
-                        break;
-                    }
-                }
-                self.expect_special(b')')?;
-                // C17 7.19p3: the member designator is one whose address
-                // `&(t.member-designator)` is a constant -- so never a
-                // bit-field.
-                let mut current = type_id;
-                // The element size each variable index scales by.
-                let mut scales: Vec<(Expr, ByteSize)> = Vec::new();
-                let mut variable = variable.into_iter().peekable();
-                for (at, step) in path.iter().enumerate() {
-                    if let (OffsetOfPath::Index(_), Some(elem)) =
-                        (step, self.types.base_type(current))
-                    {
-                        if let Some((_, index)) = variable.next_if(|(place, _)| *place == at) {
-                            scales.push((index, self.types.byte_size(elem)));
-                        }
-                    }
-                    current = match step {
-                        OffsetOfPath::Field(name) => match self.types.find_member(current, *name) {
-                            Some(m) if m.bit_width.is_some() => {
-                                diag::error_args(
+                        current = match step {
+                            OffsetOfPath::Field(name) => {
+                                let kind = self.types.kind(current);
+                                if !matches!(kind, TypeKind::Struct | TypeKind::Union) {
+                                    diag::error(
                                     token_pos,
-                                    "attempt to take address of bit-field structure member '{0}'",
-                                    &[self.idents.get_opt(*name).unwrap_or("")],
+                                    &gettext("request for member in something not a structure or union"),
                                 );
-                                break;
+                                    path_valid = false;
+                                    break;
+                                }
+                                if !self.types.is_composite_complete(current) {
+                                    let tname = self.types.format_type(current, Some(self.idents));
+                                    diag::error_args(
+                                        token_pos,
+                                        "invalid use of undefined type '{0}'",
+                                        &[&tname],
+                                    );
+                                    path_valid = false;
+                                    break;
+                                }
+                                match self.types.find_member(current, *name) {
+                                    Some(m) if m.bit_width.is_some() => {
+                                        diag::error_args(
+                                        token_pos,
+                                        "attempt to take address of bit-field structure member '{0}'",
+                                        &[self.idents.get_opt(*name).unwrap_or("")],
+                                    );
+                                        path_valid = false;
+                                        break;
+                                    }
+                                    Some(m) => m.typ,
+                                    None => {
+                                        let tname =
+                                            self.types.format_type(current, Some(self.idents));
+                                        let fname = self.idents.get_opt(*name).unwrap_or("");
+                                        diag::error_args(
+                                            token_pos,
+                                            "'{0}' has no member named '{1}'",
+                                            &[&tname, fname],
+                                        );
+                                        path_valid = false;
+                                        break;
+                                    }
+                                }
                             }
-                            Some(m) => m.typ,
-                            None => break,
-                        },
-                        OffsetOfPath::Index(_) => match self.types.base_type(current) {
-                            Some(elem) => elem,
-                            None => break,
-                        },
-                    };
-                }
-                let constant = Self::typed_expr(
-                    ExprKind::OffsetOf { type_id, path },
-                    self.types.ulong_id, // size_t is typically unsigned long
-                    token_pos,
-                );
-                Ok(self.offsetof_plus_variable_indices(constant, scales))
-            })()),
+                            OffsetOfPath::Index(_) => {
+                                if self.types.kind(current) != TypeKind::Array {
+                                    diag::error(
+                                    token_pos,
+                                    &gettext("subscripted value is neither array nor pointer nor vector"),
+                                );
+                                    path_valid = false;
+                                    break;
+                                }
+                                match self.types.base_type(current) {
+                                    Some(elem) => elem,
+                                    None => {
+                                        path_valid = false;
+                                        break;
+                                    }
+                                }
+                            }
+                        };
+                    }
+                    if !path_valid {
+                        return Ok(Self::typed_expr(
+                            ExprKind::IntLit(0),
+                            self.types.ulong_id,
+                            token_pos,
+                        ));
+                    }
+                    let constant = Self::typed_expr(
+                        ExprKind::OffsetOf { type_id, path },
+                        self.types.ulong_id, // size_t is typically unsigned long
+                        token_pos,
+                    );
+                    Ok(self.offsetof_plus_variable_indices(constant, scales))
+                })())
+            }
             // Atomic builtins (Clang __c11_atomic_* for C11 stdatomic.h)
             _ => None,
         }
@@ -1214,8 +1277,31 @@ impl Parser<'_> {
 
     /// `__c11_atomic_fetch_<op>(ptr, val, order)`: apply the operation and
     /// return the old value.  The result type is the pointed-to type.
+    /// Validate that `ptr` is a pointer to an object for a C11 atomic builtin.
+    fn check_c11_atomic_ptr(&mut self, ptr: &Expr, name: StringId, arg_index: usize) -> bool {
+        let Some(typ) = ptr.typ else {
+            return true;
+        };
+        let typ = self.decayed_type(typ);
+        let valid = self.types.kind(typ) == TypeKind::Pointer
+            && self.types.base_type(typ).is_some_and(|p| {
+                !matches!(self.types.kind(p), TypeKind::Void | TypeKind::Function)
+            });
+        if !valid {
+            let type_name = self.types.format_type(typ, Some(self.idents));
+            let name_s = self.idents.get_opt(name).unwrap_or("");
+            diag::error_args(
+                ptr.pos,
+                "operand type '{0}' is incompatible with argument {1} of '{2}'",
+                &[&type_name, &arg_index.to_string(), name_s],
+            );
+        }
+        valid
+    }
+
     fn parse_atomic_fetch_op(
         &mut self,
+        name_id: StringId,
         token_pos: Position,
         kind: fn(Box<Expr>, Box<Expr>, Box<Expr>) -> ExprKind,
     ) -> ParseResult<Expr> {
@@ -1226,8 +1312,10 @@ impl Parser<'_> {
         self.expect_special(b',')?;
         let order = self.parse_assignment_expr()?;
         self.expect_special(b')')?;
-        let ptr_type = ptr.typ.unwrap_or(self.types.void_ptr_id);
-        let result_type = self.types.base_type(ptr_type).unwrap_or(self.types.int_id);
+        let result_type = self.pointee_or_int(&ptr);
+        if !self.check_atomic_object(&ptr, name_id, true) {
+            return Ok(self.diagnosed_call(result_type, token_pos));
+        }
         Ok(Self::typed_expr(
             kind(Box::new(ptr), Box::new(val), Box::new(order)),
             result_type,
@@ -1249,6 +1337,9 @@ impl Parser<'_> {
                 self.expect_special(b',')?;
                 let val = self.parse_assignment_expr()?;
                 self.expect_special(b')')?;
+                if !self.check_c11_atomic_ptr(&ptr, name_id, 1) {
+                    return Ok(self.diagnosed_call(self.types.void_id, token_pos));
+                }
                 Ok(Self::typed_expr(
                     ExprKind::C11AtomicInit {
                         ptr: Box::new(ptr),
@@ -1265,9 +1356,10 @@ impl Parser<'_> {
                 self.expect_special(b',')?;
                 let order = self.parse_assignment_expr()?;
                 self.expect_special(b')')?;
-                // Result type is the pointed-to type
-                let ptr_type = ptr.typ.unwrap_or(self.types.void_ptr_id);
-                let result_type = self.types.base_type(ptr_type).unwrap_or(self.types.int_id);
+                let result_type = self.pointee_or_int(&ptr);
+                if !self.check_c11_atomic_ptr(&ptr, name_id, 1) {
+                    return Ok(self.diagnosed_call(result_type, token_pos));
+                }
                 Ok(Self::typed_expr(
                     ExprKind::C11AtomicLoad {
                         ptr: Box::new(ptr),
@@ -1286,6 +1378,9 @@ impl Parser<'_> {
                 self.expect_special(b',')?;
                 let order = self.parse_assignment_expr()?;
                 self.expect_special(b')')?;
+                if !self.check_c11_atomic_ptr(&ptr, name_id, 1) {
+                    return Ok(self.diagnosed_call(self.types.void_id, token_pos));
+                }
                 Ok(Self::typed_expr(
                     ExprKind::C11AtomicStore {
                         ptr: Box::new(ptr),
@@ -1305,9 +1400,10 @@ impl Parser<'_> {
                 self.expect_special(b',')?;
                 let order = self.parse_assignment_expr()?;
                 self.expect_special(b')')?;
-                // Result type is the pointed-to type
-                let ptr_type = ptr.typ.unwrap_or(self.types.void_ptr_id);
-                let result_type = self.types.base_type(ptr_type).unwrap_or(self.types.int_id);
+                let result_type = self.pointee_or_int(&ptr);
+                if !self.check_c11_atomic_ptr(&ptr, name_id, 1) {
+                    return Ok(self.diagnosed_call(result_type, token_pos));
+                }
                 Ok(Self::typed_expr(
                     ExprKind::C11AtomicExchange {
                         ptr: Box::new(ptr),
@@ -1331,6 +1427,11 @@ impl Parser<'_> {
                 self.expect_special(b',')?;
                 let fail_order = self.parse_assignment_expr()?;
                 self.expect_special(b')')?;
+                if !self.check_c11_atomic_ptr(&ptr, name_id, 1)
+                    || !self.check_c11_atomic_ptr(&expected, name_id, 2)
+                {
+                    return Ok(self.diagnosed_call(self.types.bool_id, token_pos));
+                }
                 // Returns bool (_Bool)
                 Ok(Self::typed_expr(
                     ExprKind::C11AtomicCompareExchangeStrong {
@@ -1358,6 +1459,11 @@ impl Parser<'_> {
                 self.expect_special(b',')?;
                 let fail_order = self.parse_assignment_expr()?;
                 self.expect_special(b')')?;
+                if !self.check_c11_atomic_ptr(&ptr, name_id, 1)
+                    || !self.check_c11_atomic_ptr(&expected, name_id, 2)
+                {
+                    return Ok(self.diagnosed_call(self.types.bool_id, token_pos));
+                }
                 // Returns bool (_Bool)
                 Ok(Self::typed_expr(
                     ExprKind::C11AtomicCompareExchangeWeak {
@@ -1371,31 +1477,31 @@ impl Parser<'_> {
                     token_pos,
                 ))
             })()),
-            crate::kw::C11_ATOMIC_FETCH_ADD => {
-                Some(self.parse_atomic_fetch_op(token_pos, |ptr, val, order| {
-                    ExprKind::C11AtomicFetchAdd { ptr, val, order }
-                }))
-            }
-            crate::kw::C11_ATOMIC_FETCH_SUB => {
-                Some(self.parse_atomic_fetch_op(token_pos, |ptr, val, order| {
-                    ExprKind::C11AtomicFetchSub { ptr, val, order }
-                }))
-            }
-            crate::kw::C11_ATOMIC_FETCH_AND => {
-                Some(self.parse_atomic_fetch_op(token_pos, |ptr, val, order| {
-                    ExprKind::C11AtomicFetchAnd { ptr, val, order }
-                }))
-            }
-            crate::kw::C11_ATOMIC_FETCH_OR => {
-                Some(self.parse_atomic_fetch_op(token_pos, |ptr, val, order| {
-                    ExprKind::C11AtomicFetchOr { ptr, val, order }
-                }))
-            }
-            crate::kw::C11_ATOMIC_FETCH_XOR => {
-                Some(self.parse_atomic_fetch_op(token_pos, |ptr, val, order| {
-                    ExprKind::C11AtomicFetchXor { ptr, val, order }
-                }))
-            }
+            crate::kw::C11_ATOMIC_FETCH_ADD => Some(self.parse_atomic_fetch_op(
+                name_id,
+                token_pos,
+                |ptr, val, order| ExprKind::C11AtomicFetchAdd { ptr, val, order },
+            )),
+            crate::kw::C11_ATOMIC_FETCH_SUB => Some(self.parse_atomic_fetch_op(
+                name_id,
+                token_pos,
+                |ptr, val, order| ExprKind::C11AtomicFetchSub { ptr, val, order },
+            )),
+            crate::kw::C11_ATOMIC_FETCH_AND => Some(self.parse_atomic_fetch_op(
+                name_id,
+                token_pos,
+                |ptr, val, order| ExprKind::C11AtomicFetchAnd { ptr, val, order },
+            )),
+            crate::kw::C11_ATOMIC_FETCH_OR => Some(self.parse_atomic_fetch_op(
+                name_id,
+                token_pos,
+                |ptr, val, order| ExprKind::C11AtomicFetchOr { ptr, val, order },
+            )),
+            crate::kw::C11_ATOMIC_FETCH_XOR => Some(self.parse_atomic_fetch_op(
+                name_id,
+                token_pos,
+                |ptr, val, order| ExprKind::C11AtomicFetchXor { ptr, val, order },
+            )),
             crate::kw::C11_ATOMIC_THREAD_FENCE => Some((|| {
                 // __c11_atomic_thread_fence(order) - memory fence
                 self.expect_special(b'(')?;
@@ -1667,7 +1773,7 @@ impl Parser<'_> {
                         fail_order,
                     }
                 };
-                Ok(Self::typed_expr(kind, self.types.int_id, token_pos))
+                Ok(Self::typed_expr(kind, self.types.bool_id, token_pos))
             })()),
             crate::kw::ATOMIC_TEST_AND_SET | crate::kw::ATOMIC_CLEAR => {
                 Some(self.parse_atomic_flag_op(name_id, token_pos))

@@ -1672,25 +1672,24 @@ impl Parser<'_> {
         if levels == 0 {
             return Vec::new();
         }
-        let ulong = Some(self.types.ulong_id);
         let mut dims: Vec<Expr> = (0..levels as u32)
-            .map(|level| Expr {
-                kind: ExprKind::VmObjectExtent(Box::new(expr.clone()), level),
-                typ: ulong,
-                pos: expr.pos,
-                bitfield_bits: None,
+            .map(|level| {
+                Expr::typed(
+                    ExprKind::VmObjectExtent(Box::new(expr.clone()), level),
+                    self.types.ulong_id,
+                    expr.pos,
+                )
             })
             .collect();
         if !matches!(expr.kind, ExprKind::Ident(_)) {
             let first = dims.remove(0);
             dims.insert(
                 0,
-                Expr {
-                    kind: ExprKind::Comma(vec![expr.clone(), first]),
-                    typ: ulong,
-                    pos: expr.pos,
-                    bitfield_bits: None,
-                },
+                Expr::typed(
+                    ExprKind::Comma(vec![expr.clone(), first]),
+                    self.types.ulong_id,
+                    expr.pos,
+                ),
             );
         }
         dims
@@ -1704,11 +1703,12 @@ impl Parser<'_> {
         let levels = *self.vm_typedefs.get(&sym)?;
         Some(
             (0..levels)
-                .map(|level| Expr {
-                    kind: ExprKind::VmTypedefExtent(sym, level),
-                    typ: Some(self.types.ulong_id),
-                    pos: self.current_pos(),
-                    bitfield_bits: None,
+                .map(|level| {
+                    Expr::typed(
+                        ExprKind::VmTypedefExtent(sym, level),
+                        self.types.ulong_id,
+                        self.current_pos(),
+                    )
                 })
                 .collect(),
         )

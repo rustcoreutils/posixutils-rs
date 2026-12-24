@@ -244,6 +244,17 @@ fn has_float_operand(env: &impl ConstEnv, left: &Expr, right: &Expr) -> bool {
 /// what makes arithmetic wrap where C wraps and a cast convert where C
 /// converts. See [`normalize`].
 pub(crate) fn eval(env: &impl ConstEnv, scope: ConstScope, expr: &Expr) -> Option<i128> {
+    if scope == ConstScope::Standard {
+        if expr.const_cache == crate::parse::ast::ConstCache::NonConst {
+            return None;
+        }
+        if let Some((value, overflowed)) = expr.const_cache.as_int() {
+            if overflowed {
+                note_overflow(scope);
+            }
+            return Some(value);
+        }
+    }
     Some(normalize(
         env.types(),
         expr.typ,

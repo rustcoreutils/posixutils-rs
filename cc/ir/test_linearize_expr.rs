@@ -1289,38 +1289,27 @@ fn test_vm_index_base_counts_a_deref_as_an_index_step() {
     let int_t = ctx.int_type();
     let sym = ctx.var("a", int_t);
 
-    let ident = || Expr {
-        kind: ExprKind::Ident(sym),
-        typ: Some(int_t),
-        pos: test_pos(),
-
-        bitfield_bits: None,
+    let ident = || Expr::typed(ExprKind::Ident(sym), int_t, test_pos());
+    let zero = || Box::new(Expr::typed(ExprKind::IntLit(0), int_t, test_pos()));
+    let index = |base: Expr| {
+        Expr::typed(
+            ExprKind::Index {
+                array: Box::new(base),
+                index: zero(),
+            },
+            int_t,
+            test_pos(),
+        )
     };
-    let zero = || {
-        Box::new(Expr {
-            kind: ExprKind::IntLit(0),
-            typ: Some(int_t),
-            pos: test_pos(),
-            bitfield_bits: None,
-        })
-    };
-    let index = |base: Expr| Expr {
-        kind: ExprKind::Index {
-            array: Box::new(base),
-            index: zero(),
-        },
-        typ: Some(int_t),
-        pos: test_pos(),
-        bitfield_bits: None,
-    };
-    let deref = |base: Expr| Expr {
-        kind: ExprKind::Unary {
-            op: UnaryOp::Deref,
-            operand: Box::new(base),
-        },
-        typ: Some(int_t),
-        pos: test_pos(),
-        bitfield_bits: None,
+    let deref = |base: Expr| {
+        Expr::typed(
+            ExprKind::Unary {
+                op: UnaryOp::Deref,
+                operand: Box::new(base),
+            },
+            int_t,
+            test_pos(),
+        )
     };
 
     // The object itself is depth 0.
@@ -1341,27 +1330,27 @@ fn test_vm_index_base_counts_a_deref_as_an_index_step() {
 
     // Anything else under the chain has no recorded extents, so the caller
     // must fall back to the compile-time size rather than guess.
-    let not_an_object = Expr {
-        kind: ExprKind::Unary {
+    let not_an_object = Expr::typed(
+        ExprKind::Unary {
             op: UnaryOp::Neg,
             operand: Box::new(ident()),
         },
-        typ: Some(int_t),
-        pos: test_pos(),
-        bitfield_bits: None,
-    };
+        int_t,
+        test_pos(),
+    );
     assert_eq!(not_an_object.vm_index_base(), None);
     assert_eq!(index(not_an_object).vm_index_base(), None);
 
     // `&` steps back out: `&a` is one step above `a`, and `&*a` is `a`.
-    let addr_of = |base: Expr| Expr {
-        kind: ExprKind::Unary {
-            op: UnaryOp::AddrOf,
-            operand: Box::new(base),
-        },
-        typ: Some(int_t),
-        pos: test_pos(),
-        bitfield_bits: None,
+    let addr_of = |base: Expr| {
+        Expr::typed(
+            ExprKind::Unary {
+                op: UnaryOp::AddrOf,
+                operand: Box::new(base),
+            },
+            int_t,
+            test_pos(),
+        )
     };
     assert_eq!(addr_of(ident()).vm_index_base(), Some((sym, -1)));
     assert_eq!(addr_of(deref(ident())).vm_index_base(), Some((sym, 0)));
@@ -1374,23 +1363,17 @@ fn test_vm_index_base_counts_a_deref_as_an_index_step() {
     // at the same depth as `p` -- from either side, and for `-` as well.
     // Without this, `(p + 2) - p` found no extents and divided by a
     // compile-time size of zero, which traps.
-    let two = || {
-        Box::new(Expr {
-            kind: ExprKind::IntLit(2),
-            typ: Some(int_t),
-            pos: test_pos(),
-            bitfield_bits: None,
-        })
-    };
-    let arith = |op, left: Expr, swap: bool| Expr {
-        kind: ExprKind::Binary {
-            op,
-            left: if swap { two() } else { Box::new(left.clone()) },
-            right: if swap { Box::new(left) } else { two() },
-        },
-        typ: Some(int_t),
-        pos: test_pos(),
-        bitfield_bits: None,
+    let two = || Box::new(Expr::typed(ExprKind::IntLit(2), int_t, test_pos()));
+    let arith = |op, left: Expr, swap: bool| {
+        Expr::typed(
+            ExprKind::Binary {
+                op,
+                left: if swap { two() } else { Box::new(left.clone()) },
+                right: if swap { Box::new(left) } else { two() },
+            },
+            int_t,
+            test_pos(),
+        )
     };
     assert_eq!(
         arith(BinaryOp::Add, ident(), false).vm_index_base(),

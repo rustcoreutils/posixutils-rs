@@ -70,7 +70,13 @@ impl<'a> Parser<'a> {
             let result_typ = right.typ.map(|t| self.lvalue_converted_type(t));
 
             // Build comma expression
-            let Expr { kind, typ, pos, .. } = expr;
+            let Expr {
+                kind,
+                typ,
+                pos,
+                const_cache,
+                ..
+            } = expr;
             expr = match kind {
                 ExprKind::Comma(mut exprs) => {
                     exprs.push(right);
@@ -79,6 +85,7 @@ impl<'a> Parser<'a> {
                         typ: result_typ,
                         pos,
                         bitfield_bits: None,
+                        const_cache: super::ast::ConstCache::NonConst,
                     }
                 }
                 other => Expr {
@@ -88,12 +95,14 @@ impl<'a> Parser<'a> {
                             typ,
                             pos,
                             bitfield_bits: None,
+                            const_cache,
                         },
                         right,
                     ]),
                     typ: result_typ,
                     pos,
                     bitfield_bits: None,
+                    const_cache: super::ast::ConstCache::NonConst,
                 },
             };
         }
@@ -977,8 +986,9 @@ impl<'a> Parser<'a> {
                 op_pos,
             );
             e.bitfield_bits = width;
-            let e = Self::typed_if(e, valid);
+            let mut e = Self::typed_if(e, valid);
             self.check_constant_overflow(&e, op_pos);
+            self.populate_const_cache(&mut e);
             return Ok(e);
         }
 
@@ -999,7 +1009,9 @@ impl<'a> Parser<'a> {
                 op_pos,
             );
             e.bitfield_bits = width;
-            return Ok(Self::typed_if(e, valid));
+            let mut e = Self::typed_if(e, valid);
+            self.populate_const_cache(&mut e);
+            return Ok(e);
         }
 
         if self.is_special(b'!') {
@@ -1017,7 +1029,9 @@ impl<'a> Parser<'a> {
                 self.types.int_id,
                 op_pos,
             );
-            return Ok(Self::typed_if(e, valid));
+            let mut e = Self::typed_if(e, valid);
+            self.populate_const_cache(&mut e);
+            return Ok(e);
         }
 
         // sizeof and _Alignof
@@ -1131,6 +1145,21 @@ impl<'a> Parser<'a> {
             return Ok(None);
         }
         self.advance(); // consume typeof's `)`
+                        // Only commit to the bare `sizeof(typeof(E))` fast path when `)` closes
+                        // `sizeof` immediately and is not followed by `{` (a compound literal
+                        // `(typeof(E)){...}`). Suffixes such as `sizeof(typeof(x) *)`,
+                        // `sizeof(typeof(c)[4])`, `sizeof(typeof(x) const)` belong to the
+                        // general type-name parser.
+        if !self.is_special(b')')
+            || self
+                .tokens
+                .get(self.pos + 1)
+                .is_some_and(|t| matches!(t.value, TokenValue::Special(c) if c == b'{' as u32))
+        {
+            self.pos = saved;
+            self.take_reverse_atomic_members(mark);
+            return Ok(None);
+        }
         Ok(Some(expr))
     }
 
@@ -2124,7 +2153,22 @@ impl<'a> Parser<'a> {
             typ: Some(typ),
             pos,
             bitfield_bits: None,
+            const_cache: super::ast::ConstCache::Unknown,
         }
+    }
+
+    /// Populate `e.const_cache` in O(1) using its already-cached children so
+    /// repeated constant-expression and overflow queries on deep spines stay
+    /// linear overall.
+    fn populate_const_cache(&self, e: &mut Expr) {
+        if !e.typ.is_some_and(|t| self.types.is_integer(t)) {
+            return;
+        }
+        e.const_cache = match crate::constexpr::eval_noting_overflow(self, ConstScope::Standard, e)
+        {
+            Some((value, overflowed)) => super::ast::ConstCache::from_value(value, overflowed),
+            None => super::ast::ConstCache::NonConst,
+        };
     }
 
     /// Create a typed binary expression, computing result type from operands
@@ -2136,28 +2180,15 @@ impl<'a> Parser<'a> {
         // A bit-field operand promotes before anything else looks at it
         // (C17 6.3.1.1p2), and that promotion is not derivable from the
         // operand's type alone -- the width lives on the member, not the type.
-        //
-        // Made explicit in the tree rather than only in the result type,
-        // because a comparison takes its signedness from its operands and not
-        // from its own `int` result: with the promotion left implicit,
-        // `b.u7 > -1` still compared unsigned and answered false.
         let left = self.promote_bitfield_operand(left);
         let right = self.promote_bitfield_operand(right);
 
         let left_type = left.typ.unwrap_or(self.types.int_id);
         let result_type = self.binary_result_type(op, left_type, &right);
 
-        // C17 6.7.2.1p10: a bit-field has a type of exactly its declared width,
-        // and 6.2.5p9 then reduces an unsigned result modulo 2^width. So
-        // `x.b << 32` with `unsigned long long b : 40` holding 0x100 is zero --
-        // every set bit shifts out of the 40-bit type.
-        //
-        // Which operators carry the width, and from where:
-        //   - the arithmetic and bitwise ones take the wider operand's width;
-        //   - a shift takes the **left** operand's alone (6.5.7p3 -- the right
-        //     operand's type never reaches the result);
-        //   - a comparison or a logical operator yields `int` and carries
-        //     nothing, which falls out of not asking.
+        // Bit-field precision narrowing applies only to integer (non-vector,
+        // non-floating) results whose combined operand precision is strictly
+        // narrower than `result_type`.
         let width = match op {
             BinaryOp::Add
             | BinaryOp::Sub
@@ -2170,7 +2201,7 @@ impl<'a> Parser<'a> {
             BinaryOp::Shl | BinaryOp::Shr => self.effective_bitfield_width(&left),
             _ => None,
         }
-        .filter(|_| !self.types.is_vector(result_type))
+        .filter(|_| self.types.is_integer(result_type) && !self.types.is_vector(result_type))
         .filter(|bits| *bits < self.types.value_bits(result_type).get());
 
         let pos = left.pos;
@@ -2184,13 +2215,14 @@ impl<'a> Parser<'a> {
             pos,
         );
         e.bitfield_bits = width;
-        let e = Self::typed_if(e, valid);
+        let mut e = Self::typed_if(e, valid);
         if matches!(
             op,
             BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div | BinaryOp::Mod
         ) {
             self.check_constant_overflow(&e, op_pos);
         }
+        self.populate_const_cache(&mut e);
         e
     }
 
@@ -2397,20 +2429,10 @@ impl<'a> Parser<'a> {
         }
     }
 
-    /// The usual arithmetic conversions (C17 6.3.1.8).
-    ///
-    /// The rules themselves live on the type table, because the linearizer and
-    /// the constant folder need the same answer and reach nothing else. This
-    /// was a second implementation of them, and the two had drifted: the table
-    /// compared widths where this one ranked by kind, so they disagreed about
-    /// `long` against `long long`. One of them had to go.
-    /// The width and declared type of the bit-field `e` names, if it names one.
     /// The bit-field width this expression's value is confined to, if any.
     ///
-    /// Either it names a bit-field member directly, or it is the result of an
-    /// operation on one and carries the width forward. Only widths *wider*
-    /// than `int` matter here: a narrower field promotes to `int`, which the
-    /// type already expresses, and `bitfield_promoted_type` handles it.
+    /// Only widths *wider* than `int` matter here: a narrower field promotes
+    /// to `int`, which the type already expresses.
     fn effective_bitfield_width(&mut self, e: &Expr) -> Option<u32> {
         if let Some(bits) = e.bitfield_bits {
             return Some(bits);
@@ -2421,60 +2443,61 @@ impl<'a> Parser<'a> {
         .then_some(bits)
     }
 
-    /// The width an operation's result is confined to.
-    ///
-    /// gcc takes the **wider** of the two operands -- `u40 * u33` reduces
-    /// modulo 2^40, and so does `u33 * u40` -- which also makes the operation
-    /// commutative, as it has to be. A plain operand contributes nothing, so
-    /// `u33 * 1ULL` stays 33 bits rather than widening to 64.
-    fn combined_bitfield_width(&mut self, left: &Expr, right: &Expr) -> Option<u32> {
-        match (
-            self.effective_bitfield_width(left),
-            self.effective_bitfield_width(right),
-        ) {
-            (Some(a), Some(b)) => Some(a.max(b)),
-            (Some(a), None) => Some(a),
-            (None, Some(b)) => Some(b),
-            (None, None) => None,
+    /// Effective precision of an integer operand for bit-field width
+    /// combination: a wide bit-field contributes its declared width, while a
+    /// plain integer operand contributes its full type width (so `u48 + u64`
+    /// widens to 64 bits rather than truncating to 48, matching gcc/clang).
+    fn operand_bit_width(&mut self, e: &Expr) -> u32 {
+        if let Some(bits) = self.effective_bitfield_width(e) {
+            bits
+        } else {
+            e.typ.map_or(32, |t| self.types.value_bits(t).get())
         }
     }
 
-    fn bitfield_of(&mut self, e: &Expr) -> Option<(u32, TypeId)> {
-        let (base_typ, member) = match &e.kind {
-            ExprKind::Member { expr, member } => (expr.typ?, *member),
-            ExprKind::Arrow { expr, member } => (self.types.base_type(expr.typ?)?, *member),
-            _ => return None,
-        };
-        let info = self.types.find_member(base_typ, member)?;
-        Some((info.bit_width?, info.typ))
+    /// The width a binary integer operation's result is confined to, if at
+    /// least one operand is a wide bit-field and neither operand widens the
+    /// computation to the full type width.
+    fn combined_bitfield_width(&mut self, left: &Expr, right: &Expr) -> Option<u32> {
+        let lw = self.effective_bitfield_width(left);
+        let rw = self.effective_bitfield_width(right);
+        if lw.is_none() && rw.is_none() {
+            return None;
+        }
+        Some(
+            self.operand_bit_width(left)
+                .max(self.operand_bit_width(right)),
+        )
     }
 
-    /// The type an operand contributes to an arithmetic expression.
-    ///
-    /// For anything but a bit-field this is just its own type. C17 6.3.1.1p2
-    /// promotes a bit-field the way it promotes a narrow integer: to `int` if
-    /// `int` can represent all its values, otherwise to `unsigned int`. What
-    /// makes it a separate question from `integer_promote` is that the width
-    /// is a property of the *member*, not of the type -- an `unsigned int f:7`
-    /// has type `unsigned int`, so asking the type alone answers "no change"
-    /// and `b.f - 2` comes out a huge unsigned value instead of -1.
-    ///
-    /// A field at least as wide as `int` is left alone, which covers both an
-    /// `unsigned int f:32` (which stays unsigned, since `int` cannot hold all
-    /// of it) and a `long long b:40` (whose declared type is already wider).
-    /// The integer promotions, for the operand of unary `-` or `~`.
-    ///
-    /// C17 6.5.3.3p3 and p4: both perform the integer promotions on their
-    /// operand, and the result has the promoted type. `-` and `~` had each
-    /// open-coded that as a `TypeKind` test for `_Bool`/`char`/`short`, which
-    /// is right as far as it goes and misses bit-fields entirely -- the width
-    /// is a property of the member, not of the type, so no test on `TypeKind`
-    /// can see it. `-v.u7 < 0` was false where C and gcc say true.
-    ///
-    /// Returns the operand, wrapped in a conversion if it needed one, together
-    /// with the promoted type. Going through `promote_bitfield_operand` keeps
-    /// the one rule in one place: the binary operators already use it, and two
-    /// copies of a promotion rule is how this went wrong to begin with.
+    /// The declared width and type of the bit-field `e` produces, if any —
+    /// including assignment, compound assignment, increment/decrement, and
+    /// comma expressions whose result has a bit-field's type (C17 6.3.1.1p2).
+    fn bitfield_of(&mut self, e: &Expr) -> Option<(u32, TypeId)> {
+        match &e.kind {
+            ExprKind::Member { expr, member } => {
+                let info = self.types.find_member(expr.typ?, *member)?;
+                Some((info.bit_width?, info.typ))
+            }
+            ExprKind::Arrow { expr, member } => {
+                let base = self.types.base_type(expr.typ?)?;
+                let info = self.types.find_member(base, *member)?;
+                Some((info.bit_width?, info.typ))
+            }
+            ExprKind::Assign { target, .. } => self.bitfield_of(target),
+            ExprKind::Unary {
+                op: UnaryOp::PreInc | UnaryOp::PreDec,
+                operand,
+            }
+            | ExprKind::PostInc(operand)
+            | ExprKind::PostDec(operand) => self.bitfield_of(operand),
+            ExprKind::Comma(exprs) => self.bitfield_of(exprs.last()?),
+            _ => None,
+        }
+    }
+
+    /// Apply the integer promotions to the operand of unary `+`, `-`, or `~`
+    /// (C17 6.5.3.3p2-p4), including bit-field promotion.
     fn promote_unary_operand(&mut self, operand: Expr) -> (Expr, TypeId) {
         // A vector is operated on lane by lane, with no promotion.
         if let Some(t) = operand.typ.filter(|&t| self.types.is_vector(t)) {
@@ -2699,10 +2722,11 @@ impl<'a> Parser<'a> {
                     self.types.types_compatible_qualified(*seen_typ, assoc_typ)
                 }) {
                     let _ = prev;
+                    let formatted = self.types.format_type(assoc_typ, Some(self.idents));
                     diag::error_args(
                         assoc_pos,
                         "_Generic selection has two associations with compatible type '{0}'",
-                        &[&self.types.get(assoc_typ).to_string()],
+                        &[&formatted],
                     );
                 } else {
                     seen.push((assoc_typ, assoc_pos));
@@ -2729,10 +2753,11 @@ impl<'a> Parser<'a> {
                 Ok(expr)
             }
             None => {
+                let formatted = self.types.format_type(selector, Some(self.idents));
                 diag::error_args(
                     token_pos,
                     "_Generic selector of type '{0}' is not compatible with any association",
-                    &[&self.types.get(selector).to_string()],
+                    &[&formatted],
                 );
                 // Recover with a typed zero so one bad selection does not
                 // cascade through the rest of the expression.
@@ -2856,7 +2881,11 @@ impl<'a> Parser<'a> {
                     // The symbol must exist (error if undeclared)
                     if let Some(symbol_id) = self.symbols.lookup_id(name_id, Namespace::Ordinary) {
                         let typ = self.symbols.get(symbol_id).typ;
-                        Ok(Self::typed_expr(ExprKind::Ident(symbol_id), typ, token_pos))
+                        let mut e = Self::typed_expr(ExprKind::Ident(symbol_id), typ, token_pos);
+                        if !self.symbols.get(symbol_id).is_enum_constant() {
+                            e.const_cache = super::ast::ConstCache::NonConst;
+                        }
+                        Ok(e)
                     } else if self.is_special(b'(')
                         && diag::permerror_accepted("implicit-function-declaration")
                     {

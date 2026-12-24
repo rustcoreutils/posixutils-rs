@@ -761,10 +761,63 @@ impl AssignOp {
 
 // Expressions
 
-/// An expression with type annotation
+/// Cached constant evaluation state for `ConstScope::Standard`, computed
+/// bottom-up as expression nodes are built so repeated overflow/truth queries
+/// on deep chains stay O(1) per node instead of O(n²).
 ///
-/// Every expression carries its computed type, filled in during type evaluation
-/// (after parsing, before linearization).
+/// Kept at 16 bytes / 8-byte alignment (covering all signed and unsigned
+/// 64-bit values) so `Expr` stays compact; 128-bit values outside 64 bits
+/// fall back to `Unknown` and evaluate on demand.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ConstCache {
+    /// Not yet evaluated (or non-integer / out-of-64-bit-range expression).
+    #[default]
+    Unknown,
+    /// Known not to be an integer constant in `ConstScope::Standard`.
+    NonConst,
+    /// Known signed 64-bit constant, no signed overflow.
+    Int(i64),
+    /// Known signed 64-bit constant, with signed overflow noted.
+    IntOverflow(i64),
+    /// Known unsigned 64-bit constant (`> i64::MAX`), no signed overflow.
+    UInt(u64),
+    /// Known unsigned 64-bit constant (`> i64::MAX`), with signed overflow noted.
+    UIntOverflow(u64),
+}
+
+impl ConstCache {
+    /// Encode a constant value and overflow flag into the compact cache.
+    pub fn from_value(value: i128, overflowed: bool) -> Self {
+        if let Ok(v) = i64::try_from(value) {
+            if overflowed {
+                Self::IntOverflow(v)
+            } else {
+                Self::Int(v)
+            }
+        } else if let Ok(v) = u64::try_from(value) {
+            if overflowed {
+                Self::UIntOverflow(v)
+            } else {
+                Self::UInt(v)
+            }
+        } else {
+            Self::Unknown
+        }
+    }
+
+    /// Decode a cached integer value and its overflow flag, if present.
+    pub fn as_int(self) -> Option<(i128, bool)> {
+        match self {
+            Self::Int(v) => Some((i128::from(v), false)),
+            Self::IntOverflow(v) => Some((i128::from(v), true)),
+            Self::UInt(v) => Some((i128::from(v), false)),
+            Self::UIntOverflow(v) => Some((i128::from(v), true)),
+            Self::Unknown | Self::NonConst => None,
+        }
+    }
+}
+
+/// An expression in the AST.
 #[derive(Debug, Clone)]
 pub struct Expr {
     /// The expression kind/variant
@@ -776,21 +829,9 @@ pub struct Expr {
     pub pos: Position,
     /// For an expression whose value is a bit-field wider than `int`: the
     /// field's declared width in bits.
-    ///
-    /// C17 6.7.2.1p10 says a bit-field "is interpreted as having a signed or
-    /// unsigned integer type consisting of the specified number of bits", so
-    /// arithmetic on `unsigned long long b : 40` is carried out at 40 bits and
-    /// `x.b << 32` with `x.b == 0x100` is zero. 6.2.5p9 then requires the
-    /// unsigned result to be reduced modulo 2^40.
-    ///
-    /// This rides *beside* the type rather than in it, deliberately. `sizeof`
-    /// must stay 8 — gcc agrees — so this is a precision, not a size, and a
-    /// `TypeId` that answered 40 to `size_bits` would be wrong everywhere the
-    /// ABI, DWARF and the backends look at it. A field narrower than `int`
-    /// needs nothing here: it *promotes* to `int`, which the type can express.
-    ///
-    /// `None` for everything that is not one, which is almost everything.
     pub bitfield_bits: Option<u32>,
+    /// Bottom-up integer constant cache for `ConstScope::Standard`.
+    pub const_cache: ConstCache,
 }
 
 impl Expr {
@@ -812,6 +853,7 @@ impl Expr {
             typ: None,
             pos,
             bitfield_bits: None,
+            const_cache: ConstCache::Unknown,
         }
     }
 
@@ -822,6 +864,7 @@ impl Expr {
             typ: Some(typ),
             pos,
             bitfield_bits: None,
+            const_cache: ConstCache::Unknown,
         }
     }
 
@@ -833,6 +876,7 @@ impl Expr {
             typ: None,
             pos: Position::default(),
             bitfield_bits: None,
+            const_cache: ConstCache::Unknown,
         }
     }
 
@@ -844,6 +888,7 @@ impl Expr {
             typ: Some(typ),
             pos: Position::default(),
             bitfield_bits: None,
+            const_cache: ConstCache::Unknown,
         }
     }
 }

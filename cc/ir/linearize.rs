@@ -5186,6 +5186,9 @@ impl<'a> Linearizer<'a> {
         match expr.bitfield_bits {
             Some(bits) => {
                 let typ = self.expr_type(expr);
+                if !self.types.is_integer(typ) {
+                    return value;
+                }
                 self.narrow_to_bitfield(value, bits, typ)
             }
             None => value,

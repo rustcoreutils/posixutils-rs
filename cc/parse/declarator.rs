@@ -932,7 +932,7 @@ impl Parser<'_> {
             target = next;
         }
         if target != adjusted_typ {
-            let want = self.types.variable_array_levels(target);
+            let want = self.types.total_vm_variable_levels(target);
             let skip = vla_sizes.len().saturating_sub(want);
             (vla_sizes[skip..].to_vec(), vla_sizes[..skip].to_vec())
         } else {

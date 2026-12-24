@@ -1994,6 +1994,36 @@ impl TypeTable {
         levels
     }
 
+    /// Count all `ArrayExtent::Variable` array levels reachable along `id`'s
+    /// alternating `Array`/`Pointer` chain (e.g. `2` for `int (*p[n])[m]`,
+    /// `1` for `int (*a[3])[n]` and `int (**p)[n]`).
+    pub fn total_vm_variable_levels(&self, id: TypeId) -> usize {
+        let mut total = 0;
+        let mut cur = id;
+        loop {
+            match self.kind(cur) {
+                TypeKind::Array => {
+                    let typ = self.get(cur);
+                    if typ.extent == ArrayExtent::Variable {
+                        total += 1;
+                    }
+                    let Some(base) = typ.base else {
+                        break;
+                    };
+                    cur = base;
+                }
+                TypeKind::Pointer => {
+                    let Some(base) = self.get(cur).base else {
+                        break;
+                    };
+                    cur = base;
+                }
+                _ => break,
+            }
+        }
+        total
+    }
+
     // The two below are read by `parse::test_parser` and by nothing in the
     // compiler, which reaches a signature through `Type::func_params` and
     // `Type::variadic` directly. They stay gated so that stays visible.

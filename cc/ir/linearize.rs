@@ -3818,33 +3818,6 @@ impl<'a> Linearizer<'a> {
         self.emit_const(i128::from(elem_size.get()), self.types.long_id)
     }
 
-    /// Count all `ArrayExtent::Variable` array levels reachable along `typ`'s
-    /// alternating `Array`/`Pointer` chain.
-    fn total_vm_variable_levels(&self, mut cur: TypeId) -> usize {
-        let mut total = 0;
-        loop {
-            match self.types.kind(cur) {
-                TypeKind::Array => {
-                    if self.types.array_extent(cur) == ArrayExtent::Variable {
-                        total += 1;
-                    }
-                    let Some(next) = self.types.base_type(cur) else {
-                        break;
-                    };
-                    cur = next;
-                }
-                TypeKind::Pointer => {
-                    let Some(next) = self.types.base_type(cur) else {
-                        break;
-                    };
-                    cur = next;
-                }
-                _ => break,
-            }
-        }
-        total
-    }
-
     /// Record all contiguous array dimension groups along a variably modified
     /// type `typ`, evaluating every run-time size expression in `vm_exprs`
     /// outermost-first into hidden locals so they survive SSA.
@@ -3868,6 +3841,7 @@ impl<'a> Linearizer<'a> {
         // Should variable levels outnumber the expressions supplied, the ones
         // given belong to the innermost levels.
         let mut unsupplied = self
+            .types
             .total_vm_variable_levels(typ)
             .saturating_sub(vm_exprs.len());
 
@@ -7366,32 +7340,44 @@ impl<'a> Linearizer<'a> {
 
     /// One extent of an object expression's type, read from the hidden
     /// locals its object's declaration stored: that of its `level`-th
-    /// variable array level, which is how
-    /// [`crate::parse::ast::vm_extent_count`] counts them.
+    /// variable array level across alternating array/pointer layers, which is
+    /// how [`crate::parse::ast::vm_extent_count`] counts them.
     fn linearize_vm_object_extent(&mut self, object: &Expr, level: u32) -> PseudoId {
-        let mut cur = self.expr_type(object);
-        while self.types.kind(cur) == TypeKind::Pointer {
-            let Some(next) = self.types.base_type(cur) else {
-                break;
-            };
-            cur = next;
-        }
-        let mut variable_at = Vec::new();
-        while self.types.kind(cur) == TypeKind::Array {
-            variable_at.push(self.types.array_extent(cur) == ArrayExtent::Variable);
-            cur = self.types.base_type(cur).unwrap_or(self.types.int_id);
-        }
-        let position = variable_at
-            .iter()
-            .enumerate()
-            .filter(|(_, is_variable)| **is_variable)
-            .nth(level as usize)
-            .map(|(i, _)| i);
-        let dim = position.and_then(|i| {
-            self.vm_type_extents(object)
-                .and_then(|(dims, _)| dims.get(i).copied())
-        });
+        let dim = self.vm_object_variable_dim(object, level as usize);
         self.load_vm_extent(dim)
+    }
+
+    fn vm_object_variable_dim(&self, object: &Expr, target_var_idx: usize) -> Option<VmDim> {
+        let (symbol_id, base_depth) = object.vm_index_base(self.types, &|sym| {
+            self.locals
+                .get(&sym)
+                .is_some_and(|info| !info.vm_groups.is_empty())
+        })?;
+        let info = self.locals.get(&symbol_id)?;
+        let mut cur = self.expr_type(object);
+        let mut depth = base_depth;
+        let mut seen = 0usize;
+        loop {
+            match self.types.kind(cur) {
+                TypeKind::Pointer => {
+                    cur = self.types.base_type(cur)?;
+                    depth += 1;
+                }
+                TypeKind::Array => {
+                    if self.types.array_extent(cur) == ArrayExtent::Variable {
+                        if seen == target_var_idx {
+                            return Self::vm_dims_at(info, depth)
+                                .and_then(|(dims, _)| dims.first().copied());
+                        }
+                        seen += 1;
+                    }
+                    cur = self.types.base_type(cur)?;
+                    depth += 1;
+                }
+                _ => break,
+            }
+        }
+        None
     }
 
     /// Read back an extent recorded by `record_vm_extents`.

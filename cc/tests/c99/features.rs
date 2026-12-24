@@ -1677,9 +1677,51 @@ __attribute__((noinline)) static int test_fixed_array_of_ptr_to_vla(void) {
     return 0;
 }
 
+__attribute__((noinline)) static int test_nested_vm_param(int n, int k, int m, int (*p[n][k])[m]) {
+    if (sizeof(*p) != (size_t)k * sizeof(void *)) return 1;
+    if (sizeof(***p) != (size_t)m * sizeof(int)) return 2;
+    if ((char *)(p + 1) - (char *)p != (ptrdiff_t)((size_t)k * sizeof(void *))) return 3;
+    int row[5] = {10, 20, 30, 40, 50};
+    p[0][1] = &row;
+    if ((*p[0][1])[4] != 50) return 4;
+    return 0;
+}
+
+__attribute__((noinline)) static int test_nested_vm_sizeof_typeof_and_cast(void) {
+    side_effects = 0;
+    size_t sz = sizeof(int (*[next_dim(2)])[next_dim(3)]);
+    if (side_effects != 5) return 1;
+    if (sz != 2 * sizeof(void *)) return 2;
+
+    /* Fixed-size outer array of pointers to VLA is not a VLA: constant sizeof. */
+    size_t fixed_sz = sizeof(int (*[3])[next_dim(4)]);
+    if (fixed_sz != 3 * sizeof(void *)) return 3;
+
+    /* typeof on multi-group VLA preserves both outer and inner extents. */
+    int n = 2, m = 3;
+    int (*p[n])[m];
+    typeof(p) q;
+    if (sizeof q != 2 * sizeof(void *)) return 4;
+    if (sizeof **q != 3 * sizeof(int)) return 5;
+
+    /* typeof on fixed array of pointers to VLA preserves inner VLA extent. */
+    int (*a[3])[m];
+    typeof(a) b;
+    if (sizeof b != 3 * sizeof(void *)) return 6;
+    if (sizeof **b != 3 * sizeof(int)) return 7;
+
+    /* Qualifier cast through a multi-group VM pointer preserves extents. */
+    int (*row_arr[2][3])[5];
+    int (*(*const cp)[3])[5] = (int (*(*const)[3])[5])row_arr;
+    if ((char *)(cp + 1) - (char *)cp != (ptrdiff_t)(3 * sizeof(void *))) return 8;
+
+    return test_nested_vm_param(2, 3, 5, row_arr);
+}
+
 int main(void) {
     if (test_vla_of_ptr_to_vla() != 0) return 1;
     if (test_fixed_array_of_ptr_to_vla() != 0) return 2;
+    if (test_nested_vm_sizeof_typeof_and_cast() != 0) return 3;
     return 0;
 }
 "#;

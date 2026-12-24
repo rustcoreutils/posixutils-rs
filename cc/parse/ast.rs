@@ -1781,29 +1781,25 @@ pub fn sizeof_type_is_runtime(types: &TypeTable, typ: TypeId, dims: &[Expr]) -> 
     !dims.is_empty()
         && types.kind(typ) == TypeKind::Array
         && !types.is_incomplete_array(typ)
-        && types.variable_array_levels(typ) == dims.len()
+        && types.variable_array_levels(typ) > 0
+        && types.total_vm_variable_levels(typ) == dims.len()
 }
 
 /// How many variable extents the type of `expr` has, counted as a
-/// declarator's size expressions count them: an array's variable levels, or
-/// a pointer's pointee's. Zero unless `expr` is rooted in an object -- or a
-/// type-name's value ([`ExprKind::VmTypeName`]) -- declared variably
-/// modified, since the extents' values are recorded with that declaration
-/// and an expression reached any other way has nowhere to read them from.
+/// declarator's size expressions count them: every variable array level along
+/// `expr`'s alternating array/pointer chain. Zero unless `expr` is rooted in
+/// an object -- or a type-name's value ([`ExprKind::VmTypeName`]) -- declared
+/// variably modified, since the extents' values are recorded with that
+/// declaration and an expression reached any other way has nowhere to read
+/// them from.
 ///
 /// `typeof(expr)` names this many extents, and `sizeof` evaluates an operand
 /// of array type that has any.
 pub(crate) fn vm_extent_count(types: &TypeTable, symbols: &SymbolTable, expr: &Expr) -> usize {
-    let Some(mut cur) = expr.typ else {
+    let Some(cur) = expr.typ else {
         return 0;
     };
-    while types.kind(cur) == TypeKind::Pointer {
-        let Some(next) = types.base_type(cur) else {
-            return 0;
-        };
-        cur = next;
-    }
-    let levels = types.variable_array_levels(cur);
+    let levels = types.total_vm_variable_levels(cur);
     let declared_vm = expr
         .vm_index_base(types, &|root| symbols.get(root).array_is_variably_modified)
         .is_some();
@@ -2732,11 +2728,7 @@ impl Expr {
                     // Only propagate through a cast whose target type is still
                     // variably modified (e.g. qualifier casts); casting to a
                     // non-VM pointer such as `int *` drops the VM extents.
-                    let mut target = *cast_type;
-                    while types.kind(target) == TypeKind::Pointer {
-                        target = types.base_type(target)?;
-                    }
-                    if types.variable_array_levels(target) > 0 {
+                    if types.total_vm_variable_levels(*cast_type) > 0 {
                         cur = expr;
                     } else {
                         return None;

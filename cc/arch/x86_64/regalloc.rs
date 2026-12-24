@@ -1472,9 +1472,7 @@ impl RegAlloc {
         if win64 {
             self.win64_xmm_saves = self.win64_xmm_to_save(func);
         }
-        if crate::arch::regalloc::verify_enabled() {
-            self.verify(func, &constraint_points, &call_positions);
-        }
+        self.verify(func, &constraint_points, &call_positions);
 
         crate::arch::regalloc::LocationMap::from(self.locations.clone())
     }

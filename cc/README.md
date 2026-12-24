@@ -23,8 +23,8 @@ Build: `cargo build && cargo build --release`
 
 Testing (compiler subset): `cargo test --release -p posixutils-cc`.  Run it
 alone (or with `-- --test-threads=1` on busy machines) so concurrent test runs
-do not starve heavy tests.  Set `C17_VERIFY_REGALLOC=1` (or run a debug build)
-to enable `RegAlloc::verify()` on every compiled function.
+do not starve heavy tests.  `RegAlloc::verify()` runs unconditionally on every
+compiled function in all builds.
 
 Debugging, via stdio:
 ```
@@ -60,7 +60,7 @@ algorithms and contracts live:
 | `ir/memloc.rs`, `ir/loadfwd.rs` | Memory analysis: what an access addresses, what may alias, and what a location holds at a point |
 | `abi/` | Calling-convention classification (System V AMD64, Microsoft x64, AAPCS64) |
 | `arch/regalloc.rs` | Shared register allocation: liveness, chordal graph coloring, local lifetimes and slot sharing, spill slots |
-| `arch/regalloc/verify.rs` | The allocation verifier: in debug builds (or release with `C17_VERIFY_REGALLOC=1`), each function's assignment is checked against exact liveness -- no two live values in one register or on one stack byte -- and an internal compiler error names the pair |
+| `arch/regalloc/verify.rs` | The allocation verifier: runs on every compiled function in all builds, checking each function's assignment against exact liveness -- no two live values in one register or on one stack byte -- and an internal compiler error names the pair |
 | `arch/x86_64/`, `arch/aarch64/` | Code generators: instruction selection, frames, calls, inline asm |
 
 ## Debugging

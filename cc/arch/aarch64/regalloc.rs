@@ -1771,9 +1771,7 @@ impl RegAlloc {
         // In register order, so the prologue saves them in pairs as gcc
         // does: `stp d8, d9`.
         self.used_callee_saved_fp.sort();
-        if crate::arch::regalloc::verify_enabled() {
-            self.verify(func, types, &constraint_points, &call_positions);
-        }
+        self.verify(func, types, &constraint_points, &call_positions);
 
         crate::arch::regalloc::LocationMap::from(self.locations.clone())
     }

@@ -1572,6 +1572,7 @@ impl X86_64CodeGen {
                 });
             } else {
                 self.emit_move(*src, Reg::Rax, ret_size);
+                self.extend_narrow_int_reg(Reg::Rax, ret_typ, types);
             }
         }
     }

@@ -1662,6 +1662,7 @@ impl Aarch64CodeGen {
                 self.emit_fp_move(src, VReg::V0, insn.typ, ret_size, types);
             } else {
                 self.emit_move(src, Reg::X0, ret_size);
+                self.extend_narrow_int_reg(Reg::X0, insn.typ, types);
             }
         }
 

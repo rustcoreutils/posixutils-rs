@@ -640,7 +640,9 @@ impl Aarch64CodeGen {
                     int_arg_idx = int_arg_regs.len();
                 }
             } else if int_arg_idx < int_arg_regs.len() {
-                self.emit_move(arg, int_arg_regs[int_arg_idx], arg_size);
+                let dst = int_arg_regs[int_arg_idx];
+                self.emit_move(arg, dst, arg_size);
+                self.extend_narrow_int_reg(dst, arg_type, types);
                 int_arg_idx += 1;
             } else {
                 stack_args_info.push(StackArg {
@@ -1136,11 +1138,17 @@ impl Aarch64CodeGen {
         }
     }
 
-    /// Extend a narrow (<32-bit) scalar integer return value in `w0` to 32
-    /// bits according to its C type's signedness. AAPCS64 leaves upper bits of
-    /// `w0` unspecified for narrow integer returns from foreign callees (A64-1).
-    fn extend_narrow_return_x0(&mut self, insn: &Instruction, types: &TypeTable) {
-        let Some(ty) = insn.typ else {
+    /// Extend a narrow (<32-bit) scalar integer in `reg` to 32 bits according
+    /// to its C type's signedness. Used at ABI boundaries (call arguments,
+    /// return values, and call results) so narrow `++`/`--`, 128-bit
+    /// truncations, and foreign callees never leave dirty upper bits.
+    pub(super) fn extend_narrow_int_reg(
+        &mut self,
+        reg: Reg,
+        ty: Option<crate::types::TypeId>,
+        types: &TypeTable,
+    ) {
+        let Some(ty) = ty else {
             return;
         };
         if matches!(types.kind(ty), TypeKind::Struct | TypeKind::Union)
@@ -1157,23 +1165,23 @@ impl Aarch64CodeGen {
         self.push_lir(match (bits.get(), signed) {
             (1..=8, true) => Aarch64Inst::Sxtb {
                 dst_size: OperandSize::B32,
-                src: Reg::X0,
-                dst: Reg::X0,
+                src: reg,
+                dst: reg,
             },
-            (1..=8, false) => Aarch64Inst::Uxtb {
-                src: Reg::X0,
-                dst: Reg::X0,
-            },
+            (1..=8, false) => Aarch64Inst::Uxtb { src: reg, dst: reg },
             (_, true) => Aarch64Inst::Sxth {
                 dst_size: OperandSize::B32,
-                src: Reg::X0,
-                dst: Reg::X0,
+                src: reg,
+                dst: reg,
             },
-            (_, false) => Aarch64Inst::Uxth {
-                src: Reg::X0,
-                dst: Reg::X0,
-            },
+            (_, false) => Aarch64Inst::Uxth { src: reg, dst: reg },
         });
+    }
+
+    /// Extend a narrow (<32-bit) scalar integer return value in `w0` to 32
+    /// bits according to its C type's signedness.
+    fn extend_narrow_return_x0(&mut self, insn: &Instruction, types: &TypeTable) {
+        self.extend_narrow_int_reg(Reg::X0, insn.typ, types);
     }
 
     /// Handle call return value using ABI classification.

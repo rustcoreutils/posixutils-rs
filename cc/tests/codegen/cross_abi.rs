@@ -611,3 +611,66 @@ int main(void) {
     crate::common::interop_host("sysv_call5_11_host", &callee, &caller);
     crate::common::interop_aarch64("sysv_call5_11_a64", &callee, &caller);
 }
+
+/// Narrow integer extension at ABI boundaries against clang `-O2` (which
+/// relies on callers extending narrow arguments and callees extending narrow
+/// returns):
+/// - Same-width opposite-signedness prototyped arguments (`signed char` to
+///   `unsigned char`, `short` to `unsigned short`, `unsigned char` to
+///   `signed char`).
+/// - Narrow `++`/`--` results passed to a callee or returned (`c++` wrapping
+///   255 -> 0, 127 -> -128, 0 -> 65535).
+/// - 128-bit truncation to a narrow signed integer passed to a callee.
+#[test]
+fn codegen_narrow_integer_extension_across_calls_and_returns() {
+    let decls = r#"
+int look_u8(unsigned char c);
+int look_u16(unsigned short c);
+int take_s8(signed char c);
+unsigned char inc_ret_u8(unsigned char c);
+signed char inc_ret_s8(signed char c);
+unsigned short dec_ret_u16(unsigned short s);
+"#;
+    let callee = format!(
+        "{decls}\n{}",
+        r#"
+static int tab[256] = { [0] = 7, [255] = 42 };
+int look_u8(unsigned char c) { return tab[c]; }
+int look_u16(unsigned short c) { return c == 0xFFFF ? 1 : (int)c; }
+int take_s8(signed char c) { return c; }
+unsigned char inc_ret_u8(unsigned char c) { c++; return c; }
+signed char inc_ret_s8(signed char c) { c++; return c; }
+unsigned short dec_ret_u16(unsigned short s) { s--; return s; }
+"#
+    );
+    let caller = format!(
+        "{decls}\n{}",
+        r#"
+__attribute__((noinline)) int call_inc_u8(unsigned char c) { c++; return look_u8(c); }
+__attribute__((noinline)) int call_inc_s8(signed char c) { c++; return take_s8(c); }
+__attribute__((noinline)) int call_dec_u16(unsigned short s) { s--; return look_u16(s); }
+__attribute__((noinline)) int call_trunc_i128(__int128 x) { return take_s8((signed char)x); }
+
+int main(void) {
+    volatile signed char sc = -1;
+    volatile short ss = -1;
+    volatile unsigned char uc = 255;
+    volatile char buf[2] = { (char)0xFF, 0 };
+    if (look_u8(sc) != 42) return 1;
+    if (look_u16(ss) != 1) return 2;
+    if (look_u8(buf[0]) != 42) return 3;
+    if (take_s8(uc) != -1) return 4;
+    if (call_inc_u8(255) != 7) return 5;
+    if (call_inc_s8(127) != -128) return 6;
+    if (call_dec_u16(0) != 1) return 7;
+    if (call_trunc_i128((__int128)-1) != -1) return 8;
+    if ((int)inc_ret_u8(255) != 0) return 9;
+    if ((int)inc_ret_s8(127) != -128) return 10;
+    if ((int)dec_ret_u16(0) != 65535) return 11;
+    return 0;
+}
+"#
+    );
+    crate::common::interop_host("narrow_ext_host", &callee, &caller);
+    crate::common::interop_aarch64("narrow_ext_a64", &callee, &caller);
+}

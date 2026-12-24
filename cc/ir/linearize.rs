@@ -5033,59 +5033,19 @@ impl<'a> Linearizer<'a> {
         }
         let mut val = self.linearize_expr(a);
 
-        // Implicit argument conversion when actual type differs from
-        // formal parameter type. Covers:
-        // - Integer widening: int→long (sign/zero extend)
-        // - FP widening/narrowing: float↔double↔long double
-        // - Int→FP: uint32_t→double (e.g., log10(uint32_t_val))
-        // - FP→Int: rare but legal
+        // Implicit argument conversion per C17 6.5.2.2p7: every prototyped
+        // scalar argument is converted as if by assignment to the parameter
+        // type, and the recorded argument type always becomes `param_type` so
+        // same-width opposite-signedness narrow integers (e.g. `signed char`
+        // passed to `unsigned char`) are extended by the parameter's
+        // signedness rather than the argument's.
         if let Some(param_type) = param {
-            // Compared only between two integers or two floating types; an
-            // aggregate may have no value width at all.
-            let arg_size = self.types.checked_value_bits(arg_type);
-            let param_size = self.types.checked_value_bits(param_type);
-            let arg_is_int = self.types.is_integer(arg_type);
-            let param_is_int = self.types.is_integer(param_type);
-            let arg_is_fp = self.types.is_float(arg_type);
-            let param_is_fp = self.types.is_float(param_type);
-            let arg_is_ptr = self.types.kind(arg_type) == TypeKind::Pointer;
-            let param_is_ptr = self.types.kind(param_type) == TypeKind::Pointer;
-
-            let needs_convert =
-                // Integer widening (int→long, long→__int128, ...),
-                // decided by the two sizes alone: nothing about it
-                // stops at 64 bits.
-                (arg_is_int && param_is_int && arg_size < param_size)
-                // Integer narrowing (long→int, int→char, ...).
-                // The callee reads only the parameter's own bytes,
-                // but the ABI places the argument by the
-                // *parameter's* type: Apple arm64 stacks a `char`
-                // in one byte, so `f(..., 'a')` recorded as `int`
-                // took four and moved every later argument.
-                || (arg_is_int && param_is_int && arg_size > param_size)
-                // Integer ↔ pointer conversion (e.g. `int` passed to `void *`
-                // must sign-extend as assignment does, C17 6.5.2.2p7).
-                || (arg_is_int && param_is_ptr)
-                || (arg_is_ptr && param_is_int)
-                // FP format mismatch (float→double, long double→double,
-                // etc.). The format, not the size: x86-64's `long double`
-                // and `_Float128` are both sixteen bytes, and a `long
-                // double` handed unconverted to a `_Float128` parameter
-                // arrived as its x87 bytes, on the stack, where the callee
-                // read %xmm0.
-                || (arg_is_fp
-                    && param_is_fp
-                    && self.types.fp_format(arg_type) != self.types.fp_format(param_type))
-                // Integer to FP (uint32_t→double, int→float, etc.)
-                || (arg_is_int && param_is_fp)
-                // FP to integer (rare but legal)
-                || (arg_is_fp && param_is_int)
-                // To `_Bool`, whose conversion is `!= 0` and not
-                // a truncation (C17 6.3.1.2): `f(42)` with a
-                // `_Bool` parameter must pass 1.
-                || self.types.kind(param_type) == TypeKind::Bool;
-
-            if needs_convert {
+            if !matches!(
+                self.types.kind(param_type),
+                TypeKind::Struct | TypeKind::Union | TypeKind::Void
+            ) && !self.types.is_complex(param_type)
+                && !self.types.is_vector(param_type)
+            {
                 val = self.emit_convert(val, arg_type, param_type);
                 arg_type = param_type;
             }

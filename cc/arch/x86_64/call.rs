@@ -498,6 +498,7 @@ impl X86_64CodeGen {
                 let arg_size =
                     arg_type.map_or(Bits::new(64), |t| types.value_bits(t).max(Bits::new(32)));
                 self.emit_move(arg, Reg::Rax, arg_size);
+                self.extend_narrow_int_reg(Reg::Rax, arg_type, types);
                 self.push_lir(X86Inst::Mov {
                     size: OperandSize::B64,
                     src: GpOperand::Reg(Reg::Rax),
@@ -910,7 +911,9 @@ impl X86_64CodeGen {
                 }
                 int_arg_idx += 2;
             } else {
-                self.setup_int_arg(arg, arg_size, int_arg_regs[int_arg_idx], saved_arg_regs);
+                let dest_reg = int_arg_regs[int_arg_idx];
+                self.setup_int_arg(arg, arg_size, dest_reg, saved_arg_regs);
+                self.extend_narrow_int_reg(dest_reg, arg_type, types);
                 int_arg_idx += 1;
             }
         }
@@ -1022,11 +1025,17 @@ impl X86_64CodeGen {
         self.emit_move(arg, dest_reg, arg_size);
     }
 
-    /// Extend a narrow (<32-bit) scalar integer return value in `%eax` to 32
-    /// bits according to its C type's signedness. The System V psABI leaves
-    /// bits above the return type's width undefined in `%eax` (X86-1).
-    fn extend_narrow_return_rax(&mut self, insn: &Instruction, types: &TypeTable) {
-        let Some(ty) = insn.typ else {
+    /// Extend a narrow (<32-bit) scalar integer in `reg` to 32 bits according
+    /// to its C type's signedness. Used at ABI boundaries (call arguments,
+    /// return values, and call results) so producers such as narrow `++`/`--`,
+    /// 128-bit truncation, or foreign callees never leave dirty upper bits.
+    pub(super) fn extend_narrow_int_reg(
+        &mut self,
+        reg: Reg,
+        ty: Option<crate::types::TypeId>,
+        types: &TypeTable,
+    ) {
+        let Some(ty) = ty else {
             return;
         };
         if matches!(types.kind(ty), TypeKind::Struct | TypeKind::Union)
@@ -1049,17 +1058,23 @@ impl X86_64CodeGen {
             X86Inst::Movsx {
                 src_size,
                 dst_size: OperandSize::B32,
-                src: GpOperand::Reg(Reg::Rax),
-                dst: Reg::Rax,
+                src: GpOperand::Reg(reg),
+                dst: reg,
             }
         } else {
             X86Inst::Movzx {
                 src_size,
                 dst_size: OperandSize::B32,
-                src: GpOperand::Reg(Reg::Rax),
-                dst: Reg::Rax,
+                src: GpOperand::Reg(reg),
+                dst: reg,
             }
         });
+    }
+
+    /// Extend a narrow (<32-bit) scalar integer return value in `%eax` to 32
+    /// bits according to its C type's signedness.
+    fn extend_narrow_return_rax(&mut self, insn: &Instruction, types: &TypeTable) {
+        self.extend_narrow_int_reg(Reg::Rax, insn.typ, types);
     }
 
     /// Handle call return value using ABI classification.

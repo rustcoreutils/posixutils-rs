@@ -2243,14 +2243,12 @@ impl<'a> Linearizer<'a> {
             self.reg_aggregate_return_type = Some(abi_return);
         }
 
-        // A complex value comes back as the address of its halves, which the
-        // inliner cannot splice into a caller expecting the value. An
-        // aggregate returned by address -- one SSE register, x87, an HFA --
-        // is not refused: every such `Ret` carries its ABI classification
-        // (`emit_reg_aggregate_return`), and the inliner copies the bytes it
-        // names into the call's result local, which is where a call leaves
-        // them.
-        ir_func.ret_is_address = self.types.is_complex(func.return_type);
+        // A complex value returned in registers (not via hidden sret pointer)
+        // comes back as the address of its halves, so the inliner copies those
+        // bytes into the caller's `__cret` slot just as for register-returned
+        // aggregates.
+        ir_func.ret_is_address =
+            self.types.is_complex(func.return_type) && self.struct_return_ptr.is_none();
 
         // Add parameters
         // For struct/union parameters, we need to copy them to local storage

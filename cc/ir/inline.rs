@@ -16,7 +16,7 @@ use super::{
     BasicBlock, BasicBlockId, Function, Instruction, Module, Opcode, Pseudo, PseudoId, PseudoKind,
 };
 use crate::opt::Optimization;
-use crate::types::TypeId;
+use crate::types::{TypeId, TypeTable};
 use crate::units::{Bits, ByteSize};
 use std::collections::{HashMap, HashSet};
 
@@ -235,10 +235,7 @@ impl InlineCandidate {
     /// recursion -- ever refuses an `always_inline` callee: see
     /// [`should_inline`].
     fn cannot_be_inlined(&self) -> bool {
-        self.never_copied().is_some()
-            || self.is_recursive
-            || self.ret_is_address
-            || self.is_noinline
+        self.never_copied().is_some() || self.is_recursive || self.is_noinline
     }
 }
 
@@ -370,6 +367,96 @@ fn call_cycles(module: &Module, member: impl Fn(&Function) -> bool) -> Vec<Vec<u
         .collect();
     cycles.sort_unstable();
     cycles
+}
+
+/// Compute a bottom-up (callees-before-callers) traversal order over all
+/// functions in `module` via Tarjan's strongly connected components (OPTS-1).
+///
+/// Processing callees before their callers and refreshing each callee's
+/// `InlineCandidate` immediately after it finishes ensures every caller sees
+/// the callee's true post-inline size regardless of source definition order,
+/// preventing exponential code blowup on deep call chains.
+fn bottom_up_order(module: &Module) -> Vec<usize> {
+    let n = module.functions.len();
+    let name_to_idx: HashMap<&str, usize> = module
+        .functions
+        .iter()
+        .enumerate()
+        .map(|(i, f)| (f.name.as_str(), i))
+        .collect();
+    let edges: Vec<Vec<usize>> = module
+        .functions
+        .iter()
+        .map(|f| {
+            let mut out: Vec<usize> = f
+                .blocks
+                .iter()
+                .flat_map(|b| &b.insns)
+                .filter_map(|insn| insn.local_callee())
+                .filter_map(|callee| name_to_idx.get(callee).copied())
+                .collect();
+            out.sort_unstable();
+            out.dedup();
+            out
+        })
+        .collect();
+
+    struct Tarjan<'a> {
+        edges: &'a [Vec<usize>],
+        index: Vec<Option<usize>>,
+        low: Vec<usize>,
+        on_stack: Vec<bool>,
+        stack: Vec<usize>,
+        next: usize,
+        order: Vec<usize>,
+    }
+    impl Tarjan<'_> {
+        fn visit(&mut self, v: usize) {
+            self.index[v] = Some(self.next);
+            self.low[v] = self.next;
+            self.next += 1;
+            self.stack.push(v);
+            self.on_stack[v] = true;
+            for &w in &self.edges[v] {
+                match self.index[w] {
+                    None => {
+                        self.visit(w);
+                        self.low[v] = self.low[v].min(self.low[w]);
+                    }
+                    Some(iw) if self.on_stack[w] => self.low[v] = self.low[v].min(iw),
+                    Some(_) => {}
+                }
+            }
+            if Some(self.low[v]) == self.index[v] {
+                let mut component = Vec::new();
+                while let Some(w) = self.stack.pop() {
+                    self.on_stack[w] = false;
+                    component.push(w);
+                    if w == v {
+                        break;
+                    }
+                }
+                component.sort_unstable();
+                self.order.extend(component);
+            }
+        }
+    }
+
+    let mut t = Tarjan {
+        edges: &edges,
+        index: vec![None; n],
+        low: vec![0; n],
+        on_stack: vec![false; n],
+        stack: Vec::new(),
+        next: 0,
+        order: Vec::with_capacity(n),
+    };
+    for v in 0..n {
+        if t.index[v].is_none() {
+            t.visit(v);
+        }
+    }
+    t.order
 }
 
 /// Build a map of function name -> call count across the entire module in a single pass.
@@ -698,13 +785,6 @@ struct InlineContext<'a> {
     const_pseudos: Vec<Pseudo>,
 }
 
-/// Global counter for unique inline IDs
-static INLINE_COUNTER: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-
-fn next_inline_id() -> u32 {
-    INLINE_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-}
-
 impl<'a> InlineContext<'a> {
     /// A context for copying `callee` into `caller`, with a caller block
     /// numbered for each callee block, in order, and the next one for the
@@ -715,6 +795,7 @@ impl<'a> InlineContext<'a> {
         call_args: Vec<PseudoId>,
         forwarded: ForwardedArgs,
         return_target: Option<PseudoId>,
+        inline_id: u32,
     ) -> Self {
         // Collect the callee's local variable pseudos - these need renaming
         let callee_local_syms: HashSet<PseudoId> =
@@ -739,7 +820,7 @@ impl<'a> InlineContext<'a> {
             forwarded,
             return_continuation_bb: BasicBlockId(0),
             return_target,
-            inline_id: next_inline_id(),
+            inline_id,
             callee_name: callee.name.clone(),
             callee_local_syms,
             callee_labels,
@@ -763,8 +844,10 @@ impl<'a> InlineContext<'a> {
     }
 
     /// `name`, from the callee, as this copy of it spells it in the caller.
+    /// Leading dot keeps inlined locals outside the C identifier namespace so
+    /// no user local variable can ever collide with an inlined copy (OPTS-5).
     fn mangle(&self, name: &str) -> String {
-        format!("{}_inline{}_{}", self.callee_name, self.inline_id, name)
+        format!(".inl.{}.{}.{}", self.callee_name, self.inline_id, name)
     }
 
     /// Allocate a new basic block ID
@@ -886,12 +969,13 @@ fn clone_instruction(
     ctx: &mut InlineContext,
     insn: &Instruction,
     callee_func: &Function,
+    types: &TypeTable,
 ) -> Vec<Instruction> {
     match insn.op {
         // Entry instruction: skip (caller already has its own)
         Opcode::Entry => vec![],
 
-        Opcode::Ret => clone_ret(ctx, insn, callee_func),
+        Opcode::Ret => clone_ret(ctx, insn, callee_func, types),
 
         // `__builtin_va_arg_pack_len()`: how many arguments the pack stands
         // for, which is a constant now that the call site is known.
@@ -996,6 +1080,7 @@ fn clone_ret(
     ctx: &mut InlineContext,
     insn: &Instruction,
     callee_func: &Function,
+    types: &TypeTable,
 ) -> Vec<Instruction> {
     let mut result = Vec::new();
 
@@ -1008,90 +1093,44 @@ fn clone_ret(
                 let remapped_low = ctx.remap_pseudo(insn.src[0], callee_func);
                 let remapped_high = ctx.remap_pseudo(insn.src[1], callee_func);
 
-                // The high half is whatever is left past the first
-                // eight bytes, which is 1..=8 of them:
-                // `returns_reg_aggregate` admits 9..=16 bytes, so a
-                // 12-byte struct leaves four. Stored at a hardcoded
-                // 64 bits it overran the result local by four -- and
-                // it disagreed with the *load* in
-                // `emit_reg_aggregate_return`, which has always narrowed the
-                // high half to `min(64, struct_size - 64)`.
                 let high_bits = Bits::new(match insn.size.get().checked_sub(64) {
                     Some(rest) if rest > 0 => rest.min(64),
-                    // Two registers means more than eight bytes, so
-                    // this is not a shape `emit_reg_aggregate_return`
-                    // produces. Keep the old width rather than emit a
-                    // store of no bits at all.
                     _ => 64,
                 });
+                let low_typ = types
+                    .unsigned_of_size(8)
+                    .or(insn.typ)
+                    .unwrap_or(types.ulong_id);
+                let high_typ = types
+                    .unsigned_of_size(high_bits.bytes_exact() as usize)
+                    .or(insn.typ)
+                    .unwrap_or(types.ulong_id);
 
-                let mut store_low = Instruction::store(
-                    remapped_low,
-                    target,
-                    0,
-                    insn.typ.unwrap_or(TypeId::INVALID),
-                    Bits::new(64),
-                );
+                let mut store_low =
+                    Instruction::store(remapped_low, target, 0, low_typ, Bits::new(64));
                 store_low.pos = insn.pos;
                 result.push(store_low);
 
-                let mut store_high = Instruction::store(
-                    remapped_high,
-                    target,
-                    8,
-                    insn.typ.unwrap_or(TypeId::INVALID),
-                    high_bits,
-                );
+                let mut store_high =
+                    Instruction::store(remapped_high, target, 8, high_typ, high_bits);
                 store_high.pos = insn.pos;
                 result.push(store_high);
-            } else if insn.returns_aggregate_address() {
-                // The callee hands back the *address* of the
-                // aggregate -- one SSE register holding sixteen
-                // bytes, an x87 aggregate, an HFA -- because no pair
-                // of general registers can carry it (see
-                // `aggregate_ret_is_address`). A call leaves the
-                // value in the result local and the caller reads it
-                // from there, so the spliced return has to put the
-                // bytes there itself.
-                //
-                // Asked of the `Ret`'s own classification, which is
-                // what `returns_two_regs` just above asks and all
-                // this pass has: it carries no `TypeTable` and cannot
-                // classify anything itself -- and every such `Ret`
-                // carries one: `emit_reg_aggregate_return` attaches
-                // it to every aggregate returned in registers, a
-                // four-`double` HFA included.
-                //
-                // Phi-ing the source instead handed the caller a
-                // pointer where the value belonged:
-                //
-                //     %16 = symaddr.64 %11(@mk_inline0_r.2)
-                //     %17 = phisrc.128 %16
-                //
-                // -- a 64-bit address as a 128-bit value. Inlining
-                // changed the answer, and only for this shape: the
-                // two-register return stores its halves just above,
-                // and an aggregate of eight bytes or less never
-                // reaches `emit_reg_aggregate_return` at all, so its `Ret`
-                // already carries a loaded value.
-                //
-                // `insn.size` is the aggregate's own width, in the
-                // 8/4/2/1 chunks every other block move in the
-                // compiler uses, so a size that is not a multiple of
-                // eight is copied exactly rather than rounded up past
-                // either object. No bound is needed: a register
-                // return is at most a four-element HFA, thirty-two
-                // bytes. The access type stays the `Ret`'s own, as
-                // the two-register stores above keep theirs -- this
-                // pass has no `TypeTable` to name a qword with.
+            } else if insn.returns_aggregate_address() || callee_func.ret_is_address {
+                // The callee hands back the address of an aggregate or `_Complex`
+                // return value; copy its bytes into the caller's result local
+                // (`__2reg` / `__cret`) using real integer chunk types (OPTS-6).
                 let src_addr = ctx.remap_pseudo(*ret_val, callee_func);
-                let typ = insn.typ.unwrap_or(TypeId::INVALID);
+                let fallback_typ = insn.typ.unwrap_or(types.ulong_id);
                 let copy = memexpand::chunk_copy(
                     src_addr,
                     target,
                     0,
                     ByteSize::new(u64::from(insn.size.bytes_exact())),
-                    |_| typ,
+                    |chunk| {
+                        types
+                            .unsigned_of_size(chunk.bytes() as usize)
+                            .unwrap_or(fallback_typ)
+                    },
                     || {
                         let temp = ctx.alloc_pseudo_id();
                         ctx.ret_pseudos.push(Pseudo::undef(temp));
@@ -1145,7 +1184,11 @@ fn clone_ret(
 // Call Site Inlining
 
 /// Clone all callee basic blocks into the inline context, remapping instructions.
-fn clone_callee_blocks(ctx: &mut InlineContext, callee: &Function) -> Vec<BasicBlock> {
+fn clone_callee_blocks(
+    ctx: &mut InlineContext,
+    callee: &Function,
+    types: &TypeTable,
+) -> Vec<BasicBlock> {
     let mut blocks = Vec::with_capacity(callee.blocks.len());
     for callee_bb in &callee.blocks {
         let new_bb_id = ctx.bb_map[&callee_bb.id];
@@ -1158,7 +1201,7 @@ fn clone_callee_blocks(ctx: &mut InlineContext, callee: &Function) -> Vec<BasicB
         // caller's CFG when contributing to the return-value Phi.
         ctx.current_callee_bb = Some(callee_bb.id);
         for insn in &callee_bb.insns {
-            let cloned = clone_instruction(ctx, insn, callee);
+            let cloned = clone_instruction(ctx, insn, callee, types);
             // A callee `Ret` lowers to `PhiSource + Br cont`.
             // The `Br` is a terminator. If the callee block holds further
             // instructions after that `Ret` (e.g. an unreachable fallback
@@ -1250,6 +1293,8 @@ fn inline_call_site(
     call_bb_idx: usize,
     call_insn_idx: usize,
     callee: &Function,
+    types: &TypeTable,
+    inline_counter: &mut u32,
 ) -> bool {
     let call_bb = &caller.blocks[call_bb_idx];
     let call_insn = &call_bb.insns[call_insn_idx];
@@ -1265,8 +1310,17 @@ fn inline_call_site(
     let forwarded = forwarded_args(call_insn, callee);
     let call_bb_id = call_bb.id;
 
-    let mut ctx = InlineContext::new(caller, callee, call_args, forwarded, return_target);
-    let mut inlined_blocks = clone_callee_blocks(&mut ctx, callee);
+    let inline_id = *inline_counter;
+    *inline_counter += 1;
+    let mut ctx = InlineContext::new(
+        caller,
+        callee,
+        call_args,
+        forwarded,
+        return_target,
+        inline_id,
+    );
+    let mut inlined_blocks = clone_callee_blocks(&mut ctx, callee, types);
     let inlined_pseudos = clone_callee_pseudos(&mut ctx, callee);
     let copy_temps = emit_implicit_param_copies(&mut ctx, callee, &mut inlined_blocks);
     let stack_mark = alloca_stack_mark(&mut ctx, callee);
@@ -1683,11 +1737,14 @@ fn reorder_blocks_topologically(func: &mut Function) {
         }
     }
 
-    // Reorder blocks according to the computed order
-    let mut new_blocks: Vec<BasicBlock> = Vec::with_capacity(func.blocks.len());
+    // Reorder blocks according to the computed order without cloning.
+    let mut slots: Vec<Option<BasicBlock>> = func.blocks.drain(..).map(Some).collect();
+    let mut new_blocks: Vec<BasicBlock> = Vec::with_capacity(slots.len());
     for bb_id in order {
         if let Some(&idx) = block_map.get(&bb_id) {
-            new_blocks.push(func.blocks[idx].clone());
+            if let Some(bb) = slots[idx].take() {
+                new_blocks.push(bb);
+            }
         }
     }
     func.blocks = new_blocks;
@@ -1696,29 +1753,35 @@ fn reorder_blocks_topologically(func: &mut Function) {
 
 // Main Inlining Pass
 
-/// Run the inlining pass on a module
+/// Run the inlining pass on a module.
 ///
 /// Runs at `-O0` too, where `should_inline` admits nothing but
-/// `__attribute__((always_inline))` functions. gcc honours that attribute with
-/// optimization off, and code that uses it -- inline assembly wrappers,
-/// intrinsics headers -- is usually relying on the body being spliced in.
-pub fn run(module: &mut Module, opt: Optimization) -> bool {
+/// `__attribute__((always_inline))` functions. Visits functions bottom-up by
+/// call-graph SCC and updates each function's analyzed size immediately after
+/// splicing into it so callers never make decisions on stale callee sizes
+/// (OPTS-1).
+pub fn run(module: &mut Module, types: &TypeTable, opt: Optimization) -> bool {
     // `flatten` asks for inlining only when optimizing, as in gcc.
     let flattening = opt.optimizes() && module.functions.iter().any(|f| f.is_flatten);
     if !opt.inlines_generally()
         && !flattening
         && !module.functions.iter().any(|f| f.is_always_inline)
     {
-        // Nothing to inline, but the dead statics go all the same: see the
-        // end of this function.
         remove_dead_functions(module, !opt.optimizes());
         return false;
     }
 
     let mut any_changed = false;
     let original_sizes: Vec<usize> = module.functions.iter().map(function_size).collect();
-    // The functions on a cycle of calls, which `flatten` does not splice:
-    // each splice of one brings in a call to the next.
+    let order = bottom_up_order(module);
+    let name_to_idx: HashMap<String, usize> = module
+        .functions
+        .iter()
+        .enumerate()
+        .map(|(i, f)| (f.name.clone(), i))
+        .collect();
+    let forced_cyclic: HashSet<usize> =
+        always_inline_cycles(module).into_iter().flatten().collect();
     let cyclic: HashSet<String> = if flattening {
         call_cycles(module, |_| true)
             .into_iter()
@@ -1729,49 +1792,40 @@ pub fn run(module: &mut Module, opt: Optimization) -> bool {
         HashSet::new()
     };
 
-    // Iterate to handle nested inlining: every call site for the first
-    // `MAX_INLINE_ITERATIONS` rounds, then only `always_inline` ones and
-    // those in a `flatten` function, until a round splices nothing. That
-    // ends: the `always_inline` calls that are spliced form no cycle
-    // (`always_inline_cycles`), and neither do those `flatten` splices, so
-    // each round shortens the longest chain of them left.
+    let mut inline_counter: u32 = 0;
+    let mut modified_funcs: Vec<bool> = vec![false; module.functions.len()];
+
     for iteration in 0.. {
         let forced_only = iteration >= MAX_INLINE_ITERATIONS;
-        // Re-analyze functions each iteration
-        let candidates = analyze_all_functions(module);
+        let call_counts = build_call_count_map(module);
+        let mut candidates = analyze_all_functions(module);
 
         let mut changed_this_iteration = false;
 
-        // Process each function
-        for (func_idx, &original_size) in original_sizes.iter().enumerate() {
+        // Visit functions bottom-up (callees before callers) and refresh each
+        // function's candidate metrics immediately after inlining into it so
+        // callers always see true post-inline sizes regardless of source order.
+        for &func_idx in &order {
+            let original_size = original_sizes[func_idx];
             let caller_name = module.functions[func_idx].name.clone();
-            // The size the caller will have once the call sites already
-            // accepted are spliced in. Every decision is made before any
-            // splice, so measuring the caller once -- as this did, with a
-            // refresh after the splices that no decision could see -- let any
-            // number of small callees each pass the growth and stack caps
-            // against the same unchanged size.
             let mut caller_size = function_size(&module.functions[func_idx]);
             let caller_isa = module.functions[func_idx].isa;
             let flatten = flattening && module.functions[func_idx].is_flatten;
 
-            // Check if caller is recursive (calls itself directly).
-            // NOTE: mutual recursion (A→B→A) is not detected; those callers
-            // bypass the stack-size check. The HARD_CALLER_SIZE_CAP and
-            // proportional growth limits provide sufficient protection.
             let caller_is_recursive = module.functions[func_idx].blocks.iter().any(|bb| {
                 bb.insns
                     .iter()
                     .any(|insn| insn.local_callee() == Some(caller_name.as_str()))
             });
 
-            // Find all call sites in this function that should be inlined
-            // Process in reverse order to avoid invalidating indices
-            let mut call_sites: Vec<(usize, usize, String)> = Vec::new();
+            let mut call_sites: Vec<(usize, usize, usize)> = Vec::new();
 
             for (bb_idx, bb) in module.functions[func_idx].blocks.iter().enumerate() {
                 for (insn_idx, insn) in bb.insns.iter().enumerate() {
                     let Some(callee_name) = insn.local_callee() else {
+                        continue;
+                    };
+                    let Some(&callee_idx) = name_to_idx.get(callee_name) else {
                         continue;
                     };
                     if let Some(candidate) = candidates.get(callee_name) {
@@ -1791,33 +1845,40 @@ pub fn run(module: &mut Module, opt: Optimization) -> bool {
                                 caller_is_recursive,
                             )
                         };
-                        // Don't inline recursive calls
-                        if callee_name != caller_name
+                        if callee_idx != func_idx
                             && isa_allows_inlining(caller_isa, candidate.isa)
                             && wanted
                         {
-                            call_sites.push((bb_idx, insn_idx, callee_name.to_string()));
+                            call_sites.push((bb_idx, insn_idx, callee_idx));
                             caller_size += candidate.estimated_size;
                         }
                     }
                 }
             }
 
-            // Process call sites in reverse order
-            for (bb_idx, insn_idx, callee_name) in call_sites.into_iter().rev() {
-                // Find callee function
-                let callee = module
-                    .functions
-                    .iter()
-                    .find(|f| f.name == callee_name)
-                    .cloned();
-
-                if let Some(callee) = callee {
-                    if inline_call_site(&mut module.functions[func_idx], bb_idx, insn_idx, &callee)
-                    {
-                        changed_this_iteration = true;
-                    }
+            let mut func_changed = false;
+            for (bb_idx, insn_idx, callee_idx) in call_sites.into_iter().rev() {
+                let callee = module.functions[callee_idx].clone();
+                if inline_call_site(
+                    &mut module.functions[func_idx],
+                    bb_idx,
+                    insn_idx,
+                    &callee,
+                    types,
+                    &mut inline_counter,
+                ) {
+                    func_changed = true;
+                    changed_this_iteration = true;
                 }
+            }
+
+            if func_changed {
+                modified_funcs[func_idx] = true;
+                let mut refreshed = analyze_function(&module.functions[func_idx], &call_counts);
+                refreshed.is_recursive |= forced_cyclic.contains(&func_idx);
+                refreshed.is_interposable =
+                    module.functions[func_idx].is_interposable(module.exports_interposable);
+                candidates.insert(caller_name, refreshed);
             }
         }
 
@@ -1828,28 +1889,13 @@ pub fn run(module: &mut Module, opt: Optimization) -> bool {
         }
     }
 
-    // Reorder blocks in all functions that were modified
-    // This ensures blocks are in control flow order for the register allocator's
-    // linear scan algorithm, which relies on position-based liveness analysis
-    if any_changed {
-        for func in &mut module.functions {
-            reorder_blocks_topologically(func);
+    // Reorder blocks only in functions modified by inlining (OPTS-8).
+    for (idx, &modified) in modified_funcs.iter().enumerate() {
+        if modified {
+            reorder_blocks_topologically(&mut module.functions[idx]);
         }
     }
 
-    // Remove dead static functions.
-    //
-    // Above -O0, every one: dropping an unreferenced static function is an
-    // optimization in its own right. At -O0 gcc still emits a plain static
-    // one, but never an unreferenced `static inline` one -- the helper a
-    // header defines for whoever wants it. Emitting it anyway compiled a body
-    // gcc never looks at, and one written to be inlined need not compile on
-    // its own: `"i"(param)` is satisfied only once a literal is inlined.
-    //
-    // Not gated on anything having been inlined. It was, and that meant a
-    // translation unit where the inliner declined every call kept its
-    // unreferenced statics at every level -- including the one whose body
-    // referenced an undefined symbol.
     remove_dead_functions(module, !opt.optimizes());
 
     any_changed
@@ -2443,7 +2489,11 @@ mod tests {
                 let callees: Vec<&str> = names.get(i + 1).map(String::as_str).into_iter().collect();
                 module.functions.push(forced_fn(&types, name, &callees));
             }
-            run(&mut module, opt_at(level));
+            run(
+                &mut module,
+                &TypeTable::new(&crate::target::Target::host()),
+                opt_at(level),
+            );
             let main_func = module.functions.iter().find(|f| f.name == "main").unwrap();
             let calls: Vec<&str> = main_func
                 .blocks
@@ -3128,8 +3178,14 @@ mod tests {
         caller.entry = BasicBlockId(0);
         caller.next_pseudo = 100;
 
-        let mut ctx =
-            InlineContext::new(&mut caller, &callee, vec![], ForwardedArgs::default(), None);
+        let mut ctx = InlineContext::new(
+            &mut caller,
+            &callee,
+            vec![],
+            ForwardedArgs::default(),
+            None,
+            0,
+        );
 
         let mut asm = Instruction::new(Opcode::Asm);
         asm.extra_mut().asm_data = Some(Box::new(AsmData {
@@ -3140,7 +3196,7 @@ mod tests {
             goto_labels: vec![(BasicBlockId(1), "done".to_string())],
         }));
 
-        let cloned = clone_instruction(&mut ctx, &asm, &callee);
+        let cloned = clone_instruction(&mut ctx, &asm, &callee, &types);
         assert_eq!(cloned.len(), 1);
         let data = cloned[0]
             .extra()
@@ -3188,8 +3244,14 @@ mod tests {
             caller.add_block(BasicBlock::new(BasicBlockId(id)));
         }
         caller.next_pseudo = 100;
-        let mut ctx =
-            InlineContext::new(&mut caller, &callee, vec![], ForwardedArgs::default(), None);
+        let mut ctx = InlineContext::new(
+            &mut caller,
+            &callee,
+            vec![],
+            ForwardedArgs::default(),
+            None,
+            0,
+        );
         let pos = Some(crate::diag::Position {
             line: 42,
             col: 3,
@@ -3228,7 +3290,7 @@ mod tests {
 
         for mut insn in [sw, cbr, phi, asm] {
             insn.pos = pos;
-            let cloned = clone_instruction(&mut ctx, &insn, &callee);
+            let cloned = clone_instruction(&mut ctx, &insn, &callee, &types);
             assert_eq!(cloned.len(), 1, "{:?}", insn.op);
             let new = &cloned[0];
             let mut expected = insn.clone();
@@ -3339,7 +3401,14 @@ mod tests {
         caller.add_pseudo(Pseudo::reg(PseudoId(0), 0));
         caller.next_pseudo = 1;
 
-        assert!(inline_call_site(&mut caller, 0, 1, &callee));
+        assert!(inline_call_site(
+            &mut caller,
+            0,
+            1,
+            &callee,
+            &TypeTable::new(&crate::target::Target::host()),
+            &mut 0
+        ));
 
         let moves: Vec<(Opcode, i64, u32)> = caller
             .blocks
@@ -3463,7 +3532,17 @@ mod tests {
             caller.add_pseudo(Pseudo::sym(PseudoId(0), "__2reg_0".to_string()));
             caller.next_pseudo = 1;
 
-            assert!(inline_call_site(&mut caller, 0, 1, &callee), "{what}");
+            assert!(
+                inline_call_site(
+                    &mut caller,
+                    0,
+                    1,
+                    &callee,
+                    &TypeTable::new(&crate::target::Target::host()),
+                    &mut 0
+                ),
+                "{what}"
+            );
 
             let insns: Vec<&Instruction> =
                 caller.blocks.iter().flat_map(|b| b.insns.iter()).collect();
@@ -3532,7 +3611,14 @@ mod tests {
 
         // The first call, then the second -- now at the head of the first
         // copy's continuation block.
-        assert!(inline_call_site(&mut caller, 0, 1, &callee));
+        assert!(inline_call_site(
+            &mut caller,
+            0,
+            1,
+            &callee,
+            &TypeTable::new(&crate::target::Target::host()),
+            &mut 0
+        ));
         let (bb_idx, insn_idx) = caller
             .blocks
             .iter()
@@ -3545,7 +3631,14 @@ mod tests {
                     .map(|i| (b, i))
             })
             .expect("the second call is still there");
-        assert!(inline_call_site(&mut caller, bb_idx, insn_idx, &callee));
+        assert!(inline_call_site(
+            &mut caller,
+            bb_idx,
+            insn_idx,
+            &callee,
+            &TypeTable::new(&crate::target::Target::host()),
+            &mut 0
+        ));
 
         let labels: Vec<&str> = caller
             .pseudos
@@ -3609,7 +3702,11 @@ int caller(void) { return recv(); }
         let candidates = analyze_all_functions(&module);
         assert!(candidates["recv"].receives_nonlocal_goto);
         assert!(candidates["recv"].cannot_be_inlined());
-        run(&mut module, opt_at(2));
+        run(
+            &mut module,
+            &TypeTable::new(&crate::target::Target::host()),
+            opt_at(2),
+        );
         assert_eq!(calls_left(&module, "caller", "recv"), 1, "recv was inlined");
 
         let mut forced = candidates["recv"].clone();
@@ -3649,7 +3746,11 @@ int caller(void) { return lib() + attr() + plain(); }
             assert!(candidates[name].cannot_be_inlined(), "{name}");
         }
         assert!(!candidates["plain"].calls_returns_twice);
-        run(&mut module, opt_at(2));
+        run(
+            &mut module,
+            &TypeTable::new(&crate::target::Target::host()),
+            opt_at(2),
+        );
         assert_eq!(calls_left(&module, "caller", "lib"), 1, "lib was inlined");
         assert_eq!(calls_left(&module, "caller", "attr"), 1, "attr was inlined");
         assert_eq!(calls_left(&module, "caller", "plain"), 0, "plain was not");
@@ -3690,6 +3791,7 @@ int caller(void) { return lib() + attr() + plain(); }
             vec![],                   // no call args
             ForwardedArgs::default(), // nothing forwarded
             None,                     // no return target
+            0,
         );
 
         // Build a PhiSource instruction to clone:
@@ -3698,7 +3800,7 @@ int caller(void) { return lib() + attr() + plain(); }
             Instruction::phi_source(PseudoId(1), PseudoId(0), types.int_id, Bits::new(32));
         phisrc.phi_list = vec![(BasicBlockId(5), PseudoId(2))];
 
-        let cloned = clone_instruction(&mut ctx, &phisrc, &callee);
+        let cloned = clone_instruction(&mut ctx, &phisrc, &callee, &types);
 
         // Should produce exactly one instruction
         assert_eq!(cloned.len(), 1);
@@ -3803,7 +3905,11 @@ int caller(void) { return lib() + attr() + plain(); }
         module.functions.push(sized_func("leaf", 9, 0, ""));
         assert_eq!(function_size(&module.functions[0]), 521);
         assert_eq!(function_size(&module.functions[1]), 10);
-        run(&mut module, opt_at(2));
+        run(
+            &mut module,
+            &TypeTable::new(&crate::target::Target::host()),
+            opt_at(2),
+        );
         assert_eq!(calls_left(&module, "big", "leaf"), 4);
     }
 
@@ -3827,16 +3933,28 @@ int caller(void) { return lib() + attr() + plain(); }
             module
         };
         let mut module = build();
-        run(&mut module, opt_at(2));
+        run(
+            &mut module,
+            &TypeTable::new(&crate::target::Target::host()),
+            opt_at(2),
+        );
         assert_eq!(calls_left(&module, "big", "mid"), 0);
         assert_eq!(calls_left(&module, "big", "leaf"), 0);
         assert_eq!(calls_left(&module, "big", "ping"), 60);
         let mut module = build();
-        run(&mut module, opt_at(0));
+        run(
+            &mut module,
+            &TypeTable::new(&crate::target::Target::host()),
+            opt_at(0),
+        );
         assert_eq!(calls_left(&module, "big", "mid"), 30);
         let mut module = build();
         module.functions[1].is_noipa = true;
-        run(&mut module, opt_at(2));
+        run(
+            &mut module,
+            &TypeTable::new(&crate::target::Target::host()),
+            opt_at(2),
+        );
         assert_eq!(calls_left(&module, "big", "mid"), 30);
     }
 
@@ -3855,7 +3973,11 @@ __attribute__((target("sse4.1"))) int callsame(int x) { return hi(x); }
 "#;
         let target = Target::new(crate::target::Arch::X86_64, crate::target::Os::Linux);
         let mut module = crate::ir::linearize::test_linearize::linearize_source(src, &target);
-        run(&mut module, opt_at(2));
+        run(
+            &mut module,
+            &TypeTable::new(&crate::target::Target::host()),
+            opt_at(2),
+        );
         assert_eq!(
             calls_left(&module, "callbase", "hi"),
             1,
@@ -3898,7 +4020,11 @@ int caller(int n, int a, int b) {
 "#;
         let mut module =
             crate::ir::linearize::test_linearize::linearize_source(src, &Target::host());
-        assert!(run(&mut module, opt_at(2)));
+        assert!(run(
+            &mut module,
+            &TypeTable::new(&crate::target::Target::host()),
+            opt_at(2)
+        ));
         let caller = module
             .functions
             .iter()
@@ -3931,5 +4057,92 @@ int caller(int n, int a, int b) {
         along.sort();
         preds.sort();
         assert_eq!(along, preds);
+    }
+
+    /// Bottom-up inlining with fresh post-inline callee sizes prevents
+    /// exponential code blowup on a 14-level doubling call chain (OPTS-1).
+    #[test]
+    fn bottom_up_inlining_caps_doubling_call_chain() {
+        let src = "int leaf(int);\n\
+                   static int f0(int x) { return leaf(x) + 1; }\n\
+                   static int f1(int x) { return f0(x) + f0(x + 1); }\n\
+                   static int f2(int x) { return f1(x) + f1(x + 1); }\n\
+                   static int f3(int x) { return f2(x) + f2(x + 1); }\n\
+                   static int f4(int x) { return f3(x) + f3(x + 1); }\n\
+                   static int f5(int x) { return f4(x) + f4(x + 1); }\n\
+                   static int f6(int x) { return f5(x) + f5(x + 1); }\n\
+                   static int f7(int x) { return f6(x) + f6(x + 1); }\n\
+                   static int f8(int x) { return f7(x) + f7(x + 1); }\n\
+                   static int f9(int x) { return f8(x) + f8(x + 1); }\n\
+                   static int f10(int x) { return f9(x) + f9(x + 1); }\n\
+                   static int f11(int x) { return f10(x) + f10(x + 1); }\n\
+                   static int f12(int x) { return f11(x) + f11(x + 1); }\n\
+                   static int f13(int x) { return f12(x) + f12(x + 1); }\n\
+                   int top(int x) { return f13(x); }\n";
+        let target = crate::target::Target::host();
+        let (mut module, types) =
+            crate::ir::linearize::test_linearize::linearize_source_with_types(src, &target);
+        run(&mut module, &types, opt_at(2));
+        let total_insns: usize = module.functions.iter().map(function_size).sum();
+        assert!(
+            total_insns < 2000,
+            "exponential inlining blowup: {total_insns} total instructions"
+        );
+    }
+
+    /// Inlined local variable names live outside the C identifier namespace so
+    /// a user local named `sq_inline0_t` never collides with an inlined copy
+    /// of `sq`'s local `t` (OPTS-5).
+    #[test]
+    fn inlined_local_names_never_collide_with_user_identifiers() {
+        let src = "static inline __attribute__((always_inline)) int sq(int x) {\n\
+                       int t[2] = { x, x + 1 };\n\
+                       return t[0] + t[1];\n\
+                   }\n\
+                   int fa(int x) {\n\
+                       int sq_inline0_t[4] = { x, 1, 2, 3 };\n\
+                       return sq_inline0_t[0] + sq(x);\n\
+                   }\n";
+        let target = crate::target::Target::host();
+        let (mut module, types) =
+            crate::ir::linearize::test_linearize::linearize_source_with_types(src, &target);
+        run(&mut module, &types, opt_at(0));
+        let fa = module.functions.iter().find(|f| f.name == "fa").unwrap();
+        assert!(
+            fa.locals.keys().any(|k| k.starts_with("sq_inline0_t.")),
+            "caller's local sq_inline0_t was overwritten: {:?}",
+            fa.locals.keys().collect::<Vec<_>>()
+        );
+        assert!(
+            fa.locals.keys().any(|k| k.starts_with(".inl.sq.")),
+            "inlined local should use dot-prefixed namespace: {:?}",
+            fa.locals.keys().collect::<Vec<_>>()
+        );
+    }
+
+    /// An `always_inline` `_Complex`-returning function must inline cleanly
+    /// into its caller's `__cret` slot (OPTS-6).
+    #[test]
+    fn always_inline_complex_return_inlines_cleanly() {
+        let src = "extern inline __attribute__((always_inline, gnu_inline))\n\
+                   double _Complex cf(double a) { return a + 2.0 * __extension__ 1.0i; }\n\
+                   double use_cf(double x) { double _Complex z = cf(x); return __real__ z + __imag__ z; }\n";
+        let target = crate::target::Target::host();
+        let (mut module, types) =
+            crate::ir::linearize::test_linearize::linearize_source_with_types(src, &target);
+        assert!(run(&mut module, &types, opt_at(0)));
+        let f = module
+            .functions
+            .iter()
+            .find(|f| f.name == "use_cf")
+            .unwrap();
+        assert!(
+            !f.blocks
+                .iter()
+                .flat_map(|b| &b.insns)
+                .any(|i| i.local_callee() == Some("cf")),
+            "always_inline _Complex function `cf` was not inlined"
+        );
+        crate::ir::validate::validate_function(f).unwrap();
     }
 }

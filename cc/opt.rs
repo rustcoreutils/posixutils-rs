@@ -644,7 +644,7 @@ pub fn optimize_module(
             simplify_before_inlining(func, types, &elsewhere);
         }
     }
-    inline::run(module, opt);
+    inline::run(module, types, opt);
 
     // Every pack should have been resolved by the splice above. One that
     // survives would be emitted as a call with its arguments missing, so say

@@ -1488,9 +1488,10 @@ fn test_inlining_va_arg_pack_len_keeps_the_pseudo_index() {
     let src = "extern inline __attribute__((always_inline, gnu_inline))\n\
                int count(int a, ...) { int k = a * 3; return __builtin_va_arg_pack_len() + k; }\n\
                int caller(int x) { int y = x + 1; return count(y, 1, 2, 3) + count(x) * 7 + y; }\n";
-    let mut module = linearize_source(src, &Target::host());
+    let target = Target::host();
+    let (mut module, types) = linearize_source_with_types(src, &target);
     let opt = crate::opt::Optimization::from_flag("2").unwrap();
-    crate::ir::inline::run(&mut module, opt);
+    crate::ir::inline::run(&mut module, &types, opt);
     let caller = module
         .functions
         .iter()

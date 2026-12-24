@@ -100,6 +100,19 @@ pub(crate) trait ConstEnv {
     /// [`Self::subobject_value`] for a floating subobject.
     fn float_subobject_value(&self, expr: &Expr, scope: ConstScope) -> Option<FloatVal>;
 
+    /// Constant difference of two addresses into the same static object
+    /// (`&a[3] - &a[0]`, `(char *)&s.b - (char *)&s.a`), evaluated purely
+    /// without mutating the module. Only queried in
+    /// [`ConstScope::StaticInitializer`].
+    fn static_address_difference(
+        &self,
+        _left: &Expr,
+        _right: &Expr,
+        _scope: ConstScope,
+    ) -> Option<i128> {
+        None
+    }
+
     /// The rounding direction a floating-point operation evaluated at run
     /// time may assume ([`FpRounding`]). What the parser evaluates is all
     /// translation time -- a `case` label, an array bound, an enumerator --
@@ -333,6 +346,17 @@ fn eval_unnormalized(env: &impl ConstEnv, scope: ConstScope, expr: &Expr) -> Opt
                 UnaryOp::BitNot => Some(!val),
                 _ => None,
             }
+        }
+
+        ExprKind::Binary {
+            op: BinaryOp::Sub,
+            left,
+            right,
+        } if scope == ConstScope::StaticInitializer => {
+            if let Some(diff) = env.static_address_difference(left, right, scope) {
+                return Some(diff);
+            }
+            eval_binary(env, scope, BinaryOp::Sub, left, right)
         }
 
         ExprKind::Binary { op, left, right } => eval_binary(env, scope, *op, left, right),

@@ -452,10 +452,7 @@ impl<'a> super::linearize::Linearizer<'a> {
             init,
             Initializer::SymAddr(_) | Initializer::SymAddrOffset(..)
         );
-        if is_address
-            && self.types.is_integer(typ)
-            && self.types.value_bits(typ) < Bits::new(self.target.pointer_width)
-        {
+        if is_address && !self.can_hold_address(typ) {
             self.reject_initializer(expr);
             return Initializer::None;
         }
@@ -588,7 +585,7 @@ impl<'a> super::linearize::Linearizer<'a> {
                 operand,
             } => {
                 // Try to compute the address as symbol + offset
-                if let Some((name, offset)) = self.eval_static_address(operand) {
+                if let Some((name, offset)) = self.eval_static_lvalue_address(operand) {
                     if offset == 0 {
                         Initializer::SymAddr(name)
                     } else {
@@ -624,8 +621,14 @@ impl<'a> super::linearize::Linearizer<'a> {
                 }
             }
 
-            // Cast expression - evaluate the inner expression
-            ExprKind::Cast { expr: inner, .. } => self.ast_init_in_native_order(inner, typ),
+            // Cast expression: evaluate the inner expression at `cast_type` so
+            // narrowing casts like `(unsigned int)(unsigned long)&x` or
+            // `(char)(long)&x` reject relocatable addresses rather than
+            // stripping the cast.
+            ExprKind::Cast {
+                expr: inner,
+                cast_type,
+            } => self.ast_init_in_native_order(inner, *cast_type),
 
             // Initializer list for arrays/structs
             ExprKind::InitList { elements } => self.ast_init_list_to_ir(elements, typ),
@@ -703,60 +706,38 @@ impl<'a> super::linearize::Linearizer<'a> {
                 left,
                 right,
             } => {
-                // C17 6.6 does not list it, but the difference of two addresses
-                // *into the same object* is a link-time constant and gcc folds
-                // it: `&a[2] - &a[0]` and `(char *)&s.b - (char *)&s.a` are
-                // ordinary idioms, and both were rejected here. Across two
-                // objects the distance is not known until they are laid out, so
-                // that stays a diagnostic -- which is what requiring one symbol
-                // on both sides enforces, matching gcc on `&a[0] - &b[0]`.
+                // Pure difference of two addresses into the same object.
                 if *op == BinaryOp::Sub {
-                    if let Some(diff) = self.static_address_difference(left, right) {
+                    if let Some(diff) = self.pure_static_address_difference(left, right) {
                         return Initializer::Int(diff);
                     }
                 }
 
-                // Try pointer/array + int or int + pointer/array → symbol address with offset
-                let is_ptr_or_array =
-                    |t: TypeId| matches!(self.types.kind(t), TypeKind::Pointer | TypeKind::Array);
-                // Which side is an *address*, not which side has a pointer
-                // type: `(unsigned long)&_text - 0x10000000L` is a relocation
-                // at an integer type, and asking the type alone rejected every
-                // one of them. The scale below still comes from the type, so
-                // an integer-typed address counts bytes and a pointer counts
-                // elements, which is what each means.
-                let _ = is_ptr_or_array;
+                // Which side is an *address* value (not a pointer variable read
+                // or scalar lvalue).
                 let (ptr_expr, int_expr, is_sub) = if self.is_address_valued(left) {
                     (left.as_ref(), right.as_ref(), *op == BinaryOp::Sub)
                 } else if self.is_address_valued(right) && *op == BinaryOp::Add {
                     (right.as_ref(), left.as_ref(), false)
                 } else {
-                    // Neither operand names a symbol, so this is ordinary
-                    // arithmetic that happens to use `+` or `-` -- except that
-                    // one of its leaves may still be the difference of two
-                    // addresses into one object, which is a constant although
-                    // neither address is.
-                    if let Some(val) = self.eval_const_with_address_difference(expr) {
+                    if let Some(val) = self.eval_const_init_expr(expr) {
                         return Initializer::Int(val);
                     }
                     self.reject_initializer(expr);
                     return Initializer::None;
                 };
 
-                // Evaluate the pointer side as a static address
-                if let Some((name, base_off)) = self.eval_static_address(ptr_expr) {
-                    // Evaluate the integer side as a constant
+                // Evaluate the pointer side as a static rvalue address.
+                if let Some((name, base_off)) = self.eval_static_rvalue_address(ptr_expr) {
                     if let Some(int_val) = self.eval_const_init_expr(int_expr) {
-                        // Get the pointee size for pointer arithmetic scaling
-                        let pointee_size = ptr_expr
-                            .typ
-                            .and_then(|t| self.types.arithmetic_pointee(t))
-                            .map(|t| self.types.byte_size(t).to_i64())
-                            .unwrap_or(1);
-                        let byte_offset = if is_sub {
-                            base_off - int_val as i64 * pointee_size
-                        } else {
-                            base_off + int_val as i64 * pointee_size
+                        let Some(byte_offset) =
+                            self.checked_ptr_byte_offset(ptr_expr, base_off, int_val, is_sub)
+                        else {
+                            error(
+                                self.expr_pos(expr),
+                                "overflow in pointer arithmetic initializer",
+                            );
+                            return Initializer::None;
                         };
                         if byte_offset == 0 {
                             Initializer::SymAddr(name)
@@ -808,127 +789,24 @@ impl<'a> super::linearize::Linearizer<'a> {
                 Initializer::None
             }
 
-            // Other constant expressions
-            // Try to evaluate as integer or float constant expression
+            // Other constant expressions: fold as integer constant or as a
+            // static *rvalue* address (decaying array/function member, etc.).
+            // Never take the address of a non-decaying lvalue such as `s.b`,
+            // `arr[2]`, or `t.p`.
             _ => {
-                // An arithmetic object folded above, at its own type.
                 if let Some(val) = self.eval_const_init_expr(expr) {
                     Initializer::Int(val)
-                } else if let Some((name, offset)) = self.eval_static_address(expr) {
-                    // Try as a static address (e.g., &global.field->subfield chains)
+                } else if let Some((name, offset)) = self.eval_static_rvalue_address(expr) {
                     if offset != 0 {
                         Initializer::SymAddrOffset(name, offset)
                     } else {
                         Initializer::SymAddr(name)
                     }
                 } else {
-                    // Hard error for non-empty expressions we can't evaluate
                     self.reject_initializer(expr);
                     Initializer::None
                 }
             }
-        }
-    }
-
-    /// The constant difference of two addresses into one object, in whatever
-    /// units the subtraction is written in.
-    ///
-    /// `ptr - ptr` counts elements (6.5.6p9) and so divides by the pointee
-    /// size; a subtraction of two addresses already cast to an integer type
-    /// counts bytes and does not. Both sides must resolve to the *same* symbol,
-    /// which is what keeps the cross-object form a diagnostic.
-    /// A constant whose leaves may include the difference of two addresses
-    /// into the same object.
-    ///
-    /// `(int)((void *)&v.p[1] - (void *)&v) + 1U` is an address constant by
-    /// C17 6.6p9, and its value is known at translation time although neither
-    /// address is. The ordinary constant evaluator stops at the subtraction,
-    /// because an address is not a constant to it; this walks the arithmetic
-    /// around one so the whole expression folds.
-    pub(crate) fn eval_const_with_address_difference(&mut self, expr: &Expr) -> Option<i128> {
-        if let Some(v) = self.eval_const_init_expr(expr) {
-            return Some(v);
-        }
-        match &expr.kind {
-            ExprKind::Cast { expr: inner, .. } => self.eval_const_with_address_difference(inner),
-            ExprKind::Binary { op, left, right } => {
-                if *op == BinaryOp::Sub {
-                    if let Some(diff) = self.static_address_difference(left, right) {
-                        return Some(diff);
-                    }
-                }
-                let l = self.eval_const_with_address_difference(left)?;
-                let r = self.eval_const_with_address_difference(right)?;
-                match op {
-                    BinaryOp::Add => l.checked_add(r),
-                    BinaryOp::Sub => l.checked_sub(r),
-                    BinaryOp::Mul => l.checked_mul(r),
-                    BinaryOp::Div if r != 0 => l.checked_div(r),
-                    _ => None,
-                }
-            }
-            _ => None,
-        }
-    }
-
-    fn static_address_difference(&mut self, left: &Expr, right: &Expr) -> Option<i128> {
-        let (lname, loff) = self.static_address_operand(left)?;
-        let (rname, roff) = self.static_address_operand(right)?;
-        if lname != rname {
-            return None;
-        }
-        let bytes = loff - roff;
-
-        // Scaled only when this really is a pointer difference. A cast to an
-        // integer type makes it ordinary arithmetic on two byte addresses.
-        let is_ptr = |t: Option<TypeId>| {
-            t.is_some_and(|t| matches!(self.types.kind(t), TypeKind::Pointer | TypeKind::Array))
-        };
-        if !is_ptr(left.typ) || !is_ptr(right.typ) {
-            return Some(bytes as i128);
-        }
-        // `void *` has no element size, and C makes the difference of two
-        // `void *` a byte count -- which gcc accepts and glibc relies on.
-        // Filtering a zero size out and giving up left
-        // `(void *)&v.p[0] - (void *)&v` unfoldable.
-        let elem = left
-            .typ
-            .and_then(|t| self.types.arithmetic_pointee(t))
-            .map(|t| self.types.byte_size(t).to_i64())
-            .unwrap_or(1)
-            .max(1);
-        Some((bytes / elem) as i128)
-    }
-
-    /// An operand of [`Self::static_address_difference`], resolved to the
-    /// symbol it addresses and a byte offset into it.
-    ///
-    /// Deliberately narrower than [`Self::eval_static_address`], which answers
-    /// for a bare `Ident` because its caller has already seen the `&`. Reaching
-    /// it directly from a subtraction would fold `int v, w; long d = v - w;` to
-    /// zero -- reading two variables, which is no kind of constant. So only an
-    /// expression that is *shaped* like an address qualifies: an `&`, an array
-    /// designator decaying to its first element, pointer arithmetic over one of
-    /// those, or any of them behind casts.
-    pub(crate) fn static_address_operand(&mut self, expr: &Expr) -> Option<(String, i64)> {
-        let is_ptr_or_array = expr
-            .typ
-            .is_some_and(|t| matches!(self.types.kind(t), TypeKind::Pointer | TypeKind::Array));
-        match &expr.kind {
-            // A cast changes the units the difference is counted in, not the
-            // address itself.
-            ExprKind::Cast { expr: inner, .. } => self.static_address_operand(inner),
-            ExprKind::Unary {
-                op: UnaryOp::AddrOf,
-                operand,
-            } => self.eval_static_address(operand),
-            ExprKind::Ident(_) | ExprKind::Index { .. } | ExprKind::Member { .. }
-                if is_ptr_or_array =>
-            {
-                self.eval_static_address(expr)
-            }
-            ExprKind::Binary { .. } if is_ptr_or_array => self.eval_static_address(expr),
-            _ => None,
         }
     }
 
@@ -2611,9 +2489,22 @@ impl<'a> super::linearize::Linearizer<'a> {
                             // A bit-field's value is placed bit by bit
                             // below, in the struct's order, converted to the
                             // field's own width.
-                            StructFieldVisitKind::Expr(expr) if visit.bit_width.is_some() => self
-                                .fold_scalar_init(&expr, visit.typ, visit.bit_width)
-                                .unwrap_or_else(|| self.ast_init_in_native_order(&expr, visit.typ)),
+                            StructFieldVisitKind::Expr(expr) if visit.bit_width.is_some() => {
+                                let init = self
+                                    .fold_scalar_init(&expr, visit.typ, visit.bit_width)
+                                    .unwrap_or_else(|| {
+                                        self.ast_init_in_native_order(&expr, visit.typ)
+                                    });
+                                if init.holds_address()
+                                    && (visit.bit_offset != Some(0)
+                                        || visit.bit_width != Some(self.target.pointer_width))
+                                {
+                                    self.reject_initializer(&expr);
+                                    Initializer::None
+                                } else {
+                                    init
+                                }
+                            }
                             StructFieldVisitKind::Expr(expr) => {
                                 self.ast_init_to_ir(&expr, visit.typ)
                             }
@@ -2668,6 +2559,23 @@ impl<'a> super::linearize::Linearizer<'a> {
                             ));
                             continue;
                         };
+                        // A byte-aligned pointer-width bit-field initialized
+                        // with a link-time address emits directly as a
+                        // relocation field (matching GCC).
+                        if bit_off == 0
+                            && bit_width == self.target.pointer_width
+                            && matches!(
+                                field.init,
+                                Initializer::SymAddr(_) | Initializer::SymAddrOffset(..)
+                            )
+                        {
+                            init_fields.push((
+                                ByteSize::from_usize(field.offset),
+                                ByteSize::new(u64::from(bit_width) / 8),
+                                field.init.clone(),
+                            ));
+                            continue;
+                        }
                         let Initializer::Int(value) = field.init else {
                             continue;
                         };
@@ -4525,6 +4433,97 @@ mod tests {
             "void f(void) { struct S { char c[4]; int n; } s = {.n = 7, .c[4] = 9}; (void)s; }\n",
             "union U { int i; char c[8]; }; static union U u = {.c[9] = 1};\n",
             "struct F { int n; long a[]; }; static struct F w = {1, {[0x2000000000000000] = 5}};\n",
+        ] {
+            let before = crate::diag::error_count();
+            let _ = crate::ir::linearize::test_linearize::linearize_source(src, &Target::host());
+            assert!(
+                crate::diag::error_count() > before,
+                "expected error for: {src}"
+            );
+        }
+    }
+
+    /// Typed address-difference folding, casts, float conversions, pure
+    /// compound-literal probing, 64-bit address bit-fields, and reversed
+    /// scalar_storage_order const read-back (LINS-2, LINS-3).
+    #[test]
+    fn static_const_addr_diff_bitfield_and_sso_readback() {
+        let src = "static int a[400];\n\
+                   static int x;\n\
+                   long d1 = (char)(&a[300] - &a[0]);\n\
+                   double d2 = &a[3] - &a[0];\n\
+                   long op_shl = (&a[3] - &a[0]) << 2;\n\
+                   long op_neg = -(&a[3] - &a[0]);\n\
+                   int op_eq = (&a[3] - &a[0]) == 3;\n\
+                   unsigned op_u = ((unsigned)(&a[1] - &a[0]) - 2) / 2;\n\
+                   float op_f = (float)(&a[5] - &a[0]) / 2;\n\
+                   int *cl_ptr = &(int){41} - 1;\n\
+                   struct { long p : 64; int q; } bf = { (long)&x, 5 };\n\
+                   struct __attribute__((scalar_storage_order(\"big-endian\"))) B { int x; short h; };\n\
+                   static const struct B cb = {1, 2};\n\
+                   int sso_y = cb.x;\n\
+                   int sso_h = cb.h;\n";
+        let before = crate::diag::error_count();
+        let module = crate::ir::linearize::test_linearize::linearize_source(src, &Target::host());
+        assert_eq!(
+            crate::diag::error_count(),
+            before,
+            "valid initializers failed"
+        );
+
+        let init_of = |name: &str| {
+            &module
+                .globals
+                .iter()
+                .find(|g| g.name == name)
+                .unwrap_or_else(|| panic!("missing global {name}"))
+                .init
+        };
+        assert_eq!(init_of("d1"), &Initializer::Int(44));
+        assert_eq!(
+            init_of("d2"),
+            &Initializer::Float(crate::float::FloatVal::from_f64(3.0))
+        );
+        assert_eq!(init_of("op_shl"), &Initializer::Int(12));
+        assert_eq!(init_of("op_neg"), &Initializer::Int(-3));
+        assert_eq!(init_of("op_eq"), &Initializer::Int(1));
+        assert_eq!(init_of("op_u"), &Initializer::Int(2147483647));
+        assert_eq!(
+            init_of("op_f"),
+            &Initializer::Float(crate::float::FloatVal::from_f64(2.5))
+        );
+        // Pure probing: `&(int){41} - 1` must emit only one `.CL` global.
+        let cl_count = module
+            .globals
+            .iter()
+            .filter(|g| g.name.starts_with(".CL"))
+            .count();
+        assert_eq!(cl_count, 1, "expected 1 .CL global, got {cl_count}");
+        // 64-bit address bit-field stores SymAddr("x").
+        let Initializer::Struct { fields, .. } = init_of("bf") else {
+            panic!("expected struct init for bf");
+        };
+        assert!(
+            fields.iter().any(|(off, _, init)| *off == ByteSize::ZERO
+                && init == &Initializer::SymAddr("x".into())),
+            "64-bit address bit-field lost relocation: {fields:?}"
+        );
+        // Reversed scalar_storage_order const struct reads back native values.
+        assert_eq!(init_of("sso_y"), &Initializer::Int(1));
+        assert_eq!(init_of("sso_h"), &Initializer::Int(2));
+    }
+
+    /// Non-constant lvalue reads, narrowing address casts, and float address
+    /// initializers must be rejected (LINS-2, LINS-3).
+    #[test]
+    fn non_const_lvalues_and_invalid_address_casts_are_rejected() {
+        for src in [
+            "struct S { long a, b; } s; long y = s.b;\n",
+            "long arr[4]; long z = arr[2];\n",
+            "struct T { int *p; } t; int *q = t.p;\n",
+            "int x; unsigned long u = (unsigned int)(unsigned long)&x;\n",
+            "int x; long l = (char)(long)&x;\n",
+            "int s; float f = (long)&s;\n",
         ] {
             let before = crate::diag::error_count();
             let _ = crate::ir::linearize::test_linearize::linearize_source(src, &Target::host());

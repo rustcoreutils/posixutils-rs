@@ -1938,8 +1938,6 @@ impl<'a> super::linearize::Linearizer<'a> {
         }
     }
 
-    /// Evaluate a constant expression (for case labels, static initializers)
-    ///
     /// Copy a string literal's code units into an array object, followed by
     /// its null terminator.
     ///
@@ -2170,50 +2168,54 @@ impl<'a> super::linearize::Linearizer<'a> {
 
     /// The byte offset `array[index]` adds to the address of `array`.
     ///
-    /// Shared by the two static-address walks, which differ only in whether
-    /// they may intern a literal, not in what a subscript means.
+    /// Shared by the pure and committing static-address walks, using checked
+    /// arithmetic so huge indices cannot wrap or panic.
     pub(crate) fn index_byte_offset(&self, array: &Expr, index: &Expr) -> Option<i64> {
-        let idx = self.eval_const_init_expr(index)?;
+        let idx = i64::try_from(self.eval_const_init_expr(index)?).ok()?;
         let elem_type = self.types.base_type(array.typ?)?;
-        Some(idx as i64 * self.types.byte_size(elem_type).to_i64())
+        let step = self.types.byte_size(elem_type).to_i64();
+        idx.checked_mul(step)
     }
 
-    /// Evaluate a static address expression (for initializers like `&symbol.field`)
-    ///
-    /// Reached only from the initializer path, so a subscript folds with
-    /// [`Self::eval_const_init_expr`]: `const int c = 5; int *p = &a[c-3];`
-    /// is an ordinary static initializer and gcc accepts it.
-    ///
-    /// Returns Some((symbol_name, offset)) if the expression is a valid static address,
-    /// or None if it can't be computed at compile time.
-    /// Is this expression an *address*, whatever its type says?
-    ///
-    /// A pointer is one, as are an array and a function, which decay to one.
-    /// So is a cast of one: `(unsigned long)&x` has integer type and is still
-    /// a relocation, which is how a kernel or a linker script's C half writes
-    /// an address constant.
-    ///
-    /// An object *read* is not one, however freely its address could be
-    /// taken. `int v = 5; int w = v + 1;` is not a constant expression, and
-    /// asking `eval_static_address` alone would have answered that it was --
-    /// that walk takes the address of any named object it is handed.
-    pub(crate) fn is_address_valued(&self, expr: &Expr) -> bool {
-        if expr
-            .typ
-            .is_some_and(|t| self.types.kind(self.types.decayed_value(t)) == TypeKind::Pointer)
-        {
-            return true;
+    /// Whether a value of type `typ` can carry a relocatable address without
+    /// losing information: pointers and integers at least pointer-wide.
+    pub(crate) fn can_hold_address(&self, typ: TypeId) -> bool {
+        match self.types.kind(typ) {
+            TypeKind::Pointer => true,
+            _ if self.types.is_integer(typ) => {
+                self.types.value_bits(typ) >= Bits::new(self.target.pointer_width)
+            }
+            _ => false,
         }
+    }
+
+    /// Is this expression an *address value*, whatever its type says?
+    ///
+    /// True for `&obj`, string/func/label addresses, decaying arrays and
+    /// functions, non-narrowing casts of an address, and address +/- integer.
+    /// False for object reads (including reads of pointer variables like `t.p`
+    /// or `s.b`), which are runtime values rather than link-time addresses.
+    pub(crate) fn is_address_valued(&self, expr: &Expr) -> bool {
         match &expr.kind {
-            ExprKind::Cast { expr: inner, .. } => self.is_address_valued(inner),
             ExprKind::Unary {
                 op: UnaryOp::AddrOf,
                 ..
-            } => true,
-            // An address plus or minus an integer is an address. An address
-            // *minus an address* is an integer -- a byte or element count --
-            // so the difference of two members of one object must not be read
-            // as a relocation.
+            }
+            | ExprKind::StringLit(_)
+            | ExprKind::WideStringLit(_)
+            | ExprKind::Utf16StringLit(_)
+            | ExprKind::Utf32StringLit(_)
+            | ExprKind::FuncName
+            | ExprKind::LabelAddr(_) => true,
+            ExprKind::Ident(_)
+            | ExprKind::Member { .. }
+            | ExprKind::Arrow { .. }
+            | ExprKind::Index { .. }
+            | ExprKind::CompoundLiteral { .. } => expr.typ.is_some_and(|t| self.types.decays(t)),
+            ExprKind::Cast {
+                cast_type,
+                expr: inner,
+            } => self.can_hold_address(*cast_type) && self.is_address_valued(inner),
             ExprKind::Binary { op, left, right } => {
                 let (l, r) = (self.is_address_valued(left), self.is_address_valued(right));
                 match op {
@@ -2226,13 +2228,155 @@ impl<'a> super::linearize::Linearizer<'a> {
         }
     }
 
-    pub(crate) fn eval_static_address(&mut self, expr: &Expr) -> Option<(String, i64)> {
+    /// Scale `int_val` by `ptr_expr`'s arithmetic pointee size and apply it to
+    /// `base_offset` with checked 64-bit arithmetic.
+    pub(crate) fn checked_ptr_byte_offset(
+        &self,
+        ptr_expr: &Expr,
+        base_offset: i64,
+        int_val: i128,
+        is_sub: bool,
+    ) -> Option<i64> {
+        let count = i64::try_from(int_val).ok()?;
+        let pointee_size = ptr_expr
+            .typ
+            .and_then(|t| self.types.arithmetic_pointee(t))
+            .map(|t| self.types.byte_size(t).to_i64())
+            .unwrap_or(1);
+        let delta = count.checked_mul(pointee_size)?;
+        if is_sub {
+            base_offset.checked_sub(delta)
+        } else {
+            base_offset.checked_add(delta)
+        }
+    }
+
+    /// Pure (`&self`) static address evaluation for an rvalue expression.
+    /// Does not intern literals or mint compound-literal globals, so it can be
+    /// called speculatively from `ConstEnv` without polluting the module.
+    pub(crate) fn eval_pure_rvalue_address(&self, expr: &Expr) -> Option<(String, i64)> {
         match &expr.kind {
-            // A literal has a perfectly good static address, but only once it
-            // has been interned and given a label -- which is why this walk
-            // takes `&mut self`. Handling them anywhere but here means
-            // handling the nodes *above* them twice; that split is what made
-            // `"X" + 1` work while `&("X"[0])` was a diagnostic.
+            ExprKind::Cast {
+                cast_type,
+                expr: inner,
+            } => {
+                if !self.can_hold_address(*cast_type) {
+                    return None;
+                }
+                self.eval_pure_rvalue_address(inner)
+            }
+            ExprKind::Unary {
+                op: UnaryOp::AddrOf,
+                operand,
+            } => self.eval_pure_lvalue_address(operand),
+            ExprKind::Ident(_)
+            | ExprKind::Member { .. }
+            | ExprKind::Arrow { .. }
+            | ExprKind::Index { .. }
+                if expr.typ.is_some_and(|t| self.types.decays(t)) =>
+            {
+                self.eval_pure_lvalue_address(expr)
+            }
+            ExprKind::Binary {
+                op: op @ (BinaryOp::Add | BinaryOp::Sub),
+                left,
+                right,
+            } => {
+                let (ptr_expr, int_expr, is_sub) = if self.is_address_valued(left) {
+                    (left.as_ref(), right.as_ref(), *op == BinaryOp::Sub)
+                } else if self.is_address_valued(right) && *op == BinaryOp::Add {
+                    (right.as_ref(), left.as_ref(), false)
+                } else {
+                    return None;
+                };
+                let (name, base_offset) = self.eval_pure_rvalue_address(ptr_expr)?;
+                let int_val = self.eval_const_init_expr(int_expr)?;
+                let offset =
+                    self.checked_ptr_byte_offset(ptr_expr, base_offset, int_val, is_sub)?;
+                Some((name, offset))
+            }
+            _ => None,
+        }
+    }
+
+    /// Pure (`&self`) static address evaluation for an lvalue designator
+    /// (the operand of `&`, or the base of `.` / `[]`).
+    fn eval_pure_lvalue_address(&self, expr: &Expr) -> Option<(String, i64)> {
+        match &expr.kind {
+            ExprKind::Ident(symbol_id) => Some((self.global_name_of(*symbol_id)?, 0)),
+            ExprKind::Member { expr: base, member } => {
+                let (name, base_offset) = self.eval_pure_lvalue_address(base)?;
+                let (at, _) = crate::constexpr::member_at(self, base.typ?, *member)?;
+                Some((name, base_offset.checked_add(at as i64)?))
+            }
+            ExprKind::Arrow { expr: base, member } => {
+                let (name, base_offset) = self.eval_pure_rvalue_address(base)?;
+                let pointee = self.types.base_type(base.typ?)?;
+                let (at, _) = crate::constexpr::member_at(self, pointee, *member)?;
+                Some((name, base_offset.checked_add(at as i64)?))
+            }
+            ExprKind::Index { array, index } => {
+                let arr_is_ptr = array.typ.is_some_and(|t| {
+                    matches!(self.types.kind(t), TypeKind::Pointer | TypeKind::Array)
+                });
+                let (arr_expr, idx_expr) = if arr_is_ptr {
+                    (array.as_ref(), index.as_ref())
+                } else {
+                    (index.as_ref(), array.as_ref())
+                };
+                let (name, base_offset) = if self.types.kind(arr_expr.typ?) == TypeKind::Array {
+                    self.eval_pure_lvalue_address(arr_expr)?
+                } else {
+                    self.eval_pure_rvalue_address(arr_expr)?
+                };
+                let elem_off = self.index_byte_offset(arr_expr, idx_expr)?;
+                Some((name, base_offset.checked_add(elem_off)?))
+            }
+            ExprKind::Unary {
+                op: UnaryOp::Deref,
+                operand,
+            } => self.eval_pure_rvalue_address(operand),
+            ExprKind::Cast {
+                cast_type,
+                expr: inner,
+            } => {
+                if !self.can_hold_address(*cast_type) {
+                    return None;
+                }
+                self.eval_pure_lvalue_address(inner)
+            }
+            _ => None,
+        }
+    }
+
+    /// Pure constant difference between two addresses into the same static
+    /// object, in elements (for pointer operands) or bytes (for integer casts).
+    pub(crate) fn pure_static_address_difference(&self, left: &Expr, right: &Expr) -> Option<i128> {
+        let (lname, loff) = self.eval_pure_rvalue_address(left)?;
+        let (rname, roff) = self.eval_pure_rvalue_address(right)?;
+        if lname != rname {
+            return None;
+        }
+        let bytes = i128::from(loff) - i128::from(roff);
+        let is_ptr = |t: Option<TypeId>| {
+            t.is_some_and(|t| matches!(self.types.kind(t), TypeKind::Pointer | TypeKind::Array))
+        };
+        if !is_ptr(left.typ) || !is_ptr(right.typ) {
+            return Some(bytes);
+        }
+        let elem = left
+            .typ
+            .and_then(|t| self.types.arithmetic_pointee(t))
+            .map(|t| i128::from(self.types.byte_size(t).to_i64()))
+            .unwrap_or(1)
+            .max(1);
+        Some(bytes / elem)
+    }
+
+    /// Evaluate an rvalue static address expression, interning string literals
+    /// and compound literals on demand once committed to an address result.
+    pub(crate) fn eval_static_rvalue_address(&mut self, expr: &Expr) -> Option<(String, i64)> {
+        match &expr.kind {
             ExprKind::StringLit(lit) => {
                 let lit = lit.clone();
                 Some((self.module.add_string(lit), 0))
@@ -2245,10 +2389,78 @@ impl<'a> super::linearize::Linearizer<'a> {
                 let units = units.clone();
                 Some((self.module.add_utf32_string(units), 0))
             }
+            ExprKind::FuncName => {
+                let name = self.str(self.current_func_ident).to_string();
+                Some((self.module.add_string(name), 0))
+            }
+            ExprKind::CompoundLiteral { typ, elements } if self.types.decays(*typ) => {
+                let name = format!(".CL{}", self.compound_literal_counter);
+                self.compound_literal_counter += 1;
+                let typ = *typ;
+                let elements = elements.clone();
+                let init = self.new_static_object_init(&elements, typ);
+                self.module.add_global(&name, typ, init);
+                Some((name, 0))
+            }
+            ExprKind::Unary {
+                op: UnaryOp::AddrOf,
+                operand,
+            } => self.eval_static_lvalue_address(operand),
+            ExprKind::Ident(_)
+            | ExprKind::Member { .. }
+            | ExprKind::Arrow { .. }
+            | ExprKind::Index { .. }
+                if expr.typ.is_some_and(|t| self.types.decays(t)) =>
+            {
+                self.eval_static_lvalue_address(expr)
+            }
+            ExprKind::Cast {
+                cast_type,
+                expr: inner,
+            } => {
+                if !self.can_hold_address(*cast_type) {
+                    return None;
+                }
+                self.eval_static_rvalue_address(inner)
+            }
+            ExprKind::Binary {
+                op: op @ (BinaryOp::Add | BinaryOp::Sub),
+                left,
+                right,
+            } => {
+                let (ptr_expr, int_expr, is_sub) = if self.is_address_valued(left) {
+                    (left.as_ref(), right.as_ref(), *op == BinaryOp::Sub)
+                } else if self.is_address_valued(right) && *op == BinaryOp::Add {
+                    (right.as_ref(), left.as_ref(), false)
+                } else {
+                    return None;
+                };
+                let (name, base_offset) = self.eval_static_rvalue_address(ptr_expr)?;
+                let int_val = self.eval_const_init_expr(int_expr)?;
+                let byte_offset =
+                    self.checked_ptr_byte_offset(ptr_expr, base_offset, int_val, is_sub)?;
+                Some((name, byte_offset))
+            }
+            _ => None,
+        }
+    }
 
-            // A compound literal at file scope has static storage duration
-            // (C99 6.5.2.5p5), so it is an object with an address -- but it
-            // only acquires one when it is given a name here.
+    /// Evaluate an lvalue static address expression (operand of `&`, base of
+    /// `.` or array `[]`), interning string/compound literals as needed.
+    pub(crate) fn eval_static_lvalue_address(&mut self, expr: &Expr) -> Option<(String, i64)> {
+        match &expr.kind {
+            ExprKind::StringLit(lit) => {
+                let lit = lit.clone();
+                Some((self.module.add_string(lit), 0))
+            }
+            ExprKind::Utf16StringLit(units) => {
+                let units = units.clone();
+                Some((self.module.add_utf16_string(units), 0))
+            }
+            ExprKind::WideStringLit(units) | ExprKind::Utf32StringLit(units) => {
+                let units = units.clone();
+                Some((self.module.add_utf32_string(units), 0))
+            }
             ExprKind::CompoundLiteral { typ, elements } => {
                 let name = format!(".CL{}", self.compound_literal_counter);
                 self.compound_literal_counter += 1;
@@ -2258,97 +2470,48 @@ impl<'a> super::linearize::Linearizer<'a> {
                 self.module.add_global(&name, typ, init);
                 Some((name, 0))
             }
-
-            // `&*x` is `x`: the pair cancels and no object is read. The
-            // operand has to be something already *shaped* like an address,
-            // which is what `static_address_operand` decides -- the `Ident`
-            // arm below answers with the address *of* an object, because
-            // every other caller has already seen an `&`, so recursing into
-            // it here would fold `&*p` to the address of `p` rather than to
-            // its value.
             ExprKind::Unary {
                 op: UnaryOp::Deref,
                 operand,
-            } => {
-                let operand = operand.clone();
-                self.static_address_operand(&operand)
-            }
-
-            // Simple identifier: &symbol
+            } => self.eval_static_rvalue_address(operand),
             ExprKind::Ident(symbol_id) => Some((self.global_name_of(*symbol_id)?, 0)),
-
-            // Member access: expr.member
             ExprKind::Member { expr: base, member } => {
-                // Recursively evaluate the base address
-                let (name, base_offset) = self.eval_static_address(base)?;
+                let (name, base_offset) = self.eval_static_lvalue_address(base)?;
                 let (at, _) = crate::constexpr::member_at(self, base.typ?, *member)?;
-                Some((name, base_offset + at as i64))
+                Some((name, base_offset.checked_add(at as i64)?))
             }
-
-            // Arrow access: expr->member (pointer dereference + member access)
-            // Can be a static address when the pointer is a static address-of expression
-            // (e.g., (&static_struct.field)->subfield in CPython macros)
             ExprKind::Arrow { expr: base, member } => {
-                let (name, base_offset) = self.eval_static_address(base)?;
+                let (name, base_offset) = self.eval_static_rvalue_address(base)?;
                 let pointee = self.types.base_type(base.typ?)?;
                 let (at, _) = crate::constexpr::member_at(self, pointee, *member)?;
-                Some((name, base_offset + at as i64))
+                Some((name, base_offset.checked_add(at as i64)?))
             }
-
-            // Array subscript: array[index]
             ExprKind::Index { array, index } => {
-                let (name, base_offset) = self.eval_static_address(array)?;
-                Some((name, base_offset + self.index_byte_offset(array, index)?))
+                let arr_is_ptr = array.typ.is_some_and(|t| {
+                    matches!(self.types.kind(t), TypeKind::Pointer | TypeKind::Array)
+                });
+                let (arr_expr, idx_expr) = if arr_is_ptr {
+                    (array.as_ref(), index.as_ref())
+                } else {
+                    (index.as_ref(), array.as_ref())
+                };
+                let (name, base_offset) = if self.types.kind(arr_expr.typ?) == TypeKind::Array {
+                    self.eval_static_lvalue_address(arr_expr)?
+                } else {
+                    self.eval_static_rvalue_address(arr_expr)?
+                };
+                let elem_off = self.index_byte_offset(arr_expr, idx_expr)?;
+                Some((name, base_offset.checked_add(elem_off)?))
             }
-
-            // Address-of: &expr → same as evaluating expr as static address
-            ExprKind::Unary {
-                op: UnaryOp::AddrOf,
-                operand,
-            } => self.eval_static_address(operand),
-
-            // Cast - evaluate the inner expression
-            ExprKind::Cast { expr: inner, .. } => self.eval_static_address(inner),
-
-            // Binary add/sub with pointer operand: ptr + int or ptr - int
-            ExprKind::Binary {
-                op: op @ (BinaryOp::Add | BinaryOp::Sub),
-                left,
-                right,
+            ExprKind::Cast {
+                cast_type,
+                expr: inner,
             } => {
-                // Which side names a symbol, not which side has a pointer
-                // type. A cast to an integer makes `(unsigned long)&_text - 1`
-                // ordinary arithmetic to the type system and a relocation with
-                // an addend to the linker, and asking the type alone answered
-                // "not a constant expression" for every such initializer --
-                // which is how a kernel or a linker script's C half is
-                // written.
-                let (ptr_expr, int_expr, is_sub) = if self.is_address_valued(left) {
-                    (left.as_ref(), right.as_ref(), *op == BinaryOp::Sub)
-                } else if self.is_address_valued(right) && *op == BinaryOp::Add {
-                    (right.as_ref(), left.as_ref(), false)
-                } else {
+                if !self.can_hold_address(*cast_type) {
                     return None;
-                };
-
-                let (name, base_offset) = self.eval_static_address(ptr_expr)?;
-                let int_val = self.eval_const_init_expr(int_expr)?;
-
-                // Scale by pointee size for pointer arithmetic
-                let pointee_size = ptr_expr
-                    .typ
-                    .and_then(|t| self.types.arithmetic_pointee(t))
-                    .map(|t| self.types.byte_size(t).to_i64())
-                    .unwrap_or(1);
-                let byte_offset = if is_sub {
-                    base_offset - int_val as i64 * pointee_size
-                } else {
-                    base_offset + int_val as i64 * pointee_size
-                };
-
-                Some((name, byte_offset))
+                }
+                self.eval_static_lvalue_address(inner)
             }
-
             _ => None,
         }
     }
@@ -3531,19 +3694,70 @@ impl crate::constexpr::ConstEnv for Linearizer<'_> {
     }
 
     fn subobject_value(&self, expr: &Expr, scope: ConstScope) -> Option<i128> {
+        let typ = expr.typ?;
         match (scope, self.const_subobject_init(expr)?) {
-            (ConstScope::StaticInitializer, crate::ir::Initializer::Int(v)) => Some(*v),
+            (ConstScope::StaticInitializer, crate::ir::Initializer::Int(v)) => {
+                let bytes = self.types.byte_size(typ).to_usize();
+                if bytes > 1 && self.types.reverses_storage(typ) {
+                    let width = bytes * 8;
+                    let kept = if width >= 128 {
+                        *v as u128
+                    } else {
+                        (*v as u128) & ((1u128 << width) - 1)
+                    };
+                    return Some((kept.swap_bytes() >> (128 - width)) as i128);
+                }
+                Some(*v)
+            }
             _ => None,
         }
     }
 
     fn float_subobject_value(&self, expr: &Expr, scope: ConstScope) -> Option<FloatVal> {
-        match (scope, self.const_subobject_init(expr)?) {
-            (ConstScope::StaticInitializer, crate::ir::Initializer::Float(v)) => Some(*v),
-            (ConstScope::StaticInitializer, crate::ir::Initializer::Int(v)) => {
-                Some(FloatVal::from_i128(*v))
+        let typ = expr.typ?;
+        let init = self.const_subobject_init(expr)?;
+        if scope != ConstScope::StaticInitializer {
+            return None;
+        }
+        if self.types.reverses_storage(typ) {
+            if let crate::ir::Initializer::Int(v) = init {
+                let bytes = self.types.byte_size(typ).to_usize();
+                let fmt = self.types.fp_format(typ)?;
+                let width = bytes * 8;
+                let kept = if width >= 128 {
+                    *v as u128
+                } else {
+                    (*v as u128) & ((1u128 << width) - 1)
+                };
+                let native = kept.swap_bytes() >> (128 - width);
+                return match fmt {
+                    crate::float::FpFormat::Binary32 => {
+                        Some(FloatVal::from_f64(f64::from(f32::from_bits(native as u32))))
+                    }
+                    crate::float::FpFormat::Binary64 => {
+                        Some(FloatVal::from_f64(f64::from_bits(native as u64)))
+                    }
+                    _ => None,
+                };
             }
+        }
+        match init {
+            crate::ir::Initializer::Float(v) => Some(*v),
+            crate::ir::Initializer::Int(v) => Some(FloatVal::from_i128(*v)),
             _ => None,
+        }
+    }
+
+    fn static_address_difference(
+        &self,
+        left: &Expr,
+        right: &Expr,
+        scope: ConstScope,
+    ) -> Option<i128> {
+        if scope == ConstScope::StaticInitializer {
+            self.pure_static_address_difference(left, right)
+        } else {
+            None
         }
     }
 

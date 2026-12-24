@@ -58,9 +58,11 @@ linearize ─► ssa ─► target mapping ─► optimize ─► libcall fallba
   `arch/regalloc.rs`) runs on lowered HIR, not on LIR. It assigns every pseudo
   a location (`Loc`: a register, a stack slot, an immediate or a symbol).
   Register constraints, such as division's `rax:rdx` or variable shifts' `rcx`
-  on x86-64, come from per-opcode tables (`opcode_constraints`). A few
-  registers are reserved as codegen scratch and never allocated: R10/R11 on
-  x86-64; X9–X11, V16–V18 and the legalizer's X15 on AArch64.
+  on x86-64, come from per-opcode tables (`opcode_constraints`). On x86-64,
+  R10 and R11 are allocatable with per-instruction `Spared::Nothing` scratch
+  constraints so non-scratch instructions and inline asm can use them; on
+  AArch64, X9–X11, V16–V18 and the legalizer's X15 remain reserved as codegen
+  scratch and are never allocated.
 - **Instruction selection** is a `match insn.op` per target
   (`emit_insn` in `arch/*/codegen.rs`), split by topic into `expression.rs`,
   `memory.rs`, `call.rs`, `float.rs`, `atomic.rs`, `inline_asm.rs`, `frame.rs`

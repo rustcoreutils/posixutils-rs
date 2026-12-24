@@ -246,6 +246,8 @@ impl X86_64CodeGen {
             .with_tls_access(self.base.tls_call_access())
             .with_stack_guard(guarded);
         self.locations = alloc.allocate(func, types);
+        self.asm_free_regs = alloc.asm_free_regs().clone();
+        self.insn_pos = 0;
         self.stack_guard = alloc.stack_guard_slot();
         self.int128_pseudos = alloc.int128_pseudos().clone();
         self.pseudos = crate::arch::codegen::PseudoTable::new(&func.pseudos);

@@ -8,28 +8,8 @@ keeping one here reads as a backlog item nobody is picking up.
 
 ## Table of Contents
 
-- [Technical Debt](#technical-debt)
 - [Optimization Passes](#optimization-passes)
 - [Assembly Peephole Optimizations](#assembly-peephole-optimizations)
-
-## Technical Debt
-
-### R10 and R11 are never allocated
-
-`Reg::allocatable()` (`arch/x86_64/regalloc.rs`) leaves out R10 and R11 in
-every function, because x86-64 emitters take them as scratch without asking.
-The per-opcode half of the fix exists -- `opcode_clobbers_r10_r11` already
-turns an opcode's scratch use into a constraint point -- but it cannot be
-switched on while scratch use crosses IR-instruction boundaries: the variadic
-register save area, the restore of spilled arguments, and several
-multi-instruction floating-point and struct lowerings hold a value in R10/R11
-from one instruction to the next.
-
-Done is R10 and R11 in `Reg::allocatable()`, with each of those emitters
-either confined to one instruction's lowering or declaring its scratch as a
-constraint.
-
----
 
 ## Optimization Passes
 

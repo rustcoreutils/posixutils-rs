@@ -514,7 +514,9 @@ impl X86_64CodeGen {
     /// and any of them can be where the allocator put the pointer.
     fn atomic_mem_operand(&mut self, addr: PseudoId, disp: i64, scratch: Reg) -> MemAddr {
         match self.scalar_mem_operand(addr, disp, scratch) {
-            MemAddr::BaseOffset { base, offset } if Reg::allocatable().contains(&base) => {
+            MemAddr::BaseOffset { base, offset }
+                if base != scratch && Reg::allocatable().contains(&base) =>
+            {
                 self.push_lir(X86Inst::Mov {
                     size: OperandSize::B64,
                     src: GpOperand::Reg(base),

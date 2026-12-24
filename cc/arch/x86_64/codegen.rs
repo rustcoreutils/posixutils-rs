@@ -121,6 +121,12 @@ pub struct X86_64CodeGen {
     /// The register the current function reaches displacements past 32
     /// bits through, when its frame may have any; see `super::legalize`.
     pub(super) far_scratch: Option<Reg>,
+    /// Free GP registers available as temps at each `Opcode::Asm` flat
+    /// instruction position, computed by `RegAlloc::compute_asm_free_regs`.
+    pub(super) asm_free_regs: HashMap<usize, Vec<Reg>>,
+    /// Flat linear index of the instruction currently being emitted in the
+    /// current function (matches `func.blocks.iter().flat_map(|b| &b.insns)`).
+    pub(super) insn_pos: usize,
 }
 
 impl X86_64CodeGen {
@@ -157,6 +163,8 @@ impl X86_64CodeGen {
             incoming_pointers: HashSet::new(),
             unprobed_frame: 0,
             far_scratch: None,
+            asm_free_regs: HashMap::new(),
+            insn_pos: 0,
         }
     }
 
@@ -647,6 +655,7 @@ impl X86_64CodeGen {
         // Emit instructions
         for insn in &block.insns {
             self.emit_insn(insn, types);
+            self.insn_pos += 1;
         }
     }
 

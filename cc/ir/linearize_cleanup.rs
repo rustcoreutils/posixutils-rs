@@ -251,7 +251,7 @@ impl Linearizer<'_> {
         }
         let slot = self.alloc_pseudo();
         let name = format!("__eh_exception.{}", slot.0);
-        self.named_local(slot, name, self.types.void_ptr_id, None, None);
+        self.synthetic_local(slot, name, self.types.void_ptr_id, None, None);
         self.unwind.exception = Some(slot);
         slot
     }

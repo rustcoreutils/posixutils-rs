@@ -69,6 +69,8 @@ enum OperandSetup {
 struct OperandRegs {
     clobbered: Vec<Reg>,
     ip: Vec<Reg>,
+    /// Free allocatable GP registers at this asm position (A64-8).
+    free_gp: Vec<Reg>,
     legalize_reg_free: bool,
     /// Offer X15 before the others: the statement has an operand that may
     /// not take it, which must be left one that it may.
@@ -78,7 +80,7 @@ struct OperandRegs {
 }
 
 impl OperandRegs {
-    fn new(clobbers: &[String], pinned: &[Reg], legalize_reg_first: bool) -> Self {
+    fn new(clobbers: &[String], pinned: &[Reg], free_gp: &[Reg], legalize_reg_first: bool) -> Self {
         let clobbered: Vec<Reg> = clobbers
             .iter()
             .filter_map(|c| parse_gp_clobber_name(c))
@@ -88,10 +90,17 @@ impl OperandRegs {
             .into_iter()
             .filter(|r| !clobbered.contains(r))
             .collect();
+        let free_gp: Vec<Reg> = free_gp
+            .iter()
+            .copied()
+            .filter(|r| !clobbered.contains(r))
+            .rev()
+            .collect();
         let legalize_reg_free = !clobbered.contains(&LEGALIZE_REG);
         Self {
             clobbered,
             ip,
+            free_gp,
             legalize_reg_free,
             legalize_reg_first,
             given: Vec::new(),
@@ -99,9 +108,8 @@ impl OperandRegs {
         }
     }
 
-    /// The next free scratch register, spending `gp_scratch` -- the
-    /// statement's shared codegen-scratch budget -- only after X16/X17, and
-    /// X15 last and only when `legalize_reg_ok`.
+    /// The next free register: X16/X17, then `gp_scratch` (X9-X11), then free
+    /// allocatable GP registers (`free_gp`), and X15 last when `legalize_reg_ok`.
     fn take(&mut self, gp_scratch: &mut Vec<Reg>, legalize_reg_ok: bool) -> Option<Reg> {
         if legalize_reg_ok && self.legalize_reg_first && self.legalize_reg_free {
             self.legalize_reg_free = false;
@@ -114,6 +122,9 @@ impl OperandRegs {
             if !self.clobbered.contains(&r) {
                 return Some(r);
             }
+        }
+        if let Some(r) = self.free_gp.pop() {
+            return Some(r);
         }
         if legalize_reg_ok {
             return std::mem::take(&mut self.legalize_reg_free).then_some(LEGALIZE_REG);
@@ -272,10 +283,16 @@ impl Aarch64CodeGen {
         let mut vec_output_moves: Vec<(VReg, Loc, Bits)> = Vec::new();
         // Vector operands copied into their scratch before it.
         let mut vec_input_moves: Vec<(VReg, Loc, Bits)> = Vec::new();
-        // Operands that have to be put in a scratch register first.
+        // Operands that have to be put in a register first.
+        let free_gp = self
+            .asm_free_regs
+            .get(&self.insn_pos)
+            .cloned()
+            .unwrap_or_default();
         let mut addr_regs = OperandRegs::new(
             &asm_data.clobbers,
             &pinned,
+            &free_gp,
             asm_data
                 .outputs
                 .iter()
@@ -1274,5 +1291,32 @@ impl Aarch64CodeGen {
             Loc::FImm(v, fp_size) => AsmOperandValue::Float(*v, *fp_size),
             Loc::Global(name) => AsmOperandValue::Mem(name.clone()),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    /// An inline asm statement with an early-clobber output and 7 constant
+    /// `"r"` inputs must succeed by drawing from free allocatable GP registers
+    /// in addition to the 6 scratch registers (A64-8).
+    #[test]
+    fn aarch64_inline_asm_accepts_seven_constant_r_inputs() {
+        let asm = crate::test_compile::asm_for(
+            "a64_8_asm.c",
+            "long f(void) {\n\
+               long r;\n\
+               __asm__ (\"add %0, %1, %2\\n\\t\"\n\
+                        \"add %0, %0, %3\\n\\t\"\n\
+                        \"add %0, %0, %4\\n\\t\"\n\
+                        \"add %0, %0, %5\\n\\t\"\n\
+                        \"add %0, %0, %6\\n\\t\"\n\
+                        \"add %0, %0, %7\"\n\
+                        : \"=&r\"(r)\n\
+                        : \"r\"(1L), \"r\"(2L), \"r\"(3L), \"r\"(4L), \"r\"(5L), \"r\"(6L), \"r\"(7L));\n\
+               return r;\n\
+             }\n",
+            &["--target=aarch64-linux-gnu", "-O2"],
+        );
+        assert!(asm.contains("add "), "expected emitted asm body:\n{asm}");
     }
 }

@@ -2316,7 +2316,7 @@ impl<'a> super::linearize::Linearizer<'a> {
     /// grow the stack on every evaluation until the function returned.
     pub(crate) fn frame_temp(&mut self, prefix: &str, typ: TypeId) -> PseudoId {
         let sym = self.alloc_pseudo();
-        self.named_local(
+        self.synthetic_local(
             sym,
             format!("{prefix}_{}", sym.0),
             typ,
@@ -2324,6 +2324,22 @@ impl<'a> super::linearize::Linearizer<'a> {
             None,
         );
         sym
+    }
+
+    /// Make `sym` the `Sym` pseudo of a compiler-introduced temporary frame
+    /// local (omitted from DWARF debug info).
+    pub(crate) fn synthetic_local(
+        &mut self,
+        sym: PseudoId,
+        name: String,
+        typ: TypeId,
+        decl_block: Option<BasicBlockId>,
+        explicit_align: Option<u32>,
+    ) {
+        if let Some(func) = &mut self.current_func {
+            func.add_pseudo(Pseudo::sym(sym, name.clone()));
+            func.add_synthetic_local(name, sym, typ, decl_block, explicit_align);
+        }
     }
 
     /// Make `sym` the `Sym` pseudo of a frame local called `name`.

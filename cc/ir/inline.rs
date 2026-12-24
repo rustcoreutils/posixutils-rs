@@ -1682,6 +1682,7 @@ fn add_inlined_locals(ctx: &mut InlineContext, callee: &Function) {
                 typ: local_var.typ,
                 decl_block,
                 explicit_align: local_var.explicit_align,
+                synthetic: true,
             },
         );
     }

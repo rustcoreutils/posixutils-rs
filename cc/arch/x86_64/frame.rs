@@ -389,34 +389,57 @@ impl X86_64CodeGen {
     /// next one. A local with no stack slot -- promoted to a register, or gone
     /// entirely -- gets no location rather than a made-up one.
     fn collect_fn_die(&mut self, func: &Function, types: &TypeTable, end_label: String) {
-        let params: std::collections::HashSet<&str> =
-            func.params.iter().map(|(n, _)| n.as_str()).collect();
-        let mut names: Vec<&String> = func.locals.keys().collect();
-        names.sort();
+        let local_loc = |cg: &Self, sym: PseudoId| match cg.locations.get_ref(sym) {
+            Some(Loc::Stack(off)) => match cg.stack_mem(*off) {
+                MemAddr::BaseOffset { base, offset } => Some(crate::arch::dwarf::VarLocation {
+                    reg: base.dwarf_number(),
+                    offset,
+                }),
+                _ => None,
+            },
+            _ => None,
+        };
 
         let mut vars = Vec::new();
-        for name in names {
-            let local = &func.locals[name];
-            // Compiler-introduced storage has no name a debugger should show.
-            if name.starts_with("__") || name.starts_with('.') {
+        // Emit formal parameters first in exact declaration order, including
+        // parameters whose stack slot was promoted away (ARCH-7).
+        let mut param_names: std::collections::HashSet<&str> = std::collections::HashSet::new();
+        for (param_name, param_typ) in &func.params {
+            if param_name.is_empty() || param_name == "__sret" || param_name.starts_with('.') {
                 continue;
             }
-            let loc = match self.locations.get_ref(local.sym) {
-                Some(Loc::Stack(off)) => match self.stack_mem(*off) {
-                    MemAddr::BaseOffset { base, offset } => Some(crate::arch::dwarf::VarLocation {
-                        reg: base.dwarf_number(),
-                        offset,
-                    }),
-                    _ => None,
-                },
-                _ => None,
-            };
+            param_names.insert(param_name.as_str());
+            let loc = func
+                .locals
+                .get(param_name)
+                .and_then(|local| local_loc(self, local.sym));
+            vars.push(crate::arch::dwarf::VarDie {
+                name: param_name.clone(),
+                typ: *param_typ,
+                decl_line: 0,
+                is_param: true,
+                loc,
+            });
+        }
+
+        // Emit non-parameter user locals (preserving `__`-prefixed user names
+        // while excluding compiler-synthetic temporaries and inlined `.inl.*`).
+        let mut names: Vec<&String> = func.locals.keys().collect();
+        names.sort();
+        for name in names {
+            if param_names.contains(name.as_str()) {
+                continue;
+            }
+            let local = &func.locals[name];
+            if local.synthetic || name.starts_with('.') {
+                continue;
+            }
             vars.push(crate::arch::dwarf::VarDie {
                 name: name.clone(),
                 typ: local.typ,
                 decl_line: 0,
-                is_param: params.contains(name.as_str()),
-                loc,
+                is_param: false,
+                loc: local_loc(self, local.sym),
             });
         }
 

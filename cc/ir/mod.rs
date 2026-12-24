@@ -3182,6 +3182,10 @@ pub struct LocalVar {
     /// Explicit alignment from _Alignas specifier (C11 6.7.5)
     /// None means use natural alignment for the type
     pub explicit_align: Option<u32>,
+    /// True for compiler-introduced temporaries (sret/2reg/vaarg/VLA/EH slots)
+    /// that must not appear in DWARF debug info; user locals with reserved
+    /// prefixes like `__x` keep `synthetic: false` (ARCH-7).
+    pub synthetic: bool,
 }
 
 impl LocalVar {
@@ -3623,6 +3627,28 @@ impl Function {
                 typ,
                 decl_block,
                 explicit_align,
+                synthetic: false,
+            },
+        );
+    }
+
+    /// Add a compiler-introduced temporary local variable (omitted from DWARF).
+    pub fn add_synthetic_local(
+        &mut self,
+        name: impl Into<String>,
+        sym: PseudoId,
+        typ: TypeId,
+        decl_block: Option<BasicBlockId>,
+        explicit_align: Option<u32>,
+    ) {
+        self.locals.insert(
+            name.into(),
+            LocalVar {
+                sym,
+                typ,
+                decl_block,
+                explicit_align,
+                synthetic: true,
             },
         );
     }

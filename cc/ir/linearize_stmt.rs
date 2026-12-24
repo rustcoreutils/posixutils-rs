@@ -652,7 +652,7 @@ impl<'a> super::linearize::Linearizer<'a> {
         let size_sym_id = self.alloc_pseudo();
         let vla_name = self.symbol_name(declarator.symbol);
         let size_var_name = format!("__vla_size_{}.{}", vla_name, size_sym_id.0);
-        self.named_local(
+        self.synthetic_local(
             size_sym_id,
             size_var_name,
             ulong_type,
@@ -1749,7 +1749,7 @@ impl<'a> super::linearize::Linearizer<'a> {
         }
         let void_ptr = self.types.void_ptr_id;
         let slot = self.alloc_pseudo();
-        self.named_local(
+        self.synthetic_local(
             slot,
             format!("__goto_target.{}", slot.0),
             void_ptr,

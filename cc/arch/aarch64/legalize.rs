@@ -283,7 +283,98 @@ pub(super) fn legalize(inst: Aarch64Inst, out: &mut Vec<Aarch64Inst>) -> Result<
                 dst,
             });
         }
-        other => out.push(other),
+        other @ (Aarch64Inst::Mov { .. }
+        | Aarch64Inst::Adrp { .. }
+        | Aarch64Inst::AdrpGotPage { .. }
+        | Aarch64Inst::AddSymOffset { .. }
+        | Aarch64Inst::LdrSymOffset { .. }
+        | Aarch64Inst::LdrSymGotPageOff { .. }
+        | Aarch64Inst::Mrs { .. }
+        | Aarch64Inst::AddTprelHi12 { .. }
+        | Aarch64Inst::AddTprelLo12Nc { .. }
+        | Aarch64Inst::AdrpTlsdesc { .. }
+        | Aarch64Inst::LdrTlsdescLo12 { .. }
+        | Aarch64Inst::AddTlsdescLo12 { .. }
+        | Aarch64Inst::TlsdescCall { .. }
+        | Aarch64Inst::Blr { .. }
+        | Aarch64Inst::AdrpGottprel { .. }
+        | Aarch64Inst::LdrGottprelLo12 { .. }
+        | Aarch64Inst::AdrpTlvpPage { .. }
+        | Aarch64Inst::LdrTlvpPageOff { .. }
+        | Aarch64Inst::Add { .. }
+        | Aarch64Inst::Sub { .. }
+        | Aarch64Inst::Adds { .. }
+        | Aarch64Inst::Subs { .. }
+        | Aarch64Inst::Cmp { .. }
+        | Aarch64Inst::And { .. }
+        | Aarch64Inst::Orr { .. }
+        | Aarch64Inst::Eor { .. }
+        | Aarch64Inst::Mul { .. }
+        | Aarch64Inst::Sdiv { .. }
+        | Aarch64Inst::Udiv { .. }
+        | Aarch64Inst::Msub { .. }
+        | Aarch64Inst::Neg { .. }
+        | Aarch64Inst::Mvn { .. }
+        | Aarch64Inst::Lsl { .. }
+        | Aarch64Inst::Lsr { .. }
+        | Aarch64Inst::Asr { .. }
+        | Aarch64Inst::Rev { .. }
+        | Aarch64Inst::Rev16 { .. }
+        | Aarch64Inst::Rbit { .. }
+        | Aarch64Inst::Clz { .. }
+        | Aarch64Inst::Cset { .. }
+        | Aarch64Inst::Csel { .. }
+        | Aarch64Inst::Sxtb { .. }
+        | Aarch64Inst::Sxth { .. }
+        | Aarch64Inst::Sxtw { .. }
+        | Aarch64Inst::Uxtb { .. }
+        | Aarch64Inst::Uxth { .. }
+        | Aarch64Inst::B { .. }
+        | Aarch64Inst::BrReg { .. }
+        | Aarch64Inst::BCond { .. }
+        | Aarch64Inst::Cbnz { .. }
+        | Aarch64Inst::BCondFar { .. }
+        | Aarch64Inst::CbnzFar { .. }
+        | Aarch64Inst::Bl { .. }
+        | Aarch64Inst::Ret
+        | Aarch64Inst::Hint(_)
+        | Aarch64Inst::Brk { .. }
+        | Aarch64Inst::FmovReg { .. }
+        | Aarch64Inst::FmovFromGp { .. }
+        | Aarch64Inst::InsGpToVecD { .. }
+        | Aarch64Inst::UmovVecDToGp { .. }
+        | Aarch64Inst::FmovToGp { .. }
+        | Aarch64Inst::LdrFpSymOffset { .. }
+        | Aarch64Inst::Fadd { .. }
+        | Aarch64Inst::Fsub { .. }
+        | Aarch64Inst::Fmul { .. }
+        | Aarch64Inst::Fdiv { .. }
+        | Aarch64Inst::Fminnm { .. }
+        | Aarch64Inst::Fmaxnm { .. }
+        | Aarch64Inst::Fmadd { .. }
+        | Aarch64Inst::Fneg { .. }
+        | Aarch64Inst::Fabs { .. }
+        | Aarch64Inst::Fsqrt { .. }
+        | Aarch64Inst::Frint { .. }
+        | Aarch64Inst::Fcmp { .. }
+        | Aarch64Inst::FcmpZero { .. }
+        | Aarch64Inst::Scvtf { .. }
+        | Aarch64Inst::Ucvtf { .. }
+        | Aarch64Inst::Fcvtzs { .. }
+        | Aarch64Inst::Fcvtas { .. }
+        | Aarch64Inst::Fcvtzu { .. }
+        | Aarch64Inst::Fcvt { .. }
+        | Aarch64Inst::Neon { .. }
+        | Aarch64Inst::NeonTbl { .. }
+        | Aarch64Inst::NeonDupGp { .. }
+        | Aarch64Inst::NeonDupLane { .. }
+        | Aarch64Inst::Cnt { .. }
+        | Aarch64Inst::Addv { .. }
+        | Aarch64Inst::Dmb { .. }
+        | Aarch64Inst::Adc { .. }
+        | Aarch64Inst::Sbc { .. }
+        | Aarch64Inst::Umulh { .. }
+        | Aarch64Inst::Directive(_)) => out.push(other),
     }
     Ok(())
 }
@@ -333,7 +424,7 @@ fn single_addr(
 ) -> Result<MemAddr, Unencodable> {
     match addr {
         MemAddr::BaseOffset { base, offset } if !single_offset_fits(offset, bytes) => {
-            debug_assert_ne!(base, LEGALIZE_REG);
+            assert_ne!(base, LEGALIZE_REG);
             let off = offset;
             // Keep an encodable low part in the instruction when the high
             // part is one shifted add: two instructions rather than three.
@@ -373,7 +464,7 @@ fn pair_addr(
 ) -> Result<MemAddr, Unencodable> {
     match addr {
         MemAddr::BaseOffset { base, offset } if !pair_offset_fits(offset, bytes) => {
-            debug_assert_ne!(base, LEGALIZE_REG);
+            assert_ne!(base, LEGALIZE_REG);
             address_into_scratch(base, offset, out);
             Ok(MemAddr::Base(LEGALIZE_REG))
         }
@@ -392,7 +483,7 @@ fn pair_addr(
 fn bare_addr(addr: MemAddr, out: &mut Vec<Aarch64Inst>) -> Result<MemAddr, Unencodable> {
     match addr {
         MemAddr::BaseOffset { base, offset } if offset != 0 => {
-            debug_assert_ne!(base, LEGALIZE_REG);
+            assert_ne!(base, LEGALIZE_REG);
             address_into_scratch(base, offset, out);
             Ok(MemAddr::Base(LEGALIZE_REG))
         }
@@ -463,7 +554,7 @@ fn add_sub(
         }
         return;
     }
-    debug_assert_ne!(src1, LEGALIZE_REG);
+    assert_ne!(src1, LEGALIZE_REG);
     out.push(Aarch64Inst::Mov {
         size: OperandSize::B64,
         src: GpOperand::Imm(mag as i64),
@@ -494,7 +585,7 @@ fn logical_operand(
     if is_logical_immediate(bits, width) {
         return GpOperand::Imm(bits as i64);
     }
-    debug_assert_ne!(src1, LEGALIZE_REG);
+    assert_ne!(src1, LEGALIZE_REG);
     out.push(Aarch64Inst::Mov {
         size,
         src: GpOperand::Imm(bits as i64),
@@ -567,7 +658,7 @@ pub(super) fn is_logical_immediate(value: u64, size: u32) -> bool {
 
 /// Put `imm` in X15, for a flag-setting instruction's register form.
 fn materialize(imm: i64, src1: Reg, out: &mut Vec<Aarch64Inst>) -> GpOperand {
-    debug_assert_ne!(src1, LEGALIZE_REG);
+    assert_ne!(src1, LEGALIZE_REG);
     out.push(Aarch64Inst::Mov {
         size: OperandSize::B64,
         src: GpOperand::Imm(imm),

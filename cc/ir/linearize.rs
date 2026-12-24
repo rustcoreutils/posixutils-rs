@@ -3875,7 +3875,7 @@ impl<'a> Linearizer<'a> {
 
             let dim_sym_id = self.alloc_pseudo();
             let dim_var_name = format!("__vla_dim{}_{}.{}", dims.len(), name, dim_sym_id.0);
-            self.named_local(dim_sym_id, dim_var_name, ulong_type, self.current_bb, None);
+            self.synthetic_local(dim_sym_id, dim_var_name, ulong_type, self.current_bb, None);
 
             // Widen to 64-bit before storing.
             let dim_expr_typ = size_expr.typ.unwrap_or(self.types.int_id);

@@ -678,7 +678,9 @@ fn emit_fn_die<I: LirInst + EmitAsm>(base: &mut CodeGenBase<I>, f: &FnDie, dies:
         None => ABBREV_SUBPROGRAM_VOID,
     }));
     base.push_directive(Directive::Byte(if f.external { 1 } else { 0 }));
-    base.push_directive(Directive::Asciz(f.name.clone()));
+    base.push_directive(Directive::Asciz(
+        crate::arch::lir::undecorated(&f.name).to_string(),
+    ));
     base.push_directive(Directive::Uleb128(f.decl_file.into()));
     base.push_directive(Directive::Long(f.decl_line as i64));
     base.push_directive(Directive::QuadSym(Symbol::global(&f.name)));
@@ -776,7 +778,9 @@ fn emit_global_dies<I: LirInst + EmitAsm>(
         } else {
             ABBREV_GLOBAL_VAR
         }));
-        base.push_directive(Directive::Asciz(g.name.clone()));
+        base.push_directive(Directive::Asciz(
+            crate::arch::lir::undecorated(&g.name).to_string(),
+        ));
         let (eff_stream, eff_line, _) = crate::diag::resolve_position(pos);
         let file = base.source_files.file_of(eff_stream).unwrap_or(0);
         base.push_directive(Directive::Uleb128(file.into()));
@@ -938,4 +942,42 @@ pub fn generate_debug_info<I: LirInst + EmitAsm>(
     // appends the line program it builds from the `.loc` directives after it.
     base.push_directive(Directive::DebugLine);
     base.push_directive(Directive::local_label(".Ldebug_line0"));
+}
+
+#[cfg(test)]
+mod tests {
+    /// DWARF formal parameters keep declaration order (even when promoted),
+    /// `__`-prefixed user locals are preserved, and `VERBATIM_MARKER` is
+    /// stripped from `DW_AT_name` (ARCH-7).
+    #[test]
+    fn dwarf_preserves_param_order_user_dunder_locals_and_strips_verbatim_marker() {
+        let asm = crate::test_compile::asm_for(
+            "dwarf_arch7.c",
+            "int counter __asm__(\"real_counter\") = 3;\n\
+             int f(int zeta, int alpha, int mid) {\n\
+               volatile int __x = zeta;\n\
+               return __x + alpha + mid + counter;\n\
+             }\n",
+            &["--target=x86_64-linux-gnu", "-g", "-O2"],
+        );
+        assert!(
+            !asm.contains('\x01'),
+            "DWARF must never emit raw VERBATIM_MARKER (0x01) bytes:\n{asm}"
+        );
+        assert!(
+            asm.contains(".asciz \"real_counter\""),
+            "asm-labeled global should emit clean name:\n{asm}"
+        );
+        assert!(
+            asm.contains(".asciz \"__x\""),
+            "user local __x must not be dropped from DWARF:\n{asm}"
+        );
+        let p_zeta = asm.find(".asciz \"zeta\"").expect("missing param zeta");
+        let p_alpha = asm.find(".asciz \"alpha\"").expect("missing param alpha");
+        let p_mid = asm.find(".asciz \"mid\"").expect("missing param mid");
+        assert!(
+            p_zeta < p_alpha && p_alpha < p_mid,
+            "parameters must appear in declaration order (zeta < alpha < mid)"
+        );
+    }
 }

@@ -2733,12 +2733,16 @@ impl RegAlloc {
             let forbid = forbidden.get(&spilled).unwrap_or(&empty);
             let spilled_next =
                 crate::arch::regalloc::next_use_distance(&uses, spilled, interval.start);
-            // Snapshot the neighbor list before scanning; we mutate
-            // `colors` inside the inner search so the iteration set
-            // needs to be stable.
-            let neighbors: Vec<PseudoId> = graph.neighbors(spilled).collect();
+            // Count how many neighbors hold each color so conflict checks are
+            // O(1) instead of scanning all neighbors per candidate (ARCH-3).
+            let mut color_counts = [0u32; 32];
+            for n in graph.neighbors(spilled) {
+                if let Some(&color) = colors.get(&n) {
+                    color_counts[color as usize] += 1;
+                }
+            }
             let mut best_evict: Option<(PseudoId, Reg, usize)> = None;
-            for &n in &neighbors {
+            for n in graph.neighbors(spilled) {
                 // Don't evict ABI-pinned args, or an asm register operand:
                 // the template needs it in a register.
                 if pre_colored.contains_key(&n) || asm_ops.contains(&n) {
@@ -2752,10 +2756,7 @@ impl RegAlloc {
                 }
                 // Color is legal for `spilled` only if no OTHER
                 // neighbor already holds it.
-                let conflict = neighbors
-                    .iter()
-                    .any(|&m| m != n && colors.get(&m).copied() == Some(color));
-                if conflict {
+                if color_counts[color as usize] > 1 {
                     continue;
                 }
                 let nd = crate::arch::regalloc::next_use_distance(&uses, n, interval.start);

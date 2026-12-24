@@ -152,25 +152,9 @@ impl X86_64CodeGen {
         // Use type-aware FP size determination
         let fp_size = FpSize::from_type_or_bits(insn.typ, insn.size, types, &self.base.target);
 
-        // IMPORTANT: Check address location BEFORE emit_fp_move, because emit_fp_move
-        // may clobber RAX when loading immediate values. If addr is in RAX, we need
-        // to save it to R11 first.
+        // Move value to XMM15 (scratch register); `emit_fp_move` uses only R10
+        // and XMM15, so a GP address register in `addr_loc` is preserved.
         let addr_loc = self.get_location(addr);
-        let addr_reg = match &addr_loc {
-            Loc::Reg(Reg::Rax) => {
-                // Address is in RAX - move it to R11 before emit_fp_move clobbers it
-                self.push_lir(X86Inst::Mov {
-                    size: OperandSize::B64,
-                    src: GpOperand::Reg(Reg::Rax),
-                    dst: GpOperand::Reg(Reg::R11),
-                });
-                Some(Reg::R11)
-            }
-            Loc::Reg(r) => Some(*r),
-            _ => None,
-        };
-
-        // Move value to XMM15 (scratch register) - this may clobber RAX
         self.emit_fp_move(
             value,
             XmmReg::Xmm15,
@@ -178,9 +162,7 @@ impl X86_64CodeGen {
         );
 
         match addr_loc {
-            Loc::Reg(_) => {
-                // Use the saved register (R11 if it was RAX, otherwise original)
-                let r = addr_reg.unwrap_or(Reg::Rax);
+            Loc::Reg(r) => {
                 self.push_fp_access_store(
                     insn,
                     fp_size,

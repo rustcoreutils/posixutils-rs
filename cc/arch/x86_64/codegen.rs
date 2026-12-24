@@ -282,28 +282,6 @@ impl X86_64CodeGen {
         }
     }
 
-    /// Store the constant `v`, `size` bits wide, to `addr` -- through
-    /// `scratch` when no immediate encoding holds it. `scratch` must not be a
-    /// register `addr` is formed from.
-    pub(super) fn store_imm(&mut self, v: i128, size: Bits, addr: MemAddr, scratch: Reg) {
-        let op_size = OperandSize::from_bits(size.max(Bits::new(32)));
-        let src = match Self::imm_operand(v, size) {
-            Some(imm) => imm,
-            None => {
-                self.push_lir(X86Inst::MovAbs {
-                    imm: v as i64,
-                    dst: scratch,
-                });
-                GpOperand::Reg(scratch)
-            }
-        };
-        self.push_lir(X86Inst::Mov {
-            size: op_size,
-            src,
-            dst: GpOperand::Mem(addr),
-        });
-    }
-
     pub(super) fn loc_to_gp_operand(&self, loc: &Loc) -> GpOperand {
         match loc {
             Loc::Reg(r) => GpOperand::Reg(*r),
@@ -485,6 +463,33 @@ impl X86_64CodeGen {
             return self.extern_symbols.contains(name);
         }
         false
+    }
+
+    /// Load the address of `name + offset` into `dst`, honouring TLS (Local
+    /// Exec / Initial Exec / TLSDESC / Mach-O TLV), GOT, and RIP-relative
+    /// addressing models (X86-3).
+    pub(super) fn emit_global_addr(&mut self, name: &str, offset: i64, dst: Reg) {
+        if self.is_tls_symbol(name) {
+            self.emit_tls_addr(name, dst);
+        } else if self.needs_got_access(name) {
+            self.push_lir(X86Inst::Mov {
+                size: OperandSize::B64,
+                src: GpOperand::Mem(MemAddr::GotPcrel(Symbol::extern_sym(name.to_string()))),
+                dst: GpOperand::Reg(dst),
+            });
+        } else {
+            self.push_lir(X86Inst::Lea {
+                addr: MemAddr::RipRelative(Symbol::named(name.to_string())),
+                dst,
+            });
+        }
+        if offset != 0 {
+            self.push_lir(X86Inst::Add {
+                size: OperandSize::B64,
+                src: GpOperand::Imm(offset),
+                dst,
+            });
+        }
     }
 
     /// The memory operand for byte `offset` of the global `name`, for an access

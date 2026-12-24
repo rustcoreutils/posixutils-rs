@@ -270,6 +270,12 @@ impl X86_64CodeGen {
         self.far_scratch = alloc.far_scratch();
         self.x87_scratch = alloc.x87_scratch();
         self.x87_control_words = alloc.x87_control_words();
+        // Reset per-function frame fields before emitting the prologue so
+        // values from a previous function can never leak (X86-8).
+        self.stack_alloc_size = 0;
+        self.named_gp_regs = 0;
+        self.named_fp_regs = 0;
+        self.named_incoming_end = 16;
         // Pad callee_saved_offset to multiple of 16 so that 16-byte-aligned
         // stack_offset values produce 16-byte-aligned final addresses.
         // rbp is 16-aligned (ABI), so -(padded_offset + aligned_stack_offset) is also aligned.

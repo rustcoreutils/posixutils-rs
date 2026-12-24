@@ -605,35 +605,11 @@ impl X86_64CodeGen {
                     self.emit_int128_copy(addr, target);
                 }
                 Loc::Global(name) => {
-                    // Global int128: load address into R10, then load both halves.
-                    // emit_move would load the VALUE (double deref), so load
-                    // the address directly instead.
+                    // Global int128: load address (honouring TLS/GOT/RIP) into
+                    // R10, then load both halves.
                     let dst_lo = self.int128_lo_mem_loc(&dst_loc);
                     let dst_hi = self.int128_hi_mem_loc(&dst_loc);
-                    let symbol = Symbol::named(name.clone());
-                    if self.needs_got_access(name) {
-                        // GOT: movq loads the address
-                        self.push_lir(X86Inst::Mov {
-                            size: OperandSize::B64,
-                            src: GpOperand::Mem(MemAddr::GotPcrel(Symbol::extern_sym(
-                                name.clone(),
-                            ))),
-                            dst: GpOperand::Reg(Reg::R10),
-                        });
-                    } else {
-                        // RIP-relative: LEA to get address
-                        self.push_lir(X86Inst::Lea {
-                            addr: MemAddr::RipRelative(symbol),
-                            dst: Reg::R10,
-                        });
-                    }
-                    if insn.offset != 0 {
-                        self.push_lir(X86Inst::Add {
-                            size: OperandSize::B64,
-                            src: GpOperand::Imm(insn.displacement()),
-                            dst: Reg::R10,
-                        });
-                    }
+                    self.emit_global_addr(name, insn.displacement(), Reg::R10);
                     // Load both halves from [R10]
                     self.push_lir(X86Inst::Mov {
                         size: OperandSize::B64,
@@ -841,21 +817,7 @@ impl X86_64CodeGen {
                 }
             }
             Loc::Global(ref name) => {
-                // LIR: lea for global source address
-                if self.needs_got_access(name) {
-                    // External symbols on macOS: load address from GOT
-                    self.push_lir(X86Inst::Mov {
-                        size: OperandSize::B64,
-                        src: GpOperand::Mem(MemAddr::GotPcrel(Symbol::extern_sym(name.clone()))),
-                        dst: GpOperand::Reg(Reg::R10),
-                    });
-                } else {
-                    let symbol = Symbol::named(name.clone());
-                    self.push_lir(X86Inst::Lea {
-                        addr: MemAddr::RipRelative(symbol),
-                        dst: Reg::R10,
-                    });
-                }
+                self.emit_global_addr(name, 0, Reg::R10);
             }
             _ => return,
         }
@@ -907,28 +869,7 @@ impl X86_64CodeGen {
                 }
             }
             Loc::Global(ref name) => {
-                // LIR: lea for global destination address
-                if self.needs_got_access(name) {
-                    // External symbols on macOS: load address from GOT
-                    self.push_lir(X86Inst::Mov {
-                        size: OperandSize::B64,
-                        src: GpOperand::Mem(MemAddr::GotPcrel(Symbol::extern_sym(name.clone()))),
-                        dst: GpOperand::Reg(Reg::R11),
-                    });
-                } else {
-                    let symbol = Symbol::named(name.clone());
-                    self.push_lir(X86Inst::Lea {
-                        addr: MemAddr::RipRelative(symbol),
-                        dst: Reg::R11,
-                    });
-                }
-                if insn.offset != 0 {
-                    self.push_lir(X86Inst::Add {
-                        size: OperandSize::B64,
-                        src: GpOperand::Imm(insn.displacement()),
-                        dst: Reg::R11,
-                    });
-                }
+                self.emit_global_addr(name, insn.displacement(), Reg::R11);
             }
             _ => return,
         }
@@ -1224,26 +1165,7 @@ impl X86_64CodeGen {
                 }
             }
             Loc::Global(ref name) => {
-                if self.needs_got_access(name) {
-                    self.push_lir(X86Inst::Mov {
-                        size: OperandSize::B64,
-                        src: GpOperand::Mem(MemAddr::GotPcrel(Symbol::extern_sym(name.clone()))),
-                        dst: GpOperand::Reg(Reg::R11),
-                    });
-                } else {
-                    let symbol = Symbol::named(name.clone());
-                    self.push_lir(X86Inst::Lea {
-                        addr: MemAddr::RipRelative(symbol),
-                        dst: Reg::R11,
-                    });
-                }
-                if insn.offset != 0 {
-                    self.push_lir(X86Inst::Add {
-                        size: OperandSize::B64,
-                        src: GpOperand::Imm(insn.displacement()),
-                        dst: Reg::R11,
-                    });
-                }
+                self.emit_global_addr(name, insn.displacement(), Reg::R11);
             }
             _ => return,
         }

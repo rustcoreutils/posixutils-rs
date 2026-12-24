@@ -1158,14 +1158,17 @@ impl X86_64CodeGen {
             Loc::Global(name) => {
                 self.reject_tls_operand(name);
                 if self.needs_got_access(name) {
-                    // GOT indirection always uses 64-bit address load
+                    // Load GOT address into `dest_reg` itself so no live
+                    // scratch register (like `%r11`) is clobbered (X86-5).
+                    let dest64 = self.reg_name_64(dest_reg);
                     self.push_lir(X86Inst::Directive(Directive::Raw(format!(
-                        "movq {}@GOTPCREL(%rip), %r11",
-                        self.format_symbol_name(name)
+                        "movq {}@GOTPCREL(%rip), %{}",
+                        self.format_symbol_name(name),
+                        dest64
                     ))));
                     self.push_lir(X86Inst::Directive(Directive::Raw(format!(
-                        "{} (%r11), %{}",
-                        mov, dest_name
+                        "{} (%{}), %{}",
+                        mov, dest64, dest_name
                     ))));
                 } else {
                     self.push_lir(X86Inst::Directive(Directive::Raw(format!(
@@ -1215,15 +1218,46 @@ impl X86_64CodeGen {
             Loc::Global(name) => {
                 self.reject_tls_operand(name);
                 if self.needs_got_access(name) {
-                    // GOT indirection always uses 64-bit address load
-                    self.push_lir(X86Inst::Directive(Directive::Raw(format!(
-                        "movq {}@GOTPCREL(%rip), %r11",
-                        self.format_symbol_name(name)
-                    ))));
-                    self.push_lir(X86Inst::Directive(Directive::Raw(format!(
-                        "{} %{}, (%r11)",
-                        mov, src_name
-                    ))));
+                    // Pick a register known free at this asm statement rather
+                    // than blindly clobbering `%r11`, preserving it on the
+                    // stack if none is free (X86-5).
+                    let free_scratch = self
+                        .asm_free_regs
+                        .get(&self.insn_pos)
+                        .and_then(|regs| regs.iter().copied().find(|&r| r != src_reg));
+                    if let Some(scratch) = free_scratch {
+                        let s64 = self.reg_name_64(scratch);
+                        self.push_lir(X86Inst::Directive(Directive::Raw(format!(
+                            "movq {}@GOTPCREL(%rip), %{}",
+                            self.format_symbol_name(name),
+                            s64
+                        ))));
+                        self.push_lir(X86Inst::Directive(Directive::Raw(format!(
+                            "{} %{}, (%{})",
+                            mov, src_name, s64
+                        ))));
+                    } else {
+                        let tmp = if src_reg == Reg::R11 {
+                            Reg::R10
+                        } else {
+                            Reg::R11
+                        };
+                        let t64 = self.reg_name_64(tmp);
+                        self.push_lir(X86Inst::Directive(Directive::Raw(format!(
+                            "pushq %{}",
+                            t64
+                        ))));
+                        self.push_lir(X86Inst::Directive(Directive::Raw(format!(
+                            "movq {}@GOTPCREL(%rip), %{}",
+                            self.format_symbol_name(name),
+                            t64
+                        ))));
+                        self.push_lir(X86Inst::Directive(Directive::Raw(format!(
+                            "{} %{}, (%{})",
+                            mov, src_name, t64
+                        ))));
+                        self.push_lir(X86Inst::Directive(Directive::Raw(format!("popq %{}", t64))));
+                    }
                 } else {
                     self.push_lir(X86Inst::Directive(Directive::Raw(format!(
                         "{} %{}, {}(%rip)",

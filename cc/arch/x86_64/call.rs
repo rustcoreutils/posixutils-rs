@@ -576,9 +576,11 @@ impl X86_64CodeGen {
                     let my_dest_idx = temp_int_idx;
                     for (write_idx, &write_reg) in regs_to_write.iter().enumerate() {
                         if write_idx < my_dest_idx && write_reg == src_reg {
-                            if !saved_arg_regs.contains_key(&src_reg)
-                                && scratch_idx < scratch_regs.len()
-                            {
+                            saved_arg_regs.entry(src_reg).or_insert_with(|| {
+                                assert!(
+                                    scratch_idx < scratch_regs.len(),
+                                    "save_clobbered_arg_regs: exceeded available scratch registers"
+                                );
                                 let scratch = scratch_regs[scratch_idx];
                                 scratch_idx += 1;
                                 self.push_lir(X86Inst::Mov {
@@ -586,8 +588,8 @@ impl X86_64CodeGen {
                                     src: GpOperand::Reg(src_reg),
                                     dst: GpOperand::Reg(scratch),
                                 });
-                                saved_arg_regs.insert(src_reg, scratch);
-                            }
+                                scratch
+                            });
                             break;
                         }
                     }

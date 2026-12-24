@@ -10393,3 +10393,31 @@ int check(struct S s, int c) {
     parse_tu(src).unwrap();
     assert_eq!(crate::diag::error_count(), before);
 }
+
+#[test]
+fn test_array_parameter_qualifiers() {
+    let src = r#"
+typedef int T1[];
+typedef const int T2[];
+void proto(int ca[const 2], int va[volatile 2], int ra[restrict 2],
+           int sca[static const 2], int bare[const], int (pa)[const 2],
+           const T1 c, T2 d) {
+    _Static_assert(_Generic(&ca, int *const *: 1, default: 0), "ca");
+    _Static_assert(_Generic(&va, int *volatile *: 1, default: 0), "va");
+    _Static_assert(_Generic(&ra, int *restrict *: 1, default: 0), "ra");
+    _Static_assert(_Generic(&sca, int *const *: 1, default: 0), "sca");
+    _Static_assert(_Generic(&bare, int *const *: 1, default: 0), "bare");
+    _Static_assert(_Generic(&pa, int *const *: 1, default: 0), "pa");
+    _Static_assert(_Generic(&c, const int **: 1, default: 0), "const typedef array");
+    _Static_assert(_Generic(&d, const int **: 1, default: 0), "typedef const array");
+}
+void knr(a)
+    int a[const 2];
+{
+    _Static_assert(_Generic(&a, int *const *: 1, default: 0), "knr");
+}
+"#;
+    let before = crate::diag::error_count();
+    parse_tu(src).unwrap();
+    assert_eq!(crate::diag::error_count(), before);
+}

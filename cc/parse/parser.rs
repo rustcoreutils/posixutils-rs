@@ -158,6 +158,9 @@ pub(crate) struct ParsedDeclarator {
     /// parentheses. An array suffix on one is the declared object's own,
     /// whose `[static]` and qualifiers a parameter may carry.
     pub(crate) plain_name: bool,
+    /// Qualifiers written inside the outermost `[...]` of an array parameter
+    /// declarator (C17 6.7.6.3p7), transferred onto the adjusted pointer type.
+    pub(crate) param_array_quals: TypeModifiers,
 }
 
 // Parser

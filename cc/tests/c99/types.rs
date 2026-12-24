@@ -2333,3 +2333,42 @@ int main(void) {
 "#;
     compile_and_run_everywhere("conditional_promotes_bitfields", code);
 }
+
+/// C17 6.7.6.3p7: qualifiers inside the outermost `[]` of an array parameter
+/// (`int a[const 2]`, `int a[volatile 2]`, `int a[restrict 2]`) transfer onto
+/// the adjusted pointer type, while prototype compatibility ignores top-level
+/// parameter qualifiers.
+#[test]
+fn c99_array_parameter_qualifiers() {
+    let code = r#"
+void check_proto(int ca[const 2], int va[volatile 2], int ra[restrict 2]);
+void check_proto(int ca[const 2], int va[volatile 2], int ra[restrict 2]) {
+    _Static_assert(_Generic(&ca, int *const *: 1, default: 0), "const");
+    _Static_assert(_Generic(&va, int *volatile *: 1, default: 0), "volatile");
+    _Static_assert(_Generic(&ra, int *restrict *: 1, default: 0), "restrict");
+    va = ca;
+    (void)va;
+    (void)ra;
+}
+
+void compatible_decl(int a[const 2]);
+void compatible_decl(int *a) {
+    _Static_assert(_Generic(&a, int **: 1, default: 0), "unqualified def");
+    a = 0;
+    (void)a;
+}
+
+int sum_const(int a[static const 3]) {
+    _Static_assert(_Generic(&a, int *const *: 1, default: 0), "static const");
+    return a[0] + a[1] + a[2];
+}
+
+int main(void) {
+    int xs[3] = { 10, 20, 12 };
+    check_proto(xs, xs, xs);
+    compatible_decl(xs);
+    return sum_const(xs) == 42 ? 0 : 1;
+}
+"#;
+    compile_and_run_everywhere("array_parameter_qualifiers", code);
+}

@@ -558,6 +558,7 @@ impl Parser<'_> {
                 let ParsedDeclarator {
                     name: decl_name,
                     typ: mut decl_typ,
+                    param_array_quals,
                     ..
                 } = self.parse_declarator(knr_base_id, DeclaratorContext::OldStyleParameter)?;
                 self.check_parameter_specifiers(knr_type.modifiers, decl_name, knr_pos);
@@ -569,6 +570,7 @@ impl Parser<'_> {
                     let elem = adjusted.base.unwrap_or(self.types.void_id);
                     decl_typ = self.types.intern(Type {
                         kind: TypeKind::Pointer,
+                        modifiers: param_array_quals,
                         base: Some(elem),
                         ..Default::default()
                     });

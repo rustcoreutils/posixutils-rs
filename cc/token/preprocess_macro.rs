@@ -688,10 +688,11 @@ impl<'a> Preprocessor<'a> {
             if !result.is_empty() && token.pos.whitespace() {
                 result.push(' ');
             }
-            // A comment `-C` kept in the argument is spelled as written; its
-            // value is its text, not a literal's.
+            // A comment `-C` kept in the argument is already stored as a raw
+            // byte-payload string (one `char` per source byte); do not pass it
+            // through `literal_payload` again or non-ASCII bytes double-encode.
             if let (TokenType::Comment, TokenValue::String(text)) = (token.typ, &token.value) {
-                result.push_str(&literal_payload(text));
+                result.push_str(text);
                 continue;
             }
             match &token.value {
@@ -1125,6 +1126,30 @@ impl<'a> Preprocessor<'a> {
         );
     }
 
+    /// Pre-expand a single macro argument once, stripping stream markers and
+    /// re-pointing token positions to the invocation site while preserving
+    /// each token's own whitespace flag.
+    fn expand_macro_arg_tokens(
+        &mut self,
+        arg: Vec<Token>,
+        pos: &Position,
+        idents: &mut IdentTable,
+    ) -> Vec<Token> {
+        let expanded = self.preprocess(arg, idents);
+        let mut out = Vec::with_capacity(expanded.len());
+        for mut tok in expanded {
+            if matches!(tok.typ, TokenType::StreamBegin | TokenType::StreamEnd) {
+                continue;
+            }
+            let whitespace = tok.pos.whitespace();
+            tok.pos = *pos;
+            tok.pos.set_newline(false);
+            tok.pos.set_whitespace(whitespace);
+            out.push(tok);
+        }
+        out
+    }
+
     pub(super) fn expand_function_macro(
         &mut self,
         mac: &Macro,
@@ -1263,29 +1288,8 @@ impl<'a> Preprocessor<'a> {
                         // could only produce the same tokens again, at a cost
                         // that dominates any macro naming a parameter twice.
                         if expanded_args[*idx].is_none() {
-                            let expanded = self.preprocess(arg, idents);
-                            let mut out = Vec::with_capacity(expanded.len());
-                            for mut tok in expanded {
-                                if matches!(tok.typ, TokenType::StreamBegin | TokenType::StreamEnd)
-                                {
-                                    continue;
-                                }
-                                // Re-point the token at the invocation for
-                                // diagnostics, but keep whether it was preceded
-                                // by white space: that belongs to the
-                                // argument's own spelling, and 6.10.3.2p2 makes
-                                // `#` reproduce it. Taking `whitespace` from
-                                // the invocation site gave every expanded token
-                                // one, so the two-level `XSTR(x)`/`STR(x)`
-                                // idiom turned `1+2` into `"1 + 2"` while the
-                                // direct `STR(1+2)` was right.
-                                let whitespace = tok.pos.whitespace();
-                                tok.pos = *pos;
-                                tok.pos.set_newline(false);
-                                tok.pos.set_whitespace(whitespace);
-                                out.push(tok);
-                            }
-                            expanded_args[*idx] = Some(out);
+                            expanded_args[*idx] =
+                                Some(self.expand_macro_arg_tokens(arg, pos, idents));
                         }
                         result.extend(expanded_args[*idx].as_ref().unwrap().iter().cloned());
                     }
@@ -1328,21 +1332,11 @@ impl<'a> Preprocessor<'a> {
                             comma.pos.set_newline(false);
                             result.push(comma);
                         }
-                        let expanded = self.preprocess(arg.clone(), idents);
-                        for mut tok in expanded {
-                            if matches!(tok.typ, TokenType::StreamBegin | TokenType::StreamEnd) {
-                                continue;
-                            }
-                            // Keep each token's own spacing. Overwriting
-                            // it with the macro body's position gave every
-                            // argument a leading space, so `X(1,2,3)`
-                            // expanded to `1 , 2 , 3`.
-                            let whitespace = tok.pos.whitespace();
-                            tok.pos = *pos;
-                            tok.pos.set_newline(false);
-                            tok.pos.set_whitespace(whitespace);
-                            result.push(tok);
+                        if expanded_args[j].is_none() {
+                            expanded_args[j] =
+                                Some(self.expand_macro_arg_tokens(arg.clone(), pos, idents));
                         }
+                        result.extend(expanded_args[j].as_ref().unwrap().iter().cloned());
                     }
                     // The sequence as a whole is spaced as `__VA_ARGS__` was
                     // in the macro body -- `mt.whitespace`, the same source

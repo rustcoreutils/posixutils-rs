@@ -456,6 +456,26 @@ impl Macro {
     }
 }
 
+/// Multiple-include optimization state (`mi_state` / `mi_cmacro` in GCC)
+/// for the file currently being preprocessed.
+///
+/// Tracks whether the entire file is a single `#ifndef X` / `#if !defined(X)`
+/// ... `#endif` group with no `#else`/`#elif` at guard depth and no
+/// non-comment tokens outside the group.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum IncludeGuardState {
+    /// Before the first non-comment token of the file.
+    Outside,
+    /// Opened by `#ifndef GUARD` or `#if !defined[(]GUARD[)]` at depth 0 as
+    /// the file's first directive; currently inside that depth-1 group.
+    Inside(String),
+    /// Closed cleanly by the matching `#endif` at depth 1 (with no `#else` or
+    /// `#elif` at depth 1); valid iff no non-comment tokens follow before EOF.
+    Closed(String),
+    /// Disqualified from the include-guard fast path.
+    Invalid,
+}
+
 // Conditional Compilation State
 
 /// State of a conditional (#if/#ifdef block)
@@ -608,6 +628,8 @@ pub struct Preprocessor<'a> {
     ///
     /// Pure lookup, never iterated, so a `HashMap` cannot leak its order.
     guarded_files: HashMap<PathBuf, String>,
+    /// Include-guard state for the file currently being preprocessed.
+    pub(super) guard_state: IncludeGuardState,
 
     /// Compilation date string for __DATE__ (format: "Mmm dd yyyy")
     compile_date: String,
@@ -1290,6 +1312,7 @@ impl<'a> Preprocessor<'a> {
             preprocess_only: false,
             once_files: HashSet::with_capacity(DEFAULT_INCLUDE_TRACK_CAPACITY),
             guarded_files: HashMap::with_capacity(DEFAULT_INCLUDE_TRACK_CAPACITY),
+            guard_state: IncludeGuardState::Invalid,
             compile_date,
             compile_time,
             use_builtin_headers: true,
@@ -1809,8 +1832,36 @@ impl<'a> Preprocessor<'a> {
             .unwrap_or(false)
     }
 
-    /// Process tokens through the preprocessor
+    /// Process tokens through the preprocessor (sub-stream / top-level entry).
+    ///
+    /// Preserves `self.guard_state` across recursive sub-stream calls (macro
+    /// argument pre-expansion, `#if` controlling expressions, etc.) so they
+    /// never interfere with the enclosing file's include-guard tracking.
     pub fn preprocess(&mut self, tokens: Vec<Token>, idents: &mut IdentTable) -> Vec<Token> {
+        let saved = std::mem::replace(&mut self.guard_state, IncludeGuardState::Invalid);
+        let out = self.preprocess_inner(tokens, idents);
+        self.guard_state = saved;
+        out
+    }
+
+    /// Process an included file's tokens while tracking whether the entire
+    /// file is a single guarded `#ifndef`/`#if !defined` ... `#endif` group.
+    pub(super) fn preprocess_included_file(
+        &mut self,
+        tokens: Vec<Token>,
+        idents: &mut IdentTable,
+    ) -> (Vec<Token>, Option<String>) {
+        let saved = std::mem::replace(&mut self.guard_state, IncludeGuardState::Outside);
+        let out = self.preprocess_inner(tokens, idents);
+        let final_state = std::mem::replace(&mut self.guard_state, saved);
+        let guard = match final_state {
+            IncludeGuardState::Closed(g) if self.cond_stack.is_empty() => Some(g),
+            _ => None,
+        };
+        (out, guard)
+    }
+
+    fn preprocess_inner(&mut self, tokens: Vec<Token>, idents: &mut IdentTable) -> Vec<Token> {
         let mut output = Vec::new();
         // Tracks `defined X` / `defined ( X )` so the operand escapes macro
         // expansion; inert outside a controlling expression.
@@ -1829,6 +1880,13 @@ impl<'a> Preprocessor<'a> {
                 continue;
             }
             on_directive_line = false;
+
+            if !matches!(token.typ, TokenType::StreamBegin | TokenType::StreamEnd)
+                && !(token.typ == TokenType::Special && self.is_file_directive(&token, &cursor))
+                && self.cond_stack.is_empty()
+            {
+                self.guard_state = IncludeGuardState::Invalid;
+            }
 
             match token.typ {
                 TokenType::StreamBegin | TokenType::StreamEnd => {

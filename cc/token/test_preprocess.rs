@@ -1185,14 +1185,15 @@ fn test_pragma_operator_multiple() {
 
 // Include guard detection tests
 
-/// Tokenize a header and ask whether it is exactly one guarded group.
-///
-/// The scan reads tokens rather than raw bytes, so comments and whitespace are
-/// already gone by the time it looks.
+/// Preprocess a header through the real conditional state machine and return
+/// the include-guard macro it discovered, if any.
 fn guard_of(content: &str) -> Option<String> {
     let mut strings = IdentTable::new();
     let tokens = Tokenizer::new(content.as_bytes(), 0, &mut strings).tokenize();
-    Preprocessor::guard_of(&tokens, &strings)
+    let target = Target::host();
+    let mut pp = Preprocessor::new(&target, "test.h", &SystemSearch::default());
+    let (_, guard) = pp.preprocess_included_file(tokens, &mut strings);
+    guard
 }
 
 #[test]
@@ -1217,19 +1218,22 @@ fn test_guard_with_leading_comment() {
 }
 
 #[test]
-fn test_guard_no_define() {
-    // Not a guard -- #ifndef without a matching #define. This is the
-    // <sys/cdefs.h> sentinel shape, which must keep being re-read.
+fn test_guard_rejects_else_and_elif_at_guard_depth() {
     assert_eq!(
-        guard_of("#ifndef FOO_H\n#error \"Use other header\"\n#endif\n"),
+        guard_of("#ifndef FOO_H\n#define FOO_H\nint a;\n#else\nint b;\n#endif\n"),
         None
     );
-}
-
-#[test]
-fn test_guard_different_macro() {
-    // Not a guard -- the #define names something else.
-    assert_eq!(guard_of("#ifndef FOO_H\n#define BAR_H\n#endif\n"), None);
+    assert_eq!(
+        guard_of(
+            "#if !defined(FOO_H)\n#define FOO_H\nint a;\n#elif defined(FOO_H)\nint b;\n#endif\n"
+        ),
+        None
+    );
+    // An `#else` inside a *nested* conditional does not disqualify the outer guard.
+    assert_eq!(
+        guard_of("#ifndef FOO_H\n#define FOO_H\n#if 1\nint a;\n#else\nint b;\n#endif\n#endif\n"),
+        Some("FOO_H".to_string())
+    );
 }
 
 #[test]

@@ -1065,3 +1065,64 @@ fn preprocessor_assembly_hash_number_line_is_text() {
         assert!(r.success, "assembling the .S failed: {}", r.stderr);
     }
 }
+
+/// LEXPP-1, LEXPP-3, LEXPP-6:
+/// - Include guards with `#else` / `#elif` at guard depth must NOT be skipped
+///   on re-inclusion (both `#ifndef` and `#if !defined`).
+/// - `__VA_ARGS__` pre-expands once per macro invocation (matching named params).
+/// - Stringifying a kept comment (`-E -C`) with non-ASCII UTF-8 bytes must not
+///   double-encode its bytes.
+#[test]
+fn preprocessor_guard_else_va_args_cache_and_comment_stringify() {
+    // 1. LEXPP-1: #ifndef / #else and #if !defined / #elif at guard depth.
+    let dir = plib::tmp::Builder::new()
+        .prefix("c17_guard_else_")
+        .tempdir()
+        .unwrap();
+    let write = |name: &str, text: &str| std::fs::write(dir.path().join(name), text).unwrap();
+    write(
+        "mode.h",
+        "#ifndef MODE_H\n#define MODE_H\n#define MODE 1\n#else\n#undef MODE\n#define MODE 2\n#endif\n",
+    );
+    write(
+        "elif.h",
+        "#if !defined(ELIF_H)\n#define ELIF_H\nint first_time;\n#elif defined(ELIF_H)\nint second_time;\n#endif\n",
+    );
+    write(
+        "main.c",
+        "#include \"mode.h\"\n#include \"mode.h\"\n#include \"elif.h\"\n#include \"elif.h\"\nint val = MODE;\n",
+    );
+    let r = run_c17(&["-E", "-P", dir.path().join("main.c").to_str().unwrap()]);
+    assert!(r.success, "guard #else/#elif -E failed: {}", r.stderr);
+    assert!(
+        r.stdout.contains("int val = 2;"),
+        "expected MODE == 2 from #else branch on 2nd include, got:\n{}",
+        r.stdout
+    );
+    assert!(
+        r.stdout.contains("int second_time;"),
+        "expected #elif branch on 2nd include, got:\n{}",
+        r.stdout
+    );
+
+    // 2. LEXPP-3: __VA_ARGS__ must pre-expand once, not per occurrence.
+    let va_src =
+        "#define V(...) __VA_ARGS__ __VA_ARGS__\nint a[] = { V(__COUNTER__), __COUNTER__ };\n";
+    let r = preprocess_text("va_args_counter", va_src, &["-P"]);
+    assert!(r.success, "va_args -E failed: {}", r.stderr);
+    assert!(
+        r.stdout.contains("{ 0 0, 1 }"),
+        "expected __VA_ARGS__ cached as '0 0, 1', got:\n{}",
+        r.stdout
+    );
+
+    // 3. LEXPP-6: stringifying a kept UTF-8 comment under -E -C must not mojibake.
+    let cmt_src = "#define S(x) #x\nconst char *s = S(a /* café */ b);\n";
+    let r = preprocess_text("comment_stringify_utf8", cmt_src, &["-P", "-C"]);
+    assert!(r.success, "comment stringify -E -C failed: {}", r.stderr);
+    assert!(
+        r.stdout.contains("/* café */"),
+        "expected intact UTF-8 in stringified comment, got:\n{}",
+        r.stdout
+    );
+}

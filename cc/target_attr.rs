@@ -96,6 +96,139 @@ const X86_CPUS: &[&str] = &[
     "native",
 ];
 
+/// Whether `cpu` is a valid x86-64 `-march=` / `-mcpu=` / `-mtune=` name.
+/// `"generic"` is accepted for `-mtune=generic` (as in GCC).
+pub fn is_valid_x86_cpu(cpu: &str, allow_generic: bool) -> bool {
+    X86_CPUS.contains(&cpu) || (allow_generic && cpu == "generic")
+}
+
+/// Whether `arch` is a valid AArch64 `-march=` value (base architecture with
+/// optional `+extension` suffixes, or `"native"`).
+pub fn is_valid_aarch64_arch(arch: &str) -> bool {
+    let base = arch.split('+').next().unwrap_or("");
+    if base == "native" {
+        return arch == "native";
+    }
+    const AARCH64_ARCHES: &[&str] = &[
+        "armv8-a",
+        "armv8.1-a",
+        "armv8.2-a",
+        "armv8.3-a",
+        "armv8.4-a",
+        "armv8.5-a",
+        "armv8.6-a",
+        "armv8.7-a",
+        "armv8.8-a",
+        "armv8.9-a",
+        "armv8-r",
+        "armv9-a",
+        "armv9.1-a",
+        "armv9.2-a",
+        "armv9.3-a",
+        "armv9.4-a",
+        "armv9.5-a",
+    ];
+    AARCH64_ARCHES.contains(&base)
+}
+
+/// Whether `cpu` is a valid AArch64 `-mcpu=` / `-mtune=` value (with optional
+/// `+extension` suffixes).
+pub fn is_valid_aarch64_cpu(cpu: &str) -> bool {
+    let base = cpu.split('+').next().unwrap_or("");
+    if matches!(base, "generic" | "native") {
+        return true;
+    }
+    const AARCH64_CPUS: &[&str] = &[
+        "cortex-a34",
+        "cortex-a35",
+        "cortex-a53",
+        "cortex-a55",
+        "cortex-a57",
+        "cortex-a65",
+        "cortex-a65ae",
+        "cortex-a72",
+        "cortex-a73",
+        "cortex-a75",
+        "cortex-a76",
+        "cortex-a76ae",
+        "cortex-a77",
+        "cortex-a78",
+        "cortex-a78ae",
+        "cortex-a78c",
+        "cortex-a510",
+        "cortex-a520",
+        "cortex-a710",
+        "cortex-a715",
+        "cortex-a720",
+        "cortex-x1",
+        "cortex-x1c",
+        "cortex-x2",
+        "cortex-x3",
+        "cortex-x4",
+        "cortex-r82",
+        "neoverse-e1",
+        "neoverse-n1",
+        "neoverse-n2",
+        "neoverse-n3",
+        "neoverse-v1",
+        "neoverse-v2",
+        "neoverse-v3",
+        "neoverse-512tvb",
+        "ares",
+        "zeus",
+        "demeter",
+        "apple-a7",
+        "apple-a8",
+        "apple-a9",
+        "apple-a10",
+        "apple-a11",
+        "apple-a12",
+        "apple-a13",
+        "apple-a14",
+        "apple-a15",
+        "apple-a16",
+        "apple-a17",
+        "apple-m1",
+        "apple-m2",
+        "apple-m3",
+        "apple-m4",
+        "ampere1",
+        "ampere1a",
+        "ampere1b",
+        "emag",
+        "xgene1",
+        "falkor",
+        "qdf24xx",
+        "saphira",
+        "oryon-1",
+        "exynos-m1",
+        "thunderx",
+        "thunderxt88",
+        "thunderxt88p1",
+        "thunderxt81",
+        "thunderxt83",
+        "thunderx2t99",
+        "thunderx3t110",
+        "octeontx",
+        "octeontx81",
+        "octeontx83",
+        "octeontx2",
+        "octeontx2t98",
+        "octeontx2t96",
+        "octeontx2t93",
+        "octeontx2f95",
+        "octeontx2f95n",
+        "octeontx2f95mm",
+        "a64fx",
+        "tsv110",
+        "vulcan",
+        "grace",
+        "cobalt-100",
+        "olympus",
+    ];
+    AARCH64_CPUS.contains(&base)
+}
+
 /// gcc 13's code-generation switches that `target` accepts, each with a
 /// `no-` form: none is an ISA, and c17 implements none of them.
 const X86_SWITCHES: &[&str] = &[

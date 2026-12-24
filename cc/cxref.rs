@@ -529,12 +529,13 @@ fn process_file(
     let mut reader = BufReader::new(file);
     let mut buffer = Vec::new();
     reader.read_to_end(&mut buffer)?;
+    let buffer = posixutils_cc::token::strip_bom(&buffer);
 
     xref.set_file(path);
 
     // Recover macro definitions/uses from the raw text before the preprocessor
     // expands them away.
-    let text = String::from_utf8_lossy(&buffer);
+    let text = String::from_utf8_lossy(buffer);
     extract_macro_refs(&text, xref);
 
     // Create stream
@@ -545,7 +546,7 @@ fn process_file(
 
     // Tokenize
     let tokens = {
-        let mut tokenizer = Tokenizer::new(&buffer, stream_id, &mut strings);
+        let mut tokenizer = Tokenizer::new(buffer, stream_id, &mut strings);
         tokenizer.tokenize()
     };
 

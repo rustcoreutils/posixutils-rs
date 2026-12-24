@@ -2332,24 +2332,6 @@ impl Instruction {
     /// level. A pass that moves memory must satisfy both.
     ///
     /// Note on relaxed atomics: a `MemoryOrder::Relaxed` atomic op
-    /// has no inter-thread ordering guarantee, but the atomic access
-    /// itself is still a side-effecting memory op that a reordering
-    /// pass cannot freely move past unrelated loads/stores. Future
-    /// finer-grained one-sided predicates
-    /// (`is_acquire_barrier` / `is_release_barrier`) can refine this
-    /// when a pass needs the distinction.
-    pub fn is_memory_barrier(&self) -> bool {
-        match self.op {
-            Opcode::Asm => self
-                .extra()
-                .asm_data
-                .as_ref()
-                .is_some_and(|d| d.clobbers.iter().any(|c| c == "memory")),
-            Opcode::Fence | Opcode::Call | Opcode::Setjmp | Opcode::Longjmp | Opcode::Trap => true,
-            op => op.is_atomic(),
-        }
-    }
-
     /// Does this instruction mention `id` in any operand position at all?
     ///
     /// **The canonical enumeration of every place a `PseudoId` can be written
@@ -5230,32 +5212,24 @@ mod tests {
         assert!(!Opcode::Br.may_access_memory());
     }
 
-    /// I2 -- a memory barrier is a DCE root, or DCE could drop a `Fence`, an
-    /// atomic, a call or an `asm("" ::: "memory")` whose result is unused.
-    /// Every opcode is tried bare and carrying a `"memory"` clobber, which
-    /// only `Asm` reads.
+    /// I2 -- every barrier opcode (fence, call, setjmp/longjmp, trap, asm,
+    /// atomics) must have side effects so DCE never drops it.
     #[test]
     fn memory_barrier_is_a_side_effect() {
-        let mut barriers = 0;
         for &op in Opcode::ALL {
-            let mut clobbering = Instruction::new(op);
-            clobbering.extra_mut().asm_data = Some(Box::new(AsmData {
-                template: String::new(),
-                outputs: Vec::new(),
-                inputs: Vec::new(),
-                clobbers: vec!["memory".to_string()],
-                goto_labels: Vec::new(),
-            }));
-            for insn in [Instruction::new(op), clobbering] {
-                if insn.is_memory_barrier() {
-                    barriers += 1;
-                    assert!(op.has_side_effects(), "{op:?} is a barrier DCE may delete");
-                }
+            let is_barrier = matches!(
+                op,
+                Opcode::Asm
+                    | Opcode::Fence
+                    | Opcode::Call
+                    | Opcode::Setjmp
+                    | Opcode::Longjmp
+                    | Opcode::Trap
+            ) || op.is_atomic();
+            if is_barrier {
+                assert!(op.has_side_effects(), "{op:?} is a barrier DCE may delete");
             }
         }
-        // Fence, Call, Setjmp, Longjmp, Trap and the atomics, each twice,
-        // and Asm once.
-        assert_eq!(barriers, 2 * 14 + 1);
     }
 
     /// A vector operation computes in registers: it touches no memory, so
@@ -6451,94 +6425,18 @@ mod tests {
         assert_eq!(insn.size, types.value_bits(types.double_id));
     }
 
-    // is_memory_barrier
-
-    fn make_asm_with_clobbers(clobbers: Vec<&str>) -> Instruction {
-        let mut insn = Instruction::new(Opcode::Asm);
-        insn.extra_mut().asm_data = Some(Box::new(AsmData {
-            template: String::new(),
-            outputs: Vec::new(),
-            inputs: Vec::new(),
-            clobbers: clobbers.into_iter().map(String::from).collect(),
-            goto_labels: Vec::new(),
-        }));
-        insn
-    }
-
-    #[test]
-    fn test_is_memory_barrier_pure_ops_are_not_barriers() {
-        for op in [
-            Opcode::Add,
-            Opcode::Sub,
-            Opcode::Mul,
-            Opcode::And,
-            Opcode::Or,
-            Opcode::Xor,
-            Opcode::Shl,
-            Opcode::Lsr,
-            Opcode::Asr,
-            Opcode::Neg,
-            Opcode::Not,
-            Opcode::SetEq,
-            Opcode::Copy,
-            Opcode::Load,
-            Opcode::Store,
-            Opcode::Br,
-            Opcode::Ret,
-            Opcode::Nop,
-        ] {
-            let insn = Instruction::new(op);
-            assert!(
-                !insn.is_memory_barrier(),
-                "{op:?} should not be a memory barrier"
-            );
-        }
-    }
-
-    #[test]
-    fn test_is_memory_barrier_fence_and_atomics() {
-        for op in [
-            Opcode::Fence,
-            Opcode::AtomicLoad,
-            Opcode::AtomicStore,
-            Opcode::AtomicSwap,
-            Opcode::AtomicCas,
-            Opcode::AtomicFetchAdd,
-            Opcode::AtomicFetchSub,
-            Opcode::AtomicFetchAnd,
-            Opcode::AtomicFetchOr,
-            Opcode::AtomicFetchXor,
-        ] {
-            let insn = Instruction::new(op);
-            assert!(
-                insn.is_memory_barrier(),
-                "{op:?} should be a memory barrier"
-            );
-        }
-    }
-
-    /// A signal fence emits no instruction, but stays the compiler barrier
-    /// a thread fence is: a barrier, a side-effecting root, a memory access.
+    /// A signal fence emits no instruction, but stays a side-effecting memory
+    /// operation for the optimizer.
     #[test]
     fn test_signal_fence_is_a_barrier_without_an_instruction() {
         for scope in [FenceScope::Thread, FenceScope::Signal] {
             let mut insn = Instruction::new(Opcode::Fence).with_memory_order(MemoryOrder::SeqCst);
             insn.extra_mut().fence_scope = scope;
-            assert!(insn.is_memory_barrier(), "{scope:?}");
             assert!(insn.op.has_side_effects(), "{scope:?}");
             assert!(insn.op.may_access_memory(), "{scope:?}");
             let hardware = (scope == FenceScope::Thread).then_some(MemoryOrder::SeqCst);
             assert_eq!(insn.hardware_fence_order(), hardware);
         }
-    }
-
-    #[test]
-    fn test_is_memory_barrier_call_and_jmp() {
-        // Call is always a barrier (no escape analysis in c17).
-        assert!(Instruction::new(Opcode::Call).is_memory_barrier());
-        // setjmp/longjmp save/restore arbitrary execution context.
-        assert!(Instruction::new(Opcode::Setjmp).is_memory_barrier());
-        assert!(Instruction::new(Opcode::Longjmp).is_memory_barrier());
     }
 
     /// `__builtin_trap`'s opcode ends its block and is never deleted, and a
@@ -6550,7 +6448,6 @@ mod tests {
         assert!(op.is_terminator());
         assert!(op.has_side_effects());
         assert!(op.may_access_memory());
-        assert!(Instruction::new(op).is_memory_barrier());
         assert_eq!(op.name(), "trap");
     }
 
@@ -6624,42 +6521,6 @@ mod tests {
             goto_labels: Vec::new(),
         }));
         assert_eq!(asm.uses(), vec![PseudoId(2)]);
-    }
-
-    #[test]
-    fn test_is_memory_barrier_asm_memory_clobber() {
-        // `asm("..." ::: "memory")` — the heavily-used compiler
-        // memory-barrier idiom. Must be a barrier.
-        let with_mem = make_asm_with_clobbers(vec!["memory"]);
-        assert!(with_mem.is_memory_barrier());
-
-        // Mixed with other clobbers — still a barrier as long as
-        // "memory" is in the list.
-        let mixed = make_asm_with_clobbers(vec!["rax", "memory", "cc"]);
-        assert!(mixed.is_memory_barrier());
-    }
-
-    #[test]
-    fn test_is_memory_barrier_asm_without_memory_clobber() {
-        // `asm("..." ::: "cc")` — clobbers condition codes only, not
-        // a memory barrier. Surrounding loads/stores may legally be
-        // reordered across it.
-        let cc_only = make_asm_with_clobbers(vec!["cc"]);
-        assert!(!cc_only.is_memory_barrier());
-
-        // `asm("..." ::: "rax")` — register clobber only.
-        let reg_only = make_asm_with_clobbers(vec!["rax"]);
-        assert!(!reg_only.is_memory_barrier());
-
-        // Asm with no clobber list at all.
-        let bare = make_asm_with_clobbers(vec![]);
-        assert!(!bare.is_memory_barrier());
-
-        // Asm with no asm_data attached (degenerate; shouldn't
-        // happen in well-formed IR but the predicate should be
-        // robust).
-        let no_data = Instruction::new(Opcode::Asm);
-        assert!(!no_data.is_memory_barrier());
     }
 
     /// An instruction of `op` with every `PseudoId` and block slot filled,

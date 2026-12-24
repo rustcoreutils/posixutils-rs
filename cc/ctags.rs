@@ -120,6 +120,7 @@ fn process_file(path: &str, streams: &mut StreamTable) -> io::Result<Vec<TagEntr
     // (see `bytes_from_latin1` at the write side), so the pattern is reproduced
     // byte-for-byte whatever the source's encoding.
     let raw = fs::read(path)?;
+    let raw = posixutils_cc::token::strip_bom(&raw);
     let content: String = raw.iter().map(|&b| b as char).collect();
     let lines: Vec<String> = content.lines().map(String::from).collect();
 

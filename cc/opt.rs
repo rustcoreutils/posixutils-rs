@@ -89,23 +89,8 @@ impl Optimization {
             // `-ffast-math`, which is accepted and ignored with a note, so
             // `-O3 -ffast-math` built and the single flag that means the same
             // thing did not.
-            "fast" => {
-                eprintln!(
-                    "c17: {}",
-                    gettext(
-                        "-Ofast: compiling at -O3; IEEE arithmetic is not relaxed, \
-                         c17 has no fast-math mode"
-                    )
-                );
-                (3, false)
-            }
-            "z" => {
-                eprintln!(
-                    "c17: {}",
-                    gettext("-Oz: compiling at -Os; c17 has no smaller tier")
-                );
-                (2, true)
-            }
+            "fast" => (3, false),
+            "z" => (2, true),
             other => return Err(format!("invalid optimization level '{other}'")),
         };
         Ok(Self {

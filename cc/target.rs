@@ -1894,17 +1894,6 @@ impl IntType {
         }
     }
 
-    /// The signed type of the same rank (C17 6.2.5p6).
-    pub fn to_signed(self) -> IntType {
-        match self {
-            IntType::SChar | IntType::UChar => IntType::SChar,
-            IntType::Short | IntType::UShort => IntType::Short,
-            IntType::Int | IntType::UInt => IntType::Int,
-            IntType::Long | IntType::ULong => IntType::Long,
-            IntType::LongLong | IntType::ULongLong => IntType::LongLong,
-        }
-    }
-
     /// The type's name as gcc spells it in a `__*_TYPE__` macro.
     pub fn spelling(self) -> &'static str {
         match self {

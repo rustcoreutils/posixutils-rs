@@ -888,7 +888,11 @@ impl X86_64CodeGen {
             // is gone, and walking only the surviving pseudos charged nothing
             // for it, so `g(MIX unused, D2 f)` read `f` from the pair the
             // dead argument was still occupying.
-            if crate::abi::param_is_memory_class(*typ, types) {
+            // MEMORY-class and zero-sized (Ignore) parameters consume no
+            // argument registers on System V AMD64.
+            if crate::abi::param_is_memory_class(*typ, types)
+                || crate::abi::param_is_ignored(*typ, types)
+            {
                 continue;
             }
             if !arg_pseudos.contains_key(&args.arg_of_param(i)) {

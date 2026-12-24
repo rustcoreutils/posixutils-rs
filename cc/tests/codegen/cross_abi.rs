@@ -454,3 +454,84 @@ int main(void) {
         crate::common::assert_matches_host_cc("oracle_edge_cases", src, opt);
     }
 }
+
+/// Callee prologue register placement must match the allocator on both
+/// x86-64 and AArch64:
+/// - Empty struct before `__int128` or register-pair struct (and two empty
+///   structs before a late `__int128`, which previously triggered an ICE on
+///   x86-64 when the prologue over-counted GP registers).
+/// - AArch64 16-byte-aligned large struct passed by reference after an odd
+///   number of GP registers (must not round the pointer up to an even reg).
+/// - AArch64 1-element HFA live across a call (prologue must move `s0`/`d0`
+///   into the recolored callee-saved V register).
+#[test]
+fn codegen_callee_prologue_matches_allocator_on_empty_byref_and_hfa() {
+    let decls = r#"
+struct Empty {};
+struct Pair { long a, b; };
+struct Big16 { long double a[12]; long tag; };
+struct BigF { float a[12]; };
+struct OneF { float f; };
+
+long after_empty_i128(struct Empty e, __int128 x);
+long after_empty_pair(struct Empty e, struct Pair p);
+unsigned long two_empty_then_i128(
+    long a, long b, long c, long d, struct Empty e1, struct Empty e2,
+    unsigned __int128 x);
+long after_byref16_pair(int h, struct Big16 b, struct Pair p);
+float hfa1_live_across_call(struct BigF b, struct OneF s);
+"#;
+    let callee = format!(
+        "{decls}\n{}",
+        r#"
+long after_empty_i128(struct Empty e, __int128 x) {
+    (void)e;
+    return (long)x + (long)(x >> 64) * 10;
+}
+long after_empty_pair(struct Empty e, struct Pair p) {
+    (void)e;
+    return p.a + p.b * 10;
+}
+unsigned long two_empty_then_i128(
+    long a, long b, long c, long d, struct Empty e1, struct Empty e2,
+    unsigned __int128 x)
+{
+    (void)e1; (void)e2;
+    return (unsigned long)(a + b + c + d) + (unsigned long)x + (unsigned long)(x >> 64) * 100UL;
+}
+long after_byref16_pair(int h, struct Big16 b, struct Pair p) {
+    return h + b.tag * 10 + p.a * 100 + p.b * 1000;
+}
+float hfa1_live_across_call(struct BigF b, struct OneF s) {
+    return b.a[0] + s.f;
+}
+"#
+    );
+    let caller = format!(
+        "{decls}\n{}",
+        r#"
+int main(void) {
+    struct Empty e = {};
+    struct Pair p = { 7, 5 };
+    __int128 v = ((__int128)5 << 64) | 7;
+    if (after_empty_i128(e, v) != 57) return 1;
+    if (after_empty_pair(e, p) != 57) return 2;
+    unsigned __int128 uv = ((unsigned __int128)3 << 64) | 9;
+    if (two_empty_then_i128(1, 2, 3, 4, e, e, uv) != 319UL) return 3;
+    struct Big16 b16;
+    for (int i = 0; i < 12; i++) b16.a[i] = 0;
+    b16.tag = 2;
+    struct Pair p2 = { 3, 4 };
+    if (after_byref16_pair(1, b16, p2) != 4321) return 4;
+    struct BigF bf;
+    for (int i = 0; i < 12; i++) bf.a[i] = 0;
+    bf.a[0] = 1.0f;
+    struct OneF of = { 2.5f };
+    if (hfa1_live_across_call(bf, of) != 3.5f) return 5;
+    return 0;
+}
+"#
+    );
+    crate::common::interop_host("prologue_layout_host", &callee, &caller);
+    crate::common::interop_aarch64("prologue_layout_a64", &callee, &caller);
+}

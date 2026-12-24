@@ -10364,3 +10364,32 @@ fn test_target_attributes_reach_the_definition() {
     assert!(def("s").attrs.clones.is_some());
     assert!(def("p").attrs.target.is_none() && def("p").attrs.clones.is_none());
 }
+
+#[test]
+fn test_conditional_promotes_bitfields() {
+    let src = r#"
+struct S {
+    unsigned u3:3;
+    unsigned u31:31;
+    unsigned u32:32;
+    unsigned long ul31:31;
+    unsigned long ul32:32;
+    unsigned long long ull31:31;
+    unsigned long long ull33:33;
+};
+int check(struct S s, int c) {
+    _Static_assert(_Generic(c ? s.u3 : 1, int: 1, default: 0), "u3");
+    _Static_assert(_Generic(c ? s.u31 : 1, int: 1, default: 0), "u31");
+    _Static_assert(_Generic(c ? s.u32 : 1, unsigned int: 1, default: 0), "u32");
+    _Static_assert(_Generic(c ? s.ul31 : 1, int: 1, default: 0), "ul31");
+    _Static_assert(_Generic(c ? s.ul32 : 1, unsigned int: 1, default: 0), "ul32");
+    _Static_assert(_Generic(c ? s.ull31 : 1, int: 1, default: 0), "ull31");
+    _Static_assert(_Generic(c ? s.ull33 : 1, unsigned long long: 1, default: 0), "ull33");
+    _Static_assert(_Generic(s.u31 ?: 1, int: 1, default: 0), "elvis u31");
+    return 0;
+}
+"#;
+    let before = crate::diag::error_count();
+    parse_tu(src).unwrap();
+    assert_eq!(crate::diag::error_count(), before);
+}

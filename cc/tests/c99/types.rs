@@ -2295,3 +2295,41 @@ int main(void) {
 "#;
     compile_and_run_everywhere("c99_packed_everywhere_mega", code);
 }
+
+/// C17 6.3.1.1p2 + 6.5.15p5: arithmetic arms of `?:` (and GNU `?:` elvis)
+/// perform integer promotions on bit-fields before the usual arithmetic
+/// conversions, so unsigned bit-fields narrower than `int` yield signed `int`.
+#[test]
+fn c99_conditional_promotes_bitfields() {
+    let code = r#"
+struct S {
+    unsigned u3:3;
+    unsigned u31:31;
+    unsigned u32:32;
+    unsigned long ul31:31;
+    unsigned long ul32:32;
+    unsigned long long ull31:31;
+    unsigned long long ull32:32;
+    unsigned long long ull33:33;
+};
+
+__attribute__((noinline)) int check(struct S s, int c) {
+    if (((c ? s.u3 : 1) - 100) >= 0) return 1;
+    if (((c ? s.u31 : 1) - 100) >= 0) return 2;
+    if (((c ? s.u32 : 1) - 100) < 0) return 3;
+    if (((c ? s.ul31 : 1) - 100) >= 0) return 4;
+    if (((c ? s.ul32 : 1) - 100) < 0) return 5;
+    if (((c ? s.ull31 : 1) - 100) >= 0) return 6;
+    if (((c ? s.ull32 : 1) - 100) < 0) return 7;
+    if (((c ? s.ull33 : 1) - 100) < 0) return 8;
+    if (((s.u31 ?: 1) - 100) >= 0) return 9;
+    return 0;
+}
+
+int main(void) {
+    struct S s = { 1, 1, 1, 1, 1, 1, 1, 1 };
+    return check(s, 1);
+}
+"#;
+    compile_and_run_everywhere("conditional_promotes_bitfields", code);
+}

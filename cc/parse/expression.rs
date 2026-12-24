@@ -498,6 +498,10 @@ impl<'a> Parser<'a> {
         // arm was written first. Complex included: `c ? 1 : z` is `double
         // _Complex`, and `linearize_complex_ternary` merges it by address.
         if self.types.is_arithmetic(then_typ) && self.types.is_arithmetic(else_typ) {
+            let then_bf = self.bitfield_promoted_type(then_expr);
+            let then_typ = self.lvalue_converted_type(then_bf);
+            let else_bf = self.bitfield_promoted_type(else_expr);
+            let else_typ = self.lvalue_converted_type(else_bf);
             return Some(self.usual_arithmetic_conversions(then_typ, else_typ));
         }
 

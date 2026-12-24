@@ -25,17 +25,25 @@ use crate::parse::ast::{
     LabelId, Stmt, UnaryOp,
 };
 use crate::parse::expr_check::register_address_refusal;
+pub(crate) use crate::parse::stmt_check::{
+    CaseConv, CaseIndex, CaseSet, JumpScopeWalk, LabelScopes,
+};
 use crate::symbol::SymbolId;
 use crate::token::lexer::payload_bytes;
 use crate::types::TypeTable;
 use crate::units::{Bits, ByteSize};
-use gettextrs::gettext;
 
 use crate::types::{TypeId, TypeKind, TypeModifiers};
 
-/// The `-Wno-<name>` group for a case label the switch's promoted controlling
-/// type cannot hold, spelled as gcc spells the same diagnostic.
-const CASE_RANGE_WARNING: &str = "switch-outside-range";
+/// Base object identified by pure (`&self`) static address evaluation without
+/// interning string literals into the module.
+#[derive(PartialEq, Eq)]
+enum PureStaticBase {
+    Global(String),
+    StringLit(String),
+    Utf16StringLit(Vec<u16>),
+    Utf32StringLit(Vec<u32>),
+}
 
 /// Whether [`Linearizer::store_string_units`] owes the destination's tail a
 /// zero fill.
@@ -255,22 +263,7 @@ impl<'a> super::linearize::Linearizer<'a> {
             // so every label whose address was taken in this function is
             // linked as a successor -- the same conservative edge set `asm
             // goto` uses, and the reason DCE does not delete those blocks.
-            Stmt::GotoIndirect { target, pos } => {
-                // 6.5.3.2: the operand of a computed goto is an address.
-                // Anything else -- `goto *3;` -- would branch to a number.
-                let target_typ = self.expr_type(target);
-                // GCC: "computed goto must be pointer type". An integer is
-                // scalar, so testing scalarity accepted `goto *3;` -- and the
-                // 64-bit store of a 32-bit value then branched through a
-                // half-initialised address.
-                if self.types.kind(target_typ) != crate::types::TypeKind::Pointer {
-                    let named = self.types.format_type(target_typ, Some(self.strings));
-                    crate::diag::error_args(
-                        *pos,
-                        "computed goto must be a pointer, not '{0}'",
-                        &[&named],
-                    );
-                }
+            Stmt::GotoIndirect { target, .. } => {
                 let addr = self.linearize_expr(target);
                 // A computed `goto` leaves scopes exactly as a named one
                 // does, and left out here it left a loop body's VLA behind
@@ -356,18 +349,12 @@ impl<'a> super::linearize::Linearizer<'a> {
                 // object declared `int (*p)[n]` is below; asking only an
                 // array typedef left `typedef int (*P)[n]; P p;` with no
                 // extents, and `p + 1` a step of 0.
-                let vm_type = match self.types.kind(typ) {
-                    TypeKind::Array => Some(typ),
-                    TypeKind::Pointer => self.types.base_type(typ),
-                    _ => None,
-                };
-                if let Some(vm_type) = vm_type.filter(|_| !declarator.vla_sizes.is_empty()) {
+                if !declarator.vla_sizes.is_empty() {
                     let name = self.symbol_name(declarator.symbol);
-                    let (dims, _elem) =
-                        self.record_vm_extents(vm_type, &declarator.vla_sizes, &name);
+                    let groups = self.record_vm_groups(typ, &declarator.vla_sizes, &name);
                     // Keep only the extents that were *variable*.
                     //
-                    // `record_vm_extents` reports one entry per array level,
+                    // `record_vm_groups` reports one entry per array level,
                     // constant levels included, but the parser mints an
                     // `ExprKind::VmTypedefExtent(sym, k)` per *size
                     // expression* -- one per variable level, since a constant
@@ -382,8 +369,9 @@ impl<'a> super::linearize::Linearizer<'a> {
                     // Filtering here rather than widening the index keeps the
                     // meaning the parser already gives it: the k-th variable
                     // extent of this typedef.
-                    let variable: Vec<VmDim> = dims
+                    let variable: Vec<VmDim> = groups
                         .into_iter()
+                        .flat_map(|g| g.dims)
                         .filter(|d| matches!(d, VmDim::Sym(_)))
                         .collect();
                     self.vm_typedef_dims.insert(declarator.symbol, variable);
@@ -433,22 +421,17 @@ impl<'a> super::linearize::Linearizer<'a> {
                 // Its attributes are the symbol's, as at file scope: a
                 // visibility given here hides the reference, and a
                 // definition later in the unit inherits them.
-                if self.module.globals.iter().any(|g| g.name == name) {
+                if self.module.has_global(&name) {
                     self.module
                         .set_symbol_attrs(&name, declarator.symbol_attrs.clone());
-                } else if !self
-                    .module
-                    .functions
-                    .iter()
-                    .any(|f| f.name == name && f.emit)
-                {
+                } else if !self.module.has_emitted_function(&name) {
                     self.module
                         .set_declared_symbol_attrs(&name, declarator.symbol_attrs.clone());
                 } else {
                     self.module
                         .add_call_diagnostics(&name, &declarator.symbol_attrs.call_diagnostics);
                 }
-                if !is_block_scope_function && !self.module.globals.iter().any(|g| g.name == name) {
+                if !is_block_scope_function && !self.module.has_global(&name) {
                     self.module.extern_symbols.insert(name.clone());
                     self.module.extern_object_align.insert(
                         name.clone(),
@@ -472,16 +455,10 @@ impl<'a> super::linearize::Linearizer<'a> {
             // belong to the *pointee*, and `p` is an ordinary pointer, sized
             // at compile time and initializable like any other. Only a
             // declarator that is itself the array is allocated here.
-            if !declarator.vla_sizes.is_empty() && self.types.kind(typ) == TypeKind::Array {
-                // C99 6.7.8: VLAs cannot have initializers.
-                // Report against the declarator's own position, which always
-                // exists -- `current_pos` is an Option that can be None here.
-                if declarator.init.is_some() {
-                    error(
-                        declarator.pos,
-                        "variable length arrays cannot have initializers",
-                    );
-                }
+            if !declarator.vla_sizes.is_empty()
+                && self.types.kind(typ) == TypeKind::Array
+                && self.types.variable_array_levels(typ) > 0
+            {
                 self.linearize_vla_decl(declarator);
                 self.register_cleanup(declarator);
                 continue;
@@ -607,14 +584,12 @@ impl<'a> super::linearize::Linearizer<'a> {
         if vla_sizes.is_empty() {
             return;
         }
-        let Some(pointee) = self.types.base_type(typ) else {
-            return;
-        };
         let name = self.symbol_name(symbol);
-        let (dims, elem_type) = self.record_vm_extents(pointee, vla_sizes, &name);
-        if let Some(info) = self.locals.get_mut(&symbol) {
-            info.vm_row_dims = dims;
-            info.vla_elem_type = Some(elem_type);
+        let groups = self.record_vm_groups(typ, vla_sizes, &name);
+        if !groups.is_empty() {
+            if let Some(info) = self.locals.get_mut(&symbol) {
+                info.vm_groups = groups;
+            }
         }
     }
 
@@ -656,7 +631,12 @@ impl<'a> super::linearize::Linearizer<'a> {
         // product of extents serve both the total element count and any row
         // size computed later.
         let decl_name = self.symbol_name(declarator.symbol);
-        let (dims, elem_type) = self.record_vm_extents(typ, &declarator.vla_sizes, &decl_name);
+        let groups = self.record_vm_groups(typ, &declarator.vla_sizes, &decl_name);
+        let (dims, elem_type) = groups
+            .first()
+            .filter(|g| g.start_depth == 0)
+            .map(|g| (g.dims.as_slice(), g.elem_type))
+            .unwrap_or((&[], self.types.int_id));
 
         let elem_size = self.types.byte_size(elem_type).to_i64();
 
@@ -665,7 +645,7 @@ impl<'a> super::linearize::Linearizer<'a> {
         // falls back on is unreachable -- but a compiler that answers "one
         // element" beats one that panics.
         let num_elements = self
-            .vm_extent_product(&dims)
+            .vm_extent_product(dims)
             .unwrap_or_else(|| self.emit_const(1, ulong_type));
 
         // Create a hidden local variable to store the total number of elements
@@ -673,7 +653,7 @@ impl<'a> super::linearize::Linearizer<'a> {
         let size_sym_id = self.alloc_pseudo();
         let vla_name = self.symbol_name(declarator.symbol);
         let size_var_name = format!("__vla_size_{}.{}", vla_name, size_sym_id.0);
-        self.named_local(
+        self.synthetic_local(
             size_sym_id,
             size_var_name,
             ulong_type,
@@ -743,11 +723,8 @@ impl<'a> super::linearize::Linearizer<'a> {
             declarator.symbol,
             LocalVarInfo {
                 vla_size_sym: Some(size_sym_id),
-                vla_outer_extent: dims.first().copied(),
                 vla_elem_type: Some(elem_type),
-                // One index step consumes the outermost extent, so what a row
-                // still spans is everything after it.
-                vm_row_dims: dims[1..].to_vec(),
+                vm_groups: groups,
                 ..LocalVarInfo::new(
                     LocalBinding::Frame {
                         sym: sym_id,
@@ -970,10 +947,19 @@ impl<'a> super::linearize::Linearizer<'a> {
                     // clamp at all, so `char s[1][3] = {"hello"}` stored five
                     // bytes into a three-byte object -- two of them past the
                     // whole local, not merely into the next row.
+                    // Only treat `elem_type` itself as the string destination
+                    // when it is a 1-D character/integer array (not e.g.
+                    // `char[2][3]`, where `"abc"` is a brace-elided
+                    // initializer for `elem_type[0]` and must recurse).
                     let string_element = (list.len() == 1
-                        && self.types.kind(elem_type) == TypeKind::Array)
-                        .then(|| Self::string_literal_units(&list[0].value.kind))
-                        .flatten();
+                        && list[0].designators.is_empty()
+                        && self.types.kind(elem_type) == TypeKind::Array
+                        && self
+                            .types
+                            .base_type(elem_type)
+                            .is_some_and(|e| self.types.is_integer(e)))
+                    .then(|| Self::string_literal_units(&list[0].value.kind))
+                    .flatten();
                     if let Some(units) = string_element {
                         self.store_string_units(
                             base_sym,
@@ -1597,21 +1583,10 @@ impl<'a> super::linearize::Linearizer<'a> {
     }
 
     pub(crate) fn linearize_switch(&mut self, expr: &Expr, body: &Stmt) {
-        // Linearize the switch expression
+        // Linearize the switch expression (non-integer controlling expressions
+        // were already diagnosed by `parse::stmt_check`).
         let switch_val = self.linearize_expr(expr);
         let expr_type = self.expr_type(expr);
-        // C17 6.8.4.2p1: the controlling expression shall have integer type.
-        // The type was fetched only to size the instruction, so `switch (d)`
-        // on a `double` compiled -- and took the wrong branch, since the
-        // comparison ran on the value's bit pattern.
-        if !self.types.is_integer(expr_type) {
-            let named = self.types.format_type(expr_type, Some(self.strings));
-            crate::diag::error_args(
-                expr.pos,
-                "switch quantity is not an integer: '{0}'",
-                &[&named],
-            );
-        }
         // C17 6.8.4.2p5: the integer promotions are performed on the
         // controlling expression, and each case constant is converted to the
         // *promoted* type. Comparing at the operand's own narrow width made a
@@ -1772,7 +1747,7 @@ impl<'a> super::linearize::Linearizer<'a> {
         }
         let void_ptr = self.types.void_ptr_id;
         let slot = self.alloc_pseudo();
-        self.named_local(
+        self.synthetic_local(
             slot,
             format!("__goto_target.{}", slot.0),
             void_ptr,
@@ -1803,20 +1778,17 @@ impl<'a> super::linearize::Linearizer<'a> {
     ///
     /// The block `get_or_create_label` minted for a missing one stays empty
     /// and unterminated, so control fell out of the function through whatever
-    /// followed in layout order -- the program built, linked, and segfaulted
-    /// or hung. Checked once the body is walked, because a forward reference
-    /// is legal.
+    /// Place unreachable blocks for labels written only inside unevaluated
+    /// operands (e.g. `sizeof(({ L: x; }))`). Undefined labels have already
+    /// been diagnosed by `parse::stmt_check`.
     pub(crate) fn check_label_references(&mut self) {
-        for (label, pos) in std::mem::take(&mut self.label_refs) {
+        for (label, _pos) in std::mem::take(&mut self.label_refs) {
             if self.defined_labels.contains(&label) {
                 continue;
             }
             if self.written_labels.contains(&label) {
                 self.place_unevaluated_label(label);
-                continue;
             }
-            let name = self.str(label.name).to_string();
-            crate::diag::error_args(pos, "label '{0}' used but not defined", &[&name]);
         }
     }
 
@@ -1873,251 +1845,39 @@ impl<'a> super::linearize::Linearizer<'a> {
     /// Jumping *out* of either, within one, or to a label that precedes the
     /// declaration are all fine, and all are exercised by the accept-side
     /// tests. Reported at the jump, where gcc points; a variably modified
-    /// scope also names the declaration that could not be entered, which gcc
-    /// does not -- the position says where to look and the name says what the
-    /// problem is.
-    ///
     /// Answers the name of every label the body writes, evaluated or not,
-    /// and which cleanup scopes each label lies in.
+    /// and which cleanup scopes each label lies in. Diagnostics for duplicate
+    /// labels, stray jumps, and protected-scope entry have already been
+    /// emitted by `parse::stmt_check`.
     pub(crate) fn check_jumps_into_protected_scopes(&self, body: &Stmt) -> LabelScopes {
-        let w = JumpScopeWalk::of(body);
-
-        // 6.8.1p3: a label name is unique within the function it appears in.
-        // Two labels of one name were silently merged into one basic block, so
-        // `L: i++; if (i<2) goto L; L: return i;` looped forever.
-        let (first_label, duplicates) = w.resolve_labels();
-        for i in duplicates {
-            let (label, _, pos) = &w.labels[i];
-            let spelled = self.strings.get(label.name).to_string();
-            crate::diag::error_args(*pos, "duplicate label '{0}'", &[&spelled]);
-            // gcc gives a label the type `void` in its note.
-            if let Some(&first) = first_label.get(label) {
-                crate::diag::note_args(
-                    w.labels[first].2,
-                    "previous definition of '{0}' with type 'void'",
-                    &[&spelled],
-                );
-            }
-        }
-
-        // A `goto` is illegal exactly when its label sits inside a scope the
-        // `goto` itself is not already in.
-        for jump in &w.gotos {
-            // A missing label is reported by `check_label_references` once
-            // the body is lowered.
-            let Some(&i) = first_label.get(&jump.label) else {
-                continue;
-            };
-            let (label, to, label_pos) = &w.labels[i];
-            let pos = jump.pos.unwrap_or(*label_pos);
-            for id in w.entered(&jump.from, to) {
-                let label = Some((label.name, *label_pos));
-                self.report_protected_jump(&w.scopes[id], label, pos);
-            }
-        }
-        for (id, pos) in w.bad_cases() {
-            self.report_protected_jump(&w.scopes[id], None, pos);
-        }
-
-        for (pos, what) in &w.stray_jumps {
-            let message = match *what {
-                "break" => "break statement not within loop or switch",
-                "continue" => "continue statement not within a loop",
-                "case" => "case label not within a switch statement",
-                _ => "'default' label not within a switch statement",
-            };
-            error(*pos, &gettextrs::gettext(message));
-        }
-
-        let cleanups = first_label
-            .iter()
-            .map(|(&label, &i)| (label, w.cleanup_vars(&w.labels[i].1)))
-            .collect();
-        let written = w.labels.iter().map(|(label, _, _)| *label).collect();
-        LabelScopes { written, cleanups }
+        JumpScopeWalk::of(body).label_scopes()
     }
 
-    /// Report a jump into `scope`, by a `goto` to `label` (its name and
-    /// where it is written) or, with none, by a `switch` reaching a label
-    /// inside it.
-    fn report_protected_jump(
-        &self,
-        scope: &JumpScope,
-        label: Option<(crate::strings::StringId, Position)>,
-        pos: Position,
-    ) {
-        let by_switch = label.is_none();
-        match scope {
-            JumpScope::VariablyModified(symbol) => {
-                let message = if by_switch {
-                    "switch jumps into scope of identifier with variably modified type"
-                } else {
-                    "jump into scope of identifier with variably modified type"
-                };
-                error(pos, &gettext(message));
-                if let Some((name, at)) = label {
-                    let spelled = self.strings.get(name);
-                    crate::diag::note_args(at, "label '{0}' defined here", &[spelled]);
-                }
-                let symbol = self.symbols.get(*symbol);
-                crate::diag::note_args(
-                    symbol.declared.pos,
-                    "'{0}' declared here",
-                    &[self.strings.get(symbol.name)],
-                );
-            }
-            // Entering one is legal: gcc accepts it in silence, and the
-            // cleanup then runs on whatever the variable holds.
-            JumpScope::Cleanup(_) => {}
-            JumpScope::StmtExpr => {
-                let message = if by_switch {
-                    "switch jumps into statement expression"
-                } else {
-                    "jump into statement expression"
-                };
-                error(pos, &gettextrs::gettext(message));
-            }
-        }
-    }
-
-    /// Report a case endpoint the constant folder could not reduce.
-    ///
-    /// Split out because a range has two of them and both need the same
-    /// distinction: a non-constant label is the program's error, while a
-    /// constant this partial evaluator cannot fold is ours.
-    fn report_unfoldable_case(&self, expr: &Expr) {
-        if self.expr_is_runtime(expr) {
-            error(expr.pos, "case label is not an integer constant expression");
-        } else {
-            error(
-                expr.pos,
-                "case label is a constant expression this compiler cannot evaluate",
-            );
-        }
-    }
-
-    /// One case endpoint converted to the promoted controlling type, warning
-    /// if the controlling type cannot hold the constant the label spells.
-    ///
-    /// C17 6.8.4.2p5 requires the conversion, and most of the time it changes
-    /// nothing worth saying: `case -1:` in a `switch` on `unsigned` becomes
-    /// 4294967295, which is exactly the value it is written to match, and gcc
-    /// and clang are both silent there. What is worth a diagnostic is a label
-    /// whose bits the conversion throws away, silently turning
-    /// `case 4294967296LL:` into `case 0:`.
-    ///
-    /// The line between the two is whether converting back to the label's own
-    /// type returns the constant: a merely reinterpreted value round-trips,
-    /// while a truncated one does not. That is the test clang applies, and
-    /// gcc's `-Wswitch-outside-range` draws the line in the same place, which
-    /// is also the `-Wno-` name that silences this.
-    fn convert_case_label(&self, expr: &Expr, val: i128, conv: CaseConv) -> i128 {
-        let converted = conv.convert(val);
-        if converted == val {
-            return val;
-        }
-        // The label's own type, which the round trip goes back through. An
-        // untyped or non-integer label is already an error elsewhere; treat it
-        // as full width, which reduces the round trip to a plain comparison.
-        let own = expr.typ.filter(|&t| self.types.is_integer(t)).map_or_else(
-            || CaseConv::new(128, false),
-            |t| CaseConv::of(self.types, t),
-        );
-        if own.convert(converted) != val {
-            crate::diag::group_warning(
-                CASE_RANGE_WARNING,
-                expr.pos,
-                &format!(
-                    "overflow converting case value to switch condition type \
-                     ({val} to {converted})"
-                ),
-            );
-        }
-        converted
-    }
-
-    /// Record one `case` label's value, or range, for its switch.
+    /// Record one `case` label's converted range for its switch (constraint
+    /// diagnostics were already emitted by `parse::stmt_check`).
     fn collect_case_label(&self, expr: &Expr, high: Option<&Expr>, case_values: &mut CaseSet) {
-        // Extract constant value from case expression
         let Some(raw_lo) = self.eval_const_expr(expr) else {
-            self.report_unfoldable_case(expr);
             return;
         };
-        // A GNU range `case lo ... hi:`. An absent high endpoint is
-        // the ordinary label, held as the degenerate range `(v, v)` so
-        // that everything downstream has one shape.
         let raw_hi = match high {
-            None => Some(raw_lo),
+            None => raw_lo,
             Some(hi_expr) => match self.eval_const_expr(hi_expr) {
-                Some(h) => Some(h),
-                None => {
-                    self.report_unfoldable_case(hi_expr);
-                    None
-                }
+                Some(h) => h,
+                None => return,
             },
         };
-        let Some(raw_hi) = raw_hi else { return };
-
-        // C17 6.8.4.2p5: each case constant is converted to the
-        // promoted type of the controlling expression. Evaluating the
-        // label at full width and never converting it left c17's two
-        // lowerings disagreeing about the same switch -- a runtime
-        // selector kept the unconverted label in the `switch`
-        // instruction, where the backend truncated it, while the
-        // constant-selector path compared at 128 bits and did not
-        // match at all. `case 4294967296LL:` in an `int` switch is
-        // `case 0:`, and has to be that for both.
         let conv = case_values.conv();
-        let lo = self.convert_case_label(expr, raw_lo, conv);
-        let hi = match high {
-            None => lo,
-            Some(hi_expr) => self.convert_case_label(hi_expr, raw_hi, conv),
-        };
-
-        // 6.8.4.2p3 forbids two equal case constants, and GCC
-        // extends that to overlapping ranges -- an overlap would
-        // otherwise make one arm silently unreachable, since the
-        // body walk resolves a label by finding the first match.
-        // Both tests run on the converted values, since that is what
-        // "equal" means once p5 has been applied: `case 0:` beside
-        // `case 4294967296LL:` in an `int` switch is one value twice.
-        //
-        // Order by the switch type's own signedness. The endpoints are
-        // carried as `i128`, and an unsigned 64-bit bound above
-        // `i64::MAX` is still positive there -- but an unsigned
-        // *128-bit* one is not, so the reinterpretation is still
-        // needed: `case 0ul ... ULONG_MAX:` read as an empty range and
-        // never matched.
+        let lo = conv.convert(raw_lo);
+        let hi = conv.convert(raw_hi);
         if conv.lt(hi, lo) {
-            // GCC accepts an empty range, warns, and never matches
-            // it. Nothing is recorded, so nothing can overlap it.
-            crate::diag::warning(expr.pos, "empty range specified");
             return;
-        }
-        // gcc's words depend on whether the label just written is a range.
-        if let Some((lo2, _)) = case_values.overlap(lo, hi) {
-            let (what, earlier) = match high {
-                Some(_) => (
-                    "duplicate (or overlapping) case value",
-                    "this is the first entry overlapping that value",
-                ),
-                None => ("duplicate case value", "previously used here"),
-            };
-            error(expr.pos, &gettext(what));
-            crate::diag::note(case_values.written_at(lo2), &gettext(earlier));
         }
         case_values.insert(lo, hi, expr.pos);
     }
 
-    /// C99 6.8.4.2p3: at most one default label per switch. `first` is
-    /// where the first one was written.
     fn collect_default_label(&self, pos: Position, first: &mut Option<Position>) {
-        match *first {
-            Some(earlier) => {
-                error(pos, &gettext("multiple default labels in one switch"));
-                crate::diag::note(earlier, &gettext("this is the first default label"));
-            }
-            None => *first = Some(pos),
+        if first.is_none() {
+            *first = Some(pos);
         }
     }
 
@@ -2171,8 +1931,6 @@ impl<'a> super::linearize::Linearizer<'a> {
         }
     }
 
-    /// Evaluate a constant expression (for case labels, static initializers)
-    ///
     /// Copy a string literal's code units into an array object, followed by
     /// its null terminator.
     ///
@@ -2271,7 +2029,7 @@ impl<'a> super::linearize::Linearizer<'a> {
     /// UTF-8-encodes anything at or above 0x80, which turned
     /// `char a[] = "\x80"` into the two bytes 0xC2 0x80 and left the array one
     /// byte short of what `sizeof` reported.
-    fn string_literal_units(kind: &ExprKind) -> Option<Vec<i128>> {
+    pub(crate) fn string_literal_units(kind: &ExprKind) -> Option<Vec<i128>> {
         match kind {
             ExprKind::StringLit(s) => Some(payload_bytes(s).map(i128::from).collect()),
             ExprKind::Utf16StringLit(u) => Some(u.iter().map(|c| *c as i128).collect()),
@@ -2290,67 +2048,6 @@ impl<'a> super::linearize::Linearizer<'a> {
     /// answers the narrower question, and answers `false` when unsure — a
     /// conservative direction, because the caller's fallback blames the
     /// compiler rather than the program.
-    fn expr_is_runtime(&self, expr: &Expr) -> bool {
-        match &expr.kind {
-            // Reading an object, calling a function, or writing anything.
-            ExprKind::Ident(sym) => !self.symbols.get(*sym).is_enum_constant(),
-            ExprKind::Call { .. }
-            | ExprKind::Assign { .. }
-            | ExprKind::PostInc(_)
-            | ExprKind::PostDec(_)
-            | ExprKind::Member { .. }
-            | ExprKind::Arrow { .. }
-            | ExprKind::Index { .. }
-            | ExprKind::CompoundLiteral { .. }
-            | ExprKind::FuncName => true,
-
-            ExprKind::Unary { op, operand } => {
-                matches!(op, UnaryOp::PreInc | UnaryOp::PreDec | UnaryOp::Deref)
-                    || self.expr_is_runtime(operand)
-            }
-            // A shift by a negative count is left to run time: gcc does not
-            // fold it, and neither does the constant walk.
-            ExprKind::Binary {
-                op: BinaryOp::Shl | BinaryOp::Shr,
-                right,
-                ..
-            } if self.eval_const_expr(right).is_some_and(|count| count < 0) => true,
-            ExprKind::Binary { left, right, .. } => {
-                self.expr_is_runtime(left) || self.expr_is_runtime(right)
-            }
-            ExprKind::Conditional {
-                cond,
-                then_expr,
-                else_expr,
-            } => {
-                self.expr_is_runtime(cond)
-                    || self.expr_is_runtime(then_expr)
-                    || self.expr_is_runtime(else_expr)
-            }
-            ExprKind::CondElvis { cond, else_expr } => {
-                self.expr_is_runtime(cond) || self.expr_is_runtime(else_expr)
-            }
-            ExprKind::Cast { expr: inner, .. } => self.expr_is_runtime(inner),
-            // Its size expressions are evaluated at run time.
-            ExprKind::VmTypeName { .. } => true,
-
-            // `sizeof` of a variable length array type is the exception: it
-            // does evaluate its operand, and is genuinely not an integer
-            // constant expression. Saying otherwise would send
-            // `case sizeof(int[n]):` to the caller's fallback message, which
-            // blames the compiler for a limitation rather than the program
-            // for a constraint violation.
-            ExprKind::SizeofType(typ, dims) => {
-                crate::parse::ast::sizeof_type_is_runtime(self.types, *typ, dims)
-            }
-
-            // `sizeof` otherwise, and `_Alignof`, do not evaluate their
-            // operand, and literals are constant. Anything else: not proven
-            // either way.
-            _ => false,
-        }
-    }
-
     /// The value of a `const`-qualified object whose own initializer already
     /// folded to a constant, if this identifier names one.
     ///
@@ -2366,11 +2063,7 @@ impl<'a> super::linearize::Linearizer<'a> {
     /// "visible value" means.
     fn const_object_value(&self, symbol_id: crate::symbol::SymbolId) -> Option<i128> {
         let global_name = self.global_name_of(symbol_id)?;
-        let global = self
-            .module
-            .globals
-            .iter()
-            .find(|g| g.name == global_name && g.is_const)?;
+        let global = self.module.global(&global_name).filter(|g| g.is_const)?;
         match &global.init {
             crate::ir::Initializer::Int(v) => Some(*v),
             _ => None,
@@ -2388,11 +2081,7 @@ impl<'a> super::linearize::Linearizer<'a> {
     fn const_subobject_init(&self, expr: &Expr) -> Option<&crate::ir::Initializer> {
         let (symbol_id, offset) = self.const_subobject_place(expr)?;
         let global_name = self.global_name_of(symbol_id)?;
-        let global = self
-            .module
-            .globals
-            .iter()
-            .find(|g| g.name == global_name && g.is_const)?;
+        let global = self.module.global(&global_name).filter(|g| g.is_const)?;
         let size = self.types.byte_size(expr.typ?);
         let whole = self.types.byte_size(global.typ);
         initializer_leaf(&global.init, offset, size, whole)
@@ -2429,11 +2118,7 @@ impl<'a> super::linearize::Linearizer<'a> {
     /// [`Self::const_object_value`] for a floating `const` object.
     fn const_object_float_value(&self, symbol_id: crate::symbol::SymbolId) -> Option<FloatVal> {
         let global_name = self.global_name_of(symbol_id)?;
-        let global = self
-            .module
-            .globals
-            .iter()
-            .find(|g| g.name == global_name && g.is_const)?;
+        let global = self.module.global(&global_name).filter(|g| g.is_const)?;
         match &global.init {
             crate::ir::Initializer::Float(v) => Some(*v),
             crate::ir::Initializer::Int(v) => Some(FloatVal::from_i128(*v)),
@@ -2464,50 +2149,54 @@ impl<'a> super::linearize::Linearizer<'a> {
 
     /// The byte offset `array[index]` adds to the address of `array`.
     ///
-    /// Shared by the two static-address walks, which differ only in whether
-    /// they may intern a literal, not in what a subscript means.
+    /// Shared by the pure and committing static-address walks, using checked
+    /// arithmetic so huge indices cannot wrap or panic.
     pub(crate) fn index_byte_offset(&self, array: &Expr, index: &Expr) -> Option<i64> {
-        let idx = self.eval_const_init_expr(index)?;
+        let idx = i64::try_from(self.eval_const_init_expr(index)?).ok()?;
         let elem_type = self.types.base_type(array.typ?)?;
-        Some(idx as i64 * self.types.byte_size(elem_type).to_i64())
+        let step = self.types.byte_size(elem_type).to_i64();
+        idx.checked_mul(step)
     }
 
-    /// Evaluate a static address expression (for initializers like `&symbol.field`)
-    ///
-    /// Reached only from the initializer path, so a subscript folds with
-    /// [`Self::eval_const_init_expr`]: `const int c = 5; int *p = &a[c-3];`
-    /// is an ordinary static initializer and gcc accepts it.
-    ///
-    /// Returns Some((symbol_name, offset)) if the expression is a valid static address,
-    /// or None if it can't be computed at compile time.
-    /// Is this expression an *address*, whatever its type says?
-    ///
-    /// A pointer is one, as are an array and a function, which decay to one.
-    /// So is a cast of one: `(unsigned long)&x` has integer type and is still
-    /// a relocation, which is how a kernel or a linker script's C half writes
-    /// an address constant.
-    ///
-    /// An object *read* is not one, however freely its address could be
-    /// taken. `int v = 5; int w = v + 1;` is not a constant expression, and
-    /// asking `eval_static_address` alone would have answered that it was --
-    /// that walk takes the address of any named object it is handed.
-    pub(crate) fn is_address_valued(&self, expr: &Expr) -> bool {
-        if expr
-            .typ
-            .is_some_and(|t| self.types.kind(self.types.decayed_value(t)) == TypeKind::Pointer)
-        {
-            return true;
+    /// Whether a value of type `typ` can carry a relocatable address without
+    /// losing information: pointers and integers at least pointer-wide.
+    pub(crate) fn can_hold_address(&self, typ: TypeId) -> bool {
+        match self.types.kind(typ) {
+            TypeKind::Pointer => true,
+            _ if self.types.is_integer(typ) => {
+                self.types.value_bits(typ) >= Bits::new(self.target.pointer_width)
+            }
+            _ => false,
         }
+    }
+
+    /// Is this expression an *address value*, whatever its type says?
+    ///
+    /// True for `&obj`, string/func/label addresses, decaying arrays and
+    /// functions, non-narrowing casts of an address, and address +/- integer.
+    /// False for object reads (including reads of pointer variables like `t.p`
+    /// or `s.b`), which are runtime values rather than link-time addresses.
+    pub(crate) fn is_address_valued(&self, expr: &Expr) -> bool {
         match &expr.kind {
-            ExprKind::Cast { expr: inner, .. } => self.is_address_valued(inner),
             ExprKind::Unary {
                 op: UnaryOp::AddrOf,
                 ..
-            } => true,
-            // An address plus or minus an integer is an address. An address
-            // *minus an address* is an integer -- a byte or element count --
-            // so the difference of two members of one object must not be read
-            // as a relocation.
+            }
+            | ExprKind::StringLit(_)
+            | ExprKind::WideStringLit(_)
+            | ExprKind::Utf16StringLit(_)
+            | ExprKind::Utf32StringLit(_)
+            | ExprKind::FuncName
+            | ExprKind::LabelAddr(_) => true,
+            ExprKind::Ident(_)
+            | ExprKind::Member { .. }
+            | ExprKind::Arrow { .. }
+            | ExprKind::Index { .. }
+            | ExprKind::CompoundLiteral { .. } => expr.typ.is_some_and(|t| self.types.decays(t)),
+            ExprKind::Cast {
+                cast_type,
+                expr: inner,
+            } => self.can_hold_address(*cast_type) && self.is_address_valued(inner),
             ExprKind::Binary { op, left, right } => {
                 let (l, r) = (self.is_address_valued(left), self.is_address_valued(right));
                 match op {
@@ -2520,13 +2209,179 @@ impl<'a> super::linearize::Linearizer<'a> {
         }
     }
 
-    pub(crate) fn eval_static_address(&mut self, expr: &Expr) -> Option<(String, i64)> {
+    /// Scale `int_val` by `ptr_expr`'s arithmetic pointee size and apply it to
+    /// `base_offset` with checked 64-bit arithmetic.
+    pub(crate) fn checked_ptr_byte_offset(
+        &self,
+        ptr_expr: &Expr,
+        base_offset: i64,
+        int_val: i128,
+        is_sub: bool,
+    ) -> Option<i64> {
+        let count = i64::try_from(int_val).ok()?;
+        let pointee_size = ptr_expr
+            .typ
+            .and_then(|t| self.types.arithmetic_pointee(t))
+            .map(|t| self.types.byte_size(t).to_i64())
+            .unwrap_or(1);
+        let delta = count.checked_mul(pointee_size)?;
+        if is_sub {
+            base_offset.checked_sub(delta)
+        } else {
+            base_offset.checked_add(delta)
+        }
+    }
+
+    /// Pure (`&self`) static address evaluation for an rvalue expression.
+    /// Does not intern literals or mint compound-literal globals, so it can be
+    /// called speculatively from `ConstEnv` without polluting the module.
+    fn eval_pure_rvalue_address(&self, expr: &Expr) -> Option<(PureStaticBase, i64)> {
         match &expr.kind {
-            // A literal has a perfectly good static address, but only once it
-            // has been interned and given a label -- which is why this walk
-            // takes `&mut self`. Handling them anywhere but here means
-            // handling the nodes *above* them twice; that split is what made
-            // `"X" + 1` work while `&("X"[0])` was a diagnostic.
+            ExprKind::StringLit(lit) => Some((PureStaticBase::StringLit(lit.clone()), 0)),
+            ExprKind::Utf16StringLit(units) => {
+                Some((PureStaticBase::Utf16StringLit(units.clone()), 0))
+            }
+            ExprKind::WideStringLit(units) | ExprKind::Utf32StringLit(units) => {
+                Some((PureStaticBase::Utf32StringLit(units.clone()), 0))
+            }
+            ExprKind::FuncName => Some((
+                PureStaticBase::StringLit(self.str(self.current_func_ident).to_string()),
+                0,
+            )),
+            ExprKind::Cast {
+                cast_type,
+                expr: inner,
+            } => {
+                if !self.can_hold_address(*cast_type) {
+                    return None;
+                }
+                self.eval_pure_rvalue_address(inner)
+            }
+            ExprKind::Unary {
+                op: UnaryOp::AddrOf,
+                operand,
+            } => self.eval_pure_lvalue_address(operand),
+            ExprKind::Ident(_)
+            | ExprKind::Member { .. }
+            | ExprKind::Arrow { .. }
+            | ExprKind::Index { .. }
+                if expr.typ.is_some_and(|t| self.types.decays(t)) =>
+            {
+                self.eval_pure_lvalue_address(expr)
+            }
+            ExprKind::Binary {
+                op: op @ (BinaryOp::Add | BinaryOp::Sub),
+                left,
+                right,
+            } => {
+                let (ptr_expr, int_expr, is_sub) = if self.is_address_valued(left) {
+                    (left.as_ref(), right.as_ref(), *op == BinaryOp::Sub)
+                } else if self.is_address_valued(right) && *op == BinaryOp::Add {
+                    (right.as_ref(), left.as_ref(), false)
+                } else {
+                    return None;
+                };
+                let (name, base_offset) = self.eval_pure_rvalue_address(ptr_expr)?;
+                let int_val = self.eval_const_init_expr(int_expr)?;
+                let offset =
+                    self.checked_ptr_byte_offset(ptr_expr, base_offset, int_val, is_sub)?;
+                Some((name, offset))
+            }
+            _ => None,
+        }
+    }
+
+    /// Pure (`&self`) static address evaluation for an lvalue designator
+    /// (the operand of `&`, or the base of `.` / `[]`).
+    fn eval_pure_lvalue_address(&self, expr: &Expr) -> Option<(PureStaticBase, i64)> {
+        match &expr.kind {
+            ExprKind::StringLit(lit) => Some((PureStaticBase::StringLit(lit.clone()), 0)),
+            ExprKind::Utf16StringLit(units) => {
+                Some((PureStaticBase::Utf16StringLit(units.clone()), 0))
+            }
+            ExprKind::WideStringLit(units) | ExprKind::Utf32StringLit(units) => {
+                Some((PureStaticBase::Utf32StringLit(units.clone()), 0))
+            }
+            ExprKind::FuncName => Some((
+                PureStaticBase::StringLit(self.str(self.current_func_ident).to_string()),
+                0,
+            )),
+            ExprKind::Ident(symbol_id) => {
+                Some((PureStaticBase::Global(self.global_name_of(*symbol_id)?), 0))
+            }
+            ExprKind::Member { expr: base, member } => {
+                let (name, base_offset) = self.eval_pure_lvalue_address(base)?;
+                let (at, _) = crate::constexpr::member_at(self, base.typ?, *member)?;
+                Some((name, base_offset.checked_add(at as i64)?))
+            }
+            ExprKind::Arrow { expr: base, member } => {
+                let (name, base_offset) = self.eval_pure_rvalue_address(base)?;
+                let pointee = self.types.base_type(base.typ?)?;
+                let (at, _) = crate::constexpr::member_at(self, pointee, *member)?;
+                Some((name, base_offset.checked_add(at as i64)?))
+            }
+            ExprKind::Index { array, index } => {
+                let arr_is_ptr = array.typ.is_some_and(|t| {
+                    matches!(self.types.kind(t), TypeKind::Pointer | TypeKind::Array)
+                });
+                let (arr_expr, idx_expr) = if arr_is_ptr {
+                    (array.as_ref(), index.as_ref())
+                } else {
+                    (index.as_ref(), array.as_ref())
+                };
+                let (name, base_offset) = if self.types.kind(arr_expr.typ?) == TypeKind::Array {
+                    self.eval_pure_lvalue_address(arr_expr)?
+                } else {
+                    self.eval_pure_rvalue_address(arr_expr)?
+                };
+                let elem_off = self.index_byte_offset(arr_expr, idx_expr)?;
+                Some((name, base_offset.checked_add(elem_off)?))
+            }
+            ExprKind::Unary {
+                op: UnaryOp::Deref,
+                operand,
+            } => self.eval_pure_rvalue_address(operand),
+            ExprKind::Cast {
+                cast_type,
+                expr: inner,
+            } => {
+                if !self.can_hold_address(*cast_type) {
+                    return None;
+                }
+                self.eval_pure_lvalue_address(inner)
+            }
+            _ => None,
+        }
+    }
+
+    /// Pure constant difference between two addresses into the same static
+    /// object, in elements (for pointer operands) or bytes (for integer casts).
+    pub(crate) fn pure_static_address_difference(&self, left: &Expr, right: &Expr) -> Option<i128> {
+        let (lname, loff) = self.eval_pure_rvalue_address(left)?;
+        let (rname, roff) = self.eval_pure_rvalue_address(right)?;
+        if lname != rname {
+            return None;
+        }
+        let bytes = i128::from(loff) - i128::from(roff);
+        let is_ptr = |t: Option<TypeId>| {
+            t.is_some_and(|t| matches!(self.types.kind(t), TypeKind::Pointer | TypeKind::Array))
+        };
+        if !is_ptr(left.typ) || !is_ptr(right.typ) {
+            return Some(bytes);
+        }
+        let elem = left
+            .typ
+            .and_then(|t| self.types.arithmetic_pointee(t))
+            .map(|t| i128::from(self.types.byte_size(t).to_i64()))
+            .unwrap_or(1)
+            .max(1);
+        Some(bytes / elem)
+    }
+
+    /// Evaluate an rvalue static address expression, interning string literals
+    /// and compound literals on demand once committed to an address result.
+    pub(crate) fn eval_static_rvalue_address(&mut self, expr: &Expr) -> Option<(String, i64)> {
+        match &expr.kind {
             ExprKind::StringLit(lit) => {
                 let lit = lit.clone();
                 Some((self.module.add_string(lit), 0))
@@ -2539,10 +2394,78 @@ impl<'a> super::linearize::Linearizer<'a> {
                 let units = units.clone();
                 Some((self.module.add_utf32_string(units), 0))
             }
+            ExprKind::FuncName => {
+                let name = self.str(self.current_func_ident).to_string();
+                Some((self.module.add_string(name), 0))
+            }
+            ExprKind::CompoundLiteral { typ, elements } if self.types.decays(*typ) => {
+                let name = format!(".CL{}", self.compound_literal_counter);
+                self.compound_literal_counter += 1;
+                let typ = *typ;
+                let elements = elements.clone();
+                let init = self.new_static_object_init(&elements, typ);
+                self.module.add_global(&name, typ, init);
+                Some((name, 0))
+            }
+            ExprKind::Unary {
+                op: UnaryOp::AddrOf,
+                operand,
+            } => self.eval_static_lvalue_address(operand),
+            ExprKind::Ident(_)
+            | ExprKind::Member { .. }
+            | ExprKind::Arrow { .. }
+            | ExprKind::Index { .. }
+                if expr.typ.is_some_and(|t| self.types.decays(t)) =>
+            {
+                self.eval_static_lvalue_address(expr)
+            }
+            ExprKind::Cast {
+                cast_type,
+                expr: inner,
+            } => {
+                if !self.can_hold_address(*cast_type) {
+                    return None;
+                }
+                self.eval_static_rvalue_address(inner)
+            }
+            ExprKind::Binary {
+                op: op @ (BinaryOp::Add | BinaryOp::Sub),
+                left,
+                right,
+            } => {
+                let (ptr_expr, int_expr, is_sub) = if self.is_address_valued(left) {
+                    (left.as_ref(), right.as_ref(), *op == BinaryOp::Sub)
+                } else if self.is_address_valued(right) && *op == BinaryOp::Add {
+                    (right.as_ref(), left.as_ref(), false)
+                } else {
+                    return None;
+                };
+                let (name, base_offset) = self.eval_static_rvalue_address(ptr_expr)?;
+                let int_val = self.eval_const_init_expr(int_expr)?;
+                let byte_offset =
+                    self.checked_ptr_byte_offset(ptr_expr, base_offset, int_val, is_sub)?;
+                Some((name, byte_offset))
+            }
+            _ => None,
+        }
+    }
 
-            // A compound literal at file scope has static storage duration
-            // (C99 6.5.2.5p5), so it is an object with an address -- but it
-            // only acquires one when it is given a name here.
+    /// Evaluate an lvalue static address expression (operand of `&`, base of
+    /// `.` or array `[]`), interning string/compound literals as needed.
+    pub(crate) fn eval_static_lvalue_address(&mut self, expr: &Expr) -> Option<(String, i64)> {
+        match &expr.kind {
+            ExprKind::StringLit(lit) => {
+                let lit = lit.clone();
+                Some((self.module.add_string(lit), 0))
+            }
+            ExprKind::Utf16StringLit(units) => {
+                let units = units.clone();
+                Some((self.module.add_utf16_string(units), 0))
+            }
+            ExprKind::WideStringLit(units) | ExprKind::Utf32StringLit(units) => {
+                let units = units.clone();
+                Some((self.module.add_utf32_string(units), 0))
+            }
             ExprKind::CompoundLiteral { typ, elements } => {
                 let name = format!(".CL{}", self.compound_literal_counter);
                 self.compound_literal_counter += 1;
@@ -2552,97 +2475,48 @@ impl<'a> super::linearize::Linearizer<'a> {
                 self.module.add_global(&name, typ, init);
                 Some((name, 0))
             }
-
-            // `&*x` is `x`: the pair cancels and no object is read. The
-            // operand has to be something already *shaped* like an address,
-            // which is what `static_address_operand` decides -- the `Ident`
-            // arm below answers with the address *of* an object, because
-            // every other caller has already seen an `&`, so recursing into
-            // it here would fold `&*p` to the address of `p` rather than to
-            // its value.
             ExprKind::Unary {
                 op: UnaryOp::Deref,
                 operand,
-            } => {
-                let operand = operand.clone();
-                self.static_address_operand(&operand)
-            }
-
-            // Simple identifier: &symbol
+            } => self.eval_static_rvalue_address(operand),
             ExprKind::Ident(symbol_id) => Some((self.global_name_of(*symbol_id)?, 0)),
-
-            // Member access: expr.member
             ExprKind::Member { expr: base, member } => {
-                // Recursively evaluate the base address
-                let (name, base_offset) = self.eval_static_address(base)?;
+                let (name, base_offset) = self.eval_static_lvalue_address(base)?;
                 let (at, _) = crate::constexpr::member_at(self, base.typ?, *member)?;
-                Some((name, base_offset + at as i64))
+                Some((name, base_offset.checked_add(at as i64)?))
             }
-
-            // Arrow access: expr->member (pointer dereference + member access)
-            // Can be a static address when the pointer is a static address-of expression
-            // (e.g., (&static_struct.field)->subfield in CPython macros)
             ExprKind::Arrow { expr: base, member } => {
-                let (name, base_offset) = self.eval_static_address(base)?;
+                let (name, base_offset) = self.eval_static_rvalue_address(base)?;
                 let pointee = self.types.base_type(base.typ?)?;
                 let (at, _) = crate::constexpr::member_at(self, pointee, *member)?;
-                Some((name, base_offset + at as i64))
+                Some((name, base_offset.checked_add(at as i64)?))
             }
-
-            // Array subscript: array[index]
             ExprKind::Index { array, index } => {
-                let (name, base_offset) = self.eval_static_address(array)?;
-                Some((name, base_offset + self.index_byte_offset(array, index)?))
+                let arr_is_ptr = array.typ.is_some_and(|t| {
+                    matches!(self.types.kind(t), TypeKind::Pointer | TypeKind::Array)
+                });
+                let (arr_expr, idx_expr) = if arr_is_ptr {
+                    (array.as_ref(), index.as_ref())
+                } else {
+                    (index.as_ref(), array.as_ref())
+                };
+                let (name, base_offset) = if self.types.kind(arr_expr.typ?) == TypeKind::Array {
+                    self.eval_static_lvalue_address(arr_expr)?
+                } else {
+                    self.eval_static_rvalue_address(arr_expr)?
+                };
+                let elem_off = self.index_byte_offset(arr_expr, idx_expr)?;
+                Some((name, base_offset.checked_add(elem_off)?))
             }
-
-            // Address-of: &expr → same as evaluating expr as static address
-            ExprKind::Unary {
-                op: UnaryOp::AddrOf,
-                operand,
-            } => self.eval_static_address(operand),
-
-            // Cast - evaluate the inner expression
-            ExprKind::Cast { expr: inner, .. } => self.eval_static_address(inner),
-
-            // Binary add/sub with pointer operand: ptr + int or ptr - int
-            ExprKind::Binary {
-                op: op @ (BinaryOp::Add | BinaryOp::Sub),
-                left,
-                right,
+            ExprKind::Cast {
+                cast_type,
+                expr: inner,
             } => {
-                // Which side names a symbol, not which side has a pointer
-                // type. A cast to an integer makes `(unsigned long)&_text - 1`
-                // ordinary arithmetic to the type system and a relocation with
-                // an addend to the linker, and asking the type alone answered
-                // "not a constant expression" for every such initializer --
-                // which is how a kernel or a linker script's C half is
-                // written.
-                let (ptr_expr, int_expr, is_sub) = if self.is_address_valued(left) {
-                    (left.as_ref(), right.as_ref(), *op == BinaryOp::Sub)
-                } else if self.is_address_valued(right) && *op == BinaryOp::Add {
-                    (right.as_ref(), left.as_ref(), false)
-                } else {
+                if !self.can_hold_address(*cast_type) {
                     return None;
-                };
-
-                let (name, base_offset) = self.eval_static_address(ptr_expr)?;
-                let int_val = self.eval_const_init_expr(int_expr)?;
-
-                // Scale by pointee size for pointer arithmetic
-                let pointee_size = ptr_expr
-                    .typ
-                    .and_then(|t| self.types.arithmetic_pointee(t))
-                    .map(|t| self.types.byte_size(t).to_i64())
-                    .unwrap_or(1);
-                let byte_offset = if is_sub {
-                    base_offset - int_val as i64 * pointee_size
-                } else {
-                    base_offset + int_val as i64 * pointee_size
-                };
-
-                Some((name, byte_offset))
+                }
+                self.eval_static_lvalue_address(inner)
             }
-
             _ => None,
         }
     }
@@ -3768,17 +3642,7 @@ impl<'a> super::linearize::Linearizer<'a> {
     /// The label becomes a branch target for every computed `goto` in the
     /// function, and the CFG has to say so or DCE deletes the block.
     pub(crate) fn take_label_address(&mut self, label: LabelId, pos: Position) -> Option<String> {
-        // Outside a function there is no block to name, and
-        // `get_or_create_label` would unwrap a `None` current function -- an
-        // ICE on `void *g = &&L;` at file scope.
-        if self.current_func.is_none() {
-            crate::diag::error_args(
-                pos,
-                "label '{0}' referenced outside of any function",
-                &[self.str(label.name)],
-            );
-            return None;
-        }
+        self.current_func.as_ref()?;
         let bb = self.refer_to_label(label, pos);
         self.addr_taken_labels.push(bb);
         if let Some(func) = &mut self.current_func {
@@ -3800,379 +3664,6 @@ impl<'a> super::linearize::Linearizer<'a> {
             block.label = Some(name);
             bb
         }
-    }
-}
-
-/// A scope that no jump may enter from outside it.
-enum JumpScope {
-    /// The scope of an identifier with a variably modified type, from its
-    /// declarator to the end of its block (C17 6.8.6.1p1).
-    VariablyModified(crate::symbol::SymbolId),
-    /// A GNU statement expression. gcc forbids entering one by `goto`, by
-    /// `asm goto` or by a `switch` reaching a `case` inside it: control would
-    /// arrive in the middle of evaluating the expression around it. Leaving
-    /// one is allowed, and so is a computed `goto`, which gcc documents as
-    /// undefined rather than diagnosing.
-    StmtExpr,
-    /// The scope of a variable with `__attribute__((cleanup))`, from the end
-    /// of its declarator to the end of its block. A jump may enter it; one
-    /// that leaves it runs the cleanup.
-    Cleanup(crate::symbol::SymbolId),
-}
-
-impl JumpScope {
-    /// Whether a jump from outside may not enter this scope.
-    fn forbids_entry(&self) -> bool {
-        !matches!(self, JumpScope::Cleanup(_))
-    }
-}
-
-/// What the jump-scope walk tells the lowering about a function's labels.
-pub(crate) struct LabelScopes {
-    /// Every label the body writes, evaluated or not.
-    pub(crate) written: std::collections::HashSet<LabelId>,
-    /// For each label, the variables with a cleanup in whose scope it lies,
-    /// outermost first.
-    pub(crate) cleanups: std::collections::HashMap<LabelId, Vec<crate::symbol::SymbolId>>,
-}
-
-/// A `goto`, or one label of an `asm goto`, as the walk found it.
-struct JumpRecord {
-    label: LabelId,
-    /// The scopes enclosing the jump.
-    from: Vec<usize>,
-    /// Where the jump was written. An `asm goto` records none for its
-    /// labels, and is reported at the label it names instead.
-    pos: Option<Position>,
-}
-
-/// Walks a function body recording, for every label and every jump, which
-/// [`JumpScope`]s enclose it.
-///
-/// A variably modified scope opens at the declarator and runs to the end of
-/// its block, so the walk is order-sensitive within a block: a label *before*
-/// the declaration is outside the scope and may be jumped to, which is why the
-/// scopes are pushed as the items are visited rather than collected up front.
-/// Expressions are walked too, because a statement expression inside one holds
-/// statements -- and labels, and jumps -- of its own.
-struct JumpScopeWalk {
-    /// Ids of the scopes currently open, innermost last.
-    open: Vec<usize>,
-    /// Every scope seen, indexed by scope id.
-    scopes: Vec<JumpScope>,
-    /// Each label, the scopes enclosing it, and where it was written.
-    labels: Vec<(LabelId, Vec<usize>, Position)>,
-    /// Each `goto` and `asm goto` label.
-    gotos: Vec<JumpRecord>,
-    /// Scope ids a `case`/`default` was found inside but its `switch` was not,
-    /// each with the position of the label that reached it.
-    bad_case_ids: Vec<(usize, Position)>,
-    /// How many loops enclose the statement being visited. `continue` needs
-    /// one; `break` accepts a `switch` as well.
-    loop_depth: u32,
-    /// How many `switch`es enclose the statement being visited.
-    switch_depth: u32,
-    /// A `break` or `continue` with nothing to jump out of, and a `case` or
-    /// `default` with no `switch`, as (position, keyword).
-    stray_jumps: Vec<(Position, &'static str)>,
-}
-
-impl JumpScopeWalk {
-    /// The walk of one function body.
-    fn of(body: &Stmt) -> Self {
-        let mut w = JumpScopeWalk {
-            open: Vec::new(),
-            scopes: Vec::new(),
-            labels: Vec::new(),
-            gotos: Vec::new(),
-            bad_case_ids: Vec::new(),
-            loop_depth: 0,
-            switch_depth: 0,
-            stray_jumps: Vec::new(),
-        };
-        w.walk(body, None);
-        w
-    }
-
-    /// The first definition of each label, as an index into `labels`, which
-    /// is the one a `goto` reaches; and in order, every later definition of a
-    /// label already seen. One lookup per label: comparing each label with the
-    /// labels before it, and each `goto` with every label, was quadratic in
-    /// the labels.
-    fn resolve_labels(&self) -> (std::collections::HashMap<LabelId, usize>, Vec<usize>) {
-        let mut first = std::collections::HashMap::with_capacity(self.labels.len());
-        let mut duplicates = Vec::new();
-        for (i, (label, _, _)) in self.labels.iter().enumerate() {
-            if first.contains_key(label) {
-                duplicates.push(i);
-            } else {
-                first.insert(*label, i);
-            }
-        }
-        (first, duplicates)
-    }
-
-    /// The offending scopes. A variably modified scope is reported once
-    /// however many `case` labels sit inside it; a statement expression once
-    /// per label, as gcc does.
-    fn bad_cases(&self) -> Vec<(usize, Position)> {
-        let mut out: Vec<(usize, Position)> = Vec::new();
-        for (id, pos) in &self.bad_case_ids {
-            let once_per_scope = matches!(self.scopes[*id], JumpScope::VariablyModified(_));
-            if !once_per_scope || !out.iter().any(|(seen, _)| seen == id) {
-                out.push((*id, *pos));
-            }
-        }
-        out
-    }
-
-    /// The scopes a jump from `from` into `to` would enter, keeping only the
-    /// outermost of each kind: one jump earns at most one diagnostic of each.
-    fn entered(&self, from: &[usize], to: &[usize]) -> Vec<usize> {
-        let mut out: Vec<usize> = Vec::new();
-        let entered = to
-            .iter()
-            .filter(|id| !from.contains(id) && self.scopes[**id].forbids_entry());
-        for &id in entered {
-            let same_kind = |other: &usize| {
-                std::mem::discriminant(&self.scopes[*other])
-                    == std::mem::discriminant(&self.scopes[id])
-            };
-            if !out.iter().any(same_kind) {
-                out.push(id);
-            }
-        }
-        // gcc names the variably modified scope first.
-        out.sort_by_key(|id| matches!(self.scopes[*id], JumpScope::StmtExpr));
-        out
-    }
-
-    /// A block's items, closing on the way out every scope they opened.
-    fn walk_items(&mut self, items: &[BlockItem], switch_scopes: Option<&[usize]>) {
-        let depth = self.open.len();
-        for item in items {
-            match item {
-                BlockItem::Declaration(decl) => self.walk_decl(decl, switch_scopes),
-                BlockItem::Statement(s) => self.walk(s, switch_scopes),
-            }
-        }
-        self.open.truncate(depth);
-    }
-
-    /// `switch_scopes` is the scope list in force at the innermost enclosing
-    /// `switch`, against which a `case` label is judged.
-    fn walk(&mut self, stmt: &Stmt, switch_scopes: Option<&[usize]>) {
-        match stmt {
-            Stmt::Block(items) => self.walk_items(items, switch_scopes),
-
-            Stmt::Labeled { labels, stmt } => {
-                for label in labels {
-                    match label {
-                        Label::Named { label, pos } => {
-                            self.labels.push((*label, self.open.clone(), *pos));
-                        }
-                        Label::Case(low, high) => {
-                            self.walk_case(low.pos, "case", switch_scopes);
-                            self.walk_expr(low, switch_scopes);
-                            if let Some(high) = high {
-                                self.walk_expr(high, switch_scopes);
-                            }
-                        }
-                        Label::Default(pos) => self.walk_case(*pos, "default", switch_scopes),
-                    }
-                }
-                self.walk(stmt, switch_scopes);
-            }
-            Stmt::Goto { label, pos } => self.gotos.push(JumpRecord {
-                label: *label,
-                from: self.open.clone(),
-                pos: Some(*pos),
-            }),
-
-            // 6.8.6.3p1 and 6.8.6.2p1: a `break` needs an enclosing loop or
-            // switch and a `continue` an enclosing loop. Checked here rather
-            // than in the `linearize_stmt` arms, which look like the obvious
-            // place -- they fail exactly when the target stack is empty -- but
-            // the lowering pushes a loop's targets only around its body, while
-            // this walk counts enclosing loops and switches by the rule itself
-            // and reports these beside the stray `case` and `default` labels.
-            Stmt::Break(pos) => {
-                if self.loop_depth == 0 && self.switch_depth == 0 {
-                    self.stray_jumps.push((*pos, "break"));
-                }
-            }
-            Stmt::Continue(pos) => {
-                if self.loop_depth == 0 {
-                    self.stray_jumps.push((*pos, "continue"));
-                }
-            }
-
-            // A `switch` becomes the reference point for the labels inside it.
-            // Its own scopes are captured before the body is walked, and its
-            // controlling expression is outside it.
-            Stmt::Switch { expr, body } => {
-                self.walk_expr(expr, switch_scopes);
-                let outer = self.open.clone();
-                self.switch_depth += 1;
-                self.walk(body, Some(&outer));
-                self.switch_depth -= 1;
-            }
-
-            Stmt::If {
-                cond,
-                then_stmt,
-                else_stmt,
-            } => {
-                self.walk_expr(cond, switch_scopes);
-                self.walk(then_stmt, switch_scopes);
-                if let Some(e) = else_stmt {
-                    self.walk(e, switch_scopes);
-                }
-            }
-            // A loop's controlling expressions are not inside the loop: gcc
-            // rejects a `break` in a statement expression there.
-            Stmt::While { cond, body } | Stmt::DoWhile { body, cond } => {
-                self.walk_expr(cond, switch_scopes);
-                self.loop_depth += 1;
-                self.walk(body, switch_scopes);
-                self.loop_depth -= 1;
-            }
-            Stmt::For {
-                init,
-                cond,
-                post,
-                body,
-            } => {
-                // A declaration in the init clause scopes over the body.
-                let depth = self.open.len();
-                match init {
-                    Some(ForInit::Declaration(decl)) => self.walk_decl(decl, switch_scopes),
-                    Some(ForInit::Expression(e)) => self.walk_expr(e, switch_scopes),
-                    None => {}
-                }
-                for e in cond.iter().chain(post) {
-                    self.walk_expr(e, switch_scopes);
-                }
-                self.loop_depth += 1;
-                self.walk(body, switch_scopes);
-                self.loop_depth -= 1;
-                self.open.truncate(depth);
-            }
-
-            Stmt::Expr(e) | Stmt::Return(Some(e)) | Stmt::GotoIndirect { target: e, .. } => {
-                self.walk_expr(e, switch_scopes)
-            }
-            Stmt::Asm {
-                outputs,
-                inputs,
-                goto_labels,
-                ..
-            } => {
-                for operand in outputs.iter().chain(inputs) {
-                    self.walk_expr(&operand.expr, switch_scopes);
-                }
-                // An `asm goto` may branch to each label it names, and gcc
-                // holds each to the rule a `goto` is held to.
-                for label in goto_labels {
-                    self.gotos.push(JumpRecord {
-                        label: *label,
-                        from: self.open.clone(),
-                        pos: None,
-                    });
-                }
-            }
-
-            Stmt::Empty | Stmt::Return(None) => {}
-        }
-    }
-
-    /// A `case` or `default` label -- `what` says which -- at `label_pos`.
-    fn walk_case(
-        &mut self,
-        label_pos: Position,
-        what: &'static str,
-        switch_scopes: Option<&[usize]>,
-    ) {
-        // 6.8.1p2: a `case` or `default` belongs to a `switch`.
-        if self.switch_depth == 0 {
-            self.stray_jumps.push((label_pos, what));
-        }
-
-        // Reaching a `case` transfers control from the `switch`, so any scope
-        // open here but not there would be entered without its declaration
-        // running, or in the middle of evaluating an expression.
-        // Every variably modified scope is recorded, since each names a
-        // different declaration; only the outermost statement expression is,
-        // since they all say the same thing.
-        if let Some(outer) = switch_scopes {
-            let mut stmt_expr_seen = false;
-            let entered = self
-                .open
-                .iter()
-                .filter(|id| !outer.contains(id) && self.scopes[**id].forbids_entry());
-            for &id in entered {
-                if matches!(self.scopes[id], JumpScope::StmtExpr) {
-                    if stmt_expr_seen {
-                        continue;
-                    }
-                    stmt_expr_seen = true;
-                }
-                self.bad_case_ids.push((id, label_pos));
-            }
-        }
-    }
-
-    /// Walk the statement expressions inside `expr`, each a scope of its own.
-    fn walk_expr(&mut self, expr: &Expr, switch_scopes: Option<&[usize]>) {
-        match &expr.kind {
-            ExprKind::StmtExpr { stmts, result } => {
-                let depth = self.open.len();
-                self.open.push(self.scopes.len());
-                self.scopes.push(JumpScope::StmtExpr);
-                self.walk_items(stmts, switch_scopes);
-                self.walk_expr(result, switch_scopes);
-                self.open.truncate(depth);
-            }
-            _ => {
-                for operand in expr.operands() {
-                    self.walk_expr(operand, switch_scopes);
-                }
-            }
-        }
-    }
-
-    fn walk_decl(&mut self, decl: &Declaration, switch_scopes: Option<&[usize]>) {
-        for d in &decl.declarators {
-            for e in &d.vla_sizes {
-                self.walk_expr(e, switch_scopes);
-            }
-            // A declarator with size expressions is variably modified --
-            // whether it is the array itself or a pointer to one, both of
-            // which C17 6.7.6.2 calls variably modified and gcc refuses to
-            // let a jump enter. Its scope begins before its initializer.
-            if !d.vla_sizes.is_empty() {
-                self.open.push(self.scopes.len());
-                self.scopes.push(JumpScope::VariablyModified(d.symbol));
-            }
-            if let Some(init) = &d.init {
-                self.walk_expr(init, switch_scopes);
-            }
-            // A cleanup is in force once its variable is initialized.
-            if d.cleanup.is_some() {
-                self.open.push(self.scopes.len());
-                self.scopes.push(JumpScope::Cleanup(d.symbol));
-            }
-        }
-    }
-
-    /// The variables with a cleanup among the scopes `open`, outermost first.
-    fn cleanup_vars(&self, open: &[usize]) -> Vec<crate::symbol::SymbolId> {
-        open.iter()
-            .filter_map(|&id| match self.scopes[id] {
-                JumpScope::Cleanup(var) => Some(var),
-                _ => None,
-            })
-            .collect()
     }
 }
 
@@ -4208,19 +3699,70 @@ impl crate::constexpr::ConstEnv for Linearizer<'_> {
     }
 
     fn subobject_value(&self, expr: &Expr, scope: ConstScope) -> Option<i128> {
+        let typ = expr.typ?;
         match (scope, self.const_subobject_init(expr)?) {
-            (ConstScope::StaticInitializer, crate::ir::Initializer::Int(v)) => Some(*v),
+            (ConstScope::StaticInitializer, crate::ir::Initializer::Int(v)) => {
+                let bytes = self.types.byte_size(typ).to_usize();
+                if bytes > 1 && self.types.reverses_storage(typ) {
+                    let width = bytes * 8;
+                    let kept = if width >= 128 {
+                        *v as u128
+                    } else {
+                        (*v as u128) & ((1u128 << width) - 1)
+                    };
+                    return Some((kept.swap_bytes() >> (128 - width)) as i128);
+                }
+                Some(*v)
+            }
             _ => None,
         }
     }
 
     fn float_subobject_value(&self, expr: &Expr, scope: ConstScope) -> Option<FloatVal> {
-        match (scope, self.const_subobject_init(expr)?) {
-            (ConstScope::StaticInitializer, crate::ir::Initializer::Float(v)) => Some(*v),
-            (ConstScope::StaticInitializer, crate::ir::Initializer::Int(v)) => {
-                Some(FloatVal::from_i128(*v))
+        let typ = expr.typ?;
+        let init = self.const_subobject_init(expr)?;
+        if scope != ConstScope::StaticInitializer {
+            return None;
+        }
+        if self.types.reverses_storage(typ) {
+            if let crate::ir::Initializer::Int(v) = init {
+                let bytes = self.types.byte_size(typ).to_usize();
+                let fmt = self.types.fp_format(typ)?;
+                let width = bytes * 8;
+                let kept = if width >= 128 {
+                    *v as u128
+                } else {
+                    (*v as u128) & ((1u128 << width) - 1)
+                };
+                let native = kept.swap_bytes() >> (128 - width);
+                return match fmt {
+                    crate::float::FpFormat::Binary32 => {
+                        Some(FloatVal::from_f64(f64::from(f32::from_bits(native as u32))))
+                    }
+                    crate::float::FpFormat::Binary64 => {
+                        Some(FloatVal::from_f64(f64::from_bits(native as u64)))
+                    }
+                    _ => None,
+                };
             }
+        }
+        match init {
+            crate::ir::Initializer::Float(v) => Some(*v),
+            crate::ir::Initializer::Int(v) => Some(FloatVal::from_i128(*v)),
             _ => None,
+        }
+    }
+
+    fn static_address_difference(
+        &self,
+        left: &Expr,
+        right: &Expr,
+        scope: ConstScope,
+    ) -> Option<i128> {
+        if scope == ConstScope::StaticInitializer {
+            self.pure_static_address_difference(left, right)
+        } else {
+            None
         }
     }
 
@@ -4273,85 +3815,6 @@ fn asm_operand_misuse(
     }
 }
 
-/// The promoted type of a switch's controlling expression: the width and the
-/// signedness in which C17 6.8.4.2 says every case label lives.
-///
-/// p5 converts each case constant to that type and p3 forbids two of them
-/// being equal *after* the conversion, so a label's converted value is the
-/// only one the rest of the switch path may see. Two places have to agree
-/// about it -- the collector that records a label's range, and the body walk
-/// that looks that same range back up to find the block it was given. If they
-/// disagreed the lookup would simply miss, leaving the case body emitted into
-/// the wrong block with nothing diagnosed.
-///
-/// One value carries the whole conversion so they cannot disagree:
-/// [`CaseSet`] owns the `CaseConv`, [`CaseSet::insert`] and
-/// [`CaseSet::overlap`] convert what they are handed, [`CaseIndex::of`] copies
-/// the conversion out of the set it indexes, and [`CaseIndex::lookup`] -- the
-/// only way into the map -- converts too. Conversion is idempotent, so a
-/// caller that has already converted for its own reasons stays in step.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(crate) struct CaseConv {
-    /// Width of the promoted controlling type, in bits.
-    bits: u32,
-    /// Whether that type is unsigned.
-    unsigned: bool,
-}
-
-impl CaseConv {
-    pub(crate) fn new(bits: u32, unsigned: bool) -> Self {
-        Self { bits, unsigned }
-    }
-
-    /// The conversion a `switch` whose promoted controlling type is `typ`
-    /// applies to its labels.
-    pub(crate) fn of(types: &TypeTable, typ: TypeId) -> Self {
-        Self::new(types.value_bits(typ).get(), types.is_unsigned(typ))
-    }
-
-    pub(crate) fn unsigned(self) -> bool {
-        self.unsigned
-    }
-
-    /// `v` converted to this type, per C17 6.3.1.3: its low `bits` bits, read
-    /// back with the type's own signedness.
-    ///
-    /// The result is carried the way the whole switch path carries a value --
-    /// an `i128` holding the type's bit pattern -- so a 128-bit unsigned label
-    /// above `i128::MAX` stays negative here and is ordered by [`Self::lt`]
-    /// rather than by Rust's signed `<`.
-    pub(crate) fn convert(self, v: i128) -> i128 {
-        if self.bits == 0 || self.bits >= 128 {
-            return v;
-        }
-        let shift = 128 - self.bits;
-        let truncated = ((v as u128) << shift) >> shift;
-        if self.unsigned {
-            truncated as i128
-        } else {
-            ((truncated << shift) as i128) >> shift
-        }
-    }
-
-    /// `a < b` in this type's signedness.
-    pub(crate) fn lt(self, a: i128, b: i128) -> bool {
-        if self.unsigned {
-            (a as u128) < (b as u128)
-        } else {
-            a < b
-        }
-    }
-
-    /// Whether the converted range `lo..=hi` holds the converted value `v`.
-    ///
-    /// The constant-selector lowering picks its one edge with this, and has to
-    /// ask in the switch's signedness: a plain `i128` test read `case -1:` in
-    /// a `switch` on `unsigned` as a huge lower bound and never selected it.
-    pub(crate) fn contains(self, lo: i128, hi: i128, v: i128) -> bool {
-        !self.lt(v, lo) && !self.lt(hi, v)
-    }
-}
-
 /// A `switch` whose body is being lowered: where each of its labels starts.
 ///
 /// [`Linearizer::linearize_switch`] pushes one on `switch_stack` around its
@@ -4367,403 +3830,37 @@ pub(crate) struct SwitchCtx {
     pub(crate) default_bb: Option<BasicBlockId>,
 }
 
-/// Each case range's position among a switch's labels, keyed by the range as
-/// the controlling type sees it.
-pub(crate) struct CaseIndex {
-    conv: CaseConv,
-    by_range: std::collections::HashMap<(i128, i128), usize>,
-}
-
-impl CaseIndex {
-    /// Index the labels `set` collected, carrying `set`'s own conversion so
-    /// that a lookup converts exactly as the insert did.
-    ///
-    /// The first label of a repeated range wins, as a scan in source order
-    /// would find it; a duplicate has already been reported.
-    pub(crate) fn of(set: &CaseSet) -> Self {
-        let mut by_range = std::collections::HashMap::new();
-        for (idx, range) in set.ranges().iter().enumerate() {
-            by_range.entry(*range).or_insert(idx);
+/// The scalar initializer of `size` bytes at `offset` in `init`, which spans
+/// `span` bytes, or `None` when none is there to read. A subobject the
+/// initializer leaves out is zero, but has no entry to answer with.
+fn initializer_leaf(
+    init: &crate::ir::Initializer,
+    offset: ByteSize,
+    size: ByteSize,
+    span: ByteSize,
+) -> Option<&crate::ir::Initializer> {
+    use crate::ir::Initializer;
+    match init {
+        Initializer::Int(_) | Initializer::Float(_) => {
+            (offset.is_zero() && size == span).then_some(init)
         }
-        Self {
-            conv: set.conv(),
-            by_range,
-        }
-    }
-
-    /// The position of the label written `lo ... hi`, whose endpoints are the
-    /// raw constants as the label spells them.
-    ///
-    /// A label is identified by its whole range, so that `case 1 ... 3:` and a
-    /// later `case 1:` cannot resolve to the same block -- the overlap check
-    /// rejects that pair anyway, but matching on the low endpoint alone would
-    /// make the two indistinguishable here.
-    pub(crate) fn lookup(&self, lo: i128, hi: i128) -> Option<usize> {
-        let key = (self.conv.convert(lo), self.conv.convert(hi));
-        self.by_range.get(&key).copied()
-    }
-}
-
-/// A switch's case ranges, in source order, with an index that finds an
-/// overlap in logarithmic time.
-///
-/// Checking each new label against every earlier one made a switch
-/// quadratic in its case count: 70,000 labels took five seconds to compile
-/// and gcc's `limits-caselabels` eleven.
-pub(crate) struct CaseSet {
-    /// The ranges `(lo, hi)`, converted to the controlling type, in the order
-    /// the labels were written.
-    ranges: Vec<(i128, i128)>,
-    /// Each range by its low end, as an order-preserving key, to its high end.
-    /// And where it was written, for the note on a duplicate.
-    by_lo: std::collections::BTreeMap<i128, (i128, i128, i128, Position)>,
-    /// What every endpoint entering the set is converted by.
-    conv: CaseConv,
-}
-
-impl CaseSet {
-    fn new(conv: CaseConv) -> Self {
-        Self {
-            ranges: Vec::new(),
-            by_lo: std::collections::BTreeMap::new(),
-            conv,
-        }
-    }
-
-    pub(crate) fn conv(&self) -> CaseConv {
-        self.conv
-    }
-
-    /// The ranges, converted, in source order. Parallel to the case blocks.
-    pub(crate) fn ranges(&self) -> &[(i128, i128)] {
-        &self.ranges
-    }
-
-    /// `v` as a signed key ordered the way the switch's type orders it: an
-    /// unsigned value has its top bit flipped, which maps unsigned order onto
-    /// signed order.
-    fn key(&self, v: i128) -> i128 {
-        if self.conv.unsigned {
-            v ^ i128::MIN
-        } else {
-            v
-        }
-    }
-
-    /// The lowest earlier range sharing a value with `lo..=hi`, if any, as
-    /// converted: the one gcc's note calls the first entry overlapping it.
-    ///
-    /// The ranges recorded are disjoint -- an overlap is an error -- so it is
-    /// the one holding `lo`, or else the first starting after `lo` but at
-    /// or before `hi`.
-    fn overlap(&self, lo: i128, hi: i128) -> Option<(i128, i128)> {
-        let (lo, hi) = (self.conv.convert(lo), self.conv.convert(hi));
-        let (lo_key, hi_key) = (self.key(lo), self.key(hi));
-        if let Some((_, &(end, lo2, hi2, _))) = self.by_lo.range(..=lo_key).next_back() {
-            if end >= lo_key {
-                return Some((lo2, hi2));
-            }
-        }
-        let (_, &(_, lo2, hi2, _)) = self.by_lo.range(lo_key..=hi_key).next()?;
-        Some((lo2, hi2))
-    }
-
-    fn insert(&mut self, lo: i128, hi: i128, pos: Position) {
-        let (lo, hi) = (self.conv.convert(lo), self.conv.convert(hi));
-        self.ranges.push((lo, hi));
-        let (lo_key, hi_key) = (self.key(lo), self.key(hi));
-        // A duplicate, already reported, leaves the first in place, which
-        // is the one a later duplicate's note names.
-        self.by_lo.entry(lo_key).or_insert((hi_key, lo, hi, pos));
-    }
-
-    /// Where the range starting at `lo`, as [`Self::overlap`] answers it,
-    /// was written.
-    fn written_at(&self, lo: i128) -> Position {
-        self.by_lo
-            .get(&self.key(lo))
-            .map_or_else(Position::default, |&(.., pos)| pos)
-    }
-}
-
-#[cfg(test)]
-mod case_set_tests {
-    use super::{CaseConv, CaseIndex, CaseSet};
-    use crate::diag::Position;
-
-    /// A 128-bit conversion is the identity, which is what the ranges below
-    /// want: they are about ordering, not about width.
-    fn wide(unsigned: bool) -> CaseConv {
-        CaseConv::new(128, unsigned)
-    }
-
-    /// C17 6.8.4.2p5 converts a case constant to the promoted controlling
-    /// type: the low bits, read back with that type's signedness.
-    #[test]
-    fn convert_takes_the_low_bits_with_the_types_signedness() {
-        let int = CaseConv::new(32, false);
-        let uint = CaseConv::new(32, true);
-
-        // In range: unchanged either way.
-        assert_eq!(int.convert(7), 7);
-        assert_eq!(uint.convert(7), 7);
-
-        // 2^32 is zero in 32 bits -- the label that silently became `case 0:`.
-        assert_eq!(int.convert(4294967296), 0);
-        assert_eq!(uint.convert(4294967296), 0);
-
-        // -1 keeps its value as `int` and is the largest `unsigned int`.
-        assert_eq!(int.convert(-1), -1);
-        assert_eq!(uint.convert(-1), 4294967295);
-
-        // The boundary of the signed range wraps the way C says.
-        assert_eq!(int.convert(2147483648), -2147483648);
-        assert_eq!(uint.convert(2147483648), 2147483648);
-
-        // Narrower and wider types, and the 128-bit identity.
-        assert_eq!(CaseConv::new(8, false).convert(255), -1);
-        assert_eq!(CaseConv::new(8, true).convert(-1), 255);
-        assert_eq!(CaseConv::new(64, true).convert(-1), u64::MAX as i128);
-        assert_eq!(CaseConv::new(128, true).convert(-1), -1);
-        assert_eq!(CaseConv::new(128, false).convert(i128::MIN), i128::MIN);
-    }
-
-    /// Converting is idempotent, which is what lets the collector convert for
-    /// its own diagnostics and still hand the set and the index raw or
-    /// converted endpoints interchangeably.
-    #[test]
-    fn convert_is_idempotent() {
-        for conv in [
-            CaseConv::new(8, false),
-            CaseConv::new(16, true),
-            CaseConv::new(32, false),
-            CaseConv::new(64, true),
-            CaseConv::new(128, true),
-        ] {
-            for v in [0, 1, -1, 255, 4294967296, i128::MIN, i128::MAX] {
-                let once = conv.convert(v);
-                assert_eq!(conv.convert(once), once, "{conv:?} {v}");
-            }
-        }
-    }
-
-    /// The constant-selector lowering asks in the switch's own signedness.
-    #[test]
-    fn contains_tests_the_range_in_the_switch_signedness() {
-        let uint = CaseConv::new(32, true);
-        let big = uint.convert(-1); // 4294967295
-        assert!(uint.contains(big, big, big));
-        assert!(!uint.contains(big, big, 0));
-        assert!(uint.contains(0, big, 5));
-
-        let int = CaseConv::new(32, false);
-        assert!(int.contains(-1, -1, -1));
-        assert!(int.contains(-5, 5, 0));
-        assert!(!int.contains(-5, 5, 6));
-        // A signed test would read the unsigned bound as below zero.
-        assert!(!int.contains(0, 10, big));
-    }
-
-    /// The two-site invariant: what the collector inserts is exactly what the
-    /// body walk finds, even though the walk looks the label up by the
-    /// constant as written rather than as converted.
-    #[test]
-    fn the_index_finds_a_label_by_its_unconverted_constant() {
-        let conv = CaseConv::new(32, false);
-        let mut set = CaseSet::new(conv);
-        set.insert(0, 0, Position::default());
-        set.insert(-1, -1, Position::default());
-        set.insert(70000, 70005, Position::default());
-        // Stored converted, and 2^32+3 is 3 in an `int` switch.
-        set.insert(4294967299, 4294967299, Position::default());
-        assert_eq!(set.ranges(), [(0, 0), (-1, -1), (70000, 70005), (3, 3)]);
-
-        let index = CaseIndex::of(&set);
-        assert_eq!(index.lookup(0, 0), Some(0));
-        assert_eq!(index.lookup(-1, -1), Some(1));
-        assert_eq!(index.lookup(70000, 70005), Some(2));
-        // Looked up as written, found as converted.
-        assert_eq!(index.lookup(4294967299, 4294967299), Some(3));
-        assert_eq!(index.lookup(3, 3), Some(3));
-        assert_eq!(index.lookup(9, 9), None);
-
-        // And a label the controlling type sees as negative.
-        let uconv = CaseConv::new(32, true);
-        let mut uset = CaseSet::new(uconv);
-        uset.insert(-1, -1, Position::default());
-        assert_eq!(uset.ranges(), [(4294967295, 4294967295)]);
-        let uindex = CaseIndex::of(&uset);
-        assert_eq!(uindex.lookup(-1, -1), Some(0));
-        assert_eq!(uindex.lookup(4294967295, 4294967295), Some(0));
-    }
-
-    /// Two labels that differ before the conversion collide after it, which is
-    /// the duplicate C17 6.8.4.2p3 forbids.
-    #[test]
-    fn overlap_sees_the_converted_values() {
-        let mut set = CaseSet::new(CaseConv::new(32, false));
-        set.insert(0, 0, Position::default());
-        assert_eq!(set.overlap(4294967296, 4294967296), Some((0, 0)));
-        assert_eq!(set.overlap(1, 1), None);
-    }
-
-    #[test]
-    fn overlap_finds_the_range_sharing_a_value() {
-        let mut set = CaseSet::new(wide(false));
-        set.insert(-10, -5, Position::default());
-        set.insert(0, 0, Position::default());
-        set.insert(10, 20, Position::default());
-        assert_eq!(set.overlap(-7, -7), Some((-10, -5)));
-        assert_eq!(set.overlap(-4, -1), None);
-        assert_eq!(set.overlap(-1, 1), Some((0, 0)));
-        assert_eq!(set.overlap(5, 9), None);
-        assert_eq!(set.overlap(5, 10), Some((10, 20)));
-        assert_eq!(set.overlap(20, 30), Some((10, 20)));
-        assert_eq!(set.overlap(21, 30), None);
-        assert_eq!(set.ranges, [(-10, -5), (0, 0), (10, 20)]);
-    }
-
-    /// A range overlapping several earlier labels answers the lowest -- gcc's
-    /// "first entry overlapping that value" -- and a duplicate, once
-    /// reported, leaves the first label's place for the next one's note.
-    #[test]
-    fn overlap_answers_the_first_entry() {
-        let at = |line| Position::new(0, line, 1);
-        let mut set = CaseSet::new(wide(false));
-        set.insert(1, 1, at(1));
-        set.insert(2, 2, at(2));
-        set.insert(5, 9, at(3));
-        assert_eq!(set.overlap(0, 2), Some((1, 1)));
-        assert_eq!(set.overlap(2, 6), Some((2, 2)));
-        assert_eq!(set.overlap(3, 7), Some((5, 9)));
-        assert_eq!(set.overlap(7, 7), Some((5, 9)));
-        set.insert(1, 1, at(4));
-        assert_eq!(set.written_at(1), at(1));
-        assert_eq!(set.ranges().len(), 4);
-    }
-
-    /// Unsigned order: a value above `i64::MAX`, carried in an `i128` as a
-    /// negative 128-bit pattern for `unsigned __int128`, still sorts above
-    /// every small one.
-    #[test]
-    fn overlap_orders_by_the_switch_type_signedness() {
-        let big = u128::MAX as i128; // -1 as i128, the largest unsigned value
-        let mut set = CaseSet::new(wide(true));
-        set.insert(1, 5, Position::default());
-        set.insert(big - 10, big, Position::default());
-        assert_eq!(set.overlap(big - 3, big - 3), Some((big - 10, big)));
-        assert_eq!(set.overlap(6, 100), None);
-        assert_eq!(set.overlap(0, 1), Some((1, 5)));
-    }
-}
-
-#[cfg(test)]
-mod jump_scope_tests {
-    use super::{JumpScope, JumpScopeWalk};
-    use crate::parse::ast::ExternalDecl;
-    use crate::parse::parser::Parser;
-    use crate::strings::StringTable;
-    use crate::symbol::SymbolTable;
-    use crate::target::Target;
-    use crate::token::lexer::Tokenizer;
-    use crate::types::TypeTable;
-
-    /// The walk of the one function `src` defines.
-    fn walk_of(src: &str) -> JumpScopeWalk {
-        let mut strings = StringTable::new();
-        let tokens = Tokenizer::new(src.as_bytes(), 0, &mut strings).tokenize();
-        let mut symbols = SymbolTable::new();
-        let mut types = TypeTable::new(&Target::host());
-        let mut parser = Parser::new(&tokens, &strings, &mut symbols, &mut types, Vec::new());
-        let tu = parser.parse_translation_unit().expect("parses");
-        let func = tu
-            .items
-            .iter()
-            .find_map(|item| match item {
-                ExternalDecl::FunctionDef(f) => Some(f),
-                _ => None,
-            })
-            .expect("one function");
-        JumpScopeWalk::of(&func.body)
-    }
-
-    /// Whether any `goto` in `src` enters a statement expression.
-    fn goto_enters_stmt_expr(src: &str) -> bool {
-        let w = walk_of(src);
-        let (first, _) = w.resolve_labels();
-        w.gotos.iter().any(|jump| {
-            let (_, to, _) = &w.labels[first[&jump.label]];
-            w.entered(&jump.from, to)
+        Initializer::Array {
+            elem_size,
+            elements,
+            ..
+        } => {
+            let (start, element) = elements
                 .iter()
-                .any(|id| matches!(w.scopes[*id], JumpScope::StmtExpr))
-        })
-    }
-
-    #[test]
-    fn a_goto_into_a_statement_expression_enters_it() {
-        for src in [
-            "int f(int x) { goto L; return ({ L: x; }); }",
-            "int f(int x) { int a = ({ goto N; 1; }); int b = ({ N: 2; }); return a + b; }",
-            "int f(int x) { return ({ goto L; ({ L: 1; }); }); }",
-            "int f(int x) { goto L; return ({ { L: x; } 1; }); }",
-            "int f(int x) { asm goto (\"\" :::: R); return ({ R: x; }); }",
-        ] {
-            assert!(goto_enters_stmt_expr(src), "{src}");
+                .find(|(start, _)| (*start..start.offset_by(*elem_size)).contains(&offset))?;
+            initializer_leaf(element, offset.checked_sub(*start)?, size, *elem_size)
         }
-    }
-
-    #[test]
-    fn a_goto_out_of_or_within_a_statement_expression_enters_nothing() {
-        for src in [
-            "int f(int x) { int y = ({ if (x) goto out; x; }); return y; out: return -1; }",
-            "int f(int x) { return ({ int r = 0; goto M; r = 5; M: r; }); }",
-            "int f(int x) { return ({ int r = ({ if (x) goto P; 1; }); P: r; }); }",
-            "int f(int x) { L: x = ({ if (x) goto L; x; }); return x; }",
-        ] {
-            assert!(!goto_enters_stmt_expr(src), "{src}");
+        Initializer::Struct { fields, .. } => {
+            let (start, field_size, field) = fields
+                .iter()
+                .find(|(start, len, _)| (*start..start.offset_by(*len)).contains(&offset))?;
+            initializer_leaf(field, offset.checked_sub(*start)?, size, *field_size)
         }
-    }
-
-    #[test]
-    fn a_case_inside_a_statement_expression_is_reached_by_its_switch() {
-        let w = walk_of(
-            "int f(int x) { switch (x) { case 0: x = ({ case 1: x; case 2: x; }); } return x; }",
-        );
-        let bad = w.bad_cases();
-        // Once per label, as gcc reports it.
-        assert_eq!(bad.len(), 2);
-        assert!(bad
-            .iter()
-            .all(|(id, _)| matches!(w.scopes[*id], JumpScope::StmtExpr)));
-
-        // A switch wholly inside one statement expression is fine.
-        let w = walk_of(
-            "int f(int x) { return ({ int r = 0; switch (x) { case 1: r = 1; break; default: r = 2; } r; }); }",
-        );
-        assert!(w.bad_cases().is_empty());
-    }
-
-    #[test]
-    fn a_loop_condition_is_outside_its_loop() {
-        let w = walk_of("int f(int x) { while (({ if (x) break; 1; })) x--; return x; }");
-        assert_eq!(w.stray_jumps.len(), 1);
-        let w = walk_of("int f(int x) { for (;;) { x = ({ if (x) break; x; }); } return x; }");
-        assert!(w.stray_jumps.is_empty());
-    }
-
-    /// A `goto` reaches the first label of its name; every later one is a
-    /// duplicate, each reported, a label in a statement expression included.
-    #[test]
-    fn labels_resolve_to_the_first_of_each_name() {
-        let w = walk_of(
-            "int f(int x) { A: x++; B: x++; A: x++; ({ B: x; }); A: goto B; C: return x; }",
-        );
-        let (first, duplicates) = w.resolve_labels();
-        let mut firsts: Vec<usize> = first.values().copied().collect();
-        firsts.sort_unstable();
-        assert_eq!(firsts, [0, 1, 5]);
-        assert_eq!(duplicates, [2, 3, 4]);
-        assert_eq!(first[&w.gotos[0].label], 1);
+        _ => None,
     }
 }
 
@@ -4803,39 +3900,5 @@ mod asm_operand_tests {
             .map(|c| c.size.get())
             .collect();
         assert_eq!(sizes, [64, 64, 256]);
-    }
-}
-
-/// The scalar initializer of `size` bytes at `offset` in `init`, which spans
-/// `span` bytes, or `None` when none is there to read. A subobject the
-/// initializer leaves out is zero, but has no entry to answer with.
-fn initializer_leaf(
-    init: &crate::ir::Initializer,
-    offset: ByteSize,
-    size: ByteSize,
-    span: ByteSize,
-) -> Option<&crate::ir::Initializer> {
-    use crate::ir::Initializer;
-    match init {
-        Initializer::Int(_) | Initializer::Float(_) => {
-            (offset.is_zero() && size == span).then_some(init)
-        }
-        Initializer::Array {
-            elem_size,
-            elements,
-            ..
-        } => {
-            let (start, element) = elements
-                .iter()
-                .find(|(start, _)| (*start..start.offset_by(*elem_size)).contains(&offset))?;
-            initializer_leaf(element, offset.checked_sub(*start)?, size, *elem_size)
-        }
-        Initializer::Struct { fields, .. } => {
-            let (start, field_size, field) = fields
-                .iter()
-                .find(|(start, len, _)| (*start..start.offset_by(*len)).contains(&offset))?;
-            initializer_leaf(field, offset.checked_sub(*start)?, size, *field_size)
-        }
-        _ => None,
     }
 }

@@ -170,6 +170,8 @@ pub enum Invariant {
     InvalidBranchTarget { target: BasicBlockId },
     /// I4: a placeholder opcode is still here after lowering.
     UnresolvedPlaceholder,
+    /// I9: a `Phi` or `PhiSource` instruction survived past lowering.
+    UnloweredPhi,
     /// I6: a memory access carries an offset no signed 32-bit displacement
     /// holds.
     DisplacementOutOfRange { offset: i64 },
@@ -220,7 +222,8 @@ impl Invariant {
             Invariant::CfgInconsistent { .. } => "I8",
             Invariant::PhiEdges { .. }
             | Invariant::PhiOperandNotFromPred { .. }
-            | Invariant::PhiSourceNotToSuccessor { .. } => "I9",
+            | Invariant::PhiSourceNotToSuccessor { .. }
+            | Invariant::UnloweredPhi => "I9",
             Invariant::MissingOperandType => "I10",
             Invariant::StrayLifetimeEnd => "I11",
             Invariant::WidthChangeBackwards { .. } => "I12",
@@ -285,6 +288,9 @@ impl fmt::Display for Invariant {
             ),
             Invariant::PhiSourceNotToSuccessor { feeds } => {
                 write!(f, "phisrc feeds {feeds:?}, not a successor")
+            }
+            Invariant::UnloweredPhi => {
+                write!(f, "phi/phisrc instruction remains after lowering")
             }
             Invariant::MissingOperandType => write!(f, "records no operand type or width"),
             Invariant::StrayLifetimeEnd => {
@@ -470,6 +476,15 @@ impl<'a> Walk<'a> {
 
     /// Check block `idx` and every instruction in it.
     fn check_block(&mut self, idx: usize, bb: &'a BasicBlock) {
+        if idx == 0 && bb.id != self.func.entry {
+            self.cfg(
+                bb.id,
+                format!(
+                    "entry block is {}, but blocks[0] is {}",
+                    self.func.entry, bb.id
+                ),
+            );
+        }
         if !self.seen.insert(bb.id) {
             self.cfg(bb.id, "block id used twice".into());
         }
@@ -534,15 +549,27 @@ impl<'a> Walk<'a> {
             state.first_terminator = Some(index);
         }
 
-        // I4
-        if self.stage == Stage::Lowered
-            && self.func.emit
-            && matches!(
-                insn.op,
-                Opcode::ConstantP | Opcode::ObjectSize(_) | Opcode::VaArgPackLen
-            )
-        {
-            self.report(at, Invariant::UnresolvedPlaceholder);
+        // I4 / I9 (lowered stage)
+        if self.stage == Stage::Lowered {
+            if self.func.emit
+                && matches!(
+                    insn.op,
+                    Opcode::ConstantP | Opcode::ObjectSize(_) | Opcode::VaArgPackLen
+                )
+            {
+                self.report(at, Invariant::UnresolvedPlaceholder);
+            }
+            if matches!(insn.op, Opcode::Phi | Opcode::PhiSource) {
+                self.report(at, Invariant::UnloweredPhi);
+            }
+        }
+        if insn.op == Opcode::Phi && self.pads.contains(&state.id) {
+            self.report(
+                at,
+                Invariant::LandingPad {
+                    what: "landing pad block contains a phi",
+                },
+            );
         }
 
         // I6
@@ -1245,8 +1272,8 @@ mod tests {
         assert!(e.iter().any(|m| m.contains("block index")), "{e:?}");
     }
 
-    /// I9: a phi takes exactly one operand per predecessor. Only in SSA form:
-    /// after lowering there are no phis to ask.
+    /// I9: a phi takes exactly one operand per predecessor in SSA form, and
+    /// no phi or phisrc may remain in `Stage::Lowered` (IRCORE-5).
     #[test]
     fn i9_a_phi_missing_an_incoming_edge_is_flagged() {
         let mut f = diamond();
@@ -1256,7 +1283,11 @@ mod tests {
             e.iter().any(|m| m.contains("takes operands along")),
             "{e:?}"
         );
-        assert!(cfg_errors(&f, Stage::Lowered).is_empty());
+        let lowered = cfg_errors(&f, Stage::Lowered);
+        assert!(
+            lowered.iter().any(|m| m.contains("remains after lowering")),
+            "{lowered:?}"
+        );
     }
 
     /// I9: a `PhiSource` feeds a phi in a successor of its own block.

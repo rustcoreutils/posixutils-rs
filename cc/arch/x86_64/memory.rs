@@ -56,8 +56,11 @@ impl X86_64CodeGen {
                 });
             }
             Loc::Stack(offset) => {
-                // For sub-32-bit values, use zero-extending load to avoid garbage in upper bits
-                if let Some(src_size) = narrow {
+                // Spill slots (`!is_sym`) hold the full 32-bit sign/zero-extended
+                // value written by `emit_move_to_loc`; reloading them at 32 bits
+                // preserves signed narrow values (`signed char`, `short`) (X86-1).
+                // Only `Sym` locals narrow-load with `movzx`.
+                if let Some(src_size) = narrow.filter(|_| self.pseudos.is_sym(src)) {
                     // LIR: zero-extending memory-to-register move
                     self.push_lir(X86Inst::Movzx {
                         src_size,
@@ -242,25 +245,12 @@ impl X86_64CodeGen {
                 });
             }
             Loc::Stack(offset) => {
-                if size < Bits::new(32) {
-                    // Sub-32-bit values: zero-extend to 32 bits, then store
-                    // full slot via store_to_stack_slot (which writes 64-bit)
-                    let scratch = if src == Reg::R10 { Reg::R11 } else { Reg::R10 };
-                    self.push_lir(X86Inst::Mov {
-                        size: OperandSize::B32,
-                        src: GpOperand::Reg(src),
-                        dst: GpOperand::Reg(scratch),
-                    });
-                    let mask = (1i64 << size.get()) - 1;
-                    self.push_lir(X86Inst::And {
-                        size: OperandSize::B32,
-                        src: GpOperand::Imm(mask),
-                        dst: scratch,
-                    });
-                    self.store_to_stack_slot(scratch, *offset);
-                } else {
-                    self.store_to_stack_slot(src, *offset);
-                }
+                // Every spill slot is at least 8 bytes wide and every narrow
+                // producer already holds its value extended to 32 bits by its
+                // C signedness. Store the full slot without masking so signed
+                // narrow spills (`signed char`, `short`) keep their sign bits
+                // across calls and reloads (X86-1).
+                self.store_to_stack_slot(src, *offset);
             }
             Loc::Xmm(xmm) => {
                 // Move from GP register to XMM register (used for Float16 rtlib returns)
@@ -605,35 +595,11 @@ impl X86_64CodeGen {
                     self.emit_int128_copy(addr, target);
                 }
                 Loc::Global(name) => {
-                    // Global int128: load address into R10, then load both halves.
-                    // emit_move would load the VALUE (double deref), so load
-                    // the address directly instead.
+                    // Global int128: load address (honouring TLS/GOT/RIP) into
+                    // R10, then load both halves.
                     let dst_lo = self.int128_lo_mem_loc(&dst_loc);
                     let dst_hi = self.int128_hi_mem_loc(&dst_loc);
-                    let symbol = Symbol::named(name.clone());
-                    if self.needs_got_access(name) {
-                        // GOT: movq loads the address
-                        self.push_lir(X86Inst::Mov {
-                            size: OperandSize::B64,
-                            src: GpOperand::Mem(MemAddr::GotPcrel(Symbol::extern_sym(
-                                name.clone(),
-                            ))),
-                            dst: GpOperand::Reg(Reg::R10),
-                        });
-                    } else {
-                        // RIP-relative: LEA to get address
-                        self.push_lir(X86Inst::Lea {
-                            addr: MemAddr::RipRelative(symbol),
-                            dst: Reg::R10,
-                        });
-                    }
-                    if insn.offset != 0 {
-                        self.push_lir(X86Inst::Add {
-                            size: OperandSize::B64,
-                            src: GpOperand::Imm(insn.displacement()),
-                            dst: Reg::R10,
-                        });
-                    }
+                    self.emit_global_addr(name, insn.displacement(), Reg::R10);
                     // Load both halves from [R10]
                     self.push_lir(X86Inst::Mov {
                         size: OperandSize::B64,
@@ -805,10 +771,9 @@ impl X86_64CodeGen {
     }
 
     /// Emit a struct copy (store of size > 64 bits)
-    /// The value is a symbol containing the source struct data
+    /// The value is a symbol or pointer containing the source struct data
     fn emit_struct_store(&mut self, insn: &Instruction, addr: PseudoId, value: PseudoId) {
-        let struct_size = insn.size.get(); // Size in bits
-        let num_qwords = struct_size.div_ceil(64);
+        let size_bytes = ByteSize::new(u64::from(insn.size.get() / 8));
 
         // Get source address (where the struct data is)
         let value_loc = self.get_location(value);
@@ -817,14 +782,15 @@ impl X86_64CodeGen {
 
         // Special case: if value is immediate 0, zero the struct instead of copying
         if let Loc::Imm(0) = value_loc {
-            self.emit_struct_zero(insn, addr, num_qwords);
+            self.emit_struct_zero(insn, addr, size_bytes);
             return;
         }
 
-        // Load source address into R10
+        // Load source address into R10. A `Loc::Stack` source holds the
+        // object's own bytes directly (a local `Sym` aggregate or a 16-byte
+        // `__int128` / vector value slot), never a spilled pointer.
         match value_loc {
             Loc::Stack(offset) => {
-                // LIR: lea for source address
                 self.push_lir(X86Inst::Lea {
                     addr: self.stack_mem(offset),
                     dst: Reg::R10,
@@ -841,21 +807,7 @@ impl X86_64CodeGen {
                 }
             }
             Loc::Global(ref name) => {
-                // LIR: lea for global source address
-                if self.needs_got_access(name) {
-                    // External symbols on macOS: load address from GOT
-                    self.push_lir(X86Inst::Mov {
-                        size: OperandSize::B64,
-                        src: GpOperand::Mem(MemAddr::GotPcrel(Symbol::extern_sym(name.clone()))),
-                        dst: GpOperand::Reg(Reg::R10),
-                    });
-                } else {
-                    let symbol = Symbol::named(name.clone());
-                    self.push_lir(X86Inst::Lea {
-                        addr: MemAddr::RipRelative(symbol),
-                        dst: Reg::R10,
-                    });
-                }
+                self.emit_global_addr(name, 0, Reg::R10);
             }
             _ => return,
         }
@@ -907,26 +859,74 @@ impl X86_64CodeGen {
                 }
             }
             Loc::Global(ref name) => {
-                // LIR: lea for global destination address
-                if self.needs_got_access(name) {
-                    // External symbols on macOS: load address from GOT
-                    self.push_lir(X86Inst::Mov {
-                        size: OperandSize::B64,
-                        src: GpOperand::Mem(MemAddr::GotPcrel(Symbol::extern_sym(name.clone()))),
-                        dst: GpOperand::Reg(Reg::R11),
-                    });
-                } else {
-                    let symbol = Symbol::named(name.clone());
-                    self.push_lir(X86Inst::Lea {
-                        addr: MemAddr::RipRelative(symbol),
-                        dst: Reg::R11,
-                    });
-                }
+                self.emit_global_addr(name, insn.displacement(), Reg::R11);
             }
             _ => return,
         }
 
-        self.copy_eightbytes((Reg::R10, 0), (Reg::R11, 0), num_qwords);
+        self.copy_bytes((Reg::R10, 0), (Reg::R11, 0), size_bytes);
+    }
+
+    /// Copy exact `bytes` from `src` to `dst` in descending power-of-two chunks
+    /// so odd-sized aggregates never read or write past their end.
+    fn copy_bytes(&mut self, src: (Reg, i64), dst: (Reg, i64), bytes: ByteSize) {
+        let qwords = (bytes.get() / 8) as u32;
+        if qwords > 0 {
+            self.copy_eightbytes(src, dst, qwords);
+        }
+        let rem = bytes.get() % 8;
+        if rem == 0 {
+            return;
+        }
+        let base_off = i64::from(qwords) * 8;
+        let has_sse2 = self.base.isa.has_sse2();
+        let mut gp_tail = Vec::new();
+        for (off, chunk) in crate::ir::memexpand::block_chunks(ByteSize::new(rem)) {
+            if has_sse2 && matches!(chunk, crate::ir::memexpand::Chunk::B4) {
+                self.push_lir(X86Inst::MovFp {
+                    size: FpSize::Single,
+                    src: XmmOperand::Mem(MemAddr::BaseOffset {
+                        base: src.0,
+                        offset: src.1 + base_off + off,
+                    }),
+                    dst: XmmOperand::Reg(XmmReg::Xmm15),
+                });
+                self.push_lir(X86Inst::MovFp {
+                    size: FpSize::Single,
+                    src: XmmOperand::Reg(XmmReg::Xmm15),
+                    dst: XmmOperand::Mem(MemAddr::BaseOffset {
+                        base: dst.0,
+                        offset: dst.1 + base_off + off,
+                    }),
+                });
+            } else {
+                gp_tail.push((base_off + off, OperandSize::from_bits(chunk.bits())));
+            }
+        }
+        if !gp_tail.is_empty() {
+            debug_assert!(src.0 != Reg::Rax && dst.0 != Reg::Rax);
+            self.push_saved(Reg::Rax);
+            let adj = |base: Reg| if base == Reg::Rsp { 8 } else { 0 };
+            for (off, size) in gp_tail {
+                self.push_lir(X86Inst::Mov {
+                    size,
+                    src: GpOperand::Mem(MemAddr::BaseOffset {
+                        base: src.0,
+                        offset: src.1 + off + adj(src.0),
+                    }),
+                    dst: GpOperand::Reg(Reg::Rax),
+                });
+                self.push_lir(X86Inst::Mov {
+                    size,
+                    src: GpOperand::Reg(Reg::Rax),
+                    dst: GpOperand::Mem(MemAddr::BaseOffset {
+                        base: dst.0,
+                        offset: dst.1 + off + adj(dst.0),
+                    }),
+                });
+            }
+            self.pop_saved(Reg::Rax);
+        }
     }
 
     /// Copy `count` eightbytes from `src` to `dst`, each a base register
@@ -1111,16 +1111,31 @@ impl X86_64CodeGen {
     }
 
     /// Emit code to zero a struct (for struct = {0} initialization)
-    fn emit_struct_zero(&mut self, insn: &Instruction, addr: PseudoId, num_qwords: u32) {
+    fn emit_struct_zero(&mut self, insn: &Instruction, addr: PseudoId, size_bytes: ByteSize) {
         let addr_loc = self.get_location(addr);
 
         // Load destination address into R11
         match addr_loc {
             Loc::Stack(offset) => {
-                self.push_lir(X86Inst::Lea {
-                    addr: self.stack_mem(offset - insn.displacement()),
-                    dst: Reg::R11,
-                });
+                if self.pseudos.is_sym(addr) {
+                    self.push_lir(X86Inst::Lea {
+                        addr: self.stack_mem(offset - insn.displacement()),
+                        dst: Reg::R11,
+                    });
+                } else {
+                    self.push_lir(X86Inst::Mov {
+                        size: OperandSize::B64,
+                        src: GpOperand::Mem(self.stack_mem(offset)),
+                        dst: GpOperand::Reg(Reg::R11),
+                    });
+                    if insn.offset != 0 {
+                        self.push_lir(X86Inst::Add {
+                            size: OperandSize::B64,
+                            src: GpOperand::Imm(insn.displacement()),
+                            dst: Reg::R11,
+                        });
+                    }
+                }
             }
             Loc::Reg(r) => {
                 if insn.offset != 0 {
@@ -1140,26 +1155,7 @@ impl X86_64CodeGen {
                 }
             }
             Loc::Global(ref name) => {
-                if self.needs_got_access(name) {
-                    self.push_lir(X86Inst::Mov {
-                        size: OperandSize::B64,
-                        src: GpOperand::Mem(MemAddr::GotPcrel(Symbol::extern_sym(name.clone()))),
-                        dst: GpOperand::Reg(Reg::R11),
-                    });
-                } else {
-                    let symbol = Symbol::named(name.clone());
-                    self.push_lir(X86Inst::Lea {
-                        addr: MemAddr::RipRelative(symbol),
-                        dst: Reg::R11,
-                    });
-                }
-                if insn.offset != 0 {
-                    self.push_lir(X86Inst::Add {
-                        size: OperandSize::B64,
-                        src: GpOperand::Imm(insn.displacement()),
-                        dst: Reg::R11,
-                    });
-                }
+                self.emit_global_addr(name, insn.displacement(), Reg::R11);
             }
             _ => return,
         }
@@ -1171,11 +1167,10 @@ impl X86_64CodeGen {
             dst: GpOperand::Reg(Reg::R10),
         });
 
-        // Store zeros to each qword
-        for i in 0..num_qwords {
-            let byte_offset = (i * 8) as i64;
+        // Store exact zero chunks so odd-sized aggregates never overwrite neighbors
+        for (byte_offset, chunk) in crate::ir::memexpand::block_chunks(size_bytes) {
             self.push_lir(X86Inst::Mov {
-                size: OperandSize::B64,
+                size: OperandSize::from_bits(chunk.bits()),
                 src: GpOperand::Reg(Reg::R10),
                 dst: GpOperand::Mem(MemAddr::BaseOffset {
                     base: Reg::R11,
@@ -1414,5 +1409,42 @@ mod tests {
             MemAddr::RipRelative(Symbol::global("g"))
         );
         assert!(cg.base.lir_buffer.is_empty());
+    }
+
+    /// Spilled `signed char` values must keep their sign extension across
+    /// calls, and narrow returns from foreign callees must be normalized in
+    /// `%eax` before use (X86-1).
+    #[test]
+    fn narrow_spill_preserves_sign_and_narrow_call_return_extends_eax() {
+        let spill_asm = crate::test_compile::asm_for(
+            "x86_1_spill.c",
+            "void sink(void);\n\
+             double f(int a, int b, int c, int d, int e, int g, int h) {\n\
+               signed char s1 = a, s2 = b, s3 = c, s4 = d, s5 = e, s6 = g, s7 = h;\n\
+               sink();\n\
+               return (double)s1 + s2 + s3 + s4 + s5 + s6 + s7;\n\
+             }\n",
+            &["--target=x86_64-linux-gnu", "-O2"],
+        );
+        assert!(
+            !spill_asm.contains("andl $255"),
+            "narrow signed spill must not zero-mask with andl $255:\n{spill_asm}"
+        );
+
+        let ret_asm = crate::test_compile::asm_for(
+            "x86_1_ret.c",
+            "signed char r(int x);\n\
+             unsigned short ru(int x);\n\
+             double f(int x) { return (double)r(x) + (double)ru(x); }\n",
+            &["--target=x86_64-linux-gnu", "-O2"],
+        );
+        assert!(
+            ret_asm.contains("movsbl %al, %eax"),
+            "signed char return must sign-extend %al -> %eax:\n{ret_asm}"
+        );
+        assert!(
+            ret_asm.contains("movzwl %ax, %eax"),
+            "unsigned short return must zero-extend %ax -> %eax:\n{ret_asm}"
+        );
     }
 }

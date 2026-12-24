@@ -2332,24 +2332,6 @@ impl Instruction {
     /// level. A pass that moves memory must satisfy both.
     ///
     /// Note on relaxed atomics: a `MemoryOrder::Relaxed` atomic op
-    /// has no inter-thread ordering guarantee, but the atomic access
-    /// itself is still a side-effecting memory op that a reordering
-    /// pass cannot freely move past unrelated loads/stores. Future
-    /// finer-grained one-sided predicates
-    /// (`is_acquire_barrier` / `is_release_barrier`) can refine this
-    /// when a pass needs the distinction.
-    pub fn is_memory_barrier(&self) -> bool {
-        match self.op {
-            Opcode::Asm => self
-                .extra()
-                .asm_data
-                .as_ref()
-                .is_some_and(|d| d.clobbers.iter().any(|c| c == "memory")),
-            Opcode::Fence | Opcode::Call | Opcode::Setjmp | Opcode::Longjmp | Opcode::Trap => true,
-            op => op.is_atomic(),
-        }
-    }
-
     /// Does this instruction mention `id` in any operand position at all?
     ///
     /// **The canonical enumeration of every place a `PseudoId` can be written
@@ -3015,6 +2997,44 @@ impl fmt::Display for InstructionDisplay<'_> {
                     write!(f, ", default => {}", default_bb)?;
                 }
             }
+            Opcode::Asm => {
+                if let Some(asm) = this.extra().asm_data.as_ref() {
+                    write!(f, " {:?}", asm.template)?;
+                    if !asm.outputs.is_empty() {
+                        write!(f, " : out(")?;
+                        for (i, out) in asm.outputs.iter().enumerate() {
+                            if i > 0 {
+                                write!(f, ", ")?;
+                            }
+                            write!(f, "{:?} {}", out.constraint, ctx.pseudo(out.pseudo))?;
+                        }
+                        write!(f, ")")?;
+                    }
+                    if !asm.inputs.is_empty() {
+                        write!(f, " : in(")?;
+                        for (i, inp) in asm.inputs.iter().enumerate() {
+                            if i > 0 {
+                                write!(f, ", ")?;
+                            }
+                            write!(f, "{:?} {}", inp.constraint, ctx.pseudo(inp.pseudo))?;
+                        }
+                        write!(f, ")")?;
+                    }
+                    if !asm.clobbers.is_empty() {
+                        write!(f, " : clobbers({:?})", asm.clobbers)?;
+                    }
+                    if !asm.goto_labels.is_empty() {
+                        write!(f, " : goto(")?;
+                        for (i, (bb, name)) in asm.goto_labels.iter().enumerate() {
+                            if i > 0 {
+                                write!(f, ", ")?;
+                            }
+                            write!(f, "{bb}({name})")?;
+                        }
+                        write!(f, ")")?;
+                    }
+                }
+            }
             Opcode::Load | Opcode::Store => {
                 for (i, src) in this.src.iter().enumerate() {
                     if i > 0 {
@@ -3162,6 +3182,10 @@ pub struct LocalVar {
     /// Explicit alignment from _Alignas specifier (C11 6.7.5)
     /// None means use natural alignment for the type
     pub explicit_align: Option<u32>,
+    /// True for compiler-introduced temporaries (sret/2reg/vaarg/VLA/EH slots)
+    /// that must not appear in DWARF debug info; user locals with reserved
+    /// prefixes like `__x` keep `synthetic: false` (ARCH-7).
+    pub synthetic: bool,
 }
 
 impl LocalVar {
@@ -3399,11 +3423,11 @@ pub struct Function {
     pub implicit_param_copies: Vec<ImplicitParamCopy>,
     /// Does this function return a complex value?
     ///
-    /// A `_Complex` return's `Ret` carries the *address* of its halves, and
-    /// the caller expects the value; bridging the two needs the base type and
-    /// stride, which the optimizer has no `TypeTable` to ask for, so such a
-    /// function is not inlined. An aggregate returned by address is not in
-    /// this set: its `Ret` carries the ABI classification that lets the
+    /// A `_Complex` return's `Ret` carries the *address* of its halves, while
+    /// the caller expects the returned value in its destination storage; the
+    /// inliner bridges the two by copying the return type's bytes into a fresh
+    /// caller-side local via `chunk_copy`. An aggregate returned by address is
+    /// not in this set: its `Ret` carries the ABI classification that lets the
     /// inliner copy the bytes (`Instruction::returns_aggregate_address`).
     pub ret_is_address: bool,
     /// The hidden struct-return pointer, when the function returns through
@@ -3603,6 +3627,28 @@ impl Function {
                 typ,
                 decl_block,
                 explicit_align,
+                synthetic: false,
+            },
+        );
+    }
+
+    /// Add a compiler-introduced temporary local variable (omitted from DWARF).
+    pub fn add_synthetic_local(
+        &mut self,
+        name: impl Into<String>,
+        sym: PseudoId,
+        typ: TypeId,
+        decl_block: Option<BasicBlockId>,
+        explicit_align: Option<u32>,
+    ) {
+        self.locals.insert(
+            name.into(),
+            LocalVar {
+                sym,
+                typ,
+                decl_block,
+                explicit_align,
+                synthetic: true,
             },
         );
     }
@@ -4347,11 +4393,11 @@ impl Module {
     pub fn apply_pragma_weak(&mut self, names: &[String]) {
         for name in names {
             let mut defined = false;
-            for func in self.functions.iter_mut().filter(|f| f.name == *name) {
+            if let Some(func) = self.function_mut(name) {
                 func.symbol_attrs.weak = true;
                 defined = true;
             }
-            for global in self.globals.iter_mut().filter(|g| g.name == *name) {
+            if let Some(global) = self.global_mut(name) {
                 global.symbol_attrs.weak = true;
                 defined = true;
             }
@@ -4403,8 +4449,8 @@ impl SourceFiles {
 
     /// The `.file` number of the file stream `stream` reads, or `None` for a
     /// synthetic stream.
-    pub fn file_of(&self, stream: u16) -> Option<u32> {
-        self.by_stream.get(usize::from(stream)).copied().flatten()
+    pub fn file_of(&self, stream: u32) -> Option<u32> {
+        self.by_stream.get(stream as usize).copied().flatten()
     }
 }
 
@@ -4510,6 +4556,32 @@ struct AppendIndex {
 }
 
 impl AppendIndex {
+    /// O(1) read-only lookup when kept up to date via [`Self::record`],
+    /// falling back to the unindexed tail if entries were pushed directly.
+    fn get<T>(&self, items: &[T], key: impl Fn(&T) -> &str, want: &str) -> Option<usize> {
+        if self.indexed <= items.len() {
+            if let Some(&i) = self.pos.get(want) {
+                if i < items.len() && key(&items[i]) == want {
+                    return Some(i);
+                }
+            }
+            if let Some(rel) = items[self.indexed..].iter().position(|x| key(x) == want) {
+                return Some(self.indexed + rel);
+            }
+            return None;
+        }
+        items.iter().position(|x| key(x) == want)
+    }
+
+    /// Record a freshly appended item at `index` so subsequent read-only
+    /// [`Self::get`] queries stay O(1).
+    fn record(&mut self, name: String, index: usize, new_len: usize) {
+        if self.indexed == index {
+            self.pos.entry(name).or_insert(index);
+            self.indexed = new_len;
+        }
+    }
+
     /// The position of the first item in `items` whose `key` is `want`.
     fn find<T>(&mut self, items: &[T], key: impl Fn(&T) -> &str, want: &str) -> Option<usize> {
         if self.indexed > items.len() {
@@ -4606,17 +4678,53 @@ impl Module {
             .find(&self.functions, |f| f.name.as_str(), &func.name);
         match found {
             Some(i) if !self.functions[i].emit => self.functions[i] = func,
-            _ => self.functions.push(func),
+            _ => {
+                let idx = self.functions.len();
+                let name = func.name.clone();
+                self.functions.push(func);
+                self.function_idx.record(name, idx, self.functions.len());
+            }
         }
     }
 
     /// Add a global variable
     pub fn add_global(&mut self, name: impl Into<String>, typ: TypeId, init: Initializer) {
-        self.globals.push(GlobalDef::new(name, typ, init));
+        let def = GlobalDef::new(name, typ, init);
+        let idx = self.globals.len();
+        let key = def.name.clone();
+        self.globals.push(def);
+        self.global_idx.record(key, idx, self.globals.len());
     }
 
-    /// The global named `name`, without a walk of every global: a unit with
-    /// 100,000 of them spent fifteen seconds finding each one.
+    /// O(1) read-only lookup of a defined global by name.
+    pub fn global(&self, name: &str) -> Option<&GlobalDef> {
+        let i = self
+            .global_idx
+            .get(&self.globals, |g| g.name.as_str(), name)?;
+        Some(&self.globals[i])
+    }
+
+    /// O(1) check whether a global named `name` is defined in this module.
+    pub fn has_global(&self, name: &str) -> bool {
+        self.global(name).is_some()
+    }
+
+    /// O(1) check whether an emitted function named `name` is defined here.
+    pub fn has_emitted_function(&self, name: &str) -> bool {
+        self.function_idx
+            .get(&self.functions, |f| f.name.as_str(), name)
+            .is_some_and(|i| self.functions[i].emit)
+    }
+
+    /// O(1) mutable lookup of a defined function by name.
+    fn function_mut(&mut self, name: &str) -> Option<&mut Function> {
+        let i = self
+            .function_idx
+            .find(&self.functions, |f| f.name.as_str(), name)?;
+        Some(&mut self.functions[i])
+    }
+
+    /// The global named `name` in O(1).
     fn global_mut(&mut self, name: &str) -> Option<&mut GlobalDef> {
         let i = self
             .global_idx
@@ -4657,7 +4765,7 @@ impl Module {
         name: &str,
         policy: crate::target::TlsPolicy,
     ) -> crate::target::TlsModel {
-        let defined = self.globals.iter().find(|g| g.name == name);
+        let defined = self.global(name);
         let declared = match defined {
             Some(g) => g.symbol_attrs.tls_model,
             None => self
@@ -4672,7 +4780,7 @@ impl Module {
     /// `warning` messages of a declaration after its definition: as in gcc,
     /// they apply to every call all the same.
     pub fn add_call_diagnostics(&mut self, name: &str, diags: &crate::parse::ast::CallDiagnostics) {
-        for func in self.functions.iter_mut().filter(|f| f.name == name) {
+        if let Some(func) = self.function_mut(name) {
             func.symbol_attrs.call_diagnostics.merge(diags);
         }
     }
@@ -4763,7 +4871,10 @@ impl Module {
         if is_thread_local {
             def.is_thread_local = true;
         }
+        let idx = self.globals.len();
+        let key = def.name.clone();
         self.globals.push(def);
+        self.global_idx.record(key, idx, self.globals.len());
     }
 
     /// Add a string literal and return its label
@@ -5230,32 +5341,24 @@ mod tests {
         assert!(!Opcode::Br.may_access_memory());
     }
 
-    /// I2 -- a memory barrier is a DCE root, or DCE could drop a `Fence`, an
-    /// atomic, a call or an `asm("" ::: "memory")` whose result is unused.
-    /// Every opcode is tried bare and carrying a `"memory"` clobber, which
-    /// only `Asm` reads.
+    /// I2 -- every barrier opcode (fence, call, setjmp/longjmp, trap, asm,
+    /// atomics) must have side effects so DCE never drops it.
     #[test]
     fn memory_barrier_is_a_side_effect() {
-        let mut barriers = 0;
         for &op in Opcode::ALL {
-            let mut clobbering = Instruction::new(op);
-            clobbering.extra_mut().asm_data = Some(Box::new(AsmData {
-                template: String::new(),
-                outputs: Vec::new(),
-                inputs: Vec::new(),
-                clobbers: vec!["memory".to_string()],
-                goto_labels: Vec::new(),
-            }));
-            for insn in [Instruction::new(op), clobbering] {
-                if insn.is_memory_barrier() {
-                    barriers += 1;
-                    assert!(op.has_side_effects(), "{op:?} is a barrier DCE may delete");
-                }
+            let is_barrier = matches!(
+                op,
+                Opcode::Asm
+                    | Opcode::Fence
+                    | Opcode::Call
+                    | Opcode::Setjmp
+                    | Opcode::Longjmp
+                    | Opcode::Trap
+            ) || op.is_atomic();
+            if is_barrier {
+                assert!(op.has_side_effects(), "{op:?} is a barrier DCE may delete");
             }
         }
-        // Fence, Call, Setjmp, Longjmp, Trap and the atomics, each twice,
-        // and Asm once.
-        assert_eq!(barriers, 2 * 14 + 1);
     }
 
     /// A vector operation computes in registers: it touches no memory, so
@@ -6451,94 +6554,18 @@ mod tests {
         assert_eq!(insn.size, types.value_bits(types.double_id));
     }
 
-    // is_memory_barrier
-
-    fn make_asm_with_clobbers(clobbers: Vec<&str>) -> Instruction {
-        let mut insn = Instruction::new(Opcode::Asm);
-        insn.extra_mut().asm_data = Some(Box::new(AsmData {
-            template: String::new(),
-            outputs: Vec::new(),
-            inputs: Vec::new(),
-            clobbers: clobbers.into_iter().map(String::from).collect(),
-            goto_labels: Vec::new(),
-        }));
-        insn
-    }
-
-    #[test]
-    fn test_is_memory_barrier_pure_ops_are_not_barriers() {
-        for op in [
-            Opcode::Add,
-            Opcode::Sub,
-            Opcode::Mul,
-            Opcode::And,
-            Opcode::Or,
-            Opcode::Xor,
-            Opcode::Shl,
-            Opcode::Lsr,
-            Opcode::Asr,
-            Opcode::Neg,
-            Opcode::Not,
-            Opcode::SetEq,
-            Opcode::Copy,
-            Opcode::Load,
-            Opcode::Store,
-            Opcode::Br,
-            Opcode::Ret,
-            Opcode::Nop,
-        ] {
-            let insn = Instruction::new(op);
-            assert!(
-                !insn.is_memory_barrier(),
-                "{op:?} should not be a memory barrier"
-            );
-        }
-    }
-
-    #[test]
-    fn test_is_memory_barrier_fence_and_atomics() {
-        for op in [
-            Opcode::Fence,
-            Opcode::AtomicLoad,
-            Opcode::AtomicStore,
-            Opcode::AtomicSwap,
-            Opcode::AtomicCas,
-            Opcode::AtomicFetchAdd,
-            Opcode::AtomicFetchSub,
-            Opcode::AtomicFetchAnd,
-            Opcode::AtomicFetchOr,
-            Opcode::AtomicFetchXor,
-        ] {
-            let insn = Instruction::new(op);
-            assert!(
-                insn.is_memory_barrier(),
-                "{op:?} should be a memory barrier"
-            );
-        }
-    }
-
-    /// A signal fence emits no instruction, but stays the compiler barrier
-    /// a thread fence is: a barrier, a side-effecting root, a memory access.
+    /// A signal fence emits no instruction, but stays a side-effecting memory
+    /// operation for the optimizer.
     #[test]
     fn test_signal_fence_is_a_barrier_without_an_instruction() {
         for scope in [FenceScope::Thread, FenceScope::Signal] {
             let mut insn = Instruction::new(Opcode::Fence).with_memory_order(MemoryOrder::SeqCst);
             insn.extra_mut().fence_scope = scope;
-            assert!(insn.is_memory_barrier(), "{scope:?}");
             assert!(insn.op.has_side_effects(), "{scope:?}");
             assert!(insn.op.may_access_memory(), "{scope:?}");
             let hardware = (scope == FenceScope::Thread).then_some(MemoryOrder::SeqCst);
             assert_eq!(insn.hardware_fence_order(), hardware);
         }
-    }
-
-    #[test]
-    fn test_is_memory_barrier_call_and_jmp() {
-        // Call is always a barrier (no escape analysis in c17).
-        assert!(Instruction::new(Opcode::Call).is_memory_barrier());
-        // setjmp/longjmp save/restore arbitrary execution context.
-        assert!(Instruction::new(Opcode::Setjmp).is_memory_barrier());
-        assert!(Instruction::new(Opcode::Longjmp).is_memory_barrier());
     }
 
     /// `__builtin_trap`'s opcode ends its block and is never deleted, and a
@@ -6550,7 +6577,6 @@ mod tests {
         assert!(op.is_terminator());
         assert!(op.has_side_effects());
         assert!(op.may_access_memory());
-        assert!(Instruction::new(op).is_memory_barrier());
         assert_eq!(op.name(), "trap");
     }
 
@@ -6624,42 +6650,6 @@ mod tests {
             goto_labels: Vec::new(),
         }));
         assert_eq!(asm.uses(), vec![PseudoId(2)]);
-    }
-
-    #[test]
-    fn test_is_memory_barrier_asm_memory_clobber() {
-        // `asm("..." ::: "memory")` — the heavily-used compiler
-        // memory-barrier idiom. Must be a barrier.
-        let with_mem = make_asm_with_clobbers(vec!["memory"]);
-        assert!(with_mem.is_memory_barrier());
-
-        // Mixed with other clobbers — still a barrier as long as
-        // "memory" is in the list.
-        let mixed = make_asm_with_clobbers(vec!["rax", "memory", "cc"]);
-        assert!(mixed.is_memory_barrier());
-    }
-
-    #[test]
-    fn test_is_memory_barrier_asm_without_memory_clobber() {
-        // `asm("..." ::: "cc")` — clobbers condition codes only, not
-        // a memory barrier. Surrounding loads/stores may legally be
-        // reordered across it.
-        let cc_only = make_asm_with_clobbers(vec!["cc"]);
-        assert!(!cc_only.is_memory_barrier());
-
-        // `asm("..." ::: "rax")` — register clobber only.
-        let reg_only = make_asm_with_clobbers(vec!["rax"]);
-        assert!(!reg_only.is_memory_barrier());
-
-        // Asm with no clobber list at all.
-        let bare = make_asm_with_clobbers(vec![]);
-        assert!(!bare.is_memory_barrier());
-
-        // Asm with no asm_data attached (degenerate; shouldn't
-        // happen in well-formed IR but the predicate should be
-        // robust).
-        let no_data = Instruction::new(Opcode::Asm);
-        assert!(!no_data.is_memory_barrier());
     }
 
     /// An instruction of `op` with every `PseudoId` and block slot filled,

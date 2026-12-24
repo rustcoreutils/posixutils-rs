@@ -89,23 +89,8 @@ impl Optimization {
             // `-ffast-math`, which is accepted and ignored with a note, so
             // `-O3 -ffast-math` built and the single flag that means the same
             // thing did not.
-            "fast" => {
-                eprintln!(
-                    "c17: {}",
-                    gettext(
-                        "-Ofast: compiling at -O3; IEEE arithmetic is not relaxed, \
-                         c17 has no fast-math mode"
-                    )
-                );
-                (3, false)
-            }
-            "z" => {
-                eprintln!(
-                    "c17: {}",
-                    gettext("-Oz: compiling at -Os; c17 has no smaller tier")
-                );
-                (2, true)
-            }
+            "fast" => (3, false),
+            "z" => (2, true),
             other => return Err(format!("invalid optimization level '{other}'")),
         };
         Ok(Self {
@@ -216,8 +201,11 @@ const PASSES: [Pass; 14] = [
     }),
     // `sccp` proves branches dead, which `instcombine` cannot, and leaves
     // behind `Copy` from a constant -- exactly the shape `instcombine`'s
-    // `ConstMap` follows.
-    ("sccp", |f, _| sccp::run(f)),
+    // `ConstMap` follows. `__builtin_constant_p` only settles positively
+    // (`Settle::Known`) inside the loop so `instcombine`/`libcall_fold` and
+    // later rounds can fold its operand first; negatives settle after the
+    // fixpoint in `optimize_function`.
+    ("sccp", |f, _| sccp::run_with_settle(f, Settle::Known)),
     // `instcombine` inside the loop rather than once before it, because it
     // derives constants SCCP structurally cannot (`x - x`, `x ^ x`), any of
     // which can make a branch condition constant and send SCCP round again.
@@ -659,7 +647,7 @@ pub fn optimize_module(
             simplify_before_inlining(func, types, &elsewhere);
         }
     }
-    inline::run(module, opt);
+    inline::run(module, types, opt);
 
     // Every pack should have been resolved by the splice above. One that
     // survives would be emitted as a call with its arguments missing, so say
@@ -673,7 +661,9 @@ pub fn optimize_module(
     // copies already are: nothing about it is an optimization a debugger
     // would miss. After inlining, which is what makes some lengths constant.
     for func in &mut module.functions {
-        memexpand::run(func, types);
+        if func.emit {
+            memexpand::run(func, types);
+        }
     }
 
     let report = if opt.optimizes() {
@@ -683,7 +673,9 @@ pub fn optimize_module(
         // object at a run-time offset even unoptimized.
         let sizes = ObjectSizes::build(module, types);
         for func in &mut module.functions {
-            objsize::run(func, types, &sizes, Scope::Unoptimized, Settle::Everything);
+            if func.emit {
+                objsize::run(func, types, &sizes, Scope::Unoptimized, Settle::Everything);
+            }
         }
         OptReport::default()
     };
@@ -816,6 +808,9 @@ fn optimize_functions(
     };
     let mut report = OptReport::default();
     for func in functions {
+        if !func.emit {
+            continue;
+        }
         let c = optimize_function(func, &ctx, max_iterations);
         if !c.converged() {
             report.unconverged.push(c);
@@ -829,11 +824,12 @@ fn optimize_functions(
 /// Optimize a single function by running `PASSES` until none changes it, or
 /// for `max_iterations` rounds.
 ///
-/// A `__builtin_object_size` whose object is still unknown when nothing
-/// changes any more is unknown for good, and is answered so -- `(size_t)-1`
-/// or 0 -- after which the passes run to a fixed point again: the answer is
-/// what lets `libcall_fold` turn a `_chk` call of an unknown size into the
-/// plain call, which may fold in turn.
+/// Deferred builtins (`__builtin_object_size` and `__builtin_constant_p`)
+/// answer only positively inside the fixpoint loop. Once nothing changes any
+/// more, remaining `__builtin_object_size` calls settle to `(size_t)-1` / `0`
+/// (followed by a rerun so `_chk` calls and `__builtin_constant_p` on their
+/// result can fold), and then remaining `__builtin_constant_p` calls settle to
+/// `0` (followed by a rerun to prune dead branches).
 fn optimize_function(func: &mut Function, ctx: &PassCtx, max_iterations: usize) -> Convergence {
     let mut c = Convergence {
         function: func.name.clone(),
@@ -844,6 +840,9 @@ fn optimize_function(func: &mut Function, ctx: &PassCtx, max_iterations: usize) 
     run_passes(func, ctx, max_iterations, &mut c);
     let scope = Scope::Optimizing(ctx.fold);
     if objsize::run(func, ctx.types, ctx.sizes, scope, Settle::Everything) {
+        run_passes(func, ctx, max_iterations, &mut c);
+    }
+    if sccp::run_with_settle(func, Settle::Everything) {
         run_passes(func, ctx, max_iterations, &mut c);
     }
     c
@@ -1162,6 +1161,59 @@ int f(void) { if (__builtin_setjmp(buf)) return 7; g(); return 0; }
         assert!(
             !o0.inlines_generally(),
             "-finline does not turn on inlining at -O0, as in GCC"
+        );
+    }
+
+    /// `__builtin_constant_p` must not settle negatively before `instcombine`
+    /// and `libcall_fold` have folded its operand (OPTS-3).
+    #[test]
+    fn constant_p_waits_for_instcombine_and_libcall_fold() {
+        let src = "typedef unsigned long size_t;\n\
+                   extern size_t strlen(const char *);\n\
+                   static inline __attribute__((always_inline)) int k(size_t n) {\n\
+                       return __builtin_constant_p(n);\n\
+                   }\n\
+                   int from_strlen(void) { return k(strlen(\"abc\")); }\n\
+                   int from_self_sub(int y) { return k((size_t)(y - y)); }\n";
+        let target = crate::target::Target::host();
+        let (mut module, types) =
+            crate::ir::linearize::test_linearize::linearize_source_with_types(src, &target);
+        let opt = Optimization::from_flag("2").unwrap();
+        optimize_module(&mut module, &types, opt, &target);
+        for name in ["from_strlen", "from_self_sub"] {
+            let f = module
+                .functions
+                .iter()
+                .find(|f| f.name == name)
+                .unwrap_or_else(|| panic!("missing function {name}"));
+            let ret_val = f
+                .blocks
+                .iter()
+                .flat_map(|b| &b.insns)
+                .find_map(|i| {
+                    (i.op == Opcode::Ret)
+                        .then(|| i.src.first().copied())
+                        .flatten()
+                })
+                .and_then(|p| f.const_val(p));
+            assert_eq!(ret_val, Some(1), "{name} should return 1:\n{f:?}");
+        }
+    }
+
+    /// Non-emitted inline bodies are skipped by the per-function optimizer
+    /// after inlining finishes (OPTS-11).
+    #[test]
+    fn non_emitted_functions_are_skipped_by_optimizer() {
+        let target = crate::target::Target::host();
+        let types = TypeTable::new(&target);
+        let mut module = module_with_a_constant_branch(&types);
+        module.functions[0].emit = false;
+        let blocks_before = module.functions[0].blocks.len();
+        optimize_functions(&mut module, &types, &target, MAX_ITERATIONS);
+        assert_eq!(
+            module.functions[0].blocks.len(),
+            blocks_before,
+            "non-emitted body should not run through optimize_functions"
         );
     }
 }

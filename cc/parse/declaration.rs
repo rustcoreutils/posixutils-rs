@@ -617,12 +617,41 @@ impl Parser<'_> {
                         }
                     }
                 }
-                Designator::Index(_) | Designator::IndexRange(..) => {
+                Designator::Index(idx) | Designator::IndexRange(_, idx) => {
                     if self.types.kind(current) != TypeKind::Array {
                         diag::error(pos, &gettext("array index in non-array initializer"));
                         return None;
                     }
-                    self.types.base_type(current)?
+                    let elem = self.types.base_type(current)?;
+                    if let Some(capacity) =
+                        self.types.array_extent(current).known().filter(|&n| n > 0)
+                    {
+                        if *idx >= capacity as i64 {
+                            diag::error_args(
+                                pos,
+                                "array index in initializer exceeds array bounds ({0} >= {1})",
+                                &[&idx.to_string(), &capacity.to_string()],
+                            );
+                            return None;
+                        }
+                    } else {
+                        let total = u64::try_from(*idx)
+                            .ok()
+                            .and_then(|i| i.checked_add(1))
+                            .and_then(|n| self.types.byte_size(elem).checked_mul(n));
+                        let max = self.types.max_object_bytes();
+                        if total.is_none_or(|t| t > max) {
+                            diag::error(
+                                pos,
+                                &format!(
+                                    "size of array is too large: it exceeds the maximum \
+                                     object size of {max} bytes"
+                                ),
+                            );
+                            return None;
+                        }
+                    }
+                    elem
                 }
                 // Only the parser writes one, and only for a member that is
                 // there.
@@ -632,38 +661,6 @@ impl Parser<'_> {
             };
         }
         Some(current)
-    }
-
-    /// Report an array designator that addresses past the end of its array.
-    ///
-    /// Only the outermost list is walked, and only when the bound is known: an
-    /// array sized *by* this initializer cannot overflow it, and a designator
-    /// inside a nested list addresses a different object than `typ`.
-    fn check_designator_bounds(&self, typ: TypeId, elements: &[InitElement]) {
-        if self.types.kind(typ) != TypeKind::Array {
-            return;
-        }
-        let Some(capacity) = self.types.array_extent(typ).known().filter(|&n| n > 0) else {
-            return;
-        };
-        for element in elements {
-            let Some(designator) = element.designators.first() else {
-                continue;
-            };
-            let end = match designator {
-                Designator::Index(i) => *i,
-                Designator::IndexRange(_, hi) => *hi,
-                Designator::Field(_) | Designator::Member(_) => continue,
-            };
-            if end >= capacity as i64 {
-                diag::error_args(
-                    element.value.pos,
-                    "array index in initializer exceeds array bounds ({0} >= {1})",
-                    &[&end.to_string(), &capacity.to_string()],
-                );
-                return;
-            }
-        }
     }
 
     /// Report an initializer list with more elements than the object it
@@ -681,12 +678,6 @@ impl Parser<'_> {
         let ExprKind::InitList { elements } = &init.kind else {
             return;
         };
-        // A designator's position can itself be out of range, and nothing
-        // checked that anywhere: `int a[4] = {[10] = 7};` compiled and wrote
-        // past the array. GCC rejects it. Ranges make it easy to write by
-        // accident, so the bound is checked here where the array's size is
-        // known.
-        self.check_designator_bounds(typ, elements);
 
         let message = match self.types.kind(typ) {
             // An absent or zero size is an array whose bound came from this
@@ -1309,6 +1300,8 @@ impl<'a> Parser<'a> {
                     tally.note_data_type(idents.get(name_id), pos);
                     let tag_start = self.pos;
                     self.last_tag_reference = false;
+                    let saved_sym_depth = self.symbols.depth();
+                    let saved_label_depth = self.local_labels.len();
                     let parsed = if name_id == crate::kw::ENUM {
                         self.parse_enum_specifier()
                     } else {
@@ -1327,6 +1320,7 @@ impl<'a> Parser<'a> {
                         // still parses: in `*(struct { char x[n]; } *)p` the
                         // cast is still a cast to a pointer.
                         Err(e) if ctx == SpecContext::TypeName => {
+                            self.restore_scope_depths(saved_sym_depth, saved_label_depth);
                             diag::error(e.pos, &e.message);
                             self.skip_failed_tag_specifier(tag_start);
                             Resolved::Id(self.types.int_id)
@@ -1669,25 +1663,24 @@ impl Parser<'_> {
         if levels == 0 {
             return Vec::new();
         }
-        let ulong = Some(self.types.ulong_id);
         let mut dims: Vec<Expr> = (0..levels as u32)
-            .map(|level| Expr {
-                kind: ExprKind::VmObjectExtent(Box::new(expr.clone()), level),
-                typ: ulong,
-                pos: expr.pos,
-                bitfield_bits: None,
+            .map(|level| {
+                Expr::typed(
+                    ExprKind::VmObjectExtent(Box::new(expr.clone()), level),
+                    self.types.ulong_id,
+                    expr.pos,
+                )
             })
             .collect();
         if !matches!(expr.kind, ExprKind::Ident(_)) {
             let first = dims.remove(0);
             dims.insert(
                 0,
-                Expr {
-                    kind: ExprKind::Comma(vec![expr.clone(), first]),
-                    typ: ulong,
-                    pos: expr.pos,
-                    bitfield_bits: None,
-                },
+                Expr::typed(
+                    ExprKind::Comma(vec![expr.clone(), first]),
+                    self.types.ulong_id,
+                    expr.pos,
+                ),
             );
         }
         dims
@@ -1701,11 +1694,12 @@ impl Parser<'_> {
         let levels = *self.vm_typedefs.get(&sym)?;
         Some(
             (0..levels)
-                .map(|level| Expr {
-                    kind: ExprKind::VmTypedefExtent(sym, level),
-                    typ: Some(self.types.ulong_id),
-                    pos: self.current_pos(),
-                    bitfield_bits: None,
+                .map(|level| {
+                    Expr::typed(
+                        ExprKind::VmTypedefExtent(sym, level),
+                        self.types.ulong_id,
+                        self.current_pos(),
+                    )
                 })
                 .collect(),
         )
@@ -1898,18 +1892,11 @@ impl Parser<'_> {
         // 6.2.7p3: an array of unknown size is compatible with a sized array
         // of the same element type -- the composite takes the known size. That
         // is how `extern int a[]; int a[3];` completes a declaration.
-        //
-        // "Unknown" is spelled two ways here, absent and zero, because the
-        // declarator paths do not agree on which; that also means a genuine
-        // `int a[0]` (the GNU zero-length array) is accepted against any size.
-        // Under-diagnosing that is the safe direction.
+        // A genuine GNU zero-length array (`Known(0)`) is a known size and is
+        // NOT compatible with `int a[5]`.
         if o.kind == TypeKind::Array && n.kind == TypeKind::Array {
-            let size_unknown = |extent| {
-                matches!(
-                    extent,
-                    ArrayExtent::Unknown | ArrayExtent::Variable | ArrayExtent::Known(0)
-                )
-            };
+            let size_unknown =
+                |extent| matches!(extent, ArrayExtent::Unknown | ArrayExtent::Variable);
             if size_unknown(o.extent) || size_unknown(n.extent) {
                 return match (o.base, n.base) {
                     (Some(a), Some(b)) => self.types.types_compatible(a, b),

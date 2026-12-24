@@ -1195,3 +1195,153 @@ fn test_incomplete_object_access_is_reported() {
         assert!(crate::diag::error_count() > before, "{body}: not reported");
     }
 }
+
+/// An `extern` / weak symbol's address may be NULL at run time, so `&w ? w : 7`
+/// must lower to a conditional branch and never speculate a load of `w`
+/// (LINX-2).
+#[test]
+fn test_weak_extern_is_not_speculated_in_ternary() {
+    let target = Target::host();
+    let src = "extern int w __attribute__((weak));\n\
+               extern int ext;\n\
+               int f(void) { return &w ? w : 7; }\n\
+               int g(int c) { return c ? ext : 7; }\n";
+    let module = linearize_source(src, &target);
+    for name in ["f", "g"] {
+        let func = module.functions.iter().find(|f| f.name == name).unwrap();
+        let selects = func
+            .blocks
+            .iter()
+            .flat_map(|b| &b.insns)
+            .filter(|i| i.op == Opcode::Select)
+            .count();
+        assert_eq!(selects, 0, "{name} speculated an extern/weak load");
+    }
+}
+
+/// Discarded and half reads of `volatile` complex and vector objects must emit
+/// volatile loads (LINX-5).
+#[test]
+fn test_volatile_complex_and_vector_loads_are_preserved() {
+    let target = Target::host();
+    let src = "typedef int v4 __attribute__((vector_size(16)));\n\
+               volatile double _Complex vz;\n\
+               volatile v4 vv;\n\
+               void read_z(void) { vz; }\n\
+               void read_real(void) { (void)__real__ vz; }\n\
+               void read_v(void) { vv; }\n\
+               void assign_z(void) { double _Complex t = vz; (void)t; }\n";
+    let module = linearize_source(src, &target);
+    for (name, min_loads) in [
+        ("read_z", 2),
+        ("read_real", 1),
+        ("read_v", 1),
+        ("assign_z", 2),
+    ] {
+        let func = module.functions.iter().find(|f| f.name == name).unwrap();
+        let vol_loads = func
+            .blocks
+            .iter()
+            .flat_map(|b| &b.insns)
+            .filter(|i| i.op == Opcode::Load && i.access().volatile)
+            .count();
+        assert!(
+            vol_loads >= min_loads,
+            "{name}: expected at least {min_loads} volatile loads, got {vol_loads}"
+        );
+    }
+}
+
+/// Assignment expressions for complex, vector, and large struct targets must
+/// detach their result into a temporary so sibling subexpressions mutating the
+/// target cannot overwrite the assignment's value (LINX-1).
+#[test]
+fn test_aggregate_assignment_result_is_detached() {
+    let target = Target::host();
+    let src = "typedef int v4 __attribute__((vector_size(16)));\n\
+               struct Big { long a, b, c; };\n\
+               static double _Complex z;\n\
+               static v4 v;\n\
+               static struct Big s;\n\
+               double _Complex bump_z(double _Complex *p);\n\
+               v4 bump_v(v4 *p);\n\
+               int bump_s(struct Big *p);\n\
+               void take_s(struct Big x, int y);\n\
+               double _Complex fz(double _Complex a) { return (z = a) + bump_z(&z); }\n\
+               v4 fv(v4 a) { return (v = a) + bump_v(&v); }\n\
+               void fs(struct Big a) { take_s((s = a), bump_s(&s)); }\n";
+    let module = linearize_source(src, &target);
+    for (name, prefix) in [
+        ("fz", "__cassign"),
+        ("fv", "__vassign"),
+        ("fs", "__sassign"),
+    ] {
+        let func = module.functions.iter().find(|f| f.name == name).unwrap();
+        assert!(
+            func.locals.keys().any(|k| k.starts_with(prefix)),
+            "{name} should materialize detached temp `{prefix}`"
+        );
+    }
+}
+
+/// Integer-to-pointer argument conversion in a prototyped call must sign-extend
+/// `int` to pointer width, matching assignment (LINX-8).
+#[test]
+fn test_int_to_pointer_call_arg_converts() {
+    let target = Target::host();
+    let src = "void *id(void *p);\n\
+               void *f(int x) { return id(x); }\n";
+    let module = linearize_source(src, &target);
+    let func = module.functions.iter().find(|f| f.name == "f").unwrap();
+    assert!(
+        func.blocks
+            .iter()
+            .flat_map(|b| &b.insns)
+            .any(|i| i.op == Opcode::Sext),
+        "passing int to void * must emit Sext"
+    );
+}
+
+/// Variably modified array extents must propagate through ternary, comma,
+/// assignment, statement expressions, and post-increment so `sizeof`,
+/// indexing, and pointer subtraction compute runtime sizes and evaluate side
+/// effects instead of falling back to 0 (LINX-3, PEXPR-5).
+#[test]
+fn test_vm_extents_propagate_through_general_expressions() {
+    let target = Target::host();
+    let src = "void g(void);\n\
+               int f(int n, int m, int c) {\n\
+                   int a[n][m], b[n][m];\n\
+                   int (*pv)[m] = a;\n\
+                   int s1 = (int)sizeof(*(c ? a : b));\n\
+                   int s2 = (int)sizeof(*(0, pv));\n\
+                   int s3 = (int)sizeof(*({ pv; }));\n\
+                   int s4 = (int)sizeof(*(pv = pv));\n\
+                   int s5 = (int)sizeof(*pv++);\n\
+                   int s6 = (int)sizeof(*(g(), pv));\n\
+                   int d = (int)(((c ? a : b) + 2) - a);\n\
+                   return (c ? a : b)[1][2] + (0, a)[2][1] + s1 + s2 + s3 + s4 + s5 + s6 + d;\n\
+               }\n";
+    let module = linearize_source(src, &target);
+    let func = module.functions.iter().find(|f| f.name == "f").unwrap();
+    // `sizeof(*(g(), pv))` must evaluate `g()`.
+    assert!(
+        func.blocks
+            .iter()
+            .flat_map(|b| &b.insns)
+            .any(|i| i.op == Opcode::Call),
+        "sizeof(*(g(), pv)) must emit call to g()"
+    );
+    // Pointer subtraction `((c ? a : b) + 2) - a` must divide by a runtime
+    // stride, never constant 0.
+    let div_by_zero = func
+        .blocks
+        .iter()
+        .flat_map(|b| &b.insns)
+        .filter(|i| i.op == Opcode::DivS)
+        .any(|i| {
+            func.get_pseudo(i.src[1])
+                .is_some_and(|p| matches!(p.kind, PseudoKind::Val(0)))
+        });
+    assert!(!div_by_zero, "VM pointer difference divided by stride 0");
+}

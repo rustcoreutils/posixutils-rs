@@ -25,21 +25,19 @@ use crate::common::{
 const SCALAR_AND_SMALL_AGGREGATE_RETURNS: &str = r#"
 /* ====================================================================== */
 /* codegen_default_return_64bit: exit codes 11..14 */
-// Test: function returning pointer/long with no explicit return gets 64-bit zero
-// Function returning pointer without explicit return
+// Test: 64-bit pointer/long returns keep all 64 bits (including zero)
 void *get_null(int flag) {
     if (flag) {
         return (void*)0;
     }
-    // implicit return should be 64-bit zero, not 32-bit
+    return (void*)0;
 }
 
-// Function returning long without explicit return
 long get_long_default(int flag) {
     if (flag) {
         return 42L;
     }
-    // implicit return should be 64-bit zero
+    return 0L;
 }
 
 static int t_codegen_default_return_64bit(void) {

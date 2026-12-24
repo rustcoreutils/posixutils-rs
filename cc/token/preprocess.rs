@@ -349,7 +349,7 @@ impl Macro {
                         MacroToken {
                             typ: token.typ,
                             value,
-                            whitespace: i > 0 && token.pos.whitespace,
+                            whitespace: i > 0 && token.pos.whitespace(),
                             spelling: token.spelling,
                         }
                     })
@@ -632,27 +632,11 @@ pub struct Preprocessor<'a> {
     /// `handle_directive`.
     preprocessed: bool,
 
-    /// Attribution established by the most recent `#line` or `# N "file"
-    /// flags` linemarker in each physical stream. See [`LineMarker`].
-    ///
-    /// Per stream, so that a `#line` in a file survives an `#include` in it:
-    /// the header's lines are its own, and when it ends the file's mapping is
-    /// still the one in force.
-    linemarkers: HashMap<u16, LineMarker>,
-
-    /// Position of the token currently being dispatched, before [`LineMarker`]
-    /// remapping. A linemarker's delta is measured from the physical line and
-    /// binds to the physical stream, so both have to survive the remap that is
-    /// applied to its own `#` token.
-    physical_line: u32,
-    physical_stream: u16,
     /// The one diagnostic stream every `##` result is attributed to.
     ///
-    /// `diag::init_stream` appends to a registry and returns its length as a
-    /// `u16`, so calling it per paste would grow the registry without bound and
-    /// wrap silently past 65535, colliding with *other* files' stream ids. A
-    /// translation unit does far more than 65535 pastes.
-    paste_stream: std::cell::Cell<Option<u16>>,
+    /// Keeping a single shared stream avoids growing the stream registry per
+    /// paste in macro-heavy translation units.
+    paste_stream: std::cell::Cell<Option<u32>>,
     /// How many more expansions may be spliced in before the pass gives up.
     /// Seeded once, at construction: the nested calls for an argument's own
     /// replacement and for an included file share it, since a runaway in
@@ -676,29 +660,6 @@ pub struct Preprocessor<'a> {
     /// The comments `-C` and `-CC` keep, which each included file is lexed
     /// for too.
     pub(super) comments: Comments,
-}
-
-/// Where a linemarker says the text after it really came from.
-///
-/// `c17 -E` writes `# N "file" flags` at every file transition, and POSIX
-/// c17, OPERANDS, makes that output a `.i` operand. Compiling one has to
-/// attribute diagnostics to the original file and line rather than to the
-/// position in the preprocessed text, which is what GCC does.
-///
-/// The mapping is applied by rewriting token positions rather than by
-/// consulting a side table at diagnostic time: `Position` already carries a
-/// stream and a line, so a rewritten token needs no further interpretation --
-/// `effective_position`, the include-chain note and the `-E` marker writer all
-/// keep working unchanged, and re-running `-E` over a `.i` re-emits markers
-/// naming the original source rather than the `.i` it is reading.
-#[derive(Debug, Clone)]
-struct LineMarker {
-    /// The stream the marker named.
-    target: u16,
-    /// Added to a physical line number to get the reported one.
-    delta: i64,
-    /// The file name it gave, which `__FILE__` reports.
-    name: Option<String>,
 }
 
 /// The payload prefix a marker uses when it carries a directive c17 does not
@@ -1336,9 +1297,6 @@ impl<'a> Preprocessor<'a> {
             current_search_pos: None,
             lexer_mode: LexerMode::C,
             preprocessed: false,
-            linemarkers: HashMap::new(),
-            physical_line: 0,
-            physical_stream: 0,
             expansion_budget: EXPANSION_BUDGET,
             paste_stream: std::cell::Cell::new(None),
             in_if_condition: false,
@@ -1623,7 +1581,7 @@ impl<'a> Preprocessor<'a> {
         // rather than the source's, as gcc's `-include` is -- and named from
         // it, `./inc.h` -- then `-I`, then the system paths.
         let source_dir = std::mem::replace(&mut self.current_dir, ".".to_string());
-        let found = self.find_include_file(path, false, false);
+        let found = self.find_include_file(Path::new(path), false, false);
         self.current_dir = source_dir;
         match found {
             Some((IncludeSource::File(found), pos)) => {
@@ -1753,7 +1711,7 @@ impl<'a> Preprocessor<'a> {
                 .into_iter()
                 .filter(|t| !matches!(t.typ, TokenType::StreamBegin | TokenType::StreamEnd))
                 .map(|mut t| {
-                    t.pos.newline = false;
+                    t.pos.set_newline(false);
                     t
                 })
                 .collect(),
@@ -1832,7 +1790,7 @@ impl<'a> Preprocessor<'a> {
     }
 
     /// The `<paste>` stream id, created once.
-    fn paste_stream(&self) -> u16 {
+    fn paste_stream(&self) -> u32 {
         match self.paste_stream.get() {
             Some(id) => id,
             None => {
@@ -1861,29 +1819,10 @@ impl<'a> Preprocessor<'a> {
         // A directive just handled, whose line's comments `-C` drops with it.
         let mut on_directive_line = false;
 
-        while let Some(mut token) = cursor.next_or_comment() {
-            // Attribute the token before anything looks at it, so that macro
-            // expansion, diagnostics and the `-E` marker writer all inherit
-            // the position a linemarker established. The physical position is
-            // kept because the next linemarker's delta is measured from it.
-            //
-            // Only for tokens read from the file. A token from an expansion
-            // already carries the invocation's position, remapped when the
-            // invoking token came through here, and `remap_pos` is not
-            // idempotent when a linemarker's target is its own origin -- which
-            // is what `# 100 "this-file.c"` produces -- so a second pass
-            // applies the delta twice. Letting an expansion token write
-            // `physical_line` is worse still: the next linemarker measures its
-            // delta from that already-remapped line.
-            if cursor.provenance() == Provenance::Main {
-                self.physical_line = token.pos.line;
-                self.physical_stream = token.pos.stream;
-                token.pos = self.remap_pos(token.pos);
-            }
-
+        while let Some(token) = cursor.next_or_comment() {
             if token.typ == TokenType::Comment {
                 // `-C`: a comment of the text, where it stands.
-                on_directive_line &= !token.pos.newline;
+                on_directive_line &= !token.pos.newline();
                 if !on_directive_line && !self.is_skipping() && !self.in_if_condition {
                     output.push(token);
                 }
@@ -1990,8 +1929,8 @@ impl<'a> Preprocessor<'a> {
                                 }
                                 cursor.push_expansion(
                                     expanded,
-                                    token.pos.whitespace,
-                                    token.pos.newline,
+                                    token.pos.whitespace(),
+                                    token.pos.newline(),
                                 );
                                 continue;
                             }
@@ -2038,10 +1977,10 @@ impl<'a> Preprocessor<'a> {
             let from_file = cursor.provenance() == Provenance::Main;
             match self.try_expand_macro(&name, &token, cursor, idents) {
                 Some(expanded) if self.charge_expansion(token.pos) => {
-                    cursor.push_expansion(expanded, token.pos.whitespace, token.pos.newline);
+                    cursor.push_expansion(expanded, token.pos.whitespace(), token.pos.newline());
                 }
                 _ => {
-                    let (whitespace, newline) = (token.pos.whitespace, token.pos.newline);
+                    let (whitespace, newline) = (token.pos.whitespace(), token.pos.newline());
                     if from_file {
                         cursor.unread(vec![token]);
                     } else {
@@ -2088,27 +2027,6 @@ impl<'a> Preprocessor<'a> {
         }
     }
 
-    /// Apply the active [`LineMarker`] to a position.
-    fn remap_pos(&self, pos: Position) -> Position {
-        match self.linemarkers.get(&pos.stream) {
-            Some(lm) => Position {
-                stream: lm.target,
-                line: (pos.line as i64 + lm.delta).max(0) as u32,
-                ..pos
-            },
-            None => pos,
-        }
-    }
-
-    /// The file name `__FILE__` reports for text in the current physical
-    /// stream: the one its last `#line` or linemarker named, else the file's.
-    fn presumed_file_name(&self) -> &str {
-        self.linemarkers
-            .get(&self.physical_stream)
-            .and_then(|lm| lm.name.as_deref())
-            .unwrap_or(&self.current_file)
-    }
-
     /// The string-literal payload a file-name macro expands to: `name`
     /// through `-fmacro-prefix-map`, spelled with its `"` and `\` escaped.
     /// Both `__FILE__` and `__BASE_FILE__` come here, so the two cannot be
@@ -2117,33 +2035,40 @@ impl<'a> Preprocessor<'a> {
         escape_c_string(&literal_payload(&self.macro_prefix_map.apply(name)))
     }
 
-    /// Establish that the physical line after the current directive is line
-    /// `line` of `name` (or of the file it already belongs to): what `#line`
-    /// (C17 6.10.4) and a `# N "file"` linemarker both mean.
+    /// Establish that the physical line after `directive_end` is line `line`
+    /// of `name` (or of the file currently in effect at `directive_end`): what
+    /// `#line` (C17 6.10.4) and a `# N "file"` linemarker both mean.
     ///
-    /// Returns the stream the text after the directive is attributed to.
-    fn set_line_marker(&mut self, line: u32, name: Option<String>, is_system: bool) -> u16 {
-        let origin = self.physical_stream;
-        let prior = self.linemarkers.get(&origin);
-        let (target, name) = match name {
-            Some(name) => (diag::find_or_add_stream(&name), Some(name)),
-            None => (
-                prior.map_or(origin, |lm| lm.target),
-                prior.and_then(|lm| lm.name.clone()),
-            ),
+    /// Positions remain immutable physical coordinates throughout preprocessing;
+    /// this appends a per-stream line-map entry consulted whenever a presumed
+    /// location is needed (diagnostics, `__LINE__`, `__FILE__`, `-E`, DWARF).
+    ///
+    /// Returns `(target_stream, next_physical_pos)`.
+    fn set_line_marker(
+        &mut self,
+        directive_end: Position,
+        line: u32,
+        name: Option<String>,
+        is_system: bool,
+    ) -> (u32, Position) {
+        let origin = directive_end.stream;
+        let target = match name {
+            Some(name) => diag::find_or_add_stream(&name),
+            None => diag::resolve_position(directive_end).0,
         };
-        diag::set_stream_system(target, is_system);
-        // The marker names the line of the text *after* it, so the delta is
-        // measured against the next physical line.
-        self.linemarkers.insert(
+        if target != origin {
+            diag::set_stream_system(target, is_system);
+        }
+        let next_phys_line = directive_end.line.saturating_add(1);
+        diag::add_line_map(
             origin,
-            LineMarker {
-                target,
-                delta: line as i64 - (self.physical_line as i64 + 1),
-                name,
-            },
+            next_phys_line,
+            target,
+            line,
+            is_system,
+            &self.current_file,
         );
-        target
+        (target, Position::new(origin, next_phys_line, 1))
     }
 
     /// For `-E`, which writes a line marker for it, put a change of file at
@@ -2166,7 +2091,7 @@ impl<'a> Preprocessor<'a> {
             return self.collect_to_eol(iter);
         }
         let mut tokens = Vec::new();
-        while iter.peek_or_comment().is_some_and(|t| !t.pos.newline) {
+        while iter.peek_or_comment().is_some_and(|t| !t.pos.newline()) {
             let Some(mut token) = iter.next_or_comment() else {
                 break;
             };
@@ -2180,7 +2105,7 @@ impl<'a> Preprocessor<'a> {
     fn collect_to_eol(&self, iter: &mut TokenCursor) -> Vec<Token> {
         let mut tokens = Vec::new();
         while let Some(token) = iter.peek() {
-            if token.pos.newline {
+            if token.pos.newline() {
                 break;
             }
             tokens.push(iter.next().unwrap());
@@ -2236,13 +2161,7 @@ impl<'a> Preprocessor<'a> {
             TokenValue::Ident(id) => idents.get_opt(*id).unwrap_or("").to_string(),
             TokenValue::Number(n) => n.clone(),
             TokenValue::String(s) => payload_text(s),
-            TokenValue::Special(code) => {
-                if *code < 256 {
-                    (*code as u8 as char).to_string()
-                } else {
-                    String::new()
-                }
-            }
+            TokenValue::Special(code) => crate::token::lexer::show_special(*code),
             _ => String::new(),
         }
     }
@@ -2256,7 +2175,7 @@ impl<'a> Preprocessor<'a> {
     ) -> Option<PackAction> {
         let mut toks = Vec::new();
         while let Some(tok) = iter.peek() {
-            if tok.pos.newline && !toks.is_empty() {
+            if tok.pos.newline() && !toks.is_empty() {
                 break;
             }
             let reduced = match &tok.value {
@@ -2493,26 +2412,6 @@ impl<'a, 'b> ExprEvaluator<'a, 'b> {
         false
     }
 
-    fn is_ident(&self, expected: &str) -> bool {
-        if let Some(tok) = self.current() {
-            if let TokenValue::Ident(id) = &tok.value {
-                if let Some(name) = self.idents.get_opt(*id) {
-                    return name == expected;
-                }
-            }
-        }
-        false
-    }
-
-    fn get_ident(&self) -> Option<String> {
-        if let Some(tok) = self.current() {
-            if let TokenValue::Ident(id) = &tok.value {
-                return self.idents.get_opt(*id).map(|s| s.to_string());
-            }
-        }
-        None
-    }
-
     // Operator precedence (lowest to highest):
     // ?: || && | ^ & ==/!= relational shift additive multiplicative unary
 
@@ -2532,8 +2431,8 @@ impl<'a, 'b> ExprEvaluator<'a, 'b> {
         if self.is_special(b':' as u32) {
             self.advance();
         } else {
-            let pos = self.current().map(|t| t.pos).unwrap_or_default();
-            diag::error(pos, &gettext("expected ':' in conditional expression"));
+            let pos = self.here();
+            self.err(pos, &gettext("expected ':' in conditional expression"));
         }
         let false_val = self.expr_ternary_arm(!cond.is_true());
         let (t, f, unsigned) = PpValue::promote(true_val, false_val);
@@ -2792,29 +2691,9 @@ impl<'a, 'b> ExprEvaluator<'a, 'b> {
     }
 
     fn expr_primary(&mut self) -> PpValue {
-        // Handle defined(X) or defined X
-        if self.is_ident("defined") {
-            self.advance();
-            return PpValue::signed(self.eval_defined() as i128);
-        }
-
-        // Handle __has_attribute(X)
-        if self.is_ident("__has_attribute") {
-            self.advance();
-            return PpValue::signed(self.eval_has_attribute() as i128);
-        }
-
-        // Handle __has_builtin(X)
-        if self.is_ident("__has_builtin") {
-            self.advance();
-            return PpValue::signed(self.eval_has_builtin_expr() as i128);
-        }
-
-        // Handle __has_feature(X) and __has_extension(X)
-        if self.is_ident("__has_feature") || self.is_ident("__has_extension") {
-            self.advance();
-            return PpValue::signed(self.eval_has_feature() as i128);
-        }
+        // `defined`, `__has_attribute`, `__has_builtin`, `__has_feature`,
+        // `__has_extension`, `__has_include`, and `__has_include_next` are
+        // evaluated to `0`/`1` before `ExprEvaluator` runs.
 
         // Handle parenthesized expression
         if self.is_special(b'(' as u32) {
@@ -2944,110 +2823,6 @@ impl<'a, 'b> ExprEvaluator<'a, 'b> {
             val = (val << 8) | b as u32;
         }
         PpValue::signed(val as i32 as i128)
-    }
-
-    fn eval_defined(&mut self) -> i64 {
-        // defined(X) or defined X
-        let mut need_paren = false;
-        if self.is_special(b'(' as u32) {
-            self.advance();
-            need_paren = true;
-        }
-
-        let result = if let Some(name) = self.get_ident() {
-            self.advance();
-            if self.pp.is_defined(&name) {
-                1
-            } else {
-                0
-            }
-        } else {
-            0
-        };
-
-        if need_paren && self.is_special(b')' as u32) {
-            self.advance();
-        }
-
-        result
-    }
-
-    /// Get the identifier argument from a __has_* expression: __has_*(ident)
-    fn get_has_arg(&mut self) -> Option<String> {
-        if !self.is_special(b'(' as u32) {
-            return None;
-        }
-        self.advance(); // consume '('
-
-        let name = self.get_ident();
-        if name.is_some() {
-            self.advance(); // consume identifier
-        }
-
-        if self.is_special(b')' as u32) {
-            self.advance(); // consume ')'
-        }
-
-        name
-    }
-
-    /// Evaluate __has_attribute(X)
-    fn eval_has_attribute(&mut self) -> i64 {
-        let name = match self.get_has_arg() {
-            Some(n) => n,
-            None => return 0,
-        };
-
-        self.idents
-            .lookup(&name)
-            .map_or(0, |id| crate::kw::has_attribute(id, self.pp.target.arch))
-    }
-
-    /// Evaluate __has_builtin(X)
-    fn eval_has_builtin_expr(&mut self) -> i64 {
-        let name = match self.get_has_arg() {
-            Some(n) => n,
-            None => return 0,
-        };
-
-        // Use centralized builtin registry
-        if crate::builtins::is_builtin(name.as_str())
-            && crate::builtins::available_on(name.as_str(), self.pp.target)
-        {
-            1
-        } else {
-            0
-        }
-    }
-
-    /// Evaluate __has_feature(X) and __has_extension(X)
-    fn eval_has_feature(&mut self) -> i64 {
-        let name = match self.get_has_arg() {
-            Some(n) => n,
-            None => return 0,
-        };
-
-        // Return 1 for features/extensions we implement
-        let supported = matches!(
-            name.as_str(),
-            // GNU extensions
-            "statement_expressions" | // GNU ({ }) extension
-            "statement_expressions_in_macros" |
-            "gnu_asm" |
-            // C11 features
-            "c_atomic" |
-            "c_static_assert" |
-            "c_alignas" |
-            "c_alignof" |
-            "c_thread_local" |
-            "c_generic_selections"
-        );
-
-        if supported {
-            1
-        } else {
-            0
-        }
     }
 
     /// Parse an integer preprocessing token into a `PpValue`.
@@ -3583,6 +3358,10 @@ pub fn preprocess_collecting(
     pp.preprocess_only = config.preprocess_only;
     pp.keep_definitions = config.keep_definitions;
 
+    if let Some(first) = tokens.first() {
+        diag::reset_line_map(first.pos.stream);
+    }
+
     let output = pp.preprocess_unit(tokens, config.imacros, config.pre_includes, idents);
 
     let outcome = PreprocessOutcome {
@@ -3642,7 +3421,7 @@ pub fn preprocess_asm_collecting(
     idents: &mut IdentTable,
     filename: &str,
     config: &PreprocessConfig<'_>,
-) -> (Vec<Token>, PreprocessOutcome, u16) {
+) -> (Vec<Token>, PreprocessOutcome, u32) {
     let stream_id = diag::init_stream(filename);
     let tokens = Tokenizer::new_with_mode(content, stream_id, idents, LexerMode::Assembly)
         .keeping_comments(config.comments.lexed())

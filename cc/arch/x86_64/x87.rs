@@ -458,6 +458,21 @@ impl X86_64CodeGen {
         else {
             return;
         };
+        // Copy the 8-byte significand first while R10 is free for global
+        // addressing, then combine the sign/exponent word in R10.
+        let x_addr = self.get_x87_mem_addr_via(x, Reg::R10);
+        self.push_lir(X86Inst::Mov {
+            size: OperandSize::B64,
+            src: GpOperand::Mem(x_addr),
+            dst: GpOperand::Reg(Reg::R11),
+        });
+        let dst_addr = self.get_x87_mem_addr_via(target, Reg::R10);
+        self.push_lir(X86Inst::Mov {
+            size: OperandSize::B64,
+            src: GpOperand::Reg(Reg::R11),
+            dst: GpOperand::Mem(dst_addr),
+        });
+
         self.emit_x87_sign_word_load(y, Reg::R11);
         self.push_lir(X86Inst::And {
             size: OperandSize::B32,
@@ -474,19 +489,6 @@ impl X86_64CodeGen {
             size: OperandSize::B32,
             src: GpOperand::Reg(Reg::R11),
             dst: Reg::R10,
-        });
-
-        let x_addr = self.get_x87_mem_addr(x);
-        self.push_lir(X86Inst::Mov {
-            size: OperandSize::B64,
-            src: GpOperand::Mem(x_addr),
-            dst: GpOperand::Reg(Reg::R11),
-        });
-        let dst_addr = self.get_x87_mem_addr(target);
-        self.push_lir(X86Inst::Mov {
-            size: OperandSize::B64,
-            src: GpOperand::Reg(Reg::R11),
-            dst: GpOperand::Mem(dst_addr),
         });
         let dst_word = self.x87_sign_word_addr(target, Reg::R11);
         self.push_lir(X86Inst::Mov {
@@ -713,6 +715,10 @@ impl X86_64CodeGen {
     }
 
     pub(super) fn get_x87_mem_addr(&mut self, pseudo: PseudoId) -> MemAddr {
+        self.get_x87_mem_addr_via(pseudo, Reg::R11)
+    }
+
+    pub(super) fn get_x87_mem_addr_via(&mut self, pseudo: PseudoId, scratch: Reg) -> MemAddr {
         let loc = self.get_location(pseudo);
         match loc {
             Loc::Stack(offset) => self.stack_mem(offset),
@@ -720,14 +726,7 @@ impl X86_64CodeGen {
                 base: Reg::Rbp,
                 offset,
             },
-            Loc::Global(name) => {
-                // For global long doubles, use RIP-relative addressing
-                MemAddr::RipRelative(crate::arch::lir::Symbol {
-                    name,
-                    is_local: false,
-                    is_extern: false,
-                })
-            }
+            Loc::Global(name) => self.global_mem(&name, 0, scratch),
             Loc::Reg(r) => {
                 // Pointer to long double in a register
                 MemAddr::BaseOffset { base: r, offset: 0 }
@@ -918,10 +917,17 @@ impl X86_64CodeGen {
 
     /// Emit integer to long double conversion.
     ///
-    /// Pattern:
-    ///   movl   %src, temp(%rbp)    ; store integer to memory (if in register)
-    ///   fildl  temp(%rbp)          ; load as int, convert to x87 extended
-    ///   fstpt  dst(%rbp)           ; store as long double
+    /// Convert a signed or unsigned integer (`SCvtF`/`UCvtF`) to x87 80-bit
+    /// `long double` (X86-4).
+    ///
+    /// - Signed 8/16/32-bit: sign-extend to 32-bit in `%r10`, spill to scratch,
+    ///   `fildl`.
+    /// - Signed 64-bit: move to `%r10`, spill to scratch, `fildq`.
+    /// - Unsigned 8/16/32-bit: zero-extend to 64-bit in `%r10`, spill 64-bit
+    ///   to scratch, `fildq` (exact, non-negative).
+    /// - Unsigned 64-bit: move to `%r10`, spill to scratch, `fildq`; if bit 63
+    ///   was set (`testq %r10, %r10; jge done`), add exact `2^64` (IEEE-754
+    ///   binary32 `0x5f800000` via `flds; faddp`).
     pub(super) fn emit_x87_int_to_float(&mut self, insn: &Instruction) {
         let src = match insn.src.first() {
             Some(&s) => s,
@@ -932,70 +938,112 @@ impl X86_64CodeGen {
             None => return,
         };
 
-        let src_size = insn.src_size.max(Bits::new(32));
-        let src_loc = self.get_location(src);
+        let is_unsigned = insn.op == Opcode::UCvtF;
+        let src_bits = insn.src_size;
+        let temp_addr = self.x87_scratch_addr();
 
-        // We need the integer in memory for fild. If it's in a register, store it first.
-        let src_addr = match &src_loc {
-            Loc::Stack(offset) => self.stack_mem(*offset),
-            Loc::IncomingArg(offset) => MemAddr::BaseOffset {
-                base: Reg::Rbp,
-                offset: *offset,
-            },
-            Loc::Reg(r) => {
-                // Integer is in a register - store to a temp location first
-                // Use a scratch stack location (reuse destination if it's on stack)
-                let dst_loc = self.get_location(target);
-                let temp_addr = if let Loc::Stack(offset) = &dst_loc {
-                    // Use the bottom part of the destination (which is 16 bytes)
-                    self.stack_mem(*offset)
-                } else {
-                    // Use a fixed scratch location after callee-saved area
-                    self.x87_scratch_addr()
-                };
+        // Load source into R10 through `emit_move` (handles TLS/GOT/immediates).
+        self.emit_move(src, Reg::R10, src_bits);
 
-                let op_size = if src_size <= Bits::new(32) {
-                    OperandSize::B32
-                } else {
-                    OperandSize::B64
-                };
+        if is_unsigned {
+            match src_bits.get() {
+                0..=8 => {
+                    self.push_lir(X86Inst::Movzx {
+                        src_size: OperandSize::B8,
+                        dst_size: OperandSize::B32,
+                        src: GpOperand::Reg(Reg::R10),
+                        dst: Reg::R10,
+                    });
+                }
+                9..=16 => {
+                    self.push_lir(X86Inst::Movzx {
+                        src_size: OperandSize::B16,
+                        dst_size: OperandSize::B32,
+                        src: GpOperand::Reg(Reg::R10),
+                        dst: Reg::R10,
+                    });
+                }
+                17..=32 => {
+                    // Explicit 32-bit mov clears upper 32 bits even when
+                    // `emit_move` elided a self-move.
+                    self.push_lir(X86Inst::Mov {
+                        size: OperandSize::B32,
+                        src: GpOperand::Reg(Reg::R10),
+                        dst: GpOperand::Reg(Reg::R10),
+                    });
+                }
+                _ => {}
+            }
+            self.push_lir(X86Inst::Mov {
+                size: OperandSize::B64,
+                src: GpOperand::Reg(Reg::R10),
+                dst: GpOperand::Mem(temp_addr.clone()),
+            });
+            self.push_lir(X86Inst::X87LoadInt64 {
+                addr: temp_addr.clone(),
+            });
+            if src_bits > Bits::new(32) {
+                // `fildq` interpreted `%r10` as signed; when bit 63 is set,
+                // add exact 2^64 (`0x5f800000` in binary32) to recover the
+                // exact unsigned value in x87 64-bit significand precision.
+                const TWO_POW_64_F32_BITS: i64 = 0x5f80_0000;
+                let uid = self.unique_label_counter;
+                self.unique_label_counter += 1;
+                let done_label = Label::internal("u64_to_x87_done", uid);
+
+                self.push_lir(X86Inst::Test {
+                    size: OperandSize::B64,
+                    src: GpOperand::Reg(Reg::R10),
+                    dst: GpOperand::Reg(Reg::R10),
+                });
+                self.push_lir(X86Inst::Jcc {
+                    cc: CondCode::Sge,
+                    target: done_label.clone(),
+                });
                 self.push_lir(X86Inst::Mov {
-                    size: op_size,
-                    src: GpOperand::Reg(*r),
+                    size: OperandSize::B32,
+                    src: GpOperand::Imm(TWO_POW_64_F32_BITS),
                     dst: GpOperand::Mem(temp_addr.clone()),
                 });
-                temp_addr
+                self.push_lir(X86Inst::X87LoadFloat { addr: temp_addr });
+                self.push_lir(X86Inst::X87BinOp { op: X87BinOp::Add });
+                self.push_lir(X86Inst::Directive(Directive::BlockLabel(done_label)));
             }
-            Loc::Imm(val) => {
-                // Immediate - store to temp location after callee-saved area
-                let temp_addr = self.x87_scratch_addr();
-                let width = if src_size <= Bits::new(32) {
-                    Bits::new(32)
-                } else {
-                    Bits::new(64)
-                };
-                self.store_imm(*val, width, temp_addr.clone(), Reg::R10);
-                temp_addr
-            }
-            Loc::Global(name) => MemAddr::RipRelative(crate::arch::lir::Symbol {
-                name: name.clone(),
-                is_local: false,
-                is_extern: false,
-            }),
-            _ => {
-                // Fallback - should not happen
-                MemAddr::BaseOffset {
-                    base: Reg::Rbp,
-                    offset: 0,
-                }
-            }
-        };
-
-        // Load integer with fildl/fildq - converts to x87 extended precision
-        if src_size <= Bits::new(32) {
-            self.push_lir(X86Inst::X87LoadInt32 { addr: src_addr });
         } else {
-            self.push_lir(X86Inst::X87LoadInt64 { addr: src_addr });
+            match src_bits.get() {
+                0..=8 => {
+                    self.push_lir(X86Inst::Movsx {
+                        src_size: OperandSize::B8,
+                        dst_size: OperandSize::B32,
+                        src: GpOperand::Reg(Reg::R10),
+                        dst: Reg::R10,
+                    });
+                }
+                9..=16 => {
+                    self.push_lir(X86Inst::Movsx {
+                        src_size: OperandSize::B16,
+                        dst_size: OperandSize::B32,
+                        src: GpOperand::Reg(Reg::R10),
+                        dst: Reg::R10,
+                    });
+                }
+                _ => {}
+            }
+            if src_bits <= Bits::new(32) {
+                self.push_lir(X86Inst::Mov {
+                    size: OperandSize::B32,
+                    src: GpOperand::Reg(Reg::R10),
+                    dst: GpOperand::Mem(temp_addr.clone()),
+                });
+                self.push_lir(X86Inst::X87LoadInt32 { addr: temp_addr });
+            } else {
+                self.push_lir(X86Inst::Mov {
+                    size: OperandSize::B64,
+                    src: GpOperand::Reg(Reg::R10),
+                    dst: GpOperand::Mem(temp_addr.clone()),
+                });
+                self.push_lir(X86Inst::X87LoadInt64 { addr: temp_addr });
+            }
         }
 
         // Store as long double
@@ -1291,5 +1339,75 @@ mod tests {
                 "{bits} bits, signed {signed}"
             );
         }
+    }
+
+    /// Unsigned 32-bit and 64-bit conversions to `long double` must not treat
+    /// high-bit values as negative (`fildl` / bare `fildq`) (X86-4).
+    #[test]
+    fn unsigned_to_long_double_uses_unsigned_x87_sequences() {
+        let asm = crate::test_compile::asm_for(
+            "x86_4_uld.c",
+            "long double from_u32(unsigned x) { return x; }\n\
+             long double from_u64(unsigned long long x) { return x; }\n",
+            &["--target=x86_64-linux-gnu", "-O2"],
+        );
+        assert!(
+            asm.contains("fildq") && !asm.contains("fildl"),
+            "unsigned int/u64 to long double should use fildq, not fildl:\n{asm}"
+        );
+        assert!(
+            asm.contains("faddp"),
+            "unsigned 64-bit to long double must add 2^64 when bit 63 is set:\n{asm}"
+        );
+    }
+
+    /// `_Thread_local __int128` loads and stores must use TLS addressing,
+    /// never RIP-relative `t128(%rip)` (X86-3).
+    #[test]
+    fn tls_int128_uses_tls_addressing() {
+        let asm = crate::test_compile::asm_for(
+            "x86_3_tls128.c",
+            "_Thread_local __int128 t128 = 7;\n\
+             void set128(__int128 v) { t128 = v; }\n\
+             __int128 get128(void) { return t128; }\n",
+            &["--target=x86_64-linux-gnu", "-O2"],
+        );
+        assert!(
+            !asm.contains("t128(%rip)"),
+            "TLS __int128 must not use RIP-relative addressing:\n{asm}"
+        );
+        assert!(
+            asm.contains("@TPOFF") || asm.contains("@GOTTPOFF") || asm.contains("@TLSDESC"),
+            "TLS __int128 must emit TLS relocation:\n{asm}"
+        );
+    }
+
+    /// `va_start(*p, n)` when `p` is spilled must dereference the spilled
+    /// pointer via `va_list_base` instead of writing `gp_offset` at `offset(%rbp)`
+    /// or clobbering `%rax` (X86-2).
+    #[test]
+    fn va_start_on_spilled_pointer_dereferences_slot() {
+        let asm = crate::test_compile::asm_for(
+            "x86_2_vastart.c",
+            "typedef __builtin_va_list va_list;\n\
+             int ext(int);\n\
+             int f(va_list *p, int n, ...) {\n\
+               int a=ext(n), b=ext(a), c=ext(b), d=ext(c),\n\
+                   e=ext(d), f_=ext(e), g=ext(f_), h=ext(g);\n\
+               __builtin_va_start(*p, n);\n\
+               int y = __builtin_va_arg(*p, int);\n\
+               __builtin_va_end(*p);\n\
+               return y + a + b + c + d + e + f_ + g + h;\n\
+             }\n",
+            &["--target=x86_64-linux-gnu", "-O2"],
+        );
+        assert!(
+            !asm.contains("movl $16, 8(%rbp)"),
+            "va_start must not overwrite the saved return address at 8(%rbp):\n{asm}"
+        );
+        assert!(
+            asm.contains("movl $16, (%r11)") || asm.contains("movl $16, 0(%r11)"),
+            "va_start on spilled va_list* should write gp_offset through (%r11):\n{asm}"
+        );
     }
 }

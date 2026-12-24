@@ -236,12 +236,7 @@ impl<'a> super::linearize::Linearizer<'a> {
                 // so the name is still a reference to one defined elsewhere --
                 // or, made an alias, here -- with this declaration's
                 // attributes.
-                if !self
-                    .module
-                    .functions
-                    .iter()
-                    .any(|f| f.name == name && f.emit)
-                {
+                if !self.module.has_emitted_function(&name) {
                     self.module
                         .set_declared_symbol_attrs(&name, declarator.symbol_attrs.clone());
                     if declarator.fn_effect != crate::parse::ast::MemEffect::Unknown {
@@ -266,7 +261,7 @@ impl<'a> super::linearize::Linearizer<'a> {
             // `extern int i3 = 3;` in 6.9.2p4), defined below like any other.
             if storage_class.contains(TypeModifiers::EXTERN) && declarator.init.is_none() {
                 // Check if this symbol is already defined in globals
-                if self.module.globals.iter().any(|g| g.name == name) {
+                if self.module.has_global(&name) {
                     // An attribute on a declaration after the definition is
                     // still the object's, as in gcc.
                     self.module
@@ -452,10 +447,7 @@ impl<'a> super::linearize::Linearizer<'a> {
             init,
             Initializer::SymAddr(_) | Initializer::SymAddrOffset(..)
         );
-        if is_address
-            && self.types.is_integer(typ)
-            && self.types.value_bits(typ) < Bits::new(self.target.pointer_width)
-        {
+        if is_address && !self.can_hold_address(typ) {
             self.reject_initializer(expr);
             return Initializer::None;
         }
@@ -588,7 +580,7 @@ impl<'a> super::linearize::Linearizer<'a> {
                 operand,
             } => {
                 // Try to compute the address as symbol + offset
-                if let Some((name, offset)) = self.eval_static_address(operand) {
+                if let Some((name, offset)) = self.eval_static_lvalue_address(operand) {
                     if offset == 0 {
                         Initializer::SymAddr(name)
                     } else {
@@ -624,8 +616,14 @@ impl<'a> super::linearize::Linearizer<'a> {
                 }
             }
 
-            // Cast expression - evaluate the inner expression
-            ExprKind::Cast { expr: inner, .. } => self.ast_init_in_native_order(inner, typ),
+            // Cast expression: evaluate the inner expression at `cast_type` so
+            // narrowing casts like `(unsigned int)(unsigned long)&x` or
+            // `(char)(long)&x` reject relocatable addresses rather than
+            // stripping the cast.
+            ExprKind::Cast {
+                expr: inner,
+                cast_type,
+            } => self.ast_init_in_native_order(inner, *cast_type),
 
             // Initializer list for arrays/structs
             ExprKind::InitList { elements } => self.ast_init_list_to_ir(elements, typ),
@@ -635,8 +633,9 @@ impl<'a> super::linearize::Linearizer<'a> {
                 typ: cl_type,
                 elements,
             } => {
-                // Check if compound literal type matches target type
-                if *cl_type == typ {
+                // Check if compound literal type matches target type (ignoring
+                // top-level qualifiers such as `const struct S`).
+                if *cl_type == typ || self.types.types_compatible(*cl_type, typ) {
                     // Direct value - treat like InitList
                     self.ast_init_list_to_ir(elements, typ)
                 } else if self.types.kind(typ) == TypeKind::Pointer {
@@ -702,60 +701,38 @@ impl<'a> super::linearize::Linearizer<'a> {
                 left,
                 right,
             } => {
-                // C17 6.6 does not list it, but the difference of two addresses
-                // *into the same object* is a link-time constant and gcc folds
-                // it: `&a[2] - &a[0]` and `(char *)&s.b - (char *)&s.a` are
-                // ordinary idioms, and both were rejected here. Across two
-                // objects the distance is not known until they are laid out, so
-                // that stays a diagnostic -- which is what requiring one symbol
-                // on both sides enforces, matching gcc on `&a[0] - &b[0]`.
+                // Pure difference of two addresses into the same object.
                 if *op == BinaryOp::Sub {
-                    if let Some(diff) = self.static_address_difference(left, right) {
+                    if let Some(diff) = self.pure_static_address_difference(left, right) {
                         return Initializer::Int(diff);
                     }
                 }
 
-                // Try pointer/array + int or int + pointer/array → symbol address with offset
-                let is_ptr_or_array =
-                    |t: TypeId| matches!(self.types.kind(t), TypeKind::Pointer | TypeKind::Array);
-                // Which side is an *address*, not which side has a pointer
-                // type: `(unsigned long)&_text - 0x10000000L` is a relocation
-                // at an integer type, and asking the type alone rejected every
-                // one of them. The scale below still comes from the type, so
-                // an integer-typed address counts bytes and a pointer counts
-                // elements, which is what each means.
-                let _ = is_ptr_or_array;
+                // Which side is an *address* value (not a pointer variable read
+                // or scalar lvalue).
                 let (ptr_expr, int_expr, is_sub) = if self.is_address_valued(left) {
                     (left.as_ref(), right.as_ref(), *op == BinaryOp::Sub)
                 } else if self.is_address_valued(right) && *op == BinaryOp::Add {
                     (right.as_ref(), left.as_ref(), false)
                 } else {
-                    // Neither operand names a symbol, so this is ordinary
-                    // arithmetic that happens to use `+` or `-` -- except that
-                    // one of its leaves may still be the difference of two
-                    // addresses into one object, which is a constant although
-                    // neither address is.
-                    if let Some(val) = self.eval_const_with_address_difference(expr) {
+                    if let Some(val) = self.eval_const_init_expr(expr) {
                         return Initializer::Int(val);
                     }
                     self.reject_initializer(expr);
                     return Initializer::None;
                 };
 
-                // Evaluate the pointer side as a static address
-                if let Some((name, base_off)) = self.eval_static_address(ptr_expr) {
-                    // Evaluate the integer side as a constant
+                // Evaluate the pointer side as a static rvalue address.
+                if let Some((name, base_off)) = self.eval_static_rvalue_address(ptr_expr) {
                     if let Some(int_val) = self.eval_const_init_expr(int_expr) {
-                        // Get the pointee size for pointer arithmetic scaling
-                        let pointee_size = ptr_expr
-                            .typ
-                            .and_then(|t| self.types.arithmetic_pointee(t))
-                            .map(|t| self.types.byte_size(t).to_i64())
-                            .unwrap_or(1);
-                        let byte_offset = if is_sub {
-                            base_off - int_val as i64 * pointee_size
-                        } else {
-                            base_off + int_val as i64 * pointee_size
+                        let Some(byte_offset) =
+                            self.checked_ptr_byte_offset(ptr_expr, base_off, int_val, is_sub)
+                        else {
+                            error(
+                                self.expr_pos(expr),
+                                "overflow in pointer arithmetic initializer",
+                            );
+                            return Initializer::None;
                         };
                         if byte_offset == 0 {
                             Initializer::SymAddr(name)
@@ -807,127 +784,24 @@ impl<'a> super::linearize::Linearizer<'a> {
                 Initializer::None
             }
 
-            // Other constant expressions
-            // Try to evaluate as integer or float constant expression
+            // Other constant expressions: fold as integer constant or as a
+            // static *rvalue* address (decaying array/function member, etc.).
+            // Never take the address of a non-decaying lvalue such as `s.b`,
+            // `arr[2]`, or `t.p`.
             _ => {
-                // An arithmetic object folded above, at its own type.
                 if let Some(val) = self.eval_const_init_expr(expr) {
                     Initializer::Int(val)
-                } else if let Some((name, offset)) = self.eval_static_address(expr) {
-                    // Try as a static address (e.g., &global.field->subfield chains)
+                } else if let Some((name, offset)) = self.eval_static_rvalue_address(expr) {
                     if offset != 0 {
                         Initializer::SymAddrOffset(name, offset)
                     } else {
                         Initializer::SymAddr(name)
                     }
                 } else {
-                    // Hard error for non-empty expressions we can't evaluate
                     self.reject_initializer(expr);
                     Initializer::None
                 }
             }
-        }
-    }
-
-    /// The constant difference of two addresses into one object, in whatever
-    /// units the subtraction is written in.
-    ///
-    /// `ptr - ptr` counts elements (6.5.6p9) and so divides by the pointee
-    /// size; a subtraction of two addresses already cast to an integer type
-    /// counts bytes and does not. Both sides must resolve to the *same* symbol,
-    /// which is what keeps the cross-object form a diagnostic.
-    /// A constant whose leaves may include the difference of two addresses
-    /// into the same object.
-    ///
-    /// `(int)((void *)&v.p[1] - (void *)&v) + 1U` is an address constant by
-    /// C17 6.6p9, and its value is known at translation time although neither
-    /// address is. The ordinary constant evaluator stops at the subtraction,
-    /// because an address is not a constant to it; this walks the arithmetic
-    /// around one so the whole expression folds.
-    pub(crate) fn eval_const_with_address_difference(&mut self, expr: &Expr) -> Option<i128> {
-        if let Some(v) = self.eval_const_init_expr(expr) {
-            return Some(v);
-        }
-        match &expr.kind {
-            ExprKind::Cast { expr: inner, .. } => self.eval_const_with_address_difference(inner),
-            ExprKind::Binary { op, left, right } => {
-                if *op == BinaryOp::Sub {
-                    if let Some(diff) = self.static_address_difference(left, right) {
-                        return Some(diff);
-                    }
-                }
-                let l = self.eval_const_with_address_difference(left)?;
-                let r = self.eval_const_with_address_difference(right)?;
-                match op {
-                    BinaryOp::Add => l.checked_add(r),
-                    BinaryOp::Sub => l.checked_sub(r),
-                    BinaryOp::Mul => l.checked_mul(r),
-                    BinaryOp::Div if r != 0 => l.checked_div(r),
-                    _ => None,
-                }
-            }
-            _ => None,
-        }
-    }
-
-    fn static_address_difference(&mut self, left: &Expr, right: &Expr) -> Option<i128> {
-        let (lname, loff) = self.static_address_operand(left)?;
-        let (rname, roff) = self.static_address_operand(right)?;
-        if lname != rname {
-            return None;
-        }
-        let bytes = loff - roff;
-
-        // Scaled only when this really is a pointer difference. A cast to an
-        // integer type makes it ordinary arithmetic on two byte addresses.
-        let is_ptr = |t: Option<TypeId>| {
-            t.is_some_and(|t| matches!(self.types.kind(t), TypeKind::Pointer | TypeKind::Array))
-        };
-        if !is_ptr(left.typ) || !is_ptr(right.typ) {
-            return Some(bytes as i128);
-        }
-        // `void *` has no element size, and C makes the difference of two
-        // `void *` a byte count -- which gcc accepts and glibc relies on.
-        // Filtering a zero size out and giving up left
-        // `(void *)&v.p[0] - (void *)&v` unfoldable.
-        let elem = left
-            .typ
-            .and_then(|t| self.types.arithmetic_pointee(t))
-            .map(|t| self.types.byte_size(t).to_i64())
-            .unwrap_or(1)
-            .max(1);
-        Some((bytes / elem) as i128)
-    }
-
-    /// An operand of [`Self::static_address_difference`], resolved to the
-    /// symbol it addresses and a byte offset into it.
-    ///
-    /// Deliberately narrower than [`Self::eval_static_address`], which answers
-    /// for a bare `Ident` because its caller has already seen the `&`. Reaching
-    /// it directly from a subtraction would fold `int v, w; long d = v - w;` to
-    /// zero -- reading two variables, which is no kind of constant. So only an
-    /// expression that is *shaped* like an address qualifies: an `&`, an array
-    /// designator decaying to its first element, pointer arithmetic over one of
-    /// those, or any of them behind casts.
-    pub(crate) fn static_address_operand(&mut self, expr: &Expr) -> Option<(String, i64)> {
-        let is_ptr_or_array = expr
-            .typ
-            .is_some_and(|t| matches!(self.types.kind(t), TypeKind::Pointer | TypeKind::Array));
-        match &expr.kind {
-            // A cast changes the units the difference is counted in, not the
-            // address itself.
-            ExprKind::Cast { expr: inner, .. } => self.static_address_operand(inner),
-            ExprKind::Unary {
-                op: UnaryOp::AddrOf,
-                operand,
-            } => self.eval_static_address(operand),
-            ExprKind::Ident(_) | ExprKind::Index { .. } | ExprKind::Member { .. }
-                if is_ptr_or_array =>
-            {
-                self.eval_static_address(expr)
-            }
-            ExprKind::Binary { .. } if is_ptr_or_array => self.eval_static_address(expr),
-            _ => None,
         }
     }
 
@@ -1286,6 +1160,49 @@ impl<'a> super::linearize::Linearizer<'a> {
     /// whatever the frame put after `a`, and the file-scope form emitted a
     /// third `.long` under a two-element symbol. c17 already warns about the
     /// excess element; this is where it stops mattering.
+    /// Expand a string literal initializing a 1-D character/integer array into
+    /// per-element designated integer literals so later overrides into the same
+    /// slot (`char bb[2][3] = {"ab", [0][1] = 'z'};`) overlay individual code
+    /// units on both static and automatic paths.
+    fn expand_string_init_elements(
+        &self,
+        str_expr: &Expr,
+        arr_typ: TypeId,
+    ) -> Option<Vec<InitElement>> {
+        if self.types.kind(arr_typ) != TypeKind::Array {
+            return None;
+        }
+        let char_typ = self.types.base_type(arr_typ)?;
+        if !self.types.is_integer(char_typ) {
+            return None;
+        }
+        let units = Self::string_literal_units(&str_expr.kind)?;
+        let cap = self
+            .types
+            .array_extent(arr_typ)
+            .known()
+            .filter(|&n| n > 0)
+            .unwrap_or(units.len() + 1);
+        let mut out = Vec::with_capacity(cap.min(units.len() + 1));
+        for (i, &unit) in units.iter().take(cap).enumerate() {
+            out.push(InitElement {
+                designators: vec![Designator::Index(i as i64)],
+                value: Box::new(Expr::typed(
+                    ExprKind::IntLit(unit as i64),
+                    char_typ,
+                    str_expr.pos,
+                )),
+            });
+        }
+        if units.len() < cap {
+            out.push(InitElement {
+                designators: vec![Designator::Index(units.len() as i64)],
+                value: Box::new(Expr::typed(ExprKind::IntLit(0), char_typ, str_expr.pos)),
+            });
+        }
+        Some(out)
+    }
+
     pub(crate) fn group_array_init_elements(
         &self,
         elements: &[InitElement],
@@ -1387,6 +1304,54 @@ impl<'a> super::linearize::Linearizer<'a> {
                     });
 
                     if remaining_designators.is_empty() {
+                        // Top-level 1-D char/int array initialized with a
+                        // string literal alongside later designated overrides
+                        // (`char b[4] = {"ab", [1] = 'z'};`): expand code units
+                        // across element slots so subsequent designators
+                        // overlay individual characters.
+                        if self.types.is_integer(elem_type)
+                            && element_index == 0
+                            && elements.len() > 1
+                        {
+                            if let Some(units) = Self::string_literal_units(&element.value.kind) {
+                                let cap = last_index
+                                    .map(|last| (last + 1) as usize)
+                                    .unwrap_or(units.len() + 1);
+                                for (i, &unit) in units.iter().take(cap).enumerate() {
+                                    let idx = i as i64;
+                                    let slot = element_lists.entry(idx).or_insert_with(|| {
+                                        element_indices.push(idx);
+                                        Vec::new()
+                                    });
+                                    slot.clear();
+                                    slot.push(InitElement {
+                                        designators: Vec::new(),
+                                        value: Box::new(Expr::typed(
+                                            ExprKind::IntLit(unit as i64),
+                                            elem_type,
+                                            element.value.pos,
+                                        )),
+                                    });
+                                }
+                                if units.len() < cap {
+                                    let idx = units.len() as i64;
+                                    let slot = element_lists.entry(idx).or_insert_with(|| {
+                                        element_indices.push(idx);
+                                        Vec::new()
+                                    });
+                                    slot.clear();
+                                    slot.push(InitElement {
+                                        designators: Vec::new(),
+                                        value: Box::new(Expr::typed(
+                                            ExprKind::IntLit(0),
+                                            elem_type,
+                                            element.value.pos,
+                                        )),
+                                    });
+                                }
+                                continue;
+                            }
+                        }
                         // The value initializes the whole slot -- a braced
                         // list, a string for a character array, a scalar --
                         // so it replaces whatever an earlier element, a
@@ -1394,12 +1359,35 @@ impl<'a> super::linearize::Linearizer<'a> {
                         // `{[0 ... 63] = "??", [2] = "rd"}` gave the slot two
                         // strings, and the second was "not constant".
                         entry.clear();
-                        if let ExprKind::InitList {
-                            elements: nested_elements,
-                        } = &element.value.kind
+                        match &element.value.kind {
+                            ExprKind::InitList {
+                                elements: nested_elements,
+                            } => {
+                                entry.extend(nested_elements.clone());
+                                continue;
+                            }
+                            ExprKind::CompoundLiteral {
+                                typ: cl_type,
+                                elements: nested_elements,
+                            } if matches!(
+                                self.types.kind(elem_type),
+                                TypeKind::Struct | TypeKind::Union | TypeKind::Array
+                            ) && self.types.types_compatible(*cl_type, elem_type) =>
+                            {
+                                entry.extend(nested_elements.clone());
+                                continue;
+                            }
+                            _ => {}
+                        }
+                    } else if entry.len() == 1 && entry[0].designators.is_empty() {
+                        // If a string literal initialized this 1-D character
+                        // array slot and a later designator overrides into it
+                        // (`char bb[2][3] = {"ab", [0][1] = 'z'};`), expand
+                        // the string into per-character elements first.
+                        if let Some(expanded) =
+                            self.expand_string_init_elements(&entry[0].value, elem_type)
                         {
-                            entry.extend(nested_elements.clone());
-                            continue;
+                            *entry = expanded;
                         }
                     }
 
@@ -1448,11 +1436,8 @@ impl<'a> super::linearize::Linearizer<'a> {
                     // A continuation is filling the anonymous aggregate at
                     // `outer_idx`, so that is the member this element lands in.
                     member_index = anon_cont.as_ref().map(|cont| cont.outer_idx);
-                    member = self.get_anon_continuation_member(
-                        &mut anon_cont,
-                        members,
-                        &mut current_field_idx,
-                    );
+                    member =
+                        self.get_anon_continuation_member(&mut anon_cont, &mut current_field_idx);
                     if member.is_none() {
                         member_index = None;
                     }
@@ -2424,16 +2409,23 @@ impl<'a> super::linearize::Linearizer<'a> {
                     let Some(list) = groups.element_lists.get(&element_index) else {
                         continue;
                     };
-                    let offset = elem_size
-                        .checked_mul(element_index as u64)
-                        .expect("an element of the array is inside it");
-                    // When a string literal initializes a char/wchar_t array element
-                    // (e.g., char names[3][4] = {"Sun", "Mon", "Tue"}), handle it
-                    // directly with the ARRAY type. Otherwise ast_init_list_to_ir
-                    // recurses and passes elem_type=char, causing the string to be
-                    // stored as a pointer instead of inline char data.
+                    let Some(offset) = u64::try_from(element_index)
+                        .ok()
+                        .and_then(|idx| elem_size.checked_mul(idx))
+                    else {
+                        let pos = list.first().map_or_else(Position::default, |e| e.value.pos);
+                        error(pos, "size of array is too large");
+                        continue;
+                    };
+                    // When a string literal initializes a 1-D char/wchar_t
+                    // array element (e.g., `char names[3][4] = {"Sun", "Mon"}`),
+                    // handle it directly with the ARRAY type. Otherwise
+                    // `ast_init_list_to_ir` recurses: for a 2-D+ array element
+                    // like `char[2][3]`, recursion descends to `char[3]` so
+                    // brace-elided strings clamp to the innermost array bound.
                     let is_string_for_char_array = elem_is_aggregate
                         && list.len() == 1
+                        && list[0].designators.is_empty()
                         && matches!(
                             list[0].value.kind,
                             ExprKind::StringLit(_)
@@ -2441,7 +2433,11 @@ impl<'a> super::linearize::Linearizer<'a> {
                                 | ExprKind::Utf16StringLit(_)
                                 | ExprKind::Utf32StringLit(_)
                         )
-                        && self.types.kind(elem_type) == TypeKind::Array;
+                        && self.types.kind(elem_type) == TypeKind::Array
+                        && self
+                            .types
+                            .base_type(elem_type)
+                            .is_some_and(|e| self.types.is_integer(e));
                     let elem_init = if is_string_for_char_array {
                         self.ast_init_to_ir(&list[0].value, elem_type)
                     } else if elem_is_aggregate {
@@ -2488,9 +2484,22 @@ impl<'a> super::linearize::Linearizer<'a> {
                             // A bit-field's value is placed bit by bit
                             // below, in the struct's order, converted to the
                             // field's own width.
-                            StructFieldVisitKind::Expr(expr) if visit.bit_width.is_some() => self
-                                .fold_scalar_init(&expr, visit.typ, visit.bit_width)
-                                .unwrap_or_else(|| self.ast_init_in_native_order(&expr, visit.typ)),
+                            StructFieldVisitKind::Expr(expr) if visit.bit_width.is_some() => {
+                                let init = self
+                                    .fold_scalar_init(&expr, visit.typ, visit.bit_width)
+                                    .unwrap_or_else(|| {
+                                        self.ast_init_in_native_order(&expr, visit.typ)
+                                    });
+                                if init.holds_address()
+                                    && (visit.bit_offset != Some(0)
+                                        || visit.bit_width != Some(self.target.pointer_width))
+                                {
+                                    self.reject_initializer(&expr);
+                                    Initializer::None
+                                } else {
+                                    init
+                                }
+                            }
                             StructFieldVisitKind::Expr(expr) => {
                                 self.ast_init_to_ir(&expr, visit.typ)
                             }
@@ -2545,6 +2554,23 @@ impl<'a> super::linearize::Linearizer<'a> {
                             ));
                             continue;
                         };
+                        // A byte-aligned pointer-width bit-field initialized
+                        // with a link-time address emits directly as a
+                        // relocation field (matching GCC).
+                        if bit_off == 0
+                            && bit_width == self.target.pointer_width
+                            && matches!(
+                                field.init,
+                                Initializer::SymAddr(_) | Initializer::SymAddrOffset(..)
+                            )
+                        {
+                            init_fields.push((
+                                ByteSize::from_usize(field.offset),
+                                ByteSize::new(u64::from(bit_width) / 8),
+                                field.init.clone(),
+                            ));
+                            continue;
+                        }
                         let Initializer::Int(value) = field.init else {
                             continue;
                         };
@@ -2658,12 +2684,17 @@ impl<'a> super::linearize::Linearizer<'a> {
                 // through `group_array_init_elements` instead.
                 Designator::IndexRange(..) => return None,
                 Designator::Index(index) => {
-                    if self.types.kind(typ) != TypeKind::Array {
+                    if self.types.kind(typ) != TypeKind::Array || *index < 0 {
                         return None;
+                    }
+                    if let Some(len) = self.types.array_extent(typ).known().filter(|&n| n > 0) {
+                        if (*index as usize) >= len {
+                            return None;
+                        }
                     }
                     let elem_type = self.types.base_type(typ)?;
                     let elem_size = self.types.byte_size(elem_type).to_usize();
-                    offset += (*index as usize) * elem_size;
+                    offset = offset.checked_add((*index as usize).checked_mul(elem_size)?)?;
                     typ = elem_type;
                     bit_offset = None;
                     bit_width = None;
@@ -2768,7 +2799,6 @@ impl<'a> super::linearize::Linearizer<'a> {
     pub(crate) fn get_anon_continuation_member(
         &self,
         cont: &mut Option<AnonContinuation>,
-        _outer_members: &[crate::types::StructMember],
         current_field_idx: &mut usize,
     ) -> Option<MemberInfo> {
         let c = cont.as_mut()?;
@@ -2785,6 +2815,7 @@ impl<'a> super::linearize::Linearizer<'a> {
             let mut idx = level.inner_next_idx;
 
             let anon_type = self.types.get(anon_type_id);
+            let is_anon_union = anon_type.kind == TypeKind::Union;
             let Some(composite) = anon_type.composite.as_ref() else {
                 c.levels.pop();
                 continue;
@@ -2802,14 +2833,19 @@ impl<'a> super::linearize::Linearizer<'a> {
                     idx += 1;
                     continue;
                 }
+                let next_after = if is_anon_union {
+                    members.len()
+                } else {
+                    idx + 1
+                };
                 // Nested anonymous aggregate — descend into it
                 if self.types.is_anonymous_aggregate(inner) {
                     descend_into =
-                        Some((inner.typ, base_offset + inner.offset.to_usize(), idx + 1));
+                        Some((inner.typ, base_offset + inner.offset.to_usize(), next_after));
                     break;
                 }
                 // Found a valid named member
-                found_member = Some((idx + 1, inner.clone()));
+                found_member = Some((next_after, inner.clone()));
                 break;
             }
 
@@ -2884,28 +2920,35 @@ impl<'a> super::linearize::Linearizer<'a> {
         path: &mut Vec<AnonLevel>,
     ) -> bool {
         let typ = self.types.get(anon_type);
+        let is_union = typ.kind == TypeKind::Union;
         let Some(composite) = typ.composite.as_ref() else {
             return false;
         };
         for (inner_idx, inner_member) in composite.members.iter().enumerate() {
+            // Initializing one member of an anonymous union exhausts the union
+            // (C17 6.7.9p17), so subsequent positional elements continue in
+            // the enclosing struct rather than overwriting another union member.
+            let next_idx = if is_union {
+                composite.members.len()
+            } else {
+                inner_idx + 1
+            };
             if inner_member.name == name {
                 // Found it directly at this level
                 path.push(AnonLevel {
                     anon_type,
                     base_offset,
-                    inner_next_idx: inner_idx + 1,
+                    inner_next_idx: next_idx,
                 });
                 return true;
             }
             // Check if this is a nested anonymous aggregate
             if self.types.is_anonymous_aggregate(inner_member) {
-                // Push this level pointing PAST the nested anon struct.
-                // The inner level handles continuation within the nested anon;
-                // when it's exhausted, this level continues from the next member.
+                // Push this level pointing PAST the nested anon aggregate.
                 path.push(AnonLevel {
                     anon_type,
                     base_offset,
-                    inner_next_idx: inner_idx + 1,
+                    inner_next_idx: next_idx,
                 });
                 if self.find_anon_field_path(
                     inner_member.typ,
@@ -3066,7 +3109,7 @@ impl<'a> super::linearize::Linearizer<'a> {
             .functions
             .iter()
             .any(|f| f.name == a.name && f.emit)
-            || self.module.globals.iter().any(|g| g.name == a.name);
+            || self.module.has_global(&a.name);
         if defined_here {
             match a.form {
                 AliasForm::Alias => crate::diag::error_args(
@@ -4286,5 +4329,203 @@ mod tests {
         ]);
 
         assert_eq!(kept(&merged), vec![(0, 8, struct_init(8, &[(4, 4, 9)]))]);
+    }
+
+    #[test]
+    fn array_group_unwraps_compatible_struct_compound_literal() {
+        let mut fixture = OverrideTypes::new();
+        let arr = fixture.types.intern(Type::array(fixture.s, 2));
+        let int = fixture.types.int_id;
+
+        let inner_elem = InitElement {
+            designators: vec![],
+            value: Box::new(Expr::typed(ExprKind::IntLit(42), int, Position::default())),
+        };
+        let cl = Expr::typed(
+            ExprKind::CompoundLiteral {
+                typ: fixture.s,
+                elements: vec![inner_elem],
+            },
+            fixture.s,
+            Position::default(),
+        );
+        let elements = vec![InitElement {
+            designators: vec![],
+            value: Box::new(cl),
+        }];
+
+        let lin = fixture.linearizer();
+        let groups = lin.group_array_init_elements(&elements, arr);
+
+        assert_eq!(groups.indices, vec![0]);
+        assert_eq!(groups.element_lists[&0].len(), 1);
+        assert!(matches!(
+            groups.element_lists[&0][0].value.kind,
+            ExprKind::IntLit(42)
+        ));
+    }
+
+    /// Positional continuation after a designator inside an anonymous union
+    /// must advance into the enclosing struct, not into the union's next
+    /// member (LINS-1 bug A).
+    #[test]
+    fn anon_union_designator_continuation_advances_to_enclosing_struct() {
+        let src = "struct A { int a; union { int b; float f; }; int c; };\n\
+                   static struct A sv = {.b = 2, 3};\n";
+        let module = crate::ir::linearize::test_linearize::linearize_source(src, &Target::host());
+        let g = module.globals.iter().find(|g| g.name == "sv").unwrap();
+        let Initializer::Struct { fields, .. } = &g.init else {
+            panic!("expected Struct initializer, got {:?}", g.init);
+        };
+        // b is at offset 4 (value 2), c is at offset 8 (value 3).
+        assert_eq!(
+            fields,
+            &vec![
+                (ByteSize::new(4), ByteSize::new(4), Initializer::Int(2)),
+                (ByteSize::new(8), ByteSize::new(4), Initializer::Int(3)),
+            ]
+        );
+    }
+
+    /// A string initializing a char-array slot followed by a designator into
+    /// that slot must overlay the designated character on both static and
+    /// automatic paths (LINS-1 bug B).
+    #[test]
+    fn string_slot_followed_by_designator_overlays_character() {
+        let src = "static char sb[2][3] = {\"ab\", [0][1] = 'z'};\n\
+                   int f(void) { char bb[2][3] = {\"ab\", [0][1] = 'z'}; return bb[0][0] + bb[0][1]; }\n";
+        let before = crate::diag::error_count();
+        let module = crate::ir::linearize::test_linearize::linearize_source(src, &Target::host());
+        assert_eq!(
+            crate::diag::error_count(),
+            before,
+            "valid string + designator override should not diagnose errors"
+        );
+        let g = module.globals.iter().find(|g| g.name == "sb").unwrap();
+        let Initializer::Array { elements, .. } = &g.init else {
+            panic!("expected Array initializer, got {:?}", g.init);
+        };
+        let Initializer::Array { elements: row0, .. } = &elements[0].1 else {
+            panic!("expected row0 Array initializer, got {:?}", elements[0].1);
+        };
+        assert_eq!(
+            row0,
+            &vec![
+                (ByteSize::new(0), Initializer::Int(b'a' as i128)),
+                (ByteSize::new(1), Initializer::Int(b'z' as i128)),
+                (ByteSize::new(2), Initializer::Int(0)),
+            ]
+        );
+    }
+
+    /// Out-of-bounds nested array designators and huge FAM indices must be
+    /// diagnosed instead of corrupting adjacent fields or panicking (LINS-1
+    /// bug C, LINS-10).
+    #[test]
+    fn nested_oob_designators_and_huge_fam_index_are_rejected() {
+        for src in [
+            "struct S { char c[4]; int n; }; static struct S s1 = {.c[5] = 1};\n",
+            "void f(void) { struct S { char c[4]; int n; } s = {.n = 7, .c[4] = 9}; (void)s; }\n",
+            "union U { int i; char c[8]; }; static union U u = {.c[9] = 1};\n",
+            "struct F { int n; long a[]; }; static struct F w = {1, {[0x2000000000000000] = 5}};\n",
+        ] {
+            let before = crate::diag::error_count();
+            let _ = crate::ir::linearize::test_linearize::linearize_source(src, &Target::host());
+            assert!(
+                crate::diag::error_count() > before,
+                "expected error for: {src}"
+            );
+        }
+    }
+
+    /// Typed address-difference folding, casts, float conversions, pure
+    /// compound-literal probing, 64-bit address bit-fields, and reversed
+    /// scalar_storage_order const read-back (LINS-2, LINS-3).
+    #[test]
+    fn static_const_addr_diff_bitfield_and_sso_readback() {
+        let src = "static int a[400];\n\
+                   static int x;\n\
+                   long d1 = (char)(&a[300] - &a[0]);\n\
+                   double d2 = &a[3] - &a[0];\n\
+                   long op_shl = (&a[3] - &a[0]) << 2;\n\
+                   long op_neg = -(&a[3] - &a[0]);\n\
+                   int op_eq = (&a[3] - &a[0]) == 3;\n\
+                   unsigned op_u = ((unsigned)(&a[1] - &a[0]) - 2) / 2;\n\
+                   float op_f = (float)(&a[5] - &a[0]) / 2;\n\
+                   int *cl_ptr = &(int){41} - 1;\n\
+                   struct { long p : 64; int q; } bf = { (long)&x, 5 };\n\
+                   struct __attribute__((scalar_storage_order(\"big-endian\"))) B { int x; short h; };\n\
+                   static const struct B cb = {1, 2};\n\
+                   int sso_y = cb.x;\n\
+                   int sso_h = cb.h;\n";
+        let before = crate::diag::error_count();
+        let module = crate::ir::linearize::test_linearize::linearize_source(src, &Target::host());
+        assert_eq!(
+            crate::diag::error_count(),
+            before,
+            "valid initializers failed"
+        );
+
+        let init_of = |name: &str| {
+            &module
+                .globals
+                .iter()
+                .find(|g| g.name == name)
+                .unwrap_or_else(|| panic!("missing global {name}"))
+                .init
+        };
+        assert_eq!(init_of("d1"), &Initializer::Int(44));
+        assert_eq!(
+            init_of("d2"),
+            &Initializer::Float(crate::float::FloatVal::from_f64(3.0))
+        );
+        assert_eq!(init_of("op_shl"), &Initializer::Int(12));
+        assert_eq!(init_of("op_neg"), &Initializer::Int(-3));
+        assert_eq!(init_of("op_eq"), &Initializer::Int(1));
+        assert_eq!(init_of("op_u"), &Initializer::Int(2147483647));
+        assert_eq!(
+            init_of("op_f"),
+            &Initializer::Float(crate::float::FloatVal::from_f64(2.5))
+        );
+        // Pure probing: `&(int){41} - 1` must emit only one `.CL` global.
+        let cl_count = module
+            .globals
+            .iter()
+            .filter(|g| g.name.starts_with(".CL"))
+            .count();
+        assert_eq!(cl_count, 1, "expected 1 .CL global, got {cl_count}");
+        // 64-bit address bit-field stores SymAddr("x").
+        let Initializer::Struct { fields, .. } = init_of("bf") else {
+            panic!("expected struct init for bf");
+        };
+        assert!(
+            fields.iter().any(|(off, _, init)| *off == ByteSize::ZERO
+                && init == &Initializer::SymAddr("x".into())),
+            "64-bit address bit-field lost relocation: {fields:?}"
+        );
+        // Reversed scalar_storage_order const struct reads back native values.
+        assert_eq!(init_of("sso_y"), &Initializer::Int(1));
+        assert_eq!(init_of("sso_h"), &Initializer::Int(2));
+    }
+
+    /// Non-constant lvalue reads, narrowing address casts, and float address
+    /// initializers must be rejected (LINS-2, LINS-3).
+    #[test]
+    fn non_const_lvalues_and_invalid_address_casts_are_rejected() {
+        for src in [
+            "struct S { long a, b; } s; long y = s.b;\n",
+            "long arr[4]; long z = arr[2];\n",
+            "struct T { int *p; } t; int *q = t.p;\n",
+            "int x; unsigned long u = (unsigned int)(unsigned long)&x;\n",
+            "int x; long l = (char)(long)&x;\n",
+            "int s; float f = (long)&s;\n",
+        ] {
+            let before = crate::diag::error_count();
+            let _ = crate::ir::linearize::test_linearize::linearize_source(src, &Target::host());
+            assert!(
+                crate::diag::error_count() > before,
+                "expected error for: {src}"
+            );
+        }
     }
 }

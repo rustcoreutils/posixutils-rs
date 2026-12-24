@@ -262,7 +262,7 @@ pub enum TokenType {
 pub enum FileChange {
     /// An `#include`, or a `-include`, standing at the token's position,
     /// enters the file of stream `stream` at its line 1 (gcc's flag 1).
-    Enter { stream: u16 },
+    Enter { stream: u32 },
     /// Back in the includer, at the token's position: the line after the
     /// `#include` (gcc's flag 2).
     Return,
@@ -822,7 +822,7 @@ impl StreamTable {
         Self
     }
 
-    pub fn add(&mut self, name: String) -> u16 {
+    pub fn add(&mut self, name: String) -> u32 {
         diag::init_stream(&name)
     }
 }
@@ -844,7 +844,7 @@ pub struct Tokenizer<'a, 'b> {
     offset: usize,
 
     // Position tracking
-    stream_id: u16,
+    stream_id: u32,
     line: u32,
     col: u16,
     /// Where the current physical line starts in `buffer`, for
@@ -869,14 +869,14 @@ pub struct Tokenizer<'a, 'b> {
 }
 
 impl<'a, 'b> Tokenizer<'a, 'b> {
-    pub fn new(buffer: &'a [u8], stream_id: u16, strings: &'b mut StringTable) -> Self {
+    pub fn new(buffer: &'a [u8], stream_id: u32, strings: &'b mut StringTable) -> Self {
         Self::new_with_mode(buffer, stream_id, strings, LexerMode::C)
     }
 
     /// Create a tokenizer with a specific lexer mode
     pub fn new_with_mode(
         buffer: &'a [u8],
-        stream_id: u16,
+        stream_id: u32,
         strings: &'b mut StringTable,
         mode: LexerMode,
     ) -> Self {
@@ -915,8 +915,8 @@ impl<'a, 'b> Tokenizer<'a, 'b> {
     /// Get current position
     fn pos(&self) -> Position {
         let mut pos = Position::new(self.stream_id, self.line, self.col);
-        pos.newline = self.newline;
-        pos.whitespace = self.whitespace;
+        pos.set_newline(self.newline);
+        pos.set_whitespace(self.whitespace);
         pos
     }
 
@@ -1350,7 +1350,7 @@ impl<'a, 'b> Tokenizer<'a, 'b> {
         while let [rest @ .., b'\n' | b'\r'] = text {
             text = rest;
         }
-        let text = String::from_utf8_lossy(text).into_owned();
+        let text = bytes_payload(text);
         Some(Token::with_value(
             TokenType::Comment,
             pos,
@@ -1665,7 +1665,7 @@ impl<'a, 'b> Tokenizer<'a, 'b> {
         let is_punct = |c: u8| matches!(&token.value, TokenValue::Special(v) if *v == c as u32);
 
         // A `#` starting a line restarts the machine wherever it was.
-        if token.pos.newline && is_punct(b'#') {
+        if token.pos.newline() && is_punct(b'#') {
             return AfterHash;
         }
 
@@ -1734,15 +1734,15 @@ impl<'a, 'b> Tokenizer<'a, 'b> {
                 // A kept comment stands where it is, and is as transparent
                 // as a dropped one to the token after it.
                 Some(mut token) if token.typ == TokenType::Comment => {
-                    token.pos.newline = newline;
-                    token.pos.whitespace = whitespace;
+                    token.pos.set_newline(newline);
+                    token.pos.set_whitespace(whitespace);
                     token.pos.line_offset = line_offset;
                     self.newline |= newline;
                     tokens.push(token);
                 }
                 Some(mut token) => {
-                    token.pos.newline = newline;
-                    token.pos.whitespace = whitespace;
+                    token.pos.set_newline(newline);
+                    token.pos.set_whitespace(whitespace);
                     token.pos.line_offset = line_offset;
                     header_pos = self.next_header_name_pos(header_pos, &token);
                     tokens.push(token);
@@ -1760,7 +1760,7 @@ impl<'a, 'b> Tokenizer<'a, 'b> {
         // line no newline of its own, and every directive reads to the next
         // token that begins a line.
         let mut end = Token::new(TokenType::StreamEnd, self.pos());
-        end.pos.newline = true;
+        end.pos.set_newline(true);
         tokens.push(end);
 
         tokens
@@ -1905,6 +1905,10 @@ pub fn write_token(out: &mut Vec<u8>, token: &Token, strings: &StringTable) {
             TokenValue::HeaderName(h) if token.typ == TokenType::HeaderName => {
                 out.extend(payload_bytes(h))
             }
+            // Kept comments carry raw source bytes in the same Latin-1 payload.
+            TokenValue::String(s) if token.typ == TokenType::Comment => {
+                out.extend(payload_bytes(s))
+            }
             TokenValue::Special(v) if token.typ == TokenType::Special => {
                 match token.punctuator(*v) {
                     Punctuator::Byte(b) => out.push(b),
@@ -1994,7 +1998,7 @@ fn show_other_token(token: &Token, strings: &StringTable) -> String {
             _ => "<PRAGMA>".to_string(),
         },
         TokenType::Comment => match &token.value {
-            TokenValue::String(s) => s.clone(),
+            TokenValue::String(s) => payload_text(s),
             _ => String::new(),
         },
         TokenType::Ident => {
@@ -2077,7 +2081,7 @@ pub fn indentation(pos: Position) -> usize {
 /// tokens for a human to read in a `#error` diagnostic.
 pub fn tokens_to_source_bytes(tokens: &[Token], strings: &StringTable) -> Vec<u8> {
     let mut result: Vec<u8> = Vec::new();
-    let mut last_stream: u16 = 0;
+    let mut last_stream: u32 = 0;
     let mut last_line: u32 = 1;
     let mut last_char: Option<u8> = None;
     // A comment `-C` keeps, which the token after it may share a line with.
@@ -2111,7 +2115,7 @@ pub fn tokens_to_source_bytes(tokens: &[Token], strings: &StringTable) -> Vec<u8
         // preceded it. The assembler then reports a confident wrong location --
         // `#define`/`#if` above the first instruction shifted a `.S` diagnostic
         // three lines in the case that found this.
-        if token.pos.newline && !(after_comment && token.pos.line == last_line) {
+        if token.pos.newline() && !(after_comment && token.pos.line == last_line) {
             let spelling: Vec<u8> = result.split_off(start);
             while last_line < token.pos.line {
                 result.push(b'\n');
@@ -2123,7 +2127,7 @@ pub fn tokens_to_source_bytes(tokens: &[Token], strings: &StringTable) -> Vec<u8
             // Need a space if the original had whitespace, or if the adjacent
             // tokens would otherwise merge (both alphanumeric/underscore).
             let merges = |c: Option<u8>| c.is_some_and(|c| c.is_ascii_alphanumeric() || c == b'_');
-            if token.pos.whitespace || (merges(last_char) && merges(first_char)) {
+            if token.pos.whitespace() || (merges(last_char) && merges(first_char)) {
                 result.insert(start, b' ');
             }
         }

@@ -18,14 +18,51 @@ use crate::warn_options::{self, Verdict};
 
 // Source Position
 
+/// Packed newline/whitespace flags for [`Position`].
+///
+/// A 4-variant `#[repr(u8)]` enum gives `Option<Position>` a niche so both
+/// `Position` and `Option<Position>` stay 12 bytes even with a 32-bit
+/// `stream` ID (keeping `ir::Instruction` within 128 bytes).
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum PosFlags {
+    #[default]
+    None = 0,
+    Newline = 1,
+    Whitespace = 2,
+    Both = 3,
+}
+
+impl PosFlags {
+    #[inline]
+    fn from_bools(newline: bool, whitespace: bool) -> Self {
+        match (newline, whitespace) {
+            (false, false) => Self::None,
+            (true, false) => Self::Newline,
+            (false, true) => Self::Whitespace,
+            (true, true) => Self::Both,
+        }
+    }
+
+    #[inline]
+    fn newline(self) -> bool {
+        matches!(self, Self::Newline | Self::Both)
+    }
+
+    #[inline]
+    fn whitespace(self) -> bool {
+        matches!(self, Self::Whitespace | Self::Both)
+    }
+}
+
 /// Source position tracking for tokens and diagnostics.
 ///
-/// A compact structure attached to every token, tracking file, line,
+/// A compact 12-byte structure attached to every token, tracking file, line,
 /// column, and preprocessor state (whitespace, newline flags).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Position {
     /// Stream/file index (which file this is in)
-    pub stream: u16,
+    pub stream: u32,
     /// Line number (1-based)
     pub line: u32,
     /// Column position (1-based, 0 means unknown), a tab reaching the next
@@ -33,50 +70,71 @@ pub struct Position {
     pub col: u16,
     /// The bytes before the token on its physical line, up to 255: gcc's
     /// byte column less one, a tab counting as one. `-E` indents a line by
-    /// it, as gcc does; see `token::lexer::indentation`. Kept to a byte so
-    /// that it fits where the struct had padding.
+    /// it, as gcc does; see `token::lexer::indentation`.
     pub line_offset: u8,
-    /// Token preceded by newline
-    pub newline: bool,
-    /// Token preceded by whitespace
-    pub whitespace: bool,
-    /// Don't expand macros (for preprocessor)
-    pub noexpand: bool,
+    /// Token preceded by newline / whitespace.
+    pub(crate) flags: PosFlags,
 }
 
 impl Position {
-    pub fn new(stream: u16, line: u32, col: u16) -> Self {
+    pub fn new(stream: u32, line: u32, col: u16) -> Self {
         Self {
             stream,
             line,
             col,
             line_offset: 0,
-            newline: false,
-            whitespace: false,
-            noexpand: false,
+            flags: PosFlags::None,
         }
+    }
+
+    #[inline]
+    pub fn newline(self) -> bool {
+        self.flags.newline()
+    }
+
+    #[inline]
+    pub fn whitespace(self) -> bool {
+        self.flags.whitespace()
+    }
+
+    #[inline]
+    pub fn set_newline(&mut self, v: bool) {
+        self.flags = PosFlags::from_bools(v, self.flags.whitespace());
+    }
+
+    #[inline]
+    pub fn set_whitespace(&mut self, v: bool) {
+        self.flags = PosFlags::from_bools(self.flags.newline(), v);
     }
 }
 
 impl fmt::Display for Position {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        // Get filename from global registry
-        let name = STREAMS.with(|s| {
-            s.borrow()
-                .get_name(self.stream)
-                .map(|n| n.to_string())
-                .unwrap_or_else(|| "<unknown>".to_string())
-        });
+        let (name, line, col) = effective_position(*self);
 
-        if self.col > 0 {
-            write!(f, "{}:{}:{}", name, self.line, self.col)
+        if col > 0 {
+            write!(f, "{}:{}:{}", name, line, col)
         } else {
-            write!(f, "{}:{}", name, self.line)
+            write!(f, "{}:{}", name, line)
         }
     }
 }
 
 // Stream (Input Source)
+
+/// One `#line` or `# N "file" flags` presumed-location mapping inside a
+/// physical stream, effective starting at physical line `phys_line`.
+#[derive(Debug, Clone, Copy)]
+struct LineMapEntry {
+    /// First physical line in this stream governed by the directive.
+    phys_line: u32,
+    /// Presumed stream ID (may equal the physical stream ID).
+    target_stream: u32,
+    /// Presumed line number assigned to `phys_line`.
+    line_num: u32,
+    /// Whether text governed by this mapping comes from a system header.
+    is_system: bool,
+}
 
 /// Input stream information for tracking source files and includes.
 #[derive(Debug, Clone)]
@@ -86,14 +144,14 @@ pub struct Stream {
     /// Position of #include directive that included this file
     /// None for the main file
     pub include_pos: Option<Position>,
-    /// Line number offset from #line directive
-    /// If Some((new_line, new_file)), positions should be adjusted
-    pub line_directive: Option<(u32, Option<String>)>,
     /// Named by a `# N "file" 3` linemarker, i.e. a system header. Warnings
     /// from such a stream are suppressed, as they are in GCC: a preprocessed
     /// file carries the whole of glibc with it, and its warnings are not the
     /// user's to act on.
     pub is_system: bool,
+    /// Presumed-location mappings established by `#line` and linemarkers in
+    /// this physical stream, sorted by `phys_line`.
+    line_map: Vec<LineMapEntry>,
 }
 
 impl Stream {
@@ -101,8 +159,8 @@ impl Stream {
         Self {
             name,
             include_pos: None,
-            line_directive: None,
             is_system: false,
+            line_map: Vec::new(),
         }
     }
 
@@ -110,8 +168,8 @@ impl Stream {
         Self {
             name,
             include_pos: Some(include_pos),
-            line_directive: None,
             is_system: false,
+            line_map: Vec::new(),
         }
     }
 }
@@ -129,8 +187,8 @@ impl StreamRegistry {
         Self::default()
     }
 
-    pub fn add(&mut self, name: String) -> u16 {
-        let id = self.streams.len() as u16;
+    pub fn add(&mut self, name: String) -> u32 {
+        let id = u32::try_from(self.streams.len()).expect("stream registry overflow");
         self.streams.push(Stream::new(name));
         id
     }
@@ -141,64 +199,128 @@ impl StreamRegistry {
     /// `# N "foo.h" 2` returns to one already seen -- and each name must map
     /// to one stream, or the include-chain note and the `-E` marker writer
     /// both see a file they have never met before.
-    pub fn find_or_add(&mut self, name: &str) -> u16 {
+    pub fn find_or_add(&mut self, name: &str) -> u32 {
         match self.streams.iter().position(|s| s.name == name) {
-            Some(i) => i as u16,
+            Some(i) => i as u32,
             None => self.add(name.to_string()),
         }
     }
 
     /// Mark a stream as a system header (linemarker flag 3).
-    pub fn set_system(&mut self, id: u16, is_system: bool) {
+    pub fn set_system(&mut self, id: u32, is_system: bool) {
         if let Some(stream) = self.streams.get_mut(id as usize) {
             stream.is_system = is_system;
         }
     }
 
     /// Whether warnings from this stream are suppressed.
-    pub fn is_system(&self, id: u16) -> bool {
+    pub fn is_system(&self, id: u32) -> bool {
         self.streams.get(id as usize).is_some_and(|s| s.is_system)
     }
 
-    pub fn add_included(&mut self, name: String, include_pos: Position) -> u16 {
-        let id = self.streams.len() as u16;
+    pub fn add_included(&mut self, name: String, include_pos: Position) -> u32 {
+        let id = u32::try_from(self.streams.len()).expect("stream registry overflow");
         self.streams.push(Stream::included(name, include_pos));
         id
     }
 
-    pub fn get(&self, id: u16) -> Option<&Stream> {
+    pub fn get(&self, id: u32) -> Option<&Stream> {
         self.streams.get(id as usize)
     }
 
-    pub fn get_name(&self, id: u16) -> Option<&str> {
+    pub fn get_name(&self, id: u32) -> Option<&str> {
         self.streams.get(id as usize).map(|s| s.name.as_str())
     }
 
     /// Get the previous stream in the include chain
     /// Returns None for the main file
-    pub fn prev_stream(&self, id: u16) -> Option<u16> {
+    pub fn prev_stream(&self, id: u32) -> Option<u32> {
         self.streams
             .get(id as usize)
             .and_then(|s| s.include_pos)
             .map(|pos| pos.stream)
     }
 
-    /// Get effective filename and line for a position
-    /// This handles #line directives
-    pub fn effective_position(&self, pos: Position) -> (String, u32, u16) {
-        if let Some(stream) = self.streams.get(pos.stream as usize) {
-            if let Some((line_offset, ref opt_file)) = stream.line_directive {
-                let name = opt_file
-                    .as_ref()
-                    .map(|s| s.as_str())
-                    .unwrap_or(&stream.name);
-                // Adjust line number based on #line directive
-                return (name.to_string(), pos.line + line_offset, pos.col);
-            }
-            (stream.name.clone(), pos.line, pos.col)
-        } else {
-            ("<unknown>".to_string(), pos.line, pos.col)
+    /// Record a `#line` / linemarker mapping on physical stream `origin`
+    /// starting at physical line `phys_line`.
+    pub fn add_line_map(
+        &mut self,
+        origin: u32,
+        phys_line: u32,
+        target_stream: u32,
+        line_num: u32,
+        is_system: bool,
+        fallback_name: &str,
+    ) {
+        while self.streams.len() <= origin as usize {
+            let name = if self.streams.len() == origin as usize {
+                fallback_name.to_string()
+            } else {
+                "<unknown>".to_string()
+            };
+            self.streams.push(Stream::new(name));
         }
+        let entry = LineMapEntry {
+            phys_line,
+            target_stream,
+            line_num,
+            is_system,
+        };
+        let map = &mut self.streams[origin as usize].line_map;
+        let idx = map.partition_point(|e| e.phys_line < phys_line);
+        if idx < map.len() && map[idx].phys_line == phys_line {
+            map[idx] = entry;
+        } else {
+            map.insert(idx, entry);
+        }
+    }
+
+    /// Clear any `#line` mappings attached to `stream` (e.g. when a unit test
+    /// reuses stream 0 without re-initializing the registry).
+    pub fn reset_line_map(&mut self, stream: u32) {
+        if let Some(st) = self.streams.get_mut(stream as usize) {
+            st.line_map.clear();
+        }
+    }
+
+    /// Resolve a physical position to `(effective_stream, effective_line, is_system)`.
+    pub fn resolve_position(&self, pos: Position) -> (u32, u32, bool) {
+        let Some(stream) = self.streams.get(pos.stream as usize) else {
+            return (pos.stream, pos.line, false);
+        };
+        if !stream.line_map.is_empty() {
+            let idx = stream.line_map.partition_point(|e| e.phys_line <= pos.line);
+            if idx > 0 {
+                let entry = stream.line_map[idx - 1];
+                let line = entry.line_num.saturating_add(pos.line - entry.phys_line);
+                return (entry.target_stream, line, entry.is_system);
+            }
+        }
+        (pos.stream, pos.line, stream.is_system)
+    }
+
+    /// Whether warnings at `pos` are suppressed by system-header status.
+    pub fn position_is_system(&self, pos: Position) -> bool {
+        self.resolve_position(pos).2
+    }
+
+    /// Get effective filename and line for a position
+    pub fn effective_position(&self, pos: Position) -> (String, u32, u16) {
+        let (eff_stream, eff_line, _) = self.resolve_position(pos);
+        if let Some(stream) = self.streams.get(eff_stream as usize) {
+            (stream.name.clone(), eff_line, pos.col)
+        } else {
+            ("<unknown>".to_string(), eff_line, pos.col)
+        }
+    }
+
+    /// Get effective filename for `pos`, returning `None` if its stream is not
+    /// registered.
+    pub fn effective_file(&self, pos: Position) -> Option<String> {
+        let (eff_stream, _, _) = self.resolve_position(pos);
+        self.streams
+            .get(eff_stream as usize)
+            .map(|s| s.name.clone())
     }
 
     /// Clear all streams (for reuse between compilations)
@@ -212,44 +334,81 @@ thread_local! {
     pub static STREAMS: RefCell<StreamRegistry> = RefCell::new(StreamRegistry::new());
 }
 
-pub fn init_stream(name: &str) -> u16 {
+pub fn init_stream(name: &str) -> u32 {
     STREAMS.with(|s| s.borrow_mut().add(name.to_string()))
 }
 
 /// Resolve `name` to its stream, registering one if this is the first sighting.
-pub fn find_or_add_stream(name: &str) -> u16 {
+pub fn find_or_add_stream(name: &str) -> u32 {
     STREAMS.with(|s| s.borrow_mut().find_or_add(name))
 }
 
-/// Mark a stream as a system header, silencing its warnings.
 /// Whether stream `id` is a system header's, whose warnings are not shown.
-pub fn stream_is_system(id: u16) -> bool {
+pub fn stream_is_system(id: u32) -> bool {
     STREAMS.with(|s| s.borrow().is_system(id))
 }
 
-pub fn set_stream_system(id: u16, is_system: bool) {
+/// Whether `pos` lies in a system header (taking `#line`/linemarkers into account).
+pub fn position_is_system(pos: Position) -> bool {
+    STREAMS.with(|s| s.borrow().position_is_system(pos))
+}
+
+/// Mark a stream as a system header, silencing its warnings.
+pub fn set_stream_system(id: u32, is_system: bool) {
     STREAMS.with(|s| s.borrow_mut().set_system(id, is_system));
 }
 
-pub fn init_included_stream(name: &str, include_pos: Position) -> u16 {
+/// Record a `#line` / linemarker presumed-location mapping on `origin`.
+pub fn add_line_map(
+    origin: u32,
+    phys_line: u32,
+    target_stream: u32,
+    line_num: u32,
+    is_system: bool,
+    fallback_name: &str,
+) {
+    STREAMS.with(|s| {
+        s.borrow_mut().add_line_map(
+            origin,
+            phys_line,
+            target_stream,
+            line_num,
+            is_system,
+            fallback_name,
+        )
+    });
+}
+
+/// Clear `#line` mappings for `stream`.
+pub fn reset_line_map(stream: u32) {
+    STREAMS.with(|s| s.borrow_mut().reset_line_map(stream));
+}
+
+/// Resolve a physical position to `(effective_stream, effective_line, is_system)`.
+pub fn resolve_position(pos: Position) -> (u32, u32, bool) {
+    STREAMS.with(|s| s.borrow().resolve_position(pos))
+}
+
+pub fn init_included_stream(name: &str, include_pos: Position) -> u32 {
     STREAMS.with(|s| s.borrow_mut().add_included(name.to_string(), include_pos))
 }
 
-/// Resolve a position to `(file, line, column)`, honoring any `#line`
-/// directive in effect for that stream.
-///
-/// The `-E` line markers need this: `#line` renames the stream for the reader,
-/// and a marker that ignored it would contradict the diagnostics.
+/// Resolve a position to `(file, line, column)`.
 pub fn effective_position(pos: Position) -> (String, u32, u16) {
     STREAMS.with(|s| s.borrow().effective_position(pos))
+}
+
+/// Resolve the presumed file name of `pos`, if its stream is registered.
+pub fn effective_file(pos: Position) -> Option<String> {
+    STREAMS.with(|s| s.borrow().effective_file(pos))
 }
 
 /// The name registered for a stream.
 ///
 /// Read only by this module's own tests; production formats a name through
-/// `effective_position`, which also follows `#line`.
+/// `effective_position`.
 #[cfg(test)]
-pub fn stream_name(id: u16) -> String {
+pub fn stream_name(id: u32) -> String {
     STREAMS.with(|s| {
         s.borrow()
             .get_name(id)
@@ -259,7 +418,7 @@ pub fn stream_name(id: u16) -> String {
 }
 
 #[cfg(test)]
-pub fn stream_prev(id: u16) -> Option<u16> {
+pub fn stream_prev(id: u32) -> Option<u32> {
     STREAMS.with(|s| s.borrow().prev_stream(id))
 }
 
@@ -364,7 +523,7 @@ thread_local! {
 }
 
 /// What makes two diagnostics the same one: severity, place and text.
-type DiagKey = (bool, u16, u32, u16, String);
+type DiagKey = (bool, u32, u32, u16, String);
 
 /// Run `f`, giving each distinct diagnostic it reports once, however many
 /// times it is reported: for work that lowers one piece of source several
@@ -863,11 +1022,6 @@ pub fn pedwarn(pos: Position, msg: &str) {
     }
 }
 
-/// [`pedwarn`] with a translatable template; see [`warning_args`].
-pub fn pedwarn_args(pos: Position, template: &str, args: &[&str]) {
-    pedwarn(pos, &gettext_args(template, args));
-}
-
 /// A pedwarn of gcc's preprocessor: given under `-pedantic` as [`pedwarn`]
 /// is, but in no warning group -- gcc tags it with no option, plain
 /// `-Werror` makes it an error and `-Werror=pedantic` does not.
@@ -930,7 +1084,7 @@ fn give_pedwarn(group: Option<&str>, pos: Position, msg: &str) {
 
 /// Is a warning at `pos` not shown: under `-w`, or in a system header?
 fn hidden(pos: Position) -> bool {
-    warnings_suppressed() || STREAMS.with(|s| s.borrow().is_system(pos.stream))
+    warnings_suppressed() || STREAMS.with(|s| s.borrow().position_is_system(pos))
 }
 
 /// Every warning goes through here: a warning in `group` (`None`: in none
@@ -1022,13 +1176,7 @@ enum DiagLevel {
 }
 
 impl DiagLevel {
-    /// The `warning: ` / `error: ` label, translated.
-    ///
-    /// These two words appear on every diagnostic the compiler emits, so they
-    /// are where translation buys the most for the least fragmentation. The
-    /// message bodies are built with `format!` at their call sites, which
-    /// makes them unusable as msgids without restructuring every one — see
-    /// #U7 in the cc audit (`git log --grep '#U7'`).
+    /// The `warning: ` / `error: ` / `note: ` label, translated.
     fn prefix(&self) -> String {
         match self {
             DiagLevel::Warning => format!("{}: ", gettext("warning")),
@@ -1038,7 +1186,7 @@ impl DiagLevel {
     }
 }
 
-fn show_include_chain(stream_id: u16) -> Option<String> {
+fn show_include_chain(stream_id: u32) -> Option<String> {
     STREAMS.with(|s| {
         let streams = s.borrow();
         let mut chain = Vec::new();

@@ -112,10 +112,30 @@ impl Solver {
                 *w = insn.size.get();
             }
         }
+        let mut core = Sparse::new(func, |_| RVal::Top);
+        // `operand()` reads through `consts.root(id, w)`, so register each
+        // copy root alongside `id` in the solver's dependency table (OPTS-12).
+        for (b, bb) in func.blocks.iter().enumerate() {
+            for (i, insn) in bb.insns.iter().enumerate() {
+                let op_w = insn.operand_width().get();
+                let res_w = insn.size.get();
+                for u in insn.uses() {
+                    for w in [1, op_w, res_w] {
+                        if w == 0 {
+                            continue;
+                        }
+                        let root = consts.root(u, w);
+                        if root != u {
+                            core.watch(root, (b, i));
+                        }
+                    }
+                }
+            }
+        }
         Solver {
             // A constant carries no width of its own; it is read at whatever
             // width its consumer asks for. See `operand`.
-            core: Sparse::new(func, |_| RVal::Top),
+            core,
             consts,
             cmps,
             widths,
@@ -463,7 +483,10 @@ impl Solver {
 impl SparseAnalysis for Solver {
     type V = RVal;
 
-    const STEP_BUDGET: Option<usize> = Some(MAX_STEPS);
+    fn step_budget(&self, func: &Function) -> Option<usize> {
+        let insns: usize = func.blocks.iter().map(|b| b.insns.len()).sum();
+        Some(MAX_STEPS.max(insns.saturating_mul(16)))
+    }
 
     fn core(&self) -> &Sparse<RVal> {
         &self.core
@@ -1262,5 +1285,53 @@ mod tests {
         );
         assert!(run(&mut func));
         assert!(folds_the_guard(&func));
+    }
+
+    /// `step_budget` scales with function size so large functions are not
+    /// silently skipped (OPTS-10), and copy roots are registered as solver
+    /// watchers (OPTS-12).
+    #[test]
+    fn vrp_scales_step_budget_and_watches_copy_roots() {
+        let types = host_types();
+        let mut f = Function::new("big", types.int_id);
+        f.add_pseudo(Pseudo::arg(PseudoId(0), 0));
+        f.add_pseudo(Pseudo::reg(PseudoId(1), 1));
+        f.add_pseudo(Pseudo::val(PseudoId(2), 5));
+        f.add_pseudo(Pseudo::reg(PseudoId(3), 3));
+        f.next_pseudo = 10;
+
+        let mut bb = BasicBlock::new(BasicBlockId(0));
+        bb.add_insn(Instruction::new(Opcode::Entry));
+        bb.add_insn(
+            Instruction::new(Opcode::Copy)
+                .with_target(PseudoId(1))
+                .with_src(PseudoId(0))
+                .with_type_and_size(types.int_id, Bits::new(32)),
+        );
+        bb.add_insn(Instruction::binop(
+            Opcode::Add,
+            PseudoId(3),
+            PseudoId(1),
+            PseudoId(2),
+            types.int_id,
+            Bits::new(32),
+        ));
+        // Pad with 20,000 nops to exceed MAX_STEPS / 16.
+        for _ in 0..20_000 {
+            bb.add_insn(Instruction::new(Opcode::Nop));
+        }
+        bb.add_insn(Instruction::ret(Some(PseudoId(3))));
+        f.add_block(bb);
+        f.entry = BasicBlockId(0);
+
+        let solver = Solver::new(&f);
+        assert!(
+            solver.step_budget(&f).unwrap() > MAX_STEPS,
+            "step budget must scale above MAX_STEPS for large functions"
+        );
+        assert!(
+            solver.core.readers(PseudoId(0)).contains(&(0, 2)),
+            "add reading copy %1 must watch root %0"
+        );
     }
 }

@@ -9,7 +9,7 @@
 // AArch64 Code Generator
 // Converts IR to AArch64 assembly
 //
-// Uses linear scan register allocation and AAPCS64 calling convention.
+// Uses chordal graph-coloring register allocation and AAPCS64 calling convention.
 //
 // Stack Pointer Policy: All stack variable accesses use the frame pointer (X29/FP)
 // rather than the stack pointer (SP). This is required for alloca support, since
@@ -92,6 +92,10 @@ pub struct Aarch64CodeGen {
     pub(super) sym_slots: HashMap<PseudoId, crate::arch::codegen::SymSlot>,
     /// Which register this function's locals are addressed through
     pub(super) frame_base: FrameBase,
+    /// Allocatable GP registers free at each `Opcode::Asm` instruction (A64-8).
+    pub(super) asm_free_regs: HashMap<usize, Vec<Reg>>,
+    /// Index of the current IR instruction within the function.
+    pub(super) insn_pos: usize,
 }
 
 impl Aarch64CodeGen {
@@ -118,6 +122,8 @@ impl Aarch64CodeGen {
             stack_guard: None,
             sym_slots: HashMap::new(),
             frame_base: FrameBase::Fp,
+            asm_free_regs: HashMap::new(),
+            insn_pos: 0,
         }
     }
 
@@ -319,6 +325,7 @@ impl Aarch64CodeGen {
         // Emit instructions
         for insn in &block.insns {
             self.emit_insn(insn, frame_info, types);
+            self.insn_pos += 1;
         }
     }
 

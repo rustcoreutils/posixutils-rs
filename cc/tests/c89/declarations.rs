@@ -1351,3 +1351,49 @@ int main(void)
 "#;
     compile_and_run_everywhere("c89_tag_scope_everywhere_mega", code);
 }
+
+/// C17 6.7.7: a parenthesized abstract declarator may open with `[` (as in
+/// `int ([4])`), which must parse as a grouped array declarator rather than
+/// a function parameter list.
+#[test]
+fn c89_parenthesized_array_abstract_declarator() {
+    let code = r#"
+typedef int intx4[4];
+int pick(intx4, int);
+int pick(int ([4]), int);
+int pick(int y[4], int i) { return y[i]; }
+
+int main(void) {
+    int a[4] = { 10, 20, 30, 40 };
+    if (sizeof(int ([4])) != 4 * sizeof(int)) return 1;
+    if (pick(a, 2) != 30) return 2;
+    return 0;
+}
+"#;
+    compile_and_run_everywhere("parenthesized_array_abstract_declarator", code);
+}
+
+/// C17 6.2.1p4: tags declared inside K&R parameter declarations belong to the
+/// function's scope, remaining visible in its body without colliding with a
+/// file-scope tag of the same name after the definition.
+#[test]
+fn c89_knr_param_struct_tag_scope() {
+    let code = r#"
+int sum3(q)
+    struct p { int a; int b; int c; } *q;
+{
+    struct p copy = *q;
+    return copy.a + copy.b + copy.c;
+}
+
+struct p { int a; int b; int c; int d; };
+
+int main(void) {
+    struct p big = { 1, 2, 3, 4 };
+    if (sizeof(struct p) != 4 * sizeof(int)) return 1;
+    if (sum3(&big) != 6) return 2;
+    return 0;
+}
+"#;
+    compile_and_run_everywhere("knr_param_struct_tag_scope", code);
+}

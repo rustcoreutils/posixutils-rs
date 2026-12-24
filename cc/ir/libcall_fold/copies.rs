@@ -285,13 +285,13 @@ fn place(b: &mut Builder, ctx: &FoldCtx, to: Place) -> PseudoId {
     match to {
         Place::At(p) => p,
         Place::End(p) => {
-            let ulong = b.types.ulong_id;
+            let size_t = b.types.size_t_id();
             let len = b.func.alloc_pseudo();
             let call = NewCall {
                 func: FIND_END,
                 args: vec![Operand::Value(p, b.types.const_char_ptr_id)],
             };
-            make_call(b, ctx, Some(len), ulong, call);
+            make_call(b, ctx, Some(len), size_t, call);
             b.binop(Opcode::Add, p, len, b.types.char_ptr_id)
         }
     }
@@ -300,7 +300,7 @@ fn place(b: &mut Builder, ctx: &FoldCtx, to: Place) -> PseudoId {
 /// `op` of `n` bytes at `dest` from `second`, a call to the program's own
 /// name for the function.
 fn block(b: &mut Builder, ctx: &FoldCtx, op: BlockOp, dest: PseudoId, second: PseudoId, n: u64) {
-    let n = b.constant(i128::from(n), b.types.ulong_id);
+    let n = b.constant(i128::from(n), b.types.size_t_id());
     let callee = callee_symbol(ctx, Callee::Block(op));
     let void_ptr = b.types.void_ptr_id;
     let result = b.func.alloc_pseudo();

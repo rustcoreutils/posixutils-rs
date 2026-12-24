@@ -711,3 +711,47 @@ int main(void) {
 "#;
     compile_and_run_everywhere("static_init_pointer_constants", code);
 }
+
+/// Compound literals initializing static struct array elements (and qualified
+/// structs) must populate the element's bytes directly rather than taking the
+/// address of an anonymous `.CLn` object for a pointer first member.
+#[test]
+fn c99_static_array_of_struct_compound_literal() {
+    let code = r#"
+static int calls;
+static void bump(void) { calls += 1; }
+static void bump2(void) { calls += 10; }
+
+struct wrap { void (*fn)(void); };
+struct pair { void (*fn)(void); int tag; };
+
+static struct wrap global_wraps[] = {
+    ((struct wrap){ bump }),
+    bump2,
+};
+static const struct wrap const_wrap = (struct wrap){ bump };
+static struct pair overridden_pairs[2] = {
+    [0] = (struct pair){ bump, 7 },
+    [0].fn = bump2,
+    [1] = (struct pair){ bump, 9 },
+};
+
+int main(void) {
+    struct wrap local_wraps[] = {
+        ((struct wrap){ bump }),
+        bump2,
+    };
+    global_wraps[0].fn();
+    global_wraps[1].fn();
+    const_wrap.fn();
+    overridden_pairs[0].fn();
+    overridden_pairs[1].fn();
+    local_wraps[0].fn();
+    local_wraps[1].fn();
+    if (calls != 34) return 1;
+    if (overridden_pairs[0].tag != 7 || overridden_pairs[1].tag != 9) return 2;
+    return 0;
+}
+"#;
+    compile_and_run_everywhere("static_array_struct_compound_literal", code);
+}

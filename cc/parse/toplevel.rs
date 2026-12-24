@@ -279,38 +279,11 @@ impl Parser<'_> {
         seen.clone()
     }
 
-    /// Clear the `pending_*` state a previous declaration may have left
-    /// behind, at either scope: a declaration inside a function body
-    /// otherwise started from the enclosing definition's attributes, so a
-    /// local `void m(void);` inherited its `noinline` or `aligned`.
+    /// Clear all `pending_*` declaration attribute state from a single source
+    /// of truth (`take_pending_decl_attrs`) so no attribute can leak across
+    /// declarations.
     pub(super) fn reset_pending_declaration_state(&mut self) {
-        // Clear pending alignment from previous declaration
-        self.pending_alignas = None;
-        self.pending_alignas_kw = None;
-        // A mode that no declarator consumed belongs to no later declaration:
-        // leaving it set applied it to whatever came next.
-        self.pending_mode = None;
-        self.pending_transparent_union = None;
-        self.pending_packed = false;
-        self.pending_fn_attrs = Default::default();
-        self.pending_fn_type = Default::default();
-        // And any asm label the previous declaration left behind.
-        //
-        // `skip_extensions` collects one wherever it runs, which is most
-        // places a type specifier can appear, but only a declarator with
-        // linkage claims one -- so a label written on a struct definition, or
-        // in a shape this parser does not model at all, stays pending and is
-        // claimed by whatever is declared next. The symptom is an unrelated
-        // global emitted under someone else's assembler name.
-        self.pending_asm_label = None;
-        // Likewise the symbol attributes. A function *definition* takes its
-        // attributes through `pending_fn_attrs` and leaves these behind, so the
-        // next declaration to build an `InitDeclarator` claimed them: the
-        // variable after a `section(...)` function was emitted into that
-        // function's section, and the conflicting "ax"/"aw" flags made the
-        // assembler reject the file outright.
-        self.pending_symbol_attrs = Default::default();
-        self.pending_written_attrs.clear();
+        let _ = self.take_pending_decl_attrs();
     }
 
     pub(crate) fn parse_external_decl(&mut self) -> ParseResult<ExternalDecl> {
@@ -362,11 +335,6 @@ impl Parser<'_> {
         super::target_attr::resolve_target_conflict(&mut attrs, pos);
         let mut params = params.unwrap_or_default();
         self.record_param_positions(name, &params);
-        let typ = self.parse_old_style_parameters(typ, &mut params)?;
-        if !self.report_sve_definition(name, typ, pos) {
-            self.check_parameters_complete(&params, pos);
-        }
-        self.check_identifier_list_against_prototype(name, typ, &params, pos);
         let func = self.types.get(typ);
         // An identifier list records no parameter types (C17 6.7.6.3p14).
         let param_style = if func.params.is_some() {
@@ -383,6 +351,14 @@ impl Parser<'_> {
         {
             diag::error(pos, &gettext("return type is an incomplete type"));
         }
+
+        let prior_proto = if param_style == ParamStyle::IdentifierList {
+            self.symbols
+                .lookup(name, crate::symbol::Namespace::Ordinary)
+                .and_then(|prior| self.types.get(prior.typ).params.clone())
+        } else {
+            None
+        };
 
         let form = match param_style {
             ParamStyle::Prototype => Redeclared::Declaration,
@@ -409,7 +385,7 @@ impl Parser<'_> {
         // keeps the extent an earlier `int (*fp(void))[];` lacked, and an
         // earlier one supplies what the definition left out. The body itself
         // is checked against the definition's own type.
-        let symbol_typ = self.composite_with_prior_declaration(name, typ, true);
+        let symbol_typ = self.composite_with_prior_declaration(name, typ, true, form);
         let _ = self.symbols.declare(
             Symbol::function(name, symbol_typ, self.symbols.depth())
                 .with_linkage(linkage)
@@ -426,26 +402,64 @@ impl Parser<'_> {
         // it never saw.
         self.settle_declaration_facts(name, specs.storage_class);
 
-        // Bind the parameters in the function scope: each re-declares the
-        // symbol its parameter list made, since that is what any variably
-        // modified extent in a later parameter already resolved against.
+        // Enter the function's scope before parsing K&R parameter declarations
+        // (C17 6.2.1p4) so tags declared there stay visible in the body without
+        // leaking into file scope.
         self.symbols.enter_scope();
-        let last_param = params
-            .last()
-            .and_then(|raw| raw.symbol)
-            .map(|id| self.symbols.get(id).name);
-        let params = params
-            .iter()
-            .map(|raw| Parameter {
-                symbol: raw.symbol.map(|id| self.symbols.redeclare(id, raw.typ)),
-                typ: raw.typ,
-                vm_dims: raw.vm_dims.clone(),
-                discarded_dims: raw.discarded_dims.clone(),
-            })
-            .collect();
-        // Parse body without creating another scope
-        let body = self.parse_function_body(name, &attrs, typ, last_param)?;
+        let body_res = (|| -> ParseResult<(TypeId, Vec<Parameter>, Stmt)> {
+            let typ = self.parse_old_style_parameters(typ, &mut params)?;
+            if !self.report_sve_definition(name, typ, pos) {
+                self.check_parameters_complete(&params, pos);
+            }
+            self.check_identifier_list_against_prototype(prior_proto.as_deref(), &params, pos);
+
+            // Bind the parameters in the function scope: each re-declares the
+            // symbol its parameter list made (skipping any K&R parameter
+            // already bound while parsing the K&R declaration list so it is
+            // visible to subsequent VLA parameter dimensions).
+            let last_param = params
+                .last()
+                .and_then(|raw| raw.symbol)
+                .map(|id| self.symbols.get(id).name);
+            let params = params
+                .iter()
+                .map(|raw| Parameter {
+                    symbol: raw.symbol.map(|id| {
+                        if self.symbols.current_scope_symbols().contains(&id) {
+                            id
+                        } else {
+                            self.symbols.redeclare(id, raw.typ)
+                        }
+                    }),
+                    typ: raw.typ,
+                    vm_dims: raw.vm_dims.clone(),
+                    discarded_dims: raw.discarded_dims.clone(),
+                })
+                .collect();
+            // Parse body without creating another scope
+            let body = self.parse_function_body(name, &attrs, typ, last_param)?;
+            Ok((typ, params, body))
+        })();
         self.symbols.leave_scope();
+        let (typ, params, body) = body_res?;
+
+        // When a prior prototype in scope already matches every parameter's
+        // unpromoted type (e.g. `void func(float a); void func(a) float a;`),
+        // callers pass unpromoted types according to the prototype rather than
+        // default argument promotions, so the definition must receive them as
+        // prototyped too (matching gcc).
+        let param_style = if param_style == ParamStyle::IdentifierList
+            && prior_proto.as_deref().is_some_and(|proto| {
+                proto.len() == params.len()
+                    && proto.iter().zip(&params).all(|(&declared, param)| {
+                        let declared = self.types.decayed(declared);
+                        self.types.types_compatible(declared, param.typ)
+                    })
+            }) {
+            ParamStyle::Prototype
+        } else {
+            param_style
+        };
 
         Ok(FunctionDef {
             return_type,
@@ -492,21 +506,11 @@ impl Parser<'_> {
     /// with an `int` and read a `double`. gcc's errors.
     fn check_identifier_list_against_prototype(
         &mut self,
-        name: StringId,
-        typ: TypeId,
+        proto: Option<&[TypeId]>,
         params: &[RawParam],
         pos: Position,
     ) {
-        if self.types.get(typ).params.is_some() {
-            return;
-        }
-        let Some(prior) = self
-            .symbols
-            .lookup(name, crate::symbol::Namespace::Ordinary)
-        else {
-            return;
-        };
-        let Some(proto) = self.types.get(prior.typ).params.clone() else {
+        let Some(proto) = proto else {
             return;
         };
         if proto.len() != params.len() {
@@ -553,13 +557,17 @@ impl Parser<'_> {
             let knr_specs = self.parse_declaration_specifiers(SpecContext::Parameter)?;
             self.ignore_written_storage_order(knr_specs.written_order);
             let knr_type = knr_specs.ty;
+            let knr_vm_dims = knr_specs.vm_dims;
             let knr_base_id = self.intern_type_with_tag(&knr_type);
             loop {
                 let ParsedDeclarator {
                     name: decl_name,
                     typ: mut decl_typ,
+                    mut vla,
+                    param_array_quals,
                     ..
                 } = self.parse_declarator(knr_base_id, DeclaratorContext::OldStyleParameter)?;
+                vla.extend(knr_vm_dims.iter().cloned());
                 self.check_parameter_specifiers(knr_type.modifiers, decl_name, knr_pos);
                 self.reject_address_space(decl_typ, "parameter", decl_name, knr_pos);
                 // C99 6.7.5.3: array/function params adjusted to pointers;
@@ -569,6 +577,7 @@ impl Parser<'_> {
                     let elem = adjusted.base.unwrap_or(self.types.void_id);
                     decl_typ = self.types.intern(Type {
                         kind: TypeKind::Pointer,
+                        modifiers: param_array_quals,
                         base: Some(elem),
                         ..Default::default()
                     });
@@ -579,6 +588,7 @@ impl Parser<'_> {
                         ..Default::default()
                     });
                 }
+                let (vm_dims, discarded_dims) = self.split_param_vm_dims(decl_typ, &vla);
                 // The identifier list gave this name an implicit `int`; its
                 // real type arrives here, so this is the only place the
                 // stack-slot bound can be asked of it.
@@ -606,6 +616,16 @@ impl Parser<'_> {
                 for param in params.iter_mut() {
                     if param.name == Some(decl_name) {
                         param.typ = decl_typ;
+                        param.vm_dims = vm_dims.clone();
+                        param.discarded_dims = discarded_dims.clone();
+                        // Bind immediately in the function scope so later K&R
+                        // parameter declarations (e.g. `int a[n][n];`) can
+                        // reference earlier parameters (C17 6.2.1p4).
+                        if let Some(id) = param.symbol {
+                            if !self.symbols.current_scope_symbols().contains(&id) {
+                                self.symbols.redeclare(id, decl_typ);
+                            }
+                        }
                     }
                 }
                 if !self.is_special(b',') {

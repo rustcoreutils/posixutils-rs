@@ -132,13 +132,26 @@ fn standard_library_exists(name: &str, lib_paths: &[String]) -> bool {
     })
 }
 
+/// Environment variable set on child processes spawned via [`host_driver`] so
+/// c17 can detect and abort infinite recursion if `cc` resolves back to c17.
+pub const LINK_GUARD_ENV: &str = "C17_LINK_GUARD";
+
+/// Optional environment variable overriding [`HOST_DRIVER`].
+pub const HOST_DRIVER_ENV: &str = "C17_HOST_CC";
+
 /// The host C driver, which c17 links with.
 ///
 /// Questions about the link step -- where a library is, what the default
 /// search path is -- are this driver's to answer, so they are put to it rather
 /// than guessed at.
 pub fn host_driver() -> Command {
-    Command::new(HOST_DRIVER)
+    let program = std::env::var(HOST_DRIVER_ENV)
+        .ok()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| HOST_DRIVER.to_string());
+    let mut cmd = Command::new(program);
+    cmd.env(LINK_GUARD_ENV, "1");
+    cmd
 }
 
 /// The host driver's answer to `-print-file-name=include` -- gcc's own

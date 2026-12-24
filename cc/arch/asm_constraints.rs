@@ -796,7 +796,7 @@ fn letter(c: char, arch: Arch) -> Option<Letter> {
         (Arch::Aarch64, 'M') => Letter::Imm(AsmImm::ints(IntRange::A64Mov32)),
         (Arch::Aarch64, 'N') => Letter::Imm(AsmImm::ints(IntRange::A64Mov64)),
         (Arch::Aarch64, 'Z') => Letter::Imm(AsmImm::ints(IntRange::Zero)),
-        (Arch::Aarch64, 'w' | 'x' | 'y') => Letter::Reg(Vector),
+        (Arch::Aarch64, 'w'..='y') => Letter::Reg(Vector),
         (Arch::Aarch64, 'Q') => Letter::Mem(AsmMemClass::BaseOnly),
 
         _ => return None,

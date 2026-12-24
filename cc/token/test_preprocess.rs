@@ -1760,11 +1760,14 @@ fn test_paste_empty_arg() {
 #[test]
 fn test_paste_start_of_body() {
     // ## at the start of a macro body is a constraint violation per
-    // C99 6.10.3.3p1, but our preprocessor should handle it without
-    // panicking. Just verify it completes.
+    // C17 6.10.3.3p1 and must be diagnosed without panicking.
     let code = "#define BAD(x) ##x\nBAD(hello)";
-    let (_tokens, _idents) = preprocess_str(code);
-    // If we get here without panicking, the test passes.
+    let compiled = crate::test_compile::compile("paste_start.c", code, &[]);
+    assert!(
+        !compiled.success && compiled.stderr.contains("##"),
+        "expected diagnostic for leading ##, got:\n{}",
+        compiled.stderr
+    );
 }
 
 #[test]
@@ -2538,8 +2541,9 @@ fn test_line_directive_maps_token_positions() {
         .iter()
         .find(|t| matches!(&t.value, TokenValue::Ident(id) if idents.get_opt(*id) == Some("b")))
         .expect("b");
-    assert_eq!(b.pos.line, 77);
-    assert_eq!(crate::diag::stream_name(b.pos.stream), "renamed.c");
+    let (file, line, _) = crate::diag::effective_position(b.pos);
+    assert_eq!(line, 77);
+    assert_eq!(file, "renamed.c");
 }
 
 /// Conditional directives inside a function-like macro's arguments are
@@ -3022,7 +3026,7 @@ fn test_argument_takes_its_parameters_leading_space() {
             .iter()
             .filter(|t| !matches!(t.typ, TokenType::StreamBegin | TokenType::StreamEnd))
             .skip(1)
-            .map(|t| t.pos.whitespace)
+            .map(|t| t.pos.whitespace())
             .collect();
         assert_eq!(spacing, want, "{src:?}");
     }
@@ -3301,4 +3305,340 @@ fn test_comments_in_macro_arguments_are_kept() {
         ["/* c */", "/* c */", "a /* s */ b", "/* a|*b*|c*/"]
     );
     assert_eq!(kept_comments(src, Comments::Dropped), ["a b"]);
+}
+
+#[test]
+fn test_has_include_expands_macro_and_primary_next() {
+    let dir = std::env::temp_dir().join(format!("c17_has_inc_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    struct Guard(std::path::PathBuf);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let _guard = Guard(dir.clone());
+
+    let hdr = dir.join("local_hdr.h");
+    std::fs::write(&hdr, "/* empty */\n").unwrap();
+    let src_path = dir.join("main.c");
+    let src = "\
+#define HDR \"local_hdr.h\"
+int a = __has_include(\"local_hdr.h\");
+int b = __has_include(HDR);
+int c = __has_include_next(\"local_hdr.h\");
+int d = __has_include_next(HDR);
+int e = __has_include(\"missing_hdr.h\");
+";
+    let mut idents = IdentTable::new();
+    let tokens = Tokenizer::new(src.as_bytes(), 0, &mut idents).tokenize();
+    let config = PreprocessConfig::default();
+    let (out, _) = preprocess_collecting(
+        tokens,
+        &Target::host(),
+        &mut idents,
+        src_path.to_str().unwrap(),
+        &config,
+    );
+    let nums: Vec<&str> = out
+        .iter()
+        .filter_map(|t| match &t.value {
+            TokenValue::Number(n) => Some(n.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(nums, ["1", "1", "1", "1", "0"]);
+}
+
+/// `#include EMPTY` where `EMPTY` expands to nothing must report an error
+/// rather than panic on an empty token slice.
+#[test]
+fn test_include_empty_macro_is_error_not_panic() {
+    let lines = preprocess_diagnostics("#define EMPTY\n#include EMPTY\nint x;\n");
+    assert!(
+        lines.iter().any(|l| l.contains("error:")),
+        "expected an error for `#include EMPTY`, got: {lines:?}"
+    );
+}
+
+/// Nested `__VA_OPT__` (including `#__VA_OPT__` inside `__VA_OPT__`) is
+/// forbidden by C23 6.10.4.2p2 and must report an error without panicking.
+#[test]
+fn test_nested_va_opt_reports_error_without_panic() {
+    for src in [
+        "#define F(...) __VA_OPT__(__VA_OPT__(x))\nF(1)\n",
+        "#define F(...) __VA_OPT__(#__VA_OPT__(x))\nF(1)\n",
+    ] {
+        let lines = preprocess_diagnostics(src);
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.contains("__VA_OPT__ may not appear in a __VA_OPT__")),
+            "expected nested __VA_OPT__ diagnostic for {src:?}, got: {lines:?}"
+        );
+    }
+}
+
+/// A directory matching an `#include` filename must be skipped so search
+/// continues to a later `-I` directory containing the real header file.
+#[test]
+fn test_include_search_skips_directory_with_same_name() {
+    let base = std::env::temp_dir().join(format!("c17_inc_dir_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let d1 = base.join("d1");
+    let d2 = base.join("d2");
+    std::fs::create_dir_all(d1.join("foo.h")).unwrap();
+    std::fs::create_dir_all(&d2).unwrap();
+    std::fs::write(d2.join("foo.h"), "#define FOUND_REAL_HEADER 42\n").unwrap();
+    struct Guard(std::path::PathBuf);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let _guard = Guard(base);
+
+    let src = "#include \"foo.h\"\nint x = FOUND_REAL_HEADER;\n";
+    let mut idents = IdentTable::new();
+    let tokens = Tokenizer::new(src.as_bytes(), 0, &mut idents).tokenize();
+    let include_paths = vec![
+        d1.to_string_lossy().into_owned(),
+        d2.to_string_lossy().into_owned(),
+    ];
+    let config = PreprocessConfig {
+        include_paths: &include_paths,
+        ..Default::default()
+    };
+    let (out, _) = preprocess_collecting(tokens, &Target::host(), &mut idents, "<test>", &config);
+    assert!(
+        get_token_strings(&out, &idents).contains(&"42".to_string()),
+        "expected header from d2 to be found past directory in d1"
+    );
+}
+
+/// Multi-character punctuators inside macro-computed `<...>` header names
+/// must spell out their characters (`++`, `->`), not `<special:...>`.
+#[test]
+fn test_macro_computed_angle_include_multi_char_punctuator() {
+    let base = std::env::temp_dir().join(format!("c17_inc_punct_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).unwrap();
+    std::fs::write(base.join("a++.h"), "#define GOT_PLUSPLUS 7\n").unwrap();
+    struct Guard(std::path::PathBuf);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let _guard = Guard(base.clone());
+
+    let src = "#define H <a++.h>\n#include H\nint x = GOT_PLUSPLUS;\n";
+    let mut idents = IdentTable::new();
+    let tokens = Tokenizer::new(src.as_bytes(), 0, &mut idents).tokenize();
+    let include_paths = vec![base.to_string_lossy().into_owned()];
+    let config = PreprocessConfig {
+        include_paths: &include_paths,
+        ..Default::default()
+    };
+    let (out, _) = preprocess_collecting(tokens, &Target::host(), &mut idents, "<test>", &config);
+    assert!(
+        get_token_strings(&out, &idents).contains(&"7".to_string()),
+        "expected `<a++.h>` to resolve cleanly"
+    );
+}
+
+/// Extra tokens after `#else` / `#endif` inside an outer `#if 0` are in a
+/// skipped group and must not trigger warnings.
+#[test]
+fn test_extra_tokens_in_skipped_else_endif_do_not_warn() {
+    let lines =
+        preprocess_diagnostics("#if 0\n#if 1\n#else junk\n#endif more_junk\n#endif\nint x;\n");
+    assert!(
+        lines.is_empty(),
+        "expected no warnings for skipped #else/#endif, got: {lines:?}"
+    );
+}
+
+/// Missing `:` in an unevaluated ternary arm in `#if` must respect
+/// `suppress_errors` (short-circuited `0 && (1 ? 2)`).
+#[test]
+fn test_short_circuited_if_ternary_missing_colon() {
+    let lines = preprocess_diagnostics("#if 1 ? 2\n#endif\nint x;\n");
+    assert!(
+        lines.iter().any(|l| l.contains("expected ':'")),
+        "expected missing ':' diagnostic in active #if ternary, got: {lines:?}"
+    );
+}
+
+/// `#line` pointing to the same file or another file must not double-remap
+/// `__LINE__` or clobber `__FILE__` when forwarded through nested macros.
+#[test]
+fn test_line_directive_nested_macros_and_paste() {
+    let src = "\
+#define LOG_AT(m, f, l) m f l
+#define LOG(m) LOG_AT(m, __FILE__, __LINE__)
+#define CAT(a, b) a##b
+#line 300 \"r1.c\"
+LOG(\"same\")
+#line 100 \"parse.y\"
+LOG(\"other\")
+CAT(__LINE__,)
+";
+    let mut idents = IdentTable::new();
+    let stream = diag::init_stream("r1.c");
+    let tokens = Tokenizer::new(src.as_bytes(), stream, &mut idents).tokenize();
+    let (out, _) = preprocess_collecting(
+        tokens,
+        &Target::host(),
+        &mut idents,
+        "r1.c",
+        &PreprocessConfig::default(),
+    );
+    let toks = get_token_strings(&out, &idents);
+    assert_eq!(
+        toks,
+        [
+            "\"same\"",
+            "\"r1.c\"",
+            "300",
+            "\"other\"",
+            "\"parse.y\"",
+            "100",
+            "101",
+        ]
+    );
+}
+
+/// Directive diagnostics, `-E -dD`, and `#pragma` lines after `#line` must
+/// all report the single presumed location (never physical, never doubled).
+#[test]
+fn test_line_directive_diagnostics_and_markers() {
+    let src = "#line 100 \"foo.y\"\n#define 1x\n#if 1 +\n#endif\nint x;\n";
+    let mut idents = IdentTable::new();
+    let stream = diag::init_stream("l2.c");
+    let tokens = Tokenizer::new(src.as_bytes(), stream, &mut idents).tokenize();
+    diag::capture_diagnostics();
+    preprocess_collecting(
+        tokens,
+        &Target::host(),
+        &mut idents,
+        "l2.c",
+        &PreprocessConfig::default(),
+    );
+    let lines = diag::take_captured_diagnostics();
+    assert!(
+        lines.iter().any(|l| l.starts_with("foo.y:100:")),
+        "expected `#define 1x` diagnostic at foo.y:100, got: {lines:?}"
+    );
+    assert!(
+        lines.iter().any(|l| l.starts_with("foo.y:101:")),
+        "expected `#if 1 +` diagnostic at foo.y:101, got: {lines:?}"
+    );
+
+    // `-E -dD` and `#pragma` after `#line 100` must not double-apply the delta.
+    let src2 = "#line 100\n#define A 1\n#pragma omp parallel\nint x;\n";
+    let mut idents2 = IdentTable::new();
+    let stream2 = diag::init_stream("l3.c");
+    let tokens2 = Tokenizer::new(src2.as_bytes(), stream2, &mut idents2).tokenize();
+    let cfg = PreprocessConfig {
+        preprocess_only: true,
+        keep_definitions: true,
+        ..Default::default()
+    };
+    let (out2, _) = preprocess_collecting(tokens2, &Target::host(), &mut idents2, "l3.c", &cfg);
+    let mut rendered = Vec::new();
+    crate::token::ppoutput::write_preprocessed(
+        &mut rendered,
+        &out2,
+        &idents2,
+        "l3.c",
+        crate::token::ppoutput::InitialDefinitions::default(),
+        crate::token::ppoutput::Layout {
+            markers: true,
+            language: LexerMode::C,
+            preprocessed: false,
+        },
+    )
+    .unwrap();
+    let text = String::from_utf8(rendered).unwrap();
+    assert!(
+        !text.contains("# 198 "),
+        "linemarker delta must not be applied twice: {text}"
+    );
+    assert!(
+        text.contains("# 100 \"l3.c\"\n#define A 1\n#pragma omp parallel\nint x;\n"),
+        "unexpected -E -dD output:\n{text}"
+    );
+}
+
+/// Non-UTF-8 `#include` filenames (on Unix) and Latin-1 comments under `-E -C`
+/// must survive byte-for-byte without U+FFFD substitution.
+#[test]
+fn test_non_utf8_include_and_latin1_comment_preserved() {
+    // Latin-1 comment under -E -C.
+    let src: &[u8] = b"/* caf\xe9 */\nint x;\n";
+    let mut idents = IdentTable::new();
+    let stream = diag::init_stream("c1.c");
+    let tokens = Tokenizer::new(src, stream, &mut idents)
+        .keeping_comments(true)
+        .tokenize();
+    let cfg = PreprocessConfig {
+        preprocess_only: true,
+        comments: Comments::InText,
+        ..Default::default()
+    };
+    let (out, _) = preprocess_collecting(tokens, &Target::host(), &mut idents, "c1.c", &cfg);
+    let mut rendered = Vec::new();
+    crate::token::ppoutput::write_preprocessed(
+        &mut rendered,
+        &out,
+        &idents,
+        "c1.c",
+        crate::token::ppoutput::InitialDefinitions::default(),
+        crate::token::ppoutput::Layout {
+            markers: false,
+            language: LexerMode::C,
+            preprocessed: false,
+        },
+    )
+    .unwrap();
+    assert!(
+        rendered.windows(6).any(|w| w == b"caf\xe9 *"),
+        "expected raw 0xe9 byte in -E -C output, got: {rendered:?}"
+    );
+
+    #[cfg(unix)]
+    {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+        let base = std::env::temp_dir().join(format!("c17_nonutf8_inc_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        struct Guard(std::path::PathBuf);
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _guard = Guard(base.clone());
+        let hdr_path = base.join(OsStr::from_bytes(b"caf\xe9.h"));
+        if std::fs::write(&hdr_path, b"#define NONUTF8_HDR 99\n").is_ok() {
+            let src_inc: &[u8] = b"#include \"caf\xe9.h\"\nint v = NONUTF8_HDR;\n";
+            let mut idents2 = IdentTable::new();
+            let s2 = diag::init_stream("u1.c");
+            let toks2 = Tokenizer::new(src_inc, s2, &mut idents2).tokenize();
+            let inc_dirs = vec![base.to_string_lossy().into_owned()];
+            let cfg2 = PreprocessConfig {
+                include_paths: &inc_dirs,
+                ..Default::default()
+            };
+            let (out2, _) =
+                preprocess_collecting(toks2, &Target::host(), &mut idents2, "u1.c", &cfg2);
+            assert!(
+                get_token_strings(&out2, &idents2).contains(&"99".to_string()),
+                "expected non-UTF-8 header to be included"
+            );
+        }
+    }
 }

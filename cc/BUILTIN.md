@@ -42,7 +42,7 @@ Differences from gcc's answers:
 | `offsetof` | 1 | 0 | Tagged `BUILTIN` |
 | `__builtin_va_list` | 1 | 0 | It is a type, but listed |
 | `__c11_atomic_*`, `__builtin_flt_rounds` | 1 | 0 | clang builtins gcc lacks |
-| `__builtin___mempcpy_chk`, `__builtin___stpncpy_chk`, `__builtin___vsprintf_chk` | 0 | 1 | Work (glibc's fortified headers use them) but are not tagged |
+| `__builtin___stpncpy_chk`, `__builtin___vsprintf_chk` | 1 | 1 | Tagged and supported (glibc's fortified headers use them) |
 
 `-fno-builtin` does not change any answer.
 
@@ -200,7 +200,7 @@ value gcc folds them to on both targets; at run time they stay undefined.
 | Builtin | Description |
 |---------|-------------|
 | `__builtin_constant_p(expr)` | 1 if `expr` is a compile-time constant, by gcc's rules. A parse-time constant (integer or floating) and the address of a string literal's first character (`"hi"`, `&"hi"[0]`, through a conversion that keeps the representation) answer 1 at once; any other pointer or aggregate, and anything at `-O0`, answers 0 at once. The rest becomes `Opcode::ConstantP` at `-O1`+, which `sccp` resolves to 1 if propagation proves the operand constant -- after inlining, so an inline function's parameter is one where the caller passes a constant -- and `ir::lower` resolves to 0 otherwise. An operand with side effects answers 0 and is not linearized; one that may only trap (`"hi"[0]`, `x / y`) is computed for the question and deleted unrun once it is answered |
-| `__builtin_types_compatible_p(t1, t2)` | `TypeTable::types_compatible` of two type names, top-level qualifiers ignored. **Bug:** an enumerated type is compatible with no integer type here (C17 6.7.2.2p4 makes it compatible with one; gcc uses `unsigned int`, or `int` with a negative enumerator), so `__builtin_types_compatible_p(enum E, unsigned)` is 0 where gcc answers 1, and `_Generic` misses the same association |
+| `__builtin_types_compatible_p(t1, t2)` | `TypeTable::types_compatible` of two type names, top-level qualifiers ignored, including C17 6.7.2.2p4 enum-to-compatible-integer compatibility (`TypeTable::enum_compatible_type`) |
 | `__builtin_classify_type(expr)` | A code for the type family after the usual conversions: 0 void, 1 integer (including `char`, enumerations and `_Bool`), 5 pointer (including arrays, functions and string literals), 8 real floating, 9 complex, 12 struct, 13 union. The argument is not evaluated |
 | `__builtin_has_attribute(T-or-E, attr)` | Whether a declaration or a type has an attribute, as an integer constant; the operand is not evaluated. See [ATTR.md](ATTR.md#__builtin_has_attribute) |
 | `__builtin_choose_expr(c, a, b)` | `a` or `b` by the constant `c`, selected in the parser; the other arm is parsed (so an undeclared name or unknown member in it is still an error) and then discarded, so it is never evaluated or linearized |

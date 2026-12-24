@@ -54,124 +54,76 @@ impl X86_64CodeGen {
             None => return,
         };
 
-        let ap_loc = self.get_location(ap_addr);
-
         // For x86-64 System V ABI:
         // va_list is a 24-byte struct. We initialize:
         // - gp_offset = fixed_gp_params * 8 (offset to first variadic GP arg in save area)
         // - fp_offset = 48 + fixed_fp_params * 16 (offset to first variadic FP arg)
         // - overflow_arg_area = where the variadic stack arguments begin
         // - reg_save_area = pointer to where we saved the argument registers
+        //
+        // Route through `va_list_base(..., Reg::R11)` so spilled `va_list *`
+        // pointers are dereferenced instead of overwritten as local objects,
+        // and use `Reg::R10` (declared clobbered for `VaStart`) instead of
+        // undeclared `%rax` (X86-2).
+        let Some((base, base_off)) = self.va_list_base(ap_addr, Reg::R11) else {
+            return;
+        };
 
         let gp_offset = (self.named_gp_regs * 8) as i64;
         let fp_offset = 48 + (self.named_fp_regs * 16) as i64;
         let reg_save_base = self.reg_save_area_offset;
+        let overflow_offset = self.named_incoming_end;
 
-        match ap_loc {
-            Loc::Stack(offset) => {
-                // gp_offset = offset to next variadic GP arg
-                self.push_lir(X86Inst::Mov {
-                    size: OperandSize::B32,
-                    src: GpOperand::Imm(gp_offset),
-                    dst: GpOperand::Mem(MemAddr::BaseOffset {
-                        base: Reg::Rbp,
-                        offset,
-                    }),
-                });
-                // fp_offset = offset to next variadic FP arg (48 + fixed_fp_params * 16)
-                self.push_lir(X86Inst::Mov {
-                    size: OperandSize::B32,
-                    src: GpOperand::Imm(fp_offset),
-                    dst: GpOperand::Mem(self.stack_field(offset, 4)),
-                });
-                // Past every named parameter that occupies the incoming
-                // area -- which is not the same as every named parameter that
-                // overflowed a register file. An X87 or MEMORY-class named
-                // parameter takes bytes here and no register at all, and
-                // alignment may pad between them, so the allocator hands us
-                // the displacement rather than a slot count.
-                let overflow_offset = self.named_incoming_end;
-                self.push_lir(X86Inst::Lea {
-                    // Not a stack slot: the overflow argument area is a real
-                    // `%rbp + 16` address, above the return address, where the
-                    // caller's stacked arguments begin.
-                    addr: MemAddr::BaseOffset {
-                        base: Reg::Rbp,
-                        offset: overflow_offset,
-                    },
-                    dst: Reg::Rax,
-                });
-                self.push_lir(X86Inst::Mov {
-                    size: OperandSize::B64,
-                    src: GpOperand::Reg(Reg::Rax),
-                    dst: GpOperand::Mem(self.stack_field(offset, 8)),
-                });
-                // reg_save_area = pointer to saved registers
-                self.push_lir(X86Inst::Lea {
-                    addr: MemAddr::BaseOffset {
-                        base: Reg::Rbp,
-                        offset: -reg_save_base,
-                    },
-                    dst: Reg::Rax,
-                });
-                self.push_lir(X86Inst::Mov {
-                    size: OperandSize::B64,
-                    src: GpOperand::Reg(Reg::Rax),
-                    dst: GpOperand::Mem(self.stack_field(offset, 16)),
-                });
-            }
-            Loc::Reg(r) => {
-                // Register contains the address of the va_list struct
-                // Use R10 as scratch to avoid clobbering the va_list address if r == Rax
-                // gp_offset = offset to next variadic GP arg
-                self.push_lir(X86Inst::Mov {
-                    size: OperandSize::B32,
-                    src: GpOperand::Imm(gp_offset),
-                    dst: GpOperand::Mem(MemAddr::BaseOffset { base: r, offset: 0 }),
-                });
-                // fp_offset = offset to next variadic FP arg
-                self.push_lir(X86Inst::Mov {
-                    size: OperandSize::B32,
-                    src: GpOperand::Imm(fp_offset),
-                    dst: GpOperand::Mem(MemAddr::BaseOffset { base: r, offset: 4 }),
-                });
-                // Past every named parameter that occupies the incoming
-                // area; see the sibling arm above.
-                let overflow_offset = self.named_incoming_end;
-                self.push_lir(X86Inst::Lea {
-                    // Not a stack slot: the overflow argument area is a real
-                    // `%rbp + 16` address, above the return address, where the
-                    // caller's stacked arguments begin.
-                    addr: MemAddr::BaseOffset {
-                        base: Reg::Rbp,
-                        offset: overflow_offset,
-                    },
-                    dst: Reg::R10,
-                });
-                self.push_lir(X86Inst::Mov {
-                    size: OperandSize::B64,
-                    src: GpOperand::Reg(Reg::R10),
-                    dst: GpOperand::Mem(MemAddr::BaseOffset { base: r, offset: 8 }),
-                });
-                // reg_save_area = pointer to saved registers
-                self.push_lir(X86Inst::Lea {
-                    addr: MemAddr::BaseOffset {
-                        base: Reg::Rbp,
-                        offset: -reg_save_base,
-                    },
-                    dst: Reg::R10,
-                });
-                self.push_lir(X86Inst::Mov {
-                    size: OperandSize::B64,
-                    src: GpOperand::Reg(Reg::R10),
-                    dst: GpOperand::Mem(MemAddr::BaseOffset {
-                        base: r,
-                        offset: 16,
-                    }),
-                });
-            }
-            _ => {}
-        }
+        // gp_offset = offset to next variadic GP arg
+        self.push_lir(X86Inst::Mov {
+            size: OperandSize::B32,
+            src: GpOperand::Imm(gp_offset),
+            dst: GpOperand::Mem(MemAddr::BaseOffset {
+                base,
+                offset: base_off,
+            }),
+        });
+        // fp_offset = offset to next variadic FP arg (48 + fixed_fp_params * 16)
+        self.push_lir(X86Inst::Mov {
+            size: OperandSize::B32,
+            src: GpOperand::Imm(fp_offset),
+            dst: GpOperand::Mem(MemAddr::BaseOffset {
+                base,
+                offset: base_off + 4,
+            }),
+        });
+        // overflow_arg_area = pointer past every named parameter on the stack.
+        self.push_lir(X86Inst::Lea {
+            addr: MemAddr::BaseOffset {
+                base: Reg::Rbp,
+                offset: overflow_offset,
+            },
+            dst: Reg::R10,
+        });
+        self.push_lir(X86Inst::Mov {
+            size: OperandSize::B64,
+            src: GpOperand::Reg(Reg::R10),
+            dst: GpOperand::Mem(MemAddr::BaseOffset {
+                base,
+                offset: base_off + 8,
+            }),
+        });
+        // reg_save_area = pointer to saved argument registers.
+        self.push_lir(X86Inst::Lea {
+            addr: MemAddr::BaseOffset {
+                base: Reg::Rbp,
+                offset: -reg_save_base,
+            },
+            dst: Reg::R10,
+        });
+        self.push_lir(X86Inst::Mov {
+            size: OperandSize::B64,
+            src: GpOperand::Reg(Reg::R10),
+            dst: GpOperand::Mem(MemAddr::BaseOffset {
+                base,
+                offset: base_off + 16,
+            }),
+        });
     }
 
     /// Helper for emit_va_arg: emit integer path for va_arg

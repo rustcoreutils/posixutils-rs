@@ -195,7 +195,10 @@ impl Parser<'_> {
                 self.skip_extensions();
                 group_attributed = self.pos != group_start;
                 // For int (*p)[3]: we're now at *p), base_type is int
-                let inner = self.parse_declarator_level(self.types.void_id, ctx, true);
+                let group_pos = self.current_pos();
+                let inner = self.with_nesting_guard(group_pos, |p| {
+                    p.parse_declarator_level(p.types.void_id, ctx, true)
+                });
                 group_fn_type = std::mem::replace(&mut self.pending_fn_type, outer_fn_type);
                 let inner = inner?;
                 self.expect_special(b')')?;
@@ -241,11 +244,14 @@ impl Parser<'_> {
 
         // Handle array declarators - collect all dimensions first
         let mut dimensions: Vec<(ArrayExtent, Position)> = Vec::new();
+        let mut param_array_quals = inner
+            .as_ref()
+            .map_or(TypeModifiers::empty(), |i| i.param_array_quals);
         while self.is_special(b'[') {
             let dim_pos = self.current_pos();
             self.advance();
             let outermost = dimensions.is_empty() && plain_inner;
-            let extent = self.parse_array_extent(
+            let (extent, quals) = self.parse_array_extent(
                 name,
                 dim_pos,
                 ctx,
@@ -253,6 +259,9 @@ impl Parser<'_> {
                 &mut vla_exprs,
                 &mut vla_pos,
             )?;
+            if outermost && ctx.is_parameter() {
+                param_array_quals |= quals;
+            }
             self.expect_special(b']')?;
             dimensions.push((extent, dim_pos));
         }
@@ -359,12 +368,15 @@ impl Parser<'_> {
             vla_pos,
             params,
             plain_name,
+            param_array_quals,
         })
     }
 
     /// The extent inside one `[ ]` of an array declarator, after the `[`.
     ///
-    /// A run-time extent's expression is appended to `vla`.
+    /// A run-time extent's expression is appended to `vla`. Also returns any
+    /// type qualifiers written inside the brackets so a parameter's outermost
+    /// array transfers them to its adjusted pointer type (C17 6.7.6.3p7).
     fn parse_array_extent(
         &mut self,
         name: StringId,
@@ -373,16 +385,24 @@ impl Parser<'_> {
         outermost: bool,
         vla: &mut Vec<Expr>,
         vla_pos: &mut Option<Position>,
-    ) -> ParseResult<ArrayExtent> {
+    ) -> ParseResult<(ArrayExtent, TypeModifiers)> {
         // C17 6.7.6.2p1: the optional type qualifiers and `static` belong to
         // the declaration of a function parameter -- `_Atomic` among them.
         let mut qualified = false;
+        let mut array_quals = TypeModifiers::empty();
         while let Some(name_id) = self.current_ident() {
             match name_id {
-                crate::kw::STATIC | crate::kw::ATOMIC => {}
-                _ if super::type_qualifier_modifier(name_id, self.types.target().arch)
-                    .is_some() => {}
-                _ => break,
+                crate::kw::STATIC => {}
+                crate::kw::ATOMIC => array_quals |= TypeModifiers::ATOMIC,
+                _ => {
+                    if let Some(m) =
+                        super::type_qualifier_modifier(name_id, self.types.target().arch)
+                    {
+                        array_quals |= m;
+                    } else {
+                        break;
+                    }
+                }
             }
             qualified = true;
             self.advance();
@@ -395,7 +415,7 @@ impl Parser<'_> {
         }
 
         if self.is_special(b']') {
-            return Ok(ArrayExtent::Unknown);
+            return Ok((ArrayExtent::Unknown, array_quals));
         }
         // `[*]`: a variable length array of unspecified size, which only a
         // prototype can declare (C17 6.7.6.2p4). `[*p]` is an expression.
@@ -411,14 +431,14 @@ impl Parser<'_> {
                 // known yet.
                 self.star_in_params.get_or_insert(dim_pos);
             }
-            return Ok(ArrayExtent::Variable);
+            return Ok((ArrayExtent::Variable, array_quals));
         }
 
         // Parse constant expression for array size (C99 6.7.5.2)
         let size_pos = self.current_pos();
         let expr = self.parse_assignment_expr()?;
         match self.eval_array_bound(&expr) {
-            Some(n) if n >= 0 => Ok(ArrayExtent::Known(n as usize)),
+            Some(n) if n >= 0 => Ok((ArrayExtent::Known(n as usize), array_quals)),
             // C17 6.7.6.2p1: the size shall be greater than zero. Zero itself
             // is a GNU extension gcc accepts, so only a negative size is
             // refused here.
@@ -440,7 +460,7 @@ impl Parser<'_> {
                 self.check_array_size_type(&expr, size_pos)?;
                 vla.push(expr);
                 vla_pos.get_or_insert(size_pos);
-                Ok(ArrayExtent::Variable)
+                Ok((ArrayExtent::Variable, array_quals))
             }
         }
     }
@@ -616,12 +636,7 @@ impl Parser<'_> {
     /// parameter is the parameter's, and `void f(void (*cb)(void)
     /// __attribute__((noreturn)));` does not make `f` noreturn.
     pub(crate) fn parse_parameter_list(&mut self) -> ParseResult<ParameterList> {
-        let saved_align = self.pending_alignas.take();
-        let saved_align_kw = self.pending_alignas_kw.take();
-        let saved_fn_attrs = std::mem::take(&mut self.pending_fn_attrs);
-        let saved_symbol_attrs = std::mem::take(&mut self.pending_symbol_attrs);
-        let saved_written_attrs = std::mem::take(&mut self.pending_written_attrs);
-        let saved_fn_type = std::mem::take(&mut self.pending_fn_type);
+        let saved_decl_attrs = self.take_pending_decl_attrs();
         // The parameter scope is opened and closed here rather than inside, so
         // that it is balanced however the inner parse exits. It used to be left
         // open on the `?` paths and on the trailing-comma `return Err`.
@@ -637,12 +652,7 @@ impl Parser<'_> {
         self.star_in_params = enclosing_star;
         self.param_list_depth -= 1;
         self.symbols.leave_scope();
-        self.pending_alignas = saved_align;
-        self.pending_alignas_kw = saved_align_kw;
-        self.pending_fn_attrs = saved_fn_attrs;
-        self.pending_symbol_attrs = saved_symbol_attrs;
-        self.pending_written_attrs = saved_written_attrs;
-        self.pending_fn_type = saved_fn_type;
+        self.restore_pending_decl_attrs(saved_decl_attrs);
         result
     }
 
@@ -724,6 +734,7 @@ impl Parser<'_> {
                 name_pos: param_name_pos,
                 typ: mut typ_id,
                 vla: mut vla_sizes,
+                param_array_quals,
                 ..
             } = self.parse_declarator(base_type_id, DeclaratorContext::Parameter)?;
             // The specifiers' extents are the innermost levels, as in any
@@ -749,10 +760,12 @@ impl Parser<'_> {
             // - Function type becomes pointer to function type
             let typ = self.types.get(typ_id);
             if typ.kind == TypeKind::Array && !self.types.is_vector(typ_id) {
-                // Convert array to pointer to element type
+                // Convert array to pointer to element type, keeping any
+                // qualifiers written inside the outermost `[]` (C17 6.7.6.3p7).
                 let element_type = typ.base.unwrap_or(self.types.void_id);
                 let ptr_type = Type {
                     kind: TypeKind::Pointer,
+                    modifiers: param_array_quals,
                     base: Some(element_type),
                     ..Default::default()
                 };
@@ -788,29 +801,7 @@ impl Parser<'_> {
                 Some(param_name)
             };
 
-            // Keep the run-time dimensions of a variably-modified element
-            // type; without them `int a[n][m]` indexes with a row stride of
-            // zero.
-            //
-            // `vla_sizes` runs outermost-first over the whole declarator,
-            // while only the element type matters after the array-to-pointer
-            // adjustment. The outermost dimension is the one that may be
-            // absent (`int a[][m]`), and C17 6.7.6.2p1 requires every later
-            // dimension to be present, so the element type's variable
-            // dimensions are exactly the trailing entries.
-            let elem_typ = self.types.get(typ_id).base;
-            let (vm_dims, discarded_dims) = match elem_typ {
-                Some(elem) => {
-                    let want = self.types.variable_array_levels(elem);
-                    let skip = vla_sizes.len().saturating_sub(want);
-                    // The leading entries are the dimensions the
-                    // array-to-pointer adjustment removes. They are still
-                    // evaluated on entry, so they are kept for their side
-                    // effects -- see `Parameter::discarded_dims`.
-                    (vla_sizes[skip..].to_vec(), vla_sizes[..skip].to_vec())
-                }
-                None => (Vec::new(), vla_sizes.clone()),
-            };
+            let (vm_dims, discarded_dims) = self.split_param_vm_dims(typ_id, &vla_sizes);
 
             // C17 6.7.6.3p10: `void` may appear as a parameter only as the
             // unnamed sole item in the list -- and then it means the function
@@ -922,5 +913,30 @@ impl Parser<'_> {
             prototyped,
             star: None,
         })
+    }
+
+    /// Split a parameter's declarator VLA extents into `(vm_dims, discarded_dims)`
+    /// after array-to-pointer adjustment: trailing dimensions belong to the
+    /// pointed-to variably modified type, while leading dimensions removed by
+    /// array adjustment are kept in `discarded_dims` for their side effects.
+    pub(super) fn split_param_vm_dims(
+        &self,
+        adjusted_typ: TypeId,
+        vla_sizes: &[Expr],
+    ) -> (Vec<Expr>, Vec<Expr>) {
+        let mut target = adjusted_typ;
+        while self.types.kind(target) == TypeKind::Pointer {
+            let Some(next) = self.types.get(target).base else {
+                break;
+            };
+            target = next;
+        }
+        if target != adjusted_typ {
+            let want = self.types.total_vm_variable_levels(target);
+            let skip = vla_sizes.len().saturating_sub(want);
+            (vla_sizes[skip..].to_vec(), vla_sizes[..skip].to_vec())
+        } else {
+            (Vec::new(), vla_sizes.to_vec())
+        }
     }
 }

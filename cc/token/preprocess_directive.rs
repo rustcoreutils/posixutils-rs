@@ -283,7 +283,7 @@ impl<'a> Preprocessor<'a> {
         // token as a directive name and delete the rest of the line.
         match iter.peek() {
             None => return,
-            Some(next) if next.pos.newline => return,
+            Some(next) if next.pos.newline() => return,
             Some(_) => {}
         }
 
@@ -465,11 +465,13 @@ impl<'a> Preprocessor<'a> {
         // An optional filename follows; without one the marker renumbers the
         // current file rather than renaming it.
         let mut name = None;
+        let mut end_pos = number.pos;
         if let Some(tok) = iter.peek() {
-            if !tok.pos.newline && tok.typ == TokenType::String {
+            if !tok.pos.newline() && tok.typ == TokenType::String {
                 if let TokenValue::String(spelled) = &tok.value {
                     name = Some(decode_string_spelling(spelled));
                 }
+                end_pos = tok.pos;
                 iter.next();
             }
         }
@@ -481,11 +483,12 @@ impl<'a> Preprocessor<'a> {
         let mut is_system = false;
         let (mut entering, mut returning) = (false, false);
         // Where the text stood before the marker, which an entry is made from.
-        let from = self.remap_pos(number.pos);
+        let from = number.pos;
         while let Some(tok) = iter.peek() {
-            if tok.pos.newline {
+            if tok.pos.newline() {
                 break;
             }
+            end_pos = tok.pos;
             if let TokenValue::Number(flag) = &tok.value {
                 match flag.as_str() {
                     "1" => entering = true,
@@ -496,8 +499,7 @@ impl<'a> Preprocessor<'a> {
             }
             iter.next();
         }
-        let stream = self.set_line_marker(line, name, is_system);
-        let at = Position::new(stream, line, 1);
+        let (stream, at) = self.set_line_marker(end_pos, line, name, is_system);
         let (change, pos) = if entering {
             (FileChange::Enter { stream }, from)
         } else if returning {
@@ -518,7 +520,7 @@ impl<'a> Preprocessor<'a> {
     /// `handle_directive`; this is that check applied to the operands.
     fn next_on_line(&self, iter: &mut TokenCursor) -> Option<Token> {
         match iter.peek() {
-            Some(token) if !token.pos.newline => iter.next(),
+            Some(token) if !token.pos.newline() => iter.next(),
             _ => None,
         }
     }
@@ -573,7 +575,7 @@ impl<'a> Preprocessor<'a> {
     /// about anything after them -- usually a stale `#endif MACRO` left from
     /// before comments were the convention -- in its `-Wendif-labels` group.
     fn warn_extra_tokens(&self, iter: &mut TokenCursor, directive: &str) {
-        if iter.peek().is_some_and(|t| !t.pos.newline) {
+        if iter.peek().is_some_and(|t| !t.pos.newline()) {
             let pos = iter.peek().map(|t| t.pos).unwrap_or_default();
             let template = "extra tokens at end of #{0} directive";
             if matches!(directive, "else" | "endif") {
@@ -593,7 +595,7 @@ impl<'a> Preprocessor<'a> {
     fn directive_line_text(directive: &str, line: &[Token], idents: &IdentTable) -> String {
         let mut out = format!("#{directive}");
         for (i, token) in line.iter().enumerate() {
-            if i == 0 || token.pos.whitespace {
+            if i == 0 || token.pos.whitespace() {
                 out.push(' ');
             }
             out.push_str(&show_token(token, idents));
@@ -630,7 +632,7 @@ impl<'a> Preprocessor<'a> {
         if diag::error_count() != errors {
             return;
         }
-        let mut marker = Token::new(TokenType::Pragma, self.remap_pos(hash_pos));
+        let mut marker = Token::new(TokenType::Pragma, hash_pos);
         marker.value = TokenValue::String(format!(
             "{}{}",
             PRAGMA_TEXT_PREFIX,
@@ -641,7 +643,7 @@ impl<'a> Preprocessor<'a> {
 
     fn skip_to_eol(&self, iter: &mut TokenCursor) {
         while let Some(token) = iter.peek() {
-            if token.pos.newline {
+            if token.pos.newline() {
                 break;
             }
             iter.next();
@@ -690,7 +692,7 @@ impl<'a> Preprocessor<'a> {
         let mut variadic_name = None;
 
         if let Some(next) = iter.peek() {
-            if !next.pos.whitespace {
+            if !next.pos.whitespace() {
                 if let TokenValue::Special(code) = &next.value {
                     if *code == b'(' as u32 {
                         is_function = true;
@@ -796,7 +798,7 @@ impl<'a> Preprocessor<'a> {
         // defines `A` as `+1`, and so does this.
         if !is_function {
             if let Some(next) = iter.peek() {
-                if !next.pos.newline && !next.pos.whitespace {
+                if !next.pos.newline() && !next.pos.whitespace() {
                     diag::pedwarn_default(
                         next.pos,
                         &gettext("ISO C99 requires whitespace after the macro name"),
@@ -1001,8 +1003,21 @@ impl<'a> Preprocessor<'a> {
         }
     }
 
+    /// True when any conditional group enclosing the innermost one is
+    /// skipping, so diagnostics on an inner `#else`/`#endif` are suppressed.
+    fn enclosing_is_skipping(&self) -> bool {
+        self.cond_stack.len() >= 2
+            && self.cond_stack[..self.cond_stack.len() - 1]
+                .iter()
+                .any(|c| c.state != CondState::Active)
+    }
+
     fn handle_else(&mut self, iter: &mut TokenCursor, pos: Position) {
-        self.warn_extra_tokens(iter, "else");
+        if self.enclosing_is_skipping() {
+            self.skip_to_eol(iter);
+        } else {
+            self.warn_extra_tokens(iter, "else");
+        }
 
         let Some(cond) = self.cond_stack.last_mut() else {
             diag::error(pos, &gettext("#else without #if"));
@@ -1033,7 +1048,11 @@ impl<'a> Preprocessor<'a> {
     }
 
     fn handle_endif(&mut self, iter: &mut TokenCursor, pos: Position) {
-        self.warn_extra_tokens(iter, "endif");
+        if self.enclosing_is_skipping() {
+            self.skip_to_eol(iter);
+        } else {
+            self.warn_extra_tokens(iter, "endif");
+        }
         if self.cond_stack.pop().is_none() {
             diag::error(pos, &gettext("#endif without #if"));
         }
@@ -1059,11 +1078,10 @@ impl<'a> Preprocessor<'a> {
             return;
         }
         // The includer resumes on the line after the directive, which may
-        // have run on over spliced lines. The `#` is already where any
-        // `#line` put it; the operand is counted from it physically.
+        // have run on over spliced lines.
         let directive_lines = path_tokens
             .last()
-            .map_or(0, |t| t.pos.line.saturating_sub(self.physical_line));
+            .map_or(0, |t| t.pos.line.saturating_sub(hash_token.pos.line));
 
         // Check if we need macro expansion (C99 6.10.2)
         // If the first token is not < or ", expand macros first
@@ -1121,43 +1139,50 @@ impl<'a> Preprocessor<'a> {
             },
         };
 
+        let file_path = bytes_to_path(&filename);
+        let display_name = String::from_utf8_lossy(&filename);
+
         // Find and include the file
-        if let Some((source, pos)) = self.find_include_file(&filename, is_system, is_include_next) {
+        if let Some((source, pos)) = self.find_include_file(&file_path, is_system, is_include_next)
+        {
             match source {
                 IncludeSource::File(path) => {
                     self.record_dependency(&path, pos);
                     self.include_file(&path, output, idents, hash_token, site, pos);
                 }
                 IncludeSource::Builtin(content) => {
-                    self.include_builtin(&filename, content, output, idents, hash_token, site);
+                    self.include_builtin(&display_name, content, output, idents, hash_token, site);
                 }
             }
         } else {
             diag::error_args(
                 hash_token.pos,
                 "'{0}': file not found",
-                &[&filename.to_string()],
+                &[display_name.as_ref()],
             );
         }
     }
 
-    /// The header a `#include` operand names, and whether it was spelled
-    /// `<...>`. `None` when the operand is neither form of C17 6.10.2p2-4.
-    fn parse_include_path(&self, tokens: &[Token], idents: &IdentTable) -> Option<(String, bool)> {
+    /// The header a `#include` operand names as raw source bytes, and whether
+    /// it was spelled `<...>`. `None` when the operand is neither form of
+    /// C17 6.10.2p2-4.
+    fn parse_include_path(&self, tokens: &[Token], idents: &IdentTable) -> Option<(Vec<u8>, bool)> {
         if tokens.is_empty() {
-            return Some((String::new(), false));
+            return None;
         }
 
         // A header name the lexer already recognised (C99 6.4.7): one token,
         // delimiters included, with nothing inside it reinterpreted.
         if let TokenValue::HeaderName(h) = &tokens[0].value {
-            let spelled = payload_text(h);
-            let is_system = spelled.starts_with('<');
-            let name = spelled
-                .strip_prefix(['<', '"'])
-                .and_then(|r| r.strip_suffix(['>', '"']))
-                .unwrap_or(&spelled);
-            return Some((name.to_string(), is_system));
+            let raw: Vec<u8> = payload_bytes(h).collect();
+            let is_system = raw.first() == Some(&b'<');
+            let inner = match (raw.first(), raw.last()) {
+                (Some(b'<'), Some(b'>')) | (Some(b'"'), Some(b'"')) if raw.len() >= 2 => {
+                    &raw[1..raw.len() - 1]
+                }
+                _ => &raw[..],
+            };
+            return Some((inner.to_vec(), is_system));
         }
 
         // Otherwise the header name came out of a macro expansion, and has to
@@ -1167,15 +1192,18 @@ impl<'a> Preprocessor<'a> {
         if let TokenValue::Special(code) = &tokens[0].value {
             if *code == b'<' as u32 {
                 // System include - collect until >
-                let mut filename = String::new();
+                let mut filename = Vec::new();
                 for token in &tokens[1..] {
                     if let TokenValue::Special(c) = &token.value {
                         if *c == b'>' as u32 {
                             break;
                         }
-                        filename.push(*c as u8 as char);
+                        filename
+                            .extend_from_slice(crate::token::lexer::show_special(*c).as_bytes());
+                    } else if let TokenValue::String(s) = &token.value {
+                        filename.extend(payload_bytes(s));
                     } else {
-                        filename.push_str(&self.token_to_string(token, idents));
+                        filename.extend_from_slice(self.token_to_string(token, idents).as_bytes());
                     }
                 }
                 return Some((filename, true));
@@ -1184,7 +1212,7 @@ impl<'a> Preprocessor<'a> {
 
         // Check for "filename"
         if let TokenValue::String(s) = &tokens[0].value {
-            return Some((payload_text(s), false));
+            return Some((payload_bytes(s).collect(), false));
         }
 
         // C17 6.10.2p4: after replacement the operand has to match one of
@@ -1217,14 +1245,18 @@ impl<'a> Preprocessor<'a> {
     /// `None` for one found by absolute path or beside the including file.
     pub(super) fn find_include_file(
         &self,
-        filename: &str,
+        filename: &Path,
         is_system: bool,
         is_include_next: bool,
     ) -> Option<(IncludeSource, Option<SearchPos>)> {
+        // A directory with the same name is not a header: continue searching
+        // later directories, as gcc and clang do.
+        let is_readable_file = |p: &Path| p.exists() && !p.is_dir();
+
         // Absolute path
-        if filename.starts_with('/') {
-            let path = PathBuf::from(filename);
-            if path.exists() {
+        if filename.is_absolute() {
+            let path = filename.to_path_buf();
+            if is_readable_file(&path) {
                 return Some((IncludeSource::File(path), None));
             }
             return None;
@@ -1232,9 +1264,12 @@ impl<'a> Preprocessor<'a> {
 
         // The `"..."` form searches the including file's own directory first
         // (POSIX c17, OPTIONS, -I), then proceeds as for the `<...>` form.
-        if !is_system && !is_include_next {
+        // In the primary source file (`include_depth == 0`), `#include_next`
+        // and `__has_include_next` have no enclosing header to advance past,
+        // so gcc and clang fall back to normal search from `current_dir`.
+        if !is_system && (!is_include_next || self.include_depth == 0) {
             let relative_path = Path::new(&self.current_dir).join(filename);
-            if relative_path.exists() {
+            if is_readable_file(&relative_path) {
                 return Some((IncludeSource::File(relative_path), None));
             }
         }
@@ -1254,8 +1289,7 @@ impl<'a> Preprocessor<'a> {
                 .filter(|&(pos, _)| pos >= start)
                 .find_map(|(pos, dir)| {
                     let path = Path::new(dir).join(filename);
-                    path.exists()
-                        .then_some((IncludeSource::File(path), Some(pos)))
+                    is_readable_file(&path).then_some((IncludeSource::File(path), Some(pos)))
                 })
         };
 
@@ -1273,8 +1307,10 @@ impl<'a> Preprocessor<'a> {
         // its own limits.h or stddef.h must win — and ahead of the system's,
         // to which a bundled header may forward with `#include_next`.
         if start <= SearchPos::Bundled && self.use_builtin_headers {
-            if let Some(content) = builtin_headers::get_builtin_header(filename, self.target.arch) {
-                return Some((IncludeSource::Builtin(content), Some(SearchPos::Bundled)));
+            if let Some(name) = filename.to_str() {
+                if let Some(content) = builtin_headers::get_builtin_header(name, self.target.arch) {
+                    return Some((IncludeSource::Builtin(content), Some(SearchPos::Bundled)));
+                }
             }
         }
 
@@ -1299,7 +1335,7 @@ impl<'a> Preprocessor<'a> {
         {
             if let Some(dir) = crate::linkargs::host_include_dir() {
                 let path = Path::new(dir).join(filename);
-                if path.exists() {
+                if is_readable_file(&path) {
                     return Some((IncludeSource::File(path), Some(SearchPos::HostCompiler)));
                 }
             }
@@ -1400,7 +1436,7 @@ impl<'a> Preprocessor<'a> {
 
     /// A `#` that begins a line, i.e. one that introduces a directive.
     fn is_directive_hash(token: &Token) -> bool {
-        token.pos.newline && Self::is_punct(token, b'#' as u32)
+        token.pos.newline() && Self::is_punct(token, b'#' as u32)
     }
 
     fn is_punct(token: &Token, code: u32) -> bool {
@@ -1519,7 +1555,7 @@ impl<'a> Preprocessor<'a> {
         // `-pedantic-errors` reaches it.
         let is_system = match search_pos {
             Some(pos) => pos.is_system(),
-            None => diag::stream_is_system(hash_token.pos.stream),
+            None => diag::position_is_system(hash_token.pos),
         };
         diag::set_stream_system(stream_id, is_system);
 
@@ -1626,7 +1662,7 @@ impl<'a> Preprocessor<'a> {
         &self,
         output: &mut Vec<Token>,
         included: Vec<Token>,
-        stream: u16,
+        stream: u32,
         site: IncludeSite,
     ) {
         self.mark_file_change(output, FileChange::Enter { stream }, site.from);
@@ -1725,10 +1761,10 @@ impl<'a> Preprocessor<'a> {
         // The words and strings, for `#pragma GCC diagnostic`'s checks.
         let pieces: Vec<(DiagPiece, Position)> = line
             .iter()
-            .map(|t| (DiagPiece::of(t, idents), self.remap_pos(t.pos)))
+            .map(|t| (DiagPiece::of(t, idents), t.pos))
             .collect();
-        let emit_verbatim = |pp: &mut Self, output: &mut Vec<Token>| {
-            let mut marker = Token::new(TokenType::Pragma, pp.remap_pos(hash_pos));
+        let emit_verbatim = |output: &mut Vec<Token>| {
+            let mut marker = Token::new(TokenType::Pragma, hash_pos);
             marker.value = TokenValue::String(format!("{}{}", PRAGMA_TEXT_PREFIX, verbatim));
             output.push(marker);
         };
@@ -1744,16 +1780,11 @@ impl<'a> Preprocessor<'a> {
                     if self.preprocess_only
                         && matches!(name, "pack" | "scalar_storage_order" | "GCC")
                     {
-                        emit_verbatim(self, output);
+                        emit_verbatim(output);
                         return;
                     }
                     if name == "pack" {
-                        // A directive handler pulls its own tokens, so they
-                        // never pass the remap in the main loop. Attribute the
-                        // position once, here, rather than at the one use that
-                        // needs it: `parse_pack_body` reports five diagnostics
-                        // from this position.
-                        let pos = self.remap_pos(token.pos);
+                        let pos = token.pos;
                         iter.next(); // consume "pack"
                         if let Some(action) = self.parse_pack_pragma(iter, idents, pos) {
                             self.push_parser_pragma(output, LayoutPragma::Pack(action), pos);
@@ -1764,7 +1795,7 @@ impl<'a> Preprocessor<'a> {
                         // Layout too, and carried the same way. Read from
                         // the line's text, which spells `big-endian` whole
                         // where its tokens are `big`, `-` and `endian`.
-                        let pos = self.remap_pos(token.pos);
+                        let pos = token.pos;
                         let body = verbatim.strip_prefix("#pragma").unwrap_or(&verbatim);
                         if let Some(pragma) = parse_pragma_text(body, pos) {
                             self.push_parser_pragma(output, pragma, pos);
@@ -1775,13 +1806,13 @@ impl<'a> Preprocessor<'a> {
                         // `GCC visibility` is the parser's, and travels the
                         // same way; every other `GCC` pragma, and a
                         // visibility one that does nothing, as its text.
-                        let pos = self.remap_pos(token.pos);
+                        let pos = token.pos;
                         let body = verbatim.strip_prefix("#pragma").unwrap_or(&verbatim);
                         match parse_pragma_text(body, pos) {
                             Some(pragma) => self.push_parser_pragma(output, pragma, pos),
                             None => {
                                 check_diagnostic_pragma(&pieces);
-                                emit_verbatim(self, output);
+                                emit_verbatim(output);
                             }
                         }
                         return;
@@ -1827,7 +1858,7 @@ impl<'a> Preprocessor<'a> {
                         }
                         // Acted on, and still reproduced: a `.i` that had lost
                         // its `#pragma once` would be included twice.
-                        emit_verbatim(self, output);
+                        emit_verbatim(output);
                         return;
                     } else if name == "STDC" {
                         let pos = token.pos;
@@ -1884,7 +1915,7 @@ impl<'a> Preprocessor<'a> {
                             );
                         }
 
-                        emit_verbatim(self, output);
+                        emit_verbatim(output);
                         return;
                     }
                 }
@@ -1895,7 +1926,7 @@ impl<'a> Preprocessor<'a> {
         // OpenMP, a vendor pragma -- is carried through unchanged rather than
         // discarded. `#pragma weak` travels this way too, and the compiler
         // reads it from the carried text (`pragma_weak_names`).
-        emit_verbatim(self, output);
+        emit_verbatim(output);
     }
 
     /// Handle the `_Pragma` operator (C99 6.10.9): `_Pragma("string")` is
@@ -1933,7 +1964,7 @@ impl<'a> Preprocessor<'a> {
         // was quietly dropped while the `#pragma` spelling was honoured would
         // be the same wrong struct in the spelling nobody tested.
         if let TokenValue::String(body) = &token.value {
-            let pos = self.remap_pos(token.pos);
+            let pos = token.pos;
             // Under `-E` every one travels as its text; see `handle_pragma`.
             let quiet = self.preprocess_only;
             let mut act = || match parse_pragma_text(body, pos).filter(|_| !quiet) {
@@ -1955,7 +1986,7 @@ impl<'a> Preprocessor<'a> {
                     // A `GCC diagnostic` one is checked, every report at
                     // the `_Pragma`, as gcc gives them.
                     let text = destringify(&payload_text(body));
-                    let at = self.remap_pos(pragma_pos);
+                    let at = pragma_pos;
                     let pieces: Vec<(DiagPiece, Position)> = DiagPiece::split(&text)
                         .into_iter()
                         .map(|p| (p, at))
@@ -2028,10 +2059,11 @@ impl<'a> Preprocessor<'a> {
             return;
         }
 
-        let tokens = self.collect_to_eol(iter);
+        let raw_tokens = self.collect_to_eol(iter);
+        let directive_end = raw_tokens.last().map_or(directive_pos, |t| t.pos);
         // Macro-replaced as ordinary text (C17 6.10.4p5), not as a `#if`
         // operand: an identifier left over is no line number, not a zero.
-        let tokens = self.preprocess(tokens, idents);
+        let tokens = self.preprocess(raw_tokens, idents);
         if tokens.is_empty() {
             diag::error(directive_pos, &gettext("#line requires a line number"));
             return;
@@ -2083,14 +2115,10 @@ impl<'a> Preprocessor<'a> {
             TokenValue::String(s) => Some(decode_string_spelling(s)),
             _ => None,
         });
-        let is_system = diag::stream_is_system(self.physical_stream);
-        let stream = self.set_line_marker(line_num, name, is_system);
+        let is_system = diag::position_is_system(directive_pos);
+        let (_, at) = self.set_line_marker(directive_end, line_num, name, is_system);
         // gcc's `-E` marks the change whether or not it moves the text.
-        self.mark_file_change(
-            output,
-            FileChange::Rename,
-            Position::new(stream, line_num, 1),
-        );
+        self.mark_file_change(output, FileChange::Rename, at);
     }
 
     /// The line number a `#line` digit sequence names, as gcc reads it.
@@ -2116,19 +2144,55 @@ impl<'a> Preprocessor<'a> {
     /// `__has_include` / `__has_include_next`: whether the `#include` or
     /// `#include_next` of the operand would find a file.
     pub(super) fn eval_has_include(
-        &self,
+        &mut self,
         args: &[Vec<Token>],
-        idents: &IdentTable,
+        idents: &mut IdentTable,
         is_include_next: bool,
     ) -> bool {
         if args.is_empty() {
             return false;
         }
+        let arg = &args[0];
+        let needs_expansion = !arg.is_empty()
+            && !matches!(
+                arg[0].value,
+                TokenValue::String(_) | TokenValue::HeaderName(_)
+            )
+            && !matches!(arg[0].value, TokenValue::Special(c) if c == b'<' as u32);
+        let expanded;
+        let path_tokens = if needs_expansion {
+            self.cond_stack.push(Conditional {
+                state: CondState::Active,
+                had_true: true,
+                seen_else: false,
+                pos: Position::default(),
+            });
+            expanded = self.preprocess(arg.clone(), idents);
+            self.cond_stack.pop();
+            &expanded
+        } else {
+            arg
+        };
 
-        let Some((filename, is_system)) = self.parse_include_path(&args[0], idents) else {
+        let Some((filename, is_system)) = self.parse_include_path(path_tokens, idents) else {
             return false;
         };
-        self.find_include_file(&filename, is_system, is_include_next)
+        let file_path = bytes_to_path(&filename);
+        self.find_include_file(&file_path, is_system, is_include_next)
             .is_some()
+    }
+}
+
+/// Convert raw header-name bytes into a filesystem `PathBuf` without UTF-8 loss on Unix.
+fn bytes_to_path(bytes: &[u8]) -> PathBuf {
+    #[cfg(unix)]
+    {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+        PathBuf::from(OsStr::from_bytes(bytes))
+    }
+    #[cfg(not(unix))]
+    {
+        PathBuf::from(String::from_utf8_lossy(bytes).as_ref())
     }
 }

@@ -16,6 +16,21 @@ use crate::types::{TypeId, TypeTable};
 use crate::units::Bits;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::hash::Hash;
+use std::sync::OnceLock;
+
+/// Whether the register-allocation verifier should run on each function.
+///
+/// Always enabled in debug builds, and opt-in at runtime in release builds via
+/// `C17_VERIFY_REGALLOC=1` (TEST-4).
+pub fn verify_enabled() -> bool {
+    if cfg!(debug_assertions) {
+        return true;
+    }
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var_os("C17_VERIFY_REGALLOC").is_some_and(|v| v != "0" && !v.is_empty())
+    })
+}
 
 mod verify;
 pub use verify::{

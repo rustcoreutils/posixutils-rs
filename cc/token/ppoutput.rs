@@ -62,7 +62,7 @@ impl Place {
         Place {
             file: marker_file_name(&name).to_string(),
             line,
-            system: diag::stream_is_system(pos.stream),
+            system: diag::position_is_system(pos),
         }
     }
 
@@ -237,7 +237,7 @@ struct Written {
     /// Its spelling, which the next one must not lex back into.
     text: String,
     /// The stream it came from.
-    stream: u16,
+    stream: u32,
     /// The source line it ends on.
     end_line: u32,
     /// It is a comment `-C` kept.
@@ -320,7 +320,7 @@ pub fn write_preprocessed(
         let beside_comment = prev
             .as_ref()
             .is_some_and(|w| w.comment && w.stream == token.pos.stream && w.end_line == place.line);
-        let starts_line = token.pos.newline && !beside_comment;
+        let starts_line = token.pos.newline() && !beside_comment;
         let mut marker = false;
         if starts_line {
             p.line_change(&place, indentation(token.pos))?;
@@ -332,12 +332,12 @@ pub fn write_preprocessed(
             let later = prev
                 .as_ref()
                 .is_some_and(|w| w.stream == token.pos.stream && place.line > p.src_line);
-            let elsewhere = token.pos.whitespace && place.line != p.src_line;
+            let elsewhere = token.pos.whitespace() && place.line != p.src_line;
             if p.adjusts_lines() && (later || elsewhere) {
                 let spaces = indentation(token.pos).saturating_sub(1);
                 marker = p.line_change(&place, spaces)?;
                 p.out.write_all(b" ")?;
-            } else if token.pos.whitespace
+            } else if token.pos.whitespace()
                 || prev.as_ref().is_some_and(|w| p.would_merge(&w.text, &text))
             {
                 p.out.write_all(b" ")?;

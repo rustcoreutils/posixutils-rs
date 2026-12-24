@@ -1043,7 +1043,7 @@ pub enum Loc {
     Global(String),
 }
 
-// Register Allocator (Linear Scan)
+// Register Allocator (Chordal Graph Coloring)
 
 /// A register as the allocation verifier compares them: an X register, or
 /// one half of a V register -- a call keeps the low half of V8-V15 only.
@@ -1252,12 +1252,10 @@ pub fn get_constraint_info_aarch64(
         involved.extend(insn.src.iter().copied());
     }
     let mut clobbers: Vec<Reg> = AARCH64_SCRATCH_REGS.to_vec();
-    // The atomic emitters additionally use X0/X1/X2 (and X8 for the store-
-    // exclusive status) as fixed scratch. Those *are* in Reg::allocatable(),
-    // so without declaring them a live pseudo the allocator placed there is
-    // destroyed by any atomic operation its range crosses.
+    // The atomic emitters use X9-X11/X16-X17 (already in AARCH64_SCRATCH_REGS)
+    // plus X8 for the store-exclusive status (A64-3: X0-X2 are not used).
     if insn.op.is_atomic() {
-        clobbers.extend([Reg::X0, Reg::X1, Reg::X2, Reg::X8]);
+        clobbers.push(Reg::X8);
     }
 
     // The TLS descriptor sequence is fixed to x0 (the descriptor address, and
@@ -1303,6 +1301,9 @@ struct Clobbering {
     returns_twice: HashSet<usize>,
     /// Each inline asm that clobbers a V register, with the ones it names.
     fp_asms: Vec<(usize, Vec<VReg>)>,
+    /// All inline asm positions, so `compute_asm_free_regs` knows every free
+    /// GP register at each asm statement (A64-8).
+    asm_positions: Vec<usize>,
     /// The constraint points that clobber a register a value may be in, or
     /// an argument arrives in: the others clobber only codegen scratch.
     points: Vec<ConstraintPoint<Reg>>,
@@ -1337,14 +1338,21 @@ impl Clobbering {
             .map(|(pos, insn)| (pos, asm_clobbered(insn, parse_fp_clobber_name)))
             .filter(|(_, regs)| !regs.is_empty())
             .collect();
+        let asm_positions: Vec<usize> = insns
+            .iter()
+            .enumerate()
+            .filter_map(|(pos, insn)| (insn.op == Opcode::Asm).then_some(pos))
+            .collect();
         let mut positions: std::collections::BTreeSet<usize> = calls.iter().copied().collect();
         positions.extend(fp_asms.iter().map(|&(pos, _)| pos));
+        positions.extend(asm_positions.iter().copied());
         positions.extend(points.iter().map(|cp| cp.position));
         Self {
             crossings: crate::arch::regalloc::crossings(func, live_out, &positions),
             calls: calls.to_vec(),
             returns_twice,
             fp_asms,
+            asm_positions,
             points,
         }
     }
@@ -1606,6 +1614,9 @@ pub struct RegAlloc {
     /// An argument arriving in more than one register -- an HFA, a
     /// two-register composite -- by how many. Its location names the first.
     arg_span: HashMap<PseudoId, usize>,
+    /// Allocatable GP registers genuinely free at each `Opcode::Asm` position
+    /// (A64-8).
+    asm_free_regs: HashMap<usize, Vec<Reg>>,
 }
 
 impl RegAlloc {
@@ -1649,7 +1660,12 @@ impl RegAlloc {
             global_registers: Vec::new(),
             slot_bytes: HashMap::new(),
             arg_span: HashMap::new(),
+            asm_free_regs: HashMap::new(),
         }
+    }
+
+    pub fn asm_free_regs(&self) -> &HashMap<usize, Vec<Reg>> {
+        &self.asm_free_regs
     }
 
     /// An allocator that reserves a stack-protector canary slot when
@@ -1748,13 +1764,14 @@ impl RegAlloc {
         self.place_locals(func, types, &intervals, rest);
         self.run_chordal_color(func, types, intervals, &clobbering);
         self.place_stack_slots(func);
+        self.compute_asm_free_regs(func, &clobbering);
         if func.vector_pcs {
             self.add_vector_pcs_saves(func, !call_positions.is_empty());
         }
         // In register order, so the prologue saves them in pairs as gcc
         // does: `stp d8, d9`.
         self.used_callee_saved_fp.sort();
-        if cfg!(debug_assertions) {
+        if crate::arch::regalloc::verify_enabled() {
             self.verify(func, types, &constraint_points, &call_positions);
         }
 
@@ -1823,6 +1840,49 @@ impl RegAlloc {
         self.frame_base = FrameBase::Fp;
         self.slot_bytes.clear();
         self.arg_span.clear();
+        self.asm_free_regs.clear();
+    }
+
+    /// Record the allocatable GP registers genuinely free at each `Opcode::Asm`
+    /// statement (not live across or touching it, not holding an operand, not
+    /// pinned/clobbered, and not an unsaved callee-saved register) (A64-8).
+    fn compute_asm_free_regs(&mut self, func: &Function, clobbering: &Clobbering) {
+        if clobbering.asm_positions.is_empty() {
+            return;
+        }
+        let allocatable = self.allocatable_regs();
+        let insns: Vec<&Instruction> = func.blocks.iter().flat_map(|b| &b.insns).collect();
+        for &pos in &clobbering.asm_positions {
+            let Some(asm) = insns[pos].extra().asm_data.as_deref() else {
+                continue;
+            };
+            let mut occupied: HashSet<Reg> = HashSet::new();
+            for (p, _) in clobbering.crossings[&pos].touching() {
+                if let Some(Loc::Reg(r)) = self.locations.get(&p) {
+                    occupied.insert(*r);
+                }
+            }
+            for c in asm.outputs.iter().chain(&asm.inputs) {
+                if let Some(Loc::Reg(r)) = self.locations.get(&c.pseudo) {
+                    occupied.insert(*r);
+                }
+            }
+            for r in asm_pinned_regs_aarch64(asm).into_iter().flatten() {
+                occupied.insert(r);
+            }
+            for r in asm.clobbers.iter().filter_map(|c| parse_gp_clobber_name(c)) {
+                occupied.insert(r);
+            }
+            let free: Vec<Reg> = allocatable
+                .iter()
+                .copied()
+                .filter(|r| {
+                    !occupied.contains(r)
+                        && (!r.is_callee_saved() || self.used_callee_saved.contains(r))
+                })
+                .collect();
+            self.asm_free_regs.insert(pos, free);
+        }
     }
 
     /// Pre-allocate argument registers per AAPCS64.
@@ -2353,9 +2413,16 @@ impl RegAlloc {
             let forbid = forbidden.get(&spilled).unwrap_or(&empty);
             let spilled_next =
                 crate::arch::regalloc::next_use_distance(&uses, spilled, interval.start);
-            let neighbors: Vec<PseudoId> = graph.neighbors(spilled).collect();
+            // Count how many neighbors hold each color so conflict checks are
+            // O(1) instead of scanning all neighbors per candidate (ARCH-3).
+            let mut color_counts = [0u32; 64];
+            for n in graph.neighbors(spilled) {
+                if let Some(&color) = colors.get(&n) {
+                    color_counts[color as usize] += 1;
+                }
+            }
             let mut best_evict: Option<(PseudoId, Reg, usize)> = None;
-            for &n in &neighbors {
+            for n in graph.neighbors(spilled) {
                 // Don't evict ABI-pinned args, or an asm register operand:
                 // the template needs it in a register.
                 if pre_colored.contains_key(&n) || asm_ops.contains(&n) {
@@ -2367,10 +2434,7 @@ impl RegAlloc {
                 if forbid.contains(&color) {
                     continue;
                 }
-                let conflict = neighbors
-                    .iter()
-                    .any(|&m| m != n && colors.get(&m).copied() == Some(color));
-                if conflict {
+                if color_counts[color as usize] > 1 {
                     continue;
                 }
                 let nd = crate::arch::regalloc::next_use_distance(&uses, n, interval.start);

@@ -1588,3 +1588,180 @@ int main(void) {
 "#;
     compile_and_run_everywhere("c99_features_everywhere_mega", code);
 }
+
+/// Variably modified pointers with more than one level of indirection
+/// (`int (**row)[n]`, `int (**plane)[n][m]`) must record their VLA extents
+/// across all outer pointer layers for `sizeof`, pointer arithmetic, and
+/// `typeof`, without mis-scaling the outer pointer-to-pointer itself.
+#[test]
+fn c99_vla_pointer_to_pointer_extents() {
+    let code = r#"
+#include <stddef.h>
+
+__attribute__((noinline)) static size_t indirect_row_size(int n, int (**row)[n]) {
+    return sizeof **row;
+}
+
+__attribute__((noinline)) static size_t indirect_plane_size(int n, int m, int (**plane)[n][m]) {
+    if (sizeof **plane != (size_t)n * (size_t)m * sizeof(int)) return 1;
+    if (sizeof (**plane)[0] != (size_t)m * sizeof(int)) return 2;
+    /* Stepping outer `plane + 1` must advance by sizeof(pointer), not VLA size. */
+    if ((char *)(plane + 1) - (char *)plane != (ptrdiff_t)sizeof(void *)) return 3;
+    /* Stepping inner `(*plane) + 1` must advance by sizeof(**plane). */
+    if ((char *)(*plane + 1) - (char *)(*plane) != (ptrdiff_t)(n * m * (int)sizeof(int))) return 4;
+    return 0;
+}
+
+__attribute__((noinline)) static size_t local_indirect_vla(int n) {
+    int row[n];
+    int (*p)[n] = &row;
+    int (**pp)[n] = &p;
+    __typeof__(pp) pp2 = pp;
+    if (sizeof **pp != (size_t)n * sizeof(int)) return 1;
+    if (sizeof **pp2 != (size_t)n * sizeof(int)) return 2;
+    (**pp)[n - 1] = 77;
+    if (row[n - 1] != 77) return 3;
+    return 0;
+}
+
+int main(void) {
+    int row[7];
+    int (*p)[7] = &row;
+    int plane[3][5];
+    int (*pp)[3][5] = &plane;
+    if (indirect_row_size(7, &p) != sizeof row) return 1;
+    if (indirect_plane_size(3, 5, &pp) != 0) return 2;
+    if (local_indirect_vla(9) != 0) return 3;
+    return 0;
+}
+"#;
+    compile_and_run_everywhere("vla_pointer_to_pointer_extents", code);
+}
+
+/// Nested variably modified declarators mixing array and pointer layers
+/// (`int (*p[f(2)])[f(3)]`, `int (*a[3])[f(4)]`) must evaluate all runtime
+/// extents in declaration order and preserve inner extents across dereferences.
+#[test]
+fn c99_vla_array_of_pointers_to_vla() {
+    let code = r#"
+#include <stddef.h>
+
+static int side_effects;
+__attribute__((noinline)) static int next_dim(int x) {
+    side_effects += x;
+    return x;
+}
+
+__attribute__((noinline)) static int test_vla_of_ptr_to_vla(void) {
+    side_effects = 0;
+    int (*p[next_dim(2)])[next_dim(3)];
+    if (side_effects != 5) return 1;
+    if (sizeof p != sizeof(int (*[2])[3])) return 2;
+    if (sizeof **p != sizeof(int[3])) return 3;
+    if ((char *)(p + 1) - (char *)p != (ptrdiff_t)sizeof(void *)) return 4;
+    int row[3] = {10, 20, 30};
+    p[0] = &row;
+    if ((char *)(*p + 1) - (char *)(*p) != (ptrdiff_t)sizeof(int[3])) return 5;
+    if ((**p)[2] != 30) return 6;
+    return 0;
+}
+
+__attribute__((noinline)) static int test_fixed_array_of_ptr_to_vla(void) {
+    side_effects = 0;
+    int row[4] = {1, 2, 3, 4};
+    int (*a[3])[next_dim(4)] = { &row };
+    if (side_effects != 4) return 1;
+    if (sizeof a != 3 * sizeof(void *)) return 2;
+    if (sizeof **a != sizeof(int[4])) return 3;
+    if ((**a)[3] != 4) return 4;
+    return 0;
+}
+
+__attribute__((noinline)) static int test_nested_vm_param(int n, int k, int m, int (*p[n][k])[m]) {
+    if (sizeof(*p) != (size_t)k * sizeof(void *)) return 1;
+    if (sizeof(***p) != (size_t)m * sizeof(int)) return 2;
+    if ((char *)(p + 1) - (char *)p != (ptrdiff_t)((size_t)k * sizeof(void *))) return 3;
+    int row[5] = {10, 20, 30, 40, 50};
+    p[0][1] = &row;
+    if ((*p[0][1])[4] != 50) return 4;
+    return 0;
+}
+
+__attribute__((noinline)) static int test_nested_vm_sizeof_typeof_and_cast(void) {
+    side_effects = 0;
+    size_t sz = sizeof(int (*[next_dim(2)])[next_dim(3)]);
+    if (side_effects != 5) return 1;
+    if (sz != 2 * sizeof(void *)) return 2;
+
+    /* Fixed-size outer array of pointers to VLA is not a VLA: constant sizeof. */
+    size_t fixed_sz = sizeof(int (*[3])[next_dim(4)]);
+    if (fixed_sz != 3 * sizeof(void *)) return 3;
+
+    /* typeof on multi-group VLA preserves both outer and inner extents. */
+    int n = 2, m = 3;
+    int (*p[n])[m];
+    typeof(p) q;
+    if (sizeof q != 2 * sizeof(void *)) return 4;
+    if (sizeof **q != 3 * sizeof(int)) return 5;
+
+    /* typeof on fixed array of pointers to VLA preserves inner VLA extent. */
+    int (*a[3])[m];
+    typeof(a) b;
+    if (sizeof b != 3 * sizeof(void *)) return 6;
+    if (sizeof **b != 3 * sizeof(int)) return 7;
+
+    /* Qualifier cast through a multi-group VM pointer preserves extents. */
+    int (*row_arr[2][3])[5];
+    int (*(*const cp)[3])[5] = (int (*(*const)[3])[5])row_arr;
+    if ((char *)(cp + 1) - (char *)cp != (ptrdiff_t)(3 * sizeof(void *))) return 8;
+
+    return test_nested_vm_param(2, 3, 5, row_arr);
+}
+
+int main(void) {
+    if (test_vla_of_ptr_to_vla() != 0) return 1;
+    if (test_fixed_array_of_ptr_to_vla() != 0) return 2;
+    if (test_nested_vm_sizeof_typeof_and_cast() != 0) return 3;
+    return 0;
+}
+"#;
+    compile_and_run_everywhere("vla_array_of_pointers_to_vla", code);
+}
+
+/// Short-circuit conditions with a pure constant-deciding RHS (`expr && 0`,
+/// `expr || 1`) must eliminate unreachable calls even at `-O0` (matching gcc's
+/// front-end folding relied on by libtommath) while preserving LHS side effects.
+#[test]
+fn c99_short_circuit_constant_rhs_dead_branch() {
+    let code = r#"
+extern void undefined_dead_symbol(void);
+
+static int mask;
+__attribute__((noinline)) static int bump(int bit) {
+    mask |= bit;
+    return bit;
+}
+
+int main(void) {
+    int err = 1;
+    if ((err != 0) && 0) undefined_dead_symbol();
+    if (bump(1) && 0) undefined_dead_symbol();
+    if (bump(2) || 1) {
+        mask |= 16;
+    } else {
+        undefined_dead_symbol();
+    }
+    if (!((bump(4) != 0) && 0)) {
+        mask |= 32;
+    } else {
+        undefined_dead_symbol();
+    }
+    if ((bump(8) && 0) && (undefined_dead_symbol(), 1)) {
+        undefined_dead_symbol();
+    }
+    if (mask != (1 | 2 | 4 | 8 | 16 | 32)) return 1;
+    return 0;
+}
+"#;
+    compile_and_run_everywhere("short_circuit_constant_rhs_dead_branch", code);
+}

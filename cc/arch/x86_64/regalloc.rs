@@ -216,10 +216,9 @@ impl Reg {
         &[Reg::Rdi, Reg::Rsi, Reg::Rdx, Reg::Rcx, Reg::R8, Reg::R9]
     }
 
-    /// All allocatable registers (excluding RSP, RBP, R10, R11)
-    /// R10 and R11 are reserved as scratch registers for codegen operations.
-    /// Codegen MUST use only R10/R11 for temporaries to avoid clobbering
-    /// live values assigned by the register allocator.
+    /// All allocatable GP registers (excluding RSP and RBP).
+    /// R10 and R11 are allocatable for values whose live ranges do not cross
+    /// instructions that clobber scratch registers (`insn_clobbers_r10_r11`).
     ///
     /// Note: Rax, Rdx, and Rcx are allocatable but have constraints:
     /// - Rax/Rdx: Clobbered by division instructions
@@ -237,7 +236,11 @@ impl Reg {
             Reg::Rdi,
             Reg::R8,
             Reg::R9,
-            // R10 and R11 are reserved as scratch for codegen
+            // Kept after the other caller-saved registers so they stay free
+            // for codegen scratch and inline-asm temps unless pressure needs
+            // them.
+            Reg::R10,
+            Reg::R11,
             Reg::R12,
             Reg::R13,
             Reg::R14,
@@ -346,67 +349,39 @@ pub fn opcode_constraints(op: Opcode) -> RegConstraints {
     }
 }
 
-/// True when the IR opcode's codegen lowering uses `R10` and/or `R11`
-/// as a temp register. The constraint declaration prevents the
-/// chordal allocator from placing a *cross-instruction* live pseudo
-/// in R10/R11 — operands of the instruction itself remain exempt
-/// via `involved_pseudos`, so the codegen helper can continue using
-/// the scratch register freely during its lowering.
+/// True when `insn`'s x86-64 lowering may write `R10` and/or `R11` as scratch
+/// registers.
 ///
-/// The list is conservative: any helper whose body reads or writes
-/// R10/R11 anywhere (even on a single conditional branch) is
-/// included. False positives are harmless — they just mean the
-/// allocator avoids R10/R11 for one more class of pseudo. False
-/// negatives would silently miscompile.
+/// Enforced as a `Spared::Nothing` clobber (`Clobbering::r10_r11_scratch` and
+/// `RegAlloc::verify`) so neither a live-across value nor an operand of the
+/// instruction itself is placed in `R10`/`R11` while codegen borrows them.
 ///
-/// The audit was done by grepping `Reg::R10` / `Reg::R11` across the
-/// x86_64 backend and mapping each occurrence back to the
-/// dispatching `Opcode`. Helpers whose only R10/R11 use is the
-/// libc-call argument-spill helper (already covered by
-/// `is_call_like_x86_64`) are not listed — their cross-call clobber
-/// already forbids R10/R11 alongside every other caller-saved
-/// register.
-fn opcode_clobbers_r10_r11(op: Opcode) -> bool {
-    // **Infrastructure only — see the note below on inter-instruction
-    // scratch use for why R10/R11 are still in the reserved-scratch
-    // list.** This predicate is the extension point: adding R10/R11 to
-    // `Reg::allocatable()` starts producing ConstraintPoint forbiddings
-    // without changing `get_constraint_info`.
-    //
-    // Conservative coverage: every opcode whose codegen helper
-    // touches a non-trivial code path is included. Excluded
-    // (truly clean) opcodes:
-    //
-    // - `Br` → single `jmp`.
-    // - `Nop` → no emission.
-    // - `Phi` / `PhiSource` → lowered out by `cc/ir/lower.rs`
-    //   before codegen runs.
-    // - `Unreachable` → `ud2`.
-    // - `Fence` → `mfence` or nothing.
-    // - `VaEnd` → no-op on x86_64 SysV.
-    //
-    // **Entry is dirty** — the function prologue's `rep stosq`
-    // path saves rdi/rcx into R10/R11. Any pseudo whose live
-    // range starts at the entry position needs the prologue-
-    // clobber declaration.
-    !matches!(
-        op,
+/// Clean instructions that never write `R10`/`R11` as scratch:
+/// - `Br`, `Nop`, `Phi`, `PhiSource`, `Unreachable`, `Trap`, `Fence`, `VaEnd`
+/// - `Entry` (prologue runs before block 0; only ABI argument registers are
+///   live at entry, never `R10`/`R11`)
+/// - Non-x87 `Opcode::Asm` (inline asm draws temps from `asm_free_regs`, not
+///   hardcoded `R10`/`R11`; x87 asm still routes through x87 helpers that
+///   borrow `R10`/`R11`)
+fn insn_clobbers_r10_r11(insn: &Instruction) -> bool {
+    match insn.op {
         Opcode::Br
-            | Opcode::Nop
-            | Opcode::Phi
-            | Opcode::PhiSource
-            | Opcode::Unreachable
-            | Opcode::Trap
-            | Opcode::Fence
-            | Opcode::VaEnd
-    )
+        | Opcode::Nop
+        | Opcode::Phi
+        | Opcode::PhiSource
+        | Opcode::Unreachable
+        | Opcode::Trap
+        | Opcode::Fence
+        | Opcode::VaEnd
+        | Opcode::Entry => false,
+        Opcode::Asm => insn
+            .extra()
+            .asm_data
+            .as_deref()
+            .is_some_and(|asm| super::inline_asm::x87_operands(asm).next().is_some()),
+        _ => true,
+    }
 }
-
-// The per-IR-opcode constraint model is **not sufficient** on its own:
-// R10/R11 stay reserved because the prologue's `rep stosq`, the
-// variadic save area, the spilled-arg restore, and several
-// multi-instruction FP and struct lowerings all use them across
-// IR-instruction boundaries.
 
 /// Opcodes whose x86_64 codegen lowering invokes an external function
 /// (libc or otherwise) and therefore clobbers caller-saved registers.
@@ -578,19 +553,7 @@ pub fn get_constraint_info(
     // allocator.
     if insn.op == Opcode::Asm {
         let ic = build_asm_instr_constraints_x86_64(insn)?;
-        let (mut clobbers, involved) = ic.to_constraint_point();
-        // The R10/R11 scratch clobbers apply to the inline-asm path
-        // too: `emit_inline_asm` in `cc/arch/x86_64/codegen.rs` uses
-        // R10/R11 to shuffle operands into pinned registers,
-        // remap allocated regs that collide with the reserved-scratch
-        // set (`find_temp_reg` falls back to R10 / R11), and host
-        // input/output spill helpers around the asm body.
-        if opcode_clobbers_r10_r11(insn.op) {
-            clobbers.push(Reg::R10);
-            clobbers.push(Reg::R11);
-            clobbers.sort();
-            clobbers.dedup();
-        }
+        let (clobbers, involved) = ic.to_constraint_point();
         if clobbers.is_empty() {
             return None;
         }
@@ -604,25 +567,22 @@ pub fn get_constraint_info(
         ));
     }
 
-    // Opcode-level hardware constraints, plus the R10/R11 scratch
-    // clobbers for any opcode whose codegen helper uses them.
+    // Opcode-level hardware constraints. Codegen R10/R11 scratch clobbers
+    // are modeled separately as `Spared::Nothing` in `Clobbering` so they
+    // never spare the instruction's own operands.
     let constraints = opcode_constraints(insn.op);
-    let needs_r10_r11 = opcode_clobbers_r10_r11(insn.op);
-    if constraints.clobbers.is_empty() && !needs_r10_r11 {
+    let extra_rdi = insn.op == Opcode::TlsAddr && tls == crate::target::TlsAccess::MachOTlv;
+    if constraints.clobbers.is_empty() && !extra_rdi {
         return None;
     }
 
     let mut clobbers: Vec<Reg> = constraints.clobbers.to_vec();
-    if needs_r10_r11 {
-        clobbers.push(Reg::R10);
-        clobbers.push(Reg::R11);
-    }
     // The Mach-O TLV getter preserves every general register but %rax, which
     // returns the address, and %rdi, which carries the descriptor in --
     // LLVM's `CSR_64_TLS_Darwin` keeps the callee-saved set plus %rcx, %rdx,
     // %rsi and %r8-%r11. It keeps no XMM register; see
     // `RegAlloc::fp_call_positions`.
-    if insn.op == Opcode::TlsAddr && tls == crate::target::TlsAccess::MachOTlv {
+    if extra_rdi {
         clobbers.push(Reg::Rdi);
     }
     clobbers.sort();
@@ -904,6 +864,10 @@ pub struct RegAlloc {
     /// An argument arriving in more than one register -- a `double _Complex`
     /// in two XMM registers -- by how many. Its location names the first.
     arg_span: HashMap<PseudoId, usize>,
+    /// Free general registers available as temps at each `Opcode::Asm`
+    /// instruction's flat position: not live across, not holding any operand,
+    /// not pinned/clobbered, and not an unsaved callee-saved register.
+    asm_free_regs: HashMap<usize, Vec<Reg>>,
 }
 
 /// How a function's locals are addressed.
@@ -1150,8 +1114,14 @@ struct Clobbering {
     fp_calls: Vec<usize>,
     /// The instructions that may write [`SPARE_XMM`].
     spare: Vec<usize>,
-    /// The constraint points that clobber a register a value may be in:
-    /// the others clobber only the scratch R10/R11.
+    /// The instructions whose lowering borrows `R10`/`R11` as scratch
+    /// (`Spared::Nothing`).
+    r10_r11_scratch: Vec<usize>,
+    /// Flat positions of every `Opcode::Asm` instruction, so `crossings`
+    /// always covers them when building `asm_free_regs` and checking ABI-arg
+    /// pressure.
+    asm_positions: Vec<usize>,
+    /// The constraint points that clobber a register a value may be in.
     points: Vec<ConstraintPoint<Reg>>,
 }
 
@@ -1166,6 +1136,8 @@ impl Clobbering {
         allocatable: &[Reg],
     ) -> Self {
         let spare = find_call_positions(func, writes_spare_xmm);
+        let r10_r11_scratch = find_insn_positions(func, insn_clobbers_r10_r11);
+        let asm_positions = find_insn_positions(func, |i| i.op == Opcode::Asm);
         let points: Vec<ConstraintPoint<Reg>> = constraint_points
             .iter()
             .filter(|cp| {
@@ -1178,6 +1150,8 @@ impl Clobbering {
         let mut positions: std::collections::BTreeSet<usize> = calls.iter().copied().collect();
         positions.extend(&fp_calls);
         positions.extend(&spare);
+        positions.extend(&r10_r11_scratch);
+        positions.extend(&asm_positions);
         positions.extend(points.iter().map(|cp| cp.position));
         let insns: Vec<&Instruction> = func.blocks.iter().flat_map(|b| &b.insns).collect();
         Self {
@@ -1188,6 +1162,8 @@ impl Clobbering {
                 .collect(),
             fp_calls,
             spare,
+            r10_r11_scratch,
+            asm_positions,
             points,
         }
     }
@@ -1359,6 +1335,7 @@ impl RegAlloc {
             far_scratch: None,
             slot_bytes: HashMap::new(),
             arg_span: HashMap::new(),
+            asm_free_regs: HashMap::new(),
             tls_access: crate::target::TlsAccess::ElfStatic,
             guard_requested: false,
             guard_slot: None,
@@ -1490,11 +1467,12 @@ impl RegAlloc {
         self.allocate_alloca_to_stack(func);
         self.place_locals(func, types, &intervals, rest);
         self.run_chordal_color(func, intervals, &clobbering);
+        self.compute_asm_free_regs(func, &clobbering);
         self.place_stack_slots(func);
         if win64 {
             self.win64_xmm_saves = self.win64_xmm_to_save(func);
         }
-        if cfg!(debug_assertions) {
+        if crate::arch::regalloc::verify_enabled() {
             self.verify(func, &constraint_points, &call_positions);
         }
 
@@ -1600,6 +1578,7 @@ impl RegAlloc {
         self.max_local_align = 8;
         self.slot_bytes.clear();
         self.arg_span.clear();
+        self.asm_free_regs.clear();
     }
 
     /// Reserve the [`X87Scratch`] if an instruction of `func` stages a value
@@ -2123,8 +2102,10 @@ impl RegAlloc {
             .map(|(&p, _)| p)
             .collect();
         let forbidden = self.gp_forbidden(clobbering, &args);
+        let asm_pressure_spills = self.args_spilled_for_asm_pressure(func, clobbering, &args);
         self.spill_gp_args(intervals, |p, reg| {
-            forbidden.get(&p).is_some_and(|regs| regs.contains(&reg))
+            asm_pressure_spills.contains(&p)
+                || forbidden.get(&p).is_some_and(|regs| regs.contains(&reg))
         });
 
         // An XMM argument crossing an instruction that destroys the XMM
@@ -2353,6 +2334,14 @@ impl RegAlloc {
         // -------- Phase 1: pre-pass --------
         let crosses_calls = clobbering.fp_call_crossers();
         let setval_sizes = crate::arch::regalloc::setval_sizes(func);
+        let asm_outputs: HashSet<PseudoId> = func
+            .blocks
+            .iter()
+            .flat_map(|b| &b.insns)
+            .filter(|i| i.op == Opcode::Asm)
+            .filter_map(|i| i.extra().asm_data.as_deref())
+            .flat_map(|asm| asm.outputs.iter().map(|o| o.pseudo))
+            .collect();
         let mut gp_candidates: std::collections::BTreeSet<PseudoId> =
             std::collections::BTreeSet::new();
         let mut xmm_candidates: std::collections::BTreeSet<PseudoId> =
@@ -2366,7 +2355,7 @@ impl RegAlloc {
             }
             if let Some(pseudo) = func.get_pseudo(interval.pseudo) {
                 match &pseudo.kind {
-                    PseudoKind::Val(v) => {
+                    PseudoKind::Val(v) if !asm_outputs.contains(&interval.pseudo) => {
                         // A 128-bit constant needs sixteen bytes of memory
                         // like any other `__int128`: every consumer reaches it
                         // through `int128_lo_mem_loc`/`int128_hi_mem_loc`,
@@ -2458,6 +2447,17 @@ impl RegAlloc {
             candidates,
             exempt_from_clobber,
         );
+        // Any instruction whose lowering borrows R10/R11 as scratch forbids
+        // both registers for every candidate it touches (Spared::Nothing).
+        for pos in &clobbering.r10_r11_scratch {
+            for (p, _) in clobbering.crossings[pos].touching() {
+                if candidates.contains(&p) {
+                    let entry = forbidden.entry(p).or_default();
+                    entry.insert(Reg::R10);
+                    entry.insert(Reg::R11);
+                }
+            }
+        }
         // The argument registers are all caller-saved, allocatable or not.
         let mut caller_saved: Vec<Reg> = self
             .allocatable_regs()
@@ -2546,6 +2546,13 @@ impl RegAlloc {
             &pinned,
             writes_it,
         );
+        let scratch_clobbered_pins: HashSet<PseudoId> = clobbering
+            .r10_r11_scratch
+            .iter()
+            .flat_map(|pos| clobbering.crossings[pos].touching())
+            .map(|(p, _)| p)
+            .filter(|p| pinned.contains(p))
+            .collect();
         for (pid, reg) in asm_pins {
             // Only pre-color if the pseudo is a GP candidate. The
             // lowering already routes pinned-operand registers
@@ -2556,10 +2563,15 @@ impl RegAlloc {
                 continue;
             }
             // Nor into a register no pseudo may have: a register variable
-            // can pin its operand to the codegen scratch %r10/%r11, to %rsp
-            // or to a global register. The asm codegen moves the operand
-            // there itself.
+            // can pin its operand to %rsp or to a global register. The asm
+            // codegen moves the operand there itself.
             if !allocatable.contains(&reg) {
+                continue;
+            }
+            // A pseudo touching any instruction that uses R10/R11 as codegen
+            // scratch cannot be precolored to R10/R11 (Spared::Nothing), even
+            // for an `asm goto` output.
+            if matches!(reg, Reg::R10 | Reg::R11) && scratch_clobbered_pins.contains(&pid) {
                 continue;
             }
             // Nor if something else writes that register while the pseudo
@@ -2670,9 +2682,13 @@ impl RegAlloc {
         let callee_first_c = callee_first.clone();
 
         // Asm register operands are colored first: gcc guarantees each
-        // one a register, so it is the other values that spill.
+        // one a register, so it is the other values that spill. Within
+        // `asm_ops`, color operands that do not cross other asms (highest
+        // operand-pressure asm first) ahead of long-lived operands that cross
+        // other asms, so a long-lived operand from a small asm cannot starve
+        // a high-pressure 9–11 operand asm in the same function.
         let asm_ops = crate::arch::regalloc::asm_register_operands(func);
-        let order = crate::arch::regalloc::asm_operands_first(mcs_ordering(&graph), &asm_ops);
+        let order = self.order_for_asm_pressure(func, clobbering, mcs_ordering(&graph), &asm_ops);
         let result = greedy_color(
             &graph,
             &order,
@@ -2716,12 +2732,16 @@ impl RegAlloc {
             let forbid = forbidden.get(&spilled).unwrap_or(&empty);
             let spilled_next =
                 crate::arch::regalloc::next_use_distance(&uses, spilled, interval.start);
-            // Snapshot the neighbor list before scanning; we mutate
-            // `colors` inside the inner search so the iteration set
-            // needs to be stable.
-            let neighbors: Vec<PseudoId> = graph.neighbors(spilled).collect();
+            // Count how many neighbors hold each color so conflict checks are
+            // O(1) instead of scanning all neighbors per candidate (ARCH-3).
+            let mut color_counts = [0u32; 32];
+            for n in graph.neighbors(spilled) {
+                if let Some(&color) = colors.get(&n) {
+                    color_counts[color as usize] += 1;
+                }
+            }
             let mut best_evict: Option<(PseudoId, Reg, usize)> = None;
-            for &n in &neighbors {
+            for n in graph.neighbors(spilled) {
                 // Don't evict ABI-pinned args, or an asm register operand:
                 // the template needs it in a register.
                 if pre_colored.contains_key(&n) || asm_ops.contains(&n) {
@@ -2735,10 +2755,7 @@ impl RegAlloc {
                 }
                 // Color is legal for `spilled` only if no OTHER
                 // neighbor already holds it.
-                let conflict = neighbors
-                    .iter()
-                    .any(|&m| m != n && colors.get(&m).copied() == Some(color));
-                if conflict {
+                if color_counts[color as usize] > 1 {
                     continue;
                 }
                 let nd = crate::arch::regalloc::next_use_distance(&uses, n, interval.start);
@@ -2996,6 +3013,14 @@ impl RegAlloc {
                     why: "the SIMD sequence",
                 });
             }
+            if insn_clobbers_r10_r11(insn) {
+                clobbers.push(Clobber {
+                    position,
+                    regs: vec![RegUnit::Gp(Reg::R10), RegUnit::Gp(Reg::R11)],
+                    spared: Spared::Nothing,
+                    why: "the instruction's scratch registers",
+                });
+            }
         }
 
         let frame = |slot: i64, bytes: i64| {
@@ -3097,6 +3122,199 @@ impl RegAlloc {
     /// Get callee-saved registers that need to be preserved
     pub fn callee_saved_used(&self) -> &[Reg] {
         &self.used_callee_saved
+    }
+
+    /// Free GP registers available as temps at each `Opcode::Asm` instruction
+    /// (keyed by flat linear instruction position).
+    pub fn asm_free_regs(&self) -> &HashMap<usize, Vec<Reg>> {
+        &self.asm_free_regs
+    }
+
+    /// Order `mcs` with `asm_ops` first, placing local (non-crossing) operands
+    /// of the highest-pressure asm statements ahead of long-lived operands
+    /// that cross other asm statements.
+    fn order_for_asm_pressure(
+        &self,
+        func: &Function,
+        clobbering: &Clobbering,
+        mcs: Vec<PseudoId>,
+        asm_ops: &std::collections::BTreeSet<PseudoId>,
+    ) -> Vec<PseudoId> {
+        if asm_ops.is_empty() || clobbering.asm_positions.len() <= 1 {
+            return crate::arch::regalloc::asm_operands_first(mcs, asm_ops);
+        }
+        let insns: Vec<&Instruction> = func.blocks.iter().flat_map(|b| &b.insns).collect();
+        let mut max_demand: HashMap<PseudoId, usize> = HashMap::new();
+        let mut crossed_asms: HashMap<PseudoId, usize> = HashMap::new();
+        for &pos in &clobbering.asm_positions {
+            let Some(asm) = insns[pos].extra().asm_data.as_deref() else {
+                continue;
+            };
+            let local_ops: HashSet<PseudoId> = asm
+                .outputs
+                .iter()
+                .chain(&asm.inputs)
+                .map(|c| c.pseudo)
+                .filter(|p| asm_ops.contains(p))
+                .collect();
+            let clobber_count = asm
+                .clobbers
+                .iter()
+                .filter_map(|c| parse_gp_clobber_name(c))
+                .collect::<HashSet<_>>()
+                .len();
+            let demand = local_ops.len() + clobber_count;
+            for &p in &local_ops {
+                let entry = max_demand.entry(p).or_insert(0);
+                if demand > *entry {
+                    *entry = demand;
+                }
+            }
+            for &p in &clobbering.crossings[&pos].across {
+                if asm_ops.contains(&p) && !local_ops.contains(&p) {
+                    *crossed_asms.entry(p).or_insert(0) += 1;
+                }
+            }
+        }
+        let (mut first, rest): (Vec<PseudoId>, Vec<PseudoId>) =
+            mcs.into_iter().partition(|p| asm_ops.contains(p));
+        first.sort_by_key(|p| {
+            let crossed = crossed_asms.get(p).copied().unwrap_or(0);
+            let demand = max_demand.get(p).copied().unwrap_or(0);
+            (crossed > 0, std::cmp::Reverse(demand), crossed)
+        });
+        first.extend(rest);
+        first
+    }
+
+    /// ABI GP argument pseudos that must be spilled to the stack because an
+    /// `Opcode::Asm` they cross needs more GP registers than remain once the
+    /// crossing argument registers are locked down.
+    fn args_spilled_for_asm_pressure(
+        &self,
+        func: &Function,
+        clobbering: &Clobbering,
+        args: &std::collections::BTreeSet<PseudoId>,
+    ) -> HashSet<PseudoId> {
+        let mut spill = HashSet::new();
+        if args.is_empty() || clobbering.asm_positions.is_empty() {
+            return spill;
+        }
+        let allocatable_count = self.allocatable_regs().len();
+        let insns: Vec<&Instruction> = func.blocks.iter().flat_map(|b| &b.insns).collect();
+        for &pos in &clobbering.asm_positions {
+            let Some(asm) = insns[pos].extra().asm_data.as_deref() else {
+                continue;
+            };
+            let mut gp_ops: HashSet<PseudoId> = HashSet::new();
+            for c in asm.outputs.iter().chain(&asm.inputs) {
+                let class = match c.matching_output {
+                    Some(i) if i < asm.outputs.len() => &asm.outputs[i].class,
+                    _ => &c.class,
+                };
+                if c.is_memory() {
+                    if !func
+                        .get_pseudo(c.pseudo)
+                        .is_some_and(|p| matches!(p.kind, PseudoKind::Sym(_)))
+                    {
+                        gp_ops.insert(c.pseudo);
+                    }
+                } else if matches!(
+                    class.reg,
+                    Some(AsmRegClass::General | AsmRegClass::Pinned(_) | AsmRegClass::HighByte)
+                ) {
+                    gp_ops.insert(c.pseudo);
+                }
+            }
+            let clobber_count = asm
+                .clobbers
+                .iter()
+                .filter_map(|c| parse_gp_clobber_name(c))
+                .collect::<HashSet<_>>()
+                .len();
+            let crossing_args: Vec<PseudoId> = clobbering.crossings[&pos]
+                .across
+                .iter()
+                .copied()
+                .filter(|p| args.contains(p) && !gp_ops.contains(p))
+                .collect();
+            if gp_ops.len() + clobber_count + crossing_args.len() > allocatable_count {
+                spill.extend(crossing_args);
+            }
+        }
+        spill
+    }
+
+    /// Record the allocatable GP registers genuinely free at each
+    /// `Opcode::Asm` instruction after coloring and copy coalescing: not live
+    /// across or touching the asm, not holding any operand, not pinned or
+    /// clobbered by the asm, and not an unsaved callee-saved register.
+    ///
+    /// Orders `R10` and `R11` first for non-x87 asms so existing scratch
+    /// preferences stay stable when they are free; for x87 asms (whose
+    /// push/pop helpers borrow `R10`/`R11`), puts other free registers first.
+    fn compute_asm_free_regs(&mut self, func: &Function, clobbering: &Clobbering) {
+        if clobbering.asm_positions.is_empty() {
+            return;
+        }
+        let allocatable = self.allocatable_regs();
+        let insns: Vec<&Instruction> = func.blocks.iter().flat_map(|b| &b.insns).collect();
+        for &pos in &clobbering.asm_positions {
+            let Some(asm) = insns[pos].extra().asm_data.as_deref() else {
+                continue;
+            };
+            let mut occupied: HashSet<Reg> = HashSet::new();
+            for (p, _) in clobbering.crossings[&pos].touching() {
+                if let Some(Loc::Reg(r)) = self.locations.get(&p) {
+                    occupied.insert(*r);
+                }
+            }
+            for c in asm.outputs.iter().chain(&asm.inputs) {
+                if let Some(Loc::Reg(r)) = self.locations.get(&c.pseudo) {
+                    occupied.insert(*r);
+                }
+            }
+            for r in asm_pinned_regs(asm).into_iter().flatten() {
+                occupied.insert(r);
+            }
+            for r in asm.clobbers.iter().filter_map(|c| parse_gp_clobber_name(c)) {
+                occupied.insert(r);
+            }
+            let free: Vec<Reg> = allocatable
+                .iter()
+                .copied()
+                .filter(|r| {
+                    !occupied.contains(r)
+                        && (!r.is_callee_saved() || self.used_callee_saved.contains(r))
+                })
+                .collect();
+            let has_x87 = super::inline_asm::x87_operands(asm).next().is_some();
+            let mut ordered = Vec::with_capacity(free.len());
+            if has_x87 {
+                ordered.extend(
+                    free.iter()
+                        .copied()
+                        .filter(|r| !matches!(r, Reg::R10 | Reg::R11)),
+                );
+                ordered.extend(
+                    free.iter()
+                        .copied()
+                        .filter(|r| matches!(r, Reg::R10 | Reg::R11)),
+                );
+            } else {
+                ordered.extend(
+                    free.iter()
+                        .copied()
+                        .filter(|r| matches!(r, Reg::R10 | Reg::R11)),
+                );
+                ordered.extend(
+                    free.iter()
+                        .copied()
+                        .filter(|r| !matches!(r, Reg::R10 | Reg::R11)),
+                );
+            }
+            self.asm_free_regs.insert(pos, ordered);
+        }
     }
 }
 
@@ -3446,12 +3664,11 @@ mod tests {
         );
         let (clobbers, exempt) =
             get_constraint_info(&insn, crate::target::TlsAccess::ElfStatic).unwrap();
-        // R10 and R11 are the inline-asm codegen's own scratch.
-        assert_eq!(
-            clobbers,
-            vec![Reg::Rax, Reg::Rbx, Reg::Rcx, Reg::Rdx, Reg::R10, Reg::R11]
-        );
+        // Non-x87 inline asm does not reserve R10/R11; temps come from
+        // `asm_free_regs`.
+        assert_eq!(clobbers, vec![Reg::Rax, Reg::Rbx, Reg::Rcx, Reg::Rdx]);
         assert_eq!(exempt, vec![PseudoId(1), PseudoId(2), PseudoId(3)]);
+        assert!(!insn_clobbers_r10_r11(&insn));
 
         // With all four taken there is none to give.
         let full = make_asm_insn(
@@ -3460,6 +3677,13 @@ mod tests {
         );
         let data = full.extra().asm_data.as_ref().unwrap();
         assert_eq!(asm_pinned_regs(data), vec![Some(Reg::Rdx), None]);
+    }
+
+    #[test]
+    fn r10_and_r11_are_allocatable() {
+        let regs = Reg::allocatable();
+        assert!(regs.contains(&Reg::R10), "R10 should be allocatable");
+        assert!(regs.contains(&Reg::R11), "R11 should be allocatable");
     }
 }
 

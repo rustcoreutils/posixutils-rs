@@ -25,8 +25,11 @@ impl Parser<'_> {
     /// thousands of consecutive `case` labels, and one recursion per label
     /// overflowed the compiler's stack.
     pub fn parse_statement(&mut self) -> ParseResult<Stmt> {
-        let labels = self.parse_labels()?;
-        self.parse_after_labels(labels)
+        let pos = self.current_pos();
+        self.with_nesting_guard(pos, |p| {
+            let labels = p.parse_labels()?;
+            p.parse_after_labels(labels)
+        })
     }
 
     /// Every label in front of a statement, in source order.
@@ -522,8 +525,16 @@ impl Parser<'_> {
 
     /// Whether the block item starting here is a declaration. An attribute
     /// declaration starts like one but is a statement:
-    /// `__attribute__((fallthrough));`.
+    /// `__attribute__((fallthrough));`. A non-keyword identifier followed by
+    /// `:` is a label even when it names a `typedef` (C17 6.2.3).
     fn at_block_declaration(&self) -> bool {
+        if self
+            .current_ident()
+            .is_some_and(|id| !crate::kw::has_tag(id, crate::kw::RESERVED_NAME))
+            && self.next_token_is_special(b':')
+        {
+            return false;
+        }
         self.is_declaration_start() && !self.at_attribute_declaration()
     }
 

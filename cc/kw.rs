@@ -915,6 +915,7 @@ define_keywords! {
     (_, "__builtin___fprintf_chk", BUILTIN),
     (_, "__builtin___printf_chk", BUILTIN),
     (_, "__builtin___memcpy_chk", BUILTIN),
+    (_, "__builtin___mempcpy_chk", BUILTIN),
     (_, "__builtin___memmove_chk", BUILTIN),
     (_, "__builtin___memset_chk", BUILTIN),
     (_, "__builtin___stpcpy_chk", BUILTIN),

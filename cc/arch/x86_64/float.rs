@@ -152,25 +152,9 @@ impl X86_64CodeGen {
         // Use type-aware FP size determination
         let fp_size = FpSize::from_type_or_bits(insn.typ, insn.size, types, &self.base.target);
 
-        // IMPORTANT: Check address location BEFORE emit_fp_move, because emit_fp_move
-        // may clobber RAX when loading immediate values. If addr is in RAX, we need
-        // to save it to R11 first.
+        // Move value to XMM15 (scratch register); `emit_fp_move` uses only R10
+        // and XMM15, so a GP address register in `addr_loc` is preserved.
         let addr_loc = self.get_location(addr);
-        let addr_reg = match &addr_loc {
-            Loc::Reg(Reg::Rax) => {
-                // Address is in RAX - move it to R11 before emit_fp_move clobbers it
-                self.push_lir(X86Inst::Mov {
-                    size: OperandSize::B64,
-                    src: GpOperand::Reg(Reg::Rax),
-                    dst: GpOperand::Reg(Reg::R11),
-                });
-                Some(Reg::R11)
-            }
-            Loc::Reg(r) => Some(*r),
-            _ => None,
-        };
-
-        // Move value to XMM15 (scratch register) - this may clobber RAX
         self.emit_fp_move(
             value,
             XmmReg::Xmm15,
@@ -178,9 +162,7 @@ impl X86_64CodeGen {
         );
 
         match addr_loc {
-            Loc::Reg(_) => {
-                // Use the saved register (R11 if it was RAX, otherwise original)
-                let r = addr_reg.unwrap_or(Reg::Rax);
+            Loc::Reg(r) => {
                 self.push_fp_access_store(
                     insn,
                     fp_size,
@@ -1236,10 +1218,8 @@ impl X86_64CodeGen {
     /// Emit integer to float conversion
     pub(super) fn emit_int_to_float(&mut self, insn: &Instruction, types: &TypeTable) {
         // Use type-aware sizing: src_typ is the integer type, typ is the float type
-        let src_size = insn
-            .src_typ
-            .map_or(insn.src_size, |t| types.value_bits(t))
-            .max(Bits::new(32));
+        let raw_src_size = insn.src_typ.map_or(insn.src_size, |t| types.value_bits(t));
+        let src_size = raw_src_size.max(Bits::new(32));
         let src = match insn.src.first() {
             Some(&s) => s,
             None => return,
@@ -1259,8 +1239,39 @@ impl X86_64CodeGen {
         let fp_size = FpSize::from_type_or_bits(insn.typ, insn.size, types, &self.base.target);
         let is_unsigned_64 = insn.op == Opcode::UCvtF && src_size == Bits::new(64);
 
-        // Move integer to R10 first (scratch register)
-        self.emit_move(src, Reg::R10, src_size);
+        // Move integer to R10 first (scratch register) and normalize narrow
+        // (<32-bit) operands by the conversion's signedness (X86-1).
+        self.emit_move(src, Reg::R10, raw_src_size);
+        if raw_src_size < Bits::new(32) && raw_src_size.get() > 0 {
+            let narrow = if raw_src_size <= Bits::new(8) {
+                OperandSize::B8
+            } else {
+                OperandSize::B16
+            };
+            self.push_lir(if insn.op == Opcode::SCvtF {
+                X86Inst::Movsx {
+                    src_size: narrow,
+                    dst_size: OperandSize::B32,
+                    src: GpOperand::Reg(Reg::R10),
+                    dst: Reg::R10,
+                }
+            } else {
+                X86Inst::Movzx {
+                    src_size: narrow,
+                    dst_size: OperandSize::B32,
+                    src: GpOperand::Reg(Reg::R10),
+                    dst: Reg::R10,
+                }
+            });
+        } else if insn.op == Opcode::UCvtF && raw_src_size == Bits::new(32) {
+            // Ensure upper 32 bits are cleared even if `emit_move` elided a
+            // self-move from R10 before 64-bit `cvtsi2sdq`.
+            self.push_lir(X86Inst::Mov {
+                size: OperandSize::B32,
+                src: GpOperand::Reg(Reg::R10),
+                dst: GpOperand::Reg(Reg::R10),
+            });
+        }
 
         if is_unsigned_64 {
             // Unsigned 64-bit to float/double: cvtsi2sd treats input as signed,

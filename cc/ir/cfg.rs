@@ -179,6 +179,25 @@ impl BasicBlock {
         self.insns.iter().any(names_mid_block_edge)
     }
 
+    /// Does a non-terminator instruction in this block jump directly to
+    /// `target` (`asm goto` label or call landing pad)?
+    pub fn names_mid_block_edge_to(&self, target: BasicBlockId) -> bool {
+        self.insns.iter().any(|i| {
+            i.extra().landing_pad == Some(target)
+                || i.extra()
+                    .asm_data
+                    .as_ref()
+                    .is_some_and(|d| d.goto_labels.iter().any(|(bb, _)| *bb == target))
+        })
+    }
+
+    fn starts_with_landing_pad(&self) -> bool {
+        self.insns
+            .iter()
+            .find(|i| i.op != Opcode::Nop)
+            .is_some_and(|i| i.op == Opcode::LandingPad)
+    }
+
     fn has_phi(&self) -> bool {
         self.insns.iter().any(|i| i.op == Opcode::Phi)
     }
@@ -355,12 +374,22 @@ impl Function {
     pub fn split_critical_edges(&mut self) -> usize {
         let mut edges: Vec<(BasicBlockId, BasicBlockId)> = Vec::new();
         for b in &self.blocks {
-            if b.children.len() < 2 || b.ends_in_computed_goto() {
+            if b.ends_in_computed_goto() {
                 continue;
             }
+            let multi_succ = b.children.len() >= 2;
             for &s in &b.children {
                 let into = self.get_block(s).expect("a child exists");
-                if into.parents.len() >= 2 && into.has_phi() {
+                if !into.has_phi() {
+                    continue;
+                }
+                // Split every critical edge (multi-succ -> multi-pred) and
+                // every mid-block edge (`asm goto`) into a block with phis,
+                // even when `b.children.len() == 1` or `into.parents.len() == 1`:
+                // copies placed before `b`'s terminator execute AFTER a
+                // mid-block jump has already left `b` (IRCORE-1).
+                let is_mid_block = b.names_mid_block_edge_to(s) && !into.starts_with_landing_pad();
+                if (multi_succ && into.parents.len() >= 2) || is_mid_block {
                     edges.push((b.id, s));
                 }
             }

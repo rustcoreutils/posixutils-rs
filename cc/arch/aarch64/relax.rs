@@ -52,9 +52,113 @@ pub(super) fn relax_branches(insts: &mut [Aarch64Inst], target: &Target) {
         }
         let mut changed = false;
         for (i, inst) in insts.iter_mut().enumerate() {
+            // Exhaustive match so any new PC-relative/conditional branch
+            // variant cannot silently bypass range relaxation (A64-6).
             let label = match inst {
                 Aarch64Inst::BCond { target, .. } | Aarch64Inst::Cbnz { target, .. } => target,
-                _ => continue,
+                Aarch64Inst::Mov { .. }
+                | Aarch64Inst::Ldr { .. }
+                | Aarch64Inst::Ldrs { .. }
+                | Aarch64Inst::Str { .. }
+                | Aarch64Inst::Ldp { .. }
+                | Aarch64Inst::Stp { .. }
+                | Aarch64Inst::Adrp { .. }
+                | Aarch64Inst::AdrpGotPage { .. }
+                | Aarch64Inst::AddSymOffset { .. }
+                | Aarch64Inst::LdrSymOffset { .. }
+                | Aarch64Inst::LdrSymGotPageOff { .. }
+                | Aarch64Inst::Mrs { .. }
+                | Aarch64Inst::AddTprelHi12 { .. }
+                | Aarch64Inst::AddTprelLo12Nc { .. }
+                | Aarch64Inst::AdrpTlsdesc { .. }
+                | Aarch64Inst::LdrTlsdescLo12 { .. }
+                | Aarch64Inst::AddTlsdescLo12 { .. }
+                | Aarch64Inst::TlsdescCall { .. }
+                | Aarch64Inst::Blr { .. }
+                | Aarch64Inst::AdrpGottprel { .. }
+                | Aarch64Inst::LdrGottprelLo12 { .. }
+                | Aarch64Inst::AdrpTlvpPage { .. }
+                | Aarch64Inst::LdrTlvpPageOff { .. }
+                | Aarch64Inst::Add { .. }
+                | Aarch64Inst::Sub { .. }
+                | Aarch64Inst::Mul { .. }
+                | Aarch64Inst::Sdiv { .. }
+                | Aarch64Inst::Udiv { .. }
+                | Aarch64Inst::Msub { .. }
+                | Aarch64Inst::Neg { .. }
+                | Aarch64Inst::And { .. }
+                | Aarch64Inst::Orr { .. }
+                | Aarch64Inst::Eor { .. }
+                | Aarch64Inst::Mvn { .. }
+                | Aarch64Inst::Lsl { .. }
+                | Aarch64Inst::Lsr { .. }
+                | Aarch64Inst::Asr { .. }
+                | Aarch64Inst::Rev { .. }
+                | Aarch64Inst::Rev16 { .. }
+                | Aarch64Inst::Rbit { .. }
+                | Aarch64Inst::Clz { .. }
+                | Aarch64Inst::Cmp { .. }
+                | Aarch64Inst::Cset { .. }
+                | Aarch64Inst::Csel { .. }
+                | Aarch64Inst::Sxtb { .. }
+                | Aarch64Inst::Sxth { .. }
+                | Aarch64Inst::Sxtw { .. }
+                | Aarch64Inst::Uxtb { .. }
+                | Aarch64Inst::Uxth { .. }
+                | Aarch64Inst::B { .. }
+                | Aarch64Inst::BrReg { .. }
+                | Aarch64Inst::BCondFar { .. }
+                | Aarch64Inst::CbnzFar { .. }
+                | Aarch64Inst::Bl { .. }
+                | Aarch64Inst::Ret
+                | Aarch64Inst::Hint(_)
+                | Aarch64Inst::Brk { .. }
+                | Aarch64Inst::FmovReg { .. }
+                | Aarch64Inst::FmovFromGp { .. }
+                | Aarch64Inst::InsGpToVecD { .. }
+                | Aarch64Inst::UmovVecDToGp { .. }
+                | Aarch64Inst::FmovToGp { .. }
+                | Aarch64Inst::LdrFp { .. }
+                | Aarch64Inst::LdrFpSymOffset { .. }
+                | Aarch64Inst::StrFp { .. }
+                | Aarch64Inst::StpFp { .. }
+                | Aarch64Inst::LdpFp { .. }
+                | Aarch64Inst::Fadd { .. }
+                | Aarch64Inst::Fsub { .. }
+                | Aarch64Inst::Fmul { .. }
+                | Aarch64Inst::Fdiv { .. }
+                | Aarch64Inst::Fminnm { .. }
+                | Aarch64Inst::Fmaxnm { .. }
+                | Aarch64Inst::Fmadd { .. }
+                | Aarch64Inst::Fneg { .. }
+                | Aarch64Inst::Fabs { .. }
+                | Aarch64Inst::Fsqrt { .. }
+                | Aarch64Inst::Frint { .. }
+                | Aarch64Inst::Fcmp { .. }
+                | Aarch64Inst::FcmpZero { .. }
+                | Aarch64Inst::Scvtf { .. }
+                | Aarch64Inst::Ucvtf { .. }
+                | Aarch64Inst::Fcvtzs { .. }
+                | Aarch64Inst::Fcvtas { .. }
+                | Aarch64Inst::Fcvtzu { .. }
+                | Aarch64Inst::Fcvt { .. }
+                | Aarch64Inst::Neon { .. }
+                | Aarch64Inst::NeonTbl { .. }
+                | Aarch64Inst::NeonDupGp { .. }
+                | Aarch64Inst::NeonDupLane { .. }
+                | Aarch64Inst::Cnt { .. }
+                | Aarch64Inst::Addv { .. }
+                | Aarch64Inst::Ldar { .. }
+                | Aarch64Inst::Stlr { .. }
+                | Aarch64Inst::Ldxr { .. }
+                | Aarch64Inst::Stxr { .. }
+                | Aarch64Inst::Dmb { .. }
+                | Aarch64Inst::Adds { .. }
+                | Aarch64Inst::Adc { .. }
+                | Aarch64Inst::Subs { .. }
+                | Aarch64Inst::Sbc { .. }
+                | Aarch64Inst::Umulh { .. }
+                | Aarch64Inst::Directive(_) => continue,
             };
             // A label this function does not define is out of reach of any
             // measurement, so it is out of range.

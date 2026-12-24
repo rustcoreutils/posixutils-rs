@@ -1131,8 +1131,62 @@ impl Parser<'_> {
         };
         self.types
             .is_integer(inner.typ.unwrap_or(self.types.int_id))
+            && self.is_integer_constant_expr(inner)
             && self.eval_const_expr(inner) == Some(0)
-            && !self.evaluates_a_pointer(inner)
+    }
+
+    /// Whether `expr` is an integer constant expression per C17 6.6p6:
+    /// operands are restricted to integer constants, enumeration constants,
+    /// character constants, non-VLA `sizeof`/`_Alignof`, `offsetof`, and
+    /// floating constants that are the immediate operands of casts. Short-
+    /// circuited arms containing non-constants (`0 && x`, `0 ? x : 0`),
+    /// floating-point operations (`0.0 == 1.0`), and non-immediate float casts
+    /// (`(int)+0.0f`) are rejected.
+    fn is_integer_constant_expr(&self, expr: &Expr) -> bool {
+        if !expr.typ.is_some_and(|t| self.types.is_integer(t)) {
+            return false;
+        }
+        match &expr.kind {
+            ExprKind::IntLit(_)
+            | ExprKind::Int128Lit(_)
+            | ExprKind::CharLit(_)
+            | ExprKind::OffsetOf { .. }
+            | ExprKind::AlignofType(_)
+            | ExprKind::AlignofExpr(_) => true,
+            ExprKind::SizeofType(type_id, dims) => {
+                !super::ast::sizeof_type_is_runtime(self.types, *type_id, dims)
+            }
+            ExprKind::SizeofExpr(inner) => !inner
+                .typ
+                .is_some_and(|t| self.types.variable_array_levels(t) > 0),
+            ExprKind::Ident(sym) => self.symbols.get(*sym).is_enum_constant(),
+            ExprKind::Unary { op, operand } => {
+                matches!(
+                    op,
+                    UnaryOp::Neg | UnaryOp::BitNot | UnaryOp::Not | UnaryOp::Real | UnaryOp::Imag
+                ) && self.is_integer_constant_expr(operand)
+            }
+            ExprKind::Binary { left, right, .. } => {
+                self.is_integer_constant_expr(left) && self.is_integer_constant_expr(right)
+            }
+            ExprKind::Conditional {
+                cond,
+                then_expr,
+                else_expr,
+            } => {
+                self.is_integer_constant_expr(cond)
+                    && self.is_integer_constant_expr(then_expr)
+                    && self.is_integer_constant_expr(else_expr)
+            }
+            ExprKind::CondElvis { cond, else_expr } => {
+                self.is_integer_constant_expr(cond) && self.is_integer_constant_expr(else_expr)
+            }
+            ExprKind::Cast { expr: inner, .. } => {
+                matches!(inner.kind, ExprKind::FloatLit(_)) || self.is_integer_constant_expr(inner)
+            }
+            ExprKind::ConstantP(_) | ExprKind::ObjectSize { .. } => true,
+            _ => false,
+        }
     }
 
     /// Is `typ` exactly `void *`, the one type a null pointer constant may
@@ -1142,34 +1196,6 @@ impl Parser<'_> {
             && self.types.base_type(typ).is_some_and(|base| {
                 self.types.kind(base) == TypeKind::Void && self.types.qualifiers(base).is_empty()
             })
-    }
-
-    /// Does evaluating `expr` involve a pointer, an array or a function?
-    ///
-    /// An integer constant expression may cast only arithmetic types to
-    /// integer types (C17 6.6p6), so `(int)(char *)0` folds to zero but is no
-    /// integer constant expression, and so no null pointer constant. The
-    /// operand of `sizeof`, `_Alignof`, `__builtin_constant_p` and
-    /// `__builtin_object_size` is not evaluated, and may be anything.
-    fn evaluates_a_pointer(&self, expr: &Expr) -> bool {
-        if matches!(
-            expr.kind,
-            ExprKind::SizeofExpr(_)
-                | ExprKind::AlignofExpr(_)
-                | ExprKind::ConstantP(_)
-                | ExprKind::ObjectSize { .. }
-        ) {
-            return false;
-        }
-        expr.typ.is_some_and(|t| {
-            matches!(
-                self.types.kind(t),
-                TypeKind::Pointer | TypeKind::Array | TypeKind::Function
-            )
-        }) || expr
-            .operands()
-            .into_iter()
-            .any(|e| self.evaluates_a_pointer(e))
     }
 
     /// Does this expression designate an object (C17 6.3.2.1p1)?

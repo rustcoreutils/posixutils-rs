@@ -107,3 +107,13 @@ fn file_scope_asm_operand_must_be_a_narrow_string() {
     assert!(error_of("__asm__();").starts_with("expected string literal"));
     assert!(error_of("__asm__(\"nop\")").contains("';'"));
 }
+
+/// Raw non-UTF-8 bytes inside quoted assembler strings (e.g. `\377`) must not
+/// be corrupted into U+FFFD replacement bytes.
+#[test]
+fn file_scope_asm_preserves_non_utf8_bytes_in_quoted_strings() {
+    assert_eq!(
+        asm_texts("__asm__(\".ascii \\\"A\\377B\\\"\");"),
+        [".ascii \"A\\377B\""]
+    );
+}

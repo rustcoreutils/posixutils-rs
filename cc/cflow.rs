@@ -1018,8 +1018,9 @@ fn process_file(
         .unwrap_or(false);
 
     // Tokenize. Translation phase 2 has already run on a .i, like phase 1.
+    let buffer = posixutils_cc::token::strip_bom(&buffer);
     let tokens = {
-        let mut tokenizer = Tokenizer::new(&buffer, stream_id, &mut strings);
+        let mut tokenizer = Tokenizer::new(buffer, stream_id, &mut strings);
         if already_preprocessed {
             tokenizer = tokenizer.without_splicing();
         }
@@ -1080,7 +1081,7 @@ fn process_file(
     };
 
     // Source text, used to resolve declarator lines (see `declarator_line`).
-    let text = String::from_utf8_lossy(&buffer);
+    let text = String::from_utf8_lossy(buffer);
     let lines: Vec<&str> = text.lines().collect();
 
     // Where an object is defined, as the linemarkers say rather than as the

@@ -2654,3 +2654,103 @@ int main(void) {
 "#;
     compile_and_run_everywhere("asm_template_utf8", src);
 }
+
+/// Eleven general-purpose register operands (six read-write early-clobber
+/// `"+&r"`, four write-only early-clobber `"=&r"`, one `"r"` input) in a
+/// single inline-asm statement -- the shape of liblzma's `rc_bit_add_if_1` --
+/// with five pointer parameters live across the statement. Requires `%r10`
+/// and `%r11` to be allocatable and available to non-x87 inline asm at `-O0`
+/// as well as `-O2`.
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn codegen_inline_asm_eleven_gp_operands_x86_64() {
+    let src = r#"
+#include <stdint.h>
+
+__attribute__((noinline))
+static void rc_step(
+    uint16_t *probs,
+    uint32_t *range_p,
+    uint32_t *code_p,
+    uint32_t *sym_p,
+    uint32_t *dest_p,
+    const uint8_t **in_p,
+    uint32_t val
+) {
+    uint32_t range = *range_p;
+    uint32_t code = *code_p;
+    uint32_t symbol = *sym_p;
+    uint32_t dest = *dest_p;
+    const uint8_t *in_ptr = *in_p;
+    uint32_t t0, t1, t2 = val, t_prob, t_index;
+
+    __asm__(
+        "movzwl (%[probs], %q[sym], 2), %[prob]\n\t"
+        "movl %[sym], %[idx]\n\t"
+        "addl %[dest], %[t2]\n\t"
+        "movl %[range], %[t0]\n\t"
+        "movl %[code], %[t1]\n\t"
+        "addl %[prob], %[t0]\n\t"
+        "addl %[idx], %[t1]\n\t"
+        "movl %[t0], %[range]\n\t"
+        "movl %[t1], %[code]\n\t"
+        "movl %[t2], %[dest]\n\t"
+        "addl $1, %[sym]\n\t"
+        "addq $1, %[in_ptr]"
+        : [range] "+&r"(range),
+          [code] "+&r"(code),
+          [t0] "=&r"(t0),
+          [t1] "=&r"(t1),
+          [prob] "=&r"(t_prob),
+          [idx] "=&r"(t_index),
+          [sym] "+&r"(symbol),
+          [t2] "+&r"(t2),
+          [dest] "+&r"(dest),
+          [in_ptr] "+&r"(in_ptr)
+        : [probs] "r"(probs)
+        : "cc", "memory");
+
+    *range_p = range;
+    *code_p = code;
+    *sym_p = symbol;
+    *dest_p = dest;
+    *in_p = in_ptr;
+}
+
+__attribute__((noinline))
+static long r10_pinned_and_flag_output(long a, long b, long c, long d) {
+    register long x __asm__("r10") = a + b;
+    int zero = 0;
+    long extra = c * 3 + d;
+    __asm__(
+        "addq %[e], %[x]\n\t"
+        "testq %[x], %[x]"
+        : [x] "+r"(x), "=@ccz"(zero)
+        : [e] "r"(extra)
+        : "cc");
+    return x + zero;
+}
+
+int main(void) {
+    uint16_t probs[4] = {10, 20, 30, 40};
+    uint8_t buf[4] = {1, 2, 3, 4};
+    uint32_t range = 100, code = 200, sym = 2, dest = 50;
+    const uint8_t *in_ptr = buf;
+    rc_step(probs, &range, &code, &sym, &dest, &in_ptr, 7);
+    if (range != 130) return 1;
+    if (code != 202) return 2;
+    if (sym != 3) return 3;
+    if (dest != 57) return 4;
+    if (in_ptr != buf + 1) return 5;
+
+    if (r10_pinned_and_flag_output(10, 20, 5, 2) != 47) return 6;
+    if (r10_pinned_and_flag_output(0, 0, 0, 0) != 1) return 7;
+    return 0;
+}
+"#;
+    assert_eq!(compile_and_run("asm_11_gp_o0", src, &[]), 0);
+    assert_eq!(
+        compile_and_run("asm_11_gp_o2", src, &["-O2".to_string()]),
+        0
+    );
+}

@@ -191,11 +191,25 @@ impl Aarch64CodeGen {
                     dst,
                 });
             }
-            ref l @ (Loc::Stack(_) | Loc::IncomingArg(_)) => {
-                // For sub-32-bit values, use sized load (ldrb/ldrh) which zero-extends.
-                // This avoids reading garbage from adjacent stack bytes.
+            ref l @ Loc::Stack(_) => {
+                // Spill slots (`!is_sym`) hold the full 32-bit sign/zero-extended
+                // value written by `emit_move_to_loc`; load at >= 32 bits so
+                // narrow signed spills keep their sign bits (A64-2).
+                let load_bits = if self.pseudos.is_sym(src) {
+                    actual_size.max(Bits::new(8))
+                } else {
+                    actual_size.max(Bits::new(32))
+                };
+                let load_size = OperandSize::from_bits(load_bits);
+                self.push_lir(Aarch64Inst::Ldr {
+                    size: load_size,
+                    addr: self.loc_mem(l).unwrap(),
+                    dst,
+                });
+            }
+            ref l @ Loc::IncomingArg(_) => {
+                // Incoming stack arguments may only occupy their declared width.
                 let load_size = OperandSize::from_bits(actual_size.max(Bits::new(8)));
-                // LIR: load from stack (FP-relative for alloca safety)
                 self.push_lir(Aarch64Inst::Ldr {
                     size: load_size,
                     addr: self.loc_mem(l).unwrap(),
@@ -298,8 +312,11 @@ impl Aarch64CodeGen {
                 });
             }
             Loc::Stack(offset) => {
-                // LIR: store to stack (FP-relative for alloca safety)
-                let op_size = OperandSize::from_bits(size);
+                // Every stack slot is at least 8 bytes wide and narrow values
+                // are held extended to 32 bits in registers; store at least 32
+                // bits so reloads (including Darwin argument setup) never read
+                // uninitialized upper bytes (A64-2).
+                let op_size = OperandSize::from_bits(size.max(Bits::new(32)));
                 self.push_lir(Aarch64Inst::Str {
                     size: op_size,
                     src,
@@ -676,23 +693,26 @@ impl Aarch64CodeGen {
     }
 
     /// Emit a struct copy (store of size > 64 bits)
-    /// The value is a symbol containing the source struct data
+    /// The value is a symbol or pointer containing the source struct data
     fn emit_struct_store(&mut self, insn: &Instruction, addr: PseudoId, value: PseudoId) {
-        let num_qwords = insn.size.get().div_ceil(64);
+        let size_bytes = ByteSize::new(u64::from(insn.size.get() / 8));
 
         // Get source address (where the struct data is)
         let value_loc = self.get_location(value);
 
         // Special case: if value is immediate 0, zero the struct instead of copying
         if let Loc::Imm(0) = value_loc {
-            self.emit_struct_zero(insn, addr, num_qwords);
+            self.emit_struct_zero(insn, addr, size_bytes);
             return;
         }
 
         // Get destination address
         let addr_loc = self.get_location(addr);
 
-        // Load source address into X16 (FP-relative for alloca safety)
+        // Load source address into X16 (FP-relative for alloca safety). A
+        // `Loc::Stack` / `Loc::IncomingArg` source holds the object's own
+        // bytes directly (a local `Sym` aggregate or a 16-byte `__int128` /
+        // vector value slot), never a spilled pointer.
         match value_loc {
             ref loc @ (Loc::Stack(_) | Loc::IncomingArg(_)) => {
                 let (base, total_offset) = self.loc_addr_parts(loc).unwrap();
@@ -769,15 +789,24 @@ impl Aarch64CodeGen {
             }
             Loc::Global(ref name) => {
                 self.emit_load_addr(name, Reg::X17);
+                if insn.offset != 0 {
+                    self.push_lir(Aarch64Inst::Add {
+                        size: OperandSize::B64,
+                        src1: Reg::X17,
+                        src2: GpOperand::Imm(insn.displacement()),
+                        dst: Reg::X17,
+                    });
+                }
             }
             _ => return,
         }
 
-        // Copy qword by qword using X9 as temp
-        for i in 0..num_qwords {
-            let byte_offset = (i * 8) as i64;
+        // Copy exact power-of-two chunks using X9 as temp so odd-sized
+        // aggregates never read or write past their end.
+        for (byte_offset, chunk) in crate::ir::memexpand::block_chunks(size_bytes) {
+            let size = OperandSize::from_bits(chunk.bits());
             self.push_lir(Aarch64Inst::Ldr {
-                size: OperandSize::B64,
+                size,
                 addr: MemAddr::BaseOffset {
                     base: Reg::X16,
                     offset: byte_offset,
@@ -785,7 +814,7 @@ impl Aarch64CodeGen {
                 dst: Reg::X9,
             });
             self.push_lir(Aarch64Inst::Str {
-                size: OperandSize::B64,
+                size,
                 src: Reg::X9,
                 addr: MemAddr::BaseOffset {
                     base: Reg::X17,
@@ -796,11 +825,26 @@ impl Aarch64CodeGen {
     }
 
     /// Emit code to zero a struct (for struct = {0} initialization)
-    fn emit_struct_zero(&mut self, insn: &Instruction, addr: PseudoId, num_qwords: u32) {
+    fn emit_struct_zero(&mut self, insn: &Instruction, addr: PseudoId, size_bytes: ByteSize) {
         let addr_loc = self.get_location(addr);
 
         // Load destination address into X17
         match addr_loc {
+            Loc::Stack(offset) if !self.pseudos.is_sym(addr) => {
+                self.push_lir(Aarch64Inst::Ldr {
+                    size: OperandSize::B64,
+                    addr: self.stack_mem(offset),
+                    dst: Reg::X17,
+                });
+                if insn.offset != 0 {
+                    self.push_lir(Aarch64Inst::Add {
+                        size: OperandSize::B64,
+                        src1: Reg::X17,
+                        src2: GpOperand::Imm(insn.displacement()),
+                        dst: Reg::X17,
+                    });
+                }
+            }
             ref loc @ (Loc::Stack(_) | Loc::IncomingArg(_)) => {
                 let (base, base_off) = self.loc_addr_parts(loc).unwrap();
                 let total_offset = base_off + insn.displacement();
@@ -841,11 +885,10 @@ impl Aarch64CodeGen {
             _ => return,
         }
 
-        // Store zeros using XZR (zero register) - aarch64 has hardware zero reg!
-        for i in 0..num_qwords {
-            let byte_offset = (i * 8) as i64;
+        // Store exact zero chunks using XZR so odd-sized aggregates never overwrite neighbors
+        for (byte_offset, chunk) in crate::ir::memexpand::block_chunks(size_bytes) {
             self.push_lir(Aarch64Inst::Str {
-                size: OperandSize::B64,
+                size: OperandSize::from_bits(chunk.bits()),
                 src: Reg::Xzr,
                 addr: MemAddr::BaseOffset {
                     base: Reg::X17,
@@ -1054,5 +1097,45 @@ mod tests {
                 dst: Reg::X10,
             }]
         ));
+    }
+
+    /// Narrow call returns and narrow compare/float-conversion operands must
+    /// explicitly extend upper bits on AArch64 (A64-1), and narrow spill slots
+    /// must store at least 32 bits so Darwin reloads never read uninitialized
+    /// upper bytes (A64-2).
+    #[test]
+    fn aarch64_narrow_returns_compares_converts_and_spills_extend_cleanly() {
+        let cmp_asm = crate::test_compile::asm_for(
+            "a64_1_narrow.c",
+            "unsigned char ret_uc(unsigned x);\n\
+             signed char ret_sc(unsigned x);\n\
+             int check(unsigned x) { return ret_uc(x) ? 1 : 0; }\n\
+             double cvt(unsigned x) { return (double)ret_sc(x); }\n\
+             int param_bool(unsigned char c) { return c ? 111 : 222; }\n",
+            &["--target=aarch64-linux-gnu", "-O2"],
+        );
+        assert!(
+            cmp_asm.contains("uxtb"),
+            "unsigned char return/compare must uxtb:\n{cmp_asm}"
+        );
+        assert!(
+            cmp_asm.contains("sxtb"),
+            "signed char return/convert must sxtb:\n{cmp_asm}"
+        );
+
+        let darwin_spill_asm = crate::test_compile::asm_for(
+            "a64_2_darwin_spill.c",
+            "void sink(int, int, int, int, int, int, int, int);\n\
+             void f(int a, int b, int c, int d, int e, int g, int h, int i) {\n\
+               short s1=a, s2=b, s3=c, s4=d, s5=e, s6=g, s7=h, s8=i;\n\
+               sink(s1, s2, s3, s4, s5, s6, s7, s8);\n\
+               sink(s8, s7, s6, s5, s4, s3, s2, s1);\n\
+             }\n",
+            &["--target=aarch64-apple-darwin", "-O2"],
+        );
+        assert!(
+            !darwin_spill_asm.contains("strh "),
+            "Darwin short spill must store 32-bit extended w-reg (str), not strh:\n{darwin_spill_asm}"
+        );
     }
 }

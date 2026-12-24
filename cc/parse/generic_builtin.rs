@@ -295,7 +295,7 @@ impl Parser<'_> {
         form: CheckedForm,
         pos: Position,
     ) -> ParseResult<Expr> {
-        let int = self.types.int_id;
+        let bool_id = self.types.bool_id;
         let args = match form {
             CheckedForm::Typed(operand) => self.parse_typed_checked_args(name, operand)?,
             CheckedForm::Store | CheckedForm::Predicate => self
@@ -303,7 +303,7 @@ impl Parser<'_> {
                 .filter(|args| self.checked_args_valid(name, args, form)),
         };
         let Some([a, b, res]) = args.and_then(|args| <[Expr; 3]>::try_from(args).ok()) else {
-            return Ok(self.diagnosed_call(int, pos));
+            return Ok(self.diagnosed_call(bool_id, pos));
         };
         // The `_p` form's result is evaluated, as gcc evaluates it: only its
         // value is unused.
@@ -314,7 +314,7 @@ impl Parser<'_> {
             res: Box::new(res),
             store: !matches!(form, CheckedForm::Predicate),
         };
-        Ok(Self::typed_expr(checked, int, pos))
+        Ok(Self::typed_expr(checked, bool_id, pos))
     }
 
     /// The arguments of a typed checked-arithmetic builtin, through gcc's
@@ -327,9 +327,11 @@ impl Parser<'_> {
         let BuiltinArgs { args, call_pos } = self.parse_builtin_call_args()?;
         let operand = operand.id(self.types);
         let result = self.types.intern(Type::pointer(operand));
-        let int = self.types.int_id;
+        let bool_id = self.types.bool_id;
         let params = vec![operand, operand, result];
-        let func_type = self.types.intern(Type::function(int, params, false, false));
+        let func_type = self
+            .types
+            .intern(Type::function(bool_id, params, false, false));
         Ok(self.check_prototyped_builtin(name, func_type, args, call_pos))
     }
 

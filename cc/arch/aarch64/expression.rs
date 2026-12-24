@@ -269,10 +269,10 @@ impl Aarch64CodeGen {
 
     pub(super) fn emit_compare(&mut self, insn: &Instruction, types: &TypeTable) {
         // Compared at the operands' width; the result is an `int`.
-        let size = insn
+        let raw_size = insn
             .operand_type()
-            .map_or(insn.operand_width(), |t| types.value_bits(t))
-            .max(Bits::new(32));
+            .map_or(insn.operand_width(), |t| types.value_bits(t));
+        let size = raw_size.max(Bits::new(32));
 
         let op_size = OperandSize::from_bits(size);
         let (src1, src2) = match (insn.src.first(), insn.src.get(1)) {
@@ -284,14 +284,50 @@ impl Aarch64CodeGen {
             None => return,
         };
 
-        self.emit_move(src1, Reg::X10, size);
+        let narrow_signed = matches!(
+            insn.op,
+            Opcode::SetLt | Opcode::SetLe | Opcode::SetGt | Opcode::SetGe
+        );
+        let extend_narrow = |cg: &mut Self, reg: Reg| {
+            if raw_size >= Bits::new(32) || raw_size.get() == 0 {
+                return;
+            }
+            cg.push_lir(match (raw_size.get(), narrow_signed) {
+                (1..=8, true) => Aarch64Inst::Sxtb {
+                    dst_size: OperandSize::B32,
+                    src: reg,
+                    dst: reg,
+                },
+                (1..=8, false) => Aarch64Inst::Uxtb { src: reg, dst: reg },
+                (_, true) => Aarch64Inst::Sxth {
+                    dst_size: OperandSize::B32,
+                    src: reg,
+                    dst: reg,
+                },
+                (_, false) => Aarch64Inst::Uxth { src: reg, dst: reg },
+            });
+        };
 
-        // Try to use immediate for comparison if possible
+        self.emit_move(src1, Reg::X10, raw_size);
+        extend_narrow(self, Reg::X10);
+
+        // Try to use immediate for comparison if possible. For narrow operands,
+        // extend non-zero immediates through X11 so upper bits agree with X10
+        // (A64-1).
         let src2_loc = self.get_location(src2);
         let src2_operand = match &src2_loc {
-            Loc::Imm(v) if *v >= 0 && *v <= 4095 => GpOperand::Imm(*v as i64),
+            Loc::Imm(v)
+                if *v >= 0
+                    && *v <= 4095
+                    && (raw_size >= Bits::new(32)
+                        || *v == 0
+                        || (!narrow_signed && *v < (1i128 << raw_size.get()))) =>
+            {
+                GpOperand::Imm(*v as i64)
+            }
             _ => {
-                self.emit_move(src2, Reg::X11, size);
+                self.emit_move(src2, Reg::X11, raw_size);
+                extend_narrow(self, Reg::X11);
                 GpOperand::Reg(Reg::X11)
             }
         };

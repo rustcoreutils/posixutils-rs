@@ -9,7 +9,7 @@
 // x86-64 C11 atomic operations and fences
 //
 
-use crate::arch::lir::{CondCode, Directive, Label, OperandSize, Symbol};
+use crate::arch::lir::{CondCode, Directive, Label, OperandSize};
 use crate::arch::x86_64::codegen::X86_64CodeGen;
 use crate::arch::x86_64::lir::{GpOperand, MemAddr, X86Inst};
 use crate::arch::x86_64::regalloc::{Loc, Reg};
@@ -465,10 +465,10 @@ impl X86_64CodeGen {
                 });
             }
             Loc::Global(name) => {
-                let symbol = Symbol::global(self.format_symbol_name(&name));
+                let mem = self.global_mem(&name, 0, reg);
                 self.push_lir(X86Inst::Mov {
                     size: op_size,
-                    src: GpOperand::Mem(MemAddr::RipRelative(symbol)),
+                    src: GpOperand::Mem(mem),
                     dst: GpOperand::Reg(reg),
                 });
             }
@@ -514,7 +514,9 @@ impl X86_64CodeGen {
     /// and any of them can be where the allocator put the pointer.
     fn atomic_mem_operand(&mut self, addr: PseudoId, disp: i64, scratch: Reg) -> MemAddr {
         match self.scalar_mem_operand(addr, disp, scratch) {
-            MemAddr::BaseOffset { base, offset } if Reg::allocatable().contains(&base) => {
+            MemAddr::BaseOffset { base, offset }
+                if base != scratch && Reg::allocatable().contains(&base) =>
+            {
                 self.push_lir(X86Inst::Mov {
                     size: OperandSize::B64,
                     src: GpOperand::Reg(base),

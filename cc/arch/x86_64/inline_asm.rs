@@ -40,6 +40,9 @@ struct AsmOperandBuild {
     /// Pseudos already given a temp register, so a `"+r"` operand whose input
     /// and output share a pseudo reuses one rather than taking two.
     pseudo_to_temp: std::collections::HashMap<PseudoId, Reg>,
+    /// Free general registers computed by the allocator for this `Opcode::Asm`
+    /// instruction (neither live across nor holding any operand).
+    free_regs: Vec<Reg>,
     used_regs: std::collections::HashSet<Reg>,
     /// The XMM registers this statement may spend on SSE-class operands,
     /// most-preferred last so `pop` hands them out in order.  Shared by both
@@ -179,7 +182,12 @@ fn requires_sse(class: &AsmOperandClass) -> bool {
 }
 
 impl AsmOperandBuild {
-    fn new(asm_data: &AsmData, reserved_regs: &std::collections::HashSet<Reg>) -> Self {
+    fn new(
+        asm_data: &AsmData,
+        reserved_regs: &std::collections::HashSet<Reg>,
+        free_regs: Vec<Reg>,
+        operand_regs: impl IntoIterator<Item = Reg>,
+    ) -> Self {
         let operand_count = asm_data.outputs.len() + asm_data.inputs.len();
         Self {
             slots: Vec::with_capacity(operand_count),
@@ -188,11 +196,13 @@ impl AsmOperandBuild {
             remap_setup: Vec::with_capacity(operand_count),
             remap_restore: Vec::with_capacity(operand_count),
             pseudo_to_temp: std::collections::HashMap::new(),
-            // A register the statement clobbers is no temp: the template
-            // would destroy what it holds.
+            free_regs,
+            // A register the statement clobbers or an operand already lives
+            // in is no temp: the template would destroy what it holds.
             used_regs: reserved_regs
                 .iter()
                 .copied()
+                .chain(operand_regs)
                 .chain(
                     asm_data
                         .clobbers
@@ -216,18 +226,17 @@ impl AsmOperandBuild {
 }
 
 /// A temp register for an operand the allocator gave no register of its own,
-/// neither named by the statement nor already spent.
-///
-/// Only R10 and R11: they are never allocated, so nothing lives in them. The
-/// list used to go on to R8, R9, RSI and RDI, which are, so a third temp
-/// landed on another operand or a value live across the asm -- an input read
-/// twice, or a result overwritten. Running out is an error, not a guess.
+/// drawn from the registers the allocator proved free at this `Opcode::Asm`
+/// instruction (not live across, not holding any operand, not pinned or
+/// clobbered, and not an unsaved callee-saved register). Running out is an
+/// error, not a guess.
 fn find_temp_reg(
+    free_regs: &[Reg],
     reserved: &std::collections::HashSet<Reg>,
     used: &std::collections::HashSet<Reg>,
     pos: Option<crate::diag::Position>,
 ) -> Reg {
-    for r in [Reg::R10, Reg::R11] {
+    for &r in free_regs {
         if !reserved.contains(&r) && !used.contains(&r) {
             return r;
         }
@@ -253,7 +262,21 @@ impl X86_64CodeGen {
         Self::check_high_byte_pins(insn, asm_data, &pins);
         let reserved_regs: std::collections::HashSet<Reg> =
             pins.iter().flatten().copied().collect();
-        let mut build = AsmOperandBuild::new(asm_data, &reserved_regs);
+        let free_regs = self
+            .asm_free_regs
+            .get(&self.insn_pos)
+            .cloned()
+            .unwrap_or_else(|| vec![Reg::R10, Reg::R11]);
+        let operand_regs: Vec<Reg> = asm_data
+            .outputs
+            .iter()
+            .chain(&asm_data.inputs)
+            .filter_map(|c| match self.get_location(c.pseudo) {
+                Loc::Reg(r) => Some(r),
+                _ => None,
+            })
+            .collect();
+        let mut build = AsmOperandBuild::new(asm_data, &reserved_regs, free_regs, operand_regs);
         self.build_output_slots(insn, asm_data, &pins, &reserved_regs, &mut build);
         self.build_input_slots(insn, asm_data, &pins, &reserved_regs, &mut build);
         self.emit_asm_prologue_moves(&mut build);
@@ -321,6 +344,7 @@ impl X86_64CodeGen {
             input_moves,
             remap_restore,
             pseudo_to_temp,
+            free_regs,
             used_regs,
             sse_scratch,
             sse_output_moves,
@@ -408,6 +432,7 @@ impl X86_64CodeGen {
                             output.pseudo,
                             output.offset,
                             &loc,
+                            free_regs,
                             reserved_regs,
                             used_regs,
                             input_moves,
@@ -446,7 +471,7 @@ impl X86_64CodeGen {
                         // Check if allocated reg conflicts with reserved
                         if reserved_regs.contains(&r) {
                             // Use a temp register instead
-                            let temp = find_temp_reg(reserved_regs, used_regs, insn.pos);
+                            let temp = find_temp_reg(free_regs, reserved_regs, used_regs, insn.pos);
                             used_regs.insert(temp);
                             slots.push(mk(AsmOperandValue::Reg(temp)));
                             // For outputs, move from temp to actual loc after asm
@@ -459,21 +484,19 @@ impl X86_64CodeGen {
                         }
                     }
                     Loc::Imm(_) if requires_reg => {
-                        // Constant-propagated value used as asm output.
-                        // Allocate temp register; after asm, the register holds the
-                        // modified value — update the location map directly.
-                        let temp = find_temp_reg(reserved_regs, used_regs, insn.pos);
+                        // Dead/unplaced output (live outputs are always placed
+                        // in a GP reg or stack slot by `RegAlloc`). Give the
+                        // template a dead temp register without mutating
+                        // `self.locations`.
+                        let temp = find_temp_reg(free_regs, reserved_regs, used_regs, insn.pos);
                         used_regs.insert(temp);
                         slots.push(mk(AsmOperandValue::Reg(temp)));
-                        // Don't add to output_moves (can't store to Imm).
-                        // Instead, update the pseudo's location to the temp reg after asm.
-                        self.locations.set(output.pseudo, Loc::Reg(temp));
                         pseudo_to_temp.insert(output.pseudo, temp);
                     }
                     _ if requires_reg => {
                         // Constraint requires register but value is on stack/memory.
                         // Allocate a temp register; move from temp to actual loc after asm.
-                        let temp = find_temp_reg(reserved_regs, used_regs, insn.pos);
+                        let temp = find_temp_reg(free_regs, reserved_regs, used_regs, insn.pos);
                         used_regs.insert(temp);
                         slots.push(mk(AsmOperandValue::Reg(temp)));
                         output_moves.push((idx, temp, loc.clone(), op_size));
@@ -485,6 +508,7 @@ impl X86_64CodeGen {
                         let mem = self.asm_frame_operand(
                             addr,
                             far_anchor,
+                            free_regs,
                             reserved_regs,
                             used_regs,
                             insn.pos,
@@ -515,6 +539,7 @@ impl X86_64CodeGen {
             input_moves,
             remap_setup,
             pseudo_to_temp,
+            free_regs,
             used_regs,
             sse_scratch,
             sse_input_moves,
@@ -677,7 +702,7 @@ impl X86_64CodeGen {
                             // Memory constraint with constant address (may be dead code
                             // from unoptimized switch on constant ORDER in atomic macros).
                             // Load address into temp reg and emit as indirect memory ref.
-                            let temp = find_temp_reg(reserved_regs, used_regs, insn.pos);
+                            let temp = find_temp_reg(free_regs, reserved_regs, used_regs, insn.pos);
                             used_regs.insert(temp);
                             input_moves.push((temp, loc.clone(), op_size));
                             let mem_str = format!("(%{})", self.reg_name_64(temp));
@@ -688,6 +713,7 @@ impl X86_64CodeGen {
                                 input.pseudo,
                                 input.offset,
                                 &loc,
+                                free_regs,
                                 reserved_regs,
                                 used_regs,
                                 input_moves,
@@ -710,7 +736,8 @@ impl X86_64CodeGen {
                             // Check if allocated reg conflicts with reserved
                             if reserved_regs.contains(&r) {
                                 // Use a temp register instead
-                                let temp = find_temp_reg(reserved_regs, used_regs, insn.pos);
+                                let temp =
+                                    find_temp_reg(free_regs, reserved_regs, used_regs, insn.pos);
                                 used_regs.insert(temp);
                                 slots.push(mk(AsmOperandValue::Reg(temp)));
                                 // For inputs, move from actual loc to temp before asm
@@ -729,7 +756,7 @@ impl X86_64CodeGen {
                             if takes_gp_register(class)
                                 && !class.imm.int.admits(canonical_int(v, op_size)) =>
                         {
-                            let temp = find_temp_reg(reserved_regs, used_regs, insn.pos);
+                            let temp = find_temp_reg(free_regs, reserved_regs, used_regs, insn.pos);
                             used_regs.insert(temp);
                             slots.push(mk(AsmOperandValue::Reg(temp)));
                             input_moves.push((temp, loc.clone(), op_size));
@@ -751,7 +778,7 @@ impl X86_64CodeGen {
                         _ if requires_reg => {
                             // Constraint requires register but value is on stack/memory.
                             // Allocate a temp register and load value before asm.
-                            let temp = find_temp_reg(reserved_regs, used_regs, insn.pos);
+                            let temp = find_temp_reg(free_regs, reserved_regs, used_regs, insn.pos);
                             used_regs.insert(temp);
                             slots.push(mk(AsmOperandValue::Reg(temp)));
                             input_moves.push((temp, loc.clone(), op_size));
@@ -763,6 +790,7 @@ impl X86_64CodeGen {
                             let mem = self.asm_frame_operand(
                                 addr,
                                 far_anchor,
+                                free_regs,
                                 reserved_regs,
                                 used_regs,
                                 insn.pos,
@@ -933,6 +961,7 @@ impl X86_64CodeGen {
             sse_output_moves,
             x87_store,
             flag_outputs,
+            free_regs,
             ..
         } = build;
         // Copy SSE outputs out of the scratch register into where the
@@ -1006,9 +1035,10 @@ impl X86_64CodeGen {
 
         // Flag outputs last: every move above is a `mov`, `xchg` or an
         // x87 or SSE store, none of which touches the flags, and by now the
-        // temps are free to stage one through.
+        // temps in `free_regs` are free to stage a spilled flag output.
+        let flag_temp = free_regs.first().copied();
         for (cond, loc, size) in flag_outputs.iter() {
-            self.emit_flag_output(*cond, loc, *size);
+            self.emit_flag_output(*cond, loc, *size, flag_temp, insn.pos);
         }
         // An `asm goto`'s jumps read them too, each on its way to its label;
         // no other output of one needs moving (refused above).
@@ -1024,7 +1054,7 @@ impl X86_64CodeGen {
                     trampoline.clone(),
                 )));
                 for (cond, loc, size) in flag_outputs.iter() {
-                    self.emit_flag_output(*cond, loc, *size);
+                    self.emit_flag_output(*cond, loc, *size, flag_temp, insn.pos);
                 }
                 self.push_lir(X86Inst::Jmp {
                     target: target.clone(),
@@ -1040,9 +1070,26 @@ impl X86_64CodeGen {
     }
 
     /// Write a flag output: `set<cond>` and a zero-extension, as gcc reads
-    /// one, into the operand's own register, or through %r10 into its slot.
-    fn emit_flag_output(&mut self, cond: FlagCondition, loc: &Loc, size: Bits) {
-        let reg = Self::loc_reg(loc).unwrap_or(Reg::R10);
+    /// one, into the operand's own register, or through `flag_temp` into its
+    /// slot.
+    fn emit_flag_output(
+        &mut self,
+        cond: FlagCondition,
+        loc: &Loc,
+        size: Bits,
+        flag_temp: Option<Reg>,
+        pos: Option<crate::diag::Position>,
+    ) {
+        let reg = match Self::loc_reg(loc) {
+            Some(r) => r,
+            None => match flag_temp {
+                Some(r) => r,
+                None => {
+                    crate::arch::codegen::report_asm_registers_exhausted(pos);
+                    Reg::R10
+                }
+            },
+        };
         for text in [
             format!("set{} {}", cond.suffix(), reg.name8()),
             format!("movzbl {}, {}", reg.name8(), reg.name32()),
@@ -1111,14 +1158,17 @@ impl X86_64CodeGen {
             Loc::Global(name) => {
                 self.reject_tls_operand(name);
                 if self.needs_got_access(name) {
-                    // GOT indirection always uses 64-bit address load
+                    // Load GOT address into `dest_reg` itself so no live
+                    // scratch register (like `%r11`) is clobbered (X86-5).
+                    let dest64 = self.reg_name_64(dest_reg);
                     self.push_lir(X86Inst::Directive(Directive::Raw(format!(
-                        "movq {}@GOTPCREL(%rip), %r11",
-                        self.format_symbol_name(name)
+                        "movq {}@GOTPCREL(%rip), %{}",
+                        self.format_symbol_name(name),
+                        dest64
                     ))));
                     self.push_lir(X86Inst::Directive(Directive::Raw(format!(
-                        "{} (%r11), %{}",
-                        mov, dest_name
+                        "{} (%{}), %{}",
+                        mov, dest64, dest_name
                     ))));
                 } else {
                     self.push_lir(X86Inst::Directive(Directive::Raw(format!(
@@ -1168,15 +1218,46 @@ impl X86_64CodeGen {
             Loc::Global(name) => {
                 self.reject_tls_operand(name);
                 if self.needs_got_access(name) {
-                    // GOT indirection always uses 64-bit address load
-                    self.push_lir(X86Inst::Directive(Directive::Raw(format!(
-                        "movq {}@GOTPCREL(%rip), %r11",
-                        self.format_symbol_name(name)
-                    ))));
-                    self.push_lir(X86Inst::Directive(Directive::Raw(format!(
-                        "{} %{}, (%r11)",
-                        mov, src_name
-                    ))));
+                    // Pick a register known free at this asm statement rather
+                    // than blindly clobbering `%r11`, preserving it on the
+                    // stack if none is free (X86-5).
+                    let free_scratch = self
+                        .asm_free_regs
+                        .get(&self.insn_pos)
+                        .and_then(|regs| regs.iter().copied().find(|&r| r != src_reg));
+                    if let Some(scratch) = free_scratch {
+                        let s64 = self.reg_name_64(scratch);
+                        self.push_lir(X86Inst::Directive(Directive::Raw(format!(
+                            "movq {}@GOTPCREL(%rip), %{}",
+                            self.format_symbol_name(name),
+                            s64
+                        ))));
+                        self.push_lir(X86Inst::Directive(Directive::Raw(format!(
+                            "{} %{}, (%{})",
+                            mov, src_name, s64
+                        ))));
+                    } else {
+                        let tmp = if src_reg == Reg::R11 {
+                            Reg::R10
+                        } else {
+                            Reg::R11
+                        };
+                        let t64 = self.reg_name_64(tmp);
+                        self.push_lir(X86Inst::Directive(Directive::Raw(format!(
+                            "pushq %{}",
+                            t64
+                        ))));
+                        self.push_lir(X86Inst::Directive(Directive::Raw(format!(
+                            "movq {}@GOTPCREL(%rip), %{}",
+                            self.format_symbol_name(name),
+                            t64
+                        ))));
+                        self.push_lir(X86Inst::Directive(Directive::Raw(format!(
+                            "{} %{}, (%{})",
+                            mov, src_name, t64
+                        ))));
+                        self.push_lir(X86Inst::Directive(Directive::Raw(format!("popq %{}", t64))));
+                    }
                 } else {
                     self.push_lir(X86Inst::Directive(Directive::Raw(format!(
                         "{} %{}, {}(%rip)",
@@ -1216,6 +1297,7 @@ impl X86_64CodeGen {
         pseudo: PseudoId,
         offset: i64,
         loc: &Loc,
+        free_regs: &[Reg],
         reserved: &std::collections::HashSet<Reg>,
         used: &mut std::collections::HashSet<Reg>,
         input_moves: &mut Vec<(Reg, Loc, Bits)>,
@@ -1234,18 +1316,18 @@ impl X86_64CodeGen {
             return match loc {
                 Loc::Stack(slot) => {
                     let addr = self.stack_field(*slot, offset.into());
-                    self.asm_frame_operand(addr, far_anchor, reserved, used, pos)
+                    self.asm_frame_operand(addr, far_anchor, free_regs, reserved, used, pos)
                 }
                 Loc::IncomingArg(off) => {
                     let addr = MemAddr::BaseOffset {
                         base: Reg::Rbp,
                         offset: off + i64::from(offset),
                     };
-                    self.asm_frame_operand(addr, far_anchor, reserved, used, pos)
+                    self.asm_frame_operand(addr, far_anchor, free_regs, reserved, used, pos)
                 }
                 Loc::Global(name) => {
                     if self.is_tls_symbol(name) || self.needs_got_access(name) {
-                        let temp = find_temp_reg(reserved, used, pos);
+                        let temp = find_temp_reg(free_regs, reserved, used, pos);
                         used.insert(temp);
                         let name = name.clone();
                         self.global_mem(&name, offset.into(), temp).format(&target)
@@ -1261,7 +1343,7 @@ impl X86_64CodeGen {
         match loc {
             Loc::Reg(r) => format!("(%{})", self.reg_name_64(*r)),
             Loc::Stack(_) | Loc::IncomingArg(_) | Loc::Global(_) => {
-                let temp = find_temp_reg(reserved, used, pos);
+                let temp = find_temp_reg(free_regs, reserved, used, pos);
                 used.insert(temp);
                 input_moves.push((temp, loc.clone(), Bits::new(64)));
                 format!("(%{})", self.reg_name_64(temp))
@@ -1280,6 +1362,7 @@ impl X86_64CodeGen {
         &mut self,
         addr: MemAddr,
         far_anchor: &mut Option<FarAnchor>,
+        free_regs: &[Reg],
         reserved: &std::collections::HashSet<Reg>,
         used: &mut std::collections::HashSet<Reg>,
         pos: Option<crate::diag::Position>,
@@ -1298,7 +1381,7 @@ impl X86_64CodeGen {
             };
             return near.format(&self.base.target);
         }
-        let temp = find_temp_reg(reserved, used, pos);
+        let temp = find_temp_reg(free_regs, reserved, used, pos);
         used.insert(temp);
         self.push_lir(X86Inst::Lea { addr, dst: temp });
         format!("({})", temp.name64())

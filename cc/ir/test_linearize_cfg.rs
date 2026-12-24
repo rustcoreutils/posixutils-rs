@@ -916,17 +916,87 @@ fn test_decided_float_comparison_folds_only_without_trapping_math() {
 }
 
 /// Only a constant expression decides a branch. A `const` object is not one,
-/// and neither is a condition whose first operand must run.
+/// and a runtime RHS with side effects (`g() && (h() && 0)`) must not run
+/// unconditionally.
 #[test]
 fn test_constant_condition_needs_a_constant_expression() {
-    let src = "void maybe(void); int g(void);\n\
+    let src = "void maybe(void); int g(void); int h(void);\n\
                void f_const(void) { const int k = 0; if (k) maybe(); }\n\
-               void f_call(void) { if (g() && 0) maybe(); }\n";
+               void f_nested_impure(void) { if (g() && (h() && 0)) maybe(); }\n";
     let module = linearize_source(src, &Target::host());
-    for f in ["f_const", "f_call"] {
+    for f in ["f_const", "f_nested_impure"] {
         assert!(still_branches(&module, f), "{f} must still branch");
-        assert!(calls_in(&module, f).iter().any(|c| c == "maybe"), "{f}");
     }
+    assert!(
+        calls_in(&module, "f_const").iter().any(|c| c == "maybe"),
+        "f_const must keep maybe()"
+    );
+    assert!(
+        calls_in(&module, "f_nested_impure")
+            .iter()
+            .any(|c| c == "h"),
+        "f_nested_impure must keep guarded h()"
+    );
+}
+
+/// A pure constant-deciding RHS (`expr && 0`, `expr || 1`) decides the branch
+/// at `-O0` just as gcc's front end folds it (relied on by libtommath's
+/// `if ((err != MP_OKAY) && MP_HAS(...))`), while still evaluating the LHS
+/// for its side effects.
+#[test]
+fn test_constant_rhs_short_circuit_drops_dead_arm_and_keeps_lhs_effects() {
+    let src = "void dead(void); void live(void); int g(void);\n\
+               void f_and_call(void) { if (g() && 0) dead(); else live(); }\n\
+               void f_and_var(int x) { if ((x != 0) && 0) dead(); live(); }\n\
+               void f_or_call(void) { if (g() || 1) live(); else dead(); }\n\
+               void f_not_and(int x) { if (!((x != 0) && 0)) live(); else dead(); }\n\
+               void f_chain(void) { if ((g() && 0) && (dead(), 1)) dead(); else live(); }\n\
+               void f_rhs_short(void) { if (g() && (0 && (dead(), 1))) dead(); else live(); }\n";
+    let module = linearize_source(src, &Target::host());
+    for f in [
+        "f_and_call",
+        "f_and_var",
+        "f_or_call",
+        "f_not_and",
+        "f_chain",
+        "f_rhs_short",
+    ] {
+        let calls = calls_in(&module, f);
+        assert!(!calls.iter().any(|c| c == "dead"), "{f}: {calls:?}");
+        assert!(calls.iter().any(|c| c == "live"), "{f}: {calls:?}");
+        assert!(
+            !still_branches(&module, f),
+            "{f} still branches on a decided short-circuit"
+        );
+    }
+    for f in ["f_and_call", "f_or_call", "f_chain", "f_rhs_short"] {
+        assert!(
+            calls_in(&module, f).iter().any(|c| c == "g"),
+            "{f} must still evaluate LHS side effects"
+        );
+    }
+}
+
+/// Long runtime chains of `&&` and `||` must linearize in O(N) time rather
+/// than re-walking the left spine at every node.
+#[test]
+fn test_controlling_value_is_linear_on_long_logical_chains() {
+    let or_chain = (0..1000)
+        .map(|i| format!("x == {i}"))
+        .collect::<Vec<_>>()
+        .join(" || ");
+    let and_chain = (0..1000)
+        .map(|i| format!("x != {i}"))
+        .collect::<Vec<_>>()
+        .join(" && ");
+    let src = format!(
+        "void live(void);\n\
+         void f_or(int x) {{ if ({or_chain}) live(); }}\n\
+         void f_and(int x) {{ if ({and_chain}) live(); }}\n"
+    );
+    let module = linearize_source(&src, &Target::host());
+    assert!(calls_in(&module, "f_or").iter().any(|c| c == "live"));
+    assert!(calls_in(&module, "f_and").iter().any(|c| c == "live"));
 }
 
 /// A block inside a dead arm that a label, a `case` or a `default` reaches

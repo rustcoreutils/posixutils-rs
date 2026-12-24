@@ -48,27 +48,6 @@ use token::{
     PreprocessConfig,
 };
 
-// Runtime Library Selection
-
-/// Runtime library for soft-float and complex operations
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RuntimeLib {
-    /// GNU runtime library (libgcc) - default on Linux/FreeBSD
-    Libgcc,
-    /// LLVM compiler-rt - default on macOS
-    CompilerRt,
-}
-
-impl RuntimeLib {
-    /// Get the default runtime library for a target
-    pub fn default_for_target(target: &Target) -> Self {
-        match target.os {
-            Os::MacOS => RuntimeLib::CompilerRt,
-            Os::Linux | Os::FreeBSD => RuntimeLib::Libgcc,
-        }
-    }
-}
-
 // CLI
 
 #[derive(Parser)]
@@ -157,6 +136,10 @@ struct Args {
     /// build until the makefile is regenerated (`-MP`).
     #[arg(long = "MP", help = gettext("Add a phony target for each dependency"))]
     deps_phony: bool,
+
+    /// Treat missing headers as generated files when used with `-M` or `-MM` (`-MG`).
+    #[arg(long = "MG", help = gettext("Treat missing headers as generated files"))]
+    deps_generated: bool,
 
     /// gcc's `-aux-info`: record every function declared or defined at file
     /// scope in `<file>`. libselinux's Python binding is generated from it.
@@ -329,11 +312,6 @@ struct Args {
     #[arg(long = "target", value_name = "triple", help = gettext("Target triple for cross-compilation"))]
     target: Option<String>,
 
-    /// Runtime library to use (libgcc or compiler-rt)
-    /// Default: libgcc on Linux/FreeBSD, compiler-rt on macOS
-    #[arg(long = "rtlib", value_name = "library", help = gettext("Runtime library (libgcc, compiler-rt)"))]
-    rtlib: Option<String>,
-
     /// Optimization level: `-O0` none, `-O` / `-O1` / `-O2` / `-O3`, plus
     /// `-Os` (size) and `-Og` (debugging). `-O` alone means `-O1`.
     #[arg(short = 'O', default_value = "0", default_missing_value = "1",
@@ -467,9 +445,7 @@ struct Args {
     #[arg(long = "fpermissive", help = gettext("Accept pre-C99 implicit int and implicit function declarations"))]
     fpermissive: bool,
 
-    /// Disable builtin function recognition (GCC compatibility)
-    /// c17 does not implicitly recognize standard library functions as builtins,
-    /// so this flag is accepted for compatibility but has no effect.
+    /// Disable recognition of unprefixed standard library functions as builtins.
     #[arg(long = "fno-builtin", help = gettext("Disable builtin function recognition"))]
     fno_builtin: bool,
 
@@ -648,6 +624,11 @@ struct Args {
     /// `preprocess_args_from`): plain `-fstack-protector`'s threshold.
     #[arg(long = "c17-ssp-buffer-size", hide = true, value_name = "bytes")]
     ssp_buffer_size: Option<u64>,
+
+    /// Set when the winning `-O` flag was `-Ofast` or `-Oz`, so the driver
+    /// prints its fallback note once after `-w` has been applied.
+    #[arg(long = "c17-opt-note", hide = true, value_name = "kind")]
+    opt_note: Option<String>,
 }
 
 /// The `-Wno-` name for the "`-std=` was not honoured" warning.
@@ -736,6 +717,7 @@ impl Args {
 const DUMP_IR_STAGES: &[&str] = &[
     "post-linearize",
     "post-mapping",
+    "post-tls",
     "post-opt",
     "post-lower",
     "all",
@@ -981,26 +963,71 @@ fn system_search(args: &Args) -> token::preprocess::SystemSearch<'_> {
     }
 }
 
-/// Where `-E` writes.
-///
-/// `-o` is honored here, as gcc and clang do and as every build system that
-/// runs `cc -E -o foo.i foo.c` assumes. POSIX leaves `-o` with `-E`
-/// unspecified (OPTIONS, -o) and its own EXAMPLE redirects with `>` instead,
-/// so this is a compatibility choice rather than a conformance one.
-///
-/// One sink serves the whole run: with several source operands the
-/// preprocessed forms concatenate, as they do on stdout.
-fn preprocess_sink(args: &Args, writes: bool) -> io::Result<Box<dyn Write>> {
-    // Only `-E` may open `args.output`. Every other mode names its own output
-    // downstream, and creating the file here would truncate the executable or
-    // object a normal compile is about to write. Nor does `-E` when every
-    // operand is passed over: gcc then creates no file.
-    match args.output.as_deref() {
-        Some(_) if args.preprocess_only && !writes => Ok(Box::new(io::sink())),
-        Some(path) if args.preprocess_only && path != "-" => {
-            Ok(Box::new(BufWriter::new(File::create(path)?)))
+/// Destination for `-E` output, removing an uncommitted `-o` file on error.
+struct PreprocessSink {
+    writer: Box<dyn Write>,
+    file_path: Option<String>,
+}
+
+impl PreprocessSink {
+    fn open(args: &Args, writes: bool) -> io::Result<Self> {
+        // Only `-E` may open `args.output`. Every other mode names its own
+        // output downstream, and creating the file here would truncate the
+        // executable or object a normal compile is about to write. Nor does
+        // `-E` when every operand is passed over: gcc then creates no file.
+        match args.output.as_deref() {
+            Some(_) if args.preprocess_only && !writes => Ok(Self {
+                writer: Box::new(io::sink()),
+                file_path: None,
+            }),
+            Some(path) if args.preprocess_only && path != "-" => {
+                let file = File::create(path).map_err(|e| {
+                    io::Error::new(
+                        e.kind(),
+                        format!("{path}: {}", plib::diag::io_error_text(&e)),
+                    )
+                })?;
+                Ok(Self {
+                    writer: Box::new(BufWriter::new(file)),
+                    file_path: Some(path.to_string()),
+                })
+            }
+            _ => Ok(Self {
+                writer: Box::new(BufWriter::new(io::stdout())),
+                file_path: None,
+            }),
         }
-        _ => Ok(Box::new(BufWriter::new(io::stdout()))),
+    }
+
+    fn flush(mut self) {
+        let _ = self.writer.flush();
+    }
+
+    fn discard(self) {
+        let path = self.file_path;
+        drop(self.writer);
+        if let Some(path) = path {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+/// Scratch directory created on first use so `-E`, `-M`, and `-fsyntax-only`
+/// never leave a directory in `TMPDIR` on SIGPIPE or early exit.
+struct LazyScratch {
+    dir: Option<plib::tmp::TempDir>,
+}
+
+impl LazyScratch {
+    fn new() -> Self {
+        Self { dir: None }
+    }
+
+    fn path(&mut self) -> io::Result<&Path> {
+        if self.dir.is_none() {
+            self.dir = Some(plib::tmp::Builder::new().prefix("c17-").tempdir()?);
+        }
+        Ok(self.dir.as_ref().unwrap().path())
     }
 }
 
@@ -1118,7 +1145,7 @@ fn preprocess_asm_operand(
     let mut strings = StringTable::new();
     let (preprocessed, outcome, _) =
         token::preprocess_asm_collecting(content, target, &mut strings, name, &config);
-    if config.collect_dependencies {
+    if config.collect_dependencies && diag::has_error() == 0 {
         write_dependency_rule(args, path, &outcome.dependencies)?;
     }
     if args.dependencies_replace_output() {
@@ -1470,9 +1497,12 @@ fn process_file(
 
     // The dependency rule is a property of preprocessing, so it is written
     // here whichever form asked for it -- before `-E` decides what to print,
-    // and before compilation, which `-MD`/`-MMD` do not suppress.
+    // and before compilation, which `-MD`/`-MMD` do not suppress. Match gcc
+    // by suppressing `.d` emission when preprocessing failed.
     if args.wants_dependencies() {
-        write_dependency_rule(args, path, &outcome.dependencies)?;
+        if diag::has_error() == 0 {
+            write_dependency_rule(args, path, &outcome.dependencies)?;
+        }
         if args.dependencies_replace_output() {
             // `-M` and `-MM` produce the rule *instead of* anything else --
             // but a rule built from a translation unit that did not
@@ -1581,8 +1611,20 @@ fn process_file(
             stdout.write_all(asm.as_bytes())?;
             stdout.flush()?;
         } else {
-            let mut file = File::create(&asm_file)?;
-            file.write_all(asm.as_bytes())?;
+            let mut file = File::create(&asm_file).map_err(|e| {
+                io::Error::new(
+                    e.kind(),
+                    format!("{asm_file}: {}", plib::diag::io_error_text(&e)),
+                )
+            })?;
+            if let Err(e) = file.write_all(asm.as_bytes()) {
+                drop(file);
+                let _ = std::fs::remove_file(&asm_file);
+                return Err(io::Error::new(
+                    e.kind(),
+                    format!("{asm_file}: {}", plib::diag::io_error_text(&e)),
+                ));
+            }
             if args.verbose {
                 eprintln!("{}: {}", gettext("wrote assembly to"), asm_file);
             }
@@ -1825,16 +1867,7 @@ fn link_objects(
     Ok(())
 }
 
-/// Whether `s` looks like the argument of `-O`, so that `-O s` is read as a
-/// level rather than as a source file operand.
-///
-/// Wider than [`opt::Optimization::from_flag`] on purpose: `fast` and `z` are
-/// recognised here so they reach the parser and are turned down by name,
-/// instead of being mistaken for a file and producing a confusing error.
 impl Args {
-    /// The optimization the command line asked for: `-O...` combined with
-    /// `-f[no-]inline`.
-    ///
     /// What `path` is to be read as: what the last `-x` before it said, or
     /// else what its suffix says.
     fn lang_of(&self, path: &str) -> Lang {
@@ -2044,6 +2077,7 @@ const GCC_ONE_DASH_LONG: &[&str] = &[
     "-isystem",
     "-MD",
     "-MF",
+    "-MG",
     "-MM",
     "-MMD",
     "-MP",
@@ -2056,9 +2090,16 @@ const GCC_ONE_DASH_LONG: &[&str] = &[
 
 /// The preprocessor options gcc takes with their operand joined as well as
 /// separate: `-isystemDIR` as `-isystem DIR`, `-includeFILE` as `-include
-/// FILE`.
-const JOINED_INCLUDE_OPTIONS: &[&str] =
-    &["-idirafter", "-imacros", "-include", "-iquote", "-isystem"];
+/// FILE`, `-MFfile` as `-MF file`, `-MTname` as `-MT name`.
+const JOINED_INCLUDE_OPTIONS: &[&str] = &[
+    "-idirafter",
+    "-imacros",
+    "-include",
+    "-iquote",
+    "-isystem",
+    "-MF",
+    "-MT",
+];
 
 /// A joined include option -- the option, and the operand joined to it.
 fn joined_include_option(arg: &str) -> Option<(&'static str, &str)> {
@@ -2106,7 +2147,8 @@ fn takes_next_word(arg: &str) -> bool {
         && (takes_separate_value(&clap_spelling(arg))
             || matches!(
                 arg,
-                "-x" | "-Xlinker"
+                "-x" | "-MQ"
+                    | "-Xlinker"
                     | "-Xassembler"
                     | "--param"
                     | "-z"
@@ -2214,6 +2256,46 @@ fn preprocess_args_from(raw_args: Vec<String>) -> Result<Vec<String>, String> {
 
         if i + 1 == raw_args.len() && takes_next_word(arg) {
             return Err(format!("{} '{arg}'", gettext("error: missing argument to")));
+        }
+        if arg.starts_with("--c17-") {
+            driver_errors.push(format!(
+                "{} '{arg}'",
+                gettext("error: unrecognized command-line option")
+            ));
+            i += 1;
+            continue;
+        }
+        if arg == "-coverage" || arg == "--coverage" {
+            unsupported.retain(|(f, _)| f != "coverage");
+            unsupported.push(("coverage".to_string(), arg.clone()));
+            i += 1;
+            continue;
+        }
+        if arg == "-MQ" {
+            result.push("--MT".to_string());
+            result.push(escape_for_make(&raw_args[i + 1]));
+            i += 2;
+            continue;
+        }
+        if let Some(target_name) = arg.strip_prefix("-MQ") {
+            result.push("--MT".to_string());
+            result.push(escape_for_make(target_name));
+            i += 1;
+            continue;
+        }
+        if arg == "--dump-ir" {
+            if raw_args
+                .get(i + 1)
+                .is_some_and(|next| DUMP_IR_STAGES.contains(&next.as_str()))
+            {
+                result.push("--dump-ir".to_string());
+                result.push(raw_args[i + 1].clone());
+                i += 2;
+            } else {
+                result.push("--dump-ir=post-opt".to_string());
+                i += 1;
+            }
+            continue;
         }
         if arg == "-W" {
             // gcc's old spelling of `-Wextra`. Given its value here, `-W`
@@ -2721,6 +2803,13 @@ fn preprocess_args_from(raw_args: Vec<String>) -> Result<Vec<String>, String> {
         trailer.push("-D".to_string());
         trailer.push("__SUPPORT_SNAN__".to_string());
     }
+    if let Some(idx) = o_flag_idx {
+        match result[idx].as_str() {
+            "-Ofast" => trailer.push("--c17-opt-note=fast".to_string()),
+            "-Oz" => trailer.push("--c17-opt-note=z".to_string()),
+            _ => {}
+        }
+    }
     let at = double_dash_idx.unwrap_or(result.len());
     result.splice(at..at, trailer);
     Ok(result)
@@ -3139,6 +3228,28 @@ fn check_machine_flags(flags: &[String], target: &Target) {
             eprintln!("c17: {line}");
         }
         std::process::exit(1);
+    }
+    for flag in flags {
+        for (prefix, allow_generic) in [("-march=", false), ("-mtune=", true), ("-mcpu=", true)] {
+            if let Some(val) = flag.strip_prefix(prefix) {
+                let valid = match target.arch {
+                    target::Arch::X86_64 => {
+                        posixutils_cc::target_attr::is_valid_x86_cpu(val, allow_generic)
+                    }
+                    target::Arch::Aarch64 => {
+                        if prefix == "-march=" {
+                            posixutils_cc::target_attr::is_valid_aarch64_arch(val)
+                        } else {
+                            posixutils_cc::target_attr::is_valid_aarch64_cpu(val)
+                        }
+                    }
+                };
+                if !valid {
+                    eprintln!("c17: error: bad value '{}' for '{}' switch", val, prefix);
+                    std::process::exit(1);
+                }
+            }
+        }
     }
     let accepted = |flag: &str| {
         flag.starts_with("-march=")
@@ -3805,8 +3916,40 @@ fn run_compiler_thread() -> i32 {
     }
 }
 
+thread_local! {
+    /// Current source operand being compiled on this thread, for ICE diagnostics.
+    static CURRENT_OPERAND: std::cell::RefCell<Option<String>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+fn install_ice_panic_hook() {
+    std::panic::set_hook(Box::new(|info| {
+        let msg = if let Some(s) = info.payload().downcast_ref::<&str>() {
+            *s
+        } else if let Some(s) = info.payload().downcast_ref::<String>() {
+            s.as_str()
+        } else {
+            "unexpected compiler panic"
+        };
+        let operand = CURRENT_OPERAND.with(|c| c.borrow().clone());
+        match operand {
+            Some(op) => eprintln!("c17: internal compiler error: {msg} (in '{op}')"),
+            None => eprintln!("c17: internal compiler error: {msg}"),
+        }
+        if let Some(loc) = info.location() {
+            eprintln!(
+                "c17: note: panicked at {}:{}:{}",
+                loc.file(),
+                loc.line(),
+                loc.column()
+            );
+        }
+    }));
+}
+
 fn main() -> ! {
     plib::io::ensure_std_fds_open();
+    install_ice_panic_hook();
     // `RUST_MIN_STACK` is honoured, so a build that needs still more has a way
     // to say so without a rebuild. Fall back to the default stack size if a
     // tight `RLIMIT_AS` or overcommit policy refuses the large reservation.
@@ -3824,11 +3967,20 @@ fn main() -> ! {
         .expect("failed to start the compiler thread")
         .join()
         .map(std::process::exit)
-        .unwrap_or_else(|_| std::process::exit(1))
+        .unwrap_or_else(|_| std::process::exit(4))
 }
 
 fn compile_main() -> Result<(), Box<dyn std::error::Error>> {
     plib::diag::init_locale("c17");
+
+    if std::env::var_os(linkargs::LINK_GUARD_ENV).is_some() {
+        eprintln!(
+            "c17: fatal error: host driver '{}' resolved back to c17; set {} to another C driver",
+            linkargs::HOST_DRIVER,
+            linkargs::HOST_DRIVER_ENV
+        );
+        std::process::exit(1);
+    }
 
     let argv = preprocess_args();
     // Rescan for the -L/-l/-R order relative to the operands, which clap's
@@ -3837,8 +3989,38 @@ fn compile_main() -> Result<(), Box<dyn std::error::Error>> {
     let scanned = linkargs::scan(argv.iter().cloned(), takes_separate_value);
     let args = parse_args(argv);
 
+    if let Some(stage) = &args.dump_ir {
+        if let Err(msg) = validate_dump_ir_stage(stage) {
+            eprintln!("c17: error: {msg}");
+            std::process::exit(1);
+        }
+    }
+    if args.deps_generated && !args.dependencies_replace_output() {
+        eprintln!(
+            "c17: {}",
+            gettext("error: '-MG' may only be used with '-M' or '-MM'")
+        );
+        std::process::exit(1);
+    }
+
     if args.no_warnings {
         diag::suppress_warnings();
+    }
+    if !args.no_warnings {
+        match args.opt_note.as_deref() {
+            Some("fast") => eprintln!(
+                "c17: {}",
+                gettext(
+                    "-Ofast: compiling at -O3; IEEE arithmetic is not relaxed, \
+                     c17 has no fast-math mode"
+                )
+            ),
+            Some("z") => eprintln!(
+                "c17: {}",
+                gettext("-Oz: compiling at -Os; c17 has no smaller tier")
+            ),
+            _ => {}
+        }
     }
     if args.fpermissive {
         diag::set_permissive();
@@ -3974,22 +4156,6 @@ fn compile_main() -> Result<(), Box<dyn std::error::Error>> {
         target.plain_char = signedness;
     }
 
-    // Parse runtime library selection
-    let _rtlib = match args.rtlib.as_deref() {
-        Some("libgcc") => RuntimeLib::Libgcc,
-        Some("compiler-rt") => RuntimeLib::CompilerRt,
-        Some(other) => {
-            eprintln!(
-                "c17: {}: '{}' ({})",
-                gettext("unknown runtime library"),
-                other,
-                gettext("use 'libgcc' or 'compiler-rt'")
-            );
-            std::process::exit(1);
-        }
-        None => RuntimeLib::default_for_target(&target),
-    };
-
     // Classify operands in a single pass so that argument order survives.
     // The spec deviates from XBD 12.2 to make that order significant
     // (OPTIONS), and EXAMPLE 3 depends on it.
@@ -4067,16 +4233,14 @@ fn compile_main() -> Result<(), Box<dyn std::error::Error>> {
         std::process::exit(1);
     }
 
-    // One scratch directory for the whole run. `tempfile` places it under
-    // TMPDIR when that is set (XSI, ENVIRONMENT VARIABLES) and removes the
-    // whole tree on drop, which is why no intermediate needs its own cleanup
-    // path.
-    let scratch = plib::tmp::Builder::new().prefix("c17-").tempdir()?;
+    // Lazily created scratch directory so `-E`, `-M`, and `-fsyntax-only`
+    // never leave a directory behind on SIGPIPE or early exit.
+    let mut scratch = LazyScratch::new();
 
     // Opened once, before the loop, so several source operands concatenate
     // into one `-E` output rather than each truncating the last.
     let writes = operands.iter().any(|o| o.kind != OperandKind::PassedOver);
-    let mut pp_out = preprocess_sink(&args, writes)?;
+    let mut pp_out = PreprocessSink::open(&args, writes)?;
     // The object each operand contributes to the link, by operand index.
     // `None` means the operand contributes nothing (`-c`, an early-exit mode,
     // or a language c17 does not compile).
@@ -4084,6 +4248,9 @@ fn compile_main() -> Result<(), Box<dyn std::error::Error>> {
     // POSIX c17, CONSEQUENCES OF ERRORS: diagnose, keep compiling the
     // remaining operands, skip the link, exit non-zero.
     let mut failed = false;
+    let mut pp_failed = false;
+    let mut pp_wrote = false;
+    let mut had_ice = false;
 
     let link_phase = !args.compile_only
         && !args.asm_only
@@ -4111,7 +4278,8 @@ fn compile_main() -> Result<(), Box<dyn std::error::Error>> {
                 continue;
             }
         }
-        match op.kind {
+        CURRENT_OPERAND.with(|c| *c.borrow_mut() = Some(op.path.clone()));
+        let step = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match op.kind {
             OperandKind::Foreign(why) => {
                 eprintln!("c17: {}: {}: {}", gettext("error"), op.path, gettext(why));
                 failed = true;
@@ -4123,13 +4291,14 @@ fn compile_main() -> Result<(), Box<dyn std::error::Error>> {
             // preprocess (`.S`) is preprocessed and its text written, as gcc
             // does; plain assembler is `PassedOver`.
             OperandKind::Asm if args.preprocess_only || args.dependencies_replace_output() => {
-                let result = preprocess_asm_operand(&op.path, &args, &target, &mut pp_out);
+                let result = preprocess_asm_operand(&op.path, &args, &target, &mut *pp_out.writer);
                 diag::finish_unit();
                 match result {
-                    Ok(()) => {}
+                    Ok(()) => pp_wrote = true,
                     Err(e) => {
                         eprintln!("c17: {}: {}", op.path, plib::diag::io_error_text(&e));
                         failed = true;
+                        pp_failed = true;
                     }
                 }
                 diag::reset_counts();
@@ -4148,7 +4317,9 @@ fn compile_main() -> Result<(), Box<dyn std::error::Error>> {
                 }
             }
             OperandKind::Asm => {
-                let result = assemble_operand(&op.path, &args, &target, scratch.path(), idx);
+                let result = scratch
+                    .path()
+                    .and_then(|dir| assemble_operand(&op.path, &args, &target, dir, idx));
                 diag::finish_unit();
                 match result {
                     Ok(Some(obj)) => operand_objects[idx] = Some(obj),
@@ -4161,18 +4332,39 @@ fn compile_main() -> Result<(), Box<dyn std::error::Error>> {
                 diag::reset_counts();
             }
             OperandKind::Source => {
-                let obj_name = source_object_name(&op.path, &args, scratch.path(), idx);
-                let mut outputs = Outputs {
-                    object: &obj_name,
-                    preprocessed: &mut pp_out,
+                let needs_scratch = !args.preprocess_only
+                    && !args.dependencies_replace_output()
+                    && !args.dump_tokens
+                    && !args.dump_ast
+                    && !args.syntax_only
+                    && !args.asm_only
+                    && args.dump_ir.is_none();
+                let result = if needs_scratch {
+                    scratch.path().and_then(|dir| {
+                        let obj_name = source_object_name(&op.path, &args, dir, idx);
+                        let mut outputs = Outputs {
+                            object: &obj_name,
+                            preprocessed: &mut *pp_out.writer,
+                        };
+                        process_file(&op.path, &args, &target, &mut outputs, dir, idx)
+                    })
+                } else {
+                    let obj_name = ObjectName::Temp(String::new());
+                    let mut outputs = Outputs {
+                        object: &obj_name,
+                        preprocessed: &mut *pp_out.writer,
+                    };
+                    process_file(&op.path, &args, &target, &mut outputs, Path::new(""), idx)
                 };
-                let result =
-                    process_file(&op.path, &args, &target, &mut outputs, scratch.path(), idx);
                 // gcc's "warnings being treated as errors" closes the unit's
                 // own diagnostics, ahead of the driver's verdict on it.
                 diag::finish_unit();
                 match result {
-                    Ok(Compiled::Nothing) => {}
+                    Ok(Compiled::Nothing) => {
+                        if args.preprocess_only || args.dependencies_replace_output() {
+                            pp_wrote = true;
+                        }
+                    }
                     Ok(Compiled::Object { path, temporary }) => {
                         if temporary {
                             operand_objects[idx] = Some(path);
@@ -4181,12 +4373,22 @@ fn compile_main() -> Result<(), Box<dyn std::error::Error>> {
                     Err(e) => {
                         eprintln!("c17: {}: {}", op.path, plib::diag::io_error_text(&e));
                         failed = true;
+                        if args.preprocess_only || args.dependencies_replace_output() {
+                            pp_failed = true;
+                        }
                     }
                 }
                 // Error state is global and sticky, so clear it before the
                 // next operand — otherwise one bad file fails all the rest.
                 diag::reset_counts();
             }
+        }));
+        CURRENT_OPERAND.with(|c| *c.borrow_mut() = None);
+        if step.is_err() {
+            had_ice = true;
+            failed = true;
+            pp_failed = true;
+            diag::reset_counts();
         }
     }
 
@@ -4206,9 +4408,16 @@ fn compile_main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     if failed {
-        // process::exit skips Drop, so the scratch tree would survive.
+        // process::exit skips Drop, so flush valid `-E` output produced by
+        // other operands (e.g. `-E -o out missing.o ok.c`) and discard the
+        // `-o` file only when preprocessing itself failed or wrote nothing.
+        if pp_failed || !pp_wrote {
+            pp_out.discard();
+        } else {
+            pp_out.flush();
+        }
         drop(scratch);
-        std::process::exit(1);
+        std::process::exit(if had_ice { 4 } else { 1 });
     }
 
     Ok(())
@@ -5232,7 +5441,6 @@ mod tests {
         assert_eq!(one(parse("-aux-info").aux_info), [v]);
         assert_eq!(one(parse("--sysroot").sysroot), [v]);
         assert_eq!(one(parse("--target").target), [v]);
-        assert_eq!(one(parse("--rtlib").rtlib), [v]);
         // Joined spellings are untouched.
         let args = try_parse(&run_preprocess(&["-I-I/common", "-L-Lx", "foo.c"])).unwrap();
         assert_eq!(args.include_paths, ["-I/common"]);
@@ -5346,5 +5554,53 @@ mod tests {
                 LinkArg::Library("-lfoo".into()),
             ]
         );
+    }
+
+    #[test]
+    fn coverage_mq_mg_joined_mf_mt_and_dump_ir_parsing() {
+        // -coverage and --coverage are unsupported flags, never `-c -o verage`.
+        let args = try_parse(&run_preprocess(&["-coverage", "cov.c"])).unwrap();
+        assert!(!args.compile_only);
+        assert!(args.output.is_none());
+        assert_eq!(args.unsupported_options, ["-coverage"]);
+
+        let args = try_parse(&run_preprocess(&["--coverage", "cov.c"])).unwrap();
+        assert_eq!(args.unsupported_options, ["--coverage"]);
+
+        // Joined -MFfile, -MTname, and -MQ (escaped for make).
+        let args = try_parse(&run_preprocess(&[
+            "-MD",
+            "-MFfoo.d",
+            "-MTraw$t.o",
+            "-MQ",
+            "sp ace$#.o",
+            "-MQjoin$x.o",
+            "a.c",
+        ]))
+        .unwrap();
+        assert_eq!(args.deps_file.as_deref(), Some("foo.d"));
+        assert_eq!(
+            args.deps_target,
+            ["raw$t.o", "sp\\ ace$$\\#.o", "join$$x.o"]
+        );
+
+        // -MG is parsed as --MG, never as -M -G.
+        let args = try_parse(&run_preprocess(&["-M", "-MG", "a.c"])).unwrap();
+        assert!(args.deps_only);
+        assert!(args.deps_generated);
+
+        // Bare `--dump-ir a.c` must not swallow `a.c` as the stage name.
+        let args = try_parse(&run_preprocess(&["--dump-ir", "a.c"])).unwrap();
+        assert_eq!(args.dump_ir.as_deref(), Some("post-opt"));
+        assert_eq!(args.files, ["a.c"]);
+
+        // `--dump-ir=post-tls` is a valid stage.
+        assert!(validate_dump_ir_stage("post-tls").is_ok());
+
+        // -Ofast sets opt_note only when it wins.
+        let args = try_parse(&run_preprocess(&["-Ofast", "a.c"])).unwrap();
+        assert_eq!(args.opt_note.as_deref(), Some("fast"));
+        let args = try_parse(&run_preprocess(&["-Ofast", "-O2", "a.c"])).unwrap();
+        assert!(args.opt_note.is_none());
     }
 }

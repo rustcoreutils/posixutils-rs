@@ -791,3 +791,58 @@ int main(void)
         0
     );
 }
+
+#[test]
+fn c99_brace_elided_string_in_multidim_array() {
+    let code = r#"
+static char g_m2[][2][3] = {
+    { "12", "34" },
+    { "56", "78" },
+    "abc",
+};
+
+static char g_trunc[1][2][3] = { "abcdef" };
+
+static int check(char m[3][2][3]) {
+    if (m[0][0][0] != '1' || m[0][0][1] != '2' || m[0][0][2] != 0) return 1;
+    if (m[0][1][0] != '3' || m[0][1][1] != '4' || m[0][1][2] != 0) return 2;
+    if (m[1][0][0] != '5' || m[1][0][1] != '6' || m[1][0][2] != 0) return 3;
+    if (m[1][1][0] != '7' || m[1][1][1] != '8' || m[1][1][2] != 0) return 4;
+    if (m[2][0][0] != 'a' || m[2][0][1] != 'b' || m[2][0][2] != 'c') return 5;
+    if (m[2][1][0] != 0 || m[2][1][1] != 0 || m[2][1][2] != 0) return 6;
+    return 0;
+}
+
+int main(void) {
+    char l_m2[][2][3] = {
+        { "12", "34" },
+        { "56", "78" },
+        "abc",
+    };
+    char l_trunc[1][2][3] = { "abcdef" };
+
+    int r = check(g_m2);
+    if (r) return r;
+    r = check(l_m2);
+    if (r) return 10 + r;
+
+    if (g_trunc[0][0][0] != 'a' || g_trunc[0][0][1] != 'b' || g_trunc[0][0][2] != 'c') return 21;
+    if (g_trunc[0][1][0] != 0 || g_trunc[0][1][1] != 0 || g_trunc[0][1][2] != 0) return 22;
+    if (l_trunc[0][0][0] != 'a' || l_trunc[0][0][1] != 'b' || l_trunc[0][0][2] != 'c') return 23;
+    if (l_trunc[0][1][0] != 0 || l_trunc[0][1][1] != 0 || l_trunc[0][1][2] != 0) return 24;
+    return 0;
+}
+"#;
+    assert_eq!(
+        compile_and_run("c99_brace_elided_string_in_multidim_array", code, &[]),
+        0
+    );
+    assert_eq!(
+        compile_and_run(
+            "c99_brace_elided_string_in_multidim_array_o2",
+            code,
+            &["-O2".to_string()]
+        ),
+        0
+    );
+}

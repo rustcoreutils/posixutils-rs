@@ -6785,21 +6785,31 @@ fn test_builtin_flt_rounds() {
 
 #[test]
 fn test_builtin_expect() {
-    // __builtin_expect(expr, expected) returns expr
-    let (expr, _, _, _) = parse_expr("__builtin_expect(42, 1)").unwrap();
-    assert!(matches!(expr.kind, ExprKind::IntLit(42)));
+    // __builtin_expect(expr, expected) returns expr converted to `long`
+    let (expr, types, _, _) = parse_expr("__builtin_expect(42, 1)").unwrap();
+    assert_eq!(expr.typ, Some(types.long_id));
+    match expr.kind {
+        ExprKind::Cast { expr: inner, .. } => {
+            assert!(matches!(inner.kind, ExprKind::IntLit(42)));
+        }
+        _ => panic!("Expected Cast wrapping IntLit(42), got {:?}", expr.kind),
+    }
 }
 
 #[test]
 fn test_builtin_expect_with_expression() {
-    // __builtin_expect returns the first argument unchanged
-    let (expr, _, strings, symbols) =
+    // __builtin_expect wraps the first argument in a `long` rvalue conversion
+    let (expr, types, strings, symbols) =
         parse_expr_with_vars("__builtin_expect(x, 0)", &["x"]).unwrap();
+    assert_eq!(expr.typ, Some(types.long_id));
     match expr.kind {
-        ExprKind::Ident(sym_id) => {
-            check_name(&strings, symbols.get(sym_id).name, "x");
-        }
-        _ => panic!("Expected Ident"),
+        ExprKind::Cast { expr: inner, .. } => match inner.kind {
+            ExprKind::Ident(sym_id) => {
+                check_name(&strings, symbols.get(sym_id).name, "x");
+            }
+            _ => panic!("Expected Ident inside Cast, got {:?}", inner.kind),
+        },
+        _ => panic!("Expected Cast wrapping Ident, got {:?}", expr.kind),
     }
 }
 
@@ -9788,9 +9798,9 @@ fn test_rejected_builtin_calls_are_a_typed_zero() {
         ("__builtin_fpclassify(i, 1, 2, 3, 4, d)", TypeKind::Int),
         ("__builtin_complex(1, 2)", TypeKind::Double),
         ("__builtin_complex(1.0f, 2.0)", TypeKind::Double),
-        ("__builtin_add_overflow(1, 2, &d)", TypeKind::Int),
-        ("__builtin_add_overflow(1, 2, &b)", TypeKind::Int),
-        ("__builtin_mul_overflow_p(1, 2, b)", TypeKind::Int),
+        ("__builtin_add_overflow(1, 2, &d)", TypeKind::Bool),
+        ("__builtin_add_overflow(1, 2, &b)", TypeKind::Bool),
+        ("__builtin_mul_overflow_p(1, 2, b)", TypeKind::Bool),
         ("__builtin_object_size(p, i)", TypeKind::Long),
         ("__builtin_prefetch(p, i)", TypeKind::Void),
         ("__atomic_fetch_add(&b, 1, 0)", TypeKind::Bool),
@@ -10363,4 +10373,415 @@ fn test_target_attributes_reach_the_definition() {
     );
     assert!(def("s").attrs.clones.is_some());
     assert!(def("p").attrs.target.is_none() && def("p").attrs.clones.is_none());
+}
+
+#[test]
+fn test_conditional_promotes_bitfields() {
+    let src = r#"
+struct S {
+    unsigned u3:3;
+    unsigned u31:31;
+    unsigned u32:32;
+    unsigned long ul31:31;
+    unsigned long ul32:32;
+    unsigned long long ull31:31;
+    unsigned long long ull33:33;
+};
+int check(struct S s, int c) {
+    _Static_assert(_Generic(c ? s.u3 : 1, int: 1, default: 0), "u3");
+    _Static_assert(_Generic(c ? s.u31 : 1, int: 1, default: 0), "u31");
+    _Static_assert(_Generic(c ? s.u32 : 1, unsigned int: 1, default: 0), "u32");
+    _Static_assert(_Generic(c ? s.ul31 : 1, int: 1, default: 0), "ul31");
+    _Static_assert(_Generic(c ? s.ul32 : 1, unsigned int: 1, default: 0), "ul32");
+    _Static_assert(_Generic(c ? s.ull31 : 1, int: 1, default: 0), "ull31");
+    _Static_assert(_Generic(c ? s.ull33 : 1, unsigned long long: 1, default: 0), "ull33");
+    _Static_assert(_Generic(s.u31 ?: 1, int: 1, default: 0), "elvis u31");
+    return 0;
+}
+"#;
+    let before = crate::diag::error_count();
+    parse_tu(src).unwrap();
+    assert_eq!(crate::diag::error_count(), before);
+}
+
+#[test]
+fn test_array_parameter_qualifiers() {
+    let src = r#"
+typedef int T1[];
+typedef const int T2[];
+void proto(int ca[const 2], int va[volatile 2], int ra[restrict 2],
+           int sca[static const 2], int bare[const], int (pa)[const 2],
+           const T1 c, T2 d) {
+    _Static_assert(_Generic(&ca, int *const *: 1, default: 0), "ca");
+    _Static_assert(_Generic(&va, int *volatile *: 1, default: 0), "va");
+    _Static_assert(_Generic(&ra, int *restrict *: 1, default: 0), "ra");
+    _Static_assert(_Generic(&sca, int *const *: 1, default: 0), "sca");
+    _Static_assert(_Generic(&bare, int *const *: 1, default: 0), "bare");
+    _Static_assert(_Generic(&pa, int *const *: 1, default: 0), "pa");
+    _Static_assert(_Generic(&c, const int **: 1, default: 0), "const typedef array");
+    _Static_assert(_Generic(&d, const int **: 1, default: 0), "typedef const array");
+}
+void knr(a)
+    int a[const 2];
+{
+    _Static_assert(_Generic(&a, int *const *: 1, default: 0), "knr");
+}
+"#;
+    let before = crate::diag::error_count();
+    parse_tu(src).unwrap();
+    assert_eq!(crate::diag::error_count(), before);
+}
+
+#[test]
+fn test_parenthesized_array_abstract_declarator() {
+    let src = r#"
+typedef int intx4[4];
+int f8(intx4, int);
+int f8(int ([4]), int);
+int f8(int y[4], int i) { return y[i]; }
+_Static_assert(sizeof(int ([4])) == 4 * sizeof(int), "parenthesized array type-name");
+"#;
+    let before = crate::diag::error_count();
+    parse_tu(src).unwrap();
+    assert_eq!(crate::diag::error_count(), before);
+}
+
+#[test]
+fn test_label_may_shadow_typedef_name() {
+    let src = r#"
+typedef int x;
+int f(int k) {
+    x v = k;
+    if (v > 0) goto x;
+    return 0;
+x:
+    return v;
+}
+"#;
+    let before = crate::diag::error_count();
+    parse_tu(src).unwrap();
+    assert_eq!(crate::diag::error_count(), before);
+}
+
+#[test]
+fn test_knr_param_struct_tag_stays_in_function_scope() {
+    let src = r#"
+void func4(q)
+    struct p { int a; int b; int c; } *q;
+{
+    struct p local = *q;
+    (void)local.c;
+}
+struct p { int a; int b; int c; int d; };
+"#;
+    let before = crate::diag::error_count();
+    parse_tu(src).unwrap();
+    assert_eq!(crate::diag::error_count(), before);
+}
+
+#[test]
+fn test_distinct_scope_struct_tags_incompatible() {
+    let src = r#"
+struct S;
+void f(struct S *p);
+void g(void) {
+    struct S { int x; } s;
+    f(&s);
+}
+"#;
+    crate::diag::capture_diagnostics();
+    parse_tu(src).unwrap();
+    let lines = crate::diag::take_captured_diagnostics();
+    assert!(
+        lines
+            .iter()
+            .any(|l| l.contains("incompatible pointer type")),
+        "expected incompatible pointer warning for distinct struct S tags, got: {lines:?}"
+    );
+}
+
+#[test]
+fn test_transparent_union_propagates_to_qualified_copies() {
+    let src = r#"
+union U { int *i; long *l; };
+extern const union U cu;
+typedef union U TU __attribute__((transparent_union));
+const union U cu;
+"#;
+    let before = crate::diag::error_count();
+    parse_tu(src).unwrap();
+    assert_eq!(crate::diag::error_count(), before);
+}
+
+#[test]
+fn test_zero_length_array_conflicts_with_sized_redeclaration() {
+    let src = "extern int a[0];\nint a[5];\n";
+    crate::diag::capture_diagnostics();
+    parse_tu(src).unwrap();
+    let lines = crate::diag::take_captured_diagnostics();
+    assert!(
+        lines.iter().any(|l| l.contains("conflicting types")),
+        "expected conflicting types for extern int a[0]; int a[5];, got: {lines:?}"
+    );
+}
+
+#[test]
+fn test_knr_vla_parameter_binds_earlier_param_and_preserves_vm_dims() {
+    let src = r#"
+int f(n, a) int n; int a[n][n]; { return a[1][1] + (int)sizeof(a[0]); }
+int h(n, a) int n; int a[][n]; { return a[2][0]; }
+"#;
+    let before = crate::diag::error_count();
+    let (tu, _, _, _) = parse_tu(src).unwrap();
+    assert_eq!(crate::diag::error_count(), before);
+    for item in &tu.items {
+        if let ExternalDecl::FunctionDef(f) = item {
+            assert_eq!(
+                f.params[1].vm_dims.len(),
+                1,
+                "K&R VLA parameter should preserve inner vm_dims"
+            );
+        }
+    }
+}
+
+#[test]
+fn test_error_in_typename_does_not_leak_scope() {
+    let src = r#"
+void f(void) {
+    (void)sizeof(struct { int a[({ for (int zz = 0; zz < ; ) ; 1; })]; });
+}
+void g(void) {
+    int y = zz;
+    (void)y;
+}
+"#;
+    crate::diag::capture_diagnostics();
+    let _ = parse_tu(src);
+    let lines = crate::diag::take_captured_diagnostics();
+    assert!(
+        lines.iter().any(|l| l.contains("'zz' undeclared")),
+        "expected 'zz' to be undeclared in g() after error recovery in f(), got: {lines:?}"
+    );
+}
+
+#[test]
+fn test_type_table_preserves_real_target_and_unqualifies_vectors() {
+    let mut target = Target::new(crate::target::Arch::X86_64, crate::target::Os::Linux);
+    target.short_wchar = true;
+    target.plain_char = crate::target::CharSignedness::Unsigned;
+    let mut types = TypeTable::new(&target);
+    assert!(types.target().short_wchar);
+    assert_eq!(
+        types.target().plain_char,
+        crate::target::CharSignedness::Unsigned
+    );
+    let vec_ty = types.vector_of(types.int_id, 4, None);
+    let const_vec = types.qualified_with(vec_ty, TypeModifiers::CONST);
+    let unqual = types.unqualified_through_arrays(const_vec);
+    assert!(types.qualifiers(unqual).is_empty());
+    assert!(types.types_compatible_qualified(unqual, vec_ty));
+}
+
+#[test]
+fn test_parser_nesting_depth_limit_reports_error_cleanly() {
+    std::thread::Builder::new()
+        .stack_size(256 * 1024 * 1024)
+        .spawn(|| {
+            let depth = 10_300;
+            let src = format!("int x = {}1{};", "(".repeat(depth), ")".repeat(depth));
+            let Err(err) = parse_tu(&src) else {
+                panic!("expected nesting depth error");
+            };
+            assert!(
+                err.message.contains("nesting depth limit exceeded"),
+                "unexpected error: {}",
+                err.message
+            );
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+#[test]
+fn test_offsetof_invalid_member_diagnoses_without_panic() {
+    let src = r#"
+struct S { int a; };
+struct U;
+unsigned long f1(void) { return __builtin_offsetof(struct S, nosuch); }
+unsigned long f2(void) { return __builtin_offsetof(struct S, a.b); }
+unsigned long f3(void) { return __builtin_offsetof(struct S, a[1]); }
+unsigned long f4(void) { return __builtin_offsetof(int, a); }
+unsigned long f5(void) { return __builtin_offsetof(struct U, a); }
+"#;
+    crate::diag::capture_diagnostics();
+    parse_tu(src).unwrap();
+    let lines = crate::diag::take_captured_diagnostics();
+    assert!(lines
+        .iter()
+        .any(|l| l.contains("has no member named 'nosuch'")));
+    assert!(lines.iter().any(|l| l.contains("not a structure or union")));
+    assert!(lines
+        .iter()
+        .any(|l| l.contains("neither array nor pointer")));
+    assert!(lines.iter().any(|l| l.contains("undefined type")));
+}
+
+#[test]
+fn test_sizeof_typeof_with_declarator_suffix_and_compound_literal() {
+    let src = r#"
+void f(int x, char c) {
+    _Static_assert(sizeof(typeof(x) *) == sizeof(int *), "ptr");
+    _Static_assert(sizeof(typeof(c)[4]) == 4, "array");
+    _Static_assert(sizeof(typeof(x) const) == sizeof(int), "const");
+    _Static_assert(sizeof(typeof(x)(*)(void)) == sizeof(int (*)(void)), "fnptr");
+    _Static_assert(sizeof((typeof(x)){1}) == sizeof(int), "compound");
+}
+"#;
+    let before = crate::diag::error_count();
+    parse_tu(src).unwrap();
+    assert_eq!(crate::diag::error_count(), before);
+}
+
+#[test]
+fn test_builtin_expect_is_long_rvalue_and_overflow_atomic_return_bool() {
+    let src = r#"
+void f(int x, int arr[10]) {
+    _Static_assert(_Generic(__builtin_expect(x, 1), long: 1, default: 0), "long");
+    _Static_assert(sizeof(__builtin_expect(arr, 1)) == sizeof(long), "decayed");
+    int res;
+    _Static_assert(_Generic(__builtin_add_overflow(1, 2, &res), _Bool: 1, default: 0), "ovf bool");
+    _Static_assert(_Generic(__atomic_compare_exchange_n(&res, &res, 1, 0, 0, 0), _Bool: 1, default: 0), "cas bool");
+}
+"#;
+    let before = crate::diag::error_count();
+    parse_tu(src).unwrap();
+    assert_eq!(crate::diag::error_count(), before);
+
+    // Must not be assignable or addressable.
+    crate::diag::capture_diagnostics();
+    parse_tu("void g(int x) { __builtin_expect(x, 1) = 5; (void)&__builtin_expect(x, 1); }\n")
+        .unwrap();
+    let lines = crate::diag::take_captured_diagnostics();
+    assert!(
+        lines
+            .iter()
+            .filter(|l| l.contains("lvalue required"))
+            .count()
+            >= 2,
+        "expected lvalue errors for __builtin_expect, got: {lines:?}"
+    );
+}
+
+#[test]
+fn test_c11_atomic_argument_validation_and_generic_type_formatting() {
+    let src = r#"
+struct S { int x; };
+void f(struct S s, double d, int x) {
+    (void)__c11_atomic_load(5, 5);
+    (void)__c11_atomic_fetch_add(s, 1, 5);
+    (void)__c11_atomic_fetch_add(&d, 1, 5);
+    (void)__c11_atomic_compare_exchange_strong(&x, 3, 4, 5, 5);
+    (void)_Generic(&s, int: 1);
+}
+"#;
+    crate::diag::capture_diagnostics();
+    parse_tu(src).unwrap();
+    let lines = crate::diag::take_captured_diagnostics();
+    assert!(
+        lines
+            .iter()
+            .filter(|l| l.contains("incompatible with argument"))
+            .count()
+            >= 4,
+        "expected 4 __c11_atomic_* diagnostics, got: {lines:?}"
+    );
+    assert!(
+        lines.iter().any(|l| l.contains("struct S *")),
+        "expected formatted 'struct S *' in _Generic diagnostic, got: {lines:?}"
+    );
+}
+
+#[test]
+fn test_null_pointer_constant_rejects_non_ice_expressions() {
+    let src = r#"
+void f(int x) {
+    int *p;
+    p = 0 && x;
+    p = 0 ? x : 0;
+    p = 0.0 == 1.0;
+    p = (int)+0.0f;
+    (void)p;
+}
+"#;
+    crate::diag::capture_diagnostics();
+    parse_tu(src).unwrap();
+    let lines = crate::diag::take_captured_diagnostics();
+    assert!(
+        lines
+            .iter()
+            .filter(|l| l.contains("makes pointer from integer"))
+            .count()
+            >= 4,
+        "expected 4 non-NPC integer-to-pointer warnings, got: {lines:?}"
+    );
+}
+
+#[test]
+fn test_bitfield_wide_and_float_operands_not_truncated() {
+    let src = r#"
+struct E { unsigned long long addr:48; unsigned long long pfn:40; };
+struct B { unsigned u7:7; };
+void f(struct E e, unsigned long long off, struct B b) {
+    (void)(e.addr + off);
+    (void)(e.pfn + 1.0);
+    _Static_assert(_Generic((b.u7 = 5) - 6, int: 1, default: 0), "assign bitfield promotes");
+    _Static_assert(_Generic((b.u7 += 5) - 6, int: 1, default: 0), "compound bitfield promotes");
+    _Static_assert(_Generic((++b.u7) - 6, int: 1, default: 0), "preinc bitfield promotes");
+    _Static_assert(_Generic((b.u7, b.u7) - 128, int: 1, default: 0), "comma bitfield promotes");
+}
+"#;
+    let before = crate::diag::error_count();
+    let (tu, _, _, _) = parse_tu(src).unwrap();
+    assert_eq!(crate::diag::error_count(), before);
+    let ExternalDecl::FunctionDef(func) = &tu.items[2] else {
+        panic!("expected f");
+    };
+    let Stmt::Block(items) = &func.body else {
+        panic!("expected block");
+    };
+    // Both `e.addr + off` and `e.pfn + 1.0` must have bitfield_bits == None.
+    for item in items.iter().take(2) {
+        if let BlockItem::Statement(stmt) = item {
+            if let Stmt::Expr(Expr {
+                kind: ExprKind::Cast { expr, .. },
+                ..
+            }) = stmt.as_ref()
+            {
+                assert_eq!(
+                    expr.bitfield_bits, None,
+                    "wide/float operand must not leave bitfield_bits narrowing: {expr:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn test_long_constant_sum_parses_linearly() {
+    let mut src = String::from("int x = 1");
+    for _ in 0..5000 {
+        src.push_str("+1");
+    }
+    src.push_str(";\n");
+    let start = std::time::Instant::now();
+    let before = crate::diag::error_count();
+    parse_tu(&src).unwrap();
+    assert_eq!(crate::diag::error_count(), before);
+    assert!(
+        start.elapsed().as_secs_f64() < 2.0,
+        "5000-term constant sum took {:?}",
+        start.elapsed()
+    );
 }

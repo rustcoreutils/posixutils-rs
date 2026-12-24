@@ -365,16 +365,9 @@ impl Parser<'_> {
         Ok(())
     }
 
-    /// Clear what only the declaration just finished could claim. A mode, a
-    /// `transparent_union` or an alignment that no declarator consumed
-    /// belongs to no later declaration: leaving it set applied it to
-    /// whatever came next.
+    /// Clear what only the declaration just finished could claim.
     fn end_declaration(&mut self) {
-        self.pending_alignas = None;
-        self.pending_alignas_kw = None;
-        self.pending_mode = None;
-        self.pending_transparent_union = None;
-        self.pending_packed = false;
+        let _ = self.take_pending_decl_attrs();
     }
 
     /// Bind one declarator of a declaration: the rules of C17 6.7 in one
@@ -520,7 +513,12 @@ impl Parser<'_> {
             {
                 self.reject_address_space(typ, "auto variable", name, pos);
             }
-            typ = self.composite_with_prior_declaration(name, typ, has_linkage);
+            typ = self.composite_with_prior_declaration(
+                name,
+                typ,
+                has_linkage,
+                super::declaration::Redeclared::Declaration,
+            );
             self.check_redeclaration(name, typ, pos, Redeclared::Declaration);
             // An initializer makes an object's declaration a definition
             // (6.9.2p1); one without is at most a tentative definition.
@@ -1052,7 +1050,13 @@ impl Parser<'_> {
             ));
         }
         self.advance();
-        let init = self.parse_initializer()?;
+        // Shield the enclosing declarator's pending attributes and asm label
+        // from nested declarations inside the initializer (e.g. statement
+        // expressions `({ int y = 5; y; })`).
+        let saved = self.take_pending_decl_attrs();
+        let init = self.parse_initializer();
+        self.restore_pending_decl_attrs(saved);
+        let init = init?;
         Ok(Some(self.settle_initializer(typ, symbol, init)))
     }
 
@@ -1124,7 +1128,10 @@ impl Parser<'_> {
             ));
         }
         self.advance(); // consume '='
-        let init = self.parse_assignment_expr()?;
+        let saved = self.take_pending_decl_attrs();
+        let init = self.parse_assignment_expr();
+        self.restore_pending_decl_attrs(saved);
+        let init = init?;
         if self.bit_field_designated(&init).is_some() {
             diag::error(
                 auto_pos,

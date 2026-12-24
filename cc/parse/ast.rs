@@ -761,10 +761,63 @@ impl AssignOp {
 
 // Expressions
 
-/// An expression with type annotation
+/// Cached constant evaluation state for `ConstScope::Standard`, computed
+/// bottom-up as expression nodes are built so repeated overflow/truth queries
+/// on deep chains stay O(1) per node instead of O(n²).
 ///
-/// Every expression carries its computed type, filled in during type evaluation
-/// (after parsing, before linearization).
+/// Kept at 16 bytes / 8-byte alignment (covering all signed and unsigned
+/// 64-bit values) so `Expr` stays compact; 128-bit values outside 64 bits
+/// fall back to `Unknown` and evaluate on demand.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ConstCache {
+    /// Not yet evaluated (or non-integer / out-of-64-bit-range expression).
+    #[default]
+    Unknown,
+    /// Known not to be an integer constant in `ConstScope::Standard`.
+    NonConst,
+    /// Known signed 64-bit constant, no signed overflow.
+    Int(i64),
+    /// Known signed 64-bit constant, with signed overflow noted.
+    IntOverflow(i64),
+    /// Known unsigned 64-bit constant (`> i64::MAX`), no signed overflow.
+    UInt(u64),
+    /// Known unsigned 64-bit constant (`> i64::MAX`), with signed overflow noted.
+    UIntOverflow(u64),
+}
+
+impl ConstCache {
+    /// Encode a constant value and overflow flag into the compact cache.
+    pub fn from_value(value: i128, overflowed: bool) -> Self {
+        if let Ok(v) = i64::try_from(value) {
+            if overflowed {
+                Self::IntOverflow(v)
+            } else {
+                Self::Int(v)
+            }
+        } else if let Ok(v) = u64::try_from(value) {
+            if overflowed {
+                Self::UIntOverflow(v)
+            } else {
+                Self::UInt(v)
+            }
+        } else {
+            Self::Unknown
+        }
+    }
+
+    /// Decode a cached integer value and its overflow flag, if present.
+    pub fn as_int(self) -> Option<(i128, bool)> {
+        match self {
+            Self::Int(v) => Some((i128::from(v), false)),
+            Self::IntOverflow(v) => Some((i128::from(v), true)),
+            Self::UInt(v) => Some((i128::from(v), false)),
+            Self::UIntOverflow(v) => Some((i128::from(v), true)),
+            Self::Unknown | Self::NonConst => None,
+        }
+    }
+}
+
+/// An expression in the AST.
 #[derive(Debug, Clone)]
 pub struct Expr {
     /// The expression kind/variant
@@ -776,21 +829,9 @@ pub struct Expr {
     pub pos: Position,
     /// For an expression whose value is a bit-field wider than `int`: the
     /// field's declared width in bits.
-    ///
-    /// C17 6.7.2.1p10 says a bit-field "is interpreted as having a signed or
-    /// unsigned integer type consisting of the specified number of bits", so
-    /// arithmetic on `unsigned long long b : 40` is carried out at 40 bits and
-    /// `x.b << 32` with `x.b == 0x100` is zero. 6.2.5p9 then requires the
-    /// unsigned result to be reduced modulo 2^40.
-    ///
-    /// This rides *beside* the type rather than in it, deliberately. `sizeof`
-    /// must stay 8 — gcc agrees — so this is a precision, not a size, and a
-    /// `TypeId` that answered 40 to `size_bits` would be wrong everywhere the
-    /// ABI, DWARF and the backends look at it. A field narrower than `int`
-    /// needs nothing here: it *promotes* to `int`, which the type can express.
-    ///
-    /// `None` for everything that is not one, which is almost everything.
     pub bitfield_bits: Option<u32>,
+    /// Bottom-up integer constant cache for `ConstScope::Standard`.
+    pub const_cache: ConstCache,
 }
 
 impl Expr {
@@ -812,6 +853,7 @@ impl Expr {
             typ: None,
             pos,
             bitfield_bits: None,
+            const_cache: ConstCache::Unknown,
         }
     }
 
@@ -822,6 +864,7 @@ impl Expr {
             typ: Some(typ),
             pos,
             bitfield_bits: None,
+            const_cache: ConstCache::Unknown,
         }
     }
 
@@ -833,6 +876,7 @@ impl Expr {
             typ: None,
             pos: Position::default(),
             bitfield_bits: None,
+            const_cache: ConstCache::Unknown,
         }
     }
 
@@ -844,6 +888,7 @@ impl Expr {
             typ: Some(typ),
             pos: Position::default(),
             bitfield_bits: None,
+            const_cache: ConstCache::Unknown,
         }
     }
 }
@@ -1736,30 +1781,28 @@ pub fn sizeof_type_is_runtime(types: &TypeTable, typ: TypeId, dims: &[Expr]) -> 
     !dims.is_empty()
         && types.kind(typ) == TypeKind::Array
         && !types.is_incomplete_array(typ)
-        && types.variable_array_levels(typ) == dims.len()
+        && types.variable_array_levels(typ) > 0
+        && types.total_vm_variable_levels(typ) == dims.len()
 }
 
 /// How many variable extents the type of `expr` has, counted as a
-/// declarator's size expressions count them: an array's variable levels, or
-/// a pointer's pointee's. Zero unless `expr` is rooted in an object -- or a
-/// type-name's value ([`ExprKind::VmTypeName`]) -- declared variably
-/// modified, since the extents' values are recorded with that declaration
-/// and an expression reached any other way has nowhere to read them from.
+/// declarator's size expressions count them: every variable array level along
+/// `expr`'s alternating array/pointer chain. Zero unless `expr` is rooted in
+/// an object -- or a type-name's value ([`ExprKind::VmTypeName`]) -- declared
+/// variably modified, since the extents' values are recorded with that
+/// declaration and an expression reached any other way has nowhere to read
+/// them from.
 ///
 /// `typeof(expr)` names this many extents, and `sizeof` evaluates an operand
 /// of array type that has any.
 pub(crate) fn vm_extent_count(types: &TypeTable, symbols: &SymbolTable, expr: &Expr) -> usize {
-    let Some(typ) = expr.typ else {
+    let Some(cur) = expr.typ else {
         return 0;
     };
-    let array = match types.kind(typ) {
-        TypeKind::Pointer => types.base_type(typ),
-        _ => Some(typ),
-    };
-    let levels = array.map_or(0, |a| types.variable_array_levels(a));
+    let levels = types.total_vm_variable_levels(cur);
     let declared_vm = expr
-        .vm_index_base()
-        .is_some_and(|(root, _)| symbols.get(root).array_is_variably_modified);
+        .vm_index_base(types, &|root| symbols.get(root).array_is_variably_modified)
+        .is_some();
     if declared_vm {
         levels
     } else {
@@ -2577,7 +2620,16 @@ impl Expr {
     /// [`ExprKind::VmTypeName`] -- under such a chain has no recorded
     /// extents, so it yields None and the caller falls back to the
     /// compile-time size.
-    pub(crate) fn vm_index_base(&self) -> Option<(SymbolId, isize)> {
+    /// Propagates through indexing (including commutative `i[a]`), `*`, `&`,
+    /// `++`/`--`, pointer `+`/`-`, `?:`, Elvis, comma, assignment, statement
+    /// expressions, and VM-preserving casts. `is_vm_sym` identifies symbols
+    /// that actually own recorded variably modified extents so non-VM arms
+    /// (such as a null pointer in `c ? p : a`) fall through to the VM arm.
+    pub(crate) fn vm_index_base(
+        &self,
+        types: &TypeTable,
+        is_vm_sym: &impl Fn(SymbolId) -> bool,
+    ) -> Option<(SymbolId, isize)> {
         let mut depth = 0isize;
         let mut cur = self;
         loop {
@@ -2585,10 +2637,15 @@ impl Expr {
                 ExprKind::Ident(symbol_id)
                 | ExprKind::VmTypeName {
                     symbol: symbol_id, ..
-                } => return Some((*symbol_id, depth)),
-                ExprKind::Index { array, .. } => {
+                } => {
+                    return is_vm_sym(*symbol_id).then_some((*symbol_id, depth));
+                }
+                ExprKind::Index { array, index } => {
                     depth += 1;
-                    cur = array;
+                    let array_is_ptr = array.typ.is_some_and(|t| {
+                        matches!(types.kind(t), TypeKind::Pointer | TypeKind::Array)
+                    });
+                    cur = if array_is_ptr { array } else { index };
                 }
                 ExprKind::Unary {
                     op: UnaryOp::Deref,
@@ -2601,27 +2658,81 @@ impl Expr {
                     op: UnaryOp::AddrOf,
                     operand,
                 } => {
-                    let (sym, inner) = operand.vm_index_base()?;
+                    let (sym, inner) = operand.vm_index_base(types, is_vm_sym)?;
                     return Some((sym, depth + inner - 1));
                 }
-                // `p + i` and `i + p` denote the same kind of object as `p`,
-                // at the same depth: adding to a pointer does not change what
-                // it points at. Whichever side reaches an object is the
-                // pointer, which needs no type information to decide.
-                // Without this, `(p + 2) - p` found no extents and divided by
-                // a compile-time size of zero, which traps at run time.
+                ExprKind::Unary {
+                    op: UnaryOp::PreInc | UnaryOp::PreDec,
+                    operand,
+                }
+                | ExprKind::PostInc(operand)
+                | ExprKind::PostDec(operand) => {
+                    cur = operand;
+                }
+                // `p + i`, `i + p`, `p - i`: follow the pointer/array operand.
+                // Pointer difference `p - q` yields an integer, not a VM pointer.
                 ExprKind::Binary {
                     op: BinaryOp::Add | BinaryOp::Sub,
                     left,
                     right,
                 } => {
-                    if let Some((sym, extra)) = left.vm_index_base() {
+                    let result_is_ptr = cur.typ.is_some_and(|t| {
+                        matches!(types.kind(t), TypeKind::Pointer | TypeKind::Array)
+                    });
+                    if !result_is_ptr {
+                        return None;
+                    }
+                    let left_is_ptr = left.typ.is_some_and(|t| {
+                        matches!(types.kind(t), TypeKind::Pointer | TypeKind::Array)
+                    });
+                    cur = if left_is_ptr { left } else { right };
+                }
+                ExprKind::Conditional {
+                    then_expr,
+                    else_expr,
+                    ..
+                } => {
+                    if let Some((sym, extra)) = then_expr.vm_index_base(types, is_vm_sym) {
                         return Some((sym, depth + extra));
                     }
-                    if let Some((sym, extra)) = right.vm_index_base() {
+                    if let Some((sym, extra)) = else_expr.vm_index_base(types, is_vm_sym) {
                         return Some((sym, depth + extra));
                     }
                     return None;
+                }
+                ExprKind::CondElvis { cond, else_expr } => {
+                    if let Some((sym, extra)) = cond.vm_index_base(types, is_vm_sym) {
+                        return Some((sym, depth + extra));
+                    }
+                    if let Some((sym, extra)) = else_expr.vm_index_base(types, is_vm_sym) {
+                        return Some((sym, depth + extra));
+                    }
+                    return None;
+                }
+                ExprKind::Comma(exprs) => {
+                    cur = exprs.last()?;
+                }
+                ExprKind::Assign { target, value, .. } => {
+                    if let Some((sym, extra)) = target.vm_index_base(types, is_vm_sym) {
+                        return Some((sym, depth + extra));
+                    }
+                    if let Some((sym, extra)) = value.vm_index_base(types, is_vm_sym) {
+                        return Some((sym, depth + extra));
+                    }
+                    return None;
+                }
+                ExprKind::StmtExpr { result, .. } => {
+                    cur = result;
+                }
+                ExprKind::Cast { cast_type, expr } => {
+                    // Only propagate through a cast whose target type is still
+                    // variably modified (e.g. qualifier casts); casting to a
+                    // non-VM pointer such as `int *` drops the VM extents.
+                    if types.total_vm_variable_levels(*cast_type) > 0 {
+                        cur = expr;
+                    } else {
+                        return None;
+                    }
                 }
                 _ => return None,
             }

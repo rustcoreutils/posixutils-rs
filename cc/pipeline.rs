@@ -40,7 +40,7 @@ pub fn source_tokens(
     preprocessed: bool,
     comments: token::preprocess::Comments,
     strings: &mut StringTable,
-) -> (Vec<Token>, u16) {
+) -> (Vec<Token>, u32) {
     // Phase 0, before anything looks at the bytes: a byte order mark is not
     // part of the program. Left in place it lexes as an identifier character,
     // so the first line is never a directive.
@@ -53,6 +53,7 @@ pub fn source_tokens(
         std::borrow::Cow::Borrowed(buffer)
     };
 
+    diag::clear_streams();
     let stream_id = diag::init_stream(display_path);
     let mut tokenizer =
         Tokenizer::new(&buffer, stream_id, strings).keeping_comments(comments.lexed());
@@ -213,6 +214,10 @@ pub fn compile_tokens(
         diag::error(e.pos, &e.message);
         failed("compilation failed")
     })?;
+
+    // Check statement-level constraints on the parsed AST so `-fsyntax-only`
+    // and AST dump modes reject invalid programs before lowering.
+    parse::stmt_check::check_translation_unit(&ast, &symbols, &types, strings, opts.fp_rounding);
 
     // Check for semantic errors (e.g., undeclared identifiers) reported during parsing
     if diag::has_error() != 0 {

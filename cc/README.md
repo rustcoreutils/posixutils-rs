@@ -13,7 +13,7 @@ References:
 |----------|-------------|
 | [ATTR.md](ATTR.md) | Function attributes (`__attribute__`, `_Noreturn`, `__has_attribute`) |
 | [BUILTIN.md](BUILTIN.md) | Compiler builtins (`__builtin_*`), and what is deliberately absent |
-| [TODO.md](TODO.md) | Outstanding work only -- technical debt, optimization passes, torture-suite status |
+| [TODO.md](TODO.md) | Outstanding work only -- technical debt and planned optimization passes |
 | [DECISIONS.md](DECISIONS.md) | Settled choices and deliberate divergences from gcc. Not a backlog |
 | [ir/README.md](ir/README.md) | IR structure and the pass pipeline |
 
@@ -22,8 +22,9 @@ References:
 Build: `cargo build && cargo build --release`
 
 Testing (compiler subset): `cargo test --release -p posixutils-cc`.  Run it
-alone: CI uses `--test-threads=1`, and two full runs at once starve the heavy
-tests into failures that are not real.
+alone (or with `-- --test-threads=1` on busy machines) so concurrent test runs
+do not starve heavy tests.  Set `C17_VERIFY_REGALLOC=1` (or run a debug build)
+to enable `RegAlloc::verify()` on every compiled function.
 
 Debugging, via stdio:
 ```
@@ -48,7 +49,7 @@ algorithms and contracts live:
 |------------|---------|
 | `main.rs` | Driver: the pipeline above, stage by stage, with the IR verified between stages |
 | `token/preprocess.rs` | The preprocessor: macro expansion with hide sets, `#include`, conditionals |
-| `parse/parser.rs`, `parse/ast.rs` | Recursive-descent parser and the AST it builds |
+| `parse/parser.rs`, `parse/ast.rs`, `parse/stmt_check.rs` | Recursive-descent parser, AST, and post-parse statement/jump/switch constraint checking (runs before `-fsyntax-only` exits) |
 | `types.rs` | The C type system: interned `TypeId`s, layout, bit-field placement, qualifiers |
 | `ir/mod.rs` | IR data structures -- opcodes, pseudos, instructions, blocks, functions. See [ir/README.md](ir/README.md) |
 | `ir/linearize.rs` | AST to IR: control flow, lvalues, initializers, lifetime markers |
@@ -58,8 +59,8 @@ algorithms and contracts live:
 | `ir/dataflow.rs` | The sparse conditional solver (Wegman-Zadeck) behind `sccp` and `vrp` |
 | `ir/memloc.rs`, `ir/loadfwd.rs` | Memory analysis: what an access addresses, what may alias, and what a location holds at a point |
 | `abi/` | Calling-convention classification (System V AMD64, Microsoft x64, AAPCS64) |
-| `arch/regalloc.rs` | Shared register allocation: liveness, local lifetimes and slot sharing, spill slots |
-| `arch/regalloc/verify.rs` | The allocation verifier: in a debug build, each function's assignment is checked against exact liveness -- no two live values in one register or on one stack byte -- and an internal compiler error names the pair |
+| `arch/regalloc.rs` | Shared register allocation: liveness, chordal graph coloring, local lifetimes and slot sharing, spill slots |
+| `arch/regalloc/verify.rs` | The allocation verifier: in debug builds (or release with `C17_VERIFY_REGALLOC=1`), each function's assignment is checked against exact liveness -- no two live values in one register or on one stack byte -- and an internal compiler error names the pair |
 | `arch/x86_64/`, `arch/aarch64/` | Code generators: instruction selection, frames, calls, inline asm |
 
 ## Debugging

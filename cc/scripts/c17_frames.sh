@@ -8,7 +8,7 @@
 # not MIT, the torture suite is GPLv3):
 #
 #   CPYTHON_SRC     a configured CPython 3.12 tree (it needs pyconfig.h);
-#                   default /tmp/claude-1000/cpy/src
+#                   required (no default private path)
 #   TORTURE_SUITE   as for c17_torture.sh; default ~/tmp/repo/gcc-testsuite
 #
 # Usage:
@@ -36,9 +36,9 @@ while getopts "c:i:O:" o; do
         *) echo "usage: $0 [-c C17] [-O LEVEL] [-i BASE_C17]" >&2; exit 2 ;;
     esac
 done
-CPY=${CPYTHON_SRC:-/tmp/claude-1000/cpy/src}
+CPY=${CPYTHON_SRC:-}
 SUITE=${TORTURE_SUITE:-$HOME/tmp/repo/gcc-testsuite}/gcc/testsuite/gcc.c-torture/execute
-[ -f "$CPY/pyconfig.h" ] || { echo "no configured CPython at $CPY" >&2; exit 2; }
+[ -n "$CPY" ] && [ -f "$CPY/pyconfig.h" ] || { echo "set CPYTHON_SRC to a configured CPython tree (with pyconfig.h)" >&2; exit 2; }
 [ -d "$SUITE" ] || { echo "no torture suite at $SUITE" >&2; exit 2; }
 WORK=$(mktemp -d "${TMPDIR:-/tmp}/c17_frames.XXXXXX")
 trap 'rm -rf "$WORK"' EXIT

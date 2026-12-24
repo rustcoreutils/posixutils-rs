@@ -1920,8 +1920,12 @@ static int t_c99_wide_bitfield_arithmetic_at_declared_width(void) {
        0x100 would have been too small to overflow and proved nothing. */
     if (((a.u33 * a.u33) * a.u33) != 0) return 14;
 
-    /* A plain operand contributes no width, so the field's still governs. */
-    if ((c.u40 * 1ULL) != 0x100) return 15;
+    /* Mixing a wide bit-field with a plain integer promotes to the full
+       underlying integer type (matching gcc: 0xFFFFFFFFFF + 1ULL does not
+       wrap modulo 2^40, whereas two bit-fields wrap at their wider width). */
+    { struct s m; m.u40 = 0xFFFFFFFFFFULL;
+      if ((m.u40 + 1ULL) != 0x10000000000ULL) return 15;
+      if ((a.u40 * 0x100000ULL) != 0x10000000000ULL) return 24; }
 
     /* A signed wide field keeps its sign. */
     if (!(c.s40 < 0)) return 16;
@@ -2294,4 +2298,81 @@ int main(void) {
 }
 "#;
     compile_and_run_everywhere("c99_packed_everywhere_mega", code);
+}
+
+/// C17 6.3.1.1p2 + 6.5.15p5: arithmetic arms of `?:` (and GNU `?:` elvis)
+/// perform integer promotions on bit-fields before the usual arithmetic
+/// conversions, so unsigned bit-fields narrower than `int` yield signed `int`.
+#[test]
+fn c99_conditional_promotes_bitfields() {
+    let code = r#"
+struct S {
+    unsigned u3:3;
+    unsigned u31:31;
+    unsigned u32:32;
+    unsigned long ul31:31;
+    unsigned long ul32:32;
+    unsigned long long ull31:31;
+    unsigned long long ull32:32;
+    unsigned long long ull33:33;
+};
+
+__attribute__((noinline)) int check(struct S s, int c) {
+    if (((c ? s.u3 : 1) - 100) >= 0) return 1;
+    if (((c ? s.u31 : 1) - 100) >= 0) return 2;
+    if (((c ? s.u32 : 1) - 100) < 0) return 3;
+    if (((c ? s.ul31 : 1) - 100) >= 0) return 4;
+    if (((c ? s.ul32 : 1) - 100) < 0) return 5;
+    if (((c ? s.ull31 : 1) - 100) >= 0) return 6;
+    if (((c ? s.ull32 : 1) - 100) < 0) return 7;
+    if (((c ? s.ull33 : 1) - 100) < 0) return 8;
+    if (((s.u31 ?: 1) - 100) >= 0) return 9;
+    return 0;
+}
+
+int main(void) {
+    struct S s = { 1, 1, 1, 1, 1, 1, 1, 1 };
+    return check(s, 1);
+}
+"#;
+    compile_and_run_everywhere("conditional_promotes_bitfields", code);
+}
+
+/// C17 6.7.6.3p7: qualifiers inside the outermost `[]` of an array parameter
+/// (`int a[const 2]`, `int a[volatile 2]`, `int a[restrict 2]`) transfer onto
+/// the adjusted pointer type, while prototype compatibility ignores top-level
+/// parameter qualifiers.
+#[test]
+fn c99_array_parameter_qualifiers() {
+    let code = r#"
+void check_proto(int ca[const 2], int va[volatile 2], int ra[restrict 2]);
+void check_proto(int ca[const 2], int va[volatile 2], int ra[restrict 2]) {
+    _Static_assert(_Generic(&ca, int *const *: 1, default: 0), "const");
+    _Static_assert(_Generic(&va, int *volatile *: 1, default: 0), "volatile");
+    _Static_assert(_Generic(&ra, int *restrict *: 1, default: 0), "restrict");
+    va = ca;
+    (void)va;
+    (void)ra;
+}
+
+void compatible_decl(int a[const 2]);
+void compatible_decl(int *a) {
+    _Static_assert(_Generic(&a, int **: 1, default: 0), "unqualified def");
+    a = 0;
+    (void)a;
+}
+
+int sum_const(int a[static const 3]) {
+    _Static_assert(_Generic(&a, int *const *: 1, default: 0), "static const");
+    return a[0] + a[1] + a[2];
+}
+
+int main(void) {
+    int xs[3] = { 10, 20, 12 };
+    check_proto(xs, xs, xs);
+    compatible_decl(xs);
+    return sum_const(xs) == 42 ? 0 : 1;
+}
+"#;
+    compile_and_run_everywhere("array_parameter_qualifiers", code);
 }

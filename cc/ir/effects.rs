@@ -86,11 +86,6 @@ impl EffectTable {
 
         solve(&inferable, &mut effects);
 
-        if std::env::var_os("C17_DBG_EFFECTS").is_some() {
-            let mut v: Vec<_> = effects.iter().collect();
-            v.sort();
-            eprintln!("DBG effects {:?}", v);
-        }
         EffectTable { effects }
     }
 }

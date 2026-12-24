@@ -318,35 +318,23 @@ fn test_va_arg_pack_becomes_a_flag_not_an_argument() {
     let target = ctx.str("target");
 
     // fwd(): target(1, __builtin_va_arg_pack());
-    let call = Expr {
-        kind: ExprKind::Call {
-            func: Box::new(Expr {
-                kind: ExprKind::Ident(ctx.var("target", int_t)),
-                typ: Some(int_t),
-                pos: test_pos(),
-                bitfield_bits: None,
-            }),
+    let call = Expr::typed(
+        ExprKind::Call {
+            func: Box::new(Expr::typed(
+                ExprKind::Ident(ctx.var("target", int_t)),
+                int_t,
+                test_pos(),
+            )),
             args: vec![
-                Expr {
-                    kind: ExprKind::IntLit(1),
-                    typ: Some(int_t),
-                    pos: test_pos(),
-                    bitfield_bits: None,
-                },
-                Expr {
-                    kind: ExprKind::VaArgPack,
-                    typ: Some(ctx.types.void_id),
-                    pos: test_pos(),
-                    bitfield_bits: None,
-                },
+                Expr::typed(ExprKind::IntLit(1), int_t, test_pos()),
+                Expr::typed(ExprKind::VaArgPack, ctx.types.void_id, test_pos()),
             ],
             binding: Default::default(),
             known: None,
         },
-        typ: Some(int_t),
-        pos: test_pos(),
-        bitfield_bits: None,
-    };
+        int_t,
+        test_pos(),
+    );
     let _ = target;
 
     let body = Stmt::Block(vec![BlockItem::Statement(Box::new(Stmt::Expr(call)))]);

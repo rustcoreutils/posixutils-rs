@@ -31,7 +31,7 @@ struct Declared {
 
 /// Every file-scope declarator and function definition in `src`, in order.
 fn declared(src: &str) -> Vec<Declared> {
-    let target = Target::host();
+    let target = Target::new(crate::target::Arch::X86_64, crate::target::Os::Linux);
     let mut strings = StringTable::new();
     let tokens = Tokenizer::new(src.as_bytes(), 0, &mut strings).tokenize();
     let (mut tokens, _) = preprocess_collecting(
@@ -73,7 +73,7 @@ fn declared(src: &str) -> Vec<Declared> {
 /// The value each file-scope object of `src` named by one letter is
 /// initialized with, which must be an integer literal.
 fn initial_values(src: &str) -> Vec<(String, i64)> {
-    let target = Target::host();
+    let target = Target::new(crate::target::Arch::X86_64, crate::target::Os::Linux);
     let mut strings = StringTable::new();
     let tokens = Tokenizer::new(src.as_bytes(), 0, &mut strings).tokenize();
     let (mut tokens, _) = preprocess_collecting(
@@ -219,4 +219,102 @@ fn test_alloc_size_and_access_reach_the_function() {
     assert!(got[3].function.is_some());
     assert_eq!(attrs(4), (None, vec![]));
     assert_eq!(attrs(5), (None, vec![]));
+}
+
+/// Regression test for PDECL-1: pending attribute slots must not leak across
+/// struct definitions into `vector_size`, across statement-expression
+/// initializers (wiping `cleanup` or `register ... __asm__`), drop specifier
+/// `mode` on later declarators, or leak parameter `packed` into enclosing
+/// struct members.
+#[test]
+fn test_pending_attribute_isolation_across_nested_constructs() {
+    use crate::parse::ast::{BlockItem, ExternalDecl, Stmt};
+    use crate::symbol::Namespace;
+
+    let src = "\
+struct cl { char pad[64]; } __attribute__((aligned(64)));
+typedef float v4sf __attribute__((vector_size(16)));
+int check_align = _Alignof(v4sf);
+
+static void fn(int *p) { (void)p; }
+static int g(void) {
+    int x __attribute__((cleanup(fn))) = ({ int y = 5; y; });
+    register long a __asm__(\"r10\") = ({ long t = 1; t; });
+    return x + (int)a;
+}
+
+int __attribute__((mode(DI))) m_a, m_b;
+int check_b_size = sizeof m_b;
+
+struct S { char c; int (*fp)(int x __attribute__((packed))); int i; };
+int check_fp_off = __builtin_offsetof(struct S, fp);
+";
+    let target = Target::new(crate::target::Arch::X86_64, crate::target::Os::Linux);
+    let mut strings = StringTable::new();
+    let mut tokenizer = Tokenizer::new(src.as_bytes(), 0, &mut strings);
+    let tokens = tokenizer.tokenize();
+    let mut types = TypeTable::new(&target);
+    let mut symbols = SymbolTable::new();
+    let mut parser = Parser::new(&tokens, &strings, &mut symbols, &mut types, Vec::new());
+    let tu = parser.parse_translation_unit().expect("parse");
+
+    // 1. aligned(64) on struct cl must not leak into v4sf (_Alignof(v4sf) == 16).
+    let v4sf_id = strings.intern("v4sf");
+    let v4sf_sym = symbols.lookup(v4sf_id, Namespace::Ordinary).unwrap();
+    assert_eq!(types.align(v4sf_sym.typ).bytes(), 16);
+
+    // 2. int __attribute__((mode(DI))) m_a, m_b; applies mode(DI) to both.
+    let mb_id = strings.intern("m_b");
+    let mb_sym = symbols.lookup(mb_id, Namespace::Ordinary).unwrap();
+    assert_eq!(types.byte_size(mb_sym.typ).get(), 8);
+
+    // 3. packed on parameter inside struct S must not pack member fp.
+    let s_id = strings.intern("S");
+    let s_sym = symbols.lookup(s_id, Namespace::Tag).unwrap();
+    let fp_id = strings.intern("fp");
+    let fp_member = types
+        .composite(s_sym.typ)
+        .unwrap()
+        .members
+        .iter()
+        .find(|m| m.name == fp_id)
+        .unwrap();
+    assert_eq!(fp_member.offset.get(), 8);
+
+    // 4. cleanup(fn) and register __asm__("r10") survive statement-expression initializers.
+    let g_fn = tu
+        .items
+        .iter()
+        .find_map(|d| match d {
+            ExternalDecl::FunctionDef(f) if strings.get(f.name) == "g" => Some(f),
+            _ => None,
+        })
+        .expect("function g");
+    let Stmt::Block(items) = &g_fn.body else {
+        panic!("expected block body");
+    };
+    let mut saw_cleanup = false;
+    let mut saw_hard_reg = false;
+    for item in items {
+        if let BlockItem::Declaration(decl) = item {
+            for d in &decl.declarators {
+                let sym = symbols.get(d.symbol);
+                if strings.get(sym.name) == "x" {
+                    assert!(
+                        d.cleanup.is_some(),
+                        "cleanup attribute lost across statement-expression initializer"
+                    );
+                    saw_cleanup = true;
+                }
+                if strings.get(sym.name) == "a" {
+                    assert!(
+                        sym.hard_register.is_some(),
+                        "register __asm__ binding lost across statement-expression initializer"
+                    );
+                    saw_hard_reg = true;
+                }
+            }
+        }
+    }
+    assert!(saw_cleanup && saw_hard_reg);
 }

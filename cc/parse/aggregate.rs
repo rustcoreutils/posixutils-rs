@@ -777,6 +777,8 @@ impl Parser<'_> {
 
             // Parse member declaration
             let specs_start = self.pos;
+            // Clear any leftover attribute state from the previous member.
+            let _ = self.take_pending_decl_attrs();
             let member_specs = self.parse_declaration_specifiers(SpecContext::Member)?;
             // A member never takes another storage order from its own
             // declaration; the struct it is in decides.
@@ -800,6 +802,7 @@ impl Parser<'_> {
             // declaration's, and reaches every declarator in it:
             // `__attribute__((aligned(8))) int b, c;` aligns both.
             let specifier_align = self.take_member_align();
+            let member_spec_attrs = self.specifier_attrs();
 
             // C11 anonymous struct/union members: "struct { ... };" or "union { ... };"
             // These have no declarator name, just end with ';'
@@ -997,6 +1000,7 @@ impl Parser<'_> {
 
                 if self.is_special(b',') {
                     self.advance();
+                    self.begin_declarator(&member_spec_attrs);
                 } else {
                     break;
                 }

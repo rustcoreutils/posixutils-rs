@@ -1488,9 +1488,10 @@ fn test_inlining_va_arg_pack_len_keeps_the_pseudo_index() {
     let src = "extern inline __attribute__((always_inline, gnu_inline))\n\
                int count(int a, ...) { int k = a * 3; return __builtin_va_arg_pack_len() + k; }\n\
                int caller(int x) { int y = x + 1; return count(y, 1, 2, 3) + count(x) * 7 + y; }\n";
-    let mut module = linearize_source(src, &Target::host());
+    let target = Target::host();
+    let (mut module, types) = linearize_source_with_types(src, &target);
     let opt = crate::opt::Optimization::from_flag("2").unwrap();
-    crate::ir::inline::run(&mut module, opt);
+    crate::ir::inline::run(&mut module, &types, opt);
     let caller = module
         .functions
         .iter()
@@ -2126,11 +2127,53 @@ fn test_source_files_number_each_file_once() {
     ];
     let files = SourceFiles::from_stream_names(names.iter().map(|n| n.to_string()));
     assert_eq!(files.paths, ["t.c", "h.h", "g.h"]);
-    let numbered: Vec<Option<u32>> = (0..names.len() as u16 + 1)
+    let numbered: Vec<Option<u32>> = (0..names.len() as u32 + 1)
         .map(|s| files.file_of(s))
         .collect();
     assert_eq!(
         numbered,
         [Some(1), None, Some(2), None, Some(3), Some(2), None, None]
+    );
+}
+
+#[test]
+fn test_vla_pointer_to_pointer_sizeof_emits_multiply() {
+    let src = "unsigned long f(int n, int (**row)[n]) { return sizeof **row; }\n";
+    let module = linearize_source(src, &Target::host());
+    let insns = insns_of(&module, "f");
+    assert!(
+        insns.iter().any(|i| i.op == Opcode::Mul),
+        "sizeof **row on int (**row)[n] should multiply runtime extent n by sizeof(int), got: {:?}",
+        insns.iter().map(|i| i.op).collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn test_knr_float_with_prototype_does_not_narrow_from_double() {
+    let src = "\
+float with_proto(float a);
+float with_proto(a) float a; { return a; }
+float without_proto(a) float a; { return a; }
+float with_double_proto(double a);
+float with_double_proto(a) float a; { return a; }
+";
+    let module = linearize_source(src, &Target::host());
+    assert!(
+        !insns_of(&module, "with_proto")
+            .iter()
+            .any(|i| i.op == Opcode::FCvtF),
+        "prototyped K&R float parameter should arrive as float, not double"
+    );
+    assert!(
+        insns_of(&module, "without_proto")
+            .iter()
+            .any(|i| i.op == Opcode::FCvtF),
+        "unprototyped K&R float parameter should narrow from double"
+    );
+    assert!(
+        insns_of(&module, "with_double_proto")
+            .iter()
+            .any(|i| i.op == Opcode::FCvtF),
+        "K&R float parameter matching a double prototype should narrow from double"
     );
 }

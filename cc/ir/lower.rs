@@ -1109,4 +1109,80 @@ mod tests {
         assert_eq!(head.target, Some(PseudoId(3)));
         assert_eq!(head.src, written);
     }
+
+    /// An `asm goto` edge into a block with a phi must be split even when it
+    /// is the source's only outgoing edge and the target's only predecessor;
+    /// otherwise the phi copy would be inserted after the `asm goto` and never
+    /// execute when the jump is taken (IRCORE-1).
+    #[test]
+    fn asm_goto_single_edge_to_phi_is_split_before_copy() {
+        let target = crate::target::Target::host();
+        let types = crate::types::TypeTable::new(&target);
+        let int = types.int_id;
+        let mut f = Function::new("f", int);
+        f.add_pseudo(Pseudo::arg(PseudoId(0), 0));
+        f.add_pseudo(Pseudo::val(PseudoId(1), -1));
+        f.add_pseudo(Pseudo::reg(PseudoId(2), 2));
+        f.add_pseudo(Pseudo::reg(PseudoId(3), 3));
+        f.next_pseudo = 4;
+
+        let mut b0 = BasicBlock::new(BasicBlockId(0));
+        b0.add_insn(Instruction::new(Opcode::Entry));
+        let mut asm = Instruction::new(Opcode::Asm);
+        asm.extra_mut().asm_data = Some(Box::new(crate::ir::AsmData {
+            template: "jmp %l0".into(),
+            outputs: Vec::new(),
+            inputs: Vec::new(),
+            clobbers: Vec::new(),
+            goto_labels: vec![(BasicBlockId(1), "L".into())],
+        }));
+        b0.add_insn(asm);
+        let mut ps = Instruction::phi_source(PseudoId(2), PseudoId(0), int, Bits::new(32));
+        ps.phi_list = vec![(BasicBlockId(1), PseudoId(3))];
+        b0.add_insn(ps);
+        b0.add_insn(Instruction::ret(Some(PseudoId(1))));
+
+        let mut b1 = BasicBlock::new(BasicBlockId(1));
+        let mut phi = Instruction::phi(PseudoId(3), int, Bits::new(32));
+        phi.phi_list = vec![(BasicBlockId(0), PseudoId(2))];
+        b1.add_insn(phi);
+        b1.add_insn(Instruction::ret(Some(PseudoId(3))));
+
+        f.entry = BasicBlockId(0);
+        f.add_block(b0);
+        f.add_block(b1);
+        f.add_edge(BasicBlockId(0), BasicBlockId(1));
+        assert!(crate::ir::validate::validate_function(&f).is_ok());
+
+        lower_function(&mut f);
+
+        // `b0` must not contain the copy after `asm goto`: `asm goto` must now
+        // target a split edge block that executes the copy before branching to
+        // `b1`.
+        let b0 = f.get_block(BasicBlockId(0)).unwrap();
+        assert!(
+            !b0.insns.iter().any(|i| i.op == Opcode::Copy),
+            "phi copy must not remain after asm goto in b0"
+        );
+        let asm_target = b0
+            .insns
+            .iter()
+            .find(|i| i.op == Opcode::Asm)
+            .unwrap()
+            .extra()
+            .asm_data
+            .as_ref()
+            .unwrap()
+            .goto_labels[0]
+            .0;
+        assert_ne!(asm_target, BasicBlockId(1));
+        let split = f.get_block(asm_target).unwrap();
+        assert!(
+            split
+                .insns
+                .iter()
+                .any(|i| i.op == Opcode::Copy && i.target == Some(PseudoId(3))),
+            "split block must carry the phi copy"
+        );
+    }
 }

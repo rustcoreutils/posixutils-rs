@@ -46,10 +46,8 @@
 // loop reads 0 forever. When the backward walk reaches the load's own block,
 // all of it is scanned.
 //
-// **Volatility is not on the instruction.** A `Load` says nothing about
-// whether it is volatile; that lives on the `LocalVar` or on the
-// `GlobalDef`, so both the base and the access type are checked, and a name
-// this translation unit does not define is assumed to be everything.
+// Volatility is checked both on the instruction (`is_volatile_access`) and on
+// the underlying `LocalVar` / `GlobalDef` / access type via `is_ordinary_object`.
 //
 // The walk is `MemOracle`, and a load is only one of the things that asks
 // it: `libcall_fold` asks what a local array holds, a byte at a time, where
@@ -62,11 +60,10 @@ use super::escape::EscapeInfo;
 use super::memloc::{
     is_ordinary_object, is_same_access, may_alias, Access, AddrMap, MemLoc, ModuleInfo,
 };
-use super::{BasicBlockId, Function, Instruction, Opcode, PseudoId};
+use super::{Function, Instruction, Opcode, PseudoId};
 use crate::types::{TypeId, TypeTable};
 use crate::units::Bits;
-use std::cell::OnceCell;
-use std::collections::{HashMap, HashSet};
+use std::cell::{OnceCell, RefCell};
 
 /// How far up the dominator chain one load will look.
 const MAX_DOM_LEVELS: usize = 64;
@@ -165,8 +162,42 @@ struct Paths {
     /// for every use.
     access: Vec<Vec<Access>>,
     dom: DomTree,
-    preds: HashMap<BasicBlockId, Vec<BasicBlockId>>,
-    succs: HashMap<BasicBlockId, Vec<BasicBlockId>>,
+    /// Block-index adjacency lists (dense `0..blocks.len()`), avoiding
+    /// `HashMap`/`HashSet` lookups and successor clones per query (OPTM-3).
+    preds: Vec<Vec<usize>>,
+    succs: Vec<Vec<usize>>,
+    scratch: RefCell<ReachScratch>,
+}
+
+/// Reusable dense stamp buffers for [`MemOracle::no_clobber_between`].
+struct ReachScratch {
+    back_mark: Vec<u32>,
+    fwd_mark: Vec<u32>,
+    epoch: u32,
+    work: Vec<usize>,
+    region: Vec<usize>,
+}
+
+impl ReachScratch {
+    fn new(n: usize) -> Self {
+        Self {
+            back_mark: vec![0; n],
+            fwd_mark: vec![0; n],
+            epoch: 0,
+            work: Vec::new(),
+            region: Vec::new(),
+        }
+    }
+
+    fn next_epoch(&mut self) -> u32 {
+        self.epoch = self.epoch.wrapping_add(1);
+        if self.epoch == 0 {
+            self.back_mark.fill(0);
+            self.fwd_mark.fill(0);
+            self.epoch = 1;
+        }
+        self.epoch
+    }
 }
 
 impl<'a> MemOracle<'a> {
@@ -203,12 +234,33 @@ impl<'a> MemOracle<'a> {
                             .collect()
                     })
                     .collect();
+                let n = self.func.blocks.len();
+                let pred_map = self.func.predecessor_map();
+                let succ_map = self.func.successor_map();
+                let to_indices = |map: &std::collections::HashMap<
+                    super::BasicBlockId,
+                    Vec<super::BasicBlockId>,
+                >| {
+                    let mut out = vec![Vec::new(); n];
+                    for (bi, bb) in self.func.blocks.iter().enumerate() {
+                        if let Some(list) = map.get(&bb.id) {
+                            out[bi] = list
+                                .iter()
+                                .filter_map(|id| self.func.block_index(*id))
+                                .collect();
+                        }
+                    }
+                    out
+                };
+                let preds = to_indices(&pred_map);
+                let succs = to_indices(&succ_map);
                 Some(Paths {
                     esc,
                     access,
                     dom: domtree_build(self.func),
-                    preds: self.func.predecessor_map(),
-                    succs: self.func.successor_map(),
+                    preds,
+                    succs,
+                    scratch: RefCell::new(ReachScratch::new(n)),
                 })
             })
             .as_ref()
@@ -392,8 +444,6 @@ impl<'a> MemOracle<'a> {
         loc: &MemLoc,
     ) -> bool {
         let func = self.func;
-        let def_block = func.blocks[bc].id;
-        let load_block = func.blocks[bl].id;
 
         let scan = |bi: usize, from: usize, to: usize| -> bool {
             (from..to).all(|i| {
@@ -413,25 +463,46 @@ impl<'a> MemOracle<'a> {
         }
 
         // Every block that can be entered on the way from the definition to
-        // the load: forward-reachable from the definition's block *and*
-        // backward-reachable from the load's, neither through the definition.
-        //
-        // The intersection is what makes this right, not either half. A
-        // backward walk alone takes in blocks the definition never reaches;
-        // a forward walk alone runs off down every path that never reaches
-        // the load.
-        let Some(fwd) = reachable(&paths.succs, def_block, def_block) else {
-            return false;
+        // the load: backward-reachable from the load's block (avoiding `bc`),
+        // then forward-reachable from `bc` restricted to blocks marked by the
+        // backward walk. Every intermediate vertex on a `bc -> ... -> bl` path
+        // avoiding `bc` is backward-reachable from `bl` avoiding `bc`, so
+        // restricting the forward walk to `back_mark` computes the exact
+        // intersection without ever wandering past `bl` into the rest of a
+        // large function (OPTM-3).
+        let load_on_cycle = {
+            let mut scratch = paths.scratch.borrow_mut();
+            let epoch = scratch.next_epoch();
+            let ReachScratch {
+                back_mark,
+                fwd_mark,
+                work,
+                region,
+                ..
+            } = &mut *scratch;
+            if !mark_reachable(&paths.preds, bl, bc, None, back_mark, epoch, work, None) {
+                return false;
+            }
+            region.clear();
+            if !mark_reachable(
+                &paths.succs,
+                bc,
+                bc,
+                Some((back_mark, epoch)),
+                fwd_mark,
+                epoch,
+                work,
+                Some(region),
+            ) {
+                return false;
+            }
+            fwd_mark[bl] == epoch
         };
-        let Some(back) = reachable(&paths.preds, load_block, def_block) else {
-            return false;
-        };
-        let region: HashSet<BasicBlockId> = fwd.intersection(&back).copied().collect();
 
         // A cycle through the load's block that avoids the definition puts
         // that block in the region, and then the instructions *after* the
         // load run before its next execution.
-        let load_end = if region.contains(&load_block) {
+        let load_end = if load_on_cycle {
             func.blocks[bl].insns.len()
         } else {
             il
@@ -439,10 +510,13 @@ impl<'a> MemOracle<'a> {
         if !scan(bc, ic + 1, func.blocks[bc].insns.len()) || !scan(bl, 0, load_end) {
             return false;
         }
-        region.iter().filter(|b| **b != load_block).all(|b| {
-            func.block_index(*b)
-                .is_some_and(|bi| scan(bi, 0, func.blocks[bi].insns.len()))
-        })
+        let scratch = paths.scratch.borrow();
+        scratch
+            .region
+            .iter()
+            .copied()
+            .filter(|&bi| bi != bl)
+            .all(|bi| scan(bi, 0, func.blocks[bi].insns.len()))
     }
 }
 
@@ -523,38 +597,53 @@ fn byte_of(c: i128, width: u32, at: u32, little_endian: bool) -> Option<u8> {
     Some((c >> (8 * shift)) as u8)
 }
 
-/// Every block with an edge path of length at least one from `seed` that
-/// does not pass through `barrier`, which is never in the result.
-///
-/// Length *at least one* is deliberate: `seed` itself is in the result only
-/// when it lies on a cycle, which is exactly the question a load's block
-/// asks.
-fn reachable(
-    edges: &HashMap<BasicBlockId, Vec<BasicBlockId>>,
-    seed: BasicBlockId,
-    barrier: BasicBlockId,
-) -> Option<HashSet<BasicBlockId>> {
-    let mut seen: HashSet<BasicBlockId> = HashSet::new();
-    let mut work: Vec<BasicBlockId> = edges.get(&seed).cloned().unwrap_or_default();
+/// Mark every block index reachable by an edge path of length at least one
+/// from `seed` without passing through `barrier`, optionally restricted to
+/// blocks stamped by `restrict`. Returns `false` if the walk exceeds
+/// [`MAX_REGION_BLOCKS`].
+#[allow(clippy::too_many_arguments)]
+fn mark_reachable(
+    edges: &[Vec<usize>],
+    seed: usize,
+    barrier: usize,
+    restrict: Option<(&[u32], u32)>,
+    mark: &mut [u32],
+    epoch: u32,
+    work: &mut Vec<usize>,
+    mut out: Option<&mut Vec<usize>>,
+) -> bool {
+    work.clear();
+    work.extend_from_slice(&edges[seed]);
     let mut budget = MAX_REGION_BLOCKS;
     while let Some(b) = work.pop() {
         if budget == 0 {
-            return None;
+            return false;
         }
         budget -= 1;
-        if b == barrier || !seen.insert(b) {
+        if b == barrier || mark[b] == epoch {
             continue;
         }
-        work.extend(edges.get(&b).cloned().unwrap_or_default());
+        if let Some((rmark, repoch)) = restrict {
+            if rmark[b] != repoch {
+                continue;
+            }
+        }
+        mark[b] = epoch;
+        if let Some(ref mut list) = out {
+            list.push(b);
+        }
+        work.extend_from_slice(&edges[b]);
     }
-    Some(seen)
+    true
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::ir::memloc::{MemBase, ModuleInfo};
-    use crate::ir::{BasicBlock, FenceScope, MemoryOrder, Module, Pseudo, PseudoKind};
+    use crate::ir::{
+        BasicBlock, BasicBlockId, FenceScope, MemoryOrder, Module, Pseudo, PseudoKind,
+    };
     use crate::target::Target;
 
     fn host_types() -> TypeTable {
@@ -1325,23 +1414,36 @@ mod tests {
     /// A block is reachable from itself only along a cycle.
     #[test]
     fn loadfwd_reachability_is_at_least_one_edge() {
-        let mut succs: HashMap<BasicBlockId, Vec<BasicBlockId>> = HashMap::new();
-        succs.insert(BasicBlockId(0), vec![BasicBlockId(1)]);
-        succs.insert(BasicBlockId(1), vec![BasicBlockId(2)]);
+        let mut succs = vec![vec![1], vec![2], vec![]];
+        let run = |edges: &[Vec<usize>], seed: usize, barrier: usize| {
+            let mut mark = vec![0u32; edges.len()];
+            let mut work = Vec::new();
+            let mut out = Vec::new();
+            assert!(mark_reachable(
+                edges,
+                seed,
+                barrier,
+                None,
+                &mut mark,
+                1,
+                &mut work,
+                Some(&mut out)
+            ));
+            out
+        };
         // A block not on a cycle is not reachable from itself.
-        let none = BasicBlockId(99);
-        assert_eq!(
-            reachable(&succs, BasicBlockId(0), none),
-            Some([BasicBlockId(1), BasicBlockId(2)].into_iter().collect())
-        );
+        let none = 99;
+        let mut r = run(&succs, 0, none);
+        r.sort_unstable();
+        assert_eq!(r, vec![1, 2]);
         // With a back edge it is.
-        succs.insert(BasicBlockId(2), vec![BasicBlockId(1)]);
-        let r = reachable(&succs, BasicBlockId(1), none).unwrap();
-        assert!(r.contains(&BasicBlockId(1)), "a cycle reaches its own head");
+        succs[2] = vec![1];
+        let r = run(&succs, 1, none);
+        assert!(r.contains(&1), "a cycle reaches its own head");
         // But not through the barrier, which is never reached either.
-        let r = reachable(&succs, BasicBlockId(1), BasicBlockId(2)).unwrap();
+        let r = run(&succs, 1, 2);
         assert!(r.is_empty(), "{r:?}");
-        let r = reachable(&succs, BasicBlockId(0), BasicBlockId(1)).unwrap();
+        let r = run(&succs, 0, 1);
         assert!(r.is_empty(), "{r:?}");
     }
 
@@ -1554,5 +1656,50 @@ mod tests {
             let op = b.op(0, 3);
             assert_eq!(op == Opcode::Load, !forwarded, "{lane:?}: {op:?}");
         }
+    }
+
+    /// A store-to-load pair two blocks apart at the top of a function with
+    /// more than 4096 trailing blocks must still forward, because the forward
+    /// walk is restricted to blocks backward-reachable from the load (OPTM-3).
+    #[test]
+    fn loadfwd_does_not_hit_budget_from_trailing_blocks() {
+        let mut b = Build::new();
+        let i32t = b.types.int_id;
+        let v = b.konst(42);
+        b.f.add_pseudo(Pseudo::arg(PseudoId(50), 0));
+        // Block 0: store a = 42; cbr arg, 1, 2
+        b.block(
+            0,
+            vec![
+                entry(),
+                Instruction::sym_addr(PseudoId(10), PseudoId(0), i32t),
+                Instruction::store(v, PseudoId(10), 0, i32t, Bits::new(32)),
+                Instruction::cbr(PseudoId(50), BasicBlockId(1), BasicBlockId(2)),
+            ],
+            vec![1, 2],
+        );
+        // Block 1: pure branch -> 2
+        b.block(1, vec![Instruction::br(BasicBlockId(2))], vec![2]);
+        // Block 2: load a; br 3
+        b.block(
+            2,
+            vec![
+                Instruction::load(PseudoId(20), PseudoId(10), 0, i32t, Bits::new(32)),
+                Instruction::br(BasicBlockId(3)),
+            ],
+            vec![3],
+        );
+        // 5000 trailing blocks after the load (exceeding MAX_REGION_BLOCKS=4096).
+        for id in 3..5003u32 {
+            let next = id + 1;
+            b.block(id, vec![Instruction::br(BasicBlockId(next))], vec![next]);
+        }
+        b.block(5003, vec![ret()], vec![]);
+
+        assert!(
+            b.run(),
+            "load in block 2 should forward despite 5000 trailing blocks"
+        );
+        assert_eq!(b.op(2, 0), Opcode::Copy);
     }
 }

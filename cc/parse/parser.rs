@@ -158,6 +158,9 @@ pub(crate) struct ParsedDeclarator {
     /// parentheses. An array suffix on one is the declared object's own,
     /// whose `[static]` and qualifiers a parameter may carry.
     pub(crate) plain_name: bool,
+    /// Qualifiers written inside the outermost `[...]` of an array parameter
+    /// declarator (C17 6.7.6.3p7), transferred onto the adjusted pointer type.
+    pub(crate) param_array_quals: TypeModifiers,
 }
 
 // Parser
@@ -416,7 +419,16 @@ pub struct Parser<'a> {
     pub(super) local_labels: Vec<Vec<(StringId, u32)>>,
     /// The number the next `__label__` declaration takes.
     pub(super) next_local_label: u32,
+    /// Current recursive nesting depth (expressions, statements, initializer
+    /// lists, grouped declarators), capped to diagnose hostile inputs cleanly
+    /// instead of overflowing the compiler thread stack.
+    pub(super) nesting_depth: u32,
 }
+
+// Allow 10,000+ nested parentheses (GCC torture compile/limits-exprparen) on
+// the 256 MiB compiler thread stack (even in unoptimized debug builds) while
+// rejecting unbounded recursion cleanly.
+pub(super) const MAX_NESTING_DEPTH: u32 = 10_240;
 
 impl<'a> Parser<'a> {
     /// Create a new parser with a symbol table and type table.
@@ -482,6 +494,7 @@ impl<'a> Parser<'a> {
             switch_depth: 0,
             local_labels: Vec::new(),
             next_local_label: 0,
+            nesting_depth: 0,
             pack_current: None,
             pack_stack: Vec::new(),
             storage_order_current: StorageOrderPragma::Default,
@@ -489,6 +502,34 @@ impl<'a> Parser<'a> {
         };
         parser.declare_target_types();
         parser
+    }
+
+    /// Run `f` under the parser's recursion depth guard, returning a clean
+    /// diagnostic error if nesting exceeds `MAX_NESTING_DEPTH`.
+    pub(super) fn with_nesting_guard<T>(
+        &mut self,
+        pos: Position,
+        f: impl FnOnce(&mut Self) -> ParseResult<T>,
+    ) -> ParseResult<T> {
+        if self.nesting_depth >= MAX_NESTING_DEPTH {
+            return Err(ParseError::new(
+                gettext("nesting depth limit exceeded"),
+                pos,
+            ));
+        }
+        self.nesting_depth += 1;
+        let res = f(self);
+        self.nesting_depth -= 1;
+        res
+    }
+
+    /// Restore symbol-table and local-label scope depths to a saved snapshot
+    /// after catching a `ParseError` during recovery.
+    pub(super) fn restore_scope_depths(&mut self, sym_depth: u32, label_depth: usize) {
+        while self.symbols.depth() > sym_depth {
+            self.symbols.leave_scope();
+        }
+        self.local_labels.truncate(label_depth);
     }
 
     /// Evaluate library builtins as the command line says: whether the
@@ -790,12 +831,10 @@ impl<'a> Parser<'a> {
         }
 
         // Another declarator: C17 6.7.6's direct-declarator is
-        // `( declarator )` recursively, so `int ((q));` and `int (((*h)));`
-        // are as legal as one level, and 5.2.4.1 requires 63 of them. This
-        // costs no ambiguity: after the `(` of a declarator the only other
-        // continuations are `)`, `...`, a declaration specifier, or a K&R
-        // identifier, and a parameter list can never begin with `(`.
-        if self.is_special(b'(') {
+        // `( declarator )` recursively, and 6.7.7's direct-abstract-declarator
+        // is `( abstract-declarator )`, which may begin with `[` as in
+        // `int ([4])`. A parameter list can never begin with `(` or `[`.
+        if self.is_special(b'(') || self.is_special(b'[') {
             return true;
         }
 
@@ -925,6 +964,7 @@ impl Parser<'_> {
         name: StringId,
         typ: TypeId,
         has_linkage: bool,
+        form: super::declaration::Redeclared,
     ) -> TypeId {
         if !has_linkage {
             return typ;
@@ -937,7 +977,7 @@ impl Parser<'_> {
             return typ;
         }
         let prior = prior.typ;
-        if !self.types.types_compatible(typ, prior) {
+        if !self.redeclaration_compatible(prior, typ, form) {
             return typ;
         }
         self.types.composite_type(typ, prior)

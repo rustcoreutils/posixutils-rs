@@ -1482,9 +1482,11 @@ impl EmitAsm for Aarch64Inst {
             }
 
             // Floating-Point
-            Aarch64Inst::FmovReg { size, src, dst } => Self::emit_fmov_reg(size, src, dst, out),
+            Aarch64Inst::FmovReg { size, src, dst } => {
+                Self::emit_fmov_reg(size, src, dst, target, out)
+            }
             Aarch64Inst::FmovFromGp { size, src, dst } => {
-                Self::emit_fmov_from_gp(size, src, dst, out)
+                Self::emit_fmov_from_gp(size, src, dst, target, out)
             }
             Aarch64Inst::InsGpToVecD { lane, src, dst } => {
                 let _ = writeln!(
@@ -1505,7 +1507,9 @@ impl EmitAsm for Aarch64Inst {
                 );
             }
 
-            Aarch64Inst::FmovToGp { size, src, dst } => Self::emit_fmov_to_gp(size, src, dst, out),
+            Aarch64Inst::FmovToGp { size, src, dst } => {
+                Self::emit_fmov_to_gp(size, src, dst, target, out)
+            }
             Aarch64Inst::LdrFp { size, addr, dst } => Self::emit_ldr_fp(size, addr, dst, out),
             Aarch64Inst::StrFp { size, src, addr } => {
                 let name = match size {
@@ -2261,11 +2265,16 @@ impl Aarch64Inst {
     }
 
     // Floating-Point
-    fn emit_fmov_reg(size: &FpSize, src: &VReg, dst: &VReg, out: &mut String) {
+    fn emit_fmov_reg(size: &FpSize, src: &VReg, dst: &VReg, target: &Target, out: &mut String) {
         // `fmov` has no 128-bit form. A whole-register copy is the
         // vector move, which is what gcc emits for `long double`.
         if *size == FpSize::Quad {
             let _ = writeln!(out, "    mov {}.16b, {}.16b", dst.name_v(), src.name_v());
+            return;
+        }
+        // `fmov hD, hS` requires FEAT_FP16; `mov hD, vS.h[0]` is ARMv8.0.
+        if *size == FpSize::Half && !target.aarch64_isa.fp16 {
+            let _ = writeln!(out, "    mov {}, {}.h[0]", dst.name_h(), src.name_v());
             return;
         }
         let name = match size {
@@ -2278,7 +2287,13 @@ impl Aarch64Inst {
         let _ = writeln!(out, "    fmov {}, {}", name.1, name.0);
     }
 
-    fn emit_fmov_from_gp(size: &FpSize, src: &Reg, dst: &VReg, out: &mut String) {
+    fn emit_fmov_from_gp(size: &FpSize, src: &Reg, dst: &VReg, target: &Target, out: &mut String) {
+        // `fmov hD, wS` requires FEAT_FP16; `fmov sD, wS` is ARMv8.0 and places
+        // the low 16 bits into `hD`.
+        if *size == FpSize::Half && !target.aarch64_isa.fp16 {
+            let _ = writeln!(out, "    fmov {}, {}", dst.name_s(), src.name32());
+            return;
+        }
         let fp_name = match size {
             FpSize::Half => dst.name_h(),
             FpSize::Single => dst.name_s(),
@@ -2296,7 +2311,13 @@ impl Aarch64Inst {
         let _ = writeln!(out, "    fmov {}, {}", fp_name, gp_name);
     }
 
-    fn emit_fmov_to_gp(size: &FpSize, src: &VReg, dst: &Reg, out: &mut String) {
+    fn emit_fmov_to_gp(size: &FpSize, src: &VReg, dst: &Reg, target: &Target, out: &mut String) {
+        // `fmov wD, hS` requires FEAT_FP16; `umov wD, vS.h[0]` is ARMv8.0 and
+        // zero-extends the low 16-bit lane cleanly.
+        if *size == FpSize::Half && !target.aarch64_isa.fp16 {
+            let _ = writeln!(out, "    umov {}, {}.h[0]", dst.name32(), src.name_v());
+            return;
+        }
         let fp_name = match size {
             FpSize::Half => src.name_h(),
             FpSize::Single => src.name_s(),

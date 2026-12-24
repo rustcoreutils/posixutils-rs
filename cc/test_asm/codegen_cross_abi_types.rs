@@ -246,32 +246,49 @@ fn codegen_aarch64_long_double_complex_compiles() {
     );
 }
 
-/// `_Float16` is lowered to native half-precision instructions, which are an
-/// ARMv8.2-A extension. Without a `.arch` directive declaring it, GNU as
-/// rejects every one of them ("selected processor does not support `fmov
-/// h17,h0'"), so any translation unit touching `_Float16` failed to assemble on
-/// aarch64 Linux. Apple's assembler enables fp16 for its own targets, which is
-/// why macOS never saw it.
+/// `_Float16` on AArch64 follows the target ISA: baseline ELF (`armv8-a`)
+/// emits `.arch armv8-a` and widens through `float` via ARMv8.0 `fcvt`;
+/// `-march=armv8-a+fp16` declares `.arch armv8-a+fp16` and emits native
+/// half-precision instructions; Mach-O (Apple Silicon) emits no `.arch` and
+/// uses native half-precision instructions.
 #[test]
 fn codegen_aarch64_declares_fp16_for_elf() {
     let src = "_Float16 add(_Float16 a, _Float16 b) { return a + b; }";
 
-    let elf = super::asm_probe::asm_for("fp16_elf", "aarch64-unknown-linux-gnu", src);
+    let elf_base = super::asm_probe::asm_for("fp16_elf_v80", "aarch64-unknown-linux-gnu", src);
     assert!(
-        elf.contains(".arch") && elf.contains("fp16"),
-        "an ELF aarch64 file using _Float16 must declare the fp16 extension:\n{elf}"
+        elf_base.contains(".arch armv8-a\n"),
+        "baseline ELF aarch64 must emit .arch armv8-a:\n{elf_base}"
     );
-    // The instructions the directive exists for.
     assert!(
-        elf.contains("fmov h") || elf.contains("fadd h"),
-        "expected native half-precision instructions:\n{elf}"
+        elf_base.contains("fcvt") && !elf_base.contains("fadd h"),
+        "baseline ARMv8.0 must compute _Float16 via fcvt/float, not FEAT_FP16:\n{elf_base}"
     );
 
-    // Mach-O has no .arch directive.
+    let elf_fp16 = super::asm_probe::asm_for_with(
+        "fp16_elf_fp16",
+        "aarch64-unknown-linux-gnu",
+        src,
+        &["-march=armv8-a+fp16"],
+    );
+    assert!(
+        elf_fp16.contains(".arch armv8-a+fp16"),
+        "ELF aarch64 with +fp16 must declare the fp16 extension:\n{elf_fp16}"
+    );
+    assert!(
+        elf_fp16.contains("fadd h"),
+        "expected native half-precision fadd under +fp16:\n{elf_fp16}"
+    );
+
+    // Mach-O has no .arch directive and enables FEAT_FP16 by default.
     let macho = super::asm_probe::asm_for("fp16_macho", "aarch64-apple-darwin", src);
     assert!(
         !macho.contains(".arch"),
         "Mach-O does not use .arch:\n{macho}"
+    );
+    assert!(
+        macho.contains("fadd h"),
+        "Darwin arm64 uses native half-precision fadd:\n{macho}"
     );
 }
 
@@ -828,7 +845,7 @@ struct D2 mkd2(void) { struct D2 r; r.a = 1.5; r.b = 2.5; return r; }
     // through it as though it held an address.
     let mk = body_of(&asm, "mkh2");
     assert!(
-        mk.contains("lsr") && mk.contains("fmov h0,"),
+        mk.contains("lsr") && (mk.contains("fmov h0,") || mk.contains("fmov s0,")),
         "a four-byte half HFA is unpacked from its register:\n{mk}"
     );
     assert!(

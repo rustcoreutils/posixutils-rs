@@ -707,47 +707,382 @@ impl BranchProtectionError {
     }
 }
 
-/// Whether the aarch64 architecture the machine `flags` select has BTI,
-/// which arrived in armv8.5-a: gcc 13's `__ARM_FEATURE_BTI`. The last
-/// `-march=` decides, and without one the last `-mcpu=`, read as the
-/// architecture of each CPU gcc 13 knows to have it. A `+feature` suffix
-/// leaves the answer alone; gcc has no `+bti` modifier.
-pub fn aarch64_arch_has_bti(flags: &[String]) -> bool {
-    const BTI_ARCHES: &[&str] = &[
-        "armv8.5-a",
-        "armv8.6-a",
-        "armv8.7-a",
-        "armv8.8-a",
-        "armv9-a",
-        "armv9.1-a",
-        "armv9.2-a",
-        "armv9.3-a",
-    ];
-    const BTI_CPUS: &[&str] = &[
-        "ampere1",
-        "ampere1a",
-        "cortex-a510",
-        "cortex-a710",
-        "cortex-a715",
-        "cortex-x2",
-        "cortex-x3",
-        "neoverse-n2",
-        "cobalt-100",
-        "neoverse-v2",
-        "grace",
-        "demeter",
-    ];
-    let last = |prefix: &str| {
-        flags
-            .iter()
-            .rev()
-            .find_map(|f| f.strip_prefix(prefix))
-            .map(|v| v.split('+').next().unwrap_or(v))
-    };
-    match last("-march=") {
-        Some(arch) => BTI_ARCHES.contains(&arch),
-        None => last("-mcpu=").is_some_and(|cpu| BTI_CPUS.contains(&cpu)),
+/// AArch64 target ISA model, parallel to [`X86Isa`].
+///
+/// Single source of truth for the ELF `.arch` directive, the
+/// `__ARM_FEATURE_*` predefined macros, BTI availability, and `_Float16`
+/// codegen (inline `fcvt` through `float` on ARMv8.0 vs native FEAT_FP16
+/// arithmetic when `+fp16` is enabled).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Aarch64Isa {
+    /// Base architecture level (e.g. `"armv8-a"`, `"armv8.2-a"`, `"armv9-a"`).
+    pub arch_level: &'static str,
+    pub crc: bool,
+    pub lse: bool,
+    pub rdma: bool,
+    pub fp16: bool,
+    pub rcpc: bool,
+    pub fcma: bool,
+    pub jscvt: bool,
+    pub pauth: bool,
+    pub dotprod: bool,
+    pub bti: bool,
+    pub frint: bool,
+    pub rng: bool,
+    pub aes: bool,
+    pub sha2: bool,
+    pub sha3: bool,
+    pub sm4: bool,
+    pub sve: bool,
+    pub sve2: bool,
+    /// Additional `+ext` / `+noext` modifiers from `-march=` / `-mcpu=` beyond
+    /// the named flags above, forwarded to `.arch` so inline asm can use them.
+    pub extra_exts: Vec<String>,
+}
+
+impl Default for Aarch64Isa {
+    fn default() -> Self {
+        Self::from_arch_level("armv8-a")
     }
+}
+
+impl Aarch64Isa {
+    /// Default AArch64 ISA for `os`: strict ARMv8.0 (`armv8-a`) on ELF/BSD,
+    /// and ARMv8.5-A with FEAT_FP16 on Apple Silicon (`Os::MacOS`).
+    pub fn default_for_os(os: Os) -> Self {
+        if os == Os::MacOS {
+            let mut isa = Self::from_arch_level("armv8.5-a");
+            isa.fp16 = true;
+            isa.aes = true;
+            isa.sha2 = true;
+            isa.bti = false;
+            isa
+        } else {
+            Self::default()
+        }
+    }
+
+    fn from_arch_level(level: &'static str) -> Self {
+        let mut isa = Self {
+            arch_level: level,
+            crc: false,
+            lse: false,
+            rdma: false,
+            fp16: false,
+            rcpc: false,
+            fcma: false,
+            jscvt: false,
+            pauth: false,
+            dotprod: false,
+            bti: false,
+            frint: false,
+            rng: false,
+            aes: false,
+            sha2: false,
+            sha3: false,
+            sm4: false,
+            sve: false,
+            sve2: false,
+            extra_exts: Vec::new(),
+        };
+        let v8_minor: Option<u8> = match level {
+            "armv8-a" | "armv8-r" => Some(0),
+            "armv8.1-a" => Some(1),
+            "armv8.2-a" => Some(2),
+            "armv8.3-a" => Some(3),
+            "armv8.4-a" => Some(4),
+            "armv8.5-a" => Some(5),
+            "armv8.6-a" => Some(6),
+            "armv8.7-a" => Some(7),
+            "armv8.8-a" => Some(8),
+            "armv8.9-a" => Some(9),
+            _ => None,
+        };
+        let is_v9 = level.starts_with("armv9");
+        let rank = if is_v9 { 10 } else { v8_minor.unwrap_or(0) };
+        if rank >= 1 {
+            isa.crc = true;
+            isa.lse = true;
+            isa.rdma = true;
+        }
+        if rank >= 3 {
+            isa.rcpc = true;
+            isa.fcma = true;
+            isa.jscvt = true;
+            isa.pauth = true;
+        }
+        if rank >= 4 {
+            isa.dotprod = true;
+        }
+        if rank >= 5 {
+            isa.bti = true;
+            isa.frint = true;
+        }
+        if is_v9 {
+            isa.sve = true;
+            isa.sve2 = true;
+        }
+        isa
+    }
+
+    fn known_arch_level(name: &str) -> Option<&'static str> {
+        const ARCHES: &[&str] = &[
+            "armv8-a",
+            "armv8.1-a",
+            "armv8.2-a",
+            "armv8.3-a",
+            "armv8.4-a",
+            "armv8.5-a",
+            "armv8.6-a",
+            "armv8.7-a",
+            "armv8.8-a",
+            "armv8.9-a",
+            "armv8-r",
+            "armv9-a",
+            "armv9.1-a",
+            "armv9.2-a",
+            "armv9.3-a",
+            "armv9.4-a",
+            "armv9.5-a",
+        ];
+        ARCHES.iter().copied().find(|&a| a == name)
+    }
+
+    fn from_cpu(cpu: &str, os: Os) -> Self {
+        match cpu {
+            "cortex-a34" | "cortex-a35" | "cortex-a53" | "cortex-a57" | "cortex-a72"
+            | "cortex-a73" => {
+                let mut isa = Self::from_arch_level("armv8-a");
+                isa.crc = true;
+                isa
+            }
+            "cortex-a55" | "cortex-a65" | "cortex-a65ae" | "cortex-a75" | "cortex-a76"
+            | "cortex-a76ae" | "cortex-a77" | "cortex-a78" | "cortex-a78ae" | "cortex-a78c"
+            | "neoverse-e1" | "neoverse-n1" | "thunderx2t99" | "a64fx" | "tsv110" => {
+                let mut isa = Self::from_arch_level("armv8.2-a");
+                isa.fp16 = true;
+                isa.rcpc = true;
+                isa.dotprod = true;
+                isa
+            }
+            "neoverse-v1" | "zeus" => {
+                let mut isa = Self::from_arch_level("armv8.4-a");
+                isa.fp16 = true;
+                isa.sve = true;
+                isa
+            }
+            "ampere1" | "ampere1a" | "apple-m1" | "apple-m2" | "apple-m3" | "apple-m4"
+            | "apple-a14" | "apple-a15" | "apple-a16" | "apple-a17" => {
+                let mut isa = Self::from_arch_level("armv8.5-a");
+                isa.fp16 = true;
+                isa.aes = true;
+                isa.sha2 = true;
+                isa
+            }
+            "cortex-a510" | "cortex-a520" | "cortex-a710" | "cortex-a715" | "cortex-a720"
+            | "cortex-x2" | "cortex-x3" | "cortex-x4" | "neoverse-n2" | "neoverse-v2"
+            | "cobalt-100" | "grace" | "demeter" => {
+                let mut isa = Self::from_arch_level("armv9-a");
+                isa.fp16 = true;
+                isa
+            }
+            _ => Self::default_for_os(os),
+        }
+    }
+
+    fn apply_modifier(&mut self, ext: &str) {
+        let (enable, base) = match ext.strip_prefix("no") {
+            Some(rest) => (false, rest),
+            None => (true, ext),
+        };
+        match base {
+            "crc" => self.crc = enable,
+            "lse" => self.lse = enable,
+            "rdma" => self.rdma = enable,
+            "fp16" | "fullfp16" | "fp16fml" => self.fp16 = enable,
+            "rcpc" => self.rcpc = enable,
+            "fcma" => self.fcma = enable,
+            "jscvt" => self.jscvt = enable,
+            "pauth" => self.pauth = enable,
+            "dotprod" => self.dotprod = enable,
+            "rng" => self.rng = enable,
+            "crypto" => {
+                self.aes = enable;
+                self.sha2 = enable;
+            }
+            "aes" => self.aes = enable,
+            "sha2" => self.sha2 = enable,
+            "sha3" => self.sha3 = enable,
+            "sm4" => self.sm4 = enable,
+            "sve" => self.sve = enable,
+            "sve2" => {
+                self.sve2 = enable;
+                if enable {
+                    self.sve = true;
+                }
+            }
+            "bti" | "" => {}
+            _ => {
+                self.extra_exts.push(ext.to_string());
+            }
+        }
+    }
+
+    /// Build the AArch64 ISA from driver `-m` flags, following GCC's precedence:
+    /// the last `-march=` decides, or without one the last `-mcpu=`.
+    pub fn from_flags(os: Os, flags: &[String]) -> Self {
+        let last = |prefix: &str| flags.iter().rev().find_map(|f| f.strip_prefix(prefix));
+        let (mut isa, mods) = if let Some(val) = last("-march=") {
+            let mut parts = val.split('+');
+            let base = parts.next().unwrap_or("");
+            let isa = match Self::known_arch_level(base) {
+                Some(level) => Self::from_arch_level(level),
+                None => Self::default_for_os(os),
+            };
+            (isa, parts.collect::<Vec<_>>())
+        } else if let Some(val) = last("-mcpu=") {
+            let mut parts = val.split('+');
+            let base = parts.next().unwrap_or("");
+            (Self::from_cpu(base, os), parts.collect::<Vec<_>>())
+        } else {
+            return Self::default_for_os(os);
+        };
+        for m in mods {
+            isa.apply_modifier(m);
+        }
+        isa
+    }
+
+    /// The ELF `.arch` directive matching this ISA so inline asm and emitted
+    /// instructions agree with `-march=` / `-mcpu=`.
+    pub fn asm_arch_directive(&self) -> String {
+        let mut s = format!(".arch {}", self.arch_level);
+        let is_v80 = matches!(self.arch_level, "armv8-a" | "armv8-r");
+        let is_v9 = self.arch_level.starts_with("armv9");
+        if self.crc {
+            s.push_str("+crc");
+        }
+        if self.lse && is_v80 {
+            s.push_str("+lse");
+        }
+        if self.fp16 {
+            s.push_str("+fp16");
+        }
+        if self.rcpc && matches!(self.arch_level, "armv8-a" | "armv8.1-a" | "armv8.2-a") {
+            s.push_str("+rcpc");
+        }
+        if self.dotprod
+            && matches!(
+                self.arch_level,
+                "armv8-a" | "armv8.1-a" | "armv8.2-a" | "armv8.3-a"
+            )
+        {
+            s.push_str("+dotprod");
+        }
+        if self.rng {
+            s.push_str("+rng");
+        }
+        if self.aes && self.sha2 {
+            s.push_str("+crypto");
+        } else {
+            if self.aes {
+                s.push_str("+aes");
+            }
+            if self.sha2 {
+                s.push_str("+sha2");
+            }
+        }
+        if self.sha3 {
+            s.push_str("+sha3");
+        }
+        if self.sm4 {
+            s.push_str("+sm4");
+        }
+        if self.sve && !is_v9 {
+            s.push_str("+sve");
+        }
+        if self.sve2 && !is_v9 {
+            s.push_str("+sve2");
+        }
+        for ext in &self.extra_exts {
+            s.push('+');
+            s.push_str(ext);
+        }
+        s
+    }
+
+    /// Feature-test macros corresponding to this AArch64 ISA (`__ARM_FEATURE_*`).
+    pub fn feature_macros(&self) -> Vec<(&'static str, Option<&'static str>)> {
+        let mut macros = vec![
+            ("__ARM_FEATURE_IDIV", Some("1")),
+            ("__ARM_FEATURE_NUMERIC_MAXMIN", Some("1")),
+        ];
+        if self.crc {
+            macros.push(("__ARM_FEATURE_CRC32", Some("1")));
+        }
+        if self.lse {
+            macros.push(("__ARM_FEATURE_ATOMICS", Some("1")));
+        }
+        if self.rdma {
+            macros.push(("__ARM_FEATURE_QRDMX", Some("1")));
+        }
+        if self.fp16 {
+            macros.push(("__ARM_FEATURE_FP16_SCALAR_ARITHMETIC", Some("1")));
+            macros.push(("__ARM_FEATURE_FP16_VECTOR_ARITHMETIC", Some("1")));
+        }
+        if self.rcpc {
+            macros.push(("__ARM_FEATURE_RCPC", Some("1")));
+        }
+        if self.fcma {
+            macros.push(("__ARM_FEATURE_COMPLEX", Some("1")));
+        }
+        if self.jscvt {
+            macros.push(("__ARM_FEATURE_JCVT", Some("1")));
+        }
+        if self.pauth {
+            macros.push(("__ARM_FEATURE_PAUTH", Some("1")));
+        }
+        if self.dotprod {
+            macros.push(("__ARM_FEATURE_DOTPROD", Some("1")));
+        }
+        if self.bti {
+            macros.push(("__ARM_FEATURE_BTI", Some("1")));
+        }
+        if self.frint {
+            macros.push(("__ARM_FEATURE_FRINT", Some("1")));
+        }
+        if self.rng {
+            macros.push(("__ARM_FEATURE_RNG", Some("1")));
+        }
+        if self.aes && self.sha2 {
+            macros.push(("__ARM_FEATURE_CRYPTO", Some("1")));
+        }
+        if self.aes {
+            macros.push(("__ARM_FEATURE_AES", Some("1")));
+        }
+        if self.sha2 {
+            macros.push(("__ARM_FEATURE_SHA2", Some("1")));
+        }
+        if self.sha3 {
+            macros.push(("__ARM_FEATURE_SHA3", Some("1")));
+        }
+        if self.sm4 {
+            macros.push(("__ARM_FEATURE_SM4", Some("1")));
+        }
+        if self.sve {
+            macros.push(("__ARM_FEATURE_SVE", Some("1")));
+        }
+        if self.sve2 {
+            macros.push(("__ARM_FEATURE_SVE2", Some("1")));
+        }
+        macros
+    }
+}
+
+/// Whether the aarch64 architecture the machine `flags` select has BTI,
+/// which arrived in armv8.5-a: gcc 13's `__ARM_FEATURE_BTI`.
+pub fn aarch64_arch_has_bti(flags: &[String]) -> bool {
+    Aarch64Isa::from_flags(Os::Linux, flags).bti
 }
 
 /// How `pac-ret` signs return addresses.
@@ -2135,9 +2470,8 @@ pub struct Target {
     pub x86_isa: X86Isa,
     /// aarch64's `-mbranch-protection=`; none for any other target.
     pub branch_protection: BranchProtection,
-    /// aarch64: whether the architecture `-march=` or `-mcpu=` selects has
-    /// BTI ([`aarch64_arch_has_bti`]), whatever `branch_protection` asks.
-    pub arch_has_bti: bool,
+    /// aarch64: ISA model selected by `-march=` / `-mcpu=` (or OS default).
+    pub aarch64_isa: Aarch64Isa,
     /// x86-64's code model, mitigations and stack-guard options; the
     /// defaults for any other target, where they mean nothing.
     pub x86: crate::machine::X86Options,
@@ -2179,7 +2513,7 @@ impl Target {
             max_aggregate_register_bits,
             x86_isa: X86Isa::default(),
             branch_protection: BranchProtection::default(),
-            arch_has_bti: false,
+            aarch64_isa: Aarch64Isa::default_for_os(os),
             x86: Default::default(),
             short_wchar: false,
         }

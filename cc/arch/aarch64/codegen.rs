@@ -274,22 +274,14 @@ impl Aarch64CodeGen {
         self.base.emit_loc(insn);
     }
 
-    /// Emit file header, declaring the ISA extensions this backend uses.
-    ///
-    /// `_Float16` is lowered to native half-precision instructions (`fmov h0`,
-    /// `fadd h0, h1, h2`), which are an ARMv8.2-A extension. GNU as defaults to
-    /// plain armv8-a and rejects every one of them with "selected processor
-    /// does not support", so any translation unit touching `_Float16` failed to
-    /// assemble on Linux. Apple's assembler enables fp16 for its own targets.
-    ///
-    /// `+fp16` is added to the base architecture rather than raising it to
-    /// armv8.2-a, so nothing else about the ISA baseline changes. Mach-O does
-    /// not use `.arch`, so it is emitted only for ELF targets.
+    /// Emit file header, declaring the ELF `.arch` directive from the target's
+    /// [`crate::target::Aarch64Isa`] model so inline asm and emitted instructions
+    /// match `-march=` / `-mcpu=`. Mach-O does not use `.arch`.
     fn emit_header(&mut self) {
         self.base.emit_header();
         if self.base.target.os != Os::MacOS {
-            self.base
-                .push_directive(Directive::Raw(".arch armv8-a+fp16".into()));
+            let directive = self.base.target.aarch64_isa.asm_arch_directive();
+            self.base.push_directive(Directive::Raw(directive));
         }
     }
 
@@ -1298,7 +1290,7 @@ impl Aarch64CodeGen {
 
     // Inline Assembly Support
 
-    // Atomic Operations (ARMv8.1 LSE)
+    // Atomic Operations (LL/SC)
 
     /// Generate a unique label with the given prefix
     pub(super) fn next_unique_label(&mut self, prefix: &str) -> Label {

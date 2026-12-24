@@ -15,6 +15,7 @@ use crate::arch::mapping::{
 };
 use crate::float::FpFormat;
 use crate::ir::{Instruction, Opcode};
+use crate::types::TypeKind;
 
 /// AArch64 instruction mapper.
 pub struct Aarch64Mapper;
@@ -41,6 +42,17 @@ impl ArchMapper for Aarch64Mapper {
         MappedInsn::Legal
     }
 
+    /// Without FEAT_FP16 (`+fp16`), ARMv8.0 only has half-precision
+    /// conversions (`fcvt s, h` / `fcvt h, s`), not half-precision arithmetic,
+    /// comparisons, or integer conversions. Promote `_Float16` operands to
+    /// `float`, compute in `float`, and convert back with `FCvtF`.
+    fn software_float(&self, insn: &Instruction, ctx: &mut MappingCtx<'_>) -> Option<MappedInsn> {
+        if ctx.target.aarch64_isa.fp16 {
+            return None;
+        }
+        Self::map_float16_via_fcvt(insn, ctx)
+    }
+
     /// `fsqrt`, the six `frint` instructions, `fminnm`, `fmaxnm` and
     /// `fmadd` for the scalar formats, and `lrint` and `lround` by `frintx`
     /// with `fcvtzs` and by `fcvtas`; binary128, `long double` on Linux, is
@@ -54,6 +66,131 @@ impl ArchMapper for Aarch64Mapper {
             | Opcode::FMax
             | Opcode::Fma => matches!(fmt, FpFormat::Binary32 | FpFormat::Binary64),
             _ => false,
+        }
+    }
+}
+
+impl Aarch64Mapper {
+    /// Lower `_Float16` operations that require FEAT_FP16 through ARMv8.0
+    /// `fcvt` (`Float16 <-> float`).
+    fn map_float16_via_fcvt(insn: &Instruction, ctx: &mut MappingCtx<'_>) -> Option<MappedInsn> {
+        let types = ctx.types;
+        let float_typ = types.float_id;
+        let float_bits = types.value_bits(float_typ);
+        let half_typ = types.float16_id;
+        let half_bits = types.value_bits(half_typ);
+        let pos = insn.pos;
+
+        let make_fcvt = |dst, src, from_typ, from_bits, to_typ, to_bits| {
+            let mut c = Instruction::unop(Opcode::FCvtF, dst, src, to_typ, to_bits);
+            c.src_typ = Some(from_typ);
+            c.src_size = from_bits;
+            c.pos = pos;
+            c
+        };
+
+        match insn.op {
+            Opcode::FAdd | Opcode::FSub | Opcode::FMul | Opcode::FDiv => {
+                let typ = insn.typ?;
+                if types.kind(typ) != TypeKind::Float16 {
+                    return None;
+                }
+                let result = insn.target?;
+                let lhs = ctx.func.create_reg_pseudo();
+                let rhs = ctx.func.create_reg_pseudo();
+                let res_f = ctx.func.create_reg_pseudo();
+                let mut op = Instruction::binop(insn.op, res_f, lhs, rhs, float_typ, float_bits);
+                op.pos = pos;
+                Some(MappedInsn::Replace(vec![
+                    make_fcvt(lhs, insn.src[0], half_typ, half_bits, float_typ, float_bits),
+                    make_fcvt(rhs, insn.src[1], half_typ, half_bits, float_typ, float_bits),
+                    op,
+                    make_fcvt(result, res_f, float_typ, float_bits, typ, half_bits),
+                ]))
+            }
+            Opcode::FNeg => {
+                let typ = insn.typ?;
+                if types.kind(typ) != TypeKind::Float16 {
+                    return None;
+                }
+                let result = insn.target?;
+                let src_f = ctx.func.create_reg_pseudo();
+                let res_f = ctx.func.create_reg_pseudo();
+                let mut neg = Instruction::unop(Opcode::FNeg, res_f, src_f, float_typ, float_bits);
+                neg.pos = pos;
+                Some(MappedInsn::Replace(vec![
+                    make_fcvt(
+                        src_f,
+                        insn.src[0],
+                        half_typ,
+                        half_bits,
+                        float_typ,
+                        float_bits,
+                    ),
+                    neg,
+                    make_fcvt(result, res_f, float_typ, float_bits, typ, half_bits),
+                ]))
+            }
+            op if op.is_float_comparison() => {
+                let operand = insn.operand_type()?;
+                if types.kind(operand) != TypeKind::Float16 {
+                    return None;
+                }
+                let lhs = ctx.func.create_reg_pseudo();
+                let rhs = ctx.func.create_reg_pseudo();
+                let mut cmp = insn.clone();
+                cmp.src = vec![lhs, rhs];
+                cmp.src_typ = Some(float_typ);
+                cmp.src_size = float_bits;
+                if cmp.typ.is_some_and(|t| types.kind(t) == TypeKind::Float16) {
+                    cmp.typ = Some(float_typ);
+                    cmp.size = float_bits;
+                }
+                Some(MappedInsn::Replace(vec![
+                    make_fcvt(lhs, insn.src[0], half_typ, half_bits, float_typ, float_bits),
+                    make_fcvt(rhs, insn.src[1], half_typ, half_bits, float_typ, float_bits),
+                    cmp,
+                ]))
+            }
+            Opcode::FCvtS | Opcode::FCvtU => {
+                let src_typ = insn.src_typ?;
+                if types.kind(src_typ) != TypeKind::Float16 {
+                    return None;
+                }
+                let src_f = ctx.func.create_reg_pseudo();
+                let mut conv = insn.clone();
+                conv.src = vec![src_f];
+                conv.src_typ = Some(float_typ);
+                conv.src_size = float_bits;
+                Some(MappedInsn::Replace(vec![
+                    make_fcvt(
+                        src_f,
+                        insn.src[0],
+                        src_typ,
+                        half_bits,
+                        float_typ,
+                        float_bits,
+                    ),
+                    conv,
+                ]))
+            }
+            Opcode::SCvtF | Opcode::UCvtF => {
+                let dst_typ = insn.typ?;
+                if types.kind(dst_typ) != TypeKind::Float16 {
+                    return None;
+                }
+                let result = insn.target?;
+                let res_f = ctx.func.create_reg_pseudo();
+                let mut conv = insn.clone();
+                conv.target = Some(res_f);
+                conv.typ = Some(float_typ);
+                conv.size = float_bits;
+                Some(MappedInsn::Replace(vec![
+                    conv,
+                    make_fcvt(result, res_f, float_typ, float_bits, dst_typ, half_bits),
+                ]))
+            }
+            _ => None,
         }
     }
 }

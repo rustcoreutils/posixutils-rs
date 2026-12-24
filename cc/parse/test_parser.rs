@@ -10435,3 +10435,20 @@ _Static_assert(sizeof(int ([4])) == 4 * sizeof(int), "parenthesized array type-n
     parse_tu(src).unwrap();
     assert_eq!(crate::diag::error_count(), before);
 }
+
+#[test]
+fn test_label_may_shadow_typedef_name() {
+    let src = r#"
+typedef int x;
+int f(int k) {
+    x v = k;
+    if (v > 0) goto x;
+    return 0;
+x:
+    return v;
+}
+"#;
+    let before = crate::diag::error_count();
+    parse_tu(src).unwrap();
+    assert_eq!(crate::diag::error_count(), before);
+}

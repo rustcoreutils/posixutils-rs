@@ -522,8 +522,16 @@ impl Parser<'_> {
 
     /// Whether the block item starting here is a declaration. An attribute
     /// declaration starts like one but is a statement:
-    /// `__attribute__((fallthrough));`.
+    /// `__attribute__((fallthrough));`. A non-keyword identifier followed by
+    /// `:` is a label even when it names a `typedef` (C17 6.2.3).
     fn at_block_declaration(&self) -> bool {
+        if self
+            .current_ident()
+            .is_some_and(|id| !crate::kw::has_tag(id, crate::kw::RESERVED_NAME))
+            && self.next_token_is_special(b':')
+        {
+            return false;
+        }
         self.is_declaration_start() && !self.at_attribute_declaration()
     }
 

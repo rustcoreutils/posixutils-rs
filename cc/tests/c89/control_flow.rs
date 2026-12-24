@@ -1133,3 +1133,35 @@ int main(void)
         0
     );
 }
+
+/// C17 6.2.3: labels occupy their own namespace and may share a name with a
+/// `typedef` in scope.
+#[test]
+fn c89_label_may_shadow_typedef_name() {
+    let code = r#"
+typedef int done;
+
+__attribute__((noinline)) int run(int k) {
+    done acc = 10;
+    if (k > 0) {
+        acc += k;
+        goto done;
+    }
+    acc = -1;
+done:
+    return acc;
+}
+
+int main(void) {
+    return run(32) == 42 ? 0 : 1;
+}
+"#;
+    assert_eq!(
+        compile_and_run("c89_label_may_shadow_typedef_name", code, &[]),
+        0
+    );
+    assert_eq!(
+        compile_and_run_optimized("c89_label_may_shadow_typedef_name_opt", code),
+        0
+    );
+}

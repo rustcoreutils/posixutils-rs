@@ -33,6 +33,7 @@ mod machine_builtin;
 mod operand_rule;
 pub mod parser;
 mod statement;
+pub(crate) mod stmt_check;
 mod target_attr;
 mod target_types;
 mod tgmath_builtin;

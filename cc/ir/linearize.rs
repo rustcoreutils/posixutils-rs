@@ -642,6 +642,7 @@ struct CallArgs {
 /// What a call instruction records beyond its operands.
 struct CallFacts {
     variadic_arg_start: Option<usize>,
+    unprototyped_call: bool,
     ends_with_va_arg_pack: bool,
     is_noreturn: bool,
     returns_twice: bool,
@@ -4641,6 +4642,7 @@ impl<'a> Linearizer<'a> {
         let ret_class = abi.classify_return(typ, self.types);
         let facts = CallFacts {
             variadic_arg_start: sig.variadic_arg_start,
+            unprototyped_call: sig.unprototyped,
             ends_with_va_arg_pack,
             is_noreturn: sig.is_noreturn,
             returns_twice: self.callee_returns_twice(func_expr),
@@ -5143,6 +5145,7 @@ impl<'a> Linearizer<'a> {
         };
         let extra = call_insn.extra_mut();
         extra.variadic_arg_start = facts.variadic_arg_start;
+        extra.unprototyped_call = facts.unprototyped_call;
         extra.ends_with_va_arg_pack = facts.ends_with_va_arg_pack;
         extra.is_noreturn_call = facts.is_noreturn;
         extra.returns_twice_call = facts.returns_twice;

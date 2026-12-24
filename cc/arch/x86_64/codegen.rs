@@ -1484,8 +1484,9 @@ impl X86_64CodeGen {
         // Set up register arguments
         let fp_arg_count = self.setup_register_args(insn, &info, &saved_arg_regs, types);
 
-        // For variadic calls, set AL to number of XMM registers used
-        if insn.extra().variadic_arg_start.is_some() {
+        // For variadic and unprototyped calls, set AL to number of XMM registers used
+        // (System V AMD64 psABI 3.5.7).
+        if insn.extra().variadic_arg_start.is_some() || insn.extra().unprototyped_call {
             self.set_variadic_fp_count(fp_arg_count);
         }
 

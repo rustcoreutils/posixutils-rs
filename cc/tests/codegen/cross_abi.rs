@@ -535,3 +535,79 @@ int main(void) {
     crate::common::interop_host("prologue_layout_host", &callee, &caller);
     crate::common::interop_aarch64("prologue_layout_a64", &callee, &caller);
 }
+
+/// System V AMD64 aggregate classification (`SSEUP`, `X87`/`X87UP` merged
+/// with `INTEGER`, padded one-eightbyte 16-byte aggregates) and unprototyped
+/// calls setting `%al` for floating-point arguments.
+#[test]
+fn codegen_sysv_sseup_x87_padded_aggregate_and_unprototyped_al() {
+    let decls = r#"
+typedef float v4sf __attribute__((vector_size(16)));
+typedef union { __int128 a[1]; long double ld; } IntLd;
+typedef union { short s; } __attribute__((aligned(16))) PadShort;
+typedef struct { long a; } __attribute__((aligned(16))) PadLong;
+typedef union { v4sf v; double d; } VecDbl;
+
+long take_int_ld(int tag, IntLd u);
+long take_pad_short(int tag, PadShort u);
+long take_pad_long(int tag, PadLong s);
+PadLong ret_pad_long(long v);
+long take_vec_dbl(int tag, VecDbl u);
+VecDbl ret_vec_dbl(float a, float b, float c, float d);
+"#;
+    let callee = format!(
+        "{decls}\n{}",
+        r#"
+#include <stdarg.h>
+long take_int_ld(int tag, IntLd u) {
+    return tag + (long)u.a[0] * 10 + (long)(u.a[0] >> 64) * 100;
+}
+long take_pad_short(int tag, PadShort u) { return tag + u.s * 10; }
+long take_pad_long(int tag, PadLong s) { return tag + s.a * 10; }
+PadLong ret_pad_long(long v) { PadLong s = { v }; return s; }
+long take_vec_dbl(int tag, VecDbl u) {
+    return tag + (long)u.v[0] * 10 + (long)u.v[3] * 100;
+}
+VecDbl ret_vec_dbl(float a, float b, float c, float d) {
+    VecDbl u;
+    v4sf vec = { a, b, c, d };
+    u.v = vec;
+    return u;
+}
+int sum_unproto_doubles(int n, ...) {
+    va_list ap;
+    va_start(ap, n);
+    double s = 0.0;
+    for (int i = 0; i < n; i++) s += va_arg(ap, double);
+    va_end(ap);
+    return (int)s;
+}
+"#
+    );
+    let caller = format!(
+        "{decls}\n{}",
+        r#"
+int sum_unproto_doubles();
+int main(void) {
+    IntLd u1;
+    u1.a[0] = ((__int128)3 << 64) | 2;
+    if (take_int_ld(1, u1) != 321) return 1;
+    PadShort ps = { 32 };
+    if (take_pad_short(1, ps) != 321) return 2;
+    PadLong pl = { 32 };
+    if (take_pad_long(1, pl) != 321) return 3;
+    if (ret_pad_long(42).a != 42) return 4;
+    VecDbl vd;
+    v4sf vec = { 2.0f, 0.0f, 0.0f, 3.0f };
+    vd.v = vec;
+    if (take_vec_dbl(1, vd) != 321) return 5;
+    VecDbl r = ret_vec_dbl(1.0f, 2.0f, 3.0f, 4.0f);
+    if ((int)r.v[0] != 1 || (int)r.v[3] != 4) return 6;
+    if (sum_unproto_doubles(2, 1.5, 2.5) != 4) return 7;
+    return 0;
+}
+"#
+    );
+    crate::common::interop_host("sysv_call5_11_host", &callee, &caller);
+    crate::common::interop_aarch64("sysv_call5_11_a64", &callee, &caller);
+}

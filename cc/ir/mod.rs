@@ -1971,6 +1971,10 @@ pub struct InsnExtra {
     /// For variadic calls: index where variadic arguments start (0-based)
     /// All arguments at this index and beyond are variadic (should be passed on stack)
     pub variadic_arg_start: Option<usize>,
+    /// For calls through an unprototyped function type (`int f();`): System V
+    /// AMD64 requires `%al` to record the XMM argument count just as for
+    /// variadic calls.
+    pub unprototyped_call: bool,
     /// For calls: the argument list ended with `__builtin_va_arg_pack()`.
     ///
     /// The enclosing function's own variadic arguments belong here, and are
@@ -2031,6 +2035,7 @@ static NO_EXTRA: InsnExtra = InsnExtra {
     switch_default: None,
     arg_types: Vec::new(),
     variadic_arg_start: None,
+    unprototyped_call: false,
     ends_with_va_arg_pack: false,
     is_noreturn_call: false,
     returns_twice_call: false,

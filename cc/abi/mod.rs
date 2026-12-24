@@ -250,10 +250,7 @@ impl ArgClass {
     /// its parameter's local.
     pub fn is_register_aggregate(&self) -> bool {
         match self {
-            ArgClass::Direct { classes, .. } => {
-                classes.len() == 2
-                    || (!classes.is_empty() && classes.iter().all(|c| *c == RegClass::Sse))
-            }
+            ArgClass::Direct { classes, .. } => !classes.is_empty(),
             ArgClass::Hfa { .. } => true,
             _ => false,
         }
@@ -654,8 +651,8 @@ mod tests {
             count: 1
         }
         .is_register_aggregate());
+        assert!(direct(vec![Integer]).is_register_aggregate());
         assert!(!direct(vec![]).is_register_aggregate());
-        assert!(!direct(vec![Integer]).is_register_aggregate());
         assert!(!ArgClass::Indirect {
             align: Align::of_bytes(8),
             size_bytes: ByteSize::new(16)

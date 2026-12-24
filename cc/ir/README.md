@@ -53,8 +53,8 @@ linearize ─► ssa ─► target mapping ─► optimize ─► libcall fallba
   cannot do directly into HIR it can: `__int128` into 64-bit limbs, and
   operations with no instruction into library calls. A libm opcode such as
   `sqrt` is kept until after the optimizer, so it can still be folded.
-- **Register allocation** (`arch/{x86_64,aarch64}/regalloc.rs`, both linear
-  scan, sharing liveness, local lifetimes and slot placement in
+- **Register allocation** (`arch/{x86_64,aarch64}/regalloc.rs`, both chordal
+  graph coloring, sharing liveness, local lifetimes and slot placement in
   `arch/regalloc.rs`) runs on lowered HIR, not on LIR. It assigns every pseudo
   a location (`Loc`: a register, a stack slot, an immediate or a symbol).
   Register constraints, such as division's `rax:rdx` or variable shifts' `rcx`

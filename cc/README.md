@@ -14,7 +14,6 @@ References:
 | [ATTR.md](ATTR.md) | Function attributes (`__attribute__`, `_Noreturn`, `__has_attribute`) |
 | [BUILTIN.md](BUILTIN.md) | Compiler builtins (`__builtin_*`), and what is deliberately absent |
 | [TODO.md](TODO.md) | Outstanding work only -- technical debt and planned optimization passes |
-| [DECISIONS.md](DECISIONS.md) | Settled choices and deliberate divergences from gcc. Not a backlog |
 | [ir/README.md](ir/README.md) | IR structure and the pass pipeline |
 
 ## Quick start
@@ -113,11 +112,11 @@ Supported:
 - GNU extensions real code depends on: case ranges (`case 1 ... 9:`),
   designated-initializer ranges (`[0 ... 3] = v`), computed goto (`&&label`
   and `goto *p`, with `&&a - &&b` as a constant for jump tables of offsets),
-  the omitted middle operand (`a ?: b`, with `a` evaluated
-  once), statement expressions, `typeof`, `__attribute__` including `mode` and
-  `vector_size`, `__builtin_*` (see [BUILTIN.md](BUILTIN.md)), and case-range-style
-  `...` spacing matching gcc's (`case 1...9:` is one pp-number and is rejected
-  there too)
+  local labels (`__label__`), `__auto_type`, the omitted middle operand
+  (`a ?: b`, with `a` evaluated once), statement expressions, `typeof`,
+  `__attribute__` including `mode` and `vector_size`, `__builtin_*` (see
+  [BUILTIN.md](BUILTIN.md)), and case-range-style `...` spacing matching
+  gcc's (`case 1...9:` is one pp-number and is rejected there too)
 - Variably modified types everywhere C17 admits them, including a `typedef` of
   one (6.7.7), whose extents are evaluated at the typedef rather than at each use
 - `-fverbose-asm`, annotating each instruction with the source names it came from
@@ -129,7 +128,7 @@ Supported:
   reserving the area in its frame, says `static`
 - `-fstack-clash-protection` and its `--param`s, probing the stack as gcc does
   so that no frame, `alloca`, VLA or stacked argument area jumps the guard
-  page; `-fstack-check` is an alias of it (see [DECISIONS.md](DECISIONS.md))
+  page; `-fstack-check` is an alias of it
 - `-fdebug-prefix-map=OLD=NEW`, `-fmacro-prefix-map=OLD=NEW` and
   `-ffile-prefix-map=OLD=NEW`, with gcc's rules: the last matching option
   wins, `OLD` is a plain string prefix, and the argument splits at its last `=`
@@ -150,14 +149,13 @@ Not yet implemented:
 - assembly peephole optimizations
 - the AVX families of intrinsics (`avxintrin.h` and later): `<immintrin.h>`
   stops at SSE4.2 (with SHA-NI, RTM and CET's shadow stack), and
-  `-march=x86-64-v3` claims no more than v2. `-mavx2` and the rest of gcc's
-  ISA options are accepted and define gcc's macros, but c17 vectorizes
-  nothing with them. The SSE through SSE4.2 headers and a core
-  `<arm_neon.h>` are bundled, written in C over `vector_size` values
+  `-march=x86-64-v3` claims no more than v2. Explicit `-mavx*`/`-mfma` flags
+  are rejected since AVX is not supported. The SSE through SSE4.2 headers and
+  a core `<arm_neon.h>` are bundled, written in C over `vector_size` values
 
 Will not implement:
-- `__auto_type`; nested functions and `__label__`. Clang refuses nested
-  functions too, and they need executable-stack trampolines
+- nested functions (Clang refuses nested functions too, and they require
+  executable-stack trampolines)
 - `_Imaginary` types, beyond what C17 requires of an implementation without
   them. They belong to Annex G, which binds only an implementation defining
   `__STDC_IEC_559_COMPLEX__`; c17 does not define it, so what remains is that

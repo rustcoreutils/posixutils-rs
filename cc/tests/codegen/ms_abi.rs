@@ -117,8 +117,7 @@ struct S200 { long v[25]; };
    convention c17 follows -- writes it through the hidden pointer, and
    `_Float16`, which it disagrees on too. True everywhere but Apple, where
    clang is the other half of the interop pair -- and true there for the
-   single-unit runs, which c17 compiles alone and which define `C17_ALONE`.
-   `cc/DECISIONS.md` records the divergence. */
+   single-unit runs, which c17 compiles alone and which define `C17_ALONE`. */
 #if !defined(__APPLE__) || defined(C17_ALONE)
 #define WIDE_SCALARS 1
 #endif

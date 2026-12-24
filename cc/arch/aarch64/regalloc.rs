@@ -7,7 +7,7 @@
 // SPDX-License-Identifier: MIT
 //
 // AArch64 Register Allocator
-// Linear scan register allocation for AArch64
+// Chordal graph coloring register allocation for AArch64
 //
 // ============================================================================
 // REGISTER ALLOCATION POLICY
@@ -1559,7 +1559,7 @@ pub fn is_call_like_aarch64(op: Opcode) -> bool {
     )
 }
 
-/// Simple linear scan register allocator for AArch64
+/// Chordal graph coloring register allocator for AArch64
 pub struct RegAlloc {
     /// Mapping from pseudo to location
     locations: HashMap<PseudoId, Loc>,

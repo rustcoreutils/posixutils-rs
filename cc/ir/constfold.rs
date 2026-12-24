@@ -591,8 +591,8 @@ pub(crate) fn eval_fcvtf(
 /// range, and a NaN to 0 ([`FloatVal::to_integer_saturating`], the rule the
 /// front end's folds share). The run-time instruction would answer
 /// differently by target -- x86-64 gives the minimum, aarch64 saturates --
-/// and raise `FE_INVALID`, which the fold drops as gcc's does; DECISIONS.md
-/// records the choice. A signalling NaN folds to 0 like a quiet one: gcc
+/// and raise `FE_INVALID`, which the fold drops as gcc's does. A signalling
+/// NaN folds to 0 like a quiet one: gcc
 /// folds it even under `-fsignaling-nans`.
 ///
 /// `Signbit` folds for every operand, the infinities and NaN included: it

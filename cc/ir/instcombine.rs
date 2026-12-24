@@ -701,8 +701,8 @@ fn simplify_convert(insn: &Instruction, consts: &ConstMap) -> Option<Simplificat
 /// gcc's `fabs(x) < 0.0`.
 ///
 /// Folding a signaling comparison (C's `<`) that a NaN may reach drops the
-/// `FE_INVALID` it raises at run time, as gcc's folds do; DECISIONS.md
-/// records why. A quiet one raises nothing to drop.
+/// `FE_INVALID` it raises at run time, as gcc's folds do. A quiet one raises
+/// nothing to drop.
 fn simplify_fcmp(
     insn: &Instruction,
     consts: &ConstMap,

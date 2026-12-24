@@ -7,14 +7,15 @@
 // SPDX-License-Identifier: MIT
 //
 // x86-64 Register Allocator
-// Linear scan register allocation for x86-64
+// Chordal graph coloring register allocation for x86-64
 //
 // ============================================================================
 // REGISTER ALLOCATION POLICY (LLVM-style constraint-aware allocation)
 // ============================================================================
 //
-// Reserved registers (NEVER allocated to pseudos):
-//   R10, R11 - Codegen scratch registers
+// Scratch registers (allocatable with per-instruction Spared::Nothing clobbers):
+//   R10, R11 - Codegen scratch registers (excluded from any instruction that
+//              uses scratch via `insn_clobbers_r10_r11`)
 //
 // Codegen MUST use only scratch registers (R10, R11) for temporaries.
 // Using allocatable registers (Rax, Rbx, etc.) risks clobbering live values
@@ -771,9 +772,9 @@ pub struct SpilledXmmArg {
     pub size: FpSize,
 }
 
-// Register Allocator (Linear Scan)
+// Register Allocator (Chordal Graph Coloring)
 
-/// Simple linear scan register allocator for x86-64
+/// Chordal graph coloring register allocator for x86-64
 pub struct RegAlloc {
     /// Mapping from pseudo to location
     locations: HashMap<PseudoId, Loc>,

@@ -747,7 +747,7 @@ int main(void)
 /// run, so c17 treats its bytes as a value and replaces only what the later
 /// designator names. A union initialized that way was reset instead, while
 /// the same shape through a struct kept its value. gcc discards the whole
-/// earlier initializer in both cases; see DECISIONS.md.
+/// earlier initializer in both cases.
 #[test]
 fn c99_an_override_inside_a_value_initialized_union_keeps_the_value() {
     let code = r#"

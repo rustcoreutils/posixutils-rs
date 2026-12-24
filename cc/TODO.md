@@ -2,10 +2,6 @@
 
 Outstanding work only: everything here is something c17 intends to finish.
 
-Decisions -- what c17 will not do, and where it deliberately differs from gcc
--- are in [DECISIONS.md](DECISIONS.md). A settled choice is not a to-do, and
-keeping one here reads as a backlog item nobody is picking up.
-
 ## Table of Contents
 
 - [Optimization Passes](#optimization-passes)

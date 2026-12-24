@@ -1139,29 +1139,34 @@ impl<'a> Preprocessor<'a> {
             },
         };
 
+        let file_path = bytes_to_path(&filename);
+        let display_name = String::from_utf8_lossy(&filename);
+
         // Find and include the file
-        if let Some((source, pos)) = self.find_include_file(&filename, is_system, is_include_next) {
+        if let Some((source, pos)) = self.find_include_file(&file_path, is_system, is_include_next)
+        {
             match source {
                 IncludeSource::File(path) => {
                     self.record_dependency(&path, pos);
                     self.include_file(&path, output, idents, hash_token, site, pos);
                 }
                 IncludeSource::Builtin(content) => {
-                    self.include_builtin(&filename, content, output, idents, hash_token, site);
+                    self.include_builtin(&display_name, content, output, idents, hash_token, site);
                 }
             }
         } else {
             diag::error_args(
                 hash_token.pos,
                 "'{0}': file not found",
-                &[&filename.to_string()],
+                &[display_name.as_ref()],
             );
         }
     }
 
-    /// The header a `#include` operand names, and whether it was spelled
-    /// `<...>`. `None` when the operand is neither form of C17 6.10.2p2-4.
-    fn parse_include_path(&self, tokens: &[Token], idents: &IdentTable) -> Option<(String, bool)> {
+    /// The header a `#include` operand names as raw source bytes, and whether
+    /// it was spelled `<...>`. `None` when the operand is neither form of
+    /// C17 6.10.2p2-4.
+    fn parse_include_path(&self, tokens: &[Token], idents: &IdentTable) -> Option<(Vec<u8>, bool)> {
         if tokens.is_empty() {
             return None;
         }
@@ -1169,13 +1174,15 @@ impl<'a> Preprocessor<'a> {
         // A header name the lexer already recognised (C99 6.4.7): one token,
         // delimiters included, with nothing inside it reinterpreted.
         if let TokenValue::HeaderName(h) = &tokens[0].value {
-            let spelled = payload_text(h);
-            let is_system = spelled.starts_with('<');
-            let name = spelled
-                .strip_prefix(['<', '"'])
-                .and_then(|r| r.strip_suffix(['>', '"']))
-                .unwrap_or(&spelled);
-            return Some((name.to_string(), is_system));
+            let raw: Vec<u8> = payload_bytes(h).collect();
+            let is_system = raw.first() == Some(&b'<');
+            let inner = match (raw.first(), raw.last()) {
+                (Some(b'<'), Some(b'>')) | (Some(b'"'), Some(b'"')) if raw.len() >= 2 => {
+                    &raw[1..raw.len() - 1]
+                }
+                _ => &raw[..],
+            };
+            return Some((inner.to_vec(), is_system));
         }
 
         // Otherwise the header name came out of a macro expansion, and has to
@@ -1185,15 +1192,18 @@ impl<'a> Preprocessor<'a> {
         if let TokenValue::Special(code) = &tokens[0].value {
             if *code == b'<' as u32 {
                 // System include - collect until >
-                let mut filename = String::new();
+                let mut filename = Vec::new();
                 for token in &tokens[1..] {
                     if let TokenValue::Special(c) = &token.value {
                         if *c == b'>' as u32 {
                             break;
                         }
-                        filename.push_str(&crate::token::lexer::show_special(*c));
+                        filename
+                            .extend_from_slice(crate::token::lexer::show_special(*c).as_bytes());
+                    } else if let TokenValue::String(s) = &token.value {
+                        filename.extend(payload_bytes(s));
                     } else {
-                        filename.push_str(&self.token_to_string(token, idents));
+                        filename.extend_from_slice(self.token_to_string(token, idents).as_bytes());
                     }
                 }
                 return Some((filename, true));
@@ -1202,7 +1212,7 @@ impl<'a> Preprocessor<'a> {
 
         // Check for "filename"
         if let TokenValue::String(s) = &tokens[0].value {
-            return Some((payload_text(s), false));
+            return Some((payload_bytes(s).collect(), false));
         }
 
         // C17 6.10.2p4: after replacement the operand has to match one of
@@ -1235,7 +1245,7 @@ impl<'a> Preprocessor<'a> {
     /// `None` for one found by absolute path or beside the including file.
     pub(super) fn find_include_file(
         &self,
-        filename: &str,
+        filename: &Path,
         is_system: bool,
         is_include_next: bool,
     ) -> Option<(IncludeSource, Option<SearchPos>)> {
@@ -1244,8 +1254,8 @@ impl<'a> Preprocessor<'a> {
         let is_readable_file = |p: &Path| p.exists() && !p.is_dir();
 
         // Absolute path
-        if filename.starts_with('/') {
-            let path = PathBuf::from(filename);
+        if filename.is_absolute() {
+            let path = filename.to_path_buf();
             if is_readable_file(&path) {
                 return Some((IncludeSource::File(path), None));
             }
@@ -1297,8 +1307,10 @@ impl<'a> Preprocessor<'a> {
         // its own limits.h or stddef.h must win — and ahead of the system's,
         // to which a bundled header may forward with `#include_next`.
         if start <= SearchPos::Bundled && self.use_builtin_headers {
-            if let Some(content) = builtin_headers::get_builtin_header(filename, self.target.arch) {
-                return Some((IncludeSource::Builtin(content), Some(SearchPos::Bundled)));
+            if let Some(name) = filename.to_str() {
+                if let Some(content) = builtin_headers::get_builtin_header(name, self.target.arch) {
+                    return Some((IncludeSource::Builtin(content), Some(SearchPos::Bundled)));
+                }
             }
         }
 
@@ -2165,7 +2177,22 @@ impl<'a> Preprocessor<'a> {
         let Some((filename, is_system)) = self.parse_include_path(path_tokens, idents) else {
             return false;
         };
-        self.find_include_file(&filename, is_system, is_include_next)
+        let file_path = bytes_to_path(&filename);
+        self.find_include_file(&file_path, is_system, is_include_next)
             .is_some()
+    }
+}
+
+/// Convert raw header-name bytes into a filesystem `PathBuf` without UTF-8 loss on Unix.
+fn bytes_to_path(bytes: &[u8]) -> PathBuf {
+    #[cfg(unix)]
+    {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+        PathBuf::from(OsStr::from_bytes(bytes))
+    }
+    #[cfg(not(unix))]
+    {
+        PathBuf::from(String::from_utf8_lossy(bytes).as_ref())
     }
 }

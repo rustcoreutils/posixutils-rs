@@ -313,6 +313,33 @@ impl FloatVal {
         Self::from_normalized(neg, sig, unbiased)
     }
 
+    /// Build from an exact `(mantissa * 2^exp2)` (with `sticky` indicating
+    /// discarded non-zero bits below bit 0) and round once directly into `fmt`.
+    ///
+    /// Unlike `from_parts(...).round_to_format(fmt)`, this never performs an
+    /// intermediate subnormal rounding inside `FloatVal`'s 15-bit exponent
+    /// carrier, so x87 / binary128 subnormal literals just above a tie round
+    /// without double-rounding error.
+    pub fn from_parts_for_format(
+        neg: bool,
+        mantissa: u128,
+        exp2: i32,
+        sticky: bool,
+        fmt: FpFormat,
+    ) -> Self {
+        Self::round_wide(
+            neg,
+            U256 {
+                hi: 0,
+                lo: mantissa,
+            },
+            exp2,
+            sticky,
+            fmt,
+        )
+        .value
+    }
+
     /// Assemble from a significand already normalized to bit 63, handling
     /// overflow to infinity and underflow through the subnormal range.
     fn from_normalized(neg: bool, sig: u128, unbiased: i32) -> Self {
@@ -820,15 +847,11 @@ impl Big {
 /// round to any narrower width without double-rounding error.
 const DEC_PRECISION: usize = 127;
 
-/// Convert `digits * 10^exp10` into an exact-enough `(mantissa, exp2)` pair
-/// for [`FloatVal::from_parts`].
-///
-/// The result is `mantissa * 2^exp2`, correctly rounded to `DEC_PRECISION`
-/// bits with a sticky bit in bit 0, which is what lets the caller round to any
-/// narrower width without double-rounding error.
-fn decimal_to_binary(digits: &Big, exp10: i32) -> (u128, i32) {
+/// Convert `digits * 10^exp10` into an exact-enough `(mantissa, exp2, sticky)`
+/// triple for [`FloatVal::from_parts_for_format`].
+fn decimal_to_binary(digits: &Big, exp10: i32) -> (u128, i32, bool) {
     if digits.is_zero() {
-        return (0, 0);
+        return (0, 0, false);
     }
 
     // The value is num/den. Only one of them ever needs the power of ten.
@@ -896,68 +919,91 @@ fn decimal_to_binary(digits: &Big, exp10: i32) -> (u128, i32) {
             }
         }
     }
-    if sticky {
-        mantissa |= 1;
-    }
-    (mantissa, exp2)
+    (mantissa, exp2, sticky)
 }
 
-/// Parse a decimal floating literal into an exact `(mantissa, exp2)` pair.
+/// Parse a decimal floating literal into `(mantissa, exp2, sticky)`.
 ///
-/// The literal's digits and its decimal exponent are gathered exactly, then
-/// scaled by a power of ten in full precision. Going through `f64` instead --
-/// which is what this replaces -- costs a `long double` eleven of its
-/// significand bits, and collapses anything outside double's range to `inf` or
-/// zero before the literal's type is even known.
+/// The literal's significant digits and decimal exponent are gathered without
+/// premature overflow/underflow cutoffs on long digit strings (e.g.
+/// `1.<5001 zeros>1` or `1<5001 zeros>.0e-5001`), then scaled by a power of
+/// ten in full precision.
 ///
 /// Accepts the C grammar for a decimal floating constant, without sign or
 /// suffix: the caller has already stripped both.
-pub(crate) fn parse_decimal_float_parts(s: &str) -> Result<(u128, i32), ()> {
+pub(crate) fn parse_decimal_float_parts(s: &str) -> Result<(u128, i32, bool), ()> {
     let bytes = s.as_bytes();
     let mut i = 0;
-    let mut digits = Big::zero();
     let mut any = false;
-    // Digits are accumulated nine at a time; one `mul_add_small` per chunk
-    // rather than per digit.
-    let mut chunk: u32 = 0;
-    let mut chunk_len: u32 = 0;
-    let push = |digits: &mut Big, chunk: &mut u32, chunk_len: &mut u32| {
-        if *chunk_len != 0 {
-            digits.mul_add_small(10u32.pow(*chunk_len), *chunk);
-            *chunk = 0;
-            *chunk_len = 0;
+    // Significant digits (without leading or trailing zeros).
+    let mut sig_digits: Vec<u8> = Vec::new();
+    let mut trailing_zeros: i64 = 0;
+    let mut exp10: i64 = 0;
+
+    let mut push_digit = |d: u8, after_dot: bool| {
+        any = true;
+        if after_dot {
+            exp10 -= 1;
+        }
+        if sig_digits.is_empty() && d == 0 {
+            return;
+        }
+        if d == 0 {
+            trailing_zeros += 1;
+        } else {
+            if trailing_zeros > 0 {
+                // Only materialize trailing zeros if we still have room before
+                // the truncation ceiling; otherwise they are folded below.
+                const MAX_EXACT_DIGITS: usize = 17_000;
+                let room = MAX_EXACT_DIGITS.saturating_sub(sig_digits.len());
+                let emit = (trailing_zeros as usize).min(room);
+                sig_digits.resize(sig_digits.len() + emit, 0);
+                if (trailing_zeros as usize) > emit {
+                    // Fold excess digits into a sticky trailing digit and
+                    // account for their place value in `exp10`.
+                    let dropped = trailing_zeros - emit as i64 + 1;
+                    exp10 += dropped;
+                    if let Some(last) = sig_digits.last_mut() {
+                        if *last == 0 {
+                            *last = 1;
+                        }
+                    }
+                    trailing_zeros = 0;
+                    return;
+                }
+                trailing_zeros = 0;
+            }
+            const MAX_EXACT_DIGITS: usize = 17_000;
+            if sig_digits.len() < MAX_EXACT_DIGITS {
+                sig_digits.push(d);
+            } else {
+                exp10 += 1;
+                if let Some(last) = sig_digits.last_mut() {
+                    if *last == 0 {
+                        *last = 1;
+                    }
+                }
+            }
         }
     };
 
     while i < bytes.len() && bytes[i].is_ascii_digit() {
-        chunk = chunk * 10 + (bytes[i] - b'0') as u32;
-        chunk_len += 1;
-        if chunk_len == 9 {
-            push(&mut digits, &mut chunk, &mut chunk_len);
-        }
-        any = true;
+        push_digit(bytes[i] - b'0', false);
         i += 1;
     }
 
-    // Digits after the point shift the decimal exponent down by one each.
-    let mut exp10: i32 = 0;
     if i < bytes.len() && bytes[i] == b'.' {
         i += 1;
         while i < bytes.len() && bytes[i].is_ascii_digit() {
-            chunk = chunk * 10 + (bytes[i] - b'0') as u32;
-            chunk_len += 1;
-            if chunk_len == 9 {
-                push(&mut digits, &mut chunk, &mut chunk_len);
-            }
-            any = true;
-            exp10 -= 1;
+            push_digit(bytes[i] - b'0', true);
             i += 1;
         }
     }
-    push(&mut digits, &mut chunk, &mut chunk_len);
     if !any {
         return Err(());
     }
+    // Trailing zeros left after the last non-zero digit simply scale exp10.
+    exp10 += trailing_zeros;
 
     if i < bytes.len() && (bytes[i] | 0x20) == b'e' {
         i += 1;
@@ -984,30 +1030,47 @@ pub(crate) fn parse_decimal_float_parts(s: &str) -> Result<(u128, i32), ()> {
         if i == start {
             return Err(());
         }
-        exp10 += if neg { -value as i32 } else { value as i32 };
+        exp10 += if neg { -value } else { value };
     }
 
     if i != bytes.len() {
         return Err(());
     }
 
-    // Zero is zero at every exponent. The saturating paths below reason about
-    // the exponent alone, which is only sound for a non-zero significand:
-    // `0e6000` would otherwise come out as an infinity.
-    if digits.is_zero() {
-        return Ok((0, 0));
+    // Zero is zero at every exponent.
+    if sig_digits.is_empty() {
+        return Ok((0, 0, false));
     }
 
-    // Well outside any target's range; let the caller's rounding produce the
-    // infinity or zero rather than building a 16,000-bit number to find out.
-    if exp10 > 5000 {
-        return Ok((1, i32::MAX / 2));
+    // Check order of magnitude `floor(log10(value)) = exp10 + sig_digits.len() - 1`
+    // rather than `exp10` alone, so `1.<5001 zeros>1` (mag10 == 0) is never
+    // flushed to zero.
+    let mag10 = exp10 + sig_digits.len() as i64 - 1;
+    if mag10 > 5000 {
+        return Ok((1, i32::MAX / 2, false));
     }
-    if exp10 < -5000 {
-        return Ok((0, 0));
+    if mag10 < -5000 {
+        return Ok((0, 0, false));
     }
 
-    Ok(decimal_to_binary(&digits, exp10))
+    // Accumulate significant digits nine at a time into Big.
+    let mut digits = Big::zero();
+    let mut chunk: u32 = 0;
+    let mut chunk_len: u32 = 0;
+    for d in sig_digits {
+        chunk = chunk * 10 + d as u32;
+        chunk_len += 1;
+        if chunk_len == 9 {
+            digits.mul_add_small(1_000_000_000, chunk);
+            chunk = 0;
+            chunk_len = 0;
+        }
+    }
+    if chunk_len != 0 {
+        digits.mul_add_small(10u32.pow(chunk_len), chunk);
+    }
+
+    Ok(decimal_to_binary(&digits, exp10 as i32))
 }
 
 // Exact arithmetic
@@ -2866,8 +2929,8 @@ mod tests {
             ("1500.0", 1500, 0),
         ];
         for (dec, mantissa, exp2) in cases {
-            let (dm, de) = parse_decimal_float_parts(dec).expect(dec);
-            let got = FloatVal::from_parts(false, dm, de);
+            let (dm, de, sticky) = parse_decimal_float_parts(dec).expect(dec);
+            let got = FloatVal::from_parts_for_format(false, dm, de, sticky, FpFormat::X87Extended);
             let want = FloatVal::from_parts(false, *mantissa, *exp2);
             // Compared as x87 emits them. The references are the 64
             // significand bits gcc prints, and the decimal path now carries
@@ -2882,8 +2945,8 @@ mod tests {
     fn decimal_digit_chunking_is_exact_across_its_boundaries() {
         for n in 1..=25usize {
             let dec: String = std::iter::repeat_n('9', n).collect();
-            let (m, e) = parse_decimal_float_parts(&dec).expect(&dec);
-            let got = FloatVal::from_parts(false, m, e);
+            let (m, e, sticky) = parse_decimal_float_parts(&dec).expect(&dec);
+            let got = FloatVal::from_parts_for_format(false, m, e, sticky, FpFormat::Binary128);
             // Up to 2^53 the value is exactly representable in f64, so f64
             // parsing is a trustworthy reference for the shorter cases.
             if n <= 15 {
@@ -2897,10 +2960,15 @@ mod tests {
     fn decimal_exponent_forms_agree() {
         let forms = ["1500.0", "1.5e3", "15e2", "150000e-2", "0.15e4"];
         let first = parse_decimal_float_parts(forms[0]).unwrap();
-        let first = FloatVal::from_parts(false, first.0, first.1);
+        let first =
+            FloatVal::from_parts_for_format(false, first.0, first.1, first.2, FpFormat::Binary64);
         for f in &forms[1..] {
-            let (m, e) = parse_decimal_float_parts(f).expect(f);
-            assert_eq!(FloatVal::from_parts(false, m, e).key(), first.key(), "{f}");
+            let (m, e, s) = parse_decimal_float_parts(f).expect(f);
+            assert_eq!(
+                FloatVal::from_parts_for_format(false, m, e, s, FpFormat::Binary64).key(),
+                first.key(),
+                "{f}"
+            );
         }
     }
 
@@ -2997,15 +3065,62 @@ mod tests {
         // The exponent alone says "far outside every format", but a zero
         // significand is zero regardless -- `0e6000` is not an infinity.
         for lit in ["0e6000", "0.0e9999", "0.000e6000", "00e10000"] {
-            let (mantissa, exp2) = parse_decimal_float_parts(lit).unwrap();
+            let (mantissa, exp2, sticky) = parse_decimal_float_parts(lit).unwrap();
             assert_eq!(mantissa, 0, "{lit} has a non-zero significand");
-            let v = FloatVal::from_parts(false, mantissa, exp2);
+            let v =
+                FloatVal::from_parts_for_format(false, mantissa, exp2, sticky, FpFormat::Binary64);
             assert!(v.is_zero(), "{lit} converted to {}", v.to_f64());
         }
 
         // The underflow side of the same saturation, which was already right.
-        let (mantissa, exp2) = parse_decimal_float_parts("1e-9999").unwrap();
-        assert!(FloatVal::from_parts(false, mantissa, exp2).is_zero());
+        let (mantissa, exp2, sticky) = parse_decimal_float_parts("1e-9999").unwrap();
+        assert!(
+            FloatVal::from_parts_for_format(false, mantissa, exp2, sticky, FpFormat::Binary64)
+                .is_zero()
+        );
+    }
+
+    /// Long decimal literals with >5000 digits after the point or trailing
+    /// zeros compensated by a negative exponent must not underflow to zero.
+    #[test]
+    fn long_decimal_literals_do_not_false_underflow() {
+        let frac = format!("1.{}1", "0".repeat(5001));
+        let (m, e, s) = parse_decimal_float_parts(&frac).unwrap();
+        let d = FloatVal::from_parts_for_format(false, m, e, s, FpFormat::Binary64);
+        assert_eq!(d.to_f64(), 1.0);
+
+        let scaled = format!("1{}.0e-5001", "0".repeat(5001));
+        let (m, e, s) = parse_decimal_float_parts(&scaled).unwrap();
+        let e_val = FloatVal::from_parts_for_format(false, m, e, s, FpFormat::Binary64);
+        assert_eq!(e_val.to_f64(), 1.0);
+    }
+
+    /// Subnormal x87/binary128 literals slightly above a half-ulp tie must
+    /// round once directly to the target format without double-rounding.
+    #[test]
+    fn x87_and_binary128_subnormal_no_double_rounding() {
+        // 0x5.0000000000000000000000000000001p-16446L: 2.5 ulp + 2^-124 ulp -> 3.
+        let mantissa: u128 = (5u128 << 124) | 1;
+        let v = FloatVal::from_parts_for_format(
+            false,
+            mantissa,
+            -16446 - 124,
+            false,
+            FpFormat::X87Extended,
+        );
+        let bytes = v.to_x87_bytes();
+        let lo = u64::from_le_bytes(bytes[..8].try_into().unwrap());
+        assert_eq!(lo, 3);
+
+        // Same phenomenon in binary128: 2.5 ulp + tiny -> 3.
+        let v128 = FloatVal::from_parts_for_format(
+            false,
+            (5u128 << 124) | 1,
+            -16495 - 124,
+            false,
+            FpFormat::Binary128,
+        );
+        assert_eq!(v128.to_bits(FpFormat::Binary128), 3);
     }
 
     /// A subnormal is rounded to nearest, not truncated.

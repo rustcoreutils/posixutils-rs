@@ -17,7 +17,7 @@ use crate::diag;
 use crate::strings::StringId;
 use crate::symbol::{Namespace, SymbolId};
 use crate::token::lexer::Position;
-use crate::token::lexer::{payload_text, TokenType, TokenValue};
+use crate::token::lexer::{payload_bytes, payload_text, TokenType, TokenValue};
 use crate::token::literal;
 use crate::types::{TypeId, TypeKind, TypeModifiers};
 use gettextrs::gettext;
@@ -66,7 +66,8 @@ impl Parser<'_> {
                     }
                 } else if depth == 1 {
                     if let TokenValue::String(s) = &self.current().value {
-                        label.push_str(&payload_text(s));
+                        let elements = literal::parse_string_literal(s);
+                        label.push_str(&payload_text(&literal::literal_bytes(&elements)));
                     }
                 }
                 self.advance();
@@ -464,9 +465,52 @@ impl Parser<'_> {
             }
         }
 
-        // The literal's value is a payload, one `char` per byte; the
-        // assembler is handed text, decoded from those bytes.
-        Ok(payload_text(&result))
+        // Decode the Latin-1 byte payload to UTF-8 text without corrupting
+        // raw non-UTF-8 bytes (such as `\377` inside `.ascii "A\377B"`):
+        // valid UTF-8 sequences stay intact, while invalid bytes inside
+        // double-quoted assembler string literals are re-escaped as 3-digit
+        // octal escapes so GNU/LLVM `as` emits the exact byte.
+        let raw: Vec<u8> = payload_bytes(&result).collect();
+        match String::from_utf8(raw) {
+            Ok(s) => Ok(s),
+            Err(e) => {
+                let bytes = e.into_bytes();
+                let mut out = String::with_capacity(bytes.len());
+                let mut in_quotes = false;
+                let mut escaped = false;
+                let mut i = 0;
+                while i < bytes.len() {
+                    if let Some(chunk) = std::str::from_utf8(&bytes[i..]).ok().or_else(|| {
+                        let err = std::str::from_utf8(&bytes[i..]).unwrap_err();
+                        (err.valid_up_to() > 0)
+                            .then(|| std::str::from_utf8(&bytes[i..i + err.valid_up_to()]).unwrap())
+                    }) {
+                        for b in chunk.bytes() {
+                            if escaped {
+                                escaped = false;
+                            } else if b == b'\\' && in_quotes {
+                                escaped = true;
+                            } else if b == b'"' {
+                                in_quotes = !in_quotes;
+                            }
+                        }
+                        out.push_str(chunk);
+                        i += chunk.len();
+                    } else {
+                        let b = bytes[i];
+                        if in_quotes {
+                            use std::fmt::Write;
+                            let _ = write!(out, "\\{:03o}", b);
+                        } else {
+                            out.push('\u{FFFD}');
+                        }
+                        escaped = false;
+                        i += 1;
+                    }
+                }
+                Ok(out)
+            }
+        }
     }
 
     /// Parse asm operand list: [name] "constraint" (expr), ...

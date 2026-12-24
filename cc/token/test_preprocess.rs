@@ -3568,3 +3568,74 @@ fn test_line_directive_diagnostics_and_markers() {
         "unexpected -E -dD output:\n{text}"
     );
 }
+
+/// Non-UTF-8 `#include` filenames (on Unix) and Latin-1 comments under `-E -C`
+/// must survive byte-for-byte without U+FFFD substitution.
+#[test]
+fn test_non_utf8_include_and_latin1_comment_preserved() {
+    // Latin-1 comment under -E -C.
+    let src: &[u8] = b"/* caf\xe9 */\nint x;\n";
+    let mut idents = IdentTable::new();
+    let stream = diag::init_stream("c1.c");
+    let tokens = Tokenizer::new(src, stream, &mut idents)
+        .keeping_comments(true)
+        .tokenize();
+    let cfg = PreprocessConfig {
+        preprocess_only: true,
+        comments: Comments::InText,
+        ..Default::default()
+    };
+    let (out, _) = preprocess_collecting(tokens, &Target::host(), &mut idents, "c1.c", &cfg);
+    let mut rendered = Vec::new();
+    crate::token::ppoutput::write_preprocessed(
+        &mut rendered,
+        &out,
+        &idents,
+        "c1.c",
+        crate::token::ppoutput::InitialDefinitions::default(),
+        crate::token::ppoutput::Layout {
+            markers: false,
+            language: LexerMode::C,
+            preprocessed: false,
+        },
+    )
+    .unwrap();
+    assert!(
+        rendered.windows(6).any(|w| w == b"caf\xe9 *"),
+        "expected raw 0xe9 byte in -E -C output, got: {rendered:?}"
+    );
+
+    #[cfg(unix)]
+    {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+        let base = std::env::temp_dir().join(format!("c17_nonutf8_inc_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        struct Guard(std::path::PathBuf);
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _guard = Guard(base.clone());
+        let hdr_path = base.join(OsStr::from_bytes(b"caf\xe9.h"));
+        if std::fs::write(&hdr_path, b"#define NONUTF8_HDR 99\n").is_ok() {
+            let src_inc: &[u8] = b"#include \"caf\xe9.h\"\nint v = NONUTF8_HDR;\n";
+            let mut idents2 = IdentTable::new();
+            let s2 = diag::init_stream("u1.c");
+            let toks2 = Tokenizer::new(src_inc, s2, &mut idents2).tokenize();
+            let inc_dirs = vec![base.to_string_lossy().into_owned()];
+            let cfg2 = PreprocessConfig {
+                include_paths: &inc_dirs,
+                ..Default::default()
+            };
+            let (out2, _) =
+                preprocess_collecting(toks2, &Target::host(), &mut idents2, "u1.c", &cfg2);
+            assert!(
+                get_token_strings(&out2, &idents2).contains(&"99".to_string()),
+                "expected non-UTF-8 header to be included"
+            );
+        }
+    }
+}

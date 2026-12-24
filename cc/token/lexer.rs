@@ -1350,7 +1350,7 @@ impl<'a, 'b> Tokenizer<'a, 'b> {
         while let [rest @ .., b'\n' | b'\r'] = text {
             text = rest;
         }
-        let text = String::from_utf8_lossy(text).into_owned();
+        let text = bytes_payload(text);
         Some(Token::with_value(
             TokenType::Comment,
             pos,
@@ -1905,6 +1905,10 @@ pub fn write_token(out: &mut Vec<u8>, token: &Token, strings: &StringTable) {
             TokenValue::HeaderName(h) if token.typ == TokenType::HeaderName => {
                 out.extend(payload_bytes(h))
             }
+            // Kept comments carry raw source bytes in the same Latin-1 payload.
+            TokenValue::String(s) if token.typ == TokenType::Comment => {
+                out.extend(payload_bytes(s))
+            }
             TokenValue::Special(v) if token.typ == TokenType::Special => {
                 match token.punctuator(*v) {
                     Punctuator::Byte(b) => out.push(b),
@@ -1994,7 +1998,7 @@ fn show_other_token(token: &Token, strings: &StringTable) -> String {
             _ => "<PRAGMA>".to_string(),
         },
         TokenType::Comment => match &token.value {
-            TokenValue::String(s) => s.clone(),
+            TokenValue::String(s) => payload_text(s),
             _ => String::new(),
         },
         TokenType::Ident => {

@@ -3150,26 +3150,6 @@ impl<'a> Parser<'a> {
 
         if spelling.is_float {
             let float_suffix = FloatSuffix::parse(&suffix).ok_or_else(bad)?;
-            let value: FloatVal = if is_hex {
-                // Hex float parsing: 0x[hex-digits].[hex-digits]p[±exponent]
-                // Value = significand × 2^exponent.
-                // `parse_hex_float_parts` is exact, so the literal reaches the
-                // target format without passing through `f64` -- which would
-                // flush `0x1p-16382L` to zero before its type is even known.
-                let (mantissa, exp2) = Self::parse_hex_float_parts(&body).map_err(|_| {
-                    ParseError::new(format!("invalid hex float literal: {}", s), pos)
-                })?;
-                FloatVal::from_parts(false, mantissa, exp2)
-            } else {
-                // Exact, like the hex path: the digits are scaled by a power
-                // of ten in full precision and only rounded once, at the
-                // target's width. Going through `f64` cost a `long double`
-                // eleven of its significand bits and flushed anything outside
-                // double's range before the type was even known.
-                let (mantissa, exp2) = crate::float::parse_decimal_float_parts(&body)
-                    .map_err(|_| ParseError::new(format!("invalid float literal: {}", s), pos))?;
-                FloatVal::from_parts(false, mantissa, exp2)
-            };
             let typ = match float_suffix {
                 FloatSuffix::None => self.types.double_id,
                 FloatSuffix::F => self.types.float_id,
@@ -3201,6 +3181,18 @@ impl<'a> Parser<'a> {
                     }
                     self.types.float128_id
                 }
+            };
+            let fmt = self.types.fp_format(typ).expect("floating literal format");
+            let value: FloatVal = if is_hex {
+                let (mantissa, exp2, sticky) =
+                    Self::parse_hex_float_parts(&body).map_err(|_| {
+                        ParseError::new(format!("invalid hex float literal: {}", s), pos)
+                    })?;
+                FloatVal::from_parts_for_format(false, mantissa, exp2, sticky, fmt)
+            } else {
+                let (mantissa, exp2, sticky) = crate::float::parse_decimal_float_parts(&body)
+                    .map_err(|_| ParseError::new(format!("invalid float literal: {}", s), pos))?;
+                FloatVal::from_parts_for_format(false, mantissa, exp2, sticky, fmt)
             };
             let lit = Self::typed_expr(ExprKind::FloatLit(value), typ, pos);
             Ok(self.imaginary_if(lit, is_imaginary, typ, pos))
@@ -3335,7 +3327,7 @@ impl<'a> Parser<'a> {
     ///
     /// Returned separately from [`parse_hex_float`] so a wider target format
     /// can use the full significand rather than whatever survived an `f64`.
-    fn parse_hex_float_parts(s: &str) -> Result<(u128, i32), ()> {
+    fn parse_hex_float_parts(s: &str) -> Result<(u128, i32, bool), ()> {
         let s = s
             .strip_prefix("0x")
             .or_else(|| s.strip_prefix("0X"))
@@ -3353,11 +3345,6 @@ impl<'a> Parser<'a> {
             return Err(());
         }
 
-        // Accumulate the significand as an integer, remembering how far the
-        // radix point moved. A u128 holds 32 hex digits; the previous code
-        // used a u64 and shifted by `4 * digits`, so a 16-digit fraction
-        // shifted by 64 -- which wraps to a shift of 0 in release, turning
-        // `0x1.0000000000000002p0` into 3.0 rather than a value near 1.
         let mut mantissa: u128 = 0;
         let mut exp2 = exponent;
         let mut sticky = false;
@@ -3386,10 +3373,7 @@ impl<'a> Parser<'a> {
             return Err(());
         }
 
-        if sticky {
-            mantissa |= 1;
-        }
-        Ok((mantissa, exp2))
+        Ok((mantissa, exp2, sticky))
     }
 }
 

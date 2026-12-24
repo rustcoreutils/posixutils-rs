@@ -1581,7 +1581,7 @@ impl<'a> Preprocessor<'a> {
         // rather than the source's, as gcc's `-include` is -- and named from
         // it, `./inc.h` -- then `-I`, then the system paths.
         let source_dir = std::mem::replace(&mut self.current_dir, ".".to_string());
-        let found = self.find_include_file(path, false, false);
+        let found = self.find_include_file(Path::new(path), false, false);
         self.current_dir = source_dir;
         match found {
             Some((IncludeSource::File(found), pos)) => {

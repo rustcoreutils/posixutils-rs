@@ -1877,6 +1877,20 @@ pub fn is_isa_flag(flag: &str) -> bool {
     isa_edit(flag).is_some()
 }
 
+/// Whether `flag` explicitly enables an x86-64 ISA extension above c17's
+/// SSE4.2 ceiling (AVX, AVX2, FMA, FMA4, F16C, XOP, AVX-512, AVX-VNNI, etc.).
+///
+/// Positive `-m<ext>` flags in this set are rejected cleanly by the driver so
+/// build-system probes accurately discover that AVX/FMA is unsupported, while
+/// `-mno-<ext>` stays accepted as a no-op and `-march=<cpu>` stays capped at
+/// SSE4.2 + POPCNT without claiming `__AVX*__` or `__FMA__`.
+pub fn is_unsupported_isa_flag(flag: &str) -> bool {
+    matches!(
+        isa_edit(flag),
+        Some(IsaEdit::Enable(exts)) if exts.0 & IsaSet::AVX.disabling().0 != 0
+    )
+}
+
 /// Whether `name` is an extension a `target` attribute may name.
 pub(crate) fn is_isa_name(name: &str) -> bool {
     name == "sse4" || IsaSet::by_name(name).is_some()
@@ -1920,9 +1934,10 @@ impl X86Isa {
             named = named.with(exts);
         }
         set = set.with(arch.without(named));
-        Self {
-            set: set.with_followers(named, |_| true),
-        }
+        let set = set
+            .with_followers(named, |_| true)
+            .without(IsaSet::AVX.disabling());
+        Self { set }
     }
 
     /// The ISA a function with `__attribute__((target(...)))` is compiled
@@ -1953,7 +1968,9 @@ impl X86Isa {
             }
         }
         Self {
-            set: set.with_followers(named, |leader| enabled.has(leader)),
+            set: set
+                .with_followers(named, |leader| enabled.has(leader))
+                .without(IsaSet::AVX.disabling()),
         }
     }
 
@@ -2980,26 +2997,23 @@ mod tests {
         assert_eq!(isa(&["-msse4.2"]).simd(), X86Simd::Sse42);
         assert!(has(&["-msse4.2"], "__POPCNT__"));
         assert_eq!(isa(&["-march=x86-64-v2"]), isa(&["-msse4.2"]));
-        assert_eq!(isa(&["-mavx2"]).simd(), X86Simd::Sse42);
-        assert!(isa(&["-mavx2"]).includes(isa(&["-mavx"])));
-        assert!(!isa(&["-mavx"]).includes(isa(&["-mavx2"])));
+        assert_eq!(isa(&["-march=haswell"]), isa(&["-msse4.2"]));
+        assert_eq!(isa(&["-msse4.2"]).simd(), X86Simd::Sse42);
+        assert!(isa(&["-msse4.2"]).includes(isa(&["-msse4.1"])));
+        assert!(!isa(&["-msse4.1"]).includes(isa(&["-msse4.2"])));
         assert!(isa(&[]).includes(isa(&["-mno-mmx"])));
-        assert_eq!(
-            isa(&["-mfma"]).fused_multiply_add(),
-            Some(FusedMultiplyAdd::Fma3)
-        );
-        assert_eq!(
-            isa(&["-mfma4"]).fused_multiply_add(),
-            Some(FusedMultiplyAdd::Fma4)
-        );
-        assert_eq!(
-            isa(&["-mavx512f"]).fused_multiply_add(),
-            Some(FusedMultiplyAdd::Fma3)
-        );
-        assert_eq!(isa(&["-mfma", "-mno-avx"]).fused_multiply_add(), None);
-        assert_eq!(isa(&["-mavx2"]).biggest_alignment(), 32);
-        assert_eq!(isa(&["-mavx512f"]).biggest_alignment(), 64);
-        assert_eq!(isa(&["-mavx512f", "-mno-avx512bw"]).biggest_alignment(), 64);
+        // AVX/FMA/AVX-512 flags are rejected by the driver and capped off here.
+        for flag in ["-mavx", "-mavx2", "-mfma", "-mfma4", "-mavx512f", "-mf16c"] {
+            assert!(is_unsupported_isa_flag(flag), "{flag}");
+            assert!(!has(&[flag], "__AVX__"), "{flag}");
+            assert!(!has(&[flag], "__AVX2__"), "{flag}");
+            assert!(!has(&[flag], "__FMA__"), "{flag}");
+            assert_eq!(isa(&[flag]).fused_multiply_add(), None, "{flag}");
+            assert_eq!(isa(&[flag]).biggest_alignment(), 16, "{flag}");
+        }
+        for flag in ["-mno-avx", "-mno-avx2", "-mno-fma", "-msse4.2"] {
+            assert!(!is_unsupported_isa_flag(flag), "{flag}");
+        }
         assert!(ISA_FEATURES.len() <= 128, "IsaSet holds 128");
         for f in ISA_FEATURES {
             assert!(is_isa_flag(&format!("-m{}", f.name)), "{}", f.name);

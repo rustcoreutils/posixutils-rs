@@ -84,37 +84,10 @@ fn isa_macros(flags: &[&str]) -> (String, String) {
 fn isa_flags_define_gccs_macros() {
     const BASE: &str = "MMX FXSR";
     const SSE42: &str = "MMX FXSR SSE3 SSSE3 SSE4_1 SSE4_2 POPCNT CRC32";
-    let avx = format!("{SSE42} XSAVE AVX");
     let rows: Vec<(&str, String, &str)> = vec![
         ("", BASE.into(), "16"),
         ("-msse4", SSE42.into(), "16"),
-        ("-mavx", avx.clone(), "32"),
-        ("-mavx2", format!("{avx} AVX2"), "32"),
-        ("-mfma", format!("{avx} FMA FP_FAST_FMA FP_FAST_FMAF"), "32"),
-        (
-            "-mfma4",
-            "MMX FXSR SSE3 SSSE3 SSE4_1 SSE4_2 POPCNT CRC32 SSE4A XSAVE AVX FMA4 \
-             FP_FAST_FMA FP_FAST_FMAF"
-                .into(),
-            "32",
-        ),
-        (
-            "-mavx512f",
-            format!("{avx} AVX2 AVX512F FP_FAST_FMA FP_FAST_FMAF"),
-            "64",
-        ),
-        (
-            "-mavx512vp2intersect -mno-avx512dq",
-            format!("{avx} AVX2 AVX512F AVX512VP2INTERSECT FP_FAST_FMA FP_FAST_FMAF"),
-            "64",
-        ),
-        ("-mavx2 -mno-avx", format!("{SSE42} XSAVE"), "16"),
-        ("-mno-avx -mavx2", format!("{avx} AVX2"), "32"),
-        (
-            "-mavx -mno-sse4.1",
-            "MMX FXSR SSE3 SSSE3 XSAVE".into(),
-            "16",
-        ),
+        ("-msse4.2 -mno-sse4.1", "MMX FXSR SSE3 SSSE3".into(), "16"),
         (
             "-mno-crc32 -msse4.2",
             "MMX FXSR SSE3 SSSE3 SSE4_1 SSE4_2 POPCNT".into(),
@@ -142,15 +115,14 @@ fn isa_flags_define_gccs_macros() {
     }
 }
 
-/// `__attribute__((aligned))` with no argument asks for
-/// `__BIGGEST_ALIGNMENT__`, which AVX raises to 32 and AVX512F to 64.
+/// `__attribute__((aligned))` with no argument asks for `__BIGGEST_ALIGNMENT__`.
 #[test]
 fn isa_flags_bare_aligned_follows_biggest_alignment() {
     let src = "struct __attribute__((aligned)) s { char c; };\n\
                _Static_assert(_Alignof(struct s) == __BIGGEST_ALIGNMENT__, \"bare aligned\");\n\
                _Static_assert(__BIGGEST_ALIGNMENT__ == WANT, \"biggest\");\n\
                int x;\n";
-    for (flag, want) in [("-msse4.2", "16"), ("-mavx2", "32"), ("-mavx512f", "64")] {
+    for (flag, want) in [("-msse4.2", "16"), ("-march=haswell", "16")] {
         let define = format!("-DWANT={want}");
         asm_for_at(
             "c17_isa_aligned_",
@@ -207,11 +179,7 @@ fn isa_flags_sse2avx_reaches_the_assembler() {
     let src = w.write("m.c", "double f(double a, double b) { return a * b; }\n");
     let obj = w.join("m.o");
     let prefix = format!("-B{}", s(&dir));
-    for (flags, passed) in [
-        (&["-msse2avx"][..], true),
-        (&["-mavx", "-msse2avx"][..], false),
-        (&[][..], false),
-    ] {
+    for (flags, passed) in [(&["-msse2avx"][..], true), (&[][..], false)] {
         let _ = std::fs::remove_file(&log);
         let mut argv = vec![prefix.as_str(), "-c", "-o"];
         let obj_s = s(&obj);
@@ -230,58 +198,16 @@ fn isa_flags_sse2avx_reaches_the_assembler() {
     }
 }
 
-/// With FMA -- `-mfma`, `-mfma4` or AVX512F -- `fma` is one instruction,
-/// as in gcc, rounded once; without it, a call to the library's.
+/// Without FMA (rejected on x86-64 along with AVX), `__builtin_fma` lowers to
+/// a libm call rather than `vfmadd`.
 #[test]
-fn isa_flags_fma_is_inline_with_fma() {
+fn isa_flags_fma_calls_libm_on_x86_64() {
     let src = "double f(double a, double b, double c) { return __builtin_fma(a, b, c); }\n\
                float g(float a, float b, float c) { return __builtin_fmaf(a, b, c); }\n";
     let x86 = "--target=x86_64-unknown-linux-gnu";
-    let asm = asm_for_at("c17_isa_fma_", src, &[x86, "-O2", "-mfma"]);
-    assert!(asm.contains("vfmadd") && asm.contains("sd"), "{asm}");
-    assert!(!asm.contains("call"), "{asm}");
-    let asm = asm_for_at("c17_isa_fma512_", src, &[x86, "-O2", "-mavx512f"]);
-    assert!(asm.contains("vfmadd"), "{asm}");
-    let asm = asm_for_at("c17_isa_fma4_", src, &[x86, "-O2", "-mfma4"]);
-    assert!(
-        asm.contains("vfmaddsd") && asm.contains("vfmaddss"),
-        "{asm}"
-    );
     let asm = asm_for_at("c17_isa_nofma_", src, &[x86, "-O2"]);
     assert!(asm.contains("fma"), "{asm}");
     assert!(!asm.contains("vfmadd"), "{asm}");
-}
-
-/// The inline `fma` rounds once: 1 + 2^-52 squared, less 1 + 2^-51, is
-/// 2^-104 only when the product is not rounded first. Run where the CPU
-/// has FMA; the test of that is the program's own.
-#[cfg(target_arch = "x86_64")]
-#[test]
-fn isa_flags_fma_rounds_once() {
-    let src = r#"
-static double fused(double a, double b, double c) { return __builtin_fma(a, b, c); }
-static float fusedf(float a, float b, float c) { return __builtin_fmaf(a, b, c); }
-int main(void) {
-    __builtin_cpu_init();
-    if (!__builtin_cpu_supports("fma"))
-        return 0;
-    volatile double x = 1.0 + 0x1p-52, y = -(1.0 + 0x1p-51);
-    if (fused(x, x, y) != 0x1p-104)
-        return 1;
-    volatile float xf = 1.0f + 0x1p-23f, yf = -(1.0f + 0x1p-22f);
-    if (fusedf(xf, xf, yf) != 0x1p-46f)
-        return 2;
-    return 0;
-}
-"#;
-    for opt in ["-O0", "-O2"] {
-        let flags = vec![opt.to_string(), "-mfma".to_string()];
-        assert_eq!(
-            crate::common::compile_and_run("isa_fma_rounds_once", src, &flags),
-            0,
-            "{opt}"
-        );
-    }
 }
 
 /// The baseline's own macros, which the kernel's options take away, as
@@ -350,5 +276,64 @@ fn isa_flags_baseline_macros() {
             })
             .collect();
         assert_eq!(on.join(" "), *want, "{flags:?}");
+    }
+}
+
+/// SPEC-10: explicit `-mavx*` / `-mfma*` flags are rejected cleanly (never
+/// claiming `__AVX__`/`__AVX2__`/`__FMA__` without AVX intrinsics/codegen),
+/// while `-mno-avx*` stays accepted as a no-op and `-march=<cpu>` stays
+/// accepted capped at SSE4.2 + POPCNT.
+#[test]
+fn isa_flags_reject_avx_and_fma_and_cap_march() {
+    let w = WorkDir::new("isa_no_avx");
+    let src = w.write("t.c", "int x;\n");
+    let out = w.join("t.s");
+
+    for flag in [
+        "-mavx",
+        "-mavx2",
+        "-mfma",
+        "-mfma4",
+        "-mf16c",
+        "-mxop",
+        "-mavx512f",
+        "-mavx512bw",
+        "-mavxvnni",
+    ] {
+        let r = run_c17(&[
+            "--target=x86_64-unknown-linux-gnu",
+            flag,
+            "-S",
+            &s(&src),
+            "-o",
+            &s(&out),
+        ]);
+        assert!(!r.success, "{flag} must be rejected");
+        assert!(
+            r.stderr.contains("unsupported") || r.stderr.contains("not supported"),
+            "{flag}: unexpected stderr: {}",
+            r.stderr
+        );
+    }
+
+    // `-mno-avx*` and `-mno-fma` stay accepted as no-ops (e.g. kernel CFLAGS).
+    for flag in ["-mno-avx", "-mno-avx2", "-mno-fma", "-mno-avx512f"] {
+        let r = run_c17(&[
+            "--target=x86_64-unknown-linux-gnu",
+            flag,
+            "-S",
+            &s(&src),
+            "-o",
+            &s(&out),
+        ]);
+        assert!(r.success, "{flag} should be accepted: {}", r.stderr);
+    }
+
+    // `-march=haswell` / `-march=x86-64-v3` stay accepted, capped at SSE4.2.
+    for flag in ["-march=haswell", "-march=x86-64-v3", "-march=native"] {
+        let (on, biggest) = isa_macros(&[flag]);
+        assert!(!on.contains("AVX"), "{flag} defined AVX: {on}");
+        assert!(!on.contains("FMA"), "{flag} defined FMA: {on}");
+        assert_eq!(biggest, "16", "{flag}: __BIGGEST_ALIGNMENT__");
     }
 }

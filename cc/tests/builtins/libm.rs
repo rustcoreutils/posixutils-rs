@@ -559,18 +559,12 @@ int main(void)
 }
 "#;
     run_everywhere("libm_values", code, &[], true);
-    // Again where `roundsd` computes the roundings (SSE4.1) and `vfmadd`
-    // the fused multiply-adds (FMA), on a host that has them.
-    if cfg!(target_arch = "x86_64") {
-        for (flag, feature) in [("-msse4.1", "sse4.1"), ("-mfma", "fma")] {
-            if !host_has(feature) {
-                continue;
-            }
-            for opt in ["-O0", "-O2"] {
-                let flags: Vec<String> = [opt, flag, "-lm"].map(String::from).to_vec();
-                let rc = compile_and_run(&format!("libm_values{flag}"), code, &flags);
-                assert_eq!(rc, 0, "{flag} {opt}");
-            }
+    // Again where `roundsd` computes the roundings (SSE4.1), on a host that has it.
+    if cfg!(target_arch = "x86_64") && host_has("sse4.1") {
+        for opt in ["-O0", "-O2"] {
+            let flags: Vec<String> = [opt, "-msse4.1", "-lm"].map(String::from).to_vec();
+            let rc = compile_and_run("libm_values-msse4.1", code, &flags);
+            assert_eq!(rc, 0, "-msse4.1 {opt}");
         }
     }
 }

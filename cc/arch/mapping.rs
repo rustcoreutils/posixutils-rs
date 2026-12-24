@@ -2505,22 +2505,18 @@ mod tests {
             assert!(!computes_in_place(op, FpFormat::X87Extended, &x86, base));
         }
 
-        // fmin, fmax and fma: instructions on aarch64, calls on x86-64 --
-        // but for `fma` where the function's ISA has a fused multiply-add.
+        // fmin, fmax and fma: instructions on aarch64, calls on x86-64
+        // (AVX/FMA flags are capped off above SSE4.2).
         let isa = |flag: &str| X86Isa::from_flags(&[flag.to_string()]);
         for op in [Opcode::FMin, Opcode::FMax, Opcode::Fma] {
             for fmt in [FpFormat::Binary32, FpFormat::Binary64] {
                 assert!(computes_in_place(op, fmt, &a64, base), "{op:?}");
                 assert!(!computes_in_place(op, fmt, &x86, base), "{op:?}");
-                for fused in ["-mfma", "-mfma4", "-mavx512f"] {
-                    let in_place = computes_in_place(op, fmt, &x86, isa(fused));
-                    assert_eq!(in_place, op == Opcode::Fma, "{op:?} {fused}");
-                }
-                assert!(!computes_in_place(op, fmt, &x86, isa("-mavx2")), "{op:?}");
+                assert!(!computes_in_place(op, fmt, &x86, isa("-msse4.2")), "{op:?}");
             }
             assert!(!computes_in_place(op, FpFormat::Binary128, &a64, base));
             let x87 = FpFormat::X87Extended;
-            assert!(!computes_in_place(op, x87, &x86, isa("-mfma")), "{op:?}");
+            assert!(!computes_in_place(op, x87, &x86, isa("-msse4.2")), "{op:?}");
         }
     }
 

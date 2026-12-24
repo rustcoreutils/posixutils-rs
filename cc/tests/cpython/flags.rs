@@ -46,25 +46,23 @@ int main(void) {
     assert_eq!(compile_and_run("cpython_flags_pthread", code, &extra), 0);
 }
 
-/// The instruction-set flags CPython's configure probes for its HACL*
-/// SIMD builds are x86-64 options: accepted there, with the macros that
-/// say so, and unrecognized on aarch64, as gcc has them.
+/// The SSE instruction-set flags CPython's configure probes are x86-64
+/// options: accepted through SSE4.2 (with macros), unrecognized on aarch64,
+/// and `-mavx2` is rejected cleanly because c17 does not generate AVX code.
 #[test]
 fn cpython_flags_m_flags() {
     let code = r#"
 int main(void) {
-#if defined(__x86_64__) && !(defined(__SSE4_2__) && defined(__AVX2__))
+#if defined(__x86_64__) && !defined(__SSE4_2__)
     return 1;
 #endif
     return 0;
 }
 "#;
-    let extra: Vec<String> = [
-        "-msse", "-msse2", "-msse3", "-msse4.1", "-msse4.2", "-mavx2",
-    ]
-    .iter()
-    .map(|f| f.to_string())
-    .collect();
+    let extra: Vec<String> = ["-msse", "-msse2", "-msse3", "-msse4.1", "-msse4.2"]
+        .iter()
+        .map(|f| f.to_string())
+        .collect();
     let code_of = compile_and_run("cpython_flags_mflags", code, &extra);
     if cfg!(target_arch = "x86_64") {
         assert_eq!(code_of, 0);

@@ -3223,6 +3223,15 @@ fn check_machine_flags(flags: &[String], target: &Target) {
         );
         std::process::exit(1);
     }
+    if target.arch == target::Arch::X86_64 {
+        if let Some(flag) = flags.iter().find(|f| target::is_unsupported_isa_flag(f)) {
+            eprintln!(
+                "c17: error: unsupported option '{}' (AVX/FMA extensions are not supported)",
+                flag
+            );
+            std::process::exit(1);
+        }
+    }
     if let Err(lines) = machine::check_tls_dialect(flags, target.arch) {
         for line in lines {
             eprintln!("c17: {line}");

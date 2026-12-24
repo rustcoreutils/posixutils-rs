@@ -1232,7 +1232,10 @@ impl<'a> Preprocessor<'a> {
 
         // The `"..."` form searches the including file's own directory first
         // (POSIX c17, OPTIONS, -I), then proceeds as for the `<...>` form.
-        if !is_system && !is_include_next {
+        // In the primary source file (`include_depth == 0`), `#include_next`
+        // and `__has_include_next` have no enclosing header to advance past,
+        // so gcc and clang fall back to normal search from `current_dir`.
+        if !is_system && (!is_include_next || self.include_depth == 0) {
             let relative_path = Path::new(&self.current_dir).join(filename);
             if relative_path.exists() {
                 return Some((IncludeSource::File(relative_path), None));
@@ -2116,16 +2119,37 @@ impl<'a> Preprocessor<'a> {
     /// `__has_include` / `__has_include_next`: whether the `#include` or
     /// `#include_next` of the operand would find a file.
     pub(super) fn eval_has_include(
-        &self,
+        &mut self,
         args: &[Vec<Token>],
-        idents: &IdentTable,
+        idents: &mut IdentTable,
         is_include_next: bool,
     ) -> bool {
         if args.is_empty() {
             return false;
         }
+        let arg = &args[0];
+        let needs_expansion = !arg.is_empty()
+            && !matches!(
+                arg[0].value,
+                TokenValue::String(_) | TokenValue::HeaderName(_)
+            )
+            && !matches!(arg[0].value, TokenValue::Special(c) if c == b'<' as u32);
+        let expanded;
+        let path_tokens = if needs_expansion {
+            self.cond_stack.push(Conditional {
+                state: CondState::Active,
+                had_true: true,
+                seen_else: false,
+                pos: Position::default(),
+            });
+            expanded = self.preprocess(arg.clone(), idents);
+            self.cond_stack.pop();
+            &expanded
+        } else {
+            arg
+        };
 
-        let Some((filename, is_system)) = self.parse_include_path(&args[0], idents) else {
+        let Some((filename, is_system)) = self.parse_include_path(path_tokens, idents) else {
             return false;
         };
         self.find_include_file(&filename, is_system, is_include_next)

@@ -3302,3 +3302,47 @@ fn test_comments_in_macro_arguments_are_kept() {
     );
     assert_eq!(kept_comments(src, Comments::Dropped), ["a b"]);
 }
+
+#[test]
+fn test_has_include_expands_macro_and_primary_next() {
+    let dir = std::env::temp_dir().join(format!("c17_has_inc_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    struct Guard(std::path::PathBuf);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let _guard = Guard(dir.clone());
+
+    let hdr = dir.join("local_hdr.h");
+    std::fs::write(&hdr, "/* empty */\n").unwrap();
+    let src_path = dir.join("main.c");
+    let src = "\
+#define HDR \"local_hdr.h\"
+int a = __has_include(\"local_hdr.h\");
+int b = __has_include(HDR);
+int c = __has_include_next(\"local_hdr.h\");
+int d = __has_include_next(HDR);
+int e = __has_include(\"missing_hdr.h\");
+";
+    let mut idents = IdentTable::new();
+    let tokens = Tokenizer::new(src.as_bytes(), 0, &mut idents).tokenize();
+    let config = PreprocessConfig::default();
+    let (out, _) = preprocess_collecting(
+        tokens,
+        &Target::host(),
+        &mut idents,
+        src_path.to_str().unwrap(),
+        &config,
+    );
+    let nums: Vec<&str> = out
+        .iter()
+        .filter_map(|t| match &t.value {
+            TokenValue::Number(n) => Some(n.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(nums, ["1", "1", "1", "1", "0"]);
+}

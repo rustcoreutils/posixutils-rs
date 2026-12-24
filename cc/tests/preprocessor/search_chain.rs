@@ -138,3 +138,25 @@ fn search_chain_host_compiler_headers_come_last() {
         r.stderr
     );
 }
+
+#[test]
+fn search_chain_has_include_macro_and_primary_next() {
+    let dir = scratch();
+    std::fs::write(dir.path().join("local.h"), "/* ok */\n").unwrap();
+    std::fs::write(
+        dir.path().join("t.c"),
+        "\
+#define LOCAL \"local.h\"
+#if __has_include(\"local.h\") && __has_include(LOCAL) \\
+    && __has_include_next(\"local.h\") && __has_include_next(LOCAL) \\
+    && !__has_include(\"no_such_header.h\")
+int ok = 1;
+#else
+int ok = 0;
+#endif
+",
+    )
+    .unwrap();
+    let out = preprocess(dir.path(), &[], "t.c");
+    assert!(out.ends_with("int ok = 1;"), "{out}");
+}

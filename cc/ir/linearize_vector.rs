@@ -22,6 +22,7 @@ use super::linearize::{BlockVolatility, Linearizer};
 use super::{Instruction, Opcode, PseudoId, ShuffleIndices, SimdOp};
 use crate::abi::{get_abi_for_conv, CallingConv};
 use crate::float::FloatVal;
+use crate::ir::Access;
 use crate::parse::ast::{AssignOp, BinaryOp, Expr, ShuffleSelector, UnaryOp};
 use crate::types::{TypeId, TypeKind};
 use crate::units::Bits;
@@ -821,40 +822,63 @@ impl Linearizer<'_> {
 
     /// An assignment to a vector object: `=`, or `op=` computed lane by lane
     /// with the target as the left operand. The target is evaluated once,
-    /// and the value of the assignment is the object assigned to.
+    /// and the value of the assignment is a detached copy of the value stored
+    /// so sibling subexpressions mutating the target cannot alias it.
     pub(crate) fn emit_vector_assign(
         &mut self,
         op: AssignOp,
         target: &Expr,
         value: &Expr,
+        detach_result: bool,
     ) -> PseudoId {
         let typ = self.expr_type(target);
         let target_addr = self.linearize_lvalue(target);
-        let source = match op.binary_op() {
-            None => self.vector_addr(value),
+        let dst_vol = BlockVolatility {
+            dst: Access::of(self.types, typ),
+            src: Access::default(),
+        };
+        match op.binary_op() {
+            None => {
+                // `vector_addr` already honors volatility on `value`. When the
+                // assignment's value is used, copy into a detached temp first
+                // so `(v = a) + vbump(&v)` cannot alias `v` and a volatile
+                // target is written once without re-reading.
+                let source = self.vector_addr(value);
+                if !detach_result {
+                    self.copy_vector(target_addr, source, typ, dst_vol);
+                    return target_addr;
+                }
+                let copy = self.frame_temp_addr("__vassign", typ);
+                self.copy_vector(copy, source, typ, BlockVolatility::default());
+                self.copy_vector(target_addr, copy, typ, dst_vol);
+                copy
+            }
             Some(binop) => {
+                let lhs_addr = self.readable_storage(target_addr, typ);
                 let (lane, count, _) = self.vector_shape(typ);
                 let l = Lanes::Vector {
-                    addr: target_addr,
+                    addr: lhs_addr,
                     lane,
                 };
                 let r = self.vector_lanes_of(value, lane);
-                self.vector_binary_of(binop, l, r, (lane, count), typ, typ)
+                let result = self.vector_binary_of(binop, l, r, (lane, count), typ, typ);
+                self.copy_vector(target_addr, result, typ, dst_vol);
+                result
             }
-        };
-        let vol = self.block_volatility(self.expr_type(target), self.expr_type(value));
-        self.copy_vector(target_addr, source, typ, vol);
-        target_addr
+        }
     }
 
-    /// `++v`, `--v`, `v++` or `v--`: every lane stepped by one. A prefix
-    /// form is the object itself afterwards, a postfix one a copy of what it
-    /// held before.
+    /// `++v`, `--v`, `v++` or `v--`: every lane stepped by one. Returns a
+    /// detached copy of the resulting (prefix) or prior (postfix) value.
     pub(crate) fn emit_vector_step(&mut self, operand: &Expr, inc: bool, prefix: bool) -> PseudoId {
         let typ = self.expr_type(operand);
         let (lane, count, size) = self.vector_shape(typ);
         let addr = self.linearize_lvalue(operand);
-        let src = Lanes::Vector { addr, lane };
+        let readable = self.readable_storage(addr, typ);
+        let src = Lanes::Vector {
+            addr: readable,
+            lane,
+        };
         let old = (!prefix).then(|| self.vector_copy(src, typ));
         let one = if self.types.is_float(lane) {
             self.emit_fconst(FloatVal::from_f64(1.0), lane)
@@ -863,11 +887,17 @@ impl Linearizer<'_> {
         };
         let op = if inc { BinaryOp::Add } else { BinaryOp::Sub };
         let bits = self.types.value_bits(lane);
+        let next = self.frame_temp_addr("__vstep", typ);
         for i in 0..count {
             let a = self.vector_lane(src, i, lane);
             let v = self.emit_binary(op, a, one, lane, lane);
-            self.emit(Instruction::store(v, addr, i as i64 * size, lane, bits));
+            self.emit(Instruction::store(v, next, i as i64 * size, lane, bits));
         }
-        old.unwrap_or(addr)
+        let dst_vol = BlockVolatility {
+            dst: Access::of(self.types, typ),
+            src: Access::default(),
+        };
+        self.copy_vector(addr, next, typ, dst_vol);
+        old.unwrap_or(next)
     }
 }

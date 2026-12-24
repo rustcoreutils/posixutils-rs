@@ -1975,7 +1975,9 @@ impl<'a> Linearizer<'a> {
         self.next_bb = 0;
         self.locals.clear();
         self.sve_locals.clear();
+        self.vm_typedef_dims.clear();
         self.local_scope_stack.clear();
+        self.current_bb = None;
         self.label_map.clear();
         self.range_values.clear();
         self.break_targets.clear();
@@ -2850,6 +2852,23 @@ impl<'a> Linearizer<'a> {
         self.is_pure_expr(expr, Evaluation::Discarded)
     }
 
+    /// Whether `sym_id` is a non-weak global object defined in this
+    /// translation unit (guaranteed to have a valid mapped address, unlike an
+    /// `extern` or weak declaration which may resolve to NULL at link time).
+    fn is_mapped_global(&self, sym_id: SymbolId) -> bool {
+        let sym = self.symbols.get(sym_id);
+        let mods = self.types.modifiers(sym.typ);
+        if mods.contains(TypeModifiers::EXTERN) {
+            return false;
+        }
+        let name = self.symbol_name(sym_id);
+        !self
+            .module
+            .declared_symbol_attrs
+            .get(&name)
+            .is_some_and(|a| a.weak)
+    }
+
     /// Check if an expression is "pure" for the evaluation `how`
     /// ([`Evaluation`]). A speculatively pure expression is safe to evaluate
     /// where the program would not have, enabling cmov/csel codegen.
@@ -2897,8 +2916,18 @@ impl<'a> Linearizer<'a> {
             | ExprKind::Utf16StringLit(_)
             | ExprKind::Utf32StringLit(_) => true,
 
-            // Identifiers are pure unless volatile.
-            ExprKind::Ident(_) => !self.reads_volatile(expr),
+            // Identifiers are pure when discarded, or speculatively only if
+            // their address is guaranteed to be mapped (enum constants, local
+            // variables, or non-extern/non-weak globals defined in this TU).
+            // Speculating a load of an `extern`/weak symbol like `&w ? w : 7`
+            // dereferences NULL when `w` is undefined.
+            ExprKind::Ident(sym_id) => {
+                !self.reads_volatile(expr)
+                    && (!speculative
+                        || self.symbols.get(*sym_id).is_enum_constant()
+                        || self.locals.contains_key(sym_id)
+                        || self.is_mapped_global(*sym_id))
+            }
 
             // __func__ is a pure string-like value
             ExprKind::FuncName => true,
@@ -3245,7 +3274,9 @@ impl<'a> Linearizer<'a> {
     /// of its own types; one in a segment lies at an address none of those
     /// accesses could follow.
     pub(crate) fn readable_storage(&mut self, addr: PseudoId, typ: TypeId) -> PseudoId {
-        if self.types.address_space(typ) == AddressSpace::Generic {
+        if self.types.address_space(typ) == AddressSpace::Generic
+            && !self.types.contains_volatile(typ)
+        {
             return addr;
         }
         self.detach_value(addr, typ)
@@ -3254,6 +3285,20 @@ impl<'a> Linearizer<'a> {
     pub(crate) fn detach_value(&mut self, value: PseudoId, typ: TypeId) -> PseudoId {
         if !self.value_is_storage(typ) {
             return value;
+        }
+        if self.types.is_complex(typ) {
+            let (real, imag, base_typ, base_bits) = self.load_complex_halves(value, typ);
+            let copy = self.frame_temp_addr("__value_copy", typ);
+            let imag_offset = i64::from(base_bits.bytes_exact());
+            self.emit(Instruction::store(real, copy, 0, base_typ, base_bits));
+            self.emit(Instruction::store(
+                imag,
+                copy,
+                imag_offset,
+                base_typ,
+                base_bits,
+            ));
+            return copy;
         }
         let copy = self.frame_temp_addr("__value_copy", typ);
         let bytes = self.types.byte_size(typ);
@@ -3382,6 +3427,7 @@ impl<'a> Linearizer<'a> {
                 self.emit_const(0, self.types.ulong_id)
             }
             ExprKind::Ident(symbol_id) => {
+                self.check_inline_static_reference(*symbol_id);
                 let local = self.locals.get(symbol_id).cloned();
                 let (sym, typ) = match local {
                     Some(LocalVarInfo {
@@ -4982,6 +5028,8 @@ impl<'a> Linearizer<'a> {
             let param_is_int = self.types.is_integer(param_type);
             let arg_is_fp = self.types.is_float(arg_type);
             let param_is_fp = self.types.is_float(param_type);
+            let arg_is_ptr = self.types.kind(arg_type) == TypeKind::Pointer;
+            let param_is_ptr = self.types.kind(param_type) == TypeKind::Pointer;
 
             let needs_convert =
                 // Integer widening (int→long, long→__int128, ...),
@@ -4995,6 +5043,10 @@ impl<'a> Linearizer<'a> {
                 // in one byte, so `f(..., 'a')` recorded as `int`
                 // took four and moved every later argument.
                 || (arg_is_int && param_is_int && arg_size > param_size)
+                // Integer ↔ pointer conversion (e.g. `int` passed to `void *`
+                // must sign-extend as assignment does, C17 6.5.2.2p7).
+                || (arg_is_int && param_is_ptr)
+                || (arg_is_ptr && param_is_int)
                 // FP format mismatch (float→double, long double→double,
                 // etc.). The format, not the size: x86-64's `long double`
                 // and `_Float128` are both sixteen bytes, and a `long
@@ -5383,9 +5435,18 @@ impl<'a> Linearizer<'a> {
             ComplexHalf::Real => 0,
             ComplexHalf::Imag => i64::from(base_bits.bytes_exact()),
         };
-        let addr = self.complex_operand_addr(operand);
+        let direct = self.types.address_space(op_typ) == AddressSpace::Generic
+            && !self.types.reverses_storage(op_typ);
+        let (addr, access) = if direct {
+            (
+                self.complex_storage_addr(operand),
+                Access::of(self.types, op_typ),
+            )
+        } else {
+            (self.complex_operand_addr(operand), Access::default())
+        };
         let value = self.alloc_pseudo();
-        self.emit(Instruction::load(value, addr, offset, base_typ, base_bits));
+        self.emit(Instruction::load(value, addr, offset, base_typ, base_bits).with_access(access));
         value
     }
 
@@ -5717,6 +5778,13 @@ impl<'a> Linearizer<'a> {
                 } => return self.linearize_expr(operand),
                 _ => {}
             }
+        }
+        if let ExprKind::Assign { op, target, value } = &expr.kind {
+            let prev_pos = self.current_pos;
+            self.current_pos = Some(expr.pos);
+            let res = self.emit_assign_discarded(*op, target, value);
+            self.current_pos = prev_pos;
+            return res;
         }
         self.linearize_expr(expr)
     }

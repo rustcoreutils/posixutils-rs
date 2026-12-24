@@ -1195,3 +1195,109 @@ fn test_incomplete_object_access_is_reported() {
         assert!(crate::diag::error_count() > before, "{body}: not reported");
     }
 }
+
+/// An `extern` / weak symbol's address may be NULL at run time, so `&w ? w : 7`
+/// must lower to a conditional branch and never speculate a load of `w`
+/// (LINX-2).
+#[test]
+fn test_weak_extern_is_not_speculated_in_ternary() {
+    let target = Target::host();
+    let src = "extern int w __attribute__((weak));\n\
+               extern int ext;\n\
+               int f(void) { return &w ? w : 7; }\n\
+               int g(int c) { return c ? ext : 7; }\n";
+    let module = linearize_source(src, &target);
+    for name in ["f", "g"] {
+        let func = module.functions.iter().find(|f| f.name == name).unwrap();
+        let selects = func
+            .blocks
+            .iter()
+            .flat_map(|b| &b.insns)
+            .filter(|i| i.op == Opcode::Select)
+            .count();
+        assert_eq!(selects, 0, "{name} speculated an extern/weak load");
+    }
+}
+
+/// Discarded and half reads of `volatile` complex and vector objects must emit
+/// volatile loads (LINX-5).
+#[test]
+fn test_volatile_complex_and_vector_loads_are_preserved() {
+    let target = Target::host();
+    let src = "typedef int v4 __attribute__((vector_size(16)));\n\
+               volatile double _Complex vz;\n\
+               volatile v4 vv;\n\
+               void read_z(void) { vz; }\n\
+               void read_real(void) { (void)__real__ vz; }\n\
+               void read_v(void) { vv; }\n\
+               void assign_z(void) { double _Complex t = vz; (void)t; }\n";
+    let module = linearize_source(src, &target);
+    for (name, min_loads) in [
+        ("read_z", 2),
+        ("read_real", 1),
+        ("read_v", 1),
+        ("assign_z", 2),
+    ] {
+        let func = module.functions.iter().find(|f| f.name == name).unwrap();
+        let vol_loads = func
+            .blocks
+            .iter()
+            .flat_map(|b| &b.insns)
+            .filter(|i| i.op == Opcode::Load && i.access().volatile)
+            .count();
+        assert!(
+            vol_loads >= min_loads,
+            "{name}: expected at least {min_loads} volatile loads, got {vol_loads}"
+        );
+    }
+}
+
+/// Assignment expressions for complex, vector, and large struct targets must
+/// detach their result into a temporary so sibling subexpressions mutating the
+/// target cannot overwrite the assignment's value (LINX-1).
+#[test]
+fn test_aggregate_assignment_result_is_detached() {
+    let target = Target::host();
+    let src = "typedef int v4 __attribute__((vector_size(16)));\n\
+               struct Big { long a, b, c; };\n\
+               static double _Complex z;\n\
+               static v4 v;\n\
+               static struct Big s;\n\
+               double _Complex bump_z(double _Complex *p);\n\
+               v4 bump_v(v4 *p);\n\
+               int bump_s(struct Big *p);\n\
+               void take_s(struct Big x, int y);\n\
+               double _Complex fz(double _Complex a) { return (z = a) + bump_z(&z); }\n\
+               v4 fv(v4 a) { return (v = a) + bump_v(&v); }\n\
+               void fs(struct Big a) { take_s((s = a), bump_s(&s)); }\n";
+    let module = linearize_source(src, &target);
+    for (name, prefix) in [
+        ("fz", "__cassign"),
+        ("fv", "__vassign"),
+        ("fs", "__sassign"),
+    ] {
+        let func = module.functions.iter().find(|f| f.name == name).unwrap();
+        assert!(
+            func.locals.keys().any(|k| k.starts_with(prefix)),
+            "{name} should materialize detached temp `{prefix}`"
+        );
+    }
+}
+
+/// Integer-to-pointer argument conversion in a prototyped call must sign-extend
+/// `int` to pointer width, matching assignment (LINX-8).
+#[test]
+fn test_int_to_pointer_call_arg_converts() {
+    let target = Target::host();
+    let src = "void *id(void *p);\n\
+               void *f(int x) { return id(x); }\n";
+    let module = linearize_source(src, &target);
+    let func = module.functions.iter().find(|f| f.name == "f").unwrap();
+    assert!(
+        func.blocks
+            .iter()
+            .flat_map(|b| &b.insns)
+            .any(|i| i.op == Opcode::Sext),
+        "passing int to void * must emit Sext"
+    );
+}

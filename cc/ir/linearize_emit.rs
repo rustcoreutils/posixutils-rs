@@ -24,7 +24,6 @@ use crate::parse::ast::{
     AssignOp, BinaryOp, Expr, ExprKind, FpCompare, LibFn, MachineOp, MathErrno, UnaryOp,
 };
 use crate::strings::StringId;
-use crate::symbol::SymbolId;
 use crate::types::Bitfield;
 use crate::types::{MemberInfo, TypeId, TypeKind, TypeTable};
 use crate::units::{Bits, ByteSize};
@@ -41,9 +40,6 @@ use crate::units::{Bits, ByteSize};
 /// `at` says where the target is: see [`PlaceAt`].
 pub(crate) struct RmwPlace {
     at: PlaceAt,
-    /// The identifier the target is, when it is a bare name: a read through
-    /// the place is then a reference to whatever that identifier resolves to.
-    ident: Option<SymbolId>,
 }
 
 /// Where a read-modify-write target is.
@@ -2461,18 +2457,31 @@ impl<'a> super::linearize::Linearizer<'a> {
         addr: PseudoId,
         complex_typ: TypeId,
     ) -> (PseudoId, PseudoId, TypeId, Bits) {
+        let access = Access::of(self.types, complex_typ);
+        self.load_complex_halves_with_access(addr, complex_typ, access)
+    }
+
+    pub(crate) fn load_complex_halves_with_access(
+        &mut self,
+        addr: PseudoId,
+        complex_typ: TypeId,
+        access: Access,
+    ) -> (PseudoId, PseudoId, TypeId, Bits) {
         let base_typ = self.types.complex_base(complex_typ);
         let base_bits = self.types.value_bits(base_typ);
         let real = self.alloc_pseudo();
-        self.emit(Instruction::load(real, addr, 0, base_typ, base_bits));
+        self.emit(Instruction::load(real, addr, 0, base_typ, base_bits).with_access(access));
         let imag = self.alloc_pseudo();
-        self.emit(Instruction::load(
-            imag,
-            addr,
-            i64::from(base_bits.bytes_exact()),
-            base_typ,
-            base_bits,
-        ));
+        self.emit(
+            Instruction::load(
+                imag,
+                addr,
+                i64::from(base_bits.bytes_exact()),
+                base_typ,
+                base_bits,
+            )
+            .with_access(access),
+        );
         (real, imag, base_typ, base_bits)
     }
 
@@ -2983,9 +2992,9 @@ impl<'a> super::linearize::Linearizer<'a> {
             // static local or a file-scope object is emitted as.
             ExprKind::Ident(symbol_id) => {
                 if let Some(reg) = self.global_register(*symbol_id) {
+                    self.check_inline_static_reference(*symbol_id);
                     return RmwPlace {
                         at: PlaceAt::Register(reg),
-                        ident: Some(*symbol_id),
                     };
                 }
                 let binding = self.locals.get(symbol_id).map(|l| l.binding.clone());
@@ -2993,24 +3002,31 @@ impl<'a> super::linearize::Linearizer<'a> {
                     Some(LocalBinding::Frame {
                         sym,
                         storage: Storage::InSlot,
-                    }) => sym,
-                    // The slot holds a pointer to the object.
+                    }) => {
+                        self.check_inline_static_reference(*symbol_id);
+                        sym
+                    }
+                    // The slot holds a pointer to the object (`linearize_lvalue`
+                    // already checks inline static references).
                     Some(LocalBinding::Frame {
                         storage: Storage::Indirect(_),
                         ..
                     }) => self.linearize_lvalue(target),
-                    Some(LocalBinding::Static { global }) => self.sym_pseudo(global),
+                    Some(LocalBinding::Static { global }) => {
+                        self.check_inline_static_reference(*symbol_id);
+                        self.sym_pseudo(global)
+                    }
                     Some(LocalBinding::ExtentsOnly) => {
                         unreachable!("no identifier names a type name's extents")
                     }
                     None => {
+                        self.check_inline_static_reference(*symbol_id);
                         let name = self.symbol_name(*symbol_id);
                         self.sym_pseudo(name)
                     }
                 };
                 RmwPlace {
                     at: PlaceAt::Object(base),
-                    ident: Some(*symbol_id),
                 }
             }
             ExprKind::Member { expr, member } => {
@@ -3032,7 +3048,6 @@ impl<'a> super::linearize::Linearizer<'a> {
             // does so once.
             _ => RmwPlace {
                 at: PlaceAt::Object(self.linearize_lvalue(target)),
-                ident: None,
             },
         }
     }
@@ -3073,7 +3088,7 @@ impl<'a> super::linearize::Linearizer<'a> {
             // load and the store share one address.
             _ => PlaceAt::Object(self.offset_address(base, info.offset.to_i64())),
         };
-        RmwPlace { at, ident: None }
+        RmwPlace { at }
     }
 
     /// `base + offset` as an address, or `base` itself when the offset is zero.
@@ -3106,11 +3121,6 @@ impl<'a> super::linearize::Linearizer<'a> {
             }
             PlaceAt::Register(reg) => return self.emit_register_read(reg, typ),
         };
-        // A read of a name is a read like `linearize_ident`'s, and answers to
-        // the same inline-definition constraint.
-        if let Some(ident) = place.ident {
-            self.check_inline_static_reference(ident);
-        }
         let size = self.types.value_bits(typ);
         let val = self.alloc_reg_pseudo();
         self.emit(Instruction::load(val, base, 0, typ, size));
@@ -3235,13 +3245,14 @@ impl<'a> super::linearize::Linearizer<'a> {
         let common = self.types.common_type(target_typ, self.expr_type(value));
         if self.types.is_complex(target_typ) {
             let target_addr = self.linearize_lvalue(target);
-            let current = self.complex_in_native_order(target_addr, target_typ);
+            let current = self.readable_storage(target_addr, target_typ);
+            let current = self.complex_in_native_order(current, target_typ);
             let lhs = self.complex_addr_at_precision(current, target_typ, common);
             let rhs = self.linearize_converted(value, common);
             let result = self.emit_complex_binary(binop, lhs, rhs, common);
             let result = self.complex_addr_at_precision(result, common, target_typ);
             self.copy_complex(target_addr, 0, result, target_typ);
-            return target_addr;
+            return result;
         }
         let place = self.resolve_rmw_place(target);
         let old = self.load_rmw_place(&place, target_typ);
@@ -3264,7 +3275,11 @@ impl<'a> super::linearize::Linearizer<'a> {
         src: PseudoId,
         complex_typ: TypeId,
     ) {
-        let (real, imag, base_typ, base_bits) = self.load_complex_halves(src, complex_typ);
+        // `src` is already detached into readable storage (any volatility on
+        // the source expression was honored when reading it), so load halves
+        // without re-marking them with the destination's qualifiers.
+        let (real, imag, base_typ, base_bits) =
+            self.load_complex_halves_with_access(src, complex_typ, Access::default());
         let imag_offset = offset + i64::from(base_bits.bytes_exact());
         // The halves are of the base type, which has lost the object's
         // qualifiers and address space.
@@ -3281,6 +3296,25 @@ impl<'a> super::linearize::Linearizer<'a> {
     }
 
     pub(crate) fn emit_assign(&mut self, op: AssignOp, target: &Expr, value: &Expr) -> PseudoId {
+        self.emit_assign_inner(op, target, value, true)
+    }
+
+    pub(crate) fn emit_assign_discarded(
+        &mut self,
+        op: AssignOp,
+        target: &Expr,
+        value: &Expr,
+    ) -> PseudoId {
+        self.emit_assign_inner(op, target, value, false)
+    }
+
+    fn emit_assign_inner(
+        &mut self,
+        op: AssignOp,
+        target: &Expr,
+        value: &Expr,
+        detach_result: bool,
+    ) -> PseudoId {
         let target_typ = self.expr_type(target);
         let value_typ = self.expr_type(value);
         if self.reject_incomplete_object(target_typ) {
@@ -3297,7 +3331,7 @@ impl<'a> super::linearize::Linearizer<'a> {
             return result;
         }
         if self.types.is_vector(target_typ) {
-            return self.emit_vector_assign(op, target, value);
+            return self.emit_vector_assign(op, target, value, detach_result);
         }
 
         // A compound assignment with a complex operand on either side is
@@ -3328,8 +3362,39 @@ impl<'a> super::linearize::Linearizer<'a> {
         if self.types.is_complex(target_typ) && op == AssignOp::Assign {
             let target_addr = self.linearize_lvalue(target);
             let value_addr = self.linearize_converted(value, target_typ);
-            self.copy_complex(target_addr, 0, value_addr, target_typ);
-            return target_addr;
+            let (real, imag, base_typ, base_bits) =
+                self.load_complex_halves_with_access(value_addr, target_typ, Access::default());
+            let imag_offset = i64::from(base_bits.bytes_exact());
+            let access = Access::of(self.types, target_typ);
+            if self.types.reverses_storage(target_typ) {
+                self.emit_reversed_store(real, target_addr, 0, base_typ, access);
+                self.emit_reversed_store(imag, target_addr, imag_offset, base_typ, access);
+            } else {
+                self.emit(
+                    Instruction::store(real, target_addr, 0, base_typ, base_bits)
+                        .with_access(access),
+                );
+                self.emit(
+                    Instruction::store(imag, target_addr, imag_offset, base_typ, base_bits)
+                        .with_access(access),
+                );
+            }
+            // Detach the assigned value into a fresh temporary when the
+            // expression result is used, so sibling subexpressions that mutate
+            // `target` cannot corrupt it (`(z = a) + bump(&z)`).
+            if !detach_result {
+                return target_addr;
+            }
+            let copy = self.frame_temp_addr("__cassign", target_typ);
+            self.emit(Instruction::store(real, copy, 0, base_typ, base_bits));
+            self.emit(Instruction::store(
+                imag,
+                copy,
+                imag_offset,
+                base_typ,
+                base_bits,
+            ));
+            return copy;
         }
 
         // For struct/union assignment, do a block copy via addresses, at every
@@ -3346,19 +3411,35 @@ impl<'a> super::linearize::Linearizer<'a> {
             let value_addr = self.linearize_lvalue(value);
 
             let vol = self.block_volatility(target_typ, self.expr_type(value));
-            self.emit_block_copy(target_addr, value_addr, target_size_bytes, vol);
 
             // The assignment's value is the target's new value, in the IR's
             // convention for an aggregate: its value when it fits in a
-            // register, its address otherwise. Returning the address at every
-            // size handed `x = (t = u)` a pointer where a small struct's bits
-            // belong.
+            // register, its address otherwise. For large aggregates, copy into
+            // a detached temporary so sibling subexpressions mutating `target`
+            // (`take((s = a1), sbump(&s))`) cannot overwrite the assigned value
+            // and a volatile target is never re-read.
             if self.aggregate_travels_by_value(target_typ) {
+                self.emit_block_copy(target_addr, value_addr, target_size_bytes, vol);
                 let size = self.types.value_bits(target_typ);
                 let value = self.alloc_pseudo();
                 self.emit(Instruction::load(value, target_addr, 0, target_typ, size));
                 return value;
             }
+            if detach_result && target_size_bytes.get() > 0 {
+                let copy = self.frame_temp_addr("__sassign", target_typ);
+                let src_vol = BlockVolatility {
+                    dst: Access::default(),
+                    src: vol.src,
+                };
+                let dst_vol = BlockVolatility {
+                    dst: vol.dst,
+                    src: Access::default(),
+                };
+                self.emit_block_copy(copy, value_addr, target_size_bytes, src_vol);
+                self.emit_block_copy(target_addr, copy, target_size_bytes, dst_vol);
+                return copy;
+            }
+            self.emit_block_copy(target_addr, value_addr, target_size_bytes, vol);
             return target_addr;
         }
 

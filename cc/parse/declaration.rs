@@ -617,12 +617,41 @@ impl Parser<'_> {
                         }
                     }
                 }
-                Designator::Index(_) | Designator::IndexRange(..) => {
+                Designator::Index(idx) | Designator::IndexRange(_, idx) => {
                     if self.types.kind(current) != TypeKind::Array {
                         diag::error(pos, &gettext("array index in non-array initializer"));
                         return None;
                     }
-                    self.types.base_type(current)?
+                    let elem = self.types.base_type(current)?;
+                    if let Some(capacity) =
+                        self.types.array_extent(current).known().filter(|&n| n > 0)
+                    {
+                        if *idx >= capacity as i64 {
+                            diag::error_args(
+                                pos,
+                                "array index in initializer exceeds array bounds ({0} >= {1})",
+                                &[&idx.to_string(), &capacity.to_string()],
+                            );
+                            return None;
+                        }
+                    } else {
+                        let total = u64::try_from(*idx)
+                            .ok()
+                            .and_then(|i| i.checked_add(1))
+                            .and_then(|n| self.types.byte_size(elem).checked_mul(n));
+                        let max = self.types.max_object_bytes();
+                        if total.is_none_or(|t| t > max) {
+                            diag::error(
+                                pos,
+                                &format!(
+                                    "size of array is too large: it exceeds the maximum \
+                                     object size of {max} bytes"
+                                ),
+                            );
+                            return None;
+                        }
+                    }
+                    elem
                 }
                 // Only the parser writes one, and only for a member that is
                 // there.
@@ -632,38 +661,6 @@ impl Parser<'_> {
             };
         }
         Some(current)
-    }
-
-    /// Report an array designator that addresses past the end of its array.
-    ///
-    /// Only the outermost list is walked, and only when the bound is known: an
-    /// array sized *by* this initializer cannot overflow it, and a designator
-    /// inside a nested list addresses a different object than `typ`.
-    fn check_designator_bounds(&self, typ: TypeId, elements: &[InitElement]) {
-        if self.types.kind(typ) != TypeKind::Array {
-            return;
-        }
-        let Some(capacity) = self.types.array_extent(typ).known().filter(|&n| n > 0) else {
-            return;
-        };
-        for element in elements {
-            let Some(designator) = element.designators.first() else {
-                continue;
-            };
-            let end = match designator {
-                Designator::Index(i) => *i,
-                Designator::IndexRange(_, hi) => *hi,
-                Designator::Field(_) | Designator::Member(_) => continue,
-            };
-            if end >= capacity as i64 {
-                diag::error_args(
-                    element.value.pos,
-                    "array index in initializer exceeds array bounds ({0} >= {1})",
-                    &[&end.to_string(), &capacity.to_string()],
-                );
-                return;
-            }
-        }
     }
 
     /// Report an initializer list with more elements than the object it
@@ -681,12 +678,6 @@ impl Parser<'_> {
         let ExprKind::InitList { elements } = &init.kind else {
             return;
         };
-        // A designator's position can itself be out of range, and nothing
-        // checked that anywhere: `int a[4] = {[10] = 7};` compiled and wrote
-        // past the array. GCC rejects it. Ranges make it easy to write by
-        // accident, so the bound is checked here where the array's size is
-        // known.
-        self.check_designator_bounds(typ, elements);
 
         let message = match self.types.kind(typ) {
             // An absent or zero size is an array whose bound came from this

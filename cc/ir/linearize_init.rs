@@ -1287,6 +1287,49 @@ impl<'a> super::linearize::Linearizer<'a> {
     /// whatever the frame put after `a`, and the file-scope form emitted a
     /// third `.long` under a two-element symbol. c17 already warns about the
     /// excess element; this is where it stops mattering.
+    /// Expand a string literal initializing a 1-D character/integer array into
+    /// per-element designated integer literals so later overrides into the same
+    /// slot (`char bb[2][3] = {"ab", [0][1] = 'z'};`) overlay individual code
+    /// units on both static and automatic paths.
+    fn expand_string_init_elements(
+        &self,
+        str_expr: &Expr,
+        arr_typ: TypeId,
+    ) -> Option<Vec<InitElement>> {
+        if self.types.kind(arr_typ) != TypeKind::Array {
+            return None;
+        }
+        let char_typ = self.types.base_type(arr_typ)?;
+        if !self.types.is_integer(char_typ) {
+            return None;
+        }
+        let units = Self::string_literal_units(&str_expr.kind)?;
+        let cap = self
+            .types
+            .array_extent(arr_typ)
+            .known()
+            .filter(|&n| n > 0)
+            .unwrap_or(units.len() + 1);
+        let mut out = Vec::with_capacity(cap.min(units.len() + 1));
+        for (i, &unit) in units.iter().take(cap).enumerate() {
+            out.push(InitElement {
+                designators: vec![Designator::Index(i as i64)],
+                value: Box::new(Expr::typed(
+                    ExprKind::IntLit(unit as i64),
+                    char_typ,
+                    str_expr.pos,
+                )),
+            });
+        }
+        if units.len() < cap {
+            out.push(InitElement {
+                designators: vec![Designator::Index(units.len() as i64)],
+                value: Box::new(Expr::typed(ExprKind::IntLit(0), char_typ, str_expr.pos)),
+            });
+        }
+        Some(out)
+    }
+
     pub(crate) fn group_array_init_elements(
         &self,
         elements: &[InitElement],
@@ -1388,6 +1431,54 @@ impl<'a> super::linearize::Linearizer<'a> {
                     });
 
                     if remaining_designators.is_empty() {
+                        // Top-level 1-D char/int array initialized with a
+                        // string literal alongside later designated overrides
+                        // (`char b[4] = {"ab", [1] = 'z'};`): expand code units
+                        // across element slots so subsequent designators
+                        // overlay individual characters.
+                        if self.types.is_integer(elem_type)
+                            && element_index == 0
+                            && elements.len() > 1
+                        {
+                            if let Some(units) = Self::string_literal_units(&element.value.kind) {
+                                let cap = last_index
+                                    .map(|last| (last + 1) as usize)
+                                    .unwrap_or(units.len() + 1);
+                                for (i, &unit) in units.iter().take(cap).enumerate() {
+                                    let idx = i as i64;
+                                    let slot = element_lists.entry(idx).or_insert_with(|| {
+                                        element_indices.push(idx);
+                                        Vec::new()
+                                    });
+                                    slot.clear();
+                                    slot.push(InitElement {
+                                        designators: Vec::new(),
+                                        value: Box::new(Expr::typed(
+                                            ExprKind::IntLit(unit as i64),
+                                            elem_type,
+                                            element.value.pos,
+                                        )),
+                                    });
+                                }
+                                if units.len() < cap {
+                                    let idx = units.len() as i64;
+                                    let slot = element_lists.entry(idx).or_insert_with(|| {
+                                        element_indices.push(idx);
+                                        Vec::new()
+                                    });
+                                    slot.clear();
+                                    slot.push(InitElement {
+                                        designators: Vec::new(),
+                                        value: Box::new(Expr::typed(
+                                            ExprKind::IntLit(0),
+                                            elem_type,
+                                            element.value.pos,
+                                        )),
+                                    });
+                                }
+                                continue;
+                            }
+                        }
                         // The value initializes the whole slot -- a braced
                         // list, a string for a character array, a scalar --
                         // so it replaces whatever an earlier element, a
@@ -1414,6 +1505,16 @@ impl<'a> super::linearize::Linearizer<'a> {
                                 continue;
                             }
                             _ => {}
+                        }
+                    } else if entry.len() == 1 && entry[0].designators.is_empty() {
+                        // If a string literal initialized this 1-D character
+                        // array slot and a later designator overrides into it
+                        // (`char bb[2][3] = {"ab", [0][1] = 'z'};`), expand
+                        // the string into per-character elements first.
+                        if let Some(expanded) =
+                            self.expand_string_init_elements(&entry[0].value, elem_type)
+                        {
+                            *entry = expanded;
                         }
                     }
 
@@ -1462,11 +1563,8 @@ impl<'a> super::linearize::Linearizer<'a> {
                     // A continuation is filling the anonymous aggregate at
                     // `outer_idx`, so that is the member this element lands in.
                     member_index = anon_cont.as_ref().map(|cont| cont.outer_idx);
-                    member = self.get_anon_continuation_member(
-                        &mut anon_cont,
-                        members,
-                        &mut current_field_idx,
-                    );
+                    member =
+                        self.get_anon_continuation_member(&mut anon_cont, &mut current_field_idx);
                     if member.is_none() {
                         member_index = None;
                     }
@@ -2438,9 +2536,14 @@ impl<'a> super::linearize::Linearizer<'a> {
                     let Some(list) = groups.element_lists.get(&element_index) else {
                         continue;
                     };
-                    let offset = elem_size
-                        .checked_mul(element_index as u64)
-                        .expect("an element of the array is inside it");
+                    let Some(offset) = u64::try_from(element_index)
+                        .ok()
+                        .and_then(|idx| elem_size.checked_mul(idx))
+                    else {
+                        let pos = list.first().map_or_else(Position::default, |e| e.value.pos);
+                        error(pos, "size of array is too large");
+                        continue;
+                    };
                     // When a string literal initializes a 1-D char/wchar_t
                     // array element (e.g., `char names[3][4] = {"Sun", "Mon"}`),
                     // handle it directly with the ARRAY type. Otherwise
@@ -2678,12 +2781,17 @@ impl<'a> super::linearize::Linearizer<'a> {
                 // through `group_array_init_elements` instead.
                 Designator::IndexRange(..) => return None,
                 Designator::Index(index) => {
-                    if self.types.kind(typ) != TypeKind::Array {
+                    if self.types.kind(typ) != TypeKind::Array || *index < 0 {
                         return None;
+                    }
+                    if let Some(len) = self.types.array_extent(typ).known().filter(|&n| n > 0) {
+                        if (*index as usize) >= len {
+                            return None;
+                        }
                     }
                     let elem_type = self.types.base_type(typ)?;
                     let elem_size = self.types.byte_size(elem_type).to_usize();
-                    offset += (*index as usize) * elem_size;
+                    offset = offset.checked_add((*index as usize).checked_mul(elem_size)?)?;
                     typ = elem_type;
                     bit_offset = None;
                     bit_width = None;
@@ -2788,7 +2896,6 @@ impl<'a> super::linearize::Linearizer<'a> {
     pub(crate) fn get_anon_continuation_member(
         &self,
         cont: &mut Option<AnonContinuation>,
-        _outer_members: &[crate::types::StructMember],
         current_field_idx: &mut usize,
     ) -> Option<MemberInfo> {
         let c = cont.as_mut()?;
@@ -2805,6 +2912,7 @@ impl<'a> super::linearize::Linearizer<'a> {
             let mut idx = level.inner_next_idx;
 
             let anon_type = self.types.get(anon_type_id);
+            let is_anon_union = anon_type.kind == TypeKind::Union;
             let Some(composite) = anon_type.composite.as_ref() else {
                 c.levels.pop();
                 continue;
@@ -2822,14 +2930,19 @@ impl<'a> super::linearize::Linearizer<'a> {
                     idx += 1;
                     continue;
                 }
+                let next_after = if is_anon_union {
+                    members.len()
+                } else {
+                    idx + 1
+                };
                 // Nested anonymous aggregate — descend into it
                 if self.types.is_anonymous_aggregate(inner) {
                     descend_into =
-                        Some((inner.typ, base_offset + inner.offset.to_usize(), idx + 1));
+                        Some((inner.typ, base_offset + inner.offset.to_usize(), next_after));
                     break;
                 }
                 // Found a valid named member
-                found_member = Some((idx + 1, inner.clone()));
+                found_member = Some((next_after, inner.clone()));
                 break;
             }
 
@@ -2904,28 +3017,35 @@ impl<'a> super::linearize::Linearizer<'a> {
         path: &mut Vec<AnonLevel>,
     ) -> bool {
         let typ = self.types.get(anon_type);
+        let is_union = typ.kind == TypeKind::Union;
         let Some(composite) = typ.composite.as_ref() else {
             return false;
         };
         for (inner_idx, inner_member) in composite.members.iter().enumerate() {
+            // Initializing one member of an anonymous union exhausts the union
+            // (C17 6.7.9p17), so subsequent positional elements continue in
+            // the enclosing struct rather than overwriting another union member.
+            let next_idx = if is_union {
+                composite.members.len()
+            } else {
+                inner_idx + 1
+            };
             if inner_member.name == name {
                 // Found it directly at this level
                 path.push(AnonLevel {
                     anon_type,
                     base_offset,
-                    inner_next_idx: inner_idx + 1,
+                    inner_next_idx: next_idx,
                 });
                 return true;
             }
             // Check if this is a nested anonymous aggregate
             if self.types.is_anonymous_aggregate(inner_member) {
-                // Push this level pointing PAST the nested anon struct.
-                // The inner level handles continuation within the nested anon;
-                // when it's exhausted, this level continues from the next member.
+                // Push this level pointing PAST the nested anon aggregate.
                 path.push(AnonLevel {
                     anon_type,
                     base_offset,
-                    inner_next_idx: inner_idx + 1,
+                    inner_next_idx: next_idx,
                 });
                 if self.find_anon_field_path(
                     inner_member.typ,
@@ -4340,5 +4460,78 @@ mod tests {
             groups.element_lists[&0][0].value.kind,
             ExprKind::IntLit(42)
         ));
+    }
+
+    /// Positional continuation after a designator inside an anonymous union
+    /// must advance into the enclosing struct, not into the union's next
+    /// member (LINS-1 bug A).
+    #[test]
+    fn anon_union_designator_continuation_advances_to_enclosing_struct() {
+        let src = "struct A { int a; union { int b; float f; }; int c; };\n\
+                   static struct A sv = {.b = 2, 3};\n";
+        let module = crate::ir::linearize::test_linearize::linearize_source(src, &Target::host());
+        let g = module.globals.iter().find(|g| g.name == "sv").unwrap();
+        let Initializer::Struct { fields, .. } = &g.init else {
+            panic!("expected Struct initializer, got {:?}", g.init);
+        };
+        // b is at offset 4 (value 2), c is at offset 8 (value 3).
+        assert_eq!(
+            fields,
+            &vec![
+                (ByteSize::new(4), ByteSize::new(4), Initializer::Int(2)),
+                (ByteSize::new(8), ByteSize::new(4), Initializer::Int(3)),
+            ]
+        );
+    }
+
+    /// A string initializing a char-array slot followed by a designator into
+    /// that slot must overlay the designated character on both static and
+    /// automatic paths (LINS-1 bug B).
+    #[test]
+    fn string_slot_followed_by_designator_overlays_character() {
+        let src = "static char sb[2][3] = {\"ab\", [0][1] = 'z'};\n\
+                   int f(void) { char bb[2][3] = {\"ab\", [0][1] = 'z'}; return bb[0][0] + bb[0][1]; }\n";
+        let before = crate::diag::error_count();
+        let module = crate::ir::linearize::test_linearize::linearize_source(src, &Target::host());
+        assert_eq!(
+            crate::diag::error_count(),
+            before,
+            "valid string + designator override should not diagnose errors"
+        );
+        let g = module.globals.iter().find(|g| g.name == "sb").unwrap();
+        let Initializer::Array { elements, .. } = &g.init else {
+            panic!("expected Array initializer, got {:?}", g.init);
+        };
+        let Initializer::Array { elements: row0, .. } = &elements[0].1 else {
+            panic!("expected row0 Array initializer, got {:?}", elements[0].1);
+        };
+        assert_eq!(
+            row0,
+            &vec![
+                (ByteSize::new(0), Initializer::Int(b'a' as i128)),
+                (ByteSize::new(1), Initializer::Int(b'z' as i128)),
+                (ByteSize::new(2), Initializer::Int(0)),
+            ]
+        );
+    }
+
+    /// Out-of-bounds nested array designators and huge FAM indices must be
+    /// diagnosed instead of corrupting adjacent fields or panicking (LINS-1
+    /// bug C, LINS-10).
+    #[test]
+    fn nested_oob_designators_and_huge_fam_index_are_rejected() {
+        for src in [
+            "struct S { char c[4]; int n; }; static struct S s1 = {.c[5] = 1};\n",
+            "void f(void) { struct S { char c[4]; int n; } s = {.n = 7, .c[4] = 9}; (void)s; }\n",
+            "union U { int i; char c[8]; }; static union U u = {.c[9] = 1};\n",
+            "struct F { int n; long a[]; }; static struct F w = {1, {[0x2000000000000000] = 5}};\n",
+        ] {
+            let before = crate::diag::error_count();
+            let _ = crate::ir::linearize::test_linearize::linearize_source(src, &Target::host());
+            assert!(
+                crate::diag::error_count() > before,
+                "expected error for: {src}"
+            );
+        }
     }
 }

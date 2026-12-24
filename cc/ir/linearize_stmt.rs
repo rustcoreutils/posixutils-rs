@@ -2038,7 +2038,7 @@ impl<'a> super::linearize::Linearizer<'a> {
     /// UTF-8-encodes anything at or above 0x80, which turned
     /// `char a[] = "\x80"` into the two bytes 0xC2 0x80 and left the array one
     /// byte short of what `sizeof` reported.
-    fn string_literal_units(kind: &ExprKind) -> Option<Vec<i128>> {
+    pub(crate) fn string_literal_units(kind: &ExprKind) -> Option<Vec<i128>> {
         match kind {
             ExprKind::StringLit(s) => Some(payload_bytes(s).map(i128::from).collect()),
             ExprKind::Utf16StringLit(u) => Some(u.iter().map(|c| *c as i128).collect()),

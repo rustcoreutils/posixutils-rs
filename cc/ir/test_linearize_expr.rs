@@ -1287,9 +1287,12 @@ fn test_bitfield_value_mask_covers_the_full_carrier() {
 fn test_vm_index_base_counts_a_deref_as_an_index_step() {
     let mut ctx = TestContext::new();
     let int_t = ctx.int_type();
-    let sym = ctx.var("a", int_t);
+    let ptr_t = ctx.types.pointer_to(int_t);
+    let sym = ctx.var("a", ptr_t);
+    let is_vm = |s| s == sym;
+    let base_of = |e: &Expr| e.vm_index_base(&ctx.types, &is_vm);
 
-    let ident = || Expr::typed(ExprKind::Ident(sym), int_t, test_pos());
+    let ident = || Expr::typed(ExprKind::Ident(sym), ptr_t, test_pos());
     let zero = || Box::new(Expr::typed(ExprKind::IntLit(0), int_t, test_pos()));
     let index = |base: Expr| {
         Expr::typed(
@@ -1297,7 +1300,7 @@ fn test_vm_index_base_counts_a_deref_as_an_index_step() {
                 array: Box::new(base),
                 index: zero(),
             },
-            int_t,
+            ptr_t,
             test_pos(),
         )
     };
@@ -1307,25 +1310,25 @@ fn test_vm_index_base_counts_a_deref_as_an_index_step() {
                 op: UnaryOp::Deref,
                 operand: Box::new(base),
             },
-            int_t,
+            ptr_t,
             test_pos(),
         )
     };
 
     // The object itself is depth 0.
-    assert_eq!(ident().vm_index_base(), Some((sym, 0)));
+    assert_eq!(base_of(&ident()), Some((sym, 0)));
 
     // `a[0]` and `*a` are the same depth, and so are `a[0][0]`, `(*a)[0]`,
     // `*(a[0])` and `**a`.
-    assert_eq!(index(ident()).vm_index_base(), Some((sym, 1)));
-    assert_eq!(deref(ident()).vm_index_base(), Some((sym, 1)));
+    assert_eq!(base_of(&index(ident())), Some((sym, 1)));
+    assert_eq!(base_of(&deref(ident())), Some((sym, 1)));
     for at_two in [
         index(index(ident())),
         index(deref(ident())),
         deref(index(ident())),
         deref(deref(ident())),
     ] {
-        assert_eq!(at_two.vm_index_base(), Some((sym, 2)));
+        assert_eq!(base_of(&at_two), Some((sym, 2)));
     }
 
     // Anything else under the chain has no recorded extents, so the caller
@@ -1338,8 +1341,8 @@ fn test_vm_index_base_counts_a_deref_as_an_index_step() {
         int_t,
         test_pos(),
     );
-    assert_eq!(not_an_object.vm_index_base(), None);
-    assert_eq!(index(not_an_object).vm_index_base(), None);
+    assert_eq!(base_of(&not_an_object), None);
+    assert_eq!(base_of(&index(not_an_object)), None);
 
     // `&` steps back out: `&a` is one step above `a`, and `&*a` is `a`.
     let addr_of = |base: Expr| {
@@ -1348,16 +1351,13 @@ fn test_vm_index_base_counts_a_deref_as_an_index_step() {
                 op: UnaryOp::AddrOf,
                 operand: Box::new(base),
             },
-            int_t,
+            ptr_t,
             test_pos(),
         )
     };
-    assert_eq!(addr_of(ident()).vm_index_base(), Some((sym, -1)));
-    assert_eq!(addr_of(deref(ident())).vm_index_base(), Some((sym, 0)));
-    assert_eq!(
-        index(addr_of(index(ident()))).vm_index_base(),
-        Some((sym, 1))
-    );
+    assert_eq!(base_of(&addr_of(ident())), Some((sym, -1)));
+    assert_eq!(base_of(&addr_of(deref(ident()))), Some((sym, 0)));
+    assert_eq!(base_of(&index(addr_of(index(ident())))), Some((sym, 1)));
 
     // Adding to a pointer does not change what it points at, so `p + 2` sits
     // at the same depth as `p` -- from either side, and for `-` as well.
@@ -1371,29 +1371,29 @@ fn test_vm_index_base_counts_a_deref_as_an_index_step() {
                 left: if swap { two() } else { Box::new(left.clone()) },
                 right: if swap { Box::new(left) } else { two() },
             },
-            int_t,
+            ptr_t,
             test_pos(),
         )
     };
     assert_eq!(
-        arith(BinaryOp::Add, ident(), false).vm_index_base(),
+        base_of(&arith(BinaryOp::Add, ident(), false)),
         Some((sym, 0))
     );
     assert_eq!(
-        arith(BinaryOp::Add, ident(), true).vm_index_base(),
+        base_of(&arith(BinaryOp::Add, ident(), true)),
         Some((sym, 0))
     );
     assert_eq!(
-        arith(BinaryOp::Sub, ident(), false).vm_index_base(),
+        base_of(&arith(BinaryOp::Sub, ident(), false)),
         Some((sym, 0))
     );
     // And the steps compose: `(*p + 2)[0]` is two steps from `p`.
     assert_eq!(
-        index(arith(BinaryOp::Add, deref(ident()), false)).vm_index_base(),
+        base_of(&index(arith(BinaryOp::Add, deref(ident()), false))),
         Some((sym, 2))
     );
     // An arithmetic operator that is not `+`/`-` reaches no object.
-    assert_eq!(arith(BinaryOp::Mul, ident(), false).vm_index_base(), None);
+    assert_eq!(base_of(&arith(BinaryOp::Mul, ident(), false)), None);
 }
 
 /// A branch condition has to be compared against zero the way its type says,

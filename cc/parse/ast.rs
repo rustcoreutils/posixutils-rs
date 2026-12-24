@@ -1805,8 +1805,8 @@ pub(crate) fn vm_extent_count(types: &TypeTable, symbols: &SymbolTable, expr: &E
     }
     let levels = types.variable_array_levels(cur);
     let declared_vm = expr
-        .vm_index_base()
-        .is_some_and(|(root, _)| symbols.get(root).array_is_variably_modified);
+        .vm_index_base(types, &|root| symbols.get(root).array_is_variably_modified)
+        .is_some();
     if declared_vm {
         levels
     } else {
@@ -2624,7 +2624,16 @@ impl Expr {
     /// [`ExprKind::VmTypeName`] -- under such a chain has no recorded
     /// extents, so it yields None and the caller falls back to the
     /// compile-time size.
-    pub(crate) fn vm_index_base(&self) -> Option<(SymbolId, isize)> {
+    /// Propagates through indexing (including commutative `i[a]`), `*`, `&`,
+    /// `++`/`--`, pointer `+`/`-`, `?:`, Elvis, comma, assignment, statement
+    /// expressions, and VM-preserving casts. `is_vm_sym` identifies symbols
+    /// that actually own recorded variably modified extents so non-VM arms
+    /// (such as a null pointer in `c ? p : a`) fall through to the VM arm.
+    pub(crate) fn vm_index_base(
+        &self,
+        types: &TypeTable,
+        is_vm_sym: &impl Fn(SymbolId) -> bool,
+    ) -> Option<(SymbolId, isize)> {
         let mut depth = 0isize;
         let mut cur = self;
         loop {
@@ -2632,10 +2641,15 @@ impl Expr {
                 ExprKind::Ident(symbol_id)
                 | ExprKind::VmTypeName {
                     symbol: symbol_id, ..
-                } => return Some((*symbol_id, depth)),
-                ExprKind::Index { array, .. } => {
+                } => {
+                    return is_vm_sym(*symbol_id).then_some((*symbol_id, depth));
+                }
+                ExprKind::Index { array, index } => {
                     depth += 1;
-                    cur = array;
+                    let array_is_ptr = array.typ.is_some_and(|t| {
+                        matches!(types.kind(t), TypeKind::Pointer | TypeKind::Array)
+                    });
+                    cur = if array_is_ptr { array } else { index };
                 }
                 ExprKind::Unary {
                     op: UnaryOp::Deref,
@@ -2648,27 +2662,85 @@ impl Expr {
                     op: UnaryOp::AddrOf,
                     operand,
                 } => {
-                    let (sym, inner) = operand.vm_index_base()?;
+                    let (sym, inner) = operand.vm_index_base(types, is_vm_sym)?;
                     return Some((sym, depth + inner - 1));
                 }
-                // `p + i` and `i + p` denote the same kind of object as `p`,
-                // at the same depth: adding to a pointer does not change what
-                // it points at. Whichever side reaches an object is the
-                // pointer, which needs no type information to decide.
-                // Without this, `(p + 2) - p` found no extents and divided by
-                // a compile-time size of zero, which traps at run time.
+                ExprKind::Unary {
+                    op: UnaryOp::PreInc | UnaryOp::PreDec,
+                    operand,
+                }
+                | ExprKind::PostInc(operand)
+                | ExprKind::PostDec(operand) => {
+                    cur = operand;
+                }
+                // `p + i`, `i + p`, `p - i`: follow the pointer/array operand.
+                // Pointer difference `p - q` yields an integer, not a VM pointer.
                 ExprKind::Binary {
                     op: BinaryOp::Add | BinaryOp::Sub,
                     left,
                     right,
                 } => {
-                    if let Some((sym, extra)) = left.vm_index_base() {
+                    let result_is_ptr = cur.typ.is_some_and(|t| {
+                        matches!(types.kind(t), TypeKind::Pointer | TypeKind::Array)
+                    });
+                    if !result_is_ptr {
+                        return None;
+                    }
+                    let left_is_ptr = left.typ.is_some_and(|t| {
+                        matches!(types.kind(t), TypeKind::Pointer | TypeKind::Array)
+                    });
+                    cur = if left_is_ptr { left } else { right };
+                }
+                ExprKind::Conditional {
+                    then_expr,
+                    else_expr,
+                    ..
+                } => {
+                    if let Some((sym, extra)) = then_expr.vm_index_base(types, is_vm_sym) {
                         return Some((sym, depth + extra));
                     }
-                    if let Some((sym, extra)) = right.vm_index_base() {
+                    if let Some((sym, extra)) = else_expr.vm_index_base(types, is_vm_sym) {
                         return Some((sym, depth + extra));
                     }
                     return None;
+                }
+                ExprKind::CondElvis { cond, else_expr } => {
+                    if let Some((sym, extra)) = cond.vm_index_base(types, is_vm_sym) {
+                        return Some((sym, depth + extra));
+                    }
+                    if let Some((sym, extra)) = else_expr.vm_index_base(types, is_vm_sym) {
+                        return Some((sym, depth + extra));
+                    }
+                    return None;
+                }
+                ExprKind::Comma(exprs) => {
+                    cur = exprs.last()?;
+                }
+                ExprKind::Assign { target, value, .. } => {
+                    if let Some((sym, extra)) = target.vm_index_base(types, is_vm_sym) {
+                        return Some((sym, depth + extra));
+                    }
+                    if let Some((sym, extra)) = value.vm_index_base(types, is_vm_sym) {
+                        return Some((sym, depth + extra));
+                    }
+                    return None;
+                }
+                ExprKind::StmtExpr { result, .. } => {
+                    cur = result;
+                }
+                ExprKind::Cast { cast_type, expr } => {
+                    // Only propagate through a cast whose target type is still
+                    // variably modified (e.g. qualifier casts); casting to a
+                    // non-VM pointer such as `int *` drops the VM extents.
+                    let mut target = *cast_type;
+                    while types.kind(target) == TypeKind::Pointer {
+                        target = types.base_type(target)?;
+                    }
+                    if types.variable_array_levels(target) > 0 {
+                        cur = expr;
+                    } else {
+                        return None;
+                    }
                 }
                 _ => return None,
             }

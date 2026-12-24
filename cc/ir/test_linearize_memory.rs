@@ -1301,3 +1301,47 @@ fn test_int_to_pointer_call_arg_converts() {
         "passing int to void * must emit Sext"
     );
 }
+
+/// Variably modified array extents must propagate through ternary, comma,
+/// assignment, statement expressions, and post-increment so `sizeof`,
+/// indexing, and pointer subtraction compute runtime sizes and evaluate side
+/// effects instead of falling back to 0 (LINX-3, PEXPR-5).
+#[test]
+fn test_vm_extents_propagate_through_general_expressions() {
+    let target = Target::host();
+    let src = "void g(void);\n\
+               int f(int n, int m, int c) {\n\
+                   int a[n][m], b[n][m];\n\
+                   int (*pv)[m] = a;\n\
+                   int s1 = (int)sizeof(*(c ? a : b));\n\
+                   int s2 = (int)sizeof(*(0, pv));\n\
+                   int s3 = (int)sizeof(*({ pv; }));\n\
+                   int s4 = (int)sizeof(*(pv = pv));\n\
+                   int s5 = (int)sizeof(*pv++);\n\
+                   int s6 = (int)sizeof(*(g(), pv));\n\
+                   int d = (int)(((c ? a : b) + 2) - a);\n\
+                   return (c ? a : b)[1][2] + (0, a)[2][1] + s1 + s2 + s3 + s4 + s5 + s6 + d;\n\
+               }\n";
+    let module = linearize_source(src, &target);
+    let func = module.functions.iter().find(|f| f.name == "f").unwrap();
+    // `sizeof(*(g(), pv))` must evaluate `g()`.
+    assert!(
+        func.blocks
+            .iter()
+            .flat_map(|b| &b.insns)
+            .any(|i| i.op == Opcode::Call),
+        "sizeof(*(g(), pv)) must emit call to g()"
+    );
+    // Pointer subtraction `((c ? a : b) + 2) - a` must divide by a runtime
+    // stride, never constant 0.
+    let div_by_zero = func
+        .blocks
+        .iter()
+        .flat_map(|b| &b.insns)
+        .filter(|i| i.op == Opcode::DivS)
+        .any(|i| {
+            func.get_pseudo(i.src[1])
+                .is_some_and(|p| matches!(p.kind, PseudoKind::Val(0)))
+        });
+    assert!(!div_by_zero, "VM pointer difference divided by stride 0");
+}

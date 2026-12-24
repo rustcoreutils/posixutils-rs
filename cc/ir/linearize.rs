@@ -4295,7 +4295,11 @@ impl<'a> Linearizer<'a> {
     /// One step spans the object one step further in, whether `ptr_expr` is
     /// a pointer or an array that decays to one.
     fn vm_index_stride(&mut self, ptr_expr: &Expr) -> Option<PseudoId> {
-        let (symbol_id, depth) = ptr_expr.vm_index_base()?;
+        let (symbol_id, depth) = ptr_expr.vm_index_base(self.types, &|sym| {
+            self.locals
+                .get(&sym)
+                .is_some_and(|info| info.vla_elem_type.is_some())
+        })?;
         let info = self.locals.get(&symbol_id)?;
         let elem = info.vla_elem_type?;
         let dims = Self::vm_dims_at(info, depth + 1)?;
@@ -4324,7 +4328,11 @@ impl<'a> Linearizer<'a> {
     /// whose declaration recorded extents. A pointer's are those of what it
     /// points at, one step further in than the pointer itself.
     pub(crate) fn vm_type_extents(&self, expr: &Expr) -> Option<(Vec<VmDim>, TypeId)> {
-        let (symbol_id, depth) = expr.vm_index_base()?;
+        let (symbol_id, depth) = expr.vm_index_base(self.types, &|sym| {
+            self.locals
+                .get(&sym)
+                .is_some_and(|info| info.vla_elem_type.is_some())
+        })?;
         let info = self.locals.get(&symbol_id)?;
         let elem = info.vla_elem_type?;
         let mut ptr_layers = 0isize;
@@ -4366,9 +4374,10 @@ impl<'a> Linearizer<'a> {
     /// rooted in a type-name's value records its extents only as it is
     /// evaluated, so `sizeof *(int (*)[n])p` has none until it has been.
     fn sizeof_evaluates(&self, inner: &Expr) -> bool {
+        let typ = self.expr_type(inner);
         !matches!(inner.kind, ExprKind::Ident(_))
-            && self.types.kind(self.expr_type(inner)) == TypeKind::Array
-            && crate::parse::ast::vm_extent_count(self.types, self.symbols, inner) > 0
+            && self.types.kind(typ) == TypeKind::Array
+            && self.types.variable_array_levels(typ) > 0
     }
 
     /// Linearize an array index expression (e.g., arr[i])
@@ -7275,8 +7284,15 @@ impl<'a> Linearizer<'a> {
             return size;
         }
 
-        // Non-VLA: compute size at compile time
+        // Non-VLA: compute size at compile time.
+        // Never silently return 0 for a variably modified array expression
+        // whose runtime extents were not resolved (PEXPR-5).
         let inner_typ = self.expr_type(inner_expr);
+        assert!(
+            !(self.types.kind(inner_typ) == TypeKind::Array
+                && self.types.variable_array_levels(inner_typ) > 0),
+            "sizeof of variably modified array expression without runtime extents"
+        );
         let size = self.types.byte_size(inner_typ);
         // sizeof returns size_t, which is unsigned long in our implementation
         let result_typ = self.types.ulong_id;

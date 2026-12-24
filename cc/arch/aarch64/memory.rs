@@ -692,15 +692,11 @@ impl Aarch64CodeGen {
         // Get destination address
         let addr_loc = self.get_location(addr);
 
-        // Load source address into X16 (FP-relative for alloca safety)
+        // Load source address into X16 (FP-relative for alloca safety). A
+        // `Loc::Stack` / `Loc::IncomingArg` source holds the object's own
+        // bytes directly (a local `Sym` aggregate or a 16-byte `__int128` /
+        // vector value slot), never a spilled pointer.
         match value_loc {
-            Loc::Stack(offset) if !self.pseudos.is_sym(value) => {
-                self.push_lir(Aarch64Inst::Ldr {
-                    size: OperandSize::B64,
-                    addr: self.stack_mem(offset),
-                    dst: Reg::X16,
-                });
-            }
             ref loc @ (Loc::Stack(_) | Loc::IncomingArg(_)) => {
                 let (base, total_offset) = self.loc_addr_parts(loc).unwrap();
                 self.push_lir(Aarch64Inst::Add {

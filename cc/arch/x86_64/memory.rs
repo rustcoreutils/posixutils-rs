@@ -820,21 +820,15 @@ impl X86_64CodeGen {
             return;
         }
 
-        // Load source address into R10
+        // Load source address into R10. A `Loc::Stack` source holds the
+        // object's own bytes directly (a local `Sym` aggregate or a 16-byte
+        // `__int128` / vector value slot), never a spilled pointer.
         match value_loc {
             Loc::Stack(offset) => {
-                if self.pseudos.is_sym(value) {
-                    self.push_lir(X86Inst::Lea {
-                        addr: self.stack_mem(offset),
-                        dst: Reg::R10,
-                    });
-                } else {
-                    self.push_lir(X86Inst::Mov {
-                        size: OperandSize::B64,
-                        src: GpOperand::Mem(self.stack_mem(offset)),
-                        dst: GpOperand::Reg(Reg::R10),
-                    });
-                }
+                self.push_lir(X86Inst::Lea {
+                    addr: self.stack_mem(offset),
+                    dst: Reg::R10,
+                });
             }
             Loc::Reg(r) => {
                 if r != Reg::R10 {

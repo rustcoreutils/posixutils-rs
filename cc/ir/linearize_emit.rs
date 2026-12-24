@@ -2700,35 +2700,116 @@ impl<'a> super::linearize::Linearizer<'a> {
         crate::constexpr::eval_truth(self, ConstScope::Standard, cond)
     }
 
+    /// Whether `cond` is a pure constant truth value that requires no runtime
+    /// evaluation (a C17 constant expression, its `!` negation, or a short-
+    /// circuited `&&`/`||` whose evaluated operands are all pure constants).
+    fn pure_constant_condition(&self, cond: &Expr) -> Option<bool> {
+        if let Some(holds) = self.constant_condition(cond) {
+            return Some(holds);
+        }
+        match &cond.kind {
+            ExprKind::Unary {
+                op: UnaryOp::Not,
+                operand,
+            } => self.pure_constant_condition(operand).map(|b| !b),
+            ExprKind::Binary {
+                op: op @ (BinaryOp::LogAnd | BinaryOp::LogOr),
+                left,
+                right,
+            } => {
+                let decides = *op == BinaryOp::LogOr;
+                match self.pure_constant_condition(left) {
+                    Some(holds) if holds == decides => Some(holds),
+                    Some(_) => self.pure_constant_condition(right),
+                    None => None,
+                }
+            }
+            _ => None,
+        }
+    }
+
+    /// Whether `cond` always evaluates to a compile-time truth value after
+    /// running any unconditional left-hand side effects (e.g. `expr && 0`,
+    /// `expr || 1`, `!((x != 0) && 0)`, or `(g() && 0) && dead()`).
+    ///
+    /// An impure RHS (`g() && (h() && 0)`) returns `None` because `h()` must
+    /// only execute when `g()` holds.
+    fn statically_decided_condition(&self, cond: &Expr) -> Option<bool> {
+        if let Some(holds) = self.pure_constant_condition(cond) {
+            return Some(holds);
+        }
+        match &cond.kind {
+            ExprKind::Unary {
+                op: UnaryOp::Not,
+                operand,
+            } => self.statically_decided_condition(operand).map(|b| !b),
+            ExprKind::Binary {
+                op: op @ (BinaryOp::LogAnd | BinaryOp::LogOr),
+                left,
+                right,
+            } => {
+                let decides = *op == BinaryOp::LogOr;
+                match self.statically_decided_condition(left) {
+                    Some(holds) if holds == decides => Some(holds),
+                    Some(_) => self.statically_decided_condition(right),
+                    None if self.pure_constant_condition(right) == Some(decides) => Some(decides),
+                    None => None,
+                }
+            }
+            _ => None,
+        }
+    }
+
     /// Evaluate a controlling expression for a branch: as the constant it is,
     /// or as a value computed at run time. See [`Self::constant_condition`].
     ///
     /// `0 && g()` is a constant too. C17 6.6p3 admits a call in an operand
     /// that is not evaluated, and gcc folds the branch -- but the shared walk
     /// refuses it, because gcc does not make it an *integer* constant
-    /// expression (`int a[0 && g()]` is a VLA there). So the short circuit is
-    /// taken here: a left operand that decides `&&` or `||` decides the
-    /// branch, and one that does not leaves the right operand to decide it.
+    /// expression (`int a[0 && g()]` is a VLA there). Likewise, a pure
+    /// constant-deciding RHS (`expr && 0`, `expr || 1`) decides the branch
+    /// after `expr` is evaluated for its side effects, matching gcc's `-O0`
+    /// front-end folding.
     pub(crate) fn controlling_value(&mut self, cond: &Expr) -> Controlling {
-        if let Some(holds) = self.constant_condition(cond) {
+        if let Some(holds) = self.pure_constant_condition(cond) {
             return Controlling::Constant(holds);
         }
         if let Some(holds) = self.decided_float_comparison(cond) {
             return Controlling::Constant(holds);
         }
-        if let ExprKind::Binary {
-            op: op @ (BinaryOp::LogAnd | BinaryOp::LogOr),
-            left,
-            right,
-        } = &cond.kind
-        {
-            // `&&` is decided by a false left operand, `||` by a true one.
-            let decides = *op == BinaryOp::LogOr;
-            match self.constant_condition(left) {
-                Some(holds) if holds == decides => return Controlling::Constant(holds),
-                Some(_) => return self.controlling_value(right),
-                None => {}
+        match &cond.kind {
+            ExprKind::Unary {
+                op: UnaryOp::Not,
+                operand,
+            } if self.statically_decided_condition(operand).is_some() => {
+                if let Controlling::Constant(holds) = self.controlling_value(operand) {
+                    return Controlling::Constant(!holds);
+                }
             }
+            ExprKind::Binary {
+                op: op @ (BinaryOp::LogAnd | BinaryOp::LogOr),
+                left,
+                right,
+            } => {
+                // `&&` is decided by a false operand, `||` by a true one.
+                let decides = *op == BinaryOp::LogOr;
+                match self.statically_decided_condition(left) {
+                    Some(holds) if holds == decides => {
+                        let _ = self.controlling_value(left);
+                        return Controlling::Constant(holds);
+                    }
+                    Some(_) => {
+                        let _ = self.controlling_value(left);
+                        return self.controlling_value(right);
+                    }
+                    None if self.pure_constant_condition(right) == Some(decides) => {
+                        self.linearize_expr(left);
+                        return Controlling::Constant(decides);
+                    }
+                    None => {}
+                }
+            }
+            _ => {}
         }
         Controlling::Value(self.linearize_condition(cond))
     }

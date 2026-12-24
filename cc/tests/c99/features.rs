@@ -1685,3 +1685,41 @@ int main(void) {
 "#;
     compile_and_run_everywhere("vla_array_of_pointers_to_vla", code);
 }
+
+/// Short-circuit conditions with a pure constant-deciding RHS (`expr && 0`,
+/// `expr || 1`) must eliminate unreachable calls even at `-O0` (matching gcc's
+/// front-end folding relied on by libtommath) while preserving LHS side effects.
+#[test]
+fn c99_short_circuit_constant_rhs_dead_branch() {
+    let code = r#"
+extern void undefined_dead_symbol(void);
+
+static int mask;
+__attribute__((noinline)) static int bump(int bit) {
+    mask |= bit;
+    return bit;
+}
+
+int main(void) {
+    int err = 1;
+    if ((err != 0) && 0) undefined_dead_symbol();
+    if (bump(1) && 0) undefined_dead_symbol();
+    if (bump(2) || 1) {
+        mask |= 16;
+    } else {
+        undefined_dead_symbol();
+    }
+    if (!((bump(4) != 0) && 0)) {
+        mask |= 32;
+    } else {
+        undefined_dead_symbol();
+    }
+    if ((bump(8) && 0) && (undefined_dead_symbol(), 1)) {
+        undefined_dead_symbol();
+    }
+    if (mask != (1 | 2 | 4 | 8 | 16 | 32)) return 1;
+    return 0;
+}
+"#;
+    compile_and_run_everywhere("short_circuit_constant_rhs_dead_branch", code);
+}

@@ -1588,3 +1588,52 @@ int main(void) {
 "#;
     compile_and_run_everywhere("c99_features_everywhere_mega", code);
 }
+
+/// Variably modified pointers with more than one level of indirection
+/// (`int (**row)[n]`, `int (**plane)[n][m]`) must record their VLA extents
+/// across all outer pointer layers for `sizeof`, pointer arithmetic, and
+/// `typeof`, without mis-scaling the outer pointer-to-pointer itself.
+#[test]
+fn c99_vla_pointer_to_pointer_extents() {
+    let code = r#"
+#include <stddef.h>
+
+__attribute__((noinline)) static size_t indirect_row_size(int n, int (**row)[n]) {
+    return sizeof **row;
+}
+
+__attribute__((noinline)) static size_t indirect_plane_size(int n, int m, int (**plane)[n][m]) {
+    if (sizeof **plane != (size_t)n * (size_t)m * sizeof(int)) return 1;
+    if (sizeof (**plane)[0] != (size_t)m * sizeof(int)) return 2;
+    /* Stepping outer `plane + 1` must advance by sizeof(pointer), not VLA size. */
+    if ((char *)(plane + 1) - (char *)plane != (ptrdiff_t)sizeof(void *)) return 3;
+    /* Stepping inner `(*plane) + 1` must advance by sizeof(**plane). */
+    if ((char *)(*plane + 1) - (char *)(*plane) != (ptrdiff_t)(n * m * (int)sizeof(int))) return 4;
+    return 0;
+}
+
+__attribute__((noinline)) static size_t local_indirect_vla(int n) {
+    int row[n];
+    int (*p)[n] = &row;
+    int (**pp)[n] = &p;
+    __typeof__(pp) pp2 = pp;
+    if (sizeof **pp != (size_t)n * sizeof(int)) return 1;
+    if (sizeof **pp2 != (size_t)n * sizeof(int)) return 2;
+    (**pp)[n - 1] = 77;
+    if (row[n - 1] != 77) return 3;
+    return 0;
+}
+
+int main(void) {
+    int row[7];
+    int (*p)[7] = &row;
+    int plane[3][5];
+    int (*pp)[3][5] = &plane;
+    if (indirect_row_size(7, &p) != sizeof row) return 1;
+    if (indirect_plane_size(3, 5, &pp) != 0) return 2;
+    if (local_indirect_vla(9) != 0) return 3;
+    return 0;
+}
+"#;
+    compile_and_run_everywhere("vla_pointer_to_pointer_extents", code);
+}

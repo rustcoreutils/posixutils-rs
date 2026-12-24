@@ -2134,3 +2134,15 @@ fn test_source_files_number_each_file_once() {
         [Some(1), None, Some(2), None, Some(3), Some(2), None, None]
     );
 }
+
+#[test]
+fn test_vla_pointer_to_pointer_sizeof_emits_multiply() {
+    let src = "unsigned long f(int n, int (**row)[n]) { return sizeof **row; }\n";
+    let module = linearize_source(src, &Target::host());
+    let insns = insns_of(&module, "f");
+    assert!(
+        insns.iter().any(|i| i.op == Opcode::Mul),
+        "sizeof **row on int (**row)[n] should multiply runtime extent n by sizeof(int), got: {:?}",
+        insns.iter().map(|i| i.op).collect::<Vec<_>>()
+    );
+}

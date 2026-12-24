@@ -607,14 +607,24 @@ impl<'a> super::linearize::Linearizer<'a> {
         if vla_sizes.is_empty() {
             return;
         }
-        let Some(pointee) = self.types.base_type(typ) else {
+        let mut ptr_depth = 0isize;
+        let mut target = typ;
+        while self.types.kind(target) == TypeKind::Pointer {
+            let Some(next) = self.types.base_type(target) else {
+                return;
+            };
+            target = next;
+            ptr_depth += 1;
+        }
+        if ptr_depth == 0 || self.types.kind(target) != TypeKind::Array {
             return;
-        };
+        }
         let name = self.symbol_name(symbol);
-        let (dims, elem_type) = self.record_vm_extents(pointee, vla_sizes, &name);
+        let (dims, elem_type) = self.record_vm_extents(target, vla_sizes, &name);
         if let Some(info) = self.locals.get_mut(&symbol) {
             info.vm_row_dims = dims;
             info.vla_elem_type = Some(elem_type);
+            info.vm_ptr_depth = ptr_depth;
         }
     }
 

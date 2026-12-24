@@ -144,6 +144,10 @@ pub(crate) struct LocalVarInfo {
     /// sizeof(vla_elem_type)` -- a variably-modified type reports a
     /// compile-time size of 0, so without this every such stride would be 0.
     pub(crate) vm_row_dims: Vec<VmDim>,
+    /// Number of outer `Pointer` layers before the variably modified array
+    /// for a pointer-to-VLA local or parameter (`0` for a VLA object itself,
+    /// `1` for `int (*p)[n]`, `2` for `int (**p)[n]`, ...).
+    pub(crate) vm_ptr_depth: isize,
 }
 
 impl LocalVarInfo {
@@ -156,6 +160,7 @@ impl LocalVarInfo {
             vla_elem_type: None,
             vla_outer_extent: None,
             vm_row_dims: vec![],
+            vm_ptr_depth: 0,
         }
     }
 
@@ -2473,20 +2478,8 @@ impl<'a> Linearizer<'a> {
             let Some(symbol_id) = param.symbol else {
                 continue;
             };
-            let Some(pointee) = self.types.base_type(param.typ) else {
-                continue;
-            };
-
-            let name = self.symbol_name(symbol_id);
             let vm_dims = param.vm_dims.clone();
-            let (dims, elem_type) = self.record_vm_extents(pointee, &vm_dims, &name);
-
-            if let Some(info) = self.locals.get_mut(&symbol_id) {
-                // A parameter *is* the row: one index step off the pointer
-                // consumes no extent of the pointee, so all of them remain.
-                info.vm_row_dims = dims;
-                info.vla_elem_type = Some(elem_type);
-            }
+            self.record_pointee_extents(symbol_id, param.typ, &vm_dims);
         }
 
         // Linearize body
@@ -4288,16 +4281,27 @@ impl<'a> Linearizer<'a> {
         let (symbol_id, depth) = expr.vm_index_base()?;
         let info = self.locals.get(&symbol_id)?;
         let elem = info.vla_elem_type?;
-        let is_pointer = self.types.kind(self.expr_type(expr)) != TypeKind::Array;
-        let dims = Self::vm_dims_at(info, depth + isize::from(is_pointer))?;
+        let mut ptr_layers = 0isize;
+        let mut cur = self.expr_type(expr);
+        while self.types.kind(cur) == TypeKind::Pointer {
+            cur = self.types.base_type(cur)?;
+            ptr_layers += 1;
+        }
+        let dims = Self::vm_dims_at(info, depth + ptr_layers)?;
         Some((dims, elem))
     }
 
     /// The extents of the object `level` index steps into the local `info`
-    /// describes. `vm_row_dims` is what one step leaves, so step `l` has
-    /// `vm_row_dims[l - 1..]`; step 0 is the local itself, which for a VLA
-    /// adds back the outermost extent no step sees.
+    /// describes. For a pointer-to-VLA with `vm_ptr_depth` outer pointer
+    /// layers, the VLA begins at `level == vm_ptr_depth`, so fewer steps
+    /// still denote a pointer whose stride is `sizeof(void *)`. For a VLA
+    /// local (`vm_ptr_depth == 0`), step 0 adds back `vla_outer_extent` and
+    /// step `l >= 1` takes `vm_row_dims[l - 1..]`.
     fn vm_dims_at(info: &LocalVarInfo, level: isize) -> Option<Vec<VmDim>> {
+        if info.vm_ptr_depth > 0 {
+            let array_step = usize::try_from(level - info.vm_ptr_depth).ok()?;
+            return info.vm_row_dims.get(array_step..).map(<[VmDim]>::to_vec);
+        }
         match usize::try_from(level).ok()? {
             0 => Some(
                 std::iter::once(info.vla_outer_extent?)
@@ -7243,13 +7247,14 @@ impl<'a> Linearizer<'a> {
     /// variable array level, which is how
     /// [`crate::parse::ast::vm_extent_count`] counts them.
     fn linearize_vm_object_extent(&mut self, object: &Expr, level: u32) -> PseudoId {
-        let typ = self.expr_type(object);
-        let array = match self.types.kind(typ) {
-            TypeKind::Pointer => self.types.base_type(typ).unwrap_or(typ),
-            _ => typ,
-        };
+        let mut cur = self.expr_type(object);
+        while self.types.kind(cur) == TypeKind::Pointer {
+            let Some(next) = self.types.base_type(cur) else {
+                break;
+            };
+            cur = next;
+        }
         let mut variable_at = Vec::new();
-        let mut cur = array;
         while self.types.kind(cur) == TypeKind::Array {
             variable_at.push(self.types.array_extent(cur) == ArrayExtent::Variable);
             cur = self.types.base_type(cur).unwrap_or(self.types.int_id);

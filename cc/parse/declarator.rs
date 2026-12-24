@@ -798,18 +798,23 @@ impl Parser<'_> {
             // absent (`int a[][m]`), and C17 6.7.6.2p1 requires every later
             // dimension to be present, so the element type's variable
             // dimensions are exactly the trailing entries.
-            let elem_typ = self.types.get(typ_id).base;
-            let (vm_dims, discarded_dims) = match elem_typ {
-                Some(elem) => {
-                    let want = self.types.variable_array_levels(elem);
-                    let skip = vla_sizes.len().saturating_sub(want);
-                    // The leading entries are the dimensions the
-                    // array-to-pointer adjustment removes. They are still
-                    // evaluated on entry, so they are kept for their side
-                    // effects -- see `Parameter::discarded_dims`.
-                    (vla_sizes[skip..].to_vec(), vla_sizes[..skip].to_vec())
-                }
-                None => (Vec::new(), vla_sizes.clone()),
+            let mut target = typ_id;
+            while self.types.kind(target) == TypeKind::Pointer {
+                let Some(next) = self.types.get(target).base else {
+                    break;
+                };
+                target = next;
+            }
+            let (vm_dims, discarded_dims) = if target != typ_id {
+                let want = self.types.variable_array_levels(target);
+                let skip = vla_sizes.len().saturating_sub(want);
+                // The leading entries are the dimensions the
+                // array-to-pointer adjustment removes. They are still
+                // evaluated on entry, so they are kept for their side
+                // effects -- see `Parameter::discarded_dims`.
+                (vla_sizes[skip..].to_vec(), vla_sizes[..skip].to_vec())
+            } else {
+                (Vec::new(), vla_sizes.clone())
             };
 
             // C17 6.7.6.3p10: `void` may appear as a parameter only as the

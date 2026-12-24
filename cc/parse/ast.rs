@@ -1749,14 +1749,16 @@ pub fn sizeof_type_is_runtime(types: &TypeTable, typ: TypeId, dims: &[Expr]) -> 
 /// `typeof(expr)` names this many extents, and `sizeof` evaluates an operand
 /// of array type that has any.
 pub(crate) fn vm_extent_count(types: &TypeTable, symbols: &SymbolTable, expr: &Expr) -> usize {
-    let Some(typ) = expr.typ else {
+    let Some(mut cur) = expr.typ else {
         return 0;
     };
-    let array = match types.kind(typ) {
-        TypeKind::Pointer => types.base_type(typ),
-        _ => Some(typ),
-    };
-    let levels = array.map_or(0, |a| types.variable_array_levels(a));
+    while types.kind(cur) == TypeKind::Pointer {
+        let Some(next) = types.base_type(cur) else {
+            return 0;
+        };
+        cur = next;
+    }
+    let levels = types.variable_array_levels(cur);
     let declared_vm = expr
         .vm_index_base()
         .is_some_and(|(root, _)| symbols.get(root).array_is_variably_modified);

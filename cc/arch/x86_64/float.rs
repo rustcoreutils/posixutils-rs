@@ -1606,8 +1606,7 @@ impl X86_64CodeGen {
                     dst: dst_xmm,
                 });
             }
-            _ => {
-                // Same type or types unknown, just move if needed
+            (Some(s), Some(d)) if s == d => {
                 if dst_xmm != src_xmm {
                     let dst_fp_size =
                         FpSize::from_type_or_bits(insn.typ, insn.size, types, &self.base.target);
@@ -1617,6 +1616,12 @@ impl X86_64CodeGen {
                         dst: XmmOperand::Reg(dst_xmm),
                     });
                 }
+            }
+            (src_k, dst_k) => {
+                panic!(
+                    "internal compiler error: unsupported FP conversion {:?} -> {:?} in `{}`",
+                    src_k, dst_k, self.base.current_fn
+                );
             }
         }
 

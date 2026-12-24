@@ -295,8 +295,10 @@ impl X86_64CodeGen {
                 })
             }
             Loc::Imm(v) => GpOperand::Imm(*v as i64),
-            Loc::FImm(_, _) => GpOperand::Imm(0), // FP immediates handled separately
-            Loc::Xmm(_) => GpOperand::Imm(0),     // XMM handled separately
+            Loc::FImm(_, _) | Loc::Xmm(_) => panic!(
+                "internal compiler error: non-GP location {loc:?} in loc_to_gp_operand in `{}`",
+                self.base.current_fn
+            ),
             Loc::Global(name) => {
                 // Note: For GOT access (PIC mode/external symbols), special handling
                 // is needed - see emit_global_load* and emit_global_store* functions
@@ -1194,7 +1196,16 @@ impl X86_64CodeGen {
             }
 
             // Floating-point comparisons
-            op if op.is_float_comparison() => {
+            Opcode::FCmpOEq
+            | Opcode::FCmpONe
+            | Opcode::FCmpOLt
+            | Opcode::FCmpOLe
+            | Opcode::FCmpOGt
+            | Opcode::FCmpOGe
+            | Opcode::FCmpsOLt
+            | Opcode::FCmpsOLe
+            | Opcode::FCmpsOGt
+            | Opcode::FCmpsOGe => {
                 if self.is_longdouble_op(insn, types) {
                     self.emit_x87_compare(insn);
                 } else {
@@ -1231,7 +1242,16 @@ impl X86_64CodeGen {
                 }
             }
 
-            op if op.is_int_comparison() => {
+            Opcode::SetEq
+            | Opcode::SetNe
+            | Opcode::SetLt
+            | Opcode::SetLe
+            | Opcode::SetGt
+            | Opcode::SetGe
+            | Opcode::SetB
+            | Opcode::SetBe
+            | Opcode::SetA
+            | Opcode::SetAe => {
                 self.emit_compare(insn, types);
             }
 
@@ -1409,13 +1429,30 @@ impl X86_64CodeGen {
             Opcode::SbcC => self.emit_subc(insn, true),
             Opcode::UMulHi => self.emit_umulhi(insn),
 
-            // Skip no-ops and unimplemented
-            _ => {}
+            // Legitimate no-ops that emit no instructions
+            Opcode::Nop | Opcode::LifetimeEnd => {}
+
+            // Must be lowered or eliminated before instruction selection
+            Opcode::Phi
+            | Opcode::PhiSource
+            | Opcode::ConstantP
+            | Opcode::ObjectSize(_)
+            | Opcode::VaArgPackLen => {
+                panic!(
+                    "internal compiler error: unlowered opcode {:?} reached x86-64 codegen in `{}`",
+                    insn.op, self.base.current_fn
+                );
+            }
         }
     }
 
     pub(super) fn get_location(&self, pseudo: PseudoId) -> Loc {
-        self.locations.get(pseudo).unwrap_or(Loc::Imm(0))
+        self.locations.get(pseudo).unwrap_or_else(|| {
+            panic!(
+                "internal compiler error: missing register-allocation location for {pseudo:?} in `{}`",
+                self.base.current_fn
+            )
+        })
     }
 
     fn emit_call(&mut self, insn: &Instruction, types: &TypeTable) {

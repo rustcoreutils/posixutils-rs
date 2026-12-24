@@ -50,6 +50,29 @@ impl OperandSize {
         }
     }
 
+    /// Exact register width for operations whose hardware encoding requires an
+    /// exact power-of-two byte width (1, 2, 4, or 8 bytes), such as atomics.
+    pub fn try_from_exact_bits(width: Bits) -> Option<Self> {
+        match width.get() {
+            8 => Some(OperandSize::B8),
+            16 => Some(OperandSize::B16),
+            32 => Some(OperandSize::B32),
+            64 => Some(OperandSize::B64),
+            _ => None,
+        }
+    }
+
+    /// Like [`Self::try_from_exact_bits`], panicking with an ICE on any width
+    /// that is not 8, 16, 32, or 64 bits.
+    pub fn from_bits_exact(width: Bits) -> Self {
+        Self::try_from_exact_bits(width).unwrap_or_else(|| {
+            panic!(
+                "internal compiler error: unsupported exact operand width {} bits",
+                width.get()
+            )
+        })
+    }
+
     /// The register width, as a value width.
     pub fn width(&self) -> Bits {
         Bits::new(self.bits())

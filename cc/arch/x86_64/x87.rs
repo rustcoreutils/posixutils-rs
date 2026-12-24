@@ -747,12 +747,11 @@ impl X86_64CodeGen {
 
                 MemAddr::RipRelative(crate::arch::lir::Symbol::local(temp_label))
             }
-            _ => {
-                // Fallback - should not happen for proper long double handling
-                MemAddr::BaseOffset {
-                    base: Reg::Rbp,
-                    offset: 0,
-                }
+            other => {
+                panic!(
+                    "internal compiler error: unexpected x87 operand location {other:?} in `{}`",
+                    self.base.current_fn
+                );
             }
         }
     }
@@ -781,26 +780,22 @@ impl X86_64CodeGen {
         let dst_loc = self.get_location(target);
 
         // Helper to get memory address for non-long-double operand
-        let get_mem_addr = |loc: &Loc, this: &Self| -> MemAddr {
+        let get_mem_addr = |loc: &Loc, this: &mut Self| -> MemAddr {
             match loc {
                 Loc::Stack(offset) => this.stack_mem(*offset),
                 Loc::IncomingArg(offset) => MemAddr::BaseOffset {
                     base: Reg::Rbp,
                     offset: *offset,
                 },
-                Loc::Global(name) => MemAddr::RipRelative(crate::arch::lir::Symbol {
-                    name: name.clone(),
-                    is_local: false,
-                    is_extern: false,
-                }),
+                Loc::Global(name) => this.global_mem(name, 0, Reg::R10),
                 Loc::Reg(r) => MemAddr::BaseOffset {
                     base: *r,
                     offset: 0,
                 },
-                _ => MemAddr::BaseOffset {
-                    base: Reg::Rbp,
-                    offset: 0,
-                },
+                other => panic!(
+                    "internal compiler error: unexpected x87 fp_cvt operand location {other:?} in `{}`",
+                    this.base.current_fn
+                ),
             }
         };
 

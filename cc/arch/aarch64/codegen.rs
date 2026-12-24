@@ -662,7 +662,16 @@ impl Aarch64CodeGen {
                 self.emit_div(insn, types);
             }
 
-            op if op.is_int_comparison() => {
+            Opcode::SetEq
+            | Opcode::SetNe
+            | Opcode::SetLt
+            | Opcode::SetLe
+            | Opcode::SetGt
+            | Opcode::SetGe
+            | Opcode::SetB
+            | Opcode::SetBe
+            | Opcode::SetA
+            | Opcode::SetAe => {
                 self.emit_compare(insn, types);
             }
 
@@ -795,7 +804,16 @@ impl Aarch64CodeGen {
             }
 
             // Floating-point comparisons
-            op if op.is_float_comparison() => {
+            Opcode::FCmpOEq
+            | Opcode::FCmpONe
+            | Opcode::FCmpOLt
+            | Opcode::FCmpOLe
+            | Opcode::FCmpOGt
+            | Opcode::FCmpOGe
+            | Opcode::FCmpsOLt
+            | Opcode::FCmpsOLe
+            | Opcode::FCmpsOGt
+            | Opcode::FCmpsOGe => {
                 self.emit_fp_compare(insn, types);
             }
 
@@ -940,13 +958,30 @@ impl Aarch64CodeGen {
             Opcode::Memmove => self.emit_mem_libcall(insn),
             Opcode::Memset => self.emit_mem_libcall(insn),
 
-            // Skip no-ops and unimplemented
-            _ => {}
+            // Legitimate no-ops that emit no instructions
+            Opcode::Nop | Opcode::LifetimeEnd => {}
+
+            // Must be lowered or eliminated before instruction selection
+            Opcode::Phi
+            | Opcode::PhiSource
+            | Opcode::ConstantP
+            | Opcode::ObjectSize(_)
+            | Opcode::VaArgPackLen => {
+                panic!(
+                    "internal compiler error: unlowered opcode {:?} reached aarch64 codegen in `{}`",
+                    insn.op, self.base.current_fn
+                );
+            }
         }
     }
 
     pub(super) fn get_location(&self, pseudo: PseudoId) -> Loc {
-        self.locations.get(pseudo).unwrap_or(Loc::Imm(0))
+        self.locations.get(pseudo).unwrap_or_else(|| {
+            panic!(
+                "internal compiler error: missing register-allocation location for {pseudo:?} in `{}`",
+                self.base.current_fn
+            )
+        })
     }
 
     /// Whether accessing the thread-local `name` needs the Initial Exec model

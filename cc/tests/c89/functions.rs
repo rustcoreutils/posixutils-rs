@@ -510,3 +510,41 @@ fn c89_functions_identifier_list_parameters_interoperate_with_gcc_aarch64() {
     }
     crate::common::interop_aarch64("knr", KNR_CALLEE, KNR_CALLER);
 }
+
+/// A K&R definition preceded by a prototype naming unpromoted `float` receives
+/// a 32-bit `float` (matching its callers), whereas an unprototyped K&R
+/// definition or one preceded by a `double` prototype narrows from `double`.
+#[test]
+fn c89_knr_definition_with_float_prototype() {
+    let code = r#"
+float with_float_proto(float a);
+float with_double_proto(double a);
+
+__attribute__((noinline)) float with_float_proto(a)
+    float a;
+{
+    return a * 2.0f;
+}
+
+__attribute__((noinline)) float with_double_proto(a)
+    float a;
+{
+    return a * 3.0f;
+}
+
+__attribute__((noinline)) float without_proto(a)
+    float a;
+{
+    return a * 4.0f;
+}
+
+int main(void) {
+    if (with_float_proto(1) != 2.0f) return 1;
+    if (with_float_proto(3.5f) != 7.0f) return 2;
+    if (with_double_proto(2.0f) != 6.0f) return 3;
+    if (without_proto(2.5f) != 10.0f) return 4;
+    return 0;
+}
+"#;
+    crate::common::compile_and_run_everywhere("knr_float_prototype", code);
+}

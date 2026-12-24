@@ -926,6 +926,7 @@ impl Parser<'_> {
         name: StringId,
         typ: TypeId,
         has_linkage: bool,
+        form: super::declaration::Redeclared,
     ) -> TypeId {
         if !has_linkage {
             return typ;
@@ -938,7 +939,7 @@ impl Parser<'_> {
             return typ;
         }
         let prior = prior.typ;
-        if !self.types.types_compatible(typ, prior) {
+        if !self.redeclaration_compatible(prior, typ, form) {
             return typ;
         }
         self.types.composite_type(typ, prior)

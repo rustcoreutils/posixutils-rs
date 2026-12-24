@@ -2146,3 +2146,33 @@ fn test_vla_pointer_to_pointer_sizeof_emits_multiply() {
         insns.iter().map(|i| i.op).collect::<Vec<_>>()
     );
 }
+
+#[test]
+fn test_knr_float_with_prototype_does_not_narrow_from_double() {
+    let src = "\
+float with_proto(float a);
+float with_proto(a) float a; { return a; }
+float without_proto(a) float a; { return a; }
+float with_double_proto(double a);
+float with_double_proto(a) float a; { return a; }
+";
+    let module = linearize_source(src, &Target::host());
+    assert!(
+        !insns_of(&module, "with_proto")
+            .iter()
+            .any(|i| i.op == Opcode::FCvtF),
+        "prototyped K&R float parameter should arrive as float, not double"
+    );
+    assert!(
+        insns_of(&module, "without_proto")
+            .iter()
+            .any(|i| i.op == Opcode::FCvtF),
+        "unprototyped K&R float parameter should narrow from double"
+    );
+    assert!(
+        insns_of(&module, "with_double_proto")
+            .iter()
+            .any(|i| i.op == Opcode::FCvtF),
+        "K&R float parameter matching a double prototype should narrow from double"
+    );
+}

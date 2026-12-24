@@ -412,7 +412,7 @@ impl Parser<'_> {
         // keeps the extent an earlier `int (*fp(void))[];` lacked, and an
         // earlier one supplies what the definition left out. The body itself
         // is checked against the definition's own type.
-        let symbol_typ = self.composite_with_prior_declaration(name, typ, true);
+        let symbol_typ = self.composite_with_prior_declaration(name, typ, true, form);
         let _ = self.symbols.declare(
             Symbol::function(name, symbol_typ, self.symbols.depth())
                 .with_linkage(linkage)
@@ -462,6 +462,24 @@ impl Parser<'_> {
         })();
         self.symbols.leave_scope();
         let (typ, params, body) = body_res?;
+
+        // When a prior prototype in scope already matches every parameter's
+        // unpromoted type (e.g. `void func(float a); void func(a) float a;`),
+        // callers pass unpromoted types according to the prototype rather than
+        // default argument promotions, so the definition must receive them as
+        // prototyped too (matching gcc).
+        let param_style = if param_style == ParamStyle::IdentifierList
+            && prior_proto.as_deref().is_some_and(|proto| {
+                proto.len() == params.len()
+                    && proto.iter().zip(&params).all(|(&declared, param)| {
+                        let declared = self.types.decayed(declared);
+                        self.types.types_compatible(declared, param.typ)
+                    })
+            }) {
+            ParamStyle::Prototype
+        } else {
+            param_style
+        };
 
         Ok(FunctionDef {
             return_type,

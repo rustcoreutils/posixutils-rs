@@ -520,7 +520,12 @@ impl Parser<'_> {
             {
                 self.reject_address_space(typ, "auto variable", name, pos);
             }
-            typ = self.composite_with_prior_declaration(name, typ, has_linkage);
+            typ = self.composite_with_prior_declaration(
+                name,
+                typ,
+                has_linkage,
+                super::declaration::Redeclared::Declaration,
+            );
             self.check_redeclaration(name, typ, pos, Redeclared::Declaration);
             // An initializer makes an object's declaration a definition
             // (6.9.2p1); one without is at most a tentative definition.

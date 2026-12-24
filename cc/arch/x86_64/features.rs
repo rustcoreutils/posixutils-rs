@@ -110,10 +110,7 @@ impl X86_64CodeGen {
         });
         // reg_save_area = pointer to saved argument registers.
         self.push_lir(X86Inst::Lea {
-            addr: MemAddr::BaseOffset {
-                base: Reg::Rbp,
-                offset: -reg_save_base,
-            },
+            addr: self.stack_mem(reg_save_base),
             dst: Reg::R10,
         });
         self.push_lir(X86Inst::Mov {

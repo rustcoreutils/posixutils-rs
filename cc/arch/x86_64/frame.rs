@@ -296,8 +296,10 @@ impl X86_64CodeGen {
         let sysv_variadic = is_variadic && !win64;
         let reg_save_area_size: i64 = if sysv_variadic { 176 } else { 0 };
         self.reg_save_area_offset = if sysv_variadic {
-            // The register save area will be at the end of the stack frame
-            self.callee_saved_offset + stack_size + reg_save_area_size
+            // Slot index in the same coordinate system as `stack_mem`:
+            // strictly below all locals/spills (`1..=stack_size`) in both
+            // normal `%rbp`-based frames and over-aligned frames.
+            stack_size + reg_save_area_size
         } else {
             0
         };
@@ -752,18 +754,12 @@ impl X86_64CodeGen {
     fn emit_variadic_save_area(&mut self) {
         // AMD64 ABI: rdi at offset 0, rsi at offset 8, rdx at offset 16, etc.
         let int_arg_regs = Reg::arg_regs();
-        // Save all 6 GP argument registers at their ABI-specified offsets
         for (i, reg) in int_arg_regs.iter().enumerate() {
-            // offset from rbp = reg_save_area_offset - (i * 8)
-            // reg at ABI offset i*8 relative to reg_save_area base
-            let offset = self.reg_save_area_offset - (i as i64 * 8);
+            let addr = self.stack_field(self.reg_save_area_offset, i as i64 * 8);
             self.push_lir(X86Inst::Mov {
                 size: OperandSize::B64,
                 src: GpOperand::Reg(*reg),
-                dst: GpOperand::Mem(MemAddr::BaseOffset {
-                    base: Reg::Rbp,
-                    offset: -offset,
-                }),
+                dst: GpOperand::Mem(addr),
             });
         }
 
@@ -778,9 +774,7 @@ impl X86_64CodeGen {
         // Each XMM slot is 16 bytes (128-bit aligned)
         let xmm_arg_regs = XmmReg::arg_regs();
         for (i, xmm) in xmm_arg_regs.iter().enumerate() {
-            // XMM save area starts at offset 48 from reg_save_area base
-            // Each slot is 16 bytes: base_offset = reg_save_area_offset - 48 - (i * 16)
-            let offset = self.reg_save_area_offset - 48 - (i as i64 * 16);
+            let addr = self.stack_field(self.reg_save_area_offset, 48 + i as i64 * 16);
             self.push_lir(X86Inst::MovFp {
                 // The whole register, not its low double. The slot is sixteen
                 // bytes and the ABI says the register is saved into it; an
@@ -793,10 +787,7 @@ impl X86_64CodeGen {
                 // bytes, and it came back with its top half missing.
                 size: FpSize::Quad,
                 src: XmmOperand::Reg(*xmm),
-                dst: XmmOperand::Mem(MemAddr::BaseOffset {
-                    base: Reg::Rbp,
-                    offset: -offset,
-                }),
+                dst: XmmOperand::Mem(addr),
             });
         }
     }

@@ -15,7 +15,7 @@ use crate::token::lexer::Tokenizer;
 
 /// A stream registered under `name`, whose tokens are the lexed `text`
 /// without its stream markers.
-fn lexed(name: &str, text: &str, strings: &mut StringTable) -> (u16, Vec<Token>) {
+fn lexed(name: &str, text: &str, strings: &mut StringTable) -> (u32, Vec<Token>) {
     let stream = diag::init_stream(name);
     let tokens = Tokenizer::new(text.as_bytes(), stream, strings)
         .tokenize()

@@ -1001,8 +1001,21 @@ impl<'a> Preprocessor<'a> {
         }
     }
 
+    /// True when any conditional group enclosing the innermost one is
+    /// skipping, so diagnostics on an inner `#else`/`#endif` are suppressed.
+    fn enclosing_is_skipping(&self) -> bool {
+        self.cond_stack.len() >= 2
+            && self.cond_stack[..self.cond_stack.len() - 1]
+                .iter()
+                .any(|c| c.state != CondState::Active)
+    }
+
     fn handle_else(&mut self, iter: &mut TokenCursor, pos: Position) {
-        self.warn_extra_tokens(iter, "else");
+        if self.enclosing_is_skipping() {
+            self.skip_to_eol(iter);
+        } else {
+            self.warn_extra_tokens(iter, "else");
+        }
 
         let Some(cond) = self.cond_stack.last_mut() else {
             diag::error(pos, &gettext("#else without #if"));
@@ -1033,7 +1046,11 @@ impl<'a> Preprocessor<'a> {
     }
 
     fn handle_endif(&mut self, iter: &mut TokenCursor, pos: Position) {
-        self.warn_extra_tokens(iter, "endif");
+        if self.enclosing_is_skipping() {
+            self.skip_to_eol(iter);
+        } else {
+            self.warn_extra_tokens(iter, "endif");
+        }
         if self.cond_stack.pop().is_none() {
             diag::error(pos, &gettext("#endif without #if"));
         }
@@ -1145,7 +1162,7 @@ impl<'a> Preprocessor<'a> {
     /// `<...>`. `None` when the operand is neither form of C17 6.10.2p2-4.
     fn parse_include_path(&self, tokens: &[Token], idents: &IdentTable) -> Option<(String, bool)> {
         if tokens.is_empty() {
-            return Some((String::new(), false));
+            return None;
         }
 
         // A header name the lexer already recognised (C99 6.4.7): one token,
@@ -1173,7 +1190,7 @@ impl<'a> Preprocessor<'a> {
                         if *c == b'>' as u32 {
                             break;
                         }
-                        filename.push(*c as u8 as char);
+                        filename.push_str(&crate::token::lexer::show_special(*c));
                     } else {
                         filename.push_str(&self.token_to_string(token, idents));
                     }
@@ -1221,10 +1238,14 @@ impl<'a> Preprocessor<'a> {
         is_system: bool,
         is_include_next: bool,
     ) -> Option<(IncludeSource, Option<SearchPos>)> {
+        // A directory with the same name is not a header: continue searching
+        // later directories, as gcc and clang do.
+        let is_readable_file = |p: &Path| p.exists() && !p.is_dir();
+
         // Absolute path
         if filename.starts_with('/') {
             let path = PathBuf::from(filename);
-            if path.exists() {
+            if is_readable_file(&path) {
                 return Some((IncludeSource::File(path), None));
             }
             return None;
@@ -1237,7 +1258,7 @@ impl<'a> Preprocessor<'a> {
         // so gcc and clang fall back to normal search from `current_dir`.
         if !is_system && (!is_include_next || self.include_depth == 0) {
             let relative_path = Path::new(&self.current_dir).join(filename);
-            if relative_path.exists() {
+            if is_readable_file(&relative_path) {
                 return Some((IncludeSource::File(relative_path), None));
             }
         }
@@ -1257,8 +1278,7 @@ impl<'a> Preprocessor<'a> {
                 .filter(|&(pos, _)| pos >= start)
                 .find_map(|(pos, dir)| {
                     let path = Path::new(dir).join(filename);
-                    path.exists()
-                        .then_some((IncludeSource::File(path), Some(pos)))
+                    is_readable_file(&path).then_some((IncludeSource::File(path), Some(pos)))
                 })
         };
 
@@ -1302,7 +1322,7 @@ impl<'a> Preprocessor<'a> {
         {
             if let Some(dir) = crate::linkargs::host_include_dir() {
                 let path = Path::new(dir).join(filename);
-                if path.exists() {
+                if is_readable_file(&path) {
                     return Some((IncludeSource::File(path), Some(SearchPos::HostCompiler)));
                 }
             }
@@ -1629,7 +1649,7 @@ impl<'a> Preprocessor<'a> {
         &self,
         output: &mut Vec<Token>,
         included: Vec<Token>,
-        stream: u16,
+        stream: u32,
         site: IncludeSite,
     ) {
         self.mark_file_change(output, FileChange::Enter { stream }, site.from);

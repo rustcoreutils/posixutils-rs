@@ -237,7 +237,7 @@ struct Written {
     /// Its spelling, which the next one must not lex back into.
     text: String,
     /// The stream it came from.
-    stream: u16,
+    stream: u32,
     /// The source line it ends on.
     end_line: u32,
     /// It is a comment `-C` kept.

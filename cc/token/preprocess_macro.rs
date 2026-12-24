@@ -290,11 +290,12 @@ impl<'a> Preprocessor<'a> {
         let after_close = Self::va_opt_extent(tokens, at)?;
         // The content goes through the same analysis, so `#param`, `##` and
         // `__VA_ARGS__` inside the group mean what they mean anywhere else.
-        let inner = self.tokens_to_macro_body(
+        let inner = self.tokens_to_macro_body_inner(
             &tokens[at + 2..after_close - 1],
             params,
             variadic_name,
             is_function,
+            true,
             true,
             idents,
         );
@@ -336,6 +337,28 @@ impl<'a> Preprocessor<'a> {
         variadic_name: Option<&str>,
         is_function: bool,
         is_variadic: bool,
+        idents: &IdentTable,
+    ) -> Vec<MacroToken> {
+        self.tokens_to_macro_body_inner(
+            tokens,
+            params,
+            variadic_name,
+            is_function,
+            is_variadic,
+            false,
+            idents,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn tokens_to_macro_body_inner(
+        &self,
+        tokens: &[Token],
+        params: &[MacroParam],
+        variadic_name: Option<&str>,
+        is_function: bool,
+        is_variadic: bool,
+        in_va_opt: bool,
         idents: &IdentTable,
     ) -> Vec<MacroToken> {
         // C17 6.10.3.3p1: `##` shall occur at neither end of a replacement list.
@@ -427,6 +450,14 @@ impl<'a> Preprocessor<'a> {
                                 // The group builder is shared with the
                                 // unprefixed form, one token further on.
                                 if name == "__VA_OPT__" && is_variadic {
+                                    if in_va_opt {
+                                        diag::error(
+                                            token.pos,
+                                            &gettext("__VA_OPT__ may not appear in a __VA_OPT__"),
+                                        );
+                                        i = Self::va_opt_extent(tokens, i + 1).unwrap_or(i + 2);
+                                        continue;
+                                    }
                                     if let Some(built) = self.build_va_opt(
                                         tokens,
                                         i + 1,
@@ -479,6 +510,14 @@ impl<'a> Preprocessor<'a> {
                     // (C23 6.10.5.1).
                     if name == "__VA_OPT__" {
                         match Self::va_opt_extent(tokens, i) {
+                            Some(after) if is_variadic && in_va_opt => {
+                                diag::error(
+                                    token.pos,
+                                    &gettext("__VA_OPT__ may not appear in a __VA_OPT__"),
+                                );
+                                i = after;
+                                continue;
+                            }
                             Some(_) if is_variadic => {
                                 let (group, after) = self
                                     .build_va_opt(

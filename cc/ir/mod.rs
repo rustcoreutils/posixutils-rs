@@ -4403,8 +4403,8 @@ impl SourceFiles {
 
     /// The `.file` number of the file stream `stream` reads, or `None` for a
     /// synthetic stream.
-    pub fn file_of(&self, stream: u16) -> Option<u32> {
-        self.by_stream.get(usize::from(stream)).copied().flatten()
+    pub fn file_of(&self, stream: u32) -> Option<u32> {
+        self.by_stream.get(stream as usize).copied().flatten()
     }
 }
 

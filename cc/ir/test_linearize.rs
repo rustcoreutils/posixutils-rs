@@ -2126,7 +2126,7 @@ fn test_source_files_number_each_file_once() {
     ];
     let files = SourceFiles::from_stream_names(names.iter().map(|n| n.to_string()));
     assert_eq!(files.paths, ["t.c", "h.h", "g.h"]);
-    let numbered: Vec<Option<u32>> = (0..names.len() as u16 + 1)
+    let numbered: Vec<Option<u32>> = (0..names.len() as u32 + 1)
         .map(|s| files.file_of(s))
         .collect();
     assert_eq!(

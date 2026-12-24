@@ -87,7 +87,7 @@ pub fn resolve(args: &[PpArg]) -> (Vec<String>, Vec<String>) {
     for arg in args {
         let (name, value) = match arg {
             PpArg::Define(spec) => {
-                let name = spec.split('=').next().unwrap_or(spec).to_string();
+                let name = spec.split(['=', '(']).next().unwrap_or(spec).to_string();
                 (name, Some(spec.clone()))
             }
             PpArg::Undef(name) => (name.clone(), None),
@@ -179,5 +179,16 @@ mod tests {
         // The preprocessor supplies the default value of 1.
         let (d, _) = resolve(&scan(argv(&["-DFOO"])));
         assert_eq!(d, vec!["FOO".to_string()]);
+    }
+
+    #[test]
+    fn function_like_define_and_undef_match_same_name() {
+        let (d, u) = resolve(&scan(argv(&["-UF", "-DF(x)=1"])));
+        assert_eq!(d, vec!["F(x)=1".to_string()]);
+        assert!(u.is_empty());
+
+        let (d, u) = resolve(&scan(argv(&["-DF(x)=1", "-UF"])));
+        assert!(d.is_empty());
+        assert_eq!(u, vec!["F".to_string()]);
     }
 }

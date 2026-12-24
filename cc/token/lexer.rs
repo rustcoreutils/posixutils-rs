@@ -262,7 +262,7 @@ pub enum TokenType {
 pub enum FileChange {
     /// An `#include`, or a `-include`, standing at the token's position,
     /// enters the file of stream `stream` at its line 1 (gcc's flag 1).
-    Enter { stream: u16 },
+    Enter { stream: u32 },
     /// Back in the includer, at the token's position: the line after the
     /// `#include` (gcc's flag 2).
     Return,
@@ -822,7 +822,7 @@ impl StreamTable {
         Self
     }
 
-    pub fn add(&mut self, name: String) -> u16 {
+    pub fn add(&mut self, name: String) -> u32 {
         diag::init_stream(&name)
     }
 }
@@ -844,7 +844,7 @@ pub struct Tokenizer<'a, 'b> {
     offset: usize,
 
     // Position tracking
-    stream_id: u16,
+    stream_id: u32,
     line: u32,
     col: u16,
     /// Where the current physical line starts in `buffer`, for
@@ -869,14 +869,14 @@ pub struct Tokenizer<'a, 'b> {
 }
 
 impl<'a, 'b> Tokenizer<'a, 'b> {
-    pub fn new(buffer: &'a [u8], stream_id: u16, strings: &'b mut StringTable) -> Self {
+    pub fn new(buffer: &'a [u8], stream_id: u32, strings: &'b mut StringTable) -> Self {
         Self::new_with_mode(buffer, stream_id, strings, LexerMode::C)
     }
 
     /// Create a tokenizer with a specific lexer mode
     pub fn new_with_mode(
         buffer: &'a [u8],
-        stream_id: u16,
+        stream_id: u32,
         strings: &'b mut StringTable,
         mode: LexerMode,
     ) -> Self {
@@ -2077,7 +2077,7 @@ pub fn indentation(pos: Position) -> usize {
 /// tokens for a human to read in a `#error` diagnostic.
 pub fn tokens_to_source_bytes(tokens: &[Token], strings: &StringTable) -> Vec<u8> {
     let mut result: Vec<u8> = Vec::new();
-    let mut last_stream: u16 = 0;
+    let mut last_stream: u32 = 0;
     let mut last_line: u32 = 1;
     let mut last_char: Option<u8> = None;
     // A comment `-C` keeps, which the token after it may share a line with.

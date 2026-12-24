@@ -638,21 +638,19 @@ pub struct Preprocessor<'a> {
     /// Per stream, so that a `#line` in a file survives an `#include` in it:
     /// the header's lines are its own, and when it ends the file's mapping is
     /// still the one in force.
-    linemarkers: HashMap<u16, LineMarker>,
+    linemarkers: HashMap<u32, LineMarker>,
 
     /// Position of the token currently being dispatched, before [`LineMarker`]
     /// remapping. A linemarker's delta is measured from the physical line and
     /// binds to the physical stream, so both have to survive the remap that is
     /// applied to its own `#` token.
     physical_line: u32,
-    physical_stream: u16,
+    physical_stream: u32,
     /// The one diagnostic stream every `##` result is attributed to.
     ///
-    /// `diag::init_stream` appends to a registry and returns its length as a
-    /// `u16`, so calling it per paste would grow the registry without bound and
-    /// wrap silently past 65535, colliding with *other* files' stream ids. A
-    /// translation unit does far more than 65535 pastes.
-    paste_stream: std::cell::Cell<Option<u16>>,
+    /// Keeping a single shared stream avoids growing the stream registry per
+    /// paste in macro-heavy translation units.
+    paste_stream: std::cell::Cell<Option<u32>>,
     /// How many more expansions may be spliced in before the pass gives up.
     /// Seeded once, at construction: the nested calls for an argument's own
     /// replacement and for an included file share it, since a runaway in
@@ -694,7 +692,7 @@ pub struct Preprocessor<'a> {
 #[derive(Debug, Clone)]
 struct LineMarker {
     /// The stream the marker named.
-    target: u16,
+    target: u32,
     /// Added to a physical line number to get the reported one.
     delta: i64,
     /// The file name it gave, which `__FILE__` reports.
@@ -1832,7 +1830,7 @@ impl<'a> Preprocessor<'a> {
     }
 
     /// The `<paste>` stream id, created once.
-    fn paste_stream(&self) -> u16 {
+    fn paste_stream(&self) -> u32 {
         match self.paste_stream.get() {
             Some(id) => id,
             None => {
@@ -2122,7 +2120,7 @@ impl<'a> Preprocessor<'a> {
     /// (C17 6.10.4) and a `# N "file"` linemarker both mean.
     ///
     /// Returns the stream the text after the directive is attributed to.
-    fn set_line_marker(&mut self, line: u32, name: Option<String>, is_system: bool) -> u16 {
+    fn set_line_marker(&mut self, line: u32, name: Option<String>, is_system: bool) -> u32 {
         let origin = self.physical_stream;
         let prior = self.linemarkers.get(&origin);
         let (target, name) = match name {
@@ -2236,13 +2234,7 @@ impl<'a> Preprocessor<'a> {
             TokenValue::Ident(id) => idents.get_opt(*id).unwrap_or("").to_string(),
             TokenValue::Number(n) => n.clone(),
             TokenValue::String(s) => payload_text(s),
-            TokenValue::Special(code) => {
-                if *code < 256 {
-                    (*code as u8 as char).to_string()
-                } else {
-                    String::new()
-                }
-            }
+            TokenValue::Special(code) => crate::token::lexer::show_special(*code),
             _ => String::new(),
         }
     }
@@ -2493,26 +2485,6 @@ impl<'a, 'b> ExprEvaluator<'a, 'b> {
         false
     }
 
-    fn is_ident(&self, expected: &str) -> bool {
-        if let Some(tok) = self.current() {
-            if let TokenValue::Ident(id) = &tok.value {
-                if let Some(name) = self.idents.get_opt(*id) {
-                    return name == expected;
-                }
-            }
-        }
-        false
-    }
-
-    fn get_ident(&self) -> Option<String> {
-        if let Some(tok) = self.current() {
-            if let TokenValue::Ident(id) = &tok.value {
-                return self.idents.get_opt(*id).map(|s| s.to_string());
-            }
-        }
-        None
-    }
-
     // Operator precedence (lowest to highest):
     // ?: || && | ^ & ==/!= relational shift additive multiplicative unary
 
@@ -2532,8 +2504,8 @@ impl<'a, 'b> ExprEvaluator<'a, 'b> {
         if self.is_special(b':' as u32) {
             self.advance();
         } else {
-            let pos = self.current().map(|t| t.pos).unwrap_or_default();
-            diag::error(pos, &gettext("expected ':' in conditional expression"));
+            let pos = self.here();
+            self.err(pos, &gettext("expected ':' in conditional expression"));
         }
         let false_val = self.expr_ternary_arm(!cond.is_true());
         let (t, f, unsigned) = PpValue::promote(true_val, false_val);
@@ -2792,29 +2764,9 @@ impl<'a, 'b> ExprEvaluator<'a, 'b> {
     }
 
     fn expr_primary(&mut self) -> PpValue {
-        // Handle defined(X) or defined X
-        if self.is_ident("defined") {
-            self.advance();
-            return PpValue::signed(self.eval_defined() as i128);
-        }
-
-        // Handle __has_attribute(X)
-        if self.is_ident("__has_attribute") {
-            self.advance();
-            return PpValue::signed(self.eval_has_attribute() as i128);
-        }
-
-        // Handle __has_builtin(X)
-        if self.is_ident("__has_builtin") {
-            self.advance();
-            return PpValue::signed(self.eval_has_builtin_expr() as i128);
-        }
-
-        // Handle __has_feature(X) and __has_extension(X)
-        if self.is_ident("__has_feature") || self.is_ident("__has_extension") {
-            self.advance();
-            return PpValue::signed(self.eval_has_feature() as i128);
-        }
+        // `defined`, `__has_attribute`, `__has_builtin`, `__has_feature`,
+        // `__has_extension`, `__has_include`, and `__has_include_next` are
+        // evaluated to `0`/`1` before `ExprEvaluator` runs.
 
         // Handle parenthesized expression
         if self.is_special(b'(' as u32) {
@@ -2944,110 +2896,6 @@ impl<'a, 'b> ExprEvaluator<'a, 'b> {
             val = (val << 8) | b as u32;
         }
         PpValue::signed(val as i32 as i128)
-    }
-
-    fn eval_defined(&mut self) -> i64 {
-        // defined(X) or defined X
-        let mut need_paren = false;
-        if self.is_special(b'(' as u32) {
-            self.advance();
-            need_paren = true;
-        }
-
-        let result = if let Some(name) = self.get_ident() {
-            self.advance();
-            if self.pp.is_defined(&name) {
-                1
-            } else {
-                0
-            }
-        } else {
-            0
-        };
-
-        if need_paren && self.is_special(b')' as u32) {
-            self.advance();
-        }
-
-        result
-    }
-
-    /// Get the identifier argument from a __has_* expression: __has_*(ident)
-    fn get_has_arg(&mut self) -> Option<String> {
-        if !self.is_special(b'(' as u32) {
-            return None;
-        }
-        self.advance(); // consume '('
-
-        let name = self.get_ident();
-        if name.is_some() {
-            self.advance(); // consume identifier
-        }
-
-        if self.is_special(b')' as u32) {
-            self.advance(); // consume ')'
-        }
-
-        name
-    }
-
-    /// Evaluate __has_attribute(X)
-    fn eval_has_attribute(&mut self) -> i64 {
-        let name = match self.get_has_arg() {
-            Some(n) => n,
-            None => return 0,
-        };
-
-        self.idents
-            .lookup(&name)
-            .map_or(0, |id| crate::kw::has_attribute(id, self.pp.target.arch))
-    }
-
-    /// Evaluate __has_builtin(X)
-    fn eval_has_builtin_expr(&mut self) -> i64 {
-        let name = match self.get_has_arg() {
-            Some(n) => n,
-            None => return 0,
-        };
-
-        // Use centralized builtin registry
-        if crate::builtins::is_builtin(name.as_str())
-            && crate::builtins::available_on(name.as_str(), self.pp.target)
-        {
-            1
-        } else {
-            0
-        }
-    }
-
-    /// Evaluate __has_feature(X) and __has_extension(X)
-    fn eval_has_feature(&mut self) -> i64 {
-        let name = match self.get_has_arg() {
-            Some(n) => n,
-            None => return 0,
-        };
-
-        // Return 1 for features/extensions we implement
-        let supported = matches!(
-            name.as_str(),
-            // GNU extensions
-            "statement_expressions" | // GNU ({ }) extension
-            "statement_expressions_in_macros" |
-            "gnu_asm" |
-            // C11 features
-            "c_atomic" |
-            "c_static_assert" |
-            "c_alignas" |
-            "c_alignof" |
-            "c_thread_local" |
-            "c_generic_selections"
-        );
-
-        if supported {
-            1
-        } else {
-            0
-        }
     }
 
     /// Parse an integer preprocessing token into a `PpValue`.
@@ -3642,7 +3490,7 @@ pub fn preprocess_asm_collecting(
     idents: &mut IdentTable,
     filename: &str,
     config: &PreprocessConfig<'_>,
-) -> (Vec<Token>, PreprocessOutcome, u16) {
+) -> (Vec<Token>, PreprocessOutcome, u32) {
     let stream_id = diag::init_stream(filename);
     let tokens = Tokenizer::new_with_mode(content, stream_id, idents, LexerMode::Assembly)
         .keeping_comments(config.comments.lexed())

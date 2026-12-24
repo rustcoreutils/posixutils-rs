@@ -3346,3 +3346,123 @@ int e = __has_include(\"missing_hdr.h\");
         .collect();
     assert_eq!(nums, ["1", "1", "1", "1", "0"]);
 }
+
+/// `#include EMPTY` where `EMPTY` expands to nothing must report an error
+/// rather than panic on an empty token slice.
+#[test]
+fn test_include_empty_macro_is_error_not_panic() {
+    let lines = preprocess_diagnostics("#define EMPTY\n#include EMPTY\nint x;\n");
+    assert!(
+        lines.iter().any(|l| l.contains("error:")),
+        "expected an error for `#include EMPTY`, got: {lines:?}"
+    );
+}
+
+/// Nested `__VA_OPT__` (including `#__VA_OPT__` inside `__VA_OPT__`) is
+/// forbidden by C23 6.10.4.2p2 and must report an error without panicking.
+#[test]
+fn test_nested_va_opt_reports_error_without_panic() {
+    for src in [
+        "#define F(...) __VA_OPT__(__VA_OPT__(x))\nF(1)\n",
+        "#define F(...) __VA_OPT__(#__VA_OPT__(x))\nF(1)\n",
+    ] {
+        let lines = preprocess_diagnostics(src);
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.contains("__VA_OPT__ may not appear in a __VA_OPT__")),
+            "expected nested __VA_OPT__ diagnostic for {src:?}, got: {lines:?}"
+        );
+    }
+}
+
+/// A directory matching an `#include` filename must be skipped so search
+/// continues to a later `-I` directory containing the real header file.
+#[test]
+fn test_include_search_skips_directory_with_same_name() {
+    let base = std::env::temp_dir().join(format!("c17_inc_dir_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let d1 = base.join("d1");
+    let d2 = base.join("d2");
+    std::fs::create_dir_all(d1.join("foo.h")).unwrap();
+    std::fs::create_dir_all(&d2).unwrap();
+    std::fs::write(d2.join("foo.h"), "#define FOUND_REAL_HEADER 42\n").unwrap();
+    struct Guard(std::path::PathBuf);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let _guard = Guard(base);
+
+    let src = "#include \"foo.h\"\nint x = FOUND_REAL_HEADER;\n";
+    let mut idents = IdentTable::new();
+    let tokens = Tokenizer::new(src.as_bytes(), 0, &mut idents).tokenize();
+    let include_paths = vec![
+        d1.to_string_lossy().into_owned(),
+        d2.to_string_lossy().into_owned(),
+    ];
+    let config = PreprocessConfig {
+        include_paths: &include_paths,
+        ..Default::default()
+    };
+    let (out, _) = preprocess_collecting(tokens, &Target::host(), &mut idents, "<test>", &config);
+    assert!(
+        get_token_strings(&out, &idents).contains(&"42".to_string()),
+        "expected header from d2 to be found past directory in d1"
+    );
+}
+
+/// Multi-character punctuators inside macro-computed `<...>` header names
+/// must spell out their characters (`++`, `->`), not `<special:...>`.
+#[test]
+fn test_macro_computed_angle_include_multi_char_punctuator() {
+    let base = std::env::temp_dir().join(format!("c17_inc_punct_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).unwrap();
+    std::fs::write(base.join("a++.h"), "#define GOT_PLUSPLUS 7\n").unwrap();
+    struct Guard(std::path::PathBuf);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let _guard = Guard(base.clone());
+
+    let src = "#define H <a++.h>\n#include H\nint x = GOT_PLUSPLUS;\n";
+    let mut idents = IdentTable::new();
+    let tokens = Tokenizer::new(src.as_bytes(), 0, &mut idents).tokenize();
+    let include_paths = vec![base.to_string_lossy().into_owned()];
+    let config = PreprocessConfig {
+        include_paths: &include_paths,
+        ..Default::default()
+    };
+    let (out, _) = preprocess_collecting(tokens, &Target::host(), &mut idents, "<test>", &config);
+    assert!(
+        get_token_strings(&out, &idents).contains(&"7".to_string()),
+        "expected `<a++.h>` to resolve cleanly"
+    );
+}
+
+/// Extra tokens after `#else` / `#endif` inside an outer `#if 0` are in a
+/// skipped group and must not trigger warnings.
+#[test]
+fn test_extra_tokens_in_skipped_else_endif_do_not_warn() {
+    let lines =
+        preprocess_diagnostics("#if 0\n#if 1\n#else junk\n#endif more_junk\n#endif\nint x;\n");
+    assert!(
+        lines.is_empty(),
+        "expected no warnings for skipped #else/#endif, got: {lines:?}"
+    );
+}
+
+/// Missing `:` in an unevaluated ternary arm in `#if` must respect
+/// `suppress_errors` (short-circuited `0 && (1 ? 2)`).
+#[test]
+fn test_short_circuited_if_ternary_missing_colon() {
+    let lines = preprocess_diagnostics("#if 1 ? 2\n#endif\nint x;\n");
+    assert!(
+        lines.iter().any(|l| l.contains("expected ':'")),
+        "expected missing ':' diagnostic in active #if ternary, got: {lines:?}"
+    );
+}

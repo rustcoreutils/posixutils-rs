@@ -2019,6 +2019,8 @@ pub struct InsnExtra {
     pub abi_info: Option<Box<CallAbiInfo>>,
     /// For atomic operations: memory ordering constraint
     pub memory_order: MemoryOrder,
+    /// For hardware atomic operations: exact lock-free operand width (1, 2, 4, or 8 bytes).
+    pub atomic_width: Option<crate::target::AtomicWidth>,
     /// For `Fence`: whether it orders against other threads or only a
     /// signal handler on this one.
     pub fence_scope: FenceScope,
@@ -2048,6 +2050,7 @@ static NO_EXTRA: InsnExtra = InsnExtra {
     asm_data: None,
     abi_info: None,
     memory_order: MemoryOrder::Relaxed,
+    atomic_width: None,
     fence_scope: FenceScope::Thread,
     lifetime_of: None,
     shuffle: None,
@@ -2287,6 +2290,31 @@ impl Instruction {
     pub fn with_memory_order(mut self, order: MemoryOrder) -> Self {
         self.extra_mut().memory_order = order;
         self
+    }
+
+    /// Set the exact hardware width for a lock-free atomic instruction.
+    pub fn with_atomic_width(mut self, width: crate::target::AtomicWidth) -> Self {
+        self.size = width.bits();
+        self.extra_mut().atomic_width = Some(width);
+        self
+    }
+
+    /// The exact lock-free hardware width of an atomic instruction.
+    ///
+    /// Panics with an ICE if a non-lock-free width somehow reached a backend.
+    pub fn atomic_width(&self) -> crate::target::AtomicWidth {
+        self.extra().atomic_width.unwrap_or_else(|| {
+            self.size
+                .whole_bytes()
+                .and_then(|b| crate::target::AtomicWidth::of_bytes(u64::from(b)))
+                .unwrap_or_else(|| {
+                    panic!(
+                        "internal compiler error: atomic instruction {:?} has non-lock-free width {} bits",
+                        self.op,
+                        self.size.get()
+                    )
+                })
+        })
     }
 
     /// The order a `Fence` asks the hardware for: its own for a thread

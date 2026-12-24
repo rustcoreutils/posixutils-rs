@@ -3249,7 +3249,7 @@ impl<'a> Linearizer<'a> {
     /// Whether a value of `typ` is carried as the address of its storage: a
     /// complex number, a vector, or an aggregate that does not travel by
     /// value ([`Self::aggregate_travels_by_value`]).
-    fn value_is_storage(&self, typ: TypeId) -> bool {
+    pub(crate) fn value_is_storage(&self, typ: TypeId) -> bool {
         self.types.is_complex(typ)
             || self.types.is_vector(typ)
             || matches!(self.types.kind(typ), TypeKind::Struct | TypeKind::Union)
@@ -6726,7 +6726,6 @@ impl<'a> Linearizer<'a> {
     ) -> PseudoId {
         let ptr_type = self.expr_type(ptr);
         let elem_typ = self.types.base_type(ptr_type).unwrap_or(self.types.int_id);
-        let bits = self.types.value_bits(elem_typ);
 
         let addr = self.linearize_expr(ptr);
         let value_typ = self.expr_type(val);
@@ -6751,11 +6750,7 @@ impl<'a> Linearizer<'a> {
         let _ = self.linearize_expr(order);
         let memory_order = self.atomic_order(order, OrderedAccess::ReadModifyWrite);
 
-        let lv = AtomicLvalue {
-            addr,
-            elem_typ,
-            size_bits: bits,
-        };
+        let lv = AtomicLvalue { addr, elem_typ };
 
         // Each builtin is the compound assignment of the same name, so it
         // goes through the same model: `nand` is the one that has no operator
@@ -6784,12 +6779,6 @@ impl<'a> Linearizer<'a> {
     }
 
     /// `__sync_bool_compare_and_swap` and `__sync_val_compare_and_swap`.
-    ///
-    /// The expected value arrives by value, so it is staged in a temporary
-    /// whose address the compare-exchange takes. Afterwards that temporary
-    /// holds the object's old value either way: on success the object held
-    /// what was expected, and on failure both backends write the observed
-    /// value back through the pointer.
     fn linearize_gnu_atomic_cas(
         &mut self,
         ptr: &Expr,
@@ -6802,22 +6791,19 @@ impl<'a> Linearizer<'a> {
         let bits = self.types.value_bits(elem_typ);
 
         let addr = self.linearize_expr(ptr);
-        let exp_typ = self.expr_type(expected);
-        let exp_raw = self.linearize_expr(expected);
-        let exp_val = self.emit_convert(exp_raw, exp_typ, elem_typ);
-        let des_typ = self.expr_type(desired);
-        let des_raw = self.linearize_expr(desired);
-        let des_val = self.emit_convert(des_raw, des_typ, elem_typ);
+        let exp_val = self.linearize_converted(expected, elem_typ);
+        let des_val = self.linearize_converted(desired, elem_typ);
 
         let exp_addr = self.frame_temp_addr("__casexp", elem_typ);
         self.emit(Instruction::store(exp_val, exp_addr, 0, elem_typ, bits));
 
         // `__sync_*` is sequentially consistent and has no order argument.
-        let ok = self.emit_atomic_cas(
+        let ok = self.emit_atomic_cas_at(
             addr,
             exp_addr,
             des_val,
-            (elem_typ, bits),
+            elem_typ,
+            MemoryOrder::SeqCst,
             MemoryOrder::SeqCst,
         );
 
@@ -6829,64 +6815,46 @@ impl<'a> Linearizer<'a> {
         old
     }
 
-    fn emit_c11_atomic_builtin(
-        &mut self,
-        op: Opcode,
-        ptr: &Expr,
-        val: Option<&Expr>,
-        order: Option<&Expr>,
-    ) -> PseudoId {
-        let ptr_val = self.linearize_expr(ptr);
-        let value = val.map(|v| self.linearize_expr(v));
-
-        // `atomic_init` carries no order argument: it is a non-atomic store,
-        // so it is emitted as a relaxed one.
-        let (order_val, memory_order) = match order {
-            Some(o) => (
-                self.linearize_expr(o),
-                self.atomic_order(o, OrderedAccess::of(op)),
-            ),
-            None => (
-                self.emit_const(MemoryOrder::Relaxed as i128, self.types.int_id),
-                MemoryOrder::Relaxed,
-            ),
-        };
-
-        let ptr_type = self.expr_type(ptr);
-        let elem_type = self.types.base_type(ptr_type).unwrap_or(self.types.int_id);
-        self.refuse_atomic_in_segment(elem_type);
-        let size = self.types.value_bits(elem_type);
-        let result = self.alloc_pseudo();
-
-        let mut insn = Instruction::new(op).with_target(result).with_src(ptr_val);
-        if let Some(v) = value {
-            insn = insn.with_src(v);
-        }
-        insn = insn
-            .with_src(order_val)
-            .with_type_and_size(elem_type, size)
-            .with_memory_order(memory_order);
-        self.emit(insn);
-        result
-    }
-
     pub(crate) fn linearize_c11_atomic(&mut self, expr: &Expr) -> PseudoId {
         match &expr.kind {
-            // Atomic builtins (Clang __c11_atomic_* for C11 stdatomic.h)
+            // Atomic builtins (Clang __c11_atomic_* for C11 stdatomic.h and
+            // GCC __atomic_*). Every operation funnels through the single
+            // lock-free / libatomic dispatcher in `linearize_atomic.rs`.
             ExprKind::C11AtomicInit { ptr, val } => {
-                self.emit_c11_atomic_builtin(Opcode::AtomicStore, ptr, Some(val), None)
+                let ptr_type = self.expr_type(ptr);
+                let elem_type = self.types.base_type(ptr_type).unwrap_or(self.types.int_id);
+                let addr = self.linearize_expr(ptr);
+                let value = self.linearize_converted(val, elem_type);
+                self.emit_atomic_store_at(addr, value, elem_type, MemoryOrder::Relaxed)
             }
 
             ExprKind::C11AtomicLoad { ptr, order } => {
-                self.emit_c11_atomic_builtin(Opcode::AtomicLoad, ptr, None, Some(order))
+                let ptr_type = self.expr_type(ptr);
+                let elem_type = self.types.base_type(ptr_type).unwrap_or(self.types.int_id);
+                let addr = self.linearize_expr(ptr);
+                let _ = self.linearize_expr(order);
+                let memory_order = self.atomic_order(order, OrderedAccess::Load);
+                self.emit_atomic_load_at(addr, elem_type, memory_order)
             }
 
             ExprKind::C11AtomicStore { ptr, val, order } => {
-                self.emit_c11_atomic_builtin(Opcode::AtomicStore, ptr, Some(val), Some(order))
+                let ptr_type = self.expr_type(ptr);
+                let elem_type = self.types.base_type(ptr_type).unwrap_or(self.types.int_id);
+                let addr = self.linearize_expr(ptr);
+                let value = self.linearize_converted(val, elem_type);
+                let _ = self.linearize_expr(order);
+                let memory_order = self.atomic_order(order, OrderedAccess::Store);
+                self.emit_atomic_store_at(addr, value, elem_type, memory_order)
             }
 
             ExprKind::C11AtomicExchange { ptr, val, order } => {
-                self.emit_c11_atomic_builtin(Opcode::AtomicSwap, ptr, Some(val), Some(order))
+                let ptr_type = self.expr_type(ptr);
+                let elem_type = self.types.base_type(ptr_type).unwrap_or(self.types.int_id);
+                let addr = self.linearize_expr(ptr);
+                let value = self.linearize_converted(val, elem_type);
+                let _ = self.linearize_expr(order);
+                let memory_order = self.atomic_order(order, OrderedAccess::ReadModifyWrite);
+                self.emit_atomic_exchange_at(addr, value, elem_type, memory_order)
             }
 
             ExprKind::C11AtomicCompareExchangeStrong {
@@ -6905,24 +6873,17 @@ impl<'a> Linearizer<'a> {
             } => {
                 // Both are implemented as strong: a weak exchange that never
                 // fails spuriously is a conforming weak exchange.
+                let ptr_type = self.expr_type(ptr);
+                let elem_type = self.types.base_type(ptr_type).unwrap_or(self.types.int_id);
                 let ptr_val = self.linearize_expr(ptr);
                 let expected_ptr = self.linearize_expr(expected);
-                let desired_val = self.linearize_expr(desired);
+                let desired_val = self.linearize_converted(desired, elem_type);
                 // Evaluated for their side effects; what they ask for is read
                 // from the expressions themselves.
                 let _ = self.linearize_expr(succ_order);
                 let _ = self.linearize_expr(fail_order);
-                let memory_order = self.cas_order(succ_order, fail_order);
-                let ptr_type = self.expr_type(ptr);
-                let elem_type = self.types.base_type(ptr_type).unwrap_or(self.types.int_id);
-                let elem_size = self.types.value_bits(elem_type);
-                self.emit_atomic_cas(
-                    ptr_val,
-                    expected_ptr,
-                    desired_val,
-                    (elem_type, elem_size),
-                    memory_order,
-                )
+                let (succ, fail) = self.cas_orders(succ_order, fail_order);
+                self.emit_atomic_cas_at(ptr_val, expected_ptr, desired_val, elem_type, succ, fail)
             }
 
             ExprKind::GnuAtomicRmw {
@@ -6941,23 +6902,23 @@ impl<'a> Linearizer<'a> {
             } => self.linearize_gnu_atomic_cas(ptr, expected, desired, *returns_old),
 
             ExprKind::C11AtomicFetchAdd { ptr, val, order } => {
-                self.emit_c11_atomic_builtin(Opcode::AtomicFetchAdd, ptr, Some(val), Some(order))
+                self.linearize_gnu_atomic_rmw(GnuAtomicOp::Add, ptr, val, order, false)
             }
 
             ExprKind::C11AtomicFetchSub { ptr, val, order } => {
-                self.emit_c11_atomic_builtin(Opcode::AtomicFetchSub, ptr, Some(val), Some(order))
+                self.linearize_gnu_atomic_rmw(GnuAtomicOp::Sub, ptr, val, order, false)
             }
 
             ExprKind::C11AtomicFetchAnd { ptr, val, order } => {
-                self.emit_c11_atomic_builtin(Opcode::AtomicFetchAnd, ptr, Some(val), Some(order))
+                self.linearize_gnu_atomic_rmw(GnuAtomicOp::And, ptr, val, order, false)
             }
 
             ExprKind::C11AtomicFetchOr { ptr, val, order } => {
-                self.emit_c11_atomic_builtin(Opcode::AtomicFetchOr, ptr, Some(val), Some(order))
+                self.linearize_gnu_atomic_rmw(GnuAtomicOp::Or, ptr, val, order, false)
             }
 
             ExprKind::C11AtomicFetchXor { ptr, val, order } => {
-                self.emit_c11_atomic_builtin(Opcode::AtomicFetchXor, ptr, Some(val), Some(order))
+                self.linearize_gnu_atomic_rmw(GnuAtomicOp::Xor, ptr, val, order, false)
             }
 
             ExprKind::C11AtomicThreadFence { order } => self.emit_fence(order, FenceScope::Thread),

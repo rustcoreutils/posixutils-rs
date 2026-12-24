@@ -148,9 +148,12 @@ typedef struct atomic_flag { atomic_bool _Value; } atomic_flag;
 
 /* atomic_is_lock_free (C11 7.17.5.1).
 
-   Both supported targets implement every atomic operation up to pointer width
-   without a lock, and nothing wider, so the answer follows from the object's
-   size. The argument is evaluated only by sizeof, as the standard requires. */
-#define atomic_is_lock_free(obj) (sizeof(*(obj)) <= sizeof(void *))
+   Both supported targets implement every atomic operation at the machine
+   integer widths (1, 2, 4, and 8 bytes) without a lock, and lower all other
+   widths (including odd sizes such as 3 bytes and 16-byte objects) to
+   libatomic. The argument is evaluated only by sizeof. */
+#define atomic_is_lock_free(obj) \
+    ((sizeof(*(obj)) == 1) || (sizeof(*(obj)) == 2) || \
+     (sizeof(*(obj)) == 4) || (sizeof(*(obj)) == 8))
 
 #endif /* _STDATOMIC_H */

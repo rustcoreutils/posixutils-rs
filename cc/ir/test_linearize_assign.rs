@@ -285,8 +285,9 @@ fn test_atomic_compound_assign_uses_fetch_add() {
         .find(|i| i.op == Opcode::AtomicFetchAdd)
         .unwrap();
     assert_eq!(insn.extra().memory_order, MemoryOrder::SeqCst);
+    assert_eq!(insn.atomic_width(), crate::target::AtomicWidth::B4);
     assert_eq!(insn.size, Bits::new(32));
-    assert_eq!(insn.src.len(), 3, "expected [addr, value, order]");
+    assert_eq!(insn.src.len(), 2, "expected [addr, value]");
 }
 
 /// `x -= 1` maps to the native subtract form rather than the CAS loop.

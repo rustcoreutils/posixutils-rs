@@ -41,6 +41,7 @@ impl X86_64CodeGen {
     /// Emit atomic load
     /// On x86-64, aligned loads are already atomic - just use regular mov
     pub(super) fn emit_atomic_load(&mut self, insn: &Instruction, types: &TypeTable) {
+        let _ = insn.atomic_width();
         // Atomic load is identical to regular load on x86-64 for aligned data
         // Memory ordering is handled by x86's strong memory model
         self.emit_load(insn, types);
@@ -52,12 +53,9 @@ impl X86_64CodeGen {
         let target = insn.target.expect("atomic store needs target");
         let addr = insn.src[0];
         let value = insn.src[1];
-        // The memory operand must be exactly as wide as the object; widening
-        // it to 32 bits made an 8- or 16-bit atomic read-modify-write touch
-        // its neighbours. Register moves still use at least 32 bits.
-        let mem_size = insn.size;
-        let size = insn.size.max(Bits::new(32));
-        let op_size = OperandSize::from_bits(mem_size);
+        let width = insn.atomic_width();
+        let op_size = OperandSize::from(width);
+        let size = width.bits().max(Bits::new(32));
 
         // XCHG is a store with a full barrier; anything weaker is a plain
         // store, which already has release semantics on x86.
@@ -86,12 +84,9 @@ impl X86_64CodeGen {
         let target = insn.target.expect("atomic swap needs target");
         let addr = insn.src[0];
         let value = insn.src[1];
-        // The memory operand must be exactly as wide as the object; widening
-        // it to 32 bits made an 8- or 16-bit atomic read-modify-write touch
-        // its neighbours. Register moves still use at least 32 bits.
-        let mem_size = insn.size;
-        let size = insn.size.max(Bits::new(32));
-        let op_size = OperandSize::from_bits(mem_size);
+        let width = insn.atomic_width();
+        let op_size = OperandSize::from(width);
+        let size = width.bits().max(Bits::new(32));
 
         let value_loc = self.get_location(value);
 
@@ -127,12 +122,9 @@ impl X86_64CodeGen {
         let addr = insn.src[0];
         let expected_ptr = insn.src[1];
         let desired = insn.src[2];
-        // As above: the compare-and-exchange must be exactly as wide as the
-        // object, or it reads and writes adjacent bytes.
-        let mem_size = insn.size;
-        let size = insn.size.max(Bits::new(32));
-
-        let op_size = OperandSize::from_bits(mem_size);
+        let width = insn.atomic_width();
+        let op_size = OperandSize::from(width);
+        let size = width.bits().max(Bits::new(32));
 
         // Every operand is read before any register that can hold another
         // is written. The allocator never places a pseudo in R10 or R11, so
@@ -207,14 +199,13 @@ impl X86_64CodeGen {
     /// signedness rule `emit_load` uses, so `_Atomic signed char` reads back
     /// negative rather than as a large positive.
     fn extend_narrow_atomic_result(&mut self, insn: &Instruction, types: &TypeTable) {
-        let mem_size = insn.size;
-        if mem_size >= Bits::new(32) {
+        let width = insn.atomic_width();
+        let src_size = OperandSize::from(width);
+        if !matches!(src_size, OperandSize::B8 | OperandSize::B16) {
             return;
         }
 
         let is_unsigned = insn.typ.is_some_and(|t| types.is_unsigned(t));
-
-        let src_size = OperandSize::from_bits(mem_size);
         if is_unsigned {
             self.push_lir(X86Inst::Movzx {
                 src_size,
@@ -236,12 +227,9 @@ impl X86_64CodeGen {
         let target = insn.target.expect("atomic fetch_add needs target");
         let addr = insn.src[0];
         let value = insn.src[1];
-        // The memory operand must be exactly as wide as the object; widening
-        // it to 32 bits made an 8- or 16-bit atomic read-modify-write touch
-        // its neighbours. Register moves still use at least 32 bits.
-        let mem_size = insn.size;
-        let size = insn.size.max(Bits::new(32));
-        let op_size = OperandSize::from_bits(mem_size);
+        let width = insn.atomic_width();
+        let op_size = OperandSize::from(width);
+        let size = width.bits().max(Bits::new(32));
 
         let value_loc = self.get_location(value);
 
@@ -276,12 +264,9 @@ impl X86_64CodeGen {
         let target = insn.target.expect("atomic fetch_sub needs target");
         let addr = insn.src[0];
         let value = insn.src[1];
-        // The memory operand must be exactly as wide as the object; widening
-        // it to 32 bits made an 8- or 16-bit atomic read-modify-write touch
-        // its neighbours. Register moves still use at least 32 bits.
-        let mem_size = insn.size;
-        let size = insn.size.max(Bits::new(32));
-        let op_size = OperandSize::from_bits(mem_size);
+        let width = insn.atomic_width();
+        let op_size = OperandSize::from(width);
+        let size = width.bits().max(Bits::new(32));
 
         let value_loc = self.get_location(value);
 
@@ -333,12 +318,9 @@ impl X86_64CodeGen {
         let target = insn.target.expect("atomic fetch needs target");
         let addr = insn.src[0];
         let value = insn.src[1];
-        // The memory operand must be exactly as wide as the object; widening
-        // it to 32 bits made an 8- or 16-bit atomic read-modify-write touch
-        // its neighbours. Register moves still use at least 32 bits.
-        let mem_size = insn.size;
-        let size = insn.size.max(Bits::new(32));
-        let op_size = OperandSize::from_bits(mem_size);
+        let width = insn.atomic_width();
+        let op_size = OperandSize::from(width);
+        let size = width.bits().max(Bits::new(32));
 
         let value_loc = self.get_location(value);
 
@@ -439,7 +421,7 @@ impl X86_64CodeGen {
 
     /// Helper to move a value to a register
     fn emit_mov_to_reg(&mut self, loc: Loc, reg: Reg, size: Bits) {
-        let op_size = OperandSize::from_bits(size);
+        let op_size = OperandSize::from_bits_exact(size);
         match loc {
             Loc::Reg(src) => {
                 if src != reg {

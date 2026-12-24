@@ -97,8 +97,8 @@ impl Aarch64CodeGen {
     pub(super) fn emit_atomic_load(&mut self, insn: &Instruction) {
         let target = insn.target.expect("atomic load needs target");
         let addr = insn.src[0];
-        let size = insn.size;
-        let op_size = OperandSize::from_bits(size);
+        let width = insn.atomic_width();
+        let op_size = OperandSize::from(width);
 
         self.emit_addr_into(addr, insn.displacement(), Reg::X10);
 
@@ -110,14 +110,15 @@ impl Aarch64CodeGen {
             Aarch64Inst::Ldr { size, addr, dst }
         });
 
-        self.move_atomic_result(Reg::X9, target, insn.size);
+        self.move_atomic_result(Reg::X9, target, width.bits());
     }
 
     pub(super) fn emit_atomic_store(&mut self, insn: &Instruction) {
         let addr = insn.src[0];
         let value = insn.src[1];
-        let size = insn.size;
-        let op_size = OperandSize::from_bits(size);
+        let width = insn.atomic_width();
+        let size = width.bits();
+        let op_size = OperandSize::from(width);
 
         let value_loc = self.get_location(value);
 
@@ -149,8 +150,9 @@ impl Aarch64CodeGen {
         let target = insn.target.expect("atomic read-modify-write needs target");
         let addr = insn.src[0];
         let value = insn.src[1];
-        let size = insn.size;
-        let op_size = OperandSize::from_bits(size);
+        let width = insn.atomic_width();
+        let size = width.bits();
+        let op_size = OperandSize::from(width);
         let ordering = Ordering::of(insn.extra().memory_order);
 
         let value_loc = self.get_location(value);
@@ -255,8 +257,9 @@ impl Aarch64CodeGen {
         let addr = insn.src[0];
         let expected_ptr = insn.src[1];
         let desired = insn.src[2];
-        let size = insn.size;
-        let op_size = OperandSize::from_bits(size);
+        let width = insn.atomic_width();
+        let size = width.bits();
+        let op_size = OperandSize::from(width);
         // The success and failure orders were combined into this one by the
         // linearizer (`cas_order`); a failed attempt runs the same load.
         let ordering = Ordering::of(insn.extra().memory_order);
@@ -373,7 +376,7 @@ impl Aarch64CodeGen {
 
     /// Helper to move a value into a register
     fn emit_mov_to_reg(&mut self, loc: Loc, reg: Reg, size: Bits) {
-        let op_size = OperandSize::from_bits(size);
+        let op_size = OperandSize::from_bits_exact(size);
         match loc {
             Loc::Reg(src) => {
                 if src != reg {

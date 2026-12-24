@@ -13,6 +13,7 @@
 //
 
 use crate::float::{ComplexDivision, ComplexRoutineFormat, Contraction};
+use crate::units::{Bits, ByteSize};
 use std::fmt;
 
 /// The value of `__STDC_VERSION__`. c17 compiles one language: C17, the
@@ -1936,16 +1937,56 @@ impl IntType {
     }
 }
 
-/// Whether an atomic object `bytes` wide is always lock-free: exactly the
-/// machine integer widths, on every target here. There is no 16-byte atomic,
-/// and c17 does not link libatomic's lock-based fallbacks.
+/// Lock-free hardware atomic widths supported on every target here.
 ///
-/// One rule for the three places that answer it: the `__GCC_ATOMIC_*_LOCK_FREE`
+/// Single source of truth for [`atomic_is_lock_free`], IR atomic instruction
+/// admission, and backend operand sizing. Any width outside `{1, 2, 4, 8}`
+/// bytes cannot construct an `AtomicWidth` and is lowered to `libatomic`
+/// calls in the linearizer instead of emitting hardware atomic instructions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AtomicWidth {
+    B1,
+    B2,
+    B4,
+    B8,
+}
+
+impl AtomicWidth {
+    pub const fn of_bytes(bytes: u64) -> Option<Self> {
+        match bytes {
+            1 => Some(Self::B1),
+            2 => Some(Self::B2),
+            4 => Some(Self::B4),
+            8 => Some(Self::B8),
+            _ => None,
+        }
+    }
+
+    pub const fn of(bytes: ByteSize) -> Option<Self> {
+        Self::of_bytes(bytes.get())
+    }
+
+    pub const fn bits(self) -> Bits {
+        match self {
+            Self::B1 => Bits::new(8),
+            Self::B2 => Bits::new(16),
+            Self::B4 => Bits::new(32),
+            Self::B8 => Bits::new(64),
+        }
+    }
+}
+
+/// Whether an atomic object `bytes` wide is always lock-free: exactly the
+/// machine integer widths, on every target here. Wider or odd-sized objects
+/// lower to `libatomic` calls (`__atomic_load`, `__atomic_store`,
+/// `__atomic_exchange`, `__atomic_compare_exchange`).
+///
+/// One rule for every site that asks: the `__GCC_ATOMIC_*_LOCK_FREE`
 /// predefines (and so `<stdatomic.h>`'s `ATOMIC_*_LOCK_FREE`),
 /// `__atomic_always_lock_free` / `__atomic_is_lock_free`, and the linearizer's
-/// choice between an instruction and a rejection.
+/// choice between hardware atomics and `libatomic`.
 pub fn atomic_is_lock_free(bytes: u64) -> bool {
-    matches!(bytes, 1 | 2 | 4 | 8)
+    AtomicWidth::of_bytes(bytes).is_some()
 }
 
 /// What `__atomic_test_and_set` stores into the flag, and so what

@@ -72,7 +72,20 @@ impl OperandSize {
             )
         })
     }
+}
 
+impl From<crate::target::AtomicWidth> for OperandSize {
+    fn from(width: crate::target::AtomicWidth) -> Self {
+        match width {
+            crate::target::AtomicWidth::B1 => Self::B8,
+            crate::target::AtomicWidth::B2 => Self::B16,
+            crate::target::AtomicWidth::B4 => Self::B32,
+            crate::target::AtomicWidth::B8 => Self::B64,
+        }
+    }
+}
+
+impl OperandSize {
     /// The register width, as a value width.
     pub fn width(&self) -> Bits {
         Bits::new(self.bits())

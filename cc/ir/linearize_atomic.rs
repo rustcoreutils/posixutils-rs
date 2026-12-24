@@ -22,18 +22,23 @@
 use super::linearize::Linearizer;
 use super::linearize_emit::{compound_assign_arith_type, compound_assign_opcode, CompoundAssign};
 use super::{FenceScope, Instruction, MemoryOrder, Opcode, PseudoId};
+use crate::abi::CallingConv;
 use crate::diag;
 use crate::float::FloatVal;
-use crate::parse::ast::{AssignOp, Expr, ExprKind};
+use crate::parse::ast::{AssignOp, BinaryOp, Expr, ExprKind};
+use crate::target::AtomicWidth;
 use crate::types::{TypeId, TypeKind};
-use crate::units::Bits;
+use crate::units::ByteSize;
 
-/// An `_Atomic` lvalue that can be operated on with a single hardware atomic:
-/// its address, its element type, and the width in bits.
+/// An `_Atomic` lvalue: its address and element type.
+///
+/// Whether an operation lowers to a hardware atomic instruction (`AtomicWidth`)
+/// or to `libatomic` (`__atomic_load`, `__atomic_store`, `__atomic_exchange`,
+/// `__atomic_compare_exchange`) is decided in one place by
+/// [`Linearizer::atomic_hardware_access`].
 pub(crate) struct AtomicLvalue {
     pub addr: PseudoId,
     pub elem_typ: TypeId,
-    pub size_bits: Bits,
 }
 
 /// C17 6.5.16.2p3 / 7.17.3p12: an operator on an atomic object is
@@ -57,16 +62,6 @@ pub(crate) enum OrderedAccess {
 }
 
 impl OrderedAccess {
-    /// The access an atomic opcode performs.
-    pub(crate) fn of(op: Opcode) -> Self {
-        match op {
-            Opcode::AtomicLoad => Self::Load,
-            Opcode::AtomicStore => Self::Store,
-            Opcode::Fence => Self::Fence,
-            _ => Self::ReadModifyWrite,
-        }
-    }
-
     fn admits(self, order: MemoryOrder) -> bool {
         match self {
             Self::Load | Self::CasFailure => {
@@ -124,6 +119,18 @@ fn seed_load_order(order: MemoryOrder) -> MemoryOrder {
     }
 }
 
+/// Combine a compare-exchange's validated success and failure orders into the
+/// single order a hardware CAS instruction runs at.
+fn combine_cas_orders(succ: MemoryOrder, fail: MemoryOrder) -> MemoryOrder {
+    if strength(fail) > strength(succ) {
+        MemoryOrder::SeqCst
+    } else if fail.acquires() && !succ.acquires() {
+        MemoryOrder::AcqRel
+    } else {
+        succ
+    }
+}
+
 /// `-Winvalid-memory-model`, gcc's name for the group.
 const MEMORY_MODEL_WARNING: &str = "invalid-memory-model";
 
@@ -143,16 +150,14 @@ impl Linearizer<'_> {
         }
     }
 
-    /// The one order a compare-exchange runs at, from its success and
-    /// failure orders, by gcc's rules: a failure order stronger than the
-    /// success order, or an invalid one, makes the exchange seq-cst; and a
-    /// release that acquires on failure is acq-rel, since one instruction
-    /// sequence serves both outcomes.
-    pub(crate) fn cas_order(&self, success: &Expr, failure: &Expr) -> MemoryOrder {
+    /// The validated `(success, failure)` memory orders a compare-exchange
+    /// runs at, by gcc's rules: a failure order stronger than the success
+    /// order, or an invalid one, promotes both to seq-cst.
+    pub(crate) fn cas_orders(&self, success: &Expr, failure: &Expr) -> (MemoryOrder, MemoryOrder) {
         let succ = self.atomic_order(success, OrderedAccess::ReadModifyWrite);
         let RequestedOrder::Valid(fail) = self.requested_order(failure, OrderedAccess::CasFailure)
         else {
-            return MemoryOrder::SeqCst;
+            return (MemoryOrder::SeqCst, MemoryOrder::SeqCst);
         };
         if fail as u8 > succ as u8 {
             diag::group_warning_args(
@@ -164,11 +169,9 @@ impl Linearizer<'_> {
             );
         }
         if strength(fail) > strength(succ) {
-            MemoryOrder::SeqCst
-        } else if fail.acquires() && !succ.acquires() {
-            MemoryOrder::AcqRel
+            (MemoryOrder::SeqCst, MemoryOrder::SeqCst)
         } else {
-            succ
+            (succ, fail)
         }
     }
 
@@ -201,68 +204,42 @@ impl Linearizer<'_> {
         self.types.is_atomic(typ)
     }
 
-    /// True when an atomic object of this type can be operated on with a
-    /// single hardware instruction.
+    /// Lock-free hardware access plan for an atomic object of type `typ`, if
+    /// its width is one of `{1, 2, 4, 8}` bytes (`AtomicWidth`).
     ///
-    /// Anything else -- a complex value, `long double`, `__int128`, or any
-    /// width that is not a machine integer size -- would need the lock-based
-    /// fallbacks in libatomic, which this compiler does not link.
+    /// Returns `(width, access_typ, via_temp)`:
+    /// - `width`: the exact hardware width (`AtomicWidth`).
+    /// - `access_typ`: the scalar type the hardware atomic instruction moves
+    ///   (an unsigned integer surrogate for structs, unions, complex numbers,
+    ///   vectors, and `_Float16`; `typ` itself for ordinary scalars).
+    /// - `via_temp`: `true` when values of `typ` travel by storage address or
+    ///   cannot cross directly between FP and GP atomic registers (`_Float16`),
+    ///   so the surrogate integer is bridged through a stack temporary.
     ///
-    /// An aggregate of a machine width qualifies. Its members are
-    /// irrelevant: what the hardware needs is a width and an address, and gcc
-    /// lowers `_Atomic struct S { int a; }` to a plain 4-byte access for the
-    /// same reason. The instruction operates on the bits through the integer
-    /// surrogate `atomic_access_type` picks.
-    fn is_lock_free(&self, typ: TypeId) -> bool {
+    /// Returns `None` for any width outside `{1, 2, 4, 8}` bytes (3-byte
+    /// structs, 12-byte structs, 16-byte `__int128` / `long double` /
+    /// `_Complex double`, 24-byte structs, etc.), which lower to `libatomic`
+    /// calls instead.
+    fn atomic_hardware_access(&self, typ: TypeId) -> Option<(AtomicWidth, TypeId, bool)> {
+        let bytes = self.types.byte_size(typ);
+        let width = AtomicWidth::of(bytes)?;
         let kind = self.types.kind(typ);
-        let is_scalar = matches!(
-            kind,
-            TypeKind::Bool
-                | TypeKind::Char
-                | TypeKind::Short
-                | TypeKind::Int
-                | TypeKind::Long
-                | TypeKind::LongLong
-                | TypeKind::Enum
-                | TypeKind::Pointer
-                | TypeKind::Float
-                | TypeKind::Double
-        ) && !self.types.is_complex(typ);
-
-        let is_aggregate = matches!(kind, TypeKind::Struct | TypeKind::Union);
-
-        // An aggregate too large to have a value width is not lock-free.
-        (is_scalar || is_aggregate)
-            && self
-                .types
-                .checked_value_bits(typ)
-                .and_then(Bits::whole_bytes)
-                .is_some_and(|bytes| crate::target::atomic_is_lock_free(u64::from(bytes)))
-    }
-
-    /// The type the atomic instruction actually operates through.
-    ///
-    /// A scalar is its own surrogate. An aggregate has no arithmetic and no
-    /// register class of its own, so it travels as an unsigned integer of the
-    /// same width -- the same mapping bit-fields already use for their storage
-    /// unit. `elem_typ` is what every backend reads to size the access, so
-    /// substituting here is enough; nothing downstream has to know.
-    fn atomic_access_type(&self, typ: TypeId) -> TypeId {
-        if matches!(self.types.kind(typ), TypeKind::Struct | TypeKind::Union) {
-            self.bitfield_storage_type(self.types.byte_size(typ).to_usize().max(1))
+        let via_temp = self.value_is_storage(typ) || kind == TypeKind::Float16;
+        let needs_surrogate = via_temp || matches!(kind, TypeKind::Struct | TypeKind::Union);
+        let access_typ = if needs_surrogate {
+            self.bitfield_storage_type(bytes.to_usize())
         } else {
             typ
-        }
+        };
+        Some((width, access_typ, via_temp))
     }
 
     /// Recognize an `_Atomic` lvalue and produce its address.
     ///
-    /// Returns `None` for a non-atomic expression, so callers fall through to
-    /// their ordinary path unchanged. For an atomic type that cannot be
-    /// operated on lock-free this emits a diagnostic and returns `None`:
-    /// gcc's equivalent emits calls to `__atomic_load`/`__atomic_store`, which
-    /// then fail to link without `-latomic`; a compile-time error naming the
-    /// type is a better outcome than a link failure.
+    /// Returns `None` only for non-atomic expressions (or reverse-storage-order
+    /// atomic array elements). Every `_Atomic` object — lock-free or
+    /// `libatomic`-backed — enters the atomic lowering here; non-lock-free
+    /// objects never silently degrade to plain non-atomic loads or stores.
     pub(crate) fn atomic_lvalue(&mut self, expr: &Expr) -> Option<AtomicLvalue> {
         let typ = expr.typ?;
         if !self.is_atomic_type(typ) {
@@ -294,74 +271,217 @@ impl Linearizer<'_> {
             return None;
         }
 
-        if !self.is_lock_free(typ) {
-            // Warn and fall through to the ordinary (non-atomic) path.
-            //
-            // An error here would be a source-compatibility break: gcc lowers
-            // an 8-byte `_Atomic struct` to a single lock-free cmpxchg with no
-            // libatomic reference, so code that builds with gcc must build
-            // here too.
-            //
-            // What is left here is what libatomic exists for: `long double`,
-            // `__int128`, complex, and any width that is not a machine integer
-            // size. gcc calls `__atomic_*` for those and c17 links through the
-            // host `cc` without `-latomic` (#X1), so the warning stands.
-            diag::warning_args(
-                expr.pos,
-                "access to '{0}' ({1} bytes) is not atomic: c17 provides \
-                 lock-free atomics only at 1, 2, 4 and 8 bytes",
-                &[
-                    &self.types.get(typ).to_string(),
-                    &self.types.byte_size(typ).to_string(),
-                ],
-            );
-            return None;
-        }
-
-        // A struct is accessed as an integer of its size, which has lost the
-        // address space `emit_atomic_op` asks about.
-        if self.atomic_access_type(typ) != typ {
-            self.refuse_atomic_in_segment(typ);
-        }
-        let size_bits = self.types.value_bits(typ);
         let addr = self.linearize_lvalue(expr);
         Some(AtomicLvalue {
             addr,
-            elem_typ: self.atomic_access_type(typ),
-            size_bits,
+            elem_typ: typ,
         })
     }
 
-    /// Emit one atomic instruction: `op addr, [value]` at `order`, returning
-    /// the target pseudo.
+    /// Emit one lock-free hardware atomic instruction (`op addr, [value]`).
     ///
-    /// This is the single place that builds an atomic instruction, so the
-    /// operand order the backends expect is written down once.
-    pub(crate) fn emit_atomic_op(
+    /// This is the single place that constructs hardware `Opcode::Atomic*`
+    /// (other than `AtomicCas`, immediately below). Every caller supplies a
+    /// validated [`AtomicWidth`], and the memory order lives solely in
+    /// `extra.memory_order` (not duplicated as a `src` operand).
+    fn emit_hw_atomic_op(
         &mut self,
         op: Opcode,
-        lv: &AtomicLvalue,
+        addr: PseudoId,
+        access_typ: TypeId,
+        width: AtomicWidth,
         value: Option<PseudoId>,
         order: MemoryOrder,
     ) -> PseudoId {
-        self.refuse_atomic_in_segment(lv.elem_typ);
         let target = self.alloc_reg_pseudo();
-        let order_val = self.emit_const(order as i128, self.types.int_id);
-
-        let mut srcs = vec![lv.addr];
+        let mut srcs = vec![addr];
         if let Some(v) = value {
             srcs.push(v);
         }
-        srcs.push(order_val);
-
-        let mut insn = Instruction::new(op).with_target(target);
+        let mut insn = Instruction::new(op)
+            .with_target(target)
+            .with_type(access_typ)
+            .with_atomic_width(width)
+            .with_memory_order(order);
         insn.src = srcs;
-        insn.typ = Some(lv.elem_typ);
-        insn.size = lv.size_bits;
-        insn.extra_mut().memory_order = order;
         self.emit(insn);
-
         target
+    }
+
+    /// Emit one lock-free hardware `Opcode::AtomicCas`.
+    fn emit_hw_atomic_cas(
+        &mut self,
+        addr: PseudoId,
+        exp_addr: PseudoId,
+        desired: PseudoId,
+        width: AtomicWidth,
+        order: MemoryOrder,
+    ) -> PseudoId {
+        let ok = self.alloc_reg_pseudo();
+        let mut cas = Instruction::new(Opcode::AtomicCas)
+            .with_target(ok)
+            .with_type(self.types.bool_id)
+            .with_atomic_width(width)
+            .with_memory_order(order);
+        cas.src = vec![addr, exp_addr, desired];
+        self.emit(cas);
+        ok
+    }
+
+    /// Stage a value of `elem_typ` into addressable memory so `libatomic` (or
+    /// an integer-surrogate temp) can read its bytes through a pointer.
+    fn stage_atomic_value_addr(&mut self, val: PseudoId, elem_typ: TypeId) -> PseudoId {
+        if self.value_is_storage(elem_typ) {
+            return self.rvalue_addr(val, elem_typ);
+        }
+        let tmp = self.frame_temp_addr("__aval", elem_typ);
+        let bits = self.types.value_bits(elem_typ);
+        self.emit(Instruction::store(val, tmp, 0, elem_typ, bits));
+        tmp
+    }
+
+    /// Call `void __atomic_load(size_t size, const void *ptr, void *ret, int memorder)`.
+    fn emit_libatomic_load_into(
+        &mut self,
+        addr: PseudoId,
+        dst_addr: PseudoId,
+        bytes: ByteSize,
+        order: MemoryOrder,
+    ) {
+        let size_arg = self.emit_const(i128::from(bytes.get()), self.types.ulong_id);
+        let order_arg = self.emit_const(order as i128, self.types.int_id);
+        let void_ptr = self.types.void_ptr_id;
+        let call = Instruction::call_with_abi(
+            None,
+            "__atomic_load",
+            vec![size_arg, addr, dst_addr, order_arg],
+            vec![self.types.ulong_id, void_ptr, void_ptr, self.types.int_id],
+            self.types.void_id,
+            CallingConv::C,
+            self.types,
+            self.target,
+        );
+        self.emit(call);
+    }
+
+    /// Call `void __atomic_store(size_t size, void *ptr, const void *val, int memorder)`.
+    fn emit_libatomic_store(
+        &mut self,
+        addr: PseudoId,
+        val_addr: PseudoId,
+        bytes: ByteSize,
+        order: MemoryOrder,
+    ) {
+        let size_arg = self.emit_const(i128::from(bytes.get()), self.types.ulong_id);
+        let order_arg = self.emit_const(order as i128, self.types.int_id);
+        let void_ptr = self.types.void_ptr_id;
+        let call = Instruction::call_with_abi(
+            None,
+            "__atomic_store",
+            vec![size_arg, addr, val_addr, order_arg],
+            vec![self.types.ulong_id, void_ptr, void_ptr, self.types.int_id],
+            self.types.void_id,
+            CallingConv::C,
+            self.types,
+            self.target,
+        );
+        self.emit(call);
+    }
+
+    /// Call `void __atomic_exchange(size_t size, void *ptr, const void *val, void *ret, int memorder)`.
+    fn emit_libatomic_exchange_into(
+        &mut self,
+        addr: PseudoId,
+        val_addr: PseudoId,
+        ret_addr: PseudoId,
+        bytes: ByteSize,
+        order: MemoryOrder,
+    ) {
+        let size_arg = self.emit_const(i128::from(bytes.get()), self.types.ulong_id);
+        let order_arg = self.emit_const(order as i128, self.types.int_id);
+        let void_ptr = self.types.void_ptr_id;
+        let call = Instruction::call_with_abi(
+            None,
+            "__atomic_exchange",
+            vec![size_arg, addr, val_addr, ret_addr, order_arg],
+            vec![
+                self.types.ulong_id,
+                void_ptr,
+                void_ptr,
+                void_ptr,
+                self.types.int_id,
+            ],
+            self.types.void_id,
+            CallingConv::C,
+            self.types,
+            self.target,
+        );
+        self.emit(call);
+    }
+
+    /// Call `_Bool __atomic_compare_exchange(size_t size, void *ptr, void *expected,
+    /// const void *desired, int success_memorder, int failure_memorder)`.
+    fn emit_libatomic_cas(
+        &mut self,
+        addr: PseudoId,
+        exp_addr: PseudoId,
+        des_addr: PseudoId,
+        bytes: ByteSize,
+        succ: MemoryOrder,
+        fail: MemoryOrder,
+    ) -> PseudoId {
+        let size_arg = self.emit_const(i128::from(bytes.get()), self.types.ulong_id);
+        let succ_arg = self.emit_const(succ as i128, self.types.int_id);
+        let fail_arg = self.emit_const(fail as i128, self.types.int_id);
+        let void_ptr = self.types.void_ptr_id;
+        let ok = self.alloc_reg_pseudo();
+        let call = Instruction::call_with_abi(
+            Some(ok),
+            "__atomic_compare_exchange",
+            vec![size_arg, addr, exp_addr, des_addr, succ_arg, fail_arg],
+            vec![
+                self.types.ulong_id,
+                void_ptr,
+                void_ptr,
+                void_ptr,
+                self.types.int_id,
+                self.types.int_id,
+            ],
+            self.types.bool_id,
+            CallingConv::C,
+            self.types,
+            self.target,
+        );
+        self.emit(call);
+        ok
+    }
+
+    /// Atomically load `elem_typ` from `addr` into the memory buffer `dst_addr`.
+    fn emit_atomic_load_into(
+        &mut self,
+        addr: PseudoId,
+        dst_addr: PseudoId,
+        elem_typ: TypeId,
+        order: MemoryOrder,
+    ) {
+        self.refuse_atomic_in_segment(elem_typ);
+        let bytes = self.types.byte_size(elem_typ);
+        if bytes.get() == 0 {
+            return;
+        }
+        if let Some((width, access_typ, _via_temp)) = self.atomic_hardware_access(elem_typ) {
+            let raw =
+                self.emit_hw_atomic_op(Opcode::AtomicLoad, addr, access_typ, width, None, order);
+            self.emit(Instruction::store(
+                raw,
+                dst_addr,
+                0,
+                access_typ,
+                width.bits(),
+            ));
+        } else {
+            self.emit_libatomic_load_into(addr, dst_addr, bytes, order);
+        }
     }
 
     /// gcc reaches an atomic object in one of x86-64's named address spaces
@@ -376,34 +496,206 @@ impl Linearizer<'_> {
         }
     }
 
+    /// Atomically read an object of `elem_typ` from `addr` at `order`.
+    pub(crate) fn emit_atomic_load_at(
+        &mut self,
+        addr: PseudoId,
+        elem_typ: TypeId,
+        order: MemoryOrder,
+    ) -> PseudoId {
+        self.refuse_atomic_in_segment(elem_typ);
+        let bytes = self.types.byte_size(elem_typ);
+        if bytes.get() == 0 {
+            return addr;
+        }
+        if let Some((width, access_typ, via_temp)) = self.atomic_hardware_access(elem_typ) {
+            let raw =
+                self.emit_hw_atomic_op(Opcode::AtomicLoad, addr, access_typ, width, None, order);
+            if !via_temp {
+                return raw;
+            }
+            let tmp = self.frame_temp_addr("__atmp", elem_typ);
+            self.emit(Instruction::store(raw, tmp, 0, access_typ, width.bits()));
+            if self.value_is_storage(elem_typ) {
+                return tmp;
+            }
+            let res = self.alloc_reg_pseudo();
+            self.emit(Instruction::load(
+                res,
+                tmp,
+                0,
+                elem_typ,
+                self.types.value_bits(elem_typ),
+            ));
+            return res;
+        }
+        let ret = self.frame_temp_addr("__aret", elem_typ);
+        self.emit_libatomic_load_into(addr, ret, bytes, order);
+        if self.value_is_storage(elem_typ) {
+            return ret;
+        }
+        let res = self.alloc_reg_pseudo();
+        self.emit(Instruction::load(
+            res,
+            ret,
+            0,
+            elem_typ,
+            self.types.value_bits(elem_typ),
+        ));
+        res
+    }
+
+    /// Atomically store `value` of `elem_typ` into `addr` at `order`,
+    /// returning the stored value (or its detached address for storage types).
+    pub(crate) fn emit_atomic_store_at(
+        &mut self,
+        addr: PseudoId,
+        value: PseudoId,
+        elem_typ: TypeId,
+        order: MemoryOrder,
+    ) -> PseudoId {
+        self.refuse_atomic_in_segment(elem_typ);
+        let bytes = self.types.byte_size(elem_typ);
+        if bytes.get() == 0 {
+            return value;
+        }
+        if let Some((width, access_typ, via_temp)) = self.atomic_hardware_access(elem_typ) {
+            if !via_temp {
+                self.emit_hw_atomic_op(
+                    Opcode::AtomicStore,
+                    addr,
+                    access_typ,
+                    width,
+                    Some(value),
+                    order,
+                );
+                return value;
+            }
+            let val_addr = self.stage_atomic_value_addr(value, elem_typ);
+            let raw = self.alloc_reg_pseudo();
+            self.emit(Instruction::load(
+                raw,
+                val_addr,
+                0,
+                access_typ,
+                width.bits(),
+            ));
+            self.emit_hw_atomic_op(
+                Opcode::AtomicStore,
+                addr,
+                access_typ,
+                width,
+                Some(raw),
+                order,
+            );
+            return if self.value_is_storage(elem_typ) {
+                val_addr
+            } else {
+                value
+            };
+        }
+        let val_addr = self.stage_atomic_value_addr(value, elem_typ);
+        self.emit_libatomic_store(addr, val_addr, bytes, order);
+        if self.value_is_storage(elem_typ) {
+            val_addr
+        } else {
+            value
+        }
+    }
+
+    /// Atomically exchange `value` of `elem_typ` into `addr` at `order`,
+    /// returning the previous value.
+    pub(crate) fn emit_atomic_exchange_at(
+        &mut self,
+        addr: PseudoId,
+        value: PseudoId,
+        elem_typ: TypeId,
+        order: MemoryOrder,
+    ) -> PseudoId {
+        self.refuse_atomic_in_segment(elem_typ);
+        let bytes = self.types.byte_size(elem_typ);
+        if bytes.get() == 0 {
+            return addr;
+        }
+        if let Some((width, access_typ, via_temp)) = self.atomic_hardware_access(elem_typ) {
+            if !via_temp {
+                return self.emit_hw_atomic_op(
+                    Opcode::AtomicSwap,
+                    addr,
+                    access_typ,
+                    width,
+                    Some(value),
+                    order,
+                );
+            }
+            let val_addr = self.stage_atomic_value_addr(value, elem_typ);
+            let raw = self.alloc_reg_pseudo();
+            self.emit(Instruction::load(
+                raw,
+                val_addr,
+                0,
+                access_typ,
+                width.bits(),
+            ));
+            let old_raw = self.emit_hw_atomic_op(
+                Opcode::AtomicSwap,
+                addr,
+                access_typ,
+                width,
+                Some(raw),
+                order,
+            );
+            let ret = self.frame_temp_addr("__aret", elem_typ);
+            self.emit(Instruction::store(
+                old_raw,
+                ret,
+                0,
+                access_typ,
+                width.bits(),
+            ));
+            if self.value_is_storage(elem_typ) {
+                return ret;
+            }
+            let res = self.alloc_reg_pseudo();
+            self.emit(Instruction::load(
+                res,
+                ret,
+                0,
+                elem_typ,
+                self.types.value_bits(elem_typ),
+            ));
+            return res;
+        }
+        let val_addr = self.stage_atomic_value_addr(value, elem_typ);
+        let ret = self.frame_temp_addr("__aret", elem_typ);
+        self.emit_libatomic_exchange_into(addr, val_addr, ret, bytes, order);
+        if self.value_is_storage(elem_typ) {
+            return ret;
+        }
+        let res = self.alloc_reg_pseudo();
+        self.emit(Instruction::load(
+            res,
+            ret,
+            0,
+            elem_typ,
+            self.types.value_bits(elem_typ),
+        ));
+        res
+    }
+
     /// An atomic read of `lv`, as every ordinary rvalue use of an `_Atomic`
     /// object must be.
-    ///
-    /// On x86 a plain aligned `mov` already is a sequentially consistent load,
-    /// so this changes no instructions there -- but on aarch64 it is the
-    /// difference between `ldr` and `ldar`, and on both it keeps the load out
-    /// of reach of optimizations that may not duplicate or elide an atomic
-    /// access.
     pub(crate) fn emit_atomic_load(&mut self, lv: &AtomicLvalue) -> PseudoId {
-        self.emit_atomic_op(Opcode::AtomicLoad, lv, None, OPERATOR_ORDER)
+        self.emit_atomic_load_at(lv.addr, lv.elem_typ, OPERATOR_ORDER)
     }
 
     /// An atomic store, returning the stored value so that `x = v` still has
     /// the value of `v` as an expression.
     pub(crate) fn emit_atomic_store(&mut self, lv: &AtomicLvalue, value: PseudoId) -> PseudoId {
-        self.emit_atomic_op(Opcode::AtomicStore, lv, Some(value), OPERATOR_ORDER);
-        value
+        self.emit_atomic_store_at(lv.addr, value, lv.elem_typ, OPERATOR_ORDER)
     }
 
     /// The atomic opcode implementing `op` directly, if the hardware has one.
-    ///
-    /// Multiplication, division, remainder, the shifts and everything
-    /// floating-point have no native atomic form and go through a
-    /// compare-and-swap retry loop instead. Neither does `nand`, on any
-    /// target, which is why it is a flag on [`CompoundAssign`] rather than an
-    /// opcode here.
-    ///
-    /// Having one does not by itself make it usable: see `native_rmw_opcode`.
     fn atomic_opcode_for(op: Opcode) -> Option<Opcode> {
         Some(match op {
             Opcode::Add => Opcode::AtomicFetchAdd,
@@ -418,28 +710,11 @@ impl Linearizer<'_> {
     /// Perform `old <op> value` atomically at `order` and return the **old**
     /// value.
     ///
-    /// Uses the native fetch-and-op where one exists, and otherwise builds a
-    /// CAS retry loop:
-    ///
-    /// ```text
-    ///   entry:  cur = AtomicLoad addr;  store cur -> exp;  br loop
-    ///   loop:   old = load exp;  new = old <op> value
-    ///           ok  = AtomicCas addr, &exp, new
-    ///           cbr ok -> done, loop
-    ///   done:   old' = load exp   (re-materialised; see below)
-    /// ```
-    ///
-    /// The loop is built in the IR rather than in each backend for one
-    /// concrete reason: an aarch64 LL/SC loop must not contain a call, and a
-    /// floating-point `/=` lowers to a libgcc call. Keeping the arithmetic
-    /// outside the `AtomicCas` -- which is itself a self-contained LL/SC loop
-    /// on that target -- is the only correct arrangement.
-    ///
-    /// The result is re-loaded in the exit block rather than carried in a
-    /// pseudo across the `AtomicCas`. A value live across an atomic operation
-    /// *and* named as one of its sources is exempt from that instruction's
-    /// clobber set, so the allocator would be free to place it in a register
-    /// the compare-exchange destroys.
+    /// Uses a native hardware fetch-and-op when the width is lock-free and
+    /// congruent with the C semantics, and otherwise builds a CAS retry loop
+    /// (which in turn uses hardware `AtomicCas` for lock-free widths and
+    /// `libatomic`'s `__atomic_compare_exchange` for wider types such as
+    /// 16-byte `__int128` and `long double`).
     pub(crate) fn emit_atomic_rmw(
         &mut self,
         lv: &AtomicLvalue,
@@ -447,36 +722,31 @@ impl Linearizer<'_> {
         value: PseudoId,
         order: MemoryOrder,
     ) -> PseudoId {
-        if let Some(atomic_op) = self.native_rmw_opcode(ca) {
-            // The instruction computes at the object's own width, so the
-            // operand arrives at the object's own type -- the truncation the
-            // congruence below permits. Pointer arithmetic has scaled it to a
-            // byte count already, at pointer width.
-            let value = if ca.is_ptr_arith {
-                value
-            } else {
-                self.emit_convert(value, ca.value_typ, ca.target_typ)
-            };
-            return self.emit_atomic_op(atomic_op, lv, Some(value), order);
+        self.refuse_atomic_in_segment(lv.elem_typ);
+        if let Some((width, access_typ, via_temp)) = self.atomic_hardware_access(lv.elem_typ) {
+            if !via_temp {
+                if let Some(atomic_op) = self.native_rmw_opcode(ca) {
+                    let value = if ca.is_ptr_arith {
+                        value
+                    } else {
+                        self.emit_convert(value, ca.value_typ, ca.target_typ)
+                    };
+                    return self.emit_hw_atomic_op(
+                        atomic_op,
+                        lv.addr,
+                        access_typ,
+                        width,
+                        Some(value),
+                        order,
+                    );
+                }
+            }
         }
         self.emit_atomic_cas_loop(lv, ca, value, order)
     }
 
     /// The native atomic instruction that computes `ca` *exactly*, if one
     /// does.
-    ///
-    /// `AtomicFetchAdd` and its siblings operate at the object's width and
-    /// store the raw result, where C17 6.5.16.2p3 computes at the operands'
-    /// common type and converts the result back
-    /// ([`Linearizer::compound_assign_value`]). The two agree when the
-    /// operator is congruent modulo 2^n -- add, subtract and the three bitwise
-    /// ops -- *and* the conversion back is the truncation congruence permits.
-    ///
-    /// `_Bool` is where that second condition fails: converting to it is a
-    /// test against zero, not a truncation, so `b -= 1` must store 1 and only
-    /// the CAS loop can convert before the store. Divide, remainder, the
-    /// shifts and everything floating-point fail the first condition, and
-    /// `nand` complements a value the hardware would store as it stands.
     fn native_rmw_opcode(&self, ca: &CompoundAssign) -> Option<Opcode> {
         if ca.invert || self.types.kind(ca.target_typ) == TypeKind::Bool {
             return None;
@@ -485,37 +755,55 @@ impl Linearizer<'_> {
         Self::atomic_opcode_for(compound_assign_opcode(self.types, ca.op, arith_type))
     }
 
-    /// One compare-exchange of the `bits`-wide object at `addr` against the
-    /// value at `exp_addr`, storing `desired` on success, at `order` (see
-    /// [`Linearizer::cas_order`]). Returns whether it succeeded; on failure
-    /// both backends write the observed value back through `exp_addr`.
-    pub(crate) fn emit_atomic_cas(
+    /// One compare-exchange of the `elem_typ` object at `addr` against the
+    /// value at `exp_addr`, storing `desired` on success, at `(succ, fail)`.
+    /// Returns whether it succeeded; on failure the observed value is written
+    /// back through `exp_addr`.
+    pub(crate) fn emit_atomic_cas_at(
         &mut self,
         addr: PseudoId,
         exp_addr: PseudoId,
         desired: PseudoId,
-        (elem_typ, bits): (TypeId, Bits),
-        order: MemoryOrder,
+        elem_typ: TypeId,
+        succ: MemoryOrder,
+        fail: MemoryOrder,
     ) -> PseudoId {
         self.refuse_atomic_in_segment(elem_typ);
-        let ok = self.alloc_reg_pseudo();
-        let order_val = self.emit_const(order as i128, self.types.int_id);
-        let mut cas = Instruction::new(Opcode::AtomicCas).with_target(ok);
-        cas.src = vec![addr, exp_addr, desired, order_val];
-        cas.typ = Some(self.types.bool_id);
-        cas.size = bits;
-        cas.extra_mut().memory_order = order;
-        self.emit(cas);
-        ok
+        let bytes = self.types.byte_size(elem_typ);
+        if bytes.get() == 0 {
+            return self.emit_const(1, self.types.bool_id);
+        }
+        if let Some((width, access_typ, via_temp)) = self.atomic_hardware_access(elem_typ) {
+            let combined = combine_cas_orders(succ, fail);
+            let des = if via_temp {
+                let des_addr = self.stage_atomic_value_addr(desired, elem_typ);
+                let raw = self.alloc_reg_pseudo();
+                self.emit(Instruction::load(
+                    raw,
+                    des_addr,
+                    0,
+                    access_typ,
+                    width.bits(),
+                ));
+                raw
+            } else {
+                desired
+            };
+            return self.emit_hw_atomic_cas(addr, exp_addr, des, width, combined);
+        }
+        let des_addr = self.stage_atomic_value_addr(desired, elem_typ);
+        self.emit_libatomic_cas(addr, exp_addr, des_addr, bytes, succ, fail)
     }
 
     /// A fence at the order `order` names, against whom `scope` says.
+    ///
+    /// Evaluates `order` for any side effects, then stores only the resolved
+    /// `MemoryOrder` in `extra.memory_order` (no duplicate `src` operand).
     pub(crate) fn emit_fence(&mut self, order: &Expr, scope: FenceScope) -> PseudoId {
-        let order_val = self.linearize_expr(order);
+        let _ = self.linearize_expr(order);
         let result = self.alloc_pseudo();
         let mut fence = Instruction::new(Opcode::Fence)
             .with_target(result)
-            .with_src(order_val)
             .with_type(self.types.void_id)
             .with_memory_order(self.atomic_order(order, OrderedAccess::Fence));
         fence.extra_mut().fence_scope = scope;
@@ -524,10 +812,6 @@ impl Linearizer<'_> {
     }
 
     /// The CAS retry loop described on `emit_atomic_rmw`.
-    ///
-    /// Only the attempt that succeeds has to be ordered, so the exchange
-    /// runs at `order` with a relaxed failure -- the combination is `order`
-    /// itself.
     fn emit_atomic_cas_loop(
         &mut self,
         lv: &AtomicLvalue,
@@ -536,41 +820,25 @@ impl Linearizer<'_> {
         order: MemoryOrder,
     ) -> PseudoId {
         let elem_typ = lv.elem_typ;
-        let bits = lv.size_bits;
+        let bits = self.types.value_bits(elem_typ);
+        let fail_order = seed_load_order(order);
 
-        // A stack slot holding the expected value. AtomicCas takes its address
-        // because both backends write the observed value back through it on
-        // failure -- which is exactly the value the next iteration needs.
         let exp_addr = self.frame_temp_addr("__casexp", elem_typ);
-
-        // Seed it with an atomic read of the object.
-        let cur = self.emit_atomic_op(Opcode::AtomicLoad, lv, None, seed_load_order(order));
-        self.emit(Instruction::store(cur, exp_addr, 0, elem_typ, bits));
+        self.emit_atomic_load_into(lv.addr, exp_addr, elem_typ, fail_order);
 
         let loop_bb = self.alloc_bb();
         let done_bb = self.alloc_bb();
 
-        // Through the accessor rather than `expect`: `current_bb` is `None`
-        // wherever control cannot arrive -- a statement before a `switch`'s
-        // first `case`, or after a `goto` -- and this loop has to hang its
-        // blocks off something. `Function::remove_unreachable_blocks` takes the
-        // lot away again.
         let entry_bb = self.current_or_unreachable_bb();
         self.emit(Instruction::br(loop_bb));
         self.link_bb(entry_bb, loop_bb);
         self.switch_bb(loop_bb);
 
-        // old = *exp; new = the value `old <op> value` assigns.
-        //
-        // Through the shared helper, so the loop computes at the same type the
-        // ordinary lowering does and converts the result back the same way --
-        // which is also what keeps an `_Atomic _Bool` holding 0 or 1 rather
-        // than the raw 2 or 255 the arithmetic produced (C17 6.3.1.2).
         let old = self.alloc_reg_pseudo();
         self.emit(Instruction::load(old, exp_addr, 0, elem_typ, bits));
         let new = self.compound_assign_value(ca, old, value);
 
-        let ok = self.emit_atomic_cas(lv.addr, exp_addr, new, (elem_typ, bits), order);
+        let ok = self.emit_atomic_cas_at(lv.addr, exp_addr, new, elem_typ, order, fail_order);
 
         let cas_bb = self.current_or_unreachable_bb();
         self.emit(Instruction::cbr(ok, done_bb, loop_bb));
@@ -578,10 +846,56 @@ impl Linearizer<'_> {
         self.link_bb(cas_bb, loop_bb);
         self.switch_bb(done_bb);
 
-        // Re-load rather than reuse `old`, so nothing is live across the CAS.
         let result = self.alloc_reg_pseudo();
         self.emit(Instruction::load(result, exp_addr, 0, elem_typ, bits));
         result
+    }
+
+    /// Atomic compound assignment on an `_Atomic _Complex` object via a CAS
+    /// retry loop, returning the address of a detached copy of the new value.
+    fn emit_atomic_complex_compound_assign(
+        &mut self,
+        lv: &AtomicLvalue,
+        binop: BinaryOp,
+        value: &Expr,
+    ) -> PseudoId {
+        let target_typ = lv.elem_typ;
+        let common = self.types.common_type(target_typ, self.expr_type(value));
+        let rhs = self.linearize_converted(value, common);
+
+        let exp_addr = self.frame_temp_addr("__casexp", target_typ);
+        self.emit_atomic_load_into(lv.addr, exp_addr, target_typ, OPERATOR_ORDER);
+
+        let loop_bb = self.alloc_bb();
+        let done_bb = self.alloc_bb();
+
+        let entry_bb = self.current_or_unreachable_bb();
+        self.emit(Instruction::br(loop_bb));
+        self.link_bb(entry_bb, loop_bb);
+        self.switch_bb(loop_bb);
+
+        let lhs = self.complex_addr_at_precision(exp_addr, target_typ, common);
+        let computed = self.emit_complex_binary(binop, lhs, rhs, common);
+        let new_addr = self.complex_addr_at_precision(computed, common, target_typ);
+
+        let ok = self.emit_atomic_cas_at(
+            lv.addr,
+            exp_addr,
+            new_addr,
+            target_typ,
+            OPERATOR_ORDER,
+            OPERATOR_ORDER,
+        );
+
+        let cas_bb = self.current_or_unreachable_bb();
+        self.emit(Instruction::cbr(ok, done_bb, loop_bb));
+        self.link_bb(cas_bb, done_bb);
+        self.link_bb(cas_bb, loop_bb);
+        self.switch_bb(done_bb);
+
+        let old_lhs = self.complex_addr_at_precision(exp_addr, target_typ, common);
+        let final_common = self.emit_complex_binary(binop, old_lhs, rhs, common);
+        self.complex_addr_at_precision(final_common, common, target_typ)
     }
 }
 
@@ -610,6 +924,17 @@ impl Linearizer<'_> {
             return Some(self.emit_atomic_store(&lv, converted));
         }
 
+        if self.types.is_complex(target_typ) {
+            if let Some(binop) = op.binary_op().filter(|b| {
+                matches!(
+                    b,
+                    BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div
+                )
+            }) {
+                return Some(self.emit_atomic_complex_compound_assign(&lv, binop, value));
+            }
+        }
+
         let value_typ = self.expr_type(value);
         let rhs = self.linearize_expr(value);
 
@@ -627,22 +952,11 @@ impl Linearizer<'_> {
             (rhs, value_typ)
         };
 
-        // The right operand goes on at its own type. Converting it down to the
-        // target here -- which this did -- computes `50 / (unsigned char)-5`
-        // where C17 6.5.16.2p3 computes `50 / -5` at `int` and converts only
-        // the result; `compound_assign_value` is the ordinary path's rule, now
-        // shared rather than copied.
         let ca = CompoundAssign {
             is_ptr_arith,
             ..CompoundAssign::new(op, lv.elem_typ, value_typ)
         };
         let old = self.emit_atomic_rmw(&lv, &ca, operand, OPERATOR_ORDER);
-
-        // Recompute the stored value from the old one, by the same rule that
-        // stored it: C17 6.5.16p3 gives the expression the left operand's
-        // value *after* the assignment, which for `_Atomic _Bool b = 0` makes
-        // `(b -= 1)` the 1 that reached memory and not the 255 the subtraction
-        // produced.
         Some(self.compound_assign_value(&ca, old, operand))
     }
 

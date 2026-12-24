@@ -3423,11 +3423,11 @@ pub struct Function {
     pub implicit_param_copies: Vec<ImplicitParamCopy>,
     /// Does this function return a complex value?
     ///
-    /// A `_Complex` return's `Ret` carries the *address* of its halves, and
-    /// the caller expects the value; bridging the two needs the base type and
-    /// stride, which the optimizer has no `TypeTable` to ask for, so such a
-    /// function is not inlined. An aggregate returned by address is not in
-    /// this set: its `Ret` carries the ABI classification that lets the
+    /// A `_Complex` return's `Ret` carries the *address* of its halves, while
+    /// the caller expects the returned value in its destination storage; the
+    /// inliner bridges the two by copying the return type's bytes into a fresh
+    /// caller-side local via `chunk_copy`. An aggregate returned by address is
+    /// not in this set: its `Ret` carries the ABI classification that lets the
     /// inliner copy the bytes (`Instruction::returns_aggregate_address`).
     pub ret_is_address: bool,
     /// The hidden struct-return pointer, when the function returns through

@@ -977,6 +977,28 @@ fn test_constant_rhs_short_circuit_drops_dead_arm_and_keeps_lhs_effects() {
     }
 }
 
+/// Long runtime chains of `&&` and `||` must linearize in O(N) time rather
+/// than re-walking the left spine at every node.
+#[test]
+fn test_controlling_value_is_linear_on_long_logical_chains() {
+    let or_chain = (0..1000)
+        .map(|i| format!("x == {i}"))
+        .collect::<Vec<_>>()
+        .join(" || ");
+    let and_chain = (0..1000)
+        .map(|i| format!("x != {i}"))
+        .collect::<Vec<_>>()
+        .join(" && ");
+    let src = format!(
+        "void live(void);\n\
+         void f_or(int x) {{ if ({or_chain}) live(); }}\n\
+         void f_and(int x) {{ if ({and_chain}) live(); }}\n"
+    );
+    let module = linearize_source(&src, &Target::host());
+    assert!(calls_in(&module, "f_or").iter().any(|c| c == "live"));
+    assert!(calls_in(&module, "f_and").iter().any(|c| c == "live"));
+}
+
 /// A block inside a dead arm that a label, a `case` or a `default` reaches
 /// is kept, and only the code in front of the label is dropped
 /// (gcc.c-torture medce-1).

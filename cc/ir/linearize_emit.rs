@@ -2700,64 +2700,26 @@ impl<'a> super::linearize::Linearizer<'a> {
         crate::constexpr::eval_truth(self, ConstScope::Standard, cond)
     }
 
-    /// Whether `cond` is a pure constant truth value that requires no runtime
-    /// evaluation (a C17 constant expression, its `!` negation, or a short-
-    /// circuited `&&`/`||` whose evaluated operands are all pure constants).
-    fn pure_constant_condition(&self, cond: &Expr) -> Option<bool> {
+    /// O(1) check for whether `cond` is a pure constant truth value with no
+    /// runtime evaluation: either a C17 constant expression (cached via
+    /// `const_cache`) or a short-circuited `0 && ...` / `1 || ...` whose left
+    /// operand is a deciding C17 constant expression.
+    fn pure_short_circuit_constant(&self, cond: &Expr) -> Option<bool> {
         if let Some(holds) = self.constant_condition(cond) {
             return Some(holds);
         }
-        match &cond.kind {
-            ExprKind::Unary {
-                op: UnaryOp::Not,
-                operand,
-            } => self.pure_constant_condition(operand).map(|b| !b),
-            ExprKind::Binary {
-                op: op @ (BinaryOp::LogAnd | BinaryOp::LogOr),
-                left,
-                right,
-            } => {
-                let decides = *op == BinaryOp::LogOr;
-                match self.pure_constant_condition(left) {
-                    Some(holds) if holds == decides => Some(holds),
-                    Some(_) => self.pure_constant_condition(right),
-                    None => None,
-                }
+        if let ExprKind::Binary {
+            op: op @ (BinaryOp::LogAnd | BinaryOp::LogOr),
+            left,
+            ..
+        } = &cond.kind
+        {
+            let decides = *op == BinaryOp::LogOr;
+            if self.constant_condition(left) == Some(decides) {
+                return Some(decides);
             }
-            _ => None,
         }
-    }
-
-    /// Whether `cond` always evaluates to a compile-time truth value after
-    /// running any unconditional left-hand side effects (e.g. `expr && 0`,
-    /// `expr || 1`, `!((x != 0) && 0)`, or `(g() && 0) && dead()`).
-    ///
-    /// An impure RHS (`g() && (h() && 0)`) returns `None` because `h()` must
-    /// only execute when `g()` holds.
-    fn statically_decided_condition(&self, cond: &Expr) -> Option<bool> {
-        if let Some(holds) = self.pure_constant_condition(cond) {
-            return Some(holds);
-        }
-        match &cond.kind {
-            ExprKind::Unary {
-                op: UnaryOp::Not,
-                operand,
-            } => self.statically_decided_condition(operand).map(|b| !b),
-            ExprKind::Binary {
-                op: op @ (BinaryOp::LogAnd | BinaryOp::LogOr),
-                left,
-                right,
-            } => {
-                let decides = *op == BinaryOp::LogOr;
-                match self.statically_decided_condition(left) {
-                    Some(holds) if holds == decides => Some(holds),
-                    Some(_) => self.statically_decided_condition(right),
-                    None if self.pure_constant_condition(right) == Some(decides) => Some(decides),
-                    None => None,
-                }
-            }
-            _ => None,
-        }
+        None
     }
 
     /// Evaluate a controlling expression for a branch: as the constant it is,
@@ -2770,8 +2732,12 @@ impl<'a> super::linearize::Linearizer<'a> {
     /// constant-deciding RHS (`expr && 0`, `expr || 1`) decides the branch
     /// after `expr` is evaluated for its side effects, matching gcc's `-O0`
     /// front-end folding.
+    ///
+    /// Each subexpression is visited at most once (single-pass O(N) on long
+    /// `&&`/`||`/`!` chains) by handing an already-evaluated runtime LHS
+    /// directly to `emit_logical_{and,or}_with_left`.
     pub(crate) fn controlling_value(&mut self, cond: &Expr) -> Controlling {
-        if let Some(holds) = self.pure_constant_condition(cond) {
+        if let Some(holds) = self.constant_condition(cond) {
             return Controlling::Constant(holds);
         }
         if let Some(holds) = self.decided_float_comparison(cond) {
@@ -2781,10 +2747,29 @@ impl<'a> super::linearize::Linearizer<'a> {
             ExprKind::Unary {
                 op: UnaryOp::Not,
                 operand,
-            } if self.statically_decided_condition(operand).is_some() => {
-                if let Controlling::Constant(holds) = self.controlling_value(operand) {
-                    return Controlling::Constant(!holds);
+            } if matches!(
+                operand.kind,
+                ExprKind::Unary {
+                    op: UnaryOp::Not,
+                    ..
+                } | ExprKind::Binary {
+                    op: BinaryOp::LogAnd | BinaryOp::LogOr,
+                    ..
                 }
+            ) =>
+            {
+                return match self.controlling_value(operand) {
+                    Controlling::Constant(holds) => Controlling::Constant(!holds),
+                    Controlling::Value(val) => {
+                        let zero = self.emit_const(0, self.types.int_id);
+                        Controlling::Value(self.emit_compare(
+                            Opcode::SetEq,
+                            val,
+                            zero,
+                            self.types.int_id,
+                        ))
+                    }
+                };
             }
             ExprKind::Binary {
                 op: op @ (BinaryOp::LogAnd | BinaryOp::LogOr),
@@ -2793,21 +2778,25 @@ impl<'a> super::linearize::Linearizer<'a> {
             } => {
                 // `&&` is decided by a false operand, `||` by a true one.
                 let decides = *op == BinaryOp::LogOr;
-                match self.statically_decided_condition(left) {
-                    Some(holds) if holds == decides => {
-                        let _ = self.controlling_value(left);
-                        return Controlling::Constant(holds);
+                let left_cond = self.controlling_value(left);
+                return match left_cond {
+                    Controlling::Constant(holds) if holds == decides => {
+                        Controlling::Constant(holds)
                     }
-                    Some(_) => {
-                        let _ = self.controlling_value(left);
-                        return self.controlling_value(right);
+                    Controlling::Constant(_) => self.controlling_value(right),
+                    Controlling::Value(_) => {
+                        if self.pure_short_circuit_constant(right) == Some(decides) {
+                            Controlling::Constant(decides)
+                        } else {
+                            let val = if *op == BinaryOp::LogAnd {
+                                self.emit_logical_and_with_left(left_cond, right)
+                            } else {
+                                self.emit_logical_or_with_left(left_cond, right)
+                            };
+                            Controlling::Value(val)
+                        }
                     }
-                    None if self.pure_constant_condition(right) == Some(decides) => {
-                        self.linearize_expr(left);
-                        return Controlling::Constant(decides);
-                    }
-                    None => {}
-                }
+                };
             }
             _ => {}
         }
@@ -2918,14 +2907,17 @@ impl<'a> super::linearize::Linearizer<'a> {
     /// If a is false, skip evaluation of b and return 0.
     /// Otherwise, evaluate b and return (b != 0).
     pub(crate) fn emit_logical_and(&mut self, left: &Expr, right: &Expr) -> PseudoId {
+        let left_cond = self.controlling_value(left);
+        self.emit_logical_and_with_left(left_cond, right)
+    }
+
+    fn emit_logical_and_with_left(&mut self, left_cond: Controlling, right: &Expr) -> PseudoId {
         let result_typ = self.types.int_id;
 
         // Create basic blocks
         let eval_b_bb = self.alloc_bb();
         let merge_bb = self.alloc_bb();
 
-        // Evaluate LHS
-        let left_cond = self.controlling_value(left);
         // A constant true LHS always goes on to the RHS, so the merge has no
         // edge from here.
         let short_circuits = !matches!(left_cond, Controlling::Constant(true));
@@ -3001,14 +2993,17 @@ impl<'a> super::linearize::Linearizer<'a> {
     /// If a is true, skip evaluation of b and return 1.
     /// Otherwise, evaluate b and return (b != 0).
     pub(crate) fn emit_logical_or(&mut self, left: &Expr, right: &Expr) -> PseudoId {
+        let left_cond = self.controlling_value(left);
+        self.emit_logical_or_with_left(left_cond, right)
+    }
+
+    fn emit_logical_or_with_left(&mut self, left_cond: Controlling, right: &Expr) -> PseudoId {
         let result_typ = self.types.int_id;
 
         // Create basic blocks
         let eval_b_bb = self.alloc_bb();
         let merge_bb = self.alloc_bb();
 
-        // Evaluate LHS
-        let left_cond = self.controlling_value(left);
         // A constant false LHS always goes on to the RHS, so the merge has no
         // edge from here.
         let short_circuits = !matches!(left_cond, Controlling::Constant(false));

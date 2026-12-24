@@ -635,8 +635,9 @@ impl<'a> super::linearize::Linearizer<'a> {
                 typ: cl_type,
                 elements,
             } => {
-                // Check if compound literal type matches target type
-                if *cl_type == typ {
+                // Check if compound literal type matches target type (ignoring
+                // top-level qualifiers such as `const struct S`).
+                if *cl_type == typ || self.types.types_compatible(*cl_type, typ) {
                     // Direct value - treat like InitList
                     self.ast_init_list_to_ir(elements, typ)
                 } else if self.types.kind(typ) == TypeKind::Pointer {
@@ -1394,12 +1395,25 @@ impl<'a> super::linearize::Linearizer<'a> {
                         // `{[0 ... 63] = "??", [2] = "rd"}` gave the slot two
                         // strings, and the second was "not constant".
                         entry.clear();
-                        if let ExprKind::InitList {
-                            elements: nested_elements,
-                        } = &element.value.kind
-                        {
-                            entry.extend(nested_elements.clone());
-                            continue;
+                        match &element.value.kind {
+                            ExprKind::InitList {
+                                elements: nested_elements,
+                            } => {
+                                entry.extend(nested_elements.clone());
+                                continue;
+                            }
+                            ExprKind::CompoundLiteral {
+                                typ: cl_type,
+                                elements: nested_elements,
+                            } if matches!(
+                                self.types.kind(elem_type),
+                                TypeKind::Struct | TypeKind::Union | TypeKind::Array
+                            ) && self.types.types_compatible(*cl_type, elem_type) =>
+                            {
+                                entry.extend(nested_elements.clone());
+                                continue;
+                            }
+                            _ => {}
                         }
                     }
 
@@ -4286,5 +4300,39 @@ mod tests {
         ]);
 
         assert_eq!(kept(&merged), vec![(0, 8, struct_init(8, &[(4, 4, 9)]))]);
+    }
+
+    #[test]
+    fn array_group_unwraps_compatible_struct_compound_literal() {
+        let mut fixture = OverrideTypes::new();
+        let arr = fixture.types.intern(Type::array(fixture.s, 2));
+        let int = fixture.types.int_id;
+
+        let inner_elem = InitElement {
+            designators: vec![],
+            value: Box::new(Expr::typed(ExprKind::IntLit(42), int, Position::default())),
+        };
+        let cl = Expr::typed(
+            ExprKind::CompoundLiteral {
+                typ: fixture.s,
+                elements: vec![inner_elem],
+            },
+            fixture.s,
+            Position::default(),
+        );
+        let elements = vec![InitElement {
+            designators: vec![],
+            value: Box::new(cl),
+        }];
+
+        let lin = fixture.linearizer();
+        let groups = lin.group_array_init_elements(&elements, arr);
+
+        assert_eq!(groups.indices, vec![0]);
+        assert_eq!(groups.element_lists[&0].len(), 1);
+        assert!(matches!(
+            groups.element_lists[&0][0].value.kind,
+            ExprKind::IntLit(42)
+        ));
     }
 }

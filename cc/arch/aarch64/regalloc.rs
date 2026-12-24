@@ -1043,7 +1043,7 @@ pub enum Loc {
     Global(String),
 }
 
-// Register Allocator (Linear Scan)
+// Register Allocator (Chordal Graph Coloring)
 
 /// A register as the allocation verifier compares them: an X register, or
 /// one half of a V register -- a call keeps the low half of V8-V15 only.
@@ -1771,7 +1771,7 @@ impl RegAlloc {
         // In register order, so the prologue saves them in pairs as gcc
         // does: `stp d8, d9`.
         self.used_callee_saved_fp.sort();
-        if cfg!(debug_assertions) {
+        if crate::arch::regalloc::verify_enabled() {
             self.verify(func, types, &constraint_points, &call_positions);
         }
 

@@ -347,12 +347,110 @@ float probe4(float x) { struct F4 v = mk4(x); return v.a + v.d; }
     for func in ["probe2", "probe4"] {
         let ir = post_opt_ir_inlined("inl_agg_ok", src, X86_64_LINUX, func);
         assert!(
-            ir.contains("_inline"),
+            ir.contains(".inl."),
             "{func}'s callee must still be inlined, or the check above is vacuous:\n{ir}"
         );
         assert!(
             ir.lines().any(|l| l.contains("load")),
             "{func} must read the returned aggregate's value:\n{ir}"
         );
+    }
+}
+
+/// Cross-object ABI interop against the host C compiler (c17<->gcc/clang in
+/// both directions at -O0 and -O2) for nested structs, mixed-class struct
+/// arrays, packed structs, narrow integer returns/params, and AAPCS64
+/// 5-member float unions (ARCH-1, X86-1, A64-1, TEST-2).
+#[test]
+fn codegen_cross_object_nested_packed_and_narrow_abi() {
+    let callee = r#"
+struct In { double d; long l; };
+struct ArrS { struct In a[1]; };
+struct Nest { float a; struct { float b; int c; } s; };
+struct __attribute__((packed)) Pk { char c; double d; };
+union U5 { float a, b, c, d, e; };
+
+signed char ret_sc(int x) { return (signed char)(x + 1); }
+unsigned short ret_us(int x) { return (unsigned short)(x + 1); }
+unsigned char ret_uc(unsigned x) { return (unsigned char)x; }
+int take_arr(struct ArrS s) { return (int)s.a[0].d * 1000 + (int)s.a[0].l; }
+int take_nest(struct Nest n) { return (int)n.a * 10000 + (int)n.s.b * 100 + n.s.c; }
+int take_pk(struct Pk p, int k) { return p.c * 1000000 + (int)p.d * 1000 + k; }
+int take_u5(union U5 u, int k) { return (int)u.a * 1000 + k; }
+"#;
+    let caller = r#"
+struct In { double d; long l; };
+struct ArrS { struct In a[1]; };
+struct Nest { float a; struct { float b; int c; } s; };
+struct __attribute__((packed)) Pk { char c; double d; };
+union U5 { float a, b, c, d, e; };
+
+signed char ret_sc(int x);
+unsigned short ret_us(int x);
+unsigned char ret_uc(unsigned x);
+int take_arr(struct ArrS s);
+int take_nest(struct Nest n);
+int take_pk(struct Pk p, int k);
+int take_u5(union U5 u, int k);
+
+int main(void) {
+    volatile int x = 0x1ff, y = 0x1ffff;
+    if ((double)ret_sc(x) != 0.0) return 1;
+    if ((double)ret_us(y) != 0.0) return 2;
+    if ((double)ret_sc(0x1fe) != -1.0) return 3;
+    if (ret_uc(0x100u) ? 1 : 0) return 4;
+    if (!ret_uc(0x101u)) return 5;
+    struct ArrS a = {{{3.0, 7}}};
+    if (take_arr(a) != 3007) return 6;
+    struct Nest n = {1.0f, {2.0f, 3}};
+    if (take_nest(n) != 10203) return 7;
+    struct Pk p = {1, 2.0};
+    if (take_pk(p, 7) != 1002007) return 8;
+    union U5 u; u.a = 3.0f;
+    if (take_u5(u, 7) != 3007) return 9;
+    return 0;
+}
+"#;
+    crate::common::interop_host("abi_nested_packed_narrow", callee, caller);
+    crate::common::interop_aarch64("abi_nested_packed_narrow_a64", callee, caller);
+}
+
+/// Differential oracle check against HOST_CC for spilled narrow values,
+/// unsigned->long double, TLS __int128, and spilled va_list* va_start (TEST-1).
+#[test]
+fn codegen_oracle_matches_host_cc_on_edge_cases() {
+    let src = r#"
+#include <stdio.h>
+#include <stdarg.h>
+
+_Thread_local __int128 t128 = 7;
+__attribute__((noinline)) void set128(__int128 v) { t128 = v; }
+__attribute__((noinline)) __int128 get128(void) { return t128; }
+__attribute__((noinline)) void sink(void) {}
+__attribute__((noinline)) double spill_sc(int a, int b, int c, int d, int e, int g, int h) {
+    signed char s1 = a, s2 = b, s3 = c, s4 = d, s5 = e, s6 = g, s7 = h;
+    sink();
+    return (double)s1 + s2 + s3 + s4 + s5 + s6 + s7;
+}
+__attribute__((noinline)) int ext(int x) { return x + 1; }
+__attribute__((noinline)) int va_spilled(va_list *p, int n, ...) {
+    int a=ext(n), b=ext(a), c=ext(b), d=ext(c), e=ext(d), f_=ext(e), g=ext(f_), h=ext(g);
+    va_start(*p, n); int y = va_arg(*p, int); va_end(*p);
+    return y + a + b + c + d + e + f_ + g + h;
+}
+int main(void) {
+    volatile unsigned u = 0xffffffffu;
+    volatile unsigned long long v = ~0ULL;
+    long double a = u, b = v;
+    set128(5);
+    va_list ap;
+    printf("%La %La %d %g %d\n", a, b, (int)get128(),
+           spill_sc(-100, -90, -98, -97, -96, -99, -98),
+           va_spilled(&ap, 1, 1000));
+    return 0;
+}
+"#;
+    for opt in ["-O0", "-O1", "-O2"] {
+        crate::common::assert_matches_host_cc("oracle_edge_cases", src, opt);
     }
 }

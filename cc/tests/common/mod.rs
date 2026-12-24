@@ -13,6 +13,7 @@ use plib::testing::run_test_base;
 use plib::tmp::NamedTempFile;
 use std::io::Write;
 use std::process::Command;
+use std::time::{Duration, Instant};
 
 // ============================================================================
 // Compile Matrix Configuration
@@ -100,9 +101,8 @@ fn compile_and_run_single(
         return -1;
     }
 
-    let run_output = Command::new(&exe_path)
-        .output()
-        .expect("failed to run executable");
+    let mut cmd = Command::new(&exe_path);
+    let run_output = run_cmd_with_timeout(&mut cmd, Duration::from_secs(60), name, config_name);
 
     let exit_code = run_output.status.code().unwrap_or(-1);
 
@@ -452,23 +452,131 @@ pub fn compile_with_host_cc(name: &str, c17_unit: &str, host_unit: &str) -> Opti
     Some(status)
 }
 
-/// Whether an aarch64 program built here can actually be run.
+/// Run a child command with a wall-clock timeout so an infinite-loop miscompile
+/// fails with a named error instead of hanging CI (TEST-6).
+fn run_cmd_with_timeout(
+    cmd: &mut Command,
+    timeout: Duration,
+    name: &str,
+    config_name: &str,
+) -> std::process::Output {
+    use std::process::Stdio;
+    let mut child = cmd
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("failed to spawn executable");
+    let start = Instant::now();
+    loop {
+        match child.try_wait().expect("try_wait failed") {
+            Some(_) => return child.wait_with_output().expect("wait_with_output failed"),
+            None if start.elapsed() >= timeout => {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!(
+                    "executable for '{}' [{}] timed out after {}s",
+                    name,
+                    config_name,
+                    timeout.as_secs()
+                );
+            }
+            None => std::thread::sleep(Duration::from_millis(5)),
+        }
+    }
+}
+
+/// Compile `src` with both the host reference compiler (`HOST_CC -O2`) and
+/// `c17` at `opt`, run both binaries, and assert identical exit status and
+/// stdout (TEST-1 differential oracle).
+pub fn assert_matches_host_cc(name: &str, src: &str, opt: &str) {
+    let work = work_dir(name);
+    let c_path = work.path().join(format!("{name}.c"));
+    std::fs::write(&c_path, src).expect("write oracle source");
+
+    let ref_exe = work.path().join("ref_exe");
+    let mut ref_cmd = Command::new(HOST_CC);
+    ref_cmd
+        .args(HOST_CC_BASELINE)
+        .args(["-O2", "-w", "-o"])
+        .arg(&ref_exe)
+        .arg(&c_path)
+        .arg("-lm");
+    let ref_build = ref_cmd.output().expect("run host compiler");
+    assert!(
+        ref_build.status.success(),
+        "{HOST_CC} failed to build oracle test {name}:\n{}",
+        String::from_utf8_lossy(&ref_build.stderr)
+    );
+    let ref_out = run_cmd_with_timeout(
+        &mut Command::new(&ref_exe),
+        Duration::from_secs(60),
+        name,
+        "host-cc",
+    );
+
+    let c17_exe = work.path().join("c17_exe");
+    let c17_build = run_test_base(
+        "c17",
+        &[
+            opt.to_string(),
+            "-w".to_string(),
+            "-o".to_string(),
+            c17_exe.to_string_lossy().to_string(),
+            c_path.to_string_lossy().to_string(),
+            "-lm".to_string(),
+        ],
+        &[],
+    );
+    assert!(
+        c17_build.status.success(),
+        "c17 {opt} failed to build oracle test {name}:\n{}",
+        String::from_utf8_lossy(&c17_build.stderr)
+    );
+    let c17_out = run_cmd_with_timeout(
+        &mut Command::new(&c17_exe),
+        Duration::from_secs(60),
+        name,
+        opt,
+    );
+
+    assert_eq!(
+        c17_out.status.code(),
+        ref_out.status.code(),
+        "exit status mismatch for {name} (c17 {opt} vs {HOST_CC} -O2)\nc17 stdout:\n{}\nref stdout:\n{}",
+        String::from_utf8_lossy(&c17_out.stdout),
+        String::from_utf8_lossy(&ref_out.stdout)
+    );
+    assert_eq!(
+        c17_out.stdout,
+        ref_out.stdout,
+        "stdout mismatch for {name} (c17 {opt} vs {HOST_CC} -O2)\nc17:\n{}\nref:\n{}",
+        String::from_utf8_lossy(&c17_out.stdout),
+        String::from_utf8_lossy(&ref_out.stdout)
+    );
+}
+
+/// Whether an aarch64 Linux program built here can actually be run.
 ///
-/// Needs a cross assembler/linker and a user-mode emulator. Both are present
-/// on the development machine; CI may not have them, so every caller skips
-/// rather than fails when this is false -- and says so, because a silent skip
-/// is how an unverified backend looks exactly like a verified one.
+/// Always true on a native `aarch64-linux` host (runs directly with `cc`, no
+/// qemu needed, TEST-5); otherwise cached probe for `aarch64-linux-gnu-gcc`
+/// and `qemu-aarch64-static`.
 pub fn aarch64_cross_available() -> bool {
-    ["aarch64-linux-gnu-gcc", "qemu-aarch64-static"]
-        .iter()
-        .all(|tool| {
-            Command::new("sh")
-                .arg("-c")
-                .arg(format!("command -v {tool} >/dev/null 2>&1"))
-                .status()
-                .map(|st| st.success())
-                .unwrap_or(false)
-        })
+    if cfg!(all(target_arch = "aarch64", target_os = "linux")) {
+        return true;
+    }
+    static AVAILABLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *AVAILABLE.get_or_init(|| {
+        ["aarch64-linux-gnu-gcc", "qemu-aarch64-static"]
+            .iter()
+            .all(|tool| {
+                Command::new("sh")
+                    .arg("-c")
+                    .arg(format!("command -v {tool} >/dev/null 2>&1"))
+                    .status()
+                    .map(|st| st.success())
+                    .unwrap_or(false)
+            })
+    })
 }
 
 /// The c17 options that compile for linux-aarch64 against the target's own C
@@ -533,7 +641,11 @@ pub fn compile_and_capture_aarch64(
     let asm_path = asm.path().to_string_lossy().to_string();
 
     let src = c_file.path().to_string_lossy().to_string();
-    let mut args = AARCH64_TARGET_ARGS.to_vec();
+    let mut args: Vec<&str> = if cfg!(all(target_arch = "aarch64", target_os = "linux")) {
+        Vec::new()
+    } else {
+        AARCH64_TARGET_ARGS.to_vec()
+    };
     args.extend_from_slice(opts);
     args.extend_from_slice(&["-S", "-o", &asm_path, &src]);
     let run = run_c17(&args);
@@ -547,7 +659,8 @@ pub fn compile_and_capture_aarch64(
 }
 
 /// Assemble/link the given aarch64 sources (`.c` or `.s`) with the cross
-/// toolchain and run the result under qemu, returning its exit status.
+/// toolchain (or native `cc` on aarch64 Linux) and run the result, returning
+/// its exit status.
 ///
 /// Mixing a c17-produced `.s` with a gcc-compiled `.c` is the point: that is
 /// the only way to test that c17 agrees with gcc about the ABI rather than
@@ -571,6 +684,30 @@ fn cross_link_and_capture(name: &str, inputs: &[&str], libs: &[&str]) -> std::pr
         .expect("failed to create temp file");
     let exe_path = exe.path().to_string_lossy().to_string();
 
+    if cfg!(all(target_arch = "aarch64", target_os = "linux")) {
+        let mut link = Command::new(HOST_CC);
+        link.args(HOST_CC_BASELINE)
+            .arg("-w")
+            .arg("-o")
+            .arg(&exe_path);
+        for input in inputs {
+            link.arg(input);
+        }
+        link.args(libs);
+        let linked = link.output().expect("failed to run native aarch64 linker");
+        assert!(
+            linked.status.success(),
+            "native aarch64 link of {name} failed:\n{}",
+            String::from_utf8_lossy(&linked.stderr)
+        );
+        return run_cmd_with_timeout(
+            &mut Command::new(&exe_path),
+            Duration::from_secs(60),
+            name,
+            "aarch64-native",
+        );
+    }
+
     let mut link = Command::new("aarch64-linux-gnu-gcc");
     link.arg("-static").arg("-w").arg("-o").arg(&exe_path);
     for input in inputs {
@@ -584,11 +721,10 @@ fn cross_link_and_capture(name: &str, inputs: &[&str], libs: &[&str]) -> std::pr
         String::from_utf8_lossy(&linked.stderr)
     );
 
-    Command::new("qemu-aarch64-static")
-        .env("QEMU_LD_PREFIX", "/usr/aarch64-linux-gnu")
-        .arg(&exe_path)
-        .output()
-        .expect("failed to run qemu-aarch64-static")
+    let mut cmd = Command::new("qemu-aarch64-static");
+    cmd.env("QEMU_LD_PREFIX", "/usr/aarch64-linux-gnu")
+        .arg(&exe_path);
+    run_cmd_with_timeout(&mut cmd, Duration::from_secs(60), name, "aarch64-qemu")
 }
 
 /// The host's own C compiler, the other half of every host interop test:
@@ -793,9 +929,8 @@ pub fn interop_aarch64(tag: &str, callee: &str, caller: &str) {
 /// — which is how a dozen missing constraint checks went unnoticed.
 ///
 /// Compiles with `-S` to a scratch file: that path runs the whole front end and
-/// passes both error checkpoints (after parsing and after linearization), while
-/// `--dump-ast` returns before linearization and would miss anything the
-/// linearizer diagnoses. There is no `-fsyntax-only`.
+/// passes all error checkpoints (parsing, statement constraint check, and
+/// linearization).
 pub fn compile_expect_error(name: &str, content: &str, expected: &str) {
     let stderr = compile_rejected(name, content);
     assert!(
@@ -839,6 +974,21 @@ pub fn compile_rejected_with(name: &str, content: &str, extra: &[&str]) -> Strin
         "'{}' should have been rejected but compiled cleanly.\nSource:\n{}\nstderr:\n{}",
         name,
         content,
+        stderr
+    );
+    // A compiler panic/ICE must never satisfy a negative rejection test (TEST-7).
+    assert!(
+        !stderr.contains("panicked at") && !stderr.contains("internal compiler error"),
+        "'{}' crashed the compiler instead of diagnosing an error:\n{}",
+        name,
+        stderr
+    );
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "'{}' exited with unexpected status {:?} instead of diagnostic exit 1:\n{}",
+        name,
+        output.status.code(),
         stderr
     );
     stderr

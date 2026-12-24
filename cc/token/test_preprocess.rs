@@ -1760,11 +1760,14 @@ fn test_paste_empty_arg() {
 #[test]
 fn test_paste_start_of_body() {
     // ## at the start of a macro body is a constraint violation per
-    // C99 6.10.3.3p1, but our preprocessor should handle it without
-    // panicking. Just verify it completes.
+    // C17 6.10.3.3p1 and must be diagnosed without panicking.
     let code = "#define BAD(x) ##x\nBAD(hello)";
-    let (_tokens, _idents) = preprocess_str(code);
-    // If we get here without panicking, the test passes.
+    let compiled = crate::test_compile::compile("paste_start.c", code, &[]);
+    assert!(
+        !compiled.success && compiled.stderr.contains("##"),
+        "expected diagnostic for leading ##, got:\n{}",
+        compiled.stderr
+    );
 }
 
 #[test]

@@ -9,8 +9,8 @@
 // x86-64 Code Generator
 // Converts IR to x86-64 assembly (AT&T syntax)
 //
-// Uses linear scan register allocation and System V AMD64 ABI; an `ms_abi`
-// function, and a call to one, use the Microsoft x64 convention (win64.rs).
+// Uses chordal graph-coloring register allocation and System V AMD64 ABI; an
+// `ms_abi` function, and a call to one, use the Microsoft x64 convention (win64.rs).
 //
 
 use crate::arch::codegen::SelectOperands;

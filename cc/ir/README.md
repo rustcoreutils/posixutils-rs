@@ -581,11 +581,13 @@ The optimizer, from `-O1` up, runs:
 - `inline`, then `memexpand`;
 - the passes in `opt::PASSES` to a fixed point: `constglobal`, `memexpand`,
   `loadfwd`, `vrp`, `ifconv`, `objsize`, `sccp`, `instcombine`,
-  `libcall_fold`, `copyprop`, `dse`, `dce`, `simplify_cfg`. This runs for at
-  most `MAX_ITERATIONS` rounds; if `objsize` then has an `object_size` left
-  whose object is unknown, it answers it as unknown and the passes run to a
-  fixed point again;
-- then `mem2reg`.
+  `libcall_fold`, `copyprop`, `devirt`, `dse`, `dce`, `simplify_cfg`. This
+  runs for at most `MAX_ITERATIONS` rounds. Deferred builtins (`objsize` and
+  `sccp`'s `__builtin_constant_p`) settle only positively (`Settle::Known`)
+  inside the loop; once the loop converges, remaining unknown `objsize` calls
+  and then remaining non-constant `__builtin_constant_p` calls settle via
+  `Settle::Everything`, each followed by a fixpoint rerun;
+- then `mem2reg` (for emitted functions).
 
 The order inside the loop matters, and `PASSES` gives the reason for each
 pass's place beside it. If a function is still changing when the rounds run
@@ -617,7 +619,7 @@ after that, because merging would undo the splitting the copies depend on. See
 |------|---------|
 | `inline.rs` | Inlines at the call site by callee size: always below a small threshold, larger ones with an `inline` hint, under a per-caller growth cap. `always_inline` callees are inlined at every level. A callee that `alloca`s is bracketed with `stacksave`/`stackrestore`. Afterwards it deletes `static` functions with no callers left |
 | `memexpand.rs` | A `memcpy`, `memset` or `memmove` of a small constant length becomes integer loads and stores, at every level. It also owns the chunking and size limit that the linearizer's aggregate copies use |
-| `constglobal.rs` | A load of a `const` global, by name or through its address, becomes its initializer, and a one-byte load at a constant offset into a string literal or `const` `char` array (`strdata`) becomes the byte. Needs no alias or escape analysis, because modifying a `const`-defined object is undefined behaviour (C17 6.7.3p6) |
+| `constglobal.rs` | A load of a `const` global scalar, `const` aggregate member/element, or byte of a string literal / `const` `char` array (`strdata`) becomes its constant value. Needs no alias or escape analysis, because modifying a `const`-defined object is undefined behaviour (C17 6.7.3p6) |
 | `loadfwd.rs` | Store-to-load forwarding and redundant-load elimination, across blocks, using `memloc`/`escape`/`effects`. Also `MemOracle`: the value a location holds just before an instruction, as a pseudo or, for one byte, a constant |
 | `vrp.rs` | Value-range propagation over `range.rs` intervals, on the `dataflow` solver. Unlike `sccp`, it attaches facts to CFG *edges*: `var <= 0` being false gives `var >= 1` on that edge. It runs before `ifconv`, which would otherwise collapse the diamond the fact hangs on |
 | `ifconv.rs` | Turns a short-circuit `&&`/`\|\|` diamond into a `sel` when the arm is safe to speculate (no memory access, call or trap). This puts the two comparisons in one block, where `instcombine` can relate them |
@@ -705,8 +707,9 @@ because that is the part an index cannot show.
   Static Single Assignment Form", *SAS* 1999: sequentializing parallel copies,
   and Method I for a φ reached along an edge that cannot be split
   (`lower.rs`).
-- M. Poletto, V. Sarkar, "Linear Scan Register Allocation", *TOPLAS* 21(5),
-  1999: the allocators in `arch/*/regalloc.rs`. The register-constraint
+- S. Hack, D. Grund, G. Goos, "Register Allocation for Programs in SSA-Form",
+  *CC* 2006 / chordal graph colouring with Belady eviction: the allocators in
+  `arch/regalloc.rs` and `arch/*/regalloc.rs`. The register-constraint
   handling follows LLVM's approach.
 - R. L. Smith, "Algorithm 116: Complex Division", *CACM* 5(8), 1962: the
   linearizer's `_Complex` division, and its truncating integer form, which

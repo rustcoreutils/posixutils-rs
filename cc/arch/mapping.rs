@@ -2647,6 +2647,7 @@ mod tests {
         let mut module = Module::default();
 
         run_mapping(&mut module, &types, &target);
+        assert!(module.functions.is_empty());
     }
 
     #[test]
@@ -2657,8 +2658,15 @@ mod tests {
         let mut module = Module::default();
         module.add_function(make_test_func(&types));
         module.add_function(make_test_func(&types));
+        let before = module.display(&types).to_string();
 
         run_mapping(&mut module, &types, &target);
+        assert_eq!(module.functions.len(), 2);
+        assert_eq!(
+            module.display(&types).to_string(),
+            before,
+            "legal 32-bit ops should pass through run_mapping unchanged"
+        );
     }
 
     #[test]
@@ -2670,7 +2678,10 @@ mod tests {
         module.add_function(make_test_func(&types));
 
         run_mapping(&mut module, &types, &target);
+        let after_first = module.display(&types).to_string();
         run_mapping(&mut module, &types, &target);
+        let after_second = module.display(&types).to_string();
+        assert_eq!(after_first, after_second, "run_mapping must be idempotent");
     }
 
     #[test]
@@ -2687,7 +2698,14 @@ mod tests {
             let types = TypeTable::new(target);
             let mut module = Module::default();
             module.add_function(make_test_func(&types));
+            let before = module.display(&types).to_string();
             run_mapping(&mut module, &types, target);
+            assert_eq!(module.functions.len(), 1, "{target:?}");
+            assert_eq!(
+                module.display(&types).to_string(),
+                before,
+                "legal ops changed unexpectedly on {target:?}"
+            );
         }
     }
 

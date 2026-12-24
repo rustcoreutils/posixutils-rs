@@ -9,7 +9,7 @@
 // AArch64 Code Generator
 // Converts IR to AArch64 assembly
 //
-// Uses linear scan register allocation and AAPCS64 calling convention.
+// Uses chordal graph-coloring register allocation and AAPCS64 calling convention.
 //
 // Stack Pointer Policy: All stack variable accesses use the frame pointer (X29/FP)
 // rather than the stack pointer (SP). This is required for alloca support, since

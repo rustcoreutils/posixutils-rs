@@ -1688,11 +1688,11 @@ fn add_inlined_locals(ctx: &mut InlineContext, callee: &Function) {
     }
 }
 
-// Block Reordering (for correct liveness analysis in regalloc)
+// Block Reordering (layout heuristic after splicing an inlined body)
 
-/// Reorder blocks in control flow (topological) order.
-/// This is critical for the linear scan register allocator, which assumes
-/// blocks are in execution order when computing live intervals.
+/// Reorder blocks of a function that received an inlined body in BFS order
+/// from `func.entry` so spliced callee blocks stay contiguous with the call
+/// site and `blocks[0].id == func.entry`.
 fn reorder_blocks_topologically(func: &mut Function) {
     if func.blocks.is_empty() {
         return;

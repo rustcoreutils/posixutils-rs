@@ -16,14 +16,6 @@ keeping one here reads as a backlog item nobody is picking up.
 What exists, and why the pass order is what it is, is in
 [ir/README.md](ir/README.md). This section is only what is not built.
 
-### Fold loads from `const` aggregates
-
-`ir/constglobal.rs` folds a load of a `const` scalar global into its
-initializer, but skips every aggregate initializer, so
-`static const int a[3] = {7,8,9}; ... a[1]` and a member of a `const` struct
-are still loaded at `-O2`. Done is the load's offset and width matched against
-the element or member list, under the same refusals the scalar case applies.
-
 ### A float lattice for `sccp`
 
 `ir/sccp.rs` tracks only integer constants (`Val::Const(i128)`), so a float

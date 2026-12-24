@@ -621,17 +621,20 @@ mod tests {
     fn test_get_abi_factory() {
         use crate::target::{Arch, Os, Target};
 
-        // x86-64 should get SysV ABI
+        // x86-64 should get SysV ABI (MEMORY class is by-value on stack, not by-ref)
         let x86_target = Target::new(Arch::X86_64, Os::Linux);
-        let _x86_abi = get_abi(&x86_target);
+        let x86_abi = get_abi(&x86_target);
+        assert!(!x86_abi.indirect_param_is_reference());
 
-        // AArch64 Linux should get AAPCS64
+        // AArch64 Linux should get AAPCS64 (large aggregates passed by reference)
         let aarch64_target = Target::new(Arch::Aarch64, Os::Linux);
-        let _aarch64_abi = get_abi(&aarch64_target);
+        let aarch64_abi = get_abi(&aarch64_target);
+        assert!(aarch64_abi.indirect_param_is_reference());
 
         // AArch64 macOS also gets AAPCS64
         let darwin_target = Target::new(Arch::Aarch64, Os::MacOS);
-        let _darwin_abi = get_abi(&darwin_target);
+        let darwin_abi = get_abi(&darwin_target);
+        assert!(darwin_abi.indirect_param_is_reference());
     }
 
     /// The register aggregates: all-SSE, any two eightbytes, an HFA.

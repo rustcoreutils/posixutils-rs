@@ -1920,8 +1920,12 @@ static int t_c99_wide_bitfield_arithmetic_at_declared_width(void) {
        0x100 would have been too small to overflow and proved nothing. */
     if (((a.u33 * a.u33) * a.u33) != 0) return 14;
 
-    /* A plain operand contributes no width, so the field's still governs. */
-    if ((c.u40 * 1ULL) != 0x100) return 15;
+    /* Mixing a wide bit-field with a plain integer promotes to the full
+       underlying integer type (matching gcc: 0xFFFFFFFFFF + 1ULL does not
+       wrap modulo 2^40, whereas two bit-fields wrap at their wider width). */
+    { struct s m; m.u40 = 0xFFFFFFFFFFULL;
+      if ((m.u40 + 1ULL) != 0x10000000000ULL) return 15;
+      if ((a.u40 * 0x100000ULL) != 0x10000000000ULL) return 24; }
 
     /* A signed wide field keeps its sign. */
     if (!(c.s40 < 0)) return 16;

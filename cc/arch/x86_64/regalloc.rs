@@ -216,10 +216,9 @@ impl Reg {
         &[Reg::Rdi, Reg::Rsi, Reg::Rdx, Reg::Rcx, Reg::R8, Reg::R9]
     }
 
-    /// All allocatable registers (excluding RSP, RBP, R10, R11)
-    /// R10 and R11 are reserved as scratch registers for codegen operations.
-    /// Codegen MUST use only R10/R11 for temporaries to avoid clobbering
-    /// live values assigned by the register allocator.
+    /// All allocatable GP registers (excluding RSP and RBP).
+    /// R10 and R11 are allocatable for values whose live ranges do not cross
+    /// instructions that clobber scratch registers (`insn_clobbers_r10_r11`).
     ///
     /// Note: Rax, Rdx, and Rcx are allocatable but have constraints:
     /// - Rax/Rdx: Clobbered by division instructions
@@ -1473,7 +1472,7 @@ impl RegAlloc {
         if win64 {
             self.win64_xmm_saves = self.win64_xmm_to_save(func);
         }
-        if cfg!(debug_assertions) {
+        if crate::arch::regalloc::verify_enabled() {
             self.verify(func, &constraint_points, &call_positions);
         }
 

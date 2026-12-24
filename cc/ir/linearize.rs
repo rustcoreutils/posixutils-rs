@@ -118,6 +118,21 @@ pub(crate) enum LocalBinding {
     ExtentsOnly,
 }
 
+/// One contiguous run of array dimensions inside a variably modified type,
+/// starting at `start_depth` index/dereference steps from the variable itself.
+///
+/// For `int a[n][m]`, there is one group at `start_depth = 0` (`[n, m]`, `int`).
+/// For `int (**p)[n]`, there is one group at `start_depth = 2` (`[n]`, `int`).
+/// For `int (*p[f(2)])[f(3)]`, there are two groups:
+/// - `start_depth = 0`: `[f(2)]`, `int (*)[f(3)]`
+/// - `start_depth = 2`: `[f(3)]`, `int`
+#[derive(Clone)]
+pub(crate) struct VmArrayGroup {
+    pub(crate) start_depth: isize,
+    pub(crate) dims: Vec<VmDim>,
+    pub(crate) elem_type: TypeId,
+}
+
 /// Information about a local variable
 #[derive(Clone)]
 pub(crate) struct LocalVarInfo {
@@ -130,24 +145,10 @@ pub(crate) struct LocalVarInfo {
     pub(crate) vla_size_sym: Option<PseudoId>,
     /// For VLAs: the element type (for sizeof computation)
     pub(crate) vla_elem_type: Option<TypeId>,
-    /// For a VLA: its outermost extent, the one `vm_row_dims` leaves out.
-    /// `typeof(v)` names every extent of `v`'s type, this one included.
-    pub(crate) vla_outer_extent: Option<VmDim>,
-    /// Extents of this object's *element* type, outermost first: what one
-    /// index step leaves behind. Empty unless the element type is variably
-    /// modified.
-    ///
-    /// For a local `int b[n][m][k]` this is `[m, k]`; for a parameter
-    /// `int a[n][m]` (adjusted to `int (*a)[m]`) and for the `int (*a)[m]`
-    /// spelling alike it is `[m]`, which is why both index identically.
-    /// Indexing at depth `d` needs `product(vm_row_dims[d..]) *
-    /// sizeof(vla_elem_type)` -- a variably-modified type reports a
-    /// compile-time size of 0, so without this every such stride would be 0.
-    pub(crate) vm_row_dims: Vec<VmDim>,
-    /// Number of outer `Pointer` layers before the variably modified array
-    /// for a pointer-to-VLA local or parameter (`0` for a VLA object itself,
-    /// `1` for `int (*p)[n]`, `2` for `int (**p)[n]`, ...).
-    pub(crate) vm_ptr_depth: isize,
+    /// Contiguous array dimension groups along this object's variably modified
+    /// type chain (outermost first), each tagged with the index/dereference
+    /// depth at which that array group begins.
+    pub(crate) vm_groups: Vec<VmArrayGroup>,
 }
 
 impl LocalVarInfo {
@@ -158,9 +159,7 @@ impl LocalVarInfo {
             typ,
             vla_size_sym: None,
             vla_elem_type: None,
-            vla_outer_extent: None,
-            vm_row_dims: vec![],
-            vm_ptr_depth: 0,
+            vm_groups: vec![],
         }
     }
 
@@ -3819,78 +3818,125 @@ impl<'a> Linearizer<'a> {
         self.emit_const(i128::from(elem_size.get()), self.types.long_id)
     }
 
-    /// Record the extents of a variably-modified `array_type`, evaluating each
-    /// run-time one into a hidden local so it survives SSA.
+    /// Count all `ArrayExtent::Variable` array levels reachable along `typ`'s
+    /// alternating `Array`/`Pointer` chain.
+    fn total_vm_variable_levels(&self, mut cur: TypeId) -> usize {
+        let mut total = 0;
+        loop {
+            match self.types.kind(cur) {
+                TypeKind::Array => {
+                    if self.types.array_extent(cur) == ArrayExtent::Variable {
+                        total += 1;
+                    }
+                    let Some(next) = self.types.base_type(cur) else {
+                        break;
+                    };
+                    cur = next;
+                }
+                TypeKind::Pointer => {
+                    let Some(next) = self.types.base_type(cur) else {
+                        break;
+                    };
+                    cur = next;
+                }
+                _ => break,
+            }
+        }
+        total
+    }
+
+    /// Record all contiguous array dimension groups along a variably modified
+    /// type `typ`, evaluating every run-time size expression in `vm_exprs`
+    /// outermost-first into hidden locals so they survive SSA.
     ///
-    /// Returns the extents outermost-first, one per array level, together with
-    /// the innermost non-array element type. `vm_exprs` supplies a size
-    /// expression for each level whose extent is not a constant, in order, so
-    /// `int a[n][4][m]` consumes `n` then `m`.
-    ///
-    /// Both a local VLA declaration and a variably-modified parameter go
-    /// through here; keeping one implementation is the point, since the
-    /// original defect was a second path that never recorded extents at all.
-    pub(crate) fn record_vm_extents(
+    /// Handles both plain VLAs (`int a[n][m]`), multi-level pointers to VLAs
+    /// (`int (**p)[n]`), and nested combinations such as arrays of pointers to
+    /// VLAs (`int (*p[f(2)])[f(3)]`).
+    pub(crate) fn record_vm_groups(
         &mut self,
-        array_type: TypeId,
+        typ: TypeId,
         vm_exprs: &[Expr],
         name: &str,
-    ) -> (Vec<VmDim>, TypeId) {
+    ) -> Vec<VmArrayGroup> {
         let ulong_type = self.types.ulong_id;
-        let mut dims: Vec<VmDim> = Vec::new();
+        let mut groups: Vec<VmArrayGroup> = Vec::new();
         let mut exprs = vm_exprs.iter();
-        let mut elem_type = array_type;
-        // Should a variable level outnumber the expressions, the ones given
-        // belong to the innermost levels, which are the ones a stride needs.
+        let mut cur = typ;
+        let mut depth: isize = 0;
+        let mut dim_idx: usize = 0;
+
+        // Should variable levels outnumber the expressions supplied, the ones
+        // given belong to the innermost levels.
         let mut unsupplied = self
-            .types
-            .variable_array_levels(array_type)
+            .total_vm_variable_levels(typ)
             .saturating_sub(vm_exprs.len());
 
-        while self.types.kind(elem_type) == TypeKind::Array {
-            let level = elem_type;
-            elem_type = self.types.base_type(level).unwrap_or(self.types.int_id);
+        loop {
+            while self.types.kind(cur) == TypeKind::Pointer {
+                let Some(next) = self.types.base_type(cur) else {
+                    return groups;
+                };
+                cur = next;
+                depth += 1;
+            }
+            if self.types.kind(cur) != TypeKind::Array {
+                break;
+            }
 
-            let size_expr = match self.types.array_extent(level) {
-                ArrayExtent::Known(n) => {
-                    dims.push(VmDim::Const(n));
+            let start_depth = depth;
+            let mut dims: Vec<VmDim> = Vec::new();
+            while self.types.kind(cur) == TypeKind::Array {
+                let level = cur;
+                cur = self.types.base_type(level).unwrap_or(self.types.int_id);
+                depth += 1;
+
+                let size_expr = match self.types.array_extent(level) {
+                    ArrayExtent::Known(n) => {
+                        dims.push(VmDim::Const(n));
+                        continue;
+                    }
+                    // The `[]` of `int (*p)[][m]`: nothing to evaluate and
+                    // nothing measurable; the entry keeps every later level at
+                    // its own index.
+                    ArrayExtent::Unknown => None,
+                    ArrayExtent::Variable if unsupplied > 0 => {
+                        unsupplied -= 1;
+                        None
+                    }
+                    ArrayExtent::Variable => exprs.next(),
+                };
+                let Some(size_expr) = size_expr else {
+                    dims.push(VmDim::Const(0));
                     continue;
-                }
-                // The `[]` of `int (*p)[][m]`: nothing to evaluate and
-                // nothing measurable; the entry keeps every later level at
-                // its own index.
-                ArrayExtent::Unknown => None,
-                ArrayExtent::Variable if unsupplied > 0 => {
-                    unsupplied -= 1;
-                    None
-                }
-                ArrayExtent::Variable => exprs.next(),
-            };
-            let Some(size_expr) = size_expr else {
-                dims.push(VmDim::Const(0));
-                continue;
-            };
+                };
 
-            let dim_size = self.linearize_expr(size_expr);
+                let dim_size = self.linearize_expr(size_expr);
 
-            let dim_sym_id = self.alloc_pseudo();
-            let dim_var_name = format!("__vla_dim{}_{}.{}", dims.len(), name, dim_sym_id.0);
-            self.synthetic_local(dim_sym_id, dim_var_name, ulong_type, self.current_bb, None);
+                let dim_sym_id = self.alloc_pseudo();
+                let dim_var_name = format!("__vla_dim{}_{}.{}", dim_idx, name, dim_sym_id.0);
+                dim_idx += 1;
+                self.synthetic_local(dim_sym_id, dim_var_name, ulong_type, self.current_bb, None);
 
-            // Widen to 64-bit before storing.
-            let dim_expr_typ = size_expr.typ.unwrap_or(self.types.int_id);
-            let dim_size = self.emit_convert(dim_size, dim_expr_typ, ulong_type);
-            self.emit(Instruction::store(
-                dim_size,
-                dim_sym_id,
-                0,
-                ulong_type,
-                Bits::new(64),
-            ));
-            dims.push(VmDim::Sym(dim_sym_id));
+                // Widen to 64-bit before storing.
+                let dim_expr_typ = size_expr.typ.unwrap_or(self.types.int_id);
+                let dim_size = self.emit_convert(dim_size, dim_expr_typ, ulong_type);
+                self.emit(Instruction::store(
+                    dim_size,
+                    dim_sym_id,
+                    0,
+                    ulong_type,
+                    Bits::new(64),
+                ));
+                dims.push(VmDim::Sym(dim_sym_id));
+            }
+            groups.push(VmArrayGroup {
+                start_depth,
+                dims,
+                elem_type: cur,
+            });
         }
 
-        (dims, elem_type)
+        groups
     }
 
     /// The product of `dims`, evaluated at run time.
@@ -4296,11 +4342,11 @@ impl<'a> Linearizer<'a> {
         let (symbol_id, depth) = ptr_expr.vm_index_base(self.types, &|sym| {
             self.locals
                 .get(&sym)
-                .is_some_and(|info| info.vla_elem_type.is_some())
+                .is_some_and(|info| !info.vm_groups.is_empty())
         })?;
         let info = self.locals.get(&symbol_id)?;
-        let elem = info.vla_elem_type?;
-        let dims = Self::vm_dims_at(info, depth + 1)?;
+        let (dims, elem) = Self::vm_dims_at(info, depth + 1)?;
+        let dims = dims.to_vec();
         self.vm_extent_size(&dims, elem)
     }
 
@@ -4329,39 +4375,30 @@ impl<'a> Linearizer<'a> {
         let (symbol_id, depth) = expr.vm_index_base(self.types, &|sym| {
             self.locals
                 .get(&sym)
-                .is_some_and(|info| info.vla_elem_type.is_some())
+                .is_some_and(|info| !info.vm_groups.is_empty())
         })?;
         let info = self.locals.get(&symbol_id)?;
-        let elem = info.vla_elem_type?;
         let mut ptr_layers = 0isize;
         let mut cur = self.expr_type(expr);
         while self.types.kind(cur) == TypeKind::Pointer {
             cur = self.types.base_type(cur)?;
             ptr_layers += 1;
         }
-        let dims = Self::vm_dims_at(info, depth + ptr_layers)?;
-        Some((dims, elem))
+        let (dims, elem) = Self::vm_dims_at(info, depth + ptr_layers)?;
+        Some((dims.to_vec(), elem))
     }
 
-    /// The extents of the object `level` index steps into the local `info`
-    /// describes. For a pointer-to-VLA with `vm_ptr_depth` outer pointer
-    /// layers, the VLA begins at `level == vm_ptr_depth`, so fewer steps
-    /// still denote a pointer whose stride is `sizeof(void *)`. For a VLA
-    /// local (`vm_ptr_depth == 0`), step 0 adds back `vla_outer_extent` and
-    /// step `l >= 1` takes `vm_row_dims[l - 1..]`.
-    fn vm_dims_at(info: &LocalVarInfo, level: isize) -> Option<Vec<VmDim>> {
-        if info.vm_ptr_depth > 0 {
-            let array_step = usize::try_from(level - info.vm_ptr_depth).ok()?;
-            return info.vm_row_dims.get(array_step..).map(<[VmDim]>::to_vec);
+    /// The extents and innermost element type of the array group starting at
+    /// or spanning `level` index/dereference steps into the local `info`.
+    fn vm_dims_at(info: &LocalVarInfo, level: isize) -> Option<(&[VmDim], TypeId)> {
+        for group in &info.vm_groups {
+            if let Ok(off) = usize::try_from(level - group.start_depth) {
+                if off < group.dims.len() {
+                    return Some((&group.dims[off..], group.elem_type));
+                }
+            }
         }
-        match usize::try_from(level).ok()? {
-            0 => Some(
-                std::iter::once(info.vla_outer_extent?)
-                    .chain(info.vm_row_dims.iter().copied())
-                    .collect(),
-            ),
-            l => info.vm_row_dims.get(l - 1..).map(<[VmDim]>::to_vec),
-        }
+        None
     }
 
     /// Whether `sizeof` evaluates `inner`: C17 6.5.3.4p2 evaluates an
@@ -7634,9 +7671,11 @@ impl<'a> Linearizer<'a> {
                 // expression is linearized exactly once however many times the
                 // product reads it back.
                 if crate::parse::ast::sizeof_type_is_runtime(self.types, *typ, dims) {
-                    let (extents, elem) = self.record_vm_extents(*typ, dims, "sizeof");
-                    if let Some(size) = self.vm_extent_size(&extents, elem) {
-                        return size;
+                    let groups = self.record_vm_groups(*typ, dims, "sizeof");
+                    if let Some(outer) = groups.first().filter(|g| g.start_depth == 0) {
+                        if let Some(size) = self.vm_extent_size(&outer.dims, outer.elem_type) {
+                            return size;
+                        }
                     }
                 }
 

@@ -1637,3 +1637,51 @@ int main(void) {
 "#;
     compile_and_run_everywhere("vla_pointer_to_pointer_extents", code);
 }
+
+/// Nested variably modified declarators mixing array and pointer layers
+/// (`int (*p[f(2)])[f(3)]`, `int (*a[3])[f(4)]`) must evaluate all runtime
+/// extents in declaration order and preserve inner extents across dereferences.
+#[test]
+fn c99_vla_array_of_pointers_to_vla() {
+    let code = r#"
+#include <stddef.h>
+
+static int side_effects;
+__attribute__((noinline)) static int next_dim(int x) {
+    side_effects += x;
+    return x;
+}
+
+__attribute__((noinline)) static int test_vla_of_ptr_to_vla(void) {
+    side_effects = 0;
+    int (*p[next_dim(2)])[next_dim(3)];
+    if (side_effects != 5) return 1;
+    if (sizeof p != sizeof(int (*[2])[3])) return 2;
+    if (sizeof **p != sizeof(int[3])) return 3;
+    if ((char *)(p + 1) - (char *)p != (ptrdiff_t)sizeof(void *)) return 4;
+    int row[3] = {10, 20, 30};
+    p[0] = &row;
+    if ((char *)(*p + 1) - (char *)(*p) != (ptrdiff_t)sizeof(int[3])) return 5;
+    if ((**p)[2] != 30) return 6;
+    return 0;
+}
+
+__attribute__((noinline)) static int test_fixed_array_of_ptr_to_vla(void) {
+    side_effects = 0;
+    int row[4] = {1, 2, 3, 4};
+    int (*a[3])[next_dim(4)] = { &row };
+    if (side_effects != 4) return 1;
+    if (sizeof a != 3 * sizeof(void *)) return 2;
+    if (sizeof **a != sizeof(int[4])) return 3;
+    if ((**a)[3] != 4) return 4;
+    return 0;
+}
+
+int main(void) {
+    if (test_vla_of_ptr_to_vla() != 0) return 1;
+    if (test_fixed_array_of_ptr_to_vla() != 0) return 2;
+    return 0;
+}
+"#;
+    compile_and_run_everywhere("vla_array_of_pointers_to_vla", code);
+}

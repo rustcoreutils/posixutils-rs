@@ -349,18 +349,12 @@ impl<'a> super::linearize::Linearizer<'a> {
                 // object declared `int (*p)[n]` is below; asking only an
                 // array typedef left `typedef int (*P)[n]; P p;` with no
                 // extents, and `p + 1` a step of 0.
-                let vm_type = match self.types.kind(typ) {
-                    TypeKind::Array => Some(typ),
-                    TypeKind::Pointer => self.types.base_type(typ),
-                    _ => None,
-                };
-                if let Some(vm_type) = vm_type.filter(|_| !declarator.vla_sizes.is_empty()) {
+                if !declarator.vla_sizes.is_empty() {
                     let name = self.symbol_name(declarator.symbol);
-                    let (dims, _elem) =
-                        self.record_vm_extents(vm_type, &declarator.vla_sizes, &name);
+                    let groups = self.record_vm_groups(typ, &declarator.vla_sizes, &name);
                     // Keep only the extents that were *variable*.
                     //
-                    // `record_vm_extents` reports one entry per array level,
+                    // `record_vm_groups` reports one entry per array level,
                     // constant levels included, but the parser mints an
                     // `ExprKind::VmTypedefExtent(sym, k)` per *size
                     // expression* -- one per variable level, since a constant
@@ -375,8 +369,9 @@ impl<'a> super::linearize::Linearizer<'a> {
                     // Filtering here rather than widening the index keeps the
                     // meaning the parser already gives it: the k-th variable
                     // extent of this typedef.
-                    let variable: Vec<VmDim> = dims
+                    let variable: Vec<VmDim> = groups
                         .into_iter()
+                        .flat_map(|g| g.dims)
                         .filter(|d| matches!(d, VmDim::Sym(_)))
                         .collect();
                     self.vm_typedef_dims.insert(declarator.symbol, variable);
@@ -460,7 +455,10 @@ impl<'a> super::linearize::Linearizer<'a> {
             // belong to the *pointee*, and `p` is an ordinary pointer, sized
             // at compile time and initializable like any other. Only a
             // declarator that is itself the array is allocated here.
-            if !declarator.vla_sizes.is_empty() && self.types.kind(typ) == TypeKind::Array {
+            if !declarator.vla_sizes.is_empty()
+                && self.types.kind(typ) == TypeKind::Array
+                && self.types.variable_array_levels(typ) > 0
+            {
                 self.linearize_vla_decl(declarator);
                 self.register_cleanup(declarator);
                 continue;
@@ -586,24 +584,12 @@ impl<'a> super::linearize::Linearizer<'a> {
         if vla_sizes.is_empty() {
             return;
         }
-        let mut ptr_depth = 0isize;
-        let mut target = typ;
-        while self.types.kind(target) == TypeKind::Pointer {
-            let Some(next) = self.types.base_type(target) else {
-                return;
-            };
-            target = next;
-            ptr_depth += 1;
-        }
-        if ptr_depth == 0 || self.types.kind(target) != TypeKind::Array {
-            return;
-        }
         let name = self.symbol_name(symbol);
-        let (dims, elem_type) = self.record_vm_extents(target, vla_sizes, &name);
-        if let Some(info) = self.locals.get_mut(&symbol) {
-            info.vm_row_dims = dims;
-            info.vla_elem_type = Some(elem_type);
-            info.vm_ptr_depth = ptr_depth;
+        let groups = self.record_vm_groups(typ, vla_sizes, &name);
+        if !groups.is_empty() {
+            if let Some(info) = self.locals.get_mut(&symbol) {
+                info.vm_groups = groups;
+            }
         }
     }
 
@@ -645,7 +631,12 @@ impl<'a> super::linearize::Linearizer<'a> {
         // product of extents serve both the total element count and any row
         // size computed later.
         let decl_name = self.symbol_name(declarator.symbol);
-        let (dims, elem_type) = self.record_vm_extents(typ, &declarator.vla_sizes, &decl_name);
+        let groups = self.record_vm_groups(typ, &declarator.vla_sizes, &decl_name);
+        let (dims, elem_type) = groups
+            .first()
+            .filter(|g| g.start_depth == 0)
+            .map(|g| (g.dims.as_slice(), g.elem_type))
+            .unwrap_or((&[], self.types.int_id));
 
         let elem_size = self.types.byte_size(elem_type).to_i64();
 
@@ -654,7 +645,7 @@ impl<'a> super::linearize::Linearizer<'a> {
         // falls back on is unreachable -- but a compiler that answers "one
         // element" beats one that panics.
         let num_elements = self
-            .vm_extent_product(&dims)
+            .vm_extent_product(dims)
             .unwrap_or_else(|| self.emit_const(1, ulong_type));
 
         // Create a hidden local variable to store the total number of elements
@@ -732,11 +723,8 @@ impl<'a> super::linearize::Linearizer<'a> {
             declarator.symbol,
             LocalVarInfo {
                 vla_size_sym: Some(size_sym_id),
-                vla_outer_extent: dims.first().copied(),
                 vla_elem_type: Some(elem_type),
-                // One index step consumes the outermost extent, so what a row
-                // still spans is everything after it.
-                vm_row_dims: dims[1..].to_vec(),
+                vm_groups: groups,
                 ..LocalVarInfo::new(
                     LocalBinding::Frame {
                         sym: sym_id,

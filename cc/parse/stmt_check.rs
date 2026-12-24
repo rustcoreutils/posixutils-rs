@@ -419,9 +419,12 @@ impl StmtChecker<'_> {
             for e in &d.vla_sizes {
                 self.check_expr(e);
             }
-            // C99 6.7.8: VLAs cannot have initializers.
+            // C99 6.7.8 / C17 6.7.9p3: VLAs cannot have initializers, whereas a
+            // fixed-size array of pointers to a VLA (e.g. `int (*a[3])[n] = ...`)
+            // is variably modified rather than a VLA itself and may be initialized.
             if !d.vla_sizes.is_empty()
                 && self.types.kind(d.typ) == TypeKind::Array
+                && self.types.variable_array_levels(d.typ) > 0
                 && d.init.is_some()
             {
                 error(d.pos, "variable length arrays cannot have initializers");

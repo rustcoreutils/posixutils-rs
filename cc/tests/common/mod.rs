@@ -299,8 +299,12 @@ pub fn compile_and_run_everywhere(name: &str, src: &str) {
     for opt in ["-O0", "-O2"] {
         let level = vec![opt.to_string()];
         assert_eq!(compile_and_run(name, src, &level), 0, "{name} at {opt}");
-        if let Some(code) = compile_and_run_aarch64(name, src, opt) {
-            assert_eq!(code, 0, "{name} on aarch64 at {opt}");
+        // On native aarch64-linux, `compile_and_run` already ran the host
+        // aarch64 binary at `opt`; only run the cross path on other hosts.
+        if !cfg!(all(target_arch = "aarch64", target_os = "linux")) {
+            if let Some(code) = compile_and_run_aarch64(name, src, opt) {
+                assert_eq!(code, 0, "{name} on aarch64 at {opt}");
+            }
         }
     }
 }
@@ -461,11 +465,21 @@ fn run_cmd_with_timeout(
     config_name: &str,
 ) -> std::process::Output {
     use std::process::Stdio;
-    let mut child = cmd
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("failed to spawn executable");
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+    // Retry briefly on ETXTBSY (parallel tests racing with linker fd close).
+    let mut child = {
+        let mut attempt = 0;
+        loop {
+            match cmd.spawn() {
+                Ok(c) => break c,
+                Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy && attempt < 10 => {
+                    attempt += 1;
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(e) => panic!("failed to spawn executable: {e:?}"),
+            }
+        }
+    };
     let start = Instant::now();
     loop {
         match child.try_wait().expect("try_wait failed") {
@@ -555,15 +569,13 @@ pub fn assert_matches_host_cc(name: &str, src: &str, opt: &str) {
     );
 }
 
-/// Whether an aarch64 Linux program built here can actually be run.
+/// Whether the aarch64 Linux cross-compilation toolchain
+/// (`aarch64-linux-gnu-gcc` and `qemu-aarch64-static`) is installed.
 ///
-/// Always true on a native `aarch64-linux` host (runs directly with `cc`, no
-/// qemu needed, TEST-5); otherwise cached probe for `aarch64-linux-gnu-gcc`
-/// and `qemu-aarch64-static`.
+/// Tests that invoke `aarch64-linux-gnu-gcc` or `qemu-aarch64-static` directly
+/// (such as BTI/PAC enforcement and shared-library TLS probes) must gate on
+/// this check rather than assuming native aarch64 hosts have qemu installed.
 pub fn aarch64_cross_available() -> bool {
-    if cfg!(all(target_arch = "aarch64", target_os = "linux")) {
-        return true;
-    }
     static AVAILABLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *AVAILABLE.get_or_init(|| {
         ["aarch64-linux-gnu-gcc", "qemu-aarch64-static"]
@@ -577,6 +589,12 @@ pub fn aarch64_cross_available() -> bool {
                     .unwrap_or(false)
             })
     })
+}
+
+/// Whether an aarch64 Linux program built by `c17` can be linked and executed
+/// here: either natively on `aarch64-linux`, or via the cross toolchain.
+pub fn aarch64_run_available() -> bool {
+    cfg!(all(target_arch = "aarch64", target_os = "linux")) || aarch64_cross_available()
 }
 
 /// The c17 options that compile for linux-aarch64 against the target's own C
@@ -626,7 +644,7 @@ pub fn compile_and_capture_aarch64(
     opts: &[&str],
     libs: &[&str],
 ) -> Option<std::process::Output> {
-    if !aarch64_cross_available() {
+    if !aarch64_run_available() {
         eprintln!(
             "SKIP {name}: no aarch64 cross toolchain (aarch64-linux-gnu-gcc, qemu-aarch64-static)"
         );
@@ -677,12 +695,11 @@ pub fn cross_link_and_run_with(name: &str, inputs: &[&str], libs: &[&str]) -> i3
 
 /// [`cross_link_and_run_with`], handing back everything the program did.
 fn cross_link_and_capture(name: &str, inputs: &[&str], libs: &[&str]) -> std::process::Output {
-    let exe = plib::tmp::Builder::new()
-        .prefix(&format!("c17_a64_{name}_"))
-        .suffix(".bin")
-        .tempfile()
-        .expect("failed to create temp file");
-    let exe_path = exe.path().to_string_lossy().to_string();
+    // Place the output binary inside a TempDir (not an open NamedTempFile) so
+    // no writable file descriptor remains open when execve() runs it natively
+    // on aarch64-linux (which otherwise fails with ETXTBSY).
+    let dir = work_dir(&format!("a64_{name}"));
+    let exe_path = dir.path().join(format!("c17_a64_{name}.bin"));
 
     if cfg!(all(target_arch = "aarch64", target_os = "linux")) {
         let mut link = Command::new(HOST_CC);
@@ -878,10 +895,17 @@ pub fn interop_host_with(tag: &str, callee: &str, caller: &str, flags: &[&str]) 
     }
 }
 
-/// Every pairing of c17 and aarch64 `gcc`, under qemu, at -O0 and -O2: the
-/// linux-aarch64 counterpart of [`interop_host`]. The caller checks
-/// [`aarch64_cross_available`] first.
+/// Every pairing of c17 and aarch64 `gcc` (natively on `aarch64-linux`, or
+/// under qemu when the cross toolchain is installed), at -O0 and -O2: the
+/// linux-aarch64 counterpart of [`interop_host`]. Skips cleanly when neither
+/// is available.
 pub fn interop_aarch64(tag: &str, callee: &str, caller: &str) {
+    if !aarch64_run_available() {
+        eprintln!(
+            "SKIP {tag}: no aarch64 cross toolchain (aarch64-linux-gnu-gcc, qemu-aarch64-static)"
+        );
+        return;
+    }
     let dir = plib::tmp::Builder::new()
         .prefix(&format!("{tag}_a64_"))
         .tempdir()
@@ -893,7 +917,11 @@ pub fn interop_aarch64(tag: &str, callee: &str, caller: &str) {
     for opt in ["-O0", "-O2"] {
         let asm = |src: &str, n: &str| {
             let s = dir.path().join(format!("{n}{opt}.s"));
-            let mut args = AARCH64_TARGET_ARGS.to_vec();
+            let mut args: Vec<&str> = if cfg!(all(target_arch = "aarch64", target_os = "linux")) {
+                Vec::new()
+            } else {
+                AARCH64_TARGET_ARGS.to_vec()
+            };
             args.extend_from_slice(&[opt, "-w", "-S", "-o", s.to_str().unwrap(), src]);
             let run = run_c17(&args);
             assert!(run.success, "c17 failed on {n}:\n{}", run.stderr);

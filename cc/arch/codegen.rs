@@ -941,13 +941,11 @@ impl<I: LirInst + EmitAsm> CodeGenBase<I> {
     }
 
     pub fn emit_global(&mut self, global: &crate::ir::GlobalDef, types: &TypeTable) {
-        let size = types.byte_size(global.typ);
-        // Default to 8 bytes
-        let size = if size.is_zero() {
-            ByteSize::new(8)
-        } else {
-            size
-        };
+        // Compute symbol size from the declared type and any flexible array
+        // member initializer (ARCH-12). Zero-sized objects keep `.size sym, 0`
+        // (and reserve 1 byte of storage in `.bss`/`.data` as gcc does).
+        let type_size = types.byte_size(global.typ);
+        let size = type_size.max(emitted_initializer_bytes(&global.init, type_size));
         let align = global_alignment(global, types);
 
         if global.is_thread_local && self.target.os == Os::MacOS {
@@ -986,7 +984,7 @@ impl<I: LirInst + EmitAsm> CodeGenBase<I> {
             && named_section.is_none()
             && !global.symbol_attrs.weak
             && global.symbol_attrs.visibility.is_none();
-        if self.is_common(global) {
+        if !size.is_zero() && self.is_common(global) {
             if let Some(how) = &global.symbol_attrs.visibility {
                 self.push_directive(Directive::Visibility(
                     Symbol::global(&global.name),
@@ -1093,8 +1091,14 @@ impl<I: LirInst + EmitAsm> CodeGenBase<I> {
             self.push_directive(Directive::global_label(&global.name));
         }
 
-        // Emit initializer
-        self.emit_initializer_data(&global.init, size);
+        // Emit initializer. Zero-sized objects emit `.size sym, 0` above and
+        // reserve 1 byte of zero storage so distinct objects keep distinct
+        // addresses, matching gcc (ARCH-12).
+        if size.is_zero() {
+            self.push_directive(Directive::Zero(ByteSize::new(1)));
+        } else {
+            self.emit_initializer_data(&global.init, size);
+        }
     }
 
     /// A Mach-O thread-local variable: its initial image, and the descriptor
@@ -1123,6 +1127,11 @@ impl<I: LirInst + EmitAsm> CodeGenBase<I> {
         size: ByteSize,
         align: Align,
     ) {
+        let storage_size = if size.is_zero() {
+            ByteSize::new(1)
+        } else {
+            size
+        };
         let image = Symbol::global(format!("{}$tlv$init", global.name));
         let zero_fill = global.init.is_all_zero() && global.symbol_attrs.section.is_none();
         if zero_fill {
@@ -1131,7 +1140,7 @@ impl<I: LirInst + EmitAsm> CodeGenBase<I> {
             // `__DATA,__thread_bss` itself.
             self.push_directive(Directive::ThreadZerofill {
                 sym: image.clone(),
-                size,
+                size: storage_size,
                 align_log2: align.log2(),
             });
         } else {
@@ -1140,7 +1149,11 @@ impl<I: LirInst + EmitAsm> CodeGenBase<I> {
                 self.push_directive(Directive::Align(align.log2()));
             }
             self.push_directive(Directive::global_label(image.name.clone()));
-            self.emit_initializer_data(&global.init, size);
+            if size.is_zero() {
+                self.push_directive(Directive::Zero(ByteSize::new(1)));
+            } else {
+                self.emit_initializer_data(&global.init, size);
+            }
         }
 
         self.push_directive(Directive::ThreadVars);
@@ -1303,7 +1316,8 @@ impl<I: LirInst + EmitAsm> CodeGenBase<I> {
 
                     // Emit element
                     self.emit_initializer_data(elem_init, *elem_size);
-                    current_offset = offset.offset_by(*elem_size);
+                    current_offset =
+                        offset.offset_by(emitted_initializer_bytes(elem_init, *elem_size));
                 }
 
                 // Zero-fill remaining space
@@ -1319,7 +1333,8 @@ impl<I: LirInst + EmitAsm> CodeGenBase<I> {
 
                     // Emit field
                     self.emit_initializer_data(field_init, *field_size);
-                    current_offset = offset.offset_by(*field_size);
+                    current_offset =
+                        offset.offset_by(emitted_initializer_bytes(field_init, *field_size));
                 }
 
                 // Zero-fill remaining space
@@ -2260,6 +2275,63 @@ pub fn create_codegen(
     codegen
 }
 
+/// Compute the actual byte extent emitted by `emit_initializer_data(init, size)`.
+///
+/// Flexible array members carry `size == 0` on the unbounded tail leaf, so the
+/// initializer itself determines the total emitted object size (ARCH-12).
+fn emitted_initializer_bytes(init: &Initializer, size: ByteSize) -> ByteSize {
+    match init {
+        Initializer::None
+        | Initializer::Int(_)
+        | Initializer::Float(_)
+        | Initializer::LabelDiff { .. } => size,
+        Initializer::Float128(_) => ByteSize::new(16),
+        Initializer::String(s) => {
+            if size.is_zero() {
+                ByteSize::from_usize(s.chars().count() + 1)
+            } else {
+                size
+            }
+        }
+        Initializer::Utf16String(units) => {
+            if size.is_zero() {
+                ByteSize::from_usize((units.len() + 1) * 2)
+            } else {
+                size
+            }
+        }
+        Initializer::Utf32String(units) => {
+            if size.is_zero() {
+                ByteSize::from_usize((units.len() + 1) * 4)
+            } else {
+                size
+            }
+        }
+        Initializer::Array {
+            elem_size,
+            total_size,
+            elements,
+        } => {
+            let mut end = ByteSize::ZERO;
+            for (offset, elem_init) in elements {
+                let elem_end = offset.offset_by(emitted_initializer_bytes(elem_init, *elem_size));
+                end = end.max(elem_end);
+            }
+            end.max(*total_size).max(size)
+        }
+        Initializer::Struct { total_size, fields } => {
+            let mut end = ByteSize::ZERO;
+            for (offset, field_size, field_init) in fields {
+                let field_end =
+                    offset.offset_by(emitted_initializer_bytes(field_init, *field_size));
+                end = end.max(field_end);
+            }
+            end.max(*total_size).max(size)
+        }
+        Initializer::SymAddr(_) | Initializer::SymAddrOffset(_, _) => size,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::SymSlot;
@@ -2428,5 +2500,84 @@ mod tests {
         assert_eq!(err("%l9"), "invalid 'asm': operand number out of range");
         assert!(err("%l[gone]").contains("undefined named operand 'gone'"));
         assert_eq!(err("%l[out]"), "invalid 'asm': '%l' operand isn't a label");
+    }
+
+    /// Flexible array members size their ELF `.size` to the emitted initializer
+    /// bytes, and zero-sized globals emit `.size sym, 0` with `.zero 1`
+    /// storage rather than `.size sym, 8` (ARCH-12).
+    #[test]
+    fn global_size_counts_fam_and_preserves_zero_size() {
+        use super::{CodeGenBase, Initializer};
+        use crate::arch::x86_64::lir::X86Inst;
+        use crate::ir::GlobalDef;
+        use crate::target::{Arch, Os, Target};
+        use crate::types::{CompositeType, MemberAlign, StructMember, Type, TypeTable};
+        use crate::units::{Align, ByteSize};
+
+        let target = Target::new(Arch::X86_64, Os::Linux);
+        let mut types = TypeTable::new(&target);
+        let mut cg = CodeGenBase::<X86Inst>::new(target.clone());
+
+        // struct F { int n; char f[]; } s = { 1, "hello" };
+        let fam_arr = types.intern(Type::array(types.char_id, 0));
+        let mut fam_s = CompositeType::incomplete(None);
+        fam_s.members.push(StructMember {
+            name: crate::strings::StringId::default(),
+            typ: types.int_id,
+            offset: ByteSize::new(0),
+            bit_width: None,
+            bit_offset: None,
+            access_bytes: None,
+            align: MemberAlign::NATURAL,
+        });
+        fam_s.members.push(StructMember {
+            name: crate::strings::StringId::default(),
+            typ: fam_arr,
+            offset: ByteSize::new(4),
+            bit_width: None,
+            bit_offset: None,
+            access_bytes: None,
+            align: MemberAlign::NATURAL,
+        });
+        fam_s.size = ByteSize::new(4);
+        fam_s.align = Align::of_bytes(4);
+        fam_s.member_align = Align::of_bytes(4);
+        fam_s.is_complete = true;
+        let fam_ty = types.intern(Type::struct_type(fam_s));
+        let fam_init = Initializer::Struct {
+            total_size: ByteSize::new(4),
+            fields: vec![
+                (ByteSize::new(0), ByteSize::new(4), Initializer::Int(1)),
+                (
+                    ByteSize::new(4),
+                    ByteSize::ZERO,
+                    Initializer::String("hello".to_string()),
+                ),
+            ],
+        };
+        let g_fam = GlobalDef::new("s", fam_ty, fam_init);
+        cg.emit_global(&g_fam, &types);
+
+        // struct E {} e;
+        let mut empty = CompositeType::incomplete(None);
+        empty.size = ByteSize::ZERO;
+        empty.align = Align::of_bytes(1);
+        empty.member_align = Align::of_bytes(1);
+        empty.is_complete = true;
+        let empty_ty = types.intern(Type::struct_type(empty));
+        let g_empty = GlobalDef::new("e", empty_ty, Initializer::None);
+        cg.emit_global(&g_empty, &types);
+
+        cg.emit_all();
+        let asm = &cg.output;
+        assert!(asm.contains(".size s, 10"), "FAM size should be 10:\n{asm}");
+        assert!(
+            asm.contains(".size e, 0"),
+            "empty struct size should be 0:\n{asm}"
+        );
+        assert!(
+            !asm.contains(".zero 8"),
+            "empty struct must not pad to 8 bytes:\n{asm}"
+        );
     }
 }

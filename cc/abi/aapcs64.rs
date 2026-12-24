@@ -424,7 +424,12 @@ impl Aapcs64Abi {
         // integer member and still disqualifies the struct, as in gcc.
         let members = || composite.members.iter().filter(|m| m.bit_width != Some(0));
         let member_count = members().count();
-        if member_count == 0 || member_count > MAX_HFA_ELEMENTS as usize {
+        // A union's members overlap, so its HFA count is the maximum across
+        // members (not the number of declared members): a 5-float union is a
+        // 1-element HFA under AAPCS64 5.9.5 (ARCH-1).
+        if member_count == 0
+            || (kind != TypeKind::Union && member_count > MAX_HFA_ELEMENTS as usize)
+        {
             return None;
         }
 
@@ -780,35 +785,10 @@ impl Abi for Aapcs64Abi {
 
         let size_bytes = types.byte_size(ty);
 
-        // Aggregate types
+        // Aggregate types (shared with `classify_param` so empty structs and
+        // HFAs follow one rule in both directions).
         if is_aggregate(kind) {
-            // Try HFA first
-            if let Some((base, count)) = self.try_classify_hfa(ty, types) {
-                return ArgClass::Hfa { base, count };
-            }
-
-            // Non-HFA: check size
-            if size_bytes > MAX_AGGREGATE_BYTES {
-                // Large aggregate - return via X8 (sret)
-                return ArgClass::Indirect {
-                    align: types.align(ty),
-                    size_bytes,
-                };
-            }
-
-            // Small aggregate
-            if size_bytes <= EIGHTBYTE {
-                return ArgClass::Direct {
-                    classes: vec![RegClass::Integer],
-                    size_bits: types.value_bits(ty),
-                };
-            } else {
-                // 9-16 bytes: X0+X1
-                return ArgClass::Direct {
-                    classes: vec![RegClass::Integer, RegClass::Integer],
-                    size_bits: types.value_bits(ty),
-                };
-            }
+            return self.classify_aggregate(ty, types);
         }
 
         // Default
@@ -1206,5 +1186,50 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// A union with more than four overlapping `float` members is still a
+    /// 1-element HFA under AAPCS64 5.9.5, and an empty struct returns
+    /// `Ignore` just as it is passed (ARCH-1).
+    #[test]
+    fn five_member_float_union_is_hfa_and_empty_struct_returns_ignore() {
+        use crate::types::{CompositeType, MemberAlign, StructMember, Type};
+
+        let abi = Aapcs64Abi::new();
+        let target = Target::new(Arch::Aarch64, Os::Linux);
+        let mut types = TypeTable::new(&target);
+
+        let mut u5 = CompositeType::incomplete(None);
+        for _ in 0..5 {
+            u5.members.push(StructMember {
+                name: crate::strings::StringId::default(),
+                typ: types.float_id,
+                offset: ByteSize::ZERO,
+                bit_width: None,
+                bit_offset: None,
+                access_bytes: None,
+                align: MemberAlign::NATURAL,
+            });
+        }
+        u5.size = ByteSize::new(4);
+        u5.align = Align::of_bytes(4);
+        u5.member_align = Align::of_bytes(4);
+        u5.is_complete = true;
+        let u5_ty = types.intern(Type::union_type(u5));
+        let want = ArgClass::Hfa {
+            base: HfaBase::Float32,
+            count: 1,
+        };
+        assert_eq!(abi.classify_param(u5_ty, &types), want);
+        assert_eq!(abi.classify_return(u5_ty, &types), want);
+
+        let mut empty = CompositeType::incomplete(None);
+        empty.size = ByteSize::ZERO;
+        empty.align = Align::of_bytes(1);
+        empty.member_align = Align::of_bytes(1);
+        empty.is_complete = true;
+        let empty_ty = types.intern(Type::struct_type(empty));
+        assert_eq!(abi.classify_param(empty_ty, &types), ArgClass::Ignore);
+        assert_eq!(abi.classify_return(empty_ty, &types), ArgClass::Ignore);
     }
 }

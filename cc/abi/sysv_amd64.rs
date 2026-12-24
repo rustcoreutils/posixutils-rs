@@ -290,125 +290,150 @@ impl SysVAmd64Abi {
         }
     }
 
-    /// Classify a single eightbyte of a type at the given bit offset.
-    fn classify_eightbyte(
+    /// Merge `cls` into every eightbyte overlapped by `[start_bit, end_bit)`.
+    fn merge_bit_range(classes: &mut [RegClass], start_bit: u32, end_bit: u32, cls: RegClass) {
+        if end_bit <= start_bit {
+            return;
+        }
+        let first_eb = (start_bit / EIGHTBYTE_BITS) as usize;
+        let last_eb = ((end_bit - 1) / EIGHTBYTE_BITS) as usize;
+        for eb in first_eb..=last_eb {
+            if let Some(slot) = classes.get_mut(eb) {
+                *slot = slot.merge(cls);
+            }
+        }
+    }
+
+    /// Walk `ty` placed at absolute bit offset `base_bit_offset` within the
+    /// enclosing aggregate, merging each leaf's class into the eightbytes it
+    /// overlaps. Returns `false` if any leaf forces MEMORY classification
+    /// (psABI 3.2.3: x87 `long double`, one-lane float vector wrapper, or an
+    /// unaligned scalar/vector/complex field).
+    fn collect_eightbyte_classes(
         &self,
         ty: TypeId,
-        _offset_bits: u32,
-        _size_bits: u32,
+        base_bit_offset: u32,
+        classes: &mut [RegClass],
         types: &TypeTable,
-    ) -> RegClass {
+    ) -> bool {
+        // Complex types must be checked before `is_float`/`is_integer` because
+        // a complex type carries its base element's `TypeKind`.
+        if types.is_complex(ty) {
+            let align_bits = (types.align(ty).bytes() as u32) * 8;
+            if align_bits > 8 && !base_bit_offset.is_multiple_of(align_bits) {
+                return false;
+            }
+            let kind = types.kind(ty);
+            if kind == TypeKind::LongDouble {
+                return false;
+            }
+            let cls = if is_float(kind) {
+                RegClass::Sse
+            } else {
+                RegClass::Integer
+            };
+            let bits = types.value_bits(ty).get();
+            Self::merge_bit_range(classes, base_bit_offset, base_bit_offset + bits, cls);
+            return true;
+        }
+
+        // Vector members are classified via their ABI carrier; one-lane float
+        // wrapper vectors force MEMORY.
+        if types.is_vector(ty) {
+            if types.vector_wrapper_carrier(ty).is_some() {
+                return false;
+            }
+            let align_bits = (types.align(ty).bytes() as u32) * 8;
+            if align_bits > 8 && !base_bit_offset.is_multiple_of(align_bits) {
+                return false;
+            }
+            let carrier = self.vector_carrier(ty, types);
+            return self.collect_eightbyte_classes(carrier, base_bit_offset, classes, types);
+        }
+
         let kind = types.kind(ty);
 
-        // Basic scalar types
-        if is_integer(kind) || is_pointer(kind) {
-            return RegClass::Integer;
+        if kind == TypeKind::Array {
+            let typ = types.get(ty);
+            let Some(elem_ty) = typ.base else {
+                return true;
+            };
+            let Some(len) = typ.extent.known() else {
+                // Flexible array member contributes no bytes when passed by value.
+                return true;
+            };
+            let elem_bits = types.value_bits(elem_ty).get();
+            for idx in 0..len {
+                let elem_off = base_bit_offset + (idx as u32) * elem_bits;
+                if !self.collect_eightbyte_classes(elem_ty, elem_off, classes, types) {
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        if is_aggregate(kind) {
+            let typ = types.get(ty);
+            if let Some(ref composite) = typ.composite {
+                for member in &composite.members {
+                    match (member.bit_width, member.bit_offset) {
+                        // Zero-width bit-field allocates nothing (C17 6.7.2.1p12).
+                        (Some(0), _) => continue,
+                        // Non-zero bit-field occupies only its allocated bits and
+                        // does not trigger the unaligned-field MEMORY rule.
+                        (Some(width), Some(bit_offset)) => {
+                            let start =
+                                base_bit_offset + member.offset.get() as u32 * 8 + bit_offset;
+                            Self::merge_bit_range(classes, start, start + width, RegClass::Integer);
+                        }
+                        _ => {
+                            let field_off = base_bit_offset + member.offset.get() as u32 * 8;
+                            if !self
+                                .collect_eightbyte_classes(member.typ, field_off, classes, types)
+                            {
+                                return false;
+                            }
+                        }
+                    }
+                }
+            }
+            return true;
+        }
+
+        if is_integer(kind) || is_pointer(kind) || kind == TypeKind::Function {
+            let align_bits = (types.align(ty).bytes() as u32) * 8;
+            if align_bits > 8 && !base_bit_offset.is_multiple_of(align_bits) {
+                return false;
+            }
+            let bits = types.value_bits(ty).get();
+            Self::merge_bit_range(
+                classes,
+                base_bit_offset,
+                base_bit_offset + bits,
+                RegClass::Integer,
+            );
+            return true;
         }
 
         if is_float(kind) {
-            return if kind == TypeKind::LongDouble {
-                // Long double (80-bit x87) gets MEMORY classification
-                RegClass::Memory
-            } else {
-                RegClass::Sse
-            };
-        }
-
-        // Complex types: real part in one eightbyte, imaginary in another
-        if types.is_complex(ty) {
-            return RegClass::Sse;
-        }
-
-        // A vector member is classified as its carrier is: its eightbytes
-        // are SSE whatever its lanes, but for a small one of integer lanes.
-        // A one-lane floating one is MEMORY, and so is the aggregate holding
-        // it, as gcc classes them.
-        if types.is_vector(ty) {
-            if types.vector_wrapper_carrier(ty).is_some() {
-                return RegClass::Memory;
+            if kind == TypeKind::LongDouble {
+                return false;
             }
-            let carrier = self.vector_carrier(ty, types);
-            return self.classify_eightbyte(carrier, _offset_bits, _size_bits, types);
-        }
-
-        // Arrays - classify element type
-        if kind == TypeKind::Array {
-            let typ = types.get(ty);
-            if let Some(elem_ty) = typ.base {
-                return self.classify_eightbyte(elem_ty, 0, 0, types);
+            let align_bits = (types.align(ty).bytes() as u32) * 8;
+            if align_bits > 8 && !base_bit_offset.is_multiple_of(align_bits) {
+                return false;
             }
+            let bits = types.value_bits(ty).get();
+            Self::merge_bit_range(
+                classes,
+                base_bit_offset,
+                base_bit_offset + bits,
+                RegClass::Sse,
+            );
+            return true;
         }
 
-        // Structs and unions - classify by field overlap
-        if is_aggregate(kind) {
-            return self.classify_aggregate_eightbyte(ty, _offset_bits, types);
-        }
-
-        // Function pointers are integers
-        if kind == TypeKind::Function {
-            return RegClass::Integer;
-        }
-
-        // Default to memory for unknown types
-        RegClass::Memory
-    }
-
-    /// Classify an eightbyte of an aggregate type by examining overlapping fields.
-    fn classify_aggregate_eightbyte(
-        &self,
-        ty: TypeId,
-        eightbyte_start: u32,
-        types: &TypeTable,
-    ) -> RegClass {
-        let eightbyte_end = eightbyte_start + EIGHTBYTE_BITS;
-        let mut class = RegClass::NoClass;
-
-        let typ = types.get(ty);
-
-        // Iterate over struct/union fields
-        if let Some(ref composite) = typ.composite {
-            for member in &composite.members {
-                let field_ty = member.typ;
-                // A bit-field occupies the bits it was allocated, not the width
-                // of the type it was declared with. Walking the declared width
-                // let a bit-field reach into an eightbyte it has no bits in and
-                // merge INTEGER over the class already there: `struct { float f;
-                // int :0; }` was passed in a general register where gcc uses
-                // %xmm0, so a gcc caller's 1.5 arrived as 1.4e-45. A zero-width
-                // bit-field allocates nothing at all -- 6.7.2.1p12 gives it only
-                // an effect on layout -- so it contributes no class, which is
-                // also gcc's rule since 12.1.
-                let (field_start, field_end) = match (member.bit_width, member.bit_offset) {
-                    (Some(0), _) => continue,
-                    (Some(width), Some(bit_offset)) => {
-                        let start = member.offset.get() as u32 * 8 + bit_offset;
-                        (start, start + width)
-                    }
-                    _ => {
-                        let start = member.offset.get() as u32 * 8;
-                        (start, start + types.value_bits(field_ty).get())
-                    }
-                };
-
-                // Check if field overlaps this eightbyte
-                if field_start < eightbyte_end && field_end > eightbyte_start {
-                    // Calculate the portion of the field in this eightbyte
-                    let overlap_start = field_start.max(eightbyte_start);
-                    let overlap_size = field_end.min(eightbyte_end) - overlap_start;
-
-                    // Classify the overlapping portion
-                    let field_class = self.classify_eightbyte(
-                        field_ty,
-                        overlap_start - field_start,
-                        overlap_size,
-                        types,
-                    );
-                    class = class.merge(field_class);
-                }
-            }
-        }
-
-        class
+        false
     }
 
     /// Classify a complete aggregate type into ArgClass.
@@ -428,15 +453,15 @@ impl SysVAmd64Abi {
             return ArgClass::Ignore;
         }
 
-        // Classify each eightbyte
+        // Flatten every leaf at its absolute bit offset into eightbytes (ARCH-1).
         let size_bits = types.value_bits(ty);
-        let mut classes = Vec::new();
-        let num_eightbytes = size_bits.get().div_ceil(EIGHTBYTE_BITS);
-
-        for i in 0..num_eightbytes {
-            let offset = i * EIGHTBYTE_BITS;
-            let class = self.classify_eightbyte(ty, offset, size_bits.get() - offset, types);
-            classes.push(class);
+        let num_eightbytes = size_bits.get().div_ceil(EIGHTBYTE_BITS) as usize;
+        let mut classes = vec![RegClass::NoClass; num_eightbytes];
+        if !self.collect_eightbyte_classes(ty, 0, &mut classes, types) {
+            return ArgClass::Indirect {
+                align: types.align(ty),
+                size_bytes,
+            };
         }
 
         // SSE+SSEUP is one register, not two: the upper eightbyte of a
@@ -962,6 +987,89 @@ mod tests {
             abi.classify_return(ld, &types),
             ArgClass::X87 {
                 size_bits: Bits::new(256)
+            }
+        );
+    }
+
+    /// Bit-offset flattening classifies arrays of mixed-class structs, nested
+    /// structs straddling eightbyte boundaries, and packed structs with
+    /// unaligned fields per System V psABI 3.2.3 (ARCH-1).
+    #[test]
+    fn nested_array_and_packed_aggregates_match_sysv_psabi() {
+        let abi = SysVAmd64Abi::new();
+        let mut types = x86_types();
+        let field = |typ, offset| StructMember {
+            name: crate::strings::StringId::default(),
+            typ,
+            offset: ByteSize::new(offset),
+            bit_width: None,
+            bit_offset: None,
+            access_bytes: None,
+            align: MemberAlign::NATURAL,
+        };
+        let make_struct = |types: &mut TypeTable, members, size, align| {
+            let mut c = CompositeType::incomplete(None);
+            c.members = members;
+            c.size = ByteSize::new(size);
+            c.align = Align::of_bytes(align);
+            c.member_align = c.align;
+            c.is_complete = true;
+            types.intern(Type::struct_type(c))
+        };
+
+        let (char_id, int_id, long_id, float_id, double_id) = (
+            types.char_id,
+            types.int_id,
+            types.long_id,
+            types.float_id,
+            types.double_id,
+        );
+
+        // struct In { double d; long l; }; struct ArrS { struct In a[1]; };
+        let inner_ty = make_struct(
+            &mut types,
+            vec![field(double_id, 0), field(long_id, 8)],
+            16,
+            8,
+        );
+        let arr_ty = types.intern(Type::array(inner_ty, 1));
+        let arr_s_ty = make_struct(&mut types, vec![field(arr_ty, 0)], 16, 8);
+        assert_eq!(
+            abi.classify_param(arr_s_ty, &types),
+            ArgClass::Direct {
+                classes: vec![RegClass::Sse, RegClass::Integer],
+                size_bits: Bits::new(128),
+            }
+        );
+
+        // struct Nest { float a; struct { float b; int c; } s; };
+        let sub_ty = make_struct(&mut types, vec![field(float_id, 0), field(int_id, 4)], 8, 4);
+        let nest_ty = make_struct(
+            &mut types,
+            vec![field(float_id, 0), field(sub_ty, 4)],
+            12,
+            4,
+        );
+        assert_eq!(
+            abi.classify_param(nest_ty, &types),
+            ArgClass::Direct {
+                classes: vec![RegClass::Sse, RegClass::Integer],
+                size_bits: Bits::new(96),
+            }
+        );
+
+        // struct __attribute__((packed)) Pk { char c; double d; };
+        let pk_ty = make_struct(
+            &mut types,
+            vec![field(char_id, 0), field(double_id, 1)],
+            9,
+            1,
+        );
+        assert_eq!(
+            abi.classify_param(pk_ty, &types),
+            ArgClass::Indirect {
+                align: Align::of_bytes(1),
+                size_bytes: ByteSize::new(9),
             }
         );
     }

@@ -13,7 +13,7 @@ References:
 |----------|-------------|
 | [ATTR.md](ATTR.md) | Function attributes (`__attribute__`, `_Noreturn`, `__has_attribute`) |
 | [BUILTIN.md](BUILTIN.md) | Compiler builtins (`__builtin_*`), and what is deliberately absent |
-| [TODO.md](TODO.md) | Outstanding work only -- technical debt, optimization passes, torture-suite status |
+| [TODO.md](TODO.md) | Outstanding work only -- technical debt and planned optimization passes |
 | [DECISIONS.md](DECISIONS.md) | Settled choices and deliberate divergences from gcc. Not a backlog |
 | [ir/README.md](ir/README.md) | IR structure and the pass pipeline |
 

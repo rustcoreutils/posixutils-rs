@@ -879,10 +879,6 @@ fn c99_va_arg_aggregates_interoperate_with_gcc_host() {
 
 #[test]
 fn c99_va_arg_aggregates_interoperate_with_gcc_aarch64() {
-    if !aarch64_cross_available() {
-        eprintln!("SKIP: no aarch64 cross toolchain");
-        return;
-    }
     interop_aarch64(
         "va_agg",
         &format!("{VA_AGG_DECLS}\n{VA_AGG_CALLEE}"),
@@ -1040,10 +1036,6 @@ fn c99_float128_complex_operations_interoperate_with_gcc_host() {
 /// On aarch64 `_Float128` is `long double`, and its complex an HFA.
 #[test]
 fn c99_float128_complex_operations_interoperate_with_gcc_aarch64() {
-    if !aarch64_cross_available() {
-        eprintln!("SKIP: no aarch64 cross toolchain");
-        return;
-    }
     interop_aarch64(
         "f128c",
         &format!("{F128C_DECLS}\n{F128C_CALLEE}"),

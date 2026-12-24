@@ -16,7 +16,7 @@
 
 use crate::common::compile_and_run_aarch64_with;
 #[cfg(target_os = "linux")]
-use crate::common::{aarch64_cross_available, interop_aarch64};
+use crate::common::interop_aarch64;
 use crate::common::{compile_and_run, compile_and_run_aarch64, interop_host};
 
 /// The platform rule for the host this test binary runs on, stated here
@@ -187,10 +187,6 @@ fn plain_char_interoperates_with_host_cc() {
 #[cfg(target_os = "linux")]
 #[test]
 fn plain_char_interoperates_with_gcc_aarch64() {
-    if !aarch64_cross_available() {
-        eprintln!("SKIP: no aarch64 cross toolchain");
-        return;
-    }
     let (callee, caller) = interop_sources(false);
     interop_aarch64("plain_char_a64", &callee, &caller);
 }

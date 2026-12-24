@@ -15,7 +15,7 @@
 
 #[cfg(target_arch = "x86_64")]
 use crate::common::compile_and_run;
-use crate::common::{aarch64_cross_available, compile_and_run_aarch64};
+use crate::common::compile_and_run_aarch64;
 
 /// Run an x86-64 fixture at -O0 and -O2.
 #[cfg(target_arch = "x86_64")]
@@ -378,9 +378,6 @@ fn simd_arm_neon() {
                 "simd_neon at {opt}"
             );
         }
-        return;
-    }
-    if !aarch64_cross_available() {
         return;
     }
     for opt in ["-O0", "-O2"] {

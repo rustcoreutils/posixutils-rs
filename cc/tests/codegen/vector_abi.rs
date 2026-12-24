@@ -279,9 +279,6 @@ fn vector_abi_interop_host() {
 
 #[test]
 fn vector_abi_interop_aarch64() {
-    if !aarch64_cross_available() {
-        return;
-    }
     interop_aarch64(
         "vec_abi",
         &format!("{DECLS}{CALLEE}"),
@@ -434,9 +431,6 @@ fn vector_abi_small_float_interop_host() {
 /// pairing, under qemu. Exit codes 1..=19 name the check in `SMALL_CALLER`.
 #[test]
 fn vector_abi_small_float_interop_aarch64() {
-    if !aarch64_cross_available() {
-        return;
-    }
     interop_aarch64(
         "vec_small_float",
         &format!("{SMALL_DECLS}{SMALL_CALLEE}"),
@@ -547,9 +541,6 @@ fn vector_abi_aligned_interop_host() {
 /// under qemu. Exit codes 1..=14 name the check in `ALIGNED_CALLER`.
 #[test]
 fn vector_abi_aligned_interop_aarch64() {
-    if !aarch64_cross_available() {
-        return;
-    }
     interop_aarch64(
         "vec_aligned",
         &format!("{ALIGNED_DECLS}{ALIGNED_CALLEE}"),
@@ -605,9 +596,6 @@ fn vector_abi_small_integer_stacked_interop_host() {
 /// pairing, under qemu.
 #[test]
 fn vector_abi_small_integer_stacked_interop_aarch64() {
-    if !aarch64_cross_available() {
-        return;
-    }
     interop_aarch64(
         "vec_small_int",
         &format!("{SMALL_INT_DECLS}{SMALL_INT_CALLEE}"),

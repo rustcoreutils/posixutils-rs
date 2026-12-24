@@ -21,13 +21,13 @@
 // with the platform's own compiler where one can run the result.
 //
 
+#[cfg(target_os = "linux")]
+use crate::common::interop_aarch64;
 #[cfg(any(
     all(target_os = "macos", target_arch = "aarch64"),
     all(target_os = "linux", target_arch = "x86_64")
 ))]
 use crate::common::interop_host;
-#[cfg(target_os = "linux")]
-use crate::common::{aarch64_cross_available, interop_aarch64};
 
 /// The interop sources below are built only where a second compiler can run
 /// the result: Apple clang on an arm64 Mac, or gcc on Linux. An x86-64 Mac
@@ -179,10 +179,6 @@ fn stacked_named_arguments_interoperate_with_apple_clang() {
 #[cfg(target_os = "linux")]
 #[test]
 fn stacked_named_arguments_interoperate_with_gcc_aarch64() {
-    if !aarch64_cross_available() {
-        eprintln!("SKIP: no aarch64 cross toolchain");
-        return;
-    }
     let (callee, caller) = interop_sources();
     interop_aarch64("stacked_a64", &callee, &caller);
 }

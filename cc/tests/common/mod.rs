@@ -20,19 +20,20 @@ use std::time::{Duration, Instant};
 // ============================================================================
 
 /// Full compile matrix (enabled with --features test_matrix).
-/// Tests all 4 configurations: default, debug-only, optimized-only, and both.
 #[cfg(feature = "test_matrix")]
 pub const COMPILE_MATRIX: &[(&str, &[&str])] = &[
-    ("default", &[]),
+    ("O0", &["-O0"]),
     ("debug", &["-g"]),
-    ("optimized", &["-O"]),
-    ("debug_opt", &["-g", "-O"]),
+    ("O1", &["-O1"]),
+    ("O2", &["-O2"]),
+    ("debug_opt", &["-g", "-O2"]),
 ];
 
-/// Default compile config: -g -O (that is, -O1) only, the fastest that still
-/// catches optimization bugs.
+/// Default compile matrix: -O0 (default compiler mode) and -O2 (distribution
+/// optimization level), so every runtime test exercises both unoptimized and
+/// fully optimized codegen.
 #[cfg(not(feature = "test_matrix"))]
-pub const COMPILE_MATRIX: &[(&str, &[&str])] = &[("debug_opt", &["-g", "-O"])];
+pub const COMPILE_MATRIX: &[(&str, &[&str])] = &[("O0", &["-O0"]), ("O2", &["-O2"])];
 
 // ============================================================================
 // File Path Utilities
@@ -284,24 +285,19 @@ pub fn compile_and_run(name: &str, content: &str, extra_opts: &[String]) -> i32 
     0
 }
 
-/// Run `src` on the host at the [`COMPILE_MATRIX`] levels, at -O0 and at -O2,
-/// and on aarch64 under qemu at -O0 and -O2 when the cross toolchain is
-/// present; every run must exit 0.
-///
-/// The -O0 level is named explicitly: the matrix passes `-O`, so a host run
-/// with no level of its own is -O1, never -O0.
+/// Run `src` on the host at the [`COMPILE_MATRIX`] levels (which cover `-O0`
+/// and `-O2`), and on aarch64 under qemu at `-O0` and `-O2` when the cross
+/// toolchain is present; every run must exit 0.
 pub fn compile_and_run_everywhere(name: &str, src: &str) {
     assert_eq!(
         compile_and_run(name, src, &[]),
         0,
         "{name} at the matrix levels"
     );
-    for opt in ["-O0", "-O2"] {
-        let level = vec![opt.to_string()];
-        assert_eq!(compile_and_run(name, src, &level), 0, "{name} at {opt}");
-        // On native aarch64-linux, `compile_and_run` already ran the host
-        // aarch64 binary at `opt`; only run the cross path on other hosts.
-        if !cfg!(all(target_arch = "aarch64", target_os = "linux")) {
+    // On native aarch64-linux, `compile_and_run` already ran the host
+    // aarch64 binary at `-O0` and `-O2`; only run the cross path on other hosts.
+    if !cfg!(all(target_arch = "aarch64", target_os = "linux")) {
+        for opt in ["-O0", "-O2"] {
             if let Some(code) = compile_and_run_aarch64(name, src, opt) {
                 assert_eq!(code, 0, "{name} on aarch64 at {opt}");
             }
@@ -591,10 +587,55 @@ pub fn aarch64_cross_available() -> bool {
     })
 }
 
+/// Whether `C17_TEST_REQUIRE` demands that optional tool `kind` (`"aarch64"`,
+/// `"clang"`, or `"all"`) be present rather than skipping tests that need it.
+pub fn require_tool(kind: &str) -> bool {
+    std::env::var("C17_TEST_REQUIRE")
+        .map(|v| {
+            v.split(',')
+                .map(str::trim)
+                .any(|item| item == "all" || item == kind)
+        })
+        .unwrap_or(false)
+}
+
 /// Whether an aarch64 Linux program built by `c17` can be linked and executed
 /// here: either natively on `aarch64-linux`, or via the cross toolchain.
 pub fn aarch64_run_available() -> bool {
     cfg!(all(target_arch = "aarch64", target_os = "linux")) || aarch64_cross_available()
+}
+
+/// Check if a command is present on `PATH`.
+fn tool_on_path(tool: &str) -> bool {
+    Command::new("sh")
+        .arg("-c")
+        .arg(format!("command -v {tool} >/dev/null 2>&1"))
+        .status()
+        .map(|st| st.success())
+        .unwrap_or(false)
+}
+
+/// Host reference compilers available for cross-compiler ABI checks:
+/// Apple `cc` (clang) on macOS; `gcc` plus `clang` (when installed) on Linux.
+///
+/// Testing against clang on Linux catches narrow-integer argument/return
+/// extension bugs that gcc hides by re-extending in the callee.
+pub fn reference_compilers() -> &'static [&'static str] {
+    if cfg!(target_os = "macos") {
+        return &["cc"];
+    }
+    static REFS: std::sync::OnceLock<&'static [&'static str]> = std::sync::OnceLock::new();
+    REFS.get_or_init(|| {
+        if tool_on_path("clang") {
+            &["gcc", "clang"]
+        } else {
+            assert!(
+                !require_tool("clang"),
+                "C17_TEST_REQUIRE includes 'clang', but clang is not on PATH"
+            );
+            &["gcc"]
+        }
+    })
 }
 
 /// The c17 options that compile for linux-aarch64 against the target's own C
@@ -645,6 +686,10 @@ pub fn compile_and_capture_aarch64(
     libs: &[&str],
 ) -> Option<std::process::Output> {
     if !aarch64_run_available() {
+        assert!(
+            !require_tool("aarch64"),
+            "C17_TEST_REQUIRE includes 'aarch64', but {name} cannot run aarch64 binaries"
+        );
         eprintln!(
             "SKIP {name}: no aarch64 cross toolchain (aarch64-linux-gnu-gcc, qemu-aarch64-static)"
         );
@@ -832,9 +877,22 @@ pub fn host_link_and_run_with(
     extra: &[&str],
     dir: &std::path::Path,
 ) -> i32 {
+    host_link_and_run_with_cc(HOST_CC, name, objs, c_srcs, opt, extra, dir)
+}
+
+/// Like [`host_link_and_run_with`], using an explicit reference compiler `cc`.
+pub fn host_link_and_run_with_cc(
+    cc: &str,
+    name: &str,
+    objs: &[&str],
+    c_srcs: &[&str],
+    opt: &str,
+    extra: &[&str],
+    dir: &std::path::Path,
+) -> i32 {
     let exe = dir.join(name);
     let files: Vec<_> = c_srcs.iter().map(|s| create_c_file(name, s)).collect();
-    let mut cmd = Command::new(HOST_CC);
+    let mut cmd = Command::new(cc);
     cmd.args(HOST_CC_BASELINE)
         .arg("-w")
         .arg(opt)
@@ -848,23 +906,131 @@ pub fn host_link_and_run_with(
     let out = cmd.output().expect("run the host C compiler");
     assert!(
         out.status.success(),
-        "{HOST_CC} link of {name} failed:\n{}",
+        "{cc} link of {name} failed:\n{}",
         String::from_utf8_lossy(&out.stderr)
     );
-    Command::new(&exe)
-        .status()
-        .expect("run test binary")
-        .code()
-        .unwrap_or(-1)
+    let run = run_cmd_with_timeout(&mut Command::new(&exe), Duration::from_secs(60), name, cc);
+    run.status.code().unwrap_or(-1)
 }
 
-/// Every pairing of c17 and [`HOST_CC`] on the host -- c17 on both sides,
-/// then each compiler as the caller of the other -- at -O0 and -O2.
+/// Every pairing of c17 and host reference compilers ([`reference_compilers`])
+/// -- c17 on both sides at same and crossed optimization levels (`-O0`/`-O2`),
+/// plus each reference compiler as caller and callee of c17 at `-O0` and `-O2`.
 ///
 /// `callee` and `caller` are separate translation units, so each side reads
 /// what the other wrote only through the calling convention.
 pub fn interop_host(tag: &str, callee: &str, caller: &str) {
     interop_host_with(tag, callee, caller, &[]);
+}
+
+/// Try to compile `src` to an object with `cc` at `opt`; returns `Some(obj)` on
+/// success or `None` if `cc` rejects the source (e.g., gcc-only `_Float128`
+/// under clang).
+fn try_cc_object(
+    cc: &str,
+    name: &str,
+    src: &str,
+    opt: &str,
+    extra: &[&str],
+    dir: &std::path::Path,
+) -> Option<String> {
+    let c = create_c_file(name, src);
+    let o = dir.join(format!("{name}.o"));
+    let mut cmd = Command::new(cc);
+    cmd.args(HOST_CC_BASELINE)
+        .arg("-w")
+        .arg(opt)
+        .args(extra)
+        .arg("-c")
+        .arg("-o")
+        .arg(&o)
+        .arg(c.path());
+    let out = cmd.output().ok()?;
+    out.status
+        .success()
+        .then(|| o.to_string_lossy().into_owned())
+}
+
+/// Try to link `objs` with `cc` and run; returns `Some(exit_code)` on link
+/// success or `None` on link failure.
+fn try_link_and_run_with_cc(
+    cc: &str,
+    name: &str,
+    objs: &[&str],
+    extra: &[&str],
+    dir: &std::path::Path,
+) -> Option<i32> {
+    let exe = dir.join(name);
+    let mut cmd = Command::new(cc);
+    cmd.args(HOST_CC_BASELINE)
+        .arg("-w")
+        .args(extra)
+        .arg("-o")
+        .arg(&exe)
+        .args(objs);
+    let out = cmd.output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let run = run_cmd_with_timeout(&mut Command::new(&exe), Duration::from_secs(60), name, cc);
+    Some(run.status.code().unwrap_or(-1))
+}
+
+/// Whether `gcc` and `clang` both compile `(callee, caller)` and agree with
+/// each other in both directions at `-O2`. Used as the control gate before
+/// holding c17 to `clang` on Linux, so tests covering gcc-only extensions or
+/// known gcc-vs-clang ABI divergences do not false-fail.
+fn reference_compilers_agree(
+    tag: &str,
+    callee: &str,
+    caller: &str,
+    flags: &[&str],
+    dir: &std::path::Path,
+) -> bool {
+    let Some(gcc_callee) =
+        try_cc_object("gcc", &format!("{tag}_ctrl_ge"), callee, "-O2", flags, dir)
+    else {
+        return false;
+    };
+    let Some(gcc_caller) =
+        try_cc_object("gcc", &format!("{tag}_ctrl_gc"), caller, "-O2", flags, dir)
+    else {
+        return false;
+    };
+    let Some(cl_callee) = try_cc_object(
+        "clang",
+        &format!("{tag}_ctrl_ce"),
+        callee,
+        "-O2",
+        flags,
+        dir,
+    ) else {
+        return false;
+    };
+    let Some(cl_caller) = try_cc_object(
+        "clang",
+        &format!("{tag}_ctrl_cc"),
+        caller,
+        "-O2",
+        flags,
+        dir,
+    ) else {
+        return false;
+    };
+    try_link_and_run_with_cc(
+        "gcc",
+        &format!("{tag}_ctrl_gc_ce"),
+        &[&gcc_caller, &cl_callee],
+        flags,
+        dir,
+    ) == Some(0)
+        && try_link_and_run_with_cc(
+            "gcc",
+            &format!("{tag}_ctrl_cc_ge"),
+            &[&cl_caller, &gcc_callee],
+            flags,
+            dir,
+        ) == Some(0)
 }
 
 /// [`interop_host`], with `flags` given to both compilers on every side.
@@ -874,33 +1040,76 @@ pub fn interop_host_with(tag: &str, callee: &str, caller: &str, flags: &[&str]) 
         .tempdir()
         .unwrap();
     let d = dir.path();
-    for opt in ["-O0", "-O2"] {
-        let callee_o = c17_object_with(&format!("{tag}_callee"), callee, opt, flags, d);
-        let caller_o = c17_object_with(&format!("{tag}_caller"), caller, opt, flags, d);
+
+    let callee_o0 = c17_object_with(&format!("{tag}_callee_o0"), callee, "-O0", flags, d);
+    let caller_o0 = c17_object_with(&format!("{tag}_caller_o0"), caller, "-O0", flags, d);
+    let callee_o2 = c17_object_with(&format!("{tag}_callee_o2"), callee, "-O2", flags, d);
+    let caller_o2 = c17_object_with(&format!("{tag}_caller_o2"), caller, "-O2", flags, d);
+
+    // Same-level and cross-level c17 self-consistency pairings.
+    for (label, co, eo, opt) in [
+        ("cc_00", &caller_o0, &callee_o0, "-O0"),
+        ("cc_22", &caller_o2, &callee_o2, "-O2"),
+        ("cc_02", &caller_o0, &callee_o2, "-O2"),
+        ("cc_20", &caller_o2, &callee_o0, "-O0"),
+    ] {
         assert_eq!(
-            host_link_and_run_with("cc", &[&caller_o, &callee_o], &[], opt, flags, d),
+            host_link_and_run_with(label, &[co.as_str(), eo.as_str()], &[], opt, flags, d),
             0,
-            "c17 both, {opt} {flags:?}"
+            "c17 {label}, {flags:?}"
         );
-        assert_eq!(
-            host_link_and_run_with("gc", &[&callee_o], &[caller], opt, flags, d),
-            0,
-            "{HOST_CC} caller, c17 callee, {opt} {flags:?}"
-        );
-        assert_eq!(
-            host_link_and_run_with("cg", &[&caller_o], &[callee], opt, flags, d),
-            0,
-            "c17 caller, {HOST_CC} callee, {opt} {flags:?}"
-        );
+    }
+
+    for &ref_cc in reference_compilers() {
+        let is_secondary_clang = !cfg!(target_os = "macos") && ref_cc == "clang";
+        if is_secondary_clang && !reference_compilers_agree(tag, callee, caller, flags, d) {
+            continue;
+        }
+        for (opt, co, eo) in [
+            ("-O0", &caller_o0, &callee_o0),
+            ("-O2", &caller_o2, &callee_o2),
+        ] {
+            assert_eq!(
+                host_link_and_run_with_cc(
+                    ref_cc,
+                    &format!("rc_{ref_cc}_{opt}"),
+                    &[eo.as_str()],
+                    &[caller],
+                    opt,
+                    flags,
+                    d
+                ),
+                0,
+                "{ref_cc} caller, c17 callee, {opt} {flags:?}"
+            );
+            assert_eq!(
+                host_link_and_run_with_cc(
+                    ref_cc,
+                    &format!("cr_{ref_cc}_{opt}"),
+                    &[co.as_str()],
+                    &[callee],
+                    opt,
+                    flags,
+                    d
+                ),
+                0,
+                "c17 caller, {ref_cc} callee, {opt} {flags:?}"
+            );
+        }
     }
 }
 
 /// Every pairing of c17 and aarch64 `gcc` (natively on `aarch64-linux`, or
-/// under qemu when the cross toolchain is installed), at -O0 and -O2: the
-/// linux-aarch64 counterpart of [`interop_host`]. Skips cleanly when neither
-/// is available.
+/// under qemu when the cross toolchain is installed), at -O0 and -O2
+/// (including cross-level c17 `-O0`/`-O2`): the linux-aarch64 counterpart of
+/// [`interop_host`]. Skips cleanly when neither is available unless
+/// `C17_TEST_REQUIRE` includes `aarch64` or `all`.
 pub fn interop_aarch64(tag: &str, callee: &str, caller: &str) {
     if !aarch64_run_available() {
+        assert!(
+            !require_tool("aarch64"),
+            "C17_TEST_REQUIRE includes 'aarch64', but {tag} cannot run aarch64 binaries"
+        );
         eprintln!(
             "SKIP {tag}: no aarch64 cross toolchain (aarch64-linux-gnu-gcc, qemu-aarch64-static)"
         );
@@ -914,33 +1123,45 @@ pub fn interop_aarch64(tag: &str, callee: &str, caller: &str) {
     let caller_c = create_c_file(&format!("{tag}_caller_a64"), caller);
     let callee_src = callee_c.path().to_string_lossy().into_owned();
     let caller_src = caller_c.path().to_string_lossy().into_owned();
-    for opt in ["-O0", "-O2"] {
-        let asm = |src: &str, n: &str| {
-            let s = dir.path().join(format!("{n}{opt}.s"));
-            let mut args: Vec<&str> = if cfg!(all(target_arch = "aarch64", target_os = "linux")) {
-                Vec::new()
-            } else {
-                AARCH64_TARGET_ARGS.to_vec()
-            };
-            args.extend_from_slice(&[opt, "-w", "-S", "-o", s.to_str().unwrap(), src]);
-            let run = run_c17(&args);
-            assert!(run.success, "c17 failed on {n}:\n{}", run.stderr);
-            s.to_string_lossy().into_owned()
+    let asm = |src: &str, n: &str, opt: &str| {
+        let s = dir.path().join(format!("{n}{opt}.s"));
+        let mut args: Vec<&str> = if cfg!(all(target_arch = "aarch64", target_os = "linux")) {
+            Vec::new()
+        } else {
+            AARCH64_TARGET_ARGS.to_vec()
         };
-        let callee_s = asm(&callee_src, "callee");
-        let caller_s = asm(&caller_src, "caller");
+        args.extend_from_slice(&[opt, "-w", "-S", "-o", s.to_str().unwrap(), src]);
+        let run = run_c17(&args);
+        assert!(run.success, "c17 failed on {n}:\n{}", run.stderr);
+        s.to_string_lossy().into_owned()
+    };
+    let callee_s0 = asm(&callee_src, "callee", "-O0");
+    let caller_s0 = asm(&caller_src, "caller", "-O0");
+    let callee_s2 = asm(&callee_src, "callee", "-O2");
+    let caller_s2 = asm(&caller_src, "caller", "-O2");
+    for (label, cs, es) in [
+        ("cc_00", &caller_s0, &callee_s0),
+        ("cc_22", &caller_s2, &callee_s2),
+        ("cc_02", &caller_s0, &callee_s2),
+        ("cc_20", &caller_s2, &callee_s0),
+    ] {
         assert_eq!(
-            cross_link_and_run(&format!("{tag}_cc"), &[&caller_s, &callee_s]),
+            cross_link_and_run(&format!("{tag}_{label}"), &[cs.as_str(), es.as_str()]),
             0,
-            "c17 both, {opt}"
+            "c17 aarch64 {label}"
         );
+    }
+    for (opt, cs, es) in [
+        ("-O0", &caller_s0, &callee_s0),
+        ("-O2", &caller_s2, &callee_s2),
+    ] {
         assert_eq!(
-            cross_link_and_run(&format!("{tag}_gc"), &[&caller_src, &callee_s]),
+            cross_link_and_run(&format!("{tag}_gc"), &[&caller_src, es.as_str()]),
             0,
             "gcc caller, c17 callee, {opt}"
         );
         assert_eq!(
-            cross_link_and_run(&format!("{tag}_cg"), &[&caller_s, &callee_src]),
+            cross_link_and_run(&format!("{tag}_cg"), &[cs.as_str(), &callee_src]),
             0,
             "c17 caller, gcc callee, {opt}"
         );

@@ -504,10 +504,6 @@ fn c89_functions_identifier_list_parameters_interoperate_with_host() {
 #[cfg(target_os = "linux")]
 #[test]
 fn c89_functions_identifier_list_parameters_interoperate_with_gcc_aarch64() {
-    if !crate::common::aarch64_cross_available() {
-        eprintln!("SKIP: no aarch64 cross toolchain");
-        return;
-    }
     crate::common::interop_aarch64("knr", KNR_CALLEE, KNR_CALLER);
 }
 

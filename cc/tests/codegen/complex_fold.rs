@@ -14,7 +14,7 @@
 // wherever an operand or the result is an infinity or a NaN.
 //
 
-use crate::common::{aarch64_cross_available, compile_and_run, compile_and_run_aarch64};
+use crate::common::{compile_and_run, compile_and_run_aarch64};
 
 /// Every product and quotient folded from constants, against the same
 /// operations on `volatile` operands and against libgcc's routine called
@@ -243,10 +243,6 @@ fn complex_folds_exactly_on_x86_64() {
 /// On aarch64 Linux under qemu, where `__divdc3` fuses its steps.
 #[test]
 fn complex_folds_exactly_on_aarch64() {
-    if !aarch64_cross_available() {
-        eprintln!("skipping: no aarch64 cross toolchain");
-        return;
-    }
     let formats: [Format; 5] = [
         ("float", "float", "s", 4, FLOAT),
         ("double", "double", "d", 8, WIDE),

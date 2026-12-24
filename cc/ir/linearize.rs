@@ -6927,171 +6927,280 @@ impl<'a> Linearizer<'a> {
         }
     }
 
-    /// `__builtin_*_overflow` where the destination is 128 bits wide.
-    ///
-    /// The ordinary lowering computes in a type twice the destination's width
-    /// and asks whether narrowing lost anything. Nothing here is wider than
-    /// 128 bits, so at that width it compared a value to itself and always
-    /// answered "no overflow". The result has to be examined directly instead,
-    /// with the classic per-operation predicates.
-    ///
-    /// Operands arrive already converted to the destination type. Where that
-    /// conversion is not value-preserving -- a negative operand with an
-    /// unsigned destination, or an `unsigned __int128` one with a signed
-    /// destination -- the answer follows the converted value rather than the
-    /// mathematical one.
-    fn linearize_checked_arith_wide(
+    /// Branchless `cond ? t : f` on 128-bit unsigned values (`cond` is 0 or 1 in `int`).
+    fn select_u128(&mut self, cond: PseudoId, t: PseudoId, f: PseudoId) -> PseudoId {
+        let u128_typ = self.types.uint128_id;
+        let zero = self.emit_const(0, u128_typ);
+        let cond_u = self.emit_convert(cond, self.types.int_id, u128_typ);
+        let mask = self.emit_binary(BinaryOp::Sub, zero, cond_u, u128_typ, u128_typ);
+        let diff = self.emit_binary(BinaryOp::BitXor, t, f, u128_typ, u128_typ);
+        let masked = self.emit_binary(BinaryOp::BitAnd, diff, mask, u128_typ, u128_typ);
+        self.emit_binary(BinaryOp::BitXor, f, masked, u128_typ, u128_typ)
+    }
+
+    /// Branchless `cond ? t : f` on 0/1 `int` flags.
+    fn select_bit_int(&mut self, cond: PseudoId, t: PseudoId, f: PseudoId) -> PseudoId {
+        let int_id = self.types.int_id;
+        let zero = self.emit_const(0, int_id);
+        let mask = self.emit_binary(BinaryOp::Sub, zero, cond, int_id, int_id);
+        let diff = self.emit_binary(BinaryOp::BitXor, t, f, int_id, int_id);
+        let masked = self.emit_binary(BinaryOp::BitAnd, diff, mask, int_id, int_id);
+        self.emit_binary(BinaryOp::BitXor, f, masked, int_id, int_id)
+    }
+
+    /// Decompose an integer value `v` of type `typ` into `(negative: int (0|1), magnitude: u128)`
+    /// matching `constexpr::Exact::of`.
+    fn split_sign_magnitude(&mut self, v: PseudoId, typ: TypeId) -> (PseudoId, PseudoId) {
+        let int_id = self.types.int_id;
+        let i128_typ = self.types.int128_id;
+        let u128_typ = self.types.uint128_id;
+        if self.types.is_unsigned(typ) {
+            let neg = self.emit_const(0, int_id);
+            let mag = self.emit_convert(v, typ, u128_typ);
+            (neg, mag)
+        } else {
+            let s = self.emit_convert(v, typ, i128_typ);
+            let zero = self.emit_const(0, i128_typ);
+            let neg = self.emit_binary(BinaryOp::Lt, s, zero, int_id, i128_typ);
+            // `(s ^ (s >> 127)) - (s >> 127)` computes `|s|` in two's complement,
+            // exact even for `i128::MIN` (`-2^127` -> `2^127` in `u128`).
+            let sh = self.emit_const(127, int_id);
+            let mask = self.emit_binary(BinaryOp::Shr, s, sh, i128_typ, i128_typ);
+            let xored = self.emit_binary(BinaryOp::BitXor, s, mask, i128_typ, i128_typ);
+            let abs_s = self.emit_binary(BinaryOp::Sub, xored, mask, i128_typ, i128_typ);
+            let mag = self.emit_convert(abs_s, i128_typ, u128_typ);
+            (neg, mag)
+        }
+    }
+
+    /// Exact infinite-precision checked arithmetic via sign-magnitude (`constexpr::Exact`
+    /// semantics in IR): handles any combination of operand widths (up to 128 bits),
+    /// signedness, and destination precision `1..=128` (including bit-fields).
+    #[allow(clippy::too_many_arguments)]
+    fn linearize_checked_arith_exact(
         &mut self,
         op: crate::parse::ast::CheckedOp,
-        a: PseudoId,
-        b: PseudoId,
-        addr: PseudoId,
-        dst: TypeId,
+        av: PseudoId,
+        a_typ: TypeId,
+        bv: PseudoId,
+        b_typ: TypeId,
+        store_to: Option<(PseudoId, TypeId)>,
+        dst_bits: u32,
+        dst_unsigned: bool,
     ) -> PseudoId {
         use crate::parse::ast::CheckedOp;
+        let int_id = self.types.int_id;
+        let u64_typ = self.types.ulong_id;
+        let i128_typ = self.types.int128_id;
+        let u128_typ = self.types.uint128_id;
         let bin = match op {
             CheckedOp::Add => BinaryOp::Add,
             CheckedOp::Sub => BinaryOp::Sub,
             CheckedOp::Mul => BinaryOp::Mul,
         };
-        let r = self.emit_binary(bin, a, b, dst, dst);
-        let dst_size = self.types.value_bits(dst);
-        self.emit(Instruction::store(r, addr, 0, dst, dst_size));
 
-        let int_id = self.types.int_id;
-        let unsigned = self.types.is_unsigned(dst);
+        // 1. Wrapped result modulo 2^dst_bits: two's-complement add/sub/mul
+        //    mod 2^k (k <= 128) depends only on each operand's value mod 2^128.
+        if let Some((addr, dst_typ)) = store_to {
+            let a_ext_typ = if self.types.is_unsigned(a_typ) {
+                u128_typ
+            } else {
+                i128_typ
+            };
+            let b_ext_typ = if self.types.is_unsigned(b_typ) {
+                u128_typ
+            } else {
+                i128_typ
+            };
+            let a_ext = self.emit_convert(av, a_typ, a_ext_typ);
+            let a128 = self.emit_convert(a_ext, a_ext_typ, u128_typ);
+            let b_ext = self.emit_convert(bv, b_typ, b_ext_typ);
+            let b128 = self.emit_convert(b_ext, b_ext_typ, u128_typ);
+            let wrapped128 = self.emit_binary(bin, a128, b128, u128_typ, u128_typ);
+            let stored = self.emit_convert(wrapped128, u128_typ, dst_typ);
+            let dst_size = self.types.value_bits(dst_typ);
+            self.emit(Instruction::store(stored, addr, 0, dst_typ, dst_size));
+        }
 
-        match (op, unsigned) {
-            // The sum wrapped exactly when it came out below an addend.
-            (CheckedOp::Add, true) => self.emit_binary(BinaryOp::Lt, r, a, int_id, dst),
-            // A difference is representable exactly when it is not negative.
-            (CheckedOp::Sub, true) => self.emit_binary(BinaryOp::Lt, a, b, int_id, dst),
-            // Signed addition overflows when both addends differ in sign from
-            // the result, which is what `(a^r) & (b^r)` being negative says.
-            (CheckedOp::Add, false) | (CheckedOp::Sub, false) => {
-                // Addition: `(a^r) & (b^r)` -- both addends differ in sign
-                // from the sum. Subtraction: `(a^b) & (a^r)` -- the operands
-                // differ in sign and the result differs from the minuend.
-                let (p, q) = match op {
-                    CheckedOp::Add => (b, r),
-                    _ => (b, r),
-                };
-                let x1 = match op {
-                    CheckedOp::Add => self.emit_binary(BinaryOp::BitXor, a, q, dst, dst),
-                    _ => self.emit_binary(BinaryOp::BitXor, a, p, dst, dst),
-                };
-                let x2 = match op {
-                    CheckedOp::Add => self.emit_binary(BinaryOp::BitXor, p, q, dst, dst),
-                    _ => self.emit_binary(BinaryOp::BitXor, a, q, dst, dst),
-                };
-                let both = self.emit_binary(BinaryOp::BitAnd, x1, x2, dst, dst);
-                let zero = self.emit_const(0, dst);
-                self.emit_binary(BinaryOp::Lt, both, zero, int_id, dst)
-            }
-            // Multiplication is checked on magnitudes, in unsigned arithmetic
-            // that cannot itself overflow: |a| exceeds the largest multiplier
-            // that still fits exactly when it is above `limit / |b|`. The
-            // limit depends on the sign of the product, since the negative
-            // range holds one more value than the positive one.
-            (CheckedOp::Mul, _) => {
-                let u = self.types.uint128_id;
-                let (ua, ub, limit) = if unsigned {
-                    let max = self.emit_const(-1i128, u);
-                    (a, b, max)
+        // 2. Exact mathematical (res_neg, res_mag, mag_overflow).
+        let (neg_a, mag_a) = self.split_sign_magnitude(av, a_typ);
+        let (neg_b_raw, mag_b) = self.split_sign_magnitude(bv, b_typ);
+        let one_int = self.emit_const(1, int_id);
+        let zero_u128 = self.emit_const(0, u128_typ);
+
+        let (res_neg, res_mag, mag_overflow) = match op {
+            CheckedOp::Add | CheckedOp::Sub => {
+                let neg_b = if op == CheckedOp::Sub {
+                    self.emit_binary(BinaryOp::BitXor, neg_b_raw, one_int, int_id, int_id)
                 } else {
-                    // `(x ^ (x >> 127)) - (x >> 127)` is |x| as a bit pattern,
-                    // exact for the most negative value too.
-                    let sh = self.emit_const(127, self.types.int_id);
-                    let ma = self.emit_binary(BinaryOp::Shr, a, sh, dst, dst);
-                    let mb = self.emit_binary(BinaryOp::Shr, b, sh, dst, dst);
-                    let xa = self.emit_binary(BinaryOp::BitXor, a, ma, dst, dst);
-                    let xb = self.emit_binary(BinaryOp::BitXor, b, mb, dst, dst);
-                    let aa = self.emit_binary(BinaryOp::Sub, xa, ma, dst, dst);
-                    let ab = self.emit_binary(BinaryOp::Sub, xb, mb, dst, dst);
-                    let ua = self.emit_convert(aa, dst, u);
-                    let ub = self.emit_convert(ab, dst, u);
-                    // Signs differ: the product may reach 2^127, one past the
-                    // largest positive value.
-                    let sx = self.emit_binary(BinaryOp::BitXor, a, b, dst, dst);
-                    let sm = self.emit_binary(BinaryOp::Shr, sx, sh, dst, dst);
-                    let smu = self.emit_convert(sm, dst, u);
-                    let one = self.emit_const(1, u);
-                    let neg = self.emit_binary(BinaryOp::BitAnd, smu, one, u, u);
-                    let smax = self.emit_const(i128::MAX, u);
-                    let limit = self.emit_binary(BinaryOp::Add, smax, neg, u, u);
-                    (ua, ub, limit)
+                    neg_b_raw
                 };
-                // Zero multiplies never overflow, and dividing by the zero
-                // would trap, so the divisor is nudged to one and the whole
-                // answer gated on it.
-                let zero = self.emit_const(0, u);
-                let nz = self.emit_binary(BinaryOp::Ne, ub, zero, int_id, u);
-                let nzu = self.emit_convert(nz, int_id, u);
-                let one = self.emit_const(1, u);
-                let bump = self.emit_binary(BinaryOp::BitXor, nzu, one, u, u);
-                let d = self.emit_binary(BinaryOp::Add, ub, bump, u, u);
-                let q = self.emit_binary(BinaryOp::Div, limit, d, u, u);
-                let over = self.emit_binary(BinaryOp::Gt, ua, q, int_id, u);
-                self.emit_binary(BinaryOp::BitAnd, over, nz, int_id, int_id)
+                let same_sign = self.emit_binary(BinaryOp::Eq, neg_a, neg_b, int_id, int_id);
+
+                // Same sign: magnitude adds with 1-bit carry out.
+                let sum = self.emit_binary(BinaryOp::Add, mag_a, mag_b, u128_typ, u128_typ);
+                let carry = self.emit_binary(BinaryOp::Lt, sum, mag_a, int_id, u128_typ);
+
+                // Opposite sign: magnitude is |mag_a - mag_b|, sign is the larger operand's.
+                let a_ge_b = self.emit_binary(BinaryOp::Ge, mag_a, mag_b, int_id, u128_typ);
+                let diff_ab = self.emit_binary(BinaryOp::Sub, mag_a, mag_b, u128_typ, u128_typ);
+                let diff_ba = self.emit_binary(BinaryOp::Sub, mag_b, mag_a, u128_typ, u128_typ);
+                let diff_mag = self.select_u128(a_ge_b, diff_ab, diff_ba);
+                let diff_neg = self.select_bit_int(a_ge_b, neg_a, neg_b);
+
+                let res_mag = self.select_u128(same_sign, sum, diff_mag);
+                let raw_neg = self.select_bit_int(same_sign, neg_a, diff_neg);
+                let zero_int = self.emit_const(0, int_id);
+                let mag_ovf = self.select_bit_int(same_sign, carry, zero_int);
+                // Normalize -0 to +0: if mag_ovf == 0 and res_mag == 0, clear sign.
+                let mag_nz = self.emit_binary(BinaryOp::Ne, res_mag, zero_u128, int_id, u128_typ);
+                let any_nz = self.emit_binary(BinaryOp::BitOr, mag_nz, mag_ovf, int_id, int_id);
+                let res_neg = self.emit_binary(BinaryOp::BitAnd, raw_neg, any_nz, int_id, int_id);
+                (res_neg, res_mag, mag_ovf)
             }
+            CheckedOp::Mul => {
+                // Split mag_a = (ah << 64) | al, mag_b = (bh << 64) | bl.
+                let sh64 = self.emit_const(64, int_id);
+                let zero64 = self.emit_const(0, u64_typ);
+                let al64 = self.emit_convert(mag_a, u128_typ, u64_typ);
+                let ah128 = self.emit_binary(BinaryOp::Shr, mag_a, sh64, u128_typ, u128_typ);
+                let ah64 = self.emit_convert(ah128, u128_typ, u64_typ);
+                let bl64 = self.emit_convert(mag_b, u128_typ, u64_typ);
+                let bh128 = self.emit_binary(BinaryOp::Shr, mag_b, sh64, u128_typ, u128_typ);
+                let bh64 = self.emit_convert(bh128, u128_typ, u64_typ);
+
+                let al = self.emit_convert(al64, u64_typ, u128_typ);
+                let ah = self.emit_convert(ah64, u64_typ, u128_typ);
+                let bl = self.emit_convert(bl64, u64_typ, u128_typ);
+                let bh = self.emit_convert(bh64, u64_typ, u128_typ);
+
+                let p0 = self.emit_binary(BinaryOp::Mul, al, bl, u128_typ, u128_typ);
+                let p0_hi = self.emit_binary(BinaryOp::Shr, p0, sh64, u128_typ, u128_typ);
+                let p1 = self.emit_binary(BinaryOp::Mul, ah, bl, u128_typ, u128_typ);
+                let p2 = self.emit_binary(BinaryOp::Mul, al, bh, u128_typ, u128_typ);
+
+                // When !(ah != 0 && bh != 0), at least one of p1/p2 is 0, so
+                // `p0_hi + p1 + p2` cannot overflow u128; product >= 2^128 iff
+                // `(ah != 0 && bh != 0)` or `((p0_hi + p1 + p2) >> 64) != 0`.
+                let ah_nz = self.emit_binary(BinaryOp::Ne, ah64, zero64, int_id, u64_typ);
+                let bh_nz = self.emit_binary(BinaryOp::Ne, bh64, zero64, int_id, u64_typ);
+                let both_hi = self.emit_binary(BinaryOp::BitAnd, ah_nz, bh_nz, int_id, int_id);
+
+                let mid1 = self.emit_binary(BinaryOp::Add, p0_hi, p1, u128_typ, u128_typ);
+                let mid = self.emit_binary(BinaryOp::Add, mid1, p2, u128_typ, u128_typ);
+                let mid_hi = self.emit_binary(BinaryOp::Shr, mid, sh64, u128_typ, u128_typ);
+                let mid_ovf = self.emit_binary(BinaryOp::Ne, mid_hi, zero_u128, int_id, u128_typ);
+                let mag_ovf = self.emit_binary(BinaryOp::BitOr, both_hi, mid_ovf, int_id, int_id);
+
+                let res_mag = self.emit_binary(BinaryOp::Mul, mag_a, mag_b, u128_typ, u128_typ);
+                let a_nz = self.emit_binary(BinaryOp::Ne, mag_a, zero_u128, int_id, u128_typ);
+                let b_nz = self.emit_binary(BinaryOp::Ne, mag_b, zero_u128, int_id, u128_typ);
+                let prod_nz = self.emit_binary(BinaryOp::BitAnd, a_nz, b_nz, int_id, int_id);
+                let raw_neg = self.emit_binary(BinaryOp::BitXor, neg_a, neg_b_raw, int_id, int_id);
+                let res_neg = self.emit_binary(BinaryOp::BitAnd, raw_neg, prod_nz, int_id, int_id);
+                (res_neg, res_mag, mag_ovf)
+            }
+        };
+
+        // 3. Test whether `(res_neg, res_mag, mag_overflow)` fits in `(dst_bits, dst_unsigned)`.
+        if dst_unsigned {
+            let max_mag: u128 = if dst_bits >= 128 {
+                u128::MAX
+            } else {
+                (1u128 << dst_bits) - 1
+            };
+            let max_c = self.emit_const(max_mag as i128, u128_typ);
+            let too_big = self.emit_binary(BinaryOp::Gt, res_mag, max_c, int_id, u128_typ);
+            let bad_sign = self.emit_binary(BinaryOp::BitOr, mag_overflow, res_neg, int_id, int_id);
+            self.emit_binary(BinaryOp::BitOr, bad_sign, too_big, int_id, int_id)
+        } else {
+            // Positive limit is 2^(dst_bits - 1) - 1; negative limit is 2^(dst_bits - 1).
+            let pos_max: u128 = (1u128 << (dst_bits - 1)) - 1;
+            let pos_max_c = self.emit_const(pos_max as i128, u128_typ);
+            let neg_u = self.emit_convert(res_neg, int_id, u128_typ);
+            let limit = self.emit_binary(BinaryOp::Add, pos_max_c, neg_u, u128_typ, u128_typ);
+            let too_big = self.emit_binary(BinaryOp::Gt, res_mag, limit, int_id, u128_typ);
+            self.emit_binary(BinaryOp::BitOr, mag_overflow, too_big, int_id, int_id)
         }
     }
 
-    /// `__builtin_*_overflow`: compute exactly, store the wrapped result, and
-    /// answer whether wrapping lost anything.
+    /// `__builtin_*_overflow[_p]`: compute with infinite mathematical precision,
+    /// store the wrapped result when `dest` is `CheckedDest::Store`, and answer
+    /// whether the exact result did not fit in the destination's precision.
     fn linearize_checked_arith(
         &mut self,
         op: &crate::parse::ast::CheckedOp,
         a: &Expr,
         b: &Expr,
-        res: &Expr,
-        store: bool,
+        dest: &crate::parse::ast::CheckedDest,
     ) -> PseudoId {
+        use crate::parse::ast::CheckedDest;
         let a_typ = self.expr_type(a);
         let b_typ = self.expr_type(b);
-        let res_typ = self.expr_type(res);
-        // The `_p` forms name the destination type with a value rather than a
-        // pointer to one, and store nothing -- so the type to ask about is
-        // `res`'s own, not its pointee's.
-        let dst_typ = if store {
-            self.types.base_type(res_typ).unwrap_or(self.types.int_id)
-        } else {
-            res_typ
+
+        let av = self.linearize_expr(a);
+        let bv = self.linearize_expr(b);
+        // Always evaluate the 3rd argument for side effects (GCC evaluates it
+        // even for `_p` forms).
+        let (store_to, dst_bits, dst_unsigned, is_bitfield) = match dest {
+            CheckedDest::Store(ptr_expr) => {
+                let ptr_typ = self.expr_type(ptr_expr);
+                let dst_typ = self.types.base_type(ptr_typ).unwrap_or(self.types.int_id);
+                let addr = self.linearize_expr(ptr_expr);
+                (
+                    Some((addr, dst_typ)),
+                    self.types.value_bits(dst_typ).get(),
+                    self.types.is_unsigned(dst_typ),
+                    false,
+                )
+            }
+            CheckedDest::TypeOf {
+                expr,
+                bits,
+                unsigned,
+            } => {
+                let _ = self.linearize_expr(expr);
+                let expr_typ = self.expr_type(expr);
+                let is_bf = *bits != self.types.value_bits(expr_typ).get();
+                (None, *bits, *unsigned, is_bf)
+            }
         };
 
-        let all_unsigned = self.types.is_unsigned(a_typ)
-            && self.types.is_unsigned(b_typ)
-            && self.types.is_unsigned(dst_typ);
-        // A difference can be negative even when every operand is
-        // unsigned, and negative is exactly the unrepresentable case
-        // for an unsigned destination. Computing it in an unsigned
-        // `wide` wraps it instead, and then nothing downstream can see
-        // it: `exact < 0` is never true in unsigned arithmetic, and
-        // with `wide == dst_typ` the narrow fast path reports a hard
-        // "no overflow". `__builtin_sub_overflow(0u, 1u, &u128)`
-        // answered 0 where gcc answers 1.
-        //
-        // A sum or product of unsigned operands still needs the
-        // unsigned range: two 64-bit values can exceed the signed
-        // 128-bit maximum. A difference cannot -- it needs one bit
-        // more than the wider operand, and both are under 128 here --
-        // so signing it costs nothing.
+        // Any 128-bit operand, 128-bit destination, or sub-type bit-field uses
+        // the exact sign-magnitude lowering.
+        if self.types.value_bits(a_typ) >= Bits::new(128)
+            || self.types.value_bits(b_typ) >= Bits::new(128)
+            || dst_bits >= 128
+            || is_bitfield
+        {
+            return self.linearize_checked_arith_exact(
+                *op,
+                av,
+                a_typ,
+                bv,
+                b_typ,
+                store_to,
+                dst_bits,
+                dst_unsigned,
+            );
+        }
+
+        // Fast path: both operands and destination are <= 64 bits (non-bitfield),
+        // so the exact mathematical result fits in 128 bits (`u128` for
+        // all-unsigned add/mul, `i128` otherwise).
+        let dst_typ = match (store_to, dest) {
+            (Some((_, t)), _) => t,
+            (None, CheckedDest::TypeOf { expr, .. }) => self.expr_type(expr),
+            (None, CheckedDest::Store(_)) => unreachable!(),
+        };
+        let all_unsigned =
+            self.types.is_unsigned(a_typ) && self.types.is_unsigned(b_typ) && dst_unsigned;
         let subtracting = matches!(op, crate::parse::ast::CheckedOp::Sub);
         let wide = if all_unsigned && !subtracting {
             self.types.uint128_id
         } else {
             self.types.int128_id
         };
-
-        let av = self.linearize_expr(a);
-        let bv = self.linearize_expr(b);
-        // Evaluated either way. For the storing forms this is the address to
-        // write through; for the `_p` forms the value is discarded, but gcc
-        // still evaluates the argument -- `__builtin_add_overflow_p(1, 1, i++)`
-        // increments `i` -- and a side effect that happens under gcc and not
-        // here is exactly the kind of difference that goes unnoticed until it
-        // changes a result.
-        let addr = self.linearize_expr(res);
 
         let aw = self.emit_convert(av, a_typ, wide);
         let bw = self.emit_convert(bv, b_typ, wide);
@@ -7100,74 +7209,11 @@ impl<'a> Linearizer<'a> {
             crate::parse::ast::CheckedOp::Sub => BinaryOp::Sub,
             crate::parse::ast::CheckedOp::Mul => BinaryOp::Mul,
         };
-        if self.types.value_bits(dst_typ) >= Bits::new(128) {
-            // A 128-bit destination has no wider type to compute in,
-            // so "did narrowing lose anything" would compare a value
-            // to itself -- `linearize_checked_arith_wide` below
-            // examines the result directly instead. Where the
-            // computation in `wide` is nevertheless exact, the check
-            // becomes "is the exact value representable at all". The
-            // two differ for a negative operand with an unsigned
-            // destination: `__builtin_add_overflow(-1, 5u, &u128)` is
-            // 4, not 2^128-1 + 5.
-            //
-            // Exactness is not "narrower than the destination":
-            // `(u64)-1 * (u64)-1` is just under 2^128, which fits
-            // `unsigned __int128` but *not* `__int128`, so the exact
-            // computation would itself wrap. Count magnitude bits --
-            // `w` for an unsigned operand, `w-1` for a signed one --
-            // and require the result to fit `wide`.
-            let magnitude_bits = |t: TypeId| {
-                let w = self.types.value_bits(t).get();
-                if self.types.is_unsigned(t) {
-                    w
-                } else {
-                    w - 1
-                }
-            };
-            let (ma, mb) = (magnitude_bits(a_typ), magnitude_bits(b_typ));
-            let room = if self.types.is_unsigned(wide) {
-                128
-            } else {
-                127
-            };
-            let exact_fits = match op {
-                crate::parse::ast::CheckedOp::Mul => ma + mb <= room,
-                // A sum or difference needs one bit more than the wider
-                // operand, i.e. `ma.max(mb) + 1 <= room`.
-                _ => ma.max(mb) < room,
-            };
-            if self.types.value_bits(a_typ) < Bits::new(128)
-                && self.types.value_bits(b_typ) < Bits::new(128)
-                && exact_fits
-            {
-                let exact = self.emit_binary(bin, aw, bw, wide, wide);
-                let dst_size = self.types.value_bits(dst_typ);
-                let narrowed = self.emit_convert(exact, wide, dst_typ);
-                if store {
-                    self.emit(Instruction::store(narrowed, addr, 0, dst_typ, dst_size));
-                }
-                // `wide` is unsigned only when the destination is too,
-                // so the two agree except when a signed exact value has
-                // to land in an unsigned destination -- where the
-                // negatives are precisely the unrepresentable ones.
-                return if wide == dst_typ {
-                    self.emit_const(0, self.types.int_id)
-                } else {
-                    let zero = self.emit_const(0, wide);
-                    self.emit_binary(BinaryOp::Lt, exact, zero, self.types.int_id, wide)
-                };
-            }
-            let a128 = self.emit_convert(av, a_typ, dst_typ);
-            let b128 = self.emit_convert(bv, b_typ, dst_typ);
-            return self.linearize_checked_arith_wide(*op, a128, b128, addr, dst_typ);
-        }
-
         let exact = self.emit_binary(bin, aw, bw, wide, wide);
 
         let narrowed = self.emit_convert(exact, wide, dst_typ);
         let dst_size = self.types.value_bits(dst_typ);
-        if store {
+        if let Some((addr, _)) = store_to {
             self.emit(Instruction::store(narrowed, addr, 0, dst_typ, dst_size));
         }
 
@@ -7474,13 +7520,9 @@ impl<'a> Linearizer<'a> {
             // Signedness of the wide type follows the operands: a product of
             // two 64-bit unsigned values can exceed the signed 128-bit range,
             // so all-unsigned operands compute unsigned.
-            ExprKind::CheckedArith {
-                op,
-                a,
-                b,
-                res,
-                store,
-            } => self.linearize_checked_arith(op, a, b, res, *store),
+            ExprKind::CheckedArith { op, a, b, dest } => {
+                self.linearize_checked_arith(op, a, b, dest)
+            }
 
             ExprKind::IntLit(val) => {
                 let typ = self.expr_type(expr);

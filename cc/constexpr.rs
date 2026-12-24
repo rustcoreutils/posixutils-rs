@@ -549,9 +549,13 @@ fn eval_unnormalized(env: &impl ConstEnv, scope: ConstScope, expr: &Expr) -> Opt
             op,
             a,
             b,
-            res,
-            store: false,
-        } => eval_overflow_p(env, scope, *op, a, b, res),
+            dest:
+                crate::parse::ast::CheckedDest::TypeOf {
+                    expr: res,
+                    bits,
+                    unsigned,
+                },
+        } => eval_overflow_p(env, scope, *op, a, b, res, *bits, *unsigned),
 
         _ => None,
     }
@@ -559,12 +563,13 @@ fn eval_unnormalized(env: &impl ConstEnv, scope: ConstScope, expr: &Expr) -> Opt
 
 /// `__builtin_add_overflow_p(a, b, res)` and its `sub`/`mul` siblings, which
 /// gcc makes an integer constant expression when `a` and `b` are: whether
-/// the exact `a op b` fits `res`'s type. gnulib's intprops.h builds
+/// the exact `a op b` fits `(bits, unsigned)`. gnulib's intprops.h builds
 /// `INT_ADD_OVERFLOW` on it, and test-intprops.c puts that in `verify`.
 ///
-/// `res` is read for its type, but it is evaluated, so one with a side
-/// effect makes the call no constant; here it must be a constant itself,
-/// which every `(T) 0` is.
+/// `res` is read for its type (or bit-field precision), but it is evaluated,
+/// so one with a side effect makes the call no constant; here it must be a
+/// constant itself, which every `(T) 0` is.
+#[allow(clippy::too_many_arguments)]
 fn eval_overflow_p(
     env: &impl ConstEnv,
     scope: ConstScope,
@@ -572,6 +577,8 @@ fn eval_overflow_p(
     a: &Expr,
     b: &Expr,
     res: &Expr,
+    bits: u32,
+    unsigned: bool,
 ) -> Option<i128> {
     let types = env.types();
     let dst = res.typ?;
@@ -587,7 +594,7 @@ fn eval_overflow_p(
         CheckedOp::Mul => a.mul(b),
     };
     // A magnitude past u128 fits no type.
-    let fits = exact.is_some_and(|v| v.fits(types.value_bits(dst).get(), types.is_unsigned(dst)));
+    let fits = exact.is_some_and(|v| v.fits(bits, unsigned));
     Some(i128::from(!fits))
 }
 

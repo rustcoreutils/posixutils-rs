@@ -18,6 +18,33 @@ use crate::types::{TypeId, TypeKind, TypeModifiers, TypeTable};
 
 // Operators
 
+/// Destination of a checked-arithmetic builtin (`__builtin_{add,sub,mul}_overflow[_p]`).
+///
+/// Separates the storing forms (whose third argument is a pointer to the
+/// destination) from the predicate-only `_p` forms (whose third argument is a
+/// value evaluated only for side effects, carrying the destination's exact
+/// bit-width — including bit-field precision — and signedness).
+#[derive(Debug, Clone)]
+pub enum CheckedDest {
+    /// Store the wrapped result through pointer `ptr`.
+    Store(Box<Expr>),
+    /// Predicate-only (`_p` forms): evaluate `expr` and test whether the exact
+    /// mathematical result fits in `(bits, unsigned)` without storing anything.
+    TypeOf {
+        expr: Box<Expr>,
+        bits: u32,
+        unsigned: bool,
+    },
+}
+
+impl CheckedDest {
+    pub fn expr(&self) -> &Expr {
+        match self {
+            Self::Store(e) | Self::TypeOf { expr: e, .. } => e,
+        }
+    }
+}
+
 /// Which operation a checked-arithmetic builtin performs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CheckedOp {
@@ -1260,16 +1287,7 @@ pub enum ExprKind {
         op: CheckedOp,
         a: Box<Expr>,
         b: Box<Expr>,
-        /// Where the wrapped result goes, and what its type is.
-        ///
-        /// For the `__builtin_*_overflow` forms this is a *pointer* to the
-        /// destination, and the wrapped result is stored through it. For the
-        /// `_p` forms it is a plain value that is never evaluated: gcc takes
-        /// it for its type alone, to say what "fits" is being asked about.
-        res: Box<Expr>,
-        /// False for the `_p` forms: `res` is a value, not a pointer, and
-        /// nothing is stored.
-        store: bool,
+        dest: CheckedDest,
     },
 
     /// __builtin_ctzll(x)
@@ -2841,9 +2859,9 @@ impl Expr {
                 cond: a,
                 then_expr: b,
                 else_expr: c,
-            }
-            | K::CheckedArith { a, b, res: c, .. }
-            | K::GnuAtomicRmw {
+            } => vec![a, b, c],
+            K::CheckedArith { a, b, dest, .. } => vec![a, b, dest.expr()],
+            K::GnuAtomicRmw {
                 ptr: a,
                 val: b,
                 order: c,

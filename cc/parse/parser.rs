@@ -793,12 +793,10 @@ impl<'a> Parser<'a> {
         }
 
         // Another declarator: C17 6.7.6's direct-declarator is
-        // `( declarator )` recursively, so `int ((q));` and `int (((*h)));`
-        // are as legal as one level, and 5.2.4.1 requires 63 of them. This
-        // costs no ambiguity: after the `(` of a declarator the only other
-        // continuations are `)`, `...`, a declaration specifier, or a K&R
-        // identifier, and a parameter list can never begin with `(`.
-        if self.is_special(b'(') {
+        // `( declarator )` recursively, and 6.7.7's direct-abstract-declarator
+        // is `( abstract-declarator )`, which may begin with `[` as in
+        // `int ([4])`. A parameter list can never begin with `(` or `[`.
+        if self.is_special(b'(') || self.is_special(b'[') {
             return true;
         }
 

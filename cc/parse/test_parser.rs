@@ -10421,3 +10421,17 @@ void knr(a)
     parse_tu(src).unwrap();
     assert_eq!(crate::diag::error_count(), before);
 }
+
+#[test]
+fn test_parenthesized_array_abstract_declarator() {
+    let src = r#"
+typedef int intx4[4];
+int f8(intx4, int);
+int f8(int ([4]), int);
+int f8(int y[4], int i) { return y[i]; }
+_Static_assert(sizeof(int ([4])) == 4 * sizeof(int), "parenthesized array type-name");
+"#;
+    let before = crate::diag::error_count();
+    parse_tu(src).unwrap();
+    assert_eq!(crate::diag::error_count(), before);
+}

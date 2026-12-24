@@ -1351,3 +1351,24 @@ int main(void)
 "#;
     compile_and_run_everywhere("c89_tag_scope_everywhere_mega", code);
 }
+
+/// C17 6.7.7: a parenthesized abstract declarator may open with `[` (as in
+/// `int ([4])`), which must parse as a grouped array declarator rather than
+/// a function parameter list.
+#[test]
+fn c89_parenthesized_array_abstract_declarator() {
+    let code = r#"
+typedef int intx4[4];
+int pick(intx4, int);
+int pick(int ([4]), int);
+int pick(int y[4], int i) { return y[i]; }
+
+int main(void) {
+    int a[4] = { 10, 20, 30, 40 };
+    if (sizeof(int ([4])) != 4 * sizeof(int)) return 1;
+    if (pick(a, 2) != 30) return 2;
+    return 0;
+}
+"#;
+    compile_and_run_everywhere("parenthesized_array_abstract_declarator", code);
+}

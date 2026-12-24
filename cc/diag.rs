@@ -57,23 +57,31 @@ impl Position {
 
 impl fmt::Display for Position {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        // Get filename from global registry
-        let name = STREAMS.with(|s| {
-            s.borrow()
-                .get_name(self.stream)
-                .map(|n| n.to_string())
-                .unwrap_or_else(|| "<unknown>".to_string())
-        });
+        let (name, line, col) = effective_position(*self);
 
-        if self.col > 0 {
-            write!(f, "{}:{}:{}", name, self.line, self.col)
+        if col > 0 {
+            write!(f, "{}:{}:{}", name, line, col)
         } else {
-            write!(f, "{}:{}", name, self.line)
+            write!(f, "{}:{}", name, line)
         }
     }
 }
 
 // Stream (Input Source)
+
+/// One `#line` or `# N "file" flags` presumed-location mapping inside a
+/// physical stream, effective starting at physical line `phys_line`.
+#[derive(Debug, Clone, Copy)]
+struct LineMapEntry {
+    /// First physical line in this stream governed by the directive.
+    phys_line: u32,
+    /// Presumed stream ID (may equal the physical stream ID).
+    target_stream: u32,
+    /// Presumed line number assigned to `phys_line`.
+    line_num: u32,
+    /// Whether text governed by this mapping comes from a system header.
+    is_system: bool,
+}
 
 /// Input stream information for tracking source files and includes.
 #[derive(Debug, Clone)]
@@ -88,6 +96,9 @@ pub struct Stream {
     /// file carries the whole of glibc with it, and its warnings are not the
     /// user's to act on.
     pub is_system: bool,
+    /// Presumed-location mappings established by `#line` and linemarkers in
+    /// this physical stream, sorted by `phys_line`.
+    line_map: Vec<LineMapEntry>,
 }
 
 impl Stream {
@@ -96,6 +107,7 @@ impl Stream {
             name,
             include_pos: None,
             is_system: false,
+            line_map: Vec::new(),
         }
     }
 
@@ -104,6 +116,7 @@ impl Stream {
             name,
             include_pos: Some(include_pos),
             is_system: false,
+            line_map: Vec::new(),
         }
     }
 }
@@ -175,13 +188,86 @@ impl StreamRegistry {
             .map(|pos| pos.stream)
     }
 
+    /// Record a `#line` / linemarker mapping on physical stream `origin`
+    /// starting at physical line `phys_line`.
+    pub fn add_line_map(
+        &mut self,
+        origin: u32,
+        phys_line: u32,
+        target_stream: u32,
+        line_num: u32,
+        is_system: bool,
+        fallback_name: &str,
+    ) {
+        while self.streams.len() <= origin as usize {
+            let name = if self.streams.len() == origin as usize {
+                fallback_name.to_string()
+            } else {
+                "<unknown>".to_string()
+            };
+            self.streams.push(Stream::new(name));
+        }
+        let entry = LineMapEntry {
+            phys_line,
+            target_stream,
+            line_num,
+            is_system,
+        };
+        let map = &mut self.streams[origin as usize].line_map;
+        let idx = map.partition_point(|e| e.phys_line < phys_line);
+        if idx < map.len() && map[idx].phys_line == phys_line {
+            map[idx] = entry;
+        } else {
+            map.insert(idx, entry);
+        }
+    }
+
+    /// Clear any `#line` mappings attached to `stream` (e.g. when a unit test
+    /// reuses stream 0 without re-initializing the registry).
+    pub fn reset_line_map(&mut self, stream: u32) {
+        if let Some(st) = self.streams.get_mut(stream as usize) {
+            st.line_map.clear();
+        }
+    }
+
+    /// Resolve a physical position to `(effective_stream, effective_line, is_system)`.
+    pub fn resolve_position(&self, pos: Position) -> (u32, u32, bool) {
+        let Some(stream) = self.streams.get(pos.stream as usize) else {
+            return (pos.stream, pos.line, false);
+        };
+        if !stream.line_map.is_empty() {
+            let idx = stream.line_map.partition_point(|e| e.phys_line <= pos.line);
+            if idx > 0 {
+                let entry = stream.line_map[idx - 1];
+                let line = entry.line_num.saturating_add(pos.line - entry.phys_line);
+                return (entry.target_stream, line, entry.is_system);
+            }
+        }
+        (pos.stream, pos.line, stream.is_system)
+    }
+
+    /// Whether warnings at `pos` are suppressed by system-header status.
+    pub fn position_is_system(&self, pos: Position) -> bool {
+        self.resolve_position(pos).2
+    }
+
     /// Get effective filename and line for a position
     pub fn effective_position(&self, pos: Position) -> (String, u32, u16) {
-        if let Some(stream) = self.streams.get(pos.stream as usize) {
-            (stream.name.clone(), pos.line, pos.col)
+        let (eff_stream, eff_line, _) = self.resolve_position(pos);
+        if let Some(stream) = self.streams.get(eff_stream as usize) {
+            (stream.name.clone(), eff_line, pos.col)
         } else {
-            ("<unknown>".to_string(), pos.line, pos.col)
+            ("<unknown>".to_string(), eff_line, pos.col)
         }
+    }
+
+    /// Get effective filename for `pos`, returning `None` if its stream is not
+    /// registered.
+    pub fn effective_file(&self, pos: Position) -> Option<String> {
+        let (eff_stream, _, _) = self.resolve_position(pos);
+        self.streams
+            .get(eff_stream as usize)
+            .map(|s| s.name.clone())
     }
 
     /// Clear all streams (for reuse between compilations)
@@ -209,9 +295,45 @@ pub fn stream_is_system(id: u32) -> bool {
     STREAMS.with(|s| s.borrow().is_system(id))
 }
 
+/// Whether `pos` lies in a system header (taking `#line`/linemarkers into account).
+pub fn position_is_system(pos: Position) -> bool {
+    STREAMS.with(|s| s.borrow().position_is_system(pos))
+}
+
 /// Mark a stream as a system header, silencing its warnings.
 pub fn set_stream_system(id: u32, is_system: bool) {
     STREAMS.with(|s| s.borrow_mut().set_system(id, is_system));
+}
+
+/// Record a `#line` / linemarker presumed-location mapping on `origin`.
+pub fn add_line_map(
+    origin: u32,
+    phys_line: u32,
+    target_stream: u32,
+    line_num: u32,
+    is_system: bool,
+    fallback_name: &str,
+) {
+    STREAMS.with(|s| {
+        s.borrow_mut().add_line_map(
+            origin,
+            phys_line,
+            target_stream,
+            line_num,
+            is_system,
+            fallback_name,
+        )
+    });
+}
+
+/// Clear `#line` mappings for `stream`.
+pub fn reset_line_map(stream: u32) {
+    STREAMS.with(|s| s.borrow_mut().reset_line_map(stream));
+}
+
+/// Resolve a physical position to `(effective_stream, effective_line, is_system)`.
+pub fn resolve_position(pos: Position) -> (u32, u32, bool) {
+    STREAMS.with(|s| s.borrow().resolve_position(pos))
 }
 
 pub fn init_included_stream(name: &str, include_pos: Position) -> u32 {
@@ -221,6 +343,11 @@ pub fn init_included_stream(name: &str, include_pos: Position) -> u32 {
 /// Resolve a position to `(file, line, column)`.
 pub fn effective_position(pos: Position) -> (String, u32, u16) {
     STREAMS.with(|s| s.borrow().effective_position(pos))
+}
+
+/// Resolve the presumed file name of `pos`, if its stream is registered.
+pub fn effective_file(pos: Position) -> Option<String> {
+    STREAMS.with(|s| s.borrow().effective_file(pos))
 }
 
 /// The name registered for a stream.
@@ -904,7 +1031,7 @@ fn give_pedwarn(group: Option<&str>, pos: Position, msg: &str) {
 
 /// Is a warning at `pos` not shown: under `-w`, or in a system header?
 fn hidden(pos: Position) -> bool {
-    warnings_suppressed() || STREAMS.with(|s| s.borrow().is_system(pos.stream))
+    warnings_suppressed() || STREAMS.with(|s| s.borrow().position_is_system(pos))
 }
 
 /// Every warning goes through here: a warning in `group` (`None`: in none

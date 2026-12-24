@@ -14,9 +14,9 @@ use super::lexer::{Token, TokenType};
 /// Where the token just read came from.
 ///
 /// The distinction is load-bearing once macro expansion pushes its result back
-/// in front of the cursor: a line marker must not be applied twice, and a `#`
-/// that came out of an expansion is not a directive (C17 6.10.3p11 makes that
-/// undefined), so both checks ask this rather than assuming.
+/// in front of the cursor: a `#` that came out of an expansion is not a
+/// directive (C17 6.10.3p11 makes that undefined), so directive recognition
+/// asks this rather than assuming.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Provenance {
     /// Read from the file being preprocessed.
@@ -150,10 +150,9 @@ impl TokenCursor {
     ///
     /// This is recovery, not expansion: a construct was rejected and its tokens
     /// belong to the file, so they keep `Main` provenance and their own
-    /// spacing. Pushing them as an expansion instead would leave the rest of
-    /// the file unpreprocessed -- `remap_pos` skipped, and a `#` no longer
-    /// recognised as a directive, since both of those ask where the token came
-    /// from.
+    /// spacing. Pushing them as an expansion instead would stop `#` from being
+    /// recognised as a directive, since directive dispatch asks where the token
+    /// came from.
     pub(super) fn unread(&mut self, tokens: Vec<Token>) {
         self.pushback.reserve(tokens.len());
         self.pushback

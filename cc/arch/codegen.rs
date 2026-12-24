@@ -783,12 +783,10 @@ impl<I: LirInst + EmitAsm> CodeGenBase<I> {
         }
         // A position in a synthetic stream (`<built-in>`) is in no file and
         // leaves the line table where it was.
-        if let Some((pos, file)) = insn
-            .pos
-            .as_ref()
-            .and_then(|p| Some((p, self.source_files.file_of(p.stream)?)))
-        {
-            let line = pos.line;
+        if let Some((pos, file, line)) = insn.pos.as_ref().and_then(|p| {
+            let (eff_stream, eff_line, _) = crate::diag::resolve_position(*p);
+            Some((p, self.source_files.file_of(eff_stream)?, eff_line))
+        }) {
             if line != self.last_debug_line || file != self.last_debug_file {
                 self.push_directive(Directive::loc(file, line, pos.col.into()));
                 self.last_debug_line = line;
@@ -824,11 +822,12 @@ impl<I: LirInst + EmitAsm> CodeGenBase<I> {
         else {
             return;
         };
-        let Some(file) = self.source_files.file_of(pos.stream) else {
+        let (eff_stream, eff_line, _) = crate::diag::resolve_position(*pos);
+        let Some(file) = self.source_files.file_of(eff_stream) else {
             return;
         };
-        self.push_directive(Directive::loc(file, pos.line, pos.col.into()));
-        self.last_debug_line = pos.line;
+        self.push_directive(Directive::loc(file, eff_line, pos.col.into()));
+        self.last_debug_line = eff_line;
         self.last_debug_file = file;
     }
 

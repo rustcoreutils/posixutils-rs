@@ -2538,8 +2538,9 @@ fn test_line_directive_maps_token_positions() {
         .iter()
         .find(|t| matches!(&t.value, TokenValue::Ident(id) if idents.get_opt(*id) == Some("b")))
         .expect("b");
-    assert_eq!(b.pos.line, 77);
-    assert_eq!(crate::diag::stream_name(b.pos.stream), "renamed.c");
+    let (file, line, _) = crate::diag::effective_position(b.pos);
+    assert_eq!(line, 77);
+    assert_eq!(file, "renamed.c");
 }
 
 /// Conditional directives inside a function-like macro's arguments are
@@ -3464,5 +3465,106 @@ fn test_short_circuited_if_ternary_missing_colon() {
     assert!(
         lines.iter().any(|l| l.contains("expected ':'")),
         "expected missing ':' diagnostic in active #if ternary, got: {lines:?}"
+    );
+}
+
+/// `#line` pointing to the same file or another file must not double-remap
+/// `__LINE__` or clobber `__FILE__` when forwarded through nested macros.
+#[test]
+fn test_line_directive_nested_macros_and_paste() {
+    let src = "\
+#define LOG_AT(m, f, l) m f l
+#define LOG(m) LOG_AT(m, __FILE__, __LINE__)
+#define CAT(a, b) a##b
+#line 300 \"r1.c\"
+LOG(\"same\")
+#line 100 \"parse.y\"
+LOG(\"other\")
+CAT(__LINE__,)
+";
+    let mut idents = IdentTable::new();
+    let stream = diag::init_stream("r1.c");
+    let tokens = Tokenizer::new(src.as_bytes(), stream, &mut idents).tokenize();
+    let (out, _) = preprocess_collecting(
+        tokens,
+        &Target::host(),
+        &mut idents,
+        "r1.c",
+        &PreprocessConfig::default(),
+    );
+    let toks = get_token_strings(&out, &idents);
+    assert_eq!(
+        toks,
+        [
+            "\"same\"",
+            "\"r1.c\"",
+            "300",
+            "\"other\"",
+            "\"parse.y\"",
+            "100",
+            "101",
+        ]
+    );
+}
+
+/// Directive diagnostics, `-E -dD`, and `#pragma` lines after `#line` must
+/// all report the single presumed location (never physical, never doubled).
+#[test]
+fn test_line_directive_diagnostics_and_markers() {
+    let src = "#line 100 \"foo.y\"\n#define 1x\n#if 1 +\n#endif\nint x;\n";
+    let mut idents = IdentTable::new();
+    let stream = diag::init_stream("l2.c");
+    let tokens = Tokenizer::new(src.as_bytes(), stream, &mut idents).tokenize();
+    diag::capture_diagnostics();
+    preprocess_collecting(
+        tokens,
+        &Target::host(),
+        &mut idents,
+        "l2.c",
+        &PreprocessConfig::default(),
+    );
+    let lines = diag::take_captured_diagnostics();
+    assert!(
+        lines.iter().any(|l| l.starts_with("foo.y:100:")),
+        "expected `#define 1x` diagnostic at foo.y:100, got: {lines:?}"
+    );
+    assert!(
+        lines.iter().any(|l| l.starts_with("foo.y:101:")),
+        "expected `#if 1 +` diagnostic at foo.y:101, got: {lines:?}"
+    );
+
+    // `-E -dD` and `#pragma` after `#line 100` must not double-apply the delta.
+    let src2 = "#line 100\n#define A 1\n#pragma omp parallel\nint x;\n";
+    let mut idents2 = IdentTable::new();
+    let stream2 = diag::init_stream("l3.c");
+    let tokens2 = Tokenizer::new(src2.as_bytes(), stream2, &mut idents2).tokenize();
+    let cfg = PreprocessConfig {
+        preprocess_only: true,
+        keep_definitions: true,
+        ..Default::default()
+    };
+    let (out2, _) = preprocess_collecting(tokens2, &Target::host(), &mut idents2, "l3.c", &cfg);
+    let mut rendered = Vec::new();
+    crate::token::ppoutput::write_preprocessed(
+        &mut rendered,
+        &out2,
+        &idents2,
+        "l3.c",
+        crate::token::ppoutput::InitialDefinitions::default(),
+        crate::token::ppoutput::Layout {
+            markers: true,
+            language: LexerMode::C,
+            preprocessed: false,
+        },
+    )
+    .unwrap();
+    let text = String::from_utf8(rendered).unwrap();
+    assert!(
+        !text.contains("# 198 "),
+        "linemarker delta must not be applied twice: {text}"
+    );
+    assert!(
+        text.contains("# 100 \"l3.c\"\n#define A 1\n#pragma omp parallel\nint x;\n"),
+        "unexpected -E -dD output:\n{text}"
     );
 }

@@ -62,7 +62,7 @@ impl Place {
         Place {
             file: marker_file_name(&name).to_string(),
             line,
-            system: diag::stream_is_system(pos.stream),
+            system: diag::position_is_system(pos),
         }
     }
 

@@ -1812,17 +1812,22 @@ impl<'a> Preprocessor<'a> {
         idents: &mut IdentTable,
     ) -> Option<Vec<Token>> {
         match builtin {
-            // `pos` has already been through any `#line` mapping.
-            BuiltinMacro::Line => Some(vec![Token::with_value(
-                TokenType::Number,
-                *pos,
-                TokenValue::Number(pos.line.to_string()),
-            )]),
-            BuiltinMacro::File => Some(vec![Token::with_value(
-                TokenType::String,
-                *pos,
-                TokenValue::String(self.file_macro_payload(self.presumed_file_name())),
-            )]),
+            BuiltinMacro::Line => {
+                let (_, line, _) = diag::effective_position(*pos);
+                Some(vec![Token::with_value(
+                    TokenType::Number,
+                    *pos,
+                    TokenValue::Number(line.to_string()),
+                )])
+            }
+            BuiltinMacro::File => {
+                let file = diag::effective_file(*pos).unwrap_or_else(|| self.current_file.clone());
+                Some(vec![Token::with_value(
+                    TokenType::String,
+                    *pos,
+                    TokenValue::String(self.file_macro_payload(&file)),
+                )])
+            }
             BuiltinMacro::Date => Some(vec![Token::with_value(
                 TokenType::String,
                 *pos,

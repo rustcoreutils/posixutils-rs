@@ -417,13 +417,13 @@ impl X86_64CodeGen {
         let ret_typ = (types.kind(func.return_type) != TypeKind::Void).then_some(func.return_type);
         // Declared where its first instruction is; a function made in no
         // file (a synthetic stream) names none.
-        let pos = self.base.func_pos;
+        let (eff_stream, eff_line, _) = crate::diag::resolve_position(self.base.func_pos);
 
         self.base.fn_dies.push(crate::arch::dwarf::FnDie {
             name: func.name.clone(),
             external: !func.is_static,
-            decl_file: self.base.source_files.file_of(pos.stream).unwrap_or(0),
-            decl_line: pos.line,
+            decl_file: self.base.source_files.file_of(eff_stream).unwrap_or(0),
+            decl_line: eff_line,
             end_label,
             ret_typ,
             vars,

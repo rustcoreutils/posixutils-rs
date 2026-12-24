@@ -632,20 +632,6 @@ pub struct Preprocessor<'a> {
     /// `handle_directive`.
     preprocessed: bool,
 
-    /// Attribution established by the most recent `#line` or `# N "file"
-    /// flags` linemarker in each physical stream. See [`LineMarker`].
-    ///
-    /// Per stream, so that a `#line` in a file survives an `#include` in it:
-    /// the header's lines are its own, and when it ends the file's mapping is
-    /// still the one in force.
-    linemarkers: HashMap<u32, LineMarker>,
-
-    /// Position of the token currently being dispatched, before [`LineMarker`]
-    /// remapping. A linemarker's delta is measured from the physical line and
-    /// binds to the physical stream, so both have to survive the remap that is
-    /// applied to its own `#` token.
-    physical_line: u32,
-    physical_stream: u32,
     /// The one diagnostic stream every `##` result is attributed to.
     ///
     /// Keeping a single shared stream avoids growing the stream registry per
@@ -674,29 +660,6 @@ pub struct Preprocessor<'a> {
     /// The comments `-C` and `-CC` keep, which each included file is lexed
     /// for too.
     pub(super) comments: Comments,
-}
-
-/// Where a linemarker says the text after it really came from.
-///
-/// `c17 -E` writes `# N "file" flags` at every file transition, and POSIX
-/// c17, OPERANDS, makes that output a `.i` operand. Compiling one has to
-/// attribute diagnostics to the original file and line rather than to the
-/// position in the preprocessed text, which is what GCC does.
-///
-/// The mapping is applied by rewriting token positions rather than by
-/// consulting a side table at diagnostic time: `Position` already carries a
-/// stream and a line, so a rewritten token needs no further interpretation --
-/// `effective_position`, the include-chain note and the `-E` marker writer all
-/// keep working unchanged, and re-running `-E` over a `.i` re-emits markers
-/// naming the original source rather than the `.i` it is reading.
-#[derive(Debug, Clone)]
-struct LineMarker {
-    /// The stream the marker named.
-    target: u32,
-    /// Added to a physical line number to get the reported one.
-    delta: i64,
-    /// The file name it gave, which `__FILE__` reports.
-    name: Option<String>,
 }
 
 /// The payload prefix a marker uses when it carries a directive c17 does not
@@ -1334,9 +1297,6 @@ impl<'a> Preprocessor<'a> {
             current_search_pos: None,
             lexer_mode: LexerMode::C,
             preprocessed: false,
-            linemarkers: HashMap::new(),
-            physical_line: 0,
-            physical_stream: 0,
             expansion_budget: EXPANSION_BUDGET,
             paste_stream: std::cell::Cell::new(None),
             in_if_condition: false,
@@ -1859,26 +1819,7 @@ impl<'a> Preprocessor<'a> {
         // A directive just handled, whose line's comments `-C` drops with it.
         let mut on_directive_line = false;
 
-        while let Some(mut token) = cursor.next_or_comment() {
-            // Attribute the token before anything looks at it, so that macro
-            // expansion, diagnostics and the `-E` marker writer all inherit
-            // the position a linemarker established. The physical position is
-            // kept because the next linemarker's delta is measured from it.
-            //
-            // Only for tokens read from the file. A token from an expansion
-            // already carries the invocation's position, remapped when the
-            // invoking token came through here, and `remap_pos` is not
-            // idempotent when a linemarker's target is its own origin -- which
-            // is what `# 100 "this-file.c"` produces -- so a second pass
-            // applies the delta twice. Letting an expansion token write
-            // `physical_line` is worse still: the next linemarker measures its
-            // delta from that already-remapped line.
-            if cursor.provenance() == Provenance::Main {
-                self.physical_line = token.pos.line;
-                self.physical_stream = token.pos.stream;
-                token.pos = self.remap_pos(token.pos);
-            }
-
+        while let Some(token) = cursor.next_or_comment() {
             if token.typ == TokenType::Comment {
                 // `-C`: a comment of the text, where it stands.
                 on_directive_line &= !token.pos.newline;
@@ -2086,27 +2027,6 @@ impl<'a> Preprocessor<'a> {
         }
     }
 
-    /// Apply the active [`LineMarker`] to a position.
-    fn remap_pos(&self, pos: Position) -> Position {
-        match self.linemarkers.get(&pos.stream) {
-            Some(lm) => Position {
-                stream: lm.target,
-                line: (pos.line as i64 + lm.delta).max(0) as u32,
-                ..pos
-            },
-            None => pos,
-        }
-    }
-
-    /// The file name `__FILE__` reports for text in the current physical
-    /// stream: the one its last `#line` or linemarker named, else the file's.
-    fn presumed_file_name(&self) -> &str {
-        self.linemarkers
-            .get(&self.physical_stream)
-            .and_then(|lm| lm.name.as_deref())
-            .unwrap_or(&self.current_file)
-    }
-
     /// The string-literal payload a file-name macro expands to: `name`
     /// through `-fmacro-prefix-map`, spelled with its `"` and `\` escaped.
     /// Both `__FILE__` and `__BASE_FILE__` come here, so the two cannot be
@@ -2115,33 +2035,40 @@ impl<'a> Preprocessor<'a> {
         escape_c_string(&literal_payload(&self.macro_prefix_map.apply(name)))
     }
 
-    /// Establish that the physical line after the current directive is line
-    /// `line` of `name` (or of the file it already belongs to): what `#line`
-    /// (C17 6.10.4) and a `# N "file"` linemarker both mean.
+    /// Establish that the physical line after `directive_end` is line `line`
+    /// of `name` (or of the file currently in effect at `directive_end`): what
+    /// `#line` (C17 6.10.4) and a `# N "file"` linemarker both mean.
     ///
-    /// Returns the stream the text after the directive is attributed to.
-    fn set_line_marker(&mut self, line: u32, name: Option<String>, is_system: bool) -> u32 {
-        let origin = self.physical_stream;
-        let prior = self.linemarkers.get(&origin);
-        let (target, name) = match name {
-            Some(name) => (diag::find_or_add_stream(&name), Some(name)),
-            None => (
-                prior.map_or(origin, |lm| lm.target),
-                prior.and_then(|lm| lm.name.clone()),
-            ),
+    /// Positions remain immutable physical coordinates throughout preprocessing;
+    /// this appends a per-stream line-map entry consulted whenever a presumed
+    /// location is needed (diagnostics, `__LINE__`, `__FILE__`, `-E`, DWARF).
+    ///
+    /// Returns `(target_stream, next_physical_pos)`.
+    fn set_line_marker(
+        &mut self,
+        directive_end: Position,
+        line: u32,
+        name: Option<String>,
+        is_system: bool,
+    ) -> (u32, Position) {
+        let origin = directive_end.stream;
+        let target = match name {
+            Some(name) => diag::find_or_add_stream(&name),
+            None => diag::resolve_position(directive_end).0,
         };
-        diag::set_stream_system(target, is_system);
-        // The marker names the line of the text *after* it, so the delta is
-        // measured against the next physical line.
-        self.linemarkers.insert(
+        if target != origin {
+            diag::set_stream_system(target, is_system);
+        }
+        let next_phys_line = directive_end.line.saturating_add(1);
+        diag::add_line_map(
             origin,
-            LineMarker {
-                target,
-                delta: line as i64 - (self.physical_line as i64 + 1),
-                name,
-            },
+            next_phys_line,
+            target,
+            line,
+            is_system,
+            &self.current_file,
         );
-        target
+        (target, Position::new(origin, next_phys_line, 1))
     }
 
     /// For `-E`, which writes a line marker for it, put a change of file at
@@ -3430,6 +3357,10 @@ pub fn preprocess_collecting(
     let cmdline_definitions = pp.apply_cmdline_macros(config.defines, config.undefines, idents);
     pp.preprocess_only = config.preprocess_only;
     pp.keep_definitions = config.keep_definitions;
+
+    if let Some(first) = tokens.first() {
+        diag::reset_line_map(first.pos.stream);
+    }
 
     let output = pp.preprocess_unit(tokens, config.imacros, config.pre_includes, idents);
 

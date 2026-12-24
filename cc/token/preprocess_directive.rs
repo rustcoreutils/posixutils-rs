@@ -465,11 +465,13 @@ impl<'a> Preprocessor<'a> {
         // An optional filename follows; without one the marker renumbers the
         // current file rather than renaming it.
         let mut name = None;
+        let mut end_pos = number.pos;
         if let Some(tok) = iter.peek() {
             if !tok.pos.newline && tok.typ == TokenType::String {
                 if let TokenValue::String(spelled) = &tok.value {
                     name = Some(decode_string_spelling(spelled));
                 }
+                end_pos = tok.pos;
                 iter.next();
             }
         }
@@ -481,11 +483,12 @@ impl<'a> Preprocessor<'a> {
         let mut is_system = false;
         let (mut entering, mut returning) = (false, false);
         // Where the text stood before the marker, which an entry is made from.
-        let from = self.remap_pos(number.pos);
+        let from = number.pos;
         while let Some(tok) = iter.peek() {
             if tok.pos.newline {
                 break;
             }
+            end_pos = tok.pos;
             if let TokenValue::Number(flag) = &tok.value {
                 match flag.as_str() {
                     "1" => entering = true,
@@ -496,8 +499,7 @@ impl<'a> Preprocessor<'a> {
             }
             iter.next();
         }
-        let stream = self.set_line_marker(line, name, is_system);
-        let at = Position::new(stream, line, 1);
+        let (stream, at) = self.set_line_marker(end_pos, line, name, is_system);
         let (change, pos) = if entering {
             (FileChange::Enter { stream }, from)
         } else if returning {
@@ -630,7 +632,7 @@ impl<'a> Preprocessor<'a> {
         if diag::error_count() != errors {
             return;
         }
-        let mut marker = Token::new(TokenType::Pragma, self.remap_pos(hash_pos));
+        let mut marker = Token::new(TokenType::Pragma, hash_pos);
         marker.value = TokenValue::String(format!(
             "{}{}",
             PRAGMA_TEXT_PREFIX,
@@ -1076,11 +1078,10 @@ impl<'a> Preprocessor<'a> {
             return;
         }
         // The includer resumes on the line after the directive, which may
-        // have run on over spliced lines. The `#` is already where any
-        // `#line` put it; the operand is counted from it physically.
+        // have run on over spliced lines.
         let directive_lines = path_tokens
             .last()
-            .map_or(0, |t| t.pos.line.saturating_sub(self.physical_line));
+            .map_or(0, |t| t.pos.line.saturating_sub(hash_token.pos.line));
 
         // Check if we need macro expansion (C99 6.10.2)
         // If the first token is not < or ", expand macros first
@@ -1542,7 +1543,7 @@ impl<'a> Preprocessor<'a> {
         // `-pedantic-errors` reaches it.
         let is_system = match search_pos {
             Some(pos) => pos.is_system(),
-            None => diag::stream_is_system(hash_token.pos.stream),
+            None => diag::position_is_system(hash_token.pos),
         };
         diag::set_stream_system(stream_id, is_system);
 
@@ -1748,10 +1749,10 @@ impl<'a> Preprocessor<'a> {
         // The words and strings, for `#pragma GCC diagnostic`'s checks.
         let pieces: Vec<(DiagPiece, Position)> = line
             .iter()
-            .map(|t| (DiagPiece::of(t, idents), self.remap_pos(t.pos)))
+            .map(|t| (DiagPiece::of(t, idents), t.pos))
             .collect();
-        let emit_verbatim = |pp: &mut Self, output: &mut Vec<Token>| {
-            let mut marker = Token::new(TokenType::Pragma, pp.remap_pos(hash_pos));
+        let emit_verbatim = |output: &mut Vec<Token>| {
+            let mut marker = Token::new(TokenType::Pragma, hash_pos);
             marker.value = TokenValue::String(format!("{}{}", PRAGMA_TEXT_PREFIX, verbatim));
             output.push(marker);
         };
@@ -1767,16 +1768,11 @@ impl<'a> Preprocessor<'a> {
                     if self.preprocess_only
                         && matches!(name, "pack" | "scalar_storage_order" | "GCC")
                     {
-                        emit_verbatim(self, output);
+                        emit_verbatim(output);
                         return;
                     }
                     if name == "pack" {
-                        // A directive handler pulls its own tokens, so they
-                        // never pass the remap in the main loop. Attribute the
-                        // position once, here, rather than at the one use that
-                        // needs it: `parse_pack_body` reports five diagnostics
-                        // from this position.
-                        let pos = self.remap_pos(token.pos);
+                        let pos = token.pos;
                         iter.next(); // consume "pack"
                         if let Some(action) = self.parse_pack_pragma(iter, idents, pos) {
                             self.push_parser_pragma(output, LayoutPragma::Pack(action), pos);
@@ -1787,7 +1783,7 @@ impl<'a> Preprocessor<'a> {
                         // Layout too, and carried the same way. Read from
                         // the line's text, which spells `big-endian` whole
                         // where its tokens are `big`, `-` and `endian`.
-                        let pos = self.remap_pos(token.pos);
+                        let pos = token.pos;
                         let body = verbatim.strip_prefix("#pragma").unwrap_or(&verbatim);
                         if let Some(pragma) = parse_pragma_text(body, pos) {
                             self.push_parser_pragma(output, pragma, pos);
@@ -1798,13 +1794,13 @@ impl<'a> Preprocessor<'a> {
                         // `GCC visibility` is the parser's, and travels the
                         // same way; every other `GCC` pragma, and a
                         // visibility one that does nothing, as its text.
-                        let pos = self.remap_pos(token.pos);
+                        let pos = token.pos;
                         let body = verbatim.strip_prefix("#pragma").unwrap_or(&verbatim);
                         match parse_pragma_text(body, pos) {
                             Some(pragma) => self.push_parser_pragma(output, pragma, pos),
                             None => {
                                 check_diagnostic_pragma(&pieces);
-                                emit_verbatim(self, output);
+                                emit_verbatim(output);
                             }
                         }
                         return;
@@ -1850,7 +1846,7 @@ impl<'a> Preprocessor<'a> {
                         }
                         // Acted on, and still reproduced: a `.i` that had lost
                         // its `#pragma once` would be included twice.
-                        emit_verbatim(self, output);
+                        emit_verbatim(output);
                         return;
                     } else if name == "STDC" {
                         let pos = token.pos;
@@ -1907,7 +1903,7 @@ impl<'a> Preprocessor<'a> {
                             );
                         }
 
-                        emit_verbatim(self, output);
+                        emit_verbatim(output);
                         return;
                     }
                 }
@@ -1918,7 +1914,7 @@ impl<'a> Preprocessor<'a> {
         // OpenMP, a vendor pragma -- is carried through unchanged rather than
         // discarded. `#pragma weak` travels this way too, and the compiler
         // reads it from the carried text (`pragma_weak_names`).
-        emit_verbatim(self, output);
+        emit_verbatim(output);
     }
 
     /// Handle the `_Pragma` operator (C99 6.10.9): `_Pragma("string")` is
@@ -1956,7 +1952,7 @@ impl<'a> Preprocessor<'a> {
         // was quietly dropped while the `#pragma` spelling was honoured would
         // be the same wrong struct in the spelling nobody tested.
         if let TokenValue::String(body) = &token.value {
-            let pos = self.remap_pos(token.pos);
+            let pos = token.pos;
             // Under `-E` every one travels as its text; see `handle_pragma`.
             let quiet = self.preprocess_only;
             let mut act = || match parse_pragma_text(body, pos).filter(|_| !quiet) {
@@ -1978,7 +1974,7 @@ impl<'a> Preprocessor<'a> {
                     // A `GCC diagnostic` one is checked, every report at
                     // the `_Pragma`, as gcc gives them.
                     let text = destringify(&payload_text(body));
-                    let at = self.remap_pos(pragma_pos);
+                    let at = pragma_pos;
                     let pieces: Vec<(DiagPiece, Position)> = DiagPiece::split(&text)
                         .into_iter()
                         .map(|p| (p, at))
@@ -2051,10 +2047,11 @@ impl<'a> Preprocessor<'a> {
             return;
         }
 
-        let tokens = self.collect_to_eol(iter);
+        let raw_tokens = self.collect_to_eol(iter);
+        let directive_end = raw_tokens.last().map_or(directive_pos, |t| t.pos);
         // Macro-replaced as ordinary text (C17 6.10.4p5), not as a `#if`
         // operand: an identifier left over is no line number, not a zero.
-        let tokens = self.preprocess(tokens, idents);
+        let tokens = self.preprocess(raw_tokens, idents);
         if tokens.is_empty() {
             diag::error(directive_pos, &gettext("#line requires a line number"));
             return;
@@ -2106,14 +2103,10 @@ impl<'a> Preprocessor<'a> {
             TokenValue::String(s) => Some(decode_string_spelling(s)),
             _ => None,
         });
-        let is_system = diag::stream_is_system(self.physical_stream);
-        let stream = self.set_line_marker(line_num, name, is_system);
+        let is_system = diag::position_is_system(directive_pos);
+        let (_, at) = self.set_line_marker(directive_end, line_num, name, is_system);
         // gcc's `-E` marks the change whether or not it moves the text.
-        self.mark_file_change(
-            output,
-            FileChange::Rename,
-            Position::new(stream, line_num, 1),
-        );
+        self.mark_file_change(output, FileChange::Rename, at);
     }
 
     /// The line number a `#line` digit sequence names, as gcc reads it.

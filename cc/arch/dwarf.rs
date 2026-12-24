@@ -777,9 +777,10 @@ fn emit_global_dies<I: LirInst + EmitAsm>(
             ABBREV_GLOBAL_VAR
         }));
         base.push_directive(Directive::Asciz(g.name.clone()));
-        let file = base.source_files.file_of(pos.stream).unwrap_or(0);
+        let (eff_stream, eff_line, _) = crate::diag::resolve_position(pos);
+        let file = base.source_files.file_of(eff_stream).unwrap_or(0);
         base.push_directive(Directive::Uleb128(file.into()));
-        base.push_directive(Directive::Long(i64::from(pos.line)));
+        base.push_directive(Directive::Long(i64::from(eff_line)));
         type_ref(base, &ty);
         base.push_directive(Directive::Byte(if g.is_static { 0 } else { 1 }));
         if !g.is_thread_local {

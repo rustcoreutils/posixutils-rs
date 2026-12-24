@@ -299,3 +299,77 @@ fn cross_abi_unnamed_bitfield_aggregates_match_gcc() {
         );
     }
 }
+
+/// C17 6.3.1.2 + 6.5.16.2p3: compound assignment to a `_Bool` bit-field must
+/// convert the computed arithmetic result directly to `_Bool` (nonzero -> 1)
+/// without an intermediate truncation to `int`.
+#[test]
+fn codegen_bool_bitfield_compound_assign() {
+    compile_and_run_everywhere(
+        "bool_bitfield_compound_assign",
+        r#"
+struct S {
+    int a : 3;
+    _Bool n : 1;
+    unsigned x : 4;
+};
+
+static struct S gs;
+
+__attribute__((noinline))
+static int or_wide(unsigned long p) {
+    gs.n = 0;
+    _Bool r = (gs.n |= p);
+    return (gs.n << 1) | r;
+}
+
+__attribute__((noinline))
+static int add_frac(double p) {
+    gs.n = 0;
+    _Bool r = (gs.n += p);
+    return (gs.n << 1) | r;
+}
+
+__attribute__((noinline))
+static int sub_frac(double p) {
+    gs.n = 1;
+    _Bool r = (gs.n -= p);
+    return (gs.n << 1) | r;
+}
+
+__attribute__((noinline))
+static int add_zero(double p) {
+    gs.n = 0;
+    _Bool r = (gs.n += p);
+    return (gs.n << 1) | r;
+}
+
+__attribute__((noinline))
+static int xor_wide(unsigned long p) {
+    gs.n = 0;
+    _Bool r = (gs.n ^= p);
+    return (gs.n << 1) | r;
+}
+
+__attribute__((noinline))
+static int add_int_wrap(int d) {
+    gs.n = 1;
+    _Bool r = (gs.n += d);
+    return (gs.n << 1) | r;
+}
+
+int main(void) {
+    if (or_wide(0x100000000UL) != 3) return 1;
+    if (or_wide(0UL) != 0) return 2;
+    if (add_frac(0.5) != 3) return 3;
+    if (sub_frac(0.5) != 3) return 4;
+    if (sub_frac(1.0) != 0) return 5;
+    if (add_zero(0.0) != 0) return 6;
+    if (xor_wide(0x8000000000000000UL) != 3) return 7;
+    if (add_int_wrap(1) != 3) return 8;
+    if (add_int_wrap(-1) != 0) return 9;
+    return 0;
+}
+"#,
+    );
+}

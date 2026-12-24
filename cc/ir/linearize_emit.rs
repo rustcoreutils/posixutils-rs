@@ -74,8 +74,15 @@ enum PlaceAt {
 pub(crate) struct CompoundAssign {
     /// The operator.
     pub(crate) op: AssignOp,
-    /// `E1`'s type: what the left operand is read at and what the result
-    /// converts back to.
+    /// `E1`'s promoted type used for the left operand and the usual arithmetic
+    /// conversions. Equal to `target_typ` except for bit-fields narrower than
+    /// `int` (or `int`-width), where C17 6.3.1.1p2 promotes the field before
+    /// the arithmetic without changing the destination type.
+    pub(crate) lhs_typ: TypeId,
+    /// `E1`'s declared type: what the computed result converts back to before
+    /// storing (C17 6.5.16.2p3). Kept distinct from `lhs_typ` so a `_Bool`
+    /// bit-field converts directly from the arithmetic type to `_Bool`
+    /// (C17 6.3.1.2) rather than truncating through `int`.
     pub(crate) target_typ: TypeId,
     /// `E2`'s type **as written**, before any conversion. For pointer
     /// arithmetic it is the type of the already-scaled addend.
@@ -97,6 +104,7 @@ impl CompoundAssign {
     pub(crate) fn new(op: AssignOp, target_typ: TypeId, value_typ: TypeId) -> Self {
         Self {
             op,
+            lhs_typ: target_typ,
             target_typ,
             value_typ,
             is_ptr_arith: false,
@@ -121,9 +129,9 @@ pub(crate) fn compound_assign_arith_type(types: &TypeTable, ca: &CompoundAssign)
     if ca.is_ptr_arith {
         types.long_id
     } else if matches!(ca.op, AssignOp::ShlAssign | AssignOp::ShrAssign) {
-        types.integer_promote(ca.target_typ)
+        types.integer_promote(ca.lhs_typ)
     } else {
-        types.common_type(ca.target_typ, ca.value_typ)
+        types.common_type(ca.lhs_typ, ca.value_typ)
     }
 }
 
@@ -3269,13 +3277,14 @@ impl<'a> super::linearize::Linearizer<'a> {
         let arith_size = self.types.value_bits(arith_type);
         let opcode = compound_assign_opcode(self.types, ca.op, arith_type);
 
-        // Both operands into the arithmetic type. The left one is the object's
-        // current value, read at the target's type; the right one is whatever
-        // it was written as.
+        // Both operands into the arithmetic type. The left one arrives at
+        // `ca.lhs_typ` (the target's promoted type for narrow bit-fields,
+        // `ca.target_typ` otherwise); the right one is whatever it was written
+        // as.
         let lhs = if ca.is_ptr_arith {
             lhs
         } else {
-            self.emit_convert(lhs, ca.target_typ, arith_type)
+            self.emit_convert(lhs, ca.lhs_typ, arith_type)
         };
         let rhs = if ca.is_ptr_arith {
             rhs
@@ -3612,11 +3621,11 @@ impl<'a> super::linearize::Linearizer<'a> {
                     _ => (target_typ, lhs),
                 };
                 let ca = CompoundAssign {
+                    lhs_typ: eff_target_typ,
                     is_ptr_arith,
-                    ..CompoundAssign::new(op, eff_target_typ, value_typ)
+                    ..CompoundAssign::new(op, target_typ, value_typ)
                 };
-                let res = self.compound_assign_value(&ca, lhs_conv, rhs);
-                self.emit_convert(res, eff_target_typ, target_typ)
+                self.compound_assign_value(&ca, lhs_conv, rhs)
             }
         };
 

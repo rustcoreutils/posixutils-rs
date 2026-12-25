@@ -11,7 +11,7 @@
 //
 
 use crate::arch::codegen::SymSlot;
-use crate::arch::lir::{FpFormat, OperandSize, Symbol};
+use crate::arch::lir::{FpFormat, OperandSize};
 use crate::arch::x86_64::codegen::X86_64CodeGen;
 use crate::arch::x86_64::lir::{GpOperand, MemAddr, ShiftCount, X86Inst, XmmOperand};
 use crate::arch::x86_64::regalloc::{Loc, Reg, XmmReg};
@@ -121,7 +121,7 @@ impl X86_64CodeGen {
             Loc::Global(name) => {
                 // LIR: memory-to-register move
                 // Use local symbol for labels starting with '.' (e.g., .LC0 for string constants)
-                let symbol = Symbol::named(name.clone());
+                let symbol = self.base.named_sym(name.clone());
 
                 if self.needs_got_access(&name) {
                     // External symbols on macOS: load address from GOT, then load value
@@ -129,7 +129,7 @@ impl X86_64CodeGen {
                     let temp_reg = if dst == Reg::R11 { Reg::R10 } else { Reg::R11 };
                     self.push_lir(X86Inst::Mov {
                         size: OperandSize::B64,
-                        src: GpOperand::Mem(MemAddr::GotPcrel(Symbol::extern_sym(name.clone()))),
+                        src: GpOperand::Mem(MemAddr::GotPcrel(self.base.extern_sym(name.clone()))),
                         dst: GpOperand::Reg(temp_reg),
                     });
                     self.push_lir(X86Inst::Mov {
@@ -378,7 +378,7 @@ impl X86_64CodeGen {
     /// `scratch`), external through the GOT (the address loaded into
     /// `scratch`), anything else RIP-relative.
     fn global_mem_operand(&mut self, name: &str, disp: i64, scratch: Reg) -> MemAddr {
-        let symbol = Symbol::named(name);
+        let symbol = self.base.named_sym(name);
         // TLS first: an external thread-local must not take the GOT path.
         if self.is_tls_symbol(name) {
             if !self.use_tls_ie(name) {
@@ -394,7 +394,7 @@ impl X86_64CodeGen {
         if self.needs_got_access(name) {
             self.push_lir(X86Inst::Mov {
                 size: OperandSize::B64,
-                src: GpOperand::Mem(MemAddr::GotPcrel(Symbol::extern_sym(name))),
+                src: GpOperand::Mem(MemAddr::GotPcrel(self.base.extern_sym(name))),
                 dst: GpOperand::Reg(scratch),
             });
             return MemAddr::BaseOffset {
@@ -1322,6 +1322,7 @@ impl X86_64CodeGen {
 mod tests {
     use super::*;
     use crate::arch::codegen::PseudoTable;
+    use crate::arch::lir::Symbol;
     use crate::ir::Pseudo;
     use crate::target::{Arch, Os, Target};
 

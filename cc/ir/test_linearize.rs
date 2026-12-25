@@ -1620,13 +1620,12 @@ fn test_alias_through_a_name_with_an_inline_body() {
     let errors = crate::diag::error_count();
     let module = linearize_source(src, &target);
     assert_eq!(crate::diag::error_count(), errors, "rejected");
-    let undecorated = crate::arch::lir::undecorated;
     let found: Vec<(&str, &str, bool, Option<&str>)> = module
         .aliases
         .iter()
         .map(|a| {
             let vis = a.visibility.map(|v| v.spelling());
-            (undecorated(&a.name), undecorated(&a.target), a.weak, vis)
+            (a.name.as_str(), a.target.as_str(), a.weak, vis)
         })
         .collect();
     // `__GI_g` is hidden by its earlier declaration, as gcc makes it.

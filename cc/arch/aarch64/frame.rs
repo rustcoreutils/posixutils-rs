@@ -195,10 +195,7 @@ impl Aarch64CodeGen {
         self.reg_save_area_offset = if is_variadic { save_area_base } else { 0 };
 
         // Save function name, frame size, and callee-saved size for label generation and offset calculation
-        // Local labels are derived from this and are compiler-internal, so
-        // they take the plain name: a verbatim asm-label marker belongs only
-        // on the symbol the assembler is asked for.
-        self.base.current_fn = crate::arch::lir::undecorated(&func.name).to_string();
+        self.base.current_fn = func.name.clone();
         self.base.func_pos = crate::arch::func_pos(func);
         self.base.branch_protection = func.branch_protection;
         self.base.branch_targets.enter(&func.name);
@@ -289,17 +286,15 @@ impl Aarch64CodeGen {
         // The label `DW_AT_high_pc` names, before `.size` so it marks the end
         // of the code rather than a point after the directive.
         if self.base.emit_debug {
-            let end = format!(
-                ".L.func_end.{}",
-                crate::arch::lir::undecorated(&self.base.current_fn)
-            );
+            let end = format!(".L.func_end.{}", self.base.current_fn);
             self.push_lir(Aarch64Inst::Directive(Directive::local_label(&end)));
             self.collect_fn_die(func, types, end);
         }
 
         // `.size f, .-f`: without it the symbol records st_size = 0 and a
         // debugger cannot tell which function owns an address inside it.
-        self.push_lir(Aarch64Inst::Directive(Directive::size_to_here(&func.name)));
+        let sym = self.base.global_sym(&func.name);
+        self.push_lir(Aarch64Inst::Directive(Directive::SizeToHere { sym }));
 
         // Only now is every branch and label of the function in place.
         let base = &mut self.base;

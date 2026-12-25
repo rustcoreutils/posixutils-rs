@@ -14,7 +14,7 @@ use super::lir::{GpOperand, MemAddr, ShiftCount, X86Inst, XmmOperand};
 use super::regalloc::{Loc, Reg, XmmReg};
 use crate::abi::{ArgClass, RegClass};
 use crate::arch::eh::CallArgsArea;
-use crate::arch::lir::{complex_fp_info, FpFormat, OperandSize, Symbol};
+use crate::arch::lir::{complex_fp_info, FpFormat, OperandSize};
 use crate::ir::{Instruction, PseudoId};
 use crate::types::{TypeKind, TypeTable};
 use crate::units::{Bits, ByteSize};
@@ -1206,7 +1206,7 @@ impl X86_64CodeGen {
             });
             self.base.eh_call_end(site);
         } else {
-            let sym = Symbol::global(func_name.to_string());
+            let sym = self.base.global_sym(func_name.to_string());
             if self.base.calls_through_got(func_name) {
                 self.push_lir(X86Inst::CallGot {
                     sym,

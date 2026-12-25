@@ -207,7 +207,7 @@ impl<'a> super::linearize::Linearizer<'a> {
                     crate::diag::error_args(
                         declarator.pos,
                         "'{0}' defined both normally and as 'alias' attribute",
-                        &[crate::arch::lir::undecorated(&name)],
+                        &[&name],
                     );
                     continue;
                 }
@@ -333,8 +333,17 @@ impl<'a> super::linearize::Linearizer<'a> {
                 declarator.explicit_align,
                 storage,
             );
+            let global_c_name = {
+                let sym = self.symbols.get(declarator.symbol);
+                sym.asm_label
+                    .is_some()
+                    .then(|| self.str(sym.name).to_string())
+            };
             if let Some(global) = self.module.global_mut(&name) {
                 global.decl_pos.get_or_insert(declarator.pos);
+                if global_c_name.is_some() {
+                    global.c_name = global_c_name;
+                }
             }
             if attrs.section.is_some() {
                 let shown = self
@@ -3105,7 +3114,7 @@ impl<'a> super::linearize::Linearizer<'a> {
 
     /// Check one alias, diagnosing it if it cannot be made.
     fn resolve_alias(&self, declared: &[DeclaredAlias], a: &DeclaredAlias) -> Option<SymbolAlias> {
-        let shown = crate::arch::lir::undecorated(&a.name);
+        let shown = a.name.as_str();
         // The dynamic linker binds an indirect function once, in the module
         // that defines it; there is no weak resolution of one to fall back to.
         if a.form == AliasForm::Ifunc && a.weak {
@@ -3180,26 +3189,20 @@ impl<'a> super::linearize::Linearizer<'a> {
     /// function's type, as gcc does: anything but a pointer is an error,
     /// and a pointer to anything but that type or `void` a warning.
     fn check_resolver_type(&self, declared: &[DeclaredAlias], a: &DeclaredAlias) {
-        let undecorated = crate::arch::lir::undecorated;
         // The resolver as the unit declares it -- the first hop, not the
         // definition at the end of an alias chain: gcc reads the type off
         // the name the attribute gives.
-        let ret = match self
-            .module
-            .functions
-            .iter()
-            .find(|f| undecorated(&f.name) == a.target)
-        {
+        let ret = match self.module.functions.iter().find(|f| f.name == a.target) {
             Some(f) => Some(f.return_type),
             None => declared
                 .iter()
-                .find(|d| undecorated(&d.name) == a.target)
+                .find(|d| d.name == a.target)
                 .and_then(|d| self.types.base_type(d.typ)),
         };
         let Some(ret) = ret else {
             return;
         };
-        let shown = undecorated(&a.name);
+        let shown = a.name.as_str();
         let want = self.types.format_pointer_to(a.typ);
         if self.types.kind(ret) != TypeKind::Pointer {
             crate::diag::error_args(
@@ -3233,29 +3236,19 @@ impl<'a> super::linearize::Linearizer<'a> {
         declared: &[DeclaredAlias],
         target: &str,
     ) -> Result<(String, AliasKind), AliasFault> {
-        let undecorated = crate::arch::lir::undecorated;
         let mut emitted: Option<String> = None;
         let mut cur = target;
         // One hop per alias at most; anything longer is a cycle, which
         // defines nothing.
         for _ in 0..=declared.len() {
-            let function = self
-                .module
-                .functions
-                .iter()
-                .find(|f| undecorated(&f.name) == cur);
+            let function = self.module.functions.iter().find(|f| f.name == cur);
             if let Some(f) = function.filter(|f| f.emit) {
                 return Ok((
                     emitted.unwrap_or_else(|| f.name.clone()),
                     AliasKind::Function,
                 ));
             }
-            if let Some(g) = self
-                .module
-                .globals
-                .iter()
-                .find(|g| undecorated(&g.name) == cur)
-            {
+            if let Some(g) = self.module.globals.iter().find(|g| g.name == cur) {
                 return Ok((emitted.unwrap_or_else(|| g.name.clone()), AliasKind::Object));
             }
             // A name may have an inline definition, which emits no symbol,
@@ -3263,7 +3256,7 @@ impl<'a> super::linearize::Linearizer<'a> {
             // `__GI_getc_unlocked`, which is also the asm name of the
             // `gnu_inline` body <bits/stdio.h> gives `getc_unlocked`. The
             // alias is the symbol.
-            let Some(next) = declared.iter().find(|d| undecorated(&d.name) == cur) else {
+            let Some(next) = declared.iter().find(|d| d.name == cur) else {
                 return Err(if function.is_some() {
                     AliasFault::External
                 } else {

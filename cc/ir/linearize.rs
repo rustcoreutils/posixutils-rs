@@ -1118,20 +1118,15 @@ impl<'a> Linearizer<'a> {
         self.strings.get(id)
     }
 
-    /// Get the name of a symbol as a String
+    /// Get the name of a symbol as a String.
     ///
-    /// This is the name that reaches the assembler, so a GCC asm label
-    /// (`extern int myfn(int) __asm__("realfn");`) wins over the declared
-    /// identifier. Renaming here rather than in the backend means every
-    /// consumer -- direct calls, global definitions, `extern_symbols`, GOT and
-    /// TLS decisions, the macOS underscore -- sees one consistent name and
-    /// needs no change of its own.
-    /// A label is marked verbatim, because it *is* the assembler name and must
-    /// not pick up the target's own decoration; see `lir::VERBATIM_MARKER`.
+    /// Returns the GCC `__asm__("label")` assembler name if present, or the
+    /// C identifier otherwise. Verbatim asm labels are recorded in
+    /// `Module::verbatim_symbols` rather than carrying an in-band marker byte.
     pub(crate) fn symbol_name(&self, id: SymbolId) -> String {
         let sym = self.symbols.get(id);
         match &sym.asm_label {
-            Some(label) => crate::arch::lir::verbatim(label),
+            Some(label) => label.clone(),
             None => self.str(sym.name).to_string(),
         }
     }
@@ -1146,7 +1141,7 @@ impl<'a> Linearizer<'a> {
         self.symbols
             .lookup(name, crate::symbol::Namespace::Ordinary)
             .and_then(|s| s.asm_label.as_deref())
-            .map(crate::arch::lir::verbatim)
+            .map(str::to_string)
             .unwrap_or_else(|| self.str(name).to_string())
     }
 
@@ -1211,6 +1206,14 @@ impl<'a> Linearizer<'a> {
     }
 
     pub fn linearize(&mut self, tu: &TranslationUnit) -> Module {
+        // Record every GCC `__asm__("label")` assembler name so backends emit
+        // it verbatim (e.g. without Mach-O's leading `_`) without encoding an
+        // in-band marker byte into symbol strings.
+        for sym in self.symbols.all_symbols() {
+            if let Some(label) = &sym.asm_label {
+                self.module.verbatim_symbols.insert(label.clone());
+            }
+        }
         self.defined_functions = tu
             .items
             .iter()
@@ -2135,6 +2138,7 @@ impl<'a> Linearizer<'a> {
         // expression to the same rule.
         let labels = self.check_jumps_into_protected_scopes(&func.body);
 
+        let c_name = self.str(func.name).to_string();
         let name = version
             .as_ref()
             .map_or_else(|| self.emitted_name(func.name), |v| v.name.clone());
@@ -2156,6 +2160,14 @@ impl<'a> Linearizer<'a> {
         self.current_calling_conv = func.calling_conv;
 
         let mut ir_func = Function::new(name, func.return_type);
+        if version.is_none()
+            && self
+                .symbols
+                .lookup(func.name, crate::symbol::Namespace::Ordinary)
+                .is_some_and(|s| s.asm_label.is_some())
+        {
+            ir_func.c_name = Some(c_name);
+        }
         ir_func.form = super::IrForm::Memory;
         ir_func.declared = Some(self.function_decl(func));
         ir_func.conv = func.calling_conv;

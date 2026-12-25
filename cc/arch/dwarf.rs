@@ -66,6 +66,7 @@ pub const DW_AT_UPPER_BOUND: u64 = 0x2f;
 pub const DW_AT_DECL_FILE: u64 = 0x3a;
 pub const DW_AT_DECL_LINE: u64 = 0x3b;
 pub const DW_AT_TYPE: u64 = 0x49;
+pub const DW_AT_LINKAGE_NAME: u64 = 0x6e;
 
 pub const DW_FORM_UDATA: u64 = 0x0f;
 pub const DW_FORM_BLOCK1: u64 = 0x0a;
@@ -123,6 +124,10 @@ const ABBREV_MEMBER: u64 = 27;
 const ABBREV_UNION_MEMBER: u64 = 28;
 const ABBREV_ANON_MEMBER: u64 = 29;
 const ABBREV_ANON_UNION_MEMBER: u64 = 30;
+const ABBREV_SUBPROGRAM_TYPED_LINKAGE: u64 = 31;
+const ABBREV_SUBPROGRAM_VOID_LINKAGE: u64 = 32;
+const ABBREV_GLOBAL_VAR_LINKAGE: u64 = 33;
+const ABBREV_GLOBAL_VAR_NOLOC_LINKAGE: u64 = 34;
 
 /// A qualifier's modifier DIE: the qualifier, its tag, and its two shapes --
 /// over a type DIE, and over `void`, which has none to name.
@@ -199,6 +204,8 @@ pub struct VarDie {
 #[derive(Debug, Clone)]
 pub struct FnDie {
     pub name: String,
+    /// Original C identifier when renamed via `__asm__("label")`.
+    pub c_name: Option<String>,
     pub external: bool,
     /// The `.file` number of the file it is defined in; 0 for none.
     pub decl_file: u32,
@@ -264,6 +271,7 @@ pub fn collect_fn_die<I: LirInst + EmitAsm>(
 
     base.fn_dies.push(FnDie {
         name: func.name.clone(),
+        c_name: func.c_name.clone(),
         external: !func.is_static,
         decl_file: base.source_files.file_of(eff_stream).unwrap_or(0),
         decl_line: eff_line,
@@ -525,6 +533,58 @@ pub fn generate_abbrev_table<I: LirInst + EmitAsm>(base: &mut CodeGenBase<I>) {
         DW_TAG_MEMBER,
         DW_CHILDREN_NO,
         &[(DW_AT_TYPE, DW_FORM_REF4)],
+    );
+
+    // Subprograms and globals carrying a separate `DW_AT_linkage_name`
+    // (from GCC `__asm__("label")`), in strict ascending code order (31..=34).
+    let subprogram_linkage_attrs: &[(u64, u64)] = &[
+        (DW_AT_EXTERNAL, DW_FORM_FLAG),
+        (DW_AT_NAME, DW_FORM_STRING),
+        (DW_AT_LINKAGE_NAME, DW_FORM_STRING),
+        (DW_AT_DECL_FILE, DW_FORM_UDATA),
+        (DW_AT_DECL_LINE, DW_FORM_DATA4),
+        (DW_AT_LOW_PC, DW_FORM_ADDR),
+        (DW_AT_HIGH_PC, DW_FORM_ADDR),
+    ];
+    let mut typed_linkage = subprogram_linkage_attrs.to_vec();
+    typed_linkage.push((DW_AT_TYPE, DW_FORM_REF4));
+    abbrev(
+        base,
+        ABBREV_SUBPROGRAM_TYPED_LINKAGE,
+        DW_TAG_SUBPROGRAM,
+        DW_CHILDREN_YES,
+        &typed_linkage,
+    );
+    abbrev(
+        base,
+        ABBREV_SUBPROGRAM_VOID_LINKAGE,
+        DW_TAG_SUBPROGRAM,
+        DW_CHILDREN_YES,
+        subprogram_linkage_attrs,
+    );
+    let global_linkage_attrs: &[(u64, u64)] = &[
+        (DW_AT_NAME, DW_FORM_STRING),
+        (DW_AT_LINKAGE_NAME, DW_FORM_STRING),
+        (DW_AT_DECL_FILE, DW_FORM_UDATA),
+        (DW_AT_DECL_LINE, DW_FORM_DATA4),
+        (DW_AT_TYPE, DW_FORM_REF4),
+        (DW_AT_EXTERNAL, DW_FORM_FLAG),
+    ];
+    let mut global_linkage_loc = global_linkage_attrs.to_vec();
+    global_linkage_loc.push((DW_AT_LOCATION, DW_FORM_BLOCK1));
+    abbrev(
+        base,
+        ABBREV_GLOBAL_VAR_LINKAGE,
+        DW_TAG_VARIABLE,
+        DW_CHILDREN_NO,
+        &global_linkage_loc,
+    );
+    abbrev(
+        base,
+        ABBREV_GLOBAL_VAR_NOLOC_LINKAGE,
+        DW_TAG_VARIABLE,
+        DW_CHILDREN_NO,
+        global_linkage_attrs,
     );
 
     // A zero code ends the table.
@@ -879,17 +939,28 @@ fn emit_type_dies<I: LirInst + EmitAsm>(
 /// Emit the DIEs for one function and the variables inside it.
 fn emit_fn_die<I: LirInst + EmitAsm>(base: &mut CodeGenBase<I>, f: &FnDie, dies: &TypeDies) {
     let ret = f.ret_typ.and_then(|t| dies.label(t));
-    base.push_directive(Directive::Uleb128(match ret {
-        Some(_) => ABBREV_SUBPROGRAM_TYPED,
-        None => ABBREV_SUBPROGRAM_VOID,
-    }));
-    base.push_directive(Directive::Byte(if f.external { 1 } else { 0 }));
-    base.push_directive(Directive::Asciz(
-        crate::arch::lir::undecorated(&f.name).to_string(),
+    let linkage_name = f
+        .c_name
+        .as_deref()
+        .filter(|&c| c != f.name)
+        .map(|_| f.name.as_str());
+    let src_name = f.c_name.as_deref().unwrap_or(&f.name);
+    base.push_directive(Directive::Uleb128(
+        match (ret.is_some(), linkage_name.is_some()) {
+            (true, true) => ABBREV_SUBPROGRAM_TYPED_LINKAGE,
+            (false, true) => ABBREV_SUBPROGRAM_VOID_LINKAGE,
+            (true, false) => ABBREV_SUBPROGRAM_TYPED,
+            (false, false) => ABBREV_SUBPROGRAM_VOID,
+        },
     ));
+    base.push_directive(Directive::Byte(if f.external { 1 } else { 0 }));
+    base.push_directive(Directive::Asciz(src_name.to_string()));
+    if let Some(link) = linkage_name {
+        base.push_directive(Directive::Asciz(link.to_string()));
+    }
     base.push_directive(Directive::Uleb128(f.decl_file.into()));
     base.push_directive(Directive::Long(f.decl_line as i64));
-    base.push_directive(Directive::QuadSym(Symbol::global(&f.name)));
+    base.push_directive(Directive::QuadSym(base.global_sym(&f.name)));
     base.push_directive(Directive::QuadSym(Symbol::local(&f.end_label)));
     if let Some(r) = ret {
         type_ref(base, &r);
@@ -979,14 +1050,24 @@ fn emit_global_dies<I: LirInst + EmitAsm>(
         let (Some(pos), Some(ty)) = (g.decl_pos, dies.label(g.typ)) else {
             continue;
         };
-        base.push_directive(Directive::Uleb128(if g.is_thread_local {
-            ABBREV_GLOBAL_VAR_NOLOC
-        } else {
-            ABBREV_GLOBAL_VAR
-        }));
-        base.push_directive(Directive::Asciz(
-            crate::arch::lir::undecorated(&g.name).to_string(),
+        let linkage_name = g
+            .c_name
+            .as_deref()
+            .filter(|&c| c != g.name)
+            .map(|_| g.name.as_str());
+        let src_name = g.c_name.as_deref().unwrap_or(&g.name);
+        base.push_directive(Directive::Uleb128(
+            match (g.is_thread_local, linkage_name.is_some()) {
+                (true, true) => ABBREV_GLOBAL_VAR_NOLOC_LINKAGE,
+                (false, true) => ABBREV_GLOBAL_VAR_LINKAGE,
+                (true, false) => ABBREV_GLOBAL_VAR_NOLOC,
+                (false, false) => ABBREV_GLOBAL_VAR,
+            },
         ));
+        base.push_directive(Directive::Asciz(src_name.to_string()));
+        if let Some(link) = linkage_name {
+            base.push_directive(Directive::Asciz(link.to_string()));
+        }
         let (eff_stream, eff_line, _) = crate::diag::resolve_position(pos);
         let file = base.source_files.file_of(eff_stream).unwrap_or(0);
         base.push_directive(Directive::Uleb128(file.into()));
@@ -997,7 +1078,7 @@ fn emit_global_dies<I: LirInst + EmitAsm>(
             // `DW_OP_addr` and the eight-byte address: a nine-byte block.
             base.push_directive(Directive::Byte(9));
             base.push_directive(Directive::Byte(DW_OP_ADDR));
-            base.push_directive(Directive::QuadSym(Symbol::global(&g.name)));
+            base.push_directive(Directive::QuadSym(base.global_sym(&g.name)));
         }
     }
 }
@@ -1301,5 +1382,87 @@ mod tests {
             ci_tail.contains(".byte 8") && ci_tail.contains(".byte 128"),
             "int _Complex must use DW_ATE_lo_user (128):\n{ci_tail}"
         );
+    }
+
+    /// BECORE-4: asm-labeled functions and globals keep clean section names
+    /// under `-ffunction-sections -fdata-sections` (no 0x01 bytes) and emit
+    /// both `DW_AT_name` (C name) and `DW_AT_linkage_name` (asm label).
+    #[test]
+    fn becore4_asm_label_sections_and_dwarf_linkage_name() {
+        let asm = crate::test_compile::asm_for(
+            "becore4.c",
+            "int g __asm__(\"real_g\") = 7;\n\
+             int f(int x) __asm__(\"real_f\");\n\
+             int f(int x) { return x + g; }\n",
+            &[
+                "--target=x86_64-linux-gnu",
+                "-g",
+                "-O1",
+                "-ffunction-sections",
+                "-fdata-sections",
+            ],
+        );
+        assert!(
+            !asm.contains('\x01'),
+            "assembly must never contain in-band 0x01 marker:\n{asm}"
+        );
+        assert!(
+            asm.contains(".section .text.real_f,\"ax\""),
+            "expected clean .text.real_f section:\n{asm}"
+        );
+        assert!(
+            asm.contains(".section .data.real_g,\"aw\""),
+            "expected clean .data.real_g section:\n{asm}"
+        );
+        assert!(
+            asm.contains(".asciz \"f\"") && asm.contains(".asciz \"real_f\""),
+            "expected DWARF DW_AT_name \"f\" and DW_AT_linkage_name \"real_f\":\n{asm}"
+        );
+        assert!(
+            asm.contains(".asciz \"g\"") && asm.contains(".asciz \"real_g\""),
+            "expected DWARF DW_AT_name \"g\" and DW_AT_linkage_name \"real_g\":\n{asm}"
+        );
+    }
+
+    /// BECORE-4: on Mach-O, `__asm__("...")` suppresses the leading `_`
+    /// prefix for definitions, calls, and extern references without any
+    /// in-band sentinel byte.
+    #[test]
+    fn becore4_macho_asm_label_suppresses_underscore() {
+        let src = "int ext_u(void) __asm__(\"_fputs\");\n\
+                   int ext_p(void) __asm__(\"plain_ext\");\n\
+                   int def_p(void) __asm__(\"plain_def\");\n\
+                   int def_p(void) { return ext_u() + ext_p(); }\n\
+                   int normal_fn(void) { return def_p(); }\n";
+        for target in [
+            "--target=x86_64-apple-darwin",
+            "--target=aarch64-apple-darwin",
+        ] {
+            let asm = crate::test_compile::asm_for("becore4_macho.c", src, &[target, "-O1"]);
+            assert!(
+                !asm.contains('\x01'),
+                "Mach-O asm must not contain 0x01 ({target}):\n{asm}"
+            );
+            assert!(
+                !asm.contains("__fputs"),
+                "__asm__(\"_fputs\") must not double-prefix ({target}):\n{asm}"
+            );
+            assert!(
+                asm.contains("_fputs"),
+                "expected verbatim _fputs reference ({target}):\n{asm}"
+            );
+            assert!(
+                !asm.contains("_plain_ext") && asm.contains("plain_ext"),
+                "__asm__(\"plain_ext\") must not get leading underscore ({target}):\n{asm}"
+            );
+            assert!(
+                !asm.contains("_plain_def") && asm.contains("plain_def:"),
+                "__asm__(\"plain_def\") must not get leading underscore ({target}):\n{asm}"
+            );
+            assert!(
+                asm.contains("_normal_fn:"),
+                "normal Mach-O symbol must still get leading underscore ({target}):\n{asm}"
+            );
+        }
     }
 }

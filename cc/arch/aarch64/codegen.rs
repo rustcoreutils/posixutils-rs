@@ -23,7 +23,7 @@ use crate::arch::aarch64::regalloc::{FrameBase, IncomingOff, Loc, LocalSlot, Reg
 use crate::arch::codegen::SelectOperands;
 use crate::arch::codegen::{AsmModifierError, AsmOperandSlot, AsmOperandValue};
 use crate::arch::codegen::{BswapSize, CodeGenBase, CodeGenerator, UnaryOp};
-use crate::arch::lir::{CondCode, Directive, FpFormat, Label, OperandSize, Symbol};
+use crate::arch::lir::{CondCode, Directive, FpFormat, Label, OperandSize};
 use crate::float::FloatVal;
 use crate::ir::{Instruction, Module, Opcode, PseudoId, PseudoKind};
 use crate::target::{Os, Target};
@@ -986,7 +986,7 @@ impl Aarch64CodeGen {
     /// Emit TLS address computation into dst register.
     /// After this call, dst holds the address of the TLS variable.
     pub(super) fn emit_tls_addr(&mut self, name: &str, dst: Reg) {
-        let sym = Symbol::global(name);
+        let sym = self.base.global_sym(name);
         if self.base.tls_access(name) == crate::target::TlsAccess::MachOTlv {
             // Mach-O thread-local variable descriptor (clang's sequence):
             //   adrp  x0, _v@TLVPPAGE
@@ -1395,6 +1395,7 @@ impl CodeGenerator for Aarch64CodeGen {
         self.base.clear_lir();
         self.base.reset_debug_state();
         self.base.emit_debug = module.debug;
+        self.base.verbatim_symbols = module.verbatim_symbols.iter().cloned().collect();
         self.extern_symbols = module.extern_symbols.clone();
         self.global_registers = module
             .global_registers

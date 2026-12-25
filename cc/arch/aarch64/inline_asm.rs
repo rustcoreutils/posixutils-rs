@@ -20,9 +20,7 @@ use crate::arch::asm_constraints::{
     canonical_int, AsmMemClass, AsmOperandClass, AsmRegClass, FlagCondition,
 };
 use crate::arch::codegen::{impossible_constant, AsmOperandValue};
-use crate::arch::lir::{
-    plan_parallel_moves, Directive, FpFormat, Label, MoveStep, OperandSize, Symbol,
-};
+use crate::arch::lir::{plan_parallel_moves, Directive, FpFormat, Label, MoveStep, OperandSize};
 use crate::ir::{AsmData, Instruction, PseudoId};
 use crate::units::Bits;
 
@@ -527,7 +525,7 @@ impl Aarch64CodeGen {
                 // with any offset on it -- see
                 // `ir::asm_operand::resolve_immediates`.
                 Loc::Global(name) if class.is_immediate_only() => {
-                    let sym = Symbol::named(name);
+                    let sym = self.base.named_sym(name);
                     let sym = sym.format_for_target(&self.base.target);
                     slots.push(mk(AsmOperandValue::Symbol(
                         crate::arch::codegen::asm_symbol_constant(&sym, input.offset),

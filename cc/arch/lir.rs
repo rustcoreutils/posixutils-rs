@@ -691,13 +691,16 @@ pub fn internal_label(prefix: &str, key: impl fmt::Display) -> String {
 /// Global symbol reference (function, global variable, string literal)
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Symbol {
-    /// Symbol name
+    /// Symbol name (always plain; never carries an in-band control marker)
     pub name: String,
     /// Is this a name c17 made up ([`is_private_name`]), spelled with the
     /// target's private prefix rather than as a C symbol
     pub is_local: bool,
     /// Is this an external symbol (declared extern, needs GOT on macOS)
     pub is_extern: bool,
+    /// True for a GCC `__asm__("label")` assembler name that must reach the
+    /// assembler verbatim without target prefix decoration (e.g. Mach-O `_`).
+    pub is_verbatim: bool,
 }
 
 impl Symbol {
@@ -706,6 +709,7 @@ impl Symbol {
             name: name.into(),
             is_local: true,
             is_extern: false,
+            is_verbatim: false,
         }
     }
 
@@ -714,7 +718,26 @@ impl Symbol {
             name: name.into(),
             is_local: false,
             is_extern: false,
+            is_verbatim: false,
         }
+    }
+
+    /// A verbatim assembler symbol (from GCC `__asm__("label")`), emitted
+    /// without target prefix decoration.
+    pub fn verbatim(name: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            is_local: false,
+            is_extern: false,
+            is_verbatim: true,
+        }
+    }
+
+    /// Mark whether this symbol's name is verbatim (skips target prefix
+    /// decoration such as Mach-O leading `_`).
+    pub fn with_verbatim(mut self, is_verbatim: bool) -> Self {
+        self.is_verbatim = is_verbatim;
+        self
     }
 
     /// The symbol an IR name refers to: local when c17 made the name up
@@ -734,14 +757,15 @@ impl Symbol {
             name: name.into(),
             is_local: false,
             is_extern: true,
+            is_verbatim: false,
         }
     }
 
     /// Format symbol name for the target OS
     /// macOS prepends underscore to external symbols
     pub fn format_for_target(&self, target: &Target) -> String {
-        if let Some(verbatim) = strip_verbatim(&self.name) {
-            return quote_symbol_if_needed(verbatim);
+        if self.is_verbatim {
+            return quote_symbol_if_needed(&self.name);
         }
         let decorated = if self.is_local {
             // A made-up name takes the target's private prefix, not the
@@ -797,40 +821,9 @@ pub fn quote_symbol_if_needed(name: &str) -> String {
     out
 }
 
-/// Marks an assembler name that must reach the assembler exactly as written.
-///
-/// A GCC asm label *is* the final symbol name -- `__asm__("realfn")` asks for
-/// `realfn`, not for whatever the target would decorate `realfn` into. That
-/// distinction is invisible on ELF, where nothing is added, and decisive on
-/// Mach-O, where every C identifier picks up a leading underscore: Apple's
-/// headers spell the label with the underscore already in it
-/// (`__DARWIN_ALIAS(fputs)` is `__asm("_fputs")`), so decorating it again
-/// asked the linker for `__fputs` and no such symbol exists.
-///
-/// The marker byte, and the trick of carrying this in the name rather than
-/// alongside it, are LLVM's -- a name is passed through a dozen maps and sets
-/// on its way to the assembler, and a flag would have to survive all of them.
-pub const VERBATIM_MARKER: char = '\u{1}';
-
-/// Prefix `label` so it survives target decoration. See [`VERBATIM_MARKER`].
-pub fn verbatim(label: &str) -> String {
-    format!("{VERBATIM_MARKER}{label}")
-}
-
-/// The name inside a verbatim marker, if `name` carries one.
-pub fn strip_verbatim(name: &str) -> Option<&str> {
-    name.strip_prefix(VERBATIM_MARKER)
-}
-
-/// `name` with any verbatim marker removed, for composing a derived name --
-/// which is decorated as a whole, so the marker must not survive inside it.
-pub fn undecorated(name: &str) -> &str {
-    strip_verbatim(name).unwrap_or(name)
-}
-
 impl fmt::Display for Symbol {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}", undecorated(&self.name))
+        write!(f, "{}", self.name)
     }
 }
 
@@ -2295,12 +2288,9 @@ mod tests {
         );
 
         // An asm label is the final name: no underscore, but still quoted.
-        let label = Symbol::global(verbatim("caf\u{e9}"));
+        let label = Symbol::verbatim("caf\u{e9}");
         assert_eq!(label.format_for_target(&macos), "\"caf\u{e9}\"");
-        assert_eq!(
-            Symbol::global(verbatim("plain")).format_for_target(&macos),
-            "plain"
-        );
+        assert_eq!(Symbol::verbatim("plain").format_for_target(&macos), "plain");
     }
 
     #[test]

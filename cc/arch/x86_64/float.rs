@@ -1686,11 +1686,7 @@ impl X86_64CodeGen {
         let label = crate::arch::lir::internal_label("quad_const", key);
         self.push_lir(X86Inst::MovFp {
             size: FpFormat::Binary128,
-            src: XmmOperand::Mem(MemAddr::RipRelative(crate::arch::lir::Symbol {
-                name: label,
-                is_local: true,
-                is_extern: false,
-            })),
+            src: XmmOperand::Mem(MemAddr::RipRelative(crate::arch::lir::Symbol::local(label))),
             dst: XmmOperand::Reg(xmm),
         });
     }

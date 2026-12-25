@@ -1540,7 +1540,9 @@ impl X86_64CodeGen {
     /// [`Symbol::format_for_target`], on the symbol [`Symbol::named`] says
     /// the bare name is.
     pub(super) fn format_symbol_name(&self, name: &str) -> String {
-        crate::arch::lir::Symbol::named(name).format_for_target(&self.base.target)
+        self.base
+            .named_sym(name)
+            .format_for_target(&self.base.target)
     }
 
     /// Get the 64-bit register name

@@ -3450,8 +3450,12 @@ pub struct FunctionDecl {
 /// A function in IR form
 #[derive(Debug, Clone)]
 pub struct Function {
-    /// Function name
+    /// Function name (assembler/linkage name; plain string, never carrying
+    /// an in-band marker).
     pub name: String,
+    /// Original C identifier when renamed by `__asm__("label")` (for DWARF
+    /// `DW_AT_name` alongside `DW_AT_linkage_name`).
+    pub c_name: Option<String>,
     /// The definition as the source wrote it; `None` for a function the
     /// compiler made up.
     pub declared: Option<FunctionDecl>,
@@ -3626,6 +3630,7 @@ impl Default for Function {
     fn default() -> Self {
         Self {
             name: String::new(),
+            c_name: None,
             declared: None,
             symbol_attrs: Default::default(),
             align: None,
@@ -4379,8 +4384,11 @@ pub(crate) struct GlobalStorage {
 /// A global variable definition with full metadata
 #[derive(Debug, Clone)]
 pub struct GlobalDef {
-    /// Variable name
+    /// Variable name (assembler/linkage name).
     pub name: String,
+    /// Original C identifier when renamed by `__asm__("label")` (for DWARF
+    /// `DW_AT_name` alongside `DW_AT_linkage_name`).
+    pub c_name: Option<String>,
     /// Variable type
     pub typ: TypeId,
     /// Initializer (None for uninitialized)
@@ -4415,6 +4423,7 @@ impl GlobalDef {
     pub fn new(name: impl Into<String>, typ: TypeId, init: Initializer) -> Self {
         Self {
             name: name.into(),
+            c_name: None,
             typ,
             init,
             is_thread_local: false,
@@ -4657,6 +4666,10 @@ pub struct Module {
     /// External symbols (declared extern but not defined in this module)
     /// These need GOT access on macOS
     pub extern_symbols: HashSet<String>,
+    /// Assembler symbol names declared with GCC `__asm__("label")` that must
+    /// reach the assembler verbatim without target prefix decoration (e.g.
+    /// Mach-O leading `_`).
+    pub verbatim_symbols: std::collections::BTreeSet<String>,
     /// Whether an exported definition of this unit may be replaced at load
     /// time by another object's -- gcc's semantic interposition: code for a
     /// shared object (`-fpic`, `-fPIC`, `-shared`) without

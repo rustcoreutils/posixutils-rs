@@ -216,6 +216,9 @@ pub struct CodeGenBase<I: LirInst> {
     /// The stack use of each function emitted, for `-fstack-usage`; see
     /// [`Self::record_stack_usage`].
     pub stack_usage: Vec<super::stack_usage::StackUsage>,
+    /// Assembler symbol names declared with GCC `__asm__("label")` that must
+    /// skip target prefix decoration (e.g. Mach-O leading `_`).
+    pub verbatim_symbols: std::collections::HashSet<String>,
 }
 
 /// The own section of `global` under `-fdata-sections` or `retain`, named as
@@ -384,7 +387,32 @@ impl<I: LirInst + EmitAsm> CodeGenBase<I> {
             branch_targets: Default::default(),
             excursion: Default::default(),
             stack_usage: Vec::new(),
+            verbatim_symbols: std::collections::HashSet::new(),
         }
+    }
+
+    /// Construct a global [`Symbol`], preserving verbatim status if `name`
+    /// was declared via GCC `__asm__("label")`.
+    pub fn global_sym(&self, name: impl Into<String>) -> Symbol {
+        let name = name.into();
+        let is_verbatim = self.verbatim_symbols.contains(&name);
+        Symbol::global(name).with_verbatim(is_verbatim)
+    }
+
+    /// Construct a [`Symbol::named`], preserving verbatim status if `name`
+    /// was declared via GCC `__asm__("label")`.
+    pub fn named_sym(&self, name: impl Into<String>) -> Symbol {
+        let name = name.into();
+        let is_verbatim = self.verbatim_symbols.contains(&name);
+        Symbol::named(name).with_verbatim(is_verbatim)
+    }
+
+    /// Construct a [`Symbol::extern_sym`], preserving verbatim status if `name`
+    /// was declared via GCC `__asm__("label")`.
+    pub fn extern_sym(&self, name: impl Into<String>) -> Symbol {
+        let name = name.into();
+        let is_verbatim = self.verbatim_symbols.contains(&name);
+        Symbol::extern_sym(name).with_verbatim(is_verbatim)
     }
 
     /// Note which symbols bind within the output being built, whatever
@@ -869,28 +897,32 @@ impl<I: LirInst + EmitAsm> CodeGenBase<I> {
             self.push_directive(section);
         }
 
+        let sym = self.global_sym(name);
         // Skip .globl for static functions (internal linkage)
         if !is_static {
             if func.symbol_attrs.weak {
                 self.push_directive(Directive::Weak(
-                    Symbol::global(name),
+                    sym.clone(),
                     super::lir::WeakKind::Definition,
                 ));
             } else {
-                self.push_directive(Directive::global(name));
+                self.push_directive(Directive::Global(sym.clone()));
             }
         }
         if let Some(how) = func.symbol_attrs.visibility {
-            self.push_directive(Directive::Visibility(Symbol::global(name), how));
+            self.push_directive(Directive::Visibility(sym.clone(), how));
         }
 
         // A vector-PCS function says so, as gcc's does (AArch64 ELF only).
         if emit_variant_pcs && func.vector_pcs {
-            self.push_directive(Directive::VariantPcs(Symbol::global(name)));
+            self.push_directive(Directive::VariantPcs(sym.clone()));
         }
 
         // ELF-only type (handled by Directive::emit which skips on macOS)
-        self.push_directive(Directive::type_func(name));
+        self.push_directive(Directive::Type {
+            sym: sym.clone(),
+            kind: super::lir::SymbolType::Function,
+        });
 
         for directive in self.function_alignment(func, min_align_pow2) {
             self.push_directive(directive);
@@ -900,7 +932,7 @@ impl<I: LirInst + EmitAsm> CodeGenBase<I> {
         }
 
         // Function label
-        self.push_directive(Directive::global_label(name));
+        self.push_directive(Directive::GlobalLabel(sym));
 
         // Opening `.loc` before `.cfi_startproc` so breakpoints on the
         // function entry address have a line-table row.
@@ -977,14 +1009,15 @@ impl<I: LirInst + EmitAsm> CodeGenBase<I> {
             {
                 continue;
             }
+            let sym = self.global_sym(name);
             if attrs.weak {
                 self.push_directive(Directive::Weak(
-                    Symbol::global(name),
+                    sym.clone(),
                     crate::arch::lir::WeakKind::Reference,
                 ));
             }
             if let Some(how) = attrs.visibility {
-                self.push_directive(Directive::Visibility(Symbol::global(name), how));
+                self.push_directive(Directive::Visibility(sym, how));
             }
         }
     }
@@ -996,7 +1029,8 @@ impl<I: LirInst + EmitAsm> CodeGenBase<I> {
     /// which is what makes `.set` name its resolver rather than itself.
     pub fn emit_symbol_aliases(&mut self, module: &Module) {
         for alias in &module.aliases {
-            let sym = Symbol::global(&alias.name);
+            let sym = self.global_sym(&alias.name);
+            let target_sym = self.global_sym(&alias.target);
             if alias.weak && !alias.is_static {
                 self.push_directive(Directive::Weak(
                     sym.clone(),
@@ -1016,7 +1050,7 @@ impl<I: LirInst + EmitAsm> CodeGenBase<I> {
             }
             self.push_directive(Directive::SymbolAlias {
                 sym,
-                value: Symbol::global(&alias.target),
+                value: target_sym,
             });
         }
     }
@@ -1065,12 +1099,13 @@ impl<I: LirInst + EmitAsm> CodeGenBase<I> {
             && named_section.is_none()
             && !global.symbol_attrs.weak
             && global.symbol_attrs.visibility.is_none();
+        let gsym = self.global_sym(&global.name);
         if !size.is_zero() && self.is_common(global) {
             if let Some(how) = global.symbol_attrs.visibility {
-                self.push_directive(Directive::Visibility(Symbol::global(&global.name), how));
+                self.push_directive(Directive::Visibility(gsym.clone(), how));
             }
             self.push_directive(Directive::Comm {
-                sym: Symbol::global(&global.name),
+                sym: gsym,
                 size,
                 align,
             });
@@ -1083,13 +1118,21 @@ impl<I: LirInst + EmitAsm> CodeGenBase<I> {
             && named_section.is_none();
         if zero_init && !is_local_label && !own_section {
             if global.is_static {
-                self.push_directive(Directive::bss_local(&global.name, size, align));
+                self.push_directive(Directive::BssLocal {
+                    sym: gsym,
+                    size,
+                    align,
+                });
             } else {
                 // A *definition*, not a common symbol. `.comm` merges across
                 // translation units, so two definitions of one object linked
                 // silently where C17 6.9p5 allows one -- and gcc, which has
                 // defaulted to `-fno-common` since 10, reports it.
-                self.push_directive(Directive::bss_global(&global.name, size, align));
+                self.push_directive(Directive::BssGlobal {
+                    sym: gsym,
+                    size,
+                    align,
+                });
             }
             return;
         }
@@ -1137,15 +1180,15 @@ impl<I: LirInst + EmitAsm> CodeGenBase<I> {
         if !global.is_static && !is_local_label {
             if global.symbol_attrs.weak {
                 self.push_directive(Directive::Weak(
-                    Symbol::global(&global.name),
+                    gsym.clone(),
                     crate::arch::lir::WeakKind::Definition,
                 ));
             } else {
-                self.push_directive(Directive::global(&global.name));
+                self.push_directive(Directive::Global(gsym.clone()));
             }
         }
         if let Some(how) = global.symbol_attrs.visibility {
-            self.push_directive(Directive::Visibility(Symbol::global(&global.name), how));
+            self.push_directive(Directive::Visibility(gsym.clone(), how));
         }
 
         // Alignment, before `.type` and `.size` as gcc writes it: they
@@ -1159,18 +1202,25 @@ impl<I: LirInst + EmitAsm> CodeGenBase<I> {
 
         // ELF-only type and size (handled by Directive::emit which skips on macOS)
         // TLS objects have TLS type instead of regular object type
-        if global.is_thread_local {
-            self.push_directive(Directive::type_tls_object(&global.name));
+        let kind = if global.is_thread_local {
+            super::lir::SymbolType::TlsObject
         } else {
-            self.push_directive(Directive::type_object(&global.name));
-        }
-        self.push_directive(Directive::size(&global.name, size));
+            super::lir::SymbolType::Object
+        };
+        self.push_directive(Directive::Type {
+            sym: gsym.clone(),
+            kind,
+        });
+        self.push_directive(Directive::Size {
+            sym: gsym.clone(),
+            size,
+        });
 
         // Label - use local_label for names starting with '.'
         if is_local_label {
             self.push_directive(Directive::local_label(&global.name));
         } else {
-            self.push_directive(Directive::global_label(&global.name));
+            self.push_directive(Directive::GlobalLabel(gsym));
         }
 
         // Emit initializer. Zero-sized objects emit `.size sym, 0` above and
@@ -1243,22 +1293,23 @@ impl<I: LirInst + EmitAsm> CodeGenBase<I> {
         }
 
         self.push_directive(Directive::ThreadVars);
+        let gsym = self.global_sym(&global.name);
         if !global.is_static {
             if global.symbol_attrs.weak {
                 self.push_directive(Directive::Weak(
-                    Symbol::global(&global.name),
+                    gsym.clone(),
                     crate::arch::lir::WeakKind::Definition,
                 ));
             } else {
-                self.push_directive(Directive::global(&global.name));
+                self.push_directive(Directive::Global(gsym.clone()));
             }
         }
         if let Some(how) = global.symbol_attrs.visibility {
-            self.push_directive(Directive::Visibility(Symbol::global(&global.name), how));
+            self.push_directive(Directive::Visibility(gsym.clone(), how));
         }
         // Three pointers; keep them pointer-aligned whatever precedes them.
         self.push_directive(Directive::Align(3));
-        self.push_directive(Directive::global_label(&global.name));
+        self.push_directive(Directive::GlobalLabel(gsym));
         self.push_directive(Directive::QuadSym(Symbol::global("_tlv_bootstrap")));
         self.push_directive(Directive::Quad(0));
         self.push_directive(Directive::QuadSym(image));
@@ -1424,11 +1475,11 @@ impl<I: LirInst + EmitAsm> CodeGenBase<I> {
                 self.emit_zero_gap(current_offset, *total_size);
             }
             Initializer::SymAddr(name) => {
-                let sym = Symbol::named(name.clone());
+                let sym = self.named_sym(name.clone());
                 self.push_directive(Directive::QuadSym(sym));
             }
             Initializer::SymAddrOffset(name, offset) => {
-                let sym = Symbol::named(name.clone());
+                let sym = self.named_sym(name.clone());
                 self.push_directive(Directive::QuadSymOffset(sym, *offset));
             }
             Initializer::LabelDiff { end, start, addend } => {
@@ -1442,8 +1493,8 @@ impl<I: LirInst + EmitAsm> CodeGenBase<I> {
                     .expect("a label difference is at most eight bytes");
                 self.push_directive(Directive::SymDifference {
                     size: OperandSize::from_bits(width),
-                    end: Symbol::named(end.clone()),
-                    start: Symbol::named(start.clone()),
+                    end: self.named_sym(end.clone()),
+                    start: self.named_sym(start.clone()),
                     addend: *addend,
                 });
             }
@@ -1539,7 +1590,7 @@ impl<I: LirInst + EmitAsm> CodeGenBase<I> {
             for (priority, name) in entries {
                 self.push_directive(section(priority));
                 self.push_directive(Directive::Align(PTR_ALIGN_LOG2));
-                self.push_directive(Directive::QuadSym(Symbol::global(name.to_string())));
+                self.push_directive(Directive::QuadSym(self.global_sym(name.to_string())));
             }
         }
 

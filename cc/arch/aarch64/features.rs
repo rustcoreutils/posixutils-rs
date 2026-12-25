@@ -15,7 +15,7 @@ use super::frame::UNROLL_LIMIT_BYTES;
 use super::lir::{Aarch64Inst, GpOperand, Hint, MemAddr};
 use super::regalloc::{Loc, Reg, VReg};
 use crate::arch::codegen::BswapSize;
-use crate::arch::lir::{CallTarget, CondCode, Directive, FpFormat, OperandSize, Symbol};
+use crate::arch::lir::{CallTarget, CondCode, Directive, FpFormat, OperandSize};
 use crate::ir::Instruction;
 use crate::types::TypeTable;
 use crate::units::{Align, Bits, ByteSize};
@@ -1662,7 +1662,7 @@ impl Aarch64CodeGen {
         self.emit_move(insn.src[0], Reg::X0, Bits::new(64));
 
         self.push_lir(Aarch64Inst::Bl {
-            target: CallTarget::Direct(Symbol::global(insn.library_callee())),
+            target: CallTarget::Direct(self.base.global_sym(insn.library_callee())),
         });
 
         // All three return the destination pointer.

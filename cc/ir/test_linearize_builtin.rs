@@ -473,15 +473,15 @@ fn test_mempcpy_and_bcopy_are_memcpy_and_memmove() {
     let [bcopy, mempcpy] = blocks.as_slice() else {
         panic!("two block moves: {blocks:?}");
     };
-    let my_memcpy = crate::arch::lir::verbatim("my_memcpy");
     assert_eq!(
         (bcopy.op, bcopy.library_callee()),
         (Opcode::Memmove, "memmove")
     );
     assert_eq!(
         (mempcpy.op, mempcpy.library_callee()),
-        (Opcode::Memcpy, my_memcpy.as_str())
+        (Opcode::Memcpy, "my_memcpy")
     );
+    assert!(module.verbatim_symbols.contains("my_memcpy"));
     // Both write `d` from `s`: each operand loaded from the same parameter.
     let origin = |p| {
         let def = insns.iter().find(|i| i.target == Some(p)).unwrap();

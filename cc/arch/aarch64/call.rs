@@ -15,9 +15,7 @@ use super::regalloc::{Loc, Reg, VReg};
 use crate::abi::aapcs64::{StackSlot, StackedArgs};
 use crate::abi::{ArgClass, HfaBase, RegClass};
 use crate::arch::eh::CallArgsArea;
-use crate::arch::lir::{
-    complex_fp_info, eightbyte_bytes, CallTarget, FpFormat, OperandSize, Symbol,
-};
+use crate::arch::lir::{complex_fp_info, eightbyte_bytes, CallTarget, FpFormat, OperandSize};
 use crate::ir::{Instruction, PseudoId};
 use crate::types::{TypeId, TypeKind, TypeTable};
 use crate::units::{Align, Bits, ByteSize};
@@ -1084,7 +1082,7 @@ impl Aarch64CodeGen {
             // `-fno-plt` in position-independent code: the address from the
             // GOT, in the register an indirect call uses. Position-dependent
             // code calls directly, as gcc's does.
-            let sym = Symbol::extern_sym(func_name);
+            let sym = self.base.extern_sym(func_name);
             self.push_lir(Aarch64Inst::AdrpGotPage {
                 sym: sym.clone(),
                 dst: Reg::X16,
@@ -1099,7 +1097,7 @@ impl Aarch64CodeGen {
             });
         } else {
             self.push_lir(Aarch64Inst::Bl {
-                target: CallTarget::Direct(Symbol::global(func_name)),
+                target: CallTarget::Direct(self.base.global_sym(func_name)),
             });
             // The second return of a function that returns twice comes by
             // an indirect jump, so under `bti` it lands on `bti j`, which gcc

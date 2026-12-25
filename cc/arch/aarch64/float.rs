@@ -12,7 +12,7 @@
 use super::codegen::Aarch64CodeGen;
 use super::lir::{Aarch64Inst, GpOperand, MemAddr};
 use super::regalloc::{Loc, Reg, VReg};
-use crate::arch::lir::{CondCode, FpFormat, OperandSize, Symbol};
+use crate::arch::lir::{CondCode, FpFormat, OperandSize};
 use crate::float::{IntegerRounding, IntegralRounding};
 use crate::ir::{FloatCmp, Instruction, Opcode, PseudoId};
 use crate::types::{TypeId, TypeKind, TypeTable};
@@ -123,7 +123,7 @@ impl Aarch64CodeGen {
                     && self.lo12_folds(&name, bytes)
                 {
                     // A global defined here, at its own address: ADRP + LDR.
-                    let sym = Symbol::named(&name);
+                    let sym = self.base.named_sym(&name);
                     self.push_lir(Aarch64Inst::Adrp {
                         sym: sym.clone(),
                         dst: scratch0,

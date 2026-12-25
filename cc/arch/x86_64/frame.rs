@@ -295,10 +295,7 @@ impl X86_64CodeGen {
 
     pub(super) fn emit_function(&mut self, func: &Function, types: &TypeTable) {
         // Save current function name for unique label generation
-        // Local labels are derived from this and are compiler-internal, so
-        // they take the plain name: a verbatim asm-label marker belongs only
-        // on the symbol the assembler is asked for.
-        self.base.current_fn = crate::arch::lir::undecorated(&func.name).to_string();
+        self.base.current_fn = func.name.clone();
         self.base.func_pos = crate::arch::func_pos(func);
         self.base.isa = func.isa;
         self.base.fn_shape = self.base.shape_of(func);
@@ -441,17 +438,15 @@ impl X86_64CodeGen {
         // The label `DW_AT_high_pc` names, before `.size` so it marks the end
         // of the code rather than a point after the directive.
         if self.base.emit_debug {
-            let end = format!(
-                ".L.func_end.{}",
-                crate::arch::lir::undecorated(&self.base.current_fn)
-            );
+            let end = format!(".L.func_end.{}", self.base.current_fn);
             self.push_lir(X86Inst::Directive(Directive::local_label(&end)));
             self.collect_fn_die(func, types, end);
         }
 
         // `.size f, .-f`: without it the symbol records st_size = 0 and a
         // debugger cannot tell which function owns an address inside it.
-        self.push_lir(X86Inst::Directive(Directive::size_to_here(&func.name)));
+        let sym = self.base.global_sym(&func.name);
+        self.push_lir(X86Inst::Directive(Directive::SizeToHere { sym }));
         self.fill_cleared_regs(func, types, first);
     }
 

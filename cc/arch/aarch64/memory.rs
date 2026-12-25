@@ -14,7 +14,7 @@ use crate::arch::aarch64::codegen::Aarch64CodeGen;
 use crate::arch::aarch64::lir::{Aarch64Inst, GpOperand, MemAddr};
 use crate::arch::aarch64::regalloc::{Loc, LocalSlot, Reg, VReg};
 use crate::arch::codegen::SymSlot;
-use crate::arch::lir::{FpFormat, OperandSize, Symbol};
+use crate::arch::lir::{FpFormat, OperandSize};
 use crate::ir::{Instruction, PseudoId};
 use crate::target::Os;
 use crate::types::{TypeId, TypeTable};
@@ -50,12 +50,12 @@ impl Aarch64CodeGen {
         }
 
         // Local labels (starting with '.') don't get the _ prefix on macOS
-        let sym = Symbol::named(name);
+        let sym = self.base.named_sym(name);
 
         if self.needs_got_access(name) {
             // External symbols on macOS: load address from GOT
             // ADRP + LDR from GOT
-            let extern_sym = Symbol::extern_sym(name);
+            let extern_sym = self.base.extern_sym(name);
             self.push_lir(Aarch64Inst::AdrpGotPage {
                 sym: extern_sym.clone(),
                 dst,
@@ -109,12 +109,12 @@ impl Aarch64CodeGen {
         }
 
         // Local labels (starting with '.') don't get the _ prefix on macOS
-        let sym = Symbol::named(name);
+        let sym = self.base.named_sym(name);
 
         if self.needs_got_access(name) {
             // External symbols on macOS: load address from GOT, then load value
             // ADRP + LDR from GOT gets address, then LDR value
-            let extern_sym = Symbol::extern_sym(name);
+            let extern_sym = self.base.extern_sym(name);
             self.push_lir(Aarch64Inst::AdrpGotPage {
                 sym: extern_sym.clone(),
                 dst,

@@ -562,6 +562,12 @@ impl SymbolTable {
         &self.symbols[id.0 as usize]
     }
 
+    /// All symbols interned in this table (used by the linearizer to collect
+    /// `__asm__("label")` verbatim symbol names).
+    pub fn all_symbols(&self) -> &[Symbol] {
+        &self.symbols
+    }
+
     pub fn get_mut(&mut self, id: SymbolId) -> &mut Symbol {
         &mut self.symbols[id.0 as usize]
     }

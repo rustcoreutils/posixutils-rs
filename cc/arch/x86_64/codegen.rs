@@ -16,7 +16,7 @@
 use crate::arch::codegen::SelectOperands;
 use crate::arch::codegen::{AsmModifierError, AsmOperandSlot, AsmOperandValue};
 use crate::arch::codegen::{BswapSize, CodeGenBase, CodeGenerator, UnaryOp};
-use crate::arch::lir::{CondCode, Directive, FpFormat, Label, OperandSize, Symbol};
+use crate::arch::lir::{CondCode, Directive, FpFormat, Label, OperandSize};
 use crate::arch::x86_64::lir::{GpOperand, MemAddr, X86Inst, XmmOperand};
 use crate::arch::x86_64::regalloc::{FrameBase, Loc, Reg, X87ControlWords, X87Scratch, XmmReg};
 use crate::arch::x86_64::x87::{is_x87_float_to_int, is_x87_fp_cvt, is_x87_int_to_float};
@@ -291,7 +291,7 @@ impl X86_64CodeGen {
                 // is needed - see emit_global_load* and emit_global_store* functions
                 // which generate the two-instruction GOT sequence
                 self.reject_tls_operand(name);
-                GpOperand::Mem(MemAddr::RipRelative(Symbol::named(name.clone())))
+                GpOperand::Mem(MemAddr::RipRelative(self.base.named_sym(name.clone())))
             }
         }
     }
@@ -338,7 +338,7 @@ impl X86_64CodeGen {
     /// -- the bad address often still points at something mapped -- and
     /// segfaults on a write.
     fn emit_tls_addr(&mut self, name: &str, dst: Reg) {
-        let symbol = Symbol::global(name.to_string());
+        let symbol = self.base.global_sym(name.to_string());
         if self.base.tls_access(name) == crate::target::TlsAccess::MachOTlv {
             // Mach-O thread-local variable descriptor (clang's sequence):
             //   movq _v@TLVP(%rip), %rdi    ; the descriptor
@@ -463,12 +463,12 @@ impl X86_64CodeGen {
         } else if self.needs_got_access(name) {
             self.push_lir(X86Inst::Mov {
                 size: OperandSize::B64,
-                src: GpOperand::Mem(MemAddr::GotPcrel(Symbol::extern_sym(name.to_string()))),
+                src: GpOperand::Mem(MemAddr::GotPcrel(self.base.extern_sym(name.to_string()))),
                 dst: GpOperand::Reg(dst),
             });
         } else {
             self.push_lir(X86Inst::Lea {
-                addr: MemAddr::RipRelative(Symbol::named(name.to_string())),
+                addr: MemAddr::RipRelative(self.base.named_sym(name.to_string())),
                 dst,
             });
         }
@@ -493,7 +493,7 @@ impl X86_64CodeGen {
     /// the linker rejects. And the RIP-relative form dropped `offset`.
     pub(super) fn global_mem(&mut self, name: &str, offset: i64, scratch: Reg) -> MemAddr {
         if self.is_tls_symbol(name) {
-            let symbol = Symbol::global(name.to_string());
+            let symbol = self.base.global_sym(name.to_string());
             if offset == 0 {
                 if !self.use_tls_ie(name) {
                     return MemAddr::TlsLocalExec(symbol);
@@ -514,7 +514,7 @@ impl X86_64CodeGen {
         if self.needs_got_access(name) {
             self.push_lir(X86Inst::Mov {
                 size: OperandSize::B64,
-                src: GpOperand::Mem(MemAddr::GotPcrel(Symbol::extern_sym(name.to_string()))),
+                src: GpOperand::Mem(MemAddr::GotPcrel(self.base.extern_sym(name.to_string()))),
                 dst: GpOperand::Reg(scratch),
             });
             return MemAddr::BaseOffset {
@@ -522,7 +522,7 @@ impl X86_64CodeGen {
                 offset,
             };
         }
-        let symbol = Symbol::named(name.to_string());
+        let symbol = self.base.named_sym(name.to_string());
         if offset == 0 {
             return MemAddr::RipRelative(symbol);
         }
@@ -967,34 +967,26 @@ impl X86_64CodeGen {
                         // External symbols on macOS need GOT access
                         self.push_lir(X86Inst::Mov {
                             size: OperandSize::B64,
-                            src: GpOperand::Mem(MemAddr::GotPcrel(Symbol::extern_sym(
-                                name.clone(),
-                            ))),
+                            src: GpOperand::Mem(MemAddr::GotPcrel(
+                                self.base.extern_sym(name.clone()),
+                            )),
                             dst: GpOperand::Reg(dst_reg),
                         });
                     } else if !self.pic_mode
                         && self.base.target.os != Os::MacOS
-                        && !Symbol::named(name.as_str())
+                        && !self
+                            .base
+                            .named_sym(name.as_str())
                             .format_for_target(&self.base.target)
                             .starts_with('"')
                     {
-                        // Position-dependent ELF code takes the address as
-                        // an absolute immediate, as gcc does. For a function
-                        // in a shared library, that is what makes the linker
-                        // give the executable's PLT entry as its one
-                        // canonical address; a PC-relative `leaq` did not,
-                        // and a pointer the library compared with its own
-                        // came out different. A name the assembler reads
-                        // only quoted -- an asm label such as `bar@SIZE` --
-                        // keeps the `leaq`: gas splits a quoted immediate's
-                        // `@` suffix from the name wrongly ("bar ").
                         self.push_lir(X86Inst::MovSymAddr {
-                            sym: Symbol::named(name),
+                            sym: self.base.named_sym(name),
                             dst: dst_reg,
                         });
                     } else {
                         self.push_lir(X86Inst::Lea {
-                            addr: MemAddr::RipRelative(Symbol::named(name)),
+                            addr: MemAddr::RipRelative(self.base.named_sym(name)),
                             dst: dst_reg,
                         });
                     }
@@ -1816,6 +1808,7 @@ impl CodeGenerator for X86_64CodeGen {
         self.base.output.clear();
         self.base.reset_debug_state();
         self.base.emit_debug = module.debug;
+        self.base.verbatim_symbols = module.verbatim_symbols.iter().cloned().collect();
         self.extern_symbols = module.extern_symbols.clone();
         self.global_registers = module
             .global_registers

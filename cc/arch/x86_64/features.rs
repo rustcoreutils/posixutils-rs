@@ -14,7 +14,7 @@ use super::codegen::X86_64CodeGen;
 use super::lir::{popcount_sequence, GpOperand, MemAddr, ShiftCount, X86Inst};
 use super::regalloc::{Loc, Reg};
 use crate::arch::codegen::BswapSize;
-use crate::arch::lir::{CondCode, Directive, Label, OperandSize, Symbol};
+use crate::arch::lir::{CondCode, Directive, Label, OperandSize};
 use crate::ir::{Instruction, PseudoId};
 use crate::types::TypeTable;
 use crate::units::{Align, Bits, ByteSize};
@@ -1492,7 +1492,7 @@ impl X86_64CodeGen {
             });
         } else {
             self.push_lir(X86Inst::Call {
-                target: Symbol::global(insn.library_callee()),
+                target: self.base.global_sym(insn.library_callee()),
             });
         }
 
@@ -1547,7 +1547,7 @@ impl X86_64CodeGen {
             });
         } else {
             self.push_lir(X86Inst::Call {
-                target: Symbol::global(insn.library_callee()),
+                target: self.base.global_sym(insn.library_callee()),
             });
         }
 
@@ -1582,7 +1582,7 @@ impl X86_64CodeGen {
 
         // Call memmove
         self.push_lir(X86Inst::Call {
-            target: Symbol::global(insn.library_callee()),
+            target: self.base.global_sym(insn.library_callee()),
         });
 
         // Store result from RAX to target (returns dest)

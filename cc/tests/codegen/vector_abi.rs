@@ -36,7 +36,7 @@ const DECLS: &str = r#"
    gcc and the bare scalar to clang. c17 follows gcc throughout, so on Apple
    -- the one host where the other half of an interop pair is clang -- these
    shapes stay out of the cross-check and run only in the pairings c17
-   compiles alone, which define `C17_ALONE`. `cc/DECISIONS.md` records it. */
+   compiles alone, which define `C17_ALONE`. */
 #if !defined(__APPLE__) || defined(C17_ALONE)
 #define GCC_VECTORS 1
 #endif
@@ -279,9 +279,6 @@ fn vector_abi_interop_host() {
 
 #[test]
 fn vector_abi_interop_aarch64() {
-    if !aarch64_cross_available() {
-        return;
-    }
     interop_aarch64(
         "vec_abi",
         &format!("{DECLS}{CALLEE}"),
@@ -434,9 +431,6 @@ fn vector_abi_small_float_interop_host() {
 /// pairing, under qemu. Exit codes 1..=19 name the check in `SMALL_CALLER`.
 #[test]
 fn vector_abi_small_float_interop_aarch64() {
-    if !aarch64_cross_available() {
-        return;
-    }
     interop_aarch64(
         "vec_small_float",
         &format!("{SMALL_DECLS}{SMALL_CALLEE}"),
@@ -547,9 +541,6 @@ fn vector_abi_aligned_interop_host() {
 /// under qemu. Exit codes 1..=14 name the check in `ALIGNED_CALLER`.
 #[test]
 fn vector_abi_aligned_interop_aarch64() {
-    if !aarch64_cross_available() {
-        return;
-    }
     interop_aarch64(
         "vec_aligned",
         &format!("{ALIGNED_DECLS}{ALIGNED_CALLEE}"),
@@ -605,9 +596,6 @@ fn vector_abi_small_integer_stacked_interop_host() {
 /// pairing, under qemu.
 #[test]
 fn vector_abi_small_integer_stacked_interop_aarch64() {
-    if !aarch64_cross_available() {
-        return;
-    }
     interop_aarch64(
         "vec_small_int",
         &format!("{SMALL_INT_DECLS}{SMALL_INT_CALLEE}"),
@@ -703,8 +691,7 @@ int main(void) {
 /// Only the sixteen-byte half is cross-checked on Apple: clang passes an
 /// eight-byte vector under `ms_abi` by reference too, and returns it the same
 /// way, where gcc -- the convention c17 follows -- uses a general register.
-/// `cc/DECISIONS.md` records it. `C17_ALONE` brings that half back for the
-/// run c17 compiles on both sides.
+/// `C17_ALONE` brings that half back for the run c17 compiles on both sides.
 #[cfg(target_arch = "x86_64")]
 #[test]
 fn vector_abi_interop_ms_abi() {

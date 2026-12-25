@@ -50,6 +50,7 @@ mod cross_abi_varargs;
 mod debug_info;
 mod determinism;
 mod devirt;
+mod differential_gen;
 // Thread cancellation and libgcc's forced unwind, as a glibc system has them.
 #[cfg(target_os = "linux")]
 mod exceptions;

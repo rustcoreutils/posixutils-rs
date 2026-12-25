@@ -21,7 +21,7 @@ use crate::parse::ast::{
 };
 use crate::strings::StringTable;
 use crate::target::{Arch, Os, Target};
-use crate::types::{CompositeType, MemberAlign, StructMember, Type, TypeModifiers, TypeTable};
+use crate::types::{MemberAlign, RecordDef, StructMember, Type, TypeTable};
 use crate::units::Bits;
 use crate::units::ByteSize;
 
@@ -69,7 +69,7 @@ fn test_simple_array_element_store() {
         body: Stmt::Expr(assign_expr),
         pos: test_pos(),
         is_static: false,
-        storage_class: TypeModifiers::empty(),
+        storage_class: crate::types::StorageClass::empty(),
         calling_conv: crate::abi::CallingConv::default(),
         param_style: ParamStyle::Prototype,
     };
@@ -116,7 +116,7 @@ fn test_string_literal_char_array_init() {
                     pos: Position::default(),
                     symbol: arr_sym,
                     typ: char_arr_type,
-                    storage_class: crate::types::TypeModifiers::empty(),
+                    storage_class: crate::types::StorageClass::empty(),
                     init: Some(Expr::typed(
                         ExprKind::StringLit("hello".to_string()),
                         ctx.types.char_ptr_id,
@@ -130,7 +130,7 @@ fn test_string_literal_char_array_init() {
         ]),
         pos: test_pos(),
         is_static: false,
-        storage_class: TypeModifiers::empty(),
+        storage_class: crate::types::StorageClass::empty(),
         calling_conv: crate::abi::CallingConv::default(),
         param_style: ParamStyle::Prototype,
     };
@@ -173,7 +173,7 @@ fn test_string_literal_char_pointer_init() {
                     pos: Position::default(),
                     symbol: p_sym,
                     typ: ctx.types.char_ptr_id,
-                    storage_class: crate::types::TypeModifiers::empty(),
+                    storage_class: crate::types::StorageClass::empty(),
                     init: Some(Expr::typed(
                         ExprKind::StringLit("hello".to_string()),
                         ctx.types.char_ptr_id,
@@ -187,7 +187,7 @@ fn test_string_literal_char_pointer_init() {
         ]),
         pos: test_pos(),
         is_static: false,
-        storage_class: TypeModifiers::empty(),
+        storage_class: crate::types::StorageClass::empty(),
         calling_conv: crate::abi::CallingConv::default(),
         param_style: ParamStyle::Prototype,
     };
@@ -239,7 +239,7 @@ fn test_wide_string_literal_expression() {
         ))),
         pos: test_pos(),
         is_static: false,
-        storage_class: TypeModifiers::empty(),
+        storage_class: crate::types::StorageClass::empty(),
         calling_conv: crate::abi::CallingConv::default(),
         param_style: ParamStyle::Prototype,
     };
@@ -303,7 +303,7 @@ fn test_wide_string_literal_is_pure() {
         body: Stmt::Return(Some(ternary)),
         pos: test_pos(),
         is_static: false,
-        storage_class: TypeModifiers::empty(),
+        storage_class: crate::types::StorageClass::empty(),
         calling_conv: crate::abi::CallingConv::default(),
         param_style: ParamStyle::Prototype,
     };
@@ -345,7 +345,7 @@ fn test_gcc_function_identifier() {
         ))),
         pos: test_pos(),
         is_static: false,
-        storage_class: TypeModifiers::empty(),
+        storage_class: crate::types::StorageClass::empty(),
         calling_conv: crate::abi::CallingConv::default(),
         param_style: ParamStyle::Prototype,
     };
@@ -387,7 +387,7 @@ fn test_gcc_pretty_function_identifier() {
         ))),
         pos: test_pos(),
         is_static: false,
-        storage_class: TypeModifiers::empty(),
+        storage_class: crate::types::StorageClass::empty(),
         calling_conv: crate::abi::CallingConv::default(),
         param_style: ParamStyle::Prototype,
     };
@@ -423,11 +423,7 @@ fn test_static_local_address_in_initializer() {
     let static_int_type = ctx.types.int_id;
     let x_sym = ctx.var("x", static_int_type);
 
-    let static_int_ptr_type = ctx.types.intern(Type {
-        kind: crate::types::TypeKind::Pointer,
-        base: Some(ctx.types.int_id),
-        ..Default::default()
-    });
+    let static_int_ptr_type = ctx.types.intern(Type::pointer(ctx.types.int_id));
     let p_sym = ctx.var("p", static_int_ptr_type);
 
     // static int x = 0;
@@ -439,7 +435,7 @@ fn test_static_local_address_in_initializer() {
             pos: Position::default(),
             symbol: x_sym,
             typ: static_int_type,
-            storage_class: TypeModifiers::STATIC,
+            storage_class: crate::types::StorageClass::STATIC,
             init: Some(Expr::int(0, &ctx.types)),
             vla_sizes: vec![],
             explicit_align: None,
@@ -463,7 +459,7 @@ fn test_static_local_address_in_initializer() {
             pos: Position::default(),
             symbol: p_sym,
             typ: static_int_ptr_type,
-            storage_class: TypeModifiers::STATIC,
+            storage_class: crate::types::StorageClass::STATIC,
             init: Some(addr_of_x),
             vla_sizes: vec![],
             explicit_align: None,
@@ -483,7 +479,7 @@ fn test_static_local_address_in_initializer() {
         ]),
         pos: test_pos(),
         is_static: false,
-        storage_class: TypeModifiers::empty(),
+        storage_class: crate::types::StorageClass::empty(),
         calling_conv: crate::abi::CallingConv::default(),
         param_style: ParamStyle::Prototype,
     };
@@ -539,57 +535,47 @@ fn test_mixed_designated_positional_struct_init() {
     let d_id = ctx.str("d");
 
     // Create struct S { int a; int b; int c; int d; }
-    let struct_composite = CompositeType {
+    let struct_composite = RecordDef {
         tag: None,
         members: vec![
             StructMember {
                 name: a_id,
                 typ: int_type,
                 offset: ByteSize::ZERO,
-                bit_offset: None,
-                bit_width: None,
-                access_bytes: None,
+                bitfield: None,
                 align: MemberAlign::NATURAL,
             },
             StructMember {
                 name: b_id,
                 typ: int_type,
                 offset: ByteSize::new(4),
-                bit_offset: None,
-                bit_width: None,
-                access_bytes: None,
+                bitfield: None,
                 align: MemberAlign::NATURAL,
             },
             StructMember {
                 name: c_id,
                 typ: int_type,
                 offset: ByteSize::new(8),
-                bit_offset: None,
-                bit_width: None,
-                access_bytes: None,
+                bitfield: None,
                 align: MemberAlign::NATURAL,
             },
             StructMember {
                 name: d_id,
                 typ: int_type,
                 offset: ByteSize::new(12),
-                bit_offset: None,
-                bit_width: None,
-                access_bytes: None,
+                bitfield: None,
                 align: MemberAlign::NATURAL,
             },
         ],
-        enum_constants: vec![],
         size: ByteSize::new(16),
         align: crate::units::Align::of_bytes(4),
         member_align: crate::units::Align::of_bytes(4),
+        user_align: None,
         is_complete: true,
         transparent: false,
         reverse_order: false,
-        anon_id: None,
-        tag_type: None,
     };
-    let struct_type = ctx.types.intern(Type::struct_type(struct_composite));
+    let struct_type = ctx.types.intern_struct(struct_composite);
     let s_sym = ctx.var("s", struct_type);
 
     // Create init list: {.b = 20, 30, 40}
@@ -628,7 +614,7 @@ fn test_mixed_designated_positional_struct_init() {
                     pos: Position::default(),
                     symbol: s_sym,
                     typ: struct_type,
-                    storage_class: crate::types::TypeModifiers::empty(),
+                    storage_class: crate::types::StorageClass::empty(),
                     init: Some(init_list),
                     vla_sizes: vec![],
                     explicit_align: None,
@@ -638,7 +624,7 @@ fn test_mixed_designated_positional_struct_init() {
         ]),
         pos: test_pos(),
         is_static: false,
-        storage_class: TypeModifiers::empty(),
+        storage_class: crate::types::StorageClass::empty(),
         calling_conv: crate::abi::CallingConv::default(),
         param_style: ParamStyle::Prototype,
     };
@@ -728,7 +714,7 @@ fn test_mixed_designated_positional_array_init() {
                     pos: Position::default(),
                     symbol: arr_sym,
                     typ: arr_type,
-                    storage_class: crate::types::TypeModifiers::empty(),
+                    storage_class: crate::types::StorageClass::empty(),
                     init: Some(init_list),
                     vla_sizes: vec![],
                     explicit_align: None,
@@ -738,7 +724,7 @@ fn test_mixed_designated_positional_array_init() {
         ]),
         pos: test_pos(),
         is_static: false,
-        storage_class: TypeModifiers::empty(),
+        storage_class: crate::types::StorageClass::empty(),
         calling_conv: crate::abi::CallingConv::default(),
         param_style: ParamStyle::Prototype,
     };
@@ -791,34 +777,28 @@ fn test_designator_chain_nested_struct_init() {
             name: x_id,
             typ: ctx.int_type(),
             offset: ByteSize::ZERO,
-            bit_offset: None,
-            bit_width: None,
-            access_bytes: None,
+            bitfield: None,
             align: MemberAlign::NATURAL,
         },
         StructMember {
             name: y_id,
             typ: ctx.int_type(),
             offset: ByteSize::new(4),
-            bit_offset: None,
-            bit_width: None,
-            access_bytes: None,
+            bitfield: None,
             align: MemberAlign::NATURAL,
         },
     ];
-    let pt_type = ctx.types.intern(Type::struct_type(CompositeType {
+    let pt_type = ctx.types.intern_struct(RecordDef {
         tag: None,
         members: pt_members,
-        enum_constants: vec![],
         size: ByteSize::new(8),
         align: crate::units::Align::of_bytes(4),
         member_align: crate::units::Align::of_bytes(4),
+        user_align: None,
         is_complete: true,
         transparent: false,
         reverse_order: false,
-        anon_id: None,
-        tag_type: None,
-    }));
+    });
 
     let pt_id = ctx.str("pt");
     let z_id = ctx.str("z");
@@ -827,34 +807,28 @@ fn test_designator_chain_nested_struct_init() {
             name: pt_id,
             typ: pt_type,
             offset: ByteSize::ZERO,
-            bit_offset: None,
-            bit_width: None,
-            access_bytes: None,
+            bitfield: None,
             align: MemberAlign::NATURAL,
         },
         StructMember {
             name: z_id,
             typ: ctx.int_type(),
             offset: ByteSize::new(8),
-            bit_offset: None,
-            bit_width: None,
-            access_bytes: None,
+            bitfield: None,
             align: MemberAlign::NATURAL,
         },
     ];
-    let outer_type = ctx.types.intern(Type::struct_type(CompositeType {
+    let outer_type = ctx.types.intern_struct(RecordDef {
         tag: None,
         members: outer_members,
-        enum_constants: vec![],
         size: ByteSize::new(12),
         align: crate::units::Align::of_bytes(4),
         member_align: crate::units::Align::of_bytes(4),
+        user_align: None,
         is_complete: true,
         transparent: false,
         reverse_order: false,
-        anon_id: None,
-        tag_type: None,
-    }));
+    });
     let outer_sym = ctx.var("s", outer_type);
 
     let init_list = Expr::typed_unpositioned(
@@ -891,7 +865,7 @@ fn test_designator_chain_nested_struct_init() {
                     pos: Position::default(),
                     symbol: outer_sym,
                     typ: outer_type,
-                    storage_class: crate::types::TypeModifiers::empty(),
+                    storage_class: crate::types::StorageClass::empty(),
                     init: Some(init_list),
                     vla_sizes: vec![],
                     explicit_align: None,
@@ -901,7 +875,7 @@ fn test_designator_chain_nested_struct_init() {
         ]),
         pos: test_pos(),
         is_static: false,
-        storage_class: TypeModifiers::empty(),
+        storage_class: crate::types::StorageClass::empty(),
         calling_conv: crate::abi::CallingConv::default(),
         param_style: ParamStyle::Prototype,
     };
@@ -932,24 +906,20 @@ fn test_designator_chain_array_member_init() {
         name: arr_id,
         typ: arr_type,
         offset: ByteSize::ZERO,
-        bit_offset: None,
-        bit_width: None,
-        access_bytes: None,
+        bitfield: None,
         align: MemberAlign::NATURAL,
     }];
-    let struct_type = ctx.types.intern(Type::struct_type(CompositeType {
+    let struct_type = ctx.types.intern_struct(RecordDef {
         tag: None,
         members,
-        enum_constants: vec![],
         size: ByteSize::new(12),
         align: crate::units::Align::of_bytes(4),
         member_align: crate::units::Align::of_bytes(4),
+        user_align: None,
         is_complete: true,
         transparent: false,
         reverse_order: false,
-        anon_id: None,
-        tag_type: None,
-    }));
+    });
     let s_sym = ctx.var("s", struct_type);
 
     let init_list = Expr::typed_unpositioned(
@@ -976,7 +946,7 @@ fn test_designator_chain_array_member_init() {
                     pos: Position::default(),
                     symbol: s_sym,
                     typ: struct_type,
-                    storage_class: crate::types::TypeModifiers::empty(),
+                    storage_class: crate::types::StorageClass::empty(),
                     init: Some(init_list),
                     vla_sizes: vec![],
                     explicit_align: None,
@@ -986,7 +956,7 @@ fn test_designator_chain_array_member_init() {
         ]),
         pos: test_pos(),
         is_static: false,
-        storage_class: TypeModifiers::empty(),
+        storage_class: crate::types::StorageClass::empty(),
         calling_conv: crate::abi::CallingConv::default(),
         param_style: ParamStyle::Prototype,
     };
@@ -1044,7 +1014,7 @@ fn test_repeated_designator_last_wins_array() {
                     pos: Position::default(),
                     symbol: arr_sym,
                     typ: arr_type,
-                    storage_class: crate::types::TypeModifiers::empty(),
+                    storage_class: crate::types::StorageClass::empty(),
                     init: Some(init_list),
                     vla_sizes: vec![],
                     explicit_align: None,
@@ -1054,7 +1024,7 @@ fn test_repeated_designator_last_wins_array() {
         ]),
         pos: test_pos(),
         is_static: false,
-        storage_class: TypeModifiers::empty(),
+        storage_class: crate::types::StorageClass::empty(),
         calling_conv: crate::abi::CallingConv::default(),
         param_style: ParamStyle::Prototype,
     };
@@ -1085,43 +1055,35 @@ fn test_skip_unnamed_bitfield_positional_init() {
             name: a_id,
             typ: int_type,
             offset: ByteSize::ZERO,
-            bit_offset: None,
-            bit_width: None,
-            access_bytes: None,
+            bitfield: None,
             align: MemberAlign::NATURAL,
         },
         StructMember {
             name: StringId::EMPTY,
             typ: int_type,
             offset: ByteSize::new(4),
-            bit_offset: Some(0),
-            bit_width: Some(8),
-            access_bytes: Some(4),
+            bitfield: Some(crate::types::BitfieldPlacement::placed(0, 8, 4)),
             align: MemberAlign::NATURAL,
         },
         StructMember {
             name: b_id,
             typ: int_type,
             offset: ByteSize::new(8),
-            bit_offset: None,
-            bit_width: None,
-            access_bytes: None,
+            bitfield: None,
             align: MemberAlign::NATURAL,
         },
     ];
-    let struct_type = ctx.types.intern(Type::struct_type(CompositeType {
+    let struct_type = ctx.types.intern_struct(RecordDef {
         tag: None,
         members,
-        enum_constants: vec![],
         size: ByteSize::new(12),
         align: crate::units::Align::of_bytes(4),
         member_align: crate::units::Align::of_bytes(4),
+        user_align: None,
         is_complete: true,
         transparent: false,
         reverse_order: false,
-        anon_id: None,
-        tag_type: None,
-    }));
+    });
     let s_sym = ctx.var("s", struct_type);
 
     let init_list = Expr::typed_unpositioned(
@@ -1154,7 +1116,7 @@ fn test_skip_unnamed_bitfield_positional_init() {
                     pos: Position::default(),
                     symbol: s_sym,
                     typ: struct_type,
-                    storage_class: crate::types::TypeModifiers::empty(),
+                    storage_class: crate::types::StorageClass::empty(),
                     init: Some(init_list),
                     vla_sizes: vec![],
                     explicit_align: None,
@@ -1164,7 +1126,7 @@ fn test_skip_unnamed_bitfield_positional_init() {
         ]),
         pos: test_pos(),
         is_static: false,
-        storage_class: TypeModifiers::empty(),
+        storage_class: crate::types::StorageClass::empty(),
         calling_conv: crate::abi::CallingConv::default(),
         param_style: ParamStyle::Prototype,
     };
@@ -1194,34 +1156,28 @@ fn test_union_first_named_member_positional_init() {
             name: StringId::EMPTY,
             typ: int_type,
             offset: ByteSize::ZERO,
-            bit_offset: Some(0),
-            bit_width: Some(16),
-            access_bytes: Some(4),
+            bitfield: Some(crate::types::BitfieldPlacement::placed(0, 16, 4)),
             align: MemberAlign::NATURAL,
         },
         StructMember {
             name: a_id,
             typ: int_type,
             offset: ByteSize::ZERO,
-            bit_offset: None,
-            bit_width: None,
-            access_bytes: None,
+            bitfield: None,
             align: MemberAlign::NATURAL,
         },
     ];
-    let union_type = ctx.types.intern(Type::union_type(CompositeType {
+    let union_type = ctx.types.intern_union(RecordDef {
         tag: None,
         members,
-        enum_constants: vec![],
         size: ByteSize::new(4),
         align: crate::units::Align::of_bytes(4),
         member_align: crate::units::Align::of_bytes(4),
+        user_align: None,
         is_complete: true,
         transparent: false,
         reverse_order: false,
-        anon_id: None,
-        tag_type: None,
-    }));
+    });
     let u_sym = ctx.var("u", union_type);
 
     let init_list = Expr::typed_unpositioned(
@@ -1248,7 +1204,7 @@ fn test_union_first_named_member_positional_init() {
                     pos: Position::default(),
                     symbol: u_sym,
                     typ: union_type,
-                    storage_class: crate::types::TypeModifiers::empty(),
+                    storage_class: crate::types::StorageClass::empty(),
                     init: Some(init_list),
                     vla_sizes: vec![],
                     explicit_align: None,
@@ -1258,7 +1214,7 @@ fn test_union_first_named_member_positional_init() {
         ]),
         pos: test_pos(),
         is_static: false,
-        storage_class: TypeModifiers::empty(),
+        storage_class: crate::types::StorageClass::empty(),
         calling_conv: crate::abi::CallingConv::default(),
         param_style: ParamStyle::Prototype,
     };
@@ -1297,57 +1253,43 @@ fn test_bitfield_designated_init_multiple_same_offset() {
             name: kind_id,
             typ: int_type,
             offset: ByteSize::ZERO,
-            bit_offset: Some(0),
-            bit_width: Some(3),
-            access_bytes: Some(1),
+            bitfield: Some(crate::types::BitfieldPlacement::placed(0, 3, 1)),
             align: MemberAlign::NATURAL,
         },
         StructMember {
             name: compact_id,
             typ: int_type,
             offset: ByteSize::ZERO,
-            bit_offset: Some(3),
-            bit_width: Some(1),
-            access_bytes: Some(1),
+            bitfield: Some(crate::types::BitfieldPlacement::placed(3, 1, 1)),
             align: MemberAlign::NATURAL,
         },
         StructMember {
             name: ascii_id,
             typ: int_type,
             offset: ByteSize::ZERO,
-            bit_offset: Some(4),
-            bit_width: Some(1),
-            access_bytes: Some(1),
+            bitfield: Some(crate::types::BitfieldPlacement::placed(4, 1, 1)),
             align: MemberAlign::NATURAL,
         },
         StructMember {
             name: static_alloc_id,
             typ: int_type,
             offset: ByteSize::ZERO,
-            bit_offset: Some(5),
-            bit_width: Some(1),
-            access_bytes: Some(1),
+            bitfield: Some(crate::types::BitfieldPlacement::placed(5, 1, 1)),
             align: MemberAlign::NATURAL,
         },
     ];
 
     // STATIC goes in storage_class, not type modifiers (matches parser behavior)
-    let struct_type = ctx.types.intern(Type {
-        kind: crate::types::TypeKind::Struct,
-        composite: Some(Box::new(CompositeType {
-            tag: None,
-            members,
-            enum_constants: vec![],
-            size: ByteSize::new(1),
-            align: crate::units::Align::of_bytes(1),
-            member_align: crate::units::Align::of_bytes(1),
-            is_complete: true,
-            transparent: false,
-            reverse_order: false,
-            anon_id: None,
-            tag_type: None,
-        })),
-        ..Default::default()
+    let struct_type = ctx.types.intern_struct(RecordDef {
+        tag: None,
+        members,
+        size: ByteSize::new(1),
+        align: crate::units::Align::of_bytes(1),
+        member_align: crate::units::Align::of_bytes(1),
+        user_align: None,
+        is_complete: true,
+        transparent: false,
+        reverse_order: false,
     });
 
     let s_sym = ctx.var("s", struct_type);
@@ -1386,7 +1328,7 @@ fn test_bitfield_designated_init_multiple_same_offset() {
             pos: Position::default(),
             symbol: s_sym,
             typ: struct_type,
-            storage_class: TypeModifiers::STATIC,
+            storage_class: crate::types::StorageClass::STATIC,
             init: Some(init_list),
             vla_sizes: vec![],
             explicit_align: None,
@@ -1404,7 +1346,7 @@ fn test_bitfield_designated_init_multiple_same_offset() {
         ]),
         pos: test_pos(),
         is_static: false,
-        storage_class: TypeModifiers::empty(),
+        storage_class: crate::types::StorageClass::empty(),
         calling_conv: crate::abi::CallingConv::default(),
         param_style: ParamStyle::Prototype,
     };
@@ -1471,44 +1413,36 @@ fn test_bitfield_designated_init_local_var() {
             name: a_id,
             typ: int_type,
             offset: ByteSize::ZERO,
-            bit_offset: Some(0),
-            bit_width: Some(4),
-            access_bytes: Some(1),
+            bitfield: Some(crate::types::BitfieldPlacement::placed(0, 4, 1)),
             align: MemberAlign::NATURAL,
         },
         StructMember {
             name: b_id,
             typ: int_type,
             offset: ByteSize::ZERO,
-            bit_offset: Some(4),
-            bit_width: Some(4),
-            access_bytes: Some(1),
+            bitfield: Some(crate::types::BitfieldPlacement::placed(4, 4, 1)),
             align: MemberAlign::NATURAL,
         },
         StructMember {
             name: c_id,
             typ: int_type,
             offset: ByteSize::new(1),
-            bit_offset: Some(0),
-            bit_width: Some(8),
-            access_bytes: Some(1),
+            bitfield: Some(crate::types::BitfieldPlacement::placed(0, 8, 1)),
             align: MemberAlign::NATURAL,
         },
     ];
 
-    let struct_type = ctx.types.intern(Type::struct_type(CompositeType {
+    let struct_type = ctx.types.intern_struct(RecordDef {
         tag: None,
         members,
-        enum_constants: vec![],
         size: ByteSize::new(2),
         align: crate::units::Align::of_bytes(1),
         member_align: crate::units::Align::of_bytes(1),
+        user_align: None,
         is_complete: true,
         transparent: false,
         reverse_order: false,
-        anon_id: None,
-        tag_type: None,
-    }));
+    });
 
     let s_sym = ctx.var("s", struct_type);
 
@@ -1547,7 +1481,7 @@ fn test_bitfield_designated_init_local_var() {
                     pos: Position::default(),
                     symbol: s_sym,
                     typ: struct_type,
-                    storage_class: crate::types::TypeModifiers::empty(),
+                    storage_class: crate::types::StorageClass::empty(),
                     init: Some(init_list),
                     vla_sizes: vec![],
                     explicit_align: None,
@@ -1557,7 +1491,7 @@ fn test_bitfield_designated_init_local_var() {
         ]),
         pos: test_pos(),
         is_static: false,
-        storage_class: TypeModifiers::empty(),
+        storage_class: crate::types::StorageClass::empty(),
         calling_conv: crate::abi::CallingConv::default(),
         param_style: ParamStyle::Prototype,
     };
@@ -1626,50 +1560,38 @@ fn test_compound_literal_zero_init_lvalue() {
             name: a_id,
             typ: ptr_type,
             offset: ByteSize::ZERO,
-            bit_offset: None,
-            bit_width: None,
-            access_bytes: None,
+            bitfield: None,
             align: MemberAlign::NATURAL,
         },
         StructMember {
             name: b_id,
             typ: ptr_type,
             offset: ByteSize::new(8),
-            bit_offset: None,
-            bit_width: None,
-            access_bytes: None,
+            bitfield: None,
             align: MemberAlign::NATURAL,
         },
         StructMember {
             name: c_id,
             typ: ptr_type,
             offset: ByteSize::new(16),
-            bit_offset: None,
-            bit_width: None,
-            access_bytes: None,
+            bitfield: None,
             align: MemberAlign::NATURAL,
         },
     ];
 
-    let struct_type = ctx.types.intern(Type {
-        kind: crate::types::TypeKind::Struct,
-        composite: Some(Box::new(CompositeType {
-            tag: None,
-            members,
-            enum_constants: vec![],
-            size: ByteSize::new(24),
-            align: crate::units::Align::of_bytes(8),
-            member_align: crate::units::Align::of_bytes(8),
-            is_complete: true,
-            transparent: false,
-            reverse_order: false,
-            anon_id: None,
-            tag_type: None,
-        })),
-        ..Default::default()
+    let struct_type = ctx.types.intern_struct(RecordDef {
+        tag: None,
+        members,
+        size: ByteSize::new(24),
+        align: crate::units::Align::of_bytes(8),
+        member_align: crate::units::Align::of_bytes(8),
+        user_align: None,
+        is_complete: true,
+        transparent: false,
+        reverse_order: false,
     });
 
-    let struct_ptr_type = ctx.types.pointer_to(struct_type);
+    let struct_ptr_type = ctx.types.intern(Type::pointer(struct_type));
 
     // Create parameter: struct S *p
     let p_sym = ctx.var("p", struct_ptr_type);
@@ -1729,7 +1651,7 @@ fn test_compound_literal_zero_init_lvalue() {
         ]),
         pos: test_pos(),
         is_static: false,
-        storage_class: TypeModifiers::empty(),
+        storage_class: crate::types::StorageClass::empty(),
         calling_conv: crate::abi::CallingConv::default(),
         param_style: ParamStyle::Prototype,
     };
@@ -1805,28 +1727,24 @@ fn test_complex_struct_member_init_stores_both_halves() {
     let complex_double = ctx.types.complex_double_id;
 
     // struct S { double _Complex z; };
-    let struct_type = Type::struct_type(CompositeType {
+    let z_name = ctx.str("z");
+    let struct_type_id = ctx.types.intern_struct(RecordDef {
         tag: Some(s_tag),
         members: vec![StructMember {
-            name: ctx.str("z"),
+            name: z_name,
             typ: complex_double,
             offset: ByteSize::ZERO,
-            bit_width: None,
-            bit_offset: None,
-            access_bytes: None,
+            bitfield: None,
             align: MemberAlign::NATURAL,
         }],
-        enum_constants: vec![],
         size: ByteSize::new(16),
         align: crate::units::Align::of_bytes(8),
         member_align: crate::units::Align::of_bytes(8),
+        user_align: None,
         is_complete: true,
         transparent: false,
         reverse_order: false,
-        anon_id: None,
-        tag_type: None,
     });
-    let struct_type_id = ctx.types.intern(struct_type);
     let s_sym = ctx.var("s", struct_type_id);
 
     // void test(void) { struct S s = { 1.0 }; }
@@ -1858,7 +1776,7 @@ fn test_complex_struct_member_init_stores_both_halves() {
                 pos: Position::default(),
                 symbol: s_sym,
                 typ: struct_type_id,
-                storage_class: crate::types::TypeModifiers::empty(),
+                storage_class: crate::types::StorageClass::empty(),
                 init: Some(init),
                 vla_sizes: vec![],
                 explicit_align: None,
@@ -1866,7 +1784,7 @@ fn test_complex_struct_member_init_stores_both_halves() {
         })]),
         pos: test_pos(),
         is_static: false,
-        storage_class: TypeModifiers::empty(),
+        storage_class: crate::types::StorageClass::empty(),
         calling_conv: crate::abi::CallingConv::default(),
         param_style: ParamStyle::Prototype,
     };
@@ -2447,10 +2365,11 @@ fn test_object_definition_inherits_declaration_attrs() {
             .map(|g| g.symbol_attrs.clone())
             .expect("defined")
     };
-    assert_eq!(attrs("a").visibility.as_deref(), Some("default"));
-    assert_eq!(attrs("b").visibility.as_deref(), Some("protected"));
+    use crate::token::preprocess::SymbolVisibility::{Default, Hidden, Protected};
+    assert_eq!(attrs("a").visibility, Some(Default));
+    assert_eq!(attrs("b").visibility, Some(Protected));
     assert!(attrs("c").weak);
-    assert_eq!(attrs("c").visibility.as_deref(), Some("hidden"));
+    assert_eq!(attrs("c").visibility, Some(Hidden));
     assert!(module.declared_symbol_attrs.is_empty());
 }
 

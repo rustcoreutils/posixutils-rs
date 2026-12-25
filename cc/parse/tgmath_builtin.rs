@@ -125,7 +125,7 @@ impl Parser<'_> {
         // C2x 7.27p3: an integer counts as `double`, but as `_Float32x`
         // where another argument is of a `_FloatNx` type, real or complex.
         let extended = bases.iter().any(|&b| {
-            self.types.is_float(b) && self.types.get(b).float_class == FloatClass::Extended
+            self.types.is_float(b) && self.types.get(b).float_class() == FloatClass::Extended
         });
         let integer_as = if extended {
             self.types.floating(TypeKind::Double, FloatClass::Extended)
@@ -150,7 +150,10 @@ impl Parser<'_> {
                 .iter()
                 .position(|&g| p.types.types_compatible(g, typ))
         };
-        let complex_of = self.types.make_complex(real);
+        let complex_of = self
+            .types
+            .make_complex(real)
+            .expect("tgmath real type is floating");
         let pick = if complex {
             wanted(self, complex_of)
         } else if self.tgmath_narrowing(&args[..count]) {
@@ -220,8 +223,8 @@ impl Parser<'_> {
             );
             return None;
         };
-        let t = self.types.get(func);
-        let Some(params) = t.params.clone() else {
+        let ft = self.types.fn_type(func)?;
+        let Some(params) = ft.params.clone() else {
             diag::error_args(
                 f.pos,
                 "argument {0} of '{1}' is unprototyped",
@@ -229,7 +232,7 @@ impl Parser<'_> {
             );
             return None;
         };
-        if t.variadic {
+        if ft.variadic {
             diag::error_args(
                 f.pos,
                 "argument {0} of '{1}' has variable arguments",

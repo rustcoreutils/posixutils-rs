@@ -421,15 +421,11 @@ struct S4 ld4(void) { return g4; }
     assert_body_contains(&asm, "ld4", "ldar w", "a 4-byte _Atomic struct load");
 }
 
-/// The lock-free ceiling has to stay where it is, and stay visible.
-///
-/// Above 8 bytes -- and at any width that is not a machine integer size --
-/// gcc emits `__atomic_*` calls that need `-latomic`, which c17 does not link
-/// because it hands the link to the host `cc` (#X1). Those fall back to a
-/// non-atomic access *with a diagnostic*, and nothing in the suite asserted
-/// the diagnostic's text, so the ceiling could have eroded unnoticed.
+/// Non-lock-free `_Atomic` objects (widths outside `{1, 2, 4, 8}` bytes) lower
+/// to `libatomic` calls (`__atomic_store`, `__atomic_load`, etc.) instead of
+/// hardware `xchg`/`lock` instructions or non-atomic copies.
 #[test]
-fn codegen_oversized_atomic_still_warns_and_falls_back() {
+fn codegen_oversized_atomic_lowers_to_libatomic() {
     let src = r#"
 struct Big { int a, b, c; };
 struct Odd { char a, b, c; };
@@ -439,7 +435,41 @@ _Atomic long double gl;
 void f(struct Big b, struct Odd o, long double l) { gb = b; go = o; gl = l; }
 "#;
     let asm = asm_for("atomic_ceiling", X86_64_LINUX, src);
-    // The fallback is a plain copy, so no atomic instruction may appear.
-    assert_body_lacks(&asm, "f", "xchg", "an oversized atomic must not be lowered");
-    assert_body_lacks(&asm, "f", "lock", "an oversized atomic must not be lowered");
+    assert_body_contains(
+        &asm,
+        "f",
+        "__atomic_store",
+        "non-lock-free atomics must call libatomic",
+    );
+    assert_body_lacks(
+        &asm,
+        "f",
+        "xchg",
+        "a non-lock-free atomic must not emit a hardware xchg",
+    );
+    assert_body_lacks(
+        &asm,
+        "f",
+        "lock",
+        "a non-lock-free atomic must not emit a hardware lock instruction",
+    );
+}
+
+/// `__atomic_compare_exchange_n` must evaluate a non-constant `weak` operand
+/// for its side effects rather than silently dropping it (BUILTIN-6).
+#[test]
+fn codegen_atomic_compare_exchange_evaluates_weak_side_effects() {
+    let src = r#"
+extern int tick(void);
+int f(int *p, int *e, int d) {
+    return __atomic_compare_exchange_n(p, e, d, tick(), __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+}
+"#;
+    let asm = asm_for("atomic_cas_weak_side_effect", X86_64_LINUX, src);
+    assert_body_contains(
+        &asm,
+        "f",
+        "tick",
+        "non-constant weak operand in __atomic_compare_exchange_n must be evaluated",
+    );
 }

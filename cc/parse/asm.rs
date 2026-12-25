@@ -19,7 +19,7 @@ use crate::symbol::{Namespace, SymbolId};
 use crate::token::lexer::Position;
 use crate::token::lexer::{payload_bytes, payload_text, TokenType, TokenValue};
 use crate::token::literal;
-use crate::types::{TypeId, TypeKind, TypeModifiers};
+use crate::types::{TypeId, TypeKind};
 use gettextrs::gettext;
 
 impl Parser<'_> {
@@ -42,42 +42,55 @@ impl Parser<'_> {
     /// and `"stpncpy"` on ELF. They concatenate as in any other C string
     /// context.
     pub(super) fn parse_asm_label(&mut self) {
-        while self.is_asm_keyword() {
-            self.advance(); // consume __asm/__asm__
+        if !self.is_asm_keyword() {
+            return;
+        }
+        self.advance(); // consume __asm/__asm__
 
-            // Expect '('
-            if !self.is_special(b'(') {
-                return;
-            }
-            self.advance(); // consume '('
+        // Expect '('
+        if !self.is_special(b'(') {
+            diag::error(self.current_pos(), &gettext("expected '(' after 'asm'"));
+            return;
+        }
+        self.advance(); // consume '('
 
-            // Collect the string literals, and skip anything else so that a
-            // shape we do not model still parses.
-            let mut label = String::new();
-            let mut depth = 1;
+        // Collect adjacent string literals (glibc `__ASMNAME` expands to two).
+        let mut label = String::new();
+        let mut saw_string = false;
+        while let TokenValue::String(s) = &self.current().value {
+            let elements = literal::parse_string_literal(s);
+            label.push_str(&payload_text(&literal::literal_bytes(&elements)));
+            saw_string = true;
+            self.advance();
+        }
+        if !saw_string {
+            diag::error(
+                self.current_pos(),
+                &gettext("expected string literal in 'asm' label"),
+            );
+        }
+        if self.is_special(b')') {
+            self.advance();
+        } else {
+            diag::error(
+                self.current_pos(),
+                &gettext("expected ')' after 'asm' label"),
+            );
+            let mut depth = 1usize;
             while depth > 0 && !self.is_eof() {
                 if self.is_special(b'(') {
                     depth += 1;
                 } else if self.is_special(b')') {
                     depth -= 1;
-                    if depth == 0 {
-                        self.advance();
-                        break;
-                    }
-                } else if depth == 1 {
-                    if let TokenValue::String(s) = &self.current().value {
-                        let elements = literal::parse_string_literal(s);
-                        label.push_str(&payload_text(&literal::literal_bytes(&elements)));
-                    }
                 }
                 self.advance();
             }
+        }
 
-            // An empty label is not a rename. `__asm__("")` would ask for a
-            // nameless symbol, which is not something GCC accepts either.
-            if !label.is_empty() {
-                self.pending_asm_label = Some(label);
-            }
+        // An empty label is not a rename. `__asm__("")` would ask for a
+        // nameless symbol, which is not something GCC accepts either.
+        if !label.is_empty() {
+            self.pending_asm_label = Some(label);
         }
     }
 
@@ -97,15 +110,15 @@ impl Parser<'_> {
     pub(super) fn settle_declaration_facts(
         &mut self,
         name: StringId,
-        storage_class: TypeModifiers,
+        storage_class: crate::types::StorageClass,
     ) {
         // C99 6.7.4p6 asks whether *any* declaration of this name says
         // `extern`, including ones not yet parsed, so accumulate rather than
         // overwrite. See `Symbol::has_extern_decl`.
-        if storage_class.contains(TypeModifiers::EXTERN) {
+        if storage_class.contains(crate::types::StorageClass::EXTERN) {
             self.declared_extern_fns.insert(name);
         }
-        if !storage_class.contains(TypeModifiers::INLINE) {
+        if !storage_class.contains(crate::types::StorageClass::INLINE) {
             self.declared_non_inline_fns.insert(name);
         }
         if let Some(id) = self.symbols.lookup_id(name, Namespace::Ordinary) {
@@ -610,8 +623,8 @@ impl Parser<'_> {
                 ));
             }
             let token = self.consume();
-            if let TokenValue::Ident(label_id) = token.value {
-                labels.push(self.resolve_label(label_id));
+            if let TokenValue::Ident(label_id) = &token.value {
+                labels.push(self.resolve_label(*label_id));
             }
 
             if self.is_special(b',') {

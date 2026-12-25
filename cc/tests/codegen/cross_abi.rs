@@ -454,3 +454,295 @@ int main(void) {
         crate::common::assert_matches_host_cc("oracle_edge_cases", src, opt);
     }
 }
+
+/// Callee prologue register placement must match the allocator on both
+/// x86-64 and AArch64:
+/// - Empty struct before `__int128` or register-pair struct (and two empty
+///   structs before a late `__int128`, which previously triggered an ICE on
+///   x86-64 when the prologue over-counted GP registers).
+/// - AArch64 16-byte-aligned large struct passed by reference after an odd
+///   number of GP registers (must not round the pointer up to an even reg).
+/// - AArch64 1-element HFA live across a call (prologue must move `s0`/`d0`
+///   into the recolored callee-saved V register).
+#[test]
+fn codegen_callee_prologue_matches_allocator_on_empty_byref_and_hfa() {
+    let decls = r#"
+struct Empty {};
+struct Pair { long a, b; };
+struct Big16 { long double a[12]; long tag; };
+struct BigF { float a[12]; };
+struct OneF { float f; };
+
+long after_empty_i128(struct Empty e, __int128 x);
+long after_empty_pair(struct Empty e, struct Pair p);
+unsigned long two_empty_then_i128(
+    long a, long b, long c, long d, struct Empty e1, struct Empty e2,
+    unsigned __int128 x);
+long after_byref16_pair(int h, struct Big16 b, struct Pair p);
+float hfa1_live_across_call(struct BigF b, struct OneF s);
+"#;
+    let callee = format!(
+        "{decls}\n{}",
+        r#"
+long after_empty_i128(struct Empty e, __int128 x) {
+    (void)e;
+    return (long)x + (long)(x >> 64) * 10;
+}
+long after_empty_pair(struct Empty e, struct Pair p) {
+    (void)e;
+    return p.a + p.b * 10;
+}
+unsigned long two_empty_then_i128(
+    long a, long b, long c, long d, struct Empty e1, struct Empty e2,
+    unsigned __int128 x)
+{
+    (void)e1; (void)e2;
+    return (unsigned long)(a + b + c + d) + (unsigned long)x + (unsigned long)(x >> 64) * 100UL;
+}
+long after_byref16_pair(int h, struct Big16 b, struct Pair p) {
+    return h + b.tag * 10 + p.a * 100 + p.b * 1000;
+}
+float hfa1_live_across_call(struct BigF b, struct OneF s) {
+    return b.a[0] + s.f;
+}
+"#
+    );
+    let caller = format!(
+        "{decls}\n{}",
+        r#"
+int main(void) {
+    struct Empty e = {};
+    struct Pair p = { 7, 5 };
+    __int128 v = ((__int128)5 << 64) | 7;
+    if (after_empty_i128(e, v) != 57) return 1;
+    if (after_empty_pair(e, p) != 57) return 2;
+    unsigned __int128 uv = ((unsigned __int128)3 << 64) | 9;
+    if (two_empty_then_i128(1, 2, 3, 4, e, e, uv) != 319UL) return 3;
+    struct Big16 b16;
+    for (int i = 0; i < 12; i++) b16.a[i] = 0;
+    b16.tag = 2;
+    struct Pair p2 = { 3, 4 };
+    if (after_byref16_pair(1, b16, p2) != 4321) return 4;
+    struct BigF bf;
+    for (int i = 0; i < 12; i++) bf.a[i] = 0;
+    bf.a[0] = 1.0f;
+    struct OneF of = { 2.5f };
+    if (hfa1_live_across_call(bf, of) != 3.5f) return 5;
+    return 0;
+}
+"#
+    );
+    crate::common::interop_host("prologue_layout_host", &callee, &caller);
+    crate::common::interop_aarch64("prologue_layout_a64", &callee, &caller);
+}
+
+/// System V AMD64 aggregate classification (`SSEUP`, `X87`/`X87UP` merged
+/// with `INTEGER`, padded one-eightbyte 16-byte aggregates) and unprototyped
+/// calls setting `%al` for floating-point arguments.
+#[test]
+fn codegen_sysv_sseup_x87_padded_aggregate_and_unprototyped_al() {
+    let decls = r#"
+typedef float v4sf __attribute__((vector_size(16)));
+typedef union { __int128 a[1]; long double ld; } IntLd;
+typedef union { short s; } __attribute__((aligned(16))) PadShort;
+typedef struct { long a; } __attribute__((aligned(16))) PadLong;
+typedef union { v4sf v; double d; } VecDbl;
+
+long take_int_ld(int tag, IntLd u);
+long take_pad_short(int tag, PadShort u);
+long take_pad_long(int tag, PadLong s);
+PadLong ret_pad_long(long v);
+long take_vec_dbl(int tag, VecDbl u);
+VecDbl ret_vec_dbl(float a, float b, float c, float d);
+"#;
+    let callee = format!(
+        "{decls}\n{}",
+        r#"
+#include <stdarg.h>
+long take_int_ld(int tag, IntLd u) {
+    return tag + (long)u.a[0] * 10 + (long)(u.a[0] >> 64) * 100;
+}
+long take_pad_short(int tag, PadShort u) { return tag + u.s * 10; }
+long take_pad_long(int tag, PadLong s) { return tag + s.a * 10; }
+PadLong ret_pad_long(long v) { PadLong s = { v }; return s; }
+long take_vec_dbl(int tag, VecDbl u) {
+    return tag + (long)u.v[0] * 10 + (long)u.v[3] * 100;
+}
+VecDbl ret_vec_dbl(float a, float b, float c, float d) {
+    VecDbl u;
+    v4sf vec = { a, b, c, d };
+    u.v = vec;
+    return u;
+}
+int sum_unproto_doubles(int n, ...) {
+    va_list ap;
+    va_start(ap, n);
+    double s = 0.0;
+    for (int i = 0; i < n; i++) s += va_arg(ap, double);
+    va_end(ap);
+    return (int)s;
+}
+"#
+    );
+    let caller = format!(
+        "{decls}\n{}",
+        r#"
+int sum_unproto_doubles();
+int main(void) {
+    IntLd u1;
+    u1.a[0] = ((__int128)3 << 64) | 2;
+    if (take_int_ld(1, u1) != 321) return 1;
+    PadShort ps = { 32 };
+    if (take_pad_short(1, ps) != 321) return 2;
+    PadLong pl = { 32 };
+    if (take_pad_long(1, pl) != 321) return 3;
+    if (ret_pad_long(42).a != 42) return 4;
+    VecDbl vd;
+    v4sf vec = { 2.0f, 0.0f, 0.0f, 3.0f };
+    vd.v = vec;
+    if (take_vec_dbl(1, vd) != 321) return 5;
+    VecDbl r = ret_vec_dbl(1.0f, 2.0f, 3.0f, 4.0f);
+    if ((int)r.v[0] != 1 || (int)r.v[3] != 4) return 6;
+    /* Apple arm64 passes variadic arguments exclusively on the stack, so
+       calling a variadic function via an unprototyped declaration (which
+       passes doubles in V registers) is ABI-incompatible on Darwin arm64. */
+#if !(defined(__APPLE__) && defined(__aarch64__))
+    if (sum_unproto_doubles(2, 1.5, 2.5) != 4) return 7;
+#endif
+    return 0;
+}
+"#
+    );
+    crate::common::interop_host("sysv_call5_11_host", &callee, &caller);
+    crate::common::interop_aarch64("sysv_call5_11_a64", &callee, &caller);
+}
+
+/// Narrow integer extension at ABI boundaries against clang `-O2` (which
+/// relies on callers extending narrow arguments and callees extending narrow
+/// returns):
+/// - Same-width opposite-signedness prototyped arguments (`signed char` to
+///   `unsigned char`, `short` to `unsigned short`, `unsigned char` to
+///   `signed char`).
+/// - Narrow `++`/`--` results passed to a callee or returned (`c++` wrapping
+///   255 -> 0, 127 -> -128, 0 -> 65535).
+/// - 128-bit truncation to a narrow signed integer passed to a callee.
+#[test]
+fn codegen_narrow_integer_extension_across_calls_and_returns() {
+    let decls = r#"
+int look_u8(unsigned char c);
+int look_u16(unsigned short c);
+int take_s8(signed char c);
+unsigned char inc_ret_u8(unsigned char c);
+signed char inc_ret_s8(signed char c);
+unsigned short dec_ret_u16(unsigned short s);
+"#;
+    let callee = format!(
+        "{decls}\n{}",
+        r#"
+static int tab[256] = { [0] = 7, [255] = 42 };
+int look_u8(unsigned char c) { return tab[c]; }
+int look_u16(unsigned short c) { return c == 0xFFFF ? 1 : (int)c; }
+int take_s8(signed char c) { return c; }
+unsigned char inc_ret_u8(unsigned char c) { c++; return c; }
+signed char inc_ret_s8(signed char c) { c++; return c; }
+unsigned short dec_ret_u16(unsigned short s) { s--; return s; }
+"#
+    );
+    let caller = format!(
+        "{decls}\n{}",
+        r#"
+__attribute__((noinline)) int call_inc_u8(unsigned char c) { c++; return look_u8(c); }
+__attribute__((noinline)) int call_inc_s8(signed char c) { c++; return take_s8(c); }
+__attribute__((noinline)) int call_dec_u16(unsigned short s) { s--; return look_u16(s); }
+__attribute__((noinline)) int call_trunc_i128(__int128 x) { return take_s8((signed char)x); }
+
+int main(void) {
+    volatile signed char sc = -1;
+    volatile short ss = -1;
+    volatile unsigned char uc = 255;
+    volatile char buf[2] = { (char)0xFF, 0 };
+    if (look_u8(sc) != 42) return 1;
+    if (look_u16(ss) != 1) return 2;
+    if (look_u8(buf[0]) != 42) return 3;
+    if (take_s8(uc) != -1) return 4;
+    if (call_inc_u8(255) != 7) return 5;
+    if (call_inc_s8(127) != -128) return 6;
+    if (call_dec_u16(0) != 1) return 7;
+    if (call_trunc_i128((__int128)-1) != -1) return 8;
+    if ((int)inc_ret_u8(255) != 0) return 9;
+    if ((int)inc_ret_s8(127) != -128) return 10;
+    if ((int)dec_ret_u16(0) != 65535) return 11;
+    return 0;
+}
+"#
+    );
+    crate::common::interop_host("narrow_ext_host", &callee, &caller);
+    crate::common::interop_aarch64("narrow_ext_a64", &callee, &caller);
+}
+
+/// Regression tests for Wave 2 fresh-eyes review findings:
+/// - Spilled 15-byte struct passed in two GP registers (3-chunk 7-byte second
+///   eightbyte must not clobber its own base pointer in R11).
+/// - 12-byte struct with trailing `float` (`struct { int a, b; float c; }`)
+///   loaded with exact 4-byte SSE load.
+/// - Variadic callee whose named MEMORY-class struct size is not a multiple of
+///   8 bytes (`struct S20 { char a[20]; }`) rounds `named_stack_end` up to 8.
+#[test]
+fn codegen_spilled_15b_struct_trailing_float_and_s20_variadic() {
+    let decls = r#"
+struct S15 { signed char b[15]; };
+_Static_assert(sizeof(struct S15) == 15, "S15 must be genuinely 15 bytes");
+struct S12F { int a, b; float c; };
+struct S20 { unsigned char a[20]; };
+long take_s15(long tag, struct S15 s, long tail);
+long take_s12f(int tag, struct S12F s);
+long take_s20_va(struct S20 s, ...);
+"#;
+    let callee = format!(
+        "{decls}\n{}",
+        r#"
+#include <stdarg.h>
+long take_s15(long tag, struct S15 s, long tail) {
+    long sum = tag + tail;
+    for (int i = 0; i < 15; i++) sum += s.b[i] * (i + 1);
+    return sum;
+}
+long take_s12f(int tag, struct S12F s) {
+    return (long)tag + s.a * 10 + s.b * 100 + (long)(s.c * 4.0f) * 1000;
+}
+long take_s20_va(struct S20 s, ...) {
+    va_list ap;
+    va_start(ap, s);
+    long a = va_arg(ap, long);
+    long b = va_arg(ap, long);
+    va_end(ap);
+    return (long)s.a[0] + (long)s.a[19] + a * 10 + b * 100;
+}
+"#
+    );
+    let caller = format!(
+        "{decls}\n{}",
+        r#"
+__attribute__((noinline)) static long spill_call_s15(struct S15 *p, long k) {
+    volatile long v0 = k + 1, v1 = k + 2, v2 = k + 3, v3 = k + 4;
+    long a = k + 5, b = k + 6, c = k + 7, d = k + 8, e = k + 9, f = k + 10;
+    long r = take_s15(v0 + v1 + v2 + v3, *p, k);
+    return r + (a ^ b ^ c ^ d ^ e ^ f) - (a ^ b ^ c ^ d ^ e ^ f);
+}
+int main(void) {
+    struct S15 s15 = { { 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15 } };
+    /* sum = (11+12+13+14) + 10 + sum_{i=1..15}(i^2 = 1240) = 1300 */
+    if (spill_call_s15(&s15, 10) != 1300) return 1;
+    struct S12F sf = { 2, 3, 1.25f };
+    /* 1 + 20 + 300 + 5000 = 5321 */
+    if (take_s12f(1, sf) != 5321) return 2;
+    struct S20 s20 = { { 1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,2 } };
+    /* 1 + 2 + 30 + 400 = 433 */
+    if (take_s20_va(s20, 3L, 4L) != 433) return 3;
+    return 0;
+}
+"#
+    );
+    crate::common::interop_host("wave2_review_host", &callee, &caller);
+    crate::common::interop_aarch64("wave2_review_a64", &callee, &caller);
+}

@@ -13,10 +13,10 @@ pub const DEFAULT_LIR_BUFFER_CAPACITY: usize = 5000;
 
 pub mod aarch64;
 pub mod asm_constraints;
+pub mod branch_targets;
 pub mod codegen;
 pub mod dwarf;
 pub mod eh;
-pub mod landing_pads;
 pub mod lir;
 pub mod mapping;
 pub mod regalloc;
@@ -86,9 +86,7 @@ pub fn get_arch_macros(target: &Target) -> Vec<(&'static str, Option<&'static st
             if target.os == Os::MacOS {
                 macros.extend(aarch64::get_darwin_macros());
             }
-            if target.arch_has_bti {
-                macros.push(("__ARM_FEATURE_BTI", Some("1")));
-            }
+            macros.extend(target.aarch64_isa.feature_macros());
             macros.extend(aarch64::get_branch_protection_macros(
                 target.branch_protection,
             ));
@@ -492,8 +490,10 @@ pub fn get_float_limit_macros(target: &Target) -> Vec<(String, String)> {
     // that have it at all: describing a type the runtime cannot support would
     // have <float.h> advertise an FLT128_* family that fails at link time.
     if has_float128(target) {
-        macros.extend(FormatLimits::BINARY128.macros("FLT128", "q"));
-        macros.push(("__SIZEOF_FLOAT128__".to_string(), "16".to_string()));
+        macros.extend(FormatLimits::BINARY128.macros("FLT128", "F128"));
+        if has_gnu_float128(target) {
+            macros.push(("__SIZEOF_FLOAT128__".to_string(), "16".to_string()));
+        }
     }
 
     macros
@@ -502,13 +502,20 @@ pub fn get_float_limit_macros(target: &Target) -> Vec<(String, String)> {
 /// Whether `_Float64x` exists on this target: it needs a format wider than
 /// `double`, which `long double` is everywhere but Apple's aarch64.
 pub fn has_float64x(target: &Target) -> bool {
-    !(target.arch == Arch::Aarch64 && target.os == Os::MacOS)
+    target.data_model().has_float64x
 }
 
-/// Whether `__float128` exists on this target; see `TypeTable::has_float128`,
-/// which must agree with this.
+/// Whether `_Float128` (IEEE binary128) exists on this target; see
+/// `TypeTable::has_float128`, which must agree with this.
 pub fn has_float128(target: &Target) -> bool {
-    target.os != Os::MacOS
+    target.data_model().has_float128
+}
+
+/// Whether GCC's `__float128` keyword and `__SIZEOF_FLOAT128__` macro exist
+/// on this target: x86-64 non-macOS only (AArch64 GCC/Clang expose `_Float128`
+/// without `__float128` or `__SIZEOF_FLOAT128__`).
+pub fn has_gnu_float128(target: &Target) -> bool {
+    target.data_model().has_gnu_float128
 }
 
 /// The <float.h> description of one binary floating format, from which

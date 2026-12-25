@@ -44,6 +44,7 @@ pub const DW_CHILDREN_YES: u64 = 0x01;
 // Tags for the DIEs that describe functions and the things inside them.
 pub const DW_TAG_ARRAY_TYPE: u64 = 0x01;
 pub const DW_TAG_FORMAL_PARAMETER: u64 = 0x05;
+pub const DW_TAG_MEMBER: u64 = 0x0d;
 pub const DW_TAG_POINTER_TYPE: u64 = 0x0f;
 pub const DW_TAG_STRUCTURE_TYPE: u64 = 0x13;
 pub const DW_TAG_UNION_TYPE: u64 = 0x17;
@@ -57,6 +58,7 @@ pub const DW_TAG_RESTRICT_TYPE: u64 = 0x37;
 pub const DW_TAG_ATOMIC_TYPE: u64 = 0x47;
 
 pub const DW_AT_BYTE_SIZE: u64 = 0x0b;
+pub const DW_AT_DATA_MEMBER_LOCATION: u64 = 0x38;
 pub const DW_AT_ENCODING: u64 = 0x3e;
 pub const DW_AT_EXTERNAL: u64 = 0x3f;
 pub const DW_AT_LOCATION: u64 = 0x02;
@@ -64,6 +66,7 @@ pub const DW_AT_UPPER_BOUND: u64 = 0x2f;
 pub const DW_AT_DECL_FILE: u64 = 0x3a;
 pub const DW_AT_DECL_LINE: u64 = 0x3b;
 pub const DW_AT_TYPE: u64 = 0x49;
+pub const DW_AT_LINKAGE_NAME: u64 = 0x6e;
 
 pub const DW_FORM_UDATA: u64 = 0x0f;
 pub const DW_FORM_BLOCK1: u64 = 0x0a;
@@ -73,14 +76,19 @@ pub const DW_FORM_REF4: u64 = 0x13;
 
 // Base-type encodings (DW_ATE_*)
 pub const DW_ATE_BOOLEAN: u64 = 0x02;
+pub const DW_ATE_COMPLEX_FLOAT: u64 = 0x03;
 pub const DW_ATE_FLOAT: u64 = 0x04;
 pub const DW_ATE_SIGNED: u64 = 0x05;
 pub const DW_ATE_SIGNED_CHAR: u64 = 0x06;
 pub const DW_ATE_UNSIGNED: u64 = 0x07;
 pub const DW_ATE_UNSIGNED_CHAR: u64 = 0x08;
+/// GNU `DW_ATE_GNU_complex_int` (`DW_ATE_lo_user`) for `_Complex int` etc.
+pub const DW_ATE_LO_USER: u64 = 0x80;
 
 /// `DW_OP_addr` -- a target address, the operand that follows.
 pub const DW_OP_ADDR: i64 = 0x03;
+/// `DW_OP_plus_uconst` -- add an unsigned LEB128 constant (struct member offset).
+pub const DW_OP_PLUS_UCONST: i64 = 0x23;
 /// `DW_OP_breg0` -- register N's value plus a signed offset.
 pub const DW_OP_BREG0: i64 = 0x70;
 
@@ -110,6 +118,16 @@ const ABBREV_RESTRICT: u64 = 21;
 const ABBREV_RESTRICT_VOID: u64 = 22;
 const ABBREV_ATOMIC: u64 = 23;
 const ABBREV_ATOMIC_VOID: u64 = 24;
+const ABBREV_STRUCT_WITH_MEMBERS: u64 = 25;
+const ABBREV_UNION_WITH_MEMBERS: u64 = 26;
+const ABBREV_MEMBER: u64 = 27;
+const ABBREV_UNION_MEMBER: u64 = 28;
+const ABBREV_ANON_MEMBER: u64 = 29;
+const ABBREV_ANON_UNION_MEMBER: u64 = 30;
+const ABBREV_SUBPROGRAM_TYPED_LINKAGE: u64 = 31;
+const ABBREV_SUBPROGRAM_VOID_LINKAGE: u64 = 32;
+const ABBREV_GLOBAL_VAR_LINKAGE: u64 = 33;
+const ABBREV_GLOBAL_VAR_NOLOC_LINKAGE: u64 = 34;
 
 /// A qualifier's modifier DIE: the qualifier, its tag, and its two shapes --
 /// over a type DIE, and over `void`, which has none to name.
@@ -186,6 +204,8 @@ pub struct VarDie {
 #[derive(Debug, Clone)]
 pub struct FnDie {
     pub name: String,
+    /// Original C identifier when renamed via `__asm__("label")`.
+    pub c_name: Option<String>,
     pub external: bool,
     /// The `.file` number of the file it is defined in; 0 for none.
     pub decl_file: u32,
@@ -195,6 +215,70 @@ pub struct FnDie {
     /// `None` for a `void` function.
     pub ret_typ: Option<TypeId>,
     pub vars: Vec<VarDie>,
+}
+
+/// Record a function's DWARF DIE (parameters in declaration order followed by
+/// sorted user locals). Shared by both x86-64 and AArch64 backends (CALL-9),
+/// parameterized only by the backend's `PseudoId -> Option<VarLocation>` query.
+pub fn collect_fn_die<I: LirInst + EmitAsm>(
+    base: &mut CodeGenBase<I>,
+    func: &crate::ir::Function,
+    types: &TypeTable,
+    end_label: String,
+    mut local_loc: impl FnMut(crate::ir::PseudoId) -> Option<VarLocation>,
+) {
+    let mut vars = Vec::new();
+    let mut param_names: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    for (param_name, param_typ) in &func.params {
+        if param_name.is_empty() || param_name == "__sret" || param_name.starts_with('.') {
+            continue;
+        }
+        param_names.insert(param_name.as_str());
+        let loc = func
+            .locals
+            .get(param_name)
+            .and_then(|local| local_loc(local.sym));
+        vars.push(VarDie {
+            name: param_name.clone(),
+            typ: *param_typ,
+            decl_line: 0,
+            is_param: true,
+            loc,
+        });
+    }
+
+    let mut names: Vec<&String> = func.locals.keys().collect();
+    names.sort();
+    for name in names {
+        if param_names.contains(name.as_str()) {
+            continue;
+        }
+        let local = &func.locals[name];
+        if local.synthetic || name.starts_with('.') {
+            continue;
+        }
+        vars.push(VarDie {
+            name: name.clone(),
+            typ: local.typ,
+            decl_line: 0,
+            is_param: false,
+            loc: local_loc(local.sym),
+        });
+    }
+
+    let ret_typ = (types.kind(func.return_type) != TypeKind::Void).then_some(func.return_type);
+    let (eff_stream, eff_line, _) = crate::diag::resolve_position(base.func_pos);
+
+    base.fn_dies.push(FnDie {
+        name: func.name.clone(),
+        c_name: func.c_name.clone(),
+        external: !func.is_static,
+        decl_file: base.source_files.file_of(eff_stream).unwrap_or(0),
+        decl_line: eff_line,
+        end_label,
+        ret_typ,
+        vars,
+    });
 }
 
 // DWARF Generation Functions
@@ -401,6 +485,108 @@ pub fn generate_abbrev_table<I: LirInst + EmitAsm>(base: &mut CodeGenBase<I>) {
         abbrev(base, q.abbrev_void, q.tag, DW_CHILDREN_NO, &[]);
     }
 
+    // Aggregates with member DIEs (CALL-10), in strict ascending code order
+    // after `ABBREV_ATOMIC_VOID` (24).
+    for (code, tag) in [
+        (ABBREV_STRUCT_WITH_MEMBERS, DW_TAG_STRUCTURE_TYPE),
+        (ABBREV_UNION_WITH_MEMBERS, DW_TAG_UNION_TYPE),
+    ] {
+        abbrev(
+            base,
+            code,
+            tag,
+            DW_CHILDREN_YES,
+            &[(DW_AT_BYTE_SIZE, DW_FORM_DATA4)],
+        );
+    }
+    abbrev(
+        base,
+        ABBREV_MEMBER,
+        DW_TAG_MEMBER,
+        DW_CHILDREN_NO,
+        &[
+            (DW_AT_NAME, DW_FORM_STRING),
+            (DW_AT_TYPE, DW_FORM_REF4),
+            (DW_AT_DATA_MEMBER_LOCATION, DW_FORM_BLOCK1),
+        ],
+    );
+    abbrev(
+        base,
+        ABBREV_UNION_MEMBER,
+        DW_TAG_MEMBER,
+        DW_CHILDREN_NO,
+        &[(DW_AT_NAME, DW_FORM_STRING), (DW_AT_TYPE, DW_FORM_REF4)],
+    );
+    abbrev(
+        base,
+        ABBREV_ANON_MEMBER,
+        DW_TAG_MEMBER,
+        DW_CHILDREN_NO,
+        &[
+            (DW_AT_TYPE, DW_FORM_REF4),
+            (DW_AT_DATA_MEMBER_LOCATION, DW_FORM_BLOCK1),
+        ],
+    );
+    abbrev(
+        base,
+        ABBREV_ANON_UNION_MEMBER,
+        DW_TAG_MEMBER,
+        DW_CHILDREN_NO,
+        &[(DW_AT_TYPE, DW_FORM_REF4)],
+    );
+
+    // Subprograms and globals carrying a separate `DW_AT_linkage_name`
+    // (from GCC `__asm__("label")`), in strict ascending code order (31..=34).
+    let subprogram_linkage_attrs: &[(u64, u64)] = &[
+        (DW_AT_EXTERNAL, DW_FORM_FLAG),
+        (DW_AT_NAME, DW_FORM_STRING),
+        (DW_AT_LINKAGE_NAME, DW_FORM_STRING),
+        (DW_AT_DECL_FILE, DW_FORM_UDATA),
+        (DW_AT_DECL_LINE, DW_FORM_DATA4),
+        (DW_AT_LOW_PC, DW_FORM_ADDR),
+        (DW_AT_HIGH_PC, DW_FORM_ADDR),
+    ];
+    let mut typed_linkage = subprogram_linkage_attrs.to_vec();
+    typed_linkage.push((DW_AT_TYPE, DW_FORM_REF4));
+    abbrev(
+        base,
+        ABBREV_SUBPROGRAM_TYPED_LINKAGE,
+        DW_TAG_SUBPROGRAM,
+        DW_CHILDREN_YES,
+        &typed_linkage,
+    );
+    abbrev(
+        base,
+        ABBREV_SUBPROGRAM_VOID_LINKAGE,
+        DW_TAG_SUBPROGRAM,
+        DW_CHILDREN_YES,
+        subprogram_linkage_attrs,
+    );
+    let global_linkage_attrs: &[(u64, u64)] = &[
+        (DW_AT_NAME, DW_FORM_STRING),
+        (DW_AT_LINKAGE_NAME, DW_FORM_STRING),
+        (DW_AT_DECL_FILE, DW_FORM_UDATA),
+        (DW_AT_DECL_LINE, DW_FORM_DATA4),
+        (DW_AT_TYPE, DW_FORM_REF4),
+        (DW_AT_EXTERNAL, DW_FORM_FLAG),
+    ];
+    let mut global_linkage_loc = global_linkage_attrs.to_vec();
+    global_linkage_loc.push((DW_AT_LOCATION, DW_FORM_BLOCK1));
+    abbrev(
+        base,
+        ABBREV_GLOBAL_VAR_LINKAGE,
+        DW_TAG_VARIABLE,
+        DW_CHILDREN_NO,
+        &global_linkage_loc,
+    );
+    abbrev(
+        base,
+        ABBREV_GLOBAL_VAR_NOLOC_LINKAGE,
+        DW_TAG_VARIABLE,
+        DW_CHILDREN_NO,
+        global_linkage_attrs,
+    );
+
     // A zero code ends the table.
     base.push_directive(Directive::Uleb128(0));
 }
@@ -448,14 +634,14 @@ impl TypeDies {
             by_type: HashMap::new(),
         };
         for g in globals.iter().filter(|g| g.decl_pos.is_some()) {
-            this.add(g.typ, types, 0);
+            this.add(g.typ, types);
         }
         for f in fns {
             if let Some(t) = f.ret_typ {
-                this.add(t, types, 0);
+                this.add(t, types);
             }
             for v in &f.vars {
-                this.add(v.typ, types, 0);
+                this.add(v.typ, types);
             }
         }
         this
@@ -464,32 +650,22 @@ impl TypeDies {
     /// Record `id` and whatever it refers to; its DIE's index, or `None`
     /// for a type with no DIE.
     ///
-    /// `depth` guards against a type that reaches itself -- `struct s { struct
-    /// s *next; };` is ordinary C, and the pointer arm would otherwise recurse
-    /// forever. Aggregates emit no members here, so the walk stops at them
-    /// anyway; the cap is for the pointer and array chains.
-    fn add(&mut self, id: TypeId, types: &TypeTable, depth: u32) -> Option<usize> {
+    /// Cycles (`struct Node { struct Node *next; };`) terminate immediately
+    /// because every `Pointer`/`Array`/`Struct`/`Union` registers its key in
+    /// `self.index` before recursing into its pointee/element/members.
+    fn add(&mut self, id: TypeId, types: &TypeTable) -> Option<usize> {
         if let Some(&n) = self.by_type.get(&id) {
             return Some(n);
         }
-        if depth > 16 {
-            return None;
-        }
         // A type met only qualified is its own unqualified stand-in: its DIE
         // describes it without the qualifiers either way.
-        let core = types.existing_unqualified(id).unwrap_or(id);
-        let n = self.add_key(core, types.qualifiers(id), types, depth)?;
+        let core = types.unqualified(id);
+        let n = self.add_key(core, types.qualifiers(id), types)?;
         self.by_type.insert(id, n);
         Some(n)
     }
 
-    fn add_key(
-        &mut self,
-        core: TypeId,
-        quals: TypeModifiers,
-        types: &TypeTable,
-        depth: u32,
-    ) -> Option<usize> {
+    fn add_key(&mut self, core: TypeId, quals: TypeModifiers, types: &TypeTable) -> Option<usize> {
         let key = DieKey {
             core,
             quals: quals.bits(),
@@ -500,16 +676,23 @@ impl TypeDies {
         let kind = types.kind(core);
         match outermost_qualifier(quals) {
             None => {
-                // A type c17 has no DIE shape for is left out; the variable
-                // using it then has no `DW_AT_type` and is skipped rather
-                // than mislabelled.
                 if !describable(kind) {
                     return None;
                 }
                 let n = self.push(key);
-                if matches!(kind, TypeKind::Pointer | TypeKind::Array) {
+                if matches!(kind, TypeKind::Pointer | TypeKind::Array | TypeKind::Vector) {
                     if let Some(base) = types.base_type(core) {
-                        self.add(base, types, depth + 1);
+                        self.add(base, types);
+                    }
+                } else if matches!(kind, TypeKind::Struct | TypeKind::Union) {
+                    // `n` is already inserted in `self.index`, so recursive
+                    // pointer cycles terminate immediately on the back-edge.
+                    if let Some(comp) = types.composite(core) {
+                        let member_types: Vec<TypeId> =
+                            comp.members.iter().map(|m| m.typ).collect();
+                        for mty in member_types {
+                            self.add(mty, types);
+                        }
                     }
                 }
                 Some(n)
@@ -519,7 +702,13 @@ impl TypeDies {
                 // a qualified `void` has none.
                 let inner = quals - outer.qual;
                 if !(inner.is_empty() && kind == TypeKind::Void) {
-                    self.add_key(core, inner, types, depth)?;
+                    self.add_key(core, inner, types)?;
+                }
+                // Re-check `self.index`: recursing into a self-referential
+                // struct's members (e.g. `const struct Node { const struct Node *next; }`)
+                // may have already pushed `key` on the way back.
+                if let Some(&n) = self.index.get(&key) {
+                    return Some(n);
                 }
                 Some(self.push(key))
             }
@@ -552,9 +741,14 @@ fn describable(kind: TypeKind) -> bool {
             | TypeKind::Int
             | TypeKind::Long
             | TypeKind::LongLong
+            | TypeKind::Int128
+            | TypeKind::Float16
             | TypeKind::Float
             | TypeKind::Double
             | TypeKind::LongDouble
+            | TypeKind::Float128
+            | TypeKind::Complex
+            | TypeKind::Vector
             | TypeKind::Enum
             | TypeKind::Pointer
             | TypeKind::Array
@@ -565,9 +759,19 @@ fn describable(kind: TypeKind) -> bool {
 
 /// The DWARF encoding for a scalar: how a debugger should interpret its bytes.
 fn base_encoding(id: TypeId, types: &TypeTable) -> u64 {
+    if types.is_complex_float(id) {
+        return DW_ATE_COMPLEX_FLOAT;
+    }
+    if types.is_complex_integer(id) {
+        return DW_ATE_LO_USER;
+    }
     match types.kind(id) {
         TypeKind::Bool => DW_ATE_BOOLEAN,
-        TypeKind::Float | TypeKind::Double | TypeKind::LongDouble => DW_ATE_FLOAT,
+        TypeKind::Float16
+        | TypeKind::Float
+        | TypeKind::Double
+        | TypeKind::LongDouble
+        | TypeKind::Float128 => DW_ATE_FLOAT,
         TypeKind::Char => {
             if types.is_unsigned(id) {
                 DW_ATE_UNSIGNED_CHAR
@@ -600,6 +804,7 @@ fn emit_type_dies<I: LirInst + EmitAsm>(
     base: &mut CodeGenBase<I>,
     dies: &TypeDies,
     types: &TypeTable,
+    strings: &crate::strings::StringTable,
 ) {
     for (n, &key) in dies.order.iter().enumerate() {
         base.push_directive(Directive::local_label(die_label(n)));
@@ -631,7 +836,7 @@ fn emit_type_dies<I: LirInst + EmitAsm>(
                     base.push_directive(Directive::Byte(size));
                 }
             },
-            TypeKind::Array => {
+            TypeKind::Array | TypeKind::Vector => {
                 let elem = types.base_type(id).and_then(|b| dies.label(b));
                 let Some(elem) = elem else {
                     // No element DIE: describe it as an opaque block of bytes
@@ -652,13 +857,74 @@ fn emit_type_dies<I: LirInst + EmitAsm>(
                 base.push_directive(Directive::Long((size / elem_size - 1).max(0)));
                 base.push_directive(Directive::Byte(0)); // end of children
             }
-            TypeKind::Struct => {
-                base.push_directive(Directive::Uleb128(ABBREV_STRUCT));
-                base.push_directive(Directive::Long(size));
-            }
-            TypeKind::Union => {
-                base.push_directive(Directive::Uleb128(ABBREV_UNION));
-                base.push_directive(Directive::Long(size));
+            TypeKind::Struct | TypeKind::Union => {
+                let is_struct = types.kind(id) == TypeKind::Struct;
+                let members: Vec<(Option<&str>, String, u64)> = types
+                    .composite(id)
+                    .map(|comp| {
+                        comp.members
+                            .iter()
+                            .filter(|m| !m.is_bitfield())
+                            .filter_map(|m| {
+                                let name = strings.get(m.name);
+                                let is_anon_agg = name.is_empty()
+                                    && matches!(
+                                        types.kind(m.typ),
+                                        TypeKind::Struct | TypeKind::Union
+                                    );
+                                if name.is_empty() && !is_anon_agg {
+                                    return None;
+                                }
+                                let ty_lbl = dies.label(m.typ)?;
+                                Some(((!name.is_empty()).then_some(name), ty_lbl, m.offset.get()))
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                if members.is_empty() {
+                    base.push_directive(Directive::Uleb128(if is_struct {
+                        ABBREV_STRUCT
+                    } else {
+                        ABBREV_UNION
+                    }));
+                    base.push_directive(Directive::Long(size));
+                } else {
+                    base.push_directive(Directive::Uleb128(if is_struct {
+                        ABBREV_STRUCT_WITH_MEMBERS
+                    } else {
+                        ABBREV_UNION_WITH_MEMBERS
+                    }));
+                    base.push_directive(Directive::Long(size));
+                    for (mname, mtype, moff) in members {
+                        match (is_struct, mname) {
+                            (true, Some(name)) => {
+                                base.push_directive(Directive::Uleb128(ABBREV_MEMBER));
+                                base.push_directive(Directive::Asciz(name.to_string()));
+                                type_ref(base, &mtype);
+                                base.push_directive(Directive::Byte(1 + uleb128_len(moff) as i64));
+                                base.push_directive(Directive::Byte(DW_OP_PLUS_UCONST));
+                                base.push_directive(Directive::Uleb128(moff));
+                            }
+                            (true, None) => {
+                                base.push_directive(Directive::Uleb128(ABBREV_ANON_MEMBER));
+                                type_ref(base, &mtype);
+                                base.push_directive(Directive::Byte(1 + uleb128_len(moff) as i64));
+                                base.push_directive(Directive::Byte(DW_OP_PLUS_UCONST));
+                                base.push_directive(Directive::Uleb128(moff));
+                            }
+                            (false, Some(name)) => {
+                                base.push_directive(Directive::Uleb128(ABBREV_UNION_MEMBER));
+                                base.push_directive(Directive::Asciz(name.to_string()));
+                                type_ref(base, &mtype);
+                            }
+                            (false, None) => {
+                                base.push_directive(Directive::Uleb128(ABBREV_ANON_UNION_MEMBER));
+                                type_ref(base, &mtype);
+                            }
+                        }
+                    }
+                    base.push_directive(Directive::Byte(0)); // end of children
+                }
             }
             _ => {
                 base.push_directive(Directive::Uleb128(ABBREV_BASE_TYPE));
@@ -673,17 +939,28 @@ fn emit_type_dies<I: LirInst + EmitAsm>(
 /// Emit the DIEs for one function and the variables inside it.
 fn emit_fn_die<I: LirInst + EmitAsm>(base: &mut CodeGenBase<I>, f: &FnDie, dies: &TypeDies) {
     let ret = f.ret_typ.and_then(|t| dies.label(t));
-    base.push_directive(Directive::Uleb128(match ret {
-        Some(_) => ABBREV_SUBPROGRAM_TYPED,
-        None => ABBREV_SUBPROGRAM_VOID,
-    }));
-    base.push_directive(Directive::Byte(if f.external { 1 } else { 0 }));
-    base.push_directive(Directive::Asciz(
-        crate::arch::lir::undecorated(&f.name).to_string(),
+    let linkage_name = f
+        .c_name
+        .as_deref()
+        .filter(|&c| c != f.name)
+        .map(|_| f.name.as_str());
+    let src_name = f.c_name.as_deref().unwrap_or(&f.name);
+    base.push_directive(Directive::Uleb128(
+        match (ret.is_some(), linkage_name.is_some()) {
+            (true, true) => ABBREV_SUBPROGRAM_TYPED_LINKAGE,
+            (false, true) => ABBREV_SUBPROGRAM_VOID_LINKAGE,
+            (true, false) => ABBREV_SUBPROGRAM_TYPED,
+            (false, false) => ABBREV_SUBPROGRAM_VOID,
+        },
     ));
+    base.push_directive(Directive::Byte(if f.external { 1 } else { 0 }));
+    base.push_directive(Directive::Asciz(src_name.to_string()));
+    if let Some(link) = linkage_name {
+        base.push_directive(Directive::Asciz(link.to_string()));
+    }
     base.push_directive(Directive::Uleb128(f.decl_file.into()));
     base.push_directive(Directive::Long(f.decl_line as i64));
-    base.push_directive(Directive::QuadSym(Symbol::global(&f.name)));
+    base.push_directive(Directive::QuadSym(base.global_sym(&f.name)));
     base.push_directive(Directive::QuadSym(Symbol::local(&f.end_label)));
     if let Some(r) = ret {
         type_ref(base, &r);
@@ -773,14 +1050,24 @@ fn emit_global_dies<I: LirInst + EmitAsm>(
         let (Some(pos), Some(ty)) = (g.decl_pos, dies.label(g.typ)) else {
             continue;
         };
-        base.push_directive(Directive::Uleb128(if g.is_thread_local {
-            ABBREV_GLOBAL_VAR_NOLOC
-        } else {
-            ABBREV_GLOBAL_VAR
-        }));
-        base.push_directive(Directive::Asciz(
-            crate::arch::lir::undecorated(&g.name).to_string(),
+        let linkage_name = g
+            .c_name
+            .as_deref()
+            .filter(|&c| c != g.name)
+            .map(|_| g.name.as_str());
+        let src_name = g.c_name.as_deref().unwrap_or(&g.name);
+        base.push_directive(Directive::Uleb128(
+            match (g.is_thread_local, linkage_name.is_some()) {
+                (true, true) => ABBREV_GLOBAL_VAR_NOLOC_LINKAGE,
+                (false, true) => ABBREV_GLOBAL_VAR_LINKAGE,
+                (true, false) => ABBREV_GLOBAL_VAR_NOLOC,
+                (false, false) => ABBREV_GLOBAL_VAR,
+            },
         ));
+        base.push_directive(Directive::Asciz(src_name.to_string()));
+        if let Some(link) = linkage_name {
+            base.push_directive(Directive::Asciz(link.to_string()));
+        }
         let (eff_stream, eff_line, _) = crate::diag::resolve_position(pos);
         let file = base.source_files.file_of(eff_stream).unwrap_or(0);
         base.push_directive(Directive::Uleb128(file.into()));
@@ -791,7 +1078,7 @@ fn emit_global_dies<I: LirInst + EmitAsm>(
             // `DW_OP_addr` and the eight-byte address: a nine-byte block.
             base.push_directive(Directive::Byte(9));
             base.push_directive(Directive::Byte(DW_OP_ADDR));
-            base.push_directive(Directive::QuadSym(Symbol::global(&g.name)));
+            base.push_directive(Directive::QuadSym(base.global_sym(&g.name)));
         }
     }
 }
@@ -828,6 +1115,16 @@ fn sleb128_len(mut v: i64) -> usize {
     }
 }
 
+/// How many bytes `.uleb128 v` occupies.
+fn uleb128_len(mut v: u64) -> usize {
+    let mut n = 1;
+    while v >= 0x80 {
+        v >>= 7;
+        n += 1;
+    }
+    n
+}
+
 /// What the compile-unit DIE says about the translation unit as a whole.
 pub struct UnitInfo<'a> {
     pub producer: &'a str,
@@ -838,6 +1135,8 @@ pub struct UnitInfo<'a> {
     pub high_pc_label: Option<&'a str>,
     /// The unit's objects; those declared at file scope get a DIE.
     pub globals: &'a [GlobalDef],
+    /// String table for resolving struct/union member names.
+    pub strings: &'a crate::strings::StringTable,
 }
 
 pub fn generate_debug_info<I: LirInst + EmitAsm>(
@@ -853,6 +1152,7 @@ pub fn generate_debug_info<I: LirInst + EmitAsm>(
         low_pc_label,
         high_pc_label,
         globals,
+        strings,
     } = *unit;
     let dies = TypeDies::collect(fns, globals, types);
     // Switch to .debug_info section
@@ -927,7 +1227,7 @@ pub fn generate_debug_info<I: LirInst + EmitAsm>(
     // The compile unit's children: every type the objects and functions
     // mention, then the objects, then the functions. A zero byte closes the
     // list.
-    emit_type_dies(base, &dies, types);
+    emit_type_dies(base, &dies, types, strings);
     emit_global_dies(base, globals, &dies);
     for f in fns {
         emit_fn_die(base, f, &dies);
@@ -979,5 +1279,190 @@ mod tests {
             p_zeta < p_alpha && p_alpha < p_mid,
             "parameters must appear in declaration order (zeta < alpha < mid)"
         );
+    }
+
+    /// CALL-10: `-g -O0` emits `DW_ATE_complex_float` for complex types,
+    /// `DW_TAG_member` children for structs/unions (including self-referential
+    /// pointer cycles), base-type DIEs for `__int128`/`_Float16`/`_Float128`,
+    /// and real `DW_AT_location`s for scalar parameters and locals.
+    #[test]
+    fn dwarf_call10_members_complex_and_o0_locations() {
+        let asm = crate::test_compile::asm_for(
+            "dwarf_call10.c",
+            "struct Node { int val; struct Node *next; };\n\
+             struct Pt { int x; int y; };\n\
+             int helper(int a, struct Pt *p, double d) {\n\
+               struct Pt local = { 7, 8 };\n\
+               struct Node n = { a, 0 };\n\
+               _Complex double z = 1.0 + 2.0i;\n\
+               __int128 big = a;\n\
+               int sum = a + local.x + p->y + n.val + (int)d + (int)__real__(z) + (int)big;\n\
+               return sum;\n\
+             }\n",
+            &["--target=x86_64-linux-gnu", "-g", "-O0"],
+        );
+        // Complex base type uses DW_ATE_complex_float (3), not DW_ATE_float (4).
+        let cx_idx = asm
+            .find(".asciz \"double _Complex\"")
+            .expect("missing double _Complex DIE");
+        let cx_tail = &asm[cx_idx..cx_idx + 80];
+        assert!(
+            cx_tail.contains(".byte 16") && cx_tail.contains(".byte 3"),
+            "double _Complex must use DW_ATE_complex_float (3):\n{cx_tail}"
+        );
+        // __int128 gets a base-type DIE.
+        assert!(
+            asm.contains(".asciz \"__int128\""),
+            "missing __int128 base-type DIE:\n{asm}"
+        );
+        // Struct member names appear in `.debug_info`.
+        for field in ["val", "next", "x", "y"] {
+            assert!(
+                asm.contains(&format!(".asciz \"{field}\"")),
+                "missing DW_TAG_member for `{field}`:\n{asm}"
+            );
+        }
+        // At -g -O0, scalar parameters and `sum` get real locations (ABBREV_PARAM_LOC=4,
+        // ABBREV_VAR_LOC=6), not NOLOC (5 / 7).
+        let debug_info = asm
+            .split_once(".section .debug_info")
+            .expect("missing .debug_info")
+            .1;
+        for param in ["a", "p", "d"] {
+            let needle = format!(".uleb128 4\n    .asciz \"{param}\"");
+            assert!(
+                debug_info.contains(&needle),
+                "parameter `{param}` must have DW_AT_location (abbrev 4) at -g -O0:\n{debug_info}"
+            );
+        }
+        assert!(
+            debug_info.contains(".uleb128 6\n    .asciz \"sum\""),
+            "local `sum` must appear with DW_AT_location (abbrev 6) at -g -O0:\n{debug_info}"
+        );
+    }
+
+    /// Regression for fresh-eyes findings #4, #5, #7, #10:
+    /// - Self-referential qualified structs emit no duplicate `DW_TAG_const_type`.
+    /// - Anonymous union members emit `ABBREV_ANON_MEMBER` (29).
+    /// - GNU `_Complex int` uses `DW_ATE_lo_user` (0x80), not `DW_ATE_signed`.
+    #[test]
+    fn dwarf_qualified_self_ref_anon_member_and_complex_int() {
+        let asm = crate::test_compile::asm_for(
+            "dwarf_edge.c",
+            "struct Node { const struct Node *next; union { int u_i; float u_f; }; };\n\
+             const struct Node g_node;\n\
+             int probe(_Complex int ci) {\n\
+               return __real__(ci) + g_node.u_i;\n\
+             }\n",
+            &["--target=x86_64-linux-gnu", "-g", "-O0"],
+        );
+        let debug_info = asm
+            .split_once(".section .debug_info")
+            .expect("missing .debug_info")
+            .1;
+        // Exactly one `DW_TAG_const_type` (abbrev 17) for `const struct Node`.
+        let const_dies = debug_info.matches("\n    .uleb128 17\n").count();
+        assert_eq!(
+            const_dies, 1,
+            "must emit exactly one DW_TAG_const_type DIE for self-referential const struct:\n{debug_info}"
+        );
+        // Anonymous union member is emitted (abbrev 29) and its fields appear.
+        assert!(
+            debug_info.contains("\n    .uleb128 29\n")
+                && debug_info.contains(".asciz \"u_i\"")
+                && debug_info.contains(".asciz \"u_f\""),
+            "anonymous union member must be emitted in DWARF:\n{debug_info}"
+        );
+        // `_Complex int` uses DW_ATE_lo_user (128).
+        let ci_idx = debug_info
+            .find(".asciz \"int _Complex\"")
+            .expect("missing int _Complex DIE");
+        let ci_tail = &debug_info[ci_idx..ci_idx + 80];
+        assert!(
+            ci_tail.contains(".byte 8") && ci_tail.contains(".byte 128"),
+            "int _Complex must use DW_ATE_lo_user (128):\n{ci_tail}"
+        );
+    }
+
+    /// BECORE-4: asm-labeled functions and globals keep clean section names
+    /// under `-ffunction-sections -fdata-sections` (no 0x01 bytes) and emit
+    /// both `DW_AT_name` (C name) and `DW_AT_linkage_name` (asm label).
+    #[test]
+    fn becore4_asm_label_sections_and_dwarf_linkage_name() {
+        let asm = crate::test_compile::asm_for(
+            "becore4.c",
+            "int g __asm__(\"real_g\") = 7;\n\
+             int f(int x) __asm__(\"real_f\");\n\
+             int f(int x) { return x + g; }\n",
+            &[
+                "--target=x86_64-linux-gnu",
+                "-g",
+                "-O1",
+                "-ffunction-sections",
+                "-fdata-sections",
+            ],
+        );
+        assert!(
+            !asm.contains('\x01'),
+            "assembly must never contain in-band 0x01 marker:\n{asm}"
+        );
+        assert!(
+            asm.contains(".section .text.real_f,\"ax\""),
+            "expected clean .text.real_f section:\n{asm}"
+        );
+        assert!(
+            asm.contains(".section .data.real_g,\"aw\""),
+            "expected clean .data.real_g section:\n{asm}"
+        );
+        assert!(
+            asm.contains(".asciz \"f\"") && asm.contains(".asciz \"real_f\""),
+            "expected DWARF DW_AT_name \"f\" and DW_AT_linkage_name \"real_f\":\n{asm}"
+        );
+        assert!(
+            asm.contains(".asciz \"g\"") && asm.contains(".asciz \"real_g\""),
+            "expected DWARF DW_AT_name \"g\" and DW_AT_linkage_name \"real_g\":\n{asm}"
+        );
+    }
+
+    /// BECORE-4: on Mach-O, `__asm__("...")` suppresses the leading `_`
+    /// prefix for definitions, calls, and extern references without any
+    /// in-band sentinel byte.
+    #[test]
+    fn becore4_macho_asm_label_suppresses_underscore() {
+        let src = "int ext_u(void) __asm__(\"_fputs\");\n\
+                   int ext_p(void) __asm__(\"plain_ext\");\n\
+                   int def_p(void) __asm__(\"plain_def\");\n\
+                   int def_p(void) { return ext_u() + ext_p(); }\n\
+                   int normal_fn(void) { return def_p(); }\n";
+        for target in [
+            "--target=x86_64-apple-darwin",
+            "--target=aarch64-apple-darwin",
+        ] {
+            let asm = crate::test_compile::asm_for("becore4_macho.c", src, &[target, "-O1"]);
+            assert!(
+                !asm.contains('\x01'),
+                "Mach-O asm must not contain 0x01 ({target}):\n{asm}"
+            );
+            assert!(
+                !asm.contains("__fputs"),
+                "__asm__(\"_fputs\") must not double-prefix ({target}):\n{asm}"
+            );
+            assert!(
+                asm.contains("_fputs"),
+                "expected verbatim _fputs reference ({target}):\n{asm}"
+            );
+            assert!(
+                !asm.contains("_plain_ext") && asm.contains("plain_ext"),
+                "__asm__(\"plain_ext\") must not get leading underscore ({target}):\n{asm}"
+            );
+            assert!(
+                !asm.contains("_plain_def") && asm.contains("plain_def:"),
+                "__asm__(\"plain_def\") must not get leading underscore ({target}):\n{asm}"
+            );
+            assert!(
+                asm.contains("_normal_fn:"),
+                "normal Mach-O symbol must still get leading underscore ({target}):\n{asm}"
+            );
+        }
     }
 }

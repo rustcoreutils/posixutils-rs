@@ -1065,3 +1065,478 @@ fn diagnostics_a_case_label_inside_the_controlling_type_is_silent() {
         "int f(int x){ switch(x){ case 0: return 1; case 1: return 2; default: return 3; } }\n",
     );
 }
+
+#[test]
+fn diagnostics_parameter_list_and_identifier_list_distinction() {
+    // Unknown type name in a prototype (missing header like <stddef.h>).
+    compile_expect_error(
+        "proto_unknown_second_type",
+        "void show(int tag, size_t);\n",
+        "unknown type name 'size_t'",
+    );
+    compile_expect_error(
+        "proto_unknown_first_with_name",
+        "void show(size_t n, int tag);\n",
+        "unknown type name 'size_t'",
+    );
+    compile_expect_error(
+        "proto_unknown_first_pointer",
+        "void show(size_t *p);\n",
+        "unknown type name 'size_t'",
+    );
+    compile_expect_error(
+        "proto_missing_second_type_in_def",
+        "int f(int a, b) { return a + b; }\n",
+        "unknown type name 'b'",
+    );
+
+    // Mixed identifier list and type specifier.
+    compile_expect_error(
+        "idlist_mixed_with_double",
+        "void show2(size_t, double);\n",
+        "double",
+    );
+    compile_expect_error(
+        "idlist_mixed_with_int_def",
+        "int f(a, int b) { return a + b; }\n",
+        "int",
+    );
+
+    // Identifier list outside a function definition (C17 6.7.6.3p3).
+    compile_expect_error(
+        "idlist_in_decl",
+        "int f(a, b);\n",
+        "parameter names (without types)",
+    );
+    compile_expect_error(
+        "idlist_single_in_decl",
+        "void f(size_t);\n",
+        "parameter names (without types)",
+    );
+    compile_expect_error(
+        "idlist_in_fn_ptr",
+        "int (*fp)(a, b);\n",
+        "parameter names (without types)",
+    );
+    compile_expect_error(
+        "idlist_in_typedef",
+        "typedef int fn(a, b);\n",
+        "parameter names (without types)",
+    );
+    compile_expect_error(
+        "idlist_in_struct_member",
+        "struct S { int (*fp)(a, b); };\n",
+        "parameter names (without types)",
+    );
+    compile_expect_error(
+        "idlist_in_param",
+        "void g(int (*fp)(a, b));\n",
+        "parameter names (without types)",
+    );
+    compile_expect_error(
+        "idlist_in_return_fn_type",
+        "int (*f(a, b))(c) int a; int b; { return 0; }\n",
+        "parameter names (without types)",
+    );
+
+    // K&R declaration list after a prototype (C17 6.9.1p1).
+    compile_expect_error(
+        "kr_decls_after_proto",
+        "int f(int x) int x; { return x; }\n",
+        "old-style parameter declarations in prototyped function definition",
+    );
+    compile_expect_error(
+        "kr_decls_after_void_proto",
+        "int f(void) int x; { return 0; }\n",
+        "old-style parameter declarations in prototyped function definition",
+    );
+
+    // Duplicate identifier in K&R identifier list.
+    compile_expect_error(
+        "idlist_duplicate_name",
+        "int f(a, a) int a; { return a; }\n",
+        "redefinition of parameter 'a'",
+    );
+
+    // Valid K&R definitions and valid prototypes must still compile cleanly.
+    compile_expect_ok(
+        "kr_valid_def",
+        "int f(a, b) int a; int b; { return a + b; }\n\
+         int (*g(a))(int) int a; { (void)a; return 0; }\n\
+         int h() { return 0; }\n\
+         typedef int T;\n\
+         typedef void V;\n\
+         int p1(T);\n\
+         int p2(V);\n",
+    );
+}
+
+#[test]
+fn diagnostics_stmt_expr_preserves_outer_decl_attrs_and_no_truncation_or_reparse() {
+    // PARSER-1: statement expression inside an array bound must not wipe
+    // `_Alignas`, `aligned`, or `section` written before the declarator.
+    let src = "\
+#define max(a, b) ({ __typeof__(a) _a = (a); __typeof__(b) _b = (b); _a > _b ? _a : _b; })\n\
+int f(void) {\n\
+  _Alignas(64) char a[sizeof(max(1, 2L))];\n\
+  __attribute__((aligned(32))) char c[sizeof(max(1, 2L))];\n\
+  static __attribute__((section(\".mysec\"))) char s[sizeof(max(1, 2L))] = {1};\n\
+  _Static_assert(_Alignof(a) == 64, \"a align\");\n\
+  _Static_assert(_Alignof(c) == 32, \"c align\");\n\
+  return s[0];\n\
+}\n";
+    let asm = crate::test_compile::asm_for("stmt_expr_attrs", src, &[]);
+    assert!(
+        asm.contains(".mysec"),
+        "expected .mysec section in asm:\n{asm}"
+    );
+
+    // SEM-4 / PARSER-13: i128 constant results must not truncate silently via `as`.
+    compile_expect_error(
+        "bitfield_width_u32_wrap",
+        "struct S { int b : 4294967297; };\n",
+        "exceeds type size",
+    );
+    compile_expect_error(
+        "array_bound_i128_wrap",
+        "char a[(__int128)1 << 64 | 3];\n",
+        "too large",
+    );
+    compile_expect_error(
+        "array_inner_bound_i128_wrap",
+        "int c[1][((__int128)1 << 64) + 2];\n",
+        "too large",
+    );
+    compile_expect_error(
+        "designator_i128_wrap",
+        "int b[4] = { [((__int128)1 << 64) + 2] = 7 };\n",
+        "exceeds array bounds",
+    );
+    compile_expect_error(
+        "designator_range_i128_wrap",
+        "int b[4] = { [0 ... ((__int128)1 << 64) + 2] = 7 };\n",
+        "exceeds array bounds",
+    );
+
+    // PARSER-9: `sizeof(typeof(E) ...)` must not parse `E` twice.
+    compile_expect_ok(
+        "sizeof_typeof_suffix_no_reparse",
+        "unsigned long a = sizeof(__typeof__((struct T { int a; char b; } *)0) [2]);\n\
+         unsigned long b = sizeof(__typeof__(sizeof(enum E { E1, E2 })) *);\n\
+         _Static_assert(sizeof(__typeof__((struct T2 { int x; } *)0) [3]) == 3 * sizeof(void *), \"ok\");\n",
+    );
+    let stderr = rejected_stderr(
+        "sizeof_typeof_error_once",
+        "struct S { int x; };\n\
+         unsigned long f(struct S *p) { return sizeof(__typeof__(p->nosuch) *); }\n",
+        &[],
+    );
+    assert_eq!(
+        stderr.matches("nosuch").count(),
+        1,
+        "expected error reported once, got:\n{stderr}"
+    );
+}
+
+#[test]
+fn diagnostics_attributes_asm_labels_knr_attrs_and_sem10_rules() {
+    // SEM-2: unrecognised attribute names like `_weak` and `retain_` must NOT
+    // take effect after warning "attribute directive ignored", and unrecognised
+    // target-specific attributes must skip their args without parsing them.
+    let asm_weak = crate::test_compile::asm_for(
+        "attr_underscore_weak",
+        "int x __attribute__((_weak)) = 1;\n",
+        &[],
+    );
+    assert!(
+        !asm_weak.contains(".weak\tx") && !asm_weak.contains(".weak x"),
+        "unrecognised `_weak` must not emit .weak:\n{asm_weak}"
+    );
+    let asm_retain = crate::test_compile::asm_for(
+        "attr_trailing_retain",
+        "int r __attribute__((retain_)) = 4;\n",
+        &[],
+    );
+    assert!(
+        !asm_retain.contains("\"awR\""),
+        "unrecognised `retain_` must not emit retain flag:\n{asm_retain}"
+    );
+    // On AArch64, `regparm` is unrecognised; its args must be skipped, not parsed.
+    let a64_regparm = crate::test_compile::compile(
+        "attr_unrecognised_regparm_a64",
+        "void f(void) __attribute__((regparm(nosuch)));\n",
+        &["--target=aarch64-linux-gnu"],
+    );
+    assert!(
+        a64_regparm.success,
+        "unrecognised regparm on aarch64 should warn and skip args, got:\n{}",
+        a64_regparm.stderr
+    );
+    assert!(
+        a64_regparm.stderr.contains("ignored"),
+        "expected ignored warning:\n{}",
+        a64_regparm.stderr
+    );
+
+    // SEM-6: malformed __attribute__ syntax and misplaced/repeated __asm__ labels.
+    compile_expect_error(
+        "attr_missing_close_paren",
+        "int x __attribute__((aligned(8));\n",
+        ")",
+    );
+    compile_expect_error("attr_no_parens", "int x __attribute__;\n", "(");
+    compile_expect_error(
+        "attr_missing_second_close_paren",
+        "int x __attribute__((aligned(8)) = 3;\n",
+        ")",
+    );
+    compile_expect_error(
+        "attr_garbage_tokens",
+        "int x __attribute__((aligned(8) 12 foo \"bar\")) = 1;\n",
+        "expected",
+    );
+    compile_expect_error(
+        "asm_label_before_name",
+        "int __asm__(\"foo\") x = 1;\n",
+        "expected",
+    );
+    compile_expect_error(
+        "asm_label_on_member",
+        "struct S { int a __asm__(\"foo\"); } s;\n",
+        "expected",
+    );
+    compile_expect_error(
+        "asm_label_on_param",
+        "void f(int x __asm__(\"foo\")) {}\n",
+        "expected",
+    );
+    compile_expect_error(
+        "asm_label_repeated",
+        "int f(void) __asm__(\"foo\") __asm__(\"bar\");\n",
+        "expected",
+    );
+
+    // SEM-7: signed/unsigned with __int128_t/__uint128_t and duplicate _Thread_local.
+    compile_expect_error(
+        "unsigned_int128_t",
+        "unsigned __int128_t x;\n",
+        "declaration specifiers",
+    );
+    compile_expect_error(
+        "signed_uint128_t",
+        "signed __uint128_t x;\n",
+        "declaration specifiers",
+    );
+    compile_expect_error(
+        "dup_thread_local",
+        "_Thread_local _Thread_local int x;\n",
+        "duplicate",
+    );
+    compile_expect_error(
+        "gnu_and_c11_thread_local",
+        "__thread _Thread_local int x;\n",
+        "duplicate",
+    );
+
+    // SEM-8: K&R parameter declarations accept attributes just like prototypes.
+    compile_expect_ok(
+        "kr_param_unused_attr",
+        "int f(a, b)\n\
+             int a __attribute__((unused));\n\
+             int b;\n\
+         { return b; }\n",
+    );
+
+    // SEM-10: parameter array [static], over-aligned array elements, aligned
+    // parameter, and file-scope statement expression inside sizeof.
+    compile_expect_error(
+        "param_array_static_no_size",
+        "void f(int a[static]);\n",
+        "static",
+    );
+    compile_expect_error(
+        "param_array_dup_static",
+        "void f(int a[static const static 3]);\n",
+        "static",
+    );
+    compile_expect_error(
+        "array_elem_align_gt_size",
+        "typedef int T64 __attribute__((aligned(64)));\nT64 t[2];\n",
+        "alignment of array elements is greater than element size",
+    );
+    compile_expect_error(
+        "param_aligned_attr",
+        "int f1(int x __attribute__((aligned(8))));\n",
+        "alignment may not be specified",
+    );
+    compile_expect_error(
+        "file_scope_stmt_expr_in_sizeof",
+        "int e = sizeof(({ int t = 0; t; }));\n",
+        "braced-group within expression allowed only inside a function",
+    );
+}
+
+#[test]
+fn diagnostics_complex_int_not_integer_and_aarch64_gnu_float128() {
+    // TYPES-3: `_Complex int` is not an integer type in C constraints.
+    compile_expect_error(
+        "complex_int_subscript",
+        "_Complex int ci; int a[10]; int f(void) { return a[ci]; }\n",
+        "integer",
+    );
+    compile_expect_error(
+        "complex_int_switch",
+        "_Complex int ci; int g(void) { switch (ci) { default: return 1; } }\n",
+        "integer",
+    );
+    compile_expect_error(
+        "complex_int_vla_size",
+        "_Complex int ci; void h(void) { int b[ci]; (void)b; }\n",
+        "integer",
+    );
+    compile_expect_error(
+        "complex_int_bitfield",
+        "struct Z { _Complex int b : 3; };\n",
+        "integer",
+    );
+    compile_expect_error(
+        "complex_int_enum_const",
+        "enum { X = (_Complex int)1 };\n",
+        "integer constant",
+    );
+
+    // TYPES-11: on aarch64-linux-gnu, `_Float128` exists but `__float128`
+    // and `__SIZEOF_FLOAT128__` do not (matching gcc and clang).
+    let a64_err = crate::test_compile::compile_rejected_with(
+        "a64_gnu_float128",
+        "__float128 x = 1.0f128;\n",
+        &["--target=aarch64-linux-gnu"],
+    );
+    assert!(
+        a64_err.contains("unknown type name '__float128'"),
+        "expected unknown type name '__float128' on aarch64, got:\n{a64_err}"
+    );
+    let a64_ok = crate::test_compile::compile(
+        "a64_iso_float128",
+        "#ifdef __SIZEOF_FLOAT128__\n#error __SIZEOF_FLOAT128__ should not be defined on aarch64\n#endif\n\
+         #ifndef __FLT128_MANT_DIG__\n#error __FLT128_MANT_DIG__ should be defined on aarch64\n#endif\n\
+         _Float128 f(_Float128 a, _Float128 b) { return a + b; }\n",
+        &["--target=aarch64-linux-gnu"],
+    );
+    assert!(
+        a64_ok.success,
+        "_Float128 should work on aarch64, got:\n{}",
+        a64_ok.stderr
+    );
+}
+
+#[test]
+fn diagnostics_volatile_small_struct_assign_classify_type_and_memccpy_chk() {
+    // LINA-7: assigning to a <= 8-byte volatile struct must not re-read target.
+    let asm = crate::test_compile::asm_for(
+        "volatile_small_struct_assign",
+        "struct S { int a, b; };\n\
+         volatile struct S vs; struct S s;\n\
+         void f1(void) { vs = s; }\n",
+        &["--target=x86_64-unknown-linux-gnu", "-O2"],
+    );
+    // Count references to `vs(`: there must be exactly 1 (the store), not 2 (store + reload).
+    let vs_refs = asm.matches("vs(").count();
+    assert_eq!(
+        vs_refs, 1,
+        "volatile struct assignment must not re-read `vs`:\n{asm}"
+    );
+    let a64_asm = crate::test_compile::asm_for(
+        "volatile_small_struct_assign_a64",
+        "struct S { int a, b; };\n\
+         volatile struct S vs; struct S s;\n\
+         void f1(void) { vs = s; }\n",
+        &["--target=aarch64-unknown-linux-gnu", "-O2"],
+    );
+    assert_eq!(
+        a64_asm.matches("\n    ldr ").count(),
+        1,
+        "aarch64 volatile struct assignment must load `s` once and not reload `vs`:\n{a64_asm}"
+    );
+
+    // BUILTIN-13: __builtin_classify_type rejects void and does not evaluate operand.
+    compile_expect_error(
+        "classify_type_void",
+        "void g(void); int f(void) { return __builtin_classify_type(g()); }\n",
+        "invalid use of void expression",
+    );
+    compile_expect_no_diagnostic(
+        "classify_type_unevaluated",
+        "int f(int x) { return __builtin_classify_type(x << 64); }\n",
+        "shift count",
+    );
+
+    // BUILTIN-10: __builtin___memccpy_chk is Darwin-only, not advertised on Linux.
+    let linux_ok = crate::test_compile::compile(
+        "has_memccpy_chk_linux",
+        "#if __has_builtin(__builtin___memccpy_chk)\n\
+         #error __builtin___memccpy_chk should not be claimed on Linux\n\
+         #endif\nint x;\n",
+        &["--target=x86_64-unknown-linux-gnu"],
+    );
+    assert!(linux_ok.success, "{}", linux_ok.stderr);
+
+    let darwin_ok = crate::test_compile::compile(
+        "has_memccpy_chk_darwin",
+        "#if !__has_builtin(__builtin___memccpy_chk)\n\
+         #error __builtin___memccpy_chk should be claimed on macOS\n\
+         #endif\nint x;\n",
+        &["--target=aarch64-apple-darwin"],
+    );
+    assert!(darwin_ok.success, "{}", darwin_ok.stderr);
+}
+
+#[test]
+fn diagnostics_tls_tbss_fcommon_empty_braces_and_scalar_vector_designators() {
+    // LINB-7: zero-initialized `_Thread_local` goes in `.tbss`, not `.tdata`.
+    let tls_asm = crate::test_compile::asm_for(
+        "tls_zero_tbss",
+        "_Thread_local char big[1024] = {0};\n",
+        &["--target=x86_64-unknown-linux-gnu"],
+    );
+    assert!(
+        tls_asm.contains(".tbss"),
+        "zero-initialized TLS must go to .tbss:\n{tls_asm}"
+    );
+    assert!(
+        !tls_asm.contains(".tdata"),
+        "zero-initialized TLS must not go to .tdata:\n{tls_asm}"
+    );
+
+    // LINB-7: `int y = {};` with `-fcommon` is a definition (`.bss`), not `.comm`.
+    let fcommon_asm = crate::test_compile::asm_for(
+        "fcommon_empty_braces",
+        "int y = {};\nint tent;\n",
+        &["--target=x86_64-unknown-linux-gnu", "-fcommon"],
+    );
+    assert!(
+        !fcommon_asm.contains(".comm y,"),
+        "`int y = {{}};` is a definition, not a common symbol:\n{fcommon_asm}"
+    );
+    assert!(
+        fcommon_asm.contains(".comm tent,"),
+        "tentative `int tent;` under -fcommon should still be .comm:\n{fcommon_asm}"
+    );
+
+    // LINB-13: designators on scalar or vector initializers must be rejected.
+    compile_expect_error(
+        "scalar_field_designator",
+        "int x = { .a = 1 };\n",
+        "field name not in record or union initializer",
+    );
+    compile_expect_error(
+        "scalar_index_designator",
+        "int y = { [0] = 1 };\n",
+        "array index in non-array initializer",
+    );
+    compile_expect_error(
+        "vector_index_designator",
+        "typedef int v4i __attribute__((vector_size(16)));\nv4i v = { [0] = 1 };\n",
+        "array index in non-array initializer",
+    );
+}

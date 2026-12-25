@@ -38,13 +38,13 @@ use super::{Function, GlobalDef, Instruction, Opcode, PseudoId, PseudoKind};
 use crate::parse::ast::MemEffect;
 use crate::types::{TypeId, TypeTable};
 use crate::units::Bits;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 /// How far the address walk follows a chain before giving up.
 const MAX_ADDR_DEPTH: usize = 16;
 
 /// What an address is the address of.
-#[derive(Clone, PartialEq, Eq, Debug)]
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
 pub(crate) enum MemBase {
     /// A block-scope local of *this* function, by its `Sym` pseudo.
     Local(PseudoId),
@@ -125,12 +125,13 @@ impl AddrMap {
                 }
             }
         }
-        // An inline-asm output has no one defining instruction (see
-        // `Function::asm_defined_pseudos`). Leaving them out of the map makes
-        // the walk stop there and answer `Unknown`, which is the safe end.
-        for out in func.asm_defined_pseudos() {
-            defs.remove(&out);
-        }
+        assert_eq!(
+            func.form,
+            super::IrForm::Ssa,
+            "internal compiler error: AddrMap requires SSA form (got {:?} in `{}`)",
+            func.form,
+            func.name
+        );
         AddrMap {
             defs,
             consts: ConstMap::new(func),
@@ -462,11 +463,6 @@ pub(crate) struct Access {
 }
 
 impl Access {
-    /// May this instruction read any byte of `loc`?
-    pub(crate) fn may_read(&self, loc: &MemLoc, mi: &ModuleInfo, esc: &EscapeInfo) -> bool {
-        self.reads.iter().any(|f| f.may_touch(loc, mi, esc))
-    }
-
     /// May this instruction write any byte of `loc`?
     pub(crate) fn may_write(&self, loc: &MemLoc, mi: &ModuleInfo, esc: &EscapeInfo) -> bool {
         self.writes.iter().any(|f| f.may_touch(loc, mi, esc))
@@ -527,18 +523,31 @@ impl GlobalFacts {
 /// Module-wide facts the per-function memory passes need.
 pub(crate) struct ModuleInfo {
     globals: HashMap<String, GlobalFacts>,
+    defined_fns: HashSet<String>,
     effects: super::effects::EffectTable,
 }
 
 impl ModuleInfo {
     pub(crate) fn build(module: &super::Module, types: &TypeTable) -> ModuleInfo {
-        let globals = module
+        let mut globals: HashMap<String, GlobalFacts> = module
             .globals
             .iter()
             .map(|g| (g.name.clone(), GlobalFacts::of(g, types)))
             .collect();
+        for (name, &typ) in &module.extern_object_types {
+            globals.entry(name.clone()).or_insert_with(|| GlobalFacts {
+                is_volatile: types.contains_volatile(typ) || types.is_atomic(typ),
+                is_weak: module
+                    .declared_symbol_attrs
+                    .get(name)
+                    .is_some_and(|a| a.weak),
+                is_thread_local: module.extern_tls_symbols.contains(name),
+            });
+        }
+        let defined_fns = module.functions.iter().map(|f| f.name.clone()).collect();
         ModuleInfo {
             globals,
+            defined_fns,
             effects: super::effects::EffectTable::build(module, types),
         }
     }
@@ -553,17 +562,19 @@ impl ModuleInfo {
     /// What the call `call` may do to memory the caller can observe.
     ///
     /// A call the parser tagged as a library function that only reads
-    /// (`LibFn::only_reads`) writes nothing whatever its callee's body says:
-    /// its definition in this unit, if any, defines a reserved name, which
-    /// is undefined (C17 7.1.3p2).
+    /// (`LibFn::only_reads`) writes nothing — unless this translation unit
+    /// defines the function itself, in which case the inferred effect of the
+    /// actual definition governs.
     pub(crate) fn call_effect(&self, call: &Instruction) -> MemEffect {
-        let effect = match call.extra().func_name.as_deref() {
+        let callee = call.extra().func_name.as_deref();
+        let effect = match callee {
             Some(n) => self.effects.of(n),
             // An indirect call names no callee.
             None => MemEffect::Unknown,
         };
+        let defined_here = callee.is_some_and(|n| self.defined_fns.contains(n));
         match call.extra().known {
-            Some(f) if f.only_reads() => effect.min(MemEffect::Pure),
+            Some(f) if f.only_reads() && !defined_here => effect.min(MemEffect::Pure),
             _ => effect,
         }
     }
@@ -862,6 +873,7 @@ mod tests {
         globals.insert("w".to_string(), weak);
         let mi = ModuleInfo {
             globals,
+            defined_fns: HashSet::new(),
             effects: super::super::effects::EffectTable::build(
                 &super::super::Module::default(),
                 &host_types(),
@@ -896,30 +908,22 @@ mod tests {
             name: crate::strings::StringId::EMPTY,
             typ,
             offset: ByteSize::ZERO,
-            bit_offset: None,
-            bit_width: None,
-            access_bytes: None,
+            bitfield: None,
             align: crate::types::MemberAlign::NATURAL,
         };
-        let composite = |members| crate::types::CompositeType {
+        let composite = |members| crate::types::RecordDef {
             tag: None,
             members,
-            enum_constants: Vec::new(),
             size: ByteSize::new(4),
             align: crate::units::Align::of_bytes(4),
             member_align: crate::units::Align::of_bytes(4),
+            user_align: None,
             is_complete: true,
             transparent: false,
             reverse_order: false,
-            anon_id: None,
-            tag_type: None,
         };
-        let vol_struct = types.intern(crate::types::Type::struct_type(composite(vec![member(
-            vol_int,
-        )])));
-        let plain_struct = types.intern(crate::types::Type::struct_type(composite(vec![member(
-            types.int_id,
-        )])));
+        let vol_struct = types.intern_struct(composite(vec![member(vol_int)]));
+        let plain_struct = types.intern_struct(composite(vec![member(types.int_id)]));
 
         let mut module = super::super::Module::default();
         module.add_global("v", vol_struct, super::super::Initializer::None);
@@ -1045,13 +1049,6 @@ mod tests {
 
         let mut bb = BasicBlock::new(BasicBlockId(0));
         bb.add_insn(Instruction::new(Opcode::Entry));
-        // %10 = copy %0 -- the tied-operand setup, before the asm.
-        bb.add_insn(
-            Instruction::new(Opcode::Copy)
-                .with_target(PseudoId(10))
-                .with_src(PseudoId(0))
-                .with_type_and_size(i64t, Bits::new(64)),
-        );
         let mut asm = Instruction::new(Opcode::Asm);
         asm.extra_mut().asm_data = Some(Box::new(crate::ir::AsmData {
             template: String::new(),
@@ -1061,7 +1058,15 @@ mod tests {
                 crate::target::Arch::X86_64,
                 Bits::new(64),
             )],
-            inputs: vec![],
+            inputs: vec![crate::ir::AsmConstraint {
+                matching_output: Some(0),
+                ..crate::ir::AsmConstraint::new(
+                    PseudoId(0),
+                    "0",
+                    crate::target::Arch::X86_64,
+                    Bits::new(64),
+                )
+            }],
             clobbers: vec![],
             goto_labels: vec![],
         }));
@@ -1077,11 +1082,11 @@ mod tests {
         f.entry = BasicBlockId(0);
 
         let am = AddrMap::build(&f);
-        let loc = am.location_of(&f, &f.blocks[0].insns[3]);
+        let loc = am.location_of(&f, &f.blocks[0].insns[2]);
         assert_eq!(
             loc.base,
             MemBase::Unknown,
-            "the asm redefines %10, so its pre-asm Copy says nothing about it"
+            "the asm defines %10 opaquely, so AddrMap must report Unknown"
         );
     }
 

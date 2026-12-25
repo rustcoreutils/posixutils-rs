@@ -256,7 +256,7 @@ fn compile_here(name: &str, src: &str, flags: &[&str]) -> Compiled {
                 .expect("test_compile: refused machine flag");
     } else {
         target.branch_protection = target::BranchProtection::from_flags(&o.mflags).unwrap();
-        target.arch_has_bti = target::aarch64_arch_has_bti(&o.mflags);
+        target.aarch64_isa = target::Aarch64Isa::from_flags(target.os, &o.mflags);
     }
     if let Some(signedness) = o.plain_char {
         target.plain_char = signedness;
@@ -315,6 +315,7 @@ fn compile_here(name: &str, src: &str, flags: &[&str]) -> Compiled {
             exceptions: o.unwind.exceptions(),
             cfi: o.unwind.cfi(&target, o.debug),
             macro_prefix_map: prefix_maps.macros,
+            compile_time: None,
         },
     );
 
@@ -324,7 +325,10 @@ fn compile_here(name: &str, src: &str, flags: &[&str]) -> Compiled {
         debug: o.debug,
         trapping_math: o.trapping_math,
         fp_rounding: o.fp_rounding,
-        default_visibility: o.default_visibility.as_deref(),
+        default_visibility: o
+            .default_visibility
+            .as_deref()
+            .and_then(crate::token::preprocess::SymbolVisibility::from_word),
         tls: target::TlsPolicy {
             shared_code: o.shared || position.is_shared_code(),
             floor: o.tls_model,

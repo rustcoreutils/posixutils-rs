@@ -408,9 +408,11 @@ VA(v_int,  int)
 VA(v_dbl,  double)
 
 /* Sixteen bytes, SSE+SSEUP: one XMM, not the register pair the shapes above
-   take. Only where the type exists -- Apple arm64 has no runtime for it. */
+   take. Only where the type exists -- Apple arm64 has no runtime for it.
+   Use standard `_Float128` rather than GNU `__float128`: AArch64 Linux defines
+   `__FLT128_MANT_DIG__` and `_Float128`, not `__float128`. */
 #ifdef __FLT128_MANT_DIG__
-struct Q { __float128 v; };
+struct Q { _Float128 v; };
 VA(v_q, struct Q)
 #endif
 
@@ -1743,4 +1745,57 @@ int main(void) {
 }
 "#;
     compile_and_run_everywhere("va_copy_param_loop", src);
+}
+
+/// Variadic function with an over-aligned local (`_Alignas(32)` / `_Alignas(64)`)
+/// called across multiple stack depths must keep its register save area
+/// disjoint from spilled named parameters and locals.
+#[test]
+fn codegen_variadic_over_aligned_frame_does_not_overwrite_locals() {
+    let src = r#"
+#include <stdarg.h>
+
+__attribute__((noinline)) void touch(void *p) {
+    ((volatile char *)p)[0] = 1;
+}
+
+__attribute__((noinline)) long va_aligned(
+    long a, long b, long c, long d, long e, ...)
+{
+    _Alignas(32) char buf[32];
+    touch(buf);
+    if (((unsigned long)buf & 31UL) != 0) return -1;
+
+    va_list ap;
+    va_start(ap, e);
+    double f0 = va_arg(ap, double);
+    double f1 = va_arg(ap, double);
+    double f2 = va_arg(ap, double);
+    double f3 = va_arg(ap, double);
+    double f4 = va_arg(ap, double);
+    double f5 = va_arg(ap, double);
+    double f6 = va_arg(ap, double);
+    double f7 = va_arg(ap, double);
+    long v0 = va_arg(ap, long);
+    va_end(ap);
+
+    long sum = a + b + c + d + e + v0 + (long)(f0 + f1 + f2 + f3 + f4 + f5 + f6 + f7);
+    return sum;
+}
+
+__attribute__((noinline)) long call_at_depth(int depth) {
+    volatile char pad[24];
+    pad[0] = (char)depth;
+    if (depth > 0) return call_at_depth(depth - 1) + (pad[0] - depth);
+    return va_aligned(1, 2, 3, 4, 5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 2L);
+}
+
+int main(void) {
+    for (int d = 0; d < 4; d++) {
+        if (call_at_depth(d) != 21) return d + 1;
+    }
+    return 0;
+}
+"#;
+    compile_and_run_everywhere("va_over_aligned_frame", src);
 }

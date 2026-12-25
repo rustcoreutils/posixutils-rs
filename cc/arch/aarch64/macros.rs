@@ -30,12 +30,8 @@ pub fn get_macros() -> Vec<(&'static str, Option<&'static str>)> {
         // AAPCS64 but signed on Apple arm64, so `get_arch_macros` defines it
         // from `Target::plain_char`.
         // Advanced SIMD is mandatory in the AArch64 base architecture, so
-        // this is a fact about the target and gcc defines it unconditionally
-        // here. It says nothing about whether <arm_neon.h> is available --
-        // that is a fact about the *compiler*, and c17 does not ship one.
-        // Guarded code that treats the first as implying the second will
-        // still fail on the missing header; withdrawing a true statement
-        // about the target is not the fix for that.
+        // gcc defines `__ARM_NEON` unconditionally on aarch64 (and c17 ships a
+        // bundled `<arm_neon.h>`).
         ("__ARM_NEON", Some("1")),
         // __ARM_NEON__ is the AArch32 spelling, and gcc does *not* define it
         // on aarch64.

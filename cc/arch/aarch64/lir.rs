@@ -15,7 +15,7 @@
 
 use super::regalloc::{Reg, VReg};
 use crate::arch::lir::{
-    CallTarget, CondCode, Directive, EmitAsm, FpSize, Label, OperandSize, Symbol,
+    CallTarget, CondCode, Directive, EmitAsm, FpFormat, Label, OperandSize, Symbol,
 };
 use crate::float::IntegralRounding;
 use crate::ir::NanCompare;
@@ -730,14 +730,14 @@ pub enum Aarch64Inst {
     // ========================================================================
     /// FMOV - FP move (between FP regs or GP<->FP)
     FmovReg {
-        size: FpSize,
+        size: FpFormat,
         src: VReg,
         dst: VReg,
     },
 
     /// FMOV - Move from GP to FP register
     FmovFromGp {
-        size: FpSize,
+        size: FpFormat,
         src: Reg,
         dst: VReg,
     },
@@ -762,14 +762,14 @@ pub enum Aarch64Inst {
     },
 
     FmovToGp {
-        size: FpSize,
+        size: FpFormat,
         src: VReg,
         dst: Reg,
     },
 
     /// LDR (FP) - Load FP register
     LdrFp {
-        size: FpSize,
+        size: FpFormat,
         addr: MemAddr,
         dst: VReg,
     },
@@ -778,7 +778,7 @@ pub enum Aarch64Inst {
     /// macOS: ldr dst, [base, symbol@PAGEOFF]
     /// Linux: ldr dst, [base, :lo12:symbol]
     LdrFpSymOffset {
-        size: FpSize,
+        size: FpFormat,
         sym: Symbol,
         base: Reg,
         dst: VReg,
@@ -786,14 +786,14 @@ pub enum Aarch64Inst {
 
     /// STR (FP) - Store FP register
     StrFp {
-        size: FpSize,
+        size: FpFormat,
         src: VReg,
         addr: MemAddr,
     },
 
     /// STP (FP) - Store pair of FP registers (for callee-saved register saves)
     StpFp {
-        size: FpSize,
+        size: FpFormat,
         src1: VReg,
         src2: VReg,
         addr: MemAddr,
@@ -801,7 +801,7 @@ pub enum Aarch64Inst {
 
     /// LDP (FP) - Load pair of FP registers (for callee-saved register restores)
     LdpFp {
-        size: FpSize,
+        size: FpFormat,
         addr: MemAddr,
         dst1: VReg,
         dst2: VReg,
@@ -809,7 +809,7 @@ pub enum Aarch64Inst {
 
     /// FADD - FP add
     Fadd {
-        size: FpSize,
+        size: FpFormat,
         src1: VReg,
         src2: VReg,
         dst: VReg,
@@ -817,7 +817,7 @@ pub enum Aarch64Inst {
 
     /// FSUB - FP subtract
     Fsub {
-        size: FpSize,
+        size: FpFormat,
         src1: VReg,
         src2: VReg,
         dst: VReg,
@@ -825,7 +825,7 @@ pub enum Aarch64Inst {
 
     /// FMUL - FP multiply
     Fmul {
-        size: FpSize,
+        size: FpFormat,
         src1: VReg,
         src2: VReg,
         dst: VReg,
@@ -833,7 +833,7 @@ pub enum Aarch64Inst {
 
     /// FDIV - FP divide
     Fdiv {
-        size: FpSize,
+        size: FpFormat,
         src1: VReg,
         src2: VReg,
         dst: VReg,
@@ -841,7 +841,7 @@ pub enum Aarch64Inst {
 
     /// FMINNM - FP minimum, a quiet NaN operand ignored for the other
     Fminnm {
-        size: FpSize,
+        size: FpFormat,
         src1: VReg,
         src2: VReg,
         dst: VReg,
@@ -849,7 +849,7 @@ pub enum Aarch64Inst {
 
     /// FMAXNM - FP maximum, a quiet NaN operand ignored for the other
     Fmaxnm {
-        size: FpSize,
+        size: FpFormat,
         src1: VReg,
         src2: VReg,
         dst: VReg,
@@ -857,7 +857,7 @@ pub enum Aarch64Inst {
 
     /// FMADD - fused multiply-add: dst = src1 * src2 + addend, rounded once
     Fmadd {
-        size: FpSize,
+        size: FpFormat,
         src1: VReg,
         src2: VReg,
         addend: VReg,
@@ -866,21 +866,21 @@ pub enum Aarch64Inst {
 
     /// FNEG - FP negate
     Fneg {
-        size: FpSize,
+        size: FpFormat,
         src: VReg,
         dst: VReg,
     },
 
     /// FABS - FP absolute value
     Fabs {
-        size: FpSize,
+        size: FpFormat,
         src: VReg,
         dst: VReg,
     },
 
     /// FSQRT - FP square root
     Fsqrt {
-        size: FpSize,
+        size: FpFormat,
         src: VReg,
         dst: VReg,
     },
@@ -889,7 +889,7 @@ pub enum Aarch64Inst {
     /// value, in the direction `how` names
     Frint {
         how: IntegralRounding,
-        size: FpSize,
+        size: FpFormat,
         src: VReg,
         dst: VReg,
     },
@@ -898,21 +898,21 @@ pub enum Aarch64Inst {
     /// as `nan` says. NZCV is the same either way.
     Fcmp {
         nan: NanCompare,
-        size: FpSize,
+        size: FpFormat,
         src1: VReg,
         src2: VReg,
     },
 
     /// FCMP with zero
     FcmpZero {
-        size: FpSize,
+        size: FpFormat,
         src: VReg,
     },
 
     /// SCVTF - Signed int to FP
     Scvtf {
         int_size: OperandSize,
-        fp_size: FpSize,
+        fp_size: FpFormat,
         src: Reg,
         dst: VReg,
     },
@@ -920,14 +920,14 @@ pub enum Aarch64Inst {
     /// UCVTF - Unsigned int to FP
     Ucvtf {
         int_size: OperandSize,
-        fp_size: FpSize,
+        fp_size: FpFormat,
         src: Reg,
         dst: VReg,
     },
 
     /// FCVTZS - FP to signed int (truncate toward zero)
     Fcvtzs {
-        fp_size: FpSize,
+        fp_size: FpFormat,
         int_size: OperandSize,
         src: VReg,
         dst: Reg,
@@ -936,7 +936,7 @@ pub enum Aarch64Inst {
     /// FCVTAS - FP to signed int, to nearest with ties away from zero:
     /// `lround`
     Fcvtas {
-        fp_size: FpSize,
+        fp_size: FpFormat,
         int_size: OperandSize,
         src: VReg,
         dst: Reg,
@@ -944,7 +944,7 @@ pub enum Aarch64Inst {
 
     /// FCVTZU - FP to unsigned int (truncate toward zero)
     Fcvtzu {
-        fp_size: FpSize,
+        fp_size: FpFormat,
         int_size: OperandSize,
         src: VReg,
         dst: Reg,
@@ -952,8 +952,8 @@ pub enum Aarch64Inst {
 
     /// FCVT - FP to FP (size conversion)
     Fcvt {
-        src_size: FpSize,
-        dst_size: FpSize,
+        src_size: FpFormat,
+        dst_size: FpFormat,
         src: VReg,
         dst: VReg,
     },
@@ -1126,6 +1126,279 @@ pub enum DmbOption {
 impl crate::arch::lir::LirInst for Aarch64Inst {
     fn from_directive(dir: Directive) -> Self {
         Aarch64Inst::Directive(dir)
+    }
+}
+
+/// How an AArch64 immediate materialization (`Mov { src: Imm(..) }`) is
+/// encoded. Shared between instruction counting (branch relaxation) and
+/// assembly emission so the two can never disagree (BECORE-13).
+#[derive(Clone, Copy)]
+enum MovImmPlan {
+    Zero,
+    MovZ(u16, u8),
+    MovN(u16, u8),
+    Bitmask(u64),
+    Chain {
+        use_movn: bool,
+        first_imm: u16,
+        first_shift: u8,
+        movks: [(u16, u8); 3],
+        movk_len: usize,
+    },
+}
+
+impl MovImmPlan {
+    fn insn_count(self) -> u32 {
+        match self {
+            MovImmPlan::Zero
+            | MovImmPlan::MovZ(_, _)
+            | MovImmPlan::MovN(_, _)
+            | MovImmPlan::Bitmask(_) => 1,
+            MovImmPlan::Chain { movk_len, .. } => 1 + movk_len as u32,
+        }
+    }
+}
+
+impl Aarch64Inst {
+    /// If this instruction is a range-limited conditional branch (`b.cond` or
+    /// `cbnz`) subject to branch relaxation, return its target label.
+    ///
+    /// Exhaustive over all `Aarch64Inst` variants so any new PC-relative
+    /// conditional branch cannot silently bypass range relaxation.
+    pub fn cond_branch_target(&self) -> Option<&Label> {
+        match self {
+            Aarch64Inst::BCond { target, .. } | Aarch64Inst::Cbnz { target, .. } => Some(target),
+            Aarch64Inst::Mov { .. }
+            | Aarch64Inst::Ldr { .. }
+            | Aarch64Inst::Ldrs { .. }
+            | Aarch64Inst::Str { .. }
+            | Aarch64Inst::Ldp { .. }
+            | Aarch64Inst::Stp { .. }
+            | Aarch64Inst::Adrp { .. }
+            | Aarch64Inst::AdrpGotPage { .. }
+            | Aarch64Inst::AddSymOffset { .. }
+            | Aarch64Inst::LdrSymOffset { .. }
+            | Aarch64Inst::LdrSymGotPageOff { .. }
+            | Aarch64Inst::Mrs { .. }
+            | Aarch64Inst::AddTprelHi12 { .. }
+            | Aarch64Inst::AddTprelLo12Nc { .. }
+            | Aarch64Inst::AdrpTlsdesc { .. }
+            | Aarch64Inst::LdrTlsdescLo12 { .. }
+            | Aarch64Inst::AddTlsdescLo12 { .. }
+            | Aarch64Inst::TlsdescCall { .. }
+            | Aarch64Inst::Blr { .. }
+            | Aarch64Inst::AdrpGottprel { .. }
+            | Aarch64Inst::LdrGottprelLo12 { .. }
+            | Aarch64Inst::AdrpTlvpPage { .. }
+            | Aarch64Inst::LdrTlvpPageOff { .. }
+            | Aarch64Inst::Add { .. }
+            | Aarch64Inst::Sub { .. }
+            | Aarch64Inst::Mul { .. }
+            | Aarch64Inst::Sdiv { .. }
+            | Aarch64Inst::Udiv { .. }
+            | Aarch64Inst::Msub { .. }
+            | Aarch64Inst::Neg { .. }
+            | Aarch64Inst::And { .. }
+            | Aarch64Inst::Orr { .. }
+            | Aarch64Inst::Eor { .. }
+            | Aarch64Inst::Mvn { .. }
+            | Aarch64Inst::Lsl { .. }
+            | Aarch64Inst::Lsr { .. }
+            | Aarch64Inst::Asr { .. }
+            | Aarch64Inst::Rev { .. }
+            | Aarch64Inst::Rev16 { .. }
+            | Aarch64Inst::Rbit { .. }
+            | Aarch64Inst::Clz { .. }
+            | Aarch64Inst::Cmp { .. }
+            | Aarch64Inst::Cset { .. }
+            | Aarch64Inst::Csel { .. }
+            | Aarch64Inst::Sxtb { .. }
+            | Aarch64Inst::Sxth { .. }
+            | Aarch64Inst::Sxtw { .. }
+            | Aarch64Inst::Uxtb { .. }
+            | Aarch64Inst::Uxth { .. }
+            | Aarch64Inst::B { .. }
+            | Aarch64Inst::BrReg { .. }
+            | Aarch64Inst::BCondFar { .. }
+            | Aarch64Inst::CbnzFar { .. }
+            | Aarch64Inst::Bl { .. }
+            | Aarch64Inst::Ret
+            | Aarch64Inst::Hint(_)
+            | Aarch64Inst::Brk { .. }
+            | Aarch64Inst::FmovReg { .. }
+            | Aarch64Inst::FmovFromGp { .. }
+            | Aarch64Inst::InsGpToVecD { .. }
+            | Aarch64Inst::UmovVecDToGp { .. }
+            | Aarch64Inst::FmovToGp { .. }
+            | Aarch64Inst::LdrFp { .. }
+            | Aarch64Inst::LdrFpSymOffset { .. }
+            | Aarch64Inst::StrFp { .. }
+            | Aarch64Inst::StpFp { .. }
+            | Aarch64Inst::LdpFp { .. }
+            | Aarch64Inst::Fadd { .. }
+            | Aarch64Inst::Fsub { .. }
+            | Aarch64Inst::Fmul { .. }
+            | Aarch64Inst::Fdiv { .. }
+            | Aarch64Inst::Fminnm { .. }
+            | Aarch64Inst::Fmaxnm { .. }
+            | Aarch64Inst::Fmadd { .. }
+            | Aarch64Inst::Fneg { .. }
+            | Aarch64Inst::Fabs { .. }
+            | Aarch64Inst::Fsqrt { .. }
+            | Aarch64Inst::Frint { .. }
+            | Aarch64Inst::Fcmp { .. }
+            | Aarch64Inst::FcmpZero { .. }
+            | Aarch64Inst::Scvtf { .. }
+            | Aarch64Inst::Ucvtf { .. }
+            | Aarch64Inst::Fcvtzs { .. }
+            | Aarch64Inst::Fcvtas { .. }
+            | Aarch64Inst::Fcvtzu { .. }
+            | Aarch64Inst::Fcvt { .. }
+            | Aarch64Inst::Neon { .. }
+            | Aarch64Inst::NeonTbl { .. }
+            | Aarch64Inst::NeonDupGp { .. }
+            | Aarch64Inst::NeonDupLane { .. }
+            | Aarch64Inst::Cnt { .. }
+            | Aarch64Inst::Addv { .. }
+            | Aarch64Inst::Ldar { .. }
+            | Aarch64Inst::Stlr { .. }
+            | Aarch64Inst::Ldxr { .. }
+            | Aarch64Inst::Stxr { .. }
+            | Aarch64Inst::Dmb { .. }
+            | Aarch64Inst::Adds { .. }
+            | Aarch64Inst::Adc { .. }
+            | Aarch64Inst::Subs { .. }
+            | Aarch64Inst::Sbc { .. }
+            | Aarch64Inst::Umulh { .. }
+            | Aarch64Inst::Directive(_) => None,
+        }
+    }
+
+    /// Exact byte length of this instruction in the text section, without
+    /// formatting it to assembly text. Only raw inline-asm directives return
+    /// [`crate::arch::lir::EncodedLen::AsmText`].
+    pub fn encoded_len(&self, target: &Target) -> crate::arch::lir::EncodedLen<'_> {
+        use crate::arch::lir::EncodedLen;
+        match self {
+            Aarch64Inst::Directive(dir) => dir.encoded_len(target),
+            // `.tlsdesccall sym` is an assembler relocation hint (0 bytes).
+            Aarch64Inst::TlsdescCall { .. } => EncodedLen::Exact(0),
+            // Far conditional branches emit two instructions (`b.<inv> .+8; b L`).
+            Aarch64Inst::BCondFar { .. } | Aarch64Inst::CbnzFar { .. } => EncodedLen::Exact(8),
+            // Immediate `Mov` expands to 1..=4 `movz`/`movk` instructions.
+            Aarch64Inst::Mov {
+                size,
+                src: GpOperand::Imm(v),
+                ..
+            } => EncodedLen::Exact(4 * Self::mov_imm_insn_count(size.bits().max(32), *v as u64)),
+            // Every other typed AArch64 instruction is a single 4-byte word.
+            Aarch64Inst::Mov { .. }
+            | Aarch64Inst::Ldr { .. }
+            | Aarch64Inst::Ldrs { .. }
+            | Aarch64Inst::Str { .. }
+            | Aarch64Inst::Ldp { .. }
+            | Aarch64Inst::Stp { .. }
+            | Aarch64Inst::Adrp { .. }
+            | Aarch64Inst::AdrpGotPage { .. }
+            | Aarch64Inst::AddSymOffset { .. }
+            | Aarch64Inst::LdrSymOffset { .. }
+            | Aarch64Inst::LdrSymGotPageOff { .. }
+            | Aarch64Inst::Mrs { .. }
+            | Aarch64Inst::AddTprelHi12 { .. }
+            | Aarch64Inst::AddTprelLo12Nc { .. }
+            | Aarch64Inst::AdrpTlsdesc { .. }
+            | Aarch64Inst::LdrTlsdescLo12 { .. }
+            | Aarch64Inst::AddTlsdescLo12 { .. }
+            | Aarch64Inst::Blr { .. }
+            | Aarch64Inst::AdrpGottprel { .. }
+            | Aarch64Inst::LdrGottprelLo12 { .. }
+            | Aarch64Inst::AdrpTlvpPage { .. }
+            | Aarch64Inst::LdrTlvpPageOff { .. }
+            | Aarch64Inst::Add { .. }
+            | Aarch64Inst::Sub { .. }
+            | Aarch64Inst::Mul { .. }
+            | Aarch64Inst::Sdiv { .. }
+            | Aarch64Inst::Udiv { .. }
+            | Aarch64Inst::Msub { .. }
+            | Aarch64Inst::Neg { .. }
+            | Aarch64Inst::And { .. }
+            | Aarch64Inst::Orr { .. }
+            | Aarch64Inst::Eor { .. }
+            | Aarch64Inst::Mvn { .. }
+            | Aarch64Inst::Lsl { .. }
+            | Aarch64Inst::Lsr { .. }
+            | Aarch64Inst::Asr { .. }
+            | Aarch64Inst::Rev { .. }
+            | Aarch64Inst::Rev16 { .. }
+            | Aarch64Inst::Rbit { .. }
+            | Aarch64Inst::Clz { .. }
+            | Aarch64Inst::Cmp { .. }
+            | Aarch64Inst::Cset { .. }
+            | Aarch64Inst::Csel { .. }
+            | Aarch64Inst::Sxtb { .. }
+            | Aarch64Inst::Sxth { .. }
+            | Aarch64Inst::Sxtw { .. }
+            | Aarch64Inst::Uxtb { .. }
+            | Aarch64Inst::Uxth { .. }
+            | Aarch64Inst::B { .. }
+            | Aarch64Inst::BrReg { .. }
+            | Aarch64Inst::BCond { .. }
+            | Aarch64Inst::Cbnz { .. }
+            | Aarch64Inst::Bl { .. }
+            | Aarch64Inst::Ret
+            | Aarch64Inst::Hint(_)
+            | Aarch64Inst::Brk { .. }
+            | Aarch64Inst::FmovReg { .. }
+            | Aarch64Inst::FmovFromGp { .. }
+            | Aarch64Inst::InsGpToVecD { .. }
+            | Aarch64Inst::UmovVecDToGp { .. }
+            | Aarch64Inst::FmovToGp { .. }
+            | Aarch64Inst::LdrFp { .. }
+            | Aarch64Inst::LdrFpSymOffset { .. }
+            | Aarch64Inst::StrFp { .. }
+            | Aarch64Inst::StpFp { .. }
+            | Aarch64Inst::LdpFp { .. }
+            | Aarch64Inst::Fadd { .. }
+            | Aarch64Inst::Fsub { .. }
+            | Aarch64Inst::Fmul { .. }
+            | Aarch64Inst::Fdiv { .. }
+            | Aarch64Inst::Fminnm { .. }
+            | Aarch64Inst::Fmaxnm { .. }
+            | Aarch64Inst::Fmadd { .. }
+            | Aarch64Inst::Fneg { .. }
+            | Aarch64Inst::Fabs { .. }
+            | Aarch64Inst::Fsqrt { .. }
+            | Aarch64Inst::Frint { .. }
+            | Aarch64Inst::Fcmp { .. }
+            | Aarch64Inst::FcmpZero { .. }
+            | Aarch64Inst::Scvtf { .. }
+            | Aarch64Inst::Ucvtf { .. }
+            | Aarch64Inst::Fcvtzs { .. }
+            | Aarch64Inst::Fcvtas { .. }
+            | Aarch64Inst::Fcvtzu { .. }
+            | Aarch64Inst::Fcvt { .. }
+            | Aarch64Inst::Neon { .. }
+            | Aarch64Inst::NeonTbl { .. }
+            | Aarch64Inst::NeonDupGp { .. }
+            | Aarch64Inst::NeonDupLane { .. }
+            | Aarch64Inst::Cnt { .. }
+            | Aarch64Inst::Addv { .. }
+            | Aarch64Inst::Ldar { .. }
+            | Aarch64Inst::Stlr { .. }
+            | Aarch64Inst::Ldxr { .. }
+            | Aarch64Inst::Stxr { .. }
+            | Aarch64Inst::Dmb { .. }
+            | Aarch64Inst::Adds { .. }
+            | Aarch64Inst::Adc { .. }
+            | Aarch64Inst::Subs { .. }
+            | Aarch64Inst::Sbc { .. }
+            | Aarch64Inst::Umulh { .. } => EncodedLen::Exact(4),
+        }
+    }
+
+    /// Number of 4-byte instructions [`Self::emit_mov_imm`] emits for `(sz, v)`.
+    fn mov_imm_insn_count(sz: u32, v: u64) -> u32 {
+        Self::plan_mov_imm(sz, v).insn_count()
     }
 }
 
@@ -1482,9 +1755,11 @@ impl EmitAsm for Aarch64Inst {
             }
 
             // Floating-Point
-            Aarch64Inst::FmovReg { size, src, dst } => Self::emit_fmov_reg(size, src, dst, out),
+            Aarch64Inst::FmovReg { size, src, dst } => {
+                Self::emit_fmov_reg(size, src, dst, target, out)
+            }
             Aarch64Inst::FmovFromGp { size, src, dst } => {
-                Self::emit_fmov_from_gp(size, src, dst, out)
+                Self::emit_fmov_from_gp(size, src, dst, target, out)
             }
             Aarch64Inst::InsGpToVecD { lane, src, dst } => {
                 let _ = writeln!(
@@ -1505,15 +1780,17 @@ impl EmitAsm for Aarch64Inst {
                 );
             }
 
-            Aarch64Inst::FmovToGp { size, src, dst } => Self::emit_fmov_to_gp(size, src, dst, out),
+            Aarch64Inst::FmovToGp { size, src, dst } => {
+                Self::emit_fmov_to_gp(size, src, dst, target, out)
+            }
             Aarch64Inst::LdrFp { size, addr, dst } => Self::emit_ldr_fp(size, addr, dst, out),
             Aarch64Inst::StrFp { size, src, addr } => {
                 let name = match size {
-                    FpSize::Half => src.name_h(),
-                    FpSize::Single => src.name_s(),
-                    FpSize::Double => src.name_d(),
-                    FpSize::Quad => src.name_q(),
-                    FpSize::Extended => unreachable!("x87 extended not available on AArch64"),
+                    FpFormat::Binary16 => src.name_h(),
+                    FpFormat::Binary32 => src.name_s(),
+                    FpFormat::Binary64 => src.name_d(),
+                    FpFormat::Binary128 => src.name_q(),
+                    FpFormat::X87Extended => unreachable!("x87 extended not available on AArch64"),
                 };
                 let _ = writeln!(out, "    str {}, {}", name, addr.format());
             }
@@ -1525,11 +1802,11 @@ impl EmitAsm for Aarch64Inst {
                 addr,
             } => {
                 let (name1, name2) = match size {
-                    FpSize::Half => (src1.name_h(), src2.name_h()),
-                    FpSize::Single => (src1.name_s(), src2.name_s()),
-                    FpSize::Double => (src1.name_d(), src2.name_d()),
-                    FpSize::Quad => (src1.name_q(), src2.name_q()),
-                    FpSize::Extended => unreachable!("x87 extended not available on AArch64"),
+                    FpFormat::Binary16 => (src1.name_h(), src2.name_h()),
+                    FpFormat::Binary32 => (src1.name_s(), src2.name_s()),
+                    FpFormat::Binary64 => (src1.name_d(), src2.name_d()),
+                    FpFormat::Binary128 => (src1.name_q(), src2.name_q()),
+                    FpFormat::X87Extended => unreachable!("x87 extended not available on AArch64"),
                 };
                 let _ = writeln!(out, "    stp {}, {}, {}", name1, name2, addr.format());
             }
@@ -1541,11 +1818,11 @@ impl EmitAsm for Aarch64Inst {
                 dst2,
             } => {
                 let (name1, name2) = match size {
-                    FpSize::Half => (dst1.name_h(), dst2.name_h()),
-                    FpSize::Single => (dst1.name_s(), dst2.name_s()),
-                    FpSize::Double => (dst1.name_d(), dst2.name_d()),
-                    FpSize::Quad => (dst1.name_q(), dst2.name_q()),
-                    FpSize::Extended => unreachable!("x87 extended not available on AArch64"),
+                    FpFormat::Binary16 => (dst1.name_h(), dst2.name_h()),
+                    FpFormat::Binary32 => (dst1.name_s(), dst2.name_s()),
+                    FpFormat::Binary64 => (dst1.name_d(), dst2.name_d()),
+                    FpFormat::Binary128 => (dst1.name_q(), dst2.name_q()),
+                    FpFormat::X87Extended => unreachable!("x87 extended not available on AArch64"),
                 };
                 let _ = writeln!(out, "    ldp {}, {}, {}", name1, name2, addr.format());
             }
@@ -1954,7 +2231,7 @@ impl Aarch64Inst {
     }
 
     /// `op dst, src1, src2` on the floating-point registers.
-    fn emit_fp3(op: &str, size: &FpSize, src1: &VReg, src2: &VReg, dst: &VReg, out: &mut String) {
+    fn emit_fp3(op: &str, size: &FpFormat, src1: &VReg, src2: &VReg, dst: &VReg, out: &mut String) {
         let _ = writeln!(
             out,
             "    {op} {}, {}, {}",
@@ -1968,7 +2245,7 @@ impl Aarch64Inst {
     fn emit_int_to_fp(
         op: &str,
         int_size: &OperandSize,
-        fp_size: &FpSize,
+        fp_size: &FpFormat,
         src: &Reg,
         dst: &VReg,
         out: &mut String,
@@ -1981,7 +2258,7 @@ impl Aarch64Inst {
     /// `op gp_dst, fp_src` -- floating-point to integer, truncating.
     fn emit_fp_to_int(
         op: &str,
-        fp_size: &FpSize,
+        fp_size: &FpFormat,
         int_size: &OperandSize,
         src: &VReg,
         dst: &Reg,
@@ -2008,73 +2285,116 @@ impl Aarch64Inst {
         }
     }
 
-    /// Materialise an immediate into a register.
+    /// Pick the shortest AArch64 immediate-materialization sequence:
+    /// `mov #0`, single `movz`, single `movn`, single `orr` bitmask immediate,
+    /// or the shorter of a `movz`+`movk` / `movn`+`movk` chain (BECORE-13).
     ///
-    /// AArch64's MOV immediate encodes only a limited set of values; anything
-    /// else is built 16 bits at a time with MOVZ followed by MOVK.
-    fn emit_mov_imm(sz: u32, v: u64, dst: &Reg, out: &mut String) {
-        if v == 0 {
-            let _ = writeln!(out, "    mov {}, #0", dst.name_for_size(sz));
-        } else if sz == 32 {
-            Self::emit_mov_imm32(v as u32, dst, out);
-        } else {
-            Self::emit_mov_imm64(v, dst, out);
+    /// Shared by [`Self::mov_imm_insn_count`] and [`Self::emit_mov_imm`] so
+    /// branch relaxation sizing and assembly emission cannot diverge.
+    fn plan_mov_imm(sz: u32, v: u64) -> MovImmPlan {
+        let is32 = sz <= 32;
+        let masked = if is32 { v as u32 as u64 } else { v };
+        if masked == 0 {
+            return MovImmPlan::Zero;
         }
-    }
-
-    /// A 32-bit immediate: at most one MOVZ and one MOVK.
-    fn emit_mov_imm32(v: u32, dst: &Reg, out: &mut String) {
-        let lo = (v & 0xFFFF) as u16;
-        let hi = ((v >> 16) & 0xFFFF) as u16;
-        if hi == 0 {
-            let _ = writeln!(out, "    movz {}, #{}", dst.name_for_size(32), lo);
-        } else if lo == 0 {
-            let _ = writeln!(out, "    movz {}, #{}, lsl #16", dst.name_for_size(32), hi);
-        } else {
-            let _ = writeln!(out, "    movz {}, #{}", dst.name_for_size(32), lo);
-            let _ = writeln!(out, "    movk {}, #{}, lsl #16", dst.name_for_size(32), hi);
-        }
-    }
-
-    /// A 64-bit immediate: a MOVZ for the first non-zero halfword, then a MOVK
-    /// for each remaining one.
-    fn emit_mov_imm64(v: u64, dst: &Reg, out: &mut String) {
+        let halfwords = if is32 { 2 } else { 4 };
         let parts = [
-            (v & 0xFFFF) as u16,
-            ((v >> 16) & 0xFFFF) as u16,
-            ((v >> 32) & 0xFFFF) as u16,
-            ((v >> 48) & 0xFFFF) as u16,
+            (masked & 0xFFFF) as u16,
+            ((masked >> 16) & 0xFFFF) as u16,
+            ((masked >> 32) & 0xFFFF) as u16,
+            ((masked >> 48) & 0xFFFF) as u16,
         ];
-        let mut first = true;
-        for (i, &part) in parts.iter().enumerate() {
-            if part != 0 || (first && i == 3) {
-                let shift = i * 16;
-                if first {
-                    if shift == 0 {
-                        let _ = writeln!(out, "    movz {}, #{}", dst.name_for_size(64), part);
-                    } else {
-                        let _ = writeln!(
-                            out,
-                            "    movz {}, #{}, lsl #{}",
-                            dst.name_for_size(64),
-                            part,
-                            shift
-                        );
-                    }
-                    first = false;
+        let active = &parts[..halfwords];
+        let non_zero = active.iter().filter(|&&p| p != 0).count();
+        let non_ones = active.iter().filter(|&&p| p != 0xFFFF).count();
+
+        // 1. Single `movz` (one non-zero 16-bit chunk).
+        if non_zero == 1 {
+            let idx = active.iter().position(|&p| p != 0).unwrap();
+            return MovImmPlan::MovZ(active[idx], (idx * 16) as u8);
+        }
+        // 2. Single `movn` (all-ones or one non-0xFFFF 16-bit chunk, e.g. -1, -4096).
+        if non_ones == 0 {
+            return MovImmPlan::MovN(0, 0);
+        }
+        if non_ones == 1 {
+            let idx = active.iter().position(|&p| p != 0xFFFF).unwrap();
+            return MovImmPlan::MovN(!active[idx], (idx * 16) as u8);
+        }
+        // 3. Single `orr dst, xzr/wzr, #imm` bitmask immediate.
+        let width = if is32 { 32 } else { 64 };
+        if super::legalize::is_logical_immediate(masked, width) {
+            return MovImmPlan::Bitmask(masked);
+        }
+        // 4. Shortest multi-instruction chain: `movn`+`movk` if fewer non-0xFFFF
+        // halfwords than non-zero halfwords, otherwise `movz`+`movk`.
+        let use_movn = non_ones < non_zero;
+        let skip = if use_movn { 0xFFFF } else { 0x0000 };
+        let mut first: Option<(u16, u8)> = None;
+        let mut movks = [(0u16, 0u8); 3];
+        let mut movk_len = 0usize;
+        for (i, &part) in active.iter().enumerate() {
+            if part != skip {
+                let shift = (i * 16) as u8;
+                if first.is_none() {
+                    let imm = if use_movn { !part } else { part };
+                    first = Some((imm, shift));
                 } else {
-                    let _ = writeln!(
-                        out,
-                        "    movk {}, #{}, lsl #{}",
-                        dst.name_for_size(64),
-                        part,
-                        shift
-                    );
+                    movks[movk_len] = (part, shift);
+                    movk_len += 1;
                 }
             }
         }
-        if first {
-            let _ = writeln!(out, "    movz {}, #0", dst.name_for_size(64));
+        let (first_imm, first_shift) = first.unwrap_or((0, 0));
+        MovImmPlan::Chain {
+            use_movn,
+            first_imm,
+            first_shift,
+            movks,
+            movk_len,
+        }
+    }
+
+    /// Materialise an immediate into a register using [`Self::plan_mov_imm`].
+    fn emit_mov_imm(sz: u32, v: u64, dst: &Reg, out: &mut String) {
+        let reg = dst.name_for_size(sz);
+        match Self::plan_mov_imm(sz, v) {
+            MovImmPlan::Zero => {
+                let _ = writeln!(out, "    mov {reg}, #0");
+            }
+            MovImmPlan::MovZ(imm, 0) => {
+                let _ = writeln!(out, "    movz {reg}, #{imm}");
+            }
+            MovImmPlan::MovZ(imm, shift) => {
+                let _ = writeln!(out, "    movz {reg}, #{imm}, lsl #{shift}");
+            }
+            MovImmPlan::MovN(imm, 0) => {
+                let _ = writeln!(out, "    movn {reg}, #{imm}");
+            }
+            MovImmPlan::MovN(imm, shift) => {
+                let _ = writeln!(out, "    movn {reg}, #{imm}, lsl #{shift}");
+            }
+            MovImmPlan::Bitmask(imm) => {
+                let zero_reg = if sz <= 32 { "wzr" } else { "xzr" };
+                let _ = writeln!(out, "    orr {reg}, {zero_reg}, #{imm:#x}");
+            }
+            MovImmPlan::Chain {
+                use_movn,
+                first_imm,
+                first_shift,
+                movks,
+                movk_len,
+            } => {
+                let mnem = if use_movn { "movn" } else { "movz" };
+                if first_shift == 0 {
+                    let _ = writeln!(out, "    {mnem} {reg}, #{first_imm}");
+                } else {
+                    let _ = writeln!(out, "    {mnem} {reg}, #{first_imm}, lsl #{first_shift}");
+                }
+                for &(imm, shift) in &movks[..movk_len] {
+                    let _ = writeln!(out, "    movk {reg}, #{imm}, lsl #{shift}");
+                }
+            }
         }
     }
 
@@ -2261,73 +2581,96 @@ impl Aarch64Inst {
     }
 
     // Floating-Point
-    fn emit_fmov_reg(size: &FpSize, src: &VReg, dst: &VReg, out: &mut String) {
+    fn emit_fmov_reg(size: &FpFormat, src: &VReg, dst: &VReg, target: &Target, out: &mut String) {
         // `fmov` has no 128-bit form. A whole-register copy is the
         // vector move, which is what gcc emits for `long double`.
-        if *size == FpSize::Quad {
+        if *size == FpFormat::Binary128 {
             let _ = writeln!(out, "    mov {}.16b, {}.16b", dst.name_v(), src.name_v());
             return;
         }
+        // `fmov hD, hS` requires FEAT_FP16; `mov hD, vS.h[0]` is ARMv8.0.
+        if *size == FpFormat::Binary16 && !target.aarch64_isa.fp16 {
+            let _ = writeln!(out, "    mov {}, {}.h[0]", dst.name_h(), src.name_v());
+            return;
+        }
         let name = match size {
-            FpSize::Half => (src.name_h(), dst.name_h()),
-            FpSize::Single => (src.name_s(), dst.name_s()),
-            FpSize::Double => (src.name_d(), dst.name_d()),
-            FpSize::Quad => unreachable!("handled above"),
-            FpSize::Extended => unreachable!("x87 extended not available on AArch64"),
+            FpFormat::Binary16 => (src.name_h(), dst.name_h()),
+            FpFormat::Binary32 => (src.name_s(), dst.name_s()),
+            FpFormat::Binary64 => (src.name_d(), dst.name_d()),
+            FpFormat::Binary128 => unreachable!("handled above"),
+            FpFormat::X87Extended => unreachable!("x87 extended not available on AArch64"),
         };
         let _ = writeln!(out, "    fmov {}, {}", name.1, name.0);
     }
 
-    fn emit_fmov_from_gp(size: &FpSize, src: &Reg, dst: &VReg, out: &mut String) {
+    fn emit_fmov_from_gp(
+        size: &FpFormat,
+        src: &Reg,
+        dst: &VReg,
+        target: &Target,
+        out: &mut String,
+    ) {
+        // `fmov hD, wS` requires FEAT_FP16; `fmov sD, wS` is ARMv8.0 and places
+        // the low 16 bits into `hD`.
+        if *size == FpFormat::Binary16 && !target.aarch64_isa.fp16 {
+            let _ = writeln!(out, "    fmov {}, {}", dst.name_s(), src.name32());
+            return;
+        }
         let fp_name = match size {
-            FpSize::Half => dst.name_h(),
-            FpSize::Single => dst.name_s(),
-            FpSize::Double => dst.name_d(),
-            FpSize::Quad => dst.name_q(),
-            FpSize::Extended => unreachable!("x87 extended not available on AArch64"),
+            FpFormat::Binary16 => dst.name_h(),
+            FpFormat::Binary32 => dst.name_s(),
+            FpFormat::Binary64 => dst.name_d(),
+            FpFormat::Binary128 => dst.name_q(),
+            FpFormat::X87Extended => unreachable!("x87 extended not available on AArch64"),
         };
         let gp_name = match size {
-            FpSize::Half => src.name32(), // half is moved via 32-bit GP
-            FpSize::Single => src.name32(),
-            FpSize::Double => src.name64(),
-            FpSize::Quad => unreachable!("a binary128 value does not fit one X register"),
-            FpSize::Extended => unreachable!("x87 extended not available on AArch64"),
+            FpFormat::Binary16 => src.name32(), // half is moved via 32-bit GP
+            FpFormat::Binary32 => src.name32(),
+            FpFormat::Binary64 => src.name64(),
+            FpFormat::Binary128 => unreachable!("a binary128 value does not fit one X register"),
+            FpFormat::X87Extended => unreachable!("x87 extended not available on AArch64"),
         };
         let _ = writeln!(out, "    fmov {}, {}", fp_name, gp_name);
     }
 
-    fn emit_fmov_to_gp(size: &FpSize, src: &VReg, dst: &Reg, out: &mut String) {
+    fn emit_fmov_to_gp(size: &FpFormat, src: &VReg, dst: &Reg, target: &Target, out: &mut String) {
+        // `fmov wD, hS` requires FEAT_FP16; `umov wD, vS.h[0]` is ARMv8.0 and
+        // zero-extends the low 16-bit lane cleanly.
+        if *size == FpFormat::Binary16 && !target.aarch64_isa.fp16 {
+            let _ = writeln!(out, "    umov {}, {}.h[0]", dst.name32(), src.name_v());
+            return;
+        }
         let fp_name = match size {
-            FpSize::Half => src.name_h(),
-            FpSize::Single => src.name_s(),
-            FpSize::Double => src.name_d(),
-            FpSize::Quad => unreachable!("a binary128 value does not fit one X register"),
-            FpSize::Extended => unreachable!("x87 extended not available on AArch64"),
+            FpFormat::Binary16 => src.name_h(),
+            FpFormat::Binary32 => src.name_s(),
+            FpFormat::Binary64 => src.name_d(),
+            FpFormat::Binary128 => unreachable!("a binary128 value does not fit one X register"),
+            FpFormat::X87Extended => unreachable!("x87 extended not available on AArch64"),
         };
         let gp_name = match size {
-            FpSize::Half => dst.name32(), // half is moved via 32-bit GP
-            FpSize::Single => dst.name32(),
-            FpSize::Double => dst.name64(),
-            FpSize::Quad => unreachable!("a binary128 value does not fit one X register"),
-            FpSize::Extended => unreachable!("x87 extended not available on AArch64"),
+            FpFormat::Binary16 => dst.name32(), // half is moved via 32-bit GP
+            FpFormat::Binary32 => dst.name32(),
+            FpFormat::Binary64 => dst.name64(),
+            FpFormat::Binary128 => unreachable!("a binary128 value does not fit one X register"),
+            FpFormat::X87Extended => unreachable!("x87 extended not available on AArch64"),
         };
         let _ = writeln!(out, "    fmov {}, {}", gp_name, fp_name);
     }
 
-    fn emit_ldr_fp(size: &FpSize, addr: &MemAddr, dst: &VReg, out: &mut String) {
+    fn emit_ldr_fp(size: &FpFormat, addr: &MemAddr, dst: &VReg, out: &mut String) {
         let name = match size {
-            FpSize::Half => dst.name_h(),
-            FpSize::Single => dst.name_s(),
-            FpSize::Double => dst.name_d(),
+            FpFormat::Binary16 => dst.name_h(),
+            FpFormat::Binary32 => dst.name_s(),
+            FpFormat::Binary64 => dst.name_d(),
             // AAPCS64 keeps binary128 in a whole Q register.
-            FpSize::Quad => dst.name_q(),
-            FpSize::Extended => unreachable!("x87 extended not available on AArch64"),
+            FpFormat::Binary128 => dst.name_q(),
+            FpFormat::X87Extended => unreachable!("x87 extended not available on AArch64"),
         };
         let _ = writeln!(out, "    ldr {}, {}", name, addr.format());
     }
 
     fn emit_ldr_fp_sym_offset(
-        size: &FpSize,
+        size: &FpFormat,
         sym: &Symbol,
         base: &Reg,
         dst: &VReg,
@@ -2336,11 +2679,11 @@ impl Aarch64Inst {
     ) {
         let sym_name = sym.format_for_target(target);
         let fp_name = match size {
-            FpSize::Half => dst.name_h(),
-            FpSize::Single => dst.name_s(),
-            FpSize::Double => dst.name_d(),
-            FpSize::Quad => dst.name_q(),
-            FpSize::Extended => unreachable!("x87 extended not available on AArch64"),
+            FpFormat::Binary16 => dst.name_h(),
+            FpFormat::Binary32 => dst.name_s(),
+            FpFormat::Binary64 => dst.name_d(),
+            FpFormat::Binary128 => dst.name_q(),
+            FpFormat::X87Extended => unreachable!("x87 extended not available on AArch64"),
         };
         match target.os {
             Os::MacOS => {
@@ -2443,14 +2786,14 @@ fn exclusive_width_suffix(size: &OperandSize) -> &'static str {
     }
 }
 
-/// Helper to convert FpSize to bits
-fn size_bits(size: FpSize) -> u32 {
+/// Helper to convert FpFormat to bits
+fn size_bits(size: FpFormat) -> u32 {
     match size {
-        FpSize::Half => 16,
-        FpSize::Single => 32,
-        FpSize::Double => 64,
-        FpSize::Quad => 128,
-        FpSize::Extended => 80, // x87 not used on AArch64, but provide size
+        FpFormat::Binary16 => 16,
+        FpFormat::Binary32 => 32,
+        FpFormat::Binary64 => 64,
+        FpFormat::Binary128 => 128,
+        FpFormat::X87Extended => 80, // x87 not used on AArch64, but provide size
     }
 }
 
@@ -2503,7 +2846,7 @@ mod tests {
         ] {
             let inst = Aarch64Inst::Frint {
                 how,
-                size: FpSize::Double,
+                size: FpFormat::Binary64,
                 src: VReg::V2,
                 dst: VReg::V1,
             };
@@ -2511,33 +2854,33 @@ mod tests {
         }
         let inst = Aarch64Inst::Frint {
             how: Floor,
-            size: FpSize::Single,
+            size: FpFormat::Binary32,
             src: VReg::V2,
             dst: VReg::V1,
         };
         assert_eq!(emitted(inst), "frintm s1, s2");
         let inst = Aarch64Inst::Fsqrt {
-            size: FpSize::Single,
+            size: FpFormat::Binary32,
             src: VReg::V0,
             dst: VReg::V3,
         };
         assert_eq!(emitted(inst), "fsqrt s3, s0");
         let inst = Aarch64Inst::Fminnm {
-            size: FpSize::Double,
+            size: FpFormat::Binary64,
             src1: VReg::V1,
             src2: VReg::V2,
             dst: VReg::V0,
         };
         assert_eq!(emitted(inst), "fminnm d0, d1, d2");
         let inst = Aarch64Inst::Fmaxnm {
-            size: FpSize::Single,
+            size: FpFormat::Binary32,
             src1: VReg::V1,
             src2: VReg::V2,
             dst: VReg::V0,
         };
         assert_eq!(emitted(inst), "fmaxnm s0, s1, s2");
         let inst = Aarch64Inst::Fmadd {
-            size: FpSize::Double,
+            size: FpFormat::Binary64,
             src1: VReg::V17,
             src2: VReg::V18,
             addend: VReg::V16,
@@ -2558,6 +2901,52 @@ mod tests {
         };
         inst.emit(&target, &mut out);
         assert_eq!(out.trim(), "movz w0, #42");
+
+        // BECORE-13: negative constants use `movn` (1 insn) and logical
+        // bitmask immediates use `orr` (1 insn), matching `encoded_len`.
+        for (size, imm, expected) in [
+            (OperandSize::B64, -1i64, "movn x0, #0"),
+            (OperandSize::B32, -1i64, "movn w0, #0"),
+            (OperandSize::B64, -4096i64, "movn x0, #4095"),
+            (
+                OperandSize::B64,
+                0x5555_5555_5555_5555u64 as i64,
+                "orr x0, xzr, #0x5555555555555555",
+            ),
+        ] {
+            let mut s = String::new();
+            let insn = Aarch64Inst::Mov {
+                size,
+                src: GpOperand::Imm(imm),
+                dst: Reg::X0,
+            };
+            insn.emit(&target, &mut s);
+            assert_eq!(s.trim(), expected);
+            assert_eq!(
+                insn.encoded_len(&target),
+                crate::arch::lir::EncodedLen::Exact(4)
+            );
+        }
+
+        // Narrow `B8`/`B16` immediate moves clamp to 32-bit registers in `emit_mov`,
+        // so `encoded_len` must agree with the emitted instruction count.
+        for size in [OperandSize::B8, OperandSize::B16] {
+            for imm in [0x1234_5678_9abc_def0u64 as i64, -1i64, 0x00ff_00ff] {
+                let mut s = String::new();
+                let insn = Aarch64Inst::Mov {
+                    size,
+                    src: GpOperand::Imm(imm),
+                    dst: Reg::X0,
+                };
+                insn.emit(&target, &mut s);
+                let emitted_insns = s.lines().filter(|l| !l.trim().is_empty()).count() as u32;
+                assert_eq!(
+                    insn.encoded_len(&target),
+                    crate::arch::lir::EncodedLen::Exact(4 * emitted_insns),
+                    "{size:?} imm={imm:#x} emitted:\n{s}"
+                );
+            }
+        }
     }
 
     #[test]
@@ -2714,7 +3103,7 @@ mod tests {
 
         let mut out = String::new();
         let inst = Aarch64Inst::Fadd {
-            size: FpSize::Double,
+            size: FpFormat::Binary64,
             src1: VReg::V0,
             src2: VReg::V1,
             dst: VReg::V2,
@@ -2725,7 +3114,7 @@ mod tests {
         let mut out = String::new();
         let inst = Aarch64Inst::Scvtf {
             int_size: OperandSize::B32,
-            fp_size: FpSize::Double,
+            fp_size: FpFormat::Binary64,
             src: Reg::X0,
             dst: VReg::V0,
         };

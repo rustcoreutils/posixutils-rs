@@ -180,6 +180,51 @@ impl Outcomes {
         })
     }
 
+    /// The integer comparison opcode true for exactly `self` in `signed`ness,
+    /// or `None` for empty/tautological masks (which fold to constants).
+    pub(crate) fn int_op(self, signed: bool) -> Option<Opcode> {
+        let m = self & Outcomes::ORDERED;
+        Some(match m.0 {
+            // EQ
+            2 => Opcode::SetEq,
+            // LT | GT
+            5 => Opcode::SetNe,
+            // LT
+            1 => {
+                if signed {
+                    Opcode::SetLt
+                } else {
+                    Opcode::SetB
+                }
+            }
+            // LT | EQ
+            3 => {
+                if signed {
+                    Opcode::SetLe
+                } else {
+                    Opcode::SetBe
+                }
+            }
+            // GT
+            4 => {
+                if signed {
+                    Opcode::SetGt
+                } else {
+                    Opcode::SetA
+                }
+            }
+            // GT | EQ
+            6 => {
+                if signed {
+                    Opcode::SetGe
+                } else {
+                    Opcode::SetAe
+                }
+            }
+            _ => return None,
+        })
+    }
+
     /// The one outcome two known values have; `None` is unordered.
     pub(crate) fn of_ordering(ord: Option<Ordering>) -> Outcomes {
         match ord {
@@ -360,11 +405,13 @@ pub(crate) const fn signed_min_at(size: u32) -> i128 {
 ///   representable. The remainder form traps with it, because on x86-64 it is
 ///   the same instruction, computing the same quotient.
 ///
-/// c17 does not assume this undefined behaviour away. Folding either one turns
-/// a program that faults at `-O0` into one that prints an answer at `-O2`, and
-/// the two disagreeing about the same source is worse than either answer.
-/// gcc and clang both fold these, treating the undefined behaviour as licence;
-/// this is a deliberate divergence from both rather than a bug-for-bug match.
+/// Live trapping divisions are not folded to invented results (though an
+/// *unused* division is still `InsnEffect::MayTrap`, not `Observable`, and
+/// may be removed by DCE). Folding a live trap turns a program that faults at
+/// `-O0` into one that prints an answer at `-O2`, and the two disagreeing
+/// about the same source is worse than either answer. gcc and clang both fold
+/// these, treating the undefined behaviour as licence; this is a deliberate
+/// divergence from both rather than a bug-for-bug match.
 ///
 /// The operands are raw: the narrowing this needs is applied here, and
 /// narrowing is idempotent, so a caller that has already read them at their own
@@ -591,8 +638,8 @@ pub(crate) fn eval_fcvtf(
 /// range, and a NaN to 0 ([`FloatVal::to_integer_saturating`], the rule the
 /// front end's folds share). The run-time instruction would answer
 /// differently by target -- x86-64 gives the minimum, aarch64 saturates --
-/// and raise `FE_INVALID`, which the fold drops as gcc's does; DECISIONS.md
-/// records the choice. A signalling NaN folds to 0 like a quiet one: gcc
+/// and raise `FE_INVALID`, which the fold drops as gcc's does. A signalling
+/// NaN folds to 0 like a quiet one: gcc
 /// folds it even under `-fsignaling-nans`.
 ///
 /// `Signbit` folds for every operand, the infinities and NaN included: it

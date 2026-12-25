@@ -77,3 +77,128 @@ fn builtins_overflow_p_with_a_side_effect_is_not_constant() {
         "expression in static assertion is not constant",
     );
 }
+
+/// BUILTIN-1, BUILTIN-2, BECORE-6, BUILTIN-7:
+/// - `_p` forms with 128-bit type argument must NEVER store through arg 3;
+/// - mixed-width / mixed-signedness 128-bit add/sub/mul overflow flags must
+///   match mathematical exactness (and agree with `_Static_assert`);
+/// - bit-field third argument to `_p` forms uses the bit-field's precision.
+#[test]
+fn builtins_overflow_128bit_and_bitfield_matrix() {
+    compile_and_run_everywhere(
+        "overflow_128bit_and_bitfield",
+        r#"
+typedef __int128 i128;
+typedef unsigned __int128 u128;
+
+struct Bits {
+    unsigned u3 : 3;
+    int s4 : 4;
+    unsigned long long w40 : 40;
+    long long sw40 : 40;
+};
+
+/* Compile-time _Static_assert must agree with runtime below. */
+_Static_assert(!__builtin_add_overflow_p((signed char)1, (i128)-1, (u128)0), "1+(-1)->u128");
+_Static_assert(__builtin_add_overflow_p((i128)-1, 0L, (u128)0), "-1+0->u128");
+_Static_assert(!__builtin_mul_overflow_p((i128)-1, (i128)-1, (u128)0), "(-1)*(-1)->u128");
+_Static_assert(__builtin_add_overflow_p((u128)-1, 0, (i128)0), "u128max+0->i128");
+_Static_assert(__builtin_sub_overflow_p((u128)-1, (long)-1, (u128)0), "u128max-(-1)->u128");
+
+int main(void) {
+    /* BUILTIN-1: _p forms with 128-bit type arg must NOT dereference/store. */
+    volatile i128 va = 1, vb = 2;
+    if (__builtin_add_overflow_p(va, vb, (i128)0) != 0) return 1;
+    volatile unsigned long ul1 = 10, ul2 = 20;
+    if (__builtin_mul_overflow_p(ul1, ul2, (i128)0) != 0) return 2;
+    u128 sentinel = 0x123456789ABCDEF0ULL;
+    if (__builtin_add_overflow_p(va, vb, (i128)(unsigned long)&sentinel) != 0) return 3;
+    if (sentinel != 0x123456789ABCDEF0ULL) return 4;
+
+    /* BUILTIN-2 + BECORE-6: mixed-sign & 128-bit exact overflow checks. */
+    {
+        volatile signed char a = 1;
+        volatile i128 b = -1;
+        u128 r = 99;
+        if (__builtin_add_overflow(a, b, &r) != 0 || r != 0) return 10;
+    }
+    {
+        volatile i128 a = -1;
+        volatile long b = 0;
+        u128 r = 99;
+        if (__builtin_add_overflow(a, b, &r) != 1 || r != (u128)-1) return 11;
+    }
+    {
+        volatile i128 a = -1, b = -1;
+        u128 r = 99;
+        if (__builtin_mul_overflow(a, b, &r) != 0 || r != 1) return 12;
+    }
+    {
+        volatile u128 a = ~(u128)0;
+        volatile int b = 0;
+        i128 r = 99;
+        if (__builtin_add_overflow(a, b, &r) != 1 || r != -1) return 13;
+    }
+    {
+        volatile signed char a = -128;
+        volatile i128 b = (i128)1 << 126;
+        long long r = 99;
+        if (__builtin_mul_overflow(a, b, &r) != 1 || r != 0) return 14;
+    }
+    {
+        volatile u128 a = ~(u128)0, b = ~(u128)0;
+        short r = 99;
+        if (__builtin_add_overflow(a, b, &r) != 1 || r != -2) return 15;
+    }
+    {
+        /* BECORE-6 cases */
+        volatile long a = 0;
+        volatile u128 b = ~(u128)0;
+        int ir = 0;
+        long lr = 0;
+        u128 ur = 0;
+        if (__builtin_add_overflow(a, b, &ir) != 1 || ir != -1) return 16;
+        if (__builtin_add_overflow(a, b, &lr) != 1 || lr != -1) return 17;
+        volatile long neg1 = -1;
+        if (__builtin_sub_overflow(b, neg1, &ur) != 1 || ur != 0) return 18;
+    }
+    {
+        /* Signed i128::MIN exact boundary */
+        volatile i128 min128 = -((i128)1 << 126) - ((i128)1 << 126);
+        volatile i128 neg1 = -1;
+        volatile i128 pos1 = 1;
+        i128 ir = 0;
+        u128 ur = 0;
+        if (__builtin_mul_overflow(min128, pos1, &ir) != 0 || ir != min128) return 19;
+        if (__builtin_mul_overflow(min128, neg1, &ir) != 1) return 20;
+        if (__builtin_mul_overflow(min128, neg1, &ur) != 0 || ur != ((u128)1 << 127)) return 21;
+        if (__builtin_sub_overflow((i128)0, min128, &ur) != 0 || ur != ((u128)1 << 127)) return 22;
+        if (__builtin_sub_overflow((i128)0, min128, &ir) != 1) return 23;
+        /* Large 64x64->128 boundary */
+        volatile u128 big = ((u128)1 << 64);
+        if (__builtin_mul_overflow(big, big, &ur) != 1 || ur != 0) return 24;
+        volatile u128 almost = ((u128)1 << 64) - 1;
+        if (__builtin_mul_overflow(almost, almost, &ur) != 0) return 25;
+        if (__builtin_mul_overflow(almost, almost, &ir) != 1) return 26;
+    }
+
+    /* BUILTIN-7: bit-field third argument uses bit-field precision. */
+    struct Bits bf = { 0, 0, 0, 0 };
+    volatile int four = 4, three = 3, neg4 = -4, neg5 = -5;
+    if (__builtin_add_overflow_p(four, four, bf.u3) != 1) return 30;
+    if (__builtin_add_overflow_p(four, three, bf.u3) != 0) return 31;
+    if (__builtin_add_overflow_p(four, four, bf.s4) != 1) return 32;
+    if (__builtin_add_overflow_p(four, three, bf.s4) != 0) return 33;
+    if (__builtin_add_overflow_p(neg4, neg4, bf.s4) != 0) return 34;
+    if (__builtin_add_overflow_p(neg4, neg5, bf.s4) != 1) return 35;
+    volatile long long half40 = 1LL << 39;
+    if (__builtin_mul_overflow_p(half40, 2, bf.w40) != 1) return 36;
+    if (__builtin_mul_overflow_p(half40 - 1, 2, bf.w40) != 0) return 37;
+    if (__builtin_mul_overflow_p(half40, 1, bf.sw40) != 1) return 38;
+    if (__builtin_mul_overflow_p(-half40, 1, bf.sw40) != 0) return 39;
+
+    return 0;
+}
+"#,
+    );
+}

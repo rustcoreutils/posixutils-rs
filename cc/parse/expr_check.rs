@@ -45,17 +45,20 @@ pub(crate) fn register_address_refusal(
     symbols: &SymbolTable,
     operand: &Expr,
 ) -> Option<(SymbolId, &'static str)> {
-    let is_array = |e: &Expr| e.typ.is_some_and(|t| types.kind(t) == TypeKind::Array);
+    let is_array_or_vector = |e: &Expr| {
+        e.typ
+            .is_some_and(|t| matches!(types.kind(t), TypeKind::Array | TypeKind::Vector))
+    };
     let mut root = operand;
     loop {
         root = match &root.kind {
             ExprKind::Member { expr, .. } => expr,
-            ExprKind::Index { array, .. } if is_array(array) => array,
-            ExprKind::Index { index, .. } if is_array(index) => index,
+            ExprKind::Index { array, .. } if is_array_or_vector(array) => array,
+            ExprKind::Index { index, .. } if is_array_or_vector(index) => index,
             _ => break,
         };
     }
-    let symbol_id = register_variable(types, symbols, root)?;
+    let symbol_id = register_variable(symbols, root)?;
     let msg = if symbols.get(symbol_id).global_register().is_some() {
         "address of global register variable '{0}' requested"
     } else {
@@ -65,13 +68,15 @@ pub(crate) fn register_address_refusal(
 }
 
 /// The `register` variable `expr` names, if it names one.
-fn register_variable(types: &TypeTable, symbols: &SymbolTable, expr: &Expr) -> Option<SymbolId> {
+fn register_variable(symbols: &SymbolTable, expr: &Expr) -> Option<SymbolId> {
     let ExprKind::Ident(symbol_id) = &expr.kind else {
         return None;
     };
     let sym = symbols.get(*symbol_id);
     let register = matches!(sym.kind, SymbolKind::Variable | SymbolKind::Parameter)
-        && types.modifiers(sym.typ).contains(TypeModifiers::REGISTER);
+        && sym
+            .storage_class
+            .contains(crate::types::StorageClass::REGISTER);
     register.then_some(*symbol_id)
 }
 
@@ -146,7 +151,9 @@ impl Parser<'_> {
         // identifier list -- neither of which C17 6.5.2.2p1 permits a check
         // against -- or an undeclared callee, which already produced its own
         // diagnostic and carries a dummy `int` type.
-        let ft = self.types.get(func_type);
+        let Some(ft) = self.types.fn_type(func_type) else {
+            return true;
+        };
         let Some(params) = ft.params.as_ref() else {
             return true;
         };
@@ -222,7 +229,7 @@ impl Parser<'_> {
         let Some(func_type) = func_type else {
             return sound;
         };
-        let Some(params) = self.types.get(func_type).params.clone() else {
+        let Some(params) = self.types.fn_type(func_type).and_then(|f| f.params.clone()) else {
             return sound;
         };
         for (i, (arg, &param)) in args.iter().zip(params.iter()).enumerate() {
@@ -407,7 +414,12 @@ impl Parser<'_> {
         let (Some(b), Some(i)) = (base.typ, index.typ) else {
             return;
         };
-        let points = |t: TypeId| matches!(self.types.kind(t), TypeKind::Pointer | TypeKind::Array);
+        let points = |t: TypeId| {
+            matches!(
+                self.types.kind(t),
+                TypeKind::Pointer | TypeKind::Array | TypeKind::Vector
+            )
+        };
         let integral = |t: TypeId| self.types.is_integer(t);
         // Symmetric, because `a[i]` is defined as `*(a + i)`: `0[arr]` is
         // legal C. But exactly one side may be the pointer -- `p[q]` with two
@@ -980,7 +992,7 @@ impl Parser<'_> {
         // 6.7.9p14/p15: an array may be initialized by a string literal, with
         // or without braces, but only one whose element type it matches. Any
         // other array needs a list. A vector takes a vector value.
-        if self.types.kind(target) == TypeKind::Array && !self.types.is_vector(target) {
+        if self.types.kind(target) == TypeKind::Array {
             // A compound literal of the same array type initializes an array,
             // which gcc accepts and `ast_init_to_ir` already lowers -- only
             // this check stood in the way, having been written when a string
@@ -1069,7 +1081,7 @@ impl Parser<'_> {
     /// terminating null then has no room, and is dropped -- but may not
     /// overrun it. gcc warns and truncates, and so does c17.
     fn check_string_fits_array(&self, target: TypeId, init: &Expr) {
-        let Some(capacity) = self.types.array_extent(target).known().filter(|&n| n > 0) else {
+        let Some(capacity) = self.types.array_extent(target).known() else {
             return;
         };
         let units = match &init.kind {
@@ -1078,7 +1090,7 @@ impl Parser<'_> {
             ExprKind::Utf16StringLit(units) => units.len(),
             _ => return,
         };
-        if units > capacity {
+        if (units as u64) > capacity.get() {
             let elem = self.types.base_type(target).unwrap_or(self.types.char_id);
             let named = self.types.format_type(elem, Some(self.idents));
             diag::pedwarn_default_args(
@@ -1253,7 +1265,7 @@ impl Parser<'_> {
         };
         self.types
             .find_member(aggregate, member)
-            .and_then(|m| m.bit_width)
+            .and_then(|m| m.bitfield)
             .map(|_| member)
     }
 
@@ -1307,11 +1319,10 @@ impl Parser<'_> {
         }
     }
 
-    /// Whether `e` is an array, which decays, rather than a GNU vector,
-    /// which c17 types as an array too but which is a value.
+    /// Whether `e` is an array, which decays (as opposed to a GNU vector,
+    /// which is a value of `TypeKind::Vector`).
     fn is_decaying_array(&self, e: &Expr) -> bool {
-        e.typ
-            .is_some_and(|t| self.types.kind(t) == TypeKind::Array && !self.types.is_vector(t))
+        e.typ.is_some_and(|t| self.types.kind(t) == TypeKind::Array)
     }
 
     /// The array operand of `base[index]` (either may be it, 6.5.2.1p2)
@@ -1326,7 +1337,7 @@ impl Parser<'_> {
         };
         let bound = array.typ.and_then(|t| self.types.array_extent(t).known());
         let in_bounds = match (self.eval_const_expr(index), bound) {
-            (Some(i), Some(n)) => (0..n as i128).contains(&i),
+            (Some(i), Some(n)) => (0..i128::from(n.get())).contains(&i),
             _ => false,
         };
         if !in_bounds {
@@ -1339,7 +1350,7 @@ impl Parser<'_> {
         while let ExprKind::Member { expr, .. } = &root.kind {
             root = expr;
         }
-        if register_variable(self.types, self.symbols, root).is_some() {
+        if register_variable(self.symbols, root).is_some() {
             diag::pedwarn(pos, &gettext("ISO C forbids subscripting 'register' array"));
         }
     }
@@ -1360,7 +1371,7 @@ impl Parser<'_> {
             );
             return true;
         }
-        let is_array = self.types.kind(typ) == TypeKind::Array && !self.types.is_vector(typ);
+        let is_array = self.types.kind(typ) == TypeKind::Array;
         if is_array
             && self
                 .types
@@ -1458,7 +1469,7 @@ impl Parser<'_> {
         // An array is an lvalue but never a modifiable one: it has no
         // assignment operator, only its elements do. A vector has one.
         if let Some(typ) = target.typ {
-            if self.types.kind(typ) == TypeKind::Array && !self.types.is_vector(typ) {
+            if self.types.kind(typ) == TypeKind::Array {
                 diag::error(pos, &gettext("assignment to expression with array type"));
             }
         }

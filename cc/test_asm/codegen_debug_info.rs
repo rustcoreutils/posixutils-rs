@@ -227,7 +227,7 @@ fn codegen_debug_emits_subprogram_dies() {
         );
         // A function's extent needs an end label to measure against.
         assert!(
-            asm.contains(".Lfunc_end_f"),
+            asm.contains(".L.func_end.f"),
             "{triple}: DW_AT_high_pc needs a label at the end of the function:\n{asm}"
         );
         // The variables that kept a stack slot are described, by name.

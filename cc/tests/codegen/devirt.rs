@@ -48,3 +48,29 @@ int main(void) {
 "#;
     compile_and_run_everywhere("devirt_calls", src);
 }
+
+/// An inline asm output rewrites its pseudo in place (bypassing SSA's
+/// single-definition rule). `devirt` must not treat an asm-defined pseudo as
+/// still holding the function address it was initialized with (IRCORE-1/OPT-1).
+#[test]
+fn devirt_respects_inline_asm_reassignment() {
+    let src = r#"
+__attribute__((noinline)) int f1(int x) { return x + 1; }
+__attribute__((noinline)) int f2(int x) { return x + 100; }
+
+__attribute__((noinline)) int run(int x) {
+    int (*fp)(int) = f1;
+#if defined(__x86_64__)
+    __asm__("movq %1, %0" : "+r"(fp) : "r"(f2));
+#elif defined(__aarch64__)
+    __asm__("mov %0, %1" : "+r"(fp) : "r"(f2));
+#endif
+    return fp(x);
+}
+
+int main(void) {
+    return run(5) == 105 ? 0 : 1;
+}
+"#;
+    compile_and_run_everywhere("devirt_asm_reassign", src);
+}

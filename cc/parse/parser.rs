@@ -19,7 +19,7 @@ use crate::token::lexer::{IdentTable, Position, SpecialToken, Token, TokenType, 
 use crate::token::preprocess::{
     LayoutPragma, PackAction, StorageOrderPragma, SymbolVisibility, VisibilityPragma,
 };
-use crate::types::{Type, TypeId, TypeKind, TypeModifiers, TypeTable};
+use crate::types::{StorageClass, TypeId, TypeKind, TypeModifiers, TypeTable};
 use gettextrs::gettext;
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
@@ -61,6 +61,8 @@ pub(crate) struct RawParam {
     pub(crate) pos: Position,
     /// Parameter type, already adjusted from array/function to pointer.
     pub(crate) typ: TypeId,
+    /// Storage-class specifiers written on the parameter (at most `register`).
+    pub(crate) storage_class: StorageClass,
     /// Run-time size expressions for a variably-modified element type; see
     /// [`Parameter::vm_dims`](crate::parse::ast::Parameter::vm_dims).
     pub(crate) vm_dims: Vec<Expr>,
@@ -72,23 +74,48 @@ pub(crate) struct RawParam {
     pub(crate) symbol: Option<SymbolId>,
 }
 
-/// A function declarator's parameter list.
+/// A function declarator's parameter list (C17 6.7.6p1).
 ///
-/// C17 6.7.6.3p14 makes `()` and `(void)` different types: an empty
-/// *identifier* list supplies no information about the number or types of the
-/// parameters, while `(void)` says there are none. A K&R identifier list --
-/// `int f(a, b) int a, b;` -- is likewise no prototype, so `prototyped`
-/// records a distinction the parameter vector alone cannot: a call to
-/// `int f(void)` is checked, a call to a K&R definition is not (6.5.2.2p1).
-pub(crate) struct ParameterList {
-    pub params: Vec<RawParam>,
-    pub variadic: bool,
-    /// False for `()` and for an identifier list.
-    pub prototyped: bool,
-    /// Where a `[*]` is written directly in this list -- not in a nested
-    /// prototype -- which a function body following it does not allow
-    /// (C17 6.7.6.2p4).
-    pub star: Option<Position>,
+/// The grammar has two distinct forms inside a function declarator's
+/// parentheses: a *parameter-type-list* (`Prototype`) and an
+/// *identifier-list* (`Identifiers` or empty `Unspecified`). C17 6.7.6.3p14
+/// makes `()` and `(void)` different types, and 6.7.6.3p3 forbids a non-empty
+/// identifier list outside a function definition. Representing each form as a
+/// distinct variant ensures prototypes never silently default missing types to
+/// `int` and identifier lists are rejected outside definitions.
+pub(crate) enum ParamList {
+    /// A prototype: `(void)`, `(int a, ...)`, `(...)`.
+    Prototype {
+        params: Vec<RawParam>,
+        variadic: bool,
+        /// Where a `[*]` is written directly in this list -- not in a nested
+        /// prototype -- which a function body following it does not allow
+        /// (C17 6.7.6.2p4).
+        star: Option<Position>,
+    },
+    /// A K&R non-empty identifier list: `(a, b)`.
+    /// Legal only on the declarator of a function definition (C17 6.7.6.3p3).
+    Identifiers(Vec<(StringId, Position)>),
+    /// Empty parentheses `()`: unprototyped, with no identifier list.
+    Unspecified,
+}
+
+impl ParamList {
+    /// First identifier position when this is a non-empty K&R identifier list.
+    pub(crate) fn identifier_list_pos(&self) -> Option<Position> {
+        match self {
+            Self::Identifiers(ids) => ids.first().map(|(_, pos)| *pos),
+            _ => None,
+        }
+    }
+
+    /// Where a `[*]` was written directly in a prototype parameter list.
+    pub(crate) fn star(&self) -> Option<Position> {
+        match self {
+            Self::Prototype { star, .. } => *star,
+            _ => None,
+        }
+    }
 }
 
 /// Where a declarator is written, which settles what it may contain.
@@ -152,7 +179,7 @@ pub(crate) struct ParsedDeclarator {
     pub(crate) vla_pos: Option<Position>,
     /// A function declarator's parameter list, with the names, for a
     /// definition to bind.
-    pub(crate) params: Option<ParameterList>,
+    pub(crate) params: Option<ParamList>,
     /// Whether the declarator is only its identifier, perhaps parenthesized
     /// -- `a` or `(a)` -- deriving nothing, and with no attribute in its
     /// parentheses. An array suffix on one is the declared object's own,
@@ -743,10 +770,41 @@ impl<'a> Parser<'a> {
         }
     }
 
-    pub(crate) fn consume(&mut self) -> Token {
-        let token = self.current().clone();
+    pub(crate) fn consume(&mut self) -> &'a Token {
+        let idx = self.pos.min(self.tokens.len() - 1);
         self.advance();
-        token
+        &self.tokens[idx]
+    }
+
+    /// Human-readable description of the current token for syntax error
+    /// messages (never Rust `Debug` output, PARSER-14).
+    pub(crate) fn describe_current_token(&self) -> String {
+        let tok = self.current();
+        if tok.typ == TokenType::StreamEnd {
+            return gettext("end of input");
+        }
+        match &tok.value {
+            TokenValue::Ident(id) => {
+                format!("identifier '{}'", self.idents.get_opt(*id).unwrap_or("?"))
+            }
+            // A multi-character special has a discriminant above the ASCII
+            // range -- `...` is 278 -- so rendering it as a `char` printed
+            // a stray Latin letter. `show_special` spells all of them.
+            TokenValue::Special(v) => {
+                format!("'{}'", crate::token::lexer::show_special(*v))
+            }
+            TokenValue::Number(_) => gettext("numeric constant"),
+            TokenValue::String(_)
+            | TokenValue::WideString(_)
+            | TokenValue::Utf16String(_)
+            | TokenValue::Utf32String(_) => gettext("string constant"),
+            TokenValue::Char(_)
+            | TokenValue::WideChar(_)
+            | TokenValue::Utf16Char(_)
+            | TokenValue::Utf32Char(_) => gettext("character constant"),
+            TokenValue::HeaderName(_) => gettext("header name"),
+            _ => gettext("token"),
+        }
     }
 
     pub(crate) fn expect_special(&mut self, c: u8) -> ParseResult<()> {
@@ -754,18 +812,7 @@ impl<'a> Parser<'a> {
             self.advance();
             Ok(())
         } else {
-            let found = match &self.current().value {
-                TokenValue::Ident(id) => {
-                    format!("identifier '{}'", self.idents.get_opt(*id).unwrap_or("?"))
-                }
-                // A multi-character special has a discriminant above the ASCII
-                // range -- `...` is 278 -- so rendering it as a `char` printed
-                // a stray Latin letter. `show_special` spells all of them.
-                TokenValue::Special(v) => {
-                    format!("'{}'", crate::token::lexer::show_special(*v))
-                }
-                other => format!("{:?}", other),
-            };
+            let found = self.describe_current_token();
             Err(ParseError::new(
                 format!("expected '{}', found {}", c as char, found),
                 self.current_pos(),
@@ -855,37 +902,6 @@ impl<'a> Parser<'a> {
         }
 
         false
-    }
-
-    /// Intern a type, answering a tagged struct, union or enum with the tag's
-    /// own `TypeId` -- or a qualified copy of it -- rather than a new one.
-    ///
-    /// Which tag a type is comes from the type itself
-    /// ([`CompositeType::tag_type`]), not from looking its tag's name up
-    /// here: a typedef name or `typeof` names the tag that was visible where
-    /// *it* was declared, and an inner scope may since have given the name to
-    /// a different type. `typedef struct S TS;` used as `TS x;` in a block
-    /// that defines its own `struct S` declared `x` with the inner type.
-    ///
-    /// Only the type qualifiers carry over, and `register`. A storage class
-    /// -- `typedef` above all -- is the declaration's, not the type's:
-    /// keeping it would make `typedef struct Foo Foo;` a different `TypeId`
-    /// from the tag. But `register` is read off the object's type, by every
-    /// refusal of its address, as it is for a scalar: dropped here,
-    /// `register struct S s; &s.m` was accepted.
-    ///
-    /// [`CompositeType::tag_type`]: crate::types::CompositeType::tag_type
-    pub(super) fn intern_type_with_tag(&mut self, typ: &Type) -> TypeId {
-        let Some(tag_type) = typ.composite.as_ref().and_then(|c| c.tag_type) else {
-            return self.types.intern(typ.clone());
-        };
-        let qualifiers = typ.modifiers & (Type::QUALIFIERS | TypeModifiers::REGISTER);
-        if qualifiers.is_empty() {
-            return tag_type;
-        }
-        let mut qualified = self.types.get(tag_type).clone();
-        qualified.modifiers |= qualifiers;
-        self.types.intern(qualified)
     }
 
     /// Skip StreamBegin tokens (but not StreamEnd - that marks EOF)

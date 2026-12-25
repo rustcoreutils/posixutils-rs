@@ -42,7 +42,13 @@ const MEMCPY: Callee = Callee::Block(BlockOp::Copy);
 /// whether anything changed.
 pub(super) fn run(func: &mut Function, ctx: &FoldCtx) -> bool {
     // `memcpy` written with `memmove` must not become a call to itself.
-    if is_the_function(func, ctx, MEMCPY.c_name()) {
+    if is_the_function(func, ctx, MEMCPY.c_name())
+        || !func
+            .blocks
+            .iter()
+            .flat_map(|b| &b.insns)
+            .any(|i| i.op == Opcode::Memmove)
+    {
         return false;
     }
     let am = AddrMap::build(func);
@@ -164,7 +170,10 @@ mod tests {
         let tweaks: [(bool, Tweak); 3] = [
             (false, |_| {}),
             (true, |g| g.symbol_attrs.weak = true),
-            (true, |g| g.init = Initializer::None),
+            (true, |g| {
+                g.init = Initializer::None;
+                g.is_tentative = true;
+            }),
         ];
         for (is_const, tweak) in tweaks {
             let mut fx = Fixture::new();

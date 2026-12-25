@@ -18,14 +18,14 @@ use super::bind::{DeclScope, DeclSpecs};
 use super::declaration::{Redeclared, SpecContext};
 use super::linkage::Declared;
 use super::parser::{
-    DeclaratorContext, EnclosingFunction, ParseError, ParseResult, ParsedDeclarator, Parser,
-    RawParam,
+    DeclaratorContext, EnclosingFunction, ParamList, ParseError, ParseResult, ParsedDeclarator,
+    Parser, RawParam,
 };
 use crate::diag;
 use crate::strings::StringId;
 use crate::symbol::{DeclaredAt, Linkage, Symbol, SymbolId};
 use crate::token::lexer::{payload_text, Position, TokenType};
-use crate::types::{ArrayExtent, Type, TypeId, TypeKind};
+use crate::types::{ArrayExtent, StorageClass, Type, TypeId, TypeKind};
 use gettextrs::gettext;
 use std::collections::HashMap;
 
@@ -83,14 +83,17 @@ impl Parser<'_> {
             // A block-scope `extern` may have given the object its extent.
             let completed = match self.linked_type(name) {
                 Some((linked, late)) if !self.types.is_incomplete_array(linked) => {
-                    if late && self.types.array_extent(linked) != ArrayExtent::Known(1) {
+                    if late
+                        && self.types.array_extent(linked)
+                            != ArrayExtent::Known(crate::units::ElemCount::new(1))
+                    {
                         diag::error_args(
                             last[&id],
                             "type of array '{0}' completed incompatibly with implicit initialization",
                             &[spelled],
                         );
                     }
-                    self.types.without_decl_specifiers(linked)
+                    linked
                 }
                 _ => {
                     diag::warning_args(
@@ -110,12 +113,7 @@ impl Parser<'_> {
             };
             for d in &mut decl.declarators {
                 if last.contains_key(&d.symbol) && self.types.is_incomplete_array(d.typ) {
-                    // The symbol's type is the last declaration's, which
-                    // spelled its own storage class; the declarator's is
-                    // the object's alone (see `bind_declarator`).
-                    d.typ = self
-                        .types
-                        .without_decl_specifiers(self.symbols.get(d.symbol).typ);
+                    d.typ = self.symbols.get(d.symbol).typ;
                 }
             }
         }
@@ -231,16 +229,16 @@ impl Parser<'_> {
         typ: TypeId,
         last_param: Option<StringId>,
     ) -> ParseResult<Stmt> {
-        let func = self.types.get(typ);
-        let is_variadic = func.variadic;
+        let func = self.types.fn_type(typ);
+        let is_variadic = func.is_some_and(|f| f.variadic);
         let outer = std::mem::replace(
             &mut self.enclosing_function,
             EnclosingFunction {
                 variadic: is_variadic,
                 forwarding: is_variadic && attrs.always_inline,
                 last_param,
-                conv: func.conv,
-                return_type: func.base,
+                conv: func.map_or(crate::abi::CallingConv::C, |f| f.conv),
+                return_type: func.map(|f| f.ret),
                 name: Some(name),
             },
         );
@@ -329,20 +327,44 @@ impl Parser<'_> {
         name: StringId,
         pos: Position,
         typ: TypeId,
-        params: Option<Vec<RawParam>>,
+        param_list: Option<ParamList>,
         mut attrs: FunctionAttrs,
     ) -> ParseResult<FunctionDef> {
         super::target_attr::resolve_target_conflict(&mut attrs, pos);
-        let mut params = params.unwrap_or_default();
-        self.record_param_positions(name, &params);
-        let func = self.types.get(typ);
-        // An identifier list records no parameter types (C17 6.7.6.3p14).
-        let param_style = if func.params.is_some() {
-            ParamStyle::Prototype
-        } else {
-            ParamStyle::IdentifierList
+        let (param_style, mut params) = match param_list {
+            Some(ParamList::Prototype { params, .. }) => (ParamStyle::Prototype, params),
+            Some(ParamList::Identifiers(ids)) => {
+                let raw = ids
+                    .into_iter()
+                    .map(|(id, id_pos)| RawParam {
+                        name: Some(id),
+                        pos: id_pos,
+                        typ: self.types.int_id,
+                        storage_class: StorageClass::empty(),
+                        vm_dims: Vec::new(),
+                        discarded_dims: Vec::new(),
+                        symbol: None,
+                    })
+                    .collect();
+                (ParamStyle::IdentifierList, raw)
+            }
+            Some(ParamList::Unspecified) => (ParamStyle::IdentifierList, Vec::new()),
+            // A typedef function definition has no parameter list (already
+            // diagnosed in `bind.rs`); preserve the typedef's prototype bit.
+            None => {
+                let style = if self.types.fn_type(typ).is_some_and(|f| f.params.is_some()) {
+                    ParamStyle::Prototype
+                } else {
+                    ParamStyle::IdentifierList
+                };
+                (style, Vec::new())
+            }
         };
-        let return_type = func.base.expect("a function type has a return type");
+        self.record_param_positions(name, &params);
+        let return_type = self
+            .types
+            .base_type(typ)
+            .expect("a function type has a return type");
         // C17 6.9.1p3: a definition returns `void` or a complete object
         // type, since its `return` makes one.
         if self.types.kind(return_type) != TypeKind::Void
@@ -355,7 +377,7 @@ impl Parser<'_> {
         let prior_proto = if param_style == ParamStyle::IdentifierList {
             self.symbols
                 .lookup(name, crate::symbol::Namespace::Ordinary)
-                .and_then(|prior| self.types.get(prior.typ).params.clone())
+                .and_then(|prior| self.types.fn_type(prior.typ).and_then(|f| f.params.clone()))
         } else {
             None
         };
@@ -389,6 +411,7 @@ impl Parser<'_> {
         let _ = self.symbols.declare(
             Symbol::function(name, symbol_typ, self.symbols.depth())
                 .with_linkage(linkage)
+                .with_storage_class(specs.storage_class)
                 .declared_at(DeclaredAt::at(pos, true)),
         );
         // A weak definition may be replaced at link time, so gcc leaves the
@@ -407,7 +430,7 @@ impl Parser<'_> {
         // leaking into file scope.
         self.symbols.enter_scope();
         let body_res = (|| -> ParseResult<(TypeId, Vec<Parameter>, Stmt)> {
-            let typ = self.parse_old_style_parameters(typ, &mut params)?;
+            let typ = self.parse_old_style_parameters(typ, param_style, &mut params, pos)?;
             if !self.report_sve_definition(name, typ, pos) {
                 self.check_parameters_complete(&params, pos);
             }
@@ -416,26 +439,37 @@ impl Parser<'_> {
             // Bind the parameters in the function scope: each re-declares the
             // symbol its parameter list made (skipping any K&R parameter
             // already bound while parsing the K&R declaration list so it is
-            // visible to subsequent VLA parameter dimensions).
-            let last_param = params
-                .last()
-                .and_then(|raw| raw.symbol)
-                .map(|id| self.symbols.get(id).name);
-            let params = params
+            // visible to subsequent VLA parameter dimensions, and declaring
+            // any undeclared K&R parameter that defaulted to `int`).
+            let params: Vec<Parameter> = params
                 .iter()
-                .map(|raw| Parameter {
-                    symbol: raw.symbol.map(|id| {
-                        if self.symbols.current_scope_symbols().contains(&id) {
-                            id
-                        } else {
-                            self.symbols.redeclare(id, raw.typ)
+                .map(|raw| {
+                    let symbol = match (raw.symbol, raw.name) {
+                        (Some(id), _) if self.symbols.current_scope_symbols().contains(&id) => {
+                            Some(id)
                         }
-                    }),
-                    typ: raw.typ,
-                    vm_dims: raw.vm_dims.clone(),
-                    discarded_dims: raw.discarded_dims.clone(),
+                        (Some(id), _) => Some(self.symbols.redeclare(id, raw.typ)),
+                        (None, Some(param_name)) => {
+                            let sym = Symbol::parameter(param_name, raw.typ, self.symbols.depth())
+                                .with_storage_class(raw.storage_class)
+                                .with_variably_modified_array(!raw.vm_dims.is_empty())
+                                .declared_at(DeclaredAt::at(raw.pos, true));
+                            self.symbols.declare(sym).ok()
+                        }
+                        (None, None) => None,
+                    };
+                    Parameter {
+                        symbol,
+                        typ: raw.typ,
+                        vm_dims: raw.vm_dims.clone(),
+                        discarded_dims: raw.discarded_dims.clone(),
+                    }
                 })
                 .collect();
+            let last_param = params
+                .last()
+                .and_then(|p| p.symbol)
+                .map(|id| self.symbols.get(id).name);
             // Parse body without creating another scope
             let body = self.parse_function_body(name, &attrs, typ, last_param)?;
             Ok((typ, params, body))
@@ -472,7 +506,10 @@ impl Parser<'_> {
             // a later `int f(void) {..}` static too (C17 6.2.2p5, p4).
             is_static: linkage == Linkage::Internal,
             storage_class: specs.storage_class,
-            calling_conv: self.types.get(typ).conv,
+            calling_conv: self
+                .types
+                .fn_type(typ)
+                .map_or(crate::abi::CallingConv::C, |f| f.conv),
             attrs,
         })
     }
@@ -544,21 +581,38 @@ impl Parser<'_> {
     fn parse_old_style_parameters(
         &mut self,
         typ: TypeId,
+        param_style: ParamStyle,
         params: &mut [RawParam],
+        fn_pos: Position,
     ) -> ParseResult<TypeId> {
         let mut declared = false;
-        // C17 6.9.1p6: each declaration declares an identifier in the list,
-        // once, and every identifier in the list is declared.
-        let identifier_list = self.types.get(typ).params.is_none();
+        // C17 6.9.1p1/p6: a declaration-list may follow only an identifier-list
+        // (or empty `()`), never a prototype.
+        let identifier_list = param_style == ParamStyle::IdentifierList;
+        let mut proto_rejected = false;
         let mut seen: Vec<StringId> = Vec::new();
         while self.is_declaration_start() {
+            if !identifier_list && !proto_rejected {
+                diag::error(
+                    fn_pos,
+                    &gettext("old-style parameter declarations in prototyped function definition"),
+                );
+                proto_rejected = true;
+            }
             declared = true;
             let knr_pos = self.current_pos();
             let knr_specs = self.parse_declaration_specifiers(SpecContext::Parameter)?;
+            if !knr_specs.explicit {
+                self.check_implicit_int(knr_specs.explicit, knr_pos);
+            }
             self.ignore_written_storage_order(knr_specs.written_order);
             let knr_type = knr_specs.ty;
+            let knr_storage = knr_specs.storage_class;
             let knr_vm_dims = knr_specs.vm_dims;
-            let knr_base_id = self.intern_type_with_tag(&knr_type);
+            let knr_base_id = match knr_specs.id {
+                Some(id) => id,
+                None => self.types.intern(knr_type),
+            };
             loop {
                 let ParsedDeclarator {
                     name: decl_name,
@@ -568,25 +622,26 @@ impl Parser<'_> {
                     ..
                 } = self.parse_declarator(knr_base_id, DeclaratorContext::OldStyleParameter)?;
                 vla.extend(knr_vm_dims.iter().cloned());
-                self.check_parameter_specifiers(knr_type.modifiers, decl_name, knr_pos);
+                self.check_parameter_specifiers(knr_storage, decl_name, knr_pos);
                 self.reject_address_space(decl_typ, "parameter", decl_name, knr_pos);
+                // Match prototype parameter attribute handling (SEM-8): K&R
+                // declarations may carry attributes like `__attribute__((unused))`.
+                self.skip_extensions();
+                self.drop_pending_symbol_attrs(decl_name, knr_pos);
+                self.reject_parameter_alignment(decl_name, knr_pos);
+                decl_typ = self.apply_pending_type_attrs(decl_typ);
                 // C99 6.7.5.3: array/function params adjusted to pointers;
                 // a vector is passed by value.
-                let adjusted = self.types.get(decl_typ);
-                if adjusted.kind == TypeKind::Array && !self.types.is_vector(decl_typ) {
-                    let elem = adjusted.base.unwrap_or(self.types.void_id);
-                    decl_typ = self.types.intern(Type {
-                        kind: TypeKind::Pointer,
-                        modifiers: param_array_quals,
-                        base: Some(elem),
-                        ..Default::default()
-                    });
-                } else if adjusted.kind == TypeKind::Function {
-                    decl_typ = self.types.intern(Type {
-                        kind: TypeKind::Pointer,
-                        base: Some(decl_typ),
-                        ..Default::default()
-                    });
+                match self.types.get(decl_typ).data {
+                    crate::types::TypeData::Array { of, .. } => {
+                        decl_typ = self
+                            .types
+                            .intern(Type::pointer_with_modifiers(of, param_array_quals));
+                    }
+                    crate::types::TypeData::Function(_) => {
+                        decl_typ = self.types.intern(Type::pointer(decl_typ));
+                    }
+                    _ => {}
                 }
                 let (vm_dims, discarded_dims) = self.split_param_vm_dims(decl_typ, &vla);
                 // The identifier list gave this name an implicit `int`; its
@@ -613,17 +668,30 @@ impl Parser<'_> {
                     }
                     seen.push(decl_name);
                 }
-                for param in params.iter_mut() {
-                    if param.name == Some(decl_name) {
-                        param.typ = decl_typ;
-                        param.vm_dims = vm_dims.clone();
-                        param.discarded_dims = discarded_dims.clone();
-                        // Bind immediately in the function scope so later K&R
-                        // parameter declarations (e.g. `int a[n][n];`) can
-                        // reference earlier parameters (C17 6.2.1p4).
-                        if let Some(id) = param.symbol {
-                            if !self.symbols.current_scope_symbols().contains(&id) {
-                                self.symbols.redeclare(id, decl_typ);
+                if identifier_list {
+                    for param in params.iter_mut() {
+                        if param.name == Some(decl_name) {
+                            param.typ = decl_typ;
+                            param.storage_class = knr_storage;
+                            param.vm_dims = vm_dims.clone();
+                            param.discarded_dims = discarded_dims.clone();
+                            // Bind immediately in the function scope so later K&R
+                            // parameter declarations (e.g. `int a[n][n];`) can
+                            // reference earlier parameters (C17 6.2.1p4).
+                            if let Some(id) = param.symbol {
+                                self.symbols.get_mut(id).storage_class = knr_storage;
+                                if !self.symbols.current_scope_symbols().contains(&id) {
+                                    self.symbols.redeclare(id, decl_typ);
+                                }
+                            } else {
+                                let sym =
+                                    Symbol::parameter(decl_name, decl_typ, self.symbols.depth())
+                                        .with_storage_class(knr_storage)
+                                        .with_variably_modified_array(!param.vm_dims.is_empty())
+                                        .declared_at(DeclaredAt::at(param.pos, true));
+                                if let Ok(sym_id) = self.symbols.declare(sym) {
+                                    param.symbol = Some(sym_id);
+                                }
                             }
                         }
                     }
@@ -655,10 +723,13 @@ impl Parser<'_> {
         }
 
         let mut func = self.types.get(typ).clone();
-        if !declared || func.params.is_none() {
+        let Some(ft) = func.fn_type_mut() else {
+            return Ok(typ);
+        };
+        if !declared || ft.params.is_none() {
             return Ok(typ);
         }
-        func.params = Some(params.iter().map(|p| p.typ).collect());
+        ft.params = Some(params.iter().map(|p| p.typ).collect());
         Ok(self.types.intern(func))
     }
 }

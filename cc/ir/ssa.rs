@@ -11,46 +11,48 @@
 //
 
 use super::dominate::{domtree_build, DomFrontiers, DomTree};
+use super::memloc::{AddrMap, MemBase};
 use super::{BasicBlockId, Function, Instruction, Opcode, Pseudo, PseudoId, Site};
 use crate::types::{TypeId, TypeTable};
 use crate::units::Bits;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 const DEFAULT_SSA_RENAME_CAPACITY: usize = 32;
 const DEFAULT_SSA_PHI_CAPACITY: usize = 16;
 
 // SSA Conversion State
 
-/// State for SSA conversion
+/// One local variable selected for SSA promotion, indexed densely (`0..vars.len()`).
+struct PromotedVar {
+    #[cfg(test)]
+    name: String,
+    typ: TypeId,
+    size: Bits,
+}
+
+/// State for linear-time SSA conversion (Cytron et al.).
 struct SsaConverter<'a> {
     func: &'a mut Function,
 
     /// The dominator tree of `func`, as of the start of conversion.
-    ///
-    /// Held here rather than on the blocks so it cannot outlive the CFG it
-    /// describes -- see [`DomTree`]. Conversion inserts phis but does not add
-    /// or remove blocks or edges, so one snapshot is good for the whole run.
     dom: DomTree,
 
-    /// The dominance frontiers of `func`, from `dom`: computed once, then
-    /// read by each variable's iterated-frontier worklist.
+    /// The dominance frontiers of `func`, from `dom`.
     frontiers: DomFrontiers,
 
-    /// Variables marked for renaming, name -> the local's `Sym` pseudo.
-    ///
-    /// Keyed by name because `phis` and `DefStack` are, but carrying the
-    /// pseudo so a use can be matched by identity. A parameter is registered
-    /// in `func.locals` under its bare name while a global reached through a
-    /// block-scoped `extern` gets its own pseudo with the *same* name, so a
-    /// name alone does not identify the variable being renamed.
-    to_rename: HashMap<String, PseudoId>,
+    /// Promoted variables in deterministic (sorted-name) order.
+    vars: Vec<PromotedVar>,
 
-    /// Each block's inserted phis: variable name -> the phi's index in the
-    /// block. Conversion state, not a property of the block: nothing after
-    /// conversion asks which variable a phi was for.
-    phis: Phis,
+    /// Every address pseudo (the local's `Sym`, plus any non-escaping
+    /// `SymAddr`/copy aliases during post-inlining promotion) mapped to its
+    /// dense index in `vars`.
+    addr_to_var: HashMap<PseudoId, usize>,
 
-    /// Stores to remove after conversion
+    /// Newly inserted phis per block: `(insn_idx, var_idx)` in ascending
+    /// `insn_idx` (and `var_idx`) order.
+    block_phis: HashMap<BasicBlockId, Vec<(usize, usize)>>,
+
+    /// Stores to remove after conversion.
     dead_stores: Vec<Site>,
 }
 
@@ -61,8 +63,9 @@ impl<'a> SsaConverter<'a> {
             func,
             dom,
             frontiers,
-            to_rename: HashMap::with_capacity(DEFAULT_SSA_RENAME_CAPACITY),
-            phis: HashMap::new(),
+            vars: Vec::with_capacity(DEFAULT_SSA_RENAME_CAPACITY),
+            addr_to_var: HashMap::with_capacity(DEFAULT_SSA_RENAME_CAPACITY),
+            block_phis: HashMap::new(),
             dead_stores: Vec::with_capacity(DEFAULT_SSA_PHI_CAPACITY),
         }
     }
@@ -105,7 +108,11 @@ struct VarInfo {
 /// One pass over the instructions for all of them. Asking per variable made
 /// the pass variables x instructions: a function of 100,000 parameters, each
 /// stored to its local, took minutes here and nowhere else.
-fn analyze_variables(func: &Function, types: &TypeTable) -> HashMap<String, VarInfo> {
+fn analyze_variables(
+    func: &Function,
+    types: &TypeTable,
+    keep_user_locals: bool,
+) -> HashMap<String, VarInfo> {
     // Candidates by their symbol pseudo, which is what an instruction names.
     // `None` once something has ruled the variable out.
     let mut by_sym: HashMap<PseudoId, (&str, Option<VarInfo>)> = func
@@ -113,8 +120,14 @@ fn analyze_variables(func: &Function, types: &TypeTable) -> HashMap<String, VarI
         .iter()
         .map(|(name, local)| {
             // Only scalars can be promoted, and a volatile or atomic variable
-            // must go through memory.
-            let promotable = local.is_ordinary(types) && types.is_scalar(local.typ);
+            // must go through memory. At `-g -O0` (`keep_user_locals`), keep
+            // named user variables and parameters in their stack homes so a
+            // debugger can inspect every one of them (CALL-10).
+            let debug_pinned = keep_user_locals && !local.synthetic && !name.starts_with('.');
+            let promotable = !debug_pinned
+                && local.is_ordinary(types)
+                && types.is_scalar(local.typ)
+                && !types.is_complex(local.typ);
             let info = promotable.then(|| VarInfo {
                 typ: local.typ,
                 size: types.value_bits(local.typ),
@@ -203,25 +216,18 @@ fn analyze_variables(func: &Function, types: &TypeTable) -> HashMap<String, VarI
         .collect()
 }
 
-/// Insert phi nodes for a variable at its iterated dominance frontier.
-fn insert_phi_nodes(converter: &mut SsaConverter, var_name: &str, var_info: &VarInfo) {
+/// Insert phi nodes for variable `var_idx` at its iterated dominance frontier.
+fn insert_phi_nodes(converter: &mut SsaConverter, var_idx: usize, var_info: &VarInfo) {
     // Compute IDF of definition blocks
     let idf = converter.frontiers.idf(&var_info.def_blocks);
 
     // Insert phi node at each IDF block.
     for bb_id in idf {
         let target = converter.alloc_phi();
-
-        // Create phi instruction
         let phi = Instruction::phi(target, var_info.typ, var_info.size);
 
-        // Store the variable name for later phi renaming
-        // We'll use the phi_list field to store this temporarily
-        // (the actual phi sources will be added during renaming)
-
-        // Insert at beginning of block (after any entry instruction and existing phis)
+        // Insert at beginning of block (after any Entry instruction and existing phis)
         if let Some(bb) = converter.func.get_block_mut(bb_id) {
-            // Find insertion point: after Entry (if present) and after existing phis
             let mut insert_pos = 0;
             for insn in &bb.insns {
                 if insn.op == Opcode::Entry || insn.op == Opcode::Phi {
@@ -233,225 +239,195 @@ fn insert_phi_nodes(converter: &mut SsaConverter, var_name: &str, var_info: &Var
 
             bb.insns.insert(insert_pos, phi);
 
-            // The position is stable: phis go in after the existing ones.
+            // Phis are appended after any pre-existing ones in ascending
+            // `var_idx` order, so `block_phis[bb_id]` stays sorted by `insn_idx`.
             converter
-                .phis
+                .block_phis
                 .entry(bb_id)
                 .or_default()
-                .insert(var_name.to_string(), insert_pos);
+                .push((insert_pos, var_idx));
         }
     }
 }
 
-/// Each block's inserted phis, by the variable each is for.
+/// Each block's inserted phis, by the variable each is for (used by unit tests).
+#[cfg(test)]
 type Phis = HashMap<BasicBlockId, HashMap<String, usize>>;
 
-// Phase 2: Variable Renaming
+// Phase 2: Linear-Time Variable Renaming & Successor Phi Filling
 
-/// Definition stack for variable renaming
+/// Dense definition stack for variable renaming, indexed by `var_idx`.
 struct DefStack {
-    /// Variable name -> stack of defining pseudos
-    stacks: HashMap<String, Vec<PseudoId>>,
-    /// Every push, in order, so a block's definitions are undone by
-    /// unwinding to where the block began rather than by visiting every
-    /// variable's stack once per block.
-    pushed: Vec<String>,
+    /// `stacks[var_idx]` holds the active SSA definitions of variable `var_idx`.
+    stacks: Vec<Vec<PseudoId>>,
+    /// Every push, in order, so a block's definitions are undone in O(defs)
+    /// without scanning every variable.
+    pushed: Vec<usize>,
 }
 
 impl DefStack {
-    fn new() -> Self {
+    fn new(num_vars: usize) -> Self {
         Self {
-            stacks: HashMap::with_capacity(DEFAULT_SSA_RENAME_CAPACITY),
+            stacks: vec![Vec::new(); num_vars],
             pushed: Vec::new(),
         }
     }
 
-    /// Push a new definition
-    fn push(&mut self, var: &str, val: PseudoId) {
-        self.stacks.entry(var.to_string()).or_default().push(val);
-        self.pushed.push(var.to_string());
+    #[inline]
+    fn push(&mut self, var: usize, val: PseudoId) {
+        self.stacks[var].push(val);
+        self.pushed.push(var);
     }
 
-    /// Get current definition (from top of stack)
-    fn current(&self, var: &str) -> Option<PseudoId> {
-        self.stacks.get(var).and_then(|s| s.last().copied())
+    #[inline]
+    fn current(&self, var: usize) -> Option<PseudoId> {
+        self.stacks[var].last().copied()
     }
 
-    /// Where a block's definitions begin, for [`DefStack::unwind`].
+    #[inline]
     fn mark(&self) -> usize {
         self.pushed.len()
     }
 
-    /// Pop every definition pushed since `mark`.
     fn unwind(&mut self, mark: usize) {
         for var in self.pushed.drain(mark..).rev() {
-            if let Some(stack) = self.stacks.get_mut(&var) {
-                stack.pop();
-            }
+            self.stacks[var].pop();
         }
     }
 }
 
-/// Lookup the current definition of a variable, walking up the dominator tree.
-fn lookup_var(
-    func: &Function,
-    dom: &DomTree,
-    phis: &Phis,
-    bb_id: BasicBlockId,
-    var: &str,
-    def_stack: &DefStack,
-) -> Option<PseudoId> {
-    // First check if there's a definition from processing this block
-    if let Some(val) = def_stack.current(var) {
-        return Some(val);
-    }
-
-    // Walk up dominator tree looking for a phi or store
-    let mut current = bb_id;
-    while let Some(bb) = func.get_block(current) {
-        // Check if there's a phi for this variable in this block
-        if let Some(&phi_idx) = phis.get(&bb.id).and_then(|m| m.get(var)) {
-            if let Some(phi_insn) = bb.insns.get(phi_idx) {
-                return phi_insn.target;
-            }
-        }
-
-        // Move to immediate dominator
-        if let Some(idom) = dom.idom(bb.id) {
-            current = idom;
-        } else {
-            break;
-        }
-    }
-
-    None
-}
-
-/// Rename variables in a single instruction.
-fn rename_insn(
-    converter: &mut SsaConverter,
-    bb_id: BasicBlockId,
-    insn_idx: usize,
-    def_stack: &mut DefStack,
-) {
-    let insn = if let Some(bb) = converter.func.get_block(bb_id) {
-        bb.insns.get(insn_idx).cloned()
-    } else {
+/// Rename variables in `bb_id` and fill the phi operands of every successor
+/// edge leaving `bb_id`, using `def_stack` in O(block_size + succ_phis) time.
+fn rename_one_block(converter: &mut SsaConverter, bb_id: BasicBlockId, def_stack: &mut DefStack) {
+    let Some(bb_idx) = converter.func.block_index(bb_id) else {
         return;
     };
+    let insn_count = converter.func.blocks[bb_idx].insns.len();
 
-    let insn = match insn {
-        Some(i) => i,
-        None => return,
-    };
+    // Advance an O(1) cursor over this block's newly inserted phis (which are
+    // sorted by `insn_idx`).
+    let mut phi_cursor = 0usize;
+    let phi_count = converter.block_phis.get(&bb_id).map_or(0, Vec::len);
 
-    match insn.op {
-        Opcode::Store => {
-            // Check if this is a store to a promotable variable
-            if insn.src.len() >= 2 {
-                let addr = insn.src[0];
+    for insn_idx in 0..insn_count {
+        if phi_cursor < phi_count {
+            let (p_idx, var_idx) = converter.block_phis[&bb_id][phi_cursor];
+            if p_idx == insn_idx {
+                phi_cursor += 1;
+                if let Some(target) = converter.func.blocks[bb_idx].insns[insn_idx].target {
+                    def_stack.push(var_idx, target);
+                }
+                continue;
+            }
+        }
 
-                // Look up what variable this address corresponds to
-                let var_name = converter.func.sym_name_of(addr);
-
-                if let Some(name) = var_name {
-                    if converter.to_rename.get(name) == Some(&addr) {
-                        // Get the value being stored
-                        let val = insn.src[1];
-
-                        // Push as new definition
-                        def_stack.push(name, val);
-
-                        // Mark store for removal
-                        if let Some(b) = converter.func.block_index(bb_id) {
-                            converter.dead_stores.push((b, insn_idx));
+        let op = converter.func.blocks[bb_idx].insns[insn_idx].op;
+        match op {
+            Opcode::Store => {
+                let insn = &converter.func.blocks[bb_idx].insns[insn_idx];
+                if insn.src.len() >= 2 && insn.offset == 0 && !insn.is_volatile_access() {
+                    let addr = insn.src[0];
+                    if let Some(&var_idx) = converter.addr_to_var.get(&addr) {
+                        if insn.size == converter.vars[var_idx].size {
+                            let val = insn.src[1];
+                            def_stack.push(var_idx, val);
+                            converter.dead_stores.push((bb_idx, insn_idx));
                         }
                     }
                 }
             }
-        }
-
-        Opcode::Load => {
-            // Check if this is a load from a promotable variable
-            if !insn.src.is_empty() {
-                let addr = insn.src[0];
-
-                let var_name = converter.func.sym_name_of(addr);
-
-                if let Some(name) = var_name {
-                    if converter.to_rename.get(name) == Some(&addr) {
-                        // Get the reaching definition
-                        let val = lookup_var(
-                            converter.func,
-                            &converter.dom,
-                            &converter.phis,
-                            bb_id,
-                            name,
-                            def_stack,
-                        )
+            Opcode::Load => {
+                let maybe_var = {
+                    let insn = &converter.func.blocks[bb_idx].insns[insn_idx];
+                    if !insn.src.is_empty()
+                        && insn.offset == 0
+                        && !insn.is_volatile_access()
+                        && insn.target.is_some()
+                    {
+                        converter
+                            .addr_to_var
+                            .get(&insn.src[0])
+                            .copied()
+                            .filter(|&v| insn.size == converter.vars[v].size)
+                    } else {
+                        None
+                    }
+                };
+                if let Some(var_idx) = maybe_var {
+                    let val = def_stack
+                        .current(var_idx)
                         .unwrap_or_else(|| converter.undef_pseudo());
-
-                        // Replace load with the value
-                        if insn.target.is_some() {
-                            if let Some(bb) = converter.func.get_block_mut(bb_id) {
-                                if let Some(load_insn) = bb.insns.get_mut(insn_idx) {
-                                    // Convert to a copy
-                                    load_insn.op = Opcode::Copy;
-                                    load_insn.src = vec![val];
-                                }
-                            }
-                        }
-                    }
+                    let load_insn = &mut converter.func.blocks[bb_idx].insns[insn_idx];
+                    load_insn.op = Opcode::Copy;
+                    load_insn.src = vec![val];
                 }
             }
+            _ => {}
         }
+    }
 
-        Opcode::Phi => {
-            // Record phi as a definition
-            if let Some(target) = insn.target {
-                // Find which variable this phi is for.
-                if let Some(phis) = converter.phis.get(&bb_id) {
-                    for (name, &idx) in phis {
-                        if idx == insn_idx {
-                            def_stack.push(name, target);
-                            break;
-                        }
-                    }
-                }
-            }
+    // Textbook Cytron successor phi filling: each outgoing edge `bb_id -> succ_id`
+    // supplies the top of `def_stack[var_idx]` directly in O(1), with no
+    // dominator walk.
+    let children = converter.func.blocks[bb_idx].children.clone();
+    for succ_id in children {
+        let Some(succ_phis) = converter.block_phis.get(&succ_id).cloned() else {
+            continue;
+        };
+        let Some(succ_idx) = converter.func.block_index(succ_id) else {
+            continue;
+        };
+        for (phi_idx, var_idx) in succ_phis {
+            let Some(phi_target) = converter.func.blocks[succ_idx]
+                .insns
+                .get(phi_idx)
+                .and_then(|i| i.target)
+            else {
+                continue;
+            };
+            let val = def_stack
+                .current(var_idx)
+                .unwrap_or_else(|| converter.undef_pseudo());
+            let phisrc_pseudo = converter.alloc_phi();
+            let mut phisrc = Instruction::phi_source(
+                phisrc_pseudo,
+                val,
+                converter.vars[var_idx].typ,
+                converter.vars[var_idx].size,
+            );
+            phisrc.phi_list = vec![(succ_id, phi_target)];
+            converter.func.blocks[bb_idx].insert_before_terminator(phisrc);
+            converter.func.blocks[succ_idx].insns[phi_idx]
+                .phi_list
+                .push((bb_id, phisrc_pseudo));
         }
-
-        _ => {}
     }
 }
 
-/// Rename variables in a block and its dominated children.
-///
-/// The walk is a pre-order over the dominator tree -- a block's instructions,
-/// then each dominated child's subtree in order, then the block's definitions
-/// are unwound -- kept on an explicit stack rather than the call stack. A
-/// function of n sequential `if` statements has a dominator tree n levels
-/// deep, and recursing once per level put the compiler's stack, not the
-/// program, in charge of how long a function may be.
-fn rename_block(converter: &mut SsaConverter, entry: BasicBlockId, def_stack: &mut DefStack) {
-    /// A block whose instructions are renamed and whose children are being
-    /// visited.
+/// Rename variables in a block and its dominated children via an explicit
+/// pre-order dominator-tree walk, returning the set of visited blocks.
+fn rename_block(
+    converter: &mut SsaConverter,
+    entry: BasicBlockId,
+    def_stack: &mut DefStack,
+) -> HashSet<BasicBlockId> {
     struct Frame {
         mark: usize,
         children: Vec<BasicBlockId>,
         next: usize,
     }
 
-    fn enter(converter: &mut SsaConverter, bb_id: BasicBlockId, def_stack: &mut DefStack) -> Frame {
+    let mut visited = HashSet::with_capacity(converter.func.blocks.len());
+
+    fn enter(
+        converter: &mut SsaConverter,
+        bb_id: BasicBlockId,
+        def_stack: &mut DefStack,
+        visited: &mut HashSet<BasicBlockId>,
+    ) -> Frame {
+        visited.insert(bb_id);
         let mark = def_stack.mark();
-        let insn_count = converter
-            .func
-            .get_block(bb_id)
-            .map(|bb| bb.insns.len())
-            .unwrap_or(0);
-        for i in 0..insn_count {
-            rename_insn(converter, bb_id, i, def_stack);
-        }
+        rename_one_block(converter, bb_id, def_stack);
         Frame {
             mark,
             children: converter.dom.children(bb_id).to_vec(),
@@ -459,162 +435,68 @@ fn rename_block(converter: &mut SsaConverter, entry: BasicBlockId, def_stack: &m
         }
     }
 
-    let mut stack = vec![enter(converter, entry, def_stack)];
+    let mut stack = vec![enter(converter, entry, def_stack, &mut visited)];
     while let Some(top) = stack.last_mut() {
         if let Some(&child) = top.children.get(top.next) {
             top.next += 1;
-            let frame = enter(converter, child, def_stack);
+            let frame = enter(converter, child, def_stack, &mut visited);
             stack.push(frame);
         } else {
-            // Pop definitions made in this block
             let done = stack.pop().expect("the loop saw a frame");
             def_stack.unwind(done.mark);
         }
     }
+    visited
 }
 
-/// Fill in phi operands from predecessor blocks.
-/// Creates PhiSource instructions in each predecessor block that feed
-/// into the phi nodes, following sparse's OP_PHISOURCE design.
-fn fill_phi_operands(converter: &mut SsaConverter) {
-    // Collect phi info first. Within each block, sort by variable
-    // name so the per-variable order of PhiSource allocation is
-    // deterministic across runs — `alloc_phi` and the undef-pseudo
-    // path both bump `func.next_pseudo`, and HashMap iteration of
-    // the phi table would otherwise vary that ordering.
-    let phi_info: Vec<(BasicBlockId, usize, String)> = converter
-        .func
-        .blocks
-        .iter()
-        .flat_map(|bb| {
-            let mut entries: Vec<(BasicBlockId, usize, String)> = converter
-                .phis
-                .get(&bb.id)
-                .into_iter()
-                .flatten()
-                .map(|(name, &idx)| (bb.id, idx, name.clone()))
-                .collect();
-            entries.sort_by(|a, b| a.2.cmp(&b.2));
-            entries
-        })
-        .collect();
-
-    for (bb_id, phi_idx, var_name) in phi_info {
-        // Get predecessor blocks
-        let preds: Vec<BasicBlockId> = converter
-            .func
-            .get_block(bb_id)
-            .map(|bb| bb.parents.clone())
-            .unwrap_or_default();
-
-        // Get phi target and type info
-        let (phi_target, phi_typ, phi_size) = {
-            let bb = match converter.func.get_block(bb_id) {
-                Some(bb) => bb,
-                None => continue,
-            };
-            let phi_insn = match bb.insns.get(phi_idx) {
-                Some(insn) => insn,
-                None => continue,
-            };
-            let phi_target = match phi_insn.target {
-                Some(t) => t,
-                None => continue,
-            };
-            let phi_typ = match phi_insn.typ {
-                Some(t) => t,
-                None => continue,
-            };
-            (phi_target, phi_typ, phi_insn.size)
+/// Supply `Undef` phi operands for any CFG predecessor edge coming from a block
+/// unreachable from `entry` (not visited by the dominator-tree walk), so
+/// invariant I9 still holds on functions with dead predecessors before DCE.
+fn fill_unreachable_phi_operands(converter: &mut SsaConverter, visited: &HashSet<BasicBlockId>) {
+    let block_ids: Vec<BasicBlockId> = converter.func.blocks.iter().map(|b| b.id).collect();
+    for bb_id in block_ids {
+        let Some(phis) = converter.block_phis.get(&bb_id).cloned() else {
+            continue;
         };
-
-        // For each predecessor, find the reaching definition and create PhiSource
-        for pred_id in preds {
-            let sym = match converter.to_rename.get(&var_name) {
-                Some(&s) => s,
-                None => continue,
+        let Some(bb_idx) = converter.func.block_index(bb_id) else {
+            continue;
+        };
+        let unvisited_preds: Vec<BasicBlockId> = converter.func.blocks[bb_idx]
+            .parents
+            .iter()
+            .copied()
+            .filter(|p| !visited.contains(p))
+            .collect();
+        if unvisited_preds.is_empty() {
+            continue;
+        }
+        for pred_id in unvisited_preds {
+            let Some(pred_idx) = converter.func.block_index(pred_id) else {
+                continue;
             };
-            let val = lookup_var_in_pred(
-                converter.func,
-                &converter.dom,
-                &converter.phis,
-                pred_id,
-                &var_name,
-                sym,
-            )
-            .unwrap_or_else(|| converter.undef_pseudo());
-
-            // Allocate PhiSource target pseudo
-            let phisrc_pseudo = converter.alloc_phi();
-
-            // Create PhiSource instruction with back-pointer to owning phi
-            let mut phisrc = Instruction::phi_source(phisrc_pseudo, val, phi_typ, phi_size);
-            phisrc.phi_list = vec![(bb_id, phi_target)];
-
-            // Insert into predecessor block before terminator
-            if let Some(pred_bb) = converter.func.get_block_mut(pred_id) {
-                pred_bb.insert_before_terminator(phisrc);
-            }
-
-            // Add PhiSource target to phi's phi_list
-            if let Some(bb) = converter.func.get_block_mut(bb_id) {
-                if let Some(phi_insn) = bb.insns.get_mut(phi_idx) {
-                    phi_insn.phi_list.push((pred_id, phisrc_pseudo));
-                }
+            for &(phi_idx, var_idx) in &phis {
+                let Some(phi_target) = converter.func.blocks[bb_idx]
+                    .insns
+                    .get(phi_idx)
+                    .and_then(|i| i.target)
+                else {
+                    continue;
+                };
+                let val = converter.undef_pseudo();
+                let phisrc_pseudo = converter.alloc_phi();
+                let mut phisrc = Instruction::phi_source(
+                    phisrc_pseudo,
+                    val,
+                    converter.vars[var_idx].typ,
+                    converter.vars[var_idx].size,
+                );
+                phisrc.phi_list = vec![(bb_id, phi_target)];
+                converter.func.blocks[pred_idx].insert_before_terminator(phisrc);
+                converter.func.blocks[bb_idx].insns[phi_idx]
+                    .phi_list
+                    .push((pred_id, phisrc_pseudo));
             }
         }
-    }
-}
-
-/// Find the reaching definition of a variable in a predecessor block.
-///
-/// For phi operand filling, we need to find the LAST definition of a variable
-/// that reaches a predecessor block. This is tricky for back-edges in loops:
-///
-/// In a loop like:
-///   .L1: phi %x = [.L0: %init], [.L2: ???]
-///        ... use %x ...
-///        %new = %x + 1
-///        store %x, %new
-///        br .L2
-///   .L2: cbr .L1, .L3
-///
-/// When filling the phi operand from .L2, we need %new (the stored value),
-/// not the phi target. So we check stores BEFORE checking phis.
-fn lookup_var_in_pred(
-    func: &Function,
-    dom: &DomTree,
-    phis: &Phis,
-    bb_id: BasicBlockId,
-    var: &str,
-    sym: PseudoId,
-) -> Option<PseudoId> {
-    // Walk up the dominator tree from this predecessor looking for a definition
-    let mut current = bb_id;
-
-    loop {
-        let bb = func.get_block(current)?;
-
-        // Check for store in this block (walking backwards) FIRST
-        // This is important for back-edges: the store happens after the phi
-        for insn in bb.insns.iter().rev() {
-            // Matched by pseudo identity, not by name: a global reached
-            // through a block-scoped `extern` carries the same name as a
-            // parameter that shadows it, and its store is not ours.
-            if insn.op == Opcode::Store && insn.src.len() >= 2 && insn.src[0] == sym {
-                return Some(insn.src[1]);
-            }
-        }
-
-        // Check for phi in this block (only if no store found)
-        if let Some(&phi_idx) = phis.get(&bb.id).and_then(|m| m.get(var)) {
-            if let Some(phi_insn) = bb.insns.get(phi_idx) {
-                return phi_insn.target;
-            }
-        }
-
-        // Move to immediate dominator
-        current = dom.idom(bb.id)?;
     }
 }
 
@@ -642,11 +524,228 @@ fn remove_dead_stores(func: &mut Function, dead_stores: &[Site]) {
 /// New pseudos come from `func.alloc_pseudo`, so `func.next_pseudo` must
 /// already be above every id the function names (validator I13).
 pub fn ssa_convert(func: &mut Function, types: &TypeTable) {
-    convert(func, types);
+    let _ = convert_impl(func, types, false);
 }
 
-/// [`ssa_convert`], handing back the phi each variable got in each block.
-fn convert(func: &mut Function, types: &TypeTable) -> Phis {
+/// Convert a function to SSA form, optionally keeping non-synthetic user
+/// locals and parameters in their stack slots (`keep_user_locals` for `-g -O0`).
+pub fn ssa_convert_with_options(func: &mut Function, types: &TypeTable, keep_user_locals: bool) {
+    let _ = convert_impl(func, types, keep_user_locals);
+}
+
+/// Promote scalar locals whose addresses became non-escaping after inlining
+/// (e.g. `static inline void inc(int *p) { (*p)++; }` called as `inc(&x)`).
+///
+/// Resolves `SymAddr` / `Copy` / zero-offset address chains through `AddrMap`
+/// and fails closed if any alias pseudo reaches any instruction other than a
+/// whole-variable, same-register-class, non-observable `Load`/`Store` or
+/// another alias-forwarding instruction. Returns whether any local was
+/// promoted.
+pub fn promote_after_inlining(func: &mut Function, types: &TypeTable) -> bool {
+    if func.blocks.is_empty()
+        || func.receives_nonlocal_goto()
+        || func
+            .blocks
+            .iter()
+            .any(|b| b.addr_taken || b.insns.first().is_some_and(|i| i.op == Opcode::LandingPad))
+    {
+        return false;
+    }
+
+    let addrs = AddrMap::build(func);
+
+    // Seed eligible scalar locals by their `Sym` pseudo.
+    let mut by_sym: HashMap<PseudoId, (String, Option<VarInfo>)> = func
+        .locals
+        .iter()
+        .filter_map(|(name, local)| {
+            if !local.is_ordinary(types)
+                || !types.is_scalar(local.typ)
+                || types.is_complex(local.typ)
+            {
+                return None;
+            }
+            Some((
+                local.sym,
+                (
+                    name.clone(),
+                    Some(VarInfo {
+                        typ: local.typ,
+                        size: types.value_bits(local.typ),
+                        ..Default::default()
+                    }),
+                ),
+            ))
+        })
+        .collect();
+    if by_sym.is_empty() {
+        return false;
+    }
+
+    // Map every pseudo that resolves to `(Local(sym), offset == 0)` back to `sym`.
+    let mut alias_of: HashMap<PseudoId, PseudoId> = HashMap::new();
+    for &sym in by_sym.keys() {
+        alias_of.insert(sym, sym);
+    }
+    for bb in &func.blocks {
+        for insn in &bb.insns {
+            let Some(target) = insn.target else {
+                continue;
+            };
+            if matches!(
+                insn.op,
+                Opcode::SymAddr | Opcode::Copy | Opcode::Add | Opcode::Sub
+            ) {
+                let loc = addrs.object_of(func, target);
+                if let (MemBase::Local(sym), Some(0)) = (loc.base, loc.offset) {
+                    if by_sym.contains_key(&sym) {
+                        alias_of.insert(target, sym);
+                    }
+                }
+            }
+        }
+    }
+
+    // Fail-closed scan over every instruction: any mention of a local or its
+    // address alias outside an alias-propagating op or an exact whole-variable,
+    // same-register-class, non-observable Load/Store disqualifies the local.
+    for bb in &func.blocks {
+        for insn in &bb.insns {
+            if insn.op == Opcode::Nop {
+                continue;
+            }
+            let accessed = (matches!(insn.op, Opcode::Store | Opcode::Load)
+                && !insn.src.is_empty())
+            .then(|| insn.src[0]);
+
+            // A pure address-forwarding instruction (`SymAddr`, `Copy`,
+            // `Add/Sub` by 0) whose target stays an alias of the same local
+            // does not escape that local.
+            let forwarding_sym = insn.target.and_then(|t| {
+                matches!(
+                    insn.op,
+                    Opcode::SymAddr | Opcode::Copy | Opcode::Add | Opcode::Sub
+                )
+                .then(|| alias_of.get(&t).copied())
+                .flatten()
+            });
+
+            for p in insn.mentioned() {
+                if Some(p) == accessed {
+                    continue;
+                }
+                if let Some(&sym) = alias_of.get(&p) {
+                    if forwarding_sym == Some(sym) {
+                        continue;
+                    }
+                    if let Some((_, slot)) = by_sym.get_mut(&sym) {
+                        *slot = None;
+                    }
+                }
+            }
+
+            let Some(addr) = accessed else {
+                continue;
+            };
+            let Some(&sym) = alias_of.get(&addr) else {
+                continue;
+            };
+            let Some((_, slot @ Some(_))) = by_sym.get_mut(&sym) else {
+                continue;
+            };
+            let info = slot.as_mut().unwrap();
+
+            // Must be a non-observable whole-variable access in the same
+            // register file (no float/int type-punning).
+            let same_class = insn
+                .typ
+                .is_some_and(|t| types.is_float(t) == types.is_float(info.typ));
+            if insn.is_volatile_access()
+                || insn.access().observable()
+                || insn.offset != 0
+                || insn.size != info.size
+                || !same_class
+                || insn.src[1..].contains(&addr)
+            {
+                *slot = None;
+                continue;
+            }
+
+            info.use_count += 1;
+            if insn.op == Opcode::Store {
+                info.store_count += 1;
+                if info.def_blocks.last() != Some(&bb.id) {
+                    info.def_blocks.push(bb.id);
+                }
+            }
+        }
+    }
+
+    // Collect surviving candidates in sorted-name order for determinism.
+    let mut candidates: Vec<(String, PseudoId, VarInfo)> = by_sym
+        .into_iter()
+        .filter_map(|(sym, (name, info))| {
+            let info = info.filter(|i| !i.addr_taken && i.store_count > 0)?;
+            Some((name, sym, info))
+        })
+        .collect();
+    if candidates.is_empty() {
+        return false;
+    }
+    candidates.sort_by(|a, b| a.0.cmp(&b.0));
+
+    // Group aliases per surviving `sym`.
+    let mut aliases_by_sym: HashMap<PseudoId, Vec<PseudoId>> = HashMap::new();
+    for (alias, sym) in alias_of {
+        aliases_by_sym.entry(sym).or_default().push(alias);
+    }
+
+    let dom = domtree_build(func);
+    let mut converter = SsaConverter::new(func, dom);
+
+    for (name, sym, var_info) in candidates {
+        let var_idx = converter.vars.len();
+        converter.vars.push(PromotedVar {
+            #[cfg(test)]
+            name,
+            typ: var_info.typ,
+            size: var_info.size,
+        });
+        if let Some(aliases) = aliases_by_sym.get(&sym) {
+            for &alias in aliases {
+                converter.addr_to_var.insert(alias, var_idx);
+            }
+        } else {
+            converter.addr_to_var.insert(sym, var_idx);
+        }
+        #[cfg(not(test))]
+        let _ = name;
+        insert_phi_nodes(&mut converter, var_idx, &var_info);
+    }
+
+    let mut def_stack = DefStack::new(converter.vars.len());
+    let entry = converter.func.entry;
+    let visited = rename_block(&mut converter, entry, &mut def_stack);
+    fill_unreachable_phi_operands(&mut converter, &visited);
+
+    let dead_stores = std::mem::take(&mut converter.dead_stores);
+    remove_dead_stores(converter.func, &dead_stores);
+    converter.func.remove_nops();
+    converter.func.form = super::IrForm::Ssa;
+    true
+}
+
+/// [`ssa_convert`], handing back the phi each variable got in each block (for tests).
+#[cfg(test)]
+fn convert(func: &mut Function, types: &TypeTable, keep_user_locals: bool) -> Phis {
+    convert_impl(func, types, keep_user_locals)
+}
+
+fn convert_impl(
+    func: &mut Function,
+    types: &TypeTable,
+    keep_user_locals: bool,
+) -> HashMap<BasicBlockId, HashMap<String, usize>> {
     // A `__builtin_longjmp` comes back to a `__builtin_setjmp` from any call
     // after it, an edge the CFG does not have, and gcc's contract is that
     // the receiver sees what the function stored before that call -- not
@@ -655,71 +754,73 @@ fn convert(func: &mut Function, types: &TypeTable) -> Phis {
     // its value at the setjmp instead. In memory, every call is a barrier
     // that the store precedes and the receiver's load follows.
     if func.blocks.is_empty() || func.receives_nonlocal_goto() {
-        return Phis::new();
+        func.form = super::IrForm::Ssa;
+        return HashMap::new();
     }
 
     // Phase 0: Build the dominator tree, and from it every block's dominance
-    // frontier, once for the function (`SsaConverter::new`). Each variable's
-    // iterated frontier is then a worklist over the frontiers of its
-    // definition blocks, costing what it reads rather than a walk of the
-    // dominator subtree below every definition -- which, in a function of
-    // many locals, each in a block scope dominating the rest of the
-    // function, was quadratic.
+    // frontier, once for the function (`SsaConverter::new`).
     let dom = domtree_build(func);
-
     let mut converter = SsaConverter::new(func, dom);
 
     // Phase 1: Analyze variables and insert phi nodes. Process local
-    // names in sorted order so phi pseudo IDs are stable across runs
-    // (HashMap iteration order is randomized by RandomState and would
-    // otherwise produce non-deterministic IR).
-    let mut analyzed = analyze_variables(converter.func, types);
+    // names in sorted order so phi pseudo IDs are stable across runs.
+    let mut analyzed = analyze_variables(converter.func, types, keep_user_locals);
     let mut local_names: Vec<String> = analyzed.keys().cloned().collect();
     local_names.sort();
 
-    for var_name in &local_names {
-        if let Some(var_info) = analyzed.remove(var_name) {
-            // Skip if no stores
-            if var_info.store_count == 0 {
-                continue;
-            }
-
-            // A variable used entirely within one block takes this same path
-            // rather than a fast path of its own. For straight-line code the
-            // iterated dominance frontier is empty, so `insert_phi_nodes`
-            // inserts nothing and `DefStack` alone carries the reaching
-            // definition down the block. For a local declared inside a loop
-            // body the frontier is *not* empty, and the phi is not optional:
-            // reading the variable before writing it reads the previous
-            // iteration. A linear single-block rewrite would have to detect
-            // that case and decline it; the general algorithm just places the
-            // phi at the loop header and is right by construction.
-
-            // Mark for renaming
-            let sym = match converter.func.get_local(var_name) {
-                Some(local) => local.sym,
-                None => continue,
-            };
-            converter.to_rename.insert(var_name.clone(), sym);
-
-            // Insert phi nodes at IDF
-            insert_phi_nodes(&mut converter, var_name, &var_info);
+    for var_name in local_names {
+        let Some(var_info) = analyzed.remove(&var_name) else {
+            continue;
+        };
+        if var_info.store_count == 0 {
+            continue;
         }
+        let Some(local) = converter.func.get_local(&var_name) else {
+            continue;
+        };
+        let sym = local.sym;
+        let var_idx = converter.vars.len();
+        converter.vars.push(PromotedVar {
+            #[cfg(test)]
+            name: var_name,
+            typ: var_info.typ,
+            size: var_info.size,
+        });
+        converter.addr_to_var.insert(sym, var_idx);
+
+        // Insert phi nodes at IDF
+        insert_phi_nodes(&mut converter, var_idx, &var_info);
     }
 
-    // Phase 2: Rename variables
-    let mut def_stack = DefStack::new();
+    // Phase 2: Rename variables and fill successor phi operands in one
+    // linear-time pre-order walk of the dominator tree.
+    let mut def_stack = DefStack::new(converter.vars.len());
     let entry = converter.func.entry;
-    rename_block(&mut converter, entry, &mut def_stack);
-
-    // Fill in phi operands
-    fill_phi_operands(&mut converter);
+    let visited = rename_block(&mut converter, entry, &mut def_stack);
+    fill_unreachable_phi_operands(&mut converter, &visited);
 
     // Phase 3: Remove dead stores
     let dead_stores = std::mem::take(&mut converter.dead_stores);
     remove_dead_stores(converter.func, &dead_stores);
 
-    converter.phis
+    converter.func.form = super::IrForm::Ssa;
+
+    #[cfg(test)]
+    {
+        let mut out: Phis = HashMap::new();
+        for (bb_id, entries) in &converter.block_phis {
+            let map = out.entry(*bb_id).or_default();
+            for &(insn_idx, var_idx) in entries {
+                map.insert(converter.vars[var_idx].name.clone(), insn_idx);
+            }
+        }
+        out
+    }
+    #[cfg(not(test))]
+    {
+        HashMap::new()
+    }
 }
 
 #[cfg(test)]
@@ -816,7 +917,7 @@ mod tests {
         let types = TypeTable::new(&Target::host());
         let func = make_simple_if_cfg(&types);
 
-        let info = analyze_variables(&func, &types).remove("x").unwrap();
+        let info = analyze_variables(&func, &types, false).remove("x").unwrap();
         assert_eq!(info.store_count, 2); // One in entry, one in then
         assert_eq!(info.def_blocks.len(), 2);
         assert!(!info.addr_taken);
@@ -1024,7 +1125,7 @@ mod tests {
         let types = TypeTable::new(&Target::host());
         let mut func = make_goto_dispatch_cfg(&types);
 
-        let phis = convert(&mut func, &types);
+        let phis = convert(&mut func, &types, false);
 
         // dispatch(1) must have a phi for 'x' because it's a merge point
         // where the value of x from entry (x=0) meets the value from handler0 (x=10)
@@ -1097,7 +1198,7 @@ mod tests {
         let types = TypeTable::new(&Target::host());
         let mut func = make_simple_if_cfg(&types);
 
-        let phis = convert(&mut func, &types);
+        let phis = convert(&mut func, &types, false);
 
         // merge(3) has phi for 'x' with predecessors then(1) and else(2)
         let phi_insn = phi_of(&func, &phis, BasicBlockId(3), "x").expect("a phi for x");
@@ -1126,7 +1227,7 @@ mod tests {
         let types = TypeTable::new(&Target::host());
         let mut func = make_simple_if_cfg(&types);
 
-        let phis = convert(&mut func, &types);
+        let phis = convert(&mut func, &types, false);
 
         let phi_target = phi_of(&func, &phis, BasicBlockId(3), "x")
             .unwrap()
@@ -1154,7 +1255,7 @@ mod tests {
         let types = TypeTable::new(&Target::host());
         let mut func = make_goto_dispatch_cfg(&types);
 
-        let phis = convert(&mut func, &types);
+        let phis = convert(&mut func, &types, false);
 
         let phi_insn =
             phi_of(&func, &phis, BasicBlockId(1), "x").expect("dispatch has a phi for x");
@@ -1337,7 +1438,7 @@ mod tests {
         func.rebuild_block_idx();
 
         assert!(
-            !analyze_variables(&func, &types).contains_key("z"),
+            !analyze_variables(&func, &types, false).contains_key("z"),
             "a variable accessed at a width other than its own must not promote"
         );
 
@@ -1387,7 +1488,7 @@ mod tests {
         func.rebuild_block_idx();
 
         assert!(
-            !analyze_variables(&func, &types).contains_key("x"),
+            !analyze_variables(&func, &types, false).contains_key("x"),
             "a symbol reaching an unmodelled opcode must count as address-taken"
         );
     }
@@ -1430,7 +1531,7 @@ mod tests {
         func.blocks = vec![entry];
         func.rebuild_block_idx();
 
-        let analyzed = analyze_variables(&func, &types);
+        let analyzed = analyze_variables(&func, &types, false);
         assert!(!analyzed.contains_key("a"), "a escapes into the call");
         assert!(!analyzed.contains_key("c"), "c's address is stored into b");
         let b_info = analyzed.get("b").expect("b is promotable");
@@ -1568,6 +1669,39 @@ mod tests {
             copy.src,
             vec![phi_target],
             "the read-before-write must take the header phi"
+        );
+    }
+
+    /// Post-inlining SSA promotion (`IRCORE-5`): a local passed by pointer to
+    /// an inlined helper (`static inline void inc(int *p) { (*p)++; }`) stops
+    /// escaping after inlining and promotes cleanly to a loop phi in registers.
+    #[test]
+    fn promote_after_inlining_promotes_non_escaping_inlined_pointer_local() {
+        let src = r#"
+static inline void inc(int *p) { (*p)++; }
+int sum(int n) {
+    int x = 0;
+    for (int i = 0; i < n; i++) {
+        inc(&x);
+    }
+    return x;
+}
+"#;
+        let target = Target::host();
+        let (mut module, types) =
+            crate::ir::linearize::test_linearize::linearize_source_with_types(src, &target);
+        let opt = crate::opt::Optimization::from_flag("2").unwrap();
+        crate::opt::optimize_module(&mut module, &types, opt, &target);
+        let f = module.functions.iter().find(|f| f.name == "sum").unwrap();
+        let has_mem_ops = f
+            .blocks
+            .iter()
+            .flat_map(|b| &b.insns)
+            .any(|i| matches!(i.op, Opcode::Load | Opcode::Store));
+        assert!(
+            !has_mem_ops,
+            "x should be promoted out of memory after inlining inc(&x):\n{}",
+            f.display(&types)
         );
     }
 }

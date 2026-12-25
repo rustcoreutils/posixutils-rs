@@ -209,13 +209,16 @@ pub struct CodeGenBase<I: LirInst> {
     /// static function is known to be called only directly.
     pub optimizing: bool,
     /// Under branch protection, where an indirect branch may land.
-    pub landing_pads: super::landing_pads::LandingPads,
+    pub branch_targets: super::branch_targets::BranchTargets,
     /// How far the body of the function being emitted moves the stack
     /// pointer below its frame; see [`Self::sp_lowered`].
     pub excursion: super::stack_usage::Excursion,
     /// The stack use of each function emitted, for `-fstack-usage`; see
     /// [`Self::record_stack_usage`].
     pub stack_usage: Vec<super::stack_usage::StackUsage>,
+    /// Assembler symbol names declared with GCC `__asm__("label")` that must
+    /// skip target prefix decoration (e.g. Mach-O leading `_`).
+    pub verbatim_symbols: std::collections::HashSet<String>,
 }
 
 /// The own section of `global` under `-fdata-sections` or `retain`, named as
@@ -223,35 +226,54 @@ pub struct CodeGenBase<I: LirInst> {
 /// name -- `.bss.x`, `.tdata.x`, `.rodata.x`, `.data.rel.ro.x`, `.data.x`
 /// -- and marked `R` when retained.
 fn own_data_section(global: &crate::ir::GlobalDef, zero_init: bool) -> Directive {
+    use super::lir::SectionKind;
     let name = &global.name;
     let retain = global.symbol_attrs.retain;
-    let r = if retain { "R" } else { "" };
-    let (name, flags) = if global.is_thread_local {
-        if matches!(global.init, Initializer::None) {
+    let (name, flags, kind) = if global.is_thread_local {
+        if global.init.is_all_zero() {
             (
-                format!(".tbss.{name},\"awT{r}\",@nobits"),
+                format!(".tbss.{name}"),
                 SectionFlags::ThreadLocal,
+                SectionKind::Nobits,
             )
         } else {
-            (format!(".tdata.{name}"), SectionFlags::ThreadLocal)
+            (
+                format!(".tdata.{name}"),
+                SectionFlags::ThreadLocal,
+                SectionKind::Progbits,
+            )
         }
     } else if global.is_const {
         if global.init.has_reloc() {
-            (format!(".data.rel.ro.{name}"), SectionFlags::Writable)
+            (
+                format!(".data.rel.ro.{name}"),
+                SectionFlags::Writable,
+                SectionKind::Progbits,
+            )
         } else {
-            (format!(".rodata.{name}"), SectionFlags::ReadOnly)
+            (
+                format!(".rodata.{name}"),
+                SectionFlags::ReadOnly,
+                SectionKind::Progbits,
+            )
         }
     } else if zero_init {
         (
-            format!(".bss.{name},\"aw{r}\",@nobits"),
+            format!(".bss.{name}"),
             SectionFlags::Writable,
+            SectionKind::Nobits,
         )
     } else {
-        (format!(".data.{name}"), SectionFlags::Writable)
+        (
+            format!(".data.{name}"),
+            SectionFlags::Writable,
+            SectionKind::Progbits,
+        )
     };
     Directive::NamedSection {
         name,
         flags,
+        kind,
         retain,
     }
 }
@@ -319,18 +341,13 @@ impl<I: LirInst + EmitAsm> CodeGenBase<I> {
         if recorded_here {
             let label = format!(".LPFE{}", self.patchable_entries);
             self.patchable_entries += 1;
-            let word = match self.target.arch {
-                crate::target::Arch::X86_64 => ".quad",
-                crate::target::Arch::Aarch64 => ".8byte",
-            };
-            directives.push(Directive::Verbatim(format!(
-                "\t.section\t__patchable_function_entries,\"awo\",@progbits,{label}\n\
-                 \t.p2align 3\n\t{word}\t{label}"
-            )));
+            directives.push(Directive::PatchableEntryRecord {
+                label: label.clone(),
+            });
             directives.push(self.function_section(func).unwrap_or(Directive::Text));
             directives.push(Directive::local_label(label));
         }
-        directives.extend((0..nops).map(|_| Directive::Raw("nop".to_string())));
+        directives.extend((0..nops).map(|_| Directive::Nop));
         directives
     }
 
@@ -367,10 +384,35 @@ impl<I: LirInst + EmitAsm> CodeGenBase<I> {
             patchable_entries: 0,
             eh: Default::default(),
             optimizing: false,
-            landing_pads: Default::default(),
+            branch_targets: Default::default(),
             excursion: Default::default(),
             stack_usage: Vec::new(),
+            verbatim_symbols: std::collections::HashSet::new(),
         }
+    }
+
+    /// Construct a global [`Symbol`], preserving verbatim status if `name`
+    /// was declared via GCC `__asm__("label")`.
+    pub fn global_sym(&self, name: impl Into<String>) -> Symbol {
+        let name = name.into();
+        let is_verbatim = self.verbatim_symbols.contains(&name);
+        Symbol::global(name).with_verbatim(is_verbatim)
+    }
+
+    /// Construct a [`Symbol::named`], preserving verbatim status if `name`
+    /// was declared via GCC `__asm__("label")`.
+    pub fn named_sym(&self, name: impl Into<String>) -> Symbol {
+        let name = name.into();
+        let is_verbatim = self.verbatim_symbols.contains(&name);
+        Symbol::named(name).with_verbatim(is_verbatim)
+    }
+
+    /// Construct a [`Symbol::extern_sym`], preserving verbatim status if `name`
+    /// was declared via GCC `__asm__("label")`.
+    pub fn extern_sym(&self, name: impl Into<String>) -> Symbol {
+        let name = name.into();
+        let is_verbatim = self.verbatim_symbols.contains(&name);
+        Symbol::extern_sym(name).with_verbatim(is_verbatim)
     }
 
     /// Note which symbols bind within the output being built, whatever
@@ -399,16 +441,20 @@ impl<I: LirInst + EmitAsm> CodeGenBase<I> {
             return;
         }
         let executable = !self.tls.shared_code;
-        let local_visibility =
-            |visibility: Option<&str>| matches!(visibility, Some("hidden" | "internal"));
+        let local_visibility = |visibility: Option<crate::token::preprocess::SymbolVisibility>| {
+            visibility.is_some_and(|v| v.binds_locally())
+        };
         let functions = module
             .functions
             .iter()
             .filter(|f| {
-                let visibility = f.symbol_attrs.visibility.as_deref();
+                let visibility = f.symbol_attrs.visibility;
                 f.is_static
                     || local_visibility(visibility)
-                    || (f.emit && (executable || visibility == Some("protected")))
+                    || (f.emit
+                        && (executable
+                            || visibility
+                                == Some(crate::token::preprocess::SymbolVisibility::Protected)))
             })
             .map(|f| &f.name);
         let objects = module
@@ -416,7 +462,7 @@ impl<I: LirInst + EmitAsm> CodeGenBase<I> {
             .iter()
             .filter(|g| {
                 g.is_static
-                    || local_visibility(g.symbol_attrs.visibility.as_deref())
+                    || local_visibility(g.symbol_attrs.visibility)
                     || (executable && !self.is_common(g))
             })
             .map(|g| &g.name);
@@ -426,12 +472,12 @@ impl<I: LirInst + EmitAsm> CodeGenBase<I> {
             .aliases
             .iter()
             .filter(|a| a.form == crate::parse::ast::AliasForm::Alias)
-            .filter(|a| a.is_static || executable || local_visibility(a.visibility.as_deref()))
+            .filter(|a| a.is_static || executable || local_visibility(a.visibility))
             .map(|a| &a.name);
         let declared = module
             .declared_symbol_attrs
             .iter()
-            .filter(|(_, attrs)| local_visibility(attrs.visibility.as_deref()) && !attrs.weak)
+            .filter(|(_, attrs)| local_visibility(attrs.visibility) && !attrs.weak)
             .map(|(name, _)| name);
         let binds_locally = functions
             .chain(objects)
@@ -456,7 +502,7 @@ impl<I: LirInst + EmitAsm> CodeGenBase<I> {
             && !global.symbol_attrs.retain
             && global.symbol_attrs.section.is_none()
             && !is_private_name(&global.name)
-            && matches!(global.init, Initializer::None)
+            && global.is_tentative
     }
 
     /// Whether the definition with `attrs` is retained: `retain`, which
@@ -471,16 +517,25 @@ impl<I: LirInst + EmitAsm> CodeGenBase<I> {
     /// drop it -- or, retained, must keep it.
     pub fn function_section(&self, func: &Function) -> Option<Directive> {
         let retain = self.retains(&func.symbol_attrs);
-        let name = match &func.symbol_attrs.section {
-            Some(name) => name.clone(),
-            None if (self.layout.function_sections || retain) && self.target.os != Os::MacOS => {
-                format!(".text.{}", func.name)
+        let (name, kind) = match &func.symbol_attrs.section {
+            Some(name) => {
+                let kind = if name.contains(',') {
+                    super::lir::SectionKind::VerbatimFlags
+                } else {
+                    super::lir::SectionKind::Progbits
+                };
+                (name.clone(), kind)
             }
+            None if (self.layout.function_sections || retain) && self.target.os != Os::MacOS => (
+                format!(".text.{}", func.name),
+                super::lir::SectionKind::Progbits,
+            ),
             None => return None,
         };
         Some(Directive::NamedSection {
             name,
             flags: SectionFlags::Code,
+            kind,
             retain,
         })
     }
@@ -692,19 +747,10 @@ impl<I: LirInst + EmitAsm> CodeGenBase<I> {
 
     /// Emit all buffered LIR instructions to the output string
     pub fn emit_all(&mut self) {
-        self.emit_all_with(|_, _| {});
-    }
-
-    /// [`Self::emit_all`], with `retarget` shown each instruction before it
-    /// is emitted and free to change the target it is emitted for: what a
-    /// function's own attributes change of the command line's choices.
-    pub fn emit_all_with(&mut self, mut retarget: impl FnMut(&I, &mut Target)) {
         let comment = asm_comment_prefix(&self.target);
-        let mut target = self.target.clone();
         for (idx, inst) in self.lir_buffer.iter().enumerate() {
             let before = self.output.len();
-            retarget(inst, &mut target);
-            inst.emit(&target, &mut self.output);
+            inst.emit(&self.target, &mut self.output);
             let Some(text) = self.lir_comments.get(&idx) else {
                 continue;
             };
@@ -741,7 +787,7 @@ impl<I: LirInst + EmitAsm> CodeGenBase<I> {
         }
         self.push_directive(Directive::Text);
         if self.cfi == crate::target::Cfi::DebugFrame {
-            self.push_directive(Directive::Raw(".cfi_sections .debug_frame".into()));
+            self.push_directive(Directive::CfiSectionsDebugFrame);
         }
     }
 
@@ -831,6 +877,73 @@ impl<I: LirInst + EmitAsm> CodeGenBase<I> {
         self.last_debug_file = file;
     }
 
+    /// Emit the standard function header directives (section, visibility,
+    /// optional AArch64 `.variant_pcs`, ELF `.type`, alignment, patchable
+    /// entry prefix, function label, entry `.loc`, `.cfi_startproc`, and EH
+    /// function setup). Shared by both x86-64 and AArch64 backends (CALL-9).
+    pub fn emit_function_header(
+        &mut self,
+        func: &Function,
+        min_align_pow2: u32,
+        emit_variant_pcs: bool,
+        pic_mode: bool,
+    ) {
+        let (is_static, name) = (func.is_static, func.name.as_str());
+        self.push_directive(Directive::Blank);
+        self.push_directive(Directive::Text);
+
+        // A named section replaces .text for this function.
+        if let Some(section) = self.function_section(func) {
+            self.push_directive(section);
+        }
+
+        let sym = self.global_sym(name);
+        // Skip .globl for static functions (internal linkage)
+        if !is_static {
+            if func.symbol_attrs.weak {
+                self.push_directive(Directive::Weak(
+                    sym.clone(),
+                    super::lir::WeakKind::Definition,
+                ));
+            } else {
+                self.push_directive(Directive::Global(sym.clone()));
+            }
+        }
+        if let Some(how) = func.symbol_attrs.visibility {
+            self.push_directive(Directive::Visibility(sym.clone(), how));
+        }
+
+        // A vector-PCS function says so, as gcc's does (AArch64 ELF only).
+        if emit_variant_pcs && func.vector_pcs {
+            self.push_directive(Directive::VariantPcs(sym.clone()));
+        }
+
+        // ELF-only type (handled by Directive::emit which skips on macOS)
+        self.push_directive(Directive::Type {
+            sym: sym.clone(),
+            kind: super::lir::SymbolType::Function,
+        });
+
+        for directive in self.function_alignment(func, min_align_pow2) {
+            self.push_directive(directive);
+        }
+        for directive in self.patchable_entry(func, true) {
+            self.push_directive(directive);
+        }
+
+        // Function label
+        self.push_directive(Directive::GlobalLabel(sym));
+
+        // Opening `.loc` before `.cfi_startproc` so breakpoints on the
+        // function entry address have a line-table row.
+        self.emit_function_entry_loc(func);
+
+        if self.cfi.emitted() {
+            self.push_directive(Directive::CfiStartProc);
+        }
+        self.eh_begin_function(func, pic_mode);
+    }
+
     /// What the unit emits once, after the globals ahead of its first
     /// file-scope asm and before its functions: the attributes of symbols it
     /// only declares, its aliases, its string literals, and the DWARF
@@ -896,14 +1009,15 @@ impl<I: LirInst + EmitAsm> CodeGenBase<I> {
             {
                 continue;
             }
+            let sym = self.global_sym(name);
             if attrs.weak {
                 self.push_directive(Directive::Weak(
-                    Symbol::global(name),
+                    sym.clone(),
                     crate::arch::lir::WeakKind::Reference,
                 ));
             }
-            if let Some(how) = &attrs.visibility {
-                self.push_directive(Directive::Visibility(Symbol::global(name), how.clone()));
+            if let Some(how) = attrs.visibility {
+                self.push_directive(Directive::Visibility(sym, how));
             }
         }
     }
@@ -915,7 +1029,8 @@ impl<I: LirInst + EmitAsm> CodeGenBase<I> {
     /// which is what makes `.set` name its resolver rather than itself.
     pub fn emit_symbol_aliases(&mut self, module: &Module) {
         for alias in &module.aliases {
-            let sym = Symbol::global(&alias.name);
+            let sym = self.global_sym(&alias.name);
+            let target_sym = self.global_sym(&alias.target);
             if alias.weak && !alias.is_static {
                 self.push_directive(Directive::Weak(
                     sym.clone(),
@@ -924,8 +1039,8 @@ impl<I: LirInst + EmitAsm> CodeGenBase<I> {
             } else if !alias.is_static {
                 self.push_directive(Directive::Global(sym.clone()));
             }
-            if let Some(how) = &alias.visibility {
-                self.push_directive(Directive::Visibility(sym.clone(), how.clone()));
+            if let Some(how) = alias.visibility {
+                self.push_directive(Directive::Visibility(sym.clone(), how));
             }
             if alias.form == crate::parse::ast::AliasForm::Ifunc {
                 self.push_directive(Directive::Type {
@@ -935,7 +1050,7 @@ impl<I: LirInst + EmitAsm> CodeGenBase<I> {
             }
             self.push_directive(Directive::SymbolAlias {
                 sym,
-                value: Symbol::global(&alias.target),
+                value: target_sym,
             });
         }
     }
@@ -984,15 +1099,13 @@ impl<I: LirInst + EmitAsm> CodeGenBase<I> {
             && named_section.is_none()
             && !global.symbol_attrs.weak
             && global.symbol_attrs.visibility.is_none();
+        let gsym = self.global_sym(&global.name);
         if !size.is_zero() && self.is_common(global) {
-            if let Some(how) = &global.symbol_attrs.visibility {
-                self.push_directive(Directive::Visibility(
-                    Symbol::global(&global.name),
-                    how.clone(),
-                ));
+            if let Some(how) = global.symbol_attrs.visibility {
+                self.push_directive(Directive::Visibility(gsym.clone(), how));
             }
             self.push_directive(Directive::Comm {
-                sym: Symbol::global(&global.name),
+                sym: gsym,
                 size,
                 align,
             });
@@ -1005,33 +1118,48 @@ impl<I: LirInst + EmitAsm> CodeGenBase<I> {
             && named_section.is_none();
         if zero_init && !is_local_label && !own_section {
             if global.is_static {
-                self.push_directive(Directive::bss_local(&global.name, size, align));
+                self.push_directive(Directive::BssLocal {
+                    sym: gsym,
+                    size,
+                    align,
+                });
             } else {
                 // A *definition*, not a common symbol. `.comm` merges across
                 // translation units, so two definitions of one object linked
                 // silently where C17 6.9p5 allows one -- and gcc, which has
                 // defaulted to `-fno-common` since 10, reports it.
-                self.push_directive(Directive::bss_global(&global.name, size, align));
+                self.push_directive(Directive::BssGlobal {
+                    sym: gsym,
+                    size,
+                    align,
+                });
             }
             return;
         }
 
+        let tls_zero = global.is_thread_local && global.init.is_all_zero();
         // Select appropriate section for TLS vs regular data
         if let Some(name) = &named_section {
             let flags = self.named_sections[name];
+            let kind = if name.contains(',') {
+                super::lir::SectionKind::VerbatimFlags
+            } else {
+                super::lir::SectionKind::Progbits
+            };
             self.push_directive(Directive::NamedSection {
                 name: name.clone(),
                 flags,
+                kind,
                 retain,
             });
         } else if own_section {
             self.push_directive(own_data_section(global, zero_init));
         } else if global.is_thread_local {
-            if matches!(global.init, Initializer::None) {
-                // Uninitialized TLS: .tbss section
+            if tls_zero {
+                // Zero-initialized TLS: .tbss section (@nobits)
                 self.push_directive(Directive::Tbss);
             } else {
-                // Initialized TLS: .tdata section
+                // Non-zero initialized TLS: .tdata section
                 self.push_directive(Directive::Tdata);
             }
         } else if global.is_const {
@@ -1052,18 +1180,15 @@ impl<I: LirInst + EmitAsm> CodeGenBase<I> {
         if !global.is_static && !is_local_label {
             if global.symbol_attrs.weak {
                 self.push_directive(Directive::Weak(
-                    Symbol::global(&global.name),
+                    gsym.clone(),
                     crate::arch::lir::WeakKind::Definition,
                 ));
             } else {
-                self.push_directive(Directive::global(&global.name));
+                self.push_directive(Directive::Global(gsym.clone()));
             }
         }
-        if let Some(how) = &global.symbol_attrs.visibility {
-            self.push_directive(Directive::Visibility(
-                Symbol::global(&global.name),
-                how.clone(),
-            ));
+        if let Some(how) = global.symbol_attrs.visibility {
+            self.push_directive(Directive::Visibility(gsym.clone(), how));
         }
 
         // Alignment, before `.type` and `.size` as gcc writes it: they
@@ -1077,18 +1202,25 @@ impl<I: LirInst + EmitAsm> CodeGenBase<I> {
 
         // ELF-only type and size (handled by Directive::emit which skips on macOS)
         // TLS objects have TLS type instead of regular object type
-        if global.is_thread_local {
-            self.push_directive(Directive::type_tls_object(&global.name));
+        let kind = if global.is_thread_local {
+            super::lir::SymbolType::TlsObject
         } else {
-            self.push_directive(Directive::type_object(&global.name));
-        }
-        self.push_directive(Directive::size(&global.name, size));
+            super::lir::SymbolType::Object
+        };
+        self.push_directive(Directive::Type {
+            sym: gsym.clone(),
+            kind,
+        });
+        self.push_directive(Directive::Size {
+            sym: gsym.clone(),
+            size,
+        });
 
         // Label - use local_label for names starting with '.'
         if is_local_label {
             self.push_directive(Directive::local_label(&global.name));
         } else {
-            self.push_directive(Directive::global_label(&global.name));
+            self.push_directive(Directive::GlobalLabel(gsym));
         }
 
         // Emit initializer. Zero-sized objects emit `.size sym, 0` above and
@@ -1096,6 +1228,10 @@ impl<I: LirInst + EmitAsm> CodeGenBase<I> {
         // addresses, matching gcc (ARCH-12).
         if size.is_zero() {
             self.push_directive(Directive::Zero(ByteSize::new(1)));
+        } else if tls_zero && named_section.is_none() {
+            // `.tbss` is `@nobits`: emit `.zero <size>` directly rather than
+            // per-element zero data directives.
+            self.push_directive(Directive::Zero(size));
         } else {
             self.emit_initializer_data(&global.init, size);
         }
@@ -1157,25 +1293,23 @@ impl<I: LirInst + EmitAsm> CodeGenBase<I> {
         }
 
         self.push_directive(Directive::ThreadVars);
+        let gsym = self.global_sym(&global.name);
         if !global.is_static {
             if global.symbol_attrs.weak {
                 self.push_directive(Directive::Weak(
-                    Symbol::global(&global.name),
+                    gsym.clone(),
                     crate::arch::lir::WeakKind::Definition,
                 ));
             } else {
-                self.push_directive(Directive::global(&global.name));
+                self.push_directive(Directive::Global(gsym.clone()));
             }
         }
-        if let Some(how) = &global.symbol_attrs.visibility {
-            self.push_directive(Directive::Visibility(
-                Symbol::global(&global.name),
-                how.clone(),
-            ));
+        if let Some(how) = global.symbol_attrs.visibility {
+            self.push_directive(Directive::Visibility(gsym.clone(), how));
         }
         // Three pointers; keep them pointer-aligned whatever precedes them.
         self.push_directive(Directive::Align(3));
-        self.push_directive(Directive::global_label(&global.name));
+        self.push_directive(Directive::GlobalLabel(gsym));
         self.push_directive(Directive::QuadSym(Symbol::global("_tlv_bootstrap")));
         self.push_directive(Directive::Quad(0));
         self.push_directive(Directive::QuadSym(image));
@@ -1307,10 +1441,29 @@ impl<I: LirInst + EmitAsm> CodeGenBase<I> {
                 total_size,
                 elements,
             } => {
-                // Emit array elements with gaps filled by zeros
+                // Emit array elements with gaps filled by zeros. For 1-byte
+                // integer arrays (BECORE-14), coalesce contiguous scalar bytes
+                // into `Directive::Bytes` instead of one LIR enum per byte.
                 let mut current_offset = ByteSize::ZERO;
+                let mut byte_run: Vec<u8> = Vec::new();
+                let flush_bytes = |this: &mut Self, run: &mut Vec<u8>| {
+                    if !run.is_empty() {
+                        this.push_directive(Directive::Bytes(std::mem::take(run)));
+                    }
+                };
 
                 for (offset, elem_init) in elements {
+                    if *elem_size == ByteSize::new(1)
+                        && *offset == current_offset
+                        && matches!(elem_init, Initializer::Int(_))
+                    {
+                        if let Initializer::Int(val) = elem_init {
+                            byte_run.push(*val as u8);
+                            current_offset = offset.offset_by(ByteSize::new(1));
+                            continue;
+                        }
+                    }
+                    flush_bytes(self, &mut byte_run);
                     // Zero-fill gap before this element
                     self.emit_zero_gap(current_offset, *offset);
 
@@ -1319,6 +1472,7 @@ impl<I: LirInst + EmitAsm> CodeGenBase<I> {
                     current_offset =
                         offset.offset_by(emitted_initializer_bytes(elem_init, *elem_size));
                 }
+                flush_bytes(self, &mut byte_run);
 
                 // Zero-fill remaining space
                 self.emit_zero_gap(current_offset, *total_size);
@@ -1341,11 +1495,11 @@ impl<I: LirInst + EmitAsm> CodeGenBase<I> {
                 self.emit_zero_gap(current_offset, *total_size);
             }
             Initializer::SymAddr(name) => {
-                let sym = Symbol::named(name.clone());
+                let sym = self.named_sym(name.clone());
                 self.push_directive(Directive::QuadSym(sym));
             }
             Initializer::SymAddrOffset(name, offset) => {
-                let sym = Symbol::named(name.clone());
+                let sym = self.named_sym(name.clone());
                 self.push_directive(Directive::QuadSymOffset(sym, *offset));
             }
             Initializer::LabelDiff { end, start, addend } => {
@@ -1359,8 +1513,8 @@ impl<I: LirInst + EmitAsm> CodeGenBase<I> {
                     .expect("a label difference is at most eight bytes");
                 self.push_directive(Directive::SymDifference {
                     size: OperandSize::from_bits(width),
-                    end: Symbol::named(end.clone()),
-                    start: Symbol::named(start.clone()),
+                    end: self.named_sym(end.clone()),
+                    start: self.named_sym(start.clone()),
                     addend: *addend,
                 });
             }
@@ -1456,7 +1610,7 @@ impl<I: LirInst + EmitAsm> CodeGenBase<I> {
             for (priority, name) in entries {
                 self.push_directive(section(priority));
                 self.push_directive(Directive::Align(PTR_ALIGN_LOG2));
-                self.push_directive(Directive::QuadSym(Symbol::global(name.to_string())));
+                self.push_directive(Directive::QuadSym(self.global_sym(name.to_string())));
             }
         }
 
@@ -1482,7 +1636,7 @@ impl<I: LirInst + EmitAsm> CodeGenBase<I> {
 
         self.push_directive(Directive::Text);
         if self.cfi == crate::target::Cfi::DebugFrame {
-            self.push_directive(Directive::Raw(".cfi_sections .debug_frame".into()));
+            self.push_directive(Directive::CfiSectionsDebugFrame);
         }
     }
 
@@ -1502,7 +1656,7 @@ impl<I: LirInst + EmitAsm> CodeGenBase<I> {
         }
         self.push_directive(Directive::Text);
         if self.cfi == crate::target::Cfi::DebugFrame {
-            self.push_directive(Directive::Raw(".cfi_sections .debug_frame".into()));
+            self.push_directive(Directive::CfiSectionsDebugFrame);
         }
     }
 
@@ -1522,7 +1676,7 @@ impl<I: LirInst + EmitAsm> CodeGenBase<I> {
         }
         self.push_directive(Directive::Text);
         if self.cfi == crate::target::Cfi::DebugFrame {
-            self.push_directive(Directive::Raw(".cfi_sections .debug_frame".into()));
+            self.push_directive(Directive::CfiSectionsDebugFrame);
         }
     }
 }
@@ -1916,53 +2070,178 @@ fn undefined_operand_name(name: &str) -> String {
     format!("undefined named operand '{name}'")
 }
 
+/// Configuration passed once to [`create_codegen`] (BECORE-12).
+#[derive(Debug, Clone, Default)]
+pub struct CodegenOptions {
+    pub cfi: crate::target::Cfi,
+    pub pic: bool,
+    pub tls: crate::target::TlsPolicy,
+    pub verbose_asm: bool,
+    pub cf_protection: crate::target::CfProtection,
+    pub stack_clash: Option<crate::target::StackClash>,
+    pub stack_protector: crate::target::StackProtection,
+    pub profiling: Option<crate::target::Profiling>,
+    pub optimizing: bool,
+    pub layout: crate::target::ObjectLayout,
+    pub shape: crate::target::FunctionShape,
+}
+
+impl<I: LirInst> CodeGenBase<I> {
+    /// Apply common unit-level options to the shared codegen state.
+    pub fn apply_options(&mut self, opts: &CodegenOptions) {
+        self.cfi = opts.cfi;
+        self.tls = opts.tls;
+        self.verbose_asm = opts.verbose_asm;
+        self.cf_protection = opts.cf_protection;
+        self.stack_clash = opts.stack_clash;
+        self.stack_protector = opts.stack_protector;
+        self.optimizing = opts.optimizing;
+        self.layout = opts.layout;
+        self.shape = opts.shape;
+    }
+}
+
+/// Architecture hooks plugged into [`generate_unit`] so both backends share
+/// one translation-unit driver (BECORE-12).
+pub(super) trait UnitBackend<I: LirInst> {
+    fn base(&self) -> &CodeGenBase<I>;
+    fn base_mut(&mut self) -> &mut CodeGenBase<I>;
+    fn pic_mode(&self) -> bool;
+
+    /// Populate architecture-specific unit tables (extern/TLS/global-reg/align
+    /// sets) after `CodeGenBase` has planned thread-locals.
+    fn prepare_unit(&mut self, module: &Module, types: &TypeTable);
+
+    /// Whether `func` wants an indirect-branch landing pad under the current
+    /// target options.
+    fn wants_branch_target(&self, func: &Function) -> bool;
+
+    fn emit_header(&mut self);
+    fn emit_global(&mut self, global: &crate::ir::GlobalDef, types: &TypeTable);
+    fn emit_function(&mut self, func: &Function, types: &TypeTable);
+
+    /// Emit any constant pools accumulated during function emission (e.g.
+    /// x86-64 x87/binary128/double constants).
+    fn emit_constant_pools(&mut self) {}
+
+    /// Emit any post-EH-table unit trailer (e.g. x86-64 retpoline thunks).
+    fn emit_unit_trailer(&mut self) {}
+
+    /// Optional ELF `.note.gnu.property` feature bits (CET / BTI / PAC).
+    fn feature_bits(&self) -> Option<u32>;
+}
+
+/// Shared translation-unit code-generation driver (BECORE-12).
+pub(super) fn generate_unit<I: LirInst + EmitAsm, B: UnitBackend<I>>(
+    backend: &mut B,
+    module: &Module,
+    types: &TypeTable,
+    strings: &crate::strings::StringTable,
+) -> String {
+    let pic_mode = backend.pic_mode();
+    {
+        let base = backend.base_mut();
+        base.output.clear();
+        base.clear_lir();
+        base.reset_debug_state();
+        base.emit_debug = module.debug;
+        base.verbatim_symbols = module.verbatim_symbols.iter().cloned().collect();
+        base.plan_thread_locals(module);
+    }
+
+    backend.prepare_unit(module, types);
+
+    let optimizing = backend.base().optimizing;
+    let branch_targets =
+        crate::arch::branch_targets::BranchTargets::plan(module, optimizing, |f| {
+            backend.wants_branch_target(f)
+        });
+    {
+        let base = backend.base_mut();
+        base.plan_named_sections(module, pic_mode);
+        base.plan_local_binding(module);
+        base.branch_targets = branch_targets;
+    }
+
+    backend.emit_header();
+    backend.base_mut().emit_file_table(module);
+
+    // Definitions in runs between file-scope asm statements: each run's
+    // globals, then its functions, then the asm after it.
+    for run in 0..=module.toplevel_asm.len() {
+        for global in module.globals.iter().filter(|g| g.asm_before == run) {
+            backend.emit_global(global, types);
+        }
+        if run == 0 {
+            backend.base_mut().emit_unit_data(module);
+        }
+        for func in module
+            .functions
+            .iter()
+            .filter(|f| f.emit && f.asm_before == run)
+        {
+            backend.emit_function(func, types);
+        }
+        backend.base_mut().emit_toplevel_asm(module, run);
+    }
+
+    backend.base_mut().emit_text_end(module);
+    backend.base_mut().emit_init_arrays(&module.functions);
+    backend.emit_constant_pools();
+
+    if module.debug {
+        let producer = format!("c17 {}", env!("CARGO_PKG_VERSION"));
+        let source_name = module.source_name.as_deref().unwrap_or("unknown");
+        let comp_dir = module.comp_dir.as_deref().unwrap_or(".");
+
+        let base = backend.base_mut();
+        let (low_pc, high_pc) = if module.functions.is_empty() || base.layout.function_sections {
+            (None, None)
+        } else {
+            (Some(".Ltext0"), Some(".Ltext_end"))
+        };
+
+        super::dwarf::generate_abbrev_table(base);
+        let fns = std::mem::take(&mut base.fn_dies);
+        let unit = super::dwarf::UnitInfo {
+            producer: &producer,
+            source_name,
+            comp_dir,
+            low_pc_label: low_pc,
+            high_pc_label: high_pc,
+            globals: &module.globals,
+            strings,
+        };
+        super::dwarf::generate_debug_info(base, &unit, &fns, types);
+    }
+
+    backend.base_mut().emit_eh_tables(pic_mode);
+    backend.emit_unit_trailer();
+    let feature_bits = backend.feature_bits();
+    let base = backend.base_mut();
+    base.push_directive(Directive::UnitEnd);
+    if let Some(bits) = feature_bits {
+        base.push_directive(Directive::FeatureNote(bits));
+    }
+
+    base.emit_all();
+    base.output.clone()
+}
+
 // CodeGenerator Trait
 
 /// Trait for architecture-specific code generators
 pub trait CodeGenerator {
     /// Generate assembly code for the given IR module
-    fn generate(&mut self, module: &Module, types: &TypeTable) -> String;
+    fn generate(
+        &mut self,
+        module: &Module,
+        types: &TypeTable,
+        strings: &crate::strings::StringTable,
+    ) -> String;
 
     /// The stack use of each function [`Self::generate`] emitted, in order.
     fn stack_usage(&self) -> &[super::stack_usage::StackUsage];
-
-    /// Set where the CFI procedures and their frame rules go, if anywhere.
-    fn set_cfi(&mut self, cfi: crate::target::Cfi);
-
-    /// Set position-independent code mode (for shared libraries and PIE)
-    fn set_pic_mode(&mut self, pic: bool);
-
-    /// Set what thread-local accesses may assume, which selects their model.
-    fn set_tls_policy(&mut self, tls: crate::target::TlsPolicy);
-
-    /// Set `-fverbose-asm`: annotate the generated instructions.
-    fn set_verbose_asm(&mut self, verbose: bool);
-
-    /// Set `-fcf-protection`.
-    fn set_cf_protection(&mut self, cf_protection: crate::target::CfProtection);
-
-    /// Set `-fstack-clash-protection`.
-    fn set_stack_clash(&mut self, stack_clash: Option<crate::target::StackClash>);
-
-    /// Set the `-fstack-protector` level.
-    fn set_stack_protector(&mut self, protection: crate::target::StackProtection);
-
-    /// Set `-pg` and the shape of its call. A target whose call is an
-    /// ordinary one has it put into the IR instead
-    /// (`arch::mapping::call_profiler`), and ignores this.
-    fn set_profiling(&mut self, _profiling: Option<crate::target::Profiling>) {}
-
-    /// Say whether the unit is optimized. Branch protection reads it: as in
-    /// gcc, only optimization finds a static function needs no landing pad.
-    fn set_optimizing(&mut self, on: bool);
-
-    /// Set `-ffunction-sections`, `-fdata-sections`, `-fcommon` and
-    /// `-fno-plt`.
-    fn set_object_layout(&mut self, layout: crate::target::ObjectLayout);
-
-    /// Set how each function begins and ends: `-falign-functions`,
-    /// `-fpatchable-function-entry=` and their kin.
-    fn set_function_shape(&mut self, shape: crate::target::FunctionShape);
 }
 
 /// The alignment, in bytes, a global definition is emitted at: an explicit
@@ -1984,8 +2263,7 @@ pub fn global_alignment(global: &crate::ir::GlobalDef, types: &TypeTable) -> Ali
     }
     let size = types.byte_size(global.typ);
     let align = types.align(global.typ);
-    if matches!(types.get(global.typ).kind, crate::types::TypeKind::Array)
-        && size >= ByteSize::new(16)
+    if matches!(types.kind(global.typ), crate::types::TypeKind::Array) && size >= ByteSize::new(16)
     {
         return align.max(Align::of_bytes(16));
     }
@@ -2250,29 +2528,152 @@ pub fn asm_comment_prefix(target: &Target) -> &'static str {
     }
 }
 
-/// Create a code generator for the given target
-pub fn create_codegen(
-    target: Target,
-    cfi: crate::target::Cfi,
-    pic_mode: bool,
-    tls: crate::target::TlsPolicy,
-    verbose_asm: bool,
-    cf_protection: crate::target::CfProtection,
-    stack_clash: Option<crate::target::StackClash>,
-) -> Box<dyn CodeGenerator> {
+/// Create a code generator for the given target and options (BECORE-12).
+pub fn create_codegen(target: Target, opts: CodegenOptions) -> Box<dyn CodeGenerator> {
     use crate::target::Arch;
 
-    let mut codegen: Box<dyn CodeGenerator> = match target.arch {
-        Arch::X86_64 => Box::new(super::x86_64::codegen::X86_64CodeGen::new(target)),
-        Arch::Aarch64 => Box::new(super::aarch64::codegen::Aarch64CodeGen::new(target)),
+    match target.arch {
+        Arch::X86_64 => Box::new(super::x86_64::codegen::X86_64CodeGen::new(target, opts)),
+        Arch::Aarch64 => Box::new(super::aarch64::codegen::Aarch64CodeGen::new(target, opts)),
+    }
+}
+
+/// Pseudos read by exactly one instruction across the entire function.
+///
+/// Used by instruction selection to fuse a single-use integer comparison with
+/// an immediately following `Cbr` into `cmp; jcc/b.cond` without materializing
+/// a boolean register value (ISEL-6).
+pub(crate) fn single_use_pseudos(func: &Function) -> std::collections::HashSet<PseudoId> {
+    let mut counts: std::collections::HashMap<PseudoId, u32> = std::collections::HashMap::new();
+    for bb in &func.blocks {
+        for insn in &bb.insns {
+            crate::arch::regalloc::DefsUses::visit(insn, |p, is_def| {
+                if !is_def {
+                    counts.entry(p).and_modify(|c| *c += 1).or_insert(1);
+                }
+            });
+        }
+    }
+    counts
+        .into_iter()
+        .filter_map(|(p, c)| (c == 1).then_some(p))
+        .collect()
+}
+
+/// Whether `op` is an integer comparison that sets CPU flags for `Cbr` fusion.
+pub(crate) fn is_int_compare_op(op: Opcode) -> bool {
+    matches!(
+        op,
+        Opcode::SetEq
+            | Opcode::SetNe
+            | Opcode::SetLt
+            | Opcode::SetLe
+            | Opcode::SetGt
+            | Opcode::SetGe
+            | Opcode::SetB
+            | Opcode::SetBe
+            | Opcode::SetA
+            | Opcode::SetAe
+    )
+}
+
+/// Balanced binary search plan for `Opcode::Switch` (ISEL-7).
+pub(crate) enum SwitchPlan {
+    Linear(Vec<(i64, i64, crate::ir::BasicBlockId)>),
+    Tree {
+        unsigned: bool,
+        root: Box<SwitchNode>,
+    },
+}
+
+/// One node in a balanced binary search switch tree.
+pub(crate) enum SwitchNode {
+    /// Small sorted leaf tested linearly, followed by jump to default.
+    Leaf(Vec<(i64, i64, crate::ir::BasicBlockId)>),
+    /// Compare against `pivot`: branch to `eq_target` on `==` (if single-value
+    /// case), branch to `left` on `<` (signed or unsigned), else fall through
+    /// into `right`.
+    Pivot {
+        pivot: i64,
+        eq_target: Option<crate::ir::BasicBlockId>,
+        left: Box<SwitchNode>,
+        right: Box<SwitchNode>,
+    },
+}
+
+/// Plan a `switch` dispatch: small switches (`< 8` cases) or untyped/no-default
+/// switches stay linear; larger switches become a balanced O(log N) binary
+/// search tree sorted in the exact signed or unsigned order of `switch_size`.
+pub(crate) fn plan_switch(
+    cases: &[(i64, i64, crate::ir::BasicBlockId)],
+    switch_size: Bits,
+    unsigned: Option<bool>,
+    has_default: bool,
+) -> SwitchPlan {
+    const TREE_THRESHOLD: usize = 8;
+    const LEAF_LIMIT: usize = 4;
+
+    let Some(unsigned) = unsigned else {
+        return SwitchPlan::Linear(cases.to_vec());
     };
-    codegen.set_cfi(cfi);
-    codegen.set_pic_mode(pic_mode);
-    codegen.set_tls_policy(tls);
-    codegen.set_verbose_asm(verbose_asm);
-    codegen.set_cf_protection(cf_protection);
-    codegen.set_stack_clash(stack_clash);
-    codegen
+    if !has_default || cases.len() < TREE_THRESHOLD {
+        return SwitchPlan::Linear(cases.to_vec());
+    }
+
+    let is32 = switch_size <= Bits::new(32);
+    // Map each case bound to a monotonically ordered `u64` key matching the
+    // CPU's `<` comparison at `switch_size` (`Ult` when unsigned, `Slt` when
+    // signed).
+    let order_key = |v: i64| -> u64 {
+        match (is32, unsigned) {
+            (true, true) => u64::from(v as u32),
+            (true, false) => ((v as i32) as u32 ^ 0x8000_0000) as u64,
+            (false, true) => v as u64,
+            (false, false) => (v as u64) ^ (1u64 << 63),
+        }
+    };
+
+    let mut sorted = cases.to_vec();
+    sorted.sort_by_key(|&(lo, hi, _)| (order_key(lo), order_key(hi)));
+
+    // Verify every range is valid (`lo <= hi`) and strictly disjoint from its
+    // predecessor (`prev.hi < cur.lo`); fall back to linear otherwise.
+    for (i, &(lo, hi, _)) in sorted.iter().enumerate() {
+        if order_key(lo) > order_key(hi) {
+            return SwitchPlan::Linear(cases.to_vec());
+        }
+        if i > 0 && order_key(sorted[i - 1].1) >= order_key(lo) {
+            return SwitchPlan::Linear(cases.to_vec());
+        }
+    }
+
+    fn build(slice: &[(i64, i64, crate::ir::BasicBlockId)], leaf_limit: usize) -> Box<SwitchNode> {
+        if slice.len() <= leaf_limit {
+            return Box::new(SwitchNode::Leaf(slice.to_vec()));
+        }
+        let mid = slice.len() / 2;
+        let (lo, hi, bb) = slice[mid];
+        if lo == hi {
+            Box::new(SwitchNode::Pivot {
+                pivot: lo,
+                eq_target: Some(bb),
+                left: build(&slice[..mid], leaf_limit),
+                right: build(&slice[mid + 1..], leaf_limit),
+            })
+        } else {
+            Box::new(SwitchNode::Pivot {
+                pivot: lo,
+                eq_target: None,
+                left: build(&slice[..mid], leaf_limit),
+                right: build(&slice[mid..], leaf_limit),
+            })
+        }
+    }
+
+    SwitchPlan::Tree {
+        unsigned,
+        root: build(&sorted, LEAF_LIMIT),
+    }
 }
 
 /// Compute the actual byte extent emitted by `emit_initializer_data(init, size)`.
@@ -2511,7 +2912,7 @@ mod tests {
         use crate::arch::x86_64::lir::X86Inst;
         use crate::ir::GlobalDef;
         use crate::target::{Arch, Os, Target};
-        use crate::types::{CompositeType, MemberAlign, StructMember, Type, TypeTable};
+        use crate::types::{MemberAlign, RecordDef, StructMember, Type, TypeTable};
         use crate::units::{Align, ByteSize};
 
         let target = Target::new(Arch::X86_64, Os::Linux);
@@ -2520,30 +2921,26 @@ mod tests {
 
         // struct F { int n; char f[]; } s = { 1, "hello" };
         let fam_arr = types.intern(Type::array(types.char_id, 0));
-        let mut fam_s = CompositeType::incomplete(None);
+        let mut fam_s = RecordDef::incomplete(None);
         fam_s.members.push(StructMember {
             name: crate::strings::StringId::default(),
             typ: types.int_id,
             offset: ByteSize::new(0),
-            bit_width: None,
-            bit_offset: None,
-            access_bytes: None,
+            bitfield: None,
             align: MemberAlign::NATURAL,
         });
         fam_s.members.push(StructMember {
             name: crate::strings::StringId::default(),
             typ: fam_arr,
             offset: ByteSize::new(4),
-            bit_width: None,
-            bit_offset: None,
-            access_bytes: None,
+            bitfield: None,
             align: MemberAlign::NATURAL,
         });
         fam_s.size = ByteSize::new(4);
         fam_s.align = Align::of_bytes(4);
         fam_s.member_align = Align::of_bytes(4);
         fam_s.is_complete = true;
-        let fam_ty = types.intern(Type::struct_type(fam_s));
+        let fam_ty = types.intern_struct(fam_s);
         let fam_init = Initializer::Struct {
             total_size: ByteSize::new(4),
             fields: vec![
@@ -2559,12 +2956,12 @@ mod tests {
         cg.emit_global(&g_fam, &types);
 
         // struct E {} e;
-        let mut empty = CompositeType::incomplete(None);
+        let mut empty = RecordDef::incomplete(None);
         empty.size = ByteSize::ZERO;
         empty.align = Align::of_bytes(1);
         empty.member_align = Align::of_bytes(1);
         empty.is_complete = true;
-        let empty_ty = types.intern(Type::struct_type(empty));
+        let empty_ty = types.intern_struct(empty);
         let g_empty = GlobalDef::new("e", empty_ty, Initializer::None);
         cg.emit_global(&g_empty, &types);
 

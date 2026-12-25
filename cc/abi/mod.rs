@@ -20,10 +20,12 @@
 // but nothing outside the crate has any business with them. What leaves the
 // crate is the `pub use` below.
 pub(crate) mod aapcs64;
+pub mod layout;
 mod sysv_amd64;
 mod win64;
 
 pub use aapcs64::Aapcs64Abi;
+pub use layout::{ArgLoc, ArgReg, CallLayout, RegPiece, RetLoc};
 pub use sysv_amd64::{
     param_is_ignored, param_is_memory_class, sse_struct_regs, struct_param_classes, SysVAmd64Abi,
 };
@@ -250,10 +252,7 @@ impl ArgClass {
     /// its parameter's local.
     pub fn is_register_aggregate(&self) -> bool {
         match self {
-            ArgClass::Direct { classes, .. } => {
-                classes.len() == 2
-                    || (!classes.is_empty() && classes.iter().all(|c| *c == RegClass::Sse))
-            }
+            ArgClass::Direct { classes, .. } => !classes.is_empty(),
             ArgClass::Hfa { .. } => true,
             _ => false,
         }
@@ -290,7 +289,8 @@ impl CallingConv {
     pub fn of_callee(callee: TypeId, types: &TypeTable) -> CallingConv {
         types
             .callee_function_type(callee)
-            .map_or(CallingConv::C, |func| types.get(func).conv)
+            .and_then(|func| types.fn_type(func))
+            .map_or(CallingConv::C, |ft| ft.conv)
     }
 }
 
@@ -376,11 +376,95 @@ pub(crate) fn small_vector_bits(bytes: ByteSize, types: &TypeTable) -> TypeId {
 
 // ABI Factory
 
+/// Value-typed ABI dispatcher (zero heap allocation, `Copy`, static dispatch).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TargetAbi {
+    SysVAmd64(SysVAmd64Abi),
+    Win64(Win64Abi),
+    Aapcs64(Aapcs64Abi),
+}
+
+impl TargetAbi {
+    pub fn classify_param(&self, ty: TypeId, types: &TypeTable) -> ArgClass {
+        match self {
+            TargetAbi::SysVAmd64(a) => a.classify_param(ty, types),
+            TargetAbi::Win64(a) => a.classify_param(ty, types),
+            TargetAbi::Aapcs64(a) => a.classify_param(ty, types),
+        }
+    }
+
+    pub fn classify_return(&self, ty: TypeId, types: &TypeTable) -> ArgClass {
+        match self {
+            TargetAbi::SysVAmd64(a) => a.classify_return(ty, types),
+            TargetAbi::Win64(a) => a.classify_return(ty, types),
+            TargetAbi::Aapcs64(a) => a.classify_return(ty, types),
+        }
+    }
+
+    pub fn indirect_param_is_reference(&self) -> bool {
+        match self {
+            TargetAbi::SysVAmd64(a) => a.indirect_param_is_reference(),
+            TargetAbi::Win64(a) => a.indirect_param_is_reference(),
+            TargetAbi::Aapcs64(a) => a.indirect_param_is_reference(),
+        }
+    }
+
+    pub fn vector_carrier(&self, vec: TypeId, types: &TypeTable) -> TypeId {
+        match self {
+            TargetAbi::SysVAmd64(a) => a.vector_carrier(vec, types),
+            TargetAbi::Win64(a) => a.vector_carrier(vec, types),
+            TargetAbi::Aapcs64(a) => a.vector_carrier(vec, types),
+        }
+    }
+
+    pub fn vector_return_carrier(&self, vec: TypeId, types: &TypeTable) -> TypeId {
+        match self {
+            TargetAbi::SysVAmd64(a) => a.vector_return_carrier(vec, types),
+            TargetAbi::Win64(a) => a.vector_return_carrier(vec, types),
+            TargetAbi::Aapcs64(a) => a.vector_return_carrier(vec, types),
+        }
+    }
+
+    pub fn vector_return_widened(&self, vec: TypeId, types: &TypeTable) -> Option<TypeId> {
+        match self {
+            TargetAbi::SysVAmd64(a) => a.vector_return_widened(vec, types),
+            TargetAbi::Win64(a) => a.vector_return_widened(vec, types),
+            TargetAbi::Aapcs64(a) => a.vector_return_widened(vec, types),
+        }
+    }
+}
+
+impl Abi for TargetAbi {
+    fn classify_param(&self, ty: TypeId, types: &TypeTable) -> ArgClass {
+        Self::classify_param(self, ty, types)
+    }
+
+    fn classify_return(&self, ty: TypeId, types: &TypeTable) -> ArgClass {
+        Self::classify_return(self, ty, types)
+    }
+
+    fn indirect_param_is_reference(&self) -> bool {
+        Self::indirect_param_is_reference(self)
+    }
+
+    fn vector_carrier(&self, vec: TypeId, types: &TypeTable) -> TypeId {
+        Self::vector_carrier(self, vec, types)
+    }
+
+    fn vector_return_carrier(&self, vec: TypeId, types: &TypeTable) -> TypeId {
+        Self::vector_return_carrier(self, vec, types)
+    }
+
+    fn vector_return_widened(&self, vec: TypeId, types: &TypeTable) -> Option<TypeId> {
+        Self::vector_return_widened(self, vec, types)
+    }
+}
+
 /// Get the appropriate ABI implementation for a target.
-pub fn get_abi(target: &Target) -> Box<dyn Abi> {
+pub fn get_abi(target: &Target) -> TargetAbi {
     match target.arch {
-        Arch::X86_64 => Box::new(SysVAmd64Abi::new()),
-        Arch::Aarch64 => Box::new(Aapcs64Abi::for_os(target.os)),
+        Arch::X86_64 => TargetAbi::SysVAmd64(SysVAmd64Abi::new()),
+        Arch::Aarch64 => TargetAbi::Aapcs64(Aapcs64Abi::for_os(target.os)),
     }
 }
 
@@ -388,9 +472,9 @@ pub fn get_abi(target: &Target) -> Box<dyn Abi> {
 ///
 /// `Win64` exists only on x86-64: the parser records it nowhere else, and
 /// the AAPCS64 classifier answers for any convention on aarch64.
-pub fn get_abi_for_conv(conv: CallingConv, target: &Target) -> Box<dyn Abi> {
+pub fn get_abi_for_conv(conv: CallingConv, target: &Target) -> TargetAbi {
     match (conv, target.arch) {
-        (CallingConv::Win64, Arch::X86_64) => Box::new(Win64Abi::new()),
+        (CallingConv::Win64, Arch::X86_64) => TargetAbi::Win64(Win64Abi::new()),
         _ => get_abi(target),
     }
 }
@@ -443,9 +527,92 @@ fn is_pointer(kind: TypeKind) -> bool {
     kind == TypeKind::Pointer
 }
 
+/// Bytes of an object of size `total` that lie in the eightbyte starting at
+/// `at` (at most eight, and zero past the end).
+pub fn eightbyte_bytes(total: ByteSize, at: ByteSize) -> ByteSize {
+    let eight = ByteSize::new(8);
+    total
+        .checked_sub(at)
+        .map_or(ByteSize::ZERO, |rest| rest.min(eight))
+}
+
+/// How many SSE registers a complex argument occupies under System V AMD64.
+///
+/// - `float _Complex` is 8 bytes: one XMM holding both halves packed.
+/// - `double _Complex` is 16 bytes: two XMMs.
+/// - `long double _Complex` (`COMPLEX_X87`) and `_Float128 _Complex` (32 bytes)
+///   travel in memory: zero SSE registers.
+pub fn complex_sse_regs(types: &TypeTable, complex_typ: TypeId) -> usize {
+    let base = types.complex_base(complex_typ);
+    if types.is_integer(base) {
+        return 0;
+    }
+    match types.kind(base) {
+        TypeKind::LongDouble | TypeKind::Float128 => 0,
+        _ if types.value_bits(complex_typ) <= Bits::new(64) => 1,
+        _ => 2,
+    }
+}
+
+/// Bytes this type occupies when passed in memory (System V MEMORY class or
+/// `COMPLEX_X87`), or `None` when passed in registers.
+pub fn memory_class_bytes(types: &TypeTable, typ: TypeId) -> Option<ByteSize> {
+    if param_is_memory_class(typ, types)
+        || (types.is_complex_float(typ) && complex_sse_regs(types, typ) == 0)
+    {
+        return Some(types.byte_size(typ));
+    }
+    None
+}
+
+/// Component [`crate::float::FpFormat`] and byte offset to the imaginary part
+/// for a complex floating-point type on `target`.
+pub fn complex_fp_info(
+    types: &TypeTable,
+    target: &Target,
+    complex_typ: TypeId,
+) -> (crate::float::FpFormat, i64) {
+    use crate::float::FpFormat;
+    let base = types.complex_base(complex_typ);
+    match types.kind(base) {
+        TypeKind::Float16 => (FpFormat::Binary16, 2),
+        TypeKind::Float => (FpFormat::Binary32, 4),
+        TypeKind::Double => (FpFormat::Binary64, 8),
+        TypeKind::Float128 => (FpFormat::Binary128, 16),
+        TypeKind::LongDouble => {
+            if target.os == crate::target::Os::MacOS && target.arch == Arch::Aarch64 {
+                (FpFormat::Binary64, 8)
+            } else if target.arch == Arch::Aarch64 {
+                (FpFormat::Binary128, 16)
+            } else {
+                (FpFormat::X87Extended, 16)
+            }
+        }
+        _ => (FpFormat::Binary64, 8),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_eightbyte_bytes_stops_at_the_end_of_the_object() {
+        let at =
+            |total: u64, at: u64| eightbyte_bytes(ByteSize::new(total), ByteSize::new(at)).get();
+        assert_eq!(at(16, 0), 8);
+        assert_eq!(at(16, 8), 8);
+        assert_eq!(at(12, 0), 8);
+        assert_eq!(at(12, 8), 4);
+        assert_eq!(at(13, 8), 5);
+        assert_eq!(at(3, 0), 3);
+        assert_eq!(at(12, 16), 0);
+        assert_eq!(at(0, 0), 0);
+        for total in 1..=64u64 {
+            let sum: u64 = (0..8).map(|i| at(total, i * 8)).sum();
+            assert_eq!(sum, total, "the eightbytes of {total} must cover it");
+        }
+    }
 
     #[test]
     fn test_regclass_merge() {
@@ -486,7 +653,7 @@ mod tests {
         );
 
         // Pointer -> INTEGER class
-        let ptr_id = types.pointer_to(types.int_id);
+        let ptr_id = types.pointer_to(types.int_id).unwrap();
         let ptr_class = abi.classify_param(ptr_id, &types);
         assert!(
             matches!(ptr_class, ArgClass::Direct { classes, .. } if classes == vec![RegClass::Integer])
@@ -530,7 +697,7 @@ mod tests {
             (types.longdouble_id, None),
             (types.float128_id, None),
         ] {
-            let got = abi.classify_param(types.make_complex(base), &types);
+            let got = abi.classify_param(types.make_complex(base).unwrap(), &types);
             match want {
                 Some(classes) => assert!(
                     matches!(&got, ArgClass::Direct { classes: c, .. } if *c == classes),
@@ -654,8 +821,8 @@ mod tests {
             count: 1
         }
         .is_register_aggregate());
+        assert!(direct(vec![Integer]).is_register_aggregate());
         assert!(!direct(vec![]).is_register_aggregate());
-        assert!(!direct(vec![Integer]).is_register_aggregate());
         assert!(!ArgClass::Indirect {
             align: Align::of_bytes(8),
             size_bytes: ByteSize::new(16)
@@ -736,27 +903,19 @@ mod tests {
                 name: crate::strings::StringId::EMPTY,
                 typ: v4si,
                 offset: crate::units::ByteSize::ZERO,
-                bit_offset: None,
-                bit_width: None,
-                access_bytes: None,
+                bitfield: None,
                 align: crate::types::MemberAlign::NATURAL,
             };
-            let s = types.intern(crate::types::Type {
-                kind: TypeKind::Struct,
-                composite: Some(Box::new(crate::types::CompositeType {
-                    tag: None,
-                    members: vec![member],
-                    enum_constants: Vec::new(),
-                    size: crate::units::ByteSize::new(16),
-                    align: crate::units::Align::of_bytes(16),
-                    member_align: crate::units::Align::of_bytes(16),
-                    is_complete: true,
-                    transparent: false,
-                    reverse_order: false,
-                    anon_id: None,
-                    tag_type: None,
-                })),
-                ..Default::default()
+            let s = types.intern_struct(crate::types::RecordDef {
+                tag: None,
+                members: vec![member],
+                size: crate::units::ByteSize::new(16),
+                align: crate::units::Align::of_bytes(16),
+                member_align: crate::units::Align::of_bytes(16),
+                user_align: None,
+                is_complete: true,
+                transparent: false,
+                reverse_order: false,
             });
             let class = abi.classify_param(s, &types);
             match arch {

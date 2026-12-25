@@ -76,7 +76,7 @@ pub struct CodegenOptions<'a> {
     /// `-frounding-math` (dynamic) rather than `-fno-rounding-math`.
     pub fp_rounding: crate::float::FpRounding,
     /// `-fvisibility=`.
-    pub default_visibility: Option<&'a str>,
+    pub default_visibility: Option<crate::token::preprocess::SymbolVisibility>,
     /// What thread-local accesses may assume: whether the code is for a
     /// shared object (`-shared`, `-fpic`, `-fPIC`), and `-ftls-model=`.
     pub tls: crate::target::TlsPolicy,
@@ -128,14 +128,16 @@ pub trait Observer {
         Ok(true)
     }
 
-    /// The module was just linearized.
+    /// The module was just linearized without error. `false` stops here
+    /// without failing (e.g. `-fsyntax-only`).
     fn linearized(
         &mut self,
         _module: &ir::Module,
         _strings: &StringTable,
         _types: &TypeTable,
         _symbols: &SymbolTable,
-    ) {
+    ) -> bool {
+        true
     }
 
     /// The module reached the named stage. `report` is the optimizer's, at
@@ -237,6 +239,7 @@ pub fn compile_tokens(
         target,
         ir::linearize::LinearizeOptions {
             debug: opts.debug,
+            keep_debug_locals: opts.debug && !opts.optimization.optimizes(),
             trapping_math: opts.trapping_math,
             fp_rounding: opts.fp_rounding,
             exceptions: opts.exceptions,
@@ -254,7 +257,9 @@ pub fn compile_tokens(
         return Err(failed("compilation failed"));
     }
 
-    observer.linearized(&module, strings, &types, &symbols);
+    if !observer.linearized(&module, strings, &types, &symbols) {
+        return Ok(None);
+    }
 
     // Set DWARF metadata. Every path it records goes through the debug
     // prefix map, as gcc's does: the compilation directory, the primary
@@ -283,11 +288,6 @@ pub fn compile_tokens(
         target.os == target::Os::MacOS,
     );
 
-    // Hardware mapping pass — centralized target-specific lowering decisions
-    arch::mapping::run_mapping(&mut module, &types, target);
-
-    observer.stage("post-mapping", &module, &types, None);
-
     // Expand thread-local accesses for the dynamic TLS model. Must run before
     // `optimize_module`, because register allocation is downstream of it and
     // has to see the address computation -- see `ir::tls`. The backend below
@@ -296,24 +296,27 @@ pub fn compile_tokens(
     ir::tls::expand_dynamic_tls(&mut module, target, opts.tls, &types);
 
     observer.stage("post-tls", &module, &types, None);
-    ir::validate::verify(&module, ir::validate::Stage::Ssa, "target mapping");
+    ir::validate::verify(&module, ir::validate::Stage::Ssa, "tls expansion");
 
     // Optimize IR. Called even at -O0, where the only pass that does anything
     // is inlining of `__attribute__((always_inline))` functions, which gcc
-    // honours with optimization off.
+    // honours with optimization off. `__int128`, libm, binary128, and
+    // `_Float16` stay as ordinary SSA opcodes through optimization so constant
+    // folding, instcombine, SCCP, and VRP can simplify them.
     let report = opt::optimize_module(&mut module, &types, opts.optimization, target);
 
-    // An opcode the target computes by a library call -- a libm function it
-    // has no instruction for, any binary128 operation, or an x86-64
-    // `_Float16` one -- becomes that call after the optimizer, which could
-    // still fold it.
-    arch::mapping::call_library_fallbacks(&mut module, &types, target);
+    // Unified target legalization pass: lowers `__int128`, libm fallbacks,
+    // IEEE binary128, and software `_Float16` to a fixpoint, then verifies
+    // that no illegal opcode/width survives into instruction selection.
+    arch::mapping::run_mapping(&mut module, &types, target);
+    arch::mapping::verify_mapped(&module, &types, target);
+    observer.stage("post-mapping", &module, &types, None);
     // `-pg`'s call, after the inliner, so a body inlined into another is
     // counted as the function it now is.
     if let Some(profiling) = opts.profiling {
         arch::mapping::call_profiler(&mut module, &types, target, profiling);
     }
-    ir::validate::verify(&module, ir::validate::Stage::Ssa, "optimization");
+    ir::validate::verify(&module, ir::validate::Stage::Ssa, "target mapping");
 
     // `-mno-sse` and its kin: what survived optimization may need no
     // register the ISA lacks.
@@ -342,19 +345,21 @@ pub fn compile_tokens(
     // thread-locals at link time. gcc draws the line in the same place.
     let mut codegen = arch::codegen::create_codegen(
         target.clone(),
-        opts.cfi,
-        opts.pic,
-        opts.tls,
-        opts.verbose_asm,
-        opts.cf_protection,
-        opts.stack_clash,
+        arch::codegen::CodegenOptions {
+            cfi: opts.cfi,
+            pic: opts.pic,
+            tls: opts.tls,
+            verbose_asm: opts.verbose_asm,
+            cf_protection: opts.cf_protection,
+            stack_clash: opts.stack_clash,
+            stack_protector: opts.stack_protector,
+            profiling: opts.profiling,
+            optimizing: opts.optimization.optimizes(),
+            layout: opts.layout,
+            shape: opts.code.shape,
+        },
     );
-    codegen.set_stack_protector(opts.stack_protector);
-    codegen.set_profiling(opts.profiling);
-    codegen.set_optimizing(opts.optimization.optimizes());
-    codegen.set_object_layout(opts.layout);
-    codegen.set_function_shape(opts.code.shape);
-    let asm = codegen.generate(&module, &types);
+    let asm = codegen.generate(&module, &types, strings);
 
     // Codegen can diagnose too. Inline asm is the case that reaches here: a
     // constraint's register class is only confronted with the operand's actual

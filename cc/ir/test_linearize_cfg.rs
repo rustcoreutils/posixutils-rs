@@ -21,7 +21,7 @@ use crate::parse::ast::{
 };
 use crate::strings::StringTable;
 use crate::target::Target;
-use crate::types::{CompositeType, MemberAlign, StructMember, Type, TypeTable};
+use crate::types::{MemberAlign, RecordDef, StructMember, Type, TypeTable};
 use crate::units::ByteSize;
 
 // Nested if-else CFG edge linking
@@ -106,7 +106,7 @@ fn test_nested_if_cfg_linking() {
         body: outer_if,
         pos: test_pos(),
         is_static: false,
-        storage_class: TypeModifiers::empty(),
+        storage_class: crate::types::StorageClass::empty(),
         calling_conv: crate::abi::CallingConv::default(),
         param_style: ParamStyle::Prototype,
     };
@@ -186,7 +186,7 @@ fn test_switch_basic() {
         body: switch_stmt,
         pos: test_pos(),
         is_static: false,
-        storage_class: TypeModifiers::empty(),
+        storage_class: crate::types::StorageClass::empty(),
         calling_conv: crate::abi::CallingConv::default(),
         param_style: ParamStyle::Prototype,
     };
@@ -270,7 +270,7 @@ fn test_switch_with_break() {
         body: switch_stmt,
         pos: test_pos(),
         is_static: false,
-        storage_class: TypeModifiers::empty(),
+        storage_class: crate::types::StorageClass::empty(),
         calling_conv: crate::abi::CallingConv::default(),
         param_style: ParamStyle::Prototype,
     };
@@ -348,7 +348,7 @@ fn test_do_while_basic() {
         body: do_while,
         pos: test_pos(),
         is_static: false,
-        storage_class: TypeModifiers::empty(),
+        storage_class: crate::types::StorageClass::empty(),
         calling_conv: crate::abi::CallingConv::default(),
         param_style: ParamStyle::Prototype,
     };
@@ -438,7 +438,7 @@ fn test_do_while_with_break() {
         body: do_while,
         pos: test_pos(),
         is_static: false,
-        storage_class: TypeModifiers::empty(),
+        storage_class: crate::types::StorageClass::empty(),
         calling_conv: crate::abi::CallingConv::default(),
         param_style: ParamStyle::Prototype,
     };
@@ -522,7 +522,7 @@ fn test_goto_forward() {
         body,
         pos: test_pos(),
         is_static: false,
-        storage_class: TypeModifiers::empty(),
+        storage_class: crate::types::StorageClass::empty(),
         calling_conv: crate::abi::CallingConv::default(),
         param_style: ParamStyle::Prototype,
     };
@@ -609,7 +609,7 @@ fn test_goto_backward() {
         body,
         pos: test_pos(),
         is_static: false,
-        storage_class: TypeModifiers::empty(),
+        storage_class: crate::types::StorageClass::empty(),
         calling_conv: crate::abi::CallingConv::default(),
         param_style: ParamStyle::Prototype,
     };
@@ -687,7 +687,7 @@ fn test_nested_loop_break() {
         body: outer_loop,
         pos: test_pos(),
         is_static: false,
-        storage_class: TypeModifiers::empty(),
+        storage_class: crate::types::StorageClass::empty(),
         calling_conv: crate::abi::CallingConv::default(),
         param_style: ParamStyle::Prototype,
     };
@@ -781,7 +781,7 @@ fn test_nested_loop_continue() {
         body: outer_loop,
         pos: test_pos(),
         is_static: false,
-        storage_class: TypeModifiers::empty(),
+        storage_class: crate::types::StorageClass::empty(),
         calling_conv: crate::abi::CallingConv::default(),
         param_style: ParamStyle::Prototype,
     };
@@ -1029,24 +1029,20 @@ fn test_conditional_short_circuit_arrow() {
         name: x_id,
         typ: int_type,
         offset: ByteSize::ZERO,
-        bit_offset: None,
-        bit_width: None,
-        access_bytes: None,
+        bitfield: None,
         align: MemberAlign::NATURAL,
     }];
-    let struct_type = ctx.types.intern(Type::struct_type(CompositeType {
+    let struct_type = ctx.types.intern_struct(RecordDef {
         tag: None,
         members,
-        enum_constants: vec![],
         size: ByteSize::new(4),
         align: crate::units::Align::of_bytes(4),
         member_align: crate::units::Align::of_bytes(4),
+        user_align: None,
         is_complete: true,
         transparent: false,
         reverse_order: false,
-        anon_id: None,
-        tag_type: None,
-    }));
+    });
     let struct_ptr_type = ctx.types.intern(Type::pointer(struct_type));
 
     // Create symbol for the parameter
@@ -1096,7 +1092,7 @@ fn test_conditional_short_circuit_arrow() {
         ))))]),
         pos: test_pos(),
         is_static: false,
-        storage_class: TypeModifiers::empty(),
+        storage_class: crate::types::StorageClass::empty(),
         calling_conv: crate::abi::CallingConv::default(),
         param_style: ParamStyle::Prototype,
     };

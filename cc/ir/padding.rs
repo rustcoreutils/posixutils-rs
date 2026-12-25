@@ -50,7 +50,7 @@ pub(crate) fn value_bits(types: &TypeTable, typ: TypeId) -> Result<Vec<u8>, Stri
 fn mark(types: &TypeTable, typ: TypeId, at: usize, bits: &mut [u8]) -> Result<(), StringId> {
     match types.kind(typ) {
         TypeKind::Struct | TypeKind::Union => mark_members(types, typ, at, bits),
-        TypeKind::Array => mark_array(types, typ, at, bits),
+        TypeKind::Array | TypeKind::Vector => mark_array(types, typ, at, bits),
         // Ahead of the real kinds: a complex type has its halves' kind.
         _ if types.is_complex(typ) => {
             let half = types.complex_base(typ);
@@ -87,23 +87,23 @@ fn mark_members(
     };
     let is_union = types.kind(typ) == TypeKind::Union;
     for m in &composite.members {
-        if let Some(width) = m.bit_width {
+        if let Some(bf) = m.bitfield {
             // Unnamed bit-fields only lay out the others.
-            if m.name == StringId::EMPTY || width == 0 {
+            if m.name == StringId::EMPTY || bf.bit_width == 0 {
                 continue;
             }
-            let bit_offset = m.bit_offset.unwrap_or(0) as usize;
+            let bit_offset = bf.bit_offset as usize;
             if is_union {
                 set_bytes(
                     bits,
                     at + m.offset.to_usize(),
-                    (bit_offset + width as usize).div_ceil(8),
+                    (bit_offset + bf.bit_width as usize).div_ceil(8),
                 );
             } else {
                 set_bits(
                     bits,
                     (at + m.offset.to_usize()) * 8 + bit_offset,
-                    width as usize,
+                    bf.bit_width as usize,
                 );
             }
         } else if types.is_flexible_array_member(m) {
@@ -120,6 +120,7 @@ fn mark_array(types: &TypeTable, typ: TypeId, at: usize, bits: &mut [u8]) -> Res
     let (Some(count), Some(elem)) = (types.array_extent(typ).known(), types.base_type(typ)) else {
         return Ok(());
     };
+    let count = count.to_usize();
     let size = types.byte_size(elem).to_usize();
     if count == 0 || size == 0 {
         return Ok(());
@@ -365,25 +366,23 @@ impl Linearizer<'_> {
 mod tests {
     use super::*;
     use crate::target::{Arch, Os, Target};
-    use crate::types::{ArrayExtent, CompositeType, MemberAlign, StructMember, Type};
+    use crate::types::{ArrayExtent, MemberAlign, RecordDef, StructMember, Type};
 
     fn field(typ: TypeId, offset: usize) -> StructMember {
         StructMember {
             name: StringId(1),
             typ,
             offset: ByteSize::from_usize(offset),
-            bit_offset: None,
-            bit_width: None,
-            access_bytes: None,
+            bitfield: None,
             align: MemberAlign::default(),
         }
     }
 
     fn bitfield(typ: TypeId, offset: usize, bit_offset: u32, width: u32) -> StructMember {
         StructMember {
-            bit_offset: Some(bit_offset),
-            bit_width: Some(width),
-            access_bytes: Some(4),
+            bitfield: Some(crate::types::BitfieldPlacement::placed(
+                bit_offset, width, 4,
+            )),
             ..field(typ, offset)
         }
     }
@@ -395,15 +394,14 @@ mod tests {
         size: usize,
         align: usize,
     ) -> TypeId {
-        let mut c = CompositeType::incomplete(None);
+        let mut c = RecordDef::incomplete(None);
         c.members = members;
         c.size = ByteSize::from_usize(size);
         c.align = crate::units::Align::of_bytes(align as u64);
         c.member_align = crate::units::Align::of_bytes(align as u64);
         c.is_complete = true;
-        let mut t = Type::basic(kind);
-        t.composite = Some(Box::new(c));
-        types.intern(t)
+        let rid = types.alloc_record(c);
+        types.intern(Type::record_ref(kind, rid))
     }
 
     #[test]

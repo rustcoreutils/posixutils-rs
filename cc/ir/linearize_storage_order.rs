@@ -224,7 +224,11 @@ impl<'a> Linearizer<'a> {
         let half_bytes = self.types.byte_size(half).to_i64();
         let half_bits = self.types.value_bits(half);
         let access = Access::of(self.types, typ);
-        let copy = self.frame_temp_addr("__sso", self.types.make_complex(half));
+        let native_complex = self
+            .types
+            .make_complex(half)
+            .expect("complex half has complex counterpart");
+        let copy = self.frame_temp_addr("__sso", native_complex);
         for offset in [0, half_bytes] {
             let value = self.alloc_reg_pseudo();
             self.emit_reversed_load(value, addr, offset, half, access);
@@ -253,7 +257,7 @@ impl<'a> Linearizer<'a> {
     /// already in its order -- an initializer list reverses its own scalars
     /// as it lowers them, and a bit-field is placed by its struct.
     pub(crate) fn in_storage_order(&self, init: Initializer, typ: TypeId) -> Initializer {
-        if self.types.kind(typ) == TypeKind::Array && !self.types.is_vector(typ) {
+        if self.types.kind(typ) == TypeKind::Array {
             let Some(elem) = self.types.base_type(typ) else {
                 return init;
             };

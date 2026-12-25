@@ -665,10 +665,11 @@ pub struct Token {
     pub value: TokenValue,
     /// How this token was written, where its type and value do not say.
     pub spelling: Spelling,
-    /// Macros that should not expand this token (C preprocessor "blue painting").
-    /// When a macro's expansion contains its own name, those tokens are marked.
-    /// This prevents re-expansion in nested contexts per C99 6.10.3.4.
-    pub no_expand: Option<std::collections::HashSet<String>>,
+    /// Whether this token is "blue-painted" (ineligible for macro expansion,
+    /// C17 6.10.3.4p2). Set by [`TokenCursor`] when a token is read while the
+    /// macro it names is actively being expanded, and permanent on that token
+    /// even if it is later re-examined outside the expansion.
+    pub no_expand: bool,
 }
 
 impl Token {
@@ -678,7 +679,7 @@ impl Token {
             pos,
             value: TokenValue::None,
             spelling: Spelling::Canonical,
-            no_expand: None,
+            no_expand: false,
         }
     }
 
@@ -688,7 +689,7 @@ impl Token {
             pos,
             value,
             spelling: Spelling::Canonical,
-            no_expand: None,
+            no_expand: false,
         }
     }
 
@@ -726,24 +727,6 @@ impl Token {
                 .unwrap_or_else(|| show_special(code)),
             _ => show_special(code),
         })
-    }
-
-    /// Mark this token as not expandable for the given macro name
-    pub fn mark_no_expand(&mut self, macro_name: &str) {
-        if self.no_expand.is_none() {
-            self.no_expand = Some(std::collections::HashSet::new());
-        }
-        self.no_expand
-            .as_mut()
-            .unwrap()
-            .insert(macro_name.to_string());
-    }
-
-    /// Check if this token should not be expanded for the given macro
-    pub fn is_no_expand(&self, macro_name: &str) -> bool {
-        self.no_expand
-            .as_ref()
-            .is_some_and(|set| set.contains(macro_name))
     }
 }
 
@@ -2072,83 +2055,6 @@ pub fn indentation(pos: Position) -> usize {
 }
 
 /// Convert preprocessed tokens back to source text, byte for byte.
-///
-/// Handles whitespace/newline preservation based on token positions. Used for
-/// outputting preprocessed assembly files. Bytes rather than a `String`
-/// because a literal payload is a byte sequence; see [`write_token`].
-///
-/// Not to be confused with `Preprocessor::tokens_to_message`, which renders
-/// tokens for a human to read in a `#error` diagnostic.
-pub fn tokens_to_source_bytes(tokens: &[Token], strings: &StringTable) -> Vec<u8> {
-    let mut result: Vec<u8> = Vec::new();
-    let mut last_stream: u32 = 0;
-    let mut last_line: u32 = 1;
-    let mut last_char: Option<u8> = None;
-    // A comment `-C` keeps, which the token after it may share a line with.
-    let mut after_comment = false;
-
-    for token in tokens {
-        // Skip stream markers
-        match token.typ {
-            TokenType::StreamBegin | TokenType::StreamEnd | TokenType::FileChange => continue,
-            _ => {}
-        }
-
-        // Detect stream changes (e.g., entering/leaving #include files)
-        // When stream changes, line numbers reset, so we need to handle this
-        let stream_changed = token.pos.stream != last_stream;
-        if stream_changed {
-            last_stream = token.pos.stream;
-            last_line = token.pos.line.saturating_sub(1); // Allow line sync below
-        }
-
-        let start = result.len();
-        write_token(&mut result, token, strings);
-        let spelling = &result[start..];
-        let first_char = spelling.first().copied();
-
-        // Handle newlines: if token is on a new line, add newline(s).
-        //
-        // This runs for the first token too, and must: directives before it
-        // produce no output, so without the padding the first real token lands
-        // on line 1 and every line after it is short by however many directives
-        // preceded it. The assembler then reports a confident wrong location --
-        // `#define`/`#if` above the first instruction shifted a `.S` diagnostic
-        // three lines in the case that found this.
-        if token.pos.newline() && !(after_comment && token.pos.line == last_line) {
-            let spelling: Vec<u8> = result.split_off(start);
-            while last_line < token.pos.line {
-                result.push(b'\n');
-                last_line += 1;
-            }
-            result.resize(result.len() + indentation(token.pos), b' ');
-            result.extend_from_slice(&spelling);
-        } else if start > 0 {
-            // Need a space if the original had whitespace, or if the adjacent
-            // tokens would otherwise merge (both alphanumeric/underscore).
-            let merges = |c: Option<u8>| c.is_some_and(|c| c.is_ascii_alphanumeric() || c == b'_');
-            if token.pos.whitespace() || (merges(last_char) && merges(first_char)) {
-                result.insert(start, b' ');
-            }
-        }
-
-        last_char = result.last().copied();
-        last_line = token.pos.line;
-        // A comment `-C` keeps may run over several lines.
-        after_comment = token.typ == TokenType::Comment;
-        if let (true, TokenValue::String(text)) = (after_comment, &token.value) {
-            last_line += text.matches('\n').count() as u32;
-        }
-    }
-
-    // Ensure file ends with newline
-    if !result.is_empty() && !result.ends_with(b"\n") {
-        result.push(b'\n');
-    }
-
-    result
-}
-
 #[cfg(test)]
 #[path = "test_lexer.rs"]
 mod tests;

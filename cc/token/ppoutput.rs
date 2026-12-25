@@ -309,11 +309,19 @@ pub fn write_preprocessed(
             }
             _ => {}
         }
-        let text = show_token(token, strings);
-        // The preprocessor's internal markers are not text.
-        if text.starts_with("<ident") || text.starts_with("<special") {
+        // Skip malformed tokens whose type and value disagree rather than
+        // matching rendered strings (which would eat real header names like
+        // `<identity.h>`, LEXPP-5).
+        if matches!(
+            (&token.typ, &token.value),
+            (TokenType::Ident, v) if !matches!(v, TokenValue::Ident(_))
+        ) || matches!(
+            (&token.typ, &token.value),
+            (TokenType::Special, v) if !matches!(v, TokenValue::Special(_))
+        ) {
             continue;
         }
+        let text = show_token(token, strings);
         let place = Place::of(token.pos);
         // A token after a comment that started its line inherits the start
         // of line, though it may stand on the line the comment ends on.

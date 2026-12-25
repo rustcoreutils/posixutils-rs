@@ -19,7 +19,9 @@ use crate::diag;
 use crate::strings::StringId;
 use crate::symbol::{Namespace, Symbol, SymbolId, SymbolKind};
 use crate::token::lexer::Position;
-use crate::types::{ArrayExtent, FloatClass, Type, TypeId, TypeKind, TypeModifiers, TypeTable};
+use crate::types::{
+    ArrayExtent, FloatClass, StorageClass, Type, TypeId, TypeKind, TypeModifiers, TypeTable,
+};
 use crate::units::ByteSize;
 use gettextrs::gettext;
 
@@ -48,6 +50,8 @@ struct SpecifierTally<'a> {
     /// Storage-class specifiers, in source order. 6.7.1p2 permits at most one
     /// -- `_Thread_local` excepted, which may accompany `static` or `extern`.
     storage_classes: Vec<(&'static str, Position)>,
+    /// `_Thread_local` / `__thread` occurrences (may appear at most once).
+    thread_locals: Vec<(&'static str, Position)>,
 }
 
 impl<'a> SpecifierTally<'a> {
@@ -94,6 +98,10 @@ impl<'a> SpecifierTally<'a> {
         self.storage_classes.push((name, pos));
     }
 
+    fn note_thread_local(&mut self, name: &'static str, pos: Position) {
+        self.thread_locals.push((name, pos));
+    }
+
     fn note_sign(&mut self, name: &'static str, pos: Position) {
         self.last_sign = Some((name, pos));
         if name == "signed" {
@@ -109,6 +117,11 @@ impl<'a> SpecifierTally<'a> {
     /// diagnostic (C17 5.1.1.3), and the parser recovers with the type it had
     /// already built, so one bad declaration does not cascade.
     fn check(&self) {
+        if let Some((second, pos)) = self.thread_locals.get(1) {
+            diag::error_args(*pos, "duplicate '{0}'", &[second]);
+            return;
+        }
+
         if let Some((second, pos)) = self.storage_classes.get(1) {
             let first = self.storage_classes[0].0;
             if first == *second {
@@ -265,9 +278,12 @@ pub(super) enum Redeclared {
 
 /// The type a list of declaration specifiers names, and what came with it.
 pub(crate) struct DeclSpecifiers {
-    /// The type, still carrying the storage-class and function specifiers,
-    /// which a declaration takes off its modifiers.
+    /// The type (qualifiers and address spaces only; storage-class and
+    /// function specifiers live in [`Self::storage_class`]).
     pub(crate) ty: Type,
+    /// Storage-class and function specifiers (`static`, `extern`, `register`,
+    /// `auto`, `typedef`, `_Thread_local`, `inline`, `_Noreturn`).
+    pub(crate) storage_class: StorageClass,
     /// `ty`'s interned id, when the specifiers resolved to an existing type
     /// -- a typedef name or `typeof` -- and added nothing to it. A type-name
     /// answers with that id rather than interning a copy: a composite type is
@@ -298,6 +314,10 @@ pub(crate) struct DeclSpecifiers {
     /// How the specifiers were spelled, where a declaration that declares
     /// nothing has to say so.
     pub(crate) written: WrittenSpecifiers,
+    /// When the specifiers resolved from a bare `typeof(expr)` (an expression
+    /// operand, not a type-name), that parsed expression. Used by
+    /// `sizeof(typeof(E))` to route to `SizeofExpr(E)` without reparsing `E`.
+    pub(crate) typeof_expr: Option<Box<Expr>>,
 }
 
 /// How a list of declaration specifiers was written, beyond the type it
@@ -313,11 +333,13 @@ pub(crate) struct WrittenSpecifiers {
 }
 
 /// The storage-class specifiers proper, which an empty declaration reports
-/// as one: `_Thread_local` has its own words, and `inline` is a function
-/// specifier gcc refuses there instead.
-const EMPTY_DECL_STORAGE: TypeModifiers = Type::STORAGE_CLASS
-    .difference(TypeModifiers::THREAD_LOCAL)
-    .difference(TypeModifiers::INLINE);
+/// as one: `_Thread_local` has its own words, and `inline`/`_Noreturn` are
+/// function specifiers gcc refuses there instead.
+const EMPTY_DECL_STORAGE: StorageClass = StorageClass::STATIC
+    .union(StorageClass::EXTERN)
+    .union(StorageClass::REGISTER)
+    .union(StorageClass::AUTO)
+    .union(StorageClass::TYPEDEF);
 
 /// What a struct, union or enum specifier did with its tag.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -337,15 +359,10 @@ enum Resolved {
     Built(Type),
 }
 
-/// The modifier bits `short`, `long`, `signed`, `unsigned` and `_Complex`
-/// record. Beside a resolved type they are a 6.7.2p2 violation the tally has
-/// already reported, and are dropped rather than applied to it.
-const SIZE_SIGN_COMPLEX: TypeModifiers = TypeModifiers::SIGNED
-    .union(TypeModifiers::UNSIGNED)
-    .union(TypeModifiers::SHORT)
-    .union(TypeModifiers::LONG)
-    .union(TypeModifiers::LONGLONG)
-    .union(TypeModifiers::COMPLEX);
+/// The sign modifier bits `signed` and `unsigned`. Beside a resolved type they
+/// are a 6.7.2p2 violation the tally has already reported, and are dropped
+/// rather than applied to it.
+const SIZE_SIGN: TypeModifiers = TypeModifiers::SIGNED.union(TypeModifiers::UNSIGNED);
 
 impl Parser<'_> {
     /// Parse a block-scope declaration and bind every name it declares.
@@ -436,6 +453,14 @@ impl Parser<'_> {
     pub(crate) fn walk_initializer(&mut self, typ: TypeId, init: &mut Expr) {
         if self.types.is_scalar(typ) {
             self.strip_scalar_braces(init, 0);
+            // If braces were kept (e.g. a designator on a scalar initializer
+            // like `int x = { .a = 1 };` or `int y = { [0] = 1 };`), walk the
+            // list so `designated_subobject` reports the invalid designator.
+            if let ExprKind::InitList { elements } = &mut init.kind {
+                if !elements.is_empty() {
+                    self.walk_initializer_elements(typ, elements);
+                }
+            }
         } else if let ExprKind::InitList { elements } = &mut init.kind {
             // `char s[4] = {"abc"}` is the string in optional braces
             // (6.7.9p14), checked as the string -- not as a pointer stored
@@ -454,7 +479,7 @@ impl Parser<'_> {
 
     /// Replace a braced initializer for a scalar with the expression it
     /// holds; `levels` is how many braces enclose `init` already.
-    fn strip_scalar_braces(&self, init: &mut Expr, levels: u32) {
+    pub(super) fn strip_scalar_braces(&self, init: &mut Expr, levels: u32) {
         let ExprKind::InitList { elements } = &mut init.kind else {
             return;
         };
@@ -491,7 +516,7 @@ impl Parser<'_> {
                 .map(|c| {
                     c.members
                         .iter()
-                        .filter(|m| m.name != StringId::EMPTY || m.bit_width.is_none())
+                        .filter(|m| m.is_initializable())
                         .map(|m| m.typ)
                         .take(if kind == TypeKind::Union {
                             1
@@ -511,7 +536,7 @@ impl Parser<'_> {
             let element = &elements[idx];
             let sub = if element.designators.is_empty() {
                 let sub = match kind {
-                    TypeKind::Array => self.types.base_type(typ),
+                    TypeKind::Array | TypeKind::Vector => self.types.base_type(typ),
                     TypeKind::Struct | TypeKind::Union => {
                         next.and_then(|i| members.get(i).copied())
                     }
@@ -531,7 +556,7 @@ impl Parser<'_> {
                         .and_then(|c| {
                             c.members
                                 .iter()
-                                .filter(|m| m.name != StringId::EMPTY || m.bit_width.is_none())
+                                .filter(|m| m.is_initializable())
                                 .position(|m| m.name == *name)
                         })
                         .map(|i| i + 1),
@@ -623,10 +648,8 @@ impl Parser<'_> {
                         return None;
                     }
                     let elem = self.types.base_type(current)?;
-                    if let Some(capacity) =
-                        self.types.array_extent(current).known().filter(|&n| n > 0)
-                    {
-                        if *idx >= capacity as i64 {
+                    if let Some(capacity) = self.types.array_extent(current).known() {
+                        if *idx >= capacity.to_i64() {
                             diag::error_args(
                                 pos,
                                 "array index in initializer exceeds array bounds ({0} >= {1})",
@@ -682,7 +705,13 @@ impl Parser<'_> {
         let message = match self.types.kind(typ) {
             // An absent or zero size is an array whose bound came from this
             // very initializer, so it cannot overflow.
-            TypeKind::Array if self.types.array_extent(typ).known().is_some_and(|n| n > 0) => {
+            TypeKind::Array | TypeKind::Vector
+                if self
+                    .types
+                    .array_extent(typ)
+                    .known()
+                    .is_some_and(|n| n.get() > 0) =>
+            {
                 "excess elements in array initializer"
             }
             TypeKind::Struct
@@ -710,11 +739,10 @@ impl Parser<'_> {
             return typ;
         }
 
-        // Only an array of unknown size takes its size from the initializer
-        // -- and a zero-length one, which some declarator paths once used to
-        // spell "unknown". A variable length array cannot be initialized.
+        // Only an array of unknown size takes its size from the initializer;
+        // a GNU zero-length array (`Known(0)`) has known length 0 (`LINB-10`).
         match self.types.array_extent(typ) {
-            ArrayExtent::Unknown | ArrayExtent::Known(0) => {}
+            ArrayExtent::Unknown => {}
             ArrayExtent::Known(_) | ArrayExtent::Variable => return typ,
         }
 
@@ -729,9 +757,9 @@ impl Parser<'_> {
         };
 
         let new_size = match &init.kind {
-            ExprKind::InitList { elements } => {
-                Some(self.array_size_from_elements(elements, elem_type))
-            }
+            ExprKind::InitList { elements } => Some(crate::units::ElemCount::from_usize(
+                self.array_size_from_elements(elements, elem_type),
+            )),
             // A compound literal of array type already has its size, worked
             // out from its own braces. Without this the declared array stayed
             // incomplete and `sizeof` on it failed, although the initializer
@@ -739,7 +767,9 @@ impl Parser<'_> {
             ExprKind::CompoundLiteral { typ: lit_typ, .. } => {
                 self.types.array_extent(*lit_typ).known()
             }
-            _ => self.string_initializer_len(init),
+            _ => self
+                .string_initializer_len(init)
+                .map(crate::units::ElemCount::from_usize),
         };
 
         if let Some(size) = new_size {
@@ -751,7 +781,7 @@ impl Parser<'_> {
             // Update type with actual size from initializer
             // Preserve modifiers (like const, static)
             let modifiers = self.types.modifiers(typ);
-            let mut arr_type = Type::array(elem_type, size);
+            let mut arr_type = Type::array_count(elem_type, size);
             arr_type.modifiers = modifiers;
             self.types.intern(arr_type)
         } else {
@@ -794,10 +824,10 @@ impl Parser<'_> {
     pub(super) fn check_array_bound(
         &self,
         elem: TypeId,
-        count: usize,
+        count: crate::units::ElemCount,
         pos: Position,
     ) -> Result<(), ParseError> {
-        let total = self.types.byte_size(elem).checked_mul(count as u64);
+        let total = self.types.byte_size(elem).checked_mul(count.get());
         let max = self.types.max_object_bytes();
         if total.is_none_or(|total| total > max) {
             return Err(ParseError::new(
@@ -910,11 +940,13 @@ impl<'a> Parser<'a> {
         // The spellings the tally records outlive this borrow of `self`.
         let idents: &'a crate::strings::StringTable = self.idents;
         let mut modifiers = TypeModifiers::empty();
+        let mut storage_class = StorageClass::empty();
         let mut base_kind: Option<TypeKind> = None;
         // Which `_FloatN`/`_FloatNx` name, if any, gave `base_kind`.
         let mut float_class = FloatClass::Standard;
         let mut resolved: Option<Resolved> = None;
         let mut vm_dims = Vec::new();
+        let mut typeof_expr: Option<Box<Expr>> = None;
         // Where `_Atomic` was written, for the constraint checked at the end.
         let mut atomic_pos: Option<Position> = None;
         // C17 6.7.2p2 admits only a fixed list of specifier combinations. The
@@ -953,38 +985,44 @@ impl<'a> Parser<'a> {
                     if self.reject_outside_declaration(ctx) {
                         continue;
                     }
-                    let (name, m) = match name_id {
-                        crate::kw::STATIC => ("static", TypeModifiers::STATIC),
-                        crate::kw::EXTERN => ("extern", TypeModifiers::EXTERN),
-                        crate::kw::REGISTER => ("register", TypeModifiers::REGISTER),
-                        crate::kw::AUTO => ("auto", TypeModifiers::AUTO),
-                        _ => ("typedef", TypeModifiers::TYPEDEF),
+                    let (name, sc) = match name_id {
+                        crate::kw::STATIC => ("static", StorageClass::STATIC),
+                        crate::kw::EXTERN => ("extern", StorageClass::EXTERN),
+                        crate::kw::REGISTER => ("register", StorageClass::REGISTER),
+                        crate::kw::AUTO => ("auto", StorageClass::AUTO),
+                        _ => ("typedef", StorageClass::TYPEDEF),
                     };
                     tally.note_storage_class(name, pos);
                     self.advance();
-                    modifiers |= m;
+                    storage_class |= sc;
                 }
                 crate::kw::THREAD_LOCAL | crate::kw::GNU_THREAD => {
                     if self.reject_outside_declaration(ctx) {
                         continue;
                     }
+                    let kw_name = if name_id == crate::kw::GNU_THREAD {
+                        "__thread"
+                    } else {
+                        "_Thread_local"
+                    };
+                    tally.note_thread_local(kw_name, pos);
                     written.gnu_thread = name_id == crate::kw::GNU_THREAD;
                     self.advance();
-                    modifiers |= TypeModifiers::THREAD_LOCAL;
+                    storage_class |= StorageClass::THREAD_LOCAL;
                 }
                 crate::kw::INLINE | crate::kw::GNU_INLINE2 | crate::kw::GNU_INLINE => {
                     if self.reject_outside_declaration(ctx) {
                         continue;
                     }
                     self.advance();
-                    modifiers |= TypeModifiers::INLINE;
+                    storage_class |= StorageClass::INLINE;
                 }
                 crate::kw::NORETURN | crate::kw::GNU_NORETURN => {
                     if self.reject_outside_declaration(ctx) {
                         continue;
                     }
                     self.advance();
-                    modifiers |= TypeModifiers::NORETURN;
+                    storage_class |= StorageClass::NORETURN;
                 }
                 crate::kw::SIGNED | crate::kw::GNU_SIGNED | crate::kw::GNU_SIGNED2 => {
                     tally.note_sign("signed", pos);
@@ -999,7 +1037,6 @@ impl<'a> Parser<'a> {
                 crate::kw::COMPLEX | crate::kw::GNU_COMPLEX | crate::kw::GNU_COMPLEX2 => {
                     tally.complex = Some(pos);
                     self.advance();
-                    modifiers |= TypeModifiers::COMPLEX;
                 }
                 // After a type specifier and before what can only follow a
                 // declarator's name, it *is* the name, as a typedef name would
@@ -1023,7 +1060,6 @@ impl<'a> Parser<'a> {
                     diag::error(pos, "imaginary types are not supported");
                     tally.complex = Some(pos);
                     self.advance();
-                    modifiers |= TypeModifiers::COMPLEX;
                 }
                 // `_Atomic` immediately followed by `(` is the type specifier
                 // `_Atomic(type-name)` (C17 6.7.2.4p4); anywhere else it is
@@ -1064,7 +1100,6 @@ impl<'a> Parser<'a> {
                 crate::kw::SHORT => {
                     tally.note_size("short", pos);
                     self.advance();
-                    modifiers |= TypeModifiers::SHORT;
                     // C17 6.7.2p2 lists the declaration specifiers as a set,
                     // so `int short` names what `short int` names. A tally
                     // that had already seen `int` must still take the size:
@@ -1077,18 +1112,14 @@ impl<'a> Parser<'a> {
                 crate::kw::LONG => {
                     tally.note_size("long", pos);
                     self.advance();
-                    if modifiers.contains(TypeModifiers::LONG) {
-                        modifiers |= TypeModifiers::LONGLONG;
+                    if tally.long_count >= 2 {
                         base_kind = Some(TypeKind::LongLong);
-                    } else {
-                        modifiers |= TypeModifiers::LONG;
+                    } else if base_kind == Some(TypeKind::Double) {
                         // long double case
-                        if base_kind == Some(TypeKind::Double) {
-                            base_kind = Some(TypeKind::LongDouble);
-                        } else if base_kind.is_none() || base_kind == Some(TypeKind::Int) {
-                            // `int long` is `long int`; see the SHORT arm.
-                            base_kind = Some(TypeKind::Long);
-                        }
+                        base_kind = Some(TypeKind::LongDouble);
+                    } else if base_kind.is_none() || base_kind == Some(TypeKind::Int) {
+                        // `int long` is `long int`; see the SHORT arm.
+                        base_kind = Some(TypeKind::Long);
                     }
                 }
                 crate::kw::VOID => {
@@ -1122,7 +1153,7 @@ impl<'a> Parser<'a> {
                     tally.note_data_type("double", pos);
                     self.advance();
                     // Handle long double
-                    if modifiers.contains(TypeModifiers::LONG) {
+                    if tally.long_count > 0 {
                         base_kind = Some(TypeKind::LongDouble);
                     } else {
                         base_kind = Some(TypeKind::Double);
@@ -1171,10 +1202,10 @@ impl<'a> Parser<'a> {
                 }
                 crate::kw::FLOAT128 | crate::kw::FLOAT128_ALIAS => {
                     // IEEE binary128. `_Float128` is the C23/TS 18661-3
-                    // spelling and `__float128` the GCC one; on a target whose
-                    // long double is already binary128 glibc typedefs the
-                    // former to `long double`, so it takes the same
-                    // yield-to-the-declarator rule as the other aliases.
+                    // spelling and `__float128` the x86-64 GCC one; on a
+                    // target whose long double is already binary128 glibc
+                    // typedefs the former to `long double`, so it takes the
+                    // same yield-to-the-declarator rule as the other aliases.
                     if tally.alias_is_declarator_name() {
                         break;
                     }
@@ -1183,6 +1214,9 @@ impl<'a> Parser<'a> {
                             "__float128 is not supported on this target",
                             pos,
                         ));
+                    }
+                    if name_id == crate::kw::FLOAT128 && !self.types.has_gnu_float128() {
+                        diag::error(pos, "unknown type name '__float128'");
                     }
                     tally.note_data_type("__float128", pos);
                     self.advance();
@@ -1202,7 +1236,7 @@ impl<'a> Parser<'a> {
                     if tally.alias_is_declarator_name() {
                         break;
                     }
-                    tally.note_data_type("__int128", pos);
+                    tally.note_data_type("__int128_t", pos);
                     self.advance();
                     base_kind = Some(TypeKind::Int128);
                 }
@@ -1210,7 +1244,7 @@ impl<'a> Parser<'a> {
                     if tally.alias_is_declarator_name() {
                         break;
                     }
-                    tally.note_data_type("__int128", pos);
+                    tally.note_data_type("__uint128_t", pos);
                     self.advance();
                     modifiers |= TypeModifiers::UNSIGNED;
                     base_kind = Some(TypeKind::Int128);
@@ -1251,9 +1285,9 @@ impl<'a> Parser<'a> {
                     // `sizeof`.
                     // The operand is not evaluated, unless it is variably
                     // modified; gcc reports no overflow in it either way.
-                    let (typ, dims) = self.unevaluated_if(true, |p| {
+                    let (typ, dims, parsed_expr) = self.unevaluated_if(true, |p| {
                         Ok(match p.try_parse_type_name_vm() {
-                            Some(named) => named,
+                            Some((t, d)) => (t, d, None),
                             None => {
                                 let expr = p.parse_expression_raw()?;
                                 p.exempt_reverse_atomic_operand(&expr);
@@ -1261,22 +1295,21 @@ impl<'a> Parser<'a> {
                                 let typ = expr.typ.unwrap_or(p.types.int_id);
                                 let of_name = matches!(expr.kind, ExprKind::Ident(_));
                                 let typ = p.types.without_function_decl_attrs(typ, of_name);
-                                (typ, dims)
+                                (typ, dims, Some(Box::new(expr)))
                             }
                         })
                     })?;
                     self.expect_special(b')')?;
                     tally.note_data_type(idents.get(name_id), pos);
 
-                    // The operand's declaration contributes its type and
-                    // qualifiers, never its storage class: `static int g;
-                    // typeof(g) c;` declares an automatic `c`.
-                    // Nor its storage order: an object declared from a
-                    // member's type is an ordinary one, as in gcc, where the
-                    // order belongs to the struct and not the member type.
-                    let typ = self.types.without_decl_specifiers(typ);
+                    // An object declared from a member's type is an ordinary
+                    // one, as in gcc, where the storage order belongs to the
+                    // struct and not the member type (and declared objects do
+                    // not inherit wide bit-field precision).
+                    let typ = self.types.without_bitfield_precision(typ);
                     resolved = Some(Resolved::Id(self.types.in_native_storage(typ)));
                     vm_dims = dims;
+                    typeof_expr = parsed_expr;
                 }
                 crate::kw::GNU_AUTO_TYPE => {
                     // A data type for the tally, so `__auto_type int` and
@@ -1295,8 +1328,10 @@ impl<'a> Parser<'a> {
                     // this the declaration `struct S;` (C17 6.7.2.3p7). A
                     // qualifier or storage class ahead of it makes an empty
                     // declaration that redeclares nothing.
-                    let alone =
-                        ctx.is_declaration() && modifiers.is_empty() && !tally.has_type_specifier();
+                    let alone = ctx.is_declaration()
+                        && modifiers.is_empty()
+                        && storage_class.is_empty()
+                        && !tally.has_type_specifier();
                     tally.note_data_type(idents.get(name_id), pos);
                     let tag_start = self.pos;
                     self.last_tag_reference = false;
@@ -1314,7 +1349,7 @@ impl<'a> Parser<'a> {
                     });
                     written_order = self.take_written_storage_order();
                     resolved = Some(match parsed {
-                        Ok(typ) => Resolved::Built(typ),
+                        Ok(typ_id) => Resolved::Id(typ_id),
                         // A type-name reports the fault where it arose and
                         // steps over the specifier, so the declarator after it
                         // still parses: in `*(struct { char x[n]; } *)p` the
@@ -1356,34 +1391,24 @@ impl<'a> Parser<'a> {
 
         let (ty, id) = match resolved {
             Some(resolved) => {
-                let added = modifiers.difference(SIZE_SIGN_COMPLEX);
+                let added = modifiers.difference(SIZE_SIGN);
                 match resolved {
                     Resolved::Id(rid) => {
                         let named = self.types.get(rid);
                         let quals = added & Type::QUALIFIERS;
-                        if named.kind == TypeKind::Array && !quals.is_empty() {
+                        if named.kind() == TypeKind::Array && !quals.is_empty() {
                             // C17 6.7.3p10: a qualifier on an array typedef
                             // qualifies its elements, as `const int a[3]`
                             // does -- on the array itself it was ignored, so
                             // `const A x` was writable and `x[0]` an `int`.
                             let qualified = self.types.qualified_with(rid, quals);
                             let mut ty = self.types.get(qualified).clone();
-                            ty.modifiers.remove(TypeModifiers::TYPEDEF);
                             ty.modifiers |= added.difference(Type::QUALIFIERS);
                             (ty, None)
-                        } else if added.is_empty()
-                            && !named.modifiers.contains(TypeModifiers::TYPEDEF)
-                        {
+                        } else if added.is_empty() {
                             (named.clone(), Some(rid))
                         } else {
-                            // Drop the TYPEDEF bit either way. It records how
-                            // the name was *declared*, not anything about the
-                            // type, and leaving it on made a typedef's type
-                            // differ from the type it aliases -- so
-                            // `__builtin_types_compatible_p(int, MyInt)`
-                            // answered 0.
                             let mut ty = named.clone();
-                            ty.modifiers.remove(TypeModifiers::TYPEDEF);
                             ty.modifiers |= added;
                             (ty, None)
                         }
@@ -1405,9 +1430,10 @@ impl<'a> Parser<'a> {
                 // Only a *bare* `_Complex`: a signedness modifier names an
                 // integer base of its own -- `_Complex unsigned` is `_Complex
                 // unsigned int`, eight bytes, not sixteen.
+                let is_complex = tally.complex.is_some();
                 let kind = match base_kind {
                     Some(k) => k,
-                    None if modifiers.contains(TypeModifiers::COMPLEX)
+                    None if is_complex
                         && !modifiers
                             .intersects(TypeModifiers::SIGNED | TypeModifiers::UNSIGNED) =>
                     {
@@ -1415,13 +1441,22 @@ impl<'a> Parser<'a> {
                     }
                     None => TypeKind::Int,
                 };
-                (
-                    Type {
-                        float_class,
-                        ..Type::with_modifiers(kind, modifiers)
-                    },
-                    None,
-                )
+                if is_complex {
+                    let base_mods = if kind == TypeKind::Char {
+                        modifiers & (TypeModifiers::SIGNED | TypeModifiers::UNSIGNED)
+                    } else {
+                        modifiers & TypeModifiers::UNSIGNED
+                    };
+                    let elem = self
+                        .types
+                        .intern(Type::floating(kind, float_class, base_mods));
+                    (
+                        Type::complex_with_modifiers(elem, modifiers.difference(SIZE_SIGN)),
+                        None,
+                    )
+                } else {
+                    (Type::floating(kind, float_class, modifiers), None)
+                }
             }
         };
 
@@ -1443,7 +1478,7 @@ impl<'a> Parser<'a> {
         // the specifier arm and a wrapper around the loop each asked before,
         // and `_Atomic(int[3]) v;` drew the error twice.
         if let Some(at) = atomic_pos {
-            let what = match ty.kind {
+            let what = match ty.kind() {
                 TypeKind::Array => Some("an array"),
                 TypeKind::Function => Some("a function"),
                 _ => None,
@@ -1465,7 +1500,7 @@ impl<'a> Parser<'a> {
         // the first one only, and a function's own type rather than its
         // return type.
         let (ty, id) = if self.pending_vector_size.is_some() {
-            let outer = ty.modifiers & (Type::DECL_SPECIFIERS | Type::QUALIFIERS);
+            let outer = ty.modifiers & Type::QUALIFIERS;
             let mut elem = ty;
             elem.modifiers.remove(outer);
             let elem = self.types.intern(elem);
@@ -1482,12 +1517,14 @@ impl<'a> Parser<'a> {
 
         Ok(DeclSpecifiers {
             ty,
+            storage_class,
             id,
             explicit,
             vm_dims,
             inferred,
             written_order,
             written,
+            typeof_expr,
         })
     }
 
@@ -1550,22 +1587,23 @@ impl<'a> Parser<'a> {
     }
 
     /// C17 6.7.6.3p2: the only storage-class specifier a parameter
-    /// declaration may carry is `register`. `spec_modifiers` are the
-    /// specifiers' modifiers, and `name` the parameter's, `EMPTY` for an
-    /// abstract one. A function specifier is gcc's warning, not an error.
+    /// declaration may carry is `register`. `storage` is the specifiers'
+    /// storage-class and function specifiers, and `name` the parameter's,
+    /// `EMPTY` for an abstract one. A function specifier is gcc's warning,
+    /// not an error.
     pub(super) fn check_parameter_specifiers(
         &self,
-        spec_modifiers: TypeModifiers,
+        storage: StorageClass,
         name: StringId,
         pos: Position,
     ) {
-        const NOT_REGISTER: TypeModifiers = TypeModifiers::STATIC
-            .union(TypeModifiers::EXTERN)
-            .union(TypeModifiers::AUTO)
-            .union(TypeModifiers::TYPEDEF)
-            .union(TypeModifiers::THREAD_LOCAL);
+        const NOT_REGISTER: StorageClass = StorageClass::STATIC
+            .union(StorageClass::EXTERN)
+            .union(StorageClass::AUTO)
+            .union(StorageClass::TYPEDEF)
+            .union(StorageClass::THREAD_LOCAL);
         let spelled = self.str(name);
-        if spec_modifiers.intersects(NOT_REGISTER) {
+        if storage.intersects(NOT_REGISTER) {
             if spelled.is_empty() {
                 diag::error(pos, "storage class specified for unnamed parameter");
             } else {
@@ -1577,10 +1615,10 @@ impl<'a> Parser<'a> {
             }
         }
         for (bit, specifier) in [
-            (TypeModifiers::INLINE, "inline"),
-            (TypeModifiers::NORETURN, "_Noreturn"),
+            (StorageClass::INLINE, "inline"),
+            (StorageClass::NORETURN, "_Noreturn"),
         ] {
-            if !spec_modifiers.contains(bit) {
+            if !storage.contains(bit) {
                 continue;
             }
             if spelled.is_empty() {
@@ -1626,7 +1664,7 @@ impl Parser<'_> {
         if dims.iter().all(names_recorded_extent) {
             return dims;
         }
-        let typ = self.types.without_decl_specifiers(spec_type);
+        let typ = spec_type;
         let mut sym = Symbol::typedef(StringId::EMPTY, typ, self.symbols.depth());
         // Unnamed, so never a redefinition of another one in this scope.
         sym.defined = false;
@@ -1640,7 +1678,7 @@ impl Parser<'_> {
             cleanup: None,
             symbol: id,
             typ,
-            storage_class: TypeModifiers::TYPEDEF,
+            storage_class: StorageClass::TYPEDEF,
             init: None,
             vla_sizes: dims,
             explicit_align: None,
@@ -1815,7 +1853,6 @@ impl Parser<'_> {
         let old_kind = existing.kind;
         let prior = self.prior_declaration(existing_id);
         let old_type = prior.1;
-        let new_type = self.types.without_decl_specifiers(new_type);
         if self.redeclaration_compatible(old_type, new_type, form) {
             return;
         }
@@ -1858,7 +1895,6 @@ impl Parser<'_> {
             return;
         }
         let spelled = self.idents.get_opt(name).unwrap_or("");
-        let typ = self.types.without_decl_specifiers(typ);
         let aka = self.types.format_type(typ, Some(self.idents));
         diag::note_args(
             declared.pos,
@@ -1894,25 +1930,33 @@ impl Parser<'_> {
         // is how `extern int a[]; int a[3];` completes a declaration.
         // A genuine GNU zero-length array (`Known(0)`) is a known size and is
         // NOT compatible with `int a[5]`.
-        if o.kind == TypeKind::Array && n.kind == TypeKind::Array {
+        if let (
+            crate::types::TypeData::Array {
+                of: a,
+                extent: o_ext,
+            },
+            crate::types::TypeData::Array {
+                of: b,
+                extent: n_ext,
+            },
+        ) = (&o.data, &n.data)
+        {
             let size_unknown =
                 |extent| matches!(extent, ArrayExtent::Unknown | ArrayExtent::Variable);
-            if size_unknown(o.extent) || size_unknown(n.extent) {
-                return match (o.base, n.base) {
-                    (Some(a), Some(b)) => self.types.types_compatible(a, b),
-                    _ => false,
-                };
+            if size_unknown(*o_ext) || size_unknown(*n_ext) {
+                return self.types.types_compatible(*a, *b);
             }
         }
 
-        if form != Redeclared::IdentifierListDefinition
-            || o.kind != TypeKind::Function
-            || o.params.is_none()
-        {
+        if form != Redeclared::IdentifierListDefinition {
             return false;
         }
-        match (o.base, n.base) {
-            (Some(a), Some(b)) => self.types.types_compatible(a, b),
+        match (&o.data, &n.data) {
+            (crate::types::TypeData::Function(of), crate::types::TypeData::Function(nf))
+                if of.params.is_some() =>
+            {
+                self.types.types_compatible(of.ret, nf.ret)
+            }
             _ => false,
         }
     }
@@ -1960,13 +2004,6 @@ impl Parser<'_> {
             return;
         }
         let old_type = existing.typ;
-        // Compare the types the two names denote, not how they were spelled.
-        // A typedef's recorded type may still carry the TYPEDEF bit and the
-        // storage class from its declaration, and glibc reaches most of these
-        // names through a second typedef (`typedef __int16_t int16_t;`), so
-        // comparing raw modifiers reports two identical `short`s as different.
-        let old_type = self.types.without_decl_specifiers(old_type);
-        let new_type = self.types.without_decl_specifiers(new_type);
         if self.types.types_same(old_type, new_type) {
             return;
         }
@@ -2026,6 +2063,7 @@ impl Parser<'_> {
         &mut self,
         pos: Position,
         base_type: &Type,
+        storage: StorageClass,
         explicit: bool,
         written: WrittenSpecifiers,
         file_scope: bool,
@@ -2035,7 +2073,7 @@ impl Parser<'_> {
         // gcc's `warned`: given a diagnostic the useless-specifier warnings
         // below defer to.
         let mut warned = match written.tag {
-            Some(tag) => self.check_empty_tag_declaration(pos, base_type, tag, alignas),
+            Some(tag) => self.check_empty_tag_declaration(pos, base_type, storage, tag, alignas),
             None if explicit => {
                 diag::pedwarn_default(pos, &gettext("useless type name in empty declaration"));
                 true
@@ -2043,20 +2081,20 @@ impl Parser<'_> {
             None => false,
         };
         for (bit, spec) in [
-            (TypeModifiers::INLINE, "inline"),
-            (TypeModifiers::NORETURN, "_Noreturn"),
+            (StorageClass::INLINE, "inline"),
+            (StorageClass::NORETURN, "_Noreturn"),
         ] {
-            if m.contains(bit) {
+            if storage.contains(bit) {
                 diag::error_args(pos, "'{0}' in empty declaration", &[spec]);
                 warned = true;
             }
         }
         if file_scope {
             for (bit, spec) in [
-                (TypeModifiers::AUTO, "auto"),
-                (TypeModifiers::REGISTER, "register"),
+                (StorageClass::AUTO, "auto"),
+                (StorageClass::REGISTER, "register"),
             ] {
-                if m.contains(bit) {
+                if storage.contains(bit) {
                     diag::error_args(pos, "'{0}' in file-scope empty declaration", &[spec]);
                     warned = true;
                 }
@@ -2065,12 +2103,12 @@ impl Parser<'_> {
         if warned {
             return;
         }
-        if m.intersects(EMPTY_DECL_STORAGE) {
+        if storage.intersects(EMPTY_DECL_STORAGE) {
             diag::warning(
                 pos,
                 &gettext("useless storage class specifier in empty declaration"),
             );
-        } else if m.contains(TypeModifiers::THREAD_LOCAL) {
+        } else if storage.contains(StorageClass::THREAD_LOCAL) {
             let spelled = if written.gnu_thread {
                 "__thread"
             } else {
@@ -2095,6 +2133,7 @@ impl Parser<'_> {
         &self,
         pos: Position,
         base_type: &Type,
+        storage: StorageClass,
         tag: TagSpecifier,
         alignas: bool,
     ) -> bool {
@@ -2104,13 +2143,13 @@ impl Parser<'_> {
             diag::error(pos, &gettext("invalid use of 'restrict'"));
             warned = true;
         }
-        let untagged = base_type
-            .composite
-            .as_ref()
-            .is_some_and(|c| c.tag.is_none());
+        let untagged = matches!(
+            base_type.kind(),
+            TypeKind::Struct | TypeKind::Union | TypeKind::Enum
+        ) && self.types.type_tag_name(base_type).is_none();
         if untagged {
             // An enumeration still declares its constants.
-            if !warned && base_type.kind != TypeKind::Enum {
+            if !warned && base_type.kind() != TypeKind::Enum {
                 diag::pedwarn_default(
                     pos,
                     &gettext("unnamed struct/union that defines no instances"),
@@ -2122,7 +2161,7 @@ impl Parser<'_> {
         if tag == TagSpecifier::Declares || warned {
             return warned;
         }
-        let what = if m.intersects(EMPTY_DECL_STORAGE) {
+        let what = if storage.intersects(EMPTY_DECL_STORAGE) {
             "storage class specifier"
         } else if m.intersects(Type::QUALIFIERS) {
             "type qualifier"

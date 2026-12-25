@@ -12,7 +12,7 @@
 use super::ast::Expr;
 use super::declaration::SpecContext;
 use super::parser::{
-    DeclaratorContext, ParameterList, ParseError, ParseResult, ParsedDeclarator, Parser, RawParam,
+    DeclaratorContext, ParamList, ParseError, ParseResult, ParsedDeclarator, Parser, RawParam,
 };
 use crate::diag;
 use crate::strings::StringId;
@@ -24,22 +24,35 @@ use gettextrs::gettext;
 const DEFAULT_PARAM_CAPACITY: usize = 8;
 
 /// The signature a function declarator's `( ... )` suffix contributes.
-///
-/// `prototyped` is false for `()` and for a K&R identifier list, which C17
-/// 6.7.6.3p14 makes a different type from `(void)` rather than a shorter one.
-struct FuncSignature {
-    param_types: Vec<TypeId>,
-    variadic: bool,
-    prototyped: bool,
+enum FuncSignature {
+    Prototype {
+        param_types: Vec<TypeId>,
+        variadic: bool,
+    },
+    Unprototyped,
 }
 
 impl FuncSignature {
+    fn from_param_list(list: &ParamList) -> Self {
+        match list {
+            ParamList::Prototype {
+                params, variadic, ..
+            } => Self::Prototype {
+                param_types: params.iter().map(|p| p.typ).collect(),
+                variadic: *variadic,
+            },
+            ParamList::Identifiers(_) | ParamList::Unspecified => Self::Unprototyped,
+        }
+    }
+
     /// The function type this signature makes of a return type.
     fn into_type(self, return_type: TypeId) -> Type {
-        if self.prototyped {
-            Type::function(return_type, self.param_types, self.variadic, false)
-        } else {
-            Type::function_no_prototype(return_type, false)
+        match self {
+            Self::Prototype {
+                param_types,
+                variadic,
+            } => Type::function(return_type, param_types, variadic, false),
+            Self::Unprototyped => Type::function_no_prototype(return_type, false),
         }
     }
 }
@@ -269,20 +282,16 @@ impl Parser<'_> {
         // Handle function declarators: void (*fp)(int, char)
         // This parses the parameter list after a grouped declarator
         // We keep both the TypeIds (for building the type) and raw params (for function defs)
-        let (func_params, full_func_params): (Option<FuncSignature>, Option<ParameterList>) =
+        let (func_params, full_func_params): (Option<FuncSignature>, Option<ParamList>) =
             if self.is_special(b'(') {
                 self.advance();
                 let list = self.parse_parameter_list()?;
                 self.expect_special(b')')?;
-                let param_types: Vec<TypeId> = list.params.iter().map(|p| p.typ).collect();
-                (
-                    Some(FuncSignature {
-                        param_types,
-                        variadic: list.variadic,
-                        prototyped: list.prototyped,
-                    }),
-                    Some(list),
-                )
+                if ctx != DeclaratorContext::Declaration {
+                    self.reject_identifier_list(Some(&list));
+                }
+                let sig = FuncSignature::from_param_list(&list);
+                (Some(sig), Some(list))
             } else {
                 (None, None)
             };
@@ -298,12 +307,7 @@ impl Parser<'_> {
         // Apply pointer modifiers to base type first
         // Note: Forward iteration is correct - qualifiers after each * apply to that pointer level
         for modifiers in pointer_modifiers.into_iter() {
-            let ptr_type = Type {
-                kind: TypeKind::Pointer,
-                modifiers,
-                base: Some(result_type_id),
-                ..Default::default()
-            };
+            let ptr_type = Type::pointer_with_modifiers(result_type_id, modifiers);
             result_type_id = self.types.intern(ptr_type);
         }
 
@@ -355,7 +359,13 @@ impl Parser<'_> {
             Some(ParsedDeclarator {
                 params: Some(params),
                 ..
-            }) => Some(params),
+            }) => {
+                // The outer suffix belongs to the return type, not to the
+                // declarator being defined, so an identifier list there is
+                // never part of a function definition (C17 6.7.6.3p3).
+                self.reject_identifier_list(full_func_params.as_ref());
+                Some(params)
+            }
             _ => full_func_params,
         };
 
@@ -363,7 +373,7 @@ impl Parser<'_> {
             name,
             pos: start,
             name_pos,
-            typ: self.carry_storage_class(base_type_id, result_type_id),
+            typ: result_type_id,
             vla: vla_exprs,
             vla_pos,
             params,
@@ -389,10 +399,19 @@ impl Parser<'_> {
         // C17 6.7.6.2p1: the optional type qualifiers and `static` belong to
         // the declaration of a function parameter -- `_Atomic` among them.
         let mut qualified = false;
+        let mut saw_static = false;
         let mut array_quals = TypeModifiers::empty();
         while let Some(name_id) = self.current_ident() {
             match name_id {
-                crate::kw::STATIC => {}
+                crate::kw::STATIC => {
+                    if saw_static {
+                        diag::error(
+                            self.current_pos(),
+                            &gettext("duplicate 'static' in array declarator"),
+                        );
+                    }
+                    saw_static = true;
+                }
                 crate::kw::ATOMIC => array_quals |= TypeModifiers::ATOMIC,
                 _ => {
                     if let Some(m) =
@@ -415,6 +434,12 @@ impl Parser<'_> {
         }
 
         if self.is_special(b']') {
+            if saw_static {
+                diag::error(
+                    self.current_pos(),
+                    &gettext("expected expression before ']' token after 'static'"),
+                );
+            }
             return Ok((ArrayExtent::Unknown, array_quals));
         }
         // `[*]`: a variable length array of unspecified size, which only a
@@ -438,7 +463,26 @@ impl Parser<'_> {
         let size_pos = self.current_pos();
         let expr = self.parse_assignment_expr()?;
         match self.eval_array_bound(&expr) {
-            Some(n) if n >= 0 => Ok((ArrayExtent::Known(n as usize), array_quals)),
+            Some(n) if n >= 0 => {
+                // Reject extents that cannot fit in `u64` (prevents silent
+                // truncation such as `(__int128)1 << 64 | 3`); values that fit
+                // in `u64` past `PTRDIFF_MAX` are diagnosed with exact byte
+                // limits in `derive_array_type`.
+                let Ok(extent) = u64::try_from(n) else {
+                    return Err(ParseError::new(
+                        if name == StringId::EMPTY {
+                            "size of unnamed array is too large".to_string()
+                        } else {
+                            format!("size of array '{}' is too large", self.idents.get(name))
+                        },
+                        size_pos,
+                    ));
+                };
+                Ok((
+                    ArrayExtent::Known(crate::units::ElemCount::new(extent)),
+                    array_quals,
+                ))
+            }
             // C17 6.7.6.2p1: the size shall be greater than zero. Zero itself
             // is a GNU extension gcc accepts, so only a negative size is
             // refused here.
@@ -512,26 +556,37 @@ impl Parser<'_> {
     /// cascades. An abstract declarator's `site` is its start, where gcc
     /// points too.
     fn check_array_element(&self, elem: TypeId, site: DeclSite) {
-        let Some(defect) = self.array_element_defect(elem) else {
-            return;
-        };
-        if self.report_sve_use(elem, super::target_types::SveUse::Element, site.name_pos) {
+        if let Some(defect) = self.array_element_defect(elem) {
+            if self.report_sve_use(elem, super::target_types::SveUse::Element, site.name_pos) {
+                return;
+            }
+            let msg = match defect {
+                ElementDefect::Incomplete => format!(
+                    "array type has incomplete element type '{}'",
+                    self.types.format_type(elem, Some(self.idents))
+                ),
+                ElementDefect::Of(what) if site.name == StringId::EMPTY => {
+                    format!("declaration of type name as array of {what}")
+                }
+                ElementDefect::Of(what) => format!(
+                    "declaration of '{}' as array of {what}",
+                    self.idents.get(site.name)
+                ),
+            };
+            diag::error(site.name_pos, &msg);
             return;
         }
-        let msg = match defect {
-            ElementDefect::Incomplete => format!(
-                "array type has incomplete element type '{}'",
-                self.types.format_type(elem, Some(self.idents))
-            ),
-            ElementDefect::Of(what) if site.name == StringId::EMPTY => {
-                format!("declaration of type name as array of {what}")
-            }
-            ElementDefect::Of(what) => format!(
-                "declaration of '{}' as array of {what}",
-                self.idents.get(site.name)
-            ),
-        };
-        diag::error(site.name_pos, &msg);
+        // An array's stride is the element's size, so an over-aligned element
+        // whose alignment exceeds its non-zero size cannot be properly aligned
+        // at consecutive indices (matches GCC).
+        let elem_size = self.types.byte_size(elem).get();
+        let elem_align = self.types.align(elem).bytes();
+        if elem_size > 0 && elem_align > elem_size {
+            diag::error(
+                site.name_pos,
+                &gettext("alignment of array elements is greater than element size"),
+            );
+        }
     }
 
     /// What, if anything, keeps `elem` from being an array's element type.
@@ -545,76 +600,39 @@ impl Parser<'_> {
         }
     }
 
-    /// Carry the specifiers' storage class onto a type derived from them.
-    ///
-    /// Storage class is not part of a type, but the declaration binders read
-    /// it off the declarator's type -- `extern int *p` needs `EXTERN` on the
-    /// pointer, `typedef int a[3]` `TYPEDEF` on the array. A function type
-    /// stays bare, and so does its return type: a function definition's
-    /// storage class is its `FunctionDef::storage_class`, since a struct
-    /// return type -- the tag's one shared type -- could never carry it.
-    fn carry_storage_class(&mut self, base: TypeId, derived: TypeId) -> TypeId {
-        let storage = self.types.modifiers(base) & Type::STORAGE_CLASS;
-        if storage.is_empty() || derived == base || self.types.kind(derived) == TypeKind::Function {
-            return derived;
-        }
-        let mut typ = self.types.get(derived).clone();
-        typ.modifiers |= storage;
-        self.types.intern(typ)
-    }
-
     /// Substitute the actual base type into a declarator parsed with a placeholder
     /// For int (*p)[3]: inner_decl is Pointer(Void), actual_base is Array(3, int)
     /// Result should be Pointer(Array(3, int))
     fn substitute_base_type(&mut self, decl_type_id: TypeId, actual_base_id: TypeId) -> TypeId {
         let decl_type = self.types.get(decl_type_id);
-        match decl_type.kind {
-            TypeKind::Void => actual_base_id,
-            TypeKind::Pointer => {
-                let inner_base_id = decl_type.base.unwrap();
+        match &decl_type.data {
+            crate::types::TypeData::Void => actual_base_id,
+            crate::types::TypeData::Pointer { to } => {
+                let inner_base_id = *to;
                 let decl_modifiers = decl_type.modifiers;
                 let new_base_id = self.substitute_base_type(inner_base_id, actual_base_id);
-                let ptr_type = Type {
-                    kind: TypeKind::Pointer,
-                    modifiers: decl_modifiers,
-                    base: Some(new_base_id),
-                    ..Default::default()
-                };
-                self.types.intern(ptr_type)
+                self.types
+                    .intern(Type::pointer_with_modifiers(new_base_id, decl_modifiers))
             }
-            TypeKind::Array => {
-                let inner_base_id = decl_type.base.unwrap();
+            crate::types::TypeData::Array { of, extent } => {
+                let inner_base_id = *of;
                 let decl_modifiers = decl_type.modifiers;
-                let decl_extent = decl_type.extent;
+                let decl_extent = *extent;
                 let new_base_id = self.substitute_base_type(inner_base_id, actual_base_id);
-                let arr_type = Type {
-                    kind: TypeKind::Array,
-                    modifiers: decl_modifiers,
-                    base: Some(new_base_id),
-                    extent: decl_extent,
-                    ..Default::default()
-                };
-                self.types.intern(arr_type)
+                self.types.intern(Type::array_with_modifiers(
+                    new_base_id,
+                    decl_extent,
+                    decl_modifiers,
+                ))
             }
-            TypeKind::Function => {
+            crate::types::TypeData::Function(ft) => {
                 // For function declarators like int (*get_op(int))(int, int)
                 // The inner declarator is Function(Pointer(Void), [int])
                 // We need to substitute Void with the actual return type
-                let inner_base_id = decl_type.base.unwrap(); // return type (placeholder)
-                let mut func_type = Type {
-                    kind: TypeKind::Function,
-                    params: decl_type.params.clone(),
-                    variadic: decl_type.variadic,
-                    noreturn: decl_type.noreturn,
-                    returns_twice: decl_type.returns_twice,
-                    nothrow: decl_type.nothrow,
-                    conv: decl_type.conv,
-                    nocf_check: decl_type.nocf_check,
-                    vector_pcs: decl_type.vector_pcs,
-                    ..Default::default()
-                };
-                func_type.base = Some(self.substitute_base_type(inner_base_id, actual_base_id));
-                self.types.intern(func_type)
+                let inner_base_id = ft.ret; // return type (placeholder)
+                let mut fn_type = (**ft).clone();
+                fn_type.ret = self.substitute_base_type(inner_base_id, actual_base_id);
+                self.types.intern(Type::from_fn(fn_type))
             }
             _ => decl_type_id, // Other types don't need substitution
         }
@@ -635,7 +653,37 @@ impl Parser<'_> {
     /// the pending function and symbol attributes: an attribute written on a
     /// parameter is the parameter's, and `void f(void (*cb)(void)
     /// __attribute__((noreturn)));` does not make `f` noreturn.
-    pub(crate) fn parse_parameter_list(&mut self) -> ParseResult<ParameterList> {
+    /// C17 6.7.6.3p3: an identifier list in a function declarator that is not
+    /// part of a definition of that function shall be empty.
+    pub(super) fn reject_identifier_list(&self, params: Option<&ParamList>) {
+        if let Some(pos) = params.and_then(ParamList::identifier_list_pos) {
+            diag::error(
+                pos,
+                &gettext("parameter names (without types) in function declaration"),
+            );
+        }
+    }
+
+    /// Refuse `__attribute__((aligned(...)))` on a parameter declaration
+    /// (`_Alignas` is already rejected via `reject_alignas_in`).
+    pub(super) fn reject_parameter_alignment(&mut self, param_name: StringId, pos: Position) {
+        let had_align =
+            self.pending_alignas.take().is_some() | self.pending_declarator_align.take().is_some();
+        let _ = self.pending_alignas_kw.take();
+        if had_align {
+            if param_name == StringId::EMPTY {
+                diag::error(
+                    pos,
+                    &gettext("alignment may not be specified for parameter"),
+                );
+            } else {
+                let spelled = self.idents.get_opt(param_name).unwrap_or("").to_string();
+                diag::error_args(pos, "alignment may not be specified for '{0}'", &[&spelled]);
+            }
+        }
+    }
+
+    pub(crate) fn parse_parameter_list(&mut self) -> ParseResult<ParamList> {
         let saved_decl_attrs = self.take_pending_decl_attrs();
         // The parameter scope is opened and closed here rather than inside, so
         // that it is balanced however the inner parse exits. It used to be left
@@ -645,10 +693,15 @@ impl Parser<'_> {
         // A nested list -- a parameter that is a pointer to a function --
         // keeps its `[*]` to itself.
         let enclosing_star = self.star_in_params.take();
-        let result = self.parse_parameter_list_inner().map(|mut list| {
-            list.star = self.star_in_params;
-            list
-        });
+        let param_pos = self.current_pos();
+        let result = self
+            .with_nesting_guard(param_pos, |p| p.parse_parameter_list_inner())
+            .map(|mut list| {
+                if let ParamList::Prototype { star, .. } = &mut list {
+                    *star = self.star_in_params;
+                }
+                list
+            });
         self.star_in_params = enclosing_star;
         self.param_list_depth -= 1;
         self.symbols.leave_scope();
@@ -656,22 +709,50 @@ impl Parser<'_> {
         result
     }
 
-    fn parse_parameter_list_inner(&mut self) -> ParseResult<ParameterList> {
+    /// Parse a K&R identifier list: `a, b, ...` (C17 6.7.6p1).
+    fn parse_identifier_list(&mut self) -> ParseResult<ParamList> {
+        let mut ids: Vec<(StringId, Position)> = Vec::with_capacity(DEFAULT_PARAM_CAPACITY);
+        loop {
+            let pos = self.current_pos();
+            let Some(id) = self.current_ident() else {
+                return Err(ParseError::new(
+                    gettext("expected identifier in parameter list"),
+                    pos,
+                ));
+            };
+            if self.is_declaration_start() || crate::kw::has_tag(id, crate::kw::RESERVED_NAME) {
+                let spelled = self.str(id).to_string();
+                return Err(ParseError::new(
+                    format!("expected ')' before '{spelled}'"),
+                    pos,
+                ));
+            }
+            self.advance();
+            if ids.iter().any(|(prev, _)| *prev == id) {
+                let spelled = self.idents.get_opt(id).unwrap_or("").to_string();
+                diag::error_args(pos, "redefinition of parameter '{0}'", &[&spelled]);
+            } else {
+                ids.push((id, pos));
+            }
+            if self.is_special(b',') {
+                self.advance();
+            } else {
+                break;
+            }
+        }
+        Ok(ParamList::Identifiers(ids))
+    }
+
+    fn parse_parameter_list_inner(&mut self) -> ParseResult<ParamList> {
         let mut params: Vec<RawParam> = Vec::with_capacity(DEFAULT_PARAM_CAPACITY);
         let mut variadic = false;
-        let mut prototyped = true;
 
         // Enter a temporary scope for parameter parsing (C99 6.9.1p9)
         // This allows VLA sizes to reference earlier parameters
 
         // `()` -- an empty identifier list, which is not a prototype.
         if self.is_special(b')') {
-            return Ok(ParameterList {
-                params,
-                variadic,
-                prototyped: false,
-                star: None,
-            });
+            return Ok(ParamList::Unspecified);
         }
 
         // Check for (void)
@@ -679,15 +760,26 @@ impl Parser<'_> {
             let saved_pos = self.pos;
             self.advance();
             if self.is_special(b')') {
-                return Ok(ParameterList {
+                return Ok(ParamList::Prototype {
                     params,
                     variadic,
-                    prototyped: true,
                     star: None,
                 });
             }
             // Not just void, backtrack
             self.pos = saved_pos;
+        }
+
+        // C17 6.7.6p1: an identifier that is not a declaration specifier or
+        // typedef name, followed directly by `,` or `)`, opens an
+        // identifier-list; anything else opens a parameter-type-list.
+        let starts_identifier_list = self.current_ident().is_some_and(|id| {
+            !self.is_declaration_start()
+                && !crate::kw::has_tag(id, crate::kw::RESERVED_NAME)
+                && (self.next_token_is_special(b',') || self.next_token_is_special(b')'))
+        });
+        if starts_identifier_list {
+            return self.parse_identifier_list();
         }
 
         loop {
@@ -709,21 +801,44 @@ impl Parser<'_> {
 
             // Parse parameter type
             let param_pos = self.current_pos();
+            let before_specs = self.pos;
             let param_specs = self.parse_declaration_specifiers(SpecContext::Parameter)?;
             self.ignore_written_storage_order(param_specs.written_order);
             let param_type = param_specs.ty;
             // C11 6.7.5p2: not on a parameter.
             self.reject_alignas_in("a parameter");
-            // An identifier list -- `int f(a, b) int a, b;` -- is not a
-            // prototype (C17 6.7.6.3p14), and it is exactly the case where the
-            // specifier parser supplied an implicit `int` without consuming an
-            // identifier. The choice is all-or-nothing across the list, so the
-            // first parameter settles it.
-            if params.is_empty() && !variadic {
-                prototyped = param_specs.explicit;
+            // In a parameter-type-list, every parameter declaration must have
+            // declaration specifiers naming a type. If none were written at
+            // all, an unrecognized identifier is an unknown type name (e.g.
+            // missing `#include <stddef.h>` for `size_t`), not an implicit
+            // `int` parameter named `size_t`.
+            if !param_specs.explicit {
+                if self.pos == before_specs {
+                    if let Some(id) = self.current_ident() {
+                        if !crate::kw::has_tag(id, crate::kw::RESERVED_NAME) {
+                            let spelled = self.str(id).to_string();
+                            diag::error_args(param_pos, "unknown type name '{0}'", &[&spelled]);
+                            self.advance();
+                        } else {
+                            return Err(ParseError::new(
+                                gettext("expected declaration specifiers or '...'"),
+                                param_pos,
+                            ));
+                        }
+                    } else {
+                        return Err(ParseError::new(
+                            gettext("expected declaration specifiers or '...'"),
+                            param_pos,
+                        ));
+                    }
+                } else {
+                    self.check_implicit_int(param_specs.explicit, param_pos);
+                }
             }
-            // For struct/union types with tags, use existing TypeId to preserve forward declarations
-            let base_type_id = self.intern_type_with_tag(&param_type);
+            let base_type_id = match param_specs.id {
+                Some(id) => id,
+                None => self.types.intern(param_type),
+            };
 
             // Use parse_declarator to handle all declarator forms including:
             // - Simple pointers: void *, int *
@@ -740,12 +855,13 @@ impl Parser<'_> {
             // The specifiers' extents are the innermost levels, as in any
             // other declaration: `typeof(a) b` beside `int (*a)[n]`.
             vla_sizes.extend(param_specs.vm_dims);
-            self.check_parameter_specifiers(param_type.modifiers, param_name, param_pos);
+            self.check_parameter_specifiers(param_specs.storage_class, param_name, param_pos);
             self.reject_address_space(typ_id, "parameter", param_name, param_pos);
 
             // Skip any __attribute__ after parameter declarator
             self.skip_extensions();
             self.drop_pending_symbol_attrs(param_name, param_pos);
+            self.reject_parameter_alignment(param_name, param_pos);
 
             // A parameter's type attributes are the parameter's, and are
             // applied before the array-to-pointer adjustment below so a mode
@@ -758,27 +874,20 @@ impl Parser<'_> {
             // -- but a vector parameter is passed by value, and is no array.
             // - Array T[] becomes pointer to T
             // - Function type becomes pointer to function type
-            let typ = self.types.get(typ_id);
-            if typ.kind == TypeKind::Array && !self.types.is_vector(typ_id) {
-                // Convert array to pointer to element type, keeping any
-                // qualifiers written inside the outermost `[]` (C17 6.7.6.3p7).
-                let element_type = typ.base.unwrap_or(self.types.void_id);
-                let ptr_type = Type {
-                    kind: TypeKind::Pointer,
-                    modifiers: param_array_quals,
-                    base: Some(element_type),
-                    ..Default::default()
-                };
-                typ_id = self.types.intern(ptr_type);
-            } else if typ.kind == TypeKind::Function {
-                // Convert function type to pointer to function type
-                // e.g., `int fn(int)` becomes `int (*)(int)`
-                let ptr_type = Type {
-                    kind: TypeKind::Pointer,
-                    base: Some(typ_id),
-                    ..Default::default()
-                };
-                typ_id = self.types.intern(ptr_type);
+            match self.types.get(typ_id).data {
+                crate::types::TypeData::Array { of, .. } => {
+                    // Convert array to pointer to element type, keeping any
+                    // qualifiers written inside the outermost `[]` (C17 6.7.6.3p7).
+                    typ_id = self
+                        .types
+                        .intern(Type::pointer_with_modifiers(of, param_array_quals));
+                }
+                crate::types::TypeData::Function(_) => {
+                    // Convert function type to pointer to function type
+                    // e.g., `int fn(int)` becomes `int (*)(int)`
+                    typ_id = self.types.intern(Type::pointer(typ_id));
+                }
+                _ => {}
             }
 
             // A by-value parameter that runs out of registers gets a
@@ -818,10 +927,9 @@ impl Parser<'_> {
                             &gettext("'void' as only parameter may not be qualified"),
                         );
                     }
-                    return Ok(ParameterList {
+                    return Ok(ParamList::Prototype {
                         params,
                         variadic,
-                        prototyped: true,
                         star: None,
                     });
                 }
@@ -851,6 +959,7 @@ impl Parser<'_> {
                     param_pos
                 },
                 typ: typ_id,
+                storage_class: param_specs.storage_class,
                 vm_dims,
                 discarded_dims,
                 symbol: None,
@@ -860,6 +969,7 @@ impl Parser<'_> {
             // (C99 6.9.1p9: parameters are in scope for VLA sizes)
             if let Some(name) = name_opt {
                 let sym = Symbol::parameter(name, typ_id, self.symbols.depth())
+                    .with_storage_class(param_specs.storage_class)
                     .with_variably_modified_array(!vla_sizes.is_empty())
                     .declared_at(DeclaredAt::at(param_name_pos, true));
                 // 6.9.1p5: no two parameters may share a name. `declare`
@@ -907,10 +1017,9 @@ impl Parser<'_> {
 
         // Leave temporary parameter scope
 
-        Ok(ParameterList {
+        Ok(ParamList::Prototype {
             params,
             variadic,
-            prototyped,
             star: None,
         })
     }
@@ -926,7 +1035,7 @@ impl Parser<'_> {
     ) -> (Vec<Expr>, Vec<Expr>) {
         let mut target = adjusted_typ;
         while self.types.kind(target) == TypeKind::Pointer {
-            let Some(next) = self.types.get(target).base else {
+            let Some(next) = self.types.base_type(target) else {
                 break;
             };
             target = next;

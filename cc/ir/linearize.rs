@@ -11,7 +11,7 @@
 
 use super::mem2reg::mem2reg;
 use super::memexpand::BlockOp;
-use super::ssa::ssa_convert;
+use super::ssa::ssa_convert_with_options;
 use super::{
     conversion_raises_fp, Access, BasicBlock, BasicBlockId, CallAbiInfo, FenceScope, FpRaise,
     Function, Initializer, Instruction, MemoryOrder, Module, Opcode, Pseudo, PseudoId, PseudoKind,
@@ -215,9 +215,7 @@ pub(crate) enum Storage {
 pub(crate) struct ResolvedDesignator {
     pub(crate) offset: usize,
     pub(crate) typ: TypeId,
-    pub(crate) bit_offset: Option<u32>,
-    pub(crate) bit_width: Option<u32>,
-    pub(crate) access_bytes: Option<u32>,
+    pub(crate) bitfield: Option<crate::types::Bitfield>,
     /// The member this designator chain named in each union it passed
     /// through. See [`UnionMembers`].
     pub(crate) unions: UnionMembers,
@@ -320,6 +318,19 @@ impl UnionMembers {
         self.values
             .retain(|r| r.end <= range.start || range.end <= r.start);
     }
+
+    /// Whether `self` and `other` name different members of the same union
+    /// (same `(offset, typ)` with different member indices). Two initializers
+    /// for different members of one union supersede each other even when their
+    /// byte spans are disjoint (`LINB-1`).
+    pub(crate) fn conflicts_with(&self, other: &UnionMembers) -> bool {
+        self.members.iter().any(|&(off, typ, m1)| {
+            other
+                .members
+                .iter()
+                .any(|&(off2, typ2, m2)| off == off2 && typ == typ2 && m1 != m2)
+        })
+    }
 }
 
 /// What the two initializers being merged say about the unions between them,
@@ -383,8 +394,7 @@ pub(crate) struct RawFieldInit {
     /// Byte spans alone cannot tell the two apart.
     pub(crate) typ: TypeId,
     pub(crate) init: Initializer,
-    pub(crate) bit_offset: Option<u32>,
-    pub(crate) bit_width: Option<u32>,
+    pub(crate) bitfield: Option<crate::types::Bitfield>,
     /// The member each union inside this subobject came to hold.
     pub(crate) held: UnionMembers,
     /// The member each union this entry's designator passed through named.
@@ -399,13 +409,12 @@ impl RawFieldInit {
     /// window of `unsigned a:1` after a `char` spans a byte the following
     /// `char` member owns, while the field itself does not.
     pub(crate) fn byte_span(&self) -> std::ops::Range<usize> {
-        match (self.bit_offset, self.bit_width) {
-            (Some(bit_offset), Some(bit_width)) => crate::types::own_bit_bytes(
-                ByteSize::from_usize(self.offset),
-                bit_offset,
-                bit_width,
-            ),
-            _ => self.offset..self.offset + self.field_size,
+        match self.bitfield {
+            Some(bf) => {
+                let r = bf.own_bytes();
+                (r.start as usize)..(r.end as usize)
+            }
+            None => self.offset..self.offset + self.field_size,
         }
     }
 }
@@ -522,9 +531,7 @@ pub(crate) struct StructFieldVisit {
     pub(crate) typ: TypeId,
     pub(crate) field_size: usize,
     pub(crate) kind: StructFieldVisitKind,
-    pub(crate) bit_offset: Option<u32>,
-    pub(crate) bit_width: Option<u32>,
-    pub(crate) access_bytes: Option<u32>,
+    pub(crate) bitfield: Option<crate::types::Bitfield>,
     /// Index, in the member list walked, of the member this visit initializes
     /// or lies inside. For a union that is the member it comes to hold, which
     /// its byte offset cannot say.
@@ -537,18 +544,6 @@ pub(crate) struct StructFieldVisit {
     /// designator chain went through. Not those of the object itself, which
     /// the consumer applies. See [`crate::types::TypeTable::subobject_type`].
     pub(crate) quals: TypeModifiers,
-}
-
-impl StructFieldVisit {
-    /// This field's placement, if it is a bit-field of non-zero width.
-    pub(crate) fn bitfield(&self) -> Option<crate::types::Bitfield> {
-        crate::types::Bitfield::from_parts(
-            ByteSize::from_usize(self.offset),
-            self.bit_offset,
-            self.bit_width,
-            self.access_bytes,
-        )
-    }
 }
 
 pub(crate) enum StructFieldVisitKind {
@@ -642,6 +637,7 @@ struct CallArgs {
 /// What a call instruction records beyond its operands.
 struct CallFacts {
     variadic_arg_start: Option<usize>,
+    unprototyped_call: bool,
     ends_with_va_arg_pack: bool,
     is_noreturn: bool,
     returns_twice: bool,
@@ -680,6 +676,19 @@ pub(crate) struct PendingGotoVla {
     pub(crate) at: usize,
     /// The marks in force at the jump, outermost first.
     pub(crate) marks: Vec<PseudoId>,
+}
+
+/// One lexical local-variable scope on [`Linearizer::local_scope_stack`].
+pub(crate) struct LocalScope {
+    /// `(sym, previous_value)` pairs for restoring shadowed bindings on pop.
+    pub(crate) entries: Vec<(SymbolId, Option<LocalVarInfo>)>,
+    /// Frame locals (`Sym` pseudos) declared in this scope, for `LifetimeEnd`
+    /// emission on fall-through, `break`, and `continue` exits.
+    pub(crate) frame_locals: Vec<PseudoId>,
+    /// `break_targets.len()` when this scope was entered.
+    pub(crate) break_depth: usize,
+    /// `continue_targets.len()` when this scope was entered.
+    pub(crate) continue_depth: usize,
 }
 
 /// Linearizer context for converting AST to IR
@@ -728,6 +737,9 @@ pub struct Linearizer<'a> {
     pub(crate) switch_stack: Vec<SwitchCtx>,
     /// Whether to run SSA conversion after linearization
     pub(crate) run_ssa: bool,
+    /// At `-g -O0`, keep user-named locals and parameters in stack slots so
+    /// DWARF can report their locations (CALL-10).
+    pub(crate) keep_debug_locals: bool,
     /// Symbol table for looking up enum constants, etc.
     pub(crate) symbols: &'a SymbolTable,
     /// Type table for type information
@@ -870,9 +882,16 @@ pub struct Linearizer<'a> {
     pub(crate) file_scope_statics: std::collections::HashSet<String>,
     /// Calling convention of the current function being linearized
     pub(crate) current_calling_conv: CallingConv,
-    /// Scope stack for locals: each entry records (sym, previous_value) pairs
-    /// for undoing inserts when a scope exits.
-    pub(crate) local_scope_stack: Vec<Vec<(SymbolId, Option<LocalVarInfo>)>>,
+    /// Scope stack for locals: each entry records shadowed bindings, frame
+    /// locals declared in the scope, and loop/switch nesting depths so
+    /// `LifetimeEnd` markers can be emitted on fall-through, `break`, and
+    /// `continue` exits.
+    pub(crate) local_scope_stack: Vec<LocalScope>,
+    /// Stack of active full-expression temporary lists (`frame_temp` slots
+    /// created while evaluating a full expression). Popped at the end of the
+    /// full expression to emit `LifetimeEnd` markers so sequential calls and
+    /// aggregate temporaries share stack slots (C17 6.2.4p8, LINA-9).
+    pub(crate) full_expr_temps: Vec<Vec<PseudoId>>,
     /// `__attribute__((alias))` declarations seen so far. Resolved once the
     /// whole unit has been read, because the target may be defined after the
     /// alias that names it.
@@ -948,6 +967,7 @@ impl<'a> Linearizer<'a> {
             continue_targets: Vec::with_capacity(DEFAULT_LOOP_DEPTH_CAPACITY),
             switch_stack: Vec::new(),
             run_ssa: true, // Enable SSA conversion by default
+            keep_debug_locals: false,
             symbols,
             types,
             strings,
@@ -979,6 +999,7 @@ impl<'a> Linearizer<'a> {
             ),
             current_calling_conv: CallingConv::default(),
             local_scope_stack: Vec::new(),
+            full_expr_temps: Vec::new(),
             declared_aliases: Vec::new(),
             section_definitions: HashMap::new(),
             defined_functions: std::collections::HashSet::new(),
@@ -1003,6 +1024,7 @@ impl<'a> Linearizer<'a> {
     ) -> Self {
         Self {
             run_ssa: false,
+            keep_debug_locals: false,
             ..Self::new(symbols, types, strings, target)
         }
     }
@@ -1014,7 +1036,12 @@ impl<'a> Linearizer<'a> {
     /// [`Scope`] remembers the mark depth so `pop_scope` releases whatever
     /// the scope allocated. See [`Scope`] for why the two are one operation.
     pub(crate) fn push_scope(&mut self) -> Scope {
-        self.local_scope_stack.push(Vec::new());
+        self.local_scope_stack.push(LocalScope {
+            entries: Vec::new(),
+            frame_locals: Vec::new(),
+            break_depth: self.break_targets.len(),
+            continue_depth: self.continue_targets.len(),
+        });
         Scope {
             vla_entry: self.vla_marks.len(),
             cleanup_entry: self.cleanups.len(),
@@ -1034,8 +1061,8 @@ impl<'a> Linearizer<'a> {
         self.close_cleanup_scope(&scope);
         self.close_vla_scope(&scope);
         self.end_lifetimes();
-        if let Some(entries) = self.local_scope_stack.pop() {
-            for (sym, prev) in entries.into_iter().rev() {
+        if let Some(local_scope) = self.local_scope_stack.pop() {
+            for (sym, prev) in local_scope.entries.into_iter().rev() {
                 match prev {
                     Some(info) => {
                         self.locals.insert(sym, info);
@@ -1048,31 +1075,36 @@ impl<'a> Linearizer<'a> {
         }
     }
 
-    /// Mark the end of the lifetime of every local the innermost scope
-    /// declared, on the path that falls out of it.
+    /// Evaluate a full expression, ending the lifetime of every compiler
+    /// temporary (`frame_temp`) created during its evaluation once the full
+    /// expression completes (C17 6.2.4p8, LINA-9).
     ///
-    /// Only that path: a `break`, `goto` or `return` that leaves the scope
-    /// has terminated its block, and an object whose end is not marked on
-    /// some path just stays live longer there. That is the safe direction --
-    /// the allocator may then share its slot less, never more.
-    ///
-    /// Not for the function's own scope, the outermost: what it declares
-    /// lives until a return, and it is closed only after SSA has run.
-    fn end_lifetimes(&mut self) {
-        if self.local_scope_stack.len() < 2 || self.is_terminated() || self.current_bb.is_none() {
+    /// Statements inside a GNU statement expression (`({ stmt; ...; result; })`)
+    /// each open their own frame, while the statement expression's final
+    /// `result` does not, so any temporary holding the statement expression's
+    /// result stays live for the enclosing full expression.
+    pub(crate) fn with_full_expr_temps<T>(&mut self, f: impl FnOnce(&mut Self) -> T) -> T {
+        self.full_expr_temps.push(Vec::new());
+        let result = f(self);
+        if let Some(temps) = self.full_expr_temps.pop() {
+            if !temps.is_empty() {
+                self.emit_lifetime_ends(temps);
+            }
+        }
+        result
+    }
+
+    /// Emit `LifetimeEnd` markers for any frame locals in `pseudos` that have
+    /// stack storage in the current function.
+    fn emit_lifetime_ends(&mut self, pseudos: Vec<PseudoId>) {
+        if self.is_terminated() || self.current_bb.is_none() {
             return;
         }
-        let Some(entries) = self.local_scope_stack.last() else {
-            return;
-        };
-        // A block-scope `static` or `extern` is in scope here too, and names
-        // a global: only a frame slot has a lifetime to end.
         let Some(func) = self.current_func.as_ref() else {
             return;
         };
-        let ending: Vec<PseudoId> = entries
-            .iter()
-            .filter_map(|(sym, _)| self.locals.get(sym)?.frame_sym())
+        let ending: Vec<PseudoId> = pseudos
+            .into_iter()
             .filter(|&p| func.local_of(p).is_some())
             .collect();
         for local in ending {
@@ -1080,11 +1112,68 @@ impl<'a> Linearizer<'a> {
         }
     }
 
+    /// Mark the end of the lifetime of every local the innermost scope
+    /// declared, on the path that falls out of it.
+    ///
+    /// Not for the function's own scope, the outermost: what it declares
+    /// lives until a return, and it is closed only after SSA has run.
+    fn end_lifetimes(&mut self) {
+        if self.local_scope_stack.len() < 2 || self.is_terminated() || self.current_bb.is_none() {
+            return;
+        }
+        let Some(scope) = self.local_scope_stack.last() else {
+            return;
+        };
+        let pseudos = scope.frame_locals.clone();
+        self.emit_lifetime_ends(pseudos);
+    }
+
+    /// Mark the end of lifetimes of all block scopes being exited by `break`
+    /// (every non-function scope entered at or inside the innermost `break`
+    /// construct, e.g. `switch` cases and loop bodies).
+    pub(crate) fn end_lifetimes_for_break(&mut self) {
+        if self.local_scope_stack.len() < 2 || self.is_terminated() || self.current_bb.is_none() {
+            return;
+        }
+        let target_depth = self.break_targets.len();
+        let mut pseudos = Vec::new();
+        for scope in self.local_scope_stack[1..].iter().rev() {
+            if scope.break_depth < target_depth {
+                break;
+            }
+            pseudos.extend(scope.frame_locals.iter().copied().rev());
+        }
+        self.emit_lifetime_ends(pseudos);
+    }
+
+    /// Mark the end of lifetimes of all block scopes being exited by `continue`
+    /// (every non-function scope entered at or inside the innermost loop body,
+    /// including any nested `switch` scopes, while keeping `for`-init locals
+    /// live for the step expression).
+    pub(crate) fn end_lifetimes_for_continue(&mut self) {
+        if self.local_scope_stack.len() < 2 || self.is_terminated() || self.current_bb.is_none() {
+            return;
+        }
+        let target_depth = self.continue_targets.len();
+        let mut pseudos = Vec::new();
+        for scope in self.local_scope_stack[1..].iter().rev() {
+            if scope.continue_depth < target_depth {
+                break;
+            }
+            pseudos.extend(scope.frame_locals.iter().copied().rev());
+        }
+        self.emit_lifetime_ends(pseudos);
+    }
+
     /// Insert a local variable, recording the previous value for scope restoration.
     pub(crate) fn insert_local(&mut self, sym: SymbolId, info: LocalVarInfo) {
+        let frame_sym = info.frame_sym();
         let prev = self.locals.insert(sym, info);
         if let Some(scope) = self.local_scope_stack.last_mut() {
-            scope.push((sym, prev));
+            scope.entries.push((sym, prev));
+            if let Some(p) = frame_sym {
+                scope.frame_locals.push(p);
+            }
         }
     }
 
@@ -1117,20 +1206,15 @@ impl<'a> Linearizer<'a> {
         self.strings.get(id)
     }
 
-    /// Get the name of a symbol as a String
+    /// Get the name of a symbol as a String.
     ///
-    /// This is the name that reaches the assembler, so a GCC asm label
-    /// (`extern int myfn(int) __asm__("realfn");`) wins over the declared
-    /// identifier. Renaming here rather than in the backend means every
-    /// consumer -- direct calls, global definitions, `extern_symbols`, GOT and
-    /// TLS decisions, the macOS underscore -- sees one consistent name and
-    /// needs no change of its own.
-    /// A label is marked verbatim, because it *is* the assembler name and must
-    /// not pick up the target's own decoration; see `lir::VERBATIM_MARKER`.
+    /// Returns the GCC `__asm__("label")` assembler name if present, or the
+    /// C identifier otherwise. Verbatim asm labels are recorded in
+    /// `Module::verbatim_symbols` rather than carrying an in-band marker byte.
     pub(crate) fn symbol_name(&self, id: SymbolId) -> String {
         let sym = self.symbols.get(id);
         match &sym.asm_label {
-            Some(label) => crate::arch::lir::verbatim(label),
+            Some(label) => label.clone(),
             None => self.str(sym.name).to_string(),
         }
     }
@@ -1145,7 +1229,7 @@ impl<'a> Linearizer<'a> {
         self.symbols
             .lookup(name, crate::symbol::Namespace::Ordinary)
             .and_then(|s| s.asm_label.as_deref())
-            .map(crate::arch::lir::verbatim)
+            .map(str::to_string)
             .unwrap_or_else(|| self.str(name).to_string())
     }
 
@@ -1185,7 +1269,10 @@ impl<'a> Linearizer<'a> {
             return true;
         };
         match self.symbols.lookup(id, crate::symbol::Namespace::Ordinary) {
-            Some(sym) => self.types.kind(sym.typ) == TypeKind::Function,
+            Some(sym) => {
+                self.types.kind(sym.typ) == TypeKind::Function
+                    && sym.linkage != crate::symbol::Linkage::Internal
+            }
             None => true,
         }
     }
@@ -1207,6 +1294,14 @@ impl<'a> Linearizer<'a> {
     }
 
     pub fn linearize(&mut self, tu: &TranslationUnit) -> Module {
+        // Record every GCC `__asm__("label")` assembler name so backends emit
+        // it verbatim (e.g. without Mach-O's leading `_`) without encoding an
+        // in-band marker byte into symbol strings.
+        for sym in self.symbols.all_symbols() {
+            if let Some(label) = &sym.asm_label {
+                self.module.verbatim_symbols.insert(label.clone());
+            }
+        }
         self.defined_functions = tu
             .items
             .iter()
@@ -1443,6 +1538,43 @@ impl<'a> Linearizer<'a> {
     }
 
     /// Emit a type conversion if needed
+    /// When converting into a wide bit-field integer type, reduce to its
+    /// declared bit precision unless every representable value of `from_typ`
+    /// is already in canonical representation for `to_typ`.
+    fn maybe_narrow_converted_bitfield(
+        &mut self,
+        val: PseudoId,
+        from_typ: TypeId,
+        to_typ: TypeId,
+    ) -> PseudoId {
+        let Some(dst_bits) = self.types.bitfield_precision(to_typ) else {
+            return val;
+        };
+        if !self.types.is_integer(from_typ) {
+            return self.narrow_to_bitfield(val, dst_bits, to_typ);
+        }
+        let src_bits = self
+            .types
+            .bitfield_precision(from_typ)
+            .unwrap_or_else(|| self.types.value_bits(from_typ).get());
+        let src_unsigned = self.types.is_unsigned(from_typ);
+        let dst_unsigned = self.types.is_unsigned(to_typ);
+        let already_fits = if src_unsigned {
+            if dst_unsigned {
+                src_bits <= dst_bits
+            } else {
+                src_bits < dst_bits
+            }
+        } else {
+            !dst_unsigned && src_bits <= dst_bits
+        };
+        if already_fits {
+            val
+        } else {
+            self.narrow_to_bitfield(val, dst_bits, to_typ)
+        }
+    }
+
     /// Returns the (possibly converted) pseudo ID
     pub(crate) fn emit_convert(
         &mut self,
@@ -1450,10 +1582,11 @@ impl<'a> Linearizer<'a> {
         from_typ: TypeId,
         to_typ: TypeId,
     ) -> PseudoId {
-        // Same type and size - no conversion needed. Two aggregates too large
-        // to have a value width are the same size as far as this asks.
+        // Same type and size - no conversion needed (unless converting into a
+        // wide bit-field type whose precision or sign requires narrowing).
         if self.types.kind(from_typ) == self.types.kind(to_typ)
             && self.types.checked_value_bits(from_typ) == self.types.checked_value_bits(to_typ)
+            && self.types.bitfield_precision(to_typ).is_none()
         {
             return val;
         }
@@ -1532,13 +1665,18 @@ impl<'a> Linearizer<'a> {
             insn.src_size = from_size;
             insn.src_typ = Some(from_typ);
             self.emit(insn);
-            return result;
+            return if from_float && !to_float {
+                self.maybe_narrow_converted_bitfield(result, from_typ, to_typ)
+            } else {
+                result
+            };
         }
 
         // Integer to integer conversion
         if from_size == to_size {
-            // Same size integers (e.g., signed to unsigned) - no actual conversion needed
-            return val;
+            // Same storage-width integers: still narrow if the target is a
+            // wide bit-field whose precision/sign does not cover `from_typ`.
+            return self.maybe_narrow_converted_bitfield(val, from_typ, to_typ);
         }
 
         let result = self.alloc_reg_pseudo();
@@ -1562,7 +1700,7 @@ impl<'a> Linearizer<'a> {
             self.emit(insn);
         }
 
-        result
+        self.maybe_narrow_converted_bitfield(result, from_typ, to_typ)
     }
 
     /// Check if current basic block is terminated
@@ -1735,7 +1873,7 @@ impl<'a> Linearizer<'a> {
         for (name, symbol_id_opt, typ, arg_pseudo) in valist_params {
             // va_list params are passed as pointers due to array decay at call site.
             // Store the pointer value (8 bytes) to a local.
-            let ptr_type = self.types.pointer_to(typ);
+            let ptr_type = self.types.pointer_to_or_void(typ);
             let local_sym = self.alloc_pseudo();
             self.named_local(local_sym, name, ptr_type, None, None);
             let ptr_size = self.types.value_bits(ptr_type);
@@ -1830,12 +1968,12 @@ impl<'a> Linearizer<'a> {
         );
         let arrived_by_value = stacked
             || !abi.indirect_param_is_reference()
-                && crate::arch::lir::memory_class_bytes(self.types, typ).is_some();
+                && crate::abi::memory_class_bytes(self.types, typ).is_some();
         if arrived_by_value {
             // Passed by value on the stack. `arg_pseudo` is an IncomingArg
             // naming the struct data; take its address, then copy each
             // 8-byte chunk.
-            let ptr_type = self.types.pointer_to(typ);
+            let ptr_type = self.types.pointer_to_or_void(typ);
             let addr_pseudo = self.alloc_reg_pseudo();
             self.emit(Instruction::sym_addr(addr_pseudo, arg_pseudo, ptr_type));
 
@@ -1976,6 +2114,7 @@ impl<'a> Linearizer<'a> {
         self.sve_locals.clear();
         self.vm_typedef_dims.clear();
         self.local_scope_stack.clear();
+        self.full_expr_temps.clear();
         self.current_bb = None;
         self.label_map.clear();
         self.range_values.clear();
@@ -2088,6 +2227,7 @@ impl<'a> Linearizer<'a> {
         // expression to the same rule.
         let labels = self.check_jumps_into_protected_scopes(&func.body);
 
+        let c_name = self.str(func.name).to_string();
         let name = version
             .as_ref()
             .map_or_else(|| self.emitted_name(func.name), |v| v.name.clone());
@@ -2098,13 +2238,26 @@ impl<'a> Linearizer<'a> {
         // The definition's own specifiers; the linkage, which an earlier
         // declaration may have made internal, is `is_static`.
         let is_static = func.is_static || version.is_some();
-        let is_inline = func.storage_class.contains(TypeModifiers::INLINE);
-        let is_extern = func.storage_class.contains(TypeModifiers::EXTERN);
+        let is_inline = func
+            .storage_class
+            .contains(crate::types::StorageClass::INLINE);
+        let is_extern = func
+            .storage_class
+            .contains(crate::types::StorageClass::EXTERN);
 
         // The definition is compiled under its own type's convention.
         self.current_calling_conv = func.calling_conv;
 
         let mut ir_func = Function::new(name, func.return_type);
+        if version.is_none()
+            && self
+                .symbols
+                .lookup(func.name, crate::symbol::Namespace::Ordinary)
+                .is_some_and(|s| s.asm_label.is_some())
+        {
+            ir_func.c_name = Some(c_name);
+        }
+        ir_func.form = super::IrForm::Memory;
         ir_func.declared = Some(self.function_decl(func));
         ir_func.conv = func.calling_conv;
         ir_func.isa = version
@@ -2206,7 +2359,7 @@ impl<'a> Linearizer<'a> {
         let fn_type = self
             .symbols
             .lookup(func.name, crate::symbol::Namespace::Ordinary)
-            .map(|s| self.types.get(s.typ));
+            .and_then(|s| self.types.fn_type(s.typ));
         ir_func.nocf_check = fn_type.is_some_and(|t| t.nocf_check);
         ir_func.vector_pcs = fn_type.is_some_and(|t| t.vector_pcs);
 
@@ -2295,7 +2448,7 @@ impl<'a> Linearizer<'a> {
                     self.types.kind(passed_as),
                     TypeKind::Struct | TypeKind::Union
                 ) {
-                self.types.pointer_to(passed_as)
+                self.types.pointer_to_or_void(passed_as)
             } else {
                 passed_as
             };
@@ -2525,7 +2678,7 @@ impl<'a> Linearizer<'a> {
             // here on the function allocates its own.
             ir_func.next_pseudo = self.next_pseudo;
             if self.run_ssa {
-                ssa_convert(ir_func, self.types);
+                ssa_convert_with_options(ir_func, self.types, self.keep_debug_locals);
                 // Drop func.locals entries whose Sym is now unused, so the
                 // backend regalloc allocates no stack slot for them.
                 mem2reg(ir_func);
@@ -2542,6 +2695,13 @@ impl<'a> Linearizer<'a> {
         if let Some(ir_func) = self.current_func.take() {
             self.module.add_function(ir_func);
         }
+        // Clear per-function state so file-scope lowering after a function
+        // never reads stale values (e.g. `__func__` at file scope).
+        self.current_func_name.clear();
+        self.current_func_ident = StringId::EMPTY;
+        self.current_func_is_inline_definition = false;
+        self.current_pos = None;
+        self.full_expr_temps.clear();
     }
 
     // Statement linearization
@@ -2813,18 +2973,31 @@ impl<'a> Linearizer<'a> {
         self.opcode_raises_fp(op)
     }
 
-    /// Whether a conditional's arm `arm` may be evaluated whichever way the
-    /// condition goes, converted to the conditional's type `result_typ`:
-    /// it is pure, and converting it raises no floating-point exception --
-    /// `c ? n : 0.0f` with a large `int n` is inexact where `c` is false.
+    /// Maximum AST nodes an arm of `?:` / `?:` may contain for AST-level
+    /// speculation into `Opcode::Select`. Larger or nested conditional arms
+    /// lower as branches so chained `?:` ladders stay linear at `-O0`, while
+    /// `ifconv` converts profitable small diamonds at `-O1+` (LINA-8).
+    const MAX_SPECULATIVE_NODES: usize = 8;
+
+    /// Whether `arm` may be evaluated unconditionally in a `?:` or `?:`
+    /// expression: it is pure, fits the small speculation budget, and
+    /// converting it raises no floating-point exception -- `c ? n : 0.0f`
+    /// with a large `int n` is inexact where `c` is false.
     pub(crate) fn is_speculatable_arm(&self, arm: &Expr, result_typ: TypeId) -> bool {
-        self.is_pure_arm(arm, result_typ, Evaluation::Speculative)
+        let mut budget = Self::MAX_SPECULATIVE_NODES;
+        self.is_pure_arm(arm, result_typ, Evaluation::Speculative, &mut budget)
     }
 
     /// [`Self::is_speculatable_arm`], for the evaluation `how`
     /// ([`Evaluation`]): a discarded conversion raises nothing anyone sees.
-    fn is_pure_arm(&self, arm: &Expr, result_typ: TypeId, how: Evaluation) -> bool {
-        self.is_pure_expr(arm, how)
+    fn is_pure_arm(
+        &self,
+        arm: &Expr,
+        result_typ: TypeId,
+        how: Evaluation,
+        budget: &mut usize,
+    ) -> bool {
+        self.is_pure_expr(arm, how, budget)
             && !(how == Evaluation::Speculative
                 && self.converting_raises_fp(arm, self.expr_type(arm), result_typ))
     }
@@ -2846,7 +3019,8 @@ impl<'a> Linearizer<'a> {
     /// Whether `expr` may be computed for the operand of a deferred
     /// `__builtin_constant_p` ([`Evaluation::Discarded`]).
     pub(crate) fn is_discardable(&self, expr: &Expr) -> bool {
-        self.is_pure_expr(expr, Evaluation::Discarded)
+        let mut budget = usize::MAX;
+        self.is_pure_expr(expr, Evaluation::Discarded, &mut budget)
     }
 
     /// Whether `sym_id` is a non-weak global object defined in this
@@ -2854,8 +3028,11 @@ impl<'a> Linearizer<'a> {
     /// `extern` or weak declaration which may resolve to NULL at link time).
     fn is_mapped_global(&self, sym_id: SymbolId) -> bool {
         let sym = self.symbols.get(sym_id);
-        let mods = self.types.modifiers(sym.typ);
-        if mods.contains(TypeModifiers::EXTERN) {
+        if sym
+            .storage_class
+            .contains(crate::types::StorageClass::EXTERN)
+            && !sym.declared.definition
+        {
             return false;
         }
         let name = self.symbol_name(sym_id);
@@ -2883,8 +3060,14 @@ impl<'a> Linearizer<'a> {
     ///   c17 defines `__STDC_IEC_559__`, so the flags are something the
     ///   program observes, and `c ? a * b : 0` evaluated as a select reports
     ///   an overflow where `c` is false.
-    fn is_pure_expr(&self, expr: &Expr, how: Evaluation) -> bool {
+    fn is_pure_expr(&self, expr: &Expr, how: Evaluation, budget: &mut usize) -> bool {
         let speculative = how == Evaluation::Speculative;
+        if speculative {
+            if *budget == 0 {
+                return false;
+            }
+            *budget -= 1;
+        }
         match &expr.kind {
             // Writes through its third argument.
             ExprKind::CheckedArith { .. } => false,
@@ -2892,7 +3075,8 @@ impl<'a> Linearizer<'a> {
             // effect, and re-reading it is what makes the extent stable.
             ExprKind::VmTypedefExtent(..) | ExprKind::VmObjectExtent(..) => true,
             ExprKind::VmTypeName { dims, expr, .. } => {
-                dims.iter().all(|d| self.is_pure_expr(d, how)) && self.is_pure_expr(expr, how)
+                dims.iter().all(|d| self.is_pure_expr(d, how, budget))
+                    && self.is_pure_expr(expr, how, budget)
             }
             // A label's address is a constant of the function.
             ExprKind::LabelAddr(_) => true,
@@ -2941,8 +3125,8 @@ impl<'a> Linearizer<'a> {
                 (!speculative
                     || (!matches!(op, BinaryOp::Div | BinaryOp::Mod)
                         && !self.binary_raises_fp(expr, *op, left, right)))
-                    && self.is_pure_expr(left, how)
-                    && self.is_pure_expr(right, how)
+                    && self.is_pure_expr(left, how, budget)
+                    && self.is_pure_expr(right, how, budget)
             }
 
             // Unary ops are pure if operand is pure, except for pre-inc/dec and dereference.
@@ -2952,33 +3136,35 @@ impl<'a> Linearizer<'a> {
             ExprKind::Unary { op, operand, .. } => match op {
                 UnaryOp::PreInc | UnaryOp::PreDec => false,
                 UnaryOp::Deref if speculative => false,
-                UnaryOp::Deref => !self.reads_volatile(expr) && self.is_pure_expr(operand, how),
-                _ => self.is_pure_expr(operand, how),
+                UnaryOp::Deref => {
+                    !self.reads_volatile(expr) && self.is_pure_expr(operand, how, budget)
+                }
+                _ => self.is_pure_expr(operand, how, budget),
             },
 
             // Post-increment/decrement have side effects
             ExprKind::PostInc(_) | ExprKind::PostDec(_) => false,
 
             // Ternary is pure if all parts are pure, each arm converted to
-            // the conditional's type.
+            // the conditional's type. Speculative mode is bounded by `budget`
+            // so chained `c0 ? v0 : c1 ? v1 : ...` ladders stay linear instead
+            // of collapsing into one giant basic block (LINA-8).
             ExprKind::Conditional {
                 cond,
                 then_expr,
                 else_expr,
             } => {
                 let typ = self.expr_type(expr);
-                self.is_pure_expr(cond, how)
-                    && self.is_pure_arm(then_expr, typ, how)
-                    && self.is_pure_arm(else_expr, typ, how)
+                self.is_pure_expr(cond, how, budget)
+                    && self.is_pure_arm(then_expr, typ, how, budget)
+                    && self.is_pure_arm(else_expr, typ, how, budget)
             }
 
             // `a ?: b` evaluates `a` once and `b` only when `a` is false, so
-            // it is pure exactly when both are. `a` converted is the value
-            // the program takes where it is nonzero, and converting a zero
-            // is exact.
+            // it is pure exactly when both are.
             ExprKind::CondElvis { cond, else_expr } => {
-                self.is_pure_expr(cond, how)
-                    && self.is_pure_arm(else_expr, self.expr_type(expr), how)
+                self.is_pure_expr(cond, how, budget)
+                    && self.is_pure_arm(else_expr, self.expr_type(expr), how, budget)
             }
 
             // Function calls are never pure (may have side effects)
@@ -2992,14 +3178,14 @@ impl<'a> Linearizer<'a> {
             // `c ? s.status : s.other` load both members unconditionally into
             // a branchless select, at `-O0` too.
             ExprKind::Member { expr: base, .. } => {
-                !self.reads_volatile(expr) && self.is_pure_expr(base, how)
+                !self.reads_volatile(expr) && self.is_pure_expr(base, how, budget)
             }
 
             // Arrow access (ptr->member) can cause UB/crash if ptr is NULL,
             // so we must not eagerly evaluate it in conditional expressions.
             // Discarded, it is a read like any other.
             ExprKind::Arrow { expr: base, .. } => {
-                !speculative && !self.reads_volatile(expr) && self.is_pure_expr(base, how)
+                !speculative && !self.reads_volatile(expr) && self.is_pure_expr(base, how, budget)
             }
 
             // Array indexing can cause UB/crash if the pointer is invalid,
@@ -3008,15 +3194,15 @@ impl<'a> Linearizer<'a> {
             ExprKind::Index { array, index } => {
                 !speculative
                     && !self.reads_volatile(expr)
-                    && self.is_pure_expr(array, how)
-                    && self.is_pure_expr(index, how)
+                    && self.is_pure_expr(array, how, budget)
+                    && self.is_pure_expr(index, how, budget)
             }
 
             // Casts are pure if the operand is pure and the conversion
             // raises nothing: `(float)d` can overflow, `(int)d` is invalid
             // for a NaN.
             ExprKind::Cast { expr: inner, .. } => {
-                self.is_pure_expr(inner, how)
+                self.is_pure_expr(inner, how, budget)
                     && !(speculative
                         && self.converting_raises_fp(
                             inner,
@@ -3036,18 +3222,18 @@ impl<'a> Linearizer<'a> {
             // false, against 6.5.15p4.
             ExprKind::SizeofType(typ, dims) => {
                 !crate::parse::ast::sizeof_type_is_runtime(self.types, *typ, dims)
-                    || dims.iter().all(|d| self.is_pure_expr(d, how))
+                    || dims.iter().all(|d| self.is_pure_expr(d, how, budget))
             }
 
             // `sizeof` evaluates a variably modified operand (6.5.3.4p2);
             // the other two never evaluate anything.
             ExprKind::SizeofExpr(inner) => {
-                !self.sizeof_evaluates(inner) || self.is_pure_expr(inner, how)
+                !self.sizeof_evaluates(inner) || self.is_pure_expr(inner, how, budget)
             }
             ExprKind::AlignofType(_) | ExprKind::AlignofExpr(_) => true,
 
             // Comma expressions: pure if all sub-expressions are pure
-            ExprKind::Comma(exprs) => exprs.iter().all(|e| self.is_pure_expr(e, how)),
+            ExprKind::Comma(exprs) => exprs.iter().all(|e| self.is_pure_expr(e, how, budget)),
 
             // Compound literals may have side effects in initializers
             ExprKind::CompoundLiteral { .. } => false,
@@ -3086,7 +3272,7 @@ impl<'a> Linearizer<'a> {
             | ExprKind::Popcount { arg }
             | ExprKind::Popcountl { arg }
             | ExprKind::Popcountll { arg }
-            | ExprKind::FpTest { arg, .. } => self.is_pure_expr(arg, how),
+            | ExprKind::FpTest { arg, .. } => self.is_pure_expr(arg, how, budget),
 
             ExprKind::InlineLibraryCall {
                 func, args, name, ..
@@ -3094,19 +3280,20 @@ impl<'a> Linearizer<'a> {
                 !func.has_side_effects()
                     && !(speculative && self.library_call_raises_fp(*func))
                     && !func.is_displaced(*name, &self.defined_functions)
-                    && args.iter().all(|a| self.is_pure_expr(a, how))
+                    && args.iter().all(|a| self.is_pure_expr(a, how, budget))
             }
 
             // Pure iff both operands are: the relation itself reads nothing
             // else and raises nothing, which is the point of the family.
             ExprKind::FpCompare { lhs, rhs, .. } => {
-                self.is_pure_expr(lhs, how) && self.is_pure_expr(rhs, how)
+                self.is_pure_expr(lhs, how, budget) && self.is_pure_expr(rhs, how, budget)
             }
 
             // Pure iff everything it reads is: the class codes are ordinary
             // expressions, not constants, so they count too.
             ExprKind::FpClassify { classes, arg } => {
-                self.is_pure_expr(arg, how) && classes.iter().all(|c| self.is_pure_expr(c, how))
+                self.is_pure_expr(arg, how, budget)
+                    && classes.iter().all(|c| self.is_pure_expr(c, how, budget))
             }
 
             // Alloca allocates memory - not pure
@@ -3134,7 +3321,7 @@ impl<'a> Linearizer<'a> {
             // conversion or the thread pointer is a value.
             ExprKind::MachineBuiltin { op, args } => {
                 matches!(op, MachineOp::Cvtpd2ps | MachineOp::ThreadPointer)
-                    && args.iter().all(|a| self.is_pure_expr(a, how))
+                    && args.iter().all(|a| self.is_pure_expr(a, how, budget))
             }
 
             // Frame/return address builtins are pure (just read registers)
@@ -3240,7 +3427,7 @@ impl<'a> Linearizer<'a> {
             return self.rvalue_addr(tmp, typ);
         }
         let addr = self.alloc_reg_pseudo();
-        let ptr_type = self.types.pointer_to(typ);
+        let ptr_type = self.types.pointer_to_or_void(typ);
         self.emit(Instruction::sym_addr(addr, val, ptr_type));
         addr
     }
@@ -3248,7 +3435,7 @@ impl<'a> Linearizer<'a> {
     /// Whether a value of `typ` is carried as the address of its storage: a
     /// complex number, a vector, or an aggregate that does not travel by
     /// value ([`Self::aggregate_travels_by_value`]).
-    fn value_is_storage(&self, typ: TypeId) -> bool {
+    pub(crate) fn value_is_storage(&self, typ: TypeId) -> bool {
         self.types.is_complex(typ)
             || self.types.is_vector(typ)
             || matches!(self.types.kind(typ), TypeKind::Struct | TypeKind::Union)
@@ -3331,11 +3518,8 @@ impl<'a> Linearizer<'a> {
     /// wide load handed `({ v; })` and `(0, v)` the number's bits where its
     /// address was wanted, and they were dereferenced.
     pub(crate) fn object_reads_as_address(&self, typ: TypeId) -> bool {
-        if self.types.is_complex(typ) {
-            return true;
-        }
         match self.types.kind(typ) {
-            TypeKind::Array | TypeKind::Function => true,
+            TypeKind::Array | TypeKind::Vector | TypeKind::Complex | TypeKind::Function => true,
             TypeKind::VaList => !self.types.va_list_is_pointer(),
             TypeKind::Struct | TypeKind::Union => !self.aggregate_travels_by_value(typ),
             _ => false,
@@ -3393,7 +3577,7 @@ impl<'a> Linearizer<'a> {
                         _ => typ,
                     };
                     let result = self.alloc_reg_pseudo();
-                    let ptr_type = self.types.pointer_to(pointee);
+                    let ptr_type = self.types.pointer_to_or_void(pointee);
                     self.emit(Instruction::sym_addr(result, sym, ptr_type));
                     result
                 }
@@ -3469,7 +3653,7 @@ impl<'a> Linearizer<'a> {
                 self.emit(Instruction::sym_addr(
                     result,
                     sym,
-                    self.types.pointer_to(typ),
+                    self.types.pointer_to_or_void(typ),
                 ));
                 result
             }
@@ -3519,13 +3703,15 @@ impl<'a> Linearizer<'a> {
                 let index_type = self.expr_type(index);
 
                 let array_kind = self.types.kind(array_type);
-                let (ptr_expr, idx_expr, idx_type) =
-                    if array_kind == TypeKind::Pointer || array_kind == TypeKind::Array {
-                        (array, index, index_type)
-                    } else {
-                        // Swap: index is actually the pointer/array
-                        (index, array, array_type)
-                    };
+                let (ptr_expr, idx_expr, idx_type) = if matches!(
+                    array_kind,
+                    TypeKind::Pointer | TypeKind::Array | TypeKind::Vector
+                ) {
+                    (array, index, index_type)
+                } else {
+                    // Swap: index is actually the pointer/array/vector
+                    (index, array, array_type)
+                };
 
                 let arr = self.linearize_expr(ptr_expr);
                 let idx = self.linearize_expr(idx_expr);
@@ -3567,7 +3753,7 @@ impl<'a> Linearizer<'a> {
                 // This is used for &(struct S){...} and large struct assignment like *p = (struct S){...}
                 let sym_id = self.materialize_compound_literal(*typ, elements);
                 let result = self.alloc_reg_pseudo();
-                let ptr_type = self.types.pointer_to(*typ);
+                let ptr_type = self.types.pointer_to_or_void(*typ);
                 self.emit(Instruction::sym_addr(result, sym_id, ptr_type));
                 result
             }
@@ -3587,7 +3773,9 @@ impl<'a> Linearizer<'a> {
                     i128::from(self.types.byte_size(self.types.complex_base(op_typ)).get());
                 let off = self.emit_const(base_bytes, self.types.long_id);
                 let out = self.alloc_reg_pseudo();
-                let ptr_type = self.types.pointer_to(self.types.complex_base(op_typ));
+                let ptr_type = self
+                    .types
+                    .pointer_to_or_void(self.types.complex_base(op_typ));
                 self.emit(Instruction::binop(
                     Opcode::Add,
                     out,
@@ -3790,7 +3978,7 @@ impl<'a> Linearizer<'a> {
             .find_member(struct_type, member)
             .unwrap_or_else(|| MemberInfo::standing_in(access_typ));
 
-        if let Some(bf) = member_info.bitfield() {
+        if let Some(bf) = member_info.bitfield {
             return self.emit_bitfield_load(base, bf, access_typ);
         }
         self.read_object(
@@ -3866,7 +4054,7 @@ impl<'a> Linearizer<'a> {
 
                 let size_expr = match self.types.array_extent(level) {
                     ArrayExtent::Known(n) => {
-                        dims.push(VmDim::Const(n));
+                        dims.push(VmDim::Const(n.to_usize()));
                         continue;
                     }
                     // The `[]` of `int (*p)[][m]`: nothing to evaluate and
@@ -4397,13 +4585,15 @@ impl<'a> Linearizer<'a> {
         let index_type = self.expr_type(index);
 
         let array_kind = self.types.kind(array_type);
-        let (ptr_expr, idx_expr, idx_type) =
-            if array_kind == TypeKind::Pointer || array_kind == TypeKind::Array {
-                (array, index, index_type)
-            } else {
-                // Swap: index is actually the pointer/array
-                (index, array, array_type)
-            };
+        let (ptr_expr, idx_expr, idx_type) = if matches!(
+            array_kind,
+            TypeKind::Pointer | TypeKind::Array | TypeKind::Vector
+        ) {
+            (array, index, index_type)
+        } else {
+            // Swap: index is actually the pointer/array/vector
+            (index, array, array_type)
+        };
 
         let arr = self.linearize_expr(ptr_expr);
         let idx = self.linearize_expr(idx_expr);
@@ -4455,7 +4645,7 @@ impl<'a> Linearizer<'a> {
     /// [`HiddenReturnSlot::storage`].
     pub(crate) fn hidden_return_slot(&mut self, typ: TypeId) -> HiddenReturnSlot {
         let storage = self.frame_temp("__sret", typ);
-        let arg_typ = self.types.pointer_to(typ);
+        let arg_typ = self.types.pointer_to_or_void(typ);
         let arg = self.alloc_reg_pseudo();
         self.emit(Instruction::sym_addr(arg, storage, arg_typ));
         HiddenReturnSlot {
@@ -4484,7 +4674,7 @@ impl<'a> Linearizer<'a> {
         self.emit(Instruction::sym_addr(
             copy_addr,
             copy,
-            self.types.pointer_to(typ),
+            self.types.pointer_to_or_void(typ),
         ));
         if by_address {
             let bytes = self.types.byte_size(typ);
@@ -4641,6 +4831,7 @@ impl<'a> Linearizer<'a> {
         let ret_class = abi.classify_return(typ, self.types);
         let facts = CallFacts {
             variadic_arg_start: sig.variadic_arg_start,
+            unprototyped_call: sig.unprototyped,
             ends_with_va_arg_pack,
             is_noreturn: sig.is_noreturn,
             returns_twice: self.callee_returns_twice(func_expr),
@@ -4655,7 +4846,7 @@ impl<'a> Linearizer<'a> {
             // For large struct returns, the call's value is the address of
             // the local the callee wrote, and the pointer is 64 bits wide.
             let result = self.alloc_reg_pseudo();
-            let ptr_typ = self.types.pointer_to(typ);
+            let ptr_typ = self.types.pointer_to_or_void(typ);
             let call_args = CallArgs {
                 vals: arg_vals,
                 types: arg_types_vec,
@@ -4716,7 +4907,7 @@ impl<'a> Linearizer<'a> {
             return false;
         };
         let sym = self.symbols.get(symbol_id);
-        if self.types.get(sym.typ).returns_twice {
+        if self.types.fn_type(sym.typ).is_some_and(|f| f.returns_twice) {
             return true;
         }
         let name = self.str(sym.name);
@@ -4733,8 +4924,11 @@ impl<'a> Linearizer<'a> {
     /// Whether the function a call names is declared `nothrow`: it never
     /// unwinds through its caller.
     fn callee_nothrow(&self, func_expr: &Expr) -> bool {
-        self.designated_function(func_expr)
-            .is_some_and(|id| self.types.get(self.symbols.get(id).typ).nothrow)
+        self.designated_function(func_expr).is_some_and(|id| {
+            self.types
+                .fn_type(self.symbols.get(id).typ)
+                .is_some_and(|f| f.nothrow)
+        })
     }
 
     /// Which definition a direct call reaches, refining what the parser
@@ -4830,7 +5024,7 @@ impl<'a> Linearizer<'a> {
         let callee = func_expr
             .typ
             .and_then(|t| self.types.callee_function_type(t))
-            .map(|f| self.types.get(f));
+            .and_then(|f| self.types.fn_type(f));
         // The parameter types, for the conversions to them: transparent for
         // a call the ABI carries out, but an inlined callee reads the
         // argument pseudo as it is.
@@ -4916,7 +5110,7 @@ impl<'a> Linearizer<'a> {
             // a pointer when passed to a function taking va_list parameter.
             // Where va_list is already a pointer there is nothing to decay, and
             // the ordinary scalar path below passes it by value.
-            let passed = self.types.pointer_to(arg_type);
+            let passed = self.types.pointer_to_or_void(arg_type);
             (self.linearize_lvalue(a), passed)
         } else if arg_kind == TypeKind::Function {
             // Function decay to pointer (C99 6.3.2.1)
@@ -4992,7 +5186,7 @@ impl<'a> Linearizer<'a> {
             arg_type
         } else {
             // Integer or mixed struct: pass as pointer (existing behavior)
-            self.types.pointer_to(arg_type)
+            self.types.pointer_to_or_void(arg_type)
         };
         // A struct argument travels by address. `linearize_lvalue`
         // materializes an rvalue -- a call returning a struct -- and
@@ -5031,59 +5225,19 @@ impl<'a> Linearizer<'a> {
         }
         let mut val = self.linearize_expr(a);
 
-        // Implicit argument conversion when actual type differs from
-        // formal parameter type. Covers:
-        // - Integer widening: int→long (sign/zero extend)
-        // - FP widening/narrowing: float↔double↔long double
-        // - Int→FP: uint32_t→double (e.g., log10(uint32_t_val))
-        // - FP→Int: rare but legal
+        // Implicit argument conversion per C17 6.5.2.2p7: every prototyped
+        // scalar argument is converted as if by assignment to the parameter
+        // type, and the recorded argument type always becomes `param_type` so
+        // same-width opposite-signedness narrow integers (e.g. `signed char`
+        // passed to `unsigned char`) are extended by the parameter's
+        // signedness rather than the argument's.
         if let Some(param_type) = param {
-            // Compared only between two integers or two floating types; an
-            // aggregate may have no value width at all.
-            let arg_size = self.types.checked_value_bits(arg_type);
-            let param_size = self.types.checked_value_bits(param_type);
-            let arg_is_int = self.types.is_integer(arg_type);
-            let param_is_int = self.types.is_integer(param_type);
-            let arg_is_fp = self.types.is_float(arg_type);
-            let param_is_fp = self.types.is_float(param_type);
-            let arg_is_ptr = self.types.kind(arg_type) == TypeKind::Pointer;
-            let param_is_ptr = self.types.kind(param_type) == TypeKind::Pointer;
-
-            let needs_convert =
-                // Integer widening (int→long, long→__int128, ...),
-                // decided by the two sizes alone: nothing about it
-                // stops at 64 bits.
-                (arg_is_int && param_is_int && arg_size < param_size)
-                // Integer narrowing (long→int, int→char, ...).
-                // The callee reads only the parameter's own bytes,
-                // but the ABI places the argument by the
-                // *parameter's* type: Apple arm64 stacks a `char`
-                // in one byte, so `f(..., 'a')` recorded as `int`
-                // took four and moved every later argument.
-                || (arg_is_int && param_is_int && arg_size > param_size)
-                // Integer ↔ pointer conversion (e.g. `int` passed to `void *`
-                // must sign-extend as assignment does, C17 6.5.2.2p7).
-                || (arg_is_int && param_is_ptr)
-                || (arg_is_ptr && param_is_int)
-                // FP format mismatch (float→double, long double→double,
-                // etc.). The format, not the size: x86-64's `long double`
-                // and `_Float128` are both sixteen bytes, and a `long
-                // double` handed unconverted to a `_Float128` parameter
-                // arrived as its x87 bytes, on the stack, where the callee
-                // read %xmm0.
-                || (arg_is_fp
-                    && param_is_fp
-                    && self.types.fp_format(arg_type) != self.types.fp_format(param_type))
-                // Integer to FP (uint32_t→double, int→float, etc.)
-                || (arg_is_int && param_is_fp)
-                // FP to integer (rare but legal)
-                || (arg_is_fp && param_is_int)
-                // To `_Bool`, whose conversion is `!= 0` and not
-                // a truncation (C17 6.3.1.2): `f(42)` with a
-                // `_Bool` parameter must pass 1.
-                || self.types.kind(param_type) == TypeKind::Bool;
-
-            if needs_convert {
+            if !matches!(
+                self.types.kind(param_type),
+                TypeKind::Struct | TypeKind::Union | TypeKind::Void
+            ) && !self.types.is_complex(param_type)
+                && !self.types.is_vector(param_type)
+            {
                 val = self.emit_convert(val, arg_type, param_type);
                 arg_type = param_type;
             }
@@ -5143,6 +5297,7 @@ impl<'a> Linearizer<'a> {
         };
         let extra = call_insn.extra_mut();
         extra.variadic_arg_start = facts.variadic_arg_start;
+        extra.unprototyped_call = facts.unprototyped_call;
         extra.ends_with_va_arg_pack = facts.ends_with_va_arg_pack;
         extra.is_noreturn_call = facts.is_noreturn;
         extra.returns_twice_call = facts.returns_twice;
@@ -5163,6 +5318,9 @@ impl<'a> Linearizer<'a> {
         // the value *before* the operation -- exactly what fetch-add returns.
         if let Some(result) = self.try_emit_atomic_incdec(operand, is_inc, false) {
             return result;
+        }
+        if self.types.is_complex(self.expr_type(operand)) {
+            return self.emit_complex_incdec(operand, is_inc, false);
         }
 
         // `E++` evaluates `E` exactly once (C17 6.5.2.4p2), so the address is
@@ -5240,7 +5398,6 @@ impl<'a> Linearizer<'a> {
         old_val
     }
 
-    /// Linearize a binary expression (arithmetic, comparison, logical operators)
     /// Reduce an operation's result to the bit-field width it was computed at.
     ///
     /// C17 6.7.2.1p10 gives a bit-field a type of exactly its declared width,
@@ -5253,18 +5410,14 @@ impl<'a> Linearizer<'a> {
     /// sign-extension wanted, so this is the whole of the codegen side: no new
     /// opcode, no new instruction, no backend change.
     fn narrow_bitfield_result(&mut self, expr: &Expr, value: PseudoId) -> PseudoId {
-        match expr.bitfield_bits {
-            Some(bits) => {
-                let typ = self.expr_type(expr);
-                if !self.types.is_integer(typ) {
-                    return value;
-                }
-                self.narrow_to_bitfield(value, bits, typ)
-            }
+        let typ = self.expr_type(expr);
+        match self.types.bitfield_precision(typ) {
+            Some(bits) => self.narrow_to_bitfield(value, bits, typ),
             None => value,
         }
     }
 
+    /// Linearize a binary expression (arithmetic, comparison, logical operators)
     pub(crate) fn linearize_binary(
         &mut self,
         expr: &Expr,
@@ -5668,6 +5821,9 @@ impl<'a> Linearizer<'a> {
             {
                 return result;
             }
+            if self.types.is_complex(self.expr_type(operand)) {
+                return self.emit_complex_incdec(operand, op == UnaryOp::PreInc, true);
+            }
 
             // For deref operands like *s++, compute the lvalue address once
             // `++E` evaluates `E` exactly once (C17 6.5.3.1p2), so the
@@ -5750,7 +5906,6 @@ impl<'a> Linearizer<'a> {
         self.emit_unary(op, src, typ)
     }
 
-    /// Linearize an identifier expression (variable reference)
     /// Handle __func__, __FUNCTION__, __PRETTY_FUNCTION__ builtins
     pub(crate) fn linearize_func_name(&mut self) -> PseudoId {
         // C99 6.4.2.2: __func__ behaves as if declared:
@@ -5771,7 +5926,7 @@ impl<'a> Linearizer<'a> {
 
         // Type: const char* (pointer to char)
         let char_type = self.types.char_id;
-        let ptr_type = self.types.pointer_to(char_type);
+        let ptr_type = self.types.pointer_to_or_void(char_type);
         self.emit(Instruction::sym_addr(result, sym_id, ptr_type));
         result
     }
@@ -5818,6 +5973,7 @@ impl<'a> Linearizer<'a> {
         used
     }
 
+    /// Linearize an identifier expression (variable reference)
     pub(crate) fn linearize_ident(&mut self, expr: &Expr, symbol_id: SymbolId) -> PseudoId {
         if self.sve_object_used(symbol_id, expr.pos) {
             return self.emit_const(0, self.types.int_id);
@@ -5916,16 +6072,6 @@ impl<'a> Linearizer<'a> {
         result
     }
 
-    /// Convert one arm of a conditional expression to the expression's type.
-    ///
-    /// C17 6.5.15p5 gives the whole expression the arms' common type, so *any*
-    /// arm whose own type differs has to be converted -- a `float` arm feeding
-    /// a `double` result as much as a narrower integer one.
-    ///
-    /// `emit_convert` already no-ops on an identical kind and size, so the only
-    /// thing left to exclude is a type there is nothing to convert between --
-    /// `void`, a struct, a pointer. Complex is excluded deliberately: widening
-    /// it is a separate question from this one.
     /// One arm of a non-complex conditional, ready to merge: an aggregate's
     /// address, or a scalar converted to the result type.
     fn conditional_arm(
@@ -5942,6 +6088,16 @@ impl<'a> Linearizer<'a> {
         self.convert_conditional_arm(val, arm_typ, result_typ)
     }
 
+    /// Convert one arm of a conditional expression to the expression's type.
+    ///
+    /// C17 6.5.15p5 gives the whole expression the arms' common type, so *any*
+    /// arm whose own type differs has to be converted -- a `float` arm feeding
+    /// a `double` result as much as a narrower integer one.
+    ///
+    /// `emit_convert` already no-ops on an identical kind and size, so the only
+    /// thing left to exclude is a type there is nothing to convert between --
+    /// `void`, a struct, a pointer. Complex is excluded deliberately: widening
+    /// it is a separate question from this one.
     fn convert_conditional_arm(
         &mut self,
         val: crate::ir::PseudoId,
@@ -5979,7 +6135,7 @@ impl<'a> Linearizer<'a> {
         result_typ: TypeId,
     ) -> PseudoId {
         let cond_bool = self.linearize_condition(cond);
-        let ptr_typ = self.types.pointer_to(result_typ);
+        let ptr_typ = self.types.pointer_to_or_void(result_typ);
         let ptr_bits = Bits::new(self.target.pointer_width);
         self.emit_diamond(
             cond_bool,
@@ -6042,7 +6198,7 @@ impl<'a> Linearizer<'a> {
             || self.types.is_vector(result_typ);
         let (merge_typ, size) = if aggregate {
             (
-                self.types.pointer_to(result_typ),
+                self.types.pointer_to_or_void(result_typ),
                 Bits::new(self.target.pointer_width),
             )
         } else if self.types.kind(result_typ) == TypeKind::Function {
@@ -6088,11 +6244,6 @@ impl<'a> Linearizer<'a> {
         }
     }
 
-    /// Lower GNU `a ?: b`.
-    ///
-    /// The whole point is that `a` is evaluated **once**: it supplies both the
-    /// branch test and the value taken when it is true. Rewriting to
-    /// `a ? a : b` in the parser would have called `f` twice in `f() ?: 0`.
     /// `a ?: b` where the *result* is complex, merged **by address**.
     ///
     /// Two constraints meet here. `a` is evaluated exactly once -- that is the
@@ -6132,7 +6283,7 @@ impl<'a> Linearizer<'a> {
             self.emit_compare_zero(evaluated, cond_typ)
         };
 
-        let ptr_typ = self.types.pointer_to(result_typ);
+        let ptr_typ = self.types.pointer_to_or_void(result_typ);
         let ptr_bits = Bits::new(self.target.pointer_width);
         self.emit_diamond(
             cond_bool,
@@ -6156,6 +6307,11 @@ impl<'a> Linearizer<'a> {
         self.linearize_converted(taken, result_typ)
     }
 
+    /// Lower GNU `a ?: b`.
+    ///
+    /// The whole point is that `a` is evaluated **once**: it supplies both the
+    /// branch test and the value taken when it is true. Rewriting to
+    /// `a ? a : b` in the parser would have called `f` twice in `f() ?: 0`.
     pub(crate) fn linearize_elvis(
         &mut self,
         expr: &Expr,
@@ -6366,7 +6522,7 @@ impl<'a> Linearizer<'a> {
         self.named_local(sym_id, name, typ, self.current_bb, None);
         if matches!(
             self.types.kind(typ),
-            TypeKind::Struct | TypeKind::Union | TypeKind::Array
+            TypeKind::Struct | TypeKind::Union | TypeKind::Array | TypeKind::Vector
         ) {
             self.emit_aggregate_zero(sym_id, typ);
         }
@@ -6763,7 +6919,6 @@ impl<'a> Linearizer<'a> {
     ) -> PseudoId {
         let ptr_type = self.expr_type(ptr);
         let elem_typ = self.types.base_type(ptr_type).unwrap_or(self.types.int_id);
-        let bits = self.types.value_bits(elem_typ);
 
         let addr = self.linearize_expr(ptr);
         let value_typ = self.expr_type(val);
@@ -6788,11 +6943,7 @@ impl<'a> Linearizer<'a> {
         let _ = self.linearize_expr(order);
         let memory_order = self.atomic_order(order, OrderedAccess::ReadModifyWrite);
 
-        let lv = AtomicLvalue {
-            addr,
-            elem_typ,
-            size_bits: bits,
-        };
+        let lv = AtomicLvalue { addr, elem_typ };
 
         // Each builtin is the compound assignment of the same name, so it
         // goes through the same model: `nand` is the one that has no operator
@@ -6821,12 +6972,6 @@ impl<'a> Linearizer<'a> {
     }
 
     /// `__sync_bool_compare_and_swap` and `__sync_val_compare_and_swap`.
-    ///
-    /// The expected value arrives by value, so it is staged in a temporary
-    /// whose address the compare-exchange takes. Afterwards that temporary
-    /// holds the object's old value either way: on success the object held
-    /// what was expected, and on failure both backends write the observed
-    /// value back through the pointer.
     fn linearize_gnu_atomic_cas(
         &mut self,
         ptr: &Expr,
@@ -6839,22 +6984,19 @@ impl<'a> Linearizer<'a> {
         let bits = self.types.value_bits(elem_typ);
 
         let addr = self.linearize_expr(ptr);
-        let exp_typ = self.expr_type(expected);
-        let exp_raw = self.linearize_expr(expected);
-        let exp_val = self.emit_convert(exp_raw, exp_typ, elem_typ);
-        let des_typ = self.expr_type(desired);
-        let des_raw = self.linearize_expr(desired);
-        let des_val = self.emit_convert(des_raw, des_typ, elem_typ);
+        let exp_val = self.linearize_converted(expected, elem_typ);
+        let des_val = self.linearize_converted(desired, elem_typ);
 
         let exp_addr = self.frame_temp_addr("__casexp", elem_typ);
         self.emit(Instruction::store(exp_val, exp_addr, 0, elem_typ, bits));
 
         // `__sync_*` is sequentially consistent and has no order argument.
-        let ok = self.emit_atomic_cas(
+        let ok = self.emit_atomic_cas_at(
             addr,
             exp_addr,
             des_val,
-            (elem_typ, bits),
+            elem_typ,
+            MemoryOrder::SeqCst,
             MemoryOrder::SeqCst,
         );
 
@@ -6866,64 +7008,46 @@ impl<'a> Linearizer<'a> {
         old
     }
 
-    fn emit_c11_atomic_builtin(
-        &mut self,
-        op: Opcode,
-        ptr: &Expr,
-        val: Option<&Expr>,
-        order: Option<&Expr>,
-    ) -> PseudoId {
-        let ptr_val = self.linearize_expr(ptr);
-        let value = val.map(|v| self.linearize_expr(v));
-
-        // `atomic_init` carries no order argument: it is a non-atomic store,
-        // so it is emitted as a relaxed one.
-        let (order_val, memory_order) = match order {
-            Some(o) => (
-                self.linearize_expr(o),
-                self.atomic_order(o, OrderedAccess::of(op)),
-            ),
-            None => (
-                self.emit_const(MemoryOrder::Relaxed as i128, self.types.int_id),
-                MemoryOrder::Relaxed,
-            ),
-        };
-
-        let ptr_type = self.expr_type(ptr);
-        let elem_type = self.types.base_type(ptr_type).unwrap_or(self.types.int_id);
-        self.refuse_atomic_in_segment(elem_type);
-        let size = self.types.value_bits(elem_type);
-        let result = self.alloc_pseudo();
-
-        let mut insn = Instruction::new(op).with_target(result).with_src(ptr_val);
-        if let Some(v) = value {
-            insn = insn.with_src(v);
-        }
-        insn = insn
-            .with_src(order_val)
-            .with_type_and_size(elem_type, size)
-            .with_memory_order(memory_order);
-        self.emit(insn);
-        result
-    }
-
     pub(crate) fn linearize_c11_atomic(&mut self, expr: &Expr) -> PseudoId {
         match &expr.kind {
-            // Atomic builtins (Clang __c11_atomic_* for C11 stdatomic.h)
+            // Atomic builtins (Clang __c11_atomic_* for C11 stdatomic.h and
+            // GCC __atomic_*). Every operation funnels through the single
+            // lock-free / libatomic dispatcher in `linearize_atomic.rs`.
             ExprKind::C11AtomicInit { ptr, val } => {
-                self.emit_c11_atomic_builtin(Opcode::AtomicStore, ptr, Some(val), None)
+                let ptr_type = self.expr_type(ptr);
+                let elem_type = self.types.base_type(ptr_type).unwrap_or(self.types.int_id);
+                let addr = self.linearize_expr(ptr);
+                let value = self.linearize_converted(val, elem_type);
+                self.emit_atomic_store_at(addr, value, elem_type, MemoryOrder::Relaxed)
             }
 
             ExprKind::C11AtomicLoad { ptr, order } => {
-                self.emit_c11_atomic_builtin(Opcode::AtomicLoad, ptr, None, Some(order))
+                let ptr_type = self.expr_type(ptr);
+                let elem_type = self.types.base_type(ptr_type).unwrap_or(self.types.int_id);
+                let addr = self.linearize_expr(ptr);
+                let _ = self.linearize_expr(order);
+                let memory_order = self.atomic_order(order, OrderedAccess::Load);
+                self.emit_atomic_load_at(addr, elem_type, memory_order)
             }
 
             ExprKind::C11AtomicStore { ptr, val, order } => {
-                self.emit_c11_atomic_builtin(Opcode::AtomicStore, ptr, Some(val), Some(order))
+                let ptr_type = self.expr_type(ptr);
+                let elem_type = self.types.base_type(ptr_type).unwrap_or(self.types.int_id);
+                let addr = self.linearize_expr(ptr);
+                let value = self.linearize_converted(val, elem_type);
+                let _ = self.linearize_expr(order);
+                let memory_order = self.atomic_order(order, OrderedAccess::Store);
+                self.emit_atomic_store_at(addr, value, elem_type, memory_order)
             }
 
             ExprKind::C11AtomicExchange { ptr, val, order } => {
-                self.emit_c11_atomic_builtin(Opcode::AtomicSwap, ptr, Some(val), Some(order))
+                let ptr_type = self.expr_type(ptr);
+                let elem_type = self.types.base_type(ptr_type).unwrap_or(self.types.int_id);
+                let addr = self.linearize_expr(ptr);
+                let value = self.linearize_converted(val, elem_type);
+                let _ = self.linearize_expr(order);
+                let memory_order = self.atomic_order(order, OrderedAccess::ReadModifyWrite);
+                self.emit_atomic_exchange_at(addr, value, elem_type, memory_order)
             }
 
             ExprKind::C11AtomicCompareExchangeStrong {
@@ -6942,24 +7066,17 @@ impl<'a> Linearizer<'a> {
             } => {
                 // Both are implemented as strong: a weak exchange that never
                 // fails spuriously is a conforming weak exchange.
+                let ptr_type = self.expr_type(ptr);
+                let elem_type = self.types.base_type(ptr_type).unwrap_or(self.types.int_id);
                 let ptr_val = self.linearize_expr(ptr);
                 let expected_ptr = self.linearize_expr(expected);
-                let desired_val = self.linearize_expr(desired);
+                let desired_val = self.linearize_converted(desired, elem_type);
                 // Evaluated for their side effects; what they ask for is read
                 // from the expressions themselves.
                 let _ = self.linearize_expr(succ_order);
                 let _ = self.linearize_expr(fail_order);
-                let memory_order = self.cas_order(succ_order, fail_order);
-                let ptr_type = self.expr_type(ptr);
-                let elem_type = self.types.base_type(ptr_type).unwrap_or(self.types.int_id);
-                let elem_size = self.types.value_bits(elem_type);
-                self.emit_atomic_cas(
-                    ptr_val,
-                    expected_ptr,
-                    desired_val,
-                    (elem_type, elem_size),
-                    memory_order,
-                )
+                let (succ, fail) = self.cas_orders(succ_order, fail_order);
+                self.emit_atomic_cas_at(ptr_val, expected_ptr, desired_val, elem_type, succ, fail)
             }
 
             ExprKind::GnuAtomicRmw {
@@ -6978,23 +7095,23 @@ impl<'a> Linearizer<'a> {
             } => self.linearize_gnu_atomic_cas(ptr, expected, desired, *returns_old),
 
             ExprKind::C11AtomicFetchAdd { ptr, val, order } => {
-                self.emit_c11_atomic_builtin(Opcode::AtomicFetchAdd, ptr, Some(val), Some(order))
+                self.linearize_gnu_atomic_rmw(GnuAtomicOp::Add, ptr, val, order, false)
             }
 
             ExprKind::C11AtomicFetchSub { ptr, val, order } => {
-                self.emit_c11_atomic_builtin(Opcode::AtomicFetchSub, ptr, Some(val), Some(order))
+                self.linearize_gnu_atomic_rmw(GnuAtomicOp::Sub, ptr, val, order, false)
             }
 
             ExprKind::C11AtomicFetchAnd { ptr, val, order } => {
-                self.emit_c11_atomic_builtin(Opcode::AtomicFetchAnd, ptr, Some(val), Some(order))
+                self.linearize_gnu_atomic_rmw(GnuAtomicOp::And, ptr, val, order, false)
             }
 
             ExprKind::C11AtomicFetchOr { ptr, val, order } => {
-                self.emit_c11_atomic_builtin(Opcode::AtomicFetchOr, ptr, Some(val), Some(order))
+                self.linearize_gnu_atomic_rmw(GnuAtomicOp::Or, ptr, val, order, false)
             }
 
             ExprKind::C11AtomicFetchXor { ptr, val, order } => {
-                self.emit_c11_atomic_builtin(Opcode::AtomicFetchXor, ptr, Some(val), Some(order))
+                self.linearize_gnu_atomic_rmw(GnuAtomicOp::Xor, ptr, val, order, false)
             }
 
             ExprKind::C11AtomicThreadFence { order } => self.emit_fence(order, FenceScope::Thread),
@@ -7003,171 +7120,280 @@ impl<'a> Linearizer<'a> {
         }
     }
 
-    /// `__builtin_*_overflow` where the destination is 128 bits wide.
-    ///
-    /// The ordinary lowering computes in a type twice the destination's width
-    /// and asks whether narrowing lost anything. Nothing here is wider than
-    /// 128 bits, so at that width it compared a value to itself and always
-    /// answered "no overflow". The result has to be examined directly instead,
-    /// with the classic per-operation predicates.
-    ///
-    /// Operands arrive already converted to the destination type. Where that
-    /// conversion is not value-preserving -- a negative operand with an
-    /// unsigned destination, or an `unsigned __int128` one with a signed
-    /// destination -- the answer follows the converted value rather than the
-    /// mathematical one.
-    fn linearize_checked_arith_wide(
+    /// Branchless `cond ? t : f` on 128-bit unsigned values (`cond` is 0 or 1 in `int`).
+    fn select_u128(&mut self, cond: PseudoId, t: PseudoId, f: PseudoId) -> PseudoId {
+        let u128_typ = self.types.uint128_id;
+        let zero = self.emit_const(0, u128_typ);
+        let cond_u = self.emit_convert(cond, self.types.int_id, u128_typ);
+        let mask = self.emit_binary(BinaryOp::Sub, zero, cond_u, u128_typ, u128_typ);
+        let diff = self.emit_binary(BinaryOp::BitXor, t, f, u128_typ, u128_typ);
+        let masked = self.emit_binary(BinaryOp::BitAnd, diff, mask, u128_typ, u128_typ);
+        self.emit_binary(BinaryOp::BitXor, f, masked, u128_typ, u128_typ)
+    }
+
+    /// Branchless `cond ? t : f` on 0/1 `int` flags.
+    fn select_bit_int(&mut self, cond: PseudoId, t: PseudoId, f: PseudoId) -> PseudoId {
+        let int_id = self.types.int_id;
+        let zero = self.emit_const(0, int_id);
+        let mask = self.emit_binary(BinaryOp::Sub, zero, cond, int_id, int_id);
+        let diff = self.emit_binary(BinaryOp::BitXor, t, f, int_id, int_id);
+        let masked = self.emit_binary(BinaryOp::BitAnd, diff, mask, int_id, int_id);
+        self.emit_binary(BinaryOp::BitXor, f, masked, int_id, int_id)
+    }
+
+    /// Decompose an integer value `v` of type `typ` into `(negative: int (0|1), magnitude: u128)`
+    /// matching `constexpr::Exact::of`.
+    fn split_sign_magnitude(&mut self, v: PseudoId, typ: TypeId) -> (PseudoId, PseudoId) {
+        let int_id = self.types.int_id;
+        let i128_typ = self.types.int128_id;
+        let u128_typ = self.types.uint128_id;
+        if self.types.is_unsigned(typ) {
+            let neg = self.emit_const(0, int_id);
+            let mag = self.emit_convert(v, typ, u128_typ);
+            (neg, mag)
+        } else {
+            let s = self.emit_convert(v, typ, i128_typ);
+            let zero = self.emit_const(0, i128_typ);
+            let neg = self.emit_binary(BinaryOp::Lt, s, zero, int_id, i128_typ);
+            // `(s ^ (s >> 127)) - (s >> 127)` computes `|s|` in two's complement,
+            // exact even for `i128::MIN` (`-2^127` -> `2^127` in `u128`).
+            let sh = self.emit_const(127, int_id);
+            let mask = self.emit_binary(BinaryOp::Shr, s, sh, i128_typ, i128_typ);
+            let xored = self.emit_binary(BinaryOp::BitXor, s, mask, i128_typ, i128_typ);
+            let abs_s = self.emit_binary(BinaryOp::Sub, xored, mask, i128_typ, i128_typ);
+            let mag = self.emit_convert(abs_s, i128_typ, u128_typ);
+            (neg, mag)
+        }
+    }
+
+    /// Exact infinite-precision checked arithmetic via sign-magnitude (`constexpr::Exact`
+    /// semantics in IR): handles any combination of operand widths (up to 128 bits),
+    /// signedness, and destination precision `1..=128` (including bit-fields).
+    #[allow(clippy::too_many_arguments)]
+    fn linearize_checked_arith_exact(
         &mut self,
         op: crate::parse::ast::CheckedOp,
-        a: PseudoId,
-        b: PseudoId,
-        addr: PseudoId,
-        dst: TypeId,
+        av: PseudoId,
+        a_typ: TypeId,
+        bv: PseudoId,
+        b_typ: TypeId,
+        store_to: Option<(PseudoId, TypeId)>,
+        dst_bits: u32,
+        dst_unsigned: bool,
     ) -> PseudoId {
         use crate::parse::ast::CheckedOp;
+        let int_id = self.types.int_id;
+        let u64_typ = self.types.ulong_id;
+        let i128_typ = self.types.int128_id;
+        let u128_typ = self.types.uint128_id;
         let bin = match op {
             CheckedOp::Add => BinaryOp::Add,
             CheckedOp::Sub => BinaryOp::Sub,
             CheckedOp::Mul => BinaryOp::Mul,
         };
-        let r = self.emit_binary(bin, a, b, dst, dst);
-        let dst_size = self.types.value_bits(dst);
-        self.emit(Instruction::store(r, addr, 0, dst, dst_size));
 
-        let int_id = self.types.int_id;
-        let unsigned = self.types.is_unsigned(dst);
+        // 1. Wrapped result modulo 2^dst_bits: two's-complement add/sub/mul
+        //    mod 2^k (k <= 128) depends only on each operand's value mod 2^128.
+        if let Some((addr, dst_typ)) = store_to {
+            let a_ext_typ = if self.types.is_unsigned(a_typ) {
+                u128_typ
+            } else {
+                i128_typ
+            };
+            let b_ext_typ = if self.types.is_unsigned(b_typ) {
+                u128_typ
+            } else {
+                i128_typ
+            };
+            let a_ext = self.emit_convert(av, a_typ, a_ext_typ);
+            let a128 = self.emit_convert(a_ext, a_ext_typ, u128_typ);
+            let b_ext = self.emit_convert(bv, b_typ, b_ext_typ);
+            let b128 = self.emit_convert(b_ext, b_ext_typ, u128_typ);
+            let wrapped128 = self.emit_binary(bin, a128, b128, u128_typ, u128_typ);
+            let stored = self.emit_convert(wrapped128, u128_typ, dst_typ);
+            let dst_size = self.types.value_bits(dst_typ);
+            self.emit(Instruction::store(stored, addr, 0, dst_typ, dst_size));
+        }
 
-        match (op, unsigned) {
-            // The sum wrapped exactly when it came out below an addend.
-            (CheckedOp::Add, true) => self.emit_binary(BinaryOp::Lt, r, a, int_id, dst),
-            // A difference is representable exactly when it is not negative.
-            (CheckedOp::Sub, true) => self.emit_binary(BinaryOp::Lt, a, b, int_id, dst),
-            // Signed addition overflows when both addends differ in sign from
-            // the result, which is what `(a^r) & (b^r)` being negative says.
-            (CheckedOp::Add, false) | (CheckedOp::Sub, false) => {
-                // Addition: `(a^r) & (b^r)` -- both addends differ in sign
-                // from the sum. Subtraction: `(a^b) & (a^r)` -- the operands
-                // differ in sign and the result differs from the minuend.
-                let (p, q) = match op {
-                    CheckedOp::Add => (b, r),
-                    _ => (b, r),
-                };
-                let x1 = match op {
-                    CheckedOp::Add => self.emit_binary(BinaryOp::BitXor, a, q, dst, dst),
-                    _ => self.emit_binary(BinaryOp::BitXor, a, p, dst, dst),
-                };
-                let x2 = match op {
-                    CheckedOp::Add => self.emit_binary(BinaryOp::BitXor, p, q, dst, dst),
-                    _ => self.emit_binary(BinaryOp::BitXor, a, q, dst, dst),
-                };
-                let both = self.emit_binary(BinaryOp::BitAnd, x1, x2, dst, dst);
-                let zero = self.emit_const(0, dst);
-                self.emit_binary(BinaryOp::Lt, both, zero, int_id, dst)
-            }
-            // Multiplication is checked on magnitudes, in unsigned arithmetic
-            // that cannot itself overflow: |a| exceeds the largest multiplier
-            // that still fits exactly when it is above `limit / |b|`. The
-            // limit depends on the sign of the product, since the negative
-            // range holds one more value than the positive one.
-            (CheckedOp::Mul, _) => {
-                let u = self.types.uint128_id;
-                let (ua, ub, limit) = if unsigned {
-                    let max = self.emit_const(-1i128, u);
-                    (a, b, max)
+        // 2. Exact mathematical (res_neg, res_mag, mag_overflow).
+        let (neg_a, mag_a) = self.split_sign_magnitude(av, a_typ);
+        let (neg_b_raw, mag_b) = self.split_sign_magnitude(bv, b_typ);
+        let one_int = self.emit_const(1, int_id);
+        let zero_u128 = self.emit_const(0, u128_typ);
+
+        let (res_neg, res_mag, mag_overflow) = match op {
+            CheckedOp::Add | CheckedOp::Sub => {
+                let neg_b = if op == CheckedOp::Sub {
+                    self.emit_binary(BinaryOp::BitXor, neg_b_raw, one_int, int_id, int_id)
                 } else {
-                    // `(x ^ (x >> 127)) - (x >> 127)` is |x| as a bit pattern,
-                    // exact for the most negative value too.
-                    let sh = self.emit_const(127, self.types.int_id);
-                    let ma = self.emit_binary(BinaryOp::Shr, a, sh, dst, dst);
-                    let mb = self.emit_binary(BinaryOp::Shr, b, sh, dst, dst);
-                    let xa = self.emit_binary(BinaryOp::BitXor, a, ma, dst, dst);
-                    let xb = self.emit_binary(BinaryOp::BitXor, b, mb, dst, dst);
-                    let aa = self.emit_binary(BinaryOp::Sub, xa, ma, dst, dst);
-                    let ab = self.emit_binary(BinaryOp::Sub, xb, mb, dst, dst);
-                    let ua = self.emit_convert(aa, dst, u);
-                    let ub = self.emit_convert(ab, dst, u);
-                    // Signs differ: the product may reach 2^127, one past the
-                    // largest positive value.
-                    let sx = self.emit_binary(BinaryOp::BitXor, a, b, dst, dst);
-                    let sm = self.emit_binary(BinaryOp::Shr, sx, sh, dst, dst);
-                    let smu = self.emit_convert(sm, dst, u);
-                    let one = self.emit_const(1, u);
-                    let neg = self.emit_binary(BinaryOp::BitAnd, smu, one, u, u);
-                    let smax = self.emit_const(i128::MAX, u);
-                    let limit = self.emit_binary(BinaryOp::Add, smax, neg, u, u);
-                    (ua, ub, limit)
+                    neg_b_raw
                 };
-                // Zero multiplies never overflow, and dividing by the zero
-                // would trap, so the divisor is nudged to one and the whole
-                // answer gated on it.
-                let zero = self.emit_const(0, u);
-                let nz = self.emit_binary(BinaryOp::Ne, ub, zero, int_id, u);
-                let nzu = self.emit_convert(nz, int_id, u);
-                let one = self.emit_const(1, u);
-                let bump = self.emit_binary(BinaryOp::BitXor, nzu, one, u, u);
-                let d = self.emit_binary(BinaryOp::Add, ub, bump, u, u);
-                let q = self.emit_binary(BinaryOp::Div, limit, d, u, u);
-                let over = self.emit_binary(BinaryOp::Gt, ua, q, int_id, u);
-                self.emit_binary(BinaryOp::BitAnd, over, nz, int_id, int_id)
+                let same_sign = self.emit_binary(BinaryOp::Eq, neg_a, neg_b, int_id, int_id);
+
+                // Same sign: magnitude adds with 1-bit carry out.
+                let sum = self.emit_binary(BinaryOp::Add, mag_a, mag_b, u128_typ, u128_typ);
+                let carry = self.emit_binary(BinaryOp::Lt, sum, mag_a, int_id, u128_typ);
+
+                // Opposite sign: magnitude is |mag_a - mag_b|, sign is the larger operand's.
+                let a_ge_b = self.emit_binary(BinaryOp::Ge, mag_a, mag_b, int_id, u128_typ);
+                let diff_ab = self.emit_binary(BinaryOp::Sub, mag_a, mag_b, u128_typ, u128_typ);
+                let diff_ba = self.emit_binary(BinaryOp::Sub, mag_b, mag_a, u128_typ, u128_typ);
+                let diff_mag = self.select_u128(a_ge_b, diff_ab, diff_ba);
+                let diff_neg = self.select_bit_int(a_ge_b, neg_a, neg_b);
+
+                let res_mag = self.select_u128(same_sign, sum, diff_mag);
+                let raw_neg = self.select_bit_int(same_sign, neg_a, diff_neg);
+                let zero_int = self.emit_const(0, int_id);
+                let mag_ovf = self.select_bit_int(same_sign, carry, zero_int);
+                // Normalize -0 to +0: if mag_ovf == 0 and res_mag == 0, clear sign.
+                let mag_nz = self.emit_binary(BinaryOp::Ne, res_mag, zero_u128, int_id, u128_typ);
+                let any_nz = self.emit_binary(BinaryOp::BitOr, mag_nz, mag_ovf, int_id, int_id);
+                let res_neg = self.emit_binary(BinaryOp::BitAnd, raw_neg, any_nz, int_id, int_id);
+                (res_neg, res_mag, mag_ovf)
             }
+            CheckedOp::Mul => {
+                // Split mag_a = (ah << 64) | al, mag_b = (bh << 64) | bl.
+                let sh64 = self.emit_const(64, int_id);
+                let zero64 = self.emit_const(0, u64_typ);
+                let al64 = self.emit_convert(mag_a, u128_typ, u64_typ);
+                let ah128 = self.emit_binary(BinaryOp::Shr, mag_a, sh64, u128_typ, u128_typ);
+                let ah64 = self.emit_convert(ah128, u128_typ, u64_typ);
+                let bl64 = self.emit_convert(mag_b, u128_typ, u64_typ);
+                let bh128 = self.emit_binary(BinaryOp::Shr, mag_b, sh64, u128_typ, u128_typ);
+                let bh64 = self.emit_convert(bh128, u128_typ, u64_typ);
+
+                let al = self.emit_convert(al64, u64_typ, u128_typ);
+                let ah = self.emit_convert(ah64, u64_typ, u128_typ);
+                let bl = self.emit_convert(bl64, u64_typ, u128_typ);
+                let bh = self.emit_convert(bh64, u64_typ, u128_typ);
+
+                let p0 = self.emit_binary(BinaryOp::Mul, al, bl, u128_typ, u128_typ);
+                let p0_hi = self.emit_binary(BinaryOp::Shr, p0, sh64, u128_typ, u128_typ);
+                let p1 = self.emit_binary(BinaryOp::Mul, ah, bl, u128_typ, u128_typ);
+                let p2 = self.emit_binary(BinaryOp::Mul, al, bh, u128_typ, u128_typ);
+
+                // When !(ah != 0 && bh != 0), at least one of p1/p2 is 0, so
+                // `p0_hi + p1 + p2` cannot overflow u128; product >= 2^128 iff
+                // `(ah != 0 && bh != 0)` or `((p0_hi + p1 + p2) >> 64) != 0`.
+                let ah_nz = self.emit_binary(BinaryOp::Ne, ah64, zero64, int_id, u64_typ);
+                let bh_nz = self.emit_binary(BinaryOp::Ne, bh64, zero64, int_id, u64_typ);
+                let both_hi = self.emit_binary(BinaryOp::BitAnd, ah_nz, bh_nz, int_id, int_id);
+
+                let mid1 = self.emit_binary(BinaryOp::Add, p0_hi, p1, u128_typ, u128_typ);
+                let mid = self.emit_binary(BinaryOp::Add, mid1, p2, u128_typ, u128_typ);
+                let mid_hi = self.emit_binary(BinaryOp::Shr, mid, sh64, u128_typ, u128_typ);
+                let mid_ovf = self.emit_binary(BinaryOp::Ne, mid_hi, zero_u128, int_id, u128_typ);
+                let mag_ovf = self.emit_binary(BinaryOp::BitOr, both_hi, mid_ovf, int_id, int_id);
+
+                let res_mag = self.emit_binary(BinaryOp::Mul, mag_a, mag_b, u128_typ, u128_typ);
+                let a_nz = self.emit_binary(BinaryOp::Ne, mag_a, zero_u128, int_id, u128_typ);
+                let b_nz = self.emit_binary(BinaryOp::Ne, mag_b, zero_u128, int_id, u128_typ);
+                let prod_nz = self.emit_binary(BinaryOp::BitAnd, a_nz, b_nz, int_id, int_id);
+                let raw_neg = self.emit_binary(BinaryOp::BitXor, neg_a, neg_b_raw, int_id, int_id);
+                let res_neg = self.emit_binary(BinaryOp::BitAnd, raw_neg, prod_nz, int_id, int_id);
+                (res_neg, res_mag, mag_ovf)
+            }
+        };
+
+        // 3. Test whether `(res_neg, res_mag, mag_overflow)` fits in `(dst_bits, dst_unsigned)`.
+        if dst_unsigned {
+            let max_mag: u128 = if dst_bits >= 128 {
+                u128::MAX
+            } else {
+                (1u128 << dst_bits) - 1
+            };
+            let max_c = self.emit_const(max_mag as i128, u128_typ);
+            let too_big = self.emit_binary(BinaryOp::Gt, res_mag, max_c, int_id, u128_typ);
+            let bad_sign = self.emit_binary(BinaryOp::BitOr, mag_overflow, res_neg, int_id, int_id);
+            self.emit_binary(BinaryOp::BitOr, bad_sign, too_big, int_id, int_id)
+        } else {
+            // Positive limit is 2^(dst_bits - 1) - 1; negative limit is 2^(dst_bits - 1).
+            let pos_max: u128 = (1u128 << (dst_bits - 1)) - 1;
+            let pos_max_c = self.emit_const(pos_max as i128, u128_typ);
+            let neg_u = self.emit_convert(res_neg, int_id, u128_typ);
+            let limit = self.emit_binary(BinaryOp::Add, pos_max_c, neg_u, u128_typ, u128_typ);
+            let too_big = self.emit_binary(BinaryOp::Gt, res_mag, limit, int_id, u128_typ);
+            self.emit_binary(BinaryOp::BitOr, mag_overflow, too_big, int_id, int_id)
         }
     }
 
-    /// `__builtin_*_overflow`: compute exactly, store the wrapped result, and
-    /// answer whether wrapping lost anything.
+    /// `__builtin_*_overflow[_p]`: compute with infinite mathematical precision,
+    /// store the wrapped result when `dest` is `CheckedDest::Store`, and answer
+    /// whether the exact result did not fit in the destination's precision.
     fn linearize_checked_arith(
         &mut self,
         op: &crate::parse::ast::CheckedOp,
         a: &Expr,
         b: &Expr,
-        res: &Expr,
-        store: bool,
+        dest: &crate::parse::ast::CheckedDest,
     ) -> PseudoId {
+        use crate::parse::ast::CheckedDest;
         let a_typ = self.expr_type(a);
         let b_typ = self.expr_type(b);
-        let res_typ = self.expr_type(res);
-        // The `_p` forms name the destination type with a value rather than a
-        // pointer to one, and store nothing -- so the type to ask about is
-        // `res`'s own, not its pointee's.
-        let dst_typ = if store {
-            self.types.base_type(res_typ).unwrap_or(self.types.int_id)
-        } else {
-            res_typ
+
+        let av = self.linearize_expr(a);
+        let bv = self.linearize_expr(b);
+        // Always evaluate the 3rd argument for side effects (GCC evaluates it
+        // even for `_p` forms).
+        let (store_to, dst_bits, dst_unsigned, is_bitfield) = match dest {
+            CheckedDest::Store(ptr_expr) => {
+                let ptr_typ = self.expr_type(ptr_expr);
+                let dst_typ = self.types.base_type(ptr_typ).unwrap_or(self.types.int_id);
+                let addr = self.linearize_expr(ptr_expr);
+                (
+                    Some((addr, dst_typ)),
+                    self.types.value_bits(dst_typ).get(),
+                    self.types.is_unsigned(dst_typ),
+                    false,
+                )
+            }
+            CheckedDest::TypeOf {
+                expr,
+                bits,
+                unsigned,
+            } => {
+                let _ = self.linearize_expr(expr);
+                let expr_typ = self.expr_type(expr);
+                let is_bf = *bits != self.types.value_bits(expr_typ).get();
+                (None, *bits, *unsigned, is_bf)
+            }
         };
 
-        let all_unsigned = self.types.is_unsigned(a_typ)
-            && self.types.is_unsigned(b_typ)
-            && self.types.is_unsigned(dst_typ);
-        // A difference can be negative even when every operand is
-        // unsigned, and negative is exactly the unrepresentable case
-        // for an unsigned destination. Computing it in an unsigned
-        // `wide` wraps it instead, and then nothing downstream can see
-        // it: `exact < 0` is never true in unsigned arithmetic, and
-        // with `wide == dst_typ` the narrow fast path reports a hard
-        // "no overflow". `__builtin_sub_overflow(0u, 1u, &u128)`
-        // answered 0 where gcc answers 1.
-        //
-        // A sum or product of unsigned operands still needs the
-        // unsigned range: two 64-bit values can exceed the signed
-        // 128-bit maximum. A difference cannot -- it needs one bit
-        // more than the wider operand, and both are under 128 here --
-        // so signing it costs nothing.
+        // Any 128-bit operand, 128-bit destination, or sub-type bit-field uses
+        // the exact sign-magnitude lowering.
+        if self.types.value_bits(a_typ) >= Bits::new(128)
+            || self.types.value_bits(b_typ) >= Bits::new(128)
+            || dst_bits >= 128
+            || is_bitfield
+        {
+            return self.linearize_checked_arith_exact(
+                *op,
+                av,
+                a_typ,
+                bv,
+                b_typ,
+                store_to,
+                dst_bits,
+                dst_unsigned,
+            );
+        }
+
+        // Fast path: both operands and destination are <= 64 bits (non-bitfield),
+        // so the exact mathematical result fits in 128 bits (`u128` for
+        // all-unsigned add/mul, `i128` otherwise).
+        let dst_typ = match (store_to, dest) {
+            (Some((_, t)), _) => t,
+            (None, CheckedDest::TypeOf { expr, .. }) => self.expr_type(expr),
+            (None, CheckedDest::Store(_)) => unreachable!(),
+        };
+        let all_unsigned =
+            self.types.is_unsigned(a_typ) && self.types.is_unsigned(b_typ) && dst_unsigned;
         let subtracting = matches!(op, crate::parse::ast::CheckedOp::Sub);
         let wide = if all_unsigned && !subtracting {
             self.types.uint128_id
         } else {
             self.types.int128_id
         };
-
-        let av = self.linearize_expr(a);
-        let bv = self.linearize_expr(b);
-        // Evaluated either way. For the storing forms this is the address to
-        // write through; for the `_p` forms the value is discarded, but gcc
-        // still evaluates the argument -- `__builtin_add_overflow_p(1, 1, i++)`
-        // increments `i` -- and a side effect that happens under gcc and not
-        // here is exactly the kind of difference that goes unnoticed until it
-        // changes a result.
-        let addr = self.linearize_expr(res);
 
         let aw = self.emit_convert(av, a_typ, wide);
         let bw = self.emit_convert(bv, b_typ, wide);
@@ -7176,74 +7402,11 @@ impl<'a> Linearizer<'a> {
             crate::parse::ast::CheckedOp::Sub => BinaryOp::Sub,
             crate::parse::ast::CheckedOp::Mul => BinaryOp::Mul,
         };
-        if self.types.value_bits(dst_typ) >= Bits::new(128) {
-            // A 128-bit destination has no wider type to compute in,
-            // so "did narrowing lose anything" would compare a value
-            // to itself -- `linearize_checked_arith_wide` below
-            // examines the result directly instead. Where the
-            // computation in `wide` is nevertheless exact, the check
-            // becomes "is the exact value representable at all". The
-            // two differ for a negative operand with an unsigned
-            // destination: `__builtin_add_overflow(-1, 5u, &u128)` is
-            // 4, not 2^128-1 + 5.
-            //
-            // Exactness is not "narrower than the destination":
-            // `(u64)-1 * (u64)-1` is just under 2^128, which fits
-            // `unsigned __int128` but *not* `__int128`, so the exact
-            // computation would itself wrap. Count magnitude bits --
-            // `w` for an unsigned operand, `w-1` for a signed one --
-            // and require the result to fit `wide`.
-            let magnitude_bits = |t: TypeId| {
-                let w = self.types.value_bits(t).get();
-                if self.types.is_unsigned(t) {
-                    w
-                } else {
-                    w - 1
-                }
-            };
-            let (ma, mb) = (magnitude_bits(a_typ), magnitude_bits(b_typ));
-            let room = if self.types.is_unsigned(wide) {
-                128
-            } else {
-                127
-            };
-            let exact_fits = match op {
-                crate::parse::ast::CheckedOp::Mul => ma + mb <= room,
-                // A sum or difference needs one bit more than the wider
-                // operand, i.e. `ma.max(mb) + 1 <= room`.
-                _ => ma.max(mb) < room,
-            };
-            if self.types.value_bits(a_typ) < Bits::new(128)
-                && self.types.value_bits(b_typ) < Bits::new(128)
-                && exact_fits
-            {
-                let exact = self.emit_binary(bin, aw, bw, wide, wide);
-                let dst_size = self.types.value_bits(dst_typ);
-                let narrowed = self.emit_convert(exact, wide, dst_typ);
-                if store {
-                    self.emit(Instruction::store(narrowed, addr, 0, dst_typ, dst_size));
-                }
-                // `wide` is unsigned only when the destination is too,
-                // so the two agree except when a signed exact value has
-                // to land in an unsigned destination -- where the
-                // negatives are precisely the unrepresentable ones.
-                return if wide == dst_typ {
-                    self.emit_const(0, self.types.int_id)
-                } else {
-                    let zero = self.emit_const(0, wide);
-                    self.emit_binary(BinaryOp::Lt, exact, zero, self.types.int_id, wide)
-                };
-            }
-            let a128 = self.emit_convert(av, a_typ, dst_typ);
-            let b128 = self.emit_convert(bv, b_typ, dst_typ);
-            return self.linearize_checked_arith_wide(*op, a128, b128, addr, dst_typ);
-        }
-
         let exact = self.emit_binary(bin, aw, bw, wide, wide);
 
         let narrowed = self.emit_convert(exact, wide, dst_typ);
         let dst_size = self.types.value_bits(dst_typ);
-        if store {
+        if let Some((addr, _)) = store_to {
             self.emit(Instruction::store(narrowed, addr, 0, dst_typ, dst_size));
         }
 
@@ -7550,13 +7713,9 @@ impl<'a> Linearizer<'a> {
             // Signedness of the wide type follows the operands: a product of
             // two 64-bit unsigned values can exceed the signed 128-bit range,
             // so all-unsigned operands compute unsigned.
-            ExprKind::CheckedArith {
-                op,
-                a,
-                b,
-                res,
-                store,
-            } => self.linearize_checked_arith(op, a, b, res, *store),
+            ExprKind::CheckedArith { op, a, b, dest } => {
+                self.linearize_checked_arith(op, a, b, dest)
+            }
 
             ExprKind::IntLit(val) => {
                 let typ = self.expr_type(expr);
@@ -7847,6 +8006,8 @@ impl<'a> Linearizer<'a> {
 pub struct LinearizeOptions {
     /// `-g`.
     pub debug: bool,
+    /// Keep user locals/parameters homed on the stack (`-g -O0`).
+    pub keep_debug_locals: bool,
     /// `-ftrapping-math`, the default; see [`Linearizer::trapping_math`].
     pub trapping_math: bool,
     /// `-frounding-math`; see [`Linearizer::fp_rounding`].
@@ -7861,6 +8022,7 @@ impl Default for LinearizeOptions {
     fn default() -> Self {
         Self {
             debug: false,
+            keep_debug_locals: false,
             trapping_math: true,
             fp_rounding: Default::default(),
             exceptions: false,
@@ -7878,6 +8040,7 @@ pub fn linearize(
     opts: LinearizeOptions,
 ) -> Module {
     let mut linearizer = Linearizer::new(symbols, types, strings, target);
+    linearizer.keep_debug_locals = opts.keep_debug_locals;
     linearizer.trapping_math = opts.trapping_math;
     linearizer.fp_rounding = opts.fp_rounding;
     linearizer.exceptions = opts.exceptions;

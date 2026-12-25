@@ -1250,11 +1250,8 @@ fn test_cast_signed_int() {
     let (expr, types, _strings, _symbols) = parse_expr("(signed int)x").unwrap();
     match expr.kind {
         ExprKind::Cast { cast_type, .. } => {
-            assert_eq!(types.kind(cast_type), TypeKind::Int);
-            assert!(types
-                .get(cast_type)
-                .modifiers
-                .contains(TypeModifiers::SIGNED));
+            assert_eq!(cast_type, types.int_id);
+            assert!(!types.is_unsigned(cast_type));
         }
         _ => panic!("Expected Cast"),
     }
@@ -1959,7 +1956,13 @@ fn test_pointer_decl() {
 fn test_array_decl() {
     let (decl, types, _strings, _symbols) = parse_decl("int arr[10];").unwrap();
     assert_eq!(types.kind(decl.declarators[0].typ), TypeKind::Array);
-    assert_eq!(types.get(decl.declarators[0].typ).extent.known(), Some(10));
+    assert_eq!(
+        types
+            .array_extent(decl.declarators[0].typ)
+            .known()
+            .map(|n| n.get()),
+        Some(10)
+    );
 }
 
 #[test]
@@ -1994,14 +1997,10 @@ fn test_extern_pointer_storage_class_is_not_its_type() {
     let (decl, types, _strings, _symbols) = parse_decl("extern int *p;").unwrap();
     let d = &decl.declarators[0];
     assert_eq!(types.kind(d.typ), TypeKind::Pointer);
-    assert!(d.storage_class.contains(TypeModifiers::EXTERN));
-    assert!(!types
-        .modifiers(d.typ)
-        .intersects(crate::types::Type::DECL_SPECIFIERS));
+    assert!(d.storage_class.contains(crate::types::StorageClass::EXTERN));
+    assert!(types.modifiers(d.typ).is_empty());
     let pointee = types.base_type(d.typ).expect("pointee");
-    assert!(!types
-        .modifiers(pointee)
-        .intersects(crate::types::Type::DECL_SPECIFIERS));
+    assert!(types.modifiers(pointee).is_empty());
 }
 
 /// An object of static storage duration is declared with its storage class
@@ -2012,32 +2011,22 @@ fn test_static_pointer_storage_class_is_not_its_type() {
     let (decl, types, _strings, _symbols) = parse_decl("static int *p;").unwrap();
     let d = &decl.declarators[0];
     assert_eq!(types.kind(d.typ), TypeKind::Pointer);
-    assert!(d.storage_class.contains(TypeModifiers::STATIC));
-    assert!(!types
-        .modifiers(d.typ)
-        .intersects(crate::types::Type::DECL_SPECIFIERS));
+    assert!(d.storage_class.contains(crate::types::StorageClass::STATIC));
+    assert!(types.modifiers(d.typ).is_empty());
     let pointee = types.base_type(d.typ).expect("pointee");
-    assert!(!types
-        .modifiers(pointee)
-        .intersects(crate::types::Type::DECL_SPECIFIERS));
+    assert!(types.modifiers(pointee).is_empty());
 }
 
 #[test]
-fn test_typedef_array_modifier_propagation() {
-    let (decl, types, _strings, _symbols) = parse_decl("typedef int arr[10];").unwrap();
-    let arr_typ = decl.declarators[0].typ;
-
-    // Verify it's an array type
-    assert_eq!(types.kind(arr_typ), TypeKind::Array);
-
-    // Verify TYPEDEF modifier is on the array type
-    assert!(
-        types
-            .get(arr_typ)
-            .modifiers
-            .contains(TypeModifiers::TYPEDEF),
-        "TYPEDEF modifier should propagate to array type"
-    );
+fn test_typedef_array_storage_class_not_on_type() {
+    let (decl, types, _strings, symbols) = parse_decl("typedef int arr[10];").unwrap();
+    let d = &decl.declarators[0];
+    assert_eq!(types.kind(d.typ), TypeKind::Array);
+    assert!(d
+        .storage_class
+        .contains(crate::types::StorageClass::TYPEDEF));
+    assert!(symbols.get(d.symbol).is_typedef());
+    assert!(types.modifiers(d.typ).is_empty());
 }
 
 // Function parsing tests
@@ -2298,11 +2287,11 @@ fn test_typedef_basic() {
                 symbols.get(decl.declarators[0].symbol).name,
                 "myint",
             );
-            // The type includes the TYPEDEF modifier
-            assert!(types
-                .get(decl.declarators[0].typ)
-                .modifiers
-                .contains(TypeModifiers::TYPEDEF));
+            assert!(decl.declarators[0]
+                .storage_class
+                .contains(crate::types::StorageClass::TYPEDEF));
+            assert!(symbols.get(decl.declarators[0].symbol).is_typedef());
+            assert!(types.modifiers(decl.declarators[0].typ).is_empty());
         }
         _ => panic!("Expected Declaration"),
     }
@@ -3553,12 +3542,18 @@ fn test_bitfield_basic() {
                 assert_eq!(composite.members.len(), 2);
                 // First bitfield
                 check_name(&strings, composite.members[0].name, "a");
-                assert_eq!(composite.members[0].bit_width, Some(4));
-                assert_eq!(composite.members[0].bit_offset, Some(0));
+                assert_eq!(composite.members[0].bit_width(), Some(4));
+                assert_eq!(
+                    composite.members[0].bitfield().map(|bf| bf.bit_offset),
+                    Some(0)
+                );
                 // Second bitfield
                 check_name(&strings, composite.members[1].name, "b");
-                assert_eq!(composite.members[1].bit_width, Some(4));
-                assert_eq!(composite.members[1].bit_offset, Some(4));
+                assert_eq!(composite.members[1].bit_width(), Some(4));
+                assert_eq!(
+                    composite.members[1].bitfield().map(|bf| bf.bit_offset),
+                    Some(4)
+                );
             }
         }
         _ => panic!("Expected Declaration"),
@@ -3579,13 +3574,13 @@ fn test_bitfield_unnamed() {
                 assert_eq!(composite.members.len(), 3);
                 // First named bitfield
                 check_name(&strings, composite.members[0].name, "a");
-                assert_eq!(composite.members[0].bit_width, Some(4));
+                assert_eq!(composite.members[0].bit_width(), Some(4));
                 // Unnamed padding bitfield
                 check_name(&strings, composite.members[1].name, "");
-                assert_eq!(composite.members[1].bit_width, Some(4));
+                assert_eq!(composite.members[1].bit_width(), Some(4));
                 // Second named bitfield
                 check_name(&strings, composite.members[2].name, "b");
-                assert_eq!(composite.members[2].bit_width, Some(8));
+                assert_eq!(composite.members[2].bit_width(), Some(8));
             }
         }
         _ => panic!("Expected Declaration"),
@@ -3606,9 +3601,12 @@ fn test_bitfield_zero_width() {
                 assert_eq!(composite.members.len(), 3);
                 // After zero-width bitfield, b should start at new storage unit
                 check_name(&strings, composite.members[2].name, "b");
-                assert_eq!(composite.members[2].bit_width, Some(4));
+                assert_eq!(composite.members[2].bit_width(), Some(4));
                 // b should be at offset 0 within its storage unit
-                assert_eq!(composite.members[2].bit_offset, Some(0));
+                assert_eq!(
+                    composite.members[2].bitfield().map(|bf| bf.bit_offset),
+                    Some(0)
+                );
                 // b's byte offset should be different from a's
                 assert!(composite.members[2].offset > composite.members[0].offset);
             }
@@ -3630,13 +3628,13 @@ fn test_bitfield_mixed_with_regular() {
                 assert_eq!(composite.members.len(), 3);
                 // x is regular member
                 check_name(&strings, composite.members[0].name, "x");
-                assert!(composite.members[0].bit_width.is_none());
+                assert!(!composite.members[0].is_bitfield());
                 // bits is a bitfield
                 check_name(&strings, composite.members[1].name, "bits");
-                assert_eq!(composite.members[1].bit_width, Some(8));
+                assert_eq!(composite.members[1].bit_width(), Some(8));
                 // y is regular member
                 check_name(&strings, composite.members[2].name, "y");
-                assert!(composite.members[2].bit_width.is_none());
+                assert!(!composite.members[2].is_bitfield());
             }
         }
         _ => panic!("Expected Declaration"),
@@ -4232,10 +4230,10 @@ fn test_inline_function() {
     assert_eq!(tu.items.len(), 1);
     match &tu.items[0] {
         ExternalDecl::FunctionDef(func) => {
-            // The INLINE modifier is stored on the return type
-            assert!(types
-                .modifiers(func.return_type)
-                .contains(TypeModifiers::INLINE));
+            assert!(func
+                .storage_class
+                .contains(crate::types::StorageClass::INLINE));
+            assert!(types.modifiers(func.return_type).is_empty());
         }
         _ => panic!("Expected FunctionDef"),
     }
@@ -4579,7 +4577,7 @@ fn test_incomplete_array_string_literal_size() {
         let typ = decl.declarators[0].typ;
         assert_eq!(types.kind(typ), TypeKind::Array);
         assert_eq!(
-            types.get(typ).extent.known(),
+            types.array_extent(typ).known().map(|n| n.get()),
             Some(4),
             "Array size should be 4 (3 chars + null terminator)"
         );
@@ -4597,7 +4595,7 @@ fn test_incomplete_array_empty_string() {
         let typ = decl.declarators[0].typ;
         assert_eq!(types.kind(typ), TypeKind::Array);
         assert_eq!(
-            types.get(typ).extent.known(),
+            types.array_extent(typ).known().map(|n| n.get()),
             Some(1),
             "Array size should be 1 (just null terminator)"
         );
@@ -4614,7 +4612,7 @@ fn test_incomplete_array_designator_size() {
         let typ = decl.declarators[0].typ;
         assert_eq!(types.kind(typ), TypeKind::Array);
         assert_eq!(
-            types.get(typ).extent.known(),
+            types.array_extent(typ).known().map(|n| n.get()),
             Some(11),
             "Array size should be 11 for {{[10] = 1}}"
         );
@@ -4631,7 +4629,7 @@ fn test_incomplete_array_designator_sequence_size() {
         let typ = decl.declarators[0].typ;
         assert_eq!(types.kind(typ), TypeKind::Array);
         assert_eq!(
-            types.get(typ).extent.known(),
+            types.array_extent(typ).known().map(|n| n.get()),
             Some(7),
             "Array size should be 7 for {{1,2,[5]=5,6}}"
         );
@@ -4676,7 +4674,7 @@ fn test_typeof_pointer() {
     if let ExternalDecl::Declaration(decl) = &tu.items[0] {
         let typ = decl.declarators[0].typ;
         assert_eq!(types.kind(typ), TypeKind::Pointer);
-        let pointee = types.get(typ).base.unwrap();
+        let pointee = types.base_type(typ).unwrap();
         assert_eq!(types.kind(pointee), TypeKind::Int);
     } else {
         panic!("Expected Declaration");
@@ -4756,10 +4754,10 @@ fn test_wide_string_literal_basic() {
     // C11 6.4.5: "wide string literal has type wchar_t[N]"
     let typ = expr.typ.unwrap();
     assert_eq!(types.kind(typ), TypeKind::Array);
-    let elem_type = types.get(typ).base.unwrap();
+    let elem_type = types.base_type(typ).unwrap();
     assert_eq!(elem_type, types.wchar_id);
     // Array size should be 6 (5 chars + null terminator)
-    assert_eq!(types.array_extent(typ).known(), Some(6));
+    assert_eq!(types.array_extent(typ).known().map(|n| n.get()), Some(6));
 }
 
 #[test]
@@ -4784,7 +4782,7 @@ fn test_wide_string_array_size_inference() {
         let typ = decl.declarators[0].typ;
         assert_eq!(types.kind(typ), TypeKind::Array);
         assert_eq!(
-            types.get(typ).extent.known(),
+            types.array_extent(typ).known().map(|n| n.get()),
             Some(4),
             "Wide string array size should be 4 (3 chars + null terminator)"
         );
@@ -4806,7 +4804,7 @@ fn test_function_param_adjusted_to_pointer() {
         assert_eq!(types.kind(func_typ), TypeKind::Function);
 
         // Get function parameters
-        if let Some(params) = &types.get(func_typ).params {
+        if let Some(params) = types.fn_type(func_typ).and_then(|f| f.params.as_ref()) {
             assert_eq!(params.len(), 1);
             let param_typ = params[0];
             // The parameter should be a pointer to function, not function itself
@@ -4816,7 +4814,7 @@ fn test_function_param_adjusted_to_pointer() {
                 "Function parameter should be adjusted to pointer"
             );
             // The pointee should be a function type
-            let pointee = types.get(param_typ).base.unwrap();
+            let pointee = types.base_type(param_typ).unwrap();
             assert_eq!(types.kind(pointee), TypeKind::Function);
         } else {
             panic!("Expected function type with params");
@@ -4835,7 +4833,7 @@ fn test_function_param_array_adjusted_to_pointer() {
         let func_typ = decl.declarators[0].typ;
         assert_eq!(types.kind(func_typ), TypeKind::Function);
 
-        if let Some(params) = &types.get(func_typ).params {
+        if let Some(params) = types.fn_type(func_typ).and_then(|f| f.params.as_ref()) {
             let param_typ = params[0];
             assert_eq!(
                 types.kind(param_typ),
@@ -4938,7 +4936,7 @@ fn test_atomic_pointer_to_atomic() {
     let typ = decl.declarators[0].typ;
     assert_eq!(types.kind(typ), TypeKind::Pointer);
     // The base type should be atomic int
-    let base = types.get(typ).base.unwrap();
+    let base = types.base_type(typ).unwrap();
     assert_eq!(types.kind(base), TypeKind::Int);
     assert!(types.get(base).modifiers.contains(TypeModifiers::ATOMIC));
 }
@@ -7579,7 +7577,7 @@ fn test_library_builtin_pointer_returns() {
             types.kind(typ)
         );
         assert_eq!(
-            types.kind(types.get(typ).base.unwrap()),
+            types.kind(types.base_type(typ).unwrap()),
             base,
             "{call} points at the wrong type"
         );
@@ -7626,7 +7624,7 @@ fn test_library_builtin_printf_family_fixed_arity() {
             panic!("{call} did not lower to a call");
         };
         let ftyp = func.typ.unwrap();
-        let info = types.get(ftyp);
+        let info = types.fn_type(ftyp).expect("function type");
         assert!(info.variadic, "{call} must be variadic");
         assert_eq!(
             info.params.as_ref().map(|p| p.len()),
@@ -7709,7 +7707,7 @@ fn test_imaginary_is_diagnosed_and_recovers_as_complex() {
         );
         let typ = d.declarators[0].typ;
         assert!(
-            types.modifiers(typ).contains(TypeModifiers::COMPLEX),
+            types.is_complex(typ),
             "{decl}: did not recover as a complex type"
         );
     }
@@ -8728,8 +8726,8 @@ fn test_undeclared_known_builtin_gets_the_library_prototype() {
     let ExprKind::Ident(puts) = func.kind else {
         panic!("expected a call by name");
     };
-    let ft = types.get(symbols.get(puts).typ);
-    assert_eq!(ft.base, Some(types.int_id));
+    let ft = types.fn_type(symbols.get(puts).typ).expect("function type");
+    assert_eq!(ft.ret, types.int_id);
     assert_eq!(ft.params.as_deref(), Some(&[types.const_char_ptr_id][..]));
     assert!(!ft.variadic);
 }
@@ -8913,7 +8911,7 @@ fn test_specifiers_may_follow_a_complete_type_specifier() {
     let (decl, _, _, _) = parse_decl("enum E { A } static e;").unwrap();
     assert!(decl.declarators[0]
         .storage_class
-        .contains(TypeModifiers::STATIC));
+        .contains(crate::types::StorageClass::STATIC));
 }
 
 /// A typedef name is a type specifier only where no other type specifier has
@@ -8952,7 +8950,9 @@ fn test_typeof_extent_is_bound_once_per_declaration() {
     let [hidden, a, b] = decl.declarators.as_slice() else {
         panic!("expected the unnamed typedef and two declarators");
     };
-    assert!(hidden.storage_class.contains(TypeModifiers::TYPEDEF));
+    assert!(hidden
+        .storage_class
+        .contains(crate::types::StorageClass::TYPEDEF));
     let [size] = hidden.vla_sizes.as_slice() else {
         panic!("the unnamed typedef carries the one size expression");
     };
@@ -8987,7 +8987,10 @@ fn test_every_declarator_position_binds_the_same_way() {
                 continue;
             }
             assert_eq!(sym.kind, crate::symbol::SymbolKind::Function, "{name}");
-            assert!(types.get(d.typ).noreturn, "{name} must be noreturn");
+            assert!(
+                types.fn_type(d.typ).is_some_and(|f| f.noreturn),
+                "{name} must be noreturn"
+            );
             seen.push(name);
         }
     };
@@ -9031,12 +9034,12 @@ fn test_returns_twice_is_carried_on_the_function_type() {
         };
         for d in &decl.declarators {
             let name = strings.get(symbols.get(d.symbol).name).to_string();
-            let typ = types.get(d.typ);
-            let twice = if typ.kind == crate::types::TypeKind::Pointer {
-                types.get(typ.base.unwrap()).returns_twice
+            let fn_id = if types.kind(d.typ) == crate::types::TypeKind::Pointer {
+                types.base_type(d.typ).unwrap()
             } else {
-                typ.returns_twice
+                d.typ
             };
+            let twice = types.fn_type(fn_id).is_some_and(|f| f.returns_twice);
             seen.push((name, twice));
         }
     }
@@ -9073,8 +9076,14 @@ fn test_later_declarators_align_and_complete() {
     };
     assert_eq!(types.get(find("B")).explicit_align, Some(16));
     assert_eq!(types.get(find("A")).explicit_align, None);
-    assert_eq!(types.get(find("p")).extent.known(), Some(4));
-    assert_eq!(types.get(find("q")).extent.known(), Some(5));
+    assert_eq!(
+        types.array_extent(find("p")).known().map(|n| n.get()),
+        Some(4)
+    );
+    assert_eq!(
+        types.array_extent(find("q")).known().map(|n| n.get()),
+        Some(5)
+    );
 }
 
 /// `ms_abi` belongs to the function *type*, as gcc has it: a definition, a
@@ -9123,7 +9132,10 @@ fn test_calling_convention_is_part_of_the_function_type() {
     }
     let returned = types.base_type(find("ret_ms")).unwrap();
     assert_eq!(conv(returned), C, "ret_ms returns a System V pointer");
-    let take = types.get(find("take")).params.clone().unwrap();
+    let take = types
+        .fn_type(find("take"))
+        .and_then(|f| f.params.clone())
+        .unwrap();
     assert_eq!(conv(take[0]), Win64, "parameter");
     assert_eq!(conv(find("take")), C);
     // A definition is compiled under its type's convention.
@@ -9140,12 +9152,12 @@ fn test_calling_convention_is_part_of_the_function_type() {
     let ms_fn = types.base_type(find("fp")).unwrap();
     let mut types = types;
     let mut sysv = types.get(ms_fn).clone();
-    sysv.conv = C;
+    sysv.fn_type_mut().unwrap().conv = C;
     let sysv_fn = types.intern(sysv);
     assert_ne!(ms_fn, sysv_fn);
     assert!(!types.types_compatible(ms_fn, sysv_fn));
     assert_eq!(
-        types.format_type(types.pointer_to(ms_fn), None),
+        types.format_type(types.pointer_to(ms_fn).unwrap(), None),
         "long (__attribute__((ms_abi)) *)(long)"
     );
 }
@@ -9175,7 +9187,10 @@ fn test_calling_convention_conflicts() {
         .unwrap()
         .typ;
     let func = types.base_type(types.base_type(pp).unwrap()).unwrap();
-    assert_eq!(types.get(func).conv, crate::abi::CallingConv::C);
+    assert_eq!(
+        types.fn_type(func).unwrap().conv,
+        crate::abi::CallingConv::C
+    );
 }
 
 /// `nocf_check` under branch protection is placed as `ms_abi` is: on the
@@ -9210,7 +9225,7 @@ fn test_nocf_check_is_a_function_type_attribute() {
             while types.kind(t) != TypeKind::Function {
                 t = types.base_type(t).unwrap();
             }
-            types.get(t).nocf_check
+            types.fn_type(t).unwrap().nocf_check
         };
         ["f", "p", "q", "r", "pp", "g"].map(func_of)
     };
@@ -9234,7 +9249,11 @@ fn test_calling_convention_attributes_do_not_exist_on_aarch64() {
             .lookup(id, crate::symbol::Namespace::Ordinary)
             .unwrap()
             .typ;
-        assert_eq!(types.get(typ).conv, crate::abi::CallingConv::C, "{name}");
+        assert_eq!(
+            types.fn_type(typ).unwrap().conv,
+            crate::abi::CallingConv::C,
+            "{name}"
+        );
     }
 }
 
@@ -9796,8 +9815,8 @@ fn test_rejected_builtin_calls_are_a_typed_zero() {
     for (stmt, typ) in [
         ("__builtin_isnan(i)", TypeKind::Int),
         ("__builtin_fpclassify(i, 1, 2, 3, 4, d)", TypeKind::Int),
-        ("__builtin_complex(1, 2)", TypeKind::Double),
-        ("__builtin_complex(1.0f, 2.0)", TypeKind::Double),
+        ("__builtin_complex(1, 2)", TypeKind::Complex),
+        ("__builtin_complex(1.0f, 2.0)", TypeKind::Complex),
         ("__builtin_add_overflow(1, 2, &d)", TypeKind::Bool),
         ("__builtin_add_overflow(1, 2, &b)", TypeKind::Bool),
         ("__builtin_mul_overflow_p(1, 2, b)", TypeKind::Bool),
@@ -9903,11 +9922,11 @@ struct OperandTypes {
 }
 
 fn operand_types() -> OperandTypes {
-    use crate::types::{CompositeType, Type};
+    use crate::types::{RecordDef, Type};
     let mut types = TypeTable::new(&Target::host());
-    let structure = types.intern(Type::struct_type(CompositeType::incomplete(None)));
-    let union = types.intern(Type::union_type(CompositeType::incomplete(None)));
-    let complex_int = types.make_complex(types.int_id);
+    let structure = types.intern_struct(RecordDef::incomplete(None));
+    let union = types.intern_union(RecordDef::incomplete(None));
+    let complex_int = types.make_complex(types.int_id).unwrap();
     let long_ptr = types.intern(Type::pointer(types.long_id));
     let function = types.intern(Type::function(types.int_id, vec![], false, false));
     let fn_ptr = types.intern(Type::pointer(function));
@@ -10093,7 +10112,10 @@ fn binary_operand_verdicts_qualified_arrays() {
     let (char_id, int_id, long_id) = (ty.char_id, ty.int_id, ty.long_id);
     let mut ptr_to_array = |elem: TypeId, n: usize, quals: TypeModifiers| {
         let elem = ty.qualified_with(elem, quals);
-        let array = ty.intern(Type::array_of(elem, ArrayExtent::Known(n)));
+        let array = ty.intern(Type::array_of(
+            elem,
+            ArrayExtent::Known(crate::units::ElemCount::from_usize(n)),
+        ));
         Operand {
             typ: ty.intern(Type::pointer(array)),
             null_constant: false,
@@ -10171,9 +10193,9 @@ fn test_array_suffix_derivation_order() {
 
     let (decl, types, _, _) = parse_decl("int (a[2])[3];").unwrap();
     let typ = decl.declarators[0].typ;
-    assert_eq!(types.get(typ).extent.known(), Some(2));
+    assert_eq!(types.array_extent(typ).known().map(|n| n.get()), Some(2));
     let elem = types.base_type(typ).unwrap();
-    assert_eq!(types.get(elem).extent.known(), Some(3));
+    assert_eq!(types.array_extent(elem).known().map(|n| n.get()), Some(3));
     assert_eq!(types.kind(types.base_type(elem).unwrap()), TypeKind::Int);
 }
 
@@ -10394,7 +10416,17 @@ int check(struct S s, int c) {
     _Static_assert(_Generic(c ? s.ul31 : 1, int: 1, default: 0), "ul31");
     _Static_assert(_Generic(c ? s.ul32 : 1, unsigned int: 1, default: 0), "ul32");
     _Static_assert(_Generic(c ? s.ull31 : 1, int: 1, default: 0), "ull31");
-    _Static_assert(_Generic(c ? s.ull33 : 1, unsigned long long: 1, default: 0), "ull33");
+    // GCC / C17 6.7.2.1p10: a wide bit-field keeps its own precision type
+    // (neither promoted to int/unsigned int nor equal to 64-bit unsigned long
+    // long), and widens to unsigned long long when combined with a 64-bit operand.
+    _Static_assert(
+        _Generic(c ? s.ull33 : 1, int: 0, unsigned int: 0, unsigned long long: 0, default: 1),
+        "ull33 keeps 33-bit precision"
+    );
+    _Static_assert(
+        _Generic(c ? s.ull33 : 1ULL, unsigned long long: 1, default: 0),
+        "ull33 + 1ULL widens to unsigned long long"
+    );
     _Static_assert(_Generic(s.u31 ?: 1, int: 1, default: 0), "elvis u31");
     return 0;
 }
@@ -10598,10 +10630,118 @@ fn test_parser_nesting_depth_limit_reports_error_cleanly() {
                 "unexpected error: {}",
                 err.message
             );
+            // Nested compound blocks, prefix chains, and nested calls are all
+            // bounded cleanly by the nesting guard too (PARSER-5).
+            let deep_blocks = format!("void f(void) {}{}", "{".repeat(depth), "}".repeat(depth));
+            let Err(err) = parse_tu(&deep_blocks) else {
+                panic!("expected nesting depth error on blocks");
+            };
+            assert!(
+                err.message.contains("nesting depth limit exceeded"),
+                "unexpected block error: {}",
+                err.message
+            );
+            let deep_not = format!("int f(int x) {{ return {}x; }}", "!".repeat(depth));
+            let Err(err) = parse_tu(&deep_not) else {
+                panic!("expected nesting depth error on prefix chain");
+            };
+            assert!(
+                err.message.contains("nesting depth limit exceeded"),
+                "unexpected prefix error: {}",
+                err.message
+            );
+            // Right-recursive assignment, ternary, elvis, typeof, nested
+            // structs, and nested abstract parameter lists must all hit the
+            // nesting depth guard cleanly (PARSER-5).
+            let deep_assign = format!("void f(int a) {{ {}1; }}", "a = ".repeat(depth));
+            let Err(err) = parse_tu(&deep_assign) else {
+                panic!("expected nesting depth error on assignment chain");
+            };
+            assert!(
+                err.message.contains("nesting depth limit exceeded"),
+                "unexpected assign error: {}",
+                err.message
+            );
+            let deep_ternary = format!("int f(int a) {{ return {}0; }}", "a ? 1 : ".repeat(depth));
+            let Err(err) = parse_tu(&deep_ternary) else {
+                panic!("expected nesting depth error on ternary chain");
+            };
+            assert!(
+                err.message.contains("nesting depth limit exceeded"),
+                "unexpected ternary error: {}",
+                err.message
+            );
+            let deep_elvis = format!("int f(int a) {{ return {}0; }}", "a ?: ".repeat(depth));
+            let Err(err) = parse_tu(&deep_elvis) else {
+                panic!("expected nesting depth error on elvis chain");
+            };
+            assert!(
+                err.message.contains("nesting depth limit exceeded"),
+                "unexpected elvis error: {}",
+                err.message
+            );
+            let deep_typeof = format!("{}int{} x;", "__typeof__(".repeat(depth), ")".repeat(depth));
+            // `try_parse_type_name` recovers via `diag::error` + resync rather
+            // than aborting the TU, so check that it diagnoses the depth error
+            // without overflowing the stack.
+            let before = crate::diag::error_count();
+            let _ = parse_tu(&deep_typeof);
+            assert!(
+                crate::diag::error_count() > before,
+                "expected nesting depth diagnostic on typeof chain"
+            );
+            let deep_struct = format!(
+                "{}int x;{} s;",
+                "struct { ".repeat(depth),
+                " } a;".repeat(depth)
+            );
+            let Err(err) = parse_tu(&deep_struct) else {
+                panic!("expected nesting depth error on nested structs");
+            };
+            assert!(
+                err.message.contains("nesting depth limit exceeded"),
+                "unexpected struct error: {}",
+                err.message
+            );
+            let deep_params = format!(
+                "void f({}void{});",
+                "void (".repeat(depth),
+                ")".repeat(depth)
+            );
+            let Err(err) = parse_tu(&deep_params) else {
+                panic!("expected nesting depth error on nested parameter lists");
+            };
+            assert!(
+                err.message.contains("nesting depth limit exceeded"),
+                "unexpected params error: {}",
+                err.message
+            );
         })
         .unwrap()
         .join()
         .unwrap();
+}
+
+/// Syntax errors describe tokens in plain English rather than Rust `Debug`
+/// output (`Number("2")`, `StreamEnd`, `None`) (PARSER-14).
+#[test]
+fn test_syntax_errors_use_human_token_descriptions() {
+    let Err(err1) = parse_tu("int x = 1 2;") else {
+        panic!("expected syntax error");
+    };
+    assert!(
+        err1.message.contains("numeric constant") && !err1.message.contains("Number("),
+        "unexpected error: {}",
+        err1.message
+    );
+    let Err(err2) = parse_tu("int f(void) { return ") else {
+        panic!("expected syntax error");
+    };
+    assert!(
+        err2.message.contains("end of input") && !err2.message.contains("StreamEnd"),
+        "unexpected error: {}",
+        err2.message
+    );
 }
 
 #[test]
@@ -10743,7 +10883,7 @@ void f(struct E e, unsigned long long off, struct B b) {
 }
 "#;
     let before = crate::diag::error_count();
-    let (tu, _, _, _) = parse_tu(src).unwrap();
+    let (tu, types, _, _) = parse_tu(src).unwrap();
     assert_eq!(crate::diag::error_count(), before);
     let ExternalDecl::FunctionDef(func) = &tu.items[2] else {
         panic!("expected f");
@@ -10751,7 +10891,7 @@ void f(struct E e, unsigned long long off, struct B b) {
     let Stmt::Block(items) = &func.body else {
         panic!("expected block");
     };
-    // Both `e.addr + off` and `e.pfn + 1.0` must have bitfield_bits == None.
+    // Both `e.addr + off` and `e.pfn + 1.0` must widen off BitfieldInt.
     for item in items.iter().take(2) {
         if let BlockItem::Statement(stmt) = item {
             if let Stmt::Expr(Expr {
@@ -10760,8 +10900,9 @@ void f(struct E e, unsigned long long off, struct B b) {
             }) = stmt.as_ref()
             {
                 assert_eq!(
-                    expr.bitfield_bits, None,
-                    "wide/float operand must not leave bitfield_bits narrowing: {expr:?}"
+                    expr.typ.and_then(|t| types.bitfield_precision(t)),
+                    None,
+                    "wide/float operand must not leave bitfield_precision narrowing: {expr:?}"
                 );
             }
         }
@@ -10783,5 +10924,70 @@ fn test_long_constant_sum_parses_linearly() {
         start.elapsed().as_secs_f64() < 2.0,
         "5000-term constant sum took {:?}",
         start.elapsed()
+    );
+}
+
+#[test]
+fn test_wide_bitfield_constexpr_switch_and_vector_checks() {
+    // HIGH-3: constexpr folds BitfieldInt at its declared bit precision.
+    let src_const = r#"
+struct S { unsigned long long u40 : 40; };
+extern struct S s;
+_Static_assert((0 ? s.u40 : -1) == 0xffffffffffULL, "ternary -1 narrows to 40 bits");
+_Static_assert(-(0 ? s.u40 : 1) == 0xffffffffffULL, "unary - narrows to 40 bits");
+"#;
+    let before = crate::diag::error_count();
+    parse_tu(src_const).unwrap();
+    assert_eq!(crate::diag::error_count(), before);
+
+    // HIGH-2: switch case conversion narrows to wide bit-field precision,
+    // diagnosing duplicate cases that collide modulo 2^40.
+    let src_switch_dup = r#"
+struct S { unsigned long long u40 : 40; };
+int f(struct S s) {
+    switch (s.u40) {
+        case -1: return 1;
+        case 0xffffffffffULL: return 2;
+        default: return 0;
+    }
+}
+"#;
+    let before = crate::diag::error_count();
+    let (tu, types, strings, symbols) = parse_tu(src_switch_dup).unwrap();
+    crate::parse::stmt_check::check_translation_unit(
+        &tu,
+        &symbols,
+        &types,
+        &strings,
+        crate::float::FpRounding::ToNearest,
+    );
+    assert!(
+        crate::diag::error_count() > before,
+        "case -1 and case 0xffffffffffULL must collide in switch(s.u40)"
+    );
+
+    // MEDIUM-1: vector initializer list type-checks every positional element.
+    let src_vec_init = r#"
+typedef int v4 __attribute__((vector_size(16)));
+struct S { int a; };
+v4 f(struct S s) { v4 x = { s, 2, 3, 4 }; return x; }
+"#;
+    let before = crate::diag::error_count();
+    let _ = parse_tu(src_vec_init);
+    assert!(
+        crate::diag::error_count() > before,
+        "incompatible struct in vector initializer must error"
+    );
+
+    // MEDIUM-2: &v[0] on a register vector variable is rejected.
+    let src_reg_vec = r#"
+typedef int v4 __attribute__((vector_size(16)));
+int *f(void) { register v4 v = {1,2,3,4}; return &v[0]; }
+"#;
+    let before = crate::diag::error_count();
+    let _ = parse_tu(src_reg_vec);
+    assert!(
+        crate::diag::error_count() > before,
+        "&v[0] on register vector must error"
     );
 }

@@ -755,6 +755,7 @@ pub fn is_builtin(name: &str) -> bool {
 pub fn available_on(name: &str, target: &crate::target::Target) -> bool {
     (crate::arch::has_float128(target) || !needs_float128(name))
         && (crate::arch::has_float64x(target) || !name.ends_with("f64x"))
+        && (target.os == crate::target::Os::MacOS || name != "__builtin___memccpy_chk")
         && crate::kw::spelling_exists_on(name, target.arch)
 }
 

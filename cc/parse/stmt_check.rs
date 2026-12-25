@@ -989,7 +989,7 @@ impl CaseConv {
     }
 
     pub(crate) fn of(types: &TypeTable, typ: TypeId) -> Self {
-        Self::new(types.value_bits(typ).get(), types.is_unsigned(typ))
+        Self::new(types.effective_integer_bits(typ), types.is_unsigned(typ))
     }
 
     pub(crate) fn unsigned(self) -> bool {

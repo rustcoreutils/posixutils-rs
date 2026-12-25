@@ -455,6 +455,81 @@ impl FloatVal {
         ((v.neg as u128) << (exp_bits + stored_bits)) | (biased << stored_bits) | sig
     }
 
+    /// Decode a raw target bit pattern in `fmt` (right-aligned in `bits`), the
+    /// exact inverse of [`to_bits`](Self::to_bits).
+    ///
+    /// Preserves sign, subnormals, infinities, and NaN quiet/signalling bits
+    /// and payloads across every supported format (`Binary16`, `Binary32`,
+    /// `Binary64`, `X87Extended`, `Binary128`) without touching host floats.
+    pub fn from_bits(fmt: FpFormat, bits: u128) -> Self {
+        let p = fmt.precision();
+        let stored_bits = fmt.stored_significand_bits();
+        let exp_bits = fmt.exponent_bits();
+        let exp_mask = (1u128 << exp_bits) - 1;
+        let sig_mask = (1u128 << stored_bits) - 1;
+
+        let neg = ((bits >> (exp_bits + stored_bits)) & 1) != 0;
+        let biased = (bits >> stored_bits) & exp_mask;
+        let raw_sig = bits & sig_mask;
+
+        if biased == exp_mask {
+            let frac = (raw_sig << (SIG_BITS - p)) & !INTEGER_BIT;
+            return FloatVal {
+                neg,
+                exp: EXP_SPECIAL,
+                sig: INTEGER_BIT | frac,
+            };
+        }
+
+        if biased == 0 {
+            if raw_sig == 0 {
+                return FloatVal {
+                    neg,
+                    exp: 0,
+                    sig: 0,
+                };
+            }
+            return Self::from_parts(neg, raw_sig, fmt.emin() - (p as i32 - 1));
+        }
+
+        let unbiased = biased as i32 - fmt.emax();
+        if stored_bits == p {
+            // x87 80-bit extended stores the integer bit explicitly.
+            if raw_sig == 0 {
+                return FloatVal {
+                    neg,
+                    exp: 0,
+                    sig: 0,
+                };
+            }
+            let shifted = raw_sig << (SIG_BITS - p);
+            let lz = shifted.leading_zeros();
+            Self::from_normalized(neg, shifted << lz, unbiased - lz as i32)
+        } else {
+            let sig = INTEGER_BIT | (raw_sig << (SIG_BITS - p));
+            Self::from_normalized(neg, sig, unbiased)
+        }
+    }
+
+    /// If `self` is a non-zero finite value encodable as an AArch64 `fmov`
+    /// immediate (`±n/16 * 2^r` with `n` in `16..=31` and `r` in `-3..=4`),
+    /// return `Some((neg, n, r))`.
+    pub fn aarch64_fmov_parts(self) -> Option<(bool, u8, i8)> {
+        if self.exp == EXP_SPECIAL || self.sig == 0 {
+            return None;
+        }
+        let (sig, unbiased) = self.aligned();
+        if !(-3..=4).contains(&unbiased) {
+            return None;
+        }
+        let low_mask = (1u128 << (SIG_BITS - 5)) - 1;
+        if (sig & low_mask) != 0 {
+            return None;
+        }
+        let n = (sig >> (SIG_BITS - 5)) as u8;
+        Some((self.neg, n, unbiased as i8))
+    }
+
     /// The 16-byte x87 80-bit image, little-endian, as stored in memory.
     pub fn to_x87_bytes(self) -> [u8; 16] {
         // x86 is little-endian whatever the host is, and `to_le_bytes` says
@@ -1081,7 +1156,7 @@ pub(crate) fn parse_decimal_float_parts(s: &str) -> Result<(u128, i32, bool), ()
 /// different formats across the targets c17 supports, two of which are 128
 /// bits, and folding at the wrong one gives a wrong answer rather than an
 /// imprecise one.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum FpFormat {
     /// IEEE binary16 -- `_Float16`.
     Binary16,
@@ -1093,6 +1168,18 @@ pub enum FpFormat {
     X87Extended,
     /// IEEE binary128 -- `__float128`, and `long double` on Linux aarch64.
     Binary128,
+}
+
+impl fmt::Display for FpFormat {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            FpFormat::Binary16 => write!(f, "f16"),
+            FpFormat::Binary32 => write!(f, "f32"),
+            FpFormat::Binary64 => write!(f, "f64"),
+            FpFormat::X87Extended => write!(f, "f80"),
+            FpFormat::Binary128 => write!(f, "f128"),
+        }
+    }
 }
 
 impl FpFormat {
@@ -4605,6 +4692,44 @@ mod tests {
             assert_eq!(qnan.sqrt(fmt), Some(qnan), "payload and sign kept");
             let snan = FloatVal::nan_with_payload(fmt, 0x15, NanKind::Signalling);
             assert_eq!(snan.sqrt(fmt), None, "raises invalid");
+        }
+    }
+
+    #[test]
+    fn from_bits_round_trips_every_format() {
+        for fmt in [
+            FpFormat::Binary16,
+            FpFormat::Binary32,
+            FpFormat::Binary64,
+            FpFormat::X87Extended,
+            FpFormat::Binary128,
+        ] {
+            let p = fmt.precision();
+            let smallest_subnormal = FloatVal::from_parts(false, 1, fmt.emin() - (p as i32 - 1));
+            let neg_subnormal = FloatVal::from_parts(true, 3, fmt.emin() - (p as i32 - 1));
+            let samples = [
+                FloatVal::ZERO,
+                FloatVal::ZERO.negated(),
+                FloatVal::from_f64(1.0),
+                FloatVal::from_f64(-1.5),
+                FloatVal::from_f64(42.25),
+                smallest_subnormal,
+                neg_subnormal,
+                FloatVal::infinity(false),
+                FloatVal::infinity(true),
+                FloatVal::nan_with_payload(fmt, 0x15, NanKind::Quiet),
+                FloatVal::nan_with_payload(fmt, 0x15, NanKind::Quiet).negated(),
+                FloatVal::nan_with_payload(fmt, 0x2a, NanKind::Signalling),
+            ];
+            for val in samples {
+                let bits = val.to_bits(fmt);
+                let decoded = FloatVal::from_bits(fmt, bits);
+                assert_eq!(
+                    decoded.to_bits(fmt),
+                    bits,
+                    "round-trip mismatch for {fmt:?}: bits={bits:#x}"
+                );
+            }
         }
     }
 }

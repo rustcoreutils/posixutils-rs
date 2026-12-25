@@ -32,7 +32,7 @@ use crate::abi::{
     Abi, ArgClass, RegClass, Win64Abi, WIN64_POSITION_BYTES, WIN64_REG_POSITIONS,
     WIN64_SHADOW_BYTES,
 };
-use crate::arch::lir::{Directive, FpSize, OperandSize};
+use crate::arch::lir::{Directive, FpFormat, OperandSize};
 use crate::ir::{Function, Instruction, PseudoId};
 use crate::types::{TypeId, TypeKind, TypeTable};
 use crate::units::{Bits, ByteSize};
@@ -147,7 +147,7 @@ impl X86_64CodeGen {
                     dst: GpOperand::Mem(slot),
                 }),
                 PositionReg::Xmm(x) => self.push_lir(X86Inst::MovFp {
-                    size: FpSize::Double,
+                    size: FpFormat::Binary64,
                     src: XmmOperand::Reg(x),
                     dst: XmmOperand::Mem(slot),
                 }),
@@ -156,28 +156,16 @@ impl X86_64CodeGen {
     }
 
     /// The `%rbp` displacement of the save slot of the `k`th saved XMM
-    /// register: sixteen-byte slots below the pushed general registers, at a
-    /// sixteen-byte aligned address since `%rbp` is one.
+    /// register, owned by `self.frame_layout`.
     fn win64_xmm_slot(&self, k: usize) -> i64 {
-        let gp_pushed = (self.callee_saved_regs.len() as i64 * 8 + 15) & !15;
-        -(gp_pushed + 16 * (k as i64 + 1))
-    }
-
-    /// The bytes the XMM save area adds below the pushed registers,
-    /// including the padding that makes it start sixteen-byte aligned.
-    pub(super) fn win64_xmm_area_bytes(&self) -> i64 {
-        if self.win64_xmm_saves.is_empty() {
-            return 0;
-        }
-        let gp_bytes = self.callee_saved_regs.len() as i64 * 8;
-        ((gp_bytes + 15) & !15) - gp_bytes + 16 * self.win64_xmm_saves.len() as i64
+        self.frame_layout.win64_xmm_slot(k)
     }
 
     /// Reserve the XMM save area and save every register in it, with the
     /// unwind rule for each: whole registers, as Win64 makes all 128 bits
     /// callee-saved.
     pub(super) fn emit_win64_xmm_saves(&mut self) {
-        let area = self.win64_xmm_area_bytes();
+        let area = self.frame_layout.win64_xmm_area;
         if area == 0 {
             return;
         }
@@ -189,7 +177,7 @@ impl X86_64CodeGen {
         for (k, xmm) in self.win64_xmm_saves.clone().into_iter().enumerate() {
             let offset = self.win64_xmm_slot(k);
             self.push_lir(X86Inst::MovFp {
-                size: FpSize::Quad,
+                size: FpFormat::Binary128,
                 src: XmmOperand::Reg(xmm),
                 dst: XmmOperand::Mem(MemAddr::BaseOffset {
                     base: Reg::Rbp,
@@ -209,7 +197,7 @@ impl X86_64CodeGen {
         for (k, xmm) in self.win64_xmm_saves.clone().into_iter().enumerate() {
             let offset = self.win64_xmm_slot(k);
             self.push_lir(X86Inst::MovFp {
-                size: FpSize::Quad,
+                size: FpFormat::Binary128,
                 src: XmmOperand::Mem(MemAddr::BaseOffset {
                     base: Reg::Rbp,
                     offset,
@@ -282,8 +270,8 @@ impl X86_64CodeGen {
         if let Some(func_addr) = insn.extra().indirect_target {
             self.emit_move(func_addr, Reg::R11, Bits::new(64));
         }
-        self.emit_call_instruction(insn, func_name, area as usize);
-        self.cleanup_call_stack(area as usize);
+        self.emit_call_instruction(insn, func_name, area);
+        self.cleanup_call_stack(area);
         self.handle_call_return_value(insn, types);
     }
 
@@ -392,11 +380,11 @@ impl X86_64CodeGen {
             return;
         }
         let class = Win64Abi::new().classify_return(typ, types);
-        if types.is_plain_int128(typ) {
+        if types.kind(typ) == TypeKind::Int128 {
             let loc = self.get_location(src);
             let addr = self.int128_lo_mem_loc(&loc);
             self.push_lir(X86Inst::MovFp {
-                size: FpSize::Quad,
+                size: FpFormat::Binary128,
                 src: XmmOperand::Mem(addr),
                 dst: XmmOperand::Reg(XmmReg::Xmm0),
             });

@@ -7,7 +7,7 @@
 // SPDX-License-Identifier: MIT
 //
 // AArch64 Register Allocator
-// Linear scan register allocation for AArch64
+// Chordal graph coloring register allocation for AArch64
 //
 // ============================================================================
 // REGISTER ALLOCATION POLICY
@@ -870,112 +870,74 @@ pub struct ParamLayout {
 /// the ones that overflow their registers by `stacked` -- the rule the caller
 /// placed them by.
 ///
-/// The one implementation of the rule: `allocate_arguments` binds each
-/// parameter's pseudo to its place, and `va_start` reads the totals to know
-/// where the variadic arguments begin. It used to be two walks that each
-/// classified for themselves, and they disagreed twice -- a composite over
-/// sixteen bytes travels as a pointer (one register, or one eight-byte stack
-/// slot) where the tally charged its whole size, and a zero-sized parameter
-/// takes nothing where the tally charged a register -- so `va_arg` read the
-/// wrong slot.
+/// Delegates to [`crate::abi::CallLayout::aapcs64`] so caller, allocator,
+/// prologue, and `va_start` share one placement calculation.
 pub fn param_layout(
     params: &[(String, TypeId)],
     types: &TypeTable,
     stacked: StackedArgs,
 ) -> ParamLayout {
-    use crate::abi::{Aapcs64Abi, Abi, ArgClass, RegClass};
-    const REGS: usize = 8;
-    let abi = Aapcs64Abi::new();
-    let mut ngrn = 0usize;
-    let mut nsrn = 0usize;
-    let mut next = IncomingOff::FIRST;
-    let mut places = Vec::with_capacity(params.len());
-    for (_, typ) in params {
-        let typ = *typ;
-        let stack = |next: &mut IncomingOff, fp: bool| ParamPlace::Stack {
-            at: IncomingOff::take(next, stacked.slot(types, typ)),
-            fp,
-        };
-        let place = match abi.classify_param(typ, types) {
-            // Float / double / _Float16 / long double: one V register.
-            ArgClass::Direct { classes, .. }
-                if classes.len() == 1 && classes[0] == RegClass::Sse =>
-            {
-                let place = if nsrn < REGS {
-                    ParamPlace::Fp {
-                        first: nsrn,
+    use crate::abi::{ArgLoc, ArgReg, CallLayout};
+    use crate::target::{Arch, Os, Target};
+
+    let os = match stacked {
+        StackedArgs::Natural => Os::MacOS,
+        StackedArgs::Granules => Os::Linux,
+    };
+    let target = Target::new(Arch::Aarch64, os);
+    let param_types: Vec<TypeId> = params.iter().map(|(_, ty)| *ty).collect();
+    let layout = CallLayout::aapcs64(
+        &param_types,
+        None,
+        types.void_id,
+        types,
+        &target,
+        crate::diag::Position::default(),
+    );
+
+    let first_off = IncomingOff::FIRST.displacement();
+    let places = layout
+        .args
+        .iter()
+        .map(|loc| match loc {
+            ArgLoc::Ignored => ParamPlace::Absent,
+            ArgLoc::Regs { pieces, .. } => match pieces.first().map(|p| p.reg) {
+                Some(ArgReg::Fp(first)) => ParamPlace::Fp {
+                    first: first as usize,
+                    count: pieces.len(),
+                },
+                Some(ArgReg::Gp(first)) => ParamPlace::Gp {
+                    first: first as usize,
+                    count: pieces.len(),
+                },
+                None => ParamPlace::Absent,
+            },
+            ArgLoc::Stack { offset, is_fp, .. } => ParamPlace::Stack {
+                at: IncomingOff(first_off + *offset),
+                fp: *is_fp,
+            },
+            ArgLoc::ByRef { ptr, .. } => match ptr.as_ref() {
+                ArgLoc::Regs { pieces, .. } => match pieces.first().map(|p| p.reg) {
+                    Some(ArgReg::Gp(first)) => ParamPlace::Gp {
+                        first: first as usize,
                         count: 1,
-                    }
-                } else {
-                    stack(&mut next, true)
-                };
-                nsrn += 1;
-                place
-            }
-            // An HFA -- a `_Complex`, or a small homogeneous struct -- in
-            // `count` consecutive V registers. Once one is stacked, NSRN
-            // becomes 8 and every later floating-point argument follows it
-            // there (§6.4.2), unlike System V.
-            ArgClass::Hfa { count, .. } => {
-                let count = count as usize;
-                if nsrn + count <= REGS {
-                    let place = ParamPlace::Fp { first: nsrn, count };
-                    nsrn += count;
-                    place
-                } else {
-                    nsrn = REGS;
-                    stack(&mut next, true)
-                }
-            }
-            // A 128-bit integer, or a composite of at most sixteen bytes that
-            // is not an HFA: two consecutive X registers, starting at an even
-            // NGRN when the type is 16-aligned (stage C.10). Not fitting sends
-            // it, and everything after it, to the stack (C.11).
-            class
-                if matches!(&class, ArgClass::Direct { classes, .. }
-                    if classes.len() == 2
-                        && classes.iter().all(|c| *c == RegClass::Integer)) =>
-            {
-                match crate::abi::aapcs64::gr_run_start(types, typ, ngrn, 2, REGS) {
-                    Some(first) => {
-                        ngrn = first + 2;
-                        ParamPlace::Gp { first, count: 2 }
-                    }
-                    None => {
-                        ngrn = REGS;
-                        stack(&mut next, false)
-                    }
-                }
-            }
-            ArgClass::Ignore => ParamPlace::Absent,
-            // gcc's floating vector of four bytes or fewer: on the stack
-            // whatever is left, and NGRN becomes 8 behind it.
-            ArgClass::Stacked { .. } => {
-                ngrn = REGS;
-                stack(&mut next, false)
-            }
-            // Integer, pointer and everything else -- including a composite
-            // over sixteen bytes, which travels as a pointer to a copy (stage
-            // C.4) -- takes one X register or one eight-byte slot.
-            _ => {
-                if ngrn < REGS {
-                    ngrn += 1;
-                    ParamPlace::Gp {
-                        first: ngrn - 1,
-                        count: 1,
-                    }
-                } else {
-                    stack(&mut next, false)
-                }
-            }
-        };
-        places.push(place);
-    }
+                    },
+                    _ => unreachable!("ByRef pointer must live in a GP register"),
+                },
+                ArgLoc::Stack { offset, .. } => ParamPlace::Stack {
+                    at: IncomingOff(first_off + *offset),
+                    fp: false,
+                },
+                _ => unreachable!("ByRef pointer must be Regs or Stack"),
+            },
+        })
+        .collect();
+
     ParamLayout {
         places,
-        ngrn: ngrn.min(REGS),
-        nsrn: nsrn.min(REGS),
-        stack_end: next,
+        ngrn: layout.gp_used as usize,
+        nsrn: layout.fp_used as usize,
+        stack_end: IncomingOff(first_off + layout.stack_end),
     }
 }
 
@@ -1208,77 +1170,51 @@ pub fn get_constraint_info_aarch64(
     insn: &Instruction,
     tls: crate::target::TlsAccess,
 ) -> Option<(Vec<Reg>, Vec<PseudoId>)> {
-    // Inline-asm path — also folds in any scratch-clobber predicate
-    // hit, so inline asm in a dirty opcode position carries both sets
-    // of clobbers.
     if insn.op == Opcode::Asm {
         let ic = build_asm_instr_constraints_aarch64(insn)?;
         let (mut clobbers, involved) = ic.to_constraint_point();
-        if opcode_clobbers_aarch64_scratches(insn.op) {
-            clobbers.extend(AARCH64_SCRATCH_REGS);
-            clobbers.sort();
-            clobbers.dedup();
-        }
         if clobbers.is_empty() {
             return None;
         }
+        clobbers.sort();
+        clobbers.dedup();
         return Some((clobbers, involved));
     }
 
     if insn.returns_twice() {
-        let mut clobbers = Reg::allocatable().to_vec();
-        clobbers.extend(AARCH64_SCRATCH_REGS);
         return Some(crate::arch::regalloc::returns_twice_constraint(
-            insn, &clobbers,
+            insn,
+            Reg::allocatable(),
         ));
     }
 
-    // Non-asm opcodes — declare scratches clobbered for the broad
-    // set of opcodes whose codegen helpers touch them. Mirrors the
-    // x86_64 `get_constraint_info` shape (C4).
-    let needs_scratches = opcode_clobbers_aarch64_scratches(insn.op);
-    if !needs_scratches {
-        return None;
-    }
-
-    let mut involved = Vec::new();
-    if let Some(t) = insn.target {
-        involved.push(t);
-    }
-    // The atomic emitters keep their source values live across the writes to
-    // their fixed scratch registers, so unlike the other opcodes here their
-    // sources are not exempt from the clobber set.
-    if !insn.op.is_atomic() {
-        involved.extend(insn.src.iter().copied());
-    }
-    let mut clobbers: Vec<Reg> = AARCH64_SCRATCH_REGS.to_vec();
-    // The atomic emitters use X9-X11/X16-X17 (already in AARCH64_SCRATCH_REGS)
-    // plus X8 for the store-exclusive status (A64-3: X0-X2 are not used).
+    // Only emit constraint points for instructions that clobber an allocatable
+    // or argument register (non-allocatable scratches X9-X11/X16-X17 are
+    // withheld from Reg::allocatable() already).
     if insn.op.is_atomic() {
-        clobbers.push(Reg::X8);
+        // Atomic emitters use X8 for the store-exclusive status register and
+        // keep source values live across the write, so only the target is
+        // exempt.
+        let involved = insn.target.into_iter().collect();
+        return Some((vec![Reg::X8], involved));
     }
 
-    // The TLS descriptor sequence is fixed to x0 (the descriptor address, and
-    // the offset the resolver returns) and uses x1 for the resolver entry
-    // point. Nothing else is clobbered -- the resolver preserves every other
-    // register -- which is why this is a plain clobber and deliberately *not*
-    // an entry in `is_call_like_aarch64`. Declaring it call-like would spill
-    // every live floating-point value for a sequence that needs none of it.
-    //
-    // The Mach-O TLV getter takes its descriptor and returns the address in
-    // x0, and preserves x1-x28 and q0-q31 (LLVM's `CSR_Darwin_AArch64_TLS`);
-    // it also clobbers x16, x17 and the link register, none of which is ever
-    // allocated. So on Darwin x0 is the whole of it.
     if insn.op == Opcode::TlsAddr {
-        match tls {
-            crate::target::TlsAccess::MachOTlv => clobbers.push(Reg::X0),
-            _ => clobbers.extend([Reg::X0, Reg::X1]),
+        // ELF TLSDESC clobbers X0 (descriptor/result) and X1 (resolver);
+        // Mach-O TLV getter preserves X1-X28 and Q0-Q31, clobbering only X0.
+        let mut involved = Vec::new();
+        if let Some(t) = insn.target {
+            involved.push(t);
         }
+        involved.extend(insn.src.iter().copied());
+        let clobbers = match tls {
+            crate::target::TlsAccess::MachOTlv => vec![Reg::X0],
+            _ => vec![Reg::X0, Reg::X1],
+        };
+        return Some((clobbers, involved));
     }
-    clobbers.sort();
-    clobbers.dedup();
 
-    Some((clobbers, involved))
+    None
 }
 
 /// Whether a constraint point may leave `p` in a register it clobbers: only
@@ -1302,7 +1238,7 @@ struct Clobbering {
     /// Each inline asm that clobbers a V register, with the ones it names.
     fp_asms: Vec<(usize, Vec<VReg>)>,
     /// All inline asm positions, so `compute_asm_free_regs` knows every free
-    /// GP register at each asm statement (A64-8).
+    /// GP register at each asm statement.
     asm_positions: Vec<usize>,
     /// The constraint points that clobber a register a value may be in, or
     /// an argument arrives in: the others clobber only codegen scratch.
@@ -1463,52 +1399,22 @@ fn narrow_v_values(func: &Function, types: &TypeTable) -> HashSet<PseudoId> {
 ///
 /// The defining instruction carries the width, exactly as the `FVal` case above
 /// reads it for an immediate.
-fn fp_pseudo_bytes(func: &Function, pseudo: PseudoId) -> i32 {
-    let bits = func
-        .blocks
-        .iter()
-        .flat_map(|b| &b.insns)
-        .find(|insn| insn.target == Some(pseudo))
-        .map(|insn| insn.size)
-        .unwrap_or(Bits::new(64));
-    if bits > Bits::new(64) {
-        16
-    } else {
-        8
+/// Precompute spill slot size in bytes (16 for >64-bit values, 8 otherwise)
+/// for every defined pseudo in `func` in one linear pass.
+fn collect_pseudo_spill_bytes(func: &Function) -> HashMap<PseudoId, i32> {
+    let mut map = HashMap::new();
+    for block in &func.blocks {
+        for insn in &block.insns {
+            if let Some(target) = insn.target {
+                if insn.size > Bits::new(64) {
+                    map.insert(target, 16);
+                } else {
+                    map.entry(target).or_insert(8);
+                }
+            }
+        }
     }
-}
-
-/// AArch64 codegen scratch registers covered by the C5
-/// constraint-declaration infrastructure. See the
-/// `AARCH64_SCRATCH_FREEING_DEFERRED` block below for why these
-/// are not yet in `Reg::allocatable()`.
-///
-/// `X9` / `X10` / `X11` are the three documented codegen scratches
-/// (the `Reg::scratch_regs()` triple). `X16` / `X17` are AAPCS64
-/// linker-scratch (IP0/IP1) that codegen uses freely; they're listed for
-/// completeness even though their freeing has its own additional codegen
-/// dependencies. `X15` is not here: it holds nothing across an instruction
-/// boundary, so no constraint point needs to know about it.
-const AARCH64_SCRATCH_REGS: &[Reg] = &[Reg::X9, Reg::X10, Reg::X11, Reg::X16, Reg::X17];
-
-/// Conservative predicate — every IR opcode whose codegen helper
-/// is more than a single instruction is assumed to touch at least
-/// one of the AAPCS64 codegen scratches. Mirror of
-/// `opcode_clobbers_r10_r11` in the x86_64 backend; same exclusion
-/// list applies because the trivial opcodes lower identically on
-/// both architectures.
-fn opcode_clobbers_aarch64_scratches(op: Opcode) -> bool {
-    !matches!(
-        op,
-        Opcode::Br
-            | Opcode::Nop
-            | Opcode::Phi
-            | Opcode::PhiSource
-            | Opcode::Unreachable
-            | Opcode::Trap
-            | Opcode::Fence
-            | Opcode::VaEnd
-    )
+    map
 }
 
 /// The register each operand of an inline-asm statement is pinned to --
@@ -1559,7 +1465,7 @@ pub fn is_call_like_aarch64(op: Opcode) -> bool {
     )
 }
 
-/// Simple linear scan register allocator for AArch64
+/// Chordal graph coloring register allocator for AArch64
 pub struct RegAlloc {
     /// Mapping from pseudo to location
     locations: HashMap<PseudoId, Loc>,
@@ -1614,8 +1520,7 @@ pub struct RegAlloc {
     /// An argument arriving in more than one register -- an HFA, a
     /// two-register composite -- by how many. Its location names the first.
     arg_span: HashMap<PseudoId, usize>,
-    /// Allocatable GP registers genuinely free at each `Opcode::Asm` position
-    /// (A64-8).
+    /// Allocatable GP registers genuinely free at each `Opcode::Asm` position.
     asm_free_regs: HashMap<usize, Vec<Reg>>,
 }
 
@@ -1771,9 +1676,7 @@ impl RegAlloc {
         // In register order, so the prologue saves them in pairs as gcc
         // does: `stp d8, d9`.
         self.used_callee_saved_fp.sort();
-        if crate::arch::regalloc::verify_enabled() {
-            self.verify(func, types, &constraint_points, &call_positions);
-        }
+        self.verify(func, types, &constraint_points, &call_positions);
 
         crate::arch::regalloc::LocationMap::from(self.locations.clone())
     }
@@ -1845,7 +1748,7 @@ impl RegAlloc {
 
     /// Record the allocatable GP registers genuinely free at each `Opcode::Asm`
     /// statement (not live across or touching it, not holding an operand, not
-    /// pinned/clobbered, and not an unsaved callee-saved register) (A64-8).
+    /// pinned/clobbered, and not an unsaved callee-saved register).
     fn compute_asm_free_regs(&mut self, func: &Function, clobbering: &Clobbering) {
         if clobbering.asm_positions.is_empty() {
             return;
@@ -1923,7 +1826,7 @@ impl RegAlloc {
                 // __int128 arrives in an even-aligned register pair, but
                 // always lives in a 16-byte local slot; the prologue spills
                 // the pair into it.
-                ParamPlace::Gp { .. } if types.is_plain_int128(typ) => {
+                ParamPlace::Gp { .. } if types.kind(typ) == TypeKind::Int128 => {
                     self.home_on_stack(pseudo, SlotShape::new(16, 16));
                 }
                 // A scalar, or a composite of at most sixteen bytes in
@@ -2171,7 +2074,7 @@ impl RegAlloc {
         let setval_sizes = crate::arch::regalloc::setval_sizes(func);
         let mut int128_pseudos: HashSet<PseudoId> = crate::arch::regalloc::arg_pseudo_types(func)
             .into_iter()
-            .filter(|(_, t)| types.is_plain_int128(*t))
+            .filter(|(_, t)| types.kind(*t) == TypeKind::Int128)
             .map(|(p, _)| p)
             .collect();
         let mut multi_reg_returns: HashMap<PseudoId, TypeId> = HashMap::new();
@@ -2306,8 +2209,10 @@ impl RegAlloc {
         clobbering: &Clobbering,
         gp_candidates: &std::collections::BTreeSet<PseudoId>,
     ) {
-        let by_pseudo = crate::arch::regalloc::intervals_by_pseudo(intervals);
-        use crate::arch::regalloc::{build_interference_graph, greedy_color, mcs_ordering};
+        use crate::arch::regalloc::{
+            build_interference_graph, collect_gp_coalesce_hints, evict_for_spilled, greedy_color,
+            mcs_ordering, ColorHints, DefSrcPolicy, EvictionContext,
+        };
         if gp_candidates.is_empty() {
             return;
         }
@@ -2323,12 +2228,13 @@ impl RegAlloc {
                 all_vertices.insert(pid);
             }
         }
+        let coalesce_hints = collect_gp_coalesce_hints(func);
 
-        // GP coloring needs def-vs-src edges: aarch64 `csel` for
-        // ternary `(cond)?a:b` materializes the target then reads
-        // source values, which would clobber a source sharing the
-        // target's register. Same pattern as x86_64's cmov.
-        let graph = build_interference_graph(&all_vertices, func, &self.live_out, true);
+        // Per-opcode def-vs-src policy: `Copy`, single-load/unary ops, and
+        // `src[0]` of two-address ALU ops may reuse a dying source register;
+        // other sources still interfere.
+        let graph =
+            build_interference_graph(&all_vertices, func, &self.live_out, DefSrcPolicy::GpTwoAddr);
 
         // Forbidden colors (`gp_forbidden`): constraint clobbers -- an
         // atomic's fixed scratch, a thread-local sequence, inline asm -- for
@@ -2384,6 +2290,10 @@ impl RegAlloc {
             &allocatable,
             &pre_colored,
             &forbidden,
+            ColorHints {
+                partners: Some(&coalesce_hints),
+                pins: None,
+            },
             |v| {
                 if in_loop_set.contains(&v) {
                     Some(callee_first_c.clone())
@@ -2393,65 +2303,21 @@ impl RegAlloc {
             },
         );
 
-        // -------- Belady eviction --------
-        let uses = crate::arch::regalloc::compute_use_positions(func);
-        let mut colors = result.colors;
-        let mut final_spilled: std::collections::BTreeSet<PseudoId> =
-            std::collections::BTreeSet::new();
-        for spilled in result.spilled {
-            if colors.contains_key(&spilled) {
-                continue;
-            }
-            let interval = match by_pseudo.get(&spilled).copied() {
-                Some(i) => i,
-                None => {
-                    final_spilled.insert(spilled);
-                    continue;
-                }
-            };
-            let empty = std::collections::BTreeSet::new();
-            let forbid = forbidden.get(&spilled).unwrap_or(&empty);
-            let spilled_next =
-                crate::arch::regalloc::next_use_distance(&uses, spilled, interval.start);
-            // Count how many neighbors hold each color so conflict checks are
-            // O(1) instead of scanning all neighbors per candidate (ARCH-3).
-            let mut color_counts = [0u32; 64];
-            for n in graph.neighbors(spilled) {
-                if let Some(&color) = colors.get(&n) {
-                    color_counts[color as usize] += 1;
-                }
-            }
-            let mut best_evict: Option<(PseudoId, Reg, usize)> = None;
-            for n in graph.neighbors(spilled) {
-                // Don't evict ABI-pinned args, or an asm register operand:
-                // the template needs it in a register.
-                if pre_colored.contains_key(&n) || asm_ops.contains(&n) {
-                    continue;
-                }
-                let Some(&color) = colors.get(&n) else {
-                    continue;
-                };
-                if forbid.contains(&color) {
-                    continue;
-                }
-                if color_counts[color as usize] > 1 {
-                    continue;
-                }
-                let nd = crate::arch::regalloc::next_use_distance(&uses, n, interval.start);
-                if nd > spilled_next && best_evict.is_none_or(|(_, _, d)| nd > d) {
-                    best_evict = Some((n, color, nd));
-                }
-            }
-            if let Some((evicted, color, _)) = best_evict {
-                colors.remove(&evicted);
-                colors.insert(spilled, color);
-                final_spilled.insert(evicted);
-            } else {
-                final_spilled.insert(spilled);
-            }
-        }
+        // -------- Spill-cost-guided eviction pass (RA-6, RA-8) --------
+        let (colors, final_spilled) = evict_for_spilled(
+            &EvictionContext {
+                func,
+                graph: &graph,
+                intervals,
+                allocatable: &allocatable,
+                pre_colored: &pre_colored,
+                forbidden: &forbidden,
+                asm_ops: &asm_ops,
+            },
+            result,
+        );
 
-        // -------- Phase 3: commit --------
+        // -------- Commit --------
         for (&pid, &reg) in &colors {
             if pre_colored.contains_key(&pid) {
                 continue;
@@ -2462,52 +2328,13 @@ impl RegAlloc {
             }
         }
 
-        // -------- M9b post-coloring Copy coalescing --------
-        // See the x86_64 mirror for the rationale. Mirror of the
-        // logic adapted to aarch64's `Reg` palette.
-        let candidates = crate::arch::regalloc::find_copy_coalesce_candidates(func);
-        for (t, s) in candidates {
-            if !gp_candidates.contains(&t) || !gp_candidates.contains(&s) {
-                continue;
-            }
-            if pre_colored.contains_key(&t) {
-                continue;
-            }
-            let t_loc = self.locations.get(&t).cloned();
-            let s_loc = self.locations.get(&s).cloned();
-            let (Some(Loc::Reg(t_reg)), Some(Loc::Reg(s_reg))) = (t_loc, s_loc) else {
-                continue;
-            };
-            if t_reg == s_reg {
-                continue;
-            }
-            if graph.neighbors(t).any(|n| n == s) {
-                continue;
-            }
-            let empty = std::collections::BTreeSet::new();
-            let t_forbid = forbidden.get(&t).unwrap_or(&empty);
-            if t_forbid.contains(&s_reg) {
-                continue;
-            }
-            let conflict = graph.neighbors(t).any(|n| {
-                self.locations
-                    .get(&n)
-                    .map(|l| matches!(l, Loc::Reg(r) if *r == s_reg))
-                    .unwrap_or(false)
-            });
-            if conflict {
-                continue;
-            }
-            self.locations.insert(t, Loc::Reg(s_reg));
-            if s_reg.is_callee_saved() && !self.used_callee_saved.contains(&s_reg) {
-                self.used_callee_saved.push(s_reg);
-            }
-        }
-
-        for spilled in final_spilled {
-            if !self.is_placed(spilled) {
-                let bytes = fp_pseudo_bytes(func, spilled);
-                self.home_on_stack(spilled, SlotShape::new(bytes, bytes));
+        if !final_spilled.is_empty() {
+            let spill_bytes = collect_pseudo_spill_bytes(func);
+            for spilled in final_spilled {
+                if !self.is_placed(spilled) {
+                    let bytes = spill_bytes.get(&spilled).copied().unwrap_or(8);
+                    self.home_on_stack(spilled, SlotShape::new(bytes, bytes));
+                }
             }
         }
     }
@@ -2523,7 +2350,9 @@ impl RegAlloc {
         clobbering: &Clobbering,
         vreg_candidates: &std::collections::BTreeSet<PseudoId>,
     ) {
-        use crate::arch::regalloc::{build_interference_graph, greedy_color, mcs_ordering};
+        use crate::arch::regalloc::{
+            build_interference_graph, greedy_color, mcs_ordering, ColorHints, DefSrcPolicy,
+        };
         if vreg_candidates.is_empty() {
             return;
         }
@@ -2535,11 +2364,8 @@ impl RegAlloc {
                 all_vertices.insert(pid);
             }
         }
-        // V-bank coloring does NOT need def-vs-src edges: aarch64 FP
-        // ops are three-operand at the architectural level (fadd d0,
-        // d1, d2), so target and source can share a register without
-        // codegen workarounds. Same rationale as x86_64's XMM bank.
-        let mut graph = build_interference_graph(&all_vertices, func, &self.live_out, false);
+        let mut graph =
+            build_interference_graph(&all_vertices, func, &self.live_out, DefSrcPolicy::ShareAll);
         crate::arch::regalloc::args_interfere(&mut graph, func, &all_vertices);
         let mut forbidden = clobbering.vreg_forbidden(vreg_candidates, &self.narrow_v);
         // An argument here is one `spill_args_across_calls` took out of the
@@ -2573,6 +2399,7 @@ impl RegAlloc {
             VReg::allocatable(),
             &pre_colored,
             &forbidden,
+            ColorHints::none(),
             |_| Some(caller_first.clone()),
         );
         for (&pid, &reg) in &result.colors {
@@ -2730,8 +2557,11 @@ impl RegAlloc {
                     .flat_map(|v| [RegUnit::VLo(v), RegUnit::VHi(v)]),
             );
         reserved.extend(held_back.map(|u| ("a register held back from allocation", Cell::Reg(u))));
-        let def_may_share_src = |insn: &Instruction, cell: &Cell<RegUnit>| {
-            insn.op == Opcode::Copy || matches!(cell, Cell::Reg(RegUnit::VLo(_) | RegUnit::VHi(_)))
+        let def_may_share_src = |insn: &Instruction, src: PseudoId, cell: &Cell<RegUnit>| match cell
+        {
+            Cell::Reg(RegUnit::VLo(_) | RegUnit::VHi(_)) => true,
+            Cell::Reg(RegUnit::X(_)) => crate::arch::regalloc::gp_def_may_share_src(insn, src),
+            _ => insn.op == Opcode::Copy,
         };
         crate::arch::regalloc::verify_assignment(&Assignment {
             func,

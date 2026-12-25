@@ -1679,3 +1679,325 @@ fn z_options_reach_the_linker() {
         r.stderr
     );
 }
+
+/// `-o` naming an input file (same `(dev, ino)`) must be refused before
+/// opening or truncating any output in `-E`, `-S`, `-c`, and link modes (DRIVER-1).
+#[test]
+fn driver_rejects_output_same_as_input() {
+    let dir = plib::tmp::Builder::new()
+        .prefix("c17_same_io_")
+        .tempdir()
+        .unwrap();
+    let original = "int main(void) { return 0; }\n";
+    let src = dir.path().join("m.c");
+    std::fs::write(&src, original).unwrap();
+    let src_s = src.to_str().unwrap();
+
+    for args in [
+        vec![src_s, "-o", src_s],
+        vec!["-S", src_s, "-o", src_s],
+        vec!["-c", src_s, "-o", src_s],
+        vec!["-E", src_s, "-o", src_s],
+    ] {
+        let r = run_c17(&args);
+        assert!(!r.success, "{args:?} must fail");
+        assert!(
+            r.stderr.contains("same as output file"),
+            "{args:?}: {}",
+            r.stderr
+        );
+        assert_eq!(
+            std::fs::read_to_string(&src).unwrap(),
+            original,
+            "{args:?} destroyed the source file"
+        );
+    }
+}
+
+/// POSIX `-g` clustering (`-gc`, `-go`), unknown `-gfoo` refusal, `-trigraphs`,
+/// and `-O4` clamping to `-O3` (DRIVER-2).
+#[test]
+fn driver_g_clustering_trigraphs_and_o4() {
+    let dir = plib::tmp::Builder::new()
+        .prefix("c17_drv2_")
+        .tempdir()
+        .unwrap();
+    let src = dir.path().join("m.c");
+    std::fs::write(&src, "int main(void) { return 0; }\n").unwrap();
+    let src_s = src.to_str().unwrap();
+
+    // `-gc` means `-g -c` (produces m.o in cwd, does not link a.out).
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_c17"))
+        .current_dir(dir.path())
+        .args(["-gc", src_s])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "-gc failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(dir.path().join("m.o").exists(), "-gc should produce m.o");
+    assert!(!dir.path().join("a.out").exists(), "-gc must not link");
+
+    // `-go prog` means `-g -o prog`.
+    let prog = dir.path().join("prog");
+    let r = run_c17(&["-go", prog.to_str().unwrap(), src_s]);
+    assert!(r.success, "-go failed: {}", r.stderr);
+    assert!(prog.exists(), "-go should produce prog");
+
+    // `-gfoo` is an unknown option error, not an ignored warning.
+    let r = run_c17(&["-gfoo", "-c", src_s]);
+    assert!(!r.success, "-gfoo must fail");
+    assert!(
+        r.stderr
+            .contains("unrecognized command-line option '-gfoo'"),
+        "{}",
+        r.stderr
+    );
+
+    // `-trigraphs` (one dash, gcc spelling) is accepted.
+    let tg = dir.path().join("tg.c");
+    std::fs::write(&tg, "int f(void) ??< return 0; ??>\n").unwrap();
+    let r = run_c17(&["-trigraphs", "-fsyntax-only", tg.to_str().unwrap()]);
+    assert!(r.success, "-trigraphs failed: {}", r.stderr);
+
+    // `-O4` clamps to `-O3`, as in gcc.
+    let obj4 = dir.path().join("o4.o");
+    let r = run_c17(&["-O4", "-c", src_s, "-o", obj4.to_str().unwrap()]);
+    assert!(r.success, "-O4 failed: {}", r.stderr);
+}
+
+/// `-E -v` writes preprocessed text to stdout, never a token dump (DRIVER-9).
+#[test]
+fn driver_e_with_v_writes_preprocessed_text_not_tokens() {
+    let dir = plib::tmp::Builder::new()
+        .prefix("c17_ev_")
+        .tempdir()
+        .unwrap();
+    let src = dir.path().join("t.c");
+    std::fs::write(&src, "int x = 1;\n").unwrap();
+    let r = run_c17(&["-E", "-v", src.to_str().unwrap()]);
+    assert!(r.success, "{}", r.stderr);
+    assert!(
+        r.stdout.contains("int x = 1;"),
+        "expected preprocessed C on stdout, got:\n{}",
+        r.stdout
+    );
+    assert!(
+        !r.stdout.contains("STREAM_BEGIN"),
+        "-E -v must not write a token dump:\n{}",
+        r.stdout
+    );
+}
+
+/// Cross `--target` refuses assembling or linking with the host toolchain
+/// instead of producing a mis-targeted binary or host-assembler garbage (DRIVER-11).
+#[test]
+fn driver_cross_target_refuses_host_assemble_and_link() {
+    let dir = plib::tmp::Builder::new()
+        .prefix("c17_xtarget_")
+        .tempdir()
+        .unwrap();
+    let src = dir.path().join("t.c");
+    std::fs::write(&src, "int main(void) { return 0; }\n").unwrap();
+    let src_s = src.to_str().unwrap();
+
+    let foreign = if cfg!(target_os = "freebsd") {
+        "x86_64-unknown-linux-gnu"
+    } else {
+        "x86_64-unknown-freebsd"
+    };
+    let out = dir.path().join("out");
+    let r = run_c17(&[
+        &format!("--target={foreign}"),
+        src_s,
+        "-o",
+        out.to_str().unwrap(),
+    ]);
+    assert!(!r.success, "cross-target link must fail");
+    assert!(
+        r.stderr.contains("cannot") && r.stderr.contains("-S"),
+        "expected clear cross-target error, got:\n{}",
+        r.stderr
+    );
+    assert!(!out.exists(), "must not emit a mis-targeted binary");
+}
+
+/// Apple driver options (`-isysroot`, `-arch`, `-framework`, `-F`,
+/// `-dynamiclib`, `-bundle`, `-undefined`, `-install_name`,
+/// `-mmacosx-version-min=`) and Linux linker options (`-T`, `-u`, `-e`)
+/// are accepted (DRIVER-12).
+#[test]
+fn driver_apple_and_gnu_linker_options() {
+    let dir = plib::tmp::Builder::new()
+        .prefix("c17_apple_opts_")
+        .tempdir()
+        .unwrap();
+    let sdk_inc = dir.path().join("usr/include");
+    std::fs::create_dir_all(&sdk_inc).unwrap();
+    std::fs::write(sdk_inc.join("sdk_probe.h"), "#define FROM_SDK 42\n").unwrap();
+    let src = dir.path().join("m.c");
+    std::fs::write(
+        &src,
+        "#include <sdk_probe.h>\nint f(void) { return FROM_SDK; }\n",
+    )
+    .unwrap();
+    let src_s = src.to_str().unwrap();
+    let sdk_s = dir.path().to_str().unwrap();
+    let asm_out = dir.path().join("m.s");
+
+    let r = run_c17(&[
+        "--target=aarch64-apple-darwin",
+        "-S",
+        "-isysroot",
+        sdk_s,
+        "-arch",
+        "arm64",
+        "-framework",
+        "CoreFoundation",
+        "-F",
+        sdk_s,
+        "-dynamiclib",
+        "-undefined",
+        "dynamic_lookup",
+        "-install_name",
+        "@rpath/libfoo.dylib",
+        "-mmacosx-version-min=11.0",
+        src_s,
+        "-o",
+        asm_out.to_str().unwrap(),
+    ]);
+    assert!(r.success, "Apple driver flags failed:\n{}", r.stderr);
+
+    // Mismatched `-arch` is rejected.
+    let r = run_c17(&[
+        "--target=aarch64-apple-darwin",
+        "-S",
+        "-arch",
+        "x86_64",
+        src_s,
+        "-o",
+        asm_out.to_str().unwrap(),
+    ]);
+    assert!(!r.success, "mismatched -arch must fail");
+
+    // Linux/GNU `-T`, `-u`, `-e` are accepted.
+    let r = run_c17(&[
+        "-S",
+        "-T",
+        "custom.ld",
+        "-u",
+        "needed_sym",
+        "-e",
+        "custom_entry",
+        "-isysroot",
+        sdk_s,
+        src_s,
+        "-o",
+        asm_out.to_str().unwrap(),
+    ]);
+    assert!(r.success, "GNU -T/-u/-e failed:\n{}", r.stderr);
+}
+
+/// Missing `as` or `C17_HOST_CC` names the program that failed, never the
+/// input source file (DRIVER-13).
+#[test]
+fn driver_missing_subprogram_names_program_not_source() {
+    let dir = plib::tmp::Builder::new()
+        .prefix("c17_subprog_err_")
+        .tempdir()
+        .unwrap();
+    let src = dir.path().join("m.c");
+    std::fs::write(&src, "int main(void) { return 0; }\n").unwrap();
+    let src_s = src.to_str().unwrap();
+    let obj = dir.path().join("m.o");
+
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_c17"))
+        .env("PATH", "/nonexistent")
+        .args(["-c", src_s, "-o", obj.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("as:") && !stderr.contains("m.c:"),
+        "missing `as` should name `as`, not `m.c`:\n{stderr}"
+    );
+
+    let exe = dir.path().join("m");
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_c17"))
+        .env("C17_HOST_CC", "/nonexistent/cc")
+        .args([src_s, "-o", exe.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("/nonexistent/cc:"),
+        "missing host driver should name `/nonexistent/cc`:\n{stderr}"
+    );
+}
+
+/// On SIGINT / SIGTERM, `c17` cleans up its scratch directory before dying (DRIVER-8).
+#[cfg(unix)]
+#[test]
+fn driver_cleans_up_scratch_dir_on_sigterm() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = plib::tmp::Builder::new()
+        .prefix("c17_sigclean_")
+        .tempdir()
+        .unwrap();
+    let tmp_root = dir.path().join("tmp");
+    std::fs::create_dir(&tmp_root).unwrap();
+    let src = dir.path().join("m.c");
+    std::fs::write(&src, "int main(void) { return 0; }\n").unwrap();
+    let slow_cc = dir.path().join("slowcc");
+    let marker = dir.path().join("ready");
+    std::fs::write(
+        &slow_cc,
+        format!(
+            "#!/bin/sh\ntouch '{}'\ni=0\nwhile [ \"$i\" -lt 300 ] && kill -0 \"$PPID\" 2>/dev/null; do sleep 0.1; i=$((i+1)); done\n",
+            marker.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&slow_cc, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_c17"))
+        .env("TMPDIR", &tmp_root)
+        .env("C17_HOST_CC", &slow_cc)
+        .args([
+            src.to_str().unwrap(),
+            "-o",
+            dir.path().join("m").to_str().unwrap(),
+        ])
+        .spawn()
+        .unwrap();
+
+    // Wait until the slow linker script starts (so the scratch dir and temp .o exist).
+    for _ in 0..200 {
+        if marker.exists() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+    assert!(marker.exists(), "slow host driver did not start in time");
+
+    // Send SIGTERM to c17 and wait for it to exit.
+    unsafe {
+        libc::kill(child.id() as libc::pid_t, libc::SIGTERM);
+    }
+    let status = child.wait().unwrap();
+    assert!(!status.success());
+
+    let leftover: Vec<_> = std::fs::read_dir(&tmp_root)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .collect();
+    assert!(
+        leftover.is_empty(),
+        "scratch directory left behind after SIGTERM: {leftover:?}"
+    );
+}

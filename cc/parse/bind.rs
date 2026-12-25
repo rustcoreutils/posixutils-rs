@@ -17,12 +17,14 @@ use super::ast::{
 use super::attribute::SpecifierAttrs;
 use super::declaration::{Redeclared, SpecContext};
 use super::linkage::Declared;
-use super::parser::{DeclaratorContext, ParseError, ParseResult, ParsedDeclarator, Parser};
+use super::parser::{
+    DeclaratorContext, ParamList, ParseError, ParseResult, ParsedDeclarator, Parser,
+};
 use crate::diag;
 use crate::strings::StringId;
 use crate::symbol::{DeclaredAt, Linkage, Namespace, Symbol, SymbolId};
 use crate::token::lexer::Position;
-use crate::types::{Type, TypeId, TypeKind, TypeModifiers};
+use crate::types::{StorageClass, Type, TypeId, TypeKind, TypeModifiers};
 use gettextrs::gettext;
 
 /// Where a declaration is written, which settles several of its rules.
@@ -42,16 +44,15 @@ pub(super) struct DeclSpecs {
     /// Where the declaration starts, which is a function definition's
     /// position.
     pub(super) pos: Position,
-    /// The specified type, still carrying the storage-class and function
-    /// specifiers.
+    /// The specified type (qualifiers and address spaces only).
     ty: Type,
     /// The type every declarator derives from, or `__auto_type`.
     base: DeclBase,
     /// Whether a type specifier was written, rather than `int` defaulted.
     explicit: bool,
-    /// The storage-class specifiers and `inline` ([`Type::STORAGE_CLASS`]),
-    /// which the declaration records rather than the type.
-    pub(super) storage_class: TypeModifiers,
+    /// The storage-class and function specifiers, which the declaration
+    /// records rather than the type.
+    pub(super) storage_class: StorageClass,
     /// The attributes written among the specifiers, which every declarator
     /// gets.
     attrs: SpecifierAttrs,
@@ -92,11 +93,11 @@ impl DeclBase {
 
 impl DeclSpecs {
     fn is_typedef(&self) -> bool {
-        self.storage_class.contains(TypeModifiers::TYPEDEF)
+        self.storage_class.contains(StorageClass::TYPEDEF)
     }
 
     fn is_extern(&self) -> bool {
-        self.storage_class.contains(TypeModifiers::EXTERN)
+        self.storage_class.contains(StorageClass::EXTERN)
     }
 }
 
@@ -119,10 +120,10 @@ struct Cleanup {
 }
 
 /// No automatic storage duration, so no stack slot to size.
-const NO_AUTO_DURATION: TypeModifiers = TypeModifiers::STATIC
-    .union(TypeModifiers::EXTERN)
-    .union(TypeModifiers::THREAD_LOCAL)
-    .union(TypeModifiers::TYPEDEF);
+const NO_AUTO_DURATION: StorageClass = StorageClass::STATIC
+    .union(StorageClass::EXTERN)
+    .union(StorageClass::THREAD_LOCAL)
+    .union(StorageClass::TYPEDEF);
 
 impl Parser<'_> {
     /// Parse one declaration and bind every name it declares -- at file
@@ -189,6 +190,7 @@ impl Parser<'_> {
                 DeclBase::Given(_) => self.check_declares_something(
                     specs.pos,
                     &specs.ty,
+                    specs.storage_class,
                     specs.explicit,
                     specs.written,
                     scope == DeclScope::File,
@@ -227,7 +229,7 @@ impl Parser<'_> {
                 // An attribute may also come *before* a declarator in the
                 // list -- `int a, __attribute__((unused)) b;` -- where it
                 // belongs to that declarator.
-                self.skip_extensions_after_declarator();
+                self.skip_extensions_before_declarator();
             }
         }
 
@@ -240,13 +242,13 @@ impl Parser<'_> {
     /// tag it declares -- `for (struct S { int a; } s;;)` -- is refused. The
     /// `for` has a scope of its own, so a tag in it was declared right here.
     fn check_for_init_declares_no_tag(&self, specs: &DeclSpecs) {
-        let keyword = match specs.ty.kind {
+        let keyword = match specs.ty.kind() {
             TypeKind::Struct => "struct",
             TypeKind::Union => "union",
             TypeKind::Enum => "enum",
             _ => return,
         };
-        let Some(tag) = specs.ty.composite.as_ref().and_then(|c| c.tag) else {
+        let Some(tag) = self.types.type_tag_name(&specs.ty) else {
             return;
         };
         if self.symbols.lookup_tag_in_current_scope(tag).is_some() {
@@ -294,16 +296,18 @@ impl Parser<'_> {
         self.skip_extensions();
 
         let ty = parsed.ty;
-        self.check_storage_class_combination(ty.modifiers, scope)?;
-        // C11 6.7.5p2 -- both facts are already in the specifier modifiers.
-        if ty.modifiers.contains(TypeModifiers::TYPEDEF) {
+        let storage_class = parsed.storage_class;
+        self.check_storage_class_combination(storage_class, scope)?;
+        // C11 6.7.5p2
+        if storage_class.contains(StorageClass::TYPEDEF) {
             self.reject_alignas_in("a typedef");
-        } else if ty.modifiers.contains(TypeModifiers::REGISTER) {
+        } else if storage_class.contains(StorageClass::REGISTER) {
             self.reject_alignas_in("an object with register storage");
         }
-        // For struct/union types with tags, use existing TypeId to preserve
-        // forward declarations
-        let interned = self.intern_type_with_tag(&ty);
+        let interned = match parsed.id {
+            Some(id) => id,
+            None => self.types.intern(ty.clone()),
+        };
         let base = match parsed.inferred {
             Some(pos) => DeclBase::Inferred {
                 pos,
@@ -313,7 +317,7 @@ impl Parser<'_> {
         };
         Ok(DeclSpecs {
             pos,
-            storage_class: ty.modifiers & Type::STORAGE_CLASS,
+            storage_class,
             base,
             explicit: parsed.explicit,
             attrs: self.specifier_attrs(),
@@ -327,18 +331,18 @@ impl Parser<'_> {
     /// The storage classes a declaration may not combine, whatever its scope.
     fn check_storage_class_combination(
         &self,
-        modifiers: TypeModifiers,
+        storage: StorageClass,
         scope: DeclScope,
     ) -> ParseResult<()> {
         // C17 6.8.5p3: the declaration in a `for` declares objects with
         // `auto` or `register` storage only.
         if scope == (DeclScope::Block { for_init: true }) {
             for (bit, what) in [
-                (TypeModifiers::STATIC, "static"),
-                (TypeModifiers::EXTERN, "extern"),
-                (TypeModifiers::THREAD_LOCAL, "thread-local"),
+                (StorageClass::STATIC, "static"),
+                (StorageClass::EXTERN, "extern"),
+                (StorageClass::THREAD_LOCAL, "thread-local"),
             ] {
-                if modifiers.contains(bit) {
+                if storage.contains(bit) {
                     return Err(ParseError::new(
                         format!("declaration of {what} variable in for loop initial declaration"),
                         self.current_pos(),
@@ -348,13 +352,13 @@ impl Parser<'_> {
         }
         // C11 6.7.1p2: _Thread_local shall not appear in a declaration with
         // auto or register -- nor with typedef, which is a storage class too.
-        if modifiers.contains(TypeModifiers::THREAD_LOCAL) {
+        if storage.contains(StorageClass::THREAD_LOCAL) {
             for (bit, what) in [
-                (TypeModifiers::AUTO, "auto"),
-                (TypeModifiers::REGISTER, "register"),
-                (TypeModifiers::TYPEDEF, "typedef"),
+                (StorageClass::AUTO, "auto"),
+                (StorageClass::REGISTER, "register"),
+                (StorageClass::TYPEDEF, "typedef"),
             ] {
-                if modifiers.contains(bit) {
+                if storage.contains(bit) {
                     return Err(ParseError::new(
                         format!("_Thread_local cannot be combined with {what}"),
                         self.current_pos(),
@@ -466,13 +470,12 @@ impl Parser<'_> {
                 }
                 // A definition's parameters are in its block's scope, not a
                 // prototype's, so `[*]` has no business there (6.7.6.2p4).
-                if let Some(star) = params.as_ref().and_then(|list| list.star) {
+                if let Some(star) = params.as_ref().and_then(ParamList::star) {
                     diag::error(
                         star,
                         &gettext("'[*]' not allowed in other than function prototype scope"),
                     );
                 }
-                let params = params.map(|list| list.params);
                 // gcc saves no SSE register for such a function, and so
                 // compiles none while SSE is enabled.
                 if attrs.saves_all_registers && self.x86_isa.has_sse() {
@@ -487,6 +490,10 @@ impl Parser<'_> {
                 return Ok(Bound::FuncDef(Box::new(def)));
             }
         }
+
+        // C17 6.7.6.3p3: an identifier list is valid only on the declarator of
+        // a function definition.
+        self.reject_identifier_list(params.as_ref());
 
         // C17 6.8.5p3: a `for` declaration declares objects; a typedef name
         // and a function are not.
@@ -535,8 +542,8 @@ impl Parser<'_> {
                     .as_ref()
                     .is_some_and(|attrs| attrs.gnu_inline_only(specs.storage_class)),
             });
-            if let Some(list) = params.as_ref().filter(|_| is_fn) {
-                self.record_param_positions(name, &list.params);
+            if let Some(ParamList::Prototype { params, .. }) = params.as_ref().filter(|_| is_fn) {
+                self.record_param_positions(name, params);
             }
             let mut visibility = self.pending_symbol_attrs.visibility.take();
             self.settle_visibility(name, linkage, is_fn, &mut visibility);
@@ -545,6 +552,7 @@ impl Parser<'_> {
                 .declared_symbol(name, typ, align)
                 .with_variably_modified_array(!vla.is_empty())
                 .with_linkage(linkage)
+                .with_storage_class(specs.storage_class)
                 .declared_at(DeclaredAt::at(name_pos, defines));
             // Bound before the initializer: C99 6.2.1p7 starts the scope just
             // after the declarator, so `int *p = sizeof *p ...` sees `p`.
@@ -564,9 +572,7 @@ impl Parser<'_> {
                 // gcc.
                 let fixed = scope == DeclScope::File
                     || specs.is_extern()
-                    || specs
-                        .storage_class
-                        .contains(crate::types::TypeModifiers::STATIC);
+                    || specs.storage_class.contains(StorageClass::STATIC);
                 if fixed {
                     self.report_sve_use(typ, super::target_types::SveUse::StaticObject, pos);
                 } else if init.is_some() {
@@ -594,7 +600,7 @@ impl Parser<'_> {
 
         match scope {
             // A `register` variable's label names its register, not a symbol.
-            _ if !is_fn && specs.storage_class.contains(TypeModifiers::REGISTER) => {
+            _ if !is_fn && specs.storage_class.contains(StorageClass::REGISTER) => {
                 self.bind_register_variable(symbol, name, typ, scope, init.is_some(), pos)
             }
             DeclScope::File => self.settle_declaration_facts(name, specs.storage_class),
@@ -606,7 +612,7 @@ impl Parser<'_> {
             // warns of it on an automatic variable.
             DeclScope::Block { .. } => {
                 let label = self.pending_asm_label.take();
-                if label.is_some() && !specs.storage_class.contains(TypeModifiers::STATIC) {
+                if label.is_some() && !specs.storage_class.contains(StorageClass::STATIC) {
                     diag::warning_args(
                         pos,
                         "ignoring 'asm' specifier for non-static local variable '{0}'",
@@ -680,15 +686,8 @@ impl Parser<'_> {
             };
             self.declarator_cleanup(var, specs.storage_class, scope, is_fn)
         });
-        // An object of static storage duration is defined by its type alone:
-        // the storage class travels apart, in `storage_class`. `static int x;`
-        // and `extern int x = 7;` are one object of one type, and the
-        // definition must not depend on which declaration spelled what
-        // (`Module::define_global`).
-        let static_duration =
-            scope == DeclScope::File || specs.storage_class.contains(TypeModifiers::STATIC);
-        if !is_fn && !is_typedef && static_duration {
-            typ = self.types.without_decl_specifiers(typ);
+        if symbol_attrs.weak {
+            self.symbols.get_mut(symbol).is_weak = true;
         }
         Ok(Bound::Decl(Box::new(InitDeclarator {
             symbol_attrs,
@@ -720,7 +719,7 @@ impl Parser<'_> {
     fn declarator_cleanup(
         &mut self,
         var: Cleanup,
-        storage: TypeModifiers,
+        storage: StorageClass,
         scope: DeclScope,
         is_fn: bool,
     ) -> Option<Expr> {
@@ -732,7 +731,7 @@ impl Parser<'_> {
         }
         let block_extern = matches!(scope, DeclScope::Block { .. })
             && !is_fn
-            && storage.contains(TypeModifiers::EXTERN);
+            && storage.contains(StorageClass::EXTERN);
         if !block_extern {
             Self::warn_cleanup_ignored(var.pos);
         }
@@ -745,7 +744,7 @@ impl Parser<'_> {
         let callee = Self::typed_expr(ExprKind::Ident(c.func), func_typ, c.pos);
         let operand = Self::typed_expr(ExprKind::Ident(c.var), c.typ, c.pos);
         self.check_addressable(&operand, c.pos);
-        let ptr = self.types.pointer_to(c.typ);
+        let ptr = self.types.intern(Type::pointer(c.typ));
         let arg = Self::typed_expr(
             ExprKind::Unary {
                 op: UnaryOp::AddrOf,
@@ -762,10 +761,10 @@ impl Parser<'_> {
     /// warns, and the type is the one written without them.
     fn check_typedef_function_specifiers(&self, specs: &DeclSpecs, name: StringId, pos: Position) {
         let spelled = self.idents.get_opt(name).unwrap_or("");
-        if specs.storage_class.contains(TypeModifiers::INLINE) {
+        if specs.storage_class.contains(StorageClass::INLINE) {
             diag::pedwarn_default_args(pos, "typedef '{0}' declared 'inline'", &[spelled]);
         }
-        if specs.ty.modifiers.contains(TypeModifiers::NORETURN) {
+        if specs.storage_class.contains(StorageClass::NORETURN) {
             diag::pedwarn_default_args(pos, "typedef '{0}' declared '_Noreturn'", &[spelled]);
         }
     }
@@ -786,39 +785,39 @@ impl Parser<'_> {
         if is_fn {
             // 6.7.1p7 (block-scope `static` is reported with linkage).
             if storage.intersects(
-                TypeModifiers::THREAD_LOCAL | TypeModifiers::AUTO | TypeModifiers::REGISTER,
+                StorageClass::THREAD_LOCAL | StorageClass::AUTO | StorageClass::REGISTER,
             ) {
                 diag::error_args(pos, "invalid storage class for function '{0}'", &[spelled]);
             }
             // 6.7.4p4: no function specifier on `main` in a hosted program.
-            if file && spelled == "main" && storage.contains(TypeModifiers::INLINE) {
+            if file && spelled == "main" && storage.contains(StorageClass::INLINE) {
                 diag::pedwarn_default(pos, &gettext("cannot inline function 'main'"));
             }
             return;
         }
         // 6.7.4p1: the function specifiers are for functions only. gcc warns.
-        if storage.contains(TypeModifiers::INLINE) {
+        if storage.contains(StorageClass::INLINE) {
             diag::pedwarn_default_args(pos, "variable '{0}' declared 'inline'", &[spelled]);
         }
-        if specs.ty.modifiers.contains(TypeModifiers::NORETURN) {
+        if storage.contains(StorageClass::NORETURN) {
             diag::pedwarn_default_args(pos, "variable '{0}' declared '_Noreturn'", &[spelled]);
         }
         if file {
             // 6.9p2: no `auto` or `register` on an external declaration --
             // except gcc's global register variable, `register int r
             // __asm__("r14");`, which names its register.
-            if storage.contains(TypeModifiers::AUTO) {
+            if storage.contains(StorageClass::AUTO) {
                 diag::error_args(
                     pos,
                     "file-scope declaration of '{0}' specifies 'auto'",
                     &[spelled],
                 );
             }
-            if storage.contains(TypeModifiers::REGISTER) && self.pending_asm_label.is_none() {
+            if storage.contains(StorageClass::REGISTER) && self.pending_asm_label.is_none() {
                 diag::error_args(pos, "register name not specified for '{0}'", &[spelled]);
             }
-        } else if storage.contains(TypeModifiers::THREAD_LOCAL)
-            && !storage.intersects(TypeModifiers::STATIC | TypeModifiers::EXTERN)
+        } else if storage.contains(StorageClass::THREAD_LOCAL)
+            && !storage.intersects(StorageClass::STATIC | StorageClass::EXTERN)
         {
             // 6.7.1p3: at block scope `_Thread_local` needs `static` or
             // `extern`; alone it was silently an automatic variable.
@@ -839,20 +838,19 @@ impl Parser<'_> {
         let spelled = self.idents.get_opt(name).unwrap_or("type name");
         let t = self.types.get(typ);
         if t.modifiers.contains(TypeModifiers::RESTRICT) {
-            let restrictable = t.kind == TypeKind::Pointer
-                && t.base
-                    .is_some_and(|b| self.types.kind(b) != TypeKind::Function);
+            let restrictable = matches!(
+                t.data,
+                crate::types::TypeData::Pointer { to } if self.types.kind(to) != TypeKind::Function
+            );
             if !restrictable {
                 diag::error(pos, &gettext("invalid use of 'restrict'"));
             }
         }
-        match t.kind {
-            TypeKind::Function => {
-                let ret = t.base.expect("a function type has a return type");
-                let params = t.params.clone().unwrap_or_default();
+        match &t.data {
+            crate::types::TypeData::Function(ft) => {
+                let ret = ft.ret;
+                let params = ft.params.clone().unwrap_or_default();
                 match self.types.kind(ret) {
-                    // A GNU vector is a value, and may be returned.
-                    TypeKind::Array if self.types.is_vector(ret) => {}
                     TypeKind::Array => diag::error_args(
                         pos,
                         "'{0}' declared as function returning an array",
@@ -869,10 +867,9 @@ impl Parser<'_> {
                     self.check_derived_types(param, StringId::EMPTY, pos);
                 }
             }
-            TypeKind::Pointer | TypeKind::Array => {
-                if let Some(base) = t.base {
-                    self.check_derived_types(base, name, pos);
-                }
+            crate::types::TypeData::Pointer { to: base }
+            | crate::types::TypeData::Array { of: base, .. } => {
+                self.check_derived_types(*base, name, pos);
             }
             _ => {}
         }
@@ -953,16 +950,19 @@ impl Parser<'_> {
         // or the attribute on this declarator or on any earlier declaration
         // of the name. `__typeof__` of the function takes them off again
         // (`TypeTable::without_function_decl_attrs`).
-        let noreturn = specs.ty.modifiers.contains(TypeModifiers::NORETURN) || attrs.noreturn;
-        let current = self.types.get(*typ);
-        if (noreturn && !current.noreturn)
-            || (attrs.returns_twice && !current.returns_twice)
-            || (attrs.nothrow && !current.nothrow)
-        {
-            let mut func = current.clone();
-            func.noreturn |= noreturn;
-            func.returns_twice |= attrs.returns_twice;
-            func.nothrow |= attrs.nothrow;
+        let noreturn = specs.storage_class.contains(StorageClass::NORETURN) || attrs.noreturn;
+        let current = self.types.fn_type(*typ);
+        if current.is_some_and(|f| {
+            (noreturn && !f.noreturn)
+                || (attrs.returns_twice && !f.returns_twice)
+                || (attrs.nothrow && !f.nothrow)
+        }) {
+            let mut func = self.types.get(*typ).clone();
+            if let Some(f) = func.fn_type_mut() {
+                f.noreturn |= noreturn;
+                f.returns_twice |= attrs.returns_twice;
+                f.nothrow |= attrs.nothrow;
+            }
             *typ = self.types.intern(func);
         }
         Some(attrs)
@@ -982,6 +982,8 @@ impl Parser<'_> {
         let typ = sym.typ;
         let is_typedef = sym.is_typedef();
         let has_linkage = sym.linkage != Linkage::None;
+        let new_storage = sym.storage_class;
+        let new_declared = sym.declared;
         if let Ok(id) = self.symbols.declare(sym) {
             return Some(id);
         }
@@ -997,6 +999,11 @@ impl Parser<'_> {
         let prior = self.symbols.get(existing).typ;
         if !is_typedef && self.types.types_compatible(prior, typ) {
             self.symbols.get_mut(existing).typ = self.types.composite_type(typ, prior);
+        }
+        if !new_storage.contains(StorageClass::EXTERN) || new_declared.definition {
+            let sym_mut = self.symbols.get_mut(existing);
+            sym_mut.storage_class.remove(StorageClass::EXTERN);
+            sym_mut.declared = sym_mut.declared.followed_by(new_declared);
         }
         Some(existing)
     }
@@ -1139,6 +1146,7 @@ impl Parser<'_> {
             );
         }
         let value = self.lvalue_converted_type(init.typ.unwrap_or(self.types.int_id));
+        let value = self.types.without_bitfield_precision(value);
         let quals = specs.ty.modifiers & Type::QUALIFIERS;
         Ok((self.types.qualified_with(value, quals), init))
     }
@@ -1189,18 +1197,18 @@ impl Parser<'_> {
     /// time, and an extent known only at run time gave it none.
     fn check_variably_modified_storage(
         &mut self,
-        storage_class: TypeModifiers,
+        storage_class: StorageClass,
         name: StringId,
         typ: TypeId,
         pos: Position,
     ) {
-        if storage_class.contains(TypeModifiers::EXTERN) {
+        if storage_class.contains(StorageClass::EXTERN) {
             diag::error(
                 pos,
                 &gettext("object with variably modified type must have no linkage"),
             );
         } else if self.types.kind(typ) == TypeKind::Array
-            && storage_class.intersects(TypeModifiers::STATIC | TypeModifiers::THREAD_LOCAL)
+            && storage_class.intersects(StorageClass::STATIC | StorageClass::THREAD_LOCAL)
         {
             diag::error_args(
                 pos,

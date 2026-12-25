@@ -9,9 +9,7 @@
 // `__attribute__((ms_abi))`: the Microsoft x64 calling convention on x86-64
 //
 
-use crate::common::{
-    aarch64_cross_available, asm_for_at, compile_and_run, interop_aarch64, interop_host,
-};
+use crate::common::{asm_for_at, compile_and_run, interop_aarch64, interop_host};
 
 const CALLEE: &str = r#"
 /* `MS` and `struct S24` are TYPES's, which precedes this unit. */
@@ -117,8 +115,7 @@ struct S200 { long v[25]; };
    convention c17 follows -- writes it through the hidden pointer, and
    `_Float16`, which it disagrees on too. True everywhere but Apple, where
    clang is the other half of the interop pair -- and true there for the
-   single-unit runs, which c17 compiles alone and which define `C17_ALONE`.
-   `cc/DECISIONS.md` records the divergence. */
+   single-unit runs, which c17 compiles alone and which define `C17_ALONE`. */
 #if !defined(__APPLE__) || defined(C17_ALONE)
 #define WIDE_SCALARS 1
 #endif
@@ -718,10 +715,6 @@ fn codegen_ms_abi_is_ignored_on_aarch64() {
     // The warning, and `-Wno-attributes` silencing it, compile in process:
     // `codegen_ms_abi_is_ignored_on_aarch64_with_a_warning` in
     // `cc/test_asm/codegen_ms_abi.rs`.
-    if !aarch64_cross_available() {
-        eprintln!("skipping the aarch64 run: no cross toolchain");
-        return;
-    }
     interop_aarch64(
         "ms_abi_a64",
         r#"

@@ -13,7 +13,7 @@
 
 pub mod asm_operand;
 pub(crate) mod bitset;
-mod build;
+pub(crate) mod build;
 pub mod cfg;
 pub(crate) mod constfold;
 pub mod constglobal;
@@ -47,6 +47,7 @@ pub mod memexpand;
 pub mod memloc;
 pub mod objsize;
 pub(crate) mod padding;
+pub mod post_opt_checks;
 pub mod propagate;
 pub mod range;
 pub mod sccp;
@@ -67,8 +68,6 @@ use crate::units::{Bits, ByteSize};
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 
-/// Operands a typical instruction reads; see [`Instruction::uses`].
-const DEFAULT_USE_CAPACITY: usize = 4;
 const DEFAULT_PARAM_CAPACITY: usize = 8;
 
 // Call ABI Information
@@ -256,6 +255,49 @@ impl From<FloatCmp> for Opcode {
 /// A *signaling* NaN operand raises invalid in nearly everything; Annex F
 /// leaves signaling NaNs unspecified (C17 F.2.1), so `Never` means "for any
 /// other operand".
+/// Side-effect classification of an IR instruction.
+///
+/// One predicate shared by `dce::is_root`, `propagate::rewritable`, and
+/// `ifconv::is_speculatable` so deletion, constant-folding, and speculation
+/// cannot drift apart on what an instruction may do.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InsnEffect {
+    /// Computes a value from its operands alone: no memory access, no trap,
+    /// no floating-point exception, no control-flow or ordering effect.
+    Pure,
+    /// No observable side effect on valid inputs, but may trap or exhibit UB
+    /// on invalid inputs (non-observable `Load`, integer division/remainder,
+    /// shifts, bit-scan on zero, frame/return address). May be deleted when
+    /// dead, must not be speculated into a path that would not have run it.
+    MayTrap,
+    /// Floating-point operation that may raise an IEEE exception flag (or
+    /// depend on rounding mode). May be deleted when dead, must not be
+    /// speculated without proving no exception is raised.
+    MayRaiseFp,
+    /// Observable side effect or structural anchor (volatile/segment `Load`,
+    /// `Store`, `Call`, `Asm`, `Fence`, atomics, terminators, `Entry`,
+    /// `LifetimeEnd`, `LandingPad`, `Memset`/`Memcpy`/`Memmove`, `Va*`,
+    /// `Alloca`, `StackSave`/`StackRestore`, `Setjmp`). Never deleted by DCE,
+    /// speculated, or overwritten by a constant fold.
+    Observable,
+}
+
+/// Which structural phase a [`Function`]'s IR is in.
+///
+/// Asserted by SSA-only analyses (`ConstMap`, `AddrMap`) so running them on
+/// pre-SSA (`Memory`) or post-lowering (`Lowered`) IR panics with an ICE
+/// instead of silently miscompiling on multi-def pseudos.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum IrForm {
+    /// Linearized locals in stack memory, before `ssa_convert`.
+    Memory,
+    /// Single-definition SSA form, after `ssa_convert` and before lowering.
+    #[default]
+    Ssa,
+    /// Post-`lower_function` form: phis eliminated into multi-def `Copy`s.
+    Lowered,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FpRaise {
     /// Raises nothing: every integer and memory operation, and the
@@ -554,10 +596,6 @@ pub enum Opcode {
     Lo64,   // Extract low 64 bits from 128-bit pseudo
     Hi64,   // Extract high 64 bits from 128-bit pseudo
     Pair64, // Combine two 64-bit pseudos into 128-bit: target = (src[0]=lo, src[1]=hi)
-    AddC,   // 64-bit add with carry output: target = src[0] + src[1], sets carry
-    AdcC, // 64-bit add with carry in+out: target = src[0] + src[1] + carry; src[2] = carry producer
-    SubC, // 64-bit sub with borrow output: target = src[0] - src[1], sets borrow
-    SbcC, // 64-bit sub with borrow in+out: target = src[0] - src[1] - borrow; src[2] = borrow producer
     UMulHi, // Upper 64 bits of unsigned 64×64 multiply: target = (src[0] * src[1]) >> 64
     /// The lifetime of the local `InsnExtra::lifetime_of` names ends here:
     /// control falls out of the block that declared it (C17 6.2.4p6). Named
@@ -961,7 +999,7 @@ impl Opcode {
             | Unreachable | Trap | FrameAddress | ReturnAddress | Setjmp | Longjmp | AtomicLoad
             | AtomicStore | AtomicSwap | AtomicCas | AtomicFetchAdd | AtomicFetchSub
             | AtomicFetchAnd | AtomicFetchOr | AtomicFetchXor | Fence | Lo64 | Hi64 | Pair64
-            | AddC | AdcC | SubC | SbcC | UMulHi | LifetimeEnd | LandingPad => FpRaise::Never,
+            | UMulHi | LifetimeEnd | LandingPad => FpRaise::Never,
         }
     }
 
@@ -1266,10 +1304,6 @@ impl Opcode {
             Opcode::Lo64 => "lo64",
             Opcode::Hi64 => "hi64",
             Opcode::Pair64 => "pair64",
-            Opcode::AddC => "addc",
-            Opcode::AdcC => "adcc",
-            Opcode::SubC => "subc",
-            Opcode::SbcC => "sbcc",
             Opcode::UMulHi => "umulhi",
             Opcode::LifetimeEnd => "lifetime.end",
             Opcode::LandingPad => "landingpad",
@@ -1438,7 +1472,7 @@ every_opcode! {
     Popcount32, Popcount64, Alloca, StackSave, StackRestore, Memset, Memcpy, Memmove, Signbit,
     Unreachable, Trap, FrameAddress, ReturnAddress, Setjmp, Longjmp, Asm, AtomicLoad, AtomicStore,
     AtomicSwap, AtomicCas, AtomicFetchAdd, AtomicFetchSub, AtomicFetchAnd, AtomicFetchOr,
-    AtomicFetchXor, Fence, Lo64, Hi64, Pair64, AddC, AdcC, SubC, SbcC, UMulHi, LifetimeEnd,
+    AtomicFetchXor, Fence, Lo64, Hi64, Pair64, UMulHi, LifetimeEnd,
     LandingPad,
 }
 
@@ -1858,6 +1892,51 @@ macro_rules! mention_slots {
     }};
 }
 
+/// Every `PseudoId` slot of an [`Instruction`] that [`Instruction::uses`]
+/// reads: `src`, `phi_list` (except on `PhiSource`, where `phi_list` is a
+/// back-pointer to the defining `Phi`), `indirect_target`, and inline-asm
+/// `inputs` plus memory `outputs` (whose pseudo is the address operand).
+/// Expanded once shared and once `mut` so reading and rewriting uses share
+/// one definition and cannot drift apart.
+macro_rules! use_slots {
+    ($insn:expr $(, $m:tt)?) => {{
+        let is_phi_source = $insn.op == Opcode::PhiSource;
+        let Instruction {
+            src,
+            phi_list,
+            extra,
+            ..
+        } = $insn;
+        let (indirect, asm) = match extra {
+            Some(e) => {
+                let InsnExtra {
+                    indirect_target,
+                    asm_data,
+                    ..
+                } = &$($m)? **e;
+                (Some(indirect_target), Some(asm_data))
+            }
+            None => (None, None),
+        };
+        let phi_uses = if is_phi_source { None } else { Some(phi_list) };
+        src.into_iter()
+            .chain(phi_uses.into_iter().flatten().map(|(_, p)| p))
+            .chain(indirect.into_iter().flatten())
+            .chain(
+                asm.into_iter()
+                    .flatten()
+                    .flat_map(|d| {
+                        (&$($m)? d.inputs).into_iter().chain(
+                            (&$($m)? d.outputs)
+                                .into_iter()
+                                .filter(|o| o.is_memory()),
+                        )
+                    })
+                    .map(|c| &$($m)? c.pseudo),
+            )
+    }};
+}
+
 /// How a `Load` or `Store` reaches the object it accesses, as the
 /// object's type says: whether the object is `volatile`, and which address
 /// space it is in. A site whose access is of another type than the object's
@@ -1971,6 +2050,10 @@ pub struct InsnExtra {
     /// For variadic calls: index where variadic arguments start (0-based)
     /// All arguments at this index and beyond are variadic (should be passed on stack)
     pub variadic_arg_start: Option<usize>,
+    /// For calls through an unprototyped function type (`int f();`): System V
+    /// AMD64 requires `%al` to record the XMM argument count just as for
+    /// variadic calls.
+    pub unprototyped_call: bool,
     /// For calls: the argument list ended with `__builtin_va_arg_pack()`.
     ///
     /// The enclosing function's own variadic arguments belong here, and are
@@ -2015,11 +2098,15 @@ pub struct InsnExtra {
     pub abi_info: Option<Box<CallAbiInfo>>,
     /// For atomic operations: memory ordering constraint
     pub memory_order: MemoryOrder,
+    /// For hardware atomic operations: exact lock-free operand width (1, 2, 4, or 8 bytes).
+    pub atomic_width: Option<crate::target::AtomicWidth>,
     /// For `Fence`: whether it orders against other threads or only a
     /// signal handler on this one.
     pub fence_scope: FenceScope,
     /// For `LifetimeEnd`: the local whose lifetime ends.
     pub lifetime_of: Option<PseudoId>,
+    /// For `Alloca`: required alignment in bytes (0 means ABI default 16).
+    pub alloca_align: u64,
     /// For `Simd(Shuffle)`: the lanes it picks.
     pub shuffle: Option<ShuffleIndices>,
 }
@@ -2031,6 +2118,7 @@ static NO_EXTRA: InsnExtra = InsnExtra {
     switch_default: None,
     arg_types: Vec::new(),
     variadic_arg_start: None,
+    unprototyped_call: false,
     ends_with_va_arg_pack: false,
     is_noreturn_call: false,
     returns_twice_call: false,
@@ -2043,8 +2131,10 @@ static NO_EXTRA: InsnExtra = InsnExtra {
     asm_data: None,
     abi_info: None,
     memory_order: MemoryOrder::Relaxed,
+    atomic_width: None,
     fence_scope: FenceScope::Thread,
     lifetime_of: None,
+    alloca_align: 0,
     shuffle: None,
 };
 
@@ -2284,6 +2374,43 @@ impl Instruction {
         self
     }
 
+    /// Set the exact hardware width for a lock-free atomic instruction.
+    pub fn with_atomic_width(mut self, width: crate::target::AtomicWidth) -> Self {
+        self.size = width.bits();
+        self.extra_mut().atomic_width = Some(width);
+        self
+    }
+
+    /// The exact lock-free hardware width of an atomic instruction.
+    ///
+    /// Panics with an ICE if a non-lock-free width somehow reached a backend.
+    pub fn atomic_width(&self) -> crate::target::AtomicWidth {
+        self.extra().atomic_width.unwrap_or_else(|| {
+            self.size
+                .whole_bytes()
+                .and_then(|b| crate::target::AtomicWidth::of_bytes(u64::from(b)))
+                .unwrap_or_else(|| {
+                    panic!(
+                        "internal compiler error: atomic instruction {:?} has non-lock-free width {} bits",
+                        self.op,
+                        self.size.get()
+                    )
+                })
+        })
+    }
+
+    /// Set the required byte alignment of an `Alloca` instruction.
+    pub fn with_alloca_align(mut self, align: u64) -> Self {
+        self.extra_mut().alloca_align = align;
+        self
+    }
+
+    /// Required byte alignment of an `Alloca` instruction, at least the
+    /// 16-byte stack ABI minimum.
+    pub fn alloca_align(&self) -> u64 {
+        self.extra().alloca_align.max(16)
+    }
+
     /// The order a `Fence` asks the hardware for: its own for a thread
     /// fence, and `None` for a signal fence, which needs no instruction.
     /// What each back end maps to its barrier.
@@ -2331,7 +2458,63 @@ impl Instruction {
     /// does this reach?" is [`Opcode::may_access_memory`] at the opcode
     /// level. A pass that moves memory must satisfy both.
     ///
-    /// Note on relaxed atomics: a `MemoryOrder::Relaxed` atomic op
+    /// Note on relaxed atomics: a `MemoryOrder::Relaxed` atomic op has no
+    /// inter-thread ordering guarantee, but the atomic access itself is still
+    /// a side-effecting memory op that a reordering pass cannot freely move
+    /// past unrelated loads/stores.
+    pub fn is_memory_barrier(&self) -> bool {
+        match self.op {
+            Opcode::Asm => self
+                .extra()
+                .asm_data
+                .as_ref()
+                .is_some_and(|d| d.clobbers.iter().any(|c| c == "memory")),
+            Opcode::Fence | Opcode::Call | Opcode::Setjmp | Opcode::Longjmp | Opcode::Trap => true,
+            op => op.is_atomic(),
+        }
+    }
+
+    /// Classify this instruction's side-effect category (`InsnEffect`).
+    ///
+    /// Pass `Some(types)` when a `TypeTable` is available so exact
+    /// floating-point conversions (e.g. `float -> double`) classify as `Pure`;
+    /// passing `None` classifies conversion opcodes conservatively as
+    /// `MayRaiseFp`, which is still sufficient for `dce::is_root` and
+    /// `propagate::rewritable`.
+    pub fn effect(&self, types: Option<&TypeTable>) -> InsnEffect {
+        if self.op.has_side_effects()
+            || (self.op == Opcode::Load && self.access().observable())
+            || self.is_volatile_access()
+        {
+            return InsnEffect::Observable;
+        }
+        match self.op {
+            Opcode::Load
+            | Opcode::DivS
+            | Opcode::DivU
+            | Opcode::ModS
+            | Opcode::ModU
+            | Opcode::Shl
+            | Opcode::Lsr
+            | Opcode::Asr
+            | Opcode::Ctz32
+            | Opcode::Ctz64
+            | Opcode::Clz32
+            | Opcode::Clz64
+            | Opcode::FrameAddress
+            | Opcode::ReturnAddress => return InsnEffect::MayTrap,
+            _ => {}
+        }
+        match self.op.fp_raise() {
+            FpRaise::Never => InsnEffect::Pure,
+            FpRaise::May => InsnEffect::MayRaiseFp,
+            FpRaise::Conversion => match types {
+                Some(t) if !self.may_raise_fp_exception(t) => InsnEffect::Pure,
+                _ => InsnEffect::MayRaiseFp,
+            },
+        }
+    }
+
     /// Does this instruction mention `id` in any operand position at all?
     ///
     /// **The canonical enumeration of every place a `PseudoId` can be written
@@ -2385,33 +2568,15 @@ impl Instruction {
     /// back-pointer to the `Phi` it feeds, not an operand. Counting it as a
     /// use makes the value look live to DCE and makes a def-use graph report
     /// an edge that runs the wrong way.
-    pub fn uses(&self) -> Vec<PseudoId> {
-        let mut uses = Vec::with_capacity(DEFAULT_USE_CAPACITY);
+    pub fn uses(&self) -> impl Iterator<Item = PseudoId> + '_ {
+        use_slots!(self).copied()
+    }
 
-        uses.extend(self.src.iter().copied());
-
-        if self.op != Opcode::PhiSource {
-            for (_, pseudo) in &self.phi_list {
-                uses.push(*pseudo);
-            }
-        }
-
-        if let Some(indirect) = self.extra().indirect_target {
-            uses.push(indirect);
-        }
-
-        if let Some(ref asm_data) = self.extra().asm_data {
-            for input in &asm_data.inputs {
-                uses.push(input.pseudo);
-            }
-            for output in &asm_data.outputs {
-                if output.is_memory() {
-                    uses.push(output.pseudo);
-                }
-            }
-        }
-
-        uses
+    /// Rewrite every pseudo this instruction reads: each slot [`Self::uses`]
+    /// yields, built on the same slot walk so reading and rewriting uses
+    /// cannot drift apart.
+    pub fn for_each_use_mut(&mut self, f: impl FnMut(&mut PseudoId)) {
+        use_slots!(self, mut).for_each(f);
     }
 
     /// Create a return instruction
@@ -2533,7 +2698,11 @@ impl Instruction {
         size: Bits,
     ) -> Self {
         if op.is_comparison() {
-            let int = crate::types::TypeTable::new(&crate::target::Target::host()).int_id;
+            let int = crate::types::TypeTable::new(&crate::target::Target::new(
+                crate::target::Arch::X86_64,
+                crate::target::Os::Linux,
+            ))
+            .int_id;
             Self::compare(op, target, (a, b), (typ, size), (int, Bits::new(32)))
         } else {
             Self::binop(op, target, a, b, typ, size)
@@ -2573,6 +2742,14 @@ impl Instruction {
         } else {
             self.size
         }
+    }
+
+    /// Operation register width in bits: the instruction's result type width
+    /// (falling back to `self.size`), clamped up to at least 32 bits (ISEL-9).
+    pub fn op_width(&self, types: &crate::types::TypeTable) -> Bits {
+        self.typ
+            .map_or(self.size, |t| types.value_bits(t))
+            .max(Bits::new(32))
     }
 
     /// Create a unary operation
@@ -2967,7 +3144,9 @@ impl fmt::Display for InstructionDisplay<'_> {
                 }
             }
             Opcode::Call => {
-                if let Some(func) = &this.extra().func_name {
+                if let Some(target) = this.extra().indirect_target {
+                    write!(f, " *{}", ctx.pseudo(target))?;
+                } else if let Some(func) = &this.extra().func_name {
                     write!(f, " {}", func)?;
                 }
                 write!(f, "(")?;
@@ -3253,8 +3432,8 @@ pub struct ImplicitParamCopy {
     /// Deciding by size stored the pointer into the local and the inlined body
     /// read it as a pair of floats.
     ///
-    /// Recorded here because only the linearizer can answer it: the inliner
-    /// has no `TypeTable` to ask.
+    /// Recorded here at linearization time so the inliner knows directly
+    /// whether the ABI delivered this parameter by address or by value.
     pub arg_is_address: bool,
 }
 
@@ -3271,8 +3450,12 @@ pub struct FunctionDecl {
 /// A function in IR form
 #[derive(Debug, Clone)]
 pub struct Function {
-    /// Function name
+    /// Function name (assembler/linkage name; plain string, never carrying
+    /// an in-band marker).
     pub name: String,
+    /// Original C identifier when renamed by `__asm__("label")` (for DWARF
+    /// `DW_AT_name` alongside `DW_AT_linkage_name`).
+    pub c_name: Option<String>,
     /// The definition as the source wrote it; `None` for a function the
     /// compiler made up.
     pub declared: Option<FunctionDecl>,
@@ -3435,6 +3618,8 @@ pub struct Function {
     /// every declared parameter one `Arg` along. Read it through
     /// [`Function::sret_arg`].
     pub sret: Option<PseudoId>,
+    /// Which structural phase this function's IR is currently in.
+    pub form: IrForm,
     /// Block ID -> index in `blocks` vec (O(1) lookup)
     block_idx: HashMap<BasicBlockId, usize>,
     /// Pseudo ID -> index in `pseudos` vec (O(1) lookup)
@@ -3445,6 +3630,7 @@ impl Default for Function {
     fn default() -> Self {
         Self {
             name: String::new(),
+            c_name: None,
             declared: None,
             symbol_attrs: Default::default(),
             align: None,
@@ -3485,6 +3671,7 @@ impl Default for Function {
             implicit_param_copies: Vec::new(),
             ret_is_address: false,
             sret: None,
+            form: IrForm::Ssa,
             block_idx: HashMap::new(),
             pseudo_idx: HashMap::new(),
         }
@@ -3510,8 +3697,8 @@ impl Function {
             return true;
         }
         let exported = matches!(
-            self.symbol_attrs.visibility.as_deref(),
-            None | Some("default")
+            self.symbol_attrs.visibility,
+            None | Some(crate::token::preprocess::SymbolVisibility::Default)
         );
         exports_interposable && exported && !self.is_inline
     }
@@ -3734,24 +3921,6 @@ impl Function {
     /// [`Function::sret`]; it shifts every declared parameter one `Arg` along.
     pub fn sret_arg(&self) -> Option<PseudoId> {
         self.sret
-    }
-
-    /// The pseudos an inline `asm` writes as outputs.
-    ///
-    /// An asm output is a second definition of its pseudo, the one invariant
-    /// I1 deliberately exempts, so for these "the instruction that defines
-    /// %n" says nothing about the value: a tied operand (`"0"(x)`) is even
-    /// written as a `Copy` into the output pseudo *before* the asm. Every
-    /// pass that follows a pseudo to its definition, or folds a use of it,
-    /// leaves these alone; asking here keeps them answering alike, because a
-    /// pass that folds what the others would not is the one that miscompiles.
-    pub fn asm_defined_pseudos(&self) -> HashSet<PseudoId> {
-        self.blocks
-            .iter()
-            .flat_map(|bb| &bb.insns)
-            .filter_map(|insn| insn.extra().asm_data.as_deref())
-            .flat_map(|asm| asm.outputs.iter().map(|o| o.pseudo))
-            .collect()
     }
 
     /// The type the caller passes for the parameter an `Arg(arg)` pseudo
@@ -4207,13 +4376,19 @@ pub(crate) struct GlobalStorage {
     pub(crate) is_const: bool,
     /// C11 `_Thread_local` / GCC `__thread`.
     pub(crate) is_thread_local: bool,
+    /// True when the declaration had no initializer (C17 6.9.2p2 tentative
+    /// definition); false when an initializer was written (even `{}` or `0`).
+    pub(crate) is_tentative: bool,
 }
 
 /// A global variable definition with full metadata
 #[derive(Debug, Clone)]
 pub struct GlobalDef {
-    /// Variable name
+    /// Variable name (assembler/linkage name).
     pub name: String,
+    /// Original C identifier when renamed by `__asm__("label")` (for DWARF
+    /// `DW_AT_name` alongside `DW_AT_linkage_name`).
+    pub c_name: Option<String>,
     /// Variable type
     pub typ: TypeId,
     /// Initializer (None for uninitialized)
@@ -4226,6 +4401,10 @@ pub struct GlobalDef {
     /// `.rodata` (no relocations) or `.data.rel.ro` (relocations) instead of
     /// the writable `.data` section.
     pub is_const: bool,
+    /// True when no declaration of this global in the translation unit carried
+    /// an initializer (a C17 6.9.2p2 tentative definition). Distinguishes
+    /// `int y;` (`.comm` under `-fcommon`) from `int y = {};` (a definition).
+    pub is_tentative: bool,
     /// Explicit alignment from _Alignas specifier (None = use natural alignment)
     pub explicit_align: Option<u32>,
     /// `weak`, `used`, `section(...)`, `visibility(...)`.
@@ -4244,11 +4423,13 @@ impl GlobalDef {
     pub fn new(name: impl Into<String>, typ: TypeId, init: Initializer) -> Self {
         Self {
             name: name.into(),
+            c_name: None,
             typ,
             init,
             is_thread_local: false,
             is_static: false,
             is_const: false,
+            is_tentative: false,
             explicit_align: None,
             symbol_attrs: Default::default(),
             asm_before: 0,
@@ -4346,8 +4527,8 @@ pub struct SymbolAlias {
     pub is_static: bool,
     /// `weak`: `.weak` rather than `.globl`.
     pub weak: bool,
-    /// `visibility("...")`, verbatim, as on any other symbol.
-    pub visibility: Option<String>,
+    /// `visibility("...")`, parsed to [`crate::token::preprocess::SymbolVisibility`].
+    pub visibility: Option<crate::token::preprocess::SymbolVisibility>,
 }
 
 // Module (Translation Unit)
@@ -4367,13 +4548,14 @@ impl Module {
     /// bound, through the PLT, to whatever the executable exported under the
     /// same names: a CPython extension carrying its own copy of the parser
     /// ran the interpreter's instead.
-    pub fn apply_default_visibility(&mut self, how: &str) {
-        if how == "default" {
+    pub fn apply_default_visibility(&mut self, how: crate::token::preprocess::SymbolVisibility) {
+        if how == crate::token::preprocess::SymbolVisibility::Default {
             return;
         }
-        let set = |slot: &mut Option<String>, is_static: bool| {
+        let set = |slot: &mut Option<crate::token::preprocess::SymbolVisibility>,
+                   is_static: bool| {
             if !is_static && slot.is_none() {
-                *slot = Some(how.to_string());
+                *slot = Some(how);
             }
         };
         for func in self.functions.iter_mut().filter(|f| f.emit) {
@@ -4484,6 +4666,10 @@ pub struct Module {
     /// External symbols (declared extern but not defined in this module)
     /// These need GOT access on macOS
     pub extern_symbols: HashSet<String>,
+    /// Assembler symbol names declared with GCC `__asm__("label")` that must
+    /// reach the assembler verbatim without target prefix decoration (e.g.
+    /// Mach-O leading `_`).
+    pub verbatim_symbols: std::collections::BTreeSet<String>,
     /// Whether an exported definition of this unit may be replaced at load
     /// time by another object's -- gcc's semantic interposition: code for a
     /// shared object (`-fpic`, `-fPIC`, `-shared`) without
@@ -4513,6 +4699,11 @@ pub struct Module {
     /// bits into a scaled load or store (aarch64 `:lo12:`) needs it; a
     /// definition's alignment is on its `GlobalDef`.
     pub extern_object_align: HashMap<String, u32>,
+    /// The declared type of each data object declared `extern` here and not
+    /// defined (or resolved as an alias). Used by `memloc::ModuleInfo` to
+    /// distinguish ordinary `extern` globals from `volatile`/`_Atomic` ones
+    /// rather than treating every external declaration as hostile.
+    pub extern_object_types: HashMap<String, TypeId>,
     /// `__attribute__((alias))` symbols, in declaration order, each checked
     /// to name something this unit defines.
     pub aliases: Vec<SymbolAlias>,
@@ -4556,14 +4747,24 @@ struct AppendIndex {
 }
 
 impl AppendIndex {
+    /// Drop all cached positions (called whenever items are removed or reordered).
+    fn clear(&mut self) {
+        self.pos.clear();
+        self.indexed = 0;
+    }
+
     /// O(1) read-only lookup when kept up to date via [`Self::record`],
-    /// falling back to the unindexed tail if entries were pushed directly.
+    /// falling back to the unindexed tail if entries were pushed directly,
+    /// and to a full scan if a cached entry no longer matches its slot.
     fn get<T>(&self, items: &[T], key: impl Fn(&T) -> &str, want: &str) -> Option<usize> {
         if self.indexed <= items.len() {
             if let Some(&i) = self.pos.get(want) {
                 if i < items.len() && key(&items[i]) == want {
                     return Some(i);
                 }
+                // Cached entry drifted (list was mutated outside `record`/`clear`):
+                // fall back to a full scan so we never return a stale `None`.
+                return items.iter().position(|x| key(x) == want);
             }
             if let Some(rel) = items[self.indexed..].iter().position(|x| key(x) == want) {
                 return Some(self.indexed + rel);
@@ -4579,6 +4780,9 @@ impl AppendIndex {
         if self.indexed == index {
             self.pos.entry(name).or_insert(index);
             self.indexed = new_len;
+        } else if self.indexed > index {
+            // The backing Vec shrank before this append; drop stale indices.
+            self.clear();
         }
     }
 
@@ -4696,6 +4900,26 @@ impl Module {
         self.global_idx.record(key, idx, self.globals.len());
     }
 
+    /// Retain functions matching `keep`, invalidating the name index so
+    /// subsequent lookups stay accurate.
+    pub fn retain_functions(&mut self, keep: impl FnMut(&Function) -> bool) {
+        let before = self.functions.len();
+        self.functions.retain(keep);
+        if self.functions.len() != before {
+            self.function_idx.clear();
+        }
+    }
+
+    /// Retain globals matching `keep`, invalidating the name index so
+    /// subsequent lookups stay accurate.
+    pub fn retain_globals(&mut self, keep: impl FnMut(&GlobalDef) -> bool) {
+        let before = self.globals.len();
+        self.globals.retain(keep);
+        if self.globals.len() != before {
+            self.global_idx.clear();
+        }
+    }
+
     /// O(1) read-only lookup of a defined global by name.
     pub fn global(&self, name: &str) -> Option<&GlobalDef> {
         let i = self
@@ -4802,9 +5026,9 @@ impl Module {
     /// has one.
     ///
     /// A C tentative definition is completed rather than duplicated: if a
-    /// global of the same name exists with `Initializer::None`, this
-    /// definition replaces it, and a tentative definition after an
-    /// initialized one is merged into it.
+    /// global of the same name exists with `is_tentative`, this definition
+    /// replaces it, and a tentative definition after a non-tentative one is
+    /// merged into it.
     ///
     /// `typ` is the object's type alone: its storage class is in `storage`,
     /// and the parser gives every declarator of static storage duration its
@@ -4825,18 +5049,13 @@ impl Module {
             is_static,
             is_const,
             is_thread_local,
+            is_tentative,
         } = storage;
         let name = name.into();
-        debug_assert!(
-            !types
-                .modifiers(typ)
-                .intersects(crate::types::Type::DECL_SPECIFIERS),
-            "global '{name}' typed with its declaration's specifiers"
-        );
         // Check for existing tentative definition
         if let Some(existing) = self.global_mut(&name) {
             // Replace tentative definition with actual definition
-            if matches!(existing.init, Initializer::None) {
+            if existing.is_tentative {
                 debug_assert!(
                     types.types_compatible_qualified(existing.typ, typ),
                     "tentative definition type mismatch for '{name}'"
@@ -4844,6 +5063,7 @@ impl Module {
                 existing.typ = typ;
                 existing.init = init;
                 existing.is_static = is_static;
+                existing.is_tentative = is_tentative;
                 // Const-ness is a property of the declaration that ultimately
                 // provides storage: if either the tentative or the defining
                 // declaration declared the object `const`, the resulting
@@ -4859,7 +5079,7 @@ impl Module {
             }
             // A tentative definition after the definition refers to it
             // (6.9.2p2): `int y = 5; int y;` is one `y`.
-            if matches!(init, Initializer::None) {
+            if is_tentative {
                 existing.explicit_align = existing.explicit_align.max(align);
                 return;
             }
@@ -4868,6 +5088,7 @@ impl Module {
             .with_align(align)
             .with_static(is_static)
             .with_const(is_const);
+        def.is_tentative = is_tentative;
         if is_thread_local {
             def.is_thread_local = true;
         }
@@ -4977,21 +5198,9 @@ impl Module {
                         note(name);
                     }
                 }
-                let operands = insn
-                    .src
-                    .iter()
-                    .chain(insn.target.iter())
-                    .chain(insn.phi_list.iter().map(|(_, p)| p));
-                for &p in operands {
+                for p in insn.mentioned() {
                     if let Some(name) = func.global_sym_name(p) {
                         note(name);
-                    }
-                }
-                if let Some(ref asm) = insn.extra().asm_data {
-                    for operand in asm.inputs.iter().chain(&asm.outputs) {
-                        if let Some(name) = func.global_sym_name(operand.pseudo) {
-                            note(name);
-                        }
                     }
                 }
             }
@@ -5117,9 +5326,10 @@ mod tests {
     /// and nothing else: not an inline definition, which defines nothing.
     #[test]
     fn default_visibility_applies_to_external_definitions_only() {
+        use crate::token::preprocess::SymbolVisibility;
         let types = TypeTable::new(&Target::host());
         let mut public = Function::new("public", types.int_id);
-        public.symbol_attrs.visibility = Some("default".into());
+        public.symbol_attrs.visibility = Some(SymbolVisibility::Default);
         let plain = Function::new("plain", types.int_id);
         let mut local = Function::new("local", types.int_id);
         local.is_static = true;
@@ -5139,24 +5349,32 @@ mod tests {
             ..Default::default()
         };
 
-        module.apply_default_visibility("hidden");
-        let vis: Vec<Option<&str>> = module
+        module.apply_default_visibility(SymbolVisibility::Hidden);
+        let vis: Vec<_> = module
             .functions
             .iter()
-            .map(|f| f.symbol_attrs.visibility.as_deref())
+            .map(|f| f.symbol_attrs.visibility)
             .collect();
-        assert_eq!(vis, [Some("default"), Some("hidden"), None, None]);
         assert_eq!(
-            module.globals[0].symbol_attrs.visibility.as_deref(),
-            Some("hidden")
+            vis,
+            [
+                Some(SymbolVisibility::Default),
+                Some(SymbolVisibility::Hidden),
+                None,
+                None
+            ]
         );
-        assert_eq!(module.aliases[0].visibility.as_deref(), Some("hidden"));
+        assert_eq!(
+            module.globals[0].symbol_attrs.visibility,
+            Some(SymbolVisibility::Hidden)
+        );
+        assert_eq!(module.aliases[0].visibility, Some(SymbolVisibility::Hidden));
 
         let mut untouched = Module {
             functions: vec![Function::new("f", types.int_id)],
             ..Default::default()
         };
-        untouched.apply_default_visibility("default");
+        untouched.apply_default_visibility(SymbolVisibility::Default);
         assert_eq!(untouched.functions[0].symbol_attrs.visibility, None);
     }
 
@@ -5258,25 +5476,25 @@ mod tests {
                 (t.int_id, t.long_id, false),
                 (t.double_id, t.void_id, false),
                 (
-                    t.make_complex(t.float_id),
-                    t.make_complex(t.double_id),
+                    t.make_complex(t.float_id).unwrap(),
+                    t.make_complex(t.double_id).unwrap(),
                     false,
                 ),
                 (
-                    t.make_complex(t.double_id),
-                    t.make_complex(t.float_id),
+                    t.make_complex(t.double_id).unwrap(),
+                    t.make_complex(t.float_id).unwrap(),
                     true,
                 ),
-                (t.double_id, t.make_complex(t.float_id), true),
-                (t.make_complex(t.double_id), t.double_id, false),
+                (t.double_id, t.make_complex(t.float_id).unwrap(), true),
+                (t.make_complex(t.double_id).unwrap(), t.double_id, false),
             ];
             for (from, to, raises) in cases {
                 assert_eq!(
                     conversion_raises_fp(t, from, to),
                     raises,
                     "{:?} -> {:?}",
-                    t.get(from).kind,
-                    t.get(to).kind
+                    t.kind(from),
+                    t.kind(to)
                 );
             }
         }
@@ -5341,24 +5559,67 @@ mod tests {
         assert!(!Opcode::Br.may_access_memory());
     }
 
-    /// I2 -- every barrier opcode (fence, call, setjmp/longjmp, trap, asm,
-    /// atomics) must have side effects so DCE never drops it.
+    /// I2 -- a memory barrier is a DCE root, or DCE could drop a `Fence`, an
+    /// atomic, a call or an `asm("" ::: "memory")` whose result is unused.
+    /// Every opcode is tried bare and carrying a `"memory"` clobber, which
+    /// only `Asm` reads.
     #[test]
     fn memory_barrier_is_a_side_effect() {
+        let mut barriers = 0;
         for &op in Opcode::ALL {
-            let is_barrier = matches!(
-                op,
-                Opcode::Asm
-                    | Opcode::Fence
-                    | Opcode::Call
-                    | Opcode::Setjmp
-                    | Opcode::Longjmp
-                    | Opcode::Trap
-            ) || op.is_atomic();
-            if is_barrier {
-                assert!(op.has_side_effects(), "{op:?} is a barrier DCE may delete");
+            let mut clobbering = Instruction::new(op);
+            clobbering.extra_mut().asm_data = Some(Box::new(AsmData {
+                template: String::new(),
+                outputs: Vec::new(),
+                inputs: Vec::new(),
+                clobbers: vec!["memory".to_string()],
+                goto_labels: Vec::new(),
+            }));
+            for insn in [Instruction::new(op), clobbering] {
+                if insn.is_memory_barrier() {
+                    barriers += 1;
+                    assert!(op.has_side_effects(), "{op:?} is a barrier DCE may delete");
+                }
             }
         }
+        assert!(barriers > 0);
+        // Bare asm without a "memory" clobber is not a memory barrier.
+        assert!(!Instruction::new(Opcode::Asm).is_memory_barrier());
+    }
+
+    #[test]
+    fn insn_effect_agrees_with_side_effects_and_fp_raise() {
+        let types = TypeTable::new(&Target::host());
+        for &op in Opcode::ALL {
+            let insn = Instruction::new(op);
+            let eff = insn.effect(Some(&types));
+            if op.has_side_effects() {
+                assert_eq!(eff, InsnEffect::Observable, "{op:?}");
+            } else {
+                assert_ne!(eff, InsnEffect::Observable, "{op:?}");
+            }
+            if op == Opcode::Load {
+                assert_eq!(eff, InsnEffect::MayTrap);
+                let mut vol = Instruction::new(Opcode::Load);
+                vol.is_volatile = true;
+                assert_eq!(vol.effect(Some(&types)), InsnEffect::Observable);
+                let mut seg = Instruction::new(Opcode::Load);
+                seg.addr_space = AddressSpace::SegFs;
+                assert_eq!(seg.effect(Some(&types)), InsnEffect::Observable);
+            }
+        }
+        assert_eq!(
+            Instruction::new(Opcode::Add).effect(Some(&types)),
+            InsnEffect::Pure
+        );
+        assert_eq!(
+            Instruction::new(Opcode::DivS).effect(Some(&types)),
+            InsnEffect::MayTrap
+        );
+        assert_eq!(
+            Instruction::new(Opcode::FAdd).effect(Some(&types)),
+            InsnEffect::MayRaiseFp
+        );
     }
 
     /// A vector operation computes in registers: it touches no memory, so
@@ -5946,6 +6207,7 @@ mod tests {
             is_static,
             is_const,
             is_thread_local,
+            is_tentative: false,
         }
     }
 
@@ -5956,7 +6218,18 @@ mod tests {
         let plain = storage(false, false, false);
 
         // Add a tentative definition (no initializer)
-        module.define_global(&types, "x", types.int_id, Initializer::None, None, plain);
+        let plain_tent = GlobalStorage {
+            is_tentative: true,
+            ..plain
+        };
+        module.define_global(
+            &types,
+            "x",
+            types.int_id,
+            Initializer::None,
+            None,
+            plain_tent,
+        );
         assert_eq!(module.globals.len(), 1);
         assert!(matches!(module.globals[0].init, Initializer::None));
 
@@ -5996,13 +6269,17 @@ mod tests {
         let tls = storage(false, false, true);
 
         // Add a TLS tentative definition
+        let tls_tent = GlobalStorage {
+            is_tentative: true,
+            ..tls
+        };
         module.define_global(
             &types,
             "tls_var",
             types.int_id,
             Initializer::None,
             None,
-            tls,
+            tls_tent,
         );
         assert_eq!(module.globals.len(), 1);
         assert!(matches!(module.globals[0].init, Initializer::None));
@@ -6050,7 +6327,10 @@ mod tests {
             int,
             Initializer::None,
             Some(16),
-            storage(true, true, true),
+            GlobalStorage {
+                is_tentative: true,
+                ..storage(true, true, true)
+            },
         );
         module.define_global(
             &types,
@@ -6073,7 +6353,10 @@ mod tests {
             int,
             Initializer::None,
             None,
-            storage(false, false, false),
+            GlobalStorage {
+                is_tentative: true,
+                ..storage(false, false, false)
+            },
         );
         module.define_global(
             &types,
@@ -6269,7 +6552,7 @@ mod tests {
             let params = [
                 types.char_id,
                 types.complex_double_id,
-                types.pointer_to(types.int_id),
+                types.pointer_to(types.int_id).unwrap(),
             ];
             for (i, t) in params.iter().enumerate() {
                 f.add_param(format!("p{i}"), *t);
@@ -6308,47 +6591,6 @@ mod tests {
         let mut phi = Instruction::phi(PseudoId(2), types.int_id, Bits::new(32));
         phi.phi_list = vec![(BasicBlockId(1), PseudoId(1))];
         assert_eq!(phi.phi_source_dest(), None, "a phi feeds nothing");
-    }
-
-    /// Every asm output across the function, and nothing else.
-    #[test]
-    fn test_asm_defined_pseudos() {
-        let types = TypeTable::new(&Target::host());
-        let asm = |outs: &[u32]| {
-            Instruction::asm(AsmData {
-                template: String::new(),
-                outputs: outs
-                    .iter()
-                    .map(|&n| AsmConstraint::new(PseudoId(n), "=r", Arch::X86_64, Bits::new(32)))
-                    .collect(),
-                inputs: vec![AsmConstraint::new(
-                    PseudoId(9),
-                    "r",
-                    Arch::X86_64,
-                    Bits::new(32),
-                )],
-                clobbers: vec![],
-                goto_labels: vec![],
-            })
-        };
-        let mut f = Function::new("f", types.void_id);
-        assert!(f.asm_defined_pseudos().is_empty());
-        let mut b0 = BasicBlock::new(BasicBlockId(0));
-        b0.add_insn(asm(&[1, 2]));
-        b0.add_insn(Instruction::unop(
-            Opcode::Copy,
-            PseudoId(3),
-            PseudoId(1),
-            types.int_id,
-            Bits::new(32),
-        ));
-        let mut b1 = BasicBlock::new(BasicBlockId(1));
-        b1.add_insn(asm(&[4]));
-        f.add_block(b0);
-        f.add_block(b1);
-        let got = f.asm_defined_pseudos();
-        let want: HashSet<PseudoId> = [1, 2, 4].into_iter().map(PseudoId).collect();
-        assert_eq!(got, want);
     }
 
     #[test]
@@ -6649,7 +6891,112 @@ mod tests {
             clobbers: Vec::new(),
             goto_labels: Vec::new(),
         }));
-        assert_eq!(asm.uses(), vec![PseudoId(2)]);
+        assert_eq!(asm.uses().collect::<Vec<_>>(), vec![PseudoId(2)]);
+    }
+
+    #[test]
+    fn test_for_each_use_mut_matches_uses() {
+        let types = TypeTable::new(&Target::host());
+        let mut call = Instruction::call_indirect(
+            Some(PseudoId(10)),
+            PseudoId(5),
+            vec![PseudoId(1), PseudoId(2)],
+            vec![types.int_id, types.int_id],
+            types.int_id,
+            Bits::new(32),
+        );
+        call.for_each_use_mut(|p| p.0 += 100);
+        assert_eq!(call.target, Some(PseudoId(10)));
+        assert_eq!(
+            call.uses().collect::<Vec<_>>(),
+            vec![PseudoId(101), PseudoId(102), PseudoId(105)]
+        );
+    }
+
+    #[test]
+    fn test_indirect_call_display_prints_target() {
+        let types = TypeTable::new(&Target::host());
+        let call = Instruction::call_indirect(
+            Some(PseudoId(0)),
+            PseudoId(5),
+            vec![PseudoId(1)],
+            vec![types.int_id],
+            types.int_id,
+            Bits::new(32),
+        );
+        let ctx = IrCtx {
+            types: &types,
+            func: None,
+        };
+        let rendered = format!("{}", call.display(ctx));
+        assert!(
+            rendered.contains("*%5"),
+            "indirect call display should name its target pseudo, got: {rendered}"
+        );
+        assert!(
+            !rendered.contains("<indirect>"),
+            "indirect call display should not hide target behind <indirect>: {rendered}"
+        );
+    }
+
+    #[test]
+    fn test_referenced_symbols_includes_indirect_call_target() {
+        let types = TypeTable::new(&Target::host());
+        let mut module = Module::default();
+        let mut f = Function::new("caller", types.int_id);
+        f.add_pseudo(Pseudo::sym(PseudoId(1), "target_fn".to_string()));
+        f.next_pseudo = 2;
+        let mut bb = BasicBlock::new(BasicBlockId(0));
+        bb.add_insn(Instruction::call_indirect(
+            Some(PseudoId(0)),
+            PseudoId(1),
+            Vec::new(),
+            Vec::new(),
+            types.int_id,
+            Bits::new(32),
+        ));
+        bb.add_insn(Instruction::ret(None));
+        f.add_block(bb);
+        module.add_function(f);
+
+        let candidates: HashSet<String> = ["target_fn".to_string()].into_iter().collect();
+        let refs = module.referenced_symbols(&candidates);
+        assert!(refs.contains("target_fn"));
+    }
+
+    #[test]
+    fn test_append_index_survives_retain_and_append() {
+        let types = TypeTable::new(&Target::host());
+        let mut module = Module::default();
+        module.add_global("a", types.int_id, Initializer::None);
+        module.add_global("b", types.int_id, Initializer::None);
+        module.add_global("c", types.int_id, Initializer::None);
+        assert!(module.has_global("a") && module.has_global("b") && module.has_global("c"));
+
+        module.retain_globals(|g| g.name != "a");
+        module.add_global("d", types.int_id, Initializer::None);
+        assert!(!module.has_global("a"));
+        assert!(module.has_global("b"));
+        assert!(module.has_global("c"));
+        assert!(module.has_global("d"));
+
+        // Even if a caller mutates `module.globals` directly and then appends,
+        // `record` clears stale indices and `get` never returns a false `None`.
+        module.globals.retain(|g| g.name != "b");
+        module.add_global("e", types.int_id, Initializer::None);
+        assert!(!module.has_global("b"));
+        assert!(module.has_global("c"));
+        assert!(module.has_global("d"));
+        assert!(module.has_global("e"));
+
+        // Same for functions.
+        module.add_function(Function::new("f1", types.int_id));
+        module.add_function(Function::new("f2", types.int_id));
+        module.retain_functions(|f| f.name != "f1");
+        module.add_function(Function::new("f3", types.int_id));
+        assert!(!module.has_emitted_function("f1"));
+        assert!(module.has_emitted_function("f2"));
+        assert!(module.has_emitted_function("f3"));
     }
 
     /// An instruction of `op` with every `PseudoId` and block slot filled,

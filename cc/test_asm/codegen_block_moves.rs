@@ -28,7 +28,7 @@ fn body_insns(asm: &str, func: &str) -> usize {
 /// as a register.
 ///
 /// `struct P { float x, y, z; }` is classified into two SSE eightbytes, but the
-/// second holds only four bytes. The prologue used one `FpSize` for both, so it
+/// second holds only four bytes. The prologue used one `FpFormat` for both, so it
 /// stored eight and wrote four bytes past the object.
 #[test]
 fn codegen_a_two_sse_struct_parameter_stores_only_its_own_bytes() {

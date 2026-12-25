@@ -14,7 +14,7 @@ use crate::arch::asm_constraints::{
     canonical_int, AsmOperandClass, AsmRegClass, FlagCondition, X87Slot,
 };
 use crate::arch::codegen::{impossible_constant, AsmOperandValue};
-use crate::arch::lir::{plan_parallel_moves, Directive, FpSize, Label, MoveStep, OperandSize};
+use crate::arch::lir::{plan_parallel_moves, Directive, FpFormat, Label, MoveStep, OperandSize};
 use crate::arch::x86_64::codegen::X86_64CodeGen;
 use crate::arch::x86_64::lir::{GpOperand, MemAddr, X86Inst};
 use crate::arch::x86_64::regalloc::{asm_pinned_regs, Loc, Reg, XmmReg};
@@ -75,6 +75,9 @@ struct AsmOperandBuild {
     /// Flag outputs, read off the flags once the template has run:
     /// (condition, destination, operand size in bits).
     flag_outputs: Vec<(FlagCondition, Loc, Bits)>,
+    /// Tied non-memory outputs placed in memory (e.g. spilled `"+rm"`):
+    /// `(output_loc, input_loc, size)` copied before the template runs.
+    mem_input_moves: Vec<(Loc, Loc, Bits)>,
     /// Where the statement's frame operands past 32 bits are addressed
     /// from, if it has any.
     far_anchor: Option<FarAnchor>,
@@ -220,6 +223,7 @@ impl AsmOperandBuild {
             x87_store: None,
             x87_slots: 0,
             flag_outputs: Vec::new(),
+            mem_input_moves: Vec::new(),
             far_anchor: None,
         }
     }
@@ -285,18 +289,19 @@ impl X86_64CodeGen {
         self.emit_asm_epilogue_moves(insn, asm_data, &build, &trampolines);
     }
 
-    /// For an `asm goto` with flag outputs, a label of c17's own for each
-    /// of its labels, paired with that label's block: the template jumps
-    /// there instead, and the flags are read into the outputs on the way,
-    /// as on the fall-through. Outputs are valid on every path out of an
-    /// `asm goto` (gcc's rule since gcc 11), and a flag output is written
-    /// after the template, which a jump out of it skips. Empty otherwise.
+    /// For an `asm goto` that needs post-template epilogue work (moved
+    /// outputs, SSE/x87 write-backs, or flag outputs), create a private
+    /// trampoline label per goto target: the template jumps to the trampoline,
+    /// which performs the same output moves and flag reads as the fall-through
+    /// before jumping to the target block. Outputs are valid on every path out
+    /// of an `asm goto` (gcc's rule since gcc 11). Empty when no epilogue work
+    /// is needed.
     fn asm_goto_trampolines(
         &mut self,
         asm_data: &AsmData,
         build: &AsmOperandBuild,
     ) -> Vec<(Label, Label)> {
-        if build.flag_outputs.is_empty() {
+        if asm_data.goto_labels.is_empty() || !Self::asm_has_epilogue_work(build) {
             return Vec::new();
         }
         asm_data
@@ -306,11 +311,22 @@ impl X86_64CodeGen {
                 let id = self.unique_label_counter;
                 self.unique_label_counter += 1;
                 (
-                    Label::internal("asm_goto_flags", id),
+                    Label::internal("asm_goto_tramp", id),
                     Label::block(&self.base.current_fn, bb.0),
                 )
             })
             .collect()
+    }
+
+    fn asm_has_epilogue_work(build: &AsmOperandBuild) -> bool {
+        let moved = build
+            .output_moves
+            .iter()
+            .any(|(_, r, loc, _)| *loc != Loc::Reg(*r))
+            || !build.remap_restore.is_empty()
+            || !build.sse_output_moves.is_empty()
+            || build.x87_store.is_some();
+        moved || !build.flag_outputs.is_empty()
     }
 
     /// A `Q` operand left without a register: the statement pins or
@@ -547,10 +563,14 @@ impl X86_64CodeGen {
             x87_store,
             x87_slots,
             pseudo_to_xmm,
+            mem_input_moves,
             far_anchor,
             ..
         } = build;
         let num_outputs = asm_data.outputs.len();
+        // Deduplicate prologue tied-input setup per output index so repeated
+        // ties (`"0"(a), "0"(b)`) never emit duplicate loads or x87 pushes.
+        let mut tied_loaded = vec![false; num_outputs];
         // The hidden inputs of `"+"` outputs, numbered after every explicit
         // input -- see `AsmConstraint::is_hidden_readwrite_input`.
         let mut hidden: Vec<usize> = Vec::new();
@@ -558,13 +578,9 @@ impl X86_64CodeGen {
         for (input_idx, input) in asm_data.inputs.iter().enumerate() {
             let op_size = input.size;
 
-            // Handle matching constraints - use the matched output's location/register
-            let loc = match input.matching_output {
-                Some(match_idx) if match_idx < num_outputs => {
-                    self.get_location(asm_data.outputs[match_idx].pseudo)
-                }
-                _ => self.get_location(input.pseudo),
-            };
+            // Always read the input's own pseudo (in strict SSA form, tied
+            // inputs carry their own input pseudo distinct from the output).
+            let loc = self.get_location(input.pseudo);
             let class = effective_class(asm_data, input);
 
             // A tied input names the output's register, so its value is
@@ -575,26 +591,41 @@ impl X86_64CodeGen {
             // `addq %2, %0` with `"0"(a), "r"(b)` named nothing.
             if let Some(match_idx) = input.matching_output {
                 if match_idx < num_outputs {
-                    if let Some(reg) = slots[match_idx].reg() {
-                        // Load initial value into the register before asm
-                        input_moves.push((reg, loc, op_size));
-                    } else if let Some(&xmm) =
-                        pseudo_to_xmm.get(&asm_data.outputs[match_idx].pseudo)
-                    {
-                        // An SSE `"+x"` operand. Its slot carries text rather
-                        // than a register, so the branch above finds nothing
-                        // and the initial value never reached the scratch:
-                        // `addsd %xmm15, %xmm15` ran on whatever was there.
-                        sse_input_moves.push((xmm, asm_data.outputs[match_idx].pseudo, op_size));
-                    } else if let Some((_, out)) = x87_store.filter(|(i, _)| *i == match_idx) {
-                        // An x87 output's initial value, pushed to the
-                        // output's own depth. Nothing pushed it before, so
-                        // `"=t"(r) : "0"(x)` ran the template on whatever the
-                        // FP stack held.
-                        x87_pushes.push(X87Operand {
-                            pseudo: input.pseudo,
-                            ..out
-                        });
+                    let out = &asm_data.outputs[match_idx];
+                    if !out.is_memory() && !tied_loaded[match_idx] {
+                        tied_loaded[match_idx] = true;
+                        if let Some(reg) = slots[match_idx].reg() {
+                            // Load initial value into the output's register before asm.
+                            if loc != Loc::Reg(reg) {
+                                input_moves.push((reg, loc, op_size));
+                            }
+                        } else if let Some(&xmm) = pseudo_to_xmm.get(&out.pseudo) {
+                            // An SSE `"+x"` or `"=x":"0"` operand.
+                            sse_input_moves.push((xmm, input.pseudo, op_size));
+                        } else if let Some((_, x87_out)) =
+                            x87_store.filter(|(i, _)| *i == match_idx)
+                        {
+                            // An x87 output's initial value, pushed to the
+                            // output's own depth.
+                            x87_pushes.push(X87Operand {
+                                pseudo: input.pseudo,
+                                ..x87_out
+                            });
+                        } else {
+                            let out_loc = self.get_location(out.pseudo);
+                            match out_loc {
+                                Loc::Xmm(xmm) if out_loc != loc => {
+                                    sse_input_moves.push((xmm, input.pseudo, op_size));
+                                }
+                                Loc::Imm(_) => {}
+                                _ if out_loc != loc => {
+                                    // Spilled non-memory tied output (e.g. `"+rm"` in a stack slot):
+                                    // copy the input value into the output's memory slot before asm.
+                                    mem_input_moves.push((out_loc, loc, op_size));
+                                }
+                                _ => {}
+                            }
+                        }
                     }
                     if input.is_hidden_readwrite_input() {
                         hidden.push(match_idx);
@@ -818,6 +849,9 @@ impl X86_64CodeGen {
             remap_setup,
             sse_input_moves,
             x87_pushes,
+            mem_input_moves,
+            free_regs,
+            used_regs,
             far_anchor,
             ..
         } = build;
@@ -832,18 +866,55 @@ impl X86_64CodeGen {
             self.emit_x87_asm_push(op.pseudo, op.size);
         }
 
+        // Copy tied inputs whose output lives in a memory slot (e.g. spilled
+        // `+rm`) BEFORE `remap_setup`, picking a scratch not claimed by any
+        // remapped operand (`used_regs`) or falling back to a saved scratch
+        // avoiding both `src_loc` and `dst_loc`.
+        for (dst_loc, src_loc, size) in mem_input_moves.iter() {
+            let src_reg = Self::loc_reg(src_loc);
+            let dst_reg = Self::loc_reg(dst_loc);
+            if let Some(&scratch) = free_regs
+                .iter()
+                .find(|&&r| !used_regs.contains(&r) && Some(r) != src_reg && Some(r) != dst_reg)
+            {
+                self.emit_raw_mov_from_loc(src_loc, scratch, *size);
+                self.emit_raw_mov_to_loc(scratch, dst_loc, *size);
+            } else {
+                let scratch = [Reg::R11, Reg::R10, Reg::R9]
+                    .into_iter()
+                    .find(|&r| Some(r) != src_reg && Some(r) != dst_reg)
+                    .unwrap_or(Reg::R11);
+                let s64 = self.reg_name_64(scratch);
+                self.push_lir(X86Inst::Directive(Directive::Raw(format!("pushq %{s64}"))));
+                self.emit_raw_mov_from_loc(src_loc, scratch, *size);
+                self.emit_raw_mov_to_loc(scratch, dst_loc, *size);
+                self.push_lir(X86Inst::Directive(Directive::Raw(format!("popq %{s64}"))));
+            }
+        }
+
+        // Load `"+x"` operands into their XMM registers BEFORE `remap_setup`:
+        // `emit_fp_move` for `FImm`/`Imm` uses GP scratch `R10`, which
+        // `remap_setup` may assign as a temporary register from `free_regs`.
+        // Emit register-sourced moves first in case a GP input resides in
+        // `R10` before immediate/constant-pool loads clobber it.
+        // An SSE register operand: sixteen bytes is the whole register, never
+        // x87's extended format, which `from_bits` would pick for 128 bits.
+        for &(xmm, pseudo, size) in sse_input_moves.iter() {
+            if matches!(self.get_location(pseudo), Loc::Reg(_) | Loc::Xmm(_)) {
+                let fp_size = FpFormat::for_sse_aggregate(size);
+                self.emit_fp_move(pseudo, xmm, fp_size);
+            }
+        }
+        for &(xmm, pseudo, size) in sse_input_moves.iter() {
+            if !matches!(self.get_location(pseudo), Loc::Reg(_) | Loc::Xmm(_)) {
+                let fp_size = FpFormat::for_sse_aggregate(size);
+                self.emit_fp_move(pseudo, xmm, fp_size);
+            }
+        }
+
         // Emit remap setup moves (for inputs that conflicted with reserved regs)
         for (_orig, temp, actual_loc, size) in remap_setup.iter() {
             self.emit_raw_mov_from_loc(actual_loc, *temp, *size);
-        }
-
-        // Emit moves from actual locations to specific registers (for inputs)
-        // Load `"+x"` operands into their scratch before the template runs.
-        // An SSE register operand: sixteen bytes is the whole register, never
-        // x87's extended format, which `from_bits` would pick for 128 bits.
-        for (xmm, pseudo, size) in sse_input_moves.iter() {
-            let fp_size = FpSize::for_sse_aggregate(*size);
-            self.emit_fp_move(*pseudo, *xmm, fp_size);
         }
 
         // As though all at once: one operand's register may be another's
@@ -947,14 +1018,9 @@ impl X86_64CodeGen {
     }
 
     /// Everything that must run once the template has finished: results copied
-    /// out of the registers the constraints forced them into.
-    fn emit_asm_epilogue_moves(
-        &mut self,
-        insn: &Instruction,
-        asm_data: &AsmData,
-        build: &AsmOperandBuild,
-        trampolines: &[(Label, Label)],
-    ) {
+    /// Emit the post-template output write-backs and flag reads on one exit
+    /// path (either the fall-through or an `asm goto` trampoline).
+    fn emit_asm_epilogue_body(&mut self, insn: &Instruction, build: &AsmOperandBuild) {
         let AsmOperandBuild {
             output_moves,
             remap_restore,
@@ -977,7 +1043,7 @@ impl X86_64CodeGen {
                 );
                 continue;
             }
-            let fp_size = FpSize::for_sse_aggregate(*size);
+            let fp_size = FpFormat::for_sse_aggregate(*size);
             self.emit_fp_move_from_xmm(*xmm, actual_loc, fp_size);
         }
 
@@ -987,23 +1053,6 @@ impl X86_64CodeGen {
         // scratch a float or double result is staged through.
         if let Some((_, op)) = x87_store {
             self.emit_x87_asm_pop(op.pseudo, op.size);
-        }
-
-        // These run only on the fall-through: a jump to an `asm goto` label
-        // skips them, and the output would reach the label unwritten. Such a
-        // statement has to have every output in its own register.
-        let moved = output_moves
-            .iter()
-            .any(|(_, r, loc, _)| *loc != Loc::Reg(*r))
-            || !remap_restore.is_empty()
-            || !sse_output_moves.is_empty()
-            || x87_store.is_some();
-        if moved && !asm_data.goto_labels.is_empty() {
-            crate::diag::error(
-                insn.pos.unwrap_or_default(),
-                "an asm goto output needs a register of its own, and this statement \
-                 has more register operands than c17 can give them",
-            );
         }
 
         // Move outputs out of the registers the template wrote -- a pinned
@@ -1040,8 +1089,19 @@ impl X86_64CodeGen {
         for (cond, loc, size) in flag_outputs.iter() {
             self.emit_flag_output(*cond, loc, *size, flag_temp, insn.pos);
         }
-        // An `asm goto`'s jumps read them too, each on its way to its label;
-        // no other output of one needs moving (refused above).
+    }
+
+    /// Emit the post-template epilogue moves on the fall-through path and, for
+    /// `asm goto` with trampolines, on each jumped-to label path as well.
+    fn emit_asm_epilogue_moves(
+        &mut self,
+        insn: &Instruction,
+        _asm_data: &AsmData,
+        build: &AsmOperandBuild,
+        trampolines: &[(Label, Label)],
+    ) {
+        self.emit_asm_epilogue_body(insn, build);
+
         if !trampolines.is_empty() {
             let id = self.unique_label_counter;
             self.unique_label_counter += 1;
@@ -1053,9 +1113,7 @@ impl X86_64CodeGen {
                 self.push_lir(X86Inst::Directive(Directive::BlockLabel(
                     trampoline.clone(),
                 )));
-                for (cond, loc, size) in flag_outputs.iter() {
-                    self.emit_flag_output(*cond, loc, *size, flag_temp, insn.pos);
-                }
+                self.emit_asm_epilogue_body(insn, build);
                 self.push_lir(X86Inst::Jmp {
                     target: target.clone(),
                 });
@@ -1065,8 +1123,7 @@ impl X86_64CodeGen {
 
         // Clobbers emit nothing here. A register clobber is a constraint the
         // allocator honours (`regalloc::get_constraint_info`), and a `"memory"`
-        // clobber makes the asm a barrier in the IR
-        // (`Instruction::is_memory_barrier`).
+        // clobber makes the asm a memory barrier in `ir::memloc`.
     }
 
     /// Write a flag output: `set<cond>` and a zero-extension, as gcc reads
@@ -1138,9 +1195,27 @@ impl X86_64CodeGen {
                 dst: GpOperand::Reg(dest_reg),
             }),
             Loc::Imm(v) => {
+                let imm = *v as i64;
+                if sz == 'q' && i32::try_from(imm).is_err() {
+                    self.push_lir(X86Inst::MovAbs { imm, dst: dest_reg });
+                } else {
+                    self.push_lir(X86Inst::Directive(Directive::Raw(format!(
+                        "{} ${}, %{}",
+                        mov, imm, dest_name
+                    ))));
+                }
+            }
+            Loc::Xmm(xmm) => {
+                let (fp_mov, dst) = if size_bits.get() <= 32 {
+                    ("movd", self.sized_reg_name(dest_reg, 'k'))
+                } else {
+                    ("movq", self.reg_name_64(dest_reg))
+                };
                 self.push_lir(X86Inst::Directive(Directive::Raw(format!(
-                    "{} ${}, %{}",
-                    mov, *v as i64, dest_name
+                    "{} {}, %{}",
+                    fp_mov,
+                    xmm.name(),
+                    dst
                 ))));
             }
             // A general register holding a floating constant holds its bits,
@@ -1266,6 +1341,19 @@ impl X86_64CodeGen {
                         self.format_symbol_name(name)
                     ))));
                 }
+            }
+            Loc::Xmm(xmm) => {
+                let (fp_mov, src) = if size_bits.get() <= 32 {
+                    ("movd", self.sized_reg_name(src_reg, 'k'))
+                } else {
+                    ("movq", self.reg_name_64(src_reg))
+                };
+                self.push_lir(X86Inst::Directive(Directive::Raw(format!(
+                    "{} %{}, {}",
+                    fp_mov,
+                    src,
+                    xmm.name()
+                ))));
             }
             Loc::Imm(_) => {
                 // Can't store to an immediate — dead code. Skip.
@@ -1452,7 +1540,9 @@ impl X86_64CodeGen {
     /// [`Symbol::format_for_target`], on the symbol [`Symbol::named`] says
     /// the bare name is.
     pub(super) fn format_symbol_name(&self, name: &str) -> String {
-        crate::arch::lir::Symbol::named(name).format_for_target(&self.base.target)
+        self.base
+            .named_sym(name)
+            .format_for_target(&self.base.target)
     }
 
     /// Get the 64-bit register name
@@ -1564,20 +1654,20 @@ impl X86_64CodeGen {
             (Reg::R14, 'w') => "r14w",
             (Reg::R15, 'w') => "r15w",
             // 32-bit (k or l)
-            (Reg::Rax, 'k') => "eax",
-            (Reg::Rbx, 'k') => "ebx",
-            (Reg::Rcx, 'k') => "ecx",
-            (Reg::Rdx, 'k') => "edx",
-            (Reg::Rsi, 'k') => "esi",
-            (Reg::Rdi, 'k') => "edi",
-            (Reg::R8, 'k') => "r8d",
-            (Reg::R9, 'k') => "r9d",
-            (Reg::R10, 'k') => "r10d",
-            (Reg::R11, 'k') => "r11d",
-            (Reg::R12, 'k') => "r12d",
-            (Reg::R13, 'k') => "r13d",
-            (Reg::R14, 'k') => "r14d",
-            (Reg::R15, 'k') => "r15d",
+            (Reg::Rax, 'k' | 'l') => "eax",
+            (Reg::Rbx, 'k' | 'l') => "ebx",
+            (Reg::Rcx, 'k' | 'l') => "ecx",
+            (Reg::Rdx, 'k' | 'l') => "edx",
+            (Reg::Rsi, 'k' | 'l') => "esi",
+            (Reg::Rdi, 'k' | 'l') => "edi",
+            (Reg::R8, 'k' | 'l') => "r8d",
+            (Reg::R9, 'k' | 'l') => "r9d",
+            (Reg::R10, 'k' | 'l') => "r10d",
+            (Reg::R11, 'k' | 'l') => "r11d",
+            (Reg::R12, 'k' | 'l') => "r12d",
+            (Reg::R13, 'k' | 'l') => "r13d",
+            (Reg::R14, 'k' | 'l') => "r14d",
+            (Reg::R15, 'k' | 'l') => "r15d",
             // 64-bit (q) - default
             _ => self.reg_name_64(reg),
         }
@@ -1594,7 +1684,10 @@ mod tests {
     /// A Linux code generator for which `t` is a thread-local and `g` an
     /// ordinary global, with diagnostics captured.
     fn codegen() -> X86_64CodeGen {
-        let mut cg = X86_64CodeGen::new(Target::new(Arch::X86_64, Os::Linux));
+        let mut cg = X86_64CodeGen::new(
+            Target::new(Arch::X86_64, Os::Linux),
+            crate::arch::codegen::CodegenOptions::default(),
+        );
         cg.tls_symbols.insert("t".to_string());
         diag::clear_streams();
         cg.base.func_pos = diag::Position::new(diag::init_stream("tls.c"), 3, 1);

@@ -61,7 +61,10 @@ impl Parser<'_> {
         let t = &mut *self.types;
         match op {
             MachineOp::Rdtsc => (t.ulonglong_id, vec![]),
-            MachineOp::Rdtscp => (t.ulonglong_id, vec![t.pointer_to(t.uint_id)]),
+            MachineOp::Rdtscp => {
+                let uint_ptr = t.intern(Type::pointer(t.uint_id));
+                (t.ulonglong_id, vec![uint_ptr])
+            }
             MachineOp::Cvtpd2ps => {
                 let v2df = t.vector_of(t.double_id, 2, None);
                 (t.vector_of(t.float_id, 4, None), vec![v2df])

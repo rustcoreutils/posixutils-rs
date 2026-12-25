@@ -7,14 +7,15 @@
 // SPDX-License-Identifier: MIT
 //
 // x86-64 Register Allocator
-// Linear scan register allocation for x86-64
+// Chordal graph coloring register allocation for x86-64
 //
 // ============================================================================
 // REGISTER ALLOCATION POLICY (LLVM-style constraint-aware allocation)
 // ============================================================================
 //
-// Reserved registers (NEVER allocated to pseudos):
-//   R10, R11 - Codegen scratch registers
+// Scratch registers (allocatable with per-instruction Spared::Nothing clobbers):
+//   R10, R11 - Codegen scratch registers (excluded from any instruction that
+//              uses scratch via `insn_clobbers_r10_r11`)
 //
 // Codegen MUST use only scratch registers (R10, R11) for temporaries.
 // Using allocatable registers (Rax, Rbx, etc.) risks clobbering live values
@@ -45,7 +46,7 @@
 use super::simd::{writes_spare_xmm, SPARE_XMM};
 use super::x87::{is_x87_float_to_int, uses_x87_scratch};
 use crate::arch::asm_constraints::{operand_pins, AsmOperandClass, AsmRegClass, PinnedGp};
-use crate::arch::lir::FpSize;
+use crate::arch::lir::FpFormat;
 use crate::arch::regalloc::{
     asm_clobbered, compute_live_intervals, find_call_positions, find_insn_positions,
     identify_fp_pseudos, ConstraintPoint, Crossing, LiveInterval, LivenessResult, SlotShape,
@@ -259,19 +260,6 @@ impl Reg {
     }
 }
 
-/// Spend `n` argument registers out of a file of `file_len`.
-///
-/// These counters hold the number of registers *consumed* so far, and System
-/// V 3.2.3 step 5 gives an argument that does not fit no registers at all --
-/// so the count can never exceed the file. Adding unconditionally on the
-/// memory path kept the answer right for a `used < file_len` test and wrong
-/// for a `used + needed <= file_len` one when `needed` is zero: a
-/// two-general-eightbyte aggregate arriving after nine stacked `double`s
-/// asked whether the SSE file had room for none of it, and was told no.
-pub(super) fn spend_arg_regs(used: &mut usize, n: usize, file_len: usize) {
-    *used = (*used + n).min(file_len);
-}
-
 // Register Constraints (LLVM-style constraint-aware allocation)
 
 /// Register constraints for an instruction.
@@ -360,9 +348,9 @@ pub fn opcode_constraints(op: Opcode) -> RegConstraints {
 /// - `Br`, `Nop`, `Phi`, `PhiSource`, `Unreachable`, `Trap`, `Fence`, `VaEnd`
 /// - `Entry` (prologue runs before block 0; only ABI argument registers are
 ///   live at entry, never `R10`/`R11`)
-/// - Non-x87 `Opcode::Asm` (inline asm draws temps from `asm_free_regs`, not
-///   hardcoded `R10`/`R11`; x87 asm still routes through x87 helpers that
-///   borrow `R10`/`R11`)
+/// - Pure-GP `Opcode::Asm` (inline asm draws temps from `asm_free_regs`, not
+///   hardcoded `R10`/`R11`; x87, SSE, and tied multi-alternative FP asms route
+///   through FP/x87 helpers that borrow `R10`/`R11`)
 fn insn_clobbers_r10_r11(insn: &Instruction) -> bool {
     match insn.op {
         Opcode::Br
@@ -374,11 +362,17 @@ fn insn_clobbers_r10_r11(insn: &Instruction) -> bool {
         | Opcode::Fence
         | Opcode::VaEnd
         | Opcode::Entry => false,
-        Opcode::Asm => insn
-            .extra()
-            .asm_data
-            .as_deref()
-            .is_some_and(|asm| super::inline_asm::x87_operands(asm).next().is_some()),
+        Opcode::Asm => insn.extra().asm_data.as_deref().is_some_and(|asm| {
+            super::inline_asm::x87_operands(asm).next().is_some()
+                || super::inline_asm::sse_operands(asm).next().is_some()
+                || asm.inputs.iter().any(|inp| {
+                    inp.matching_output.is_some_and(|idx| {
+                        asm.outputs
+                            .get(idx)
+                            .is_some_and(|o| !o.is_memory() && o.class.mem.is_some())
+                    })
+                })
+        }),
         _ => true,
     }
 }
@@ -768,12 +762,12 @@ pub struct SpilledXmmArg {
     pub to_stack_offset: i64,
     /// The move width. A `__float128` argument is a whole XMM; storing it as
     /// a `double` dropped its top half.
-    pub size: FpSize,
+    pub size: FpFormat,
 }
 
-// Register Allocator (Linear Scan)
+// Register Allocator (Chordal Graph Coloring)
 
-/// Simple linear scan register allocator for x86-64
+/// Chordal graph coloring register allocator for x86-64
 pub struct RegAlloc {
     /// Mapping from pseudo to location
     locations: HashMap<PseudoId, Loc>,
@@ -1114,9 +1108,10 @@ struct Clobbering {
     fp_calls: Vec<usize>,
     /// The instructions that may write [`SPARE_XMM`].
     spare: Vec<usize>,
-    /// The instructions whose lowering borrows `R10`/`R11` as scratch
-    /// (`Spared::Nothing`).
-    r10_r11_scratch: Vec<usize>,
+    /// Every tracked pseudo touched by an instruction whose lowering borrows
+    /// `R10`/`R11` as scratch (`Spared::Nothing`), computed in one bitset pass
+    /// without storing a `Crossing` per instruction.
+    r10_r11_touched: HashSet<PseudoId>,
     /// Flat positions of every `Opcode::Asm` instruction, so `crossings`
     /// always covers them when building `asm_free_regs` and checking ABI-arg
     /// pressure.
@@ -1135,8 +1130,9 @@ impl Clobbering {
         constraint_points: &[ConstraintPoint<Reg>],
         allocatable: &[Reg],
     ) -> Self {
+        let insns: Vec<&Instruction> = func.blocks.iter().flat_map(|b| &b.insns).collect();
         let spare = find_call_positions(func, writes_spare_xmm);
-        let r10_r11_scratch = find_insn_positions(func, insn_clobbers_r10_r11);
+        let r10_r11_mask: Vec<bool> = insns.iter().map(|i| insn_clobbers_r10_r11(i)).collect();
         let asm_positions = find_insn_positions(func, |i| i.op == Opcode::Asm);
         let points: Vec<ConstraintPoint<Reg>> = constraint_points
             .iter()
@@ -1150,19 +1146,19 @@ impl Clobbering {
         let mut positions: std::collections::BTreeSet<usize> = calls.iter().copied().collect();
         positions.extend(&fp_calls);
         positions.extend(&spare);
-        positions.extend(&r10_r11_scratch);
         positions.extend(&asm_positions);
         positions.extend(points.iter().map(|cp| cp.position));
-        let insns: Vec<&Instruction> = func.blocks.iter().flat_map(|b| &b.insns).collect();
+        let (crossings, r10_r11_touched) =
+            crate::arch::regalloc::crossings_and_touched(func, live_out, &positions, &r10_r11_mask);
         Self {
-            crossings: crate::arch::regalloc::crossings(func, live_out, &positions),
+            crossings,
             calls: calls
                 .iter()
                 .map(|&pos| (pos, args_in_place(insns[pos], types)))
                 .collect(),
             fp_calls,
             spare,
-            r10_r11_scratch,
+            r10_r11_touched,
             asm_positions,
             points,
         }
@@ -1270,34 +1266,6 @@ impl IncomingOff {
     /// The first stacked argument sits above the saved `%rbp` and the return
     /// address.
     const FIRST: IncomingOff = IncomingOff(16);
-
-    /// Reserve `bytes` for an argument of alignment `align`, returning where it
-    /// starts and leaving `next` past its end.
-    ///
-    /// The rounding is applied to the offset **within the argument area**, not
-    /// to the `%rbp` displacement. They are not the same thing: the
-    /// displacement already carries the saved `%rbp` and the return address, so
-    /// rounding it directly charged an over-aligned argument for that 16 bytes
-    /// and started it a whole alignment unit too high. A 32-byte-aligned struct
-    /// arriving first went to `32(%rbp)` while the caller -- which measures
-    /// from the outgoing area's own base, correctly -- had written it at
-    /// `16(%rbp)`, so the callee read the second half of the struct and ran off
-    /// its end.
-    ///
-    /// It went unnoticed because it is invisible below 32-byte alignment: 16 is
-    /// already a multiple of 8 and of 16, so only an argument wanting more than
-    /// the area's own alignment can tell the two bases apart.
-    ///
-    /// Summed in `i64` and saturated: two stacked arguments each inside the
-    /// frame ceiling can still overflow their total. The caller checks the
-    /// end once, with [`crate::arch::regalloc::check_incoming_area`].
-    fn take(next: &mut IncomingOff, bytes: i64, align: i32) -> i64 {
-        let align = i64::from(align.max(8));
-        let base = IncomingOff::FIRST.0;
-        let at = base.saturating_add((next.0 - base + align - 1) & !(align - 1));
-        next.0 = at.saturating_add((bytes + 7) & !7);
-        at
-    }
 }
 
 impl RegAlloc {
@@ -1472,9 +1440,7 @@ impl RegAlloc {
         if win64 {
             self.win64_xmm_saves = self.win64_xmm_to_save(func);
         }
-        if crate::arch::regalloc::verify_enabled() {
-            self.verify(func, &constraint_points, &call_positions);
-        }
+        self.verify(func, &constraint_points, &call_positions);
 
         crate::arch::regalloc::LocationMap::from(self.locations.clone())
     }
@@ -1743,7 +1709,7 @@ impl RegAlloc {
     /// These need 16-byte stack slots and must never be allocated to GP registers.
     fn identify_int128_pseudos(&mut self, func: &Function, types: &TypeTable) {
         for (p, t) in crate::arch::regalloc::arg_pseudo_types(func) {
-            if types.is_plain_int128(t) {
+            if types.kind(t) == crate::types::TypeKind::Int128 {
                 self.int128_pseudos.insert(p);
             }
         }
@@ -1780,47 +1746,41 @@ impl RegAlloc {
         }
     }
 
-    /// Pre-allocate argument registers per System V AMD64 ABI
-    ///
-    /// System V AMD64 ABI passes arguments as follows:
-    /// - First 6 integer/pointer args in RDI, RSI, RDX, RCX, R8, R9
-    /// - First 8 FP args in XMM0-XMM7
-    /// - Remaining args go on the stack in parameter order (not separated by type)
+    /// Pre-allocate argument registers per System V AMD64 ABI using the shared
+    /// [`crate::abi::CallLayout`] so allocator, prologue, caller, and `va_start`
+    /// agree on every parameter's register or incoming stack slot.
     fn allocate_arguments(&mut self, func: &Function, types: &TypeTable) {
+        use crate::abi::{ArgLoc, ArgReg, CallLayout};
         use crate::arch::regalloc::AbiLowering;
+        use crate::target::{Arch, Os, Target};
 
         let int_arg_regs = Reg::arg_regs();
         let fp_arg_regs = XmmReg::arg_regs();
-        let mut int_arg_idx = 0;
-        let mut fp_arg_idx = 0;
-        // Stack offset for overflow args - must be shared across all types
-        // because System V AMD64 ABI places stack args in parameter order
-        // 16 = saved rbp (8) + return address (8)
-        let mut stack_arg_offset = IncomingOff::FIRST;
-
-        // The shared AbiLowering helper does sret detection and O(1)
-        // Arg(n) → pseudo lookup; the classification dispatch below keeps
-        // its own inline type-kind checks.
         let lowering = AbiLowering::new(func);
         let arg_idx_offset = lowering.arg_idx_offset;
 
         // Allocate RDI for hidden return pointer if present
         if let Some(sret_id) = lowering.sret_pseudo {
             self.locations.insert(sret_id, Loc::Reg(int_arg_regs[0]));
-            spend_arg_regs(&mut int_arg_idx, 1, int_arg_regs.len());
         }
 
-        for (i, (_name, typ)) in func.params.iter().enumerate() {
+        let target = Target::new(Arch::X86_64, Os::Linux);
+        let param_types: Vec<crate::types::TypeId> =
+            func.params.iter().map(|(_, typ)| *typ).collect();
+        let layout = CallLayout::sysv_amd64(
+            &param_types,
+            func.return_type,
+            lowering.sret_pseudo.is_some(),
+            types,
+            &target,
+            self.func_pos,
+        );
+
+        let first_off = IncomingOff::FIRST.0;
+        for (i, ((_name, typ), loc)) in func.params.iter().zip(&layout.args).enumerate() {
             let arg_n = (i as u32) + arg_idx_offset;
             let Some(pseudo_id) = lowering.arg_pseudos.get(arg_n as usize).copied().flatten()
             else {
-                // A declared parameter with no `Arg` pseudo would be skipped
-                // by the whole ABI dispatch below, so it would consume neither
-                // a register nor its bytes of the incoming area -- and since
-                // `va_start` now reads its three answers off the end of this
-                // loop, every later parameter and every variadic argument
-                // would shift. The linearizer creates one per parameter, so
-                // this is a guard against that changing, not a live case.
                 debug_assert!(
                     false,
                     "parameter {i} of {} has no Arg pseudo; the incoming-argument \
@@ -1829,257 +1789,69 @@ impl RegAlloc {
                 );
                 continue;
             };
-            // `kind()` answers the *base* kind for a complex type, so without
-            // the guard `long double _Complex` satisfies this and takes the
-            // sixteen-byte branch below rather than the COMPLEX_X87 branch
-            // further down that is meant for its thirty-two. Both sibling
-            // sites, in `call.rs` and `codegen.rs`, exclude complex too.
-            // A zero-sized parameter occupies nothing, so it must not take a
-            // register here either -- the call site's layout already skips
-            // it, and charging one made every later parameter read from the
-            // wrong register.
-            if crate::abi::param_is_ignored(*typ, types) {
-                continue;
-            }
-            let is_longdouble = types.kind(*typ) == crate::types::TypeKind::LongDouble
-                && !types.is_complex_float(*typ);
-            let is_fp = types.is_float(*typ);
-            let is_complex = types.is_complex_float(*typ);
-            let sse_struct = crate::abi::sse_struct_regs(*typ, types);
 
-            // Long double uses x87 FPU and is passed on the stack per System V AMD64 ABI
-            if is_longdouble {
-                // Long double takes 16 bytes on stack (80-bit padded to 128-bit)
-                self.locations.insert(
-                    pseudo_id,
-                    Loc::IncomingArg(IncomingOff::take(&mut stack_arg_offset, 16, 16)),
-                );
-                self.fp_pseudos.insert(pseudo_id);
-            } else if sse_struct.is_some() && types.byte_size(*typ) <= ByteSize::new(8) {
-                // One eightbyte, arriving in an XMM register as a value: the
-                // parameter pseudo *is* that value, and the linearizer's
-                // small-struct path stores it straight into the local. Larger
-                // ones travel by address and are handled below.
-                if fp_arg_idx < fp_arg_regs.len() {
-                    self.locations
-                        .insert(pseudo_id, Loc::Xmm(fp_arg_regs[fp_arg_idx]));
-                    self.fp_pseudos.insert(pseudo_id);
-                    spend_arg_regs(&mut fp_arg_idx, 1, fp_arg_regs.len());
-                } else {
-                    self.locations.insert(
-                        pseudo_id,
-                        Loc::IncomingArg(IncomingOff::take(
-                            &mut stack_arg_offset,
-                            8,
-                            crate::abi::slot_align(types.align(*typ)),
-                        )),
-                    );
-                    self.fp_pseudos.insert(pseudo_id);
+            match loc {
+                ArgLoc::Ignored => {}
+                ArgLoc::Stack { offset, is_fp, .. } => {
+                    let off = first_off + *offset;
+                    if types.kind(*typ) == crate::types::TypeKind::Int128 {
+                        self.home_on_stack(pseudo_id, SlotShape::new(16, 16));
+                        self.int128_pseudos.insert(pseudo_id);
+                        self.int128_incoming.insert(pseudo_id, off);
+                    } else {
+                        self.locations.insert(pseudo_id, Loc::IncomingArg(off));
+                        if *is_fp {
+                            self.fp_pseudos.insert(pseudo_id);
+                        }
+                    }
                 }
-            } else if let Some(sse_regs) = sse_struct {
-                // All-SSE struct: uses one XMM per class. Don't assign to a
-                // register — the codegen stores the XMM values to the local's
-                // stack slot. Just consume the FP arg indices without assigning
-                // a location; the pseudo gets a stack slot from normal
-                // allocation. Two doubles take two registers; a lone binary128
-                // takes one, for all sixteen bytes.
-                //
-                // ...but only when there are that many registers left. System
-                // V 3.2.3 step 5 sends an argument that does not fit to memory
-                // *whole*, consuming none of the registers it did not fit in.
-                // Advancing unconditionally left the pseudo with no location
-                // at all, so the callee read an untouched local: `struct
-                // {double,double}` after eight doubles came back as zero,
-                // while c17's own *caller* passed it correctly. The two
-                // neighbouring arms below already do this; this one did not.
-                if fp_arg_idx + sse_regs <= fp_arg_regs.len() {
-                    spend_arg_regs(&mut fp_arg_idx, sse_regs, fp_arg_regs.len());
-                } else {
-                    self.locations.insert(
-                        pseudo_id,
-                        Loc::IncomingArg(IncomingOff::take(
-                            &mut stack_arg_offset,
-                            crate::abi::slot_bytes(
-                                types.byte_size(*typ),
-                                self.func_pos,
-                                "a stacked parameter",
-                            ),
-                            crate::abi::slot_align(types.align(*typ)),
-                        )),
-                    );
+                ArgLoc::Regs { pieces, .. } => {
+                    if types.kind(*typ) == crate::types::TypeKind::Int128 {
+                        self.home_on_stack(pseudo_id, SlotShape::new(16, 16));
+                        self.int128_pseudos.insert(pseudo_id);
+                    } else if types.is_complex_float(*typ) {
+                        if let Some(ArgReg::Fp(first)) = pieces.first().map(|p| p.reg) {
+                            self.locations
+                                .insert(pseudo_id, Loc::Xmm(fp_arg_regs[first as usize]));
+                            self.arg_span.insert(pseudo_id, pieces.len());
+                            self.fp_pseudos.insert(pseudo_id);
+                        }
+                    } else if types.is_complex_integer(*typ)
+                        || (!types.is_complex(*typ)
+                            && matches!(
+                                types.kind(*typ),
+                                crate::types::TypeKind::Struct | crate::types::TypeKind::Union
+                            )
+                            && types.byte_size(*typ) > ByteSize::new(8))
+                    {
+                        // Multi-eightbyte or wide (9..=16B) aggregates and
+                        // complex integers are written directly into their
+                        // parameter local by the prologue (`store_args_to_stack`).
+                    } else if let Some(first_piece) = pieces.first() {
+                        match first_piece.reg {
+                            ArgReg::Fp(r) => {
+                                self.locations
+                                    .insert(pseudo_id, Loc::Xmm(fp_arg_regs[r as usize]));
+                                self.fp_pseudos.insert(pseudo_id);
+                            }
+                            ArgReg::Gp(r) => {
+                                self.locations
+                                    .insert(pseudo_id, Loc::Reg(int_arg_regs[r as usize]));
+                            }
+                        }
+                    }
                 }
-            } else if let Some(classes) = crate::abi::struct_param_classes(*typ, types) {
-                // Two eightbytes in two registers -- both general, or one of
-                // each. Like the all-SSE case above, no location is assigned
-                // when they arrive in registers: the prologue writes them into
-                // the parameter's local and the pseudo takes an ordinary slot.
-                // The class order says which register file each came from.
-                let gp_needed = classes
-                    .iter()
-                    .filter(|c| **c != crate::abi::RegClass::Sse)
-                    .count();
-                let sse_needed = classes.len() - gp_needed;
-                if int_arg_idx + gp_needed > int_arg_regs.len()
-                    || fp_arg_idx + sse_needed > fp_arg_regs.len()
-                {
-                    // System V 3.2.3 step 5: an argument that does not fit goes
-                    // to memory *whole*, and consumes none of the registers it
-                    // did not fit in.
-                    self.locations.insert(
-                        pseudo_id,
-                        Loc::IncomingArg(IncomingOff::take(
-                            &mut stack_arg_offset,
-                            crate::abi::slot_bytes(
-                                types.byte_size(*typ),
-                                self.func_pos,
-                                "a stacked parameter",
-                            ),
-                            crate::abi::slot_align(types.align(*typ)),
-                        )),
-                    );
-                } else {
-                    spend_arg_regs(&mut int_arg_idx, gp_needed, int_arg_regs.len());
-                    spend_arg_regs(&mut fp_arg_idx, sse_needed, fp_arg_regs.len());
-                }
-            } else if is_complex {
-                // How many XMM registers this complex type actually occupies:
-                // one for `float _Complex` (both halves packed into a single
-                // eightbyte), two for `double _Complex`, none for
-                // `long double _Complex`, which is COMPLEX_X87 and arrives on
-                // the stack. Consuming two unconditionally pushed every later
-                // floating-point parameter one register along, so a `float`
-                // after a `float _Complex` was read from the wrong register.
-                let sse_regs = crate::arch::lir::complex_sse_regs(types, *typ);
-                if sse_regs == 0 {
-                    self.locations.insert(
-                        pseudo_id,
-                        Loc::IncomingArg(IncomingOff::take(
-                            &mut stack_arg_offset,
-                            crate::abi::slot_bytes(
-                                types.byte_size(*typ),
-                                self.func_pos,
-                                "a stacked parameter",
-                            ),
-                            crate::abi::slot_align(types.align(*typ)),
-                        )),
-                    );
-                } else if fp_arg_idx + sse_regs <= fp_arg_regs.len() {
-                    self.locations
-                        .insert(pseudo_id, Loc::Xmm(fp_arg_regs[fp_arg_idx]));
-                    self.arg_span.insert(pseudo_id, sse_regs);
-                    self.fp_pseudos.insert(pseudo_id);
-                    spend_arg_regs(&mut fp_arg_idx, sse_regs, fp_arg_regs.len());
-                } else {
-                    // Not enough XMM registers left for every eightbyte, so
-                    // §3.2.3 step 5 puts the *whole* argument in memory — and
-                    // it consumes no registers at all, leaving them for the
-                    // arguments that follow. Advancing `fp_arg_idx` here moved
-                    // every later floating-point parameter one slot along.
-                    self.locations.insert(
-                        pseudo_id,
-                        Loc::IncomingArg(IncomingOff::take(
-                            &mut stack_arg_offset,
-                            crate::abi::slot_bytes(
-                                types.byte_size(*typ),
-                                self.func_pos,
-                                "a stacked parameter",
-                            ),
-                            crate::abi::slot_align(types.align(*typ)),
-                        )),
-                    );
-                }
-            } else if is_fp {
-                if fp_arg_idx < fp_arg_regs.len() {
-                    self.locations
-                        .insert(pseudo_id, Loc::Xmm(fp_arg_regs[fp_arg_idx]));
-                    self.fp_pseudos.insert(pseudo_id);
-                } else {
-                    // Stack args are placed in parameter order per System V AMD64 ABI
-                    // A binary128 occupies two eightbytes; advancing by one
-                    // put the next argument on top of its upper half.
-                    self.locations.insert(
-                        pseudo_id,
-                        Loc::IncomingArg(IncomingOff::take(
-                            &mut stack_arg_offset,
-                            crate::abi::slot_bytes(
-                                types.byte_size(*typ),
-                                self.func_pos,
-                                "a stacked parameter",
-                            ),
-                            crate::abi::slot_align(types.align(*typ)),
-                        )),
-                    );
-                }
-                spend_arg_regs(&mut fp_arg_idx, 1, fp_arg_regs.len());
-            } else if types.is_plain_int128(*typ) {
-                // __int128: uses two GP registers when available.
-                // Always lives in a frame slot — for register params,
-                // store_args_to_stack stores register values; for stack params,
-                // store_args_to_stack copies from the incoming arg area.
-                self.home_on_stack(pseudo_id, SlotShape::new(16, 16));
-                self.int128_pseudos.insert(pseudo_id);
-                if int_arg_idx + 1 < int_arg_regs.len() {
-                    spend_arg_regs(&mut int_arg_idx, 2, int_arg_regs.len());
-                } else {
-                    let at = IncomingOff::take(&mut stack_arg_offset, 16, 16);
-                    self.int128_incoming.insert(pseudo_id, at);
-                    // 3.2.3 step 5: an argument that does not fit goes to memory
-                    // *whole* and consumes no registers, so the ones it did not
-                    // fit in stay available to later arguments. Advancing here
-                    // pushed the next argument onto the stack, where the caller
-                    // -- which gets this right -- had not put it.
-                    //
-                    // Note this is the opposite of AAPCS64 stage C.11, where an
-                    // overflowing argument does exhaust the file.
-                }
-            } else {
-                let is_large_struct = crate::abi::param_is_memory_class(*typ, types);
-                if is_large_struct {
-                    // MEMORY class: passed on the stack by value. Advance by
-                    // the full struct size.
-                    self.locations.insert(
-                        pseudo_id,
-                        Loc::IncomingArg(IncomingOff::take(
-                            &mut stack_arg_offset,
-                            crate::abi::slot_bytes(
-                                types.byte_size(*typ),
-                                self.func_pos,
-                                "a stacked parameter",
-                            ),
-                            crate::abi::slot_align(types.align(*typ)),
-                        )),
-                    );
-                    // Don't increment int_arg_idx — no GP register consumed
-                } else if int_arg_idx < int_arg_regs.len() {
-                    self.locations
-                        .insert(pseudo_id, Loc::Reg(int_arg_regs[int_arg_idx]));
-                    spend_arg_regs(&mut int_arg_idx, 1, int_arg_regs.len());
-                } else {
-                    // Stack args are placed in parameter order per System V AMD64 ABI
-                    self.locations.insert(
-                        pseudo_id,
-                        Loc::IncomingArg(IncomingOff::take(
-                            &mut stack_arg_offset,
-                            8,
-                            crate::abi::slot_align(types.align(*typ)),
-                        )),
-                    );
-                    spend_arg_regs(&mut int_arg_idx, 1, int_arg_regs.len());
+                ArgLoc::ByRef { .. } => {
+                    unreachable!("System V AMD64 never uses ByRef parameters")
                 }
             }
         }
 
-        // What `va_start` needs, recorded by the one loop that knows the ABI.
-        //
-        // The counters are capped rather than used raw: several branches above
-        // advance them even when the argument was stacked, and once a bank is
-        // exhausted it stays exhausted, so the cap is the number actually
-        // consumed. `gp_offset`/`fp_offset` index *into* the save area, so a
-        // value past its end would make every register-path test fail.
-        self.named_gp_regs = int_arg_idx.min(int_arg_regs.len());
-        self.named_fp_regs = fp_arg_idx.min(fp_arg_regs.len());
-        self.named_incoming_end = stack_arg_offset.0;
-        crate::arch::regalloc::check_incoming_area(stack_arg_offset.0, self.func_pos);
+        // What `va_start` needs, directly from the shared CallLayout.
+        self.named_gp_regs = layout.gp_used as usize;
+        self.named_fp_regs = layout.fp_used as usize;
+        self.named_incoming_end = first_off + layout.named_stack_end;
+        crate::arch::regalloc::check_incoming_area(self.named_incoming_end, self.func_pos);
     }
 
     /// Move an argument out of the register it arrived in when that register
@@ -2152,9 +1924,9 @@ impl RegAlloc {
                         from_xmm,
                         to_stack_offset: 0,
                         size: if is_quad {
-                            FpSize::Quad
+                            FpFormat::Binary128
                         } else {
-                            FpSize::Double
+                            FpFormat::Binary64
                         },
                     });
                     self.home_on_stack(interval.pseudo, SlotShape::new(bytes, bytes));
@@ -2449,13 +2221,11 @@ impl RegAlloc {
         );
         // Any instruction whose lowering borrows R10/R11 as scratch forbids
         // both registers for every candidate it touches (Spared::Nothing).
-        for pos in &clobbering.r10_r11_scratch {
-            for (p, _) in clobbering.crossings[pos].touching() {
-                if candidates.contains(&p) {
-                    let entry = forbidden.entry(p).or_default();
-                    entry.insert(Reg::R10);
-                    entry.insert(Reg::R11);
-                }
+        for &p in &clobbering.r10_r11_touched {
+            if candidates.contains(&p) {
+                let entry = forbidden.entry(p).or_default();
+                entry.insert(Reg::R10);
+                entry.insert(Reg::R11);
             }
         }
         // The argument registers are all caller-saved, allocatable or not.
@@ -2495,18 +2265,21 @@ impl RegAlloc {
         clobbering: &Clobbering,
         gp_candidates: &std::collections::BTreeSet<PseudoId>,
     ) {
-        let by_pseudo = crate::arch::regalloc::intervals_by_pseudo(intervals);
-        use crate::arch::regalloc::{build_interference_graph, greedy_color, mcs_ordering};
+        use crate::arch::regalloc::{
+            build_interference_graph, collect_gp_coalesce_hints, evict_for_spilled, greedy_color,
+            mcs_ordering, ColorHints, DefSrcPolicy, EvictionContext,
+        };
         if gp_candidates.is_empty() {
             return;
         }
 
-        // Pre-colored vertices: any pseudo already mapped to a GP reg
-        // (ABI-pinned args from allocate_arguments) plus inline-asm
-        // operands pinned to one register (e.g. `"a"(x)` pins x
-        // to RAX). Add them to the graph so live conflicts are
-        // respected and the operand lands directly in the
-        // constraint-required register — no codegen move needed.
+        // Pre-colored vertices: ABI-pinned arguments already mapped to a GP
+        // register by `allocate_arguments`. Inline-asm single-register pins
+        // (`"a"`, `"d"`, etc.) are NOT pre-colored here: a pin is a point
+        // requirement at one instruction, not a constraint for the whole live
+        // range, so it is passed as a preferred color below and `forbidden`
+        // (calls, divisions, other clobbers, R10/R11 scratch) decides whether
+        // the register is legal.
         let mut pre_colored: BTreeMap<PseudoId, Reg> = BTreeMap::new();
         let mut all_vertices: std::collections::BTreeSet<PseudoId> = gp_candidates.clone();
         for (&pid, loc) in self.locations.iter() {
@@ -2515,123 +2288,14 @@ impl RegAlloc {
                 all_vertices.insert(pid);
             }
         }
-        // Each asm's outputs, by position: an asm writing its own pinned
-        // output -- a `"+a"` operand, live on both sides -- is the value
-        // arriving in that register, not something overwriting it.
-        // An `asm goto` output, though, has to be in its register: the jump
-        // skips any move after the template, so it is precolored as before.
-        let mut asm_outputs_at: HashMap<usize, Vec<PseudoId>> = HashMap::new();
-        let mut goto_outputs: HashSet<PseudoId> = HashSet::new();
-        for (pos, insn) in func.blocks.iter().flat_map(|b| &b.insns).enumerate() {
-            if let Some(asm) = insn.extra().asm_data.as_deref() {
-                let outputs = asm.outputs.iter().map(|o| o.pseudo);
-                if !asm.goto_labels.is_empty() {
-                    goto_outputs.extend(outputs.clone());
-                }
-                asm_outputs_at.insert(pos, outputs.collect());
-            }
-        }
-        let writes_it = |cp: &ConstraintPoint<Reg>, p: PseudoId, across: bool| {
-            exempt_from_clobber(cp, p, across)
-                || asm_outputs_at
-                    .get(&cp.position)
-                    .is_some_and(|outs| outs.contains(&p))
-        };
-        let allocatable = self.allocatable_regs();
         let asm_pins = collect_asm_fixed_precolors_x86_64(func);
-        let pinned: std::collections::BTreeSet<PseudoId> = asm_pins.keys().copied().collect();
-        let pins_clobbered = crate::arch::regalloc::constraint_clobbers(
-            &clobbering.points,
-            &clobbering.crossings,
-            &pinned,
-            writes_it,
-        );
-        let scratch_clobbered_pins: HashSet<PseudoId> = clobbering
-            .r10_r11_scratch
-            .iter()
-            .flat_map(|pos| clobbering.crossings[pos].touching())
-            .map(|(p, _)| p)
-            .filter(|p| pinned.contains(p))
-            .collect();
-        for (pid, reg) in asm_pins {
-            // Only pre-color if the pseudo is a GP candidate. The
-            // lowering already routes pinned-operand registers
-            // into the ConstraintPoint clobber set, so even if
-            // pre-coloring is skipped here the operand remains
-            // exempt via `involved_pseudos`.
-            if !gp_candidates.contains(&pid) {
-                continue;
-            }
-            // Nor into a register no pseudo may have: a register variable
-            // can pin its operand to %rsp or to a global register. The asm
-            // codegen moves the operand there itself.
-            if !allocatable.contains(&reg) {
-                continue;
-            }
-            // A pseudo touching any instruction that uses R10/R11 as codegen
-            // scratch cannot be precolored to R10/R11 (Spared::Nothing), even
-            // for an `asm goto` output.
-            if matches!(reg, Reg::R10 | Reg::R11) && scratch_clobbered_pins.contains(&pid) {
-                continue;
-            }
-            // Nor if something else writes that register while the pseudo
-            // is live -- the next `mulq` of three in a row, whose `"=a"` and
-            // `"=d"` outputs are pinned to the same two registers. Precolored,
-            // every product sat in %rax/%rdx and each asm overwrote the last
-            // one's; uncolored, the pseudo is placed like any other value,
-            // kept out of the register by that constraint point, and the asm
-            // codegen moves it in and out.
-            let overwritten = pins_clobbered
-                .get(&pid)
-                .is_some_and(|regs| regs.contains(&reg));
-            // Nor if another value already colored that register is live
-            // with it: an argument still in %rsi when the operand pinned to
-            // %rsi is copied in. `swap(x, y)` into `"S"(x), "D"(y)` wrote x
-            // over y before y was read.
-            let shares_register = by_pseudo.get(&pid).is_some_and(|interval| {
-                pre_colored.iter().any(|(&other, &r)| {
-                    r == reg
-                        && other != pid
-                        && by_pseudo
-                            .get(&other)
-                            .is_some_and(|o| interval.start < o.end && o.start < interval.end)
-                })
-            });
-            if (overwritten || shares_register)
-                && !pre_colored.contains_key(&pid)
-                && !goto_outputs.contains(&pid)
-            {
-                continue;
-            }
-            // If the pseudo is already pre-colored (ABI-pinned, or an
-            // earlier asm operand pinned it), `or_insert` keeps the
-            // existing register. We must mirror exactly that choice
-            // into `self.locations` — committing the asm-requested
-            // register when the allocator is going to honor the
-            // earlier pin would split codegen's view (`self.locations`)
-            // from coloring's view (`pre_colored`), causing
-            // Store/Load to address a register that doesn't hold the
-            // value.
-            //
-            // Phase 3's commit loop skips pre-colored vertices on the
-            // assumption that their locations are already in
-            // `self.locations` (true for ABI-pinned args, which
-            // `allocate_arguments` inserts before chordal runs).
-            // Inline-asm pin pre-colors arrive here without going
-            // through `allocate_arguments`, so we insert directly. If
-            // missed, `get_location` defaults to `Loc::Imm(0)` and
-            // every Store/Load involving the operand silently
-            // writes/reads zero.
-            let committed = *pre_colored.entry(pid).or_insert(reg);
-            all_vertices.insert(pid);
-            self.locations.insert(pid, Loc::Reg(committed));
-        }
+        let coalesce_hints = collect_gp_coalesce_hints(func);
 
-        // GP coloring needs def-vs-src edges: some codegen lowerings
-        // (notably x86_64 `cmov` for ternary `(cond)?a:b`) materialize
-        // the target into a register and then read source values,
-        // which would clobber a source sharing the target's register.
-        let graph = build_interference_graph(&all_vertices, func, &self.live_out, true);
+        // Per-opcode def-vs-src policy: `Copy`, single-load/unary ops, and
+        // `src[0]` of two-address ALU ops may reuse a dying source register;
+        // other sources (e.g. `src[1]` or `Select` arms) still interfere.
+        let graph =
+            build_interference_graph(&all_vertices, func, &self.live_out, DefSrcPolicy::GpTwoAddr);
 
         // Forbidden colors (`gp_forbidden`): constraint clobbers (idiv
         // RAX/RDX, etc.) for the pseudos a constraint touches that are not
@@ -2695,6 +2359,10 @@ impl RegAlloc {
             &allocatable,
             &pre_colored,
             &forbidden,
+            ColorHints {
+                partners: Some(&coalesce_hints),
+                pins: Some(&asm_pins),
+            },
             |v| {
                 if in_loop_set.contains(&v) {
                     Some(callee_first_c.clone())
@@ -2704,75 +2372,21 @@ impl RegAlloc {
             },
         );
 
-        // -------- Belady eviction --------
-        // For each pseudo the greedy pass couldn't place, look at its
-        // colored neighbors. If a neighbor's next-use is STRICTLY
-        // further than the failing pseudo's, hand the neighbor's
-        // register to the failing pseudo and spill the neighbor —
-        // Belady's "evict the value used furthest in the future" rule
-        // applied at color-failure time. Eviction only succeeds when
-        // the neighbor's color is also legal for the failing pseudo
-        // (not in its forbidden set, not held by any OTHER neighbor).
-        let uses = crate::arch::regalloc::compute_use_positions(func);
-        let mut colors = result.colors;
-        let mut final_spilled: std::collections::BTreeSet<PseudoId> =
-            std::collections::BTreeSet::new();
-        for spilled in result.spilled {
-            if colors.contains_key(&spilled) {
-                continue;
-            }
-            let interval = match by_pseudo.get(&spilled).copied() {
-                Some(i) => i,
-                None => {
-                    final_spilled.insert(spilled);
-                    continue;
-                }
-            };
-            let empty = std::collections::BTreeSet::new();
-            let forbid = forbidden.get(&spilled).unwrap_or(&empty);
-            let spilled_next =
-                crate::arch::regalloc::next_use_distance(&uses, spilled, interval.start);
-            // Count how many neighbors hold each color so conflict checks are
-            // O(1) instead of scanning all neighbors per candidate (ARCH-3).
-            let mut color_counts = [0u32; 32];
-            for n in graph.neighbors(spilled) {
-                if let Some(&color) = colors.get(&n) {
-                    color_counts[color as usize] += 1;
-                }
-            }
-            let mut best_evict: Option<(PseudoId, Reg, usize)> = None;
-            for n in graph.neighbors(spilled) {
-                // Don't evict ABI-pinned args, or an asm register operand:
-                // the template needs it in a register.
-                if pre_colored.contains_key(&n) || asm_ops.contains(&n) {
-                    continue;
-                }
-                let Some(&color) = colors.get(&n) else {
-                    continue;
-                };
-                if forbid.contains(&color) {
-                    continue;
-                }
-                // Color is legal for `spilled` only if no OTHER
-                // neighbor already holds it.
-                if color_counts[color as usize] > 1 {
-                    continue;
-                }
-                let nd = crate::arch::regalloc::next_use_distance(&uses, n, interval.start);
-                if nd > spilled_next && best_evict.is_none_or(|(_, _, d)| nd > d) {
-                    best_evict = Some((n, color, nd));
-                }
-            }
-            if let Some((evicted, color, _)) = best_evict {
-                colors.remove(&evicted);
-                colors.insert(spilled, color);
-                final_spilled.insert(evicted);
-            } else {
-                final_spilled.insert(spilled);
-            }
-        }
+        // -------- Spill-cost-guided eviction pass (RA-6, RA-8) --------
+        let (colors, final_spilled) = evict_for_spilled(
+            &EvictionContext {
+                func,
+                graph: &graph,
+                intervals,
+                allocatable: &allocatable,
+                pre_colored: &pre_colored,
+                forbidden: &forbidden,
+                asm_ops: &asm_ops,
+            },
+            result,
+        );
 
-        // -------- Phase 3: commit --------
+        // -------- Commit --------
         for (&pid, &reg) in &colors {
             if pre_colored.contains_key(&pid) {
                 continue;
@@ -2783,63 +2397,6 @@ impl RegAlloc {
             }
         }
 
-        // For each `Opcode::Copy { target: t, src: [s] }` in the
-        // function, try to migrate `t`'s location to `s`'s location
-        // (so the Copy becomes identity and M9a elides it). Skip if:
-        // - `t` or `s` isn't a GP candidate
-        // - `t` is pre-colored (ABI-pinned or asm-pinned; moving it
-        //   would violate the constraint)
-        // - `t` and `s` interfere (a Copy whose targets interfere
-        //   means the IR is asking for `t = s` while both must hold
-        //   distinct values elsewhere — moving t to s.Loc would
-        //   corrupt one of them)
-        // - any neighbor of `t` is already at `s`'s register (the
-        //   move would create a conflict)
-        // - `t`'s forbidden set contains `s`'s register (the
-        //   constraint system reserved that register against `t`)
-        let candidates = crate::arch::regalloc::find_copy_coalesce_candidates(func);
-        for (t, s) in candidates {
-            if !gp_candidates.contains(&t) || !gp_candidates.contains(&s) {
-                continue;
-            }
-            if pre_colored.contains_key(&t) {
-                continue;
-            }
-            let t_loc = self.locations.get(&t).cloned();
-            let s_loc = self.locations.get(&s).cloned();
-            let (Some(Loc::Reg(t_reg)), Some(Loc::Reg(s_reg))) = (t_loc, s_loc) else {
-                continue;
-            };
-            if t_reg == s_reg {
-                continue;
-            }
-            // Interference check.
-            if graph.neighbors(t).any(|n| n == s) {
-                continue;
-            }
-            // Forbidden check.
-            let empty = std::collections::BTreeSet::new();
-            let t_forbid = forbidden.get(&t).unwrap_or(&empty);
-            if t_forbid.contains(&s_reg) {
-                continue;
-            }
-            // Neighbor-occupancy check: no neighbor of t may already
-            // hold s_reg.
-            let conflict = graph.neighbors(t).any(|n| {
-                self.locations
-                    .get(&n)
-                    .map(|l| matches!(l, Loc::Reg(r) if *r == s_reg))
-                    .unwrap_or(false)
-            });
-            if conflict {
-                continue;
-            }
-            self.locations.insert(t, Loc::Reg(s_reg));
-            // Track callee-saved usage if we just claimed one.
-            if s_reg.is_callee_saved() && !self.used_callee_saved.contains(&s_reg) {
-                self.used_callee_saved.push(s_reg);
-            }
-        }
         for spilled in final_spilled {
             if !self.is_placed(spilled) {
                 self.home_on_stack(spilled, SlotShape::new(8, 8));
@@ -2853,7 +2410,9 @@ impl RegAlloc {
         clobbering: &Clobbering,
         xmm_candidates: &std::collections::BTreeSet<PseudoId>,
     ) {
-        use crate::arch::regalloc::{build_interference_graph, greedy_color, mcs_ordering};
+        use crate::arch::regalloc::{
+            build_interference_graph, greedy_color, mcs_ordering, ColorHints, DefSrcPolicy,
+        };
         if xmm_candidates.is_empty() {
             return;
         }
@@ -2865,15 +2424,8 @@ impl RegAlloc {
                 all_vertices.insert(pid);
             }
         }
-        // XMM coloring does NOT need def-vs-src edges: SSE FP ops are
-        // three-operand at the IR level (target, src1, src2) and the
-        // codegen lowers them to either `movsd src1, dst; opsd src2,
-        // dst` (which is safe regardless of register sharing) or to
-        // AVX/SSE3-style three-operand forms. Adding def-vs-src edges
-        // here over-constrains coloring and corrupts FP-heavy code
-        // paths (e.g. _Py_dg_strtod's correction loop) in non-obvious
-        // ways.
-        let graph = build_interference_graph(&all_vertices, func, &self.live_out, false);
+        let graph =
+            build_interference_graph(&all_vertices, func, &self.live_out, DefSrcPolicy::ShareAll);
         let forbidden = clobbering.spare_xmm_forbidden(xmm_candidates);
         let order = mcs_ordering(&graph);
         let result = greedy_color(
@@ -2882,6 +2434,7 @@ impl RegAlloc {
             XmmReg::allocatable(),
             &pre_colored,
             &forbidden,
+            ColorHints::none(),
             |_| None::<Vec<XmmReg>>,
         );
         for (&pid, &reg) in &result.colors {
@@ -3050,8 +2603,11 @@ impl RegAlloc {
             .map(|&r| RegUnit::Gp(r))
             .chain([RegUnit::Xmm(XmmReg::Xmm14), RegUnit::Xmm(XmmReg::Xmm15)]);
         reserved.extend(held_back.map(|u| ("a register held back from allocation", Cell::Reg(u))));
-        let def_may_share_src = |insn: &Instruction, cell: &Cell<RegUnit>| {
-            insn.op == Opcode::Copy || matches!(cell, Cell::Reg(RegUnit::Xmm(_)))
+        let def_may_share_src = |insn: &Instruction, src: PseudoId, cell: &Cell<RegUnit>| match cell
+        {
+            Cell::Reg(RegUnit::Xmm(_)) => true,
+            Cell::Reg(RegUnit::Gp(_)) => crate::arch::regalloc::gp_def_may_share_src(insn, src),
+            _ => insn.op == Opcode::Copy,
         };
         crate::arch::regalloc::verify_assignment(&Assignment {
             func,
@@ -3288,18 +2844,13 @@ impl RegAlloc {
                         && (!r.is_callee_saved() || self.used_callee_saved.contains(r))
                 })
                 .collect();
-            let has_x87 = super::inline_asm::x87_operands(asm).next().is_some();
+            let avoids_r10_r11 = insn_clobbers_r10_r11(insns[pos]);
             let mut ordered = Vec::with_capacity(free.len());
-            if has_x87 {
+            if avoids_r10_r11 {
                 ordered.extend(
                     free.iter()
                         .copied()
                         .filter(|r| !matches!(r, Reg::R10 | Reg::R11)),
-                );
-                ordered.extend(
-                    free.iter()
-                        .copied()
-                        .filter(|r| matches!(r, Reg::R10 | Reg::R11)),
                 );
             } else {
                 ordered.extend(
@@ -3342,38 +2893,63 @@ mod tests {
     /// that stays true.
     #[test]
     fn incoming_args_are_laid_out_from_the_area_base() {
+        use crate::abi::CallLayout;
+        use crate::target::{Arch, Os, Target};
+        use crate::types::RecordDef;
+        use crate::units::Align;
+
+        let target = Target::new(Arch::X86_64, Os::Linux);
+        let mut types = TypeTable::new(&target);
+        let pos = crate::diag::Position::default();
         let first = IncomingOff::FIRST.0;
 
-        // Alignment up to the base's own: unchanged, and packed at 8.
-        let mut next = IncomingOff::FIRST;
-        assert_eq!(IncomingOff::take(&mut next, 8, 8), first);
-        assert_eq!(IncomingOff::take(&mut next, 8, 8), first + 8);
-        assert_eq!(IncomingOff::take(&mut next, 16, 16), first + 16);
+        let make_aligned = |types: &mut TypeTable, bytes: u64, align: u64| {
+            let mut comp = RecordDef::incomplete(None);
+            comp.size = ByteSize::new(bytes);
+            comp.align = Align::of_bytes(align);
+            comp.member_align = Align::of_bytes(align);
+            comp.is_complete = true;
+            types.intern_struct(comp)
+        };
 
-        // A 16-aligned argument landing on an odd 8-byte slot still rounds.
-        let mut next = IncomingOff::FIRST;
-        assert_eq!(IncomingOff::take(&mut next, 8, 8), first);
-        assert_eq!(IncomingOff::take(&mut next, 16, 16), first + 16);
+        // Fill all 6 GP regs so subsequent scalar arguments land on the stack.
+        let six_gp = vec![types.long_id; 6];
 
-        // Past the base's alignment is where the bases diverge. Arriving
-        // first, an over-aligned argument must start *at* the base.
-        for align in [32, 64] {
-            let mut next = IncomingOff::FIRST;
+        // Alignment up to the base's own: packed at 8, 16-aligned rounds up.
+        let mut params = six_gp.clone();
+        params.extend([types.long_id, types.long_id, types.longdouble_id]);
+        let layout = CallLayout::sysv_amd64(&params, types.void_id, false, &types, &target, pos);
+        assert_eq!(first + layout.args[6].stack_offset().unwrap(), first);
+        assert_eq!(first + layout.args[7].stack_offset().unwrap(), first + 8);
+        assert_eq!(first + layout.args[8].stack_offset().unwrap(), first + 16);
+
+        // A 16-aligned argument landing on an odd 8-byte slot rounds to +16.
+        let mut params = six_gp.clone();
+        params.extend([types.long_id, types.longdouble_id]);
+        let layout = CallLayout::sysv_amd64(&params, types.void_id, false, &types, &target, pos);
+        assert_eq!(first + layout.args[6].stack_offset().unwrap(), first);
+        assert_eq!(first + layout.args[7].stack_offset().unwrap(), first + 16);
+
+        // Past 16-byte alignment: arriving first on the stack starts at `first`,
+        // and arriving after an 8-byte stacked arg rounds within the area.
+        for align in [32u64, 64] {
+            let over = make_aligned(&mut types, align, align);
+            let layout_first =
+                CallLayout::sysv_amd64(&[over], types.void_id, false, &types, &target, pos);
             assert_eq!(
-                IncomingOff::take(&mut next, align, align as i32),
+                first + layout_first.args[0].stack_offset().unwrap(),
                 first,
                 "an {align}-aligned argument arriving first starts at the area base"
             );
-        }
 
-        // And after an 8-byte argument it rounds to the next multiple of its
-        // alignment measured from the base, not from the displacement.
-        for align in [32, 64] {
-            let mut next = IncomingOff::FIRST;
-            assert_eq!(IncomingOff::take(&mut next, 8, 8), first);
+            let mut params = six_gp.clone();
+            params.extend([types.long_id, over]);
+            let layout_after =
+                CallLayout::sysv_amd64(&params, types.void_id, false, &types, &target, pos);
+            assert_eq!(first + layout_after.args[6].stack_offset().unwrap(), first);
             assert_eq!(
-                IncomingOff::take(&mut next, align, align as i32),
-                first + align,
+                first + layout_after.args[7].stack_offset().unwrap(),
+                first + align as i64,
                 "an {align}-aligned argument rounds within the argument area"
             );
         }
@@ -3578,7 +3154,7 @@ mod tests {
     /// writes through it. It may still share with a plain input that dies.
     #[test]
     fn asm_register_output_interferes_with_a_memory_outputs_address() {
-        use crate::arch::regalloc::build_interference_graph;
+        use crate::arch::regalloc::{build_interference_graph, DefSrcPolicy};
         use crate::ir::{BasicBlock, BasicBlockId, Function};
         let asm = make_asm_insn(
             &[],
@@ -3591,7 +3167,7 @@ mod tests {
         func.blocks.push(block);
         let candidates = [1, 2, 3].map(PseudoId).into_iter().collect();
         let live_out = vec![HashSet::new()];
-        let graph = build_interference_graph(&candidates, &func, &live_out, false);
+        let graph = build_interference_graph(&candidates, &func, &live_out, DefSrcPolicy::ShareAll);
         let neighbors: Vec<PseudoId> = graph.neighbors(PseudoId(1)).collect();
         assert!(neighbors.contains(&PseudoId(2)), "{neighbors:?}");
         assert!(!neighbors.contains(&PseudoId(3)), "{neighbors:?}");
@@ -3691,8 +3267,12 @@ mod tests {
 mod arg_location_tests {
     use super::*;
     use crate::ir::{BasicBlock, BasicBlockId, Function, Pseudo};
-    use crate::target::Target;
+    use crate::target::{Arch, Os, Target};
     use crate::types::{TypeId, TypeTable};
+
+    fn sysv_types() -> TypeTable {
+        TypeTable::new(&Target::new(Arch::X86_64, Os::Linux))
+    }
 
     /// A function whose parameters have the given types, each with its
     /// `Arg(i)` pseudo.
@@ -3722,7 +3302,7 @@ mod arg_location_tests {
     /// for the same signatures.
     #[test]
     fn named_incoming_end_covers_memory_class_params() {
-        let types = TypeTable::new(&Target::host());
+        let types = sysv_types();
         let first = IncomingOff::FIRST.0;
         let int = types.int_id;
         let dbl = types.double_id;
@@ -3760,7 +3340,7 @@ mod arg_location_tests {
     /// Where an `Arg` pseudo lives must be where the ABI actually puts it.
     #[test]
     fn arg_pseudos_land_where_the_abi_puts_them() {
-        let types = TypeTable::new(&Target::host());
+        let types = sysv_types();
         // Six GP argument registers, then the incoming stack area.
         let func = func_with_int_params(&types, 9);
 
@@ -3812,7 +3392,7 @@ mod arg_location_tests {
     /// cursors only.)
     #[test]
     fn arg_pseudos_land_correctly_when_mixed() {
-        let types = TypeTable::new(&Target::host());
+        let types = sysv_types();
 
         let mut func = Function::new("g", types.int_id);
         let mut block = BasicBlock::new(BasicBlockId(0));

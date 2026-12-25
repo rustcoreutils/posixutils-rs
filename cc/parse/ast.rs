@@ -14,9 +14,36 @@ use crate::diag::Position;
 use crate::float::{FloatVal, IntegerRounding, IntegralRounding};
 use crate::strings::StringId;
 use crate::symbol::{SymbolId, SymbolTable};
-use crate::types::{TypeId, TypeKind, TypeModifiers, TypeTable};
+use crate::types::{TypeId, TypeKind, TypeTable};
 
 // Operators
+
+/// Destination of a checked-arithmetic builtin (`__builtin_{add,sub,mul}_overflow[_p]`).
+///
+/// Separates the storing forms (whose third argument is a pointer to the
+/// destination) from the predicate-only `_p` forms (whose third argument is a
+/// value evaluated only for side effects, carrying the destination's exact
+/// bit-width — including bit-field precision — and signedness).
+#[derive(Debug, Clone)]
+pub enum CheckedDest {
+    /// Store the wrapped result through pointer `ptr`.
+    Store(Box<Expr>),
+    /// Predicate-only (`_p` forms): evaluate `expr` and test whether the exact
+    /// mathematical result fits in `(bits, unsigned)` without storing anything.
+    TypeOf {
+        expr: Box<Expr>,
+        bits: u32,
+        unsigned: bool,
+    },
+}
+
+impl CheckedDest {
+    pub fn expr(&self) -> &Expr {
+        match self {
+            Self::Store(e) | Self::TypeOf { expr: e, .. } => e,
+        }
+    }
+}
 
 /// Which operation a checked-arithmetic builtin performs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -827,9 +854,6 @@ pub struct Expr {
     pub typ: Option<TypeId>,
     /// Source position for debug info
     pub pos: Position,
-    /// For an expression whose value is a bit-field wider than `int`: the
-    /// field's declared width in bits.
-    pub bitfield_bits: Option<u32>,
     /// Bottom-up integer constant cache for `ConstScope::Standard`.
     pub const_cache: ConstCache,
 }
@@ -852,7 +876,6 @@ impl Expr {
             kind,
             typ: None,
             pos,
-            bitfield_bits: None,
             const_cache: ConstCache::Unknown,
         }
     }
@@ -863,7 +886,6 @@ impl Expr {
             kind,
             typ: Some(typ),
             pos,
-            bitfield_bits: None,
             const_cache: ConstCache::Unknown,
         }
     }
@@ -875,7 +897,6 @@ impl Expr {
             kind,
             typ: None,
             pos: Position::default(),
-            bitfield_bits: None,
             const_cache: ConstCache::Unknown,
         }
     }
@@ -887,7 +908,6 @@ impl Expr {
             kind,
             typ: Some(typ),
             pos: Position::default(),
-            bitfield_bits: None,
             const_cache: ConstCache::Unknown,
         }
     }
@@ -1260,16 +1280,7 @@ pub enum ExprKind {
         op: CheckedOp,
         a: Box<Expr>,
         b: Box<Expr>,
-        /// Where the wrapped result goes, and what its type is.
-        ///
-        /// For the `__builtin_*_overflow` forms this is a *pointer* to the
-        /// destination, and the wrapped result is stored through it. For the
-        /// `_p` forms it is a plain value that is never evaluated: gcc takes
-        /// it for its type alone, to say what "fits" is being asked about.
-        res: Box<Expr>,
-        /// False for the `_p` forms: `res` is a value, not a pointer, and
-        /// nothing is stored.
-        store: bool,
+        dest: CheckedDest,
     },
 
     /// __builtin_ctzll(x)
@@ -2026,7 +2037,7 @@ impl<'a> ObjectWalk<'a> {
             if end == i {
                 // A zero-length subobject takes nothing; an array of them
                 // never will.
-                if self.types.kind(typ) == TypeKind::Array {
+                if matches!(self.types.kind(typ), TypeKind::Array | TypeKind::Vector) {
                     break;
                 }
                 continue;
@@ -2050,7 +2061,7 @@ impl<'a> ObjectWalk<'a> {
         }
         if !matches!(
             self.types.kind(slot.typ),
-            TypeKind::Array | TypeKind::Struct | TypeKind::Union
+            TypeKind::Array | TypeKind::Vector | TypeKind::Struct | TypeKind::Union
         ) {
             return at + 1;
         }
@@ -2114,9 +2125,9 @@ impl<'a> ObjectWalk<'a> {
     /// member has been designated.
     fn positional(&self, typ: TypeId, cursor: usize) -> Option<Subobject> {
         match self.types.kind(typ) {
-            TypeKind::Array => {
+            TypeKind::Array | TypeKind::Vector => {
                 let size = self.types.array_extent(typ).known();
-                if size.is_some_and(|n| cursor >= n) {
+                if size.is_some_and(|n| (cursor as u64) >= n.get()) {
                     return None;
                 }
                 Some(Subobject {
@@ -2143,7 +2154,10 @@ impl<'a> ObjectWalk<'a> {
     /// which is then the subobject, and is addressed by `d` in turn.
     fn designated(&self, typ: TypeId, d: &Designator) -> Option<(Subobject, bool)> {
         match (d, self.types.kind(typ)) {
-            (Designator::Index(hi) | Designator::IndexRange(_, hi), TypeKind::Array) => {
+            (
+                Designator::Index(hi) | Designator::IndexRange(_, hi),
+                TypeKind::Array | TypeKind::Vector,
+            ) => {
                 let slot = Subobject {
                     index: usize::try_from(*hi).ok()?,
                     typ: self.types.base_type(typ)?,
@@ -2235,7 +2249,7 @@ pub fn is_brace_elision_candidate(
 ) -> bool {
     let target_is_aggregate = matches!(
         types.kind(target_type),
-        TypeKind::Array | TypeKind::Struct | TypeKind::Union
+        TypeKind::Array | TypeKind::Vector | TypeKind::Struct | TypeKind::Union
     );
     if !target_is_aggregate {
         return false;
@@ -2582,6 +2596,165 @@ pub enum BlockItem {
     Statement(Box<Stmt>),
 }
 
+/// A node visited during an exhaustive AST walk of a statement or expression.
+#[derive(Debug, Clone, Copy)]
+pub enum AstVisit<'a> {
+    Decl(&'a InitDeclarator),
+    Expr(&'a Expr),
+}
+
+impl Stmt {
+    /// Walk every expression and local declarator inside `self` exhaustively,
+    /// covering all `Stmt` and `ExprKind` variants (including `StmtExpr`, `Asm`
+    /// operands, and declaration initializers).
+    pub fn walk(&self, visit: &mut impl FnMut(AstVisit<'_>)) {
+        match self {
+            Stmt::Empty | Stmt::Break(_) | Stmt::Continue(_) | Stmt::Goto { .. } => {}
+            Stmt::Expr(expr) => expr.walk_nodes(visit),
+            Stmt::Block(items) => {
+                for item in items {
+                    match item {
+                        BlockItem::Statement(s) => s.walk(visit),
+                        BlockItem::Declaration(decl) => {
+                            for d in &decl.declarators {
+                                visit(AstVisit::Decl(d));
+                                for sz in &d.vla_sizes {
+                                    sz.walk_nodes(visit);
+                                }
+                                if let Some(init) = &d.init {
+                                    init.walk_nodes(visit);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            Stmt::If {
+                cond,
+                then_stmt,
+                else_stmt,
+            } => {
+                cond.walk_nodes(visit);
+                then_stmt.walk(visit);
+                if let Some(else_s) = else_stmt {
+                    else_s.walk(visit);
+                }
+            }
+            Stmt::While { cond, body } => {
+                cond.walk_nodes(visit);
+                body.walk(visit);
+            }
+            Stmt::DoWhile { body, cond } => {
+                body.walk(visit);
+                cond.walk_nodes(visit);
+            }
+            Stmt::For {
+                init,
+                cond,
+                post,
+                body,
+            } => {
+                if let Some(i) = init {
+                    match i {
+                        ForInit::Expression(e) => e.walk_nodes(visit),
+                        ForInit::Declaration(d) => {
+                            for decl in &d.declarators {
+                                visit(AstVisit::Decl(decl));
+                                for sz in &decl.vla_sizes {
+                                    sz.walk_nodes(visit);
+                                }
+                                if let Some(init_expr) = &decl.init {
+                                    init_expr.walk_nodes(visit);
+                                }
+                            }
+                        }
+                    }
+                }
+                if let Some(c) = cond {
+                    c.walk_nodes(visit);
+                }
+                if let Some(p) = post {
+                    p.walk_nodes(visit);
+                }
+                body.walk(visit);
+            }
+            Stmt::Return(expr) => {
+                if let Some(e) = expr {
+                    e.walk_nodes(visit);
+                }
+            }
+            Stmt::GotoIndirect { target, .. } => {
+                target.walk_nodes(visit);
+            }
+            Stmt::Switch { expr, body } => {
+                expr.walk_nodes(visit);
+                body.walk(visit);
+            }
+            Stmt::Labeled { labels, stmt } => {
+                for label in labels {
+                    if let Label::Case(expr, high) = label {
+                        expr.walk_nodes(visit);
+                        if let Some(high) = high {
+                            high.walk_nodes(visit);
+                        }
+                    }
+                }
+                stmt.walk(visit);
+            }
+            Stmt::Asm {
+                outputs, inputs, ..
+            } => {
+                for op in outputs {
+                    op.expr.walk_nodes(visit);
+                }
+                for op in inputs {
+                    op.expr.walk_nodes(visit);
+                }
+            }
+        }
+    }
+
+    /// Walk every expression inside `self` exhaustively.
+    pub fn walk_exprs(&self, on_expr: &mut impl FnMut(&Expr)) {
+        self.walk(&mut |node| {
+            if let AstVisit::Expr(e) = node {
+                on_expr(e);
+            }
+        });
+    }
+}
+
+impl Expr {
+    /// Walk `self` and every nested expression and statement-expression item
+    /// exhaustively via [`Expr::operands`].
+    pub fn walk_nodes(&self, visit: &mut impl FnMut(AstVisit<'_>)) {
+        visit(AstVisit::Expr(self));
+        if let ExprKind::StmtExpr { stmts, result } = &self.kind {
+            for item in stmts {
+                match item {
+                    BlockItem::Statement(s) => s.walk(visit),
+                    BlockItem::Declaration(decl) => {
+                        for d in &decl.declarators {
+                            visit(AstVisit::Decl(d));
+                            for sz in &d.vla_sizes {
+                                sz.walk_nodes(visit);
+                            }
+                            if let Some(init) = &d.init {
+                                init.walk_nodes(visit);
+                            }
+                        }
+                    }
+                }
+            }
+            result.walk_nodes(visit);
+            return;
+        }
+        for child in self.operands() {
+            child.walk_nodes(visit);
+        }
+    }
+}
+
 // Label containment
 //
 // A constant condition lets `?:` drop the arm it does not take -- unless that
@@ -2741,7 +2914,7 @@ impl Expr {
 
     /// Every expression this one directly contains, apart from the statements
     /// of a statement expression, which are not expressions.
-    pub(crate) fn operands(&self) -> Vec<&Expr> {
+    pub fn operands(&self) -> Vec<&Expr> {
         use ExprKind as K;
         match &self.kind {
             K::IntLit(_)
@@ -2841,9 +3014,9 @@ impl Expr {
                 cond: a,
                 then_expr: b,
                 else_expr: c,
-            }
-            | K::CheckedArith { a, b, res: c, .. }
-            | K::GnuAtomicRmw {
+            } => vec![a, b, c],
+            K::CheckedArith { a, b, dest, .. } => vec![a, b, dest.expr()],
+            K::GnuAtomicRmw {
                 ptr: a,
                 val: b,
                 order: c,
@@ -3022,7 +3195,7 @@ pub struct SymbolAttrs {
     pub section: Option<String>,
     /// `visibility("...")`: ELF visibility, verbatim -- "default", "hidden",
     /// "protected" or "internal".
-    pub visibility: Option<String>,
+    pub visibility: Option<crate::token::preprocess::SymbolVisibility>,
     /// `alias("target")` or `ifunc("resolver")`: this declaration is not a
     /// reference to storage defined elsewhere but a name for a symbol this
     /// translation unit defines. Becomes an `ir::SymbolAlias`, never a
@@ -3133,7 +3306,7 @@ impl SymbolAttrs {
             self.section = other.section.clone();
         }
         if other.visibility.is_some() {
-            self.visibility = other.visibility.clone();
+            self.visibility = other.visibility;
         }
         if other.alias.is_some() {
             self.alias = other.alias.clone();
@@ -3167,7 +3340,7 @@ pub struct InitDeclarator {
     pub typ: TypeId,
     /// Storage class modifiers (extern, static, _Thread_local, etc.)
     /// These are NOT part of the type but affect code generation
-    pub storage_class: TypeModifiers,
+    pub storage_class: crate::types::StorageClass,
     /// Optional initializer
     pub init: Option<Expr>,
     /// For VLAs: runtime size expressions for each variable dimension
@@ -3211,7 +3384,7 @@ impl Declaration {
                 pos: Position::default(),
                 symbol,
                 typ,
-                storage_class: TypeModifiers::empty(),
+                storage_class: crate::types::StorageClass::empty(),
                 init,
                 vla_sizes: vec![],
                 explicit_align: None,
@@ -3433,9 +3606,10 @@ impl FunctionAttrs {
     /// definition inline-only, and an `extern inline` declaration does not
     /// make the definition after it one either. `storage` is the
     /// definition's storage-class specifiers and `inline`.
-    pub fn gnu_inline_only(&self, storage: TypeModifiers) -> bool {
+    pub fn gnu_inline_only(&self, storage: crate::types::StorageClass) -> bool {
         (self.gnu_inline || crate::builtins::gnu89_inline())
-            && storage.contains(TypeModifiers::EXTERN | TypeModifiers::INLINE)
+            && storage
+                .contains(crate::types::StorageClass::EXTERN | crate::types::StorageClass::INLINE)
     }
 
     /// Fold `other` in, letting a present attribute win.
@@ -3523,14 +3697,8 @@ pub struct FunctionDef {
     /// Whether function has static linkage
     pub is_static: bool,
     /// The definition's own storage-class specifiers and `inline`
-    /// ([`Type::STORAGE_CLASS`](crate::types::Type::STORAGE_CLASS)).
-    ///
-    /// They belong to the declaration, not to any type: a struct specifier
-    /// names the tag's one shared type, so a return type cannot carry them,
-    /// and a gnu_inline `extern inline` returning a struct read as a plain
-    /// `inline` and was emitted. `is_static` is the linkage, which an
-    /// earlier declaration can make internal without `static` here.
-    pub storage_class: TypeModifiers,
+    /// ([`StorageClass`](crate::types::StorageClass)).
+    pub storage_class: crate::types::StorageClass,
     /// The calling convention of the function's type, which
     /// `__attribute__((ms_abi))` sets: the definition is compiled under it.
     pub calling_conv: crate::abi::CallingConv,

@@ -20,7 +20,7 @@ use crate::parse::ast::{
 use crate::strings::StringTable;
 use crate::symbol::Symbol;
 use crate::target::Target;
-use crate::types::{CompositeType, MemberAlign, StructMember, Type, TypeTable};
+use crate::types::{MemberAlign, RecordDef, StructMember, TypeTable};
 use crate::units::ByteSize;
 
 /// Create a default position for test code
@@ -63,7 +63,7 @@ impl TestContext {
 
     /// Create a pointer type
     pub(super) fn ptr(&self, pointee: TypeId) -> TypeId {
-        self.types.pointer_to(pointee)
+        self.types.pointer_to_or_void(pointee)
     }
 
     /// Linearize with this context
@@ -111,7 +111,7 @@ pub(super) fn make_simple_func(name: StringId, body: Stmt, types: &TypeTable) ->
         body,
         pos: test_pos(),
         is_static: false,
-        storage_class: TypeModifiers::empty(),
+        storage_class: crate::types::StorageClass::empty(),
         calling_conv: crate::abi::CallingConv::default(),
         param_style: ParamStyle::Prototype,
     }
@@ -143,7 +143,7 @@ fn test_parameter_stored_to_local() {
         body: Stmt::Return(Some(Expr::var_typed(x_sym, int_type))),
         pos: test_pos(),
         is_static: false,
-        storage_class: TypeModifiers::empty(),
+        storage_class: crate::types::StorageClass::empty(),
         calling_conv: crate::abi::CallingConv::default(),
         param_style: ParamStyle::Prototype,
     };
@@ -201,7 +201,7 @@ fn test_function_with_many_params() {
         ))),
         pos: test_pos(),
         is_static: false,
-        storage_class: TypeModifiers::empty(),
+        storage_class: crate::types::StorageClass::empty(),
         calling_conv: crate::abi::CallingConv::default(),
         param_style: ParamStyle::Prototype,
     };
@@ -327,7 +327,7 @@ fn test_linearize_for() {
                     pos: Position::default(),
                     symbol: i_sym,
                     typ: int_type,
-                    storage_class: crate::types::TypeModifiers::empty(),
+                    storage_class: crate::types::StorageClass::empty(),
                     init: Some(Expr::int(0, &ctx.types)),
                     vla_sizes: vec![],
                     explicit_align: None,
@@ -419,7 +419,7 @@ fn test_linearize_function_with_params() {
         ))),
         pos: test_pos(),
         is_static: false,
-        storage_class: TypeModifiers::empty(),
+        storage_class: crate::types::StorageClass::empty(),
         calling_conv: crate::abi::CallingConv::default(),
         param_style: ParamStyle::Prototype,
     };
@@ -611,7 +611,7 @@ fn test_local_var_emits_load_store() {
                     pos: Position::default(),
                     symbol: x_sym,
                     typ: int_type,
-                    storage_class: crate::types::TypeModifiers::empty(),
+                    storage_class: crate::types::StorageClass::empty(),
                     init: Some(Expr::int(1, &ctx.types)),
                     vla_sizes: vec![],
                     explicit_align: None,
@@ -623,7 +623,7 @@ fn test_local_var_emits_load_store() {
         ]),
         pos: test_pos(),
         is_static: false,
-        storage_class: TypeModifiers::empty(),
+        storage_class: crate::types::StorageClass::empty(),
         calling_conv: crate::abi::CallingConv::default(),
         param_style: ParamStyle::Prototype,
     };
@@ -679,7 +679,7 @@ fn test_ssa_converts_local_to_phi() {
                     pos: Position::default(),
                     symbol: x_sym,
                     typ: int_type,
-                    storage_class: crate::types::TypeModifiers::empty(),
+                    storage_class: crate::types::StorageClass::empty(),
                     init: Some(Expr::int(1, &ctx.types)),
                     vla_sizes: vec![],
                     explicit_align: None,
@@ -702,7 +702,7 @@ fn test_ssa_converts_local_to_phi() {
         ]),
         pos: test_pos(),
         is_static: false,
-        storage_class: TypeModifiers::empty(),
+        storage_class: crate::types::StorageClass::empty(),
         calling_conv: crate::abi::CallingConv::default(),
         param_style: ParamStyle::Prototype,
     };
@@ -751,7 +751,7 @@ fn test_ssa_loop_variable() {
                     pos: Position::default(),
                     symbol: i_sym,
                     typ: int_type,
-                    storage_class: crate::types::TypeModifiers::empty(),
+                    storage_class: crate::types::StorageClass::empty(),
                     init: Some(Expr::int(0, &ctx.types)),
                     vla_sizes: vec![],
                     explicit_align: None,
@@ -771,7 +771,7 @@ fn test_ssa_loop_variable() {
         ]),
         pos: test_pos(),
         is_static: false,
-        storage_class: TypeModifiers::empty(),
+        storage_class: crate::types::StorageClass::empty(),
         calling_conv: crate::abi::CallingConv::default(),
         param_style: ParamStyle::Prototype,
     };
@@ -829,7 +829,7 @@ fn test_short_circuit_and() {
         ))),
         pos: test_pos(),
         is_static: false,
-        storage_class: TypeModifiers::empty(),
+        storage_class: crate::types::StorageClass::empty(),
         calling_conv: crate::abi::CallingConv::default(),
         param_style: ParamStyle::Prototype,
     };
@@ -893,7 +893,7 @@ fn test_short_circuit_or() {
         ))),
         pos: test_pos(),
         is_static: false,
-        storage_class: TypeModifiers::empty(),
+        storage_class: crate::types::StorageClass::empty(),
         calling_conv: crate::abi::CallingConv::default(),
         param_style: ParamStyle::Prototype,
     };
@@ -968,7 +968,7 @@ fn test_ternary_pure_uses_select() {
         body: Stmt::Return(Some(ternary)),
         pos: test_pos(),
         is_static: false,
-        storage_class: TypeModifiers::empty(),
+        storage_class: crate::types::StorageClass::empty(),
         calling_conv: crate::abi::CallingConv::default(),
         param_style: ParamStyle::Prototype,
     };
@@ -1050,7 +1050,7 @@ fn test_ternary_impure_uses_phi() {
         body: Stmt::Return(Some(ternary)),
         pos: test_pos(),
         is_static: false,
-        storage_class: TypeModifiers::empty(),
+        storage_class: crate::types::StorageClass::empty(),
         calling_conv: crate::abi::CallingConv::default(),
         param_style: ParamStyle::Prototype,
     };
@@ -1142,7 +1142,7 @@ fn test_ternary_with_assignment_uses_phi() {
         body: Stmt::Return(Some(ternary)),
         pos: test_pos(),
         is_static: false,
-        storage_class: TypeModifiers::empty(),
+        storage_class: crate::types::StorageClass::empty(),
         calling_conv: crate::abi::CallingConv::default(),
         param_style: ParamStyle::Prototype,
     };
@@ -1219,7 +1219,7 @@ fn test_ternary_with_post_increment_uses_phi() {
         body: Stmt::Return(Some(ternary)),
         pos: test_pos(),
         is_static: false,
-        storage_class: TypeModifiers::empty(),
+        storage_class: crate::types::StorageClass::empty(),
         calling_conv: crate::abi::CallingConv::default(),
         param_style: ParamStyle::Prototype,
     };
@@ -1275,7 +1275,7 @@ fn test_incomplete_struct_type_resolution() {
 
     let incomplete_struct_type = ctx
         .types
-        .intern(Type::struct_type(CompositeType::incomplete(Some(foo_tag))));
+        .intern_struct(RecordDef::incomplete(Some(foo_tag)));
     let f_sym = ctx.var("f", incomplete_struct_type);
     assert_eq!(
         ctx.types.byte_size(incomplete_struct_type),
@@ -1288,23 +1288,19 @@ fn test_incomplete_struct_type_resolution() {
         name,
         typ: int_type,
         offset,
-        bit_offset: None,
-        bit_width: None,
-        access_bytes: None,
+        bitfield: None,
         align: MemberAlign::NATURAL,
     };
-    let complete_composite = CompositeType {
+    let complete_composite = RecordDef {
         tag: Some(foo_tag),
         members: vec![member(x_id, ByteSize::ZERO), member(y_id, ByteSize::new(4))],
-        enum_constants: vec![],
         size: ByteSize::new(8),
         align: crate::units::Align::of_bytes(4),
         member_align: crate::units::Align::of_bytes(4),
+        user_align: None,
         is_complete: true,
         transparent: false,
         reverse_order: false,
-        anon_id: None,
-        tag_type: None,
     };
     ctx.types
         .complete_struct(incomplete_struct_type, complete_composite);
@@ -1345,7 +1341,7 @@ fn test_incomplete_struct_type_resolution() {
                 pos: Position::default(),
                 symbol: f_sym,
                 typ: incomplete_struct_type,
-                storage_class: crate::types::TypeModifiers::empty(),
+                storage_class: crate::types::StorageClass::empty(),
                 init: Some(init_list),
                 vla_sizes: vec![],
                 explicit_align: None,
@@ -1353,7 +1349,7 @@ fn test_incomplete_struct_type_resolution() {
         })]),
         pos: test_pos(),
         is_static: false,
-        storage_class: TypeModifiers::empty(),
+        storage_class: crate::types::StorageClass::empty(),
         calling_conv: crate::abi::CallingConv::default(),
         param_style: ParamStyle::Prototype,
     };
@@ -1577,7 +1573,7 @@ fn test_alias_declarations_become_symbol_aliases() {
             form: crate::parse::ast::AliasForm::Alias,
             is_static,
             weak,
-            visibility: vis.map(str::to_string),
+            visibility: vis.and_then(crate::token::preprocess::SymbolVisibility::from_word),
         }
     };
     assert_eq!(
@@ -1624,13 +1620,12 @@ fn test_alias_through_a_name_with_an_inline_body() {
     let errors = crate::diag::error_count();
     let module = linearize_source(src, &target);
     assert_eq!(crate::diag::error_count(), errors, "rejected");
-    let undecorated = crate::arch::lir::undecorated;
     let found: Vec<(&str, &str, bool, Option<&str>)> = module
         .aliases
         .iter()
         .map(|a| {
-            let vis = a.visibility.as_deref();
-            (undecorated(&a.name), undecorated(&a.target), a.weak, vis)
+            let vis = a.visibility.map(|v| v.spelling());
+            (a.name.as_str(), a.target.as_str(), a.weak, vis)
         })
         .collect();
     // `__GI_g` is hidden by its earlier declaration, as gcc makes it.
@@ -1675,7 +1670,7 @@ fn test_ifunc_declarations_become_indirect_functions() {
         form: AliasForm::Ifunc,
         is_static,
         weak: false,
-        visibility: vis.map(str::to_string),
+        visibility: vis.and_then(crate::token::preprocess::SymbolVisibility::from_word),
     };
     assert_eq!(
         module.aliases,
@@ -1963,16 +1958,7 @@ fn test_global_type_is_the_object_type_alone() {
                int f(void) { static int n; static const int k = 3; return ++n + k; }\n";
     for arch in [crate::target::Arch::X86_64, crate::target::Arch::Aarch64] {
         let target = Target::new(arch, crate::target::Os::Linux);
-        let (module, mut types) = linearize_source_with_types(src, &target);
-        for g in &module.globals {
-            assert_eq!(
-                types.without_decl_specifiers(g.typ),
-                g.typ,
-                "{arch}: `{}` is typed `{}`, with a storage class",
-                g.name,
-                types.format_type(g.typ, None)
-            );
-        }
+        let (module, types) = linearize_source_with_types(src, &target);
         let only = |name: &str| {
             let found: Vec<&crate::ir::GlobalDef> =
                 module.globals.iter().filter(|g| g.name == name).collect();

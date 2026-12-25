@@ -24,7 +24,7 @@ use crate::diag;
 use crate::parse::ast::{ExternalDecl, FunctionDef, InitDeclarator, ParamStyle, TranslationUnit};
 use crate::strings::StringTable;
 use crate::symbol::{Linkage, Namespace, SymbolTable};
-use crate::types::{TypeKind, TypeModifiers, TypeTable};
+use crate::types::{StorageClass, TypeKind, TypeTable};
 
 /// The `-aux-info` record of `ast`.
 pub fn records(
@@ -75,12 +75,12 @@ fn declaration_record(
     types: &TypeTable,
     symbols: &SymbolTable,
 ) -> Option<String> {
-    if types.kind(d.typ) != TypeKind::Function || d.storage_class.contains(TypeModifiers::TYPEDEF) {
+    if types.kind(d.typ) != TypeKind::Function || d.storage_class.contains(StorageClass::TYPEDEF) {
         return None;
     }
     let sym = symbols.get(d.symbol);
     let name = strings.get(sym.name);
-    let prototype = types.get(d.typ).params.is_some();
+    let prototype = types.fn_type(d.typ).is_some_and(|f| f.params.is_some());
     Some(format!(
         "{} {} {};\n",
         location(d.pos, prototype, false),
@@ -107,7 +107,7 @@ fn definition_record(
     }
     let variadic = symbols
         .lookup(func.name, Namespace::Ordinary)
-        .is_some_and(|s| types.get(s.typ).variadic);
+        .is_some_and(|s| types.fn_type(s.typ).is_some_and(|f| f.variadic));
     if variadic {
         params.push("...".to_string());
     }

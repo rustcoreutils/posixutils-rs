@@ -11,7 +11,8 @@
 //
 
 use super::test_linearize::{
-    linearize_no_ssa, linearize_source, make_simple_func, test_pos, TestContext,
+    linearize_no_ssa, linearize_source, linearize_source_with_types, make_simple_func, test_pos,
+    TestContext,
 };
 use super::*;
 use crate::parse::ast::{
@@ -20,9 +21,7 @@ use crate::parse::ast::{
 };
 use crate::strings::StringTable;
 use crate::target::{Arch, Os, Target};
-use crate::types::{
-    ArrayExtent, CompositeType, MemberAlign, StructMember, Type, TypeModifiers, TypeTable,
-};
+use crate::types::{ArrayExtent, MemberAlign, RecordDef, StructMember, Type, TypeTable};
 use crate::units::Bits;
 use crate::units::ByteSize;
 
@@ -46,7 +45,7 @@ fn linearize_static_local_stmt(build: impl FnOnce(&TestContext, Expr) -> Expr) -
             pos: Position::default(),
             symbol: counter_sym,
             typ: int_type,
-            storage_class: TypeModifiers::STATIC,
+            storage_class: crate::types::StorageClass::STATIC,
             init: Some(Expr::int(7, &ctx.types)),
             vla_sizes: vec![],
             explicit_align: None,
@@ -280,38 +279,28 @@ fn test_large_struct_copy_from_array() {
             name: ptr_id,
             typ: ptr_type,
             offset: ByteSize::ZERO,
-            bit_offset: None,
-            bit_width: None,
-            access_bytes: None,
+            bitfield: None,
             align: MemberAlign::NATURAL,
         },
         StructMember {
             name: str_id,
             typ: ptr_type,
             offset: ByteSize::new(8),
-            bit_offset: None,
-            bit_width: None,
-            access_bytes: None,
+            bitfield: None,
             align: MemberAlign::NATURAL,
         },
     ];
 
-    let struct_type = ctx.types.intern(Type {
-        kind: crate::types::TypeKind::Struct,
-        composite: Some(Box::new(CompositeType {
-            tag: None,
-            members,
-            enum_constants: vec![],
-            size: ByteSize::new(16),
-            align: crate::units::Align::of_bytes(8),
-            member_align: crate::units::Align::of_bytes(8),
-            is_complete: true,
-            transparent: false,
-            reverse_order: false,
-            anon_id: None,
-            tag_type: None,
-        })),
-        ..Default::default()
+    let struct_type = ctx.types.intern_struct(RecordDef {
+        tag: None,
+        members,
+        size: ByteSize::new(16),
+        align: crate::units::Align::of_bytes(8),
+        member_align: crate::units::Align::of_bytes(8),
+        user_align: None,
+        is_complete: true,
+        transparent: false,
+        reverse_order: false,
     });
 
     // Create array type: struct pair[2]
@@ -338,7 +327,7 @@ fn test_large_struct_copy_from_array() {
                     pos: Position::default(),
                     symbol: item_sym,
                     typ: struct_type,
-                    storage_class: crate::types::TypeModifiers::empty(),
+                    storage_class: crate::types::StorageClass::empty(),
                     init: Some(Expr::typed_unpositioned(
                         ExprKind::Index {
                             array: Box::new(Expr::typed_unpositioned(
@@ -357,7 +346,7 @@ fn test_large_struct_copy_from_array() {
         ]),
         pos: test_pos(),
         is_static: false,
-        storage_class: TypeModifiers::empty(),
+        storage_class: crate::types::StorageClass::empty(),
         calling_conv: crate::abi::CallingConv::default(),
         param_style: ParamStyle::Prototype,
     };
@@ -414,7 +403,7 @@ fn test_block_scope_extern_declares_no_local() {
                 pos: Position::default(),
                 symbol: g_sym,
                 typ: int_type,
-                storage_class: crate::types::TypeModifiers::EXTERN,
+                storage_class: crate::types::StorageClass::EXTERN,
                 init: None,
                 vla_sizes: vec![],
                 explicit_align: None,
@@ -432,7 +421,7 @@ fn test_block_scope_extern_declares_no_local() {
         body,
         pos: test_pos(),
         is_static: false,
-        storage_class: TypeModifiers::empty(),
+        storage_class: crate::types::StorageClass::empty(),
         calling_conv: crate::abi::CallingConv::default(),
         param_style: ParamStyle::Prototype,
     };
@@ -536,7 +525,7 @@ fn test_complex_temporaries_are_frame_slots() {
         body: Stmt::Return(Some(neg)),
         pos: test_pos(),
         is_static: false,
-        storage_class: TypeModifiers::empty(),
+        storage_class: crate::types::StorageClass::empty(),
         calling_conv: crate::abi::CallingConv::default(),
         param_style: ParamStyle::Prototype,
     };
@@ -1344,4 +1333,97 @@ fn test_vm_extents_propagate_through_general_expressions() {
                 .is_some_and(|p| matches!(p.kind, PseudoKind::Val(0)))
         });
     assert!(!div_by_zero, "VM pointer difference divided by stride 0");
+}
+
+/// Chained `?:` ladders must not be speculatively collapsed into a single
+/// giant block at AST level (LINA-8), while a simple leaf/pure ternary still
+/// lowers to `Opcode::Select`.
+#[test]
+fn test_chained_ternary_does_not_speculate_into_one_block() {
+    let target = Target::host();
+    let mut chain = String::from("int ladder(int x) { return ");
+    for i in 0..40 {
+        chain.push_str(&format!("x == {i} ? {} : ", i * 3 + 1));
+    }
+    chain.push_str("999; }\nint simple(int c, int a, int b) { return c ? a + 1 : b + 2; }\n");
+    let module = linearize_source(&chain, &target);
+
+    let ladder = module
+        .functions
+        .iter()
+        .find(|f| f.name == "ladder")
+        .unwrap();
+    assert!(
+        ladder.blocks.len() > 20,
+        "chained ternary should lower as branches, got {} blocks",
+        ladder.blocks.len()
+    );
+    let simple = module
+        .functions
+        .iter()
+        .find(|f| f.name == "simple")
+        .unwrap();
+    assert!(
+        simple
+            .blocks
+            .iter()
+            .flat_map(|b| &b.insns)
+            .any(|i| i.op == Opcode::Select),
+        "simple pure ternary should still lower to Select"
+    );
+}
+
+/// Full-expression compiler temporaries (`frame_temp`, e.g. sret buffers)
+/// must receive `LifetimeEnd` markers at the end of their full expression so
+/// sequential calls share stack slots rather than growing the frame linearly
+/// (LINA-9).
+#[test]
+fn test_full_expr_frame_temps_emit_lifetime_end_and_share_slots() {
+    let target = Target::new(Arch::X86_64, Os::Linux);
+    let mut src = String::from(
+        "struct Big { char c[1024]; };\n\
+         extern struct Big make_big(int i);\n\
+         extern void use_big(struct Big *p);\n\
+         void seq(void) {\n\
+             struct Big b;\n",
+    );
+    for i in 0..20 {
+        src.push_str(&format!("    b = make_big({i}); use_big(&b);\n"));
+    }
+    src.push_str("}\n");
+    let (module, types) = linearize_source_with_types(&src, &target);
+    let func = module.functions.iter().find(|f| f.name == "seq").unwrap();
+
+    // Every `__sret_*` temporary should get a `LifetimeEnd` marker.
+    let sret_syms: Vec<PseudoId> = func
+        .locals
+        .iter()
+        .filter(|(name, _)| name.starts_with("__sret_"))
+        .map(|(_, l)| l.sym)
+        .collect();
+    assert_eq!(sret_syms.len(), 20);
+    let ended: std::collections::HashSet<PseudoId> = func
+        .blocks
+        .iter()
+        .flat_map(|b| &b.insns)
+        .filter(|i| i.op == Opcode::LifetimeEnd)
+        .filter_map(|i| i.extra().lifetime_of)
+        .collect();
+    for sym in &sret_syms {
+        assert!(
+            ended.contains(sym),
+            "sret temporary {sym:?} missing LifetimeEnd"
+        );
+    }
+
+    // Verify regalloc shares the 20 1KB sret slots instead of reserving 20KB+.
+    let mut lowered = func.clone();
+    crate::ir::lower::eliminate_phi_nodes(&mut lowered);
+    let mut regalloc = crate::arch::x86_64::regalloc::RegAlloc::new();
+    let _locs = regalloc.allocate(&lowered, &types);
+    assert!(
+        regalloc.stack_size() < 4096,
+        "20 sequential 1KB sret calls should share slots (<4KB), got {} bytes",
+        regalloc.stack_size()
+    );
 }

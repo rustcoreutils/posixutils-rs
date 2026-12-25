@@ -441,3 +441,174 @@ int main(void)
 "#,
     );
 }
+
+/// SPEC-3 & SPEC-5: AArch64 ISA model governs `.arch`, `__ARM_FEATURE_*`, and
+/// `_Float16` lowering (converting through `float` via ARMv8.0 `fcvt` when
+/// `+fp16` is absent so ARMv8.0 CPUs like `cortex-a57` never SIGILL).
+#[test]
+fn aarch64_isa_model_and_armv80_fp16() {
+    use crate::common::{aarch64_cross_available, create_c_file, run_c17, work_dir};
+    use std::process::Command;
+
+    // 1. Predefined feature macros follow -march / -mcpu.
+    let macros = |extra: &[&str]| {
+        let mut args = vec!["--target=aarch64-unknown-linux-gnu", "-dM", "-E"];
+        args.extend_from_slice(extra);
+        let c = create_c_file("a64_isa_macros", "");
+        let p = c.path().to_string_lossy().into_owned();
+        args.push(&p);
+        let r = run_c17(&args);
+        assert!(r.success, "{extra:?}: {}", r.stderr);
+        r.stdout
+    };
+    let base = macros(&[]);
+    assert!(!base.contains("__ARM_FEATURE_CRC32"));
+    assert!(!base.contains("__ARM_FEATURE_ATOMICS"));
+    assert!(!base.contains("__ARM_FEATURE_FP16_SCALAR_ARITHMETIC"));
+    assert!(!base.contains("__ARM_FEATURE_RNG"));
+
+    let crc = macros(&["-march=armv8-a+crc"]);
+    assert!(crc.contains("#define __ARM_FEATURE_CRC32 1"));
+    assert!(!crc.contains("__ARM_FEATURE_ATOMICS"));
+
+    let v82 = macros(&["-march=armv8.2-a+fp16+crc+lse"]);
+    assert!(v82.contains("#define __ARM_FEATURE_CRC32 1"));
+    assert!(v82.contains("#define __ARM_FEATURE_ATOMICS 1"));
+    assert!(v82.contains("#define __ARM_FEATURE_FP16_SCALAR_ARITHMETIC 1"));
+
+    let v85 = macros(&["-march=armv8.5-a+rng"]);
+    assert!(v85.contains("#define __ARM_FEATURE_BTI 1"));
+    assert!(v85.contains("#define __ARM_FEATURE_RNG 1"));
+    assert!(v85.contains("#define __ARM_FEATURE_ATOMICS 1"));
+
+    let n1 = macros(&["-mcpu=neoverse-n1"]);
+    assert!(n1.contains("#define __ARM_FEATURE_CRC32 1"));
+    assert!(n1.contains("#define __ARM_FEATURE_ATOMICS 1"));
+    assert!(n1.contains("#define __ARM_FEATURE_FP16_SCALAR_ARITHMETIC 1"));
+    assert!(n1.contains("#define __ARM_FEATURE_DOTPROD 1"));
+
+    if !aarch64_cross_available() {
+        return;
+    }
+
+    // 2. Inline asm requiring -march / -mcpu extensions must assemble cleanly
+    //    (not be contradicted by a hard-coded `.arch armv8-a+fp16`).
+    let dir = work_dir("a64_isa_asm");
+    for (tag, flag, body) in [
+        (
+            "crc",
+            "-march=armv8-a+crc",
+            "unsigned f(unsigned a, unsigned long b) { unsigned r; __asm__(\"crc32cx %w0, %w1, %2\" : \"=r\"(r) : \"r\"(a), \"r\"(b)); return r; }",
+        ),
+        (
+            "lse",
+            "-march=armv8.1-a",
+            "unsigned f(unsigned *p, unsigned v) { unsigned r; __asm__(\"swpal %w1, %w0, [%2]\" : \"=r\"(r) : \"r\"(v), \"r\"(p) : \"memory\"); return r; }",
+        ),
+        (
+            "rng",
+            "-march=armv8.5-a+rng",
+            "unsigned long f(void) { unsigned long r; __asm__(\"mrs %0, rndr\" : \"=r\"(r)); return r; }",
+        ),
+        (
+            "n1",
+            "-mcpu=neoverse-n1",
+            "unsigned f(unsigned a, unsigned long b) { unsigned r; __asm__(\"crc32cx %w0, %w1, %2\" : \"=r\"(r) : \"r\"(a), \"r\"(b)); return r; }",
+        ),
+    ] {
+        let c = create_c_file(&format!("a64_isa_{tag}"), body);
+        let s_path = dir.path().join(format!("{tag}.s"));
+        let o_path = dir.path().join(format!("{tag}.o"));
+        let r = run_c17(&[
+            "--target=aarch64-unknown-linux-gnu",
+            flag,
+            "-O2",
+            "-S",
+            "-o",
+            s_path.to_str().unwrap(),
+            c.path().to_str().unwrap(),
+        ]);
+        assert!(r.success, "{tag}: c17 failed:\n{}", r.stderr);
+        let as_out = Command::new("aarch64-linux-gnu-as")
+            .args(["-o", o_path.to_str().unwrap(), s_path.to_str().unwrap()])
+            .output()
+            .expect("aarch64-linux-gnu-as");
+        assert!(
+            as_out.status.success(),
+            "{tag} ({flag}): assembler rejected c17 output:\n{}\n---\n{}",
+            String::from_utf8_lossy(&as_out.stderr),
+            std::fs::read_to_string(&s_path).unwrap_or_default()
+        );
+    }
+
+    // 3. _Float16 compiled at baseline armv8-a must run on a strict ARMv8.0
+    //    CPU (cortex-a57, no FEAT_FP16) without SIGILL.
+    let fp16_src = r#"
+__attribute__((noinline))
+static _Float16 calc(_Float16 a, _Float16 b) {
+    _Float16 c = a + b * a;
+    _Float16 d = -c;
+    return -d;
+}
+
+__attribute__((noinline))
+static int cmp_and_cvt(_Float16 x, int k) {
+    _Float16 y = (_Float16)k;
+    int gt = (x > y);
+    int trunc = (int)x;
+    unsigned ut = (unsigned)x;
+    double dv = (double)x;
+    _Float16 back = (_Float16)dv;
+    if (back != x) return -1;
+    return gt * 100 + trunc * 10 + (int)ut;
+}
+
+int main(void) {
+    _Float16 r = calc(1.5f16, 2.0f16);
+    if ((double)r != 4.5) return 1;
+    if (cmp_and_cvt(r, 3) != 144) return 2;
+    if (cmp_and_cvt(r, 5) != 44) return 3;
+    return 0;
+}
+"#;
+    for opt in ["-O0", "-O2"] {
+        let c = create_c_file("a64_fp16_v80", fp16_src);
+        let s_path = dir.path().join(format!("fp16_{opt}.s"));
+        let exe_path = dir.path().join(format!("fp16_{opt}.bin"));
+        let r = run_c17(&[
+            "--target=aarch64-unknown-linux-gnu",
+            opt,
+            "-S",
+            "-o",
+            s_path.to_str().unwrap(),
+            c.path().to_str().unwrap(),
+        ]);
+        assert!(r.success, "fp16 {opt}: c17 failed:\n{}", r.stderr);
+        let link = Command::new("aarch64-linux-gnu-gcc")
+            .args([
+                "-static",
+                "-w",
+                "-o",
+                exe_path.to_str().unwrap(),
+                s_path.to_str().unwrap(),
+            ])
+            .output()
+            .expect("aarch64-linux-gnu-gcc");
+        assert!(
+            link.status.success(),
+            "fp16 {opt}: link failed:\n{}",
+            String::from_utf8_lossy(&link.stderr)
+        );
+        let run = Command::new("qemu-aarch64-static")
+            .args(["-cpu", "cortex-a57", exe_path.to_str().unwrap()])
+            .output()
+            .expect("qemu-aarch64-static");
+        assert_eq!(
+            run.status.code(),
+            Some(0),
+            "fp16 {opt} failed on cortex-a57 (status {:?}):\n{}",
+            run.status,
+            String::from_utf8_lossy(&run.stderr)
+        );
+    }
+}

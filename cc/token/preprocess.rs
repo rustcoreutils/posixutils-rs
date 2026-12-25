@@ -20,8 +20,8 @@ use std::time::SystemTime;
 use super::cursor::{Provenance, TokenCursor};
 use super::lexer::{
     decode_string_spelling, escape_c_string, literal_payload, payload_bytes, payload_text,
-    show_token, tokens_to_source_bytes, write_token, FileChange, IdentTable, LexerMode, Position,
-    Punctuator, SpecialToken, Spelling, Token, TokenType, TokenValue, Tokenizer,
+    show_token, write_token, FileChange, IdentTable, LexerMode, Position, Punctuator, SpecialToken,
+    Spelling, Token, TokenType, TokenValue, Tokenizer,
 };
 use super::literal;
 use crate::arch;
@@ -29,6 +29,7 @@ use crate::builtin_headers;
 use crate::diag;
 use crate::os;
 use crate::prefix_map::PrefixMap;
+use crate::strings::StringId;
 use crate::target::ByteOrder;
 use crate::target::{IntType, Target, STDC_VERSION};
 use gettextrs::gettext;
@@ -456,6 +457,26 @@ impl Macro {
     }
 }
 
+/// Multiple-include optimization state (`mi_state` / `mi_cmacro` in GCC)
+/// for the file currently being preprocessed.
+///
+/// Tracks whether the entire file is a single `#ifndef X` / `#if !defined(X)`
+/// ... `#endif` group with no `#else`/`#elif` at guard depth and no
+/// non-comment tokens outside the group.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum IncludeGuardState {
+    /// Before the first non-comment token of the file.
+    Outside,
+    /// Opened by `#ifndef GUARD` or `#if !defined[(]GUARD[)]` at depth 0 as
+    /// the file's first directive; currently inside that depth-1 group.
+    Inside(String),
+    /// Closed cleanly by the matching `#endif` at depth 1 (with no `#else` or
+    /// `#elif` at depth 1); valid iff no non-comment tokens follow before EOF.
+    Closed(String),
+    /// Disqualified from the include-guard fast path.
+    Invalid,
+}
+
 // Conditional Compilation State
 
 /// State of a conditional (#if/#ifdef block)
@@ -469,10 +490,37 @@ enum CondState {
     Done,
 }
 
+/// Stable identity of an included file for `#pragma once` and include-guard
+/// skipping: `(dev, ino)` on Unix so hard links and symlinks resolve to the
+/// same file without losing non-UTF-8 paths, falling back to canonicalized
+/// `PathBuf` on non-Unix targets or if `metadata` fails (LEXPP-4).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(super) enum FileIdentity {
+    #[cfg(unix)]
+    DevIno(u64, u64),
+    Path(PathBuf),
+}
+
+impl FileIdentity {
+    pub(super) fn of(path: &Path) -> Self {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if let Ok(meta) = std::fs::metadata(path) {
+                return Self::DevIno(meta.dev(), meta.ino());
+            }
+        }
+        Self::Path(path.canonicalize().unwrap_or_else(|_| path.to_path_buf()))
+    }
+}
+
 /// A conditional compilation block
 #[derive(Debug, Clone)]
 struct Conditional {
     state: CondState,
+    /// True if any enclosing conditional group on the stack is skipping
+    /// (O(1) lookup for `#else`/`#endif`, LEXPP-13).
+    enclosing_skipping: bool,
     /// Has this conditional had a true branch?
     ///
     /// Not quite what it says: `push_conditional` also sets it when the whole
@@ -595,8 +643,9 @@ pub struct Preprocessor<'a> {
     /// their warnings; see [`PreprocessConfig::preprocess_only`].
     preprocess_only: bool,
 
-    /// Files named by a `#pragma once`.
-    once_files: HashSet<PathBuf>,
+    /// Files named by a `#pragma once`, keyed by file identity (dev/ino on
+    /// Unix) so hard links resolve to one file (LEXPP-4).
+    once_files: HashSet<FileIdentity>,
 
     /// Files whose whole contents are one `#ifndef`/`#endif` group, and the
     /// macro that guards them.
@@ -607,7 +656,11 @@ pub struct Preprocessor<'a> {
     /// the only thing that justifies skipping it.
     ///
     /// Pure lookup, never iterated, so a `HashMap` cannot leak its order.
-    guarded_files: HashMap<PathBuf, String>,
+    guarded_files: HashMap<FileIdentity, String>,
+    /// File identity of the currently included file (for `#pragma once`).
+    pub(super) current_file_id: Option<FileIdentity>,
+    /// Include-guard state for the file currently being preprocessed.
+    pub(super) guard_state: IncludeGuardState,
 
     /// Compilation date string for __DATE__ (format: "Mmm dd yyyy")
     compile_date: String,
@@ -837,7 +890,8 @@ pub enum SymbolVisibility {
 }
 
 impl SymbolVisibility {
-    fn from_word(word: &str) -> Option<SymbolVisibility> {
+    /// Parse a visibility keyword (`default`, `internal`, `hidden`, `protected`).
+    pub fn from_word(word: &str) -> Option<SymbolVisibility> {
         match word {
             "default" => Some(SymbolVisibility::Default),
             "internal" => Some(SymbolVisibility::Internal),
@@ -854,6 +908,23 @@ impl SymbolVisibility {
             SymbolVisibility::Internal => "internal",
             SymbolVisibility::Hidden => "hidden",
             SymbolVisibility::Protected => "protected",
+        }
+    }
+
+    /// Whether this visibility keeps symbol binding inside the current DSO
+    /// (`hidden` or `internal`).
+    pub fn binds_locally(self) -> bool {
+        matches!(self, SymbolVisibility::Hidden | SymbolVisibility::Internal)
+    }
+
+    /// The ELF directive name for non-default visibility (`hidden`, `protected`,
+    /// `internal`), or `None` for `default`.
+    pub fn elf_directive(self) -> Option<&'static str> {
+        match self {
+            SymbolVisibility::Default => None,
+            SymbolVisibility::Internal => Some("internal"),
+            SymbolVisibility::Hidden => Some("hidden"),
+            SymbolVisibility::Protected => Some("protected"),
         }
     }
 }
@@ -1187,72 +1258,56 @@ fn parse_pragma_text(body: &str, pos: Position) -> Option<LayoutPragma> {
     }
 }
 
+/// Resolve the translation timestamp for `__DATE__` and `__TIME__` (DRIVER-10):
+/// honours `SOURCE_DATE_EPOCH` in UTC (matching GCC's reproducible-builds
+/// specification) and otherwise formats the current local time via
+/// `localtime_r` (respecting `TZ`).
+pub fn resolve_compile_time() -> (String, String) {
+    if let Ok(raw) = std::env::var("SOURCE_DATE_EPOCH") {
+        if let Ok(epoch) = raw.trim().parse::<i64>() {
+            return format_tm(epoch, true);
+        }
+    }
+    let secs = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    format_tm(secs, false)
+}
+
+fn format_tm(secs: i64, utc: bool) -> (String, String) {
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    let t = secs as libc::time_t;
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    let ok = unsafe {
+        if utc {
+            !libc::gmtime_r(&t, &mut tm).is_null()
+        } else {
+            !libc::localtime_r(&t, &mut tm).is_null()
+        }
+    };
+    if ok && (0..12).contains(&tm.tm_mon) {
+        let date_str = format!(
+            "{} {:2} {}",
+            MONTHS[tm.tm_mon as usize],
+            tm.tm_mday,
+            tm.tm_year + 1900
+        );
+        let time_str = format!("{:02}:{:02}:{:02}", tm.tm_hour, tm.tm_min, tm.tm_sec);
+        return (date_str, time_str);
+    }
+    ("Jan  1 1970".to_string(), "00:00:00".to_string())
+}
+
 impl<'a> Preprocessor<'a> {
     /// Format the current time as C99 __DATE__ and __TIME__ strings
     /// Returns (date_string, time_string) where:
     /// - date_string is "Mmm dd yyyy" (e.g., "Dec  4 2025")
     /// - time_string is "hh:mm:ss" (e.g., "14:30:00")
     fn format_compile_time() -> (String, String) {
-        const MONTHS: [&str; 12] = [
-            "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
-        ];
-
-        // Get seconds since Unix epoch
-        let duration = SystemTime::now()
-            .duration_since(SystemTime::UNIX_EPOCH)
-            .unwrap_or_default();
-        let secs = duration.as_secs() as i64;
-
-        // Convert to date/time components
-        // Days since epoch
-        let days = secs / 86400;
-        let time_of_day = secs % 86400;
-
-        let hours = time_of_day / 3600;
-        let minutes = (time_of_day % 3600) / 60;
-        let seconds = time_of_day % 60;
-
-        // Calculate year, month, day from days since epoch (1970-01-01)
-        // Using a simplified algorithm
-        let mut remaining_days = days;
-        let mut year = 1970i32;
-
-        loop {
-            let days_in_year = if year % 4 == 0 && (year % 100 != 0 || year % 400 == 0) {
-                366
-            } else {
-                365
-            };
-            if remaining_days < days_in_year {
-                break;
-            }
-            remaining_days -= days_in_year;
-            year += 1;
-        }
-
-        let is_leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
-        let days_in_months: [i64; 12] = if is_leap {
-            [31, 29, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31]
-        } else {
-            [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31]
-        };
-
-        let mut month = 0usize;
-        for (i, &days_in_month) in days_in_months.iter().enumerate() {
-            if remaining_days < days_in_month {
-                month = i;
-                break;
-            }
-            remaining_days -= days_in_month;
-        }
-        let day = remaining_days + 1; // 1-based
-
-        // Format date: "Mmm dd yyyy" (day is space-padded to 2 chars)
-        let date_str = format!("{} {:2} {}", MONTHS[month], day, year);
-        // Format time: "hh:mm:ss"
-        let time_str = format!("{:02}:{:02}:{:02}", hours, minutes, seconds);
-
-        (date_str, time_str)
+        resolve_compile_time()
     }
 
     /// Create a new preprocessor
@@ -1290,6 +1345,8 @@ impl<'a> Preprocessor<'a> {
             preprocess_only: false,
             once_files: HashSet::with_capacity(DEFAULT_INCLUDE_TRACK_CAPACITY),
             guarded_files: HashMap::with_capacity(DEFAULT_INCLUDE_TRACK_CAPACITY),
+            current_file_id: None,
+            guard_state: IncludeGuardState::Invalid,
             compile_date,
             compile_time,
             use_builtin_headers: true,
@@ -1809,13 +1866,58 @@ impl<'a> Preprocessor<'a> {
             .unwrap_or(false)
     }
 
-    /// Process tokens through the preprocessor
+    /// Process tokens through the preprocessor (sub-stream / top-level entry).
+    ///
+    /// Preserves `self.guard_state` across recursive sub-stream calls (macro
+    /// argument pre-expansion, `#if` controlling expressions, etc.) so they
+    /// never interfere with the enclosing file's include-guard tracking.
     pub fn preprocess(&mut self, tokens: Vec<Token>, idents: &mut IdentTable) -> Vec<Token> {
+        self.preprocess_with_active(tokens, &[], idents)
+    }
+
+    /// Like [`preprocess`](Self::preprocess), but inherits `active` disabled
+    /// macro names from an enclosing expansion (used during function-like
+    /// macro argument pre-expansion).
+    pub(super) fn preprocess_with_active(
+        &mut self,
+        tokens: Vec<Token>,
+        active: &[StringId],
+        idents: &mut IdentTable,
+    ) -> Vec<Token> {
+        let saved = std::mem::replace(&mut self.guard_state, IncludeGuardState::Invalid);
+        let out = self.preprocess_inner(tokens, active, idents);
+        self.guard_state = saved;
+        out
+    }
+
+    /// Process an included file's tokens while tracking whether the entire
+    /// file is a single guarded `#ifndef`/`#if !defined` ... `#endif` group.
+    pub(super) fn preprocess_included_file(
+        &mut self,
+        tokens: Vec<Token>,
+        idents: &mut IdentTable,
+    ) -> (Vec<Token>, Option<String>) {
+        let saved = std::mem::replace(&mut self.guard_state, IncludeGuardState::Outside);
+        let out = self.preprocess_inner(tokens, &[], idents);
+        let final_state = std::mem::replace(&mut self.guard_state, saved);
+        let guard = match final_state {
+            IncludeGuardState::Closed(g) if self.cond_stack.is_empty() => Some(g),
+            _ => None,
+        };
+        (out, guard)
+    }
+
+    fn preprocess_inner(
+        &mut self,
+        tokens: Vec<Token>,
+        active: &[StringId],
+        idents: &mut IdentTable,
+    ) -> Vec<Token> {
         let mut output = Vec::new();
         // Tracks `defined X` / `defined ( X )` so the operand escapes macro
         // expansion; inert outside a controlling expression.
         let mut defined_scan = DefinedScan::Idle;
-        let mut cursor = TokenCursor::new(tokens);
+        let mut cursor = TokenCursor::new_with_active(tokens, active);
         // A directive just handled, whose line's comments `-C` drops with it.
         let mut on_directive_line = false;
 
@@ -1829,6 +1931,13 @@ impl<'a> Preprocessor<'a> {
                 continue;
             }
             on_directive_line = false;
+
+            if !matches!(token.typ, TokenType::StreamBegin | TokenType::StreamEnd)
+                && !(token.typ == TokenType::Special && self.is_file_directive(&token, &cursor))
+                && self.cond_stack.is_empty()
+            {
+                self.guard_state = IncludeGuardState::Invalid;
+            }
 
             match token.typ {
                 TokenType::StreamBegin | TokenType::StreamEnd => {
@@ -1891,7 +2000,7 @@ impl<'a> Preprocessor<'a> {
                             }
                             let is_pragma = name == "_Pragma";
                             let is_macro = self.macros.contains_key(name);
-                            let hidden = token.is_no_expand(name);
+                            let hidden = token.no_expand;
 
                             // Handle the _Pragma operator (C99):
                             // `_Pragma("string")` is `#pragma string`.
@@ -1911,6 +2020,7 @@ impl<'a> Preprocessor<'a> {
                                 output.push(token);
                                 continue;
                             }
+                            let macro_id = *id;
                             let name = name.to_string();
 
                             if let Some(expanded) =
@@ -1921,16 +2031,18 @@ impl<'a> Preprocessor<'a> {
                                 // advance: C17 6.10.3.4 EXAMPLE 3 needs an
                                 // expansion that ends mid-call to finish it
                                 // from the rest of the file. See
-                                // `TokenCursor::push_expansion` for the
-                                // spacing that rides along with it.
+                                // `TokenCursor::push_expansion_for` for the
+                                // spacing and active-macro scoping that ride
+                                // along with it.
                                 if !self.charge_expansion(token.pos) {
                                     output.push(token);
                                     continue;
                                 }
-                                cursor.push_expansion(
+                                cursor.push_expansion_for(
                                     expanded,
                                     token.pos.whitespace(),
                                     token.pos.newline(),
+                                    Some(macro_id),
                                 );
                                 continue;
                             }
@@ -1966,18 +2078,33 @@ impl<'a> Preprocessor<'a> {
             let TokenValue::Ident(id) = &token.value else {
                 return;
             };
-            let Some(name) = idents.get_opt(*id) else {
+            let macro_id = *id;
+            let Some(name) = idents.get_opt(macro_id) else {
                 return;
             };
-            if !self.macros.contains_key(name) || token.is_no_expand(name) {
+            if !self.macros.contains_key(name) || token.no_expand {
                 return;
             }
             let name = name.to_string();
             let token = cursor.next().expect("peeked");
             let from_file = cursor.provenance() == Provenance::Main;
+            if token.no_expand {
+                let (whitespace, newline) = (token.pos.whitespace(), token.pos.newline());
+                if from_file {
+                    cursor.unread(vec![token]);
+                } else {
+                    cursor.push_expansion(vec![token], whitespace, newline);
+                }
+                return;
+            }
             match self.try_expand_macro(&name, &token, cursor, idents) {
                 Some(expanded) if self.charge_expansion(token.pos) => {
-                    cursor.push_expansion(expanded, token.pos.whitespace(), token.pos.newline());
+                    cursor.push_expansion_for(
+                        expanded,
+                        token.pos.whitespace(),
+                        token.pos.newline(),
+                        Some(macro_id),
+                    );
                 }
                 _ => {
                     let (whitespace, newline) = (token.pos.whitespace(), token.pos.newline());
@@ -2127,6 +2254,7 @@ impl<'a> Preprocessor<'a> {
 
         self.cond_stack.push(Conditional {
             state,
+            enclosing_skipping: parent_skipping,
             // When parent is skipping, mark had_true so #else/#elif won't activate
             had_true: parent_skipping || condition,
             seen_else: false,
@@ -2308,7 +2436,17 @@ struct ExprEvaluator<'a, 'b> {
     /// expression then counts as false rather than as whatever the recovery
     /// path happened to compute.
     had_error: bool,
+    /// Current nesting depth inside `expr_ternary`, bounded by
+    /// `MAX_IF_EXPR_DEPTH` so pathological parenthesized `#if` lines diagnose
+    /// cleanly instead of overflowing the stack (LEXPP-13).
+    depth: u32,
 }
+
+/// Maximum nesting depth of `#if` / `#elif` expressions (LEXPP-13).
+/// Each level of `(...)` spans the 13 precedence levels, so 256 levels stay
+/// well within even a default 2 MiB debug stack while exceeding C17's 63-level
+/// minimum translation limit (5.2.4.1) by 4x.
+const MAX_IF_EXPR_DEPTH: u32 = 256;
 
 impl<'a, 'b> ExprEvaluator<'a, 'b> {
     fn new(pp: &'a Preprocessor<'b>, idents: &'a IdentTable) -> Self {
@@ -2319,12 +2457,14 @@ impl<'a, 'b> ExprEvaluator<'a, 'b> {
             pos: 0,
             suppressed: false,
             had_error: false,
+            depth: 0,
         }
     }
 
     fn evaluate(&mut self, tokens: &[Token]) -> PpValue {
         self.tokens = tokens.to_vec();
         self.pos = 0;
+        self.depth = 0;
         self.expr_ternary()
     }
 
@@ -2422,8 +2562,22 @@ impl<'a, 'b> ExprEvaluator<'a, 'b> {
     /// 2 : 1/0` is valid. The result still has the type the usual arithmetic
     /// conversions give both arms (p5): `1 ? -1 : 0u` is a large unsigned.
     fn expr_ternary(&mut self) -> PpValue {
+        if self.depth >= MAX_IF_EXPR_DEPTH {
+            // Diagnose depth overflow even inside a short-circuited operand:
+            // consuming the rest of the line without an error would silently
+            // swallow trailing `|| 1` / `&& 0` terms.
+            if !self.had_error {
+                let pos = self.here();
+                self.had_error = true;
+                diag::error(pos, &gettext("preprocessor expression nested too deeply"));
+            }
+            self.pos = self.tokens.len();
+            return PpValue::signed(0);
+        }
+        self.depth += 1;
         let cond = self.expr_or();
         if !self.is_special(b'?' as u32) {
+            self.depth -= 1;
             return cond;
         }
         self.advance();
@@ -2435,6 +2589,7 @@ impl<'a, 'b> ExprEvaluator<'a, 'b> {
             self.err(pos, &gettext("expected ':' in conditional expression"));
         }
         let false_val = self.expr_ternary_arm(!cond.is_true());
+        self.depth -= 1;
         let (t, f, unsigned) = PpValue::promote(true_val, false_val);
         PpValue::from_parts(if cond.is_true() { t } else { f }, unsigned)
     }
@@ -2665,29 +2820,39 @@ impl<'a, 'b> ExprEvaluator<'a, 'b> {
     }
 
     fn expr_unary(&mut self) -> PpValue {
-        if self.is_special(b'!' as u32) {
-            self.advance();
-            let val = self.expr_unary();
-            return PpValue::signed(i128::from(!val.is_true()));
-        }
-        if self.is_special(b'~' as u32) {
-            self.advance();
-            let val = self.expr_unary();
-            return PpValue::from_parts(!val.raw(), val.unsigned);
-        }
-        if self.is_special(b'-' as u32) {
+        // Parse unary prefix operators iteratively so long chains of `!`, `~`,
+        // `-`, `+` consume no recursion frames (LEXPP-13).
+        let mut ops: Vec<(u8, Position)> = Vec::new();
+        loop {
+            let op = if self.is_special(b'!' as u32) {
+                b'!'
+            } else if self.is_special(b'~' as u32) {
+                b'~'
+            } else if self.is_special(b'-' as u32) {
+                b'-'
+            } else if self.is_special(b'+' as u32) {
+                b'+'
+            } else {
+                break;
+            };
             let op_pos = self.here();
             self.advance();
-            let val = self.expr_unary();
-            let (v, overflowed) = PpValue::checked(-val.raw(), val.unsigned);
-            self.overflow(overflowed, op_pos);
-            return v;
+            ops.push((op, op_pos));
         }
-        if self.is_special(b'+' as u32) {
-            self.advance();
-            return self.expr_unary();
+        let mut val = self.expr_primary();
+        for (op, op_pos) in ops.into_iter().rev() {
+            val = match op {
+                b'!' => PpValue::signed(i128::from(!val.is_true())),
+                b'~' => PpValue::from_parts(!val.raw(), val.unsigned),
+                b'-' => {
+                    let (v, overflowed) = PpValue::checked(-val.raw(), val.unsigned);
+                    self.overflow(overflowed, op_pos);
+                    v
+                }
+                _ => val,
+            };
         }
-        self.expr_primary()
+        val
     }
 
     fn expr_primary(&mut self) -> PpValue {
@@ -2963,7 +3128,7 @@ fn pp_number(text: &str, pos: Position) -> Token {
         value: TokenValue::Number(text.to_string()),
         pos,
         spelling: Spelling::Canonical,
-        no_expand: None,
+        no_expand: false,
     }
 }
 
@@ -3146,6 +3311,10 @@ pub struct PreprocessConfig<'a> {
     pub cfi: crate::target::Cfi,
     /// `-fmacro-prefix-map` (and the macro half of `-ffile-prefix-map`).
     pub macro_prefix_map: PrefixMap,
+    /// Pre-resolved `(__DATE__, __TIME__)` strings from the driver so every
+    /// operand in one invocation shares one timestamp; `None` resolves from
+    /// `SOURCE_DATE_EPOCH` / local clock.
+    pub compile_time: Option<(String, String)>,
     /// What optimization was asked for.
     ///
     /// The same value the optimizer is given, so `__OPTIMIZE__`,
@@ -3299,6 +3468,10 @@ pub fn preprocess_collecting(
     config: &PreprocessConfig<'_>,
 ) -> (Vec<Token>, PreprocessOutcome) {
     let mut pp = Preprocessor::new(target, filename, &config.search);
+    if let Some((date, time)) = &config.compile_time {
+        pp.compile_date = date.clone();
+        pp.compile_time = time.clone();
+    }
 
     // -nostdinc drops the bundled headers as well as the target's own
     // directories, which is what gcc does: `gcc -nostdinc` cannot find
@@ -3422,6 +3595,10 @@ pub fn preprocess_asm_collecting(
     filename: &str,
     config: &PreprocessConfig<'_>,
 ) -> (Vec<Token>, PreprocessOutcome, u32) {
+    // Clear per-unit streams and `#pragma GCC diagnostic` state before
+    // preprocessing a `.S` file so pragmas from a preceding `.c` operand in
+    // the same driver invocation never leak into it.
+    diag::clear_streams();
     let stream_id = diag::init_stream(filename);
     let tokens = Tokenizer::new_with_mode(content, stream_id, idents, LexerMode::Assembly)
         .keeping_comments(config.comments.lexed())
@@ -3460,7 +3637,22 @@ pub fn preprocess_asm_file(
     let mut strings = IdentTable::new();
     let (preprocessed, outcome, _) =
         preprocess_asm_collecting(content, target, &mut strings, filename, config);
-    let text = tokens_to_source_bytes(&preprocessed, &strings);
+    // Write preprocessed assembly through the unified `-E` writer with line
+    // markers kept so `as` attributes diagnostics (and `-g` debug lines) to
+    // the real source and header locations instead of a temporary file (LEXPP-12).
+    let mut text = Vec::new();
+    let _ = super::ppoutput::write_preprocessed(
+        &mut text,
+        &preprocessed,
+        &strings,
+        filename,
+        super::ppoutput::InitialDefinitions::default(),
+        super::ppoutput::Layout {
+            markers: true,
+            language: LexerMode::Assembly,
+            preprocessed: false,
+        },
+    );
 
     if diag::error_count() != errors_on_entry {
         return Err(AsmPreprocessFailed);

@@ -14,7 +14,7 @@ use super::codegen::X86_64CodeGen;
 use super::lir::{popcount_sequence, GpOperand, MemAddr, ShiftCount, X86Inst};
 use super::regalloc::{Loc, Reg};
 use crate::arch::codegen::BswapSize;
-use crate::arch::lir::{CallTarget, CondCode, Directive, Label, OperandSize, Symbol};
+use crate::arch::lir::{CondCode, Directive, Label, OperandSize};
 use crate::ir::{Instruction, PseudoId};
 use crate::types::TypeTable;
 use crate::units::{Align, Bits, ByteSize};
@@ -71,7 +71,7 @@ impl X86_64CodeGen {
 
         let gp_offset = (self.named_gp_regs * 8) as i64;
         let fp_offset = 48 + (self.named_fp_regs * 16) as i64;
-        let reg_save_base = self.reg_save_area_offset;
+        let reg_save_base = self.frame_layout.va_area_slot;
         let overflow_offset = self.named_incoming_end;
 
         // gp_offset = offset to next variadic GP arg
@@ -110,10 +110,7 @@ impl X86_64CodeGen {
         });
         // reg_save_area = pointer to saved argument registers.
         self.push_lir(X86Inst::Lea {
-            addr: MemAddr::BaseOffset {
-                base: Reg::Rbp,
-                offset: -reg_save_base,
-            },
+            addr: self.stack_mem(reg_save_base),
             dst: Reg::R10,
         });
         self.push_lir(X86Inst::Mov {
@@ -858,10 +855,8 @@ impl X86_64CodeGen {
         } else if types.kind(arg_type) == crate::types::TypeKind::LongDouble {
             self.emit_va_arg_x87(base_reg, base_offset, &dst_loc);
         } else if types.kind(arg_type) == crate::types::TypeKind::Int128 {
-            // Two INTEGER eightbytes, not one saturated at 64 bits. `kind`
-            // suffices rather than `is_plain_int128`: the aggregate-or-complex
-            // arm above has already taken every complex type, for the reason
-            // given there.
+            // Two INTEGER eightbytes, not one saturated at 64 bits. Complex
+            // types carry `TypeKind::Complex` and are handled above.
             self.emit_va_arg_int128(base_reg, base_offset, &dst_loc, label_suffix);
         } else if types.is_float(arg_type) {
             self.emit_va_arg_float(
@@ -1140,7 +1135,7 @@ impl X86_64CodeGen {
         });
 
         self.push_lir(X86Inst::Directive(Directive::BlockLabel(resume)));
-        if self.base.landing_pads.active() {
+        if self.base.branch_targets.active() {
             self.push_lir(X86Inst::Endbr64);
         }
         self.emit_frame_base_latch_from_rbp();
@@ -1208,7 +1203,10 @@ impl X86_64CodeGen {
             src: word(layout.sp),
             dst: GpOperand::Reg(Reg::Rsp),
         });
-        self.push_lir(X86Inst::JmpIndirect { reg: Reg::R10 });
+        self.push_lir(X86Inst::JmpIndirect {
+            reg: Reg::R10,
+            via: self.current_indirect_branch,
+        });
     }
 
     /// Pop the shadow stack back to the pointer `saved` holds, as described
@@ -1294,6 +1292,9 @@ impl X86_64CodeGen {
             None => return,
         };
 
+        let align = insn.alloca_align();
+        debug_assert!(align.is_power_of_two() && align >= 16);
+
         // Load size into R10 (scratch register)
         self.emit_move(size, Reg::R10, Bits::new(64));
 
@@ -1308,16 +1309,38 @@ impl X86_64CodeGen {
             src: GpOperand::Imm(-16),
             dst: Reg::R10,
         });
+        // For alignments above 16 bytes, reserve `(align - 16)` extra bytes so
+        // `emit_dynamic_allocation` keeps %rsp 16-byte aligned and stack-clash
+        // probed, then round the returned pointer up inside the reserved span.
+        if align > 16 {
+            self.push_lir(X86Inst::Add {
+                size: OperandSize::B64,
+                src: GpOperand::Imm((align - 16) as i64),
+                dst: Reg::R10,
+            });
+        }
 
         // Subtract from stack pointer
         self.emit_dynamic_allocation();
 
-        // Return new stack pointer
+        // Return aligned pointer within the allocated span
         self.push_lir(X86Inst::Mov {
             size: OperandSize::B64,
             src: GpOperand::Reg(Reg::Rsp),
             dst: GpOperand::Reg(Reg::R10),
         });
+        if align > 16 {
+            self.push_lir(X86Inst::Add {
+                size: OperandSize::B64,
+                src: GpOperand::Imm((align - 1) as i64),
+                dst: Reg::R10,
+            });
+            self.push_lir(X86Inst::And {
+                size: OperandSize::B64,
+                src: GpOperand::Imm(-(align as i64)),
+                dst: Reg::R10,
+            });
+        }
 
         // Store result
         let dst_loc = self.get_location(target);
@@ -1345,7 +1368,7 @@ impl X86_64CodeGen {
     /// exception object in %rax: an `endbr64` under branch protection, the
     /// jump being an indirect one, then the object to its home.
     pub(super) fn emit_landing_pad(&mut self, insn: &Instruction) {
-        if self.base.landing_pads.active() {
+        if self.base.branch_targets.active() {
             self.push_lir(X86Inst::Endbr64);
         }
         if let Some(target) = insn.target {
@@ -1469,7 +1492,7 @@ impl X86_64CodeGen {
             });
         } else {
             self.push_lir(X86Inst::Call {
-                target: CallTarget::Direct(Symbol::global(insn.library_callee())),
+                target: self.base.global_sym(insn.library_callee()),
             });
         }
 
@@ -1524,7 +1547,7 @@ impl X86_64CodeGen {
             });
         } else {
             self.push_lir(X86Inst::Call {
-                target: CallTarget::Direct(Symbol::global(insn.library_callee())),
+                target: self.base.global_sym(insn.library_callee()),
             });
         }
 
@@ -1559,7 +1582,7 @@ impl X86_64CodeGen {
 
         // Call memmove
         self.push_lir(X86Inst::Call {
-            target: CallTarget::Direct(Symbol::global(insn.library_callee())),
+            target: self.base.global_sym(insn.library_callee()),
         });
 
         // Store result from RAX to target (returns dest)

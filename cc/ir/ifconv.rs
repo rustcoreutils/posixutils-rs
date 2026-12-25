@@ -34,51 +34,30 @@
 //
 
 use super::facts::{CmpFacts, ConstMap};
-use super::{BasicBlockId, Function, Instruction, NanCompare, Opcode, PseudoId};
+use super::{BasicBlockId, Function, InsnEffect, Instruction, NanCompare, Opcode, PseudoId};
 use crate::arch::mapping::has_quiet_relational;
 use crate::types::TypeTable;
+use crate::units::Bits;
 use std::collections::{HashSet, VecDeque};
 
 /// Whether `insn` may be executed on a path that would not have run it.
 ///
-/// An allowlist, not a denylist: an opcode is speculatable when someone has
-/// established that it cannot trap, cannot touch memory and cannot be
-/// observed. Anything unlisted is assumed unsafe, so a new opcode is
-/// conservative by default rather than silently hoisted.
-///
-/// Division and remainder are deliberately absent -- they trap on a zero
-/// divisor -- and so are the shifts, whose behaviour past the operand width is
-/// undefined. Neither is needed for the shape this pass exists for.
-///
-/// A float comparison is listed where it raises nothing
-/// ([`Instruction::may_raise_fp_exception`], the one rule every pass that
-/// speculates asks): a *quiet* one raises nothing for a quiet NaN, so
-/// evaluating one on a path that would not have cannot set a flag the
-/// program could observe. A signaling one -- C's `<` -- raises invalid for a
-/// NaN and is not; see [`Speculation::relaxes`] for when it may go anyway.
-/// Float arithmetic and conversions are not listed at all: most can raise
-/// (an overflow, an inexact result, invalid), and the exact ones are not
-/// needed for the shape this pass exists for.
+/// Derived from [`Instruction::effect`] so speculation shares one side-effect
+/// classification with DCE and constant folding: only `InsnEffect::Pure`
+/// instructions (no memory access, no trap, no FP exception) may be hoisted,
+/// excluding structural SSA instructions, deferred placeholders, and `TlsAddr`
+/// (which may lower to a `__tls_get_addr` call under PIC).
 fn is_speculatable(insn: &Instruction, types: &TypeTable) -> bool {
-    matches!(
-        insn.op,
-        Opcode::Nop
-            | Opcode::Copy
-            | Opcode::SetVal
-            | Opcode::Add
-            | Opcode::Sub
-            | Opcode::Mul
-            | Opcode::And
-            | Opcode::Or
-            | Opcode::Xor
-            | Opcode::Neg
-            | Opcode::Not
-            | Opcode::Trunc
-            | Opcode::Zext
-            | Opcode::Sext
-            | Opcode::Select
-    ) || insn.op.is_int_comparison()
-        || (insn.op.is_float_comparison() && !insn.may_raise_fp_exception(types))
+    insn.effect(Some(types)) == InsnEffect::Pure
+        && !matches!(
+            insn.op,
+            Opcode::Phi
+                | Opcode::PhiSource
+                | Opcode::ConstantP
+                | Opcode::ObjectSize(_)
+                | Opcode::VaArgPackLen
+                | Opcode::TlsAddr
+        )
 }
 
 /// What is known while diamonds are collapsed: enough to tell when a
@@ -125,12 +104,16 @@ impl Speculation<'_> {
     }
 }
 
-/// One recognized diamond.
+/// One recognized diamond: either a one-armed short-circuit triangle
+/// (`pred -> arm -> merge` + `pred -> merge`) or a two-armed `if/else`
+/// diamond (`pred -> arm_true -> merge` + `pred -> arm_false -> merge`).
 struct Diamond {
     /// The block ending in the conditional branch.
     pred: BasicBlockId,
-    /// The block evaluated only when the branch is taken that way.
-    arm: BasicBlockId,
+    /// True-edge arm block (present for true-arm triangles and two-armed diamonds).
+    arm_true: Option<BasicBlockId>,
+    /// False-edge arm block (present for false-arm triangles and two-armed diamonds).
+    arm_false: Option<BasicBlockId>,
     /// Where both paths meet.
     merge: BasicBlockId,
     /// The branch condition.
@@ -140,15 +123,20 @@ struct Diamond {
     selects: Vec<(usize, PseudoId, PseudoId)>,
 }
 
-/// Collapse every short-circuit diamond whose arm is safe to speculate.
+impl Diamond {
+    fn arms(&self) -> impl Iterator<Item = BasicBlockId> {
+        self.arm_true.into_iter().chain(self.arm_false)
+    }
+}
+
+/// Collapse every short-circuit triangle and two-armed diamond whose arm(s)
+/// are safe to speculate.
 ///
 /// A worklist in block order. Collapsing the inner diamond of `a && b && c`
 /// turns its predecessor into a straight-line arm, which is what makes the
 /// outer diamond recognizable -- so after a collapse only the blocks that
-/// branch to that predecessor are looked at again. Rescanning the whole
-/// function after every collapse, and removing each arm as it went, made a
-/// function of n `if` statements n^2. The dead arms are removed once, at the
-/// end.
+/// branch to that predecessor are looked at again. Dead arms are removed
+/// once at the end through `cfg::remove_unreachable_blocks`.
 pub fn run(func: &mut Function, types: &TypeTable) -> bool {
     let consts = ConstMap::new(func);
     let cmps = CmpFacts::new(func, &consts);
@@ -160,6 +148,7 @@ pub fn run(func: &mut Function, types: &TypeTable) -> bool {
     let mut queue: VecDeque<BasicBlockId> = func.blocks.iter().map(|b| b.id).collect();
     let mut queued: HashSet<BasicBlockId> = queue.iter().copied().collect();
     let mut dead: HashSet<BasicBlockId> = HashSet::new();
+    let mut collapsed = false;
     while let Some(b) = queue.pop_front() {
         queued.remove(&b);
         if dead.contains(&b) {
@@ -169,7 +158,10 @@ pub fn run(func: &mut Function, types: &TypeTable) -> bool {
             continue;
         };
         collapse(func, &d, &mut known);
-        dead.insert(d.arm);
+        collapsed = true;
+        for arm in d.arms() {
+            dead.insert(arm);
+        }
         let outer: Vec<BasicBlockId> = func
             .get_block(d.pred)
             .map(|p| p.parents.clone())
@@ -180,17 +172,17 @@ pub fn run(func: &mut Function, types: &TypeTable) -> bool {
             }
         }
     }
-    if dead.is_empty() {
+    if !collapsed {
         return false;
     }
-    func.blocks.retain(|b| !dead.contains(&b.id));
-    func.rebuild_block_idx();
+    func.remove_unreachable_blocks();
     true
 }
 
-/// Speculation budget for an arm collapsed into its predecessor (OPTS-7).
-/// Short-circuit diamonds (`a && b`, `(a || b) && (c || d)`) have only a few
-/// cheap operations; larger or multiply-heavy arms stay behind their branch.
+/// Speculation budget for the arm(s) collapsed into a predecessor.
+/// Short-circuit diamonds (`a && b`, `(a || b) && (c || d)`) and small
+/// `if (c) x = a; else x = b;` diamonds have only a few cheap operations;
+/// larger or multiply-heavy arms stay behind their branch.
 const MAX_ARM_INSNS: usize = 6;
 const MAX_ARM_COST: usize = 8;
 const MAX_MERGE_SELECTS: usize = 4;
@@ -203,7 +195,50 @@ fn spec_cost(op: Opcode) -> usize {
     }
 }
 
-/// Whether `pred` ends a diamond this pass can collapse.
+#[derive(Default)]
+struct ArmBudget {
+    insns: usize,
+    cost: usize,
+}
+
+/// Check that `arm` is a valid straight-line arm (`parents == [pred]`, ends
+/// in `Br merge`, non-`addr_taken`, no mid-block edges, all instructions
+/// speculatable or relaxable) and accumulate its instruction count and cost.
+fn check_arm(
+    func: &Function,
+    (pred, arm, merge): (BasicBlockId, BasicBlockId, BasicBlockId),
+    (cond, arm_on_true): (PseudoId, bool),
+    known: &Speculation,
+    budget: &mut ArmBudget,
+) -> bool {
+    let Some(a) = func.get_block(arm) else {
+        return false;
+    };
+    if a.parents != [pred] || a.addr_taken || a.has_mid_block_edge() {
+        return false;
+    }
+    match a.insns.last() {
+        Some(last) if last.op == Opcode::Br && last.bb_true == Some(merge) => {}
+        _ => return false,
+    }
+    for i in &a.insns[..a.insns.len() - 1] {
+        if i.op == Opcode::PhiSource || i.op == Opcode::Nop {
+            continue;
+        }
+        if !(is_speculatable(i, known.types) || known.relaxes(i, cond, arm_on_true)) {
+            return false;
+        }
+        budget.insns += 1;
+        budget.cost += spec_cost(i.op);
+        if budget.insns > MAX_ARM_INSNS || budget.cost > MAX_ARM_COST {
+            return false;
+        }
+    }
+    true
+}
+
+/// Whether `pred` ends a one-armed triangle or two-armed diamond this pass
+/// can collapse.
 fn recognize(func: &Function, pred: BasicBlockId, known: &Speculation) -> Option<Diamond> {
     let p = func.get_block(pred)?;
     if p.has_mid_block_edge() {
@@ -219,50 +254,32 @@ fn recognize(func: &Function, pred: BasicBlockId, known: &Speculation) -> Option
         return None;
     }
 
-    // Exactly one side is the arm: reached only from here, falling straight
-    // through to the other side.
+    // Case 1: One-armed triangle (one edge jumps straight to `merge`, the
+    // other goes through `arm -> merge`).
     for (arm, merge, arm_on_true) in [(t, f, true), (f, t, false)] {
-        let a = match func.get_block(arm) {
-            Some(a) => a,
-            None => continue,
-        };
-        if a.parents != [pred] || a.addr_taken || a.has_mid_block_edge() {
+        if merge == pred {
             continue;
         }
-        match a.insns.last() {
-            Some(last) if last.op == Opcode::Br && last.bb_true == Some(merge) => {}
-            _ => continue,
-        }
-        // Everything but the terminator has to be safe to run unconditionally
-        // and cheap enough that speculating it does not pessimize cold arms.
-        let mut arm_insns = 0usize;
-        let mut arm_cost = 0usize;
-        let mut body_ok = true;
-        for i in &a.insns[..a.insns.len() - 1] {
-            if i.op == Opcode::PhiSource || i.op == Opcode::Nop {
-                continue;
-            }
-            if !(is_speculatable(i, known.types) || known.relaxes(i, cond, arm_on_true)) {
-                body_ok = false;
-                break;
-            }
-            arm_insns += 1;
-            arm_cost += spec_cost(i.op);
-            if arm_insns > MAX_ARM_INSNS || arm_cost > MAX_ARM_COST {
-                body_ok = false;
-                break;
-            }
-        }
-        if !body_ok {
+        let mut budget = ArmBudget::default();
+        if !check_arm(
+            func,
+            (pred, arm, merge),
+            (cond, arm_on_true),
+            known,
+            &mut budget,
+        ) {
             continue;
         }
-        // The merge must be exactly this diamond's join, or removing the two
-        // edges would disturb a phi that has nothing to do with it.
         let m = func.get_block(merge)?;
         if m.parents.len() != 2 || !m.parents.contains(&pred) || !m.parents.contains(&arm) {
             continue;
         }
-        let Some(selects) = merge_selects(func, pred, arm, merge, arm_on_true) else {
+        let (true_edge, false_edge) = if arm_on_true {
+            (arm, pred)
+        } else {
+            (pred, arm)
+        };
+        let Some(selects) = merge_selects(func, known.types, merge, true_edge, false_edge) else {
             continue;
         };
         if selects.len() > MAX_MERGE_SELECTS {
@@ -270,13 +287,50 @@ fn recognize(func: &Function, pred: BasicBlockId, known: &Speculation) -> Option
         }
         return Some(Diamond {
             pred,
-            arm,
+            arm_true: arm_on_true.then_some(arm),
+            arm_false: (!arm_on_true).then_some(arm),
             merge,
             cond,
             selects,
         });
     }
-    None
+
+    // Case 2: Two-armed diamond (`pred -> t -> merge` and `pred -> f -> merge`).
+    let t_block = func.get_block(t)?;
+    let f_block = func.get_block(f)?;
+    let merge = match (t_block.insns.last(), f_block.insns.last()) {
+        (Some(lt), Some(lf))
+            if lt.op == Opcode::Br && lf.op == Opcode::Br && lt.bb_true == lf.bb_true =>
+        {
+            lt.bb_true?
+        }
+        _ => return None,
+    };
+    if merge == pred || merge == t || merge == f {
+        return None;
+    }
+    let mut budget = ArmBudget::default();
+    if !check_arm(func, (pred, t, merge), (cond, true), known, &mut budget)
+        || !check_arm(func, (pred, f, merge), (cond, false), known, &mut budget)
+    {
+        return None;
+    }
+    let m = func.get_block(merge)?;
+    if m.parents.len() != 2 || !m.parents.contains(&t) || !m.parents.contains(&f) {
+        return None;
+    }
+    let selects = merge_selects(func, known.types, merge, t, f)?;
+    if selects.len() > MAX_MERGE_SELECTS {
+        return None;
+    }
+    Some(Diamond {
+        pred,
+        arm_true: Some(t),
+        arm_false: Some(f),
+        merge,
+        cond,
+        selects,
+    })
 }
 
 /// The value a `PhiSource` targeting `psrc` carries, if it is in `bb`.
@@ -288,18 +342,17 @@ fn phi_source_value(func: &Function, bb: BasicBlockId, psrc: PseudoId) -> Option
         .and_then(|i| i.src.first().copied())
 }
 
-/// The select each phi at `merge` becomes, or `None` if any phi's value
-/// along either edge is not where the edge says it is.
-///
-/// All or nothing, because collapsing removes every `PhiSource` in `pred`
-/// and the arm's edge into the merge, and with them every merge phi's
-/// operands: a phi left behind would read a value nothing supplies.
+/// The select each phi at `merge` becomes, taking the value along
+/// `true_edge` when `cond` is true and along `false_edge` when false, or
+/// `None` if any phi's value along either edge is missing or its type/width
+/// is not supported by `Opcode::Select` (`<= 64`-bit non-complex, non-vector
+/// scalar, matching `Linearizer`'s `Select` admission rule).
 fn merge_selects(
     func: &Function,
-    pred: BasicBlockId,
-    arm: BasicBlockId,
+    types: &TypeTable,
     merge: BasicBlockId,
-    arm_on_true: bool,
+    true_edge: BasicBlockId,
+    false_edge: BasicBlockId,
 ) -> Option<Vec<(usize, PseudoId, PseudoId)>> {
     let m = func.get_block(merge)?;
     let mut selects = Vec::new();
@@ -307,55 +360,59 @@ fn merge_selects(
         if insn.op != Opcode::Phi {
             continue;
         }
+        let typ = insn.typ?;
+        if insn.size > Bits::new(64)
+            || !types.is_scalar(typ)
+            || types.is_complex(typ)
+            || types.is_vector(typ)
+        {
+            return None;
+        }
         let from = |b: BasicBlockId| -> Option<PseudoId> {
             insn.phi_list
                 .iter()
                 .find(|(pb, _)| *pb == b)
                 .and_then(|(_, ps)| phi_source_value(func, b, *ps))
         };
-        let (v_pred, v_arm) = (from(pred)?, from(arm)?);
-        // The arm runs on the branch's `arm_on_true` edge, so the *other*
-        // value is the one reaching the merge directly from `pred`.
-        selects.push(if arm_on_true {
-            (i, v_arm, v_pred)
-        } else {
-            (i, v_pred, v_arm)
-        });
+        let (v_true, v_false) = (from(true_edge)?, from(false_edge)?);
+        selects.push((i, v_true, v_false));
     }
     Some(selects)
 }
 
 fn collapse(func: &mut Function, d: &Diamond, known: &mut Speculation) {
     let merge_idx = func.block_index(d.merge).expect("merge exists");
+    let two_armed = d.arm_true.is_some() && d.arm_false.is_some();
 
-    // Move the arm's computation into the predecessor, ahead of its branch.
+    // Move each arm's computation into the predecessor, ahead of its branch.
     // `PhiSource` does not come with it: the phi it fed is about to stop
-    // existing.
-    let arm_idx = func.block_index(d.arm).expect("arm exists");
-    // A signaling comparison goes as its quiet twin: `recognize` admitted
-    // it only where `Speculation::relaxes` says they are interchangeable.
-    let body: Vec<Instruction> = {
+    // existing. A signaling comparison goes as its quiet twin (`recognize`
+    // admitted it only where `Speculation::relaxes` proved them equivalent).
+    let mut body: Vec<Instruction> = Vec::new();
+    for arm in d.arms() {
+        let arm_idx = func.block_index(arm).expect("arm exists");
         let insns = &func.blocks[arm_idx].insns;
-        insns[..insns.len() - 1]
-            .iter()
-            .filter(|i| i.op != Opcode::PhiSource && i.op != Opcode::Nop)
-            .map(|i| {
-                let mut i = i.clone();
-                if let Some(cmp) = i.op.float_cmp() {
-                    i.op = cmp.quiet().into();
-                }
-                i
-            })
-            .collect()
-    };
+        body.extend(
+            insns[..insns.len() - 1]
+                .iter()
+                .filter(|i| i.op != Opcode::PhiSource && i.op != Opcode::Nop)
+                .map(|i| {
+                    let mut i = i.clone();
+                    if let Some(cmp) = i.op.float_cmp() {
+                        i.op = cmp.quiet().into();
+                    }
+                    i
+                }),
+        );
+    }
     let pred_idx = func.block_index(d.pred).expect("pred exists");
     let at = func.blocks[pred_idx].insns.len() - 1;
     for (n, insn) in body.into_iter().enumerate() {
         func.blocks[pred_idx].insns.insert(at + n, insn);
     }
 
-    // The predecessor's own `PhiSource` instructions go too: every phi they
-    // fed is one of `selects`.
+    // Kill any `PhiSource` in `pred` feeding `merge` (present in one-armed
+    // triangles).
     for insn in &mut func.blocks[pred_idx].insns {
         if insn.op == Opcode::PhiSource {
             insn.kill();
@@ -384,10 +441,15 @@ fn collapse(func: &mut Function, d: &Diamond, known: &mut Speculation) {
         known.cmps.record(&known.consts, insn);
     }
 
-    // CFG: the arm is gone, and the merge is reached only from the
-    // predecessor now.
-    func.remove_edge(d.pred, d.arm);
-    func.remove_edge(d.arm, d.merge);
+    // CFG: unlink the collapsed arm(s); for a two-armed diamond, link
+    // `pred -> merge` directly.
+    for arm in d.arms() {
+        func.remove_edge(d.pred, arm);
+        func.remove_edge(arm, d.merge);
+    }
+    if two_armed {
+        func.add_edge(d.pred, d.merge);
+    }
 }
 
 #[cfg(test)]
@@ -816,7 +878,7 @@ mod tests {
     }
 
     /// An arm that exceeds the speculation cost cap (e.g. many multiplies)
-    /// stays behind its branch instead of running unconditionally (OPTS-7).
+    /// stays behind its branch instead of running unconditionally.
     #[test]
     fn ifconv_refuses_expensive_arm() {
         let types = TypeTable::new(&Target::host());
@@ -841,8 +903,7 @@ mod tests {
         assert_eq!(func.blocks.len(), 3);
     }
 
-    /// A predecessor with a mid-block edge (`asm goto`) must never be collapsed
-    /// (OPTS-12).
+    /// A predecessor with a mid-block edge (`asm goto`) must never be collapsed.
     #[test]
     fn ifconv_refuses_mid_block_edge_predecessor() {
         let mut func = diamond(pure_arm());
@@ -862,5 +923,145 @@ mod tests {
             !run(&mut func),
             "predecessor with asm goto mid-block edge must not be collapsed"
         );
+    }
+
+    /// Two-armed diamond: `if (c) x = a + 1; else x = a + 2;` collapses to
+    /// straight-line code with a `Select` and both arms deleted.
+    #[test]
+    fn ifconv_collapses_two_armed_diamond() {
+        let types = TypeTable::new(&Target::host());
+        let int = types.int_id;
+        let mut func = Function::new("two_arm", int);
+        func.add_pseudo(Pseudo::arg(PseudoId(0), 0)); // cond
+        func.add_pseudo(Pseudo::arg(PseudoId(1), 1)); // a
+        func.add_pseudo(Pseudo::val(PseudoId(2), 1));
+        func.add_pseudo(Pseudo::val(PseudoId(3), 2));
+        for id in 4..=8 {
+            func.add_pseudo(Pseudo::reg(PseudoId(id), id));
+        }
+        func.next_pseudo = 10;
+
+        let mut b0 = BasicBlock::new(BasicBlockId(0));
+        b0.add_insn(Instruction::new(Opcode::Entry));
+        b0.add_insn(Instruction::cbr(
+            PseudoId(0),
+            BasicBlockId(1),
+            BasicBlockId(2),
+        ));
+
+        let mut b1 = BasicBlock::new(BasicBlockId(1));
+        b1.add_insn(Instruction::binop(
+            Opcode::Add,
+            PseudoId(4),
+            PseudoId(1),
+            PseudoId(2),
+            int,
+            Bits::new(32),
+        ));
+        let mut ps1 = Instruction::phi_source(PseudoId(6), PseudoId(4), int, Bits::new(32));
+        ps1.phi_list = vec![(BasicBlockId(3), PseudoId(8))];
+        b1.add_insn(ps1);
+        b1.add_insn(Instruction::br(BasicBlockId(3)));
+
+        let mut b2 = BasicBlock::new(BasicBlockId(2));
+        b2.add_insn(Instruction::binop(
+            Opcode::Add,
+            PseudoId(5),
+            PseudoId(1),
+            PseudoId(3),
+            int,
+            Bits::new(32),
+        ));
+        let mut ps2 = Instruction::phi_source(PseudoId(7), PseudoId(5), int, Bits::new(32));
+        ps2.phi_list = vec![(BasicBlockId(3), PseudoId(8))];
+        b2.add_insn(ps2);
+        b2.add_insn(Instruction::br(BasicBlockId(3)));
+
+        let mut b3 = BasicBlock::new(BasicBlockId(3));
+        let mut phi = Instruction::phi(PseudoId(8), int, Bits::new(32));
+        phi.phi_list = vec![
+            (BasicBlockId(1), PseudoId(6)),
+            (BasicBlockId(2), PseudoId(7)),
+        ];
+        b3.add_insn(phi);
+        b3.add_insn(Instruction::ret(Some(PseudoId(8))));
+
+        for b in [b0, b1, b2, b3] {
+            func.add_block(b);
+        }
+        func.entry = BasicBlockId(0);
+        func.add_edge(BasicBlockId(0), BasicBlockId(1));
+        func.add_edge(BasicBlockId(0), BasicBlockId(2));
+        func.add_edge(BasicBlockId(1), BasicBlockId(3));
+        func.add_edge(BasicBlockId(2), BasicBlockId(3));
+
+        assert!(crate::ir::validate::validate_function(&func).is_ok());
+        assert!(run(&mut func));
+        assert!(crate::ir::validate::validate_function(&func).is_ok());
+        assert_eq!(func.blocks.len(), 2);
+        let merge = func.get_block(BasicBlockId(3)).unwrap();
+        assert_eq!(merge.insns[0].op, Opcode::Select);
+        assert_eq!(
+            merge.insns[0].src,
+            vec![PseudoId(0), PseudoId(4), PseudoId(5)]
+        );
+    }
+
+    /// Two-armed diamond on a 128-bit `__int128` phi must NOT collapse into
+    /// `Opcode::Select`, because backend `emit_select_int` only handles
+    /// widths up to 64 bits.
+    #[test]
+    fn ifconv_refuses_int128_phi_select() {
+        let types = TypeTable::new(&Target::host());
+        let i128t = types.int128_id;
+        let mut func = Function::new("two_arm_128", i128t);
+        func.add_pseudo(Pseudo::arg(PseudoId(0), 0));
+        func.add_pseudo(Pseudo::arg(PseudoId(1), 1));
+        func.add_pseudo(Pseudo::arg(PseudoId(2), 2));
+        for id in 3..=5 {
+            func.add_pseudo(Pseudo::reg(PseudoId(id), id));
+        }
+        func.next_pseudo = 10;
+
+        let mut b0 = BasicBlock::new(BasicBlockId(0));
+        b0.add_insn(Instruction::new(Opcode::Entry));
+        b0.add_insn(Instruction::cbr(
+            PseudoId(0),
+            BasicBlockId(1),
+            BasicBlockId(2),
+        ));
+
+        let mut b1 = BasicBlock::new(BasicBlockId(1));
+        let mut ps1 = Instruction::phi_source(PseudoId(3), PseudoId(1), i128t, Bits::new(128));
+        ps1.phi_list = vec![(BasicBlockId(3), PseudoId(5))];
+        b1.add_insn(ps1);
+        b1.add_insn(Instruction::br(BasicBlockId(3)));
+
+        let mut b2 = BasicBlock::new(BasicBlockId(2));
+        let mut ps2 = Instruction::phi_source(PseudoId(4), PseudoId(2), i128t, Bits::new(128));
+        ps2.phi_list = vec![(BasicBlockId(3), PseudoId(5))];
+        b2.add_insn(ps2);
+        b2.add_insn(Instruction::br(BasicBlockId(3)));
+
+        let mut b3 = BasicBlock::new(BasicBlockId(3));
+        let mut phi = Instruction::phi(PseudoId(5), i128t, Bits::new(128));
+        phi.phi_list = vec![
+            (BasicBlockId(1), PseudoId(3)),
+            (BasicBlockId(2), PseudoId(4)),
+        ];
+        b3.add_insn(phi);
+        b3.add_insn(Instruction::ret(Some(PseudoId(5))));
+
+        for b in [b0, b1, b2, b3] {
+            func.add_block(b);
+        }
+        func.entry = BasicBlockId(0);
+        func.add_edge(BasicBlockId(0), BasicBlockId(1));
+        func.add_edge(BasicBlockId(0), BasicBlockId(2));
+        func.add_edge(BasicBlockId(1), BasicBlockId(3));
+        func.add_edge(BasicBlockId(2), BasicBlockId(3));
+
+        assert!(!run(&mut func));
+        assert_eq!(func.blocks.len(), 4);
     }
 }

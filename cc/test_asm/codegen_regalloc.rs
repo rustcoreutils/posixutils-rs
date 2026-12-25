@@ -271,3 +271,153 @@ fn a_value_in_rdx_survives_a_plain_multiply_in_place() {
         }
     }
 }
+
+/// Under GP register pressure from cold values live across a hot loop, the
+/// loop-depth weighted eviction pass (RA-6) must keep the hot loop variables
+/// in registers and spill cold values instead.
+#[test]
+fn hot_loop_variable_beats_cold_values_under_pressure() {
+    let src = "\
+long hot_loop(const long *p, long n, const long *cold) {
+    long c0 = cold[0], c1 = cold[1], c2 = cold[2], c3 = cold[3];
+    long c4 = cold[4], c5 = cold[5], c6 = cold[6], c7 = cold[7];
+    long s = 0;
+    for (long i = 0; i < n; i++) {
+        s += p[i] ^ i;
+    }
+    return s + c0 + c1 + c2 + c3 + c4 + c5 + c6 + c7;
+}
+";
+    let asm = asm_for_with("hot_loop_pressure", X86_64_LINUX, src, &["-O2"]);
+    let body = body_of(&asm, "hot_loop");
+    // Locate the loop body block: the block containing `xorq` (`p[i] ^ i`).
+    let mut in_loop_block = false;
+    let mut loop_lines = Vec::new();
+    for line in body.lines().map(str::trim) {
+        if line.ends_with(':') {
+            if in_loop_block {
+                break;
+            }
+            loop_lines.clear();
+            continue;
+        }
+        loop_lines.push(line);
+        if line.starts_with("xor") {
+            in_loop_block = true;
+        }
+    }
+    assert!(in_loop_block, "could not locate xor loop block in:\n{body}");
+    let spills: Vec<&&str> = loop_lines.iter().filter(|l| l.contains("(%rbp)")).collect();
+    assert!(
+        spills.is_empty(),
+        "hot loop body should not spill loop variables to frame: {spills:?}\nfull body:\n{body}"
+    );
+}
+
+/// AArch64 three-address selection (ISEL-6) and legalizer immediate delegation
+/// (ISEL-9): arithmetic, multiply, compare, and zero stores operate directly on
+/// live registers and encodable shifted/negative immediates without redundant
+/// copies through X9/X10/X11.
+#[test]
+fn aarch64_three_address_selection_and_immediates() {
+    let src = "\
+long add_mul(long a, long b, long c) { return (a + b) * c; }
+int cmp_pair(int x, int y) { return x < y; }
+int sw_imms(int x) { switch (x) { case -5: return 1; case 4096: return 2; default: return 0; } }
+long add_4096(long x) { return x + 4096; }
+void zero_store(long *p) { *p = 0; }
+";
+    let asm = asm_for_with("a64_3addr", AARCH64_LINUX, src, &["-O2"]);
+    assert_body_lacks(
+        &asm,
+        "add_mul",
+        "x10",
+        "three-address add/mul reads live registers directly",
+    );
+    assert_body_lacks(
+        &asm,
+        "add_mul",
+        "x11",
+        "three-address add/mul reads live registers directly",
+    );
+    assert_body_contains(
+        &asm,
+        "cmp_pair",
+        "cmp w0, w1",
+        "compare reads live regs directly",
+    );
+    assert_body_contains(
+        &asm,
+        "sw_imms",
+        "cmp w0, #-5",
+        "negative switch cmp immediate",
+    );
+    assert_body_contains(
+        &asm,
+        "sw_imms",
+        "cmp w0, #4096",
+        "shifted 12-bit switch cmp immediate",
+    );
+    assert_body_contains(&asm, "add_4096", "#4096", "shifted 12-bit add immediate");
+    assert_body_contains(&asm, "zero_store", "str xzr, [x0]", "zero store via xzr");
+}
+
+/// A single-use integer comparison feeding an immediately following `Cbr` must
+/// fuse into `cmp; jcc` / `cmp; b.cond` without materializing a boolean via
+/// `setcc`/`cset` (ISEL-6).
+#[test]
+fn compare_and_branch_fuses_without_setcc_or_cset() {
+    let src = "\
+int lt_branch(int a, int b) { if (a < b) return 11; return 22; }
+unsigned ult_branch(unsigned a, unsigned b) { if (a < b) return 33; return 44; }
+";
+    let x86 = asm_for_with("cmp_cbr_x86", X86_64_LINUX, src, &["-O2"]);
+    assert_body_lacks(&x86, "lt_branch", "setl", "fused cmp+jcc skips setcc");
+    assert_body_contains(&x86, "lt_branch", "jl ", "signed branch directly from cmp");
+    assert_body_lacks(&x86, "ult_branch", "setb", "fused cmp+jcc skips setcc");
+    assert_body_contains(
+        &x86,
+        "ult_branch",
+        "jb ",
+        "unsigned branch directly from cmp",
+    );
+
+    let a64 = asm_for_with("cmp_cbr_a64", AARCH64_LINUX, src, &["-O2"]);
+    assert_body_lacks(&a64, "lt_branch", "cset", "fused cmp+b.cond skips cset");
+    assert_body_contains(
+        &a64,
+        "lt_branch",
+        "b.lt ",
+        "signed branch directly from cmp",
+    );
+    assert_body_lacks(&a64, "ult_branch", "cset", "fused cmp+b.cond skips cset");
+    assert_body_contains(
+        &a64,
+        "ult_branch",
+        "b.lo ",
+        "unsigned branch directly from cmp",
+    );
+}
+
+/// Switches with >= 8 cases lower to a balanced O(log N) binary search tree
+/// using signed (`jl`/`b.lt`) or unsigned (`jb`/`b.lo`) splits (ISEL-7).
+#[test]
+fn large_switch_lowers_to_binary_search_tree() {
+    let mut signed_cases = String::new();
+    let mut unsigned_cases = String::new();
+    for i in 0..16 {
+        signed_cases.push_str(&format!("case {}: return {};\n", i * 3 - 20, i + 1));
+        unsigned_cases.push_str(&format!("case {}U: return {};\n", i * 5 + 100, i + 1));
+    }
+    let src = format!(
+        "int sw_s(int x) {{ switch (x) {{ {signed_cases} default: return -1; }} }}\n\
+         int sw_u(unsigned x) {{ switch (x) {{ {unsigned_cases} default: return -1; }} }}\n"
+    );
+    let x86 = asm_for_with("sw_tree_x86", X86_64_LINUX, &src, &["-O2"]);
+    assert_body_contains(&x86, "sw_s", "jl ", "signed binary-search split");
+    assert_body_contains(&x86, "sw_u", "jb ", "unsigned binary-search split");
+
+    let a64 = asm_for_with("sw_tree_a64", AARCH64_LINUX, &src, &["-O2"]);
+    assert_body_contains(&a64, "sw_s", "b.lt ", "signed binary-search split");
+    assert_body_contains(&a64, "sw_u", "b.lo ", "unsigned binary-search split");
+}

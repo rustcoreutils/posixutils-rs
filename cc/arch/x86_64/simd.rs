@@ -26,7 +26,7 @@ use super::lir::{
     FloatCompare, FloatLane, GpOperand, IntLane, PackedOp, PackedShift, PackedShuffleOp, X86Inst,
 };
 use super::regalloc::{Loc, Reg, XmmReg};
-use crate::arch::lir::{FpSize, OperandSize};
+use crate::arch::lir::{FpFormat, OperandSize};
 use crate::arch::simd::X86Shuffle;
 use crate::ir::{Instruction, Opcode, PseudoId, SimdOp};
 use crate::target::X86Simd;
@@ -87,9 +87,9 @@ impl X86_64CodeGen {
         // An eight-byte vector rides in the low half; integer lanes never
         // read across, and `arch::simd` keeps floating ones at sixteen.
         let size = if insn.size > Bits::new(64) {
-            FpSize::Quad
+            FpFormat::Binary128
         } else {
-            FpSize::Double
+            FpFormat::Binary64
         };
         let dst_loc = self.get_location(target);
         let dst = match dst_loc {
@@ -231,7 +231,7 @@ impl X86_64CodeGen {
         lane_bytes: usize,
         dst: XmmReg,
         (scratch, spare): (XmmReg, XmmReg),
-        size: FpSize,
+        size: FpFormat,
     ) {
         let packed = |op, src, dst| X86Inst::Packed { op, src, dst };
         let second_reg = if form.flip_signs {
@@ -296,7 +296,7 @@ impl X86_64CodeGen {
         insn: &Instruction,
         dst: XmmReg,
         (scratch, spare): (XmmReg, XmmReg),
-        size: FpSize,
+        size: FpFormat,
     ) {
         const ODD_DOWN: u8 = 0xf5; // dwords 1, 1, 3, 3
         const EVEN_LOW: u8 = 0x08; // dwords 0, 2 to the bottom
@@ -327,7 +327,7 @@ impl X86_64CodeGen {
         self.push_lir(mul(b_reg, dst));
         self.push_lir(shuffle(ODD_DOWN, b_reg, scratch));
         self.push_lir(mul(scratch, spare));
-        if size == FpSize::Quad {
+        if size == FpFormat::Binary128 {
             self.push_lir(shuffle(EVEN_LOW, dst, dst));
             self.push_lir(shuffle(EVEN_LOW, spare, spare));
         }
@@ -345,7 +345,7 @@ impl X86_64CodeGen {
         form: X86Shuffle,
         dst: XmmReg,
         scratch: XmmReg,
-        size: FpSize,
+        size: FpFormat,
     ) {
         let (op, first, second, imm) = match form {
             X86Shuffle::Pshufd { src, imm } => {
@@ -405,9 +405,9 @@ impl X86_64CodeGen {
         if float {
             let single = lane_bytes == 4;
             let size = if single {
-                FpSize::Single
+                FpFormat::Binary32
             } else {
-                FpSize::Double
+                FpFormat::Binary64
             };
             self.emit_fp_move(src, dst, size);
             if single {

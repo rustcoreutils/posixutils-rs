@@ -45,7 +45,7 @@ fn test_frame_address_emits_opcode() {
         body: Stmt::Return(Some(frame_addr_expr)),
         pos: test_pos(),
         is_static: false,
-        storage_class: TypeModifiers::empty(),
+        storage_class: crate::types::StorageClass::empty(),
         calling_conv: crate::abi::CallingConv::default(),
         param_style: ParamStyle::Prototype,
     };
@@ -84,7 +84,7 @@ fn test_return_address_emits_opcode() {
         body: Stmt::Return(Some(return_addr_expr)),
         pos: test_pos(),
         is_static: false,
-        storage_class: TypeModifiers::empty(),
+        storage_class: crate::types::StorageClass::empty(),
         calling_conv: crate::abi::CallingConv::default(),
         param_style: ParamStyle::Prototype,
     };
@@ -137,7 +137,7 @@ fn test_valist_parameter_stored_as_pointer() {
         body: Stmt::Block(vec![]),
         pos: test_pos(),
         is_static: false,
-        storage_class: TypeModifiers::empty(),
+        storage_class: crate::types::StorageClass::empty(),
         calling_conv: crate::abi::CallingConv::default(),
         param_style: ParamStyle::Prototype,
     };
@@ -187,7 +187,7 @@ fn test_valist_local_not_indirect() {
             pos: Position::default(),
             symbol: lva_sym,
             typ: valist_type,
-            storage_class: crate::types::TypeModifiers::empty(),
+            storage_class: crate::types::StorageClass::empty(),
             init: None,
             vla_sizes: vec![],
             explicit_align: None,
@@ -202,7 +202,7 @@ fn test_valist_local_not_indirect() {
         body: Stmt::Block(vec![BlockItem::Declaration(lva_decl)]),
         pos: test_pos(),
         is_static: false,
-        storage_class: TypeModifiers::empty(),
+        storage_class: crate::types::StorageClass::empty(),
         calling_conv: crate::abi::CallingConv::default(),
         param_style: ParamStyle::Prototype,
     };
@@ -239,7 +239,9 @@ fn test_valist_expression_decay() {
     let valist_type = ctx
         .types
         .intern(Type::basic(crate::types::TypeKind::VaList));
-    let uchar_ptr_type = ctx.types.pointer_to(ctx.types.uchar_id);
+    let uchar_ptr_type = ctx
+        .types
+        .intern(crate::types::Type::pointer(ctx.types.uchar_id));
 
     // Create symbols
     let va_sym = ctx.var("va", valist_type);
@@ -263,7 +265,7 @@ fn test_valist_expression_decay() {
             pos: Position::default(),
             symbol: ptr_sym,
             typ: uchar_ptr_type,
-            storage_class: crate::types::TypeModifiers::empty(),
+            storage_class: crate::types::StorageClass::empty(),
             init: Some(cast_expr),
             vla_sizes: vec![],
             explicit_align: None,
@@ -283,7 +285,7 @@ fn test_valist_expression_decay() {
         body: Stmt::Block(vec![BlockItem::Declaration(ptr_decl)]),
         pos: test_pos(),
         is_static: false,
-        storage_class: TypeModifiers::empty(),
+        storage_class: crate::types::StorageClass::empty(),
         calling_conv: crate::abi::CallingConv::default(),
         param_style: ParamStyle::Prototype,
     };
@@ -471,15 +473,15 @@ fn test_mempcpy_and_bcopy_are_memcpy_and_memmove() {
     let [bcopy, mempcpy] = blocks.as_slice() else {
         panic!("two block moves: {blocks:?}");
     };
-    let my_memcpy = crate::arch::lir::verbatim("my_memcpy");
     assert_eq!(
         (bcopy.op, bcopy.library_callee()),
         (Opcode::Memmove, "memmove")
     );
     assert_eq!(
         (mempcpy.op, mempcpy.library_callee()),
-        (Opcode::Memcpy, my_memcpy.as_str())
+        (Opcode::Memcpy, "my_memcpy")
     );
+    assert!(module.verbatim_symbols.contains("my_memcpy"));
     // Both write `d` from `s`: each operand loaded from the same parameter.
     let origin = |p| {
         let def = insns.iter().find(|i| i.target == Some(p)).unwrap();

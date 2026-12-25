@@ -41,6 +41,7 @@ impl X86_64CodeGen {
     /// Emit atomic load
     /// On x86-64, aligned loads are already atomic - just use regular mov
     pub(super) fn emit_atomic_load(&mut self, insn: &Instruction, types: &TypeTable) {
+        let _ = insn.atomic_width();
         // Atomic load is identical to regular load on x86-64 for aligned data
         // Memory ordering is handled by x86's strong memory model
         self.emit_load(insn, types);
@@ -52,19 +53,14 @@ impl X86_64CodeGen {
         let target = insn.target.expect("atomic store needs target");
         let addr = insn.src[0];
         let value = insn.src[1];
-        // The memory operand must be exactly as wide as the object; widening
-        // it to 32 bits made an 8- or 16-bit atomic read-modify-write touch
-        // its neighbours. Register moves still use at least 32 bits.
-        let mem_size = insn.size;
-        let size = insn.size.max(Bits::new(32));
-        let op_size = OperandSize::from_bits(mem_size);
+        let width = insn.atomic_width();
+        let op_size = OperandSize::from(width);
 
         // XCHG is a store with a full barrier; anything weaker is a plain
         // store, which already has release semantics on x86.
         if orders_store_then_load(insn.extra().memory_order) {
             // The value first: resolving the address writes only R11.
-            let value_loc = self.get_location(value);
-            self.emit_mov_to_reg(value_loc, Reg::R10, size);
+            self.emit_move(value, Reg::R10, width.bits());
             let mem_addr = self.atomic_mem_operand(addr, insn.displacement(), Reg::R11);
 
             // XCHG provides atomic store with full barrier
@@ -86,20 +82,15 @@ impl X86_64CodeGen {
         let target = insn.target.expect("atomic swap needs target");
         let addr = insn.src[0];
         let value = insn.src[1];
-        // The memory operand must be exactly as wide as the object; widening
-        // it to 32 bits made an 8- or 16-bit atomic read-modify-write touch
-        // its neighbours. Register moves still use at least 32 bits.
-        let mem_size = insn.size;
-        let size = insn.size.max(Bits::new(32));
-        let op_size = OperandSize::from_bits(mem_size);
-
-        let value_loc = self.get_location(value);
+        let width = insn.atomic_width();
+        let op_size = OperandSize::from(width);
+        let size = width.bits().max(Bits::new(32));
 
         // The address first: the value goes into a register that may hold it.
         let mem_addr = self.atomic_mem_operand(addr, insn.displacement(), Reg::R11);
 
         // Move new value to RAX (will hold old value after XCHG)
-        self.emit_mov_to_reg(value_loc, Reg::Rax, size);
+        self.emit_move(value, Reg::Rax, width.bits());
 
         // XCHG atomically swaps RAX with memory
         self.push_lir(X86Inst::Xchg {
@@ -127,20 +118,16 @@ impl X86_64CodeGen {
         let addr = insn.src[0];
         let expected_ptr = insn.src[1];
         let desired = insn.src[2];
-        // As above: the compare-and-exchange must be exactly as wide as the
-        // object, or it reads and writes adjacent bytes.
-        let mem_size = insn.size;
-        let size = insn.size.max(Bits::new(32));
-
-        let op_size = OperandSize::from_bits(mem_size);
+        let width = insn.atomic_width();
+        let op_size = OperandSize::from(width);
+        let size = width.bits().max(Bits::new(32));
 
         // Every operand is read before any register that can hold another
         // is written. The allocator never places a pseudo in R10 or R11, so
         // the address and the desired value go there first; R9 may hold
         // either of them, so the expected object's address goes there last.
         let mem_addr = self.atomic_mem_operand(addr, insn.displacement(), Reg::R11);
-        let desired_loc = self.get_location(desired);
-        self.emit_mov_to_reg(desired_loc, Reg::R10, size);
+        self.emit_move(desired, Reg::R10, width.bits());
         let expected_mem = self.atomic_mem_operand(expected_ptr, 0, Reg::R9);
 
         // Load the expected value into RAX
@@ -207,14 +194,13 @@ impl X86_64CodeGen {
     /// signedness rule `emit_load` uses, so `_Atomic signed char` reads back
     /// negative rather than as a large positive.
     fn extend_narrow_atomic_result(&mut self, insn: &Instruction, types: &TypeTable) {
-        let mem_size = insn.size;
-        if mem_size >= Bits::new(32) {
+        let width = insn.atomic_width();
+        let src_size = OperandSize::from(width);
+        if !matches!(src_size, OperandSize::B8 | OperandSize::B16) {
             return;
         }
 
         let is_unsigned = insn.typ.is_some_and(|t| types.is_unsigned(t));
-
-        let src_size = OperandSize::from_bits(mem_size);
         if is_unsigned {
             self.push_lir(X86Inst::Movzx {
                 src_size,
@@ -236,20 +222,15 @@ impl X86_64CodeGen {
         let target = insn.target.expect("atomic fetch_add needs target");
         let addr = insn.src[0];
         let value = insn.src[1];
-        // The memory operand must be exactly as wide as the object; widening
-        // it to 32 bits made an 8- or 16-bit atomic read-modify-write touch
-        // its neighbours. Register moves still use at least 32 bits.
-        let mem_size = insn.size;
-        let size = insn.size.max(Bits::new(32));
-        let op_size = OperandSize::from_bits(mem_size);
-
-        let value_loc = self.get_location(value);
+        let width = insn.atomic_width();
+        let op_size = OperandSize::from(width);
+        let size = width.bits().max(Bits::new(32));
 
         // The address first: the value goes into a register that may hold it.
         let mem_addr = self.atomic_mem_operand(addr, insn.displacement(), Reg::R11);
 
         // Move value to RAX
-        self.emit_mov_to_reg(value_loc, Reg::Rax, size);
+        self.emit_move(value, Reg::Rax, width.bits());
 
         // LOCK XADD: atomically adds RAX to *addr, returns old value in RAX
         self.push_lir(X86Inst::LockXadd {
@@ -276,20 +257,15 @@ impl X86_64CodeGen {
         let target = insn.target.expect("atomic fetch_sub needs target");
         let addr = insn.src[0];
         let value = insn.src[1];
-        // The memory operand must be exactly as wide as the object; widening
-        // it to 32 bits made an 8- or 16-bit atomic read-modify-write touch
-        // its neighbours. Register moves still use at least 32 bits.
-        let mem_size = insn.size;
-        let size = insn.size.max(Bits::new(32));
-        let op_size = OperandSize::from_bits(mem_size);
-
-        let value_loc = self.get_location(value);
+        let width = insn.atomic_width();
+        let op_size = OperandSize::from(width);
+        let size = width.bits().max(Bits::new(32));
 
         // The address first: the value goes into a register that may hold it.
         let mem_addr = self.atomic_mem_operand(addr, insn.displacement(), Reg::R11);
 
         // Negate value: sub is add of negative
-        self.emit_mov_to_reg(value_loc, Reg::Rax, size);
+        self.emit_move(value, Reg::Rax, width.bits());
         self.push_lir(X86Inst::Neg {
             size: op_size,
             dst: Reg::Rax,
@@ -333,20 +309,15 @@ impl X86_64CodeGen {
         let target = insn.target.expect("atomic fetch needs target");
         let addr = insn.src[0];
         let value = insn.src[1];
-        // The memory operand must be exactly as wide as the object; widening
-        // it to 32 bits made an 8- or 16-bit atomic read-modify-write touch
-        // its neighbours. Register moves still use at least 32 bits.
-        let mem_size = insn.size;
-        let size = insn.size.max(Bits::new(32));
-        let op_size = OperandSize::from_bits(mem_size);
-
-        let value_loc = self.get_location(value);
+        let width = insn.atomic_width();
+        let op_size = OperandSize::from(width);
+        let size = width.bits().max(Bits::new(32));
 
         // The address first: the value goes into a register that may hold it.
         let mem_addr = self.atomic_mem_operand(addr, insn.displacement(), Reg::R11);
 
         // Move operand value to R10
-        self.emit_mov_to_reg(value_loc, Reg::R10, size);
+        self.emit_move(value, Reg::R10, width.bits());
 
         // Load current value into RAX
         self.push_lir(X86Inst::Mov {
@@ -437,75 +408,6 @@ impl X86_64CodeGen {
         self.locations.set(target, Loc::Imm(0));
     }
 
-    /// Helper to move a value to a register
-    fn emit_mov_to_reg(&mut self, loc: Loc, reg: Reg, size: Bits) {
-        let op_size = OperandSize::from_bits(size);
-        match loc {
-            Loc::Reg(src) => {
-                if src != reg {
-                    self.push_lir(X86Inst::Mov {
-                        size: op_size,
-                        src: GpOperand::Reg(src),
-                        dst: GpOperand::Reg(reg),
-                    });
-                }
-            }
-            Loc::Imm(v) => {
-                self.push_lir(X86Inst::Mov {
-                    size: op_size,
-                    src: GpOperand::Imm(v as i64),
-                    dst: GpOperand::Reg(reg),
-                });
-            }
-            Loc::Stack(offset) => {
-                self.push_lir(X86Inst::Mov {
-                    size: op_size,
-                    src: GpOperand::Mem(self.stack_mem(offset)),
-                    dst: GpOperand::Reg(reg),
-                });
-            }
-            Loc::Global(name) => {
-                let mem = self.global_mem(&name, 0, reg);
-                self.push_lir(X86Inst::Mov {
-                    size: op_size,
-                    src: GpOperand::Mem(mem),
-                    dst: GpOperand::Reg(reg),
-                });
-            }
-            // A caller-passed stack argument. Reachable whenever an atomic
-            // operand is the seventh or later parameter.
-            Loc::IncomingArg(offset) => {
-                self.push_lir(X86Inst::Mov {
-                    size: op_size,
-                    src: GpOperand::Mem(MemAddr::BaseOffset {
-                        base: Reg::Rbp,
-                        offset,
-                    }),
-                    dst: GpOperand::Reg(reg),
-                });
-            }
-            // The atomic operations move values through general-purpose
-            // registers, so a floating-point operand has to come across as its
-            // bit pattern. Silently loading 0 here is what made every
-            // `_Atomic float`/`_Atomic double` operation produce zero.
-            Loc::Xmm(x) => {
-                self.push_lir(X86Inst::MovXmmGp {
-                    size: op_size,
-                    src: x,
-                    dst: reg,
-                });
-            }
-            Loc::FImm(v, bits) => {
-                let pattern = v.to_bits_at_width(bits);
-                self.push_lir(X86Inst::Mov {
-                    size: op_size,
-                    src: GpOperand::Imm(pattern),
-                    dst: GpOperand::Reg(reg),
-                });
-            }
-        }
-    }
-
     /// The memory operand of an atomic access through `addr`, found by the
     /// rule every ordinary load and store uses ([`Self::scalar_mem_operand`]).
     ///
@@ -540,7 +442,10 @@ mod tests {
     use crate::target::{Arch, Os, Target};
 
     fn codegen(ptr: PseudoId, loc: Loc) -> X86_64CodeGen {
-        let mut cg = X86_64CodeGen::new(Target::new(Arch::X86_64, Os::Linux));
+        let mut cg = X86_64CodeGen::new(
+            Target::new(Arch::X86_64, Os::Linux),
+            crate::arch::codegen::CodegenOptions::default(),
+        );
         cg.pseudos = PseudoTable::new(&[Pseudo::reg(ptr, 1)]);
         cg.locations.set(ptr, loc);
         cg

@@ -16,7 +16,7 @@
 use crate::arch::codegen::SelectOperands;
 use crate::arch::codegen::{AsmModifierError, AsmOperandSlot, AsmOperandValue};
 use crate::arch::codegen::{BswapSize, CodeGenBase, CodeGenerator, UnaryOp};
-use crate::arch::lir::{CondCode, Directive, FpSize, Label, OperandSize, Symbol};
+use crate::arch::lir::{CondCode, Directive, FpFormat, Label, OperandSize};
 use crate::arch::x86_64::lir::{GpOperand, MemAddr, X86Inst, XmmOperand};
 use crate::arch::x86_64::regalloc::{FrameBase, Loc, Reg, X87ControlWords, X87Scratch, XmmReg};
 use crate::arch::x86_64::x87::{is_x87_float_to_int, is_x87_fp_cvt, is_x87_int_to_float};
@@ -42,15 +42,10 @@ pub struct X86_64CodeGen {
     pub(super) pseudos: crate::arch::codegen::PseudoTable,
     /// Callee-saved registers used in current function (for epilogue)
     pub(super) callee_saved_regs: Vec<Reg>,
-    /// Offset to add to stack locations to account for callee-saved registers
-    pub(super) callee_saved_offset: i64,
-    /// Bytes the prologue allocates for locals: what a dynamically aligned
-    /// frame addresses them from.
-    pub(super) stack_alloc_size: i64,
+    /// Unified layout of the current function's stack frame (CALL-6).
+    pub(super) frame_layout: super::frame::FrameLayout,
     /// The stack-protector canary's slot, when this function has one.
     pub(super) stack_guard: Option<i64>,
-    /// Offset from rbp to register save area (for variadic functions)
-    pub(super) reg_save_area_offset: i64,
     /// GP argument registers the named parameters consumed, for `va_start`'s
     /// `gp_offset` (variadic functions only).
     pub(super) named_gp_regs: usize,
@@ -127,19 +122,27 @@ pub struct X86_64CodeGen {
     /// Flat linear index of the instruction currently being emitted in the
     /// current function (matches `func.blocks.iter().flat_map(|b| &b.insns)`).
     pub(super) insn_pos: usize,
+    /// Active retpoline mode for indirect branches in the current function
+    /// (resolved from function attribute or command-line `-mindirect-branch=`).
+    pub(super) current_indirect_branch: crate::machine::Thunk,
+    /// Active retpoline mode for returns in the current function
+    /// (resolved from function attribute or command-line `-mfunction-return=`).
+    pub(super) current_function_return: crate::machine::Thunk,
 }
 
 impl X86_64CodeGen {
-    pub fn new(target: Target) -> Self {
+    pub fn new(target: Target, opts: crate::arch::codegen::CodegenOptions) -> Self {
+        let current_indirect_branch = target.x86.indirect_branch;
+        let current_function_return = target.x86.function_return;
+        let mut base = CodeGenBase::new(target);
+        base.apply_options(&opts);
         Self {
-            base: CodeGenBase::new(target),
+            base,
             locations: crate::arch::regalloc::LocationMap::new(),
             pseudos: Default::default(),
             callee_saved_regs: Vec::new(),
-            callee_saved_offset: 0,
-            stack_alloc_size: 0,
+            frame_layout: super::frame::FrameLayout::default(),
             stack_guard: None,
-            reg_save_area_offset: 0,
             named_gp_regs: 0,
             named_fp_regs: 0,
             named_incoming_end: 16,
@@ -147,8 +150,8 @@ impl X86_64CodeGen {
             extern_symbols: HashSet::new(),
             global_registers: Vec::new(),
             tls_symbols: HashSet::new(),
-            pic_mode: false,
-            profiling: None,
+            pic_mode: opts.pic,
+            profiling: opts.profiling,
             ld_constants: std::collections::BTreeMap::new(),
             double_constants: std::collections::BTreeMap::new(),
             quad_constants: std::collections::BTreeMap::new(),
@@ -165,6 +168,8 @@ impl X86_64CodeGen {
             far_scratch: None,
             asm_free_regs: HashMap::new(),
             insn_pos: 0,
+            current_indirect_branch,
+            current_function_return,
         }
     }
 
@@ -189,11 +194,7 @@ impl X86_64CodeGen {
     /// [`super::legalize::legalize`]: one whose displacement or immediate is
     /// past 32 bits goes through the function's far scratch.
     pub(super) fn push_lir(&mut self, inst: X86Inst) {
-        let mut out = Vec::with_capacity(1);
-        super::legalize::legalize(inst, self.far_scratch, &mut out);
-        for inst in out {
-            self.base.push_lir(inst);
-        }
+        super::legalize::legalize(inst, self.far_scratch, &mut self.base.lir_buffer);
     }
 
     /// Save `reg` on the stack in the body, for a [`Self::pop_saved`] to
@@ -211,25 +212,9 @@ impl X86_64CodeGen {
         self.base.sp_raised(8);
     }
 
-    /// Compute the memory address for a stack offset.
-    /// In normal mode: [rbp - (offset + callee_saved_offset)]
-    /// In dynamic alignment mode: [base + (stack_alloc_size - offset)]
-    ///
-    /// Nothing corrects for the outgoing-argument area here. Reserving one
-    /// moves `%rsp`, which is exactly why the aligned base is a register the
-    /// prologue sets once instead.
+    /// Compute the memory address for a stack offset via [`FrameLayout`].
     pub(super) fn stack_mem(&self, offset: i64) -> MemAddr {
-        if let FrameBase::Aligned { reg, .. } = self.frame_base {
-            MemAddr::BaseOffset {
-                base: reg,
-                offset: self.stack_alloc_size - offset,
-            }
-        } else {
-            MemAddr::BaseOffset {
-                base: Reg::Rbp,
-                offset: -(offset + self.callee_saved_offset),
-            }
-        }
+        self.frame_layout.slot_addr(offset)
     }
 
     /// The address of byte `byte` of the object in stack slot `slot`.
@@ -295,14 +280,16 @@ impl X86_64CodeGen {
                 })
             }
             Loc::Imm(v) => GpOperand::Imm(*v as i64),
-            Loc::FImm(_, _) => GpOperand::Imm(0), // FP immediates handled separately
-            Loc::Xmm(_) => GpOperand::Imm(0),     // XMM handled separately
+            Loc::FImm(_, _) | Loc::Xmm(_) => panic!(
+                "internal compiler error: non-GP location {loc:?} in loc_to_gp_operand in `{}`",
+                self.base.current_fn
+            ),
             Loc::Global(name) => {
                 // Note: For GOT access (PIC mode/external symbols), special handling
                 // is needed - see emit_global_load* and emit_global_store* functions
                 // which generate the two-instruction GOT sequence
                 self.reject_tls_operand(name);
-                GpOperand::Mem(MemAddr::RipRelative(Symbol::named(name.clone())))
+                GpOperand::Mem(MemAddr::RipRelative(self.base.named_sym(name.clone())))
             }
         }
     }
@@ -349,7 +336,7 @@ impl X86_64CodeGen {
     /// -- the bad address often still points at something mapped -- and
     /// segfaults on a write.
     fn emit_tls_addr(&mut self, name: &str, dst: Reg) {
-        let symbol = Symbol::global(name.to_string());
+        let symbol = self.base.global_sym(name.to_string());
         if self.base.tls_access(name) == crate::target::TlsAccess::MachOTlv {
             // Mach-O thread-local variable descriptor (clang's sequence):
             //   movq _v@TLVP(%rip), %rdi    ; the descriptor
@@ -474,12 +461,12 @@ impl X86_64CodeGen {
         } else if self.needs_got_access(name) {
             self.push_lir(X86Inst::Mov {
                 size: OperandSize::B64,
-                src: GpOperand::Mem(MemAddr::GotPcrel(Symbol::extern_sym(name.to_string()))),
+                src: GpOperand::Mem(MemAddr::GotPcrel(self.base.extern_sym(name.to_string()))),
                 dst: GpOperand::Reg(dst),
             });
         } else {
             self.push_lir(X86Inst::Lea {
-                addr: MemAddr::RipRelative(Symbol::named(name.to_string())),
+                addr: MemAddr::RipRelative(self.base.named_sym(name.to_string())),
                 dst,
             });
         }
@@ -504,7 +491,7 @@ impl X86_64CodeGen {
     /// the linker rejects. And the RIP-relative form dropped `offset`.
     pub(super) fn global_mem(&mut self, name: &str, offset: i64, scratch: Reg) -> MemAddr {
         if self.is_tls_symbol(name) {
-            let symbol = Symbol::global(name.to_string());
+            let symbol = self.base.global_sym(name.to_string());
             if offset == 0 {
                 if !self.use_tls_ie(name) {
                     return MemAddr::TlsLocalExec(symbol);
@@ -525,7 +512,7 @@ impl X86_64CodeGen {
         if self.needs_got_access(name) {
             self.push_lir(X86Inst::Mov {
                 size: OperandSize::B64,
-                src: GpOperand::Mem(MemAddr::GotPcrel(Symbol::extern_sym(name.to_string()))),
+                src: GpOperand::Mem(MemAddr::GotPcrel(self.base.extern_sym(name.to_string()))),
                 dst: GpOperand::Reg(scratch),
             });
             return MemAddr::BaseOffset {
@@ -533,7 +520,7 @@ impl X86_64CodeGen {
                 offset,
             };
         }
-        let symbol = Symbol::named(name.to_string());
+        let symbol = self.base.named_sym(name.to_string());
         if offset == 0 {
             return MemAddr::RipRelative(symbol);
         }
@@ -582,15 +569,7 @@ impl X86_64CodeGen {
             self.base.push_directive(Directive::Align(4));
             self.base.push_directive(Directive::local_label(&label));
 
-            // Emit the 16 bytes as .byte directives
-            let mut byte_str = String::from(".byte ");
-            for (i, b) in bytes.iter().enumerate() {
-                if i > 0 {
-                    byte_str.push_str(", ");
-                }
-                byte_str.push_str(&format!("0x{:02x}", b));
-            }
-            self.base.push_directive(Directive::Raw(byte_str));
+            self.base.push_directive(Directive::Bytes(bytes.to_vec()));
         }
     }
 
@@ -607,14 +586,7 @@ impl X86_64CodeGen {
             let label = crate::arch::lir::internal_label("quad_const", key);
             self.base.push_directive(Directive::Align(4));
             self.base.push_directive(Directive::local_label(&label));
-            let mut byte_str = String::from(".byte ");
-            for (i, b) in bytes.iter().enumerate() {
-                if i > 0 {
-                    byte_str.push_str(", ");
-                }
-                byte_str.push_str(&b.to_string());
-            }
-            self.base.push_directive(Directive::Raw(byte_str));
+            self.base.push_directive(Directive::Bytes(bytes.to_vec()));
         }
         self.base.push_directive(Directive::Text);
     }
@@ -637,12 +609,16 @@ impl X86_64CodeGen {
 
             // Emit as .quad (8 bytes)
             let bits = value.to_bits();
-            self.base
-                .push_directive(Directive::Raw(format!(".quad 0x{:016x}", bits)));
+            self.base.push_directive(Directive::Quad(bits as i64));
         }
     }
 
-    pub(super) fn emit_block(&mut self, block: &crate::ir::BasicBlock, types: &TypeTable) {
+    pub(super) fn emit_block(
+        &mut self,
+        block: &crate::ir::BasicBlock,
+        types: &TypeTable,
+        single_use: &HashSet<PseudoId>,
+    ) {
         // Always emit block ID label for consistency with jumps
         // (jumps reference blocks by ID, not by C label name)
         self.push_lir(X86Inst::Directive(Directive::BlockLabel(Label::block(
@@ -651,16 +627,56 @@ impl X86_64CodeGen {
         ))));
         if self
             .base
-            .landing_pads
+            .branch_targets
             .label(&block.id.label_symbol(&self.base.current_fn))
         {
             self.push_lir(X86Inst::Endbr64);
         }
 
-        // Emit instructions
-        for insn in &block.insns {
+        // Emit instructions, fusing a single-use integer compare with an
+        // immediately following `Cbr` directly into `cmp; jcc; jmp` (ISEL-6).
+        let insns = &block.insns;
+        let mut i = 0;
+        while i < insns.len() {
+            let insn = &insns[i];
+            if i + 1 < insns.len()
+                && crate::arch::codegen::is_int_compare_op(insn.op)
+                && insn.target.is_some_and(|t| {
+                    single_use.contains(&t)
+                        && insns[i + 1].op == Opcode::Cbr
+                        && insns[i + 1].src.first() == Some(&t)
+                })
+            {
+                let cbr = &insns[i + 1];
+                self.emit_loc(insn);
+                if self.base.verbose_asm {
+                    if let Some(text) =
+                        crate::arch::codegen::verbose_annotation(insn, &self.pseudos)
+                    {
+                        self.base.annotate_next(text);
+                    }
+                }
+                if let Some(cc) = self.emit_compare_flags(insn, types, Reg::R11, Reg::R10) {
+                    self.emit_loc(cbr);
+                    if let Some(target) = cbr.bb_true {
+                        self.push_lir(X86Inst::Jcc {
+                            cc,
+                            target: Label::block(&self.base.current_fn, target.0),
+                        });
+                    }
+                    if let Some(target) = cbr.bb_false {
+                        self.push_lir(X86Inst::Jmp {
+                            target: Label::block(&self.base.current_fn, target.0),
+                        });
+                    }
+                    i += 2;
+                    self.insn_pos += 2;
+                    continue;
+                }
+            }
             self.emit_insn(insn, types);
             self.insn_pos += 1;
+            i += 1;
         }
     }
 
@@ -761,9 +777,9 @@ impl X86_64CodeGen {
             }
             Loc::Xmm(x) => {
                 let fp_size = if size <= Bits::new(32) {
-                    FpSize::Single
+                    FpFormat::Binary32
                 } else {
-                    FpSize::Double
+                    FpFormat::Binary64
                 };
                 self.push_lir(X86Inst::XorpsSelf { reg: XmmReg::Xmm15 });
                 self.push_lir(X86Inst::ComiFp {
@@ -802,19 +818,13 @@ impl X86_64CodeGen {
         false
     }
 
-    /// Lower a `switch` to a chain of compare-and-branch.
-    ///
-    /// The aarch64 backend has the same method; keeping the two the same shape
-    /// is deliberate.
+    /// Lower a `switch` to a balanced binary-search tree (when large) or a
+    /// linear compare chain (when small) (ISEL-7).
     fn emit_switch(&mut self, insn: &Instruction, types: &TypeTable) {
         let Some(&val) = insn.src.first() else {
             return;
         };
-        // Derive comparison size from type to handle long/pointer switches
-        let switch_size = insn
-            .typ
-            .map_or(insn.size, |t| types.value_bits(t))
-            .max(Bits::new(32));
+        let switch_size = insn.op_width(types);
         self.emit_move(val, Reg::R10, switch_size);
         let op_size = if switch_size > Bits::new(32) {
             OperandSize::B64
@@ -822,7 +832,34 @@ impl X86_64CodeGen {
             OperandSize::B32
         };
 
-        for (lo, hi, target_bb) in insn.extra().switch_cases.clone() {
+        let cases = insn.extra().switch_cases.clone();
+        let default_bb = insn.extra().switch_default;
+        let unsigned = insn.typ.map(|t| types.is_unsigned(t));
+        match crate::arch::codegen::plan_switch(&cases, switch_size, unsigned, default_bb.is_some())
+        {
+            crate::arch::codegen::SwitchPlan::Linear(list) => {
+                self.emit_switch_linear(val, switch_size, op_size, &list, default_bb);
+            }
+            crate::arch::codegen::SwitchPlan::Tree { unsigned, root } => {
+                let lt_cc = if unsigned {
+                    CondCode::Ult
+                } else {
+                    CondCode::Slt
+                };
+                self.emit_switch_node(val, switch_size, op_size, lt_cc, &root, default_bb);
+            }
+        }
+    }
+
+    fn emit_switch_linear(
+        &mut self,
+        val: PseudoId,
+        switch_size: Bits,
+        op_size: OperandSize,
+        cases: &[(i64, i64, crate::ir::BasicBlockId)],
+        default_bb: Option<crate::ir::BasicBlockId>,
+    ) {
+        for &(lo, hi, target_bb) in cases {
             let target = Label::block(&self.base.current_fn, target_bb.0);
             if lo == hi {
                 self.emit_switch_cmp(op_size, lo);
@@ -835,12 +872,50 @@ impl X86_64CodeGen {
             self.emit_switch_range(val, switch_size, op_size, lo, hi, target);
         }
 
-        // Jump to default (or fall through if no default)
-        if let Some(default_bb) = insn.extra().switch_default {
-            // LIR: unconditional jump to default
+        if let Some(default_bb) = default_bb {
             self.push_lir(X86Inst::Jmp {
                 target: Label::block(&self.base.current_fn, default_bb.0),
             });
+        }
+    }
+
+    fn emit_switch_node(
+        &mut self,
+        val: PseudoId,
+        switch_size: Bits,
+        op_size: OperandSize,
+        lt_cc: CondCode,
+        node: &crate::arch::codegen::SwitchNode,
+        default_bb: Option<crate::ir::BasicBlockId>,
+    ) {
+        match node {
+            crate::arch::codegen::SwitchNode::Leaf(cases) => {
+                self.emit_switch_linear(val, switch_size, op_size, cases, default_bb);
+            }
+            crate::arch::codegen::SwitchNode::Pivot {
+                pivot,
+                eq_target,
+                left,
+                right,
+            } => {
+                self.emit_switch_cmp(op_size, *pivot);
+                if let Some(eq_bb) = eq_target {
+                    self.push_lir(X86Inst::Jcc {
+                        cc: CondCode::Eq,
+                        target: Label::block(&self.base.current_fn, eq_bb.0),
+                    });
+                }
+                let id = self.unique_label_counter;
+                self.unique_label_counter += 1;
+                let left_label = Label::internal("sw_lt", id);
+                self.push_lir(X86Inst::Jcc {
+                    cc: lt_cc,
+                    target: left_label.clone(),
+                });
+                self.emit_switch_node(val, switch_size, op_size, lt_cc, right, default_bb);
+                self.push_lir(X86Inst::Directive(Directive::BlockLabel(left_label)));
+                self.emit_switch_node(val, switch_size, op_size, lt_cc, left, default_bb);
+            }
         }
     }
 
@@ -994,34 +1069,26 @@ impl X86_64CodeGen {
                         // External symbols on macOS need GOT access
                         self.push_lir(X86Inst::Mov {
                             size: OperandSize::B64,
-                            src: GpOperand::Mem(MemAddr::GotPcrel(Symbol::extern_sym(
-                                name.clone(),
-                            ))),
+                            src: GpOperand::Mem(MemAddr::GotPcrel(
+                                self.base.extern_sym(name.clone()),
+                            )),
                             dst: GpOperand::Reg(dst_reg),
                         });
                     } else if !self.pic_mode
                         && self.base.target.os != Os::MacOS
-                        && !Symbol::named(name.as_str())
+                        && !self
+                            .base
+                            .named_sym(name.as_str())
                             .format_for_target(&self.base.target)
                             .starts_with('"')
                     {
-                        // Position-dependent ELF code takes the address as
-                        // an absolute immediate, as gcc does. For a function
-                        // in a shared library, that is what makes the linker
-                        // give the executable's PLT entry as its one
-                        // canonical address; a PC-relative `leaq` did not,
-                        // and a pointer the library compared with its own
-                        // came out different. A name the assembler reads
-                        // only quoted -- an asm label such as `bar@SIZE` --
-                        // keeps the `leaq`: gas splits a quoted immediate's
-                        // `@` suffix from the name wrongly ("bar ").
                         self.push_lir(X86Inst::MovSymAddr {
-                            sym: Symbol::named(name),
+                            sym: self.base.named_sym(name),
                             dst: dst_reg,
                         });
                     } else {
                         self.push_lir(X86Inst::Lea {
-                            addr: MemAddr::RipRelative(Symbol::named(name)),
+                            addr: MemAddr::RipRelative(self.base.named_sym(name)),
                             dst: dst_reg,
                         });
                     }
@@ -1107,7 +1174,10 @@ impl X86_64CodeGen {
             Opcode::IndirectBr => {
                 if let Some(&val) = insn.src.first() {
                     self.emit_move(val, Reg::R10, Bits::new(64));
-                    self.push_lir(X86Inst::JmpIndirect { reg: Reg::R10 });
+                    self.push_lir(X86Inst::JmpIndirect {
+                        reg: Reg::R10,
+                        via: self.current_indirect_branch,
+                    });
                 }
             }
 
@@ -1186,7 +1256,7 @@ impl X86_64CodeGen {
 
             // The operand's format is its `src_typ`: `typ` is the `int`.
             Opcode::Signbit => {
-                if self.fp_format(insn.src_typ, insn.src_size, types) == FpSize::Extended {
+                if self.fp_format(insn.src_typ, insn.src_size, types) == FpFormat::X87Extended {
                     self.emit_x87_signbit(insn);
                 } else {
                     self.emit_fp_signbit(insn, types);
@@ -1194,7 +1264,16 @@ impl X86_64CodeGen {
             }
 
             // Floating-point comparisons
-            op if op.is_float_comparison() => {
+            Opcode::FCmpOEq
+            | Opcode::FCmpONe
+            | Opcode::FCmpOLt
+            | Opcode::FCmpOLe
+            | Opcode::FCmpOGt
+            | Opcode::FCmpOGe
+            | Opcode::FCmpsOLt
+            | Opcode::FCmpsOLe
+            | Opcode::FCmpsOGt
+            | Opcode::FCmpsOGe => {
                 if self.is_longdouble_op(insn, types) {
                     self.emit_x87_compare(insn);
                 } else {
@@ -1231,7 +1310,16 @@ impl X86_64CodeGen {
                 }
             }
 
-            op if op.is_int_comparison() => {
+            Opcode::SetEq
+            | Opcode::SetNe
+            | Opcode::SetLt
+            | Opcode::SetLe
+            | Opcode::SetGt
+            | Opcode::SetGe
+            | Opcode::SetB
+            | Opcode::SetBe
+            | Opcode::SetA
+            | Opcode::SetAe => {
                 self.emit_compare(insn, types);
             }
 
@@ -1403,19 +1491,32 @@ impl X86_64CodeGen {
             Opcode::Lo64 => self.emit_lo64(insn),
             Opcode::Hi64 => self.emit_hi64(insn),
             Opcode::Pair64 => self.emit_pair64(insn),
-            Opcode::AddC => self.emit_addc(insn, false),
-            Opcode::AdcC => self.emit_addc(insn, true),
-            Opcode::SubC => self.emit_subc(insn, false),
-            Opcode::SbcC => self.emit_subc(insn, true),
             Opcode::UMulHi => self.emit_umulhi(insn),
 
-            // Skip no-ops and unimplemented
-            _ => {}
+            // Legitimate no-ops that emit no instructions
+            Opcode::Nop | Opcode::LifetimeEnd => {}
+
+            // Must be lowered or eliminated before instruction selection
+            Opcode::Phi
+            | Opcode::PhiSource
+            | Opcode::ConstantP
+            | Opcode::ObjectSize(_)
+            | Opcode::VaArgPackLen => {
+                panic!(
+                    "internal compiler error: unlowered opcode {:?} reached x86-64 codegen in `{}`",
+                    insn.op, self.base.current_fn
+                );
+            }
         }
     }
 
     pub(super) fn get_location(&self, pseudo: PseudoId) -> Loc {
-        self.locations.get(pseudo).unwrap_or(Loc::Imm(0))
+        self.locations.get(pseudo).unwrap_or_else(|| {
+            panic!(
+                "internal compiler error: missing register-allocation location for {pseudo:?} in `{}`",
+                self.base.current_fn
+            )
+        })
     }
 
     fn emit_call(&mut self, insn: &Instruction, types: &TypeTable) {
@@ -1447,8 +1548,9 @@ impl X86_64CodeGen {
         // Set up register arguments
         let fp_arg_count = self.setup_register_args(insn, &info, &saved_arg_regs, types);
 
-        // For variadic calls, set AL to number of XMM registers used
-        if insn.extra().variadic_arg_start.is_some() {
+        // For variadic and unprototyped calls, set AL to number of XMM registers used
+        // (System V AMD64 psABI 3.5.7).
+        if insn.extra().variadic_arg_start.is_some() || insn.extra().unprototyped_call {
             self.set_variadic_fp_count(fp_arg_count);
         }
 
@@ -1487,7 +1589,7 @@ impl X86_64CodeGen {
 
         if is_fp {
             let fmt = self.fp_format(insn.typ, size, types);
-            if fmt == FpSize::Extended {
+            if fmt == FpFormat::X87Extended {
                 self.emit_x87_select(ops);
             } else {
                 self.emit_select_fp(ops, fmt);
@@ -1508,7 +1610,7 @@ impl X86_64CodeGen {
     /// whose interval doesn't cross a call) and is the classic
     /// silent-corruption case: the value-loss only manifests in
     /// downstream computations, often as infinite loops or wrong results.
-    fn emit_select_fp(&mut self, ops: SelectOperands, size: FpSize) {
+    fn emit_select_fp(&mut self, ops: SelectOperands, size: FpFormat) {
         let SelectOperands {
             cond,
             then_val,
@@ -1760,27 +1862,23 @@ impl X86_64CodeGen {
     /// linker keeps one copy of, as gcc writes them.
     fn emit_retpoline_thunks(&mut self) {
         use crate::machine::Thunk;
-        let mut target = self.base.target.clone();
         let mut regs: Vec<Reg> = Vec::new();
         let mut returns = false;
         for inst in &self.base.lir_buffer {
-            Self::retarget(inst, &mut target);
             let reg = match inst {
-                X86Inst::Call {
-                    target: crate::arch::lir::CallTarget::Indirect(reg),
+                X86Inst::CallIndirect { reg, via, .. } | X86Inst::JmpIndirect { reg, via }
+                    if *via == Thunk::Thunk =>
+                {
+                    Some(*reg)
                 }
-                | X86Inst::NotrackCall { reg }
-                | X86Inst::JmpIndirect { reg } => Some(*reg),
-                X86Inst::CallGot { .. } => Some(Reg::R11),
-                X86Inst::Ret => {
-                    returns |= target.x86.function_return == Thunk::Thunk;
+                X86Inst::CallGot { via, .. } if *via == Thunk::Thunk => Some(Reg::R11),
+                X86Inst::Ret { via } => {
+                    returns |= *via == Thunk::Thunk;
                     None
                 }
                 _ => None,
             };
-            if let Some(reg) =
-                reg.filter(|r| target.x86.indirect_branch == Thunk::Thunk && !regs.contains(r))
-            {
+            if let Some(reg) = reg.filter(|r| !regs.contains(r)) {
                 regs.push(reg);
             }
         }
@@ -1793,180 +1891,82 @@ impl X86_64CodeGen {
             text.push_str(&super::lir::retpoline_thunk_definition(None));
         }
         if !text.is_empty() {
-            self.base.push_directive(Directive::Verbatim(text));
-        }
-    }
-
-    /// What a function's [`X86Inst::BranchModes`] makes of the target its
-    /// instructions are emitted for.
-    fn retarget(inst: &X86Inst, target: &mut crate::target::Target) {
-        if let X86Inst::BranchModes { indirect, ret } = inst {
-            target.x86.indirect_branch = *indirect;
-            target.x86.function_return = *ret;
+            self.base.push_directive(Directive::RetpolineThunks(text));
         }
     }
 }
 
-impl CodeGenerator for X86_64CodeGen {
-    fn generate(&mut self, module: &Module, types: &TypeTable) -> String {
-        self.base.output.clear();
-        self.base.reset_debug_state();
-        self.base.emit_debug = module.debug;
+impl crate::arch::codegen::UnitBackend<X86Inst> for X86_64CodeGen {
+    fn base(&self) -> &CodeGenBase<X86Inst> {
+        &self.base
+    }
+
+    fn base_mut(&mut self) -> &mut CodeGenBase<X86Inst> {
+        &mut self.base
+    }
+
+    fn pic_mode(&self) -> bool {
+        self.pic_mode
+    }
+
+    fn prepare_unit(&mut self, module: &Module, _types: &TypeTable) {
         self.extern_symbols = module.extern_symbols.clone();
         self.global_registers = module
             .global_registers
             .iter()
             .filter_map(|r| r.x86_64())
             .collect();
-
-        // Collect thread-local storage symbols (both defined and extern),
-        // each with its access model.
-        self.base.plan_thread_locals(module);
         self.tls_symbols = self.base.tls_models.keys().cloned().collect();
+    }
 
-        // Emit file header
-        self.base.plan_named_sections(module, self.pic_mode);
-        self.base.plan_local_binding(module);
-        let branch = self.base.cf_protection.branch;
-        self.base.landing_pads =
-            crate::arch::landing_pads::LandingPads::plan(module, self.base.optimizing, |_| branch);
-        self.emit_header();
+    fn wants_branch_target(&self, _func: &crate::ir::Function) -> bool {
+        self.base.cf_protection.branch
+    }
 
-        self.base.emit_file_table(module);
+    fn emit_header(&mut self) {
+        X86_64CodeGen::emit_header(self);
+    }
 
-        // The definitions, in runs between the file-scope asm statements:
-        // each run's globals, then its functions, then the asm after it.
-        for run in 0..=module.toplevel_asm.len() {
-            for global in module.globals.iter().filter(|g| g.asm_before == run) {
-                self.emit_global(global, types);
-            }
-            if run == 0 {
-                self.base.emit_unit_data(module);
-            }
-            // An inline definition is kept in the module so the inliner can
-            // use it, but provides no external definition -- see `Function::emit`.
-            for func in module
-                .functions
-                .iter()
-                .filter(|f| f.emit && f.asm_before == run)
-            {
-                self.emit_function(func, types);
-            }
-            self.base.emit_toplevel_asm(module, run);
-        }
+    fn emit_global(&mut self, global: &crate::ir::GlobalDef, types: &TypeTable) {
+        X86_64CodeGen::emit_global(self, global, types);
+    }
 
-        self.base.emit_text_end(module);
+    fn emit_function(&mut self, func: &crate::ir::Function, types: &TypeTable) {
+        X86_64CodeGen::emit_function(self, func, types);
+    }
 
-        // Emit the constructor / destructor pointer arrays
-        self.base.emit_init_arrays(&module.functions);
-
-        // Emit long double constants collected during codegen
+    fn emit_constant_pools(&mut self) {
         if !self.ld_constants.is_empty() {
             self.emit_ld_constants();
         }
-
-        // Emit binary128 constants collected during codegen. Its own
-        // condition: a translation unit can use `__float128` without ever
-        // mentioning `long double`.
         if !self.quad_constants.is_empty() {
             self.emit_quad_constants();
         }
-
-        // Emit double constants collected during x87 conversions
         if !self.double_constants.is_empty() {
             self.emit_double_constants();
         }
+    }
 
-        // Generate DWARF debug sections if debug mode is enabled
-        if module.debug {
-            let producer = format!("c17 {}", env!("CARGO_PKG_VERSION"));
-            let source_name = module.source_name.as_deref().unwrap_or("unknown");
-            let comp_dir = module.comp_dir.as_deref().unwrap_or(".");
-
-            // Only reference text labels if we have code (functions)
-            // Data-only files use 0 for low_pc/high_pc, as does a unit
-            // whose functions each have a section of their own: no one
-            // range covers them, and a debugger takes the unit's extent
-            // from its functions' DIEs instead.
-            let (low_pc, high_pc) =
-                if module.functions.is_empty() || self.base.layout.function_sections {
-                    (None, None)
-                } else {
-                    (Some(".Ltext0"), Some(".Ltext_end"))
-                };
-
-            super::super::dwarf::generate_abbrev_table(&mut self.base);
-            let fns = std::mem::take(&mut self.base.fn_dies);
-            let unit = super::super::dwarf::UnitInfo {
-                producer: &producer,
-                source_name,
-                comp_dir,
-                low_pc_label: low_pc,
-                high_pc_label: high_pc,
-                globals: &module.globals,
-            };
-            super::super::dwarf::generate_debug_info(&mut self.base, &unit, &fns, types);
-        }
-
-        self.base.emit_eh_tables(self.pic_mode);
+    fn emit_unit_trailer(&mut self) {
         self.emit_retpoline_thunks();
-        self.base.push_directive(Directive::UnitEnd);
-        if let Some(bits) = self.base.cf_protection.feature_bits() {
-            self.base.push_directive(Directive::FeatureNote(bits));
-        }
-
-        // Emit all buffered LIR instructions to output string, each
-        // function's branches made as it asks.
-        self.base.emit_all_with(Self::retarget);
-
-        self.base.output.clone()
     }
 
-    fn set_cfi(&mut self, cfi: crate::target::Cfi) {
-        self.base.cfi = cfi;
+    fn feature_bits(&self) -> Option<u32> {
+        self.base.cf_protection.feature_bits()
     }
+}
 
-    fn set_pic_mode(&mut self, pic: bool) {
-        self.pic_mode = pic;
-    }
-
-    fn set_object_layout(&mut self, layout: crate::target::ObjectLayout) {
-        self.base.layout = layout;
-    }
-
-    fn set_function_shape(&mut self, shape: crate::target::FunctionShape) {
-        self.base.shape = shape;
-    }
-
-    fn set_tls_policy(&mut self, tls: crate::target::TlsPolicy) {
-        self.base.tls = tls;
-    }
-
-    fn set_verbose_asm(&mut self, verbose: bool) {
-        self.base.verbose_asm = verbose;
-    }
-
-    fn set_cf_protection(&mut self, cf_protection: crate::target::CfProtection) {
-        self.base.cf_protection = cf_protection;
-    }
-
-    fn set_stack_clash(&mut self, stack_clash: Option<crate::target::StackClash>) {
-        self.base.stack_clash = stack_clash;
-    }
-
-    fn set_stack_protector(&mut self, protection: crate::target::StackProtection) {
-        self.base.stack_protector = protection;
-    }
-
-    fn set_profiling(&mut self, profiling: Option<crate::target::Profiling>) {
-        self.profiling = profiling;
+impl CodeGenerator for X86_64CodeGen {
+    fn generate(
+        &mut self,
+        module: &Module,
+        types: &TypeTable,
+        strings: &crate::strings::StringTable,
+    ) -> String {
+        crate::arch::codegen::generate_unit(self, module, types, strings)
     }
 
     fn stack_usage(&self) -> &[crate::arch::stack_usage::StackUsage] {
         &self.base.stack_usage
-    }
-
-    fn set_optimizing(&mut self, on: bool) {
-        self.base.optimizing = on;
     }
 }

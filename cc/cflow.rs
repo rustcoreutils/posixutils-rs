@@ -14,7 +14,7 @@
 
 use clap::Parser;
 use gettextrs::gettext;
-use posixutils_cc::parse::ast::{ExprKind, ExternalDecl, Label, Stmt};
+use posixutils_cc::parse::ast::{ExprKind, ExternalDecl, Stmt};
 use posixutils_cc::parse::Parser as CParser;
 use posixutils_cc::ppargs;
 use posixutils_cc::strings::StringTable;
@@ -195,224 +195,23 @@ impl CallGraph {
 
 // AST Walking
 
-/// Walk an expression to find function calls
-fn extract_calls_from_expr(
-    expr: &posixutils_cc::parse::ast::Expr,
-    strings: &StringTable,
-    symbols: &SymbolTable,
-    calls: &mut Vec<String>,
-) {
-    match &expr.kind {
-        ExprKind::Call { func, args, .. } => {
-            // Extract callee name
-            if let ExprKind::Ident(symbol_id) = &func.kind {
-                let callee = strings.get(symbols.get(*symbol_id).name).to_string();
-                if !calls.contains(&callee) {
-                    calls.push(callee);
-                }
-            }
-            // Recurse into function expression and arguments
-            extract_calls_from_expr(func, strings, symbols, calls);
-            for arg in args {
-                extract_calls_from_expr(arg, strings, symbols, calls);
-            }
-        }
-        ExprKind::Unary { operand, .. } => {
-            extract_calls_from_expr(operand, strings, symbols, calls);
-        }
-        ExprKind::Binary { left, right, .. } => {
-            extract_calls_from_expr(left, strings, symbols, calls);
-            extract_calls_from_expr(right, strings, symbols, calls);
-        }
-        ExprKind::Assign { target, value, .. } => {
-            extract_calls_from_expr(target, strings, symbols, calls);
-            extract_calls_from_expr(value, strings, symbols, calls);
-        }
-        ExprKind::PostInc(e) | ExprKind::PostDec(e) => {
-            extract_calls_from_expr(e, strings, symbols, calls);
-        }
-        ExprKind::Conditional {
-            cond,
-            then_expr,
-            else_expr,
-        } => {
-            extract_calls_from_expr(cond, strings, symbols, calls);
-            extract_calls_from_expr(then_expr, strings, symbols, calls);
-            extract_calls_from_expr(else_expr, strings, symbols, calls);
-        }
-        // `a ?: b` has no middle operand to walk, but a call in either half
-        // still belongs in the graph.
-        ExprKind::CondElvis { cond, else_expr } => {
-            extract_calls_from_expr(cond, strings, symbols, calls);
-            extract_calls_from_expr(else_expr, strings, symbols, calls);
-        }
-        ExprKind::Member { expr, .. } | ExprKind::Arrow { expr, .. } => {
-            extract_calls_from_expr(expr, strings, symbols, calls);
-        }
-        ExprKind::Index { array, index } => {
-            extract_calls_from_expr(array, strings, symbols, calls);
-            extract_calls_from_expr(index, strings, symbols, calls);
-        }
-        ExprKind::Cast { expr, .. } => {
-            extract_calls_from_expr(expr, strings, symbols, calls);
-        }
-        ExprKind::SizeofExpr(e) | ExprKind::AlignofExpr(e) => {
-            extract_calls_from_expr(e, strings, symbols, calls);
-        }
-        ExprKind::Comma(exprs)
-        | ExprKind::InlineLibraryCall { args: exprs, .. }
-        | ExprKind::MachineBuiltin { args: exprs, .. } => {
-            for e in exprs {
-                extract_calls_from_expr(e, strings, symbols, calls);
-            }
-        }
-        ExprKind::InitList { elements } | ExprKind::CompoundLiteral { elements, .. } => {
-            for elem in elements {
-                extract_calls_from_expr(&elem.value, strings, symbols, calls);
-            }
-        }
-        // Variadic builtins
-        ExprKind::VaStart { ap, .. } => {
-            extract_calls_from_expr(ap, strings, symbols, calls);
-        }
-        ExprKind::VaArg { ap, .. } => {
-            extract_calls_from_expr(ap, strings, symbols, calls);
-        }
-        ExprKind::VaEnd { ap } => {
-            extract_calls_from_expr(ap, strings, symbols, calls);
-        }
-        ExprKind::VaCopy { dest, src } => {
-            extract_calls_from_expr(dest, strings, symbols, calls);
-            extract_calls_from_expr(src, strings, symbols, calls);
-        }
-        // Other builtins with arguments
-        ExprKind::Bswap16 { arg }
-        | ExprKind::Bswap32 { arg }
-        | ExprKind::Bswap64 { arg }
-        | ExprKind::Ctz { arg }
-        | ExprKind::Ctzl { arg }
-        | ExprKind::Ctzll { arg }
-        | ExprKind::Clz { arg }
-        | ExprKind::Clzl { arg }
-        | ExprKind::Clzll { arg }
-        | ExprKind::Clrsb { arg }
-        | ExprKind::Clrsbl { arg }
-        | ExprKind::Clrsbll { arg }
-        | ExprKind::Popcount { arg }
-        | ExprKind::Popcountl { arg }
-        | ExprKind::Popcountll { arg }
-        | ExprKind::Alloca { size: arg }
-        | ExprKind::StackRestore { ptr: arg }
-        | ExprKind::ClearPadding { ptr: arg, .. } => {
-            extract_calls_from_expr(arg, strings, symbols, calls);
-        }
-        // Literals, identifiers, and other terminals - no recursion needed
-        _ => {}
-    }
-}
-
-/// Walk a statement to find function calls
+/// Walk a statement exhaustively to find function calls.
 fn extract_calls_from_stmt(
     stmt: &Stmt,
     strings: &StringTable,
     symbols: &SymbolTable,
     calls: &mut Vec<String>,
 ) {
-    match stmt {
-        Stmt::Empty => {}
-        Stmt::Expr(expr) => {
-            extract_calls_from_expr(expr, strings, symbols, calls);
-        }
-        Stmt::Block(items) => {
-            for item in items {
-                match item {
-                    posixutils_cc::parse::ast::BlockItem::Statement(s) => {
-                        extract_calls_from_stmt(s, strings, symbols, calls);
-                    }
-                    posixutils_cc::parse::ast::BlockItem::Declaration(decl) => {
-                        for d in &decl.declarators {
-                            if let Some(init) = &d.init {
-                                extract_calls_from_expr(init, strings, symbols, calls);
-                            }
-                        }
-                    }
+    stmt.walk_exprs(&mut |expr| {
+        if let ExprKind::Call { func, .. } = &expr.kind {
+            if let ExprKind::Ident(symbol_id) = &func.kind {
+                let callee = strings.get(symbols.get(*symbol_id).name).to_string();
+                if !calls.contains(&callee) {
+                    calls.push(callee);
                 }
             }
         }
-        Stmt::If {
-            cond,
-            then_stmt,
-            else_stmt,
-        } => {
-            extract_calls_from_expr(cond, strings, symbols, calls);
-            extract_calls_from_stmt(then_stmt, strings, symbols, calls);
-            if let Some(else_s) = else_stmt {
-                extract_calls_from_stmt(else_s, strings, symbols, calls);
-            }
-        }
-        Stmt::While { cond, body } => {
-            extract_calls_from_expr(cond, strings, symbols, calls);
-            extract_calls_from_stmt(body, strings, symbols, calls);
-        }
-        Stmt::DoWhile { body, cond } => {
-            extract_calls_from_stmt(body, strings, symbols, calls);
-            extract_calls_from_expr(cond, strings, symbols, calls);
-        }
-        Stmt::For {
-            init,
-            cond,
-            post,
-            body,
-        } => {
-            if let Some(i) = init {
-                match i {
-                    posixutils_cc::parse::ast::ForInit::Expression(e) => {
-                        extract_calls_from_expr(e, strings, symbols, calls);
-                    }
-                    posixutils_cc::parse::ast::ForInit::Declaration(d) => {
-                        for decl in &d.declarators {
-                            if let Some(init_expr) = &decl.init {
-                                extract_calls_from_expr(init_expr, strings, symbols, calls);
-                            }
-                        }
-                    }
-                }
-            }
-            if let Some(c) = cond {
-                extract_calls_from_expr(c, strings, symbols, calls);
-            }
-            if let Some(p) = post {
-                extract_calls_from_expr(p, strings, symbols, calls);
-            }
-            extract_calls_from_stmt(body, strings, symbols, calls);
-        }
-        Stmt::Return(Some(expr)) => {
-            extract_calls_from_expr(expr, strings, symbols, calls);
-        }
-        Stmt::Switch { expr, body } => {
-            extract_calls_from_expr(expr, strings, symbols, calls);
-            extract_calls_from_stmt(body, strings, symbols, calls);
-        }
-        // A computed goto's target is an ordinary expression and can call.
-        Stmt::GotoIndirect { target, .. } => {
-            extract_calls_from_expr(target, strings, symbols, calls);
-        }
-        Stmt::Labeled { labels, stmt } => {
-            for label in labels {
-                if let Label::Case(expr, high) = label {
-                    extract_calls_from_expr(expr, strings, symbols, calls);
-                    // A range label has a second endpoint, and a call can
-                    // appear in either -- `case f() ... g():` is invalid C,
-                    // but a constant expression naming an enumerator is not.
-                    if let Some(high) = high {
-                        extract_calls_from_expr(high, strings, symbols, calls);
-                    }
-                }
-            }
-            extract_calls_from_stmt(stmt, strings, symbols, calls);
-        }
-        _ => {}
-    }
+    });
 }
 
 /// Collect identifier references appearing anywhere in a statement.
@@ -425,168 +224,14 @@ fn extract_idents_from_stmt(
     symbols: &SymbolTable,
     out: &mut Vec<String>,
 ) {
-    // Reuse the call walker's traversal by collecting from every expression it
-    // would visit; simplest correct approach is a dedicated recursive walk.
-    fn from_expr(
-        expr: &posixutils_cc::parse::ast::Expr,
-        strings: &StringTable,
-        symbols: &SymbolTable,
-        out: &mut Vec<String>,
-    ) {
+    stmt.walk_exprs(&mut |expr| {
         if let ExprKind::Ident(symbol_id) = &expr.kind {
             let name = strings.get(symbols.get(*symbol_id).name).to_string();
             if !out.contains(&name) {
                 out.push(name);
             }
         }
-        visit_subexprs(expr, &mut |e| from_expr(e, strings, symbols, out));
-    }
-
-    visit_stmt_exprs(stmt, &mut |e| from_expr(e, strings, symbols, out));
-}
-
-/// Apply `f` to every immediate sub-expression of `expr`.
-fn visit_subexprs(
-    expr: &posixutils_cc::parse::ast::Expr,
-    f: &mut dyn FnMut(&posixutils_cc::parse::ast::Expr),
-) {
-    match &expr.kind {
-        ExprKind::Call { func, args, .. } => {
-            f(func);
-            for a in args {
-                f(a);
-            }
-        }
-        ExprKind::Unary { operand, .. } => f(operand),
-        ExprKind::Binary { left, right, .. } => {
-            f(left);
-            f(right);
-        }
-        ExprKind::Assign { target, value, .. } => {
-            f(target);
-            f(value);
-        }
-        ExprKind::PostInc(e) | ExprKind::PostDec(e) => f(e),
-        ExprKind::Conditional {
-            cond,
-            then_expr,
-            else_expr,
-        } => {
-            f(cond);
-            f(then_expr);
-            f(else_expr);
-        }
-        // `a ?: b`, where the condition is also the true arm, so there are two
-        // subexpressions rather than three. Falling into the catch-all below
-        // meant `-i` never reported either half.
-        ExprKind::CondElvis { cond, else_expr } => {
-            f(cond);
-            f(else_expr);
-        }
-        ExprKind::Member { expr, .. } | ExprKind::Arrow { expr, .. } => f(expr),
-        ExprKind::Index { array, index } => {
-            f(array);
-            f(index);
-        }
-        ExprKind::Cast { expr, .. } => f(expr),
-        ExprKind::SizeofExpr(e) | ExprKind::AlignofExpr(e) => f(e),
-        ExprKind::Comma(exprs)
-        | ExprKind::InlineLibraryCall { args: exprs, .. }
-        | ExprKind::MachineBuiltin { args: exprs, .. } => {
-            for e in exprs {
-                f(e);
-            }
-        }
-        ExprKind::InitList { elements } | ExprKind::CompoundLiteral { elements, .. } => {
-            for elem in elements {
-                f(&elem.value);
-            }
-        }
-        _ => {}
-    }
-}
-
-/// Apply `f` to every expression directly contained in `stmt` (recursively).
-fn visit_stmt_exprs(stmt: &Stmt, f: &mut dyn FnMut(&posixutils_cc::parse::ast::Expr)) {
-    match stmt {
-        Stmt::Expr(e) => f(e),
-        Stmt::Block(items) => {
-            for item in items {
-                match item {
-                    posixutils_cc::parse::ast::BlockItem::Statement(s) => visit_stmt_exprs(s, f),
-                    posixutils_cc::parse::ast::BlockItem::Declaration(d) => {
-                        for decl in &d.declarators {
-                            if let Some(init) = &decl.init {
-                                f(init);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        Stmt::If {
-            cond,
-            then_stmt,
-            else_stmt,
-        } => {
-            f(cond);
-            visit_stmt_exprs(then_stmt, f);
-            if let Some(e) = else_stmt {
-                visit_stmt_exprs(e, f);
-            }
-        }
-        Stmt::While { cond, body } => {
-            f(cond);
-            visit_stmt_exprs(body, f);
-        }
-        Stmt::DoWhile { body, cond } => {
-            visit_stmt_exprs(body, f);
-            f(cond);
-        }
-        Stmt::For {
-            init,
-            cond,
-            post,
-            body,
-        } => {
-            if let Some(i) = init {
-                match i {
-                    posixutils_cc::parse::ast::ForInit::Expression(e) => f(e),
-                    posixutils_cc::parse::ast::ForInit::Declaration(d) => {
-                        for decl in &d.declarators {
-                            if let Some(init_expr) = &decl.init {
-                                f(init_expr);
-                            }
-                        }
-                    }
-                }
-            }
-            if let Some(c) = cond {
-                f(c);
-            }
-            if let Some(p) = post {
-                f(p);
-            }
-            visit_stmt_exprs(body, f);
-        }
-        Stmt::Return(Some(e)) => f(e),
-        Stmt::Switch { expr, body } => {
-            f(expr);
-            visit_stmt_exprs(body, f);
-        }
-        Stmt::Labeled { labels, stmt } => {
-            for label in labels {
-                if let Label::Case(e, high) = label {
-                    f(e);
-                    if let Some(high) = high {
-                        f(high);
-                    }
-                }
-            }
-            visit_stmt_exprs(stmt, f);
-        }
-        _ => {}
-    }
+    });
 }
 
 /// Resolve the line on which a definition's *name* appears.
@@ -1111,9 +756,8 @@ fn process_file(
                 if sym.is_typedef() {
                     continue;
                 }
-                let typ = types.get(d.typ);
                 // Functions declared (not defined) are not data.
-                if typ.kind == TypeKind::Function {
+                if types.kind(d.typ) == TypeKind::Function {
                     continue;
                 }
                 let name = strings.get(sym.name).to_string();

@@ -202,16 +202,15 @@ fn memory_operands(inst: &mut X86Inst) -> Vec<&mut MemAddr> {
         | X86Inst::JmpIndirect { .. }
         | X86Inst::Jcc { .. }
         | X86Inst::Call { .. }
-        | X86Inst::NotrackCall { .. }
+        | X86Inst::CallIndirect { .. }
         | X86Inst::TlsDescCall { .. }
         | X86Inst::TlvCall
-        | X86Inst::Ret
+        | X86Inst::Ret { .. }
         | X86Inst::RepStosq
         | X86Inst::RepMovsq
         | X86Inst::Ud2
         | X86Inst::Endbr64
         | X86Inst::ClearRegs { .. }
-        | X86Inst::BranchModes { .. }
         | X86Inst::ProfileCall { .. }
         | X86Inst::Rdssp { .. }
         | X86Inst::Incssp { .. }
@@ -271,7 +270,7 @@ fn immediate_operand(inst: &mut X86Inst) -> Option<&mut GpOperand> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::arch::lir::{EmitAsm, FpSize};
+    use crate::arch::lir::{EmitAsm, FpFormat};
     use crate::arch::x86_64::regalloc::XmmReg;
     use crate::target::{Arch, Os, Target};
 
@@ -384,7 +383,7 @@ mod tests {
         for inst in [
             X86Inst::StackProbe { addr: rbp(-tib) },
             X86Inst::MovFp {
-                size: FpSize::Double,
+                size: FpFormat::Binary64,
                 src: XmmOperand::Mem(rbp(-tib)),
                 dst: XmmOperand::Reg(XmmReg::Xmm0),
             },

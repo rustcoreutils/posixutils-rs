@@ -672,7 +672,7 @@ int main(void)
        granule (offset 72) and its `va_arg` rounds the cursor up to the
        type's 32, reading offset 96. A program built entirely with clang
        has the same defect. Whichever of the two c17 matches, the other
-       direction of this cross-check fails; `cc/DECISIONS.md` records which.
+       direction of this cross-check fails; c17 follows `va_arg`.
        The pure-c17 runs above still cover the shape, and the named
        argument and the no-leading-argument variadic are checked against
        clang in both directions. */

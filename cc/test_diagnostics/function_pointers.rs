@@ -235,7 +235,7 @@ void f(void){ int *p = 0; (void)g(p); }
 ///
 /// Every position that can carry it is covered, because they reach the check
 /// by two different routes: the specifier positions land on the
-/// `CompositeType` as it is built, while the trailing-on-a-typedef spelling --
+/// `RecordDef` as it is built, while the trailing-on-a-typedef spelling --
 /// glibc's own -- is held over and applied once the declarator finishes. The
 /// specifier ones were silently dropped when this landed; only the typedef
 /// route warned.
@@ -442,8 +442,8 @@ fn diagnostics_compatible_redeclarations_are_accepted() {
             "struct S { int a; struct { int b; }; int :3; int :4; int c; };\nint main(void){ return 0; }\n",
         ),
         // 6.2.7p1: a tag names the type, so completing a forward declaration
-        // does not create a second one. Comparing the two `CompositeType`
-        // values structurally -- one incomplete and memberless -- called every
+        // does not create a second one. Previously, comparing two separate
+        // struct copies structurally -- one incomplete and memberless -- called every
         // function declared before the definition and defined after it a
         // conflicting redeclaration. That is the shape of CPython's public
         // headers: `PyLongObject` is forward-declared, used in prototypes, and

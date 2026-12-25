@@ -94,46 +94,22 @@ impl<'a> RtlibNames<'a> {
 
     // Float16 (_Float16) operations
 
-    /// Get function name for Float16 conversion.
-    ///
-    /// Suffix convention:
-    /// - hf = half float (16-bit)
-    /// - sf = single float (32-bit)
-    /// - df = double float (64-bit)
-    pub fn float16_convert(&self, from: &str, to: &str) -> Option<&'static str> {
+    /// Get function name for a floating-point conversion involving binary16.
+    pub fn float16_convert(
+        &self,
+        from: crate::float::FpFormat,
+        to: crate::float::FpFormat,
+    ) -> Option<&'static str> {
+        use crate::float::FpFormat::*;
         match (from, to) {
-            // half <-> float
-            ("hf", "sf") => Some("__extendhfsf2"),
-            ("sf", "hf") => Some("__truncsfhf2"),
-
-            // half <-> double
-            ("hf", "df") => Some("__extendhfdf2"),
-            ("df", "hf") => Some("__truncdfhf2"),
-
-            // half <-> signed int32
-            ("hf", "si") => Some("__fixhfsi"),
-            ("si", "hf") => Some("__floatsihf"),
-
-            // half <-> signed int64
-            ("hf", "di") => Some("__fixhfdi"),
-            ("di", "hf") => Some("__floatdihf"),
-
-            // half <-> unsigned int32
-            ("hf", "usi") => Some("__fixunshfsi"),
-            ("usi", "hf") => Some("__floatunsihf"),
-
-            // half <-> unsigned int64
-            ("hf", "udi") => Some("__fixunshfdi"),
-            ("udi", "hf") => Some("__floatundihf"),
-
-            // half <-> x87 extended precision (80-bit, x86_64)
-            ("hf", "xf") => Some("__extendhfxf2"),
-            ("xf", "hf") => Some("__truncxfhf2"),
-
-            // half <-> quad precision (128-bit, aarch64)
-            ("hf", "tf") => Some("__extendhftf2"),
-            ("tf", "hf") => Some("__trunctfhf2"),
-
+            (Binary16, Binary32) => Some("__extendhfsf2"),
+            (Binary32, Binary16) => Some("__truncsfhf2"),
+            (Binary16, Binary64) => Some("__extendhfdf2"),
+            (Binary64, Binary16) => Some("__truncdfhf2"),
+            (Binary16, X87Extended) => Some("__extendhfxf2"),
+            (X87Extended, Binary16) => Some("__truncxfhf2"),
+            (Binary16, Binary128) => Some("__extendhftf2"),
+            (Binary128, Binary16) => Some("__trunctfhf2"),
             _ => None,
         }
     }
@@ -142,6 +118,7 @@ impl<'a> RtlibNames<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::float::FpFormat::*;
 
     // Float16 (_Float16) rtlib tests
 
@@ -150,40 +127,39 @@ mod tests {
         let target = Target::new(Arch::X86_64, Os::Linux);
         let rtlib = RtlibNames::new(&target);
 
-        // half <-> float
-        assert_eq!(rtlib.float16_convert("hf", "sf"), Some("__extendhfsf2"));
-        assert_eq!(rtlib.float16_convert("sf", "hf"), Some("__truncsfhf2"));
-
-        // half <-> double
-        assert_eq!(rtlib.float16_convert("hf", "df"), Some("__extendhfdf2"));
-        assert_eq!(rtlib.float16_convert("df", "hf"), Some("__truncdfhf2"));
-
-        // half <-> signed int32
-        assert_eq!(rtlib.float16_convert("hf", "si"), Some("__fixhfsi"));
-        assert_eq!(rtlib.float16_convert("si", "hf"), Some("__floatsihf"));
-
-        // half <-> signed int64
-        assert_eq!(rtlib.float16_convert("hf", "di"), Some("__fixhfdi"));
-        assert_eq!(rtlib.float16_convert("di", "hf"), Some("__floatdihf"));
-
-        // half <-> unsigned int32
-        assert_eq!(rtlib.float16_convert("hf", "usi"), Some("__fixunshfsi"));
-        assert_eq!(rtlib.float16_convert("usi", "hf"), Some("__floatunsihf"));
-
-        // half <-> unsigned int64
-        assert_eq!(rtlib.float16_convert("hf", "udi"), Some("__fixunshfdi"));
-        assert_eq!(rtlib.float16_convert("udi", "hf"), Some("__floatundihf"));
-
-        // half <-> x87 extended precision (x86_64)
-        assert_eq!(rtlib.float16_convert("hf", "xf"), Some("__extendhfxf2"));
-        assert_eq!(rtlib.float16_convert("xf", "hf"), Some("__truncxfhf2"));
-
-        // half <-> quad precision (aarch64)
-        assert_eq!(rtlib.float16_convert("hf", "tf"), Some("__extendhftf2"));
-        assert_eq!(rtlib.float16_convert("tf", "hf"), Some("__trunctfhf2"));
-
-        // Invalid conversion
-        assert_eq!(rtlib.float16_convert("hf", "invalid"), None);
+        assert_eq!(
+            rtlib.float16_convert(Binary16, Binary32),
+            Some("__extendhfsf2")
+        );
+        assert_eq!(
+            rtlib.float16_convert(Binary32, Binary16),
+            Some("__truncsfhf2")
+        );
+        assert_eq!(
+            rtlib.float16_convert(Binary16, Binary64),
+            Some("__extendhfdf2")
+        );
+        assert_eq!(
+            rtlib.float16_convert(Binary64, Binary16),
+            Some("__truncdfhf2")
+        );
+        assert_eq!(
+            rtlib.float16_convert(Binary16, X87Extended),
+            Some("__extendhfxf2")
+        );
+        assert_eq!(
+            rtlib.float16_convert(X87Extended, Binary16),
+            Some("__truncxfhf2")
+        );
+        assert_eq!(
+            rtlib.float16_convert(Binary16, Binary128),
+            Some("__extendhftf2")
+        );
+        assert_eq!(
+            rtlib.float16_convert(Binary128, Binary16),
+            Some("__trunctfhf2")
+        );
+        assert_eq!(rtlib.float16_convert(Binary32, Binary64), None);
     }
 
     // ========================================================================

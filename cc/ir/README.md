@@ -53,8 +53,8 @@ linearize ─► ssa ─► target mapping ─► optimize ─► libcall fallba
   cannot do directly into HIR it can: `__int128` into 64-bit limbs, and
   operations with no instruction into library calls. A libm opcode such as
   `sqrt` is kept until after the optimizer, so it can still be folded.
-- **Register allocation** (`arch/{x86_64,aarch64}/regalloc.rs`, both linear
-  scan, sharing liveness, local lifetimes and slot placement in
+- **Register allocation** (`arch/{x86_64,aarch64}/regalloc.rs`, both chordal
+  graph coloring, sharing liveness, local lifetimes and slot placement in
   `arch/regalloc.rs`) runs on lowered HIR, not on LIR. It assigns every pseudo
   a location (`Loc`: a register, a stack slot, an immediate or a symbol).
   Register constraints, such as division's `rax:rdx` or variable shifts' `rcx`
@@ -576,9 +576,10 @@ extern_symbols          - symbols needing GOT
 A validator failure is an internal compiler error, on every compile.
 
 The optimizer, from `-O1` up, runs:
-- one round of `sccp`, `instcombine`, `copyprop`, `dce` and `simplify_cfg`
-  on every function, so the inliner sizes a callee by the code it will emit;
-- `inline`, then `memexpand`;
+- one round of `sccp`, `instcombine`, `copyprop`, `devirt`, `dce` and
+  `simplify_cfg` on every function, so the inliner sizes a callee by the code
+  it will emit;
+- `inline`, `memexpand`, and `ssa::promote_after_inlining`;
 - the passes in `opt::PASSES` to a fixed point: `constglobal`, `memexpand`,
   `loadfwd`, `vrp`, `ifconv`, `objsize`, `sccp`, `instcombine`,
   `libcall_fold`, `copyprop`, `devirt`, `dse`, `dce`, `simplify_cfg`. This
@@ -587,15 +588,15 @@ The optimizer, from `-O1` up, runs:
   inside the loop; once the loop converges, remaining unknown `objsize` calls
   and then remaining non-constant `__builtin_constant_p` calls settle via
   `Settle::Everything`, each followed by a fixpoint rerun;
-- then `mem2reg` (for emitted functions).
+- `mem2reg` (for emitted functions) and `inline::sweep_dead_statics`.
 
 The order inside the loop matters, and `PASSES` gives the reason for each
 pass's place beside it. If a function is still changing when the rounds run
 out, it is left as it is, which is correct but less optimized. It is reported,
 with the passes still changing it, under `--dump-ir post-opt`.
 
-At `-O0` only `inline` (for `always_inline` functions only) and `memexpand`
-run.
+At `-O0` only `inline` (for `always_inline` functions only), `memexpand`, and
+`objsize` (unoptimized scope) run.
 
 CFG simplification runs only inside that loop. Critical edges are split once,
 at the top of lowering, immediately before φ elimination. Nothing merges blocks
@@ -622,7 +623,7 @@ after that, because merging would undo the splitting the copies depend on. See
 | `constglobal.rs` | A load of a `const` global scalar, `const` aggregate member/element, or byte of a string literal / `const` `char` array (`strdata`) becomes its constant value. Needs no alias or escape analysis, because modifying a `const`-defined object is undefined behaviour (C17 6.7.3p6) |
 | `loadfwd.rs` | Store-to-load forwarding and redundant-load elimination, across blocks, using `memloc`/`escape`/`effects`. Also `MemOracle`: the value a location holds just before an instruction, as a pseudo or, for one byte, a constant |
 | `vrp.rs` | Value-range propagation over `range.rs` intervals, on the `dataflow` solver. Unlike `sccp`, it attaches facts to CFG *edges*: `var <= 0` being false gives `var >= 1` on that edge. It runs before `ifconv`, which would otherwise collapse the diamond the fact hangs on |
-| `ifconv.rs` | Turns a short-circuit `&&`/`\|\|` diamond into a `sel` when the arm is safe to speculate (no memory access, call or trap). This puts the two comparisons in one block, where `instcombine` can relate them |
+| `ifconv.rs` | Turns a one-armed short-circuit triangle (`&&`/`\|\|`) or a two-armed `if`/`else` diamond into `sel` when the arm(s) are safe to speculate (no memory access, call or trap). This puts the two comparisons in one block, where `instcombine` can relate them |
 | `sccp.rs` | Sparse conditional constant propagation (Wegman–Zadeck) on the `dataflow` solver. It folds constant branches, removing the dead edge; `dce` then deletes the unreachable blocks |
 | `instcombine.rs` | Per-instruction rewriting of pure operations: constant folding through `constfold`, algebraic identities (`x - x`, `x ^ x`, ...), and pairs of comparisons over the same operands. It never moves or reorders instructions |
 | `libcall_fold/` | Folds calls the parser tagged as known library functions (`Instruction::known`). Results the arguments decide become constants: `strlen("abc")` is 3, and `strcmp(p, "")` is the first byte of `p`. An output call whose result is unused becomes a cheaper one that writes the same bytes: `printf("hi\n")` becomes `puts("hi")`. A `memmove` whose blocks cannot overlap becomes a `memcpy`. A `_chk` call whose write is known to fit, or whose object is unknown, becomes the plain function (`fortify.rs`). A dispatcher, with one module per family of functions |

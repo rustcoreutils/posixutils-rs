@@ -141,7 +141,8 @@ fn check_diagnostic_pragma(pieces: &[(DiagPiece, Position)]) {
         None => after(*kind_pos, kind.len()),
     };
     match kind_name {
-        "push" | "pop" => {}
+        "push" => diag::record_diagnostic_pragma(*kind_pos, diag::DiagPragmaKind::Push),
+        "pop" => diag::record_diagnostic_pragma(*kind_pos, diag::DiagPragmaKind::Pop),
         "error" | "warning" | "ignored" => {
             let Some(text) = text else {
                 warn(missing_pos, "missing option after '#pragma GCC diagnostic' kind", &[]);
@@ -149,7 +150,15 @@ fn check_diagnostic_pragma(pieces: &[(DiagPiece, Position)]) {
             };
             use crate::warn_options::{pragma_option, PragmaOption};
             match pragma_option(&text) {
-                PragmaOption::Warning => {}
+                PragmaOption::Warning => {
+                    let action = match kind_name {
+                        "ignored" => diag::DiagPragmaKind::Ignored(text),
+                        "warning" => diag::DiagPragmaKind::Warning(text),
+                        "error" => diag::DiagPragmaKind::Error(text),
+                        _ => unreachable!(),
+                    };
+                    diag::record_diagnostic_pragma(*kind_pos, action);
+                }
                 PragmaOption::NotAWarning => warn(
                     option_pos,
                     "'{0}' is not an option that controls warnings",
@@ -357,6 +366,16 @@ impl<'a> Preprocessor<'a> {
             diag::error(hash_token.pos, "stray '#' in program");
             self.skip_to_eol(iter);
             return;
+        }
+
+        // Any directive outside a guard group — other than the opening
+        // `#ifndef` or `#if` when we are still `Outside` — disqualifies the
+        // file from the include-guard fast path.
+        if self.cond_stack.is_empty()
+            && !(self.guard_state == super::IncludeGuardState::Outside
+                && matches!(directive_id, crate::kw::IFNDEF | crate::kw::IF))
+        {
+            self.guard_state = super::IncludeGuardState::Invalid;
         }
 
         match directive_id {
@@ -936,6 +955,13 @@ impl<'a> Preprocessor<'a> {
             None => false,
         };
 
+        if self.cond_stack.is_empty() && self.guard_state == super::IncludeGuardState::Outside {
+            self.guard_state = match &name {
+                Some(guard) => super::IncludeGuardState::Inside(guard.clone()),
+                None => super::IncludeGuardState::Invalid,
+            };
+        }
+
         if name.is_some() {
             self.warn_extra_tokens(iter, "ifndef");
         }
@@ -943,8 +969,39 @@ impl<'a> Preprocessor<'a> {
         self.push_conditional(take_branch, pos);
     }
 
+    /// Recognize `#if !defined NAME` or `#if !defined(NAME)` with no trailing
+    /// tokens, returning `NAME` for include-guard tracking.
+    fn not_defined_guard(tokens: &[Token], idents: &IdentTable) -> Option<String> {
+        let is_punct =
+            |t: &Token, ch: u8| matches!(&t.value, TokenValue::Special(c) if *c == u32::from(ch));
+        let ident = |t: &Token| match &t.value {
+            TokenValue::Ident(id) => idents.get_opt(*id),
+            _ => None,
+        };
+        match tokens {
+            [bang, def, name] if is_punct(bang, b'!') && ident(def) == Some("defined") => {
+                ident(name).map(str::to_string)
+            }
+            [bang, def, lp, name, rp]
+                if is_punct(bang, b'!')
+                    && ident(def) == Some("defined")
+                    && is_punct(lp, b'(')
+                    && is_punct(rp, b')') =>
+            {
+                ident(name).map(str::to_string)
+            }
+            _ => None,
+        }
+    }
+
     fn handle_if(&mut self, iter: &mut TokenCursor, idents: &mut IdentTable, pos: Position) {
         let tokens = self.collect_to_eol(iter);
+        if self.cond_stack.is_empty() && self.guard_state == super::IncludeGuardState::Outside {
+            self.guard_state = match Self::not_defined_guard(&tokens, idents) {
+                Some(guard) => super::IncludeGuardState::Inside(guard),
+                None => super::IncludeGuardState::Invalid,
+            };
+        }
         let value = if self.is_skipping() {
             false
         } else {
@@ -958,6 +1015,9 @@ impl<'a> Preprocessor<'a> {
 
     fn handle_elif(&mut self, iter: &mut TokenCursor, idents: &mut IdentTable, pos: Position) {
         let tokens = self.collect_to_eol(iter);
+        if self.cond_stack.len() == 1 {
+            self.guard_state = super::IncludeGuardState::Invalid;
+        }
 
         // C17 6.10.1: a group runs `#if`, then any `#elif`s, then at most one
         // `#else`. Both are checked here: a stray `#elif`, and an `#elif`
@@ -1006,10 +1066,7 @@ impl<'a> Preprocessor<'a> {
     /// True when any conditional group enclosing the innermost one is
     /// skipping, so diagnostics on an inner `#else`/`#endif` are suppressed.
     fn enclosing_is_skipping(&self) -> bool {
-        self.cond_stack.len() >= 2
-            && self.cond_stack[..self.cond_stack.len() - 1]
-                .iter()
-                .any(|c| c.state != CondState::Active)
+        self.cond_stack.last().is_some_and(|c| c.enclosing_skipping)
     }
 
     fn handle_else(&mut self, iter: &mut TokenCursor, pos: Position) {
@@ -1019,6 +1076,9 @@ impl<'a> Preprocessor<'a> {
             self.warn_extra_tokens(iter, "else");
         }
 
+        if self.cond_stack.len() == 1 {
+            self.guard_state = super::IncludeGuardState::Invalid;
+        }
         let Some(cond) = self.cond_stack.last_mut() else {
             diag::error(pos, &gettext("#else without #if"));
             return;
@@ -1055,6 +1115,14 @@ impl<'a> Preprocessor<'a> {
         }
         if self.cond_stack.pop().is_none() {
             diag::error(pos, &gettext("#endif without #if"));
+        } else if self.cond_stack.is_empty() {
+            self.guard_state =
+                match std::mem::replace(&mut self.guard_state, super::IncludeGuardState::Invalid) {
+                    super::IncludeGuardState::Inside(guard) => {
+                        super::IncludeGuardState::Closed(guard)
+                    }
+                    _ => super::IncludeGuardState::Invalid,
+                };
         }
     }
 
@@ -1096,6 +1164,7 @@ impl<'a> Preprocessor<'a> {
             // Push temporary conditional to enable preprocessing
             self.cond_stack.push(Conditional {
                 state: CondState::Active,
+                enclosing_skipping: false,
                 had_true: true,
                 seen_else: false,
                 pos: Position::default(),
@@ -1347,119 +1416,6 @@ impl<'a> Preprocessor<'a> {
     /// The macro guarding this file, if the file is exactly one guarded group.
     ///
     /// Requires all of: nothing before the opening directive; `#ifndef X` or
-    /// `#if !defined X` immediately followed by `#define X`; and the `#endif`
-    /// that closes *that* group being the last token in the file.
-    ///
-    /// It also rejects the conditional-default idiom, `#ifndef FOO / #define
-    /// FOO 1 / #endif / #define BAR 2`, for the same reason: something follows
-    /// the `#endif`.
-    ///
-    /// This reads the token stream the file was tokenized into anyway, rather
-    /// than re-scanning the raw bytes with a second, ad-hoc lexer.
-    pub(super) fn guard_of(tokens: &[Token], idents: &IdentTable) -> Option<String> {
-        let mut it = tokens
-            .iter()
-            .filter(|t| !matches!(t.typ, TokenType::StreamBegin | TokenType::StreamEnd))
-            .peekable();
-
-        let guard = Self::opening_guard(&mut it, idents)?;
-
-        // Walk the rest, tracking how deeply nested the conditionals are. The
-        // guard's own group is depth 1 on entry.
-        let mut depth = 1usize;
-        while let Some(token) = it.next() {
-            if !Self::is_directive_hash(token) {
-                continue;
-            }
-            match it.peek().and_then(|t| Self::directive_name(t, idents)) {
-                Some("if" | "ifdef" | "ifndef") => depth += 1,
-                Some("endif") => {
-                    depth -= 1;
-                    if depth == 0 {
-                        // The closing `#endif` of the guard. Everything after
-                        // its own line would be outside the guard, so the file
-                        // is only guarded if there is nothing after it.
-                        it.next();
-                        return it.next().is_none().then_some(guard);
-                    }
-                }
-                _ => {}
-            }
-        }
-        None
-    }
-
-    /// `#ifndef X` / `#define X`, or `#if !defined X` / `#define X`, at the
-    /// very start of the file. Returns `X`.
-    fn opening_guard<'t, I>(it: &mut std::iter::Peekable<I>, idents: &IdentTable) -> Option<String>
-    where
-        I: Iterator<Item = &'t Token>,
-    {
-        if !Self::is_directive_hash(it.next()?) {
-            return None;
-        }
-        let guard = match Self::directive_name(it.next()?, idents)? {
-            "ifndef" => Self::ident_text(it.next()?, idents)?,
-            "if" => {
-                // `!` `defined` [`(`] NAME [`)`]
-                if !Self::is_punct(it.next()?, b'!' as u32) {
-                    return None;
-                }
-                if Self::directive_name(it.next()?, idents)? != "defined" {
-                    return None;
-                }
-                let parens = Self::is_punct(it.peek()?, b'(' as u32);
-                if parens {
-                    it.next();
-                }
-                let name = Self::ident_text(it.next()?, idents)?;
-                if parens && !Self::is_punct(it.next()?, b')' as u32) {
-                    return None;
-                }
-                name
-            }
-            _ => return None,
-        };
-
-        // The `#define` has to be the next directive, and name the same macro.
-        if !Self::is_directive_hash(it.next()?) {
-            return None;
-        }
-        if Self::directive_name(it.next()?, idents)? != "define" {
-            return None;
-        }
-        if Self::ident_text(it.next()?, idents)? != guard {
-            return None;
-        }
-        Some(guard)
-    }
-
-    /// A `#` that begins a line, i.e. one that introduces a directive.
-    fn is_directive_hash(token: &Token) -> bool {
-        token.pos.newline() && Self::is_punct(token, b'#' as u32)
-    }
-
-    fn is_punct(token: &Token, code: u32) -> bool {
-        matches!(&token.value, TokenValue::Special(c) if *c == code)
-    }
-
-    /// The spelling of an identifier token, whatever it is.
-    fn ident_text(token: &Token, idents: &IdentTable) -> Option<String> {
-        match &token.value {
-            TokenValue::Ident(id) => idents.get_opt(*id).map(|s| s.to_string()),
-            _ => None,
-        }
-    }
-
-    /// The spelling of a directive name, which the lexer may have interned as
-    /// a keyword (`if`, `else`) rather than a plain identifier.
-    fn directive_name<'i>(token: &Token, idents: &'i IdentTable) -> Option<&'i str> {
-        match &token.value {
-            TokenValue::Ident(id) => idents.get_opt(*id),
-            _ => None,
-        }
-    }
-
     pub(super) fn include_file(
         &mut self,
         path: &Path,
@@ -1469,21 +1425,19 @@ impl<'a> Preprocessor<'a> {
         site: IncludeSite,
         search_pos: Option<SearchPos>,
     ) {
-        // Canonicalize path for cycle detection
-        let canonical = match path.canonicalize() {
-            Ok(p) => p,
-            Err(_) => path.to_path_buf(),
-        };
+        // Identify file by (dev, ino) on Unix (falling back to canonical path)
+        // so `#pragma once` and include guards work across hard links (LEXPP-4).
+        let file_id = super::FileIdentity::of(path);
 
         // Check for #pragma once
-        if self.once_files.contains(&canonical) {
+        if self.once_files.contains(&file_id) {
             return;
         }
 
         // A file already read to the end, found to be one guarded group, and
         // whose guard is still defined, would contribute nothing. Checked
         // before the file is even opened.
-        if let Some(guard) = self.guarded_files.get(&canonical) {
+        if let Some(guard) = self.guarded_files.get(&file_id) {
             if self.is_defined(guard) {
                 return;
             }
@@ -1532,6 +1486,7 @@ impl<'a> Preprocessor<'a> {
         // Save current state
         let saved_file =
             std::mem::replace(&mut self.current_file, path.to_string_lossy().to_string());
+        let saved_file_id = self.current_file_id.replace(file_id.clone());
         let saved_dir = std::mem::replace(
             &mut self.current_dir,
             path.parent()
@@ -1570,23 +1525,20 @@ impl<'a> Preprocessor<'a> {
             tokenizer.tokenize()
         };
 
-        // Whether this file is one guarded group is a property of its text, so
-        // read it now; whether that entitles a *later* include to skip the file
-        // is decided after this one finishes, below.
-        let guard = Self::guard_of(&tokens, idents);
-
-        let preprocessed = self.preprocess(tokens, idents);
+        let (preprocessed, guard) = self.preprocess_included_file(tokens, idents);
         self.splice_included(output, preprocessed, stream_id, site);
 
-        // The file has now been read through to the end, so what its guard
-        // protects is known rather than guessed.
+        // The file has now been read through to the end by the real
+        // conditional machinery, so a surviving guard guarantees no `#else`,
+        // `#elif`, or outer token exists outside it.
         if let Some(guard) = guard {
-            self.guarded_files.insert(canonical, guard);
+            self.guarded_files.insert(file_id, guard);
         }
 
         // Restore state
         self.include_depth -= 1;
         self.current_file = saved_file;
+        self.current_file_id = saved_file_id;
         self.current_dir = saved_dir;
         // Whatever the file left open, it left open. The stack is swapped out
         // around an inclusion so a header cannot close one of the includer's
@@ -1618,6 +1570,7 @@ impl<'a> Preprocessor<'a> {
 
         // Save current state
         let saved_file = std::mem::replace(&mut self.current_file, bundled_header_stream(name));
+        let saved_file_id = self.current_file_id.take();
         let saved_dir = std::mem::replace(&mut self.current_dir, ".".to_string());
         let saved_cond_stack = std::mem::take(&mut self.cond_stack);
         // A bundled header's `#include_next` continues into the system
@@ -1645,6 +1598,7 @@ impl<'a> Preprocessor<'a> {
         // Restore state
         self.include_depth -= 1;
         self.current_file = saved_file;
+        self.current_file_id = saved_file_id;
         self.current_dir = saved_dir;
         // Whatever the file left open, it left open. The stack is swapped out
         // around an inclusion so a header cannot close one of the includer's
@@ -1853,9 +1807,10 @@ impl<'a> Preprocessor<'a> {
                         self.skip_to_eol(iter);
                         return;
                     } else if name == "once" {
-                        if let Ok(canonical) = Path::new(&self.current_file).canonicalize() {
-                            self.once_files.insert(canonical);
-                        }
+                        let id = self.current_file_id.clone().unwrap_or_else(|| {
+                            super::FileIdentity::of(Path::new(&self.current_file))
+                        });
+                        self.once_files.insert(id);
                         // Acted on, and still reproduced: a `.i` that had lost
                         // its `#pragma once` would be included twice.
                         emit_verbatim(output);
@@ -2146,6 +2101,7 @@ impl<'a> Preprocessor<'a> {
     pub(super) fn eval_has_include(
         &mut self,
         args: &[Vec<Token>],
+        active: &[StringId],
         idents: &mut IdentTable,
         is_include_next: bool,
     ) -> bool {
@@ -2163,11 +2119,12 @@ impl<'a> Preprocessor<'a> {
         let path_tokens = if needs_expansion {
             self.cond_stack.push(Conditional {
                 state: CondState::Active,
+                enclosing_skipping: false,
                 had_true: true,
                 seen_else: false,
                 pos: Position::default(),
             });
-            expanded = self.preprocess(arg.clone(), idents);
+            expanded = self.preprocess_with_active(arg.clone(), active, idents);
             self.cond_stack.pop();
             &expanded
         } else {

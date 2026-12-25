@@ -185,8 +185,11 @@ pub struct InlineCandidate {
     pub forwards_caller_arguments: bool,
     /// Number of times this function is called in the module
     pub call_count: usize,
-    /// Whether the function returns a complex value (should not inline)
-    pub ret_is_address: bool,
+    /// Number of declared parameters (used to estimate call-site overhead)
+    pub param_count: usize,
+    /// Whether splicing this body introduces stack frame space (unpromoted
+    /// locals or `alloca`)
+    pub adds_frame_space: bool,
     /// The x86-64 ISA the body was compiled for; see [`isa_allows_inlining`].
     pub isa: crate::target::X86Isa,
 }
@@ -228,14 +231,34 @@ impl InlineCandidate {
     /// Whether no call site can ever substitute this function's body.
     ///
     /// Every one of these is a property of the *callee* -- the body cannot
-    /// be spliced at all, or (recursion, an address-valued return,
-    /// `noinline`) is not -- so `__attribute__((always_inline))` on such a
-    /// function is a contradiction, which `opt::check_forwarding_resolved`
-    /// reports as gcc does. Nothing about the *caller* -- its size, its
-    /// recursion -- ever refuses an `always_inline` callee: see
-    /// [`should_inline`].
+    /// be spliced at all, or (recursion, `noinline`) is not -- so
+    /// `__attribute__((always_inline))` on such a function is a contradiction,
+    /// which `opt::check_forwarding_resolved` reports as gcc does. Nothing
+    /// about the *caller* -- its size, its recursion -- ever refuses an
+    /// `always_inline` callee: see [`should_inline`].
     fn cannot_be_inlined(&self) -> bool {
         self.never_copied().is_some() || self.is_recursive || self.is_noinline
+    }
+
+    /// Approximate cost of the call sequence this callee replaces: the call
+    /// itself, argument setup, and the callee's own return (`Ret` is counted
+    /// in `estimated_size` but eliminated when spliced).
+    fn call_cost(&self) -> usize {
+        2 + self.param_count
+    }
+
+    /// Net instruction growth from splicing this callee at one call site
+    /// (MEM-6).
+    fn net_growth(&self) -> usize {
+        self.estimated_size.saturating_sub(self.call_cost())
+    }
+
+    /// Whether splicing this callee adds no stack frame space and no
+    /// appreciable code size over the call it replaces (e.g. a field accessor
+    /// or single-statement mutator). Such callees are exempt from caller-size
+    /// and recursive-caller caps (MEM-6).
+    fn never_grows(&self) -> bool {
+        !self.adds_frame_space && self.estimated_size <= 3 + self.param_count
     }
 }
 
@@ -268,6 +291,97 @@ pub(crate) fn always_inline_cycles(module: &Module) -> Vec<Vec<usize>> {
     call_cycles(module, |f| f.is_always_inline && !f.is_noinline)
 }
 
+/// Build deduplicated directed call-graph adjacency lists over the selected
+/// `members` (indices into `module.functions`).
+fn build_call_edges(module: &Module, members: &[usize]) -> Vec<Vec<usize>> {
+    let idx_of: HashMap<&str, usize> = members
+        .iter()
+        .enumerate()
+        .map(|(v, &i)| (module.functions[i].name.as_str(), v))
+        .collect();
+    members
+        .iter()
+        .map(|&i| {
+            let mut out: Vec<usize> = module.functions[i]
+                .blocks
+                .iter()
+                .flat_map(|b| &b.insns)
+                .filter_map(|insn| insn.local_callee())
+                .filter_map(|callee| idx_of.get(callee).copied())
+                .collect();
+            out.sort_unstable();
+            out.dedup();
+            out
+        })
+        .collect()
+}
+
+/// Iterative Tarjan's strongly connected components algorithm (MEM-10).
+///
+/// Returns SCCs in reverse topological order (sinks/callees before sources/
+/// callers) without recursing on the host stack, so arbitrarily deep call
+/// chains cannot overflow the stack.
+fn tarjan_sccs(n: usize, edges: &[Vec<usize>]) -> Vec<Vec<usize>> {
+    let mut index: Vec<Option<usize>> = vec![None; n];
+    let mut low: Vec<usize> = vec![0; n];
+    let mut on_stack: Vec<bool> = vec![false; n];
+    let mut tarjan_stack: Vec<usize> = Vec::new();
+    let mut call_stack: Vec<(usize, usize)> = Vec::new();
+    let mut next: usize = 0;
+    let mut sccs: Vec<Vec<usize>> = Vec::new();
+
+    for start in 0..n {
+        if index[start].is_some() {
+            continue;
+        }
+        index[start] = Some(next);
+        low[start] = next;
+        next += 1;
+        tarjan_stack.push(start);
+        on_stack[start] = true;
+        call_stack.push((start, 0));
+
+        while let Some((v, ei)) = call_stack.last_mut() {
+            let v = *v;
+            if *ei < edges[v].len() {
+                let w = edges[v][*ei];
+                *ei += 1;
+                match index[w] {
+                    None => {
+                        index[w] = Some(next);
+                        low[w] = next;
+                        next += 1;
+                        tarjan_stack.push(w);
+                        on_stack[w] = true;
+                        call_stack.push((w, 0));
+                    }
+                    Some(iw) if on_stack[w] => {
+                        low[v] = low[v].min(iw);
+                    }
+                    Some(_) => {}
+                }
+            } else {
+                call_stack.pop();
+                if Some(low[v]) == index[v] {
+                    let mut component = Vec::new();
+                    while let Some(w) = tarjan_stack.pop() {
+                        on_stack[w] = false;
+                        component.push(w);
+                        if w == v {
+                            break;
+                        }
+                    }
+                    sccs.push(component);
+                }
+                if let Some(&(parent, _)) = call_stack.last() {
+                    low[parent] = low[parent].min(low[v]);
+                }
+            }
+        }
+    }
+    sccs
+}
+
 /// The cycles of calls among the functions `member` admits, as
 /// [`always_inline_cycles`] gives them.
 fn call_cycles(module: &Module, member: impl Fn(&Function) -> bool) -> Vec<Vec<usize>> {
@@ -278,87 +392,11 @@ fn call_cycles(module: &Module, member: impl Fn(&Function) -> bool) -> Vec<Vec<u
         .filter(|(_, f)| member(f))
         .map(|(i, _)| i)
         .collect();
-    let forced: HashMap<&str, usize> = members
-        .iter()
-        .enumerate()
-        .map(|(v, &i)| (module.functions[i].name.as_str(), v))
-        .collect();
-    let edges: Vec<Vec<usize>> = members
-        .iter()
-        .map(|&i| {
-            let mut out: Vec<usize> = module.functions[i]
-                .blocks
-                .iter()
-                .flat_map(|b| &b.insns)
-                .filter_map(|insn| insn.local_callee())
-                .filter_map(|callee| forced.get(callee).copied())
-                .collect();
-            out.sort_unstable();
-            out.dedup();
-            out
-        })
-        .collect();
-
-    struct Tarjan<'a> {
-        edges: &'a [Vec<usize>],
-        index: Vec<Option<usize>>,
-        low: Vec<usize>,
-        on_stack: Vec<bool>,
-        stack: Vec<usize>,
-        next: usize,
-        cycles: Vec<Vec<usize>>,
-    }
-    impl Tarjan<'_> {
-        fn visit(&mut self, v: usize) {
-            self.index[v] = Some(self.next);
-            self.low[v] = self.next;
-            self.next += 1;
-            self.stack.push(v);
-            self.on_stack[v] = true;
-            for &w in &self.edges[v] {
-                match self.index[w] {
-                    None => {
-                        self.visit(w);
-                        self.low[v] = self.low[v].min(self.low[w]);
-                    }
-                    Some(iw) if self.on_stack[w] => self.low[v] = self.low[v].min(iw),
-                    Some(_) => {}
-                }
-            }
-            if Some(self.low[v]) == self.index[v] {
-                let mut component = Vec::new();
-                while let Some(w) = self.stack.pop() {
-                    self.on_stack[w] = false;
-                    component.push(w);
-                    if w == v {
-                        break;
-                    }
-                }
-                // One function alone is a cycle only through itself.
-                if component.len() > 1 || self.edges[v].contains(&v) {
-                    self.cycles.push(component);
-                }
-            }
-        }
-    }
-    let n = members.len();
-    let mut t = Tarjan {
-        edges: &edges,
-        index: vec![None; n],
-        low: vec![0; n],
-        on_stack: vec![false; n],
-        stack: Vec::new(),
-        next: 0,
-        cycles: Vec::new(),
-    };
-    for v in 0..n {
-        if t.index[v].is_none() {
-            t.visit(v);
-        }
-    }
-    let mut cycles: Vec<Vec<usize>> = t
-        .cycles
+    let edges = build_call_edges(module, &members);
+    let mut cycles: Vec<Vec<usize>> = tarjan_sccs(members.len(), &edges)
         .into_iter()
+        // One function alone is a cycle only through itself.
+        .filter(|c| c.len() > 1 || edges[c[0]].contains(&c[0]))
         .map(|c| {
             let mut c: Vec<usize> = c.into_iter().map(|v| members[v]).collect();
             c.sort_unstable();
@@ -378,85 +416,14 @@ fn call_cycles(module: &Module, member: impl Fn(&Function) -> bool) -> Vec<Vec<u
 /// preventing exponential code blowup on deep call chains.
 fn bottom_up_order(module: &Module) -> Vec<usize> {
     let n = module.functions.len();
-    let name_to_idx: HashMap<&str, usize> = module
-        .functions
-        .iter()
-        .enumerate()
-        .map(|(i, f)| (f.name.as_str(), i))
-        .collect();
-    let edges: Vec<Vec<usize>> = module
-        .functions
-        .iter()
-        .map(|f| {
-            let mut out: Vec<usize> = f
-                .blocks
-                .iter()
-                .flat_map(|b| &b.insns)
-                .filter_map(|insn| insn.local_callee())
-                .filter_map(|callee| name_to_idx.get(callee).copied())
-                .collect();
-            out.sort_unstable();
-            out.dedup();
-            out
-        })
-        .collect();
-
-    struct Tarjan<'a> {
-        edges: &'a [Vec<usize>],
-        index: Vec<Option<usize>>,
-        low: Vec<usize>,
-        on_stack: Vec<bool>,
-        stack: Vec<usize>,
-        next: usize,
-        order: Vec<usize>,
+    let members: Vec<usize> = (0..n).collect();
+    let edges = build_call_edges(module, &members);
+    let mut order = Vec::with_capacity(n);
+    for mut component in tarjan_sccs(n, &edges) {
+        component.sort_unstable();
+        order.extend(component);
     }
-    impl Tarjan<'_> {
-        fn visit(&mut self, v: usize) {
-            self.index[v] = Some(self.next);
-            self.low[v] = self.next;
-            self.next += 1;
-            self.stack.push(v);
-            self.on_stack[v] = true;
-            for &w in &self.edges[v] {
-                match self.index[w] {
-                    None => {
-                        self.visit(w);
-                        self.low[v] = self.low[v].min(self.low[w]);
-                    }
-                    Some(iw) if self.on_stack[w] => self.low[v] = self.low[v].min(iw),
-                    Some(_) => {}
-                }
-            }
-            if Some(self.low[v]) == self.index[v] {
-                let mut component = Vec::new();
-                while let Some(w) = self.stack.pop() {
-                    self.on_stack[w] = false;
-                    component.push(w);
-                    if w == v {
-                        break;
-                    }
-                }
-                component.sort_unstable();
-                self.order.extend(component);
-            }
-        }
-    }
-
-    let mut t = Tarjan {
-        edges: &edges,
-        index: vec![None; n],
-        low: vec![0; n],
-        on_stack: vec![false; n],
-        stack: Vec::new(),
-        next: 0,
-        order: Vec::with_capacity(n),
-    };
-    for v in 0..n {
-        if t.index[v].is_none() {
-            t.visit(v);
-        }
-    }
-    t.order
+    order
 }
 
 /// Build a map of function name -> call count across the entire module in a single pass.
@@ -501,7 +468,8 @@ fn analyze_function(func: &Function, call_counts: &HashMap<String, usize>) -> In
         is_always_inline: func.is_always_inline,
         is_interposable: func.is_interposable(false),
         has_inline_hint: func.is_inline,
-        ret_is_address: func.ret_is_address,
+        param_count: func.params.len(),
+        adds_frame_space: !func.locals.is_empty(),
         isa: func.isa,
         ..Default::default()
     };
@@ -523,6 +491,9 @@ fn analyze_function(func: &Function, call_counts: &HashMap<String, usize>) -> In
                 }
                 Opcode::IndirectBr => {
                     candidate.has_computed_goto = true;
+                }
+                Opcode::Alloca => {
+                    candidate.adds_frame_space = true;
                 }
                 // A `__builtin_X` call from `X`'s own body reaches the
                 // library's `X`, which is not recursion.
@@ -561,8 +532,7 @@ fn should_inline(
     // which. It covers `__attribute__((noinline))` -- a directive, not a hint:
     // people reach for it to keep a frame on the stack, to keep a symbol
     // callable, or to work around a miscompile, and size heuristics do not get
-    // a vote -- and a `Ret` that yields an address, which a call's result
-    // pseudo is not.
+    // a vote.
     //
     // `alloca` is not among them: the splice brackets the body with a stack
     // save and restore, so the allocation dies where the call would have
@@ -626,6 +596,13 @@ fn should_inline(
         return false;
     }
 
+    // A tiny frame-free accessor (e.g. `return p->tok;` or `p->pos++`) adds no
+    // stack frame and no appreciable code size over the call it replaces, so
+    // exempt it from the caller-size, recursive-stack, and growth caps (MEM-6).
+    if candidate.never_grows() {
+        return true;
+    }
+
     // Hard cap for extreme outliers (eval loops, autogenerated code).
     // c17-specific: without register promotion, every inlined copy adds
     // ~8 bytes of stack. Functions with 5000+ instructions already have
@@ -665,15 +642,9 @@ fn should_inline(
     }
 
     // Growth limit (GCC-style): once a function is "large," limit how much
-    // further it can grow. The limit is proportional to the current size.
-    //
-    // GCC model: new_size <= max(base, LARGE_FUNCTION_INSNS) * (1 + growth%)
-    // where base = max(caller_size, callee_size).
-    // `base` is the caller as it was before this pass inlined anything into
-    // it. Measured against its current size instead, the limit rose with
-    // every splice, and each of the pass's iterations let the caller grow by
-    // the whole allowance again.
-    let new_size = caller_size + candidate.estimated_size;
+    // further it can grow. Count net growth (callee minus the call overhead it
+    // replaces) against the caller's pre-pass baseline (MEM-6).
+    let new_size = caller_size + candidate.net_growth();
     let base = caller
         .original
         .max(candidate.estimated_size)
@@ -697,7 +668,6 @@ fn flatten_splices(candidate: &InlineCandidate, cyclic: bool) -> bool {
 
 // Inline Context and Remapping
 
-/// Context for cloning a function body into caller
 /// The caller's variadic arguments, for `__builtin_va_arg_pack()`.
 #[derive(Default, Clone)]
 struct ForwardedArgs {
@@ -706,6 +676,7 @@ struct ForwardedArgs {
     classes: Vec<crate::abi::ArgClass>,
 }
 
+/// Context for cloning one callee body into its caller at a single call site.
 struct InlineContext<'a> {
     /// The function the callee is being copied into. Every pseudo the copy
     /// needs is allocated from it, as any other pass allocates one.
@@ -714,8 +685,9 @@ struct InlineContext<'a> {
     pseudo_map: HashMap<PseudoId, PseudoId>,
     /// Map from callee BasicBlockId to caller BasicBlockId
     bb_map: HashMap<BasicBlockId, BasicBlockId>,
-    /// Map from global symbol names to their caller pseudo IDs
-    /// Multiple callee pseudos with the same global symbol name should map to the same caller pseudo
+    /// Map from global symbol names to their caller pseudo IDs within this
+    /// call-site splice, so repeated mentions of the same global share one
+    /// caller pseudo.
     global_sym_map: HashMap<String, PseudoId>,
     /// Next basic block ID available in the caller
     next_bb_id: u32,
@@ -726,8 +698,8 @@ struct InlineContext<'a> {
     ///
     /// This is what `__builtin_va_arg_pack()` stands for. The three vectors
     /// are parallel and are indexed in parallel by both backends, and the
-    /// classes are *copied* rather than recomputed because this pass has no
-    /// TypeTable or Target to recompute them from.
+    /// classes are copied directly from the outer call's ABI classification
+    /// (this pass has no `Target` to reclassify them for the target ABI).
     forwarded: ForwardedArgs,
     /// Block to jump to after inlined function returns
     return_continuation_bb: BasicBlockId,
@@ -737,7 +709,6 @@ struct InlineContext<'a> {
     inline_id: u32,
     /// Callee function name (for name mangling)
     callee_name: String,
-    /// Set of local variable names from callee (these need to be renamed)
     /// The callee's local-variable `Sym` pseudos, by identity.
     ///
     /// Not by name: a parameter is registered under its bare name, and a
@@ -921,16 +892,8 @@ impl<'a> InlineContext<'a> {
         let new_id = self.remap_pseudo(callee_pseudo.id, callee_func);
 
         let new_kind = match &callee_pseudo.kind {
-            PseudoKind::Arg(n) => {
-                // Arguments were substituted, so this shouldn't be reached
-                // But if it is, treat as void
-                let arg_idx = *n as usize;
-                if arg_idx < self.call_args.len() {
-                    // Already mapped to call arg, return that pseudo's kind
-                    PseudoKind::Void
-                } else {
-                    PseudoKind::Undef
-                }
+            PseudoKind::Arg(_) => {
+                unreachable!("clone_callee_pseudos skips Arg pseudos before calling clone_pseudo")
             }
             PseudoKind::Sym(name) => {
                 // Only mangle local variable names - keep global symbols unchanged
@@ -1370,7 +1333,7 @@ fn inline_call_site(
 
 /// Everything the caller passed past the callee's declared parameters: what
 /// `__builtin_va_arg_pack()` inside the callee stands for. Its type and ABI
-/// class come along, because this pass cannot recompute them.
+/// class come directly from the outer call's ABI classification.
 fn forwarded_args(call: &Instruction, callee: &Function) -> ForwardedArgs {
     let first = callee.params.len();
     let classes = call
@@ -1467,9 +1430,8 @@ fn implicit_param_copy(
     // `size_bytes` is at most 32 -- a `long double _Complex` -- because only
     // a complex value or a two-register aggregate is recorded as an implicit
     // parameter copy. So the unroll cannot run away and needs no
-    // `memexpand::INLINE_LIMIT_BYTES` cap. This pass has no `TypeTable`, so
-    // `qword_type` stays the access type, exactly as in the register-sized
-    // case above.
+    // `memexpand::INLINE_LIMIT_BYTES` cap. `qword_type` stays the access type,
+    // matching the register-sized case above.
     memexpand::chunk_copy(
         call_arg,
         local,
@@ -1495,9 +1457,8 @@ fn implicit_param_copy(
 /// inlined body is bracketed with a stack-pointer save and restore
 /// (`bracket_alloca`), which is exactly the lifetime the call had.
 ///
-/// The pointer type and width come from the callee's own `Alloca`, which is
-/// what a saved stack pointer is: taking them from there needs no type table,
-/// which this pass does not have.
+/// The pointer type and width come directly from the callee's own `Alloca`,
+/// which is what a saved stack pointer is.
 fn alloca_stack_mark(ctx: &mut InlineContext, callee: &Function) -> Option<StackMark> {
     let alloca = callee
         .blocks
@@ -1851,7 +1812,7 @@ pub fn run(module: &mut Module, types: &TypeTable, opt: Optimization) -> bool {
                             && wanted
                         {
                             call_sites.push((bb_idx, insn_idx, callee_idx));
-                            caller_size += candidate.estimated_size;
+                            caller_size += candidate.net_growth();
                         }
                     }
                 }
@@ -1915,6 +1876,14 @@ pub(crate) fn collect_func_refs_from_initializer(
     });
 }
 
+/// Drop `static` functions (and their orphaned static data) that no live
+/// function or object still references. Called both after inlining and after
+/// per-function optimization so helpers whose callers were eliminated during
+/// optimization do not reach the linker.
+pub fn sweep_dead_statics(module: &mut Module, only_inline: bool) {
+    remove_dead_functions(module, only_inline);
+}
+
 /// Remove functions that are static and have no callers -- with
 /// `only_inline`, only those declared `inline`.
 fn remove_dead_functions(module: &mut Module, only_inline: bool) {
@@ -1955,7 +1924,7 @@ fn remove_dead_functions(module: &mut Module, only_inline: bool) {
         let live = live_functions(module, is_root);
         let before = (module.functions.len(), module.globals.len());
         let mut dead_labels = HashSet::new();
-        module.functions.retain(|f| {
+        module.retain_functions(|f| {
             let keep = live.contains(&f.name);
             if !keep {
                 if f.saves_label_in_static {
@@ -1974,23 +1943,68 @@ fn remove_dead_functions(module: &mut Module, only_inline: bool) {
 }
 
 /// Remove each of `orphans` -- static objects that may have lost their last
-/// reference -- that nothing left in the module names and that is not
-/// `used`, to a
-/// fixpoint: one static's initializer may be all that names another.
-/// What stays named stays in `orphans`, as a removal later may free it.
+/// reference -- that nothing left in the module names and that is not `used`,
+/// in a single O(V + E) worklist BFS (MEM-5).
 fn remove_unreferenced_orphans(module: &mut Module, orphans: &mut HashSet<String>) {
-    loop {
-        let referenced = module.referenced_symbols(orphans);
-        let before = module.globals.len();
-        module.globals.retain(|g| {
-            !orphans.contains(&g.name) || g.symbol_attrs.used || referenced.contains(&g.name)
-        });
-        if module.globals.len() == before {
-            return;
-        }
-        let left: HashSet<&str> = module.globals.iter().map(|g| g.name.as_str()).collect();
-        orphans.retain(|name| left.contains(name.as_str()));
+    if orphans.is_empty() {
+        return;
     }
+    let global_idx: HashMap<&str, usize> = module
+        .globals
+        .iter()
+        .enumerate()
+        .map(|(i, g)| (g.name.as_str(), i))
+        .collect();
+    let mut kept = vec![false; module.globals.len()];
+    let mut work: Vec<usize> = Vec::new();
+    let mark = |name: &str, kept: &mut [bool], work: &mut Vec<usize>| {
+        if let Some(&idx) = global_idx.get(name) {
+            if !kept[idx] {
+                kept[idx] = true;
+                work.push(idx);
+            }
+        }
+    };
+
+    // Roots: non-orphan globals, `used` globals, aliases, and every global
+    // mentioned by a surviving function.
+    for (idx, g) in module.globals.iter().enumerate() {
+        if !orphans.contains(&g.name) || g.symbol_attrs.used {
+            kept[idx] = true;
+            work.push(idx);
+        }
+    }
+    for alias in &module.aliases {
+        mark(&alias.target, &mut kept, &mut work);
+    }
+    for func in &module.functions {
+        for insn in func.blocks.iter().flat_map(|bb| &bb.insns) {
+            if insn.op == Opcode::Call {
+                if let Some(name) = &insn.extra().func_name {
+                    mark(name, &mut kept, &mut work);
+                }
+            }
+            for p in insn.mentioned() {
+                if let Some(name) = func.global_sym_name(p) {
+                    mark(name, &mut kept, &mut work);
+                }
+            }
+        }
+    }
+    while let Some(idx) = work.pop() {
+        module.globals[idx].init.for_each_symbol(&mut |sym| {
+            mark(sym, &mut kept, &mut work);
+        });
+    }
+
+    let mut i = 0usize;
+    module.retain_globals(|_| {
+        let k = kept[i];
+        i += 1;
+        k
+    });
+    let left: HashSet<&str> = module.globals.iter().map(|g| g.name.as_str()).collect();
+    orphans.retain(|name| left.contains(name.as_str()));
 }
 
 /// Remove the static objects that name a label of a function just removed.
@@ -2005,7 +2019,7 @@ fn remove_unreferenced_orphans(module: &mut Module, orphans: &mut HashSet<String
 fn remove_tables_of_dead_labels(module: &mut Module, mut dead: HashSet<String>) {
     while !dead.is_empty() {
         let mut removed = HashSet::new();
-        module.globals.retain(|g| {
+        module.retain_globals(|g| {
             let mut names_dead = false;
             g.init
                 .for_each_symbol(&mut |sym| names_dead |= dead.contains(sym));
@@ -2020,24 +2034,64 @@ fn remove_tables_of_dead_labels(module: &mut Module, mut dead: HashSet<String>) 
 
 /// The functions the program can reach: each one `is_root` keeps for its own
 /// sake, and each one a global, an alias or a reachable function refers to.
-/// Static functions that refer only to one another -- `a` calls `b` calls
-/// `a`, and nothing else names either -- are not reached, as gcc drops them.
+/// Runs a single O(V + E) worklist BFS so each reachable function is scanned
+/// once instead of once per call-graph depth (MEM-5).
 fn live_functions(module: &Module, is_root: impl Fn(&Function) -> bool) -> HashSet<String> {
-    let func_names: HashSet<String> = module.functions.iter().map(|f| f.name.clone()).collect();
-    let mut live: HashSet<String> = module
+    let name_to_idx: HashMap<&str, usize> = module
         .functions
         .iter()
-        .filter(|f| is_root(f))
-        .map(|f| f.name.clone())
+        .enumerate()
+        .map(|(i, f)| (f.name.as_str(), i))
         .collect();
-    loop {
-        let reached = module.references_from(&func_names, |f| live.contains(&f.name), true);
-        let before = live.len();
-        live.extend(reached);
-        if live.len() == before {
-            return live;
+    let mut visited = vec![false; module.functions.len()];
+    let mut work: Vec<usize> = Vec::new();
+    let mark = |name: &str, visited: &mut [bool], work: &mut Vec<usize>| {
+        if let Some(&idx) = name_to_idx.get(name) {
+            if !visited[idx] {
+                visited[idx] = true;
+                work.push(idx);
+            }
+        }
+    };
+
+    for (idx, f) in module.functions.iter().enumerate() {
+        if is_root(f) {
+            visited[idx] = true;
+            work.push(idx);
         }
     }
+    for global in &module.globals {
+        global.init.for_each_symbol(&mut |sym| {
+            mark(sym, &mut visited, &mut work);
+        });
+    }
+    for alias in &module.aliases {
+        mark(&alias.target, &mut visited, &mut work);
+    }
+
+    while let Some(idx) = work.pop() {
+        let func = &module.functions[idx];
+        for insn in func.blocks.iter().flat_map(|bb| &bb.insns) {
+            if insn.op == Opcode::Call {
+                if let Some(name) = &insn.extra().func_name {
+                    mark(name, &mut visited, &mut work);
+                }
+            }
+            for p in insn.mentioned() {
+                if let Some(name) = func.global_sym_name(p) {
+                    mark(name, &mut visited, &mut work);
+                }
+            }
+        }
+    }
+
+    module
+        .functions
+        .iter()
+        .enumerate()
+        .filter(|&(i, _)| visited[i])
+        .map(|(_, f)| f.name.clone())
+        .collect()
 }
 
 #[cfg(test)]
@@ -2143,13 +2197,12 @@ mod tests {
             saves_label_in_static: false,
             receives_nonlocal_goto: false,
             calls_returns_twice: false,
-            ret_is_address: false,
             is_interposable: false,
             call_count: 1,
             is_noinline: false,
             is_always_inline: false,
             forwards_caller_arguments: false,
-            isa: Default::default(),
+            ..Default::default()
         };
 
         // Small function should always inline at -O1
@@ -2179,13 +2232,12 @@ mod tests {
             saves_label_in_static: false,
             receives_nonlocal_goto: false,
             calls_returns_twice: false,
-            ret_is_address: false,
             is_interposable: false,
             call_count: 1,
             is_noinline: false,
             is_always_inline: false,
             forwards_caller_arguments: false,
-            isa: Default::default(),
+            ..Default::default()
         };
 
         assert!(
@@ -2233,13 +2285,12 @@ mod tests {
             saves_label_in_static: false,
             receives_nonlocal_goto: false,
             calls_returns_twice: false,
-            ret_is_address: false,
             is_interposable: false,
             call_count: 1,
             is_noinline: false,
             is_always_inline: false,
             forwards_caller_arguments: false,
-            isa: Default::default(),
+            ..Default::default()
         };
 
         // Varargs functions should never inline
@@ -2263,13 +2314,12 @@ mod tests {
             saves_label_in_static: false,
             receives_nonlocal_goto: false,
             calls_returns_twice: false,
-            ret_is_address: false,
             is_interposable: false,
             call_count: 1,
             is_noinline: false,
             is_always_inline: false,
             forwards_caller_arguments: false,
-            isa: Default::default(),
+            ..Default::default()
         };
 
         // Recursive functions should not inline
@@ -2293,13 +2343,12 @@ mod tests {
             saves_label_in_static: false,
             receives_nonlocal_goto: false,
             calls_returns_twice: false,
-            ret_is_address: false,
             is_interposable: false,
             call_count: 1,
             is_noinline: false,
             is_always_inline: false,
             forwards_caller_arguments: false,
-            isa: Default::default(),
+            ..Default::default()
         };
 
         // Should not inline at -O0
@@ -2323,13 +2372,12 @@ mod tests {
             saves_label_in_static: false,
             receives_nonlocal_goto: false,
             calls_returns_twice: false,
-            ret_is_address: false,
             is_interposable: false,
             call_count: 1,
             is_noinline: false,
             is_always_inline: false,
             forwards_caller_arguments: false,
-            isa: Default::default(),
+            ..Default::default()
         };
 
         // 30 instructions with inline hint should inline
@@ -2939,9 +2987,10 @@ mod tests {
         let types = TypeTable::new(&Target::host());
         let exported = Function::new("exported", types.int_id);
         let mut hidden = Function::new("hidden", types.int_id);
-        hidden.symbol_attrs.visibility = Some("hidden".into());
+        hidden.symbol_attrs.visibility = Some(crate::token::preprocess::SymbolVisibility::Hidden);
         let mut protected = Function::new("protected", types.int_id);
-        protected.symbol_attrs.visibility = Some("protected".into());
+        protected.symbol_attrs.visibility =
+            Some(crate::token::preprocess::SymbolVisibility::Protected);
         let mut inline = Function::new("inline", types.int_id);
         inline.is_inline = true;
         let mut local = Function::new("local", types.int_id);
@@ -3896,11 +3945,12 @@ int caller(void) { return lib() + attr() + plain(); }
     /// whole allowance again.
     #[test]
     fn test_growth_limit_counts_every_accepted_call_site() {
-        // Caller: 490 additions, 30 calls, one ret = 521. Leaf: 9 additions
-        // and a ret = 10. The limit is 521 * 1.5 = 781, which 521 + 26 * 10
-        // meets and 521 + 27 * 10 does not.
+        // Caller: 484 additions, 36 calls, one ret = 521. Leaf: 9 additions
+        // and a ret = 10 (0 params, call_cost = 2, net_growth = 8). The limit
+        // is 521 * 1.5 = 781, which 521 + 32 * 8 = 777 meets and
+        // 521 + 33 * 8 = 785 does not, leaving 4 calls un-inlined.
         let mut module = Module::default();
-        let mut big = sized_func("big", 490, 30, "leaf");
+        let mut big = sized_func("big", 484, 36, "leaf");
         big.is_static = false; // externally visible, so it survives the pass
         module.functions.push(big);
         module.functions.push(sized_func("leaf", 9, 0, ""));
@@ -4145,5 +4195,62 @@ int caller(int n, int a, int b) {
             "always_inline _Complex function `cf` was not inlined"
         );
         crate::ir::validate::validate_function(f).unwrap();
+    }
+
+    /// Tiny frame-free accessors (e.g. `return p->tok;` and `p->pos++`) must
+    /// still inline into recursive and very large callers instead of being
+    /// blocked by instruction-count caps (MEM-6).
+    #[test]
+    fn tiny_frame_free_accessors_inline_into_recursive_and_large_callers() {
+        let accessor = InlineCandidate {
+            estimated_size: 4,
+            param_count: 1,
+            adds_frame_space: false,
+            has_inline_hint: true,
+            call_count: 50,
+            ..Default::default()
+        };
+        let huge = CallerSize::unchanged(HARD_CALLER_SIZE_CAP + 1);
+        let recursive_large = CallerSize::unchanged(RECURSIVE_CALLER_MAX_STACK);
+        assert!(should_inline(&accessor, opt_at(2), huge, false));
+        assert!(should_inline(&accessor, opt_at(2), recursive_large, true));
+        // Still never inline at -O0 without always_inline.
+        assert!(!should_inline(&accessor, opt_at(0), huge, false));
+        // If it adds stack locals, caps still apply.
+        let with_locals = InlineCandidate {
+            adds_frame_space: true,
+            ..accessor
+        };
+        assert!(!should_inline(&with_locals, opt_at(2), huge, false));
+        assert!(!should_inline(
+            &with_locals,
+            opt_at(2),
+            recursive_large,
+            true
+        ));
+    }
+
+    /// Iterative Tarjan SCC handles deep call chains without recursing on the
+    /// host stack and yields callees before callers (MEM-10).
+    #[test]
+    fn iterative_tarjan_sccs_handles_deep_chain_and_cycles() {
+        let depth = 10_000usize;
+        let mut edges = vec![Vec::new(); depth];
+        for (i, slot) in edges.iter_mut().enumerate().take(depth - 1) {
+            slot.push(i + 1);
+        }
+        let sccs = tarjan_sccs(depth, &edges);
+        assert_eq!(sccs.len(), depth);
+        // Sink (depth - 1) comes first, root (0) comes last.
+        assert_eq!(sccs[0], vec![depth - 1]);
+        assert_eq!(sccs[depth - 1], vec![0]);
+
+        // Cycle 0 <-> 1 calling leaf 2.
+        let cyc_edges = vec![vec![1, 2], vec![0], vec![]];
+        let mut cyc_sccs = tarjan_sccs(3, &cyc_edges);
+        for c in &mut cyc_sccs {
+            c.sort_unstable();
+        }
+        assert_eq!(cyc_sccs, vec![vec![2], vec![0, 1]]);
     }
 }

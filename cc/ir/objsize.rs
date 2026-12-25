@@ -1495,7 +1495,7 @@ mod tests {
     fn an_access_parameter_is_its_size_parameter() {
         for attributed in [true, false] {
             let mut fx = Fx::new();
-            let int_ptr = fx.types.pointer_to(fx.types.int_id);
+            let int_ptr = fx.types.pointer_to(fx.types.int_id).unwrap();
             let ulong = fx.types.ulong_id;
             fx.func.params = vec![("p".to_string(), int_ptr), ("n".to_string(), ulong)];
             if attributed {

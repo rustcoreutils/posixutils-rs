@@ -19,7 +19,8 @@ use crate::target::ByteOrder;
 use crate::token::lexer::{Position, TokenType, TokenValue};
 use crate::token::preprocess::StorageOrderPragma;
 use crate::types::{
-    CompositeType, EnumConstant, MemberAlign, StructMember, Type, TypeId, TypeKind, TypeModifiers,
+    BitfieldPlacement, EnumConstant, EnumDef, MemberAlign, RecordDef, StructMember, Type, TypeId,
+    TypeKind, TypeModifiers,
 };
 use crate::units::{Align, ByteSize};
 use gettextrs::{gettext, gettext_args};
@@ -148,7 +149,7 @@ impl Parser<'_> {
 
     /// Parse an enum specifier
     /// enum-specifier: 'enum' identifier? '{' enumerator-list? '}' | 'enum' identifier
-    pub(crate) fn parse_enum_specifier(&mut self) -> ParseResult<Type> {
+    pub(crate) fn parse_enum_specifier(&mut self) -> ParseResult<TypeId> {
         let enum_pos = self.current_pos();
         self.advance(); // consume 'enum'
 
@@ -163,7 +164,7 @@ impl Parser<'_> {
             self.advance(); // consume '{'
 
             let mut constants = Vec::with_capacity(DEFAULT_ENUM_CAPACITY);
-            let mut next_value = 0i128;
+            let mut next_value: Option<i128> = Some(0);
             // The enumerators bind before the enum's own width is known --
             // `enum { A = 1, B = A + 1 }` reads A while the list is still
             // being parsed -- so they are declared with a provisional type
@@ -204,11 +205,17 @@ impl Parser<'_> {
                     }
                     v
                 } else {
-                    next_value
+                    match next_value {
+                        Some(v) => v,
+                        None => {
+                            diag::error(name_pos, &gettext("overflow in enumeration values"));
+                            0
+                        }
+                    }
                 };
 
                 constants.push(EnumConstant { name, value });
-                next_value = value + 1;
+                next_value = value.checked_add(1);
 
                 // Register enum constant in symbol table (Ordinary namespace)
                 let sym =
@@ -272,63 +279,43 @@ impl Parser<'_> {
 
             // The enum is as wide, and as aligned, as the integer type chosen.
             let align = Align::of_bytes(size as u64);
-            let composite = CompositeType {
+            let unsigned = self.types.is_unsigned(underlying);
+            let enum_def = EnumDef {
                 tag,
-                members: Vec::new(),
-                enum_constants: constants,
+                constants,
                 size: ByteSize::new(size as u64),
                 align,
-                member_align: align,
                 is_complete: true,
-                transparent: false,
-                reverse_order: false,
-                anon_id: tag.is_none().then(|| self.types.fresh_anon_id()),
-                tag_type: None,
+                unsigned,
             };
-
-            let unsigned = self.types.is_unsigned(underlying);
 
             // A forward reference to the tag made an incomplete enum; the
             // definition completes that same type, as a struct's does.
             if let Some(redefined) = tag.and_then(|t| self.reused_tag(t, tag_pos, TypeKind::Enum)) {
-                return Ok(self.types.get(redefined).clone());
+                return Ok(redefined);
             }
             if let Some(existing) = tag.and_then(|t| self.symbols.lookup_tag_in_current_scope(t)) {
                 let existing_typ = existing.typ;
-                let forward = self.types.get(existing_typ);
-                if forward.kind == TypeKind::Enum
-                    && forward.composite.as_ref().is_some_and(|c| !c.is_complete)
+                if self.types.kind(existing_typ) == TypeKind::Enum
+                    && !self.types.is_composite_complete(existing_typ)
                 {
-                    self.types.complete_enum(existing_typ, composite, unsigned);
+                    self.types.complete_enum(existing_typ, enum_def);
                     self.tag_defined_at(tag, tag_pos);
-                    return Ok(self.types.get(existing_typ).clone());
+                    return Ok(existing_typ);
                 }
             }
 
             self.warn_tag_in_parameter_list("enum", tag);
-            let mut enum_type = Type::enum_type(composite);
-            // C17 6.7.2.2p4: the enumerated type shall represent every member.
-            // `enum_underlying_type` picks a type that does, but the enum's own
-            // type carried no signedness, so an *object* of it was loaded and
-            // compared as signed even where the underlying type is unsigned:
-            // `enum E { BIG = 0x80000000u }; enum E e = BIG;` read back
-            // -2147483648 and `e < 0` was true, while the constant `BIG` was
-            // correct all along.
-            if unsigned {
-                enum_type.modifiers |= TypeModifiers::UNSIGNED;
-            }
+            let enum_type_id = self.types.intern_enum(enum_def);
 
-            // Register tag if present, and answer with the interned type,
-            // which carries the tag's identity.
+            // Register tag if present.
             if let Some(tag_name) = tag {
-                let enum_type_id = self.types.intern(enum_type);
                 let sym = Symbol::tag(tag_name, enum_type_id, self.symbols.depth())
                     .declared_at(DeclaredAt::at(tag_pos, true));
                 let _ = self.symbols.declare(sym);
-                return Ok(self.types.get(enum_type_id).clone());
             }
 
-            Ok(enum_type)
+            Ok(enum_type_id)
         } else {
             // Forward reference - look up existing tag
             if let Some(tag_name) = tag {
@@ -337,14 +324,14 @@ impl Parser<'_> {
                     let existing = existing.typ;
                     self.check_tag_kind(tag_name, existing, TypeKind::Enum);
                     self.last_tag_reference = true;
-                    Ok(self.types.get(existing).clone())
+                    Ok(existing)
                 } else {
                     // Registered, so that the definition completes this
                     // same type rather than making another.
-                    let typ_id = self.types.intern(Type::incomplete_enum(tag_name));
+                    let typ_id = self.types.intern_incomplete_enum(tag_name);
                     let sym = Symbol::tag(tag_name, typ_id, self.symbols.depth());
                     let _ = self.symbols.declare(sym);
-                    Ok(self.types.get(typ_id).clone())
+                    Ok(typ_id)
                 }
             } else {
                 Err(ParseError::new(
@@ -391,12 +378,11 @@ impl Parser<'_> {
         }
         let keyword = if is_union { "union" } else { "struct" };
         self.warn_tag_in_parameter_list(keyword, Some(tag));
-        let incomplete = if is_union {
-            Type::incomplete_union(tag)
+        let typ = if is_union {
+            self.types.intern_incomplete_union(tag)
         } else {
-            Type::incomplete_struct(tag)
+            self.types.intern_incomplete_struct(tag)
         };
-        let typ = self.types.intern(incomplete);
         let _ = self
             .symbols
             .declare(Symbol::tag(tag, typ, self.symbols.depth()));
@@ -409,7 +395,7 @@ impl Parser<'_> {
         for m in members {
             if m.name != StringId::EMPTY {
                 names.push(m.name);
-            } else if m.bit_width.is_none() {
+            } else if !m.is_bitfield() {
                 if let Some(c) = self.types.composite(m.typ) {
                     names.extend(self.member_names(&c.members));
                 }
@@ -428,12 +414,7 @@ impl Parser<'_> {
         if !self.check_tag_kind(tag, existing, kind) {
             return Some(existing);
         }
-        let complete = self
-            .types
-            .get(existing)
-            .composite
-            .as_ref()
-            .is_some_and(|c| c.is_complete);
+        let complete = self.types.is_composite_complete(existing);
         if !complete {
             return None;
         }
@@ -504,7 +485,7 @@ impl Parser<'_> {
         &mut self,
         is_union: bool,
         alone: bool,
-    ) -> ParseResult<Type> {
+    ) -> ParseResult<TypeId> {
         let specifier_pos = self.current_pos();
         self.advance(); // consume 'struct' or 'union'
 
@@ -524,11 +505,12 @@ impl Parser<'_> {
 
         // Parse __attribute__ after tag name but before '{'
         let pre_pos = self.current_pos();
+        let had_pre_attrs = self.is_attribute_keyword();
         let pre_attrs = self.parse_attributes();
         // After a tag they end the specifier: `struct T __attribute__((x))`
         // names the type, and the attributes are the declaration's. A body
         // cannot follow, and gcc says so in these words.
-        if tag.is_some() && !pre_attrs.attrs.is_empty() && self.is_special(b'{') {
+        if tag.is_some() && had_pre_attrs && self.is_special(b'{') {
             return Err(ParseError::new(
                 gettext("expected identifier or '(' before '{' token"),
                 self.current_pos(),
@@ -553,7 +535,7 @@ impl Parser<'_> {
             // Take that declaration's aside, or `_Alignas(16) struct { char a;
             // } x;` aligns the member `a` and leaves `x` unaligned.
             let outer = self.take_pending_decl_attrs();
-            let members = self.parse_member_list();
+            let members = self.with_nesting_guard(specifier_pos, |p| p.parse_member_list());
             self.restore_pending_decl_attrs(outer);
             let mut members = members?;
 
@@ -626,18 +608,16 @@ impl Parser<'_> {
                 self.warn_transparent_union_ignored(specifier_pos);
             }
 
-            let composite = CompositeType {
+            let record = RecordDef {
                 tag,
                 members,
-                enum_constants: Vec::new(),
                 size,
                 align,
                 member_align,
+                user_align: struct_align,
                 is_complete: true,
                 transparent: is_transparent && is_union,
                 reverse_order,
-                anon_id: tag.is_none().then(|| self.types.fresh_anon_id()),
-                tag_type: None,
             };
 
             // Check if there's an existing forward declaration that we should complete
@@ -647,45 +627,38 @@ impl Parser<'_> {
                 TypeKind::Struct
             };
             if let Some(redefined) = tag.and_then(|t| self.reused_tag(t, tag_pos, kind)) {
-                return Ok(self.types.get(redefined).clone());
+                return Ok(redefined);
             }
             if let Some(tag_name) = tag {
                 if let Some(existing) = self.symbols.lookup_tag_in_current_scope(tag_name) {
-                    // Complete the existing forward-declared type in place
-                    // This ensures all pointers to the incomplete type now see the complete type
+                    // Complete the existing forward-declared type in place.
+                    // All pointers, typedefs, and qualified views share the
+                    // same RecordId and immediately see the completed record.
                     let existing_typ = existing.typ;
-                    let existing_type = self.types.get(existing_typ);
-                    if existing_type
-                        .composite
-                        .as_ref()
-                        .is_some_and(|c| !c.is_complete)
-                    {
-                        self.types.complete_struct(existing_typ, composite);
+                    if !self.types.is_composite_complete(existing_typ) {
+                        self.types.complete_struct(existing_typ, record);
                         self.tag_defined_at(tag, tag_pos);
-                        return Ok(self.types.get(existing_typ).clone());
+                        return Ok(existing_typ);
                     }
                 }
             }
 
             // No existing forward declaration - create new type
             self.warn_tag_in_parameter_list(if is_union { "union" } else { "struct" }, tag);
-            let struct_type = if is_union {
-                Type::union_type(composite)
+            let typ_id = if is_union {
+                self.types.intern_union(record)
             } else {
-                Type::struct_type(composite)
+                self.types.intern_struct(record)
             };
 
-            // Register tag if present, and answer with the interned type,
-            // which carries the tag's identity.
+            // Register tag if present.
             if let Some(tag_name) = tag {
-                let typ_id = self.types.intern(struct_type);
                 let sym = Symbol::tag(tag_name, typ_id, self.symbols.depth())
                     .declared_at(DeclaredAt::at(tag_pos, true));
                 let _ = self.symbols.declare(sym);
-                return Ok(self.types.get(typ_id).clone());
             }
 
-            Ok(struct_type)
+            Ok(typ_id)
         } else {
             // A reference, not a definition: the type already exists, so
             // what is written after its tag is the declaration's, as after
@@ -723,22 +696,21 @@ impl Parser<'_> {
                         order,
                         pos: specifier_pos,
                     });
-                    Ok(self.types.get(existing).clone())
+                    Ok(existing)
                 } else {
                     // Create new incomplete type and register it in symbol table
                     // This ensures that when the type is completed later, we can update
-                    // this same TypeId rather than creating a new one
+                    // this same RecordId rather than creating a new one.
                     let keyword = if is_union { "union" } else { "struct" };
                     self.warn_tag_in_parameter_list(keyword, Some(tag_name));
-                    let incomplete_type = if is_union {
-                        Type::incomplete_union(tag_name)
+                    let typ_id = if is_union {
+                        self.types.intern_incomplete_union(tag_name)
                     } else {
-                        Type::incomplete_struct(tag_name)
+                        self.types.intern_incomplete_struct(tag_name)
                     };
-                    let typ_id = self.types.intern(incomplete_type);
                     let sym = Symbol::tag(tag_name, typ_id, self.symbols.depth());
                     let _ = self.symbols.declare(sym);
-                    Ok(self.types.get(typ_id).clone())
+                    Ok(typ_id)
                 }
             } else {
                 Err(ParseError::new(
@@ -791,10 +763,11 @@ impl Parser<'_> {
             });
             let member_base_type = &member_specs.ty;
             let is_struct_or_union =
-                matches!(member_base_type.kind, TypeKind::Struct | TypeKind::Union);
-            // For struct/union types with tags, use the existing TypeId from symbol table
-            // to ensure forward-declared types are properly linked
-            let member_base_type_id = self.intern_type_with_tag(member_base_type);
+                matches!(member_base_type.kind(), TypeKind::Struct | TypeKind::Union);
+            let member_base_type_id = match member_specs.id {
+                Some(id) => id,
+                None => self.types.intern(member_base_type.clone()),
+            };
 
             // Skip any __attribute__ after type specifier (before member name)
             self.skip_extensions();
@@ -816,12 +789,7 @@ impl Parser<'_> {
                 // anonymous member either (6.7.2.1p13 asks for a
                 // struct-or-union-specifier): `T;` declares nothing, and
                 // taking it as a member changed the layout gcc gives.
-                let tagged = self
-                    .types
-                    .get(member_base_type_id)
-                    .composite
-                    .as_ref()
-                    .is_some_and(|c| c.tag.is_some());
+                let tagged = self.types.tag_name(member_base_type_id).is_some();
                 if tagged || !spelled_tag {
                     diag::pedwarn_default(
                         self.current_pos(),
@@ -846,9 +814,7 @@ impl Parser<'_> {
                     name: StringId::EMPTY,
                     typ: member_base_type_id,
                     offset: ByteSize::ZERO,
-                    bit_offset: None,
-                    bit_width: None,
-                    access_bytes: None,
+                    bitfield: None,
                     // gcc takes an alignment written here and ignores
                     // `packed`, silently: the anonymous member keeps its
                     // type's alignment.
@@ -881,9 +847,7 @@ impl Parser<'_> {
                         name: StringId::EMPTY,
                         typ,
                         offset: ByteSize::ZERO,
-                        bit_offset: None,
-                        bit_width: Some(width),
-                        access_bytes: None,
+                        bitfield: Some(BitfieldPlacement::new(width)),
                         align,
                     });
 
@@ -901,8 +865,10 @@ impl Parser<'_> {
                     typ,
                     vla,
                     pos: member_pos,
+                    params,
                     ..
                 } = self.parse_declarator(member_base_type_id, DeclaratorContext::Declaration)?;
+                self.reject_identifier_list(params.as_ref());
                 self.reject_address_space(typ, "structure field", name, member_pos);
 
                 // C99 6.7.5.2: VLAs cannot be members of structures or unions
@@ -992,9 +958,7 @@ impl Parser<'_> {
                     name,
                     typ,
                     offset: ByteSize::ZERO, // Computed later
-                    bit_offset: None,
-                    bit_width,
-                    access_bytes: None,
+                    bitfield: bit_width.map(BitfieldPlacement::new),
                     align: member_align,
                 });
 
@@ -1063,7 +1027,7 @@ impl Parser<'_> {
         self.reject_alignas_in("a bit-field");
         let expr = self.parse_conditional_expr()?;
         match self.eval_const_expr(&expr) {
-            Some(val) if val >= 0 => Ok(val as u32),
+            Some(val) if val >= 0 => Ok(u32::try_from(val).unwrap_or(u32::MAX)),
             Some(_) => Err(ParseError::new(
                 "bitfield width must be non-negative",
                 self.current_pos(),
@@ -1088,16 +1052,16 @@ impl Parser<'_> {
     /// packing is applied there.
     fn check_wide_bitfields_have_a_carrier(&self, members: &[StructMember]) {
         for m in members {
-            let Some(width) = m.bit_width else { continue };
+            let Some(bf) = m.bitfield else { continue };
             // An unnamed field is never accessed, so needs no carrier: on an
             // ABI where it is padding its span is only the bytes it touches.
-            if width <= 64 || m.access_bytes == Some(16) || m.is_unnamed_bitfield() {
+            if bf.bit_width <= 64 || bf.access_bytes == 16 || m.is_unnamed_bitfield() {
                 continue;
             }
             diag::error_args(
                 self.current_pos(),
                 "bit-field of width {0} needs an unpacked 16-byte storage unit",
-                &[&width.to_string()],
+                &[&bf.bit_width.to_string()],
             );
         }
     }
@@ -1196,24 +1160,29 @@ impl Parser<'_> {
     fn in_written_storage_order(&mut self, typ: TypeId, order: ByteOrder) -> Type {
         let mut variant = self.types.get(typ).clone();
         let reverse = order != self.types.target().byte_order();
-        let Some(composite) = variant.composite.as_deref_mut() else {
+        let Some(mut record) = self.types.composite(typ).cloned() else {
             return variant;
         };
-        let mut changed = composite.reverse_order != reverse;
-        composite.reverse_order = reverse;
-        for member in &mut composite.members {
-            let typ = if reverse {
+        let mut changed = record.reverse_order != reverse;
+        record.reverse_order = reverse;
+        for member in &mut record.members {
+            let m_typ = if reverse {
                 self.types.in_reverse_storage(member.typ)
             } else {
                 self.types.in_native_storage(member.typ)
             };
-            changed |= typ != member.typ;
-            member.typ = typ;
+            changed |= m_typ != member.typ;
+            member.typ = m_typ;
         }
         if changed {
-            // A type of its own, not a copy of the tag's: interning a copy
-            // answers with the tag's `TypeId`, which has the other order.
-            composite.tag_type = None;
+            // Allocate a distinct RecordDef so this storage-order variant has
+            // its own identity and does not collide with the original tag.
+            let new_rid = self.types.alloc_record(record);
+            variant.data = match variant.data {
+                crate::types::TypeData::Struct(_) => crate::types::TypeData::Struct(new_rid),
+                crate::types::TypeData::Union(_) => crate::types::TypeData::Union(new_rid),
+                other => other,
+            };
         }
         variant
     }

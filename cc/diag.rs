@@ -424,6 +424,7 @@ pub fn stream_prev(id: u32) -> Option<u32> {
 
 pub fn clear_streams() {
     STREAMS.with(|s| s.borrow_mut().clear());
+    PRAGMA_DIAG_EVENTS.with_borrow_mut(|events| events.clear());
 }
 
 /// Get all stream names (for DWARF .file directives)
@@ -520,6 +521,131 @@ thread_local! {
     /// diagnostic twice; `None` outside it.
     static GIVEN: RefCell<Option<std::collections::HashSet<DiagKey>>> =
         const { RefCell::new(None) };
+
+    /// Location-scoped `#pragma GCC diagnostic` actions recorded in the
+    /// current translation unit, paired with their root-to-leaf inclusion
+    /// path so any diagnostic's `Position` resolves its active pragma state.
+    static PRAGMA_DIAG_EVENTS: RefCell<Vec<PragmaDiagEvent>> = const { RefCell::new(Vec::new()) };
+}
+
+type InclusionPath = Vec<(u8, u32, u32, u16)>;
+type PragmaDiagEvent = (InclusionPath, DiagPragmaKind);
+
+/// An action recorded from `#pragma GCC diagnostic`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DiagPragmaKind {
+    Push,
+    Pop,
+    Ignored(String),
+    Warning(String),
+    Error(String),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PragmaSeverity {
+    Ignored,
+    Warning,
+    Error,
+}
+
+/// Build the root-to-leaf inclusion path of `pos` (`[(rank, stream, line, col), ...]`),
+/// which gives a total translation-unit source order across `#include` streams.
+/// Root streams from `<command-line>` (used by `-include`/`-imacros`) sort at
+/// rank 0 ahead of the main translation unit (rank 1) so pragmas inside
+/// `-include` headers apply to the main file.
+fn inclusion_path(pos: Position) -> InclusionPath {
+    STREAMS.with(|s| {
+        let streams = s.borrow();
+        let mut path = Vec::with_capacity(4);
+        let mut cur = pos;
+        let mut guard = 0usize;
+        loop {
+            let stream = streams.get(cur.stream);
+            let rank = match stream {
+                Some(st) if st.include_pos.is_none() && st.name == "<command-line>" => 0,
+                _ => 1,
+            };
+            path.push((rank, cur.stream, cur.line, cur.col));
+            guard += 1;
+            if guard > 256 {
+                break;
+            }
+            match stream.and_then(|st| st.include_pos) {
+                Some(inc) => cur = inc,
+                None => break,
+            }
+        }
+        path.reverse();
+        path
+    })
+}
+
+/// Record a `#pragma GCC diagnostic` directive at `pos` for location-scoped
+/// warning severity resolution in the current translation unit.
+pub fn record_diagnostic_pragma(pos: Position, kind: DiagPragmaKind) {
+    let path = inclusion_path(pos);
+    PRAGMA_DIAG_EVENTS.with_borrow_mut(|events| events.push((path, kind)));
+}
+
+/// Normalize a `-W<option>` spelling from `#pragma GCC diagnostic` to the
+/// internal warning group key used by `diag::group_warning`.
+fn normalize_pragma_group(option: &str) -> String {
+    let name = option.strip_prefix("-W").unwrap_or(option);
+    let group = warn_options::werror_group(name);
+    if group == "format=" {
+        "format".to_string()
+    } else {
+        group.to_string()
+    }
+}
+
+/// Resolve the active `#pragma GCC diagnostic` override for `group` at `pos`,
+/// if any pragma applies at that location.
+fn pragma_severity_at(group: &str, pos: Position) -> Option<PragmaSeverity> {
+    PRAGMA_DIAG_EVENTS.with_borrow(|events| {
+        if events.is_empty() {
+            return None;
+        }
+        let target = inclusion_path(pos);
+        let mut stack: Vec<std::collections::HashMap<String, PragmaSeverity>> = Vec::new();
+        let mut cur: std::collections::HashMap<String, PragmaSeverity> =
+            std::collections::HashMap::new();
+        for (event_path, kind) in events {
+            if *event_path > target {
+                continue;
+            }
+            match kind {
+                DiagPragmaKind::Push => stack.push(cur.clone()),
+                DiagPragmaKind::Pop => cur = stack.pop().unwrap_or_default(),
+                DiagPragmaKind::Ignored(opt) => {
+                    let key = normalize_pragma_group(opt);
+                    apply_pragma_override(&mut cur, &key, PragmaSeverity::Ignored);
+                }
+                DiagPragmaKind::Warning(opt) => {
+                    let key = normalize_pragma_group(opt);
+                    apply_pragma_override(&mut cur, &key, PragmaSeverity::Warning);
+                }
+                DiagPragmaKind::Error(opt) => {
+                    let key = normalize_pragma_group(opt);
+                    apply_pragma_override(&mut cur, &key, PragmaSeverity::Error);
+                }
+            }
+        }
+        cur.get(group).copied()
+    })
+}
+
+fn apply_pragma_override(
+    cur: &mut std::collections::HashMap<String, PragmaSeverity>,
+    key: &str,
+    sev: PragmaSeverity,
+) {
+    cur.insert(key.to_string(), sev);
+    for &(group, enablers) in OFF_BY_DEFAULT {
+        if enablers.contains(&key) {
+            cur.insert(group.to_string(), sev);
+        }
+    }
 }
 
 /// What makes two diagnostics the same one: severity, place and text.
@@ -718,12 +844,26 @@ pub fn warning_group_enabled(name: &str) -> bool {
 }
 
 /// Report a warning in the group `name` -- the one `-Wno-<name>` turns off
-/// and `-Werror=<name>` makes an error -- unless the group is off.
+/// and `-Werror=<name>` makes an error -- unless the group is off or
+/// overridden by `#pragma GCC diagnostic` at `pos`.
 pub fn group_warning(name: &str, pos: Position, msg: &str) {
-    if warning_group_enabled(name) {
-        give_warning(Some(name), pos, msg);
-    } else {
-        LAST_SHOWN.set(false);
+    match pragma_severity_at(name, pos) {
+        Some(PragmaSeverity::Ignored) => {
+            LAST_SHOWN.set(false);
+        }
+        Some(PragmaSeverity::Warning) => {
+            give_warning_with_promotion(Some(name), pos, msg, Some(false));
+        }
+        Some(PragmaSeverity::Error) => {
+            give_warning_with_promotion(Some(name), pos, msg, Some(true));
+        }
+        None => {
+            if warning_group_enabled(name) {
+                give_warning(Some(name), pos, msg);
+            } else {
+                LAST_SHOWN.set(false);
+            }
+        }
     }
 }
 
@@ -1013,12 +1153,25 @@ pub fn finish_unit() {
 
 /// Report a constraint violation gcc diagnoses only under `-pedantic`: nothing
 /// by default, a warning under `-pedantic` or `-Wpedantic`, an error under
-/// `-pedantic-errors`.
+/// `-pedantic-errors`, subject to `#pragma GCC diagnostic` at `pos`.
 pub fn pedwarn(pos: Position, msg: &str) {
-    if PEDANTIC.get().enabled {
-        give_pedwarn(Some("pedantic"), pos, msg);
-    } else {
-        LAST_SHOWN.set(false);
+    match pragma_severity_at("pedantic", pos) {
+        Some(PragmaSeverity::Ignored) => {
+            LAST_SHOWN.set(false);
+        }
+        Some(PragmaSeverity::Warning) => {
+            give_warning_with_promotion(Some("pedantic"), pos, msg, Some(false));
+        }
+        Some(PragmaSeverity::Error) => {
+            give_warning_with_promotion(Some("pedantic"), pos, msg, Some(true));
+        }
+        None => {
+            if PEDANTIC.get().enabled {
+                give_pedwarn(Some("pedantic"), pos, msg);
+            } else {
+                LAST_SHOWN.set(false);
+            }
+        }
     }
 }
 
@@ -1052,12 +1205,25 @@ pub fn pedwarn_default_args(pos: Position, template: &str, args: &[&str]) {
 
 /// [`pedwarn_default`] for a pedwarn in the warning group `name`: off under
 /// `-Wno-<name>`, and an error under `-Werror=<name>` as well as under
-/// `-pedantic-errors`.
+/// `-pedantic-errors`, subject to `#pragma GCC diagnostic` at `pos`.
 pub fn group_pedwarn_default(name: &str, pos: Position, msg: &str) {
-    if warning_group_enabled(name) {
-        give_pedwarn(Some(name), pos, msg);
-    } else {
-        LAST_SHOWN.set(false);
+    match pragma_severity_at(name, pos) {
+        Some(PragmaSeverity::Ignored) => {
+            LAST_SHOWN.set(false);
+        }
+        Some(PragmaSeverity::Warning) => {
+            give_warning_with_promotion(Some(name), pos, msg, Some(false));
+        }
+        Some(PragmaSeverity::Error) => {
+            give_warning_with_promotion(Some(name), pos, msg, Some(true));
+        }
+        None => {
+            if warning_group_enabled(name) {
+                give_pedwarn(Some(name), pos, msg);
+            } else {
+                LAST_SHOWN.set(false);
+            }
+        }
     }
 }
 
@@ -1092,11 +1258,24 @@ fn hidden(pos: Position) -> bool {
 /// makes of it, tagged `[-Werror=<group>]`, or `[-Werror]` for a warning
 /// with no name. A warning that is not shown is not promoted either.
 fn give_warning(group: Option<&str>, pos: Position, msg: &str) {
+    give_warning_with_promotion(group, pos, msg, None);
+}
+
+fn give_warning_with_promotion(
+    group: Option<&str>,
+    pos: Position,
+    msg: &str,
+    pragma_promote: Option<bool>,
+) {
     if QUIET.get() > 0 {
         LAST_SHOWN.set(false);
         return;
     }
-    if hidden(pos) || !WERROR.with_borrow(|w| w.promotes(group)) {
+    let promote = match pragma_promote {
+        Some(v) => v,
+        None => WERROR.with_borrow(|w| w.promotes(group)),
+    };
+    if hidden(pos) || !promote {
         do_diag(
             DiagLevel::Warning,
             pos,

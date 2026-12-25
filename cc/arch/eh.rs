@@ -286,7 +286,10 @@ impl<I: LirInst + EmitAsm> CodeGenBase<I> {
     /// each object defines and the linker keeps one of.
     fn emit_personality_ref(&mut self) {
         let sym = Symbol::global(PERSONALITY_REF);
-        self.push_directive(Directive::Visibility(sym.clone(), "hidden".into()));
+        self.push_directive(Directive::Visibility(
+            sym.clone(),
+            crate::token::preprocess::SymbolVisibility::Hidden,
+        ));
         self.push_directive(Directive::Weak(
             sym.clone(),
             super::lir::WeakKind::Definition,

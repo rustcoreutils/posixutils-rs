@@ -116,3 +116,54 @@ int main(void) {
         0
     );
 }
+
+/// Pinned outputs (`"=a"`, `"=d"`, `"+a"`, `"+d"`, and `asm goto` `"=a"`)
+/// that remain live across a subsequent call or division must not stay
+/// homed in caller-saved / div-clobbered registers.
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn asm_pinned_outputs_survive_calls_and_divisions() {
+    let src = r#"
+__attribute__((noinline)) unsigned long clobber_call(unsigned long x) {
+    return x * 3 + 5;
+}
+
+__attribute__((noinline)) unsigned long rdtsc_across_call(void) {
+    unsigned int lo, hi;
+    __asm__("movl $7, %%eax; movl $9, %%edx" : "=a"(lo), "=d"(hi));
+    (void)clobber_call(1);
+    return ((unsigned long)hi << 32) | lo;
+}
+
+__attribute__((noinline)) unsigned long mul_rw_across_call(unsigned long a, unsigned long b) {
+    unsigned long lo = a, hi = b;
+    __asm__("mulq %%rdx" : "+a"(lo), "+d"(hi) : : "cc");
+    unsigned long t = clobber_call(a);
+    return lo + hi + t;
+}
+
+__attribute__((noinline)) unsigned long asm_goto_pin_across_div(
+    unsigned long a, unsigned long b, int take_jump)
+{
+    unsigned long lo;
+    if (take_jump) {
+        __asm__ goto("movq $1100, %%rax; jmp %l[lab]" : "=a"(lo) : : : lab);
+        return 0;
+    } else {
+        __asm__ goto("movq $2000, %%rax" : "=a"(lo) : : : lab);
+    }
+lab:;
+    unsigned long q = a / b;
+    return lo + q;
+}
+
+int main(void) {
+    if (rdtsc_across_call() != ((9UL << 32) | 7UL)) return 1;
+    if (mul_rw_across_call(3, 5) != (15UL + 0UL + 14UL)) return 2;
+    if (asm_goto_pin_across_div(28, 2, 1) != 1114UL) return 3;
+    if (asm_goto_pin_across_div(28, 4, 0) != 2007UL) return 4;
+    return 0;
+}
+"#;
+    assert_eq!(compile_and_run("asm_pinned_call_div", src, &[]), 0);
+}

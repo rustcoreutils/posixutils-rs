@@ -193,75 +193,122 @@ struct CopyInfo {
 /// Sequentialize parallel copies to handle the "lost copy" problem.
 ///
 /// A block's phi copies are parallel: overwriting a target that another
-/// pending copy still reads as a source destroys that value. So a copy whose
-/// target no other pending copy reads is emitted first, and a cycle -- where
-/// no such copy exists -- is broken by saving one source to a temp and
-/// redirecting its readers. (Sreedhar et al., "Translating Out of SSA".)
+/// pending copy still reads as a source destroys that value. A copy whose
+/// target no other pending copy currently reads is ready to emit; emitting it
+/// decrements the use-count of its source and may unblock the copy writing
+/// that source. When the ready queue empties while unemitted copies remain,
+/// every remaining copy's target is still read by some other unemitted copy
+/// (a cycle); saving that target into a fresh temporary and redirecting all
+/// unemitted readers to the temporary immediately unblocks its writer.
+///
+/// Runs in O(N) time and space (Boissinot et al. / Sreedhar et al.).
 fn sequentialize_copies(copies: &[CopyInfo], func: &mut Function) -> Vec<CopyInfo> {
-    use std::collections::HashSet;
+    use std::collections::{HashMap, VecDeque};
 
-    if copies.is_empty() {
+    // Self-copies (`x <- x`) are no-ops in a parallel copy set.
+    let mut pending: Vec<CopyInfo> = copies
+        .iter()
+        .filter(|c| c.target != c.source)
+        .cloned()
+        .collect();
+    if pending.is_empty() {
         return Vec::new();
     }
 
-    // If no overlapping targets/sources, return copies as-is
-    let targets: HashSet<_> = copies.iter().map(|c| c.target).collect();
-    let sources: HashSet<_> = copies.iter().map(|c| c.source).collect();
-    let overlap: HashSet<_> = targets.intersection(&sources).copied().collect();
+    let n = pending.len();
+    let mut use_count: HashMap<crate::ir::PseudoId, usize> = HashMap::with_capacity(n);
+    let mut readers: HashMap<crate::ir::PseudoId, Vec<usize>> = HashMap::with_capacity(n);
+    let mut writers: HashMap<crate::ir::PseudoId, Vec<usize>> = HashMap::with_capacity(n);
 
-    if overlap.is_empty() {
-        return copies.to_vec();
+    for (idx, copy) in pending.iter().enumerate() {
+        *use_count.entry(copy.source).or_insert(0) += 1;
+        readers.entry(copy.source).or_default().push(idx);
+        writers.entry(copy.target).or_default().push(idx);
     }
 
-    // There are overlapping targets and sources - need to sequentialize
-    let mut result = Vec::with_capacity(copies.len() + 1); // +1 for possible temp
-    let mut pending: Vec<CopyInfo> = copies.to_vec();
+    let mut ready: VecDeque<usize> = VecDeque::with_capacity(n);
+    for (idx, copy) in pending.iter().enumerate() {
+        if use_count.get(&copy.target).copied().unwrap_or(0) == 0 {
+            ready.push_back(idx);
+        }
+    }
 
-    // Keep processing until all copies are emitted
-    while !pending.is_empty() {
-        // Find a "free" copy: its TARGET is not used as SOURCE by any OTHER pending copy
-        // This means we can safely overwrite the target without destroying a value someone needs
-        let free_idx = pending.iter().enumerate().position(|(idx, copy)| {
-            !pending
-                .iter()
-                .enumerate()
-                .any(|(other_idx, other)| other_idx != idx && other.source == copy.target)
-        });
+    let mut emitted = vec![false; n];
+    let mut remaining = n;
+    let mut scan = 0usize;
+    let mut result = Vec::with_capacity(n + 1);
 
-        if let Some(idx) = free_idx {
-            // Safe to emit this copy - its target isn't needed by anyone else
-            let copy = pending.remove(idx);
+    while remaining > 0 {
+        if let Some(idx) = ready.pop_front() {
+            if emitted[idx] {
+                continue;
+            }
+            emitted[idx] = true;
+            remaining -= 1;
+
+            let copy = pending[idx].clone();
+            let src = copy.source;
             result.push(copy);
-        } else {
-            // All remaining copies form cycles - break with a temporary
-            // Every target is used as a source by someone else
-            //
-            // Pick any copy and save its SOURCE to a temp, then update all copies
-            // that use this source to use the temp instead.
-            let copy = &pending[0];
-            let original_source = copy.source;
-            let copy_size = copy.size;
-            let copy_typ = copy.typ;
 
-            // Create a temporary pseudo to hold the original source value
-            let temp_id = func.create_reg_pseudo();
-
-            // Emit: temp = copy source (save the source before it gets overwritten)
-            result.push(CopyInfo {
-                target: temp_id,
-                source: original_source,
-                size: copy_size,
-                typ: copy_typ,
-            });
-
-            // Update ALL pending copies that use this source to use temp instead
-            for other in &mut pending {
-                if other.source == original_source {
-                    other.source = temp_id;
+            if let Some(count) = use_count.get_mut(&src) {
+                *count -= 1;
+                if *count == 0 {
+                    if let Some(ws) = writers.get(&src) {
+                        for &w in ws {
+                            if !emitted[w] {
+                                ready.push_back(w);
+                            }
+                        }
+                    }
                 }
             }
-            // Note: don't remove any copy yet - they'll be emitted in subsequent iterations
-            // Now at least one copy should be "free" because we broke a dependency
+        } else {
+            // Every remaining copy's target is still read by some other
+            // unemitted copy. Advance the cursor to the next unemitted copy
+            // and save its target into a fresh temporary so it can be
+            // overwritten safely.
+            while emitted[scan] {
+                scan += 1;
+            }
+            let saved = pending[scan].target;
+            let temp_id = func.create_reg_pseudo();
+
+            // Prefer the size/type of an active reader of `saved` (which in
+            // valid SSA matches `pending[scan]`).
+            let active_readers = readers.remove(&saved).unwrap_or_default();
+            let (temp_size, temp_typ) = active_readers
+                .iter()
+                .find(|&&r| !emitted[r] && pending[r].source == saved)
+                .map(|&r| (pending[r].size, pending[r].typ))
+                .unwrap_or((pending[scan].size, pending[scan].typ));
+
+            result.push(CopyInfo {
+                target: temp_id,
+                source: saved,
+                size: temp_size,
+                typ: temp_typ,
+            });
+
+            let mut moved = 0usize;
+            for r in active_readers {
+                if !emitted[r] && pending[r].source == saved {
+                    pending[r].source = temp_id;
+                    readers.entry(temp_id).or_default().push(r);
+                    moved += 1;
+                }
+            }
+            if moved > 0 {
+                *use_count.entry(temp_id).or_insert(0) += moved;
+            }
+            use_count.insert(saved, 0);
+
+            if let Some(ws) = writers.get(&saved) {
+                for &w in ws {
+                    if !emitted[w] {
+                        ready.push_back(w);
+                    }
+                }
+            }
         }
     }
 
@@ -292,6 +339,7 @@ pub fn lower_function(func: &mut Function) {
     resolve_placeholders(func);
     func.split_critical_edges();
     eliminate_phi_nodes(func);
+    func.form = super::IrForm::Lowered;
 }
 
 /// Answer every `ConstantP` and `ObjectSize` this far down the pipeline as
@@ -1184,5 +1232,76 @@ mod tests {
                 .any(|i| i.op == Opcode::Copy && i.target == Some(PseudoId(3))),
             "split block must carry the phi copy"
         );
+    }
+
+    /// Execute a sequentialized copy list on an abstract register file and
+    /// check that every parallel target receives its original source's value.
+    fn check_parallel_copy_semantics(copies: &[CopyInfo], sequenced: &[CopyInfo]) {
+        let mut init: HashMap<crate::ir::PseudoId, u32> = HashMap::new();
+        for c in copies {
+            init.entry(c.source).or_insert(c.source.0 + 1000);
+            init.entry(c.target).or_insert(c.target.0 + 1000);
+        }
+        let mut state = init.clone();
+        for c in sequenced {
+            let val = state[&c.source];
+            state.insert(c.target, val);
+        }
+        for c in copies {
+            assert_eq!(
+                state[&c.target], init[&c.source],
+                "target {:?} did not receive original value of {:?}",
+                c.target, c.source
+            );
+        }
+    }
+
+    #[test]
+    fn sequentialize_copies_large_shift_and_cycle_is_linear() {
+        let target = crate::target::Target::host();
+        let types = crate::types::TypeTable::new(&target);
+        let int = types.int_id;
+        let mut f = Function::new("f", int);
+        let n = 4000u32;
+        f.next_pseudo = n + 10;
+
+        // 4,000-element shift register (acyclic chain): p[i] <- p[i+1]
+        let shift: Vec<CopyInfo> = (0..n)
+            .map(|i| CopyInfo {
+                target: PseudoId(i),
+                source: PseudoId(i + 1),
+                size: Bits::new(32),
+                typ: Some(int),
+            })
+            .collect();
+        let seq_shift = sequentialize_copies(&shift, &mut f);
+        assert_eq!(seq_shift.len(), n as usize);
+        check_parallel_copy_semantics(&shift, &seq_shift);
+
+        // 4,000-element cycle: p[i] <- p[(i+1) % n], plus a fan-out reader and self-copy.
+        let mut cycle: Vec<CopyInfo> = (0..n)
+            .map(|i| CopyInfo {
+                target: PseudoId(i),
+                source: PseudoId((i + 1) % n),
+                size: Bits::new(32),
+                typ: Some(int),
+            })
+            .collect();
+        cycle.push(CopyInfo {
+            target: PseudoId(n + 1),
+            source: PseudoId(0),
+            size: Bits::new(32),
+            typ: Some(int),
+        });
+        cycle.push(CopyInfo {
+            target: PseudoId(n + 2),
+            source: PseudoId(n + 2),
+            size: Bits::new(32),
+            typ: Some(int),
+        });
+        let seq_cycle = sequentialize_copies(&cycle, &mut f);
+        // n cycle copies + 1 temp to break the cycle + 1 fan-out copy (self-copy dropped).
+        assert_eq!(seq_cycle.len(), n as usize + 2);
+        check_parallel_copy_semantics(&cycle, &seq_cycle);
     }
 }

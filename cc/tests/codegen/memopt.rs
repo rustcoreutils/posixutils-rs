@@ -1312,3 +1312,84 @@ int pick(int c, int a, int b) {
     );
     assert_eq!(at_o2("cfgsimp_run", &run), 0);
 }
+
+/// A `static` function in the translation unit with a C library name is the
+/// program's own function: it must neither be folded as a builtin, nor tagged
+/// as a read-only `LibFn` overriding its real side effects, nor be selected as
+/// the target of a `printf` -> `puts` rewrite (MEM-1 / BUILTIN-3).
+#[test]
+fn memopt_static_stdlib_override_is_respected() {
+    let code = r#"
+typedef unsigned long size_t;
+extern int printf(const char *, ...);
+int g = 0;
+
+static size_t strlen(const char *s) {
+    g += 10;
+    return (size_t)(s[0]);
+}
+
+static int abs(int x) {
+    g += 1;
+    return x + 100;
+}
+
+static int puts(const char *s) {
+    (void)s;
+    g += 1000;
+    return 0;
+}
+
+__attribute__((noinline)) int check_all(const char *s, int x) {
+    g = 5;
+    size_t n = strlen(s);
+    if (g != 15) return 1;
+    if (n != (size_t)'a') return 2;
+    int a = abs(x);
+    if (g != 16) return 3;
+    if (a != x + 100) return 4;
+    if (printf("hi\n") < 0) return 5;
+    /* printf("hi\n") must NOT have folded into our static puts(). */
+    if (g != 16) return 6;
+    /* Keep static puts referenced so it is emitted too. */
+    if (x == 9999) puts("never");
+    return 0;
+}
+
+int main(void) {
+    return check_all("abc", -3);
+}
+"#;
+    assert_eq!(at_o2("memopt_static_stdlib_o2", code), 0);
+    assert_eq!(at_o2_no_inline("memopt_static_stdlib_ni", code), 0);
+}
+
+/// A `static` helper whose only callers are eliminated during per-function
+/// optimization (not just pre-inlining) must be swept before codegen so its
+/// references to unlinked symbols do not break the link (MEM-2).
+#[test]
+fn memopt_dead_static_after_opt_is_swept() {
+    let code = r#"
+extern int not_defined_anywhere(int);
+static const int enabled = 0;
+static int has_feature(void) { return 0; }
+static __attribute__((noinline)) int helper(int x) {
+    return not_defined_anywhere(x) + 1;
+}
+
+int main(int argc, char **argv) {
+    (void)argv;
+    int r = argc;
+    if (has_feature()) r += helper(argc);
+    if (enabled) r += helper(argc + 1);
+    int z = argc - argc;
+    if (z) r += helper(argc + 2);
+    return r == argc ? 0 : 1;
+}
+"#;
+    assert_eq!(at_o2("memopt_dead_static_o2", code), 0);
+    assert_eq!(
+        crate::common::compile_and_run("memopt_dead_static_o1", code, &["-O1".to_string()]),
+        0
+    );
+}

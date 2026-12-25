@@ -12,8 +12,8 @@
 use crate::abi::CallingConv;
 use crate::float::{ComplexRoutineFormat, FpFormat};
 use crate::strings::{StringId, StringTable as IdentTable};
-use crate::target::{Arch, CharSignedness, IntType, Os, Target};
-use crate::units::{Align, Bits, ByteSize};
+use crate::target::{Arch, CharSignedness, IntType, Target};
+use crate::units::{Align, Bits, ByteSize, ElemCount};
 use std::collections::HashMap;
 use std::fmt;
 
@@ -36,6 +36,52 @@ impl TypeId {
 
 // Composite Type Components
 
+/// Bit-field placement within a struct/union member's access span.
+///
+/// The access span begins at the enclosing [`StructMember::offset`] and is
+/// `access_bytes` bytes wide. The field occupies bits
+/// `[bit_offset, bit_offset + bit_width)` of that span, and two invariants
+/// hold after layout: `bit_offset + bit_width <= access_bytes * 8`, and
+/// `offset + access_bytes <= sizeof(the enclosing aggregate)`.
+///
+/// Unpacked, the span is the naturally-aligned `sizeof(T)` window the field
+/// provably sits inside and `offset` is that window's base. Packed, it is
+/// exactly the bytes the field's own bits touch, `offset` is the first of
+/// them and `bit_offset < 8` -- a span that need not be a power of two, and
+/// need not be aligned.
+///
+/// Before layout, or for a zero-width alignment bit-field (`int : 0;`),
+/// `bit_offset` and `access_bytes` are 0.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BitfieldPlacement {
+    /// Bit offset within the access span (0 = LSB).
+    pub bit_offset: u32,
+    /// Bit width of the field (0 for a zero-width alignment bit-field).
+    pub bit_width: u32,
+    /// Length of the access span in bytes (0 before layout or for zero-width).
+    pub access_bytes: u32,
+}
+
+impl BitfieldPlacement {
+    /// Unlaid-out bit-field declaration of width `bit_width` (input to layout).
+    pub const fn new(bit_width: u32) -> Self {
+        Self {
+            bit_offset: 0,
+            bit_width,
+            access_bytes: 0,
+        }
+    }
+
+    /// Laid-out bit-field placement within its access span.
+    pub const fn placed(bit_offset: u32, bit_width: u32, access_bytes: u32) -> Self {
+        Self {
+            bit_offset,
+            bit_width,
+            access_bytes,
+        }
+    }
+}
+
 /// A struct/union member
 #[derive(Debug, Clone, PartialEq)]
 pub struct StructMember {
@@ -43,25 +89,10 @@ pub struct StructMember {
     pub name: StringId,
     /// Member type (interned TypeId)
     pub typ: TypeId,
-    /// Byte offset within struct (0 for unions, offset of storage unit for bitfields)
+    /// Byte offset within struct (0 for unions, offset of access span for bitfields)
     pub offset: ByteSize,
-    /// For a bit-field: bit offset within its access span (0 = LSB)
-    pub bit_offset: Option<u32>,
-    /// For bitfields: bit width
-    pub bit_width: Option<u32>,
-    /// For a bit-field: how many bytes of the **access span** beginning at
-    /// `offset` the field is read and written through. The field occupies bits
-    /// `[bit_offset, bit_offset + bit_width)` of that span, and two invariants
-    /// hold: `bit_offset + bit_width <= access_bytes * 8`, and
-    /// `offset + access_bytes <= sizeof(the enclosing aggregate)`.
-    ///
-    /// Unpacked, the span is the naturally-aligned `sizeof(T)` window the field
-    /// provably sits inside and `offset` is that window's base. Packed, it is
-    /// exactly the bytes the field's own bits touch, `offset` is the first of
-    /// them and `bit_offset < 8` -- a span that need not be a power of two, and
-    /// need not be aligned. The name was `storage_unit_size`, which was only
-    /// ever true of the unpacked case.
-    pub access_bytes: Option<u32>,
+    /// Bit-field width and (after layout) placement within the access span.
+    pub bitfield: Option<BitfieldPlacement>,
     /// What the member's own declaration says about its alignment. See
     /// [`TypeTable::member_alignment`] for how it combines with the type's.
     pub align: MemberAlign,
@@ -102,8 +133,8 @@ impl MemberAlign {
 }
 
 /// Where a bit-field lies: the access span its bits are read and written
-/// through, and the bits within it. See [`StructMember::access_bytes`] for
-/// the span's contract.
+/// through, and the bits within it. See [`BitfieldPlacement`] for the span's
+/// contract.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Bitfield {
     /// Byte offset of the access span from the base of the object.
@@ -117,26 +148,10 @@ pub struct Bitfield {
 }
 
 impl Bitfield {
-    /// The placement the three member fields describe, when they describe
-    /// one: a bit-field of non-zero width.
-    pub fn from_parts(
-        offset: ByteSize,
-        bit_offset: Option<u32>,
-        bit_width: Option<u32>,
-        access_bytes: Option<u32>,
-    ) -> Option<Bitfield> {
-        Some(Bitfield {
-            offset,
-            bit_offset: bit_offset?,
-            bit_width: bit_width.filter(|&w| w > 0)?,
-            access_bytes: access_bytes?,
-        })
-    }
-
     /// The bytes the field's own bits occupy, from the object's base --
     /// narrower than the access span, which covers bytes other members own:
     /// what decides whether two initializers describe overlapping storage.
-    pub fn own_bytes(&self) -> std::ops::Range<usize> {
+    pub fn own_bytes(&self) -> std::ops::Range<u64> {
         own_bit_bytes(self.offset, self.bit_offset, self.bit_width)
     }
 }
@@ -150,9 +165,8 @@ fn align_bits(align: Align) -> u128 {
 ///
 /// Every array type is refused past [`TypeTable::max_object_bytes`] before it
 /// is made, so a size that overflows a `u64` is an internal compiler error.
-fn array_bytes(elem: ByteSize, count: usize) -> ByteSize {
-    let count = count as u64;
-    match elem.checked_mul(count) {
+fn array_bytes(elem: ByteSize, count: ElemCount) -> ByteSize {
+    match elem.checked_mul(count.get()) {
         Some(size) => size,
         None => panic!(
             "internal compiler error: an array of {count} elements of {elem} bytes each \
@@ -164,22 +178,35 @@ fn array_bytes(elem: ByteSize, count: usize) -> ByteSize {
 /// The bytes bits `[bit_offset, bit_offset + bit_width)` of the span at
 /// `offset` occupy: at least one, so that a zero-width field still names a
 /// place.
-pub fn own_bit_bytes(offset: ByteSize, bit_offset: u32, bit_width: u32) -> std::ops::Range<usize> {
-    let offset = offset.to_usize();
-    let start = offset + (bit_offset / 8) as usize;
-    let end = offset + (bit_offset + bit_width).div_ceil(8) as usize;
+pub fn own_bit_bytes(offset: ByteSize, bit_offset: u32, bit_width: u32) -> std::ops::Range<u64> {
+    let offset = offset.get();
+    let start = offset + u64::from(bit_offset / 8);
+    let end = offset + u64::from((bit_offset + bit_width).div_ceil(8));
     start..end.max(start + 1)
 }
 
 impl StructMember {
-    /// This member's placement, if it is a bit-field of non-zero width.
+    /// This member's laid-out placement, if it is a bit-field of non-zero width.
     pub fn bitfield(&self) -> Option<Bitfield> {
-        Bitfield::from_parts(
-            self.offset,
-            self.bit_offset,
-            self.bit_width,
-            self.access_bytes,
-        )
+        let bf = self
+            .bitfield
+            .filter(|bf| bf.bit_width > 0 && bf.access_bytes > 0)?;
+        Some(Bitfield {
+            offset: self.offset,
+            bit_offset: bf.bit_offset,
+            bit_width: bf.bit_width,
+            access_bytes: bf.access_bytes,
+        })
+    }
+
+    /// The declared bit width of this member, if it is a bit-field (including 0).
+    pub fn bit_width(&self) -> Option<u32> {
+        self.bitfield.map(|bf| bf.bit_width)
+    }
+
+    /// Whether this member is a bit-field (zero-width or not).
+    pub fn is_bitfield(&self) -> bool {
+        self.bitfield.is_some()
     }
 
     /// Does an initializer reach this member?
@@ -195,7 +222,7 @@ impl StructMember {
     /// An unnamed bit-field, zero-width or not: padding that lays out the
     /// members around it (C17 6.7.2.1p12).
     pub fn is_unnamed_bitfield(&self) -> bool {
-        self.name == StringId::EMPTY && self.bit_width.is_some()
+        self.name == StringId::EMPTY && self.bitfield.is_some()
     }
 }
 
@@ -206,14 +233,9 @@ pub struct MemberInfo {
     pub offset: ByteSize,
     /// Member type (interned TypeId)
     pub typ: TypeId,
-    /// For a bit-field: bit offset within the access span
-    pub bit_offset: Option<u32>,
-    /// For a bit-field: bit width
-    pub bit_width: Option<u32>,
-    /// For a bit-field: the access span in bytes. See [`StructMember`] for the
-    /// contract -- it is not always a storage unit, and not always a power of
-    /// two.
-    pub access_bytes: Option<u32>,
+    /// Bit-field placement (with `offset` matching [`Self::offset`]) if this
+    /// member is a bit-field.
+    pub bitfield: Option<Bitfield>,
     /// The qualifiers of the anonymous structures and unions the lookup
     /// passed through to reach the member, as [`Type::MEMBER_QUALIFIERS`]
     /// selects them.
@@ -227,16 +249,6 @@ pub struct MemberInfo {
 }
 
 impl MemberInfo {
-    /// This member's placement, if it is a bit-field of non-zero width.
-    pub fn bitfield(&self) -> Option<Bitfield> {
-        Bitfield::from_parts(
-            self.offset,
-            self.bit_offset,
-            self.bit_width,
-            self.access_bytes,
-        )
-    }
-
     /// A stand-in for a member lookup that failed, occupying the whole object
     /// at offset 0 with type `typ`.
     ///
@@ -247,9 +259,7 @@ impl MemberInfo {
         MemberInfo {
             offset: ByteSize::ZERO,
             typ,
-            bit_offset: None,
-            bit_width: None,
-            access_bytes: None,
+            bitfield: None,
             quals: TypeModifiers::empty(),
         }
     }
@@ -267,143 +277,141 @@ pub struct EnumConstant {
     pub value: i128,
 }
 
-/// Composite type definition (struct, union, or enum)
+/// Index into [`TypeTable::records`] for a struct or union definition.
+///
+/// Every qualified view (`const struct S`, `volatile struct S`, etc.) shares
+/// the same `RecordId`, so tag completion and `transparent_union` attachment
+/// are single O(1) writes with zero member-list cloning.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct RecordId(pub u32);
+
+/// Index into [`TypeTable::enums`] for an enum definition.
+///
+/// Every qualified view (`const enum E`, etc.) shares the same `EnumId`, so
+/// forward-enum completion updates size and signedness in one O(1) write.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct EnumId(pub u32);
+
+/// Struct or union type definition stored in [`TypeTable::records`].
 #[derive(Debug, Clone, PartialEq)]
-pub struct CompositeType {
+pub struct RecordDef {
     /// Tag name (e.g., "point" in "struct point") - None for anonymous
     pub tag: Option<StringId>,
     /// Members for struct/union
     pub members: Vec<StructMember>,
-    /// Constants for enum
-    pub enum_constants: Vec<EnumConstant>,
     /// Total size in bytes
     pub size: ByteSize,
     /// Alignment requirement in bytes
     pub align: Align,
     /// The alignment the **members** require, before a struct-level
     /// `__attribute__((aligned(N)))` raises `align` above it.
-    ///
-    /// Not "natural alignment": `natural_align()` answers `align` for a
-    /// composite and so cannot tell an over-aligned struct from a naturally
-    /// aligned one. This can, and AAPCS64 needs it -- that ABI derives an
-    /// argument's alignment from the members and ignores the type's own
-    /// attribute, so passing a 32-byte-aligned struct must not pad the
-    /// argument area to 32.
-    ///
-    /// Recorded rather than recomputed because `__attribute__((packed))` is
-    /// consumed at parse time as a pack cap and never stored: walking the
-    /// members of a packed struct would answer 16 where the truth is 1.
-    /// `compute_struct_layout` already returns exactly this number.
     pub member_align: Align,
+    /// Alignment explicitly written on the struct/union definition via
+    /// `__attribute__((aligned(N)))`, if any (used by `_Alignof` to distinguish
+    /// user-requested over-alignment from unwritten vector alignment).
+    pub user_align: Option<u32>,
     /// False for forward declarations
     pub is_complete: bool,
     /// `__attribute__((transparent_union))`: an argument matching **any**
     /// member's type may be passed to a parameter of this union, and the
-    /// union is passed as its first member would be. Unions only; gcc's
-    /// attribute governs calls, so assignment and `return` stay strict.
+    /// union is passed as its first member would be. Unions only.
     pub transparent: bool,
     /// Whether this struct or union stores its scalars in the reverse of the
-    /// target's byte order (gcc's `scalar_storage_order`). The member types
-    /// say it for the scalars themselves; this says it of the aggregate, which
-    /// a member gcc does not reverse -- a pointer -- still answers to: an
-    /// address constant cannot initialize one statically.
+    /// target's byte order (gcc's `scalar_storage_order`).
     pub reverse_order: bool,
-    /// Which definition a tagless struct, union or enum came from; `None` for
-    /// a tagged or synthesized one.
-    ///
-    /// C17 6.7.2.3p5: each struct-or-union specifier with a member list
-    /// declares a *distinct* type, so two tagless definitions with the same
-    /// members are still two incompatible types. With nothing but the members
-    /// to compare, `struct { long a, b; } x; struct { long a, b; } y; x = y;`
-    /// was accepted, where gcc rejects it. A qualified variant of the type
-    /// clones the composite, and so keeps the identity.
-    pub anon_id: Option<u32>,
-    /// For a tagged struct, union or enum: the tag's own `TypeId`, the type
-    /// its first declaration created and its definition completes in place.
-    ///
-    /// The type's identity, carried by every copy of the composite. A
-    /// qualified reference -- `const enum E`, `volatile struct S` -- is a
-    /// separate `TypeId` holding a clone of this composite, and so is the
-    /// `Type` a typedef name or `typeof` hands a declaration; each says which
-    /// tag it is through this, never through its tag's *name*, which an
-    /// inner scope may have given to a different type. [`TypeTable::intern`]
-    /// records every copy of an incomplete tag, and the definition completes
-    /// the copies with the tag: a `typedef const enum E CE;` ahead of the
-    /// list has the enum's size and signedness, and a `const enum E *`
-    /// parameter declared before it is the same type as one declared after.
-    /// Set by `intern`; `None` for a tagless composite, whose identity is
-    /// [`Self::anon_id`].
-    pub tag_type: Option<TypeId>,
 }
 
-impl CompositeType {
-    /// Create a new empty composite type (forward declaration)
+impl RecordDef {
+    /// Create a new empty record definition (forward declaration).
     pub fn incomplete(tag: Option<StringId>) -> Self {
         Self {
             tag,
             members: Vec::new(),
-            enum_constants: Vec::new(),
             size: ByteSize::ZERO,
             align: Align::ONE,
             member_align: Align::ONE,
+            user_align: None,
             is_complete: false,
             transparent: false,
             reverse_order: false,
-            anon_id: None,
-            tag_type: None,
         }
     }
+}
 
-    // NOTE: compute_struct_layout and compute_union_layout have been moved to TypeTable
-    // since they require access to member type sizes via TypeId lookup.
+/// Enum type definition stored in [`TypeTable::enums`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct EnumDef {
+    /// Tag name (e.g., "color" in "enum color") - None for anonymous
+    pub tag: Option<StringId>,
+    /// Enumerator constants
+    pub constants: Vec<EnumConstant>,
+    /// Total size in bytes (matching its compatible integer type)
+    pub size: ByteSize,
+    /// Alignment requirement in bytes
+    pub align: Align,
+    /// False for forward declarations
+    pub is_complete: bool,
+    /// Whether the chosen underlying integer type is unsigned (C17 6.7.2.2p4).
+    pub unsigned: bool,
+}
+
+impl EnumDef {
+    /// Create a new empty enum definition (forward declaration).
+    pub fn incomplete(tag: Option<StringId>) -> Self {
+        Self {
+            tag,
+            constants: Vec::new(),
+            size: ByteSize::ZERO,
+            align: Align::ONE,
+            is_complete: false,
+            unsigned: false,
+        }
+    }
+}
+
+// Declaration Storage Class & Function Specifiers
+
+bitflags::bitflags! {
+    /// Storage-class and function specifiers (C17 6.7.1, 6.7.4).
+    ///
+    /// These are properties of a *declaration* or *symbol*, never part of a C
+    /// `Type` or its intern key (`TYPES-2`).
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+    pub struct StorageClass: u16 {
+        const STATIC       = 1 << 0;
+        const EXTERN       = 1 << 1;
+        const REGISTER     = 1 << 2;
+        const AUTO         = 1 << 3;
+        const TYPEDEF      = 1 << 4;
+        const THREAD_LOCAL = 1 << 5;
+        const INLINE       = 1 << 6;
+        const NORETURN     = 1 << 7;
+    }
 }
 
 // Type Modifiers
 
 bitflags::bitflags! {
-    /// Type modifiers (storage class, qualifiers, signedness)
+    /// Type-level qualifiers, signedness, and semantic variant flags.
+    ///
+    /// Declaration specifiers (`static`, `extern`, `register`, `auto`,
+    /// `typedef`, `_Thread_local`, `inline`, `_Noreturn`) live in
+    /// [`StorageClass`], and size-spelling words (`short`, `long`, `long long`)
+    /// are resolved to `TypeKind` during parsing and never stored here.
     #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
     pub struct TypeModifiers: u32 {
-        // Storage class specifiers
-        const STATIC   = 1 << 0;
-        const EXTERN   = 1 << 1;
-        const REGISTER = 1 << 2;
-        const AUTO     = 1 << 3;
-        const TYPEDEF  = 1 << 13;  // Not a storage class semantically, but syntactically
-
         // Type qualifiers
         const CONST    = 1 << 4;
         const VOLATILE = 1 << 5;
         const RESTRICT = 1 << 6;
 
-        // Signedness
+        // Signedness (`SIGNED` is stored only on `TypeKind::Char`, where
+        // `char`, `signed char`, and `unsigned char` are three distinct types).
         const SIGNED   = 1 << 7;
         const UNSIGNED = 1 << 8;
 
-        // Size modifiers
-        const SHORT    = 1 << 9;
-        const LONG     = 1 << 10;
-        const LONGLONG = 1 << 11;
-
-        // Inline
-        const INLINE   = 1 << 12;
-
-        // Function specifier: noreturn (_Noreturn keyword, C11)
-        const NORETURN = 1 << 14;
-
-        // C99 complex type specifier
-        const COMPLEX = 1 << 15;
-
         // C11 atomic type qualifier
         const ATOMIC = 1 << 16;
-
-        // C11 thread-local storage specifier
-        const THREAD_LOCAL = 1 << 17;
-
-        // A GNU `vector_size` type. c17 lays one out as an array of its
-        // elements, and this is what tells it apart from a real array, which
-        // decays where a vector is a value.
-        const VECTOR = 1 << 18;
 
         // `__builtin_ms_va_list`: a `char *` that `__builtin_va_arg` walks
         // by the Microsoft x64 convention. gcc makes it a variant of `char *`
@@ -524,6 +532,11 @@ pub enum TypeKind {
     Pointer,
     Array,
     Function,
+    /// C99 `_Complex` type (real or GNU integer base type stored in `base`).
+    Complex,
+    /// GNU `vector_size` / AdvSIMD vector type (element type in `base`,
+    /// lane count in `extent`).
+    Vector,
 
     // Composite types (for future expansion)
     Struct,
@@ -557,6 +570,8 @@ impl fmt::Display for TypeKind {
             TypeKind::Pointer => write!(f, "pointer"),
             TypeKind::Array => write!(f, "array"),
             TypeKind::Function => write!(f, "function"),
+            TypeKind::Complex => write!(f, "_Complex"),
+            TypeKind::Vector => write!(f, "vector"),
             TypeKind::Struct => write!(f, "struct"),
             TypeKind::Union => write!(f, "union"),
             TypeKind::Enum => write!(f, "enum"),
@@ -635,7 +650,7 @@ enum MachineMode {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ArrayExtent {
     /// `int[3]`: an array of known constant size, complete.
-    Known(usize),
+    Known(ElemCount),
     /// `int[n]` or a prototype's `int[*]`: a variable length array. Complete,
     /// but its size is an expression the declaration evaluates, so the type
     /// does not hold it; the declaration's extents are recorded elsewhere.
@@ -647,7 +662,7 @@ pub enum ArrayExtent {
 
 impl ArrayExtent {
     /// The element count, when the type itself knows it.
-    pub fn known(self) -> Option<usize> {
+    pub fn known(self) -> Option<ElemCount> {
         match self {
             ArrayExtent::Known(n) => Some(n),
             ArrayExtent::Variable | ArrayExtent::Unknown => None,
@@ -655,139 +670,361 @@ impl ArrayExtent {
     }
 }
 
-/// A C type (compositional structure)
-///
-/// Types are built compositionally using TypeId references:
-/// - `int *p` -> Pointer { base: TypeId(int) }
-/// - `int arr[10]` -> Array { base: TypeId(int), size: 10 }
-/// - `int (*fp)(int)` -> Pointer { base: Function { return: TypeId(int), params: [TypeId(int)] } }
-///
-/// All nested types are referenced by TypeId, which are looked up in a TypeTable.
-#[derive(Debug, Clone, PartialEq)]
-pub struct Type {
-    /// The kind of type
-    pub kind: TypeKind,
-
-    /// Type modifiers (const, volatile, signed, unsigned, etc.)
-    pub modifiers: TypeModifiers,
-
-    /// Base type for pointers, arrays, and function return types (interned TypeId)
-    pub base: Option<TypeId>,
-
-    /// The number of elements, for an array; [`ArrayExtent::Unknown`] for
-    /// every other kind, which has none.
-    pub extent: ArrayExtent,
-
-    /// Function parameter types (interned TypeIds)
+/// Signature and type-level attributes of a C function type.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct FnType {
+    /// Return type.
+    pub ret: TypeId,
+    /// Parameter types (`None` for an unprototyped declarator `int f()`).
     pub params: Option<Vec<TypeId>>,
-
-    /// Is this function variadic? (for functions)
+    /// Is this function variadic?
     pub variadic: bool,
-
-    /// Is this function noreturn? (for functions)
-    /// Set via __attribute__((noreturn)) or _Noreturn keyword
+    /// Set via `__attribute__((noreturn))` or `_Noreturn` keyword.
     pub noreturn: bool,
-
-    /// Does a call of this function return twice, as `setjmp` does? Set by
-    /// `__attribute__((returns_twice))` on a function's declaration, never
-    /// on a typedef or a pointer: gcc ignores it there, so only a direct
-    /// call of the declared function sees it.
+    /// Set via `__attribute__((returns_twice))` on a function declaration.
     pub returns_twice: bool,
-    /// Does a call to this function never throw? (for functions) Set by
-    /// `__attribute__((nothrow))`, which glibc's `__THROW` puts on most of
-    /// libc. Under `-fexceptions` such a call needs no landing pad.
+    /// Set via `__attribute__((nothrow))`.
     pub nothrow: bool,
-
-    /// The calling convention of a function type: `__attribute__((ms_abi))`
-    /// makes it [`CallingConv::Win64`]. Part of the type, so two function
-    /// types differing only here are distinct and incompatible.
+    /// Calling convention (`CallingConv::C` or `CallingConv::Win64`).
     pub conv: CallingConv,
-
-    /// `__attribute__((nocf_check))` under `-fcf-protection=branch`: the
-    /// function has no `endbr64` at its entry, and an indirect call through
-    /// a pointer to it is `notrack`. Part of the type, as `conv` is: gcc
-    /// calls two function types differing only here incompatible.
+    /// `__attribute__((nocf_check))` under `-fcf-protection=branch`.
     pub nocf_check: bool,
-
-    /// `__attribute__((aarch64_vector_pcs))`: the function follows the
-    /// AAPCS64 vector procedure call standard, which preserves q8-q23 in
-    /// full across a call. Part of the type, as `conv` is: gcc calls two
-    /// function types differing only here incompatible. A call through it
-    /// uses the base convention (see `Parser::merge_fn_type_attrs`).
+    /// `__attribute__((aarch64_vector_pcs))`.
     pub vector_pcs: bool,
-
-    /// Composite type data (for struct, union, enum)
-    pub composite: Option<Box<CompositeType>>,
-
-    /// Explicit alignment from __attribute__((aligned(N))) on typedef.
-    /// When set, overrides the natural alignment returned by alignment().
-    pub explicit_align: Option<u32>,
-
-    /// For a floating kind, which `_FloatN`/`_FloatNx` name, if any, this
-    /// type is; see [`FloatClass`].
-    pub float_class: FloatClass,
 }
 
-impl Default for Type {
-    fn default() -> Self {
+impl FnType {
+    /// Build a function signature with default attributes.
+    pub fn new(ret: TypeId, params: Option<Vec<TypeId>>, variadic: bool) -> Self {
         Self {
-            kind: TypeKind::Int,
-            modifiers: TypeModifiers::empty(),
-            base: None,
-            extent: ArrayExtent::Unknown,
-            params: None,
-            variadic: false,
+            ret,
+            params,
+            variadic,
             noreturn: false,
             returns_twice: false,
             nothrow: false,
             conv: CallingConv::C,
             nocf_check: false,
             vector_pcs: false,
-            composite: None,
+        }
+    }
+}
+
+/// Kind-specific payload of a C [`Type`].
+///
+/// Makes illegal field combinations unrepresentable: only `Function` carries
+/// a [`FnType`], only `Pointer`/`Array`/`Complex`/`Vector` carry pointee or
+/// element types, only `Struct`/`Union` carry a [`RecordId`], only `Enum`
+/// carries an [`EnumId`], and only floating kinds carry a [`FloatClass`].
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum TypeData {
+    Void,
+    Bool,
+    Char,
+    Short,
+    Int,
+    Long,
+    LongLong,
+    Int128,
+    /// Wide bit-field integer type (`precision > 32` and `< storage width`),
+    /// e.g. `unsigned long long : 40` or `long : 48`.
+    ///
+    /// Its [`TypeData::kind`] is the storage integer `kind` (`Long`, `LongLong`,
+    /// or `Int128`), so `sizeof`, `_Alignof`, ABI classification, `is_integer`,
+    /// `is_unsigned`, `integer_rank`, and declarator formatting all follow the
+    /// storage integer, while `compatible_ignoring_base` distinguishes
+    /// precisions and `common_type_mut` / IR lowering narrow at `precision`.
+    BitfieldInt {
+        kind: TypeKind,
+        precision: u32,
+    },
+    Float16,
+    Float(FloatClass),
+    Double(FloatClass),
+    LongDouble(FloatClass),
+    Float128,
+    VaList,
+    Pointer {
+        to: TypeId,
+    },
+    Array {
+        of: TypeId,
+        extent: ArrayExtent,
+    },
+    Complex {
+        of: TypeId,
+    },
+    Vector {
+        of: TypeId,
+        lanes: ElemCount,
+    },
+    Struct(RecordId),
+    Union(RecordId),
+    Enum(EnumId),
+    Function(Box<FnType>),
+}
+
+impl TypeData {
+    /// The fieldless [`TypeKind`] tag corresponding to this payload.
+    pub fn kind(&self) -> TypeKind {
+        match self {
+            TypeData::Void => TypeKind::Void,
+            TypeData::Bool => TypeKind::Bool,
+            TypeData::Char => TypeKind::Char,
+            TypeData::Short => TypeKind::Short,
+            TypeData::Int => TypeKind::Int,
+            TypeData::Long => TypeKind::Long,
+            TypeData::LongLong => TypeKind::LongLong,
+            TypeData::Int128 => TypeKind::Int128,
+            TypeData::BitfieldInt { kind, .. } => *kind,
+            TypeData::Float16 => TypeKind::Float16,
+            TypeData::Float(_) => TypeKind::Float,
+            TypeData::Double(_) => TypeKind::Double,
+            TypeData::LongDouble(_) => TypeKind::LongDouble,
+            TypeData::Float128 => TypeKind::Float128,
+            TypeData::VaList => TypeKind::VaList,
+            TypeData::Pointer { .. } => TypeKind::Pointer,
+            TypeData::Array { .. } => TypeKind::Array,
+            TypeData::Complex { .. } => TypeKind::Complex,
+            TypeData::Vector { .. } => TypeKind::Vector,
+            TypeData::Struct(_) => TypeKind::Struct,
+            TypeData::Union(_) => TypeKind::Union,
+            TypeData::Enum(_) => TypeKind::Enum,
+            TypeData::Function(_) => TypeKind::Function,
+        }
+    }
+
+    /// Build the payload for a non-compound basic kind and floating class.
+    pub fn from_basic(kind: TypeKind, float_class: FloatClass) -> Self {
+        match kind {
+            TypeKind::Void => TypeData::Void,
+            TypeKind::Bool => TypeData::Bool,
+            TypeKind::Char => TypeData::Char,
+            TypeKind::Short => TypeData::Short,
+            TypeKind::Int => TypeData::Int,
+            TypeKind::Long => TypeData::Long,
+            TypeKind::LongLong => TypeData::LongLong,
+            TypeKind::Int128 => TypeData::Int128,
+            TypeKind::Float16 => TypeData::Float16,
+            TypeKind::Float => TypeData::Float(float_class),
+            TypeKind::Double => TypeData::Double(float_class),
+            TypeKind::LongDouble => TypeData::LongDouble(float_class),
+            TypeKind::Float128 => TypeData::Float128,
+            TypeKind::VaList => TypeData::VaList,
+            other => panic!("TypeData::from_basic called with compound kind {other:?}"),
+        }
+    }
+}
+
+/// A C type (compositional structure)
+///
+/// Types are built compositionally using TypeId references:
+/// - `int *p` -> Pointer { to: TypeId(int) }
+/// - `int arr[10]` -> Array { of: TypeId(int), extent: Known(10) }
+/// - `int (*fp)(int)` -> Pointer { to: Function(FnType { ret: TypeId(int), params: Some([TypeId(int)]) }) }
+///
+/// All nested types are referenced by TypeId, which are looked up in a TypeTable.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Type {
+    /// Kind and kind-specific payload.
+    pub data: TypeData,
+
+    /// Type modifiers (const, volatile, signed, unsigned, etc.)
+    pub modifiers: TypeModifiers,
+
+    /// Explicit alignment from `__attribute__((aligned(N)))` on typedef.
+    /// When set, overrides the natural alignment returned by `align()`.
+    pub explicit_align: Option<u32>,
+}
+
+impl Default for Type {
+    fn default() -> Self {
+        Self {
+            data: TypeData::Int,
+            modifiers: TypeModifiers::empty(),
             explicit_align: None,
-            float_class: FloatClass::Standard,
         }
     }
 }
 
 impl Type {
-    pub fn basic(kind: TypeKind) -> Self {
-        Self {
-            kind,
-            ..Default::default()
+    /// The fieldless kind tag of this type.
+    pub fn kind(&self) -> TypeKind {
+        self.data.kind()
+    }
+
+    /// For a wide bit-field integer type, its precision in bits.
+    pub fn bitfield_precision(&self) -> Option<u32> {
+        match self.data {
+            TypeData::BitfieldInt { precision, .. } => Some(precision),
+            _ => None,
         }
     }
 
+    /// Pointee, element, complex base, vector lane, or function return type.
+    pub fn base(&self) -> Option<TypeId> {
+        match &self.data {
+            TypeData::Pointer { to } => Some(*to),
+            TypeData::Array { of, .. } | TypeData::Complex { of } | TypeData::Vector { of, .. } => {
+                Some(*of)
+            }
+            TypeData::Function(f) => Some(f.ret),
+            _ => None,
+        }
+    }
+
+    /// Replace the inner pointee / element / return type in place.
+    pub fn set_base(&mut self, new_base: TypeId) {
+        match &mut self.data {
+            TypeData::Pointer { to } => *to = new_base,
+            TypeData::Array { of, .. } | TypeData::Complex { of } | TypeData::Vector { of, .. } => {
+                *of = new_base
+            }
+            TypeData::Function(f) => f.ret = new_base,
+            _ => panic!("set_base called on non-derived type {:?}", self.kind()),
+        }
+    }
+
+    /// Array extent (`Known(lanes)` for a vector, `Unknown` for other kinds).
+    pub fn extent(&self) -> ArrayExtent {
+        match &self.data {
+            TypeData::Array { extent, .. } => *extent,
+            TypeData::Vector { lanes, .. } => ArrayExtent::Known(*lanes),
+            _ => ArrayExtent::Unknown,
+        }
+    }
+
+    /// Function signature payload, if this is a function type.
+    pub fn fn_type(&self) -> Option<&FnType> {
+        match &self.data {
+            TypeData::Function(f) => Some(f),
+            _ => None,
+        }
+    }
+
+    /// Mutable function signature payload, if this is a function type.
+    pub fn fn_type_mut(&mut self) -> Option<&mut FnType> {
+        match &mut self.data {
+            TypeData::Function(f) => Some(f),
+            _ => None,
+        }
+    }
+
+    /// Struct/union arena ID, if this is a record type.
+    pub fn record(&self) -> Option<RecordId> {
+        match self.data {
+            TypeData::Struct(rid) | TypeData::Union(rid) => Some(rid),
+            _ => None,
+        }
+    }
+
+    /// Enum arena ID, if this is an enum type.
+    pub fn enum_id(&self) -> Option<EnumId> {
+        match self.data {
+            TypeData::Enum(eid) => Some(eid),
+            _ => None,
+        }
+    }
+
+    /// Floating class (`Standard` for non-floating kinds).
+    pub fn float_class(&self) -> FloatClass {
+        match self.data {
+            TypeData::Float(c) | TypeData::Double(c) | TypeData::LongDouble(c) => c,
+            _ => FloatClass::Standard,
+        }
+    }
+
+    pub fn basic(kind: TypeKind) -> Self {
+        Self::with_modifiers(kind, TypeModifiers::empty())
+    }
+
     pub fn with_modifiers(kind: TypeKind, modifiers: TypeModifiers) -> Self {
+        Self::floating(kind, FloatClass::Standard, modifiers)
+    }
+
+    pub fn floating(kind: TypeKind, float_class: FloatClass, modifiers: TypeModifiers) -> Self {
         Self {
-            kind,
+            data: TypeData::from_basic(kind, float_class),
             modifiers,
-            ..Default::default()
+            explicit_align: None,
         }
     }
 
     /// Create a pointer type (base type is a TypeId)
     pub fn pointer(base: TypeId) -> Self {
+        Self::pointer_with_modifiers(base, TypeModifiers::empty())
+    }
+
+    /// Create a pointer type with modifiers
+    pub fn pointer_with_modifiers(base: TypeId, modifiers: TypeModifiers) -> Self {
         Self {
-            kind: TypeKind::Pointer,
-            base: Some(base),
-            ..Default::default()
+            data: TypeData::Pointer { to: base },
+            modifiers,
+            explicit_align: None,
         }
     }
 
     /// Create an array of a known number of elements (element type is a
     /// TypeId)
     pub fn array(base: TypeId, size: usize) -> Self {
-        Self::array_of(base, ArrayExtent::Known(size))
+        Self::array_of(base, ArrayExtent::Known(ElemCount::from_usize(size)))
+    }
+
+    /// Create an array of a known [`ElemCount`] (element type is a TypeId)
+    pub fn array_count(base: TypeId, count: ElemCount) -> Self {
+        Self::array_of(base, ArrayExtent::Known(count))
+    }
+
+    /// Create a `_Complex` type whose real/imaginary halves have type `base`.
+    pub fn complex(base: TypeId) -> Self {
+        Self::complex_with_modifiers(base, TypeModifiers::empty())
+    }
+
+    /// Create a `_Complex` type with modifiers.
+    pub fn complex_with_modifiers(base: TypeId, modifiers: TypeModifiers) -> Self {
+        Self {
+            data: TypeData::Complex { of: base },
+            modifiers,
+            explicit_align: None,
+        }
+    }
+
+    /// Create a GNU vector type of `count` lanes of type `base`.
+    pub fn vector(base: TypeId, count: ElemCount) -> Self {
+        Self {
+            data: TypeData::Vector {
+                of: base,
+                lanes: count,
+            },
+            modifiers: TypeModifiers::empty(),
+            explicit_align: None,
+        }
     }
 
     /// Create an array type of any extent
     pub fn array_of(base: TypeId, extent: ArrayExtent) -> Self {
+        Self::array_with_modifiers(base, extent, TypeModifiers::empty())
+    }
+
+    /// Create an array type of any extent with modifiers
+    pub fn array_with_modifiers(
+        base: TypeId,
+        extent: ArrayExtent,
+        modifiers: TypeModifiers,
+    ) -> Self {
         Self {
-            kind: TypeKind::Array,
-            base: Some(base),
-            extent,
-            ..Default::default()
+            data: TypeData::Array { of: base, extent },
+            modifiers,
+            explicit_align: None,
+        }
+    }
+
+    /// Create a function type from a [`FnType`].
+    pub fn from_fn(fn_type: FnType) -> Self {
+        Self {
+            data: TypeData::Function(Box::new(fn_type)),
+            modifiers: TypeModifiers::empty(),
+            explicit_align: None,
         }
     }
 
@@ -798,14 +1035,9 @@ impl Type {
         variadic: bool,
         noreturn: bool,
     ) -> Self {
-        Self {
-            kind: TypeKind::Function,
-            base: Some(return_type),
-            params: Some(params),
-            variadic,
-            noreturn,
-            ..Default::default()
-        }
+        let mut fn_type = FnType::new(return_type, Some(params), variadic);
+        fn_type.noreturn = noreturn;
+        Self::from_fn(fn_type)
     }
 
     /// Create a function type whose declarator supplied no prototype: `int
@@ -817,73 +1049,33 @@ impl Type {
     /// read it as "unknown" rather than "empty" -- no arity check is permitted
     /// against it (6.5.2.2p1), and one against `(void)` is required.
     pub fn function_no_prototype(return_type: TypeId, noreturn: bool) -> Self {
+        let mut fn_type = FnType::new(return_type, None, false);
+        fn_type.noreturn = noreturn;
+        Self::from_fn(fn_type)
+    }
+
+    pub fn record_ref(kind: TypeKind, record: RecordId) -> Self {
+        let data = match kind {
+            TypeKind::Struct => TypeData::Struct(record),
+            TypeKind::Union => TypeData::Union(record),
+            other => panic!("Type::record_ref called with non-record kind {other:?}"),
+        };
         Self {
-            kind: TypeKind::Function,
-            base: Some(return_type),
-            params: None,
-            variadic: false,
-            noreturn,
-            ..Default::default()
+            data,
+            modifiers: TypeModifiers::empty(),
+            explicit_align: None,
         }
     }
 
-    pub fn struct_type(composite: CompositeType) -> Self {
+    pub fn enum_ref(enum_id: EnumId) -> Self {
         Self {
-            kind: TypeKind::Struct,
-            composite: Some(Box::new(composite)),
-            ..Default::default()
+            data: TypeData::Enum(enum_id),
+            modifiers: TypeModifiers::empty(),
+            explicit_align: None,
         }
     }
-
-    pub fn union_type(composite: CompositeType) -> Self {
-        Self {
-            kind: TypeKind::Union,
-            composite: Some(Box::new(composite)),
-            ..Default::default()
-        }
-    }
-
-    pub fn enum_type(composite: CompositeType) -> Self {
-        Self {
-            kind: TypeKind::Enum,
-            composite: Some(Box::new(composite)),
-            ..Default::default()
-        }
-    }
-
-    /// Create an incomplete (forward-declared) struct type
-    pub fn incomplete_struct(tag: StringId) -> Self {
-        Self::struct_type(CompositeType::incomplete(Some(tag)))
-    }
-
-    /// Create an incomplete (forward-declared) union type
-    pub fn incomplete_union(tag: StringId) -> Self {
-        Self::union_type(CompositeType::incomplete(Some(tag)))
-    }
-
-    /// Create an incomplete (forward-declared) enum type
-    pub fn incomplete_enum(tag: StringId) -> Self {
-        Self::enum_type(CompositeType::incomplete(Some(tag)))
-    }
-
-    /// Modifiers that describe a *declaration* rather than a type.
-    ///
-    /// C17 6.7.1p1 keeps storage-class specifiers out of the type, and the
-    /// function specifiers of 6.7.4 likewise qualify the declaration. They ride
-    /// along on `Type` because the parser collects all specifiers into one bag,
-    /// and they leak into places that only ever wanted the type: the return
-    /// type of `static int f(void)` carried `STATIC`, so a call to it was not
-    /// compatible with `int`. Invisible to `sizeof`, fatal to any comparison.
-    pub const DECL_SPECIFIERS: TypeModifiers = Self::STORAGE_CLASS.union(TypeModifiers::NORETURN);
 
     /// The type qualifiers of C17 6.7.3p1, and gcc's x86-64 address spaces.
-    ///
-    /// These are the bits a *type* carries at its top level, as opposed to the
-    /// declaration specifiers above: `const int` and `int` are two types, while
-    /// `static int` and `int` are one. Four copies of this list had been
-    /// spelled out inline -- in `compatible_ignoring_base`, in `compatible`, in
-    /// `assign_fault`'s pointer rule and in the parser's
-    /// `lvalue_converted_type` -- which is three chances for the set to drift.
     pub const QUALIFIERS: TypeModifiers = TypeModifiers::CONST
         .union(TypeModifiers::VOLATILE)
         .union(TypeModifiers::RESTRICT)
@@ -910,151 +1102,65 @@ impl Type {
         .union(TypeModifiers::VOLATILE)
         .union(Type::ADDRESS_SPACES);
 
-    /// The storage-class specifiers of C17 6.7.1, and `inline`.
-    ///
-    /// What a declaration records as its storage class, and what a declarator
-    /// carries from its specifiers onto the type it derives. `inline` is a
-    /// function specifier rather than a storage class, but it travels with
-    /// them, into `FunctionDef::storage_class` among the rest.
-    pub const STORAGE_CLASS: TypeModifiers = TypeModifiers::STATIC
-        .union(TypeModifiers::EXTERN)
-        .union(TypeModifiers::REGISTER)
-        .union(TypeModifiers::AUTO)
-        .union(TypeModifiers::TYPEDEF)
-        .union(TypeModifiers::THREAD_LOCAL)
-        .union(TypeModifiers::INLINE);
-
-    /// Check if two types are compatible (for __builtin_types_compatible_p)
-    /// This ignores top-level qualifiers (const, volatile, restrict) and the
-    /// declaration specifiers above, but otherwise requires types to be
-    /// identical.
-    /// Note: Different enum types are NOT compatible, even if they have
-    /// the same underlying integer type.
-    ///
-    /// With TypeId interning, base types are compared by TypeId equality.
-    /// For full recursive comparison, use TypeTable::types_compatible().
+    /// Check if two types are compatible (for __builtin_types_compatible_p),
+    /// ignoring top-level qualifiers.
     fn compatible_ignoring_base(&self, other: &Type) -> bool {
         // Compare kinds first, and `float` is not `_Float32`.
-        if self.kind != other.kind || self.float_class != other.float_class {
+        if self.kind() != other.kind() || self.float_class() != other.float_class() {
             return false;
         }
 
-        // `signed` is redundant on every integer type except char, where
-        // `signed char`, `unsigned char` and plain `char` really are three
-        // distinct types (C17 6.2.5p15). Elsewhere `signed short` and `short`
-        // name the same type, and treating the bit as significant made two
-        // spellings of int16_t look incompatible.
-        let redundant_signed = if self.kind == TypeKind::Char {
-            TypeModifiers::empty()
-        } else {
-            TypeModifiers::SIGNED
-        };
-        // `short`, `long` and `long long` are redundant for the same reason,
-        // and one step further: the size they name is already the `kind` this
-        // function compared first. Two types with the same kind cannot differ
-        // in size, so the bits distinguish nothing -- while the canonical
-        // interned types carry none of them and a parsed specifier list
-        // carries all of them. That mismatch is why `_Generic(1L, long: ...)`
-        // matched no association and why a diagnostic could print both sides
-        // as `long` while calling them incompatible.
-        const REDUNDANT_SIZE: TypeModifiers = TypeModifiers::SHORT
-            .union(TypeModifiers::LONG)
-            .union(TypeModifiers::LONGLONG);
         // `__builtin_ms_va_list` is a `char *` to everything but `va_arg`,
-        // and a vector comparison's mask the vector of its shape.
-        let ignored = Self::QUALIFIERS
-            .union(redundant_signed)
-            .union(REDUNDANT_SIZE)
-            .union(Self::DECL_SPECIFIERS)
+        // a vector comparison's mask is the vector of its shape, and storage
+        // order is an object-layout property rather than type identity.
+        const IGNORED: TypeModifiers = Type::QUALIFIERS
             .union(TypeModifiers::MS_VA_LIST)
             .union(TypeModifiers::VECTOR_MASK)
             .union(TypeModifiers::REVERSE_ORDER);
 
         // Compare modifiers (ignoring top-level qualifiers)
-        let self_mods = self.modifiers.difference(ignored);
-        let other_mods = other.modifiers.difference(ignored);
+        let self_mods = self.modifiers.difference(IGNORED);
+        let other_mods = other.modifiers.difference(IGNORED);
         if self_mods != other_mods {
             return false;
         }
 
-        // Compare array sizes.
-        //
-        // C17 6.7.6.2p6: two array types are compatible if their element types
-        // are, and *both* have a constant size, in which case the sizes must
-        // agree. A side with no extent -- an incomplete `int[]`, or a variably
-        // modified `int[n]`, which are the same thing to the type table --
-        // imposes no size requirement, so it is compatible with either.
-        //
-        // Requiring equality made a legal call diagnosed: `int a[n][m]` as a
-        // parameter decays to `int (*)[m]`, whose pointee has no extent, and
-        // passing an ordinary `int m[2][2]` gave "passing argument 3 as
-        // 'int[]*' from 'int[2]*' incompatible pointer type" where gcc is
-        // silent even under -Wall.
-        if let (ArrayExtent::Known(a), ArrayExtent::Known(b)) = (self.extent, other.extent) {
-            if a != b {
-                return false;
-            }
-        }
-
-        // Compare variadic flag. A function type without a prototype says
-        // nothing about its parameters, so the caller settles one against a
-        // prototype.
-        if self.params.is_some() && other.params.is_some() && self.variadic != other.variadic {
-            return false;
-        }
-
-        // A function type's calling convention is part of it: gcc calls
-        // `long (*)(long)` and `long (__attribute__((ms_abi)) *)(long)`
-        // incompatible, and a redeclaration that changes it conflicting.
-        if self.conv != other.conv {
-            return false;
-        }
-        // So are `nocf_check` and `aarch64_vector_pcs`, for the same reason.
-        if self.nocf_check != other.nocf_check || self.vector_pcs != other.vector_pcs {
-            return false;
-        }
-
-        // The base is compared by the caller, which can recurse. Comparing it
-        // here by TypeId called two structurally identical types different
-        // whenever a declaration specifier had settled on an inner type:
-        // `static char *x[]` records STATIC on the element, so assigning it to
-        // a plain `char **` field reported "'char**' from 'char**'" -- a
-        // complaint about two spellings of one type. Storage class is a
-        // property of a declaration, never of a type.
-
-        // Only the *shape* of two prototypes is settled here: how many
-        // parameters each has. The parameter types themselves are compared by
-        // the caller, which can recurse -- comparing them by TypeId called two
-        // identical `void *(Parser *)` different whenever a declaration
-        // specifier had settled on an inner type, which is 19 lines of
-        // CPython's generated parser. So is a prototype against a function
-        // type without one.
-        if let (Some(a), Some(b)) = (&self.params, &other.params) {
-            if a.len() != b.len() {
-                return false;
-            }
-        }
-
-        // Compare composite types (struct, union, enum)
-        match (&self.composite, &other.composite) {
-            (Some(a), Some(b)) => {
-                // Every interned tagged struct/union/enum carries the canonical
-                // TypeId of the tag declaration in its scope (`tag_type`).
-                // Comparing `tag_type` tells two distinct declarations of the
-                // same tag name in different scopes apart (C17 6.2.7p1) while
-                // still matching an incomplete forward declaration with its
-                // completion and with its qualified copies.
-                if let (Some(ta), Some(tb)) = (a.tag_type, b.tag_type) {
-                    return ta == tb;
+        match (&self.data, &other.data) {
+            (
+                TypeData::Array {
+                    extent: ArrayExtent::Known(a),
+                    ..
+                },
+                TypeData::Array {
+                    extent: ArrayExtent::Known(b),
+                    ..
+                },
+            ) => a == b,
+            (TypeData::Vector { lanes: a, .. }, TypeData::Vector { lanes: b, .. }) => a == b,
+            (TypeData::Function(a), TypeData::Function(b)) => {
+                if a.params.is_some() && b.params.is_some() && a.variadic != b.variadic {
+                    return false;
                 }
-                match (a.tag, b.tag) {
-                    (Some(x), Some(y)) if !a.is_complete || !b.is_complete => x == y,
-                    (Some(x), Some(y)) => x == y && a == b,
-                    _ => a == b,
+                if a.conv != b.conv || a.nocf_check != b.nocf_check || a.vector_pcs != b.vector_pcs
+                {
+                    return false;
                 }
+                if let (Some(pa), Some(pb)) = (&a.params, &b.params) {
+                    if pa.len() != pb.len() {
+                        return false;
+                    }
+                }
+                true
             }
-            (None, None) => true,
-            _ => false,
+            (TypeData::Struct(a), TypeData::Struct(b))
+            | (TypeData::Union(a), TypeData::Union(b)) => a == b,
+            (TypeData::Enum(a), TypeData::Enum(b)) => a == b,
+            (
+                TypeData::BitfieldInt { precision: a, .. },
+                TypeData::BitfieldInt { precision: b, .. },
+            ) => a == b,
+            (TypeData::BitfieldInt { .. }, _) | (_, TypeData::BitfieldInt { .. }) => false,
+            _ => true,
         }
     }
 }
@@ -1073,86 +1179,60 @@ impl fmt::Display for Type {
         }
         if self.modifiers.contains(TypeModifiers::UNSIGNED) {
             write!(f, "unsigned ")?;
-        } else if self.modifiers.contains(TypeModifiers::SIGNED) && self.kind == TypeKind::Char {
+        } else if self.modifiers.contains(TypeModifiers::SIGNED)
+            && matches!(self.data, TypeData::Char)
+        {
             write!(f, "signed ")?;
         }
 
         // Note: With TypeId, we can't recursively print base types without TypeTable access
         // For debugging, we just show the TypeId value
-        match self.kind {
-            TypeKind::Pointer => {
-                if let Some(base) = self.base {
-                    write!(f, "T{}*", base.0)
-                } else {
-                    write!(f, "*")
-                }
-            }
-            TypeKind::Array => {
-                if let Some(base) = self.base {
-                    match self.extent {
-                        ArrayExtent::Known(size) => write!(f, "T{}[{}]", base.0, size),
-                        ArrayExtent::Variable => write!(f, "T{}[*]", base.0),
-                        ArrayExtent::Unknown => write!(f, "T{}[]", base.0),
-                    }
-                } else {
-                    write!(f, "[]")
-                }
-            }
-            TypeKind::Function => {
-                if let Some(ret) = self.base {
-                    write!(f, "T{}(", ret.0)?;
-                    if let Some(params) = &self.params {
-                        for (i, param) in params.iter().enumerate() {
-                            if i > 0 {
-                                write!(f, ", ")?;
-                            }
-                            write!(f, "T{}", param.0)?;
+        match &self.data {
+            TypeData::Pointer { to } => write!(f, "T{}*", to.0),
+            TypeData::Array { of, extent } => match extent {
+                ArrayExtent::Known(size) => write!(f, "T{}[{}]", of.0, size),
+                ArrayExtent::Variable => write!(f, "T{}[*]", of.0),
+                ArrayExtent::Unknown => write!(f, "T{}[]", of.0),
+            },
+            TypeData::Complex { of } => write!(f, "T{} _Complex", of.0),
+            TypeData::Vector { of, lanes } => write!(f, "__vector({}) T{}", lanes, of.0),
+            TypeData::Function(ft) => {
+                write!(f, "T{}(", ft.ret.0)?;
+                if let Some(params) = &ft.params {
+                    for (i, param) in params.iter().enumerate() {
+                        if i > 0 {
+                            write!(f, ", ")?;
                         }
-                        if self.variadic {
-                            if !params.is_empty() {
-                                write!(f, ", ")?;
-                            }
-                            write!(f, "...")?;
-                        }
+                        write!(f, "T{}", param.0)?;
                     }
-                    write!(f, ")")
-                } else {
-                    write!(f, "()")
+                    if ft.variadic {
+                        if !params.is_empty() {
+                            write!(f, ", ")?;
+                        }
+                        write!(f, "...")?;
+                    }
                 }
+                write!(f, ")")
             }
-            _ => write!(f, "{}", self.kind),
+            TypeData::BitfieldInt { kind, precision } => write!(f, "{kind}:{precision}"),
+            _ => write!(f, "{}", self.kind()),
         }
     }
 }
 
 // Type Table - Interned type storage and query methods
 
-/// Key for type lookup/deduplication (hashable representation)
+/// Key for type lookup/deduplication: the [`TypeData`] payload plus modifier
+/// bits. Types with `explicit_align.is_some()` are never deduplicated.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-enum TypeKey {
-    /// Basic type: kind + modifiers + floating class
-    Basic(TypeKind, u32, FloatClass),
-    /// Pointer to interned type
-    Pointer(TypeId, u32), // base_id, modifiers
-    /// Array of interned type
-    Array(TypeId, ArrayExtent, u32), // base_id, extent, modifiers
-    /// Function type
-    Function {
-        ret: TypeId,
-        /// `None` for a declarator with no prototype, which is a *different*
-        /// type from one taking no parameters (C17 6.7.6.3p14). Flattening the
-        /// two with `unwrap_or_default` interned `int f()` and `int f(void)`
-        /// as the same `TypeId`, so no later pass could tell them apart.
-        params: Option<Vec<TypeId>>,
-        variadic: bool,
-        noreturn: bool,
-        returns_twice: bool,
-        nothrow: bool,
-        conv: CallingConv,
-        nocf_check: bool,
-        vector_pcs: bool,
-        modifiers: u32,
-    },
+struct TypeKey(TypeData, u32);
+
+/// Plan returned by [`TypeTable::common_type_plan`] so both `&self`
+/// (`common_type`) and `&mut self` (`common_type_mut`) share one C17 6.3.1.8
+/// implementation.
+enum CommonTypePlan {
+    Existing(TypeId),
+    UnsignedBitfield { kind: TypeKind, precision: u32 },
 }
 
 /// Why a pair of operands fails the simple-assignment constraints of C17
@@ -1254,6 +1334,30 @@ enum EnumMatch {
     Distinct,
 }
 
+/// Pre-interned ABI carrier types synthesized for GNU vector lowering.
+///
+/// Kept separate from the core type interner fields because these carriers
+/// are ABI-lowering artifacts (System V memory/wrapper carriers, AAPCS64
+/// small-float stack carriers, Darwin widened integer vector carriers).
+#[derive(Default)]
+struct VectorCarriers {
+    /// For each (size, alignment) of a vector over sixteen bytes, a struct
+    /// of that size and alignment holding nothing but bytes: what the
+    /// calling conventions pass and return such a vector as.
+    memory: HashMap<(ByteSize, u32), TypeId>,
+    /// For each one-lane floating vector, a struct holding nothing but it:
+    /// what System V passes such a vector as.
+    wrapper: HashMap<(TypeId, u32), TypeId>,
+    /// For each (size, alignment) of a floating vector of four bytes or
+    /// fewer, a struct of that size and alignment holding nothing but
+    /// bytes: what gcc's AAPCS64 passes such a vector as.
+    stack: HashMap<(ByteSize, u32), TypeId>,
+    /// For each integer vector of several lanes and four bytes or fewer, the
+    /// vector of as many lanes widened to fill eight bytes: what clang
+    /// returns it as on Darwin, by lane count.
+    widened: HashMap<usize, TypeId>,
+}
+
 const DEFAULT_TYPE_TABLE_CAPACITY: usize = 65536;
 
 /// Type table - stores all types and provides ID-based lookup
@@ -1261,31 +1365,19 @@ const DEFAULT_TYPE_TABLE_CAPACITY: usize = 65536;
 pub struct TypeTable {
     /// All interned types (indexed by TypeId)
     types: Vec<Type>,
+    /// Canonical unqualified (and native-storage-order) `TypeId` for every
+    /// interned type, parallel to `types`, so [`Self::unqualified`] is an O(1)
+    /// `&self` read that never needs to intern.
+    unqualified_ids: Vec<TypeId>,
     /// Lookup map for deduplication
     lookup: HashMap<TypeKey, TypeId>,
-    /// The last identity [`TypeTable::fresh_anon_id`] handed out.
-    next_anon_id: u32,
-    /// All qualified copies of each tagged type, by the tag's own `TypeId`;
-    /// updated on tag completion and `transparent_union` attachment.
-    tag_copies: HashMap<TypeId, Vec<TypeId>>,
-    /// Cache mapping `(canonical_tag_type, modifiers_bits)` to its interned
-    /// `TypeId`, so repeated `const struct S` references do not clone the
-    /// member list into fresh `TypeId`s.
-    qualified_tag_cache: HashMap<(TypeId, u32), TypeId>,
+    /// Struct and union definitions (indexed by [`RecordId`]).
+    records: Vec<RecordDef>,
+    /// Enum definitions (indexed by [`EnumId`]).
+    enums: Vec<EnumDef>,
     /// The real `Target` this table was constructed for (preserving options
     /// such as ISA, `plain_char`, `short_wchar`, and `branch_protection`).
     target: Target,
-    /// Pointer size in bits (target-dependent, defaults to 64 for LP64)
-    pointer_width: u32,
-    /// Target architecture for runtime type size calculations
-    target_arch: Arch,
-    /// Target OS for runtime type size calculations
-    target_os: Os,
-    /// The target's `__BIGGEST_ALIGNMENT__`, which a bare
-    /// `__attribute__((aligned))` asks for. Copied from `Target`.
-    biggest_alignment: u32,
-    /// Plain `char`'s signedness on the target (C17 6.2.5p15).
-    plain_char: CharSignedness,
 
     // Pre-computed common type IDs for fast access
     pub void_id: TypeId,
@@ -1320,25 +1412,9 @@ pub struct TypeTable {
     /// and the named `complex_*_id` fields cover only the five floating bases.
     /// GNU complex integers need thirteen more, and naming each of them would
     /// spread the same lookup over eighteen fields.
-    complex_of: std::collections::HashMap<TypeId, TypeId>,
-    /// For each (size, alignment) of a vector over sixteen bytes, a struct
-    /// of that size and alignment holding nothing but bytes: what the
-    /// calling conventions pass and return such a vector as. See
-    /// [`Self::vector_memory_carrier`].
-    vector_memory_carriers: std::collections::HashMap<(ByteSize, u32), TypeId>,
-    /// For each one-lane floating vector, a struct holding nothing but it:
-    /// what System V passes such a vector as. See
-    /// [`Self::vector_wrapper_carrier`].
-    vector_wrapper_carriers: std::collections::HashMap<(TypeId, u32), TypeId>,
-    /// For each (size, alignment) of a floating vector of four bytes or
-    /// fewer, a struct of that size and alignment holding nothing but
-    /// bytes: what gcc's AAPCS64 passes such a vector as. See
-    /// [`Self::vector_stack_carrier`].
-    vector_stack_carriers: std::collections::HashMap<(ByteSize, u32), TypeId>,
-    /// For each integer vector of several lanes and four bytes or fewer, the
-    /// vector of as many lanes widened to fill eight bytes: what clang
-    /// returns it as on Darwin, by lane count. See [`Self::vector_widened`].
-    vector_widened: std::collections::HashMap<usize, TypeId>,
+    complex_of: HashMap<TypeId, TypeId>,
+    /// Pre-interned ABI carrier structs/vectors for GNU vector lowering.
+    vector_carriers: VectorCarriers,
     pub complex_float_id: TypeId,
     pub complex_double_id: TypeId,
     pub complex_longdouble_id: TypeId,
@@ -1365,15 +1441,11 @@ pub struct TypeTable {
     /// `__builtin_ms_va_list`: the `char *` variant
     /// [`TypeModifiers::MS_VA_LIST`] marks.
     pub ms_va_list_id: TypeId,
-    /// gcc's SVE builtin types made so far: each name, its type, and the
-    /// [`CompositeType::anon_id`] every qualified copy of it carries too.
-    /// See [`Self::sve_type`].
-    sve_types: Vec<(&'static str, TypeId, u32)>,
+    /// gcc's SVE builtin types made so far: each name, its type, and its
+    /// [`RecordId`], which every qualified view shares.
+    sve_types: Vec<(&'static str, TypeId, RecordId)>,
 }
 
-/// Parenthesize a declarator that has reached a `*` before an array or
-/// function suffix is appended, because a pointer binds looser than either.
-/// `int (*)[8]` is a pointer to an array; `int *[8]` is an array of pointers.
 /// Whose conventions [`TypeTable::format_declarator`] spells a type by.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Spelling {
@@ -1399,6 +1471,9 @@ fn qualifier_words(modifiers: TypeModifiers) -> impl Iterator<Item = &'static st
     .map(|(_, word)| word)
 }
 
+/// Parenthesize a declarator that has reached a `*` before an array or
+/// function suffix is appended, because a pointer binds looser than either.
+/// `int (*)[8]` is a pointer to an array; `int *[8]` is an array of pointers.
 fn parenthesize_if_pointer(decl: String) -> String {
     if decl.contains('*') {
         format!("({})", decl)
@@ -1407,156 +1482,131 @@ fn parenthesize_if_pointer(decl: String) -> String {
     }
 }
 
+/// Insert `typ` into raw interning storage (used during [`TypeTable::new`]
+/// before `Self` is constructed, avoiding `TypeId::INVALID` placeholders).
+fn intern_into(
+    types: &mut Vec<Type>,
+    unqualified_ids: &mut Vec<TypeId>,
+    lookup: &mut HashMap<TypeKey, TypeId>,
+    mut typ: Type,
+) -> TypeId {
+    if !matches!(typ.data, TypeData::Char) {
+        typ.modifiers.remove(TypeModifiers::SIGNED);
+    }
+    let key = TypeTable::make_key(&typ);
+    if let Some(ref k) = key {
+        if let Some(&existing_id) = lookup.get(k) {
+            return existing_id;
+        }
+    }
+    let dropped = Type::QUALIFIERS.union(TypeModifiers::REVERSE_ORDER);
+    let unqual_id = if typ.modifiers.intersects(dropped) {
+        let mut plain = typ.clone();
+        plain.modifiers.remove(dropped);
+        Some(intern_into(types, unqualified_ids, lookup, plain))
+    } else {
+        None
+    };
+    let id = TypeId(types.len() as u32);
+    types.push(typ);
+    unqualified_ids.push(unqual_id.unwrap_or(id));
+    if let Some(k) = key {
+        lookup.insert(k, id);
+    }
+    id
+}
+
 impl TypeTable {
-    /// Create a new type table with common types pre-interned
+    /// Create a new type table with common types pre-interned.
+    /// Every pre-interned `TypeId` is computed before constructing `Self`,
+    /// so no `TypeId::INVALID` placeholder ever exists in a `TypeTable`.
     pub fn new(target: &Target) -> Self {
-        let mut table = Self {
-            types: Vec::with_capacity(DEFAULT_TYPE_TABLE_CAPACITY),
-            lookup: HashMap::with_capacity(DEFAULT_TYPE_TABLE_CAPACITY),
-            next_anon_id: 0,
-            tag_copies: HashMap::new(),
-            qualified_tag_cache: HashMap::new(),
-            target: target.clone(),
-            pointer_width: target.pointer_width,
-            target_arch: target.arch,
-            target_os: target.os,
-            biggest_alignment: target.biggest_alignment(),
-            plain_char: target.plain_char,
-            void_id: TypeId::INVALID,
-            bool_id: TypeId::INVALID,
-            char_id: TypeId::INVALID,
-            schar_id: TypeId::INVALID,
-            uchar_id: TypeId::INVALID,
-            short_id: TypeId::INVALID,
-            ushort_id: TypeId::INVALID,
-            int_id: TypeId::INVALID,
-            uint_id: TypeId::INVALID,
-            long_id: TypeId::INVALID,
-            ulong_id: TypeId::INVALID,
-            longlong_id: TypeId::INVALID,
-            ulonglong_id: TypeId::INVALID,
-            int128_id: TypeId::INVALID,
-            uint128_id: TypeId::INVALID,
-            float_id: TypeId::INVALID,
-            double_id: TypeId::INVALID,
-            longdouble_id: TypeId::INVALID,
-            float16_id: TypeId::INVALID,
-            float128_id: TypeId::INVALID,
-            wchar_id: TypeId::INVALID,
-            char16_id: TypeId::INVALID,
-            char32_id: TypeId::INVALID,
-            complex_of: std::collections::HashMap::new(),
-            vector_memory_carriers: std::collections::HashMap::new(),
-            vector_wrapper_carriers: std::collections::HashMap::new(),
-            vector_stack_carriers: std::collections::HashMap::new(),
-            vector_widened: std::collections::HashMap::new(),
-            complex_float_id: TypeId::INVALID,
-            complex_double_id: TypeId::INVALID,
-            complex_longdouble_id: TypeId::INVALID,
-            complex_float16_id: TypeId::INVALID,
-            complex_float128_id: TypeId::INVALID,
-            void_ptr_id: TypeId::INVALID,
-            const_void_ptr_id: TypeId::INVALID,
-            char_ptr_id: TypeId::INVALID,
-            const_char_ptr_id: TypeId::INVALID,
-            volatile_void_ptr_id: TypeId::INVALID,
-            const_volatile_void_ptr_id: TypeId::INVALID,
-            int_ptr_id: TypeId::INVALID,
-            float_ptr_id: TypeId::INVALID,
-            double_ptr_id: TypeId::INVALID,
-            longdouble_ptr_id: TypeId::INVALID,
-            va_list_id: TypeId::INVALID,
-            ms_va_list_id: TypeId::INVALID,
-            sve_types: Vec::new(),
-        };
+        let mut types = Vec::with_capacity(DEFAULT_TYPE_TABLE_CAPACITY);
+        let mut unqualified_ids = Vec::with_capacity(DEFAULT_TYPE_TABLE_CAPACITY);
+        let mut lookup = HashMap::with_capacity(DEFAULT_TYPE_TABLE_CAPACITY);
+        let mut intern = |typ| intern_into(&mut types, &mut unqualified_ids, &mut lookup, typ);
 
         // Pre-intern common basic types
-        table.void_id = table.intern(Type::basic(TypeKind::Void));
-        table.bool_id = table.intern(Type::basic(TypeKind::Bool));
-        table.char_id = table.intern(Type::basic(TypeKind::Char));
-        table.schar_id = table.intern(Type::with_modifiers(TypeKind::Char, TypeModifiers::SIGNED));
-        table.uchar_id = table.intern(Type::with_modifiers(
+        let void_id = intern(Type::basic(TypeKind::Void));
+        let bool_id = intern(Type::basic(TypeKind::Bool));
+        let char_id = intern(Type::basic(TypeKind::Char));
+        let schar_id = intern(Type::with_modifiers(TypeKind::Char, TypeModifiers::SIGNED));
+        let uchar_id = intern(Type::with_modifiers(
             TypeKind::Char,
             TypeModifiers::UNSIGNED,
         ));
-        table.short_id = table.intern(Type::basic(TypeKind::Short));
-        table.ushort_id = table.intern(Type::with_modifiers(
+        let short_id = intern(Type::basic(TypeKind::Short));
+        let ushort_id = intern(Type::with_modifiers(
             TypeKind::Short,
             TypeModifiers::UNSIGNED,
         ));
-        table.int_id = table.intern(Type::basic(TypeKind::Int));
-        table.uint_id = table.intern(Type::with_modifiers(TypeKind::Int, TypeModifiers::UNSIGNED));
-        table.long_id = table.intern(Type::basic(TypeKind::Long));
-        table.ulong_id = table.intern(Type::with_modifiers(
+        let int_id = intern(Type::basic(TypeKind::Int));
+        let uint_id = intern(Type::with_modifiers(TypeKind::Int, TypeModifiers::UNSIGNED));
+        let long_id = intern(Type::basic(TypeKind::Long));
+        let ulong_id = intern(Type::with_modifiers(
             TypeKind::Long,
             TypeModifiers::UNSIGNED,
         ));
-        table.longlong_id = table.intern(Type::basic(TypeKind::LongLong));
-        table.ulonglong_id = table.intern(Type::with_modifiers(
+        let longlong_id = intern(Type::basic(TypeKind::LongLong));
+        let ulonglong_id = intern(Type::with_modifiers(
             TypeKind::LongLong,
             TypeModifiers::UNSIGNED,
         ));
-        table.int128_id = table.intern(Type::basic(TypeKind::Int128));
-        table.uint128_id = table.intern(Type::with_modifiers(
+        let int128_id = intern(Type::basic(TypeKind::Int128));
+        let uint128_id = intern(Type::with_modifiers(
             TypeKind::Int128,
             TypeModifiers::UNSIGNED,
         ));
-        table.float_id = table.intern(Type::basic(TypeKind::Float));
-        table.double_id = table.intern(Type::basic(TypeKind::Double));
-        table.longdouble_id = table.intern(Type::basic(TypeKind::LongDouble));
-        table.float16_id = table.intern(Type::basic(TypeKind::Float16));
-        table.float128_id = table.intern(Type::basic(TypeKind::Float128));
-        table.wchar_id = table.int_type_id(target.wchar_type());
-        table.char16_id = table.int_type_id(target.char16_type());
-        table.char32_id = table.int_type_id(target.char32_type());
+        let float_id = intern(Type::basic(TypeKind::Float));
+        let double_id = intern(Type::basic(TypeKind::Double));
+        let longdouble_id = intern(Type::basic(TypeKind::LongDouble));
+        let float16_id = intern(Type::basic(TypeKind::Float16));
+        let float128_id = intern(Type::basic(TypeKind::Float128));
+
+        let pick_int = |t: IntType| match t {
+            IntType::SChar => schar_id,
+            IntType::UChar => uchar_id,
+            IntType::Short => short_id,
+            IntType::UShort => ushort_id,
+            IntType::Int => int_id,
+            IntType::UInt => uint_id,
+            IntType::Long => long_id,
+            IntType::ULong => ulong_id,
+            IntType::LongLong => longlong_id,
+            IntType::ULongLong => ulonglong_id,
+        };
+        let wchar_id = pick_int(target.wchar_type());
+        let char16_id = pick_int(target.char16_type());
+        let char32_id = pick_int(target.char32_type());
 
         // Pre-intern complex types
-        table.complex_float_id = table.intern(Type::with_modifiers(
-            TypeKind::Float,
-            TypeModifiers::COMPLEX,
-        ));
-        table.complex_double_id = table.intern(Type::with_modifiers(
-            TypeKind::Double,
-            TypeModifiers::COMPLEX,
-        ));
-        table.complex_longdouble_id = table.intern(Type::with_modifiers(
-            TypeKind::LongDouble,
-            TypeModifiers::COMPLEX,
-        ));
-        table.complex_float16_id = table.intern(Type::with_modifiers(
-            TypeKind::Float16,
-            TypeModifiers::COMPLEX,
-        ));
-        table.complex_float128_id = table.intern(Type::with_modifiers(
-            TypeKind::Float128,
-            TypeModifiers::COMPLEX,
-        ));
+        let complex_float_id = intern(Type::complex(float_id));
+        let complex_double_id = intern(Type::complex(double_id));
+        let complex_longdouble_id = intern(Type::complex(longdouble_id));
+        let complex_float16_id = intern(Type::complex(float16_id));
+        let complex_float128_id = intern(Type::complex(float128_id));
 
         // Pre-intern the GNU complex integer types and record every
         // base/complex pair, so `make_complex` and `complex_base` are exact
         // inverses for both families.
-        let bases = [
-            table.char_id,
-            table.schar_id,
-            table.uchar_id,
-            table.short_id,
-            table.ushort_id,
-            table.int_id,
-            table.uint_id,
-            table.long_id,
-            table.ulong_id,
-            table.longlong_id,
-            table.ulonglong_id,
-            table.int128_id,
-            table.uint128_id,
-        ];
-        for base in bases {
-            let typ = table.get(base);
-            let cplx = table.intern(Type::with_modifiers(
-                typ.kind,
-                typ.modifiers | TypeModifiers::COMPLEX,
-            ));
-            table.complex_of.insert(base, cplx);
+        let mut complex_of = HashMap::new();
+        for base in [
+            char_id,
+            schar_id,
+            uchar_id,
+            short_id,
+            ushort_id,
+            int_id,
+            uint_id,
+            long_id,
+            ulong_id,
+            longlong_id,
+            ulonglong_id,
+            int128_id,
+            uint128_id,
+        ] {
+            let cplx = intern(Type::complex(base));
+            complex_of.insert(base, cplx);
         }
         // `_Float32`, `_Float64`, `_Float32x` and `_Float64x`, real and
         // complex, so `floating` can answer through `&self`.
@@ -1566,66 +1616,101 @@ impl TypeTable {
             (TypeKind::Double, FloatClass::Extended),
             (TypeKind::LongDouble, FloatClass::Extended),
         ] {
-            let real = table.intern(Type {
-                float_class: class,
-                ..Type::basic(kind)
-            });
-            let cplx = table.intern(Type {
-                float_class: class,
-                ..Type::with_modifiers(kind, TypeModifiers::COMPLEX)
-            });
-            table.complex_of.insert(real, cplx);
+            let real = intern(Type::floating(kind, class, TypeModifiers::empty()));
+            let cplx = intern(Type::complex(real));
+            complex_of.insert(real, cplx);
+            // `modf`'s pointers for `_FloatN` / `_FloatNx`, found by `pointer_to`.
+            intern(Type::pointer(real));
         }
         for (real, cplx) in [
-            (table.float_id, table.complex_float_id),
-            (table.double_id, table.complex_double_id),
-            (table.longdouble_id, table.complex_longdouble_id),
-            (table.float16_id, table.complex_float16_id),
-            (table.float128_id, table.complex_float128_id),
+            (float_id, complex_float_id),
+            (double_id, complex_double_id),
+            (longdouble_id, complex_longdouble_id),
+            (float16_id, complex_float16_id),
+            (float128_id, complex_float128_id),
         ] {
-            table.complex_of.insert(real, cplx);
+            complex_of.insert(real, cplx);
         }
 
         // Pre-intern common pointer types
-        table.void_ptr_id = table.intern(Type::pointer(table.void_id));
-        let const_void = table.intern(Type::with_modifiers(TypeKind::Void, TypeModifiers::CONST));
-        table.const_void_ptr_id = table.intern(Type::pointer(const_void));
-        table.char_ptr_id = table.intern(Type::pointer(table.char_id));
-        let const_char = table.intern(Type::with_modifiers(TypeKind::Char, TypeModifiers::CONST));
-        table.const_char_ptr_id = table.intern(Type::pointer(const_char));
-        let volatile_void = table.intern(Type::with_modifiers(
+        let void_ptr_id = intern(Type::pointer(void_id));
+        let const_void = intern(Type::with_modifiers(TypeKind::Void, TypeModifiers::CONST));
+        let const_void_ptr_id = intern(Type::pointer(const_void));
+        let char_ptr_id = intern(Type::pointer(char_id));
+        let const_char = intern(Type::with_modifiers(TypeKind::Char, TypeModifiers::CONST));
+        let const_char_ptr_id = intern(Type::pointer(const_char));
+        let volatile_void = intern(Type::with_modifiers(
             TypeKind::Void,
             TypeModifiers::VOLATILE,
         ));
-        table.volatile_void_ptr_id = table.intern(Type::pointer(volatile_void));
-        let const_volatile_void = table.intern(Type::with_modifiers(
+        let volatile_void_ptr_id = intern(Type::pointer(volatile_void));
+        let const_volatile_void = intern(Type::with_modifiers(
             TypeKind::Void,
             TypeModifiers::CONST | TypeModifiers::VOLATILE,
         ));
-        table.const_volatile_void_ptr_id = table.intern(Type::pointer(const_volatile_void));
-        table.int_ptr_id = table.intern(Type::pointer(table.int_id));
-        table.float_ptr_id = table.intern(Type::pointer(table.float_id));
-        table.double_ptr_id = table.intern(Type::pointer(table.double_id));
-        table.longdouble_ptr_id = table.intern(Type::pointer(table.longdouble_id));
-        // `modf`'s pointers for the `_FloatN` and `_FloatNx` types, which
-        // `pointer_to` finds here.
-        for (kind, class) in [
-            (TypeKind::Float, FloatClass::Interchange),
-            (TypeKind::Double, FloatClass::Interchange),
-            (TypeKind::Double, FloatClass::Extended),
-            (TypeKind::LongDouble, FloatClass::Extended),
-        ] {
-            let real = table.floating(kind, class);
-            table.intern(Type::pointer(real));
-        }
-        table.intern(Type::pointer(table.float128_id));
-        table.va_list_id = table.intern(Type::basic(TypeKind::VaList));
-        table.ms_va_list_id = table.intern(Type {
-            modifiers: TypeModifiers::MS_VA_LIST,
-            ..Type::pointer(table.char_id)
-        });
+        let const_volatile_void_ptr_id = intern(Type::pointer(const_volatile_void));
+        let int_ptr_id = intern(Type::pointer(int_id));
+        let float_ptr_id = intern(Type::pointer(float_id));
+        let double_ptr_id = intern(Type::pointer(double_id));
+        let longdouble_ptr_id = intern(Type::pointer(longdouble_id));
+        intern(Type::pointer(float128_id));
+        let va_list_id = intern(Type::basic(TypeKind::VaList));
+        let ms_va_list_id = intern(Type::pointer_with_modifiers(
+            char_id,
+            TypeModifiers::MS_VA_LIST,
+        ));
 
-        table
+        Self {
+            types,
+            unqualified_ids,
+            lookup,
+            records: Vec::new(),
+            enums: Vec::new(),
+            target: target.clone(),
+            void_id,
+            bool_id,
+            char_id,
+            schar_id,
+            uchar_id,
+            short_id,
+            ushort_id,
+            int_id,
+            uint_id,
+            long_id,
+            ulong_id,
+            longlong_id,
+            ulonglong_id,
+            int128_id,
+            uint128_id,
+            float_id,
+            double_id,
+            longdouble_id,
+            float16_id,
+            float128_id,
+            wchar_id,
+            char16_id,
+            char32_id,
+            complex_of,
+            vector_carriers: VectorCarriers::default(),
+            complex_float_id,
+            complex_double_id,
+            complex_longdouble_id,
+            complex_float16_id,
+            complex_float128_id,
+            void_ptr_id,
+            const_void_ptr_id,
+            char_ptr_id,
+            const_char_ptr_id,
+            volatile_void_ptr_id,
+            const_volatile_void_ptr_id,
+            int_ptr_id,
+            float_ptr_id,
+            double_ptr_id,
+            longdouble_ptr_id,
+            va_list_id,
+            ms_va_list_id,
+            sve_types: Vec::new(),
+        }
     }
 
     /// The type a [`Target`]'s ABI choice names.
@@ -1664,114 +1749,74 @@ impl TypeTable {
         .find(|&id| self.value_bits(id) == want)
     }
 
-    /// A fresh identity for a tagless composite definition; see
-    /// [`CompositeType::anon_id`].
-    pub fn fresh_anon_id(&mut self) -> u32 {
-        self.next_anon_id += 1;
-        self.next_anon_id
+    /// Allocate a fresh struct/union definition in the record arena.
+    pub fn alloc_record(&mut self, def: RecordDef) -> RecordId {
+        let id = RecordId(self.records.len() as u32);
+        self.records.push(def);
+        id
+    }
+
+    /// Allocate a fresh enum definition in the enum arena.
+    pub fn alloc_enum(&mut self, def: EnumDef) -> EnumId {
+        let id = EnumId(self.enums.len() as u32);
+        self.enums.push(def);
+        id
+    }
+
+    /// Intern a new struct definition and return its `TypeId`.
+    pub fn intern_struct(&mut self, def: RecordDef) -> TypeId {
+        let rid = self.alloc_record(def);
+        self.intern(Type::record_ref(TypeKind::Struct, rid))
+    }
+
+    /// Intern a new union definition and return its `TypeId`.
+    pub fn intern_union(&mut self, def: RecordDef) -> TypeId {
+        let rid = self.alloc_record(def);
+        self.intern(Type::record_ref(TypeKind::Union, rid))
+    }
+
+    /// Intern a new enum definition and return its `TypeId`.
+    pub fn intern_enum(&mut self, def: EnumDef) -> TypeId {
+        let eid = self.alloc_enum(def);
+        self.intern(Type::enum_ref(eid))
+    }
+
+    /// Intern a forward-declared struct with tag `tag`.
+    pub fn intern_incomplete_struct(&mut self, tag: StringId) -> TypeId {
+        self.intern_struct(RecordDef::incomplete(Some(tag)))
+    }
+
+    /// Intern a forward-declared union with tag `tag`.
+    pub fn intern_incomplete_union(&mut self, tag: StringId) -> TypeId {
+        self.intern_union(RecordDef::incomplete(Some(tag)))
+    }
+
+    /// Intern a forward-declared enum with tag `tag`.
+    pub fn intern_incomplete_enum(&mut self, tag: StringId) -> TypeId {
+        self.intern_enum(EnumDef::incomplete(Some(tag)))
     }
 
     /// Intern a type, returning its unique ID.
-    /// Deduplicates equivalent types (same ID for equivalent types).
-    pub fn intern(&mut self, mut typ: Type) -> TypeId {
-        // Try to create a key for deduplication
-        if let Some(key) = self.make_key(&typ) {
-            if let Some(&existing_id) = self.lookup.get(&key) {
-                return existing_id;
-            }
-            let id = TypeId(self.types.len() as u32);
-            self.types.push(typ);
-            self.lookup.insert(key, id);
-            id
-        } else {
-            // Deduplicate qualified references to an already-interned tagged
-            // struct/union/enum so `const struct S` does not clone the member
-            // list on every reference.
-            if typ.explicit_align.is_none() {
-                if let Some(tag_id) = typ.composite.as_deref().and_then(|c| c.tag_type) {
-                    let mods = typ.modifiers.bits();
-                    if let Some(&existing_id) = self.qualified_tag_cache.get(&(tag_id, mods)) {
-                        return existing_id;
-                    }
-                    let id = TypeId(self.types.len() as u32);
-                    self.qualified_tag_cache.insert((tag_id, mods), id);
-                    if tag_id != id {
-                        self.tag_copies.entry(tag_id).or_default().push(id);
-                    }
-                    self.types.push(typ);
-                    return id;
-                }
-            }
-            let id = TypeId(self.types.len() as u32);
-            self.note_tag_type(&mut typ, id);
-            self.types.push(typ);
-            id
-        }
+    /// Deduplicates equivalent types and canonicalizes redundant `SIGNED` on
+    /// non-`Char` kinds. Every qualified or reverse-storage type automatically
+    /// interns its unqualified counterpart so [`Self::unqualified`] is an O(1)
+    /// `&self` read.
+    pub fn intern(&mut self, typ: Type) -> TypeId {
+        intern_into(
+            &mut self.types,
+            &mut self.unqualified_ids,
+            &mut self.lookup,
+            typ,
+        )
     }
 
-    /// Tie a tagged type being interned as `id` to the tag it stands for:
-    /// the first one interned is the tag's own type, and every later one is a
-    /// copy of it. Every copy is recorded so tag completion and
-    /// `transparent_union` updates reach all qualified views of the tag.
-    fn note_tag_type(&mut self, typ: &mut Type, id: TypeId) {
-        let Some(composite) = typ.composite.as_deref_mut() else {
-            return;
-        };
-        if composite.tag.is_none() {
-            return;
-        }
-        let tag_type = *composite.tag_type.get_or_insert(id);
-        if typ.explicit_align.is_none() {
-            self.qualified_tag_cache
-                .entry((tag_type, typ.modifiers.bits()))
-                .or_insert(id);
-        }
-        if tag_type != id {
-            self.tag_copies.entry(tag_type).or_default().push(id);
-        }
-    }
-
-    /// Create lookup key for deduplication (None for non-deduplicatable types)
-    fn make_key(&self, typ: &Type) -> Option<TypeKey> {
-        // Don't deduplicate types with composite data (structs/unions/enums have identity)
-        if typ.composite.is_some() {
-            return None;
-        }
+    /// Create lookup key for deduplication (`None` for types with explicit alignment).
+    fn make_key(typ: &Type) -> Option<TypeKey> {
         // Don't deduplicate types with explicit alignment (typedef aligned types are unique)
         if typ.explicit_align.is_some() {
             return None;
         }
-
-        match typ.kind {
-            TypeKind::Pointer => {
-                let base = typ.base?;
-                Some(TypeKey::Pointer(base, typ.modifiers.bits()))
-            }
-            TypeKind::Array => {
-                let base = typ.base?;
-                Some(TypeKey::Array(base, typ.extent, typ.modifiers.bits()))
-            }
-            TypeKind::Function => {
-                let ret = typ.base?;
-                Some(TypeKey::Function {
-                    ret,
-                    params: typ.params.clone(),
-                    variadic: typ.variadic,
-                    noreturn: typ.noreturn,
-                    returns_twice: typ.returns_twice,
-                    nothrow: typ.nothrow,
-                    conv: typ.conv,
-                    nocf_check: typ.nocf_check,
-                    vector_pcs: typ.vector_pcs,
-                    modifiers: typ.modifiers.bits(),
-                })
-            }
-            _ => Some(TypeKey::Basic(
-                typ.kind,
-                typ.modifiers.bits(),
-                typ.float_class,
-            )),
-        }
+        Some(TypeKey(typ.data.clone(), typ.modifiers.bits()))
     }
 
     /// Get a type by ID (returns reference)
@@ -1780,97 +1825,49 @@ impl TypeTable {
     }
 
     /// Complete an incomplete struct/union type with its full definition.
-    /// This updates the type in place so that all existing pointers to
-    /// the incomplete type will now see the complete type.
-    pub fn complete_struct(&mut self, id: TypeId, composite: CompositeType) {
+    /// Single write into the record arena: all existing pointers, typedefs,
+    /// and qualified views share the same [`RecordId`] and see it immediately.
+    pub fn complete_struct(&mut self, id: TypeId, def: RecordDef) {
         debug_assert!(
             matches!(self.kind(id), TypeKind::Struct | TypeKind::Union),
             "complete_struct called on non-struct/union type"
         );
-        self.complete_tag(id, composite, TypeModifiers::empty());
+        if let Some(rid) = self.get(id).record() {
+            self.records[rid.0 as usize] = def;
+        }
     }
 
-    /// Complete a forward-declared enum with its definition, in place, as
-    /// [`Self::complete_struct`] does a struct: every typedef, member and
-    /// pointee declared through the forward reference sees the enum's size,
-    /// and its signedness when the underlying type is unsigned.
-    pub fn complete_enum(&mut self, id: TypeId, composite: CompositeType, unsigned: bool) {
+    /// Complete a forward-declared enum with its definition in place.
+    /// Single write into the enum arena: all qualified views share the same
+    /// [`EnumId`] and immediately see its size and signedness.
+    pub fn complete_enum(&mut self, id: TypeId, def: EnumDef) {
         debug_assert!(
             self.kind(id) == TypeKind::Enum,
             "complete_enum called on a non-enum type"
         );
-        let sign = if unsigned {
-            TypeModifiers::UNSIGNED
-        } else {
-            TypeModifiers::empty()
-        };
-        self.complete_tag(id, composite, sign);
-    }
-
-    /// Give the tag's type `id`, and every qualified copy of it, the
-    /// definition's composite and `added` modifiers. Each copy keeps its own
-    /// qualifiers.
-    fn complete_tag(&mut self, id: TypeId, composite: CompositeType, added: TypeModifiers) {
-        let tag_type = self.composite(id).and_then(|c| c.tag_type).unwrap_or(id);
-        let copies = self.tag_copies.get(&tag_type).cloned().unwrap_or_default();
-        let composite = CompositeType {
-            tag_type: Some(tag_type),
-            ..composite
-        };
-        for copy in std::iter::once(tag_type).chain(copies) {
-            let typ = &mut self.types[copy.0 as usize];
-            typ.composite = Some(Box::new(composite.clone()));
-            typ.modifiers |= added;
+        if let Some(eid) = self.get(id).enum_id() {
+            self.enums[eid.0 as usize] = def;
         }
     }
 
     // Type query methods (moved from Type to TypeTable)
 
     pub fn kind(&self, id: TypeId) -> TypeKind {
-        self.get(id).kind
+        self.get(id).kind()
     }
 
     pub fn modifiers(&self, id: TypeId) -> TypeModifiers {
         self.get(id).modifiers
     }
 
-    /// Get the base type ID (for pointers, arrays, functions)
+    /// Get the base type ID (for pointers, arrays, complex, vectors, functions)
     pub fn base_type(&self, id: TypeId) -> Option<TypeId> {
-        self.get(id).base
+        self.get(id).base()
     }
 
-    /// The type `id` denotes, without the [`Type::DECL_SPECIFIERS`] of the
-    /// declaration it was read from.
-    ///
-    /// The parser records a declaration's storage class on its base type and
-    /// copies it onto the declarator's derived type, so `static int *p` is a
-    /// `static` pointer to a `static int`, and the bits sit at every level a
-    /// later derivation can reach: an element (`a[i]`), a pointee (`*p`), a
-    /// return type. Anything that takes the type of an existing declaration
-    /// -- `typeof`, a redeclaration check -- must come through here, or it
-    /// inherits the other declaration's storage class along with its type.
-    pub fn without_decl_specifiers(&mut self, id: TypeId) -> TypeId {
-        let t = self.get(id);
-        let base = t.base;
-        let params = t.params.clone();
-        let new_base = base.map(|b| self.without_decl_specifiers(b));
-        let new_params = params.as_ref().map(|ps| {
-            ps.iter()
-                .map(|&p| self.without_decl_specifiers(p))
-                .collect::<Vec<_>>()
-        });
-        let t = self.get(id);
-        if !t.modifiers.intersects(Type::DECL_SPECIFIERS)
-            && new_base == base
-            && new_params == params
-        {
-            return id;
-        }
-        let mut stripped = t.clone();
-        stripped.modifiers.remove(Type::DECL_SPECIFIERS);
-        stripped.base = new_base;
-        stripped.params = new_params;
-        self.intern(stripped)
+    /// Get the function signature payload of `id`, if it is a function type.
+    pub fn fn_type(&self, id: TypeId) -> Option<&FnType> {
+        self.get(id).fn_type()
     }
 
     /// `id` as `__typeof__` gives it: without what a function's
@@ -1883,7 +1880,8 @@ impl TypeTable {
     /// `__typeof__(f)`; `__typeof__(*f)` and `__typeof__(&f)` keep it.
     pub fn without_function_decl_attrs(&mut self, id: TypeId, of_name: bool) -> TypeId {
         let t = self.get(id);
-        let (base, params) = (t.base, t.params.clone());
+        let base = t.base();
+        let params = t.fn_type().and_then(|f| f.params.clone());
         let new_base = base.map(|b| self.without_function_decl_attrs(b, false));
         let new_params = params.as_ref().map(|ps| {
             ps.iter()
@@ -1891,78 +1889,88 @@ impl TypeTable {
                 .collect::<Vec<_>>()
         });
         let t = self.get(id);
-        let is_fn = t.kind == TypeKind::Function;
-        let drops_noreturn = is_fn && of_name && t.noreturn;
-        if !(is_fn && (t.returns_twice || t.nothrow) || drops_noreturn)
-            && new_base == base
-            && new_params == params
-        {
+        let fn_attr_change = t
+            .fn_type()
+            .is_some_and(|f| f.returns_twice || f.nothrow || (of_name && f.noreturn));
+        if !fn_attr_change && new_base == base && new_params == params {
             return id;
         }
         let mut bare = t.clone();
-        bare.base = new_base;
-        bare.params = new_params;
-        bare.returns_twice = false;
-        bare.nothrow = false;
-        bare.noreturn &= !drops_noreturn;
+        if let Some(nb) = new_base {
+            bare.set_base(nb);
+        }
+        if let Some(f) = bare.fn_type_mut() {
+            f.params = new_params;
+            f.returns_twice = false;
+            f.nothrow = false;
+            if of_name {
+                f.noreturn = false;
+            }
+        }
         self.intern(bare)
     }
 
-    /// Look up an existing pointer type to the given base type
-    /// Returns void_ptr_id if not found (since all pointers are same size)
-    pub fn pointer_to(&self, base: TypeId) -> TypeId {
-        // Look for an existing pointer to this base type
-        let key = TypeKey::Pointer(base, 0); // No modifiers
-        if let Some(&id) = self.lookup.get(&key) {
-            return id;
-        }
-        // All pointers are same size, so void* works as fallback
-        self.void_ptr_id
+    /// Look up an already-interned unqualified pointer to `base`, returning
+    /// `None` if no such pointer has been interned.
+    ///
+    /// Callers with `&mut TypeTable` should call `intern(Type::pointer(base))`.
+    /// Callers in IR lowering that only need a pointer-width type (and do not
+    /// inspect the pointee) should call [`Self::pointer_to_or_void`].
+    pub fn pointer_to(&self, base: TypeId) -> Option<TypeId> {
+        let key = TypeKey(TypeData::Pointer { to: base }, 0);
+        self.lookup.get(&key).copied()
+    }
+
+    /// Look up an already-interned pointer to `base`, explicitly falling back
+    /// to `void *` when only pointer width/ABI matters (not the pointee type).
+    pub fn pointer_to_or_void(&self, base: TypeId) -> TypeId {
+        self.pointer_to(base).unwrap_or(self.void_ptr_id)
     }
 
     // Type-shape accessors
 
     /// The extent of an array type; [`ArrayExtent::Unknown`] for any other.
     pub fn array_extent(&self, id: TypeId) -> ArrayExtent {
-        self.get(id).extent
+        self.get(id).extent()
     }
 
-    /// Has this struct or union been defined, as opposed to merely declared?
-    ///
-    /// A forward declaration interns a composite marked incomplete, so a
-    /// `struct U;` never followed by a definition answers false here and its
-    /// size may not be taken. Any other kind answers true: the question is
-    /// only meaningful for a composite.
+    /// Has this struct, union, or enum been defined, as opposed to merely declared?
     pub fn is_composite_complete(&self, id: TypeId) -> bool {
-        self.get(id)
-            .composite
-            .as_deref()
-            .is_none_or(|c| c.is_complete)
+        if let Some(rec) = self.composite(id) {
+            rec.is_complete
+        } else if let Some(en) = self.enum_def(id) {
+            en.is_complete
+        } else {
+            true
+        }
     }
 
     /// Whether `member` is a flexible array member: an array with no bound,
     /// which C17 6.7.2.1p18 allows only as the last member of a structure.
     pub fn is_flexible_array_member(&self, member: &StructMember) -> bool {
-        member.bit_width.is_none() && self.is_incomplete_array(member.typ)
+        !member.is_bitfield() && self.is_incomplete_array(member.typ)
     }
 
     /// Whether `id` is an array of unknown size (C17 6.2.5p22) -- `int[]`,
     /// not `int[n]`, which is complete.
     pub fn is_incomplete_array(&self, id: TypeId) -> bool {
-        let typ = self.get(id);
-        typ.kind == TypeKind::Array && typ.extent == ArrayExtent::Unknown
+        matches!(
+            self.get(id).data,
+            TypeData::Array {
+                extent: ArrayExtent::Unknown,
+                ..
+            }
+        )
     }
 
     /// Whether an object of type `id` ends in storage with no bound: it is an
     /// array of unknown size, or a structure whose flexible array member is
     /// last.
     pub fn has_unbounded_tail(&self, id: TypeId) -> bool {
-        match self.kind(id) {
-            TypeKind::Array => self.get(id).extent == ArrayExtent::Unknown,
-            TypeKind::Struct => self
-                .get(id)
-                .composite
-                .as_ref()
+        match self.get(id).data {
+            TypeData::Array { extent, .. } => extent == ArrayExtent::Unknown,
+            TypeData::Struct(_) => self
+                .composite(id)
                 .and_then(|c| c.members.last())
                 .is_some_and(|m| self.is_flexible_array_member(m)),
             _ => false,
@@ -1981,15 +1989,11 @@ impl TypeTable {
     pub fn variable_array_levels(&self, id: TypeId) -> usize {
         let mut levels = 0;
         let mut cur = id;
-        while self.kind(cur) == TypeKind::Array {
-            let typ = self.get(cur);
-            if typ.extent == ArrayExtent::Variable {
+        while let TypeData::Array { of, extent } = self.get(cur).data {
+            if extent == ArrayExtent::Variable {
                 levels += 1;
             }
-            match typ.base {
-                Some(base) => cur = base,
-                None => break,
-            }
+            cur = of;
         }
         levels
     }
@@ -2001,23 +2005,14 @@ impl TypeTable {
         let mut total = 0;
         let mut cur = id;
         loop {
-            match self.kind(cur) {
-                TypeKind::Array => {
-                    let typ = self.get(cur);
-                    if typ.extent == ArrayExtent::Variable {
+            match self.get(cur).data {
+                TypeData::Array { of, extent } => {
+                    if extent == ArrayExtent::Variable {
                         total += 1;
                     }
-                    let Some(base) = typ.base else {
-                        break;
-                    };
-                    cur = base;
+                    cur = of;
                 }
-                TypeKind::Pointer => {
-                    let Some(base) = self.get(cur).base else {
-                        break;
-                    };
-                    cur = base;
-                }
+                TypeData::Pointer { to } => cur = to,
                 _ => break,
             }
         }
@@ -2025,44 +2020,53 @@ impl TypeTable {
     }
 
     // The two below are read by `parse::test_parser` and by nothing in the
-    // compiler, which reaches a signature through `Type::func_params` and
-    // `Type::variadic` directly. They stay gated so that stays visible.
+    // compiler, which reaches a signature through `TypeTable::fn_type`
+    // directly. They stay gated so that stays visible.
 
     /// Get function parameters
     #[cfg(test)]
     pub fn params(&self, id: TypeId) -> Option<&Vec<TypeId>> {
-        self.get(id).params.as_ref()
+        self.fn_type(id).and_then(|f| f.params.as_ref())
     }
 
     #[cfg(test)]
     pub fn is_variadic(&self, id: TypeId) -> bool {
-        self.get(id).variadic
+        self.fn_type(id).is_some_and(|f| f.variadic)
     }
 
-    /// Get composite type data (for struct/union/enum)
-    pub fn composite(&self, id: TypeId) -> Option<&CompositeType> {
-        self.get(id).composite.as_deref()
+    /// Get struct/union record definition from the record arena.
+    pub fn composite(&self, id: TypeId) -> Option<&RecordDef> {
+        self.get(id)
+            .record()
+            .map(|rid| &self.records[rid.0 as usize])
+    }
+
+    /// Get enum definition from the enum arena.
+    pub fn enum_def(&self, id: TypeId) -> Option<&EnumDef> {
+        self.get(id)
+            .enum_id()
+            .map(|eid| &self.enums[eid.0 as usize])
+    }
+
+    /// Tag name of a struct, union, or enum, if any.
+    pub fn tag_name(&self, id: TypeId) -> Option<StringId> {
+        self.composite(id)
+            .and_then(|r| r.tag)
+            .or_else(|| self.enum_def(id).and_then(|e| e.tag))
+    }
+
+    /// Tag name of a `Type` value (for parser code holding a `Type` directly).
+    pub fn type_tag_name(&self, typ: &Type) -> Option<StringId> {
+        typ.record()
+            .and_then(|rid| self.records[rid.0 as usize].tag)
+            .or_else(|| typ.enum_id().and_then(|eid| self.enums[eid.0 as usize].tag))
     }
 
     /// Mark a union `__attribute__((transparent_union))`.
-    ///
-    /// In place, like `complete_struct`: glibc spells the attribute on a
-    /// typedef of an *anonymous* union, so re-interning a clone would hand
-    /// back a fresh `TypeId` that every existing reference would then have to
-    /// match structurally. Composites are never deduplicated, so the identity
-    /// this preserves is the one the rest of the compiler already relies on.
+    /// Single write in the record arena: every qualified view shares the same `RecordId`.
     pub fn set_transparent_union(&mut self, id: TypeId) {
-        let tag_type = self.composite(id).and_then(|c| c.tag_type);
-        if let Some(c) = self.types[id.0 as usize].composite.as_deref_mut() {
-            c.transparent = true;
-        }
-        if let Some(tag_id) = tag_type {
-            let copies = self.tag_copies.get(&tag_id).cloned().unwrap_or_default();
-            for copy in std::iter::once(tag_id).chain(copies) {
-                if let Some(c) = self.types[copy.0 as usize].composite.as_deref_mut() {
-                    c.transparent = true;
-                }
-            }
+        if let Some(rid) = self.get(id).record() {
+            self.records[rid.0 as usize].transparent = true;
         }
     }
 
@@ -2073,7 +2077,7 @@ impl TypeTable {
     /// makes this usable as the guard at every call site.
     ///
     /// Unnamed zero-width bit-fields are skipped. They are not declared
-    /// members in the sense gcc's rule means, and `CompositeType::members` is
+    /// members in the sense gcc's rule means, and `RecordDef::members` is
     /// unfiltered, so one would otherwise decide the whole ABI of the union.
     pub fn transparent_union_first_member(&self, id: TypeId) -> Option<TypeId> {
         if self.kind(id) != TypeKind::Union {
@@ -2085,7 +2089,7 @@ impl TypeTable {
         }
         comp.members
             .iter()
-            .find(|m| m.bit_width != Some(0))
+            .find(|m| m.bit_width() != Some(0))
             .map(|m| m.typ)
     }
 
@@ -2104,7 +2108,7 @@ impl TypeTable {
         self.composite(id)?
             .members
             .iter()
-            .filter(|m| m.bit_width.is_none() && m.name != StringId::EMPTY)
+            .filter(|m| !m.is_bitfield() && m.name != StringId::EMPTY)
             .find(|m| self.types_compatible(m.typ, operand))
             .map(|m| m.name)
     }
@@ -2147,8 +2151,7 @@ impl TypeTable {
         let typ = self.get(id);
         let unsigned = self.spelled_unsigned(id);
         let pick = |s: IntType| if unsigned { s.to_unsigned() } else { s };
-        let int = match typ.kind {
-            _ if typ.modifiers.contains(TypeModifiers::COMPLEX) => None,
+        let int = match typ.kind() {
             TypeKind::Char if unsigned => Some(IntType::UChar),
             TypeKind::Char if typ.modifiers.contains(TypeModifiers::SIGNED) => Some(IntType::SChar),
             TypeKind::Char => return Some("char"),
@@ -2206,8 +2209,8 @@ impl TypeTable {
     ) -> String {
         let typ = self.get(id);
 
-        match typ.kind {
-            TypeKind::Pointer if typ.modifiers.contains(TypeModifiers::MS_VA_LIST) => {
+        match &typ.data {
+            TypeData::Pointer { .. } if typ.modifiers.contains(TypeModifiers::MS_VA_LIST) => {
                 let mut name = String::from("__builtin_ms_va_list");
                 if !decl.is_empty() {
                     name.push(' ');
@@ -2216,7 +2219,7 @@ impl TypeTable {
                 name
             }
 
-            TypeKind::Pointer => {
+            TypeData::Pointer { to } => {
                 // Qualifiers on the pointer belong after the star -- the
                 // `const` in `char *const` qualifies the pointer, not the char.
                 let mut inner = String::from("*");
@@ -2235,21 +2238,16 @@ impl TypeTable {
                     }
                     inner.push_str(&decl);
                 }
-                match typ.base {
-                    Some(base) => self.format_declarator(base, inner, idents, style),
-                    None => inner,
-                }
+                self.format_declarator(*to, inner, idents, style)
             }
 
             // gcc's spelling, which names what the type is rather than how
             // it is laid out.
-            TypeKind::Array if typ.modifiers.contains(TypeModifiers::VECTOR) => {
+            TypeData::Vector { of, lanes } => {
                 let mut name = String::new();
-                if typ.modifiers.contains(TypeModifiers::CONST) {
-                    name.push_str("const ");
-                }
-                if typ.modifiers.contains(TypeModifiers::VOLATILE) {
-                    name.push_str("volatile ");
+                for word in qualifier_words(typ.modifiers) {
+                    name.push_str(word);
+                    name.push(' ');
                 }
                 if let Some(space) = AddressSpace::of(typ.modifiers).keyword() {
                     name.push_str(space);
@@ -2258,53 +2256,71 @@ impl TypeTable {
                 if let Some(advsimd) = self.advsimd_name(id) {
                     name.push_str(&advsimd);
                 } else {
-                    let elem = typ
-                        .base
-                        .map(|b| self.format_declarator(b, String::new(), idents, style));
-                    name.push_str(&format!(
-                        "__vector({}) {}",
-                        typ.extent.known().unwrap_or(0),
-                        elem.unwrap_or_default()
-                    ));
+                    let elem = self.format_declarator(*of, String::new(), idents, style);
+                    name.push_str(&format!("__vector({lanes}) {elem}"));
                 }
                 if !decl.is_empty() {
-                    name.push(' ');
+                    let named = decl.starts_with(|c: char| c.is_alphabetic() || c == '_');
+                    if named || decl.contains('*') {
+                        name.push(' ');
+                    }
                     name.push_str(&decl);
                 }
                 name
             }
 
-            TypeKind::Array => {
+            TypeData::Complex { of } => {
+                let mut result = String::new();
+                for word in qualifier_words(typ.modifiers) {
+                    result.push_str(word);
+                    result.push(' ');
+                }
+                if let Some(space) = AddressSpace::of(typ.modifiers).keyword() {
+                    result.push_str(space);
+                    result.push(' ');
+                }
+                result.push_str(&self.format_declarator(*of, String::new(), idents, style));
+                result.push_str(" _Complex");
+                if !decl.is_empty() {
+                    let named = decl.starts_with(|c: char| c.is_alphabetic() || c == '_');
+                    if named || decl.contains('*') {
+                        result.push(' ');
+                    }
+                    result.push_str(&decl);
+                }
+                result
+            }
+
+            TypeData::Array { .. } => {
                 let mut extents = parenthesize_if_pointer(decl);
                 let mut cur = id;
                 let element = loop {
-                    let t = self.get(cur);
-                    if t.kind != TypeKind::Array {
-                        break Some(cur);
-                    }
-                    // Outermost extent first, as the declaration writes it.
-                    // gcc names a variable extent by its expression, which
-                    // the type does not hold; `[]` is what it would print
-                    // for none.
-                    match t.extent {
-                        ArrayExtent::Known(size) => extents.push_str(&format!("[{}]", size)),
-                        ArrayExtent::Variable | ArrayExtent::Unknown => extents.push_str("[]"),
-                    }
-                    match t.base {
-                        Some(base) => cur = base,
-                        None => break None,
+                    match self.get(cur).data {
+                        TypeData::Array { of, extent } => {
+                            // Outermost extent first, as the declaration writes it.
+                            // gcc names a variable extent by its expression, which
+                            // the type does not hold; `[]` is what it would print
+                            // for none.
+                            match extent {
+                                ArrayExtent::Known(size) => {
+                                    extents.push_str(&format!("[{}]", size))
+                                }
+                                ArrayExtent::Variable | ArrayExtent::Unknown => {
+                                    extents.push_str("[]")
+                                }
+                            }
+                            cur = of;
+                        }
+                        _ => break cur,
                     }
                 };
-                match element {
-                    Some(element) => self.format_declarator(element, extents, idents, style),
-                    None => extents,
-                }
+                self.format_declarator(element, extents, idents, style)
             }
 
-            TypeKind::Function => {
+            TypeData::Function(ft) => {
                 // gcc's spelling of a convention other than the default,
                 // inside the declarator: `long (__attribute__((ms_abi)) *)(long)`.
-                let decl = match typ.conv {
+                let decl = match ft.conv {
                     CallingConv::C => decl,
                     CallingConv::Win64 if decl.is_empty() => " __attribute__((ms_abi))".to_string(),
                     CallingConv::Win64 => format!("__attribute__((ms_abi)) {decl}"),
@@ -2312,13 +2328,13 @@ impl TypeTable {
                 // And `nocf_check`, which gcc spells only inside a declarator:
                 // `void (__attribute__((nocf_check)) *)(void)`, but the
                 // function type itself as `void(void)`.
-                let decl = if typ.nocf_check && !decl.is_empty() {
+                let decl = if ft.nocf_check && !decl.is_empty() {
                     format!("__attribute__((nocf_check)) {}", decl.trim_start())
                 } else {
                     decl
                 };
                 // `aarch64_vector_pcs` likewise.
-                let decl = if typ.vector_pcs && !decl.is_empty() {
+                let decl = if ft.vector_pcs && !decl.is_empty() {
                     format!("__attribute__((aarch64_vector_pcs)) {}", decl.trim_start())
                 } else {
                     decl
@@ -2328,12 +2344,12 @@ impl TypeTable {
                     sig.push(' ');
                 }
                 sig.push('(');
-                match &typ.params {
+                match &ft.params {
                     // 6.7.6.3p14 puts the line at "prototype or not", not at
                     // "zero parameters": `(void)` says there are none, an empty
                     // identifier list says nothing at all. They are distinct
                     // types, so a diagnostic must spell them apart.
-                    Some(params) if params.is_empty() && !typ.variadic => {
+                    Some(params) if params.is_empty() && !ft.variadic => {
                         sig.push_str("void");
                     }
                     Some(params) => {
@@ -2348,7 +2364,7 @@ impl TypeTable {
                                 style,
                             ));
                         }
-                        if typ.variadic {
+                        if ft.variadic {
                             if !params.is_empty() {
                                 sig.push_str(", ");
                             }
@@ -2360,13 +2376,11 @@ impl TypeTable {
                     None => {}
                 }
                 sig.push(')');
-                match typ.base {
-                    Some(ret) => self.format_declarator(ret, sig, idents, style),
-                    None => sig,
-                }
+                self.format_declarator(ft.ret, sig, idents, style)
             }
 
             _ => {
+                let kind = typ.kind();
                 let mut result = String::new();
                 for word in qualifier_words(typ.modifiers) {
                     result.push_str(word);
@@ -2387,42 +2401,28 @@ impl TypeTable {
                     // the source wrote. Plain `char` is an unsigned type on
                     // aarch64 Linux and is still `char` here.
                     result.push_str("unsigned ");
-                } else if typ.modifiers.contains(TypeModifiers::SIGNED)
-                    && typ.kind == TypeKind::Char
-                {
+                } else if typ.modifiers.contains(TypeModifiers::SIGNED) && kind == TypeKind::Char {
                     result.push_str("signed ");
                 }
 
-                match typ.kind {
+                match kind {
                     _ if gcc_int.is_some() => {}
                     TypeKind::Struct if self.sve_name(id).is_some() => {
                         result.push_str(self.sve_name(id).unwrap_or_default());
                     }
                     TypeKind::Struct | TypeKind::Union | TypeKind::Enum => {
-                        result.push_str(&typ.kind.to_string());
+                        result.push_str(&kind.to_string());
                         // The tag is what tells one struct from another, and an
                         // assignment diagnostic naming neither is unreadable.
-                        if let (Some(comp), Some(idents)) = (typ.composite.as_deref(), idents) {
-                            if let Some(tag) = comp.tag {
-                                result.push(' ');
-                                result.push_str(idents.get(tag));
-                            }
+                        if let (Some(tag), Some(idents)) = (self.tag_name(id), idents) {
+                            result.push(' ');
+                            result.push_str(idents.get(tag));
                         }
                     }
-                    _ => match typ.float_class.keyword(typ.kind) {
+                    _ => match typ.float_class().keyword(kind) {
                         Some(keyword) => result.push_str(keyword),
-                        None => result.push_str(&typ.kind.to_string()),
+                        None => result.push_str(&kind.to_string()),
                     },
-                }
-
-                // `_Complex` is a modifier, not a kind, so the kind name alone
-                // spells `double _Complex` as plain `double` -- and this is
-                // what diagnostics name types with. Passing a `double
-                // _Complex` where an `int *` was wanted reported "got
-                // 'double'", naming a type the source never wrote and one that
-                // is a different size.
-                if typ.modifiers.contains(TypeModifiers::COMPLEX) {
-                    result.push_str(" _Complex");
                 }
 
                 if !decl.is_empty() {
@@ -2444,10 +2444,10 @@ impl TypeTable {
 
     // Production methods (used by compiler proper)
 
-    /// Check if type is an integer type
+    /// Check if type is an integer type (not complex)
     pub fn is_integer(&self, id: TypeId) -> bool {
         matches!(
-            self.get(id).kind,
+            self.kind(id),
             TypeKind::Bool
                 | TypeKind::Char
                 | TypeKind::Short
@@ -2461,29 +2461,79 @@ impl TypeTable {
 
     /// Check if type is a floating point type (not complex)
     pub fn is_float(&self, id: TypeId) -> bool {
-        let typ = self.get(id);
         matches!(
-            typ.kind,
+            self.kind(id),
             TypeKind::Float
                 | TypeKind::Double
                 | TypeKind::LongDouble
                 | TypeKind::Float16
                 | TypeKind::Float128
-        ) && !typ.modifiers.contains(TypeModifiers::COMPLEX)
+        )
     }
 
-    /// What `_Alignof` answers for `id`: its alignment, but for a vector on
-    /// x86-64 at most sixteen. gcc answers so there for a vector it still
-    /// lays out on a wider boundary; see [`Self::vector_of`].
+    /// What `_Alignof` answers for `id`: its alignment, matching GCC's rule
+    /// where unwritten vector alignment (and any array, struct, or union
+    /// alignment derived only from unwritten vector members) is capped at the
+    /// target's `__BIGGEST_ALIGNMENT__`, while any user-written `aligned(N)`
+    /// or `_Alignas(N)` is reported verbatim.
     pub fn alignof_value(&self, id: TypeId) -> Align {
-        let align = self.align(id);
-        if self.is_vector(id)
-            && self.target_arch == Arch::X86_64
-            && self.get(id).explicit_align == Some(self.natural_vector_align(id))
-        {
-            align.min(Align::of_bytes(16))
-        } else {
-            align
+        let typ = self.get(id);
+        if let Some(explicit) = typ.explicit_align {
+            return Align::of_bytes(u64::from(explicit));
+        }
+        let cap = Align::of_bytes(u64::from(self.biggest_alignment()));
+        match typ.data {
+            TypeData::Vector { .. } => self.align(id).min(cap),
+            TypeData::Array { of, .. } => self.alignof_value(of),
+            TypeData::Struct(_) | TypeData::Union(_) => {
+                let Some(comp) = self.composite(id) else {
+                    return self.align(id);
+                };
+                let mut result = comp
+                    .user_align
+                    .map_or(Align::ONE, |a| Align::of_bytes(u64::from(a)));
+                let mut zero_width_align = Align::ONE;
+                for m in &comp.members {
+                    if m.bit_width() == Some(0) {
+                        if self.unnamed_bitfields_align_aggregate() {
+                            let written = m
+                                .align
+                                .written
+                                .map_or(Align::ONE, |w| Align::of_bytes(u64::from(w)));
+                            zero_width_align =
+                                zero_width_align.max(self.alignof_value(m.typ).max(written));
+                        }
+                        continue;
+                    }
+                    let shapes =
+                        !m.is_unnamed_bitfield() || self.unnamed_bitfields_align_aggregate();
+                    if !shapes {
+                        continue;
+                    }
+                    let base = if m.align.packed {
+                        Align::ONE
+                    } else {
+                        self.alignof_value(m.typ)
+                    };
+                    let m_align = m
+                        .align
+                        .written
+                        .map_or(base, |w| base.max(Align::of_bytes(u64::from(w))));
+                    result = result.max(m_align);
+                }
+                // Respect `#pragma pack` capping `comp.align` while keeping
+                // zero-width bit-field alignment on AAPCS64.
+                let mut agg = result.min(comp.align).max(zero_width_align);
+                if typ.modifiers.contains(TypeModifiers::ATOMIC) {
+                    if let Some(own) =
+                        Align::from_bytes(self.byte_size(id).get()).filter(|a| a.bytes() <= 16)
+                    {
+                        agg = agg.max(own);
+                    }
+                }
+                agg
+            }
+            _ => self.align(id),
         }
     }
 
@@ -2508,42 +2558,35 @@ impl TypeTable {
     /// [`Self::vector_of`]. On x86-64 that is the object-file maximum, 2^28
     /// bytes, where gcc stops too.
     fn vector_align_cap(&self) -> u64 {
-        match self.target_arch {
-            Arch::X86_64 => 1 << 28,
-            Arch::Aarch64 => 16,
-        }
+        self.target.data_model().vector_align_cap
     }
 
     /// Is this a GNU `vector_size` type?
     pub fn is_vector(&self, id: TypeId) -> bool {
-        self.get(id).modifiers.contains(TypeModifiers::VECTOR)
+        self.kind(id) == TypeKind::Vector
     }
 
     /// A GNU vector of `count` elements of type `elem`.
     ///
-    /// It aligns to its width rounded up to a power of two -- capped at
-    /// sixteen on aarch64, and only at 2^28 on x86-64, where gcc lays a 32-byte
-    /// vector out on a 32-byte boundary in a struct and realigns the stack to
-    /// pass one, while `_Alignof` answers 16 for it (see
-    /// [`Self::alignof_value`]). Measured against gcc across widths 4
-    /// through 128: the `_Alignof` answer alone had been taken for the
-    /// layout. An `aligned(n)` written alongside, `align`, takes precedence,
-    /// which is what `<link.h>` does: `__vector_size__(32), __aligned__(16)`.
+    /// Its natural alignment is its width rounded up to a power of two --
+    /// capped at sixteen on aarch64, and only at 2^28 on x86-64, where gcc
+    /// lays a 32-byte vector out on a 32-byte boundary in a struct and
+    /// realigns the stack to pass one, while `_Alignof` answers 16 for it
+    /// (see [`Self::alignof_value`]). `explicit_align` is left `None` unless
+    /// `aligned(n)` was actually written (`align: Some(n)`), so `_Alignof`
+    /// can always tell a user-written `aligned(32)` from natural alignment.
     pub fn vector_of(&mut self, elem: TypeId, count: usize, align: Option<u32>) -> TypeId {
-        let natural = self.natural_vector_align_of_size(array_bytes(self.byte_size(elem), count));
-        let vector = |align| Type {
-            kind: TypeKind::Array,
-            base: Some(elem),
-            extent: ArrayExtent::Known(count),
-            modifiers: TypeModifiers::VECTOR,
-            explicit_align: Some(align),
-            ..Default::default()
-        };
-        let plain = self.intern(vector(natural));
+        let elem_count = ElemCount::from_usize(count);
+        let natural =
+            self.natural_vector_align_of_size(array_bytes(self.byte_size(elem), elem_count));
+        let plain = self.intern(Type::vector(elem, elem_count));
         self.intern_vector_carriers(plain, elem, count, natural);
         match align {
-            Some(align) if align != natural => self.intern(vector(align)),
-            _ => plain,
+            Some(written) => self.intern(Type {
+                explicit_align: Some(written),
+                ..Type::vector(elem, elem_count)
+            }),
+            None => plain,
         }
     }
 
@@ -2563,11 +2606,11 @@ impl TypeTable {
         if count > 1
             && bytes.get() <= 4
             && self.is_integer(elem)
-            && !self.vector_widened.contains_key(&count)
+            && !self.vector_carriers.widened.contains_key(&count)
         {
             let lane = self.unsigned_of_size(8 / count).unwrap_or(self.ulong_id);
             let widened = self.vector_of(lane, count, None);
-            self.vector_widened.insert(count, widened);
+            self.vector_carriers.widened.insert(count, widened);
         }
     }
 
@@ -2581,14 +2624,14 @@ impl TypeTable {
         if count < 2 || self.byte_size(vec).get() > 4 || !self.is_integer(elem) {
             return None;
         }
-        self.vector_widened.get(&count).copied()
+        self.vector_carriers.widened.get(&count).copied()
     }
 
     /// Make the wrapper carrier for one-lane floating vectors of `elem`,
     /// once; `vector` is one of them.
     fn intern_vector_wrapper_carrier(&mut self, vector: TypeId, elem: TypeId, align: u32) {
         let key = (self.float_lane_key(elem), align);
-        if self.vector_wrapper_carriers.contains_key(&key) {
+        if self.vector_carriers.wrapper.contains_key(&key) {
             return;
         }
         let bytes = self.byte_size(vector);
@@ -2596,30 +2639,22 @@ impl TypeTable {
             name: StringId::EMPTY,
             typ: vector,
             offset: ByteSize::ZERO,
-            bit_offset: None,
-            bit_width: None,
-            access_bytes: None,
+            bitfield: None,
             align: MemberAlign::NATURAL,
         };
-        let composite = CompositeType {
+        let def = RecordDef {
             tag: None,
             members: vec![member],
-            enum_constants: Vec::new(),
             size: bytes,
             align: Align::of_bytes(u64::from(align)),
             member_align: Align::of_bytes(u64::from(align)),
+            user_align: None,
             is_complete: true,
             transparent: false,
             reverse_order: false,
-            anon_id: None,
-            tag_type: None,
         };
-        let id = self.intern(Type {
-            kind: TypeKind::Struct,
-            composite: Some(Box::new(composite)),
-            ..Default::default()
-        });
-        self.vector_wrapper_carriers.insert(key, id);
+        let id = self.intern_struct(def);
+        self.vector_carriers.wrapper.insert(key, id);
     }
 
     /// The struct holding nothing but a vector of type `vec`, when `vec` has
@@ -2631,37 +2666,37 @@ impl TypeTable {
             return None;
         }
         let key = (self.float_lane_key(elem), self.natural_vector_align(vec));
-        Some(self.vector_wrapper_carriers[&key])
+        Some(self.vector_carriers.wrapper[&key])
     }
 
     /// Whether `id` is a carrier of [`Self::vector_wrapper_carrier`]. A
     /// struct the program declares holding such a vector is an ordinary
     /// composite.
     pub fn is_vector_wrapper_carrier(&self, id: TypeId) -> bool {
-        self.vector_wrapper_carriers.values().any(|&c| c == id)
+        self.vector_carriers.wrapper.values().any(|&c| c == id)
     }
 
     /// The floating kind and class of `elem`, as a stable key: one-lane
     /// vectors of `float` and of `_Float32` carry differently typed lanes.
     fn float_lane_key(&self, elem: TypeId) -> TypeId {
         let typ = self.get(elem);
-        self.floating(typ.kind, typ.float_class)
+        self.floating(typ.kind(), typ.float_class())
     }
 
     /// Make the memory carrier for vectors of `bytes` and `align`, once.
     fn intern_vector_memory_carrier(&mut self, bytes: ByteSize, align: u32) {
-        if !self.vector_memory_carriers.contains_key(&(bytes, align)) {
+        if !self.vector_carriers.memory.contains_key(&(bytes, align)) {
             let id = self.intern_byte_struct(bytes, align);
-            self.vector_memory_carriers.insert((bytes, align), id);
+            self.vector_carriers.memory.insert((bytes, align), id);
         }
     }
 
     /// Make the stack carrier for floating vectors of `bytes` and `align`,
     /// once.
     fn intern_vector_stack_carrier(&mut self, bytes: ByteSize, align: u32) {
-        if !self.vector_stack_carriers.contains_key(&(bytes, align)) {
+        if !self.vector_carriers.stack.contains_key(&(bytes, align)) {
             let id = self.intern_byte_struct(bytes, align);
-            self.vector_stack_carriers.insert((bytes, align), id);
+            self.vector_carriers.stack.insert((bytes, align), id);
         }
     }
 
@@ -2672,29 +2707,21 @@ impl TypeTable {
             name: StringId::EMPTY,
             typ: array,
             offset: ByteSize::ZERO,
-            bit_offset: None,
-            bit_width: None,
-            access_bytes: None,
+            bitfield: None,
             align: MemberAlign::NATURAL,
         };
-        let composite = CompositeType {
+        let def = RecordDef {
             tag: None,
             members: vec![member],
-            enum_constants: Vec::new(),
             size: bytes,
             align: Align::of_bytes(u64::from(align)),
             member_align: Align::of_bytes(u64::from(align)),
+            user_align: None,
             is_complete: true,
             transparent: false,
             reverse_order: false,
-            anon_id: None,
-            tag_type: None,
         };
-        self.intern(Type {
-            kind: TypeKind::Struct,
-            composite: Some(Box::new(composite)),
-            ..Default::default()
-        })
+        self.intern_struct(def)
     }
 
     /// The struct a floating vector of type `vec`, four bytes or fewer, is
@@ -2705,12 +2732,12 @@ impl TypeTable {
     /// ([`Self::is_vector_stack_carrier`]). A struct the program declares
     /// holding such a vector is an ordinary composite.
     pub fn vector_stack_carrier(&self, vec: TypeId) -> TypeId {
-        self.vector_stack_carriers[&(self.byte_size(vec), self.natural_vector_align(vec))]
+        self.vector_carriers.stack[&(self.byte_size(vec), self.natural_vector_align(vec))]
     }
 
     /// Whether `id` is a carrier of [`Self::vector_stack_carrier`].
     pub fn is_vector_stack_carrier(&self, id: TypeId) -> bool {
-        self.vector_stack_carriers.values().any(|&c| c == id)
+        self.vector_carriers.stack.values().any(|&c| c == id)
     }
 
     /// Whether `vec` is a floating vector of four bytes or fewer: the one
@@ -2726,17 +2753,16 @@ impl TypeTable {
     /// aggregate of its size and alignment -- MEMORY class on System V, by
     /// reference on AAPCS64 and Win64, returned through a hidden pointer.
     pub fn vector_memory_carrier(&self, vec: TypeId) -> TypeId {
-        self.vector_memory_carriers[&(self.byte_size(vec), self.natural_vector_align(vec))]
+        self.vector_carriers.memory[&(self.byte_size(vec), self.natural_vector_align(vec))]
     }
 
     /// The element type and the number of elements of a vector type, or
     /// `None` for any other type.
     pub fn vector_lanes(&self, id: TypeId) -> Option<(TypeId, usize)> {
-        if !self.is_vector(id) {
-            return None;
+        match self.get(id).data {
+            TypeData::Vector { of, lanes } => Some((of, lanes.to_usize())),
+            _ => None,
         }
-        let typ = self.get(id);
-        Some((typ.base?, typ.extent.known()?))
     }
 
     /// The type of a comparison of two vectors of type `id`: as many lanes,
@@ -2810,25 +2836,19 @@ impl TypeTable {
         if let Some(&(_, id, _)) = self.sve_types.iter().find(|(n, ..)| *n == name) {
             return id;
         }
-        let anon = self.fresh_anon_id();
-        let mut composite = CompositeType::incomplete(None);
-        composite.anon_id = Some(anon);
-        let id = self.intern(Type {
-            kind: TypeKind::Struct,
-            composite: Some(Box::new(composite)),
-            ..Default::default()
-        });
-        self.sve_types.push((name, id, anon));
+        let rid = self.alloc_record(RecordDef::incomplete(None));
+        let id = self.intern(Type::record_ref(TypeKind::Struct, rid));
+        self.sve_types.push((name, id, rid));
         id
     }
 
     /// The name of the SVE builtin type `id` is, qualifiers aside; `None`
     /// for any other type. See [`Self::sve_type`].
     pub fn sve_name(&self, id: TypeId) -> Option<&'static str> {
-        let anon = self.get(id).composite.as_ref()?.anon_id?;
+        let rid = self.get(id).record()?;
         self.sve_types
             .iter()
-            .find(|&&(.., a)| a == anon)
+            .find(|&&(.., r)| r == rid)
             .map(|&(name, ..)| name)
     }
 
@@ -2860,21 +2880,24 @@ impl TypeTable {
     /// walks by the Microsoft x64 convention?
     pub fn is_ms_va_list(&self, id: TypeId) -> bool {
         let typ = self.get(id);
-        typ.kind == TypeKind::Pointer && typ.modifiers.contains(TypeModifiers::MS_VA_LIST)
+        matches!(typ.data, TypeData::Pointer { .. })
+            && typ.modifiers.contains(TypeModifiers::MS_VA_LIST)
     }
 
-    /// Check if type is a complex floating point type
+    /// Check if type is a complex type (`_Complex` float or GNU `_Complex` int).
     pub fn is_complex(&self, id: TypeId) -> bool {
-        self.get(id).modifiers.contains(TypeModifiers::COMPLEX)
+        self.kind(id) == TypeKind::Complex
     }
 
-    /// Get the base float type for a complex type (e.g., double for double _Complex)
-    /// Returns the same type if not complex
+    /// Get the base element type for a complex type (e.g., `double` for
+    /// `double _Complex`, `int` for `int _Complex`).
+    /// Returns `id` unchanged if not complex.
     pub fn complex_base(&self, id: TypeId) -> TypeId {
-        if !self.is_complex(id) {
-            return id;
+        if self.kind(id) == TypeKind::Complex {
+            self.base_type(id).unwrap_or(id)
+        } else {
+            id
         }
-        self.canonical_arithmetic_base(id).unwrap_or(id)
     }
 
     /// The pre-interned, unqualified type of the same kind and signedness, or
@@ -2889,9 +2912,9 @@ impl TypeTable {
     fn canonical_arithmetic_base(&self, id: TypeId) -> Option<TypeId> {
         let unsigned = self.is_unsigned(id);
         let typ = self.get(id);
-        Some(match typ.kind {
+        Some(match typ.kind() {
             TypeKind::Float | TypeKind::Double | TypeKind::LongDouble => {
-                self.floating(typ.kind, typ.float_class)
+                self.floating(typ.kind(), typ.float_class())
             }
             TypeKind::Float16 => self.float16_id,
             TypeKind::Float128 => self.float128_id,
@@ -2959,16 +2982,13 @@ impl TypeTable {
     /// A complex type answers for its base, which is the format each of its
     /// two halves has.
     pub fn fp_format(&self, id: TypeId) -> Option<FpFormat> {
-        Some(match self.get(id).kind {
-            TypeKind::Float16 => FpFormat::Binary16,
-            TypeKind::Float => FpFormat::Binary32,
-            TypeKind::Double => FpFormat::Binary64,
-            TypeKind::Float128 => FpFormat::Binary128,
-            TypeKind::LongDouble => match (self.target_arch, self.target_os) {
-                (Arch::Aarch64, Os::MacOS) => FpFormat::Binary64,
-                (Arch::Aarch64, _) => FpFormat::Binary128,
-                _ => FpFormat::X87Extended,
-            },
+        Some(match self.get(id).data {
+            TypeData::Float16 => FpFormat::Binary16,
+            TypeData::Float(_) => FpFormat::Binary32,
+            TypeData::Double(_) => FpFormat::Binary64,
+            TypeData::Float128 => FpFormat::Binary128,
+            TypeData::LongDouble(_) => self.target.data_model().longdouble_format,
+            TypeData::Complex { of } => return self.fp_format(of),
             _ => return None,
         })
     }
@@ -3005,7 +3025,7 @@ impl TypeTable {
         }
         let bytes = self.byte_size(id).get();
         if self.is_vector(id) {
-            let vector_mode = match self.target_arch {
+            let vector_mode = match self.target.arch {
                 Arch::X86_64 => (2..=16).contains(&bytes),
                 Arch::Aarch64 => bytes == 8 || bytes == 16,
             };
@@ -3040,7 +3060,7 @@ impl TypeTable {
                     if flexible || (mode == MachineMode::Blk && size != 0) {
                         return MachineMode::Blk;
                     }
-                    if m.bit_width.is_none() && size == bytes {
+                    if !m.is_bitfield() && size == bytes {
                         whole = Some(mode);
                     }
                 }
@@ -3083,18 +3103,17 @@ impl TypeTable {
         Some((typ, routine))
     }
 
-    /// Get the complex type for a float base type (e.g., double → double _Complex)
-    pub fn make_complex(&self, id: TypeId) -> TypeId {
+    /// Look up the `_Complex` counterpart of an arithmetic type `id`
+    /// (e.g. `double` → `double _Complex`, `int` → `int _Complex`), or
+    /// `None` if `id` has no complex counterpart.
+    pub fn make_complex(&self, id: TypeId) -> Option<TypeId> {
         if self.is_complex(id) {
-            return id;
+            return Some(id);
         }
         // Through the canonical base, so a qualified or typedef'd type finds
-        // its counterpart: the table is keyed by the pre-interned ids. The
-        // fallback is for the non-arithmetic types that have no complex
-        // counterpart at all and should never be asked.
+        // its counterpart: the table is keyed by the pre-interned ids.
         self.canonical_arithmetic_base(id)
             .and_then(|canon| self.complex_of.get(&canon).copied())
-            .unwrap_or(self.complex_double_id)
     }
 
     /// Check if type is an arithmetic type (integer, float, or complex)
@@ -3280,8 +3299,6 @@ impl TypeTable {
                 | TypeKind::LongLong
                 | TypeKind::Int128
         ) && kind == self.kind(b)
-            && !self.is_vector(a)
-            && !self.is_vector(b)
             && self.is_atomic(a) == self.is_atomic(b)
     }
 
@@ -3305,7 +3322,7 @@ impl TypeTable {
     /// wrong width -- `(long)f` kept 32 bits of the address.
     pub fn decayed_value(&self, typ: TypeId) -> TypeId {
         match self.decay_pointee(typ) {
-            Some(pointee) => self.pointer_to(pointee),
+            Some(pointee) => self.pointer_to_or_void(pointee),
             None => typ,
         }
     }
@@ -3348,48 +3365,28 @@ impl TypeTable {
     /// and assignment checking all read.
     fn decay_pointee(&self, typ: TypeId) -> Option<TypeId> {
         match self.kind(typ) {
-            // A vector is a value, laid out as an array but never decaying.
-            TypeKind::Array if self.is_vector(typ) => None,
             TypeKind::Array => Some(self.base_type(typ).unwrap_or(self.char_id)),
             TypeKind::Function => Some(typ),
             _ => None,
         }
     }
 
-    /// Whether a value of this type is made of members at offsets: a struct,
-    /// union or array, or a complex number (its real and imaginary halves).
-    ///
-    /// `kind()` alone cannot answer this, because a complex type carries its
-    /// *base's* kind -- `double _Complex` answers `TypeKind::Double` -- so a
-    /// site that asks only for `Struct | Union | Array` takes a complex value
-    /// for a scalar of its base type. The calling conventions lay a complex
-    /// value out as the equivalent two-member struct (a two-element HFA on
-    /// AAPCS64, its eightbytes classified as a struct's on System V), so
-    /// anything that follows the ABI's classification wants both here.
+    /// Whether a value of this type is made of members/lanes/halves at offsets:
+    /// a struct, union, array, vector, or complex number.
     pub fn is_aggregate_or_complex(&self, id: TypeId) -> bool {
-        self.is_complex(id)
-            || matches!(
-                self.kind(id),
-                TypeKind::Struct | TypeKind::Union | TypeKind::Array
-            )
-    }
-
-    /// A plain 128-bit integer, and not a complex one.
-    ///
-    /// `kind()` answers a complex type's *base* kind, exactly as it does for
-    /// the aggregates above, so `_Complex __int128` satisfies a bare
-    /// `kind(id) == TypeKind::Int128` as well. The two want opposite
-    /// treatment: a bare `__int128` is a value for two consecutive registers,
-    /// while `_Complex __int128` is a thirty-two byte composite that AAPCS64
-    /// and System V both pass by reference. A back end reaching for the
-    /// register pair has to ask this.
-    pub fn is_plain_int128(&self, id: TypeId) -> bool {
-        self.kind(id) == TypeKind::Int128 && !self.is_complex(id)
+        matches!(
+            self.kind(id),
+            TypeKind::Struct
+                | TypeKind::Union
+                | TypeKind::Array
+                | TypeKind::Complex
+                | TypeKind::Vector
+        )
     }
 
     /// Check if type is a scalar type (arithmetic or pointer)
     pub fn is_scalar(&self, id: TypeId) -> bool {
-        self.is_arithmetic(id) || self.get(id).kind == TypeKind::Pointer
+        self.is_arithmetic(id) || self.kind(id) == TypeKind::Pointer
     }
 
     /// Does this type, or anything inside it, carry `volatile`?
@@ -3413,7 +3410,7 @@ impl TypeTable {
             return true;
         }
         match self.kind(id) {
-            TypeKind::Array => self
+            TypeKind::Array | TypeKind::Vector | TypeKind::Complex => self
                 .base_type(id)
                 .is_some_and(|elem| self.contains_volatile(elem)),
             TypeKind::Struct | TypeKind::Union => match self.composite(id) {
@@ -3492,7 +3489,7 @@ impl TypeTable {
         // `int`, which the subscript reads from the element type, and a write
         // to it would be accepted.
         // A vector is no array here: it is qualified itself, as gcc does.
-        if self.kind(id) == TypeKind::Array && !self.is_vector(id) {
+        if self.kind(id) == TypeKind::Array {
             let Some(elem) = self.base_type(id) else {
                 return id;
             };
@@ -3501,7 +3498,7 @@ impl TypeTable {
                 return id;
             }
             let mut array = self.get(id).clone();
-            array.base = Some(qualified_elem);
+            array.set_base(qualified_elem);
             return self.intern(array);
         }
         if self.modifiers(id).contains(add) {
@@ -3512,59 +3509,13 @@ impl TypeTable {
         self.intern(qualified)
     }
 
-    /// The unqualified version of `id` (C17 6.3.2.1p2).
+    /// The unqualified (and native-storage-order) version of `id` (C17 6.3.2.1p2).
     ///
-    /// Lvalue conversion drops the qualifiers, so this is the type of the
-    /// *value* an lvalue yields: `volatile int v; v + 0` has type `int`, and
-    /// nothing downstream may conclude from the sum's type that the addition
-    /// touched a volatile object.
-    ///
-    /// The storage order goes with them: a value read out of a big-endian
-    /// member is an ordinary number, and an rvalue that kept the order would
-    /// make `__auto_type v = s.m;` a local stored back to front.
-    pub fn unqualified(&mut self, id: TypeId) -> TypeId {
-        let dropped = Type::QUALIFIERS.union(TypeModifiers::REVERSE_ORDER);
-        if !self.modifiers(id).intersects(dropped) {
-            return id;
-        }
-        let mut unqualified = self.get(id).clone();
-        unqualified.modifiers.remove(dropped);
-        self.intern(unqualified)
-    }
-
-    /// The version of `id` without its top-level qualifiers, if the table
-    /// already holds one -- for a reader with the table shared, which
-    /// cannot intern. The scalars, `int` and the rest, are always there --
-    /// spelled `short` or `short int`, `signed` or not, a scalar met only
-    /// qualified answers with the table's own; a tagged struct, union or
-    /// enum answers with its tag's own type when that is unqualified. `None`
-    /// otherwise: a type only ever met qualified.
-    ///
-    /// Unlike [`Self::unqualified`] this drops only the qualifiers, not the
-    /// storage order.
-    pub fn existing_unqualified(&self, id: TypeId) -> Option<TypeId> {
-        if self.qualifiers(id).is_empty() {
-            return Some(id);
-        }
-        let typ = self.get(id);
-        if let Some(composite) = typ.composite.as_deref() {
-            return composite
-                .tag_type
-                .filter(|&t| self.qualifiers(t).is_empty());
-        }
-        let find = |drop: TypeModifiers| {
-            let mut plain = typ.clone();
-            plain.modifiers.remove(drop);
-            self.make_key(&plain)
-                .and_then(|key| self.lookup.get(&key).copied())
-        };
-        // The size words only spell the kind, and `signed` is the default
-        // for every integer but `char`.
-        let mut spelling = TypeModifiers::SHORT | TypeModifiers::LONG | TypeModifiers::LONGLONG;
-        if typ.kind != TypeKind::Char {
-            spelling |= TypeModifiers::SIGNED;
-        }
-        find(Type::QUALIFIERS).or_else(|| find(Type::QUALIFIERS | spelling))
+    /// O(1) `&self` read: every qualified type pre-interns its unqualified
+    /// counterpart in [`Self::intern`], so lvalue conversion and DWARF emission
+    /// never need `&mut TypeTable`.
+    pub fn unqualified(&self, id: TypeId) -> TypeId {
+        self.unqualified_ids[id.0 as usize]
     }
 
     /// Is an object of type `id` stored in the byte order opposite to the
@@ -3582,7 +3533,7 @@ impl TypeTable {
     /// not count as scalars here, nor a struct or union, which has the order
     /// its own type was defined with.
     pub fn in_reverse_storage(&mut self, id: TypeId) -> TypeId {
-        if self.kind(id) == TypeKind::Array && !self.is_vector(id) {
+        if self.kind(id) == TypeKind::Array {
             let Some(elem) = self.base_type(id) else {
                 return id;
             };
@@ -3591,7 +3542,7 @@ impl TypeTable {
                 return id;
             }
             let mut array = self.get(id).clone();
-            array.base = Some(reversed);
+            array.set_base(reversed);
             return self.intern(array);
         }
         if !self.is_arithmetic(id) || self.reverses_storage(id) {
@@ -3606,7 +3557,7 @@ impl TypeTable {
     /// inverse of [`Self::in_reverse_storage`]. An object declared from the
     /// type of a member -- `typeof (s.m) v;` -- is an ordinary object.
     pub fn in_native_storage(&mut self, id: TypeId) -> TypeId {
-        if self.kind(id) == TypeKind::Array && !self.is_vector(id) {
+        if self.kind(id) == TypeKind::Array {
             let Some(elem) = self.base_type(id) else {
                 return id;
             };
@@ -3615,7 +3566,7 @@ impl TypeTable {
                 return id;
             }
             let mut array = self.get(id).clone();
-            array.base = Some(native);
+            array.set_base(native);
             return self.intern(array);
         }
         if !self.reverses_storage(id) {
@@ -3629,9 +3580,7 @@ impl TypeTable {
     /// The innermost element of an array type, or `id` itself.
     pub fn innermost_element(&self, id: TypeId) -> TypeId {
         match self.base_type(id) {
-            Some(elem) if self.kind(id) == TypeKind::Array && !self.is_vector(id) => {
-                self.innermost_element(elem)
-            }
+            Some(elem) if self.kind(id) == TypeKind::Array => self.innermost_element(elem),
             _ => id,
         }
     }
@@ -3652,14 +3601,15 @@ impl TypeTable {
     ///   collapse two of them into one.
     pub fn is_unsigned(&self, id: TypeId) -> bool {
         let typ = self.get(id);
-        match typ.kind {
+        match typ.kind() {
             TypeKind::Bool => true,
+            TypeKind::Enum => self.enum_def(id).is_some_and(|e| e.unsigned),
             TypeKind::Char
                 if !typ
                     .modifiers
                     .intersects(TypeModifiers::SIGNED | TypeModifiers::UNSIGNED) =>
             {
-                self.plain_char == CharSignedness::Unsigned
+                self.target.plain_char == CharSignedness::Unsigned
             }
             _ => typ.modifiers.contains(TypeModifiers::UNSIGNED),
         }
@@ -3667,7 +3617,7 @@ impl TypeTable {
 
     /// Plain `char`'s signedness on the target this table describes.
     pub fn plain_char(&self) -> CharSignedness {
-        self.plain_char
+        self.target.plain_char
     }
 
     /// Whether the declaration of `id` spelled the keyword `unsigned`.
@@ -3678,25 +3628,142 @@ impl TypeTable {
     /// unsigned and is written neither way. Using [`Self::is_unsigned`] here would make
     /// a type printer say `unsigned char` for a declaration that says `char`.
     pub fn spelled_unsigned(&self, id: TypeId) -> bool {
-        // An enum's `UNSIGNED` records the signedness of its integer type;
-        // nothing spelled it, and `unsigned enum E` is not a type.
+        // An enum never spells `unsigned` on its own type (`unsigned enum E`
+        // is not a type); its underlying signedness lives in `EnumDef::unsigned`.
         let typ = self.get(id);
-        typ.kind != TypeKind::Enum && typ.modifiers.contains(TypeModifiers::UNSIGNED)
+        !matches!(typ.data, TypeData::Enum(_)) && typ.modifiers.contains(TypeModifiers::UNSIGNED)
     }
 
-    /// The common type of two operands under the usual arithmetic conversions
-    /// (C17 6.3.1.8) -- the type C converts both to before operating.
+    /// For a wide bit-field integer type, its declared bit precision (`None`
+    /// for ordinary integer types and narrow bit-fields that promote to `int`).
+    pub fn bitfield_precision(&self, id: TypeId) -> Option<u32> {
+        self.get(id).bitfield_precision()
+    }
+
+    /// Intern a wide bit-field integer type with `precision` bits when
+    /// `precision` is strictly between `int`'s width and `id`'s storage width.
     ///
-    /// It lives on the table rather than on one of its callers because four of
-    /// them need it and only this one has no other state: the parser typing an
-    /// expression, the linearizer lowering one, and the constant folder, which
-    /// reaches a `&TypeTable` and nothing else.
+    /// Bit-fields that fit in `int`/`unsigned int` (`precision <= 32`) or fill
+    /// their entire declared storage type keep `id` unchanged.
+    pub fn with_bitfield_precision(&mut self, id: TypeId, precision: u32) -> TypeId {
+        let int_bits = self.value_bits(self.int_id).get();
+        let storage_bits = self.value_bits(id).get();
+        if precision <= int_bits || precision >= storage_bits {
+            return id;
+        }
+        let typ = self.get(id).clone();
+        let base = match typ.data {
+            TypeData::Enum(_) => self.enum_compatible_type(id).unwrap_or(id),
+            _ => id,
+        };
+        let kind = self.kind(base);
+        if !matches!(kind, TypeKind::Long | TypeKind::LongLong | TypeKind::Int128) {
+            return id;
+        }
+        let mut modifiers = typ.modifiers;
+        let is_unsigned = self.is_unsigned(base) || modifiers.contains(TypeModifiers::UNSIGNED);
+        if is_unsigned {
+            modifiers.insert(TypeModifiers::UNSIGNED);
+        } else {
+            // Pre-intern the unqualified unsigned counterpart so read-only
+            // `common_type(&self)` can resolve mixed-rank equal-precision
+            // wide bit-fields without mutation or TU-order dependence.
+            self.intern(Type {
+                data: TypeData::BitfieldInt { kind, precision },
+                modifiers: TypeModifiers::UNSIGNED,
+                explicit_align: None,
+            });
+        }
+        self.intern(Type {
+            data: TypeData::BitfieldInt { kind, precision },
+            modifiers,
+            explicit_align: typ.explicit_align,
+        })
+    }
+
+    /// Strip wide bit-field precision back to the underlying storage integer
+    /// type (preserving qualifiers and signedness). Used by `typeof` and
+    /// `__auto_type` when deriving an ordinary object's type.
+    pub fn without_bitfield_precision(&mut self, id: TypeId) -> TypeId {
+        let typ = self.get(id);
+        let TypeData::BitfieldInt { kind, .. } = typ.data else {
+            return id;
+        };
+        let mut stripped = typ.clone();
+        stripped.data = TypeData::from_basic(kind, FloatClass::Standard);
+        self.intern(stripped)
+    }
+
+    /// The effective precision in bits of an integer type: its bit-field
+    /// precision for a wide bit-field, or its full `value_bits` otherwise.
+    pub fn effective_integer_bits(&self, id: TypeId) -> u32 {
+        self.bitfield_precision(id)
+            .unwrap_or_else(|| self.value_bits(id).get())
+    }
+
+    /// The plain (non-bit-field, unqualified) integer type corresponding to
+    /// `id`'s kind and signedness. Used when forming a complex type from an
+    /// operand that may be a `BitfieldInt`.
+    fn plain_integer_of(&self, id: TypeId) -> TypeId {
+        let unsigned = self.is_unsigned(id);
+        match self.kind(id) {
+            TypeKind::Bool => self.bool_id,
+            TypeKind::Char => {
+                if unsigned {
+                    self.uchar_id
+                } else {
+                    self.schar_id
+                }
+            }
+            TypeKind::Short => {
+                if unsigned {
+                    self.ushort_id
+                } else {
+                    self.short_id
+                }
+            }
+            TypeKind::Int => {
+                if unsigned {
+                    self.uint_id
+                } else {
+                    self.int_id
+                }
+            }
+            TypeKind::Long => {
+                if unsigned {
+                    self.ulong_id
+                } else {
+                    self.long_id
+                }
+            }
+            TypeKind::LongLong => {
+                if unsigned {
+                    self.ulonglong_id
+                } else {
+                    self.longlong_id
+                }
+            }
+            TypeKind::Int128 => {
+                if unsigned {
+                    self.uint128_id
+                } else {
+                    self.int128_id
+                }
+            }
+            _ => id,
+        }
+    }
+
+    /// Shared C17 6.3.1.8 decision for [`Self::common_type`] and
+    /// [`Self::common_type_mut`].
     ///
-    /// The ladder is by conversion **rank**, not by width: on LP64 `long` and
-    /// `long long` are both 64 bits, so comparing `value_bits` would answer
-    /// with whichever operand stood on the left, letting `l + ll` disagree
-    /// with `ll + l`.
-    pub fn common_type(&self, left: TypeId, right: TypeId) -> TypeId {
+    /// Ordering integers by `(effective_integer_bits, integer_rank)` handles
+    /// both standard integer ranks (`long` vs `long long` at equal 64-bit
+    /// width) and wide bit-field types (C17 6.3.1.1p1: strictly narrower
+    /// precision ranks below strictly wider precision, so `unsigned long long
+    /// : 40` + `long` widens to `long` and `unsigned long long : 40` +
+    /// `long long : 48` yields signed 48-bit).
+    fn common_type_plan(&self, left: TypeId, right: TypeId) -> CommonTypePlan {
         // Pointers and the like reach here from comparisons, where there is
         // nothing to convert: the operands already have a common type. The
         // rules below are about arithmetic operands only.
@@ -3710,20 +3777,14 @@ impl TypeTable {
                 (Some(l), Some(r)) => l >= r,
                 (l, _) => l.is_none(),
             };
-            return if left_wider { left } else { right };
+            return CommonTypePlan::Existing(if left_wider { left } else { right });
         }
 
         // Complex is contagious: if either operand is complex the result is,
         // at the common type of the two real parts (C17 6.3.1.8p1).
         let complex = self.is_complex(left) || self.is_complex(right);
 
-        // Ask about the real parts from here on. A complex type carries its
-        // base's kind, so the floating tests below cannot tell `_Complex int`
-        // from `int` -- and calling it floating, which is what asking
-        // `is_complex` did, matched none of the floating kinds and fell
-        // through to the `_Float16` default. `_Complex int * _Complex int`
-        // came out `_Complex _Float16`: both operands were converted to half
-        // precision and multiplied by `__muldc3`.
+        // Ask about the real parts from here on.
         let (left, right) = (self.complex_base(left), self.complex_base(right));
 
         let left_float = self.is_float(left);
@@ -3747,7 +3808,7 @@ impl TypeTable {
             let class = [left, right]
                 .into_iter()
                 .filter(|&t| self.kind(t) == kind)
-                .map(|t| self.get(t).float_class)
+                .map(|t| self.get(t).float_class())
                 .max_by_key(|c| c.preference())
                 .unwrap_or_default();
             let real = match kind {
@@ -3755,16 +3816,15 @@ impl TypeTable {
                 TypeKind::Float16 => self.float16_id,
                 _ => self.floating(kind, class),
             };
-            return if complex {
+            return CommonTypePlan::Existing(if complex {
                 self.complex_of.get(&real).copied().unwrap_or(real)
             } else {
                 real
-            };
+            });
         }
 
         // Integers -- including the halves of a GNU complex integer, whose
-        // common type is complex-of-whatever the halves agree on. Every
-        // `return` below goes through `pick_complex` for that reason.
+        // common type is complex-of-whatever the halves agree on.
         //
         // The promotions run first (C17 6.3.1.8p1) -- without them two
         // sub-`int` operands match none of the rules below and fall to the
@@ -3772,42 +3832,97 @@ impl TypeTable {
         let left = self.integer_promote(left);
         let right = self.integer_promote(right);
         let (left_unsigned, right_unsigned) = (self.is_unsigned(left), self.is_unsigned(right));
+        let rank_key = |id: TypeId| (self.effective_integer_bits(id), self.integer_rank(id));
+
+        let finish = |real: TypeId| {
+            if complex {
+                let plain = self.plain_integer_of(real);
+                CommonTypePlan::Existing(self.make_complex(plain).unwrap_or(plain))
+            } else {
+                CommonTypePlan::Existing(real)
+            }
+        };
 
         // Same signedness: the higher rank, and nothing else to decide.
         if left_unsigned == right_unsigned {
-            let real = if self.integer_rank(left) >= self.integer_rank(right) {
+            let real = if rank_key(left) >= rank_key(right) {
                 left
             } else {
                 right
             };
-            return self.pick_complex(complex, real, self.make_complex(real));
+            return finish(real);
         }
 
-        // Mixed. C17 6.3.1.8 takes three more steps, and they need rank *and*
-        // width, which are different questions: `long` and `long long` rank
-        // apart at the same width, and that is what decides `unsigned long`
-        // against `long long`.
+        // Mixed. C17 6.3.1.8 takes three more steps, using effective
+        // precision + rank: `long` and `long long` rank apart at equal 64-bit
+        // width, while a 40-bit wide bit-field ranks below 64-bit `long`.
         let (signed, unsigned) = if left_unsigned {
             (right, left)
         } else {
             (left, right)
         };
-        if self.integer_rank(unsigned) >= self.integer_rank(signed) {
+        if rank_key(unsigned) >= rank_key(signed) {
             // The unsigned type ranks at least as high, so everything converts
             // to it: `unsigned long` against `long` is `unsigned long`.
-            return self.pick_complex(complex, unsigned, self.make_complex(unsigned));
+            return finish(unsigned);
         }
-        if self.value_bits(signed) > self.value_bits(unsigned) {
+        if self.effective_integer_bits(signed) > self.effective_integer_bits(unsigned) {
             // The signed type holds every value of the unsigned one, so it
-            // survives with its sign: `-1L / 2u` is `long`, not `unsigned
-            // long`, and really is negative.
-            return self.pick_complex(complex, signed, self.make_complex(signed));
+            // survives with its sign: `-1L / 2u` is `long`, and
+            // `unsigned :40` + `long long :48` is signed 48-bit.
+            return finish(signed);
         }
-        // Lower rank but no room to spare -- `unsigned long` against `long
-        // long`, both 64 bits. Neither can represent the other, so the answer
-        // is the unsigned counterpart of the signed type.
+        // Lower rank but no room to spare -- e.g. `unsigned long` against
+        // `long long`, or `unsigned long : 40` against `long long : 40`.
+        // Neither can represent the other, so the answer is the unsigned
+        // counterpart of the signed type (at its bit-field precision if any).
+        if !complex {
+            if let Some(precision) = self.bitfield_precision(signed) {
+                return CommonTypePlan::UnsignedBitfield {
+                    kind: self.kind(signed),
+                    precision,
+                };
+            }
+        }
         let real = self.unsigned_version(signed);
-        self.pick_complex(complex, real, self.make_complex(real))
+        finish(real)
+    }
+
+    /// The common type of two operands under the usual arithmetic conversions
+    /// (C17 6.3.1.8) -- the type C converts both to before operating.
+    ///
+    /// Read-only form for callers that hold `&TypeTable` (the linearizer and
+    /// constant folder). Prefer [`Self::common_type_mut`] in the parser so
+    /// mixed-rank equal-width wide bit-fields intern their unsigned
+    /// [`TypeData::BitfieldInt`] counterpart.
+    pub fn common_type(&self, left: TypeId, right: TypeId) -> TypeId {
+        match self.common_type_plan(left, right) {
+            CommonTypePlan::Existing(id) => id,
+            CommonTypePlan::UnsignedBitfield { kind, precision } => {
+                let key = TypeKey(
+                    TypeData::BitfieldInt { kind, precision },
+                    TypeModifiers::UNSIGNED.bits(),
+                );
+                self.lookup
+                    .get(&key)
+                    .copied()
+                    .expect("unsigned BitfieldInt counterpart is pre-interned with its signed type")
+            }
+        }
+    }
+
+    /// Like [`Self::common_type`], interning a new unsigned wide bit-field
+    /// type when a lower-rank unsigned bit-field meets a higher-rank signed
+    /// bit-field of the same precision (e.g. `unsigned long : 40` +
+    /// `long long : 40`).
+    pub fn common_type_mut(&mut self, left: TypeId, right: TypeId) -> TypeId {
+        match self.common_type_plan(left, right) {
+            CommonTypePlan::Existing(id) => id,
+            CommonTypePlan::UnsignedBitfield { kind, precision } => {
+                let unsigned_storage = self.unsigned_version_of_kind(kind);
+                self.with_bitfield_precision(unsigned_storage, precision)
+            }
+        }
     }
 
     /// The integer conversion rank (C17 6.3.1.1p1), as an ordinal.
@@ -3846,12 +3961,15 @@ impl TypeTable {
         }
     }
 
-    /// One of a real/complex pair, by whether the result is complex.
-    fn pick_complex(&self, complex: bool, real: TypeId, cplx: TypeId) -> TypeId {
-        if complex {
-            cplx
-        } else {
-            real
+    fn unsigned_version_of_kind(&self, kind: TypeKind) -> TypeId {
+        match kind {
+            TypeKind::Char => self.uchar_id,
+            TypeKind::Short => self.ushort_id,
+            TypeKind::Int => self.uint_id,
+            TypeKind::Long => self.ulong_id,
+            TypeKind::LongLong => self.ulonglong_id,
+            TypeKind::Int128 => self.uint128_id,
+            _ => unreachable!("unsigned_version_of_kind called with non-integer {kind:?}"),
         }
     }
 
@@ -3886,13 +4004,10 @@ impl TypeTable {
     /// it) to `double`. A complex type is left alone: `kind` answers its
     /// base's kind, and `float _Complex` is not a `float`.
     pub fn default_argument_promote(&self, id: TypeId) -> TypeId {
-        if self.is_complex(id) {
-            return id;
-        }
         // `_Float32` is not `float` and goes as itself (C23 6.5.2.2p6).
-        match self.kind(id) {
-            TypeKind::Float if self.get(id).float_class == FloatClass::Standard => self.double_id,
-            TypeKind::Float16 => self.double_id,
+        // `TypeKind::Complex` falls through to `integer_promote`, which returns it unchanged.
+        match self.get(id).data {
+            TypeData::Float(FloatClass::Standard) | TypeData::Float16 => self.double_id,
             _ => self.integer_promote(id),
         }
     }
@@ -3907,14 +4022,16 @@ impl TypeTable {
     /// steps by one byte.
     pub fn checked_value_bits(&self, id: TypeId) -> Option<Bits> {
         let typ = self.get(id);
-        match typ.kind {
+        match typ.kind() {
             // An aggregate's width is its object size, when that is small
             // enough to be one. An enumeration is as wide as the integer type
             // it was found to be compatible with (C17 6.7.2.2p4), which its
             // composite records as a size.
-            TypeKind::Array | TypeKind::Struct | TypeKind::Union | TypeKind::Enum => {
-                self.byte_size(id).bits()
-            }
+            TypeKind::Array
+            | TypeKind::Vector
+            | TypeKind::Struct
+            | TypeKind::Union
+            | TypeKind::Enum => self.byte_size(id).bits(),
             // A function has no value width, though `sizeof` gives it a byte.
             TypeKind::Function => Some(Bits::ZERO),
             _ => Some(Bits::new(self.scalar_bits(typ))),
@@ -3939,38 +4056,40 @@ impl TypeTable {
     /// The width in bits of a type that is neither an aggregate nor a
     /// function.
     fn scalar_bits(&self, typ: &Type) -> u32 {
-        let is_complex = typ.modifiers.contains(TypeModifiers::COMPLEX);
-        let multiplier = if is_complex { 2 } else { 1 };
-        match typ.kind {
+        match typ.data {
             // GCC extension: sizeof(void) = 1 for pointer arithmetic on void*.
             // Standard C leaves sizeof(void) undefined, but GCC and most code
             // assumes void* arithmetic works like char* (1 byte per unit).
-            TypeKind::Void => 8,
-            TypeKind::Bool => 8,
-            // The integer kinds carry the multiplier because `_Complex int` is
-            // a GNU extension c17 accepts: two `int`s, exactly as the floating
-            // ones are two `double`s. Leaving them at their real width made
-            // `sizeof(_Complex int)` 4, and every write of an imaginary part
-            // then landed one object past the end of the storage.
-            TypeKind::Char => 8 * multiplier,
-            TypeKind::Short => 16 * multiplier,
-            TypeKind::Int => 32 * multiplier,
-            TypeKind::Long => 64 * multiplier,
-            TypeKind::LongLong => 64 * multiplier,
-            TypeKind::Int128 => 128 * multiplier,
-            TypeKind::Float => 32 * multiplier,
-            TypeKind::Double => 64 * multiplier,
-            TypeKind::LongDouble => self.longdouble_size_bits() * multiplier,
-            TypeKind::Float16 => 16 * multiplier,
-            TypeKind::Float128 => 128 * multiplier,
-            TypeKind::Pointer => self.pointer_width,
-            TypeKind::VaList => self.va_list_size_bits(),
-            TypeKind::Array
-            | TypeKind::Struct
-            | TypeKind::Union
-            | TypeKind::Enum
-            | TypeKind::Function => {
-                panic!("internal compiler error: a {:?} is not a scalar", typ.kind)
+            TypeData::Void | TypeData::Bool | TypeData::Char => 8,
+            TypeData::Short => 16,
+            TypeData::Int => 32,
+            TypeData::Long => self.target.long_width,
+            TypeData::LongLong => 64,
+            TypeData::Int128 => 128,
+            TypeData::BitfieldInt { kind, .. } => match kind {
+                TypeKind::Long => self.target.long_width,
+                TypeKind::LongLong => 64,
+                TypeKind::Int128 => 128,
+                _ => unreachable!("BitfieldInt only wraps wide integer kinds"),
+            },
+            TypeData::Float(_) => 32,
+            TypeData::Double(_) => 64,
+            TypeData::LongDouble(_) => self.longdouble_size_bits(),
+            TypeData::Float16 => 16,
+            TypeData::Float128 => 128,
+            TypeData::Complex { of } => self.scalar_bits(self.get(of)) * 2,
+            TypeData::Pointer { .. } => self.target.pointer_width,
+            TypeData::VaList => self.va_list_size_bits(),
+            TypeData::Array { .. }
+            | TypeData::Vector { .. }
+            | TypeData::Struct(_)
+            | TypeData::Union(_)
+            | TypeData::Enum(_)
+            | TypeData::Function(_) => {
+                panic!(
+                    "internal compiler error: a {:?} is not a scalar",
+                    typ.kind()
+                )
             }
         }
     }
@@ -4032,22 +4151,23 @@ impl TypeTable {
     /// [`Self::max_object_bytes`] before it is made.
     pub fn byte_size(&self, id: TypeId) -> ByteSize {
         let typ = self.get(id);
-        match typ.kind {
-            TypeKind::Struct | TypeKind::Union => {
-                typ.composite.as_ref().map_or(ByteSize::ZERO, |c| c.size)
-            }
-            TypeKind::Enum => typ.composite.as_ref().map_or(ByteSize::new(4), |c| c.size),
+        match typ.data {
+            TypeData::Struct(rid) | TypeData::Union(rid) => self.records[rid.0 as usize].size,
+            TypeData::Enum(eid) => self.enums[eid.0 as usize].size,
             // GCC extension: a function type is 1 byte, as `void` is, so
             // `sizeof(f)` is 1 and a pointer to a function steps by one byte
             // -- `fp + 1`, `fp++`, and `fp - fq` dividing by this size. It is
             // an object size only: a function has no value width, and
             // `value_bits` still answers 0 for it.
-            TypeKind::Function => ByteSize::new(1),
-            TypeKind::Array => {
-                let elem = typ.base.map_or(ByteSize::ZERO, |b| self.byte_size(b));
+            TypeData::Function(_) => ByteSize::new(1),
+            TypeData::Array { of, extent } => {
                 // A variable or unknown extent has no size the type knows.
-                array_bytes(elem, typ.extent.known().unwrap_or(0))
+                array_bytes(
+                    self.byte_size(of),
+                    extent.known().unwrap_or(ElemCount::ZERO),
+                )
             }
+            TypeData::Vector { of, lanes } => array_bytes(self.byte_size(of), lanes),
             _ => ByteSize::new(u64::from(Bits::new(self.scalar_bits(typ)).bytes_exact())),
         }
     }
@@ -4081,9 +4201,8 @@ impl TypeTable {
         self.natural_align(id)
     }
 
-    /// The alignment the type would have without `_Atomic`.
     /// The alignment a type inherently requires, ignoring any `explicit_align`
-    /// already recorded on it.
+    /// already recorded on it and ignoring `_Atomic`.
     ///
     /// This is what an explicit alignment may not go below. Asking
     /// `align()` instead compares against whatever a *previous* attribute
@@ -4093,59 +4212,56 @@ impl TypeTable {
     /// larger one.
     pub fn natural_align(&self, id: TypeId) -> Align {
         let typ = self.get(id);
-        let bytes = match typ.kind {
-            TypeKind::Void => 1,
-            TypeKind::Bool | TypeKind::Char => 1,
-            TypeKind::Short => 2,
-            TypeKind::Int | TypeKind::Float => 4,
-            TypeKind::Long | TypeKind::LongLong | TypeKind::Double | TypeKind::Pointer => 8,
-            TypeKind::Int128 => 16,
-            TypeKind::LongDouble => return self.longdouble_alignment(),
-            TypeKind::Float16 => 2,
-            TypeKind::Float128 => 16,
-            TypeKind::Struct | TypeKind::Union => {
-                return typ.composite.as_ref().map_or(Align::ONE, |c| c.align)
+        let bytes = match typ.data {
+            TypeData::Void | TypeData::Bool | TypeData::Char => 1,
+            TypeData::Short => 2,
+            TypeData::Int | TypeData::Float(_) => 4,
+            TypeData::Long => u64::from(self.target.long_width / 8),
+            TypeData::LongLong | TypeData::Double(_) => 8,
+            TypeData::Pointer { .. } => u64::from(self.target.pointer_width / 8),
+            TypeData::Int128 | TypeData::Float128 => 16,
+            TypeData::BitfieldInt { kind, .. } => match kind {
+                TypeKind::Long => u64::from(self.target.long_width / 8),
+                TypeKind::LongLong => 8,
+                TypeKind::Int128 => 16,
+                _ => unreachable!("BitfieldInt only wraps wide integer kinds"),
+            },
+            TypeData::LongDouble(_) => return self.longdouble_alignment(),
+            TypeData::Float16 => 2,
+            TypeData::Struct(rid) | TypeData::Union(rid) => {
+                return self.records[rid.0 as usize].align
             }
-            TypeKind::Enum => {
-                return typ
-                    .composite
-                    .as_ref()
-                    .map_or(Align::of_bytes(4), |c| c.align)
+            TypeData::Enum(eid) => return self.enums[eid.0 as usize].align,
+            TypeData::Array { of, .. } => return self.align(of),
+            TypeData::Complex { of } => return self.natural_align(of),
+            TypeData::Vector { .. } => {
+                return Align::of_bytes(u64::from(self.natural_vector_align(id)))
             }
-            TypeKind::Array => return typ.base.map_or(Align::ONE, |b| self.align(b)),
-            TypeKind::Function => 1,
-            TypeKind::VaList => return self.va_list_alignment(),
+            TypeData::Function(_) => 1,
+            TypeData::VaList => return self.va_list_alignment(),
         };
         Align::of_bytes(bytes)
     }
 
     // Target-dependent type size helpers
 
-    /// Whether `__float128` is available on this target.
-    ///
-    /// The type is soft-float everywhere, since neither supported architecture
-    /// has binary128 arithmetic in hardware, so it exists only where the
-    /// `__*tf*` runtime helpers do. Linux has them in libgcc, versioned
-    /// `GCC_4.3.0`. Apple's arm64 runtime has none of them, and clang does not
-    /// offer the type there either, so a program using it would compile and
-    /// then fail to link on every operation it performed.
     /// The target these types were built for.
-    pub fn target(&self) -> Target {
-        self.target.clone()
+    pub fn target(&self) -> &Target {
+        &self.target
     }
 
     /// The target's `__BIGGEST_ALIGNMENT__`; see
     /// [`Target::biggest_alignment`].
     pub fn biggest_alignment(&self) -> u32 {
-        self.biggest_alignment
+        self.target.biggest_alignment()
     }
 
     /// The unqualified real floating type of `kind` and `class`: `float`,
     /// `_Float32x`, ... A class `kind` has no member of falls back to the
     /// standard type of that kind.
     pub fn floating(&self, kind: TypeKind, class: FloatClass) -> TypeId {
-        let key = TypeKey::Basic(kind, 0, class);
-        let standard = TypeKey::Basic(kind, 0, FloatClass::Standard);
+        let key = TypeKey(TypeData::from_basic(kind, class), 0);
+        let standard = TypeKey(TypeData::from_basic(kind, FloatClass::Standard), 0);
         self.lookup
             .get(&key)
             .or_else(|| self.lookup.get(&standard))
@@ -4158,59 +4274,40 @@ impl TypeTable {
         crate::arch::has_float64x(&self.target)
     }
 
+    /// Whether `_Float128` (IEEE binary128) is available on this target.
     pub fn has_float128(&self) -> bool {
         crate::arch::has_float128(&self.target)
     }
 
-    /// Get long double size in bits based on target architecture
-    /// - macOS aarch64: 64 bits (same as double)
-    /// - x86-64: 128 bits (80-bit x87 padded to 16 bytes)
-    /// - aarch64 Linux: 128 bits (IEEE quad precision)
+    /// Whether GCC's `__float128` keyword and `__SIZEOF_FLOAT128__` exist on
+    /// this target (x86-64 non-macOS only; on AArch64 use `_Float128`).
+    pub fn has_gnu_float128(&self) -> bool {
+        crate::arch::has_gnu_float128(&self.target)
+    }
+
+    /// Get long double size in bits from the target data model.
     fn longdouble_size_bits(&self) -> u32 {
-        match (self.target_arch, self.target_os) {
-            (Arch::Aarch64, Os::MacOS) => 64, // Same as double
-            _ => 128, // 80-bit padded (x86-64) or 128-bit quad (aarch64/Linux)
-        }
+        self.target.data_model().longdouble_bits
     }
 
-    /// Get long double alignment in bytes based on target architecture
+    /// Get long double alignment in bytes from the target data model.
     fn longdouble_alignment(&self) -> Align {
-        match (self.target_arch, self.target_os) {
-            (Arch::Aarch64, Os::MacOS) => Align::of_bytes(8), // Same as double
-            _ => Align::of_bytes(16), // 16-byte alignment for 80-bit or 128-bit
-        }
+        self.target.data_model().longdouble_align
     }
 
-    /// Get va_list size in bits based on target architecture
-    /// - x86-64: 192 bits (24-byte struct)
-    /// - aarch64 macOS: 64 bits (simple pointer)
-    /// - aarch64 Linux/FreeBSD: 256 bits (32-byte struct)
+    /// Get va_list size in bits from the target data model.
     fn va_list_size_bits(&self) -> u32 {
-        match (self.target_arch, self.target_os) {
-            (Arch::X86_64, _) => 192,
-            (Arch::Aarch64, Os::MacOS) => 64,
-            (Arch::Aarch64, _) => 256, // Linux/FreeBSD
-        }
+        self.target.data_model().va_list_bits
     }
 
     /// Is `va_list` a plain pointer on this target, rather than an aggregate?
-    ///
-    /// Everywhere else it is something whose *address* travels: SysV x86_64
-    /// spells it `__va_list_tag[1]`, an array, and AAPCS64 uses a 32-byte
-    /// record that is passed by reference. Darwin on aarch64 puts every
-    /// variadic argument on the stack and spells `va_list` as `char *`, so
-    /// there is nothing to decay -- the pointer itself is the value, and
-    /// handing a callee its address gives it a pointer to a pointer.
     pub fn va_list_is_pointer(&self) -> bool {
-        matches!(
-            (self.target_arch, self.target_os),
-            (Arch::Aarch64, Os::MacOS)
-        )
+        self.target.data_model().va_list_is_pointer
     }
 
-    /// Get va_list alignment in bytes based on target architecture
+    /// Get va_list alignment in bytes from the target data model.
     fn va_list_alignment(&self) -> Align {
-        Align::of_bytes(8) // All supported platforms use 8-byte alignment for va_list
+        self.target.data_model().va_list_align
     }
 
     /// The type an access to `name` yields, in an object of type `object`.
@@ -4227,7 +4324,12 @@ impl TypeTable {
     /// the pointer, not what it points at.
     pub fn member_access_type(&mut self, object: TypeId, name: StringId) -> Option<TypeId> {
         let info = self.find_member(object, name)?;
-        Some(self.subobject_type(info.typ, self.qualifiers(object) | info.quals))
+        let ty = self.subobject_type(info.typ, self.qualifiers(object) | info.quals);
+        let ty = match info.bitfield {
+            Some(bf) => self.with_bitfield_precision(ty, bf.bit_width),
+            None => ty,
+        };
+        Some(ty)
     }
 
     /// The type of a subobject reached inside an object qualified with
@@ -4248,12 +4350,11 @@ impl TypeTable {
     /// An unnamed member of structure or union type *with no tag*. An unnamed
     /// bit-field is padding, not an anonymous member.
     pub fn is_anonymous_aggregate(&self, member: &StructMember) -> bool {
-        if member.name != StringId::EMPTY || member.bit_width.is_some() {
+        if member.name != StringId::EMPTY || member.is_bitfield() {
             return false;
         }
-        let t = self.get(member.typ);
-        matches!(t.kind, TypeKind::Struct | TypeKind::Union)
-            && t.composite.as_ref().is_some_and(|c| c.tag.is_none())
+        matches!(self.kind(member.typ), TypeKind::Struct | TypeKind::Union)
+            && self.composite(member.typ).is_some_and(|c| c.tag.is_none())
     }
 
     /// Find a member in a struct/union type, including anonymous struct/union members
@@ -4277,15 +4378,15 @@ impl TypeTable {
         name: StringId,
         base_offset: ByteSize,
     ) -> Option<MemberInfo> {
-        let composite = self.get(id).composite.as_ref()?;
+        let composite = self.composite(id)?;
         for member in &composite.members {
             if member.name == name {
+                let offset = base_offset.offset_by(member.offset);
+                let bitfield = member.bitfield().map(|bf| Bitfield { offset, ..bf });
                 return Some(MemberInfo {
-                    offset: base_offset.offset_by(member.offset),
+                    offset,
                     typ: member.typ,
-                    bit_offset: member.bit_offset,
-                    bit_width: member.bit_width,
-                    access_bytes: member.access_bytes,
+                    bitfield,
                     quals: TypeModifiers::empty(),
                 });
             }
@@ -4367,7 +4468,7 @@ impl TypeTable {
         // 6.7.6.3p15 takes each parameter as having the unqualified version of
         // its declared type, so `void f(const int)` and `void f(int)` are one
         // type.
-        let base_ok = match (self.get(id1).base, self.get(id2).base) {
+        let base_ok = match (self.base_type(id1), self.base_type(id2)) {
             (Some(a), Some(b)) => self.compatible(a, b, TopLevelQualifiers::Significant, enums),
             (None, None) => true,
             _ => false,
@@ -4375,7 +4476,10 @@ impl TypeTable {
         if !base_ok {
             return false;
         }
-        match (&self.get(id1).params, &self.get(id2).params) {
+        match (
+            self.fn_type(id1).and_then(|f| f.params.as_ref()),
+            self.fn_type(id2).and_then(|f| f.params.as_ref()),
+        ) {
             (Some(a), Some(b)) => a
                 .iter()
                 .zip(b.iter())
@@ -4395,9 +4499,11 @@ impl TypeTable {
     /// while `int (char)` and `int (float)` -- whose arguments a call without
     /// a prototype passes as `int` and `double` -- do not.
     fn prototype_matches_unprototyped(&self, proto: TypeId, enums: EnumMatch) -> bool {
-        let typ = self.get(proto);
-        !typ.variadic
-            && typ.params.iter().flatten().all(|&p| {
+        let Some(ft) = self.fn_type(proto) else {
+            return false;
+        };
+        !ft.variadic
+            && ft.params.iter().flatten().all(|&p| {
                 let promoted = self.default_argument_promote(p);
                 self.compatible(p, promoted, TopLevelQualifiers::Ignored, enums)
             })
@@ -4424,17 +4530,12 @@ impl TypeTable {
     /// has not been seen yet.
     ///
     /// The parser's `enum_underlying_type` makes the choice when the list
-    /// closes, and records it as the enum's size and its `UNSIGNED` modifier
-    /// -- the two things layout and arithmetic read. This reads them back. An
+    /// closes, and records it on [`EnumDef`] (`size` and `unsigned`) -- the
+    /// two things layout and arithmetic read. This reads them back. An
     /// eight-byte enum is `long`, as it is for gcc on LP64.
     pub fn enum_compatible_type(&self, id: TypeId) -> Option<TypeId> {
-        let typ = self.get(id);
-        if typ.kind != TypeKind::Enum {
-            return None;
-        }
-        let composite = typ.composite.as_deref().filter(|c| c.is_complete)?;
-        let unsigned = typ.modifiers.contains(TypeModifiers::UNSIGNED);
-        let int = match (composite.size.get(), unsigned) {
+        let en = self.enum_def(id).filter(|e| e.is_complete)?;
+        let int = match (en.size.get(), en.unsigned) {
             (1, false) => IntType::SChar,
             (1, true) => IntType::UChar,
             (2, false) => IntType::Short,
@@ -4504,17 +4605,14 @@ impl TypeTable {
         }
         let mut composite = self.get(a).clone();
         let other = self.get(b).clone();
-        match composite.kind {
-            TypeKind::Pointer | TypeKind::Array | TypeKind::Function => {}
-            _ => return a,
-        }
-        if let (Some(x), Some(y)) = (composite.base, other.base) {
-            composite.base = Some(self.composite_type(x, y));
-        }
-        match composite.kind {
+        match (&mut composite.data, &other.data) {
+            (TypeData::Pointer { to: x }, TypeData::Pointer { to: y }) => {
+                *x = self.composite_type(*x, *y);
+            }
             // A known size wins, then a variable one (6.2.7p3).
-            TypeKind::Array => {
-                composite.extent = match (composite.extent, other.extent) {
+            (TypeData::Array { of: x, extent: ex }, TypeData::Array { of: y, extent: ey }) => {
+                *x = self.composite_type(*x, *y);
+                *ex = match (*ex, *ey) {
                     (known @ ArrayExtent::Known(_), _) => known,
                     (_, known @ ArrayExtent::Known(_)) => known,
                     (ArrayExtent::Variable, _) | (_, ArrayExtent::Variable) => {
@@ -4523,23 +4621,26 @@ impl TypeTable {
                     (ArrayExtent::Unknown, ArrayExtent::Unknown) => ArrayExtent::Unknown,
                 };
             }
-            TypeKind::Function => match (&composite.params, &other.params) {
-                (None, Some(_)) => {
-                    composite.params = other.params.clone();
-                    composite.variadic = other.variadic;
+            (TypeData::Function(fx), TypeData::Function(fy)) => {
+                fx.ret = self.composite_type(fx.ret, fy.ret);
+                match (&fx.params, &fy.params) {
+                    (None, Some(_)) => {
+                        fx.params = fy.params.clone();
+                        fx.variadic = fy.variadic;
+                    }
+                    (Some(x), Some(y)) if x.len() == y.len() => {
+                        let (x, y) = (x.clone(), y.clone());
+                        fx.params = Some(
+                            x.iter()
+                                .zip(&y)
+                                .map(|(&p, &q)| self.composite_type(p, q))
+                                .collect(),
+                        );
+                    }
+                    _ => {}
                 }
-                (Some(x), Some(y)) if x.len() == y.len() => {
-                    let (x, y) = (x.clone(), y.clone());
-                    composite.params = Some(
-                        x.iter()
-                            .zip(&y)
-                            .map(|(&p, &q)| self.composite_type(p, q))
-                            .collect(),
-                    );
-                }
-                _ => {}
-            },
-            _ => {}
+            }
+            _ => return a,
         }
         self.intern(composite)
     }
@@ -4565,8 +4666,7 @@ impl TypeTable {
     /// type's (C17 6.7.3p10): `const int[3]` is as `const` as `const int`.
     pub fn qualifiers_through_arrays(&self, id: TypeId) -> TypeModifiers {
         match self.kind(id) {
-            // A vector is a value, and holds its qualifiers itself.
-            TypeKind::Array if !self.is_vector(id) => self
+            TypeKind::Array => self
                 .base_type(id)
                 .map_or_else(TypeModifiers::empty, |e| self.qualifiers_through_arrays(e)),
             _ => self.qualifiers(id),
@@ -4606,7 +4706,7 @@ impl TypeTable {
     /// element type's: the inverse of [`Self::qualified_with`], which puts a
     /// qualifier of an array on its elements.
     pub fn unqualified_through_arrays(&mut self, id: TypeId) -> TypeId {
-        if self.kind(id) != TypeKind::Array || self.is_vector(id) {
+        if self.kind(id) != TypeKind::Array {
             return self.unqualified(id);
         }
         let Some(elem) = self.base_type(id) else {
@@ -4617,7 +4717,7 @@ impl TypeTable {
             return id;
         }
         let mut array = self.get(id).clone();
-        array.base = Some(bare);
+        array.set_base(bare);
         self.intern(array)
     }
 
@@ -4661,14 +4761,12 @@ impl TypeTable {
         let mut window_end = 0u128;
 
         for member in members.iter_mut() {
-            let Some(bit_width) = member.bit_width else {
+            let Some(bit_width) = member.bit_width() else {
                 let align = self.member_alignment(member, pack_cap);
                 max_align = max_align.max(align);
 
                 bit_offset = bit_offset.next_multiple_of(align_bits(align));
                 member.offset = bytes_of(bit_offset)?;
-                member.bit_offset = None;
-                member.access_bytes = None;
 
                 bit_offset += self.byte_size(member.typ).bit_count();
                 continue;
@@ -4698,8 +4796,7 @@ impl TypeTable {
                 }
                 bit_offset = bit_offset.next_multiple_of(unit_bits.max(align_bits(align)));
                 member.offset = bytes_of(bit_offset)?;
-                member.bit_offset = None;
-                member.access_bytes = None;
+                member.bitfield = Some(BitfieldPlacement::new(0));
                 continue;
             }
 
@@ -4741,21 +4838,23 @@ impl TypeTable {
                 Self::place_in_own_bytes(member, bit_offset, bit_width)?;
             } else {
                 // Advance only when the field would otherwise straddle a unit
-                // boundary, then read and write it through the
-                // `sizeof(T)`-aligned window it provably sits inside. That
-                // window is wider than the field needs and can span a
-                // neighbouring member, which costs nothing -- a store is a
-                // read-modify-write, so the neighbour's bits are put back
-                // unchanged -- but it does mean the struct has to be big
-                // enough to contain the window.
-                if bit_offset % unit_bits + bit_width > unit_bits {
-                    bit_offset = bit_offset.next_multiple_of(unit_bits);
+                // boundary measured at the declared type's alignment (capped at
+                // `sizeof(T)`). When an under-aligned typedef lowers alignment
+                // below `sizeof(T)`, GCC checks straddling modulo `align(T)`
+                // against `sizeof(T)` and accesses only the field's own bytes
+                // without inflating the aggregate to a `sizeof(T)` window.
+                let boundary_bits = align_bits(self.align(member.typ)).min(unit_bits);
+                if bit_offset % boundary_bits + bit_width > unit_bits {
+                    bit_offset = bit_offset.next_multiple_of(boundary_bits);
                 }
-                if shapes_aggregate {
+                if shapes_aggregate && boundary_bits == unit_bits {
                     let offset_bits = bit_offset / unit_bits * unit_bits;
                     member.offset = bytes_of(offset_bits)?;
-                    member.bit_offset = Some((bit_offset - offset_bits) as u32);
-                    member.access_bytes = Some(unit_bytes.get() as u32);
+                    member.bitfield = Some(BitfieldPlacement::placed(
+                        (bit_offset - offset_bits) as u32,
+                        bit_width as u32,
+                        unit_bytes.get() as u32,
+                    ));
                     window_end = window_end.max(offset_bits + unit_bits);
                 } else {
                     Self::place_in_own_bytes(member, bit_offset, bit_width)?;
@@ -4811,8 +4910,11 @@ impl TypeTable {
     ) -> Option<()> {
         let within = bit_offset % 8;
         member.offset = ByteSize::from_bit_count(bit_offset - within)?;
-        member.bit_offset = Some(within as u32);
-        member.access_bytes = Some((within + bit_width).div_ceil(8) as u32);
+        member.bitfield = Some(BitfieldPlacement::placed(
+            within as u32,
+            bit_width as u32,
+            (within + bit_width).div_ceil(8) as u32,
+        ));
         Some(())
     }
 
@@ -4843,7 +4945,7 @@ impl TypeTable {
     /// `ItaniumRecordLayoutBuilder::LayoutBitField` drops an anonymous
     /// bit-field's alignment from the record -- the x86-64 answer.
     pub fn unnamed_bitfields_align_aggregate(&self) -> bool {
-        self.target_arch == Arch::Aarch64 && self.target_os != Os::MacOS
+        self.target.data_model().unnamed_bitfields_align_aggregate
     }
 
     /// Whether a bit-field is laid out packed -- at the next free bit, through
@@ -4894,21 +4996,21 @@ impl TypeTable {
             let shapes_aggregate =
                 !member.is_unnamed_bitfield() || self.unnamed_bitfields_align_aggregate();
             let own_bytes = !shapes_aggregate || Self::packs_bitfield(member, pack_cap);
-            if let Some(w) = member.bit_width.filter(|w| *w > 0) {
-                member.bit_offset = Some(0);
+            let width = member.bit_width();
+            if let Some(w) = width.filter(|&w| w > 0) {
                 // Packed, the span is the bytes the field's own bits touch, as
                 // in a struct: `packed union { unsigned a:20; char c; }` is 3
                 // bytes under gcc, not 4. Unpacked the two spellings coincide
                 // on both targets, and gating on the cap keeps that output
                 // bit-identical.
-                member.access_bytes = Some(if own_bytes {
+                let access = if own_bytes {
                     w.div_ceil(8)
                 } else {
                     self.byte_size(member.typ).get() as u32
-                });
-            } else {
-                member.bit_offset = None;
-                member.access_bytes = None;
+                };
+                member.bitfield = Some(BitfieldPlacement::placed(0, w, access));
+            } else if width == Some(0) {
+                member.bitfield = Some(BitfieldPlacement::new(0));
             }
 
             // A zero-width bitfield is not an object: it occupies no storage
@@ -4916,7 +5018,7 @@ impl TypeTable {
             // gcc makes `union { char c; int :0; }` one byte. The boundary it
             // forces in a struct has no meaning in a union, where every member
             // starts at bit zero.
-            if member.bit_width == Some(0) {
+            if width == Some(0) {
                 // Except on AAPCS64, where it still demands its type's
                 // alignment -- and, as in a struct, packing does not suppress
                 // that. The union's size follows from the rounding.
@@ -4929,7 +5031,7 @@ impl TypeTable {
             // A packed bit-field contributes only the bytes it occupies, which
             // is what makes `packed union { unsigned a:20; char c; }` three
             // bytes rather than four.
-            let member_size = match member.bit_width {
+            let member_size = match width {
                 Some(w) if own_bytes => ByteSize::new(u64::from(w.div_ceil(8))),
                 _ => self.byte_size(member.typ),
             };
@@ -4948,7 +5050,8 @@ impl TypeTable {
 
 #[cfg(test)]
 mod tests {
-    use super::{Align, ByteSize};
+    use super::{Align, ByteSize, ElemCount};
+    use crate::target::Os;
 
     /// A layout's size and alignment as raw byte counts, for a member list
     /// small enough to have one.
@@ -4975,36 +5078,44 @@ mod tests {
             0..1,
             "zero width still names a byte"
         );
-        let bf = Bitfield::from_parts(ByteSize::new(8), Some(12), Some(4), Some(4)).unwrap();
+        let bf = Bitfield {
+            offset: ByteSize::new(8),
+            bit_offset: 12,
+            bit_width: 4,
+            access_bytes: 4,
+        };
         assert_eq!(bf.own_bytes(), 9..10);
-        assert_eq!(
-            Bitfield::from_parts(ByteSize::new(8), Some(0), Some(0), Some(4)),
-            None,
-            "zero width"
-        );
-        assert_eq!(
-            Bitfield::from_parts(ByteSize::new(8), None, None, None),
-            None,
-            "not a bit-field"
-        );
+        let zero = StructMember {
+            name: StringId::EMPTY,
+            typ: TypeId(0),
+            offset: ByteSize::new(8),
+            bitfield: Some(BitfieldPlacement::new(0)),
+            align: MemberAlign::NATURAL,
+        };
+        assert_eq!(zero.bitfield(), None, "zero width");
+        let plain = StructMember {
+            name: StringId::EMPTY,
+            typ: TypeId(0),
+            offset: ByteSize::new(8),
+            bitfield: None,
+            align: MemberAlign::NATURAL,
+        };
+        assert_eq!(plain.bitfield(), None, "not a bit-field");
     }
 
-    /// `is_plain_int128` separates the two types `kind()` cannot.
+    /// `_Complex __int128` has `TypeKind::Complex`, never `TypeKind::Int128`,
+    /// so `kind(t) == TypeKind::Int128` is exclusively plain 128-bit integers.
     #[test]
-    fn is_plain_int128_excludes_the_complex_one() {
+    fn complex_int128_has_complex_kind() {
         let mut types = TypeTable::new(&crate::target::Target::host());
         let plain = types.int128_id;
-        let complex = types.intern(Type::with_modifiers(
-            TypeKind::Int128,
-            TypeModifiers::COMPLEX,
-        ));
-        // Both answer the same `kind`, which is the whole hazard.
-        assert_eq!(types.kind(plain), types.kind(complex));
-        assert!(types.is_plain_int128(plain));
-        assert!(!types.is_plain_int128(complex));
-        // And nothing else is one.
-        assert!(!types.is_plain_int128(types.long_id));
-        assert!(!types.is_plain_int128(types.double_id));
+        let complex = types.intern(Type::complex(types.int128_id));
+        assert_eq!(types.kind(plain), TypeKind::Int128);
+        assert_eq!(types.kind(complex), TypeKind::Complex);
+        assert_eq!(types.complex_base(complex), plain);
+        assert!(!types.is_integer(complex));
+        assert!(!types.is_float(types.complex_double_id));
+        assert_eq!(types.kind(types.complex_double_id), TypeKind::Complex);
     }
 
     /// `volatile` anywhere inside, and nothing through a pointer.
@@ -5022,23 +5133,19 @@ mod tests {
             name: StringId::EMPTY,
             typ,
             offset: ByteSize::ZERO,
-            bit_offset: None,
-            bit_width: None,
-            access_bytes: None,
+            bitfield: None,
             align: MemberAlign::NATURAL,
         };
-        let composite = |members| CompositeType {
+        let composite = |members| RecordDef {
             tag: None,
             members,
-            enum_constants: Vec::new(),
             size: ByteSize::new(8),
             align: Align::of_bytes(4),
             member_align: Align::of_bytes(4),
+            user_align: None,
             is_complete: true,
             transparent: false,
             reverse_order: false,
-            anon_id: None,
-            tag_type: None,
         };
 
         // The plain scalars.
@@ -5046,18 +5153,15 @@ mod tests {
         assert!(types.contains_volatile(vol_int));
 
         // A member carries it to the aggregate, in a struct and in a union.
-        let plain_struct = types.intern(Type::struct_type(composite(vec![member(int)])));
-        let vol_struct = types.intern(Type::struct_type(composite(vec![
-            member(int),
-            member(vol_int),
-        ])));
+        let plain_struct = types.intern_struct(composite(vec![member(int)]));
+        let vol_struct = types.intern_struct(composite(vec![member(int), member(vol_int)]));
         assert!(!types.contains_volatile(plain_struct));
         assert!(types.contains_volatile(vol_struct));
-        let vol_union = types.intern(Type::union_type(composite(vec![member(vol_int)])));
+        let vol_union = types.intern_union(composite(vec![member(vol_int)]));
         assert!(types.contains_volatile(vol_union));
 
         // Through another level of nesting, and through an array of them.
-        let nested = types.intern(Type::struct_type(composite(vec![member(vol_struct)])));
+        let nested = types.intern_struct(composite(vec![member(vol_struct)]));
         assert!(types.contains_volatile(nested));
         let arr = types.intern(Type::array(vol_struct, 4));
         assert!(types.contains_volatile(arr));
@@ -5073,7 +5177,7 @@ mod tests {
 
         // An incomplete composite has nothing to prove itself with, and
         // answers the way that forbids an optimization.
-        let opaque = types.intern(Type::struct_type(CompositeType::incomplete(None)));
+        let opaque = types.intern_struct(RecordDef::incomplete(None));
         assert!(types.contains_volatile(opaque));
     }
 
@@ -5106,9 +5210,9 @@ mod tests {
         assert_eq!(types.qualified_with(vol, TypeModifiers::VOLATILE), vol);
         assert_eq!(types.qualified_with(int, TypeModifiers::empty()), int);
 
-        // Nothing outside `Type::QUALIFIERS` travels: a storage class is a
-        // property of a declaration, not of a type.
-        assert_eq!(types.qualified_with(int, TypeModifiers::STATIC), int);
+        // Nothing outside `Type::QUALIFIERS` travels: signedness is not a
+        // type qualifier.
+        assert_eq!(types.qualified_with(int, TypeModifiers::UNSIGNED), int);
 
         // And back down again.
         assert_eq!(types.unqualified(cv), int);
@@ -5156,26 +5260,22 @@ mod tests {
             name,
             typ,
             offset: ByteSize::ZERO,
-            bit_offset: None,
-            bit_width: None,
-            access_bytes: None,
+            bitfield: None,
             align: MemberAlign::NATURAL,
         };
         let tag = idents.intern("S");
-        let composite = CompositeType {
+        let composite = RecordDef {
             tag: Some(tag),
             members: vec![member(a, int), member(v, vol_int)],
-            enum_constants: Vec::new(),
             size: ByteSize::new(8),
             align: Align::of_bytes(4),
             member_align: Align::of_bytes(4),
+            user_align: None,
             is_complete: true,
             transparent: false,
             reverse_order: false,
-            anon_id: None,
-            tag_type: None,
         };
-        let plain = types.intern(Type::struct_type(composite));
+        let plain = types.intern_struct(composite);
 
         // An unqualified object: the declared types, unchanged.
         assert_eq!(types.member_access_type(plain, a), Some(int));
@@ -5201,10 +5301,10 @@ mod tests {
         // the tag that the definition completes, and keeps its `volatile`:
         // the members come from the copy itself, not from the tag found by
         // name, and the qualifiers with them.
-        let incomplete = types.intern(Type::struct_type(CompositeType::incomplete(Some(tag))));
+        let incomplete = types.intern_struct(RecordDef::incomplete(Some(tag)));
         let vol_incomplete = types.qualified_with(incomplete, TypeModifiers::VOLATILE);
         assert_eq!(types.member_access_type(vol_incomplete, a), None);
-        let definition = types.get(plain).composite.as_deref().unwrap().clone();
+        let definition = types.composite(plain).unwrap().clone();
         types.complete_struct(incomplete, definition);
         assert_eq!(types.member_access_type(vol_incomplete, a), Some(vol_int));
     }
@@ -5242,7 +5342,7 @@ mod tests {
     #[test]
     fn test_is_aggregate_or_complex() {
         let mut types = TypeTable::new(&Target::new(Arch::X86_64, Os::Linux));
-        let complex_int = types.make_complex(types.int_id);
+        let complex_int = types.make_complex(types.int_id).unwrap();
         let array = types.intern(Type::array(types.int_id, 4));
         for id in [
             types.complex_float_id,
@@ -5252,7 +5352,10 @@ mod tests {
         ] {
             assert!(types.is_aggregate_or_complex(id), "{id:?}");
         }
-        let ptr = types.pointer_to(types.int_id);
+        let ptr = types.pointer_to(types.int_id).unwrap();
+        assert_eq!(types.pointer_to(array), None);
+        assert_eq!(types.make_complex(types.void_id), None);
+        assert_eq!(types.make_complex(ptr), None);
         for id in [
             types.double_id,
             types.int_id,
@@ -5287,7 +5390,7 @@ mod tests {
             types.float128_id,
         ];
         for base in bases {
-            let cplx = types.make_complex(base);
+            let cplx = types.make_complex(base).unwrap();
             assert!(types.is_complex(cplx), "make_complex gave a real type");
             assert_eq!(
                 types.complex_base(cplx),
@@ -5308,7 +5411,7 @@ mod tests {
             assert_eq!(types.is_complex_integer(cplx), types.is_integer(base));
             assert_eq!(types.is_complex_float(cplx), !types.is_integer(base));
             // Already complex: idempotent.
-            assert_eq!(types.make_complex(cplx), cplx);
+            assert_eq!(types.make_complex(cplx), Some(cplx));
         }
 
         // Keyed on the kind, so a qualifier cannot make it miss. This is the
@@ -5338,7 +5441,7 @@ mod tests {
     #[test]
     fn test_common_type_of_complex_operands() {
         let types = TypeTable::new(&Target::host());
-        let c = |t| types.make_complex(t);
+        let c = |t| types.make_complex(t).unwrap();
         let cases = [
             // Both complex integers: complex of the common integer type.
             (c(types.int_id), c(types.int_id), c(types.int_id)),
@@ -5407,34 +5510,30 @@ mod tests {
         let mut types = TypeTable::new(&Target::host());
         let int_ptr = types.intern(Type::pointer(types.int_id));
         let char_ptr = types.intern(Type::pointer(types.char_id));
-        let member = |typ, bit_width| StructMember {
+        let member = |typ, bit_width: Option<u32>| StructMember {
             name: StringId::EMPTY,
             typ,
             offset: ByteSize::ZERO,
-            bit_offset: None,
-            bit_width,
-            access_bytes: None,
+            bitfield: bit_width.map(BitfieldPlacement::new),
             align: MemberAlign::NATURAL,
         };
-        let composite = |members| CompositeType {
+        let composite = |members| RecordDef {
             tag: None,
             members,
-            enum_constants: Vec::new(),
             size: ByteSize::new(8),
             align: Align::of_bytes(8),
             member_align: Align::of_bytes(8),
+            user_align: None,
             is_complete: true,
             transparent: false,
             reverse_order: false,
-            anon_id: None,
-            tag_type: None,
         };
 
         // An ordinary union answers None even though it has members.
-        let plain = types.intern(Type::union_type(composite(vec![
+        let plain = types.intern_union(composite(vec![
             member(int_ptr, None),
             member(char_ptr, None),
-        ])));
+        ]));
         assert_eq!(types.transparent_union_first_member(plain), None);
 
         // Marked, it answers its first member.
@@ -5442,17 +5541,17 @@ mod tests {
         assert_eq!(types.transparent_union_first_member(plain), Some(int_ptr));
 
         // A struct is never transparent, whatever the flag says.
-        let st = types.intern(Type::struct_type(composite(vec![member(int_ptr, None)])));
+        let st = types.intern_struct(composite(vec![member(int_ptr, None)]));
         types.set_transparent_union(st);
         assert_eq!(types.transparent_union_first_member(st), None);
 
         // A zero-width bit-field is not a declared member for this purpose.
         // `members` is unfiltered, so one sitting first would otherwise decide
         // the whole ABI of the union.
-        let zw = types.intern(Type::union_type(composite(vec![
+        let zw = types.intern_union(composite(vec![
             member(types.int_id, Some(0)),
             member(char_ptr, None),
-        ])));
+        ]));
         types.set_transparent_union(zw);
         assert_eq!(types.transparent_union_first_member(zw), Some(char_ptr));
     }
@@ -5472,27 +5571,23 @@ mod tests {
             idents.intern("d2"),
         );
         let const_int = types.qualified_with(types.int_id, TypeModifiers::CONST);
-        let member = |name, typ, bit_width| StructMember {
+        let member = |name, typ, bit_width: Option<u32>| StructMember {
             name,
             typ,
             offset: ByteSize::ZERO,
-            bit_offset: None,
-            bit_width,
-            access_bytes: None,
+            bitfield: bit_width.map(BitfieldPlacement::new),
             align: MemberAlign::NATURAL,
         };
-        let composite = |members| CompositeType {
+        let composite = |members| RecordDef {
             tag: None,
             members,
-            enum_constants: Vec::new(),
             size: ByteSize::new(8),
             align: Align::of_bytes(8),
             member_align: Align::of_bytes(8),
+            user_align: None,
             is_complete: true,
             transparent: false,
             reverse_order: false,
-            anon_id: None,
-            tag_type: None,
         };
         let members = vec![
             member(bf, types.int_id, Some(3)),
@@ -5502,7 +5597,7 @@ mod tests {
             member(d, types.double_id, None),
             member(d2, types.double_id, None),
         ];
-        let u = types.intern(Type::union_type(composite(members.clone())));
+        let u = types.intern_union(composite(members.clone()));
 
         // The bit-field is skipped; the const member matches a plain `int`.
         assert_eq!(types.union_member_for_cast(u, types.int_id), Some(ci));
@@ -5516,7 +5611,7 @@ mod tests {
         assert_eq!(types.union_member_for_cast(u, types.char_id), None);
 
         // A struct is not cast to by member.
-        let st = types.intern(Type::struct_type(composite(members)));
+        let st = types.intern_struct(composite(members));
         assert_eq!(types.union_member_for_cast(st, types.long_id), None);
     }
 
@@ -5537,7 +5632,10 @@ mod tests {
         let mut types = TypeTable::new(&Target::host());
         let int_arr_id = types.intern(Type::array(types.int_id, 10));
         assert_eq!(types.kind(int_arr_id), TypeKind::Array);
-        assert_eq!(types.array_extent(int_arr_id), ArrayExtent::Known(10));
+        assert_eq!(
+            types.array_extent(int_arr_id),
+            ArrayExtent::Known(ElemCount::new(10))
+        );
 
         let base_id = types.base_type(int_arr_id).unwrap();
         assert_eq!(types.kind(base_id), TypeKind::Int);
@@ -5798,9 +5896,15 @@ mod tests {
         assert_ne!(unknown, variable);
         assert_eq!(types.array_extent(unknown), ArrayExtent::Unknown);
         assert_eq!(types.array_extent(variable), ArrayExtent::Variable);
-        assert_eq!(types.array_extent(three), ArrayExtent::Known(3));
+        assert_eq!(
+            types.array_extent(three),
+            ArrayExtent::Known(ElemCount::new(3))
+        );
         assert_eq!(types.array_extent(int_id), ArrayExtent::Unknown);
-        assert_eq!(ArrayExtent::Known(3).known(), Some(3));
+        assert_eq!(
+            ArrayExtent::Known(ElemCount::new(3)).known(),
+            Some(ElemCount::new(3))
+        );
         assert_eq!(ArrayExtent::Variable.known(), None);
         assert_eq!(ArrayExtent::Unknown.known(), None);
 
@@ -5861,27 +5965,21 @@ mod tests {
                     name: StringId::EMPTY,
                     typ: types.char_id,
                     offset: ByteSize::ZERO,
-                    bit_offset: None,
-                    bit_width: None,
-                    access_bytes: None,
+                    bitfield: None,
                     align: MemberAlign::NATURAL,
                 },
                 StructMember {
                     name: StringId::EMPTY,
                     typ: types.int_id,
                     offset: ByteSize::ZERO,
-                    bit_offset: None,
-                    bit_width: Some(0),
-                    access_bytes: None,
+                    bitfield: Some(BitfieldPlacement::new(0)),
                     align: MemberAlign::NATURAL,
                 },
                 StructMember {
                     name: StringId::EMPTY,
                     typ: types.char_id,
                     offset: ByteSize::ZERO,
-                    bit_offset: None,
-                    bit_width: None,
-                    access_bytes: None,
+                    bitfield: None,
                     align: MemberAlign::NATURAL,
                 },
             ];
@@ -5952,9 +6050,7 @@ mod tests {
                         T::Int128 => types.uint128_id,
                     },
                     offset: ByteSize::ZERO,
-                    bit_offset: None,
-                    bit_width,
-                    access_bytes: None,
+                    bitfield: bit_width.map(BitfieldPlacement::new),
                     align: MemberAlign::NATURAL,
                 })
                 .collect();
@@ -5965,8 +6061,11 @@ mod tests {
             });
             // The span invariant: no member is accessed past the aggregate.
             for m in &members {
-                if let Some(access) = m.access_bytes {
-                    assert!(m.offset.get() + u64::from(access) <= size, "{target:?}");
+                if let Some(bf) = m.bitfield() {
+                    assert!(
+                        m.offset.get() + u64::from(bf.access_bytes) <= size,
+                        "{target:?}"
+                    );
                 }
             }
             // Size, alignment, then the offset of every named member.
@@ -6063,13 +6162,11 @@ mod tests {
             } else {
                 int
             };
-            let member = |typ, bit_width, written, name| StructMember {
+            let member = |typ, bit_width: Option<u32>, written, name| StructMember {
                 name,
                 typ,
                 offset: ByteSize::ZERO,
-                bit_offset: None,
-                bit_width,
-                access_bytes: None,
+                bitfield: bit_width.map(BitfieldPlacement::new),
                 align: MemberAlign {
                     written,
                     packed: false,
@@ -6139,9 +6236,7 @@ mod tests {
                 name: StringId::EMPTY,
                 typ,
                 offset: ByteSize::ZERO,
-                bit_offset: None,
-                bit_width: None,
-                access_bytes: None,
+                bitfield: None,
                 align: MemberAlign { written, packed },
             }
         }
@@ -6183,13 +6278,11 @@ mod tests {
     /// and sizes are gcc's, on both targets.
     #[test]
     fn test_packed_member_layout() {
-        let member = |typ, bit_width, packed| StructMember {
+        let member = |typ, bit_width: Option<u32>, packed| StructMember {
             name: StringId::EMPTY,
             typ,
             offset: ByteSize::ZERO,
-            bit_offset: None,
-            bit_width,
-            access_bytes: None,
+            bitfield: bit_width.map(BitfieldPlacement::new),
             align: MemberAlign {
                 written: None,
                 packed,
@@ -6222,8 +6315,9 @@ mod tests {
                 raw_layout(types.compute_struct_layout(&mut m, None)),
                 (4, 1)
             );
-            assert_eq!((m[1].offset.get(), m[1].bit_offset), (1, Some(0)));
-            assert_eq!(m[1].access_bytes, Some(2));
+            let bf = m[1].bitfield().expect("packed bitfield");
+            assert_eq!((m[1].offset.get(), bf.bit_offset), (1, 0));
+            assert_eq!(bf.access_bytes, 2);
             assert_eq!(m[2].offset, ByteSize::new(3));
 
             // #pragma pack(2): struct { char a; int b __attribute__((packed)); int c; }
@@ -6345,7 +6439,10 @@ mod tests {
         assert_eq!(types.kind(ptr_to_arr_id), TypeKind::Pointer);
         let base_id = types.base_type(ptr_to_arr_id).unwrap();
         assert_eq!(types.kind(base_id), TypeKind::Array);
-        assert_eq!(types.array_extent(base_id), ArrayExtent::Known(10));
+        assert_eq!(
+            types.array_extent(base_id),
+            ArrayExtent::Known(ElemCount::new(10))
+        );
     }
 
     #[test]
@@ -6422,24 +6519,15 @@ mod tests {
         size: usize,
         unsigned: bool,
     ) -> TypeId {
-        let composite = CompositeType {
+        let def = EnumDef {
             tag: Some(idents.intern(tag)),
-            members: Vec::new(),
-            enum_constants: Vec::new(),
+            constants: Vec::new(),
             size: ByteSize::from_usize(size),
             align: Align::of_bytes(size as u64),
-            member_align: Align::of_bytes(size as u64),
             is_complete: true,
-            transparent: false,
-            reverse_order: false,
-            anon_id: None,
-            tag_type: None,
+            unsigned,
         };
-        let mut typ = Type::enum_type(composite);
-        if unsigned {
-            typ.modifiers |= TypeModifiers::UNSIGNED;
-        }
-        types.intern(typ)
+        types.intern_enum(def)
     }
 
     /// C17 6.7.2.2p4: an enum is compatible with the one integer type it was
@@ -6469,7 +6557,7 @@ mod tests {
         assert!(!types.types_compatible(e_uint, e_uint2));
 
         // A forward reference has no integer type yet.
-        let fwd = types.intern(Type::incomplete_enum(idents.intern("F")));
+        let fwd = types.intern_incomplete_enum(idents.intern("F"));
         assert_eq!(types.enum_compatible_type(fwd), None);
         assert!(!types.types_compatible(fwd, types.int_id));
         assert_eq!(types.enum_compatible_type(types.int_id), None);
@@ -6615,14 +6703,14 @@ mod tests {
         // Create a plain array type: int arr[10]
         let plain_arr = types.intern(Type::array(types.int_id, 10));
 
-        // Create an array type with TYPEDEF modifier: typedef int arr[10]
-        let mut typedef_arr_type = Type::array(types.int_id, 10);
-        typedef_arr_type.modifiers = TypeModifiers::TYPEDEF;
-        let typedef_arr = types.intern(typedef_arr_type);
+        // Create an array type with REVERSE_ORDER modifier
+        let mut rev_arr_type = Type::array(types.int_id, 10);
+        rev_arr_type.modifiers = TypeModifiers::REVERSE_ORDER;
+        let rev_arr = types.intern(rev_arr_type);
 
-        // These should be DIFFERENT TypeIds because modifiers are now part of TypeKey
+        // These should be DIFFERENT TypeIds because modifiers are part of TypeKey
         assert_ne!(
-            plain_arr, typedef_arr,
+            plain_arr, rev_arr,
             "Arrays with different modifiers should have different TypeIds"
         );
 
@@ -6633,44 +6721,44 @@ mod tests {
             "Same plain arrays should have same TypeId"
         );
 
-        // Typedef arrays should still deduplicate with each other
-        let mut typedef_arr_type2 = Type::array(types.int_id, 10);
-        typedef_arr_type2.modifiers = TypeModifiers::TYPEDEF;
-        let typedef_arr2 = types.intern(typedef_arr_type2);
+        // Reverse-order arrays should still deduplicate with each other
+        let mut rev_arr_type2 = Type::array(types.int_id, 10);
+        rev_arr_type2.modifiers = TypeModifiers::REVERSE_ORDER;
+        let rev_arr2 = types.intern(rev_arr_type2);
         assert_eq!(
-            typedef_arr, typedef_arr2,
-            "Same typedef arrays should have same TypeId"
+            rev_arr, rev_arr2,
+            "Same reverse-order arrays should have same TypeId"
         );
     }
 
-    /// `TypeKind` already carries the size, so the `SHORT`/`LONG`/`LONGLONG`
-    /// modifier bits that a specifier list sets alongside it distinguish
-    /// nothing. Comparing them made the canonical interned `long` -- built as
-    /// `Type::basic(TypeKind::Long)`, with no modifiers -- incompatible with
-    /// the `long` a declaration produces, which carries the bit.
+    /// `signed` is canonicalized off non-`char` types at intern time so
+    /// `signed int` and `int` share a single `TypeId`, while `signed char`
+    /// remains distinct from plain `char`.
     #[test]
-    fn test_size_modifier_bits_do_not_distinguish_types() {
+    fn test_signed_canonicalization_at_intern() {
         let mut types = TypeTable::new(&Target::host());
 
-        for (kind, bit) in [
-            (TypeKind::Short, TypeModifiers::SHORT),
-            (TypeKind::Long, TypeModifiers::LONG),
-            (
-                TypeKind::LongLong,
-                TypeModifiers::LONG | TypeModifiers::LONGLONG,
-            ),
-            (TypeKind::LongDouble, TypeModifiers::LONG),
+        for kind in [
+            TypeKind::Short,
+            TypeKind::Int,
+            TypeKind::Long,
+            TypeKind::LongLong,
+            TypeKind::Int128,
         ] {
             let bare = types.intern(Type::basic(kind));
-            let mut spelled_type = Type::basic(kind);
-            spelled_type.modifiers = bit;
-            let spelled = types.intern(spelled_type);
-            assert_ne!(bare, spelled, "the two spellings are distinct ids");
-            assert!(
-                types.types_compatible(bare, spelled),
-                "{kind:?} with and without its size bit must be one type"
+            let explicit_signed = types.intern(Type::with_modifiers(kind, TypeModifiers::SIGNED));
+            assert_eq!(
+                bare, explicit_signed,
+                "signed {kind:?} must intern to the same TypeId as bare {kind:?}"
             );
         }
+
+        let plain_char = types.intern(Type::basic(TypeKind::Char));
+        let signed_char = types.intern(Type::with_modifiers(TypeKind::Char, TypeModifiers::SIGNED));
+        assert_ne!(
+            plain_char, signed_char,
+            "signed char is distinct from plain char (C17 6.2.5p15)"
+        );
     }
 
     /// The same relaxation must not merge types that really are distinct.
@@ -6721,13 +6809,11 @@ mod tests {
         let mut types = TypeTable::new(&Target::host());
         // Named: an unnamed bit-field is padding, laid out by its own rule.
         let name = crate::strings::StringTable::new().intern("m");
-        let member = |typ, bit_width| StructMember {
+        let member = |typ, bit_width: Option<u32>| StructMember {
             name,
             typ,
             offset: ByteSize::ZERO,
-            bit_offset: None,
-            bit_width,
-            access_bytes: None,
+            bitfield: bit_width.map(BitfieldPlacement::new),
             align: MemberAlign::NATURAL,
         };
         let shorts = types.intern(Type::array(types.short_id, (1 << 62) - 256));
@@ -6775,7 +6861,13 @@ mod tests {
             let (size, _) = raw_layout(types.compute_struct_layout(&mut m, pack));
             assert_eq!(m[1].offset, ByteSize::new(5_000_000_000));
             assert_eq!(m[2].offset, ByteSize::new(5_000_000_000));
-            assert_eq!((m[1].bit_offset, m[2].bit_offset), (Some(0), Some(3)));
+            assert_eq!(
+                (
+                    m[1].bitfield().map(|bf| bf.bit_offset),
+                    m[2].bitfield().map(|bf| bf.bit_offset),
+                ),
+                (Some(0), Some(3))
+            );
             assert_eq!(
                 size,
                 if pack.is_some() {
@@ -6795,9 +6887,7 @@ mod tests {
             name: StringId::EMPTY,
             typ,
             offset: ByteSize::ZERO,
-            bit_offset: None,
-            bit_width: None,
-            access_bytes: None,
+            bitfield: None,
             align: MemberAlign::NATURAL,
         };
         let chars = types.intern(Type::array(types.char_id, (1 << 62) - 256));
@@ -6923,7 +7013,7 @@ mod tests {
         // Not a pointer, and not a struct.
         let ptr = t.intern(Type::pointer(int));
         assert_eq!(t.in_reverse_storage(ptr), ptr);
-        let s = t.intern(Type::struct_type(CompositeType::incomplete(None)));
+        let s = t.intern_struct(RecordDef::incomplete(None));
         assert_eq!(t.in_reverse_storage(s), s);
 
         // An array's elements, at every depth.
@@ -6938,7 +7028,7 @@ mod tests {
         let dbl = t.double_id;
         let rev_dbl = t.in_reverse_storage(dbl);
         assert!(t.reverses_storage(rev_dbl));
-        let cplx = t.make_complex(dbl);
+        let cplx = t.make_complex(dbl).unwrap();
         let rev_cplx = t.in_reverse_storage(cplx);
         assert!(t.reverses_storage(rev_cplx));
 
@@ -6947,5 +7037,71 @@ mod tests {
         assert!(t.reverses_storage(const_rev));
         assert_eq!(t.unqualified(const_rev), int);
         assert_eq!(t.unqualified(rev_int), int);
+    }
+
+    #[test]
+    fn bitfield_int_precision_compatibility_and_common_type() {
+        let mut t = TypeTable::new(&Target::host());
+        let u40 = t.with_bitfield_precision(t.ulonglong_id, 40);
+        let s40 = t.with_bitfield_precision(t.longlong_id, 40);
+        let s48 = t.with_bitfield_precision(t.longlong_id, 48);
+        let ul40 = t.with_bitfield_precision(t.ulong_id, 40);
+
+        // Narrow (<=32) and full-width bit-fields do not create BitfieldInt.
+        assert_eq!(
+            t.with_bitfield_precision(t.ulonglong_id, 32),
+            t.ulonglong_id
+        );
+        assert_eq!(
+            t.with_bitfield_precision(t.ulonglong_id, 64),
+            t.ulonglong_id
+        );
+        assert_eq!(t.bitfield_precision(u40), Some(40));
+        assert_eq!(t.byte_size(u40).get(), 8);
+        assert_eq!(t.align(u40).bytes(), 8);
+
+        // Distinct precision is not compatible with plain storage integer.
+        assert!(!t.types_compatible(u40, t.ulonglong_id));
+        assert!(!t.types_compatible(u40, s40));
+        assert!(!t.types_compatible(s40, s48));
+        assert!(t.types_compatible(u40, u40));
+
+        // Qualifiers strip cleanly without losing bit-field precision.
+        let cv_u40 = t.qualified_with(u40, TypeModifiers::CONST | TypeModifiers::VOLATILE);
+        assert_eq!(t.bitfield_precision(cv_u40), Some(40));
+        assert_eq!(t.unqualified(cv_u40), u40);
+        assert_eq!(
+            t.without_bitfield_precision(cv_u40),
+            t.qualified_with(
+                t.ulonglong_id,
+                TypeModifiers::CONST | TypeModifiers::VOLATILE
+            )
+        );
+
+        // C17 6.3.1.8 usual arithmetic conversions on wide bit-fields:
+        // - u40 + int -> u40
+        assert_eq!(t.common_type_mut(u40, t.int_id), u40);
+        // - u40 + long (64-bit signed > 40-bit unsigned) -> long
+        assert_eq!(t.common_type_mut(u40, t.long_id), t.long_id);
+        // - u40 + s48 -> s48 (signed 48 holds all unsigned 40 values)
+        assert_eq!(t.common_type_mut(u40, s48), s48);
+        // - u40 + s40 -> u40 (same width, unsigned wins)
+        assert_eq!(t.common_type_mut(u40, s40), u40);
+        // - ul40 + s40 -> unsigned long long : 40 (unsigned counterpart of higher-rank signed)
+        assert_eq!(t.common_type_mut(ul40, s40), u40);
+        assert_eq!(t.common_type(ul40, s40), u40);
+    }
+
+    #[test]
+    fn common_type_readonly_preserves_mixed_rank_wide_bitfield_without_prior_mut() {
+        let mut t = TypeTable::new(&Target::host());
+        // Intern only unsigned long:40 and signed long long:40 (never intern
+        // unsigned long long:40 directly).
+        let ul40 = t.with_bitfield_precision(t.ulong_id, 40);
+        let sll40 = t.with_bitfield_precision(t.longlong_id, 40);
+        let common = t.common_type(ul40, sll40);
+        assert_eq!(t.bitfield_precision(common), Some(40));
+        assert!(t.is_unsigned(common));
+        assert_eq!(t.kind(common), TypeKind::LongLong);
     }
 }

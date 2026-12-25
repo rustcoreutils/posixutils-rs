@@ -23,7 +23,7 @@ use crate::arch::aarch64::regalloc::{FrameBase, IncomingOff, Loc, LocalSlot, Reg
 use crate::arch::codegen::SelectOperands;
 use crate::arch::codegen::{AsmModifierError, AsmOperandSlot, AsmOperandValue};
 use crate::arch::codegen::{BswapSize, CodeGenBase, CodeGenerator, UnaryOp};
-use crate::arch::lir::{CondCode, Directive, FpSize, Label, OperandSize, Symbol};
+use crate::arch::lir::{CondCode, Directive, FpFormat, Label, OperandSize};
 use crate::float::FloatVal;
 use crate::ir::{Instruction, Module, Opcode, PseudoId, PseudoKind};
 use crate::target::{Os, Target};
@@ -52,7 +52,7 @@ pub struct Aarch64CodeGen {
     /// How much of each callee-saved V register the current function saves:
     /// the low half (`d8`) under the base standard, all of it (`q8`) in a
     /// function of the vector procedure call standard.
-    pub(super) fp_save_size: FpSize,
+    pub(super) fp_save_size: FpFormat,
     /// Offset from FP to register save area (for variadic functions)
     pub(super) reg_save_area_offset: i64,
     /// Number of fixed GP parameters (for variadic functions)
@@ -92,21 +92,23 @@ pub struct Aarch64CodeGen {
     pub(super) sym_slots: HashMap<PseudoId, crate::arch::codegen::SymSlot>,
     /// Which register this function's locals are addressed through
     pub(super) frame_base: FrameBase,
-    /// Allocatable GP registers free at each `Opcode::Asm` instruction (A64-8).
+    /// Allocatable GP registers free at each `Opcode::Asm` instruction.
     pub(super) asm_free_regs: HashMap<usize, Vec<Reg>>,
     /// Index of the current IR instruction within the function.
     pub(super) insn_pos: usize,
 }
 
 impl Aarch64CodeGen {
-    pub fn new(target: Target) -> Self {
+    pub fn new(target: Target, opts: crate::arch::codegen::CodegenOptions) -> Self {
+        let mut base = CodeGenBase::new(target);
+        base.apply_options(&opts);
         Self {
-            base: CodeGenBase::new(target),
+            base,
             locations: crate::arch::regalloc::LocationMap::new(),
             pseudos: Default::default(),
             frame_size: 0,
             layout: Default::default(),
-            fp_save_size: FpSize::Double,
+            fp_save_size: FpFormat::Binary64,
             reg_save_area_offset: 0,
             num_fixed_gp_params: 0,
             num_fixed_fp_params: 0,
@@ -116,7 +118,7 @@ impl Aarch64CodeGen {
             global_registers: Vec::new(),
             tls_symbols: HashSet::new(),
             sym_align: HashMap::new(),
-            pic_mode: false,
+            pic_mode: opts.pic,
             unique_label_counter: 0,
             stack_alloc_size: 0,
             stack_guard: None,
@@ -256,16 +258,14 @@ impl Aarch64CodeGen {
     /// offset or immediate no encoding can hold is expanded here, once, rather
     /// than by each site that builds one.
     pub(super) fn push_lir(&mut self, inst: Aarch64Inst) {
-        let mut out = Vec::with_capacity(1);
-        if let Err(super::legalize::Unencodable(what)) = super::legalize::legalize(inst, &mut out) {
+        if let Err(super::legalize::Unencodable(what)) =
+            super::legalize::legalize(inst, &mut self.base.lir_buffer)
+        {
             crate::diag::error_args(
                 self.base.func_pos,
                 "internal error: c17 built {0}, which no aarch64 instruction encodes",
                 &[what],
             );
-        }
-        for inst in out {
-            self.base.push_lir(inst);
         }
     }
 
@@ -274,22 +274,15 @@ impl Aarch64CodeGen {
         self.base.emit_loc(insn);
     }
 
-    /// Emit file header, declaring the ISA extensions this backend uses.
-    ///
-    /// `_Float16` is lowered to native half-precision instructions (`fmov h0`,
-    /// `fadd h0, h1, h2`), which are an ARMv8.2-A extension. GNU as defaults to
-    /// plain armv8-a and rejects every one of them with "selected processor
-    /// does not support", so any translation unit touching `_Float16` failed to
-    /// assemble on Linux. Apple's assembler enables fp16 for its own targets.
-    ///
-    /// `+fp16` is added to the base architecture rather than raising it to
-    /// armv8.2-a, so nothing else about the ISA baseline changes. Mach-O does
-    /// not use `.arch`, so it is emitted only for ELF targets.
+    /// Emit file header, declaring the ELF `.arch` directive from the target's
+    /// [`crate::target::Aarch64Isa`] model so inline asm and emitted instructions
+    /// match `-march=` / `-mcpu=`. Mach-O does not use `.arch`.
     fn emit_header(&mut self) {
         self.base.emit_header();
         if self.base.target.os != Os::MacOS {
+            let directive = self.base.target.aarch64_isa.asm_arch_directive();
             self.base
-                .push_directive(Directive::Raw(".arch armv8-a+fp16".into()));
+                .push_directive(Directive::ArchDirective(directive));
         }
     }
 
@@ -307,6 +300,7 @@ impl Aarch64CodeGen {
         block: &crate::ir::BasicBlock,
         frame_info: &(i64, Vec<Reg>, Vec<VReg>),
         types: &TypeTable,
+        single_use: &HashSet<PseudoId>,
     ) {
         // Always emit block ID label for consistency with jumps
         // (jumps reference blocks by ID, not by C label name)
@@ -316,16 +310,56 @@ impl Aarch64CodeGen {
         ))));
         if self
             .base
-            .landing_pads
+            .branch_targets
             .label(&block.id.label_symbol(&self.base.current_fn))
         {
             self.emit_jump_landing_pad();
         }
 
-        // Emit instructions
-        for insn in &block.insns {
+        // Emit instructions, fusing a single-use integer compare with an
+        // immediately following `Cbr` directly into `cmp; b.cond; b` (ISEL-6).
+        let insns = &block.insns;
+        let mut i = 0;
+        while i < insns.len() {
+            let insn = &insns[i];
+            if i + 1 < insns.len()
+                && crate::arch::codegen::is_int_compare_op(insn.op)
+                && insn.target.is_some_and(|t| {
+                    single_use.contains(&t)
+                        && insns[i + 1].op == Opcode::Cbr
+                        && insns[i + 1].src.first() == Some(&t)
+                })
+            {
+                let cbr = &insns[i + 1];
+                self.emit_loc(insn);
+                if self.base.verbose_asm {
+                    if let Some(text) =
+                        crate::arch::codegen::verbose_annotation(insn, &self.pseudos)
+                    {
+                        self.base.annotate_next(text);
+                    }
+                }
+                if let Some(cond) = self.emit_compare_flags(insn, types) {
+                    self.emit_loc(cbr);
+                    if let Some(target) = cbr.bb_true {
+                        self.push_lir(Aarch64Inst::BCond {
+                            cond,
+                            target: Label::block(&self.base.current_fn, target.0),
+                        });
+                    }
+                    if let Some(target) = cbr.bb_false {
+                        self.push_lir(Aarch64Inst::B {
+                            target: Label::block(&self.base.current_fn, target.0),
+                        });
+                    }
+                    i += 2;
+                    self.insn_pos += 2;
+                    continue;
+                }
+            }
             self.emit_insn(insn, frame_info, types);
             self.insn_pos += 1;
+            i += 1;
         }
     }
 
@@ -426,9 +460,9 @@ impl Aarch64CodeGen {
                     insn.size
                 };
                 let fp_size = if bit_size <= Bits::new(32) {
-                    FpSize::Single
+                    FpFormat::Binary32
                 } else {
-                    FpSize::Double
+                    FpFormat::Binary64
                 };
                 self.push_lir(Aarch64Inst::FcmpZero {
                     size: fp_size,
@@ -469,30 +503,19 @@ impl Aarch64CodeGen {
         let Some(&val) = insn.src.first() else { return };
 
         let loc = self.get_location(val);
-        let (scratch0, scratch1, _) = Reg::scratch_regs();
-        let switch_size = insn
-            .typ
-            .map_or(insn.size, |t| types.value_bits(t))
-            .max(Bits::new(32));
+        let (scratch0, _, scratch2) = Reg::scratch_regs();
+        let switch_size = insn.op_width(types);
         let op_size = OperandSize::from_bits(switch_size);
 
-        // Move switch value to scratch0
-        match &loc {
-            Loc::Reg(r) => {
-                if *r != scratch0 {
-                    self.push_lir(Aarch64Inst::Mov {
-                        size: op_size,
-                        src: GpOperand::Reg(*r),
-                        dst: scratch0,
-                    });
-                }
-            }
+        let val_reg = match &loc {
+            Loc::Reg(r) => *r,
             loc @ (Loc::Stack(_) | Loc::IncomingArg(_)) => {
                 self.push_lir(Aarch64Inst::Ldr {
                     size: op_size,
                     addr: self.loc_mem(loc).unwrap(),
                     dst: scratch0,
                 });
+                scratch0
             }
             Loc::Imm(v) => {
                 self.push_lir(Aarch64Inst::Mov {
@@ -500,41 +523,62 @@ impl Aarch64CodeGen {
                     src: GpOperand::Imm(*v as i64),
                     dst: scratch0,
                 });
+                scratch0
             }
             Loc::Global(name) => {
                 self.emit_load_global(name, scratch0, op_size);
+                scratch0
             }
-            Loc::VReg(_) | Loc::FImm(..) => {}
-        }
+            Loc::VReg(_) | Loc::FImm(..) => panic!(
+                "internal compiler error: non-integer switch operand {loc:?} in `{}`",
+                self.base.current_fn
+            ),
+        };
 
-        // Compare `src` against a constant, materializing it when it does
-        // not fit the 12-bit unsigned immediate `cmp` accepts.
-        let cmp_const = |gen: &mut Self, src: Reg, v: i64| {
-            if (0..4096).contains(&v) {
-                gen.push_lir(Aarch64Inst::Cmp {
-                    size: op_size,
-                    src1: src,
-                    src2: GpOperand::Imm(v),
-                });
+        let cases = insn.extra().switch_cases.clone();
+        let default_bb = insn.extra().switch_default;
+        let unsigned = insn.typ.map(|t| types.is_unsigned(t));
+        match crate::arch::codegen::plan_switch(&cases, switch_size, unsigned, default_bb.is_some())
+        {
+            crate::arch::codegen::SwitchPlan::Linear(list) => {
+                self.emit_switch_linear(val_reg, scratch2, op_size, &list, default_bb);
+            }
+            crate::arch::codegen::SwitchPlan::Tree { unsigned, root } => {
+                let lt_cc = if unsigned {
+                    CondCode::Ult
+                } else {
+                    CondCode::Slt
+                };
+                self.emit_switch_node(val_reg, scratch2, op_size, lt_cc, &root, default_bb);
+            }
+        }
+    }
+
+    fn emit_switch_linear(
+        &mut self,
+        val_reg: Reg,
+        scratch2: Reg,
+        op_size: OperandSize,
+        cases: &[(i64, i64, crate::ir::BasicBlockId)],
+        default_bb: Option<crate::ir::BasicBlockId>,
+    ) {
+        let clamp_imm = |v: i64| {
+            if op_size == OperandSize::B32 {
+                v as i32 as i64
             } else {
-                gen.push_lir(Aarch64Inst::Mov {
-                    size: op_size,
-                    src: GpOperand::Imm(v),
-                    dst: scratch1,
-                });
-                gen.push_lir(Aarch64Inst::Cmp {
-                    size: op_size,
-                    src1: src,
-                    src2: GpOperand::Reg(scratch1),
-                });
+                v
             }
         };
 
-        // Generate comparisons for each case
-        for (lo, hi, target_bb) in insn.extra().switch_cases.clone() {
+        // Delegate immediate encoding directly to `legalize` (ISEL-9).
+        for &(lo, hi, target_bb) in cases {
             let target = Label::block(&self.base.current_fn, target_bb.0);
             if lo == hi {
-                cmp_const(self, scratch0, lo);
+                self.push_lir(Aarch64Inst::Cmp {
+                    size: op_size,
+                    src1: val_reg,
+                    src2: GpOperand::Imm(clamp_imm(lo)),
+                });
                 self.push_lir(Aarch64Inst::BCond {
                     cond: CondCode::Eq,
                     target,
@@ -543,46 +587,75 @@ impl Aarch64CodeGen {
             }
 
             // A GNU range `case lo ... hi:`, tested as
-            // `(x - lo) <=unsigned (hi - lo)`: subtracting the low endpoint
-            // wraps everything below it to a large unsigned value, so a single
-            // unsigned comparison decides both ends. Expanding a range into one
-            // compare per value is not an option -- `case 0 ... 1000000:` is
-            // legal C.
-            //
-            // scratch0 holds the switch value and later cases reuse it, so the
-            // difference goes to scratch2.
-            let (_, _, scratch2) = Reg::scratch_regs();
-            if (0..4096).contains(&lo) {
-                self.push_lir(Aarch64Inst::Sub {
-                    size: op_size,
-                    src1: scratch0,
-                    src2: GpOperand::Imm(lo),
-                    dst: scratch2,
-                });
-            } else {
-                self.push_lir(Aarch64Inst::Mov {
-                    size: op_size,
-                    src: GpOperand::Imm(lo),
-                    dst: scratch1,
-                });
-                self.push_lir(Aarch64Inst::Sub {
-                    size: op_size,
-                    src1: scratch0,
-                    src2: GpOperand::Reg(scratch1),
-                    dst: scratch2,
-                });
-            }
-            cmp_const(self, scratch2, hi.wrapping_sub(lo));
+            // `(x - lo) <=unsigned (hi - lo)`.
+            self.push_lir(Aarch64Inst::Sub {
+                size: op_size,
+                src1: val_reg,
+                src2: GpOperand::Imm(clamp_imm(lo)),
+                dst: scratch2,
+            });
+            self.push_lir(Aarch64Inst::Cmp {
+                size: op_size,
+                src1: scratch2,
+                src2: GpOperand::Imm(clamp_imm(hi.wrapping_sub(lo))),
+            });
             self.push_lir(Aarch64Inst::BCond {
                 cond: CondCode::Ule,
                 target,
             });
         }
 
-        if let Some(default_bb) = insn.extra().switch_default {
+        if let Some(default_bb) = default_bb {
             self.push_lir(Aarch64Inst::B {
                 target: Label::block(&self.base.current_fn, default_bb.0),
             });
+        }
+    }
+
+    fn emit_switch_node(
+        &mut self,
+        val_reg: Reg,
+        scratch2: Reg,
+        op_size: OperandSize,
+        lt_cc: CondCode,
+        node: &crate::arch::codegen::SwitchNode,
+        default_bb: Option<crate::ir::BasicBlockId>,
+    ) {
+        match node {
+            crate::arch::codegen::SwitchNode::Leaf(cases) => {
+                self.emit_switch_linear(val_reg, scratch2, op_size, cases, default_bb);
+            }
+            crate::arch::codegen::SwitchNode::Pivot {
+                pivot,
+                eq_target,
+                left,
+                right,
+            } => {
+                let imm = if op_size == OperandSize::B32 {
+                    *pivot as i32 as i64
+                } else {
+                    *pivot
+                };
+                self.push_lir(Aarch64Inst::Cmp {
+                    size: op_size,
+                    src1: val_reg,
+                    src2: GpOperand::Imm(imm),
+                });
+                if let Some(eq_bb) = eq_target {
+                    self.push_lir(Aarch64Inst::BCond {
+                        cond: CondCode::Eq,
+                        target: Label::block(&self.base.current_fn, eq_bb.0),
+                    });
+                }
+                let left_label = self.next_unique_label("sw_lt");
+                self.push_lir(Aarch64Inst::BCond {
+                    cond: lt_cc,
+                    target: left_label.clone(),
+                });
+                self.emit_switch_node(val_reg, scratch2, op_size, lt_cc, right, default_bb);
+                self.push_lir(Aarch64Inst::Directive(Directive::BlockLabel(left_label)));
+                self.emit_switch_node(val_reg, scratch2, op_size, lt_cc, left, default_bb);
+            }
         }
     }
 
@@ -662,7 +735,16 @@ impl Aarch64CodeGen {
                 self.emit_div(insn, types);
             }
 
-            op if op.is_int_comparison() => {
+            Opcode::SetEq
+            | Opcode::SetNe
+            | Opcode::SetLt
+            | Opcode::SetLe
+            | Opcode::SetGt
+            | Opcode::SetGe
+            | Opcode::SetB
+            | Opcode::SetBe
+            | Opcode::SetA
+            | Opcode::SetAe => {
                 self.emit_compare(insn, types);
             }
 
@@ -795,7 +877,16 @@ impl Aarch64CodeGen {
             }
 
             // Floating-point comparisons
-            op if op.is_float_comparison() => {
+            Opcode::FCmpOEq
+            | Opcode::FCmpONe
+            | Opcode::FCmpOLt
+            | Opcode::FCmpOLe
+            | Opcode::FCmpOGt
+            | Opcode::FCmpOGe
+            | Opcode::FCmpsOLt
+            | Opcode::FCmpsOLe
+            | Opcode::FCmpsOGt
+            | Opcode::FCmpsOGe => {
                 self.emit_fp_compare(insn, types);
             }
 
@@ -924,10 +1015,6 @@ impl Aarch64CodeGen {
             Opcode::Lo64 => self.emit_lo64(insn),
             Opcode::Hi64 => self.emit_hi64(insn),
             Opcode::Pair64 => self.emit_pair64(insn),
-            Opcode::AddC => self.emit_addc(insn, false),
-            Opcode::AdcC => self.emit_addc(insn, true),
-            Opcode::SubC => self.emit_subc(insn, false),
-            Opcode::SbcC => self.emit_subc(insn, true),
             Opcode::UMulHi => self.emit_umulhi(insn),
 
             // The memory builtins are a call to the libc function of the same
@@ -940,13 +1027,30 @@ impl Aarch64CodeGen {
             Opcode::Memmove => self.emit_mem_libcall(insn),
             Opcode::Memset => self.emit_mem_libcall(insn),
 
-            // Skip no-ops and unimplemented
-            _ => {}
+            // Legitimate no-ops that emit no instructions
+            Opcode::Nop | Opcode::LifetimeEnd => {}
+
+            // Must be lowered or eliminated before instruction selection
+            Opcode::Phi
+            | Opcode::PhiSource
+            | Opcode::ConstantP
+            | Opcode::ObjectSize(_)
+            | Opcode::VaArgPackLen => {
+                panic!(
+                    "internal compiler error: unlowered opcode {:?} reached aarch64 codegen in `{}`",
+                    insn.op, self.base.current_fn
+                );
+            }
         }
     }
 
     pub(super) fn get_location(&self, pseudo: PseudoId) -> Loc {
-        self.locations.get(pseudo).unwrap_or(Loc::Imm(0))
+        self.locations.get(pseudo).unwrap_or_else(|| {
+            panic!(
+                "internal compiler error: missing register-allocation location for {pseudo:?} in `{}`",
+                self.base.current_fn
+            )
+        })
     }
 
     /// Whether accessing the thread-local `name` needs the Initial Exec model
@@ -958,7 +1062,7 @@ impl Aarch64CodeGen {
     /// Emit TLS address computation into dst register.
     /// After this call, dst holds the address of the TLS variable.
     pub(super) fn emit_tls_addr(&mut self, name: &str, dst: Reg) {
-        let sym = Symbol::global(name);
+        let sym = self.base.global_sym(name);
         if self.base.tls_access(name) == crate::target::TlsAccess::MachOTlv {
             // Mach-O thread-local variable descriptor (clang's sequence):
             //   adrp  x0, _v@TLVPPAGE
@@ -1263,7 +1367,7 @@ impl Aarch64CodeGen {
 
     // Inline Assembly Support
 
-    // Atomic Operations (ARMv8.1 LSE)
+    // Atomic Operations (LL/SC)
 
     /// Generate a unique label with the given prefix
     pub(super) fn next_unique_label(&mut self, prefix: &str) -> Label {
@@ -1337,43 +1441,46 @@ fn float_immediate(v: FloatVal) -> Option<String> {
     if v.is_positive_zero() {
         return Some("0".to_string());
     }
-    let x = v.to_f64();
-    let encodable = x.is_finite()
-        && (-3..=4).any(|r| {
-            let n = x.abs() * 16.0 / 2f64.powi(r);
-            n.fract() == 0.0 && (16.0..=31.0).contains(&n)
-        });
-    if !encodable {
-        return None;
-    }
-    // gcc's spelling: a mantissa with a point, an exponent with a sign.
-    let text = format!("{x:e}");
-    let (mantissa, exp) = text.split_once('e')?;
-    let point = if mantissa.contains('.') { "" } else { ".0" };
-    let sign = if exp.starts_with('-') { "" } else { "+" };
-    Some(format!("{mantissa}{point}e{sign}{exp}"))
+    let (neg, n, r) = v.aarch64_fmov_parts()?;
+    // Exact decimal value is (-1)^neg * n * 2^(r - 4) = (-1)^neg * (n * 5^d) / 10^d
+    // where d = 4 - r is in 0..=7 (max n * 5^7 = 31 * 78125 = 2_421_875).
+    let d = (4 - r) as u32;
+    let scaled = u32::from(n) * 5u32.pow(d);
+    let full = scaled.to_string();
+    let exp10 = (full.len() as i32 - 1) - d as i32;
+    let trimmed = full.trim_end_matches('0');
+    let mut chars = trimmed.chars();
+    let first = chars.next()?;
+    let rest = chars.as_str();
+    let frac = if rest.is_empty() { "0" } else { rest };
+    let sign = if neg { "-" } else { "" };
+    let exp_sign = if exp10 >= 0 { "+" } else { "" };
+    Some(format!("{sign}{first}.{frac}e{exp_sign}{exp10}"))
 }
 
 // CodeGenerator trait implementation
 
-impl CodeGenerator for Aarch64CodeGen {
-    fn generate(&mut self, module: &Module, types: &TypeTable) -> String {
-        self.base.output.clear();
-        self.base.clear_lir();
-        self.base.reset_debug_state();
-        self.base.emit_debug = module.debug;
+impl crate::arch::codegen::UnitBackend<Aarch64Inst> for Aarch64CodeGen {
+    fn base(&self) -> &CodeGenBase<Aarch64Inst> {
+        &self.base
+    }
+
+    fn base_mut(&mut self) -> &mut CodeGenBase<Aarch64Inst> {
+        &mut self.base
+    }
+
+    fn pic_mode(&self) -> bool {
+        self.pic_mode
+    }
+
+    fn prepare_unit(&mut self, module: &Module, types: &TypeTable) {
         self.extern_symbols = module.extern_symbols.clone();
         self.global_registers = module
             .global_registers
             .iter()
             .filter_map(|r| r.aarch64())
             .collect();
-
-        // Collect thread-local storage symbols (both defined and extern),
-        // each with its access model.
-        self.base.plan_thread_locals(module);
         self.tls_symbols = self.base.tls_models.keys().cloned().collect();
-
         self.sym_align = module
             .globals
             .iter()
@@ -1390,129 +1497,41 @@ impl CodeGenerator for Aarch64CodeGen {
                     .map(|(n, a)| (n.clone(), Align::of_bytes(u64::from(*a)))),
             )
             .collect();
-
-        // Emit file header
-        self.base.plan_named_sections(module, self.pic_mode);
-        self.base.plan_local_binding(module);
-        self.base.landing_pads =
-            crate::arch::landing_pads::LandingPads::plan(module, self.base.optimizing, |f| {
-                f.branch_protection.bti
-            });
-        self.emit_header();
-
-        self.base.emit_file_table(module);
-
-        // The definitions, in runs between the file-scope asm statements:
-        // each run's globals, then its functions, then the asm after it.
-        for run in 0..=module.toplevel_asm.len() {
-            for global in module.globals.iter().filter(|g| g.asm_before == run) {
-                self.emit_global(global, types);
-            }
-            if run == 0 {
-                self.base.emit_unit_data(module);
-            }
-            // An inline definition is kept in the module so the inliner can
-            // use it, but provides no external definition -- see `Function::emit`.
-            for func in module
-                .functions
-                .iter()
-                .filter(|f| f.emit && f.asm_before == run)
-            {
-                self.emit_function(func, types);
-            }
-            self.base.emit_toplevel_asm(module, run);
-        }
-
-        self.base.emit_text_end(module);
-
-        // Emit the constructor / destructor pointer arrays
-        self.base.emit_init_arrays(&module.functions);
-
-        // Generate DWARF debug sections if debug mode is enabled
-        if module.debug {
-            let producer = format!("c17 {}", env!("CARGO_PKG_VERSION"));
-            let source_name = module.source_name.as_deref().unwrap_or("unknown");
-            let comp_dir = module.comp_dir.as_deref().unwrap_or(".");
-
-            // Only reference text labels if we have code (functions)
-            // Data-only files use 0 for low_pc/high_pc, as does a unit
-            // whose functions each have a section of their own: no one
-            // range covers them, and a debugger takes the unit's extent
-            // from its functions' DIEs instead.
-            let (low_pc, high_pc) =
-                if module.functions.is_empty() || self.base.layout.function_sections {
-                    (None, None)
-                } else {
-                    (Some(".Ltext0"), Some(".Ltext_end"))
-                };
-
-            super::super::dwarf::generate_abbrev_table(&mut self.base);
-            let fns = std::mem::take(&mut self.base.fn_dies);
-            let unit = super::super::dwarf::UnitInfo {
-                producer: &producer,
-                source_name,
-                comp_dir,
-                low_pc_label: low_pc,
-                high_pc_label: high_pc,
-                globals: &module.globals,
-            };
-            super::super::dwarf::generate_debug_info(&mut self.base, &unit, &fns, types);
-        }
-
-        self.base.emit_eh_tables(self.pic_mode);
-        self.base.push_directive(Directive::UnitEnd);
-        if let Some(bits) = self.base.target.branch_protection.feature_bits() {
-            self.base.push_directive(Directive::FeatureNote(bits));
-        }
-
-        // Flush all buffered LIR instructions to output
-        self.base.emit_all();
-
-        self.base.output.clone()
     }
 
-    fn set_cfi(&mut self, cfi: crate::target::Cfi) {
-        self.base.cfi = cfi;
+    fn wants_branch_target(&self, func: &crate::ir::Function) -> bool {
+        func.branch_protection.bti
     }
 
-    fn set_pic_mode(&mut self, pic: bool) {
-        self.pic_mode = pic;
+    fn emit_header(&mut self) {
+        Aarch64CodeGen::emit_header(self);
     }
 
-    fn set_object_layout(&mut self, layout: crate::target::ObjectLayout) {
-        self.base.layout = layout;
+    fn emit_global(&mut self, global: &crate::ir::GlobalDef, types: &TypeTable) {
+        Aarch64CodeGen::emit_global(self, global, types);
     }
 
-    fn set_function_shape(&mut self, shape: crate::target::FunctionShape) {
-        self.base.shape = shape;
+    fn emit_function(&mut self, func: &crate::ir::Function, types: &TypeTable) {
+        Aarch64CodeGen::emit_function(self, func, types);
     }
 
-    fn set_tls_policy(&mut self, tls: crate::target::TlsPolicy) {
-        self.base.tls = tls;
+    fn feature_bits(&self) -> Option<u32> {
+        self.base.target.branch_protection.feature_bits()
     }
+}
 
-    fn set_verbose_asm(&mut self, verbose: bool) {
-        self.base.verbose_asm = verbose;
-    }
-
-    fn set_cf_protection(&mut self, cf_protection: crate::target::CfProtection) {
-        self.base.cf_protection = cf_protection;
-    }
-
-    fn set_stack_clash(&mut self, stack_clash: Option<crate::target::StackClash>) {
-        self.base.stack_clash = stack_clash;
-    }
-
-    fn set_stack_protector(&mut self, protection: crate::target::StackProtection) {
-        self.base.stack_protector = protection;
+impl CodeGenerator for Aarch64CodeGen {
+    fn generate(
+        &mut self,
+        module: &Module,
+        types: &TypeTable,
+        strings: &crate::strings::StringTable,
+    ) -> String {
+        crate::arch::codegen::generate_unit(self, module, types, strings)
     }
 
     fn stack_usage(&self) -> &[crate::arch::stack_usage::StackUsage] {
         &self.base.stack_usage
-    }
-
-    fn set_optimizing(&mut self, on: bool) {
-        self.base.optimizing = on;
     }
 }
 

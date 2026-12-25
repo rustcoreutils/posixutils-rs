@@ -799,18 +799,9 @@ fn c11_atomic_types_mega() {
 
 /* ---- c11_atomic_non_lock_free_still_compiles (exit codes 1-4) ----
  *
- *  An `_Atomic` type c17 *cannot* operate on lock-free must still compile.
- *
- *  Rejecting it outright was a source-compatibility regression: code that
- *  built with gcc -- and with c17 before the atomic operators landed --
- *  stopped compiling. It warns and falls back to the ordinary access, which is
- *  honest where the previous silence was not.
- *
- *  What is left here after #C116 is what libatomic exists for: `long double`,
- *  and any width that is not a machine integer size. gcc calls `__atomic_*`
- *  for those, which needs `-latomic`, and c17 links through the host `cc`
- *  without it (#X1). A 3-byte struct is the interesting case -- under the
- *  lock-free ceiling but not *at* a machine width.
+ *  An `_Atomic` type whose width is not a lock-free machine size (1, 2, 4, or
+ *  8 bytes) lowers to `libatomic` calls (`__atomic_load`, `__atomic_store`,
+ *  etc.), matching GCC/Clang rather than degrading to a non-atomic access.
  */
 #include <stdatomic.h>
 
@@ -1125,7 +1116,12 @@ int main(void)
     return 0;
 }
 "#;
-    assert_eq!(compile_and_run("c11_atomic_types_mega", code, &[]), 0);
+    let libs: Vec<String> = if cfg!(target_os = "macos") {
+        Vec::new()
+    } else {
+        vec!["-latomic".to_string()]
+    };
+    assert_eq!(compile_and_run("c11_atomic_types_mega", code, &libs), 0);
 }
 
 /// The -O1 runs of every atomics program here that has one, as one program; each

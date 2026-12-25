@@ -25,8 +25,7 @@ use super::codegen::X86_64CodeGen;
 use super::inline_asm::x87_operands;
 use super::lir::{GpOperand, MemAddr, ShiftCount, X86Inst, X87BinOp, X87IntWidth, XmmOperand};
 use super::regalloc::{Loc, Reg, X87ControlWords, XmmReg};
-use crate::arch::lir::{CondCode, Directive, FpSize, Label, OperandSize};
-use crate::float::FpFormat;
+use crate::arch::lir::{CondCode, Directive, FpFormat, Label, OperandSize};
 use crate::ir::{FloatCmp, Instruction, NanCompare, Opcode, PseudoId};
 use crate::types::{TypeKind, TypeTable};
 use crate::units::Bits;
@@ -72,9 +71,9 @@ impl X86_64CodeGen {
             _ => size,
         };
         let fp_size = if bits <= Bits::new(32) {
-            FpSize::Single
+            FpFormat::Binary32
         } else {
-            FpSize::Double
+            FpFormat::Binary64
         };
         let scratch = self.x87_scratch_addr();
         self.emit_fp_move(pseudo, XmmReg::Xmm15, fp_size);
@@ -84,7 +83,7 @@ impl X86_64CodeGen {
             dst: XmmOperand::Mem(scratch.clone()),
         });
         self.push_lir(match fp_size {
-            FpSize::Single => X86Inst::X87LoadFloat { addr: scratch },
+            FpFormat::Binary32 => X86Inst::X87LoadFloat { addr: scratch },
             _ => X86Inst::X87LoadDouble { addr: scratch },
         });
     }
@@ -101,13 +100,13 @@ impl X86_64CodeGen {
             return;
         }
         let fp_size = if size <= Bits::new(32) {
-            FpSize::Single
+            FpFormat::Binary32
         } else {
-            FpSize::Double
+            FpFormat::Binary64
         };
         let scratch = self.x87_scratch_addr();
         self.push_lir(match fp_size {
-            FpSize::Single => X86Inst::X87StoreFloat {
+            FpFormat::Binary32 => X86Inst::X87StoreFloat {
                 addr: scratch.clone(),
             },
             _ => X86Inst::X87StoreDouble {
@@ -150,50 +149,7 @@ impl X86_64CodeGen {
             None => return,
         };
 
-        // Get the address to load from
-        // For Load instruction, addr is a pseudo representing a memory location
-        // (either a stack local, or a pointer in a register/memory)
-        let addr_loc = self.get_location(addr);
-        let src_addr = match addr_loc {
-            Loc::Reg(r) => {
-                // addr is a pointer in a register
-                MemAddr::BaseOffset {
-                    base: r,
-                    offset: insn.displacement(),
-                }
-            }
-            Loc::Stack(offset) => {
-                // Same distinction as the store side: a symbol's slot is the
-                // variable's storage, a temp's slot holds a *pointer* to
-                // storage allocated elsewhere. Loading from the slot directly
-                // in the second case read the pointer bits as a float — which
-                // is where the NaNs came from — and at a non-zero offset read
-                // past the frame entirely.
-                let is_symbol = self.pseudos.is_sym(addr);
-                if is_symbol {
-                    self.stack_field(offset, insn.displacement())
-                } else {
-                    self.push_lir(X86Inst::Mov {
-                        size: OperandSize::B64,
-                        src: GpOperand::Mem(self.stack_mem(offset)),
-                        dst: GpOperand::Reg(Reg::R11),
-                    });
-                    MemAddr::BaseOffset {
-                        base: Reg::R11,
-                        offset: insn.displacement(),
-                    }
-                }
-            }
-            Loc::Global(name) => self.global_mem(&name, insn.displacement(), Reg::R11),
-            _ => {
-                // Load address into R11
-                self.emit_move(addr, Reg::R11, Bits::new(64));
-                MemAddr::BaseOffset {
-                    base: Reg::R11,
-                    offset: insn.displacement(),
-                }
-            }
-        };
+        let src_addr = self.scalar_mem_operand(addr, insn.displacement(), Reg::R11);
 
         // Load from source to ST(0)
         self.push_lir(X86Inst::X87Load { addr: src_addr });
@@ -282,52 +238,7 @@ impl X86_64CodeGen {
         let src_addr = self.get_x87_mem_addr(value);
         self.push_lir(X86Inst::X87Load { addr: src_addr });
 
-        // Get destination address
-        // For Store instruction, addr is a pseudo representing a memory location
-        // (either a stack local, or a pointer in a register/memory)
-        let addr_loc = self.get_location(addr);
-        let dst_addr = match addr_loc {
-            Loc::Reg(r) => {
-                // addr is a pointer in a register
-                MemAddr::BaseOffset {
-                    base: r,
-                    offset: insn.displacement(),
-                }
-            }
-            Loc::Stack(offset) => {
-                // A stack slot means one of two different things, exactly as
-                // in the integer store path: for a *symbol* pseudo the slot is
-                // the variable's storage, but for a temp it holds a *pointer*
-                // to storage allocated elsewhere. Treating the second case
-                // like the first wrote the value over the pointer itself —
-                // and, at a non-zero offset, past the end of the frame into
-                // the caller's. That is what made a `long double _Complex`
-                // return corrupt the stack.
-                let is_symbol = self.pseudos.is_sym(addr);
-                if is_symbol {
-                    self.stack_field(offset, insn.displacement())
-                } else {
-                    // Load the pointer, then address through it.
-                    self.push_lir(X86Inst::Mov {
-                        size: OperandSize::B64,
-                        src: GpOperand::Mem(self.stack_mem(offset)),
-                        dst: GpOperand::Reg(Reg::R11),
-                    });
-                    MemAddr::BaseOffset {
-                        base: Reg::R11,
-                        offset: insn.displacement(),
-                    }
-                }
-            }
-            Loc::Global(name) => self.global_mem(&name, insn.displacement(), Reg::R11),
-            _ => {
-                self.emit_move(addr, Reg::R11, Bits::new(64));
-                MemAddr::BaseOffset {
-                    base: Reg::R11,
-                    offset: insn.displacement(),
-                }
-            }
-        };
+        let dst_addr = self.scalar_mem_operand(addr, insn.displacement(), Reg::R11);
 
         // Store from ST(0)
         self.push_lir(X86Inst::X87Store { addr: dst_addr });
@@ -747,12 +658,11 @@ impl X86_64CodeGen {
 
                 MemAddr::RipRelative(crate::arch::lir::Symbol::local(temp_label))
             }
-            _ => {
-                // Fallback - should not happen for proper long double handling
-                MemAddr::BaseOffset {
-                    base: Reg::Rbp,
-                    offset: 0,
-                }
+            other => {
+                panic!(
+                    "internal compiler error: unexpected x87 operand location {other:?} in `{}`",
+                    self.base.current_fn
+                );
             }
         }
     }
@@ -781,26 +691,22 @@ impl X86_64CodeGen {
         let dst_loc = self.get_location(target);
 
         // Helper to get memory address for non-long-double operand
-        let get_mem_addr = |loc: &Loc, this: &Self| -> MemAddr {
+        let get_mem_addr = |loc: &Loc, this: &mut Self| -> MemAddr {
             match loc {
                 Loc::Stack(offset) => this.stack_mem(*offset),
                 Loc::IncomingArg(offset) => MemAddr::BaseOffset {
                     base: Reg::Rbp,
                     offset: *offset,
                 },
-                Loc::Global(name) => MemAddr::RipRelative(crate::arch::lir::Symbol {
-                    name: name.clone(),
-                    is_local: false,
-                    is_extern: false,
-                }),
+                Loc::Global(name) => this.global_mem(name, 0, Reg::R10),
                 Loc::Reg(r) => MemAddr::BaseOffset {
                     base: *r,
                     offset: 0,
                 },
-                _ => MemAddr::BaseOffset {
-                    base: Reg::Rbp,
-                    offset: 0,
-                },
+                other => panic!(
+                    "internal compiler error: unexpected x87 fp_cvt operand location {other:?} in `{}`",
+                    this.base.current_fn
+                ),
             }
         };
 
@@ -835,9 +741,9 @@ impl X86_64CodeGen {
             // If destination is XMM, load from scratch location
             if let Loc::Xmm(xmm_reg) = &dst_loc {
                 let fp_size = if dst_is_float {
-                    FpSize::Single
+                    FpFormat::Binary32
                 } else {
-                    FpSize::Double
+                    FpFormat::Binary64
                 };
                 self.push_lir(X86Inst::MovFp {
                     size: fp_size,
@@ -862,9 +768,9 @@ impl X86_64CodeGen {
                     // Must be after callee-saved register area to avoid collision
                     let scratch = self.x87_scratch_addr();
                     let fp_size = if src_is_float {
-                        FpSize::Single
+                        FpFormat::Binary32
                     } else {
-                        FpSize::Double
+                        FpFormat::Binary64
                     };
                     self.push_lir(X86Inst::MovFp {
                         size: fp_size,

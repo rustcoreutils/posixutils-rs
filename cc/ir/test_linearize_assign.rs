@@ -18,7 +18,7 @@ use crate::parse::ast::{
 };
 use crate::symbol::Symbol;
 use crate::target::Target;
-use crate::types::{CompositeType, MemberAlign, StructMember, Type, TypeModifiers, TypeTable};
+use crate::types::{MemberAlign, RecordDef, StructMember, TypeModifiers, TypeTable};
 use crate::units::Bits;
 use crate::units::ByteSize;
 
@@ -67,7 +67,7 @@ fn test_compound_assignment_deref() {
         body: Stmt::Expr(assign_expr),
         pos: test_pos(),
         is_static: false,
-        storage_class: TypeModifiers::empty(),
+        storage_class: crate::types::StorageClass::empty(),
         calling_conv: crate::abi::CallingConv::default(),
         param_style: ParamStyle::Prototype,
     };
@@ -148,7 +148,7 @@ fn test_compound_assignment_index() {
         body: Stmt::Expr(assign_expr),
         pos: test_pos(),
         is_static: false,
-        storage_class: TypeModifiers::empty(),
+        storage_class: crate::types::StorageClass::empty(),
         calling_conv: crate::abi::CallingConv::default(),
         param_style: ParamStyle::Prototype,
     };
@@ -222,7 +222,7 @@ fn compound_module(op: AssignOp, atomic: bool) -> (TestContext, Module) {
         body: Stmt::Block(vec![BlockItem::Statement(Box::new(Stmt::Expr(assign)))]),
         pos: test_pos(),
         is_static: false,
-        storage_class: TypeModifiers::empty(),
+        storage_class: crate::types::StorageClass::empty(),
         calling_conv: crate::abi::CallingConv::default(),
         param_style: ParamStyle::Prototype,
     };
@@ -285,8 +285,9 @@ fn test_atomic_compound_assign_uses_fetch_add() {
         .find(|i| i.op == Opcode::AtomicFetchAdd)
         .unwrap();
     assert_eq!(insn.extra().memory_order, MemoryOrder::SeqCst);
+    assert_eq!(insn.atomic_width(), crate::target::AtomicWidth::B4);
     assert_eq!(insn.size, Bits::new(32));
-    assert_eq!(insn.src.len(), 3, "expected [addr, value, order]");
+    assert_eq!(insn.src.len(), 2, "expected [addr, value]");
 }
 
 /// `x -= 1` maps to the native subtract form rather than the CAS loop.
@@ -384,27 +385,23 @@ fn test_atomic_aggregate_assign_uses_atomic_store() {
     let int_id = ctx.types.int_id;
 
     // struct S { int a; } -- four bytes, a lock-free width.
-    let struct_type = ctx.types.intern(Type::struct_type(CompositeType {
+    let struct_type = ctx.types.intern_struct(RecordDef {
         tag: Some(s_tag),
         members: vec![StructMember {
             name: a_name,
             typ: int_id,
             offset: ByteSize::ZERO,
-            bit_offset: None,
-            bit_width: None,
-            access_bytes: None,
+            bitfield: None,
             align: MemberAlign::NATURAL,
         }],
-        enum_constants: vec![],
         size: ByteSize::new(4),
         align: crate::units::Align::of_bytes(4),
         member_align: crate::units::Align::of_bytes(4),
+        user_align: None,
         is_complete: true,
         transparent: false,
         reverse_order: false,
-        anon_id: None,
-        tag_type: None,
-    }));
+    });
     let atomic_struct = {
         let mut t = ctx.types.get(struct_type).clone();
         t.modifiers |= TypeModifiers::ATOMIC;
@@ -443,7 +440,7 @@ fn test_atomic_aggregate_assign_uses_atomic_store() {
         body: Stmt::Block(vec![BlockItem::Statement(Box::new(Stmt::Expr(assign)))]),
         pos: test_pos(),
         is_static: false,
-        storage_class: TypeModifiers::empty(),
+        storage_class: crate::types::StorageClass::empty(),
         calling_conv: crate::abi::CallingConv::default(),
         param_style: ParamStyle::Prototype,
     };
@@ -532,7 +529,7 @@ fn atomic_typed_module(
         body: Stmt::Block(vec![BlockItem::Statement(Box::new(Stmt::Expr(assign)))]),
         pos: test_pos(),
         is_static: false,
-        storage_class: TypeModifiers::empty(),
+        storage_class: crate::types::StorageClass::empty(),
         calling_conv: crate::abi::CallingConv::default(),
         param_style: ParamStyle::Prototype,
     };

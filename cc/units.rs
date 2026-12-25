@@ -229,6 +229,64 @@ impl fmt::Display for ByteSize {
     }
 }
 
+/// An element count for arrays and vectors: kept in a `u64` on every host
+/// so target element counts never depend on the host's `usize` width.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+pub struct ElemCount(u64);
+
+impl ElemCount {
+    /// Zero elements.
+    pub const ZERO: ElemCount = ElemCount(0);
+
+    /// A count of `count` elements.
+    pub const fn new(count: u64) -> Self {
+        ElemCount(count)
+    }
+
+    /// A count from a host `usize`.
+    pub fn from_usize(count: usize) -> Self {
+        match u64::try_from(count) {
+            Ok(n) => ElemCount(n),
+            Err(_) => {
+                panic!("internal compiler error: an element count of {count} does not fit a u64")
+            }
+        }
+    }
+
+    /// The count as a raw `u64`.
+    pub const fn get(self) -> u64 {
+        self.0
+    }
+
+    /// The count as a host `usize`, for indexing host memory.
+    pub fn to_usize(self) -> usize {
+        match usize::try_from(self.0) {
+            Ok(n) => n,
+            Err(_) => panic!(
+                "internal compiler error: an element count of {} does not fit the host's usize",
+                self.0
+            ),
+        }
+    }
+
+    /// The count as a signed 64-bit integer (for array index bounds).
+    pub fn to_i64(self) -> i64 {
+        match i64::try_from(self.0) {
+            Ok(n) => n,
+            Err(_) => panic!(
+                "internal compiler error: an element count of {} does not fit an i64",
+                self.0
+            ),
+        }
+    }
+}
+
+impl fmt::Display for ElemCount {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
 /// An alignment in bytes: always a power of two, kept as its logarithm.
 ///
 /// Ordered by the alignment it stands for, so `max` is the stricter of two.
@@ -241,6 +299,9 @@ impl Align {
 
     /// Eightbyte alignment: a pointer's, on every target.
     pub const EIGHT: Align = Align(3);
+
+    /// Sixteen-byte alignment: `long double` / `__int128` / SIMD vectors.
+    pub const SIXTEEN: Align = Align(4);
 
     /// The alignment of `bytes` bytes, or `None` when `bytes` is not a power
     /// of two (zero included).

@@ -140,7 +140,7 @@ fn codegen_x86_64_long_double_select_uses_x87() {
 
 /// aarch64/Linux `long double` is IEEE binary128 in a whole Q register (#H4).
 ///
-/// `fp_size_from_type` mapped it to `FpSize::Double`, so a 128-bit object was
+/// `fp_size_from_type` mapped it to `FpFormat::Binary64`, so a 128-bit object was
 /// loaded and stored 64 bits at a time -- and `emit_store` had no
 /// floating-point dispatch at all, so the store fell through to
 /// `emit_struct_store`, whose operand match ends in `_ => return`, and vanished
@@ -241,37 +241,54 @@ fn codegen_aarch64_long_double_complex_compiles() {
 
     let body = super::asm_probe::body_of(&asm, "mk");
     assert!(
-        !body.contains("x8,") || body.contains("q"),
+        !body.contains("x8,") && body.contains("q0") && body.contains("q1"),
         "a long double _Complex returns in q0/q1, not through an sret pointer:\n{body}"
     );
 }
 
-/// `_Float16` is lowered to native half-precision instructions, which are an
-/// ARMv8.2-A extension. Without a `.arch` directive declaring it, GNU as
-/// rejects every one of them ("selected processor does not support `fmov
-/// h17,h0'"), so any translation unit touching `_Float16` failed to assemble on
-/// aarch64 Linux. Apple's assembler enables fp16 for its own targets, which is
-/// why macOS never saw it.
+/// `_Float16` on AArch64 follows the target ISA: baseline ELF (`armv8-a`)
+/// emits `.arch armv8-a` and widens through `float` via ARMv8.0 `fcvt`;
+/// `-march=armv8-a+fp16` declares `.arch armv8-a+fp16` and emits native
+/// half-precision instructions; Mach-O (Apple Silicon) emits no `.arch` and
+/// uses native half-precision instructions.
 #[test]
 fn codegen_aarch64_declares_fp16_for_elf() {
     let src = "_Float16 add(_Float16 a, _Float16 b) { return a + b; }";
 
-    let elf = super::asm_probe::asm_for("fp16_elf", "aarch64-unknown-linux-gnu", src);
+    let elf_base = super::asm_probe::asm_for("fp16_elf_v80", "aarch64-unknown-linux-gnu", src);
     assert!(
-        elf.contains(".arch") && elf.contains("fp16"),
-        "an ELF aarch64 file using _Float16 must declare the fp16 extension:\n{elf}"
+        elf_base.contains(".arch armv8-a\n"),
+        "baseline ELF aarch64 must emit .arch armv8-a:\n{elf_base}"
     );
-    // The instructions the directive exists for.
     assert!(
-        elf.contains("fmov h") || elf.contains("fadd h"),
-        "expected native half-precision instructions:\n{elf}"
+        elf_base.contains("fcvt") && !elf_base.contains("fadd h"),
+        "baseline ARMv8.0 must compute _Float16 via fcvt/float, not FEAT_FP16:\n{elf_base}"
     );
 
-    // Mach-O has no .arch directive.
+    let elf_fp16 = super::asm_probe::asm_for_with(
+        "fp16_elf_fp16",
+        "aarch64-unknown-linux-gnu",
+        src,
+        &["-march=armv8-a+fp16"],
+    );
+    assert!(
+        elf_fp16.contains(".arch armv8-a+fp16"),
+        "ELF aarch64 with +fp16 must declare the fp16 extension:\n{elf_fp16}"
+    );
+    assert!(
+        elf_fp16.contains("fadd h"),
+        "expected native half-precision fadd under +fp16:\n{elf_fp16}"
+    );
+
+    // Mach-O has no .arch directive and enables FEAT_FP16 by default.
     let macho = super::asm_probe::asm_for("fp16_macho", "aarch64-apple-darwin", src);
     assert!(
         !macho.contains(".arch"),
         "Mach-O does not use .arch:\n{macho}"
+    );
+    assert!(
+        macho.contains("fadd h"),
+        "Darwin arm64 uses native half-precision fadd:\n{macho}"
     );
 }
 
@@ -432,9 +449,9 @@ fn cross_abi_init_array_sections() {
 #[test]
 fn cross_abi_float128_is_soft_float_everywhere() {
     let src = "
-        __float128 qadd(__float128 a, __float128 b) { return a + b; }
-        int qlt(__float128 a, __float128 b) { return a < b; }
-        double qtod(__float128 a) { return (double)a; }
+        _Float128 qadd(_Float128 a, _Float128 b) { return a + b; }
+        int qlt(_Float128 a, _Float128 b) { return a < b; }
+        double qtod(_Float128 a) { return (double)a; }
         long double ldadd(long double a, long double b) { return a + b; }
     ";
 
@@ -484,11 +501,11 @@ fn cross_abi_float128_is_soft_float_everywhere() {
 #[test]
 fn cross_abi_float128_stack_arguments_are_sixteen_bytes() {
     let src = "
-        __float128 f(__float128 a, __float128 b, __float128 c, __float128 d,
-                     __float128 e, __float128 g, __float128 h, __float128 i,
-                     __float128 j, __float128 k);
-        __float128 call(void) {
-            return f(1.0q, 2.0q, 3.0q, 4.0q, 5.0q, 6.0q, 7.0q, 8.0q, 9.0q, 10.0q);
+        _Float128 f(_Float128 a, _Float128 b, _Float128 c, _Float128 d,
+                    _Float128 e, _Float128 g, _Float128 h, _Float128 i,
+                    _Float128 j, _Float128 k);
+        _Float128 call(void) {
+            return f(1.0f128, 2.0f128, 3.0f128, 4.0f128, 5.0f128, 6.0f128, 7.0f128, 8.0f128, 9.0f128, 10.0f128);
         }
     ";
 
@@ -533,8 +550,8 @@ fn cross_abi_float128_stack_arguments_are_sixteen_bytes() {
 #[test]
 fn cross_abi_long_double_to_float128_is_a_real_conversion() {
     let src = "
-        __float128 up(long double x) { return (__float128)x; }
-        long double dn(__float128 x) { return (long double)x; }
+        _Float128 up(long double x) { return (_Float128)x; }
+        long double dn(_Float128 x) { return (long double)x; }
     ";
 
     let asm = asm_for("f128_ld_conv", "x86_64-unknown-linux-gnu", src);
@@ -772,19 +789,21 @@ struct MI mkmi(void) { struct MI r; r.a = 1.5f; r.b = 2; return r; }
 "#;
     let asm = asm_for("aarch64_hfa_arrays", AARCH64_LINUX, src);
 
-    // Each returns through V0, at its own element width.
-    for (name, marker) in [
-        ("mkfa", "s0"),
-        ("mkda", "d0"),
-        ("mkla", "q0"),
-        ("mkh1", "h0"),
-        ("mkh2", "h0"),
-        ("mkf2", "s0"),
+    // Each returns through V0, at its own element width (ARMv8.0 loads a
+    // half-precision scalar into V0 via `fmov s0, w0` since `fmov h0, w0`
+    // requires FEAT_FP16).
+    for (name, markers) in [
+        ("mkfa", &["s0"][..]),
+        ("mkda", &["d0"][..]),
+        ("mkla", &["q0"][..]),
+        ("mkh1", &["h0", "s0"][..]),
+        ("mkh2", &["h0", "s0"][..]),
+        ("mkf2", &["s0"][..]),
     ] {
         let body = body_of(&asm, name);
         assert!(
-            body.contains(marker),
-            "{name} is an HFA and returns through V0 (looking for `{marker}`):\n{body}"
+            markers.iter().any(|m| body.contains(m)),
+            "{name} is an HFA and returns through V0 (looking for {markers:?}):\n{body}"
         );
     }
     // A struct mixing a float with an int is not homogeneous, so it keeps the
@@ -828,7 +847,7 @@ struct D2 mkd2(void) { struct D2 r; r.a = 1.5; r.b = 2.5; return r; }
     // through it as though it held an address.
     let mk = body_of(&asm, "mkh2");
     assert!(
-        mk.contains("lsr") && mk.contains("fmov h0,"),
+        mk.contains("lsr") && (mk.contains("fmov h0,") || mk.contains("fmov s0,")),
         "a four-byte half HFA is unpacked from its register:\n{mk}"
     );
     assert!(

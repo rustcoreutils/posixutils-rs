@@ -2356,7 +2356,7 @@ static int t_mixed_memory_operands(void)
 NI long reg_in(long a, long b)
 {
     long t;
-    __asm__("mov x0, #1000\n\tmov %0, %1\n\tadd %0, %0, %2" : "=r"(t) : "r"(a), "r"(b) : "x0");
+    __asm__("mov x0, #1000\n\tadd %0, %1, %2" : "=r"(t) : "r"(a), "r"(b) : "x0");
     return t;
 }
 NI long mem_in(long *p, long *q)

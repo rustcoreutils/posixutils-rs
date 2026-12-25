@@ -144,8 +144,18 @@ fn collect(module: &Module, types: &TypeTable) -> HashMap<String, KnownGlobal> {
         let value = match &g.init {
             Initializer::Int(v) => ConstValue::Int(*v),
             Initializer::Float(v) | Initializer::Float128(v) => ConstValue::Float(*v),
-            // Everything else is an aggregate (`aggregates`), a string or
-            // absent.
+            // An explicit empty-brace zero definition (`const int z = {};`,
+            // `is_tentative == false`) has `Initializer::None` representing 0.
+            Initializer::None
+                if types.is_integer(g.typ)
+                    || types.kind(g.typ) == crate::types::TypeKind::Pointer =>
+            {
+                ConstValue::Int(0)
+            }
+            Initializer::None if types.is_float(g.typ) => {
+                ConstValue::Float(crate::float::FloatVal::ZERO)
+            }
+            // Everything else is an aggregate (`aggregates`) or a string.
             _ => continue,
         };
         let Some(size) = types.checked_value_bits(g.typ) else {
@@ -180,8 +190,10 @@ pub(crate) fn qualifies(g: &super::GlobalDef, types: &TypeTable) -> bool {
     }
     // A tentative definition (`const int t;`) may be merged with a real
     // definition in another translation unit, whose initializer is not the
-    // implicit zero. gcc declines this one too.
-    if matches!(g.init, Initializer::None) {
+    // implicit zero. gcc declines this one too, while an explicit empty-brace
+    // definition (`const int z = {};`, `is_tentative == false`) folds to 0
+    // (LINB-7).
+    if g.is_tentative {
         return false;
     }
     true
@@ -543,7 +555,8 @@ mod tests {
 
         let volatile = const_global("d", volatile_int, Initializer::Int(5));
         // A tentative definition may be merged with a real one elsewhere.
-        let tentative = const_global("e", types.int_id, Initializer::None);
+        let mut tentative = const_global("e", types.int_id, Initializer::None);
+        tentative.is_tentative = true;
 
         for (g, why) in [
             (not_const, "not const"),
@@ -556,6 +569,15 @@ mod tests {
             let mut m = module_loading(g, &types, load_typ);
             assert_eq!(fold(&mut m, &types).0, Opcode::Load, "{why}");
         }
+
+        // An explicit empty-brace zero definition (`is_tentative == false`)
+        // folds to 0 (LINB-7).
+        let explicit_zero = const_global("z", types.int_id, Initializer::None);
+        let mut m = module_loading(explicit_zero, &types, types.int_id);
+        assert_eq!(
+            fold(&mut m, &types),
+            (Opcode::SetVal, Some(ConstValue::Int(0)))
+        );
     }
 
     /// `*(long *)&one` reads the same bytes as a different kind of value, and

@@ -12,7 +12,8 @@
 // preprocessing and code generation.
 //
 
-use crate::float::{ComplexDivision, ComplexRoutineFormat, Contraction};
+use crate::float::{ComplexDivision, ComplexRoutineFormat, Contraction, FpFormat};
+use crate::units::{Align, Bits, ByteSize};
 use std::fmt;
 
 /// The value of `__STDC_VERSION__`. c17 compiles one language: C17, the
@@ -706,47 +707,382 @@ impl BranchProtectionError {
     }
 }
 
-/// Whether the aarch64 architecture the machine `flags` select has BTI,
-/// which arrived in armv8.5-a: gcc 13's `__ARM_FEATURE_BTI`. The last
-/// `-march=` decides, and without one the last `-mcpu=`, read as the
-/// architecture of each CPU gcc 13 knows to have it. A `+feature` suffix
-/// leaves the answer alone; gcc has no `+bti` modifier.
-pub fn aarch64_arch_has_bti(flags: &[String]) -> bool {
-    const BTI_ARCHES: &[&str] = &[
-        "armv8.5-a",
-        "armv8.6-a",
-        "armv8.7-a",
-        "armv8.8-a",
-        "armv9-a",
-        "armv9.1-a",
-        "armv9.2-a",
-        "armv9.3-a",
-    ];
-    const BTI_CPUS: &[&str] = &[
-        "ampere1",
-        "ampere1a",
-        "cortex-a510",
-        "cortex-a710",
-        "cortex-a715",
-        "cortex-x2",
-        "cortex-x3",
-        "neoverse-n2",
-        "cobalt-100",
-        "neoverse-v2",
-        "grace",
-        "demeter",
-    ];
-    let last = |prefix: &str| {
-        flags
-            .iter()
-            .rev()
-            .find_map(|f| f.strip_prefix(prefix))
-            .map(|v| v.split('+').next().unwrap_or(v))
-    };
-    match last("-march=") {
-        Some(arch) => BTI_ARCHES.contains(&arch),
-        None => last("-mcpu=").is_some_and(|cpu| BTI_CPUS.contains(&cpu)),
+/// AArch64 target ISA model, parallel to [`X86Isa`].
+///
+/// Single source of truth for the ELF `.arch` directive, the
+/// `__ARM_FEATURE_*` predefined macros, BTI availability, and `_Float16`
+/// codegen (inline `fcvt` through `float` on ARMv8.0 vs native FEAT_FP16
+/// arithmetic when `+fp16` is enabled).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Aarch64Isa {
+    /// Base architecture level (e.g. `"armv8-a"`, `"armv8.2-a"`, `"armv9-a"`).
+    pub arch_level: &'static str,
+    pub crc: bool,
+    pub lse: bool,
+    pub rdma: bool,
+    pub fp16: bool,
+    pub rcpc: bool,
+    pub fcma: bool,
+    pub jscvt: bool,
+    pub pauth: bool,
+    pub dotprod: bool,
+    pub bti: bool,
+    pub frint: bool,
+    pub rng: bool,
+    pub aes: bool,
+    pub sha2: bool,
+    pub sha3: bool,
+    pub sm4: bool,
+    pub sve: bool,
+    pub sve2: bool,
+    /// Additional `+ext` / `+noext` modifiers from `-march=` / `-mcpu=` beyond
+    /// the named flags above, forwarded to `.arch` so inline asm can use them.
+    pub extra_exts: Vec<String>,
+}
+
+impl Default for Aarch64Isa {
+    fn default() -> Self {
+        Self::from_arch_level("armv8-a")
     }
+}
+
+impl Aarch64Isa {
+    /// Default AArch64 ISA for `os`: strict ARMv8.0 (`armv8-a`) on ELF/BSD,
+    /// and ARMv8.5-A with FEAT_FP16 on Apple Silicon (`Os::MacOS`).
+    pub fn default_for_os(os: Os) -> Self {
+        if os == Os::MacOS {
+            let mut isa = Self::from_arch_level("armv8.5-a");
+            isa.fp16 = true;
+            isa.aes = true;
+            isa.sha2 = true;
+            isa.bti = false;
+            isa
+        } else {
+            Self::default()
+        }
+    }
+
+    fn from_arch_level(level: &'static str) -> Self {
+        let mut isa = Self {
+            arch_level: level,
+            crc: false,
+            lse: false,
+            rdma: false,
+            fp16: false,
+            rcpc: false,
+            fcma: false,
+            jscvt: false,
+            pauth: false,
+            dotprod: false,
+            bti: false,
+            frint: false,
+            rng: false,
+            aes: false,
+            sha2: false,
+            sha3: false,
+            sm4: false,
+            sve: false,
+            sve2: false,
+            extra_exts: Vec::new(),
+        };
+        let v8_minor: Option<u8> = match level {
+            "armv8-a" | "armv8-r" => Some(0),
+            "armv8.1-a" => Some(1),
+            "armv8.2-a" => Some(2),
+            "armv8.3-a" => Some(3),
+            "armv8.4-a" => Some(4),
+            "armv8.5-a" => Some(5),
+            "armv8.6-a" => Some(6),
+            "armv8.7-a" => Some(7),
+            "armv8.8-a" => Some(8),
+            "armv8.9-a" => Some(9),
+            _ => None,
+        };
+        let is_v9 = level.starts_with("armv9");
+        let rank = if is_v9 { 10 } else { v8_minor.unwrap_or(0) };
+        if rank >= 1 {
+            isa.crc = true;
+            isa.lse = true;
+            isa.rdma = true;
+        }
+        if rank >= 3 {
+            isa.rcpc = true;
+            isa.fcma = true;
+            isa.jscvt = true;
+            isa.pauth = true;
+        }
+        if rank >= 4 {
+            isa.dotprod = true;
+        }
+        if rank >= 5 {
+            isa.bti = true;
+            isa.frint = true;
+        }
+        if is_v9 {
+            isa.sve = true;
+            isa.sve2 = true;
+        }
+        isa
+    }
+
+    fn known_arch_level(name: &str) -> Option<&'static str> {
+        const ARCHES: &[&str] = &[
+            "armv8-a",
+            "armv8.1-a",
+            "armv8.2-a",
+            "armv8.3-a",
+            "armv8.4-a",
+            "armv8.5-a",
+            "armv8.6-a",
+            "armv8.7-a",
+            "armv8.8-a",
+            "armv8.9-a",
+            "armv8-r",
+            "armv9-a",
+            "armv9.1-a",
+            "armv9.2-a",
+            "armv9.3-a",
+            "armv9.4-a",
+            "armv9.5-a",
+        ];
+        ARCHES.iter().copied().find(|&a| a == name)
+    }
+
+    fn from_cpu(cpu: &str, os: Os) -> Self {
+        match cpu {
+            "cortex-a34" | "cortex-a35" | "cortex-a53" | "cortex-a57" | "cortex-a72"
+            | "cortex-a73" => {
+                let mut isa = Self::from_arch_level("armv8-a");
+                isa.crc = true;
+                isa
+            }
+            "cortex-a55" | "cortex-a65" | "cortex-a65ae" | "cortex-a75" | "cortex-a76"
+            | "cortex-a76ae" | "cortex-a77" | "cortex-a78" | "cortex-a78ae" | "cortex-a78c"
+            | "neoverse-e1" | "neoverse-n1" | "thunderx2t99" | "a64fx" | "tsv110" => {
+                let mut isa = Self::from_arch_level("armv8.2-a");
+                isa.fp16 = true;
+                isa.rcpc = true;
+                isa.dotprod = true;
+                isa
+            }
+            "neoverse-v1" | "zeus" => {
+                let mut isa = Self::from_arch_level("armv8.4-a");
+                isa.fp16 = true;
+                isa.sve = true;
+                isa
+            }
+            "ampere1" | "ampere1a" | "apple-m1" | "apple-m2" | "apple-m3" | "apple-m4"
+            | "apple-a14" | "apple-a15" | "apple-a16" | "apple-a17" => {
+                let mut isa = Self::from_arch_level("armv8.5-a");
+                isa.fp16 = true;
+                isa.aes = true;
+                isa.sha2 = true;
+                isa
+            }
+            "cortex-a510" | "cortex-a520" | "cortex-a710" | "cortex-a715" | "cortex-a720"
+            | "cortex-x2" | "cortex-x3" | "cortex-x4" | "neoverse-n2" | "neoverse-v2"
+            | "cobalt-100" | "grace" | "demeter" => {
+                let mut isa = Self::from_arch_level("armv9-a");
+                isa.fp16 = true;
+                isa
+            }
+            _ => Self::default_for_os(os),
+        }
+    }
+
+    fn apply_modifier(&mut self, ext: &str) {
+        let (enable, base) = match ext.strip_prefix("no") {
+            Some(rest) => (false, rest),
+            None => (true, ext),
+        };
+        match base {
+            "crc" => self.crc = enable,
+            "lse" => self.lse = enable,
+            "rdma" => self.rdma = enable,
+            "fp16" | "fullfp16" | "fp16fml" => self.fp16 = enable,
+            "rcpc" => self.rcpc = enable,
+            "fcma" => self.fcma = enable,
+            "jscvt" => self.jscvt = enable,
+            "pauth" => self.pauth = enable,
+            "dotprod" => self.dotprod = enable,
+            "rng" => self.rng = enable,
+            "crypto" => {
+                self.aes = enable;
+                self.sha2 = enable;
+            }
+            "aes" => self.aes = enable,
+            "sha2" => self.sha2 = enable,
+            "sha3" => self.sha3 = enable,
+            "sm4" => self.sm4 = enable,
+            "sve" => self.sve = enable,
+            "sve2" => {
+                self.sve2 = enable;
+                if enable {
+                    self.sve = true;
+                }
+            }
+            "bti" | "" => {}
+            _ => {
+                self.extra_exts.push(ext.to_string());
+            }
+        }
+    }
+
+    /// Build the AArch64 ISA from driver `-m` flags, following GCC's precedence:
+    /// the last `-march=` decides, or without one the last `-mcpu=`.
+    pub fn from_flags(os: Os, flags: &[String]) -> Self {
+        let last = |prefix: &str| flags.iter().rev().find_map(|f| f.strip_prefix(prefix));
+        let (mut isa, mods) = if let Some(val) = last("-march=") {
+            let mut parts = val.split('+');
+            let base = parts.next().unwrap_or("");
+            let isa = match Self::known_arch_level(base) {
+                Some(level) => Self::from_arch_level(level),
+                None => Self::default_for_os(os),
+            };
+            (isa, parts.collect::<Vec<_>>())
+        } else if let Some(val) = last("-mcpu=") {
+            let mut parts = val.split('+');
+            let base = parts.next().unwrap_or("");
+            (Self::from_cpu(base, os), parts.collect::<Vec<_>>())
+        } else {
+            return Self::default_for_os(os);
+        };
+        for m in mods {
+            isa.apply_modifier(m);
+        }
+        isa
+    }
+
+    /// The ELF `.arch` directive matching this ISA so inline asm and emitted
+    /// instructions agree with `-march=` / `-mcpu=`.
+    pub fn asm_arch_directive(&self) -> String {
+        let mut s = format!(".arch {}", self.arch_level);
+        let is_v80 = matches!(self.arch_level, "armv8-a" | "armv8-r");
+        let is_v9 = self.arch_level.starts_with("armv9");
+        if self.crc {
+            s.push_str("+crc");
+        }
+        if self.lse && is_v80 {
+            s.push_str("+lse");
+        }
+        if self.fp16 {
+            s.push_str("+fp16");
+        }
+        if self.rcpc && matches!(self.arch_level, "armv8-a" | "armv8.1-a" | "armv8.2-a") {
+            s.push_str("+rcpc");
+        }
+        if self.dotprod
+            && matches!(
+                self.arch_level,
+                "armv8-a" | "armv8.1-a" | "armv8.2-a" | "armv8.3-a"
+            )
+        {
+            s.push_str("+dotprod");
+        }
+        if self.rng {
+            s.push_str("+rng");
+        }
+        if self.aes && self.sha2 {
+            s.push_str("+crypto");
+        } else {
+            if self.aes {
+                s.push_str("+aes");
+            }
+            if self.sha2 {
+                s.push_str("+sha2");
+            }
+        }
+        if self.sha3 {
+            s.push_str("+sha3");
+        }
+        if self.sm4 {
+            s.push_str("+sm4");
+        }
+        if self.sve && !is_v9 {
+            s.push_str("+sve");
+        }
+        if self.sve2 && !is_v9 {
+            s.push_str("+sve2");
+        }
+        for ext in &self.extra_exts {
+            s.push('+');
+            s.push_str(ext);
+        }
+        s
+    }
+
+    /// Feature-test macros corresponding to this AArch64 ISA (`__ARM_FEATURE_*`).
+    pub fn feature_macros(&self) -> Vec<(&'static str, Option<&'static str>)> {
+        let mut macros = vec![
+            ("__ARM_FEATURE_IDIV", Some("1")),
+            ("__ARM_FEATURE_NUMERIC_MAXMIN", Some("1")),
+        ];
+        if self.crc {
+            macros.push(("__ARM_FEATURE_CRC32", Some("1")));
+        }
+        if self.lse {
+            macros.push(("__ARM_FEATURE_ATOMICS", Some("1")));
+        }
+        if self.rdma {
+            macros.push(("__ARM_FEATURE_QRDMX", Some("1")));
+        }
+        if self.fp16 {
+            macros.push(("__ARM_FEATURE_FP16_SCALAR_ARITHMETIC", Some("1")));
+            macros.push(("__ARM_FEATURE_FP16_VECTOR_ARITHMETIC", Some("1")));
+        }
+        if self.rcpc {
+            macros.push(("__ARM_FEATURE_RCPC", Some("1")));
+        }
+        if self.fcma {
+            macros.push(("__ARM_FEATURE_COMPLEX", Some("1")));
+        }
+        if self.jscvt {
+            macros.push(("__ARM_FEATURE_JCVT", Some("1")));
+        }
+        if self.pauth {
+            macros.push(("__ARM_FEATURE_PAUTH", Some("1")));
+        }
+        if self.dotprod {
+            macros.push(("__ARM_FEATURE_DOTPROD", Some("1")));
+        }
+        if self.bti {
+            macros.push(("__ARM_FEATURE_BTI", Some("1")));
+        }
+        if self.frint {
+            macros.push(("__ARM_FEATURE_FRINT", Some("1")));
+        }
+        if self.rng {
+            macros.push(("__ARM_FEATURE_RNG", Some("1")));
+        }
+        if self.aes && self.sha2 {
+            macros.push(("__ARM_FEATURE_CRYPTO", Some("1")));
+        }
+        if self.aes {
+            macros.push(("__ARM_FEATURE_AES", Some("1")));
+        }
+        if self.sha2 {
+            macros.push(("__ARM_FEATURE_SHA2", Some("1")));
+        }
+        if self.sha3 {
+            macros.push(("__ARM_FEATURE_SHA3", Some("1")));
+        }
+        if self.sm4 {
+            macros.push(("__ARM_FEATURE_SM4", Some("1")));
+        }
+        if self.sve {
+            macros.push(("__ARM_FEATURE_SVE", Some("1")));
+        }
+        if self.sve2 {
+            macros.push(("__ARM_FEATURE_SVE2", Some("1")));
+        }
+        macros
+    }
+}
+
+/// Whether the aarch64 architecture the machine `flags` select has BTI,
+/// which arrived in armv8.5-a: gcc 13's `__ARM_FEATURE_BTI`.
+pub fn aarch64_arch_has_bti(flags: &[String]) -> bool {
+    Aarch64Isa::from_flags(Os::Linux, flags).bti
 }
 
 /// How `pac-ret` signs return addresses.
@@ -1541,6 +1877,20 @@ pub fn is_isa_flag(flag: &str) -> bool {
     isa_edit(flag).is_some()
 }
 
+/// Whether `flag` explicitly enables an x86-64 ISA extension above c17's
+/// SSE4.2 ceiling (AVX, AVX2, FMA, FMA4, F16C, XOP, AVX-512, AVX-VNNI, etc.).
+///
+/// Positive `-m<ext>` flags in this set are rejected cleanly by the driver so
+/// build-system probes accurately discover that AVX/FMA is unsupported, while
+/// `-mno-<ext>` stays accepted as a no-op and `-march=<cpu>` stays capped at
+/// SSE4.2 + POPCNT without claiming `__AVX*__` or `__FMA__`.
+pub fn is_unsupported_isa_flag(flag: &str) -> bool {
+    matches!(
+        isa_edit(flag),
+        Some(IsaEdit::Enable(exts)) if exts.0 & IsaSet::AVX.disabling().0 != 0
+    )
+}
+
 /// Whether `name` is an extension a `target` attribute may name.
 pub(crate) fn is_isa_name(name: &str) -> bool {
     name == "sse4" || IsaSet::by_name(name).is_some()
@@ -1584,9 +1934,10 @@ impl X86Isa {
             named = named.with(exts);
         }
         set = set.with(arch.without(named));
-        Self {
-            set: set.with_followers(named, |_| true),
-        }
+        let set = set
+            .with_followers(named, |_| true)
+            .without(IsaSet::AVX.disabling());
+        Self { set }
     }
 
     /// The ISA a function with `__attribute__((target(...)))` is compiled
@@ -1617,7 +1968,9 @@ impl X86Isa {
             }
         }
         Self {
-            set: set.with_followers(named, |leader| enabled.has(leader)),
+            set: set
+                .with_followers(named, |leader| enabled.has(leader))
+                .without(IsaSet::AVX.disabling()),
         }
     }
 
@@ -1809,6 +2162,58 @@ impl fmt::Display for Os {
     }
 }
 
+/// Object file and assembler directive format for a target.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ObjectFormat {
+    Elf,
+    MachO,
+}
+
+/// C library / runtime environment for a target.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Libc {
+    Glibc,
+    Musl,
+    Darwin,
+    FreeBsd,
+}
+
+impl Libc {
+    /// Default C library for an operating system.
+    pub const fn default_for_os(os: Os) -> Self {
+        match os {
+            Os::Linux => Libc::Glibc,
+            Os::MacOS => Libc::Darwin,
+            Os::FreeBSD => Libc::FreeBsd,
+        }
+    }
+}
+
+/// Calling convention and platform ABI family for a target.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AbiVariant {
+    SysV,
+    Aapcs64,
+    AppleArm64,
+}
+
+/// Target data-model facts in one place, read by `types.rs`, `arch/mod.rs`,
+/// and the ABI/layout code rather than matched independently per site.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DataModel {
+    pub longdouble_format: FpFormat,
+    pub longdouble_bits: u32,
+    pub longdouble_align: Align,
+    pub va_list_bits: u32,
+    pub va_list_is_pointer: bool,
+    pub va_list_align: Align,
+    pub has_float128: bool,
+    pub has_gnu_float128: bool,
+    pub has_float64x: bool,
+    pub unnamed_bitfields_align_aggregate: bool,
+    pub vector_align_cap: u64,
+}
+
 /// Whether plain `char` is a signed or an unsigned type on a target.
 ///
 /// C17 6.2.5p15 leaves the choice to the implementation, and the platform ABIs
@@ -1936,16 +2341,56 @@ impl IntType {
     }
 }
 
-/// Whether an atomic object `bytes` wide is always lock-free: exactly the
-/// machine integer widths, on every target here. There is no 16-byte atomic,
-/// and c17 does not link libatomic's lock-based fallbacks.
+/// Lock-free hardware atomic widths supported on every target here.
 ///
-/// One rule for the three places that answer it: the `__GCC_ATOMIC_*_LOCK_FREE`
+/// Single source of truth for [`atomic_is_lock_free`], IR atomic instruction
+/// admission, and backend operand sizing. Any width outside `{1, 2, 4, 8}`
+/// bytes cannot construct an `AtomicWidth` and is lowered to `libatomic`
+/// calls in the linearizer instead of emitting hardware atomic instructions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AtomicWidth {
+    B1,
+    B2,
+    B4,
+    B8,
+}
+
+impl AtomicWidth {
+    pub const fn of_bytes(bytes: u64) -> Option<Self> {
+        match bytes {
+            1 => Some(Self::B1),
+            2 => Some(Self::B2),
+            4 => Some(Self::B4),
+            8 => Some(Self::B8),
+            _ => None,
+        }
+    }
+
+    pub const fn of(bytes: ByteSize) -> Option<Self> {
+        Self::of_bytes(bytes.get())
+    }
+
+    pub const fn bits(self) -> Bits {
+        match self {
+            Self::B1 => Bits::new(8),
+            Self::B2 => Bits::new(16),
+            Self::B4 => Bits::new(32),
+            Self::B8 => Bits::new(64),
+        }
+    }
+}
+
+/// Whether an atomic object `bytes` wide is always lock-free: exactly the
+/// machine integer widths, on every target here. Wider or odd-sized objects
+/// lower to `libatomic` calls (`__atomic_load`, `__atomic_store`,
+/// `__atomic_exchange`, `__atomic_compare_exchange`).
+///
+/// One rule for every site that asks: the `__GCC_ATOMIC_*_LOCK_FREE`
 /// predefines (and so `<stdatomic.h>`'s `ATOMIC_*_LOCK_FREE`),
 /// `__atomic_always_lock_free` / `__atomic_is_lock_free`, and the linearizer's
-/// choice between an instruction and a rejection.
+/// choice between hardware atomics and `libatomic`.
 pub fn atomic_is_lock_free(bytes: u64) -> bool {
-    matches!(bytes, 1 | 2 | 4 | 8)
+    AtomicWidth::of_bytes(bytes).is_some()
 }
 
 /// What `__atomic_test_and_set` stores into the flag, and so what
@@ -2078,6 +2523,8 @@ pub struct Target {
     pub arch: Arch,
     /// Operating system
     pub os: Os,
+    /// C library / runtime environment
+    pub libc: Libc,
     /// Pointer size in bits
     pub pointer_width: u32,
     /// Size of long in bits
@@ -2094,9 +2541,8 @@ pub struct Target {
     pub x86_isa: X86Isa,
     /// aarch64's `-mbranch-protection=`; none for any other target.
     pub branch_protection: BranchProtection,
-    /// aarch64: whether the architecture `-march=` or `-mcpu=` selects has
-    /// BTI ([`aarch64_arch_has_bti`]), whatever `branch_protection` asks.
-    pub arch_has_bti: bool,
+    /// aarch64: ISA model selected by `-march=` / `-mcpu=` (or OS default).
+    pub aarch64_isa: Aarch64Isa,
     /// x86-64's code model, mitigations and stack-guard options; the
     /// defaults for any other target, where they mean nothing.
     pub x86: crate::machine::X86Options,
@@ -2110,12 +2556,18 @@ impl Target {
     pub fn host() -> Self {
         let arch = Self::detect_arch();
         let os = Self::detect_os();
+        let libc = Self::detect_libc(os);
 
-        Self::new(arch, os)
+        Self::with_libc(arch, os, libc)
     }
 
     /// Create target for a specific arch/os combination
     pub fn new(arch: Arch, os: Os) -> Self {
+        Self::with_libc(arch, os, Libc::default_for_os(os))
+    }
+
+    /// Create target for a specific arch/os/libc combination
+    pub fn with_libc(arch: Arch, os: Os, libc: Libc) -> Self {
         let pointer_width = 64;
 
         // LP64 model for Unix-like systems (long and pointer are 64-bit)
@@ -2132,15 +2584,93 @@ impl Target {
         Self {
             arch,
             os,
+            libc,
             pointer_width,
             long_width,
             plain_char: CharSignedness::of(arch, os),
             max_aggregate_register_bits,
             x86_isa: X86Isa::default(),
             branch_protection: BranchProtection::default(),
-            arch_has_bti: false,
+            aarch64_isa: Aarch64Isa::default_for_os(os),
             x86: Default::default(),
             short_wchar: false,
+        }
+    }
+
+    /// Object format (ELF or Mach-O) for this target.
+    pub const fn object_format(&self) -> ObjectFormat {
+        match self.os {
+            Os::MacOS => ObjectFormat::MachO,
+            Os::Linux | Os::FreeBSD => ObjectFormat::Elf,
+        }
+    }
+
+    /// ABI family for this target.
+    pub const fn abi_variant(&self) -> AbiVariant {
+        match (self.arch, self.os) {
+            (Arch::X86_64, _) => AbiVariant::SysV,
+            (Arch::Aarch64, Os::MacOS) => AbiVariant::AppleArm64,
+            (Arch::Aarch64, Os::Linux | Os::FreeBSD) => AbiVariant::Aapcs64,
+        }
+    }
+
+    /// Single source of truth for target data-model properties (floating
+    /// formats, `va_list` shape, bit-field aggregate rules, vector alignment
+    /// cap).
+    pub const fn data_model(&self) -> DataModel {
+        match (self.arch, self.os) {
+            (Arch::X86_64, Os::Linux | Os::FreeBSD) => DataModel {
+                longdouble_format: FpFormat::X87Extended,
+                longdouble_bits: 128,
+                longdouble_align: Align::SIXTEEN,
+                va_list_bits: 192,
+                va_list_is_pointer: false,
+                va_list_align: Align::EIGHT,
+                has_float128: true,
+                has_gnu_float128: true,
+                has_float64x: true,
+                unnamed_bitfields_align_aggregate: false,
+                vector_align_cap: 1 << 28,
+            },
+            (Arch::X86_64, Os::MacOS) => DataModel {
+                longdouble_format: FpFormat::X87Extended,
+                longdouble_bits: 128,
+                longdouble_align: Align::SIXTEEN,
+                va_list_bits: 192,
+                va_list_is_pointer: false,
+                va_list_align: Align::EIGHT,
+                has_float128: false,
+                has_gnu_float128: false,
+                has_float64x: true,
+                unnamed_bitfields_align_aggregate: false,
+                vector_align_cap: 1 << 28,
+            },
+            (Arch::Aarch64, Os::Linux | Os::FreeBSD) => DataModel {
+                longdouble_format: FpFormat::Binary128,
+                longdouble_bits: 128,
+                longdouble_align: Align::SIXTEEN,
+                va_list_bits: 256,
+                va_list_is_pointer: false,
+                va_list_align: Align::EIGHT,
+                has_float128: true,
+                has_gnu_float128: false,
+                has_float64x: true,
+                unnamed_bitfields_align_aggregate: true,
+                vector_align_cap: 16,
+            },
+            (Arch::Aarch64, Os::MacOS) => DataModel {
+                longdouble_format: FpFormat::Binary64,
+                longdouble_bits: 64,
+                longdouble_align: Align::EIGHT,
+                va_list_bits: 64,
+                va_list_is_pointer: true,
+                va_list_align: Align::EIGHT,
+                has_float128: false,
+                has_gnu_float128: false,
+                has_float64x: false,
+                unnamed_bitfields_align_aggregate: false,
+                vector_align_cap: 16,
+            },
         }
     }
 
@@ -2187,9 +2717,9 @@ impl Target {
     /// label stops being a constant, and Apple's assembler rejects it
     /// ("invalid CFI advance_loc expression").
     pub fn private_label_prefix(&self) -> &'static str {
-        match self.os {
-            Os::MacOS => "L",
-            Os::Linux | Os::FreeBSD => ".L",
+        match self.object_format() {
+            ObjectFormat::MachO => "L",
+            ObjectFormat::Elf => ".L",
         }
     }
 
@@ -2241,9 +2771,10 @@ impl Target {
     /// different size for the same type in any structure or prototype the
     /// two share.
     pub fn fast_int_type(&self, bits: u32) -> IntType {
-        match (self.os, bits) {
-            (Os::Linux, 16 | 32) => IntType::Long,
-            (Os::FreeBSD, 8 | 16) => IntType::Int,
+        match (self.libc, bits) {
+            (Libc::Glibc, 16 | 32) => IntType::Long,
+            (Libc::Musl, 16) => IntType::Int,
+            (Libc::FreeBsd, 8 | 16) => IntType::Int,
             _ => self.exact_int_type(bits),
         }
     }
@@ -2312,9 +2843,9 @@ impl Target {
     /// own headers typedef `wint_t` from their own definition, and
     /// `__mbstate_t` holds one.
     pub fn wint_type(&self) -> IntType {
-        match self.os {
-            Os::MacOS | Os::FreeBSD => IntType::Int,
-            Os::Linux => IntType::UInt,
+        match self.libc {
+            Libc::Darwin | Libc::FreeBsd => IntType::Int,
+            Libc::Glibc | Libc::Musl => IntType::UInt,
         }
     }
 
@@ -2336,7 +2867,25 @@ impl Target {
     /// Whether this is the target c17 runs on, whose host toolchain is the
     /// target's own.
     pub fn is_host(&self) -> bool {
-        self.arch == Self::detect_arch() && self.os == Self::detect_os()
+        let os = Self::detect_os();
+        self.arch == Self::detect_arch() && self.os == os && self.libc == Self::detect_libc(os)
+    }
+
+    /// Detect host C library for `os`.
+    fn detect_libc(os: Os) -> Libc {
+        match os {
+            Os::Linux => {
+                #[cfg(target_env = "musl")]
+                {
+                    Libc::Musl
+                }
+                #[cfg(not(target_env = "musl"))]
+                {
+                    Libc::Glibc
+                }
+            }
+            Os::MacOS | Os::FreeBSD => Libc::default_for_os(os),
+        }
     }
 
     /// Detect host architecture at runtime
@@ -2435,10 +2984,12 @@ impl Target {
 }
 
 impl Target {
-    /// Parse a target triple (e.g., "aarch64-apple-darwin", "x86_64-unknown-linux-gnu")
+    /// Parse a target triple (e.g., "aarch64-apple-darwin", "x86_64-unknown-linux-gnu",
+    /// "x86_64-linux-musl") by fields, rejecting unsupported OSes and ABIs
+    /// (such as x32, ILP32, iOS, or Windows).
     pub fn from_triple(triple: &str) -> Option<Self> {
         let parts: Vec<&str> = triple.split('-').collect();
-        if parts.is_empty() {
+        if parts.is_empty() || parts.len() > 4 || parts.iter().any(|p| p.is_empty()) {
             return None;
         }
 
@@ -2448,25 +2999,74 @@ impl Target {
             _ => return None,
         };
 
-        // Detect OS from triple (second or third part typically)
-        let os = if triple.contains("linux") {
-            Os::Linux
-        } else if triple.contains("darwin") || triple.contains("macos") || triple.contains("apple")
-        {
-            Os::MacOS
-        } else if triple.contains("freebsd") {
-            Os::FreeBSD
-        } else if parts.len() == 1 {
-            // A bare architecture means the usual system for it.
-            Os::Linux
-        } else {
-            // An operating system c17 has no support for -- Windows, another
-            // BSD, bare metal. Taking it for Linux defined `__linux__` and
-            // `__ELF__` for a target that is neither.
-            return None;
+        fn valid_os_version_suffix(rest: &str) -> bool {
+            rest.is_empty()
+                || rest
+                    .split('.')
+                    .all(|seg| !seg.is_empty() && seg.bytes().all(|b| b.is_ascii_digit()))
+        }
+
+        fn parse_os_field(field: &str) -> Option<Os> {
+            if field == "linux" {
+                Some(Os::Linux)
+            } else if let Some(rest) = field
+                .strip_prefix("darwin")
+                .or_else(|| field.strip_prefix("macosx"))
+                .or_else(|| field.strip_prefix("macos"))
+            {
+                if valid_os_version_suffix(rest) {
+                    Some(Os::MacOS)
+                } else {
+                    None
+                }
+            } else if let Some(rest) = field.strip_prefix("freebsd") {
+                if valid_os_version_suffix(rest) {
+                    Some(Os::FreeBSD)
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        }
+
+        fn parse_env_field(os: Os, env: &str) -> Option<Libc> {
+            match (os, env) {
+                (Os::Linux, "gnu") => Some(Libc::Glibc),
+                (Os::Linux, "musl") => Some(Libc::Musl),
+                (Os::FreeBSD, "elf") => Some(Libc::FreeBsd),
+                _ => None,
+            }
+        }
+
+        let (os, libc) = match parts.as_slice() {
+            // Bare architecture means the default LP64 Linux/glibc target.
+            [_] => (Os::Linux, Libc::Glibc),
+            // arch-os
+            [_, os_field] => {
+                let os = parse_os_field(os_field)?;
+                (os, Libc::default_for_os(os))
+            }
+            // arch-os-env OR arch-vendor-os
+            [_, second, third] => {
+                if let Some(os) = parse_os_field(second) {
+                    let libc = parse_env_field(os, third)?;
+                    (os, libc)
+                } else {
+                    let os = parse_os_field(third)?;
+                    (os, Libc::default_for_os(os))
+                }
+            }
+            // arch-vendor-os-env
+            [_, _vendor, os_field, env_field] => {
+                let os = parse_os_field(os_field)?;
+                let libc = parse_env_field(os, env_field)?;
+                (os, libc)
+            }
+            _ => return None,
         };
 
-        Some(Self::new(arch, os))
+        Some(Self::with_libc(arch, os, libc))
     }
 
     /// The triple gcc's `-dumpmachine` prints for this target.
@@ -2476,13 +3076,15 @@ impl Target {
     /// OS release is appended: c17 does not target one release over another.
     /// Each round-trips through [`Target::from_triple`].
     pub fn gcc_triple(&self) -> &'static str {
-        match (self.arch, self.os) {
-            (Arch::X86_64, Os::Linux) => "x86_64-linux-gnu",
-            (Arch::Aarch64, Os::Linux) => "aarch64-linux-gnu",
-            (Arch::X86_64, Os::MacOS) => "x86_64-apple-darwin",
-            (Arch::Aarch64, Os::MacOS) => "arm64-apple-darwin",
-            (Arch::X86_64, Os::FreeBSD) => "x86_64-unknown-freebsd",
-            (Arch::Aarch64, Os::FreeBSD) => "aarch64-unknown-freebsd",
+        match (self.arch, self.os, self.libc) {
+            (Arch::X86_64, Os::Linux, Libc::Musl) => "x86_64-linux-musl",
+            (Arch::Aarch64, Os::Linux, Libc::Musl) => "aarch64-linux-musl",
+            (Arch::X86_64, Os::Linux, _) => "x86_64-linux-gnu",
+            (Arch::Aarch64, Os::Linux, _) => "aarch64-linux-gnu",
+            (Arch::X86_64, Os::MacOS, _) => "x86_64-apple-darwin",
+            (Arch::Aarch64, Os::MacOS, _) => "arm64-apple-darwin",
+            (Arch::X86_64, Os::FreeBSD, _) => "x86_64-unknown-freebsd",
+            (Arch::Aarch64, Os::FreeBSD, _) => "aarch64-unknown-freebsd",
         }
     }
 
@@ -2605,26 +3207,23 @@ mod tests {
         assert_eq!(isa(&["-msse4.2"]).simd(), X86Simd::Sse42);
         assert!(has(&["-msse4.2"], "__POPCNT__"));
         assert_eq!(isa(&["-march=x86-64-v2"]), isa(&["-msse4.2"]));
-        assert_eq!(isa(&["-mavx2"]).simd(), X86Simd::Sse42);
-        assert!(isa(&["-mavx2"]).includes(isa(&["-mavx"])));
-        assert!(!isa(&["-mavx"]).includes(isa(&["-mavx2"])));
+        assert_eq!(isa(&["-march=haswell"]), isa(&["-msse4.2"]));
+        assert_eq!(isa(&["-msse4.2"]).simd(), X86Simd::Sse42);
+        assert!(isa(&["-msse4.2"]).includes(isa(&["-msse4.1"])));
+        assert!(!isa(&["-msse4.1"]).includes(isa(&["-msse4.2"])));
         assert!(isa(&[]).includes(isa(&["-mno-mmx"])));
-        assert_eq!(
-            isa(&["-mfma"]).fused_multiply_add(),
-            Some(FusedMultiplyAdd::Fma3)
-        );
-        assert_eq!(
-            isa(&["-mfma4"]).fused_multiply_add(),
-            Some(FusedMultiplyAdd::Fma4)
-        );
-        assert_eq!(
-            isa(&["-mavx512f"]).fused_multiply_add(),
-            Some(FusedMultiplyAdd::Fma3)
-        );
-        assert_eq!(isa(&["-mfma", "-mno-avx"]).fused_multiply_add(), None);
-        assert_eq!(isa(&["-mavx2"]).biggest_alignment(), 32);
-        assert_eq!(isa(&["-mavx512f"]).biggest_alignment(), 64);
-        assert_eq!(isa(&["-mavx512f", "-mno-avx512bw"]).biggest_alignment(), 64);
+        // AVX/FMA/AVX-512 flags are rejected by the driver and capped off here.
+        for flag in ["-mavx", "-mavx2", "-mfma", "-mfma4", "-mavx512f", "-mf16c"] {
+            assert!(is_unsupported_isa_flag(flag), "{flag}");
+            assert!(!has(&[flag], "__AVX__"), "{flag}");
+            assert!(!has(&[flag], "__AVX2__"), "{flag}");
+            assert!(!has(&[flag], "__FMA__"), "{flag}");
+            assert_eq!(isa(&[flag]).fused_multiply_add(), None, "{flag}");
+            assert_eq!(isa(&[flag]).biggest_alignment(), 16, "{flag}");
+        }
+        for flag in ["-mno-avx", "-mno-avx2", "-mno-fma", "-msse4.2"] {
+            assert!(!is_unsupported_isa_flag(flag), "{flag}");
+        }
         assert!(ISA_FEATURES.len() <= 128, "IsaSet holds 128");
         for f in ISA_FEATURES {
             assert!(is_isa_flag(&format!("-m{}", f.name)), "{}", f.name);
@@ -2731,9 +3330,44 @@ mod tests {
             "x86_64-pc-windows-msvc",
             "x86_64-w64-mingw32",
             "aarch64-unknown-none",
+            "x86_64-pc-linux-gnux32",
+            "aarch64-linux-gnu_ilp32",
+            "aarch64-apple-ios",
+            "x86_64-notlinux-applesauce",
+            "x86_64-linux-gnueabihf",
+            "x86_64-unknown-linux-android",
         ] {
             assert!(Target::from_triple(triple).is_none(), "{triple}");
         }
+
+        // Musl triples parse as Linux + Musl with musl's int_fast16_t = int.
+        let musl = Target::from_triple("x86_64-linux-musl").expect("x86_64-linux-musl");
+        assert_eq!(musl.arch, Arch::X86_64);
+        assert_eq!(musl.os, Os::Linux);
+        assert_eq!(musl.libc, Libc::Musl);
+        assert_eq!(musl.object_format(), ObjectFormat::Elf);
+        assert_eq!(musl.abi_variant(), AbiVariant::SysV);
+        assert_eq!(musl.fast_int_type(16), IntType::Int);
+        assert_eq!(musl.gcc_triple(), "x86_64-linux-musl");
+
+        let musl4 =
+            Target::from_triple("aarch64-alpine-linux-musl").expect("aarch64-alpine-linux-musl");
+        assert_eq!(musl4.arch, Arch::Aarch64);
+        assert_eq!(musl4.libc, Libc::Musl);
+        assert_eq!(musl4.abi_variant(), AbiVariant::Aapcs64);
+        assert_eq!(musl4.fast_int_type(16), IntType::Int);
+        assert_eq!(musl4.wint_type(), IntType::UInt);
+
+        // Versioned Darwin and FreeBSD triples remain accepted.
+        let dar = Target::from_triple("arm64-apple-darwin23.1").expect("arm64-apple-darwin23.1");
+        assert_eq!(dar.os, Os::MacOS);
+        assert_eq!(dar.object_format(), ObjectFormat::MachO);
+        assert_eq!(dar.abi_variant(), AbiVariant::AppleArm64);
+        let bsd =
+            Target::from_triple("x86_64-unknown-freebsd14.0").expect("x86_64-unknown-freebsd14.0");
+        assert_eq!(bsd.os, Os::FreeBSD);
+        assert_eq!(bsd.libc, Libc::FreeBsd);
+        assert_eq!(bsd.object_format(), ObjectFormat::Elf);
     }
 
     /// `wint_t` is the C library's: `unsigned int` for glibc, `int` for
@@ -3047,5 +3681,34 @@ mod tests {
         assert!(!has(&["-mcpu=cortex-a76"]));
         assert!(!has(&["-mcpu=neoverse-n2", "-march=armv8.2-a"]));
         assert!(has(&["-march=armv9-a", "-mcpu=cortex-a53"]));
+    }
+
+    #[test]
+    fn test_is_host_checks_libc_and_triple_rejects_malformed_dots() {
+        // Malformed OS version suffixes with trailing or repeated dots.
+        assert!(Target::from_triple("arm64-apple-darwin.").is_none());
+        assert!(Target::from_triple("arm64-apple-darwin..23").is_none());
+        assert!(Target::from_triple("x86_64-unknown-freebsd..").is_none());
+        assert!(Target::from_triple("x86_64-unknown-freebsd14.").is_none());
+        // Valid dotted versions remain accepted.
+        assert!(Target::from_triple("arm64-apple-darwin23.1").is_some());
+        assert!(Target::from_triple("x86_64-unknown-freebsd14.1").is_some());
+
+        // is_host() must distinguish glibc vs musl on Linux.
+        let host = Target::host();
+        assert!(host.is_host());
+        if host.os == Os::Linux {
+            let other_libc = match host.libc {
+                Libc::Glibc => Libc::Musl,
+                _ => Libc::Glibc,
+            };
+            let other = Target::with_libc(host.arch, host.os, other_libc);
+            assert!(
+                !other.is_host(),
+                "different libc ({:?} vs {:?}) must not report is_host()",
+                other.libc,
+                host.libc
+            );
+        }
     }
 }

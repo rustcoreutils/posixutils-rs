@@ -161,6 +161,9 @@ struct Paths {
     /// the walk asks it of every instruction between a definition and a use,
     /// for every use.
     access: Vec<Vec<Access>>,
+    /// Cached [`MemLoc`] for `Load`/`Store` instructions, computed once so
+    /// backward scans never re-run `AddrMap::location_of` (MEM-7).
+    locs: Vec<Vec<Option<MemLoc>>>,
     dom: DomTree,
     /// Block-index adjacency lists (dense `0..blocks.len()`), avoiding
     /// `HashMap`/`HashSet` lookups and successor clones per query (OPTM-3).
@@ -234,6 +237,20 @@ impl<'a> MemOracle<'a> {
                             .collect()
                     })
                     .collect();
+                let locs = self
+                    .func
+                    .blocks
+                    .iter()
+                    .map(|bb| {
+                        bb.insns
+                            .iter()
+                            .map(|insn| {
+                                matches!(insn.op, Opcode::Load | Opcode::Store)
+                                    .then(|| self.am.location_of(self.func, insn))
+                            })
+                            .collect()
+                    })
+                    .collect();
                 let n = self.func.blocks.len();
                 let pred_map = self.func.predecessor_map();
                 let succ_map = self.func.successor_map();
@@ -257,6 +274,7 @@ impl<'a> MemOracle<'a> {
                 Some(Paths {
                     esc,
                     access,
+                    locs,
                     dom: domtree_build(self.func),
                     preds,
                     succs,
@@ -353,8 +371,10 @@ impl<'a> MemOracle<'a> {
         let insn = &func.blocks[b].insns[i];
         match insn.op {
             Opcode::Store => {
-                let s = am.location_of(func, insn);
-                if is_same_access(&s, loc, types) {
+                let s = paths.locs[b][i]
+                    .as_ref()
+                    .expect("Store location cached in Paths::locs");
+                if is_same_access(s, loc, types) {
                     if let Some(v) = insn.src.get(1).copied() {
                         // A store this pass cannot forward is still a store:
                         // it has to stop the search, or the walk would run
@@ -365,11 +385,13 @@ impl<'a> MemOracle<'a> {
                         });
                     }
                 }
-                may_alias(&s, loc, self.mi).then_some(Candidate::Clobber)
+                may_alias(s, loc, self.mi).then_some(Candidate::Clobber)
             }
             Opcode::Load => {
-                let s = am.location_of(func, insn);
-                if is_same_access(&s, loc, types) {
+                let s = paths.locs[b][i]
+                    .as_ref()
+                    .expect("Load location cached in Paths::locs");
+                if is_same_access(s, loc, types) {
                     // A load's target holds exactly the bytes that were
                     // read, so this one needs no narrowing.
                     return insn.target.map(|t| {
@@ -399,9 +421,11 @@ impl<'a> MemOracle<'a> {
         let insn = &self.func.blocks[b].insns[i];
         match insn.op {
             Opcode::Store => {
-                let s = self.am.location_of(self.func, insn);
-                let Some(at) = byte_index(&s, loc) else {
-                    return may_alias(&s, loc, self.mi).then_some(Candidate::Clobber);
+                let s = paths.locs[b][i]
+                    .as_ref()
+                    .expect("Store location cached in Paths::locs");
+                let Some(at) = byte_index(s, loc) else {
+                    return may_alias(s, loc, self.mi).then_some(Candidate::Clobber);
                 };
                 // A floating-point constant is its bits only in its own
                 // format, which is not what `const_operand` holds. And the
@@ -560,6 +584,17 @@ fn narrowing(
     v: PseudoId,
     size: Bits,
 ) -> Option<Available> {
+    // A `Sym` pseudo names storage (e.g. a 1-register struct return
+    // `__sret1_*` local whose stack slot is bounded by `LifetimeEnd`), not an
+    // SSA virtual register. Forwarding it to a later load would extend a read
+    // of that stack slot past `LifetimeEnd` after `LocalRegions` has released
+    // the slot for reuse.
+    if matches!(
+        func.get_pseudo(v).map(|p| &p.kind),
+        Some(super::PseudoKind::Sym(_))
+    ) {
+        return None;
+    }
     // A constant is width-polymorphic: it materializes at whatever width its
     // reader asks for, so it needs no narrowing -- but only where it means
     // one thing at that width, which is exactly what `unambiguous_at` asks.
@@ -1701,5 +1736,42 @@ mod tests {
             "load in block 2 should forward despite 5000 trailing blocks"
         );
         assert_eq!(b.op(2, 0), Opcode::Copy);
+    }
+
+    /// A `Sym` pseudo (e.g. a 1-register struct return `__sret1_*` local)
+    /// names a stack slot whose lifetime may end at `LifetimeEnd`; forwarding
+    /// it as the value of a later load would extend a read of that stack slot
+    /// past `LifetimeEnd` after `LocalRegions` has released the slot for reuse.
+    #[test]
+    fn loadfwd_does_not_forward_sym_pseudo_as_value() {
+        let mut b = Build::new();
+        let i32t = b.types.int_id;
+        b.f.add_pseudo(Pseudo::sym(PseudoId(30), "__sret1_30".into()));
+        b.f.add_local("__sret1_30", PseudoId(30), i32t, None, None);
+        b.f.add_pseudo(Pseudo::reg(PseudoId(31), 31));
+        b.block(
+            0,
+            vec![
+                entry(),
+                Instruction::call(
+                    Some(PseudoId(30)),
+                    "mk",
+                    vec![],
+                    vec![],
+                    i32t,
+                    Bits::new(32),
+                ),
+                Instruction::store(PseudoId(30), PseudoId(0), 0, i32t, Bits::new(32)),
+                Instruction::lifetime_end(PseudoId(30)),
+                Instruction::load(PseudoId(31), PseudoId(0), 0, i32t, Bits::new(32)),
+                Instruction::new(Opcode::Ret).with_src(PseudoId(31)),
+            ],
+            vec![],
+        );
+        assert!(
+            !b.run(),
+            "loadfwd must not forward a local Sym pseudo past LifetimeEnd"
+        );
+        assert_eq!(b.op(0, 4), Opcode::Load);
     }
 }

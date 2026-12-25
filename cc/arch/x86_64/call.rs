@@ -12,49 +12,26 @@
 use super::codegen::X86_64CodeGen;
 use super::lir::{GpOperand, MemAddr, ShiftCount, X86Inst, XmmOperand};
 use super::regalloc::{Loc, Reg, XmmReg};
-use crate::abi::{Abi, ArgClass, RegClass};
+use crate::abi::{complex_fp_info, complex_sse_regs, memory_class_bytes};
+use crate::abi::{ArgClass, RegClass};
 use crate::arch::eh::CallArgsArea;
-use crate::arch::lir::{complex_fp_info, eightbyte_bytes, CallTarget, FpSize, OperandSize, Symbol};
+use crate::arch::lir::{FpFormat, OperandSize};
 use crate::ir::{Instruction, PseudoId};
 use crate::types::{TypeKind, TypeTable};
-use crate::units::{Align, Bits, ByteSize};
+use crate::units::{Bits, ByteSize};
 use std::collections::HashMap;
 
-/// The alignment a stacked argument must start on: its type's, at least 8.
-fn arg_align(insn: &Instruction, types: &TypeTable, i: usize) -> i32 {
-    insn.extra()
-        .arg_types
-        .get(i)
-        .map(|&t| crate::abi::slot_align(types.align(t)))
-        .unwrap_or(8)
-}
-
-/// Information about call argument classification
+/// Information about call argument classification, backed by [`CallLayout`].
 pub(super) struct CallArgInfo {
-    /// Indices of arguments that go on the stack
+    /// Unified ABI placement for every argument in `insn.src`.
+    pub layout: crate::abi::CallLayout,
+    /// Indices of arguments that go on the stack.
     pub stack_arg_indices: Vec<usize>,
-    /// Where each of those starts, in bytes from the outgoing area's base.
-    /// Parallel to `stack_arg_indices`.
-    ///
-    /// SysV AMD64 3.2.3 rounds each stacked argument's address up to
-    /// `max(8, alignof(type))`, so the area has to be *walked* in parameter
-    /// order rather than summed. Pushing in reverse and padding once at the
-    /// top -- which is what this replaced -- cannot express a gap between two
-    /// arguments, so a sixteen-byte-aligned one after an odd number of
-    /// eight-byte slots landed eight bytes low.
+    /// Byte offset of each stacked argument from the outgoing area's base.
     pub stack_offsets: Vec<i64>,
-    /// Total bytes to reserve, rounded to the 16-byte call boundary.
+    /// Total bytes to reserve, rounded to the call area's alignment (0 if
+    /// rejected as overflowing `MAX_FRAME_BYTES`).
     pub stack_bytes: i64,
-    /// Indices of arguments the ABI ignores entirely -- a zero-sized type,
-    /// which occupies neither a register nor a stack slot.
-    ///
-    /// Recorded rather than recomputed because `setup_register_args` has to
-    /// skip exactly what this classification skipped. It used to give such an
-    /// argument a general register while the layout gave it nothing, and the
-    /// two indices drifted apart: passing a `struct { char x[0]; }` before
-    /// eight other arguments ran the register index off the end of the file
-    /// and the compiler panicked.
-    pub ignored_arg_indices: Vec<usize>,
 }
 
 /// The largest block this back end copies with unrolled moves; past it,
@@ -172,217 +149,62 @@ impl X86_64CodeGen {
         }
     }
 
-    /// Classify call arguments into register vs stack arguments using ABI info.
+    /// Classify call arguments into register vs stack arguments using the
+    /// shared [`crate::abi::CallLayout::sysv_amd64`] calculation.
     pub(super) fn classify_call_args(&self, insn: &Instruction, types: &TypeTable) -> CallArgInfo {
-        let int_arg_regs = Reg::arg_regs();
-        let fp_arg_regs = XmmReg::arg_regs();
-
-        let mut stack_arg_indices = Vec::with_capacity(insn.src.len());
-        let mut ignored_arg_indices: Vec<usize> = Vec::new();
-        let mut temp_int_idx = 0;
-        let mut temp_fp_idx = 0;
-        // The outgoing area is walked, not summed: each argument begins at
-        // its own alignment. `at` is the running byte offset.
-        //
-        // Walked in `i64` and converted once, at the end, against the same
-        // ceiling a frame has: two arguments each inside it can still overflow
-        // their sum, and `bytes as i32` wrapped a single large one outright.
-        let mut stack_offsets: Vec<i64> = Vec::with_capacity(insn.src.len());
-        let mut at: i64 = 0;
-        // Reserve `bytes` for the argument at `i`, starting it on `align`.
-        let place = |i: usize,
-                     bytes: ByteSize,
-                     align: i32,
-                     indices: &mut Vec<usize>,
-                     offsets: &mut Vec<i64>,
-                     at: &mut i64| {
-            let align = i64::from(align.max(8));
-            *at = (*at + align - 1) & !(align - 1);
-            indices.push(i);
-            offsets.push(*at);
-            let slot = bytes
-                .align_up(Align::EIGHT)
-                .expect("no argument's size is within an eightbyte of overflowing");
-            *at = at.saturating_add(slot.to_i64());
-        };
-
-        let abi_info = insn
-            .extra()
-            .abi_info
-            .as_ref()
-            .expect("abi_info must be populated for Call instructions");
-
-        for (i, arg_class) in abi_info.params.iter().enumerate() {
-            // Check if this is a long double argument - these are always passed
-            // BY VALUE on the stack per System V AMD64 ABI (not via pointer)
-            // `long double _Complex` also has kind LongDouble, but it is 32
-            // bytes rather than 16 and is classified COMPLEX_X87 (MEMORY), so
-            // it must fall through to the Indirect arm below and get its real
-            // size counted — not be treated as a 2-qword scalar.
-            let is_longdouble = insn.extra().arg_types.get(i).is_some_and(|&ty| {
-                types.kind(ty) == TypeKind::LongDouble && !types.is_complex_float(ty)
-            });
-
-            if is_longdouble {
-                // Long double is always passed on the stack by value (16 bytes = 2 qwords)
-                place(
-                    i,
-                    ByteSize::new(16),
-                    16,
-                    &mut stack_arg_indices,
-                    &mut stack_offsets,
-                    &mut at,
-                );
-                continue;
-            }
-
-            match arg_class {
-                ArgClass::Direct { classes, .. } => {
-                    // Count GP and FP registers needed
-                    let gp_needed = classes.iter().filter(|c| **c == RegClass::Integer).count();
-                    let fp_needed = classes.iter().filter(|c| **c == RegClass::Sse).count();
-
-                    // Check if we have enough registers
-                    let has_gp = gp_needed == 0 || temp_int_idx + gp_needed <= int_arg_regs.len();
-                    let has_fp = fp_needed == 0 || temp_fp_idx + fp_needed <= fp_arg_regs.len();
-
-                    if !has_gp || !has_fp {
-                        // Every eightbyte lands on the stack, so a mixed pair
-                        // takes two qwords -- `max` counted it as one and left
-                        // the outgoing area a qword short.
-                        let bytes = ByteSize::from_usize(classes.len().max(1) * 8);
-                        let align = arg_align(insn, types, i);
-                        place(
-                            i,
-                            bytes,
-                            align,
-                            &mut stack_arg_indices,
-                            &mut stack_offsets,
-                            &mut at,
-                        );
-                        // §3.2.3 step 5: an argument that does not fit goes to
-                        // memory *whole* and consumes no registers, so the ones
-                        // it did not fit in remain for later arguments.
-                        // Counting them here disagreed with `setup_register_args`,
-                        // which skips stack arguments without advancing its own
-                        // index — so the two sides picked different registers.
-                        continue;
-                    }
-                    temp_int_idx += gp_needed;
-                    temp_fp_idx += fp_needed;
-                }
-                ArgClass::Stacked { .. } => {
-                    unreachable!("AAPCS64's class: no x86-64 convention answers it");
-                }
-                ArgClass::Indirect { size_bytes, .. } => {
-                    // Large struct parameters (> 16 bytes): passed by value on the stack
-                    // per SysV AMD64 ABI MEMORY class. Always a stack arg — never in
-                    // a register. Don't consume a GP register.
-                    let align = arg_align(insn, types, i);
-                    place(
-                        i,
-                        *size_bytes,
-                        align,
-                        &mut stack_arg_indices,
-                        &mut stack_offsets,
-                        &mut at,
-                    );
-                }
-                ArgClass::Extend { .. } => {
-                    // Extended small integers use one GP register -- unless
-                    // there is none left, and then the argument goes to the
-                    // stack and consumes nothing, exactly as §3.2.3 step 5
-                    // says and as the `Direct` arm above already had it.
-                    // Advancing anyway made this side count a register the
-                    // setup side had not.
-                    if temp_int_idx >= int_arg_regs.len() {
-                        place(
-                            i,
-                            ByteSize::new(8),
-                            8,
-                            &mut stack_arg_indices,
-                            &mut stack_offsets,
-                            &mut at,
-                        );
+        let param_types: Vec<crate::types::TypeId> = insn
+            .src
+            .iter()
+            .enumerate()
+            .map(|(i, &arg)| {
+                insn.extra().arg_types.get(i).copied().unwrap_or_else(|| {
+                    if matches!(self.get_location(arg), Loc::Xmm(_) | Loc::FImm(..)) {
+                        types.double_id
                     } else {
-                        temp_int_idx += 1;
+                        types.long_id
                     }
-                }
-                ArgClass::Hfa { count, .. } => {
-                    // HFA uses FP registers (primarily AArch64, but handle for completeness)
-                    if temp_fp_idx + (*count as usize) > fp_arg_regs.len() {
-                        // §3.2.3 step 5 again: to memory whole, consuming none
-                        // of the registers it did not fit in.
-                        place(
-                            i,
-                            ByteSize::new(8),
-                            8,
-                            &mut stack_arg_indices,
-                            &mut stack_offsets,
-                            &mut at,
-                        );
-                    } else {
-                        temp_fp_idx += *count as usize;
-                    }
-                }
-                ArgClass::X87 { .. } => {
-                    // X87 is only used for return values, not parameters
-                    // Long double parameters are passed via Indirect (pointer in memory)
-                    unreachable!("X87 classification only applies to return values");
-                }
-                ArgClass::Ignore => {
-                    // A zero-sized type occupies nothing at all. Recorded so
-                    // `setup_register_args` skips it too.
-                    ignored_arg_indices.push(i);
-                }
+                })
+            })
+            .collect();
+        let ret_type = insn.typ.unwrap_or(types.void_id);
+        let pos = insn.pos.unwrap_or(self.base.func_pos);
+        let layout = crate::abi::CallLayout::sysv_amd64(
+            &param_types,
+            ret_type,
+            false,
+            types,
+            &self.base.target,
+            pos,
+        );
+
+        let mut stack_arg_indices = Vec::new();
+        let mut stack_offsets = Vec::new();
+        for (i, loc) in layout.args.iter().enumerate() {
+            if let Some(off) = loc.stack_offset() {
+                stack_arg_indices.push(i);
+                stack_offsets.push(off);
             }
         }
 
-        // The call boundary is 16-byte aligned -- but an argument placed at an
-        // offset that assumes a stronger alignment only lands there if the
-        // *base* of the area is that aligned too. `place` already rounds each
-        // offset within the area; rounding the area's size to the same
-        // alignment is what keeps the base in step, given that the prologue
-        // has made `%rsp` a multiple of it (see `FrameBase::of`).
-        //
-        // Without this, gcc and c17 agreed on the offset of an
-        // `__attribute__((aligned (32)))` argument and disagreed on where the
-        // area began, so the callee read it sixteen bytes out.
-        let area_align = i64::from(Self::outgoing_area_align(insn, types));
-        let stack_bytes = (at + area_align - 1) & !(area_align - 1);
         let limit = crate::types::TypeTable::MAX_FRAME_BYTES;
-        let (stack_offsets, stack_bytes) = if stack_bytes <= limit {
-            (stack_offsets, stack_bytes)
+        let (stack_offsets, stack_bytes) = if layout.stack_bytes <= limit {
+            (stack_offsets, layout.stack_bytes)
         } else {
             crate::diag::error_args(
-                insn.pos.unwrap_or(self.base.func_pos),
+                pos,
                 "this call's stacked arguments need {0} bytes, past the {1} bytes \
                  a stack frame can address",
-                &[&stack_bytes.to_string(), &limit.to_string()],
+                &[&layout.stack_bytes.to_string(), &limit.to_string()],
             );
             (vec![0; stack_offsets.len()], 0)
         };
 
         CallArgInfo {
+            layout,
             stack_arg_indices,
-            ignored_arg_indices,
             stack_offsets,
             stack_bytes,
         }
-    }
-
-    /// The alignment the outgoing argument area must start on for this call.
-    ///
-    /// Never less than the 16-byte call boundary. An argument type whose
-    /// alignment exceeds that raises it, because `place` measures that
-    /// argument's offset from the area's base and the two only agree if the
-    /// base itself is aligned.
-    pub(super) fn outgoing_area_align(insn: &Instruction, types: &TypeTable) -> i32 {
-        insn.extra()
-            .arg_types
-            .iter()
-            .map(|t| crate::abi::slot_align(types.align(*t)))
-            .fold(16, i32::max)
     }
 
     /// Push stack arguments in reverse order (returns number of args pushed)
@@ -391,7 +213,7 @@ impl X86_64CodeGen {
         insn: &Instruction,
         info: &CallArgInfo,
         types: &TypeTable,
-    ) -> usize {
+    ) -> i64 {
         if info.stack_bytes == 0 {
             return 0;
         }
@@ -413,7 +235,7 @@ impl X86_64CodeGen {
             // kind, so `long double _Complex` would otherwise be mistaken for a
             // 16-byte scalar long double and only half of it copied.
             if let Some(bytes) = arg_type.and_then(|t| {
-                crate::arch::lir::memory_class_bytes(types, t)
+                memory_class_bytes(types, t)
                     .or_else(|| types.is_complex(t).then(|| types.byte_size(t)))
                     // A register-pair struct that ran out of registers goes on
                     // the stack *whole*. Without this it fell through to the
@@ -471,7 +293,7 @@ impl X86_64CodeGen {
                 });
             } else {
                 // Check if this is an __int128 arg (needs 16 bytes = 2 stack slots)
-                let is_int128 = arg_type.is_some_and(|t| types.is_plain_int128(t));
+                let is_int128 = arg_type.is_some_and(|t| types.kind(t) == TypeKind::Int128);
                 if is_int128 {
                     let arg_loc = self.get_location(arg).clone();
                     for (half, off) in [
@@ -498,6 +320,7 @@ impl X86_64CodeGen {
                 let arg_size =
                     arg_type.map_or(Bits::new(64), |t| types.value_bits(t).max(Bits::new(32)));
                 self.emit_move(arg, Reg::Rax, arg_size);
+                self.extend_narrow_int_reg(Reg::Rax, arg_type, types);
                 self.push_lir(X86Inst::Mov {
                     size: OperandSize::B64,
                     src: GpOperand::Reg(Reg::Rax),
@@ -515,86 +338,57 @@ impl X86_64CodeGen {
         // by `save_clobbered_arg_regs` and `setup_register_args` miss by the
         // size of the outgoing area, whenever the frame addresses locals
         // through %rsp.
-        info.stack_bytes as usize
+        info.stack_bytes
     }
 
-    /// Save argument registers that will be clobbered by earlier argument setup
+    /// Save argument registers that will be clobbered by earlier argument setup.
     pub(super) fn save_clobbered_arg_regs(
         &mut self,
         insn: &Instruction,
         info: &CallArgInfo,
-        types: &TypeTable,
+        _types: &TypeTable,
     ) -> HashMap<Reg, Reg> {
         let int_arg_regs = Reg::arg_regs();
         let scratch_regs = [Reg::R10, Reg::R11];
         let mut saved_arg_regs: HashMap<Reg, Reg> = HashMap::new();
         let mut scratch_idx = 0;
 
-        // Collect which argument registers we'll write to (in order)
-        let mut regs_to_write: Vec<Reg> = Vec::new();
-        let mut temp_int_idx = 0;
-        for i in 0..insn.src.len() {
-            if info.stack_arg_indices.contains(&i) || info.ignored_arg_indices.contains(&i) {
-                continue;
-            }
-            let arg_type = insn.extra().arg_types.get(i).copied();
-            let is_fp = if let Some(typ) = arg_type {
-                types.is_float(typ)
-            } else {
-                let arg_loc = self.get_location(insn.src[i]);
-                matches!(arg_loc, Loc::Xmm(_) | Loc::FImm(..))
-            };
-            let is_complex = arg_type.is_some_and(|t| types.is_complex_float(t));
-
-            if !is_fp && !is_complex {
-                if temp_int_idx < int_arg_regs.len() {
-                    regs_to_write.push(int_arg_regs[temp_int_idx]);
+        // Collect GP argument registers written in argument order from `CallLayout`.
+        let mut regs_to_write: Vec<(usize, Reg)> = Vec::new();
+        for (i, loc) in info.layout.args.iter().enumerate() {
+            for piece in loc.reg_pieces() {
+                if let crate::abi::ArgReg::Gp(r) = piece.reg {
+                    regs_to_write.push((i, int_arg_regs[r as usize]));
                 }
-                temp_int_idx += 1;
             }
         }
 
-        // Check which argument sources are in registers that will be clobbered
-        temp_int_idx = 0;
-        for i in 0..insn.src.len() {
-            if info.stack_arg_indices.contains(&i) || info.ignored_arg_indices.contains(&i) {
+        // Check which argument sources live in registers that an earlier argument
+        // will overwrite before this argument is read.
+        for (i, loc) in info.layout.args.iter().enumerate() {
+            if loc.reg_pieces().is_empty() {
                 continue;
             }
-            let arg = insn.src[i];
-            let arg_type = insn.extra().arg_types.get(i).copied();
-            let is_fp = if let Some(typ) = arg_type {
-                types.is_float(typ)
-            } else {
-                let arg_loc = self.get_location(arg);
-                matches!(arg_loc, Loc::Xmm(_) | Loc::FImm(..))
-            };
-            let is_complex = arg_type.is_some_and(|t| types.is_complex_float(t));
-
-            if !is_fp && !is_complex && temp_int_idx < int_arg_regs.len() {
-                let arg_loc = self.get_location(arg);
-                if let Loc::Reg(src_reg) = arg_loc {
-                    let my_dest_idx = temp_int_idx;
-                    for (write_idx, &write_reg) in regs_to_write.iter().enumerate() {
-                        if write_idx < my_dest_idx && write_reg == src_reg {
-                            saved_arg_regs.entry(src_reg).or_insert_with(|| {
-                                assert!(
-                                    scratch_idx < scratch_regs.len(),
-                                    "save_clobbered_arg_regs: exceeded available scratch registers"
-                                );
-                                let scratch = scratch_regs[scratch_idx];
-                                scratch_idx += 1;
-                                self.push_lir(X86Inst::Mov {
-                                    size: OperandSize::B64,
-                                    src: GpOperand::Reg(src_reg),
-                                    dst: GpOperand::Reg(scratch),
-                                });
-                                scratch
+            if let Loc::Reg(src_reg) = self.get_location(insn.src[i]) {
+                for &(write_arg_idx, write_reg) in &regs_to_write {
+                    if write_arg_idx < i && write_reg == src_reg {
+                        saved_arg_regs.entry(src_reg).or_insert_with(|| {
+                            assert!(
+                                scratch_idx < scratch_regs.len(),
+                                "save_clobbered_arg_regs: exceeded available scratch registers"
+                            );
+                            let scratch = scratch_regs[scratch_idx];
+                            scratch_idx += 1;
+                            self.push_lir(X86Inst::Mov {
+                                size: OperandSize::B64,
+                                src: GpOperand::Reg(src_reg),
+                                dst: GpOperand::Reg(scratch),
                             });
-                            break;
-                        }
+                            scratch
+                        });
+                        break;
                     }
                 }
-                temp_int_idx += 1;
             }
         }
 
@@ -602,17 +396,18 @@ impl X86_64CodeGen {
     }
 
     /// Load the `bytes` bytes at `[base + offset]` into `dst`, touching no
-    /// byte outside them.
-    ///
-    /// The System V psABI leaves the bits above a composite's value in its
-    /// register unspecified, so the only thing that has to be right is which
-    /// bytes are *read*. Reading a fixed eight ran past every object that is
-    /// not a multiple of eight -- six past a `_Complex char`, four past a
-    /// twelve-byte struct -- which is a fault when the object ends a page.
-    ///
-    /// The aarch64 back end does the same, through its own instructions; the
-    /// chunking both ask for is `ir::memexpand::block_chunks`.
-    fn load_object_bytes(&mut self, dst: Reg, base: Reg, offset: i64, bytes: ByteSize) {
+    /// byte outside them. `scratch` is used to assemble multi-chunk values and
+    /// must differ from `base` and `dst`.
+    fn load_object_bytes(
+        &mut self,
+        dst: Reg,
+        base: Reg,
+        offset: i64,
+        bytes: ByteSize,
+        scratch: Reg,
+    ) {
+        debug_assert_ne!(base, scratch);
+        debug_assert_ne!(dst, scratch);
         for (at, chunk) in crate::ir::memexpand::block_chunks(bytes) {
             let size = OperandSize::from_bits(chunk.bits());
             let mem = GpOperand::Mem(MemAddr::BaseOffset {
@@ -620,8 +415,8 @@ impl X86_64CodeGen {
                 offset: offset + at,
             });
             // The first piece lands in `dst`; the rest are shifted into it
-            // through R11, which no argument register is.
-            let into = if at == 0 { dst } else { Reg::R11 };
+            // through `scratch`, which is neither `base` nor an argument reg.
+            let into = if at == 0 { dst } else { scratch };
             match size {
                 OperandSize::B64 | OperandSize::B32 => self.push_lir(X86Inst::Mov {
                     size,
@@ -641,11 +436,11 @@ impl X86_64CodeGen {
                 self.push_lir(X86Inst::Shl {
                     size: OperandSize::B64,
                     count: ShiftCount::Imm((at * 8) as u8),
-                    dst: Reg::R11,
+                    dst: scratch,
                 });
                 self.push_lir(X86Inst::Or {
                     size: OperandSize::B64,
-                    src: GpOperand::Reg(Reg::R11),
+                    src: GpOperand::Reg(scratch),
                     dst,
                 });
             }
@@ -654,30 +449,46 @@ impl X86_64CodeGen {
 
     /// The register holding a struct argument's *address*.
     ///
-    /// The argument pseudo carries a pointer (from `symaddr`), not the struct's
-    /// bytes, so a spilled one is loaded with `mov`: `lea` would give the
-    /// address of the slot holding the pointer, which is a pointer to a
-    /// pointer and reads as garbage.
-    fn struct_arg_base(&mut self, arg: PseudoId) -> Reg {
+    /// Consults `saved_arg_regs` when the pointer arrived in a register that
+    /// an earlier argument overwrote, and loads spilled pointers into `Rax`
+    /// (never `R10`/`R11`, which hold `saved_arg_regs` and `load_object_bytes`
+    /// shift temporaries).
+    fn struct_arg_base(&mut self, arg: PseudoId, saved_arg_regs: &HashMap<Reg, Reg>) -> Reg {
         match self.get_location(arg) {
-            Loc::Reg(r) => r,
+            Loc::Reg(r) => saved_arg_regs.get(&r).copied().unwrap_or(r),
             Loc::Stack(offset) => {
                 let addr = self.stack_mem(offset);
                 self.push_lir(X86Inst::Mov {
                     size: OperandSize::B64,
                     src: GpOperand::Mem(addr),
-                    dst: GpOperand::Reg(Reg::R11),
+                    dst: GpOperand::Reg(Reg::Rax),
                 });
-                Reg::R11
+                Reg::Rax
             }
             _ => {
-                self.emit_move(arg, Reg::R11, Bits::new(64));
-                Reg::R11
+                self.emit_move(arg, Reg::Rax, Bits::new(64));
+                Reg::Rax
             }
         }
     }
 
-    /// Set up register arguments (returns number of FP args for variadic AL)
+    /// Pick a scratch register (`R11` or `R10`) not occupied by `saved_arg_regs`
+    /// or `base`. Returns `(scratch, needs_push_pop)` when both `R10` and `R11`
+    /// are occupied.
+    fn pick_load_scratch(base: Reg, saved_arg_regs: &HashMap<Reg, Reg>) -> (Reg, bool) {
+        for cand in [Reg::R11, Reg::R10] {
+            if cand != base && !saved_arg_regs.values().any(|&s| s == cand) {
+                return (cand, false);
+            }
+        }
+        // Both R10 and R11 hold saved argument registers; pick whichever is not `base`
+        // and preserve it across the load with push/pop (safe because `base` != `Rsp`).
+        let cand = if base == Reg::R11 { Reg::R10 } else { Reg::R11 };
+        (cand, true)
+    }
+
+    /// Set up register arguments directly from [`CallLayout`] and return the
+    /// number of XMM registers used (for variadic/unprototyped `%al`).
     pub(super) fn setup_register_args(
         &mut self,
         insn: &Instruction,
@@ -685,237 +496,156 @@ impl X86_64CodeGen {
         saved_arg_regs: &HashMap<Reg, Reg>,
         types: &TypeTable,
     ) -> usize {
+        use crate::abi::{ArgLoc, ArgReg};
+
         let int_arg_regs = Reg::arg_regs();
         let fp_arg_regs = XmmReg::arg_regs();
-        let mut int_arg_idx = 0;
-        let mut fp_arg_idx = 0;
 
-        for i in 0..insn.src.len() {
-            if info.stack_arg_indices.contains(&i) || info.ignored_arg_indices.contains(&i) {
+        for (i, loc) in info.layout.args.iter().enumerate() {
+            let ArgLoc::Regs { pieces, .. } = loc else {
                 continue;
-            }
+            };
             let arg = insn.src[i];
             let arg_type = insn.extra().arg_types.get(i).copied();
-            let is_complex = arg_type.is_some_and(|t| types.is_complex_float(t));
-            let is_fp = if let Some(typ) = arg_type {
-                types.is_float(typ)
-            } else {
-                let arg_loc = self.get_location(arg);
-                matches!(arg_loc, Loc::Xmm(_) | Loc::FImm(..))
-            };
-
-            // Get actual arg size without clamping - emit_move handles sub-32-bit properly
-            // This is needed for Float16 (16-bit) to get correct zero-extension
             let arg_size = arg_type.map_or(Bits::new(64), |t| types.value_bits(t));
+            let is_complex = arg_type.is_some_and(|t| types.is_complex_float(t));
+            let is_complex_int = arg_type.is_some_and(|t| types.is_complex_integer(t));
+            let is_wide_agg = arg_type.is_some_and(|t| {
+                !types.is_complex(t)
+                    && matches!(types.kind(t), TypeKind::Struct | TypeKind::Union)
+                    && types.byte_size(t) > ByteSize::new(8)
+            });
 
             if is_complex {
-                // §3.2.3, by base type:
-                //   long double _Complex -> COMPLEX_X87, passed in memory.
-                //     Already in `stack_arg_indices`, so there is nothing to
-                //     put in a register — and nothing *can* be: an x87 value
-                //     has no XMM form, which is what produced `movt %xmm0`.
-                //   float _Complex       -> one eightbyte, both halves packed
-                //                           into a single XMM.
-                //   double _Complex      -> two eightbytes, XMM(n) and XMM(n+1).
-                let base = types.complex_base(arg_type.unwrap());
-                if types.kind(base) == TypeKind::LongDouble {
-                    continue;
+                let r0 = match pieces[0].reg {
+                    ArgReg::Fp(r) => fp_arg_regs[r as usize],
+                    ArgReg::Gp(_) => unreachable!("complex float uses XMM registers"),
+                };
+                let r1 = pieces
+                    .get(1)
+                    .map(|p| match p.reg {
+                        ArgReg::Fp(r) => fp_arg_regs[r as usize],
+                        ArgReg::Gp(_) => unreachable!("complex float uses XMM registers"),
+                    })
+                    .unwrap_or(r0);
+                self.setup_complex_arg(arg, arg_type, r0, r1, saved_arg_regs, types);
+            } else if is_complex_int || is_wide_agg {
+                let mut base = self.struct_arg_base(arg, saved_arg_regs);
+                // If loading an earlier GP piece would overwrite `base` before
+                // a subsequent piece reads `[base + off]`, stash `base` in `Rax`.
+                if pieces.len() > 1
+                    && pieces
+                        .iter()
+                        .any(|p| matches!(p.reg, ArgReg::Gp(r) if int_arg_regs[r as usize] == base))
+                {
+                    self.push_lir(X86Inst::Mov {
+                        size: OperandSize::B64,
+                        src: GpOperand::Reg(base),
+                        dst: GpOperand::Reg(Reg::Rax),
+                    });
+                    base = Reg::Rax;
                 }
-                let packed = types.value_bits(arg_type.unwrap()) <= Bits::new(64);
-                self.setup_complex_arg(
-                    arg,
-                    arg_type,
-                    fp_arg_regs[fp_arg_idx],
-                    // Only read for the two-register form.
-                    fp_arg_regs[(fp_arg_idx + 1).min(fp_arg_regs.len() - 1)],
-                    types,
-                );
-                fp_arg_idx += if packed { 1 } else { 2 };
-            } else if let Some(classes) = arg_type
-                .filter(|t| types.is_complex_integer(*t))
-                .and_then(|t| crate::abi::struct_param_classes(t, types))
-            {
-                // A GNU complex integer: one general register per eightbyte,
-                // loaded from the value's address. The generic integer arm
-                // below would have handed the callee the *pointer*, because a
-                // complex arg pseudo always holds an address and that arm
-                // moves the pseudo itself.
-                let base = self.struct_arg_base(arg);
-                let bytes = arg_type.map_or(ByteSize::ZERO, |t| types.byte_size(t));
-                for i in 0..classes.len() {
-                    // Only what this eightbyte holds: `_Complex char` is two
-                    // bytes, not eight.
-                    let take = eightbyte_bytes(bytes, ByteSize::from_usize(i * 8));
-                    self.load_object_bytes(int_arg_regs[int_arg_idx], base, (i * 8) as i64, take);
-                    int_arg_idx += 1;
-                }
-            } else if is_fp {
-                let fp_size = arg_type.map_or(Bits::new(64), |t| types.value_bits(t));
-                // The *type* decides the register format: x87 extended and
-                // binary128 are both 128 bits wide here, and only the type
-                // tells them apart.
-                let fp_fmt = self.fp_format(arg_type, fp_size, types);
-                // Long double uses x87 and is passed on stack, not in XMM registers
-                // Skip it here - it's handled by push_stack_args
-                let is_longdouble = arg_type.is_some_and(|t| types.kind(t) == TypeKind::LongDouble);
-                if is_longdouble {
-                    continue;
-                }
-                self.emit_fp_move(arg, fp_arg_regs[fp_arg_idx], fp_fmt);
-                fp_arg_idx += 1;
-            } else if arg_type.is_some_and(|t| {
-                // Eight bytes or fewer, and its single eightbyte is SSE: the
-                // argument pseudo holds the *value* at this size, not an
-                // address, so it moves straight into an XMM register the way a
-                // floating scalar does.
-                types.byte_size(t) <= ByteSize::new(8)
-                    && crate::abi::sse_struct_regs(t, types).is_some()
-            }) {
-                if fp_arg_idx < fp_arg_regs.len() {
-                    let size_bits = arg_type.map_or(Bits::new(64), |t| types.value_bits(t));
-                    let fmt = FpSize::for_sse_aggregate(size_bits);
-                    let dst = fp_arg_regs[fp_arg_idx];
-                    self.emit_fp_move(arg, dst, fmt);
-                    fp_arg_idx += 1;
-                }
-            } else if arg_type.is_some_and(|t| {
-                let k = types.kind(t);
-                (k == TypeKind::Struct || k == TypeKind::Union)
-                    && types.byte_size(t) > ByteSize::new(8)
-                    && types.byte_size(t) <= ByteSize::new(16)
-            }) {
-                // Medium struct (9-16 bytes, e.g., {double, double}):
-                // Load two 8-byte fields into register pairs per ABI classification.
-                // The arg pseudo holds the struct's address.
-                let abi = crate::abi::SysVAmd64Abi;
-                let arg_class = abi.classify_param(arg_type.unwrap(), types);
-                if let crate::abi::ArgClass::Direct { ref classes, .. } = arg_class {
-                    if !classes.is_empty()
-                        && classes.iter().all(|c| *c == crate::abi::RegClass::Sse)
-                    {
-                        // Two SSE registers: load two 8-byte doubles from struct address.
-                        // The arg pseudo holds a pointer (from symaddr), not struct bytes.
-                        // For Loc::Stack, MOV loads the pointer; LEA would give the
-                        // address of the stack slot itself (pointer-to-pointer → garbage).
-                        let arg_loc = self.get_location(arg);
-                        let base = match arg_loc {
-                            Loc::Reg(r) => r,
-                            Loc::Stack(offset) => {
-                                self.push_lir(X86Inst::Mov {
-                                    size: OperandSize::B64,
-                                    src: GpOperand::Mem(self.stack_mem(offset)),
-                                    dst: GpOperand::Reg(Reg::R11),
-                                });
-                                Reg::R11
-                            }
-                            _ => {
-                                self.emit_move(arg, Reg::R11, Bits::new(64));
-                                Reg::R11
-                            }
-                        };
-                        // Two doubles are one register each. A lone binary128
-                        // is SSE+SSEUP: one register carrying all sixteen bytes,
-                        // so loading two eight-byte halves into two registers
-                        // would hand a gcc-compiled callee only the first.
-                        if classes.len() == 1 {
-                            self.push_lir(X86Inst::MovFp {
-                                size: FpSize::for_sse_aggregate(
-                                    arg_type.map_or(Bits::new(64), |t| types.value_bits(t)),
-                                ),
-                                src: XmmOperand::Mem(MemAddr::BaseOffset { base, offset: 0 }),
-                                dst: XmmOperand::Reg(fp_arg_regs[fp_arg_idx]),
-                            });
-                        } else {
-                            self.push_lir(X86Inst::MovFp {
-                                size: FpSize::Double,
-                                src: XmmOperand::Mem(MemAddr::BaseOffset { base, offset: 0 }),
-                                dst: XmmOperand::Reg(fp_arg_regs[fp_arg_idx]),
-                            });
-                            self.push_lir(X86Inst::MovFp {
-                                size: FpSize::Double,
-                                src: XmmOperand::Mem(MemAddr::BaseOffset { base, offset: 8 }),
-                                dst: XmmOperand::Reg(fp_arg_regs[fp_arg_idx + 1]),
-                            });
-                        }
-                        fp_arg_idx += classes.len();
-                    } else if classes.iter().all(|c| *c == crate::abi::RegClass::Integer)
-                        && classes.len() == 2
-                    {
-                        // Two integer registers
-                        let arg_loc = self.get_location(arg);
-                        let addr = match arg_loc {
-                            Loc::Reg(r) => r,
-                            _ => {
-                                self.emit_move(arg, Reg::R10, Bits::new(64));
-                                Reg::R10
-                            }
-                        };
-                        // Two registers, but not always sixteen bytes: a
-                        // twelve-byte composite fills the first and four
-                        // bytes of the second.
-                        let bytes = arg_type.map_or(ByteSize::new(16), |t| types.byte_size(t));
-                        let (low, high) = (ByteSize::ZERO, ByteSize::new(8));
-                        let first = eightbyte_bytes(bytes, low);
-                        self.load_object_bytes(int_arg_regs[int_arg_idx], addr, 0, first);
-                        let second = eightbyte_bytes(bytes, high);
-                        self.load_object_bytes(int_arg_regs[int_arg_idx + 1], addr, 8, second);
-                        int_arg_idx += 2;
-                    } else {
-                        // Mixed: one eightbyte to a general register and one to
-                        // an SSE register, in the order the class vector gives.
-                        // Falling through to a single integer register handed
-                        // the callee a pointer's worth of one half.
-                        let base = self.struct_arg_base(arg);
-                        for (i, class) in classes.iter().enumerate() {
-                            let addr = MemAddr::BaseOffset {
-                                base,
-                                offset: (i * 8) as i64,
-                            };
-                            if *class == crate::abi::RegClass::Sse {
+                for piece in pieces {
+                    let off = i64::from(piece.byte_offset);
+                    let bytes = ByteSize::new(u64::from(piece.bytes));
+                    match piece.reg {
+                        ArgReg::Fp(r) => {
+                            if let Some(fmt) = FpFormat::exact_sse_store(bytes) {
                                 self.push_lir(X86Inst::MovFp {
-                                    size: FpSize::Double,
-                                    src: XmmOperand::Mem(addr),
-                                    dst: XmmOperand::Reg(fp_arg_regs[fp_arg_idx]),
+                                    size: fmt,
+                                    src: XmmOperand::Mem(MemAddr::BaseOffset { base, offset: off }),
+                                    dst: XmmOperand::Reg(fp_arg_regs[r as usize]),
                                 });
-                                fp_arg_idx += 1;
                             } else {
-                                self.push_lir(X86Inst::Mov {
+                                // Non-power-of-two SSE piece (e.g. 6 bytes = float + _Float16):
+                                // assemble exact bytes in a GP temp and move into XMM.
+                                let (tmp, save_tmp) = Self::pick_load_scratch(base, saved_arg_regs);
+                                let other = if tmp == Reg::R11 { Reg::R10 } else { Reg::R11 };
+                                let save_other =
+                                    other == base || saved_arg_regs.values().any(|&s| s == other);
+                                if save_tmp {
+                                    self.push_saved(tmp);
+                                }
+                                if save_other {
+                                    self.push_saved(other);
+                                }
+                                // If `base` was `other`, move it to `Rax` so `other` is free.
+                                let load_base = if base == other {
+                                    self.push_lir(X86Inst::Mov {
+                                        size: OperandSize::B64,
+                                        src: GpOperand::Reg(base),
+                                        dst: GpOperand::Reg(Reg::Rax),
+                                    });
+                                    Reg::Rax
+                                } else {
+                                    base
+                                };
+                                self.load_object_bytes(tmp, load_base, off, bytes, other);
+                                self.push_lir(X86Inst::MovGpXmm {
                                     size: OperandSize::B64,
-                                    src: GpOperand::Mem(addr),
-                                    dst: GpOperand::Reg(int_arg_regs[int_arg_idx]),
+                                    src: tmp,
+                                    dst: fp_arg_regs[r as usize],
                                 });
-                                int_arg_idx += 1;
+                                if save_other {
+                                    self.pop_saved(other);
+                                }
+                                if save_tmp {
+                                    self.pop_saved(tmp);
+                                }
+                            }
+                        }
+                        ArgReg::Gp(r) => {
+                            let dst = int_arg_regs[r as usize];
+                            let (scratch, save_scratch) =
+                                Self::pick_load_scratch(base, saved_arg_regs);
+                            if save_scratch {
+                                self.push_saved(scratch);
+                            }
+                            self.load_object_bytes(dst, base, off, bytes, scratch);
+                            if save_scratch {
+                                self.pop_saved(scratch);
                             }
                         }
                     }
-                } else {
-                    // Indirect — shouldn't happen for medium structs but handle anyway
-                    self.setup_int_arg(arg, arg_size, int_arg_regs[int_arg_idx], saved_arg_regs);
-                    int_arg_idx += 1;
                 }
-            } else if arg_type.is_some_and(|t| types.is_plain_int128(t)) {
-                // __int128 argument: load lo and hi halves into two consecutive GP registers
-                if int_arg_idx + 1 < int_arg_regs.len() {
-                    let arg_loc = self.get_location(arg).clone();
-                    self.push_lir(X86Inst::Mov {
-                        size: OperandSize::B64,
-                        src: GpOperand::Mem(self.int128_lo_mem_loc(&arg_loc)),
-                        dst: GpOperand::Reg(int_arg_regs[int_arg_idx]),
-                    });
-                    self.push_lir(X86Inst::Mov {
-                        size: OperandSize::B64,
-                        src: GpOperand::Mem(self.int128_hi_mem_loc(&arg_loc)),
-                        dst: GpOperand::Reg(int_arg_regs[int_arg_idx + 1]),
-                    });
+            } else if arg_type.is_some_and(|t| types.kind(t) == TypeKind::Int128) {
+                if let (Some(p0), Some(p1)) = (pieces.first(), pieces.get(1)) {
+                    if let (ArgReg::Gp(r0), ArgReg::Gp(r1)) = (p0.reg, p1.reg) {
+                        let arg_loc = self.get_location(arg).clone();
+                        self.push_lir(X86Inst::Mov {
+                            size: OperandSize::B64,
+                            src: GpOperand::Mem(self.int128_lo_mem_loc(&arg_loc)),
+                            dst: GpOperand::Reg(int_arg_regs[r0 as usize]),
+                        });
+                        self.push_lir(X86Inst::Mov {
+                            size: OperandSize::B64,
+                            src: GpOperand::Mem(self.int128_hi_mem_loc(&arg_loc)),
+                            dst: GpOperand::Reg(int_arg_regs[r1 as usize]),
+                        });
+                    }
                 }
-                int_arg_idx += 2;
-            } else {
-                self.setup_int_arg(arg, arg_size, int_arg_regs[int_arg_idx], saved_arg_regs);
-                int_arg_idx += 1;
+            } else if let Some(first_piece) = pieces.first() {
+                match first_piece.reg {
+                    ArgReg::Fp(r) => {
+                        let dst = fp_arg_regs[r as usize];
+                        let is_scalar_fp = arg_type.is_none_or(|t| types.is_float(t));
+                        let fmt = if is_scalar_fp {
+                            self.fp_format(arg_type, arg_size, types)
+                        } else {
+                            FpFormat::for_sse_aggregate(arg_size)
+                        };
+                        self.emit_fp_move(arg, dst, fmt);
+                    }
+                    ArgReg::Gp(r) => {
+                        let dest_reg = int_arg_regs[r as usize];
+                        self.setup_int_arg(arg, arg_size, dest_reg, saved_arg_regs);
+                        self.extend_narrow_int_reg(dest_reg, arg_type, types);
+                    }
+                }
             }
         }
 
-        fp_arg_idx
+        info.layout.fp_used as usize
     }
 
     /// Set up a complex number argument (real + imaginary in two XMM registers)
@@ -925,45 +655,36 @@ impl X86_64CodeGen {
         arg_type: Option<crate::types::TypeId>,
         real_reg: XmmReg,
         imag_reg: XmmReg,
+        saved_arg_regs: &HashMap<Reg, Reg>,
         types: &TypeTable,
     ) {
         let arg_loc = self.get_location(arg);
         let complex_ty = arg_type.unwrap();
         let (fp_size, imag_offset) = complex_fp_info(types, &self.base.target, complex_ty);
 
-        // `float _Complex` is a single eightbyte: both floats live in the low
-        // 64 bits of one XMM. Loading the halves into two registers left the
-        // imaginary part somewhere the callee never looks — `cimagf` read 0
-        // while `crealf` happened to be right, a silent wrong answer. One
-        // 64-bit move carries the whole value, mirroring what the *return*
-        // path has always done.
         let packed = types.value_bits(complex_ty) <= Bits::new(64);
-        let load_size = if packed { FpSize::Double } else { fp_size };
+        let load_size = if packed { FpFormat::Binary64 } else { fp_size };
 
         match arg_loc {
             Loc::Stack(offset) => {
-                // A symbol's slot *is* the complex value; a temp's slot holds
-                // a pointer to it. A call returning complex yields the former
-                // (`__cret_N`), so unconditionally loading the slot as a
-                // pointer read the value's bytes as an address — `f(g())`
-                // faulted in the callee.
+                // Use `Rax` (never `R10`/`R11`, which may hold `saved_arg_regs`).
                 let is_symbol = self.pseudos.is_sym(arg);
                 if is_symbol {
                     self.push_lir(X86Inst::Lea {
-                        dst: Reg::R11,
+                        dst: Reg::Rax,
                         addr: self.stack_mem(offset),
                     });
                 } else {
                     self.push_lir(X86Inst::Mov {
                         size: OperandSize::B64,
                         src: GpOperand::Mem(self.stack_mem(offset)),
-                        dst: GpOperand::Reg(Reg::R11),
+                        dst: GpOperand::Reg(Reg::Rax),
                     });
                 }
                 self.push_lir(X86Inst::MovFp {
                     size: load_size,
                     src: XmmOperand::Mem(MemAddr::BaseOffset {
-                        base: Reg::R11,
+                        base: Reg::Rax,
                         offset: 0,
                     }),
                     dst: XmmOperand::Reg(real_reg),
@@ -972,7 +693,7 @@ impl X86_64CodeGen {
                     self.push_lir(X86Inst::MovFp {
                         size: fp_size,
                         src: XmmOperand::Mem(MemAddr::BaseOffset {
-                            base: Reg::R11,
+                            base: Reg::Rax,
                             offset: imag_offset,
                         }),
                         dst: XmmOperand::Reg(imag_reg),
@@ -980,16 +701,17 @@ impl X86_64CodeGen {
                 }
             }
             Loc::Reg(r) => {
+                let base = saved_arg_regs.get(&r).copied().unwrap_or(r);
                 self.push_lir(X86Inst::MovFp {
                     size: load_size,
-                    src: XmmOperand::Mem(MemAddr::BaseOffset { base: r, offset: 0 }),
+                    src: XmmOperand::Mem(MemAddr::BaseOffset { base, offset: 0 }),
                     dst: XmmOperand::Reg(real_reg),
                 });
                 if !packed {
                     self.push_lir(X86Inst::MovFp {
                         size: fp_size,
                         src: XmmOperand::Mem(MemAddr::BaseOffset {
-                            base: r,
+                            base,
                             offset: imag_offset,
                         }),
                         dst: XmmOperand::Reg(imag_reg),
@@ -1022,11 +744,17 @@ impl X86_64CodeGen {
         self.emit_move(arg, dest_reg, arg_size);
     }
 
-    /// Extend a narrow (<32-bit) scalar integer return value in `%eax` to 32
-    /// bits according to its C type's signedness. The System V psABI leaves
-    /// bits above the return type's width undefined in `%eax` (X86-1).
-    fn extend_narrow_return_rax(&mut self, insn: &Instruction, types: &TypeTable) {
-        let Some(ty) = insn.typ else {
+    /// Extend a narrow (<32-bit) scalar integer in `reg` to 32 bits according
+    /// to its C type's signedness. Used at ABI boundaries (call arguments,
+    /// return values, and call results) so producers such as narrow `++`/`--`,
+    /// 128-bit truncation, or foreign callees never leave dirty upper bits.
+    pub(super) fn extend_narrow_int_reg(
+        &mut self,
+        reg: Reg,
+        ty: Option<crate::types::TypeId>,
+        types: &TypeTable,
+    ) {
+        let Some(ty) = ty else {
             return;
         };
         if matches!(types.kind(ty), TypeKind::Struct | TypeKind::Union)
@@ -1049,17 +777,23 @@ impl X86_64CodeGen {
             X86Inst::Movsx {
                 src_size,
                 dst_size: OperandSize::B32,
-                src: GpOperand::Reg(Reg::Rax),
-                dst: Reg::Rax,
+                src: GpOperand::Reg(reg),
+                dst: reg,
             }
         } else {
             X86Inst::Movzx {
                 src_size,
                 dst_size: OperandSize::B32,
-                src: GpOperand::Reg(Reg::Rax),
-                dst: Reg::Rax,
+                src: GpOperand::Reg(reg),
+                dst: reg,
             }
         });
+    }
+
+    /// Extend a narrow (<32-bit) scalar integer return value in `%eax` to 32
+    /// bits according to its C type's signedness.
+    fn extend_narrow_return_rax(&mut self, insn: &Instruction, types: &TypeTable) {
+        self.extend_narrow_int_reg(Reg::Rax, insn.typ, types);
     }
 
     /// Handle call return value using ABI classification.
@@ -1100,8 +834,7 @@ impl X86_64CodeGen {
                 // Check for complex return (two SSE registers)
                 if classes.len() == 2 && classes.iter().all(|c| *c == RegClass::Sse) {
                     let is_complex_result = insn.typ.is_some_and(|t| {
-                        types.is_complex_float(t)
-                            && crate::arch::lir::complex_sse_regs(types, t) > 0
+                        types.is_complex_float(t) && complex_sse_regs(types, t) > 0
                     });
                     if is_complex_result {
                         self.handle_complex_return(insn, &dst_loc, types);
@@ -1114,10 +847,10 @@ impl X86_64CodeGen {
                 // A whole `__int128` in XMM0, as an `ms_abi` callee returns
                 // one: into the sixteen bytes of its slot.
                 if classes.as_slice() == [RegClass::Sse]
-                    && insn.typ.is_some_and(|t| types.is_plain_int128(t))
+                    && insn.typ.is_some_and(|t| types.kind(t) == TypeKind::Int128)
                 {
                     self.push_lir(X86Inst::MovFp {
-                        size: FpSize::Quad,
+                        size: FpFormat::Binary128,
                         src: XmmOperand::Reg(XmmReg::Xmm0),
                         dst: XmmOperand::Mem(self.int128_lo_mem_loc(&dst_loc)),
                     });
@@ -1132,7 +865,7 @@ impl X86_64CodeGen {
                     let fmt = if insn.typ.is_some_and(|t| {
                         matches!(types.kind(t), TypeKind::Struct | TypeKind::Union)
                     }) {
-                        FpSize::for_sse_aggregate(*size_bits)
+                        FpFormat::for_sse_aggregate(*size_bits)
                     } else {
                         ret_fmt
                     };
@@ -1141,7 +874,7 @@ impl X86_64CodeGen {
                 }
                 // Integer return: foreign callees (psABI 3.2.3) leave upper
                 // bits of %eax unspecified for sub-32-bit scalar integers, so
-                // normalize to 32 bits by the C return type's signedness (X86-1).
+                // normalize to 32 bits by the C return type's signedness.
                 self.extend_narrow_return_rax(insn, types);
                 self.emit_move_to_loc(Reg::Rax, &dst_loc, ret_size);
             }
@@ -1156,8 +889,7 @@ impl X86_64CodeGen {
                 // Complex types are similar - return in XMM0, XMM1
                 if *count == 2 {
                     let is_complex_result = insn.typ.is_some_and(|t| {
-                        types.is_complex_float(t)
-                            && crate::arch::lir::complex_sse_regs(types, t) > 0
+                        types.is_complex_float(t) && complex_sse_regs(types, t) > 0
                     });
                     if is_complex_result {
                         self.handle_complex_return(insn, &dst_loc, types);
@@ -1180,18 +912,18 @@ impl X86_64CodeGen {
                 self.emit_fp_move_from_xmm(
                     XmmReg::Xmm0,
                     &dst_loc,
-                    FpSize::from_bits(Bits::new(size_bits), &self.base.target),
+                    FpFormat::from_bits(Bits::new(size_bits), &self.base.target),
                 );
             }
             ArgClass::Extend { .. } => {
-                // Normalize narrow integer return value in RAX (X86-1).
+                // Normalize narrow integer return value in RAX.
                 self.extend_narrow_return_rax(insn, types);
                 self.emit_move_to_loc(Reg::Rax, &dst_loc, ret_size);
             }
             ArgClass::X87 { .. } => {
-                let is_complex_x87 = insn.typ.is_some_and(|t| {
-                    types.is_complex_float(t) && crate::arch::lir::complex_sse_regs(types, t) == 0
-                });
+                let is_complex_x87 = insn
+                    .typ
+                    .is_some_and(|t| types.is_complex_float(t) && complex_sse_regs(types, t) == 0);
                 if is_complex_x87 {
                     // COMPLEX_X87: st(0) holds the real part and st(1) the
                     // imaginary one. `fstpt` pops, so storing st(0) brings the
@@ -1275,14 +1007,14 @@ impl X86_64CodeGen {
 
         // float _Complex: packed in XMM0 (8 bytes total)
         // double _Complex: XMM0 (real) + XMM1 (imag)
-        let is_float_complex = fp_size == FpSize::Single;
+        let is_float_complex = fp_size == FpFormat::Binary32;
 
         match dst_loc {
             Loc::Stack(offset) => {
                 if is_float_complex {
                     // Store entire 64-bit value from XMM0 (packed real + imag)
                     self.push_lir(X86Inst::MovFp {
-                        size: FpSize::Double, // 64-bit movq
+                        size: FpFormat::Binary64, // 64-bit movq
                         src: XmmOperand::Reg(XmmReg::Xmm0),
                         dst: XmmOperand::Mem(self.stack_mem(*offset)),
                     });
@@ -1304,7 +1036,7 @@ impl X86_64CodeGen {
                 if is_float_complex {
                     // Store entire 64-bit value from XMM0 (packed real + imag)
                     self.push_lir(X86Inst::MovFp {
-                        size: FpSize::Double, // 64-bit movq
+                        size: FpFormat::Binary64, // 64-bit movq
                         src: XmmOperand::Reg(XmmReg::Xmm0),
                         dst: XmmOperand::Mem(MemAddr::BaseOffset {
                             base: *r,
@@ -1353,7 +1085,7 @@ impl X86_64CodeGen {
                                 XmmReg::Xmm1
                             };
                             self.push_lir(X86Inst::MovFp {
-                                size: FpSize::Double,
+                                size: FpFormat::Binary64,
                                 src: XmmOperand::Reg(xmm),
                                 dst: XmmOperand::Mem(self.stack_field(*offset, mem_offset)),
                             });
@@ -1385,7 +1117,7 @@ impl X86_64CodeGen {
                                 XmmReg::Xmm1
                             };
                             self.push_lir(X86Inst::MovFp {
-                                size: FpSize::Double,
+                                size: FpFormat::Binary64,
                                 src: XmmOperand::Reg(xmm),
                                 dst: XmmOperand::Mem(MemAddr::BaseOffset {
                                     base: *r,
@@ -1419,19 +1151,19 @@ impl X86_64CodeGen {
         match dst_loc {
             Loc::Stack(offset) => {
                 self.push_lir(X86Inst::MovFp {
-                    size: FpSize::Double,
+                    size: FpFormat::Binary64,
                     src: XmmOperand::Reg(XmmReg::Xmm0),
                     dst: XmmOperand::Mem(self.stack_mem(*offset)),
                 });
                 self.push_lir(X86Inst::MovFp {
-                    size: FpSize::Double,
+                    size: FpFormat::Binary64,
                     src: XmmOperand::Reg(XmmReg::Xmm1),
                     dst: XmmOperand::Mem(self.stack_field(*offset, 8)),
                 });
             }
             Loc::Reg(r) => {
                 self.push_lir(X86Inst::MovFp {
-                    size: FpSize::Double,
+                    size: FpFormat::Binary64,
                     src: XmmOperand::Reg(XmmReg::Xmm0),
                     dst: XmmOperand::Mem(MemAddr::BaseOffset {
                         base: *r,
@@ -1439,7 +1171,7 @@ impl X86_64CodeGen {
                     }),
                 });
                 self.push_lir(X86Inst::MovFp {
-                    size: FpSize::Double,
+                    size: FpFormat::Binary64,
                     src: XmmOperand::Reg(XmmReg::Xmm1),
                     dst: XmmOperand::Mem(MemAddr::BaseOffset {
                         base: *r,
@@ -1458,34 +1190,34 @@ impl X86_64CodeGen {
         &mut self,
         insn: &Instruction,
         func_name: &str,
-        args_size: usize,
+        args_size: i64,
     ) {
         let site = self
             .base
-            .eh_call_begin(insn, CallArgsArea::Fixed(args_size as i64));
+            .eh_call_begin(insn, CallArgsArea::Fixed(args_size));
         if insn.extra().indirect_target.is_some() {
             // A callee whose type is `nocf_check` has no `endbr64` to land on.
-            if self.base.landing_pads.active() && insn.extra().nocf_check_call {
-                self.push_lir(X86Inst::NotrackCall { reg: Reg::R11 });
-            } else {
-                self.push_lir(X86Inst::Call {
-                    target: CallTarget::Indirect(Reg::R11),
-                });
-            }
+            let notrack = self.base.branch_targets.active() && insn.extra().nocf_check_call;
+            self.push_lir(X86Inst::CallIndirect {
+                reg: Reg::R11,
+                via: self.current_indirect_branch,
+                notrack,
+            });
             self.base.eh_call_end(site);
         } else {
-            let sym = Symbol::global(func_name.to_string());
+            let sym = self.base.global_sym(func_name.to_string());
             if self.base.calls_through_got(func_name) {
-                self.push_lir(X86Inst::CallGot { sym });
-            } else {
-                self.push_lir(X86Inst::Call {
-                    target: CallTarget::Direct(sym),
+                self.push_lir(X86Inst::CallGot {
+                    sym,
+                    via: self.current_indirect_branch,
                 });
+            } else {
+                self.push_lir(X86Inst::Call { target: sym });
             }
             // The second return of a function that returns twice comes by
             // an indirect jump, so under branch protection it lands on
             // `endbr64`, which gcc keeps inside the call's call-site entry.
-            if self.base.landing_pads.active() && insn.returns_twice() {
+            if self.base.branch_targets.active() && insn.returns_twice() {
                 self.push_lir(X86Inst::Endbr64);
             }
             self.base.eh_call_end(site);
@@ -1493,14 +1225,14 @@ impl X86_64CodeGen {
     }
 
     /// Clean up stack after call
-    pub(super) fn cleanup_call_stack(&mut self, stack_cleanup: usize) {
+    pub(super) fn cleanup_call_stack(&mut self, stack_cleanup: i64) {
         if stack_cleanup > 0 {
             self.push_lir(X86Inst::Add {
                 size: OperandSize::B64,
-                src: GpOperand::Imm(stack_cleanup as i64),
+                src: GpOperand::Imm(stack_cleanup),
                 dst: Reg::Rsp,
             });
-            self.base.sp_raised(stack_cleanup as i64);
+            self.base.sp_raised(stack_cleanup);
         }
     }
 

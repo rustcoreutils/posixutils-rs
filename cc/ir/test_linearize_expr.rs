@@ -20,7 +20,7 @@ use crate::parse::ast::{
 };
 use crate::strings::StringTable;
 use crate::target::{Arch, Os, Target};
-use crate::types::{CompositeType, MemberAlign, StructMember, Type, TypeTable};
+use crate::types::{MemberAlign, RecordDef, StructMember, Type, TypeTable};
 use crate::units::Bits;
 use crate::units::ByteSize;
 
@@ -56,7 +56,7 @@ fn test_unary_logical_not() {
         body: Stmt::Return(Some(not_expr)),
         pos: test_pos(),
         is_static: false,
-        storage_class: TypeModifiers::empty(),
+        storage_class: crate::types::StorageClass::empty(),
         calling_conv: crate::abi::CallingConv::default(),
         param_style: ParamStyle::Prototype,
     };
@@ -105,7 +105,7 @@ fn test_unary_bitwise_not() {
         body: Stmt::Return(Some(not_expr)),
         pos: test_pos(),
         is_static: false,
-        storage_class: TypeModifiers::empty(),
+        storage_class: crate::types::StorageClass::empty(),
         calling_conv: crate::abi::CallingConv::default(),
         param_style: ParamStyle::Prototype,
     };
@@ -154,7 +154,7 @@ fn test_unary_negate() {
         body: Stmt::Return(Some(neg_expr)),
         pos: test_pos(),
         is_static: false,
-        storage_class: TypeModifiers::empty(),
+        storage_class: crate::types::StorageClass::empty(),
         calling_conv: crate::abi::CallingConv::default(),
         param_style: ParamStyle::Prototype,
     };
@@ -203,7 +203,7 @@ fn test_pre_increment() {
         body: Stmt::Return(Some(inc_expr)),
         pos: test_pos(),
         is_static: false,
-        storage_class: TypeModifiers::empty(),
+        storage_class: crate::types::StorageClass::empty(),
         calling_conv: crate::abi::CallingConv::default(),
         param_style: ParamStyle::Prototype,
     };
@@ -263,7 +263,7 @@ fn test_pointer_add_int() {
         body: Stmt::Return(Some(add_expr)),
         pos: test_pos(),
         is_static: false,
-        storage_class: TypeModifiers::empty(),
+        storage_class: crate::types::StorageClass::empty(),
         calling_conv: crate::abi::CallingConv::default(),
         param_style: ParamStyle::Prototype,
     };
@@ -332,7 +332,7 @@ fn test_pointer_difference() {
         body: Stmt::Return(Some(diff_expr)),
         pos: test_pos(),
         is_static: false,
-        storage_class: TypeModifiers::empty(),
+        storage_class: crate::types::StorageClass::empty(),
         calling_conv: crate::abi::CallingConv::default(),
         param_style: ParamStyle::Prototype,
     };
@@ -433,7 +433,7 @@ fn test_float_add() {
         body: Stmt::Return(Some(add_expr)),
         pos: test_pos(),
         is_static: false,
-        storage_class: TypeModifiers::empty(),
+        storage_class: crate::types::StorageClass::empty(),
         calling_conv: crate::abi::CallingConv::default(),
         param_style: ParamStyle::Prototype,
     };
@@ -491,7 +491,7 @@ fn test_float_comparison() {
         body: Stmt::Return(Some(cmp_expr)),
         pos: test_pos(),
         is_static: false,
-        storage_class: TypeModifiers::empty(),
+        storage_class: crate::types::StorageClass::empty(),
         calling_conv: crate::abi::CallingConv::default(),
         param_style: ParamStyle::Prototype,
     };
@@ -546,7 +546,7 @@ fn test_float_to_int_cast() {
         body: Stmt::Return(Some(cast_expr)),
         pos: test_pos(),
         is_static: false,
-        storage_class: TypeModifiers::empty(),
+        storage_class: crate::types::StorageClass::empty(),
         calling_conv: crate::abi::CallingConv::default(),
         param_style: ParamStyle::Prototype,
     };
@@ -596,7 +596,7 @@ fn test_int_to_float_cast() {
         body: Stmt::Return(Some(cast_expr)),
         pos: test_pos(),
         is_static: false,
-        storage_class: TypeModifiers::empty(),
+        storage_class: crate::types::StorageClass::empty(),
         calling_conv: crate::abi::CallingConv::default(),
         param_style: ParamStyle::Prototype,
     };
@@ -626,28 +626,24 @@ fn test_struct_deref_returns_address() {
     let s_tag = ctx.str("S");
 
     // Define struct S { int x; }
-    let struct_type = Type::struct_type(CompositeType {
+    let x_name = ctx.str("x");
+    let struct_type_id = ctx.types.intern_struct(RecordDef {
         tag: Some(s_tag),
         members: vec![StructMember {
-            name: ctx.str("x"),
+            name: x_name,
             typ: ctx.types.int_id,
             offset: ByteSize::ZERO,
-            bit_width: None,
-            bit_offset: None,
-            access_bytes: None,
+            bitfield: None,
             align: MemberAlign::NATURAL,
         }],
-        enum_constants: vec![],
         size: ByteSize::new(4),
         align: crate::units::Align::of_bytes(4),
         member_align: crate::units::Align::of_bytes(4),
+        user_align: None,
         is_complete: true,
         transparent: false,
         reverse_order: false,
-        anon_id: None,
-        tag_type: None,
     });
-    let struct_type_id = ctx.types.intern(struct_type);
     let struct_ptr_type_id = ctx.types.intern(Type::pointer(struct_type_id));
     let p_sym = ctx.var("p", struct_ptr_type_id);
 
@@ -673,7 +669,7 @@ fn test_struct_deref_returns_address() {
         body: Stmt::Return(Some(deref_p)),
         pos: test_pos(),
         is_static: false,
-        storage_class: TypeModifiers::empty(),
+        storage_class: crate::types::StorageClass::empty(),
         calling_conv: crate::abi::CallingConv::default(),
         param_style: ParamStyle::Prototype,
     };
@@ -729,7 +725,7 @@ fn test_int_to_float_cast_has_src_typ() {
         body: Stmt::Return(Some(cast_expr)),
         pos: test_pos(),
         is_static: false,
-        storage_class: TypeModifiers::empty(),
+        storage_class: crate::types::StorageClass::empty(),
         calling_conv: crate::abi::CallingConv::default(),
         param_style: ParamStyle::Prototype,
     };
@@ -782,7 +778,7 @@ fn test_float_to_int_cast_has_src_typ() {
         body: Stmt::Return(Some(cast_expr)),
         pos: test_pos(),
         is_static: false,
-        storage_class: TypeModifiers::empty(),
+        storage_class: crate::types::StorageClass::empty(),
         calling_conv: crate::abi::CallingConv::default(),
         param_style: ParamStyle::Prototype,
     };
@@ -835,7 +831,7 @@ fn test_integer_extension_has_src_typ() {
         body: Stmt::Return(Some(cast_expr)),
         pos: test_pos(),
         is_static: false,
-        storage_class: TypeModifiers::empty(),
+        storage_class: crate::types::StorageClass::empty(),
         calling_conv: crate::abi::CallingConv::default(),
         param_style: ParamStyle::Prototype,
     };
@@ -887,7 +883,7 @@ fn test_float16_to_float_conversion() {
         body: Stmt::Return(Some(cast_expr)),
         pos: test_pos(),
         is_static: false,
-        storage_class: TypeModifiers::empty(),
+        storage_class: crate::types::StorageClass::empty(),
         calling_conv: crate::abi::CallingConv::default(),
         param_style: ParamStyle::Prototype,
     };
@@ -943,7 +939,7 @@ fn test_float_to_float16_conversion() {
         body: Stmt::Return(Some(cast_expr)),
         pos: test_pos(),
         is_static: false,
-        storage_class: TypeModifiers::empty(),
+        storage_class: crate::types::StorageClass::empty(),
         calling_conv: crate::abi::CallingConv::default(),
         param_style: ParamStyle::Prototype,
     };
@@ -999,7 +995,7 @@ fn test_float16_to_int_conversion() {
         body: Stmt::Return(Some(cast_expr)),
         pos: test_pos(),
         is_static: false,
-        storage_class: TypeModifiers::empty(),
+        storage_class: crate::types::StorageClass::empty(),
         calling_conv: crate::abi::CallingConv::default(),
         param_style: ParamStyle::Prototype,
     };
@@ -1055,7 +1051,7 @@ fn test_int_to_float16_conversion() {
         body: Stmt::Return(Some(cast_expr)),
         pos: test_pos(),
         is_static: false,
-        storage_class: TypeModifiers::empty(),
+        storage_class: crate::types::StorageClass::empty(),
         calling_conv: crate::abi::CallingConv::default(),
         param_style: ParamStyle::Prototype,
     };
@@ -1101,7 +1097,7 @@ fn test_alignof_type_emits_setval() {
         body: Stmt::Return(Some(alignof_expr)),
         pos: test_pos(),
         is_static: false,
-        storage_class: TypeModifiers::empty(),
+        storage_class: crate::types::StorageClass::empty(),
         calling_conv: crate::abi::CallingConv::default(),
         param_style: ParamStyle::Prototype,
     };
@@ -1146,7 +1142,7 @@ fn test_alignof_expr_emits_setval() {
         body: Stmt::Return(Some(alignof_expr)),
         pos: test_pos(),
         is_static: false,
-        storage_class: TypeModifiers::empty(),
+        storage_class: crate::types::StorageClass::empty(),
         calling_conv: crate::abi::CallingConv::default(),
         param_style: ParamStyle::Prototype,
     };
@@ -1287,7 +1283,7 @@ fn test_bitfield_value_mask_covers_the_full_carrier() {
 fn test_vm_index_base_counts_a_deref_as_an_index_step() {
     let mut ctx = TestContext::new();
     let int_t = ctx.int_type();
-    let ptr_t = ctx.types.pointer_to(int_t);
+    let ptr_t = ctx.types.pointer_to(int_t).unwrap();
     let sym = ctx.var("a", ptr_t);
     let is_vm = |s| s == sym;
     let base_of = |e: &Expr| e.vm_index_base(&ctx.types, &is_vm);
@@ -1430,7 +1426,7 @@ fn test_float_condition_compares_against_zero() {
         body,
         pos: test_pos(),
         is_static: false,
-        storage_class: TypeModifiers::empty(),
+        storage_class: crate::types::StorageClass::empty(),
         calling_conv: crate::abi::CallingConv::default(),
         param_style: ParamStyle::Prototype,
     };
@@ -1515,7 +1511,7 @@ fn test_complex_equality_compares_both_halves() {
         body: Stmt::Return(Some(cmp)),
         pos: test_pos(),
         is_static: false,
-        storage_class: TypeModifiers::empty(),
+        storage_class: crate::types::StorageClass::empty(),
         calling_conv: crate::abi::CallingConv::default(),
         param_style: ParamStyle::Prototype,
     };

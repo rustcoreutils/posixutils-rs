@@ -642,3 +642,47 @@ fn c11_alignment_of_a_function_aarch64() {
         }
     }
 }
+
+/// PARSER-2: a VLA whose element type or declaration requests alignment above
+/// the 16-byte stack ABI minimum must have its runtime allocation aligned to
+/// that boundary (both host and AArch64, and with `-fstack-clash-protection`).
+#[test]
+fn c11_vla_over_aligned() {
+    let code = r#"
+struct A64 {
+    _Alignas(64) char c[64];
+};
+
+__attribute__((noinline))
+static int probe(int n, int k) {
+    char shift[k];
+    struct A64 a[n];
+    _Alignas(64) char b[n];
+    _Alignas(256) int d[n];
+    shift[0] = (char)k;
+    a[0].c[0] = 1;
+    a[n - 1].c[63] = 2;
+    b[0] = 3;
+    b[n - 1] = 4;
+    d[0] = 5;
+    d[n - 1] = 6;
+    if (((unsigned long)&a[0]) % 64 != 0) return 1;
+    if (((unsigned long)&b[0]) % 64 != 0) return 2;
+    if (((unsigned long)&d[0]) % 256 != 0) return 3;
+    if (shift[0] != (char)k || a[0].c[0] != 1 || a[n - 1].c[63] != 2) return 4;
+    if (b[0] != 3 || b[n - 1] != 4 || d[0] != 5 || d[n - 1] != 6) return 5;
+    return 0;
+}
+
+int main(void) {
+    for (int k = 1; k <= 80; k += 16) {
+        int r = probe(3, k);
+        if (r != 0) return r;
+    }
+    return 0;
+}
+"#;
+    crate::common::compile_and_run_everywhere("vla_over_aligned", code);
+    let clash = vec!["-O2".to_string(), "-fstack-clash-protection".to_string()];
+    assert_eq!(compile_and_run("vla_over_aligned_clash", code, &clash), 0);
+}

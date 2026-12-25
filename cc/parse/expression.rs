@@ -84,7 +84,6 @@ impl<'a> Parser<'a> {
                         kind: ExprKind::Comma(exprs),
                         typ: result_typ,
                         pos,
-                        bitfield_bits: None,
                         const_cache: super::ast::ConstCache::NonConst,
                     }
                 }
@@ -94,14 +93,12 @@ impl<'a> Parser<'a> {
                             kind: other,
                             typ,
                             pos,
-                            bitfield_bits: None,
                             const_cache,
                         },
                         right,
                     ]),
                     typ: result_typ,
                     pos,
-                    bitfield_bits: None,
                     const_cache: super::ast::ConstCache::NonConst,
                 },
             };
@@ -149,7 +146,7 @@ impl<'a> Parser<'a> {
             self.check_const_assignment(&left, assign_pos);
 
             // Right-to-left associativity: parse the right side as another assignment
-            let right = self.parse_assignment_expr()?;
+            let right = self.with_nesting_guard(assign_pos, |p| p.parse_assignment_expr())?;
             match assign_op.binary_op() {
                 Some(op) => self.check_compound_assignment(op, &left, &right, assign_pos),
                 None => self.check_assignment_types(&left, &right, assign_pos),
@@ -402,12 +399,19 @@ impl<'a> Parser<'a> {
                 // spaces: `[0...3]` lexes as one pp-number and it rejects that
                 // too.
                 self.advance();
+                let index_pos = self.current_pos();
                 let index_expr = self.parse_conditional_expr()?;
                 let index = self.eval_const_expr(&index_expr).ok_or_else(|| {
-                    ParseError::new(
-                        "array designator index must be constant",
-                        self.current_pos(),
-                    )
+                    ParseError::new("array designator index must be constant", index_pos)
+                })?;
+                if index < 0 {
+                    return Err(ParseError::new(
+                        "array index in initializer is negative",
+                        index_pos,
+                    ));
+                }
+                let index_i64 = i64::try_from(index).map_err(|_| {
+                    ParseError::new("array index in initializer exceeds array bounds", index_pos)
                 })?;
                 let high = if self.is_special_token(SpecialToken::Ellipsis) {
                     let pos = self.current_pos();
@@ -416,31 +420,22 @@ impl<'a> Parser<'a> {
                     let high = self.eval_const_expr(&high_expr).ok_or_else(|| {
                         ParseError::new("array designator index must be constant", pos)
                     })?;
-                    Some(high as i64)
+                    // GCC: "empty index range in initializer".
+                    if high < index {
+                        return Err(ParseError::new("empty index range in initializer", pos));
+                    }
+                    let high_i64 = i64::try_from(high).map_err(|_| {
+                        ParseError::new("array index in initializer exceeds array bounds", pos)
+                    })?;
+                    Some(high_i64)
                 } else {
                     None
                 };
                 self.expect_special(b']')?;
 
-                let index = index as i64;
-                if index < 0 {
-                    return Err(ParseError::new(
-                        "array index in initializer is negative",
-                        self.current_pos(),
-                    ));
-                }
-                if let Some(high) = high {
-                    // GCC: "empty index range in initializer".
-                    if high < index {
-                        return Err(ParseError::new(
-                            "empty index range in initializer",
-                            self.current_pos(),
-                        ));
-                    }
-                }
                 designators.push(match high {
-                    None => Designator::Index(index),
-                    Some(high) => Designator::IndexRange(index, high),
+                    None => Designator::Index(index_i64),
+                    Some(high) => Designator::IndexRange(index_i64, high),
                 });
             } else {
                 break;
@@ -669,78 +664,81 @@ impl<'a> Parser<'a> {
         let cond = self.parse_binary_expr(1)?;
 
         if self.is_special(b'?') {
+            let q_pos = self.current_pos();
             self.advance();
-            self.check_register_array_decay(&cond);
-            let cond_tested = self.check_truth_value(&cond);
-            // The arm a constant condition discards is not evaluated.
-            let truth = self.constant_truth(&cond);
+            self.with_nesting_guard(q_pos, |p| {
+                p.check_register_array_decay(&cond);
+                let cond_tested = p.check_truth_value(&cond);
+                // The arm a constant condition discards is not evaluated.
+                let truth = p.constant_truth(&cond);
 
-            // GNU `a ?: b`: the middle operand may be omitted, and then the
-            // condition is also the value when it is true. Kept as its own
-            // node rather than rewritten to `a ? a : b`, because 6.5.15 would
-            // then evaluate `a` twice -- `f() ?: 0` must call `f` once.
-            let colon_pos = self.current_pos();
-            if self.is_special(b':') {
-                self.advance();
+                // GNU `a ?: b`: the middle operand may be omitted, and then the
+                // condition is also the value when it is true. Kept as its own
+                // node rather than rewritten to `a ? a : b`, because 6.5.15 would
+                // then evaluate `a` twice -- `f() ?: 0` must call `f` once.
+                let colon_pos = p.current_pos();
+                if p.is_special(b':') {
+                    p.advance();
+                    let else_expr =
+                        p.unevaluated_if(truth == Some(true), Self::parse_conditional_expr)?;
+                    p.check_register_array_decay(&else_expr);
+
+                    // The condition is also an arm here, so one that cannot be
+                    // tested has been reported as the operand it is.
+                    let typ = if cond_tested {
+                        p.conditional_result_type(&cond, &else_expr, colon_pos)
+                    } else {
+                        None
+                    };
+
+                    let pos = cond.pos;
+                    let e = ExprKind::CondElvis {
+                        cond: Box::new(cond),
+                        else_expr: Box::new(else_expr),
+                    };
+                    return Ok(Expr {
+                        typ,
+                        ..Expr::new(e, pos)
+                    });
+                }
+
+                let then_expr = p.unevaluated_if(truth == Some(false), Self::parse_expression)?;
+                let colon_pos = p.current_pos();
+                p.expect_special(b':')?;
+                // Right-to-left: parse else as another conditional
                 let else_expr =
-                    self.unevaluated_if(truth == Some(true), Self::parse_conditional_expr)?;
-                self.check_register_array_decay(&else_expr);
+                    p.unevaluated_if(truth == Some(true), Self::parse_conditional_expr)?;
+                p.check_register_array_decay(&else_expr);
 
-                // The condition is also an arm here, so one that cannot be
-                // tested has been reported as the operand it is.
-                let typ = if cond_tested {
-                    self.conditional_result_type(&cond, &else_expr, colon_pos)
-                } else {
-                    None
-                };
+                let then_typ = then_expr.typ.unwrap_or(p.types.int_id);
+                let else_typ = else_expr.typ.unwrap_or(p.types.int_id);
+
+                // C17 6.5.15p3: either both arms have type void, or neither does.
+                // gcc accepts one `void` arm as an extension and objects only
+                // under `-pedantic`; the conditional then has type `void`
+                // (`conditional_result_type`), so the other arm's value is
+                // discarded and using the whole as a value is still an error.
+                let then_void = p.types.kind(then_typ) == TypeKind::Void;
+                let else_void = p.types.kind(else_typ) == TypeKind::Void;
+                if then_void != else_void {
+                    diag::pedwarn(
+                        colon_pos,
+                        &gettext("ISO C forbids conditional expr with only one void side"),
+                    );
+                }
+
+                let typ = p.conditional_result_type(&then_expr, &else_expr, colon_pos);
 
                 let pos = cond.pos;
-                let e = ExprKind::CondElvis {
+                let e = ExprKind::Conditional {
                     cond: Box::new(cond),
+                    then_expr: Box::new(then_expr),
                     else_expr: Box::new(else_expr),
                 };
-                return Ok(Expr {
+                Ok(Expr {
                     typ,
                     ..Expr::new(e, pos)
-                });
-            }
-
-            let then_expr = self.unevaluated_if(truth == Some(false), Self::parse_expression)?;
-            let colon_pos = self.current_pos();
-            self.expect_special(b':')?;
-            // Right-to-left: parse else as another conditional
-            let else_expr =
-                self.unevaluated_if(truth == Some(true), Self::parse_conditional_expr)?;
-            self.check_register_array_decay(&else_expr);
-
-            let then_typ = then_expr.typ.unwrap_or(self.types.int_id);
-            let else_typ = else_expr.typ.unwrap_or(self.types.int_id);
-
-            // C17 6.5.15p3: either both arms have type void, or neither does.
-            // gcc accepts one `void` arm as an extension and objects only
-            // under `-pedantic`; the conditional then has type `void`
-            // (`conditional_result_type`), so the other arm's value is
-            // discarded and using the whole as a value is still an error.
-            let then_void = self.types.kind(then_typ) == TypeKind::Void;
-            let else_void = self.types.kind(else_typ) == TypeKind::Void;
-            if then_void != else_void {
-                diag::pedwarn(
-                    colon_pos,
-                    &gettext("ISO C forbids conditional expr with only one void side"),
-                );
-            }
-
-            let typ = self.conditional_result_type(&then_expr, &else_expr, colon_pos);
-
-            let pos = cond.pos;
-            let e = ExprKind::Conditional {
-                cond: Box::new(cond),
-                then_expr: Box::new(then_expr),
-                else_expr: Box::new(else_expr),
-            };
-            Ok(Expr {
-                typ,
-                ..Expr::new(e, pos)
+                })
             })
         } else {
             Ok(cond)
@@ -824,8 +822,16 @@ impl<'a> Parser<'a> {
         Ok(left)
     }
 
-    /// Parse unary expression: ++x, --x, &x, *x, +x, -x, ~x, !x, sizeof
+    /// Parse unary expression: ++x, --x, &x, *x, +x, -x, ~x, !x, sizeof.
+    /// Guarded with `with_nesting_guard` so all expression recursion cycles
+    /// (prefix chains, calls, subscripts, `?:`, assignments, casts, parens)
+    /// diagnose cleanly instead of overflowing the stack (PARSER-5).
     fn parse_unary_expr(&mut self) -> ParseResult<Expr> {
+        let pos = self.current_pos();
+        self.with_nesting_guard(pos, Self::parse_unary_expr_inner)
+    }
+
+    fn parse_unary_expr_inner(&mut self) -> ParseResult<Expr> {
         // GNU `__extension__ cast-expression`: the operand, unchanged. Casts
         // are parsed here too, so what follows is this expression.
         self.skip_gnu_extension();
@@ -976,8 +982,7 @@ impl<'a> Parser<'a> {
             self.check_register_array_decay(&operand);
             let valid = self.check_unary_operand(UnaryOperator::Minus, &operand, op_pos);
             let (operand, typ) = self.promote_unary_operand(operand);
-            let width = self.unary_bitfield_width(&operand, typ);
-            let mut e = Self::typed_expr(
+            let e = Self::typed_expr(
                 ExprKind::Unary {
                     op: UnaryOp::Neg,
                     operand: Box::new(operand),
@@ -985,7 +990,6 @@ impl<'a> Parser<'a> {
                 typ,
                 op_pos,
             );
-            e.bitfield_bits = width;
             let mut e = Self::typed_if(e, valid);
             self.check_constant_overflow(&e, op_pos);
             self.populate_const_cache(&mut e);
@@ -999,8 +1003,7 @@ impl<'a> Parser<'a> {
             self.check_register_array_decay(&operand);
             let valid = self.check_unary_operand(UnaryOperator::Complement, &operand, op_pos);
             let (operand, typ) = self.promote_unary_operand(operand);
-            let width = self.unary_bitfield_width(&operand, typ);
-            let mut e = Self::typed_expr(
+            let e = Self::typed_expr(
                 ExprKind::Unary {
                     op: UnaryOp::BitNot,
                     operand: Box::new(operand),
@@ -1008,7 +1011,6 @@ impl<'a> Parser<'a> {
                 typ,
                 op_pos,
             );
-            e.bitfield_bits = width;
             let mut e = Self::typed_if(e, valid);
             self.populate_const_cache(&mut e);
             return Ok(e);
@@ -1097,70 +1099,6 @@ impl<'a> Parser<'a> {
 
         // No unary operator, parse postfix
         self.parse_postfix_expr()
-    }
-
-    /// The operand of a `sizeof (typeof ( E ))`, when `E` is an *expression*.
-    ///
-    /// Returns `None` -- having restored the position -- for `typeof` of a
-    /// type-name, which the ordinary type-name path handles and which carries
-    /// its own extents, and for anything that is not a `typeof` at all.
-    ///
-    /// The caller has already consumed `sizeof`'s own `(`.
-    fn try_parse_sizeof_typeof_operand(&mut self) -> ParseResult<Option<Expr>> {
-        let saved = self.pos;
-        let is_typeof = self.current_ident().is_some_and(|id| {
-            matches!(
-                id,
-                crate::kw::TYPEOF | crate::kw::GNU_TYPEOF | crate::kw::GNU_TYPEOF2
-            )
-        });
-        if !is_typeof {
-            return Ok(None);
-        }
-        self.advance(); // consume `typeof`
-        if !self.is_special(b'(') {
-            self.pos = saved;
-            return Ok(None);
-        }
-        self.advance(); // consume typeof's `(`
-
-        // A type-name operand belongs to the other path. Asked of the first
-        // token only: parsing the type-name here and then rewinding would
-        // parse it twice, reporting every fault in it twice.
-        if self.starts_type_name() {
-            self.pos = saved;
-            return Ok(None);
-        }
-
-        // A rewind parses the operand again; what it held goes with it.
-        let mark = self.reverse_atomic_mark();
-        let Ok(expr) = self.parse_expression_raw() else {
-            self.pos = saved;
-            self.take_reverse_atomic_members(mark);
-            return Ok(None);
-        };
-        if !self.is_special(b')') {
-            self.pos = saved;
-            self.take_reverse_atomic_members(mark);
-            return Ok(None);
-        }
-        self.advance(); // consume typeof's `)`
-                        // Only commit to the bare `sizeof(typeof(E))` fast path when `)` closes
-                        // `sizeof` immediately and is not followed by `{` (a compound literal
-                        // `(typeof(E)){...}`). Suffixes such as `sizeof(typeof(x) *)`,
-                        // `sizeof(typeof(c)[4])`, `sizeof(typeof(x) const)` belong to the
-                        // general type-name parser.
-        if !self.is_special(b')')
-            || self
-                .tokens
-                .get(self.pos + 1)
-                .is_some_and(|t| matches!(t.value, TokenValue::Special(c) if c == b'{' as u32))
-        {
-            self.pos = saved;
-            self.take_reverse_atomic_members(mark);
-            return Ok(None);
-        }
-        Ok(Some(expr))
     }
 
     /// `value`, whose type was written as a type-name with the size
@@ -1414,12 +1352,23 @@ impl<'a> Parser<'a> {
         // `Known(0)`, conflating it with the GNU zero-length array. Accept
         // both, since the declaration path (`infer_array_size_from_init`)
         // also does.
+        // Normalize nested scalar braces on compound literals (e.g.
+        // `(int){{3}}`, `(float){{1.5f}}`, `(double _Complex){{1.0}}`),
+        // matching declaration initializers (`LINA-5`).
+        if !matches!(
+            self.types.kind(typ),
+            TypeKind::Array | TypeKind::Vector | TypeKind::Struct | TypeKind::Union
+        ) {
+            if let Some(first) = elements.first_mut() {
+                if first.designators.is_empty() {
+                    self.strip_scalar_braces(&mut first.value, 1);
+                }
+            }
+        }
         self.walk_initializer_elements(typ, &mut elements);
         let final_typ = if self.types.kind(typ) == TypeKind::Array
-            && matches!(
-                self.types.array_extent(typ),
-                ArrayExtent::Unknown | ArrayExtent::Known(0)
-            ) {
+            && self.types.array_extent(typ) == ArrayExtent::Unknown
+        {
             let elem_type = self.types.base_type(typ).unwrap_or(self.types.int_id);
             // `(char[]){"hi"}` is the string in braces (C17 6.7.9p14), three
             // characters, not an array of one element.
@@ -1429,7 +1378,11 @@ impl<'a> Parser<'a> {
             }
             .unwrap_or_else(|| self.array_size_from_elements(&elements, elem_type));
             // A designator can size the array past what an object may be.
-            self.check_array_bound(elem_type, array_size, paren_pos)?;
+            self.check_array_bound(
+                elem_type,
+                crate::units::ElemCount::from_usize(array_size),
+                paren_pos,
+            )?;
             self.types.intern(Type::array(elem_type, array_size))
         } else {
             typ
@@ -1464,29 +1417,14 @@ impl<'a> Parser<'a> {
             // expression parsed if it is not one.
             self.advance(); // consume '('
 
-            // `sizeof(typeof(E))` is `sizeof(E)`. `sizeof` does not
-            // lvalue-convert, so no array decays and no qualifier matters, and
-            // neither compiler evaluates through `typeof` -- but the answer for
-            // a variably modified `E` lives in the *declaration* of the object,
-            // which the linearizer already recorded and a bare `TypeId` cannot
-            // carry. Routing it to `SizeofExpr` reaches that record.
-            if let Some(inner) = self.try_parse_sizeof_typeof_operand()? {
-                self.expect_special(b')')?;
-                self.check_sizeof_expr_operand(&inner, sizeof_pos);
-                return Ok(Expr::typed(
-                    ExprKind::SizeofExpr(Box::new(inner)),
-                    size_t,
-                    sizeof_pos,
-                ));
-            }
-
             // Try to parse as type. The size expressions of any
             // variably-modified array level ride on the node: 6.5.3.4p2 says
             // the operand is evaluated and its size computed at run time, and
-            // the interned type cannot carry either. `typeof(type-name)`
-            // carries its own extents out, so the completeness check needs no
-            // exemption for it.
-            if let Some((typ, dims)) = self.try_parse_type_name_vm() {
+            // the interned type cannot carry either. For a bare
+            // `sizeof(typeof(E))` (no compound literal `{` and no declarator
+            // suffixes), `typeof_expr` carries `E` directly so we route to
+            // `SizeofExpr(E)` in one pass without backtracking.
+            if let Some((typ, dims, typeof_expr)) = self.try_parse_type_name_sizeof() {
                 self.expect_special(b')')?;
                 // `sizeof (struct s){1, 2}` is `sizeof` of a *compound
                 // literal*, not of the type: C99 6.5.2.5 makes the literal a
@@ -1502,6 +1440,10 @@ impl<'a> Parser<'a> {
                         size_t,
                         sizeof_pos,
                     ));
+                }
+                if let Some(inner) = typeof_expr {
+                    self.check_sizeof_expr_operand(&inner, sizeof_pos);
+                    return Ok(Expr::typed(ExprKind::SizeofExpr(inner), size_t, sizeof_pos));
                 }
                 self.check_sizeof_operand_is_complete(typ, sizeof_pos);
                 return Ok(Expr::typed(
@@ -2152,7 +2094,6 @@ impl<'a> Parser<'a> {
             kind,
             typ: Some(typ),
             pos,
-            bitfield_bits: None,
             const_cache: super::ast::ConstCache::Unknown,
         }
     }
@@ -2182,26 +2123,8 @@ impl<'a> Parser<'a> {
         let left_type = left.typ.unwrap_or(self.types.int_id);
         let result_type = self.binary_result_type(op, left_type, &right);
 
-        // Bit-field precision narrowing applies only to integer (non-vector,
-        // non-floating) results whose combined operand precision is strictly
-        // narrower than `result_type`.
-        let width = match op {
-            BinaryOp::Add
-            | BinaryOp::Sub
-            | BinaryOp::Mul
-            | BinaryOp::Div
-            | BinaryOp::Mod
-            | BinaryOp::BitAnd
-            | BinaryOp::BitOr
-            | BinaryOp::BitXor => self.combined_bitfield_width(&left, &right),
-            BinaryOp::Shl | BinaryOp::Shr => self.effective_bitfield_width(&left),
-            _ => None,
-        }
-        .filter(|_| self.types.is_integer(result_type) && !self.types.is_vector(result_type))
-        .filter(|bits| *bits < self.types.value_bits(result_type).get());
-
         let pos = left.pos;
-        let mut e = Self::typed_expr(
+        let e = Self::typed_expr(
             ExprKind::Binary {
                 op,
                 left: Box::new(left),
@@ -2210,7 +2133,6 @@ impl<'a> Parser<'a> {
             result_type,
             pos,
         );
-        e.bitfield_bits = width;
         let mut e = Self::typed_if(e, valid);
         if matches!(
             op,
@@ -2319,15 +2241,22 @@ impl<'a> Parser<'a> {
             };
         }
         match op {
-            // Comparison and logical operators always return int
+            // Comparison operators always return int; run usual arithmetic
+            // conversions on arithmetic operands so any derived common type
+            // (such as mixed-rank wide bit-fields) is interned up front.
             BinaryOp::Eq
             | BinaryOp::Ne
             | BinaryOp::Lt
             | BinaryOp::Gt
             | BinaryOp::Le
-            | BinaryOp::Ge
-            | BinaryOp::LogAnd
-            | BinaryOp::LogOr => self.types.int_id,
+            | BinaryOp::Ge => {
+                if self.types.is_arithmetic(left_type) && self.types.is_arithmetic(right_type) {
+                    let _ = self.types.common_type_mut(left_type, right_type);
+                }
+                self.types.int_id
+            }
+            // Logical operators always return int
+            BinaryOp::LogAnd | BinaryOp::LogOr => self.types.int_id,
 
             // The additive operators take their pointer forms on the decayed
             // operands (6.3.2.1p3-4): an array is a pointer to its element and
@@ -2402,11 +2331,17 @@ impl<'a> Parser<'a> {
             return;
         };
         // An operand with no value width is an aggregate, already refused as
-        // a shift operand; there is no count to check against it.
-        let Some(width) = self.types.checked_value_bits(promoted_left) else {
+        // a shift operand; there is no count to check against it. For a wide
+        // bit-field, C17 6.5.7p3 / GCC bound the count by the bit-field's
+        // precision rather than its storage integer width.
+        let Some(width) = self.types.bitfield_precision(promoted_left).or_else(|| {
+            self.types
+                .checked_value_bits(promoted_left)
+                .map(|b| b.get())
+        }) else {
             return;
         };
-        let width = i128::from(width.get());
+        let width = i128::from(width);
         let side = if op == BinaryOp::Shl { "left" } else { "right" };
 
         // gcc spells these as two groups, and so does `-Wno-`.
@@ -2425,60 +2360,20 @@ impl<'a> Parser<'a> {
         }
     }
 
-    /// The bit-field width this expression's value is confined to, if any.
-    ///
-    /// Only widths *wider* than `int` matter here: a narrower field promotes
-    /// to `int`, which the type already expresses.
-    fn effective_bitfield_width(&mut self, e: &Expr) -> Option<u32> {
-        if let Some(bits) = e.bitfield_bits {
-            return Some(bits);
-        }
-        let (bits, typ) = self.bitfield_of(e)?;
-        (bits < self.types.value_bits(typ).get()
-            && bits > self.types.value_bits(self.types.int_id).get())
-        .then_some(bits)
-    }
-
-    /// Effective precision of an integer operand for bit-field width
-    /// combination: a wide bit-field contributes its declared width, while a
-    /// plain integer operand contributes its full type width (so `u48 + u64`
-    /// widens to 64 bits rather than truncating to 48, matching gcc/clang).
-    fn operand_bit_width(&mut self, e: &Expr) -> u32 {
-        if let Some(bits) = self.effective_bitfield_width(e) {
-            bits
-        } else {
-            e.typ.map_or(32, |t| self.types.value_bits(t).get())
-        }
-    }
-
-    /// The width a binary integer operation's result is confined to, if at
-    /// least one operand is a wide bit-field and neither operand widens the
-    /// computation to the full type width.
-    fn combined_bitfield_width(&mut self, left: &Expr, right: &Expr) -> Option<u32> {
-        let lw = self.effective_bitfield_width(left);
-        let rw = self.effective_bitfield_width(right);
-        if lw.is_none() && rw.is_none() {
-            return None;
-        }
-        Some(
-            self.operand_bit_width(left)
-                .max(self.operand_bit_width(right)),
-        )
-    }
-
     /// The declared width and type of the bit-field `e` produces, if any —
     /// including assignment, compound assignment, increment/decrement, and
     /// comma expressions whose result has a bit-field's type (C17 6.3.1.1p2).
+    /// Used for narrow bit-field integer promotion (width <= `int`).
     fn bitfield_of(&mut self, e: &Expr) -> Option<(u32, TypeId)> {
         match &e.kind {
             ExprKind::Member { expr, member } => {
                 let info = self.types.find_member(expr.typ?, *member)?;
-                Some((info.bit_width?, info.typ))
+                Some((info.bitfield?.bit_width, info.typ))
             }
             ExprKind::Arrow { expr, member } => {
                 let base = self.types.base_type(expr.typ?)?;
                 let info = self.types.find_member(base, *member)?;
-                Some((info.bit_width?, info.typ))
+                Some((info.bitfield?.bit_width, info.typ))
             }
             ExprKind::Assign { target, .. } => self.bitfield_of(target),
             ExprKind::Unary {
@@ -2502,30 +2397,15 @@ impl<'a> Parser<'a> {
         }
         let operand = self.promote_bitfield_operand(operand);
         let op_typ = operand.typ.unwrap_or(self.types.int_id);
-        // A GNU complex integer is left alone. `integer_promote` switches on
-        // `kind()`, which answers a complex type's *base* kind, so
-        // `_Complex short` looked like a `short` and promoted to `int` -- and
-        // the conversion below then kept only the real half, so `+z` and `-z`
-        // came out `(3, 0)` and `(-3, 0)`. gcc and clang leave the type as it
-        // is, and `default_argument_promote` already draws the same line.
-        //
-        // The guard belongs here and not in `integer_promote`, which the usual
-        // arithmetic conversions call precisely to reduce a complex integer to
-        // its promoted base before `pick_complex` re-wraps it.
         let typ = if self.types.is_complex(op_typ) {
             op_typ
         } else {
             self.types.integer_promote(op_typ)
         };
         // The result is a value, which has the unqualified type (6.3.2.1p2):
-        // `-v` is an `int` even where `v` is a `volatile int`.
+        // `-v` is an `int` even where `v` is a `volatile int`, and for a wide
+        // bit-field `unqualified` preserves `TypeData::BitfieldInt { precision }`.
         let typ = self.types.unqualified(typ);
-        // The *value* is promoted, not just the type it is computed at. The
-        // conversion used to be left out, on the reasoning that the operand
-        // is already in a wider register -- but nothing in the IR then says
-        // how the narrow value is widened, and the move that does it has no
-        // sign. `-(signed char)200` came out -200 where C says 56, while a
-        // variable operand was right, because loading one knows its type.
         let operand = self.convert_operand(operand, typ);
         (operand, typ)
     }
@@ -2544,14 +2424,6 @@ impl<'a> Parser<'a> {
             typ,
             pos,
         )
-    }
-
-    /// The width `-x` or `~x` yields: the operand's own. `-` and `~` on a
-    /// 40-bit field are computed and reduced at 40 bits, exactly as a binary
-    /// operator on it would be.
-    fn unary_bitfield_width(&mut self, operand: &Expr, result_typ: TypeId) -> Option<u32> {
-        self.effective_bitfield_width(operand)
-            .filter(|bits| *bits < self.types.value_bits(result_typ).get())
     }
 
     /// Wrap a bit-field operand in the conversion C17 6.3.1.1p2 calls for.
@@ -2607,7 +2479,7 @@ impl<'a> Parser<'a> {
     /// and the constant folder ask it through a `&TypeTable`: interning a
     /// stripped type needs `&mut`.
     pub(crate) fn usual_arithmetic_conversions(&mut self, left: TypeId, right: TypeId) -> TypeId {
-        let common = self.types.common_type(left, right);
+        let common = self.types.common_type_mut(left, right);
         self.types.unqualified(common)
     }
 
@@ -2892,11 +2764,20 @@ impl<'a> Parser<'a> {
                         // keeps a misspelled variable from silently becoming a
                         // function.
                         let name_str = self.idents.get_opt(name_id).unwrap_or("").to_string();
-                        diag::permerror_warning(
-                            "implicit-function-declaration",
-                            token_pos,
-                            &gettext_args("implicit declaration of function '{0}'", &[&name_str]),
-                        );
+                        let already_implicit = self
+                            .linked_names
+                            .get(&name_id)
+                            .is_some_and(|entry| entry.implicit);
+                        if !already_implicit {
+                            diag::permerror_warning(
+                                "implicit-function-declaration",
+                                token_pos,
+                                &gettext_args(
+                                    "implicit declaration of function '{0}'",
+                                    &[&name_str],
+                                ),
+                            );
+                        }
                         // A name c17 knows as a library builtin gets that
                         // builtin's return type, not `int`. gcc does the same,
                         // and it has to: `x = alloca(n)` or `p = malloc(n)`
@@ -2911,20 +2792,35 @@ impl<'a> Parser<'a> {
                         let ret_id = self
                             .library_return_type(&name_str)
                             .unwrap_or(self.types.int_id);
-                        let func_type = self.types.intern(Type {
-                            kind: TypeKind::Function,
-                            base: Some(ret_id),
-                            params: None,
-                            ..Default::default()
-                        });
+                        let func_type = self
+                            .types
+                            .intern(Type::function_no_prototype(ret_id, false));
                         // An implicit declaration is `extern int f();` (C89
-                        // 6.3.2.2), so it has external linkage.
+                        // 6.3.2.2), so register it through `declare_linkage`
+                        // to catch later conflicting declarations across the
+                        // translation unit.
+                        let linkage = self.declare_linkage(super::linkage::Declared {
+                            name: name_id,
+                            typ: func_type,
+                            pos: token_pos,
+                            name_pos: token_pos,
+                            storage: crate::types::StorageClass::EXTERN,
+                            scope: super::bind::DeclScope::Block { for_init: false },
+                            defines: false,
+                            gnu_extern_inline: false,
+                        });
+                        if let Some(entry) = self.linked_names.get_mut(&name_id) {
+                            if !already_implicit {
+                                entry.implicit = true;
+                            }
+                        }
                         let symbol = crate::symbol::Symbol::function(
                             name_id,
                             func_type,
                             self.symbols.depth(),
                         )
-                        .with_linkage(crate::symbol::Linkage::External);
+                        .with_linkage(linkage)
+                        .declared_at(crate::symbol::DeclaredAt::at(token_pos, false));
                         let symbol_id = self.symbols.declare(symbol).unwrap_or_else(|_| {
                             self.symbols
                                 .lookup_id(name_id, crate::symbol::Namespace::Ordinary)
@@ -3027,20 +2923,14 @@ impl<'a> Parser<'a> {
 
             TokenType::Special => {
                 if self.is_special(b'(') {
-                    // Parenthesized expression or cast
+                    // Parenthesized expression or cast (nesting depth already
+                    // guarded by `parse_unary_expr`).
                     let paren_pos = self.current_pos();
-                    if self.nesting_depth >= crate::parse::parser::MAX_NESTING_DEPTH {
-                        return Err(ParseError::new(
-                            gettext("nesting depth limit exceeded"),
-                            paren_pos,
-                        ));
-                    }
-                    self.nesting_depth += 1;
                     self.advance();
 
                     // Check for statement expression: ({ ... })
                     // GNU extension allowing compound statements as expressions
-                    let res = if self.is_special(b'{') {
+                    if self.is_special(b'{') {
                         self.parse_stmt_expr(paren_pos)
                     } else if let Some((typ, dims)) = self.try_parse_type_name_vm() {
                         // Cast (type) or compound literal (type){...}
@@ -3057,9 +2947,7 @@ impl<'a> Parser<'a> {
                             Ok(expr) => self.expect_special(b')').map(|()| expr),
                             Err(err) => Err(err),
                         }
-                    };
-                    self.nesting_depth -= 1;
-                    res
+                    }
                 } else {
                     Err(ParseError::new(
                         "unexpected token in expression".to_string(),
@@ -3069,7 +2957,7 @@ impl<'a> Parser<'a> {
             }
 
             _ => Err(ParseError::new(
-                format!("unexpected token {:?}", self.peek()),
+                format!("unexpected {} in expression", self.describe_current_token()),
                 self.current_pos(),
             )),
         }
@@ -3161,7 +3049,9 @@ impl<'a> Parser<'a> {
                 real: Box::new(zero),
                 imag: Box::new(lit),
             },
-            self.types.make_complex(base_typ),
+            self.types
+                .make_complex(base_typ)
+                .expect("imaginary literal has arithmetic base type"),
             pos,
         )
     }

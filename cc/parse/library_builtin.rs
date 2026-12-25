@@ -201,11 +201,21 @@ impl ProtoType {
             ProtoType::DoublePtr => t.double_ptr_id,
             ProtoType::LongDoublePtr => t.longdouble_ptr_id,
             // Interned with the table: see `TypeTable::new`.
-            ProtoType::Float32Ptr => t.pointer_to(ProtoType::Float32.id(t)),
-            ProtoType::Float64Ptr => t.pointer_to(ProtoType::Float64.id(t)),
-            ProtoType::Float32xPtr => t.pointer_to(ProtoType::Float32x.id(t)),
-            ProtoType::Float64xPtr => t.pointer_to(ProtoType::Float64x.id(t)),
-            ProtoType::Float128Ptr => t.pointer_to(t.float128_id),
+            ProtoType::Float32Ptr => t
+                .pointer_to(ProtoType::Float32.id(t))
+                .expect("pre-interned _Float32 *"),
+            ProtoType::Float64Ptr => t
+                .pointer_to(ProtoType::Float64.id(t))
+                .expect("pre-interned _Float64 *"),
+            ProtoType::Float32xPtr => t
+                .pointer_to(ProtoType::Float32x.id(t))
+                .expect("pre-interned _Float32x *"),
+            ProtoType::Float64xPtr => t
+                .pointer_to(ProtoType::Float64x.id(t))
+                .expect("pre-interned _Float64x *"),
+            ProtoType::Float128Ptr => t
+                .pointer_to(t.float128_id)
+                .expect("pre-interned _Float128 *"),
             ProtoType::VaList => t.va_list_id,
             ProtoType::SizeT => t.ulong_id,
         }
@@ -878,10 +888,10 @@ impl Parser<'_> {
     /// level, so a `restrict` is no obstacle), and a `...` exactly where the
     /// library has one.
     pub(super) fn library_prototype_matches(&self, lb: &LibraryBuiltin, typ: TypeId) -> bool {
-        let decl = self.types.get(typ);
-        let ret_ok = decl
-            .base
-            .is_some_and(|base| lb.ret.accepts(base, self.types));
+        let Some(decl) = self.types.fn_type(typ) else {
+            return false;
+        };
+        let ret_ok = lb.ret.accepts(decl.ret, self.types);
         let params_ok = match &decl.params {
             None => true,
             Some(params) => {

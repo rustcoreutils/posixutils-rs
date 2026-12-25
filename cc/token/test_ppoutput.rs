@@ -111,3 +111,37 @@ fn test_long_gap_and_system_header_markers() {
                     # 2 \"s.c\" 2\n\n# 2 \"s.c\"\nint a;\n";
     assert!(out.ends_with(expected), "{out}");
 }
+
+/// Real header names like `<identity.h>` or `<special.h>` must not be dropped
+/// by `-E` (LEXPP-5).
+#[test]
+fn test_header_name_starting_with_ident_or_special_is_preserved() {
+    let mut strings = StringTable::new();
+    let stream = diag::init_stream("t.S");
+    let tokens = Tokenizer::new_with_mode(
+        b"#import <identity.h>\n#import <special.h>\n",
+        stream,
+        &mut strings,
+        LexerMode::Assembly,
+    )
+    .tokenize();
+    let mut out = Vec::new();
+    write_preprocessed(
+        &mut out,
+        &tokens,
+        &strings,
+        "t.S",
+        InitialDefinitions::default(),
+        Layout {
+            markers: false,
+            language: LexerMode::Assembly,
+            preprocessed: false,
+        },
+    )
+    .unwrap();
+    let rendered = String::from_utf8(out).unwrap();
+    assert!(
+        rendered.contains("<identity.h>") && rendered.contains("<special.h>"),
+        "expected <identity.h> and <special.h> preserved, got:\n{rendered}"
+    );
+}

@@ -62,18 +62,21 @@ mod verbose_asm {
 
         // A trailing annotation on an instruction line, in the right dialect.
         assert!(
-            x86.lines()
-                .any(|l| l.trim_start().starts_with("mov") && l.contains(" # ")),
+            x86.lines().any(|l| (l.trim_start().starts_with("mov")
+                || l.trim_start().starts_with("add"))
+                && l.contains(" # ")),
             "x86-64 annotations must use `#`:\n{x86}"
         );
         assert!(
-            arm.lines()
-                .any(|l| l.trim_start().starts_with("mov") && l.contains(" // ")),
+            arm.lines().any(|l| (l.trim_start().starts_with("mov")
+                || l.trim_start().starts_with("add"))
+                && l.contains(" // ")),
             "aarch64 annotations must use `//`:\n{arm}"
         );
         assert!(
-            !arm.lines()
-                .any(|l| l.trim_start().starts_with("mov") && l.contains(" # ")),
+            !arm.lines().any(|l| (l.trim_start().starts_with("mov")
+                || l.trim_start().starts_with("add"))
+                && l.contains(" # ")),
             "a trailing `#` on aarch64 parses as an immediate:\n{arm}"
         );
     }

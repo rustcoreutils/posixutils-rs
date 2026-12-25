@@ -13,9 +13,10 @@ use super::codegen::Aarch64CodeGen;
 use super::lir::{Aarch64Inst, GpOperand, MemAddr};
 use super::regalloc::{Loc, Reg, VReg};
 use crate::abi::aapcs64::{StackSlot, StackedArgs};
+use crate::abi::{complex_fp_info, eightbyte_bytes};
 use crate::abi::{ArgClass, HfaBase, RegClass};
 use crate::arch::eh::CallArgsArea;
-use crate::arch::lir::{complex_fp_info, eightbyte_bytes, CallTarget, FpSize, OperandSize, Symbol};
+use crate::arch::lir::{CallTarget, FpFormat, OperandSize};
 use crate::ir::{Instruction, PseudoId};
 use crate::types::{TypeId, TypeKind, TypeTable};
 use crate::units::{Align, Bits, ByteSize};
@@ -382,7 +383,7 @@ impl Aarch64CodeGen {
                 !is_complex && hfa_regs.is_none() && arg_type.is_some_and(|t| {
                     matches!(
                         types.kind(t),
-                        TypeKind::Struct | TypeKind::Union | TypeKind::Array
+                        TypeKind::Struct | TypeKind::Union | TypeKind::Array | TypeKind::Vector
                     ) && {
                         let abi = crate::abi::get_abi_for_conv(
                             crate::abi::CallingConv::C,
@@ -509,6 +510,7 @@ impl Aarch64CodeGen {
                     int_arg_idx,
                     2,
                     int_arg_regs.len(),
+                    StackedArgs::of(&self.base.target),
                 ) {
                     int_arg_idx = start;
                     let base = self.aggregate_arg_address(arg);
@@ -580,7 +582,7 @@ impl Aarch64CodeGen {
                         kind: StackKind::Scalar,
                     });
                 }
-            } else if arg_type.is_some_and(|t| types.is_plain_int128(t)) {
+            } else if arg_type.is_some_and(|t| types.kind(t) == TypeKind::Int128) {
                 // __int128 uses two consecutive *even-aligned* GP registers.
                 // A *complex* one is not this: thirty-two bytes travel by
                 // reference (stage C.12), and fall to the single-register arm
@@ -591,6 +593,7 @@ impl Aarch64CodeGen {
                     int_arg_idx,
                     2,
                     int_arg_regs.len(),
+                    StackedArgs::of(&self.base.target),
                 ) {
                     int_arg_idx = start;
                     let loc = self.get_location(arg);
@@ -640,7 +643,9 @@ impl Aarch64CodeGen {
                     int_arg_idx = int_arg_regs.len();
                 }
             } else if int_arg_idx < int_arg_regs.len() {
-                self.emit_move(arg, int_arg_regs[int_arg_idx], arg_size);
+                let dst = int_arg_regs[int_arg_idx];
+                self.emit_move(arg, dst, arg_size);
+                self.extend_narrow_int_reg(dst, arg_type, types);
                 int_arg_idx += 1;
             } else {
                 stack_args_info.push(StackArg {
@@ -691,7 +696,10 @@ impl Aarch64CodeGen {
             offset,
         } in placed
         {
-            if stack_arg.typ.is_some_and(|t| types.is_plain_int128(t)) {
+            if stack_arg
+                .typ
+                .is_some_and(|t| types.kind(t) == TypeKind::Int128)
+            {
                 // Int128: store both 64-bit halves. A complex one is a
                 // pointer in a single eight-byte slot, which is what
                 // `StackedArgs::slot` reserved for it -- writing sixteen here
@@ -1043,7 +1051,7 @@ impl Aarch64CodeGen {
         let elem = match abi.classify_param(typ, types) {
             ArgClass::Hfa { base, .. } => HfaElem::of(base),
             _ => HfaElem {
-                size: FpSize::Double,
+                size: FpFormat::Binary64,
                 bytes: 8,
             },
         };
@@ -1075,7 +1083,7 @@ impl Aarch64CodeGen {
             // `-fno-plt` in position-independent code: the address from the
             // GOT, in the register an indirect call uses. Position-dependent
             // code calls directly, as gcc's does.
-            let sym = Symbol::extern_sym(func_name);
+            let sym = self.base.extern_sym(func_name);
             self.push_lir(Aarch64Inst::AdrpGotPage {
                 sym: sym.clone(),
                 dst: Reg::X16,
@@ -1090,7 +1098,7 @@ impl Aarch64CodeGen {
             });
         } else {
             self.push_lir(Aarch64Inst::Bl {
-                target: CallTarget::Direct(Symbol::global(func_name)),
+                target: CallTarget::Direct(self.base.global_sym(func_name)),
             });
             // The second return of a function that returns twice comes by
             // an indirect jump, so under `bti` it lands on `bti j`, which gcc
@@ -1136,11 +1144,17 @@ impl Aarch64CodeGen {
         }
     }
 
-    /// Extend a narrow (<32-bit) scalar integer return value in `w0` to 32
-    /// bits according to its C type's signedness. AAPCS64 leaves upper bits of
-    /// `w0` unspecified for narrow integer returns from foreign callees (A64-1).
-    fn extend_narrow_return_x0(&mut self, insn: &Instruction, types: &TypeTable) {
-        let Some(ty) = insn.typ else {
+    /// Extend a narrow (<32-bit) scalar integer in `reg` to 32 bits according
+    /// to its C type's signedness. Used at ABI boundaries (call arguments,
+    /// return values, and call results) so narrow `++`/`--`, 128-bit
+    /// truncations, and foreign callees never leave dirty upper bits.
+    pub(super) fn extend_narrow_int_reg(
+        &mut self,
+        reg: Reg,
+        ty: Option<crate::types::TypeId>,
+        types: &TypeTable,
+    ) {
+        let Some(ty) = ty else {
             return;
         };
         if matches!(types.kind(ty), TypeKind::Struct | TypeKind::Union)
@@ -1157,23 +1171,23 @@ impl Aarch64CodeGen {
         self.push_lir(match (bits.get(), signed) {
             (1..=8, true) => Aarch64Inst::Sxtb {
                 dst_size: OperandSize::B32,
-                src: Reg::X0,
-                dst: Reg::X0,
+                src: reg,
+                dst: reg,
             },
-            (1..=8, false) => Aarch64Inst::Uxtb {
-                src: Reg::X0,
-                dst: Reg::X0,
-            },
+            (1..=8, false) => Aarch64Inst::Uxtb { src: reg, dst: reg },
             (_, true) => Aarch64Inst::Sxth {
                 dst_size: OperandSize::B32,
-                src: Reg::X0,
-                dst: Reg::X0,
+                src: reg,
+                dst: reg,
             },
-            (_, false) => Aarch64Inst::Uxth {
-                src: Reg::X0,
-                dst: Reg::X0,
-            },
+            (_, false) => Aarch64Inst::Uxth { src: reg, dst: reg },
         });
+    }
+
+    /// Extend a narrow (<32-bit) scalar integer return value in `w0` to 32
+    /// bits according to its C type's signedness.
+    fn extend_narrow_return_x0(&mut self, insn: &Instruction, types: &TypeTable) {
+        self.extend_narrow_int_reg(Reg::X0, insn.typ, types);
     }
 
     /// Handle call return value using ABI classification.
@@ -1332,19 +1346,19 @@ impl Aarch64CodeGen {
         match dst_loc {
             Loc::Stack(offset) => {
                 self.push_lir(Aarch64Inst::StrFp {
-                    size: FpSize::Double,
+                    size: FpFormat::Binary64,
                     src: VReg::V0,
                     addr: self.stack_mem(*offset),
                 });
                 self.push_lir(Aarch64Inst::StrFp {
-                    size: FpSize::Double,
+                    size: FpFormat::Binary64,
                     src: VReg::V1,
                     addr: self.stack_mem_plus(*offset, 8),
                 });
             }
             Loc::Reg(r) => {
                 self.push_lir(Aarch64Inst::StrFp {
-                    size: FpSize::Double,
+                    size: FpFormat::Binary64,
                     src: VReg::V0,
                     addr: MemAddr::BaseOffset {
                         base: *r,
@@ -1352,7 +1366,7 @@ impl Aarch64CodeGen {
                     },
                 });
                 self.push_lir(Aarch64Inst::StrFp {
-                    size: FpSize::Double,
+                    size: FpFormat::Binary64,
                     src: VReg::V1,
                     addr: MemAddr::BaseOffset {
                         base: *r,
@@ -1368,10 +1382,10 @@ impl Aarch64CodeGen {
     /// Store an HFA return value from V0-V3 into the destination.
     fn handle_hfa_return(&mut self, dst_loc: &Loc, count: u8, base: HfaBase) {
         let (fp_size, elem_size) = match base {
-            HfaBase::Float16 => (FpSize::Half, 2),
-            HfaBase::Float32 => (FpSize::Single, 4),
-            HfaBase::Float64 | HfaBase::ShortVector64 => (FpSize::Double, 8),
-            HfaBase::Float128 | HfaBase::ShortVector128 => (FpSize::Quad, 16),
+            HfaBase::Float16 => (FpFormat::Binary16, 2),
+            HfaBase::Float32 => (FpFormat::Binary32, 4),
+            HfaBase::Float64 | HfaBase::ShortVector64 => (FpFormat::Binary64, 8),
+            HfaBase::Float128 | HfaBase::ShortVector128 => (FpFormat::Binary128, 16),
         };
 
         let vregs = [VReg::V0, VReg::V1, VReg::V2, VReg::V3];
@@ -1410,7 +1424,7 @@ impl Aarch64CodeGen {
 /// `_Complex` stride.
 #[derive(Clone, Copy)]
 pub(super) struct HfaElem {
-    pub(super) size: FpSize,
+    pub(super) size: FpFormat,
     pub(super) bytes: i64,
 }
 
@@ -1422,10 +1436,10 @@ impl HfaElem {
 
     pub(super) fn of(base: HfaBase) -> HfaElem {
         let size = match base {
-            HfaBase::Float16 => FpSize::Half,
-            HfaBase::Float32 => FpSize::Single,
-            HfaBase::Float64 | HfaBase::ShortVector64 => FpSize::Double,
-            HfaBase::Float128 | HfaBase::ShortVector128 => FpSize::Quad,
+            HfaBase::Float16 => FpFormat::Binary16,
+            HfaBase::Float32 => FpFormat::Binary32,
+            HfaBase::Float64 | HfaBase::ShortVector64 => FpFormat::Binary64,
+            HfaBase::Float128 | HfaBase::ShortVector128 => FpFormat::Binary128,
         };
         HfaElem {
             size,

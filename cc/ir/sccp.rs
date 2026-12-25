@@ -272,13 +272,9 @@ impl SparseAnalysis for Solver {
 
             // Everything else. See the doc comment above.
             //
-            // `Lo64`/`Hi64`/`Pair64`/`AddC`/`AdcC`/`SubC`/`SbcC`/`UMulHi`
-            // land here deliberately and must stay: `arch::mapping` runs
-            // before the optimizer, so they are present, and neither is
-            // ordinary arithmetic. `AdcC`/`SbcC` take their carry from a
-            // *flag*; their third operand names the producing instruction so
-            // the scheduler keeps the pair adjacent, and reading it as a
-            // value would be reading something else entirely.
+            // `Lo64`/`Hi64`/`Pair64`/`UMulHi` land here deliberately: they are
+            // introduced by target mapping after the optimizer, and are not
+            // ordinary single-word arithmetic.
             _ => Val::Bottom,
         }
     }
@@ -434,11 +430,14 @@ mod tests {
     }
 
     /// `lower::eliminate_phi_nodes` finds a phi's incoming value by scanning
-    /// for the opcode, so rewriting one deletes that value silently.
+    /// for the opcode, so rewriting a live `PhiSource` (whose own value is
+    /// constant `5` while the phi itself does not fold) would delete that
+    /// incoming value silently.
     #[test]
     fn sccp_never_rewrites_a_phisource() {
-        let mut func = diamond(Pseudo::val(PseudoId(1), 1), 5, 5);
+        let mut func = diamond(Pseudo::arg(PseudoId(1), 0), 5, 9);
         run(&mut func);
+        assert_eq!(func.blocks[3].insns[0].op, Opcode::Phi);
         assert_eq!(func.blocks[1].insns[0].op, Opcode::PhiSource);
     }
 
@@ -577,7 +576,7 @@ mod tests {
             Opcode::Load,
             Opcode::Call,
             Opcode::UMulHi,
-            Opcode::AdcC,
+            Opcode::Pair64,
             Opcode::Lo64,
             Opcode::FAdd,
             Opcode::VaArg,
@@ -679,7 +678,8 @@ mod tests {
         func.entry = BasicBlockId(0);
 
         run(&mut func);
-        assert_eq!(func.blocks[0].insns[1].op, Opcode::Add);
+        assert_eq!(func.blocks[0].insns[1].op, Opcode::SetVal);
+        assert_eq!(func.const_val(PseudoId(3)), Some(7));
     }
 
     /// An `asm goto` block ends in an ordinary `Br` to its fallthrough; the

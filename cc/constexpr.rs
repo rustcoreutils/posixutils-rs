@@ -156,7 +156,7 @@ fn normalize(types: &TypeTable, typ: Option<TypeId>, value: i128) -> i128 {
     if types.kind(t) == TypeKind::Bool {
         return (value != 0) as i128;
     }
-    reduce_to_width(value, types.value_bits(t).get(), types.is_unsigned(t))
+    reduce_to_width(value, types.effective_integer_bits(t), types.is_unsigned(t))
 }
 
 /// `value` converted to the integer type of `bits` bits and the signedness
@@ -521,6 +521,10 @@ fn eval_unnormalized(env: &impl ConstEnv, scope: ConstScope, expr: &Expr) -> Opt
             // and `(int)(1.5 + 1.5)` came out 2 rather than 3. A complex
             // operand converts by its real part, or to `_Bool` by both.
             let types = env.types();
+            // A cast to a complex type is never an integer constant expression.
+            if types.is_complex(*cast_type) {
+                return None;
+            }
             if inner
                 .typ
                 .is_some_and(|t| types.is_float(t) || types.is_complex(t))
@@ -549,9 +553,13 @@ fn eval_unnormalized(env: &impl ConstEnv, scope: ConstScope, expr: &Expr) -> Opt
             op,
             a,
             b,
-            res,
-            store: false,
-        } => eval_overflow_p(env, scope, *op, a, b, res),
+            dest:
+                crate::parse::ast::CheckedDest::TypeOf {
+                    expr: res,
+                    bits,
+                    unsigned,
+                },
+        } => eval_overflow_p(env, scope, *op, a, b, res, *bits, *unsigned),
 
         _ => None,
     }
@@ -559,12 +567,13 @@ fn eval_unnormalized(env: &impl ConstEnv, scope: ConstScope, expr: &Expr) -> Opt
 
 /// `__builtin_add_overflow_p(a, b, res)` and its `sub`/`mul` siblings, which
 /// gcc makes an integer constant expression when `a` and `b` are: whether
-/// the exact `a op b` fits `res`'s type. gnulib's intprops.h builds
+/// the exact `a op b` fits `(bits, unsigned)`. gnulib's intprops.h builds
 /// `INT_ADD_OVERFLOW` on it, and test-intprops.c puts that in `verify`.
 ///
-/// `res` is read for its type, but it is evaluated, so one with a side
-/// effect makes the call no constant; here it must be a constant itself,
-/// which every `(T) 0` is.
+/// `res` is read for its type (or bit-field precision), but it is evaluated,
+/// so one with a side effect makes the call no constant; here it must be a
+/// constant itself, which every `(T) 0` is.
+#[allow(clippy::too_many_arguments)]
 fn eval_overflow_p(
     env: &impl ConstEnv,
     scope: ConstScope,
@@ -572,6 +581,8 @@ fn eval_overflow_p(
     a: &Expr,
     b: &Expr,
     res: &Expr,
+    bits: u32,
+    unsigned: bool,
 ) -> Option<i128> {
     let types = env.types();
     let dst = res.typ?;
@@ -587,7 +598,7 @@ fn eval_overflow_p(
         CheckedOp::Mul => a.mul(b),
     };
     // A magnitude past u128 fits no type.
-    let fits = exact.is_some_and(|v| v.fits(types.value_bits(dst).get(), types.is_unsigned(dst)));
+    let fits = exact.is_some_and(|v| v.fits(bits, unsigned));
     Some(i128::from(!fits))
 }
 
@@ -1057,7 +1068,7 @@ fn integer_shape(types: &TypeTable, to: TypeId) -> Option<(u32, bool)> {
         return None;
     }
     Some((
-        types.value_bits(to).get().clamp(1, 128),
+        types.effective_integer_bits(to).clamp(1, 128),
         !types.is_unsigned(to),
     ))
 }
@@ -1154,7 +1165,7 @@ pub(crate) fn eval_complex(env: &impl ConstEnv, scope: ConstScope, expr: &Expr) 
             let y = eval_complex_as(env, scope, right, base)?;
             match types.fp_format(base) {
                 Some(_) if rounding_in(env, scope) == FpRounding::Dynamic => None,
-                Some(fmt) => fold_complex_float(*op, x, y, fmt, &types.target()),
+                Some(fmt) => fold_complex_float(*op, x, y, fmt, types.target()),
                 None => fold_complex_int(types, *op, x, y, base),
             }
         }
@@ -1493,13 +1504,13 @@ pub(crate) fn eval_pointer(env: &impl ConstEnv, scope: ConstScope, expr: &Expr) 
 
         ExprKind::Member { expr: base, member } => {
             let base_offset = eval_pointer(env, scope, base)?;
-            Some(base_offset + member_at(env, base.typ?, *member)?.0)
+            base_offset.checked_add(member_at(env, base.typ?, *member)?.0)
         }
 
         ExprKind::Arrow { expr: base, member } => {
             let base_offset = eval_pointer(env, scope, base)?;
             let pointee = env.types().base_type(base.typ?)?;
-            Some(base_offset + member_at(env, pointee, *member)?.0)
+            base_offset.checked_add(member_at(env, pointee, *member)?.0)
         }
 
         ExprKind::Index { array, index } => {
@@ -1510,7 +1521,8 @@ pub(crate) fn eval_pointer(env: &impl ConstEnv, scope: ConstScope, expr: &Expr) 
             // which the scope mechanism exists to accept.
             let idx = eval(env, scope, index)?;
             let elem_type = env.types().base_type(array.typ?)?;
-            Some(base_offset + idx * i128::from(env.types().byte_size(elem_type).get()))
+            let byte_off = idx.checked_mul(i128::from(env.types().byte_size(elem_type).get()))?;
+            base_offset.checked_add(byte_off)
         }
 
         _ => None,

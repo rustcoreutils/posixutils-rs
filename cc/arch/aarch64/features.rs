@@ -15,7 +15,7 @@ use super::frame::UNROLL_LIMIT_BYTES;
 use super::lir::{Aarch64Inst, GpOperand, Hint, MemAddr};
 use super::regalloc::{Loc, Reg, VReg};
 use crate::arch::codegen::BswapSize;
-use crate::arch::lir::{CallTarget, CondCode, Directive, FpSize, OperandSize, Symbol};
+use crate::arch::lir::{CallTarget, CondCode, Directive, FpFormat, OperandSize};
 use crate::ir::Instruction;
 use crate::types::TypeTable;
 use crate::units::{Align, Bits, ByteSize};
@@ -868,7 +868,7 @@ impl Aarch64CodeGen {
         let (_, scratch1, _) = Reg::scratch_regs();
 
         if is_fp {
-            let fp_size = FpSize::from_bits(type_bits, &self.base.target);
+            let fp_size = FpFormat::from_bits(type_bits, &self.base.target);
             self.push_lir(Aarch64Inst::LdrFp {
                 size: fp_size,
                 addr: MemAddr::Base(addr),
@@ -1288,7 +1288,7 @@ impl Aarch64CodeGen {
 
         // Move to SIMD register (always use 64-bit for the fmov)
         self.push_lir(Aarch64Inst::FmovFromGp {
-            size: FpSize::Double,
+            size: FpFormat::Binary64,
             src: scratch,
             dst: fp_scratch,
         });
@@ -1307,7 +1307,7 @@ impl Aarch64CodeGen {
 
         // Move result back to GP register (use Single since result is in b0/s0)
         self.push_lir(Aarch64Inst::FmovToGp {
-            size: FpSize::Single,
+            size: FpFormat::Binary32,
             src: fp_scratch,
             dst: scratch,
         });
@@ -1538,6 +1538,9 @@ impl Aarch64CodeGen {
             None => return,
         };
 
+        let align = insn.alloca_align();
+        debug_assert!(align.is_power_of_two() && align >= 16);
+
         // Load size into X9 (scratch register)
         self.emit_move(size, Reg::X9, Bits::new(64));
 
@@ -1554,16 +1557,41 @@ impl Aarch64CodeGen {
             src2: GpOperand::Imm(-16),
             dst: Reg::X9,
         });
+        // For alignments above 16 bytes, reserve `(align - 16)` extra bytes so
+        // `emit_dynamic_allocation` keeps SP 16-byte aligned and stack-clash
+        // probed, then round the returned pointer up inside the reserved span.
+        if align > 16 {
+            self.push_lir(Aarch64Inst::Add {
+                size: OperandSize::B64,
+                src1: Reg::X9,
+                src2: GpOperand::Imm((align - 16) as i64),
+                dst: Reg::X9,
+            });
+        }
 
         // Subtract from stack pointer
         self.emit_dynamic_allocation();
 
-        // Return new stack pointer
+        // Return aligned pointer within the allocated span
         self.push_lir(Aarch64Inst::Mov {
             size: OperandSize::B64,
             src: GpOperand::Reg(Reg::SP),
             dst: Reg::X9,
         });
+        if align > 16 {
+            self.push_lir(Aarch64Inst::Add {
+                size: OperandSize::B64,
+                src1: Reg::X9,
+                src2: GpOperand::Imm((align - 1) as i64),
+                dst: Reg::X9,
+            });
+            self.push_lir(Aarch64Inst::And {
+                size: OperandSize::B64,
+                src1: Reg::X9,
+                src2: GpOperand::Imm(-(align as i64)),
+                dst: Reg::X9,
+            });
+        }
 
         // Store result
         let dst_loc = self.get_location(target);
@@ -1634,7 +1662,7 @@ impl Aarch64CodeGen {
         self.emit_move(insn.src[0], Reg::X0, Bits::new(64));
 
         self.push_lir(Aarch64Inst::Bl {
-            target: CallTarget::Direct(Symbol::global(insn.library_callee())),
+            target: CallTarget::Direct(self.base.global_sym(insn.library_callee())),
         });
 
         // All three return the destination pointer.

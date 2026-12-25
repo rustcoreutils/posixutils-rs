@@ -15,7 +15,7 @@
 use clap::Parser;
 use gettextrs::gettext;
 use posixutils_cc::diag::{self, Position};
-use posixutils_cc::parse::ast::{ExprKind, ExternalDecl, Label, Stmt};
+use posixutils_cc::parse::ast::{AstVisit, ExprKind, ExternalDecl, Stmt};
 use posixutils_cc::parse::Parser as CParser;
 use posixutils_cc::ppargs;
 use posixutils_cc::strings::StringTable;
@@ -159,8 +159,7 @@ impl CrossRef {
 
 // AST Walking
 
-/// Walk an expression to find symbol references
-fn extract_refs_from_expr(
+fn record_expr_ref(
     expr: &posixutils_cc::parse::ast::Expr,
     strings: &StringTable,
     symbols: &SymbolTable,
@@ -172,214 +171,45 @@ fn extract_refs_from_expr(
             let sym_name = strings.get(name_id).to_string();
             xref.add_reference_at(&sym_name, expr.pos);
         }
-        ExprKind::FuncName => {
-            // __func__ is a special identifier, not a user-defined symbol
-        }
-        ExprKind::Call { func, args, .. } => {
-            extract_refs_from_expr(func, strings, symbols, xref);
-            for arg in args {
-                extract_refs_from_expr(arg, strings, symbols, xref);
-            }
-        }
-        ExprKind::Unary { operand, .. } => {
-            extract_refs_from_expr(operand, strings, symbols, xref);
-        }
-        ExprKind::Binary { left, right, .. } => {
-            extract_refs_from_expr(left, strings, symbols, xref);
-            extract_refs_from_expr(right, strings, symbols, xref);
-        }
-        ExprKind::Assign { target, value, .. } => {
-            extract_refs_from_expr(target, strings, symbols, xref);
-            extract_refs_from_expr(value, strings, symbols, xref);
-        }
-        ExprKind::PostInc(e) | ExprKind::PostDec(e) => {
-            extract_refs_from_expr(e, strings, symbols, xref);
-        }
-        ExprKind::Conditional {
-            cond,
-            then_expr,
-            else_expr,
-        } => {
-            extract_refs_from_expr(cond, strings, symbols, xref);
-            extract_refs_from_expr(then_expr, strings, symbols, xref);
-            extract_refs_from_expr(else_expr, strings, symbols, xref);
-        }
-        ExprKind::CondElvis { cond, else_expr } => {
-            extract_refs_from_expr(cond, strings, symbols, xref);
-            extract_refs_from_expr(else_expr, strings, symbols, xref);
-        }
-        ExprKind::Member { expr, member } | ExprKind::Arrow { expr, member } => {
-            extract_refs_from_expr(expr, strings, symbols, xref);
+        ExprKind::Member { member, .. } | ExprKind::Arrow { member, .. } => {
             // The member name is a symbol in its own right; without this, `s.x`
             // contributed a reference to `s` but none to `x`.
             xref.add_reference_at(strings.get(*member), expr.pos);
-        }
-        ExprKind::Index { array, index } => {
-            extract_refs_from_expr(array, strings, symbols, xref);
-            extract_refs_from_expr(index, strings, symbols, xref);
-        }
-        ExprKind::Cast { expr, .. } => {
-            extract_refs_from_expr(expr, strings, symbols, xref);
-        }
-        ExprKind::SizeofExpr(e) | ExprKind::AlignofExpr(e) => {
-            extract_refs_from_expr(e, strings, symbols, xref);
-        }
-        ExprKind::Comma(exprs)
-        | ExprKind::InlineLibraryCall { args: exprs, .. }
-        | ExprKind::MachineBuiltin { args: exprs, .. } => {
-            for e in exprs {
-                extract_refs_from_expr(e, strings, symbols, xref);
-            }
-        }
-        ExprKind::InitList { elements } | ExprKind::CompoundLiteral { elements, .. } => {
-            for elem in elements {
-                extract_refs_from_expr(&elem.value, strings, symbols, xref);
-            }
-        }
-        ExprKind::VaStart { ap, .. } => {
-            extract_refs_from_expr(ap, strings, symbols, xref);
-        }
-        ExprKind::VaArg { ap, .. } => {
-            extract_refs_from_expr(ap, strings, symbols, xref);
-        }
-        ExprKind::VaEnd { ap } => {
-            extract_refs_from_expr(ap, strings, symbols, xref);
-        }
-        ExprKind::VaCopy { dest, src } => {
-            extract_refs_from_expr(dest, strings, symbols, xref);
-            extract_refs_from_expr(src, strings, symbols, xref);
-        }
-        ExprKind::Bswap16 { arg }
-        | ExprKind::Bswap32 { arg }
-        | ExprKind::Bswap64 { arg }
-        | ExprKind::Ctz { arg }
-        | ExprKind::Ctzl { arg }
-        | ExprKind::Ctzll { arg }
-        | ExprKind::Clz { arg }
-        | ExprKind::Clzl { arg }
-        | ExprKind::Clzll { arg }
-        | ExprKind::Clrsb { arg }
-        | ExprKind::Clrsbl { arg }
-        | ExprKind::Clrsbll { arg }
-        | ExprKind::Popcount { arg }
-        | ExprKind::Popcountl { arg }
-        | ExprKind::Popcountll { arg }
-        | ExprKind::Alloca { size: arg }
-        | ExprKind::StackRestore { ptr: arg }
-        | ExprKind::ClearPadding { ptr: arg, .. } => {
-            extract_refs_from_expr(arg, strings, symbols, xref);
         }
         _ => {}
     }
 }
 
-/// Walk a statement to find symbol references
+/// Walk an expression exhaustively to find symbol references.
+fn extract_refs_from_expr(
+    expr: &posixutils_cc::parse::ast::Expr,
+    strings: &StringTable,
+    symbols: &SymbolTable,
+    xref: &mut CrossRef,
+) {
+    expr.walk_nodes(&mut |node| match node {
+        AstVisit::Decl(d) => {
+            let name = strings.get(symbols.get(d.symbol).name).to_string();
+            xref.add_definition_at(&name, d.pos);
+        }
+        AstVisit::Expr(e) => record_expr_ref(e, strings, symbols, xref),
+    });
+}
+
+/// Walk a statement exhaustively to find symbol definitions and references.
 fn extract_refs_from_stmt(
     stmt: &Stmt,
     strings: &StringTable,
     symbols: &SymbolTable,
     xref: &mut CrossRef,
 ) {
-    match stmt {
-        Stmt::Empty => {}
-        Stmt::Expr(expr) => {
-            extract_refs_from_expr(expr, strings, symbols, xref);
+    stmt.walk(&mut |node| match node {
+        AstVisit::Decl(d) => {
+            let name = strings.get(symbols.get(d.symbol).name).to_string();
+            xref.add_definition_at(&name, d.pos);
         }
-        Stmt::Block(items) => {
-            for item in items {
-                match item {
-                    posixutils_cc::parse::ast::BlockItem::Statement(s) => {
-                        extract_refs_from_stmt(s, strings, symbols, xref);
-                    }
-                    posixutils_cc::parse::ast::BlockItem::Declaration(decl) => {
-                        for d in &decl.declarators {
-                            let name = strings.get(symbols.get(d.symbol).name).to_string();
-                            // The declarator carries its own position, so a
-                            // local with no initializer is still recorded.
-                            xref.add_definition_at(&name, d.pos);
-                            if let Some(init) = &d.init {
-                                extract_refs_from_expr(init, strings, symbols, xref);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        Stmt::If {
-            cond,
-            then_stmt,
-            else_stmt,
-        } => {
-            extract_refs_from_expr(cond, strings, symbols, xref);
-            extract_refs_from_stmt(then_stmt, strings, symbols, xref);
-            if let Some(else_s) = else_stmt {
-                extract_refs_from_stmt(else_s, strings, symbols, xref);
-            }
-        }
-        Stmt::While { cond, body } => {
-            extract_refs_from_expr(cond, strings, symbols, xref);
-            extract_refs_from_stmt(body, strings, symbols, xref);
-        }
-        Stmt::DoWhile { body, cond } => {
-            extract_refs_from_stmt(body, strings, symbols, xref);
-            extract_refs_from_expr(cond, strings, symbols, xref);
-        }
-        Stmt::For {
-            init,
-            cond,
-            post,
-            body,
-        } => {
-            if let Some(i) = init {
-                match i {
-                    posixutils_cc::parse::ast::ForInit::Expression(e) => {
-                        extract_refs_from_expr(e, strings, symbols, xref);
-                    }
-                    posixutils_cc::parse::ast::ForInit::Declaration(d) => {
-                        for decl in &d.declarators {
-                            let name = strings.get(symbols.get(decl.symbol).name).to_string();
-                            xref.add_definition_at(&name, decl.pos);
-                            if let Some(init_expr) = &decl.init {
-                                extract_refs_from_expr(init_expr, strings, symbols, xref);
-                            }
-                        }
-                    }
-                }
-            }
-            if let Some(c) = cond {
-                extract_refs_from_expr(c, strings, symbols, xref);
-            }
-            if let Some(p) = post {
-                extract_refs_from_expr(p, strings, symbols, xref);
-            }
-            extract_refs_from_stmt(body, strings, symbols, xref);
-        }
-        Stmt::Return(Some(expr)) => {
-            extract_refs_from_expr(expr, strings, symbols, xref);
-        }
-        Stmt::Switch { expr, body } => {
-            extract_refs_from_expr(expr, strings, symbols, xref);
-            extract_refs_from_stmt(body, strings, symbols, xref);
-        }
-        // A computed goto's target references identifiers like any other
-        // expression.
-        Stmt::GotoIndirect { target, .. } => {
-            extract_refs_from_expr(target, strings, symbols, xref);
-        }
-        Stmt::Labeled { labels, stmt } => {
-            for label in labels {
-                if let Label::Case(expr, high) = label {
-                    extract_refs_from_expr(expr, strings, symbols, xref);
-                    // Both endpoints of a range label can reference identifiers.
-                    if let Some(high) = high {
-                        extract_refs_from_expr(high, strings, symbols, xref);
-                    }
-                }
-            }
-            extract_refs_from_stmt(stmt, strings, symbols, xref);
-        }
-        _ => {}
-    }
+        AstVisit::Expr(e) => record_expr_ref(e, strings, symbols, xref),
+    });
 }
 
 // Macro cross-referencing

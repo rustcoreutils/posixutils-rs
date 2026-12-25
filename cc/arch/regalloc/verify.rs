@@ -124,10 +124,10 @@ pub struct Assignment<'a, U, L> {
     /// such as the canary's, and registers no value may be handed -- the
     /// frame base, a global register variable, a codegen scratch.
     pub reserved: Vec<(&'static str, Cell<U>)>,
-    /// May a def in this cell share it with a source of the same instruction
-    /// that dies there? Only where the backend reads every source before it
-    /// writes the def.
-    pub def_may_share_src: &'a dyn Fn(&Instruction, &Cell<U>) -> bool,
+    /// May a def in this cell share it with `src` of the same instruction
+    /// when `src` dies there? Only where the backend reads every other source
+    /// before writing the def.
+    pub def_may_share_src: &'a dyn Fn(&Instruction, PseudoId, &Cell<U>) -> bool,
 }
 
 /// What kind of collision a [`Violation`] is.
@@ -754,7 +754,7 @@ where
                 };
                 let shared = cells.iter().any(|&c| {
                     self.table.overlaps[c].iter().any(|o| src_cells.contains(o))
-                        && !(self.a.def_may_share_src)(insn, &self.table.cells[c])
+                        && !(self.a.def_may_share_src)(insn, s, &self.table.cells[c])
                 });
                 if shared {
                     hits.push((
@@ -1077,7 +1077,8 @@ mod tests {
         let mut locations: HashMap<PseudoId, Loc> =
             placed.iter().map(|&(n, l)| (p(n), l)).collect();
         locations.insert(ONE, Loc::Imm);
-        let def_may_share_src = |insn: &Instruction, _: &Cell<u8>| share || insn.op == Opcode::Copy;
+        let def_may_share_src =
+            |insn: &Instruction, _: PseudoId, _: &Cell<u8>| share || insn.op == Opcode::Copy;
         check_assignment(&Assignment {
             func,
             live_out: &liveness.live_out,

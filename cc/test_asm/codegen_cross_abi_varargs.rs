@@ -392,15 +392,16 @@ long v_cx(double _Complex z, ...)
     let asm = asm_for("aarch64_va_named_regs", AARCH64_LINUX, src);
     let body = body_of(&asm, "v_cx");
 
-    // -64 and -96 as unsigned 16-bit halves.
+    // -64 is `movn w_, #63` (`~63 == -64`) and -96 is `movn w_, #95` (`~95 == -96`),
+    // or their 16-bit two's-complement halves.
     let gr = (-64i32 as u32) & 0xffff;
     let vr = (-96i32 as u32) & 0xffff;
     assert!(
-        body.contains(&format!("#{gr}")),
+        body.contains("movn w9, #63") || body.contains(&format!("#{gr}")),
         "__gr_offs must be -64 (no general register taken):\n{body}"
     );
     assert!(
-        body.contains(&format!("#{vr}")),
+        body.contains("movn w9, #95") || body.contains(&format!("#{vr}")),
         "__vr_offs must be -96 (two V registers taken):\n{body}"
     );
 }
@@ -802,8 +803,7 @@ __int128 call_even(__int128 u) { return wide(0, u); }
 ///
 /// clang's own caller does *not* do this: it stacks an over-aligned aggregate
 /// a legalized element at a time in eight-byte granules, disagreeing with its
-/// own `va_arg`. c17 follows `va_arg`. See the divergence recorded in
-/// `cc/DECISIONS.md`.
+/// own `va_arg`. c17 follows `va_arg`.
 ///
 /// Asserted on assembly because it cannot be executed here: there is no macOS
 /// runner and qemu cannot run Mach-O.

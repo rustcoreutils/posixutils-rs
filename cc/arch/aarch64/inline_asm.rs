@@ -17,12 +17,10 @@ use crate::arch::aarch64::regalloc::{
     asm_pinned_regs_aarch64, parse_gp_clobber_name, Loc, Reg, VReg,
 };
 use crate::arch::asm_constraints::{
-    canonical_int, AsmAccess, AsmMemClass, AsmOperandClass, AsmRegClass, FlagCondition,
+    canonical_int, AsmMemClass, AsmOperandClass, AsmRegClass, FlagCondition,
 };
 use crate::arch::codegen::{impossible_constant, AsmOperandValue};
-use crate::arch::lir::{
-    plan_parallel_moves, Directive, FpSize, Label, MoveStep, OperandSize, Symbol,
-};
+use crate::arch::lir::{plan_parallel_moves, Directive, FpFormat, Label, MoveStep, OperandSize};
 use crate::ir::{AsmData, Instruction, PseudoId};
 use crate::units::Bits;
 
@@ -69,7 +67,7 @@ enum OperandSetup {
 struct OperandRegs {
     clobbered: Vec<Reg>,
     ip: Vec<Reg>,
-    /// Free allocatable GP registers at this asm position (A64-8).
+    /// Free allocatable GP registers at this asm position.
     free_gp: Vec<Reg>,
     legalize_reg_free: bool,
     /// Offer X15 before the others: the statement has an operand that may
@@ -305,12 +303,17 @@ impl Aarch64CodeGen {
         // Flag outputs, read off the flags once the template has run:
         // (condition, destination, operand size in bits).
         let mut flag_outputs: Vec<(FlagCondition, Loc, Bits)> = Vec::new();
+        // Vector register assigned to each output (if any), so tied inputs
+        // load into the same scratch VReg.
+        let mut vec_output_vregs: Vec<Option<VReg>> = vec![None; asm_data.outputs.len()];
+        // Tied non-memory outputs placed in memory (e.g. spilled `+rm`):
+        // `(output_loc, input_pseudo, size)` copied before the template runs.
+        let mut mem_input_moves: Vec<(Loc, PseudoId, Bits)> = Vec::new();
 
         // Process output operands (they go first: %0, %1, etc.)
         for (idx, output) in asm_data.outputs.iter().enumerate() {
             let loc = self.get_location(output.pseudo);
             let requires_mem = output.is_memory();
-            let read_write = output.class.access == AsmAccess::ReadWrite;
             let op_size = output.size;
             let op_name = output.name.clone();
             let mk = |value: AsmOperandValue<Reg>| crate::arch::AsmOperandSlot {
@@ -338,10 +341,6 @@ impl Aarch64CodeGen {
                     ) else {
                         continue;
                     };
-                    // A `"+r"` operand's value goes in before the template.
-                    if read_write {
-                        pinned_in.push(m.clone());
-                    }
                     pinned_out.push(m);
                 }
                 continue;
@@ -368,10 +367,8 @@ impl Aarch64CodeGen {
                         slots.push(mk(AsmOperandValue::RegName(
                             Self::vreg_name(v, op_size).to_string(),
                         )));
+                        vec_output_vregs[idx] = Some(v);
                         vec_output_moves.push((v, loc.clone(), op_size));
-                        if read_write {
-                            vec_input_moves.push((v, loc.clone(), op_size));
-                        }
                     }
                     None => {
                         crate::diag::error(
@@ -399,15 +396,6 @@ impl Aarch64CodeGen {
                     };
                     slots.push(mk(AsmOperandValue::Reg(reg)));
                     gp_output_moves.push((reg, loc.clone(), op_size));
-                    if read_write {
-                        addr_regs.setups.push((
-                            reg,
-                            OperandSetup::Value {
-                                pseudo: output.pseudo,
-                                size: op_size,
-                            },
-                        ));
-                    }
                 }
                 _ if requires_mem => {
                     let mem_str = self.memory_operand(
@@ -441,66 +429,49 @@ impl Aarch64CodeGen {
         // output's slot already holds the value, the address, or the vector
         // move.
         let mut hidden: Vec<usize> = Vec::new();
+        let mut tied_loaded = vec![false; num_outputs];
 
         // Process input operands
         for (input_idx, input) in asm_data.inputs.iter().enumerate() {
             if let Some(match_idx) = input.matching_output {
-                if match_idx < num_outputs && input.is_hidden_readwrite_input() {
-                    hidden.push(match_idx);
-                    continue;
-                }
-                // Tied to a pinned output, whose pseudo the linearizer gave
-                // this input's value: loaded into the pin before the
-                // template.
-                if let Some(pin) = pins.get(match_idx).copied().flatten() {
-                    let pseudo = asm_data.outputs[match_idx].pseudo;
-                    let mut slot = slots[match_idx].clone();
-                    slot.name = input.name.clone();
-                    slots.push(slot);
-                    if self.get_location(pseudo) != Loc::Reg(pin) {
-                        if let Some(m) = self.pinned_move(
-                            pin,
-                            pseudo,
-                            input.size,
-                            &mut addr_regs,
-                            &mut gp_scratch,
-                            insn,
-                        ) {
-                            pinned_in.push(m);
+                if match_idx < num_outputs {
+                    let out = &asm_data.outputs[match_idx];
+                    if !out.is_memory() && !tied_loaded[match_idx] {
+                        tied_loaded[match_idx] = true;
+                        if let Some(v) = vec_output_vregs[match_idx] {
+                            vec_input_moves.push((v, self.get_location(input.pseudo), input.size));
+                        } else if let Some(reg) = slots[match_idx].reg() {
+                            if self.get_location(input.pseudo) != Loc::Reg(reg) {
+                                if let Some(m) = self.pinned_move(
+                                    reg,
+                                    input.pseudo,
+                                    input.size,
+                                    &mut addr_regs,
+                                    &mut gp_scratch,
+                                    insn,
+                                ) {
+                                    pinned_in.push(m);
+                                }
+                            }
+                        } else {
+                            let out_loc = self.get_location(out.pseudo);
+                            let in_loc = self.get_location(input.pseudo);
+                            if out_loc != in_loc && !matches!(out_loc, Loc::Imm(_)) {
+                                mem_input_moves.push((out_loc, input.pseudo, input.size));
+                            }
                         }
                     }
-                    continue;
-                }
-                // An explicit tied input (`"0"`) names its output's operand:
-                // the same register, holding the input's value -- which the
-                // linearizer put in the output's own pseudo. When that output
-                // was given a scratch, the value has to be loaded into it.
-                if match_idx < num_outputs && slots[match_idx].reg().is_some() {
-                    let mut slot = slots[match_idx].clone();
-                    slot.name = input.name.clone();
-                    if let Some(&(reg, _, size)) = gp_output_moves
-                        .iter()
-                        .find(|(r, _, _)| Some(*r) == slots[match_idx].reg())
-                    {
-                        let pseudo = asm_data.outputs[match_idx].pseudo;
-                        addr_regs
-                            .setups
-                            .push((reg, OperandSetup::Value { pseudo, size }));
+                    if input.is_hidden_readwrite_input() {
+                        hidden.push(match_idx);
+                    } else {
+                        let mut slot = slots[match_idx].clone();
+                        slot.name = input.name.clone();
+                        slots.push(slot);
                     }
-                    slots.push(slot);
                     continue;
                 }
             }
-            // Handle matching constraints - use the matched output's location
-            let loc = if let Some(match_idx) = input.matching_output {
-                if match_idx < num_outputs {
-                    self.get_location(asm_data.outputs[match_idx].pseudo)
-                } else {
-                    self.get_location(input.pseudo)
-                }
-            } else {
-                self.get_location(input.pseudo)
-            };
+            let loc = self.get_location(input.pseudo);
             let class = &input.class;
             let requires_mem = input.is_memory();
             let op_size = input.size;
@@ -554,7 +525,7 @@ impl Aarch64CodeGen {
                 // with any offset on it -- see
                 // `ir::asm_operand::resolve_immediates`.
                 Loc::Global(name) if class.is_immediate_only() => {
-                    let sym = Symbol::named(name);
+                    let sym = self.base.named_sym(name);
                     let sym = sym.format_for_target(&self.base.target);
                     slots.push(mk(AsmOperandValue::Symbol(
                         crate::arch::codegen::asm_symbol_constant(&sym, input.offset),
@@ -639,9 +610,9 @@ impl Aarch64CodeGen {
                             continue;
                         };
                         let fp_size = match imm_size.get() {
-                            16 => FpSize::Half,
-                            32 => FpSize::Single,
-                            _ => FpSize::Double,
+                            16 => FpFormat::Binary16,
+                            32 => FpFormat::Binary32,
+                            _ => FpFormat::Binary64,
                         };
                         self.push_lir(Aarch64Inst::FmovFromGp {
                             size: fp_size,
@@ -705,9 +676,9 @@ impl Aarch64CodeGen {
                         continue;
                     };
                     let fp_size = match op_size.get() {
-                        16 => FpSize::Half,
-                        32 => FpSize::Single,
-                        _ => FpSize::Double,
+                        16 => FpFormat::Binary16,
+                        32 => FpFormat::Binary32,
+                        _ => FpFormat::Binary64,
                     };
                     self.push_lir(Aarch64Inst::FmovToGp {
                         size: fp_size,
@@ -806,6 +777,12 @@ impl Aarch64CodeGen {
         // Load vector operands into their scratch before the template runs.
         for (vreg, loc, size) in &vec_input_moves {
             self.emit_vec_load_from_loc(*vreg, loc, *size, insn.pos);
+        }
+
+        // Copy tied inputs whose non-memory output lives in a memory slot.
+        for (out_loc, pseudo, size) in &mem_input_moves {
+            self.emit_move(*pseudo, Reg::X16, *size);
+            self.emit_move_to_loc(Reg::X16, out_loc, *size);
         }
 
         // Scratch operands, then the pinned ones, then whatever went in X15:
@@ -1176,12 +1153,12 @@ impl Aarch64CodeGen {
         pos: Option<crate::diag::Position>,
     ) {
         let fp_size = match size.get() {
-            16 => FpSize::Half,
-            32 => FpSize::Single,
+            16 => FpFormat::Binary16,
+            32 => FpFormat::Binary32,
             // A sixteen-byte operand -- a vector, a binary128 -- is the
             // whole Q register.
-            128 => FpSize::Quad,
-            _ => FpSize::Double,
+            128 => FpFormat::Binary128,
+            _ => FpFormat::Binary64,
         };
         match loc {
             Loc::VReg(src) => {
@@ -1222,12 +1199,12 @@ impl Aarch64CodeGen {
         pos: Option<crate::diag::Position>,
     ) {
         let fp_size = match size.get() {
-            16 => FpSize::Half,
-            32 => FpSize::Single,
+            16 => FpFormat::Binary16,
+            32 => FpFormat::Binary32,
             // A sixteen-byte operand -- a vector, a binary128 -- is the
             // whole Q register.
-            128 => FpSize::Quad,
-            _ => FpSize::Double,
+            128 => FpFormat::Binary128,
+            _ => FpFormat::Binary64,
         };
         match loc {
             Loc::VReg(dst) => {
@@ -1298,7 +1275,7 @@ impl Aarch64CodeGen {
 mod tests {
     /// An inline asm statement with an early-clobber output and 7 constant
     /// `"r"` inputs must succeed by drawing from free allocatable GP registers
-    /// in addition to the 6 scratch registers (A64-8).
+    /// in addition to the 6 scratch registers.
     #[test]
     fn aarch64_inline_asm_accepts_seven_constant_r_inputs() {
         let asm = crate::test_compile::asm_for(

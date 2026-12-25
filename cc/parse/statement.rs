@@ -25,11 +25,8 @@ impl Parser<'_> {
     /// thousands of consecutive `case` labels, and one recursion per label
     /// overflowed the compiler's stack.
     pub fn parse_statement(&mut self) -> ParseResult<Stmt> {
-        let pos = self.current_pos();
-        self.with_nesting_guard(pos, |p| {
-            let labels = p.parse_labels()?;
-            p.parse_after_labels(labels)
-        })
+        let labels = self.parse_labels()?;
+        self.parse_after_labels(labels)
     }
 
     /// Every label in front of a statement, in source order.
@@ -42,7 +39,14 @@ impl Parser<'_> {
     }
 
     /// The statement `labels` (perhaps none) are written in front of.
+    /// Guarded with `with_nesting_guard` so nested compound statements
+    /// (`{{{...}}}`) inside `parse_block_items` are bounded too (PARSER-5).
     fn parse_after_labels(&mut self, labels: Vec<Label>) -> ParseResult<Stmt> {
+        let pos = self.current_pos();
+        self.with_nesting_guard(pos, |p| p.parse_after_labels_inner(labels))
+    }
+
+    fn parse_after_labels_inner(&mut self, labels: Vec<Label>) -> ParseResult<Stmt> {
         if labels.is_empty() {
             return self.parse_unlabeled_statement();
         }
@@ -570,16 +574,26 @@ impl Parser<'_> {
     pub(crate) fn parse_stmt_expr(&mut self, paren_pos: Position) -> ParseResult<Expr> {
         self.expect_special(b'{')?;
 
-        // Enter block scope for the statement expression
+        if self.enclosing_function.name.is_none() {
+            diag::error(
+                paren_pos,
+                &gettext("braced-group within expression allowed only inside a function"),
+            );
+        }
+
+        // Shield enclosing declaration attributes (e.g. `_Alignas(64) char
+        // a[sizeof(({ ... }))];`) and guarantee balanced scope exit even on `?`.
+        let saved_decl_attrs = self.take_pending_decl_attrs();
         self.symbols.enter_scope();
-
-        let mut items = self.parse_block_items()?;
-
-        self.expect_special(b'}')?;
-        self.expect_special(b')')?;
-
-        // Leave block scope
+        let body_res = (|| -> ParseResult<Vec<BlockItem>> {
+            let items = self.parse_block_items()?;
+            self.expect_special(b'}')?;
+            self.expect_special(b')')?;
+            Ok(items)
+        })();
         self.symbols.leave_scope();
+        self.restore_pending_decl_attrs(saved_decl_attrs);
+        let mut items = body_res?;
 
         // The result of a statement expression is the last expression statement.
         // If there are no statements or the last isn't an expression, result is void.

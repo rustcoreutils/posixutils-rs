@@ -323,9 +323,9 @@ int f(int x) {
         assert!(
             !lines[..first_call]
                 .iter()
-                .any(|l| l.starts_with(".cfi_GNU_args_size")),
+                .any(|l| l.starts_with(".cfi_escape 0x2e,")),
             "{why}"
         );
-        assert!(lines.contains(&".cfi_GNU_args_size 32"), "{why}");
+        assert!(lines.contains(&".cfi_escape 0x2e,0x20"), "{why}");
     }
 }

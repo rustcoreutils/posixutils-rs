@@ -66,7 +66,7 @@ fn test_asm_goto_output_written_back_on_the_label_edge() {
         body,
         pos: test_pos(),
         is_static: false,
-        storage_class: TypeModifiers::empty(),
+        storage_class: crate::types::StorageClass::empty(),
         calling_conv: crate::abi::CallingConv::default(),
         param_style: ParamStyle::Prototype,
     };
@@ -149,7 +149,7 @@ fn test_asm_memory_operand_names_its_object() {
         body,
         pos: test_pos(),
         is_static: false,
-        storage_class: TypeModifiers::empty(),
+        storage_class: crate::types::StorageClass::empty(),
         calling_conv: crate::abi::CallingConv::default(),
         param_style: ParamStyle::Prototype,
     };
@@ -367,11 +367,18 @@ fn test_second_tie_to_an_output_is_dropped() {
     let ties: Vec<Option<usize>> = asm.inputs.iter().map(|c| c.matching_output).collect();
     assert_eq!(ties, [Some(0), None]);
     let out = asm.outputs[0].pseudo;
-    let defs = f
+    let target_defs = f
         .blocks
         .iter()
         .flat_map(|b| &b.insns)
         .filter(|i| i.target == Some(out))
         .count();
-    assert_eq!(defs, 1, "the output's pseudo is defined once");
+    assert_eq!(
+        target_defs, 0,
+        "the output's pseudo is defined exclusively by Opcode::Asm"
+    );
+    assert_ne!(
+        asm.inputs[0].pseudo, out,
+        "the tied input carries its own SSA pseudo distinct from the output"
+    );
 }

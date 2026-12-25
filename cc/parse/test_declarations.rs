@@ -148,17 +148,17 @@ fn test_definition_takes_prior_internal_linkage() {
 /// there.
 #[test]
 fn test_definition_records_its_own_storage_class() {
-    use crate::types::TypeModifiers;
-    const EI: TypeModifiers = TypeModifiers::EXTERN.union(TypeModifiers::INLINE);
-    const SI: TypeModifiers = TypeModifiers::STATIC.union(TypeModifiers::INLINE);
+    use crate::types::StorageClass;
+    const EI: StorageClass = StorageClass::EXTERN.union(StorageClass::INLINE);
+    const SI: StorageClass = StorageClass::STATIC.union(StorageClass::INLINE);
     for ret in ["int", "int *", "struct S", "struct S *", "T", "T *"] {
         for (specs, want) in [
             ("extern inline __attribute__((gnu_inline))", EI),
             ("extern inline", EI),
             ("static inline", SI),
-            ("inline", TypeModifiers::INLINE),
-            ("extern", TypeModifiers::EXTERN),
-            ("", TypeModifiers::empty()),
+            ("inline", StorageClass::INLINE),
+            ("extern", StorageClass::EXTERN),
+            ("", StorageClass::empty()),
         ] {
             let src = format!(
                 "struct S {{ int b; }}; typedef struct S T;\n\
@@ -548,7 +548,11 @@ fn test_designator_chain_continuation_checks_and_sizes() {
         ),
     ] {
         let (types, typ, _) = last_initializer(src);
-        assert_eq!(types.array_extent(typ).known(), Some(len), "{src}");
+        assert_eq!(
+            types.array_extent(typ).known().map(|n| n.to_usize()),
+            Some(len),
+            "{src}"
+        );
     }
 }
 
@@ -664,9 +668,12 @@ fn test_redeclaration_has_the_composite_type() {
 fn test_function_redeclaration_composes_parameters() {
     let param = |src: &str| {
         let (types, f) = file_scope_type(src, "f");
-        let params = types.get(f).params.clone().expect("a prototype");
+        let params = types
+            .fn_type(f)
+            .and_then(|ft| ft.params.clone())
+            .expect("a prototype");
         let pointee = types.base_type(params[0]).expect("a pointer");
-        types.get(pointee).extent.known()
+        types.array_extent(pointee).known().map(|n| n.get())
     };
     assert_eq!(param("int f(int (*a)[]); int f(int (*a)[5]);"), Some(5));
     assert_eq!(param("int f(int (*a)[5]); int f(int (*a)[]);"), Some(5));
@@ -684,16 +691,23 @@ fn test_function_redeclaration_composes_parameters() {
         "void g(void (*)(int (*)[])); void g(void (*)(int (*)[7]));",
         "g",
     );
-    let callback = types.get(g).params.as_ref().unwrap()[0];
+    let callback = types.fn_type(g).unwrap().params.as_ref().unwrap()[0];
     let callback_fn = types.base_type(callback).unwrap();
-    let array_ptr = types.get(callback_fn).params.as_ref().unwrap()[0];
+    let array_ptr = types.fn_type(callback_fn).unwrap().params.as_ref().unwrap()[0];
     let array = types.base_type(array_ptr).unwrap();
-    assert_eq!(types.get(array).extent.known(), Some(7));
+    assert_eq!(types.array_extent(array).known().map(|n| n.get()), Some(7));
 
     // Prototyped and unprototyped, in either order: the prototype wins.
     for src in ["int f(); int f(int (*)[]);", "int f(int (*)[]); int f();"] {
         let (types, f) = file_scope_type(src, "f");
-        assert_eq!(types.get(f).params.as_ref().map(Vec::len), Some(1), "{src}");
+        assert_eq!(
+            types
+                .fn_type(f)
+                .and_then(|ft| ft.params.as_ref())
+                .map(Vec::len),
+            Some(1),
+            "{src}"
+        );
     }
     // A block-scope declaration without a prototype gets the file-scope one,
     // so a call through it is checked against it, as gcc does.
@@ -745,7 +759,7 @@ fn test_tag_is_in_scope_inside_its_own_member_list() {
         let s = decl.declarators[0].typ;
         let fn_ptr = types.composite(s).unwrap().members[1].typ;
         let func = types.base_type(fn_ptr).unwrap();
-        let param = types.get(func).params.as_ref().unwrap()[0];
+        let param = types.fn_type(func).unwrap().params.as_ref().unwrap()[0];
         assert_eq!(types.base_type(param), Some(s), "{src}");
     }
 }

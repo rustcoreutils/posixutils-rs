@@ -17,7 +17,7 @@
 // the pointer of `__builtin_object_size`), the call is checked through it.
 //
 
-use super::ast::{CheckedOp, Expr, ExprKind, FpTest, ObjectSizeForm, ObjectSizeType};
+use super::ast::{CheckedDest, CheckedOp, Expr, ExprKind, FpTest, ObjectSizeForm, ObjectSizeType};
 use super::builtin_args::{BuiltinArgs, ConstantArgument};
 use super::library_builtin::ProtoType;
 use super::parser::{ParseResult, Parser};
@@ -258,7 +258,10 @@ impl Parser<'_> {
         };
         let real_typ = real.typ.unwrap_or(self.types.double_id);
         let real_typ = self.types.unqualified(real_typ);
-        let complex_typ = self.types.make_complex(real_typ);
+        let complex_typ = self
+            .types
+            .make_complex(real_typ)
+            .expect("real_typ validated as floating");
         let complex = ExprKind::BuiltinComplex {
             real: Box::new(real),
             imag: Box::new(imag),
@@ -305,16 +308,44 @@ impl Parser<'_> {
         let Some([a, b, res]) = args.and_then(|args| <[Expr; 3]>::try_from(args).ok()) else {
             return Ok(self.diagnosed_call(bool_id, pos));
         };
-        // The `_p` form's result is evaluated, as gcc evaluates it: only its
-        // value is unused.
+        // The `_p` form's result is evaluated for side effects, and its
+        // bit-width carries the exact bit-field width when `res` designates a
+        // bit-field (GCC documents that `_p` uses the bit-field's precision).
+        let dest = match form {
+            CheckedForm::Predicate => {
+                let res_typ = res.typ.unwrap_or(self.types.int_id);
+                let bits = self
+                    .bitfield_precision(&res)
+                    .unwrap_or_else(|| self.types.value_bits(res_typ).get());
+                let unsigned = self.types.is_unsigned(res_typ);
+                CheckedDest::TypeOf {
+                    expr: Box::new(res),
+                    bits,
+                    unsigned,
+                }
+            }
+            CheckedForm::Store | CheckedForm::Typed(_) => CheckedDest::Store(Box::new(res)),
+        };
         let checked = ExprKind::CheckedArith {
             op,
             a: Box::new(a),
             b: Box::new(b),
-            res: Box::new(res),
-            store: !matches!(form, CheckedForm::Predicate),
+            dest,
         };
         Ok(Self::typed_expr(checked, bool_id, pos))
+    }
+
+    /// The bit-field width of `expr`, if it designates a struct/union bit-field.
+    fn bitfield_precision(&self, expr: &Expr) -> Option<u32> {
+        let (struct_typ, member) = match &expr.kind {
+            ExprKind::Member { expr: base, member } => (base.typ?, *member),
+            ExprKind::Arrow { expr: base, member } => (self.types.base_type(base.typ?)?, *member),
+            _ => return None,
+        };
+        self.types
+            .find_member(struct_typ, member)?
+            .bitfield
+            .map(|bf| bf.bit_width)
     }
 
     /// The arguments of a typed checked-arithmetic builtin, through gcc's

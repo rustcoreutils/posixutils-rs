@@ -20,7 +20,7 @@ fn member_count(src: &str, tag: &str) -> usize {
         .lookup(tag, Namespace::Tag)
         .expect("tag declared")
         .typ;
-    let composite = types.get(typ).composite.as_ref().expect("a composite");
+    let composite = types.composite(typ).expect("a composite");
     assert!(composite.is_complete);
     composite.members.len()
 }

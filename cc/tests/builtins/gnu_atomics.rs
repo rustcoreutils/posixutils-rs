@@ -309,3 +309,131 @@ int main(void) {
 "#;
     crate::common::compile_and_run_everywhere("atomics_every_order", code);
 }
+
+/// Non-lock-free atomics (3-byte structs, 12-byte structs, 16-byte `__int128`,
+/// `long double`, `_Complex double`) lower through `libatomic` calls rather
+/// than clamping to 32/64 bits or silently emitting non-atomic accesses.
+#[test]
+fn builtins_non_lock_free_atomics_use_libatomic() {
+    let code = r#"
+#include <stdatomic.h>
+
+typedef unsigned __int128 u128;
+
+struct S3 { char a, b, c; };
+struct S3Box {
+    _Atomic struct S3 s;
+    unsigned char guard;
+};
+struct Big { int a, b, c; };
+
+static u128 g128;
+static _Atomic u128 ag128;
+static _Atomic struct Big gbig;
+static _Atomic long double gld;
+static _Atomic double _Complex gcx;
+
+int main(void) {
+    /* 1. 16-byte __atomic_* and __sync_* preserve both 64-bit halves. */
+    u128 v1 = ((u128)0x1111222233334444ULL << 64) | 0x5555666677778888ULL;
+    u128 v2 = ((u128)0x9999AAAABBBBCCCCULL << 64) | 0xDDDDEEEEFFFF0001ULL;
+    __atomic_store_n(&g128, v1, __ATOMIC_SEQ_CST);
+    if (__atomic_load_n(&g128, __ATOMIC_SEQ_CST) != v1) return 1;
+    if (__atomic_exchange_n(&g128, v2, __ATOMIC_SEQ_CST) != v1) return 2;
+    if (__atomic_load_n(&g128, __ATOMIC_ACQUIRE) != v2) return 3;
+
+    u128 exp = v2;
+    u128 des = ((u128)42ULL << 64) | 7ULL;
+    if (!__atomic_compare_exchange_n(&g128, &exp, des, 0, __ATOMIC_SEQ_CST, __ATOMIC_ACQUIRE))
+        return 4;
+    if (__atomic_load_n(&g128, __ATOMIC_SEQ_CST) != des) return 5;
+
+    exp = v1; /* mismatch: must fail and update exp to current value */
+    if (__atomic_compare_exchange_n(&g128, &exp, v2, 0, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED))
+        return 6;
+    if (exp != des) return 7;
+
+    u128 delta = ((u128)3ULL << 64) | 0xFFFFFFFFFFFFFFFFULL;
+    u128 old = __atomic_fetch_add(&g128, delta, __ATOMIC_SEQ_CST);
+    if (old != des) return 8;
+    if (__atomic_load_n(&g128, __ATOMIC_SEQ_CST) != des + delta) return 9;
+
+    u128 after = __atomic_sub_fetch(&g128, delta, __ATOMIC_SEQ_CST);
+    if (after != des) return 10;
+
+    u128 sync_old = __sync_fetch_and_add(&g128, ((u128)1ULL << 64) | 1ULL);
+    if (sync_old != des) return 11;
+    if (__sync_val_compare_and_swap(&g128, des + (((u128)1ULL << 64) | 1ULL), v1)
+        != des + (((u128)1ULL << 64) | 1ULL)) return 12;
+    if (__atomic_load_n(&g128, __ATOMIC_SEQ_CST) != v1) return 13;
+
+    /* 2. _Atomic __int128 operators. */
+    ag128 = v1;
+    if (ag128 != v1) return 14;
+    ag128 += ((u128)2ULL << 64) | 3ULL;
+    if (ag128 != v1 + (((u128)2ULL << 64) | 3ULL)) return 15;
+    ag128 *= 2;
+    if (ag128 != (v1 + (((u128)2ULL << 64) | 3ULL)) * 2) return 16;
+
+    /* 3. 3-byte _Atomic struct: exact 3-byte accesses, never touching guard. */
+    struct S3Box box;
+    box.guard = 0xA5;
+    struct S3 a = { 1, 2, 3 };
+    struct S3 b = { 4, 5, 6 };
+    struct S3 c = { 7, 8, 9 };
+    atomic_store(&box.s, a);
+    if (box.guard != 0xA5) return 20;
+    struct S3 r = atomic_load(&box.s);
+    if (r.a != 1 || r.b != 2 || r.c != 3) return 21;
+    struct S3 prev = atomic_exchange(&box.s, b);
+    if (prev.a != 1 || prev.b != 2 || prev.c != 3 || box.guard != 0xA5) return 22;
+    struct S3 e3 = { 4, 5, 6 };
+    if (!atomic_compare_exchange_strong(&box.s, &e3, c)) return 23;
+    if (box.guard != 0xA5) return 24;
+    r = atomic_load(&box.s);
+    if (r.a != 7 || r.b != 8 || r.c != 9) return 25;
+
+    /* 4. 12-byte struct, long double, _Complex double, and atomic_is_lock_free. */
+    struct Big vb = { 10, 20, 30 };
+    gbig = vb;
+    struct Big rb = gbig;
+    if (rb.a != 10 || rb.b != 20 || rb.c != 30) return 30;
+
+    gld = 2.5L;
+    gld += 1.25L;
+    if ((double)gld != 3.75) return 31;
+
+    gcx = 1.5 + 2.5i;
+    gcx += 0.5 + 1.5i;
+    double _Complex rcx = gcx;
+    if (__real__ rcx != 2.0 || __imag__ rcx != 4.0) return 32;
+
+    if (atomic_is_lock_free(&box.s)) return 40;
+    if (atomic_is_lock_free(&gbig)) return 41;
+    if (atomic_is_lock_free(&ag128)) return 42;
+    _Atomic int ai;
+    if (!atomic_is_lock_free(&ai)) return 43;
+
+    return 0;
+}
+"#;
+    let host_libs: Vec<String> = if cfg!(target_os = "macos") {
+        Vec::new()
+    } else {
+        vec!["-latomic".to_string()]
+    };
+    assert_eq!(
+        compile_and_run("non_lock_free_atomics", code, &host_libs),
+        0
+    );
+    for opt in ["-O0", "-O2"] {
+        if let Some(rc) = crate::common::compile_and_run_aarch64_with(
+            "non_lock_free_atomics_a64",
+            code,
+            &[opt],
+            &["-latomic"],
+        ) {
+            assert_eq!(rc, 0, "aarch64 {opt}");
+        }
+    }
+}

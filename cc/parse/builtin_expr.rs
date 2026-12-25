@@ -162,8 +162,8 @@ impl Parser<'_> {
             ExprKind::IntLit(1)
         } else if !self.library_call_policy.optimizing
             || arg.typ.is_some_and(|t| {
-                // A GNU vector is a value, not an aggregate: gcc answers 1
-                // for a vector of constants once optimized.
+                // A GNU vector is a value (`TypeKind::Vector`), not an
+                // aggregate: gcc answers 1 for a vector of constants once optimized.
                 matches!(
                     self.types.kind(t),
                     TypeKind::Pointer
@@ -171,7 +171,7 @@ impl Parser<'_> {
                         | TypeKind::Struct
                         | TypeKind::Union
                         | TypeKind::Function
-                ) && !self.types.is_vector(t)
+                )
             })
         {
             ExprKind::IntLit(0)
@@ -292,8 +292,13 @@ impl Parser<'_> {
         let Some(symbol_id) = self.symbols.lookup_id(name_id, Namespace::Ordinary) else {
             return false;
         };
-        let typ = self.symbols.get(symbol_id).typ;
+        let sym = self.symbols.get(symbol_id);
+        let typ = sym.typ;
+        // A `static` declaration or definition gives internal linkage, which
+        // C17 7.1.3 allows for any non-reserved identifier: it names the
+        // translation unit's own function, never the C library builtin.
         shadowed_by_any_decl
+            || sym.linkage == crate::symbol::Linkage::Internal
             || self.types.kind(typ) != TypeKind::Function
             || library.is_some_and(|lb| !self.library_prototype_matches(lb, typ))
     }
@@ -980,11 +985,16 @@ impl Parser<'_> {
                 // function and a string literal all answer 5 because they
                 // decay. Only the families below are reachable from C.
                 self.expect_special(b'(')?;
-                let arg = self.parse_assignment_expr()?;
+                let arg = self.unevaluated_if(true, Self::parse_assignment_expr)?;
                 self.expect_special(b')')?;
                 let typ = arg.typ.unwrap_or(self.types.int_id);
+                if self.types.kind(typ) == TypeKind::Void {
+                    diag::error(arg.pos, &gettext("invalid use of void expression"));
+                }
                 let code = if self.types.is_complex(typ) {
                     9
+                } else if self.types.is_vector(typ) {
+                    -1
                 } else {
                     match self.types.kind(typ) {
                         TypeKind::Void => 0,
@@ -1169,7 +1179,7 @@ impl Parser<'_> {
                                     break;
                                 }
                                 match self.types.find_member(current, *name) {
-                                    Some(m) if m.bit_width.is_some() => {
+                                    Some(m) if m.bitfield.is_some() => {
                                         diag::error_args(
                                         token_pos,
                                         "attempt to take address of bit-field structure member '{0}'",
@@ -1747,8 +1757,11 @@ impl Parser<'_> {
                 }
                 // c17 implements both as strong, so the flag chooses only
                 // which node is built; a weak exchange that never fails
-                // spuriously is a conforming weak exchange.
-                let is_weak = self.eval_const_expr(&weak).is_some_and(|v| v != 0);
+                // spuriously is a conforming weak exchange. If `weak` is not
+                // a constant expression, preserve its side effects before the
+                // exchange (BUILTIN-6).
+                let weak_const = self.eval_const_expr(&weak);
+                let is_weak = weak_const.is_some_and(|v| v != 0);
                 let (ptr, expected, desired, succ_order, fail_order) = (
                     Box::new(ptr),
                     Box::new(expected),
@@ -1773,7 +1786,16 @@ impl Parser<'_> {
                         fail_order,
                     }
                 };
-                Ok(Self::typed_expr(kind, self.types.bool_id, token_pos))
+                let cas = Self::typed_expr(kind, self.types.bool_id, token_pos);
+                if weak_const.is_none() {
+                    Ok(Self::typed_expr(
+                        ExprKind::Comma(vec![weak, cas]),
+                        self.types.bool_id,
+                        token_pos,
+                    ))
+                } else {
+                    Ok(cas)
+                }
             })()),
             crate::kw::ATOMIC_TEST_AND_SET | crate::kw::ATOMIC_CLEAR => {
                 Some(self.parse_atomic_flag_op(name_id, token_pos))
@@ -2301,7 +2323,11 @@ impl Parser<'_> {
             // designates the array itself. A pointer *variable* designates
             // whatever it was assigned, which is exactly what is not known.
             ExprKind::Ident(id) => {
-                let typ = self.symbols.get(*id).typ;
+                let sym = self.symbols.get(*id);
+                if sym.is_weak || self.types.has_unbounded_tail(sym.typ) {
+                    return None;
+                }
+                let typ = sym.typ;
                 if self.types.kind(typ) != TypeKind::Array {
                     return None;
                 }
@@ -2343,7 +2369,11 @@ impl Parser<'_> {
     fn lvalue_extent(&self, expr: &Expr) -> Option<ObjectExtent> {
         match &expr.kind {
             ExprKind::Ident(id) => {
-                ObjectExtent::whole_of(self.byte_size(self.symbols.get(*id).typ)?)
+                let sym = self.symbols.get(*id);
+                if sym.is_weak || self.types.has_unbounded_tail(sym.typ) {
+                    return None;
+                }
+                ObjectExtent::whole_of(self.byte_size(sym.typ)?)
             }
 
             ExprKind::Member { expr: base, member } => {
@@ -2398,20 +2428,22 @@ impl Parser<'_> {
         // member of a union.
         let at_end = self
             .types
-            .get(container)
-            .composite
-            .as_ref()?
+            .composite(container)?
             .members
             .iter()
             .all(|m| m.offset <= info.offset);
         let is_array = self.types.kind(info.typ) == TypeKind::Array;
-        let extent = self.types.get(info.typ).extent;
+        let extent = self.types.array_extent(info.typ);
         let array = is_array && self.may_be_flexible(extent);
         // A zero-length array that is not taken for a flexible one is a
         // subobject of no bytes.
         let size = match self.byte_size(info.typ) {
             Some(size) => size,
-            None if is_array && extent == crate::types::ArrayExtent::Known(0) => 0,
+            None if is_array
+                && extent == crate::types::ArrayExtent::Known(crate::units::ElemCount::ZERO) =>
+            {
+                0
+            }
             None => return None,
         };
         outer.narrow(info.offset.get(), size, at_end, array)
@@ -2425,8 +2457,8 @@ impl Parser<'_> {
         use crate::types::ArrayExtent;
         match (self.strict_flex_arrays, extent) {
             (_, ArrayExtent::Unknown) | (0, _) => true,
-            (1, ArrayExtent::Known(n)) => n <= 1,
-            (2, ArrayExtent::Known(n)) => n == 0,
+            (1, ArrayExtent::Known(n)) => n.get() <= 1,
+            (2, ArrayExtent::Known(n)) => n.get() == 0,
             _ => false,
         }
     }
@@ -2461,7 +2493,7 @@ impl Parser<'_> {
             }
             ExprKind::Index { array, .. } => {
                 let base = self.lvalue_type(array)?;
-                self.types.get(base).base
+                self.types.base_type(base)
             }
             ExprKind::Cast { cast_type, .. } => Some(*cast_type),
             _ => expr.typ,
@@ -2480,7 +2512,7 @@ impl Parser<'_> {
     /// Size of what `expr` points at, for scaling pointer arithmetic.
     fn pointee_size(&self, expr: &Expr) -> Option<u64> {
         let typ = self.lvalue_type(expr)?;
-        let elem = self.types.get(typ).base?;
+        let elem = self.types.base_type(typ)?;
         self.byte_size(elem)
     }
 

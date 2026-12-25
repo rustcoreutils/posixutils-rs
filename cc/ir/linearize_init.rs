@@ -107,11 +107,8 @@ fn bitfield_carrier_bytes(
 /// The bytes a bit-field member's own bits occupy, measured from the first
 /// byte of the struct that declares it. `None` for anything but a bit-field.
 fn bitfield_byte_span(member: &crate::types::StructMember) -> Option<std::ops::Range<usize>> {
-    Some(crate::types::own_bit_bytes(
-        member.offset,
-        member.bit_offset?,
-        member.bit_width?,
-    ))
+    let r = member.bitfield()?.own_bytes();
+    Some((r.start as usize)..(r.end as usize))
 }
 
 /// Give the carrier byte at `offset` of a struct initializer the bits `bits`
@@ -190,12 +187,12 @@ impl<'a> super::linearize::Linearizer<'a> {
             let name = self.symbol_name(declarator.symbol);
 
             // Skip typedef declarations - they don't define storage.
-            if storage_class.contains(TypeModifiers::TYPEDEF) {
+            if storage_class.contains(crate::types::StorageClass::TYPEDEF) {
                 continue;
             }
             // Nor does a register variable, which is its register: one the
             // whole unit leaves alone.
-            if storage_class.contains(TypeModifiers::REGISTER) {
+            if storage_class.contains(crate::types::StorageClass::REGISTER) {
                 let reg = self.symbols.get(declarator.symbol).global_register();
                 if let Some(reg) = reg.filter(|r| !self.module.global_registers.contains(r)) {
                     self.module.global_registers.push(reg);
@@ -210,18 +207,18 @@ impl<'a> super::linearize::Linearizer<'a> {
                     crate::diag::error_args(
                         declarator.pos,
                         "'{0}' defined both normally and as 'alias' attribute",
-                        &[crate::arch::lir::undecorated(&name)],
+                        &[&name],
                     );
                     continue;
                 }
-                if storage_class.contains(TypeModifiers::THREAD_LOCAL) {
+                if storage_class.contains(crate::types::StorageClass::THREAD_LOCAL) {
                     // Accessed as a thread-local, whatever it names.
                     self.module.extern_tls_symbols.insert(name.clone());
                 }
                 self.declare_alias(
                     &name,
                     &declarator.symbol_attrs,
-                    storage_class.contains(TypeModifiers::STATIC),
+                    storage_class.contains(crate::types::StorageClass::STATIC),
                     declarator.typ,
                     declarator.pos,
                 );
@@ -259,7 +256,9 @@ impl<'a> super::linearize::Linearizer<'a> {
             // int x = 1; extern int x;  - x is defined, not extern)
             // With an initializer it is an external definition (C17 6.9.2p1,
             // `extern int i3 = 3;` in 6.9.2p4), defined below like any other.
-            if storage_class.contains(TypeModifiers::EXTERN) && declarator.init.is_none() {
+            if storage_class.contains(crate::types::StorageClass::EXTERN)
+                && declarator.init.is_none()
+            {
                 // Check if this symbol is already defined in globals
                 if self.module.has_global(&name) {
                     // An attribute on a declaration after the definition is
@@ -276,8 +275,11 @@ impl<'a> super::linearize::Linearizer<'a> {
                             .explicit_align
                             .unwrap_or(self.types.align(declarator.typ).bytes() as u32),
                     );
+                    self.module
+                        .extern_object_types
+                        .insert(name.clone(), declarator.typ);
                     // Track extern thread-local symbols separately for TLS access
-                    if storage_class.contains(TypeModifiers::THREAD_LOCAL) {
+                    if storage_class.contains(crate::types::StorageClass::THREAD_LOCAL) {
                         self.module.extern_tls_symbols.insert(name);
                     }
                 }
@@ -290,7 +292,7 @@ impl<'a> super::linearize::Linearizer<'a> {
 
             // Internal linkage comes from `static` here or, for an `extern`
             // definition, from a prior `static` declaration (6.2.2p4).
-            let is_static = storage_class.contains(TypeModifiers::STATIC)
+            let is_static = storage_class.contains(crate::types::StorageClass::STATIC)
                 || self.symbols.get(declarator.symbol).linkage == Linkage::Internal;
 
             // Track file-scope static variables for inline semantic checks
@@ -311,6 +313,7 @@ impl<'a> super::linearize::Linearizer<'a> {
             attrs.merge(&declarator.symbol_attrs);
             self.module.extern_symbols.remove(&name);
             self.module.extern_object_align.remove(&name);
+            self.module.extern_object_types.remove(&name);
 
             // Const-qualified at the object level. For arrays, the element type
             // carries the qualifier (e.g., `const int a[10]`), so look through
@@ -319,7 +322,8 @@ impl<'a> super::linearize::Linearizer<'a> {
             let storage = GlobalStorage {
                 is_static,
                 is_const,
-                is_thread_local: storage_class.contains(TypeModifiers::THREAD_LOCAL),
+                is_thread_local: storage_class.contains(crate::types::StorageClass::THREAD_LOCAL),
+                is_tentative: declarator.init.is_none(),
             };
             self.module.define_global(
                 self.types,
@@ -329,8 +333,17 @@ impl<'a> super::linearize::Linearizer<'a> {
                 declarator.explicit_align,
                 storage,
             );
+            let global_c_name = {
+                let sym = self.symbols.get(declarator.symbol);
+                sym.asm_label
+                    .is_some()
+                    .then(|| self.str(sym.name).to_string())
+            };
             if let Some(global) = self.module.global_mut(&name) {
                 global.decl_pos.get_or_insert(declarator.pos);
+                if global_c_name.is_some() {
+                    global.c_name = global_c_name;
+                }
             }
             if attrs.section.is_some() {
                 let shown = self
@@ -595,6 +608,23 @@ impl<'a> super::linearize::Linearizer<'a> {
                     // Returning `Initializer::None` here would put the object
                     // in .bss and make the pointer null, which is what made
                     // `&(struct P){1, 2}` segfault rather than fail to build.
+                    self.reject_initializer(expr);
+                    Initializer::None
+                }
+            }
+
+            ExprKind::Unary {
+                op: UnaryOp::Deref,
+                operand,
+            } if expr.typ.is_some_and(|t| self.types.decays(t)) => {
+                // C17 6.6p9: `*array` and `*func` decay to address constants.
+                if let Some((name, offset)) = self.eval_static_rvalue_address(operand) {
+                    if offset == 0 {
+                        Initializer::SymAddr(name)
+                    } else {
+                        Initializer::SymAddrOffset(name, offset)
+                    }
+                } else {
                     self.reject_initializer(expr);
                     Initializer::None
                 }
@@ -908,9 +938,7 @@ impl<'a> super::linearize::Linearizer<'a> {
     ) -> Initializer {
         let reversed = self
             .types
-            .get(aggregate)
-            .composite
-            .as_ref()
+            .composite(aggregate)
             .is_some_and(|c| c.reverse_order);
         let mut element = member;
         while self.types.kind(element) == TypeKind::Array {
@@ -1181,8 +1209,7 @@ impl<'a> super::linearize::Linearizer<'a> {
             .types
             .array_extent(arr_typ)
             .known()
-            .filter(|&n| n > 0)
-            .unwrap_or(units.len() + 1);
+            .map_or(units.len() + 1, |n| n.to_usize());
         let mut out = Vec::with_capacity(cap.min(units.len() + 1));
         for (i, &unit) in units.iter().take(cap).enumerate() {
             out.push(InitElement {
@@ -1210,15 +1237,14 @@ impl<'a> super::linearize::Linearizer<'a> {
     ) -> ArrayInitGroups {
         let elem_type = self.types.base_type(array_typ).unwrap_or(self.types.int_id);
 
-        // An absent or zero bound is an array sized *by* this initializer -- an
-        // incomplete type `int a[] = {1, 2, 3}`, a flexible array member, or a
-        // GNU zero-length array -- so nothing in the list can be excess.
+        // Only an `Unknown` bound is sized by this initializer (`int a[]` or a
+        // flexible array member). A GNU zero-length array (`Known(0)`) has
+        // known capacity 0 (`LINB-10`).
         let last_index = self
             .types
             .array_extent(array_typ)
             .known()
-            .filter(|&n| n > 0)
-            .map(|n| n as i64 - 1);
+            .map(|n| n.to_i64() - 1);
         let in_bounds = |idx: i64| last_index.is_none_or(|last| (0..=last).contains(&idx));
 
         let mut element_lists: HashMap<i64, Vec<InitElement>> = HashMap::new();
@@ -1371,7 +1397,10 @@ impl<'a> super::linearize::Linearizer<'a> {
                                 elements: nested_elements,
                             } if matches!(
                                 self.types.kind(elem_type),
-                                TypeKind::Struct | TypeKind::Union | TypeKind::Array
+                                TypeKind::Struct
+                                    | TypeKind::Union
+                                    | TypeKind::Array
+                                    | TypeKind::Vector
                             ) && self.types.types_compatible(*cl_type, elem_type) =>
                             {
                                 entry.extend(nested_elements.clone());
@@ -1468,9 +1497,7 @@ impl<'a> super::linearize::Linearizer<'a> {
                     typ: member.typ,
                     field_size,
                     kind,
-                    bit_offset: member.bit_offset,
-                    bit_width: member.bit_width,
-                    access_bytes: member.access_bytes,
+                    bitfield: member.bitfield,
                     member_index,
                     unions: UnionMembers::default(),
                     quals: member.quals,
@@ -1483,9 +1510,7 @@ impl<'a> super::linearize::Linearizer<'a> {
             let Some(ResolvedDesignator {
                 offset,
                 typ: field_type,
-                bit_offset,
-                bit_width,
-                access_bytes,
+                bitfield,
                 unions,
                 quals,
             }) = resolved
@@ -1531,9 +1556,7 @@ impl<'a> super::linearize::Linearizer<'a> {
                 typ: field_type,
                 field_size,
                 kind,
-                bit_offset,
-                bit_width,
-                access_bytes,
+                bitfield,
                 member_index,
                 unions,
                 quals,
@@ -1640,17 +1663,12 @@ impl<'a> super::linearize::Linearizer<'a> {
     fn type_holds_union(&self, typ: TypeId) -> bool {
         match self.types.kind(typ) {
             TypeKind::Union => true,
-            TypeKind::Struct => self
-                .types
-                .get(typ)
-                .composite
-                .as_ref()
-                .is_some_and(|composite| {
-                    composite
-                        .members
-                        .iter()
-                        .any(|member| self.type_holds_union(member.typ))
-                }),
+            TypeKind::Struct => self.types.composite(typ).is_some_and(|composite| {
+                composite
+                    .members
+                    .iter()
+                    .any(|member| self.type_holds_union(member.typ))
+            }),
             TypeKind::Array => self
                 .types
                 .base_type(typ)
@@ -1668,7 +1686,7 @@ impl<'a> super::linearize::Linearizer<'a> {
     ) {
         match self.types.kind(typ) {
             TypeKind::Struct | TypeKind::Union => {
-                let Some(composite) = self.types.get(typ).composite.as_ref() else {
+                let Some(composite) = self.types.composite(typ) else {
                     return;
                 };
                 let members = composite.members.clone();
@@ -1821,13 +1839,13 @@ impl<'a> super::linearize::Linearizer<'a> {
                     typ = member.1;
                 }
                 TypeKind::Struct => {
-                    let Some(composite) = self.types.get(typ).composite.as_ref() else {
+                    let Some(composite) = self.types.composite(typ) else {
                         return SubobjectPlace::NotASubobject;
                     };
                     // A bit-field is not addressable storage of its own, so a
                     // range inside its carrier is not a subobject.
                     let found = composite.members.iter().find(|member| {
-                        member.bit_width.is_none() && {
+                        !member.is_bitfield() && {
                             let member_start = base + member.offset.to_usize();
                             let member_end =
                                 member_start + self.types.byte_size(member.typ).to_usize();
@@ -1906,12 +1924,10 @@ impl<'a> super::linearize::Linearizer<'a> {
         let index = unions.agreed(typ)?;
         let member = self
             .types
-            .get(typ)
-            .composite
-            .as_ref()?
+            .composite(typ)?
             .members
             .get(index)
-            .filter(|member| member.bit_width.is_none())?;
+            .filter(|member| !member.is_bitfield())?;
         let span = member.offset.to_usize()
             ..member.offset.to_usize() + self.types.byte_size(member.typ).to_usize();
         self.holds(base, &span, offset, size)
@@ -1926,7 +1942,7 @@ impl<'a> super::linearize::Linearizer<'a> {
                 total_size: self.types.byte_size(typ),
                 fields: Vec::new(),
             }),
-            TypeKind::Array => {
+            TypeKind::Array | TypeKind::Vector => {
                 let elem_type = self.types.base_type(typ)?;
                 Some(Initializer::Array {
                     elem_size: self.types.byte_size(elem_type),
@@ -2000,13 +2016,11 @@ impl<'a> super::linearize::Linearizer<'a> {
                     self.agreed_union_member(typ, 0, offset, size, unions)?
                 } else {
                     self.types
-                        .get(typ)
-                        .composite
-                        .as_ref()?
+                        .composite(typ)?
                         .members
                         .iter()
                         .find(|member| {
-                            member.bit_width.is_none() && {
+                            !member.is_bitfield() && {
                                 let span = member.offset.to_usize()
                                     ..member.offset.to_usize()
                                         + self.types.byte_size(member.typ).to_usize();
@@ -2033,7 +2047,7 @@ impl<'a> super::linearize::Linearizer<'a> {
                     unions.inside(slot_offset),
                 )
             }
-            TypeKind::Array => {
+            TypeKind::Array | TypeKind::Vector => {
                 let elem_type = self.types.base_type(typ)?;
                 let elem_size = self.types.byte_size(elem_type).to_usize();
                 if elem_size == 0 {
@@ -2147,17 +2161,25 @@ impl<'a> super::linearize::Linearizer<'a> {
                 let earlier = &merged[idx];
                 let earlier_span = earlier.byte_span();
                 if earlier_span.start >= later_span.end || later_span.start >= earlier_span.end {
-                    idx += 1;
+                    // Even when two union members' byte spans are disjoint
+                    // (e.g. `{ .i = 1, .p.y = 5 }`), naming a different member
+                    // of the same union supersedes the earlier member (`LINB-1`).
+                    if earlier.held.conflicts_with(&later.named)
+                        || earlier.named.conflicts_with(&later.named)
+                    {
+                        merged.remove(idx);
+                    } else {
+                        idx += 1;
+                    }
                     continue;
                 }
                 // Two *distinct* bit-fields are different objects even when
                 // they share a carrier byte, so both survive.
-                if earlier.bit_width.is_some()
-                    && later.bit_width.is_some()
-                    && (earlier.offset, earlier.bit_offset) != (later.offset, later.bit_offset)
-                {
-                    idx += 1;
-                    continue;
+                if let (Some(e_bf), Some(l_bf)) = (earlier.bitfield, later.bitfield) {
+                    if (earlier.offset, e_bf.bit_offset) != (later.offset, l_bf.bit_offset) {
+                        idx += 1;
+                        continue;
+                    }
                 }
                 // A bit-field never supersedes an initializer for an object
                 // containing it, however the two spans compare: it is narrower
@@ -2166,8 +2188,8 @@ impl<'a> super::linearize::Linearizer<'a> {
                 // it is folded into the carrier instead.
                 let inside = earlier_span.start <= later_span.start
                     && later_span.end <= earlier_span.end
-                    && earlier.bit_width.is_none();
-                if !(inside && later.bit_width.is_some())
+                    && earlier.bitfield.is_none();
+                if !(inside && later.bitfield.is_some())
                     && later_span.start <= earlier_span.start
                     && earlier_span.end <= later_span.end
                 {
@@ -2203,7 +2225,7 @@ impl<'a> super::linearize::Linearizer<'a> {
         let inner_offset = span.start - earlier.offset;
         let inner_size = span.end - span.start;
 
-        let place = if later.bit_width.is_some() {
+        let place = if later.bitfield.is_some() {
             self.classify_bitfield_carrier(earlier.typ, inner_offset, inner_size, unions)
         } else {
             self.classify_subobject(earlier.typ, inner_offset, inner_size, unions)
@@ -2268,7 +2290,7 @@ impl<'a> super::linearize::Linearizer<'a> {
         offset: usize,
     ) -> Option<Vec<(ByteSize, ByteSize, Initializer)>> {
         let union_start = earlier.offset + offset;
-        let (Some(bit_offset), Some(bit_width)) = (later.bit_offset, later.bit_width) else {
+        let Some(bf) = later.bitfield else {
             let inner = later.offset.checked_sub(union_start)?;
             return Some(vec![(
                 ByteSize::from_usize(inner),
@@ -2279,17 +2301,22 @@ impl<'a> super::linearize::Linearizer<'a> {
         let Initializer::Int(value) = later.init else {
             return None;
         };
-        bitfield_carrier_bytes(bit_offset, bit_width, value, self.bit_order(later.typ))
-            .into_iter()
-            .map(|(byte, bits, _)| {
-                let inner = (later.offset + byte).checked_sub(union_start)?;
-                Some((
-                    ByteSize::from_usize(inner),
-                    ByteSize::new(1),
-                    Initializer::Int(i128::from(bits)),
-                ))
-            })
-            .collect()
+        bitfield_carrier_bytes(
+            bf.bit_offset,
+            bf.bit_width,
+            value,
+            self.bit_order(later.typ),
+        )
+        .into_iter()
+        .map(|(byte, bits, _)| {
+            let inner = (later.offset + byte).checked_sub(union_start)?;
+            Some((
+                ByteSize::from_usize(inner),
+                ByteSize::new(1),
+                Initializer::Int(i128::from(bits)),
+            ))
+        })
+        .collect()
     }
 
     /// Replace the bits `later` names inside the carrier bytes the struct
@@ -2308,7 +2335,7 @@ impl<'a> super::linearize::Linearizer<'a> {
         size: usize,
         unions: UnionFold<'_>,
     ) -> bool {
-        let (Some(bit_offset), Some(bit_width)) = (later.bit_offset, later.bit_width) else {
+        let Some(bf) = later.bitfield else {
             return false;
         };
         let Initializer::Int(value) = later.init else {
@@ -2327,7 +2354,8 @@ impl<'a> super::linearize::Linearizer<'a> {
             return false;
         };
         let order = self.bit_order(later.typ);
-        for (byte, bits, mask) in bitfield_carrier_bytes(bit_offset, bit_width, value, order) {
+        for (byte, bits, mask) in bitfield_carrier_bytes(bf.bit_offset, bf.bit_width, value, order)
+        {
             if !replace_carrier_bits(fields, ByteSize::from_usize(base + byte), bits, mask) {
                 return false;
             }
@@ -2370,7 +2398,7 @@ impl<'a> super::linearize::Linearizer<'a> {
         let total_size = self.types.byte_size(typ);
 
         match type_kind {
-            TypeKind::Array => {
+            TypeKind::Array | TypeKind::Vector => {
                 let elem_type = self.types.base_type(typ).unwrap_or(self.types.int_id);
 
                 // `char b[] = {"hi"}` -- C17 6.7.9p14 lets the string literal
@@ -2399,7 +2427,7 @@ impl<'a> super::linearize::Linearizer<'a> {
                 let elem_size = self.types.byte_size(elem_type);
                 let elem_is_aggregate = matches!(
                     self.types.kind(elem_type),
-                    TypeKind::Array | TypeKind::Struct | TypeKind::Union
+                    TypeKind::Array | TypeKind::Vector | TypeKind::Struct | TypeKind::Union
                 );
 
                 let groups = self.group_array_init_elements(elements, typ);
@@ -2462,7 +2490,7 @@ impl<'a> super::linearize::Linearizer<'a> {
 
             TypeKind::Struct | TypeKind::Union => {
                 let struct_size = self.types.byte_size(typ);
-                if let Some(composite) = self.types.get(typ).composite.as_ref() {
+                if let Some(composite) = self.types.composite(typ) {
                     let members: Vec<_> = composite.members.clone();
                     let is_union = self.types.kind(typ) == TypeKind::Union;
 
@@ -2484,15 +2512,16 @@ impl<'a> super::linearize::Linearizer<'a> {
                             // A bit-field's value is placed bit by bit
                             // below, in the struct's order, converted to the
                             // field's own width.
-                            StructFieldVisitKind::Expr(expr) if visit.bit_width.is_some() => {
+                            StructFieldVisitKind::Expr(expr) if visit.bitfield.is_some() => {
+                                let bf = visit.bitfield.unwrap();
                                 let init = self
-                                    .fold_scalar_init(&expr, visit.typ, visit.bit_width)
+                                    .fold_scalar_init(&expr, visit.typ, Some(bf.bit_width))
                                     .unwrap_or_else(|| {
                                         self.ast_init_in_native_order(&expr, visit.typ)
                                     });
                                 if init.holds_address()
-                                    && (visit.bit_offset != Some(0)
-                                        || visit.bit_width != Some(self.target.pointer_width))
+                                    && (bf.bit_offset != 0
+                                        || bf.bit_width != self.target.pointer_width)
                                 {
                                     self.reject_initializer(&expr);
                                     Initializer::None
@@ -2511,8 +2540,7 @@ impl<'a> super::linearize::Linearizer<'a> {
                             field_size: visit.field_size,
                             typ: visit.typ,
                             init: field_init,
-                            bit_offset: visit.bit_offset,
-                            bit_width: visit.bit_width,
+                            bitfield: visit.bitfield,
                             held,
                             named: visit.unions,
                         });
@@ -2530,7 +2558,9 @@ impl<'a> super::linearize::Linearizer<'a> {
                     // initializers emit in address order however they were
                     // written -- the emitter fills the gaps between fields and
                     // so requires them sorted and non-overlapping.
-                    raw_fields.sort_by_key(|f| f.offset * 8 + f.bit_offset.unwrap_or(0) as usize);
+                    raw_fields.sort_by_key(|f| {
+                        f.offset * 8 + f.bitfield.map_or(0, |bf| bf.bit_offset) as usize
+                    });
 
                     // Merge bitfields byte by byte rather than one storage unit
                     // at a time. A unit is `sizeof(T)` wide and aligned, so it
@@ -2545,8 +2575,7 @@ impl<'a> super::linearize::Linearizer<'a> {
                     let mut init_fields: Vec<(ByteSize, ByteSize, Initializer)> = Vec::new();
 
                     for field in &raw_fields {
-                        let (Some(bit_off), Some(bit_width)) = (field.bit_offset, field.bit_width)
-                        else {
+                        let Some(bf) = field.bitfield else {
                             init_fields.push((
                                 ByteSize::from_usize(field.offset),
                                 ByteSize::from_usize(field.field_size),
@@ -2554,6 +2583,7 @@ impl<'a> super::linearize::Linearizer<'a> {
                             ));
                             continue;
                         };
+                        let (bit_off, bit_width) = (bf.bit_offset, bf.bit_width);
                         // A byte-aligned pointer-width bit-field initialized
                         // with a link-time address emits directly as a
                         // relocation field (matching GCC).
@@ -2615,9 +2645,7 @@ impl<'a> super::linearize::Linearizer<'a> {
     ) -> Option<ResolvedDesignator> {
         let mut offset = base_offset;
         let mut typ = base_type;
-        let mut bit_offset = None;
-        let mut bit_width = None;
-        let mut access_bytes = None;
+        let mut bitfield = None;
         let mut unions = UnionMembers::default();
         // Qualifiers picked up below `base_type`: `.m.x` inside a `volatile`
         // member `m` reaches a volatile `x`.
@@ -2645,15 +2673,14 @@ impl<'a> super::linearize::Linearizer<'a> {
                     quals |= member.quals;
                     offset += member.offset.to_usize();
                     typ = member.typ;
-                    if idx + 1 == designators.len() {
-                        bit_offset = member.bit_offset;
-                        bit_width = member.bit_width;
-                        access_bytes = member.access_bytes;
+                    bitfield = if idx + 1 == designators.len() {
+                        member.bitfield.map(|bf| crate::types::Bitfield {
+                            offset: ByteSize::from_usize(offset),
+                            ..bf
+                        })
                     } else {
-                        bit_offset = None;
-                        bit_width = None;
-                        access_bytes = None;
-                    }
+                        None
+                    };
                 }
                 // An anonymous member, named by its place in the member list
                 // because it has no name (see `Designator::Member`).
@@ -2672,9 +2699,7 @@ impl<'a> super::linearize::Linearizer<'a> {
                     }
                     offset += member.offset.to_usize();
                     typ = member.typ;
-                    bit_offset = None;
-                    bit_width = None;
-                    access_bytes = None;
+                    bitfield = None;
                 }
                 // A range inside a *chain* -- `.m[0 ... 3] = v` -- names many
                 // offsets, and this resolves to one. Refused rather than
@@ -2684,11 +2709,13 @@ impl<'a> super::linearize::Linearizer<'a> {
                 // through `group_array_init_elements` instead.
                 Designator::IndexRange(..) => return None,
                 Designator::Index(index) => {
-                    if self.types.kind(typ) != TypeKind::Array || *index < 0 {
+                    if !matches!(self.types.kind(typ), TypeKind::Array | TypeKind::Vector)
+                        || *index < 0
+                    {
                         return None;
                     }
-                    if let Some(len) = self.types.array_extent(typ).known().filter(|&n| n > 0) {
-                        if (*index as usize) >= len {
+                    if let Some(len) = self.types.array_extent(typ).known() {
+                        if (*index as u64) >= len.get() {
                             return None;
                         }
                     }
@@ -2696,9 +2723,7 @@ impl<'a> super::linearize::Linearizer<'a> {
                     let elem_size = self.types.byte_size(elem_type).to_usize();
                     offset = offset.checked_add((*index as usize).checked_mul(elem_size)?)?;
                     typ = elem_type;
-                    bit_offset = None;
-                    bit_width = None;
-                    access_bytes = None;
+                    bitfield = None;
                 }
             }
         }
@@ -2706,9 +2731,7 @@ impl<'a> super::linearize::Linearizer<'a> {
         Some(ResolvedDesignator {
             offset,
             typ,
-            bit_offset,
-            bit_width,
-            access_bytes,
+            bitfield,
             unions,
             quals: quals & Type::MEMBER_QUALIFIERS,
         })
@@ -2717,7 +2740,7 @@ impl<'a> super::linearize::Linearizer<'a> {
     /// The index, in `composite_typ`'s member list, of the member a `.name`
     /// designator names -- or of the anonymous member that contains it.
     fn designated_member_index(&self, composite_typ: TypeId, name: StringId) -> Option<usize> {
-        let members = &self.types.get(composite_typ).composite.as_ref()?.members;
+        let members = &self.types.composite(composite_typ)?.members;
         match self.member_index_for_designator(members, name)? {
             MemberDesignatorResult::Direct(next_idx) => Some(next_idx - 1),
             MemberDesignatorResult::Anonymous { outer_idx, .. } => Some(outer_idx),
@@ -2761,9 +2784,7 @@ impl<'a> super::linearize::Linearizer<'a> {
                 MemberInfo {
                     offset: member.offset,
                     typ: member.typ,
-                    bit_offset: member.bit_offset,
-                    bit_width: member.bit_width,
-                    access_bytes: member.access_bytes,
+                    bitfield: member.bitfield(),
                     quals: TypeModifiers::empty(),
                 },
                 index,
@@ -2779,9 +2800,7 @@ impl<'a> super::linearize::Linearizer<'a> {
                     MemberInfo {
                         offset: member.offset,
                         typ: member.typ,
-                        bit_offset: member.bit_offset,
-                        bit_width: member.bit_width,
-                        access_bytes: member.access_bytes,
+                        bitfield: member.bitfield(),
                         quals: TypeModifiers::empty(),
                     },
                     index,
@@ -2814,9 +2833,8 @@ impl<'a> super::linearize::Linearizer<'a> {
             let base_offset = level.base_offset;
             let mut idx = level.inner_next_idx;
 
-            let anon_type = self.types.get(anon_type_id);
-            let is_anon_union = anon_type.kind == TypeKind::Union;
-            let Some(composite) = anon_type.composite.as_ref() else {
+            let is_anon_union = self.types.kind(anon_type_id) == TypeKind::Union;
+            let Some(composite) = self.types.composite(anon_type_id) else {
                 c.levels.pop();
                 continue;
             };
@@ -2858,12 +2876,14 @@ impl<'a> super::linearize::Linearizer<'a> {
                 let quals = c.levels.iter().fold(TypeModifiers::empty(), |q, l| {
                     q | (self.types.qualifiers(l.anon_type) & Type::MEMBER_QUALIFIERS)
                 });
+                let offset = ByteSize::from_usize(base_offset + inner.offset.to_usize());
+                let bitfield = inner
+                    .bitfield()
+                    .map(|bf| crate::types::Bitfield { offset, ..bf });
                 return Some(MemberInfo {
-                    offset: ByteSize::from_usize(base_offset + inner.offset.to_usize()),
+                    offset,
                     typ: inner.typ,
-                    bit_offset: inner.bit_offset,
-                    bit_width: inner.bit_width,
-                    access_bytes: inner.access_bytes,
+                    bitfield,
                     quals,
                 });
             }
@@ -2919,9 +2939,8 @@ impl<'a> super::linearize::Linearizer<'a> {
         name: StringId,
         path: &mut Vec<AnonLevel>,
     ) -> bool {
-        let typ = self.types.get(anon_type);
-        let is_union = typ.kind == TypeKind::Union;
-        let Some(composite) = typ.composite.as_ref() else {
+        let is_union = self.types.kind(anon_type) == TypeKind::Union;
+        let Some(composite) = self.types.composite(anon_type) else {
             return false;
         };
         for (inner_idx, inner_member) in composite.members.iter().enumerate() {
@@ -2992,7 +3011,7 @@ pub(crate) struct DeclaredAlias {
     kind: AliasKind,
     is_static: bool,
     weak: bool,
-    visibility: Option<String>,
+    visibility: Option<crate::token::preprocess::SymbolVisibility>,
     pos: Position,
 }
 
@@ -3037,7 +3056,7 @@ impl<'a> super::linearize::Linearizer<'a> {
             kind,
             is_static,
             weak: attrs.weak,
-            visibility: attrs.visibility.clone(),
+            visibility: attrs.visibility,
             pos,
         });
     }
@@ -3054,6 +3073,7 @@ impl<'a> super::linearize::Linearizer<'a> {
         for a in &mut declared {
             self.module.extern_symbols.remove(&a.name);
             self.module.extern_object_align.remove(&a.name);
+            self.module.extern_object_types.remove(&a.name);
             // The other declarations of the name are the alias's too: glibc
             // declares `__GI_g` hidden with `hidden_proto` and only then makes
             // it an alias with `weak_alias`, and gcc's alias is hidden.
@@ -3094,7 +3114,7 @@ impl<'a> super::linearize::Linearizer<'a> {
 
     /// Check one alias, diagnosing it if it cannot be made.
     fn resolve_alias(&self, declared: &[DeclaredAlias], a: &DeclaredAlias) -> Option<SymbolAlias> {
-        let shown = crate::arch::lir::undecorated(&a.name);
+        let shown = a.name.as_str();
         // The dynamic linker binds an indirect function once, in the module
         // that defines it; there is no weak resolution of one to fall back to.
         if a.form == AliasForm::Ifunc && a.weak {
@@ -3161,7 +3181,7 @@ impl<'a> super::linearize::Linearizer<'a> {
             form: a.form,
             is_static: a.is_static,
             weak: a.weak,
-            visibility: a.visibility.clone(),
+            visibility: a.visibility,
         })
     }
 
@@ -3169,26 +3189,20 @@ impl<'a> super::linearize::Linearizer<'a> {
     /// function's type, as gcc does: anything but a pointer is an error,
     /// and a pointer to anything but that type or `void` a warning.
     fn check_resolver_type(&self, declared: &[DeclaredAlias], a: &DeclaredAlias) {
-        let undecorated = crate::arch::lir::undecorated;
         // The resolver as the unit declares it -- the first hop, not the
         // definition at the end of an alias chain: gcc reads the type off
         // the name the attribute gives.
-        let ret = match self
-            .module
-            .functions
-            .iter()
-            .find(|f| undecorated(&f.name) == a.target)
-        {
+        let ret = match self.module.functions.iter().find(|f| f.name == a.target) {
             Some(f) => Some(f.return_type),
             None => declared
                 .iter()
-                .find(|d| undecorated(&d.name) == a.target)
+                .find(|d| d.name == a.target)
                 .and_then(|d| self.types.base_type(d.typ)),
         };
         let Some(ret) = ret else {
             return;
         };
-        let shown = undecorated(&a.name);
+        let shown = a.name.as_str();
         let want = self.types.format_pointer_to(a.typ);
         if self.types.kind(ret) != TypeKind::Pointer {
             crate::diag::error_args(
@@ -3222,29 +3236,19 @@ impl<'a> super::linearize::Linearizer<'a> {
         declared: &[DeclaredAlias],
         target: &str,
     ) -> Result<(String, AliasKind), AliasFault> {
-        let undecorated = crate::arch::lir::undecorated;
         let mut emitted: Option<String> = None;
         let mut cur = target;
         // One hop per alias at most; anything longer is a cycle, which
         // defines nothing.
         for _ in 0..=declared.len() {
-            let function = self
-                .module
-                .functions
-                .iter()
-                .find(|f| undecorated(&f.name) == cur);
+            let function = self.module.functions.iter().find(|f| f.name == cur);
             if let Some(f) = function.filter(|f| f.emit) {
                 return Ok((
                     emitted.unwrap_or_else(|| f.name.clone()),
                     AliasKind::Function,
                 ));
             }
-            if let Some(g) = self
-                .module
-                .globals
-                .iter()
-                .find(|g| undecorated(&g.name) == cur)
-            {
+            if let Some(g) = self.module.globals.iter().find(|g| g.name == cur) {
                 return Ok((emitted.unwrap_or_else(|| g.name.clone()), AliasKind::Object));
             }
             // A name may have an inline definition, which emits no symbol,
@@ -3252,7 +3256,7 @@ impl<'a> super::linearize::Linearizer<'a> {
             // `__GI_getc_unlocked`, which is also the asm name of the
             // `gnu_inline` body <bits/stdio.h> gives `getc_unlocked`. The
             // alias is the symbol.
-            let Some(next) = declared.iter().find(|d| undecorated(&d.name) == cur) else {
+            let Some(next) = declared.iter().find(|d| d.name == cur) else {
                 return Err(if function.is_some() {
                     AliasFault::External
                 } else {
@@ -3351,7 +3355,9 @@ mod tests {
         let target = Target::host();
         let mut types = TypeTable::new(&target);
         let elements = build(&types);
-        let extent = size.map_or(ArrayExtent::Unknown, ArrayExtent::Known);
+        let extent = size.map_or(ArrayExtent::Unknown, |n| {
+            ArrayExtent::Known(crate::units::ElemCount::from_usize(n))
+        });
         let array = types.intern(Type::array_of(types.int_id, extent));
         let symbols = SymbolTable::new();
         let strings = crate::strings::StringTable::new();
@@ -3450,16 +3456,18 @@ mod tests {
 
     #[test]
     fn an_initializer_derived_bound_has_no_excess() {
-        // `int a[] = {1, 2, 3};` and a flexible array member are sized by the
-        // initializer, so every element belongs to the object.
+        // `int a[] = {1, 2, 3};` and a flexible array member (`Unknown`) are
+        // sized by the initializer, so every element belongs to the object.
         let indices = kept_indices(None, |types| {
             (1..=3).map(|v| positional(v, types)).collect()
         });
         assert_eq!(indices, vec![0, 1, 2]);
+        // A GNU zero-length array (`Known(0)`) has known capacity 0, so
+        // elements are excess and discarded (`LINB-10`).
         let indices = kept_indices(Some(0), |types| {
             (1..=3).map(|v| positional(v, types)).collect()
         });
-        assert_eq!(indices, vec![0, 1, 2]);
+        assert_eq!(indices, Vec::<i64>::new());
     }
 
     /// The static image of `int a[2] = {1, 2, 3};` is two elements wide, not
@@ -3537,11 +3545,11 @@ mod tests {
         let mut strings = crate::strings::StringTable::new();
         let (n, s) = (strings.intern("n"), strings.intern("s"));
         let chars = types.intern(Type::array_of(types.char_id, ArrayExtent::Unknown));
-        let v = types.intern(Type::struct_type(composite(
+        let v = types.intern_struct(composite(
             vec![member(n, types.int_id, 0), member(s, chars, 4)],
             4,
             4,
-        )));
+        ));
         let v_array = types.intern(Type::array(v, 1));
         let list = |elements: Vec<InitElement>| InitElement {
             designators: vec![],
@@ -3612,9 +3620,7 @@ mod tests {
             name,
             typ,
             offset: ByteSize::from_usize(offset),
-            bit_offset: None,
-            bit_width: None,
-            access_bytes: None,
+            bitfield: None,
             align: crate::types::MemberAlign::NATURAL,
         }
     }
@@ -3631,9 +3637,9 @@ mod tests {
             name,
             typ,
             offset: ByteSize::ZERO,
-            bit_offset: Some(bit_offset),
-            bit_width: Some(width),
-            access_bytes: Some(4),
+            bitfield: Some(crate::types::BitfieldPlacement::placed(
+                bit_offset, width, 4,
+            )),
             align: crate::types::MemberAlign::NATURAL,
         }
     }
@@ -3642,14 +3648,15 @@ mod tests {
         members: Vec<crate::types::StructMember>,
         size: usize,
         align: usize,
-    ) -> crate::types::CompositeType {
-        crate::types::CompositeType {
+    ) -> crate::types::RecordDef {
+        crate::types::RecordDef {
             members,
             size: ByteSize::from_usize(size),
             align: crate::units::Align::of_bytes(align as u64),
             member_align: crate::units::Align::of_bytes(align as u64),
+            user_align: None,
             is_complete: true,
-            ..crate::types::CompositeType::incomplete(None)
+            ..crate::types::RecordDef::incomplete(None)
         }
     }
 
@@ -3664,33 +3671,30 @@ mod tests {
             let ch = types.char_id;
 
             let (x, y) = (name(&mut strings, "x"), name(&mut strings, "y"));
-            let t = types.intern(Type::struct_type(composite(
-                vec![member(x, int, 0), member(y, int, 4)],
-                8,
-                4,
-            )));
+            let t =
+                types.intern_struct(composite(vec![member(x, int, 0), member(y, int, 4)], 8, 4));
 
             let (t_name, z) = (name(&mut strings, "t"), name(&mut strings, "z"));
-            let s = types.intern(Type::struct_type(composite(
+            let s = types.intern_struct(composite(
                 vec![member(t_name, t, 0), member(z, int, 8)],
                 12,
                 4,
-            )));
+            ));
 
             let int_array = types.intern(Type::array(int, 3));
             let a_name = name(&mut strings, "a");
-            let a = types.intern(Type::struct_type(composite(
+            let a = types.intern_struct(composite(
                 vec![member(a_name, int_array, 0), member(z, int, 12)],
                 16,
                 4,
-            )));
+            ));
 
             let (b, c, d) = (
                 name(&mut strings, "b"),
                 name(&mut strings, "c"),
                 name(&mut strings, "d"),
             );
-            let chars = types.intern(Type::struct_type(composite(
+            let chars = types.intern_struct(composite(
                 vec![
                     member(a_name, ch, 0),
                     member(b, ch, 1),
@@ -3699,58 +3703,50 @@ mod tests {
                 ],
                 4,
                 1,
-            )));
+            ));
             let (i, s_name) = (name(&mut strings, "i"), name(&mut strings, "s"));
-            let union_u = types.intern(Type::union_type(composite(
+            let union_u = types.intern_union(composite(
                 vec![member(i, int, 0), member(s_name, chars, 0)],
                 4,
                 4,
-            )));
+            ));
             let u_name = name(&mut strings, "u");
-            let w = types.intern(Type::struct_type(composite(
-                vec![member(u_name, union_u, 0)],
-                4,
-                4,
-            )));
+            let w = types.intern_struct(composite(vec![member(u_name, union_u, 0)], 4, 4));
 
             // `struct V { int k; union { int i; struct { char a, b, c, d; } s; } u; }`
             // -- the union has a sibling, so resetting it must leave `k` be.
             let k = name(&mut strings, "k");
-            let v = types.intern(Type::struct_type(composite(
+            let v = types.intern_struct(composite(
                 vec![member(k, int, 0), member(u_name, union_u, 4)],
                 8,
                 4,
-            )));
+            ));
 
             // `struct B { unsigned a : 4, b : 4; }` and the `struct C { struct
             // B t; int z; }` that holds it: two bit-fields in one carrier byte,
             // with an ordinary member beside them.
             let uint = types.uint_id;
-            let bits = types.intern(Type::struct_type(composite(
+            let bits = types.intern_struct(composite(
                 vec![bitfield(a_name, uint, 0, 4), bitfield(b, uint, 4, 4)],
                 4,
                 4,
-            )));
-            let bits_holder = types.intern(Type::struct_type(composite(
+            ));
+            let bits_holder = types.intern_struct(composite(
                 vec![member(t_name, bits, 0), member(z, int, 4)],
                 8,
                 4,
-            )));
+            ));
 
             // `struct N { union { struct T p; int i; } u; }` -- a union whose
             // members differ in size, so that an override naming a subobject
             // of the one it holds has somewhere to fold into.
             let p_name = name(&mut strings, "p");
-            let n_union = types.intern(Type::union_type(composite(
+            let n_union = types.intern_union(composite(
                 vec![member(p_name, t, 0), member(i, int, 0)],
                 8,
                 4,
-            )));
-            let n = types.intern(Type::struct_type(composite(
-                vec![member(u_name, n_union, 0)],
-                8,
-                4,
-            )));
+            ));
+            let n = types.intern_struct(composite(vec![member(u_name, n_union, 0)], 8, 4));
 
             Self {
                 target,
@@ -3783,8 +3779,7 @@ mod tests {
             field_size: size,
             typ,
             init,
-            bit_offset: None,
-            bit_width: None,
+            bitfield: None,
             held: UnionMembers::default(),
             named: UnionMembers::default(),
         }
@@ -3800,8 +3795,12 @@ mod tests {
         value: i128,
     ) -> RawFieldInit {
         RawFieldInit {
-            bit_offset: Some(bit_offset),
-            bit_width: Some(width),
+            bitfield: Some(crate::types::Bitfield {
+                offset: ByteSize::from_usize(offset),
+                bit_offset,
+                bit_width: width,
+                access_bytes: 4,
+            }),
             ..raw(offset, typ, 4, Initializer::Int(value))
         }
     }

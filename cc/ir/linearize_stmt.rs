@@ -113,6 +113,10 @@ struct WrittenInit {
     /// decides whether a later entry naming something inside one of them
     /// names the *same* member -- and so leaves the rest of it standing.
     held: UnionMembers,
+    /// The member each enclosing union was named through to reach this entry
+    /// (so a later entry naming a different member of the same union with a
+    /// disjoint byte span still resets these bytes, `LINB-1`).
+    named: UnionMembers,
     /// Set when the entry is a bit-field, to its bit offset. Two bit-fields
     /// sharing a carrier byte are different objects and neither supersedes
     /// the other, however their bytes overlap.
@@ -136,7 +140,7 @@ impl<'a> super::linearize::Linearizer<'a> {
             Stmt::Empty => {}
 
             Stmt::Expr(expr) => {
-                self.linearize_discarded(expr);
+                self.with_full_expr_temps(|lin| lin.linearize_discarded(expr));
             }
 
             Stmt::Block(items) => {
@@ -242,6 +246,7 @@ impl<'a> super::linearize::Linearizer<'a> {
                     if self.current_bb.is_some() {
                         self.leave_scopes(ScopeExit::Break);
                         self.unwind_vla_marks(JumpKind::Break);
+                        self.end_lifetimes_for_break();
                         self.link_to_merge_if_needed(target);
                         self.start_unreachable_block();
                     }
@@ -253,6 +258,7 @@ impl<'a> super::linearize::Linearizer<'a> {
                     if self.current_bb.is_some() {
                         self.leave_scopes(ScopeExit::Continue);
                         self.unwind_vla_marks(JumpKind::Continue);
+                        self.end_lifetimes_for_continue();
                         self.link_to_merge_if_needed(target);
                         self.start_unreachable_block();
                     }
@@ -338,7 +344,10 @@ impl<'a> super::linearize::Linearizer<'a> {
             // allocated for it. Falling through would matter most for a
             // variably modified typedef: the VLA arm below tests only
             // `vla_sizes`, so it would allocate the array itself.
-            if declarator.storage_class.contains(TypeModifiers::TYPEDEF) {
+            if declarator
+                .storage_class
+                .contains(crate::types::StorageClass::TYPEDEF)
+            {
                 // C17 6.7.7p3: a variably modified typedef's size expressions
                 // are evaluated "each time the declaration of the typedef name
                 // is reached in the order of execution" -- here, once, however
@@ -390,7 +399,10 @@ impl<'a> super::linearize::Linearizer<'a> {
             }
 
             // Check if this is a static local variable
-            if declarator.storage_class.contains(TypeModifiers::STATIC) {
+            if declarator
+                .storage_class
+                .contains(crate::types::StorageClass::STATIC)
+            {
                 // Static local: create a global with unique name
                 self.linearize_static_local(declarator);
                 continue;
@@ -411,7 +423,11 @@ impl<'a> super::linearize::Linearizer<'a> {
             //
             // The file-scope twin in `linearize_init.rs` has always done this.
             let is_block_scope_function = self.types.kind(typ) == TypeKind::Function;
-            if declarator.storage_class.contains(TypeModifiers::EXTERN) || is_block_scope_function {
+            if declarator
+                .storage_class
+                .contains(crate::types::StorageClass::EXTERN)
+                || is_block_scope_function
+            {
                 // Mirror the file-scope path: record the reference so codegen
                 // reaches the object the way an undefined symbol must be
                 // reached -- through the GOT on macOS, and through the TLS
@@ -439,9 +455,10 @@ impl<'a> super::linearize::Linearizer<'a> {
                             .explicit_align
                             .unwrap_or(self.types.align(typ).bytes() as u32),
                     );
+                    self.module.extern_object_types.insert(name.clone(), typ);
                     if declarator
                         .storage_class
-                        .contains(TypeModifiers::THREAD_LOCAL)
+                        .contains(crate::types::StorageClass::THREAD_LOCAL)
                     {
                         self.module.extern_tls_symbols.insert(name);
                     }
@@ -501,71 +518,73 @@ impl<'a> super::linearize::Linearizer<'a> {
 
             // If there's an initializer, emit Store(s)
             if let Some(init) = &declarator.init {
-                if let ExprKind::InitList { elements } = &init.kind {
-                    // Handle initializer list for arrays and structs
-                    // C99 6.7.8p19: uninitialized members must be zero-initialized
-                    // Zero the entire aggregate first, then apply explicit initializers
-                    let type_kind = self.types.kind(typ);
-                    if type_kind == TypeKind::Struct
-                        || type_kind == TypeKind::Union
-                        || type_kind == TypeKind::Array
-                    {
-                        self.emit_aggregate_zero(sym_id, typ);
-                    }
-                    self.linearize_init_list(sym_id, typ, elements);
-                } else if let Some(units) = Self::string_literal_units(&init.kind) {
-                    // A string literal initializing an automatic object. An
-                    // array gets the code units copied in; a pointer gets the
-                    // literal's address.
-                    //
-                    // All four encodings share this path. `u"..."` and
-                    // `U"..."` had no arm at all, so they fell through to the
-                    // scalar case below and stored the literal's *address*
-                    // into the array's first element.
-                    if self.types.kind(typ) == TypeKind::Array {
-                        // Nothing has zeroed this local -- the `InitList` arm
-                        // above calls `emit_aggregate_zero` and this one never
-                        // did -- so the elements past the literal are
-                        // `store_string_units`' to fill.
-                        self.store_string_units(
-                            sym_id,
-                            0,
-                            typ,
-                            &init.kind,
-                            &units,
-                            StringTail::Zero,
-                        );
+                self.with_full_expr_temps(|lin| {
+                    if let ExprKind::InitList { elements } = &init.kind {
+                        // Handle initializer list for arrays and structs
+                        // C99 6.7.8p19: uninitialized members must be zero-initialized
+                        // Zero the entire aggregate first, then apply explicit initializers
+                        let type_kind = lin.types.kind(typ);
+                        if matches!(
+                            type_kind,
+                            TypeKind::Struct | TypeKind::Union | TypeKind::Array | TypeKind::Vector
+                        ) {
+                            lin.emit_aggregate_zero(sym_id, typ);
+                        }
+                        lin.linearize_init_list(sym_id, typ, elements);
+                    } else if let Some(units) = Self::string_literal_units(&init.kind) {
+                        // A string literal initializing an automatic object. An
+                        // array gets the code units copied in; a pointer gets the
+                        // literal's address.
+                        //
+                        // All four encodings share this path. `u"..."` and
+                        // `U"..."` had no arm at all, so they fell through to the
+                        // scalar case below and stored the literal's *address*
+                        // into the array's first element.
+                        if lin.types.kind(typ) == TypeKind::Array {
+                            // Nothing has zeroed this local -- the `InitList` arm
+                            // above calls `emit_aggregate_zero` and this one never
+                            // did -- so the elements past the literal are
+                            // `store_string_units`' to fill.
+                            lin.store_string_units(
+                                sym_id,
+                                0,
+                                typ,
+                                &init.kind,
+                                &units,
+                                StringTail::Zero,
+                            );
+                        } else {
+                            // Pointer initialized with a string literal — store the address
+                            let val = lin.linearize_expr(init);
+                            let init_type = lin.expr_type(init);
+                            let converted = lin.emit_convert(val, init_type, typ);
+                            let size = lin.types.value_bits(typ);
+                            lin.emit(Instruction::store(converted, sym_id, 0, typ, size));
+                        }
+                    } else if lin.types.is_complex(typ) || lin.types.is_vector(typ) {
+                        lin.store_addressed_value_at(sym_id, 0, typ, init);
                     } else {
-                        // Pointer initialized with a string literal — store the address
-                        let val = self.linearize_expr(init);
-                        let init_type = self.expr_type(init);
-                        let converted = self.emit_convert(val, init_type, typ);
-                        let size = self.types.value_bits(typ);
-                        self.emit(Instruction::store(converted, sym_id, 0, typ, size));
-                    }
-                } else if self.types.is_complex(typ) || self.types.is_vector(typ) {
-                    self.store_addressed_value_at(sym_id, 0, typ, init);
-                } else {
-                    // An aggregate that does not travel by value: the
-                    // initializer yields its address, and it is block-copied
-                    // -- by nothing at all when it is zero-sized.
-                    let type_kind = self.types.kind(typ);
-                    if matches!(type_kind, TypeKind::Struct | TypeKind::Union)
-                        && !self.aggregate_travels_by_value(typ)
-                    {
-                        let value_addr = self.linearize_expr(init);
-                        let type_size_bytes = self.types.byte_size(typ);
+                        // An aggregate that does not travel by value: the
+                        // initializer yields its address, and it is block-copied
+                        // -- by nothing at all when it is zero-sized.
+                        let type_kind = lin.types.kind(typ);
+                        if matches!(type_kind, TypeKind::Struct | TypeKind::Union)
+                            && !lin.aggregate_travels_by_value(typ)
+                        {
+                            let value_addr = lin.linearize_expr(init);
+                            let type_size_bytes = lin.types.byte_size(typ);
 
-                        let vol = self.block_volatility(typ, self.expr_type(init));
-                        self.emit_block_copy(sym_id, value_addr, type_size_bytes, vol);
-                    } else {
-                        // Simple scalar initializer, converted as if by
-                        // assignment (C17 6.7.9p11).
-                        let converted = self.linearize_converted(init, typ);
-                        let size = self.types.value_bits(typ);
-                        self.emit(Instruction::store(converted, sym_id, 0, typ, size));
+                            let vol = lin.block_volatility(typ, lin.expr_type(init));
+                            lin.emit_block_copy(sym_id, value_addr, type_size_bytes, vol);
+                        } else {
+                            // Simple scalar initializer, converted as if by
+                            // assignment (C17 6.7.9p11).
+                            let converted = lin.linearize_converted(init, typ);
+                            let size = lin.types.value_bits(typ);
+                            lin.emit(Instruction::store(converted, sym_id, 0, typ, size));
+                        }
                     }
-                }
+                });
             }
             self.register_cleanup(declarator);
         }
@@ -684,12 +703,21 @@ impl<'a> super::linearize::Linearizer<'a> {
         // must release only the one that follows it.
         self.push_vla_mark();
 
-        // Emit Alloca instruction to allocate stack space
+        // Emit Alloca instruction to allocate stack space aligned to the
+        // larger of the element type's alignment, the VLA type's alignment,
+        // and any explicit `_Alignas` / `__attribute__((aligned))`.
+        let vla_align = self
+            .types
+            .align(typ)
+            .bytes()
+            .max(self.types.align(elem_type).bytes())
+            .max(u64::from(declarator.explicit_align.unwrap_or(0)));
         let alloca_result = self.alloc_pseudo();
         let alloca_insn = Instruction::new(Opcode::Alloca)
             .with_target(alloca_result)
             .with_src(total_size)
-            .with_type_and_size(self.types.void_ptr_id, self.ptr_bits());
+            .with_type_and_size(self.types.void_ptr_id, self.ptr_bits())
+            .with_alloca_align(vla_align);
         self.emit(alloca_insn);
         if !declarator.symbol_attrs.uninitialized {
             self.auto_var_init_vla(alloca_result, total_size);
@@ -702,16 +730,12 @@ impl<'a> super::linearize::Linearizer<'a> {
         let unique_name = format!("{}.{}", sym_name, sym_id.0);
 
         // Create a pointer type for the VLA (pointer to element type)
-        let ptr_type = self.types.pointer_to(elem_type);
+        let ptr_type = self.types.pointer_to_or_void(elem_type);
 
-        // Register as a pointer variable, not as the array type
-        self.named_local(
-            sym_id,
-            unique_name,
-            ptr_type,
-            self.current_bb,
-            declarator.explicit_align,
-        );
+        // Register as a pointer variable, not as the array type. The VLA's
+        // explicit alignment applies to the allocated elements above, not to
+        // the hidden pointer slot holding their address.
+        self.named_local(sym_id, unique_name, ptr_type, self.current_bb, None);
 
         // Store the Alloca result (pointer) into the VLA symbol
         let store_insn = Instruction::store(alloca_result, sym_id, 0, ptr_type, self.ptr_bits());
@@ -783,16 +807,9 @@ impl<'a> super::linearize::Linearizer<'a> {
         }
 
         // Generate unique global name: funcname.varname.counter
-        //
-        // The enclosing function's name may be a verbatim asm label, whose
-        // marker belongs at the *start* of a name and not buried inside a
-        // derived one -- this static is a symbol of its own, decorated like
-        // any other.
         let global_name = format!(
             "{}.{}.{}",
-            crate::arch::lir::undecorated(&self.current_func_name),
-            name_str,
-            self.static_local_counter
+            self.current_func_name, name_str, self.static_local_counter
         );
         self.static_local_counter += 1;
         if let Some(func) = &mut self.current_func {
@@ -837,7 +854,8 @@ impl<'a> super::linearize::Linearizer<'a> {
             is_const,
             is_thread_local: declarator
                 .storage_class
-                .contains(TypeModifiers::THREAD_LOCAL),
+                .contains(crate::types::StorageClass::THREAD_LOCAL),
+            is_tentative: false,
         };
         self.module.define_global(
             self.types,
@@ -891,7 +909,7 @@ impl<'a> super::linearize::Linearizer<'a> {
             }
         }
         match self.types.kind(typ) {
-            TypeKind::Array => {
+            TypeKind::Array | TypeKind::Vector => {
                 // `qualified_with` already puts an array's qualifiers on its
                 // element type (C17 6.7.3p10), so the element is the subobject.
                 let elem_type = self.types.base_type(typ).unwrap_or(self.types.int_id);
@@ -901,7 +919,7 @@ impl<'a> super::linearize::Linearizer<'a> {
                 // was one element, so nothing was copied in. The nested form,
                 // `char names[3][4] = {"Sun", "Mon"}`, was already handled
                 // below; only the outermost level was missing.
-                if self.types.is_integer(elem_type) {
+                if self.types.kind(typ) == TypeKind::Array && self.types.is_integer(elem_type) {
                     if let [only] = elements {
                         if only.designators.is_empty() {
                             if let Some(units) = Self::string_literal_units(&only.value.kind) {
@@ -924,7 +942,7 @@ impl<'a> super::linearize::Linearizer<'a> {
                 let elem_size = self.types.byte_size(elem_type).to_usize();
                 let elem_is_aggregate = matches!(
                     self.types.kind(elem_type),
-                    TypeKind::Array | TypeKind::Struct | TypeKind::Union
+                    TypeKind::Array | TypeKind::Vector | TypeKind::Struct | TypeKind::Union
                 );
 
                 let groups = self.group_array_init_elements(elements, typ);
@@ -1022,7 +1040,7 @@ impl<'a> super::linearize::Linearizer<'a> {
 
                 // What every member inherits from the object.
                 let object_quals = self.types.qualifiers(typ);
-                if let Some(composite) = self.types.get(typ).composite.as_ref() {
+                if let Some(composite) = self.types.composite(typ) {
                     let members: Vec<_> = composite.members.clone();
                     let is_union = self.types.kind(typ) == TypeKind::Union;
 
@@ -1053,7 +1071,7 @@ impl<'a> super::linearize::Linearizer<'a> {
                         let field_type = visit.typ;
                         // Placed in the object being initialized, not in the
                         // aggregate the visit walked.
-                        let bitfield = visit.bitfield().map(|bf| crate::types::Bitfield {
+                        let bitfield = visit.bitfield.map(|bf| crate::types::Bitfield {
                             offset: ByteSize::new(offset as u64),
                             ..bf
                         });
@@ -1102,14 +1120,22 @@ impl<'a> super::linearize::Linearizer<'a> {
             }
             _ => {
                 if let Some(element) = elements.first() {
+                    // Unwrap any residual nested scalar braces defensively.
+                    let mut val_expr = &*element.value;
+                    while let ExprKind::InitList { elements: inner } = &val_expr.kind {
+                        let Some(first) = inner.first() else {
+                            return;
+                        };
+                        val_expr = &first.value;
+                    }
                     // `double _Complex z = {1.0};` lands here rather than on
                     // the complex arm of `linearize_local_decl`, because the
                     // braces make it an initializer list first.
                     if self.types.is_complex(typ) || self.types.is_vector(typ) {
-                        self.store_addressed_value_at(base_sym, base_offset, typ, &element.value);
+                        self.store_addressed_value_at(base_sym, base_offset, typ, val_expr);
                         return;
                     }
-                    let converted = self.linearize_converted(&element.value, typ);
+                    let converted = self.linearize_converted(val_expr, typ);
                     let typ_size = self.types.value_bits(typ);
                     self.emit(Instruction::store(
                         converted,
@@ -1145,24 +1171,30 @@ impl<'a> super::linearize::Linearizer<'a> {
         visit: &StructFieldVisit,
         held: UnionMembers,
     ) -> Option<std::ops::Range<usize>> {
-        if visit.field_size == 0 || visit.bit_width == Some(0) {
+        if visit.field_size == 0 {
             return None;
         }
-        let bits = visit.bit_offset.filter(|_| visit.bit_width.is_some());
-        let span = match (visit.bit_offset, visit.bit_width) {
+        let bits = visit.bitfield.map(|bf| bf.bit_offset);
+        let span = match visit.bitfield {
             // Only the bytes the field's own bits reach; its access span is
             // wider and covers bytes other members own.
-            (Some(bit_offset), Some(bit_width)) => crate::types::own_bit_bytes(
-                ByteSize::from_usize(visit.offset),
-                bit_offset,
-                bit_width,
-            ),
-            _ => visit.offset..visit.offset + visit.field_size,
+            Some(bf) => {
+                let r = bf.own_bytes();
+                (r.start as usize)..(r.end as usize)
+            }
+            None => visit.offset..visit.offset + visit.field_size,
         };
         let mut reset: Option<std::ops::Range<usize>> = None;
 
         for entry in written.iter() {
             if entry.live.start >= span.end || span.start >= entry.live.end {
+                // Disjoint byte spans for different members of the same union
+                // still supersede each other (`LINB-1`).
+                if entry.held.conflicts_with(&visit.unions)
+                    || entry.named.conflicts_with(&visit.unions)
+                {
+                    widen_reset(&mut reset, entry.live.clone());
+                }
                 continue;
             }
             // Two bit-fields are different objects even when they share a
@@ -1219,8 +1251,8 @@ impl<'a> super::linearize::Linearizer<'a> {
             *written = written
                 .drain(..)
                 .flat_map(|entry| {
-                    let (origin, typ, held, bits) =
-                        (entry.origin, entry.typ, entry.held, entry.bits);
+                    let (origin, typ, held, named, bits) =
+                        (entry.origin, entry.typ, entry.held, entry.named, entry.bits);
                     [
                         entry.live.start..entry.live.end.min(from),
                         entry.live.start.max(to)..entry.live.end,
@@ -1232,6 +1264,7 @@ impl<'a> super::linearize::Linearizer<'a> {
                         origin,
                         typ,
                         held: held.clone(),
+                        named: named.clone(),
                         bits,
                     })
                 })
@@ -1243,6 +1276,7 @@ impl<'a> super::linearize::Linearizer<'a> {
             origin: visit.offset,
             typ: visit.typ,
             held,
+            named: visit.unions.clone(),
             bits,
         });
         reset
@@ -1355,7 +1389,7 @@ impl<'a> super::linearize::Linearizer<'a> {
     }
 
     pub(crate) fn linearize_if(&mut self, cond: &Expr, then_stmt: &Stmt, else_stmt: Option<&Stmt>) {
-        let cond_val = self.controlling_value(cond);
+        let cond_val = self.with_full_expr_temps(|lin| lin.controlling_value(cond));
 
         let then_bb = self.alloc_bb();
         let else_bb = self.alloc_bb();
@@ -1482,7 +1516,9 @@ impl<'a> super::linearize::Linearizer<'a> {
             match init {
                 ForInit::Declaration(decl) => self.linearize_local_decl(decl),
                 ForInit::Expression(expr) => {
-                    self.linearize_expr(expr);
+                    self.with_full_expr_temps(|lin| {
+                        lin.linearize_expr(expr);
+                    });
                 }
             }
         }
@@ -1551,7 +1587,9 @@ impl<'a> super::linearize::Linearizer<'a> {
         // Post block
         self.switch_bb(post_bb);
         if let Some(post_expr) = post {
-            self.linearize_expr(post_expr);
+            self.with_full_expr_temps(|lin| {
+                lin.linearize_expr(post_expr);
+            });
         }
         // From the block the post-expression ended in, which `&&`, `||` and
         // `?:` can make a different one from post_bb. Linking the back edge
@@ -1585,7 +1623,6 @@ impl<'a> super::linearize::Linearizer<'a> {
     pub(crate) fn linearize_switch(&mut self, expr: &Expr, body: &Stmt) {
         // Linearize the switch expression (non-integer controlling expressions
         // were already diagnosed by `parse::stmt_check`).
-        let switch_val = self.linearize_expr(expr);
         let expr_type = self.expr_type(expr);
         // C17 6.8.4.2p5: the integer promotions are performed on the
         // controlling expression, and each case constant is converted to the
@@ -1594,7 +1631,10 @@ impl<'a> super::linearize::Linearizer<'a> {
         // char) -1)` matched `case 255:`, because both are 0xFF in eight bits,
         // where the promoted comparison is -1 against 255.
         let cmp_type = self.types.integer_promote(expr_type);
-        let switch_val = self.emit_convert(switch_val, expr_type, cmp_type);
+        let switch_val = self.with_full_expr_temps(|lin| {
+            let val = lin.linearize_expr(expr);
+            lin.emit_convert(val, expr_type, cmp_type)
+        });
         let size = self.types.value_bits(cmp_type);
 
         let exit_bb = self.alloc_bb();
@@ -1666,13 +1706,17 @@ impl<'a> super::linearize::Linearizer<'a> {
                 .map(|((lo, hi), bb)| (*lo as i64, *hi as i64, *bb))
                 .collect();
 
-            // Emit switch instruction
-            self.emit(Instruction::switch_insn(
-                switch_val,
-                switch_cases.clone(),
-                Some(default_target),
-                size,
-            ));
+            // Emit switch instruction (preserving `cmp_type` so backends know
+            // the switch's signedness for binary-search lowering).
+            self.emit(
+                Instruction::switch_insn(
+                    switch_val,
+                    switch_cases.clone(),
+                    Some(default_target),
+                    size,
+                )
+                .with_type(cmp_type),
+            );
 
             // Link CFG edges from current block to all case/default/exit blocks
             if let Some(current) = self.current_bb {
@@ -1969,8 +2013,7 @@ impl<'a> super::linearize::Linearizer<'a> {
             .types
             .array_extent(arr_typ)
             .known()
-            .filter(|&n| n > 0)
-            .unwrap_or(units.len() + 1);
+            .map_or(units.len() + 1, |n| n.to_usize());
 
         for (i, unit) in units.iter().enumerate().take(capacity) {
             let val = self.emit_const(*unit, elem_type);
@@ -2093,7 +2136,12 @@ impl<'a> super::linearize::Linearizer<'a> {
     fn const_subobject_place(&self, expr: &Expr) -> Option<(crate::symbol::SymbolId, ByteSize)> {
         match &expr.kind {
             ExprKind::Ident(symbol_id) => Some((*symbol_id, ByteSize::ZERO)),
-            ExprKind::Index { array, index } if self.types.kind(array.typ?) == TypeKind::Array => {
+            ExprKind::Index { array, index }
+                if matches!(
+                    self.types.kind(array.typ?),
+                    TypeKind::Array | TypeKind::Vector
+                ) =>
+            {
                 let (symbol_id, base) = self.const_subobject_place(array)?;
                 let i = crate::constexpr::eval(self, ConstScope::StaticInitializer, index)?;
                 let step = self.types.byte_size(expr.typ?);
@@ -2105,7 +2153,7 @@ impl<'a> super::linearize::Linearizer<'a> {
                 member,
             } => {
                 let info = self.types.find_member(inner.typ?, *member)?;
-                if info.bit_width.is_some() {
+                if info.bitfield.is_some() {
                     return None;
                 }
                 let (symbol_id, base) = self.const_subobject_place(inner)?;
@@ -2188,6 +2236,10 @@ impl<'a> super::linearize::Linearizer<'a> {
             | ExprKind::Utf32StringLit(_)
             | ExprKind::FuncName
             | ExprKind::LabelAddr(_) => true,
+            ExprKind::Unary {
+                op: UnaryOp::Deref,
+                operand,
+            } if expr.typ.is_some_and(|t| self.types.decays(t)) => self.is_address_valued(operand),
             ExprKind::Ident(_)
             | ExprKind::Member { .. }
             | ExprKind::Arrow { .. }
@@ -2258,6 +2310,12 @@ impl<'a> super::linearize::Linearizer<'a> {
                 self.eval_pure_rvalue_address(inner)
             }
             ExprKind::Unary {
+                op: UnaryOp::Deref,
+                operand,
+            } if expr.typ.is_some_and(|t| self.types.decays(t)) => {
+                self.eval_pure_rvalue_address(operand)
+            }
+            ExprKind::Unary {
                 op: UnaryOp::AddrOf,
                 operand,
             } => self.eval_pure_lvalue_address(operand),
@@ -2322,14 +2380,20 @@ impl<'a> super::linearize::Linearizer<'a> {
             }
             ExprKind::Index { array, index } => {
                 let arr_is_ptr = array.typ.is_some_and(|t| {
-                    matches!(self.types.kind(t), TypeKind::Pointer | TypeKind::Array)
+                    matches!(
+                        self.types.kind(t),
+                        TypeKind::Pointer | TypeKind::Array | TypeKind::Vector
+                    )
                 });
                 let (arr_expr, idx_expr) = if arr_is_ptr {
                     (array.as_ref(), index.as_ref())
                 } else {
                     (index.as_ref(), array.as_ref())
                 };
-                let (name, base_offset) = if self.types.kind(arr_expr.typ?) == TypeKind::Array {
+                let (name, base_offset) = if matches!(
+                    self.types.kind(arr_expr.typ?),
+                    TypeKind::Array | TypeKind::Vector
+                ) {
                     self.eval_pure_lvalue_address(arr_expr)?
                 } else {
                     self.eval_pure_rvalue_address(arr_expr)?
@@ -2408,6 +2472,12 @@ impl<'a> super::linearize::Linearizer<'a> {
                 Some((name, 0))
             }
             ExprKind::Unary {
+                op: UnaryOp::Deref,
+                operand,
+            } if expr.typ.is_some_and(|t| self.types.decays(t)) => {
+                self.eval_static_rvalue_address(operand)
+            }
+            ExprKind::Unary {
                 op: UnaryOp::AddrOf,
                 operand,
             } => self.eval_static_lvalue_address(operand),
@@ -2466,6 +2536,10 @@ impl<'a> super::linearize::Linearizer<'a> {
                 let units = units.clone();
                 Some((self.module.add_utf32_string(units), 0))
             }
+            ExprKind::FuncName => {
+                let name = self.str(self.current_func_ident).to_string();
+                Some((self.module.add_string(name), 0))
+            }
             ExprKind::CompoundLiteral { typ, elements } => {
                 let name = format!(".CL{}", self.compound_literal_counter);
                 self.compound_literal_counter += 1;
@@ -2493,14 +2567,20 @@ impl<'a> super::linearize::Linearizer<'a> {
             }
             ExprKind::Index { array, index } => {
                 let arr_is_ptr = array.typ.is_some_and(|t| {
-                    matches!(self.types.kind(t), TypeKind::Pointer | TypeKind::Array)
+                    matches!(
+                        self.types.kind(t),
+                        TypeKind::Pointer | TypeKind::Array | TypeKind::Vector
+                    )
                 });
                 let (arr_expr, idx_expr) = if arr_is_ptr {
                     (array.as_ref(), index.as_ref())
                 } else {
                     (index.as_ref(), array.as_ref())
                 };
-                let (name, base_offset) = if self.types.kind(arr_expr.typ?) == TypeKind::Array {
+                let (name, base_offset) = if matches!(
+                    self.types.kind(arr_expr.typ?),
+                    TypeKind::Array | TypeKind::Vector
+                ) {
                     self.eval_static_lvalue_address(arr_expr)?
                 } else {
                     self.eval_static_rvalue_address(arr_expr)?
@@ -3012,36 +3092,25 @@ impl<'a> super::linearize::Linearizer<'a> {
             flag_carriers.push(carrier);
 
             // Non-memory output (register or value class): allocate a
-            // fresh pseudo for the asm to write into.
+            // fresh pseudo defined exclusively by the `Opcode::Asm`
+            // instruction (preserving strict SSA I1).
             let pseudo = self.alloc_pseudo();
 
-            // For read-write outputs ("+r"), load the initial value into the SAME pseudo
-            // so that input and output use the same register — unless a
-            // tied matching input (e.g. `"0"(x)`) will later supply its own
-            // value via a Copy into the same pseudo, which would otherwise
-            // produce a double-definition (and violates the SSA-style
-            // validator invariant after optimization).
-            if is_readwrite {
-                if !tied_inputs[output_idx] {
-                    // Through the resolved place, so the operand expression
-                    // runs once for the read and the write.
-                    let val = self.load_rmw_place(&place, typ);
-                    self.emit(
-                        Instruction::new(Opcode::Copy)
-                            .with_target(pseudo)
-                            .with_src(val)
-                            .with_type(typ)
-                            .with_size(size),
-                    );
-                }
+            // For read-write outputs ("+r"), evaluate the initial value into
+            // its own input pseudo and tie it to this output via
+            // `matching_output` — unless an explicit tied input (e.g.
+            // `"0"(x)`) will supply the input value for this output.
+            if is_readwrite && !tied_inputs[output_idx] {
+                // Through the resolved place, so the operand expression
+                // runs once for the read and the write.
+                let val = self.load_rmw_place(&place, typ);
 
-                // Also add as input, using the SAME pseudo and marking as matching
-                // the output. Per GCC convention, '+' creates one operand number
-                // shared by both output and input.
+                // Per GCC convention, '+' creates a hidden input tied to the
+                // output and numbered after all explicit inputs.
                 ir_inputs.push(AsmConstraint {
-                    pseudo, // Same pseudo as output - ensures same register
+                    pseudo: val,
                     name: name.clone(),
-                    matching_output: Some(ir_outputs.len()), // matches the output about to be pushed
+                    matching_output: Some(ir_outputs.len()),
                     constraint: op.constraint.clone(),
                     class,
                     size,
@@ -3065,7 +3134,10 @@ impl<'a> super::linearize::Linearizer<'a> {
             output_places.push(place);
         }
 
-        // Process input operands
+        // Process input operands. Track the first tied input pseudo for each
+        // output so a repeated tie (two inputs matching the same output) reuses
+        // the input value rather than referencing the output's SSA pseudo.
+        let mut first_tied_input: Vec<Option<PseudoId>> = vec![None; ir_outputs.len()];
         for ((op, &class), &repeated_tie) in inputs.iter().zip(&input_classes).zip(&repeated_ties) {
             let is_memory = class.is_memory_only();
             let matching = class.tied;
@@ -3083,35 +3155,29 @@ impl<'a> super::linearize::Linearizer<'a> {
                 _ if typ != declared => typ,
                 TypeKind::Array if !is_memory => {
                     let elem = self.types.base_type(typ).unwrap_or(typ);
-                    self.types.pointer_to(elem)
+                    self.types.pointer_to_or_void(elem)
                 }
-                TypeKind::Function if !is_memory => self.types.pointer_to(typ),
+                TypeKind::Function if !is_memory => self.types.pointer_to_or_void(typ),
                 _ => typ,
             };
             let size = self.asm_operand_width(typ);
 
-            // For matching constraints (like "0"), we need to load the input value
-            // into the matched output's pseudo so they use the same register
+            // For matching constraints (like "0"), keep the input value in its
+            // own SSA pseudo and record `matching_output`; the allocator
+            // coalesces dead tied inputs with the output register and codegen
+            // emits any needed prologue move into the output's register.
             let mut memory_offset = 0;
             let mut memory_space = crate::types::AddressSpace::Generic;
             let pseudo = if let Some(match_idx) = matching {
                 if repeated_tie {
-                    // The value an earlier tie already put there.
-                    ir_outputs[match_idx].pseudo
+                    first_tied_input
+                        .get(match_idx)
+                        .and_then(|&p| p)
+                        .unwrap_or_else(|| self.asm_value(&op.expr, typ))
                 } else if match_idx < ir_outputs.len() {
-                    // Use the matched output's pseudo
-                    let out_pseudo = ir_outputs[match_idx].pseudo;
-                    // Load the input value into the output's pseudo
                     let val = self.asm_value(&op.expr, typ);
-                    // Copy val to out_pseudo so they share the same register
-                    self.emit(
-                        Instruction::new(Opcode::Copy)
-                            .with_target(out_pseudo)
-                            .with_src(val)
-                            .with_type(typ)
-                            .with_size(size),
-                    );
-                    out_pseudo
+                    first_tied_input[match_idx] = Some(val);
+                    val
                 } else {
                     self.asm_value(&op.expr, typ)
                 }
@@ -3735,15 +3801,7 @@ impl crate::constexpr::ConstEnv for Linearizer<'_> {
                     (*v as u128) & ((1u128 << width) - 1)
                 };
                 let native = kept.swap_bytes() >> (128 - width);
-                return match fmt {
-                    crate::float::FpFormat::Binary32 => {
-                        Some(FloatVal::from_f64(f64::from(f32::from_bits(native as u32))))
-                    }
-                    crate::float::FpFormat::Binary64 => {
-                        Some(FloatVal::from_f64(f64::from_bits(native as u64)))
-                    }
-                    _ => None,
-                };
+                return Some(FloatVal::from_bits(fmt, native));
             }
         }
         match init {

@@ -14,7 +14,7 @@
 //
 
 use crate::target::{Arch, Os, Target};
-use crate::types::{TypeId, TypeKind, TypeTable};
+use crate::types::{TypeId, TypeTable};
 use crate::units::{Align, Bits, ByteSize};
 use std::fmt::{self, Write};
 
@@ -50,6 +50,42 @@ impl OperandSize {
         }
     }
 
+    /// Exact register width for operations whose hardware encoding requires an
+    /// exact power-of-two byte width (1, 2, 4, or 8 bytes), such as atomics.
+    pub fn try_from_exact_bits(width: Bits) -> Option<Self> {
+        match width.get() {
+            8 => Some(OperandSize::B8),
+            16 => Some(OperandSize::B16),
+            32 => Some(OperandSize::B32),
+            64 => Some(OperandSize::B64),
+            _ => None,
+        }
+    }
+
+    /// Like [`Self::try_from_exact_bits`], panicking with an ICE on any width
+    /// that is not 8, 16, 32, or 64 bits.
+    pub fn from_bits_exact(width: Bits) -> Self {
+        Self::try_from_exact_bits(width).unwrap_or_else(|| {
+            panic!(
+                "internal compiler error: unsupported exact operand width {} bits",
+                width.get()
+            )
+        })
+    }
+}
+
+impl From<crate::target::AtomicWidth> for OperandSize {
+    fn from(width: crate::target::AtomicWidth) -> Self {
+        match width {
+            crate::target::AtomicWidth::B1 => Self::B8,
+            crate::target::AtomicWidth::B2 => Self::B16,
+            crate::target::AtomicWidth::B4 => Self::B32,
+            crate::target::AtomicWidth::B8 => Self::B64,
+        }
+    }
+}
+
+impl OperandSize {
     /// The register width, as a value width.
     pub fn width(&self) -> Bits {
         Bits::new(self.bits())
@@ -94,137 +130,73 @@ impl fmt::Display for OperandSize {
     }
 }
 
-/// How many of a composite's `total` bytes the eightbyte starting at `at`
-/// carries.
-///
-/// An eightbyte of a composite parameter travels in a whole register, but the
-/// last eightbyte of a composite whose size is not a multiple of eight holds
-/// fewer bytes than the register does -- four of `struct { int a, b, c; }`,
-/// five of a thirteen-byte one. Storing the register's eight regardless is
-/// what wrote past the object's local, whose slot is rounded up only to the
-/// type's own alignment.
-///
-/// Zero for an eightbyte past the end, which a class vector longer than the
-/// object cannot produce but a caller need not prove.
-pub fn eightbyte_bytes(total: ByteSize, at: ByteSize) -> ByteSize {
-    let eight = ByteSize::new(8);
-    total
-        .checked_sub(at)
-        .map_or(ByteSize::ZERO, |rest| rest.min(eight))
-}
+// Floating-Point Format (unified with crate::float::FpFormat)
 
-// Floating-Point Size
+pub use crate::float::FpFormat;
 
-/// Floating-point size specifier
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum FpSize {
-    /// 16-bit half precision (_Float16, IEEE 754 binary16)
-    Half,
-    /// 32-bit single precision (float)
-    Single,
-    /// 64-bit double precision (double)
-    Double,
-    /// 80-bit x87 extended precision (long double on x86-64)
-    /// Stored in 128-bit (16-byte) slots per ABI
-    Extended,
-    /// 128-bit IEEE 754 binary128 (long double on aarch64/Linux).
-    ///
-    /// Deliberately distinct from `Extended`: they are the same *slot* size
-    /// and nothing else. x87 extended has a 64-bit mantissa and its own
-    /// instruction set; binary128 has 113 bits and, on aarch64, lives in a
-    /// whole Q register with its arithmetic in libgcc. Conflating them is what
-    /// made `from_bits(128)` answer `Extended` on aarch64 and route quad loads
-    /// through x87 paths that do not exist there.
-    Quad,
-}
-
-impl FpSize {
+impl FpFormat {
     /// The floating-point format of a value of `width`, for a given target.
     ///
     /// The target is required because 128 bits is ambiguous on its own: it is
-    /// x87 extended on x86-64 and IEEE binary128 on aarch64. Asking without
-    /// saying which machine is how quad-precision loads ended up on the x87
-    /// path.
+    /// x87 extended on x86-64 and IEEE binary128 (Q register) on aarch64.
+    /// Do NOT substitute `target.data_model().longdouble_format` here: on
+    /// Darwin aarch64 `long double` is 64-bit `Binary64` (already handled by
+    /// the `33..=64` arm), while a 128-bit value (`__float128` / 16-byte
+    /// vector carrier) still requires a full 128-bit `Binary128` Q-register
+    /// load/store/move.
     ///
     /// Clamped like [`OperandSize::from_bits`]: every width past 64 bits is
-    /// the target's wide format -- a complex value's whole width included,
-    /// whose callers move it a part at a time.
+    /// the architecture's wide FP/vector format.
     pub fn from_bits(width: Bits, target: &Target) -> Self {
         match width.get() {
-            0..=16 => FpSize::Half,
-            17..=32 => FpSize::Single,
-            33..=64 => FpSize::Double,
+            0..=16 => FpFormat::Binary16,
+            17..=32 => FpFormat::Binary32,
+            33..=64 => FpFormat::Binary64,
             _ => match target.arch {
-                Arch::Aarch64 => FpSize::Quad,
-                Arch::X86_64 => FpSize::Extended,
+                crate::target::Arch::Aarch64 => FpFormat::Binary128,
+                crate::target::Arch::X86_64 => FpFormat::X87Extended,
             },
         }
     }
 
     /// The move width for an aggregate carried in a single SSE register.
     ///
-    /// An aggregate's *type* cannot answer this -- `from_type_kind` sees a
-    /// struct and falls back to `Double` -- so the ABI class's size decides.
-    /// Unlike [`FpSize::from_bits`], sixteen bytes here means `Quad` on every
-    /// architecture: a single SSE register holding sixteen bytes is SSE+SSEUP,
-    /// and x87's `Extended`, which `from_bits` picks on x86-64, is MEMORY
-    /// class and never travels in a register at all.
+    /// Unlike [`FpFormat::from_bits`], sixteen bytes here means `Binary128` on
+    /// every architecture: a single SSE register holding sixteen bytes is
+    /// SSE+SSEUP, whereas x87's `X87Extended` is MEMORY class.
     pub fn for_sse_aggregate(width: Bits) -> Self {
         match width.get() {
-            0..=16 => FpSize::Half,
-            17..=32 => FpSize::Single,
-            33..=64 => FpSize::Double,
-            _ => FpSize::Quad,
+            0..=16 => FpFormat::Binary16,
+            17..=32 => FpFormat::Binary32,
+            33..=64 => FpFormat::Binary64,
+            _ => FpFormat::Binary128,
         }
     }
 
-    /// The one floating-point store that writes exactly `bytes` bytes, if
-    /// there is one.
+    /// The one x86-64 SSE floating-point move that accesses exactly `bytes`
+    /// bytes, if there is one.
     ///
-    /// The widths a store has are 2, 4, 8 and 16; a composite eightbyte of
-    /// SSE class can be any of them, and -- once a member is packed -- 3, 5, 6
-    /// or 7 as well, for which the answer is `None` and the caller has to move
-    /// the bytes some other way. One byte is `None` too: there is no SSE store
-    /// of a single byte.
-    ///
-    /// Rounding up instead is what wrote four bytes past the twelve-byte
-    /// `struct { float x, y, z; }` whose second eightbyte holds only its `z`.
-    pub fn exact_sse_store(bytes: ByteSize) -> Option<FpSize> {
+    /// On x86-64, exact-width SSE memory moves exist only for 4 (`movss`),
+    /// 8 (`movsd`), and 16 (`movups`) bytes: `Binary16` lowers to 4-byte
+    /// `movss`, so 2 bytes must go through general-register chunking.
+    pub fn exact_sse_store(bytes: ByteSize) -> Option<FpFormat> {
         match bytes.get() {
-            2 => Some(FpSize::Half),
-            4 => Some(FpSize::Single),
-            8 => Some(FpSize::Double),
-            16 => Some(FpSize::Quad),
+            4 => Some(FpFormat::Binary32),
+            8 => Some(FpFormat::Binary64),
+            16 => Some(FpFormat::Binary128),
             _ => None,
         }
     }
 
-    /// Create from TypeKind. This is the preferred way to determine FP size
-    /// when type information is available, rather than inferring from bit size.
-    ///
-    /// Note: LongDouble maps to Extended for x86-64. On aarch64, call sites
-    /// should handle LongDouble specially since it maps to Double on macOS
-    /// and quad precision on Linux.
-    pub fn from_type_kind(kind: TypeKind) -> Self {
-        match kind {
-            TypeKind::Float16 => FpSize::Half,
-            TypeKind::Float => FpSize::Single,
-            TypeKind::Double => FpSize::Double,
-            TypeKind::LongDouble => FpSize::Extended,
-            TypeKind::Float128 => FpSize::Quad,
-            _ => FpSize::Double, // Non-FP types default to double
-        }
-    }
-
-    /// Create from type with fallback to size-based detection.
-    /// Preferred method when both type and size information are available.
+    /// Determine the target-aware floating-point format from an optional
+    /// [`TypeId`] (via [`TypeTable::fp_format`]), falling back to width + target.
     pub fn from_type_or_bits(
         typ: Option<TypeId>,
         size: Bits,
         types: &TypeTable,
         target: &Target,
     ) -> Self {
-        typ.map(|t| Self::from_type_kind(types.kind(t)))
+        typ.and_then(|t| types.fp_format(t))
             .unwrap_or_else(|| Self::from_bits(size.max(Bits::new(32)), target))
     }
 
@@ -235,56 +207,42 @@ impl FpSize {
 
     /// Width in bits of a value of this format, as a raw bit count.
     ///
-    /// `Extended` reports 80 — the significant width of x87's format, not the
+    /// `X87Extended` reports 80 — the significant width of x87's format, not the
     /// 16 bytes it is stored in — because callers use this to choose between
     /// register-sized moves.
     pub fn bits(&self) -> u32 {
         match self {
-            FpSize::Half => 16,
-            FpSize::Single => 32,
-            FpSize::Double => 64,
-            FpSize::Extended => 80,
-            FpSize::Quad => 128,
+            FpFormat::Binary16 => 16,
+            FpFormat::Binary32 => 32,
+            FpFormat::Binary64 => 64,
+            FpFormat::X87Extended => 80,
+            FpFormat::Binary128 => 128,
         }
     }
 
-    /// x86-64 SSE instruction suffix (ss for single, sd for double)
-    /// Note: Half uses runtime library calls, not direct SSE instructions.
-    /// Note: Extended uses x87 instructions, not SSE - use x87_suffix() instead
+    /// x86-64 SSE instruction suffix (`ss` for single, `sd` for double, `t` for x87).
     pub fn x86_suffix(&self) -> &'static str {
         match self {
-            FpSize::Half => "ss", // Half uses single-precision for storage/move
-            FpSize::Single => "ss",
-            FpSize::Double => "sd",
-            FpSize::Extended => "t", // x87 uses 't' suffix (fldt, fstpt)
-            FpSize::Quad => {
+            FpFormat::Binary16 => "ss", // Half uses single-precision for storage/move
+            FpFormat::Binary32 => "ss",
+            FpFormat::Binary64 => "sd",
+            FpFormat::X87Extended => "t", // x87 uses 't' suffix (fldt, fstpt)
+            FpFormat::Binary128 => {
                 unreachable!("binary128 has no SSE form; x86-64 long double is x87 Extended")
             }
         }
     }
 
-    /// x86-64 packed suffix (ps for single, pd for double)
+    /// x86-64 packed suffix (`ps` for single, `pd` for double).
     pub fn x86_packed_suffix(&self) -> &'static str {
         match self {
-            FpSize::Half => "ps", // Use single-precision packed
-            FpSize::Single => "ps",
-            FpSize::Double => "pd",
-            FpSize::Extended => "pd", // x87 doesn't have packed ops, fallback
-            FpSize::Quad => {
+            FpFormat::Binary16 => "ps",
+            FpFormat::Binary32 => "ps",
+            FpFormat::Binary64 => "pd",
+            FpFormat::X87Extended => "pd",
+            FpFormat::Binary128 => {
                 unreachable!("binary128 has no SSE form; x86-64 long double is x87 Extended")
             }
-        }
-    }
-}
-
-impl fmt::Display for FpSize {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            FpSize::Half => write!(f, "f16"),
-            FpSize::Single => write!(f, "f32"),
-            FpSize::Double => write!(f, "f64"),
-            FpSize::Extended => write!(f, "f80"),
-            FpSize::Quad => write!(f, "f128"),
         }
     }
 }
@@ -528,88 +486,6 @@ pub fn plan_parallel_moves<R: Copy + Eq>(moves: &[(Option<R>, Option<R>)]) -> Ve
 
 // Complex Type Helpers
 
-/// How many SSE registers a complex argument occupies under System V AMD64.
-///
-/// §3.2.3 classifies the three complex types differently, and only
-/// `double _Complex` is the familiar register pair:
-///
-/// - `float _Complex` is 8 bytes: **one** eightbyte, so one XMM holds both
-///   halves packed into its low 64 bits.
-/// - `double _Complex` is 16 bytes: two eightbytes, two XMMs.
-/// - `long double _Complex` is COMPLEX_X87 and passed in memory, so it takes
-///   **no** SSE register. An x87 value has no XMM form at all — trying to move
-///   one through an XMM is what produced the invalid `movt %xmm0` mnemonic.
-pub fn complex_sse_regs(types: &TypeTable, complex_typ: TypeId) -> usize {
-    let base = types.complex_base(complex_typ);
-    // GNU `_Complex int` and friends occupy general registers, not SSE ones.
-    if types.is_integer(base) {
-        return 0;
-    }
-    match types.kind(base) {
-        TypeKind::LongDouble => 0,
-        // Two binary128 halves are 32 bytes, over the two-eightbyte limit that
-        // makes a value register-passable at all.
-        TypeKind::Float128 => 0,
-        _ if types.value_bits(complex_typ) <= Bits::new(64) => 1,
-        _ => 2,
-    }
-}
-
-/// Bytes this type occupies when it is passed in memory (MEMORY class), or
-/// `None` when it is passed in registers.
-///
-/// Two kinds qualify: an aggregate the ABI classifies MEMORY, and
-/// `long double _Complex`, which System V classifies COMPLEX_X87. Both are
-/// copied onto the stack by value, so they share one code path.
-///
-/// The aggregate half asks the classifier rather than testing the size: an
-/// aggregate of two eightbytes or fewer is MEMORY too when one of them holds a
-/// `long double`, and a size test cannot see that.
-///
-/// Only the x86-64 backend calls this, which is why it may ask System V
-/// directly.
-pub fn memory_class_bytes(types: &TypeTable, typ: TypeId) -> Option<ByteSize> {
-    if crate::abi::param_is_memory_class(typ, types)
-        || (types.is_complex_float(typ) && complex_sse_regs(types, typ) == 0)
-    {
-        return Some(types.byte_size(typ));
-    }
-    None
-}
-
-/// Get FpSize and element offset for a complex type's components.
-/// Returns (FpSize for each component, byte offset to imaginary part).
-///
-/// For long double _Complex, the offset depends on the target:
-/// - x86-64: 80-bit extended precision, padded to 16 bytes per element
-/// - AArch64/Linux: 128-bit IEEE quad precision, 16 bytes per element
-/// - AArch64/macOS: 64-bit (same as double), 8 bytes per element
-pub fn complex_fp_info(types: &TypeTable, target: &Target, complex_typ: TypeId) -> (FpSize, i64) {
-    let base = types.complex_base(complex_typ);
-    match types.kind(base) {
-        TypeKind::Float16 => (FpSize::Half, 2),
-        TypeKind::Float => (FpSize::Single, 4),
-        TypeKind::Double => (FpSize::Double, 8),
-        // binary128 is a whole vector register on every target that has it.
-        TypeKind::Float128 => (FpSize::Quad, 16),
-        TypeKind::LongDouble => {
-            // On macOS AArch64, long double == double
-            if target.os == Os::MacOS && target.arch == Arch::Aarch64 {
-                (FpSize::Double, 8)
-            } else if target.arch == Arch::Aarch64 {
-                // AArch64 base standard: IEEE binary128 in a whole Q register.
-                // Returning Extended here sent quad loads and stores down the
-                // x87 path, which does not exist on this target.
-                (FpSize::Quad, 16)
-            } else {
-                // x86-64: 80-bit extended precision, padded to 16 bytes.
-                (FpSize::Extended, 16)
-            }
-        }
-        _ => (FpSize::Double, 8), // fallback
-    }
-}
-
 // Labels and Symbols
 
 /// Label for local jumps (basic block targets within a function)
@@ -722,13 +598,16 @@ pub fn internal_label(prefix: &str, key: impl fmt::Display) -> String {
 /// Global symbol reference (function, global variable, string literal)
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Symbol {
-    /// Symbol name
+    /// Symbol name (always plain; never carries an in-band control marker)
     pub name: String,
     /// Is this a name c17 made up ([`is_private_name`]), spelled with the
     /// target's private prefix rather than as a C symbol
     pub is_local: bool,
     /// Is this an external symbol (declared extern, needs GOT on macOS)
     pub is_extern: bool,
+    /// True for a GCC `__asm__("label")` assembler name that must reach the
+    /// assembler verbatim without target prefix decoration (e.g. Mach-O `_`).
+    pub is_verbatim: bool,
 }
 
 impl Symbol {
@@ -737,6 +616,7 @@ impl Symbol {
             name: name.into(),
             is_local: true,
             is_extern: false,
+            is_verbatim: false,
         }
     }
 
@@ -745,7 +625,26 @@ impl Symbol {
             name: name.into(),
             is_local: false,
             is_extern: false,
+            is_verbatim: false,
         }
+    }
+
+    /// A verbatim assembler symbol (from GCC `__asm__("label")`), emitted
+    /// without target prefix decoration.
+    pub fn verbatim(name: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            is_local: false,
+            is_extern: false,
+            is_verbatim: true,
+        }
+    }
+
+    /// Mark whether this symbol's name is verbatim (skips target prefix
+    /// decoration such as Mach-O leading `_`).
+    pub fn with_verbatim(mut self, is_verbatim: bool) -> Self {
+        self.is_verbatim = is_verbatim;
+        self
     }
 
     /// The symbol an IR name refers to: local when c17 made the name up
@@ -765,14 +664,15 @@ impl Symbol {
             name: name.into(),
             is_local: false,
             is_extern: true,
+            is_verbatim: false,
         }
     }
 
     /// Format symbol name for the target OS
     /// macOS prepends underscore to external symbols
     pub fn format_for_target(&self, target: &Target) -> String {
-        if let Some(verbatim) = strip_verbatim(&self.name) {
-            return quote_symbol_if_needed(verbatim);
+        if self.is_verbatim {
+            return quote_symbol_if_needed(&self.name);
         }
         let decorated = if self.is_local {
             // A made-up name takes the target's private prefix, not the
@@ -828,40 +728,9 @@ pub fn quote_symbol_if_needed(name: &str) -> String {
     out
 }
 
-/// Marks an assembler name that must reach the assembler exactly as written.
-///
-/// A GCC asm label *is* the final symbol name -- `__asm__("realfn")` asks for
-/// `realfn`, not for whatever the target would decorate `realfn` into. That
-/// distinction is invisible on ELF, where nothing is added, and decisive on
-/// Mach-O, where every C identifier picks up a leading underscore: Apple's
-/// headers spell the label with the underscore already in it
-/// (`__DARWIN_ALIAS(fputs)` is `__asm("_fputs")`), so decorating it again
-/// asked the linker for `__fputs` and no such symbol exists.
-///
-/// The marker byte, and the trick of carrying this in the name rather than
-/// alongside it, are LLVM's -- a name is passed through a dozen maps and sets
-/// on its way to the assembler, and a flag would have to survive all of them.
-pub const VERBATIM_MARKER: char = '\u{1}';
-
-/// Prefix `label` so it survives target decoration. See [`VERBATIM_MARKER`].
-pub fn verbatim(label: &str) -> String {
-    format!("{VERBATIM_MARKER}{label}")
-}
-
-/// The name inside a verbatim marker, if `name` carries one.
-pub fn strip_verbatim(name: &str) -> Option<&str> {
-    name.strip_prefix(VERBATIM_MARKER)
-}
-
-/// `name` with any verbatim marker removed, for composing a derived name --
-/// which is decorated as a whole, so the marker must not survive inside it.
-pub fn undecorated(name: &str) -> &str {
-    strip_verbatim(name).unwrap_or(name)
-}
-
 impl fmt::Display for Symbol {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}", undecorated(&self.name))
+        write!(f, "{}", self.name)
     }
 }
 
@@ -937,6 +806,17 @@ pub enum SectionFlags {
     Code,
 }
 
+/// Whether an ELF section carries initialized bytes (`@progbits`), zero-fill
+/// storage (`@nobits`, e.g. `.bss.*` / `.tbss.*`), or user-supplied verbatim
+/// section flags (from `__attribute__((section("name,\"flags\"...")))`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SectionKind {
+    #[default]
+    Progbits,
+    Nobits,
+    VerbatimFlags,
+}
+
 /// Assembler directives that are common across architectures.
 /// These control the assembler behavior, emit data, or provide metadata.
 #[derive(Debug, Clone, PartialEq)]
@@ -980,6 +860,7 @@ pub enum Directive {
     NamedSection {
         name: String,
         flags: SectionFlags,
+        kind: SectionKind,
         retain: bool,
     },
 
@@ -990,9 +871,10 @@ pub enum Directive {
     /// `.weak` outright, so which of the two this is has to be carried here.
     Weak(Symbol, WeakKind),
 
-    /// ELF symbol visibility from `__attribute__((visibility("...")))`.
-    /// Mach-O has only `.private_extern`, which corresponds to "hidden".
-    Visibility(Symbol, String),
+    /// Symbol visibility from `__attribute__((visibility("...")))` or
+    /// `-fvisibility=` / `#pragma GCC visibility`. Mach-O has only
+    /// `.private_extern`, which corresponds to `Hidden`/`Internal`.
+    Visibility(Symbol, crate::token::preprocess::SymbolVisibility),
 
     /// Switch to thread-local data section (.section .tdata or __DATA,__thread_data)
     Tdata,
@@ -1201,8 +1083,10 @@ pub enum Directive {
     /// routine reads.
     CfiLsda { encoding: u8, sym: Symbol },
 
-    /// `.cfi_GNU_args_size n`: from here, the stack pointer sits `n` bytes
-    /// of outgoing arguments below where a landing pad expects it.
+    /// `DW_CFA_GNU_args_size` (0x2e) via `.cfi_escape`: from here, the stack
+    /// pointer sits `n` bytes of outgoing arguments below where a landing pad
+    /// expects it. Emitted as `.cfi_escape 0x2e,<uleb128>` so GNU `as` and
+    /// LLVM's integrated assembler both accept it on every target.
     CfiGnuArgsSize(i64),
 
     // ========================================================================
@@ -1276,9 +1160,43 @@ pub enum Directive {
     /// what the output says.
     FeatureNote(u32),
 
+    /// A single architecture `nop` instruction (used by
+    /// `-fpatchable-function-entry=`).
+    Nop,
+
+    /// One `__patchable_function_entries` table entry pointing at `label`
+    /// (ELF only; immediately followed by restoring the function's section).
+    PatchableEntryRecord { label: String },
+
+    /// `.byte b0, b1, ...` — emit a contiguous sequence of raw bytes (used for
+    /// floating-point constant pools and coalesced byte data).
+    Bytes(Vec<u8>),
+
+    /// `.cfi_sections .debug_frame` — route CFI records to `.debug_frame`.
+    CfiSectionsDebugFrame,
+
+    /// Architecture/ISA header directive (e.g. `.arch armv8-a+fp16` on AArch64 ELF).
+    ArchDirective(String),
+
+    /// Comdat retpoline thunk definitions emitted at unit end on x86-64.
+    RetpolineThunks(String),
+
     /// A file-scope asm's text, written exactly as the source gave it and
     /// ended with a newline, as gcc writes it.
     Verbatim(String),
+}
+
+/// Encoded byte length of a [`Directive`] (or an instruction delegating to it)
+/// within the active text section, used by AArch64 branch relaxation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EncodedLen<'a> {
+    /// Exact (or safe upper-bound) byte length in the active section.
+    Exact(u32),
+    /// Unstructured assembler text (user inline asm) that must be sized by the
+    /// asm-text estimator.
+    AsmText(&'a str),
+    /// Size cannot be bounded (e.g. > `u32::MAX` bytes).
+    Unsizable,
 }
 
 /// Emit the section directive for an `.init_array` / `.fini_array` entry.
@@ -1441,6 +1359,7 @@ impl EmitAsm for Directive {
             Directive::NamedSection {
                 name,
                 flags,
+                kind,
                 retain,
             } => match target.os {
                 // Mach-O names a segment and a section together, and the
@@ -1449,25 +1368,32 @@ impl EmitAsm for Directive {
                     let _ = writeln!(out, ".section {}", name);
                 }
                 // ELF needs the flags, or the section is neither allocated nor
-                // writable and the object never reaches memory at run time. A
-                // name that already carries its own flags is passed through.
+                // writable and the object never reaches memory at run time.
                 _ => {
-                    if name.contains(',') {
+                    if *kind == SectionKind::VerbatimFlags {
                         let _ = writeln!(out, ".section {}", name);
                     } else {
-                        // Read-only data asked for a named section is still
-                        // read-only: spelling it "aw" put it in a writable
-                        // segment and lost its page protection.
                         let r = if *retain { "R" } else { "" };
-                        let flags = match flags {
+                        let flag_str = match flags {
                             SectionFlags::Code => format!("\"ax{r}\""),
                             SectionFlags::ReadOnly => format!("\"a{r}\""),
                             SectionFlags::Writable => format!("\"aw{r}\""),
                             // Without `T` a thread-local symbol in it is
                             // an assembler error.
-                            SectionFlags::ThreadLocal => format!("\"awT{r}\",@progbits"),
+                            SectionFlags::ThreadLocal => format!("\"awT{r}\""),
                         };
-                        let _ = writeln!(out, ".section {},{}", name, flags);
+                        match (kind, flags) {
+                            (SectionKind::Nobits, _) => {
+                                let _ = writeln!(out, ".section {},{},@nobits", name, flag_str);
+                            }
+                            (SectionKind::Progbits, SectionFlags::ThreadLocal) => {
+                                let _ = writeln!(out, ".section {},{},@progbits", name, flag_str);
+                            }
+                            (SectionKind::Progbits, _) => {
+                                let _ = writeln!(out, ".section {},{}", name, flag_str);
+                            }
+                            (SectionKind::VerbatimFlags, _) => unreachable!(),
+                        }
                     }
                 }
             },
@@ -1497,18 +1423,16 @@ impl EmitAsm for Directive {
             Directive::Visibility(sym, how) => match target.os {
                 // Mach-O expresses only "not exported from this image".
                 Os::MacOS => {
-                    if how == "hidden" || how == "internal" {
+                    if how.binds_locally() {
                         let _ = writeln!(out, ".private_extern {}", sym.format_for_target(target));
                     }
                 }
                 // ELF has a directive for each visibility *except* the default
                 // one, which is the absence of them -- `.default` is not a
-                // pseudo-op, and emitting it fails the assembler. CPython puts
-                // `visibility("default")` on every public function, so this is
-                // the common case rather than a corner.
+                // pseudo-op, and emitting it fails the assembler.
                 _ => {
-                    if matches!(how.as_str(), "hidden" | "protected" | "internal") {
-                        let _ = writeln!(out, ".{} {}", how, sym.format_for_target(target));
+                    if let Some(dir) = how.elf_directive() {
+                        let _ = writeln!(out, ".{} {}", dir, sym.format_for_target(target));
                     }
                 }
             },
@@ -1825,7 +1749,22 @@ impl EmitAsm for Directive {
                 let _ = writeln!(out, "    .cfi_lsda {encoding:#x},{name}");
             }
             Directive::CfiGnuArgsSize(n) => {
-                let _ = writeln!(out, "    .cfi_GNU_args_size {n}");
+                // Emit DW_CFA_GNU_args_size (0x2e) + ULEB128(n) via .cfi_escape
+                // rather than .cfi_GNU_args_size, which GNU as does not recognize.
+                let mut v = u64::try_from(*n).expect("CfiGnuArgsSize must be non-negative");
+                let _ = write!(out, "    .cfi_escape 0x2e");
+                loop {
+                    let mut byte = (v & 0x7f) as u8;
+                    v >>= 7;
+                    if v != 0 {
+                        byte |= 0x80;
+                    }
+                    let _ = write!(out, ",{byte:#x}");
+                    if v == 0 {
+                        break;
+                    }
+                }
+                let _ = writeln!(out);
             }
 
             // Debug info
@@ -1888,7 +1827,8 @@ impl EmitAsm for Directive {
 
             // Misc
             Directive::Comment(text) => {
-                let _ = writeln!(out, "# {}", text);
+                let prefix = super::codegen::asm_comment_prefix(target);
+                let _ = writeln!(out, "{} {}", prefix, text);
             }
             Directive::Blank => {
                 let _ = writeln!(out);
@@ -1929,9 +1869,138 @@ impl EmitAsm for Directive {
                 let _ = writeln!(out, "    {align}");
                 let _ = writeln!(out, "4:");
             }
-            Directive::Verbatim(text) => {
+            Directive::Nop => {
+                let _ = writeln!(out, "    nop");
+            }
+            Directive::PatchableEntryRecord { label } => {
+                let word = match target.arch {
+                    Arch::X86_64 => ".quad",
+                    Arch::Aarch64 => ".8byte",
+                };
+                let _ = writeln!(
+                    out,
+                    "\t.section\t__patchable_function_entries,\"awo\",@progbits,{label}\n\
+                     \t.p2align 3\n\t{word}\t{label}"
+                );
+            }
+            Directive::Bytes(bytes) => {
+                for chunk in bytes.chunks(16) {
+                    let _ = write!(out, "    .byte ");
+                    for (i, b) in chunk.iter().enumerate() {
+                        if i > 0 {
+                            let _ = write!(out, ", ");
+                        }
+                        let _ = write!(out, "0x{:02x}", b);
+                    }
+                    let _ = writeln!(out);
+                }
+            }
+            Directive::CfiSectionsDebugFrame => {
+                let _ = writeln!(out, "    .cfi_sections .debug_frame");
+            }
+            Directive::ArchDirective(text) => {
+                let _ = writeln!(out, "    {}", text);
+            }
+            Directive::RetpolineThunks(text) | Directive::Verbatim(text) => {
                 let _ = writeln!(out, "{}", text);
             }
+        }
+    }
+}
+
+impl Directive {
+    /// Byte length (or upper bound) this directive contributes to the active
+    /// section, without formatting it to text.
+    pub fn encoded_len(&self, target: &Target) -> EncodedLen<'_> {
+        match self {
+            Directive::Nop => EncodedLen::Exact(match target.arch {
+                Arch::Aarch64 => 4,
+                Arch::X86_64 => 1,
+            }),
+            Directive::Byte(_) => EncodedLen::Exact(1),
+            Directive::Bytes(bytes) => match u32::try_from(bytes.len()) {
+                Ok(n) => EncodedLen::Exact(n),
+                Err(_) => EncodedLen::Unsizable,
+            },
+            Directive::Short(_) | Directive::TwoBytes(_) => EncodedLen::Exact(2),
+            Directive::Long(_) | Directive::LongSym(_) => EncodedLen::Exact(4),
+            Directive::Quad(_) | Directive::QuadSym(_) | Directive::QuadSymOffset(_, _) => {
+                EncodedLen::Exact(8)
+            }
+            Directive::SymDifference { size, .. } => EncodedLen::Exact(size.bits() / 8),
+            Directive::Zero(sz) => match u32::try_from(sz.get()) {
+                Ok(n) => EncodedLen::Exact(n),
+                Err(_) => EncodedLen::Unsizable,
+            },
+            Directive::Ascii(s) => match u32::try_from(s.len()) {
+                Ok(n) => EncodedLen::Exact(n),
+                Err(_) => EncodedLen::Unsizable,
+            },
+            Directive::Asciz(s) => match u32::try_from(s.len().saturating_add(1)) {
+                Ok(n) => EncodedLen::Exact(n),
+                Err(_) => EncodedLen::Unsizable,
+            },
+            Directive::Align(log) => EncodedLen::Exact((1u32 << (*log).min(30)) - 1),
+            Directive::AlignMax { log, max_skip } => {
+                EncodedLen::Exact(((1u32 << (*log).min(30)) - 1).min(*max_skip))
+            }
+            Directive::Uleb128(_) | Directive::Uleb128Diff { .. } | Directive::Sleb128(_) => {
+                EncodedLen::Exact(10)
+            }
+            Directive::Raw(text) | Directive::Verbatim(text) => EncodedLen::AsmText(text),
+            Directive::BlockLabel(_)
+            | Directive::GlobalLabel(_)
+            | Directive::Text
+            | Directive::Data
+            | Directive::Rodata
+            | Directive::DataRelRo
+            | Directive::NamedSection { .. }
+            | Directive::Weak(_, _)
+            | Directive::Visibility(_, _)
+            | Directive::Tdata
+            | Directive::Tbss
+            | Directive::ThreadVars
+            | Directive::ThreadZerofill { .. }
+            | Directive::InitArray(_)
+            | Directive::FiniArray(_)
+            | Directive::GccExceptTable
+            | Directive::ComdatData(_)
+            | Directive::Global(_)
+            | Directive::SymbolAlias { .. }
+            | Directive::Type { .. }
+            | Directive::VariantPcs(_)
+            | Directive::Size { .. }
+            | Directive::BssLocal { .. }
+            | Directive::BssGlobal { .. }
+            | Directive::Comm { .. }
+            | Directive::CfiStartProc
+            | Directive::CfiEndProc
+            | Directive::SizeToHere { .. }
+            | Directive::CfiDefCfa { .. }
+            | Directive::CfiDefCfaOffset(_)
+            | Directive::CfiOffset { .. }
+            | Directive::CfiDefCfaRegister(_)
+            | Directive::CfiRestore(_)
+            | Directive::CfiRememberState
+            | Directive::CfiRestoreState
+            | Directive::CfiWindowSave
+            | Directive::CfiBKeyFrame
+            | Directive::CfiPersonality { .. }
+            | Directive::CfiLsda { .. }
+            | Directive::CfiGnuArgsSize(_)
+            | Directive::File { .. }
+            | Directive::Loc { .. }
+            | Directive::DebugInfo
+            | Directive::DebugAbbrev
+            | Directive::DebugLine
+            | Directive::Comment(_)
+            | Directive::Blank
+            | Directive::UnitEnd
+            | Directive::FeatureNote(_)
+            | Directive::PatchableEntryRecord { .. }
+            | Directive::CfiSectionsDebugFrame
+            | Directive::ArchDirective(_)
+            | Directive::RetpolineThunks(_) => EncodedLen::Exact(0),
         }
     }
 }
@@ -2001,50 +2070,19 @@ mod tests {
         }
     }
 
-    /// The last register of a composite parameter carries what is left of the
-    /// object, not a whole eightbyte.
-    ///
-    /// The prologue stores each eightbyte from the register it arrived in, and
-    /// a slot is rounded up only to the type's own alignment -- four for
-    /// `struct { int a, b, c; }` -- so a store as wide as the register writes
-    /// four bytes past a twelve-byte local.
-    #[test]
-    fn test_eightbyte_bytes_stops_at_the_end_of_the_object() {
-        let at =
-            |total: u64, at: u64| eightbyte_bytes(ByteSize::new(total), ByteSize::new(at)).get();
-        // A multiple of eight fills every register it takes.
-        assert_eq!(at(16, 0), 8);
-        assert_eq!(at(16, 8), 8);
-        // Twelve and thirteen do not: the second register holds four and five.
-        assert_eq!(at(12, 0), 8);
-        assert_eq!(at(12, 8), 4);
-        assert_eq!(at(13, 8), 5);
-        // Under a register's worth the one register holds the whole object.
-        assert_eq!(at(3, 0), 3);
-        // Past the end is nothing at all, never a negative width.
-        assert_eq!(at(12, 16), 0);
-        assert_eq!(at(0, 0), 0);
-
-        // The eightbytes of any size account for it exactly.
-        for total in 1..=64u64 {
-            let sum: u64 = (0..8).map(|i| at(total, i * 8)).sum();
-            assert_eq!(sum, total, "the eightbytes of {total} must cover it");
-        }
-    }
-
     /// An SSE eightbyte is stored at its own width, and a width no
     /// floating-point store has is refused rather than rounded up to one.
     #[test]
     fn test_exact_sse_store_refuses_a_width_it_cannot_write() {
-        let store = |bytes| FpSize::exact_sse_store(ByteSize::new(bytes));
-        assert_eq!(store(2), Some(FpSize::Half));
-        assert_eq!(store(4), Some(FpSize::Single));
-        assert_eq!(store(8), Some(FpSize::Double));
-        assert_eq!(store(16), Some(FpSize::Quad));
-        // `for_sse_aggregate` answers every one of these with a *wider* store,
-        // which is what wrote past the object; here they have no answer and
-        // the caller moves the bytes through a general register instead.
-        for ragged in [0, 1, 3, 5, 6, 7, 9, 12, 15, 17] {
+        let store = |bytes| FpFormat::exact_sse_store(ByteSize::new(bytes));
+        assert_eq!(store(4), Some(FpFormat::Binary32));
+        assert_eq!(store(8), Some(FpFormat::Binary64));
+        assert_eq!(store(16), Some(FpFormat::Binary128));
+        // `for_sse_aggregate` answers every one of these (including 2 bytes,
+        // where x86-64 `FpFormat::Binary16` emits a 4-byte `movss`) with a *wider*
+        // access; here they have no exact SSE move and the caller moves the
+        // exact bytes through a general register instead.
+        for ragged in [0, 1, 2, 3, 5, 6, 7, 9, 12, 15, 17] {
             assert_eq!(store(ragged), None, "{ragged} bytes is not one SSE store");
         }
     }
@@ -2126,12 +2164,9 @@ mod tests {
         );
 
         // An asm label is the final name: no underscore, but still quoted.
-        let label = Symbol::global(verbatim("caf\u{e9}"));
+        let label = Symbol::verbatim("caf\u{e9}");
         assert_eq!(label.format_for_target(&macos), "\"caf\u{e9}\"");
-        assert_eq!(
-            Symbol::global(verbatim("plain")).format_for_target(&macos),
-            "plain"
-        );
+        assert_eq!(Symbol::verbatim("plain").format_for_target(&macos), "plain");
     }
 
     #[test]
@@ -2164,30 +2199,54 @@ mod tests {
         use crate::target::Os;
         let x86 = Target::new(Arch::X86_64, Os::Linux);
         let arm = Target::new(Arch::Aarch64, Os::Linux);
+        let arm_macos = Target::new(Arch::Aarch64, Os::MacOS);
 
         // The narrow sizes are target-independent.
-        for t in [&x86, &arm] {
-            assert_eq!(FpSize::from_bits(Bits::new(16), t), FpSize::Half);
-            assert_eq!(FpSize::from_bits(Bits::new(32), t), FpSize::Single);
-            assert_eq!(FpSize::from_bits(Bits::new(64), t), FpSize::Double);
+        for t in [&x86, &arm, &arm_macos] {
+            assert_eq!(FpFormat::from_bits(Bits::new(16), t), FpFormat::Binary16);
+            assert_eq!(FpFormat::from_bits(Bits::new(32), t), FpFormat::Binary32);
+            assert_eq!(FpFormat::from_bits(Bits::new(64), t), FpFormat::Binary64);
         }
 
         // 128 bits is the whole reason from_bits needs a target: it is x87
-        // extended on x86-64 and IEEE binary128 on aarch64, and answering
-        // Extended for both is what sent quad loads down the x87 path.
-        assert_eq!(FpSize::from_bits(Bits::new(80), &x86), FpSize::Extended);
-        assert_eq!(FpSize::from_bits(Bits::new(128), &x86), FpSize::Extended);
-        assert_eq!(FpSize::from_bits(Bits::new(128), &arm), FpSize::Quad);
+        // extended on x86-64 and IEEE binary128 on aarch64 (including Darwin,
+        // where `long double` is 64 bits but 128-bit vectors / Q-register
+        // values are still full 128-bit Binary128).
+        assert_eq!(
+            FpFormat::from_bits(Bits::new(80), &x86),
+            FpFormat::X87Extended
+        );
+        assert_eq!(
+            FpFormat::from_bits(Bits::new(128), &x86),
+            FpFormat::X87Extended
+        );
+        assert_eq!(
+            FpFormat::from_bits(Bits::new(128), &arm),
+            FpFormat::Binary128
+        );
+        assert_eq!(
+            FpFormat::from_bits(Bits::new(128), &arm_macos),
+            FpFormat::Binary128
+        );
         // Wider still is the wide format too: a complex value's whole width.
-        assert_eq!(FpSize::from_bits(Bits::new(256), &x86), FpSize::Extended);
-        assert_eq!(FpSize::from_bits(Bits::new(256), &arm), FpSize::Quad);
-        assert_eq!(FpSize::for_sse_aggregate(Bits::new(128)), FpSize::Quad);
-        assert_eq!(FpSize::Extended.width(), Bits::new(80));
+        assert_eq!(
+            FpFormat::from_bits(Bits::new(256), &x86),
+            FpFormat::X87Extended
+        );
+        assert_eq!(
+            FpFormat::from_bits(Bits::new(256), &arm),
+            FpFormat::Binary128
+        );
+        assert_eq!(
+            FpFormat::for_sse_aggregate(Bits::new(128)),
+            FpFormat::Binary128
+        );
+        assert_eq!(FpFormat::X87Extended.width(), Bits::new(80));
 
-        assert_eq!(FpSize::Half.x86_suffix(), "ss");
-        assert_eq!(FpSize::Single.x86_suffix(), "ss");
-        assert_eq!(FpSize::Double.x86_suffix(), "sd");
-        assert_eq!(FpSize::Extended.x86_suffix(), "t");
+        assert_eq!(FpFormat::Binary16.x86_suffix(), "ss");
+        assert_eq!(FpFormat::Binary32.x86_suffix(), "ss");
+        assert_eq!(FpFormat::Binary64.x86_suffix(), "sd");
+        assert_eq!(FpFormat::X87Extended.x86_suffix(), "t");
     }
 
     #[test]

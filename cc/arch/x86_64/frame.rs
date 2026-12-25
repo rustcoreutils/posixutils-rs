@@ -10,63 +10,150 @@
 // incoming-argument marshalling and return-value lowering
 //
 
-use crate::abi::{get_abi, Abi, ArgClass, RegClass};
+use crate::abi::{complex_fp_info, complex_sse_regs};
+use crate::abi::{get_abi, ArgClass, RegClass};
 use crate::arch::codegen::is_variadic_function;
 use crate::arch::lir::{
-    complex_fp_info, complex_sse_regs, eightbyte_bytes, plan_pair_move, CallTarget, CondCode,
-    Directive, FpSize, Label, OperandSize, PairMove, Symbol,
+    plan_pair_move, CondCode, Directive, FpFormat, Label, OperandSize, PairMove, Symbol,
 };
 use crate::arch::x86_64::codegen::X86_64CodeGen;
 use crate::arch::x86_64::lir::{GpOperand, MemAddr, ShiftCount, X86Inst, XmmOperand};
-use crate::arch::x86_64::regalloc::{spend_arg_regs, FrameBase, Loc, Reg, RegAlloc, XmmReg};
+use crate::arch::x86_64::regalloc::{FrameBase, Loc, Reg, RegAlloc, XmmReg};
 use crate::ir::{Function, Instruction, PseudoId, PseudoKind};
 use crate::types::{TypeId, TypeKind, TypeTable};
 use crate::units::{Bits, ByteSize};
 use std::collections::HashSet;
 
+/// Complete layout of an x86-64 function's stack frame, owned by one value
+/// (CALL-6, mirroring AArch64's `FrameLayout::of`).
+///
+/// Regions from `%rbp` downwards:
+/// - `[rbp - gp_saves_bytes .. rbp)`: pushed callee-saved GP registers
+/// - `[rbp - locals_top_from_rbp .. rbp - gp_saves_padded)`: Win64 saved XMMs
+/// - Locals & spill slots: slot indices `1..=locals_bytes`
+/// - SysV variadic register save area (176B): slot indices
+///   `(locals_bytes + 1)..=(locals_bytes + va_area_bytes)`
+///
+/// Every address in the frame (`stack_mem`, Win64 XMM saves/restores, SysV
+/// variadic register save area, `-fstack-usage`, and `__builtin_longjmp` base
+/// latch) is derived from this single struct so no two regions can silently
+/// overlap.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct FrameLayout {
+    pub gp_saves_padded: i64,
+    pub win64_xmm_area: i64,
+    pub locals_top_from_rbp: i64,
+    pub pushed_bytes: i64,
+    /// Slot index for the bottom of the SysV variadic save area (in `slot_addr`
+    /// coordinates), or `0` when the function has no SysV variadic save area.
+    pub va_area_slot: i64,
+    /// Immediate for `subq $alloc_size, %rsp` in the prologue (also the base
+    /// offset for over-aligned frames: `[base + alloc_size - slot]`).
+    pub alloc_size: i64,
+    pub frame_base: FrameBase,
+}
+
+impl Default for FrameLayout {
+    fn default() -> Self {
+        Self::of(0, 0, 0, 0, FrameBase::Rbp)
+    }
+}
+
+impl FrameLayout {
+    pub fn of(
+        gp_saves: usize,
+        win64_xmm_saves: usize,
+        locals: i64,
+        va_area: i64,
+        frame_base: FrameBase,
+    ) -> Self {
+        let gp_saves_bytes = gp_saves as i64 * 8;
+        let gp_saves_padded = (gp_saves_bytes + 15) & !15;
+        let win64_xmm_area = if win64_xmm_saves == 0 {
+            0
+        } else {
+            (gp_saves_padded - gp_saves_bytes) + 16 * win64_xmm_saves as i64
+        };
+        let locals_top_from_rbp = gp_saves_padded + 16 * win64_xmm_saves as i64;
+        let pushed_bytes = gp_saves_bytes + win64_xmm_area;
+        let va_area_slot = if va_area > 0 { locals + va_area } else { 0 };
+
+        let total_stack = locals + locals_top_from_rbp + va_area;
+        let aligned_stack = (total_stack + 15) & !15;
+        let raw_alloc = aligned_stack - pushed_bytes;
+        let alloc_size = match frame_base {
+            FrameBase::Aligned { align, .. } => {
+                let a = i64::from(align);
+                (raw_alloc + a - 1) & !(a - 1)
+            }
+            FrameBase::Rbp => raw_alloc,
+        };
+        // Disjointness invariant: the allocated area below `pushed_bytes`
+        // covers all locals and the variadic register save area.
+        debug_assert!(
+            pushed_bytes + alloc_size >= locals_top_from_rbp + locals + va_area,
+            "x86-64 frame regions overlap"
+        );
+        Self {
+            gp_saves_padded,
+            win64_xmm_area,
+            locals_top_from_rbp,
+            pushed_bytes,
+            va_area_slot,
+            alloc_size,
+            frame_base,
+        }
+    }
+
+    /// Address of local/spill slot index `slot` (1-based downward index).
+    pub fn slot_addr(&self, slot: i64) -> MemAddr {
+        match self.frame_base {
+            FrameBase::Aligned { reg, .. } => MemAddr::BaseOffset {
+                base: reg,
+                offset: self.alloc_size - slot,
+            },
+            FrameBase::Rbp => MemAddr::BaseOffset {
+                base: Reg::Rbp,
+                offset: -(slot + self.locals_top_from_rbp),
+            },
+        }
+    }
+
+    /// `%rbp` displacement of the `k`th Win64 saved XMM register (16B aligned).
+    pub fn win64_xmm_slot(&self, k: usize) -> i64 {
+        -(self.gp_saves_padded + 16 * (k as i64 + 1))
+    }
+
+    /// `%rbp` displacement of `%rsp` immediately after `subq $alloc_size, %rsp`
+    /// (for re-establishing an over-aligned base register after `longjmp`).
+    pub fn latch_from_rbp_offset(&self) -> i64 {
+        -(self.pushed_bytes + self.alloc_size)
+    }
+
+    /// Total frame bytes reported by `-fstack-usage` (matching gcc).
+    pub fn prologue_bytes(&self, incoming_align: i32) -> i64 {
+        let below_rbp = self.pushed_bytes + self.alloc_size;
+        let realign = match self.frame_base {
+            FrameBase::Aligned { align, .. } => {
+                let entry = i64::from(incoming_align);
+                let known = 1i64 << (below_rbp | entry).trailing_zeros();
+                i64::from(align) - known
+            }
+            FrameBase::Rbp => 0,
+        };
+        16 + below_rbp + realign.max(0)
+    }
+}
+
 impl X86_64CodeGen {
-    /// Store a register-pair struct parameter into its local.
-    ///
-    /// Two eightbytes arrive in two registers -- both general, or one of each,
-    /// in the order the ABI class vector gives. The parameter's local is the
-    /// storage the body reads, so the prologue writes them there; the
-    /// linearizer deliberately emits no copy for these.
-    #[allow(clippy::too_many_arguments)]
-    fn store_reg_pair_param_to_local(
+    /// Store a register-passed aggregate or complex-integer parameter into its
+    /// local slot using the exact register pieces computed by [`CallLayout`].
+    fn store_pieces_to_local(
         &mut self,
         func: &Function,
         param_idx: usize,
-        pseudo: PseudoId,
-        classes: &[crate::abi::RegClass],
-        int_arg_idx: &mut usize,
-        fp_arg_idx: &mut usize,
-        int_arg_regs: &[Reg],
-        fp_arg_regs: &[XmmReg],
-        type_size: ByteSize,
+        pieces: &[crate::abi::RegPiece],
     ) {
-        let gp_needed = classes
-            .iter()
-            .filter(|c| **c != crate::abi::RegClass::Sse)
-            .count();
-        let sse_needed = classes.len() - gp_needed;
-        // Out of registers: the caller left the bytes in the incoming argument
-        // area instead, so copy them from there.
-        if *int_arg_idx + gp_needed > int_arg_regs.len()
-            || *fp_arg_idx + sse_needed > fp_arg_regs.len()
-        {
-            self.copy_incoming_arg_to_local(func, &func.params[param_idx].0, pseudo, type_size);
-            return;
-        }
-
-        // Spend the registers first. The argument occupies them whether or
-        // not there is anywhere left to put it: at -O an unread parameter has
-        // no local, and returning here without charging for it made the next
-        // floating-point argument read the register this one arrived in.
-        let pair_start_int = *int_arg_idx;
-        let pair_start_fp = *fp_arg_idx;
-        spend_arg_regs(int_arg_idx, gp_needed, int_arg_regs.len());
-        spend_arg_regs(fp_arg_idx, sse_needed, fp_arg_regs.len());
-
         let param_name = &func.params[param_idx].0;
         let Some(local) = func.locals.get(param_name) else {
             return;
@@ -74,26 +161,21 @@ impl X86_64CodeGen {
         let Some(&Loc::Stack(offset)) = self.locations.get_ref(local.sym) else {
             return;
         };
-
-        // The last eightbyte of a composite whose size is not a multiple of
-        // eight holds fewer bytes than the register carrying it.
-        let mut next_int = pair_start_int;
-        let mut next_fp = pair_start_fp;
-        for (i, class) in classes.iter().enumerate() {
-            let at = ByteSize::from_usize(i * 8);
-            let bytes = eightbyte_bytes(type_size, at);
+        let int_arg_regs = Reg::arg_regs();
+        let fp_arg_regs = XmmReg::arg_regs();
+        for piece in pieces {
+            let bytes = ByteSize::new(u64::from(piece.bytes));
             if bytes.is_zero() {
                 continue;
             }
-            let at = at.to_i64();
-            if *class == crate::abi::RegClass::Sse {
-                let src = fp_arg_regs[next_fp];
-                next_fp += 1;
-                self.store_sse_bytes_to_local(src, offset, at, bytes);
-            } else {
-                let src = int_arg_regs[next_int];
-                next_int += 1;
-                self.store_reg_bytes_to_local(src, offset, at, bytes);
+            let at = i64::from(piece.byte_offset);
+            match piece.reg {
+                crate::abi::ArgReg::Fp(r) => {
+                    self.store_sse_bytes_to_local(fp_arg_regs[r as usize], offset, at, bytes);
+                }
+                crate::abi::ArgReg::Gp(r) => {
+                    self.store_reg_bytes_to_local(int_arg_regs[r as usize], offset, at, bytes);
+                }
             }
         }
     }
@@ -148,7 +230,7 @@ impl X86_64CodeGen {
     /// `struct { float a, b, c; _Float16 d; }` is six bytes, and all of SSE
     /// class.
     fn store_sse_bytes_to_local(&mut self, src: XmmReg, local: i64, at: i64, bytes: ByteSize) {
-        if let Some(size) = FpSize::exact_sse_store(bytes) {
+        if let Some(size) = FpFormat::exact_sse_store(bytes) {
             let addr = self.stack_field(local, at);
             self.push_lir(X86Inst::MovFp {
                 size,
@@ -213,10 +295,7 @@ impl X86_64CodeGen {
 
     pub(super) fn emit_function(&mut self, func: &Function, types: &TypeTable) {
         // Save current function name for unique label generation
-        // Local labels are derived from this and are compiler-internal, so
-        // they take the plain name: a verbatim asm-label marker belongs only
-        // on the symbol the assembler is asked for.
-        self.base.current_fn = crate::arch::lir::undecorated(&func.name).to_string();
+        self.base.current_fn = func.name.clone();
         self.base.func_pos = crate::arch::func_pos(func);
         self.base.isa = func.isa;
         self.base.fn_shape = self.base.shape_of(func);
@@ -272,44 +351,30 @@ impl X86_64CodeGen {
         self.x87_control_words = alloc.x87_control_words();
         // Reset per-function frame fields before emitting the prologue so
         // values from a previous function can never leak (X86-8).
-        self.stack_alloc_size = 0;
         self.named_gp_regs = 0;
         self.named_fp_regs = 0;
         self.named_incoming_end = 16;
-        // Pad callee_saved_offset to multiple of 16 so that 16-byte-aligned
-        // stack_offset values produce 16-byte-aligned final addresses.
-        // rbp is 16-aligned (ABI), so -(padded_offset + aligned_stack_offset) is also aligned.
-        // An `ms_abi` function's XMM save area sits below the pushes, in
-        // the same region, so the locals start below it.
-        self.callee_saved_offset = ((self.callee_saved_regs.len() as i64 * 8) + 15) & !15;
-        if !self.win64_xmm_saves.is_empty() {
-            self.callee_saved_offset += 16 * self.win64_xmm_saves.len() as i64;
-        }
 
-        // For variadic functions, we need extra space for the register save area
-        // 6 GP regs * 8 bytes = 48 bytes for GP registers
-        // 8 XMM regs * 16 bytes = 128 bytes for FP registers
-        // Total = 176 bytes
-        //
-        // Not for an `ms_abi` one, whose variadic arguments are all in
-        // memory once its prologue homes the register positions.
+        // For SysV variadic functions, reserve the 176-byte register save area
+        // (6 GP regs * 8B + 8 XMM regs * 16B). Win64 homes register args into
+        // the caller's shadow space instead.
         let sysv_variadic = is_variadic && !win64;
         let reg_save_area_size: i64 = if sysv_variadic { 176 } else { 0 };
-        self.reg_save_area_offset = if sysv_variadic {
-            // The register save area will be at the end of the stack frame
-            self.callee_saved_offset + stack_size + reg_save_area_size
-        } else {
-            0
-        };
+        self.frame_layout = FrameLayout::of(
+            self.callee_saved_regs.len(),
+            self.win64_xmm_saves.len(),
+            stack_size,
+            reg_save_area_size,
+            self.frame_base,
+        );
 
         // Emit function header (directives, label, CFI start)
         let first = self.base.lir_buffer.len();
         let x86 = &self.base.target.x86;
-        self.push_lir(X86Inst::BranchModes {
-            indirect: func.branches.indirect.unwrap_or(x86.indirect_branch),
-            ret: func.branches.ret.unwrap_or(x86.function_return),
-        });
-        self.emit_function_header(func);
+        self.current_indirect_branch = func.branches.indirect.unwrap_or(x86.indirect_branch);
+        self.current_function_return = func.branches.ret.unwrap_or(x86.function_return);
+        self.base
+            .emit_function_header(func, 0, false, self.pic_mode);
 
         // Emit prologue (push rbp, callee-saved regs, allocate stack)
         let homes = if win64 {
@@ -317,18 +382,20 @@ impl X86_64CodeGen {
         } else {
             Vec::new()
         };
-        self.base.landing_pads.enter(&func.name);
-        if self.base.landing_pads.entry(&func.name) {
+        self.base.branch_targets.enter(&func.name);
+        if self.base.branch_targets.entry(&func.name) {
             self.push_lir(X86Inst::Endbr64);
         }
         for directive in self.base.patchable_entry(func, false) {
             self.push_lir(X86Inst::Directive(directive));
         }
         self.emit_profile_call(func, true);
-        self.emit_prologue(stack_size, reg_save_area_size, &homes);
+        self.emit_prologue(&homes);
         self.emit_profile_call(func, false);
         self.base.check_frame_size(stack_size + reg_save_area_size);
-        let frame_bytes = self.prologue_bytes();
+        let frame_bytes = self
+            .frame_layout
+            .prologue_bytes(self.base.target.x86.incoming_stack_align());
         self.emit_stack_guard_set();
 
         // Store spilled arguments before any calls can clobber them
@@ -357,8 +424,9 @@ impl X86_64CodeGen {
         }
 
         // Emit basic blocks
+        let single_use = crate::arch::codegen::single_use_pseudos(func);
         for block in &func.blocks {
-            self.emit_block(block, types);
+            self.emit_block(block, types, &single_use);
         }
         self.base.record_stack_usage(func, frame_bytes);
 
@@ -371,148 +439,34 @@ impl X86_64CodeGen {
         // The label `DW_AT_high_pc` names, before `.size` so it marks the end
         // of the code rather than a point after the directive.
         if self.base.emit_debug {
-            let end = format!(".Lfunc_end_{}", self.base.current_fn);
+            let end = format!(".L.func_end.{}", self.base.current_fn);
             self.push_lir(X86Inst::Directive(Directive::local_label(&end)));
             self.collect_fn_die(func, types, end);
         }
 
         // `.size f, .-f`: without it the symbol records st_size = 0 and a
         // debugger cannot tell which function owns an address inside it.
-        self.push_lir(X86Inst::Directive(Directive::size_to_here(&func.name)));
+        let sym = self.base.global_sym(&func.name);
+        self.push_lir(X86Inst::Directive(Directive::SizeToHere { sym }));
         self.fill_cleared_regs(func, types, first);
     }
 
-    /// Record what `-g` has to say about this function.
-    ///
-    /// Only here can it be said: a variable's home is the register allocator's
-    /// answer for *this* function, and `self.locations` is overwritten by the
-    /// next one. A local with no stack slot -- promoted to a register, or gone
-    /// entirely -- gets no location rather than a made-up one.
+    /// Record what `-g` has to say about this function via shared `dwarf::collect_fn_die`.
     fn collect_fn_die(&mut self, func: &Function, types: &TypeTable, end_label: String) {
-        let local_loc = |cg: &Self, sym: PseudoId| match cg.locations.get_ref(sym) {
-            Some(Loc::Stack(off)) => match cg.stack_mem(*off) {
-                MemAddr::BaseOffset { base, offset } => Some(crate::arch::dwarf::VarLocation {
-                    reg: base.dwarf_number(),
-                    offset,
-                }),
+        let locations = &self.locations;
+        let layout = self.frame_layout;
+        crate::arch::dwarf::collect_fn_die(&mut self.base, func, types, end_label, |sym| {
+            match locations.get_ref(sym) {
+                Some(Loc::Stack(off)) => match layout.slot_addr(*off) {
+                    MemAddr::BaseOffset { base, offset } => Some(crate::arch::dwarf::VarLocation {
+                        reg: base.dwarf_number(),
+                        offset,
+                    }),
+                    _ => None,
+                },
                 _ => None,
-            },
-            _ => None,
-        };
-
-        let mut vars = Vec::new();
-        // Emit formal parameters first in exact declaration order, including
-        // parameters whose stack slot was promoted away (ARCH-7).
-        let mut param_names: std::collections::HashSet<&str> = std::collections::HashSet::new();
-        for (param_name, param_typ) in &func.params {
-            if param_name.is_empty() || param_name == "__sret" || param_name.starts_with('.') {
-                continue;
             }
-            param_names.insert(param_name.as_str());
-            let loc = func
-                .locals
-                .get(param_name)
-                .and_then(|local| local_loc(self, local.sym));
-            vars.push(crate::arch::dwarf::VarDie {
-                name: param_name.clone(),
-                typ: *param_typ,
-                decl_line: 0,
-                is_param: true,
-                loc,
-            });
-        }
-
-        // Emit non-parameter user locals (preserving `__`-prefixed user names
-        // while excluding compiler-synthetic temporaries and inlined `.inl.*`).
-        let mut names: Vec<&String> = func.locals.keys().collect();
-        names.sort();
-        for name in names {
-            if param_names.contains(name.as_str()) {
-                continue;
-            }
-            let local = &func.locals[name];
-            if local.synthetic || name.starts_with('.') {
-                continue;
-            }
-            vars.push(crate::arch::dwarf::VarDie {
-                name: name.clone(),
-                typ: local.typ,
-                decl_line: 0,
-                is_param: false,
-                loc: local_loc(self, local.sym),
-            });
-        }
-
-        let ret_typ = (types.kind(func.return_type) != TypeKind::Void).then_some(func.return_type);
-        // Declared where its first instruction is; a function made in no
-        // file (a synthetic stream) names none.
-        let (eff_stream, eff_line, _) = crate::diag::resolve_position(self.base.func_pos);
-
-        self.base.fn_dies.push(crate::arch::dwarf::FnDie {
-            name: func.name.clone(),
-            external: !func.is_static,
-            decl_file: self.base.source_files.file_of(eff_stream).unwrap_or(0),
-            decl_line: eff_line,
-            end_label,
-            ret_typ,
-            vars,
         });
-    }
-
-    /// Emit function header directives (text section, visibility, type, label, CFI start)
-    fn emit_function_header(&mut self, func: &Function) {
-        let (is_static, name) = (func.is_static, func.name.as_str());
-        self.push_lir(X86Inst::Directive(Directive::Blank));
-        self.push_lir(X86Inst::Directive(Directive::Text));
-
-        // A named section replaces .text for this function.
-        if let Some(section) = self.base.function_section(func) {
-            self.push_lir(X86Inst::Directive(section));
-        }
-
-        // Skip .globl for static functions (internal linkage)
-        if !is_static {
-            if func.symbol_attrs.weak {
-                self.push_lir(X86Inst::Directive(Directive::Weak(
-                    Symbol::global(name),
-                    crate::arch::lir::WeakKind::Definition,
-                )));
-            } else {
-                self.push_lir(X86Inst::Directive(Directive::global(name)));
-            }
-        }
-        if let Some(how) = &func.symbol_attrs.visibility {
-            self.push_lir(X86Inst::Directive(Directive::Visibility(
-                Symbol::global(name),
-                how.clone(),
-            )));
-        }
-
-        // ELF-only type (handled by Directive::emit which skips on macOS)
-        self.push_lir(X86Inst::Directive(Directive::type_func(name)));
-
-        // x86-64 code has no alignment of its own; `aligned(N)` and the
-        // `-f` alignment options ask for one.
-        for directive in self.base.function_alignment(func, 0) {
-            self.push_lir(X86Inst::Directive(directive));
-        }
-        for directive in self.base.patchable_entry(func, true) {
-            self.push_lir(X86Inst::Directive(directive));
-        }
-
-        // Function label
-        self.push_lir(X86Inst::Directive(Directive::global_label(name)));
-
-        // The line the prologue belongs to, before the procedure starts --
-        // otherwise the function's entry address has no row in the line table
-        // and a debugger cannot place a breakpoint on the function at all.
-        self.base.emit_function_entry_loc(func);
-
-        // CFI: Start procedure (enables stack unwinding for this function)
-        if self.base.cfi.emitted() {
-            self.push_lir(X86Inst::Directive(Directive::CfiStartProc));
-        }
-        self.base.eh_begin_function(func, self.pic_mode);
     }
 
     /// The call-clobbered general registers a `no_caller_saved_registers`
@@ -581,16 +535,11 @@ impl X86_64CodeGen {
         }
     }
 
-    /// Emit function prologue: push rbp, save callee-saved registers, allocate stack
+    /// Emit function prologue: push rbp, save callee-saved registers, allocate stack.
     ///
     /// `homes` are the register positions an `ms_abi` function spills to its
-    /// shadow area, first of all.
-    fn emit_prologue(
-        &mut self,
-        stack_size: i64,
-        reg_save_area_size: i64,
-        homes: &[(usize, crate::arch::x86_64::win64::PositionReg)],
-    ) {
+    /// shadow area, first of all. All frame sizes come from `self.frame_layout`.
+    fn emit_prologue(&mut self, homes: &[(usize, crate::arch::x86_64::win64::PositionReg)]) {
         let bp = Reg::bp();
         let sp = Reg::sp();
 
@@ -623,48 +572,13 @@ impl X86_64CodeGen {
         }
         self.emit_win64_xmm_saves();
 
-        // Allocate stack space for locals + callee-saved padding + register save area
-        // callee_saved_offset is already padded to 16; use it instead of raw pushed bytes
-        let total_stack = stack_size + self.callee_saved_offset + reg_save_area_size;
-        // Ensure 16-byte alignment
-        let aligned_stack = (total_stack + 15) & !15;
-        // Subtract only what `%rsp` has already moved by: the pushes, and an
-        // `ms_abi` function's XMM save area below them.
-        let pushed = self.callee_saved_regs.len() as i64 * 8 + self.win64_xmm_area_bytes();
-        let alloc_size = aligned_stack - pushed;
-        // An over-aligned frame addresses each local as `%rsp + (alloc_size -
-        // slot)`. The `andq` below makes `%rsp` itself a multiple of the
-        // alignment and the allocator makes each slot one, so the address is
-        // aligned only if `alloc_size` is too -- and it is a 16-byte-rounded
-        // total less eight bytes per pushed register, so an odd number of
-        // callee-saved pushes left every over-aligned local off by eight.
-        let alloc_size = if let FrameBase::Aligned { align, .. } = self.frame_base {
-            let align = i64::from(align);
-            (alloc_size + align - 1) & !(align - 1)
-        } else {
-            alloc_size
-        };
-        // Under `-fstack-clash-protection` an over-aligned frame rounds
-        // `%rsp` first, probed, and then allocates, so that the allocation
-        // starts from a probed stack pointer. `alloc_size` is a multiple of
-        // the alignment, so the order leaves `%rsp` where it would be.
+        let alloc_size = self.frame_layout.alloc_size;
         let probing = self.base.stack_clash.is_some();
         if let (true, FrameBase::Aligned { align, .. }) = (probing, self.frame_base) {
             self.emit_probed_realignment(align);
         }
         self.emit_frame_allocation(alloc_size);
 
-        // Dynamic stack alignment for locals with alignment > 16.
-        // After sub, emit andq to force RSP to the required alignment, then
-        // latch that value into the frame base register.
-        //
-        // The latch is the point. `%rsp` holds the right address only until
-        // something moves it -- `alloca`, which the inliner can splice into a
-        // caller that has none -- and every local was measured from it. The
-        // base register is written once here and read for the rest of the
-        // function, so a moving `%rsp` no longer reaches the locals. The
-        // epilogue restores `%rsp` from `%rbp` and pops the base back, so
-        // nothing else has to know.
         if let FrameBase::Aligned { reg, align } = self.frame_base {
             if !probing {
                 self.push_lir(X86Inst::And {
@@ -679,46 +593,19 @@ impl X86_64CodeGen {
                 dst: GpOperand::Reg(reg),
             });
         }
-
-        // What a dynamically aligned frame addresses its locals from.
-        self.stack_alloc_size = alloc_size;
-    }
-
-    /// How far below the caller's stack pointer the prologue leaves `%rsp`,
-    /// by gcc's `-fstack-usage` measure: the return address, the saved
-    /// `%rbp`, the pushed registers and an `ms_abi` XMM save area, the
-    /// `subq`, and the most an over-aligned frame's `andq` can take -- the
-    /// alignment less what `%rsp` is already known to be aligned to, `%rbp`
-    /// being aligned as the stack is on entry.
-    fn prologue_bytes(&self) -> i64 {
-        let pushed = self.callee_saved_regs.len() as i64 * 8 + self.win64_xmm_area_bytes();
-        let below_rbp = pushed + self.stack_alloc_size;
-        let realign = match self.frame_base {
-            FrameBase::Aligned { align, .. } => {
-                let entry = i64::from(self.base.target.x86.incoming_stack_align());
-                // The largest power of two dividing both.
-                let known = 1i64 << (below_rbp | entry).trailing_zeros();
-                i64::from(align) - known
-            }
-            _ => 0,
-        };
-        16 + below_rbp + realign.max(0)
     }
 
     /// Re-establish an over-aligned frame's base register from `%rbp` alone,
     /// where a `__builtin_longjmp` resumes and nothing but `%rbp` and `%rsp`
-    /// is restored. The value is the one the prologue latched: `%rsp` just
-    /// after its `subq` is `%rbp` less what was pushed and what was
-    /// allocated, and the `andq` rounds that down.
+    /// is restored.
     pub(super) fn emit_frame_base_latch_from_rbp(&mut self) {
         let FrameBase::Aligned { reg, align } = self.frame_base else {
             return;
         };
-        let pushed = self.callee_saved_regs.len() as i64 * 8 + self.win64_xmm_area_bytes();
         self.push_lir(X86Inst::Lea {
             addr: MemAddr::BaseOffset {
                 base: Reg::Rbp,
-                offset: -(pushed + self.stack_alloc_size),
+                offset: self.frame_layout.latch_from_rbp_offset(),
             },
             dst: reg,
         });
@@ -750,20 +637,15 @@ impl X86_64CodeGen {
 
     /// Save argument registers to the register save area for variadic functions
     fn emit_variadic_save_area(&mut self) {
+        let va_slot = self.frame_layout.va_area_slot;
         // AMD64 ABI: rdi at offset 0, rsi at offset 8, rdx at offset 16, etc.
         let int_arg_regs = Reg::arg_regs();
-        // Save all 6 GP argument registers at their ABI-specified offsets
         for (i, reg) in int_arg_regs.iter().enumerate() {
-            // offset from rbp = reg_save_area_offset - (i * 8)
-            // reg at ABI offset i*8 relative to reg_save_area base
-            let offset = self.reg_save_area_offset - (i as i64 * 8);
+            let addr = self.stack_field(va_slot, i as i64 * 8);
             self.push_lir(X86Inst::Mov {
                 size: OperandSize::B64,
                 src: GpOperand::Reg(*reg),
-                dst: GpOperand::Mem(MemAddr::BaseOffset {
-                    base: Reg::Rbp,
-                    offset: -offset,
-                }),
+                dst: GpOperand::Mem(addr),
             });
         }
 
@@ -778,9 +660,7 @@ impl X86_64CodeGen {
         // Each XMM slot is 16 bytes (128-bit aligned)
         let xmm_arg_regs = XmmReg::arg_regs();
         for (i, xmm) in xmm_arg_regs.iter().enumerate() {
-            // XMM save area starts at offset 48 from reg_save_area base
-            // Each slot is 16 bytes: base_offset = reg_save_area_offset - 48 - (i * 16)
-            let offset = self.reg_save_area_offset - 48 - (i as i64 * 16);
+            let addr = self.stack_field(va_slot, 48 + i as i64 * 16);
             self.push_lir(X86Inst::MovFp {
                 // The whole register, not its low double. The slot is sixteen
                 // bytes and the ABI says the register is saved into it; an
@@ -791,90 +671,23 @@ impl X86_64CodeGen {
                 // registers, so each one's low half is all there is. A lone
                 // `__float128` is SSE+SSEUP: one register carrying all sixteen
                 // bytes, and it came back with its top half missing.
-                size: FpSize::Quad,
+                size: FpFormat::Binary128,
                 src: XmmOperand::Reg(*xmm),
-                dst: XmmOperand::Mem(MemAddr::BaseOffset {
-                    base: Reg::Rbp,
-                    offset: -offset,
-                }),
+                dst: XmmOperand::Mem(addr),
             });
         }
     }
 
-    /// Charge one parameter against the argument registers, emitting nothing.
-    ///
-    /// Which register an argument arrives in is a property of the *signature*:
-    /// every parameter ahead of it spends its registers whether or not the
-    /// body ever reads it. So this has to be applied to a parameter the
-    /// prologue has no store to make for -- one spilled elsewhere, or one
-    /// optimised away entirely -- or every floating-point argument behind it
-    /// is read from a register one too low.
-    fn advance_arg_regs(
-        typ: TypeId,
-        types: &TypeTable,
-        int_arg_idx: &mut usize,
-        fp_arg_idx: &mut usize,
-        int_arg_reg_count: usize,
-        fp_arg_reg_count: usize,
-    ) {
-        // See `param_is_ignored`: nothing to advance for a zero-sized type.
-        if crate::abi::param_is_ignored(typ, types) {
-            return;
-        }
-        let is_complex = types.is_complex_float(typ);
-        let kind = types.kind(typ);
-        let is_aggregate = !is_complex
-            && (kind == crate::types::TypeKind::Struct || kind == crate::types::TypeKind::Union);
-
-        if is_complex {
-            spend_arg_regs(fp_arg_idx, complex_sse_regs(types, typ), fp_arg_reg_count);
-        } else if types.is_plain_int128(typ) {
-            // Only when it actually took the pair: 3.2.3 step 5 leaves the
-            // registers it did not fit in available to later arguments.
-            if *int_arg_idx + 1 < int_arg_reg_count {
-                spend_arg_regs(int_arg_idx, 2, int_arg_reg_count);
-            }
-        } else if is_aggregate {
-            // The class, not the size. Asking whether the aggregate was
-            // larger than eight bytes sent `struct { float a, b; }` -- one
-            // whole XMM by its class -- to the general-register tally.
-            let abi = crate::abi::SysVAmd64Abi;
-            match abi.classify_param(typ, types) {
-                crate::abi::ArgClass::Direct { ref classes, .. } => {
-                    let sse = classes
-                        .iter()
-                        .filter(|c| **c == crate::abi::RegClass::Sse)
-                        .count();
-                    let gp = classes
-                        .iter()
-                        .filter(|c| **c == crate::abi::RegClass::Integer)
-                        .count();
-                    spend_arg_regs(fp_arg_idx, sse, fp_arg_reg_count);
-                    spend_arg_regs(int_arg_idx, gp, int_arg_reg_count);
-                }
-                _ => spend_arg_regs(int_arg_idx, 1, int_arg_reg_count),
-            }
-        } else if kind == crate::types::TypeKind::LongDouble {
-            // Passed in memory; spends no XMM register.
-        } else if types.is_float(typ) {
-            spend_arg_regs(fp_arg_idx, 1, fp_arg_reg_count);
-        } else {
-            spend_arg_regs(int_arg_idx, 1, int_arg_reg_count);
-        }
-    }
-
-    /// Move arguments from registers to their allocated stack locations
+    /// Move arguments from registers (or incoming stack slots) to their
+    /// allocated local stack slots, driven directly by [`crate::abi::CallLayout`].
     fn store_args_to_stack(&mut self, func: &Function, types: &TypeTable, alloc: &RegAlloc) {
-        // System V AMD64 ABI: integer args in RDI, RSI, RDX, RCX, R8, R9
-        //                     FP args in XMM0-XMM7 (separate counters)
+        use crate::abi::{ArgLoc, ArgReg, CallLayout};
+
         let int_arg_regs = Reg::arg_regs();
         let fp_arg_regs = XmmReg::arg_regs();
-        let mut int_arg_idx = 0;
-        let mut fp_arg_idx = 0;
-        // Track incoming stack arg position (after saved RBP + return addr = 16)
 
         // Track which pseudos were already spilled via spill_args_across_calls
-        // to avoid double-storing them here
+        // to avoid double-storing them here.
         let spilled_pseudos: HashSet<PseudoId> = alloc
             .spilled_args()
             .iter()
@@ -882,243 +695,44 @@ impl X86_64CodeGen {
             .chain(alloc.spilled_xmm_args().iter().map(|s| s.pseudo))
             .collect();
 
-        // A hidden return pointer (for functions returning large structs) is
-        // `Arg(0)` and shifts every declared parameter one `Arg` along.
         let args = func.arg_types();
         let arg_pseudos = func.arg_pseudos();
+        let param_types: Vec<TypeId> = func.params.iter().map(|(_, typ)| *typ).collect();
+        let layout = CallLayout::sysv_amd64(
+            &param_types,
+            func.return_type,
+            args.sret.is_some(),
+            types,
+            &self.base.target,
+            self.base.func_pos,
+        );
 
-        // If there's a hidden return pointer, it takes RDI, so params start from RSI
-        if args.sret.is_some() {
-            int_arg_idx = 1;
-        }
-
-        for (i, (_name, typ)) in func.params.iter().enumerate() {
-            // An unread parameter still spends its registers. At -O its pseudo
-            // is gone, and walking only the surviving pseudos charged nothing
-            // for it, so `g(MIX unused, D2 f)` read `f` from the pair the
-            // dead argument was still occupying.
-            if crate::abi::param_is_memory_class(*typ, types) {
+        for (i, ((param_name, typ), loc)) in func.params.iter().zip(&layout.args).enumerate() {
+            if matches!(loc, ArgLoc::Ignored) {
                 continue;
             }
-            if !arg_pseudos.contains_key(&args.arg_of_param(i)) {
-                Self::advance_arg_regs(
-                    *typ,
-                    types,
-                    &mut int_arg_idx,
-                    &mut fp_arg_idx,
-                    int_arg_regs.len(),
-                    fp_arg_regs.len(),
-                );
+            let Some(pseudo) = arg_pseudos.get(&args.arg_of_param(i)) else {
+                continue;
+            };
+            if spilled_pseudos.contains(&pseudo.id) {
                 continue;
             }
-            // The pseudo for this argument; each early exit leaves the block.
-            'arg: {
-                let Some(pseudo) = arg_pseudos.get(&args.arg_of_param(i)) else {
-                    break 'arg;
-                };
-                // A MEMORY-class struct arrives on the stack by
-                // value and uses no GP register — skip it entirely.
-                let type_size = types.byte_size(*typ);
-                let is_large_struct_param = crate::abi::param_is_memory_class(*typ, types);
-                if is_large_struct_param {
-                    break 'arg;
-                }
 
-                // Skip pseudos already stored via spilled_args
-                if spilled_pseudos.contains(&pseudo.id) {
-                    // Still need to count this arg for register
-                    // assignment tracking.
-                    Self::advance_arg_regs(
-                        *typ,
-                        types,
-                        &mut int_arg_idx,
-                        &mut fp_arg_idx,
-                        int_arg_regs.len(),
-                        fp_arg_regs.len(),
-                    );
-                    break 'arg;
-                }
-                let is_fp = types.is_float(*typ);
-                let is_complex = types.is_complex_float(*typ);
-                // An all-SSE struct, and the number of registers it
-                // takes: two doubles take two, a lone binary128 takes
-                // one whole register for all sixteen bytes.
-                let sse_struct = crate::abi::sse_struct_regs(*typ, types);
-                let is_two_sse_struct = sse_struct.is_some();
-                // How many SSE registers this argument actually occupies.
-                // A complex type depends on its base (see
-                // `complex_sse_regs`).
-                let sse_regs = if let Some(n) = sse_struct {
-                    n
-                } else if is_complex {
-                    complex_sse_regs(types, *typ)
-                } else {
-                    0
-                };
+            let type_size = types.byte_size(*typ);
+            let is_complex = types.is_complex_float(*typ);
+            let is_wide_or_complex_int_agg = types.is_complex_integer(*typ)
+                || (!types.is_complex(*typ)
+                    && matches!(types.kind(*typ), TypeKind::Struct | TypeKind::Union)
+                    && type_size > ByteSize::new(8));
 
-                // Two eightbytes in two registers, at least one of
-                // them general. The all-SSE shapes are handled by the
-                // block below; this is the integer and mixed remainder.
-                if let Some(classes) = crate::abi::struct_param_classes(*typ, types) {
-                    if !is_two_sse_struct {
-                        self.store_reg_pair_param_to_local(
-                            func,
-                            i,
-                            pseudo.id,
-                            &classes,
-                            &mut int_arg_idx,
-                            &mut fp_arg_idx,
-                            int_arg_regs,
-                            fp_arg_regs,
-                            type_size,
-                        );
-                        break 'arg;
-                    }
-                }
-
-                if (is_complex || is_two_sse_struct) && sse_regs > 0 {
-                    // Look up the local variable (same name as param) for stack location
-                    if fp_arg_idx + sse_regs > fp_arg_regs.len() {
-                        // Spilled: the caller wrote the value into the
-                        // incoming argument area, so copy it into the
-                        // local rather than reading registers that hold
-                        // something else.
-                        self.copy_incoming_arg_to_local(
-                            func,
-                            &func.params[i].0,
-                            pseudo.id,
-                            type_size,
-                        );
-                        // A memory-class argument consumes no XMM
-                        // registers; the ones it did not fit in stay
-                        // available to the arguments that follow.
-                        break 'arg;
-                    }
-                    {
-                        // Find the local for this parameter by name
-                        let param_name = &func.params[i].0;
-                        if let Some(local) = func.locals.get(param_name) {
-                            if let Some(Loc::Stack(offset)) = self.locations.get_ref(local.sym) {
-                                let offset = *offset;
-                                let total = type_size;
-                                if sse_struct.is_some() {
-                                    // An all-SSE aggregate: each register
-                                    // holds the eightbyte it was classified
-                                    // for, and the last one holds only what
-                                    // is left of the object. `sse_regs` is
-                                    // one for a lone binary128 -- SSE+SSEUP,
-                                    // sixteen bytes in one register -- and
-                                    // two for a pair of eightbytes, whose
-                                    // second is four bytes of a twelve-byte
-                                    // struct and not eight. Giving both the
-                                    // same width wrote four bytes past it.
-                                    for reg in 0..sse_regs {
-                                        let at = ByteSize::from_usize(reg * 8);
-                                        let bytes = if sse_regs == 1 {
-                                            total.min(ByteSize::new(16))
-                                        } else {
-                                            eightbyte_bytes(total, at)
-                                        };
-                                        if bytes.is_zero() {
-                                            continue;
-                                        }
-                                        self.store_sse_bytes_to_local(
-                                            fp_arg_regs[fp_arg_idx + reg],
-                                            offset,
-                                            at.to_i64(),
-                                            bytes,
-                                        );
-                                    }
-                                } else {
-                                    // A complex value: two elements of the
-                                    // same width at the base type's stride.
-                                    // `float _Complex` is one eightbyte with
-                                    // both halves in it, so a 64-bit store
-                                    // writes all of it.
-                                    let (fp_size, imag_offset) =
-                                        complex_fp_info(types, &self.base.target, *typ);
-                                    if sse_regs == 1 {
-                                        self.push_lir(X86Inst::MovFp {
-                                            size: FpSize::Double,
-                                            src: XmmOperand::Reg(fp_arg_regs[fp_arg_idx]),
-                                            dst: XmmOperand::Mem(self.stack_mem(offset)),
-                                        });
-                                    } else {
-                                        // Store real part from first XMM register
-                                        self.push_lir(X86Inst::MovFp {
-                                            size: fp_size,
-                                            src: XmmOperand::Reg(fp_arg_regs[fp_arg_idx]),
-                                            dst: XmmOperand::Mem(self.stack_mem(offset)),
-                                        });
-                                        // Store imag part from second XMM register
-                                        self.push_lir(X86Inst::MovFp {
-                                            size: fp_size,
-                                            src: XmmOperand::Reg(fp_arg_regs[fp_arg_idx + 1]),
-                                            dst: XmmOperand::Mem(
-                                                self.stack_mem(offset - imag_offset),
-                                            ),
-                                        });
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    spend_arg_regs(&mut fp_arg_idx, sse_regs, fp_arg_regs.len());
-                } else if types.kind(*typ) == crate::types::TypeKind::LongDouble {
-                    // Long double is passed on the stack per System V AMD64 ABI
-                    // No XMM register move needed - already at IncomingArg offset
-                    // Don't increment fp_arg_idx - long double doesn't use XMM
-                } else if is_fp {
-                    // FP argument (float/double)
-                    if fp_arg_idx < fp_arg_regs.len() {
-                        if let Some(Loc::Stack(offset)) = self.locations.get_ref(pseudo.id) {
-                            // Move from FP arg register to stack
-                            // From the type: a `__float128` argument
-                            // arrives as a whole XMM, and storing it
-                            // as a `double` dropped its top half.
-                            let fp_size = self.fp_format(Some(*typ), types.value_bits(*typ), types);
-                            self.push_lir(X86Inst::MovFp {
-                                size: fp_size,
-                                src: XmmOperand::Reg(fp_arg_regs[fp_arg_idx]),
-                                dst: XmmOperand::Mem(self.stack_mem(*offset)),
-                            });
-                        }
-                    }
-                    spend_arg_regs(&mut fp_arg_idx, 1, fp_arg_regs.len());
-                } else if types.is_plain_int128(*typ) {
-                    // __int128 argument — uses TWO consecutive GP registers
-                    // Store to the arg pseudo's stack slot (allocated by regalloc)
-                    let int128_in_regs = int_arg_idx + 1 < int_arg_regs.len();
-                    let pair_start = int_arg_idx;
-                    if int128_in_regs {
-                        spend_arg_regs(&mut int_arg_idx, 2, int_arg_regs.len());
-                        if let Some(loc) = self.locations.get(pseudo.id) {
-                            // Store lo half from first GP register
-                            self.push_lir(X86Inst::Mov {
-                                size: OperandSize::B64,
-                                src: GpOperand::Reg(int_arg_regs[pair_start]),
-                                dst: GpOperand::Mem(self.int128_lo_mem_loc(&loc)),
-                            });
-                            // Store hi half from second GP register
-                            self.push_lir(X86Inst::Mov {
-                                size: OperandSize::B64,
-                                src: GpOperand::Reg(int_arg_regs[pair_start + 1]),
-                                dst: GpOperand::Mem(self.int128_hi_mem_loc(&loc)),
-                            });
-                        }
-                    } else {
-                        // Stack-passed int128: copy from incoming arg area
-                        // to the local stack slot. The allocator laid the
-                        // incoming area out and recorded where this one
-                        // landed; recomputing it here with a second
-                        // counter -- which only this arm advanced -- read
-                        // the preceding argument as soon as anything else
-                        // was stacked.
+            match loc {
+                ArgLoc::Ignored => {}
+                ArgLoc::Stack { .. } => {
+                    if types.kind(*typ) == TypeKind::Int128 {
                         let incoming_stack_offset = alloc
                             .int128_incoming(pseudo.id)
                             .expect("stack-passed __int128 has an incoming offset");
-                        if let Some(loc) = self.locations.get(pseudo.id) {
-                            // Load lo from incoming, store to local
+                        if let Some(dst_loc) = self.locations.get(pseudo.id) {
                             self.push_lir(X86Inst::Mov {
                                 size: OperandSize::B64,
                                 src: GpOperand::Mem(MemAddr::BaseOffset {
@@ -1130,9 +744,8 @@ impl X86_64CodeGen {
                             self.push_lir(X86Inst::Mov {
                                 size: OperandSize::B64,
                                 src: GpOperand::Reg(Reg::R10),
-                                dst: GpOperand::Mem(self.int128_lo_mem_loc(&loc)),
+                                dst: GpOperand::Mem(self.int128_lo_mem_loc(&dst_loc)),
                             });
-                            // Load hi from incoming, store to local
                             self.push_lir(X86Inst::Mov {
                                 size: OperandSize::B64,
                                 src: GpOperand::Mem(MemAddr::BaseOffset {
@@ -1144,30 +757,100 @@ impl X86_64CodeGen {
                             self.push_lir(X86Inst::Mov {
                                 size: OperandSize::B64,
                                 src: GpOperand::Reg(Reg::R10),
-                                dst: GpOperand::Mem(self.int128_hi_mem_loc(&loc)),
+                                dst: GpOperand::Mem(self.int128_hi_mem_loc(&dst_loc)),
                             });
                         }
-                        // No advance here: 3.2.3 step 5 sends an
-                        // argument that does not fit to memory *whole*,
-                        // consuming no registers, so the ones it did
-                        // not fit in remain for later arguments. The
-                        // allocator applies the same rule, and the two
-                        // have to agree on which register a following
-                        // argument arrives in.
+                    } else if (is_complex && complex_sse_regs(types, *typ) > 0)
+                        || (is_wide_or_complex_int_agg
+                            && !crate::abi::param_is_memory_class(*typ, types))
+                    {
+                        // Register-classified complex or 9..=16B aggregate that
+                        // spilled to memory because registers ran out: copy its
+                        // bytes from the incoming area into the local.
+                        self.copy_incoming_arg_to_local(func, param_name, pseudo.id, type_size);
                     }
-                } else {
-                    // Integer argument
-                    if int_arg_idx < int_arg_regs.len() {
-                        if let Some(Loc::Stack(offset)) = self.locations.get_ref(pseudo.id) {
-                            // Move from arg register to stack
-                            self.push_lir(X86Inst::Mov {
-                                size: OperandSize::B64,
-                                src: GpOperand::Reg(int_arg_regs[int_arg_idx]),
-                                dst: GpOperand::Mem(self.stack_mem(*offset)),
-                            });
+                }
+                ArgLoc::Regs { pieces, .. } => {
+                    if is_wide_or_complex_int_agg {
+                        self.store_pieces_to_local(func, i, pieces);
+                    } else if is_complex {
+                        if let Some(local) = func.locals.get(param_name) {
+                            if let Some(&Loc::Stack(offset)) = self.locations.get_ref(local.sym) {
+                                let (fp_size, imag_offset) =
+                                    complex_fp_info(types, &self.base.target, *typ);
+                                if pieces.len() == 1 {
+                                    if let ArgReg::Fp(r0) = pieces[0].reg {
+                                        self.push_lir(X86Inst::MovFp {
+                                            size: FpFormat::Binary64,
+                                            src: XmmOperand::Reg(fp_arg_regs[r0 as usize]),
+                                            dst: XmmOperand::Mem(self.stack_mem(offset)),
+                                        });
+                                    }
+                                } else if pieces.len() >= 2 {
+                                    if let (ArgReg::Fp(r0), ArgReg::Fp(r1)) =
+                                        (pieces[0].reg, pieces[1].reg)
+                                    {
+                                        self.push_lir(X86Inst::MovFp {
+                                            size: fp_size,
+                                            src: XmmOperand::Reg(fp_arg_regs[r0 as usize]),
+                                            dst: XmmOperand::Mem(self.stack_mem(offset)),
+                                        });
+                                        self.push_lir(X86Inst::MovFp {
+                                            size: fp_size,
+                                            src: XmmOperand::Reg(fp_arg_regs[r1 as usize]),
+                                            dst: XmmOperand::Mem(
+                                                self.stack_mem(offset - imag_offset),
+                                            ),
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                    } else if types.kind(*typ) == TypeKind::Int128 {
+                        if let (Some(dst_loc), Some(p0), Some(p1)) =
+                            (self.locations.get(pseudo.id), pieces.first(), pieces.get(1))
+                        {
+                            if let (ArgReg::Gp(r0), ArgReg::Gp(r1)) = (p0.reg, p1.reg) {
+                                self.push_lir(X86Inst::Mov {
+                                    size: OperandSize::B64,
+                                    src: GpOperand::Reg(int_arg_regs[r0 as usize]),
+                                    dst: GpOperand::Mem(self.int128_lo_mem_loc(&dst_loc)),
+                                });
+                                self.push_lir(X86Inst::Mov {
+                                    size: OperandSize::B64,
+                                    src: GpOperand::Reg(int_arg_regs[r1 as usize]),
+                                    dst: GpOperand::Mem(self.int128_hi_mem_loc(&dst_loc)),
+                                });
+                            }
+                        }
+                    } else if let Some(first_piece) = pieces.first() {
+                        if let Some(&Loc::Stack(offset)) = self.locations.get_ref(pseudo.id) {
+                            match first_piece.reg {
+                                ArgReg::Fp(r) => {
+                                    let fp_size = if types.is_float(*typ) {
+                                        self.fp_format(Some(*typ), types.value_bits(*typ), types)
+                                    } else {
+                                        FpFormat::for_sse_aggregate(types.value_bits(*typ))
+                                    };
+                                    self.push_lir(X86Inst::MovFp {
+                                        size: fp_size,
+                                        src: XmmOperand::Reg(fp_arg_regs[r as usize]),
+                                        dst: XmmOperand::Mem(self.stack_mem(offset)),
+                                    });
+                                }
+                                ArgReg::Gp(r) => {
+                                    self.push_lir(X86Inst::Mov {
+                                        size: OperandSize::B64,
+                                        src: GpOperand::Reg(int_arg_regs[r as usize]),
+                                        dst: GpOperand::Mem(self.stack_mem(offset)),
+                                    });
+                                }
+                            }
                         }
                     }
-                    spend_arg_regs(&mut int_arg_idx, 1, int_arg_regs.len());
+                }
+                ArgLoc::ByRef { .. } => {
+                    unreachable!("System V AMD64 never uses ByRef parameters")
                 }
             }
         }
@@ -1226,9 +909,9 @@ impl X86_64CodeGen {
             // arm: `long double _Complex` is COMPLEX_X87 (st(0)/st(1), below)
             // and `_Float128 _Complex` is MEMORY. Giving either an XMM form is
             // what emitted `movt %xmm0`.
-            let is_complex = insn.typ.is_some_and(|t| {
-                types.is_complex_float(t) && crate::arch::lir::complex_sse_regs(types, t) > 0
-            });
+            let is_complex = insn
+                .typ
+                .is_some_and(|t| types.is_complex_float(t) && complex_sse_regs(types, t) > 0);
             // `long double _Complex` is COMPLEX_X87: st(0) and st(1), never
             // XMM. It needs its own arm — `is_float` deliberately excludes
             // complex types, so it never reaches the FP path below. Asked of
@@ -1271,7 +954,7 @@ impl X86_64CodeGen {
                 // registers is what a gcc-compiled caller does not expect.
                 let base = self.address_of_pseudo(*src);
                 self.push_lir(X86Inst::MovFp {
-                    size: FpSize::for_sse_aggregate(ret_size),
+                    size: FpFormat::for_sse_aggregate(ret_size),
                     src: XmmOperand::Mem(MemAddr::BaseOffset { base, offset: 0 }),
                     dst: XmmOperand::Reg(XmmReg::Xmm0),
                 });
@@ -1308,7 +991,7 @@ impl X86_64CodeGen {
                                             } else {
                                                 XmmReg::Xmm1
                                             };
-                                            self.emit_fp_move(s, xmm, FpSize::Double);
+                                            self.emit_fp_move(s, xmm, FpFormat::Binary64);
                                             xmm_idx += 1;
                                         }
                                         _ => {
@@ -1357,19 +1040,19 @@ impl X86_64CodeGen {
                                 match src_loc {
                                     Loc::Stack(offset) => {
                                         self.push_lir(X86Inst::MovFp {
-                                            size: FpSize::Double,
+                                            size: FpFormat::Binary64,
                                             src: XmmOperand::Mem(self.stack_mem(offset)),
                                             dst: XmmOperand::Reg(XmmReg::Xmm0),
                                         });
                                         self.push_lir(X86Inst::MovFp {
-                                            size: FpSize::Double,
+                                            size: FpFormat::Binary64,
                                             src: XmmOperand::Mem(self.stack_mem(offset - 8)),
                                             dst: XmmOperand::Reg(XmmReg::Xmm1),
                                         });
                                     }
                                     Loc::Reg(r) => {
                                         self.push_lir(X86Inst::MovFp {
-                                            size: FpSize::Double,
+                                            size: FpFormat::Binary64,
                                             src: XmmOperand::Mem(MemAddr::BaseOffset {
                                                 base: r,
                                                 offset: 0,
@@ -1377,7 +1060,7 @@ impl X86_64CodeGen {
                                             dst: XmmOperand::Reg(XmmReg::Xmm0),
                                         });
                                         self.push_lir(X86Inst::MovFp {
-                                            size: FpSize::Double,
+                                            size: FpFormat::Binary64,
                                             src: XmmOperand::Mem(MemAddr::BaseOffset {
                                                 base: r,
                                                 offset: 8,
@@ -1393,7 +1076,7 @@ impl X86_64CodeGen {
                                 // own type answers `Double` whatever it holds,
                                 // which is two bytes too wide for a `_Float16`
                                 // and half as wide as a binary128 needs.
-                                let fp_size = FpSize::for_sse_aggregate(size_bits);
+                                let fp_size = FpFormat::for_sse_aggregate(size_bits);
                                 match src_loc {
                                     Loc::Stack(offset) => {
                                         self.push_lir(X86Inst::MovFp {
@@ -1461,7 +1144,7 @@ impl X86_64CodeGen {
                 // - double _Complex (16 bytes): real in XMM0, imag in XMM1
                 let (fp_size, imag_offset) =
                     complex_fp_info(types, &self.base.target, insn.typ.unwrap());
-                let is_float_complex = fp_size == FpSize::Single;
+                let is_float_complex = fp_size == FpFormat::Binary32;
 
                 match src_loc {
                     Loc::Stack(offset) => {
@@ -1473,7 +1156,7 @@ impl X86_64CodeGen {
                         if is_float_complex {
                             // Load entire 64-bit packed value into XMM0
                             self.push_lir(X86Inst::MovFp {
-                                size: FpSize::Double, // 64-bit movq
+                                size: FpFormat::Binary64, // 64-bit movq
                                 src: XmmOperand::Mem(MemAddr::BaseOffset {
                                     base: Reg::Rax,
                                     offset: 0,
@@ -1504,7 +1187,7 @@ impl X86_64CodeGen {
                         if is_float_complex {
                             // Load entire 64-bit packed value into XMM0
                             self.push_lir(X86Inst::MovFp {
-                                size: FpSize::Double, // 64-bit movq
+                                size: FpFormat::Binary64, // 64-bit movq
                                 src: XmmOperand::Mem(MemAddr::BaseOffset { base: r, offset: 0 }),
                                 dst: XmmOperand::Reg(XmmReg::Xmm0),
                             });
@@ -1562,7 +1245,7 @@ impl X86_64CodeGen {
                     let fp_fmt = self.fp_format(Some(fp_typ), fp_size, types);
                     self.emit_fp_move(*src, XmmReg::Xmm0, fp_fmt);
                 }
-            } else if ret_typ.is_some_and(|t| types.is_plain_int128(t)) {
+            } else if ret_typ.is_some_and(|t| types.kind(t) == TypeKind::Int128) {
                 // __int128 return: lo half → RAX, hi half → RDX
                 let loc = self.get_location(*src).clone();
                 self.push_lir(X86Inst::Mov {
@@ -1577,6 +1260,7 @@ impl X86_64CodeGen {
                 });
             } else {
                 self.emit_move(*src, Reg::Rax, ret_size);
+                self.extend_narrow_int_reg(Reg::Rax, ret_typ, types);
             }
         }
     }
@@ -1620,7 +1304,9 @@ impl X86_64CodeGen {
         if self.base.fn_shape.zero_regs.on {
             self.push_lir(X86Inst::ClearRegs { regs: Vec::new() });
         }
-        self.push_lir(X86Inst::Ret);
+        self.push_lir(X86Inst::Ret {
+            via: self.current_function_return,
+        });
         self.push_cfi(Directive::CfiRestoreState);
     }
 
@@ -1633,28 +1319,44 @@ impl X86_64CodeGen {
     /// the x87 stack, then `%rax`, `%rdx`, `%rcx`, `%rsi`, `%rdi`, `%xmm0`
     /// to `%xmm7`, `%r8` to `%r11` and `%xmm8` to `%xmm15`.
     fn fill_cleared_regs(&mut self, func: &Function, types: &TypeTable, first: usize) {
-        use crate::arch::lir::EmitAsm;
-        use crate::arch::x86_64::lir::ClearedReg;
+        use crate::arch::x86_64::lir::{ClearedReg, X86Reg};
         let zero = self.base.fn_shape.zero_regs;
         if !zero.on {
             return;
         }
-        // What the function's code names, read off its assembly.
+        // Collect registers touched by the function's typed LIR instructions
+        // (including implicit operands like %rdx on cqto/idivq), plus any
+        // registers named in raw inline-asm text or declared as asm clobbers.
+        let mut used_gp: HashSet<Reg> = HashSet::new();
+        let mut used_xmm: HashSet<XmmReg> = HashSet::new();
+        let mut x87_used = false;
         let mut named: HashSet<String> = HashSet::new();
-        let mut text = String::new();
         for inst in &self.base.lir_buffer[first..] {
-            if !matches!(inst, X86Inst::ClearRegs { .. }) {
-                inst.emit(&self.base.target, &mut text);
+            match inst {
+                X86Inst::ClearRegs { .. } => continue,
+                X86Inst::Directive(Directive::Raw(text) | Directive::Verbatim(text)) => {
+                    let mut rest = text.as_str();
+                    while let Some(at) = rest.find('%') {
+                        rest = &rest[at + 1..];
+                        let end = rest
+                            .find(|c: char| !c.is_ascii_alphanumeric())
+                            .unwrap_or(rest.len());
+                        named.insert(rest[..end].to_string());
+                        rest = &rest[end..];
+                    }
+                }
+                _ => {
+                    inst.visit_regs(|reg, _| match reg {
+                        X86Reg::Gp(r) => {
+                            used_gp.insert(r);
+                        }
+                        X86Reg::Xmm(x) => {
+                            used_xmm.insert(x);
+                        }
+                        X86Reg::X87 => x87_used = true,
+                    });
+                }
             }
-        }
-        let mut rest = text.as_str();
-        while let Some(at) = rest.find('%') {
-            rest = &rest[at + 1..];
-            let end = rest
-                .find(|c: char| !c.is_ascii_alphanumeric())
-                .unwrap_or(rest.len());
-            named.insert(rest[..end].to_string());
-            rest = &rest[end..];
         }
         // And what its inline assembly clobbers, which no instruction c17
         // writes need name: the assembly may leave a value there all the
@@ -1672,6 +1374,9 @@ impl X86_64CodeGen {
             );
         }
         let gp_used = |r: Reg| {
+            if used_gp.contains(&r) {
+                return true;
+            }
             // `%al`'s high twin `%ah`, for the four registers that have one.
             let low = &r.name8()[1..];
             let high = (low.len() == 2).then(|| format!("{}h", &low[..1]));
@@ -1680,8 +1385,8 @@ impl X86_64CodeGen {
                 .any(|n| named.contains(&n[1..]))
                 || high.is_some_and(|h| named.contains(&h))
         };
-        let xmm_used = |x: XmmReg| named.contains(&x.name()[1..]);
-        let x87_used = named.iter().any(|n| n.starts_with("st"));
+        let xmm_used = |x: XmmReg| used_xmm.contains(&x) || named.contains(&x.name()[1..]);
+        let x87_used = x87_used || named.iter().any(|n| n.starts_with("st"));
 
         // The registers the return value comes back in.
         let abi = get_abi(&self.base.target);
@@ -1853,8 +1558,82 @@ impl X86_64CodeGen {
             target: intact.clone(),
         });
         self.push_lir(X86Inst::Call {
-            target: CallTarget::Direct(Symbol::global(crate::arch::stack_protect::FAIL_SYMBOL)),
+            target: Symbol::global(crate::arch::stack_protect::FAIL_SYMBOL),
         });
         self.push_lir(X86Inst::Directive(Directive::BlockLabel(intact)));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn frame_layout_regions_are_disjoint_across_frame_shapes() {
+        // 1. Plain frame with odd GP saves and locals.
+        let f = FrameLayout::of(3, 0, 24, 0, FrameBase::Rbp);
+        assert_eq!(f.gp_saves_padded, 32);
+        assert_eq!(f.locals_top_from_rbp, 32);
+        assert_eq!(f.pushed_bytes, 24);
+        assert_eq!(f.alloc_size, 40); // aligned_stack(64) - pushed(24)
+        assert_eq!(
+            f.slot_addr(8),
+            MemAddr::BaseOffset {
+                base: Reg::Rbp,
+                offset: -40
+            }
+        );
+
+        // 2. Win64 frame with 1 GP save + 2 XMM saves + 16B locals.
+        let w = FrameLayout::of(1, 2, 16, 0, FrameBase::Rbp);
+        assert_eq!(w.gp_saves_padded, 16);
+        assert_eq!(w.win64_xmm_area, 8 + 32);
+        assert_eq!(w.win64_xmm_slot(0), -32);
+        assert_eq!(w.win64_xmm_slot(1), -48);
+        assert_eq!(w.locals_top_from_rbp, 48);
+        // Locals sit strictly below the last Win64 XMM slot (-48).
+        assert_eq!(
+            w.slot_addr(16),
+            MemAddr::BaseOffset {
+                base: Reg::Rbp,
+                offset: -64
+            }
+        );
+
+        // 3. Over-aligned SysV variadic frame (`_Alignas(32)`): locals and the
+        //    176B variadic save area are disjoint and addressed via the base reg.
+        let va = FrameLayout::of(
+            1,
+            0,
+            64,
+            176,
+            FrameBase::Aligned {
+                reg: Reg::Rbx,
+                align: 32,
+            },
+        );
+        assert_eq!(va.alloc_size % 32, 0);
+        assert_eq!(va.va_area_slot, 64 + 176);
+        // Lowest local (slot 64) sits above top of variadic area (slot 65..=240).
+        let MemAddr::BaseOffset {
+            base: lb,
+            offset: loff,
+        } = va.slot_addr(64)
+        else {
+            panic!("expected BaseOffset");
+        };
+        let MemAddr::BaseOffset {
+            base: vb,
+            offset: voff,
+        } = va.slot_addr(va.va_area_slot - 168)
+        else {
+            panic!("expected BaseOffset");
+        };
+        assert_eq!(lb, Reg::Rbx);
+        assert_eq!(vb, Reg::Rbx);
+        assert!(
+            loff >= voff + 8,
+            "locals ({loff}) must not overlap VA area ({voff})"
+        );
     }
 }

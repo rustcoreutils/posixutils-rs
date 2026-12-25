@@ -13,25 +13,20 @@ use super::codegen::Aarch64CodeGen;
 use super::lir::{Aarch64Inst, GpOperand};
 use super::regalloc::{Loc, Reg};
 use crate::arch::codegen::UnaryOp;
-use crate::arch::lir::{CondCode, Directive, OperandSize};
+use crate::arch::lir::{CondCode, OperandSize};
 use crate::ir::{Instruction, Opcode, PseudoId};
 use crate::types::TypeTable;
 use crate::units::Bits;
 
 impl Aarch64CodeGen {
     pub(super) fn emit_binop(&mut self, insn: &Instruction, types: &TypeTable) {
-        let size = insn
-            .typ
-            .map_or(insn.size, |t| types.value_bits(t))
-            .max(Bits::new(32));
+        let size = insn.op_width(types);
 
-        // 128-bit shifts are still handled by the backend (mapping pass doesn't expand them)
-        if size == Bits::new(128) {
-            if matches!(insn.op, Opcode::Shl | Opcode::Lsr | Opcode::Asr) {
-                self.emit_int128_binop(insn);
-            }
-            return;
-        }
+        debug_assert!(
+            size != Bits::new(128),
+            "128-bit {:?} must be lowered by arch::mapping before instruction selection",
+            insn.op
+        );
 
         let op_size = OperandSize::from_bits(size);
         let (src1, src2) = match (insn.src.first(), insn.src.get(1)) {
@@ -48,25 +43,29 @@ impl Aarch64CodeGen {
             _ => Reg::X16,
         };
 
-        // Load first operand
-        self.emit_move(src1, work_reg, size);
+        // AArch64 is a three-address machine: read register operands in place
+        // instead of copying into `work_reg` / scratch first (ISEL-6).
+        let src1_reg = match self.get_location(src1) {
+            Loc::Reg(r) => r,
+            _ => {
+                self.emit_move(src1, Reg::X9, size);
+                Reg::X9
+            }
+        };
 
-        // Get second operand as GpOperand.
-        //
-        // Which immediates an instruction accepts depends on the instruction:
-        // `add`/`sub` take a 12-bit unsigned value, the logical operations take
-        // a *bitmask* immediate that cannot even represent 0, and a shift takes
-        // an amount below the operand width. One 0..=4095 test served all
-        // three, so `x & 0`, `x | 1000` and `x << 32` each emitted an operand
-        // the assembler rejects and the build failed.
-        //
-        // Anything not encodable goes to a register, which every form accepts.
-        // For the logical operations that is the legalizer's call, not this
-        // site's.
+        // Delegate add/sub/logical immediate encoding to `legalize` (ISEL-9);
+        // shifts require an immediate strictly below the operand width.
         let src2_loc = self.get_location(src2);
         let src2_operand = match &src2_loc {
             Loc::Reg(r) => GpOperand::Reg(*r),
-            Loc::Imm(v) if immediate_fits(insn.op, *v, size) => GpOperand::Imm(*v as i64),
+            Loc::Imm(v) if immediate_fits(insn.op, *v, size) => {
+                let imm = if size <= Bits::new(32) && matches!(insn.op, Opcode::Add | Opcode::Sub) {
+                    *v as i32 as i64
+                } else {
+                    *v as i64
+                };
+                GpOperand::Imm(imm)
+            }
             _ => {
                 self.emit_move(src2, Reg::X10, size);
                 GpOperand::Reg(Reg::X10)
@@ -77,49 +76,49 @@ impl Aarch64CodeGen {
         match insn.op {
             Opcode::Add => self.push_lir(Aarch64Inst::Add {
                 size: op_size,
-                src1: work_reg,
+                src1: src1_reg,
                 src2: src2_operand,
                 dst: work_reg,
             }),
             Opcode::Sub => self.push_lir(Aarch64Inst::Sub {
                 size: op_size,
-                src1: work_reg,
+                src1: src1_reg,
                 src2: src2_operand,
                 dst: work_reg,
             }),
             Opcode::And => self.push_lir(Aarch64Inst::And {
                 size: op_size,
-                src1: work_reg,
+                src1: src1_reg,
                 src2: src2_operand,
                 dst: work_reg,
             }),
             Opcode::Or => self.push_lir(Aarch64Inst::Orr {
                 size: op_size,
-                src1: work_reg,
+                src1: src1_reg,
                 src2: src2_operand,
                 dst: work_reg,
             }),
             Opcode::Xor => self.push_lir(Aarch64Inst::Eor {
                 size: op_size,
-                src1: work_reg,
+                src1: src1_reg,
                 src2: src2_operand,
                 dst: work_reg,
             }),
             Opcode::Shl => self.push_lir(Aarch64Inst::Lsl {
                 size: op_size,
-                src: work_reg,
+                src: src1_reg,
                 amount: src2_operand,
                 dst: work_reg,
             }),
             Opcode::Lsr => self.push_lir(Aarch64Inst::Lsr {
                 size: op_size,
-                src: work_reg,
+                src: src1_reg,
                 amount: src2_operand,
                 dst: work_reg,
             }),
             Opcode::Asr => self.push_lir(Aarch64Inst::Asr {
                 size: op_size,
-                src: work_reg,
+                src: src1_reg,
                 amount: src2_operand,
                 dst: work_reg,
             }),
@@ -132,10 +131,7 @@ impl Aarch64CodeGen {
     }
 
     pub(super) fn emit_unary_op(&mut self, insn: &Instruction, op: UnaryOp, types: &TypeTable) {
-        let size = insn
-            .typ
-            .map_or(insn.size, |t| types.value_bits(t))
-            .max(Bits::new(32));
+        let size = insn.op_width(types);
 
         let op_size = OperandSize::from_bits(size);
         let src = match insn.src.first() {
@@ -152,16 +148,22 @@ impl Aarch64CodeGen {
             _ => Reg::X16,
         };
 
-        self.emit_move(src, work_reg, size);
+        let src_reg = match self.get_location(src) {
+            Loc::Reg(r) => r,
+            _ => {
+                self.emit_move(src, Reg::X9, size);
+                Reg::X9
+            }
+        };
         self.push_lir(match op {
             UnaryOp::Neg => Aarch64Inst::Neg {
                 size: op_size,
-                src: work_reg,
+                src: src_reg,
                 dst: work_reg,
             },
             UnaryOp::Not => Aarch64Inst::Mvn {
                 size: op_size,
-                src: work_reg,
+                src: src_reg,
                 dst: work_reg,
             },
         });
@@ -172,10 +174,7 @@ impl Aarch64CodeGen {
     }
 
     pub(super) fn emit_mul(&mut self, insn: &Instruction, types: &TypeTable) {
-        let size = insn
-            .typ
-            .map_or(insn.size, |t| types.value_bits(t))
-            .max(Bits::new(32));
+        let size = insn.op_width(types);
 
         let op_size = OperandSize::from_bits(size);
         let (src1, src2) = match (insn.src.first(), insn.src.get(1)) {
@@ -192,13 +191,25 @@ impl Aarch64CodeGen {
             _ => Reg::X16,
         };
 
-        self.emit_move(src1, Reg::X10, size);
-        self.emit_move(src2, Reg::X11, size);
+        let src1_reg = match self.get_location(src1) {
+            Loc::Reg(r) => r,
+            _ => {
+                self.emit_move(src1, Reg::X10, size);
+                Reg::X10
+            }
+        };
+        let src2_reg = match self.get_location(src2) {
+            Loc::Reg(r) => r,
+            _ => {
+                self.emit_move(src2, Reg::X11, size);
+                Reg::X11
+            }
+        };
 
         self.push_lir(Aarch64Inst::Mul {
             size: op_size,
-            src1: Reg::X10,
-            src2: Reg::X11,
+            src1: src1_reg,
+            src2: src2_reg,
             dst: dst_reg,
         });
 
@@ -208,10 +219,7 @@ impl Aarch64CodeGen {
     }
 
     pub(super) fn emit_div(&mut self, insn: &Instruction, types: &TypeTable) {
-        let size = insn
-            .typ
-            .map_or(insn.size, |t| types.value_bits(t))
-            .max(Bits::new(32));
+        let size = insn.op_width(types);
 
         let op_size = OperandSize::from_bits(size);
         let (src1, src2) = match (insn.src.first(), insn.src.get(1)) {
@@ -223,41 +231,53 @@ impl Aarch64CodeGen {
             None => return,
         };
 
-        self.emit_move(src1, Reg::X10, size);
-        self.emit_move(src2, Reg::X11, size);
+        let src1_reg = match self.get_location(src1) {
+            Loc::Reg(r) => r,
+            _ => {
+                self.emit_move(src1, Reg::X10, size);
+                Reg::X10
+            }
+        };
+        let src2_reg = match self.get_location(src2) {
+            Loc::Reg(r) => r,
+            _ => {
+                self.emit_move(src2, Reg::X11, size);
+                Reg::X11
+            }
+        };
 
         let dst_loc = self.get_location(target);
         let dst_reg = match &dst_loc {
             Loc::Reg(r) => *r,
             _ => Reg::X16,
         };
+        let is_mod = matches!(insn.op, Opcode::ModS | Opcode::ModU);
+        // For modulo, keep quotient in scratch X16 so `msub` still reads
+        // `src1_reg` and `src2_reg` untouched.
+        let quot_reg = if is_mod { Reg::X16 } else { dst_reg };
 
-        // Division instruction
         match insn.op {
             Opcode::DivS | Opcode::ModS => self.push_lir(Aarch64Inst::Sdiv {
                 size: op_size,
-                src1: Reg::X10,
-                src2: Reg::X11,
-                dst: dst_reg,
+                src1: src1_reg,
+                src2: src2_reg,
+                dst: quot_reg,
             }),
             Opcode::DivU | Opcode::ModU => self.push_lir(Aarch64Inst::Udiv {
                 size: op_size,
-                src1: Reg::X10,
-                src2: Reg::X11,
-                dst: dst_reg,
+                src1: src1_reg,
+                src2: src2_reg,
+                dst: quot_reg,
             }),
             _ => return,
         }
 
-        // For modulo, compute remainder: r = n - (n / d) * d
-        // Using msub: msub Rd, Rm, Rn, Ra -> Rd = Ra - Rm * Rn
-        if matches!(insn.op, Opcode::ModS | Opcode::ModU) {
-            // dst_reg now has quotient, compute: src1 - quotient * src2
+        if is_mod {
             self.push_lir(Aarch64Inst::Msub {
                 size: op_size,
-                mul1: dst_reg,
-                mul2: Reg::X11,
-                sub: Reg::X10,
+                mul1: quot_reg,
+                mul2: src2_reg,
+                sub: src1_reg,
                 dst: dst_reg,
             });
         }
@@ -267,29 +287,45 @@ impl Aarch64CodeGen {
         }
     }
 
-    pub(super) fn emit_compare(&mut self, insn: &Instruction, types: &TypeTable) {
+    /// Emit only the comparison (`cmp`) for an integer compare instruction,
+    /// leaving flags set and returning its `CondCode`. Shared by
+    /// [`Self::emit_compare`] and fused compare+`Cbr` lowering (ISEL-6).
+    pub(super) fn emit_compare_flags(
+        &mut self,
+        insn: &Instruction,
+        types: &TypeTable,
+    ) -> Option<CondCode> {
+        let cond = match insn.op {
+            Opcode::SetEq => CondCode::Eq,
+            Opcode::SetNe => CondCode::Ne,
+            Opcode::SetLt => CondCode::Slt,
+            Opcode::SetLe => CondCode::Sle,
+            Opcode::SetGt => CondCode::Sgt,
+            Opcode::SetGe => CondCode::Sge,
+            Opcode::SetB => CondCode::Ult,
+            Opcode::SetBe => CondCode::Ule,
+            Opcode::SetA => CondCode::Ugt,
+            Opcode::SetAe => CondCode::Uge,
+            _ => return None,
+        };
         // Compared at the operands' width; the result is an `int`.
         let raw_size = insn
             .operand_type()
             .map_or(insn.operand_width(), |t| types.value_bits(t));
         let size = raw_size.max(Bits::new(32));
-
         let op_size = OperandSize::from_bits(size);
         let (src1, src2) = match (insn.src.first(), insn.src.get(1)) {
             (Some(&s1), Some(&s2)) => (s1, s2),
-            _ => return,
-        };
-        let target = match insn.target {
-            Some(t) => t,
-            None => return,
+            _ => return None,
         };
 
+        let is_narrow = raw_size < Bits::new(32) && raw_size.get() != 0;
         let narrow_signed = matches!(
             insn.op,
             Opcode::SetLt | Opcode::SetLe | Opcode::SetGt | Opcode::SetGe
         );
         let extend_narrow = |cg: &mut Self, reg: Reg| {
-            if raw_size >= Bits::new(32) || raw_size.get() == 0 {
+            if !is_narrow {
                 return;
             }
             cg.push_lir(match (raw_size.get(), narrow_signed) {
@@ -308,20 +344,34 @@ impl Aarch64CodeGen {
             });
         };
 
-        self.emit_move(src1, Reg::X10, raw_size);
-        extend_narrow(self, Reg::X10);
+        let src1_reg = match self.get_location(src1) {
+            Loc::Reg(r) if !is_narrow => r,
+            _ => {
+                self.emit_move(src1, Reg::X10, raw_size);
+                extend_narrow(self, Reg::X10);
+                Reg::X10
+            }
+        };
 
-        // Try to use immediate for comparison if possible. For narrow operands,
-        // extend non-zero immediates through X11 so upper bits agree with X10
-        // (A64-1).
+        // Delegate 32/64-bit immediates directly to `legalize` (which handles
+        // 12-bit, shifted, negative `cmn`, and X15 materialization). For
+        // narrow operands, extend non-zero immediates through X11 so upper
+        // bits agree with X10.
         let src2_loc = self.get_location(src2);
         let src2_operand = match &src2_loc {
+            Loc::Reg(r) if !is_narrow => GpOperand::Reg(*r),
+            Loc::Imm(v) if !is_narrow => {
+                let imm = if size <= Bits::new(32) {
+                    *v as i32 as i64
+                } else {
+                    *v as i64
+                };
+                GpOperand::Imm(imm)
+            }
             Loc::Imm(v)
                 if *v >= 0
                     && *v <= 4095
-                    && (raw_size >= Bits::new(32)
-                        || *v == 0
-                        || (!narrow_signed && *v < (1i128 << raw_size.get()))) =>
+                    && (*v == 0 || (!narrow_signed && *v < (1i128 << raw_size.get()))) =>
             {
                 GpOperand::Imm(*v as i64)
             }
@@ -334,29 +384,24 @@ impl Aarch64CodeGen {
 
         self.push_lir(Aarch64Inst::Cmp {
             size: op_size,
-            src1: Reg::X10,
+            src1: src1_reg,
             src2: src2_operand,
         });
+        Some(cond)
+    }
+
+    pub(super) fn emit_compare(&mut self, insn: &Instruction, types: &TypeTable) {
+        let Some(target) = insn.target else {
+            return;
+        };
+        let Some(cond) = self.emit_compare_flags(insn, types) else {
+            return;
+        };
 
         let dst_loc = self.get_location(target);
         let dst_reg = match &dst_loc {
             Loc::Reg(r) => *r,
             _ => Reg::X16,
-        };
-
-        // Use cset to set register based on condition
-        let cond = match insn.op {
-            Opcode::SetEq => CondCode::Eq,
-            Opcode::SetNe => CondCode::Ne,
-            Opcode::SetLt => CondCode::Slt,
-            Opcode::SetLe => CondCode::Sle,
-            Opcode::SetGt => CondCode::Sgt,
-            Opcode::SetGe => CondCode::Sge,
-            Opcode::SetB => CondCode::Ult,  // unsigned less than (lo)
-            Opcode::SetBe => CondCode::Ule, // unsigned less than or equal
-            Opcode::SetA => CondCode::Ugt,  // unsigned greater than
-            Opcode::SetAe => CondCode::Uge, // unsigned greater than or equal (hs)
-            _ => return,
         };
 
         self.push_lir(Aarch64Inst::Cset { cond, dst: dst_reg });
@@ -583,347 +628,6 @@ impl Aarch64CodeGen {
         }
     }
 
-    /// Emit 128-bit shift operation (shl, lsr, asr)
-    fn emit_int128_binop(&mut self, insn: &Instruction) {
-        let (src1, src2) = match (insn.src.first(), insn.src.get(1)) {
-            (Some(&s1), Some(&s2)) => (s1, s2),
-            _ => return,
-        };
-        let target = match insn.target {
-            Some(t) => t,
-            None => return,
-        };
-
-        // Load src1 as 128-bit: X9=lo1, X10=hi1
-        self.load_int128(src1, Reg::X9, Reg::X10);
-
-        // Shift amount is a regular small integer, not int128.
-        self.emit_move(src2, Reg::X11, Bits::new(64));
-
-        match insn.op {
-            Opcode::Shl => self.emit_int128_shl(),
-            Opcode::Lsr => self.emit_int128_lsr(),
-            Opcode::Asr => self.emit_int128_asr(),
-            _ => return,
-        }
-
-        self.store_int128(Reg::X9, Reg::X10, target);
-    }
-
-    /// Emit 128-bit left shift. Inputs: X9=lo, X10=hi, X11=shift amount.
-    /// Uses X16, X17 as scratch. Results in X9=lo, X10=hi.
-    fn emit_int128_shl(&mut self) {
-        let label_zero = self.next_unique_label("i128");
-        let label_ge64 = self.next_unique_label("i128");
-        let label_done = self.next_unique_label("i128");
-
-        // If shift amount is 0, skip entirely (result = input unchanged)
-        self.push_lir(Aarch64Inst::Cmp {
-            size: OperandSize::B64,
-            src1: Reg::X11,
-            src2: GpOperand::Imm(0),
-        });
-        self.push_lir(Aarch64Inst::BCond {
-            cond: CondCode::Eq,
-            target: label_zero.clone(),
-        });
-
-        // Compare shift amount with 64
-        self.push_lir(Aarch64Inst::Cmp {
-            size: OperandSize::B64,
-            src1: Reg::X11,
-            src2: GpOperand::Imm(64),
-        });
-        self.push_lir(Aarch64Inst::BCond {
-            cond: CondCode::Uge,
-            target: label_ge64.clone(),
-        });
-
-        // shift < 64 path:
-        // X17 = hi << shift
-        self.push_lir(Aarch64Inst::Lsl {
-            size: OperandSize::B64,
-            src: Reg::X10,
-            amount: GpOperand::Reg(Reg::X11),
-            dst: Reg::X17,
-        });
-        // X16 = 64 - shift
-        self.push_lir(Aarch64Inst::Mov {
-            size: OperandSize::B64,
-            src: GpOperand::Imm(64),
-            dst: Reg::X16,
-        });
-        self.push_lir(Aarch64Inst::Sub {
-            size: OperandSize::B64,
-            src1: Reg::X16,
-            src2: GpOperand::Reg(Reg::X11),
-            dst: Reg::X16,
-        });
-        // X16 = lo >> (64 - shift)
-        self.push_lir(Aarch64Inst::Lsr {
-            size: OperandSize::B64,
-            src: Reg::X9,
-            amount: GpOperand::Reg(Reg::X16),
-            dst: Reg::X16,
-        });
-        // X10 = X17 | X16 (hi result)
-        self.push_lir(Aarch64Inst::Orr {
-            size: OperandSize::B64,
-            src1: Reg::X17,
-            src2: GpOperand::Reg(Reg::X16),
-            dst: Reg::X10,
-        });
-        // X9 = lo << shift
-        self.push_lir(Aarch64Inst::Lsl {
-            size: OperandSize::B64,
-            src: Reg::X9,
-            amount: GpOperand::Reg(Reg::X11),
-            dst: Reg::X9,
-        });
-        self.push_lir(Aarch64Inst::B {
-            target: label_done.clone(),
-        });
-
-        // shift >= 64 path:
-        self.push_lir(Aarch64Inst::Directive(Directive::BlockLabel(label_ge64)));
-        // X16 = shift - 64
-        self.push_lir(Aarch64Inst::Sub {
-            size: OperandSize::B64,
-            src1: Reg::X11,
-            src2: GpOperand::Imm(64),
-            dst: Reg::X16,
-        });
-        // X10 = lo << (shift - 64)
-        self.push_lir(Aarch64Inst::Lsl {
-            size: OperandSize::B64,
-            src: Reg::X9,
-            amount: GpOperand::Reg(Reg::X16),
-            dst: Reg::X10,
-        });
-        // X9 = 0
-        self.push_lir(Aarch64Inst::Mov {
-            size: OperandSize::B64,
-            src: GpOperand::Reg(Reg::Xzr),
-            dst: Reg::X9,
-        });
-        self.push_lir(Aarch64Inst::B {
-            target: label_done.clone(),
-        });
-
-        // shift == 0: result is input unchanged (already in X9:X10)
-        self.push_lir(Aarch64Inst::Directive(Directive::BlockLabel(label_zero)));
-
-        // done:
-        self.push_lir(Aarch64Inst::Directive(Directive::BlockLabel(label_done)));
-    }
-
-    /// Emit 128-bit logical right shift. Inputs: X9=lo, X10=hi, X11=shift amount.
-    fn emit_int128_lsr(&mut self) {
-        let label_zero = self.next_unique_label("i128");
-        let label_ge64 = self.next_unique_label("i128");
-        let label_done = self.next_unique_label("i128");
-
-        // If shift amount is 0, skip entirely (result = input unchanged)
-        self.push_lir(Aarch64Inst::Cmp {
-            size: OperandSize::B64,
-            src1: Reg::X11,
-            src2: GpOperand::Imm(0),
-        });
-        self.push_lir(Aarch64Inst::BCond {
-            cond: CondCode::Eq,
-            target: label_zero.clone(),
-        });
-
-        self.push_lir(Aarch64Inst::Cmp {
-            size: OperandSize::B64,
-            src1: Reg::X11,
-            src2: GpOperand::Imm(64),
-        });
-        self.push_lir(Aarch64Inst::BCond {
-            cond: CondCode::Uge,
-            target: label_ge64.clone(),
-        });
-
-        // shift < 64:
-        // X17 = lo >> shift
-        self.push_lir(Aarch64Inst::Lsr {
-            size: OperandSize::B64,
-            src: Reg::X9,
-            amount: GpOperand::Reg(Reg::X11),
-            dst: Reg::X17,
-        });
-        // X16 = 64 - shift
-        self.push_lir(Aarch64Inst::Mov {
-            size: OperandSize::B64,
-            src: GpOperand::Imm(64),
-            dst: Reg::X16,
-        });
-        self.push_lir(Aarch64Inst::Sub {
-            size: OperandSize::B64,
-            src1: Reg::X16,
-            src2: GpOperand::Reg(Reg::X11),
-            dst: Reg::X16,
-        });
-        // X16 = hi << (64 - shift)
-        self.push_lir(Aarch64Inst::Lsl {
-            size: OperandSize::B64,
-            src: Reg::X10,
-            amount: GpOperand::Reg(Reg::X16),
-            dst: Reg::X16,
-        });
-        // X9 = X17 | X16 (lo result)
-        self.push_lir(Aarch64Inst::Orr {
-            size: OperandSize::B64,
-            src1: Reg::X17,
-            src2: GpOperand::Reg(Reg::X16),
-            dst: Reg::X9,
-        });
-        // X10 = hi >> shift
-        self.push_lir(Aarch64Inst::Lsr {
-            size: OperandSize::B64,
-            src: Reg::X10,
-            amount: GpOperand::Reg(Reg::X11),
-            dst: Reg::X10,
-        });
-        self.push_lir(Aarch64Inst::B {
-            target: label_done.clone(),
-        });
-
-        // shift >= 64:
-        self.push_lir(Aarch64Inst::Directive(Directive::BlockLabel(label_ge64)));
-        self.push_lir(Aarch64Inst::Sub {
-            size: OperandSize::B64,
-            src1: Reg::X11,
-            src2: GpOperand::Imm(64),
-            dst: Reg::X16,
-        });
-        // X9 = hi >> (shift - 64)
-        self.push_lir(Aarch64Inst::Lsr {
-            size: OperandSize::B64,
-            src: Reg::X10,
-            amount: GpOperand::Reg(Reg::X16),
-            dst: Reg::X9,
-        });
-        // X10 = 0
-        self.push_lir(Aarch64Inst::Mov {
-            size: OperandSize::B64,
-            src: GpOperand::Reg(Reg::Xzr),
-            dst: Reg::X10,
-        });
-        self.push_lir(Aarch64Inst::B {
-            target: label_done.clone(),
-        });
-
-        // shift == 0: result is input unchanged (already in X9:X10)
-        self.push_lir(Aarch64Inst::Directive(Directive::BlockLabel(label_zero)));
-
-        self.push_lir(Aarch64Inst::Directive(Directive::BlockLabel(label_done)));
-    }
-
-    /// Emit 128-bit arithmetic right shift. Inputs: X9=lo, X10=hi, X11=shift amount.
-    fn emit_int128_asr(&mut self) {
-        let label_zero = self.next_unique_label("i128");
-        let label_ge64 = self.next_unique_label("i128");
-        let label_done = self.next_unique_label("i128");
-
-        // If shift amount is 0, skip entirely (result = input unchanged)
-        self.push_lir(Aarch64Inst::Cmp {
-            size: OperandSize::B64,
-            src1: Reg::X11,
-            src2: GpOperand::Imm(0),
-        });
-        self.push_lir(Aarch64Inst::BCond {
-            cond: CondCode::Eq,
-            target: label_zero.clone(),
-        });
-
-        self.push_lir(Aarch64Inst::Cmp {
-            size: OperandSize::B64,
-            src1: Reg::X11,
-            src2: GpOperand::Imm(64),
-        });
-        self.push_lir(Aarch64Inst::BCond {
-            cond: CondCode::Uge,
-            target: label_ge64.clone(),
-        });
-
-        // shift < 64:
-        // X17 = lo >> shift (logical)
-        self.push_lir(Aarch64Inst::Lsr {
-            size: OperandSize::B64,
-            src: Reg::X9,
-            amount: GpOperand::Reg(Reg::X11),
-            dst: Reg::X17,
-        });
-        // X16 = 64 - shift
-        self.push_lir(Aarch64Inst::Mov {
-            size: OperandSize::B64,
-            src: GpOperand::Imm(64),
-            dst: Reg::X16,
-        });
-        self.push_lir(Aarch64Inst::Sub {
-            size: OperandSize::B64,
-            src1: Reg::X16,
-            src2: GpOperand::Reg(Reg::X11),
-            dst: Reg::X16,
-        });
-        // X16 = hi << (64 - shift)
-        self.push_lir(Aarch64Inst::Lsl {
-            size: OperandSize::B64,
-            src: Reg::X10,
-            amount: GpOperand::Reg(Reg::X16),
-            dst: Reg::X16,
-        });
-        // X9 = X17 | X16 (lo result)
-        self.push_lir(Aarch64Inst::Orr {
-            size: OperandSize::B64,
-            src1: Reg::X17,
-            src2: GpOperand::Reg(Reg::X16),
-            dst: Reg::X9,
-        });
-        // X10 = hi >> shift (arithmetic)
-        self.push_lir(Aarch64Inst::Asr {
-            size: OperandSize::B64,
-            src: Reg::X10,
-            amount: GpOperand::Reg(Reg::X11),
-            dst: Reg::X10,
-        });
-        self.push_lir(Aarch64Inst::B {
-            target: label_done.clone(),
-        });
-
-        // shift >= 64:
-        self.push_lir(Aarch64Inst::Directive(Directive::BlockLabel(label_ge64)));
-        self.push_lir(Aarch64Inst::Sub {
-            size: OperandSize::B64,
-            src1: Reg::X11,
-            src2: GpOperand::Imm(64),
-            dst: Reg::X16,
-        });
-        // X9 = hi >> (shift - 64) (arithmetic)
-        self.push_lir(Aarch64Inst::Asr {
-            size: OperandSize::B64,
-            src: Reg::X10,
-            amount: GpOperand::Reg(Reg::X16),
-            dst: Reg::X9,
-        });
-        // X10 = hi >> 63 (sign extension)
-        self.push_lir(Aarch64Inst::Asr {
-            size: OperandSize::B64,
-            src: Reg::X10,
-            amount: GpOperand::Imm(63),
-            dst: Reg::X10,
-        });
-        self.push_lir(Aarch64Inst::B {
-            target: label_done.clone(),
-        });
-
-        // shift == 0: result is input unchanged (already in X9:X10)
-        self.push_lir(Aarch64Inst::Directive(Directive::BlockLabel(label_zero)));
-
-        self.push_lir(Aarch64Inst::Directive(Directive::BlockLabel(label_done)));
-    }
-
     /// Emit truncation from 128-bit to a smaller type
     fn emit_int128_trunc(&mut self, insn: &Instruction) {
         let src = match insn.src.first() {
@@ -1047,80 +751,6 @@ impl Aarch64CodeGen {
         self.store_int128(Reg::X9, Reg::X10, target);
     }
 
-    /// AddC/AdcC: 64-bit add with carry.
-    /// AddC (with_carry=false): adds (sets flags)
-    /// AdcC (with_carry=true): adc (add with carry in)
-    pub(super) fn emit_addc(&mut self, insn: &Instruction, with_carry: bool) {
-        let target = insn.target.expect("AddC/AdcC must have target");
-        let src1 = insn.src[0];
-        let src2 = insn.src[1];
-        let dst_loc = self.get_location(target);
-        let dst_reg = match &dst_loc {
-            Loc::Reg(r) => *r,
-            _ => Reg::X16,
-        };
-
-        self.emit_move(src1, dst_reg, Bits::new(64));
-        self.emit_move(src2, Reg::X10, Bits::new(64));
-
-        if with_carry {
-            self.push_lir(Aarch64Inst::Adc {
-                size: OperandSize::B64,
-                src1: dst_reg,
-                src2: Reg::X10,
-                dst: dst_reg,
-            });
-        } else {
-            self.push_lir(Aarch64Inst::Adds {
-                size: OperandSize::B64,
-                src1: dst_reg,
-                src2: GpOperand::Reg(Reg::X10),
-                dst: dst_reg,
-            });
-        }
-
-        if !matches!(&dst_loc, Loc::Reg(r) if *r == dst_reg) {
-            self.emit_move_to_loc(dst_reg, &dst_loc, Bits::new(64));
-        }
-    }
-
-    /// SubC/SbcC: 64-bit sub with borrow.
-    /// SubC (with_borrow=false): subs (sets flags)
-    /// SbcC (with_borrow=true): sbc (sub with borrow in)
-    pub(super) fn emit_subc(&mut self, insn: &Instruction, with_borrow: bool) {
-        let target = insn.target.expect("SubC/SbcC must have target");
-        let src1 = insn.src[0];
-        let src2 = insn.src[1];
-        let dst_loc = self.get_location(target);
-        let dst_reg = match &dst_loc {
-            Loc::Reg(r) => *r,
-            _ => Reg::X16,
-        };
-
-        self.emit_move(src1, dst_reg, Bits::new(64));
-        self.emit_move(src2, Reg::X10, Bits::new(64));
-
-        if with_borrow {
-            self.push_lir(Aarch64Inst::Sbc {
-                size: OperandSize::B64,
-                src1: dst_reg,
-                src2: Reg::X10,
-                dst: dst_reg,
-            });
-        } else {
-            self.push_lir(Aarch64Inst::Subs {
-                size: OperandSize::B64,
-                src1: dst_reg,
-                src2: GpOperand::Reg(Reg::X10),
-                dst: dst_reg,
-            });
-        }
-
-        if !matches!(&dst_loc, Loc::Reg(r) if *r == dst_reg) {
-            self.emit_move_to_loc(dst_reg, &dst_loc, Bits::new(64));
-        }
-    }
-
     /// UMulHi: upper 64 bits of 64×64 unsigned multiply.
     pub(super) fn emit_umulhi(&mut self, insn: &Instruction) {
         let target = insn.target.expect("UMulHi must have target");
@@ -1132,12 +762,24 @@ impl Aarch64CodeGen {
             _ => Reg::X16,
         };
 
-        self.emit_move(src1, Reg::X9, Bits::new(64));
-        self.emit_move(src2, Reg::X10, Bits::new(64));
+        let src1_reg = match self.get_location(src1) {
+            Loc::Reg(r) => r,
+            _ => {
+                self.emit_move(src1, Reg::X9, Bits::new(64));
+                Reg::X9
+            }
+        };
+        let src2_reg = match self.get_location(src2) {
+            Loc::Reg(r) => r,
+            _ => {
+                self.emit_move(src2, Reg::X10, Bits::new(64));
+                Reg::X10
+            }
+        };
 
         self.push_lir(Aarch64Inst::Umulh {
-            src1: Reg::X9,
-            src2: Reg::X10,
+            src1: src1_reg,
+            src2: src2_reg,
             dst: dst_reg,
         });
 
@@ -1150,18 +792,14 @@ impl Aarch64CodeGen {
 /// Whether `value` can be handed to `op` at `size` bits as an immediate,
 /// rather than having to be moved into a register first.
 ///
-/// Each family has its own encoding and they are not interchangeable:
-///
-/// - `add` / `sub` take a 12-bit unsigned value (a shifted-by-12 form also
-///   exists; not used here).
-/// - `and` / `orr` / `eor` take a *bitmask immediate*, but any value may be
-///   written: `legalize.rs` keeps an encodable one and puts any other in a
-///   register, which is the one place that rule lives.
-/// - `lsl` / `lsr` / `asr` take a shift amount below the operand width.
+/// - `add` / `sub` / `and` / `orr` / `eor`: any 64-bit value may be passed;
+///   `legalize.rs` keeps encodable forms (12-bit, shifted-by-12, negated,
+///   24-bit split, or bitmask immediate) and materializes the rest via X15
+///   (ISEL-9).
+/// - `lsl` / `lsr` / `asr` take a shift amount strictly below the operand width.
 fn immediate_fits(op: Opcode, value: i128, size: Bits) -> bool {
     match op {
-        Opcode::Add | Opcode::Sub => (0..=4095).contains(&value),
-        Opcode::And | Opcode::Or | Opcode::Xor => {
+        Opcode::Add | Opcode::Sub | Opcode::And | Opcode::Or | Opcode::Xor => {
             i64::try_from(value).is_ok() || u64::try_from(value).is_ok()
         }
         Opcode::Shl | Opcode::Lsr | Opcode::Asr => {
@@ -1177,17 +815,12 @@ fn immediate_fits(op: Opcode, value: i128, size: Bits) -> bool {
 mod immediate_tests {
     use super::*;
 
-    /// Each family has its own encoding, so one 0..=4095 test cannot serve
-    /// all three: `x & 0`, `x | 1000` and `x << 32` all name operands the
-    /// assembler rejects.
     #[test]
     fn each_opcode_family_has_its_own_immediate_range() {
-        // add/sub: 12-bit unsigned.
+        // add/sub and logical: any 64-bit value; the legalizer decides encoding.
         assert!(immediate_fits(Opcode::Add, 4095, Bits::new(32)));
-        assert!(!immediate_fits(Opcode::Add, 4096, Bits::new(32)));
-        assert!(!immediate_fits(Opcode::Sub, -1, Bits::new(32)));
-
-        // logical: any value; the legalizer decides whether it encodes.
+        assert!(immediate_fits(Opcode::Add, 4096, Bits::new(32)));
+        assert!(immediate_fits(Opcode::Sub, -1, Bits::new(32)));
         assert!(immediate_fits(Opcode::And, 4095, Bits::new(32)));
         assert!(immediate_fits(Opcode::And, 1000, Bits::new(32)));
         assert!(immediate_fits(Opcode::Or, 0, Bits::new(32)));

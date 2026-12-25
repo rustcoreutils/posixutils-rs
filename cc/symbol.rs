@@ -13,7 +13,7 @@
 use crate::arch::asm_constraints::PinnedGp;
 use crate::diag::Position;
 use crate::strings::StringId;
-use crate::types::TypeId;
+use crate::types::{StorageClass, TypeId};
 use std::collections::HashMap;
 
 const DEFAULT_SYMBOL_MAP_CAPACITY: usize = 16384;
@@ -156,6 +156,13 @@ pub struct Symbol {
     /// The linkage this declaration gave the identifier.
     pub linkage: Linkage,
 
+    /// Whether this symbol was declared with `__attribute__((weak))`.
+    pub is_weak: bool,
+
+    /// Storage-class specifiers of this symbol's declaration (`extern`,
+    /// `static`, `register`, `_Thread_local`, etc.).
+    pub storage_class: StorageClass,
+
     /// The declaration a note about this symbol points back at.
     pub declared: DeclaredAt,
 }
@@ -210,6 +217,8 @@ impl Symbol {
             has_extern_decl: false,
             has_non_inline_decl: false,
             linkage: Linkage::None,
+            is_weak: false,
+            storage_class: StorageClass::empty(),
             declared: DeclaredAt::default(),
         }
     }
@@ -230,6 +239,8 @@ impl Symbol {
             has_extern_decl: false,
             has_non_inline_decl: false,
             linkage: Linkage::None,
+            is_weak: false,
+            storage_class: StorageClass::empty(),
             declared: DeclaredAt::default(),
         }
     }
@@ -250,6 +261,8 @@ impl Symbol {
             has_extern_decl: false,
             has_non_inline_decl: false,
             linkage: Linkage::None,
+            is_weak: false,
+            storage_class: StorageClass::empty(),
             declared: DeclaredAt::default(),
         }
     }
@@ -271,6 +284,8 @@ impl Symbol {
             has_extern_decl: false,
             has_non_inline_decl: false,
             linkage: Linkage::None,
+            is_weak: false,
+            storage_class: StorageClass::empty(),
             declared: DeclaredAt::default(),
         }
     }
@@ -292,6 +307,8 @@ impl Symbol {
             has_extern_decl: false,
             has_non_inline_decl: false,
             linkage: Linkage::None,
+            is_weak: false,
+            storage_class: StorageClass::empty(),
             declared: DeclaredAt::default(),
         }
     }
@@ -312,6 +329,8 @@ impl Symbol {
             has_extern_decl: false,
             has_non_inline_decl: false,
             linkage: Linkage::None,
+            is_weak: false,
+            storage_class: StorageClass::empty(),
             declared: DeclaredAt::default(),
         }
     }
@@ -325,6 +344,11 @@ impl Symbol {
     /// Record the linkage the declaration gave the identifier.
     pub fn with_linkage(mut self, linkage: Linkage) -> Self {
         self.linkage = linkage;
+        self
+    }
+
+    pub fn with_storage_class(mut self, storage_class: StorageClass) -> Self {
+        self.storage_class = storage_class;
         self
     }
 
@@ -536,6 +560,12 @@ impl SymbolTable {
 
     pub fn get(&self, id: SymbolId) -> &Symbol {
         &self.symbols[id.0 as usize]
+    }
+
+    /// All symbols interned in this table (used by the linearizer to collect
+    /// `__asm__("label")` verbatim symbol names).
+    pub fn all_symbols(&self) -> &[Symbol] {
+        &self.symbols
     }
 
     pub fn get_mut(&mut self, id: SymbolId) -> &mut Symbol {

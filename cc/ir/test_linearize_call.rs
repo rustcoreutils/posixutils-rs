@@ -294,17 +294,17 @@ fn test_library_callee_honours_asm_label() {
         .filter(|i| matches!(i.op, Opcode::Memcpy | Opcode::Memset | Opcode::Memmove))
         .map(|i| (i.op, i.library_callee()))
         .collect();
-    let my_memcpy = crate::arch::lir::verbatim("my_memcpy");
-    let my_memset = crate::arch::lir::verbatim("my_memset");
     assert_eq!(
         callees,
         vec![
-            (Opcode::Memcpy, my_memcpy.as_str()),
-            (Opcode::Memset, my_memset.as_str()),
+            (Opcode::Memcpy, "my_memcpy"),
+            (Opcode::Memset, "my_memset"),
             (Opcode::Memmove, "memmove"),
-            (Opcode::Memcpy, my_memcpy.as_str()),
+            (Opcode::Memcpy, "my_memcpy"),
         ]
     );
+    assert!(module.verbatim_symbols.contains("my_memcpy"));
+    assert!(module.verbatim_symbols.contains("my_memset"));
 }
 
 /// A complex `*` calls `__mul?c3` by the ABI's classification of the complex
@@ -378,8 +378,8 @@ fn test_known_call_keeps_its_tag_under_an_asm_label() {
             .unwrap_or_else(|| panic!("{name}: no call"))
     };
     let f = call_in("f");
-    let label = crate::arch::lir::verbatim("my_strstr");
-    assert_eq!(f.extra().func_name.as_deref(), Some(label.as_str()));
+    assert_eq!(f.extra().func_name.as_deref(), Some("my_strstr"));
+    assert!(module.verbatim_symbols.contains("my_strstr"));
     assert_eq!(f.extra().known, Some(crate::parse::ast::LibFn::Strstr));
     assert_eq!(call_in("g").extra().known, None);
 }
@@ -494,12 +494,12 @@ fn call_through_a_labelled_alias_reaches_the_library() {
                w(int a, ...) { return w_alias(a, __builtin_va_arg_pack()); }\n\
                int main(void) { return w(1, 2); }\n";
     let module = linearize_source(src, &x86());
-    let label = crate::arch::lir::verbatim("lib");
-    let wrapper = func(&module, &label);
+    let wrapper = func(&module, "lib");
+    assert!(module.verbatim_symbols.contains("lib"));
     let in_main = calls(func(&module, "main"));
     assert_eq!(in_main.len(), 1);
     assert_eq!(in_main[0].extra().callee_binding, CalleeBinding::Declared);
-    assert_eq!(in_main[0].local_callee(), Some(label.as_str()));
+    assert_eq!(in_main[0].local_callee(), Some("lib"));
     let in_wrapper = calls(wrapper);
     assert_eq!(in_wrapper.len(), 1);
     assert_eq!(in_wrapper[0].extra().callee_binding, CalleeBinding::Library);

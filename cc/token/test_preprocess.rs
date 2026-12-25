@@ -1185,14 +1185,15 @@ fn test_pragma_operator_multiple() {
 
 // Include guard detection tests
 
-/// Tokenize a header and ask whether it is exactly one guarded group.
-///
-/// The scan reads tokens rather than raw bytes, so comments and whitespace are
-/// already gone by the time it looks.
+/// Preprocess a header through the real conditional state machine and return
+/// the include-guard macro it discovered, if any.
 fn guard_of(content: &str) -> Option<String> {
     let mut strings = IdentTable::new();
     let tokens = Tokenizer::new(content.as_bytes(), 0, &mut strings).tokenize();
-    Preprocessor::guard_of(&tokens, &strings)
+    let target = Target::host();
+    let mut pp = Preprocessor::new(&target, "test.h", &SystemSearch::default());
+    let (_, guard) = pp.preprocess_included_file(tokens, &mut strings);
+    guard
 }
 
 #[test]
@@ -1217,19 +1218,22 @@ fn test_guard_with_leading_comment() {
 }
 
 #[test]
-fn test_guard_no_define() {
-    // Not a guard -- #ifndef without a matching #define. This is the
-    // <sys/cdefs.h> sentinel shape, which must keep being re-read.
+fn test_guard_rejects_else_and_elif_at_guard_depth() {
     assert_eq!(
-        guard_of("#ifndef FOO_H\n#error \"Use other header\"\n#endif\n"),
+        guard_of("#ifndef FOO_H\n#define FOO_H\nint a;\n#else\nint b;\n#endif\n"),
         None
     );
-}
-
-#[test]
-fn test_guard_different_macro() {
-    // Not a guard -- the #define names something else.
-    assert_eq!(guard_of("#ifndef FOO_H\n#define BAR_H\n#endif\n"), None);
+    assert_eq!(
+        guard_of(
+            "#if !defined(FOO_H)\n#define FOO_H\nint a;\n#elif defined(FOO_H)\nint b;\n#endif\n"
+        ),
+        None
+    );
+    // An `#else` inside a *nested* conditional does not disqualify the outer guard.
+    assert_eq!(
+        guard_of("#ifndef FOO_H\n#define FOO_H\n#if 1\nint a;\n#else\nint b;\n#endif\n#endif\n"),
+        Some("FOO_H".to_string())
+    );
 }
 
 #[test]
@@ -2873,11 +2877,15 @@ fn test_assembly_hash_lines_pass_through() {
     let lines: Vec<&str> = text
         .lines()
         .map(str::trim)
-        .filter(|l| !l.is_empty() && !l.starts_with("# 1 "))
+        .filter(|l| !l.is_empty())
         .collect();
     assert_eq!(
         lines,
         [
+            "# 0 \"t.S\"",
+            "# 0 \"<built-in>\"",
+            "# 0 \"<command-line>\"",
+            "# 2 \"t.S\"",
             "ret",
             "# 7/12-bit rotation",
             "and $~63,%rsp",
@@ -3641,4 +3649,244 @@ fn test_non_utf8_include_and_latin1_comment_preserved() {
             );
         }
     }
+}
+
+/// Deeply nested `#if` expressions report a clean diagnostic instead of
+/// overflowing the stack, and long chains of unary operators evaluate
+/// iteratively (LEXPP-13).
+#[test]
+fn test_if_expression_depth_limit_and_iterative_unary() {
+    let deep_parens = format!(
+        "#if {}1{}\nint ok;\n#endif\n",
+        "(".repeat(300),
+        ")".repeat(300)
+    );
+    let lines = preprocess_diagnostics(&deep_parens);
+    assert!(
+        lines
+            .iter()
+            .any(|l| l.contains("preprocessor expression nested too deeply")),
+        "expected depth-limit diagnostic, got: {lines:?}"
+    );
+
+    let many_nots = format!("#if {}1\nint ok = 77;\n#endif\n", "!".repeat(4000));
+    let mut idents = IdentTable::new();
+    let tokens = Tokenizer::new(many_nots.as_bytes(), 0, &mut idents).tokenize();
+    let (out, _) = preprocess_collecting(
+        tokens,
+        &Target::host(),
+        &mut idents,
+        "<test>",
+        &PreprocessConfig::default(),
+    );
+    assert!(
+        get_token_strings(&out, &idents).contains(&"77".to_string()),
+        "4000 nested `!` operators should evaluate iteratively to true"
+    );
+}
+
+/// `#pragma once` must deduplicate two paths that are hard links to the same
+/// file on Unix (LEXPP-4).
+#[cfg(unix)]
+#[test]
+fn test_pragma_once_deduplicates_hard_links() {
+    let base = std::env::temp_dir().join(format!("c17_hardlink_once_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).unwrap();
+    struct Guard(std::path::PathBuf);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let _guard = Guard(base.clone());
+    let a = base.join("a.h");
+    let b = base.join("hard.h");
+    std::fs::write(&a, "#pragma once\nint x;\n").unwrap();
+    if std::fs::hard_link(&a, &b).is_ok() {
+        let src = "#include \"a.h\"\n#include \"hard.h\"\n";
+        let mut idents = IdentTable::new();
+        let tokens = Tokenizer::new(src.as_bytes(), 0, &mut idents).tokenize();
+        let inc_dirs = vec![base.to_string_lossy().into_owned()];
+        let cfg = PreprocessConfig {
+            include_paths: &inc_dirs,
+            ..Default::default()
+        };
+        let (out, _) = preprocess_collecting(tokens, &Target::host(), &mut idents, "<test>", &cfg);
+        let xs = get_token_strings(&out, &idents)
+            .into_iter()
+            .filter(|s| s == "x")
+            .count();
+        assert_eq!(
+            xs, 1,
+            "hard-linked #pragma once header must include only once"
+        );
+    }
+}
+
+/// Expansion-context recursion control (LEXPP-2) must handle deferred
+/// recursion (`DEFER`/`EXPAND`), active-macro inheritance during argument
+/// pre-expansion, permanent blue-painting, split calls, and token-pasted
+/// self-references identically to GCC and Clang.
+#[test]
+fn test_expansion_context_recursion_control() {
+    let run = |src: &str| -> Vec<String> {
+        let mut idents = IdentTable::new();
+        let tokens = Tokenizer::new(src.as_bytes(), 0, &mut idents).tokenize();
+        let (out, _) = preprocess_collecting(
+            tokens,
+            &Target::host(),
+            &mut idents,
+            "<test>",
+            &PreprocessConfig::default(),
+        );
+        get_token_strings(&out, &idents)
+    };
+
+    // Deferred recursion (`DEFER` / `EXPAND` idiom used by map-macro / Boost.PP).
+    assert_eq!(
+        run("#define EMPTY()\n\
+             #define DEFER(id) id EMPTY()\n\
+             #define EXPAND(...) __VA_ARGS__\n\
+             #define REC() x DEFER(REC_I)()()\n\
+             #define REC_I() REC\n\
+             EXPAND(REC())\n"),
+        vec!["x", "x", "REC_I", "(", ")", "(", ")"]
+    );
+
+    // Multi-pass deferred evaluation (`EVAL` / `OBSTRUCT` idiom — matches GCC/Clang).
+    assert_eq!(
+        run("#define EMPTY()\n\
+             #define DEFER(id) id EMPTY()\n\
+             #define OBSTRUCT(...) __VA_ARGS__ DEFER(EMPTY)()\n\
+             #define EVAL(...) EVAL1(EVAL1(__VA_ARGS__))\n\
+             #define EVAL1(...) __VA_ARGS__\n\
+             #define STEP() a OBSTRUCT(STEP_I)()()\n\
+             #define STEP_I() STEP\n\
+             EVAL(STEP())\n"),
+        vec!["a", "a", "STEP_I", "(", ")", "(", ")"]
+    );
+
+    // Mutual recursion across argument pre-expansion: `A` stays active while
+    // `F`'s argument `B` is pre-expanded.
+    assert_eq!(
+        run("#define F(x) x\n\
+             #define A F(B)\n\
+             #define B A\n\
+             A\n"),
+        vec!["A"]
+    );
+
+    // Permanent blue-painting of a macro name encountered during its own
+    // expansion, even when later followed by `(` in another context.
+    assert_eq!(
+        run("#define EXPAND(x) x\n\
+             #define F(x) F\n\
+             EXPAND(F(1))(2)\n"),
+        vec!["F", "(", "2", ")"]
+    );
+
+    // Split call closing outside the expansion re-enables the outer macro.
+    assert_eq!(
+        run("#define F(x) x\n\
+             #define A F(B\n\
+             #define B A)\n\
+             A)\n"),
+        vec!["B"]
+    );
+
+    // Token pasting synthesizing an active macro name must still blue-paint it
+    // on rescan rather than looping infinitely.
+    assert_eq!(
+        run("#define CAT(a, b) a ## b\n\
+             #define EXPAND(x) x\n\
+             #define AB CAT(A, B)\n\
+             EXPAND(AB)\n"),
+        vec!["AB"]
+    );
+
+    // Deferred self-call formed from a macro argument is blue-painted on rescan.
+    assert_eq!(
+        run("#define EMPTY()\n\
+             #define F(x) x\n\
+             #define A(x) F(x(1))\n\
+             A(A EMPTY())\n"),
+        vec!["A", "(", "1", ")"]
+    );
+
+    // `__has_include` argument pre-expansion must inherit the enclosing
+    // cursor's active macros (S1 review fix for LEXPP-2): matches GCC/Clang,
+    // which expand `A` once so `__COUNTER__` reaches 1, not 2.
+    assert_eq!(
+        run("#define B A\n\
+             #define A (__COUNTER__ + __has_include(B))\n\
+             #if A\n\
+             #endif\n\
+             int c = __COUNTER__;\n"),
+        vec!["int", "c", "=", "1", ";"]
+    );
+
+    // Split-call placemarker paste: `A` closes outside its own expansion,
+    // re-enabling `A` for the second call (`A(1))(2)` -> `1 A(2)` (matches GCC/Clang).
+    assert_eq!(
+        run("#define PASTE(a, b) a ## b\n\
+             #define A(x) x PASTE(A, \n\
+             A(1))(2)\n"),
+        vec!["1", "A", "(", "2", ")"]
+    );
+
+    // Mixed unary operators in `#if` evaluate right-to-left iteratively.
+    assert_eq!(
+        run("#if (!~-1 == 1) && (~!0 == -2) && (-+~0 == 1)\n\
+             int ok = 1;\n\
+             #endif\n"),
+        vec!["int", "ok", "=", "1", ";"]
+    );
+}
+
+/// Depth-limit overflow inside a short-circuited `#if` operand must still
+/// diagnose an error instead of silently swallowing the rest of the line
+/// (S1 review fix for LEXPP-13).
+#[test]
+fn test_if_expression_depth_limit_in_short_circuit_reports_error() {
+    let depth = 300;
+    let src = format!(
+        "#if 0 && {}1{} || 1\nint x = 1;\n#endif\n",
+        "(".repeat(depth),
+        ")".repeat(depth),
+    );
+    let mut idents = IdentTable::new();
+    let tokens = Tokenizer::new(src.as_bytes(), 0, &mut idents).tokenize();
+    let before = crate::diag::error_count();
+    let _ = preprocess_collecting(
+        tokens,
+        &Target::host(),
+        &mut idents,
+        "<test>",
+        &PreprocessConfig::default(),
+    );
+    assert!(
+        crate::diag::error_count() > before,
+        "depth overflow inside short-circuited `#if 0 && (...) || 1` must emit an error"
+    );
+}
+
+/// Self-referential `_Pragma` operand must terminate cleanly via `expand_ahead`
+/// blue-painting without looping (LEXPP-2).
+#[test]
+fn test_self_referential_pragma_operand_terminates() {
+    let src = "#define A _Pragma(A)\nA\n";
+    let mut idents = IdentTable::new();
+    let tokens = Tokenizer::new(src.as_bytes(), 0, &mut idents).tokenize();
+    let before = crate::diag::error_count();
+    let _ = preprocess_collecting(
+        tokens,
+        &Target::host(),
+        &mut idents,
+        "<test>",
+        &PreprocessConfig::default(),
+    );
+    // `_Pragma(A)` diagnoses the non-string operand once, without hitting the
+    // non-termination expansion budget.
+    assert!(crate::diag::error_count() > before);
 }

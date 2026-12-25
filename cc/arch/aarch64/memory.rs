@@ -14,7 +14,7 @@ use crate::arch::aarch64::codegen::Aarch64CodeGen;
 use crate::arch::aarch64::lir::{Aarch64Inst, GpOperand, MemAddr};
 use crate::arch::aarch64::regalloc::{Loc, LocalSlot, Reg, VReg};
 use crate::arch::codegen::SymSlot;
-use crate::arch::lir::{FpSize, OperandSize, Symbol};
+use crate::arch::lir::{FpFormat, OperandSize};
 use crate::ir::{Instruction, PseudoId};
 use crate::target::Os;
 use crate::types::{TypeId, TypeTable};
@@ -50,12 +50,12 @@ impl Aarch64CodeGen {
         }
 
         // Local labels (starting with '.') don't get the _ prefix on macOS
-        let sym = Symbol::named(name);
+        let sym = self.base.named_sym(name);
 
         if self.needs_got_access(name) {
             // External symbols on macOS: load address from GOT
             // ADRP + LDR from GOT
-            let extern_sym = Symbol::extern_sym(name);
+            let extern_sym = self.base.extern_sym(name);
             self.push_lir(Aarch64Inst::AdrpGotPage {
                 sym: extern_sym.clone(),
                 dst,
@@ -109,12 +109,12 @@ impl Aarch64CodeGen {
         }
 
         // Local labels (starting with '.') don't get the _ prefix on macOS
-        let sym = Symbol::named(name);
+        let sym = self.base.named_sym(name);
 
         if self.needs_got_access(name) {
             // External symbols on macOS: load address from GOT, then load value
             // ADRP + LDR from GOT gets address, then LDR value
-            let extern_sym = Symbol::extern_sym(name);
+            let extern_sym = self.base.extern_sym(name);
             self.push_lir(Aarch64Inst::AdrpGotPage {
                 sym: extern_sym.clone(),
                 dst,
@@ -194,7 +194,7 @@ impl Aarch64CodeGen {
             ref l @ Loc::Stack(_) => {
                 // Spill slots (`!is_sym`) hold the full 32-bit sign/zero-extended
                 // value written by `emit_move_to_loc`; load at >= 32 bits so
-                // narrow signed spills keep their sign bits (A64-2).
+                // narrow signed spills keep their sign bits.
                 let load_bits = if self.pseudos.is_sym(src) {
                     actual_size.max(Bits::new(8))
                 } else {
@@ -220,15 +220,15 @@ impl Aarch64CodeGen {
                 self.emit_mov_imm(dst, v as i64, size);
             }
             Loc::Global(name) => {
-                let load_size = OperandSize::from_bits(size.max(Bits::new(32)));
+                let load_size = OperandSize::from_bits(actual_size.max(Bits::new(8)));
                 self.emit_load_global(&name, dst, load_size);
             }
             Loc::VReg(v) => {
                 // LIR: fmov from FP to GP register
                 let fp_size = if size <= Bits::new(32) {
-                    FpSize::Single
+                    FpFormat::Binary32
                 } else {
-                    FpSize::Double
+                    FpFormat::Binary64
                 };
                 self.push_lir(Aarch64Inst::FmovToGp {
                     size: fp_size,
@@ -315,7 +315,7 @@ impl Aarch64CodeGen {
                 // Every stack slot is at least 8 bytes wide and narrow values
                 // are held extended to 32 bits in registers; store at least 32
                 // bits so reloads (including Darwin argument setup) never read
-                // uninitialized upper bytes (A64-2).
+                // uninitialized upper bytes.
                 let op_size = OperandSize::from_bits(size.max(Bits::new(32)));
                 self.push_lir(Aarch64Inst::Str {
                     size: op_size,
@@ -330,9 +330,9 @@ impl Aarch64CodeGen {
             Loc::VReg(v) => {
                 self.push_lir(Aarch64Inst::FmovFromGp {
                     size: if size <= Bits::new(32) {
-                        FpSize::Single
+                        FpFormat::Binary32
                     } else {
-                        FpSize::Double
+                        FpFormat::Binary64
                     },
                     src,
                     dst: *v,
@@ -670,13 +670,20 @@ impl Aarch64CodeGen {
             insn.size.max(Bits::new(32))
         };
 
-        self.emit_move(value, Reg::X9, reg_size);
+        let val_reg = match value_loc {
+            Loc::Reg(r) => r,
+            Loc::Imm(0) => Reg::Xzr,
+            _ => {
+                self.emit_move(value, Reg::X9, reg_size);
+                Reg::X9
+            }
+        };
 
         // Helper to emit store instruction
         let emit_store_lir = |this: &mut Self, mem_addr: MemAddr| {
             this.push_lir(Aarch64Inst::Str {
                 size: store_size,
-                src: Reg::X9,
+                src: val_reg,
                 addr: mem_addr,
             });
         };
@@ -944,7 +951,7 @@ impl Aarch64CodeGen {
         let is_fp_copy =
             matches!(&src_loc, Loc::VReg(_) | Loc::FImm(..)) || matches!(&dst_loc, Loc::VReg(_));
 
-        // M9a — identity-Copy elision (aarch64 mirror of x86_64
+        // Identity-Copy elision (aarch64 mirror of x86_64
         // path). Same gating: same location, no narrow-type
         // extension, not FP. See x86_64::emit_copy_with_type for
         // the full rationale.
@@ -1047,7 +1054,10 @@ mod tests {
     fn an_atomic_address_follows_the_pseudo_kind() {
         let (sym, ptr) = (PseudoId(1), PseudoId(2));
         let slot = LocalSlot::from_displacement(-16);
-        let mut cg = Aarch64CodeGen::new(Target::new(Arch::Aarch64, Os::Linux));
+        let mut cg = Aarch64CodeGen::new(
+            Target::new(Arch::Aarch64, Os::Linux),
+            crate::arch::codegen::CodegenOptions::default(),
+        );
         cg.pseudos = PseudoTable::new(&[Pseudo::sym(sym, "x".into()), Pseudo::reg(ptr, 2)]);
         cg.locations.set(sym, Loc::Stack(slot));
         cg.locations.set(ptr, Loc::Stack(slot));
@@ -1083,7 +1093,10 @@ mod tests {
     #[test]
     fn an_atomic_address_adds_its_displacement() {
         let ptr = PseudoId(1);
-        let mut cg = Aarch64CodeGen::new(Target::new(Arch::Aarch64, Os::Linux));
+        let mut cg = Aarch64CodeGen::new(
+            Target::new(Arch::Aarch64, Os::Linux),
+            crate::arch::codegen::CodegenOptions::default(),
+        );
         cg.pseudos = PseudoTable::new(&[Pseudo::reg(ptr, 1)]);
         cg.locations.set(ptr, Loc::Reg(Reg::X19));
 
@@ -1102,7 +1115,7 @@ mod tests {
     /// Narrow call returns and narrow compare/float-conversion operands must
     /// explicitly extend upper bits on AArch64 (A64-1), and narrow spill slots
     /// must store at least 32 bits so Darwin reloads never read uninitialized
-    /// upper bytes (A64-2).
+    /// upper bytes.
     #[test]
     fn aarch64_narrow_returns_compares_converts_and_spills_extend_cleanly() {
         let cmp_asm = crate::test_compile::asm_for(

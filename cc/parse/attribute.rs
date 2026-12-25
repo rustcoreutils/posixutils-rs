@@ -173,6 +173,9 @@ enum AttrArgs {
 
 impl AttrArgs {
     fn of(name: &str, recognised: bool) -> Self {
+        if !recognised {
+            return AttrArgs::Unknown;
+        }
         match name.trim_matches('_') {
             "aligned" => AttrArgs::Integers(IntArgRole::Alignment),
             "vector_size" => AttrArgs::Integers(IntArgRole::VectorSize),
@@ -184,12 +187,11 @@ impl AttrArgs {
             | "nonnull"
             | "sentinel"
             | "regparm" => AttrArgs::Integers(IntArgRole::Unused),
-            "cleanup" if recognised => AttrArgs::Cleanup,
-            "malloc" | "copy" if recognised => AttrArgs::Expressions,
-            "format" | "format_arg" if recognised => AttrArgs::Format,
-            "patchable_function_entry" if recognised => AttrArgs::Values,
-            _ if recognised => AttrArgs::General,
-            _ => AttrArgs::Unknown,
+            "cleanup" => AttrArgs::Cleanup,
+            "malloc" | "copy" => AttrArgs::Expressions,
+            "format" | "format_arg" => AttrArgs::Format,
+            "patchable_function_entry" => AttrArgs::Values,
+            _ => AttrArgs::General,
         }
     }
 }
@@ -683,7 +685,10 @@ impl AttributeList {
                 "weak" => out.weak = true,
                 "used" => out.used = true,
                 "section" => out.section = text(attr),
-                "visibility" => out.visibility = text(attr),
+                "visibility" => {
+                    out.visibility = text(attr)
+                        .and_then(|v| crate::token::preprocess::SymbolVisibility::from_word(&v))
+                }
                 "alias" => out.alias = alias(attr, AliasForm::Alias),
                 "ifunc" => out.alias = alias(attr, AliasForm::Ifunc),
                 "uninitialized" => out.uninitialized = true,
@@ -1200,9 +1205,8 @@ impl Parser<'_> {
         let typ = self.symbols.get(sym).typ;
         let first = self
             .types
-            .get(typ)
-            .params
-            .as_ref()
+            .fn_type(typ)
+            .and_then(|f| f.params.as_ref())
             .and_then(|p| p.first().copied());
         if let Some(param) = first.filter(|&p| self.types.kind(p) != TypeKind::Pointer) {
             let have = self.types.format_type(param, Some(self.idents));
@@ -1250,7 +1254,11 @@ impl Parser<'_> {
                 &[&spelled],
             );
         };
-        let params = self.types.get(dealloc).params.clone().unwrap_or_default();
+        let params = self
+            .types
+            .fn_type(dealloc)
+            .and_then(|f| f.params.clone())
+            .unwrap_or_default();
         let value = n.to_string();
         if n == 0 {
             return warn(
@@ -1692,17 +1700,19 @@ impl Parser<'_> {
         } else {
             Vec::new()
         };
+        if !recognised {
+            return None;
+        }
         match grammar {
             AttrArgs::Integers(role) => self.check_integer_args(&name, role, &args, pos).ok()?,
             AttrArgs::Cleanup => self.check_cleanup_function(&args, pos).ok()?,
             _ => {}
         }
-        if recognised
-            && !(Self::check_branch_attr(&name, &args, pos)
-                && Self::check_call_diagnostic_attr(&name, &args, pos)
-                && Self::check_tls_model_attr(&name, &args, pos)
-                && Self::check_shape_attr(&name, &args, pos)
-                && Self::check_no_sanitize_attr(&name, &args, pos))
+        if !(Self::check_branch_attr(&name, &args, pos)
+            && Self::check_call_diagnostic_attr(&name, &args, pos)
+            && Self::check_tls_model_attr(&name, &args, pos)
+            && Self::check_shape_attr(&name, &args, pos)
+            && Self::check_no_sanitize_attr(&name, &args, pos))
         {
             return None;
         }
@@ -1711,16 +1721,16 @@ impl Parser<'_> {
             "target_clones" => Some(true),
             _ => None,
         };
-        if let (true, Some(clones)) = (recognised, target_attr) {
+        if let Some(clones) = target_attr {
             let target = self.types.target();
-            if !super::target_attr::check_target_args(clones, &args, pos, &target) {
+            if !super::target_attr::check_target_args(clones, &args, pos, target) {
                 return None;
             }
         }
 
         // Validate `mode`'s argument shape here so malformed spellings warn
         // or error immediately and are not stored for application later.
-        if recognised && name.trim_matches('_') == "mode" {
+        if name.trim_matches('_') == "mode" {
             match args.as_slice() {
                 [AttributeArg::Ident(_)] => {}
                 [_] => {
@@ -1746,8 +1756,6 @@ impl Parser<'_> {
     /// Parse __attribute__((...)) declarations (GCC extension)
     ///
     /// Syntax: __attribute__((attr1, attr2(args), ...))
-    /// Returns the parsed attributes. Currently a no-op for code generation,
-    /// but attributes are captured for diagnostics.
     pub(super) fn parse_attributes(&mut self) -> AttributeList {
         let mut result = AttributeList::new();
 
@@ -1756,37 +1764,77 @@ impl Parser<'_> {
 
             // Expect first '('
             if !self.is_special(b'(') {
+                diag::error(
+                    self.current_pos(),
+                    &gettext("expected '(' after '__attribute__'"),
+                );
                 return result;
             }
             self.advance();
 
             // Expect second '('
             if !self.is_special(b'(') {
+                diag::error(
+                    self.current_pos(),
+                    &gettext("expected '(' in '__attribute__'"),
+                );
                 return result;
             }
             self.advance();
 
-            // Parse comma-separated list of attributes
+            // Parse comma-separated list of attributes (empty entries allowed
+            // for macro-generated lists such as `__attribute__((, unused))`).
             while !self.is_special(b')') && !self.is_eof() {
+                if self.is_special(b',') {
+                    self.advance();
+                    continue;
+                }
+                if self.peek() != TokenType::Ident {
+                    diag::error(
+                        self.current_pos(),
+                        &gettext("expected identifier or ')' in '__attribute__'"),
+                    );
+                    while !self.is_special(b',') && !self.is_special(b')') && !self.is_eof() {
+                        self.advance();
+                    }
+                    continue;
+                }
                 if let Some(attr) = self.parse_single_attribute() {
                     result.push(attr);
                 }
                 if self.is_special(b',') {
                     self.advance();
                 } else if !self.is_special(b')') {
-                    // Skip unknown tokens within attributes
-                    self.advance();
+                    diag::error(
+                        self.current_pos(),
+                        &gettext("expected ',' or ')' in '__attribute__'"),
+                    );
+                    while !self.is_special(b',') && !self.is_special(b')') && !self.is_eof() {
+                        self.advance();
+                    }
                 }
             }
 
             // Consume first ')'
             if self.is_special(b')') {
                 self.advance();
+            } else {
+                diag::error(
+                    self.current_pos(),
+                    &gettext("expected ')' at end of '__attribute__'"),
+                );
+                return result;
             }
 
             // Consume second ')'
             if self.is_special(b')') {
                 self.advance();
+            } else {
+                diag::error(
+                    self.current_pos(),
+                    &gettext("expected ')' at end of '__attribute__'"),
+                );
+                return result;
             }
         }
 
@@ -1921,11 +1969,14 @@ impl Parser<'_> {
         name: StringId,
         pos: Position,
         is_fn: bool,
-        storage: TypeModifiers,
+        storage: crate::types::StorageClass,
         automatic: bool,
     ) {
         let spelled = self.idents.get_opt(name).unwrap_or("");
-        let tls = match (is_fn, storage.contains(TypeModifiers::THREAD_LOCAL)) {
+        let tls = match (
+            is_fn,
+            storage.contains(crate::types::StorageClass::THREAD_LOCAL),
+        ) {
             (true, _) => Some(NotTheVariable::NotAVariable),
             (false, false) => Some(NotTheVariable::NoThreadStorage),
             (false, true) => None,
@@ -2073,10 +2124,12 @@ impl Parser<'_> {
         let typ = match pointee {
             Some(func) if std::mem::take(&mut self.pending_fn_attrs.noreturn) => {
                 let mut func = self.types.get(func).clone();
-                func.noreturn = true;
+                if let Some(ft) = func.fn_type_mut() {
+                    ft.noreturn = true;
+                }
                 let func = self.types.intern(func);
                 let mut ptr = self.types.get(typ).clone();
-                ptr.base = Some(func);
+                ptr.set_base(func);
                 self.types.intern(ptr)
             }
             _ => typ,
@@ -2150,7 +2203,7 @@ impl Parser<'_> {
     /// the other -- in the same list or another.
     fn merge_fn_attrs(&mut self, attrs: &AttributeList, pos: Position) {
         let target = self.types.target();
-        let mut fn_attrs = attrs.function_attrs(&target);
+        let mut fn_attrs = attrs.function_attrs(target);
         // An attribute this target does not have was warned about as
         // unknown already.
         fn_attrs.function_only = attrs
@@ -2199,8 +2252,10 @@ impl Parser<'_> {
             _ => None,
         };
         let Some(func) = func else { return };
-        let t = self.types.get(func).clone();
-        let Some(params) = t.params else { return };
+        let Some(ft) = self.types.fn_type(func).cloned() else {
+            return;
+        };
+        let Some(params) = ft.params else { return };
         for u in uses {
             let want = if u.name == "format" { 3 } else { 1 };
             if u.args.len() != want {
@@ -2217,9 +2272,9 @@ impl Parser<'_> {
                 continue;
             }
             if u.name == "format_arg" {
-                self.check_format_arg(&u, &params, t.base);
+                self.check_format_arg(&u, &params, Some(ft.ret));
             } else {
-                self.check_format(&u, &params, t.variadic);
+                self.check_format(&u, &params, ft.variadic);
             }
         }
     }
@@ -2564,17 +2619,19 @@ impl Parser<'_> {
             return typ;
         };
         let mut changed = self.types.get(func).clone();
-        if let Some((conv, _)) = pending.conv {
-            changed.conv = conv;
+        if let Some(ft) = changed.fn_type_mut() {
+            if let Some((conv, _)) = pending.conv {
+                ft.conv = conv;
+            }
+            ft.nocf_check |= pending.nocf_check.is_some();
+            ft.vector_pcs |= pending.vector_pcs.is_some();
         }
-        changed.nocf_check |= pending.nocf_check.is_some();
-        changed.vector_pcs |= pending.vector_pcs.is_some();
         let changed = self.types.intern(changed);
         if func == typ {
             return changed;
         }
         let mut ptr = self.types.get(typ).clone();
-        ptr.base = Some(changed);
+        ptr.set_base(changed);
         self.types.intern(ptr)
     }
 
@@ -2806,18 +2863,28 @@ impl Parser<'_> {
     }
 
     /// `skip_extensions` for the position just after a declarator, where an
-    /// `aligned` attribute names that declarator alone rather than the whole
-    /// declaration.
+    /// `aligned` attribute names that declarator alone and an asm label may
+    /// appear once.
     pub(super) fn skip_extensions_after_declarator(&mut self) {
-        self.skip_extensions_inner(true)
+        self.skip_extensions_inner(true, true)
     }
 
-    /// Parse __attribute__, __asm, and nullability extensions, wiring aligned() to pending_alignas
+    /// `skip_extensions` for the position just before a subsequent declarator
+    /// after `,`, where attributes apply to that declarator but no asm label
+    /// may appear.
+    pub(super) fn skip_extensions_before_declarator(&mut self) {
+        self.skip_extensions_inner(true, false)
+    }
+
+    /// Parse __attribute__ and nullability extensions, wiring aligned() to
+    /// pending_alignas. Does not accept asm labels (valid only after a
+    /// complete declarator).
     pub(super) fn skip_extensions(&mut self) {
-        self.skip_extensions_inner(false)
+        self.skip_extensions_inner(false, false)
     }
 
-    fn skip_extensions_inner(&mut self, declarator_scoped: bool) {
+    fn skip_extensions_inner(&mut self, declarator_scoped: bool, allow_asm: bool) {
+        let mut saw_asm = false;
         loop {
             if self.is_attribute_keyword() {
                 let pos = self.current_pos();
@@ -2833,7 +2900,8 @@ impl Parser<'_> {
                     );
                 }
                 self.apply_declaration_attrs(&attrs, pos, declarator_scoped);
-            } else if self.is_asm_keyword() {
+            } else if allow_asm && !saw_asm && self.is_asm_keyword() {
+                saw_asm = true;
                 self.parse_asm_label();
             } else if self.is_nullability_qualifier() {
                 self.advance();

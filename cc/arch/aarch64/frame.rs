@@ -12,6 +12,7 @@
 //
 
 use crate::abi::aapcs64::StackedArgs;
+use crate::abi::complex_fp_info;
 use crate::abi::{get_abi_for_conv, ArgClass, CallingConv};
 use crate::arch::aarch64::codegen::Aarch64CodeGen;
 use crate::arch::aarch64::features::{VA_GR_SAVE_BYTES, VA_VR_SAVE_BYTES};
@@ -19,7 +20,7 @@ use crate::arch::aarch64::lir::{Aarch64Inst, GpOperand, Hint, MemAddr};
 use crate::arch::aarch64::regalloc::{FrameBase, IncomingOff, Loc, Reg, RegAlloc, VReg};
 use crate::arch::codegen::is_variadic_function;
 use crate::arch::lir::{
-    complex_fp_info, plan_pair_move, CondCode, Directive, FpSize, OperandSize, PairMove, Symbol,
+    plan_pair_move, CondCode, Directive, FpFormat, OperandSize, PairMove, Symbol,
 };
 use crate::ir::{Function, Instruction, PseudoId};
 use crate::types::{TypeId, TypeKind, TypeTable};
@@ -140,9 +141,9 @@ impl Aarch64CodeGen {
         // A vector-PCS function keeps all 128 bits of each of v8-v23; the
         // allocator has listed every one it may change.
         self.fp_save_size = if func.vector_pcs {
-            FpSize::Quad
+            FpFormat::Binary128
         } else {
-            FpSize::Double
+            FpFormat::Binary64
         };
 
         // When using aligned base, x19 must be callee-saved
@@ -195,18 +196,15 @@ impl Aarch64CodeGen {
         self.reg_save_area_offset = if is_variadic { save_area_base } else { 0 };
 
         // Save function name, frame size, and callee-saved size for label generation and offset calculation
-        // Local labels are derived from this and are compiler-internal, so
-        // they take the plain name: a verbatim asm-label marker belongs only
-        // on the symbol the assembler is asked for.
-        self.base.current_fn = crate::arch::lir::undecorated(&func.name).to_string();
+        self.base.current_fn = func.name.clone();
         self.base.func_pos = crate::arch::func_pos(func);
         self.base.branch_protection = func.branch_protection;
-        self.base.landing_pads.enter(&func.name);
+        self.base.branch_targets.enter(&func.name);
         self.frame_size = total_frame;
         self.stack_alloc_size = stack_size;
 
         // Emit function header (directives, label, CFI start)
-        self.emit_function_header(func);
+        self.base.emit_function_header(func, 2, true, self.pic_mode);
         // The function's code begins here, after the header's section and
         // symbol directives; branch relaxation measures from this point.
         let first_inst = self.base.lir_buffer.len();
@@ -251,8 +249,9 @@ impl Aarch64CodeGen {
         let frame_info = (total_frame, callee_saved.clone(), callee_saved_fp.clone());
 
         // Emit basic blocks
+        let single_use = crate::arch::codegen::single_use_pseudos(func);
         for block in &func.blocks {
-            self.emit_block(block, &frame_info, types);
+            self.emit_block(block, &frame_info, types, &single_use);
         }
         // The frame the prologue allocates, frame record and saved
         // registers included: gcc's measure here, the return address being
@@ -289,14 +288,15 @@ impl Aarch64CodeGen {
         // The label `DW_AT_high_pc` names, before `.size` so it marks the end
         // of the code rather than a point after the directive.
         if self.base.emit_debug {
-            let end = format!(".Lfunc_end_{}", self.base.current_fn);
+            let end = format!(".L.func_end.{}", self.base.current_fn);
             self.push_lir(Aarch64Inst::Directive(Directive::local_label(&end)));
             self.collect_fn_die(func, types, end);
         }
 
         // `.size f, .-f`: without it the symbol records st_size = 0 and a
         // debugger cannot tell which function owns an address inside it.
-        self.push_lir(Aarch64Inst::Directive(Directive::size_to_here(&func.name)));
+        let sym = self.base.global_sym(&func.name);
+        self.push_lir(Aarch64Inst::Directive(Directive::SizeToHere { sym }));
 
         // Only now is every branch and label of the function in place.
         let base = &mut self.base;
@@ -332,143 +332,27 @@ impl Aarch64CodeGen {
         });
     }
 
-    /// Record what `-g` has to say about this function.
-    ///
-    /// Only here can it be said: a variable's home is the register allocator's
-    /// answer for *this* function, and `self.locations` is overwritten by the
-    /// next one. A local with no stack slot -- promoted to a register, or gone
-    /// entirely -- gets no location rather than a made-up one.
+    /// Record what `-g` has to say about this function via shared `dwarf::collect_fn_die`.
     fn collect_fn_die(&mut self, func: &Function, types: &TypeTable, end_label: String) {
-        let local_loc = |cg: &Self, sym: PseudoId| {
-            cg.locations
-                .get(sym)
-                .and_then(|l| cg.loc_addr_parts(&l))
-                .map(|(reg, off)| crate::arch::dwarf::VarLocation {
-                    reg: reg.dwarf_number(),
-                    offset: off,
-                })
-        };
-
-        let mut vars = Vec::new();
-        // Emit formal parameters first in exact declaration order, including
-        // parameters whose stack slot was promoted away (ARCH-7).
-        let mut param_names: std::collections::HashSet<&str> = std::collections::HashSet::new();
-        for (param_name, param_typ) in &func.params {
-            if param_name.is_empty() || param_name == "__sret" || param_name.starts_with('.') {
-                continue;
+        let locations = self.locations.clone();
+        // Query each local's frame address without borrowing `self.base`.
+        let mut resolved = std::collections::HashMap::new();
+        for local in func.locals.values() {
+            if let Some(loc) = locations.get(local.sym) {
+                if let Some((reg, off)) = self.loc_addr_parts(&loc) {
+                    resolved.insert(
+                        local.sym,
+                        crate::arch::dwarf::VarLocation {
+                            reg: reg.dwarf_number(),
+                            offset: off,
+                        },
+                    );
+                }
             }
-            param_names.insert(param_name.as_str());
-            let loc = func
-                .locals
-                .get(param_name)
-                .and_then(|local| local_loc(self, local.sym));
-            vars.push(crate::arch::dwarf::VarDie {
-                name: param_name.clone(),
-                typ: *param_typ,
-                decl_line: 0,
-                is_param: true,
-                loc,
-            });
         }
-
-        // Emit non-parameter user locals (preserving `__`-prefixed user names
-        // while excluding compiler-synthetic temporaries and inlined `.inl.*`).
-        let mut names: Vec<&String> = func.locals.keys().collect();
-        names.sort();
-        for name in names {
-            if param_names.contains(name.as_str()) {
-                continue;
-            }
-            let local = &func.locals[name];
-            if local.synthetic || name.starts_with('.') {
-                continue;
-            }
-            vars.push(crate::arch::dwarf::VarDie {
-                name: name.clone(),
-                typ: local.typ,
-                decl_line: 0,
-                is_param: false,
-                loc: local_loc(self, local.sym),
-            });
-        }
-
-        let ret_typ = (types.kind(func.return_type) != TypeKind::Void).then_some(func.return_type);
-        // Declared where its first instruction is; a function made in no
-        // file (a synthetic stream) names none.
-        let (eff_stream, eff_line, _) = crate::diag::resolve_position(self.base.func_pos);
-
-        self.base.fn_dies.push(crate::arch::dwarf::FnDie {
-            name: func.name.clone(),
-            external: !func.is_static,
-            decl_file: self.base.source_files.file_of(eff_stream).unwrap_or(0),
-            decl_line: eff_line,
-            end_label,
-            ret_typ,
-            vars,
+        crate::arch::dwarf::collect_fn_die(&mut self.base, func, types, end_label, |sym| {
+            resolved.get(&sym).copied()
         });
-    }
-
-    /// Emit function header directives (text section, visibility, alignment, label, CFI start)
-    fn emit_function_header(&mut self, func: &Function) {
-        let (is_static, name) = (func.is_static, func.name.as_str());
-        self.push_lir(Aarch64Inst::Directive(Directive::Blank));
-        self.push_lir(Aarch64Inst::Directive(Directive::Text));
-
-        // A named section replaces .text for this function.
-        if let Some(section) = self.base.function_section(func) {
-            self.push_lir(Aarch64Inst::Directive(section));
-        }
-
-        // Skip .globl for static functions (internal linkage)
-        if !is_static {
-            if func.symbol_attrs.weak {
-                self.push_lir(Aarch64Inst::Directive(Directive::Weak(
-                    Symbol::global(name),
-                    crate::arch::lir::WeakKind::Definition,
-                )));
-            } else {
-                self.push_lir(Aarch64Inst::Directive(Directive::global(name)));
-            }
-        }
-        if let Some(how) = &func.symbol_attrs.visibility {
-            self.push_lir(Aarch64Inst::Directive(Directive::Visibility(
-                Symbol::global(name),
-                how.clone(),
-            )));
-        }
-
-        // A vector-PCS function says so, as gcc's does (ELF only).
-        if func.vector_pcs {
-            self.push_lir(Aarch64Inst::Directive(Directive::VariantPcs(
-                Symbol::global(name),
-            )));
-        }
-
-        // ELF-only type (handled by Directive::emit which skips on macOS)
-        self.push_lir(Aarch64Inst::Directive(Directive::type_func(name)));
-
-        // An instruction is four bytes, so that is the least; `aligned(N)`
-        // and the `-f` alignment options raise it.
-        for directive in self.base.function_alignment(func, 2) {
-            self.push_lir(Aarch64Inst::Directive(directive));
-        }
-        for directive in self.base.patchable_entry(func, true) {
-            self.push_lir(Aarch64Inst::Directive(directive));
-        }
-
-        // Function label
-        self.push_lir(Aarch64Inst::Directive(Directive::global_label(name)));
-
-        // The line the prologue belongs to, before the procedure starts --
-        // otherwise the function's entry address has no row in the line table
-        // and a debugger cannot place a breakpoint on the function at all.
-        self.base.emit_function_entry_loc(func);
-
-        // CFI: Start procedure (enables stack unwinding for this function)
-        if self.base.cfi.emitted() {
-            self.push_lir(Aarch64Inst::Directive(Directive::CfiStartProc));
-        }
-        self.base.eh_begin_function(func, self.pic_mode);
     }
 
     /// What `-mbranch-protection` puts at a function's entry, before its
@@ -492,7 +376,7 @@ impl Aarch64CodeGen {
                 self.push_lir(Aarch64Inst::Hint(sign));
                 self.push_cfi(Directive::CfiWindowSave);
             }
-            None if self.base.landing_pads.entry(&func.name) => {
+            None if self.base.branch_targets.entry(&func.name) => {
                 self.push_lir(Aarch64Inst::Hint(Hint::BtiC));
             }
             None => {}
@@ -517,7 +401,7 @@ impl Aarch64CodeGen {
     /// return of a call that returns twice, an exception landing pad,
     /// `__builtin_setjmp`'s resume point, a label a computed goto may take.
     pub(super) fn emit_jump_landing_pad(&mut self) {
-        if self.base.landing_pads.active() {
+        if self.base.branch_targets.active() {
             self.push_lir(Aarch64Inst::Hint(Hint::BtiJ));
         }
     }
@@ -736,7 +620,7 @@ impl Aarch64CodeGen {
             let top = self.next_unique_label("block_copy");
             self.push_lir(Aarch64Inst::Directive(Directive::BlockLabel(top.clone())));
             self.push_lir(Aarch64Inst::LdrFp {
-                size: FpSize::Quad,
+                size: FpFormat::Binary128,
                 addr: MemAddr::PostIndex {
                     base: src,
                     offset: 16,
@@ -744,7 +628,7 @@ impl Aarch64CodeGen {
                 dst: VReg::V16,
             });
             self.push_lir(Aarch64Inst::StrFp {
-                size: FpSize::Quad,
+                size: FpFormat::Binary128,
                 src: VReg::V16,
                 addr: MemAddr::PostIndex {
                     base: dst,
@@ -829,7 +713,7 @@ impl Aarch64CodeGen {
     /// The bytes a pair of callee-saved V registers takes in the frame:
     /// two `d` halves, or two whole `q` registers in a vector-PCS function.
     pub(super) fn fp_save_pair_bytes(&self) -> i64 {
-        2 * if self.fp_save_size == FpSize::Quad {
+        2 * if self.fp_save_size == FpFormat::Binary128 {
             16
         } else {
             8
@@ -913,7 +797,7 @@ impl Aarch64CodeGen {
         for (i, vreg) in VReg::arg_regs().iter().enumerate() {
             let offset = self.reg_save_area_offset + VA_GR_SAVE_BYTES + (i as i64 * 16);
             self.push_lir(Aarch64Inst::StrFp {
-                size: FpSize::Quad,
+                size: FpFormat::Binary128,
                 src: *vreg,
                 addr: MemAddr::BaseOffset {
                     base: Reg::X29,
@@ -937,9 +821,9 @@ impl Aarch64CodeGen {
                 // binary128 here, and half of one was left behind.
                 self.push_lir(Aarch64Inst::StrFp {
                     size: if spilled.bytes > 8 {
-                        FpSize::Quad
+                        FpFormat::Binary128
                     } else {
-                        FpSize::Double
+                        FpFormat::Binary64
                     },
                     src: fp_reg,
                     addr: self.stack_mem(spilled.to_stack_offset),
@@ -957,7 +841,7 @@ impl Aarch64CodeGen {
     /// `struct { float x, y; }`, whose elements are 4 bytes -- so using it for
     /// both copied HFAs at twice their stride, reading and writing 8 bytes
     /// past each end.
-    fn two_element_fp_info(&self, typ: TypeId, types: &TypeTable) -> (FpSize, i64) {
+    fn two_element_fp_info(&self, typ: TypeId, types: &TypeTable) -> (FpFormat, i64) {
         if types.is_complex_float(typ) {
             return complex_fp_info(types, &self.base.target, typ);
         }
@@ -965,12 +849,12 @@ impl Aarch64CodeGen {
         let abi = get_abi_for_conv(CallingConv::C, &self.base.target);
         match abi.classify_param(typ, types) {
             ArgClass::Hfa { base, .. } => match base {
-                HfaBase::Float16 => (FpSize::Half, 2),
-                HfaBase::Float32 => (FpSize::Single, 4),
-                HfaBase::Float64 | HfaBase::ShortVector64 => (FpSize::Double, 8),
-                HfaBase::Float128 | HfaBase::ShortVector128 => (FpSize::Quad, 16),
+                HfaBase::Float16 => (FpFormat::Binary16, 2),
+                HfaBase::Float32 => (FpFormat::Binary32, 4),
+                HfaBase::Float64 | HfaBase::ShortVector64 => (FpFormat::Binary64, 8),
+                HfaBase::Float128 | HfaBase::ShortVector128 => (FpFormat::Binary128, 16),
             },
-            _ => (FpSize::Double, 8),
+            _ => (FpFormat::Binary64, 8),
         }
     }
 
@@ -1051,58 +935,55 @@ impl Aarch64CodeGen {
     }
 
     fn store_args_to_stack(&mut self, func: &Function, types: &TypeTable, alloc: &RegAlloc) {
-        // AAPCS64: integer args in X0-X7, FP args in D0-D7 (separate counters)
-        // Note: sret uses X8, so regular args still start at X0
-        // Complex parameters use two consecutive FP registers (D0+D1, D2+D3, etc.)
+        use crate::arch::aarch64::regalloc::{param_layout, ParamPlace};
+
+        // Derive every parameter's incoming register/stack place from
+        // `param_layout` -- the exact same layout the allocator used -- so the
+        // prologue can never drift out of sync with `allocate_arguments`.
         let arg_regs = Reg::arg_regs();
         let fp_arg_regs = VReg::arg_regs();
-        let mut int_arg_idx = 0;
-        let mut fp_arg_idx = 0;
+        let layout = param_layout(&func.params, types, StackedArgs::of(&self.base.target));
 
         // Track which pseudos were already spilled via spill_args_across_calls
+        // to avoid double-storing them here.
         let spilled_pseudos: HashSet<PseudoId> =
             alloc.spilled_args().iter().map(|s| s.pseudo).collect();
 
         let args = func.arg_types();
         let arg_pseudos = func.arg_pseudos();
+        let abi = get_abi_for_conv(CallingConv::C, &self.base.target);
 
-        for (i, (_name, typ)) in func.params.iter().enumerate() {
+        for (i, ((param_name, typ), place)) in func.params.iter().zip(&layout.places).enumerate() {
+            if matches!(place, ParamPlace::Absent) {
+                continue;
+            }
+            let Some(pseudo) = arg_pseudos.get(&args.arg_of_param(i)) else {
+                continue;
+            };
+            if spilled_pseudos.contains(&pseudo.id) {
+                continue;
+            }
+
             let is_complex = types.is_complex_float(*typ);
             let is_fp = types.is_float(*typ);
-            // A composite of at most sixteen bytes that is not an HFA arrives
-            // in consecutive X registers, and the prologue writes them into
-            // the parameter's local -- the same arrangement the HFA arm below
-            // uses. A GNU complex integer is such a composite, and joins this
-            // path at *one* register as well as two: unlike a struct that
-            // small, a complex value is always addressed rather than held, so
-            // the single-register form needs the store too.
-            let gp_regs: Option<usize> = if is_complex || is_fp {
-                None
+            let is_direct_gp_composite = if is_complex || is_fp {
+                false
             } else if types.is_complex_integer(*typ)
                 || matches!(types.kind(*typ), TypeKind::Struct | TypeKind::Union)
             {
-                let abi = get_abi_for_conv(CallingConv::C, &self.base.target);
-                match abi.classify_param(*typ, types) {
+                matches!(
+                    abi.classify_param(*typ, types),
                     ArgClass::Direct { ref classes, .. }
                         if !classes.is_empty()
                             && classes.iter().all(|c| *c == crate::abi::RegClass::Integer)
-                            && (classes.len() == 2 || types.is_complex_integer(*typ)) =>
-                    {
-                        Some(classes.len())
-                    }
-                    _ => None,
-                }
+                            && (classes.len() == 2 || types.is_complex_integer(*typ))
+                )
             } else {
-                None
+                false
             };
-            // How many consecutive V registers this parameter arrives in, if
-            // it arrives in V registers at all. A `_Complex` is two by
-            // definition; a struct is whatever the ABI's HFA classification
-            // says, which is one through four.
-            let fp_reg_count: Option<usize> = if is_complex {
+            let hfa_count: Option<usize> = if is_complex {
                 Some(2)
             } else if !is_fp && matches!(types.kind(*typ), TypeKind::Struct | TypeKind::Union) {
-                let abi = get_abi_for_conv(CallingConv::C, &self.base.target);
                 match abi.classify_param(*typ, types) {
                     ArgClass::Hfa { count, .. } => Some(count as usize),
                     _ => None,
@@ -1111,177 +992,99 @@ impl Aarch64CodeGen {
                 None
             };
 
-            // On the stack whatever registers are left, taking the general
-            // registers with it; the body reads its pseudo where it lies.
-            if self.stacked_arg_bytes(*typ, types).is_some() {
-                int_arg_idx = arg_regs.len();
-                continue;
-            }
+            let local_off = func
+                .locals
+                .get(param_name)
+                .and_then(|local| self.locations.get_ref(local.sym))
+                .and_then(|loc| match loc {
+                    Loc::Stack(off) => Some(*off),
+                    _ => None,
+                });
 
-            // The pseudo for this argument; each early exit leaves the block.
-            // With sret, params have arg_idx = i + 1, but still use arg_regs[i].
-            'arg: {
-                let Some(pseudo) = arg_pseudos.get(&args.arg_of_param(i)) else {
-                    break 'arg;
-                };
-                // Skip pseudos already stored via spilled_args
-                if spilled_pseudos.contains(&pseudo.id) {
-                    // Still need to count this arg for register
-                    // assignment tracking -- including stage C.10's
-                    // rounding, which a run of general registers is
-                    // subject to whether or not there is a store to
-                    // emit for it.
-                    if let Some(count) = fp_reg_count {
-                        fp_arg_idx += count;
-                    } else if is_fp {
-                        fp_arg_idx += 1;
-                    } else {
-                        let n = gp_regs.unwrap_or(if types.is_plain_int128(*typ) { 2 } else { 1 });
-                        int_arg_idx = match crate::abi::aapcs64::gr_run_start(
-                            types,
-                            *typ,
-                            int_arg_idx,
-                            n,
-                            arg_regs.len(),
-                        ) {
-                            Some(start) => start + n,
-                            None => arg_regs.len(),
-                        };
-                    }
-                    break 'arg;
-                }
-                if let Some(gp_n) = gp_regs {
-                    let param_name = &func.params[i].0;
-                    let local_off = func
-                        .locals
-                        .get(param_name)
-                        .and_then(|local| self.locations.get_ref(local.sym))
-                        .and_then(|loc| match loc {
-                            Loc::Stack(off) => Some(*off),
-                            _ => None,
-                        });
-                    // Stage C.10 decides where the run starts: a
-                    // 16-aligned composite skips an odd NGRN. Asking
-                    // only whether `gp_n` registers were left made the
-                    // prologue read a different pair than the caller
-                    // wrote.
-                    let run = crate::abi::aapcs64::gr_run_start(
-                        types,
-                        *typ,
-                        int_arg_idx,
-                        gp_n,
-                        arg_regs.len(),
-                    );
-                    if let Some(start) = run {
-                        int_arg_idx = start;
-                    }
-                    if let Some(local_off) = local_off {
-                        if run.is_some() {
-                            if gp_n == 2 {
+            match *place {
+                ParamPlace::Absent => {}
+                ParamPlace::Gp { first, count } => {
+                    if types.kind(*typ) == TypeKind::Int128 {
+                        if let Some(Loc::Stack(offset)) = self.locations.get_ref(pseudo.id) {
+                            self.push_lir(Aarch64Inst::Stp {
+                                size: OperandSize::B64,
+                                src1: arg_regs[first],
+                                src2: arg_regs[first + 1],
+                                addr: self.stack_mem(*offset),
+                            });
+                        }
+                    } else if is_direct_gp_composite {
+                        if let Some(local_off) = local_off {
+                            if count == 2 {
                                 self.push_lir(Aarch64Inst::Stp {
                                     size: OperandSize::B64,
-                                    src1: arg_regs[int_arg_idx],
-                                    src2: arg_regs[int_arg_idx + 1],
+                                    src1: arg_regs[first],
+                                    src2: arg_regs[first + 1],
                                     addr: self.stack_mem(local_off),
                                 });
                             } else {
-                                // One register holding the whole value:
-                                // `_Complex int` is eight bytes.
                                 self.push_lir(Aarch64Inst::Str {
                                     size: OperandSize::B64,
-                                    src: arg_regs[int_arg_idx],
+                                    src: arg_regs[first],
                                     addr: self.stack_mem(local_off),
                                 });
                             }
-                        } else if let Some(&Loc::IncomingArg(incoming)) =
-                            self.locations.get_ref(pseudo.id)
-                        {
-                            // Out of registers, so the caller laid the
-                            // composite in its own frame. The prologue
-                            // still has to copy it into the local the
-                            // body reads, exactly as the spilled-HFA
-                            // case does; without this the parameter was
-                            // left uninitialized.
-                            let bytes = crate::abi::checked_slot_size(
-                                types.byte_size(*typ),
-                                crate::arch::func_pos(func),
-                                "a stacked parameter",
-                            );
-                            // A composite that reaches here is at most two
-                            // eightbytes, so the run is bounded by the ABI;
-                            // the widths are `block_chunks`'s so the tail of
-                            // one that is not a multiple of eight is moved as
-                            // wide as it is and no wider.
-                            for (done, chunk) in crate::ir::memexpand::block_chunks(bytes) {
-                                let size = OperandSize::from_bits(chunk.bits());
-                                self.push_lir(Aarch64Inst::Ldr {
-                                    size,
-                                    addr: self.incoming_mem_plus(incoming, done),
-                                    dst: Reg::X16,
-                                });
-                                self.push_lir(Aarch64Inst::Str {
-                                    size,
-                                    src: Reg::X16,
-                                    addr: self.stack_mem_plus(local_off, done),
+                        }
+                    } else if let Some(Loc::Stack(offset)) = self.locations.get_ref(pseudo.id) {
+                        self.push_lir(Aarch64Inst::Str {
+                            size: OperandSize::B64,
+                            src: arg_regs[first],
+                            addr: self.stack_mem(*offset),
+                        });
+                    }
+                }
+                ParamPlace::Fp { first, count } => {
+                    if hfa_count.is_some() {
+                        let (fp_size, elem_bytes) = self.two_element_fp_info(*typ, types);
+                        if let Some(offset) = local_off {
+                            for elem in 0..count {
+                                self.push_lir(Aarch64Inst::StrFp {
+                                    size: fp_size,
+                                    src: fp_arg_regs[first + elem],
+                                    addr: self.stack_mem_plus(offset, elem as i64 * elem_bytes),
                                 });
                             }
                         }
-                    }
-                    // Stage C.11: an argument that did not fit sets
-                    // NGRN to 8, so nothing after it takes a register.
-                    int_arg_idx = match run {
-                        Some(start) => start + gp_n,
-                        None => arg_regs.len(),
-                    };
-                } else if let Some(count) = fp_reg_count {
-                    // Complex or HFA argument — `count` consecutive V registers
-                    if fp_arg_idx + count <= fp_arg_regs.len() {
-                        let param_name = &func.params[i].0;
-                        if let Some(local) = func.locals.get(param_name) {
-                            if let Some(&Loc::Stack(offset)) = self.locations.get_ref(local.sym) {
-                                let (fp_size, elem_bytes) = self.two_element_fp_info(*typ, types);
-                                for elem in 0..count {
-                                    self.push_lir(Aarch64Inst::StrFp {
-                                        size: fp_size,
-                                        src: fp_arg_regs[fp_arg_idx + elem],
-                                        addr: self.stack_mem_plus(offset, elem as i64 * elem_bytes),
+                        // A one-element HFA whose `Arg` pseudo crosses a call
+                        // is recolored into a callee-saved V register (V8-V15)
+                        // or a spill slot by `spill_args_across_calls`; move
+                        // the arriving register there so the body reads the
+                        // live value rather than an uninitialized register.
+                        if count == 1 {
+                            let from = fp_arg_regs[first];
+                            match self.locations.get_ref(pseudo.id) {
+                                Some(&Loc::VReg(to)) if to != from => {
+                                    debug_assert!(!fp_arg_regs.contains(&to));
+                                    let size = if fp_size == FpFormat::Binary128 {
+                                        FpFormat::Binary128
+                                    } else {
+                                        FpFormat::Binary64
+                                    };
+                                    self.push_lir(Aarch64Inst::FmovReg {
+                                        size,
+                                        src: from,
+                                        dst: to,
                                     });
                                 }
+                                Some(&Loc::Stack(off)) if local_off != Some(off) => {
+                                    self.push_lir(Aarch64Inst::StrFp {
+                                        size: fp_size,
+                                        src: from,
+                                        addr: self.stack_mem(off),
+                                    });
+                                }
+                                _ => {}
                             }
                         }
-                    } else {
-                        // AAPCS64 §6.4.2: the argument did not fit in
-                        // the V registers, so the caller laid it on the
-                        // stack. The prologue still has to copy it into
-                        // the parameter's local, which is what the body
-                        // reads. regalloc has already assigned the
-                        // incoming slot; find it and shuttle both
-                        // elements through V16.
-                        self.copy_stacked_fp_elems_to_local(
-                            func,
-                            i,
-                            *typ,
-                            types,
-                            pseudo.id,
-                            count as i64,
-                        );
-                    }
-                    fp_arg_idx += count;
-                } else if is_fp {
-                    // FP argument
-                    if fp_arg_idx < fp_arg_regs.len() {
-                        // From the type, not a `32 or else`
-                        // guess: `long double` is binary128
-                        // here, and storing it as a double
-                        // dropped its top eight bytes, so the
-                        // *second* such parameter came back
-                        // truncated while the first, stored
-                        // elsewhere, was whole. And from this
-                        // target's width of it: binary128 on Linux,
-                        // a double on Darwin, never x87's format.
+                    } else if is_fp {
                         let fp_size =
                             self.fp_size_from_type(Some(*typ), types.value_bits(*typ), types);
-                        let from = fp_arg_regs[fp_arg_idx];
+                        let from = fp_arg_regs[first];
                         match self.locations.get_ref(pseudo.id) {
                             Some(Loc::Stack(offset)) => {
                                 self.push_lir(Aarch64Inst::StrFp {
@@ -1290,17 +1093,12 @@ impl Aarch64CodeGen {
                                     addr: self.stack_mem(*offset),
                                 });
                             }
-                            // Colored away from the register it arrived in,
-                            // which a call it crosses overwrites: into one of
-                            // V8-V15, never another argument's register.
-                            // Moved as a double unless it is wider: `fmov` of
-                            // a half register needs FEAT_FP16.
                             Some(&Loc::VReg(to)) if to != from => {
                                 debug_assert!(!fp_arg_regs.contains(&to));
-                                let size = if fp_size == FpSize::Quad {
-                                    FpSize::Quad
+                                let size = if fp_size == FpFormat::Binary128 {
+                                    FpFormat::Binary128
                                 } else {
-                                    FpSize::Double
+                                    FpFormat::Binary64
                                 };
                                 self.push_lir(Aarch64Inst::FmovReg {
                                     size,
@@ -1311,52 +1109,39 @@ impl Aarch64CodeGen {
                             _ => {}
                         }
                     }
-                    fp_arg_idx += 1;
-                } else if types.is_plain_int128(*typ) {
-                    // __int128 argument — uses TWO consecutive GP registers,
-                    // even-aligned per AAPCS64 stage C.10, so an odd NGRN
-                    // skips one. Asked through the same helper the caller
-                    // and the allocator use: computing the pair here
-                    // independently is how the prologue came to read a
-                    // different pair than the caller wrote.
-                    //
-                    // Store to the arg pseudo's stack slot (allocated in
-                    // allocate_arguments). The IR will Copy from arg
-                    // pseudo → local variable.
-                    if let Some(start) = crate::abi::aapcs64::gr_run_start(
-                        types,
-                        *typ,
-                        int_arg_idx,
-                        2,
-                        arg_regs.len(),
-                    ) {
-                        int_arg_idx = start;
-                        if let Some(Loc::Stack(offset)) = self.locations.get_ref(pseudo.id) {
-                            self.push_lir(Aarch64Inst::Stp {
-                                size: OperandSize::B64,
-                                src1: arg_regs[int_arg_idx],
-                                src2: arg_regs[int_arg_idx + 1],
-                                addr: self.stack_mem(*offset),
-                            });
-                        }
-                        int_arg_idx += 2;
-                    } else {
-                        // Stage C.11: NGRN becomes 8.
-                        int_arg_idx = arg_regs.len();
-                    }
-                } else {
-                    // GP argument
-                    if int_arg_idx < arg_regs.len() {
-                        if let Some(Loc::Stack(offset)) = self.locations.get_ref(pseudo.id) {
-                            // Move from arg register to stack
-                            self.push_lir(Aarch64Inst::Str {
-                                size: OperandSize::B64,
-                                src: arg_regs[int_arg_idx],
-                                addr: self.stack_mem(*offset),
-                            });
+                }
+                ParamPlace::Stack { at, .. } => {
+                    if let Some(count) = hfa_count {
+                        self.copy_stacked_fp_elems_to_local(
+                            func,
+                            i,
+                            *typ,
+                            types,
+                            pseudo.id,
+                            count as i64,
+                        );
+                    } else if is_direct_gp_composite {
+                        if let Some(local_off) = local_off {
+                            let bytes = crate::abi::checked_slot_size(
+                                types.byte_size(*typ),
+                                crate::arch::func_pos(func),
+                                "a stacked parameter",
+                            );
+                            for (done, chunk) in crate::ir::memexpand::block_chunks(bytes) {
+                                let size = OperandSize::from_bits(chunk.bits());
+                                self.push_lir(Aarch64Inst::Ldr {
+                                    size,
+                                    addr: self.incoming_mem_plus(at, done),
+                                    dst: Reg::X16,
+                                });
+                                self.push_lir(Aarch64Inst::Str {
+                                    size,
+                                    src: Reg::X16,
+                                    addr: self.stack_mem_plus(local_off, done),
+                                });
+                            }
                         }
                     }
-                    int_arg_idx += 1;
                 }
             }
         }
@@ -1413,7 +1198,7 @@ impl Aarch64CodeGen {
                 || matches!(src_loc, Loc::VReg(_) | Loc::FImm(..));
             // Check for HFA-2 struct return (e.g., {double, double}).
             // Compute the HFA FP size once; None means not an HFA-2.
-            let hfa_ret: Option<(FpSize, u8)> = if !is_complex {
+            let hfa_ret: Option<(FpFormat, u8)> = if !is_complex {
                 insn.typ.and_then(|t| {
                     let k = types.kind(t);
                     // No lower bound: a struct holding one `float`, `double`
@@ -1436,10 +1221,14 @@ impl Aarch64CodeGen {
                                 use crate::abi::HfaBase;
                                 Some((
                                     match base {
-                                        HfaBase::Float16 => FpSize::Half,
-                                        HfaBase::Float32 => FpSize::Single,
-                                        HfaBase::Float64 | HfaBase::ShortVector64 => FpSize::Double,
-                                        HfaBase::Float128 | HfaBase::ShortVector128 => FpSize::Quad,
+                                        HfaBase::Float16 => FpFormat::Binary16,
+                                        HfaBase::Float32 => FpFormat::Binary32,
+                                        HfaBase::Float64 | HfaBase::ShortVector64 => {
+                                            FpFormat::Binary64
+                                        }
+                                        HfaBase::Float128 | HfaBase::ShortVector128 => {
+                                            FpFormat::Binary128
+                                        }
                                     },
                                     count,
                                 ))
@@ -1462,7 +1251,7 @@ impl Aarch64CodeGen {
             // two-element case was handled, so a three- or four-element HFA
             // fell through to the general-register return below and came back
             // as the address of the callee's own frame slot.
-            let hfa_multi: Option<(FpSize, u8)> = hfa_ret.filter(|&(_, count)| count >= 2);
+            let hfa_multi: Option<(FpFormat, u8)> = hfa_ret.filter(|&(_, count)| count >= 2);
 
             // Derive return size from type to avoid 32-bit truncation
             let ret_typ = insn.typ;
@@ -1477,9 +1266,9 @@ impl Aarch64CodeGen {
                 // register's two lanes, exactly as gcc does.
                 if insn.src.len() == 2 {
                     self.emit_move(src, Reg::X9, Bits::new(64));
-                    if fp_size == FpSize::Quad {
+                    if fp_size == FpFormat::Binary128 {
                         self.push_lir(Aarch64Inst::FmovFromGp {
-                            size: FpSize::Double,
+                            size: FpFormat::Binary64,
                             src: Reg::X9,
                             dst: VReg::V0,
                         });
@@ -1553,9 +1342,9 @@ impl Aarch64CodeGen {
             } else if let Some((fp_size, count)) = hfa_multi {
                 let count = count as usize;
                 let elem_offset = match fp_size {
-                    FpSize::Half => 2,
-                    FpSize::Single => 4,
-                    FpSize::Quad => 16,
+                    FpFormat::Binary16 => 2,
+                    FpFormat::Binary32 => 4,
+                    FpFormat::Binary128 => 16,
                     _ => 8,
                 };
                 let ret_regs = [VReg::V0, VReg::V1, VReg::V2, VReg::V3];
@@ -1732,7 +1521,7 @@ impl Aarch64CodeGen {
             // sret path has already written it through X8. Narrowed all the
             // same, so that no reader has to re-derive which of the two
             // `kind()` means here.
-            } else if insn.typ.is_some_and(|t| types.is_plain_int128(t)) {
+            } else if insn.typ.is_some_and(|t| types.kind(t) == TypeKind::Int128) {
                 // __int128 return: lo half → X0, hi half → X1
                 let loc = self.get_location(src);
                 if let Loc::Stack(offset) = loc {
@@ -1761,6 +1550,7 @@ impl Aarch64CodeGen {
                 self.emit_fp_move(src, VReg::V0, insn.typ, ret_size, types);
             } else {
                 self.emit_move(src, Reg::X0, ret_size);
+                self.extend_narrow_int_reg(Reg::X0, insn.typ, types);
             }
         }
 

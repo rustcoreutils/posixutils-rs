@@ -41,7 +41,7 @@ pub const WIN64_POSITION_BYTES: usize = 8;
 pub const WIN64_SHADOW_BYTES: usize = WIN64_POSITION_BYTES * WIN64_REG_POSITIONS;
 
 /// The Microsoft x64 convention.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Win64Abi;
 
 impl Win64Abi {
@@ -83,8 +83,8 @@ impl Win64Abi {
 /// `_Float16` is not one of them. gcc passes and returns it in the integer
 /// position under `ms_abi`, as two bytes, and it is the peer this convention
 /// has to meet.
-fn is_sse_scalar(kind: TypeKind, ty: TypeId, types: &TypeTable) -> bool {
-    matches!(kind, TypeKind::Float | TypeKind::Double) && !types.is_complex(ty)
+fn is_sse_scalar(kind: TypeKind) -> bool {
+    matches!(kind, TypeKind::Float | TypeKind::Double)
 }
 
 impl Abi for Win64Abi {
@@ -140,13 +140,13 @@ impl Abi for Win64Abi {
         if kind == TypeKind::Void {
             return ArgClass::Ignore;
         }
-        if is_sse_scalar(kind, ty, types) {
+        if is_sse_scalar(kind) {
             return ArgClass::Direct {
                 classes: vec![RegClass::Sse],
                 size_bits: types.value_bits(ty),
             };
         }
-        if is_integer(kind) && !types.is_complex(ty) && types.value_bits(ty) < Bits::new(32) {
+        if is_integer(kind) && types.value_bits(ty) < Bits::new(32) {
             return ArgClass::Extend {
                 signed: !types.is_unsigned(ty),
                 size_bits: types.value_bits(ty),
@@ -169,7 +169,7 @@ impl Abi for Win64Abi {
         // gcc returns a bare `__int128` whole in XMM0, the way it returns a
         // 128-bit vector, rather than through the hidden pointer its size
         // would otherwise call for.
-        if types.is_plain_int128(ty) {
+        if types.kind(ty) == TypeKind::Int128 {
             return ArgClass::Direct {
                 classes: vec![RegClass::Sse],
                 size_bits: Bits::new(128),
@@ -178,7 +178,7 @@ impl Abi for Win64Abi {
         // `long double` and `__float128` are floats too wide for any
         // register position: the size rule sends them through the hidden
         // pointer, which is what gcc does.
-        if is_float(kind) && !is_sse_scalar(kind, ty, types) && !types.is_complex(ty) {
+        if is_float(kind) && !is_sse_scalar(kind) {
             return Self::by_size(ty, types);
         }
         self.classify_param(ty, types)
@@ -194,7 +194,7 @@ impl Abi for Win64Abi {
 mod tests {
     use super::*;
     use crate::target::{Arch, Os, Target};
-    use crate::types::{CompositeType, MemberAlign, StructMember, Type};
+    use crate::types::{MemberAlign, RecordDef, StructMember};
 
     fn types() -> TypeTable {
         TypeTable::new(&Target::new(Arch::X86_64, Os::Linux))
@@ -213,25 +213,21 @@ mod tests {
                 name: crate::strings::StringId::default(),
                 typ,
                 offset: crate::units::ByteSize::from_usize(offset),
-                bit_width: None,
-                bit_offset: None,
-                access_bytes: None,
+                bitfield: None,
                 align: MemberAlign::NATURAL,
             })
             .collect();
-        types.intern(Type::struct_type(CompositeType {
+        types.intern_struct(RecordDef {
             tag: None,
             members,
-            enum_constants: vec![],
             size: crate::units::ByteSize::from_usize(size),
             align: crate::units::Align::of_bytes(align as u64),
             member_align: crate::units::Align::of_bytes(align as u64),
+            user_align: None,
             is_complete: true,
             transparent: false,
             reverse_order: false,
-            anon_id: None,
-            tag_type: None,
-        }))
+        })
     }
 
     /// A struct of `n` `char` members: exactly `n` bytes, alignment 1.
@@ -260,7 +256,10 @@ mod tests {
         let abi = Win64Abi::new();
         assert_eq!(abi.classify_param(t.int_id, &t), integer(32));
         assert_eq!(abi.classify_param(t.long_id, &t), integer(64));
-        assert_eq!(abi.classify_param(t.pointer_to(t.int_id), &t), integer(64));
+        assert_eq!(
+            abi.classify_param(t.pointer_to(t.int_id).unwrap(), &t),
+            integer(64)
+        );
         assert_eq!(abi.classify_param(t.float_id, &t), sse(32));
         assert_eq!(abi.classify_param(t.double_id, &t), sse(64));
         assert_eq!(
@@ -325,8 +324,8 @@ mod tests {
             t.longdouble_id,
             t.float128_id,
             t.int128_id,
-            t.make_complex(t.double_id),
-            t.make_complex(t.longdouble_id),
+            t.make_complex(t.double_id).unwrap(),
+            t.make_complex(t.longdouble_id).unwrap(),
         ] {
             assert!(
                 matches!(abi.classify_param(ty, &t), ArgClass::Indirect { .. }),
@@ -334,13 +333,17 @@ mod tests {
             );
         }
         // `float _Complex` is eight bytes: one integer register.
-        let fc = t.make_complex(t.float_id);
+        let fc = t.make_complex(t.float_id).unwrap();
         assert_eq!(abi.classify_param(fc, &t), integer(64));
         assert_eq!(abi.classify_return(fc, &t), integer(64));
 
         // Returns: the hidden pointer, except `__int128`, which gcc hands
         // back whole in XMM0.
-        for ty in [t.longdouble_id, t.float128_id, t.make_complex(t.double_id)] {
+        for ty in [
+            t.longdouble_id,
+            t.float128_id,
+            t.make_complex(t.double_id).unwrap(),
+        ] {
             assert!(
                 matches!(abi.classify_return(ty, &t), ArgClass::Indirect { .. }),
                 "{ty:?}"
@@ -355,11 +358,11 @@ mod tests {
     fn a_complex_integer_is_sized_like_an_aggregate() {
         let t = types();
         let abi = Win64Abi::new();
-        let ci = t.make_complex(t.int_id);
+        let ci = t.make_complex(t.int_id).unwrap();
         assert_eq!(abi.classify_param(ci, &t), integer(64));
-        let cc = t.make_complex(t.char_id);
+        let cc = t.make_complex(t.char_id).unwrap();
         assert_eq!(abi.classify_param(cc, &t), integer(16));
-        let cl = t.make_complex(t.long_id);
+        let cl = t.make_complex(t.long_id).unwrap();
         assert!(matches!(
             abi.classify_param(cl, &t),
             ArgClass::Indirect { size_bytes, .. } if size_bytes == ByteSize::new(16)

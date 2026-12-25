@@ -21,7 +21,7 @@
 // reordering must consult `is_memory_barrier()` before crossing.
 //
 
-use super::{BasicBlockId, Function, Instruction, Opcode, PseudoId};
+use super::{BasicBlockId, Function, InsnEffect, Instruction, Opcode, PseudoId};
 use std::collections::{HashMap, HashSet, VecDeque};
 
 const DEFAULT_LIVE_CAPACITY: usize = 64;
@@ -47,22 +47,24 @@ pub fn run(func: &mut Function) -> bool {
     changed
 }
 
+/// Run the pre-inlining DCE pass on a function, preserving conditional
+/// branches to `unreachable` so VRP can learn the surviving condition before
+/// later DCE folds them away (OPT-2).
+pub fn run_before_inlining(func: &mut Function) -> bool {
+    let mut changed = false;
+    changed |= eliminate_dead_code(func);
+    changed |= func.remove_unreachable_blocks();
+    changed
+}
+
 // Dead Code Elimination
 
-/// Check if an instruction is a "root" (has side effects, cannot be deleted).
+/// Check if an instruction is a "root" (observable side effect, cannot be deleted).
 ///
-/// Most of the answer is the opcode's, but not all of it: a `Load` is
-/// deletable because reading an ordinary object has no effect, while reading a
-/// `volatile` one is observable behaviour (C17 5.1.2.3p6) and must still
-/// happen. That distinction is per *access*, not per opcode -- `*p` for a
-/// `volatile int *p` is volatile and `*q` for an `int *q` is not -- so it is
-/// asked of the instruction. Before this, `volatile int g; void f(void) { g; }`
-/// emitted the load at `-O0` and nothing at all from `-O1` up.
-///
-/// `Store` is a root by its opcode alone and stays that way: its correctness
-/// must not come to depend on the marker.
+/// Derived directly from [`Instruction::effect`] so DCE, constant-folding, and
+/// speculation share one side-effect classification.
 fn is_root(insn: &Instruction) -> bool {
-    insn.op.has_side_effects() || insn.is_volatile_access()
+    insn.effect(None) == InsnEffect::Observable
 }
 
 /// Build a map from each pseudo to the instructions that define it.
@@ -551,7 +553,7 @@ mod tests {
         func.add_pseudo(Pseudo::reg(PseudoId(1), 1));
         func.add_pseudo(Pseudo::reg(PseudoId(2), 2));
 
-        let ptr = types.pointer_to(types.int_id);
+        let ptr = types.pointer_to(types.int_id).unwrap();
         let mut bb = BasicBlock::new(BasicBlockId(0));
         bb.add_insn(Instruction::new(Opcode::Entry));
         // %1 = load p        (plain: reading the pointer variable)
@@ -684,7 +686,7 @@ mod tests {
             Instruction::phi_source(PseudoId(1), PseudoId(0), types.int_id, Bits::new(32));
         phisrc.phi_list = vec![(BasicBlockId(1), PseudoId(2))];
 
-        let uses = phisrc.uses();
+        let uses: Vec<_> = phisrc.uses().collect();
 
         // Should contain src (%0) but NOT the back-pointer pseudo (%2)
         assert!(uses.contains(&PseudoId(0)), "src should be a use");
@@ -702,7 +704,7 @@ mod tests {
         let mut phi = Instruction::phi(PseudoId(2), types.int_id, Bits::new(32));
         phi.phi_list = vec![(BasicBlockId(0), PseudoId(1))];
 
-        let uses = phi.uses();
+        let uses: Vec<_> = phi.uses().collect();
 
         // Phi should report %1 as a use
         assert!(
@@ -726,7 +728,7 @@ mod tests {
             Bits::new(32),
         );
 
-        let uses = call_insn.uses();
+        let uses: Vec<_> = call_insn.uses().collect();
 
         // Verify indirect_target is in the uses list
         assert!(
@@ -755,7 +757,7 @@ mod tests {
         let mut load = Instruction::new(Opcode::Load);
         load.target = Some(PseudoId(1));
         load.src = vec![PseudoId(2)]; // load from some address
-        load.typ = Some(types.pointer_to(types.int_id));
+        load.typ = Some(types.pointer_to(types.int_id).unwrap());
         load.size = Bits::new(64);
         bb.add_insn(load);
 

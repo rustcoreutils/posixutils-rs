@@ -20,7 +20,7 @@
 //
 
 use super::{is_aggregate, is_float, is_integer, is_pointer, Abi, ArgClass, RegClass};
-use crate::types::{ArrayExtent, TypeId, TypeKind, TypeTable};
+use crate::types::{TypeId, TypeKind, TypeTable};
 use crate::units::{Align, Bits, ByteSize};
 
 /// Maximum aggregate size that can be passed in registers.
@@ -34,7 +34,7 @@ const EIGHTBYTE: ByteSize = ByteSize::new(8);
 const EIGHTBYTE_BITS: u32 = 64;
 
 /// System V AMD64 ABI implementation.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct SysVAmd64Abi;
 
 /// True when an aggregate parameter of this type is System V MEMORY class:
@@ -115,7 +115,7 @@ pub fn struct_param_classes(typ: TypeId, types: &TypeTable) -> Option<Vec<RegCla
         return None;
     }
     match SysVAmd64Abi::new().classify_param(typ, types) {
-        ArgClass::Direct { classes, .. } if classes.len() == 2 => Some(classes),
+        ArgClass::Direct { classes, .. } if !classes.is_empty() => Some(classes),
         _ => None,
     }
 }
@@ -154,41 +154,36 @@ pub fn sse_struct_regs(typ: TypeId, types: &TypeTable) -> Option<usize> {
     }
 }
 
-/// The single scalar an aggregate consists of, seen through one-member structs
-/// and unions and one-element arrays, or `None` if it holds anything else.
-///
-/// System V classifies `long double` as X87 plus X87UP and binary128 as SSE
-/// plus SSEUP, and in both the *pair* is the unit: an aggregate holding nothing
-/// besides one of them is passed and returned exactly as the bare scalar is.
-/// The moment anything shares an eightbyte the merge rules apply instead, and
-/// gcc confirms both edges -- `union { long double v; double d; }` is MEMORY,
-/// and `union { __float128 v; double d[2]; }` really is two SSE registers.
-fn sole_scalar_content(ty: TypeId, types: &TypeTable) -> Option<TypeId> {
-    let inner = match types.kind(ty) {
-        TypeKind::Struct | TypeKind::Union => {
-            let typ = types.get(ty);
-            let composite = typ.composite.as_ref()?;
-            match composite.members.as_slice() {
-                [only] => sole_scalar_content(only.typ, types)?,
-                _ => return None,
-            }
+/// Internal AMD64 psABI 3.2.3 eightbyte classes used while classifying an
+/// aggregate before projecting to `ArgClass`. Keeping `SseUp`, `X87`, and
+/// `X87Up` through the field-merge step implements the exact psABI merge and
+/// post-merge rules (e.g., `INTEGER` overriding `X87`/`X87UP`, and `SSE` +
+/// `SSEUP` collapsing into a single 128-bit XMM register).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SysVClass {
+    NoClass,
+    Integer,
+    Sse,
+    SseUp,
+    X87,
+    X87Up,
+    Memory,
+}
+
+impl SysVClass {
+    /// Merge two eightbyte classes per AMD64 psABI 3.2.3p2.
+    fn merge(self, other: Self) -> Self {
+        use SysVClass::*;
+        match (self, other) {
+            (a, b) if a == b => a,
+            (NoClass, b) => b,
+            (a, NoClass) => a,
+            (Memory, _) | (_, Memory) => Memory,
+            (Integer, _) | (_, Integer) => Integer,
+            (X87 | X87Up, _) | (_, X87 | X87Up) => Memory,
+            _ => Sse,
         }
-        // A sixteen-byte vector is one SSE+SSEUP unit, as its carrier is.
-        TypeKind::Array if types.is_vector(ty) => {
-            return (types.byte_size(ty) == MAX_AGGREGATE_BYTES)
-                .then(|| super::native_vector_carrier(ty, types));
-        }
-        TypeKind::Array => {
-            let typ = types.get(ty);
-            if typ.extent != ArrayExtent::Known(1) {
-                return None;
-            }
-            sole_scalar_content(typ.base?, types)?
-        }
-        _ => return Some(ty),
-    };
-    // An over-aligned or padded wrapper is not the scalar; it is bigger.
-    (types.byte_size(ty) == types.byte_size(inner)).then_some(inner)
+    }
 }
 
 /// A floating complex type's argument class.
@@ -291,7 +286,7 @@ impl SysVAmd64Abi {
     }
 
     /// Merge `cls` into every eightbyte overlapped by `[start_bit, end_bit)`.
-    fn merge_bit_range(classes: &mut [RegClass], start_bit: u32, end_bit: u32, cls: RegClass) {
+    fn merge_bit_range(classes: &mut [SysVClass], start_bit: u32, end_bit: u32, cls: SysVClass) {
         if end_bit <= start_bit {
             return;
         }
@@ -307,13 +302,13 @@ impl SysVAmd64Abi {
     /// Walk `ty` placed at absolute bit offset `base_bit_offset` within the
     /// enclosing aggregate, merging each leaf's class into the eightbytes it
     /// overlaps. Returns `false` if any leaf forces MEMORY classification
-    /// (psABI 3.2.3: x87 `long double`, one-lane float vector wrapper, or an
-    /// unaligned scalar/vector/complex field).
+    /// (psABI 3.2.3: one-lane float vector wrapper, `long double _Complex`, or
+    /// an unaligned scalar/vector/complex field).
     fn collect_eightbyte_classes(
         &self,
         ty: TypeId,
         base_bit_offset: u32,
-        classes: &mut [RegClass],
+        classes: &mut [SysVClass],
         types: &TypeTable,
     ) -> bool {
         // Complex types must be checked before `is_float`/`is_integer` because
@@ -323,14 +318,14 @@ impl SysVAmd64Abi {
             if align_bits > 8 && !base_bit_offset.is_multiple_of(align_bits) {
                 return false;
             }
-            let kind = types.kind(ty);
-            if kind == TypeKind::LongDouble {
+            let base_kind = types.kind(types.complex_base(ty));
+            if base_kind == TypeKind::LongDouble {
                 return false;
             }
-            let cls = if is_float(kind) {
-                RegClass::Sse
+            let cls = if is_float(base_kind) {
+                SysVClass::Sse
             } else {
-                RegClass::Integer
+                SysVClass::Integer
             };
             let bits = types.value_bits(ty).get();
             Self::merge_bit_range(classes, base_bit_offset, base_bit_offset + bits, cls);
@@ -354,16 +349,19 @@ impl SysVAmd64Abi {
         let kind = types.kind(ty);
 
         if kind == TypeKind::Array {
-            let typ = types.get(ty);
-            let Some(elem_ty) = typ.base else {
+            let Some(elem_ty) = types.base_type(ty) else {
                 return true;
             };
-            let Some(len) = typ.extent.known() else {
+            let Some(len) = types.array_extent(ty).known() else {
                 // Flexible array member contributes no bytes when passed by value.
                 return true;
             };
             let elem_bits = types.value_bits(elem_ty).get();
-            for idx in 0..len {
+            if elem_bits == 0 {
+                // Zero-sized element contributes no bytes regardless of array extent.
+                return true;
+            }
+            for idx in 0..len.get() {
                 let elem_off = base_bit_offset + (idx as u32) * elem_bits;
                 if !self.collect_eightbyte_classes(elem_ty, elem_off, classes, types) {
                     return false;
@@ -373,20 +371,24 @@ impl SysVAmd64Abi {
         }
 
         if is_aggregate(kind) {
-            let typ = types.get(ty);
-            if let Some(ref composite) = typ.composite {
+            if let Some(composite) = types.composite(ty) {
                 for member in &composite.members {
-                    match (member.bit_width, member.bit_offset) {
+                    match member.bitfield {
                         // Zero-width bit-field allocates nothing (C17 6.7.2.1p12).
-                        (Some(0), _) => continue,
+                        Some(bf) if bf.bit_width == 0 => continue,
                         // Non-zero bit-field occupies only its allocated bits and
                         // does not trigger the unaligned-field MEMORY rule.
-                        (Some(width), Some(bit_offset)) => {
+                        Some(bf) => {
                             let start =
-                                base_bit_offset + member.offset.get() as u32 * 8 + bit_offset;
-                            Self::merge_bit_range(classes, start, start + width, RegClass::Integer);
+                                base_bit_offset + member.offset.get() as u32 * 8 + bf.bit_offset;
+                            Self::merge_bit_range(
+                                classes,
+                                start,
+                                start + bf.bit_width,
+                                SysVClass::Integer,
+                            );
                         }
-                        _ => {
+                        None => {
                             let field_off = base_bit_offset + member.offset.get() as u32 * 8;
                             if !self
                                 .collect_eightbyte_classes(member.typ, field_off, classes, types)
@@ -410,25 +412,56 @@ impl SysVAmd64Abi {
                 classes,
                 base_bit_offset,
                 base_bit_offset + bits,
-                RegClass::Integer,
+                SysVClass::Integer,
             );
             return true;
         }
 
         if is_float(kind) {
-            if kind == TypeKind::LongDouble {
-                return false;
-            }
             let align_bits = (types.align(ty).bytes() as u32) * 8;
             if align_bits > 8 && !base_bit_offset.is_multiple_of(align_bits) {
                 return false;
+            }
+            if kind == TypeKind::LongDouble {
+                // psABI 3.2.3: x87 80-bit long double occupies two eightbytes:
+                // low 8 bytes are X87, upper bytes are X87UP.
+                Self::merge_bit_range(
+                    classes,
+                    base_bit_offset,
+                    base_bit_offset + EIGHTBYTE_BITS,
+                    SysVClass::X87,
+                );
+                Self::merge_bit_range(
+                    classes,
+                    base_bit_offset + EIGHTBYTE_BITS,
+                    base_bit_offset + 2 * EIGHTBYTE_BITS,
+                    SysVClass::X87Up,
+                );
+                return true;
+            }
+            if kind == TypeKind::Float128 {
+                // psABI 3.2.3: __float128 and 16-byte SSE vectors occupy two
+                // eightbytes: low 8 bytes are SSE, upper 8 bytes are SSEUP.
+                Self::merge_bit_range(
+                    classes,
+                    base_bit_offset,
+                    base_bit_offset + EIGHTBYTE_BITS,
+                    SysVClass::Sse,
+                );
+                Self::merge_bit_range(
+                    classes,
+                    base_bit_offset + EIGHTBYTE_BITS,
+                    base_bit_offset + 2 * EIGHTBYTE_BITS,
+                    SysVClass::SseUp,
+                );
+                return true;
             }
             let bits = types.value_bits(ty).get();
             Self::merge_bit_range(
                 classes,
                 base_bit_offset,
                 base_bit_offset + bits,
-                RegClass::Sse,
+                SysVClass::Sse,
             );
             return true;
         }
@@ -437,7 +470,7 @@ impl SysVAmd64Abi {
     }
 
     /// Classify a complete aggregate type into ArgClass.
-    fn classify_aggregate(&self, ty: TypeId, types: &TypeTable) -> ArgClass {
+    fn classify_aggregate(&self, ty: TypeId, types: &TypeTable, is_return: bool) -> ArgClass {
         let size_bytes = types.byte_size(ty);
 
         // Rule: Aggregates larger than 2 eightbytes (16 bytes) go to MEMORY
@@ -453,10 +486,10 @@ impl SysVAmd64Abi {
             return ArgClass::Ignore;
         }
 
-        // Flatten every leaf at its absolute bit offset into eightbytes (ARCH-1).
+        // Flatten every leaf at its absolute bit offset into eightbytes.
         let size_bits = types.value_bits(ty);
         let num_eightbytes = size_bits.get().div_ceil(EIGHTBYTE_BITS) as usize;
-        let mut classes = vec![RegClass::NoClass; num_eightbytes];
+        let mut classes = vec![SysVClass::NoClass; num_eightbytes];
         if !self.collect_eightbyte_classes(ty, 0, &mut classes, types) {
             return ArgClass::Indirect {
                 align: types.align(ty),
@@ -464,42 +497,81 @@ impl SysVAmd64Abi {
             };
         }
 
-        // SSE+SSEUP is one register, not two: the upper eightbyte of a
-        // binary128 never travels on its own. `classes` counts *registers* --
-        // a scalar `__float128` has always answered a single Sse with a
-        // 128-bit size -- so an aggregate holding nothing else must answer the
-        // same, or the value is split across xmm0 and xmm1 and a gcc-compiled
-        // peer reads half of it.
-        //
-        // The restriction to *sole* content is load-bearing:
-        // `union { __float128 v; double d[2]; }` merges SSEUP with SSE and
-        // really is two registers, which gcc confirms.
-        if sole_scalar_content(ty, types)
-            .is_some_and(|inner| types.kind(inner) == TypeKind::Float128)
-        {
-            return ArgClass::Direct {
-                classes: vec![RegClass::Sse],
-                size_bits,
+        // Post-merge cleanup per AMD64 psABI 3.2.3p2 step 5:
+        // (a) If one of the classes is MEMORY, the whole argument is MEMORY.
+        if classes.contains(&SysVClass::Memory) {
+            return ArgClass::Indirect {
+                align: types.align(ty),
+                size_bytes,
             };
         }
+        // (b) If X87UP is not preceded by X87, the whole argument is MEMORY.
+        for i in 0..classes.len() {
+            if classes[i] == SysVClass::X87Up && (i == 0 || classes[i - 1] != SysVClass::X87) {
+                return ArgClass::Indirect {
+                    align: types.align(ty),
+                    size_bytes,
+                };
+            }
+        }
+        // (d) If SSEUP is not preceded by SSE or SSEUP, convert it to SSE.
+        for i in 0..classes.len() {
+            if classes[i] == SysVClass::SseUp
+                && (i == 0 || !matches!(classes[i - 1], SysVClass::Sse | SysVClass::SseUp))
+            {
+                classes[i] = SysVClass::Sse;
+            }
+        }
 
-        // Post-merge cleanup: if any eightbyte is MEMORY, the whole thing is MEMORY
-        if classes.contains(&RegClass::Memory) {
+        // Remove trailing NO_CLASS.
+        while classes.last() == Some(&SysVClass::NoClass) {
+            classes.pop();
+        }
+
+        if classes.is_empty() {
+            return ArgClass::Ignore;
+        }
+
+        // X87 + X87UP returns in st(0), and as a parameter is passed in MEMORY.
+        if classes == [SysVClass::X87, SysVClass::X87Up] {
+            return if is_return {
+                ArgClass::X87 { size_bits }
+            } else {
+                ArgClass::Indirect {
+                    align: types.align(ty),
+                    size_bytes,
+                }
+            };
+        }
+        if classes
+            .iter()
+            .any(|c| matches!(c, SysVClass::X87 | SysVClass::X87Up))
+        {
             return ArgClass::Indirect {
                 align: types.align(ty),
                 size_bytes,
             };
         }
 
-        // Remove trailing NO_CLASS
-        while classes.last() == Some(&RegClass::NoClass) {
-            classes.pop();
+        // SSE + SSEUP is a single 128-bit XMM register, not two eightbyte regs.
+        if classes == [SysVClass::Sse, SysVClass::SseUp] {
+            return ArgClass::Direct {
+                classes: vec![RegClass::Sse],
+                size_bits,
+            };
         }
 
-        if classes.is_empty() {
-            ArgClass::Ignore
-        } else {
-            ArgClass::Direct { classes, size_bits }
+        let reg_classes: Vec<RegClass> = classes
+            .into_iter()
+            .map(|c| match c {
+                SysVClass::Integer => RegClass::Integer,
+                SysVClass::Sse => RegClass::Sse,
+                other => unreachable!("unexpected SysVClass after post-merge cleanup: {other:?}"),
+            })
+            .collect();
+        ArgClass::Direct {
+            classes: reg_classes,
+            size_bits,
         }
     }
 }
@@ -602,11 +674,13 @@ impl Abi for SysVAmd64Abi {
 
         // Aggregate types (struct, union, array)
         if is_aggregate(kind) {
-            return self.classify_aggregate(ty, types);
+            return self.classify_aggregate(ty, types, false);
         }
 
-        // Arrays decay to pointers in parameter context
-        if kind == TypeKind::Array {
+        // Arrays decay to pointers in parameter context. On System V AMD64,
+        // `__builtin_va_list` is `struct __va_list_tag[1]`, so as a parameter
+        // it also decays to a pointer in one GP register.
+        if kind == TypeKind::Array || kind == TypeKind::VaList {
             return ArgClass::Direct {
                 classes: vec![RegClass::Integer],
                 size_bits: Bits::new(64), // Pointer size
@@ -691,19 +765,7 @@ impl Abi for SysVAmd64Abi {
 
         // Aggregate types
         if is_aggregate(kind) {
-            // X87 + X87UP comes back in st(0), exactly as the bare scalar
-            // does: gcc emits `fld1; ret` for
-            // `struct R { long double v; } f(void)`. Only the *return*
-            // differs -- as an argument the class is MEMORY, which
-            // `classify_aggregate` already answers with `Indirect`.
-            if sole_scalar_content(ty, types)
-                .is_some_and(|inner| types.kind(inner) == TypeKind::LongDouble)
-            {
-                return ArgClass::X87 {
-                    size_bits: types.value_bits(ty),
-                };
-            }
-            return self.classify_aggregate(ty, types);
+            return self.classify_aggregate(ty, types, true);
         }
 
         // Default
@@ -716,7 +778,7 @@ mod tests {
     use super::*;
 
     use crate::target::{Arch, Os, Target};
-    use crate::types::{CompositeType, MemberAlign, StructMember, Type};
+    use crate::types::{MemberAlign, RecordDef, StructMember, Type};
 
     #[test]
     fn test_abi_creation() {
@@ -734,27 +796,23 @@ mod tests {
     fn wrap(types: &mut TypeTable, member: TypeId) -> TypeId {
         let size = types.byte_size(member);
         let align = types.align(member);
-        types.intern(Type::struct_type(CompositeType {
+        types.intern_struct(RecordDef {
             tag: None,
             members: vec![StructMember {
                 name: crate::strings::StringId::default(),
                 typ: member,
                 offset: crate::units::ByteSize::ZERO,
-                bit_width: None,
-                bit_offset: None,
-                access_bytes: None,
+                bitfield: None,
                 align: MemberAlign::NATURAL,
             }],
-            enum_constants: vec![],
             size,
             align,
             member_align: align,
+            user_align: None,
             is_complete: true,
             transparent: false,
             reverse_order: false,
-            anon_id: None,
-            tag_type: None,
-        }))
+        })
     }
 
     /// `_Float16` is a floating type, scalar or wrapped.
@@ -883,38 +941,32 @@ mod tests {
         // edge that makes the "sole content" restriction load-bearing.
         let d = types.double_id;
         let arr2 = types.intern(Type::array(d, 2));
-        let mixed = types.intern(Type::union_type(CompositeType {
+        let mixed = types.intern_union(RecordDef {
             tag: None,
             members: vec![
                 StructMember {
                     name: crate::strings::StringId::default(),
                     typ: q,
                     offset: crate::units::ByteSize::ZERO,
-                    bit_width: None,
-                    bit_offset: None,
-                    access_bytes: None,
+                    bitfield: None,
                     align: MemberAlign::NATURAL,
                 },
                 StructMember {
                     name: crate::strings::StringId::default(),
                     typ: arr2,
                     offset: crate::units::ByteSize::ZERO,
-                    bit_width: None,
-                    bit_offset: None,
-                    access_bytes: None,
+                    bitfield: None,
                     align: MemberAlign::NATURAL,
                 },
             ],
-            enum_constants: vec![],
             size: crate::units::ByteSize::new(16),
             align: crate::units::Align::of_bytes(16),
             member_align: crate::units::Align::of_bytes(16),
+            user_align: None,
             is_complete: true,
             transparent: false,
             reverse_order: false,
-            anon_id: None,
-            tag_type: None,
-        }));
+        });
         assert!(
             matches!(abi.classify_param(mixed, &types),
                      ArgClass::Direct { ref classes, .. } if classes.len() == 2),
@@ -962,7 +1014,7 @@ mod tests {
         let abi = SysVAmd64Abi::new();
         let types = x86_types();
         for base in [types.float_id, types.double_id, types.float128_id] {
-            let c = types.make_complex(base);
+            let c = types.make_complex(base).unwrap();
             assert_eq!(
                 abi.classify_return(c, &types),
                 abi.classify_param(c, &types),
@@ -970,7 +1022,7 @@ mod tests {
                 types.kind(base)
             );
         }
-        let q = types.make_complex(types.float128_id);
+        let q = types.make_complex(types.float128_id).unwrap();
         assert_eq!(
             abi.classify_return(q, &types),
             ArgClass::Indirect {
@@ -978,7 +1030,7 @@ mod tests {
                 size_bytes: ByteSize::new(32)
             }
         );
-        let ld = types.make_complex(types.longdouble_id);
+        let ld = types.make_complex(types.longdouble_id).unwrap();
         assert!(matches!(
             abi.classify_param(ld, &types),
             ArgClass::Indirect { .. }
@@ -1002,19 +1054,17 @@ mod tests {
             name: crate::strings::StringId::default(),
             typ,
             offset: ByteSize::new(offset),
-            bit_width: None,
-            bit_offset: None,
-            access_bytes: None,
+            bitfield: None,
             align: MemberAlign::NATURAL,
         };
         let make_struct = |types: &mut TypeTable, members, size, align| {
-            let mut c = CompositeType::incomplete(None);
+            let mut c = RecordDef::incomplete(None);
             c.members = members;
             c.size = ByteSize::new(size);
             c.align = Align::of_bytes(align);
             c.member_align = c.align;
             c.is_complete = true;
-            types.intern(Type::struct_type(c))
+            types.intern_struct(c)
         };
 
         let (char_id, int_id, long_id, float_id, double_id) = (
@@ -1070,6 +1120,25 @@ mod tests {
             ArgClass::Indirect {
                 align: Align::of_bytes(1),
                 size_bytes: ByteSize::new(9),
+            }
+        );
+
+        // CALL-13: struct S { int x; struct E {} a[3_000_000_000UL]; };
+        // Classifying an array of zero-sized elements must not iterate `len`
+        // times (would take minutes on 3e9 elements).
+        let empty_ty = make_struct(&mut types, vec![], 0, 1);
+        let huge_zero_arr = types.intern(Type::array(empty_ty, 3_000_000_000));
+        let with_zero_arr = make_struct(
+            &mut types,
+            vec![field(int_id, 0), field(huge_zero_arr, 4)],
+            4,
+            4,
+        );
+        assert_eq!(
+            abi.classify_param(with_zero_arr, &types),
+            ArgClass::Direct {
+                classes: vec![RegClass::Integer],
+                size_bits: Bits::new(32),
             }
         );
     }

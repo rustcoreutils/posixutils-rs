@@ -74,8 +74,15 @@ enum PlaceAt {
 pub(crate) struct CompoundAssign {
     /// The operator.
     pub(crate) op: AssignOp,
-    /// `E1`'s type: what the left operand is read at and what the result
-    /// converts back to.
+    /// `E1`'s promoted type used for the left operand and the usual arithmetic
+    /// conversions. Equal to `target_typ` except for bit-fields narrower than
+    /// `int` (or `int`-width), where C17 6.3.1.1p2 promotes the field before
+    /// the arithmetic without changing the destination type.
+    pub(crate) lhs_typ: TypeId,
+    /// `E1`'s declared type: what the computed result converts back to before
+    /// storing (C17 6.5.16.2p3). Kept distinct from `lhs_typ` so a `_Bool`
+    /// bit-field converts directly from the arithmetic type to `_Bool`
+    /// (C17 6.3.1.2) rather than truncating through `int`.
     pub(crate) target_typ: TypeId,
     /// `E2`'s type **as written**, before any conversion. For pointer
     /// arithmetic it is the type of the already-scaled addend.
@@ -97,6 +104,7 @@ impl CompoundAssign {
     pub(crate) fn new(op: AssignOp, target_typ: TypeId, value_typ: TypeId) -> Self {
         Self {
             op,
+            lhs_typ: target_typ,
             target_typ,
             value_typ,
             is_ptr_arith: false,
@@ -121,9 +129,9 @@ pub(crate) fn compound_assign_arith_type(types: &TypeTable, ca: &CompoundAssign)
     if ca.is_ptr_arith {
         types.long_id
     } else if matches!(ca.op, AssignOp::ShlAssign | AssignOp::ShrAssign) {
-        types.integer_promote(ca.target_typ)
+        types.integer_promote(ca.lhs_typ)
     } else {
-        types.common_type(ca.target_typ, ca.value_typ)
+        types.common_type(ca.lhs_typ, ca.value_typ)
     }
 }
 
@@ -1801,15 +1809,13 @@ impl<'a> super::linearize::Linearizer<'a> {
         let mut widen = |v| self.emit_convert(v, base_typ, work_typ);
         let left = (widen(left.0), widen(left.1));
         let right = (widen(right.0), widen(right.1));
-        let call_result = self.emit_complex_rtlib_call(
-            routine_fn,
-            left,
-            right,
-            work_typ,
-            self.types.make_complex(work_typ),
-        );
-        let (real, imag, _, _) =
-            self.load_complex_halves(call_result, self.types.make_complex(work_typ));
+        let work_complex = self
+            .types
+            .make_complex(work_typ)
+            .expect("complex rtlib work_typ is floating");
+        let call_result =
+            self.emit_complex_rtlib_call(routine_fn, left, right, work_typ, work_complex);
+        let (real, imag, _, _) = self.load_complex_halves(call_result, work_complex);
         (
             self.emit_convert(real, work_typ, base_typ),
             self.emit_convert(imag, work_typ, base_typ),
@@ -2042,7 +2048,8 @@ impl<'a> super::linearize::Linearizer<'a> {
     ) -> PseudoId {
         let callee = self.library_function_name(self.strings.get(callee));
         let in_place = self.types.fp_format(typ).is_some_and(|fmt| {
-            crate::arch::mapping::computes_in_place(Opcode::Sqrt, fmt, self.target, self.isa)
+            let features = crate::arch::mapping::TargetFeatures::from_target(self.target, self.isa);
+            crate::arch::mapping::computes_in_place(Opcode::Sqrt, fmt, self.target, features)
         });
         let sqrt = |lin: &mut Self| lin.emit_libm_insn(Opcode::Sqrt, &[x], typ, &callee);
         match errno {
@@ -2323,6 +2330,9 @@ impl<'a> super::linearize::Linearizer<'a> {
             self.current_bb,
             None,
         );
+        if let Some(temps) = self.full_expr_temps.last_mut() {
+            temps.push(sym);
+        }
         sym
     }
 
@@ -2372,7 +2382,7 @@ impl<'a> super::linearize::Linearizer<'a> {
     pub(crate) fn frame_temp_addr(&mut self, prefix: &str, typ: TypeId) -> PseudoId {
         let sym = self.frame_temp(prefix, typ);
         let addr = self.alloc_reg_pseudo();
-        let ptr_type = self.types.pointer_to(typ);
+        let ptr_type = self.types.pointer_to_or_void(typ);
         self.emit(Instruction::sym_addr(addr, sym, ptr_type));
         addr
     }
@@ -2884,7 +2894,7 @@ impl<'a> super::linearize::Linearizer<'a> {
         then_bb: BasicBlockId,
         else_bb: BasicBlockId,
     ) {
-        let cond = self.controlling_value(cond);
+        let cond = self.with_full_expr_temps(|lin| lin.controlling_value(cond));
         self.branch_on(cond, then_bb, else_bb);
     }
 
@@ -3154,7 +3164,7 @@ impl<'a> super::linearize::Linearizer<'a> {
             _ => return None,
         };
         let info = self.types.find_member(struct_type, member)?;
-        info.bitfield().map(|bf| bf.bit_width)
+        info.bitfield.map(|bf| bf.bit_width)
     }
 
     /// The place a struct or union member occupies, relative to `base`.
@@ -3170,7 +3180,7 @@ impl<'a> super::linearize::Linearizer<'a> {
             .types
             .find_member(struct_type, member)
             .unwrap_or_else(|| MemberInfo::standing_in(target_typ));
-        let at = match info.bitfield() {
+        let at = match info.bitfield {
             // The target expression's type, not the member's declared one:
             // they name the same width and sign, and only the expression's
             // carries the object's qualifiers (C17 6.5.2.3p3), which is what
@@ -3269,13 +3279,14 @@ impl<'a> super::linearize::Linearizer<'a> {
         let arith_size = self.types.value_bits(arith_type);
         let opcode = compound_assign_opcode(self.types, ca.op, arith_type);
 
-        // Both operands into the arithmetic type. The left one is the object's
-        // current value, read at the target's type; the right one is whatever
-        // it was written as.
+        // Both operands into the arithmetic type. The left one arrives at
+        // `ca.lhs_typ` (the target's promoted type for narrow bit-fields,
+        // `ca.target_typ` otherwise); the right one is whatever it was written
+        // as.
         let lhs = if ca.is_ptr_arith {
             lhs
         } else {
-            self.emit_convert(lhs, ca.target_typ, arith_type)
+            self.emit_convert(lhs, ca.lhs_typ, arith_type)
         };
         let rhs = if ca.is_ptr_arith {
             rhs
@@ -3356,6 +3367,74 @@ impl<'a> super::linearize::Linearizer<'a> {
             Some((bit_width, typ)) => self.narrow_to_bitfield(new, bit_width, typ),
             None => new,
         }
+    }
+
+    /// Lower prefix/postfix `++`/`--` on a `_Complex` lvalue (GNU extension:
+    /// adds or subtracts 1 on the real part, preserving the imaginary part).
+    pub(crate) fn emit_complex_incdec(
+        &mut self,
+        operand: &Expr,
+        is_inc: bool,
+        is_prefix: bool,
+    ) -> PseudoId {
+        let target_typ = self.expr_type(operand);
+        let base_typ = self.types.complex_base(target_typ);
+        let base_bits = self.types.value_bits(base_typ);
+        let target_addr = self.linearize_lvalue(operand);
+        let current = self.readable_storage(target_addr, target_typ);
+        let current = self.complex_in_native_order(current, target_typ);
+        let (old_re, old_im, _, _) =
+            self.load_complex_halves_with_access(current, target_typ, Access::default());
+
+        let saved_old = if !is_prefix {
+            let tmp = self.frame_temp_addr("__cpost", target_typ);
+            let imag_offset = i64::from(base_bits.bytes_exact());
+            self.emit(Instruction::store(old_re, tmp, 0, base_typ, base_bits));
+            self.emit(Instruction::store(
+                old_im,
+                tmp,
+                imag_offset,
+                base_typ,
+                base_bits,
+            ));
+            Some(tmp)
+        } else {
+            None
+        };
+
+        let one = if self.types.is_float(base_typ) {
+            self.emit_fconst(FloatVal::from_f64(1.0), base_typ)
+        } else {
+            self.emit_const(1, base_typ)
+        };
+        let op = if self.types.is_float(base_typ) {
+            if is_inc {
+                Opcode::FAdd
+            } else {
+                Opcode::FSub
+            }
+        } else if is_inc {
+            Opcode::Add
+        } else {
+            Opcode::Sub
+        };
+        let new_re = self.alloc_reg_pseudo();
+        self.emit(Instruction::binop(
+            op, new_re, old_re, one, base_typ, base_bits,
+        ));
+
+        let result = self.frame_temp_addr("__cinc", target_typ);
+        let imag_offset = i64::from(base_bits.bytes_exact());
+        self.emit(Instruction::store(new_re, result, 0, base_typ, base_bits));
+        self.emit(Instruction::store(
+            old_im,
+            result,
+            imag_offset,
+            base_typ,
+            base_bits,
+        ));
+        self.copy_complex(target_addr, 0, result, target_typ);
+        saved_old.unwrap_or(result)
     }
 
     /// Copy the complex value at `src` to `dst + offset`, both of type
@@ -3511,10 +3590,27 @@ impl<'a> super::linearize::Linearizer<'a> {
             // (`take((s = a1), sbump(&s))`) cannot overwrite the assigned value
             // and a volatile target is never re-read.
             if self.aggregate_travels_by_value(target_typ) {
-                self.emit_block_copy(target_addr, value_addr, target_size_bytes, vol);
+                if !detach_result {
+                    self.emit_block_copy(target_addr, value_addr, target_size_bytes, vol);
+                    return self.emit_const(0, target_typ);
+                }
+                // Copy into a detached non-volatile temp first, then write
+                // `target_addr` and return the value from the temp so a
+                // volatile target is never re-read (LINA-7).
+                let copy = self.frame_temp_addr("__sassign", target_typ);
+                let src_vol = BlockVolatility {
+                    dst: Access::default(),
+                    src: vol.src,
+                };
+                let dst_vol = BlockVolatility {
+                    dst: vol.dst,
+                    src: Access::default(),
+                };
+                self.emit_block_copy(copy, value_addr, target_size_bytes, src_vol);
+                self.emit_block_copy(target_addr, copy, target_size_bytes, dst_vol);
                 let size = self.types.value_bits(target_typ);
                 let value = self.alloc_pseudo();
-                self.emit(Instruction::load(value, target_addr, 0, target_typ, size));
+                self.emit(Instruction::load(value, copy, 0, target_typ, size));
                 return value;
             }
             if detach_result && target_size_bytes.get() > 0 {
@@ -3612,11 +3708,11 @@ impl<'a> super::linearize::Linearizer<'a> {
                     _ => (target_typ, lhs),
                 };
                 let ca = CompoundAssign {
+                    lhs_typ: eff_target_typ,
                     is_ptr_arith,
-                    ..CompoundAssign::new(op, eff_target_typ, value_typ)
+                    ..CompoundAssign::new(op, target_typ, value_typ)
                 };
-                let res = self.compound_assign_value(&ca, lhs_conv, rhs);
-                self.emit_convert(res, eff_target_typ, target_typ)
+                self.compound_assign_value(&ca, lhs_conv, rhs)
             }
         };
 

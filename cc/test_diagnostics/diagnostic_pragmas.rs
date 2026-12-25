@@ -95,3 +95,64 @@ fn diagnostic_pragma_ignored_attributes_format() {
         );
     }
 }
+
+/// `#pragma GCC diagnostic push/pop/ignored/warning/error` controls warning
+/// severity scoped by source location (DRIVER-6).
+#[test]
+fn diagnostic_pragma_controls_warning_severity_by_location() {
+    let ignored_src = r#"#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wpointer-sign"
+int f(void) { unsigned char *p = 0; char *q = p; return q != 0; }
+#pragma GCC diagnostic pop
+"#;
+    let res = compile("diag_pragma_ignored", ignored_src, &["-Wall", "-Werror"]);
+    assert!(
+        res.success,
+        "expected ignored under -Werror:\n{}",
+        res.stderr
+    );
+    assert!(
+        diagnostics("diag_pragma_ignored", ignored_src, &["-Wall", "-Werror"]).is_empty(),
+        "expected no warnings"
+    );
+
+    let pop_src = r#"#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wpointer-sign"
+int f1(void) { unsigned char *p = 0; char *q = p; return q != 0; }
+#pragma GCC diagnostic pop
+int f2(void) { unsigned char *p = 0; char *q = p; return q != 0; }
+"#;
+    let res = compile("diag_pragma_pop", pop_src, &["-Wall", "-Werror"]);
+    assert!(!res.success, "after pop, -Werror must reject line 5");
+    let got = diagnostics("diag_pragma_pop", pop_src, &["-Wall", "-Werror"]);
+    assert_eq!(got.len(), 1, "{got:#?}");
+    assert!(got[0].starts_with("5:"), "{got:#?}");
+
+    let err_src = r#"#pragma GCC diagnostic error "-Wpointer-sign"
+int f(void) { unsigned char *p = 0; char *q = p; return q != 0; }
+"#;
+    let res = compile("diag_pragma_err", err_src, &[]);
+    assert!(!res.success, "pragma error must fail even without -Werror");
+    let got = diagnostics("diag_pragma_err", err_src, &[]);
+    assert_eq!(got.len(), 1, "{got:#?}");
+    assert!(
+        got[0].contains("error:") && got[0].contains("-Werror=pointer-sign"),
+        "{got:#?}"
+    );
+
+    let warn_src = r#"#pragma GCC diagnostic warning "-Wpointer-sign"
+int f(void) { unsigned char *p = 0; char *q = p; return q != 0; }
+"#;
+    let res = compile("diag_pragma_warn", warn_src, &["-Wall", "-Werror"]);
+    assert!(
+        res.success,
+        "pragma warning must downgrade -Werror back to warning:\n{}",
+        res.stderr
+    );
+    let got = diagnostics("diag_pragma_warn", warn_src, &["-Wall", "-Werror"]);
+    assert_eq!(got.len(), 1, "{got:#?}");
+    assert!(
+        got[0].contains("warning:") && got[0].contains("-Wpointer-sign"),
+        "{got:#?}"
+    );
+}

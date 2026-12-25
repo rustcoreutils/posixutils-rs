@@ -29,6 +29,7 @@
 use super::constfold::{at_width, unambiguous_at, CmpDomain, Outcomes};
 use super::{Function, Instruction, Opcode, PseudoId, PseudoKind};
 use crate::float::FloatVal;
+use crate::types::TypeId;
 use std::collections::HashMap;
 
 /// The constant visible at a pseudo, seeing through `Copy` chains.
@@ -69,15 +70,21 @@ pub(crate) struct ConstMap {
 
 impl ConstMap {
     pub(crate) fn new(func: &Function) -> Self {
+        assert_eq!(
+            func.form,
+            super::IrForm::Ssa,
+            "internal compiler error: ConstMap requires SSA form (got {:?} in `{}`)",
+            func.form,
+            func.name
+        );
         let mut vals = HashMap::new();
         let mut fvals = HashMap::new();
         for p in &func.pseudos {
             match &p.kind {
                 PseudoKind::Val(v) => {
-                    // I1 should make this unique. If it is not, a release
-                    // build has no validator to say so, and folding the wrong
-                    // one silently is worse than not folding: poison the
-                    // entry.
+                    // I1 requires unique definitions; if a malformed input ever
+                    // disagrees on the value of one pseudo, poison the entry
+                    // rather than folding the wrong constant.
                     if let Some(prev) = vals.insert(p.id, *v) {
                         if prev != *v {
                             vals.remove(&p.id);
@@ -115,9 +122,6 @@ impl ConstMap {
                 }
             }
         }
-        // An inline-asm output's recorded definition says nothing about its
-        // value; see `Function::asm_defined_pseudos`.
-        poisoned.extend(func.asm_defined_pseudos());
 
         for id in poisoned {
             copies.remove(&id);
@@ -263,6 +267,7 @@ pub(crate) struct CmpFact {
     pub(crate) rhs: PseudoId,
     pub(crate) domain: CmpDomain,
     pub(crate) width: u32,
+    pub(crate) src_typ: Option<TypeId>,
 }
 
 /// What a 0-or-1 value says about the operands of the comparisons it was
@@ -342,6 +347,7 @@ impl CmpFacts {
                 rhs: consts.root(insn.src[1], width),
                 domain,
                 width,
+                src_typ: insn.src_typ,
             },
         );
     }
@@ -372,6 +378,7 @@ impl CmpFacts {
             rhs: consts.root(rhs, width),
             domain: CmpDomain::Float,
             width,
+            src_typ: None,
         };
         aligned_mask(pair, fact).is_some_and(|m| !m.contains(Outcomes::UN))
     }
@@ -710,32 +717,42 @@ mod tests {
         );
     }
 
-    /// An inline-asm output is defined twice, once by the asm, so a copy
-    /// into it says nothing about its value.
+    /// An inline-asm output is defined exclusively by `Opcode::Asm` (strict
+    /// SSA), so `ConstMap` treats it as an unknown opaque value.
     #[test]
     fn an_asm_output_is_no_copy() {
         let mut f = chain(7, 32, 8);
+        f.add_pseudo(Pseudo::reg(PseudoId(9), 9));
+        f.next_pseudo = 10;
         let mut asm = Instruction::new(Opcode::Asm);
         asm.extra_mut().asm_data = Some(Box::new(crate::ir::AsmData {
             template: String::new(),
             outputs: vec![crate::ir::AsmConstraint::new(
-                PseudoId(2),
+                PseudoId(9),
                 "=r",
                 crate::target::Arch::X86_64,
                 Bits::new(32),
             )],
-            inputs: vec![],
+            inputs: vec![crate::ir::AsmConstraint {
+                matching_output: Some(0),
+                ..crate::ir::AsmConstraint::new(
+                    PseudoId(2),
+                    "0",
+                    crate::target::Arch::X86_64,
+                    Bits::new(32),
+                )
+            }],
             clobbers: vec![],
             goto_labels: vec![],
         }));
         f.blocks[0].insns.insert(2, asm);
         let m = ConstMap::new(&f);
-        assert_eq!(m.get(PseudoId(2)), None);
-        assert_eq!(m.root(PseudoId(2), 32), PseudoId(2));
+        assert_eq!(m.get(PseudoId(9)), None);
+        assert_eq!(m.root(PseudoId(9), 32), PseudoId(9));
     }
 
     /// A shared DAG of `Select` combinators must run in linear time via
-    /// memoization instead of walking up to 3^16 paths (OPTS-12).
+    /// memoization instead of walking up to 3^16 paths.
     #[test]
     fn relation_memoizes_shared_select_dag() {
         let types = TypeTable::new(&Target::host());

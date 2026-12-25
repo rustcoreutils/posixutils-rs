@@ -17,7 +17,7 @@ use super::parser::{ParseResult, Parser};
 use crate::diag::{self, Position};
 use crate::strings::StringId;
 use crate::symbol::{Linkage, SymbolId};
-use crate::types::{TypeId, TypeKind};
+use crate::types::TypeId;
 
 /// What a declaration's attributes are recorded against: every declaration
 /// of a name with linkage is one entity, however many symbols the parser
@@ -176,19 +176,19 @@ impl Parser<'_> {
         };
         match query.name.trim_matches('_') {
             "aligned" => t.explicit_align.is_some_and(|a| wanted(u64::from(a))),
-            "packed" => t
-                .composite
-                .as_ref()
+            "packed" => self
+                .types
+                .composite(typ)
                 .is_some_and(|c| !c.members.is_empty() && c.members.iter().all(|m| m.align.packed)),
             "vector_size" => self.types.is_vector(typ) && wanted(self.types.byte_size(typ).get()),
-            "transparent_union" => t.composite.as_ref().is_some_and(|c| c.transparent),
-            "scalar_storage_order" => t.composite.as_ref().is_some_and(|c| c.reverse_order),
+            "transparent_union" => self.types.composite(typ).is_some_and(|c| c.transparent),
+            "scalar_storage_order" => self.types.composite(typ).is_some_and(|c| c.reverse_order),
             "noreturn" => {
-                let func = match t.kind {
-                    TypeKind::Pointer => t.base,
+                let func = match t.data {
+                    crate::types::TypeData::Pointer { to } => Some(to),
                     _ => Some(typ),
                 };
-                func.is_some_and(|f| self.types.get(f).noreturn)
+                func.is_some_and(|f| self.types.fn_type(f).is_some_and(|ft| ft.noreturn))
             }
             _ => false,
         }

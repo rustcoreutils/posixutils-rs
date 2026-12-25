@@ -1676,3 +1676,97 @@ int main(void) {
         );
     }
 }
+
+#[test]
+fn c99_complex_incdec_scalar_compound_lit_func_name_and_objsize() {
+    let code = r#"
+#include <complex.h>
+#include <stddef.h>
+#include <string.h>
+
+/* LINA-6: __func__ at file scope after a function must still be empty. */
+const char *f_before = __func__;
+int helper_fn(void) { return 0; }
+const char *f_after = __func__;
+
+/* LINA-12: &__func__ and &__func__[1] as static initializers inside a function. */
+static int check_func_static_init(void) {
+    static const char *p = &__func__[1];
+    static const char (*r)[23] = &__func__;
+    if (strcmp(p, "heck_func_static_init") != 0) return 1;
+    if (strcmp(*r, "check_func_static_init") != 0) return 2;
+    return 0;
+}
+
+/* BUILTIN-5: flexible array member and weak objects must not under-report
+   __builtin_object_size and trigger false fortify aborts. */
+struct FlexObj { int n; char data[]; };
+static struct FlexObj fl = { 3, {1, 2, 3, 4, 5, 6, 7, 8} };
+__attribute__((weak)) char weak_buf[4] = { 1, 2, 3, 4 };
+
+typedef int v4i __attribute__((vector_size(16)));
+
+int main(void) {
+    /* LINA-4 / SPEC-2: prefix and postfix ++/-- on complex types. */
+    double _Complex z = 1.0 + 2.0 * I;
+    double _Complex y = z++;
+    if (creal(y) != 1.0 || cimag(y) != 2.0) return 1;
+    if (creal(z) != 2.0 || cimag(z) != 2.0) return 2;
+    y = ++z;
+    if (creal(y) != 3.0 || cimag(y) != 2.0) return 3;
+    if (creal(z) != 3.0 || cimag(z) != 2.0) return 4;
+    y = z--;
+    if (creal(y) != 3.0 || cimag(y) != 2.0) return 5;
+    if (creal(z) != 2.0 || cimag(z) != 2.0) return 6;
+    y = --z;
+    if (creal(y) != 1.0 || cimag(y) != 2.0) return 7;
+    if (creal(z) != 1.0 || cimag(z) != 2.0) return 8;
+
+    float _Complex fz = 1.5f + 2.5fi;
+    fz++;
+    ++fz;
+    float _Complex fy = fz--;
+    if (crealf(fy) != 3.5f || cimagf(fy) != 2.5f) return 9;
+    if (crealf(fz) != 2.5f || cimagf(fz) != 2.5f) return 10;
+
+    _Complex int ci = 4 + 7i;
+    _Complex int cj = ci++;
+    if (__real__ cj != 4 || __imag__ cj != 7) return 11;
+    if (__real__ ci != 5 || __imag__ ci != 7) return 12;
+    cj = --ci;
+    if (__real__ cj != 4 || __imag__ cj != 7) return 13;
+
+    /* LINA-5: scalar compound literals with nested braces. */
+    int a = (int){{3}};
+    float b = (float){{1.5f}};
+    double _Complex c = (double _Complex){{2.5}};
+    if (a != 3) return 14;
+    if (b != 1.5f) return 15;
+    if (creal(c) != 2.5 || cimag(c) != 0.0) return 16;
+
+    /* LINA-6: file-scope __func__ empty before and after functions. */
+    if (f_before[0] != '\0' || f_after[0] != '\0') return 17;
+
+    /* LINA-12: &__func__[1] and &__func__ static initializers. */
+    if (check_func_static_init() != 0) return 18;
+
+    /* BUILTIN-5: flexible array member and weak buffer object sizes. */
+    size_t fl_sz = __builtin_object_size(&fl, 0);
+    if (fl_sz != (size_t)-1 && fl_sz < 12) return 19;
+    char src[12] = { 9, 0, 0, 0, 10, 11, 12, 13, 14, 15, 16, 17 };
+    __builtin___memcpy_chk(&fl, src, 12, __builtin_object_size(&fl, 0));
+    if (fl.data[0] != 10 || fl.data[7] != 17) return 20;
+    if (__builtin_object_size(weak_buf, 0) != (size_t)-1) return 21;
+
+    /* BUILTIN-13: __builtin_classify_type on vector returns -1. */
+    v4i vec = { 1, 2, 3, 4 };
+    if (__builtin_classify_type(vec) != -1) return 22;
+
+    return 0;
+}
+"#;
+    crate::common::compile_and_run_everywhere(
+        "complex_incdec_scalar_compound_lit_func_name_and_objsize",
+        code,
+    );
+}

@@ -1,22 +1,15 @@
-use crate::test_compile::{compile, compile_expect_error, compile_expect_warning};
+use crate::test_compile::{compile, compile_expect_error};
 
 // ============================================================================
-// #C116 — the lock-free atomic ceiling
+// Non-lock-free atomics lower to libatomic calls without warning
 // ============================================================================
 
-/// An `_Atomic` object c17 cannot access lock-free falls back to an ordinary,
-/// non-atomic access, and must say so.
-///
-/// Nothing in the suite asserted this text, so the ceiling could have moved --
-/// in either direction -- without a test noticing. It is load-bearing: gcc
-/// emits `__atomic_*` calls above it, which need `-latomic`, and c17 hands the
-/// link to the host `cc` without it (#X1).
-///
-/// The 3-byte struct is the case worth naming. It is *under* eight bytes and
-/// still not lock-free, because the hardware has no 3-byte atomic -- so the
-/// rule is "at a machine width", not "small enough".
+/// An `_Atomic` object whose width is not a lock-free machine size (1, 2, 4,
+/// or 8 bytes) lowers to `libatomic` calls (`__atomic_load`, `__atomic_store`,
+/// `__atomic_exchange`, `__atomic_compare_exchange`), matching GCC/Clang
+/// without emitting spurious non-atomic warnings or degrading to plain loads.
 #[test]
-fn diagnostics_non_lock_free_atomic_warns() {
+fn diagnostics_non_lock_free_atomic_lowers_to_libatomic_silently() {
     for (name, src) in [
         (
             "atomic_oversized_struct",
@@ -31,7 +24,13 @@ fn diagnostics_non_lock_free_atomic_warns() {
             "_Atomic long double g;\nvoid f(long double v) { g = v; }\n",
         ),
     ] {
-        compile_expect_warning(name, src, "is not atomic");
+        let run = compile(name, src, &[]);
+        assert!(run.success, "{name} should compile: {}", run.stderr);
+        assert!(
+            !run.stderr.contains("is not atomic"),
+            "{name} should use libatomic without warning, got:\n{}",
+            run.stderr
+        );
     }
 }
 

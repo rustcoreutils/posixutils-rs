@@ -87,12 +87,18 @@ pub(crate) fn stacked_argument_alignment(types: &TypeTable, ty: TypeId) -> Align
 
 /// Stage C.10: where an argument's run of `n` general registers starts.
 ///
-/// An argument whose AAPCS64 alignment is 16 -- see [`argument_alignment`] --
-/// begins at an *even* NGRN, so an odd one skips a register and leaves it
-/// unused. That is the whole of the rule: it is the alignment that decides,
-/// not the type, so a scalar `__int128`, a `struct { __int128 x; }` and a
-/// struct whose first member carries `aligned(16)` all round, while the same
-/// struct carrying `aligned(16)` on *itself* does not.
+/// Under base AAPCS64 (`StackedArgs::Granules`), an argument whose AAPCS64
+/// alignment is 16 -- see [`argument_alignment`] -- begins at an *even* NGRN,
+/// so an odd one skips a register and leaves it unused. That is the whole of
+/// the rule: it is the alignment that decides, not the type, so a scalar
+/// `__int128`, a `struct { __int128 x; }` and a struct whose first member
+/// carries `aligned(16)` all round, while the same struct carrying
+/// `aligned(16)` on *itself* does not.
+///
+/// Under Apple's ARM64 PCS (`StackedArgs::Natural`, "Writing ARM64 Code for
+/// Apple Platforms"), 16-byte-aligned register arguments are **not** rounded
+/// up to an even register number: `__int128` after one scalar in `x0` takes
+/// `(x1, x2)` rather than `(x2, x3)`.
 ///
 /// `None` means the run does not fit. Stage C.11 then sets NGRN to
 /// `num_regs`, so every later argument is on the stack as well -- unlike
@@ -103,8 +109,11 @@ pub(crate) fn gr_run_start(
     ngrn: usize,
     n: usize,
     num_regs: usize,
+    stacked: StackedArgs,
 ) -> Option<usize> {
-    let start = if argument_alignment(types, ty) == Align::of_bytes(16) {
+    let start = if stacked == StackedArgs::Granules
+        && argument_alignment(types, ty) == Align::of_bytes(16)
+    {
         (ngrn + 1) & !1
     } else {
         ngrn
@@ -299,7 +308,7 @@ fn complex_hfa_base(ty: TypeId, types: &TypeTable) -> Option<HfaBase> {
     }
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Aapcs64Abi {
     /// Apple's variant: clang, Darwin's compiler, returns small integer
     /// vectors in V0 where gcc returns them in a general register.
@@ -345,11 +354,15 @@ impl Aapcs64Abi {
         }
     }
 
-    /// Check if a type is a potential HFA base type (float or double).
+    /// Check if a type is a potential HFA base type (scalar float or double).
     /// Keyed on the member's *width* rather than its kind, so Darwin's 64-bit
     /// `long double` still answers Float64 while the base standard's 128-bit
-    /// one answers Float128.
+    /// one answers Float128. Complex types are NOT single scalar HFA elements
+    /// (a complex float flattens to two elements in `try_classify_hfa`).
     fn is_hfa_base_type(&self, kind: TypeKind, typ: TypeId, types: &TypeTable) -> Option<HfaBase> {
+        if types.is_complex(typ) {
+            return None;
+        }
         match kind {
             // AAPCS64 admits half precision as a base type.
             TypeKind::Float16 => Some(HfaBase::Float16),
@@ -367,11 +380,21 @@ impl Aapcs64Abi {
 
     /// Try to classify an aggregate as an HFA (Homogeneous Floating-Point Aggregate).
     ///
-    /// Returns Some(base, count) if the type is an HFA with up to 4 identical
-    /// float or double members, None otherwise.
+    /// Returns Some(base, count) if the type is an HFA with 1..=4 identical
+    /// floating-point or short-vector fundamental members and no padding
+    /// (total byte size equals `count * base.bytes()`).
     fn try_classify_hfa(&self, ty: TypeId, types: &TypeTable) -> Option<(HfaBase, u8)> {
         let kind = types.kind(ty);
         let typ = types.get(ty);
+
+        // A complex floating-point type flattens to two fundamental elements of
+        // its real base; complex integers are never HFAs.
+        if types.is_complex(ty) {
+            if types.is_complex_float(ty) {
+                return complex_hfa_base(ty, types).map(|b| (b, 2));
+            }
+            return None;
+        }
 
         // A vector member is one short vector (AAPCS64 4.1.2), whatever its
         // lanes: an aggregate of up to four of one size is a Homogeneous
@@ -384,63 +407,33 @@ impl Aapcs64Abi {
             };
         }
 
-        // Only structs and arrays can be HFAs
+        // Only structs, unions, and arrays can be HFAs
         if !is_aggregate(kind) && kind != TypeKind::Array {
             return None;
         }
 
         // For arrays, the element contributes however many members it has.
         if kind == TypeKind::Array {
-            let elem_ty = typ.base?;
-            let len = typ.extent.known()?;
+            let elem_ty = typ.base()?;
+            let len = typ.extent().known()?;
             let elem_kind = types.kind(elem_ty);
-            // A scalar element is one member; an aggregate element is as
-            // many as it flattens to. AAPCS64 5.9.5 counts a composite's
-            // floating-point members through every level of nesting, and the
-            // struct arm below already recurses -- only this one asked
-            // whether the element was itself a floating type, so
-            // `struct { struct { float x, y; } p[2]; }` answered "not an
-            // HFA" and four floats went in general registers where gcc and
-            // clang use s0-s3.
             let (base, per_element) = match self.is_hfa_base_type(elem_kind, elem_ty, types) {
                 Some(base) => (base, 1u8),
                 None => self.try_classify_hfa(elem_ty, types)?,
             };
-            let total = len.checked_mul(per_element as usize)?;
-            if (1..=MAX_HFA_ELEMENTS as usize).contains(&total) {
+            let total = len.get().checked_mul(u64::from(per_element))?;
+            if (1..=u64::from(MAX_HFA_ELEMENTS)).contains(&total)
+                && base.bytes().get().checked_mul(total) == Some(types.byte_size(ty).get())
+            {
                 return Some((base, total as u8));
             }
             return None;
         }
 
-        // For structs, check all fields
-        let composite = typ.composite.as_ref()?;
-        // A zero-width bit-field allocates nothing -- 6.7.2.1p12 gives it only
-        // an effect on layout -- so it is not a member for the purpose of
-        // AAPCS64 5.9.5 and must not stop the aggregate being homogeneous.
-        // Counting it did: `struct { float f; int :0; }` was passed in a
-        // general register where gcc passes it in `s0`, so a gcc caller's 1.5f
-        // was read as a bit pattern. A bit-field of non-zero width is a real
-        // integer member and still disqualifies the struct, as in gcc.
-        let members = || composite.members.iter().filter(|m| m.bit_width != Some(0));
-        let member_count = members().count();
-        // A union's members overlap, so its HFA count is the maximum across
-        // members (not the number of declared members): a 5-float union is a
-        // 1-element HFA under AAPCS64 5.9.5 (ARCH-1).
-        if member_count == 0
-            || (kind != TypeKind::Union && member_count > MAX_HFA_ELEMENTS as usize)
-        {
-            return None;
-        }
-
+        // For structs and unions, check all non-empty members.
+        let composite = types.composite(ty)?;
         let mut base_type: Option<HfaBase> = None;
         let mut count: u8 = 0;
-        // A union's members overlap, so it holds as many elements as its
-        // largest member does -- not as many as all of them put together.
-        // Summing them made `union { double v; double d; }` a two-element HFA:
-        // the callee read sixteen bytes out of an eight-byte object and the
-        // caller wrote sixteen back into an eight-byte slot, over whatever
-        // followed it. AAPCS64 5.9.5 takes the maximum.
         let overlaps = kind == TypeKind::Union;
         let add = |count: &mut u8, n: u8| {
             *count = if overlaps {
@@ -450,47 +443,60 @@ impl Aapcs64Abi {
             };
         };
 
-        for member in members() {
+        for member in &composite.members {
+            // Zero-width bit-fields allocate nothing (C17 6.7.2.1p12).
+            if member.bit_width() == Some(0) {
+                continue;
+            }
             let field_ty = member.typ;
             let field_kind = types.kind(field_ty);
 
-            // Check if field is a valid HFA base type
+            // Zero-sized aggregate or array members (e.g. `struct {} e;` or
+            // `int a[0];`) contribute no fundamental members.
+            if types.byte_size(field_ty).is_zero()
+                && (is_aggregate(field_kind) || field_kind == TypeKind::Array)
+            {
+                continue;
+            }
+
             if let Some(field_base) = self.is_hfa_base_type(field_kind, field_ty, types) {
                 if let Some(existing_base) = base_type {
                     if existing_base != field_base {
-                        return None; // Mixed types, not an HFA
+                        return None;
                     }
                 } else {
                     base_type = Some(field_base);
                 }
                 add(&mut count, 1);
-            } else if is_aggregate(field_kind) || field_kind == TypeKind::Array {
-                // Nested struct or array - recursively check if it's an HFA.
-                // The array arm of `try_classify_hfa` was only ever reachable
-                // for a top-level array type, which C does not form, so a
-                // member like `float v[1]` was rejected as a non-FP field.
-                if let Some((nested_base, nested_count)) = self.try_classify_hfa(field_ty, types) {
-                    if let Some(existing_base) = base_type {
-                        if existing_base != nested_base {
-                            return None;
-                        }
-                    } else {
-                        base_type = Some(nested_base);
-                    }
-                    add(&mut count, nested_count);
-                    if count > MAX_HFA_ELEMENTS {
+            } else if types.is_complex(field_ty)
+                || is_aggregate(field_kind)
+                || matches!(field_kind, TypeKind::Array | TypeKind::Vector)
+            {
+                let (nested_base, nested_count) = self.try_classify_hfa(field_ty, types)?;
+                if let Some(existing_base) = base_type {
+                    if existing_base != nested_base {
                         return None;
                     }
                 } else {
-                    return None; // Nested struct is not an HFA
+                    base_type = Some(nested_base);
                 }
+                add(&mut count, nested_count);
             } else {
-                return None; // Non-FP field
+                return None;
+            }
+
+            if count > MAX_HFA_ELEMENTS {
+                return None;
             }
         }
 
-        if (1..=MAX_HFA_ELEMENTS).contains(&count) {
-            base_type.map(|base| (base, count))
+        // AAPCS64 5.9.5: an HFA/HVA has 1..=4 fundamental elements and no
+        // internal or trailing padding (total size == count * element size).
+        let base = base_type?;
+        if (1..=MAX_HFA_ELEMENTS).contains(&count)
+            && base.bytes().get().checked_mul(u64::from(count)) == Some(types.byte_size(ty).get())
+        {
+            Some((base, count))
         } else {
             None
         }
@@ -810,7 +816,7 @@ impl Abi for Aapcs64Abi {
 mod tests {
     use super::*;
     use crate::target::{Arch, Os, Target};
-    use crate::types::{CompositeType, MemberAlign, StructMember, Type};
+    use crate::types::{MemberAlign, RecordDef, StructMember};
 
     /// `argument_alignment` follows the members, not the type's own attribute.
     ///
@@ -826,9 +832,7 @@ mod tests {
                 name: crate::strings::StringId::default(),
                 typ,
                 offset: crate::units::ByteSize::ZERO,
-                bit_width: None,
-                bit_offset: None,
-                access_bytes: None,
+                bitfield: None,
                 align: MemberAlign {
                     written,
                     packed: false,
@@ -845,19 +849,17 @@ mod tests {
             align: usize,
             member_align: usize,
         ) -> TypeId {
-            types.intern(Type::struct_type(CompositeType {
+            types.intern_struct(RecordDef {
                 tag: None,
                 members,
-                enum_constants: vec![],
                 size: crate::units::ByteSize::from_usize(size),
                 align: crate::units::Align::of_bytes(align as u64),
                 member_align: crate::units::Align::of_bytes(member_align as u64),
+                user_align: None,
                 is_complete: true,
                 transparent: false,
                 reverse_order: false,
-                anon_id: None,
-                tag_type: None,
-            }))
+            })
         }
 
         let mut types = TypeTable::new(&Target::new(Arch::Aarch64, Os::Linux));
@@ -923,26 +925,22 @@ mod tests {
             name: crate::strings::StringId::default(),
             typ: t,
             offset: crate::units::ByteSize::ZERO,
-            bit_width: None,
-            bit_offset: None,
-            access_bytes: None,
+            bitfield: None,
             align: MemberAlign::NATURAL,
         };
         let m0 = member(d);
         let m1 = member(d);
-        let u = types.intern(Type::union_type(CompositeType {
+        let u = types.intern_union(RecordDef {
             tag: None,
             members: vec![m0, m1],
-            enum_constants: vec![],
             size: crate::units::ByteSize::new(8),
             align: crate::units::Align::of_bytes(8),
             member_align: crate::units::Align::of_bytes(8),
+            user_align: None,
             is_complete: true,
             transparent: false,
             reverse_order: false,
-            anon_id: None,
-            tag_type: None,
-        }));
+        });
         assert!(
             matches!(
                 abi.classify_return(u, &types),
@@ -956,19 +954,17 @@ mod tests {
         let s0 = member(d);
         let mut s1 = member(d);
         s1.offset = crate::units::ByteSize::new(8);
-        let st = types.intern(Type::struct_type(CompositeType {
+        let st = types.intern_struct(RecordDef {
             tag: None,
             members: vec![s0, s1],
-            enum_constants: vec![],
             size: crate::units::ByteSize::new(16),
             align: crate::units::Align::of_bytes(8),
             member_align: crate::units::Align::of_bytes(8),
+            user_align: None,
             is_complete: true,
             transparent: false,
             reverse_order: false,
-            anon_id: None,
-            tag_type: None,
-        }));
+        });
         assert!(
             matches!(
                 abi.classify_return(st, &types),
@@ -987,7 +983,7 @@ mod tests {
             .map(|(t, _)| types.align(*t))
             .max()
             .unwrap_or(Align::ONE);
-        types.intern(Type::struct_type(CompositeType {
+        types.intern_struct(RecordDef {
             tag: None,
             members: members
                 .iter()
@@ -995,22 +991,18 @@ mod tests {
                     name: crate::strings::StringId::default(),
                     typ,
                     offset: crate::units::ByteSize::from_usize(offset),
-                    bit_width: None,
-                    bit_offset: None,
-                    access_bytes: None,
+                    bitfield: None,
                     align: MemberAlign::NATURAL,
                 })
                 .collect(),
-            enum_constants: vec![],
             size: crate::units::ByteSize::from_usize(size),
             align,
             member_align: align,
+            user_align: None,
             is_complete: true,
             transparent: false,
             reverse_order: false,
-            anon_id: None,
-            tag_type: None,
-        }))
+        })
     }
 
     /// The slot each kind of named argument takes once it is on the stack,
@@ -1121,6 +1113,34 @@ mod tests {
     }
 
     #[test]
+    fn gr_run_start_skips_even_rounding_on_darwin() {
+        let target = Target::new(Arch::Aarch64, Os::Linux);
+        let types = TypeTable::new(&target);
+        // Base AAPCS64 rounds 16-byte aligned __int128 from odd NGRN to even.
+        assert_eq!(
+            gr_run_start(&types, types.int128_id, 1, 2, 8, StackedArgs::Granules),
+            Some(2)
+        );
+        assert_eq!(
+            gr_run_start(&types, types.int128_id, 7, 2, 8, StackedArgs::Granules),
+            None
+        );
+        // Apple Darwin PCS does NOT round to even register numbers.
+        assert_eq!(
+            gr_run_start(&types, types.int128_id, 1, 2, 8, StackedArgs::Natural),
+            Some(1)
+        );
+        assert_eq!(
+            gr_run_start(&types, types.int128_id, 5, 2, 8, StackedArgs::Natural),
+            Some(5)
+        );
+        assert_eq!(
+            gr_run_start(&types, types.int128_id, 7, 2, 8, StackedArgs::Natural),
+            None
+        );
+    }
+
+    #[test]
     fn test_abi_creation() {
         assert!(!Aapcs64Abi::new().darwin);
         assert!(!Aapcs64Abi::for_os(Os::Linux).darwin);
@@ -1193,21 +1213,19 @@ mod tests {
     /// `Ignore` just as it is passed (ARCH-1).
     #[test]
     fn five_member_float_union_is_hfa_and_empty_struct_returns_ignore() {
-        use crate::types::{CompositeType, MemberAlign, StructMember, Type};
+        use crate::types::{MemberAlign, RecordDef, StructMember};
 
         let abi = Aapcs64Abi::new();
         let target = Target::new(Arch::Aarch64, Os::Linux);
         let mut types = TypeTable::new(&target);
 
-        let mut u5 = CompositeType::incomplete(None);
+        let mut u5 = RecordDef::incomplete(None);
         for _ in 0..5 {
             u5.members.push(StructMember {
                 name: crate::strings::StringId::default(),
                 typ: types.float_id,
                 offset: ByteSize::ZERO,
-                bit_width: None,
-                bit_offset: None,
-                access_bytes: None,
+                bitfield: None,
                 align: MemberAlign::NATURAL,
             });
         }
@@ -1215,7 +1233,7 @@ mod tests {
         u5.align = Align::of_bytes(4);
         u5.member_align = Align::of_bytes(4);
         u5.is_complete = true;
-        let u5_ty = types.intern(Type::union_type(u5));
+        let u5_ty = types.intern_union(u5);
         let want = ArgClass::Hfa {
             base: HfaBase::Float32,
             count: 1,
@@ -1223,13 +1241,106 @@ mod tests {
         assert_eq!(abi.classify_param(u5_ty, &types), want);
         assert_eq!(abi.classify_return(u5_ty, &types), want);
 
-        let mut empty = CompositeType::incomplete(None);
+        let mut empty = RecordDef::incomplete(None);
         empty.size = ByteSize::ZERO;
         empty.align = Align::of_bytes(1);
         empty.member_align = Align::of_bytes(1);
         empty.is_complete = true;
-        let empty_ty = types.intern(Type::struct_type(empty));
+        let empty_ty = types.intern_struct(empty);
         assert_eq!(abi.classify_param(empty_ty, &types), ArgClass::Ignore);
         assert_eq!(abi.classify_return(empty_ty, &types), ArgClass::Ignore);
+    }
+
+    #[test]
+    fn hfa_handles_complex_members_trailing_padding_and_empty_members() {
+        use crate::types::{MemberAlign, RecordDef, StructMember};
+
+        let abi = Aapcs64Abi::new();
+        let target = Target::new(Arch::Aarch64, Os::Linux);
+        let mut types = TypeTable::new(&target);
+
+        let complex_double = types.make_complex(types.double_id).unwrap();
+        let mut sc = RecordDef::incomplete(None);
+        sc.members.push(StructMember {
+            name: crate::strings::StringId::default(),
+            typ: complex_double,
+            offset: ByteSize::ZERO,
+            bitfield: None,
+            align: MemberAlign::NATURAL,
+        });
+        sc.size = ByteSize::new(16);
+        sc.align = Align::of_bytes(8);
+        sc.member_align = Align::of_bytes(8);
+        sc.is_complete = true;
+        let sc_ty = types.intern_struct(sc);
+        assert_eq!(
+            abi.classify_param(sc_ty, &types),
+            ArgClass::Hfa {
+                base: HfaBase::Float64,
+                count: 2
+            }
+        );
+
+        // Over-aligned single-float struct (16 bytes with trailing padding): not an HFA.
+        let mut padded = RecordDef::incomplete(None);
+        padded.members.push(StructMember {
+            name: crate::strings::StringId::default(),
+            typ: types.float_id,
+            offset: ByteSize::ZERO,
+            bitfield: None,
+            align: MemberAlign::NATURAL,
+        });
+        padded.size = ByteSize::new(16);
+        padded.align = Align::of_bytes(16);
+        padded.member_align = Align::of_bytes(4);
+        padded.is_complete = true;
+        let padded_ty = types.intern_struct(padded);
+        assert!(matches!(
+            abi.classify_param(padded_ty, &types),
+            ArgClass::Direct { .. }
+        ));
+
+        // Struct with an empty struct member between two floats: still a 2-float HFA.
+        let mut empty = RecordDef::incomplete(None);
+        empty.size = ByteSize::ZERO;
+        empty.align = Align::of_bytes(1);
+        empty.member_align = Align::of_bytes(1);
+        empty.is_complete = true;
+        let empty_ty = types.intern_struct(empty);
+
+        let mut hfa_empty = RecordDef::incomplete(None);
+        hfa_empty.members.push(StructMember {
+            name: crate::strings::StringId::default(),
+            typ: types.float_id,
+            offset: ByteSize::ZERO,
+            bitfield: None,
+            align: MemberAlign::NATURAL,
+        });
+        hfa_empty.members.push(StructMember {
+            name: crate::strings::StringId::default(),
+            typ: empty_ty,
+            offset: ByteSize::new(4),
+            bitfield: None,
+            align: MemberAlign::NATURAL,
+        });
+        hfa_empty.members.push(StructMember {
+            name: crate::strings::StringId::default(),
+            typ: types.float_id,
+            offset: ByteSize::new(4),
+            bitfield: None,
+            align: MemberAlign::NATURAL,
+        });
+        hfa_empty.size = ByteSize::new(8);
+        hfa_empty.align = Align::of_bytes(4);
+        hfa_empty.member_align = Align::of_bytes(4);
+        hfa_empty.is_complete = true;
+        let hfa_empty_ty = types.intern_struct(hfa_empty);
+        assert_eq!(
+            abi.classify_param(hfa_empty_ty, &types),
+            ArgClass::Hfa {
+                base: HfaBase::Float32,
+                count: 2
+            }
+        );
     }
 }

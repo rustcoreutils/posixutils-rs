@@ -582,9 +582,13 @@ pub(crate) struct Scope {
 
 /// A captured stack pointer and the loop/switch nesting it was captured at.
 ///
+/// `mark` is `None` once a subsequent `__builtin_alloca` executes inside the
+/// same scope: `alloca` storage lives until the enclosing function returns, so
+/// restoring an earlier mark on block exit would prematurely free it.
+///
 /// See [`Linearizer::vla_marks`].
 pub(crate) struct VlaMark {
-    pub(crate) mark: PseudoId,
+    pub(crate) mark: Option<PseudoId>,
     pub(crate) break_depth: usize,
     pub(crate) continue_depth: usize,
 }
@@ -674,8 +678,9 @@ pub(crate) struct PendingGotoVla {
     pub(crate) bb: BasicBlockId,
     /// Where in that block the branch sits; the restore goes just before it.
     pub(crate) at: usize,
-    /// The marks in force at the jump, outermost first.
-    pub(crate) marks: Vec<PseudoId>,
+    /// The marks in force at the jump, outermost first (`None` if pinned by an
+    /// intervening `__builtin_alloca`).
+    pub(crate) marks: Vec<Option<PseudoId>>,
 }
 
 /// One lexical local-variable scope on [`Linearizer::local_scope_stack`].
@@ -6798,6 +6803,13 @@ impl<'a> Linearizer<'a> {
                     .with_src(size_val)
                     .with_type_and_size(self.types.void_ptr_id, self.ptr_bits());
                 self.emit(insn);
+                // `__builtin_alloca` lives until the enclosing function
+                // returns, not until the current block exits (GCC PR65958).
+                // Invalidate any currently open VLA stack marks captured before
+                // this allocation so leaving those scopes does not reclaim it.
+                for m in &mut self.vla_marks {
+                    m.mark = None;
+                }
                 result
             }
 

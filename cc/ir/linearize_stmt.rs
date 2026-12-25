@@ -3222,7 +3222,7 @@ impl<'a> super::linearize::Linearizer<'a> {
         // scope's own end, but a label edge branches straight past it -- so
         // the release goes in the edge block, which therefore has to exist
         // even when there is nothing to write back.
-        let releases_vlas = !self.vla_marks.is_empty();
+        let releases_vlas = self.vla_marks.iter().any(|m| m.mark.is_some());
         let needs_edge_block = writes_back || releases_vlas;
         let label_edges: Vec<(BasicBlockId, BasicBlockId, String)> = ir_goto_labels
             .iter()
@@ -3461,7 +3461,7 @@ impl<'a> super::linearize::Linearizer<'a> {
                 .with_type_and_size(self.types.void_ptr_id, self.ptr_bits()),
         );
         self.vla_marks.push(super::linearize::VlaMark {
-            mark,
+            mark: Some(mark),
             break_depth: self.break_targets.len(),
             continue_depth: self.continue_targets.len(),
         });
@@ -3491,7 +3491,7 @@ impl<'a> super::linearize::Linearizer<'a> {
             let Some(depth) = self.goto_target_vla_depth(&p.target) else {
                 continue;
             };
-            let Some(&mark) = p.marks.get(depth) else {
+            let Some(Some(mark)) = p.marks.get(depth).copied() else {
                 continue;
             };
             let insn = Instruction::new(Opcode::StackRestore)
@@ -3535,10 +3535,12 @@ impl<'a> super::linearize::Linearizer<'a> {
             return;
         }
         // The first mark the scope took is the stack as it stood on entry,
-        // so one restore undoes all of them.
-        let mark = self.vla_marks[entry].mark;
-        if !self.is_terminated() && self.current_bb.is_some() {
-            self.emit_stack_restore(mark);
+        // so one restore undoes all of them -- unless a `__builtin_alloca`
+        // executed while this scope was live and pinned it (`mark == None`).
+        if let Some(mark) = self.vla_marks[entry].mark {
+            if !self.is_terminated() && self.current_bb.is_some() {
+                self.emit_stack_restore(mark);
+            }
         }
         self.vla_marks.truncate(entry);
     }
@@ -3566,8 +3568,7 @@ impl<'a> super::linearize::Linearizer<'a> {
     /// label edge of an `asm goto`.
     fn release_vla_scopes_for_goto(&mut self, target: BasicBlockId) {
         if let Some(&depth) = self.label_vla_depth.get(&target) {
-            if let Some(m) = self.vla_marks.get(depth) {
-                let mark = m.mark;
+            if let Some(mark) = self.vla_marks.get(depth).and_then(|m| m.mark) {
                 self.emit_stack_restore(mark);
             }
         } else {
@@ -3629,7 +3630,7 @@ impl<'a> super::linearize::Linearizer<'a> {
                 self.vla_marks
                     .iter()
                     .find(|m| m.break_depth >= depth)
-                    .map(|m| m.mark)
+                    .and_then(|m| m.mark)
             }
             // A `continue` leaves the innermost *loop*, which may be several
             // switches out -- so it undoes everything allocated since the
@@ -3639,7 +3640,7 @@ impl<'a> super::linearize::Linearizer<'a> {
                 self.vla_marks
                     .iter()
                     .find(|m| m.continue_depth >= depth)
-                    .map(|m| m.mark)
+                    .and_then(|m| m.mark)
             }
         };
         if let Some(mark) = found {

@@ -643,3 +643,73 @@ unsigned long f(int n)
         "not constant",
     );
 }
+
+/// `__builtin_alloca` storage lives until the enclosing function returns, not
+/// merely until the end of the current block (GCC PR65958 / `gcc.dg/vla-24.c`).
+/// Leaving a block that declared both a VLA and a `__builtin_alloca` (via
+/// fallthrough, `break`, or `goto`) must not restore the pre-VLA stack mark
+/// and prematurely reclaim the `alloca` allocation.
+#[test]
+fn builtins_alloca_survives_vla_block_exit() {
+    let code = r#"
+#include <string.h>
+
+__attribute__((noinline))
+static int vla_then_alloca_fallthrough(int n) {
+    char *p, *q;
+    if (1) {
+        char vla[n];
+        vla[0] = 42;
+        p = __builtin_alloca(16);
+        memset(p, 0x5a, 16);
+        if (vla[0] != 42) return 1;
+    }
+    q = __builtin_alloca(64);
+    memset(q, 0, 64);
+    for (int i = 0; i < 16; i++) {
+        if ((unsigned char)p[i] != 0x5a) return 2;
+    }
+    return 0;
+}
+
+__attribute__((noinline))
+static int vla_then_alloca_nested_break_and_goto(int n, int mode) {
+    char *p = 0;
+    for (int k = 0; k < 2; k++) {
+        char outer_vla[n];
+        outer_vla[0] = 7;
+        {
+            char inner_vla[n];
+            inner_vla[0] = 9;
+            p = __builtin_alloca(16);
+            memset(p, 0x3c, 16);
+            if (outer_vla[0] != 7 || inner_vla[0] != 9) return 1;
+            if (mode == 0) break;
+            if (mode == 1) goto done;
+        }
+    }
+done:
+    {
+        /* A later VLA block after the alloca may still reclaim its own VLA
+         * without disturbing `p`. */
+        char after_vla[n];
+        memset(after_vla, 0xff, (size_t)n);
+    }
+    char *q = __builtin_alloca(64);
+    memset(q, 0, 64);
+    for (int i = 0; i < 16; i++) {
+        if ((unsigned char)p[i] != 0x3c) return 2;
+    }
+    return 0;
+}
+
+int main(void) {
+    if (vla_then_alloca_fallthrough(48) != 0) return 1;
+    if (vla_then_alloca_nested_break_and_goto(48, 0) != 0) return 2;
+    if (vla_then_alloca_nested_break_and_goto(48, 1) != 0) return 3;
+    if (vla_then_alloca_nested_break_and_goto(48, 2) != 0) return 4;
+    return 0;
+}
+"#;
+    compile_and_run_everywhere("builtins_alloca_vla_block_exit", code);
+}

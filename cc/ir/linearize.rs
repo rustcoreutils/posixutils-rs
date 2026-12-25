@@ -5400,7 +5400,6 @@ impl<'a> Linearizer<'a> {
         old_val
     }
 
-    /// Linearize a binary expression (arithmetic, comparison, logical operators)
     /// Reduce an operation's result to the bit-field width it was computed at.
     ///
     /// C17 6.7.2.1p10 gives a bit-field a type of exactly its declared width,
@@ -5420,6 +5419,7 @@ impl<'a> Linearizer<'a> {
         }
     }
 
+    /// Linearize a binary expression (arithmetic, comparison, logical operators)
     pub(crate) fn linearize_binary(
         &mut self,
         expr: &Expr,
@@ -5908,7 +5908,6 @@ impl<'a> Linearizer<'a> {
         self.emit_unary(op, src, typ)
     }
 
-    /// Linearize an identifier expression (variable reference)
     /// Handle __func__, __FUNCTION__, __PRETTY_FUNCTION__ builtins
     pub(crate) fn linearize_func_name(&mut self) -> PseudoId {
         // C99 6.4.2.2: __func__ behaves as if declared:
@@ -6074,16 +6073,6 @@ impl<'a> Linearizer<'a> {
         result
     }
 
-    /// Convert one arm of a conditional expression to the expression's type.
-    ///
-    /// C17 6.5.15p5 gives the whole expression the arms' common type, so *any*
-    /// arm whose own type differs has to be converted -- a `float` arm feeding
-    /// a `double` result as much as a narrower integer one.
-    ///
-    /// `emit_convert` already no-ops on an identical kind and size, so the only
-    /// thing left to exclude is a type there is nothing to convert between --
-    /// `void`, a struct, a pointer. Complex is excluded deliberately: widening
-    /// it is a separate question from this one.
     /// One arm of a non-complex conditional, ready to merge: an aggregate's
     /// address, or a scalar converted to the result type.
     fn conditional_arm(
@@ -6100,6 +6089,16 @@ impl<'a> Linearizer<'a> {
         self.convert_conditional_arm(val, arm_typ, result_typ)
     }
 
+    /// Convert one arm of a conditional expression to the expression's type.
+    ///
+    /// C17 6.5.15p5 gives the whole expression the arms' common type, so *any*
+    /// arm whose own type differs has to be converted -- a `float` arm feeding
+    /// a `double` result as much as a narrower integer one.
+    ///
+    /// `emit_convert` already no-ops on an identical kind and size, so the only
+    /// thing left to exclude is a type there is nothing to convert between --
+    /// `void`, a struct, a pointer. Complex is excluded deliberately: widening
+    /// it is a separate question from this one.
     fn convert_conditional_arm(
         &mut self,
         val: crate::ir::PseudoId,
@@ -6246,11 +6245,6 @@ impl<'a> Linearizer<'a> {
         }
     }
 
-    /// Lower GNU `a ?: b`.
-    ///
-    /// The whole point is that `a` is evaluated **once**: it supplies both the
-    /// branch test and the value taken when it is true. Rewriting to
-    /// `a ? a : b` in the parser would have called `f` twice in `f() ?: 0`.
     /// `a ?: b` where the *result* is complex, merged **by address**.
     ///
     /// Two constraints meet here. `a` is evaluated exactly once -- that is the
@@ -6314,6 +6308,11 @@ impl<'a> Linearizer<'a> {
         self.linearize_converted(taken, result_typ)
     }
 
+    /// Lower GNU `a ?: b`.
+    ///
+    /// The whole point is that `a` is evaluated **once**: it supplies both the
+    /// branch test and the value taken when it is true. Rewriting to
+    /// `a ? a : b` in the parser would have called `f` twice in `f() ?: 0`.
     pub(crate) fn linearize_elvis(
         &mut self,
         expr: &Expr,

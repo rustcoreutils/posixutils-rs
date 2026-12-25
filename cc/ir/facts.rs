@@ -82,10 +82,9 @@ impl ConstMap {
         for p in &func.pseudos {
             match &p.kind {
                 PseudoKind::Val(v) => {
-                    // I1 should make this unique. If it is not, a release
-                    // build has no validator to say so, and folding the wrong
-                    // one silently is worse than not folding: poison the
-                    // entry.
+                    // I1 requires unique definitions; if a malformed input ever
+                    // disagrees on the value of one pseudo, poison the entry
+                    // rather than folding the wrong constant.
                     if let Some(prev) = vals.insert(p.id, *v) {
                         if prev != *v {
                             vals.remove(&p.id);
@@ -753,7 +752,7 @@ mod tests {
     }
 
     /// A shared DAG of `Select` combinators must run in linear time via
-    /// memoization instead of walking up to 3^16 paths (OPTS-12).
+    /// memoization instead of walking up to 3^16 paths.
     #[test]
     fn relation_memoizes_shared_select_dag() {
         let types = TypeTable::new(&Target::host());

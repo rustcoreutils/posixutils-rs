@@ -139,7 +139,7 @@ impl Solver {
         }
         let mut core = Sparse::new(func, |_| RVal::Top);
         // `operand()` reads through `consts.root(id, w)`, so register each
-        // copy root alongside `id` in the solver's dependency table (OPTS-12).
+        // copy root alongside `id` in the solver's dependency table.
         for (b, bb) in func.blocks.iter().enumerate() {
             for (i, insn) in bb.insns.iter().enumerate() {
                 let op_w = insn.operand_width().get();
@@ -1481,8 +1481,7 @@ mod tests {
     }
 
     /// `step_budget` scales with function size so large functions are not
-    /// silently skipped (OPTS-10), and copy roots are registered as solver
-    /// watchers (OPTS-12).
+    /// silently skipped, and copy roots are registered as solver watchers.
     #[test]
     fn vrp_scales_step_budget_and_watches_copy_roots() {
         let types = host_types();

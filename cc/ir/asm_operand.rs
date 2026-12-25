@@ -119,13 +119,7 @@ impl AddrWalk<'_> {
 /// The thread-local symbols of `module`: their addresses are no link-time
 /// constant, so no immediate may name one.
 pub fn thread_locals(module: &Module) -> HashSet<String> {
-    module
-        .globals
-        .iter()
-        .filter(|g| g.is_thread_local)
-        .map(|g| g.name.clone())
-        .chain(module.extern_tls_symbols.iter().cloned())
-        .collect()
+    module.thread_locals().map(str::to_string).collect()
 }
 
 /// What an immediate-only operand turned out to be.

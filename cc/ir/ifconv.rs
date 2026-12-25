@@ -878,7 +878,7 @@ mod tests {
     }
 
     /// An arm that exceeds the speculation cost cap (e.g. many multiplies)
-    /// stays behind its branch instead of running unconditionally (OPTS-7).
+    /// stays behind its branch instead of running unconditionally.
     #[test]
     fn ifconv_refuses_expensive_arm() {
         let types = TypeTable::new(&Target::host());
@@ -903,8 +903,7 @@ mod tests {
         assert_eq!(func.blocks.len(), 3);
     }
 
-    /// A predecessor with a mid-block edge (`asm goto`) must never be collapsed
-    /// (OPTS-12).
+    /// A predecessor with a mid-block edge (`asm goto`) must never be collapsed.
     #[test]
     fn ifconv_refuses_mid_block_edge_predecessor() {
         let mut func = diamond(pure_arm());

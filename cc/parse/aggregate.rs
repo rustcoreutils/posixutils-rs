@@ -535,7 +535,7 @@ impl Parser<'_> {
             // Take that declaration's aside, or `_Alignas(16) struct { char a;
             // } x;` aligns the member `a` and leaves `x` unaligned.
             let outer = self.take_pending_decl_attrs();
-            let members = self.parse_member_list();
+            let members = self.with_nesting_guard(specifier_pos, |p| p.parse_member_list());
             self.restore_pending_decl_attrs(outer);
             let mut members = members?;
 

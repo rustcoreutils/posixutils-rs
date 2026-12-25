@@ -771,7 +771,7 @@ impl<'a> Parser<'a> {
     }
 
     pub(crate) fn consume(&mut self) -> &'a Token {
-        let idx = self.pos;
+        let idx = self.pos.min(self.tokens.len() - 1);
         self.advance();
         &self.tokens[idx]
     }
@@ -803,7 +803,7 @@ impl<'a> Parser<'a> {
             | TokenValue::Utf16Char(_)
             | TokenValue::Utf32Char(_) => gettext("character constant"),
             TokenValue::HeaderName(_) => gettext("header name"),
-            _ => gettext("unexpected token"),
+            _ => gettext("token"),
         }
     }
 

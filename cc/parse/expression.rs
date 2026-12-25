@@ -146,7 +146,7 @@ impl<'a> Parser<'a> {
             self.check_const_assignment(&left, assign_pos);
 
             // Right-to-left associativity: parse the right side as another assignment
-            let right = self.parse_assignment_expr()?;
+            let right = self.with_nesting_guard(assign_pos, |p| p.parse_assignment_expr())?;
             match assign_op.binary_op() {
                 Some(op) => self.check_compound_assignment(op, &left, &right, assign_pos),
                 None => self.check_assignment_types(&left, &right, assign_pos),
@@ -664,78 +664,81 @@ impl<'a> Parser<'a> {
         let cond = self.parse_binary_expr(1)?;
 
         if self.is_special(b'?') {
+            let q_pos = self.current_pos();
             self.advance();
-            self.check_register_array_decay(&cond);
-            let cond_tested = self.check_truth_value(&cond);
-            // The arm a constant condition discards is not evaluated.
-            let truth = self.constant_truth(&cond);
+            self.with_nesting_guard(q_pos, |p| {
+                p.check_register_array_decay(&cond);
+                let cond_tested = p.check_truth_value(&cond);
+                // The arm a constant condition discards is not evaluated.
+                let truth = p.constant_truth(&cond);
 
-            // GNU `a ?: b`: the middle operand may be omitted, and then the
-            // condition is also the value when it is true. Kept as its own
-            // node rather than rewritten to `a ? a : b`, because 6.5.15 would
-            // then evaluate `a` twice -- `f() ?: 0` must call `f` once.
-            let colon_pos = self.current_pos();
-            if self.is_special(b':') {
-                self.advance();
+                // GNU `a ?: b`: the middle operand may be omitted, and then the
+                // condition is also the value when it is true. Kept as its own
+                // node rather than rewritten to `a ? a : b`, because 6.5.15 would
+                // then evaluate `a` twice -- `f() ?: 0` must call `f` once.
+                let colon_pos = p.current_pos();
+                if p.is_special(b':') {
+                    p.advance();
+                    let else_expr =
+                        p.unevaluated_if(truth == Some(true), Self::parse_conditional_expr)?;
+                    p.check_register_array_decay(&else_expr);
+
+                    // The condition is also an arm here, so one that cannot be
+                    // tested has been reported as the operand it is.
+                    let typ = if cond_tested {
+                        p.conditional_result_type(&cond, &else_expr, colon_pos)
+                    } else {
+                        None
+                    };
+
+                    let pos = cond.pos;
+                    let e = ExprKind::CondElvis {
+                        cond: Box::new(cond),
+                        else_expr: Box::new(else_expr),
+                    };
+                    return Ok(Expr {
+                        typ,
+                        ..Expr::new(e, pos)
+                    });
+                }
+
+                let then_expr = p.unevaluated_if(truth == Some(false), Self::parse_expression)?;
+                let colon_pos = p.current_pos();
+                p.expect_special(b':')?;
+                // Right-to-left: parse else as another conditional
                 let else_expr =
-                    self.unevaluated_if(truth == Some(true), Self::parse_conditional_expr)?;
-                self.check_register_array_decay(&else_expr);
+                    p.unevaluated_if(truth == Some(true), Self::parse_conditional_expr)?;
+                p.check_register_array_decay(&else_expr);
 
-                // The condition is also an arm here, so one that cannot be
-                // tested has been reported as the operand it is.
-                let typ = if cond_tested {
-                    self.conditional_result_type(&cond, &else_expr, colon_pos)
-                } else {
-                    None
-                };
+                let then_typ = then_expr.typ.unwrap_or(p.types.int_id);
+                let else_typ = else_expr.typ.unwrap_or(p.types.int_id);
+
+                // C17 6.5.15p3: either both arms have type void, or neither does.
+                // gcc accepts one `void` arm as an extension and objects only
+                // under `-pedantic`; the conditional then has type `void`
+                // (`conditional_result_type`), so the other arm's value is
+                // discarded and using the whole as a value is still an error.
+                let then_void = p.types.kind(then_typ) == TypeKind::Void;
+                let else_void = p.types.kind(else_typ) == TypeKind::Void;
+                if then_void != else_void {
+                    diag::pedwarn(
+                        colon_pos,
+                        &gettext("ISO C forbids conditional expr with only one void side"),
+                    );
+                }
+
+                let typ = p.conditional_result_type(&then_expr, &else_expr, colon_pos);
 
                 let pos = cond.pos;
-                let e = ExprKind::CondElvis {
+                let e = ExprKind::Conditional {
                     cond: Box::new(cond),
+                    then_expr: Box::new(then_expr),
                     else_expr: Box::new(else_expr),
                 };
-                return Ok(Expr {
+                Ok(Expr {
                     typ,
                     ..Expr::new(e, pos)
-                });
-            }
-
-            let then_expr = self.unevaluated_if(truth == Some(false), Self::parse_expression)?;
-            let colon_pos = self.current_pos();
-            self.expect_special(b':')?;
-            // Right-to-left: parse else as another conditional
-            let else_expr =
-                self.unevaluated_if(truth == Some(true), Self::parse_conditional_expr)?;
-            self.check_register_array_decay(&else_expr);
-
-            let then_typ = then_expr.typ.unwrap_or(self.types.int_id);
-            let else_typ = else_expr.typ.unwrap_or(self.types.int_id);
-
-            // C17 6.5.15p3: either both arms have type void, or neither does.
-            // gcc accepts one `void` arm as an extension and objects only
-            // under `-pedantic`; the conditional then has type `void`
-            // (`conditional_result_type`), so the other arm's value is
-            // discarded and using the whole as a value is still an error.
-            let then_void = self.types.kind(then_typ) == TypeKind::Void;
-            let else_void = self.types.kind(else_typ) == TypeKind::Void;
-            if then_void != else_void {
-                diag::pedwarn(
-                    colon_pos,
-                    &gettext("ISO C forbids conditional expr with only one void side"),
-                );
-            }
-
-            let typ = self.conditional_result_type(&then_expr, &else_expr, colon_pos);
-
-            let pos = cond.pos;
-            let e = ExprKind::Conditional {
-                cond: Box::new(cond),
-                then_expr: Box::new(then_expr),
-                else_expr: Box::new(else_expr),
-            };
-            Ok(Expr {
-                typ,
-                ..Expr::new(e, pos)
+                })
             })
         } else {
             Ok(cond)

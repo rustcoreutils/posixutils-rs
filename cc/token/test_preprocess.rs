@@ -3813,4 +3813,80 @@ fn test_expansion_context_recursion_control() {
              A(A EMPTY())\n"),
         vec!["A", "(", "1", ")"]
     );
+
+    // `__has_include` argument pre-expansion must inherit the enclosing
+    // cursor's active macros (S1 review fix for LEXPP-2): matches GCC/Clang,
+    // which expand `A` once so `__COUNTER__` reaches 1, not 2.
+    assert_eq!(
+        run("#define B A\n\
+             #define A (__COUNTER__ + __has_include(B))\n\
+             #if A\n\
+             #endif\n\
+             int c = __COUNTER__;\n"),
+        vec!["int", "c", "=", "1", ";"]
+    );
+
+    // Split-call placemarker paste: `A` closes outside its own expansion,
+    // re-enabling `A` for the second call (`A(1))(2)` -> `1 A(2)` (matches GCC/Clang).
+    assert_eq!(
+        run("#define PASTE(a, b) a ## b\n\
+             #define A(x) x PASTE(A, \n\
+             A(1))(2)\n"),
+        vec!["1", "A", "(", "2", ")"]
+    );
+
+    // Mixed unary operators in `#if` evaluate right-to-left iteratively.
+    assert_eq!(
+        run("#if (!~-1 == 1) && (~!0 == -2) && (-+~0 == 1)\n\
+             int ok = 1;\n\
+             #endif\n"),
+        vec!["int", "ok", "=", "1", ";"]
+    );
+}
+
+/// Depth-limit overflow inside a short-circuited `#if` operand must still
+/// diagnose an error instead of silently swallowing the rest of the line
+/// (S1 review fix for LEXPP-13).
+#[test]
+fn test_if_expression_depth_limit_in_short_circuit_reports_error() {
+    let depth = 300;
+    let src = format!(
+        "#if 0 && {}1{} || 1\nint x = 1;\n#endif\n",
+        "(".repeat(depth),
+        ")".repeat(depth),
+    );
+    let mut idents = IdentTable::new();
+    let tokens = Tokenizer::new(src.as_bytes(), 0, &mut idents).tokenize();
+    let before = crate::diag::error_count();
+    let _ = preprocess_collecting(
+        tokens,
+        &Target::host(),
+        &mut idents,
+        "<test>",
+        &PreprocessConfig::default(),
+    );
+    assert!(
+        crate::diag::error_count() > before,
+        "depth overflow inside short-circuited `#if 0 && (...) || 1` must emit an error"
+    );
+}
+
+/// Self-referential `_Pragma` operand must terminate cleanly via `expand_ahead`
+/// blue-painting without looping (LEXPP-2).
+#[test]
+fn test_self_referential_pragma_operand_terminates() {
+    let src = "#define A _Pragma(A)\nA\n";
+    let mut idents = IdentTable::new();
+    let tokens = Tokenizer::new(src.as_bytes(), 0, &mut idents).tokenize();
+    let before = crate::diag::error_count();
+    let _ = preprocess_collecting(
+        tokens,
+        &Target::host(),
+        &mut idents,
+        "<test>",
+        &PreprocessConfig::default(),
+    );
+    // `_Pragma(A)` diagnoses the non-string operand once, without hitting the
+    // non-termination expansion budget.
+    assert!(crate::diag::error_count() > before);
 }

@@ -2563,8 +2563,14 @@ impl<'a, 'b> ExprEvaluator<'a, 'b> {
     /// conversions give both arms (p5): `1 ? -1 : 0u` is a large unsigned.
     fn expr_ternary(&mut self) -> PpValue {
         if self.depth >= MAX_IF_EXPR_DEPTH {
-            let pos = self.here();
-            self.err(pos, &gettext("preprocessor expression nested too deeply"));
+            // Diagnose depth overflow even inside a short-circuited operand:
+            // consuming the rest of the line without an error would silently
+            // swallow trailing `|| 1` / `&& 0` terms.
+            if !self.had_error {
+                let pos = self.here();
+                self.had_error = true;
+                diag::error(pos, &gettext("preprocessor expression nested too deeply"));
+            }
             self.pos = self.tokens.len();
             return PpValue::signed(0);
         }

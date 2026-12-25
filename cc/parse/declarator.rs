@@ -693,12 +693,15 @@ impl Parser<'_> {
         // A nested list -- a parameter that is a pointer to a function --
         // keeps its `[*]` to itself.
         let enclosing_star = self.star_in_params.take();
-        let result = self.parse_parameter_list_inner().map(|mut list| {
-            if let ParamList::Prototype { star, .. } = &mut list {
-                *star = self.star_in_params;
-            }
-            list
-        });
+        let param_pos = self.current_pos();
+        let result = self
+            .with_nesting_guard(param_pos, |p| p.parse_parameter_list_inner())
+            .map(|mut list| {
+                if let ParamList::Prototype { star, .. } = &mut list {
+                    *star = self.star_in_params;
+                }
+                list
+            });
         self.star_in_params = enclosing_star;
         self.param_list_depth -= 1;
         self.symbols.leave_scope();

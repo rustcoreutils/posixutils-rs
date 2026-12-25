@@ -1570,6 +1570,7 @@ impl<'a> Preprocessor<'a> {
 
         // Save current state
         let saved_file = std::mem::replace(&mut self.current_file, bundled_header_stream(name));
+        let saved_file_id = self.current_file_id.take();
         let saved_dir = std::mem::replace(&mut self.current_dir, ".".to_string());
         let saved_cond_stack = std::mem::take(&mut self.cond_stack);
         // A bundled header's `#include_next` continues into the system
@@ -1597,6 +1598,7 @@ impl<'a> Preprocessor<'a> {
         // Restore state
         self.include_depth -= 1;
         self.current_file = saved_file;
+        self.current_file_id = saved_file_id;
         self.current_dir = saved_dir;
         // Whatever the file left open, it left open. The stack is swapped out
         // around an inclusion so a header cannot close one of the includer's
@@ -2099,6 +2101,7 @@ impl<'a> Preprocessor<'a> {
     pub(super) fn eval_has_include(
         &mut self,
         args: &[Vec<Token>],
+        active: &[StringId],
         idents: &mut IdentTable,
         is_include_next: bool,
     ) -> bool {
@@ -2121,7 +2124,7 @@ impl<'a> Preprocessor<'a> {
                 seen_else: false,
                 pos: Position::default(),
             });
-            expanded = self.preprocess(arg.clone(), idents);
+            expanded = self.preprocess_with_active(arg.clone(), active, idents);
             self.cond_stack.pop();
             &expanded
         } else {

@@ -1796,6 +1796,7 @@ impl<'a> Preprocessor<'a> {
                                 .unwrap_or_default();
                             let result = self.eval_has_include(
                                 &args,
+                                iter.active_macros(),
                                 idents,
                                 builtin == BuiltinMacro::HasIncludeNext,
                             );

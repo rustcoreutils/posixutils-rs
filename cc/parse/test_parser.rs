@@ -10650,6 +10650,72 @@ fn test_parser_nesting_depth_limit_reports_error_cleanly() {
                 "unexpected prefix error: {}",
                 err.message
             );
+            // Right-recursive assignment, ternary, elvis, typeof, nested
+            // structs, and nested abstract parameter lists must all hit the
+            // nesting depth guard cleanly (PARSER-5).
+            let deep_assign = format!("void f(int a) {{ {}1; }}", "a = ".repeat(depth));
+            let Err(err) = parse_tu(&deep_assign) else {
+                panic!("expected nesting depth error on assignment chain");
+            };
+            assert!(
+                err.message.contains("nesting depth limit exceeded"),
+                "unexpected assign error: {}",
+                err.message
+            );
+            let deep_ternary = format!("int f(int a) {{ return {}0; }}", "a ? 1 : ".repeat(depth));
+            let Err(err) = parse_tu(&deep_ternary) else {
+                panic!("expected nesting depth error on ternary chain");
+            };
+            assert!(
+                err.message.contains("nesting depth limit exceeded"),
+                "unexpected ternary error: {}",
+                err.message
+            );
+            let deep_elvis = format!("int f(int a) {{ return {}0; }}", "a ?: ".repeat(depth));
+            let Err(err) = parse_tu(&deep_elvis) else {
+                panic!("expected nesting depth error on elvis chain");
+            };
+            assert!(
+                err.message.contains("nesting depth limit exceeded"),
+                "unexpected elvis error: {}",
+                err.message
+            );
+            let deep_typeof = format!("{}int{} x;", "__typeof__(".repeat(depth), ")".repeat(depth));
+            // `try_parse_type_name` recovers via `diag::error` + resync rather
+            // than aborting the TU, so check that it diagnoses the depth error
+            // without overflowing the stack.
+            let before = crate::diag::error_count();
+            let _ = parse_tu(&deep_typeof);
+            assert!(
+                crate::diag::error_count() > before,
+                "expected nesting depth diagnostic on typeof chain"
+            );
+            let deep_struct = format!(
+                "{}int x;{} s;",
+                "struct { ".repeat(depth),
+                " } a;".repeat(depth)
+            );
+            let Err(err) = parse_tu(&deep_struct) else {
+                panic!("expected nesting depth error on nested structs");
+            };
+            assert!(
+                err.message.contains("nesting depth limit exceeded"),
+                "unexpected struct error: {}",
+                err.message
+            );
+            let deep_params = format!(
+                "void f({}void{});",
+                "void (".repeat(depth),
+                ")".repeat(depth)
+            );
+            let Err(err) = parse_tu(&deep_params) else {
+                panic!("expected nesting depth error on nested parameter lists");
+            };
+            assert!(
+                err.message.contains("nesting depth limit exceeded"),
+                "unexpected params error: {}",
+                err.message
+            );
         })
         .unwrap()
         .join()

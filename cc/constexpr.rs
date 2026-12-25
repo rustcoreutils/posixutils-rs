@@ -1500,13 +1500,13 @@ pub(crate) fn eval_pointer(env: &impl ConstEnv, scope: ConstScope, expr: &Expr) 
 
         ExprKind::Member { expr: base, member } => {
             let base_offset = eval_pointer(env, scope, base)?;
-            Some(base_offset + member_at(env, base.typ?, *member)?.0)
+            base_offset.checked_add(member_at(env, base.typ?, *member)?.0)
         }
 
         ExprKind::Arrow { expr: base, member } => {
             let base_offset = eval_pointer(env, scope, base)?;
             let pointee = env.types().base_type(base.typ?)?;
-            Some(base_offset + member_at(env, pointee, *member)?.0)
+            base_offset.checked_add(member_at(env, pointee, *member)?.0)
         }
 
         ExprKind::Index { array, index } => {
@@ -1517,7 +1517,8 @@ pub(crate) fn eval_pointer(env: &impl ConstEnv, scope: ConstScope, expr: &Expr) 
             // which the scope mechanism exists to accept.
             let idx = eval(env, scope, index)?;
             let elem_type = env.types().base_type(array.typ?)?;
-            Some(base_offset + idx * i128::from(env.types().byte_size(elem_type).get()))
+            let byte_off = idx.checked_mul(i128::from(env.types().byte_size(elem_type).get()))?;
+            base_offset.checked_add(byte_off)
         }
 
         _ => None,

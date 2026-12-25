@@ -163,7 +163,7 @@ impl Parser<'_> {
             self.advance(); // consume '{'
 
             let mut constants = Vec::with_capacity(DEFAULT_ENUM_CAPACITY);
-            let mut next_value = 0i128;
+            let mut next_value: Option<i128> = Some(0);
             // The enumerators bind before the enum's own width is known --
             // `enum { A = 1, B = A + 1 }` reads A while the list is still
             // being parsed -- so they are declared with a provisional type
@@ -204,11 +204,17 @@ impl Parser<'_> {
                     }
                     v
                 } else {
-                    next_value
+                    match next_value {
+                        Some(v) => v,
+                        None => {
+                            diag::error(name_pos, &gettext("overflow in enumeration values"));
+                            0
+                        }
+                    }
                 };
 
                 constants.push(EnumConstant { name, value });
-                next_value = value + 1;
+                next_value = value.checked_add(1);
 
                 // Register enum constant in symbol table (Ordinary namespace)
                 let sym =
@@ -1065,7 +1071,7 @@ impl Parser<'_> {
         self.reject_alignas_in("a bit-field");
         let expr = self.parse_conditional_expr()?;
         match self.eval_const_expr(&expr) {
-            Some(val) if val >= 0 => Ok(val as u32),
+            Some(val) if val >= 0 => Ok(u32::try_from(val).unwrap_or(u32::MAX)),
             Some(_) => Err(ParseError::new(
                 "bitfield width must be non-negative",
                 self.current_pos(),

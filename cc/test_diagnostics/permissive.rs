@@ -857,3 +857,35 @@ fn diagnostics_selection_and_iteration_statements_are_blocks() {
          return c; }\n",
     );
 }
+
+#[test]
+fn diagnostics_implicit_function_declaration_records_linkage_and_warns_once() {
+    // PARSER-4: an implicit declaration under -fpermissive must register in
+    // linkage tracking so a later conflicting definition is rejected.
+    let stderr = crate::test_compile::compile_rejected_with(
+        "implicit_fn_conflict",
+        "int main(void) { return foo(1) == 41 ? 0 : 1; }\n\
+         double foo(int x) { return x + 40.0; }\n",
+        &["-fpermissive"],
+    );
+    assert!(
+        stderr.contains("conflicting types for 'foo'"),
+        "expected conflicting types error, got:\n{stderr}"
+    );
+
+    // Repeated implicit calls across functions warn once for the name.
+    let stderr = crate::test_compile::compile_accepted(
+        "implicit_fn_warn_once",
+        "void a(void) { bar(1); }\n\
+         void b(void) { bar(2); }\n\
+         void c(void) { { bar(3); } { bar(4); } }\n",
+        &["-fpermissive"],
+    );
+    assert_eq!(
+        stderr
+            .matches("implicit declaration of function 'bar'")
+            .count(),
+        1,
+        "expected single implicit-declaration warning, got:\n{stderr}"
+    );
+}

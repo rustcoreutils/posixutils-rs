@@ -453,7 +453,23 @@ impl Parser<'_> {
         let size_pos = self.current_pos();
         let expr = self.parse_assignment_expr()?;
         match self.eval_array_bound(&expr) {
-            Some(n) if n >= 0 => Ok((ArrayExtent::Known(n as usize), array_quals)),
+            Some(n) if n >= 0 => {
+                // Reject extents that cannot fit in `usize` (prevents silent
+                // `i128 as usize` truncation such as `(__int128)1 << 64 | 3`);
+                // values that fit in `usize` past `PTRDIFF_MAX` are diagnosed
+                // with exact byte limits in `derive_array_type`.
+                let Ok(extent) = usize::try_from(n) else {
+                    return Err(ParseError::new(
+                        if name == StringId::EMPTY {
+                            "size of unnamed array is too large".to_string()
+                        } else {
+                            format!("size of array '{}' is too large", self.idents.get(name))
+                        },
+                        size_pos,
+                    ));
+                };
+                Ok((ArrayExtent::Known(extent), array_quals))
+            }
             // C17 6.7.6.2p1: the size shall be greater than zero. Zero itself
             // is a GNU extension gcc accepts, so only a negative size is
             // refused here.

@@ -402,12 +402,19 @@ impl<'a> Parser<'a> {
                 // spaces: `[0...3]` lexes as one pp-number and it rejects that
                 // too.
                 self.advance();
+                let index_pos = self.current_pos();
                 let index_expr = self.parse_conditional_expr()?;
                 let index = self.eval_const_expr(&index_expr).ok_or_else(|| {
-                    ParseError::new(
-                        "array designator index must be constant",
-                        self.current_pos(),
-                    )
+                    ParseError::new("array designator index must be constant", index_pos)
+                })?;
+                if index < 0 {
+                    return Err(ParseError::new(
+                        "array index in initializer is negative",
+                        index_pos,
+                    ));
+                }
+                let index_i64 = i64::try_from(index).map_err(|_| {
+                    ParseError::new("array index in initializer exceeds array bounds", index_pos)
                 })?;
                 let high = if self.is_special_token(SpecialToken::Ellipsis) {
                     let pos = self.current_pos();
@@ -416,31 +423,22 @@ impl<'a> Parser<'a> {
                     let high = self.eval_const_expr(&high_expr).ok_or_else(|| {
                         ParseError::new("array designator index must be constant", pos)
                     })?;
-                    Some(high as i64)
+                    // GCC: "empty index range in initializer".
+                    if high < index {
+                        return Err(ParseError::new("empty index range in initializer", pos));
+                    }
+                    let high_i64 = i64::try_from(high).map_err(|_| {
+                        ParseError::new("array index in initializer exceeds array bounds", pos)
+                    })?;
+                    Some(high_i64)
                 } else {
                     None
                 };
                 self.expect_special(b']')?;
 
-                let index = index as i64;
-                if index < 0 {
-                    return Err(ParseError::new(
-                        "array index in initializer is negative",
-                        self.current_pos(),
-                    ));
-                }
-                if let Some(high) = high {
-                    // GCC: "empty index range in initializer".
-                    if high < index {
-                        return Err(ParseError::new(
-                            "empty index range in initializer",
-                            self.current_pos(),
-                        ));
-                    }
-                }
                 designators.push(match high {
-                    None => Designator::Index(index),
-                    Some(high) => Designator::IndexRange(index, high),
+                    None => Designator::Index(index_i64),
+                    Some(high) => Designator::IndexRange(index_i64, high),
                 });
             } else {
                 break;
@@ -1099,70 +1097,6 @@ impl<'a> Parser<'a> {
         self.parse_postfix_expr()
     }
 
-    /// The operand of a `sizeof (typeof ( E ))`, when `E` is an *expression*.
-    ///
-    /// Returns `None` -- having restored the position -- for `typeof` of a
-    /// type-name, which the ordinary type-name path handles and which carries
-    /// its own extents, and for anything that is not a `typeof` at all.
-    ///
-    /// The caller has already consumed `sizeof`'s own `(`.
-    fn try_parse_sizeof_typeof_operand(&mut self) -> ParseResult<Option<Expr>> {
-        let saved = self.pos;
-        let is_typeof = self.current_ident().is_some_and(|id| {
-            matches!(
-                id,
-                crate::kw::TYPEOF | crate::kw::GNU_TYPEOF | crate::kw::GNU_TYPEOF2
-            )
-        });
-        if !is_typeof {
-            return Ok(None);
-        }
-        self.advance(); // consume `typeof`
-        if !self.is_special(b'(') {
-            self.pos = saved;
-            return Ok(None);
-        }
-        self.advance(); // consume typeof's `(`
-
-        // A type-name operand belongs to the other path. Asked of the first
-        // token only: parsing the type-name here and then rewinding would
-        // parse it twice, reporting every fault in it twice.
-        if self.starts_type_name() {
-            self.pos = saved;
-            return Ok(None);
-        }
-
-        // A rewind parses the operand again; what it held goes with it.
-        let mark = self.reverse_atomic_mark();
-        let Ok(expr) = self.parse_expression_raw() else {
-            self.pos = saved;
-            self.take_reverse_atomic_members(mark);
-            return Ok(None);
-        };
-        if !self.is_special(b')') {
-            self.pos = saved;
-            self.take_reverse_atomic_members(mark);
-            return Ok(None);
-        }
-        self.advance(); // consume typeof's `)`
-                        // Only commit to the bare `sizeof(typeof(E))` fast path when `)` closes
-                        // `sizeof` immediately and is not followed by `{` (a compound literal
-                        // `(typeof(E)){...}`). Suffixes such as `sizeof(typeof(x) *)`,
-                        // `sizeof(typeof(c)[4])`, `sizeof(typeof(x) const)` belong to the
-                        // general type-name parser.
-        if !self.is_special(b')')
-            || self
-                .tokens
-                .get(self.pos + 1)
-                .is_some_and(|t| matches!(t.value, TokenValue::Special(c) if c == b'{' as u32))
-        {
-            self.pos = saved;
-            self.take_reverse_atomic_members(mark);
-            return Ok(None);
-        }
-        Ok(Some(expr))
-    }
-
     /// `value`, whose type was written as a type-name with the size
     /// expressions `dims`, carrying them ([`ExprKind::VmTypeName`]) so that
     /// what is rooted in it finds its extents -- and they are evaluated.
@@ -1464,29 +1398,14 @@ impl<'a> Parser<'a> {
             // expression parsed if it is not one.
             self.advance(); // consume '('
 
-            // `sizeof(typeof(E))` is `sizeof(E)`. `sizeof` does not
-            // lvalue-convert, so no array decays and no qualifier matters, and
-            // neither compiler evaluates through `typeof` -- but the answer for
-            // a variably modified `E` lives in the *declaration* of the object,
-            // which the linearizer already recorded and a bare `TypeId` cannot
-            // carry. Routing it to `SizeofExpr` reaches that record.
-            if let Some(inner) = self.try_parse_sizeof_typeof_operand()? {
-                self.expect_special(b')')?;
-                self.check_sizeof_expr_operand(&inner, sizeof_pos);
-                return Ok(Expr::typed(
-                    ExprKind::SizeofExpr(Box::new(inner)),
-                    size_t,
-                    sizeof_pos,
-                ));
-            }
-
             // Try to parse as type. The size expressions of any
             // variably-modified array level ride on the node: 6.5.3.4p2 says
             // the operand is evaluated and its size computed at run time, and
-            // the interned type cannot carry either. `typeof(type-name)`
-            // carries its own extents out, so the completeness check needs no
-            // exemption for it.
-            if let Some((typ, dims)) = self.try_parse_type_name_vm() {
+            // the interned type cannot carry either. For a bare
+            // `sizeof(typeof(E))` (no compound literal `{` and no declarator
+            // suffixes), `typeof_expr` carries `E` directly so we route to
+            // `SizeofExpr(E)` in one pass without backtracking.
+            if let Some((typ, dims, typeof_expr)) = self.try_parse_type_name_sizeof() {
                 self.expect_special(b')')?;
                 // `sizeof (struct s){1, 2}` is `sizeof` of a *compound
                 // literal*, not of the type: C99 6.5.2.5 makes the literal a
@@ -1502,6 +1421,10 @@ impl<'a> Parser<'a> {
                         size_t,
                         sizeof_pos,
                     ));
+                }
+                if let Some(inner) = typeof_expr {
+                    self.check_sizeof_expr_operand(&inner, sizeof_pos);
+                    return Ok(Expr::typed(ExprKind::SizeofExpr(inner), size_t, sizeof_pos));
                 }
                 self.check_sizeof_operand_is_complete(typ, sizeof_pos);
                 return Ok(Expr::typed(
@@ -2892,11 +2815,20 @@ impl<'a> Parser<'a> {
                         // keeps a misspelled variable from silently becoming a
                         // function.
                         let name_str = self.idents.get_opt(name_id).unwrap_or("").to_string();
-                        diag::permerror_warning(
-                            "implicit-function-declaration",
-                            token_pos,
-                            &gettext_args("implicit declaration of function '{0}'", &[&name_str]),
-                        );
+                        let already_implicit = self
+                            .linked_names
+                            .get(&name_id)
+                            .is_some_and(|entry| entry.implicit);
+                        if !already_implicit {
+                            diag::permerror_warning(
+                                "implicit-function-declaration",
+                                token_pos,
+                                &gettext_args(
+                                    "implicit declaration of function '{0}'",
+                                    &[&name_str],
+                                ),
+                            );
+                        }
                         // A name c17 knows as a library builtin gets that
                         // builtin's return type, not `int`. gcc does the same,
                         // and it has to: `x = alloca(n)` or `p = malloc(n)`
@@ -2918,13 +2850,31 @@ impl<'a> Parser<'a> {
                             ..Default::default()
                         });
                         // An implicit declaration is `extern int f();` (C89
-                        // 6.3.2.2), so it has external linkage.
+                        // 6.3.2.2), so register it through `declare_linkage`
+                        // to catch later conflicting declarations across the
+                        // translation unit.
+                        let linkage = self.declare_linkage(super::linkage::Declared {
+                            name: name_id,
+                            typ: func_type,
+                            pos: token_pos,
+                            name_pos: token_pos,
+                            storage: TypeModifiers::EXTERN,
+                            scope: super::bind::DeclScope::Block { for_init: false },
+                            defines: false,
+                            gnu_extern_inline: false,
+                        });
+                        if let Some(entry) = self.linked_names.get_mut(&name_id) {
+                            if !already_implicit {
+                                entry.implicit = true;
+                            }
+                        }
                         let symbol = crate::symbol::Symbol::function(
                             name_id,
                             func_type,
                             self.symbols.depth(),
                         )
-                        .with_linkage(crate::symbol::Linkage::External);
+                        .with_linkage(linkage)
+                        .declared_at(crate::symbol::DeclaredAt::at(token_pos, false));
                         let symbol_id = self.symbols.declare(symbol).unwrap_or_else(|_| {
                             self.symbols
                                 .lookup_id(name_id, crate::symbol::Namespace::Ordinary)

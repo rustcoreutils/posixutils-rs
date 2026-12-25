@@ -49,6 +49,9 @@ pub(crate) struct LinkedName {
     /// Whether one of them gave the name a visibility, by attribute or by
     /// `#pragma GCC visibility`, which a later pragma does not override.
     visibility_given: bool,
+    /// Whether this entry was created by an implicit function declaration
+    /// under `-fpermissive` (so repeated calls across functions warn once).
+    pub(super) implicit: bool,
     /// The one a note about a later declaration points back at.
     pub(super) declared: DeclaredAt,
 }
@@ -169,6 +172,7 @@ impl Parser<'_> {
             inline_only,
             gnu_extern_inline: d.gnu_extern_inline && linkage == Linkage::External,
             visibility_given: false,
+            implicit: false,
             declared,
         };
         let Some(&prior) = self.linked_names.get(&d.name) else {

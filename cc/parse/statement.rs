@@ -570,16 +570,19 @@ impl Parser<'_> {
     pub(crate) fn parse_stmt_expr(&mut self, paren_pos: Position) -> ParseResult<Expr> {
         self.expect_special(b'{')?;
 
-        // Enter block scope for the statement expression
+        // Shield enclosing declaration attributes (e.g. `_Alignas(64) char
+        // a[sizeof(({ ... }))];`) and guarantee balanced scope exit even on `?`.
+        let saved_decl_attrs = self.take_pending_decl_attrs();
         self.symbols.enter_scope();
-
-        let mut items = self.parse_block_items()?;
-
-        self.expect_special(b'}')?;
-        self.expect_special(b')')?;
-
-        // Leave block scope
+        let body_res = (|| -> ParseResult<Vec<BlockItem>> {
+            let items = self.parse_block_items()?;
+            self.expect_special(b'}')?;
+            self.expect_special(b')')?;
+            Ok(items)
+        })();
         self.symbols.leave_scope();
+        self.restore_pending_decl_attrs(saved_decl_attrs);
+        let mut items = body_res?;
 
         // The result of a statement expression is the last expression statement.
         // If there are no statements or the last isn't an expression, result is void.

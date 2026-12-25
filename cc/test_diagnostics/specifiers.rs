@@ -1170,3 +1170,70 @@ fn diagnostics_parameter_list_and_identifier_list_distinction() {
          int p2(V);\n",
     );
 }
+
+#[test]
+fn diagnostics_stmt_expr_preserves_outer_decl_attrs_and_no_truncation_or_reparse() {
+    // PARSER-1: statement expression inside an array bound must not wipe
+    // `_Alignas`, `aligned`, or `section` written before the declarator.
+    let src = "\
+#define max(a, b) ({ __typeof__(a) _a = (a); __typeof__(b) _b = (b); _a > _b ? _a : _b; })\n\
+int f(void) {\n\
+  _Alignas(64) char a[sizeof(max(1, 2L))];\n\
+  __attribute__((aligned(32))) char c[sizeof(max(1, 2L))];\n\
+  static __attribute__((section(\".mysec\"))) char s[sizeof(max(1, 2L))] = {1};\n\
+  _Static_assert(_Alignof(a) == 64, \"a align\");\n\
+  _Static_assert(_Alignof(c) == 32, \"c align\");\n\
+  return s[0];\n\
+}\n";
+    let asm = crate::test_compile::asm_for("stmt_expr_attrs", src, &[]);
+    assert!(
+        asm.contains(".mysec"),
+        "expected .mysec section in asm:\n{asm}"
+    );
+
+    // SEM-4 / PARSER-13: i128 constant results must not truncate silently via `as`.
+    compile_expect_error(
+        "bitfield_width_u32_wrap",
+        "struct S { int b : 4294967297; };\n",
+        "exceeds type size",
+    );
+    compile_expect_error(
+        "array_bound_i128_wrap",
+        "char a[(__int128)1 << 64 | 3];\n",
+        "too large",
+    );
+    compile_expect_error(
+        "array_inner_bound_i128_wrap",
+        "int c[1][((__int128)1 << 64) + 2];\n",
+        "too large",
+    );
+    compile_expect_error(
+        "designator_i128_wrap",
+        "int b[4] = { [((__int128)1 << 64) + 2] = 7 };\n",
+        "exceeds array bounds",
+    );
+    compile_expect_error(
+        "designator_range_i128_wrap",
+        "int b[4] = { [0 ... ((__int128)1 << 64) + 2] = 7 };\n",
+        "exceeds array bounds",
+    );
+
+    // PARSER-9: `sizeof(typeof(E) ...)` must not parse `E` twice.
+    compile_expect_ok(
+        "sizeof_typeof_suffix_no_reparse",
+        "unsigned long a = sizeof(__typeof__((struct T { int a; char b; } *)0) [2]);\n\
+         unsigned long b = sizeof(__typeof__(sizeof(enum E { E1, E2 })) *);\n\
+         _Static_assert(sizeof(__typeof__((struct T2 { int x; } *)0) [3]) == 3 * sizeof(void *), \"ok\");\n",
+    );
+    let stderr = rejected_stderr(
+        "sizeof_typeof_error_once",
+        "struct S { int x; };\n\
+         unsigned long f(struct S *p) { return sizeof(__typeof__(p->nosuch) *); }\n",
+        &[],
+    );
+    assert_eq!(
+        stderr.matches("nosuch").count(),
+        1,
+        "expected error reported once, got:\n{stderr}"
+    );
+}

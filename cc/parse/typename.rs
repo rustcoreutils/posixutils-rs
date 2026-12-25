@@ -76,6 +76,17 @@ impl Parser<'_> {
     /// ([`Self::with_type_name_extents`]); a caller that wants the type alone
     /// uses [`Self::try_parse_type_name`].
     pub(crate) fn try_parse_type_name_vm(&mut self) -> Option<(TypeId, Vec<Expr>)> {
+        self.try_parse_type_name_sizeof()
+            .map(|(typ, dims, _)| (typ, dims))
+    }
+
+    /// Like [`Self::try_parse_type_name_vm`], also returning the parsed
+    /// expression `E` when the entire type-name was a bare `typeof(E)` with
+    /// no abstract declarator or extra attributes. `sizeof(typeof(E))` uses
+    /// this to produce `SizeofExpr(E)` in a single pass without backtracking.
+    pub(crate) fn try_parse_type_name_sizeof(
+        &mut self,
+    ) -> Option<(TypeId, Vec<Expr>, Option<Box<Expr>>)> {
         if !self.starts_type_name() {
             return None;
         }
@@ -119,7 +130,7 @@ impl Parser<'_> {
 
     /// [`Self::try_parse_type_name_vm`] past its first token, with the
     /// enclosing declaration's attribute slots already set aside.
-    fn parse_type_name_parts(&mut self) -> (TypeId, Vec<Expr>) {
+    fn parse_type_name_parts(&mut self) -> (TypeId, Vec<Expr>, Option<Box<Expr>>) {
         let saved_sym_depth = self.symbols.depth();
         let saved_label_depth = self.local_labels.len();
         let specs = match self.parse_declaration_specifiers(SpecContext::TypeName) {
@@ -128,7 +139,7 @@ impl Parser<'_> {
                 self.restore_scope_depths(saved_sym_depth, saved_label_depth);
                 crate::diag::error(e.pos, &e.message);
                 self.resync_to_enclosing_paren();
-                return (self.types.int_id, Vec::new());
+                return (self.types.int_id, Vec::new(), None);
             }
         };
         let base = match specs.id {
@@ -162,7 +173,13 @@ impl Parser<'_> {
                     typ,
                     VariantAllowed::TypeName,
                 );
-                (self.apply_type_name_attrs(typ), dims)
+                let final_typ = self.apply_type_name_attrs(typ);
+                let typeof_expr = if declarator_start == self.pos && final_typ == base {
+                    specs.typeof_expr
+                } else {
+                    None
+                };
+                (final_typ, dims, typeof_expr)
             }
             // The declarator after a committed specifier-qualifier list is
             // simply invalid. Report its own error: rewinding discarded it and
@@ -174,7 +191,7 @@ impl Parser<'_> {
                 self.restore_scope_depths(saved_sym_depth, saved_label_depth);
                 crate::diag::error(e.pos, &e.message);
                 self.resync_to_enclosing_paren();
-                (self.types.int_id, Vec::new())
+                (self.types.int_id, Vec::new(), None)
             }
         }
     }

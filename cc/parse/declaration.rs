@@ -298,6 +298,10 @@ pub(crate) struct DeclSpecifiers {
     /// How the specifiers were spelled, where a declaration that declares
     /// nothing has to say so.
     pub(crate) written: WrittenSpecifiers,
+    /// When the specifiers resolved from a bare `typeof(expr)` (an expression
+    /// operand, not a type-name), that parsed expression. Used by
+    /// `sizeof(typeof(E))` to route to `SizeofExpr(E)` without reparsing `E`.
+    pub(crate) typeof_expr: Option<Box<Expr>>,
 }
 
 /// How a list of declaration specifiers was written, beyond the type it
@@ -915,6 +919,7 @@ impl<'a> Parser<'a> {
         let mut float_class = FloatClass::Standard;
         let mut resolved: Option<Resolved> = None;
         let mut vm_dims = Vec::new();
+        let mut typeof_expr: Option<Box<Expr>> = None;
         // Where `_Atomic` was written, for the constraint checked at the end.
         let mut atomic_pos: Option<Position> = None;
         // C17 6.7.2p2 admits only a fixed list of specifier combinations. The
@@ -1251,9 +1256,9 @@ impl<'a> Parser<'a> {
                     // `sizeof`.
                     // The operand is not evaluated, unless it is variably
                     // modified; gcc reports no overflow in it either way.
-                    let (typ, dims) = self.unevaluated_if(true, |p| {
+                    let (typ, dims, parsed_expr) = self.unevaluated_if(true, |p| {
                         Ok(match p.try_parse_type_name_vm() {
-                            Some(named) => named,
+                            Some((t, d)) => (t, d, None),
                             None => {
                                 let expr = p.parse_expression_raw()?;
                                 p.exempt_reverse_atomic_operand(&expr);
@@ -1261,7 +1266,7 @@ impl<'a> Parser<'a> {
                                 let typ = expr.typ.unwrap_or(p.types.int_id);
                                 let of_name = matches!(expr.kind, ExprKind::Ident(_));
                                 let typ = p.types.without_function_decl_attrs(typ, of_name);
-                                (typ, dims)
+                                (typ, dims, Some(Box::new(expr)))
                             }
                         })
                     })?;
@@ -1277,6 +1282,7 @@ impl<'a> Parser<'a> {
                     let typ = self.types.without_decl_specifiers(typ);
                     resolved = Some(Resolved::Id(self.types.in_native_storage(typ)));
                     vm_dims = dims;
+                    typeof_expr = parsed_expr;
                 }
                 crate::kw::GNU_AUTO_TYPE => {
                     // A data type for the tally, so `__auto_type int` and
@@ -1488,6 +1494,7 @@ impl<'a> Parser<'a> {
             inferred,
             written_order,
             written,
+            typeof_expr,
         })
     }
 

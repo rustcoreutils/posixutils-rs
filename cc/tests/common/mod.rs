@@ -796,8 +796,8 @@ fn run_cmd_with_timeout(
 
 /// Compile `src` with both the host reference compiler (`HOST_CC -O2`) and
 /// `c17` at `opt`, run both binaries, and assert identical exit status and
-/// stdout.
-pub fn assert_matches_host_cc(name: &str, src: &str, opt: &str) {
+/// stdout. Returns the verified stdout bytes.
+pub fn assert_matches_host_cc(name: &str, src: &str, opt: &str) -> Vec<u8> {
     let work = work_dir(name);
     let c_path = work.path().join(format!("{name}.c"));
     std::fs::write(&c_path, src).expect("write oracle source");
@@ -862,6 +862,7 @@ pub fn assert_matches_host_cc(name: &str, src: &str, opt: &str) {
         String::from_utf8_lossy(&c17_out.stdout),
         String::from_utf8_lossy(&ref_out.stdout)
     );
+    ref_out.stdout
 }
 
 /// Whether the aarch64 Linux cross-compilation toolchain

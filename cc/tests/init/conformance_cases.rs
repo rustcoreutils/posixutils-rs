@@ -19,6 +19,7 @@ fn init_conformance_suite() {
 
 #[test]
 fn init_inline_diag_constraints() {
-    check_diag_file(Path::new("tests/init/cases/init_diag.c"), &[]);
-    check_diag_file(Path::new("tests/init/cases/init_static_diag.c"), &[]);
+    let base = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/init/cases");
+    check_diag_file(&base.join("init_diag.c"), &[]);
+    check_diag_file(&base.join("init_static_diag.c"), &[]);
 }

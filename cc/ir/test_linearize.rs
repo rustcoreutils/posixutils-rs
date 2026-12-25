@@ -2196,5 +2196,39 @@ int atomic_inc(_Atomic int *p) { return __c11_atomic_fetch_add(p, 1, 5); }
                 func.name
             );
         }
+        // long double is IEEE binary64 (64-bit) on Apple ARM64 vs >64-bit elsewhere
+        let ld_fadd = insns_of(&module, "ld_add")
+            .into_iter()
+            .find(|i| i.op == Opcode::FAdd)
+            .unwrap_or_else(|| panic!("{target:?}: ld_add missing FAdd"));
+        if target.arch == crate::target::Arch::Aarch64 && target.os == crate::target::Os::MacOS {
+            assert_eq!(ld_fadd.size, Bits::new(64), "{target:?}");
+        } else {
+            assert!(
+                ld_fadd.size > Bits::new(64),
+                "{target:?}: {:?}",
+                ld_fadd.size
+            );
+        }
+        // Complex double addition lowers to two FAdd instructions (real + imag)
+        let c_fadds = insns_of(&module, "c_add")
+            .into_iter()
+            .filter(|i| i.op == Opcode::FAdd)
+            .count();
+        assert_eq!(c_fadds, 2, "{target:?}: expected 2 FAdds for complex add");
+        // Switch lowers to Opcode::Switch
+        assert!(
+            insns_of(&module, "dispatch")
+                .iter()
+                .any(|i| i.op == Opcode::Switch),
+            "{target:?}: dispatch missing Switch"
+        );
+        // C11 atomic fetch-add lowers to Opcode::AtomicFetchAdd
+        assert!(
+            insns_of(&module, "atomic_inc")
+                .iter()
+                .any(|i| i.op == Opcode::AtomicFetchAdd),
+            "{target:?}: atomic_inc missing AtomicFetchAdd"
+        );
     }
 }

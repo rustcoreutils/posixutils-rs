@@ -1728,7 +1728,10 @@ mod tests {
         let (expr, types, _, _) = parse_stmt_expr_on(&target, "", "(int)1e300");
         let env = TestEnv::new(&types);
         assert_eq!(eval(&env, ConstScope::ArrayBound, &expr), None);
-        assert!(eval(&env, ConstScope::Standard, &expr).is_some());
+        assert_eq!(
+            eval(&env, ConstScope::Standard, &expr),
+            Some(i32::MAX as i128)
+        );
 
         let (ok_expr, ok_types, _, _) = parse_stmt_expr_on(&target, "", "(int)42.75");
         let ok_env = TestEnv::new(&ok_types);
@@ -1759,6 +1762,20 @@ mod tests {
         assert_eq!(eval(&env, ConstScope::Standard, &expr), None);
         assert_eq!(eval(&env, ConstScope::ArrayBound, &expr), None);
         assert_eq!(eval(&env, ConstScope::StaticInitializer, &expr), Some(15));
+
+        let (f_expr, f_types, f_strings, f_symbols) =
+            parse_stmt_expr_on(&target, "const double D = 2.5;", "D + 1.25");
+        let d_sym = f_symbols
+            .lookup_id(
+                f_strings.lookup("D").unwrap(),
+                crate::symbol::Namespace::Ordinary,
+            )
+            .unwrap();
+        let mut f_env = TestEnv::new(&f_types);
+        f_env.const_floats.insert(d_sym, FloatVal::from_f64(2.5));
+        assert_eq!(eval_float(&f_env, ConstScope::Standard, &f_expr), None);
+        let fv = eval_float(&f_env, ConstScope::StaticInitializer, &f_expr).unwrap();
+        assert!((fv.to_f64() - 3.75).abs() < 1e-12);
     }
 
     #[test]
@@ -1800,8 +1817,15 @@ mod tests {
 
         let (deferred, types2, _, _) =
             parse_stmt_expr_on(&target, "int x;", "__builtin_constant_p(x)");
-        let env2 = TestEnv::new(&types2);
+        let mut env2 = TestEnv::new(&types2);
         assert_eq!(eval_for_cache(&env2, &deferred), ConstCache::Unknown);
+        assert_eq!(eval(&env2, ConstScope::Standard, &deferred), Some(0));
+        env2.settle_deferred = false;
+        assert_eq!(eval(&env2, ConstScope::Standard, &deferred), None);
+
+        let (non_const, types3, _, _) = parse_stmt_expr_on(&target, "int x;", "x + 1");
+        let env3 = TestEnv::new(&types3);
+        assert_eq!(eval_for_cache(&env3, &non_const), ConstCache::NonConst);
     }
 
     #[test]

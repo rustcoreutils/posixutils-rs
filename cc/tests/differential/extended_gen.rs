@@ -22,7 +22,7 @@
 
 use std::fmt::Write;
 
-use crate::common::{assert_matches_host_cc, compile_and_run_aarch64};
+use crate::common::{assert_matches_host_cc, compile_and_capture_aarch64};
 
 struct Rng(u64);
 
@@ -46,12 +46,39 @@ impl Rng {
 }
 
 fn check_host_and_aarch64(name: &str, src: &str) {
-    assert_matches_host_cc(&format!("{name}_o0"), src, "-O0");
-    assert_matches_host_cc(&format!("{name}_o2"), src, "-O2");
-    if let Some(rc0) = compile_and_run_aarch64(&format!("{name}_a64_o0"), src, "-O0") {
-        assert_eq!(rc0, 0, "{name} failed on aarch64 -O0");
-        let rc2 = compile_and_run_aarch64(&format!("{name}_a64_o2"), src, "-O2").unwrap();
-        assert_eq!(rc2, 0, "{name} failed on aarch64 -O2");
+    let ref_stdout = assert_matches_host_cc(&format!("{name}_o0"), src, "-O0");
+    let ref_stdout_o2 = assert_matches_host_cc(&format!("{name}_o2"), src, "-O2");
+    assert_eq!(ref_stdout, ref_stdout_o2);
+    assert!(!ref_stdout.is_empty(), "{name}: expected non-empty hash");
+    if let Some(out0) = compile_and_capture_aarch64(&format!("{name}_a64_o0"), src, &["-O0"], &[]) {
+        assert_eq!(
+            out0.status.code(),
+            Some(0),
+            "{name} failed on aarch64 -O0:\n{}",
+            String::from_utf8_lossy(&out0.stderr)
+        );
+        assert_eq!(
+            out0.stdout,
+            ref_stdout,
+            "{name}: aarch64 -O0 stdout mismatch vs host ref\naarch64: {}\nhost:    {}",
+            String::from_utf8_lossy(&out0.stdout),
+            String::from_utf8_lossy(&ref_stdout)
+        );
+        let out2 =
+            compile_and_capture_aarch64(&format!("{name}_a64_o2"), src, &["-O2"], &[]).unwrap();
+        assert_eq!(
+            out2.status.code(),
+            Some(0),
+            "{name} failed on aarch64 -O2:\n{}",
+            String::from_utf8_lossy(&out2.stderr)
+        );
+        assert_eq!(
+            out2.stdout,
+            ref_stdout,
+            "{name}: aarch64 -O2 stdout mismatch vs host ref\naarch64: {}\nhost:    {}",
+            String::from_utf8_lossy(&out2.stdout),
+            String::from_utf8_lossy(&ref_stdout)
+        );
     }
 }
 
@@ -68,7 +95,7 @@ fn generate_bitfield_program(seed: u64) -> String {
     s.push_str("}\n\n");
 
     let nstructs = 10;
-    let mut field_counts = Vec::new();
+    let mut field_specs: Vec<Vec<(usize, bool)>> = Vec::new();
     for si in 0..nstructs {
         let packed = si % 3 == 0;
         let attr = if packed {
@@ -78,44 +105,60 @@ fn generate_bitfield_program(seed: u64) -> String {
         };
         let _ = writeln!(s, "struct {attr}BF_{si} {{");
         let nf = 4 + rng.range(4);
-        let mut real_fields = 0usize;
+        let mut specs = Vec::new();
         for fi in 0..nf {
             if fi == 2 && !packed && rng.range(3) == 0 {
                 s.push_str("    unsigned : 0;\n");
             }
             let kind = rng.range(5);
-            let (ty, width) = match kind {
-                0 => ("int", 1 + rng.range(15)),
-                1 => ("unsigned int", 1 + rng.range(16)),
-                2 => ("signed char", 1 + rng.range(7)),
-                3 => ("unsigned long long", 17 + rng.range(24)),
-                _ => ("long long", 17 + rng.range(23)),
+            let (ty, width, is_signed) = match kind {
+                0 => ("signed int", 2 + rng.range(14), true),
+                1 => ("unsigned int", 1 + rng.range(16), false),
+                2 => ("signed char", 2 + rng.range(6), true),
+                3 => ("unsigned long long", 17 + rng.range(24), false),
+                _ => ("signed long long", 17 + rng.range(23), true),
             };
-            let _ = writeln!(s, "    {ty} f{real_fields} : {width};");
-            real_fields += 1;
+            let _ = writeln!(s, "    {ty} f{} : {width};", specs.len());
+            specs.push((width, is_signed));
         }
         s.push_str("};\n");
         let _ = write!(s, "static struct BF_{si} g_bf_{si} = {{ ");
-        for fi in 0..real_fields {
-            let v = (rng.next_u64() & 0x1fff) as i64 - 0x1000;
+        for (fi, &(width, is_signed)) in specs.iter().enumerate() {
             if fi > 0 {
                 s.push_str(", ");
             }
-            let _ = write!(s, ".f{fi} = {v}");
+            if is_signed {
+                let half = 1i64 << (width - 1);
+                let v = ((rng.next_u64() % (half as u64 * 2)) as i64) - half;
+                let _ = write!(s, ".f{fi} = {v}");
+            } else {
+                let mask = (1u64 << width) - 1;
+                let v = rng.next_u64() & mask;
+                let _ = write!(s, ".f{fi} = {v}ULL");
+            }
         }
         s.push_str(" };\n\n");
-        field_counts.push(real_fields);
+        field_specs.push(specs);
     }
 
     s.push_str("int main(void) {\n");
     s.push_str("    uint64_t h = 0xcbf29ce484222325ULL;\n");
-    for (si, &nf) in field_counts.iter().enumerate() {
+    for (si, specs) in field_specs.iter().enumerate() {
         let _ = writeln!(s, "    h = mix(h, (uint64_t)sizeof(struct BF_{si}));");
         let _ = writeln!(s, "    struct BF_{si} loc_{si} = g_bf_{si};");
-        for fi in 0..nf {
+        for (fi, &(width, is_signed)) in specs.iter().enumerate() {
             let _ = writeln!(s, "    h = mix(h, (uint64_t)(int64_t)loc_{si}.f{fi});");
-            let delta = (rng.next_u64() & 0x7f) as i64;
-            let _ = writeln!(s, "    loc_{si}.f{fi} = (int64_t)loc_{si}.f{fi} + {delta};");
+            if is_signed {
+                let half = 1i64 << (width - 1);
+                let next_v = ((rng.next_u64() % (half as u64 * 2)) as i64) - half;
+                let _ = writeln!(s, "    loc_{si}.f{fi} = {next_v};");
+            } else {
+                let delta = rng.next_u64() & 0x7f;
+                let _ = writeln!(
+                    s,
+                    "    loc_{si}.f{fi} = (uint64_t)loc_{si}.f{fi} + {delta}ULL;"
+                );
+            }
             let _ = writeln!(s, "    h = mix(h, (uint64_t)(int64_t)loc_{si}.f{fi});");
         }
     }
@@ -172,6 +215,29 @@ fn generate_vector_program(seed: u64) -> String {
         let _ = writeln!(
             s,
             "      for (int k = 0; k < 4; k++) h = mix(h, (uint64_t)ur[k]);"
+        );
+        // Bounded signed int32x4 (values in -1000..=1000 so +, -, * never overflow)
+        let sa: Vec<i32> = (0..4)
+            .map(|_| ((rng.next_u64() % 2001) as i32) - 1000)
+            .collect();
+        let sb: Vec<i32> = (0..4)
+            .map(|_| ((rng.next_u64() % 2001) as i32) - 1000)
+            .collect();
+        let _ = writeln!(
+            s,
+            "      v4i ia = {{ {}, {}, {}, {} }}; v4i ib = {{ {}, {}, {}, {} }};",
+            sa[0], sa[1], sa[2], sa[3], sb[0], sb[1], sb[2], sb[3]
+        );
+        let iop = match case % 4 {
+            0 => "ia + ib",
+            1 => "ia - ib",
+            2 => "ia * ib",
+            _ => "(ia ^ ib) + (int32_t)7",
+        };
+        let _ = writeln!(s, "      v4i ir = {iop};");
+        let _ = writeln!(
+            s,
+            "      for (int k = 0; k < 4; k++) h = mix(h, (uint64_t)(uint32_t)ir[k]);"
         );
         // Exact dyadic floats (quarter steps) so FMA vs non-FMA cannot drift
         let fa: Vec<f64> = (0..4)
@@ -300,10 +366,10 @@ static uint64_t hash_node(uint64_t h, const struct Node *n, int active_alt) {
     s.push_str("    uint64_t h = 0xcbf29ce484222325ULL;\n");
     for (ci, &mode) in alt_modes.iter().enumerate() {
         let _ = writeln!(s, "    h = hash_node(h, &g_node_{ci}, {mode});");
-        let rt_val = (rng.next_u64() & 0x7fff) as i32;
+        let rt_val = (rng.next_u64() & 0x3fff) as i32;
         let _ = writeln!(
             s,
-            "    {{ volatile int rt = {rt_val}; struct Node loc = {{ .leaf = {{ .x = rt, .y = {{ [1] = (short)(rt + 3) }} }}, .tail = {{ [0] = rt * 2, [2] = rt - 5 }}, .alt.i = rt ^ 0x5555, .tag = {ci} }}; h = hash_node(h, &loc, 0); }}"
+            "    {{ volatile int rt = {rt_val}; struct Node loc = {{ .tag = 999, .leaf = {{ .x = rt, .y = {{ [1] = (short)(rt + 3) }} }}, .tail = {{ [0] = rt * 2, [2] = rt - 5 }}, .alt.i = rt ^ 0x5555, .tag = {ci} }}; h = hash_node(h, &loc, 0); struct Node *cl = &(struct Node){{ .tag = rt, .leaf.x = {ci}, .alt.i = rt + 1 }}; h = hash_node(h, cl, 0); }}"
         );
     }
     s.push_str("    printf(\"%016llx\\n\", (unsigned long long)h);\n");

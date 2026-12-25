@@ -22,14 +22,9 @@ fn types_decls_conformance_suite() {
 
 #[test]
 fn types_decls_inline_diag_constraints() {
-    check_diag_file(Path::new("tests/types_decls/cases/diag_constraints.c"), &[]);
-    check_diag_file(
-        Path::new("tests/types_decls/cases/diag_bitfield_neg.c"),
-        &[],
-    );
-    check_diag_file(
-        Path::new("tests/types_decls/cases/diag_bitfield_wide.c"),
-        &[],
-    );
-    check_diag_file(Path::new("tests/types_decls/cases/diag_incomplete.c"), &[]);
+    let base = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/types_decls/cases");
+    check_diag_file(&base.join("diag_constraints.c"), &[]);
+    check_diag_file(&base.join("diag_bitfield_neg.c"), &[]);
+    check_diag_file(&base.join("diag_bitfield_wide.c"), &[]);
+    check_diag_file(&base.join("diag_incomplete.c"), &[]);
 }

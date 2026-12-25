@@ -354,10 +354,21 @@ mod tests {
         let types = TypeTable::new(&Target::host());
         let int = types.int_id;
         let mut asm = Instruction::new(Opcode::Asm);
-        asm.src.push(PseudoId(2));
+        asm.extra_mut().asm_data = Some(Box::new(crate::ir::AsmData {
+            template: String::new(),
+            outputs: vec![],
+            inputs: vec![crate::ir::AsmConstraint::new(
+                PseudoId(2),
+                "r",
+                crate::target::Arch::X86_64,
+                Bits::new(32),
+            )],
+            clobbers: vec![],
+            goto_labels: vec![],
+        }));
         let mut phi = Instruction::new(Opcode::Phi);
         phi.target = Some(PseudoId(3));
-        phi.src.push(PseudoId(2));
+        phi.phi_list.push((BasicBlockId(0), PseudoId(2)));
         let mut f = func_of(
             vec![
                 Instruction::binop(
@@ -375,8 +386,17 @@ mod tests {
             (0..4).map(|i| Pseudo::reg(PseudoId(i), i)).collect(),
         );
         assert!(!run(&mut f, &types));
-        assert_eq!(f.blocks[0].insns[3].src, vec![PseudoId(2)]);
-        assert_eq!(f.blocks[0].insns[4].src, vec![PseudoId(2)]);
+        assert_eq!(
+            f.blocks[0].insns[3]
+                .extra()
+                .asm_data
+                .as_ref()
+                .unwrap()
+                .inputs[0]
+                .pseudo,
+            PseudoId(2)
+        );
+        assert_eq!(f.blocks[0].insns[4].phi_list[0].1, PseudoId(2));
     }
 
     #[test]

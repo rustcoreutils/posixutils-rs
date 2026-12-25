@@ -24,7 +24,7 @@ use crate::diag;
 use crate::parse::ast::{ExternalDecl, FunctionDef, InitDeclarator, ParamStyle, TranslationUnit};
 use crate::strings::StringTable;
 use crate::symbol::{Linkage, Namespace, SymbolTable};
-use crate::types::{TypeKind, TypeModifiers, TypeTable};
+use crate::types::{StorageClass, TypeKind, TypeTable};
 
 /// The `-aux-info` record of `ast`.
 pub fn records(
@@ -75,7 +75,7 @@ fn declaration_record(
     types: &TypeTable,
     symbols: &SymbolTable,
 ) -> Option<String> {
-    if types.kind(d.typ) != TypeKind::Function || d.storage_class.contains(TypeModifiers::TYPEDEF) {
+    if types.kind(d.typ) != TypeKind::Function || d.storage_class.contains(StorageClass::TYPEDEF) {
         return None;
     }
     let sym = symbols.get(d.symbol);

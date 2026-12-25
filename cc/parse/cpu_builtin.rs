@@ -26,7 +26,7 @@ use crate::diag;
 use crate::kw;
 use crate::symbol::{Linkage, Namespace, Symbol};
 use crate::token::lexer::Position;
-use crate::types::{Type, TypeModifiers};
+use crate::types::Type;
 use gettextrs::gettext;
 
 /// A word of the runtime's CPU model: a `__cpu_model` field, or an element
@@ -310,14 +310,13 @@ impl Parser<'_> {
             CpuWord::Features2(i) => (kw::CPU_FEATURES2, i, 4),
         };
         let uint = self.types.uint_id;
-        let mut array = Type::array(uint, len);
-        array.modifiers |= TypeModifiers::EXTERN;
-        let array = self.types.intern(array);
+        let array = self.types.intern(Type::array(uint, len));
         let symbol = match self.symbols.lookup_id(name, Namespace::Ordinary) {
             Some(id) if self.symbols.get(id).linkage != Linkage::None => id,
             _ => {
                 let mut sym = Symbol::variable(name, array, self.symbols.depth())
-                    .with_linkage(Linkage::External);
+                    .with_linkage(Linkage::External)
+                    .with_storage_class(crate::types::StorageClass::EXTERN);
                 // A repeat in this scope is the same declaration, not a
                 // redefinition.
                 sym.defined = false;

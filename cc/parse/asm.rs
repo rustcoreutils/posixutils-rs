@@ -19,7 +19,7 @@ use crate::symbol::{Namespace, SymbolId};
 use crate::token::lexer::Position;
 use crate::token::lexer::{payload_bytes, payload_text, TokenType, TokenValue};
 use crate::token::literal;
-use crate::types::{TypeId, TypeKind, TypeModifiers};
+use crate::types::{TypeId, TypeKind};
 use gettextrs::gettext;
 
 impl Parser<'_> {
@@ -110,15 +110,15 @@ impl Parser<'_> {
     pub(super) fn settle_declaration_facts(
         &mut self,
         name: StringId,
-        storage_class: TypeModifiers,
+        storage_class: crate::types::StorageClass,
     ) {
         // C99 6.7.4p6 asks whether *any* declaration of this name says
         // `extern`, including ones not yet parsed, so accumulate rather than
         // overwrite. See `Symbol::has_extern_decl`.
-        if storage_class.contains(TypeModifiers::EXTERN) {
+        if storage_class.contains(crate::types::StorageClass::EXTERN) {
             self.declared_extern_fns.insert(name);
         }
-        if !storage_class.contains(TypeModifiers::INLINE) {
+        if !storage_class.contains(crate::types::StorageClass::INLINE) {
             self.declared_non_inline_fns.insert(name);
         }
         if let Some(id) = self.symbols.lookup_id(name, Namespace::Ordinary) {

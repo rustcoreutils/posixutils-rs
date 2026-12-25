@@ -599,7 +599,7 @@ impl TypeDies {
         }
         // A type met only qualified is its own unqualified stand-in: its DIE
         // describes it without the qualifiers either way.
-        let core = types.existing_unqualified(id).unwrap_or(id);
+        let core = types.unqualified(id);
         let n = self.add_key(core, types.qualifiers(id), types)?;
         self.by_type.insert(id, n);
         Some(n)

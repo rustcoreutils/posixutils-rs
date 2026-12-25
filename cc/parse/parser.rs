@@ -19,7 +19,7 @@ use crate::token::lexer::{IdentTable, Position, SpecialToken, Token, TokenType, 
 use crate::token::preprocess::{
     LayoutPragma, PackAction, StorageOrderPragma, SymbolVisibility, VisibilityPragma,
 };
-use crate::types::{Type, TypeId, TypeKind, TypeModifiers, TypeTable};
+use crate::types::{StorageClass, TypeId, TypeKind, TypeModifiers, TypeTable};
 use gettextrs::gettext;
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
@@ -61,6 +61,8 @@ pub(crate) struct RawParam {
     pub(crate) pos: Position,
     /// Parameter type, already adjusted from array/function to pointer.
     pub(crate) typ: TypeId,
+    /// Storage-class specifiers written on the parameter (at most `register`).
+    pub(crate) storage_class: StorageClass,
     /// Run-time size expressions for a variably-modified element type; see
     /// [`Parameter::vm_dims`](crate::parse::ast::Parameter::vm_dims).
     pub(crate) vm_dims: Vec<Expr>,
@@ -887,31 +889,6 @@ impl<'a> Parser<'a> {
     ///
     /// Which tag a type is comes from the type itself
     /// ([`CompositeType::tag_type`]), not from looking its tag's name up
-    /// here: a typedef name or `typeof` names the tag that was visible where
-    /// *it* was declared, and an inner scope may since have given the name to
-    /// a different type. `typedef struct S TS;` used as `TS x;` in a block
-    /// that defines its own `struct S` declared `x` with the inner type.
-    ///
-    /// Only the type qualifiers carry over, and `register`. A storage class
-    /// -- `typedef` above all -- is the declaration's, not the type's:
-    /// keeping it would make `typedef struct Foo Foo;` a different `TypeId`
-    /// from the tag. But `register` is read off the object's type, by every
-    /// refusal of its address, as it is for a scalar: dropped here,
-    /// `register struct S s; &s.m` was accepted.
-    ///
-    /// [`CompositeType::tag_type`]: crate::types::CompositeType::tag_type
-    /// Intern `typ`, stripping declaration specifiers (except `register`) off
-    /// record and enum types so `typedef struct Foo Foo;` shares the tag's
-    /// canonical `TypeId`.
-    pub(super) fn intern_type_with_tag(&mut self, typ: &Type) -> TypeId {
-        if typ.record.is_none() && typ.enum_id.is_none() {
-            return self.types.intern(typ.clone());
-        }
-        let mut clean = typ.clone();
-        clean.modifiers &= Type::QUALIFIERS | TypeModifiers::REGISTER;
-        self.types.intern(clean)
-    }
-
     /// Skip StreamBegin tokens (but not StreamEnd - that marks EOF)
     pub fn skip_stream_tokens(&mut self) {
         while self.peek() == TokenType::StreamBegin {

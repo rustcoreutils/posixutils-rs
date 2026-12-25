@@ -25,7 +25,7 @@ use crate::diag;
 use crate::strings::StringId;
 use crate::symbol::{DeclaredAt, Linkage, Symbol, SymbolId};
 use crate::token::lexer::{payload_text, Position, TokenType};
-use crate::types::{ArrayExtent, Type, TypeId, TypeKind};
+use crate::types::{ArrayExtent, StorageClass, Type, TypeId, TypeKind};
 use gettextrs::gettext;
 use std::collections::HashMap;
 
@@ -93,7 +93,7 @@ impl Parser<'_> {
                             &[spelled],
                         );
                     }
-                    self.types.without_decl_specifiers(linked)
+                    linked
                 }
                 _ => {
                     diag::warning_args(
@@ -113,12 +113,7 @@ impl Parser<'_> {
             };
             for d in &mut decl.declarators {
                 if last.contains_key(&d.symbol) && self.types.is_incomplete_array(d.typ) {
-                    // The symbol's type is the last declaration's, which
-                    // spelled its own storage class; the declarator's is
-                    // the object's alone (see `bind_declarator`).
-                    d.typ = self
-                        .types
-                        .without_decl_specifiers(self.symbols.get(d.symbol).typ);
+                    d.typ = self.symbols.get(d.symbol).typ;
                 }
             }
         }
@@ -345,6 +340,7 @@ impl Parser<'_> {
                         name: Some(id),
                         pos: id_pos,
                         typ: self.types.int_id,
+                        storage_class: StorageClass::empty(),
                         vm_dims: Vec::new(),
                         discarded_dims: Vec::new(),
                         symbol: None,
@@ -413,6 +409,7 @@ impl Parser<'_> {
         let _ = self.symbols.declare(
             Symbol::function(name, symbol_typ, self.symbols.depth())
                 .with_linkage(linkage)
+                .with_storage_class(specs.storage_class)
                 .declared_at(DeclaredAt::at(pos, true)),
         );
         // A weak definition may be replaced at link time, so gcc leaves the
@@ -452,6 +449,7 @@ impl Parser<'_> {
                         (Some(id), _) => Some(self.symbols.redeclare(id, raw.typ)),
                         (None, Some(param_name)) => {
                             let sym = Symbol::parameter(param_name, raw.typ, self.symbols.depth())
+                                .with_storage_class(raw.storage_class)
                                 .with_variably_modified_array(!raw.vm_dims.is_empty())
                                 .declared_at(DeclaredAt::at(raw.pos, true));
                             self.symbols.declare(sym).ok()
@@ -604,8 +602,12 @@ impl Parser<'_> {
             }
             self.ignore_written_storage_order(knr_specs.written_order);
             let knr_type = knr_specs.ty;
+            let knr_storage = knr_specs.storage_class;
             let knr_vm_dims = knr_specs.vm_dims;
-            let knr_base_id = self.intern_type_with_tag(&knr_type);
+            let knr_base_id = match knr_specs.id {
+                Some(id) => id,
+                None => self.types.intern(knr_type),
+            };
             loop {
                 let ParsedDeclarator {
                     name: decl_name,
@@ -615,7 +617,7 @@ impl Parser<'_> {
                     ..
                 } = self.parse_declarator(knr_base_id, DeclaratorContext::OldStyleParameter)?;
                 vla.extend(knr_vm_dims.iter().cloned());
-                self.check_parameter_specifiers(knr_type.modifiers, decl_name, knr_pos);
+                self.check_parameter_specifiers(knr_storage, decl_name, knr_pos);
                 self.reject_address_space(decl_typ, "parameter", decl_name, knr_pos);
                 // Match prototype parameter attribute handling (SEM-8): K&R
                 // declarations may carry attributes like `__attribute__((unused))`.
@@ -670,18 +672,21 @@ impl Parser<'_> {
                     for param in params.iter_mut() {
                         if param.name == Some(decl_name) {
                             param.typ = decl_typ;
+                            param.storage_class = knr_storage;
                             param.vm_dims = vm_dims.clone();
                             param.discarded_dims = discarded_dims.clone();
                             // Bind immediately in the function scope so later K&R
                             // parameter declarations (e.g. `int a[n][n];`) can
                             // reference earlier parameters (C17 6.2.1p4).
                             if let Some(id) = param.symbol {
+                                self.symbols.get_mut(id).storage_class = knr_storage;
                                 if !self.symbols.current_scope_symbols().contains(&id) {
                                     self.symbols.redeclare(id, decl_typ);
                                 }
                             } else {
                                 let sym =
                                     Symbol::parameter(decl_name, decl_typ, self.symbols.depth())
+                                        .with_storage_class(knr_storage)
                                         .with_variably_modified_array(!param.vm_dims.is_empty())
                                         .declared_at(DeclaredAt::at(param.pos, true));
                                 if let Ok(sym_id) = self.symbols.declare(sym) {

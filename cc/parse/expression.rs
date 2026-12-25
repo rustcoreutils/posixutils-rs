@@ -2946,7 +2946,7 @@ impl<'a> Parser<'a> {
                             typ: func_type,
                             pos: token_pos,
                             name_pos: token_pos,
-                            storage: TypeModifiers::EXTERN,
+                            storage: crate::types::StorageClass::EXTERN,
                             scope: super::bind::DeclScope::Block { for_init: false },
                             defines: false,
                             gnu_extern_inline: false,

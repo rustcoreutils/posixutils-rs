@@ -1250,11 +1250,8 @@ fn test_cast_signed_int() {
     let (expr, types, _strings, _symbols) = parse_expr("(signed int)x").unwrap();
     match expr.kind {
         ExprKind::Cast { cast_type, .. } => {
-            assert_eq!(types.kind(cast_type), TypeKind::Int);
-            assert!(types
-                .get(cast_type)
-                .modifiers
-                .contains(TypeModifiers::SIGNED));
+            assert_eq!(cast_type, types.int_id);
+            assert!(!types.is_unsigned(cast_type));
         }
         _ => panic!("Expected Cast"),
     }
@@ -2001,14 +1998,10 @@ fn test_extern_pointer_storage_class_is_not_its_type() {
     let (decl, types, _strings, _symbols) = parse_decl("extern int *p;").unwrap();
     let d = &decl.declarators[0];
     assert_eq!(types.kind(d.typ), TypeKind::Pointer);
-    assert!(d.storage_class.contains(TypeModifiers::EXTERN));
-    assert!(!types
-        .modifiers(d.typ)
-        .intersects(crate::types::Type::DECL_SPECIFIERS));
+    assert!(d.storage_class.contains(crate::types::StorageClass::EXTERN));
+    assert!(types.modifiers(d.typ).is_empty());
     let pointee = types.base_type(d.typ).expect("pointee");
-    assert!(!types
-        .modifiers(pointee)
-        .intersects(crate::types::Type::DECL_SPECIFIERS));
+    assert!(types.modifiers(pointee).is_empty());
 }
 
 /// An object of static storage duration is declared with its storage class
@@ -2019,32 +2012,22 @@ fn test_static_pointer_storage_class_is_not_its_type() {
     let (decl, types, _strings, _symbols) = parse_decl("static int *p;").unwrap();
     let d = &decl.declarators[0];
     assert_eq!(types.kind(d.typ), TypeKind::Pointer);
-    assert!(d.storage_class.contains(TypeModifiers::STATIC));
-    assert!(!types
-        .modifiers(d.typ)
-        .intersects(crate::types::Type::DECL_SPECIFIERS));
+    assert!(d.storage_class.contains(crate::types::StorageClass::STATIC));
+    assert!(types.modifiers(d.typ).is_empty());
     let pointee = types.base_type(d.typ).expect("pointee");
-    assert!(!types
-        .modifiers(pointee)
-        .intersects(crate::types::Type::DECL_SPECIFIERS));
+    assert!(types.modifiers(pointee).is_empty());
 }
 
 #[test]
-fn test_typedef_array_modifier_propagation() {
-    let (decl, types, _strings, _symbols) = parse_decl("typedef int arr[10];").unwrap();
-    let arr_typ = decl.declarators[0].typ;
-
-    // Verify it's an array type
-    assert_eq!(types.kind(arr_typ), TypeKind::Array);
-
-    // Verify TYPEDEF modifier is on the array type
-    assert!(
-        types
-            .get(arr_typ)
-            .modifiers
-            .contains(TypeModifiers::TYPEDEF),
-        "TYPEDEF modifier should propagate to array type"
-    );
+fn test_typedef_array_storage_class_not_on_type() {
+    let (decl, types, _strings, symbols) = parse_decl("typedef int arr[10];").unwrap();
+    let d = &decl.declarators[0];
+    assert_eq!(types.kind(d.typ), TypeKind::Array);
+    assert!(d
+        .storage_class
+        .contains(crate::types::StorageClass::TYPEDEF));
+    assert!(symbols.get(d.symbol).is_typedef());
+    assert!(types.modifiers(d.typ).is_empty());
 }
 
 // Function parsing tests
@@ -2305,11 +2288,11 @@ fn test_typedef_basic() {
                 symbols.get(decl.declarators[0].symbol).name,
                 "myint",
             );
-            // The type includes the TYPEDEF modifier
-            assert!(types
-                .get(decl.declarators[0].typ)
-                .modifiers
-                .contains(TypeModifiers::TYPEDEF));
+            assert!(decl.declarators[0]
+                .storage_class
+                .contains(crate::types::StorageClass::TYPEDEF));
+            assert!(symbols.get(decl.declarators[0].symbol).is_typedef());
+            assert!(types.modifiers(decl.declarators[0].typ).is_empty());
         }
         _ => panic!("Expected Declaration"),
     }
@@ -4239,10 +4222,10 @@ fn test_inline_function() {
     assert_eq!(tu.items.len(), 1);
     match &tu.items[0] {
         ExternalDecl::FunctionDef(func) => {
-            // The INLINE modifier is stored on the return type
-            assert!(types
-                .modifiers(func.return_type)
-                .contains(TypeModifiers::INLINE));
+            assert!(func
+                .storage_class
+                .contains(crate::types::StorageClass::INLINE));
+            assert!(types.modifiers(func.return_type).is_empty());
         }
         _ => panic!("Expected FunctionDef"),
     }
@@ -8920,7 +8903,7 @@ fn test_specifiers_may_follow_a_complete_type_specifier() {
     let (decl, _, _, _) = parse_decl("enum E { A } static e;").unwrap();
     assert!(decl.declarators[0]
         .storage_class
-        .contains(TypeModifiers::STATIC));
+        .contains(crate::types::StorageClass::STATIC));
 }
 
 /// A typedef name is a type specifier only where no other type specifier has
@@ -8959,7 +8942,9 @@ fn test_typeof_extent_is_bound_once_per_declaration() {
     let [hidden, a, b] = decl.declarators.as_slice() else {
         panic!("expected the unnamed typedef and two declarators");
     };
-    assert!(hidden.storage_class.contains(TypeModifiers::TYPEDEF));
+    assert!(hidden
+        .storage_class
+        .contains(crate::types::StorageClass::TYPEDEF));
     let [size] = hidden.vla_sizes.as_slice() else {
         panic!("the unnamed typedef carries the one size expression");
     };

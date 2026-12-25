@@ -65,13 +65,15 @@ pub(crate) fn register_address_refusal(
 }
 
 /// The `register` variable `expr` names, if it names one.
-fn register_variable(types: &TypeTable, symbols: &SymbolTable, expr: &Expr) -> Option<SymbolId> {
+fn register_variable(_types: &TypeTable, symbols: &SymbolTable, expr: &Expr) -> Option<SymbolId> {
     let ExprKind::Ident(symbol_id) = &expr.kind else {
         return None;
     };
     let sym = symbols.get(*symbol_id);
     let register = matches!(sym.kind, SymbolKind::Variable | SymbolKind::Parameter)
-        && types.modifiers(sym.typ).contains(TypeModifiers::REGISTER);
+        && sym
+            .storage_class
+            .contains(crate::types::StorageClass::REGISTER);
     register.then_some(*symbol_id)
 }
 

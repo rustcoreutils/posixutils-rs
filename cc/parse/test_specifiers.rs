@@ -150,7 +150,7 @@ fn body_declarators(src: &str) -> (Vec<(String, TypeId, Option<Expr>)>, TypeTabl
 /// the qualifiers written beside `__auto_type` apply.
 #[test]
 fn test_auto_type_takes_the_lvalue_converted_initializer_type() {
-    let (decls, mut types) = body_declarators(
+    let (decls, types) = body_declarators(
         "int g(void);\n\
          void f(void) {\n\
              int arr[4];\n\

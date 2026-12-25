@@ -764,9 +764,10 @@ impl Parser<'_> {
             let member_base_type = &member_specs.ty;
             let is_struct_or_union =
                 matches!(member_base_type.kind, TypeKind::Struct | TypeKind::Union);
-            // For struct/union types with tags, use the existing TypeId from symbol table
-            // to ensure forward-declared types are properly linked
-            let member_base_type_id = self.intern_type_with_tag(member_base_type);
+            let member_base_type_id = match member_specs.id {
+                Some(id) => id,
+                None => self.types.intern(member_base_type.clone()),
+            };
 
             // Skip any __attribute__ after type specifier (before member name)
             self.skip_extensions();

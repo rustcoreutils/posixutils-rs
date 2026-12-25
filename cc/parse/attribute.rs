@@ -1963,11 +1963,14 @@ impl Parser<'_> {
         name: StringId,
         pos: Position,
         is_fn: bool,
-        storage: TypeModifiers,
+        storage: crate::types::StorageClass,
         automatic: bool,
     ) {
         let spelled = self.idents.get_opt(name).unwrap_or("");
-        let tls = match (is_fn, storage.contains(TypeModifiers::THREAD_LOCAL)) {
+        let tls = match (
+            is_fn,
+            storage.contains(crate::types::StorageClass::THREAD_LOCAL),
+        ) {
             (true, _) => Some(NotTheVariable::NotAVariable),
             (false, false) => Some(NotTheVariable::NoThreadStorage),
             (false, true) => None,

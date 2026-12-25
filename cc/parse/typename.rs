@@ -144,7 +144,7 @@ impl Parser<'_> {
         };
         let base = match specs.id {
             Some(id) => id,
-            None => self.intern_type_with_tag(&specs.ty),
+            None => self.types.intern(specs.ty),
         };
 
         let declarator_start = self.pos;

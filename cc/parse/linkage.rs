@@ -20,7 +20,7 @@ use crate::diag;
 use crate::strings::StringId;
 use crate::symbol::{DeclaredAt, Linkage, Namespace, Symbol, SymbolId, SymbolKind};
 use crate::token::lexer::Position;
-use crate::types::{TypeId, TypeKind, TypeModifiers};
+use crate::types::{StorageClass, TypeId, TypeKind};
 
 /// What the translation unit has said so far about one identifier with
 /// linkage, in whichever scopes it said it.
@@ -64,8 +64,8 @@ pub(super) struct Declared {
     /// Where the declared identifier is written, which a note about a later
     /// declaration points at.
     pub(super) name_pos: Position,
-    /// The storage-class specifiers and `inline`.
-    pub(super) storage: TypeModifiers,
+    /// The storage-class and function specifiers.
+    pub(super) storage: StorageClass,
     pub(super) scope: DeclScope,
     /// Whether this declaration is a definition: an object with an
     /// initializer, or a function with a body. A tentative definition is not
@@ -111,7 +111,7 @@ impl Parser<'_> {
             .filter(|s| s.scope_depth == self.symbols.depth())
             .map(|s| s.linkage);
 
-        let linkage = if d.storage.contains(TypeModifiers::STATIC) && is_fn && !file {
+        let linkage = if d.storage.contains(StorageClass::STATIC) && is_fn && !file {
             // 6.7.1p7: a block-scope function declaration may have no
             // storage-class specifier other than `extern`.
             diag::error_args(
@@ -120,9 +120,9 @@ impl Parser<'_> {
                 &[&spelled],
             );
             prior_linkage.unwrap_or(Linkage::External)
-        } else if d.storage.contains(TypeModifiers::STATIC) && file {
+        } else if d.storage.contains(StorageClass::STATIC) && file {
             Linkage::Internal
-        } else if d.storage.contains(TypeModifiers::EXTERN) || is_fn {
+        } else if d.storage.contains(StorageClass::EXTERN) || is_fn {
             prior_linkage.unwrap_or(Linkage::External)
         } else if file {
             Linkage::External
@@ -239,7 +239,7 @@ impl Parser<'_> {
         // a real definition is one; either ends the GNU `extern inline` state.
         if d.gnu_extern_inline {
             prior.gnu_extern_inline = true;
-        } else if d.storage.contains(TypeModifiers::INLINE) || d.defines {
+        } else if d.storage.contains(StorageClass::INLINE) || d.defines {
             prior.gnu_extern_inline = false;
         }
         linkage
@@ -293,8 +293,8 @@ impl Parser<'_> {
         if same_scope {
             return;
         }
-        let old = self.types.without_decl_specifiers(prior.typ);
-        let new = self.types.without_decl_specifiers(d.typ);
+        let old = prior.typ;
+        let new = d.typ;
         if !self.redeclaration_compatible(old, new, Redeclared::Declaration) {
             self.report_conflicting_types(d.name, spelled, d.pos, new, (prior.declared, old));
         }
@@ -337,7 +337,7 @@ impl Parser<'_> {
                 .get(&name)
                 .map_or(declared, |l| l.declared),
         };
-        (declared, self.types.without_decl_specifiers(typ))
+        (declared, typ)
     }
 
     /// gcc's note after a diagnostic about declaring `name` again: where it

@@ -14,7 +14,7 @@ use crate::diag::Position;
 use crate::float::{FloatVal, IntegerRounding, IntegralRounding};
 use crate::strings::StringId;
 use crate::symbol::{SymbolId, SymbolTable};
-use crate::types::{TypeId, TypeKind, TypeModifiers, TypeTable};
+use crate::types::{TypeId, TypeKind, TypeTable};
 
 // Operators
 
@@ -3347,7 +3347,7 @@ pub struct InitDeclarator {
     pub typ: TypeId,
     /// Storage class modifiers (extern, static, _Thread_local, etc.)
     /// These are NOT part of the type but affect code generation
-    pub storage_class: TypeModifiers,
+    pub storage_class: crate::types::StorageClass,
     /// Optional initializer
     pub init: Option<Expr>,
     /// For VLAs: runtime size expressions for each variable dimension
@@ -3391,7 +3391,7 @@ impl Declaration {
                 pos: Position::default(),
                 symbol,
                 typ,
-                storage_class: TypeModifiers::empty(),
+                storage_class: crate::types::StorageClass::empty(),
                 init,
                 vla_sizes: vec![],
                 explicit_align: None,
@@ -3613,9 +3613,10 @@ impl FunctionAttrs {
     /// definition inline-only, and an `extern inline` declaration does not
     /// make the definition after it one either. `storage` is the
     /// definition's storage-class specifiers and `inline`.
-    pub fn gnu_inline_only(&self, storage: TypeModifiers) -> bool {
+    pub fn gnu_inline_only(&self, storage: crate::types::StorageClass) -> bool {
         (self.gnu_inline || crate::builtins::gnu89_inline())
-            && storage.contains(TypeModifiers::EXTERN | TypeModifiers::INLINE)
+            && storage
+                .contains(crate::types::StorageClass::EXTERN | crate::types::StorageClass::INLINE)
     }
 
     /// Fold `other` in, letting a present attribute win.
@@ -3703,14 +3704,8 @@ pub struct FunctionDef {
     /// Whether function has static linkage
     pub is_static: bool,
     /// The definition's own storage-class specifiers and `inline`
-    /// ([`Type::STORAGE_CLASS`](crate::types::Type::STORAGE_CLASS)).
-    ///
-    /// They belong to the declaration, not to any type: a struct specifier
-    /// names the tag's one shared type, so a return type cannot carry them,
-    /// and a gnu_inline `extern inline` returning a struct read as a plain
-    /// `inline` and was emitted. `is_static` is the linkage, which an
-    /// earlier declaration can make internal without `static` here.
-    pub storage_class: TypeModifiers,
+    /// ([`StorageClass`](crate::types::StorageClass)).
+    pub storage_class: crate::types::StorageClass,
     /// The calling convention of the function's type, which
     /// `__attribute__((ms_abi))` sets: the definition is compiled under it.
     pub calling_conv: crate::abi::CallingConv,

@@ -342,7 +342,10 @@ impl<'a> super::linearize::Linearizer<'a> {
             // allocated for it. Falling through would matter most for a
             // variably modified typedef: the VLA arm below tests only
             // `vla_sizes`, so it would allocate the array itself.
-            if declarator.storage_class.contains(TypeModifiers::TYPEDEF) {
+            if declarator
+                .storage_class
+                .contains(crate::types::StorageClass::TYPEDEF)
+            {
                 // C17 6.7.7p3: a variably modified typedef's size expressions
                 // are evaluated "each time the declaration of the typedef name
                 // is reached in the order of execution" -- here, once, however
@@ -394,7 +397,10 @@ impl<'a> super::linearize::Linearizer<'a> {
             }
 
             // Check if this is a static local variable
-            if declarator.storage_class.contains(TypeModifiers::STATIC) {
+            if declarator
+                .storage_class
+                .contains(crate::types::StorageClass::STATIC)
+            {
                 // Static local: create a global with unique name
                 self.linearize_static_local(declarator);
                 continue;
@@ -415,7 +421,11 @@ impl<'a> super::linearize::Linearizer<'a> {
             //
             // The file-scope twin in `linearize_init.rs` has always done this.
             let is_block_scope_function = self.types.kind(typ) == TypeKind::Function;
-            if declarator.storage_class.contains(TypeModifiers::EXTERN) || is_block_scope_function {
+            if declarator
+                .storage_class
+                .contains(crate::types::StorageClass::EXTERN)
+                || is_block_scope_function
+            {
                 // Mirror the file-scope path: record the reference so codegen
                 // reaches the object the way an undefined symbol must be
                 // reached -- through the GOT on macOS, and through the TLS
@@ -446,7 +456,7 @@ impl<'a> super::linearize::Linearizer<'a> {
                     self.module.extern_object_types.insert(name.clone(), typ);
                     if declarator
                         .storage_class
-                        .contains(TypeModifiers::THREAD_LOCAL)
+                        .contains(crate::types::StorageClass::THREAD_LOCAL)
                     {
                         self.module.extern_tls_symbols.insert(name);
                     }
@@ -847,7 +857,7 @@ impl<'a> super::linearize::Linearizer<'a> {
             is_const,
             is_thread_local: declarator
                 .storage_class
-                .contains(TypeModifiers::THREAD_LOCAL),
+                .contains(crate::types::StorageClass::THREAD_LOCAL),
             is_tentative: false,
         };
         self.module.define_global(

@@ -5038,12 +5038,6 @@ impl Module {
             is_tentative,
         } = storage;
         let name = name.into();
-        debug_assert!(
-            !types
-                .modifiers(typ)
-                .intersects(crate::types::Type::DECL_SPECIFIERS),
-            "global '{name}' typed with its declaration's specifiers"
-        );
         // Check for existing tentative definition
         if let Some(existing) = self.global_mut(&name) {
             // Replace tentative definition with actual definition

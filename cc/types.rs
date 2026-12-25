@@ -358,44 +358,49 @@ impl EnumDef {
     }
 }
 
+// Declaration Storage Class & Function Specifiers
+
+bitflags::bitflags! {
+    /// Storage-class and function specifiers (C17 6.7.1, 6.7.4).
+    ///
+    /// These are properties of a *declaration* or *symbol*, never part of a C
+    /// `Type` or its intern key (`TYPES-2`).
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+    pub struct StorageClass: u16 {
+        const STATIC       = 1 << 0;
+        const EXTERN       = 1 << 1;
+        const REGISTER     = 1 << 2;
+        const AUTO         = 1 << 3;
+        const TYPEDEF      = 1 << 4;
+        const THREAD_LOCAL = 1 << 5;
+        const INLINE       = 1 << 6;
+        const NORETURN     = 1 << 7;
+    }
+}
+
 // Type Modifiers
 
 bitflags::bitflags! {
-    /// Type modifiers (storage class, qualifiers, signedness)
+    /// Type-level qualifiers, signedness, and semantic variant flags.
+    ///
+    /// Declaration specifiers (`static`, `extern`, `register`, `auto`,
+    /// `typedef`, `_Thread_local`, `inline`, `_Noreturn`) live in
+    /// [`StorageClass`], and size-spelling words (`short`, `long`, `long long`)
+    /// are resolved to `TypeKind` during parsing and never stored here.
     #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
     pub struct TypeModifiers: u32 {
-        // Storage class specifiers
-        const STATIC   = 1 << 0;
-        const EXTERN   = 1 << 1;
-        const REGISTER = 1 << 2;
-        const AUTO     = 1 << 3;
-        const TYPEDEF  = 1 << 13;  // Not a storage class semantically, but syntactically
-
         // Type qualifiers
         const CONST    = 1 << 4;
         const VOLATILE = 1 << 5;
         const RESTRICT = 1 << 6;
 
-        // Signedness
+        // Signedness (`SIGNED` is stored only on `TypeKind::Char`, where
+        // `char`, `signed char`, and `unsigned char` are three distinct types).
         const SIGNED   = 1 << 7;
         const UNSIGNED = 1 << 8;
 
-        // Size modifiers
-        const SHORT    = 1 << 9;
-        const LONG     = 1 << 10;
-        const LONGLONG = 1 << 11;
-
-        // Inline
-        const INLINE   = 1 << 12;
-
-        // Function specifier: noreturn (_Noreturn keyword, C11)
-        const NORETURN = 1 << 14;
-
         // C11 atomic type qualifier
         const ATOMIC = 1 << 16;
-
-        // C11 thread-local storage specifier
-        const THREAD_LOCAL = 1 << 17;
 
         // `__builtin_ms_va_list`: a `char *` that `__builtin_va_arg` walks
         // by the Microsoft x64 convention. gcc makes it a variant of `char *`
@@ -870,24 +875,7 @@ impl Type {
         }
     }
 
-    /// Modifiers that describe a *declaration* rather than a type.
-    ///
-    /// C17 6.7.1p1 keeps storage-class specifiers out of the type, and the
-    /// function specifiers of 6.7.4 likewise qualify the declaration. They ride
-    /// along on `Type` because the parser collects all specifiers into one bag,
-    /// and they leak into places that only ever wanted the type: the return
-    /// type of `static int f(void)` carried `STATIC`, so a call to it was not
-    /// compatible with `int`. Invisible to `sizeof`, fatal to any comparison.
-    pub const DECL_SPECIFIERS: TypeModifiers = Self::STORAGE_CLASS.union(TypeModifiers::NORETURN);
-
     /// The type qualifiers of C17 6.7.3p1, and gcc's x86-64 address spaces.
-    ///
-    /// These are the bits a *type* carries at its top level, as opposed to the
-    /// declaration specifiers above: `const int` and `int` are two types, while
-    /// `static int` and `int` are one. Four copies of this list had been
-    /// spelled out inline -- in `compatible_ignoring_base`, in `compatible`, in
-    /// `assign_fault`'s pointer rule and in the parser's
-    /// `lvalue_converted_type` -- which is three chances for the set to drift.
     pub const QUALIFIERS: TypeModifiers = TypeModifiers::CONST
         .union(TypeModifiers::VOLATILE)
         .union(TypeModifiers::RESTRICT)
@@ -914,69 +902,25 @@ impl Type {
         .union(TypeModifiers::VOLATILE)
         .union(Type::ADDRESS_SPACES);
 
-    /// The storage-class specifiers of C17 6.7.1, and `inline`.
-    ///
-    /// What a declaration records as its storage class, and what a declarator
-    /// carries from its specifiers onto the type it derives. `inline` is a
-    /// function specifier rather than a storage class, but it travels with
-    /// them, into `FunctionDef::storage_class` among the rest.
-    pub const STORAGE_CLASS: TypeModifiers = TypeModifiers::STATIC
-        .union(TypeModifiers::EXTERN)
-        .union(TypeModifiers::REGISTER)
-        .union(TypeModifiers::AUTO)
-        .union(TypeModifiers::TYPEDEF)
-        .union(TypeModifiers::THREAD_LOCAL)
-        .union(TypeModifiers::INLINE);
-
-    /// Check if two types are compatible (for __builtin_types_compatible_p)
-    /// This ignores top-level qualifiers (const, volatile, restrict) and the
-    /// declaration specifiers above, but otherwise requires types to be
-    /// identical.
-    /// Note: Different enum types are NOT compatible, even if they have
-    /// the same underlying integer type.
-    ///
-    /// With TypeId interning, base types are compared by TypeId equality.
-    /// For full recursive comparison, use TypeTable::types_compatible().
+    /// Check if two types are compatible (for __builtin_types_compatible_p),
+    /// ignoring top-level qualifiers.
     fn compatible_ignoring_base(&self, other: &Type) -> bool {
         // Compare kinds first, and `float` is not `_Float32`.
         if self.kind != other.kind || self.float_class != other.float_class {
             return false;
         }
 
-        // `signed` is redundant on every integer type except char, where
-        // `signed char`, `unsigned char` and plain `char` really are three
-        // distinct types (C17 6.2.5p15). Elsewhere `signed short` and `short`
-        // name the same type, and treating the bit as significant made two
-        // spellings of int16_t look incompatible.
-        let redundant_signed = if self.kind == TypeKind::Char {
-            TypeModifiers::empty()
-        } else {
-            TypeModifiers::SIGNED
-        };
-        // `short`, `long` and `long long` are redundant for the same reason,
-        // and one step further: the size they name is already the `kind` this
-        // function compared first. Two types with the same kind cannot differ
-        // in size, so the bits distinguish nothing -- while the canonical
-        // interned types carry none of them and a parsed specifier list
-        // carries all of them. That mismatch is why `_Generic(1L, long: ...)`
-        // matched no association and why a diagnostic could print both sides
-        // as `long` while calling them incompatible.
-        const REDUNDANT_SIZE: TypeModifiers = TypeModifiers::SHORT
-            .union(TypeModifiers::LONG)
-            .union(TypeModifiers::LONGLONG);
         // `__builtin_ms_va_list` is a `char *` to everything but `va_arg`,
-        // and a vector comparison's mask the vector of its shape.
-        let ignored = Self::QUALIFIERS
-            .union(redundant_signed)
-            .union(REDUNDANT_SIZE)
-            .union(Self::DECL_SPECIFIERS)
+        // a vector comparison's mask is the vector of its shape, and storage
+        // order is an object-layout property rather than type identity.
+        const IGNORED: TypeModifiers = Type::QUALIFIERS
             .union(TypeModifiers::MS_VA_LIST)
             .union(TypeModifiers::VECTOR_MASK)
             .union(TypeModifiers::REVERSE_ORDER);
 
         // Compare modifiers (ignoring top-level qualifiers)
-        let self_mods = self.modifiers.difference(ignored);
-        let other_mods = other.modifiers.difference(ignored);
+        let self_mods = self.modifiers.difference(IGNORED);
+        let other_mods = other.modifiers.difference(IGNORED);
         if self_mods != other_mods {
             return false;
         }
@@ -1276,6 +1220,10 @@ const DEFAULT_TYPE_TABLE_CAPACITY: usize = 65536;
 pub struct TypeTable {
     /// All interned types (indexed by TypeId)
     types: Vec<Type>,
+    /// Canonical unqualified (and native-storage-order) `TypeId` for every
+    /// interned type, parallel to `types`, so [`Self::unqualified`] is an O(1)
+    /// `&self` read that never needs to intern.
+    unqualified_ids: Vec<TypeId>,
     /// Lookup map for deduplication
     lookup: HashMap<TypeKey, TypeId>,
     /// Struct and union definitions (indexed by [`RecordId`]).
@@ -1410,6 +1358,7 @@ impl TypeTable {
     pub fn new(target: &Target) -> Self {
         let mut table = Self {
             types: Vec::with_capacity(DEFAULT_TYPE_TABLE_CAPACITY),
+            unqualified_ids: Vec::with_capacity(DEFAULT_TYPE_TABLE_CAPACITY),
             lookup: HashMap::with_capacity(DEFAULT_TYPE_TABLE_CAPACITY),
             records: Vec::new(),
             enums: Vec::new(),
@@ -1682,21 +1631,37 @@ impl TypeTable {
     }
 
     /// Intern a type, returning its unique ID.
-    /// Deduplicates equivalent types (same ID for equivalent types).
-    pub fn intern(&mut self, typ: Type) -> TypeId {
-        if let Some(key) = self.make_key(&typ) {
-            if let Some(&existing_id) = self.lookup.get(&key) {
+    /// Deduplicates equivalent types and canonicalizes redundant `SIGNED` on
+    /// non-`Char` kinds. Every qualified or reverse-storage type automatically
+    /// interns its unqualified counterpart so [`Self::unqualified`] is an O(1)
+    /// `&self` read.
+    pub fn intern(&mut self, mut typ: Type) -> TypeId {
+        // `signed` is distinct only on `char` (C17 6.2.5p15); everywhere else
+        // `signed T` is identical to `T`.
+        if typ.kind != TypeKind::Char {
+            typ.modifiers.remove(TypeModifiers::SIGNED);
+        }
+        let key = self.make_key(&typ);
+        if let Some(ref k) = key {
+            if let Some(&existing_id) = self.lookup.get(k) {
                 return existing_id;
             }
-            let id = TypeId(self.types.len() as u32);
-            self.types.push(typ);
-            self.lookup.insert(key, id);
-            id
-        } else {
-            let id = TypeId(self.types.len() as u32);
-            self.types.push(typ);
-            id
         }
+        let dropped = Type::QUALIFIERS.union(TypeModifiers::REVERSE_ORDER);
+        let unqual_id = if typ.modifiers.intersects(dropped) {
+            let mut plain = typ.clone();
+            plain.modifiers.remove(dropped);
+            Some(self.intern(plain))
+        } else {
+            None
+        };
+        let id = TypeId(self.types.len() as u32);
+        self.types.push(typ);
+        self.unqualified_ids.push(unqual_id.unwrap_or(id));
+        if let Some(k) = key {
+            self.lookup.insert(k, id);
+        }
+        id
     }
 
     /// Create lookup key for deduplication (None for non-deduplicatable types)
@@ -1798,40 +1763,6 @@ impl TypeTable {
     /// Get the base type ID (for pointers, arrays, functions)
     pub fn base_type(&self, id: TypeId) -> Option<TypeId> {
         self.get(id).base
-    }
-
-    /// The type `id` denotes, without the [`Type::DECL_SPECIFIERS`] of the
-    /// declaration it was read from.
-    ///
-    /// The parser records a declaration's storage class on its base type and
-    /// copies it onto the declarator's derived type, so `static int *p` is a
-    /// `static` pointer to a `static int`, and the bits sit at every level a
-    /// later derivation can reach: an element (`a[i]`), a pointee (`*p`), a
-    /// return type. Anything that takes the type of an existing declaration
-    /// -- `typeof`, a redeclaration check -- must come through here, or it
-    /// inherits the other declaration's storage class along with its type.
-    pub fn without_decl_specifiers(&mut self, id: TypeId) -> TypeId {
-        let t = self.get(id);
-        let base = t.base;
-        let params = t.params.clone();
-        let new_base = base.map(|b| self.without_decl_specifiers(b));
-        let new_params = params.as_ref().map(|ps| {
-            ps.iter()
-                .map(|&p| self.without_decl_specifiers(p))
-                .collect::<Vec<_>>()
-        });
-        let t = self.get(id);
-        if !t.modifiers.intersects(Type::DECL_SPECIFIERS)
-            && new_base == base
-            && new_params == params
-        {
-            return id;
-        }
-        let mut stripped = t.clone();
-        stripped.modifiers.remove(Type::DECL_SPECIFIERS);
-        stripped.base = new_base;
-        stripped.params = new_params;
-        self.intern(stripped)
     }
 
     /// `id` as `__typeof__` gives it: without what a function's
@@ -3490,54 +3421,13 @@ impl TypeTable {
         self.intern(qualified)
     }
 
-    /// The unqualified version of `id` (C17 6.3.2.1p2).
+    /// The unqualified (and native-storage-order) version of `id` (C17 6.3.2.1p2).
     ///
-    /// Lvalue conversion drops the qualifiers, so this is the type of the
-    /// *value* an lvalue yields: `volatile int v; v + 0` has type `int`, and
-    /// nothing downstream may conclude from the sum's type that the addition
-    /// touched a volatile object.
-    ///
-    /// The storage order goes with them: a value read out of a big-endian
-    /// member is an ordinary number, and an rvalue that kept the order would
-    /// make `__auto_type v = s.m;` a local stored back to front.
-    pub fn unqualified(&mut self, id: TypeId) -> TypeId {
-        let dropped = Type::QUALIFIERS.union(TypeModifiers::REVERSE_ORDER);
-        if !self.modifiers(id).intersects(dropped) {
-            return id;
-        }
-        let mut unqualified = self.get(id).clone();
-        unqualified.modifiers.remove(dropped);
-        self.intern(unqualified)
-    }
-
-    /// The version of `id` without its top-level qualifiers, if the table
-    /// already holds one -- for a reader with the table shared, which
-    /// cannot intern. The scalars, `int` and the rest, are always there --
-    /// spelled `short` or `short int`, `signed` or not, a scalar met only
-    /// qualified answers with the table's own; a tagged struct, union or
-    /// enum answers with its tag's own type when that is unqualified. `None`
-    /// otherwise: a type only ever met qualified.
-    ///
-    /// Unlike [`Self::unqualified`] this drops only the qualifiers, not the
-    /// storage order.
-    pub fn existing_unqualified(&self, id: TypeId) -> Option<TypeId> {
-        if self.qualifiers(id).is_empty() {
-            return Some(id);
-        }
-        let typ = self.get(id);
-        let find = |drop: TypeModifiers| {
-            let mut plain = typ.clone();
-            plain.modifiers.remove(drop);
-            self.make_key(&plain)
-                .and_then(|key| self.lookup.get(&key).copied())
-        };
-        // The size words only spell the kind, and `signed` is the default
-        // for every integer but `char`.
-        let mut spelling = TypeModifiers::SHORT | TypeModifiers::LONG | TypeModifiers::LONGLONG;
-        if typ.kind != TypeKind::Char {
-            spelling |= TypeModifiers::SIGNED;
-        }
-        find(Type::QUALIFIERS).or_else(|| find(Type::QUALIFIERS | spelling))
+    /// O(1) `&self` read: every qualified type pre-interns its unqualified
+    /// counterpart in [`Self::intern`], so lvalue conversion and DWARF emission
+    /// never need `&mut TypeTable`.
+    pub fn unqualified(&self, id: TypeId) -> TypeId {
+        self.unqualified_ids[id.0 as usize]
     }
 
     /// Is an object of type `id` stored in the byte order opposite to the
@@ -5049,9 +4939,9 @@ mod tests {
         assert_eq!(types.qualified_with(vol, TypeModifiers::VOLATILE), vol);
         assert_eq!(types.qualified_with(int, TypeModifiers::empty()), int);
 
-        // Nothing outside `Type::QUALIFIERS` travels: a storage class is a
-        // property of a declaration, not of a type.
-        assert_eq!(types.qualified_with(int, TypeModifiers::STATIC), int);
+        // Nothing outside `Type::QUALIFIERS` travels: signedness is not a
+        // type qualifier.
+        assert_eq!(types.qualified_with(int, TypeModifiers::UNSIGNED), int);
 
         // And back down again.
         assert_eq!(types.unqualified(cv), int);
@@ -6555,14 +6445,14 @@ mod tests {
         // Create a plain array type: int arr[10]
         let plain_arr = types.intern(Type::array(types.int_id, 10));
 
-        // Create an array type with TYPEDEF modifier: typedef int arr[10]
-        let mut typedef_arr_type = Type::array(types.int_id, 10);
-        typedef_arr_type.modifiers = TypeModifiers::TYPEDEF;
-        let typedef_arr = types.intern(typedef_arr_type);
+        // Create an array type with REVERSE_ORDER modifier
+        let mut rev_arr_type = Type::array(types.int_id, 10);
+        rev_arr_type.modifiers = TypeModifiers::REVERSE_ORDER;
+        let rev_arr = types.intern(rev_arr_type);
 
-        // These should be DIFFERENT TypeIds because modifiers are now part of TypeKey
+        // These should be DIFFERENT TypeIds because modifiers are part of TypeKey
         assert_ne!(
-            plain_arr, typedef_arr,
+            plain_arr, rev_arr,
             "Arrays with different modifiers should have different TypeIds"
         );
 
@@ -6573,44 +6463,44 @@ mod tests {
             "Same plain arrays should have same TypeId"
         );
 
-        // Typedef arrays should still deduplicate with each other
-        let mut typedef_arr_type2 = Type::array(types.int_id, 10);
-        typedef_arr_type2.modifiers = TypeModifiers::TYPEDEF;
-        let typedef_arr2 = types.intern(typedef_arr_type2);
+        // Reverse-order arrays should still deduplicate with each other
+        let mut rev_arr_type2 = Type::array(types.int_id, 10);
+        rev_arr_type2.modifiers = TypeModifiers::REVERSE_ORDER;
+        let rev_arr2 = types.intern(rev_arr_type2);
         assert_eq!(
-            typedef_arr, typedef_arr2,
-            "Same typedef arrays should have same TypeId"
+            rev_arr, rev_arr2,
+            "Same reverse-order arrays should have same TypeId"
         );
     }
 
-    /// `TypeKind` already carries the size, so the `SHORT`/`LONG`/`LONGLONG`
-    /// modifier bits that a specifier list sets alongside it distinguish
-    /// nothing. Comparing them made the canonical interned `long` -- built as
-    /// `Type::basic(TypeKind::Long)`, with no modifiers -- incompatible with
-    /// the `long` a declaration produces, which carries the bit.
+    /// `signed` is canonicalized off non-`char` types at intern time so
+    /// `signed int` and `int` share a single `TypeId`, while `signed char`
+    /// remains distinct from plain `char`.
     #[test]
-    fn test_size_modifier_bits_do_not_distinguish_types() {
+    fn test_signed_canonicalization_at_intern() {
         let mut types = TypeTable::new(&Target::host());
 
-        for (kind, bit) in [
-            (TypeKind::Short, TypeModifiers::SHORT),
-            (TypeKind::Long, TypeModifiers::LONG),
-            (
-                TypeKind::LongLong,
-                TypeModifiers::LONG | TypeModifiers::LONGLONG,
-            ),
-            (TypeKind::LongDouble, TypeModifiers::LONG),
+        for kind in [
+            TypeKind::Short,
+            TypeKind::Int,
+            TypeKind::Long,
+            TypeKind::LongLong,
+            TypeKind::Int128,
         ] {
             let bare = types.intern(Type::basic(kind));
-            let mut spelled_type = Type::basic(kind);
-            spelled_type.modifiers = bit;
-            let spelled = types.intern(spelled_type);
-            assert_ne!(bare, spelled, "the two spellings are distinct ids");
-            assert!(
-                types.types_compatible(bare, spelled),
-                "{kind:?} with and without its size bit must be one type"
+            let explicit_signed = types.intern(Type::with_modifiers(kind, TypeModifiers::SIGNED));
+            assert_eq!(
+                bare, explicit_signed,
+                "signed {kind:?} must intern to the same TypeId as bare {kind:?}"
             );
         }
+
+        let plain_char = types.intern(Type::basic(TypeKind::Char));
+        let signed_char = types.intern(Type::with_modifiers(TypeKind::Char, TypeModifiers::SIGNED));
+        assert_ne!(
+            plain_char, signed_char,
+            "signed char is distinct from plain char (C17 6.2.5p15)"
+        );
     }
 
     /// The same relaxation must not merge types that really are distinct.

@@ -21,7 +21,7 @@ use crate::parse::ast::{
 };
 use crate::strings::StringTable;
 use crate::target::{Arch, Os, Target};
-use crate::types::{MemberAlign, RecordDef, StructMember, Type, TypeModifiers, TypeTable};
+use crate::types::{MemberAlign, RecordDef, StructMember, Type, TypeTable};
 use crate::units::Bits;
 use crate::units::ByteSize;
 
@@ -69,7 +69,7 @@ fn test_simple_array_element_store() {
         body: Stmt::Expr(assign_expr),
         pos: test_pos(),
         is_static: false,
-        storage_class: TypeModifiers::empty(),
+        storage_class: crate::types::StorageClass::empty(),
         calling_conv: crate::abi::CallingConv::default(),
         param_style: ParamStyle::Prototype,
     };
@@ -116,7 +116,7 @@ fn test_string_literal_char_array_init() {
                     pos: Position::default(),
                     symbol: arr_sym,
                     typ: char_arr_type,
-                    storage_class: crate::types::TypeModifiers::empty(),
+                    storage_class: crate::types::StorageClass::empty(),
                     init: Some(Expr::typed(
                         ExprKind::StringLit("hello".to_string()),
                         ctx.types.char_ptr_id,
@@ -130,7 +130,7 @@ fn test_string_literal_char_array_init() {
         ]),
         pos: test_pos(),
         is_static: false,
-        storage_class: TypeModifiers::empty(),
+        storage_class: crate::types::StorageClass::empty(),
         calling_conv: crate::abi::CallingConv::default(),
         param_style: ParamStyle::Prototype,
     };
@@ -173,7 +173,7 @@ fn test_string_literal_char_pointer_init() {
                     pos: Position::default(),
                     symbol: p_sym,
                     typ: ctx.types.char_ptr_id,
-                    storage_class: crate::types::TypeModifiers::empty(),
+                    storage_class: crate::types::StorageClass::empty(),
                     init: Some(Expr::typed(
                         ExprKind::StringLit("hello".to_string()),
                         ctx.types.char_ptr_id,
@@ -187,7 +187,7 @@ fn test_string_literal_char_pointer_init() {
         ]),
         pos: test_pos(),
         is_static: false,
-        storage_class: TypeModifiers::empty(),
+        storage_class: crate::types::StorageClass::empty(),
         calling_conv: crate::abi::CallingConv::default(),
         param_style: ParamStyle::Prototype,
     };
@@ -239,7 +239,7 @@ fn test_wide_string_literal_expression() {
         ))),
         pos: test_pos(),
         is_static: false,
-        storage_class: TypeModifiers::empty(),
+        storage_class: crate::types::StorageClass::empty(),
         calling_conv: crate::abi::CallingConv::default(),
         param_style: ParamStyle::Prototype,
     };
@@ -303,7 +303,7 @@ fn test_wide_string_literal_is_pure() {
         body: Stmt::Return(Some(ternary)),
         pos: test_pos(),
         is_static: false,
-        storage_class: TypeModifiers::empty(),
+        storage_class: crate::types::StorageClass::empty(),
         calling_conv: crate::abi::CallingConv::default(),
         param_style: ParamStyle::Prototype,
     };
@@ -345,7 +345,7 @@ fn test_gcc_function_identifier() {
         ))),
         pos: test_pos(),
         is_static: false,
-        storage_class: TypeModifiers::empty(),
+        storage_class: crate::types::StorageClass::empty(),
         calling_conv: crate::abi::CallingConv::default(),
         param_style: ParamStyle::Prototype,
     };
@@ -387,7 +387,7 @@ fn test_gcc_pretty_function_identifier() {
         ))),
         pos: test_pos(),
         is_static: false,
-        storage_class: TypeModifiers::empty(),
+        storage_class: crate::types::StorageClass::empty(),
         calling_conv: crate::abi::CallingConv::default(),
         param_style: ParamStyle::Prototype,
     };
@@ -439,7 +439,7 @@ fn test_static_local_address_in_initializer() {
             pos: Position::default(),
             symbol: x_sym,
             typ: static_int_type,
-            storage_class: TypeModifiers::STATIC,
+            storage_class: crate::types::StorageClass::STATIC,
             init: Some(Expr::int(0, &ctx.types)),
             vla_sizes: vec![],
             explicit_align: None,
@@ -463,7 +463,7 @@ fn test_static_local_address_in_initializer() {
             pos: Position::default(),
             symbol: p_sym,
             typ: static_int_ptr_type,
-            storage_class: TypeModifiers::STATIC,
+            storage_class: crate::types::StorageClass::STATIC,
             init: Some(addr_of_x),
             vla_sizes: vec![],
             explicit_align: None,
@@ -483,7 +483,7 @@ fn test_static_local_address_in_initializer() {
         ]),
         pos: test_pos(),
         is_static: false,
-        storage_class: TypeModifiers::empty(),
+        storage_class: crate::types::StorageClass::empty(),
         calling_conv: crate::abi::CallingConv::default(),
         param_style: ParamStyle::Prototype,
     };
@@ -626,7 +626,7 @@ fn test_mixed_designated_positional_struct_init() {
                     pos: Position::default(),
                     symbol: s_sym,
                     typ: struct_type,
-                    storage_class: crate::types::TypeModifiers::empty(),
+                    storage_class: crate::types::StorageClass::empty(),
                     init: Some(init_list),
                     vla_sizes: vec![],
                     explicit_align: None,
@@ -636,7 +636,7 @@ fn test_mixed_designated_positional_struct_init() {
         ]),
         pos: test_pos(),
         is_static: false,
-        storage_class: TypeModifiers::empty(),
+        storage_class: crate::types::StorageClass::empty(),
         calling_conv: crate::abi::CallingConv::default(),
         param_style: ParamStyle::Prototype,
     };
@@ -726,7 +726,7 @@ fn test_mixed_designated_positional_array_init() {
                     pos: Position::default(),
                     symbol: arr_sym,
                     typ: arr_type,
-                    storage_class: crate::types::TypeModifiers::empty(),
+                    storage_class: crate::types::StorageClass::empty(),
                     init: Some(init_list),
                     vla_sizes: vec![],
                     explicit_align: None,
@@ -736,7 +736,7 @@ fn test_mixed_designated_positional_array_init() {
         ]),
         pos: test_pos(),
         is_static: false,
-        storage_class: TypeModifiers::empty(),
+        storage_class: crate::types::StorageClass::empty(),
         calling_conv: crate::abi::CallingConv::default(),
         param_style: ParamStyle::Prototype,
     };
@@ -885,7 +885,7 @@ fn test_designator_chain_nested_struct_init() {
                     pos: Position::default(),
                     symbol: outer_sym,
                     typ: outer_type,
-                    storage_class: crate::types::TypeModifiers::empty(),
+                    storage_class: crate::types::StorageClass::empty(),
                     init: Some(init_list),
                     vla_sizes: vec![],
                     explicit_align: None,
@@ -895,7 +895,7 @@ fn test_designator_chain_nested_struct_init() {
         ]),
         pos: test_pos(),
         is_static: false,
-        storage_class: TypeModifiers::empty(),
+        storage_class: crate::types::StorageClass::empty(),
         calling_conv: crate::abi::CallingConv::default(),
         param_style: ParamStyle::Prototype,
     };
@@ -968,7 +968,7 @@ fn test_designator_chain_array_member_init() {
                     pos: Position::default(),
                     symbol: s_sym,
                     typ: struct_type,
-                    storage_class: crate::types::TypeModifiers::empty(),
+                    storage_class: crate::types::StorageClass::empty(),
                     init: Some(init_list),
                     vla_sizes: vec![],
                     explicit_align: None,
@@ -978,7 +978,7 @@ fn test_designator_chain_array_member_init() {
         ]),
         pos: test_pos(),
         is_static: false,
-        storage_class: TypeModifiers::empty(),
+        storage_class: crate::types::StorageClass::empty(),
         calling_conv: crate::abi::CallingConv::default(),
         param_style: ParamStyle::Prototype,
     };
@@ -1036,7 +1036,7 @@ fn test_repeated_designator_last_wins_array() {
                     pos: Position::default(),
                     symbol: arr_sym,
                     typ: arr_type,
-                    storage_class: crate::types::TypeModifiers::empty(),
+                    storage_class: crate::types::StorageClass::empty(),
                     init: Some(init_list),
                     vla_sizes: vec![],
                     explicit_align: None,
@@ -1046,7 +1046,7 @@ fn test_repeated_designator_last_wins_array() {
         ]),
         pos: test_pos(),
         is_static: false,
-        storage_class: TypeModifiers::empty(),
+        storage_class: crate::types::StorageClass::empty(),
         calling_conv: crate::abi::CallingConv::default(),
         param_style: ParamStyle::Prototype,
     };
@@ -1144,7 +1144,7 @@ fn test_skip_unnamed_bitfield_positional_init() {
                     pos: Position::default(),
                     symbol: s_sym,
                     typ: struct_type,
-                    storage_class: crate::types::TypeModifiers::empty(),
+                    storage_class: crate::types::StorageClass::empty(),
                     init: Some(init_list),
                     vla_sizes: vec![],
                     explicit_align: None,
@@ -1154,7 +1154,7 @@ fn test_skip_unnamed_bitfield_positional_init() {
         ]),
         pos: test_pos(),
         is_static: false,
-        storage_class: TypeModifiers::empty(),
+        storage_class: crate::types::StorageClass::empty(),
         calling_conv: crate::abi::CallingConv::default(),
         param_style: ParamStyle::Prototype,
     };
@@ -1236,7 +1236,7 @@ fn test_union_first_named_member_positional_init() {
                     pos: Position::default(),
                     symbol: u_sym,
                     typ: union_type,
-                    storage_class: crate::types::TypeModifiers::empty(),
+                    storage_class: crate::types::StorageClass::empty(),
                     init: Some(init_list),
                     vla_sizes: vec![],
                     explicit_align: None,
@@ -1246,7 +1246,7 @@ fn test_union_first_named_member_positional_init() {
         ]),
         pos: test_pos(),
         is_static: false,
-        storage_class: TypeModifiers::empty(),
+        storage_class: crate::types::StorageClass::empty(),
         calling_conv: crate::abi::CallingConv::default(),
         param_style: ParamStyle::Prototype,
     };
@@ -1368,7 +1368,7 @@ fn test_bitfield_designated_init_multiple_same_offset() {
             pos: Position::default(),
             symbol: s_sym,
             typ: struct_type,
-            storage_class: TypeModifiers::STATIC,
+            storage_class: crate::types::StorageClass::STATIC,
             init: Some(init_list),
             vla_sizes: vec![],
             explicit_align: None,
@@ -1386,7 +1386,7 @@ fn test_bitfield_designated_init_multiple_same_offset() {
         ]),
         pos: test_pos(),
         is_static: false,
-        storage_class: TypeModifiers::empty(),
+        storage_class: crate::types::StorageClass::empty(),
         calling_conv: crate::abi::CallingConv::default(),
         param_style: ParamStyle::Prototype,
     };
@@ -1527,7 +1527,7 @@ fn test_bitfield_designated_init_local_var() {
                     pos: Position::default(),
                     symbol: s_sym,
                     typ: struct_type,
-                    storage_class: crate::types::TypeModifiers::empty(),
+                    storage_class: crate::types::StorageClass::empty(),
                     init: Some(init_list),
                     vla_sizes: vec![],
                     explicit_align: None,
@@ -1537,7 +1537,7 @@ fn test_bitfield_designated_init_local_var() {
         ]),
         pos: test_pos(),
         is_static: false,
-        storage_class: TypeModifiers::empty(),
+        storage_class: crate::types::StorageClass::empty(),
         calling_conv: crate::abi::CallingConv::default(),
         param_style: ParamStyle::Prototype,
     };
@@ -1703,7 +1703,7 @@ fn test_compound_literal_zero_init_lvalue() {
         ]),
         pos: test_pos(),
         is_static: false,
-        storage_class: TypeModifiers::empty(),
+        storage_class: crate::types::StorageClass::empty(),
         calling_conv: crate::abi::CallingConv::default(),
         param_style: ParamStyle::Prototype,
     };
@@ -1830,7 +1830,7 @@ fn test_complex_struct_member_init_stores_both_halves() {
                 pos: Position::default(),
                 symbol: s_sym,
                 typ: struct_type_id,
-                storage_class: crate::types::TypeModifiers::empty(),
+                storage_class: crate::types::StorageClass::empty(),
                 init: Some(init),
                 vla_sizes: vec![],
                 explicit_align: None,
@@ -1838,7 +1838,7 @@ fn test_complex_struct_member_init_stores_both_halves() {
         })]),
         pos: test_pos(),
         is_static: false,
-        storage_class: TypeModifiers::empty(),
+        storage_class: crate::types::StorageClass::empty(),
         calling_conv: crate::abi::CallingConv::default(),
         param_style: ParamStyle::Prototype,
     };

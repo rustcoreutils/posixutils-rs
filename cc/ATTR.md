@@ -22,7 +22,7 @@ c17 accepts GNU attributes only:
    `name` or `__name__`. Every recognised attribute has both spellings.
 2. The C11 keyword `_Noreturn`, and `__noreturn__` written as a declaration
    specifier outside any `__attribute__`, both of which set the same
-   `TypeModifiers::NORETURN` bit.
+   `StorageClass::NORETURN` bit.
 
 There is no `[[...]]` attribute syntax (that is C23); `[[noreturn]]` is a parse
 error, and `__has_c_attribute` is not defined.

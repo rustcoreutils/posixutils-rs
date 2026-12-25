@@ -45,7 +45,7 @@ fn test_frame_address_emits_opcode() {
         body: Stmt::Return(Some(frame_addr_expr)),
         pos: test_pos(),
         is_static: false,
-        storage_class: TypeModifiers::empty(),
+        storage_class: crate::types::StorageClass::empty(),
         calling_conv: crate::abi::CallingConv::default(),
         param_style: ParamStyle::Prototype,
     };
@@ -84,7 +84,7 @@ fn test_return_address_emits_opcode() {
         body: Stmt::Return(Some(return_addr_expr)),
         pos: test_pos(),
         is_static: false,
-        storage_class: TypeModifiers::empty(),
+        storage_class: crate::types::StorageClass::empty(),
         calling_conv: crate::abi::CallingConv::default(),
         param_style: ParamStyle::Prototype,
     };
@@ -137,7 +137,7 @@ fn test_valist_parameter_stored_as_pointer() {
         body: Stmt::Block(vec![]),
         pos: test_pos(),
         is_static: false,
-        storage_class: TypeModifiers::empty(),
+        storage_class: crate::types::StorageClass::empty(),
         calling_conv: crate::abi::CallingConv::default(),
         param_style: ParamStyle::Prototype,
     };
@@ -187,7 +187,7 @@ fn test_valist_local_not_indirect() {
             pos: Position::default(),
             symbol: lva_sym,
             typ: valist_type,
-            storage_class: crate::types::TypeModifiers::empty(),
+            storage_class: crate::types::StorageClass::empty(),
             init: None,
             vla_sizes: vec![],
             explicit_align: None,
@@ -202,7 +202,7 @@ fn test_valist_local_not_indirect() {
         body: Stmt::Block(vec![BlockItem::Declaration(lva_decl)]),
         pos: test_pos(),
         is_static: false,
-        storage_class: TypeModifiers::empty(),
+        storage_class: crate::types::StorageClass::empty(),
         calling_conv: crate::abi::CallingConv::default(),
         param_style: ParamStyle::Prototype,
     };
@@ -263,7 +263,7 @@ fn test_valist_expression_decay() {
             pos: Position::default(),
             symbol: ptr_sym,
             typ: uchar_ptr_type,
-            storage_class: crate::types::TypeModifiers::empty(),
+            storage_class: crate::types::StorageClass::empty(),
             init: Some(cast_expr),
             vla_sizes: vec![],
             explicit_align: None,
@@ -283,7 +283,7 @@ fn test_valist_expression_decay() {
         body: Stmt::Block(vec![BlockItem::Declaration(ptr_decl)]),
         pos: test_pos(),
         is_static: false,
-        storage_class: TypeModifiers::empty(),
+        storage_class: crate::types::StorageClass::empty(),
         calling_conv: crate::abi::CallingConv::default(),
         param_style: ParamStyle::Prototype,
     };

@@ -148,17 +148,17 @@ fn test_definition_takes_prior_internal_linkage() {
 /// there.
 #[test]
 fn test_definition_records_its_own_storage_class() {
-    use crate::types::TypeModifiers;
-    const EI: TypeModifiers = TypeModifiers::EXTERN.union(TypeModifiers::INLINE);
-    const SI: TypeModifiers = TypeModifiers::STATIC.union(TypeModifiers::INLINE);
+    use crate::types::StorageClass;
+    const EI: StorageClass = StorageClass::EXTERN.union(StorageClass::INLINE);
+    const SI: StorageClass = StorageClass::STATIC.union(StorageClass::INLINE);
     for ret in ["int", "int *", "struct S", "struct S *", "T", "T *"] {
         for (specs, want) in [
             ("extern inline __attribute__((gnu_inline))", EI),
             ("extern inline", EI),
             ("static inline", SI),
-            ("inline", TypeModifiers::INLINE),
-            ("extern", TypeModifiers::EXTERN),
-            ("", TypeModifiers::empty()),
+            ("inline", StorageClass::INLINE),
+            ("extern", StorageClass::EXTERN),
+            ("", StorageClass::empty()),
         ] {
             let src = format!(
                 "struct S {{ int b; }}; typedef struct S T;\n\

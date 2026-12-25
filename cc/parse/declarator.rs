@@ -378,7 +378,7 @@ impl Parser<'_> {
             name,
             pos: start,
             name_pos,
-            typ: self.carry_storage_class(base_type_id, result_type_id),
+            typ: result_type_id,
             vla: vla_exprs,
             vla_pos,
             params,
@@ -603,24 +603,6 @@ impl Parser<'_> {
                 .type_name_is_incomplete(elem)
                 .then_some(ElementDefect::Incomplete),
         }
-    }
-
-    /// Carry the specifiers' storage class onto a type derived from them.
-    ///
-    /// Storage class is not part of a type, but the declaration binders read
-    /// it off the declarator's type -- `extern int *p` needs `EXTERN` on the
-    /// pointer, `typedef int a[3]` `TYPEDEF` on the array. A function type
-    /// stays bare, and so does its return type: a function definition's
-    /// storage class is its `FunctionDef::storage_class`, since a struct
-    /// return type -- the tag's one shared type -- could never carry it.
-    fn carry_storage_class(&mut self, base: TypeId, derived: TypeId) -> TypeId {
-        let storage = self.types.modifiers(base) & Type::STORAGE_CLASS;
-        if storage.is_empty() || derived == base || self.types.kind(derived) == TypeKind::Function {
-            return derived;
-        }
-        let mut typ = self.types.get(derived).clone();
-        typ.modifiers |= storage;
-        self.types.intern(typ)
     }
 
     /// Substitute the actual base type into a declarator parsed with a placeholder
@@ -874,8 +856,10 @@ impl Parser<'_> {
                     self.check_implicit_int(param_specs.explicit, param_pos);
                 }
             }
-            // For struct/union types with tags, use existing TypeId to preserve forward declarations
-            let base_type_id = self.intern_type_with_tag(&param_type);
+            let base_type_id = match param_specs.id {
+                Some(id) => id,
+                None => self.types.intern(param_type),
+            };
 
             // Use parse_declarator to handle all declarator forms including:
             // - Simple pointers: void *, int *
@@ -892,7 +876,7 @@ impl Parser<'_> {
             // The specifiers' extents are the innermost levels, as in any
             // other declaration: `typeof(a) b` beside `int (*a)[n]`.
             vla_sizes.extend(param_specs.vm_dims);
-            self.check_parameter_specifiers(param_type.modifiers, param_name, param_pos);
+            self.check_parameter_specifiers(param_specs.storage_class, param_name, param_pos);
             self.reject_address_space(typ_id, "parameter", param_name, param_pos);
 
             // Skip any __attribute__ after parameter declarator
@@ -1003,6 +987,7 @@ impl Parser<'_> {
                     param_pos
                 },
                 typ: typ_id,
+                storage_class: param_specs.storage_class,
                 vm_dims,
                 discarded_dims,
                 symbol: None,
@@ -1012,6 +997,7 @@ impl Parser<'_> {
             // (C99 6.9.1p9: parameters are in scope for VLA sizes)
             if let Some(name) = name_opt {
                 let sym = Symbol::parameter(name, typ_id, self.symbols.depth())
+                    .with_storage_class(param_specs.storage_class)
                     .with_variably_modified_array(!vla_sizes.is_empty())
                     .declared_at(DeclaredAt::at(param_name_pos, true));
                 // 6.9.1p5: no two parameters may share a name. `declare`

@@ -20,9 +20,7 @@ use crate::parse::ast::{
 };
 use crate::strings::StringTable;
 use crate::target::{Arch, Os, Target};
-use crate::types::{
-    ArrayExtent, MemberAlign, RecordDef, StructMember, Type, TypeModifiers, TypeTable,
-};
+use crate::types::{ArrayExtent, MemberAlign, RecordDef, StructMember, Type, TypeTable};
 use crate::units::Bits;
 use crate::units::ByteSize;
 
@@ -46,7 +44,7 @@ fn linearize_static_local_stmt(build: impl FnOnce(&TestContext, Expr) -> Expr) -
             pos: Position::default(),
             symbol: counter_sym,
             typ: int_type,
-            storage_class: TypeModifiers::STATIC,
+            storage_class: crate::types::StorageClass::STATIC,
             init: Some(Expr::int(7, &ctx.types)),
             vla_sizes: vec![],
             explicit_align: None,
@@ -332,7 +330,7 @@ fn test_large_struct_copy_from_array() {
                     pos: Position::default(),
                     symbol: item_sym,
                     typ: struct_type,
-                    storage_class: crate::types::TypeModifiers::empty(),
+                    storage_class: crate::types::StorageClass::empty(),
                     init: Some(Expr::typed_unpositioned(
                         ExprKind::Index {
                             array: Box::new(Expr::typed_unpositioned(
@@ -351,7 +349,7 @@ fn test_large_struct_copy_from_array() {
         ]),
         pos: test_pos(),
         is_static: false,
-        storage_class: TypeModifiers::empty(),
+        storage_class: crate::types::StorageClass::empty(),
         calling_conv: crate::abi::CallingConv::default(),
         param_style: ParamStyle::Prototype,
     };
@@ -408,7 +406,7 @@ fn test_block_scope_extern_declares_no_local() {
                 pos: Position::default(),
                 symbol: g_sym,
                 typ: int_type,
-                storage_class: crate::types::TypeModifiers::EXTERN,
+                storage_class: crate::types::StorageClass::EXTERN,
                 init: None,
                 vla_sizes: vec![],
                 explicit_align: None,
@@ -426,7 +424,7 @@ fn test_block_scope_extern_declares_no_local() {
         body,
         pos: test_pos(),
         is_static: false,
-        storage_class: TypeModifiers::empty(),
+        storage_class: crate::types::StorageClass::empty(),
         calling_conv: crate::abi::CallingConv::default(),
         param_style: ParamStyle::Prototype,
     };
@@ -530,7 +528,7 @@ fn test_complex_temporaries_are_frame_slots() {
         body: Stmt::Return(Some(neg)),
         pos: test_pos(),
         is_static: false,
-        storage_class: TypeModifiers::empty(),
+        storage_class: crate::types::StorageClass::empty(),
         calling_conv: crate::abi::CallingConv::default(),
         param_style: ParamStyle::Prototype,
     };

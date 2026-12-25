@@ -187,12 +187,12 @@ impl<'a> super::linearize::Linearizer<'a> {
             let name = self.symbol_name(declarator.symbol);
 
             // Skip typedef declarations - they don't define storage.
-            if storage_class.contains(TypeModifiers::TYPEDEF) {
+            if storage_class.contains(crate::types::StorageClass::TYPEDEF) {
                 continue;
             }
             // Nor does a register variable, which is its register: one the
             // whole unit leaves alone.
-            if storage_class.contains(TypeModifiers::REGISTER) {
+            if storage_class.contains(crate::types::StorageClass::REGISTER) {
                 let reg = self.symbols.get(declarator.symbol).global_register();
                 if let Some(reg) = reg.filter(|r| !self.module.global_registers.contains(r)) {
                     self.module.global_registers.push(reg);
@@ -211,14 +211,14 @@ impl<'a> super::linearize::Linearizer<'a> {
                     );
                     continue;
                 }
-                if storage_class.contains(TypeModifiers::THREAD_LOCAL) {
+                if storage_class.contains(crate::types::StorageClass::THREAD_LOCAL) {
                     // Accessed as a thread-local, whatever it names.
                     self.module.extern_tls_symbols.insert(name.clone());
                 }
                 self.declare_alias(
                     &name,
                     &declarator.symbol_attrs,
-                    storage_class.contains(TypeModifiers::STATIC),
+                    storage_class.contains(crate::types::StorageClass::STATIC),
                     declarator.typ,
                     declarator.pos,
                 );
@@ -256,7 +256,9 @@ impl<'a> super::linearize::Linearizer<'a> {
             // int x = 1; extern int x;  - x is defined, not extern)
             // With an initializer it is an external definition (C17 6.9.2p1,
             // `extern int i3 = 3;` in 6.9.2p4), defined below like any other.
-            if storage_class.contains(TypeModifiers::EXTERN) && declarator.init.is_none() {
+            if storage_class.contains(crate::types::StorageClass::EXTERN)
+                && declarator.init.is_none()
+            {
                 // Check if this symbol is already defined in globals
                 if self.module.has_global(&name) {
                     // An attribute on a declaration after the definition is
@@ -277,7 +279,7 @@ impl<'a> super::linearize::Linearizer<'a> {
                         .extern_object_types
                         .insert(name.clone(), declarator.typ);
                     // Track extern thread-local symbols separately for TLS access
-                    if storage_class.contains(TypeModifiers::THREAD_LOCAL) {
+                    if storage_class.contains(crate::types::StorageClass::THREAD_LOCAL) {
                         self.module.extern_tls_symbols.insert(name);
                     }
                 }
@@ -290,7 +292,7 @@ impl<'a> super::linearize::Linearizer<'a> {
 
             // Internal linkage comes from `static` here or, for an `extern`
             // definition, from a prior `static` declaration (6.2.2p4).
-            let is_static = storage_class.contains(TypeModifiers::STATIC)
+            let is_static = storage_class.contains(crate::types::StorageClass::STATIC)
                 || self.symbols.get(declarator.symbol).linkage == Linkage::Internal;
 
             // Track file-scope static variables for inline semantic checks
@@ -320,7 +322,7 @@ impl<'a> super::linearize::Linearizer<'a> {
             let storage = GlobalStorage {
                 is_static,
                 is_const,
-                is_thread_local: storage_class.contains(TypeModifiers::THREAD_LOCAL),
+                is_thread_local: storage_class.contains(crate::types::StorageClass::THREAD_LOCAL),
                 is_tentative: declarator.init.is_none(),
             };
             self.module.define_global(

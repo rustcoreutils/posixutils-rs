@@ -2123,8 +2123,12 @@ impl<'a> Linearizer<'a> {
         // The definition's own specifiers; the linkage, which an earlier
         // declaration may have made internal, is `is_static`.
         let is_static = func.is_static || version.is_some();
-        let is_inline = func.storage_class.contains(TypeModifiers::INLINE);
-        let is_extern = func.storage_class.contains(TypeModifiers::EXTERN);
+        let is_inline = func
+            .storage_class
+            .contains(crate::types::StorageClass::INLINE);
+        let is_extern = func
+            .storage_class
+            .contains(crate::types::StorageClass::EXTERN);
 
         // The definition is compiled under its own type's convention.
         self.current_calling_conv = func.calling_conv;
@@ -2885,8 +2889,11 @@ impl<'a> Linearizer<'a> {
     /// `extern` or weak declaration which may resolve to NULL at link time).
     fn is_mapped_global(&self, sym_id: SymbolId) -> bool {
         let sym = self.symbols.get(sym_id);
-        let mods = self.types.modifiers(sym.typ);
-        if mods.contains(TypeModifiers::EXTERN) {
+        if sym
+            .storage_class
+            .contains(crate::types::StorageClass::EXTERN)
+            && !sym.declared.definition
+        {
             return false;
         }
         let name = self.symbol_name(sym_id);

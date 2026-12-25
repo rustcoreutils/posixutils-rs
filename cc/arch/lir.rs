@@ -1977,9 +1977,9 @@ impl EmitAsm for Directive {
                 );
             }
             Directive::Bytes(bytes) => {
-                if !bytes.is_empty() {
+                for chunk in bytes.chunks(16) {
                     let _ = write!(out, "    .byte ");
-                    for (i, b) in bytes.iter().enumerate() {
+                    for (i, b) in chunk.iter().enumerate() {
                         if i > 0 {
                             let _ = write!(out, ", ");
                         }

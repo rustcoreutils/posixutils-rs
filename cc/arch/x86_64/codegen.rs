@@ -192,11 +192,7 @@ impl X86_64CodeGen {
     /// [`super::legalize::legalize`]: one whose displacement or immediate is
     /// past 32 bits goes through the function's far scratch.
     pub(super) fn push_lir(&mut self, inst: X86Inst) {
-        let mut out = Vec::with_capacity(1);
-        super::legalize::legalize(inst, self.far_scratch, &mut out);
-        for inst in out {
-            self.base.push_lir(inst);
-        }
+        super::legalize::legalize(inst, self.far_scratch, &mut self.base.lir_buffer);
     }
 
     /// Save `reg` on the stack in the body, for a [`Self::pop_saved`] to

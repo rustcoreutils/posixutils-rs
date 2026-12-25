@@ -1088,6 +1088,10 @@ impl LocalSet {
 /// an array that overruns reaches the canary without passing over a spilled
 /// argument or a scalar the function may still read before it returns --
 /// and the rest ([`LocalSet::Rest`]) where the others go.
+///
+/// Sharing uses exact per-point [`LocalRegions`] conflicts (not linear hulls)
+/// and allows non-conflicting locals of different sizes or alignments to share
+/// a single slot sized to the maximum of its owners (RA-5).
 pub fn place_locals(
     func: &Function,
     types: &TypeTable,
@@ -1097,19 +1101,16 @@ pub fn place_locals(
     mut new_slot: impl FnMut(i64, i32) -> i64,
 ) -> Vec<(PseudoId, i64, i64)> {
     struct Shared {
+        phase: u8,
         bytes: i64,
         align: i32,
-        offset: i64,
-        owners: Vec<(usize, usize)>,
+        owners: Vec<(PseudoId, usize, i64)>,
     }
-    let lifetime: HashMap<PseudoId, (usize, usize)> = intervals
-        .iter()
-        .map(|i| (i.pseudo, (i.start, i.end)))
-        .collect();
+    let live_pseudos: HashSet<PseudoId> = intervals.iter().map(|i| i.pseudo).collect();
     let mut locals: Vec<&crate::ir::LocalVar> = func
         .locals
         .values()
-        .filter(|l| lifetime.contains_key(&l.sym))
+        .filter(|l| live_pseudos.contains(&l.sym))
         .collect();
     let phase = |l: &&crate::ir::LocalVar| crate::arch::stack_protect::placement(l.typ, types);
     match set {
@@ -1117,38 +1118,92 @@ pub fn place_locals(
         LocalSet::Arrays => locals.retain(|l| phase(l) < 2),
         LocalSet::Rest => locals.retain(|l| phase(l) == 2),
     }
+    if locals.is_empty() {
+        return Vec::new();
+    }
     if set == LocalSet::All {
         locals.sort_by_key(|l| l.sym.0);
     } else {
         locals.sort_by_key(|l| (phase(l), l.sym.0));
     }
+
+    // Build exact per-point local interference matrix (None when `setjmp`
+    // prevents any local slot sharing).
+    let mut block_start_pos = Vec::with_capacity(func.blocks.len());
+    let mut bb_id_to_idx = HashMap::with_capacity(func.blocks.len());
+    let mut cur = 0usize;
+    for (idx, block) in func.blocks.iter().enumerate() {
+        block_start_pos.push(cur);
+        bb_id_to_idx.insert(block.id, idx);
+        cur += block.insns.len();
+    }
+    let regions = LocalRegions::of(func, &block_start_pos, &bb_id_to_idx);
+    let local_to_region: HashMap<PseudoId, usize> = regions
+        .locals
+        .iter()
+        .enumerate()
+        .map(|(i, &p)| (p, i))
+        .collect();
+    let conflicts = regions.conflicts(func, &bb_id_to_idx);
+
     let mut slots: Vec<Shared> = Vec::new();
-    let mut placed = Vec::with_capacity(locals.len());
     for local in locals {
         let (bytes, align) = local_slot(local, types, pos);
-        let (start, end) = lifetime[&local.sym];
-        let free = slots.iter_mut().find(|s| {
-            s.bytes == bytes
-                && s.align >= align
-                && s.owners.iter().all(|&(os, oe)| oe < start || end < os)
+        let p = phase(&local);
+        let ridx = local_to_region[&local.sym];
+
+        let chosen = conflicts.as_ref().and_then(|matrix| {
+            let my_conflicts = &matrix[ridx];
+            // Pick the best non-conflicting slot:
+            // 1. Zero-growth fit (`s.bytes >= bytes && s.align >= align`),
+            //    tightest size first.
+            // 2. Otherwise smallest size growth, then smallest align growth.
+            let mut best: Option<(usize, (i64, i64, i32))> = None;
+            for (si, s) in slots.iter().enumerate() {
+                if set == LocalSet::Arrays && s.phase != p {
+                    continue;
+                }
+                if s.owners
+                    .iter()
+                    .any(|&(_, other_ridx, _)| my_conflicts.contains(other_ridx))
+                {
+                    continue;
+                }
+                let size_growth = (bytes - s.bytes).max(0);
+                let align_growth = (align - s.align).max(0);
+                let waste = (s.bytes - bytes).max(0);
+                let key = (size_growth, waste, align_growth);
+                if best.is_none_or(|(_, bk)| key < bk) {
+                    best = Some((si, key));
+                }
+            }
+            best.map(|(si, _)| si)
         });
-        let offset = match free {
-            Some(s) => {
-                s.owners.push((start, end));
-                s.offset
+
+        match chosen {
+            Some(si) => {
+                let s = &mut slots[si];
+                s.bytes = s.bytes.max(bytes);
+                s.align = s.align.max(align);
+                s.owners.push((local.sym, ridx, bytes));
             }
             None => {
-                let offset = new_slot(bytes, align);
                 slots.push(Shared {
+                    phase: p,
                     bytes,
                     align,
-                    offset,
-                    owners: vec![(start, end)],
+                    owners: vec![(local.sym, ridx, bytes)],
                 });
-                offset
             }
-        };
-        placed.push((local.sym, offset, bytes));
+        }
+    }
+
+    let mut placed = Vec::new();
+    for slot in slots {
+        let offset = new_slot(slot.bytes, slot.align);
+        for (sym, _, local_bytes) in slot.owners {
+            placed.push((sym, offset, local_bytes));
+        }
     }
     placed
 }
@@ -1311,6 +1366,87 @@ impl LocalRegions {
             live_out,
             everywhere: false,
         }
+    }
+
+    /// Exact symmetric conflict matrix over `0..self.locals.len()`: bit `j` of
+    /// row `i` is set iff locals `i` and `j` are ever simultaneously inside
+    /// their lifetimes at any block entry or instruction boundary (matching
+    /// `verify.rs`'s `locals_in` / `locals_after` walk).
+    ///
+    /// Returns `None` when `self.everywhere` is true (`setjmp`), meaning every
+    /// pair of locals conflicts.
+    pub(crate) fn conflicts(
+        &self,
+        func: &Function,
+        bb_id_to_idx: &HashMap<BasicBlockId, usize>,
+    ) -> Option<Vec<BitSet>> {
+        if self.everywhere {
+            return None;
+        }
+        let n_locals = self.locals.len();
+        let mut matrix = vec![BitSet::new(n_locals); n_locals];
+        let entry = bb_id_to_idx.get(&func.entry).copied();
+        let mut added_at_pos: Vec<usize> = Vec::new();
+
+        for (b, block) in func.blocks.iter().enumerate() {
+            // Only pairs newly introduced at block entry need updating:
+            // for a block with a parent `p0`, every pair in `live_out[p0]` is
+            // already recorded when `p0` is processed, so only bits in
+            // `live_in[b] \ live_out[p0]` can form a new pair at this join.
+            let ref_parent = if Some(b) == entry {
+                None
+            } else {
+                block
+                    .parents
+                    .iter()
+                    .find_map(|pid| bb_id_to_idx.get(pid).copied())
+            };
+            let entry_new = match ref_parent {
+                Some(p0) => {
+                    let mut diff = self.live_in[b].clone();
+                    diff.subtract(&self.live_out[p0]);
+                    diff
+                }
+                None => self.live_in[b].clone(),
+            };
+            for d in entry_new.iter() {
+                matrix[d].union_with(&self.live_in[b]);
+                for other in self.live_in[b].iter() {
+                    matrix[other].insert(d);
+                }
+            }
+
+            // Walk events grouped by instruction position.
+            let mut state = self.live_in[b].clone();
+            let evs = &self.events[b];
+            let mut idx = 0;
+            while idx < evs.len() {
+                let pos = evs[idx].0;
+                added_at_pos.clear();
+                while idx < evs.len() && evs[idx].0 == pos {
+                    let (_, l, starts) = evs[idx];
+                    if starts {
+                        if !state.contains(l) {
+                            added_at_pos.push(l);
+                        }
+                        state.insert(l);
+                    } else {
+                        state.remove(l);
+                    }
+                    idx += 1;
+                }
+                for &l in &added_at_pos {
+                    if !state.contains(l) {
+                        continue;
+                    }
+                    matrix[l].union_with(&state);
+                    for other in state.iter() {
+                        matrix[other].insert(l);
+                    }
+                }
+            }
+        }
+        Some(matrix)
     }
 }
 
@@ -2491,6 +2627,224 @@ pub fn next_use_distance(
     } else {
         usize::MAX
     }
+}
+
+/// Natural-loop nesting depth for every block in `func` (0 outside loops,
+/// 1 inside one loop, 2 inside a doubly nested loop, etc.).
+///
+/// Uses Lengauer-Tarjan dominators to find back-edges `b -> h` (`h` dominates
+/// `b`), groups back-edges sharing the same header so multiple `continue`
+/// latches do not double-count a single loop, and walks backward to `h`.
+pub fn compute_block_loop_depths(func: &Function) -> Vec<u32> {
+    let n = func.blocks.len();
+    let mut depths = vec![0u32; n];
+    if n == 0 {
+        return depths;
+    }
+    let dom = crate::ir::dominate::domtree_build(func);
+    let bb_idx: HashMap<BasicBlockId, usize> = func
+        .blocks
+        .iter()
+        .enumerate()
+        .map(|(i, b)| (b.id, i))
+        .collect();
+
+    let mut latches_by_header: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+    for (b_idx, block) in func.blocks.iter().enumerate() {
+        for &child_id in &block.children {
+            if dom.dominates(child_id, block.id) {
+                if let Some(&h_idx) = bb_idx.get(&child_id) {
+                    latches_by_header.entry(h_idx).or_default().push(b_idx);
+                }
+            }
+        }
+    }
+
+    let mut in_loop = vec![false; n];
+    let mut work = Vec::new();
+    for (h_idx, latches) in latches_by_header {
+        in_loop.fill(false);
+        work.clear();
+        in_loop[h_idx] = true;
+        depths[h_idx] += 1;
+        for latch in latches {
+            if !in_loop[latch] {
+                in_loop[latch] = true;
+                depths[latch] += 1;
+                work.push(latch);
+            }
+        }
+        while let Some(cur) = work.pop() {
+            for &parent_id in &func.blocks[cur].parents {
+                if let Some(&p_idx) = bb_idx.get(&parent_id) {
+                    if !in_loop[p_idx] {
+                        in_loop[p_idx] = true;
+                        depths[p_idx] += 1;
+                        work.push(p_idx);
+                    }
+                }
+            }
+        }
+    }
+    depths
+}
+
+/// Loop-depth weighted spill cost for every pseudo in `func`: each def or use
+/// in a block at loop depth `d` contributes `10^min(d, 5)` (saturating).
+///
+/// A cold value defined before a loop and read once after it has cost ~2,
+/// while a loop induction variable read/written inside a depth-1 loop has
+/// cost 20–50+, so loop variables beat cold values during eviction (RA-6).
+pub fn compute_spill_costs(func: &Function) -> HashMap<PseudoId, u64> {
+    let depths = compute_block_loop_depths(func);
+    let mut costs: HashMap<PseudoId, u64> = HashMap::new();
+    for (b_idx, block) in func.blocks.iter().enumerate() {
+        let weight = 10u64.pow(depths[b_idx].min(5));
+        for insn in &block.insns {
+            DefsUses::visit(insn, |p, _is_def| {
+                costs
+                    .entry(p)
+                    .and_modify(|c| *c = c.saturating_add(weight))
+                    .or_insert(weight);
+            });
+        }
+    }
+    costs
+}
+
+/// Context for [`evict_for_spilled`].
+pub struct EvictionContext<'a, R> {
+    pub func: &'a Function,
+    pub graph: &'a InterferenceGraph,
+    pub intervals: &'a [LiveInterval],
+    pub allocatable: &'a [R],
+    pub pre_colored: &'a BTreeMap<PseudoId, R>,
+    pub forbidden: &'a BTreeMap<PseudoId, std::collections::BTreeSet<R>>,
+    pub asm_ops: &'a std::collections::BTreeSet<PseudoId>,
+}
+
+/// Spill-cost-guided eviction pass shared by both GP register allocators
+/// (RA-6, RA-8).
+///
+/// Processes spilled pseudos from hottest to coldest by loop-depth weighted
+/// spill cost. For each spilled pseudo, evaluates every non-forbidden color in
+/// `allocatable`:
+/// - If no neighbor holds that color (for example, freed by an earlier
+///   eviction), assigns it immediately.
+/// - Otherwise, if every neighbor holding that color is evictable (neither
+///   ABI-precolored nor an inline-asm register operand) and their combined
+///   spill cost is strictly lower than the spilled pseudo's cost — or a single
+///   neighbor ties on cost with a strictly farther `next_use_distance` —
+///   evicts them and gives the register to the hotter pseudo.
+pub fn evict_for_spilled<R: Copy + Eq + Ord>(
+    ctx: &EvictionContext<'_, R>,
+    result: ColoringResult<R>,
+) -> (BTreeMap<PseudoId, R>, std::collections::BTreeSet<PseudoId>) {
+    let mut colors = result.colors;
+    let mut final_spilled: std::collections::BTreeSet<PseudoId> = std::collections::BTreeSet::new();
+    if result.spilled.is_empty() {
+        return (colors, final_spilled);
+    }
+
+    let by_pseudo = intervals_by_pseudo(ctx.intervals);
+    let uses = compute_use_positions(ctx.func);
+    let spill_costs = compute_spill_costs(ctx.func);
+    let color_to_slot: BTreeMap<R, usize> = ctx
+        .allocatable
+        .iter()
+        .enumerate()
+        .map(|(i, &r)| (r, i))
+        .collect();
+    let empty_forbid = std::collections::BTreeSet::new();
+
+    // Process hottest spilled pseudos first so inner-loop values get first
+    // claim on cold victims.
+    let mut pending = result.spilled;
+    pending.sort_by(|&a, &b| {
+        let ca = spill_costs.get(&a).copied().unwrap_or(0);
+        let cb = spill_costs.get(&b).copied().unwrap_or(0);
+        cb.cmp(&ca).then_with(|| a.0.cmp(&b.0))
+    });
+
+    let mut holders: Vec<Vec<PseudoId>> = vec![Vec::new(); ctx.allocatable.len()];
+    for spilled in pending {
+        if colors.contains_key(&spilled) {
+            continue;
+        }
+        let Some(interval) = by_pseudo.get(&spilled).copied() else {
+            final_spilled.insert(spilled);
+            continue;
+        };
+        let forbid = ctx.forbidden.get(&spilled).unwrap_or(&empty_forbid);
+        let spilled_cost = spill_costs.get(&spilled).copied().unwrap_or(0);
+        let spilled_next = next_use_distance(&uses, spilled, interval.start);
+
+        for h in &mut holders {
+            h.clear();
+        }
+        for n in ctx.graph.neighbors(spilled) {
+            if let Some(&c) = colors.get(&n) {
+                if let Some(&slot) = color_to_slot.get(&c) {
+                    holders[slot].push(n);
+                }
+            }
+        }
+
+        // Best candidate: `(slot_index, victim_cost, min_victim_next_use)`.
+        let mut best: Option<(usize, u64, usize)> = None;
+        for (slot, &color) in ctx.allocatable.iter().enumerate() {
+            if forbid.contains(&color) {
+                continue;
+            }
+            let victims = &holders[slot];
+            if victims.is_empty() {
+                best = Some((slot, 0, usize::MAX));
+                break;
+            }
+            if victims
+                .iter()
+                .any(|v| ctx.pre_colored.contains_key(v) || ctx.asm_ops.contains(v))
+            {
+                continue;
+            }
+            let victim_cost: u64 = victims
+                .iter()
+                .map(|v| spill_costs.get(v).copied().unwrap_or(0))
+                .fold(0u64, u64::saturating_add);
+            let min_next = victims
+                .iter()
+                .map(|&v| next_use_distance(&uses, v, interval.start))
+                .min()
+                .unwrap_or(0);
+            let worthwhile = victim_cost < spilled_cost
+                || (victims.len() == 1 && victim_cost == spilled_cost && min_next > spilled_next);
+            if !worthwhile {
+                continue;
+            }
+            let better = match best {
+                None => true,
+                Some((_, best_cost, best_next)) => {
+                    victim_cost < best_cost || (victim_cost == best_cost && min_next > best_next)
+                }
+            };
+            if better {
+                best = Some((slot, victim_cost, min_next));
+            }
+        }
+
+        if let Some((slot, _, _)) = best {
+            let color = ctx.allocatable[slot];
+            for &victim in &holders[slot] {
+                colors.remove(&victim);
+                final_spilled.insert(victim);
+            }
+            colors.insert(spilled, color);
+        } else {
+            final_spilled.insert(spilled);
+        }
+    }
+
+    (colors, final_spilled)
 }
 
 /// A function's incoming-argument pseudos, indexed for the allocators.

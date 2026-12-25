@@ -246,6 +246,7 @@ impl<'a> super::linearize::Linearizer<'a> {
                     if self.current_bb.is_some() {
                         self.leave_scopes(ScopeExit::Break);
                         self.unwind_vla_marks(JumpKind::Break);
+                        self.end_lifetimes_for_break();
                         self.link_to_merge_if_needed(target);
                         self.start_unreachable_block();
                     }
@@ -257,6 +258,7 @@ impl<'a> super::linearize::Linearizer<'a> {
                     if self.current_bb.is_some() {
                         self.leave_scopes(ScopeExit::Continue);
                         self.unwind_vla_marks(JumpKind::Continue);
+                        self.end_lifetimes_for_continue();
                         self.link_to_merge_if_needed(target);
                         self.start_unreachable_block();
                     }

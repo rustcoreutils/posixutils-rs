@@ -2259,10 +2259,9 @@ impl RegAlloc {
         clobbering: &Clobbering,
         gp_candidates: &std::collections::BTreeSet<PseudoId>,
     ) {
-        let by_pseudo = crate::arch::regalloc::intervals_by_pseudo(intervals);
         use crate::arch::regalloc::{
-            build_interference_graph, collect_gp_coalesce_hints, greedy_color, mcs_ordering,
-            ColorHints, DefSrcPolicy,
+            build_interference_graph, collect_gp_coalesce_hints, evict_for_spilled, greedy_color,
+            mcs_ordering, ColorHints, DefSrcPolicy, EvictionContext,
         };
         if gp_candidates.is_empty() {
             return;
@@ -2367,65 +2366,19 @@ impl RegAlloc {
             },
         );
 
-        // -------- Eviction pass --------
-        let uses = crate::arch::regalloc::compute_use_positions(func);
-        let mut colors = result.colors;
-        let mut final_spilled: std::collections::BTreeSet<PseudoId> =
-            std::collections::BTreeSet::new();
-        for spilled in result.spilled {
-            if colors.contains_key(&spilled) {
-                continue;
-            }
-            let interval = match by_pseudo.get(&spilled).copied() {
-                Some(i) => i,
-                None => {
-                    final_spilled.insert(spilled);
-                    continue;
-                }
-            };
-            let empty = std::collections::BTreeSet::new();
-            let forbid = forbidden.get(&spilled).unwrap_or(&empty);
-            let spilled_next =
-                crate::arch::regalloc::next_use_distance(&uses, spilled, interval.start);
-            // Count how many neighbors hold each color so conflict checks are
-            // O(1) instead of scanning all neighbors per candidate.
-            let mut color_counts = [0u32; 32];
-            for n in graph.neighbors(spilled) {
-                if let Some(&color) = colors.get(&n) {
-                    color_counts[color as usize] += 1;
-                }
-            }
-            let mut best_evict: Option<(PseudoId, Reg, usize)> = None;
-            for n in graph.neighbors(spilled) {
-                // Don't evict ABI-pinned args, or an asm register operand:
-                // the template needs it in a register.
-                if pre_colored.contains_key(&n) || asm_ops.contains(&n) {
-                    continue;
-                }
-                let Some(&color) = colors.get(&n) else {
-                    continue;
-                };
-                if forbid.contains(&color) {
-                    continue;
-                }
-                // Color is legal for `spilled` only if no OTHER
-                // neighbor already holds it.
-                if color_counts[color as usize] > 1 {
-                    continue;
-                }
-                let nd = crate::arch::regalloc::next_use_distance(&uses, n, interval.start);
-                if nd > spilled_next && best_evict.is_none_or(|(_, _, d)| nd > d) {
-                    best_evict = Some((n, color, nd));
-                }
-            }
-            if let Some((evicted, color, _)) = best_evict {
-                colors.remove(&evicted);
-                colors.insert(spilled, color);
-                final_spilled.insert(evicted);
-            } else {
-                final_spilled.insert(spilled);
-            }
-        }
+        // -------- Spill-cost-guided eviction pass (RA-6, RA-8) --------
+        let (colors, final_spilled) = evict_for_spilled(
+            &EvictionContext {
+                func,
+                graph: &graph,
+                intervals,
+                allocatable: &allocatable,
+                pre_colored: &pre_colored,
+                forbidden: &forbidden,
+                asm_ops: &asm_ops,
+            },
+            result,
+        );
 
         // -------- Commit --------
         for (&pid, &reg) in &colors {

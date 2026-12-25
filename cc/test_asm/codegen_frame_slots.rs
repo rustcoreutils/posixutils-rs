@@ -48,3 +48,62 @@ fn a_switch_frame_does_not_grow_with_its_cases() {
         );
     }
 }
+
+/// A `switch` whose cases each declare a block-scoped buffer and exit via
+/// `break` must emit `LifetimeEnd` on the `break` path and share slots by
+/// exact `LocalRegions` conflicts (RA-5), so 50 cases use the same frame size
+/// as 4 cases rather than 50 * 64 = 3,200+ bytes.
+#[test]
+fn switch_cases_with_break_share_local_buffer_slots() {
+    let mk = |n: usize| {
+        let mut s = String::from("void use(char *);\nvoid swbuf(int k) {\n  switch (k) {\n");
+        for i in 0..n {
+            s.push_str(&format!(
+                "  case {i}: {{ char buf[64]; buf[0] = {i}; use(buf); break; }}\n"
+            ));
+        }
+        s.push_str("  }\n}\n");
+        s
+    };
+    for triple in [X86_64_LINUX, AARCH64_LINUX] {
+        let small = stack_use("swbuf_4", triple, &mk(4), &["-O2"]);
+        let large = stack_use("swbuf_50", triple, &mk(50), &["-O2"]);
+        assert_eq!(
+            small["swbuf"], large["swbuf"],
+            "{triple}: 4 cases use {} bytes, 50 cases {}",
+            small["swbuf"], large["swbuf"]
+        );
+        assert!(
+            large["swbuf"] <= 128,
+            "{triple}: expected <= 128 bytes for shared 64-byte buffer, got {}",
+            large["swbuf"]
+        );
+    }
+}
+
+/// Disjoint block scopes declaring differently-sized buffers must share one
+/// slot sized to the largest buffer (RA-5) rather than allocating separate
+/// exact-size pools.
+#[test]
+fn disjoint_scopes_of_varying_sizes_share_one_local_slot() {
+    let src = "\
+void use(char *);
+void varied(void) {
+    { char a[16]; a[0] = 1; use(a); }
+    { char b[24]; b[0] = 2; use(b); }
+    { char c[32]; c[0] = 3; use(c); }
+    { char d[40]; d[0] = 4; use(d); }
+    { char e[48]; e[0] = 5; use(e); }
+    { char f[56]; f[0] = 6; use(f); }
+    { char g[64]; g[0] = 7; use(g); }
+}
+";
+    for triple in [X86_64_LINUX, AARCH64_LINUX] {
+        let used = stack_use("varied_sizes", triple, src, &["-O2"]);
+        assert!(
+            used["varied"] <= 128,
+            "{triple}: expected <= 128 bytes for 7 disjoint buffers up to 64B, got {}",
+            used["varied"]
+        );
+    }
+}

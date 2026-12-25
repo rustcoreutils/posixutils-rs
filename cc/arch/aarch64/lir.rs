@@ -1129,6 +1129,36 @@ impl crate::arch::lir::LirInst for Aarch64Inst {
     }
 }
 
+/// How an AArch64 immediate materialization (`Mov { src: Imm(..) }`) is
+/// encoded. Shared between instruction counting (branch relaxation) and
+/// assembly emission so the two can never disagree (BECORE-13).
+#[derive(Clone, Copy)]
+enum MovImmPlan {
+    Zero,
+    MovZ(u16, u8),
+    MovN(u16, u8),
+    Bitmask(u64),
+    Chain {
+        use_movn: bool,
+        first_imm: u16,
+        first_shift: u8,
+        movks: [(u16, u8); 3],
+        movk_len: usize,
+    },
+}
+
+impl MovImmPlan {
+    fn insn_count(self) -> u32 {
+        match self {
+            MovImmPlan::Zero
+            | MovImmPlan::MovZ(_, _)
+            | MovImmPlan::MovN(_, _)
+            | MovImmPlan::Bitmask(_) => 1,
+            MovImmPlan::Chain { movk_len, .. } => 1 + movk_len as u32,
+        }
+    }
+}
+
 impl Aarch64Inst {
     /// If this instruction is a range-limited conditional branch (`b.cond` or
     /// `cbnz`) subject to branch relaxation, return its target label.
@@ -1368,28 +1398,7 @@ impl Aarch64Inst {
 
     /// Number of 4-byte instructions [`Self::emit_mov_imm`] emits for `(sz, v)`.
     fn mov_imm_insn_count(sz: u32, v: u64) -> u32 {
-        if v == 0 {
-            return 1;
-        }
-        if sz == 32 {
-            let v32 = v as u32;
-            let lo = v32 & 0xFFFF;
-            let hi = (v32 >> 16) & 0xFFFF;
-            if hi == 0 || lo == 0 {
-                1
-            } else {
-                2
-            }
-        } else {
-            let parts = [
-                (v & 0xFFFF) as u16,
-                ((v >> 16) & 0xFFFF) as u16,
-                ((v >> 32) & 0xFFFF) as u16,
-                ((v >> 48) & 0xFFFF) as u16,
-            ];
-            let nz = parts.iter().filter(|&&p| p != 0).count() as u32;
-            nz.max(1)
-        }
+        Self::plan_mov_imm(sz, v).insn_count()
     }
 }
 
@@ -2276,73 +2285,116 @@ impl Aarch64Inst {
         }
     }
 
-    /// Materialise an immediate into a register.
+    /// Pick the shortest AArch64 immediate-materialization sequence:
+    /// `mov #0`, single `movz`, single `movn`, single `orr` bitmask immediate,
+    /// or the shorter of a `movz`+`movk` / `movn`+`movk` chain (BECORE-13).
     ///
-    /// AArch64's MOV immediate encodes only a limited set of values; anything
-    /// else is built 16 bits at a time with MOVZ followed by MOVK.
-    fn emit_mov_imm(sz: u32, v: u64, dst: &Reg, out: &mut String) {
-        if v == 0 {
-            let _ = writeln!(out, "    mov {}, #0", dst.name_for_size(sz));
-        } else if sz == 32 {
-            Self::emit_mov_imm32(v as u32, dst, out);
-        } else {
-            Self::emit_mov_imm64(v, dst, out);
+    /// Shared by [`Self::mov_imm_insn_count`] and [`Self::emit_mov_imm`] so
+    /// branch relaxation sizing and assembly emission cannot diverge.
+    fn plan_mov_imm(sz: u32, v: u64) -> MovImmPlan {
+        let is32 = sz == 32;
+        let masked = if is32 { v as u32 as u64 } else { v };
+        if masked == 0 {
+            return MovImmPlan::Zero;
         }
-    }
-
-    /// A 32-bit immediate: at most one MOVZ and one MOVK.
-    fn emit_mov_imm32(v: u32, dst: &Reg, out: &mut String) {
-        let lo = (v & 0xFFFF) as u16;
-        let hi = ((v >> 16) & 0xFFFF) as u16;
-        if hi == 0 {
-            let _ = writeln!(out, "    movz {}, #{}", dst.name_for_size(32), lo);
-        } else if lo == 0 {
-            let _ = writeln!(out, "    movz {}, #{}, lsl #16", dst.name_for_size(32), hi);
-        } else {
-            let _ = writeln!(out, "    movz {}, #{}", dst.name_for_size(32), lo);
-            let _ = writeln!(out, "    movk {}, #{}, lsl #16", dst.name_for_size(32), hi);
-        }
-    }
-
-    /// A 64-bit immediate: a MOVZ for the first non-zero halfword, then a MOVK
-    /// for each remaining one.
-    fn emit_mov_imm64(v: u64, dst: &Reg, out: &mut String) {
+        let halfwords = if is32 { 2 } else { 4 };
         let parts = [
-            (v & 0xFFFF) as u16,
-            ((v >> 16) & 0xFFFF) as u16,
-            ((v >> 32) & 0xFFFF) as u16,
-            ((v >> 48) & 0xFFFF) as u16,
+            (masked & 0xFFFF) as u16,
+            ((masked >> 16) & 0xFFFF) as u16,
+            ((masked >> 32) & 0xFFFF) as u16,
+            ((masked >> 48) & 0xFFFF) as u16,
         ];
-        let mut first = true;
-        for (i, &part) in parts.iter().enumerate() {
-            if part != 0 || (first && i == 3) {
-                let shift = i * 16;
-                if first {
-                    if shift == 0 {
-                        let _ = writeln!(out, "    movz {}, #{}", dst.name_for_size(64), part);
-                    } else {
-                        let _ = writeln!(
-                            out,
-                            "    movz {}, #{}, lsl #{}",
-                            dst.name_for_size(64),
-                            part,
-                            shift
-                        );
-                    }
-                    first = false;
+        let active = &parts[..halfwords];
+        let non_zero = active.iter().filter(|&&p| p != 0).count();
+        let non_ones = active.iter().filter(|&&p| p != 0xFFFF).count();
+
+        // 1. Single `movz` (one non-zero 16-bit chunk).
+        if non_zero == 1 {
+            let idx = active.iter().position(|&p| p != 0).unwrap();
+            return MovImmPlan::MovZ(active[idx], (idx * 16) as u8);
+        }
+        // 2. Single `movn` (all-ones or one non-0xFFFF 16-bit chunk, e.g. -1, -4096).
+        if non_ones == 0 {
+            return MovImmPlan::MovN(0, 0);
+        }
+        if non_ones == 1 {
+            let idx = active.iter().position(|&p| p != 0xFFFF).unwrap();
+            return MovImmPlan::MovN(!active[idx], (idx * 16) as u8);
+        }
+        // 3. Single `orr dst, xzr/wzr, #imm` bitmask immediate.
+        let width = if is32 { 32 } else { 64 };
+        if super::legalize::is_logical_immediate(masked, width) {
+            return MovImmPlan::Bitmask(masked);
+        }
+        // 4. Shortest multi-instruction chain: `movn`+`movk` if fewer non-0xFFFF
+        // halfwords than non-zero halfwords, otherwise `movz`+`movk`.
+        let use_movn = non_ones < non_zero;
+        let skip = if use_movn { 0xFFFF } else { 0x0000 };
+        let mut first: Option<(u16, u8)> = None;
+        let mut movks = [(0u16, 0u8); 3];
+        let mut movk_len = 0usize;
+        for (i, &part) in active.iter().enumerate() {
+            if part != skip {
+                let shift = (i * 16) as u8;
+                if first.is_none() {
+                    let imm = if use_movn { !part } else { part };
+                    first = Some((imm, shift));
                 } else {
-                    let _ = writeln!(
-                        out,
-                        "    movk {}, #{}, lsl #{}",
-                        dst.name_for_size(64),
-                        part,
-                        shift
-                    );
+                    movks[movk_len] = (part, shift);
+                    movk_len += 1;
                 }
             }
         }
-        if first {
-            let _ = writeln!(out, "    movz {}, #0", dst.name_for_size(64));
+        let (first_imm, first_shift) = first.unwrap_or((0, 0));
+        MovImmPlan::Chain {
+            use_movn,
+            first_imm,
+            first_shift,
+            movks,
+            movk_len,
+        }
+    }
+
+    /// Materialise an immediate into a register using [`Self::plan_mov_imm`].
+    fn emit_mov_imm(sz: u32, v: u64, dst: &Reg, out: &mut String) {
+        let reg = dst.name_for_size(sz);
+        match Self::plan_mov_imm(sz, v) {
+            MovImmPlan::Zero => {
+                let _ = writeln!(out, "    mov {reg}, #0");
+            }
+            MovImmPlan::MovZ(imm, 0) => {
+                let _ = writeln!(out, "    movz {reg}, #{imm}");
+            }
+            MovImmPlan::MovZ(imm, shift) => {
+                let _ = writeln!(out, "    movz {reg}, #{imm}, lsl #{shift}");
+            }
+            MovImmPlan::MovN(imm, 0) => {
+                let _ = writeln!(out, "    movn {reg}, #{imm}");
+            }
+            MovImmPlan::MovN(imm, shift) => {
+                let _ = writeln!(out, "    movn {reg}, #{imm}, lsl #{shift}");
+            }
+            MovImmPlan::Bitmask(imm) => {
+                let zero_reg = if sz == 32 { "wzr" } else { "xzr" };
+                let _ = writeln!(out, "    orr {reg}, {zero_reg}, #{imm:#x}");
+            }
+            MovImmPlan::Chain {
+                use_movn,
+                first_imm,
+                first_shift,
+                movks,
+                movk_len,
+            } => {
+                let mnem = if use_movn { "movn" } else { "movz" };
+                if first_shift == 0 {
+                    let _ = writeln!(out, "    {mnem} {reg}, #{first_imm}");
+                } else {
+                    let _ = writeln!(out, "    {mnem} {reg}, #{first_imm}, lsl #{first_shift}");
+                }
+                for &(imm, shift) in &movks[..movk_len] {
+                    let _ = writeln!(out, "    movk {reg}, #{imm}, lsl #{shift}");
+                }
+            }
         }
     }
 
@@ -2849,6 +2901,32 @@ mod tests {
         };
         inst.emit(&target, &mut out);
         assert_eq!(out.trim(), "movz w0, #42");
+
+        // BECORE-13: negative constants use `movn` (1 insn) and logical
+        // bitmask immediates use `orr` (1 insn), matching `encoded_len`.
+        for (size, imm, expected) in [
+            (OperandSize::B64, -1i64, "movn x0, #0"),
+            (OperandSize::B32, -1i64, "movn w0, #0"),
+            (OperandSize::B64, -4096i64, "movn x0, #4095"),
+            (
+                OperandSize::B64,
+                0x5555_5555_5555_5555u64 as i64,
+                "orr x0, xzr, #0x5555555555555555",
+            ),
+        ] {
+            let mut s = String::new();
+            let insn = Aarch64Inst::Mov {
+                size,
+                src: GpOperand::Imm(imm),
+                dst: Reg::X0,
+            };
+            insn.emit(&target, &mut s);
+            assert_eq!(s.trim(), expected);
+            assert_eq!(
+                insn.encoded_len(&target),
+                crate::arch::lir::EncodedLen::Exact(4)
+            );
+        }
     }
 
     #[test]

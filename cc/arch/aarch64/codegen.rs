@@ -256,16 +256,14 @@ impl Aarch64CodeGen {
     /// offset or immediate no encoding can hold is expanded here, once, rather
     /// than by each site that builds one.
     pub(super) fn push_lir(&mut self, inst: Aarch64Inst) {
-        let mut out = Vec::with_capacity(1);
-        if let Err(super::legalize::Unencodable(what)) = super::legalize::legalize(inst, &mut out) {
+        if let Err(super::legalize::Unencodable(what)) =
+            super::legalize::legalize(inst, &mut self.base.lir_buffer)
+        {
             crate::diag::error_args(
                 self.base.func_pos,
                 "internal error: c17 built {0}, which no aarch64 instruction encodes",
                 &[what],
             );
-        }
-        for inst in out {
-            self.base.push_lir(inst);
         }
     }
 

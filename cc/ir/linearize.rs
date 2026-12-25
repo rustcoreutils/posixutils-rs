@@ -678,6 +678,19 @@ pub(crate) struct PendingGotoVla {
     pub(crate) marks: Vec<PseudoId>,
 }
 
+/// One lexical local-variable scope on [`Linearizer::local_scope_stack`].
+pub(crate) struct LocalScope {
+    /// `(sym, previous_value)` pairs for restoring shadowed bindings on pop.
+    pub(crate) entries: Vec<(SymbolId, Option<LocalVarInfo>)>,
+    /// Frame locals (`Sym` pseudos) declared in this scope, for `LifetimeEnd`
+    /// emission on fall-through, `break`, and `continue` exits.
+    pub(crate) frame_locals: Vec<PseudoId>,
+    /// `break_targets.len()` when this scope was entered.
+    pub(crate) break_depth: usize,
+    /// `continue_targets.len()` when this scope was entered.
+    pub(crate) continue_depth: usize,
+}
+
 /// Linearizer context for converting AST to IR
 pub struct Linearizer<'a> {
     /// The module being built
@@ -869,9 +882,11 @@ pub struct Linearizer<'a> {
     pub(crate) file_scope_statics: std::collections::HashSet<String>,
     /// Calling convention of the current function being linearized
     pub(crate) current_calling_conv: CallingConv,
-    /// Scope stack for locals: each entry records (sym, previous_value) pairs
-    /// for undoing inserts when a scope exits.
-    pub(crate) local_scope_stack: Vec<Vec<(SymbolId, Option<LocalVarInfo>)>>,
+    /// Scope stack for locals: each entry records shadowed bindings, frame
+    /// locals declared in the scope, and loop/switch nesting depths so
+    /// `LifetimeEnd` markers can be emitted on fall-through, `break`, and
+    /// `continue` exits.
+    pub(crate) local_scope_stack: Vec<LocalScope>,
     /// `__attribute__((alias))` declarations seen so far. Resolved once the
     /// whole unit has been read, because the target may be defined after the
     /// alias that names it.
@@ -1015,7 +1030,12 @@ impl<'a> Linearizer<'a> {
     /// [`Scope`] remembers the mark depth so `pop_scope` releases whatever
     /// the scope allocated. See [`Scope`] for why the two are one operation.
     pub(crate) fn push_scope(&mut self) -> Scope {
-        self.local_scope_stack.push(Vec::new());
+        self.local_scope_stack.push(LocalScope {
+            entries: Vec::new(),
+            frame_locals: Vec::new(),
+            break_depth: self.break_targets.len(),
+            continue_depth: self.continue_targets.len(),
+        });
         Scope {
             vla_entry: self.vla_marks.len(),
             cleanup_entry: self.cleanups.len(),
@@ -1035,8 +1055,8 @@ impl<'a> Linearizer<'a> {
         self.close_cleanup_scope(&scope);
         self.close_vla_scope(&scope);
         self.end_lifetimes();
-        if let Some(entries) = self.local_scope_stack.pop() {
-            for (sym, prev) in entries.into_iter().rev() {
+        if let Some(local_scope) = self.local_scope_stack.pop() {
+            for (sym, prev) in local_scope.entries.into_iter().rev() {
                 match prev {
                     Some(info) => {
                         self.locals.insert(sym, info);
@@ -1049,31 +1069,17 @@ impl<'a> Linearizer<'a> {
         }
     }
 
-    /// Mark the end of the lifetime of every local the innermost scope
-    /// declared, on the path that falls out of it.
-    ///
-    /// Only that path: a `break`, `goto` or `return` that leaves the scope
-    /// has terminated its block, and an object whose end is not marked on
-    /// some path just stays live longer there. That is the safe direction --
-    /// the allocator may then share its slot less, never more.
-    ///
-    /// Not for the function's own scope, the outermost: what it declares
-    /// lives until a return, and it is closed only after SSA has run.
-    fn end_lifetimes(&mut self) {
-        if self.local_scope_stack.len() < 2 || self.is_terminated() || self.current_bb.is_none() {
+    /// Emit `LifetimeEnd` markers for any frame locals in `pseudos` that have
+    /// stack storage in the current function.
+    fn emit_lifetime_ends(&mut self, pseudos: Vec<PseudoId>) {
+        if self.is_terminated() || self.current_bb.is_none() {
             return;
         }
-        let Some(entries) = self.local_scope_stack.last() else {
-            return;
-        };
-        // A block-scope `static` or `extern` is in scope here too, and names
-        // a global: only a frame slot has a lifetime to end.
         let Some(func) = self.current_func.as_ref() else {
             return;
         };
-        let ending: Vec<PseudoId> = entries
-            .iter()
-            .filter_map(|(sym, _)| self.locals.get(sym)?.frame_sym())
+        let ending: Vec<PseudoId> = pseudos
+            .into_iter()
             .filter(|&p| func.local_of(p).is_some())
             .collect();
         for local in ending {
@@ -1081,11 +1087,68 @@ impl<'a> Linearizer<'a> {
         }
     }
 
+    /// Mark the end of the lifetime of every local the innermost scope
+    /// declared, on the path that falls out of it.
+    ///
+    /// Not for the function's own scope, the outermost: what it declares
+    /// lives until a return, and it is closed only after SSA has run.
+    fn end_lifetimes(&mut self) {
+        if self.local_scope_stack.len() < 2 || self.is_terminated() || self.current_bb.is_none() {
+            return;
+        }
+        let Some(scope) = self.local_scope_stack.last() else {
+            return;
+        };
+        let pseudos = scope.frame_locals.clone();
+        self.emit_lifetime_ends(pseudos);
+    }
+
+    /// Mark the end of lifetimes of all block scopes being exited by `break`
+    /// (every non-function scope entered at or inside the innermost `break`
+    /// construct, e.g. `switch` cases and loop bodies).
+    pub(crate) fn end_lifetimes_for_break(&mut self) {
+        if self.local_scope_stack.len() < 2 || self.is_terminated() || self.current_bb.is_none() {
+            return;
+        }
+        let target_depth = self.break_targets.len();
+        let mut pseudos = Vec::new();
+        for scope in self.local_scope_stack[1..].iter().rev() {
+            if scope.break_depth < target_depth {
+                break;
+            }
+            pseudos.extend(scope.frame_locals.iter().copied().rev());
+        }
+        self.emit_lifetime_ends(pseudos);
+    }
+
+    /// Mark the end of lifetimes of all block scopes being exited by `continue`
+    /// (every non-function scope entered at or inside the innermost loop body,
+    /// including any nested `switch` scopes, while keeping `for`-init locals
+    /// live for the step expression).
+    pub(crate) fn end_lifetimes_for_continue(&mut self) {
+        if self.local_scope_stack.len() < 2 || self.is_terminated() || self.current_bb.is_none() {
+            return;
+        }
+        let target_depth = self.continue_targets.len();
+        let mut pseudos = Vec::new();
+        for scope in self.local_scope_stack[1..].iter().rev() {
+            if scope.continue_depth < target_depth {
+                break;
+            }
+            pseudos.extend(scope.frame_locals.iter().copied().rev());
+        }
+        self.emit_lifetime_ends(pseudos);
+    }
+
     /// Insert a local variable, recording the previous value for scope restoration.
     pub(crate) fn insert_local(&mut self, sym: SymbolId, info: LocalVarInfo) {
+        let frame_sym = info.frame_sym();
         let prev = self.locals.insert(sym, info);
         if let Some(scope) = self.local_scope_stack.last_mut() {
-            scope.push((sym, prev));
+            scope.entries.push((sym, prev));
+            if let Some(p) = frame_sym {
+                scope.frame_locals.push(p);
+            }
         }
     }
 

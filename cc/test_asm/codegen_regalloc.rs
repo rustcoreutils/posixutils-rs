@@ -271,3 +271,45 @@ fn a_value_in_rdx_survives_a_plain_multiply_in_place() {
         }
     }
 }
+
+/// Under GP register pressure from cold values live across a hot loop, the
+/// loop-depth weighted eviction pass (RA-6) must keep the hot loop variables
+/// in registers and spill cold values instead.
+#[test]
+fn hot_loop_variable_beats_cold_values_under_pressure() {
+    let src = "\
+long hot_loop(const long *p, long n, const long *cold) {
+    long c0 = cold[0], c1 = cold[1], c2 = cold[2], c3 = cold[3];
+    long c4 = cold[4], c5 = cold[5], c6 = cold[6], c7 = cold[7];
+    long s = 0;
+    for (long i = 0; i < n; i++) {
+        s += p[i] ^ i;
+    }
+    return s + c0 + c1 + c2 + c3 + c4 + c5 + c6 + c7;
+}
+";
+    let asm = asm_for_with("hot_loop_pressure", X86_64_LINUX, src, &["-O2"]);
+    let body = body_of(&asm, "hot_loop");
+    // Locate the loop body block: the block containing `xorq` (`p[i] ^ i`).
+    let mut in_loop_block = false;
+    let mut loop_lines = Vec::new();
+    for line in body.lines().map(str::trim) {
+        if line.ends_with(':') {
+            if in_loop_block {
+                break;
+            }
+            loop_lines.clear();
+            continue;
+        }
+        loop_lines.push(line);
+        if line.starts_with("xor") {
+            in_loop_block = true;
+        }
+    }
+    assert!(in_loop_block, "could not locate xor loop block in:\n{body}");
+    let spills: Vec<&&str> = loop_lines.iter().filter(|l| l.contains("(%rbp)")).collect();
+    assert!(
+        spills.is_empty(),
+        "hot loop body should not spill loop variables to frame: {spills:?}\nfull body:\n{body}"
+    );
+}

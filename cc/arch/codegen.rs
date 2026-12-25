@@ -1441,10 +1441,29 @@ impl<I: LirInst + EmitAsm> CodeGenBase<I> {
                 total_size,
                 elements,
             } => {
-                // Emit array elements with gaps filled by zeros
+                // Emit array elements with gaps filled by zeros. For 1-byte
+                // integer arrays (BECORE-14), coalesce contiguous scalar bytes
+                // into `Directive::Bytes` instead of one LIR enum per byte.
                 let mut current_offset = ByteSize::ZERO;
+                let mut byte_run: Vec<u8> = Vec::new();
+                let flush_bytes = |this: &mut Self, run: &mut Vec<u8>| {
+                    if !run.is_empty() {
+                        this.push_directive(Directive::Bytes(std::mem::take(run)));
+                    }
+                };
 
                 for (offset, elem_init) in elements {
+                    if *elem_size == ByteSize::new(1)
+                        && *offset == current_offset
+                        && matches!(elem_init, Initializer::Int(_))
+                    {
+                        if let Initializer::Int(val) = elem_init {
+                            byte_run.push(*val as u8);
+                            current_offset = offset.offset_by(ByteSize::new(1));
+                            continue;
+                        }
+                    }
+                    flush_bytes(self, &mut byte_run);
                     // Zero-fill gap before this element
                     self.emit_zero_gap(current_offset, *offset);
 
@@ -1453,6 +1472,7 @@ impl<I: LirInst + EmitAsm> CodeGenBase<I> {
                     current_offset =
                         offset.offset_by(emitted_initializer_bytes(elem_init, *elem_size));
                 }
+                flush_bytes(self, &mut byte_run);
 
                 // Zero-fill remaining space
                 self.emit_zero_gap(current_offset, *total_size);

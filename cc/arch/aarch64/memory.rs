@@ -944,7 +944,7 @@ impl Aarch64CodeGen {
         let is_fp_copy =
             matches!(&src_loc, Loc::VReg(_) | Loc::FImm(..)) || matches!(&dst_loc, Loc::VReg(_));
 
-        // M9a — identity-Copy elision (aarch64 mirror of x86_64
+        // Identity-Copy elision (aarch64 mirror of x86_64
         // path). Same gating: same location, no narrow-type
         // extension, not FP. See x86_64::emit_copy_with_type for
         // the full rationale.

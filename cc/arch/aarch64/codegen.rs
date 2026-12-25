@@ -92,7 +92,7 @@ pub struct Aarch64CodeGen {
     pub(super) sym_slots: HashMap<PseudoId, crate::arch::codegen::SymSlot>,
     /// Which register this function's locals are addressed through
     pub(super) frame_base: FrameBase,
-    /// Allocatable GP registers free at each `Opcode::Asm` instruction (A64-8).
+    /// Allocatable GP registers free at each `Opcode::Asm` instruction.
     pub(super) asm_free_regs: HashMap<usize, Vec<Reg>>,
     /// Index of the current IR instruction within the function.
     pub(super) insn_pos: usize,

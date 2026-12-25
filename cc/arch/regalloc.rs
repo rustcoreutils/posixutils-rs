@@ -414,14 +414,14 @@ impl Crossing {
     /// Every pseudo the instruction touches, once each, with whether it is
     /// live across it.
     pub fn touching(&self) -> impl Iterator<Item = (PseudoId, bool)> + '_ {
-        let mut seen: std::collections::BTreeSet<PseudoId> = self.across.iter().copied().collect();
-        let rest: Vec<PseudoId> = self
-            .uses
-            .iter()
-            .chain(&self.defs)
-            .copied()
-            .filter(|&p| seen.insert(p))
-            .collect();
+        // `uses` and `defs` are small (typically 1-4 elements), so linear
+        // dedup against `across` avoids a per-call `BTreeSet` allocation.
+        let mut rest: Vec<PseudoId> = Vec::with_capacity(self.uses.len() + self.defs.len());
+        for &p in self.uses.iter().chain(&self.defs) {
+            if !self.across.contains(&p) && !rest.contains(&p) {
+                rest.push(p);
+            }
+        }
         self.across
             .iter()
             .map(|&p| (p, true))
@@ -460,33 +460,134 @@ pub fn crossings(
     live_out: &[HashSet<PseudoId>],
     positions: &std::collections::BTreeSet<usize>,
 ) -> HashMap<usize, Crossing> {
-    let tracked = |p: PseudoId| {
-        !func.get_pseudo(p).is_some_and(|ps| {
-            matches!(
-                ps.kind,
-                PseudoKind::Val(_) | PseudoKind::FVal(_) | PseudoKind::Sym(_)
-            )
-        })
-    };
-    let mut out = HashMap::with_capacity(positions.len());
-    walk_live_after(func, live_out, tracked, |pos, insn, du, live| {
-        if positions.contains(&pos) {
-            out.insert(
-                pos,
-                Crossing {
-                    across: live
-                        .iter()
-                        .copied()
-                        .filter(|p| !du.defs.contains(p))
-                        .collect(),
-                    uses: du.uses.clone(),
-                    defs: du.defs.clone(),
-                    is_asm: insn.op == Opcode::Asm,
-                },
-            );
+    crossings_and_touched(func, live_out, positions, &[]).0
+}
+
+/// Like [`crossings`], plus a bitset-accelerated union of every tracked pseudo
+/// touched (live across, read, or defined) by any instruction whose flat
+/// position has `touched_pos[pos] == true` — avoiding per-instruction
+/// `Crossing` allocations for ubiquitous scratch-clobbering instructions.
+pub fn crossings_and_touched(
+    func: &Function,
+    live_out: &[HashSet<PseudoId>],
+    positions: &std::collections::BTreeSet<usize>,
+    touched_pos: &[bool],
+) -> (HashMap<usize, Crossing>, HashSet<PseudoId>) {
+    // Include every pseudo id (including temporaries created by `alloc_pseudo`
+    // without a `func.pseudos` entry), excluding only constants and symbols.
+    let mut max_id = func.next_pseudo as usize;
+    for set in live_out {
+        for &p in set {
+            max_id = max_id.max(p.0 as usize + 1);
         }
-    });
-    out
+    }
+    for block in &func.blocks {
+        for insn in &block.insns {
+            DefsUses::visit(insn, |p, _| {
+                max_id = max_id.max(p.0 as usize + 1);
+            });
+        }
+    }
+    let mut is_tracked = vec![true; max_id];
+    for ps in &func.pseudos {
+        if matches!(
+            ps.kind,
+            PseudoKind::Val(_) | PseudoKind::FVal(_) | PseudoKind::Sym(_)
+        ) && (ps.id.0 as usize) < max_id
+        {
+            is_tracked[ps.id.0 as usize] = false;
+        }
+    }
+
+    let words = max_id.div_ceil(64);
+    let mut live_bits = vec![0u64; words];
+    let mut touched_bits = vec![0u64; words];
+    let has_touched = !touched_pos.is_empty();
+
+    let mut out = HashMap::with_capacity(positions.len());
+    let mut start = 0usize;
+    let mut defs_buf: Vec<PseudoId> = Vec::with_capacity(4);
+    let mut uses_buf: Vec<PseudoId> = Vec::with_capacity(8);
+    for (bidx, block) in func.blocks.iter().enumerate() {
+        live_bits.fill(0);
+        for &p in &live_out[bidx] {
+            let idx = p.0 as usize;
+            if is_tracked[idx] {
+                live_bits[idx >> 6] |= 1u64 << (idx & 63);
+            }
+        }
+        for (i, insn) in block.insns.iter().enumerate().rev() {
+            let pos = start + i;
+            defs_buf.clear();
+            uses_buf.clear();
+            DefsUses::visit(insn, |p, is_def| {
+                if is_tracked[p.0 as usize] {
+                    if is_def {
+                        defs_buf.push(p);
+                    } else {
+                        uses_buf.push(p);
+                    }
+                }
+            });
+
+            if has_touched && touched_pos.get(pos).copied().unwrap_or(false) {
+                for w in 0..words {
+                    touched_bits[w] |= live_bits[w];
+                }
+                for &p in defs_buf.iter().chain(&uses_buf) {
+                    let idx = p.0 as usize;
+                    touched_bits[idx >> 6] |= 1u64 << (idx & 63);
+                }
+            }
+
+            if positions.contains(&pos) {
+                let mut across = Vec::new();
+                for (w, &word_val) in live_bits.iter().enumerate() {
+                    let mut m = word_val;
+                    while m != 0 {
+                        let bit = m.trailing_zeros() as usize;
+                        m &= m - 1;
+                        let p = PseudoId(((w << 6) | bit) as u32);
+                        if !defs_buf.contains(&p) {
+                            across.push(p);
+                        }
+                    }
+                }
+                out.insert(
+                    pos,
+                    Crossing {
+                        across,
+                        uses: uses_buf.clone(),
+                        defs: defs_buf.clone(),
+                        is_asm: insn.op == Opcode::Asm,
+                    },
+                );
+            }
+
+            for &d in &defs_buf {
+                let idx = d.0 as usize;
+                live_bits[idx >> 6] &= !(1u64 << (idx & 63));
+            }
+            for &u in &uses_buf {
+                let idx = u.0 as usize;
+                live_bits[idx >> 6] |= 1u64 << (idx & 63);
+            }
+        }
+        start += block.insns.len();
+    }
+
+    let mut touched = HashSet::new();
+    if has_touched {
+        for (w, &word_val) in touched_bits.iter().enumerate() {
+            let mut m = word_val;
+            while m != 0 {
+                let bit = m.trailing_zeros() as usize;
+                m &= m - 1;
+                touched.insert(PseudoId(((w << 6) | bit) as u32));
+            }
+        }
+    }
+    (out, touched)
 }
 
 /// Result of liveness analysis: intervals, constraint points, and per-block liveness sets.
@@ -595,44 +696,14 @@ where
 
     for (idx, block) in func.blocks.iter().enumerate() {
         for (ipos, insn) in (block_start_pos[idx]..).zip(block.insns.iter()) {
-            for &src in &insn.src {
-                first_pos_map[idx].entry(src).or_insert(ipos);
-                last_pos_map[idx].insert(src, ipos);
-            }
-            if let Some(indirect) = insn.extra().indirect_target {
-                first_pos_map[idx].entry(indirect).or_insert(ipos);
-                last_pos_map[idx].insert(indirect, ipos);
-            }
-            if insn.op == Opcode::Asm {
-                if let Some(asm) = &insn.extra().asm_data {
-                    for input in &asm.inputs {
-                        let p = input.pseudo;
-                        first_pos_map[idx].entry(p).or_insert(ipos);
-                        last_pos_map[idx].insert(p, ipos);
-                    }
-                    for output in &asm.outputs {
-                        let p = output.pseudo;
-                        // A *memory* output reads its pseudo: the pseudo holds
-                        // the address the assembly writes through, so it is a
-                        // use like any input. Recording it as a def made the
-                        // address computation look dead on entry and let the
-                        // allocator hand the register to another operand of the
-                        // same asm.
-                        if !output.is_memory() {
-                            def_blocks.entry(p).or_default().insert(idx);
-                            defined_in[idx].insert(p);
-                        }
-                        first_pos_map[idx].entry(p).or_insert(ipos);
-                        last_pos_map[idx].insert(p, ipos);
-                    }
+            DefsUses::visit(insn, |p, is_def| {
+                if is_def {
+                    def_blocks.entry(p).or_default().insert(idx);
+                    defined_in[idx].insert(p);
                 }
-            }
-            if let Some(target) = insn.target {
-                def_blocks.entry(target).or_default().insert(idx);
-                defined_in[idx].insert(target);
-                first_pos_map[idx].entry(target).or_insert(ipos);
-                last_pos_map[idx].insert(target, ipos);
-            }
+                first_pos_map[idx].entry(p).or_insert(ipos);
+                last_pos_map[idx].insert(p, ipos);
+            });
         }
     }
 
@@ -742,50 +813,18 @@ where
         defined_so_far.extend(declared_in[idx].iter().copied());
 
         for insn in &block.insns {
-            for &src in &insn.src {
-                if !defined_so_far.contains(&src) {
-                    propagate_use(idx, src, &mut live_in, &mut live_out, &mut worklist);
+            // Visit uses first, then record defs (a pseudo read and redefined
+            // by the same instruction still reads the incoming value).
+            DefsUses::visit(insn, |u, is_def| {
+                if !is_def && !defined_so_far.contains(&u) {
+                    propagate_use(idx, u, &mut live_in, &mut live_out, &mut worklist);
                 }
-            }
-            if let Some(indirect) = insn.extra().indirect_target {
-                if !defined_so_far.contains(&indirect) {
-                    propagate_use(idx, indirect, &mut live_in, &mut live_out, &mut worklist);
+            });
+            DefsUses::visit(insn, |d, is_def| {
+                if is_def {
+                    defined_so_far.insert(d);
                 }
-            }
-            if insn.op == Opcode::Asm {
-                if let Some(asm) = &insn.extra().asm_data {
-                    for input in &asm.inputs {
-                        if !defined_so_far.contains(&input.pseudo) {
-                            propagate_use(
-                                idx,
-                                input.pseudo,
-                                &mut live_in,
-                                &mut live_out,
-                                &mut worklist,
-                            );
-                        }
-                    }
-                    for output in &asm.outputs {
-                        // See above: a memory output is a use of the address.
-                        if output.is_memory() {
-                            if !defined_so_far.contains(&output.pseudo) {
-                                propagate_use(
-                                    idx,
-                                    output.pseudo,
-                                    &mut live_in,
-                                    &mut live_out,
-                                    &mut worklist,
-                                );
-                            }
-                        } else {
-                            defined_so_far.insert(output.pseudo);
-                        }
-                    }
-                }
-            }
-            if let Some(target) = insn.target {
-                defined_so_far.insert(target);
-            }
+            });
         }
     }
 
@@ -1503,27 +1542,133 @@ pub fn gp_args_overwritten<R: Copy>(
 // hash-ordered container would make register assignment differ between
 // runs of the same compiler on the same input.
 
-/// Per-pseudo set of interfering pseudos for one register bank.
+/// Dense interference graph for one register bank.
+///
+/// Vertices are indexed densely `0..n` with a flat bitset adjacency matrix
+/// (`adj_bits`) for O(1) edge tests and word-parallel insertion from live
+/// bitsets, paired with compact `Vec<u32>` neighbor lists for fast iteration.
+/// Output order is completely deterministic (sorted `PseudoId` vertices).
 #[derive(Debug, Default)]
 pub struct InterferenceGraph {
-    /// Adjacency map. `edges[p]` is the set of pseudos that interfere
-    /// with `p` and belong to the same register bank.
-    pub edges: BTreeMap<PseudoId, std::collections::BTreeSet<PseudoId>>,
-    /// All vertices, including isolated ones (no edges).
-    pub vertices: std::collections::BTreeSet<PseudoId>,
+    vertices: Vec<PseudoId>,
+    index: HashMap<PseudoId, u32>,
+    adj_bits: Vec<u64>,
+    words_per_row: usize,
+    adj_list: Vec<Vec<u32>>,
 }
 
 impl InterferenceGraph {
     pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Pre-size the graph for a known sorted vertex set with a single bitset
+    /// allocation.
+    pub fn from_vertices(candidates: &std::collections::BTreeSet<PseudoId>) -> Self {
+        let vertices: Vec<PseudoId> = candidates.iter().copied().collect();
+        let n = vertices.len();
+        let mut index = HashMap::with_capacity(n);
+        for (i, &p) in vertices.iter().enumerate() {
+            index.insert(p, i as u32);
+        }
+        let words_per_row = n.div_ceil(64);
         Self {
-            edges: BTreeMap::new(),
-            vertices: std::collections::BTreeSet::new(),
+            vertices,
+            index,
+            adj_bits: vec![0u64; n * words_per_row],
+            words_per_row,
+            adj_list: vec![Vec::new(); n],
         }
     }
 
+    pub fn len(&self) -> usize {
+        self.vertices.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.vertices.is_empty()
+    }
+
+    pub fn index_of(&self, p: PseudoId) -> Option<usize> {
+        self.index.get(&p).map(|&i| i as usize)
+    }
+
+    pub fn vertex(&self, idx: usize) -> PseudoId {
+        self.vertices[idx]
+    }
+
+    pub fn neighbor_indices(&self, idx: usize) -> &[u32] {
+        &self.adj_list[idx]
+    }
+
     pub fn add_vertex(&mut self, p: PseudoId) {
-        self.vertices.insert(p);
-        self.edges.entry(p).or_default();
+        if self.index.contains_key(&p) {
+            return;
+        }
+        let new_idx = self.vertices.len();
+        self.vertices.push(p);
+        self.index.insert(p, new_idx as u32);
+        self.adj_list.push(Vec::new());
+        let new_words = self.vertices.len().div_ceil(64);
+        if new_words > self.words_per_row {
+            let old_words = self.words_per_row;
+            let mut new_bits = vec![0u64; self.vertices.len() * new_words];
+            for r in 0..new_idx {
+                new_bits[r * new_words..r * new_words + old_words]
+                    .copy_from_slice(&self.adj_bits[r * old_words..(r + 1) * old_words]);
+            }
+            self.adj_bits = new_bits;
+            self.words_per_row = new_words;
+        } else {
+            self.adj_bits
+                .resize(self.vertices.len() * self.words_per_row, 0);
+        }
+    }
+
+    #[inline]
+    pub fn add_edge_idx(&mut self, a: usize, b: usize) {
+        if a == b {
+            return;
+        }
+        let w = self.words_per_row;
+        let bit_b = 1u64 << (b & 63);
+        let slot_ab = a * w + (b >> 6);
+        if (self.adj_bits[slot_ab] & bit_b) != 0 {
+            return;
+        }
+        self.adj_bits[slot_ab] |= bit_b;
+        self.adj_bits[b * w + (a >> 6)] |= 1u64 << (a & 63);
+        self.adj_list[a].push(b as u32);
+        self.adj_list[b].push(a as u32);
+    }
+
+    /// Add edges between vertex `d` and every set bit in `live_bits` (skipping
+    /// self-edges and already-present edges 64 vertices at a time).
+    #[inline]
+    pub fn add_edges_from_bitset(&mut self, d: usize, live_bits: &[u64]) {
+        let w = self.words_per_row;
+        let d_row = d * w;
+        let d_word = d >> 6;
+        let d_bit = 1u64 << (d & 63);
+        for word_idx in 0..w {
+            let mut missing = live_bits[word_idx] & !self.adj_bits[d_row + word_idx];
+            if word_idx == d_word {
+                missing &= !d_bit;
+            }
+            if missing == 0 {
+                continue;
+            }
+            self.adj_bits[d_row + word_idx] |= missing;
+            let base = word_idx << 6;
+            while missing != 0 {
+                let tz = missing.trailing_zeros() as usize;
+                missing &= missing - 1;
+                let l = base | tz;
+                self.adj_bits[l * w + d_word] |= d_bit;
+                self.adj_list[d].push(l as u32);
+                self.adj_list[l].push(d as u32);
+            }
+        }
     }
 
     pub fn add_edge(&mut self, a: PseudoId, b: PseudoId) {
@@ -1532,15 +1677,70 @@ impl InterferenceGraph {
         }
         self.add_vertex(a);
         self.add_vertex(b);
-        self.edges.entry(a).or_default().insert(b);
-        self.edges.entry(b).or_default().insert(a);
+        let ai = self.index[&a] as usize;
+        let bi = self.index[&b] as usize;
+        self.add_edge_idx(ai, bi);
+    }
+
+    #[inline]
+    pub fn has_edge(&self, a: PseudoId, b: PseudoId) -> bool {
+        let (Some(&ai), Some(&bi)) = (self.index.get(&a), self.index.get(&b)) else {
+            return false;
+        };
+        let (ai, bi) = (ai as usize, bi as usize);
+        (self.adj_bits[ai * self.words_per_row + (bi >> 6)] & (1u64 << (bi & 63))) != 0
     }
 
     pub fn neighbors(&self, p: PseudoId) -> impl Iterator<Item = PseudoId> + '_ {
-        self.edges
-            .get(&p)
-            .into_iter()
-            .flat_map(|s| s.iter().copied())
+        self.index.get(&p).into_iter().flat_map(move |&idx| {
+            self.adj_list[idx as usize]
+                .iter()
+                .map(|&n| self.vertices[n as usize])
+        })
+    }
+}
+
+/// Which instruction sources may share a register with the target when the
+/// source dies at the instruction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DefSrcPolicy {
+    /// Target may share with any dying source (e.g. three-operand XMM/VReg FP).
+    ShareAll,
+    /// Target may share with dying sources permitted by [`gp_def_may_share_src`].
+    GpTwoAddr,
+    /// Target never shares with any source (e.g. stack-slot coloring).
+    InterfereAll,
+}
+
+/// Whether a GP-register target of `insn` may reuse the register of source
+/// `src` when `src` dies at `insn`.
+///
+/// Shared by graph construction ([`DefSrcPolicy::GpTwoAddr`]), coalescing hint
+/// collection ([`collect_gp_coalesce_hints`]), and the allocation verifier so
+/// allocator and verifier cannot disagree.
+pub fn gp_def_may_share_src(insn: &Instruction, src: PseudoId) -> bool {
+    match insn.op {
+        Opcode::Copy
+        | Opcode::Neg
+        | Opcode::Not
+        | Opcode::Sext
+        | Opcode::Zext
+        | Opcode::Trunc
+        | Opcode::Add
+        | Opcode::Sub
+        | Opcode::Mul
+        | Opcode::And
+        | Opcode::Or
+        | Opcode::Xor
+        | Opcode::Shl
+        | Opcode::Lsr
+        | Opcode::Asr => insn.src.first() == Some(&src),
+        // Single-instruction scalar loads read `addr` once before writing `dst`;
+        // ragged/overlapped struct loads (3/5/6/7 bytes) emit two loads from `base`.
+        Opcode::Load => {
+            matches!(insn.size.get(), 8 | 16 | 32 | 64) && insn.src.first() == Some(&src)
+        }
+        _ => false,
     }
 }
 
@@ -1578,28 +1778,43 @@ impl LiveSet for std::collections::BTreeSet<PseudoId> {
 }
 
 impl DefsUses {
-    pub(crate) fn of(insn: &Instruction, tracked: impl Fn(PseudoId) -> bool) -> Self {
-        let asm = insn
-            .extra()
-            .asm_data
-            .as_deref()
-            .filter(|_| insn.op == Opcode::Asm);
-        let mut defs: Vec<PseudoId> = insn.target.into_iter().filter(|&t| tracked(t)).collect();
-        let mut uses: Vec<PseudoId> = insn.src.iter().copied().filter(|&s| tracked(s)).collect();
-        uses.extend(insn.extra().indirect_target.filter(|&p| tracked(p)));
-        if let Some(asm) = asm {
-            for output in &asm.outputs {
-                if !tracked(output.pseudo) {
-                    continue;
+    /// Zero-allocation visitor — the single source of truth for what an
+    /// instruction defines (`is_def = true`) and reads (`is_def = false`).
+    #[inline]
+    pub(crate) fn visit(insn: &Instruction, mut on_op: impl FnMut(PseudoId, bool)) {
+        if let Some(t) = insn.target {
+            on_op(t, true);
+        }
+        for &s in &insn.src {
+            on_op(s, false);
+        }
+        if let Some(indirect) = insn.extra().indirect_target {
+            on_op(indirect, false);
+        }
+        if insn.op == Opcode::Asm {
+            if let Some(asm) = insn.extra().asm_data.as_deref() {
+                for output in &asm.outputs {
+                    on_op(output.pseudo, !output.is_memory());
                 }
-                if output.is_memory() {
-                    uses.push(output.pseudo);
-                } else {
-                    defs.push(output.pseudo);
+                for input in &asm.inputs {
+                    on_op(input.pseudo, false);
                 }
             }
-            uses.extend(asm.inputs.iter().map(|i| i.pseudo).filter(|&p| tracked(p)));
         }
+    }
+
+    pub(crate) fn of(insn: &Instruction, tracked: impl Fn(PseudoId) -> bool) -> Self {
+        let mut defs = Vec::new();
+        let mut uses = Vec::new();
+        Self::visit(insn, |p, is_def| {
+            if tracked(p) {
+                if is_def {
+                    defs.push(p);
+                } else {
+                    uses.push(p);
+                }
+            }
+        });
         Self { defs, uses }
     }
 
@@ -1617,78 +1832,90 @@ impl DefsUses {
 
 /// Build the interference graph for pseudos in `candidates`.
 ///
-/// Walks each basic block backward maintaining the current live set.
-/// For each instruction, the new defs interfere with everything that
-/// is live just after the instruction (i.e. before the backward step
-/// removes them); the def-vs-live edges must be added BEFORE removing
-/// the def from `live`, or edges between same-block adjacent def/use
-/// pairs are silently dropped.
-///
-/// Additionally, each def interferes with the instruction's own
-/// sources. Some codegen lowerings (notably x86_64 `cmov` for ternary
-/// `(cond) ? a : b`) materialize the target into a register and then
-/// read source values, which would clobber a source that shares a
-/// register with the target. The def-vs-src edge enforces disjoint
-/// registers in that case at the cost of an occasional extra move
-/// when the codegen would have allowed sharing. Net effect on .text
-/// size is small; without these edges, register allocation silently
-/// corrupts cmov/conditional-store patterns.
+/// Walks each basic block backward maintaining a dense bitset of live
+/// candidate indices. For each instruction, each def interferes with every
+/// value live after the instruction, every other def of the same instruction,
+/// asm operands that must differ, and any source prohibited from sharing by
+/// `policy`.
 pub fn build_interference_graph(
     candidates: &std::collections::BTreeSet<PseudoId>,
     func: &Function,
     live_out: &[HashSet<PseudoId>],
-    add_def_src_edges: bool,
+    policy: DefSrcPolicy,
 ) -> InterferenceGraph {
-    let mut graph = InterferenceGraph::new();
-    for &c in candidates {
-        graph.add_vertex(c);
+    let mut graph = InterferenceGraph::from_vertices(candidates);
+    if graph.is_empty() {
+        return graph;
     }
-    let tracked = |p: PseudoId| candidates.contains(&p);
+    let words = graph.words_per_row;
+    let mut live_bits = vec![0u64; words];
+    let mut defs_buf: Vec<usize> = Vec::with_capacity(4);
+    let mut uses_buf: Vec<usize> = Vec::with_capacity(8);
+
     for (idx, block) in func.blocks.iter().enumerate() {
-        let mut live: std::collections::BTreeSet<PseudoId> = live_out[idx]
-            .iter()
-            .copied()
-            .filter(|&p| tracked(p))
-            .collect();
+        live_bits.fill(0);
+        for &p in &live_out[idx] {
+            if let Some(i) = graph.index_of(p) {
+                live_bits[i >> 6] |= 1u64 << (i & 63);
+            }
+        }
         for insn in block.insns.iter().rev() {
-            let du = DefsUses::of(insn, tracked);
-            // An early-clobber asm output, and a register output beside a
-            // memory output, may not share with what the statement reads;
-            // see `asm_must_differ`.
-            if let Some(asm) = insn.extra().asm_data.as_deref() {
-                if insn.op == Opcode::Asm {
+            defs_buf.clear();
+            uses_buf.clear();
+            DefsUses::visit(insn, |p, is_def| {
+                if let Some(pi) = graph.index_of(p) {
+                    if is_def {
+                        defs_buf.push(pi);
+                    } else {
+                        uses_buf.push(pi);
+                    }
+                }
+            });
+
+            if insn.op == Opcode::Asm {
+                if let Some(asm) = insn.extra().asm_data.as_deref() {
                     for (out, read) in asm_must_differ(asm) {
-                        if tracked(out) && tracked(read) {
-                            // `add_edge` ignores a self-edge: a tied input
-                            // is the output.
-                            graph.add_edge(out, read);
+                        if let (Some(oi), Some(ri)) = (graph.index_of(out), graph.index_of(read)) {
+                            graph.add_edge_idx(oi, ri);
                         }
                     }
                 }
             }
-            // Each def interferes with everything currently live AND
-            // with the instruction's other defs AND with each src
-            // (for the lowering-correctness reason described above).
-            for &d in &du.defs {
-                for &l in live.iter() {
-                    if l != d {
-                        graph.add_edge(d, l);
+
+            for &di in &defs_buf {
+                graph.add_edges_from_bitset(di, &live_bits);
+                for &d2i in &defs_buf {
+                    if di != d2i {
+                        graph.add_edge_idx(di, d2i);
                     }
                 }
-                for &d2 in &du.defs {
-                    if d != d2 {
-                        graph.add_edge(d, d2);
+                match policy {
+                    DefSrcPolicy::ShareAll => {}
+                    DefSrcPolicy::InterfereAll => {
+                        for &src in &insn.src {
+                            if let Some(si) = graph.index_of(src) {
+                                graph.add_edge_idx(di, si);
+                            }
+                        }
                     }
-                }
-                if add_def_src_edges {
-                    for &src in &insn.src {
-                        if src != d && tracked(src) {
-                            graph.add_edge(d, src);
+                    DefSrcPolicy::GpTwoAddr => {
+                        for &src in &insn.src {
+                            if !gp_def_may_share_src(insn, src) {
+                                if let Some(si) = graph.index_of(src) {
+                                    graph.add_edge_idx(di, si);
+                                }
+                            }
                         }
                     }
                 }
             }
-            du.step(&mut live);
+
+            for &di in &defs_buf {
+                live_bits[di >> 6] &= !(1u64 << (di & 63));
+            }
+            for &ui in &uses_buf {
+                live_bits[ui >> 6] |= 1u64 << (ui & 63);
+            }
         }
     }
     graph
@@ -1808,7 +2035,8 @@ pub fn color_stack_slots(
     homed: &BTreeMap<PseudoId, SlotShape>,
 ) -> StackColoring {
     let candidates: std::collections::BTreeSet<PseudoId> = homed.keys().copied().collect();
-    let mut graph = build_interference_graph(&candidates, func, live_out, true);
+    let mut graph =
+        build_interference_graph(&candidates, func, live_out, DefSrcPolicy::InterfereAll);
     args_interfere(&mut graph, func, &candidates);
     let mut exclusive: std::collections::BTreeSet<PseudoId> = std::collections::BTreeSet::new();
     if func.has_nonlocal_control() {
@@ -1905,26 +2133,41 @@ pub(crate) fn asm_must_differ(asm: &crate::ir::AsmData) -> Vec<(PseudoId, Pseudo
     pairs
 }
 
-/// Walk `func` and collect every `Opcode::Copy` instruction's `(target, src)`
-/// pair — plus tied inline-asm `(output, input)` pairs — as coalescing
-/// candidates. Skips Copies without a target or with `src.len() != 1`.
-pub fn find_copy_coalesce_candidates(func: &Function) -> Vec<(PseudoId, PseudoId)> {
-    let mut out = Vec::new();
+/// Collect register-sharing hints for GP coloring: `Copy` pairs, tied
+/// inline-asm `(output, input)` pairs, and dying `src[0]` operands of
+/// instructions permitted by [`gp_def_may_share_src`].
+///
+/// Storing both directions lets `greedy_color` reuse whichever partner was
+/// colored first whenever they do not interfere, eliminating redundant moves
+/// without a separate post-coloring pass.
+pub fn collect_gp_coalesce_hints(func: &Function) -> HashMap<PseudoId, Vec<PseudoId>> {
+    let mut hints: HashMap<PseudoId, Vec<PseudoId>> = HashMap::new();
+    let mut add = |a: PseudoId, b: PseudoId| {
+        if a == b {
+            return;
+        }
+        let ea = hints.entry(a).or_default();
+        if !ea.contains(&b) {
+            ea.push(b);
+        }
+        let eb = hints.entry(b).or_default();
+        if !eb.contains(&a) {
+            eb.push(a);
+        }
+    };
     for block in &func.blocks {
         for insn in &block.insns {
-            if insn.op == Opcode::Copy {
-                if insn.src.len() == 1 {
-                    if let (Some(target), Some(&src)) = (insn.target, insn.src.first()) {
-                        out.push((target, src));
-                    }
+            if let (Some(target), Some(&src0)) = (insn.target, insn.src.first()) {
+                if gp_def_may_share_src(insn, src0) {
+                    add(target, src0);
                 }
             } else if insn.op == Opcode::Asm {
                 if let Some(asm) = insn.extra().asm_data.as_deref() {
                     for input in &asm.inputs {
                         if let Some(idx) = input.matching_output {
                             if let Some(output) = asm.outputs.get(idx) {
-                                if !output.is_memory() && output.pseudo != input.pseudo {
-                                    out.push((output.pseudo, input.pseudo));
+                                if !output.is_memory() {
+                                    add(output.pseudo, input.pseudo);
                                 }
                             }
                         }
@@ -1933,7 +2176,7 @@ pub fn find_copy_coalesce_candidates(func: &Function) -> Vec<(PseudoId, PseudoId
             }
         }
     }
-    out
+    hints
 }
 
 /// The pseudos an inline-asm template needs in registers: register-class
@@ -2005,35 +2248,34 @@ pub fn asm_operands_first(
     first
 }
 
-/// Maximum Cardinality Search (MCS) ordering. The reverse of this
-/// ordering is a perfect elimination ordering when the graph is
-/// chordal; greedy coloring in MCS order yields an optimal coloring.
+/// Maximum Cardinality Search (MCS) ordering over dense vertex indices.
 ///
-/// Algorithm: start with all weights at 0. Repeatedly pick an
-/// unprocessed vertex with maximum weight (ties broken by smallest
-/// pseudo id for determinism), add it to the ordering, increment
-/// weight of each unprocessed neighbor.
-///
-/// The unprocessed vertices are kept ordered by `(weight, Reverse(id))`, so
-/// the pick is the last entry rather than a scan of all of them: the scan made
-/// ordering quadratic in the vertex count, minutes for a function of a few
-/// thousand branches.
+/// Repeatedly picks an unordered vertex of maximum weight (ties broken by
+/// smallest `PseudoId` for determinism), using a binary heap with lazy
+/// staleness checks instead of per-node tree allocations.
 pub fn mcs_ordering(graph: &InterferenceGraph) -> Vec<PseudoId> {
     use std::cmp::Reverse;
-    // Weight of each vertex not yet ordered; absent once it is.
-    let mut weight: HashMap<PseudoId, usize> = graph.vertices.iter().map(|&v| (v, 0)).collect();
-    let mut queue: std::collections::BTreeSet<(usize, Reverse<PseudoId>)> =
-        graph.vertices.iter().map(|&v| (0, Reverse(v))).collect();
-    let mut order: Vec<PseudoId> = Vec::with_capacity(graph.vertices.len());
-    // Max weight; among equals the greatest `Reverse`, i.e. the smallest id.
-    while let Some((_, Reverse(pick))) = queue.pop_last() {
-        weight.remove(&pick);
-        order.push(pick);
-        for n in graph.neighbors(pick) {
-            if let Some(w) = weight.get_mut(&n) {
-                queue.remove(&(*w, Reverse(n)));
-                *w += 1;
-                queue.insert((*w, Reverse(n)));
+    use std::collections::BinaryHeap;
+    let n = graph.len();
+    let mut weight = vec![0u32; n];
+    let mut ordered = vec![false; n];
+    let mut heap: BinaryHeap<(u32, Reverse<PseudoId>, u32)> = BinaryHeap::with_capacity(n * 2);
+    for i in 0..n {
+        heap.push((0, Reverse(graph.vertex(i)), i as u32));
+    }
+    let mut order = Vec::with_capacity(n);
+    while let Some((w, _, idx_u32)) = heap.pop() {
+        let idx = idx_u32 as usize;
+        if ordered[idx] || weight[idx] != w {
+            continue;
+        }
+        ordered[idx] = true;
+        order.push(graph.vertex(idx));
+        for &n_u32 in graph.neighbor_indices(idx) {
+            let ni = n_u32 as usize;
+            if !ordered[ni] {
+                weight[ni] += 1;
+                heap.push((weight[ni], Reverse(graph.vertex(ni)), n_u32));
             }
         }
     }
@@ -2046,18 +2288,33 @@ pub struct ColoringResult<R> {
     pub spilled: Vec<PseudoId>,
 }
 
+/// Optional soft move-saving preferences for [`greedy_color`].
+#[derive(Clone, Copy)]
+pub struct ColorHints<'a, R> {
+    /// Partner hints (`Copy` / dying `src[0]` / tied asm): reuse a
+    /// non-interfering partner's already-chosen register when legal.
+    pub partners: Option<&'a HashMap<PseudoId, Vec<PseudoId>>>,
+    /// Per-vertex single preferred register tried ahead of `partners` (e.g.
+    /// x86 inline-asm fixed single-register pins).
+    pub pins: Option<&'a BTreeMap<PseudoId, R>>,
+}
+
+impl<'a, R> ColorHints<'a, R> {
+    pub const fn none() -> Self {
+        Self {
+            partners: None,
+            pins: None,
+        }
+    }
+}
+
 /// Greedy color pseudos in `order` using registers from `palette`.
 ///
 /// * `pre_colored` — forced color assignments (e.g. ABI-pinned args).
-///   These are honored unchanged.
-/// * `forbidden` — per-vertex sets of colors that MUST NOT be assigned
-///   (correctness constraint, e.g. x86_64 cross-call pseudos forbidden
-///   from caller-saved, or pseudos live across `idiv` forbidden from
-///   RAX/RDX).
-/// * `preferred_palette` — biases the search order for each vertex
-///   (e.g. prefer callee-saved for in-loop pseudos). Returns the
-///   subset to try first; the full `palette` is searched as a
-///   fallback.
+/// * `forbidden` — per-vertex sets of colors that MUST NOT be assigned.
+/// * `hints` — optional pin and partner coalescing preferences.
+/// * `preferred_palette` — fallback palette order (e.g. callee-saved first for
+///   in-loop values).
 ///
 /// Vertices that cannot be colored land in `spilled`.
 pub fn greedy_color<R, PrefFn>(
@@ -2066,83 +2323,152 @@ pub fn greedy_color<R, PrefFn>(
     palette: &[R],
     pre_colored: &BTreeMap<PseudoId, R>,
     forbidden: &BTreeMap<PseudoId, std::collections::BTreeSet<R>>,
+    hints: ColorHints<'_, R>,
     preferred_palette: PrefFn,
 ) -> ColoringResult<R>
 where
     R: Copy + Eq + Ord + Hash,
     PrefFn: Fn(PseudoId) -> Option<Vec<R>>,
 {
-    let mut colors: BTreeMap<PseudoId, R> = pre_colored.clone();
-    let mut spilled: Vec<PseudoId> = Vec::new();
-    let empty: std::collections::BTreeSet<R> = std::collections::BTreeSet::new();
+    let coalesce_hints = hints.partners;
+    let pin_preference = hints.pins;
+    assert!(
+        palette.len() <= 64,
+        "register bank palette exceeds 64-bit mask capacity"
+    );
+    // Map every register (palette + any non-palette pre-colored arg regs) to a
+    // dense bit index `0..64` so neighbor conflicts and forbidden checks are
+    // single u64 bitmask operations.
+    let mut reg_to_bit: HashMap<R, u32> = HashMap::with_capacity(palette.len() + 8);
+    for (i, &r) in palette.iter().enumerate() {
+        reg_to_bit.insert(r, i as u32);
+    }
+    let mut next_extra = palette.len() as u32;
+    for &r in pre_colored.values() {
+        reg_to_bit.entry(r).or_insert_with(|| {
+            let b = next_extra;
+            next_extra += 1;
+            b
+        });
+    }
+    assert!(
+        next_extra <= 64,
+        "register bank bitmask exceeds 64 registers"
+    );
+
+    let n = graph.len();
+    let mut colors_by_idx: Vec<Option<(R, u32)>> = vec![None; n];
+    let mut forbid_mask: Vec<u64> = vec![0u64; n];
+    for (p, regs) in forbidden {
+        if let Some(vi) = graph.index_of(*p) {
+            let mut m = 0u64;
+            for r in regs {
+                if let Some(&b) = reg_to_bit.get(r) {
+                    m |= 1u64 << b;
+                }
+            }
+            forbid_mask[vi] = m;
+        }
+    }
+
     for (&v, &r) in pre_colored {
         assert!(
             !forbidden.get(&v).is_some_and(|f| f.contains(&r)),
             "internal compiler error: pre-colored vertex {v:?} cannot hold a forbidden register"
         );
+        if let Some(vi) = graph.index_of(v) {
+            colors_by_idx[vi] = Some((r, reg_to_bit[&r]));
+        }
     }
+
+    let mut spilled: Vec<PseudoId> = Vec::new();
     for &v in order {
-        if colors.contains_key(&v) {
+        let Some(vi) = graph.index_of(v) else {
+            continue;
+        };
+        if colors_by_idx[vi].is_some() {
             continue;
         }
-        let used: std::collections::BTreeSet<R> = graph
-            .neighbors(v)
-            .filter_map(|n| colors.get(&n).copied())
-            .collect();
-        let forbid = forbidden.get(&v).unwrap_or(&empty);
-        let prefer = preferred_palette(v);
-        let pick = prefer
-            .as_ref()
-            .and_then(|p| {
-                p.iter()
-                    .find(|r| !used.contains(r) && !forbid.contains(r))
-                    .copied()
-            })
-            .or_else(|| {
-                palette
-                    .iter()
-                    .find(|r| !used.contains(r) && !forbid.contains(r))
-                    .copied()
+        let mut blocked = forbid_mask[vi];
+        for &ni in graph.neighbor_indices(vi) {
+            if let Some((_, b)) = colors_by_idx[ni as usize] {
+                blocked |= 1u64 << b;
+            }
+        }
+
+        // 1. Fixed inline-asm pin preference (highest move-saving priority).
+        let mut pick: Option<(R, u32)> = pin_preference
+            .and_then(|pins| pins.get(&v).copied())
+            .and_then(|r| {
+                let &b = reg_to_bit.get(&r)?;
+                ((b as usize) < palette.len() && (blocked & (1u64 << b)) == 0).then_some((r, b))
             });
-        if let Some(r) = pick {
-            colors.insert(v, r);
+
+        // 2. Coalescing / dying-source partner preference.
+        if pick.is_none() {
+            if let Some(partners) = coalesce_hints.and_then(|h| h.get(&v)) {
+                for &partner in partners {
+                    if let Some(pi) = graph.index_of(partner) {
+                        if let Some((r, b)) = colors_by_idx[pi] {
+                            if (b as usize) < palette.len() && (blocked & (1u64 << b)) == 0 {
+                                pick = Some((r, b));
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 3. Preferred palette subset, then full palette.
+        if pick.is_none() {
+            if let Some(pref) = preferred_palette(v) {
+                for r in pref {
+                    if let Some(&b) = reg_to_bit.get(&r) {
+                        if (b as usize) < palette.len() && (blocked & (1u64 << b)) == 0 {
+                            pick = Some((r, b));
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        if pick.is_none() {
+            for (i, &r) in palette.iter().enumerate() {
+                if (blocked & (1u64 << i)) == 0 {
+                    pick = Some((r, i as u32));
+                    break;
+                }
+            }
+        }
+
+        if let Some(chosen) = pick {
+            colors_by_idx[vi] = Some(chosen);
         } else {
             spilled.push(v);
+        }
+    }
+
+    let mut colors: BTreeMap<PseudoId, R> = pre_colored.clone();
+    for (vi, slot) in colors_by_idx.into_iter().enumerate() {
+        if let Some((r, _)) = slot {
+            colors.insert(graph.vertex(vi), r);
         }
     }
     ColoringResult { colors, spilled }
 }
 
 /// For each pseudo, the sorted positions at which it is used (read).
-/// Belady eviction uses this for "next-use distance" — when register
-/// pressure forces a spill, the pseudo with the furthest next use is
-/// the cheapest to evict (reloading later costs less than reloading
-/// sooner).
 pub fn compute_use_positions(func: &Function) -> BTreeMap<PseudoId, Vec<usize>> {
     let mut uses: BTreeMap<PseudoId, Vec<usize>> = BTreeMap::new();
     let mut pos = 0usize;
     for block in &func.blocks {
         for insn in &block.insns {
-            for &src in &insn.src {
-                uses.entry(src).or_default().push(pos);
-            }
-            if let Some(indirect) = insn.extra().indirect_target {
-                uses.entry(indirect).or_default().push(pos);
-            }
-            if insn.op == Opcode::Asm {
-                if let Some(asm) = &insn.extra().asm_data {
-                    for input in &asm.inputs {
-                        uses.entry(input.pseudo).or_default().push(pos);
-                    }
-                    // A memory output's address is used here too, so the
-                    // next-use distance must count it.
-                    for output in &asm.outputs {
-                        if output.is_memory() {
-                            uses.entry(output.pseudo).or_default().push(pos);
-                        }
-                    }
+            DefsUses::visit(insn, |u, is_def| {
+                if !is_def {
+                    uses.entry(u).or_default().push(pos);
                 }
-            }
+            });
             pos += 1;
         }
     }
@@ -2641,6 +2967,31 @@ mod tests {
         assert_eq!(
             mcs_ordering(&graph),
             [PseudoId(1), PseudoId(2), PseudoId(4), PseudoId(3)]
+        );
+    }
+
+    /// RA-7: per-opcode `gp_def_may_share_src` + coalescing hints eliminate
+    /// redundant register-to-register moves on `a + b + c` and `i++` loops.
+    #[test]
+    fn test_ra7_dying_src_and_copy_coalescing() {
+        let src = "int sum3(int a, int b, int c) { return a + b + c; }\n\
+                   int inc_loop(int n) { int s = 0; for (int i = 0; i < n; i++) s += i; return s; }\n";
+        let asm = crate::test_compile::asm_for(
+            "ra7_coalesce.c",
+            src,
+            &["--target=x86_64-linux-gnu", "-O2"],
+        );
+        let start = asm.find("\nsum3:\n").expect("sum3");
+        let end = asm[start..].find("\n.size sum3,").expect("sum3 size");
+        let sum3 = &asm[start..start + end];
+        // `a + b + c` must not ping-pong through extra movl temporaries between adds.
+        let movl_count = sum3
+            .lines()
+            .filter(|l| l.trim_start().starts_with("movl "))
+            .count();
+        assert!(
+            movl_count <= 2,
+            "sum3 should coalesce dying-source adds without redundant movl copies (got {movl_count}):\n{sum3}"
         );
     }
 

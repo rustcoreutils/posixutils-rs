@@ -230,11 +230,11 @@ void caller_wrap128(long *p) {
     for fn_name in ["callee_i128", "callee_wrap128"] {
         let body = body_of(&darwin_asm, fn_name);
         assert!(
-            body.contains("stp x1, x2,") && body.contains("mov x0, x3"),
+            body.contains("stp x1, x2,") && (body.contains("mov x0, x3") || body.contains("[x3]")),
             "Darwin {fn_name} must read 16B pair from (x1, x2) and out from x3:\n{body}"
         );
         assert!(
-            !body.contains("stp x2, x3,") && !body.contains("mov x0, x4"),
+            !body.contains("stp x2, x3,") && !body.contains("mov x0, x4") && !body.contains("[x4]"),
             "Darwin {fn_name} must NOT round 16B pair up to (x2, x3):\n{body}"
         );
     }
@@ -265,7 +265,7 @@ void caller_wrap128(long *p) {
     for fn_name in ["callee_i128", "callee_wrap128"] {
         let body = body_of(&linux_asm, fn_name);
         assert!(
-            body.contains("stp x2, x3,") && body.contains("mov x0, x4"),
+            body.contains("stp x2, x3,") && (body.contains("mov x0, x4") || body.contains("[x4]")),
             "Linux AAPCS64 {fn_name} must still round 16B pair up to (x2, x3) and out to x4:\n{body}"
         );
     }

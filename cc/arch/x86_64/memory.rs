@@ -1208,7 +1208,7 @@ impl X86_64CodeGen {
             || matches!(&dst_loc, Loc::Xmm(_))
             || typ.is_some_and(|t| types.is_float(t));
 
-        // M9a — identity-Copy elision. When the allocator placed the
+        // Identity-Copy elision: when the allocator placed the
         // source and destination pseudos at the same location AND the
         // copy doesn't carry narrow-type truncation (8/16 bit needs
         // explicit AND/SHL+SAR) AND it's not a FP copy (FP path has

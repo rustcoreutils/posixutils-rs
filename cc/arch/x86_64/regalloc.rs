@@ -1102,9 +1102,10 @@ struct Clobbering {
     fp_calls: Vec<usize>,
     /// The instructions that may write [`SPARE_XMM`].
     spare: Vec<usize>,
-    /// The instructions whose lowering borrows `R10`/`R11` as scratch
-    /// (`Spared::Nothing`).
-    r10_r11_scratch: Vec<usize>,
+    /// Every tracked pseudo touched by an instruction whose lowering borrows
+    /// `R10`/`R11` as scratch (`Spared::Nothing`), computed in one bitset pass
+    /// without storing a `Crossing` per instruction.
+    r10_r11_touched: HashSet<PseudoId>,
     /// Flat positions of every `Opcode::Asm` instruction, so `crossings`
     /// always covers them when building `asm_free_regs` and checking ABI-arg
     /// pressure.
@@ -1123,8 +1124,9 @@ impl Clobbering {
         constraint_points: &[ConstraintPoint<Reg>],
         allocatable: &[Reg],
     ) -> Self {
+        let insns: Vec<&Instruction> = func.blocks.iter().flat_map(|b| &b.insns).collect();
         let spare = find_call_positions(func, writes_spare_xmm);
-        let r10_r11_scratch = find_insn_positions(func, insn_clobbers_r10_r11);
+        let r10_r11_mask: Vec<bool> = insns.iter().map(|i| insn_clobbers_r10_r11(i)).collect();
         let asm_positions = find_insn_positions(func, |i| i.op == Opcode::Asm);
         let points: Vec<ConstraintPoint<Reg>> = constraint_points
             .iter()
@@ -1138,19 +1140,19 @@ impl Clobbering {
         let mut positions: std::collections::BTreeSet<usize> = calls.iter().copied().collect();
         positions.extend(&fp_calls);
         positions.extend(&spare);
-        positions.extend(&r10_r11_scratch);
         positions.extend(&asm_positions);
         positions.extend(points.iter().map(|cp| cp.position));
-        let insns: Vec<&Instruction> = func.blocks.iter().flat_map(|b| &b.insns).collect();
+        let (crossings, r10_r11_touched) =
+            crate::arch::regalloc::crossings_and_touched(func, live_out, &positions, &r10_r11_mask);
         Self {
-            crossings: crate::arch::regalloc::crossings(func, live_out, &positions),
+            crossings,
             calls: calls
                 .iter()
                 .map(|&pos| (pos, args_in_place(insns[pos], types)))
                 .collect(),
             fp_calls,
             spare,
-            r10_r11_scratch,
+            r10_r11_touched,
             asm_positions,
             points,
         }
@@ -2213,13 +2215,11 @@ impl RegAlloc {
         );
         // Any instruction whose lowering borrows R10/R11 as scratch forbids
         // both registers for every candidate it touches (Spared::Nothing).
-        for pos in &clobbering.r10_r11_scratch {
-            for (p, _) in clobbering.crossings[pos].touching() {
-                if candidates.contains(&p) {
-                    let entry = forbidden.entry(p).or_default();
-                    entry.insert(Reg::R10);
-                    entry.insert(Reg::R11);
-                }
+        for &p in &clobbering.r10_r11_touched {
+            if candidates.contains(&p) {
+                let entry = forbidden.entry(p).or_default();
+                entry.insert(Reg::R10);
+                entry.insert(Reg::R11);
             }
         }
         // The argument registers are all caller-saved, allocatable or not.
@@ -2260,7 +2260,10 @@ impl RegAlloc {
         gp_candidates: &std::collections::BTreeSet<PseudoId>,
     ) {
         let by_pseudo = crate::arch::regalloc::intervals_by_pseudo(intervals);
-        use crate::arch::regalloc::{build_interference_graph, greedy_color, mcs_ordering};
+        use crate::arch::regalloc::{
+            build_interference_graph, collect_gp_coalesce_hints, greedy_color, mcs_ordering,
+            ColorHints, DefSrcPolicy,
+        };
         if gp_candidates.is_empty() {
             return;
         }
@@ -2281,12 +2284,13 @@ impl RegAlloc {
             }
         }
         let asm_pins = collect_asm_fixed_precolors_x86_64(func);
+        let coalesce_hints = collect_gp_coalesce_hints(func);
 
-        // GP coloring needs def-vs-src edges: some codegen lowerings
-        // (notably x86_64 `cmov` for ternary `(cond)?a:b`) materialize
-        // the target into a register and then read source values,
-        // which would clobber a source sharing the target's register.
-        let graph = build_interference_graph(&all_vertices, func, &self.live_out, true);
+        // Per-opcode def-vs-src policy: `Copy`, single-load/unary ops, and
+        // `src[0]` of two-address ALU ops may reuse a dying source register;
+        // other sources (e.g. `src[1]` or `Select` arms) still interfere.
+        let graph =
+            build_interference_graph(&all_vertices, func, &self.live_out, DefSrcPolicy::GpTwoAddr);
 
         // Forbidden colors (`gp_forbidden`): constraint clobbers (idiv
         // RAX/RDX, etc.) for the pseudos a constraint touches that are not
@@ -2350,33 +2354,20 @@ impl RegAlloc {
             &allocatable,
             &pre_colored,
             &forbidden,
+            ColorHints {
+                partners: Some(&coalesce_hints),
+                pins: Some(&asm_pins),
+            },
             |v| {
-                let base = if in_loop_set.contains(&v) {
-                    &callee_first_c
+                if in_loop_set.contains(&v) {
+                    Some(callee_first_c.clone())
                 } else {
-                    &caller_first_c
-                };
-                if let Some(&pin_reg) = asm_pins.get(&v) {
-                    if allocatable.contains(&pin_reg) {
-                        let mut pref = Vec::with_capacity(base.len() + 1);
-                        pref.push(pin_reg);
-                        pref.extend(base.iter().copied().filter(|&r| r != pin_reg));
-                        return Some(pref);
-                    }
+                    Some(caller_first_c.clone())
                 }
-                Some(base.clone())
             },
         );
 
-        // -------- Belady eviction --------
-        // For each pseudo the greedy pass couldn't place, look at its
-        // colored neighbors. If a neighbor's next-use is STRICTLY
-        // further than the failing pseudo's, hand the neighbor's
-        // register to the failing pseudo and spill the neighbor —
-        // Belady's "evict the value used furthest in the future" rule
-        // applied at color-failure time. Eviction only succeeds when
-        // the neighbor's color is also legal for the failing pseudo
-        // (not in its forbidden set, not held by any OTHER neighbor).
+        // -------- Eviction pass --------
         let uses = crate::arch::regalloc::compute_use_positions(func);
         let mut colors = result.colors;
         let mut final_spilled: std::collections::BTreeSet<PseudoId> =
@@ -2397,7 +2388,7 @@ impl RegAlloc {
             let spilled_next =
                 crate::arch::regalloc::next_use_distance(&uses, spilled, interval.start);
             // Count how many neighbors hold each color so conflict checks are
-            // O(1) instead of scanning all neighbors per candidate (ARCH-3).
+            // O(1) instead of scanning all neighbors per candidate.
             let mut color_counts = [0u32; 32];
             for n in graph.neighbors(spilled) {
                 if let Some(&color) = colors.get(&n) {
@@ -2436,7 +2427,7 @@ impl RegAlloc {
             }
         }
 
-        // -------- Phase 3: commit --------
+        // -------- Commit --------
         for (&pid, &reg) in &colors {
             if pre_colored.contains_key(&pid) {
                 continue;
@@ -2447,63 +2438,6 @@ impl RegAlloc {
             }
         }
 
-        // For each `Opcode::Copy { target: t, src: [s] }` in the
-        // function, try to migrate `t`'s location to `s`'s location
-        // (so the Copy becomes identity and M9a elides it). Skip if:
-        // - `t` or `s` isn't a GP candidate
-        // - `t` is pre-colored (ABI-pinned or asm-pinned; moving it
-        //   would violate the constraint)
-        // - `t` and `s` interfere (a Copy whose targets interfere
-        //   means the IR is asking for `t = s` while both must hold
-        //   distinct values elsewhere — moving t to s.Loc would
-        //   corrupt one of them)
-        // - any neighbor of `t` is already at `s`'s register (the
-        //   move would create a conflict)
-        // - `t`'s forbidden set contains `s`'s register (the
-        //   constraint system reserved that register against `t`)
-        let candidates = crate::arch::regalloc::find_copy_coalesce_candidates(func);
-        for (t, s) in candidates {
-            if !gp_candidates.contains(&t) || !gp_candidates.contains(&s) {
-                continue;
-            }
-            if pre_colored.contains_key(&t) {
-                continue;
-            }
-            let t_loc = self.locations.get(&t).cloned();
-            let s_loc = self.locations.get(&s).cloned();
-            let (Some(Loc::Reg(t_reg)), Some(Loc::Reg(s_reg))) = (t_loc, s_loc) else {
-                continue;
-            };
-            if t_reg == s_reg {
-                continue;
-            }
-            // Interference check.
-            if graph.neighbors(t).any(|n| n == s) {
-                continue;
-            }
-            // Forbidden check.
-            let empty = std::collections::BTreeSet::new();
-            let t_forbid = forbidden.get(&t).unwrap_or(&empty);
-            if t_forbid.contains(&s_reg) {
-                continue;
-            }
-            // Neighbor-occupancy check: no neighbor of t may already
-            // hold s_reg.
-            let conflict = graph.neighbors(t).any(|n| {
-                self.locations
-                    .get(&n)
-                    .map(|l| matches!(l, Loc::Reg(r) if *r == s_reg))
-                    .unwrap_or(false)
-            });
-            if conflict {
-                continue;
-            }
-            self.locations.insert(t, Loc::Reg(s_reg));
-            // Track callee-saved usage if we just claimed one.
-            if s_reg.is_callee_saved() && !self.used_callee_saved.contains(&s_reg) {
-                self.used_callee_saved.push(s_reg);
-            }
-        }
         for spilled in final_spilled {
             if !self.is_placed(spilled) {
                 self.home_on_stack(spilled, SlotShape::new(8, 8));
@@ -2517,7 +2451,9 @@ impl RegAlloc {
         clobbering: &Clobbering,
         xmm_candidates: &std::collections::BTreeSet<PseudoId>,
     ) {
-        use crate::arch::regalloc::{build_interference_graph, greedy_color, mcs_ordering};
+        use crate::arch::regalloc::{
+            build_interference_graph, greedy_color, mcs_ordering, ColorHints, DefSrcPolicy,
+        };
         if xmm_candidates.is_empty() {
             return;
         }
@@ -2529,15 +2465,8 @@ impl RegAlloc {
                 all_vertices.insert(pid);
             }
         }
-        // XMM coloring does NOT need def-vs-src edges: SSE FP ops are
-        // three-operand at the IR level (target, src1, src2) and the
-        // codegen lowers them to either `movsd src1, dst; opsd src2,
-        // dst` (which is safe regardless of register sharing) or to
-        // AVX/SSE3-style three-operand forms. Adding def-vs-src edges
-        // here over-constrains coloring and corrupts FP-heavy code
-        // paths (e.g. _Py_dg_strtod's correction loop) in non-obvious
-        // ways.
-        let graph = build_interference_graph(&all_vertices, func, &self.live_out, false);
+        let graph =
+            build_interference_graph(&all_vertices, func, &self.live_out, DefSrcPolicy::ShareAll);
         let forbidden = clobbering.spare_xmm_forbidden(xmm_candidates);
         let order = mcs_ordering(&graph);
         let result = greedy_color(
@@ -2546,6 +2475,7 @@ impl RegAlloc {
             XmmReg::allocatable(),
             &pre_colored,
             &forbidden,
+            ColorHints::none(),
             |_| None::<Vec<XmmReg>>,
         );
         for (&pid, &reg) in &result.colors {
@@ -2714,8 +2644,11 @@ impl RegAlloc {
             .map(|&r| RegUnit::Gp(r))
             .chain([RegUnit::Xmm(XmmReg::Xmm14), RegUnit::Xmm(XmmReg::Xmm15)]);
         reserved.extend(held_back.map(|u| ("a register held back from allocation", Cell::Reg(u))));
-        let def_may_share_src = |insn: &Instruction, cell: &Cell<RegUnit>| {
-            insn.op == Opcode::Copy || matches!(cell, Cell::Reg(RegUnit::Xmm(_)))
+        let def_may_share_src = |insn: &Instruction, src: PseudoId, cell: &Cell<RegUnit>| match cell
+        {
+            Cell::Reg(RegUnit::Xmm(_)) => true,
+            Cell::Reg(RegUnit::Gp(_)) => crate::arch::regalloc::gp_def_may_share_src(insn, src),
+            _ => insn.op == Opcode::Copy,
         };
         crate::arch::regalloc::verify_assignment(&Assignment {
             func,
@@ -3267,7 +3200,7 @@ mod tests {
     /// writes through it. It may still share with a plain input that dies.
     #[test]
     fn asm_register_output_interferes_with_a_memory_outputs_address() {
-        use crate::arch::regalloc::build_interference_graph;
+        use crate::arch::regalloc::{build_interference_graph, DefSrcPolicy};
         use crate::ir::{BasicBlock, BasicBlockId, Function};
         let asm = make_asm_insn(
             &[],
@@ -3280,7 +3213,7 @@ mod tests {
         func.blocks.push(block);
         let candidates = [1, 2, 3].map(PseudoId).into_iter().collect();
         let live_out = vec![HashSet::new()];
-        let graph = build_interference_graph(&candidates, &func, &live_out, false);
+        let graph = build_interference_graph(&candidates, &func, &live_out, DefSrcPolicy::ShareAll);
         let neighbors: Vec<PseudoId> = graph.neighbors(PseudoId(1)).collect();
         assert!(neighbors.contains(&PseudoId(2)), "{neighbors:?}");
         assert!(!neighbors.contains(&PseudoId(3)), "{neighbors:?}");

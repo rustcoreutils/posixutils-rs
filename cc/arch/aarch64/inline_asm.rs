@@ -67,7 +67,7 @@ enum OperandSetup {
 struct OperandRegs {
     clobbered: Vec<Reg>,
     ip: Vec<Reg>,
-    /// Free allocatable GP registers at this asm position (A64-8).
+    /// Free allocatable GP registers at this asm position.
     free_gp: Vec<Reg>,
     legalize_reg_free: bool,
     /// Offer X15 before the others: the statement has an operand that may
@@ -1275,7 +1275,7 @@ impl Aarch64CodeGen {
 mod tests {
     /// An inline asm statement with an early-clobber output and 7 constant
     /// `"r"` inputs must succeed by drawing from free allocatable GP registers
-    /// in addition to the 6 scratch registers (A64-8).
+    /// in addition to the 6 scratch registers.
     #[test]
     fn aarch64_inline_asm_accepts_seven_constant_r_inputs() {
         let asm = crate::test_compile::asm_for(

@@ -45,8 +45,7 @@ use std::collections::{HashSet, VecDeque};
 /// Derived from [`Instruction::effect`] so speculation shares one side-effect
 /// classification with DCE and constant folding: only `InsnEffect::Pure`
 /// instructions (no memory access, no trap, no FP exception) may be hoisted,
-/// excluding structural SSA instructions, deferred placeholders, flag-coupled
-/// multi-word arithmetic pairs (`AddC`/`AdcC`/`SubC`/`SbcC`), and `TlsAddr`
+/// excluding structural SSA instructions, deferred placeholders, and `TlsAddr`
 /// (which may lower to a `__tls_get_addr` call under PIC).
 fn is_speculatable(insn: &Instruction, types: &TypeTable) -> bool {
     insn.effect(Some(types)) == InsnEffect::Pure
@@ -58,10 +57,6 @@ fn is_speculatable(insn: &Instruction, types: &TypeTable) -> bool {
                 | Opcode::ObjectSize(_)
                 | Opcode::VaArgPackLen
                 | Opcode::TlsAddr
-                | Opcode::AddC
-                | Opcode::AdcC
-                | Opcode::SubC
-                | Opcode::SbcC
         )
 }
 

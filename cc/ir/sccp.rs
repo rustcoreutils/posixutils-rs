@@ -272,13 +272,9 @@ impl SparseAnalysis for Solver {
 
             // Everything else. See the doc comment above.
             //
-            // `Lo64`/`Hi64`/`Pair64`/`AddC`/`AdcC`/`SubC`/`SbcC`/`UMulHi`
-            // land here deliberately and must stay: `arch::mapping` runs
-            // before the optimizer, so they are present, and neither is
-            // ordinary arithmetic. `AdcC`/`SbcC` take their carry from a
-            // *flag*; their third operand names the producing instruction so
-            // the scheduler keeps the pair adjacent, and reading it as a
-            // value would be reading something else entirely.
+            // `Lo64`/`Hi64`/`Pair64`/`UMulHi` land here deliberately: they are
+            // introduced by target mapping after the optimizer, and are not
+            // ordinary single-word arithmetic.
             _ => Val::Bottom,
         }
     }
@@ -580,7 +576,7 @@ mod tests {
             Opcode::Load,
             Opcode::Call,
             Opcode::UMulHi,
-            Opcode::AdcC,
+            Opcode::Pair64,
             Opcode::Lo64,
             Opcode::FAdd,
             Opcode::VaArg,
@@ -682,7 +678,8 @@ mod tests {
         func.entry = BasicBlockId(0);
 
         run(&mut func);
-        assert_eq!(func.blocks[0].insns[1].op, Opcode::Add);
+        assert_eq!(func.blocks[0].insns[1].op, Opcode::SetVal);
+        assert_eq!(func.const_val(PseudoId(3)), Some(7));
     }
 
     /// An `asm goto` block ends in an ordinary `Br` to its fallthrough; the

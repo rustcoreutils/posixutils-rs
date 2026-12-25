@@ -13,7 +13,7 @@
 
 pub mod asm_operand;
 pub(crate) mod bitset;
-mod build;
+pub(crate) mod build;
 pub mod cfg;
 pub(crate) mod constfold;
 pub mod constglobal;
@@ -596,10 +596,6 @@ pub enum Opcode {
     Lo64,   // Extract low 64 bits from 128-bit pseudo
     Hi64,   // Extract high 64 bits from 128-bit pseudo
     Pair64, // Combine two 64-bit pseudos into 128-bit: target = (src[0]=lo, src[1]=hi)
-    AddC,   // 64-bit add with carry output: target = src[0] + src[1], sets carry
-    AdcC, // 64-bit add with carry in+out: target = src[0] + src[1] + carry; src[2] = carry producer
-    SubC, // 64-bit sub with borrow output: target = src[0] - src[1], sets borrow
-    SbcC, // 64-bit sub with borrow in+out: target = src[0] - src[1] - borrow; src[2] = borrow producer
     UMulHi, // Upper 64 bits of unsigned 64×64 multiply: target = (src[0] * src[1]) >> 64
     /// The lifetime of the local `InsnExtra::lifetime_of` names ends here:
     /// control falls out of the block that declared it (C17 6.2.4p6). Named
@@ -1003,7 +999,7 @@ impl Opcode {
             | Unreachable | Trap | FrameAddress | ReturnAddress | Setjmp | Longjmp | AtomicLoad
             | AtomicStore | AtomicSwap | AtomicCas | AtomicFetchAdd | AtomicFetchSub
             | AtomicFetchAnd | AtomicFetchOr | AtomicFetchXor | Fence | Lo64 | Hi64 | Pair64
-            | AddC | AdcC | SubC | SbcC | UMulHi | LifetimeEnd | LandingPad => FpRaise::Never,
+            | UMulHi | LifetimeEnd | LandingPad => FpRaise::Never,
         }
     }
 
@@ -1308,10 +1304,6 @@ impl Opcode {
             Opcode::Lo64 => "lo64",
             Opcode::Hi64 => "hi64",
             Opcode::Pair64 => "pair64",
-            Opcode::AddC => "addc",
-            Opcode::AdcC => "adcc",
-            Opcode::SubC => "subc",
-            Opcode::SbcC => "sbcc",
             Opcode::UMulHi => "umulhi",
             Opcode::LifetimeEnd => "lifetime.end",
             Opcode::LandingPad => "landingpad",
@@ -1480,7 +1472,7 @@ every_opcode! {
     Popcount32, Popcount64, Alloca, StackSave, StackRestore, Memset, Memcpy, Memmove, Signbit,
     Unreachable, Trap, FrameAddress, ReturnAddress, Setjmp, Longjmp, Asm, AtomicLoad, AtomicStore,
     AtomicSwap, AtomicCas, AtomicFetchAdd, AtomicFetchSub, AtomicFetchAnd, AtomicFetchOr,
-    AtomicFetchXor, Fence, Lo64, Hi64, Pair64, AddC, AdcC, SubC, SbcC, UMulHi, LifetimeEnd,
+    AtomicFetchXor, Fence, Lo64, Hi64, Pair64, UMulHi, LifetimeEnd,
     LandingPad,
 }
 

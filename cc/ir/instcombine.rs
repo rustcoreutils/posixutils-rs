@@ -381,7 +381,7 @@ fn simplify_add(insn: &Instruction, consts: &ConstMap, facts: &RunFacts) -> Opti
         _ => {
             // Constant reassociation: (x +/- c1) + c2 -> x + (c1 + c2)
             let size = insn.size.get();
-            if size == 0 || size > 64 {
+            if size == 0 || (size > 64 && size != 128) {
                 return None;
             }
             for (var_side, const_side) in [(src1, src2), (src2, src1)] {
@@ -434,7 +434,7 @@ fn simplify_sub(insn: &Instruction, consts: &ConstMap, facts: &RunFacts) -> Opti
         _ => {
             // Constant reassociation: (x +/- c1) - c2 -> x + (c1 - c2)
             let size = insn.size.get();
-            if size == 0 || size > 64 {
+            if size == 0 || (size > 64 && size != 128) {
                 return None;
             }
             let c2 = consts.get_at(src2, size, true)?;
@@ -594,7 +594,7 @@ fn simplify_mod(insn: &Instruction, consts: &ConstMap) -> Option<Simplification>
             power_of_two_shift(c, size.get()).map(|k| Simplification::ReplaceBinopConst {
                 op: Opcode::And,
                 lhs: src1,
-                rhs_const: (1i128 << k) - 1,
+                rhs_const: ((1u128 << k) - 1) as i128,
             })
         }
 
@@ -1516,12 +1516,11 @@ mod tests {
         assert_eq!(new_const.kind, PseudoKind::Val(0));
     }
 
-    /// A 128-bit result proved constant is left alone, as `sccp` leaves it:
-    /// a copy of a minted constant has no `SetVal` to give it its sixteen
-    /// bytes. The 32-bit fold beside it still happens, and two folds to one
-    /// value share one minted constant.
+    /// A 128-bit result proved constant folds to a `SetVal` in place (no
+    /// bare minted constant copy), while two 32-bit folds to one value share
+    /// one minted constant.
     #[test]
-    fn a_128_bit_fold_is_declined_and_mints_are_shared() {
+    fn a_128_bit_fold_becomes_setval_and_mints_are_shared() {
         let types = host_types();
         let mut func = make_test_func_with_insn(
             Instruction::binop(
@@ -1558,7 +1557,12 @@ mod tests {
 
         assert!(run(&mut func, &types));
         let insns = &func.blocks[0].insns;
-        assert_eq!(insns[1].op, Opcode::Shl, "the 128-bit shift stays");
+        assert_eq!(
+            insns[1].op,
+            Opcode::SetVal,
+            "the 128-bit shift folds to SetVal"
+        );
+        assert_eq!(func.const_val(PseudoId(2)), Some(0));
         assert_eq!((insns[2].op, insns[3].op), (Opcode::Copy, Opcode::Copy));
         assert_eq!(insns[2].src, insns[3].src, "one minted zero");
         assert_eq!(func.pseudos.len(), before + 1);

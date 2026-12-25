@@ -44,13 +44,11 @@ pub(crate) fn fold_target_to_const(
     if !rewritable(insn) {
         return false;
     }
-    // Both allocators resolve a `Val` pseudo with no defining `SetVal` to
-    // an immediate; x86-64's sixteen-byte-slot case keys on the
-    // *`SetVal`'s* size, which a minted pseudo has none of, and aarch64
-    // has no such case at all. Emitting one would mean inserting an
-    // instruction, which the in-place discipline here does not do.
+    // A 128-bit constant needs a defining `SetVal` so x86-64 sizes its
+    // 16-byte stack slot from it; rewrite the target in place rather than
+    // minting a bare constant pseudo.
     if insn.size == Bits::new(128) {
-        return false;
+        return fold_target_to_setval(func, (b, i), ConstValue::Int(v));
     }
     // Already a copy of this very constant: rewriting would mint a fresh
     // pseudo, report a change, and do it again next iteration. This is what
@@ -357,15 +355,16 @@ mod tests {
         assert_eq!(f.blocks[1].insns[0].op, Opcode::PhiSource);
     }
 
-    /// A 128-bit target is never rewritten into a copy of a minted
-    /// constant: nothing would give the constant its sixteen bytes.
+    /// A 128-bit target folds to a `SetVal` on the target itself (never a
+    /// copy of a bare minted constant), giving it its 16-byte width.
     #[test]
-    fn a_128_bit_value_is_not_folded_to_a_copy() {
+    fn a_128_bit_value_folds_to_setval() {
         let mut f = diamond();
         f.blocks[0].insns[1].size = Bits::new(128);
         let mut minted = HashMap::new();
-        assert!(!fold_target_to_const(&mut f, (0, 1), 1 << 70, &mut minted));
-        assert_eq!(f.blocks[0].insns[1].op, Opcode::Add);
+        assert!(fold_target_to_const(&mut f, (0, 1), 1 << 70, &mut minted));
+        assert_eq!(f.blocks[0].insns[1].op, Opcode::SetVal);
+        assert_eq!(f.const_val(PseudoId(2)), Some(1 << 70));
         assert!(minted.is_empty());
     }
 

@@ -9,10 +9,7 @@
 // AArch64 instruction mapping
 //
 
-use crate::arch::mapping::{
-    map_int128_divmod, map_int128_expand, map_int128_float16_convert, map_int128_float_convert,
-    ArchMapper, MappedInsn, MappingCtx,
-};
+use crate::arch::mapping::{ArchMapper, MappedInsn, MappingCtx, TargetFeatures};
 use crate::float::FpFormat;
 use crate::ir::{Instruction, Opcode};
 use crate::types::TypeKind;
@@ -21,27 +18,6 @@ use crate::types::TypeKind;
 pub struct Aarch64Mapper;
 
 impl ArchMapper for Aarch64Mapper {
-    fn map_insn(&self, insn: &Instruction, ctx: &mut MappingCtx<'_>) -> MappedInsn {
-        // Shared: int128 div/mod → rtlib
-        if let Some(r) = map_int128_divmod(insn, ctx) {
-            return r;
-        }
-        // Shared: int128 expand (add/sub/mul/bitwise/neg/not/cmp/zext/sext)
-        if let Some(r) = map_int128_expand(insn, ctx) {
-            return r;
-        }
-        // Shared: int128↔float → rtlib
-        if let Some(r) = map_int128_float_convert(insn, ctx) {
-            return r;
-        }
-        // int128 <-> _Float16, which the pass above declines: it has no
-        // `float_suffix` for a half. Lowered through `float`.
-        if let Some(r) = map_int128_float16_convert(insn, ctx) {
-            return r;
-        }
-        MappedInsn::Legal
-    }
-
     /// Without FEAT_FP16 (`+fp16`), ARMv8.0 only has half-precision
     /// conversions (`fcvt s, h` / `fcvt h, s`), not half-precision arithmetic,
     /// comparisons, or integer conversions. Promote `_Float16` operands to
@@ -57,7 +33,7 @@ impl ArchMapper for Aarch64Mapper {
     /// `fmadd` for the scalar formats, and `lrint` and `lround` by `frintx`
     /// with `fcvtzs` and by `fcvtas`; binary128, `long double` on Linux, is
     /// software.
-    fn computes_in_place(&self, op: Opcode, fmt: FpFormat, _isa: crate::target::X86Isa) -> bool {
+    fn computes_in_place(&self, op: Opcode, fmt: FpFormat, _features: TargetFeatures) -> bool {
         match op {
             Opcode::Sqrt
             | Opcode::RoundToIntegral(_)
@@ -199,7 +175,7 @@ impl Aarch64Mapper {
 mod tests {
     use super::*;
     use crate::arch::mapping::test_helpers::*;
-    use crate::arch::mapping::{library_call, MappingCtx};
+    use crate::arch::mapping::MappingCtx;
     use crate::ir::{Instruction, Opcode, PseudoId};
     use crate::target::{Arch, Os, Target};
     use crate::types::TypeTable;
@@ -215,11 +191,7 @@ mod tests {
         for block in &func_template.blocks {
             for insn in &block.insns {
                 let mut func = make_minimal_func(&types);
-                let mut ctx = MappingCtx {
-                    func: &mut func,
-                    types: &types,
-                    target: &target,
-                };
+                let mut ctx = MappingCtx::new(&mut func, &types, &target);
                 let result = mapper.map_insn(insn, &mut ctx);
                 assert_legal(&result);
             }
@@ -243,11 +215,7 @@ mod tests {
             Bits::new(128),
         );
         let mut func = make_minimal_func(&types);
-        let mut ctx = MappingCtx {
-            func: &mut func,
-            types: &types,
-            target: &target,
-        };
+        let mut ctx = MappingCtx::new(&mut func, &types, &target);
         assert_libcall(&mapper.map_insn(&insn, &mut ctx), "__divti3");
 
         let insn = Instruction::binop(
@@ -259,11 +227,7 @@ mod tests {
             Bits::new(128),
         );
         let mut func = make_minimal_func(&types);
-        let mut ctx = MappingCtx {
-            func: &mut func,
-            types: &types,
-            target: &target,
-        };
+        let mut ctx = MappingCtx::new(&mut func, &types, &target);
         assert_libcall(&mapper.map_insn(&insn, &mut ctx), "__umodti3");
     }
 
@@ -291,13 +255,8 @@ mod tests {
                 Bits::new(128),
             );
             let mut func = make_minimal_func(&types);
-            let mut ctx = MappingCtx {
-                func: &mut func,
-                types: &types,
-                target: &target,
-            };
-            assert_legal(&mapper.map_insn(&insn, &mut ctx));
-            assert_libcall(&library_call(&insn, &mut ctx, &mapper), name);
+            let mut ctx = MappingCtx::new(&mut func, &types, &target);
+            assert_libcall(&mapper.map_insn(&insn, &mut ctx), name);
         }
     }
 
@@ -317,11 +276,7 @@ mod tests {
             Bits::new(64),
         );
         let mut func = make_minimal_func(&types);
-        let mut ctx = MappingCtx {
-            func: &mut func,
-            types: &types,
-            target: &target,
-        };
+        let mut ctx = MappingCtx::new(&mut func, &types, &target);
         assert_legal(&mapper.map_insn(&insn, &mut ctx));
     }
 
@@ -339,13 +294,8 @@ mod tests {
             Bits::new(128),
         );
         let mut func = make_minimal_func(&types);
-        let mut ctx = MappingCtx {
-            func: &mut func,
-            types: &types,
-            target: &target,
-        };
-        assert_legal(&mapper.map_insn(&insn, &mut ctx));
-        assert_libcall(&library_call(&insn, &mut ctx, &mapper), "__negtf2");
+        let mut ctx = MappingCtx::new(&mut func, &types, &target);
+        assert_libcall(&mapper.map_insn(&insn, &mut ctx), "__negtf2");
     }
 
     #[test]
@@ -363,17 +313,8 @@ mod tests {
         );
         insn.src_typ = Some(types.longdouble_id);
         let mut func = make_minimal_func(&types);
-        let mut ctx = MappingCtx {
-            func: &mut func,
-            types: &types,
-            target: &target,
-        };
-        assert_legal(&mapper.map_insn(&insn, &mut ctx));
-        assert_cmp_libcall(
-            &library_call(&insn, &mut ctx, &mapper),
-            "__lttf2",
-            Opcode::SetLt,
-        );
+        let mut ctx = MappingCtx::new(&mut func, &types, &target);
+        assert_cmp_libcall(&mapper.map_insn(&insn, &mut ctx), "__lttf2", Opcode::SetLt);
 
         let mut insn = Instruction::compare(
             Opcode::FCmpOEq,
@@ -384,17 +325,8 @@ mod tests {
         );
         insn.src_typ = Some(types.longdouble_id);
         let mut func = make_minimal_func(&types);
-        let mut ctx = MappingCtx {
-            func: &mut func,
-            types: &types,
-            target: &target,
-        };
-        assert_legal(&mapper.map_insn(&insn, &mut ctx));
-        assert_cmp_libcall(
-            &library_call(&insn, &mut ctx, &mapper),
-            "__eqtf2",
-            Opcode::SetEq,
-        );
+        let mut ctx = MappingCtx::new(&mut func, &types, &target);
+        assert_cmp_libcall(&mapper.map_insn(&insn, &mut ctx), "__eqtf2", Opcode::SetEq);
     }
 
     /// libgcc's ordering helpers are the *signaling* comparisons, and its
@@ -423,12 +355,8 @@ mod tests {
             );
             insn.src_typ = Some(types.longdouble_id);
             let mut func = make_minimal_func(&types);
-            let mut ctx = MappingCtx {
-                func: &mut func,
-                types: &types,
-                target: &target,
-            };
-            assert_cmp_libcall(&library_call(&insn, &mut ctx, &mapper), name, int_op);
+            let mut ctx = MappingCtx::new(&mut func, &types, &target);
+            assert_cmp_libcall(&mapper.map_insn(&insn, &mut ctx), name, int_op);
         }
     }
 
@@ -446,12 +374,8 @@ mod tests {
         );
         insn.src_typ = Some(types.longdouble_id);
         let mut func = make_minimal_func(&types);
-        let mut ctx = MappingCtx {
-            func: &mut func,
-            types: &types,
-            target: &target,
-        };
-        library_call(&insn, &mut ctx, &Aarch64Mapper);
+        let mut ctx = MappingCtx::new(&mut func, &types, &target);
+        Aarch64Mapper.map_insn(&insn, &mut ctx);
     }
 
     #[test]
@@ -469,13 +393,8 @@ mod tests {
             Bits::new(32),
         );
         let mut func = make_minimal_func(&types);
-        let mut ctx = MappingCtx {
-            func: &mut func,
-            types: &types,
-            target: &target,
-        };
-        assert_legal(&mapper.map_insn(&insn, &mut ctx));
-        assert_libcall(&library_call(&insn, &mut ctx, &mapper), "__extendsftf2");
+        let mut ctx = MappingCtx::new(&mut func, &types, &target);
+        assert_libcall(&mapper.map_insn(&insn, &mut ctx), "__extendsftf2");
 
         // longdouble → double
         let insn = make_convert_insn(
@@ -486,13 +405,8 @@ mod tests {
             Bits::new(128),
         );
         let mut func = make_minimal_func(&types);
-        let mut ctx = MappingCtx {
-            func: &mut func,
-            types: &types,
-            target: &target,
-        };
-        assert_legal(&mapper.map_insn(&insn, &mut ctx));
-        assert_libcall(&library_call(&insn, &mut ctx, &mapper), "__trunctfdf2");
+        let mut ctx = MappingCtx::new(&mut func, &types, &target);
+        assert_libcall(&mapper.map_insn(&insn, &mut ctx), "__trunctfdf2");
 
         // int32 → longdouble
         let insn = make_convert_insn(
@@ -503,13 +417,8 @@ mod tests {
             Bits::new(32),
         );
         let mut func = make_minimal_func(&types);
-        let mut ctx = MappingCtx {
-            func: &mut func,
-            types: &types,
-            target: &target,
-        };
-        assert_legal(&mapper.map_insn(&insn, &mut ctx));
-        assert_libcall(&library_call(&insn, &mut ctx, &mapper), "__floatsitf");
+        let mut ctx = MappingCtx::new(&mut func, &types, &target);
+        assert_libcall(&mapper.map_insn(&insn, &mut ctx), "__floatsitf");
 
         // longdouble → int64
         let insn = make_convert_insn(
@@ -520,13 +429,8 @@ mod tests {
             Bits::new(128),
         );
         let mut func = make_minimal_func(&types);
-        let mut ctx = MappingCtx {
-            func: &mut func,
-            types: &types,
-            target: &target,
-        };
-        assert_legal(&mapper.map_insn(&insn, &mut ctx));
-        assert_libcall(&library_call(&insn, &mut ctx, &mapper), "__fixtfdi");
+        let mut ctx = MappingCtx::new(&mut func, &types, &target);
+        assert_libcall(&mapper.map_insn(&insn, &mut ctx), "__fixtfdi");
     }
 
     #[test]
@@ -544,11 +448,7 @@ mod tests {
             Bits::new(128),
         );
         let mut func = make_minimal_func(&types);
-        let mut ctx = MappingCtx {
-            func: &mut func,
-            types: &types,
-            target: &target,
-        };
+        let mut ctx = MappingCtx::new(&mut func, &types, &target);
         assert_libcall(&mapper.map_insn(&insn, &mut ctx), "__floattitf");
     }
 
@@ -574,14 +474,9 @@ mod tests {
                 types.value_bits(from),
             );
             let mut func = make_minimal_func(&types);
-            let mut ctx = MappingCtx {
-                func: &mut func,
-                types: &types,
-                target: &target,
-            };
+            let mut ctx = MappingCtx::new(&mut func, &types, &target);
             // Legal to map; the library-call pass makes it the call.
-            assert_legal(&mapper.map_insn(&insn, &mut ctx));
-            assert_libcall(&library_call(&insn, &mut ctx, &mapper), name);
+            assert_libcall(&mapper.map_insn(&insn, &mut ctx), name);
         }
     }
 
@@ -624,11 +519,7 @@ mod tests {
                 let insn =
                     make_convert_insn(op, to, types.value_bits(to), from, types.value_bits(from));
                 let mut func = make_minimal_func(&types);
-                let mut ctx = MappingCtx {
-                    func: &mut func,
-                    types: &types,
-                    target: &target,
-                };
+                let mut ctx = MappingCtx::new(&mut func, &types, &target);
                 let MappedInsn::Replace(insns) = mapper.map_insn(&insn, &mut ctx) else {
                     panic!("{os:?} {op:?}: left unlowered");
                 };

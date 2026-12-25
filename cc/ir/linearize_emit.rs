@@ -2048,7 +2048,8 @@ impl<'a> super::linearize::Linearizer<'a> {
     ) -> PseudoId {
         let callee = self.library_function_name(self.strings.get(callee));
         let in_place = self.types.fp_format(typ).is_some_and(|fmt| {
-            crate::arch::mapping::computes_in_place(Opcode::Sqrt, fmt, self.target, self.isa)
+            let features = crate::arch::mapping::TargetFeatures::from_target(self.target, self.isa);
+            crate::arch::mapping::computes_in_place(Opcode::Sqrt, fmt, self.target, features)
         });
         let sqrt = |lin: &mut Self| lin.emit_libm_insn(Opcode::Sqrt, &[x], typ, &callee);
         match errno {

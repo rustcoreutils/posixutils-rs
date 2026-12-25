@@ -284,11 +284,6 @@ pub fn compile_tokens(
         target.os == target::Os::MacOS,
     );
 
-    // Hardware mapping pass — centralized target-specific lowering decisions
-    arch::mapping::run_mapping(&mut module, &types, target);
-
-    observer.stage("post-mapping", &module, &types, None);
-
     // Expand thread-local accesses for the dynamic TLS model. Must run before
     // `optimize_module`, because register allocation is downstream of it and
     // has to see the address computation -- see `ir::tls`. The backend below
@@ -297,24 +292,27 @@ pub fn compile_tokens(
     ir::tls::expand_dynamic_tls(&mut module, target, opts.tls, &types);
 
     observer.stage("post-tls", &module, &types, None);
-    ir::validate::verify(&module, ir::validate::Stage::Ssa, "target mapping");
+    ir::validate::verify(&module, ir::validate::Stage::Ssa, "tls expansion");
 
     // Optimize IR. Called even at -O0, where the only pass that does anything
     // is inlining of `__attribute__((always_inline))` functions, which gcc
-    // honours with optimization off.
+    // honours with optimization off. `__int128`, libm, binary128, and
+    // `_Float16` stay as ordinary SSA opcodes through optimization so constant
+    // folding, instcombine, SCCP, and VRP can simplify them.
     let report = opt::optimize_module(&mut module, &types, opts.optimization, target);
 
-    // An opcode the target computes by a library call -- a libm function it
-    // has no instruction for, any binary128 operation, or an x86-64
-    // `_Float16` one -- becomes that call after the optimizer, which could
-    // still fold it.
-    arch::mapping::call_library_fallbacks(&mut module, &types, target);
+    // Unified target legalization pass: lowers `__int128`, libm fallbacks,
+    // IEEE binary128, and software `_Float16` to a fixpoint, then verifies
+    // that no illegal opcode/width survives into instruction selection.
+    arch::mapping::run_mapping(&mut module, &types, target);
+    arch::mapping::verify_mapped(&module, &types, target);
+    observer.stage("post-mapping", &module, &types, None);
     // `-pg`'s call, after the inliner, so a body inlined into another is
     // counted as the function it now is.
     if let Some(profiling) = opts.profiling {
         arch::mapping::call_profiler(&mut module, &types, target, profiling);
     }
-    ir::validate::verify(&module, ir::validate::Stage::Ssa, "optimization");
+    ir::validate::verify(&module, ir::validate::Stage::Ssa, "target mapping");
 
     // `-mno-sse` and its kin: what survived optimization may need no
     // register the ISA lacks.

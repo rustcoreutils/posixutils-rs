@@ -1102,7 +1102,11 @@ fn cross_link_and_capture(name: &str, inputs: &[&str], libs: &[&str]) -> std::pr
     }
 
     let mut link = Command::new("aarch64-linux-gnu-gcc");
-    link.arg("-static").arg("-w").arg("-o").arg(&exe_path);
+    link.arg("-std=gnu17")
+        .arg("-static")
+        .arg("-w")
+        .arg("-o")
+        .arg(&exe_path);
     for input in inputs {
         link.arg(input);
     }

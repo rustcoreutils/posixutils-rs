@@ -935,3 +935,37 @@ int main(void) {
         code,
     );
 }
+
+/// Static initializers for GNU flexible array members with designated element
+/// overrides (GCC PR56078 / `gcc.dg/pr56078.c`): overriding an element inside
+/// a string- or brace-initialized FAM must overlay that element in place
+/// rather than appending past the end of the flexible array, and a later
+/// whole-FAM initializer must supersede earlier element initializers.
+#[test]
+fn gnu_flexible_array_member_designated_overrides() {
+    let code = r#"
+#include <string.h>
+
+struct T { int a; char b[]; };
+struct T t1 = { .a = 1, .b = "abcd", .b[0] = '2' };
+struct T t2 = { .a = 1, .b = "2bcd" };
+struct T t3 = { .a = 1, .b[2] = 'a' };
+struct T t4 = { .a = 1, .b = { '\0', '\0', 'a' } };
+struct T t5 = { .a = 1, .b = { [0] = 'a', [1] = 'b', [2] = 'c' } };
+struct T t6 = { .a = 1, .b[2] = 'c', .b[1] = 'x', .b[0] = 'a', .b[1] = 'b' };
+struct T t7 = { .a = 1, .b = { 'a', 'b', 'c', '\0' }, .b[1] = 'Z' };
+struct T t8 = { .a = 1, .b = "a", .b = "" };
+struct T t9 = { .a = 1, .b[5] = 'z', .b = "ab" };
+
+int main(void) {
+    if (memcmp(t1.b, t2.b, sizeof("abcd")) != 0) return 1;
+    if (memcmp(t3.b, t4.b, 3) != 0) return 2;
+    if (memcmp(t5.b, t6.b, 3) != 0) return 3;
+    if (strcmp(t7.b, "aZc") != 0) return 4;
+    if (t8.b[0] != '\0') return 5;
+    if (strcmp(t9.b, "ab") != 0) return 6;
+    return 0;
+}
+"#;
+    crate::common::compile_and_run_everywhere("gnu_fam_designated_overrides", code);
+}

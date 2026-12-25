@@ -408,13 +408,55 @@ impl RawFieldInit {
     /// decides whether two initializers describe overlapping storage: the
     /// window of `unsigned a:1` after a `char` spans a byte the following
     /// `char` member owns, while the field itself does not.
+    /// Effective initialized byte size: `field_size`, or for an unbounded
+    /// flexible array member (`field_size == 0`) the byte extent of `init`.
+    pub(crate) fn effective_size(&self) -> usize {
+        if self.field_size > 0 {
+            return self.field_size;
+        }
+        Self::init_byte_extent(&self.init)
+    }
+
+    fn init_byte_extent(init: &Initializer) -> usize {
+        match init {
+            Initializer::String(s) => crate::token::lexer::payload_bytes(s).count() + 1,
+            Initializer::Utf16String(u) => (u.len() + 1) * 2,
+            Initializer::Utf32String(u) => (u.len() + 1) * 4,
+            Initializer::Array {
+                elem_size,
+                total_size,
+                elements,
+            } => {
+                let mut end = total_size.to_usize();
+                for (off, elem) in elements {
+                    let es = elem_size.to_usize().max(Self::init_byte_extent(elem));
+                    end = end.max(off.to_usize() + es);
+                }
+                end
+            }
+            Initializer::Struct { total_size, fields } => {
+                let mut end = total_size.to_usize();
+                for (off, fs, f) in fields {
+                    let sz = if fs.is_zero() {
+                        Self::init_byte_extent(f)
+                    } else {
+                        fs.to_usize()
+                    };
+                    end = end.max(off.to_usize() + sz);
+                }
+                end
+            }
+            _ => 0,
+        }
+    }
+
     pub(crate) fn byte_span(&self) -> std::ops::Range<usize> {
         match self.bitfield {
             Some(bf) => {
                 let r = bf.own_bytes();
                 (r.start as usize)..(r.end as usize)
             }
-            None => self.offset..self.offset + self.field_size,
+            None => self.offset..self.offset + self.effective_size(),
         }
     }
 }

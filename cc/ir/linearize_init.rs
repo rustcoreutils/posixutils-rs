@@ -1810,11 +1810,16 @@ impl<'a> super::linearize::Linearizer<'a> {
         let mut unions = unions;
 
         loop {
+            let is_flexible_array = self.types.kind(typ) == TypeKind::Array
+                && self.types.array_extent(typ) == crate::types::ArrayExtent::Unknown;
             let type_size = self.types.byte_size(typ).to_usize();
-            if !bitfield && offset == base && size == type_size {
+            if !bitfield && !is_flexible_array && offset == base && size == type_size {
                 return SubobjectPlace::Member;
             }
-            if size == 0 || offset < base || offset + size > base + type_size {
+            if size == 0
+                || offset < base
+                || (!is_flexible_array && offset + size > base + type_size)
+            {
                 return SubobjectPlace::NotASubobject;
             }
 
@@ -2153,11 +2158,22 @@ impl<'a> super::linearize::Linearizer<'a> {
 
         for later in raw {
             let later_span = later.byte_span();
+            let later_is_whole_fam = later.bitfield.is_none()
+                && later.field_size == 0
+                && self.types.kind(later.typ) == TypeKind::Array;
             let mut folded = false;
             let mut idx = 0;
 
             while idx < merged.len() {
                 let earlier = &merged[idx];
+                // A whole-FAM initializer (`.b = "ab"`) supersedes every
+                // earlier initializer at or past the FAM's start offset,
+                // regardless of whether the earlier initializer was longer
+                // (`.b = "abcd"`) or at a higher element index (`.b[5] = 'z'`).
+                if later_is_whole_fam && earlier.offset >= later.offset {
+                    merged.remove(idx);
+                    continue;
+                }
                 let earlier_span = earlier.byte_span();
                 if earlier_span.start >= later_span.end || later_span.start >= earlier_span.end {
                     // Even when two union members' byte spans are disjoint

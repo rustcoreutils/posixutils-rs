@@ -4206,7 +4206,20 @@ impl Initializer {
             Initializer::Utf32String(u) => u.iter().map(|&c| i128::from(c)).collect(),
             _ => return None,
         };
-        let fits = total_size.get().checked_div(elem_size.get()).unwrap_or(0);
+        let (fits, total_size) = if total_size.is_zero() {
+            // Flexible array member: preserve every code unit plus its NUL
+            // terminator so overriding one element keeps the rest of the string.
+            let count = units.len() as u64;
+            let bytes = elem_size
+                .checked_mul(count + 1)
+                .expect("flexible array string length fits in ByteSize");
+            (count, bytes)
+        } else {
+            (
+                total_size.get().checked_div(elem_size.get()).unwrap_or(0),
+                total_size,
+            )
+        };
         Some(Initializer::Array {
             elem_size,
             total_size,

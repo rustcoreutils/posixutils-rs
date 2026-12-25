@@ -188,15 +188,11 @@ fn immediate_rewrites(
     if !asms().any(|(.., asm)| asm.inputs.iter().any(|c| c.class.is_immediate_only())) {
         return Vec::new();
     }
-    // The definition recorded for an asm output says nothing about the
-    // value (see `Function::asm_defined_pseudos`): follow none of them.
-    let redefined = func.asm_defined_pseudos();
     let defs: HashMap<PseudoId, &Instruction> = func
         .blocks
         .iter()
         .flat_map(|bb| &bb.insns)
         .filter_map(|insn| insn.target.map(|t| (t, insn)))
-        .filter(|(t, _)| !redefined.contains(t))
         .collect();
     let walk = AddrWalk { func, defs: &defs };
     let global = |sym: PseudoId, _: &Instruction| {
@@ -332,7 +328,7 @@ pub fn resolve_pinned_registers(func: &mut Function, arch: Arch, optimizing: boo
             let Some(asm) = insn.extra().asm_data.as_deref() else {
                 continue;
             };
-            let (demote, impossible) = pinned_conflicts(func, (b, i), asm, arch, optimizing);
+            let (demote, impossible) = pinned_conflicts(func, asm, arch, optimizing);
             if impossible {
                 crate::arch::codegen::report_asm_registers_exhausted(insn.pos);
             }
@@ -461,7 +457,6 @@ struct PinGroup {
 /// operand can give up clashes.
 fn pinned_conflicts(
     func: &Function,
-    (block, at): (usize, usize),
     asm: &AsmData,
     arch: Arch,
     optimizing: bool,
@@ -470,22 +465,9 @@ fn pinned_conflicts(
         Some(AsmRegClass::Pinned(r)) if c.class.flag.is_none() => Some(r),
         _ => None,
     };
-    // A tied input names its output's pseudo, which a copy just before the
-    // asm loads its value into; the asm then redefines it.
-    let copied_in = |p: PseudoId| {
-        func.blocks[block].insns[..at]
-            .iter()
-            .rev()
-            .find(|insn| insn.target == Some(p))
-            .filter(|insn| insn.op == Opcode::Copy)
-            .and_then(|insn| insn.src.first().copied())
-            .unwrap_or(p)
-    };
     let value = |c: &AsmConstraint, class: &AsmOperandClass| {
         if class.variable_pin {
             PinnedValue::Register
-        } else if c.matching_output.is_some() {
-            PinnedValue::Pseudo(copied_in(c.pseudo), c.size)
         } else {
             PinnedValue::Pseudo(c.pseudo, c.size)
         }
@@ -524,13 +506,11 @@ fn pinned_conflicts(
     if groups.len() < 2 && asm.clobbers.is_empty() {
         return (Vec::new(), false);
     }
-    let redefined = func.asm_defined_pseudos();
     let defs: HashMap<PseudoId, &Instruction> = func
         .blocks
         .iter()
         .flat_map(|bb| &bb.insns)
         .filter_map(|insn| insn.target.map(|t| (t, insn)))
-        .filter(|(t, _)| !redefined.contains(t))
         .collect();
     let values = ValueWalk { func, defs: &defs };
     let shareable = |a: PinnedValue, b: PinnedValue| match (a, b) {

@@ -113,9 +113,6 @@ fn forwarding(func: &Function, types: &TypeTable) -> HashMap<PseudoId, PseudoId>
             }
         }
     }
-    // An inline-asm output is a second definition of its pseudo, so it is
-    // never a copy's safe source; see `Function::asm_defined_pseudos`.
-    let multiply_defined = func.asm_defined_pseudos();
     for insn in func.blocks.iter().flat_map(|b| &b.insns) {
         if let (Some(t), Some(typ)) = (insn.target, insn.typ) {
             shape.insert(
@@ -126,9 +123,6 @@ fn forwarding(func: &Function, types: &TypeTable) -> HashMap<PseudoId, PseudoId>
                 },
             );
         }
-    }
-    for p in &multiply_defined {
-        shape.remove(p);
     }
 
     let mut forward = HashMap::new();
@@ -141,7 +135,7 @@ fn forwarding(func: &Function, types: &TypeTable) -> HashMap<PseudoId, PseudoId>
         };
         // A `Sym` target names storage, and uses of it are addresses, not
         // the value copied in.
-        if !func.is_plain_temp(target) || multiply_defined.contains(&target) {
+        if !func.is_plain_temp(target) {
             continue;
         }
         let src = insn.src[0];

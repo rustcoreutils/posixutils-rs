@@ -3059,36 +3059,25 @@ impl<'a> super::linearize::Linearizer<'a> {
             flag_carriers.push(carrier);
 
             // Non-memory output (register or value class): allocate a
-            // fresh pseudo for the asm to write into.
+            // fresh pseudo defined exclusively by the `Opcode::Asm`
+            // instruction (preserving strict SSA I1).
             let pseudo = self.alloc_pseudo();
 
-            // For read-write outputs ("+r"), load the initial value into the SAME pseudo
-            // so that input and output use the same register — unless a
-            // tied matching input (e.g. `"0"(x)`) will later supply its own
-            // value via a Copy into the same pseudo, which would otherwise
-            // produce a double-definition (and violates the SSA-style
-            // validator invariant after optimization).
-            if is_readwrite {
-                if !tied_inputs[output_idx] {
-                    // Through the resolved place, so the operand expression
-                    // runs once for the read and the write.
-                    let val = self.load_rmw_place(&place, typ);
-                    self.emit(
-                        Instruction::new(Opcode::Copy)
-                            .with_target(pseudo)
-                            .with_src(val)
-                            .with_type(typ)
-                            .with_size(size),
-                    );
-                }
+            // For read-write outputs ("+r"), evaluate the initial value into
+            // its own input pseudo and tie it to this output via
+            // `matching_output` — unless an explicit tied input (e.g.
+            // `"0"(x)`) will supply the input value for this output.
+            if is_readwrite && !tied_inputs[output_idx] {
+                // Through the resolved place, so the operand expression
+                // runs once for the read and the write.
+                let val = self.load_rmw_place(&place, typ);
 
-                // Also add as input, using the SAME pseudo and marking as matching
-                // the output. Per GCC convention, '+' creates one operand number
-                // shared by both output and input.
+                // Per GCC convention, '+' creates a hidden input tied to the
+                // output and numbered after all explicit inputs.
                 ir_inputs.push(AsmConstraint {
-                    pseudo, // Same pseudo as output - ensures same register
+                    pseudo: val,
                     name: name.clone(),
-                    matching_output: Some(ir_outputs.len()), // matches the output about to be pushed
+                    matching_output: Some(ir_outputs.len()),
                     constraint: op.constraint.clone(),
                     class,
                     size,
@@ -3112,7 +3101,10 @@ impl<'a> super::linearize::Linearizer<'a> {
             output_places.push(place);
         }
 
-        // Process input operands
+        // Process input operands. Track the first tied input pseudo for each
+        // output so a repeated tie (two inputs matching the same output) reuses
+        // the input value rather than referencing the output's SSA pseudo.
+        let mut first_tied_input: Vec<Option<PseudoId>> = vec![None; ir_outputs.len()];
         for ((op, &class), &repeated_tie) in inputs.iter().zip(&input_classes).zip(&repeated_ties) {
             let is_memory = class.is_memory_only();
             let matching = class.tied;
@@ -3137,28 +3129,22 @@ impl<'a> super::linearize::Linearizer<'a> {
             };
             let size = self.asm_operand_width(typ);
 
-            // For matching constraints (like "0"), we need to load the input value
-            // into the matched output's pseudo so they use the same register
+            // For matching constraints (like "0"), keep the input value in its
+            // own SSA pseudo and record `matching_output`; the allocator
+            // coalesces dead tied inputs with the output register and codegen
+            // emits any needed prologue move into the output's register.
             let mut memory_offset = 0;
             let mut memory_space = crate::types::AddressSpace::Generic;
             let pseudo = if let Some(match_idx) = matching {
                 if repeated_tie {
-                    // The value an earlier tie already put there.
-                    ir_outputs[match_idx].pseudo
+                    first_tied_input
+                        .get(match_idx)
+                        .and_then(|&p| p)
+                        .unwrap_or_else(|| self.asm_value(&op.expr, typ))
                 } else if match_idx < ir_outputs.len() {
-                    // Use the matched output's pseudo
-                    let out_pseudo = ir_outputs[match_idx].pseudo;
-                    // Load the input value into the output's pseudo
                     let val = self.asm_value(&op.expr, typ);
-                    // Copy val to out_pseudo so they share the same register
-                    self.emit(
-                        Instruction::new(Opcode::Copy)
-                            .with_target(out_pseudo)
-                            .with_src(val)
-                            .with_type(typ)
-                            .with_size(size),
-                    );
-                    out_pseudo
+                    first_tied_input[match_idx] = Some(val);
+                    val
                 } else {
                     self.asm_value(&op.expr, typ)
                 }

@@ -3913,24 +3913,6 @@ impl Function {
         self.sret
     }
 
-    /// The pseudos an inline `asm` writes as outputs.
-    ///
-    /// An asm output is a second definition of its pseudo, the one invariant
-    /// I1 deliberately exempts, so for these "the instruction that defines
-    /// %n" says nothing about the value: a tied operand (`"0"(x)`) is even
-    /// written as a `Copy` into the output pseudo *before* the asm. Every
-    /// pass that follows a pseudo to its definition, or folds a use of it,
-    /// leaves these alone; asking here keeps them answering alike, because a
-    /// pass that folds what the others would not is the one that miscompiles.
-    pub fn asm_defined_pseudos(&self) -> HashSet<PseudoId> {
-        self.blocks
-            .iter()
-            .flat_map(|bb| &bb.insns)
-            .filter_map(|insn| insn.extra().asm_data.as_deref())
-            .flat_map(|asm| asm.outputs.iter().map(|o| o.pseudo))
-            .collect()
-    }
-
     /// The type the caller passes for the parameter an `Arg(arg)` pseudo
     /// carries, or `None` for the hidden sret pointer, which is no declared
     /// parameter.
@@ -6587,47 +6569,6 @@ mod tests {
         let mut phi = Instruction::phi(PseudoId(2), types.int_id, Bits::new(32));
         phi.phi_list = vec![(BasicBlockId(1), PseudoId(1))];
         assert_eq!(phi.phi_source_dest(), None, "a phi feeds nothing");
-    }
-
-    /// Every asm output across the function, and nothing else.
-    #[test]
-    fn test_asm_defined_pseudos() {
-        let types = TypeTable::new(&Target::host());
-        let asm = |outs: &[u32]| {
-            Instruction::asm(AsmData {
-                template: String::new(),
-                outputs: outs
-                    .iter()
-                    .map(|&n| AsmConstraint::new(PseudoId(n), "=r", Arch::X86_64, Bits::new(32)))
-                    .collect(),
-                inputs: vec![AsmConstraint::new(
-                    PseudoId(9),
-                    "r",
-                    Arch::X86_64,
-                    Bits::new(32),
-                )],
-                clobbers: vec![],
-                goto_labels: vec![],
-            })
-        };
-        let mut f = Function::new("f", types.void_id);
-        assert!(f.asm_defined_pseudos().is_empty());
-        let mut b0 = BasicBlock::new(BasicBlockId(0));
-        b0.add_insn(asm(&[1, 2]));
-        b0.add_insn(Instruction::unop(
-            Opcode::Copy,
-            PseudoId(3),
-            PseudoId(1),
-            types.int_id,
-            Bits::new(32),
-        ));
-        let mut b1 = BasicBlock::new(BasicBlockId(1));
-        b1.add_insn(asm(&[4]));
-        f.add_block(b0);
-        f.add_block(b1);
-        let got = f.asm_defined_pseudos();
-        let want: HashSet<PseudoId> = [1, 2, 4].into_iter().map(PseudoId).collect();
-        assert_eq!(got, want);
     }
 
     #[test]

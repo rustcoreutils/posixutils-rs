@@ -22,9 +22,6 @@
 // * A `Sym` names storage, not a value: a struct-returning call writes
 //   through one as its `target`. Folding a use of it would replace an
 //   address with a number.
-// * An inline-asm output is a second definition of its pseudo that invariant
-//   I1 deliberately exempts; folding a use of one past the asm's write is a
-//   wrong value.
 // * A block whose address is taken (`&&label`) is reachable by a route that
 //   has no CFG edge, and an `asm goto` block ends in an ordinary `Br` while
 //   the assembly may jump to any of its labels. Both are marked from what
@@ -135,13 +132,6 @@ impl<V: Lattice> Sparse<V> {
                 PseudoKind::Arg(_) | PseudoKind::Undef | PseudoKind::FVal(_) => V::BOTTOM,
                 _ => V::TOP,
             };
-        }
-        // See `Function::asm_defined_pseudos`.
-        for out in func.asm_defined_pseudos() {
-            self.unfoldable.insert(out);
-            if let Some(cell) = self.vals.get_mut(out.0 as usize) {
-                *cell = V::BOTTOM;
-            }
         }
     }
 
@@ -366,6 +356,15 @@ pub(crate) trait SparseAnalysis {
                 self.after_terminator(func, (b, i));
             }
             Opcode::IndirectBr => self.mark_all_successors(func, b),
+            Opcode::Asm => {
+                if let Some(asm) = insn.extra().asm_data.as_deref() {
+                    for out in &asm.outputs {
+                        if !out.is_memory() {
+                            self.set(out.pseudo, Self::V::BOTTOM);
+                        }
+                    }
+                }
+            }
             _ => {
                 let Some(target) = insn.target else {
                     return;

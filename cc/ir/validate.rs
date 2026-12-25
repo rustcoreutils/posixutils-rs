@@ -11,13 +11,10 @@
 // as part of φ-elimination.
 //
 //   I1 — SINGLE-DEF SSA TARGETS
-//        Every `PseudoId` that appears as an instruction's `target` must
-//        appear as such at most once across the function. SSA single-def is
-//        what pseudo-merging passes (copyprop, CSE, GVN, SCCP) rely on.
-//
-//        Inline-asm output operands are excluded: the linearizer emits
-//        matched/in-out constraints (`"+r"(x)`, `"0"(x)`) with one pseudo
-//        serving as both the load result and the asm output.
+//        Every `PseudoId` defined by an instruction (`insn.target`, or a
+//        non-memory inline-asm output) must be defined at most once across
+//        the function. SSA single-def is what value analyses and passes
+//        (copyprop, facts, memloc, SCCP, VRP, devirt) rely on.
 //
 //   I2 — A MEMORY BARRIER IS A DCE ROOT
 //        A property of the opcode table, not of any program; see below.
@@ -604,10 +601,20 @@ impl<'a> Walk<'a> {
             opcode: insn.op,
         };
 
-        // I1 and I9 -- recorded here, judged in `finish`.
+        // I1 and I9 -- recorded here, judged in `finish`. Non-memory inline-asm
+        // outputs are ordinary SSA definitions, with no exemption.
         if self.stage == Stage::Ssa {
             if let Some(t) = insn.target {
                 self.defs.entry(t).or_default().push(at);
+            }
+            if insn.op == Opcode::Asm {
+                if let Some(asm) = insn.extra().asm_data.as_deref() {
+                    for out in &asm.outputs {
+                        if !out.is_memory() {
+                            self.defs.entry(out.pseudo).or_default().push(at);
+                        }
+                    }
+                }
             }
         }
 
@@ -1210,11 +1217,10 @@ mod tests {
         }
     }
 
-    /// Scope check: inline-asm outputs are NOT counted as SSA defs. The
-    /// linearizer emits matched/in-out constraints (`"+r"(x)`, `"0"(x)`)
-    /// with the load result and the asm output sharing one pseudo.
+    /// I1: non-memory inline-asm outputs are ordinary SSA definitions; sharing
+    /// one with a prior `Copy` is a multiple-definition violation.
     #[test]
-    fn validate_does_not_flag_asm_outputs() {
+    fn validate_flags_multi_def_asm_output() {
         use crate::ir::{AsmConstraint, AsmData};
 
         let mut func = fresh_func("asm_scope");
@@ -1239,8 +1245,12 @@ mod tests {
         }));
         push(&mut func, asm);
 
-        // Asm outputs are ignored; no error.
-        assert!(validate_function(&func).is_ok());
+        let errors = validate_function(&func).unwrap_err();
+        assert!(errors.iter().any(|e| matches!(
+            &e.kind,
+            Invariant::MultipleDefinitions { pseudo, sites }
+                if *pseudo == PseudoId(2) && sites.len() == 2
+        )));
     }
 
     /// `PhiSource.phi_list` carries a back-pointer to the destination Phi's

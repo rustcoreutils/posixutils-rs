@@ -125,12 +125,6 @@ impl AddrMap {
                 }
             }
         }
-        // An inline-asm output has no one defining instruction (see
-        // `Function::asm_defined_pseudos`). Leaving them out of the map makes
-        // the walk stop there and answer `Unknown`, which is the safe end.
-        for out in func.asm_defined_pseudos() {
-            defs.remove(&out);
-        }
         assert_eq!(
             func.form,
             super::IrForm::Ssa,
@@ -1068,13 +1062,6 @@ mod tests {
 
         let mut bb = BasicBlock::new(BasicBlockId(0));
         bb.add_insn(Instruction::new(Opcode::Entry));
-        // %10 = copy %0 -- the tied-operand setup, before the asm.
-        bb.add_insn(
-            Instruction::new(Opcode::Copy)
-                .with_target(PseudoId(10))
-                .with_src(PseudoId(0))
-                .with_type_and_size(i64t, Bits::new(64)),
-        );
         let mut asm = Instruction::new(Opcode::Asm);
         asm.extra_mut().asm_data = Some(Box::new(crate::ir::AsmData {
             template: String::new(),
@@ -1084,7 +1071,15 @@ mod tests {
                 crate::target::Arch::X86_64,
                 Bits::new(64),
             )],
-            inputs: vec![],
+            inputs: vec![crate::ir::AsmConstraint {
+                matching_output: Some(0),
+                ..crate::ir::AsmConstraint::new(
+                    PseudoId(0),
+                    "0",
+                    crate::target::Arch::X86_64,
+                    Bits::new(64),
+                )
+            }],
             clobbers: vec![],
             goto_labels: vec![],
         }));
@@ -1100,11 +1095,11 @@ mod tests {
         f.entry = BasicBlockId(0);
 
         let am = AddrMap::build(&f);
-        let loc = am.location_of(&f, &f.blocks[0].insns[3]);
+        let loc = am.location_of(&f, &f.blocks[0].insns[2]);
         assert_eq!(
             loc.base,
             MemBase::Unknown,
-            "the asm redefines %10, so its pre-asm Copy says nothing about it"
+            "the asm defines %10 opaquely, so AddrMap must report Unknown"
         );
     }
 

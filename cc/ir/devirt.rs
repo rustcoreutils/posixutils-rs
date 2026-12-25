@@ -125,15 +125,8 @@ fn known_functions(
     let mut known = HashMap::new();
     let mut copies = Vec::new();
     let am = AddrMap::build(func);
-    // An inline asm output rewrites its pseudo in place (bypassing SSA's
-    // single-definition guarantee), so a prior `SymAddr`/`Load`/`Copy` into
-    // that pseudo is not the value held after the asm (IRCORE-1/OPT-1).
-    let asm_defs = func.asm_defined_pseudos();
     for insn in func.blocks.iter().flat_map(|b| &b.insns) {
         let Some(target) = insn.target else { continue };
-        if asm_defs.contains(&target) {
-            continue;
-        }
         match insn.op {
             Opcode::SymAddr => {
                 let Some(&sym) = insn.src.first() else {

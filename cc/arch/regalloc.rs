@@ -1878,9 +1878,24 @@ pub(crate) fn asm_must_differ(asm: &crate::ir::AsmData) -> Vec<(PseudoId, Pseudo
         .map(|o| o.pseudo)
         .collect();
     let mut pairs = Vec::new();
-    for out in asm.outputs.iter().filter(|o| !o.is_memory()) {
-        if out.is_early_clobber() {
-            pairs.extend(asm.inputs.iter().map(|i| (out.pseudo, i.pseudo)));
+    for (out_idx, out) in asm.outputs.iter().enumerate() {
+        if out.is_memory() {
+            continue;
+        }
+        // A tied output (`+r` or matched by `"0"`) has its tied input loaded
+        // into the output's register BEFORE the template runs, so it must
+        // differ from every OTHER input (just like an early-clobber), while
+        // remaining free to share a register with its own tied input.
+        let has_tied_input = asm
+            .inputs
+            .iter()
+            .any(|i| i.matching_output == Some(out_idx));
+        if out.is_early_clobber() || has_tied_input {
+            for i in &asm.inputs {
+                if i.matching_output != Some(out_idx) {
+                    pairs.push((out.pseudo, i.pseudo));
+                }
+            }
         }
         pairs.extend(addresses.iter().map(|&a| (out.pseudo, a)));
     }
@@ -1890,21 +1905,31 @@ pub(crate) fn asm_must_differ(asm: &crate::ir::AsmData) -> Vec<(PseudoId, Pseudo
     pairs
 }
 
-/// Walk `func` and collect every `Opcode::Copy` instruction's
-/// `(target, src)` pair as a coalescing candidate. Skips Copies
-/// without a target or with `src.len() != 1` (degenerate cases).
+/// Walk `func` and collect every `Opcode::Copy` instruction's `(target, src)`
+/// pair — plus tied inline-asm `(output, input)` pairs — as coalescing
+/// candidates. Skips Copies without a target or with `src.len() != 1`.
 pub fn find_copy_coalesce_candidates(func: &Function) -> Vec<(PseudoId, PseudoId)> {
     let mut out = Vec::new();
     for block in &func.blocks {
         for insn in &block.insns {
-            if insn.op != Opcode::Copy {
-                continue;
-            }
-            if insn.src.len() != 1 {
-                continue;
-            }
-            if let (Some(target), Some(&src)) = (insn.target, insn.src.first()) {
-                out.push((target, src));
+            if insn.op == Opcode::Copy {
+                if insn.src.len() == 1 {
+                    if let (Some(target), Some(&src)) = (insn.target, insn.src.first()) {
+                        out.push((target, src));
+                    }
+                }
+            } else if insn.op == Opcode::Asm {
+                if let Some(asm) = insn.extra().asm_data.as_deref() {
+                    for input in &asm.inputs {
+                        if let Some(idx) = input.matching_output {
+                            if let Some(output) = asm.outputs.get(idx) {
+                                if !output.is_memory() && output.pseudo != input.pseudo {
+                                    out.push((output.pseudo, input.pseudo));
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
     }

@@ -122,9 +122,6 @@ impl ConstMap {
                 }
             }
         }
-        // An inline-asm output's recorded definition says nothing about its
-        // value; see `Function::asm_defined_pseudos`.
-        poisoned.extend(func.asm_defined_pseudos());
 
         for id in poisoned {
             copies.remove(&id);
@@ -717,28 +714,38 @@ mod tests {
         );
     }
 
-    /// An inline-asm output is defined twice, once by the asm, so a copy
-    /// into it says nothing about its value.
+    /// An inline-asm output is defined exclusively by `Opcode::Asm` (strict
+    /// SSA), so `ConstMap` treats it as an unknown opaque value.
     #[test]
     fn an_asm_output_is_no_copy() {
         let mut f = chain(7, 32, 8);
+        f.add_pseudo(Pseudo::reg(PseudoId(9), 9));
+        f.next_pseudo = 10;
         let mut asm = Instruction::new(Opcode::Asm);
         asm.extra_mut().asm_data = Some(Box::new(crate::ir::AsmData {
             template: String::new(),
             outputs: vec![crate::ir::AsmConstraint::new(
-                PseudoId(2),
+                PseudoId(9),
                 "=r",
                 crate::target::Arch::X86_64,
                 Bits::new(32),
             )],
-            inputs: vec![],
+            inputs: vec![crate::ir::AsmConstraint {
+                matching_output: Some(0),
+                ..crate::ir::AsmConstraint::new(
+                    PseudoId(2),
+                    "0",
+                    crate::target::Arch::X86_64,
+                    Bits::new(32),
+                )
+            }],
             clobbers: vec![],
             goto_labels: vec![],
         }));
         f.blocks[0].insns.insert(2, asm);
         let m = ConstMap::new(&f);
-        assert_eq!(m.get(PseudoId(2)), None);
-        assert_eq!(m.root(PseudoId(2), 32), PseudoId(2));
+        assert_eq!(m.get(PseudoId(9)), None);
+        assert_eq!(m.root(PseudoId(9), 32), PseudoId(9));
     }
 
     /// A shared DAG of `Select` combinators must run in linear time via

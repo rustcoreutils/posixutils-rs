@@ -107,7 +107,6 @@ struct Solver {
     /// (including into an `addr_taken` block's dominance frontier), so we fall
     /// back to single-predecessor-only `entry_fact` for soundness.
     has_addr_taken: bool,
-    asm_defs: HashSet<PseudoId>,
     /// Blocks whose incoming edge has (or had) a refinement for each pseudo.
     fact_sites: HashMap<PseudoId, Vec<BasicBlockId>>,
     /// Ranges that hold on a CFG edge. `BTreeMap` so iteration order, and
@@ -125,6 +124,17 @@ impl Solver {
         for insn in func.blocks.iter().flat_map(|bb| &bb.insns) {
             if let Some(w) = insn.target.and_then(|t| widths.get_mut(t.0 as usize)) {
                 *w = insn.size.get();
+            }
+            if insn.op == Opcode::Asm {
+                if let Some(asm) = insn.extra().asm_data.as_deref() {
+                    for out in &asm.outputs {
+                        if !out.is_memory() {
+                            if let Some(w) = widths.get_mut(out.pseudo.0 as usize) {
+                                *w = out.size.get();
+                            }
+                        }
+                    }
+                }
             }
         }
         let mut core = Sparse::new(func, |_| RVal::Top);
@@ -157,7 +167,6 @@ impl Solver {
             .collect();
         let has_addr_taken = !addr_taken.is_empty();
         let (dom_intervals, prev_refinable) = build_dom_index(func, &dom, &preds, &addr_taken);
-        let asm_defs = func.asm_defined_pseudos();
         Solver {
             // A constant carries no width of its own; it is read at whatever
             // width its consumer asks for. See `operand`.
@@ -170,7 +179,6 @@ impl Solver {
             dom_intervals,
             prev_refinable,
             has_addr_taken,
-            asm_defs,
             fact_sites: HashMap::new(),
             edge_facts: HashMap::new(),
             edge_moves: HashMap::new(),
@@ -234,9 +242,6 @@ impl Solver {
     /// a single variable is tested thousands of times in one function so lookup
     /// stays O(1) even on 20,000-branch functions.
     fn entry_fact(&self, block: BasicBlockId, id: PseudoId) -> Option<Range> {
-        if self.asm_defs.contains(&id) {
-            return None;
-        }
         // If any block in the function has its address taken (`&&label`),
         // indirect jumps can enter that block and reach its dominance frontier
         // bypassing static dominators; restrict to the immediate single

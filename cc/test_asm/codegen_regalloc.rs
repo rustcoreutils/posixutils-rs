@@ -361,3 +361,63 @@ void zero_store(long *p) { *p = 0; }
     assert_body_contains(&asm, "add_4096", "#4096", "shifted 12-bit add immediate");
     assert_body_contains(&asm, "zero_store", "str xzr, [x0]", "zero store via xzr");
 }
+
+/// A single-use integer comparison feeding an immediately following `Cbr` must
+/// fuse into `cmp; jcc` / `cmp; b.cond` without materializing a boolean via
+/// `setcc`/`cset` (ISEL-6).
+#[test]
+fn compare_and_branch_fuses_without_setcc_or_cset() {
+    let src = "\
+int lt_branch(int a, int b) { if (a < b) return 11; return 22; }
+unsigned ult_branch(unsigned a, unsigned b) { if (a < b) return 33; return 44; }
+";
+    let x86 = asm_for_with("cmp_cbr_x86", X86_64_LINUX, src, &["-O2"]);
+    assert_body_lacks(&x86, "lt_branch", "setl", "fused cmp+jcc skips setcc");
+    assert_body_contains(&x86, "lt_branch", "jl ", "signed branch directly from cmp");
+    assert_body_lacks(&x86, "ult_branch", "setb", "fused cmp+jcc skips setcc");
+    assert_body_contains(
+        &x86,
+        "ult_branch",
+        "jb ",
+        "unsigned branch directly from cmp",
+    );
+
+    let a64 = asm_for_with("cmp_cbr_a64", AARCH64_LINUX, src, &["-O2"]);
+    assert_body_lacks(&a64, "lt_branch", "cset", "fused cmp+b.cond skips cset");
+    assert_body_contains(
+        &a64,
+        "lt_branch",
+        "b.lt ",
+        "signed branch directly from cmp",
+    );
+    assert_body_lacks(&a64, "ult_branch", "cset", "fused cmp+b.cond skips cset");
+    assert_body_contains(
+        &a64,
+        "ult_branch",
+        "b.lo ",
+        "unsigned branch directly from cmp",
+    );
+}
+
+/// Switches with >= 8 cases lower to a balanced O(log N) binary search tree
+/// using signed (`jl`/`b.lt`) or unsigned (`jb`/`b.lo`) splits (ISEL-7).
+#[test]
+fn large_switch_lowers_to_binary_search_tree() {
+    let mut signed_cases = String::new();
+    let mut unsigned_cases = String::new();
+    for i in 0..16 {
+        signed_cases.push_str(&format!("case {}: return {};\n", i * 3 - 20, i + 1));
+        unsigned_cases.push_str(&format!("case {}U: return {};\n", i * 5 + 100, i + 1));
+    }
+    let src = format!(
+        "int sw_s(int x) {{ switch (x) {{ {signed_cases} default: return -1; }} }}\n\
+         int sw_u(unsigned x) {{ switch (x) {{ {unsigned_cases} default: return -1; }} }}\n"
+    );
+    let x86 = asm_for_with("sw_tree_x86", X86_64_LINUX, &src, &["-O2"]);
+    assert_body_contains(&x86, "sw_s", "jl ", "signed binary-search split");
+    assert_body_contains(&x86, "sw_u", "jb ", "unsigned binary-search split");
+
+    let a64 = asm_for_with("sw_tree_a64", AARCH64_LINUX, &src, &["-O2"]);
+    assert_body_contains(&a64, "sw_s", "b.lt ", "signed binary-search split");
+    assert_body_contains(&a64, "sw_u", "b.lo ", "unsigned binary-search split");
+}

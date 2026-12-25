@@ -249,8 +249,9 @@ impl Aarch64CodeGen {
         let frame_info = (total_frame, callee_saved.clone(), callee_saved_fp.clone());
 
         // Emit basic blocks
+        let single_use = crate::arch::codegen::single_use_pseudos(func);
         for block in &func.blocks {
-            self.emit_block(block, &frame_info, types);
+            self.emit_block(block, &frame_info, types, &single_use);
         }
         // The frame the prologue allocates, frame record and saved
         // registers included: gcc's measure here, the return address being

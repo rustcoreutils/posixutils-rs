@@ -308,7 +308,19 @@ impl X86_64CodeGen {
         self.emit_move_to_loc(result_reg, &dst_loc, size);
     }
 
-    pub(super) fn emit_compare(&mut self, insn: &Instruction, types: &TypeTable) {
+    /// Emit only the comparison (`cmp`) for an integer compare instruction,
+    /// leaving CPU flags set and returning its `CondCode`. Used both by
+    /// [`Self::emit_compare`] and by fused compare+`Cbr` lowering (ISEL-6).
+    ///
+    /// Uses `scratch_a` and `scratch_b` (only scratch registers when fused) so
+    /// no allocatable register is overwritten.
+    pub(super) fn emit_compare_flags(
+        &mut self,
+        insn: &Instruction,
+        types: &TypeTable,
+        work_reg: Reg,
+        scratch: Reg,
+    ) -> Option<CondCode> {
         // Compared at the operands' width; the result is an `int`.
         let size = insn
             .operand_type()
@@ -317,23 +329,9 @@ impl X86_64CodeGen {
         let op_size = OperandSize::from_bits(size);
         let (src1, src2) = match (insn.src.first(), insn.src.get(1)) {
             (Some(&s1), Some(&s2)) => (s1, s2),
-            _ => return,
-        };
-        let target = match insn.target {
-            Some(t) => t,
-            None => return,
+            _ => return None,
         };
 
-        // Get target location to determine work register
-        let dst_loc = self.get_location(target);
-        // Use target's register if available, otherwise use R11 as scratch
-        // This avoids clobbering other live registers (like Rax)
-        let work_reg = match &dst_loc {
-            Loc::Reg(r) => *r,
-            _ => Reg::R11,
-        };
-
-        // Map opcode to condition code
         let cc = match insn.op {
             Opcode::SetEq => CondCode::Eq,
             Opcode::SetNe => CondCode::Ne,
@@ -345,22 +343,13 @@ impl X86_64CodeGen {
             Opcode::SetBe => CondCode::Ule,
             Opcode::SetA => CondCode::Ugt,
             Opcode::SetAe => CondCode::Uge,
-            _ => return,
-        };
-
-        // Through a scratch other than the work register.
-        let scratch = if work_reg == Reg::R10 {
-            Reg::R11
-        } else {
-            Reg::R10
+            _ => return None,
         };
 
         // The IR does not say how a narrow operand is extended in its
         // register or slot -- that is the consumer's decision -- so an
         // operand narrower than 32 bits is extended here, the way the
-        // comparison reads it: signed for a signed one, zero otherwise. A
-        // 16-bit lane loaded with `movswl` was compared with a constant -128
-        // whose slot held it zero-extended, as 65408.
+        // comparison reads it: signed for a signed one, zero otherwise.
         let narrow = insn
             .operand_type()
             .map_or(insn.operand_width(), |t| types.value_bits(t));
@@ -398,12 +387,10 @@ impl X86_64CodeGen {
                 dst: GpOperand::Reg(work_reg),
             });
         } else {
-            // Get src1 location to see if we need to move it
             let src1_loc = self.get_location(src1);
             let cmp_reg = match &src1_loc {
-                Loc::Reg(r) => *r, // Compare directly in src1's register
+                Loc::Reg(r) => *r,
                 _ => {
-                    // src1 is not in a register, move to work_reg
                     self.emit_move(src1, work_reg, size);
                     work_reg
                 }
@@ -416,6 +403,26 @@ impl X86_64CodeGen {
                 dst: GpOperand::Reg(cmp_reg),
             });
         }
+        Some(cc)
+    }
+
+    pub(super) fn emit_compare(&mut self, insn: &Instruction, types: &TypeTable) {
+        let Some(target) = insn.target else {
+            return;
+        };
+        let dst_loc = self.get_location(target);
+        let work_reg = match &dst_loc {
+            Loc::Reg(r) => *r,
+            _ => Reg::R11,
+        };
+        let scratch = if work_reg == Reg::R10 {
+            Reg::R11
+        } else {
+            Reg::R10
+        };
+        let Some(cc) = self.emit_compare_flags(insn, types, work_reg, scratch) else {
+            return;
+        };
 
         // LIR: setCC instruction - use work_reg for the result
         self.push_lir(X86Inst::SetCC { cc, dst: work_reg });

@@ -1698,13 +1698,17 @@ impl<'a> super::linearize::Linearizer<'a> {
                 .map(|((lo, hi), bb)| (*lo as i64, *hi as i64, *bb))
                 .collect();
 
-            // Emit switch instruction
-            self.emit(Instruction::switch_insn(
-                switch_val,
-                switch_cases.clone(),
-                Some(default_target),
-                size,
-            ));
+            // Emit switch instruction (preserving `cmp_type` so backends know
+            // the switch's signedness for binary-search lowering).
+            self.emit(
+                Instruction::switch_insn(
+                    switch_val,
+                    switch_cases.clone(),
+                    Some(default_target),
+                    size,
+                )
+                .with_type(cmp_type),
+            );
 
             // Link CFG edges from current block to all case/default/exit blocks
             if let Some(current) = self.current_bb {

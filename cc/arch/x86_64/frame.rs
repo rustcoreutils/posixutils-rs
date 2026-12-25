@@ -424,8 +424,9 @@ impl X86_64CodeGen {
         }
 
         // Emit basic blocks
+        let single_use = crate::arch::codegen::single_use_pseudos(func);
         for block in &func.blocks {
-            self.emit_block(block, types);
+            self.emit_block(block, types, &single_use);
         }
         self.base.record_stack_usage(func, frame_bytes);
 

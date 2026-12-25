@@ -287,21 +287,36 @@ impl Aarch64CodeGen {
         }
     }
 
-    pub(super) fn emit_compare(&mut self, insn: &Instruction, types: &TypeTable) {
+    /// Emit only the comparison (`cmp`) for an integer compare instruction,
+    /// leaving flags set and returning its `CondCode`. Shared by
+    /// [`Self::emit_compare`] and fused compare+`Cbr` lowering (ISEL-6).
+    pub(super) fn emit_compare_flags(
+        &mut self,
+        insn: &Instruction,
+        types: &TypeTable,
+    ) -> Option<CondCode> {
+        let cond = match insn.op {
+            Opcode::SetEq => CondCode::Eq,
+            Opcode::SetNe => CondCode::Ne,
+            Opcode::SetLt => CondCode::Slt,
+            Opcode::SetLe => CondCode::Sle,
+            Opcode::SetGt => CondCode::Sgt,
+            Opcode::SetGe => CondCode::Sge,
+            Opcode::SetB => CondCode::Ult,
+            Opcode::SetBe => CondCode::Ule,
+            Opcode::SetA => CondCode::Ugt,
+            Opcode::SetAe => CondCode::Uge,
+            _ => return None,
+        };
         // Compared at the operands' width; the result is an `int`.
         let raw_size = insn
             .operand_type()
             .map_or(insn.operand_width(), |t| types.value_bits(t));
         let size = raw_size.max(Bits::new(32));
-
         let op_size = OperandSize::from_bits(size);
         let (src1, src2) = match (insn.src.first(), insn.src.get(1)) {
             (Some(&s1), Some(&s2)) => (s1, s2),
-            _ => return,
-        };
-        let target = match insn.target {
-            Some(t) => t,
-            None => return,
+            _ => return None,
         };
 
         let is_narrow = raw_size < Bits::new(32) && raw_size.get() != 0;
@@ -372,26 +387,21 @@ impl Aarch64CodeGen {
             src1: src1_reg,
             src2: src2_operand,
         });
+        Some(cond)
+    }
+
+    pub(super) fn emit_compare(&mut self, insn: &Instruction, types: &TypeTable) {
+        let Some(target) = insn.target else {
+            return;
+        };
+        let Some(cond) = self.emit_compare_flags(insn, types) else {
+            return;
+        };
 
         let dst_loc = self.get_location(target);
         let dst_reg = match &dst_loc {
             Loc::Reg(r) => *r,
             _ => Reg::X16,
-        };
-
-        // Use cset to set register based on condition
-        let cond = match insn.op {
-            Opcode::SetEq => CondCode::Eq,
-            Opcode::SetNe => CondCode::Ne,
-            Opcode::SetLt => CondCode::Slt,
-            Opcode::SetLe => CondCode::Sle,
-            Opcode::SetGt => CondCode::Sgt,
-            Opcode::SetGe => CondCode::Sge,
-            Opcode::SetB => CondCode::Ult,  // unsigned less than (lo)
-            Opcode::SetBe => CondCode::Ule, // unsigned less than or equal
-            Opcode::SetA => CondCode::Ugt,  // unsigned greater than
-            Opcode::SetAe => CondCode::Uge, // unsigned greater than or equal (hs)
-            _ => return,
         };
 
         self.push_lir(Aarch64Inst::Cset { cond, dst: dst_reg });

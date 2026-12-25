@@ -2538,6 +2538,144 @@ pub fn create_codegen(target: Target, opts: CodegenOptions) -> Box<dyn CodeGener
     }
 }
 
+/// Pseudos read by exactly one instruction across the entire function.
+///
+/// Used by instruction selection to fuse a single-use integer comparison with
+/// an immediately following `Cbr` into `cmp; jcc/b.cond` without materializing
+/// a boolean register value (ISEL-6).
+pub(crate) fn single_use_pseudos(func: &Function) -> std::collections::HashSet<PseudoId> {
+    let mut counts: std::collections::HashMap<PseudoId, u32> = std::collections::HashMap::new();
+    for bb in &func.blocks {
+        for insn in &bb.insns {
+            crate::arch::regalloc::DefsUses::visit(insn, |p, is_def| {
+                if !is_def {
+                    counts.entry(p).and_modify(|c| *c += 1).or_insert(1);
+                }
+            });
+        }
+    }
+    counts
+        .into_iter()
+        .filter_map(|(p, c)| (c == 1).then_some(p))
+        .collect()
+}
+
+/// Whether `op` is an integer comparison that sets CPU flags for `Cbr` fusion.
+pub(crate) fn is_int_compare_op(op: Opcode) -> bool {
+    matches!(
+        op,
+        Opcode::SetEq
+            | Opcode::SetNe
+            | Opcode::SetLt
+            | Opcode::SetLe
+            | Opcode::SetGt
+            | Opcode::SetGe
+            | Opcode::SetB
+            | Opcode::SetBe
+            | Opcode::SetA
+            | Opcode::SetAe
+    )
+}
+
+/// Balanced binary search plan for `Opcode::Switch` (ISEL-7).
+pub(crate) enum SwitchPlan {
+    Linear(Vec<(i64, i64, crate::ir::BasicBlockId)>),
+    Tree {
+        unsigned: bool,
+        root: Box<SwitchNode>,
+    },
+}
+
+/// One node in a balanced binary search switch tree.
+pub(crate) enum SwitchNode {
+    /// Small sorted leaf tested linearly, followed by jump to default.
+    Leaf(Vec<(i64, i64, crate::ir::BasicBlockId)>),
+    /// Compare against `pivot`: branch to `eq_target` on `==` (if single-value
+    /// case), branch to `left` on `<` (signed or unsigned), else fall through
+    /// into `right`.
+    Pivot {
+        pivot: i64,
+        eq_target: Option<crate::ir::BasicBlockId>,
+        left: Box<SwitchNode>,
+        right: Box<SwitchNode>,
+    },
+}
+
+/// Plan a `switch` dispatch: small switches (`< 8` cases) or untyped/no-default
+/// switches stay linear; larger switches become a balanced O(log N) binary
+/// search tree sorted in the exact signed or unsigned order of `switch_size`.
+pub(crate) fn plan_switch(
+    cases: &[(i64, i64, crate::ir::BasicBlockId)],
+    switch_size: Bits,
+    unsigned: Option<bool>,
+    has_default: bool,
+) -> SwitchPlan {
+    const TREE_THRESHOLD: usize = 8;
+    const LEAF_LIMIT: usize = 4;
+
+    let Some(unsigned) = unsigned else {
+        return SwitchPlan::Linear(cases.to_vec());
+    };
+    if !has_default || cases.len() < TREE_THRESHOLD {
+        return SwitchPlan::Linear(cases.to_vec());
+    }
+
+    let is32 = switch_size <= Bits::new(32);
+    // Map each case bound to a monotonically ordered `u64` key matching the
+    // CPU's `<` comparison at `switch_size` (`Ult` when unsigned, `Slt` when
+    // signed).
+    let order_key = |v: i64| -> u64 {
+        match (is32, unsigned) {
+            (true, true) => u64::from(v as u32),
+            (true, false) => ((v as i32) as u32 ^ 0x8000_0000) as u64,
+            (false, true) => v as u64,
+            (false, false) => (v as u64) ^ (1u64 << 63),
+        }
+    };
+
+    let mut sorted = cases.to_vec();
+    sorted.sort_by_key(|&(lo, hi, _)| (order_key(lo), order_key(hi)));
+
+    // Verify every range is valid (`lo <= hi`) and strictly disjoint from its
+    // predecessor (`prev.hi < cur.lo`); fall back to linear otherwise.
+    for (i, &(lo, hi, _)) in sorted.iter().enumerate() {
+        if order_key(lo) > order_key(hi) {
+            return SwitchPlan::Linear(cases.to_vec());
+        }
+        if i > 0 && order_key(sorted[i - 1].1) >= order_key(lo) {
+            return SwitchPlan::Linear(cases.to_vec());
+        }
+    }
+
+    fn build(slice: &[(i64, i64, crate::ir::BasicBlockId)], leaf_limit: usize) -> Box<SwitchNode> {
+        if slice.len() <= leaf_limit {
+            return Box::new(SwitchNode::Leaf(slice.to_vec()));
+        }
+        let mid = slice.len() / 2;
+        let (lo, hi, bb) = slice[mid];
+        if lo == hi {
+            Box::new(SwitchNode::Pivot {
+                pivot: lo,
+                eq_target: Some(bb),
+                left: build(&slice[..mid], leaf_limit),
+                right: build(&slice[mid + 1..], leaf_limit),
+            })
+        } else {
+            Box::new(SwitchNode::Pivot {
+                pivot: lo,
+                eq_target: None,
+                left: build(&slice[..mid], leaf_limit),
+                right: build(&slice[mid..], leaf_limit),
+            })
+        }
+    }
+
+    SwitchPlan::Tree {
+        unsigned,
+        root: build(&sorted, LEAF_LIMIT),
+    }
+}
+
 /// Compute the actual byte extent emitted by `emit_initializer_data(init, size)`.
 ///
 /// Flexible array members carry `size == 0` on the unbounded tail leaf, so the

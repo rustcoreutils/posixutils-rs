@@ -300,6 +300,7 @@ impl Aarch64CodeGen {
         block: &crate::ir::BasicBlock,
         frame_info: &(i64, Vec<Reg>, Vec<VReg>),
         types: &TypeTable,
+        single_use: &HashSet<PseudoId>,
     ) {
         // Always emit block ID label for consistency with jumps
         // (jumps reference blocks by ID, not by C label name)
@@ -315,10 +316,50 @@ impl Aarch64CodeGen {
             self.emit_jump_landing_pad();
         }
 
-        // Emit instructions
-        for insn in &block.insns {
+        // Emit instructions, fusing a single-use integer compare with an
+        // immediately following `Cbr` directly into `cmp; b.cond; b` (ISEL-6).
+        let insns = &block.insns;
+        let mut i = 0;
+        while i < insns.len() {
+            let insn = &insns[i];
+            if i + 1 < insns.len()
+                && crate::arch::codegen::is_int_compare_op(insn.op)
+                && insn.target.is_some_and(|t| {
+                    single_use.contains(&t)
+                        && insns[i + 1].op == Opcode::Cbr
+                        && insns[i + 1].src.first() == Some(&t)
+                })
+            {
+                let cbr = &insns[i + 1];
+                self.emit_loc(insn);
+                if self.base.verbose_asm {
+                    if let Some(text) =
+                        crate::arch::codegen::verbose_annotation(insn, &self.pseudos)
+                    {
+                        self.base.annotate_next(text);
+                    }
+                }
+                if let Some(cond) = self.emit_compare_flags(insn, types) {
+                    self.emit_loc(cbr);
+                    if let Some(target) = cbr.bb_true {
+                        self.push_lir(Aarch64Inst::BCond {
+                            cond,
+                            target: Label::block(&self.base.current_fn, target.0),
+                        });
+                    }
+                    if let Some(target) = cbr.bb_false {
+                        self.push_lir(Aarch64Inst::B {
+                            target: Label::block(&self.base.current_fn, target.0),
+                        });
+                    }
+                    i += 2;
+                    self.insn_pos += 2;
+                    continue;
+                }
+            }
             self.emit_insn(insn, frame_info, types);
             self.insn_pos += 1;
+            i += 1;
         }
     }
 
@@ -494,6 +535,33 @@ impl Aarch64CodeGen {
             ),
         };
 
+        let cases = insn.extra().switch_cases.clone();
+        let default_bb = insn.extra().switch_default;
+        let unsigned = insn.typ.map(|t| types.is_unsigned(t));
+        match crate::arch::codegen::plan_switch(&cases, switch_size, unsigned, default_bb.is_some())
+        {
+            crate::arch::codegen::SwitchPlan::Linear(list) => {
+                self.emit_switch_linear(val_reg, scratch2, op_size, &list, default_bb);
+            }
+            crate::arch::codegen::SwitchPlan::Tree { unsigned, root } => {
+                let lt_cc = if unsigned {
+                    CondCode::Ult
+                } else {
+                    CondCode::Slt
+                };
+                self.emit_switch_node(val_reg, scratch2, op_size, lt_cc, &root, default_bb);
+            }
+        }
+    }
+
+    fn emit_switch_linear(
+        &mut self,
+        val_reg: Reg,
+        scratch2: Reg,
+        op_size: OperandSize,
+        cases: &[(i64, i64, crate::ir::BasicBlockId)],
+        default_bb: Option<crate::ir::BasicBlockId>,
+    ) {
         let clamp_imm = |v: i64| {
             if op_size == OperandSize::B32 {
                 v as i32 as i64
@@ -503,7 +571,7 @@ impl Aarch64CodeGen {
         };
 
         // Delegate immediate encoding directly to `legalize` (ISEL-9).
-        for (lo, hi, target_bb) in insn.extra().switch_cases.clone() {
+        for &(lo, hi, target_bb) in cases {
             let target = Label::block(&self.base.current_fn, target_bb.0);
             if lo == hi {
                 self.push_lir(Aarch64Inst::Cmp {
@@ -519,9 +587,7 @@ impl Aarch64CodeGen {
             }
 
             // A GNU range `case lo ... hi:`, tested as
-            // `(x - lo) <=unsigned (hi - lo)`: subtracting the low endpoint
-            // wraps everything below it to a large unsigned value, so a single
-            // unsigned comparison decides both ends.
+            // `(x - lo) <=unsigned (hi - lo)`.
             self.push_lir(Aarch64Inst::Sub {
                 size: op_size,
                 src1: val_reg,
@@ -539,10 +605,57 @@ impl Aarch64CodeGen {
             });
         }
 
-        if let Some(default_bb) = insn.extra().switch_default {
+        if let Some(default_bb) = default_bb {
             self.push_lir(Aarch64Inst::B {
                 target: Label::block(&self.base.current_fn, default_bb.0),
             });
+        }
+    }
+
+    fn emit_switch_node(
+        &mut self,
+        val_reg: Reg,
+        scratch2: Reg,
+        op_size: OperandSize,
+        lt_cc: CondCode,
+        node: &crate::arch::codegen::SwitchNode,
+        default_bb: Option<crate::ir::BasicBlockId>,
+    ) {
+        match node {
+            crate::arch::codegen::SwitchNode::Leaf(cases) => {
+                self.emit_switch_linear(val_reg, scratch2, op_size, cases, default_bb);
+            }
+            crate::arch::codegen::SwitchNode::Pivot {
+                pivot,
+                eq_target,
+                left,
+                right,
+            } => {
+                let imm = if op_size == OperandSize::B32 {
+                    *pivot as i32 as i64
+                } else {
+                    *pivot
+                };
+                self.push_lir(Aarch64Inst::Cmp {
+                    size: op_size,
+                    src1: val_reg,
+                    src2: GpOperand::Imm(imm),
+                });
+                if let Some(eq_bb) = eq_target {
+                    self.push_lir(Aarch64Inst::BCond {
+                        cond: CondCode::Eq,
+                        target: Label::block(&self.base.current_fn, eq_bb.0),
+                    });
+                }
+                let left_label = self.next_unique_label("sw_lt");
+                self.push_lir(Aarch64Inst::BCond {
+                    cond: lt_cc,
+                    target: left_label.clone(),
+                });
+                self.emit_switch_node(val_reg, scratch2, op_size, lt_cc, right, default_bb);
+                self.push_lir(Aarch64Inst::Directive(Directive::BlockLabel(left_label)));
+                self.emit_switch_node(val_reg, scratch2, op_size, lt_cc, left, default_bb);
+            }
         }
     }
 

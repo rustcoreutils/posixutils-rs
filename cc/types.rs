@@ -266,33 +266,34 @@ pub struct EnumConstant {
     pub value: i128,
 }
 
-/// Composite type definition (struct, union, or enum)
+/// Index into [`TypeTable::records`] for a struct or union definition.
+///
+/// Every qualified view (`const struct S`, `volatile struct S`, etc.) shares
+/// the same `RecordId`, so tag completion and `transparent_union` attachment
+/// are single O(1) writes with zero member-list cloning.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct RecordId(pub u32);
+
+/// Index into [`TypeTable::enums`] for an enum definition.
+///
+/// Every qualified view (`const enum E`, etc.) shares the same `EnumId`, so
+/// forward-enum completion updates size and signedness in one O(1) write.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct EnumId(pub u32);
+
+/// Struct or union type definition stored in [`TypeTable::records`].
 #[derive(Debug, Clone, PartialEq)]
-pub struct CompositeType {
+pub struct RecordDef {
     /// Tag name (e.g., "point" in "struct point") - None for anonymous
     pub tag: Option<StringId>,
     /// Members for struct/union
     pub members: Vec<StructMember>,
-    /// Constants for enum
-    pub enum_constants: Vec<EnumConstant>,
     /// Total size in bytes
     pub size: ByteSize,
     /// Alignment requirement in bytes
     pub align: Align,
     /// The alignment the **members** require, before a struct-level
     /// `__attribute__((aligned(N)))` raises `align` above it.
-    ///
-    /// Not "natural alignment": `natural_align()` answers `align` for a
-    /// composite and so cannot tell an over-aligned struct from a naturally
-    /// aligned one. This can, and AAPCS64 needs it -- that ABI derives an
-    /// argument's alignment from the members and ignores the type's own
-    /// attribute, so passing a 32-byte-aligned struct must not pad the
-    /// argument area to 32.
-    ///
-    /// Recorded rather than recomputed because `__attribute__((packed))` is
-    /// consumed at parse time as a pack cap and never stored: walking the
-    /// members of a packed struct would answer 16 where the truth is 1.
-    /// `compute_struct_layout` already returns exactly this number.
     pub member_align: Align,
     /// Alignment explicitly written on the struct/union definition via
     /// `__attribute__((aligned(N)))`, if any (used by `_Alignof` to distinguish
@@ -302,50 +303,19 @@ pub struct CompositeType {
     pub is_complete: bool,
     /// `__attribute__((transparent_union))`: an argument matching **any**
     /// member's type may be passed to a parameter of this union, and the
-    /// union is passed as its first member would be. Unions only; gcc's
-    /// attribute governs calls, so assignment and `return` stay strict.
+    /// union is passed as its first member would be. Unions only.
     pub transparent: bool,
     /// Whether this struct or union stores its scalars in the reverse of the
-    /// target's byte order (gcc's `scalar_storage_order`). The member types
-    /// say it for the scalars themselves; this says it of the aggregate, which
-    /// a member gcc does not reverse -- a pointer -- still answers to: an
-    /// address constant cannot initialize one statically.
+    /// target's byte order (gcc's `scalar_storage_order`).
     pub reverse_order: bool,
-    /// Which definition a tagless struct, union or enum came from; `None` for
-    /// a tagged or synthesized one.
-    ///
-    /// C17 6.7.2.3p5: each struct-or-union specifier with a member list
-    /// declares a *distinct* type, so two tagless definitions with the same
-    /// members are still two incompatible types. With nothing but the members
-    /// to compare, `struct { long a, b; } x; struct { long a, b; } y; x = y;`
-    /// was accepted, where gcc rejects it. A qualified variant of the type
-    /// clones the composite, and so keeps the identity.
-    pub anon_id: Option<u32>,
-    /// For a tagged struct, union or enum: the tag's own `TypeId`, the type
-    /// its first declaration created and its definition completes in place.
-    ///
-    /// The type's identity, carried by every copy of the composite. A
-    /// qualified reference -- `const enum E`, `volatile struct S` -- is a
-    /// separate `TypeId` holding a clone of this composite, and so is the
-    /// `Type` a typedef name or `typeof` hands a declaration; each says which
-    /// tag it is through this, never through its tag's *name*, which an
-    /// inner scope may have given to a different type. [`TypeTable::intern`]
-    /// records every copy of an incomplete tag, and the definition completes
-    /// the copies with the tag: a `typedef const enum E CE;` ahead of the
-    /// list has the enum's size and signedness, and a `const enum E *`
-    /// parameter declared before it is the same type as one declared after.
-    /// Set by `intern`; `None` for a tagless composite, whose identity is
-    /// [`Self::anon_id`].
-    pub tag_type: Option<TypeId>,
 }
 
-impl CompositeType {
-    /// Create a new empty composite type (forward declaration)
+impl RecordDef {
+    /// Create a new empty record definition (forward declaration).
     pub fn incomplete(tag: Option<StringId>) -> Self {
         Self {
             tag,
             members: Vec::new(),
-            enum_constants: Vec::new(),
             size: ByteSize::ZERO,
             align: Align::ONE,
             member_align: Align::ONE,
@@ -353,13 +323,39 @@ impl CompositeType {
             is_complete: false,
             transparent: false,
             reverse_order: false,
-            anon_id: None,
-            tag_type: None,
         }
     }
+}
 
-    // NOTE: compute_struct_layout and compute_union_layout have been moved to TypeTable
-    // since they require access to member type sizes via TypeId lookup.
+/// Enum type definition stored in [`TypeTable::enums`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct EnumDef {
+    /// Tag name (e.g., "color" in "enum color") - None for anonymous
+    pub tag: Option<StringId>,
+    /// Enumerator constants
+    pub constants: Vec<EnumConstant>,
+    /// Total size in bytes (matching its compatible integer type)
+    pub size: ByteSize,
+    /// Alignment requirement in bytes
+    pub align: Align,
+    /// False for forward declarations
+    pub is_complete: bool,
+    /// Whether the chosen underlying integer type is unsigned (C17 6.7.2.2p4).
+    pub unsigned: bool,
+}
+
+impl EnumDef {
+    /// Create a new empty enum definition (forward declaration).
+    pub fn incomplete(tag: Option<StringId>) -> Self {
+        Self {
+            tag,
+            constants: Vec::new(),
+            size: ByteSize::ZERO,
+            align: Align::ONE,
+            is_complete: false,
+            unsigned: false,
+        }
+    }
 }
 
 // Type Modifiers
@@ -719,8 +715,11 @@ pub struct Type {
     /// uses the base convention (see `Parser::merge_fn_type_attrs`).
     pub vector_pcs: bool,
 
-    /// Composite type data (for struct, union, enum)
-    pub composite: Option<Box<CompositeType>>,
+    /// Arena ID for struct/union definitions (`TypeTable::records`).
+    pub record: Option<RecordId>,
+
+    /// Arena ID for enum definitions (`TypeTable::enums`).
+    pub enum_id: Option<EnumId>,
 
     /// Explicit alignment from __attribute__((aligned(N))) on typedef.
     /// When set, overrides the natural alignment returned by alignment().
@@ -746,7 +745,8 @@ impl Default for Type {
             conv: CallingConv::C,
             nocf_check: false,
             vector_pcs: false,
-            composite: None,
+            record: None,
+            enum_id: None,
             explicit_align: None,
             float_class: FloatClass::Standard,
         }
@@ -854,43 +854,20 @@ impl Type {
         }
     }
 
-    pub fn struct_type(composite: CompositeType) -> Self {
+    pub fn record_ref(kind: TypeKind, record: RecordId) -> Self {
         Self {
-            kind: TypeKind::Struct,
-            composite: Some(Box::new(composite)),
+            kind,
+            record: Some(record),
             ..Default::default()
         }
     }
 
-    pub fn union_type(composite: CompositeType) -> Self {
-        Self {
-            kind: TypeKind::Union,
-            composite: Some(Box::new(composite)),
-            ..Default::default()
-        }
-    }
-
-    pub fn enum_type(composite: CompositeType) -> Self {
+    pub fn enum_ref(enum_id: EnumId) -> Self {
         Self {
             kind: TypeKind::Enum,
-            composite: Some(Box::new(composite)),
+            enum_id: Some(enum_id),
             ..Default::default()
         }
-    }
-
-    /// Create an incomplete (forward-declared) struct type
-    pub fn incomplete_struct(tag: StringId) -> Self {
-        Self::struct_type(CompositeType::incomplete(Some(tag)))
-    }
-
-    /// Create an incomplete (forward-declared) union type
-    pub fn incomplete_union(tag: StringId) -> Self {
-        Self::union_type(CompositeType::incomplete(Some(tag)))
-    }
-
-    /// Create an incomplete (forward-declared) enum type
-    pub fn incomplete_enum(tag: StringId) -> Self {
-        Self::enum_type(CompositeType::incomplete(Some(tag)))
     }
 
     /// Modifiers that describe a *declaration* rather than a type.
@@ -1062,27 +1039,11 @@ impl Type {
             }
         }
 
-        // Compare composite types (struct, union, enum)
-        match (&self.composite, &other.composite) {
-            (Some(a), Some(b)) => {
-                // Every interned tagged struct/union/enum carries the canonical
-                // TypeId of the tag declaration in its scope (`tag_type`).
-                // Comparing `tag_type` tells two distinct declarations of the
-                // same tag name in different scopes apart (C17 6.2.7p1) while
-                // still matching an incomplete forward declaration with its
-                // completion and with its qualified copies.
-                if let (Some(ta), Some(tb)) = (a.tag_type, b.tag_type) {
-                    return ta == tb;
-                }
-                match (a.tag, b.tag) {
-                    (Some(x), Some(y)) if !a.is_complete || !b.is_complete => x == y,
-                    (Some(x), Some(y)) => x == y && a == b,
-                    _ => a == b,
-                }
-            }
-            (None, None) => true,
-            _ => false,
-        }
+        // Struct, union, and enum identity is their arena ID: two declarations
+        // of the same tag in different scopes or two tagless definitions hold
+        // distinct IDs, while a forward declaration, its completion, and all
+        // qualified views share one ID by construction.
+        self.record == other.record && self.enum_id == other.enum_id
     }
 }
 
@@ -1186,6 +1147,10 @@ enum TypeKey {
     Complex(TypeId, u32),
     /// Vector type: elem_id + lane count + modifiers
     Vector(TypeId, ArrayExtent, u32),
+    /// Struct or union view: kind + RecordId + modifiers
+    Record(TypeKind, RecordId, u32),
+    /// Enum view: EnumId + modifiers
+    Enum(EnumId, u32),
     /// Function type
     Function {
         ret: TypeId,
@@ -1313,15 +1278,10 @@ pub struct TypeTable {
     types: Vec<Type>,
     /// Lookup map for deduplication
     lookup: HashMap<TypeKey, TypeId>,
-    /// The last identity [`TypeTable::fresh_anon_id`] handed out.
-    next_anon_id: u32,
-    /// All qualified copies of each tagged type, by the tag's own `TypeId`;
-    /// updated on tag completion and `transparent_union` attachment.
-    tag_copies: HashMap<TypeId, Vec<TypeId>>,
-    /// Cache mapping `(canonical_tag_type, modifiers_bits)` to its interned
-    /// `TypeId`, so repeated `const struct S` references do not clone the
-    /// member list into fresh `TypeId`s.
-    qualified_tag_cache: HashMap<(TypeId, u32), TypeId>,
+    /// Struct and union definitions (indexed by [`RecordId`]).
+    records: Vec<RecordDef>,
+    /// Enum definitions (indexed by [`EnumId`]).
+    enums: Vec<EnumDef>,
     /// The real `Target` this table was constructed for (preserving options
     /// such as ISA, `plain_char`, `short_wchar`, and `branch_protection`).
     target: Target,
@@ -1404,10 +1364,9 @@ pub struct TypeTable {
     /// `__builtin_ms_va_list`: the `char *` variant
     /// [`TypeModifiers::MS_VA_LIST`] marks.
     pub ms_va_list_id: TypeId,
-    /// gcc's SVE builtin types made so far: each name, its type, and the
-    /// [`CompositeType::anon_id`] every qualified copy of it carries too.
-    /// See [`Self::sve_type`].
-    sve_types: Vec<(&'static str, TypeId, u32)>,
+    /// gcc's SVE builtin types made so far: each name, its type, and its
+    /// [`RecordId`], which every qualified view shares.
+    sve_types: Vec<(&'static str, TypeId, RecordId)>,
 }
 
 /// Parenthesize a declarator that has reached a `*` before an array or
@@ -1452,9 +1411,8 @@ impl TypeTable {
         let mut table = Self {
             types: Vec::with_capacity(DEFAULT_TYPE_TABLE_CAPACITY),
             lookup: HashMap::with_capacity(DEFAULT_TYPE_TABLE_CAPACITY),
-            next_anon_id: 0,
-            tag_copies: HashMap::new(),
-            qualified_tag_cache: HashMap::new(),
+            records: Vec::new(),
+            enums: Vec::new(),
             target: target.clone(),
             void_id: TypeId::INVALID,
             bool_id: TypeId::INVALID,
@@ -1676,17 +1634,56 @@ impl TypeTable {
         .find(|&id| self.value_bits(id) == want)
     }
 
-    /// A fresh identity for a tagless composite definition; see
-    /// [`CompositeType::anon_id`].
-    pub fn fresh_anon_id(&mut self) -> u32 {
-        self.next_anon_id += 1;
-        self.next_anon_id
+    /// Allocate a fresh struct/union definition in the record arena.
+    pub fn alloc_record(&mut self, def: RecordDef) -> RecordId {
+        let id = RecordId(self.records.len() as u32);
+        self.records.push(def);
+        id
+    }
+
+    /// Allocate a fresh enum definition in the enum arena.
+    pub fn alloc_enum(&mut self, def: EnumDef) -> EnumId {
+        let id = EnumId(self.enums.len() as u32);
+        self.enums.push(def);
+        id
+    }
+
+    /// Intern a new struct definition and return its `TypeId`.
+    pub fn intern_struct(&mut self, def: RecordDef) -> TypeId {
+        let rid = self.alloc_record(def);
+        self.intern(Type::record_ref(TypeKind::Struct, rid))
+    }
+
+    /// Intern a new union definition and return its `TypeId`.
+    pub fn intern_union(&mut self, def: RecordDef) -> TypeId {
+        let rid = self.alloc_record(def);
+        self.intern(Type::record_ref(TypeKind::Union, rid))
+    }
+
+    /// Intern a new enum definition and return its `TypeId`.
+    pub fn intern_enum(&mut self, def: EnumDef) -> TypeId {
+        let eid = self.alloc_enum(def);
+        self.intern(Type::enum_ref(eid))
+    }
+
+    /// Intern a forward-declared struct with tag `tag`.
+    pub fn intern_incomplete_struct(&mut self, tag: StringId) -> TypeId {
+        self.intern_struct(RecordDef::incomplete(Some(tag)))
+    }
+
+    /// Intern a forward-declared union with tag `tag`.
+    pub fn intern_incomplete_union(&mut self, tag: StringId) -> TypeId {
+        self.intern_union(RecordDef::incomplete(Some(tag)))
+    }
+
+    /// Intern a forward-declared enum with tag `tag`.
+    pub fn intern_incomplete_enum(&mut self, tag: StringId) -> TypeId {
+        self.intern_enum(EnumDef::incomplete(Some(tag)))
     }
 
     /// Intern a type, returning its unique ID.
     /// Deduplicates equivalent types (same ID for equivalent types).
-    pub fn intern(&mut self, mut typ: Type) -> TypeId {
-        // Try to create a key for deduplication
+    pub fn intern(&mut self, typ: Type) -> TypeId {
         if let Some(key) = self.make_key(&typ) {
             if let Some(&existing_id) = self.lookup.get(&key) {
                 return existing_id;
@@ -1696,59 +1693,14 @@ impl TypeTable {
             self.lookup.insert(key, id);
             id
         } else {
-            // Deduplicate qualified references to an already-interned tagged
-            // struct/union/enum so `const struct S` does not clone the member
-            // list on every reference.
-            if typ.explicit_align.is_none() {
-                if let Some(tag_id) = typ.composite.as_deref().and_then(|c| c.tag_type) {
-                    let mods = typ.modifiers.bits();
-                    if let Some(&existing_id) = self.qualified_tag_cache.get(&(tag_id, mods)) {
-                        return existing_id;
-                    }
-                    let id = TypeId(self.types.len() as u32);
-                    self.qualified_tag_cache.insert((tag_id, mods), id);
-                    if tag_id != id {
-                        self.tag_copies.entry(tag_id).or_default().push(id);
-                    }
-                    self.types.push(typ);
-                    return id;
-                }
-            }
             let id = TypeId(self.types.len() as u32);
-            self.note_tag_type(&mut typ, id);
             self.types.push(typ);
             id
         }
     }
 
-    /// Tie a tagged type being interned as `id` to the tag it stands for:
-    /// the first one interned is the tag's own type, and every later one is a
-    /// copy of it. Every copy is recorded so tag completion and
-    /// `transparent_union` updates reach all qualified views of the tag.
-    fn note_tag_type(&mut self, typ: &mut Type, id: TypeId) {
-        let Some(composite) = typ.composite.as_deref_mut() else {
-            return;
-        };
-        if composite.tag.is_none() {
-            return;
-        }
-        let tag_type = *composite.tag_type.get_or_insert(id);
-        if typ.explicit_align.is_none() {
-            self.qualified_tag_cache
-                .entry((tag_type, typ.modifiers.bits()))
-                .or_insert(id);
-        }
-        if tag_type != id {
-            self.tag_copies.entry(tag_type).or_default().push(id);
-        }
-    }
-
     /// Create lookup key for deduplication (None for non-deduplicatable types)
     fn make_key(&self, typ: &Type) -> Option<TypeKey> {
-        // Don't deduplicate types with composite data (structs/unions/enums have identity)
-        if typ.composite.is_some() {
-            return None;
-        }
         // Don't deduplicate types with explicit alignment (typedef aligned types are unique)
         if typ.explicit_align.is_some() {
             return None;
@@ -1770,6 +1722,14 @@ impl TypeTable {
             TypeKind::Vector => {
                 let base = typ.base?;
                 Some(TypeKey::Vector(base, typ.extent, typ.modifiers.bits()))
+            }
+            TypeKind::Struct | TypeKind::Union => {
+                let rid = typ.record?;
+                Some(TypeKey::Record(typ.kind, rid, typ.modifiers.bits()))
+            }
+            TypeKind::Enum => {
+                let eid = typ.enum_id?;
+                Some(TypeKey::Enum(eid, typ.modifiers.bits()))
             }
             TypeKind::Function => {
                 let ret = typ.base?;
@@ -1800,47 +1760,28 @@ impl TypeTable {
     }
 
     /// Complete an incomplete struct/union type with its full definition.
-    /// This updates the type in place so that all existing pointers to
-    /// the incomplete type will now see the complete type.
-    pub fn complete_struct(&mut self, id: TypeId, composite: CompositeType) {
+    /// Single write into the record arena: all existing pointers, typedefs,
+    /// and qualified views share the same [`RecordId`] and see it immediately.
+    pub fn complete_struct(&mut self, id: TypeId, def: RecordDef) {
         debug_assert!(
             matches!(self.kind(id), TypeKind::Struct | TypeKind::Union),
             "complete_struct called on non-struct/union type"
         );
-        self.complete_tag(id, composite, TypeModifiers::empty());
+        if let Some(rid) = self.get(id).record {
+            self.records[rid.0 as usize] = def;
+        }
     }
 
-    /// Complete a forward-declared enum with its definition, in place, as
-    /// [`Self::complete_struct`] does a struct: every typedef, member and
-    /// pointee declared through the forward reference sees the enum's size,
-    /// and its signedness when the underlying type is unsigned.
-    pub fn complete_enum(&mut self, id: TypeId, composite: CompositeType, unsigned: bool) {
+    /// Complete a forward-declared enum with its definition in place.
+    /// Single write into the enum arena: all qualified views share the same
+    /// [`EnumId`] and immediately see its size and signedness.
+    pub fn complete_enum(&mut self, id: TypeId, def: EnumDef) {
         debug_assert!(
             self.kind(id) == TypeKind::Enum,
             "complete_enum called on a non-enum type"
         );
-        let sign = if unsigned {
-            TypeModifiers::UNSIGNED
-        } else {
-            TypeModifiers::empty()
-        };
-        self.complete_tag(id, composite, sign);
-    }
-
-    /// Give the tag's type `id`, and every qualified copy of it, the
-    /// definition's composite and `added` modifiers. Each copy keeps its own
-    /// qualifiers.
-    fn complete_tag(&mut self, id: TypeId, composite: CompositeType, added: TypeModifiers) {
-        let tag_type = self.composite(id).and_then(|c| c.tag_type).unwrap_or(id);
-        let copies = self.tag_copies.get(&tag_type).cloned().unwrap_or_default();
-        let composite = CompositeType {
-            tag_type: Some(tag_type),
-            ..composite
-        };
-        for copy in std::iter::once(tag_type).chain(copies) {
-            let typ = &mut self.types[copy.0 as usize];
-            typ.composite = Some(Box::new(composite.clone()));
-            typ.modifiers |= added;
+        if let Some(eid) = self.get(id).enum_id {
+            self.enums[eid.0 as usize] = def;
         }
     }
 
@@ -1947,17 +1888,15 @@ impl TypeTable {
         self.get(id).extent
     }
 
-    /// Has this struct or union been defined, as opposed to merely declared?
-    ///
-    /// A forward declaration interns a composite marked incomplete, so a
-    /// `struct U;` never followed by a definition answers false here and its
-    /// size may not be taken. Any other kind answers true: the question is
-    /// only meaningful for a composite.
+    /// Has this struct, union, or enum been defined, as opposed to merely declared?
     pub fn is_composite_complete(&self, id: TypeId) -> bool {
-        self.get(id)
-            .composite
-            .as_deref()
-            .is_none_or(|c| c.is_complete)
+        if let Some(rec) = self.composite(id) {
+            rec.is_complete
+        } else if let Some(en) = self.enum_def(id) {
+            en.is_complete
+        } else {
+            true
+        }
     }
 
     /// Whether `member` is a flexible array member: an array with no bound,
@@ -1980,9 +1919,7 @@ impl TypeTable {
         match self.kind(id) {
             TypeKind::Array => self.get(id).extent == ArrayExtent::Unknown,
             TypeKind::Struct => self
-                .get(id)
-                .composite
-                .as_ref()
+                .composite(id)
                 .and_then(|c| c.members.last())
                 .is_some_and(|m| self.is_flexible_array_member(m)),
             _ => false,
@@ -2059,30 +1996,35 @@ impl TypeTable {
         self.get(id).variadic
     }
 
-    /// Get composite type data (for struct/union/enum)
-    pub fn composite(&self, id: TypeId) -> Option<&CompositeType> {
-        self.get(id).composite.as_deref()
+    /// Get struct/union record definition from the record arena.
+    pub fn composite(&self, id: TypeId) -> Option<&RecordDef> {
+        self.get(id).record.map(|rid| &self.records[rid.0 as usize])
+    }
+
+    /// Get enum definition from the enum arena.
+    pub fn enum_def(&self, id: TypeId) -> Option<&EnumDef> {
+        self.get(id).enum_id.map(|eid| &self.enums[eid.0 as usize])
+    }
+
+    /// Tag name of a struct, union, or enum, if any.
+    pub fn tag_name(&self, id: TypeId) -> Option<StringId> {
+        self.composite(id)
+            .and_then(|r| r.tag)
+            .or_else(|| self.enum_def(id).and_then(|e| e.tag))
+    }
+
+    /// Tag name of a `Type` value (for parser code holding a `Type` directly).
+    pub fn type_tag_name(&self, typ: &Type) -> Option<StringId> {
+        typ.record
+            .and_then(|rid| self.records[rid.0 as usize].tag)
+            .or_else(|| typ.enum_id.and_then(|eid| self.enums[eid.0 as usize].tag))
     }
 
     /// Mark a union `__attribute__((transparent_union))`.
-    ///
-    /// In place, like `complete_struct`: glibc spells the attribute on a
-    /// typedef of an *anonymous* union, so re-interning a clone would hand
-    /// back a fresh `TypeId` that every existing reference would then have to
-    /// match structurally. Composites are never deduplicated, so the identity
-    /// this preserves is the one the rest of the compiler already relies on.
+    /// Single write in the record arena: every qualified view shares the same `RecordId`.
     pub fn set_transparent_union(&mut self, id: TypeId) {
-        let tag_type = self.composite(id).and_then(|c| c.tag_type);
-        if let Some(c) = self.types[id.0 as usize].composite.as_deref_mut() {
-            c.transparent = true;
-        }
-        if let Some(tag_id) = tag_type {
-            let copies = self.tag_copies.get(&tag_id).cloned().unwrap_or_default();
-            for copy in std::iter::once(tag_id).chain(copies) {
-                if let Some(c) = self.types[copy.0 as usize].composite.as_deref_mut() {
-                    c.transparent = true;
-                }
-            }
+        if let Some(rid) = self.get(id).record {
+            self.records[rid.0 as usize].transparent = true;
         }
     }
 
@@ -2093,7 +2035,7 @@ impl TypeTable {
     /// makes this usable as the guard at every call site.
     ///
     /// Unnamed zero-width bit-fields are skipped. They are not declared
-    /// members in the sense gcc's rule means, and `CompositeType::members` is
+    /// members in the sense gcc's rule means, and `RecordDef::members` is
     /// unfiltered, so one would otherwise decide the whole ABI of the union.
     pub fn transparent_union_first_member(&self, id: TypeId) -> Option<TypeId> {
         if self.kind(id) != TypeKind::Union {
@@ -2448,11 +2390,9 @@ impl TypeTable {
                         result.push_str(&typ.kind.to_string());
                         // The tag is what tells one struct from another, and an
                         // assignment diagnostic naming neither is unreadable.
-                        if let (Some(comp), Some(idents)) = (typ.composite.as_deref(), idents) {
-                            if let Some(tag) = comp.tag {
-                                result.push(' ');
-                                result.push_str(idents.get(tag));
-                            }
+                        if let (Some(tag), Some(idents)) = (self.tag_name(id), idents) {
+                            result.push(' ');
+                            result.push_str(idents.get(tag));
                         }
                     }
                     _ => match typ.float_class.keyword(typ.kind) {
@@ -2522,7 +2462,7 @@ impl TypeTable {
             TypeKind::Vector => self.align(id).min(cap),
             TypeKind::Array => typ.base.map_or(Align::ONE, |b| self.alignof_value(b)),
             TypeKind::Struct | TypeKind::Union => {
-                let Some(comp) = typ.composite.as_deref() else {
+                let Some(comp) = self.composite(id) else {
                     return self.align(id);
                 };
                 let mut result = comp
@@ -2680,10 +2620,9 @@ impl TypeTable {
             access_bytes: None,
             align: MemberAlign::NATURAL,
         };
-        let composite = CompositeType {
+        let def = RecordDef {
             tag: None,
             members: vec![member],
-            enum_constants: Vec::new(),
             size: bytes,
             align: Align::of_bytes(u64::from(align)),
             member_align: Align::of_bytes(u64::from(align)),
@@ -2691,14 +2630,8 @@ impl TypeTable {
             is_complete: true,
             transparent: false,
             reverse_order: false,
-            anon_id: None,
-            tag_type: None,
         };
-        let id = self.intern(Type {
-            kind: TypeKind::Struct,
-            composite: Some(Box::new(composite)),
-            ..Default::default()
-        });
+        let id = self.intern_struct(def);
         self.vector_wrapper_carriers.insert(key, id);
     }
 
@@ -2757,10 +2690,9 @@ impl TypeTable {
             access_bytes: None,
             align: MemberAlign::NATURAL,
         };
-        let composite = CompositeType {
+        let def = RecordDef {
             tag: None,
             members: vec![member],
-            enum_constants: Vec::new(),
             size: bytes,
             align: Align::of_bytes(u64::from(align)),
             member_align: Align::of_bytes(u64::from(align)),
@@ -2768,14 +2700,8 @@ impl TypeTable {
             is_complete: true,
             transparent: false,
             reverse_order: false,
-            anon_id: None,
-            tag_type: None,
         };
-        self.intern(Type {
-            kind: TypeKind::Struct,
-            composite: Some(Box::new(composite)),
-            ..Default::default()
-        })
+        self.intern_struct(def)
     }
 
     /// The struct a floating vector of type `vec`, four bytes or fewer, is
@@ -2891,25 +2817,19 @@ impl TypeTable {
         if let Some(&(_, id, _)) = self.sve_types.iter().find(|(n, ..)| *n == name) {
             return id;
         }
-        let anon = self.fresh_anon_id();
-        let mut composite = CompositeType::incomplete(None);
-        composite.anon_id = Some(anon);
-        let id = self.intern(Type {
-            kind: TypeKind::Struct,
-            composite: Some(Box::new(composite)),
-            ..Default::default()
-        });
-        self.sve_types.push((name, id, anon));
+        let rid = self.alloc_record(RecordDef::incomplete(None));
+        let id = self.intern(Type::record_ref(TypeKind::Struct, rid));
+        self.sve_types.push((name, id, rid));
         id
     }
 
     /// The name of the SVE builtin type `id` is, qualifiers aside; `None`
     /// for any other type. See [`Self::sve_type`].
     pub fn sve_name(&self, id: TypeId) -> Option<&'static str> {
-        let anon = self.get(id).composite.as_ref()?.anon_id?;
+        let rid = self.get(id).record?;
         self.sve_types
             .iter()
-            .find(|&&(.., a)| a == anon)
+            .find(|&&(.., r)| r == rid)
             .map(|&(name, ..)| name)
     }
 
@@ -3605,11 +3525,6 @@ impl TypeTable {
             return Some(id);
         }
         let typ = self.get(id);
-        if let Some(composite) = typ.composite.as_deref() {
-            return composite
-                .tag_type
-                .filter(|&t| self.qualifiers(t).is_empty());
-        }
         let find = |drop: TypeModifiers| {
             let mut plain = typ.clone();
             plain.modifiers.remove(drop);
@@ -3710,6 +3625,7 @@ impl TypeTable {
         let typ = self.get(id);
         match typ.kind {
             TypeKind::Bool => true,
+            TypeKind::Enum => self.enum_def(id).is_some_and(|e| e.unsigned),
             TypeKind::Char
                 if !typ
                     .modifiers
@@ -4090,9 +4006,9 @@ impl TypeTable {
         let typ = self.get(id);
         match typ.kind {
             TypeKind::Struct | TypeKind::Union => {
-                typ.composite.as_ref().map_or(ByteSize::ZERO, |c| c.size)
+                self.composite(id).map_or(ByteSize::ZERO, |c| c.size)
             }
-            TypeKind::Enum => typ.composite.as_ref().map_or(ByteSize::new(4), |c| c.size),
+            TypeKind::Enum => self.enum_def(id).map_or(ByteSize::new(4), |e| e.size),
             // GCC extension: a function type is 1 byte, as `void` is, so
             // `sizeof(f)` is 1 and a pointer to a function steps by one byte
             // -- `fp + 1`, `fp++`, and `fp - fq` dividing by this size. It is
@@ -4161,14 +4077,9 @@ impl TypeTable {
             TypeKind::Float16 => 2,
             TypeKind::Float128 => 16,
             TypeKind::Struct | TypeKind::Union => {
-                return typ.composite.as_ref().map_or(Align::ONE, |c| c.align)
+                return self.composite(id).map_or(Align::ONE, |c| c.align)
             }
-            TypeKind::Enum => {
-                return typ
-                    .composite
-                    .as_ref()
-                    .map_or(Align::of_bytes(4), |c| c.align)
-            }
+            TypeKind::Enum => return self.enum_def(id).map_or(Align::of_bytes(4), |e| e.align),
             TypeKind::Array => return typ.base.map_or(Align::ONE, |b| self.align(b)),
             TypeKind::Complex => return typ.base.map_or(Align::ONE, |b| self.natural_align(b)),
             TypeKind::Vector => return Align::of_bytes(u64::from(self.natural_vector_align(id))),
@@ -4298,9 +4209,8 @@ impl TypeTable {
         if member.name != StringId::EMPTY || member.bit_width.is_some() {
             return false;
         }
-        let t = self.get(member.typ);
-        matches!(t.kind, TypeKind::Struct | TypeKind::Union)
-            && t.composite.as_ref().is_some_and(|c| c.tag.is_none())
+        matches!(self.kind(member.typ), TypeKind::Struct | TypeKind::Union)
+            && self.composite(member.typ).is_some_and(|c| c.tag.is_none())
     }
 
     /// Find a member in a struct/union type, including anonymous struct/union members
@@ -4324,7 +4234,7 @@ impl TypeTable {
         name: StringId,
         base_offset: ByteSize,
     ) -> Option<MemberInfo> {
-        let composite = self.get(id).composite.as_ref()?;
+        let composite = self.composite(id)?;
         for member in &composite.members {
             if member.name == name {
                 return Some(MemberInfo {
@@ -4475,13 +4385,8 @@ impl TypeTable {
     /// -- the two things layout and arithmetic read. This reads them back. An
     /// eight-byte enum is `long`, as it is for gcc on LP64.
     pub fn enum_compatible_type(&self, id: TypeId) -> Option<TypeId> {
-        let typ = self.get(id);
-        if typ.kind != TypeKind::Enum {
-            return None;
-        }
-        let composite = typ.composite.as_deref().filter(|c| c.is_complete)?;
-        let unsigned = typ.modifiers.contains(TypeModifiers::UNSIGNED);
-        let int = match (composite.size.get(), unsigned) {
+        let en = self.enum_def(id).filter(|e| e.is_complete)?;
+        let int = match (en.size.get(), en.unsigned) {
             (1, false) => IntType::SChar,
             (1, true) => IntType::UChar,
             (2, false) => IntType::Short,
@@ -5070,10 +4975,9 @@ mod tests {
             access_bytes: None,
             align: MemberAlign::NATURAL,
         };
-        let composite = |members| CompositeType {
+        let composite = |members| RecordDef {
             tag: None,
             members,
-            enum_constants: Vec::new(),
             size: ByteSize::new(8),
             align: Align::of_bytes(4),
             member_align: Align::of_bytes(4),
@@ -5081,8 +4985,6 @@ mod tests {
             is_complete: true,
             transparent: false,
             reverse_order: false,
-            anon_id: None,
-            tag_type: None,
         };
 
         // The plain scalars.
@@ -5090,18 +4992,15 @@ mod tests {
         assert!(types.contains_volatile(vol_int));
 
         // A member carries it to the aggregate, in a struct and in a union.
-        let plain_struct = types.intern(Type::struct_type(composite(vec![member(int)])));
-        let vol_struct = types.intern(Type::struct_type(composite(vec![
-            member(int),
-            member(vol_int),
-        ])));
+        let plain_struct = types.intern_struct(composite(vec![member(int)]));
+        let vol_struct = types.intern_struct(composite(vec![member(int), member(vol_int)]));
         assert!(!types.contains_volatile(plain_struct));
         assert!(types.contains_volatile(vol_struct));
-        let vol_union = types.intern(Type::union_type(composite(vec![member(vol_int)])));
+        let vol_union = types.intern_union(composite(vec![member(vol_int)]));
         assert!(types.contains_volatile(vol_union));
 
         // Through another level of nesting, and through an array of them.
-        let nested = types.intern(Type::struct_type(composite(vec![member(vol_struct)])));
+        let nested = types.intern_struct(composite(vec![member(vol_struct)]));
         assert!(types.contains_volatile(nested));
         let arr = types.intern(Type::array(vol_struct, 4));
         assert!(types.contains_volatile(arr));
@@ -5117,7 +5016,7 @@ mod tests {
 
         // An incomplete composite has nothing to prove itself with, and
         // answers the way that forbids an optimization.
-        let opaque = types.intern(Type::struct_type(CompositeType::incomplete(None)));
+        let opaque = types.intern_struct(RecordDef::incomplete(None));
         assert!(types.contains_volatile(opaque));
     }
 
@@ -5206,10 +5105,9 @@ mod tests {
             align: MemberAlign::NATURAL,
         };
         let tag = idents.intern("S");
-        let composite = CompositeType {
+        let composite = RecordDef {
             tag: Some(tag),
             members: vec![member(a, int), member(v, vol_int)],
-            enum_constants: Vec::new(),
             size: ByteSize::new(8),
             align: Align::of_bytes(4),
             member_align: Align::of_bytes(4),
@@ -5217,10 +5115,8 @@ mod tests {
             is_complete: true,
             transparent: false,
             reverse_order: false,
-            anon_id: None,
-            tag_type: None,
         };
-        let plain = types.intern(Type::struct_type(composite));
+        let plain = types.intern_struct(composite);
 
         // An unqualified object: the declared types, unchanged.
         assert_eq!(types.member_access_type(plain, a), Some(int));
@@ -5246,10 +5142,10 @@ mod tests {
         // the tag that the definition completes, and keeps its `volatile`:
         // the members come from the copy itself, not from the tag found by
         // name, and the qualifiers with them.
-        let incomplete = types.intern(Type::struct_type(CompositeType::incomplete(Some(tag))));
+        let incomplete = types.intern_struct(RecordDef::incomplete(Some(tag)));
         let vol_incomplete = types.qualified_with(incomplete, TypeModifiers::VOLATILE);
         assert_eq!(types.member_access_type(vol_incomplete, a), None);
-        let definition = types.get(plain).composite.as_deref().unwrap().clone();
+        let definition = types.composite(plain).unwrap().clone();
         types.complete_struct(incomplete, definition);
         assert_eq!(types.member_access_type(vol_incomplete, a), Some(vol_int));
     }
@@ -5461,10 +5357,9 @@ mod tests {
             access_bytes: None,
             align: MemberAlign::NATURAL,
         };
-        let composite = |members| CompositeType {
+        let composite = |members| RecordDef {
             tag: None,
             members,
-            enum_constants: Vec::new(),
             size: ByteSize::new(8),
             align: Align::of_bytes(8),
             member_align: Align::of_bytes(8),
@@ -5472,15 +5367,13 @@ mod tests {
             is_complete: true,
             transparent: false,
             reverse_order: false,
-            anon_id: None,
-            tag_type: None,
         };
 
         // An ordinary union answers None even though it has members.
-        let plain = types.intern(Type::union_type(composite(vec![
+        let plain = types.intern_union(composite(vec![
             member(int_ptr, None),
             member(char_ptr, None),
-        ])));
+        ]));
         assert_eq!(types.transparent_union_first_member(plain), None);
 
         // Marked, it answers its first member.
@@ -5488,17 +5381,17 @@ mod tests {
         assert_eq!(types.transparent_union_first_member(plain), Some(int_ptr));
 
         // A struct is never transparent, whatever the flag says.
-        let st = types.intern(Type::struct_type(composite(vec![member(int_ptr, None)])));
+        let st = types.intern_struct(composite(vec![member(int_ptr, None)]));
         types.set_transparent_union(st);
         assert_eq!(types.transparent_union_first_member(st), None);
 
         // A zero-width bit-field is not a declared member for this purpose.
         // `members` is unfiltered, so one sitting first would otherwise decide
         // the whole ABI of the union.
-        let zw = types.intern(Type::union_type(composite(vec![
+        let zw = types.intern_union(composite(vec![
             member(types.int_id, Some(0)),
             member(char_ptr, None),
-        ])));
+        ]));
         types.set_transparent_union(zw);
         assert_eq!(types.transparent_union_first_member(zw), Some(char_ptr));
     }
@@ -5527,10 +5420,9 @@ mod tests {
             access_bytes: None,
             align: MemberAlign::NATURAL,
         };
-        let composite = |members| CompositeType {
+        let composite = |members| RecordDef {
             tag: None,
             members,
-            enum_constants: Vec::new(),
             size: ByteSize::new(8),
             align: Align::of_bytes(8),
             member_align: Align::of_bytes(8),
@@ -5538,8 +5430,6 @@ mod tests {
             is_complete: true,
             transparent: false,
             reverse_order: false,
-            anon_id: None,
-            tag_type: None,
         };
         let members = vec![
             member(bf, types.int_id, Some(3)),
@@ -5549,7 +5439,7 @@ mod tests {
             member(d, types.double_id, None),
             member(d2, types.double_id, None),
         ];
-        let u = types.intern(Type::union_type(composite(members.clone())));
+        let u = types.intern_union(composite(members.clone()));
 
         // The bit-field is skipped; the const member matches a plain `int`.
         assert_eq!(types.union_member_for_cast(u, types.int_id), Some(ci));
@@ -5563,7 +5453,7 @@ mod tests {
         assert_eq!(types.union_member_for_cast(u, types.char_id), None);
 
         // A struct is not cast to by member.
-        let st = types.intern(Type::struct_type(composite(members)));
+        let st = types.intern_struct(composite(members));
         assert_eq!(types.union_member_for_cast(st, types.long_id), None);
     }
 
@@ -6481,25 +6371,15 @@ mod tests {
         size: usize,
         unsigned: bool,
     ) -> TypeId {
-        let composite = CompositeType {
+        let def = EnumDef {
             tag: Some(idents.intern(tag)),
-            members: Vec::new(),
-            enum_constants: Vec::new(),
+            constants: Vec::new(),
             size: ByteSize::from_usize(size),
             align: Align::of_bytes(size as u64),
-            member_align: Align::of_bytes(size as u64),
-            user_align: None,
             is_complete: true,
-            transparent: false,
-            reverse_order: false,
-            anon_id: None,
-            tag_type: None,
+            unsigned,
         };
-        let mut typ = Type::enum_type(composite);
-        if unsigned {
-            typ.modifiers |= TypeModifiers::UNSIGNED;
-        }
-        types.intern(typ)
+        types.intern_enum(def)
     }
 
     /// C17 6.7.2.2p4: an enum is compatible with the one integer type it was
@@ -6529,7 +6409,7 @@ mod tests {
         assert!(!types.types_compatible(e_uint, e_uint2));
 
         // A forward reference has no integer type yet.
-        let fwd = types.intern(Type::incomplete_enum(idents.intern("F")));
+        let fwd = types.intern_incomplete_enum(idents.intern("F"));
         assert_eq!(types.enum_compatible_type(fwd), None);
         assert!(!types.types_compatible(fwd, types.int_id));
         assert_eq!(types.enum_compatible_type(types.int_id), None);
@@ -6983,7 +6863,7 @@ mod tests {
         // Not a pointer, and not a struct.
         let ptr = t.intern(Type::pointer(int));
         assert_eq!(t.in_reverse_storage(ptr), ptr);
-        let s = t.intern(Type::struct_type(CompositeType::incomplete(None)));
+        let s = t.intern_struct(RecordDef::incomplete(None));
         assert_eq!(t.in_reverse_storage(s), s);
 
         // An array's elements, at every depth.

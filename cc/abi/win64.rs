@@ -194,7 +194,7 @@ impl Abi for Win64Abi {
 mod tests {
     use super::*;
     use crate::target::{Arch, Os, Target};
-    use crate::types::{CompositeType, MemberAlign, StructMember, Type};
+    use crate::types::{MemberAlign, RecordDef, StructMember};
 
     fn types() -> TypeTable {
         TypeTable::new(&Target::new(Arch::X86_64, Os::Linux))
@@ -219,10 +219,9 @@ mod tests {
                 align: MemberAlign::NATURAL,
             })
             .collect();
-        types.intern(Type::struct_type(CompositeType {
+        types.intern_struct(RecordDef {
             tag: None,
             members,
-            enum_constants: vec![],
             size: crate::units::ByteSize::from_usize(size),
             align: crate::units::Align::of_bytes(align as u64),
             member_align: crate::units::Align::of_bytes(align as u64),
@@ -230,9 +229,7 @@ mod tests {
             is_complete: true,
             transparent: false,
             reverse_order: false,
-            anon_id: None,
-            tag_type: None,
-        }))
+        })
     }
 
     /// A struct of `n` `char` members: exactly `n` bytes, alignment 1.

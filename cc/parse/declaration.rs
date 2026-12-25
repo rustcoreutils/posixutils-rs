@@ -1350,7 +1350,7 @@ impl<'a> Parser<'a> {
                     });
                     written_order = self.take_written_storage_order();
                     resolved = Some(match parsed {
-                        Ok(typ) => Resolved::Built(typ),
+                        Ok(typ_id) => Resolved::Id(typ_id),
                         // A type-name reports the fault where it arose and
                         // steps over the specifier, so the declarator after it
                         // still parses: in `*(struct { char x[n]; } *)p` the
@@ -2161,10 +2161,10 @@ impl Parser<'_> {
             diag::error(pos, &gettext("invalid use of 'restrict'"));
             warned = true;
         }
-        let untagged = base_type
-            .composite
-            .as_ref()
-            .is_some_and(|c| c.tag.is_none());
+        let untagged = matches!(
+            base_type.kind,
+            TypeKind::Struct | TypeKind::Union | TypeKind::Enum
+        ) && self.types.type_tag_name(base_type).is_none();
         if untagged {
             // An enumeration still declares its constants.
             if !warned && base_type.kind != TypeKind::Enum {

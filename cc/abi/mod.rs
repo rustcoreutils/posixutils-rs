@@ -824,23 +824,16 @@ mod tests {
                 access_bytes: None,
                 align: crate::types::MemberAlign::NATURAL,
             };
-            let s = types.intern(crate::types::Type {
-                kind: TypeKind::Struct,
-                composite: Some(Box::new(crate::types::CompositeType {
-                    tag: None,
-                    members: vec![member],
-                    enum_constants: Vec::new(),
-                    size: crate::units::ByteSize::new(16),
-                    align: crate::units::Align::of_bytes(16),
-                    member_align: crate::units::Align::of_bytes(16),
-                    user_align: None,
-                    is_complete: true,
-                    transparent: false,
-                    reverse_order: false,
-                    anon_id: None,
-                    tag_type: None,
-                })),
-                ..Default::default()
+            let s = types.intern_struct(crate::types::RecordDef {
+                tag: None,
+                members: vec![member],
+                size: crate::units::ByteSize::new(16),
+                align: crate::units::Align::of_bytes(16),
+                member_align: crate::units::Align::of_bytes(16),
+                user_align: None,
+                is_complete: true,
+                transparent: false,
+                reverse_order: false,
             });
             let class = abi.classify_param(s, &types);
             match arch {

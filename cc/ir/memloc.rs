@@ -918,10 +918,9 @@ mod tests {
             access_bytes: None,
             align: crate::types::MemberAlign::NATURAL,
         };
-        let composite = |members| crate::types::CompositeType {
+        let composite = |members| crate::types::RecordDef {
             tag: None,
             members,
-            enum_constants: Vec::new(),
             size: ByteSize::new(4),
             align: crate::units::Align::of_bytes(4),
             member_align: crate::units::Align::of_bytes(4),
@@ -929,15 +928,9 @@ mod tests {
             is_complete: true,
             transparent: false,
             reverse_order: false,
-            anon_id: None,
-            tag_type: None,
         };
-        let vol_struct = types.intern(crate::types::Type::struct_type(composite(vec![member(
-            vol_int,
-        )])));
-        let plain_struct = types.intern(crate::types::Type::struct_type(composite(vec![member(
-            types.int_id,
-        )])));
+        let vol_struct = types.intern_struct(composite(vec![member(vol_int)]));
+        let plain_struct = types.intern_struct(composite(vec![member(types.int_id)]));
 
         let mut module = super::super::Module::default();
         module.add_global("v", vol_struct, super::super::Initializer::None);

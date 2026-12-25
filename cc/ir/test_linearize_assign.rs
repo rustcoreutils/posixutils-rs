@@ -18,7 +18,7 @@ use crate::parse::ast::{
 };
 use crate::symbol::Symbol;
 use crate::target::Target;
-use crate::types::{CompositeType, MemberAlign, StructMember, Type, TypeModifiers, TypeTable};
+use crate::types::{MemberAlign, RecordDef, StructMember, TypeModifiers, TypeTable};
 use crate::units::Bits;
 use crate::units::ByteSize;
 
@@ -385,7 +385,7 @@ fn test_atomic_aggregate_assign_uses_atomic_store() {
     let int_id = ctx.types.int_id;
 
     // struct S { int a; } -- four bytes, a lock-free width.
-    let struct_type = ctx.types.intern(Type::struct_type(CompositeType {
+    let struct_type = ctx.types.intern_struct(RecordDef {
         tag: Some(s_tag),
         members: vec![StructMember {
             name: a_name,
@@ -396,7 +396,6 @@ fn test_atomic_aggregate_assign_uses_atomic_store() {
             access_bytes: None,
             align: MemberAlign::NATURAL,
         }],
-        enum_constants: vec![],
         size: ByteSize::new(4),
         align: crate::units::Align::of_bytes(4),
         member_align: crate::units::Align::of_bytes(4),
@@ -404,9 +403,7 @@ fn test_atomic_aggregate_assign_uses_atomic_store() {
         is_complete: true,
         transparent: false,
         reverse_order: false,
-        anon_id: None,
-        tag_type: None,
-    }));
+    });
     let atomic_struct = {
         let mut t = ctx.types.get(struct_type).clone();
         t.modifiers |= TypeModifiers::ATOMIC;

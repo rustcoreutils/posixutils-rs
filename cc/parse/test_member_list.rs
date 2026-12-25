@@ -21,7 +21,7 @@ fn members(src: &str, tag: &str) -> Vec<(bool, Option<u32>)> {
         .lookup(tag, Namespace::Tag)
         .expect("tag declared")
         .typ;
-    let composite = types.get(typ).composite.as_ref().expect("a composite");
+    let composite = types.composite(typ).expect("a composite");
     composite
         .members
         .iter()
@@ -50,7 +50,7 @@ fn test_attributes_follow_an_unnamed_bitfield() {
         .lookup(tag, Namespace::Tag)
         .expect("tag declared")
         .typ;
-    let composite = types.get(typ).composite.as_ref().expect("a composite");
+    let composite = types.composite(typ).expect("a composite");
     let aligns: Vec<_> = composite
         .members
         .iter()

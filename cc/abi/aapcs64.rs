@@ -431,7 +431,7 @@ impl Aapcs64Abi {
         }
 
         // For structs and unions, check all non-empty members.
-        let composite = typ.composite.as_ref()?;
+        let composite = types.composite(ty)?;
         let mut base_type: Option<HfaBase> = None;
         let mut count: u8 = 0;
         let overlaps = kind == TypeKind::Union;
@@ -816,7 +816,7 @@ impl Abi for Aapcs64Abi {
 mod tests {
     use super::*;
     use crate::target::{Arch, Os, Target};
-    use crate::types::{CompositeType, MemberAlign, StructMember, Type};
+    use crate::types::{MemberAlign, RecordDef, StructMember};
 
     /// `argument_alignment` follows the members, not the type's own attribute.
     ///
@@ -851,10 +851,9 @@ mod tests {
             align: usize,
             member_align: usize,
         ) -> TypeId {
-            types.intern(Type::struct_type(CompositeType {
+            types.intern_struct(RecordDef {
                 tag: None,
                 members,
-                enum_constants: vec![],
                 size: crate::units::ByteSize::from_usize(size),
                 align: crate::units::Align::of_bytes(align as u64),
                 member_align: crate::units::Align::of_bytes(member_align as u64),
@@ -862,9 +861,7 @@ mod tests {
                 is_complete: true,
                 transparent: false,
                 reverse_order: false,
-                anon_id: None,
-                tag_type: None,
-            }))
+            })
         }
 
         let mut types = TypeTable::new(&Target::new(Arch::Aarch64, Os::Linux));
@@ -937,10 +934,9 @@ mod tests {
         };
         let m0 = member(d);
         let m1 = member(d);
-        let u = types.intern(Type::union_type(CompositeType {
+        let u = types.intern_union(RecordDef {
             tag: None,
             members: vec![m0, m1],
-            enum_constants: vec![],
             size: crate::units::ByteSize::new(8),
             align: crate::units::Align::of_bytes(8),
             member_align: crate::units::Align::of_bytes(8),
@@ -948,9 +944,7 @@ mod tests {
             is_complete: true,
             transparent: false,
             reverse_order: false,
-            anon_id: None,
-            tag_type: None,
-        }));
+        });
         assert!(
             matches!(
                 abi.classify_return(u, &types),
@@ -964,10 +958,9 @@ mod tests {
         let s0 = member(d);
         let mut s1 = member(d);
         s1.offset = crate::units::ByteSize::new(8);
-        let st = types.intern(Type::struct_type(CompositeType {
+        let st = types.intern_struct(RecordDef {
             tag: None,
             members: vec![s0, s1],
-            enum_constants: vec![],
             size: crate::units::ByteSize::new(16),
             align: crate::units::Align::of_bytes(8),
             member_align: crate::units::Align::of_bytes(8),
@@ -975,9 +968,7 @@ mod tests {
             is_complete: true,
             transparent: false,
             reverse_order: false,
-            anon_id: None,
-            tag_type: None,
-        }));
+        });
         assert!(
             matches!(
                 abi.classify_return(st, &types),
@@ -996,7 +987,7 @@ mod tests {
             .map(|(t, _)| types.align(*t))
             .max()
             .unwrap_or(Align::ONE);
-        types.intern(Type::struct_type(CompositeType {
+        types.intern_struct(RecordDef {
             tag: None,
             members: members
                 .iter()
@@ -1010,7 +1001,6 @@ mod tests {
                     align: MemberAlign::NATURAL,
                 })
                 .collect(),
-            enum_constants: vec![],
             size: crate::units::ByteSize::from_usize(size),
             align,
             member_align: align,
@@ -1018,9 +1008,7 @@ mod tests {
             is_complete: true,
             transparent: false,
             reverse_order: false,
-            anon_id: None,
-            tag_type: None,
-        }))
+        })
     }
 
     /// The slot each kind of named argument takes once it is on the stack,
@@ -1231,13 +1219,13 @@ mod tests {
     /// `Ignore` just as it is passed (ARCH-1).
     #[test]
     fn five_member_float_union_is_hfa_and_empty_struct_returns_ignore() {
-        use crate::types::{CompositeType, MemberAlign, StructMember, Type};
+        use crate::types::{MemberAlign, RecordDef, StructMember};
 
         let abi = Aapcs64Abi::new();
         let target = Target::new(Arch::Aarch64, Os::Linux);
         let mut types = TypeTable::new(&target);
 
-        let mut u5 = CompositeType::incomplete(None);
+        let mut u5 = RecordDef::incomplete(None);
         for _ in 0..5 {
             u5.members.push(StructMember {
                 name: crate::strings::StringId::default(),
@@ -1253,7 +1241,7 @@ mod tests {
         u5.align = Align::of_bytes(4);
         u5.member_align = Align::of_bytes(4);
         u5.is_complete = true;
-        let u5_ty = types.intern(Type::union_type(u5));
+        let u5_ty = types.intern_union(u5);
         let want = ArgClass::Hfa {
             base: HfaBase::Float32,
             count: 1,
@@ -1261,26 +1249,26 @@ mod tests {
         assert_eq!(abi.classify_param(u5_ty, &types), want);
         assert_eq!(abi.classify_return(u5_ty, &types), want);
 
-        let mut empty = CompositeType::incomplete(None);
+        let mut empty = RecordDef::incomplete(None);
         empty.size = ByteSize::ZERO;
         empty.align = Align::of_bytes(1);
         empty.member_align = Align::of_bytes(1);
         empty.is_complete = true;
-        let empty_ty = types.intern(Type::struct_type(empty));
+        let empty_ty = types.intern_struct(empty);
         assert_eq!(abi.classify_param(empty_ty, &types), ArgClass::Ignore);
         assert_eq!(abi.classify_return(empty_ty, &types), ArgClass::Ignore);
     }
 
     #[test]
     fn hfa_handles_complex_members_trailing_padding_and_empty_members() {
-        use crate::types::{CompositeType, MemberAlign, StructMember, Type};
+        use crate::types::{MemberAlign, RecordDef, StructMember};
 
         let abi = Aapcs64Abi::new();
         let target = Target::new(Arch::Aarch64, Os::Linux);
         let mut types = TypeTable::new(&target);
 
         let complex_double = types.make_complex(types.double_id);
-        let mut sc = CompositeType::incomplete(None);
+        let mut sc = RecordDef::incomplete(None);
         sc.members.push(StructMember {
             name: crate::strings::StringId::default(),
             typ: complex_double,
@@ -1294,7 +1282,7 @@ mod tests {
         sc.align = Align::of_bytes(8);
         sc.member_align = Align::of_bytes(8);
         sc.is_complete = true;
-        let sc_ty = types.intern(Type::struct_type(sc));
+        let sc_ty = types.intern_struct(sc);
         assert_eq!(
             abi.classify_param(sc_ty, &types),
             ArgClass::Hfa {
@@ -1304,7 +1292,7 @@ mod tests {
         );
 
         // Over-aligned single-float struct (16 bytes with trailing padding): not an HFA.
-        let mut padded = CompositeType::incomplete(None);
+        let mut padded = RecordDef::incomplete(None);
         padded.members.push(StructMember {
             name: crate::strings::StringId::default(),
             typ: types.float_id,
@@ -1318,21 +1306,21 @@ mod tests {
         padded.align = Align::of_bytes(16);
         padded.member_align = Align::of_bytes(4);
         padded.is_complete = true;
-        let padded_ty = types.intern(Type::struct_type(padded));
+        let padded_ty = types.intern_struct(padded);
         assert!(matches!(
             abi.classify_param(padded_ty, &types),
             ArgClass::Direct { .. }
         ));
 
         // Struct with an empty struct member between two floats: still a 2-float HFA.
-        let mut empty = CompositeType::incomplete(None);
+        let mut empty = RecordDef::incomplete(None);
         empty.size = ByteSize::ZERO;
         empty.align = Align::of_bytes(1);
         empty.member_align = Align::of_bytes(1);
         empty.is_complete = true;
-        let empty_ty = types.intern(Type::struct_type(empty));
+        let empty_ty = types.intern_struct(empty);
 
-        let mut hfa_empty = CompositeType::incomplete(None);
+        let mut hfa_empty = RecordDef::incomplete(None);
         hfa_empty.members.push(StructMember {
             name: crate::strings::StringId::default(),
             typ: types.float_id,
@@ -1364,7 +1352,7 @@ mod tests {
         hfa_empty.align = Align::of_bytes(4);
         hfa_empty.member_align = Align::of_bytes(4);
         hfa_empty.is_complete = true;
-        let hfa_empty_ty = types.intern(Type::struct_type(hfa_empty));
+        let hfa_empty_ty = types.intern_struct(hfa_empty);
         assert_eq!(
             abi.classify_param(hfa_empty_ty, &types),
             ArgClass::Hfa {

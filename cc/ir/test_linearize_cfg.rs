@@ -21,7 +21,7 @@ use crate::parse::ast::{
 };
 use crate::strings::StringTable;
 use crate::target::Target;
-use crate::types::{CompositeType, MemberAlign, StructMember, Type, TypeTable};
+use crate::types::{MemberAlign, RecordDef, StructMember, Type, TypeTable};
 use crate::units::ByteSize;
 
 // Nested if-else CFG edge linking
@@ -1034,10 +1034,9 @@ fn test_conditional_short_circuit_arrow() {
         access_bytes: None,
         align: MemberAlign::NATURAL,
     }];
-    let struct_type = ctx.types.intern(Type::struct_type(CompositeType {
+    let struct_type = ctx.types.intern_struct(RecordDef {
         tag: None,
         members,
-        enum_constants: vec![],
         size: ByteSize::new(4),
         align: crate::units::Align::of_bytes(4),
         member_align: crate::units::Align::of_bytes(4),
@@ -1045,9 +1044,7 @@ fn test_conditional_short_circuit_arrow() {
         is_complete: true,
         transparent: false,
         reverse_order: false,
-        anon_id: None,
-        tag_type: None,
-    }));
+    });
     let struct_ptr_type = ctx.types.intern(Type::pointer(struct_type));
 
     // Create symbol for the parameter

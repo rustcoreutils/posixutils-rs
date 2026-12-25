@@ -20,7 +20,7 @@ use crate::parse::ast::{
 };
 use crate::strings::StringTable;
 use crate::target::{Arch, Os, Target};
-use crate::types::{CompositeType, MemberAlign, StructMember, Type, TypeTable};
+use crate::types::{MemberAlign, RecordDef, StructMember, Type, TypeTable};
 use crate::units::Bits;
 use crate::units::ByteSize;
 
@@ -626,10 +626,11 @@ fn test_struct_deref_returns_address() {
     let s_tag = ctx.str("S");
 
     // Define struct S { int x; }
-    let struct_type = Type::struct_type(CompositeType {
+    let x_name = ctx.str("x");
+    let struct_type_id = ctx.types.intern_struct(RecordDef {
         tag: Some(s_tag),
         members: vec![StructMember {
-            name: ctx.str("x"),
+            name: x_name,
             typ: ctx.types.int_id,
             offset: ByteSize::ZERO,
             bit_width: None,
@@ -637,7 +638,6 @@ fn test_struct_deref_returns_address() {
             access_bytes: None,
             align: MemberAlign::NATURAL,
         }],
-        enum_constants: vec![],
         size: ByteSize::new(4),
         align: crate::units::Align::of_bytes(4),
         member_align: crate::units::Align::of_bytes(4),
@@ -645,10 +645,7 @@ fn test_struct_deref_returns_address() {
         is_complete: true,
         transparent: false,
         reverse_order: false,
-        anon_id: None,
-        tag_type: None,
     });
-    let struct_type_id = ctx.types.intern(struct_type);
     let struct_ptr_type_id = ctx.types.intern(Type::pointer(struct_type_id));
     let p_sym = ctx.var("p", struct_ptr_type_id);
 

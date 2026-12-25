@@ -21,7 +21,7 @@ use crate::parse::ast::{
 };
 use crate::strings::StringTable;
 use crate::target::{Arch, Os, Target};
-use crate::types::{CompositeType, MemberAlign, StructMember, Type, TypeModifiers, TypeTable};
+use crate::types::{MemberAlign, RecordDef, StructMember, Type, TypeModifiers, TypeTable};
 use crate::units::Bits;
 use crate::units::ByteSize;
 
@@ -539,7 +539,7 @@ fn test_mixed_designated_positional_struct_init() {
     let d_id = ctx.str("d");
 
     // Create struct S { int a; int b; int c; int d; }
-    let struct_composite = CompositeType {
+    let struct_composite = RecordDef {
         tag: None,
         members: vec![
             StructMember {
@@ -579,7 +579,6 @@ fn test_mixed_designated_positional_struct_init() {
                 align: MemberAlign::NATURAL,
             },
         ],
-        enum_constants: vec![],
         size: ByteSize::new(16),
         align: crate::units::Align::of_bytes(4),
         member_align: crate::units::Align::of_bytes(4),
@@ -587,10 +586,8 @@ fn test_mixed_designated_positional_struct_init() {
         is_complete: true,
         transparent: false,
         reverse_order: false,
-        anon_id: None,
-        tag_type: None,
     };
-    let struct_type = ctx.types.intern(Type::struct_type(struct_composite));
+    let struct_type = ctx.types.intern_struct(struct_composite);
     let s_sym = ctx.var("s", struct_type);
 
     // Create init list: {.b = 20, 30, 40}
@@ -807,10 +804,9 @@ fn test_designator_chain_nested_struct_init() {
             align: MemberAlign::NATURAL,
         },
     ];
-    let pt_type = ctx.types.intern(Type::struct_type(CompositeType {
+    let pt_type = ctx.types.intern_struct(RecordDef {
         tag: None,
         members: pt_members,
-        enum_constants: vec![],
         size: ByteSize::new(8),
         align: crate::units::Align::of_bytes(4),
         member_align: crate::units::Align::of_bytes(4),
@@ -818,9 +814,7 @@ fn test_designator_chain_nested_struct_init() {
         is_complete: true,
         transparent: false,
         reverse_order: false,
-        anon_id: None,
-        tag_type: None,
-    }));
+    });
 
     let pt_id = ctx.str("pt");
     let z_id = ctx.str("z");
@@ -844,10 +838,9 @@ fn test_designator_chain_nested_struct_init() {
             align: MemberAlign::NATURAL,
         },
     ];
-    let outer_type = ctx.types.intern(Type::struct_type(CompositeType {
+    let outer_type = ctx.types.intern_struct(RecordDef {
         tag: None,
         members: outer_members,
-        enum_constants: vec![],
         size: ByteSize::new(12),
         align: crate::units::Align::of_bytes(4),
         member_align: crate::units::Align::of_bytes(4),
@@ -855,9 +848,7 @@ fn test_designator_chain_nested_struct_init() {
         is_complete: true,
         transparent: false,
         reverse_order: false,
-        anon_id: None,
-        tag_type: None,
-    }));
+    });
     let outer_sym = ctx.var("s", outer_type);
 
     let init_list = Expr::typed_unpositioned(
@@ -940,10 +931,9 @@ fn test_designator_chain_array_member_init() {
         access_bytes: None,
         align: MemberAlign::NATURAL,
     }];
-    let struct_type = ctx.types.intern(Type::struct_type(CompositeType {
+    let struct_type = ctx.types.intern_struct(RecordDef {
         tag: None,
         members,
-        enum_constants: vec![],
         size: ByteSize::new(12),
         align: crate::units::Align::of_bytes(4),
         member_align: crate::units::Align::of_bytes(4),
@@ -951,9 +941,7 @@ fn test_designator_chain_array_member_init() {
         is_complete: true,
         transparent: false,
         reverse_order: false,
-        anon_id: None,
-        tag_type: None,
-    }));
+    });
     let s_sym = ctx.var("s", struct_type);
 
     let init_list = Expr::typed_unpositioned(
@@ -1113,10 +1101,9 @@ fn test_skip_unnamed_bitfield_positional_init() {
             align: MemberAlign::NATURAL,
         },
     ];
-    let struct_type = ctx.types.intern(Type::struct_type(CompositeType {
+    let struct_type = ctx.types.intern_struct(RecordDef {
         tag: None,
         members,
-        enum_constants: vec![],
         size: ByteSize::new(12),
         align: crate::units::Align::of_bytes(4),
         member_align: crate::units::Align::of_bytes(4),
@@ -1124,9 +1111,7 @@ fn test_skip_unnamed_bitfield_positional_init() {
         is_complete: true,
         transparent: false,
         reverse_order: false,
-        anon_id: None,
-        tag_type: None,
-    }));
+    });
     let s_sym = ctx.var("s", struct_type);
 
     let init_list = Expr::typed_unpositioned(
@@ -1214,10 +1199,9 @@ fn test_union_first_named_member_positional_init() {
             align: MemberAlign::NATURAL,
         },
     ];
-    let union_type = ctx.types.intern(Type::union_type(CompositeType {
+    let union_type = ctx.types.intern_union(RecordDef {
         tag: None,
         members,
-        enum_constants: vec![],
         size: ByteSize::new(4),
         align: crate::units::Align::of_bytes(4),
         member_align: crate::units::Align::of_bytes(4),
@@ -1225,9 +1209,7 @@ fn test_union_first_named_member_positional_init() {
         is_complete: true,
         transparent: false,
         reverse_order: false,
-        anon_id: None,
-        tag_type: None,
-    }));
+    });
     let u_sym = ctx.var("u", union_type);
 
     let init_list = Expr::typed_unpositioned(
@@ -1338,23 +1320,16 @@ fn test_bitfield_designated_init_multiple_same_offset() {
     ];
 
     // STATIC goes in storage_class, not type modifiers (matches parser behavior)
-    let struct_type = ctx.types.intern(Type {
-        kind: crate::types::TypeKind::Struct,
-        composite: Some(Box::new(CompositeType {
-            tag: None,
-            members,
-            enum_constants: vec![],
-            size: ByteSize::new(1),
-            align: crate::units::Align::of_bytes(1),
-            member_align: crate::units::Align::of_bytes(1),
-            user_align: None,
-            is_complete: true,
-            transparent: false,
-            reverse_order: false,
-            anon_id: None,
-            tag_type: None,
-        })),
-        ..Default::default()
+    let struct_type = ctx.types.intern_struct(RecordDef {
+        tag: None,
+        members,
+        size: ByteSize::new(1),
+        align: crate::units::Align::of_bytes(1),
+        member_align: crate::units::Align::of_bytes(1),
+        user_align: None,
+        is_complete: true,
+        transparent: false,
+        reverse_order: false,
     });
 
     let s_sym = ctx.var("s", struct_type);
@@ -1503,10 +1478,9 @@ fn test_bitfield_designated_init_local_var() {
         },
     ];
 
-    let struct_type = ctx.types.intern(Type::struct_type(CompositeType {
+    let struct_type = ctx.types.intern_struct(RecordDef {
         tag: None,
         members,
-        enum_constants: vec![],
         size: ByteSize::new(2),
         align: crate::units::Align::of_bytes(1),
         member_align: crate::units::Align::of_bytes(1),
@@ -1514,9 +1488,7 @@ fn test_bitfield_designated_init_local_var() {
         is_complete: true,
         transparent: false,
         reverse_order: false,
-        anon_id: None,
-        tag_type: None,
-    }));
+    });
 
     let s_sym = ctx.var("s", struct_type);
 
@@ -1659,23 +1631,16 @@ fn test_compound_literal_zero_init_lvalue() {
         },
     ];
 
-    let struct_type = ctx.types.intern(Type {
-        kind: crate::types::TypeKind::Struct,
-        composite: Some(Box::new(CompositeType {
-            tag: None,
-            members,
-            enum_constants: vec![],
-            size: ByteSize::new(24),
-            align: crate::units::Align::of_bytes(8),
-            member_align: crate::units::Align::of_bytes(8),
-            user_align: None,
-            is_complete: true,
-            transparent: false,
-            reverse_order: false,
-            anon_id: None,
-            tag_type: None,
-        })),
-        ..Default::default()
+    let struct_type = ctx.types.intern_struct(RecordDef {
+        tag: None,
+        members,
+        size: ByteSize::new(24),
+        align: crate::units::Align::of_bytes(8),
+        member_align: crate::units::Align::of_bytes(8),
+        user_align: None,
+        is_complete: true,
+        transparent: false,
+        reverse_order: false,
     });
 
     let struct_ptr_type = ctx.types.pointer_to(struct_type);
@@ -1814,10 +1779,11 @@ fn test_complex_struct_member_init_stores_both_halves() {
     let complex_double = ctx.types.complex_double_id;
 
     // struct S { double _Complex z; };
-    let struct_type = Type::struct_type(CompositeType {
+    let z_name = ctx.str("z");
+    let struct_type_id = ctx.types.intern_struct(RecordDef {
         tag: Some(s_tag),
         members: vec![StructMember {
-            name: ctx.str("z"),
+            name: z_name,
             typ: complex_double,
             offset: ByteSize::ZERO,
             bit_width: None,
@@ -1825,7 +1791,6 @@ fn test_complex_struct_member_init_stores_both_halves() {
             access_bytes: None,
             align: MemberAlign::NATURAL,
         }],
-        enum_constants: vec![],
         size: ByteSize::new(16),
         align: crate::units::Align::of_bytes(8),
         member_align: crate::units::Align::of_bytes(8),
@@ -1833,10 +1798,7 @@ fn test_complex_struct_member_init_stores_both_halves() {
         is_complete: true,
         transparent: false,
         reverse_order: false,
-        anon_id: None,
-        tag_type: None,
     });
-    let struct_type_id = ctx.types.intern(struct_type);
     let s_sym = ctx.var("s", struct_type_id);
 
     // void test(void) { struct S s = { 1.0 }; }

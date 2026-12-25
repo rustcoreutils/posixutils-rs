@@ -1033,7 +1033,7 @@ impl<'a> super::linearize::Linearizer<'a> {
 
                 // What every member inherits from the object.
                 let object_quals = self.types.qualifiers(typ);
-                if let Some(composite) = self.types.get(typ).composite.as_ref() {
+                if let Some(composite) = self.types.composite(typ) {
                     let members: Vec<_> = composite.members.clone();
                     let is_union = self.types.kind(typ) == TypeKind::Union;
 

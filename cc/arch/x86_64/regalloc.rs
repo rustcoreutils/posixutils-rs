@@ -3008,7 +3008,7 @@ mod tests {
     fn incoming_args_are_laid_out_from_the_area_base() {
         use crate::abi::CallLayout;
         use crate::target::{Arch, Os, Target};
-        use crate::types::{CompositeType, Type};
+        use crate::types::RecordDef;
         use crate::units::Align;
 
         let target = Target::new(Arch::X86_64, Os::Linux);
@@ -3017,12 +3017,12 @@ mod tests {
         let first = IncomingOff::FIRST.0;
 
         let make_aligned = |types: &mut TypeTable, bytes: u64, align: u64| {
-            let mut comp = CompositeType::incomplete(None);
+            let mut comp = RecordDef::incomplete(None);
             comp.size = ByteSize::new(bytes);
             comp.align = Align::of_bytes(align);
             comp.member_align = Align::of_bytes(align);
             comp.is_complete = true;
-            types.intern(Type::struct_type(comp))
+            types.intern_struct(comp)
         };
 
         // Fill all 6 GP regs so subsequent scalar arguments land on the stack.

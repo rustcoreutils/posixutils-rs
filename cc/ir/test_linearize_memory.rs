@@ -21,7 +21,7 @@ use crate::parse::ast::{
 use crate::strings::StringTable;
 use crate::target::{Arch, Os, Target};
 use crate::types::{
-    ArrayExtent, CompositeType, MemberAlign, StructMember, Type, TypeModifiers, TypeTable,
+    ArrayExtent, MemberAlign, RecordDef, StructMember, Type, TypeModifiers, TypeTable,
 };
 use crate::units::Bits;
 use crate::units::ByteSize;
@@ -296,23 +296,16 @@ fn test_large_struct_copy_from_array() {
         },
     ];
 
-    let struct_type = ctx.types.intern(Type {
-        kind: crate::types::TypeKind::Struct,
-        composite: Some(Box::new(CompositeType {
-            tag: None,
-            members,
-            enum_constants: vec![],
-            size: ByteSize::new(16),
-            align: crate::units::Align::of_bytes(8),
-            member_align: crate::units::Align::of_bytes(8),
-            user_align: None,
-            is_complete: true,
-            transparent: false,
-            reverse_order: false,
-            anon_id: None,
-            tag_type: None,
-        })),
-        ..Default::default()
+    let struct_type = ctx.types.intern_struct(RecordDef {
+        tag: None,
+        members,
+        size: ByteSize::new(16),
+        align: crate::units::Align::of_bytes(8),
+        member_align: crate::units::Align::of_bytes(8),
+        user_align: None,
+        is_complete: true,
+        transparent: false,
+        reverse_order: false,
     });
 
     // Create array type: struct pair[2]

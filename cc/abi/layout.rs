@@ -840,7 +840,7 @@ impl CallLayout {
 mod tests {
     use super::*;
     use crate::strings::StringTable;
-    use crate::types::{CompositeType, StructMember, Type};
+    use crate::types::{RecordDef, StructMember, Type};
 
     fn make_struct(
         types: &mut TypeTable,
@@ -862,13 +862,13 @@ mod tests {
                 align: crate::types::MemberAlign::default(),
             })
             .collect();
-        let mut comp = CompositeType::incomplete(None);
+        let mut comp = RecordDef::incomplete(None);
         comp.members = members;
         comp.size = ByteSize::new(size);
         comp.align = Align::of_bytes(align);
         comp.member_align = Align::of_bytes(align);
         comp.is_complete = true;
-        types.intern(Type::struct_type(comp))
+        types.intern_struct(comp)
     }
 
     fn gp(r: u8, off: u16, bytes: u8) -> RegPiece {

@@ -366,7 +366,7 @@ impl Linearizer<'_> {
 mod tests {
     use super::*;
     use crate::target::{Arch, Os, Target};
-    use crate::types::{ArrayExtent, CompositeType, MemberAlign, StructMember, Type};
+    use crate::types::{ArrayExtent, MemberAlign, RecordDef, StructMember, Type};
 
     fn field(typ: TypeId, offset: usize) -> StructMember {
         StructMember {
@@ -396,15 +396,14 @@ mod tests {
         size: usize,
         align: usize,
     ) -> TypeId {
-        let mut c = CompositeType::incomplete(None);
+        let mut c = RecordDef::incomplete(None);
         c.members = members;
         c.size = ByteSize::from_usize(size);
         c.align = crate::units::Align::of_bytes(align as u64);
         c.member_align = crate::units::Align::of_bytes(align as u64);
         c.is_complete = true;
-        let mut t = Type::basic(kind);
-        t.composite = Some(Box::new(c));
-        types.intern(t)
+        let rid = types.alloc_record(c);
+        types.intern(Type::record_ref(kind, rid))
     }
 
     #[test]

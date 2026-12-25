@@ -372,8 +372,7 @@ impl SysVAmd64Abi {
         }
 
         if is_aggregate(kind) {
-            let typ = types.get(ty);
-            if let Some(ref composite) = typ.composite {
+            if let Some(composite) = types.composite(ty) {
                 for member in &composite.members {
                     match (member.bit_width, member.bit_offset) {
                         // Zero-width bit-field allocates nothing (C17 6.7.2.1p12).
@@ -780,7 +779,7 @@ mod tests {
     use super::*;
 
     use crate::target::{Arch, Os, Target};
-    use crate::types::{CompositeType, MemberAlign, StructMember, Type};
+    use crate::types::{MemberAlign, RecordDef, StructMember, Type};
 
     #[test]
     fn test_abi_creation() {
@@ -798,7 +797,7 @@ mod tests {
     fn wrap(types: &mut TypeTable, member: TypeId) -> TypeId {
         let size = types.byte_size(member);
         let align = types.align(member);
-        types.intern(Type::struct_type(CompositeType {
+        types.intern_struct(RecordDef {
             tag: None,
             members: vec![StructMember {
                 name: crate::strings::StringId::default(),
@@ -809,7 +808,6 @@ mod tests {
                 access_bytes: None,
                 align: MemberAlign::NATURAL,
             }],
-            enum_constants: vec![],
             size,
             align,
             member_align: align,
@@ -817,9 +815,7 @@ mod tests {
             is_complete: true,
             transparent: false,
             reverse_order: false,
-            anon_id: None,
-            tag_type: None,
-        }))
+        })
     }
 
     /// `_Float16` is a floating type, scalar or wrapped.
@@ -948,7 +944,7 @@ mod tests {
         // edge that makes the "sole content" restriction load-bearing.
         let d = types.double_id;
         let arr2 = types.intern(Type::array(d, 2));
-        let mixed = types.intern(Type::union_type(CompositeType {
+        let mixed = types.intern_union(RecordDef {
             tag: None,
             members: vec![
                 StructMember {
@@ -970,7 +966,6 @@ mod tests {
                     align: MemberAlign::NATURAL,
                 },
             ],
-            enum_constants: vec![],
             size: crate::units::ByteSize::new(16),
             align: crate::units::Align::of_bytes(16),
             member_align: crate::units::Align::of_bytes(16),
@@ -978,9 +973,7 @@ mod tests {
             is_complete: true,
             transparent: false,
             reverse_order: false,
-            anon_id: None,
-            tag_type: None,
-        }));
+        });
         assert!(
             matches!(abi.classify_param(mixed, &types),
                      ArgClass::Direct { ref classes, .. } if classes.len() == 2),
@@ -1074,13 +1067,13 @@ mod tests {
             align: MemberAlign::NATURAL,
         };
         let make_struct = |types: &mut TypeTable, members, size, align| {
-            let mut c = CompositeType::incomplete(None);
+            let mut c = RecordDef::incomplete(None);
             c.members = members;
             c.size = ByteSize::new(size);
             c.align = Align::of_bytes(align);
             c.member_align = c.align;
             c.is_complete = true;
-            types.intern(Type::struct_type(c))
+            types.intern_struct(c)
         };
 
         let (char_id, int_id, long_id, float_id, double_id) = (

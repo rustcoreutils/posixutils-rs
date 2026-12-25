@@ -9916,10 +9916,10 @@ struct OperandTypes {
 }
 
 fn operand_types() -> OperandTypes {
-    use crate::types::{CompositeType, Type};
+    use crate::types::{RecordDef, Type};
     let mut types = TypeTable::new(&Target::host());
-    let structure = types.intern(Type::struct_type(CompositeType::incomplete(None)));
-    let union = types.intern(Type::union_type(CompositeType::incomplete(None)));
+    let structure = types.intern_struct(RecordDef::incomplete(None));
+    let union = types.intern_union(RecordDef::incomplete(None));
     let complex_int = types.make_complex(types.int_id);
     let long_ptr = types.intern(Type::pointer(types.long_id));
     let function = types.intern(Type::function(types.int_id, vec![], false, false));

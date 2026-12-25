@@ -248,7 +248,7 @@ impl Parser<'_> {
             TypeKind::Enum => "enum",
             _ => return,
         };
-        let Some(tag) = specs.ty.composite.as_ref().and_then(|c| c.tag) else {
+        let Some(tag) = self.types.type_tag_name(&specs.ty) else {
             return;
         };
         if self.symbols.lookup_tag_in_current_scope(tag).is_some() {

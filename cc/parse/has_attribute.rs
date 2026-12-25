@@ -176,13 +176,13 @@ impl Parser<'_> {
         };
         match query.name.trim_matches('_') {
             "aligned" => t.explicit_align.is_some_and(|a| wanted(u64::from(a))),
-            "packed" => t
-                .composite
-                .as_ref()
+            "packed" => self
+                .types
+                .composite(typ)
                 .is_some_and(|c| !c.members.is_empty() && c.members.iter().all(|m| m.align.packed)),
             "vector_size" => self.types.is_vector(typ) && wanted(self.types.byte_size(typ).get()),
-            "transparent_union" => t.composite.as_ref().is_some_and(|c| c.transparent),
-            "scalar_storage_order" => t.composite.as_ref().is_some_and(|c| c.reverse_order),
+            "transparent_union" => self.types.composite(typ).is_some_and(|c| c.transparent),
+            "scalar_storage_order" => self.types.composite(typ).is_some_and(|c| c.reverse_order),
             "noreturn" => {
                 let func = match t.kind {
                     TypeKind::Pointer => t.base,

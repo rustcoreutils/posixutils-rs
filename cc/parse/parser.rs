@@ -900,17 +900,16 @@ impl<'a> Parser<'a> {
     /// `register struct S s; &s.m` was accepted.
     ///
     /// [`CompositeType::tag_type`]: crate::types::CompositeType::tag_type
+    /// Intern `typ`, stripping declaration specifiers (except `register`) off
+    /// record and enum types so `typedef struct Foo Foo;` shares the tag's
+    /// canonical `TypeId`.
     pub(super) fn intern_type_with_tag(&mut self, typ: &Type) -> TypeId {
-        let Some(tag_type) = typ.composite.as_ref().and_then(|c| c.tag_type) else {
+        if typ.record.is_none() && typ.enum_id.is_none() {
             return self.types.intern(typ.clone());
-        };
-        let qualifiers = typ.modifiers & (Type::QUALIFIERS | TypeModifiers::REGISTER);
-        if qualifiers.is_empty() {
-            return tag_type;
         }
-        let mut qualified = self.types.get(tag_type).clone();
-        qualified.modifiers |= qualifiers;
-        self.types.intern(qualified)
+        let mut clean = typ.clone();
+        clean.modifiers &= Type::QUALIFIERS | TypeModifiers::REGISTER;
+        self.types.intern(clean)
     }
 
     /// Skip StreamBegin tokens (but not StreamEnd - that marks EOF)

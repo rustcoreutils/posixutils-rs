@@ -38,7 +38,7 @@ fn members_of(
         .lookup(tag, Namespace::Tag)
         .expect("tag declared")
         .typ;
-    let composite = types.get(typ).composite.as_ref().expect("a composite");
+    let composite = types.composite(typ).expect("a composite");
     composite
         .members
         .iter()
@@ -159,7 +159,7 @@ fn test_a_typedef_names_a_variant_in_the_written_order() {
     };
     let (be, le) = (typedef("BE"), typedef("LE"));
     let members = |t| {
-        let c = types.get(t).composite.as_ref().expect("a composite");
+        let c = types.composite(t).expect("a composite");
         c.members
             .iter()
             .map(|m| types.reverses_storage(m.typ))
@@ -184,14 +184,7 @@ fn test_a_reversed_aggregate_records_its_order() {
                typedef struct N __attribute__((scalar_storage_order(\"big-endian\"))) NB;\n\
                NB nb;\n";
     let (_, types, strings, symbols) = parse_tu_for(src, &x86_64_linux()).unwrap();
-    let reversed = |typ| {
-        types
-            .get(typ)
-            .composite
-            .as_ref()
-            .expect("a composite")
-            .reverse_order
-    };
+    let reversed = |typ| types.composite(typ).expect("a composite").reverse_order;
     let tag = |name: &str| {
         let id = strings.lookup(name).expect("tag interned");
         symbols

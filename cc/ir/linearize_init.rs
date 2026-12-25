@@ -927,9 +927,7 @@ impl<'a> super::linearize::Linearizer<'a> {
     ) -> Initializer {
         let reversed = self
             .types
-            .get(aggregate)
-            .composite
-            .as_ref()
+            .composite(aggregate)
             .is_some_and(|c| c.reverse_order);
         let mut element = member;
         while self.types.kind(element) == TypeKind::Array {
@@ -1660,17 +1658,12 @@ impl<'a> super::linearize::Linearizer<'a> {
     fn type_holds_union(&self, typ: TypeId) -> bool {
         match self.types.kind(typ) {
             TypeKind::Union => true,
-            TypeKind::Struct => self
-                .types
-                .get(typ)
-                .composite
-                .as_ref()
-                .is_some_and(|composite| {
-                    composite
-                        .members
-                        .iter()
-                        .any(|member| self.type_holds_union(member.typ))
-                }),
+            TypeKind::Struct => self.types.composite(typ).is_some_and(|composite| {
+                composite
+                    .members
+                    .iter()
+                    .any(|member| self.type_holds_union(member.typ))
+            }),
             TypeKind::Array => self
                 .types
                 .base_type(typ)
@@ -1688,7 +1681,7 @@ impl<'a> super::linearize::Linearizer<'a> {
     ) {
         match self.types.kind(typ) {
             TypeKind::Struct | TypeKind::Union => {
-                let Some(composite) = self.types.get(typ).composite.as_ref() else {
+                let Some(composite) = self.types.composite(typ) else {
                     return;
                 };
                 let members = composite.members.clone();
@@ -1841,7 +1834,7 @@ impl<'a> super::linearize::Linearizer<'a> {
                     typ = member.1;
                 }
                 TypeKind::Struct => {
-                    let Some(composite) = self.types.get(typ).composite.as_ref() else {
+                    let Some(composite) = self.types.composite(typ) else {
                         return SubobjectPlace::NotASubobject;
                     };
                     // A bit-field is not addressable storage of its own, so a
@@ -1926,9 +1919,7 @@ impl<'a> super::linearize::Linearizer<'a> {
         let index = unions.agreed(typ)?;
         let member = self
             .types
-            .get(typ)
-            .composite
-            .as_ref()?
+            .composite(typ)?
             .members
             .get(index)
             .filter(|member| member.bit_width.is_none())?;
@@ -2020,9 +2011,7 @@ impl<'a> super::linearize::Linearizer<'a> {
                     self.agreed_union_member(typ, 0, offset, size, unions)?
                 } else {
                     self.types
-                        .get(typ)
-                        .composite
-                        .as_ref()?
+                        .composite(typ)?
                         .members
                         .iter()
                         .find(|member| {
@@ -2491,7 +2480,7 @@ impl<'a> super::linearize::Linearizer<'a> {
 
             TypeKind::Struct | TypeKind::Union => {
                 let struct_size = self.types.byte_size(typ);
-                if let Some(composite) = self.types.get(typ).composite.as_ref() {
+                if let Some(composite) = self.types.composite(typ) {
                     let members: Vec<_> = composite.members.clone();
                     let is_union = self.types.kind(typ) == TypeKind::Union;
 
@@ -2748,7 +2737,7 @@ impl<'a> super::linearize::Linearizer<'a> {
     /// The index, in `composite_typ`'s member list, of the member a `.name`
     /// designator names -- or of the anonymous member that contains it.
     fn designated_member_index(&self, composite_typ: TypeId, name: StringId) -> Option<usize> {
-        let members = &self.types.get(composite_typ).composite.as_ref()?.members;
+        let members = &self.types.composite(composite_typ)?.members;
         match self.member_index_for_designator(members, name)? {
             MemberDesignatorResult::Direct(next_idx) => Some(next_idx - 1),
             MemberDesignatorResult::Anonymous { outer_idx, .. } => Some(outer_idx),
@@ -2845,9 +2834,8 @@ impl<'a> super::linearize::Linearizer<'a> {
             let base_offset = level.base_offset;
             let mut idx = level.inner_next_idx;
 
-            let anon_type = self.types.get(anon_type_id);
-            let is_anon_union = anon_type.kind == TypeKind::Union;
-            let Some(composite) = anon_type.composite.as_ref() else {
+            let is_anon_union = self.types.kind(anon_type_id) == TypeKind::Union;
+            let Some(composite) = self.types.composite(anon_type_id) else {
                 c.levels.pop();
                 continue;
             };
@@ -2950,9 +2938,8 @@ impl<'a> super::linearize::Linearizer<'a> {
         name: StringId,
         path: &mut Vec<AnonLevel>,
     ) -> bool {
-        let typ = self.types.get(anon_type);
-        let is_union = typ.kind == TypeKind::Union;
-        let Some(composite) = typ.composite.as_ref() else {
+        let is_union = self.types.kind(anon_type) == TypeKind::Union;
+        let Some(composite) = self.types.composite(anon_type) else {
             return false;
         };
         for (inner_idx, inner_member) in composite.members.iter().enumerate() {
@@ -3573,11 +3560,11 @@ mod tests {
         let mut strings = crate::strings::StringTable::new();
         let (n, s) = (strings.intern("n"), strings.intern("s"));
         let chars = types.intern(Type::array_of(types.char_id, ArrayExtent::Unknown));
-        let v = types.intern(Type::struct_type(composite(
+        let v = types.intern_struct(composite(
             vec![member(n, types.int_id, 0), member(s, chars, 4)],
             4,
             4,
-        )));
+        ));
         let v_array = types.intern(Type::array(v, 1));
         let list = |elements: Vec<InitElement>| InitElement {
             designators: vec![],
@@ -3678,15 +3665,15 @@ mod tests {
         members: Vec<crate::types::StructMember>,
         size: usize,
         align: usize,
-    ) -> crate::types::CompositeType {
-        crate::types::CompositeType {
+    ) -> crate::types::RecordDef {
+        crate::types::RecordDef {
             members,
             size: ByteSize::from_usize(size),
             align: crate::units::Align::of_bytes(align as u64),
             member_align: crate::units::Align::of_bytes(align as u64),
             user_align: None,
             is_complete: true,
-            ..crate::types::CompositeType::incomplete(None)
+            ..crate::types::RecordDef::incomplete(None)
         }
     }
 
@@ -3701,33 +3688,30 @@ mod tests {
             let ch = types.char_id;
 
             let (x, y) = (name(&mut strings, "x"), name(&mut strings, "y"));
-            let t = types.intern(Type::struct_type(composite(
-                vec![member(x, int, 0), member(y, int, 4)],
-                8,
-                4,
-            )));
+            let t =
+                types.intern_struct(composite(vec![member(x, int, 0), member(y, int, 4)], 8, 4));
 
             let (t_name, z) = (name(&mut strings, "t"), name(&mut strings, "z"));
-            let s = types.intern(Type::struct_type(composite(
+            let s = types.intern_struct(composite(
                 vec![member(t_name, t, 0), member(z, int, 8)],
                 12,
                 4,
-            )));
+            ));
 
             let int_array = types.intern(Type::array(int, 3));
             let a_name = name(&mut strings, "a");
-            let a = types.intern(Type::struct_type(composite(
+            let a = types.intern_struct(composite(
                 vec![member(a_name, int_array, 0), member(z, int, 12)],
                 16,
                 4,
-            )));
+            ));
 
             let (b, c, d) = (
                 name(&mut strings, "b"),
                 name(&mut strings, "c"),
                 name(&mut strings, "d"),
             );
-            let chars = types.intern(Type::struct_type(composite(
+            let chars = types.intern_struct(composite(
                 vec![
                     member(a_name, ch, 0),
                     member(b, ch, 1),
@@ -3736,58 +3720,50 @@ mod tests {
                 ],
                 4,
                 1,
-            )));
+            ));
             let (i, s_name) = (name(&mut strings, "i"), name(&mut strings, "s"));
-            let union_u = types.intern(Type::union_type(composite(
+            let union_u = types.intern_union(composite(
                 vec![member(i, int, 0), member(s_name, chars, 0)],
                 4,
                 4,
-            )));
+            ));
             let u_name = name(&mut strings, "u");
-            let w = types.intern(Type::struct_type(composite(
-                vec![member(u_name, union_u, 0)],
-                4,
-                4,
-            )));
+            let w = types.intern_struct(composite(vec![member(u_name, union_u, 0)], 4, 4));
 
             // `struct V { int k; union { int i; struct { char a, b, c, d; } s; } u; }`
             // -- the union has a sibling, so resetting it must leave `k` be.
             let k = name(&mut strings, "k");
-            let v = types.intern(Type::struct_type(composite(
+            let v = types.intern_struct(composite(
                 vec![member(k, int, 0), member(u_name, union_u, 4)],
                 8,
                 4,
-            )));
+            ));
 
             // `struct B { unsigned a : 4, b : 4; }` and the `struct C { struct
             // B t; int z; }` that holds it: two bit-fields in one carrier byte,
             // with an ordinary member beside them.
             let uint = types.uint_id;
-            let bits = types.intern(Type::struct_type(composite(
+            let bits = types.intern_struct(composite(
                 vec![bitfield(a_name, uint, 0, 4), bitfield(b, uint, 4, 4)],
                 4,
                 4,
-            )));
-            let bits_holder = types.intern(Type::struct_type(composite(
+            ));
+            let bits_holder = types.intern_struct(composite(
                 vec![member(t_name, bits, 0), member(z, int, 4)],
                 8,
                 4,
-            )));
+            ));
 
             // `struct N { union { struct T p; int i; } u; }` -- a union whose
             // members differ in size, so that an override naming a subobject
             // of the one it holds has somewhere to fold into.
             let p_name = name(&mut strings, "p");
-            let n_union = types.intern(Type::union_type(composite(
+            let n_union = types.intern_union(composite(
                 vec![member(p_name, t, 0), member(i, int, 0)],
                 8,
                 4,
-            )));
-            let n = types.intern(Type::struct_type(composite(
-                vec![member(u_name, n_union, 0)],
-                8,
-                4,
-            )));
+            ));
+            let n = types.intern_struct(composite(vec![member(u_name, n_union, 0)], 8, 4));
 
             Self {
                 target,

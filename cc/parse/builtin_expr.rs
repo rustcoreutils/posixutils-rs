@@ -2416,9 +2416,7 @@ impl Parser<'_> {
         // member of a union.
         let at_end = self
             .types
-            .get(container)
-            .composite
-            .as_ref()?
+            .composite(container)?
             .members
             .iter()
             .all(|m| m.offset <= info.offset);

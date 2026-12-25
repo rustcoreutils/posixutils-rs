@@ -2584,7 +2584,7 @@ mod tests {
         use crate::arch::x86_64::lir::X86Inst;
         use crate::ir::GlobalDef;
         use crate::target::{Arch, Os, Target};
-        use crate::types::{CompositeType, MemberAlign, StructMember, Type, TypeTable};
+        use crate::types::{MemberAlign, RecordDef, StructMember, Type, TypeTable};
         use crate::units::{Align, ByteSize};
 
         let target = Target::new(Arch::X86_64, Os::Linux);
@@ -2593,7 +2593,7 @@ mod tests {
 
         // struct F { int n; char f[]; } s = { 1, "hello" };
         let fam_arr = types.intern(Type::array(types.char_id, 0));
-        let mut fam_s = CompositeType::incomplete(None);
+        let mut fam_s = RecordDef::incomplete(None);
         fam_s.members.push(StructMember {
             name: crate::strings::StringId::default(),
             typ: types.int_id,
@@ -2616,7 +2616,7 @@ mod tests {
         fam_s.align = Align::of_bytes(4);
         fam_s.member_align = Align::of_bytes(4);
         fam_s.is_complete = true;
-        let fam_ty = types.intern(Type::struct_type(fam_s));
+        let fam_ty = types.intern_struct(fam_s);
         let fam_init = Initializer::Struct {
             total_size: ByteSize::new(4),
             fields: vec![
@@ -2632,12 +2632,12 @@ mod tests {
         cg.emit_global(&g_fam, &types);
 
         // struct E {} e;
-        let mut empty = CompositeType::incomplete(None);
+        let mut empty = RecordDef::incomplete(None);
         empty.size = ByteSize::ZERO;
         empty.align = Align::of_bytes(1);
         empty.member_align = Align::of_bytes(1);
         empty.is_complete = true;
-        let empty_ty = types.intern(Type::struct_type(empty));
+        let empty_ty = types.intern_struct(empty);
         let g_empty = GlobalDef::new("e", empty_ty, Initializer::None);
         cg.emit_global(&g_empty, &types);
 

@@ -20,7 +20,7 @@ use crate::parse::ast::{
 use crate::strings::StringTable;
 use crate::symbol::Symbol;
 use crate::target::Target;
-use crate::types::{CompositeType, MemberAlign, StructMember, Type, TypeTable};
+use crate::types::{MemberAlign, RecordDef, StructMember, TypeTable};
 use crate::units::ByteSize;
 
 /// Create a default position for test code
@@ -1275,7 +1275,7 @@ fn test_incomplete_struct_type_resolution() {
 
     let incomplete_struct_type = ctx
         .types
-        .intern(Type::struct_type(CompositeType::incomplete(Some(foo_tag))));
+        .intern_struct(RecordDef::incomplete(Some(foo_tag)));
     let f_sym = ctx.var("f", incomplete_struct_type);
     assert_eq!(
         ctx.types.byte_size(incomplete_struct_type),
@@ -1293,10 +1293,9 @@ fn test_incomplete_struct_type_resolution() {
         access_bytes: None,
         align: MemberAlign::NATURAL,
     };
-    let complete_composite = CompositeType {
+    let complete_composite = RecordDef {
         tag: Some(foo_tag),
         members: vec![member(x_id, ByteSize::ZERO), member(y_id, ByteSize::new(4))],
-        enum_constants: vec![],
         size: ByteSize::new(8),
         align: crate::units::Align::of_bytes(4),
         member_align: crate::units::Align::of_bytes(4),
@@ -1304,8 +1303,6 @@ fn test_incomplete_struct_type_resolution() {
         is_complete: true,
         transparent: false,
         reverse_order: false,
-        anon_id: None,
-        tag_type: None,
     };
     ctx.types
         .complete_struct(incomplete_struct_type, complete_composite);

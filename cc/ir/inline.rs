@@ -1915,6 +1915,14 @@ pub(crate) fn collect_func_refs_from_initializer(
     });
 }
 
+/// Drop `static` functions (and their orphaned static data) that no live
+/// function or object still references. Called both after inlining and after
+/// per-function optimization so helpers whose callers were eliminated during
+/// optimization do not reach the linker.
+pub fn sweep_dead_statics(module: &mut Module, only_inline: bool) {
+    remove_dead_functions(module, only_inline);
+}
+
 /// Remove functions that are static and have no callers -- with
 /// `only_inline`, only those declared `inline`.
 fn remove_dead_functions(module: &mut Module, only_inline: bool) {

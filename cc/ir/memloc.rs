@@ -38,7 +38,7 @@ use super::{Function, GlobalDef, Instruction, Opcode, PseudoId, PseudoKind};
 use crate::parse::ast::MemEffect;
 use crate::types::{TypeId, TypeTable};
 use crate::units::Bits;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 /// How far the address walk follows a chain before giving up.
 const MAX_ADDR_DEPTH: usize = 16;
@@ -527,18 +527,31 @@ impl GlobalFacts {
 /// Module-wide facts the per-function memory passes need.
 pub(crate) struct ModuleInfo {
     globals: HashMap<String, GlobalFacts>,
+    defined_fns: HashSet<String>,
     effects: super::effects::EffectTable,
 }
 
 impl ModuleInfo {
     pub(crate) fn build(module: &super::Module, types: &TypeTable) -> ModuleInfo {
-        let globals = module
+        let mut globals: HashMap<String, GlobalFacts> = module
             .globals
             .iter()
             .map(|g| (g.name.clone(), GlobalFacts::of(g, types)))
             .collect();
+        for (name, &typ) in &module.extern_object_types {
+            globals.entry(name.clone()).or_insert_with(|| GlobalFacts {
+                is_volatile: types.contains_volatile(typ) || types.is_atomic(typ),
+                is_weak: module
+                    .declared_symbol_attrs
+                    .get(name)
+                    .is_some_and(|a| a.weak),
+                is_thread_local: module.extern_tls_symbols.contains(name),
+            });
+        }
+        let defined_fns = module.functions.iter().map(|f| f.name.clone()).collect();
         ModuleInfo {
             globals,
+            defined_fns,
             effects: super::effects::EffectTable::build(module, types),
         }
     }
@@ -553,17 +566,19 @@ impl ModuleInfo {
     /// What the call `call` may do to memory the caller can observe.
     ///
     /// A call the parser tagged as a library function that only reads
-    /// (`LibFn::only_reads`) writes nothing whatever its callee's body says:
-    /// its definition in this unit, if any, defines a reserved name, which
-    /// is undefined (C17 7.1.3p2).
+    /// (`LibFn::only_reads`) writes nothing — unless this translation unit
+    /// defines the function itself, in which case the inferred effect of the
+    /// actual definition governs.
     pub(crate) fn call_effect(&self, call: &Instruction) -> MemEffect {
-        let effect = match call.extra().func_name.as_deref() {
+        let callee = call.extra().func_name.as_deref();
+        let effect = match callee {
             Some(n) => self.effects.of(n),
             // An indirect call names no callee.
             None => MemEffect::Unknown,
         };
+        let defined_here = callee.is_some_and(|n| self.defined_fns.contains(n));
         match call.extra().known {
-            Some(f) if f.only_reads() => effect.min(MemEffect::Pure),
+            Some(f) if f.only_reads() && !defined_here => effect.min(MemEffect::Pure),
             _ => effect,
         }
     }
@@ -862,6 +877,7 @@ mod tests {
         globals.insert("w".to_string(), weak);
         let mi = ModuleInfo {
             globals,
+            defined_fns: HashSet::new(),
             effects: super::super::effects::EffectTable::build(
                 &super::super::Module::default(),
                 &host_types(),

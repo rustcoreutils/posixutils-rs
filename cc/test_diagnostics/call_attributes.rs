@@ -308,3 +308,60 @@ void use(void) { e1(); fp(); }
         );
     }
 }
+
+/// VRP edge facts must propagate to every block dominated by the refined edge,
+/// and `if (cond) __builtin_unreachable()` must survive long enough for VRP to
+/// learn the surviving condition (OPT-2).
+#[test]
+fn vrp_edge_facts_survive_nested_branches_and_unreachable() {
+    let src = r#"
+extern void __bad_len(void) __attribute__((error("length out of range")));
+static inline void check(unsigned n) { if (n > 8) __bad_len(); }
+
+int f_nested(unsigned len, int flag, char *dst, const char *src) {
+    if (len <= 8) {
+        if (flag) check(len);
+        __builtin_memcpy(dst, src, len);
+    }
+    return 0;
+}
+
+int f_deep(int x, int y) {
+    if (x > 5) {
+        if (y) {
+            if (x < 3) __bad_len();
+        }
+    }
+    return x;
+}
+
+int f_unreachable(int x) {
+    if (x != 7) __builtin_unreachable();
+    if (x == 8) __bad_len();
+    return x;
+}
+"#;
+    for opt in ["-O1", "-O2"] {
+        let (ok, got) = diagnostics("attr_vrp_dom", src, &[opt]);
+        assert!(ok && got.is_empty(), "{opt}: {got:#?}");
+    }
+}
+
+/// Deep forwarding chains (more than the old 10-round cap) converge cleanly,
+/// and any function that still fails to converge before `report_attribute_calls`
+/// fails closed with an explicit convergence diagnostic (OPT-3).
+#[test]
+fn deep_loadfwd_chain_converges_for_error_attribute() {
+    let mut src = String::from(
+        "extern void bad(void) __attribute__((error(\"chain not folded\")));\n\
+         void f(void) {\n\
+             int a[16];\n\
+             a[0] = 1;\n",
+    );
+    for i in 0..12 {
+        src.push_str(&format!("    a[a[{i}]] = {};\n", i + 2));
+    }
+    src.push_str("    if (a[12] != 13) bad();\n}\n");
+    let (ok, got) = diagnostics("attr_deep_chain", &src, &["-O2"]);
+    assert!(ok && got.is_empty(), "{got:#?}");
+}

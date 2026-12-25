@@ -4569,6 +4569,11 @@ pub struct Module {
     /// bits into a scaled load or store (aarch64 `:lo12:`) needs it; a
     /// definition's alignment is on its `GlobalDef`.
     pub extern_object_align: HashMap<String, u32>,
+    /// The declared type of each data object declared `extern` here and not
+    /// defined (or resolved as an alias). Used by `memloc::ModuleInfo` to
+    /// distinguish ordinary `extern` globals from `volatile`/`_Atomic` ones
+    /// rather than treating every external declaration as hostile.
+    pub extern_object_types: HashMap<String, TypeId>,
     /// `__attribute__((alias))` symbols, in declaration order, each checked
     /// to name something this unit defines.
     pub aliases: Vec<SymbolAlias>,

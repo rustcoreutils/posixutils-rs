@@ -1199,7 +1199,10 @@ impl<'a> Linearizer<'a> {
             return true;
         };
         match self.symbols.lookup(id, crate::symbol::Namespace::Ordinary) {
-            Some(sym) => self.types.kind(sym.typ) == TypeKind::Function,
+            Some(sym) => {
+                self.types.kind(sym.typ) == TypeKind::Function
+                    && sym.linkage != crate::symbol::Linkage::Internal
+            }
             None => true,
         }
     }

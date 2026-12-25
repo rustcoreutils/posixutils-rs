@@ -41,11 +41,12 @@
 
 use super::constfold::{eval_int, is_int_foldable, CmpDomain, Outcomes};
 use super::dataflow::{Lattice, Selector, Sparse, SparseAnalysis};
+use super::dominate::{domtree_build, DomTree};
 use super::facts::{CmpFacts, ConstMap};
 use super::propagate::cbr_taken;
 use super::range::{allowed_by_predicate, possible_orderings, Range};
 use super::{BasicBlockId, Function, Instruction, Opcode, PseudoId, Site};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 /// How many times one cell may move before it is pinned at the bottom of its
 /// chain. Not a tuning knob: the termination proof.
@@ -95,6 +96,12 @@ struct Solver {
     widths: Vec<u32>,
     moves: Vec<u16>,
     preds: HashMap<BasicBlockId, Vec<BasicBlockId>>,
+    /// Euler-tour `(tin, tout)` intervals over the dominator tree, cut at
+    /// `addr_taken` blocks so dominance checks are O(1).
+    dom_intervals: HashMap<BasicBlockId, (u32, u32)>,
+    asm_defs: HashSet<PseudoId>,
+    /// Blocks whose incoming edge has (or had) a refinement for each pseudo.
+    fact_sites: HashMap<PseudoId, Vec<BasicBlockId>>,
     /// Ranges that hold on a CFG edge. `BTreeMap` so iteration order, and
     /// therefore the generated code, does not depend on a hash seed.
     edge_facts: HashMap<(BasicBlockId, BasicBlockId), BTreeMap<PseudoId, Range>>,
@@ -132,6 +139,15 @@ impl Solver {
                 }
             }
         }
+        let dom = domtree_build(func);
+        let addr_taken: HashSet<BasicBlockId> = func
+            .blocks
+            .iter()
+            .filter(|b| b.addr_taken)
+            .map(|b| b.id)
+            .collect();
+        let dom_intervals = build_dom_intervals(func, &dom, &addr_taken);
+        let asm_defs = func.asm_defined_pseudos();
         Solver {
             // A constant carries no width of its own; it is read at whatever
             // width its consumer asks for. See `operand`.
@@ -141,6 +157,9 @@ impl Solver {
             widths,
             moves: vec![0; n],
             preds: func.predecessor_map(),
+            dom_intervals,
+            asm_defs,
+            fact_sites: HashMap::new(),
             edge_facts: HashMap::new(),
             edge_moves: HashMap::new(),
         }
@@ -193,10 +212,37 @@ impl Solver {
         self.consts.get(id)
     }
 
-    /// The refinement that holds for `id` at the top of `block`.
+    /// The refinement that holds for `id` at the top of `block`, intersecting
+    /// every single-predecessor edge fact for `id` that dominates `block`
+    /// without crossing an `addr_taken` block (O(1) per dominating fact via
+    /// Euler-tour intervals).
     fn entry_fact(&self, block: BasicBlockId, id: PseudoId) -> Option<Range> {
-        let pred = self.refining_pred(block)?;
-        self.edge_facts.get(&(pred, block))?.get(&id).copied()
+        if self.asm_defs.contains(&id) {
+            return None;
+        }
+        let &(btin, btout) = self.dom_intervals.get(&block)?;
+        let sites = self.fact_sites.get(&id)?;
+        let mut combined: Option<Range> = None;
+        for &succ in sites {
+            let Some(&(stin, stout)) = self.dom_intervals.get(&succ) else {
+                continue;
+            };
+            if !(stin <= btin && btout <= stout) {
+                continue;
+            }
+            if let Some(pred) = self.refining_pred(succ) {
+                if let Some(&r) = self.edge_facts.get(&(pred, succ)).and_then(|m| m.get(&id)) {
+                    combined = Some(match combined {
+                        None => r,
+                        Some(acc) if acc.width() == r.width() => {
+                            acc.intersect_exact(&r).unwrap_or(acc)
+                        }
+                        Some(acc) => acc,
+                    });
+                }
+            }
+        }
+        combined
     }
 
     /// The single predecessor whose edge facts govern all of `b`, if any.
@@ -317,13 +363,32 @@ impl Solver {
             return;
         }
         *self.edge_moves.entry(key).or_insert(0) += 1;
-        if self.edge_moves[&key] >= MAX_MOVES {
+        let next = if self.edge_moves[&key] >= MAX_MOVES {
             // Bottom of this chain: no refinement at all, permanently.
-            self.edge_facts.insert(key, BTreeMap::new());
+            BTreeMap::new()
         } else {
-            self.edge_facts.insert(key, out);
+            out
+        };
+        let prev = self.edge_facts.insert(key, next.clone());
+        // Wake only the executable readers of pseudos whose edge fact on
+        // `(pred, succ)` actually changed, rather than re-scanning every block
+        // in `succ`'s dominator subtree.
+        for (&p, &r) in &next {
+            let sites = self.fact_sites.entry(p).or_default();
+            if !sites.contains(&succ) {
+                sites.push(succ);
+            }
+            if prev.as_ref().and_then(|m| m.get(&p)) != Some(&r) {
+                self.core.notify(p);
+            }
         }
-        self.core.revisit(succ);
+        if let Some(prev) = prev {
+            for p in prev.keys() {
+                if !next.contains_key(p) {
+                    self.core.notify(*p);
+                }
+            }
+        }
     }
 
     /// `id`'s range as seen from `block`, or the whole space.
@@ -617,6 +682,52 @@ fn record_fact(out: &mut BTreeMap<PseudoId, Range>, id: PseudoId, r: Range) {
             out.insert(id, r);
         }
     }
+}
+
+/// Build Euler-tour `(tin, tout)` intervals over `dom`, stopping at every
+/// `addr_taken` block and starting a fresh disjoint interval at each
+/// `addr_taken` block. Since `refine_edge` never records facts on an
+/// `addr_taken` target, `tin[s] <= tin[b] && tout[b] <= tout[s]` holds iff
+/// `s` dominates `b` with no `addr_taken` bypass between them.
+fn build_dom_intervals(
+    func: &Function,
+    dom: &DomTree,
+    addr_taken: &HashSet<BasicBlockId>,
+) -> HashMap<BasicBlockId, (u32, u32)> {
+    let mut intervals = HashMap::with_capacity(func.blocks.len());
+    let mut timer = 0u32;
+    let mut visit_root = |root: BasicBlockId| {
+        if intervals.contains_key(&root) {
+            return;
+        }
+        let mut stack: Vec<(BasicBlockId, usize, u32)> = Vec::new();
+        timer += 1;
+        stack.push((root, 0, timer));
+        while let Some((b, idx, tin)) = stack.last_mut() {
+            let children = dom.children(*b);
+            if *idx < children.len() {
+                let child = children[*idx];
+                *idx += 1;
+                if addr_taken.contains(&child) {
+                    continue;
+                }
+                timer += 1;
+                stack.push((child, 0, timer));
+            } else {
+                let b = *b;
+                let tin = *tin;
+                stack.pop();
+                intervals.insert(b, (tin, timer));
+            }
+        }
+    };
+    visit_root(func.entry);
+    for bb in &func.blocks {
+        if bb.addr_taken {
+            visit_root(bb.id);
+        }
+    }
+    intervals
 }
 
 #[cfg(test)]

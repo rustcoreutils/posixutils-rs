@@ -47,6 +47,16 @@ pub fn run(func: &mut Function) -> bool {
     changed
 }
 
+/// Run the pre-inlining DCE pass on a function, preserving conditional
+/// branches to `unreachable` so VRP can learn the surviving condition before
+/// later DCE folds them away (OPT-2).
+pub fn run_before_inlining(func: &mut Function) -> bool {
+    let mut changed = false;
+    changed |= eliminate_dead_code(func);
+    changed |= func.remove_unreachable_blocks();
+    changed
+}
+
 // Dead Code Elimination
 
 /// Check if an instruction is a "root" (has side effects, cannot be deleted).

@@ -443,6 +443,7 @@ impl<'a> super::linearize::Linearizer<'a> {
                             .explicit_align
                             .unwrap_or(self.types.align(typ).bytes() as u32),
                     );
+                    self.module.extern_object_types.insert(name.clone(), typ);
                     if declarator
                         .storage_class
                         .contains(TypeModifiers::THREAD_LOCAL)

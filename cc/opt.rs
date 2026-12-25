@@ -135,7 +135,7 @@ impl Optimization {
 
 /// Maximum iterations for the optimization fixed-point loop.
 /// Prevents infinite loops if passes keep making changes.
-const MAX_ITERATIONS: usize = 10;
+const MAX_ITERATIONS: usize = 64;
 
 /// What the per-function passes share.
 struct PassCtx<'a> {
@@ -243,7 +243,7 @@ const BEFORE_INLINING: [fn(&mut Function, &TypeTable) -> bool; 5] = [
     |f, _| sccp::run_before_inlining(f),
     instcombine::run,
     copyprop::run,
-    |f, _| dce::run(f),
+    |f, _| dce::run_before_inlining(f),
     |f, _| f.simplify_cfg(),
 ];
 
@@ -667,7 +667,12 @@ pub fn optimize_module(
     }
 
     let report = if opt.optimizes() {
-        optimize_functions(module, types, target, MAX_ITERATIONS)
+        let report = optimize_functions(module, types, target, MAX_ITERATIONS);
+        // Sweep static functions (and their static data) whose callers were
+        // eliminated during per-function optimization so unreferenced helpers
+        // do not reach the linker or trigger stale diagnostics (MEM-2).
+        inline::sweep_dead_statics(module, false);
+        report
     } else {
         // gcc answers `__builtin_dynamic_object_size` of a fixed-size
         // object at a run-time offset even unoptimized.
@@ -698,7 +703,7 @@ pub fn optimize_module(
     // An address that survived everything above would reach the link as an
     // undefined reference to the suppressed body.
     report_forwarder_copies(&forwarder_addresses(module, &forwarders));
-    report_attribute_calls(module);
+    report_attribute_calls(module, &report);
     report
 }
 
@@ -711,7 +716,11 @@ pub fn optimize_module(
 /// is what the Linux kernel's `BUILD_BUG_ON` relies on, and a call inlined
 /// into another function is reported once, where it was written. A call
 /// through a pointer the optimizer made direct is a direct call by then.
-fn report_attribute_calls(module: &Module) {
+///
+/// If a function did not reach a fixed point, we fail closed with a
+/// convergence diagnostic instead of presenting a potentially unpruned
+/// attribute call as if optimization had finished (OPT-3).
+fn report_attribute_calls(module: &Module, report: &OptReport) {
     use crate::parse::ast::CallDiagnostics;
     let defined = module
         .functions
@@ -728,7 +737,13 @@ fn report_attribute_calls(module: &Module) {
     if said.is_empty() {
         return;
     }
+    let unconverged: std::collections::HashMap<&str, &Convergence> = report
+        .unconverged
+        .iter()
+        .map(|c| (c.function.as_str(), c))
+        .collect();
     for func in module.functions.iter().filter(|f| f.emit) {
+        let mut reported_unconverged = false;
         for insn in func.blocks.iter().flat_map(|b| &b.insns) {
             if insn.op != Opcode::Call {
                 continue;
@@ -740,6 +755,18 @@ fn report_attribute_calls(module: &Module) {
                 continue;
             };
             let pos = insn.pos.unwrap_or_default();
+            if let Some(conv) = unconverged.get(func.name.as_str()) {
+                if !reported_unconverged {
+                    let iters = conv.iterations.to_string();
+                    crate::diag::error_args(
+                        pos,
+                        "optimization of '{0}' did not converge after {1} iterations; cannot verify call-attribute diagnostics",
+                        &[&func.name, &iters],
+                    );
+                    reported_unconverged = true;
+                }
+                continue;
+            }
             // The C name, as gcc says it, not an asm label's.
             let named = diags.name.as_deref().unwrap_or(callee);
             if let Some(msg) = &diags.error {
@@ -1214,6 +1241,32 @@ int f(void) { if (__builtin_setjmp(buf)) return 7; g(); return 0; }
             module.functions[0].blocks.len(),
             blocks_before,
             "non-emitted body should not run through optimize_functions"
+        );
+    }
+
+    /// When a function fails to converge, `report_attribute_calls` must fail
+    /// closed with a convergence diagnostic rather than silently acting as if
+    /// the surviving attribute call were final (OPT-3).
+    #[test]
+    fn unconverged_function_with_attribute_call_fails_closed() {
+        let src = "extern void bad(void) __attribute__((error(\"boom\")));\n\
+                   void f(void) { bad(); }\n";
+        let target = crate::target::Target::host();
+        let (module, _) =
+            crate::ir::linearize::test_linearize::linearize_source_with_types(src, &target);
+        let mut report = OptReport::default();
+        report.unconverged.push(Convergence {
+            function: "f".to_string(),
+            iterations: MAX_ITERATIONS,
+            changes: [0; PASSES.len()],
+            still_changing: vec!["loadfwd"],
+        });
+        crate::diag::capture_diagnostics();
+        report_attribute_calls(&module, &report);
+        let diags = crate::diag::take_captured_diagnostics();
+        assert!(
+            diags.iter().any(|d| d.contains("did not converge")),
+            "expected convergence diagnostic, got: {diags:#?}"
         );
     }
 }

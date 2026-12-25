@@ -292,8 +292,13 @@ impl Parser<'_> {
         let Some(symbol_id) = self.symbols.lookup_id(name_id, Namespace::Ordinary) else {
             return false;
         };
-        let typ = self.symbols.get(symbol_id).typ;
+        let sym = self.symbols.get(symbol_id);
+        let typ = sym.typ;
+        // A `static` declaration or definition gives internal linkage, which
+        // C17 7.1.3 allows for any non-reserved identifier: it names the
+        // translation unit's own function, never the C library builtin.
         shadowed_by_any_decl
+            || sym.linkage == crate::symbol::Linkage::Internal
             || self.types.kind(typ) != TypeKind::Function
             || library.is_some_and(|lb| !self.library_prototype_matches(lb, typ))
     }

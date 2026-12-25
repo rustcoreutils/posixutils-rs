@@ -276,6 +276,9 @@ impl<'a> super::linearize::Linearizer<'a> {
                             .explicit_align
                             .unwrap_or(self.types.align(declarator.typ).bytes() as u32),
                     );
+                    self.module
+                        .extern_object_types
+                        .insert(name.clone(), declarator.typ);
                     // Track extern thread-local symbols separately for TLS access
                     if storage_class.contains(TypeModifiers::THREAD_LOCAL) {
                         self.module.extern_tls_symbols.insert(name);
@@ -311,6 +314,7 @@ impl<'a> super::linearize::Linearizer<'a> {
             attrs.merge(&declarator.symbol_attrs);
             self.module.extern_symbols.remove(&name);
             self.module.extern_object_align.remove(&name);
+            self.module.extern_object_types.remove(&name);
 
             // Const-qualified at the object level. For arrays, the element type
             // carries the qualifier (e.g., `const int a[10]`), so look through
@@ -3079,6 +3083,7 @@ impl<'a> super::linearize::Linearizer<'a> {
         for a in &mut declared {
             self.module.extern_symbols.remove(&a.name);
             self.module.extern_object_align.remove(&a.name);
+            self.module.extern_object_types.remove(&a.name);
             // The other declarations of the name are the alias's too: glibc
             // declares `__GI_g` hidden with `hidden_proto` and only then makes
             // it an alias with `weak_alias`, and gcc's alias is hidden.

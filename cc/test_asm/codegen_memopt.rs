@@ -628,3 +628,35 @@ void probe(void) { pbfqobj.f; }
         );
     }
 }
+
+/// A plain `extern` global is not volatile: `dse` kills an overwritten store
+/// and `loadfwd` forwards the surviving value, while `extern volatile` keeps
+/// every access (MEM-4).
+#[test]
+fn memopt_extern_plain_global_is_optimized_unlike_volatile() {
+    let src = "\
+extern int ext_plain;
+extern volatile int ext_vol;
+int f_ext(void) { ext_plain = 1; ext_plain = 2; return ext_plain + ext_plain; }
+int f_vol(void) { ext_vol = 1; ext_vol = 2; return ext_vol + ext_vol; }
+";
+    for triple in [X86_64_LINUX, AARCH64_LINUX] {
+        let asm = asm_for_with("ext_global_memopt", triple, src, &["-O2"]);
+        let plain_body = body_of(&asm, "f_ext");
+        let vol_body = body_of(&asm, "f_vol");
+        // `f_ext` must kill the dead store `1` and fold `ext_plain + ext_plain` to `4`.
+        assert!(
+            !plain_body.contains("$1,") && !plain_body.contains("#1\n"),
+            "{triple}: dead store `ext_plain = 1` should be killed:\n{plain_body}"
+        );
+        assert!(
+            plain_body.contains("$4,") || plain_body.contains("#4"),
+            "{triple}: `ext_plain + ext_plain` should fold to 4:\n{plain_body}"
+        );
+        // `f_vol` must keep the volatile stores (both 1 and 2).
+        assert!(
+            vol_body.contains("$1,") || vol_body.contains("#1"),
+            "{triple}: volatile store `ext_vol = 1` must survive:\n{vol_body}"
+        );
+    }
+}

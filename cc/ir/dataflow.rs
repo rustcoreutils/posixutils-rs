@@ -75,8 +75,6 @@ pub(crate) struct Sparse<V> {
     /// CFG edges proved taken, as `(pred, succ)`.
     executable_edge: HashSet<(BasicBlockId, BasicBlockId)>,
     cfg_worklist: VecDeque<(BasicBlockId, BasicBlockId)>,
-    /// Blocks to re-evaluate whole, for a fact that is not a pseudo's value.
-    block_worklist: VecDeque<BasicBlockId>,
     ssa_worklist: VecDeque<PseudoId>,
     /// Instruction sites that read each pseudo.
     uses: HashMap<PseudoId, Vec<Site>>,
@@ -94,7 +92,6 @@ impl<V: Lattice> Sparse<V> {
             executable_block: HashSet::new(),
             executable_edge: HashSet::new(),
             cfg_worklist: VecDeque::new(),
-            block_worklist: VecDeque::new(),
             ssa_worklist: VecDeque::new(),
             uses: HashMap::new(),
             unfoldable: HashSet::new(),
@@ -159,9 +156,10 @@ impl<V: Lattice> Sparse<V> {
         }
     }
 
-    /// Re-evaluate all of `block`.
-    pub(crate) fn revisit(&mut self, block: BasicBlockId) {
-        self.block_worklist.push_back(block);
+    /// Re-evaluate every executable reader of `id`, e.g. when a dominating
+    /// edge refinement about `id` changed.
+    pub(crate) fn notify(&mut self, id: PseudoId) {
+        self.ssa_worklist.push_back(id);
     }
 
     #[cfg(test)]
@@ -258,14 +256,6 @@ pub(crate) trait SparseAnalysis {
                         if func.blocks[idx].insns[i].op == Opcode::Phi {
                             self.eval_site(func, (idx, i));
                         }
-                    }
-                }
-                continue;
-            }
-            if let Some(b) = self.core_mut().block_worklist.pop_front() {
-                if let Some(idx) = func.block_index(b) {
-                    for i in 0..func.blocks[idx].insns.len() {
-                        self.eval_site(func, (idx, i));
                     }
                 }
                 continue;

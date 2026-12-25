@@ -37,8 +37,11 @@ fn tools_ctags_mega() {
         let temp_dir = TempDir::new().unwrap();
         let tags_file = temp_dir.path().join("tags");
 
-        let (_, stderr, success) =
-            run_ctags(&["-f", tags_file.to_str().unwrap(), "tests/ctags/test.c"]);
+        let (_, stderr, success) = run_ctags(&[
+            "-f",
+            tags_file.to_str().unwrap(),
+            "tests/tools/cases/ctags_test.c",
+        ]);
 
         assert!(success, "ctags failed: {}", stderr);
         assert!(tags_file.exists(), "tags file should be created");
@@ -47,36 +50,36 @@ fn tools_ctags_mega() {
 
         // Check for function tags
         assert!(
-            tags_content.contains("foo\ttests/ctags/test.c"),
+            tags_content.contains("foo\ttests/tools/cases/ctags_test.c"),
             "Should contain foo function tag"
         );
         assert!(
-            tags_content.contains("bar\ttests/ctags/test.c"),
+            tags_content.contains("bar\ttests/tools/cases/ctags_test.c"),
             "Should contain bar function tag"
         );
 
         // Check for macro tag
         assert!(
-            tags_content.contains("MAX\ttests/ctags/test.c"),
+            tags_content.contains("MAX\ttests/tools/cases/ctags_test.c"),
             "Should contain MAX macro tag"
         );
 
         // Check for typedef tag
         assert!(
-            tags_content.contains("myint\ttests/ctags/test.c"),
+            tags_content.contains("myint\ttests/tools/cases/ctags_test.c"),
             "Should contain myint typedef tag"
         );
 
-        // main should be prefixed with Mtest
+        // main should be prefixed with M<basename> (Mctags_test)
         assert!(
-            tags_content.contains("Mtest\ttests/ctags/test.c"),
-            "Should contain Mtest (main) tag"
+            tags_content.contains("Mctags_test\ttests/tools/cases/ctags_test.c"),
+            "Should contain Mctags_test (main) tag"
         );
     }
 
     // ========== INDEX MODE ==========
     {
-        let (stdout, stderr, success) = run_ctags(&["-x", "tests/ctags/test.c"]);
+        let (stdout, stderr, success) = run_ctags(&["-x", "tests/tools/cases/ctags_test.c"]);
 
         assert!(success, "ctags -x failed: {}", stderr);
 
@@ -98,7 +101,7 @@ fn tools_ctags_mega() {
             "-a",
             "-f",
             tags_file.to_str().unwrap(),
-            "tests/ctags/test.c",
+            "tests/tools/cases/ctags_test.c",
         ]);
 
         assert!(success, "ctags -a failed: {}", stderr);
@@ -113,7 +116,7 @@ fn tools_ctags_mega() {
 
         // Should also have new tags
         assert!(
-            tags_content.contains("foo\ttests/ctags/test.c"),
+            tags_content.contains("foo\ttests/tools/cases/ctags_test.c"),
             "Should contain new foo tag"
         );
     }
@@ -123,7 +126,11 @@ fn tools_ctags_mega() {
         let temp_dir = TempDir::new().unwrap();
         let tags_file = temp_dir.path().join("tags");
 
-        let (_, _, success) = run_ctags(&["-f", tags_file.to_str().unwrap(), "tests/ctags/test.c"]);
+        let (_, _, success) = run_ctags(&[
+            "-f",
+            tags_file.to_str().unwrap(),
+            "tests/tools/cases/ctags_test.c",
+        ]);
 
         assert!(success);
 

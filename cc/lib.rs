@@ -41,12 +41,8 @@ pub mod strings;
 pub mod symbol;
 pub mod target;
 pub mod target_attr;
-#[cfg(test)]
-mod test_asm;
 #[doc(hidden)]
 pub mod test_compile;
-#[cfg(test)]
-mod test_diagnostics;
 pub mod token;
 pub mod tools;
 pub mod types;

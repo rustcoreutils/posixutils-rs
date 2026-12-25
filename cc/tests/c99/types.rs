@@ -1204,6 +1204,9 @@ fn c99_float128_and_vm_typedef_mega() {
 #include <float.h>
 #include <string.h>
 #ifdef __FLT128_MANT_DIG__
+#ifndef __SIZEOF_FLOAT128__
+#define __float128 _Float128
+#endif
 
 __attribute__((noinline)) static __float128 add(__float128 a, __float128 b) { return a + b; }
 __attribute__((noinline)) static __float128 mul(__float128 a, __float128 b) { return a * b; }
@@ -1417,6 +1420,9 @@ static int t_c99_float128_outranks_long_double(void) { return 0; }
 #include <float.h>
 #include <string.h>
 #ifdef __FLT128_MANT_DIG__
+#ifndef __SIZEOF_FLOAT128__
+#define __float128 _Float128
+#endif
 
 /* More than eight, so the last two are passed on the stack. A binary128 is
    two eightbytes; reserving one, or advancing the incoming offset by one,
@@ -2375,4 +2381,122 @@ int main(void) {
 }
 "#;
     compile_and_run_everywhere("array_parameter_qualifiers", code);
+}
+
+#[test]
+fn c99_wide_bitfield_unary_mixed_sign_and_underaligned_layout() {
+    let code = r#"
+#include <stddef.h>
+#include <string.h>
+
+struct bf_u33 { unsigned long u : 33; };
+
+struct bf_mix {
+    unsigned long u40 : 40;
+    long s50 : 50;
+    unsigned long u50 : 50;
+    long s40 : 40;
+    long s41 : 41;
+};
+
+typedef int a1int __attribute__((aligned(1)));
+typedef short a1short __attribute__((aligned(1)));
+typedef int a2int __attribute__((aligned(2)));
+
+typedef struct { char a; a1int b : 20; a1int c : 20; } L8;
+typedef struct { char a; a1short b : 9; a1short c : 9; char d; } L9;
+typedef struct { char a; a2int b : 25; a2int c : 25; } S10;
+typedef struct { char a; a1int b : 1; a1int c : 32; } S16;
+typedef struct { char a; a1int b : 1; a1int c : 31; } S17;
+
+static int bytes_eq(const void *p, const unsigned char *exp, size_t n) {
+    return memcmp(p, exp, n) == 0;
+}
+
+int main(void) {
+    /* TYPES-1: unary - and ~ on const/volatile wide bit-fields keep width. */
+    struct bf_u33 s = {1};
+    const struct bf_u33 cs = {1};
+    volatile struct bf_u33 vs = {1};
+    struct bf_u33 *p = &s;
+    const struct bf_u33 *cp = &s;
+    volatile struct bf_u33 *vp = &s;
+    unsigned long want_neg = 0x1ffffffffUL;
+    unsigned long want_not = 0x1fffffffeUL;
+    if ((unsigned long)-s.u != want_neg) return 1;
+    if ((unsigned long)-p->u != want_neg) return 2;
+    if ((unsigned long)-cs.u != want_neg) return 3;
+    if ((unsigned long)-cp->u != want_neg) return 4;
+    if ((unsigned long)-vs.u != want_neg) return 5;
+    if ((unsigned long)-vp->u != want_neg) return 6;
+    if ((unsigned long)~vs.u != want_not) return 7;
+    if ((unsigned long)~cs.u != want_not) return 8;
+    if ((-vs.u == want_neg) != 1) return 9;
+
+    /* BECORE-7: mixed-sign wide bit-field usual arithmetic conversions. */
+    volatile struct bf_mix m = { 1, -5, 1, -5, -5 };
+    if ((long long)(m.u40 + m.s50) != -4LL) return 10;
+    if (((m.u40 + m.s50) < 0) != 1) return 11;
+    if ((long long)(m.u40 + m.s41) != -4LL) return 12;
+    if (((m.u40 + m.s41) < 0) != 1) return 13;
+    if ((unsigned long long)(m.u40 + m.s40) != ((1ULL << 40) - 4ULL)) return 14;
+    if (((m.u40 + m.s40) < 0) != 0) return 15;
+    if ((unsigned long long)(m.u50 + m.s40) != ((1ULL << 50) - 4ULL)) return 16;
+    if ((m.u40 < m.s50) != 0) return 17;
+    if ((m.u40 < m.s41) != 0) return 18;
+    if ((m.u40 < m.s40) != 1) return 19;
+    if ((long long)(m.u40 + (-5L)) != -4LL) return 20;
+    if (((m.u40 + (-5L)) < 0) != 1) return 21;
+    if ((long long)(m.s50 + 1U) != -4LL) return 22;
+    if (((m.s50 + 1U) < 0) != 1) return 23;
+
+    /* TYPES-4: under-aligned typedef bit-field layout matches GCC. */
+    if (sizeof(L8) != 6 || _Alignof(L8) != 1) return 30;
+    {
+        L8 x;
+        const unsigned char eb[6] = { 0x00, 0xff, 0xff, 0x0f, 0x00, 0x00 };
+        const unsigned char ec[6] = { 0x00, 0x00, 0x00, 0xf0, 0xff, 0xff };
+        memset(&x, 0, sizeof x); x.b = ~0;
+        if (!bytes_eq(&x, eb, 6)) return 31;
+        memset(&x, 0, sizeof x); x.c = ~0;
+        if (!bytes_eq(&x, ec, 6)) return 32;
+    }
+    if (sizeof(L9) != 5 || _Alignof(L9) != 1 || offsetof(L9, d) != 4) return 33;
+    {
+        L9 x;
+        const unsigned char eb[5] = { 0x00, 0xff, 0x01, 0x00, 0x00 };
+        const unsigned char ec[5] = { 0x00, 0x00, 0xfe, 0x03, 0x00 };
+        memset(&x, 0, sizeof x); x.b = ~0;
+        if (!bytes_eq(&x, eb, 5)) return 34;
+        memset(&x, 0, sizeof x); x.c = ~0;
+        if (!bytes_eq(&x, ec, 5)) return 35;
+    }
+    if (sizeof(S10) != 10 || _Alignof(S10) != 2) return 36;
+    {
+        S10 x;
+        const unsigned char eb[10] = { 0x00, 0x00, 0xff, 0xff, 0xff, 0x01, 0x00, 0x00, 0x00, 0x00 };
+        const unsigned char ec[10] = { 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xff, 0xff, 0xff, 0x01 };
+        memset(&x, 0, sizeof x); x.b = ~0;
+        if (!bytes_eq(&x, eb, 10)) return 37;
+        memset(&x, 0, sizeof x); x.c = ~0;
+        if (!bytes_eq(&x, ec, 10)) return 38;
+    }
+    if (sizeof(S16) != 6 || sizeof(S17) != 5) return 39;
+    {
+        S16 x;
+        const unsigned char ec16[6] = { 0x00, 0x00, 0xff, 0xff, 0xff, 0xff };
+        memset(&x, 0, sizeof x); x.c = ~0;
+        if (!bytes_eq(&x, ec16, 6)) return 40;
+        S17 y;
+        const unsigned char ec17[5] = { 0x00, 0xfe, 0xff, 0xff, 0xff };
+        memset(&y, 0, sizeof y); y.c = ~0;
+        if (!bytes_eq(&y, ec17, 5)) return 41;
+    }
+    return 0;
+}
+"#;
+    compile_and_run_everywhere(
+        "wide_bitfield_unary_mixed_sign_and_underaligned_layout",
+        code,
+    );
 }

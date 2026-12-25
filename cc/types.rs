@@ -2444,10 +2444,11 @@ impl TypeTable {
 
     // Production methods (used by compiler proper)
 
-    /// Check if type is an integer type
+    /// Check if type is an integer type (not complex)
     pub fn is_integer(&self, id: TypeId) -> bool {
+        let typ = self.get(id);
         matches!(
-            self.get(id).kind,
+            typ.kind,
             TypeKind::Bool
                 | TypeKind::Char
                 | TypeKind::Short
@@ -2456,7 +2457,7 @@ impl TypeTable {
                 | TypeKind::LongLong
                 | TypeKind::Int128
                 | TypeKind::Enum
-        )
+        ) && !typ.modifiers.contains(TypeModifiers::COMPLEX)
     }
 
     /// Check if type is a floating point type (not complex)
@@ -4158,8 +4159,30 @@ impl TypeTable {
         crate::arch::has_float64x(&self.target)
     }
 
+    /// The signed integer type matching `id`'s rank (for mixed-sign wide
+    /// bit-field usual arithmetic conversions where the signed operand is
+    /// strictly wider than the unsigned operand).
+    pub fn signed_counterpart(&self, id: TypeId) -> TypeId {
+        match self.kind(id) {
+            TypeKind::Char => self.schar_id,
+            TypeKind::Short => self.short_id,
+            TypeKind::Int => self.int_id,
+            TypeKind::Long => self.long_id,
+            TypeKind::LongLong => self.longlong_id,
+            TypeKind::Int128 => self.int128_id,
+            _ => id,
+        }
+    }
+
+    /// Whether `_Float128` (IEEE binary128) is available on this target.
     pub fn has_float128(&self) -> bool {
         crate::arch::has_float128(&self.target)
+    }
+
+    /// Whether GCC's `__float128` keyword and `__SIZEOF_FLOAT128__` exist on
+    /// this target (x86-64 non-macOS only; on AArch64 use `_Float128`).
+    pub fn has_gnu_float128(&self) -> bool {
+        crate::arch::has_gnu_float128(&self.target)
     }
 
     /// Get long double size in bits based on target architecture
@@ -4741,17 +4764,16 @@ impl TypeTable {
                 Self::place_in_own_bytes(member, bit_offset, bit_width)?;
             } else {
                 // Advance only when the field would otherwise straddle a unit
-                // boundary, then read and write it through the
-                // `sizeof(T)`-aligned window it provably sits inside. That
-                // window is wider than the field needs and can span a
-                // neighbouring member, which costs nothing -- a store is a
-                // read-modify-write, so the neighbour's bits are put back
-                // unchanged -- but it does mean the struct has to be big
-                // enough to contain the window.
-                if bit_offset % unit_bits + bit_width > unit_bits {
-                    bit_offset = bit_offset.next_multiple_of(unit_bits);
+                // boundary measured at the declared type's alignment (capped at
+                // `sizeof(T)`). When an under-aligned typedef lowers alignment
+                // below `sizeof(T)`, GCC checks straddling modulo `align(T)`
+                // against `sizeof(T)` and accesses only the field's own bytes
+                // without inflating the aggregate to a `sizeof(T)` window.
+                let boundary_bits = align_bits(self.align(member.typ)).min(unit_bits);
+                if bit_offset % boundary_bits + bit_width > unit_bits {
+                    bit_offset = bit_offset.next_multiple_of(boundary_bits);
                 }
-                if shapes_aggregate {
+                if shapes_aggregate && boundary_bits == unit_bits {
                     let offset_bits = bit_offset / unit_bits * unit_bits;
                     member.offset = bytes_of(offset_bits)?;
                     member.bit_offset = Some((bit_offset - offset_bits) as u32);

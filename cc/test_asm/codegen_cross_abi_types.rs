@@ -449,9 +449,9 @@ fn cross_abi_init_array_sections() {
 #[test]
 fn cross_abi_float128_is_soft_float_everywhere() {
     let src = "
-        __float128 qadd(__float128 a, __float128 b) { return a + b; }
-        int qlt(__float128 a, __float128 b) { return a < b; }
-        double qtod(__float128 a) { return (double)a; }
+        _Float128 qadd(_Float128 a, _Float128 b) { return a + b; }
+        int qlt(_Float128 a, _Float128 b) { return a < b; }
+        double qtod(_Float128 a) { return (double)a; }
         long double ldadd(long double a, long double b) { return a + b; }
     ";
 
@@ -501,11 +501,11 @@ fn cross_abi_float128_is_soft_float_everywhere() {
 #[test]
 fn cross_abi_float128_stack_arguments_are_sixteen_bytes() {
     let src = "
-        __float128 f(__float128 a, __float128 b, __float128 c, __float128 d,
-                     __float128 e, __float128 g, __float128 h, __float128 i,
-                     __float128 j, __float128 k);
-        __float128 call(void) {
-            return f(1.0q, 2.0q, 3.0q, 4.0q, 5.0q, 6.0q, 7.0q, 8.0q, 9.0q, 10.0q);
+        _Float128 f(_Float128 a, _Float128 b, _Float128 c, _Float128 d,
+                    _Float128 e, _Float128 g, _Float128 h, _Float128 i,
+                    _Float128 j, _Float128 k);
+        _Float128 call(void) {
+            return f(1.0f128, 2.0f128, 3.0f128, 4.0f128, 5.0f128, 6.0f128, 7.0f128, 8.0f128, 9.0f128, 10.0f128);
         }
     ";
 
@@ -550,8 +550,8 @@ fn cross_abi_float128_stack_arguments_are_sixteen_bytes() {
 #[test]
 fn cross_abi_long_double_to_float128_is_a_real_conversion() {
     let src = "
-        __float128 up(long double x) { return (__float128)x; }
-        long double dn(__float128 x) { return (long double)x; }
+        _Float128 up(long double x) { return (_Float128)x; }
+        long double dn(_Float128 x) { return (long double)x; }
     ";
 
     let asm = asm_for("f128_ld_conv", "x86_64-unknown-linux-gnu", src);
@@ -789,19 +789,21 @@ struct MI mkmi(void) { struct MI r; r.a = 1.5f; r.b = 2; return r; }
 "#;
     let asm = asm_for("aarch64_hfa_arrays", AARCH64_LINUX, src);
 
-    // Each returns through V0, at its own element width.
-    for (name, marker) in [
-        ("mkfa", "s0"),
-        ("mkda", "d0"),
-        ("mkla", "q0"),
-        ("mkh1", "h0"),
-        ("mkh2", "h0"),
-        ("mkf2", "s0"),
+    // Each returns through V0, at its own element width (ARMv8.0 loads a
+    // half-precision scalar into V0 via `fmov s0, w0` since `fmov h0, w0`
+    // requires FEAT_FP16).
+    for (name, markers) in [
+        ("mkfa", &["s0"][..]),
+        ("mkda", &["d0"][..]),
+        ("mkla", &["q0"][..]),
+        ("mkh1", &["h0", "s0"][..]),
+        ("mkh2", &["h0", "s0"][..]),
+        ("mkf2", &["s0"][..]),
     ] {
         let body = body_of(&asm, name);
         assert!(
-            body.contains(marker),
-            "{name} is an HFA and returns through V0 (looking for `{marker}`):\n{body}"
+            markers.iter().any(|m| body.contains(m)),
+            "{name} is an HFA and returns through V0 (looking for {markers:?}):\n{body}"
         );
     }
     // A struct mixing a float with an int is not homogeneous, so it keeps the

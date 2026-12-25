@@ -1193,10 +1193,10 @@ impl<'a> Parser<'a> {
                 }
                 crate::kw::FLOAT128 | crate::kw::FLOAT128_ALIAS => {
                     // IEEE binary128. `_Float128` is the C23/TS 18661-3
-                    // spelling and `__float128` the GCC one; on a target whose
-                    // long double is already binary128 glibc typedefs the
-                    // former to `long double`, so it takes the same
-                    // yield-to-the-declarator rule as the other aliases.
+                    // spelling and `__float128` the x86-64 GCC one; on a
+                    // target whose long double is already binary128 glibc
+                    // typedefs the former to `long double`, so it takes the
+                    // same yield-to-the-declarator rule as the other aliases.
                     if tally.alias_is_declarator_name() {
                         break;
                     }
@@ -1205,6 +1205,9 @@ impl<'a> Parser<'a> {
                             "__float128 is not supported on this target",
                             pos,
                         ));
+                    }
+                    if name_id == crate::kw::FLOAT128 && !self.types.has_gnu_float128() {
+                        diag::error(pos, "unknown type name '__float128'");
                     }
                     tally.note_data_type("__float128", pos);
                     self.advance();

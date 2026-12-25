@@ -2099,11 +2099,44 @@ impl<'a> Parser<'a> {
         // A bit-field operand promotes before anything else looks at it
         // (C17 6.3.1.1p2), and that promotion is not derivable from the
         // operand's type alone -- the width lives on the member, not the type.
-        let left = self.promote_bitfield_operand(left);
-        let right = self.promote_bitfield_operand(right);
+        let mut left = self.promote_bitfield_operand(left);
+        let mut right = self.promote_bitfield_operand(right);
 
         let left_type = left.typ.unwrap_or(self.types.int_id);
-        let result_type = self.binary_result_type(op, left_type, &right);
+        let mut result_type = self.binary_result_type(op, left_type, &right);
+
+        // BECORE-7: for mixed-sign wide bit-field arithmetic and comparisons
+        // (e.g. `unsigned long a:40; long c:50; s.a + s.c`), C17 6.3.1.8's
+        // value-preservation rule chooses the signed type whenever the signed
+        // operand's effective width is strictly greater than the unsigned
+        // operand's width.
+        if let Some(bf_common) = self.wide_bitfield_common_type(&left, &right) {
+            match op {
+                BinaryOp::Add
+                | BinaryOp::Sub
+                | BinaryOp::Mul
+                | BinaryOp::Div
+                | BinaryOp::Mod
+                | BinaryOp::BitAnd
+                | BinaryOp::BitOr
+                | BinaryOp::BitXor => {
+                    result_type = bf_common;
+                }
+                BinaryOp::Eq
+                | BinaryOp::Ne
+                | BinaryOp::Lt
+                | BinaryOp::Gt
+                | BinaryOp::Le
+                | BinaryOp::Ge => {
+                    let right_type = right.typ.unwrap_or(self.types.int_id);
+                    if bf_common != self.usual_arithmetic_conversions(left_type, right_type) {
+                        left = self.convert_operand(left, bf_common);
+                        right = self.convert_operand(right, bf_common);
+                    }
+                }
+                _ => {}
+            }
+        }
 
         // Bit-field precision narrowing applies only to integer (non-vector,
         // non-floating) results whose combined operand precision is strictly
@@ -2374,6 +2407,38 @@ impl<'a> Parser<'a> {
         }
     }
 
+    /// Common arithmetic type when at least one operand is a wide bit-field
+    /// (precision > `int` and < storage type width) and both are plain integer
+    /// operands. Under C17 6.3.1.8, if one operand is signed with effective
+    /// width strictly greater than the unsigned operand's width, the signed
+    /// type represents every value of the unsigned operand and wins.
+    fn wide_bitfield_common_type(&mut self, left: &Expr, right: &Expr) -> Option<TypeId> {
+        let lt = left.typ?;
+        let rt = right.typ?;
+        if !self.types.is_integer(lt) || !self.types.is_integer(rt) {
+            return None;
+        }
+        let lw_bf = self.effective_bitfield_width(left);
+        let rw_bf = self.effective_bitfield_width(right);
+        if lw_bf.is_none() && rw_bf.is_none() {
+            return None;
+        }
+        let base = self.usual_arithmetic_conversions(lt, rt);
+        let lu = self.types.is_unsigned(lt);
+        let ru = self.types.is_unsigned(rt);
+        if lu == ru {
+            return Some(base);
+        }
+        let lw = lw_bf.unwrap_or_else(|| self.types.value_bits(lt).get());
+        let rw = rw_bf.unwrap_or_else(|| self.types.value_bits(rt).get());
+        let (w_signed, w_unsigned) = if lu { (rw, lw) } else { (lw, rw) };
+        if w_signed > w_unsigned {
+            Some(self.types.signed_counterpart(base))
+        } else {
+            Some(base)
+        }
+    }
+
     /// The width a binary integer operation's result is confined to, if at
     /// least one operand is a wide bit-field and neither operand widens the
     /// computation to the full type width.
@@ -2449,7 +2514,15 @@ impl<'a> Parser<'a> {
         // how the narrow value is widened, and the move that does it has no
         // sign. `-(signed char)200` came out -200 where C says 56, while a
         // variable operand was right, because loading one knows its type.
-        let operand = self.convert_operand(operand, typ);
+        //
+        // TYPES-1: a qualifier-only lvalue conversion on a `const`/`volatile`
+        // wide bit-field wraps the member in a `Cast`; preserve the wide
+        // bit-field width on the converted node so unary `-`/`~` keep it.
+        let bf_width = self.effective_bitfield_width(&operand);
+        let mut operand = self.convert_operand(operand, typ);
+        if self.types.unqualified(op_typ) == typ {
+            operand.bitfield_bits = operand.bitfield_bits.or(bf_width);
+        }
         (operand, typ)
     }
 

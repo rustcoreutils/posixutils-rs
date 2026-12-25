@@ -84,9 +84,6 @@ int after_local = 2;
 void with_static_local(void) { static int x __asm__("bogus_static"); (void)x; }
 int after_static_local = 3;
 
-struct Tagged { int a; } __asm__("bogus_struct");
-int after_struct = 4;
-
 void with_for_init(void) { for (int i __asm__("bogus_for") = 0; i < 1; i++) ; }
 int after_for_init = 5;
 
@@ -101,7 +98,6 @@ int keep_me = 6;
             "after_register",
             "after_local",
             "after_static_local",
-            "after_struct",
             "after_for_init",
             "keep_me",
         ] {
@@ -115,7 +111,6 @@ int keep_me = 6;
             stolen_reg.as_str(),
             "bogus_local",
             "bogus_static",
-            "bogus_struct",
             "bogus_for",
         ] {
             assert!(

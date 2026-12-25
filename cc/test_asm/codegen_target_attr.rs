@@ -79,9 +79,9 @@ fn target_attr_spellings_are_recognised() {
     assert!(!c.stderr.contains("ignored"), "{}", c.stderr);
 }
 
-/// An ISA above SSE4.2 is the function's without a word, as in gcc: under
-/// `target("fma")` -- or `avx512f`, which has the instruction too -- `fma`
-/// is `vfmadd`, where the unit's own functions call the library.
+/// `target` attributes above SSE4.2 (`avx2`, `fma`, `avx512f`) are accepted
+/// without warnings, capped at the SSE4.2 + POPCNT ceiling (SPEC-10) so they
+/// lower `fma` through the library rather than emitting VEX/FMA instructions.
 #[test]
 fn target_attr_above_sse42_is_the_functions() {
     let src = "__attribute__((target(\"avx2\"))) int f(int x) { return x + 1; }\n\
@@ -95,10 +95,10 @@ fn target_attr_above_sse42_is_the_functions() {
     // Recognised and judged, not skipped as an unknown attribute.
     assert!(c.stderr.is_empty(), "{}", c.stderr);
     let asm = asm_for_with("target_fma", X86_64_LINUX, src, &["-O2"]);
-    assert_body_contains(&asm, "g", "vfmadd", "target(\"fma\") has FMA");
-    assert_body_contains(&asm, "h", "vfmadd", "AVX512F has FMA's instructions");
-    assert_body_lacks(&asm, "k", "vfmadd", "the unit has no FMA");
-    assert_body_contains(&asm, "k", "fma", "the unit calls the library");
+    for fn_name in ["g", "h", "k"] {
+        assert_body_lacks(&asm, fn_name, "vfmadd", "capped at SSE4.2 + POPCNT");
+        assert_body_contains(&asm, fn_name, "fma", "calls the library fma");
+    }
 }
 
 /// `target_clones` builds one copy per supported ISA plus `default`, named

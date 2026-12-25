@@ -521,6 +521,10 @@ fn eval_unnormalized(env: &impl ConstEnv, scope: ConstScope, expr: &Expr) -> Opt
             // and `(int)(1.5 + 1.5)` came out 2 rather than 3. A complex
             // operand converts by its real part, or to `_Bool` by both.
             let types = env.types();
+            // A cast to a complex type is never an integer constant expression.
+            if types.is_complex(*cast_type) {
+                return None;
+            }
             if inner
                 .typ
                 .is_some_and(|t| types.is_float(t) || types.is_complex(t))

@@ -1375,3 +1375,57 @@ fn diagnostics_attributes_asm_labels_knr_attrs_and_sem10_rules() {
         "braced-group within expression allowed only inside a function",
     );
 }
+
+#[test]
+fn diagnostics_complex_int_not_integer_and_aarch64_gnu_float128() {
+    // TYPES-3: `_Complex int` is not an integer type in C constraints.
+    compile_expect_error(
+        "complex_int_subscript",
+        "_Complex int ci; int a[10]; int f(void) { return a[ci]; }\n",
+        "integer",
+    );
+    compile_expect_error(
+        "complex_int_switch",
+        "_Complex int ci; int g(void) { switch (ci) { default: return 1; } }\n",
+        "integer",
+    );
+    compile_expect_error(
+        "complex_int_vla_size",
+        "_Complex int ci; void h(void) { int b[ci]; (void)b; }\n",
+        "integer",
+    );
+    compile_expect_error(
+        "complex_int_bitfield",
+        "struct Z { _Complex int b : 3; };\n",
+        "integer",
+    );
+    compile_expect_error(
+        "complex_int_enum_const",
+        "enum { X = (_Complex int)1 };\n",
+        "integer constant",
+    );
+
+    // TYPES-11: on aarch64-linux-gnu, `_Float128` exists but `__float128`
+    // and `__SIZEOF_FLOAT128__` do not (matching gcc and clang).
+    let a64_err = crate::test_compile::compile_rejected_with(
+        "a64_gnu_float128",
+        "__float128 x = 1.0f128;\n",
+        &["--target=aarch64-linux-gnu"],
+    );
+    assert!(
+        a64_err.contains("unknown type name '__float128'"),
+        "expected unknown type name '__float128' on aarch64, got:\n{a64_err}"
+    );
+    let a64_ok = crate::test_compile::compile(
+        "a64_iso_float128",
+        "#ifdef __SIZEOF_FLOAT128__\n#error __SIZEOF_FLOAT128__ should not be defined on aarch64\n#endif\n\
+         #ifndef __FLT128_MANT_DIG__\n#error __FLT128_MANT_DIG__ should be defined on aarch64\n#endif\n\
+         _Float128 f(_Float128 a, _Float128 b) { return a + b; }\n",
+        &["--target=aarch64-linux-gnu"],
+    );
+    assert!(
+        a64_ok.success,
+        "_Float128 should work on aarch64, got:\n{}",
+        a64_ok.stderr
+    );
+}

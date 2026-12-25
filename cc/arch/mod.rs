@@ -490,8 +490,10 @@ pub fn get_float_limit_macros(target: &Target) -> Vec<(String, String)> {
     // that have it at all: describing a type the runtime cannot support would
     // have <float.h> advertise an FLT128_* family that fails at link time.
     if has_float128(target) {
-        macros.extend(FormatLimits::BINARY128.macros("FLT128", "q"));
-        macros.push(("__SIZEOF_FLOAT128__".to_string(), "16".to_string()));
+        macros.extend(FormatLimits::BINARY128.macros("FLT128", "F128"));
+        if has_gnu_float128(target) {
+            macros.push(("__SIZEOF_FLOAT128__".to_string(), "16".to_string()));
+        }
     }
 
     macros
@@ -503,10 +505,17 @@ pub fn has_float64x(target: &Target) -> bool {
     !(target.arch == Arch::Aarch64 && target.os == Os::MacOS)
 }
 
-/// Whether `__float128` exists on this target; see `TypeTable::has_float128`,
-/// which must agree with this.
+/// Whether `_Float128` (IEEE binary128) exists on this target; see
+/// `TypeTable::has_float128`, which must agree with this.
 pub fn has_float128(target: &Target) -> bool {
     target.os != Os::MacOS
+}
+
+/// Whether GCC's `__float128` keyword and `__SIZEOF_FLOAT128__` macro exist
+/// on this target: x86-64 non-macOS only (AArch64 GCC/Clang expose `_Float128`
+/// without `__float128` or `__SIZEOF_FLOAT128__`).
+pub fn has_gnu_float128(target: &Target) -> bool {
+    target.arch == Arch::X86_64 && target.os != Os::MacOS
 }
 
 /// The <float.h> description of one binary floating format, from which

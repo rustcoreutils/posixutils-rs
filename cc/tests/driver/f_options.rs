@@ -625,14 +625,33 @@ fn syntax_only_checks_and_writes_nothing() {
     assert!(!ok, "a false condition passed");
     assert!(err.contains("nope"), "{err}");
 
-    // A syntax error and a constraint violation fail, as they do compiling.
+    // A syntax error and constraint violations (including those checked during
+    // linearization: static-initializer constancy, incomplete-type lvalue
+    // conversion, incomplete compound literals, and static locals in inline
+    // functions — SEM-3) all fail `-fsyntax-only`, matching `-c` and GCC.
     for bad in [
         "int f(void) { return }\n",
         "int f(void) { return undeclared; }\n",
+        "int f(void); int x = f();\n",
+        "void g(void) { int a; static int *p = &a; (void)p; }\n",
+        "int y; int d = (int)&y;\n",
+        "struct S; void h(struct S *p) { *p; }\n",
+        "struct S; void k(void) { (struct S){0}; }\n",
     ] {
         let out = run_in_with_stdin(dir.path(), &["-fsyntax-only", "-xc", "-"], bad);
         assert!(!out.status.success(), "{bad}");
     }
+    // C17 6.7.4p3 (`static` in inline definition) is a pedwarn diagnosed in
+    // the linearizer: fails `-fsyntax-only -pedantic-errors` just like `-c`.
+    let out = run_in_with_stdin(
+        dir.path(),
+        &["-fsyntax-only", "-pedantic-errors", "-xc", "-"],
+        "inline void m(void) { static int s = 0; (void)s; }\n",
+    );
+    assert!(
+        !out.status.success(),
+        "inline static local must fail -fsyntax-only -pedantic-errors"
+    );
     assert_eq!(listing(dir.path()), ["t.c"]);
 }
 

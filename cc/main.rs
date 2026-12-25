@@ -847,7 +847,7 @@ impl pipeline::Observer for DriverObserver<'_> {
             println!("{:#?}", ast);
             return Ok(false);
         }
-        Ok(!self.args.syntax_only)
+        Ok(true)
     }
 
     fn linearized(
@@ -856,10 +856,11 @@ impl pipeline::Observer for DriverObserver<'_> {
         strings: &StringTable,
         types: &types::TypeTable,
         symbols: &SymbolTable,
-    ) {
+    ) -> bool {
         if self.args.stats {
             print_stats(self.path, strings, types, symbols, module);
         }
+        !self.args.syntax_only
     }
 
     fn stage(

@@ -128,14 +128,16 @@ pub trait Observer {
         Ok(true)
     }
 
-    /// The module was just linearized.
+    /// The module was just linearized without error. `false` stops here
+    /// without failing (e.g. `-fsyntax-only`).
     fn linearized(
         &mut self,
         _module: &ir::Module,
         _strings: &StringTable,
         _types: &TypeTable,
         _symbols: &SymbolTable,
-    ) {
+    ) -> bool {
+        true
     }
 
     /// The module reached the named stage. `report` is the optimizer's, at
@@ -255,7 +257,9 @@ pub fn compile_tokens(
         return Err(failed("compilation failed"));
     }
 
-    observer.linearized(&module, strings, &types, &symbols);
+    if !observer.linearized(&module, strings, &types, &symbols) {
+        return Ok(None);
+    }
 
     // Set DWARF metadata. Every path it records goes through the debug
     // prefix map, as gcc's does: the compilation directory, the primary

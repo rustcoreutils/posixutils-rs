@@ -140,7 +140,7 @@ impl<'a> super::linearize::Linearizer<'a> {
             Stmt::Empty => {}
 
             Stmt::Expr(expr) => {
-                self.linearize_discarded(expr);
+                self.with_full_expr_temps(|lin| lin.linearize_discarded(expr));
             }
 
             Stmt::Block(items) => {
@@ -518,71 +518,73 @@ impl<'a> super::linearize::Linearizer<'a> {
 
             // If there's an initializer, emit Store(s)
             if let Some(init) = &declarator.init {
-                if let ExprKind::InitList { elements } = &init.kind {
-                    // Handle initializer list for arrays and structs
-                    // C99 6.7.8p19: uninitialized members must be zero-initialized
-                    // Zero the entire aggregate first, then apply explicit initializers
-                    let type_kind = self.types.kind(typ);
-                    if matches!(
-                        type_kind,
-                        TypeKind::Struct | TypeKind::Union | TypeKind::Array | TypeKind::Vector
-                    ) {
-                        self.emit_aggregate_zero(sym_id, typ);
-                    }
-                    self.linearize_init_list(sym_id, typ, elements);
-                } else if let Some(units) = Self::string_literal_units(&init.kind) {
-                    // A string literal initializing an automatic object. An
-                    // array gets the code units copied in; a pointer gets the
-                    // literal's address.
-                    //
-                    // All four encodings share this path. `u"..."` and
-                    // `U"..."` had no arm at all, so they fell through to the
-                    // scalar case below and stored the literal's *address*
-                    // into the array's first element.
-                    if self.types.kind(typ) == TypeKind::Array {
-                        // Nothing has zeroed this local -- the `InitList` arm
-                        // above calls `emit_aggregate_zero` and this one never
-                        // did -- so the elements past the literal are
-                        // `store_string_units`' to fill.
-                        self.store_string_units(
-                            sym_id,
-                            0,
-                            typ,
-                            &init.kind,
-                            &units,
-                            StringTail::Zero,
-                        );
+                self.with_full_expr_temps(|lin| {
+                    if let ExprKind::InitList { elements } = &init.kind {
+                        // Handle initializer list for arrays and structs
+                        // C99 6.7.8p19: uninitialized members must be zero-initialized
+                        // Zero the entire aggregate first, then apply explicit initializers
+                        let type_kind = lin.types.kind(typ);
+                        if matches!(
+                            type_kind,
+                            TypeKind::Struct | TypeKind::Union | TypeKind::Array | TypeKind::Vector
+                        ) {
+                            lin.emit_aggregate_zero(sym_id, typ);
+                        }
+                        lin.linearize_init_list(sym_id, typ, elements);
+                    } else if let Some(units) = Self::string_literal_units(&init.kind) {
+                        // A string literal initializing an automatic object. An
+                        // array gets the code units copied in; a pointer gets the
+                        // literal's address.
+                        //
+                        // All four encodings share this path. `u"..."` and
+                        // `U"..."` had no arm at all, so they fell through to the
+                        // scalar case below and stored the literal's *address*
+                        // into the array's first element.
+                        if lin.types.kind(typ) == TypeKind::Array {
+                            // Nothing has zeroed this local -- the `InitList` arm
+                            // above calls `emit_aggregate_zero` and this one never
+                            // did -- so the elements past the literal are
+                            // `store_string_units`' to fill.
+                            lin.store_string_units(
+                                sym_id,
+                                0,
+                                typ,
+                                &init.kind,
+                                &units,
+                                StringTail::Zero,
+                            );
+                        } else {
+                            // Pointer initialized with a string literal — store the address
+                            let val = lin.linearize_expr(init);
+                            let init_type = lin.expr_type(init);
+                            let converted = lin.emit_convert(val, init_type, typ);
+                            let size = lin.types.value_bits(typ);
+                            lin.emit(Instruction::store(converted, sym_id, 0, typ, size));
+                        }
+                    } else if lin.types.is_complex(typ) || lin.types.is_vector(typ) {
+                        lin.store_addressed_value_at(sym_id, 0, typ, init);
                     } else {
-                        // Pointer initialized with a string literal — store the address
-                        let val = self.linearize_expr(init);
-                        let init_type = self.expr_type(init);
-                        let converted = self.emit_convert(val, init_type, typ);
-                        let size = self.types.value_bits(typ);
-                        self.emit(Instruction::store(converted, sym_id, 0, typ, size));
-                    }
-                } else if self.types.is_complex(typ) || self.types.is_vector(typ) {
-                    self.store_addressed_value_at(sym_id, 0, typ, init);
-                } else {
-                    // An aggregate that does not travel by value: the
-                    // initializer yields its address, and it is block-copied
-                    // -- by nothing at all when it is zero-sized.
-                    let type_kind = self.types.kind(typ);
-                    if matches!(type_kind, TypeKind::Struct | TypeKind::Union)
-                        && !self.aggregate_travels_by_value(typ)
-                    {
-                        let value_addr = self.linearize_expr(init);
-                        let type_size_bytes = self.types.byte_size(typ);
+                        // An aggregate that does not travel by value: the
+                        // initializer yields its address, and it is block-copied
+                        // -- by nothing at all when it is zero-sized.
+                        let type_kind = lin.types.kind(typ);
+                        if matches!(type_kind, TypeKind::Struct | TypeKind::Union)
+                            && !lin.aggregate_travels_by_value(typ)
+                        {
+                            let value_addr = lin.linearize_expr(init);
+                            let type_size_bytes = lin.types.byte_size(typ);
 
-                        let vol = self.block_volatility(typ, self.expr_type(init));
-                        self.emit_block_copy(sym_id, value_addr, type_size_bytes, vol);
-                    } else {
-                        // Simple scalar initializer, converted as if by
-                        // assignment (C17 6.7.9p11).
-                        let converted = self.linearize_converted(init, typ);
-                        let size = self.types.value_bits(typ);
-                        self.emit(Instruction::store(converted, sym_id, 0, typ, size));
+                            let vol = lin.block_volatility(typ, lin.expr_type(init));
+                            lin.emit_block_copy(sym_id, value_addr, type_size_bytes, vol);
+                        } else {
+                            // Simple scalar initializer, converted as if by
+                            // assignment (C17 6.7.9p11).
+                            let converted = lin.linearize_converted(init, typ);
+                            let size = lin.types.value_bits(typ);
+                            lin.emit(Instruction::store(converted, sym_id, 0, typ, size));
+                        }
                     }
-                }
+                });
             }
             self.register_cleanup(declarator);
         }
@@ -1387,7 +1389,7 @@ impl<'a> super::linearize::Linearizer<'a> {
     }
 
     pub(crate) fn linearize_if(&mut self, cond: &Expr, then_stmt: &Stmt, else_stmt: Option<&Stmt>) {
-        let cond_val = self.controlling_value(cond);
+        let cond_val = self.with_full_expr_temps(|lin| lin.controlling_value(cond));
 
         let then_bb = self.alloc_bb();
         let else_bb = self.alloc_bb();
@@ -1514,7 +1516,9 @@ impl<'a> super::linearize::Linearizer<'a> {
             match init {
                 ForInit::Declaration(decl) => self.linearize_local_decl(decl),
                 ForInit::Expression(expr) => {
-                    self.linearize_expr(expr);
+                    self.with_full_expr_temps(|lin| {
+                        lin.linearize_expr(expr);
+                    });
                 }
             }
         }
@@ -1583,7 +1587,9 @@ impl<'a> super::linearize::Linearizer<'a> {
         // Post block
         self.switch_bb(post_bb);
         if let Some(post_expr) = post {
-            self.linearize_expr(post_expr);
+            self.with_full_expr_temps(|lin| {
+                lin.linearize_expr(post_expr);
+            });
         }
         // From the block the post-expression ended in, which `&&`, `||` and
         // `?:` can make a different one from post_bb. Linking the back edge
@@ -1617,7 +1623,6 @@ impl<'a> super::linearize::Linearizer<'a> {
     pub(crate) fn linearize_switch(&mut self, expr: &Expr, body: &Stmt) {
         // Linearize the switch expression (non-integer controlling expressions
         // were already diagnosed by `parse::stmt_check`).
-        let switch_val = self.linearize_expr(expr);
         let expr_type = self.expr_type(expr);
         // C17 6.8.4.2p5: the integer promotions are performed on the
         // controlling expression, and each case constant is converted to the
@@ -1626,7 +1631,10 @@ impl<'a> super::linearize::Linearizer<'a> {
         // char) -1)` matched `case 255:`, because both are 0xFF in eight bits,
         // where the promoted comparison is -1 against 255.
         let cmp_type = self.types.integer_promote(expr_type);
-        let switch_val = self.emit_convert(switch_val, expr_type, cmp_type);
+        let switch_val = self.with_full_expr_temps(|lin| {
+            let val = lin.linearize_expr(expr);
+            lin.emit_convert(val, expr_type, cmp_type)
+        });
         let size = self.types.value_bits(cmp_type);
 
         let exit_bb = self.alloc_bb();

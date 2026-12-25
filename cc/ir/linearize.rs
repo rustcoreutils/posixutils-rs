@@ -887,6 +887,11 @@ pub struct Linearizer<'a> {
     /// `LifetimeEnd` markers can be emitted on fall-through, `break`, and
     /// `continue` exits.
     pub(crate) local_scope_stack: Vec<LocalScope>,
+    /// Stack of active full-expression temporary lists (`frame_temp` slots
+    /// created while evaluating a full expression). Popped at the end of the
+    /// full expression to emit `LifetimeEnd` markers so sequential calls and
+    /// aggregate temporaries share stack slots (C17 6.2.4p8, LINA-9).
+    pub(crate) full_expr_temps: Vec<Vec<PseudoId>>,
     /// `__attribute__((alias))` declarations seen so far. Resolved once the
     /// whole unit has been read, because the target may be defined after the
     /// alias that names it.
@@ -994,6 +999,7 @@ impl<'a> Linearizer<'a> {
             ),
             current_calling_conv: CallingConv::default(),
             local_scope_stack: Vec::new(),
+            full_expr_temps: Vec::new(),
             declared_aliases: Vec::new(),
             section_definitions: HashMap::new(),
             defined_functions: std::collections::HashSet::new(),
@@ -1067,6 +1073,25 @@ impl<'a> Linearizer<'a> {
                 }
             }
         }
+    }
+
+    /// Evaluate a full expression, ending the lifetime of every compiler
+    /// temporary (`frame_temp`) created during its evaluation once the full
+    /// expression completes (C17 6.2.4p8, LINA-9).
+    ///
+    /// Statements inside a GNU statement expression (`({ stmt; ...; result; })`)
+    /// each open their own frame, while the statement expression's final
+    /// `result` does not, so any temporary holding the statement expression's
+    /// result stays live for the enclosing full expression.
+    pub(crate) fn with_full_expr_temps<T>(&mut self, f: impl FnOnce(&mut Self) -> T) -> T {
+        self.full_expr_temps.push(Vec::new());
+        let result = f(self);
+        if let Some(temps) = self.full_expr_temps.pop() {
+            if !temps.is_empty() {
+                self.emit_lifetime_ends(temps);
+            }
+        }
+        result
     }
 
     /// Emit `LifetimeEnd` markers for any frame locals in `pseudos` that have
@@ -2089,6 +2114,7 @@ impl<'a> Linearizer<'a> {
         self.sve_locals.clear();
         self.vm_typedef_dims.clear();
         self.local_scope_stack.clear();
+        self.full_expr_temps.clear();
         self.current_bb = None;
         self.label_map.clear();
         self.range_values.clear();
@@ -2671,9 +2697,11 @@ impl<'a> Linearizer<'a> {
         }
         // Clear per-function state so file-scope lowering after a function
         // never reads stale values (e.g. `__func__` at file scope).
+        self.current_func_name.clear();
         self.current_func_ident = StringId::EMPTY;
         self.current_func_is_inline_definition = false;
         self.current_pos = None;
+        self.full_expr_temps.clear();
     }
 
     // Statement linearization
@@ -2947,16 +2975,31 @@ impl<'a> Linearizer<'a> {
 
     /// Whether a conditional's arm `arm` may be evaluated whichever way the
     /// condition goes, converted to the conditional's type `result_typ`:
-    /// it is pure, and converting it raises no floating-point exception --
-    /// `c ? n : 0.0f` with a large `int n` is inexact where `c` is false.
+    /// Maximum AST nodes an arm of `?:` / `?:` may contain for AST-level
+    /// speculation into `Opcode::Select`. Larger or nested conditional arms
+    /// lower as branches so chained `?:` ladders stay linear at `-O0`, while
+    /// `ifconv` converts profitable small diamonds at `-O1+` (LINA-8).
+    const MAX_SPECULATIVE_NODES: usize = 8;
+
+    /// Whether `arm` may be evaluated unconditionally in a `?:` or `?:`
+    /// expression: it is pure, fits the small speculation budget, and
+    /// converting it raises no floating-point exception -- `c ? n : 0.0f`
+    /// with a large `int n` is inexact where `c` is false.
     pub(crate) fn is_speculatable_arm(&self, arm: &Expr, result_typ: TypeId) -> bool {
-        self.is_pure_arm(arm, result_typ, Evaluation::Speculative)
+        let mut budget = Self::MAX_SPECULATIVE_NODES;
+        self.is_pure_arm(arm, result_typ, Evaluation::Speculative, &mut budget)
     }
 
     /// [`Self::is_speculatable_arm`], for the evaluation `how`
     /// ([`Evaluation`]): a discarded conversion raises nothing anyone sees.
-    fn is_pure_arm(&self, arm: &Expr, result_typ: TypeId, how: Evaluation) -> bool {
-        self.is_pure_expr(arm, how)
+    fn is_pure_arm(
+        &self,
+        arm: &Expr,
+        result_typ: TypeId,
+        how: Evaluation,
+        budget: &mut usize,
+    ) -> bool {
+        self.is_pure_expr(arm, how, budget)
             && !(how == Evaluation::Speculative
                 && self.converting_raises_fp(arm, self.expr_type(arm), result_typ))
     }
@@ -2978,7 +3021,8 @@ impl<'a> Linearizer<'a> {
     /// Whether `expr` may be computed for the operand of a deferred
     /// `__builtin_constant_p` ([`Evaluation::Discarded`]).
     pub(crate) fn is_discardable(&self, expr: &Expr) -> bool {
-        self.is_pure_expr(expr, Evaluation::Discarded)
+        let mut budget = usize::MAX;
+        self.is_pure_expr(expr, Evaluation::Discarded, &mut budget)
     }
 
     /// Whether `sym_id` is a non-weak global object defined in this
@@ -3018,8 +3062,14 @@ impl<'a> Linearizer<'a> {
     ///   c17 defines `__STDC_IEC_559__`, so the flags are something the
     ///   program observes, and `c ? a * b : 0` evaluated as a select reports
     ///   an overflow where `c` is false.
-    fn is_pure_expr(&self, expr: &Expr, how: Evaluation) -> bool {
+    fn is_pure_expr(&self, expr: &Expr, how: Evaluation, budget: &mut usize) -> bool {
         let speculative = how == Evaluation::Speculative;
+        if speculative {
+            if *budget == 0 {
+                return false;
+            }
+            *budget -= 1;
+        }
         match &expr.kind {
             // Writes through its third argument.
             ExprKind::CheckedArith { .. } => false,
@@ -3027,7 +3077,8 @@ impl<'a> Linearizer<'a> {
             // effect, and re-reading it is what makes the extent stable.
             ExprKind::VmTypedefExtent(..) | ExprKind::VmObjectExtent(..) => true,
             ExprKind::VmTypeName { dims, expr, .. } => {
-                dims.iter().all(|d| self.is_pure_expr(d, how)) && self.is_pure_expr(expr, how)
+                dims.iter().all(|d| self.is_pure_expr(d, how, budget))
+                    && self.is_pure_expr(expr, how, budget)
             }
             // A label's address is a constant of the function.
             ExprKind::LabelAddr(_) => true,
@@ -3076,8 +3127,8 @@ impl<'a> Linearizer<'a> {
                 (!speculative
                     || (!matches!(op, BinaryOp::Div | BinaryOp::Mod)
                         && !self.binary_raises_fp(expr, *op, left, right)))
-                    && self.is_pure_expr(left, how)
-                    && self.is_pure_expr(right, how)
+                    && self.is_pure_expr(left, how, budget)
+                    && self.is_pure_expr(right, how, budget)
             }
 
             // Unary ops are pure if operand is pure, except for pre-inc/dec and dereference.
@@ -3087,33 +3138,35 @@ impl<'a> Linearizer<'a> {
             ExprKind::Unary { op, operand, .. } => match op {
                 UnaryOp::PreInc | UnaryOp::PreDec => false,
                 UnaryOp::Deref if speculative => false,
-                UnaryOp::Deref => !self.reads_volatile(expr) && self.is_pure_expr(operand, how),
-                _ => self.is_pure_expr(operand, how),
+                UnaryOp::Deref => {
+                    !self.reads_volatile(expr) && self.is_pure_expr(operand, how, budget)
+                }
+                _ => self.is_pure_expr(operand, how, budget),
             },
 
             // Post-increment/decrement have side effects
             ExprKind::PostInc(_) | ExprKind::PostDec(_) => false,
 
             // Ternary is pure if all parts are pure, each arm converted to
-            // the conditional's type.
+            // the conditional's type. Speculative mode is bounded by `budget`
+            // so chained `c0 ? v0 : c1 ? v1 : ...` ladders stay linear instead
+            // of collapsing into one giant basic block (LINA-8).
             ExprKind::Conditional {
                 cond,
                 then_expr,
                 else_expr,
             } => {
                 let typ = self.expr_type(expr);
-                self.is_pure_expr(cond, how)
-                    && self.is_pure_arm(then_expr, typ, how)
-                    && self.is_pure_arm(else_expr, typ, how)
+                self.is_pure_expr(cond, how, budget)
+                    && self.is_pure_arm(then_expr, typ, how, budget)
+                    && self.is_pure_arm(else_expr, typ, how, budget)
             }
 
             // `a ?: b` evaluates `a` once and `b` only when `a` is false, so
-            // it is pure exactly when both are. `a` converted is the value
-            // the program takes where it is nonzero, and converting a zero
-            // is exact.
+            // it is pure exactly when both are.
             ExprKind::CondElvis { cond, else_expr } => {
-                self.is_pure_expr(cond, how)
-                    && self.is_pure_arm(else_expr, self.expr_type(expr), how)
+                self.is_pure_expr(cond, how, budget)
+                    && self.is_pure_arm(else_expr, self.expr_type(expr), how, budget)
             }
 
             // Function calls are never pure (may have side effects)
@@ -3127,14 +3180,14 @@ impl<'a> Linearizer<'a> {
             // `c ? s.status : s.other` load both members unconditionally into
             // a branchless select, at `-O0` too.
             ExprKind::Member { expr: base, .. } => {
-                !self.reads_volatile(expr) && self.is_pure_expr(base, how)
+                !self.reads_volatile(expr) && self.is_pure_expr(base, how, budget)
             }
 
             // Arrow access (ptr->member) can cause UB/crash if ptr is NULL,
             // so we must not eagerly evaluate it in conditional expressions.
             // Discarded, it is a read like any other.
             ExprKind::Arrow { expr: base, .. } => {
-                !speculative && !self.reads_volatile(expr) && self.is_pure_expr(base, how)
+                !speculative && !self.reads_volatile(expr) && self.is_pure_expr(base, how, budget)
             }
 
             // Array indexing can cause UB/crash if the pointer is invalid,
@@ -3143,15 +3196,15 @@ impl<'a> Linearizer<'a> {
             ExprKind::Index { array, index } => {
                 !speculative
                     && !self.reads_volatile(expr)
-                    && self.is_pure_expr(array, how)
-                    && self.is_pure_expr(index, how)
+                    && self.is_pure_expr(array, how, budget)
+                    && self.is_pure_expr(index, how, budget)
             }
 
             // Casts are pure if the operand is pure and the conversion
             // raises nothing: `(float)d` can overflow, `(int)d` is invalid
             // for a NaN.
             ExprKind::Cast { expr: inner, .. } => {
-                self.is_pure_expr(inner, how)
+                self.is_pure_expr(inner, how, budget)
                     && !(speculative
                         && self.converting_raises_fp(
                             inner,
@@ -3171,18 +3224,18 @@ impl<'a> Linearizer<'a> {
             // false, against 6.5.15p4.
             ExprKind::SizeofType(typ, dims) => {
                 !crate::parse::ast::sizeof_type_is_runtime(self.types, *typ, dims)
-                    || dims.iter().all(|d| self.is_pure_expr(d, how))
+                    || dims.iter().all(|d| self.is_pure_expr(d, how, budget))
             }
 
             // `sizeof` evaluates a variably modified operand (6.5.3.4p2);
             // the other two never evaluate anything.
             ExprKind::SizeofExpr(inner) => {
-                !self.sizeof_evaluates(inner) || self.is_pure_expr(inner, how)
+                !self.sizeof_evaluates(inner) || self.is_pure_expr(inner, how, budget)
             }
             ExprKind::AlignofType(_) | ExprKind::AlignofExpr(_) => true,
 
             // Comma expressions: pure if all sub-expressions are pure
-            ExprKind::Comma(exprs) => exprs.iter().all(|e| self.is_pure_expr(e, how)),
+            ExprKind::Comma(exprs) => exprs.iter().all(|e| self.is_pure_expr(e, how, budget)),
 
             // Compound literals may have side effects in initializers
             ExprKind::CompoundLiteral { .. } => false,
@@ -3221,7 +3274,7 @@ impl<'a> Linearizer<'a> {
             | ExprKind::Popcount { arg }
             | ExprKind::Popcountl { arg }
             | ExprKind::Popcountll { arg }
-            | ExprKind::FpTest { arg, .. } => self.is_pure_expr(arg, how),
+            | ExprKind::FpTest { arg, .. } => self.is_pure_expr(arg, how, budget),
 
             ExprKind::InlineLibraryCall {
                 func, args, name, ..
@@ -3229,19 +3282,20 @@ impl<'a> Linearizer<'a> {
                 !func.has_side_effects()
                     && !(speculative && self.library_call_raises_fp(*func))
                     && !func.is_displaced(*name, &self.defined_functions)
-                    && args.iter().all(|a| self.is_pure_expr(a, how))
+                    && args.iter().all(|a| self.is_pure_expr(a, how, budget))
             }
 
             // Pure iff both operands are: the relation itself reads nothing
             // else and raises nothing, which is the point of the family.
             ExprKind::FpCompare { lhs, rhs, .. } => {
-                self.is_pure_expr(lhs, how) && self.is_pure_expr(rhs, how)
+                self.is_pure_expr(lhs, how, budget) && self.is_pure_expr(rhs, how, budget)
             }
 
             // Pure iff everything it reads is: the class codes are ordinary
             // expressions, not constants, so they count too.
             ExprKind::FpClassify { classes, arg } => {
-                self.is_pure_expr(arg, how) && classes.iter().all(|c| self.is_pure_expr(c, how))
+                self.is_pure_expr(arg, how, budget)
+                    && classes.iter().all(|c| self.is_pure_expr(c, how, budget))
             }
 
             // Alloca allocates memory - not pure
@@ -3269,7 +3323,7 @@ impl<'a> Linearizer<'a> {
             // conversion or the thread pointer is a value.
             ExprKind::MachineBuiltin { op, args } => {
                 matches!(op, MachineOp::Cvtpd2ps | MachineOp::ThreadPointer)
-                    && args.iter().all(|a| self.is_pure_expr(a, how))
+                    && args.iter().all(|a| self.is_pure_expr(a, how, budget))
             }
 
             // Frame/return address builtins are pure (just read registers)

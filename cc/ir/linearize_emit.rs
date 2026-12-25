@@ -2330,6 +2330,9 @@ impl<'a> super::linearize::Linearizer<'a> {
             self.current_bb,
             None,
         );
+        if let Some(temps) = self.full_expr_temps.last_mut() {
+            temps.push(sym);
+        }
         sym
     }
 
@@ -2891,7 +2894,7 @@ impl<'a> super::linearize::Linearizer<'a> {
         then_bb: BasicBlockId,
         else_bb: BasicBlockId,
     ) {
-        let cond = self.controlling_value(cond);
+        let cond = self.with_full_expr_temps(|lin| lin.controlling_value(cond));
         self.branch_on(cond, then_bb, else_bb);
     }
 

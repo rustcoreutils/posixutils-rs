@@ -87,12 +87,18 @@ pub(crate) fn stacked_argument_alignment(types: &TypeTable, ty: TypeId) -> Align
 
 /// Stage C.10: where an argument's run of `n` general registers starts.
 ///
-/// An argument whose AAPCS64 alignment is 16 -- see [`argument_alignment`] --
-/// begins at an *even* NGRN, so an odd one skips a register and leaves it
-/// unused. That is the whole of the rule: it is the alignment that decides,
-/// not the type, so a scalar `__int128`, a `struct { __int128 x; }` and a
-/// struct whose first member carries `aligned(16)` all round, while the same
-/// struct carrying `aligned(16)` on *itself* does not.
+/// Under base AAPCS64 (`StackedArgs::Granules`), an argument whose AAPCS64
+/// alignment is 16 -- see [`argument_alignment`] -- begins at an *even* NGRN,
+/// so an odd one skips a register and leaves it unused. That is the whole of
+/// the rule: it is the alignment that decides, not the type, so a scalar
+/// `__int128`, a `struct { __int128 x; }` and a struct whose first member
+/// carries `aligned(16)` all round, while the same struct carrying
+/// `aligned(16)` on *itself* does not.
+///
+/// Under Apple's ARM64 PCS (`StackedArgs::Natural`, "Writing ARM64 Code for
+/// Apple Platforms"), 16-byte-aligned register arguments are **not** rounded
+/// up to an even register number: `__int128` after one scalar in `x0` takes
+/// `(x1, x2)` rather than `(x2, x3)`.
 ///
 /// `None` means the run does not fit. Stage C.11 then sets NGRN to
 /// `num_regs`, so every later argument is on the stack as well -- unlike
@@ -103,8 +109,11 @@ pub(crate) fn gr_run_start(
     ngrn: usize,
     n: usize,
     num_regs: usize,
+    stacked: StackedArgs,
 ) -> Option<usize> {
-    let start = if argument_alignment(types, ty) == Align::of_bytes(16) {
+    let start = if stacked == StackedArgs::Granules
+        && argument_alignment(types, ty) == Align::of_bytes(16)
+    {
         (ngrn + 1) & !1
     } else {
         ngrn
@@ -1115,6 +1124,34 @@ mod tests {
         assert_eq!(darwin_va_area_start(1), 8);
         assert_eq!(darwin_va_area_start(8), 8);
         assert_eq!(darwin_va_area_start(25), 32);
+    }
+
+    #[test]
+    fn gr_run_start_skips_even_rounding_on_darwin() {
+        let target = Target::new(Arch::Aarch64, Os::Linux);
+        let types = TypeTable::new(&target);
+        // Base AAPCS64 rounds 16-byte aligned __int128 from odd NGRN to even.
+        assert_eq!(
+            gr_run_start(&types, types.int128_id, 1, 2, 8, StackedArgs::Granules),
+            Some(2)
+        );
+        assert_eq!(
+            gr_run_start(&types, types.int128_id, 7, 2, 8, StackedArgs::Granules),
+            None
+        );
+        // Apple Darwin PCS does NOT round to even register numbers.
+        assert_eq!(
+            gr_run_start(&types, types.int128_id, 1, 2, 8, StackedArgs::Natural),
+            Some(1)
+        );
+        assert_eq!(
+            gr_run_start(&types, types.int128_id, 5, 2, 8, StackedArgs::Natural),
+            Some(5)
+        );
+        assert_eq!(
+            gr_run_start(&types, types.int128_id, 7, 2, 8, StackedArgs::Natural),
+            None
+        );
     }
 
     #[test]

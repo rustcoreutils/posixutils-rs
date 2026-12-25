@@ -190,3 +190,65 @@ int plain_call(void) { return g(7, 11, 22); }
         "and still stacks only the variadic ones:\n{body}"
     );
 }
+
+/// Apple's ARM64 PCS does NOT round 16-byte-aligned register arguments up to an
+/// even-numbered GP register (unlike base AAPCS64 stage C.10): after one scalar
+/// in `x0`, both `__int128` and `struct { __int128 x; }` travel in `(x1, x2)`
+/// and the following argument lands in `x3` (not `x4`).
+///
+/// Applying stage C.10 on Darwin caused `c17` callees to read `x4` where Apple
+/// `clang` passed the trailing pointer in `x3`, crashing immediately with
+/// SIGSEGV on `diff_gen_cross_abi_signatures`.
+#[test]
+fn codegen_darwin_int128_skips_even_register_rounding() {
+    let src = r#"
+struct Wrap128 { __int128 x; };
+
+void callee_i128(long a0, __int128 a1, long *out) {
+    *out = a0 + (long)a1;
+}
+
+void callee_wrap128(long a0, struct Wrap128 a1, long *out) {
+    *out = a0 + (long)a1.x;
+}
+
+extern void ext_i128(long a0, __int128 a1, long *out);
+void caller_i128(long *p) {
+    ext_i128(1, ((__int128)2 << 64) | 3, p);
+}
+"#;
+    // On Darwin arm64, `a1` is in (x1, x2) and `out` is in x3.
+    let darwin_asm = asm_for_with("darwin_i128_pair", AARCH64_DARWIN, src, &["-O0"]);
+    let body = body_of(&darwin_asm, "callee_i128");
+    assert!(
+        body.contains("stp x1, x2,"),
+        "Darwin callee must read __int128 from (x1, x2):\n{body}"
+    );
+    assert!(
+        !body.contains("stp x2, x3,"),
+        "Darwin callee must NOT round __int128 up to (x2, x3):\n{body}"
+    );
+    let wrap_body = body_of(&darwin_asm, "callee_wrap128");
+    assert!(
+        wrap_body.contains("x1") && wrap_body.contains("x2") && wrap_body.contains("x3"),
+        "Darwin callee must read Wrap128 from (x1, x2) and out from x3:\n{wrap_body}"
+    );
+    let call_body = body_of(&darwin_asm, "caller_i128");
+    assert!(
+        call_body.contains("mov x3,") || call_body.contains("ldr x3,"),
+        "Darwin caller must pass trailing pointer in x3 (not x4):\n{call_body}"
+    );
+
+    // Control: Linux AAPCS64 MUST still round __int128 up to even (x2, x3).
+    let linux_asm = asm_for_with(
+        "linux_i128_pair",
+        "aarch64-unknown-linux-gnu",
+        src,
+        &["-O0"],
+    );
+    let linux_body = body_of(&linux_asm, "callee_i128");
+    assert!(
+        linux_body.contains("stp x2, x3,"),
+        "Linux AAPCS64 callee must still round __int128 up to (x2, x3):\n{linux_body}"
+    );
+}

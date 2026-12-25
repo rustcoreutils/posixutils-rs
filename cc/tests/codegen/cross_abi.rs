@@ -603,7 +603,12 @@ int main(void) {
     if (take_vec_dbl(1, vd) != 321) return 5;
     VecDbl r = ret_vec_dbl(1.0f, 2.0f, 3.0f, 4.0f);
     if ((int)r.v[0] != 1 || (int)r.v[3] != 4) return 6;
+    /* Apple arm64 passes variadic arguments exclusively on the stack, so
+       calling a variadic function via an unprototyped declaration (which
+       passes doubles in V registers) is ABI-incompatible on Darwin arm64. */
+#if !(defined(__APPLE__) && defined(__aarch64__))
     if (sum_unproto_doubles(2, 1.5, 2.5) != 4) return 7;
+#endif
     return 0;
 }
 "#

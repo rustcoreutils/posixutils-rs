@@ -509,6 +509,7 @@ impl Aarch64CodeGen {
                     int_arg_idx,
                     2,
                     int_arg_regs.len(),
+                    StackedArgs::of(&self.base.target),
                 ) {
                     int_arg_idx = start;
                     let base = self.aggregate_arg_address(arg);
@@ -591,6 +592,7 @@ impl Aarch64CodeGen {
                     int_arg_idx,
                     2,
                     int_arg_regs.len(),
+                    StackedArgs::of(&self.base.target),
                 ) {
                     int_arg_idx = start;
                     let loc = self.get_location(arg);

@@ -408,9 +408,11 @@ VA(v_int,  int)
 VA(v_dbl,  double)
 
 /* Sixteen bytes, SSE+SSEUP: one XMM, not the register pair the shapes above
-   take. Only where the type exists -- Apple arm64 has no runtime for it. */
+   take. Only where the type exists -- Apple arm64 has no runtime for it.
+   Use standard `_Float128` rather than GNU `__float128`: AArch64 Linux defines
+   `__FLT128_MANT_DIG__` and `_Float128`, not `__float128`. */
 #ifdef __FLT128_MANT_DIG__
-struct Q { __float128 v; };
+struct Q { _Float128 v; };
 VA(v_q, struct Q)
 #endif
 

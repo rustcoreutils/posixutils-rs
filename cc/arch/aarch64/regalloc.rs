@@ -936,7 +936,7 @@ pub fn param_layout(
                     if classes.len() == 2
                         && classes.iter().all(|c| *c == RegClass::Integer)) =>
             {
-                match crate::abi::aapcs64::gr_run_start(types, typ, ngrn, 2, REGS) {
+                match crate::abi::aapcs64::gr_run_start(types, typ, ngrn, 2, REGS, stacked) {
                     Some(first) => {
                         ngrn = first + 2;
                         ParamPlace::Gp { first, count: 2 }

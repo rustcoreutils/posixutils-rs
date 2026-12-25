@@ -99,6 +99,14 @@ struct Solver {
     /// Euler-tour `(tin, tout)` intervals over the dominator tree, cut at
     /// `addr_taken` blocks so dominance checks are O(1).
     dom_intervals: HashMap<BasicBlockId, (u32, u32)>,
+    /// Nearest strict dominator (not crossing an `addr_taken` block) that has
+    /// a single predecessor and is therefore eligible to carry `edge_facts`.
+    prev_refinable: HashMap<BasicBlockId, BasicBlockId>,
+    /// Whether the function has any `addr_taken` block (`&&label`). When true,
+    /// computed gotos introduce hidden CFG edges that bypass static dominators
+    /// (including into an `addr_taken` block's dominance frontier), so we fall
+    /// back to single-predecessor-only `entry_fact` for soundness.
+    has_addr_taken: bool,
     asm_defs: HashSet<PseudoId>,
     /// Blocks whose incoming edge has (or had) a refinement for each pseudo.
     fact_sites: HashMap<PseudoId, Vec<BasicBlockId>>,
@@ -139,6 +147,7 @@ impl Solver {
                 }
             }
         }
+        let preds = func.predecessor_map();
         let dom = domtree_build(func);
         let addr_taken: HashSet<BasicBlockId> = func
             .blocks
@@ -146,7 +155,8 @@ impl Solver {
             .filter(|b| b.addr_taken)
             .map(|b| b.id)
             .collect();
-        let dom_intervals = build_dom_intervals(func, &dom, &addr_taken);
+        let has_addr_taken = !addr_taken.is_empty();
+        let (dom_intervals, prev_refinable) = build_dom_index(func, &dom, &preds, &addr_taken);
         let asm_defs = func.asm_defined_pseudos();
         Solver {
             // A constant carries no width of its own; it is read at whatever
@@ -156,8 +166,10 @@ impl Solver {
             cmps,
             widths,
             moves: vec![0; n],
-            preds: func.predecessor_map(),
+            preds,
             dom_intervals,
+            prev_refinable,
+            has_addr_taken,
             asm_defs,
             fact_sites: HashMap::new(),
             edge_facts: HashMap::new(),
@@ -214,32 +226,63 @@ impl Solver {
 
     /// The refinement that holds for `id` at the top of `block`, intersecting
     /// every single-predecessor edge fact for `id` that dominates `block`
-    /// without crossing an `addr_taken` block (O(1) per dominating fact via
-    /// Euler-tour intervals).
+    /// without crossing an `addr_taken` block.
+    ///
+    /// Uses O(1) Euler-tour interval tests over `fact_sites[id]` when `id` has
+    /// few refinement sites (the common case), and falls back to walking
+    /// `prev_refinable` (nearest refinable dominators, bounded to 64 hops) when
+    /// a single variable is tested thousands of times in one function so lookup
+    /// stays O(1) even on 20,000-branch functions.
     fn entry_fact(&self, block: BasicBlockId, id: PseudoId) -> Option<Range> {
         if self.asm_defs.contains(&id) {
             return None;
         }
-        let &(btin, btout) = self.dom_intervals.get(&block)?;
+        // If any block in the function has its address taken (`&&label`),
+        // indirect jumps can enter that block and reach its dominance frontier
+        // bypassing static dominators; restrict to the immediate single
+        // predecessor edge only.
+        if self.has_addr_taken {
+            let pred = self.refining_pred(block)?;
+            return self.edge_facts.get(&(pred, block))?.get(&id).copied();
+        }
         let sites = self.fact_sites.get(&id)?;
         let mut combined: Option<Range> = None;
-        for &succ in sites {
-            let Some(&(stin, stout)) = self.dom_intervals.get(&succ) else {
-                continue;
-            };
-            if !(stin <= btin && btout <= stout) {
-                continue;
-            }
-            if let Some(pred) = self.refining_pred(succ) {
-                if let Some(&r) = self.edge_facts.get(&(pred, succ)).and_then(|m| m.get(&id)) {
-                    combined = Some(match combined {
-                        None => r,
-                        Some(acc) if acc.width() == r.width() => {
-                            acc.intersect_exact(&r).unwrap_or(acc)
-                        }
-                        Some(acc) => acc,
-                    });
+        let mut merge = |r: Range| {
+            combined = Some(match combined {
+                None => r,
+                Some(acc) if acc.width() == r.width() => acc.intersect_exact(&r).unwrap_or(acc),
+                Some(acc) => acc,
+            });
+        };
+        if sites.len() <= 16 {
+            let &(btin, btout) = self.dom_intervals.get(&block)?;
+            for &succ in sites {
+                let Some(&(stin, stout)) = self.dom_intervals.get(&succ) else {
+                    continue;
+                };
+                if !(stin <= btin && btout <= stout) {
+                    continue;
                 }
+                if let Some(pred) = self.refining_pred(succ) {
+                    if let Some(&r) = self.edge_facts.get(&(pred, succ)).and_then(|m| m.get(&id)) {
+                        merge(r);
+                    }
+                }
+            }
+        } else {
+            let mut cur = Some(block);
+            let mut hops = 0usize;
+            while let Some(b) = cur {
+                if let Some(pred) = self.refining_pred(b) {
+                    if let Some(&r) = self.edge_facts.get(&(pred, b)).and_then(|m| m.get(&id)) {
+                        merge(r);
+                    }
+                }
+                hops += 1;
+                if hops >= 64 {
+                    break;
+                }
+                cur = self.prev_refinable.get(&b).copied();
             }
         }
         combined
@@ -370,22 +413,37 @@ impl Solver {
             out
         };
         let prev = self.edge_facts.insert(key, next.clone());
-        // Wake only the executable readers of pseudos whose edge fact on
-        // `(pred, succ)` actually changed, rather than re-scanning every block
-        // in `succ`'s dominator subtree.
+        let succ_live = self.core.is_executable(succ);
+        let succ_interval = self.dom_intervals.get(&succ).copied();
+        let dom_intervals = &self.dom_intervals;
+        let dominated_by_succ = |b: BasicBlockId| -> bool {
+            let (Some((stin, stout)), Some(&(btin, btout))) =
+                (succ_interval, dom_intervals.get(&b))
+            else {
+                return false;
+            };
+            stin <= btin && btout <= stout
+        };
+        // If `succ` is not yet executable, nothing dominated by `succ` (without
+        // an `addr_taken` bypass) can be executable either, so every consumer
+        // will see the new edge facts on its first visit with zero wakeups.
+        // When `succ` is already executable (e.g., loop widening), wake only
+        // executable readers dominated by `succ`.
         for (&p, &r) in &next {
             let sites = self.fact_sites.entry(p).or_default();
             if !sites.contains(&succ) {
                 sites.push(succ);
             }
-            if prev.as_ref().and_then(|m| m.get(&p)) != Some(&r) {
-                self.core.notify(p);
+            if succ_live && prev.as_ref().and_then(|m| m.get(&p)) != Some(&r) {
+                self.core.notify_in_scope(p, func, dominated_by_succ);
             }
         }
-        if let Some(prev) = prev {
-            for p in prev.keys() {
-                if !next.contains_key(p) {
-                    self.core.notify(*p);
+        if succ_live {
+            if let Some(prev) = prev {
+                for p in prev.keys() {
+                    if !next.contains_key(p) {
+                        self.core.notify_in_scope(*p, func, dominated_by_succ);
+                    }
                 }
             }
         }
@@ -684,26 +742,36 @@ fn record_fact(out: &mut BTreeMap<PseudoId, Range>, id: PseudoId, r: Range) {
     }
 }
 
-/// Build Euler-tour `(tin, tout)` intervals over `dom`, stopping at every
-/// `addr_taken` block and starting a fresh disjoint interval at each
-/// `addr_taken` block. Since `refine_edge` never records facts on an
-/// `addr_taken` target, `tin[s] <= tin[b] && tout[b] <= tout[s]` holds iff
-/// `s` dominates `b` with no `addr_taken` bypass between them.
-fn build_dom_intervals(
+/// Build Euler-tour `(tin, tout)` intervals and `prev_refinable` parent links
+/// over `dom`, stopping at every `addr_taken` block and starting a fresh
+/// disjoint interval at each `addr_taken` block. Since `refine_edge` never
+/// records facts on an `addr_taken` target, `tin[s] <= tin[b] && tout[b] <= tout[s]`
+/// holds iff `s` dominates `b` with no `addr_taken` bypass between them.
+fn build_dom_index(
     func: &Function,
     dom: &DomTree,
+    preds: &HashMap<BasicBlockId, Vec<BasicBlockId>>,
     addr_taken: &HashSet<BasicBlockId>,
-) -> HashMap<BasicBlockId, (u32, u32)> {
+) -> (
+    HashMap<BasicBlockId, (u32, u32)>,
+    HashMap<BasicBlockId, BasicBlockId>,
+) {
     let mut intervals = HashMap::with_capacity(func.blocks.len());
+    let mut prev_refinable = HashMap::with_capacity(func.blocks.len());
     let mut timer = 0u32;
+    let is_refinable = |b: BasicBlockId| {
+        b != func.entry && !addr_taken.contains(&b) && preds.get(&b).is_some_and(|ps| ps.len() == 1)
+    };
     let mut visit_root = |root: BasicBlockId| {
         if intervals.contains_key(&root) {
             return;
         }
-        let mut stack: Vec<(BasicBlockId, usize, u32)> = Vec::new();
+        // (block, next_child_index, tin, nearest_refinable_ancestor_for_children)
+        let mut stack: Vec<(BasicBlockId, usize, u32, Option<BasicBlockId>)> = Vec::new();
         timer += 1;
-        stack.push((root, 0, timer));
-        while let Some((b, idx, tin)) = stack.last_mut() {
+        let root_ref = is_refinable(root).then_some(root);
+        stack.push((root, 0, timer, root_ref));
+        while let Some((b, idx, tin, child_ref)) = stack.last_mut() {
             let children = dom.children(*b);
             if *idx < children.len() {
                 let child = children[*idx];
@@ -711,8 +779,17 @@ fn build_dom_intervals(
                 if addr_taken.contains(&child) {
                     continue;
                 }
+                let anc = *child_ref;
+                if let Some(a) = anc {
+                    prev_refinable.insert(child, a);
+                }
                 timer += 1;
-                stack.push((child, 0, timer));
+                let next_ref = if is_refinable(child) {
+                    Some(child)
+                } else {
+                    anc
+                };
+                stack.push((child, 0, timer, next_ref));
             } else {
                 let b = *b;
                 let tin = *tin;
@@ -727,7 +804,7 @@ fn build_dom_intervals(
             visit_root(bb.id);
         }
     }
-    intervals
+    (intervals, prev_refinable)
 }
 
 #[cfg(test)]

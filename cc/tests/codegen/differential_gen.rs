@@ -640,14 +640,10 @@ fn generate_pinned_asm_stress(seed: u64, arch: &str, nfuncs: usize) -> String {
     };
 
     for i in 0..nfuncs {
-        let r0 = regs[rng.range(regs.len())];
-        let mut r1 = regs[rng.range(regs.len())];
-        if r1 == r0 {
-            r1 = regs[(rng.range(regs.len() - 1) + 1) % regs.len()];
-            if r1 == r0 {
-                r1 = regs[0];
-            }
-        }
+        let i0 = rng.range(regs.len());
+        let i1 = (i0 + 1 + rng.range(regs.len() - 1)) % regs.len();
+        let r0 = regs[i0];
+        let r1 = regs[i1];
         let _ = writeln!(
             src,
             "long stress_{i}(long a, long b, long c, long d, double x) {{"

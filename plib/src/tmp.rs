@@ -499,6 +499,38 @@ impl Drop for TempDir {
     }
 }
 
+/// A guard that registers a temporary file path for async-signal-safe
+/// `unlink(2)` cleanup on `SIGINT`/`SIGTERM`/`SIGHUP` (Unix) and unregisters
+/// it on `Drop`.
+pub struct SignalUnlinkGuard {
+    #[cfg(unix)]
+    slot: Option<usize>,
+}
+
+impl SignalUnlinkGuard {
+    /// Register `path` to be unlinked if the process is terminated by a
+    /// handled signal before this guard is dropped.
+    pub fn new(path: &Path) -> Self {
+        #[cfg(unix)]
+        let slot = signal_cleanup::register_file(path);
+        #[cfg(not(unix))]
+        let _ = path;
+        Self {
+            #[cfg(unix)]
+            slot,
+        }
+    }
+}
+
+impl Drop for SignalUnlinkGuard {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        if let Some(slot) = self.slot.take() {
+            signal_cleanup::unregister(slot);
+        }
+    }
+}
+
 /// Async-signal-safe cleanup registry for live `TempDir` paths on Unix.
 ///
 /// Uses a fixed static table of NUL-terminated path buffers coordinated only
@@ -509,13 +541,14 @@ impl Drop for TempDir {
 mod signal_cleanup {
     use super::*;
 
-    const MAX_SLOTS: usize = 32;
+    const MAX_SLOTS: usize = 64;
     const BUF_LEN: usize = 4096;
 
     const FREE: u8 = 0;
     const WRITING: u8 = 1;
-    const ACTIVE: u8 = 2;
-    const REMOVING: u8 = 3;
+    const ACTIVE_DIR: u8 = 2;
+    const ACTIVE_FILE: u8 = 3;
+    const REMOVING: u8 = 4;
 
     struct Slot {
         state: AtomicU8,
@@ -523,7 +556,7 @@ mod signal_cleanup {
     }
 
     // SAFETY: Access to `buf` is strictly sequenced by atomic transitions on
-    // `state` (`FREE -> WRITING -> ACTIVE -> REMOVING -> FREE`).
+    // `state` (`FREE -> WRITING -> ACTIVE_* -> REMOVING -> FREE`).
     unsafe impl Sync for Slot {}
 
     impl Slot {
@@ -540,7 +573,8 @@ mod signal_cleanup {
 
     fn install_handlers() {
         INSTALL.call_once(|| {
-            for &sig in &[libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
+            let handled = [libc::SIGINT, libc::SIGTERM, libc::SIGHUP];
+            for &sig in &handled {
                 unsafe {
                     let mut old: libc::sigaction = std::mem::zeroed();
                     if libc::sigaction(sig, std::ptr::null(), &mut old) == 0
@@ -549,6 +583,11 @@ mod signal_cleanup {
                         let mut act: libc::sigaction = std::mem::zeroed();
                         act.sa_sigaction = handle_signal as *const () as usize;
                         libc::sigemptyset(&mut act.sa_mask);
+                        // Block all handled termination signals during cleanup so
+                        // a second signal cannot interrupt mid-unlink.
+                        for &masked in &handled {
+                            libc::sigaddset(&mut act.sa_mask, masked);
+                        }
                         act.sa_flags = 0;
                         libc::sigaction(sig, &act, std::ptr::null_mut());
                     }
@@ -557,7 +596,7 @@ mod signal_cleanup {
         });
     }
 
-    pub(super) fn register(path: &Path) -> Option<usize> {
+    fn register_with(path: &Path, active_state: u8) -> Option<usize> {
         let bytes = path.as_os_str().as_bytes();
         if bytes.is_empty() || bytes.len() + 1 > BUF_LEN || bytes.contains(&0) {
             return None;
@@ -575,21 +614,38 @@ mod signal_cleanup {
                     dst[..bytes.len()].copy_from_slice(bytes);
                     dst[bytes.len()] = 0;
                 }
-                slot.state.store(ACTIVE, Ordering::Release);
+                slot.state.store(active_state, Ordering::Release);
                 return Some(idx);
             }
         }
         None
     }
 
+    pub(super) fn register(path: &Path) -> Option<usize> {
+        register_with(path, ACTIVE_DIR)
+    }
+
+    pub(super) fn register_file(path: &Path) -> Option<usize> {
+        register_with(path, ACTIVE_FILE)
+    }
+
     pub(super) fn unregister(idx: usize) {
         let slot = &SLOTS[idx];
-        // Transition ACTIVE -> REMOVING -> FREE; spin briefly only if the
-        // signal handler is currently cleaning this slot (which won't return).
-        let _ = slot
+        // Only reset to FREE if we actually own the ACTIVE -> REMOVING
+        // transition; if `handle_signal` already claimed REMOVING on another
+        // thread, leave it alone so `slot.buf` is never overwritten underneath
+        // the signal handler.
+        if slot
             .state
-            .compare_exchange(ACTIVE, REMOVING, Ordering::AcqRel, Ordering::Acquire);
-        slot.state.store(FREE, Ordering::Release);
+            .compare_exchange(ACTIVE_DIR, REMOVING, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+            || slot
+                .state
+                .compare_exchange(ACTIVE_FILE, REMOVING, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+        {
+            slot.state.store(FREE, Ordering::Release);
+        }
     }
 
     /// Remove direct files inside `dir_path` and then `rmdir(dir_path)` using
@@ -622,12 +678,14 @@ mod signal_cleanup {
                     let b2 = if pos + 21 < total { buf[pos + 21] } else { 0 };
                     let is_dot = b0 == b'.' && (b1 == 0 || (b1 == b'.' && b2 == 0));
                     if !is_dot {
-                        let flag = if d_type == libc::DT_DIR {
-                            libc::AT_REMOVEDIR
-                        } else {
-                            0
-                        };
-                        libc::unlinkat(fd, name_ptr, flag);
+                        if d_type == libc::DT_DIR {
+                            libc::unlinkat(fd, name_ptr, libc::AT_REMOVEDIR);
+                        } else if libc::unlinkat(fd, name_ptr, 0) != 0 && d_type == libc::DT_UNKNOWN
+                        {
+                            // Filesystems reporting DT_UNKNOWN (e.g. XFS ftype=0,
+                            // NFS, FUSE) need AT_REMOVEDIR for subdirectories.
+                            libc::unlinkat(fd, name_ptr, libc::AT_REMOVEDIR);
+                        }
                     }
                     pos += reclen;
                 }
@@ -639,38 +697,32 @@ mod signal_cleanup {
 
     #[cfg(not(target_os = "linux"))]
     unsafe fn remove_tempdir_async_safe(dir_path: *const c_char) {
-        let dir = libc::opendir(dir_path);
-        if !dir.is_null() {
-            let dfd = libc::dirfd(dir);
-            loop {
-                let ent = libc::readdir(dir);
-                if ent.is_null() {
-                    break;
-                }
-                let name_ptr = (*ent).d_name.as_ptr();
-                let b0 = *name_ptr as u8;
-                let b1 = *name_ptr.add(1) as u8;
-                let b2 = if b1 != 0 { *name_ptr.add(2) as u8 } else { 0 };
-                let is_dot = b0 == b'.' && (b1 == 0 || (b1 == b'.' && b2 == 0));
-                if !is_dot {
-                    let flag = if (*ent).d_type == libc::DT_DIR {
-                        libc::AT_REMOVEDIR
-                    } else {
-                        0
-                    };
-                    libc::unlinkat(dfd, name_ptr, flag);
-                }
-            }
-            libc::closedir(dir);
-        }
+        // POSIX async-signal-safe: never call opendir/readdir (which may
+        // allocate) from a signal handler. Registered file slots were already
+        // unlinked in pass 1, so `rmdir` removes the empty directory.
         libc::rmdir(dir_path);
     }
 
     extern "C" fn handle_signal(sig: libc::c_int) {
+        // First pass: unlink registered temporary files (POSIX async-signal-safe).
         for slot in &SLOTS {
             if slot
                 .state
-                .compare_exchange(ACTIVE, REMOVING, Ordering::AcqRel, Ordering::Relaxed)
+                .compare_exchange(ACTIVE_FILE, REMOVING, Ordering::AcqRel, Ordering::Relaxed)
+                .is_ok()
+            {
+                unsafe {
+                    let path_ptr = (*slot.buf.get()).as_ptr().cast::<c_char>();
+                    libc::unlink(path_ptr);
+                }
+                slot.state.store(FREE, Ordering::Release);
+            }
+        }
+        // Second pass: remove registered temporary directories.
+        for slot in &SLOTS {
+            if slot
+                .state
+                .compare_exchange(ACTIVE_DIR, REMOVING, Ordering::AcqRel, Ordering::Relaxed)
                 .is_ok()
             {
                 unsafe {

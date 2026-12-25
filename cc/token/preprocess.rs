@@ -3472,6 +3472,10 @@ pub fn preprocess_asm_collecting(
     filename: &str,
     config: &PreprocessConfig<'_>,
 ) -> (Vec<Token>, PreprocessOutcome, u32) {
+    // Clear per-unit streams and `#pragma GCC diagnostic` state before
+    // preprocessing a `.S` file so pragmas from a preceding `.c` operand in
+    // the same driver invocation never leak into it.
+    diag::clear_streams();
     let stream_id = diag::init_stream(filename);
     let tokens = Tokenizer::new_with_mode(content, stream_id, idents, LexerMode::Assembly)
         .keeping_comments(config.comments.lexed())

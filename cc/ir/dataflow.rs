@@ -75,6 +75,9 @@ pub(crate) struct Sparse<V> {
     /// CFG edges proved taken, as `(pred, succ)`.
     executable_edge: HashSet<(BasicBlockId, BasicBlockId)>,
     cfg_worklist: VecDeque<(BasicBlockId, BasicBlockId)>,
+    /// Specific instruction sites to re-evaluate (e.g., readers dominated by
+    /// an updated edge fact).
+    site_worklist: VecDeque<Site>,
     ssa_worklist: VecDeque<PseudoId>,
     /// Instruction sites that read each pseudo.
     uses: HashMap<PseudoId, Vec<Site>>,
@@ -92,6 +95,7 @@ impl<V: Lattice> Sparse<V> {
             executable_block: HashSet::new(),
             executable_edge: HashSet::new(),
             cfg_worklist: VecDeque::new(),
+            site_worklist: VecDeque::new(),
             ssa_worklist: VecDeque::new(),
             uses: HashMap::new(),
             unfoldable: HashSet::new(),
@@ -156,10 +160,23 @@ impl<V: Lattice> Sparse<V> {
         }
     }
 
-    /// Re-evaluate every executable reader of `id`, e.g. when a dominating
-    /// edge refinement about `id` changed.
-    pub(crate) fn notify(&mut self, id: PseudoId) {
-        self.ssa_worklist.push_back(id);
+    /// Re-evaluate executable readers of `id` whose block satisfies `in_scope`
+    /// (used when a dominating edge refinement for `id` changes after its
+    /// target block is already executable).
+    pub(crate) fn notify_in_scope(
+        &mut self,
+        id: PseudoId,
+        func: &Function,
+        mut in_scope: impl FnMut(BasicBlockId) -> bool,
+    ) {
+        if let Some(sites) = self.uses.get(&id) {
+            for &site in sites {
+                let b = func.blocks[site.0].id;
+                if self.executable_block.contains(&b) && in_scope(b) {
+                    self.site_worklist.push_back(site);
+                }
+            }
+        }
     }
 
     #[cfg(test)]
@@ -257,6 +274,12 @@ pub(crate) trait SparseAnalysis {
                             self.eval_site(func, (idx, i));
                         }
                     }
+                }
+                continue;
+            }
+            if let Some(site) = self.core_mut().site_worklist.pop_front() {
+                if self.core().is_executable(func.blocks[site.0].id) {
+                    self.eval_site(func, site);
                 }
                 continue;
             }

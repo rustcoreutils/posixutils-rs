@@ -2622,6 +2622,9 @@ impl Stmt {
                         BlockItem::Declaration(decl) => {
                             for d in &decl.declarators {
                                 visit(AstVisit::Decl(d));
+                                for sz in &d.vla_sizes {
+                                    sz.walk_nodes(visit);
+                                }
                                 if let Some(init) = &d.init {
                                     init.walk_nodes(visit);
                                 }
@@ -2661,6 +2664,9 @@ impl Stmt {
                         ForInit::Declaration(d) => {
                             for decl in &d.declarators {
                                 visit(AstVisit::Decl(decl));
+                                for sz in &decl.vla_sizes {
+                                    sz.walk_nodes(visit);
+                                }
                                 if let Some(init_expr) = &decl.init {
                                     init_expr.walk_nodes(visit);
                                 }
@@ -2734,6 +2740,9 @@ impl Expr {
                     BlockItem::Declaration(decl) => {
                         for d in &decl.declarators {
                             visit(AstVisit::Decl(d));
+                            for sz in &d.vla_sizes {
+                                sz.walk_nodes(visit);
+                            }
                             if let Some(init) = &d.init {
                                 init.walk_nodes(visit);
                             }

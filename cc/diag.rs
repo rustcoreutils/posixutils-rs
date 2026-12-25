@@ -528,7 +528,7 @@ thread_local! {
     static PRAGMA_DIAG_EVENTS: RefCell<Vec<PragmaDiagEvent>> = const { RefCell::new(Vec::new()) };
 }
 
-type InclusionPath = Vec<(u32, u32, u16)>;
+type InclusionPath = Vec<(u8, u32, u32, u16)>;
 type PragmaDiagEvent = (InclusionPath, DiagPragmaKind);
 
 /// An action recorded from `#pragma GCC diagnostic`.
@@ -548,21 +548,29 @@ enum PragmaSeverity {
     Error,
 }
 
-/// Build the root-to-leaf inclusion path of `pos` (`[(stream, line, col), ...]`),
+/// Build the root-to-leaf inclusion path of `pos` (`[(rank, stream, line, col), ...]`),
 /// which gives a total translation-unit source order across `#include` streams.
-fn inclusion_path(pos: Position) -> Vec<(u32, u32, u16)> {
+/// Root streams from `<command-line>` (used by `-include`/`-imacros`) sort at
+/// rank 0 ahead of the main translation unit (rank 1) so pragmas inside
+/// `-include` headers apply to the main file.
+fn inclusion_path(pos: Position) -> InclusionPath {
     STREAMS.with(|s| {
         let streams = s.borrow();
         let mut path = Vec::with_capacity(4);
         let mut cur = pos;
         let mut guard = 0usize;
         loop {
-            path.push((cur.stream, cur.line, cur.col));
+            let stream = streams.get(cur.stream);
+            let rank = match stream {
+                Some(st) if st.include_pos.is_none() && st.name == "<command-line>" => 0,
+                _ => 1,
+            };
+            path.push((rank, cur.stream, cur.line, cur.col));
             guard += 1;
             if guard > 256 {
                 break;
             }
-            match streams.get(cur.stream).and_then(|st| st.include_pos) {
+            match stream.and_then(|st| st.include_pos) {
                 Some(inc) => cur = inc,
                 None => break,
             }

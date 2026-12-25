@@ -91,8 +91,11 @@ impl Optimization {
             // thing did not.
             "fast" => (3, false),
             "z" => (2, true),
-            // GCC clamps any numeric optimization level >= 4 (e.g. -O4, -O9) to -O3.
-            s if !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()) => (3, false),
+            // GCC parses numeric levels (including leading zeroes like `-O00`)
+            // and clamps values >= 3 to -O3.
+            s if !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()) => {
+                (s.parse::<u32>().unwrap_or(3).min(3) as u8, false)
+            }
             other => return Err(format!("invalid optimization level '{other}'")),
         };
         Ok(Self {
@@ -1157,7 +1160,15 @@ int f(void) { if (__builtin_setjmp(buf)) return 7; g(); return 0; }
         let oz = Optimization::from_flag("z").expect("-Oz must be accepted");
         assert_eq!(oz, Optimization::from_flag("s").unwrap());
 
-        // Numeric levels above 3 clamp to -O3, as in GCC.
+        // Numeric levels with leading zeroes parse numerically, and >= 4 clamp to -O3.
+        assert_eq!(
+            Optimization::from_flag("00").unwrap(),
+            Optimization::from_flag("0").unwrap()
+        );
+        assert_eq!(
+            Optimization::from_flag("02").unwrap(),
+            Optimization::from_flag("2").unwrap()
+        );
         assert_eq!(
             Optimization::from_flag("4").unwrap(),
             Optimization::from_flag("3").unwrap()

@@ -1045,11 +1045,15 @@ impl StepError {
 /// never leave a directory in `TMPDIR` on SIGPIPE or early exit.
 struct LazyScratch {
     dir: Option<plib::tmp::TempDir>,
+    tracked_files: Vec<plib::tmp::SignalUnlinkGuard>,
 }
 
 impl LazyScratch {
     fn new() -> Self {
-        Self { dir: None }
+        Self {
+            dir: None,
+            tracked_files: Vec::new(),
+        }
     }
 
     fn path(&mut self) -> Result<&Path, StepError> {
@@ -1067,6 +1071,13 @@ impl LazyScratch {
             self.dir = Some(td);
         }
         Ok(self.dir.as_ref().unwrap().path())
+    }
+
+    /// Track a scratch file created inside this directory so POSIX
+    /// async-signal-safe `unlink(2)` cleans it before `rmdir(2)` on macOS/BSD.
+    fn track_file(&mut self, path: &str) {
+        self.tracked_files
+            .push(plib::tmp::SignalUnlinkGuard::new(Path::new(path)));
     }
 }
 
@@ -1661,6 +1672,7 @@ fn process_file(
     // per-run scratch directory, so the name only has to be unique within this
     // process — several operands are compiled in one run now.
     let temp_asm = scratch_path(scratch, operand_id, stem, "s");
+    let _asm_guard = plib::tmp::SignalUnlinkGuard::new(Path::new(&temp_asm));
     {
         let mut file = File::create(&temp_asm).map_err(|e| {
             StepError::Attributed(format!("{temp_asm}: {}", plib::diag::io_error_text(&e)))
@@ -1876,6 +1888,9 @@ fn link_objects(
     }
 
     if target.os == Os::MacOS {
+        if let Some(ref sdk) = args.sysroot {
+            link_cmd.args(["-isysroot", sdk]);
+        }
         for flag in &args.mflags {
             if flag.starts_with("-mmacosx-version-min=") {
                 link_cmd.arg(flag);
@@ -2774,7 +2789,7 @@ fn preprocess_args_from(raw_args: Vec<String>) -> Result<Vec<String>, String> {
             i += 2;
         } else if matches!(
             arg.as_str(),
-            "-framework" | "-F" | "-undefined" | "-install_name" | "-T" | "-u" | "-e"
+            "-F" | "-undefined" | "-install_name" | "-T" | "-u" | "-e"
         ) {
             // Apple and GNU 2-word linker flags forwarded to the host driver.
             result.push(format!("--c17-linker-flag={arg}"));
@@ -3809,15 +3824,16 @@ fn assemble_operand(
 
     // .S files need preprocessing, .s files do not.
     let needs_cpp = args.lang_of(path) == Lang::AsmCpp;
-    let asm_to_assemble = if needs_cpp {
+    let (asm_to_assemble, _asm_guard) = if needs_cpp {
         let temp_s = scratch_path(scratch, operand_id, stem, "s");
+        let guard = Some(plib::tmp::SignalUnlinkGuard::new(Path::new(&temp_s)));
         let preprocessed = preprocess_asm(path, args, target)?;
         std::fs::write(&temp_s, &preprocessed).map_err(|e| {
             StepError::Attributed(format!("{temp_s}: {}", plib::diag::io_error_text(&e)))
         })?;
-        temp_s
+        (temp_s, guard)
     } else {
-        path.to_string()
+        (path.to_string(), None)
     };
 
     let status =
@@ -4601,7 +4617,10 @@ fn compile_main() -> Result<(), Box<dyn std::error::Error>> {
                     .and_then(|dir| assemble_operand(&op.path, &args, &target, dir, idx));
                 diag::finish_unit();
                 match result {
-                    Ok(Some(obj)) => operand_objects[idx] = Some(obj),
+                    Ok(Some(obj)) => {
+                        scratch.track_file(&obj);
+                        operand_objects[idx] = Some(obj);
+                    }
                     Ok(None) => {}
                     Err(e) => {
                         e.report(&op.path);
@@ -4646,6 +4665,7 @@ fn compile_main() -> Result<(), Box<dyn std::error::Error>> {
                     }
                     Ok(Compiled::Object { path, temporary }) => {
                         if temporary {
+                            scratch.track_file(&path);
                             operand_objects[idx] = Some(path);
                         }
                     }

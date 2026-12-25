@@ -248,7 +248,7 @@ fn sections_no_reloc_const_stays_in_rodata() {
         "no_reloc_in_rodata",
         r#"
             static const int table[] = { 1, 2, 3, 4 };
-            int main(void) { return table[3]; }
+            int pick(int i) { return table[i]; }
         "#,
     );
     assert!(

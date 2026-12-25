@@ -319,18 +319,13 @@ impl<I: LirInst + EmitAsm> CodeGenBase<I> {
         if recorded_here {
             let label = format!(".LPFE{}", self.patchable_entries);
             self.patchable_entries += 1;
-            let word = match self.target.arch {
-                crate::target::Arch::X86_64 => ".quad",
-                crate::target::Arch::Aarch64 => ".8byte",
-            };
-            directives.push(Directive::Verbatim(format!(
-                "\t.section\t__patchable_function_entries,\"awo\",@progbits,{label}\n\
-                 \t.p2align 3\n\t{word}\t{label}"
-            )));
+            directives.push(Directive::PatchableEntryRecord {
+                label: label.clone(),
+            });
             directives.push(self.function_section(func).unwrap_or(Directive::Text));
             directives.push(Directive::local_label(label));
         }
-        directives.extend((0..nops).map(|_| Directive::Raw("nop".to_string())));
+        directives.extend((0..nops).map(|_| Directive::Nop));
         directives
     }
 

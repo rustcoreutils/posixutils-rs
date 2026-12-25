@@ -1129,6 +1129,270 @@ impl crate::arch::lir::LirInst for Aarch64Inst {
     }
 }
 
+impl Aarch64Inst {
+    /// If this instruction is a range-limited conditional branch (`b.cond` or
+    /// `cbnz`) subject to branch relaxation, return its target label.
+    ///
+    /// Exhaustive over all `Aarch64Inst` variants so any new PC-relative
+    /// conditional branch cannot silently bypass range relaxation.
+    pub fn cond_branch_target(&self) -> Option<&Label> {
+        match self {
+            Aarch64Inst::BCond { target, .. } | Aarch64Inst::Cbnz { target, .. } => Some(target),
+            Aarch64Inst::Mov { .. }
+            | Aarch64Inst::Ldr { .. }
+            | Aarch64Inst::Ldrs { .. }
+            | Aarch64Inst::Str { .. }
+            | Aarch64Inst::Ldp { .. }
+            | Aarch64Inst::Stp { .. }
+            | Aarch64Inst::Adrp { .. }
+            | Aarch64Inst::AdrpGotPage { .. }
+            | Aarch64Inst::AddSymOffset { .. }
+            | Aarch64Inst::LdrSymOffset { .. }
+            | Aarch64Inst::LdrSymGotPageOff { .. }
+            | Aarch64Inst::Mrs { .. }
+            | Aarch64Inst::AddTprelHi12 { .. }
+            | Aarch64Inst::AddTprelLo12Nc { .. }
+            | Aarch64Inst::AdrpTlsdesc { .. }
+            | Aarch64Inst::LdrTlsdescLo12 { .. }
+            | Aarch64Inst::AddTlsdescLo12 { .. }
+            | Aarch64Inst::TlsdescCall { .. }
+            | Aarch64Inst::Blr { .. }
+            | Aarch64Inst::AdrpGottprel { .. }
+            | Aarch64Inst::LdrGottprelLo12 { .. }
+            | Aarch64Inst::AdrpTlvpPage { .. }
+            | Aarch64Inst::LdrTlvpPageOff { .. }
+            | Aarch64Inst::Add { .. }
+            | Aarch64Inst::Sub { .. }
+            | Aarch64Inst::Mul { .. }
+            | Aarch64Inst::Sdiv { .. }
+            | Aarch64Inst::Udiv { .. }
+            | Aarch64Inst::Msub { .. }
+            | Aarch64Inst::Neg { .. }
+            | Aarch64Inst::And { .. }
+            | Aarch64Inst::Orr { .. }
+            | Aarch64Inst::Eor { .. }
+            | Aarch64Inst::Mvn { .. }
+            | Aarch64Inst::Lsl { .. }
+            | Aarch64Inst::Lsr { .. }
+            | Aarch64Inst::Asr { .. }
+            | Aarch64Inst::Rev { .. }
+            | Aarch64Inst::Rev16 { .. }
+            | Aarch64Inst::Rbit { .. }
+            | Aarch64Inst::Clz { .. }
+            | Aarch64Inst::Cmp { .. }
+            | Aarch64Inst::Cset { .. }
+            | Aarch64Inst::Csel { .. }
+            | Aarch64Inst::Sxtb { .. }
+            | Aarch64Inst::Sxth { .. }
+            | Aarch64Inst::Sxtw { .. }
+            | Aarch64Inst::Uxtb { .. }
+            | Aarch64Inst::Uxth { .. }
+            | Aarch64Inst::B { .. }
+            | Aarch64Inst::BrReg { .. }
+            | Aarch64Inst::BCondFar { .. }
+            | Aarch64Inst::CbnzFar { .. }
+            | Aarch64Inst::Bl { .. }
+            | Aarch64Inst::Ret
+            | Aarch64Inst::Hint(_)
+            | Aarch64Inst::Brk { .. }
+            | Aarch64Inst::FmovReg { .. }
+            | Aarch64Inst::FmovFromGp { .. }
+            | Aarch64Inst::InsGpToVecD { .. }
+            | Aarch64Inst::UmovVecDToGp { .. }
+            | Aarch64Inst::FmovToGp { .. }
+            | Aarch64Inst::LdrFp { .. }
+            | Aarch64Inst::LdrFpSymOffset { .. }
+            | Aarch64Inst::StrFp { .. }
+            | Aarch64Inst::StpFp { .. }
+            | Aarch64Inst::LdpFp { .. }
+            | Aarch64Inst::Fadd { .. }
+            | Aarch64Inst::Fsub { .. }
+            | Aarch64Inst::Fmul { .. }
+            | Aarch64Inst::Fdiv { .. }
+            | Aarch64Inst::Fminnm { .. }
+            | Aarch64Inst::Fmaxnm { .. }
+            | Aarch64Inst::Fmadd { .. }
+            | Aarch64Inst::Fneg { .. }
+            | Aarch64Inst::Fabs { .. }
+            | Aarch64Inst::Fsqrt { .. }
+            | Aarch64Inst::Frint { .. }
+            | Aarch64Inst::Fcmp { .. }
+            | Aarch64Inst::FcmpZero { .. }
+            | Aarch64Inst::Scvtf { .. }
+            | Aarch64Inst::Ucvtf { .. }
+            | Aarch64Inst::Fcvtzs { .. }
+            | Aarch64Inst::Fcvtas { .. }
+            | Aarch64Inst::Fcvtzu { .. }
+            | Aarch64Inst::Fcvt { .. }
+            | Aarch64Inst::Neon { .. }
+            | Aarch64Inst::NeonTbl { .. }
+            | Aarch64Inst::NeonDupGp { .. }
+            | Aarch64Inst::NeonDupLane { .. }
+            | Aarch64Inst::Cnt { .. }
+            | Aarch64Inst::Addv { .. }
+            | Aarch64Inst::Ldar { .. }
+            | Aarch64Inst::Stlr { .. }
+            | Aarch64Inst::Ldxr { .. }
+            | Aarch64Inst::Stxr { .. }
+            | Aarch64Inst::Dmb { .. }
+            | Aarch64Inst::Adds { .. }
+            | Aarch64Inst::Adc { .. }
+            | Aarch64Inst::Subs { .. }
+            | Aarch64Inst::Sbc { .. }
+            | Aarch64Inst::Umulh { .. }
+            | Aarch64Inst::Directive(_) => None,
+        }
+    }
+
+    /// Exact byte length of this instruction in the text section, without
+    /// formatting it to assembly text. Only raw inline-asm directives return
+    /// [`crate::arch::lir::EncodedLen::AsmText`].
+    pub fn encoded_len(&self, target: &Target) -> crate::arch::lir::EncodedLen<'_> {
+        use crate::arch::lir::EncodedLen;
+        match self {
+            Aarch64Inst::Directive(dir) => dir.encoded_len(target),
+            // `.tlsdesccall sym` is an assembler relocation hint (0 bytes).
+            Aarch64Inst::TlsdescCall { .. } => EncodedLen::Exact(0),
+            // Far conditional branches emit two instructions (`b.<inv> .+8; b L`).
+            Aarch64Inst::BCondFar { .. } | Aarch64Inst::CbnzFar { .. } => EncodedLen::Exact(8),
+            // Immediate `Mov` expands to 1..=4 `movz`/`movk` instructions.
+            Aarch64Inst::Mov {
+                size,
+                src: GpOperand::Imm(v),
+                ..
+            } => EncodedLen::Exact(4 * Self::mov_imm_insn_count(size.bits(), *v as u64)),
+            // Every other typed AArch64 instruction is a single 4-byte word.
+            Aarch64Inst::Mov { .. }
+            | Aarch64Inst::Ldr { .. }
+            | Aarch64Inst::Ldrs { .. }
+            | Aarch64Inst::Str { .. }
+            | Aarch64Inst::Ldp { .. }
+            | Aarch64Inst::Stp { .. }
+            | Aarch64Inst::Adrp { .. }
+            | Aarch64Inst::AdrpGotPage { .. }
+            | Aarch64Inst::AddSymOffset { .. }
+            | Aarch64Inst::LdrSymOffset { .. }
+            | Aarch64Inst::LdrSymGotPageOff { .. }
+            | Aarch64Inst::Mrs { .. }
+            | Aarch64Inst::AddTprelHi12 { .. }
+            | Aarch64Inst::AddTprelLo12Nc { .. }
+            | Aarch64Inst::AdrpTlsdesc { .. }
+            | Aarch64Inst::LdrTlsdescLo12 { .. }
+            | Aarch64Inst::AddTlsdescLo12 { .. }
+            | Aarch64Inst::Blr { .. }
+            | Aarch64Inst::AdrpGottprel { .. }
+            | Aarch64Inst::LdrGottprelLo12 { .. }
+            | Aarch64Inst::AdrpTlvpPage { .. }
+            | Aarch64Inst::LdrTlvpPageOff { .. }
+            | Aarch64Inst::Add { .. }
+            | Aarch64Inst::Sub { .. }
+            | Aarch64Inst::Mul { .. }
+            | Aarch64Inst::Sdiv { .. }
+            | Aarch64Inst::Udiv { .. }
+            | Aarch64Inst::Msub { .. }
+            | Aarch64Inst::Neg { .. }
+            | Aarch64Inst::And { .. }
+            | Aarch64Inst::Orr { .. }
+            | Aarch64Inst::Eor { .. }
+            | Aarch64Inst::Mvn { .. }
+            | Aarch64Inst::Lsl { .. }
+            | Aarch64Inst::Lsr { .. }
+            | Aarch64Inst::Asr { .. }
+            | Aarch64Inst::Rev { .. }
+            | Aarch64Inst::Rev16 { .. }
+            | Aarch64Inst::Rbit { .. }
+            | Aarch64Inst::Clz { .. }
+            | Aarch64Inst::Cmp { .. }
+            | Aarch64Inst::Cset { .. }
+            | Aarch64Inst::Csel { .. }
+            | Aarch64Inst::Sxtb { .. }
+            | Aarch64Inst::Sxth { .. }
+            | Aarch64Inst::Sxtw { .. }
+            | Aarch64Inst::Uxtb { .. }
+            | Aarch64Inst::Uxth { .. }
+            | Aarch64Inst::B { .. }
+            | Aarch64Inst::BrReg { .. }
+            | Aarch64Inst::BCond { .. }
+            | Aarch64Inst::Cbnz { .. }
+            | Aarch64Inst::Bl { .. }
+            | Aarch64Inst::Ret
+            | Aarch64Inst::Hint(_)
+            | Aarch64Inst::Brk { .. }
+            | Aarch64Inst::FmovReg { .. }
+            | Aarch64Inst::FmovFromGp { .. }
+            | Aarch64Inst::InsGpToVecD { .. }
+            | Aarch64Inst::UmovVecDToGp { .. }
+            | Aarch64Inst::FmovToGp { .. }
+            | Aarch64Inst::LdrFp { .. }
+            | Aarch64Inst::LdrFpSymOffset { .. }
+            | Aarch64Inst::StrFp { .. }
+            | Aarch64Inst::StpFp { .. }
+            | Aarch64Inst::LdpFp { .. }
+            | Aarch64Inst::Fadd { .. }
+            | Aarch64Inst::Fsub { .. }
+            | Aarch64Inst::Fmul { .. }
+            | Aarch64Inst::Fdiv { .. }
+            | Aarch64Inst::Fminnm { .. }
+            | Aarch64Inst::Fmaxnm { .. }
+            | Aarch64Inst::Fmadd { .. }
+            | Aarch64Inst::Fneg { .. }
+            | Aarch64Inst::Fabs { .. }
+            | Aarch64Inst::Fsqrt { .. }
+            | Aarch64Inst::Frint { .. }
+            | Aarch64Inst::Fcmp { .. }
+            | Aarch64Inst::FcmpZero { .. }
+            | Aarch64Inst::Scvtf { .. }
+            | Aarch64Inst::Ucvtf { .. }
+            | Aarch64Inst::Fcvtzs { .. }
+            | Aarch64Inst::Fcvtas { .. }
+            | Aarch64Inst::Fcvtzu { .. }
+            | Aarch64Inst::Fcvt { .. }
+            | Aarch64Inst::Neon { .. }
+            | Aarch64Inst::NeonTbl { .. }
+            | Aarch64Inst::NeonDupGp { .. }
+            | Aarch64Inst::NeonDupLane { .. }
+            | Aarch64Inst::Cnt { .. }
+            | Aarch64Inst::Addv { .. }
+            | Aarch64Inst::Ldar { .. }
+            | Aarch64Inst::Stlr { .. }
+            | Aarch64Inst::Ldxr { .. }
+            | Aarch64Inst::Stxr { .. }
+            | Aarch64Inst::Dmb { .. }
+            | Aarch64Inst::Adds { .. }
+            | Aarch64Inst::Adc { .. }
+            | Aarch64Inst::Subs { .. }
+            | Aarch64Inst::Sbc { .. }
+            | Aarch64Inst::Umulh { .. } => EncodedLen::Exact(4),
+        }
+    }
+
+    /// Number of 4-byte instructions [`Self::emit_mov_imm`] emits for `(sz, v)`.
+    fn mov_imm_insn_count(sz: u32, v: u64) -> u32 {
+        if v == 0 {
+            return 1;
+        }
+        if sz == 32 {
+            let v32 = v as u32;
+            let lo = v32 & 0xFFFF;
+            let hi = (v32 >> 16) & 0xFFFF;
+            if hi == 0 || lo == 0 {
+                1
+            } else {
+                2
+            }
+        } else {
+            let parts = [
+                (v & 0xFFFF) as u16,
+                ((v >> 16) & 0xFFFF) as u16,
+                ((v >> 32) & 0xFFFF) as u16,
+                ((v >> 48) & 0xFFFF) as u16,
+            ];
+            let nz = parts.iter().filter(|&&p| p != 0).count() as u32;
+            nz.max(1)
+        }
+    }
+}
+
 // EmitAsm Implementation
 
 impl EmitAsm for Aarch64Inst {

@@ -1310,9 +1310,30 @@ pub enum Directive {
     /// what the output says.
     FeatureNote(u32),
 
+    /// A single architecture `nop` instruction (used by
+    /// `-fpatchable-function-entry=`).
+    Nop,
+
+    /// One `__patchable_function_entries` table entry pointing at `label`
+    /// (ELF only; immediately followed by restoring the function's section).
+    PatchableEntryRecord { label: String },
+
     /// A file-scope asm's text, written exactly as the source gave it and
     /// ended with a newline, as gcc writes it.
     Verbatim(String),
+}
+
+/// Encoded byte length of a [`Directive`] (or an instruction delegating to it)
+/// within the active text section, used by AArch64 branch relaxation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EncodedLen<'a> {
+    /// Exact (or safe upper-bound) byte length in the active section.
+    Exact(u32),
+    /// Unstructured assembler text (user inline asm) that must be sized by the
+    /// asm-text estimator.
+    AsmText(&'a str),
+    /// Size cannot be bounded (e.g. > `u32::MAX` bytes).
+    Unsizable,
 }
 
 /// Emit the section directive for an `.init_array` / `.fini_array` entry.
@@ -1978,9 +1999,113 @@ impl EmitAsm for Directive {
                 let _ = writeln!(out, "    {align}");
                 let _ = writeln!(out, "4:");
             }
+            Directive::Nop => {
+                let _ = writeln!(out, "    nop");
+            }
+            Directive::PatchableEntryRecord { label } => {
+                let word = match target.arch {
+                    Arch::X86_64 => ".quad",
+                    Arch::Aarch64 => ".8byte",
+                };
+                let _ = writeln!(
+                    out,
+                    "\t.section\t__patchable_function_entries,\"awo\",@progbits,{label}\n\
+                     \t.p2align 3\n\t{word}\t{label}"
+                );
+            }
             Directive::Verbatim(text) => {
                 let _ = writeln!(out, "{}", text);
             }
+        }
+    }
+}
+
+impl Directive {
+    /// Byte length (or upper bound) this directive contributes to the active
+    /// section, without formatting it to text.
+    pub fn encoded_len(&self, target: &Target) -> EncodedLen<'_> {
+        match self {
+            Directive::Nop => EncodedLen::Exact(match target.arch {
+                Arch::Aarch64 => 4,
+                Arch::X86_64 => 1,
+            }),
+            Directive::Byte(_) => EncodedLen::Exact(1),
+            Directive::Short(_) | Directive::TwoBytes(_) => EncodedLen::Exact(2),
+            Directive::Long(_) | Directive::LongSym(_) => EncodedLen::Exact(4),
+            Directive::Quad(_) | Directive::QuadSym(_) | Directive::QuadSymOffset(_, _) => {
+                EncodedLen::Exact(8)
+            }
+            Directive::SymDifference { size, .. } => EncodedLen::Exact(size.bits() / 8),
+            Directive::Zero(sz) => match u32::try_from(sz.get()) {
+                Ok(n) => EncodedLen::Exact(n),
+                Err(_) => EncodedLen::Unsizable,
+            },
+            Directive::Ascii(s) => match u32::try_from(s.len()) {
+                Ok(n) => EncodedLen::Exact(n),
+                Err(_) => EncodedLen::Unsizable,
+            },
+            Directive::Asciz(s) => match u32::try_from(s.len().saturating_add(1)) {
+                Ok(n) => EncodedLen::Exact(n),
+                Err(_) => EncodedLen::Unsizable,
+            },
+            Directive::Align(log) => EncodedLen::Exact((1u32 << (*log).min(30)) - 1),
+            Directive::AlignMax { log, max_skip } => {
+                EncodedLen::Exact(((1u32 << (*log).min(30)) - 1).min(*max_skip))
+            }
+            Directive::Uleb128(_) | Directive::Uleb128Diff { .. } | Directive::Sleb128(_) => {
+                EncodedLen::Exact(10)
+            }
+            Directive::Raw(text) | Directive::Verbatim(text) => EncodedLen::AsmText(text),
+            Directive::BlockLabel(_)
+            | Directive::GlobalLabel(_)
+            | Directive::Text
+            | Directive::Data
+            | Directive::Rodata
+            | Directive::DataRelRo
+            | Directive::NamedSection { .. }
+            | Directive::Weak(_, _)
+            | Directive::Visibility(_, _)
+            | Directive::Tdata
+            | Directive::Tbss
+            | Directive::ThreadVars
+            | Directive::ThreadZerofill { .. }
+            | Directive::InitArray(_)
+            | Directive::FiniArray(_)
+            | Directive::GccExceptTable
+            | Directive::ComdatData(_)
+            | Directive::Global(_)
+            | Directive::SymbolAlias { .. }
+            | Directive::Type { .. }
+            | Directive::VariantPcs(_)
+            | Directive::Size { .. }
+            | Directive::BssLocal { .. }
+            | Directive::BssGlobal { .. }
+            | Directive::Comm { .. }
+            | Directive::CfiStartProc
+            | Directive::CfiEndProc
+            | Directive::SizeToHere { .. }
+            | Directive::CfiDefCfa { .. }
+            | Directive::CfiDefCfaOffset(_)
+            | Directive::CfiOffset { .. }
+            | Directive::CfiDefCfaRegister(_)
+            | Directive::CfiRestore(_)
+            | Directive::CfiRememberState
+            | Directive::CfiRestoreState
+            | Directive::CfiWindowSave
+            | Directive::CfiBKeyFrame
+            | Directive::CfiPersonality { .. }
+            | Directive::CfiLsda { .. }
+            | Directive::CfiGnuArgsSize(_)
+            | Directive::File { .. }
+            | Directive::Loc { .. }
+            | Directive::DebugInfo
+            | Directive::DebugAbbrev
+            | Directive::DebugLine
+            | Directive::Comment(_)
+            | Directive::Blank
+            | Directive::UnitEnd
+            | Directive::FeatureNote(_)
+            | Directive::PatchableEntryRecord { .. } => EncodedLen::Exact(0),
         }
     }
 }

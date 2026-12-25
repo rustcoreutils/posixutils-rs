@@ -721,6 +721,24 @@ fn codegen_kernel_zero_call_used_regs_counts_implicit_defs() {
     );
 }
 
+/// `-fpatchable-function-entry=2` on AArch64 must not force in-range
+/// conditional branches into far `b.<inv> .+8; b L` pairs (BECORE-8).
+#[test]
+fn codegen_kernel_aarch64_patchable_entry_keeps_near_branches() {
+    let src = "int f(int x) { if (x > 0) return x + 1; return x - 1; }\n";
+    let asm = asm_for_with(
+        "patchable_near_branch",
+        AARCH64_LINUX,
+        src,
+        &["-O1", "-fpatchable-function-entry=2"],
+    );
+    let body = body_of(&asm, "f");
+    assert!(
+        !body.contains(".+8"),
+        "patchable-function-entry should not force far branch relaxation:\n{body}"
+    );
+}
+
 /// `patchable_function_entry(N[, M])` is one function's
 /// `-fpatchable-function-entry=N,M`, over the option or without it, as in
 /// gcc 13: `(0)` takes the function out, an `M` above `N` is 0 after

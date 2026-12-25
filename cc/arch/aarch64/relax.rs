@@ -11,7 +11,7 @@
 //
 
 use super::lir::Aarch64Inst;
-use crate::arch::lir::{Directive, EmitAsm, Label};
+use crate::arch::lir::{Directive, EncodedLen, Label};
 use crate::target::Target;
 use std::collections::HashMap;
 
@@ -22,16 +22,18 @@ const COND_BRANCH_MAX: i64 = (1 << 20) - 4;
 /// Rewrite, in place, every `BCond`/`Cbnz` in one function's LIR whose target
 /// label is out of range into its `BCondFar`/`CbnzFar` form.
 ///
-/// Offsets come from printing each instruction and measuring the text
-/// ([`CodeSize`]), so they cannot drift from what the printer emits. Relaxing
-/// only lengthens code, so the pass repeats until nothing more moves out of
-/// range. Rewriting in place, never inserting, keeps every index into the
-/// LIR buffer valid -- `-fverbose-asm` comments are keyed by index.
+/// Offsets come directly from [`Aarch64Inst::encoded_len`], falling back to
+/// [`CodeSize`] text sizing only for user inline-asm directives. Relaxing only
+/// lengthens code, so the pass repeats until nothing more moves out of range.
+/// Rewriting in place, never inserting, keeps every index into the LIR buffer
+/// valid -- `-fverbose-asm` comments are keyed by index.
 ///
-/// A function whose text cannot be sized -- inline assembly that switches
-/// section or defines a macro -- has every conditional branch relaxed: an
-/// unknown distance has to be treated as out of range. An unconditional `b`
-/// reaches +-128 MiB and is not relaxed.
+/// A function whose inline assembly cannot be sized -- an unbalanced section
+/// switch, a macro, or an unknown directive -- has every conditional branch
+/// relaxed: an unknown distance has to be treated as out of range. Balanced
+/// `.pushsection` / `.popsection` blocks (such as `__ex_table`) emit into
+/// another section and contribute 0 bytes to the active text section. An
+/// unconditional `b` reaches +-128 MiB and is not relaxed.
 pub(super) fn relax_branches(insts: &mut [Aarch64Inst], target: &Target) {
     let Some(mut sizes) = measure(insts, target) else {
         for inst in insts.iter_mut() {
@@ -52,113 +54,8 @@ pub(super) fn relax_branches(insts: &mut [Aarch64Inst], target: &Target) {
         }
         let mut changed = false;
         for (i, inst) in insts.iter_mut().enumerate() {
-            // Exhaustive match so any new PC-relative/conditional branch
-            // variant cannot silently bypass range relaxation (A64-6).
-            let label = match inst {
-                Aarch64Inst::BCond { target, .. } | Aarch64Inst::Cbnz { target, .. } => target,
-                Aarch64Inst::Mov { .. }
-                | Aarch64Inst::Ldr { .. }
-                | Aarch64Inst::Ldrs { .. }
-                | Aarch64Inst::Str { .. }
-                | Aarch64Inst::Ldp { .. }
-                | Aarch64Inst::Stp { .. }
-                | Aarch64Inst::Adrp { .. }
-                | Aarch64Inst::AdrpGotPage { .. }
-                | Aarch64Inst::AddSymOffset { .. }
-                | Aarch64Inst::LdrSymOffset { .. }
-                | Aarch64Inst::LdrSymGotPageOff { .. }
-                | Aarch64Inst::Mrs { .. }
-                | Aarch64Inst::AddTprelHi12 { .. }
-                | Aarch64Inst::AddTprelLo12Nc { .. }
-                | Aarch64Inst::AdrpTlsdesc { .. }
-                | Aarch64Inst::LdrTlsdescLo12 { .. }
-                | Aarch64Inst::AddTlsdescLo12 { .. }
-                | Aarch64Inst::TlsdescCall { .. }
-                | Aarch64Inst::Blr { .. }
-                | Aarch64Inst::AdrpGottprel { .. }
-                | Aarch64Inst::LdrGottprelLo12 { .. }
-                | Aarch64Inst::AdrpTlvpPage { .. }
-                | Aarch64Inst::LdrTlvpPageOff { .. }
-                | Aarch64Inst::Add { .. }
-                | Aarch64Inst::Sub { .. }
-                | Aarch64Inst::Mul { .. }
-                | Aarch64Inst::Sdiv { .. }
-                | Aarch64Inst::Udiv { .. }
-                | Aarch64Inst::Msub { .. }
-                | Aarch64Inst::Neg { .. }
-                | Aarch64Inst::And { .. }
-                | Aarch64Inst::Orr { .. }
-                | Aarch64Inst::Eor { .. }
-                | Aarch64Inst::Mvn { .. }
-                | Aarch64Inst::Lsl { .. }
-                | Aarch64Inst::Lsr { .. }
-                | Aarch64Inst::Asr { .. }
-                | Aarch64Inst::Rev { .. }
-                | Aarch64Inst::Rev16 { .. }
-                | Aarch64Inst::Rbit { .. }
-                | Aarch64Inst::Clz { .. }
-                | Aarch64Inst::Cmp { .. }
-                | Aarch64Inst::Cset { .. }
-                | Aarch64Inst::Csel { .. }
-                | Aarch64Inst::Sxtb { .. }
-                | Aarch64Inst::Sxth { .. }
-                | Aarch64Inst::Sxtw { .. }
-                | Aarch64Inst::Uxtb { .. }
-                | Aarch64Inst::Uxth { .. }
-                | Aarch64Inst::B { .. }
-                | Aarch64Inst::BrReg { .. }
-                | Aarch64Inst::BCondFar { .. }
-                | Aarch64Inst::CbnzFar { .. }
-                | Aarch64Inst::Bl { .. }
-                | Aarch64Inst::Ret
-                | Aarch64Inst::Hint(_)
-                | Aarch64Inst::Brk { .. }
-                | Aarch64Inst::FmovReg { .. }
-                | Aarch64Inst::FmovFromGp { .. }
-                | Aarch64Inst::InsGpToVecD { .. }
-                | Aarch64Inst::UmovVecDToGp { .. }
-                | Aarch64Inst::FmovToGp { .. }
-                | Aarch64Inst::LdrFp { .. }
-                | Aarch64Inst::LdrFpSymOffset { .. }
-                | Aarch64Inst::StrFp { .. }
-                | Aarch64Inst::StpFp { .. }
-                | Aarch64Inst::LdpFp { .. }
-                | Aarch64Inst::Fadd { .. }
-                | Aarch64Inst::Fsub { .. }
-                | Aarch64Inst::Fmul { .. }
-                | Aarch64Inst::Fdiv { .. }
-                | Aarch64Inst::Fminnm { .. }
-                | Aarch64Inst::Fmaxnm { .. }
-                | Aarch64Inst::Fmadd { .. }
-                | Aarch64Inst::Fneg { .. }
-                | Aarch64Inst::Fabs { .. }
-                | Aarch64Inst::Fsqrt { .. }
-                | Aarch64Inst::Frint { .. }
-                | Aarch64Inst::Fcmp { .. }
-                | Aarch64Inst::FcmpZero { .. }
-                | Aarch64Inst::Scvtf { .. }
-                | Aarch64Inst::Ucvtf { .. }
-                | Aarch64Inst::Fcvtzs { .. }
-                | Aarch64Inst::Fcvtas { .. }
-                | Aarch64Inst::Fcvtzu { .. }
-                | Aarch64Inst::Fcvt { .. }
-                | Aarch64Inst::Neon { .. }
-                | Aarch64Inst::NeonTbl { .. }
-                | Aarch64Inst::NeonDupGp { .. }
-                | Aarch64Inst::NeonDupLane { .. }
-                | Aarch64Inst::Cnt { .. }
-                | Aarch64Inst::Addv { .. }
-                | Aarch64Inst::Ldar { .. }
-                | Aarch64Inst::Stlr { .. }
-                | Aarch64Inst::Ldxr { .. }
-                | Aarch64Inst::Stxr { .. }
-                | Aarch64Inst::Dmb { .. }
-                | Aarch64Inst::Adds { .. }
-                | Aarch64Inst::Adc { .. }
-                | Aarch64Inst::Subs { .. }
-                | Aarch64Inst::Sbc { .. }
-                | Aarch64Inst::Umulh { .. }
-                | Aarch64Inst::Directive(_) => continue,
+            let Some(label) = inst.cond_branch_target() else {
+                continue;
             };
             // A label this function does not define is out of reach of any
             // measurement, so it is out of range.
@@ -194,49 +91,136 @@ fn relax_one(inst: &mut Aarch64Inst) {
     *inst = far;
 }
 
-/// Each instruction's size in bytes, or `None` if some text cannot be sized.
+/// Each instruction's size in bytes, or `None` if some inline-asm text cannot
+/// be sized.
 fn measure(insts: &[Aarch64Inst], target: &Target) -> Option<Vec<u32>> {
     let mut size = CodeSize::default();
-    let mut text = String::new();
     let mut sizes = Vec::with_capacity(insts.len());
     for inst in insts {
-        text.clear();
-        inst.emit(target, &mut text);
-        sizes.push(size.of(&text)?);
+        let len = match inst.encoded_len(target) {
+            EncodedLen::Exact(n) => {
+                // Typed instructions emitted inside an unclosed inline-asm
+                // `.pushsection` or `.rept` cannot happen in valid C, but if
+                // raw asm left either open, treat as unsizable.
+                if size.pushsection_depth > 0 || !size.rept.is_empty() {
+                    return None;
+                }
+                n
+            }
+            EncodedLen::AsmText(text) => size.of(text)?,
+            EncodedLen::Unsizable => return None,
+        };
+        sizes.push(len);
     }
-    // An unterminated `.rept` repeats code nothing here has counted.
-    size.rept.is_empty().then_some(sizes)
+    // An unterminated `.rept` or `.pushsection` leaves section sizes unknown.
+    (size.rept.is_empty() && size.pushsection_depth == 0).then_some(sizes)
 }
 
-/// Bytes of machine code in assembler text, counted the way the assembler
+/// Bytes of machine code in raw inline-asm text, counted the way the assembler
 /// lays it out: four per instruction, a data directive's own size, the
 /// worst-case padding of an alignment. An overestimate is safe -- it can only
 /// relax a branch that did not need it -- so padding is counted at its
 /// maximum and a `;`-separated line counts every statement.
 ///
 /// State carries across calls because inline assembly arrives one line per
-/// LIR entry, so a `.rept` and its `.endr` are different instructions.
+/// LIR entry, so a `.rept`/`.endr` or `.pushsection`/`.popsection` pair may
+/// span multiple directives.
 #[derive(Default)]
 struct CodeSize {
     /// Enclosing `.rept` counts, innermost last, with the bytes counted inside.
     rept: Vec<(u64, u64)>,
+    /// Nesting depth of `.pushsection` .. `.popsection`. While > 0, statements
+    /// emit into another section and add 0 bytes to the active text section.
+    pushsection_depth: usize,
+}
+
+/// Strip a `//` line comment outside double-quoted string literals.
+fn strip_line_comment(line: &str) -> &str {
+    let bytes = line.as_bytes();
+    let mut in_quote = false;
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_quote {
+            if b == b'\\' && i + 1 < bytes.len() {
+                i += 2;
+                continue;
+            }
+            if b == b'"' {
+                in_quote = false;
+            }
+        } else if b == b'"' {
+            in_quote = true;
+        } else if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+            return &line[..i];
+        }
+        i += 1;
+    }
+    line
+}
+
+/// Split `line` on `;` statement separators outside double-quoted string literals.
+fn split_statements(line: &str) -> Vec<&str> {
+    let bytes = line.as_bytes();
+    let mut out = Vec::new();
+    let mut start = 0;
+    let mut in_quote = false;
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_quote {
+            if b == b'\\' && i + 1 < bytes.len() {
+                i += 2;
+                continue;
+            }
+            if b == b'"' {
+                in_quote = false;
+            }
+        } else if b == b'"' {
+            in_quote = true;
+        } else if b == b';' {
+            out.push(&line[start..i]);
+            start = i + 1;
+        }
+        i += 1;
+    }
+    out.push(&line[start..]);
+    out
 }
 
 impl CodeSize {
     fn of(&mut self, text: &str) -> Option<u32> {
         let mut outer = 0u64;
         for line in text.lines() {
-            let line = line.split("//").next().unwrap_or("");
-            for stmt in line.split(';') {
+            let line = strip_line_comment(line);
+            for stmt in split_statements(line) {
                 let bytes = match self.statement(stmt)? {
-                    Stmt::Bytes(n) => n,
+                    Stmt::Bytes(n) => {
+                        if self.pushsection_depth > 0 {
+                            0
+                        } else {
+                            n
+                        }
+                    }
+                    Stmt::PushSection => {
+                        self.pushsection_depth += 1;
+                        continue;
+                    }
+                    Stmt::PopSection => {
+                        self.pushsection_depth = self.pushsection_depth.checked_sub(1)?;
+                        continue;
+                    }
                     Stmt::ReptStart(n) => {
                         self.rept.push((n, 0));
                         continue;
                     }
                     Stmt::ReptEnd => {
                         let (count, inner) = self.rept.pop()?;
-                        count.checked_mul(inner)?
+                        if self.pushsection_depth > 0 {
+                            0
+                        } else {
+                            count.checked_mul(inner)?
+                        }
                     }
                 };
                 match self.rept.last_mut() {
@@ -260,6 +244,24 @@ impl CodeSize {
             Some(i) => (&stmt[..i], stmt[i..].trim()),
             None => (stmt, ""),
         };
+        if name == ".pushsection" {
+            return Some(Stmt::PushSection);
+        }
+        if name == ".popsection" {
+            return Some(Stmt::PopSection);
+        }
+        // Inside a `.pushsection` block, data/code lands in another section;
+        // still reject unbalanced section-switching or macro directives that
+        // could leak out of the pushed section.
+        if self.pushsection_depth > 0 {
+            return match name {
+                ".section" | ".previous" | ".subsection" | ".text" | ".data" | ".bss"
+                | ".macro" | ".irp" | ".irpc" => None,
+                ".rept" => Some(Stmt::ReptStart(number(args)?)),
+                ".endr" => Some(Stmt::ReptEnd),
+                _ => Some(Stmt::Bytes(0)),
+            };
+        }
         let items = || args.split(',').filter(|a| !a.trim().is_empty()).count() as u64;
         let bytes = match name {
             ".byte" => items(),
@@ -279,13 +281,15 @@ impl CodeSize {
             ".balign" => number(args.split(',').next()?)?,
             ".rept" => return Some(Stmt::ReptStart(number(args)?)),
             ".endr" => return Some(Stmt::ReptEnd),
-            // Code or data after these lands somewhere else, or is generated
-            // by a macro this does not expand: the distance is unknown.
-            ".section" | ".pushsection" | ".popsection" | ".previous" | ".subsection" | ".text"
-            | ".data" | ".bss" | ".macro" | ".irp" | ".irpc" | ".incbin" | ".org" => return None,
-            // Everything else emits nothing into the section: symbol and
-            // debug bookkeeping (`.loc`, `.cfi_*`, `.type`, `.size`, `.globl`).
-            _ => 0,
+            // Known zero-byte metadata/bookkeeping directives.
+            ".loc" | ".file" | ".type" | ".size" | ".globl" | ".global" | ".local" | ".weak"
+            | ".hidden" | ".protected" | ".internal" | ".arch" | ".arch_extension" | ".cpu"
+            | ".fpu" | ".ident" | ".set" | ".equ" | ".equiv" | ".req" | ".unreq" | ".altmacro"
+            | ".noaltmacro" | ".symver" | ".extern" | ".comm" | ".lcomm" | ".tlsdesccall" => 0,
+            d if d.starts_with(".cfi_") => 0,
+            // Any section switch, macro, or unrecognized directive fails closed
+            // so unknown emitted bytes never under-count branch distances.
+            _ => return None,
         };
         Some(Stmt::Bytes(bytes))
     }
@@ -293,6 +297,8 @@ impl CodeSize {
 
 enum Stmt {
     Bytes(u64),
+    PushSection,
+    PopSection,
     ReptStart(u64),
     ReptEnd,
 }
@@ -390,6 +396,8 @@ mod tests {
     /// writes, for the forms relaxation produces and the ones it reads.
     #[test]
     fn measured_size_matches_the_printed_lines() {
+        use crate::arch::aarch64::lir::GpOperand;
+        use crate::arch::lir::{EmitAsm, Symbol};
         let target = linux();
         for inst in [
             bcond(1),
@@ -402,6 +410,23 @@ mod tests {
                 src: Reg::X0,
                 target: label(1),
             },
+            Aarch64Inst::Mov {
+                size: OperandSize::B32,
+                src: GpOperand::Imm(0x1234_5678),
+                dst: Reg::X0,
+            },
+            Aarch64Inst::Mov {
+                size: OperandSize::B64,
+                src: GpOperand::Imm(0x1111_2222_3333_4444u64 as i64),
+                dst: Reg::X0,
+            },
+            Aarch64Inst::TlsdescCall {
+                sym: Symbol::global("tls_var"),
+            },
+            Aarch64Inst::Directive(Directive::Nop),
+            Aarch64Inst::Directive(Directive::PatchableEntryRecord {
+                label: ".LPFE0".into(),
+            }),
             at(1),
         ] {
             let mut text = String::new();
@@ -473,5 +498,31 @@ mod tests {
         ];
         relax_branches(&mut insts, &linux());
         assert!(matches!(insts[0], Aarch64Inst::BCondFar { .. }));
+    }
+
+    #[test]
+    fn balanced_pushsection_unknown_directive_and_string_comments() {
+        // Balanced .pushsection / .popsection (e.g. Linux __ex_table) does not
+        // contribute to the current section and must not force far branches.
+        let mut balanced = vec![
+            bcond(1),
+            Aarch64Inst::Directive(Directive::Raw(
+                ".pushsection __ex_table,\"a\"; .quad 0, 0; .popsection".into(),
+            )),
+            at(1),
+        ];
+        relax_branches(&mut balanced, &linux());
+        assert!(
+            matches!(balanced[0], Aarch64Inst::BCond { .. }),
+            "balanced pushsection/popsection should not relax in-range branch"
+        );
+
+        // Unknown directives in inline asm must fail closed (None), not 0 bytes.
+        assert_eq!(sizes(".octa 0"), None);
+        assert_eq!(sizes(".nops 4"), None);
+
+        // `//` and `;` inside quoted strings must not truncate or split:
+        // args is `"a//b;c"` (8 bytes) + 1 = 9 (truncating at `//` gave 3).
+        assert_eq!(sizes(".ascii \"a//b;c\""), Some(9));
     }
 }

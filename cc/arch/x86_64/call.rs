@@ -391,7 +391,7 @@ impl X86_64CodeGen {
         insn: &Instruction,
         info: &CallArgInfo,
         types: &TypeTable,
-    ) -> usize {
+    ) -> i64 {
         if info.stack_bytes == 0 {
             return 0;
         }
@@ -516,7 +516,7 @@ impl X86_64CodeGen {
         // by `save_clobbered_arg_regs` and `setup_register_args` miss by the
         // size of the outgoing area, whenever the frame addresses locals
         // through %rsp.
-        info.stack_bytes as usize
+        info.stack_bytes
     }
 
     /// Save argument registers that will be clobbered by earlier argument setup
@@ -1473,11 +1473,11 @@ impl X86_64CodeGen {
         &mut self,
         insn: &Instruction,
         func_name: &str,
-        args_size: usize,
+        args_size: i64,
     ) {
         let site = self
             .base
-            .eh_call_begin(insn, CallArgsArea::Fixed(args_size as i64));
+            .eh_call_begin(insn, CallArgsArea::Fixed(args_size));
         if insn.extra().indirect_target.is_some() {
             // A callee whose type is `nocf_check` has no `endbr64` to land on.
             if self.base.landing_pads.active() && insn.extra().nocf_check_call {
@@ -1508,14 +1508,14 @@ impl X86_64CodeGen {
     }
 
     /// Clean up stack after call
-    pub(super) fn cleanup_call_stack(&mut self, stack_cleanup: usize) {
+    pub(super) fn cleanup_call_stack(&mut self, stack_cleanup: i64) {
         if stack_cleanup > 0 {
             self.push_lir(X86Inst::Add {
                 size: OperandSize::B64,
-                src: GpOperand::Imm(stack_cleanup as i64),
+                src: GpOperand::Imm(stack_cleanup),
                 dst: Reg::Rsp,
             });
-            self.base.sp_raised(stack_cleanup as i64);
+            self.base.sp_raised(stack_cleanup);
         }
     }
 

@@ -41,7 +41,7 @@ pub const WIN64_POSITION_BYTES: usize = 8;
 pub const WIN64_SHADOW_BYTES: usize = WIN64_POSITION_BYTES * WIN64_REG_POSITIONS;
 
 /// The Microsoft x64 convention.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Win64Abi;
 
 impl Win64Abi {

@@ -308,7 +308,7 @@ fn complex_hfa_base(ty: TypeId, types: &TypeTable) -> Option<HfaBase> {
     }
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Aapcs64Abi {
     /// Apple's variant: clang, Darwin's compiler, returns small integer
     /// vectors in V0 where gcc returns them in a general register.

@@ -34,7 +34,7 @@ const EIGHTBYTE: ByteSize = ByteSize::new(8);
 const EIGHTBYTE_BITS: u32 = 64;
 
 /// System V AMD64 ABI implementation.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct SysVAmd64Abi;
 
 /// True when an aggregate parameter of this type is System V MEMORY class:
@@ -358,6 +358,10 @@ impl SysVAmd64Abi {
                 return true;
             };
             let elem_bits = types.value_bits(elem_ty).get();
+            if elem_bits == 0 {
+                // Zero-sized element contributes no bytes regardless of array extent.
+                return true;
+            }
             for idx in 0..len {
                 let elem_off = base_bit_offset + (idx as u32) * elem_bits;
                 if !self.collect_eightbyte_classes(elem_ty, elem_off, classes, types) {
@@ -1128,6 +1132,25 @@ mod tests {
             ArgClass::Indirect {
                 align: Align::of_bytes(1),
                 size_bytes: ByteSize::new(9),
+            }
+        );
+
+        // CALL-13: struct S { int x; struct E {} a[3_000_000_000UL]; };
+        // Classifying an array of zero-sized elements must not iterate `len`
+        // times (would take minutes on 3e9 elements).
+        let empty_ty = make_struct(&mut types, vec![], 0, 1);
+        let huge_zero_arr = types.intern(Type::array(empty_ty, 3_000_000_000));
+        let with_zero_arr = make_struct(
+            &mut types,
+            vec![field(int_id, 0), field(huge_zero_arr, 4)],
+            4,
+            4,
+        );
+        assert_eq!(
+            abi.classify_param(with_zero_arr, &types),
+            ArgClass::Direct {
+                classes: vec![RegClass::Integer],
+                size_bits: Bits::new(32),
             }
         );
     }

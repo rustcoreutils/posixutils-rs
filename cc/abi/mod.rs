@@ -373,11 +373,91 @@ pub(crate) fn small_vector_bits(bytes: ByteSize, types: &TypeTable) -> TypeId {
 
 // ABI Factory
 
+/// Value-typed ABI dispatcher (zero heap allocation, `Copy`, static dispatch).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TargetAbi {
+    SysVAmd64(SysVAmd64Abi),
+    Win64(Win64Abi),
+    Aapcs64(Aapcs64Abi),
+}
+
+impl TargetAbi {
+    pub fn classify_param(&self, ty: TypeId, types: &TypeTable) -> ArgClass {
+        match self {
+            TargetAbi::SysVAmd64(a) => a.classify_param(ty, types),
+            TargetAbi::Win64(a) => a.classify_param(ty, types),
+            TargetAbi::Aapcs64(a) => a.classify_param(ty, types),
+        }
+    }
+
+    pub fn classify_return(&self, ty: TypeId, types: &TypeTable) -> ArgClass {
+        match self {
+            TargetAbi::SysVAmd64(a) => a.classify_return(ty, types),
+            TargetAbi::Win64(a) => a.classify_return(ty, types),
+            TargetAbi::Aapcs64(a) => a.classify_return(ty, types),
+        }
+    }
+
+    pub fn indirect_param_is_reference(&self) -> bool {
+        match self {
+            TargetAbi::SysVAmd64(a) => a.indirect_param_is_reference(),
+            TargetAbi::Win64(a) => a.indirect_param_is_reference(),
+            TargetAbi::Aapcs64(a) => a.indirect_param_is_reference(),
+        }
+    }
+
+    pub fn vector_carrier(&self, vec: TypeId, types: &TypeTable) -> TypeId {
+        match self {
+            TargetAbi::SysVAmd64(a) => a.vector_carrier(vec, types),
+            TargetAbi::Win64(a) => a.vector_carrier(vec, types),
+            TargetAbi::Aapcs64(a) => a.vector_carrier(vec, types),
+        }
+    }
+
+    pub fn vector_return_carrier(&self, vec: TypeId, types: &TypeTable) -> TypeId {
+        match self {
+            TargetAbi::SysVAmd64(a) => a.vector_return_carrier(vec, types),
+            TargetAbi::Win64(a) => a.vector_return_carrier(vec, types),
+            TargetAbi::Aapcs64(a) => a.vector_return_carrier(vec, types),
+        }
+    }
+
+    pub fn vector_return_widened(&self, vec: TypeId, types: &TypeTable) -> Option<TypeId> {
+        match self {
+            TargetAbi::SysVAmd64(a) => a.vector_return_widened(vec, types),
+            TargetAbi::Win64(a) => a.vector_return_widened(vec, types),
+            TargetAbi::Aapcs64(a) => a.vector_return_widened(vec, types),
+        }
+    }
+}
+
+impl Abi for TargetAbi {
+    fn classify_param(&self, ty: TypeId, types: &TypeTable) -> ArgClass {
+        Self::classify_param(self, ty, types)
+    }
+
+    fn classify_return(&self, ty: TypeId, types: &TypeTable) -> ArgClass {
+        Self::classify_return(self, ty, types)
+    }
+
+    fn indirect_param_is_reference(&self) -> bool {
+        Self::indirect_param_is_reference(self)
+    }
+
+    fn vector_carrier(&self, vec: TypeId, types: &TypeTable) -> TypeId {
+        Self::vector_carrier(self, vec, types)
+    }
+
+    fn vector_return_widened(&self, vec: TypeId, types: &TypeTable) -> Option<TypeId> {
+        Self::vector_return_widened(self, vec, types)
+    }
+}
+
 /// Get the appropriate ABI implementation for a target.
-pub fn get_abi(target: &Target) -> Box<dyn Abi> {
+pub fn get_abi(target: &Target) -> TargetAbi {
     match target.arch {
-        Arch::X86_64 => Box::new(SysVAmd64Abi::new()),
-        Arch::Aarch64 => Box::new(Aapcs64Abi::for_os(target.os)),
+        Arch::X86_64 => TargetAbi::SysVAmd64(SysVAmd64Abi::new()),
+        Arch::Aarch64 => TargetAbi::Aapcs64(Aapcs64Abi::for_os(target.os)),
     }
 }
 
@@ -385,9 +465,9 @@ pub fn get_abi(target: &Target) -> Box<dyn Abi> {
 ///
 /// `Win64` exists only on x86-64: the parser records it nowhere else, and
 /// the AAPCS64 classifier answers for any convention on aarch64.
-pub fn get_abi_for_conv(conv: CallingConv, target: &Target) -> Box<dyn Abi> {
+pub fn get_abi_for_conv(conv: CallingConv, target: &Target) -> TargetAbi {
     match (conv, target.arch) {
-        (CallingConv::Win64, Arch::X86_64) => Box::new(Win64Abi::new()),
+        (CallingConv::Win64, Arch::X86_64) => TargetAbi::Win64(Win64Abi::new()),
         _ => get_abi(target),
     }
 }

@@ -584,6 +584,17 @@ fn narrowing(
     v: PseudoId,
     size: Bits,
 ) -> Option<Available> {
+    // A `Sym` pseudo names storage (e.g. a 1-register struct return
+    // `__sret1_*` local whose stack slot is bounded by `LifetimeEnd`), not an
+    // SSA virtual register. Forwarding it to a later load would extend a read
+    // of that stack slot past `LifetimeEnd` after `LocalRegions` has released
+    // the slot for reuse.
+    if matches!(
+        func.get_pseudo(v).map(|p| &p.kind),
+        Some(super::PseudoKind::Sym(_))
+    ) {
+        return None;
+    }
     // A constant is width-polymorphic: it materializes at whatever width its
     // reader asks for, so it needs no narrowing -- but only where it means
     // one thing at that width, which is exactly what `unambiguous_at` asks.
@@ -1725,5 +1736,42 @@ mod tests {
             "load in block 2 should forward despite 5000 trailing blocks"
         );
         assert_eq!(b.op(2, 0), Opcode::Copy);
+    }
+
+    /// A `Sym` pseudo (e.g. a 1-register struct return `__sret1_*` local)
+    /// names a stack slot whose lifetime may end at `LifetimeEnd`; forwarding
+    /// it as the value of a later load would extend a read of that stack slot
+    /// past `LifetimeEnd` after `LocalRegions` has released the slot for reuse.
+    #[test]
+    fn loadfwd_does_not_forward_sym_pseudo_as_value() {
+        let mut b = Build::new();
+        let i32t = b.types.int_id;
+        b.f.add_pseudo(Pseudo::sym(PseudoId(30), "__sret1_30".into()));
+        b.f.add_local("__sret1_30", PseudoId(30), i32t, None, None);
+        b.f.add_pseudo(Pseudo::reg(PseudoId(31), 31));
+        b.block(
+            0,
+            vec![
+                entry(),
+                Instruction::call(
+                    Some(PseudoId(30)),
+                    "mk",
+                    vec![],
+                    vec![],
+                    i32t,
+                    Bits::new(32),
+                ),
+                Instruction::store(PseudoId(30), PseudoId(0), 0, i32t, Bits::new(32)),
+                Instruction::lifetime_end(PseudoId(30)),
+                Instruction::load(PseudoId(31), PseudoId(0), 0, i32t, Bits::new(32)),
+                Instruction::new(Opcode::Ret).with_src(PseudoId(31)),
+            ],
+            vec![],
+        );
+        assert!(
+            !b.run(),
+            "loadfwd must not forward a local Sym pseudo past LifetimeEnd"
+        );
+        assert_eq!(b.op(0, 4), Opcode::Load);
     }
 }

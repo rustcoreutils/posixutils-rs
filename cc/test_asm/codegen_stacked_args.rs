@@ -203,6 +203,8 @@ int plain_call(void) { return g(7, 11, 22); }
 fn codegen_darwin_int128_skips_even_register_rounding() {
     let src = r#"
 struct Wrap128 { __int128 x; };
+extern __int128 g_i128;
+extern struct Wrap128 g_wrap;
 
 void callee_i128(long a0, __int128 a1, long *out) {
     *out = a0 + (long)a1;
@@ -214,41 +216,69 @@ void callee_wrap128(long a0, struct Wrap128 a1, long *out) {
 
 extern void ext_i128(long a0, __int128 a1, long *out);
 void caller_i128(long *p) {
-    ext_i128(1, ((__int128)2 << 64) | 3, p);
+    ext_i128(1, g_i128, p);
+}
+
+extern void ext_wrap128(long a0, struct Wrap128 a1, long *out);
+void caller_wrap128(long *p) {
+    ext_wrap128(1, g_wrap, p);
 }
 "#;
-    // On Darwin arm64, `a1` is in (x1, x2) and `out` is in x3.
+    // On Darwin arm64, `a1` is in (x1, x2) and `out` is in x3 across both
+    // scalar __int128 and 16-byte-aligned composite GP pairs, on both sides.
     let darwin_asm = asm_for_with("darwin_i128_pair", AARCH64_DARWIN, src, &["-O0"]);
-    let body = body_of(&darwin_asm, "callee_i128");
+    for fn_name in ["callee_i128", "callee_wrap128"] {
+        let body = body_of(&darwin_asm, fn_name);
+        assert!(
+            body.contains("stp x1, x2,") && body.contains("mov x0, x3"),
+            "Darwin {fn_name} must read 16B pair from (x1, x2) and out from x3:\n{body}"
+        );
+        assert!(
+            !body.contains("stp x2, x3,") && !body.contains("mov x0, x4"),
+            "Darwin {fn_name} must NOT round 16B pair up to (x2, x3):\n{body}"
+        );
+    }
+    let call_i128 = body_of(&darwin_asm, "caller_i128");
     assert!(
-        body.contains("stp x1, x2,"),
-        "Darwin callee must read __int128 from (x1, x2):\n{body}"
+        call_i128.contains("ldp x1, x2,") && call_i128.contains("mov x3,"),
+        "Darwin caller_i128 must pass __int128 in (x1, x2) and out in x3:\n{call_i128}"
     );
     assert!(
-        !body.contains("stp x2, x3,"),
-        "Darwin callee must NOT round __int128 up to (x2, x3):\n{body}"
+        !call_i128.contains("ldp x2, x3,") && !call_i128.contains("mov x4,"),
+        "Darwin caller_i128 must NOT round __int128 up to (x2, x3):\n{call_i128}"
     );
-    let wrap_body = body_of(&darwin_asm, "callee_wrap128");
+    let call_wrap = body_of(&darwin_asm, "caller_wrap128");
     assert!(
-        wrap_body.contains("x1") && wrap_body.contains("x2") && wrap_body.contains("x3"),
-        "Darwin callee must read Wrap128 from (x1, x2) and out from x3:\n{wrap_body}"
+        call_wrap.contains("ldr x1,")
+            && call_wrap.contains("ldr x2,")
+            && call_wrap.contains("mov x3,"),
+        "Darwin caller_wrap128 must pass Wrap128 in (x1, x2) and out in x3:\n{call_wrap}"
     );
-    let call_body = body_of(&darwin_asm, "caller_i128");
     assert!(
-        call_body.contains("mov x3,") || call_body.contains("ldr x3,"),
-        "Darwin caller must pass trailing pointer in x3 (not x4):\n{call_body}"
+        !call_wrap.contains("ldr x3,") && !call_wrap.contains("mov x4,"),
+        "Darwin caller_wrap128 must NOT round Wrap128 up to (x2, x3):\n{call_wrap}"
     );
 
-    // Control: Linux AAPCS64 MUST still round __int128 up to even (x2, x3).
-    let linux_asm = asm_for_with(
-        "linux_i128_pair",
-        "aarch64-unknown-linux-gnu",
-        src,
-        &["-O0"],
-    );
-    let linux_body = body_of(&linux_asm, "callee_i128");
+    // Control: Linux AAPCS64 MUST still round both scalar __int128 and Wrap128
+    // up to even (x2, x3) with `out` in x4 on both callee and caller sides.
+    let linux_asm = asm_for_with("linux_i128_pair", AARCH64_LINUX, src, &["-O0"]);
+    for fn_name in ["callee_i128", "callee_wrap128"] {
+        let body = body_of(&linux_asm, fn_name);
+        assert!(
+            body.contains("stp x2, x3,") && body.contains("mov x0, x4"),
+            "Linux AAPCS64 {fn_name} must still round 16B pair up to (x2, x3) and out to x4:\n{body}"
+        );
+    }
+    let linux_call_i128 = body_of(&linux_asm, "caller_i128");
     assert!(
-        linux_body.contains("stp x2, x3,"),
-        "Linux AAPCS64 callee must still round __int128 up to (x2, x3):\n{linux_body}"
+        linux_call_i128.contains("ldp x2, x3,") && linux_call_i128.contains("mov x4,"),
+        "Linux AAPCS64 caller_i128 must pass __int128 in (x2, x3) and out in x4:\n{linux_call_i128}"
+    );
+    let linux_call_wrap = body_of(&linux_asm, "caller_wrap128");
+    assert!(
+        linux_call_wrap.contains("ldr x2,")
+            && linux_call_wrap.contains("ldr x3,")
+            && linux_call_wrap.contains("mov x4,"),
+        "Linux AAPCS64 caller_wrap128 must pass Wrap128 in (x2, x3) and out in x4:\n{linux_call_wrap}"
     );
 }

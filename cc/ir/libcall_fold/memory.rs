@@ -164,7 +164,10 @@ mod tests {
         let tweaks: [(bool, Tweak); 3] = [
             (false, |_| {}),
             (true, |g| g.symbol_attrs.weak = true),
-            (true, |g| g.init = Initializer::None),
+            (true, |g| {
+                g.init = Initializer::None;
+                g.is_tentative = true;
+            }),
         ];
         for (is_const, tweak) in tweaks {
             let mut fx = Fixture::new();

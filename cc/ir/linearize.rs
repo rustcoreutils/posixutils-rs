@@ -2973,8 +2973,6 @@ impl<'a> Linearizer<'a> {
         self.opcode_raises_fp(op)
     }
 
-    /// Whether a conditional's arm `arm` may be evaluated whichever way the
-    /// condition goes, converted to the conditional's type `result_typ`:
     /// Maximum AST nodes an arm of `?:` / `?:` may contain for AST-level
     /// speculation into `Opcode::Select`. Larger or nested conditional arms
     /// lower as branches so chained `?:` ladders stay linear at `-O0`, while
@@ -5975,6 +5973,7 @@ impl<'a> Linearizer<'a> {
         used
     }
 
+    /// Linearize an identifier expression (variable reference)
     pub(crate) fn linearize_ident(&mut self, expr: &Expr, symbol_id: SymbolId) -> PseudoId {
         if self.sve_object_used(symbol_id, expr.pos) {
             return self.emit_const(0, self.types.int_id);

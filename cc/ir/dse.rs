@@ -188,6 +188,7 @@ impl DseCtx<'_> {
             ..
         } = *self;
         let mut by_base: HashMap<MemBase, BasePending> = HashMap::new();
+        let mut has_weak_global = false;
 
         for (i, insn) in func.blocks[b].insns.iter().enumerate() {
             if insn.op == Opcode::Nop {
@@ -200,7 +201,7 @@ impl DseCtx<'_> {
             if !by_base.is_empty() {
                 let access = mi.access(am, func, insn);
                 for fp in &access.reads {
-                    self.invalidate_read(&mut by_base, fp);
+                    self.invalidate_read(&mut by_base, &mut has_weak_global, fp);
                 }
             }
 
@@ -215,12 +216,28 @@ impl DseCtx<'_> {
             if insn.is_volatile_access() || !is_ordinary_object(func, types, mi, &loc) {
                 // An untrackable store is still a write: drop whatever it may
                 // have touched rather than pretending it did not happen.
-                self.invalidate_loc(&mut by_base, &loc);
+                self.invalidate_loc(&mut by_base, &mut has_weak_global, &loc);
                 continue;
             }
 
-            // `is_ordinary_object` guarantees `loc.base` is a known non-weak
-            // `Local` or `Global`, so it can only alias stores on `loc.base`.
+            // `is_ordinary_object` guarantees `loc.base` is a known `Local` or
+            // `Global` (which may still be weak). A weak global can alias any
+            // other global (never a local), so evict potentially aliasing
+            // globals on either side to match `memloc::may_alias`.
+            match &loc.base {
+                MemBase::Global(name) if mi.global(name).is_weak => {
+                    by_base
+                        .retain(|base, _| matches!(base, MemBase::Local(_)) || base == &loc.base);
+                    has_weak_global = true;
+                }
+                MemBase::Global(_) if has_weak_global => {
+                    by_base.retain(
+                        |base, _| !matches!(base, MemBase::Global(n) if mi.global(n).is_weak),
+                    );
+                    has_weak_global = false;
+                }
+                _ => {}
+            }
             let base = loc.base.clone();
             by_base
                 .entry(base)
@@ -245,27 +262,68 @@ impl DseCtx<'_> {
     }
 
     /// Drop pending stores that `fp` may read.
-    fn invalidate_read(&self, by_base: &mut HashMap<MemBase, BasePending>, fp: &Footprint) {
+    fn invalidate_read(
+        &self,
+        by_base: &mut HashMap<MemBase, BasePending>,
+        has_weak_global: &mut bool,
+        fp: &Footprint,
+    ) {
         match fp {
-            Footprint::Anything => by_base.clear(),
+            Footprint::Anything => {
+                by_base.clear();
+                *has_weak_global = false;
+            }
             Footprint::Escaped => {
                 by_base.retain(|base, _| !self.esc.is_captured(base));
+                if *has_weak_global {
+                    *has_weak_global = by_base
+                        .keys()
+                        .any(|b| matches!(b, MemBase::Global(n) if self.mi.global(n).is_weak));
+                }
             }
             Footprint::At(loc) | Footprint::Object(loc) => {
-                self.invalidate_loc(by_base, loc);
+                self.invalidate_loc(by_base, has_weak_global, loc);
             }
         }
     }
 
     /// Drop pending stores that may alias `loc`.
-    fn invalidate_loc(&self, by_base: &mut HashMap<MemBase, BasePending>, loc: &MemLoc) {
+    fn invalidate_loc(
+        &self,
+        by_base: &mut HashMap<MemBase, BasePending>,
+        has_weak_global: &mut bool,
+        loc: &MemLoc,
+    ) {
         match &loc.base {
-            MemBase::Unknown => by_base.clear(),
+            MemBase::Unknown => {
+                by_base.clear();
+                *has_weak_global = false;
+            }
             MemBase::Global(name) if self.mi.global(name).is_weak => {
                 // A weak global can alias any other global, never a local.
                 by_base.retain(|base, _| matches!(base, MemBase::Local(_)));
+                *has_weak_global = false;
             }
-            MemBase::Local(_) | MemBase::Global(_) => {
+            MemBase::Global(_) => {
+                // Any pending weak global may alias this non-weak global.
+                if *has_weak_global {
+                    by_base.retain(
+                        |base, _| !matches!(base, MemBase::Global(n) if self.mi.global(n).is_weak),
+                    );
+                    *has_weak_global = false;
+                }
+                if let Some((lo, hi)) = loc.byte_extent() {
+                    if let Some(bp) = by_base.get_mut(&loc.base) {
+                        bp.drop_range(lo, hi);
+                        if bp.is_empty() {
+                            by_base.remove(&loc.base);
+                        }
+                    }
+                } else {
+                    by_base.remove(&loc.base);
+                }
+            }
+            MemBase::Local(_) => {
                 if let Some((lo, hi)) = loc.byte_extent() {
                     if let Some(bp) = by_base.get_mut(&loc.base) {
                         bp.drop_range(lo, hi);
@@ -962,5 +1020,45 @@ mod tests {
         assert!(kills.is_empty());
         assert!(bp.disjoint.is_empty());
         assert_eq!(bp.dynamic, vec![14]);
+    }
+
+    /// A pending store to a weak global `w` may alias a non-weak global `g`
+    /// (e.g. when another TU aliases `w` to `g`), so an intervening read of
+    /// `g` must revive the store to `w` and prevent a subsequent store to `w`
+    /// from eliminating it.
+    #[test]
+    fn dse_weak_global_store_survives_intervening_non_weak_global_read() {
+        let mut b = Build::new();
+        let i32t = b.types.int_id;
+        let mut w_def = crate::ir::GlobalDef::new("w", i32t, crate::ir::Initializer::Int(0));
+        w_def.symbol_attrs.weak = true;
+        let g_def = crate::ir::GlobalDef::new("g", i32t, crate::ir::Initializer::Int(0));
+        let mut module = Module::default();
+        module.globals.push(w_def);
+        module.globals.push(g_def);
+        b.f.add_pseudo(Pseudo::sym(PseudoId(30), "w".into()));
+        b.f.add_pseudo(Pseudo::sym(PseudoId(31), "g".into()));
+        b.f.add_pseudo(Pseudo::reg(PseudoId(32), 32));
+        b.f.next_pseudo = 40;
+        b.block(
+            0,
+            vec![
+                entry(),
+                Instruction::store(PseudoId(5), PseudoId(30), 0, i32t, Bits::new(32)),
+                Instruction::load(PseudoId(32), PseudoId(31), 0, i32t, Bits::new(32)),
+                Instruction::store(PseudoId(6), PseudoId(30), 0, i32t, Bits::new(32)),
+                Instruction::new(Opcode::Ret).with_src(PseudoId(32)),
+            ],
+            vec![],
+        );
+        b.f.entry = b.f.blocks[0].id;
+        b.f.rebuild_parents();
+        let mi = ModuleInfo::build(&module, &b.types);
+        run(&mut b.f, &b.types, &mi);
+        assert_eq!(
+            b.op(0, 1),
+            Opcode::Store,
+            "store to weak global `w` must survive intervening read of non-weak `g`"
+        );
     }
 }

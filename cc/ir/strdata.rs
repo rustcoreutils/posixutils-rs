@@ -647,7 +647,7 @@ mod tests {
         fx.const_array("plain", 32, s(), |g| g.is_const = false);
         fx.const_array("weak", 4, s(), |g| g.symbol_attrs.weak = true);
         fx.const_array("tls", 4, s(), |g| g.is_thread_local = true);
-        fx.const_array("tentative", 4, Initializer::None, |_| {});
+        fx.const_array("tentative", 4, Initializer::None, |g| g.is_tentative = true);
         let vchar = fx.types.intern(crate::types::Type::with_modifiers(
             crate::types::TypeKind::Char,
             crate::types::TypeModifiers::VOLATILE | crate::types::TypeModifiers::CONST,

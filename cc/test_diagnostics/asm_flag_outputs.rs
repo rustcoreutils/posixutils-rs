@@ -137,7 +137,7 @@ fn asm_flag_output_in_asm_goto_is_read_on_every_path() {
     for opt in OPTS {
         let asm = expect_accepted("asm_flag_goto", src, X86, opt);
         assert_eq!(asm.matches("setz").count(), 2, "{opt}:\n{asm}");
-        assert!(asm.contains("je .L.asm_goto_flags."), "{opt}:\n{asm}");
+        assert!(asm.contains("je .L.asm_goto_tramp."), "{opt}:\n{asm}");
         let asm = expect_accepted("asm_flag_goto_a64", &a64, A64, opt);
         assert_eq!(asm.matches(", eq\n").count(), 2, "{opt}:\n{asm}");
         assert!(asm.contains("b.eq .L.asm_goto_flags."), "{opt}:\n{asm}");

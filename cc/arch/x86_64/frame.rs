@@ -25,7 +25,7 @@ use crate::units::{Bits, ByteSize};
 use std::collections::HashSet;
 
 /// Complete layout of an x86-64 function's stack frame, owned by one value
-/// (CALL-6, mirroring AArch64's `FrameLayout::of`).
+/// (mirroring AArch64's `FrameLayout::of`).
 ///
 /// Regions from `%rbp` downwards:
 /// - `[rbp - gp_saves_bytes .. rbp)`: pushed callee-saved GP registers
@@ -350,7 +350,7 @@ impl X86_64CodeGen {
         self.x87_scratch = alloc.x87_scratch();
         self.x87_control_words = alloc.x87_control_words();
         // Reset per-function frame fields before emitting the prologue so
-        // values from a previous function can never leak (X86-8).
+        // values from a previous function can never leak.
         self.named_gp_regs = 0;
         self.named_fp_regs = 0;
         self.named_incoming_end = 16;

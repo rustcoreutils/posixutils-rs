@@ -1131,7 +1131,7 @@ impl crate::arch::lir::LirInst for Aarch64Inst {
 
 /// How an AArch64 immediate materialization (`Mov { src: Imm(..) }`) is
 /// encoded. Shared between instruction counting (branch relaxation) and
-/// assembly emission so the two can never disagree (BECORE-13).
+/// assembly emission so the two can never disagree.
 #[derive(Clone, Copy)]
 enum MovImmPlan {
     Zero,
@@ -2287,7 +2287,7 @@ impl Aarch64Inst {
 
     /// Pick the shortest AArch64 immediate-materialization sequence:
     /// `mov #0`, single `movz`, single `movn`, single `orr` bitmask immediate,
-    /// or the shorter of a `movz`+`movk` / `movn`+`movk` chain (BECORE-13).
+    /// or the shorter of a `movz`+`movk` / `movn`+`movk` chain.
     ///
     /// Shared by [`Self::mov_imm_insn_count`] and [`Self::emit_mov_imm`] so
     /// branch relaxation sizing and assembly emission cannot diverge.
@@ -2902,7 +2902,7 @@ mod tests {
         inst.emit(&target, &mut out);
         assert_eq!(out.trim(), "movz w0, #42");
 
-        // BECORE-13: negative constants use `movn` (1 insn) and logical
+        // negative constants use `movn` (1 insn) and logical
         // bitmask immediates use `orr` (1 insn), matching `encoded_len`.
         for (size, imm, expected) in [
             (OperandSize::B64, -1i64, "movn x0, #0"),

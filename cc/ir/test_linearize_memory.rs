@@ -1336,7 +1336,7 @@ fn test_vm_extents_propagate_through_general_expressions() {
 }
 
 /// Chained `?:` ladders must not be speculatively collapsed into a single
-/// giant block at AST level (LINA-8), while a simple leaf/pure ternary still
+/// giant block at AST level, while a simple leaf/pure ternary still
 /// lowers to `Opcode::Select`.
 #[test]
 fn test_chained_ternary_does_not_speculate_into_one_block() {
@@ -1376,7 +1376,7 @@ fn test_chained_ternary_does_not_speculate_into_one_block() {
 /// Full-expression compiler temporaries (`frame_temp`, e.g. sret buffers)
 /// must receive `LifetimeEnd` markers at the end of their full expression so
 /// sequential calls share stack slots rather than growing the frame linearly
-/// (LINA-9).
+/// .
 #[test]
 fn test_full_expr_frame_temps_emit_lifetime_end_and_share_slots() {
     let target = Target::new(Arch::X86_64, Os::Linux);

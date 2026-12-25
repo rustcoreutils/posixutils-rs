@@ -1426,7 +1426,7 @@ impl<'a> Preprocessor<'a> {
         search_pos: Option<SearchPos>,
     ) {
         // Identify file by (dev, ino) on Unix (falling back to canonical path)
-        // so `#pragma once` and include guards work across hard links (LEXPP-4).
+        // so `#pragma once` and include guards work across hard links.
         let file_id = super::FileIdentity::of(path);
 
         // Check for #pragma once

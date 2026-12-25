@@ -42,7 +42,7 @@ pub struct X86_64CodeGen {
     pub(super) pseudos: crate::arch::codegen::PseudoTable,
     /// Callee-saved registers used in current function (for epilogue)
     pub(super) callee_saved_regs: Vec<Reg>,
-    /// Unified layout of the current function's stack frame (CALL-6).
+    /// Unified layout of the current function's stack frame.
     pub(super) frame_layout: super::frame::FrameLayout,
     /// The stack-protector canary's slot, when this function has one.
     pub(super) stack_guard: Option<i64>,
@@ -454,7 +454,7 @@ impl X86_64CodeGen {
 
     /// Load the address of `name + offset` into `dst`, honouring TLS (Local
     /// Exec / Initial Exec / TLSDESC / Mach-O TLV), GOT, and RIP-relative
-    /// addressing models (X86-3).
+    /// addressing models.
     pub(super) fn emit_global_addr(&mut self, name: &str, offset: i64, dst: Reg) {
         if self.is_tls_symbol(name) {
             self.emit_tls_addr(name, dst);

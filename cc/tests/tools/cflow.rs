@@ -32,7 +32,7 @@ fn run_cflow(args: &[&str]) -> (String, String, bool) {
 fn tools_cflow_mega() {
     // ========== BASIC CFLOW ==========
     {
-        let (stdout, stderr, success) = run_cflow(&["tests/cflow/test.c"]);
+        let (stdout, stderr, success) = run_cflow(&["tests/tools/cases/cflow_test.c"]);
 
         assert!(success, "cflow failed: {}", stderr);
 
@@ -65,7 +65,7 @@ fn tools_cflow_mega() {
 
     // ========== DEPTH LIMIT ==========
     {
-        let (stdout, stderr, success) = run_cflow(&["-d", "1", "tests/cflow/test.c"]);
+        let (stdout, stderr, success) = run_cflow(&["-d", "1", "tests/tools/cases/cflow_test.c"]);
 
         assert!(success, "cflow -d 1 failed: {}", stderr);
 
@@ -88,7 +88,7 @@ fn tools_cflow_mega() {
 
     // ========== REVERSE MODE ==========
     {
-        let (stdout, stderr, success) = run_cflow(&["-r", "tests/cflow/test.c"]);
+        let (stdout, stderr, success) = run_cflow(&["-r", "tests/tools/cases/cflow_test.c"]);
 
         assert!(success, "cflow -r failed: {}", stderr);
 
@@ -112,7 +112,7 @@ fn tools_cflow_mega() {
 
     // ========== OUTPUT FORMAT ==========
     {
-        let (stdout, _stderr, success) = run_cflow(&["tests/cflow/test.c"]);
+        let (stdout, _stderr, success) = run_cflow(&["tests/tools/cases/cflow_test.c"]);
 
         assert!(success);
 
@@ -137,7 +137,7 @@ fn tools_cflow_mega() {
 
     // ========== MULTIPLE CALLS ==========
     {
-        let (stdout, _stderr, success) = run_cflow(&["tests/cflow/test.c"]);
+        let (stdout, _stderr, success) = run_cflow(&["tests/tools/cases/cflow_test.c"]);
 
         assert!(success);
 
@@ -198,7 +198,7 @@ fn tools_cflow_prints_the_declared_char_spelling() {
 /// that dropped everything below the top level: an array printed `int[]`
 /// whatever its extent, a function printed `int()` whatever its parameters,
 /// and a tagged struct printed bare `struct`. It calls the shared formatter
-/// now. Recorded at #C131.
+/// now.
 #[test]
 fn tools_cflow_prints_the_whole_type() {
     let dir = plib::tmp::Builder::new()
@@ -248,7 +248,7 @@ fn tools_cflow_prints_the_whole_type() {
 }
 
 // ============================================================================
-// #F10 (reopened) — a `.i` operand must actually work
+// Preprocessed `.i` operands must work end-to-end
 //
 // The original fix skipped the preprocessor outright for a `.i`. That does not
 // achieve "the processing already performed by c17 -E ... shall not be

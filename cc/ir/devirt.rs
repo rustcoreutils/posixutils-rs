@@ -216,11 +216,17 @@ mod tests {
     /// `%2 = symaddr @<name>` of a function of `params` (`None`: no
     /// prototype), copied to `%3`, and a call through `%3` with `args`
     /// arguments.
-    fn call_through(name: &str, params: Option<usize>, args: usize) -> (Function, TypeTable) {
-        let mut types = TypeTable::new(&Target::host());
+    fn call_through_on(
+        target: &Target,
+        name: &str,
+        params: Option<usize>,
+        variadic: bool,
+        args: usize,
+    ) -> (Function, TypeTable) {
+        let mut types = TypeTable::new(target);
         let (void, int) = (types.void_id, types.int_id);
         let fn_type = types.intern(match params {
-            Some(n) => crate::types::Type::function(void, vec![int; n], false, false),
+            Some(n) => crate::types::Type::function(void, vec![int; n], variadic, false),
             None => crate::types::Type::function_no_prototype(void, false),
         });
         let ptr = types.intern(crate::types::Type::pointer(fn_type));
@@ -252,6 +258,10 @@ mod tests {
         (func, types)
     }
 
+    fn call_through(name: &str, params: Option<usize>, args: usize) -> (Function, TypeTable) {
+        call_through_on(&Target::host(), name, params, false, args)
+    }
+
     /// The known globals of a module that has none.
     fn no_globals(types: &TypeTable) -> KnownGlobals {
         KnownGlobals::collect(&crate::ir::Module::default(), types)
@@ -267,24 +277,26 @@ mod tests {
 
     #[test]
     fn a_call_through_a_known_function_is_direct() {
-        let (mut func, types) = call_through("f", Some(1), 1);
-        assert!(run(
-            &mut func,
-            &types,
-            Some(&no_globals(&types)),
-            &HashSet::new()
-        ));
-        let call = the_call(&func);
-        assert_eq!(call.extra().func_name.as_deref(), Some("f"));
-        assert_eq!(call.extra().indirect_target, None);
-        assert_eq!(call.local_callee(), Some("f"));
-        // Nothing left to do.
-        assert!(!run(
-            &mut func,
-            &types,
-            Some(&no_globals(&types)),
-            &HashSet::new()
-        ));
+        for target in Target::all_supported() {
+            let (mut func, types) = call_through_on(&target, "f", Some(1), false, 1);
+            assert!(run(
+                &mut func,
+                &types,
+                Some(&no_globals(&types)),
+                &HashSet::new()
+            ));
+            let call = the_call(&func);
+            assert_eq!(call.extra().func_name.as_deref(), Some("f"));
+            assert_eq!(call.extra().indirect_target, None);
+            assert_eq!(call.local_callee(), Some("f"));
+            // Nothing left to do.
+            assert!(!run(
+                &mut func,
+                &types,
+                Some(&no_globals(&types)),
+                &HashSet::new()
+            ));
+        }
     }
 
     #[test]
@@ -310,5 +322,126 @@ mod tests {
             Some(&no_globals(&types)),
             &HashSet::new()
         ));
+    }
+
+    #[test]
+    fn bodiless_function_is_not_devirtualized() {
+        let (mut func, types) = call_through("inline_only", Some(1), 1);
+        let bodiless: HashSet<String> = ["inline_only".to_string()].into_iter().collect();
+        assert!(!run(
+            &mut func,
+            &types,
+            Some(&no_globals(&types)),
+            &bodiless
+        ));
+        assert!(the_call(&func).extra().indirect_target.is_some());
+    }
+
+    #[test]
+    fn variadic_function_accepts_extra_args_but_rejects_too_few() {
+        let (mut ok_fn, types_ok) = call_through_on(&Target::host(), "vf", Some(1), true, 3);
+        assert!(run(
+            &mut ok_fn,
+            &types_ok,
+            Some(&no_globals(&types_ok)),
+            &HashSet::new()
+        ));
+        assert_eq!(the_call(&ok_fn).local_callee(), Some("vf"));
+
+        let (mut bad_fn, types_bad) = call_through_on(&Target::host(), "vf", Some(2), true, 1);
+        assert!(!run(
+            &mut bad_fn,
+            &types_bad,
+            Some(&no_globals(&types_bad)),
+            &HashSet::new()
+        ));
+        assert!(the_call(&bad_fn).extra().indirect_target.is_some());
+    }
+
+    #[test]
+    fn multi_hop_copy_chain_devirtualizes() {
+        let (mut func, types) = call_through("chained", Some(1), 1);
+        let ptr = func.blocks[0].insns[1].typ.unwrap();
+        // Insert %5 = copy %3 right before the indirect call, and redirect call to %5.
+        let call_idx = func.blocks[0]
+            .insns
+            .iter()
+            .position(|i| i.op == Opcode::Call)
+            .unwrap();
+        func.add_pseudo(Pseudo::reg(PseudoId(5), 5));
+        func.blocks[0].insns.insert(
+            call_idx,
+            Instruction::new(Opcode::Copy)
+                .with_target(PseudoId(5))
+                .with_src(PseudoId(3))
+                .with_type_and_size(ptr, crate::units::Bits::new(64)),
+        );
+        func.blocks[0].insns[call_idx + 1]
+            .extra_mut()
+            .indirect_target = Some(PseudoId(5));
+
+        assert!(run(&mut func, &types, None, &HashSet::new()));
+        assert_eq!(the_call(&func).local_callee(), Some("chained"));
+    }
+
+    #[test]
+    fn const_global_table_load_devirtualizes_unless_volatile() {
+        for volatile in [false, true] {
+            let mut types = TypeTable::new(&Target::host());
+            let fn_t = types.intern(crate::types::Type::function(
+                types.void_id,
+                vec![],
+                false,
+                false,
+            ));
+            let ptr_t = types.intern(crate::types::Type::pointer(fn_t));
+
+            let mut module = crate::ir::Module::default();
+            module.add_global(
+                "ops",
+                ptr_t,
+                crate::ir::Initializer::SymAddr("target_fn".to_string()),
+            );
+            module.globals[0].is_const = true;
+            let known_globals = KnownGlobals::collect(&module, &types);
+
+            let mut func = Function::new("caller", types.void_id);
+            func.add_pseudo(Pseudo::sym(PseudoId(1), "ops".to_string()));
+            func.add_pseudo(Pseudo::reg(PseudoId(2), 2));
+            let mut b = BasicBlock::new(BasicBlockId(0));
+            b.add_insn(Instruction::new(Opcode::Entry));
+            let mut load = Instruction::load(
+                PseudoId(2),
+                PseudoId(1),
+                0,
+                ptr_t,
+                crate::units::Bits::new(64),
+            );
+            if volatile {
+                load.is_volatile = true;
+            }
+            b.add_insn(load);
+            b.add_insn(Instruction::call_indirect(
+                None,
+                PseudoId(2),
+                vec![],
+                vec![],
+                types.void_id,
+                crate::units::Bits::ZERO,
+            ));
+            b.add_insn(Instruction::ret(None));
+            func.add_block(b);
+            func.entry = BasicBlockId(0);
+
+            let changed = run(&mut func, &types, Some(&known_globals), &HashSet::new());
+            assert_eq!(changed, !volatile, "volatile={volatile}");
+            let call = the_call(&func);
+            if volatile {
+                assert!(call.extra().indirect_target.is_some());
+            } else {
+                assert_eq!(call.extra().indirect_target, None);
+                assert_eq!(call.local_callee(), Some("target_fn"));
+            }
+        }
     }
 }

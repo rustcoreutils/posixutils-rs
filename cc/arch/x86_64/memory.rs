@@ -226,7 +226,7 @@ impl X86_64CodeGen {
 
     /// The memory operand of a scalar access through the address pseudo
     /// `addr`, `disp` bytes in: the one rule by which every integer, SSE, x87,
-    /// and atomic load/store on this target finds its memory (SPEC-8).
+    /// and atomic load/store on this target finds its memory.
     ///
     /// What a location means depends on the pseudo's KIND, not on where it
     /// lives. A `Sym` names storage, so its stack slot IS the object. Any

@@ -948,7 +948,7 @@ fn builtins_int_abs_is_expanded_inline() {
         assert_eq!(rc, 0);
     }
 
-    // The assembly half is a unit test in cc/test_asm/builtins_intrinsics.rs.
+    // The assembly half is a unit test in cc/tests/builtins/intrinsics_asm.rs.
 }
 
 /// A translation unit's own definition of a reserved library name does not
@@ -991,7 +991,7 @@ long floor(long v) { return 200 + v; }
     assert_eq!(compile_and_run("incompatible_bare_builtin", code, &[]), 0);
 
     // The compatible-redeclaration half is a unit test in
-    // cc/test_asm/builtins_intrinsics.rs.
+    // cc/tests/builtins/intrinsics_asm.rs.
 }
 
 /// `__builtin_assume_aligned(p, align[, misalign])` evaluates every argument,

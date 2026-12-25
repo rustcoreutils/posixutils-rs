@@ -1161,7 +1161,7 @@ mod tests {
     /// An `asm goto` edge into a block with a phi must be split even when it
     /// is the source's only outgoing edge and the target's only predecessor;
     /// otherwise the phi copy would be inserted after the `asm goto` and never
-    /// execute when the jump is taken (IRCORE-1).
+    /// execute when the jump is taken.
     #[test]
     fn asm_goto_single_edge_to_phi_is_split_before_copy() {
         let target = crate::target::Target::host();

@@ -9,11 +9,48 @@
 // Common test utilities for c17 integration tests
 //
 
+pub mod asm_probe;
+pub mod diag_check;
+
 use plib::testing::run_test_base;
 use plib::tmp::NamedTempFile;
 use std::io::Write;
+use std::path::PathBuf;
 use std::process::Command;
 use std::time::{Duration, Instant};
+
+/// Shared named-subtest C harness header for new multi-case integration tests.
+pub const C_TEST_HARNESS_H: &str = include_str!("c_harness.h");
+
+/// Default deadline for a single `c17` driver/compile invocation.
+const DEFAULT_COMPILE_TIMEOUT: Duration = Duration::from_secs(120);
+/// Default deadline for running a compiled test binary.
+const DEFAULT_RUN_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Typed result of compiling, linking, and running a test program.
+///
+/// Replaces the ambiguous `-1` sentinel that previously conflated compiler
+/// rejection, linker failure, signal death, and exit code 255.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Outcome {
+    /// Compiler rejected the translation unit before producing an executable.
+    Rejected(String),
+    /// Compilation succeeded, but assembling or linking failed.
+    LinkFailed(String),
+    /// Executable ran and exited normally with the given status code.
+    Exited(i32),
+    /// Executable was terminated by a signal (Unix signal number, or -1 on non-Unix).
+    Signaled(i32),
+    /// Either compilation or execution exceeded its deadline.
+    TimedOut,
+}
+
+impl Outcome {
+    /// Whether the build succeeded and the program exited with status 0.
+    pub fn is_ok(&self) -> bool {
+        matches!(self, Outcome::Exited(0))
+    }
+}
 
 // ============================================================================
 // Compile Matrix Configuration
@@ -65,6 +102,233 @@ pub fn create_c_file(name: &str, content: &str) -> NamedTempFile {
     file
 }
 
+/// Create a private scratch directory containing a single C source file `name`.
+pub fn scratch(name: &str, src: &str) -> (plib::tmp::TempDir, PathBuf) {
+    let dir = work_dir(name.trim_end_matches(".c"));
+    let path = dir.path().join(name);
+    std::fs::write(&path, src).expect("failed to write scratch source");
+    (dir, path)
+}
+
+/// Run `c17` with `args`, killing it if it does not finish within `timeout`.
+/// Stdout and stderr go to scratch files so large output can never deadlock a pipe.
+fn run_c17_bounded(args: &[String], timeout: Duration) -> (C17Run, bool) {
+    let dir = work_dir("c17_run");
+    let out_path = dir.path().join("stdout");
+    let err_path = dir.path().join("stderr");
+    let out_file = std::fs::File::create(&out_path).expect("create stdout capture");
+    let err_file = std::fs::File::create(&err_path).expect("create stderr capture");
+
+    let mut child = Command::new(plib::testing::get_binary_path("c17"))
+        .args(args)
+        .env("LC_ALL", "C")
+        .stdin(std::process::Stdio::null())
+        .stdout(out_file)
+        .stderr(err_file)
+        .spawn()
+        .expect("spawn c17");
+
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        if let Some(status) = child.try_wait().expect("wait for c17") {
+            break Some(status);
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            break None;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    };
+
+    let stdout = std::fs::read(&out_path)
+        .map(|b| String::from_utf8_lossy(&b).into_owned())
+        .unwrap_or_default();
+    let stderr = std::fs::read(&err_path)
+        .map(|b| String::from_utf8_lossy(&b).into_owned())
+        .unwrap_or_default();
+    match status {
+        Some(st) => (
+            C17Run {
+                stdout,
+                stderr,
+                success: st.success(),
+            },
+            false,
+        ),
+        None => (
+            C17Run {
+                stdout,
+                stderr,
+                success: false,
+            },
+            true,
+        ),
+    }
+}
+
+/// Classify a finished child process `Output` into `Outcome::Exited` or
+/// `Outcome::Signaled`.
+fn output_to_outcome(out: &std::process::Output) -> Outcome {
+    if let Some(code) = out.status.code() {
+        return Outcome::Exited(code);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt;
+        Outcome::Signaled(out.status.signal().unwrap_or(-1))
+    }
+    #[cfg(not(unix))]
+    {
+        Outcome::Signaled(-1)
+    }
+}
+
+/// Internal helper returning `(Outcome, stdout, stderr)` so callers such as
+/// [`run_named_c_suite`] can display child diagnostics on failure.
+fn build_and_run_captured(
+    name: &str,
+    content: &str,
+    extra_opts: &[String],
+) -> (Outcome, String, String) {
+    let c_file = create_c_file(name, content);
+    let c_path = c_file.path().to_path_buf();
+    let work = work_dir(name);
+    let exe_path = work.path().join("exe");
+
+    let mut args = vec!["-o".to_string(), exe_path.to_string_lossy().to_string()];
+    args.push(c_path.to_string_lossy().to_string());
+    args.extend(extra_opts.iter().cloned());
+
+    let (build, timed_out) = run_c17_bounded(&args, DEFAULT_COMPILE_TIMEOUT);
+    if timed_out {
+        return (Outcome::TimedOut, build.stdout, build.stderr);
+    }
+    if !build.success {
+        let is_link = build.stderr.contains("c17: linker failed")
+            || build.stderr.contains("assembler failed");
+        let outcome = if is_link {
+            Outcome::LinkFailed(build.stderr.clone())
+        } else {
+            Outcome::Rejected(build.stderr.clone())
+        };
+        return (outcome, build.stdout, build.stderr);
+    }
+
+    let mut cmd = Command::new(&exe_path);
+    match try_run_cmd_with_timeout(&mut cmd, DEFAULT_RUN_TIMEOUT) {
+        Some(out) => (
+            output_to_outcome(&out),
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        ),
+        None => (Outcome::TimedOut, String::new(), String::new()),
+    }
+}
+
+/// Compile, link, and run `content` with `extra_opts` under a bounded deadline,
+/// returning a typed [`Outcome`] distinguishing compile errors, link failures,
+/// normal exits, signals, and timeouts.
+pub fn build_and_run(name: &str, content: &str, extra_opts: &[String]) -> Outcome {
+    build_and_run_captured(name, content, extra_opts).0
+}
+
+/// Run a multi-subtest C suite using [`C_TEST_HARNESS_H`] across all
+/// [`COMPILE_MATRIX`] configurations; prints the failing subtest name(s) and
+/// child stdout/stderr on error.
+#[track_caller]
+pub fn run_named_c_suite(name: &str, body: &str) {
+    let src = format!("{C_TEST_HARNESS_H}\n{body}");
+    for (config_name, matrix_flags) in COMPILE_MATRIX {
+        let flags: Vec<String> = matrix_flags.iter().map(|s| s.to_string()).collect();
+        let (outcome, stdout, stderr) = build_and_run_captured(name, &src, &flags);
+        assert!(
+            outcome.is_ok(),
+            "named C suite '{name}' failed under [{config_name}]: {outcome:?}\nstdout:\n{stdout}\nstderr:\n{stderr}"
+        );
+    }
+    if ref_cc_enabled() {
+        verify_with_host_ref_cc(name, &src, &[]);
+    }
+}
+
+fn ref_cc_enabled() -> bool {
+    std::env::var_os("C17_TEST_REF_CC").is_some_and(|v| !v.is_empty() && v != "0")
+}
+
+/// Opt-in host-compiler differential verification (`C17_TEST_REF_CC=1`):
+/// verifies that a self-checking C runtime test also builds and exits 0 under
+/// `HOST_CC -O2`.
+fn verify_with_host_ref_cc(name: &str, content: &str, extra_opts: &[String]) {
+    let work = work_dir(&format!("{name}_ref"));
+    let c_path = work.path().join(format!("{name}.c"));
+    let exe_path = work.path().join("ref_exe");
+    std::fs::write(&c_path, content).expect("write ref source");
+
+    let mut cmd = Command::new(HOST_CC);
+    cmd.args(HOST_CC_BASELINE)
+        .args(["-O2", "-w", "-o"])
+        .arg(&exe_path)
+        .arg(&c_path);
+    // Forward link libraries, preprocessor flags (both joined and separated),
+    // and semantic `-f` flags so HOST_CC compiles with matching semantics.
+    let mut it = extra_opts.iter();
+    while let Some(opt) = it.next() {
+        if matches!(opt.as_str(), "-D" | "-U" | "-I" | "-L" | "-l" | "-include") {
+            cmd.arg(opt);
+            if let Some(val) = it.next() {
+                cmd.arg(val);
+            }
+        } else if opt.starts_with("-l")
+            || opt.starts_with("-L")
+            || opt.starts_with("-D")
+            || opt.starts_with("-U")
+            || opt.starts_with("-I")
+            || opt.starts_with("-fstrict-flex-arrays")
+            || matches!(
+                opt.as_str(),
+                "-pthread"
+                    | "-fpermissive"
+                    | "-fgnu89-inline"
+                    | "-funsigned-char"
+                    | "-fsigned-char"
+                    | "-fno-unsigned-char"
+                    | "-fno-signed-char"
+                    | "-fshort-wchar"
+                    | "-fwrapv"
+                    | "-fcommon"
+                    | "-fno-common"
+                    | "-fmath-errno"
+                    | "-fno-math-errno"
+                    | "-frounding-math"
+                    | "-fno-trapping-math"
+            )
+        {
+            cmd.arg(opt);
+        }
+    }
+    let build = cmd.output().expect("run host reference compiler");
+    assert!(
+        build.status.success(),
+        "C17_TEST_REF_CC: {HOST_CC} failed to build '{name}':\n{}",
+        String::from_utf8_lossy(&build.stderr)
+    );
+    let run = run_cmd_with_timeout(
+        &mut Command::new(&exe_path),
+        DEFAULT_RUN_TIMEOUT,
+        name,
+        "ref-cc",
+    );
+    assert_eq!(
+        run.status.code(),
+        Some(0),
+        "C17_TEST_REF_CC: {HOST_CC} binary for '{name}' exited {:?}:\n{}{}",
+        run.status.code(),
+        String::from_utf8_lossy(&run.stdout),
+        String::from_utf8_lossy(&run.stderr)
+    );
+}
+
 // ============================================================================
 // Matrix-aware Compile and Run (main API)
 // ============================================================================
@@ -90,14 +354,20 @@ fn compile_and_run_single(
     args.push(c_path.to_string_lossy().to_string());
     args.extend(extra_opts.iter().cloned());
 
-    let output = run_test_base("c17", &args, &[]);
+    let (output, timed_out) = run_c17_bounded(&args, DEFAULT_COMPILE_TIMEOUT);
+    if timed_out {
+        panic!(
+            "c17 compilation timed out after {}s for {} [config: {}]",
+            DEFAULT_COMPILE_TIMEOUT.as_secs(),
+            name,
+            config_name
+        );
+    }
 
-    if !output.status.success() {
+    if !output.success {
         eprintln!(
             "c17 compilation failed for {} [config: {}]:\n{}",
-            name,
-            config_name,
-            String::from_utf8_lossy(&output.stderr)
+            name, config_name, output.stderr
         );
         return -1;
     }
@@ -167,19 +437,28 @@ pub fn compile_and_run_two_units(
     args.push(b.path().to_string_lossy().to_string());
     args.extend(extra_opts.iter().cloned());
 
-    let output = run_test_base("c17", &args, &[]);
-    if !output.status.success() {
+    let (output, timed_out) = run_c17_bounded(&args, DEFAULT_COMPILE_TIMEOUT);
+    if timed_out {
+        panic!(
+            "c17 timed out after {}s building two units for {}",
+            DEFAULT_COMPILE_TIMEOUT.as_secs(),
+            name
+        );
+    }
+    if !output.success {
         eprintln!(
             "c17 failed to build {} from two units:\n{}",
-            name,
-            String::from_utf8_lossy(&output.stderr)
+            name, output.stderr
         );
         return -1;
     }
 
-    let run_output = Command::new(&exe_path)
-        .output()
-        .expect("failed to run executable");
+    let run_output = run_cmd_with_timeout(
+        &mut Command::new(&exe_path),
+        DEFAULT_RUN_TIMEOUT,
+        name,
+        "two-units",
+    );
     let exit_code = run_output.status.code().unwrap_or(-1);
     report_abnormal_exit(name, "single", &run_output);
     exit_code
@@ -248,10 +527,9 @@ pub fn compile_and_dlopen(name: &str, lib_src: &str, main_src: &str, extra_opts:
         return -1;
     }
 
-    let out = Command::new(&exe)
-        .current_dir(dir.path())
-        .output()
-        .expect("failed to run dlopen driver");
+    let mut dl_cmd = Command::new(&exe);
+    dl_cmd.current_dir(dir.path());
+    let out = run_cmd_with_timeout(&mut dl_cmd, DEFAULT_RUN_TIMEOUT, name, "dlopen");
     let code = out.status.code().unwrap_or(-1);
     if code != 0 {
         eprintln!(
@@ -267,7 +545,20 @@ pub fn compile_and_dlopen(name: &str, lib_src: &str, main_src: &str, extra_opts:
 
 /// Compile inline C code and run with all matrix configurations.
 /// Returns 0 if all configurations pass, or the first non-zero exit code on failure.
+///
+/// When `C17_TEST_REF_CC=1` is set, also builds and runs `content` with the
+/// host reference compiler (`HOST_CC -O2`) to cross-check test expectations.
 pub fn compile_and_run(name: &str, content: &str, extra_opts: &[String]) -> i32 {
+    let code = compile_and_run_c17_only(name, content, extra_opts);
+    if code == 0 && ref_cc_enabled() {
+        verify_with_host_ref_cc(name, content, extra_opts);
+    }
+    code
+}
+
+/// Like [`compile_and_run`], but skips the `C17_TEST_REF_CC=1` host-compiler
+/// cross-check (for tests exercising c17-specific behavior).
+pub fn compile_and_run_c17_only(name: &str, content: &str, extra_opts: &[String]) -> i32 {
     for (config_name, matrix_flags) in COMPILE_MATRIX {
         // Combine matrix flags with caller's extra options
         let mut combined: Vec<String> = matrix_flags.iter().map(|s| s.to_string()).collect();
@@ -330,12 +621,14 @@ pub struct C17Run {
 /// EXAMPLE 1 and EXAMPLE 3 describe. Driver tests need the raw vector.
 pub fn run_c17(args: &[&str]) -> C17Run {
     let owned: Vec<String> = args.iter().map(|s| s.to_string()).collect();
-    let output = run_test_base("c17", &owned, &[]);
-    C17Run {
-        stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
-        stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
-        success: output.status.success(),
-    }
+    let (run, timed_out) = run_c17_bounded(&owned, DEFAULT_COMPILE_TIMEOUT);
+    assert!(
+        !timed_out,
+        "c17 {:?} timed out after {}s",
+        args,
+        DEFAULT_COMPILE_TIMEOUT.as_secs()
+    );
+    run
 }
 
 /// Compile `content` with `-S`, killing c17 if it has not finished within
@@ -453,15 +746,27 @@ pub fn compile_with_host_cc(name: &str, c17_unit: &str, host_unit: &str) -> Opti
 }
 
 /// Run a child command with a wall-clock timeout so an infinite-loop miscompile
-/// fails with a named error instead of hanging CI (TEST-6).
-fn run_cmd_with_timeout(
-    cmd: &mut Command,
-    timeout: Duration,
-    name: &str,
-    config_name: &str,
-) -> std::process::Output {
+/// fails with a named error instead of hanging CI.
+///
+/// Captures stdout/stderr via scratch files instead of pipes so a binary that
+/// writes more than the OS pipe buffer (~64 KiB) cannot deadlock while we poll
+/// `try_wait`.
+fn try_run_cmd_with_timeout(cmd: &mut Command, timeout: Duration) -> Option<std::process::Output> {
     use std::process::Stdio;
-    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let out_file = plib::tmp::Builder::new()
+        .prefix("c17_run_out_")
+        .tempfile()
+        .expect("stdout tempfile");
+    let err_file = plib::tmp::Builder::new()
+        .prefix("c17_run_err_")
+        .tempfile()
+        .expect("stderr tempfile");
+    cmd.stdout(Stdio::from(
+        out_file.as_file().try_clone().expect("clone stdout"),
+    ))
+    .stderr(Stdio::from(
+        err_file.as_file().try_clone().expect("clone stderr"),
+    ));
     // Retry briefly on ETXTBSY (parallel tests racing with linker fd close).
     let mut child = {
         let mut attempt = 0;
@@ -479,26 +784,45 @@ fn run_cmd_with_timeout(
     let start = Instant::now();
     loop {
         match child.try_wait().expect("try_wait failed") {
-            Some(_) => return child.wait_with_output().expect("wait_with_output failed"),
+            Some(status) => {
+                let stdout = std::fs::read(out_file.path()).unwrap_or_default();
+                let stderr = std::fs::read(err_file.path()).unwrap_or_default();
+                return Some(std::process::Output {
+                    status,
+                    stdout,
+                    stderr,
+                });
+            }
             None if start.elapsed() >= timeout => {
                 let _ = child.kill();
                 let _ = child.wait();
-                panic!(
-                    "executable for '{}' [{}] timed out after {}s",
-                    name,
-                    config_name,
-                    timeout.as_secs()
-                );
+                return None;
             }
             None => std::thread::sleep(Duration::from_millis(5)),
         }
     }
 }
 
+fn run_cmd_with_timeout(
+    cmd: &mut Command,
+    timeout: Duration,
+    name: &str,
+    config_name: &str,
+) -> std::process::Output {
+    try_run_cmd_with_timeout(cmd, timeout).unwrap_or_else(|| {
+        panic!(
+            "executable for '{}' [{}] timed out after {}s",
+            name,
+            config_name,
+            timeout.as_secs()
+        )
+    })
+}
+
 /// Compile `src` with both the host reference compiler (`HOST_CC -O2`) and
 /// `c17` at `opt`, run both binaries, and assert identical exit status and
-/// stdout (TEST-1 differential oracle).
-pub fn assert_matches_host_cc(name: &str, src: &str, opt: &str) {
+/// stdout. Returns the verified stdout bytes.
+pub fn assert_matches_host_cc(name: &str, src: &str, opt: &str) -> Vec<u8> {
     let work = work_dir(name);
     let c_path = work.path().join(format!("{name}.c"));
     std::fs::write(&c_path, src).expect("write oracle source");
@@ -563,27 +887,34 @@ pub fn assert_matches_host_cc(name: &str, src: &str, opt: &str) {
         String::from_utf8_lossy(&c17_out.stdout),
         String::from_utf8_lossy(&ref_out.stdout)
     );
+    ref_out.stdout
+}
+
+/// Return the AArch64 user-mode QEMU binary available on `PATH`
+/// (`qemu-aarch64-static` on older Debian/Ubuntu or `qemu-aarch64` on newer
+/// Ubuntu 25.04+/Fedora/Arch where `qemu-user-static` was folded into `qemu-user`).
+pub fn qemu_aarch64() -> Option<&'static str> {
+    static BIN: std::sync::OnceLock<Option<&'static str>> = std::sync::OnceLock::new();
+    *BIN.get_or_init(|| {
+        ["qemu-aarch64-static", "qemu-aarch64"]
+            .into_iter()
+            .find(|tool| tool_on_path(tool))
+    })
 }
 
 /// Whether the aarch64 Linux cross-compilation toolchain
-/// (`aarch64-linux-gnu-gcc` and `qemu-aarch64-static`) is installed.
+/// (`aarch64-linux-gnu-gcc`, `/usr/aarch64-linux-gnu/include`, and
+/// `qemu-aarch64-static` or `qemu-aarch64`) is installed.
 ///
-/// Tests that invoke `aarch64-linux-gnu-gcc` or `qemu-aarch64-static` directly
+/// Tests that invoke `aarch64-linux-gnu-gcc` or `qemu_aarch64()` directly
 /// (such as BTI/PAC enforcement and shared-library TLS probes) must gate on
 /// this check rather than assuming native aarch64 hosts have qemu installed.
 pub fn aarch64_cross_available() -> bool {
     static AVAILABLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *AVAILABLE.get_or_init(|| {
-        ["aarch64-linux-gnu-gcc", "qemu-aarch64-static"]
-            .iter()
-            .all(|tool| {
-                Command::new("sh")
-                    .arg("-c")
-                    .arg(format!("command -v {tool} >/dev/null 2>&1"))
-                    .status()
-                    .map(|st| st.success())
-                    .unwrap_or(false)
-            })
+        std::path::Path::new("/usr/aarch64-linux-gnu/include").is_dir()
+            && tool_on_path("aarch64-linux-gnu-gcc")
+            && qemu_aarch64().is_some()
     })
 }
 
@@ -771,7 +1102,11 @@ fn cross_link_and_capture(name: &str, inputs: &[&str], libs: &[&str]) -> std::pr
     }
 
     let mut link = Command::new("aarch64-linux-gnu-gcc");
-    link.arg("-static").arg("-w").arg("-o").arg(&exe_path);
+    link.arg("-std=gnu17")
+        .arg("-static")
+        .arg("-w")
+        .arg("-o")
+        .arg(&exe_path);
     for input in inputs {
         link.arg(input);
     }
@@ -783,7 +1118,7 @@ fn cross_link_and_capture(name: &str, inputs: &[&str], libs: &[&str]) -> std::pr
         String::from_utf8_lossy(&linked.stderr)
     );
 
-    let mut cmd = Command::new("qemu-aarch64-static");
+    let mut cmd = Command::new(qemu_aarch64().expect("qemu-aarch64 on PATH"));
     cmd.env("QEMU_LD_PREFIX", "/usr/aarch64-linux-gnu")
         .arg(&exe_path);
     run_cmd_with_timeout(&mut cmd, Duration::from_secs(60), name, "aarch64-qemu")
@@ -1225,7 +1560,7 @@ pub fn compile_rejected_with(name: &str, content: &str, extra: &[&str]) -> Strin
         content,
         stderr
     );
-    // A compiler panic/ICE must never satisfy a negative rejection test (TEST-7).
+    // A compiler panic/ICE must never satisfy a negative rejection test.
     assert!(
         !stderr.contains("panicked at") && !stderr.contains("internal compiler error"),
         "'{}' crashed the compiler instead of diagnosing an error:\n{}",
@@ -1353,5 +1688,95 @@ pub fn asm_prefix(asm: &str, defined: &str) -> &'static str {
         "_"
     } else {
         ""
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn outcome_distinguishes_exit_reject_and_link() {
+        assert_eq!(
+            build_and_run("outcome_ok", "int main(void) { return 0; }\n", &[]),
+            Outcome::Exited(0)
+        );
+        assert_eq!(
+            build_and_run("outcome_nz", "int main(void) { return 7; }\n", &[]),
+            Outcome::Exited(7)
+        );
+        assert!(matches!(
+            build_and_run(
+                "outcome_reject",
+                "int main(void) { return undeclared; }\n",
+                &[]
+            ),
+            Outcome::Rejected(ref s) if s.contains("undeclared")
+        ));
+        assert!(matches!(
+            build_and_run(
+                "outcome_link",
+                "extern int missing_sym(void); int main(void) { return missing_sym(); }\n",
+                &[]
+            ),
+            Outcome::LinkFailed(_)
+        ));
+    }
+
+    #[test]
+    fn named_c_suite_runs_all_subtests() {
+        run_named_c_suite(
+            "named_suite_self_test",
+            r#"
+            static int sub_add(void) { C17_CHECK(1 + 2 == 3); return 0; }
+            static int sub_mul(void) { C17_CHECK(6 * 7 == 42); return 0; }
+            int main(void) {
+                C17_RUN(sub_add);
+                C17_RUN(sub_mul);
+                C17_SUMMARY();
+            }
+            "#,
+        );
+    }
+
+    #[test]
+    fn unified_asm_probe_and_scratch_self_test() {
+        let (_dir, path) = scratch("probe_self.c", "int leaf(int x) { return x + 1; }\n");
+        let src = std::fs::read_to_string(&path).unwrap();
+        let asm = asm_probe::asm_for("probe_self", asm_probe::X86_64_LINUX, &src);
+        asm_probe::assert_body_contains(&asm, "leaf", "ret", "leaf returns");
+        assert!(asm_probe::count_in_body(&asm, "leaf", "ret") >= 1);
+        assert!(asm_probe::section_of(&asm, "leaf").is_some());
+        assert!(!asm_probe::asm_symbol("leaf").is_empty());
+        assert!(asm_probe::asm_prefix(&asm, "leaf").is_empty());
+        assert!(!asm_probe::calls_any(&asm, &["printf"]));
+        assert!(asm_probe::mentions(&asm, "leaf"));
+        let su = asm_probe::stack_use("probe_su", asm_probe::X86_64_LINUX, &src, &["-O2"]);
+        assert!(su.contains_key("leaf"));
+        let _ = asm_probe::host_asm("probe_host", &src);
+        let diag_file = _dir.path().join("diag_self.c");
+        std::fs::write(&diag_file, "/* expected-no-diagnostics */\nint ok = 1;\n").unwrap();
+        diag_check::check_diag_file(&diag_file, &[]);
+    }
+
+    #[test]
+    fn stack_use_reads_each_functions_record() {
+        let src = "int leaf(int x) { return x + 1; }\n\
+                   int g(int);\n\
+                   int calls(int x) { return g(x) + g(x + 1); }\n";
+        let x86 = asm_probe::stack_use("stack_use_probe", asm_probe::X86_64_LINUX, src, &["-O2"]);
+        // A leaf at -O2: the return address and the saved %rbp.
+        assert_eq!(x86["leaf"], 16, "{x86:?}");
+        assert!(x86["calls"] >= 16, "{x86:?}");
+        let a64 = asm_probe::stack_use(
+            "stack_use_probe_a64",
+            asm_probe::AARCH64_LINUX,
+            src,
+            &["-O2"],
+        );
+        assert!(
+            a64.contains_key("leaf") && a64.contains_key("calls"),
+            "{a64:?}"
+        );
     }
 }

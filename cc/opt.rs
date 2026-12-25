@@ -394,7 +394,7 @@ pub fn optimize_module(
         let report = optimize_functions(module, types, target, MAX_ITERATIONS);
         // Sweep static functions (and their static data) whose callers were
         // eliminated during per-function optimization so unreferenced helpers
-        // do not reach the linker or trigger stale diagnostics (MEM-2).
+        // do not reach the linker or trigger stale diagnostics.
         inline::sweep_dead_statics(module, false);
         report
     } else {
@@ -731,7 +731,7 @@ int f(void) { if (__builtin_setjmp(buf)) return 7; g(); return 0; }
     }
 
     /// `__builtin_constant_p` must not settle negatively before `instcombine`
-    /// and `libcall_fold` have folded its operand (OPTS-3).
+    /// and `libcall_fold` have folded its operand.
     #[test]
     fn constant_p_waits_for_instcombine_and_libcall_fold() {
         let src = "typedef unsigned long size_t;\n\
@@ -767,7 +767,7 @@ int f(void) { if (__builtin_setjmp(buf)) return 7; g(); return 0; }
     }
 
     /// Non-emitted inline bodies are skipped by the per-function optimizer
-    /// after inlining finishes (OPTS-11).
+    /// after inlining finishes.
     #[test]
     fn non_emitted_functions_are_skipped_by_optimizer() {
         let target = crate::target::Target::host();
@@ -785,7 +785,7 @@ int f(void) { if (__builtin_setjmp(buf)) return 7; g(); return 0; }
 
     /// When a function fails to converge, `report_attribute_calls` must fail
     /// closed with a convergence diagnostic rather than silently acting as if
-    /// the surviving attribute call were final (OPT-3).
+    /// the surviving attribute call were final.
     #[test]
     fn unconverged_function_with_attribute_call_fails_closed() {
         let src = "extern void bad(void) __attribute__((error(\"boom\")));\n\

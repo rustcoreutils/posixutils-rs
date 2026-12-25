@@ -10,7 +10,7 @@
 // refuses them: the x86-64 code model, stack and mitigation options, the
 // stack guard's placement, and the `-f` options of `KBUILD_CFLAGS`. Every
 // refusal is worded as gcc 13 words it. What the options do to the code is
-// `test_asm/codegen_kernel.rs` and `codegen/kernel.rs`.
+// `tests/driver/kernel_asm.rs` and `codegen/kernel.rs`.
 //
 
 use super::{s, WorkDir};

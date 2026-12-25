@@ -64,7 +64,7 @@ impl X86_64CodeGen {
         // Route through `va_list_base(..., Reg::R11)` so spilled `va_list *`
         // pointers are dereferenced instead of overwritten as local objects,
         // and use `Reg::R10` (declared clobbered for `VaStart`) instead of
-        // undeclared `%rax` (X86-2).
+        // undeclared `%rax`.
         let Some((base, base_off)) = self.va_list_base(ap_addr, Reg::R11) else {
             return;
         };

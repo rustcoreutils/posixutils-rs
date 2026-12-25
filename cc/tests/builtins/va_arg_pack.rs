@@ -9,7 +9,7 @@
 // __builtin_va_arg_pack / __builtin_va_arg_pack_len
 //
 
-// The compile-only case is a unit test in cc/test_asm/builtins_va_arg_pack.rs.
+// The compile-only case is a unit test in cc/tests/builtins/va_arg_pack_asm.rs.
 
 use crate::common::{compile_and_run, compile_and_run_optimized};
 

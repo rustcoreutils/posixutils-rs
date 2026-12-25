@@ -13,7 +13,7 @@
 // `<stdatomic.h>` builtins already lowered correctly; ordinary operators did
 // not, so `_Atomic int g; g += 1;` emitted a plain load and a plain store with
 // no lock prefix and no barrier -- code that reads as synchronized and races
-// silently (audit #X1).
+// silently.
 //
 // Everything here funnels through `atomic_lvalue`, which is also where a type
 // too large to operate on lock-free is rejected rather than silently degraded.

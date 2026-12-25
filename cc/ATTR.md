@@ -348,11 +348,11 @@ In order:
    - Unit tests in `cc/ir/` for any IR change.
    - `tests/builtins/has_feature.rs` and
      `diagnostics_recognised_attributes_are_silent` in
-     `tests/diagnostics/mod.rs`: the `__has_attribute` answer and silence.
-   - `tests/diagnostics/mod.rs`: every new warning and error, by message text.
-   - End-to-end behaviour: `tests/codegen/asm_attributes.rs` for symbol and
+     `tests/types_decls/constraints_driver_diag.rs`: the `__has_attribute` answer and silence.
+   - `tests/types_decls/constraints_driver_diag.rs` (or domain `*_diag.rs`): every new warning and error, by message text.
+   - End-to-end behaviour: `tests/inline_asm/asm_attributes.rs` for symbol and
      constructor attributes (assembly checks via `asm_for_with` on both
-     targets), `tests/codegen/inlining.rs` for inlining, `tests/c99/types.rs`
+     targets), `tests/opt/inlining.rs` for inlining, `tests/types_decls/types.rs`
      for type attributes, run with `compile_and_run` /
      `compile_and_run_everywhere`.
 

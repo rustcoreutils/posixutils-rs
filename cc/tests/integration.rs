@@ -6,30 +6,27 @@
 // file in the root directory of this project.
 // SPDX-License-Identifier: MIT
 //
-// Integration test harness for c17
+// Unified integration & compile-only test binary for `c17` and C tools.
 //
-// Test organization by C standard and feature category:
-// - c89/: C89 standard tests (datatypes, operators, control flow, functions, globals, storage)
-// - c99/: C99 extensions (types, features, initializers)
-// - c11/: C11 features (core, atomics)
-// - builtins/: Compiler builtins (bit_ops, memory, intrinsics, math, has_feature)
-// - codegen/: Code generation (regalloc, inline_asm, pic, misc)
-// - diagnostics/: Negative-path tests — programs that must be rejected
-// - driver/: Driver operand handling (multi-TU link, option ordering)
-// - preprocessor/: Preprocessor (macros)
-// - misc/: Miscellaneous (setjmp, stmt_expr)
-// - tools/: Tool tests (cflow, ctags, cxref)
+// Organized by 14 feature/subsystem domains (compile-only asm probes,
+// compile-only diagnostics, and link-and-run tests co-located per domain)
+// inside one binary so `cargo test` maximizes parallel thread execution
+// with minimal link overhead.
 //
 
-mod builtins;
-mod c11;
-mod c89;
-mod c99;
-mod codegen;
 mod common;
-mod cpython;
-mod diagnostics;
+
+mod abi_calls;
+mod atomics;
+mod builtins;
+mod control_flow;
+mod differential;
 mod driver;
-mod misc;
-mod preprocessor;
+mod exprs_ops;
+mod init;
+mod inline_asm;
+mod lex_pp;
+mod opt;
+mod simd_fp;
 mod tools;
+mod types_decls;

@@ -67,24 +67,59 @@ compile() {
 }
 
 if [ -n "$BASE" ]; then
-    diffs=0 compared=0
+    shopt -s nullglob
+    expected_per_run=0
+    for _ in $cpy_files $torture_files; do
+        expected_per_run=$((expected_per_run + 1))
+    done
+    expected_total=$((expected_per_run * 4))
+    diffs=0 compared=0 asym_missing=0 sym_skipped=0 empty_runs=0
     for tgt in x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu; do
+        extra_sys=()
+        if [ "$tgt" = "aarch64-unknown-linux-gnu" ] && [ -d /usr/aarch64-linux-gnu/include ]; then
+            extra_sys=(-isystem /usr/aarch64-linux-gnu/include)
+        fi
         for OPT in -O0 -O2; do
             rm -rf "$WORK/a" "$WORK/b"
-            compile "$BASE" "$WORK/a" --target=$tgt
-            compile "$C17" "$WORK/b" --target=$tgt
+            compile "$BASE" "$WORK/a" --target=$tgt "${extra_sys[@]}"
+            compile "$C17" "$WORK/b" --target=$tgt "${extra_sys[@]}"
+            run_compared=0
+            run_asym=0
             for s in "$WORK"/a/*.s; do
-                b=$WORK/b/$(basename "$s")
+                name=$(basename "$s")
+                b=$WORK/b/$name
+                if [ ! -f "$b" ]; then
+                    echo "MISSING_NEW $tgt $OPT $name (base compiled, new failed)"
+                    asym_missing=$((asym_missing + 1))
+                    run_asym=$((run_asym + 1))
+                    continue
+                fi
                 compared=$((compared + 1))
+                run_compared=$((run_compared + 1))
                 if ! cmp -s "$s" "$b"; then
-                    echo "DIFF $tgt $OPT $(basename "$s")"
+                    echo "DIFF $tgt $OPT $name"
                     diffs=$((diffs + 1))
                 fi
             done
+            for s in "$WORK"/b/*.s; do
+                name=$(basename "$s")
+                if [ ! -f "$WORK/a/$name" ]; then
+                    echo "MISSING_BASE $tgt $OPT $name (new compiled, base failed)"
+                    asym_missing=$((asym_missing + 1))
+                    run_asym=$((run_asym + 1))
+                fi
+            done
+            if [ "$run_compared" -eq 0 ]; then
+                echo "EMPTY_RUN $tgt $OPT compared=0 expected=$expected_per_run"
+                empty_runs=$((empty_runs + 1))
+            elif [ "$((run_compared + run_asym))" -lt "$expected_per_run" ]; then
+                both_skipped=$((expected_per_run - run_compared - run_asym))
+                sym_skipped=$((sym_skipped + both_skipped))
+            fi
         done
     done
-    echo "compared=$compared differ=$diffs"
-    [ "$diffs" = 0 ]
+    echo "compared=$compared expected=$expected_total differ=$diffs asym_missing=$asym_missing sym_skipped=$sym_skipped empty_runs=$empty_runs"
+    [ "$compared" -gt 0 ] && [ "$empty_runs" = 0 ] && [ "$diffs" = 0 ] && [ "$asym_missing" = 0 ]
     exit
 fi
 

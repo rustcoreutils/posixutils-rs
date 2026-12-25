@@ -111,3 +111,138 @@ impl BranchTargets {
         self.labels.contains(symbol)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ir::{BasicBlock, BasicBlockId, Initializer, Instruction, Opcode, Pseudo, PseudoId};
+    use crate::target::Target;
+    use crate::types::TypeTable;
+
+    fn make_fn(name: &str, types: &TypeTable, is_static: bool) -> Function {
+        let mut f = Function::new(name, types.void_id);
+        f.is_static = is_static;
+        let mut bb = BasicBlock::new(BasicBlockId(0));
+        bb.add_insn(Instruction::new(Opcode::Entry));
+        bb.add_insn(Instruction::ret(None));
+        f.add_block(bb);
+        f.entry = BasicBlockId(0);
+        f
+    }
+
+    #[test]
+    fn unprotected_module_produces_empty_plan() {
+        let types = TypeTable::new(&Target::host());
+        let mut m = Module::default();
+        m.add_function(make_fn("pub_fn", &types, false));
+        let mut bt = BranchTargets::plan(&m, false, |_| false);
+        bt.enter("pub_fn");
+        assert!(!bt.active());
+        assert!(!bt.entry("pub_fn"));
+    }
+
+    #[test]
+    fn unoptimized_marks_all_protected_entries_except_nocf_check() {
+        let types = TypeTable::new(&Target::host());
+        let mut m = Module::default();
+        m.add_function(make_fn("ext_fn", &types, false));
+        m.add_function(make_fn("priv_fn", &types, true));
+        let mut nocf = make_fn("nocf_fn", &types, false);
+        nocf.nocf_check = true;
+        m.add_function(nocf);
+
+        let mut bt = BranchTargets::plan(&m, false, |_| true);
+        assert!(bt.entry("ext_fn"));
+        assert!(bt.entry("priv_fn"), "at -O0 static functions stay marked");
+        assert!(!bt.entry("nocf_fn"), "nocf_check suppresses entry marker");
+        bt.enter("nocf_fn");
+        assert!(bt.active(), "nocf_check still belongs to protected set");
+        bt.enter("unknown");
+        assert!(!bt.active());
+    }
+
+    #[test]
+    fn optimized_omits_direct_only_static_but_keeps_indirectly_reachable_statics() {
+        let types = TypeTable::new(&Target::host());
+        let ptr_t = types.void_ptr_id;
+        let mut m = Module::default();
+        m.add_function(make_fn("ext_fn", &types, false));
+        m.add_function(make_fn("direct_only", &types, true));
+        m.add_function(make_fn("taken_in_init", &types, true));
+        let mut used_fn = make_fn("used_static", &types, true);
+        used_fn.symbol_attrs.used = true;
+        m.add_function(used_fn);
+        let mut ctor = make_fn("ctor_static", &types, true);
+        ctor.constructor = Some(None);
+        m.add_function(ctor);
+        let mut dtor = make_fn("dtor_static", &types, true);
+        dtor.destructor = Some(None);
+        m.add_function(dtor);
+
+        m.add_global(
+            "fn_table",
+            ptr_t,
+            Initializer::SymAddr("taken_in_init".to_string()),
+        );
+
+        let bt = BranchTargets::plan(&m, true, |_| true);
+        assert!(bt.entry("ext_fn"));
+        assert!(!bt.entry("direct_only"));
+        assert!(bt.entry("taken_in_init"));
+        assert!(bt.entry("used_static"));
+        assert!(bt.entry("ctor_static"));
+        assert!(bt.entry("dtor_static"));
+    }
+
+    #[test]
+    fn per_function_protect_predicate_isolates_unprotected_functions() {
+        let types = TypeTable::new(&Target::host());
+        let mut m = Module::default();
+        m.add_function(make_fn("prot", &types, false));
+        m.add_function(make_fn("unprot", &types, false));
+
+        let mut bt = BranchTargets::plan(&m, true, |f| f.name == "prot");
+        assert!(bt.entry("prot"));
+        assert!(!bt.entry("unprot"));
+        bt.enter("prot");
+        assert!(bt.active());
+        bt.enter("unprot");
+        assert!(!bt.active());
+    }
+
+    #[test]
+    fn label_targets_include_only_address_taken_blocks() {
+        let types = TypeTable::new(&Target::host());
+        let mut m = Module::default();
+        let mut f = Function::new("dispatch", types.void_id);
+        f.takes_label_addr = true;
+        let b1_sym = BasicBlockId(1).label_symbol("dispatch");
+        let b2_sym = BasicBlockId(2).label_symbol("dispatch");
+        f.add_pseudo(Pseudo::sym(PseudoId(1), b1_sym.clone()));
+
+        let mut b0 = BasicBlock::new(BasicBlockId(0));
+        b0.add_insn(Instruction::new(Opcode::Entry));
+        b0.add_insn(Instruction::sym_addr(
+            PseudoId(2),
+            PseudoId(1),
+            types.void_ptr_id,
+        ));
+        b0.add_insn(Instruction::ret(None));
+        let mut b1 = BasicBlock::new(BasicBlockId(1));
+        b1.add_insn(Instruction::ret(None));
+        let mut b2 = BasicBlock::new(BasicBlockId(2));
+        b2.add_insn(Instruction::ret(None));
+        f.add_block(b0);
+        f.add_block(b1);
+        f.add_block(b2);
+        f.entry = BasicBlockId(0);
+        m.add_function(f);
+
+        let bt = BranchTargets::plan(&m, true, |_| true);
+        assert!(bt.label(&b1_sym), "referenced label block must be marked");
+        assert!(
+            !bt.label(&b2_sym),
+            "unreferenced label block must not be marked"
+        );
+    }
+}

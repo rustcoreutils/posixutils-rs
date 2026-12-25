@@ -1113,7 +1113,7 @@ mod tests {
     }
 
     /// Narrow call returns and narrow compare/float-conversion operands must
-    /// explicitly extend upper bits on AArch64 (A64-1), and narrow spill slots
+    /// explicitly extend upper bits on AArch64, and narrow spill slots
     /// must store at least 32 bits so Darwin reloads never read uninitialized
     /// upper bytes.
     #[test]

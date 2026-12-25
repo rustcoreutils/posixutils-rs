@@ -218,7 +218,7 @@ pub struct FnDie {
 }
 
 /// Record a function's DWARF DIE (parameters in declaration order followed by
-/// sorted user locals). Shared by both x86-64 and AArch64 backends (CALL-9),
+/// sorted user locals). Shared by both x86-64 and AArch64 backends,
 /// parameterized only by the backend's `PseudoId -> Option<VarLocation>` query.
 pub fn collect_fn_die<I: LirInst + EmitAsm>(
     base: &mut CodeGenBase<I>,
@@ -485,7 +485,7 @@ pub fn generate_abbrev_table<I: LirInst + EmitAsm>(base: &mut CodeGenBase<I>) {
         abbrev(base, q.abbrev_void, q.tag, DW_CHILDREN_NO, &[]);
     }
 
-    // Aggregates with member DIEs (CALL-10), in strict ascending code order
+    // Aggregates with member DIEs, in strict ascending code order
     // after `ABBREV_ATOMIC_VOID` (24).
     for (code, tag) in [
         (ABBREV_STRUCT_WITH_MEMBERS, DW_TAG_STRUCTURE_TYPE),
@@ -1248,7 +1248,7 @@ pub fn generate_debug_info<I: LirInst + EmitAsm>(
 mod tests {
     /// DWARF formal parameters keep declaration order (even when promoted),
     /// `__`-prefixed user locals are preserved, and `VERBATIM_MARKER` is
-    /// stripped from `DW_AT_name` (ARCH-7).
+    /// stripped from `DW_AT_name`.
     #[test]
     fn dwarf_preserves_param_order_user_dunder_locals_and_strips_verbatim_marker() {
         let asm = crate::test_compile::asm_for(
@@ -1281,7 +1281,7 @@ mod tests {
         );
     }
 
-    /// CALL-10: `-g -O0` emits `DW_ATE_complex_float` for complex types,
+    /// `-g -O0` emits `DW_ATE_complex_float` for complex types,
     /// `DW_TAG_member` children for structs/unions (including self-referential
     /// pointer cycles), base-type DIEs for `__int128`/`_Float16`/`_Float128`,
     /// and real `DW_AT_location`s for scalar parameters and locals.
@@ -1384,7 +1384,7 @@ mod tests {
         );
     }
 
-    /// BECORE-4: asm-labeled functions and globals keep clean section names
+    /// asm-labeled functions and globals keep clean section names
     /// under `-ffunction-sections -fdata-sections` (no 0x01 bytes) and emit
     /// both `DW_AT_name` (C name) and `DW_AT_linkage_name` (asm label).
     #[test]
@@ -1424,7 +1424,7 @@ mod tests {
         );
     }
 
-    /// BECORE-4: on Mach-O, `__asm__("...")` suppresses the leading `_`
+    /// on Mach-O, `__asm__("...")` suppresses the leading `_`
     /// prefix for definitions, calls, and extern references without any
     /// in-band sentinel byte.
     #[test]

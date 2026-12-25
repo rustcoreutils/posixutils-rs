@@ -162,7 +162,7 @@ struct Paths {
     /// for every use.
     access: Vec<Vec<Access>>,
     /// Cached [`MemLoc`] for `Load`/`Store` instructions, computed once so
-    /// backward scans never re-run `AddrMap::location_of` (MEM-7).
+    /// backward scans never re-run `AddrMap::location_of`.
     locs: Vec<Vec<Option<MemLoc>>>,
     dom: DomTree,
     /// Block-index adjacency lists (dense `0..blocks.len()`), avoiding

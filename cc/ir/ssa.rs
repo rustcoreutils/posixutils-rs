@@ -122,7 +122,7 @@ fn analyze_variables(
             // Only scalars can be promoted, and a volatile or atomic variable
             // must go through memory. At `-g -O0` (`keep_user_locals`), keep
             // named user variables and parameters in their stack homes so a
-            // debugger can inspect every one of them (CALL-10).
+            // debugger can inspect every one of them.
             let debug_pinned = keep_user_locals && !local.synthetic && !name.starts_with('.');
             let promotable = !debug_pinned
                 && local.is_ordinary(types)

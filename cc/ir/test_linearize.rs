@@ -2143,23 +2143,92 @@ float without_proto(a) float a; { return a; }
 float with_double_proto(double a);
 float with_double_proto(a) float a; { return a; }
 ";
-    let module = linearize_source(src, &Target::host());
-    assert!(
-        !insns_of(&module, "with_proto")
-            .iter()
-            .any(|i| i.op == Opcode::FCvtF),
-        "prototyped K&R float parameter should arrive as float, not double"
-    );
-    assert!(
-        insns_of(&module, "without_proto")
-            .iter()
-            .any(|i| i.op == Opcode::FCvtF),
-        "unprototyped K&R float parameter should narrow from double"
-    );
-    assert!(
-        insns_of(&module, "with_double_proto")
-            .iter()
-            .any(|i| i.op == Opcode::FCvtF),
-        "K&R float parameter matching a double prototype should narrow from double"
-    );
+    for target in Target::all_supported() {
+        let module = linearize_source(src, &target);
+        assert!(
+            !insns_of(&module, "with_proto")
+                .iter()
+                .any(|i| i.op == Opcode::FCvtF),
+            "{target:?}: prototyped K&R float parameter should arrive as float, not double"
+        );
+        assert!(
+            insns_of(&module, "without_proto")
+                .iter()
+                .any(|i| i.op == Opcode::FCvtF),
+            "{target:?}: unprototyped K&R float parameter should narrow from double"
+        );
+        assert!(
+            insns_of(&module, "with_double_proto")
+                .iter()
+                .any(|i| i.op == Opcode::FCvtF),
+            "{target:?}: K&R float parameter matching a double prototype should narrow from double"
+        );
+    }
+}
+
+#[test]
+fn test_linearize_core_constructs_across_all_supported_targets() {
+    let src = r#"
+struct Pair { int a; long b; };
+struct Bits { int s : 5; unsigned u : 11; };
+
+long sum_pair(struct Pair p) { return p.a + p.b; }
+int read_bits(struct Bits b) { return b.s + (int)b.u; }
+long double ld_add(long double a, long double b) { return a + b; }
+double _Complex c_add(double _Complex a, double _Complex b) { return a + b; }
+int dispatch(int x) {
+    switch (x) {
+    case 0: return 10;
+    case 1: return 20;
+    case 2: return 30;
+    default: return -1;
+    }
+}
+int atomic_inc(_Atomic int *p) { return __c11_atomic_fetch_add(p, 1, 5); }
+"#;
+    for target in Target::all_supported() {
+        let module = linearize_source(src, &target);
+        assert_eq!(module.functions.len(), 6, "{target:?}");
+        for func in &module.functions {
+            assert!(
+                !func.blocks.is_empty(),
+                "{target:?}: empty function {}",
+                func.name
+            );
+        }
+        // long double is IEEE binary64 (64-bit) on Apple ARM64 vs >64-bit elsewhere
+        let ld_fadd = insns_of(&module, "ld_add")
+            .into_iter()
+            .find(|i| i.op == Opcode::FAdd)
+            .unwrap_or_else(|| panic!("{target:?}: ld_add missing FAdd"));
+        if target.arch == crate::target::Arch::Aarch64 && target.os == crate::target::Os::MacOS {
+            assert_eq!(ld_fadd.size, Bits::new(64), "{target:?}");
+        } else {
+            assert!(
+                ld_fadd.size > Bits::new(64),
+                "{target:?}: {:?}",
+                ld_fadd.size
+            );
+        }
+        // Complex double addition lowers to two FAdd instructions (real + imag)
+        let c_fadds = insns_of(&module, "c_add")
+            .into_iter()
+            .filter(|i| i.op == Opcode::FAdd)
+            .count();
+        assert_eq!(c_fadds, 2, "{target:?}: expected 2 FAdds for complex add");
+        // Switch lowers to Opcode::Switch
+        assert!(
+            insns_of(&module, "dispatch")
+                .iter()
+                .any(|i| i.op == Opcode::Switch),
+            "{target:?}: dispatch missing Switch"
+        );
+        // C11 atomic fetch-add lowers to Opcode::AtomicFetchAdd
+        assert!(
+            insns_of(&module, "atomic_inc")
+                .iter()
+                .any(|i| i.op == Opcode::AtomicFetchAdd),
+            "{target:?}: atomic_inc missing AtomicFetchAdd"
+        );
+    }
 }

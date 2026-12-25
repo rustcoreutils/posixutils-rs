@@ -13,7 +13,7 @@
 // `strncat` and `sprintf` of a string whose length is known.
 //
 
-// The assembly cases are unit tests in cc/test_asm/builtins_copy_fold.rs.
+// The assembly cases are unit tests in cc/tests/builtins/copy_fold_asm.rs.
 
 use crate::common::{compile_and_run, compile_and_run_aarch64};
 

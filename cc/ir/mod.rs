@@ -3363,7 +3363,7 @@ pub struct LocalVar {
     pub explicit_align: Option<u32>,
     /// True for compiler-introduced temporaries (sret/2reg/vaarg/VLA/EH slots)
     /// that must not appear in DWARF debug info; user locals with reserved
-    /// prefixes like `__x` keep `synthetic: false` (ARCH-7).
+    /// prefixes like `__x` keep `synthetic: false`.
     pub synthetic: bool,
 }
 

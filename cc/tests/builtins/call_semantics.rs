@@ -28,7 +28,7 @@ use crate::common::compile_and_run;
 /// compiled, and wrote through into `z`.
 #[test]
 fn builtin_library_call_result_is_not_an_lvalue() {
-    // The diagnostic half is a unit test in cc/test_asm/builtins_call_semantics.rs.
+    // The diagnostic half is a unit test in cc/tests/builtins/call_semantics_asm.rs.
 
     // The GNU operators the accessors are built from are still lvalues.
     let code = r#"

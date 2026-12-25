@@ -824,7 +824,7 @@ impl X86_64CodeGen {
     /// Emit integer to long double conversion.
     ///
     /// Convert a signed or unsigned integer (`SCvtF`/`UCvtF`) to x87 80-bit
-    /// `long double` (X86-4).
+    /// `long double`.
     ///
     /// - Signed 8/16/32-bit: sign-extend to 32-bit in `%r10`, spill to scratch,
     ///   `fildl`.
@@ -1248,7 +1248,7 @@ mod tests {
     }
 
     /// Unsigned 32-bit and 64-bit conversions to `long double` must not treat
-    /// high-bit values as negative (`fildl` / bare `fildq`) (X86-4).
+    /// high-bit values as negative (`fildl` / bare `fildq`).
     #[test]
     fn unsigned_to_long_double_uses_unsigned_x87_sequences() {
         let asm = crate::test_compile::asm_for(
@@ -1268,7 +1268,7 @@ mod tests {
     }
 
     /// `_Thread_local __int128` loads and stores must use TLS addressing,
-    /// never RIP-relative `t128(%rip)` (X86-3).
+    /// never RIP-relative `t128(%rip)`.
     #[test]
     fn tls_int128_uses_tls_addressing() {
         let asm = crate::test_compile::asm_for(
@@ -1290,7 +1290,7 @@ mod tests {
 
     /// `va_start(*p, n)` when `p` is spilled must dereference the spilled
     /// pointer via `va_list_base` instead of writing `gp_offset` at `offset(%rbp)`
-    /// or clobbering `%rax` (X86-2).
+    /// or clobbering `%rax`.
     #[test]
     fn va_start_on_spilled_pointer_dereferences_slot() {
         let asm = crate::test_compile::asm_for(

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 #
-# Open-ended rotating-seed differential fuzzer gate for c17 (TEST-1).
+# Open-ended rotating-seed differential fuzzer gate for c17.
 #
 # Generates bounded batches of UB-free C programs with rotating seeds, compiles
 # each with c17 (-O0 and -O2, with C17_VERIFY_REGALLOC=1) and a reference

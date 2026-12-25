@@ -201,4 +201,110 @@ mod tests {
         assert_eq!(ops[2], Opcode::Nop, "the dropped local's marker goes");
         assert_eq!(ops[3], Opcode::LifetimeEnd, "the kept one stays");
     }
+
+    #[test]
+    fn unreferenced_local_drops_both_local_and_sym_pseudo_and_rebuilds_index() {
+        for target in Target::all_supported() {
+            let types = TypeTable::new(&target);
+            let mut func = Function::new("f", types.int_id);
+            func.add_pseudo(Pseudo::sym(PseudoId(0), "dead.0".into()));
+            func.add_local("dead.0", PseudoId(0), types.int_id, None, None);
+            func.add_pseudo(Pseudo::sym(PseudoId(1), "live.1".into()));
+            func.add_local("live.1", PseudoId(1), types.int_id, None, None);
+            func.add_pseudo(Pseudo::reg(PseudoId(2), 2));
+
+            let mut bb = BasicBlock::new(BasicBlockId(0));
+            bb.add_insn(Instruction::new(Opcode::Entry));
+            bb.add_insn(Instruction::load(
+                PseudoId(2),
+                PseudoId(1),
+                0,
+                types.int_id,
+                Bits::new(32),
+            ));
+            bb.add_insn(Instruction::ret(Some(PseudoId(2))));
+            func.blocks.push(bb);
+            func.entry = BasicBlockId(0);
+
+            mem2reg(&mut func);
+            assert!(!func.locals.contains_key("dead.0"));
+            assert!(func.get_pseudo(PseudoId(0)).is_none());
+            assert!(func.locals.contains_key("live.1"));
+            assert!(func.get_pseudo(PseudoId(1)).is_some());
+            assert!(func.get_pseudo(PseudoId(2)).is_some());
+        }
+    }
+
+    #[test]
+    fn address_taken_local_via_symaddr_is_kept() {
+        let types = TypeTable::new(&Target::host());
+        let mut func = Function::new("f", types.void_ptr_id);
+        func.add_pseudo(Pseudo::sym(PseudoId(0), "escaped.0".into()));
+        func.add_local("escaped.0", PseudoId(0), types.int_id, None, None);
+        func.add_pseudo(Pseudo::reg(PseudoId(1), 1));
+
+        let mut bb = BasicBlock::new(BasicBlockId(0));
+        bb.add_insn(Instruction::new(Opcode::Entry));
+        bb.add_insn(Instruction::sym_addr(
+            PseudoId(1),
+            PseudoId(0),
+            types.void_ptr_id,
+        ));
+        bb.add_insn(Instruction::ret(Some(PseudoId(1))));
+        func.blocks.push(bb);
+        func.entry = BasicBlockId(0);
+
+        mem2reg(&mut func);
+        assert!(func.locals.contains_key("escaped.0"));
+        assert!(func.get_pseudo(PseudoId(0)).is_some());
+    }
+
+    #[test]
+    fn call_target_receiving_struct_return_keeps_its_local() {
+        let types = TypeTable::new(&Target::host());
+        let mut func = Function::new("f", types.void_id);
+        func.add_pseudo(Pseudo::sym(PseudoId(0), "__2reg_0".into()));
+        func.add_local("__2reg_0", PseudoId(0), types.long_id, None, None);
+
+        let mut bb = BasicBlock::new(BasicBlockId(0));
+        bb.add_insn(Instruction::new(Opcode::Entry));
+        let mut call = Instruction::new(Opcode::Call);
+        call.target = Some(PseudoId(0));
+        call.extra_mut().func_name = Some("callee".into());
+        bb.add_insn(call);
+        bb.add_insn(Instruction::ret(None));
+        func.blocks.push(bb);
+        func.entry = BasicBlockId(0);
+
+        mem2reg(&mut func);
+        assert!(func.locals.contains_key("__2reg_0"));
+        assert!(func.get_pseudo(PseudoId(0)).is_some());
+    }
+
+    #[test]
+    fn multi_block_liveness_keeps_secondary_block_user_and_drops_dead() {
+        let types = TypeTable::new(&Target::host());
+        let mut func = Function::new("f", types.void_id);
+        func.add_pseudo(Pseudo::sym(PseudoId(0), "used_later.0".into()));
+        func.add_local("used_later.0", PseudoId(0), types.int_id, None, None);
+        func.add_pseudo(Pseudo::sym(PseudoId(1), "never_used.1".into()));
+        func.add_local("never_used.1", PseudoId(1), types.int_id, None, None);
+        func.add_pseudo(Pseudo::val(PseudoId(2), 42));
+
+        let mut b0 = BasicBlock::new(BasicBlockId(0));
+        b0.add_insn(Instruction::new(Opcode::Entry));
+        b0.add_insn(Instruction::br(BasicBlockId(1)));
+        let mut b1 = BasicBlock::new(BasicBlockId(1));
+        let mut st = Instruction::store(PseudoId(2), PseudoId(0), 0, types.int_id, Bits::new(32));
+        st.is_volatile = true;
+        b1.add_insn(st);
+        b1.add_insn(Instruction::ret(None));
+        func.blocks.push(b0);
+        func.blocks.push(b1);
+        func.entry = BasicBlockId(0);
+
+        mem2reg(&mut func);
+        assert!(func.locals.contains_key("used_later.0"));
+        assert!(!func.locals.contains_key("never_used.1"));
+    }
 }

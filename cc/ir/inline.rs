@@ -247,8 +247,7 @@ impl InlineCandidate {
         2 + self.param_count
     }
 
-    /// Net instruction growth from splicing this callee at one call site
-    /// (MEM-6).
+    /// Net instruction growth from splicing this callee at one call site.
     fn net_growth(&self) -> usize {
         self.estimated_size.saturating_sub(self.call_cost())
     }
@@ -256,7 +255,7 @@ impl InlineCandidate {
     /// Whether splicing this callee adds no stack frame space and no
     /// appreciable code size over the call it replaces (e.g. a field accessor
     /// or single-statement mutator). Such callees are exempt from caller-size
-    /// and recursive-caller caps (MEM-6).
+    /// and recursive-caller caps.
     fn never_grows(&self) -> bool {
         !self.adds_frame_space && self.estimated_size <= 3 + self.param_count
     }
@@ -316,7 +315,7 @@ fn build_call_edges(module: &Module, members: &[usize]) -> Vec<Vec<usize>> {
         .collect()
 }
 
-/// Iterative Tarjan's strongly connected components algorithm (MEM-10).
+/// Iterative Tarjan's strongly connected components algorithm.
 ///
 /// Returns SCCs in reverse topological order (sinks/callees before sources/
 /// callers) without recursing on the host stack, so arbitrarily deep call
@@ -408,7 +407,7 @@ fn call_cycles(module: &Module, member: impl Fn(&Function) -> bool) -> Vec<Vec<u
 }
 
 /// Compute a bottom-up (callees-before-callers) traversal order over all
-/// functions in `module` via Tarjan's strongly connected components (OPTS-1).
+/// functions in `module` via Tarjan's strongly connected components.
 ///
 /// Processing callees before their callers and refreshing each callee's
 /// `InlineCandidate` immediately after it finishes ensures every caller sees
@@ -598,7 +597,7 @@ fn should_inline(
 
     // A tiny frame-free accessor (e.g. `return p->tok;` or `p->pos++`) adds no
     // stack frame and no appreciable code size over the call it replaces, so
-    // exempt it from the caller-size, recursive-stack, and growth caps (MEM-6).
+    // exempt it from the caller-size, recursive-stack, and growth caps.
     if candidate.never_grows() {
         return true;
     }
@@ -643,7 +642,7 @@ fn should_inline(
 
     // Growth limit (GCC-style): once a function is "large," limit how much
     // further it can grow. Count net growth (callee minus the call overhead it
-    // replaces) against the caller's pre-pass baseline (MEM-6).
+    // replaces) against the caller's pre-pass baseline.
     let new_size = caller_size + candidate.net_growth();
     let base = caller
         .original
@@ -816,7 +815,7 @@ impl<'a> InlineContext<'a> {
 
     /// `name`, from the callee, as this copy of it spells it in the caller.
     /// Leading dot keeps inlined locals outside the C identifier namespace so
-    /// no user local variable can ever collide with an inlined copy (OPTS-5).
+    /// no user local variable can ever collide with an inlined copy.
     fn mangle(&self, name: &str) -> String {
         format!(".inl.{}.{}.{}", self.callee_name, self.inline_id, name)
     }
@@ -1081,7 +1080,7 @@ fn clone_ret(
             } else if insn.returns_aggregate_address() || callee_func.ret_is_address {
                 // The callee hands back the address of an aggregate or `_Complex`
                 // return value; copy its bytes into the caller's result local
-                // (`__2reg` / `__cret`) using real integer chunk types (OPTS-6).
+                // (`__2reg` / `__cret`) using real integer chunk types.
                 let src_addr = ctx.remap_pseudo(*ret_val, callee_func);
                 let fallback_typ = insn.typ.unwrap_or(types.ulong_id);
                 let copy = memexpand::chunk_copy(
@@ -1720,8 +1719,7 @@ fn reorder_blocks_topologically(func: &mut Function) {
 /// Runs at `-O0` too, where `should_inline` admits nothing but
 /// `__attribute__((always_inline))` functions. Visits functions bottom-up by
 /// call-graph SCC and updates each function's analyzed size immediately after
-/// splicing into it so callers never make decisions on stale callee sizes
-/// (OPTS-1).
+/// splicing into it so callers never make decisions on stale callee sizes.
 pub fn run(module: &mut Module, types: &TypeTable, opt: Optimization) -> bool {
     // `flatten` asks for inlining only when optimizing, as in gcc.
     let flattening = opt.optimizes() && module.functions.iter().any(|f| f.is_flatten);
@@ -1851,7 +1849,7 @@ pub fn run(module: &mut Module, types: &TypeTable, opt: Optimization) -> bool {
         }
     }
 
-    // Reorder blocks only in functions modified by inlining (OPTS-8).
+    // Reorder blocks only in functions modified by inlining.
     for (idx, &modified) in modified_funcs.iter().enumerate() {
         if modified {
             reorder_blocks_topologically(&mut module.functions[idx]);
@@ -1944,7 +1942,7 @@ fn remove_dead_functions(module: &mut Module, only_inline: bool) {
 
 /// Remove each of `orphans` -- static objects that may have lost their last
 /// reference -- that nothing left in the module names and that is not `used`,
-/// in a single O(V + E) worklist BFS (MEM-5).
+/// in a single O(V + E) worklist BFS.
 fn remove_unreferenced_orphans(module: &mut Module, orphans: &mut HashSet<String>) {
     if orphans.is_empty() {
         return;
@@ -2035,7 +2033,7 @@ fn remove_tables_of_dead_labels(module: &mut Module, mut dead: HashSet<String>) 
 /// The functions the program can reach: each one `is_root` keeps for its own
 /// sake, and each one a global, an alias or a reachable function refers to.
 /// Runs a single O(V + E) worklist BFS so each reachable function is scanned
-/// once instead of once per call-graph depth (MEM-5).
+/// once instead of once per call-graph depth.
 fn live_functions(module: &Module, is_root: impl Fn(&Function) -> bool) -> HashSet<String> {
     let name_to_idx: HashMap<&str, usize> = module
         .functions
@@ -4111,7 +4109,7 @@ int caller(int n, int a, int b) {
     }
 
     /// Bottom-up inlining with fresh post-inline callee sizes prevents
-    /// exponential code blowup on a 14-level doubling call chain (OPTS-1).
+    /// exponential code blowup on a 14-level doubling call chain.
     #[test]
     fn bottom_up_inlining_caps_doubling_call_chain() {
         let src = "int leaf(int);\n\
@@ -4143,7 +4141,7 @@ int caller(int n, int a, int b) {
 
     /// Inlined local variable names live outside the C identifier namespace so
     /// a user local named `sq_inline0_t` never collides with an inlined copy
-    /// of `sq`'s local `t` (OPTS-5).
+    /// of `sq`'s local `t`.
     #[test]
     fn inlined_local_names_never_collide_with_user_identifiers() {
         let src = "static inline __attribute__((always_inline)) int sq(int x) {\n\
@@ -4172,7 +4170,7 @@ int caller(int n, int a, int b) {
     }
 
     /// An `always_inline` `_Complex`-returning function must inline cleanly
-    /// into its caller's `__cret` slot (OPTS-6).
+    /// into its caller's `__cret` slot.
     #[test]
     fn always_inline_complex_return_inlines_cleanly() {
         let src = "extern inline __attribute__((always_inline, gnu_inline))\n\
@@ -4199,7 +4197,7 @@ int caller(int n, int a, int b) {
 
     /// Tiny frame-free accessors (e.g. `return p->tok;` and `p->pos++`) must
     /// still inline into recursive and very large callers instead of being
-    /// blocked by instruction-count caps (MEM-6).
+    /// blocked by instruction-count caps.
     #[test]
     fn tiny_frame_free_accessors_inline_into_recursive_and_large_callers() {
         let accessor = InlineCandidate {
@@ -4231,7 +4229,7 @@ int caller(int n, int a, int b) {
     }
 
     /// Iterative Tarjan SCC handles deep call chains without recursing on the
-    /// host stack and yields callees before callers (MEM-10).
+    /// host stack and yields callees before callers.
     #[test]
     fn iterative_tarjan_sccs_handles_deep_chain_and_cycles() {
         let depth = 10_000usize;

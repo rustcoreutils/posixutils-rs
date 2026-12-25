@@ -1126,7 +1126,7 @@ fn test_token_no_expand_blue_paint_flag() {
     token.no_expand = true;
     assert!(token.no_expand);
     // Replacing `Option<HashSet<String>>` with a single `bool` keeps `Token`
-    // compact (LEXPP-2).
+    // compact.
     assert!(
         std::mem::size_of::<Token>() <= 56,
         "Token size regressed to {} bytes",

@@ -34,7 +34,7 @@ fn run_cxref(args: &[&str]) -> (String, String, bool) {
 fn tools_cxref_mega() {
     // ========== BASIC CXREF ==========
     {
-        let (stdout, stderr, success) = run_cxref(&["tests/cxref/test.c"]);
+        let (stdout, stderr, success) = run_cxref(&["tests/tools/cases/cxref_test.c"]);
 
         assert!(success, "cxref failed: {}", stderr);
 
@@ -63,7 +63,7 @@ fn tools_cxref_mega() {
 
     // ========== DEFINITIONS MARKED ==========
     {
-        let (stdout, _stderr, success) = run_cxref(&["tests/cxref/test.c"]);
+        let (stdout, _stderr, success) = run_cxref(&["tests/tools/cases/cxref_test.c"]);
 
         assert!(success);
 
@@ -79,14 +79,14 @@ fn tools_cxref_mega() {
 
     // ========== SILENT MODE ==========
     {
-        let (stdout, stderr, success) = run_cxref(&["-s", "tests/cxref/test.c"]);
+        let (stdout, stderr, success) = run_cxref(&["-s", "tests/tools/cases/cxref_test.c"]);
 
         assert!(success, "cxref -s failed: {}", stderr);
 
         // In silent mode, filenames should not appear
         let lines_without_filename = stdout
             .lines()
-            .filter(|line| !line.contains("tests/cxref/test.c"))
+            .filter(|line| !line.contains("tests/tools/cases/cxref_test.c"))
             .count();
 
         let total_lines = stdout.lines().count();
@@ -103,8 +103,11 @@ fn tools_cxref_mega() {
         let temp_dir = TempDir::new().unwrap();
         let output_file = temp_dir.path().join("xref.txt");
 
-        let (_, stderr, success) =
-            run_cxref(&["-o", output_file.to_str().unwrap(), "tests/cxref/test.c"]);
+        let (_, stderr, success) = run_cxref(&[
+            "-o",
+            output_file.to_str().unwrap(),
+            "tests/tools/cases/cxref_test.c",
+        ]);
 
         assert!(success, "cxref -o failed: {}", stderr);
         assert!(output_file.exists(), "Output file should be created");
@@ -118,7 +121,7 @@ fn tools_cxref_mega() {
 
     // ========== SYMBOL REFERENCES ==========
     {
-        let (stdout, _stderr, success) = run_cxref(&["tests/cxref/test.c"]);
+        let (stdout, _stderr, success) = run_cxref(&["tests/tools/cases/cxref_test.c"]);
 
         assert!(success);
 
@@ -141,7 +144,7 @@ fn tools_cxref_mega() {
 
     // ========== FUNCTION SCOPE ==========
     {
-        let (stdout, _stderr, success) = run_cxref(&["tests/cxref/test.c"]);
+        let (stdout, _stderr, success) = run_cxref(&["tests/tools/cases/cxref_test.c"]);
 
         assert!(success);
 

@@ -6,7 +6,7 @@
 // file in the root directory of this project.
 // SPDX-License-Identifier: MIT
 //
-// Unified per-signature calling-convention layout (CALL-1 / CALL-8 / TEST-6).
+// Unified per-signature calling-convention layout.
 //
 // Computes the complete placement of every argument and the return value once
 // per call signature for all supported conventions:
@@ -884,7 +884,7 @@ mod tests {
         }
     }
 
-    /// TEST-6 golden table: System V AMD64 calling convention.
+    /// Golden table: System V AMD64 calling convention.
     /// Verified against gcc 13.3 & clang 18.1 x86-64 Linux.
     #[test]
     fn golden_sysv_amd64_layout() {
@@ -1081,7 +1081,7 @@ mod tests {
         assert_eq!(s20_layout.named_stack_end, 24);
     }
 
-    /// TEST-6 golden table: Microsoft x64 / Win64 calling convention.
+    /// Golden table: Microsoft x64 / Win64 calling convention.
     #[test]
     fn golden_win64_layout() {
         let target = Target::new(Arch::X86_64, Os::Linux);
@@ -1184,7 +1184,7 @@ mod tests {
         assert_eq!(layout.stack_bytes, 48);
     }
 
-    /// TEST-6 golden table: AAPCS64 Linux vs Apple ARM64 PCS (named & variadic).
+    /// Golden table: AAPCS64 Linux vs Apple ARM64 PCS (named & variadic).
     /// Verified against aarch64-linux-gnu-gcc 13.3 and clang --target=arm64-apple-darwin.
     #[test]
     fn golden_aapcs64_linux_and_darwin_layout() {

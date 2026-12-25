@@ -1234,7 +1234,7 @@ impl X86_64CodeGen {
                 self.reject_tls_operand(name);
                 if self.needs_got_access(name) {
                     // Load GOT address into `dest_reg` itself so no live
-                    // scratch register (like `%r11`) is clobbered (X86-5).
+                    // scratch register (like `%r11`) is clobbered.
                     let dest64 = self.reg_name_64(dest_reg);
                     self.push_lir(X86Inst::Directive(Directive::Raw(format!(
                         "movq {}@GOTPCREL(%rip), %{}",
@@ -1295,7 +1295,7 @@ impl X86_64CodeGen {
                 if self.needs_got_access(name) {
                     // Pick a register known free at this asm statement rather
                     // than blindly clobbering `%r11`, preserving it on the
-                    // stack if none is free (X86-5).
+                    // stack if none is free.
                     let free_scratch = self
                         .asm_free_regs
                         .get(&self.insn_pos)

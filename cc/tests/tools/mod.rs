@@ -6,10 +6,6 @@
 // file in the root directory of this project.
 // SPDX-License-Identifier: MIT
 //
-// Tool Tests
-//
-// Tests for cflow, ctags, and cxref tools.
-//
 
 mod cflow;
 mod ctags;

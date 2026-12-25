@@ -1759,7 +1759,7 @@ impl Parser<'_> {
                 // which node is built; a weak exchange that never fails
                 // spuriously is a conforming weak exchange. If `weak` is not
                 // a constant expression, preserve its side effects before the
-                // exchange (BUILTIN-6).
+                // exchange.
                 let weak_const = self.eval_const_expr(&weak);
                 let is_weak = weak_const.is_some_and(|v| v != 0);
                 let (ptr, expected, desired, succ_order, fail_order) = (

@@ -77,6 +77,16 @@ mod test_overflow_p_constant;
 #[cfg(test)]
 mod test_parser;
 #[cfg(test)]
+mod test_parser_builtins;
+#[cfg(test)]
+mod test_parser_checks;
+#[cfg(test)]
+mod test_parser_semantics;
+#[cfg(test)]
+mod test_parser_stmts;
+#[cfg(test)]
+mod test_parser_types;
+#[cfg(test)]
 mod test_specifiers;
 #[cfg(test)]
 mod test_storage_order;

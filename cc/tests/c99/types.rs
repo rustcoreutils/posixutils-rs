@@ -2500,3 +2500,43 @@ int main(void) {
         code,
     );
 }
+
+#[test]
+fn c99_vector_alignof_matches_gcc() {
+    let code = r#"
+typedef int v8  __attribute__((vector_size(32)));
+typedef int v16 __attribute__((vector_size(64)));
+typedef struct { char a; v8 b; } T5;
+typedef struct { v16 b; } T6;
+typedef union  { char a; v8 b; } U5;
+typedef v8 A8[2];
+typedef struct { T5 t; } N5;
+typedef v8 av8 __attribute__((aligned(32)));
+typedef struct { char a; av8 b; } S_av8;
+typedef struct __attribute__((aligned(32))) { char a; } S_aligned32;
+typedef struct __attribute__((aligned(32))) { v8 b; } S_v8_aligned32;
+typedef struct { char a; int x __attribute__((aligned(32))); } S_mem32;
+typedef av8 A_av8[2];
+
+int main(void) {
+    if (_Alignof(v8) != 16) return 1;
+    if (_Alignof(v16) != 16) return 2;
+    if (_Alignof(T5) != 16) return 3;
+    if (_Alignof(T6) != 16) return 4;
+    if (_Alignof(U5) != 16) return 5;
+    if (_Alignof(A8) != 16) return 6;
+    if (_Alignof(N5) != 16) return 7;
+    if (_Alignof(av8) != 32) return 8;
+    if (_Alignof(S_av8) != 32) return 9;
+    if (_Alignof(S_aligned32) != 32) return 10;
+    if (_Alignof(S_v8_aligned32) != 32) return 11;
+    if (_Alignof(S_mem32) != 32) return 12;
+    if (_Alignof(A_av8) != 32) return 13;
+#if defined(__x86_64__)
+    if (sizeof(T5) != 64 || __builtin_offsetof(T5, b) != 32) return 14;
+#endif
+    return 0;
+}
+"#;
+    compile_and_run_everywhere("vector_alignof_matches_gcc", code);
+}

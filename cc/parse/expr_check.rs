@@ -407,7 +407,12 @@ impl Parser<'_> {
         let (Some(b), Some(i)) = (base.typ, index.typ) else {
             return;
         };
-        let points = |t: TypeId| matches!(self.types.kind(t), TypeKind::Pointer | TypeKind::Array);
+        let points = |t: TypeId| {
+            matches!(
+                self.types.kind(t),
+                TypeKind::Pointer | TypeKind::Array | TypeKind::Vector
+            )
+        };
         let integral = |t: TypeId| self.types.is_integer(t);
         // Symmetric, because `a[i]` is defined as `*(a + i)`: `0[arr]` is
         // legal C. But exactly one side may be the pointer -- `p[q]` with two

@@ -1701,7 +1701,7 @@ impl RegAlloc {
     /// These need 16-byte stack slots and must never be allocated to GP registers.
     fn identify_int128_pseudos(&mut self, func: &Function, types: &TypeTable) {
         for (p, t) in crate::arch::regalloc::arg_pseudo_types(func) {
-            if types.is_plain_int128(t) {
+            if types.kind(t) == crate::types::TypeKind::Int128 {
                 self.int128_pseudos.insert(p);
             }
         }
@@ -1786,7 +1786,7 @@ impl RegAlloc {
                 ArgLoc::Ignored => {}
                 ArgLoc::Stack { offset, is_fp, .. } => {
                     let off = first_off + *offset;
-                    if types.is_plain_int128(*typ) {
+                    if types.kind(*typ) == crate::types::TypeKind::Int128 {
                         self.home_on_stack(pseudo_id, SlotShape::new(16, 16));
                         self.int128_pseudos.insert(pseudo_id);
                         self.int128_incoming.insert(pseudo_id, off);
@@ -1798,7 +1798,7 @@ impl RegAlloc {
                     }
                 }
                 ArgLoc::Regs { pieces, .. } => {
-                    if types.is_plain_int128(*typ) {
+                    if types.kind(*typ) == crate::types::TypeKind::Int128 {
                         self.home_on_stack(pseudo_id, SlotShape::new(16, 16));
                         self.int128_pseudos.insert(pseudo_id);
                     } else if types.is_complex_float(*typ) {

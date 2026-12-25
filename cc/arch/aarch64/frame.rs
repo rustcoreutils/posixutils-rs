@@ -1007,7 +1007,7 @@ impl Aarch64CodeGen {
             match *place {
                 ParamPlace::Absent => {}
                 ParamPlace::Gp { first, count } => {
-                    if types.is_plain_int128(*typ) {
+                    if types.kind(*typ) == TypeKind::Int128 {
                         if let Some(Loc::Stack(offset)) = self.locations.get_ref(pseudo.id) {
                             self.push_lir(Aarch64Inst::Stp {
                                 size: OperandSize::B64,
@@ -1520,7 +1520,7 @@ impl Aarch64CodeGen {
             // sret path has already written it through X8. Narrowed all the
             // same, so that no reader has to re-derive which of the two
             // `kind()` means here.
-            } else if insn.typ.is_some_and(|t| types.is_plain_int128(t)) {
+            } else if insn.typ.is_some_and(|t| types.kind(t) == TypeKind::Int128) {
                 // __int128 return: lo half → X0, hi half → X1
                 let loc = self.get_location(src);
                 if let Loc::Stack(offset) = loc {

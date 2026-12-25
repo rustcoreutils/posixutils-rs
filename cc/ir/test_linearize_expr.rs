@@ -641,6 +641,7 @@ fn test_struct_deref_returns_address() {
         size: ByteSize::new(4),
         align: crate::units::Align::of_bytes(4),
         member_align: crate::units::Align::of_bytes(4),
+        user_align: None,
         is_complete: true,
         transparent: false,
         reverse_order: false,

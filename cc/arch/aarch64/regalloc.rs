@@ -1883,7 +1883,7 @@ impl RegAlloc {
                 // __int128 arrives in an even-aligned register pair, but
                 // always lives in a 16-byte local slot; the prologue spills
                 // the pair into it.
-                ParamPlace::Gp { .. } if types.is_plain_int128(typ) => {
+                ParamPlace::Gp { .. } if types.kind(typ) == TypeKind::Int128 => {
                     self.home_on_stack(pseudo, SlotShape::new(16, 16));
                 }
                 // A scalar, or a composite of at most sixteen bytes in
@@ -2131,7 +2131,7 @@ impl RegAlloc {
         let setval_sizes = crate::arch::regalloc::setval_sizes(func);
         let mut int128_pseudos: HashSet<PseudoId> = crate::arch::regalloc::arg_pseudo_types(func)
             .into_iter()
-            .filter(|(_, t)| types.is_plain_int128(*t))
+            .filter(|(_, t)| types.kind(*t) == TypeKind::Int128)
             .map(|(p, _)| p)
             .collect();
         let mut multi_reg_returns: HashMap<PseudoId, TypeId> = HashMap::new();

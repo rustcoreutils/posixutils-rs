@@ -1388,7 +1388,10 @@ impl<'a> super::linearize::Linearizer<'a> {
                                 elements: nested_elements,
                             } if matches!(
                                 self.types.kind(elem_type),
-                                TypeKind::Struct | TypeKind::Union | TypeKind::Array
+                                TypeKind::Struct
+                                    | TypeKind::Union
+                                    | TypeKind::Array
+                                    | TypeKind::Vector
                             ) && self.types.types_compatible(*cl_type, elem_type) =>
                             {
                                 entry.extend(nested_elements.clone());
@@ -1943,7 +1946,7 @@ impl<'a> super::linearize::Linearizer<'a> {
                 total_size: self.types.byte_size(typ),
                 fields: Vec::new(),
             }),
-            TypeKind::Array => {
+            TypeKind::Array | TypeKind::Vector => {
                 let elem_type = self.types.base_type(typ)?;
                 Some(Initializer::Array {
                     elem_size: self.types.byte_size(elem_type),
@@ -2050,7 +2053,7 @@ impl<'a> super::linearize::Linearizer<'a> {
                     unions.inside(slot_offset),
                 )
             }
-            TypeKind::Array => {
+            TypeKind::Array | TypeKind::Vector => {
                 let elem_type = self.types.base_type(typ)?;
                 let elem_size = self.types.byte_size(elem_type).to_usize();
                 if elem_size == 0 {
@@ -2396,7 +2399,7 @@ impl<'a> super::linearize::Linearizer<'a> {
         let total_size = self.types.byte_size(typ);
 
         match type_kind {
-            TypeKind::Array => {
+            TypeKind::Array | TypeKind::Vector => {
                 let elem_type = self.types.base_type(typ).unwrap_or(self.types.int_id);
 
                 // `char b[] = {"hi"}` -- C17 6.7.9p14 lets the string literal
@@ -2425,7 +2428,7 @@ impl<'a> super::linearize::Linearizer<'a> {
                 let elem_size = self.types.byte_size(elem_type);
                 let elem_is_aggregate = matches!(
                     self.types.kind(elem_type),
-                    TypeKind::Array | TypeKind::Struct | TypeKind::Union
+                    TypeKind::Array | TypeKind::Vector | TypeKind::Struct | TypeKind::Union
                 );
 
                 let groups = self.group_array_init_elements(elements, typ);
@@ -2710,7 +2713,9 @@ impl<'a> super::linearize::Linearizer<'a> {
                 // through `group_array_init_elements` instead.
                 Designator::IndexRange(..) => return None,
                 Designator::Index(index) => {
-                    if self.types.kind(typ) != TypeKind::Array || *index < 0 {
+                    if !matches!(self.types.kind(typ), TypeKind::Array | TypeKind::Vector)
+                        || *index < 0
+                    {
                         return None;
                     }
                     if let Some(len) = self.types.array_extent(typ).known() {
@@ -3679,6 +3684,7 @@ mod tests {
             size: ByteSize::from_usize(size),
             align: crate::units::Align::of_bytes(align as u64),
             member_align: crate::units::Align::of_bytes(align as u64),
+            user_align: None,
             is_complete: true,
             ..crate::types::CompositeType::incomplete(None)
         }

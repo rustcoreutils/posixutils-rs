@@ -352,15 +352,14 @@ enum Resolved {
     Built(Type),
 }
 
-/// The modifier bits `short`, `long`, `signed`, `unsigned` and `_Complex`
-/// record. Beside a resolved type they are a 6.7.2p2 violation the tally has
-/// already reported, and are dropped rather than applied to it.
-const SIZE_SIGN_COMPLEX: TypeModifiers = TypeModifiers::SIGNED
+/// The modifier bits `short`, `long`, `signed`, `unsigned` record. Beside a
+/// resolved type they are a 6.7.2p2 violation the tally has already reported,
+/// and are dropped rather than applied to it.
+const SIZE_SIGN: TypeModifiers = TypeModifiers::SIGNED
     .union(TypeModifiers::UNSIGNED)
     .union(TypeModifiers::SHORT)
     .union(TypeModifiers::LONG)
-    .union(TypeModifiers::LONGLONG)
-    .union(TypeModifiers::COMPLEX);
+    .union(TypeModifiers::LONGLONG);
 
 impl Parser<'_> {
     /// Parse a block-scope declaration and bind every name it declares.
@@ -641,8 +640,7 @@ impl Parser<'_> {
                     }
                 }
                 Designator::Index(idx) | Designator::IndexRange(_, idx) => {
-                    if self.types.kind(current) != TypeKind::Array || self.types.is_vector(current)
-                    {
+                    if self.types.kind(current) != TypeKind::Array {
                         diag::error(pos, &gettext("array index in non-array initializer"));
                         return None;
                     }
@@ -704,7 +702,7 @@ impl Parser<'_> {
         let message = match self.types.kind(typ) {
             // An absent or zero size is an array whose bound came from this
             // very initializer, so it cannot overflow.
-            TypeKind::Array
+            TypeKind::Array | TypeKind::Vector
                 if self
                     .types
                     .array_extent(typ)
@@ -1035,7 +1033,6 @@ impl<'a> Parser<'a> {
                 crate::kw::COMPLEX | crate::kw::GNU_COMPLEX | crate::kw::GNU_COMPLEX2 => {
                     tally.complex = Some(pos);
                     self.advance();
-                    modifiers |= TypeModifiers::COMPLEX;
                 }
                 // After a type specifier and before what can only follow a
                 // declarator's name, it *is* the name, as a typedef name would
@@ -1059,7 +1056,6 @@ impl<'a> Parser<'a> {
                     diag::error(pos, "imaginary types are not supported");
                     tally.complex = Some(pos);
                     self.advance();
-                    modifiers |= TypeModifiers::COMPLEX;
                 }
                 // `_Atomic` immediately followed by `(` is the type specifier
                 // `_Atomic(type-name)` (C17 6.7.2.4p4); anywhere else it is
@@ -1396,7 +1392,7 @@ impl<'a> Parser<'a> {
 
         let (ty, id) = match resolved {
             Some(resolved) => {
-                let added = modifiers.difference(SIZE_SIGN_COMPLEX);
+                let added = modifiers.difference(SIZE_SIGN);
                 match resolved {
                     Resolved::Id(rid) => {
                         let named = self.types.get(rid);
@@ -1445,9 +1441,10 @@ impl<'a> Parser<'a> {
                 // Only a *bare* `_Complex`: a signedness modifier names an
                 // integer base of its own -- `_Complex unsigned` is `_Complex
                 // unsigned int`, eight bytes, not sixteen.
+                let is_complex = tally.complex.is_some();
                 let kind = match base_kind {
                     Some(k) => k,
-                    None if modifiers.contains(TypeModifiers::COMPLEX)
+                    None if is_complex
                         && !modifiers
                             .intersects(TypeModifiers::SIGNED | TypeModifiers::UNSIGNED) =>
                     {
@@ -1455,13 +1452,32 @@ impl<'a> Parser<'a> {
                     }
                     None => TypeKind::Int,
                 };
-                (
-                    Type {
+                if is_complex {
+                    let base_mods = if kind == TypeKind::Char {
+                        modifiers & (TypeModifiers::SIGNED | TypeModifiers::UNSIGNED)
+                    } else {
+                        modifiers & TypeModifiers::UNSIGNED
+                    };
+                    let elem = self.types.intern(Type {
                         float_class,
-                        ..Type::with_modifiers(kind, modifiers)
-                    },
-                    None,
-                )
+                        ..Type::with_modifiers(kind, base_mods)
+                    });
+                    (
+                        Type {
+                            modifiers: modifiers.difference(SIZE_SIGN),
+                            ..Type::complex(elem)
+                        },
+                        None,
+                    )
+                } else {
+                    (
+                        Type {
+                            float_class,
+                            ..Type::with_modifiers(kind, modifiers)
+                        },
+                        None,
+                    )
+                }
             }
         };
 

@@ -50,7 +50,7 @@ pub(crate) fn value_bits(types: &TypeTable, typ: TypeId) -> Result<Vec<u8>, Stri
 fn mark(types: &TypeTable, typ: TypeId, at: usize, bits: &mut [u8]) -> Result<(), StringId> {
     match types.kind(typ) {
         TypeKind::Struct | TypeKind::Union => mark_members(types, typ, at, bits),
-        TypeKind::Array => mark_array(types, typ, at, bits),
+        TypeKind::Array | TypeKind::Vector => mark_array(types, typ, at, bits),
         // Ahead of the real kinds: a complex type has its halves' kind.
         _ if types.is_complex(typ) => {
             let half = types.complex_base(typ);

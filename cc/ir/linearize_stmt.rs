@@ -511,10 +511,10 @@ impl<'a> super::linearize::Linearizer<'a> {
                     // C99 6.7.8p19: uninitialized members must be zero-initialized
                     // Zero the entire aggregate first, then apply explicit initializers
                     let type_kind = self.types.kind(typ);
-                    if type_kind == TypeKind::Struct
-                        || type_kind == TypeKind::Union
-                        || type_kind == TypeKind::Array
-                    {
+                    if matches!(
+                        type_kind,
+                        TypeKind::Struct | TypeKind::Union | TypeKind::Array | TypeKind::Vector
+                    ) {
                         self.emit_aggregate_zero(sym_id, typ);
                     }
                     self.linearize_init_list(sym_id, typ, elements);
@@ -902,7 +902,7 @@ impl<'a> super::linearize::Linearizer<'a> {
             }
         }
         match self.types.kind(typ) {
-            TypeKind::Array => {
+            TypeKind::Array | TypeKind::Vector => {
                 // `qualified_with` already puts an array's qualifiers on its
                 // element type (C17 6.7.3p10), so the element is the subobject.
                 let elem_type = self.types.base_type(typ).unwrap_or(self.types.int_id);
@@ -912,7 +912,7 @@ impl<'a> super::linearize::Linearizer<'a> {
                 // was one element, so nothing was copied in. The nested form,
                 // `char names[3][4] = {"Sun", "Mon"}`, was already handled
                 // below; only the outermost level was missing.
-                if self.types.is_integer(elem_type) {
+                if self.types.kind(typ) == TypeKind::Array && self.types.is_integer(elem_type) {
                     if let [only] = elements {
                         if only.designators.is_empty() {
                             if let Some(units) = Self::string_literal_units(&only.value.kind) {
@@ -935,7 +935,7 @@ impl<'a> super::linearize::Linearizer<'a> {
                 let elem_size = self.types.byte_size(elem_type).to_usize();
                 let elem_is_aggregate = matches!(
                     self.types.kind(elem_type),
-                    TypeKind::Array | TypeKind::Struct | TypeKind::Union
+                    TypeKind::Array | TypeKind::Vector | TypeKind::Struct | TypeKind::Union
                 );
 
                 let groups = self.group_array_init_elements(elements, typ);
@@ -2123,7 +2123,12 @@ impl<'a> super::linearize::Linearizer<'a> {
     fn const_subobject_place(&self, expr: &Expr) -> Option<(crate::symbol::SymbolId, ByteSize)> {
         match &expr.kind {
             ExprKind::Ident(symbol_id) => Some((*symbol_id, ByteSize::ZERO)),
-            ExprKind::Index { array, index } if self.types.kind(array.typ?) == TypeKind::Array => {
+            ExprKind::Index { array, index }
+                if matches!(
+                    self.types.kind(array.typ?),
+                    TypeKind::Array | TypeKind::Vector
+                ) =>
+            {
                 let (symbol_id, base) = self.const_subobject_place(array)?;
                 let i = crate::constexpr::eval(self, ConstScope::StaticInitializer, index)?;
                 let step = self.types.byte_size(expr.typ?);
@@ -2362,14 +2367,20 @@ impl<'a> super::linearize::Linearizer<'a> {
             }
             ExprKind::Index { array, index } => {
                 let arr_is_ptr = array.typ.is_some_and(|t| {
-                    matches!(self.types.kind(t), TypeKind::Pointer | TypeKind::Array)
+                    matches!(
+                        self.types.kind(t),
+                        TypeKind::Pointer | TypeKind::Array | TypeKind::Vector
+                    )
                 });
                 let (arr_expr, idx_expr) = if arr_is_ptr {
                     (array.as_ref(), index.as_ref())
                 } else {
                     (index.as_ref(), array.as_ref())
                 };
-                let (name, base_offset) = if self.types.kind(arr_expr.typ?) == TypeKind::Array {
+                let (name, base_offset) = if matches!(
+                    self.types.kind(arr_expr.typ?),
+                    TypeKind::Array | TypeKind::Vector
+                ) {
                     self.eval_pure_lvalue_address(arr_expr)?
                 } else {
                     self.eval_pure_rvalue_address(arr_expr)?
@@ -2543,14 +2554,20 @@ impl<'a> super::linearize::Linearizer<'a> {
             }
             ExprKind::Index { array, index } => {
                 let arr_is_ptr = array.typ.is_some_and(|t| {
-                    matches!(self.types.kind(t), TypeKind::Pointer | TypeKind::Array)
+                    matches!(
+                        self.types.kind(t),
+                        TypeKind::Pointer | TypeKind::Array | TypeKind::Vector
+                    )
                 });
                 let (arr_expr, idx_expr) = if arr_is_ptr {
                     (array.as_ref(), index.as_ref())
                 } else {
                     (index.as_ref(), array.as_ref())
                 };
-                let (name, base_offset) = if self.types.kind(arr_expr.typ?) == TypeKind::Array {
+                let (name, base_offset) = if matches!(
+                    self.types.kind(arr_expr.typ?),
+                    TypeKind::Array | TypeKind::Vector
+                ) {
                     self.eval_static_lvalue_address(arr_expr)?
                 } else {
                     self.eval_static_rvalue_address(arr_expr)?

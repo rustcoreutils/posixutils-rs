@@ -1319,7 +1319,7 @@ pub fn arg_pseudo_types(func: &Function) -> Vec<(PseudoId, TypeId)> {
 /// filled from its XMM register by a 64-bit move with the high half zeroed,
 /// and gave a `long` argument a 128-bit extension that dropped its sign.
 pub fn int128_operands(insn: &Instruction, types: &TypeTable) -> Vec<PseudoId> {
-    let is_int128 = |t: TypeId| types.is_plain_int128(t);
+    let is_int128 = |t: TypeId| types.kind(t) == crate::types::TypeKind::Int128;
     if insn.op == Opcode::Call {
         // The arguments are typed by the parameters, whatever the call
         // returns.

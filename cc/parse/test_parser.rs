@@ -7716,7 +7716,7 @@ fn test_imaginary_is_diagnosed_and_recovers_as_complex() {
         );
         let typ = d.declarators[0].typ;
         assert!(
-            types.modifiers(typ).contains(TypeModifiers::COMPLEX),
+            types.is_complex(typ),
             "{decl}: did not recover as a complex type"
         );
     }
@@ -9809,8 +9809,8 @@ fn test_rejected_builtin_calls_are_a_typed_zero() {
     for (stmt, typ) in [
         ("__builtin_isnan(i)", TypeKind::Int),
         ("__builtin_fpclassify(i, 1, 2, 3, 4, d)", TypeKind::Int),
-        ("__builtin_complex(1, 2)", TypeKind::Double),
-        ("__builtin_complex(1.0f, 2.0)", TypeKind::Double),
+        ("__builtin_complex(1, 2)", TypeKind::Complex),
+        ("__builtin_complex(1.0f, 2.0)", TypeKind::Complex),
         ("__builtin_add_overflow(1, 2, &d)", TypeKind::Bool),
         ("__builtin_add_overflow(1, 2, &b)", TypeKind::Bool),
         ("__builtin_mul_overflow_p(1, 2, b)", TypeKind::Bool),

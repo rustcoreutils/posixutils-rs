@@ -382,7 +382,7 @@ impl Aarch64CodeGen {
                 !is_complex && hfa_regs.is_none() && arg_type.is_some_and(|t| {
                     matches!(
                         types.kind(t),
-                        TypeKind::Struct | TypeKind::Union | TypeKind::Array
+                        TypeKind::Struct | TypeKind::Union | TypeKind::Array | TypeKind::Vector
                     ) && {
                         let abi = crate::abi::get_abi_for_conv(
                             crate::abi::CallingConv::C,
@@ -581,7 +581,7 @@ impl Aarch64CodeGen {
                         kind: StackKind::Scalar,
                     });
                 }
-            } else if arg_type.is_some_and(|t| types.is_plain_int128(t)) {
+            } else if arg_type.is_some_and(|t| types.kind(t) == TypeKind::Int128) {
                 // __int128 uses two consecutive *even-aligned* GP registers.
                 // A *complex* one is not this: thirty-two bytes travel by
                 // reference (stage C.12), and fall to the single-register arm
@@ -695,7 +695,10 @@ impl Aarch64CodeGen {
             offset,
         } in placed
         {
-            if stack_arg.typ.is_some_and(|t| types.is_plain_int128(t)) {
+            if stack_arg
+                .typ
+                .is_some_and(|t| types.kind(t) == TypeKind::Int128)
+            {
                 // Int128: store both 64-bit halves. A complex one is a
                 // pointer in a single eight-byte slot, which is what
                 // `StackedArgs::slot` reserved for it -- writing sixteen here

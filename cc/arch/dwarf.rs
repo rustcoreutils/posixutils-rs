@@ -620,7 +620,7 @@ impl TypeDies {
                     return None;
                 }
                 let n = self.push(key);
-                if matches!(kind, TypeKind::Pointer | TypeKind::Array) {
+                if matches!(kind, TypeKind::Pointer | TypeKind::Array | TypeKind::Vector) {
                     if let Some(base) = types.base_type(core) {
                         self.add(base, types);
                     }
@@ -687,6 +687,8 @@ fn describable(kind: TypeKind) -> bool {
             | TypeKind::Double
             | TypeKind::LongDouble
             | TypeKind::Float128
+            | TypeKind::Complex
+            | TypeKind::Vector
             | TypeKind::Enum
             | TypeKind::Pointer
             | TypeKind::Array
@@ -774,7 +776,7 @@ fn emit_type_dies<I: LirInst + EmitAsm>(
                     base.push_directive(Directive::Byte(size));
                 }
             },
-            TypeKind::Array => {
+            TypeKind::Array | TypeKind::Vector => {
                 let elem = types.base_type(id).and_then(|b| dies.label(b));
                 let Some(elem) = elem else {
                     // No element DIE: describe it as an opaque block of bytes

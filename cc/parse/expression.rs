@@ -1353,7 +1353,7 @@ impl<'a> Parser<'a> {
         // matching declaration initializers (`LINA-5`).
         if !matches!(
             self.types.kind(typ),
-            TypeKind::Array | TypeKind::Struct | TypeKind::Union
+            TypeKind::Array | TypeKind::Vector | TypeKind::Struct | TypeKind::Union
         ) {
             if let Some(first) = elements.first_mut() {
                 if first.designators.is_empty() {

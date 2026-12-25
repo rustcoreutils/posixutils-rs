@@ -318,11 +318,11 @@ impl SysVAmd64Abi {
             if align_bits > 8 && !base_bit_offset.is_multiple_of(align_bits) {
                 return false;
             }
-            let kind = types.kind(ty);
-            if kind == TypeKind::LongDouble {
+            let base_kind = types.kind(types.complex_base(ty));
+            if base_kind == TypeKind::LongDouble {
                 return false;
             }
-            let cls = if is_float(kind) {
+            let cls = if is_float(base_kind) {
                 SysVClass::Sse
             } else {
                 SysVClass::Integer
@@ -813,6 +813,7 @@ mod tests {
             size,
             align,
             member_align: align,
+            user_align: None,
             is_complete: true,
             transparent: false,
             reverse_order: false,
@@ -973,6 +974,7 @@ mod tests {
             size: crate::units::ByteSize::new(16),
             align: crate::units::Align::of_bytes(16),
             member_align: crate::units::Align::of_bytes(16),
+            user_align: None,
             is_complete: true,
             transparent: false,
             reverse_order: false,

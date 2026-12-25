@@ -470,7 +470,7 @@ impl Aapcs64Abi {
                 add(&mut count, 1);
             } else if types.is_complex(field_ty)
                 || is_aggregate(field_kind)
-                || field_kind == TypeKind::Array
+                || matches!(field_kind, TypeKind::Array | TypeKind::Vector)
             {
                 let (nested_base, nested_count) = self.try_classify_hfa(field_ty, types)?;
                 if let Some(existing_base) = base_type {
@@ -858,6 +858,7 @@ mod tests {
                 size: crate::units::ByteSize::from_usize(size),
                 align: crate::units::Align::of_bytes(align as u64),
                 member_align: crate::units::Align::of_bytes(member_align as u64),
+                user_align: None,
                 is_complete: true,
                 transparent: false,
                 reverse_order: false,
@@ -943,6 +944,7 @@ mod tests {
             size: crate::units::ByteSize::new(8),
             align: crate::units::Align::of_bytes(8),
             member_align: crate::units::Align::of_bytes(8),
+            user_align: None,
             is_complete: true,
             transparent: false,
             reverse_order: false,
@@ -969,6 +971,7 @@ mod tests {
             size: crate::units::ByteSize::new(16),
             align: crate::units::Align::of_bytes(8),
             member_align: crate::units::Align::of_bytes(8),
+            user_align: None,
             is_complete: true,
             transparent: false,
             reverse_order: false,
@@ -1011,6 +1014,7 @@ mod tests {
             size: crate::units::ByteSize::from_usize(size),
             align,
             member_align: align,
+            user_align: None,
             is_complete: true,
             transparent: false,
             reverse_order: false,

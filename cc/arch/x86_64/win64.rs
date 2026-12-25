@@ -380,7 +380,7 @@ impl X86_64CodeGen {
             return;
         }
         let class = Win64Abi::new().classify_return(typ, types);
-        if types.is_plain_int128(typ) {
+        if types.kind(typ) == TypeKind::Int128 {
             let loc = self.get_location(src);
             let addr = self.int128_lo_mem_loc(&loc);
             self.push_lir(X86Inst::MovFp {

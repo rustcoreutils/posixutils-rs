@@ -734,7 +734,7 @@ impl X86_64CodeGen {
             match loc {
                 ArgLoc::Ignored => {}
                 ArgLoc::Stack { .. } => {
-                    if types.is_plain_int128(*typ) {
+                    if types.kind(*typ) == TypeKind::Int128 {
                         let incoming_stack_offset = alloc
                             .int128_incoming(pseudo.id)
                             .expect("stack-passed __int128 has an incoming offset");
@@ -812,7 +812,7 @@ impl X86_64CodeGen {
                                 }
                             }
                         }
-                    } else if types.is_plain_int128(*typ) {
+                    } else if types.kind(*typ) == TypeKind::Int128 {
                         if let (Some(dst_loc), Some(p0), Some(p1)) =
                             (self.locations.get(pseudo.id), pieces.first(), pieces.get(1))
                         {
@@ -1251,7 +1251,7 @@ impl X86_64CodeGen {
                     let fp_fmt = self.fp_format(Some(fp_typ), fp_size, types);
                     self.emit_fp_move(*src, XmmReg::Xmm0, fp_fmt);
                 }
-            } else if ret_typ.is_some_and(|t| types.is_plain_int128(t)) {
+            } else if ret_typ.is_some_and(|t| types.kind(t) == TypeKind::Int128) {
                 // __int128 return: lo half → RAX, hi half → RDX
                 let loc = self.get_location(*src).clone();
                 self.push_lir(X86Inst::Mov {

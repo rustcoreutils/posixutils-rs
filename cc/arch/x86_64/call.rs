@@ -292,7 +292,7 @@ impl X86_64CodeGen {
                 });
             } else {
                 // Check if this is an __int128 arg (needs 16 bytes = 2 stack slots)
-                let is_int128 = arg_type.is_some_and(|t| types.is_plain_int128(t));
+                let is_int128 = arg_type.is_some_and(|t| types.kind(t) == TypeKind::Int128);
                 if is_int128 {
                     let arg_loc = self.get_location(arg).clone();
                     for (half, off) in [
@@ -607,7 +607,7 @@ impl X86_64CodeGen {
                         }
                     }
                 }
-            } else if arg_type.is_some_and(|t| types.is_plain_int128(t)) {
+            } else if arg_type.is_some_and(|t| types.kind(t) == TypeKind::Int128) {
                 if let (Some(p0), Some(p1)) = (pieces.first(), pieces.get(1)) {
                     if let (ArgReg::Gp(r0), ArgReg::Gp(r1)) = (p0.reg, p1.reg) {
                         let arg_loc = self.get_location(arg).clone();
@@ -847,7 +847,7 @@ impl X86_64CodeGen {
                 // A whole `__int128` in XMM0, as an `ms_abi` callee returns
                 // one: into the sixteen bytes of its slot.
                 if classes.as_slice() == [RegClass::Sse]
-                    && insn.typ.is_some_and(|t| types.is_plain_int128(t))
+                    && insn.typ.is_some_and(|t| types.kind(t) == TypeKind::Int128)
                 {
                     self.push_lir(X86Inst::MovFp {
                         size: FpSize::Quad,

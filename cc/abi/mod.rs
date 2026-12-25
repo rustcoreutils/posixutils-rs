@@ -833,6 +833,7 @@ mod tests {
                     size: crate::units::ByteSize::new(16),
                     align: crate::units::Align::of_bytes(16),
                     member_align: crate::units::Align::of_bytes(16),
+                    user_align: None,
                     is_complete: true,
                     transparent: false,
                     reverse_order: false,

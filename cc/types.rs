@@ -294,6 +294,10 @@ pub struct CompositeType {
     /// members of a packed struct would answer 16 where the truth is 1.
     /// `compute_struct_layout` already returns exactly this number.
     pub member_align: Align,
+    /// Alignment explicitly written on the struct/union definition via
+    /// `__attribute__((aligned(N)))`, if any (used by `_Alignof` to distinguish
+    /// user-requested over-alignment from unwritten vector alignment).
+    pub user_align: Option<u32>,
     /// False for forward declarations
     pub is_complete: bool,
     /// `__attribute__((transparent_union))`: an argument matching **any**
@@ -345,6 +349,7 @@ impl CompositeType {
             size: ByteSize::ZERO,
             align: Align::ONE,
             member_align: Align::ONE,
+            user_align: None,
             is_complete: false,
             transparent: false,
             reverse_order: false,
@@ -390,19 +395,11 @@ bitflags::bitflags! {
         // Function specifier: noreturn (_Noreturn keyword, C11)
         const NORETURN = 1 << 14;
 
-        // C99 complex type specifier
-        const COMPLEX = 1 << 15;
-
         // C11 atomic type qualifier
         const ATOMIC = 1 << 16;
 
         // C11 thread-local storage specifier
         const THREAD_LOCAL = 1 << 17;
-
-        // A GNU `vector_size` type. c17 lays one out as an array of its
-        // elements, and this is what tells it apart from a real array, which
-        // decays where a vector is a value.
-        const VECTOR = 1 << 18;
 
         // `__builtin_ms_va_list`: a `char *` that `__builtin_va_arg` walks
         // by the Microsoft x64 convention. gcc makes it a variant of `char *`
@@ -523,6 +520,11 @@ pub enum TypeKind {
     Pointer,
     Array,
     Function,
+    /// C99 `_Complex` type (real or GNU integer base type stored in `base`).
+    Complex,
+    /// GNU `vector_size` / AdvSIMD vector type (element type in `base`,
+    /// lane count in `extent`).
+    Vector,
 
     // Composite types (for future expansion)
     Struct,
@@ -556,6 +558,8 @@ impl fmt::Display for TypeKind {
             TypeKind::Pointer => write!(f, "pointer"),
             TypeKind::Array => write!(f, "array"),
             TypeKind::Function => write!(f, "function"),
+            TypeKind::Complex => write!(f, "_Complex"),
+            TypeKind::Vector => write!(f, "vector"),
             TypeKind::Struct => write!(f, "struct"),
             TypeKind::Union => write!(f, "union"),
             TypeKind::Enum => write!(f, "enum"),
@@ -783,6 +787,25 @@ impl Type {
     /// Create an array of a known [`ElemCount`] (element type is a TypeId)
     pub fn array_count(base: TypeId, count: ElemCount) -> Self {
         Self::array_of(base, ArrayExtent::Known(count))
+    }
+
+    /// Create a `_Complex` type whose real/imaginary halves have type `base`.
+    pub fn complex(base: TypeId) -> Self {
+        Self {
+            kind: TypeKind::Complex,
+            base: Some(base),
+            ..Default::default()
+        }
+    }
+
+    /// Create a GNU vector type of `count` lanes of type `base`.
+    pub fn vector(base: TypeId, count: ElemCount) -> Self {
+        Self {
+            kind: TypeKind::Vector,
+            base: Some(base),
+            extent: ArrayExtent::Known(count),
+            ..Default::default()
+        }
     }
 
     /// Create an array type of any extent
@@ -1102,6 +1125,25 @@ impl fmt::Display for Type {
                     write!(f, "[]")
                 }
             }
+            TypeKind::Complex => {
+                if let Some(base) = self.base {
+                    write!(f, "T{} _Complex", base.0)
+                } else {
+                    write!(f, "_Complex")
+                }
+            }
+            TypeKind::Vector => {
+                if let Some(base) = self.base {
+                    write!(
+                        f,
+                        "__vector({}) T{}",
+                        self.extent.known().unwrap_or(ElemCount::ZERO),
+                        base.0
+                    )
+                } else {
+                    write!(f, "vector")
+                }
+            }
             TypeKind::Function => {
                 if let Some(ret) = self.base {
                     write!(f, "T{}(", ret.0)?;
@@ -1140,6 +1182,10 @@ enum TypeKey {
     Pointer(TypeId, u32), // base_id, modifiers
     /// Array of interned type
     Array(TypeId, ArrayExtent, u32), // base_id, extent, modifiers
+    /// Complex type: base_id + modifiers
+    Complex(TypeId, u32),
+    /// Vector type: elem_id + lane count + modifiers
+    Vector(TypeId, ArrayExtent, u32),
     /// Function type
     Function {
         ret: TypeId,
@@ -1499,26 +1545,11 @@ impl TypeTable {
         table.char32_id = table.int_type_id(target.char32_type());
 
         // Pre-intern complex types
-        table.complex_float_id = table.intern(Type::with_modifiers(
-            TypeKind::Float,
-            TypeModifiers::COMPLEX,
-        ));
-        table.complex_double_id = table.intern(Type::with_modifiers(
-            TypeKind::Double,
-            TypeModifiers::COMPLEX,
-        ));
-        table.complex_longdouble_id = table.intern(Type::with_modifiers(
-            TypeKind::LongDouble,
-            TypeModifiers::COMPLEX,
-        ));
-        table.complex_float16_id = table.intern(Type::with_modifiers(
-            TypeKind::Float16,
-            TypeModifiers::COMPLEX,
-        ));
-        table.complex_float128_id = table.intern(Type::with_modifiers(
-            TypeKind::Float128,
-            TypeModifiers::COMPLEX,
-        ));
+        table.complex_float_id = table.intern(Type::complex(table.float_id));
+        table.complex_double_id = table.intern(Type::complex(table.double_id));
+        table.complex_longdouble_id = table.intern(Type::complex(table.longdouble_id));
+        table.complex_float16_id = table.intern(Type::complex(table.float16_id));
+        table.complex_float128_id = table.intern(Type::complex(table.float128_id));
 
         // Pre-intern the GNU complex integer types and record every
         // base/complex pair, so `make_complex` and `complex_base` are exact
@@ -1539,11 +1570,7 @@ impl TypeTable {
             table.uint128_id,
         ];
         for base in bases {
-            let typ = table.get(base);
-            let cplx = table.intern(Type::with_modifiers(
-                typ.kind,
-                typ.modifiers | TypeModifiers::COMPLEX,
-            ));
+            let cplx = table.intern(Type::complex(base));
             table.complex_of.insert(base, cplx);
         }
         // `_Float32`, `_Float64`, `_Float32x` and `_Float64x`, real and
@@ -1558,10 +1585,7 @@ impl TypeTable {
                 float_class: class,
                 ..Type::basic(kind)
             });
-            let cplx = table.intern(Type {
-                float_class: class,
-                ..Type::with_modifiers(kind, TypeModifiers::COMPLEX)
-            });
+            let cplx = table.intern(Type::complex(real));
             table.complex_of.insert(real, cplx);
         }
         for (real, cplx) in [
@@ -1738,6 +1762,14 @@ impl TypeTable {
             TypeKind::Array => {
                 let base = typ.base?;
                 Some(TypeKey::Array(base, typ.extent, typ.modifiers.bits()))
+            }
+            TypeKind::Complex => {
+                let base = typ.base?;
+                Some(TypeKey::Complex(base, typ.modifiers.bits()))
+            }
+            TypeKind::Vector => {
+                let base = typ.base?;
+                Some(TypeKey::Vector(base, typ.extent, typ.modifiers.bits()))
             }
             TypeKind::Function => {
                 let ret = typ.base?;
@@ -2136,7 +2168,6 @@ impl TypeTable {
         let unsigned = self.spelled_unsigned(id);
         let pick = |s: IntType| if unsigned { s.to_unsigned() } else { s };
         let int = match typ.kind {
-            _ if typ.modifiers.contains(TypeModifiers::COMPLEX) => None,
             TypeKind::Char if unsigned => Some(IntType::UChar),
             TypeKind::Char if typ.modifiers.contains(TypeModifiers::SIGNED) => Some(IntType::SChar),
             TypeKind::Char => return Some("char"),
@@ -2231,13 +2262,11 @@ impl TypeTable {
 
             // gcc's spelling, which names what the type is rather than how
             // it is laid out.
-            TypeKind::Array if typ.modifiers.contains(TypeModifiers::VECTOR) => {
+            TypeKind::Vector => {
                 let mut name = String::new();
-                if typ.modifiers.contains(TypeModifiers::CONST) {
-                    name.push_str("const ");
-                }
-                if typ.modifiers.contains(TypeModifiers::VOLATILE) {
-                    name.push_str("volatile ");
+                for word in qualifier_words(typ.modifiers) {
+                    name.push_str(word);
+                    name.push(' ');
                 }
                 if let Some(space) = AddressSpace::of(typ.modifiers).keyword() {
                     name.push_str(space);
@@ -2256,10 +2285,39 @@ impl TypeTable {
                     ));
                 }
                 if !decl.is_empty() {
-                    name.push(' ');
+                    let named = decl.starts_with(|c: char| c.is_alphabetic() || c == '_');
+                    if named || decl.contains('*') {
+                        name.push(' ');
+                    }
                     name.push_str(&decl);
                 }
                 name
+            }
+
+            TypeKind::Complex => {
+                let mut result = String::new();
+                for word in qualifier_words(typ.modifiers) {
+                    result.push_str(word);
+                    result.push(' ');
+                }
+                if let Some(space) = AddressSpace::of(typ.modifiers).keyword() {
+                    result.push_str(space);
+                    result.push(' ');
+                }
+                if let Some(base) = typ.base {
+                    result.push_str(&self.format_declarator(base, String::new(), idents, style));
+                    result.push_str(" _Complex");
+                } else {
+                    result.push_str("_Complex");
+                }
+                if !decl.is_empty() {
+                    let named = decl.starts_with(|c: char| c.is_alphabetic() || c == '_');
+                    if named || decl.contains('*') {
+                        result.push(' ');
+                    }
+                    result.push_str(&decl);
+                }
+                result
             }
 
             TypeKind::Array => {
@@ -2403,16 +2461,6 @@ impl TypeTable {
                     },
                 }
 
-                // `_Complex` is a modifier, not a kind, so the kind name alone
-                // spells `double _Complex` as plain `double` -- and this is
-                // what diagnostics name types with. Passing a `double
-                // _Complex` where an `int *` was wanted reported "got
-                // 'double'", naming a type the source never wrote and one that
-                // is a different size.
-                if typ.modifiers.contains(TypeModifiers::COMPLEX) {
-                    result.push_str(" _Complex");
-                }
-
                 if !decl.is_empty() {
                     // A space only where a pointer is involved: gcc writes
                     // `int *`, `int (*)[8]` and `int (*)(void)` with one, and
@@ -2434,9 +2482,8 @@ impl TypeTable {
 
     /// Check if type is an integer type (not complex)
     pub fn is_integer(&self, id: TypeId) -> bool {
-        let typ = self.get(id);
         matches!(
-            typ.kind,
+            self.get(id).kind,
             TypeKind::Bool
                 | TypeKind::Char
                 | TypeKind::Short
@@ -2445,34 +2492,84 @@ impl TypeTable {
                 | TypeKind::LongLong
                 | TypeKind::Int128
                 | TypeKind::Enum
-        ) && !typ.modifiers.contains(TypeModifiers::COMPLEX)
+        )
     }
 
     /// Check if type is a floating point type (not complex)
     pub fn is_float(&self, id: TypeId) -> bool {
-        let typ = self.get(id);
         matches!(
-            typ.kind,
+            self.get(id).kind,
             TypeKind::Float
                 | TypeKind::Double
                 | TypeKind::LongDouble
                 | TypeKind::Float16
                 | TypeKind::Float128
-        ) && !typ.modifiers.contains(TypeModifiers::COMPLEX)
+        )
     }
 
-    /// What `_Alignof` answers for `id`: its alignment, but for a vector on
-    /// x86-64 at most sixteen. gcc answers so there for a vector it still
-    /// lays out on a wider boundary; see [`Self::vector_of`].
+    /// What `_Alignof` answers for `id`: its alignment, matching GCC's rule
+    /// where unwritten vector alignment (and any array, struct, or union
+    /// alignment derived only from unwritten vector members) is capped at the
+    /// target's `__BIGGEST_ALIGNMENT__`, while any user-written `aligned(N)`
+    /// or `_Alignas(N)` is reported verbatim.
     pub fn alignof_value(&self, id: TypeId) -> Align {
-        let align = self.align(id);
-        if self.is_vector(id)
-            && self.target.arch == Arch::X86_64
-            && self.get(id).explicit_align == Some(self.natural_vector_align(id))
-        {
-            align.min(Align::of_bytes(16))
-        } else {
-            align
+        let typ = self.get(id);
+        if let Some(explicit) = typ.explicit_align {
+            return Align::of_bytes(u64::from(explicit));
+        }
+        let cap = Align::of_bytes(u64::from(self.biggest_alignment()));
+        match typ.kind {
+            TypeKind::Vector => self.align(id).min(cap),
+            TypeKind::Array => typ.base.map_or(Align::ONE, |b| self.alignof_value(b)),
+            TypeKind::Struct | TypeKind::Union => {
+                let Some(comp) = typ.composite.as_deref() else {
+                    return self.align(id);
+                };
+                let mut result = comp
+                    .user_align
+                    .map_or(Align::ONE, |a| Align::of_bytes(u64::from(a)));
+                let mut zero_width_align = Align::ONE;
+                for m in &comp.members {
+                    if m.bit_width == Some(0) {
+                        if self.unnamed_bitfields_align_aggregate() {
+                            let written = m
+                                .align
+                                .written
+                                .map_or(Align::ONE, |w| Align::of_bytes(u64::from(w)));
+                            zero_width_align =
+                                zero_width_align.max(self.alignof_value(m.typ).max(written));
+                        }
+                        continue;
+                    }
+                    let shapes =
+                        !m.is_unnamed_bitfield() || self.unnamed_bitfields_align_aggregate();
+                    if !shapes {
+                        continue;
+                    }
+                    let base = if m.align.packed {
+                        Align::ONE
+                    } else {
+                        self.alignof_value(m.typ)
+                    };
+                    let m_align = m
+                        .align
+                        .written
+                        .map_or(base, |w| base.max(Align::of_bytes(u64::from(w))));
+                    result = result.max(m_align);
+                }
+                // Respect `#pragma pack` capping `comp.align` while keeping
+                // zero-width bit-field alignment on AAPCS64.
+                let mut agg = result.min(comp.align).max(zero_width_align);
+                if typ.modifiers.contains(TypeModifiers::ATOMIC) {
+                    if let Some(own) =
+                        Align::from_bytes(self.byte_size(id).get()).filter(|a| a.bytes() <= 16)
+                    {
+                        agg = agg.max(own);
+                    }
+                }
+                agg
+            }
+            _ => self.align(id),
         }
     }
 
@@ -2502,36 +2599,30 @@ impl TypeTable {
 
     /// Is this a GNU `vector_size` type?
     pub fn is_vector(&self, id: TypeId) -> bool {
-        self.get(id).modifiers.contains(TypeModifiers::VECTOR)
+        self.kind(id) == TypeKind::Vector
     }
 
     /// A GNU vector of `count` elements of type `elem`.
     ///
-    /// It aligns to its width rounded up to a power of two -- capped at
-    /// sixteen on aarch64, and only at 2^28 on x86-64, where gcc lays a 32-byte
-    /// vector out on a 32-byte boundary in a struct and realigns the stack to
-    /// pass one, while `_Alignof` answers 16 for it (see
-    /// [`Self::alignof_value`]). Measured against gcc across widths 4
-    /// through 128: the `_Alignof` answer alone had been taken for the
-    /// layout. An `aligned(n)` written alongside, `align`, takes precedence,
-    /// which is what `<link.h>` does: `__vector_size__(32), __aligned__(16)`.
+    /// Its natural alignment is its width rounded up to a power of two --
+    /// capped at sixteen on aarch64, and only at 2^28 on x86-64, where gcc
+    /// lays a 32-byte vector out on a 32-byte boundary in a struct and
+    /// realigns the stack to pass one, while `_Alignof` answers 16 for it
+    /// (see [`Self::alignof_value`]). `explicit_align` is left `None` unless
+    /// `aligned(n)` was actually written (`align: Some(n)`), so `_Alignof`
+    /// can always tell a user-written `aligned(32)` from natural alignment.
     pub fn vector_of(&mut self, elem: TypeId, count: usize, align: Option<u32>) -> TypeId {
         let elem_count = ElemCount::from_usize(count);
         let natural =
             self.natural_vector_align_of_size(array_bytes(self.byte_size(elem), elem_count));
-        let vector = |align| Type {
-            kind: TypeKind::Array,
-            base: Some(elem),
-            extent: ArrayExtent::Known(elem_count),
-            modifiers: TypeModifiers::VECTOR,
-            explicit_align: Some(align),
-            ..Default::default()
-        };
-        let plain = self.intern(vector(natural));
+        let plain = self.intern(Type::vector(elem, elem_count));
         self.intern_vector_carriers(plain, elem, count, natural);
         match align {
-            Some(align) if align != natural => self.intern(vector(align)),
-            _ => plain,
+            Some(written) => self.intern(Type {
+                explicit_align: Some(written),
+                ..Type::vector(elem, elem_count)
+            }),
+            None => plain,
         }
     }
 
@@ -2596,6 +2687,7 @@ impl TypeTable {
             size: bytes,
             align: Align::of_bytes(u64::from(align)),
             member_align: Align::of_bytes(u64::from(align)),
+            user_align: None,
             is_complete: true,
             transparent: false,
             reverse_order: false,
@@ -2672,6 +2764,7 @@ impl TypeTable {
             size: bytes,
             align: Align::of_bytes(u64::from(align)),
             member_align: Align::of_bytes(u64::from(align)),
+            user_align: None,
             is_complete: true,
             transparent: false,
             reverse_order: false,
@@ -2851,18 +2944,20 @@ impl TypeTable {
         typ.kind == TypeKind::Pointer && typ.modifiers.contains(TypeModifiers::MS_VA_LIST)
     }
 
-    /// Check if type is a complex floating point type
+    /// Check if type is a complex type (`_Complex` float or GNU `_Complex` int).
     pub fn is_complex(&self, id: TypeId) -> bool {
-        self.get(id).modifiers.contains(TypeModifiers::COMPLEX)
+        self.kind(id) == TypeKind::Complex
     }
 
-    /// Get the base float type for a complex type (e.g., double for double _Complex)
-    /// Returns the same type if not complex
+    /// Get the base element type for a complex type (e.g., `double` for
+    /// `double _Complex`, `int` for `int _Complex`).
+    /// Returns `id` unchanged if not complex.
     pub fn complex_base(&self, id: TypeId) -> TypeId {
-        if !self.is_complex(id) {
-            return id;
+        if self.kind(id) == TypeKind::Complex {
+            self.base_type(id).unwrap_or(id)
+        } else {
+            id
         }
-        self.canonical_arithmetic_base(id).unwrap_or(id)
     }
 
     /// The pre-interned, unqualified type of the same kind and signedness, or
@@ -2953,6 +3048,7 @@ impl TypeTable {
             TypeKind::Double => FpFormat::Binary64,
             TypeKind::Float128 => FpFormat::Binary128,
             TypeKind::LongDouble => self.target.data_model().longdouble_format,
+            TypeKind::Complex => return self.base_type(id).and_then(|b| self.fp_format(b)),
             _ => return None,
         })
     }
@@ -3264,8 +3360,6 @@ impl TypeTable {
                 | TypeKind::LongLong
                 | TypeKind::Int128
         ) && kind == self.kind(b)
-            && !self.is_vector(a)
-            && !self.is_vector(b)
             && self.is_atomic(a) == self.is_atomic(b)
     }
 
@@ -3332,43 +3426,23 @@ impl TypeTable {
     /// and assignment checking all read.
     fn decay_pointee(&self, typ: TypeId) -> Option<TypeId> {
         match self.kind(typ) {
-            // A vector is a value, laid out as an array but never decaying.
-            TypeKind::Array if self.is_vector(typ) => None,
             TypeKind::Array => Some(self.base_type(typ).unwrap_or(self.char_id)),
             TypeKind::Function => Some(typ),
             _ => None,
         }
     }
 
-    /// Whether a value of this type is made of members at offsets: a struct,
-    /// union or array, or a complex number (its real and imaginary halves).
-    ///
-    /// `kind()` alone cannot answer this, because a complex type carries its
-    /// *base's* kind -- `double _Complex` answers `TypeKind::Double` -- so a
-    /// site that asks only for `Struct | Union | Array` takes a complex value
-    /// for a scalar of its base type. The calling conventions lay a complex
-    /// value out as the equivalent two-member struct (a two-element HFA on
-    /// AAPCS64, its eightbytes classified as a struct's on System V), so
-    /// anything that follows the ABI's classification wants both here.
+    /// Whether a value of this type is made of members/lanes/halves at offsets:
+    /// a struct, union, array, vector, or complex number.
     pub fn is_aggregate_or_complex(&self, id: TypeId) -> bool {
-        self.is_complex(id)
-            || matches!(
-                self.kind(id),
-                TypeKind::Struct | TypeKind::Union | TypeKind::Array
-            )
-    }
-
-    /// A plain 128-bit integer, and not a complex one.
-    ///
-    /// `kind()` answers a complex type's *base* kind, exactly as it does for
-    /// the aggregates above, so `_Complex __int128` satisfies a bare
-    /// `kind(id) == TypeKind::Int128` as well. The two want opposite
-    /// treatment: a bare `__int128` is a value for two consecutive registers,
-    /// while `_Complex __int128` is a thirty-two byte composite that AAPCS64
-    /// and System V both pass by reference. A back end reaching for the
-    /// register pair has to ask this.
-    pub fn is_plain_int128(&self, id: TypeId) -> bool {
-        self.kind(id) == TypeKind::Int128 && !self.is_complex(id)
+        matches!(
+            self.kind(id),
+            TypeKind::Struct
+                | TypeKind::Union
+                | TypeKind::Array
+                | TypeKind::Complex
+                | TypeKind::Vector
+        )
     }
 
     /// Check if type is a scalar type (arithmetic or pointer)
@@ -3397,7 +3471,7 @@ impl TypeTable {
             return true;
         }
         match self.kind(id) {
-            TypeKind::Array => self
+            TypeKind::Array | TypeKind::Vector | TypeKind::Complex => self
                 .base_type(id)
                 .is_some_and(|elem| self.contains_volatile(elem)),
             TypeKind::Struct | TypeKind::Union => match self.composite(id) {
@@ -3476,7 +3550,7 @@ impl TypeTable {
         // `int`, which the subscript reads from the element type, and a write
         // to it would be accepted.
         // A vector is no array here: it is qualified itself, as gcc does.
-        if self.kind(id) == TypeKind::Array && !self.is_vector(id) {
+        if self.kind(id) == TypeKind::Array {
             let Some(elem) = self.base_type(id) else {
                 return id;
             };
@@ -3566,7 +3640,7 @@ impl TypeTable {
     /// not count as scalars here, nor a struct or union, which has the order
     /// its own type was defined with.
     pub fn in_reverse_storage(&mut self, id: TypeId) -> TypeId {
-        if self.kind(id) == TypeKind::Array && !self.is_vector(id) {
+        if self.kind(id) == TypeKind::Array {
             let Some(elem) = self.base_type(id) else {
                 return id;
             };
@@ -3590,7 +3664,7 @@ impl TypeTable {
     /// inverse of [`Self::in_reverse_storage`]. An object declared from the
     /// type of a member -- `typeof (s.m) v;` -- is an ordinary object.
     pub fn in_native_storage(&mut self, id: TypeId) -> TypeId {
-        if self.kind(id) == TypeKind::Array && !self.is_vector(id) {
+        if self.kind(id) == TypeKind::Array {
             let Some(elem) = self.base_type(id) else {
                 return id;
             };
@@ -3613,9 +3687,7 @@ impl TypeTable {
     /// The innermost element of an array type, or `id` itself.
     pub fn innermost_element(&self, id: TypeId) -> TypeId {
         match self.base_type(id) {
-            Some(elem) if self.kind(id) == TypeKind::Array && !self.is_vector(id) => {
-                self.innermost_element(elem)
-            }
+            Some(elem) if self.kind(id) == TypeKind::Array => self.innermost_element(elem),
             _ => id,
         }
     }
@@ -3870,10 +3942,8 @@ impl TypeTable {
     /// it) to `double`. A complex type is left alone: `kind` answers its
     /// base's kind, and `float _Complex` is not a `float`.
     pub fn default_argument_promote(&self, id: TypeId) -> TypeId {
-        if self.is_complex(id) {
-            return id;
-        }
         // `_Float32` is not `float` and goes as itself (C23 6.5.2.2p6).
+        // `TypeKind::Complex` falls through to `integer_promote`, which returns it unchanged.
         match self.kind(id) {
             TypeKind::Float if self.get(id).float_class == FloatClass::Standard => self.double_id,
             TypeKind::Float16 => self.double_id,
@@ -3896,9 +3966,11 @@ impl TypeTable {
             // enough to be one. An enumeration is as wide as the integer type
             // it was found to be compatible with (C17 6.7.2.2p4), which its
             // composite records as a size.
-            TypeKind::Array | TypeKind::Struct | TypeKind::Union | TypeKind::Enum => {
-                self.byte_size(id).bits()
-            }
+            TypeKind::Array
+            | TypeKind::Vector
+            | TypeKind::Struct
+            | TypeKind::Union
+            | TypeKind::Enum => self.byte_size(id).bits(),
             // A function has no value width, though `sizeof` gives it a byte.
             TypeKind::Function => Some(Bits::ZERO),
             _ => Some(Bits::new(self.scalar_bits(typ))),
@@ -3923,33 +3995,33 @@ impl TypeTable {
     /// The width in bits of a type that is neither an aggregate nor a
     /// function.
     fn scalar_bits(&self, typ: &Type) -> u32 {
-        let is_complex = typ.modifiers.contains(TypeModifiers::COMPLEX);
-        let multiplier = if is_complex { 2 } else { 1 };
         match typ.kind {
             // GCC extension: sizeof(void) = 1 for pointer arithmetic on void*.
             // Standard C leaves sizeof(void) undefined, but GCC and most code
             // assumes void* arithmetic works like char* (1 byte per unit).
             TypeKind::Void => 8,
             TypeKind::Bool => 8,
-            // The integer kinds carry the multiplier because `_Complex int` is
-            // a GNU extension c17 accepts: two `int`s, exactly as the floating
-            // ones are two `double`s. Leaving them at their real width made
-            // `sizeof(_Complex int)` 4, and every write of an imaginary part
-            // then landed one object past the end of the storage.
-            TypeKind::Char => 8 * multiplier,
-            TypeKind::Short => 16 * multiplier,
-            TypeKind::Int => 32 * multiplier,
-            TypeKind::Long => self.target.long_width * multiplier,
-            TypeKind::LongLong => 64 * multiplier,
-            TypeKind::Int128 => 128 * multiplier,
-            TypeKind::Float => 32 * multiplier,
-            TypeKind::Double => 64 * multiplier,
-            TypeKind::LongDouble => self.longdouble_size_bits() * multiplier,
-            TypeKind::Float16 => 16 * multiplier,
-            TypeKind::Float128 => 128 * multiplier,
+            TypeKind::Char => 8,
+            TypeKind::Short => 16,
+            TypeKind::Int => 32,
+            TypeKind::Long => self.target.long_width,
+            TypeKind::LongLong => 64,
+            TypeKind::Int128 => 128,
+            TypeKind::Float => 32,
+            TypeKind::Double => 64,
+            TypeKind::LongDouble => self.longdouble_size_bits(),
+            TypeKind::Float16 => 16,
+            TypeKind::Float128 => 128,
+            TypeKind::Complex => {
+                let base = typ
+                    .base
+                    .expect("internal compiler error: Complex type missing base");
+                self.scalar_bits(self.get(base)) * 2
+            }
             TypeKind::Pointer => self.target.pointer_width,
             TypeKind::VaList => self.va_list_size_bits(),
             TypeKind::Array
+            | TypeKind::Vector
             | TypeKind::Struct
             | TypeKind::Union
             | TypeKind::Enum
@@ -4027,7 +4099,7 @@ impl TypeTable {
             // an object size only: a function has no value width, and
             // `value_bits` still answers 0 for it.
             TypeKind::Function => ByteSize::new(1),
-            TypeKind::Array => {
+            TypeKind::Array | TypeKind::Vector => {
                 let elem = typ.base.map_or(ByteSize::ZERO, |b| self.byte_size(b));
                 // A variable or unknown extent has no size the type knows.
                 array_bytes(elem, typ.extent.known().unwrap_or(ElemCount::ZERO))
@@ -4098,6 +4170,8 @@ impl TypeTable {
                     .map_or(Align::of_bytes(4), |c| c.align)
             }
             TypeKind::Array => return typ.base.map_or(Align::ONE, |b| self.align(b)),
+            TypeKind::Complex => return typ.base.map_or(Align::ONE, |b| self.natural_align(b)),
+            TypeKind::Vector => return Align::of_bytes(u64::from(self.natural_vector_align(id))),
             TypeKind::Function => 1,
             TypeKind::VaList => return self.va_list_alignment(),
         };
@@ -4538,8 +4612,7 @@ impl TypeTable {
     /// type's (C17 6.7.3p10): `const int[3]` is as `const` as `const int`.
     pub fn qualifiers_through_arrays(&self, id: TypeId) -> TypeModifiers {
         match self.kind(id) {
-            // A vector is a value, and holds its qualifiers itself.
-            TypeKind::Array if !self.is_vector(id) => self
+            TypeKind::Array => self
                 .base_type(id)
                 .map_or_else(TypeModifiers::empty, |e| self.qualifiers_through_arrays(e)),
             _ => self.qualifiers(id),
@@ -4579,7 +4652,7 @@ impl TypeTable {
     /// element type's: the inverse of [`Self::qualified_with`], which puts a
     /// qualifier of an array on its elements.
     pub fn unqualified_through_arrays(&mut self, id: TypeId) -> TypeId {
-        if self.kind(id) != TypeKind::Array || self.is_vector(id) {
+        if self.kind(id) != TypeKind::Array {
             return self.unqualified(id);
         }
         let Some(elem) = self.base_type(id) else {
@@ -4962,22 +5035,19 @@ mod tests {
         );
     }
 
-    /// `is_plain_int128` separates the two types `kind()` cannot.
+    /// `_Complex __int128` has `TypeKind::Complex`, never `TypeKind::Int128`,
+    /// so `kind(t) == TypeKind::Int128` is exclusively plain 128-bit integers.
     #[test]
-    fn is_plain_int128_excludes_the_complex_one() {
+    fn complex_int128_has_complex_kind() {
         let mut types = TypeTable::new(&crate::target::Target::host());
         let plain = types.int128_id;
-        let complex = types.intern(Type::with_modifiers(
-            TypeKind::Int128,
-            TypeModifiers::COMPLEX,
-        ));
-        // Both answer the same `kind`, which is the whole hazard.
-        assert_eq!(types.kind(plain), types.kind(complex));
-        assert!(types.is_plain_int128(plain));
-        assert!(!types.is_plain_int128(complex));
-        // And nothing else is one.
-        assert!(!types.is_plain_int128(types.long_id));
-        assert!(!types.is_plain_int128(types.double_id));
+        let complex = types.intern(Type::complex(types.int128_id));
+        assert_eq!(types.kind(plain), TypeKind::Int128);
+        assert_eq!(types.kind(complex), TypeKind::Complex);
+        assert_eq!(types.complex_base(complex), plain);
+        assert!(!types.is_integer(complex));
+        assert!(!types.is_float(types.complex_double_id));
+        assert_eq!(types.kind(types.complex_double_id), TypeKind::Complex);
     }
 
     /// `volatile` anywhere inside, and nothing through a pointer.
@@ -5007,6 +5077,7 @@ mod tests {
             size: ByteSize::new(8),
             align: Align::of_bytes(4),
             member_align: Align::of_bytes(4),
+            user_align: None,
             is_complete: true,
             transparent: false,
             reverse_order: false,
@@ -5142,6 +5213,7 @@ mod tests {
             size: ByteSize::new(8),
             align: Align::of_bytes(4),
             member_align: Align::of_bytes(4),
+            user_align: None,
             is_complete: true,
             transparent: false,
             reverse_order: false,
@@ -5396,6 +5468,7 @@ mod tests {
             size: ByteSize::new(8),
             align: Align::of_bytes(8),
             member_align: Align::of_bytes(8),
+            user_align: None,
             is_complete: true,
             transparent: false,
             reverse_order: false,
@@ -5461,6 +5534,7 @@ mod tests {
             size: ByteSize::new(8),
             align: Align::of_bytes(8),
             member_align: Align::of_bytes(8),
+            user_align: None,
             is_complete: true,
             transparent: false,
             reverse_order: false,
@@ -6414,6 +6488,7 @@ mod tests {
             size: ByteSize::from_usize(size),
             align: Align::of_bytes(size as u64),
             member_align: Align::of_bytes(size as u64),
+            user_align: None,
             is_complete: true,
             transparent: false,
             reverse_order: false,

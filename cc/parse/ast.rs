@@ -2044,7 +2044,7 @@ impl<'a> ObjectWalk<'a> {
             if end == i {
                 // A zero-length subobject takes nothing; an array of them
                 // never will.
-                if self.types.kind(typ) == TypeKind::Array {
+                if matches!(self.types.kind(typ), TypeKind::Array | TypeKind::Vector) {
                     break;
                 }
                 continue;
@@ -2068,7 +2068,7 @@ impl<'a> ObjectWalk<'a> {
         }
         if !matches!(
             self.types.kind(slot.typ),
-            TypeKind::Array | TypeKind::Struct | TypeKind::Union
+            TypeKind::Array | TypeKind::Vector | TypeKind::Struct | TypeKind::Union
         ) {
             return at + 1;
         }
@@ -2132,7 +2132,7 @@ impl<'a> ObjectWalk<'a> {
     /// member has been designated.
     fn positional(&self, typ: TypeId, cursor: usize) -> Option<Subobject> {
         match self.types.kind(typ) {
-            TypeKind::Array => {
+            TypeKind::Array | TypeKind::Vector => {
                 let size = self.types.array_extent(typ).known();
                 if size.is_some_and(|n| (cursor as u64) >= n.get()) {
                     return None;
@@ -2161,7 +2161,10 @@ impl<'a> ObjectWalk<'a> {
     /// which is then the subobject, and is addressed by `d` in turn.
     fn designated(&self, typ: TypeId, d: &Designator) -> Option<(Subobject, bool)> {
         match (d, self.types.kind(typ)) {
-            (Designator::Index(hi) | Designator::IndexRange(_, hi), TypeKind::Array) => {
+            (
+                Designator::Index(hi) | Designator::IndexRange(_, hi),
+                TypeKind::Array | TypeKind::Vector,
+            ) => {
                 let slot = Subobject {
                     index: usize::try_from(*hi).ok()?,
                     typ: self.types.base_type(typ)?,
@@ -2253,7 +2256,7 @@ pub fn is_brace_elision_candidate(
 ) -> bool {
     let target_is_aggregate = matches!(
         types.kind(target_type),
-        TypeKind::Array | TypeKind::Struct | TypeKind::Union
+        TypeKind::Array | TypeKind::Vector | TypeKind::Struct | TypeKind::Union
     );
     if !target_is_aggregate {
         return false;

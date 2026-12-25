@@ -3362,11 +3362,8 @@ impl<'a> Linearizer<'a> {
     /// wide load handed `({ v; })` and `(0, v)` the number's bits where its
     /// address was wanted, and they were dereferenced.
     pub(crate) fn object_reads_as_address(&self, typ: TypeId) -> bool {
-        if self.types.is_complex(typ) {
-            return true;
-        }
         match self.types.kind(typ) {
-            TypeKind::Array | TypeKind::Function => true,
+            TypeKind::Array | TypeKind::Vector | TypeKind::Complex | TypeKind::Function => true,
             TypeKind::VaList => !self.types.va_list_is_pointer(),
             TypeKind::Struct | TypeKind::Union => !self.aggregate_travels_by_value(typ),
             _ => false,
@@ -3550,13 +3547,15 @@ impl<'a> Linearizer<'a> {
                 let index_type = self.expr_type(index);
 
                 let array_kind = self.types.kind(array_type);
-                let (ptr_expr, idx_expr, idx_type) =
-                    if array_kind == TypeKind::Pointer || array_kind == TypeKind::Array {
-                        (array, index, index_type)
-                    } else {
-                        // Swap: index is actually the pointer/array
-                        (index, array, array_type)
-                    };
+                let (ptr_expr, idx_expr, idx_type) = if matches!(
+                    array_kind,
+                    TypeKind::Pointer | TypeKind::Array | TypeKind::Vector
+                ) {
+                    (array, index, index_type)
+                } else {
+                    // Swap: index is actually the pointer/array/vector
+                    (index, array, array_type)
+                };
 
                 let arr = self.linearize_expr(ptr_expr);
                 let idx = self.linearize_expr(idx_expr);
@@ -4428,13 +4427,15 @@ impl<'a> Linearizer<'a> {
         let index_type = self.expr_type(index);
 
         let array_kind = self.types.kind(array_type);
-        let (ptr_expr, idx_expr, idx_type) =
-            if array_kind == TypeKind::Pointer || array_kind == TypeKind::Array {
-                (array, index, index_type)
-            } else {
-                // Swap: index is actually the pointer/array
-                (index, array, array_type)
-            };
+        let (ptr_expr, idx_expr, idx_type) = if matches!(
+            array_kind,
+            TypeKind::Pointer | TypeKind::Array | TypeKind::Vector
+        ) {
+            (array, index, index_type)
+        } else {
+            // Swap: index is actually the pointer/array/vector
+            (index, array, array_type)
+        };
 
         let arr = self.linearize_expr(ptr_expr);
         let idx = self.linearize_expr(idx_expr);
@@ -6365,7 +6366,7 @@ impl<'a> Linearizer<'a> {
         self.named_local(sym_id, name, typ, self.current_bb, None);
         if matches!(
             self.types.kind(typ),
-            TypeKind::Struct | TypeKind::Union | TypeKind::Array
+            TypeKind::Struct | TypeKind::Union | TypeKind::Array | TypeKind::Vector
         ) {
             self.emit_aggregate_zero(sym_id, typ);
         }

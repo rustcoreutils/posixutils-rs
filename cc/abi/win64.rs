@@ -169,7 +169,7 @@ impl Abi for Win64Abi {
         // gcc returns a bare `__int128` whole in XMM0, the way it returns a
         // 128-bit vector, rather than through the hidden pointer its size
         // would otherwise call for.
-        if types.is_plain_int128(ty) {
+        if types.kind(ty) == TypeKind::Int128 {
             return ArgClass::Direct {
                 classes: vec![RegClass::Sse],
                 size_bits: Bits::new(128),
@@ -226,6 +226,7 @@ mod tests {
             size: crate::units::ByteSize::from_usize(size),
             align: crate::units::Align::of_bytes(align as u64),
             member_align: crate::units::Align::of_bytes(align as u64),
+            user_align: None,
             is_complete: true,
             transparent: false,
             reverse_order: false,

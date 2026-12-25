@@ -969,3 +969,45 @@ int main(void) {
 "#;
     crate::common::compile_and_run_everywhere("gnu_fam_designated_overrides", code);
 }
+
+/// Static aggregate overrides into a member whose earlier initializer stored
+/// flattened sub-designator entries (e.g. `.O = { [1].K[0] = 4, [1].K[1] = 4 }`
+/// followed by `.O[1].K[2] = 5`, and GCC `gcc.dg/gnu99-init-1.c`) must preserve
+/// the untouched sibling elements rather than discarding the earlier member.
+#[test]
+fn c99_designated_override_into_flattened_nested_aggregate() {
+    let code = r#"
+#include <string.h>
+
+struct I { int J; int K[3]; int L; };
+struct M { int N; struct I O[3]; int P; };
+
+/* Pure C99/C17: nested array-of-struct initialized via sub-designator chain,
+ * then extended/overridden by a later outer designator. */
+struct M c99_m = {
+    .O = { [1].K[0] = 4, [1].K[1] = 4, [2].K[0] = 8 },
+    .O[1].K[2] = 5,
+    .O[2].K[1] = 9,
+};
+
+/* GNU range form from gcc.dg/gnu99-init-1.c. */
+struct M n[] = { [0 ... 5].O[1 ... 2].K[0 ... 1] = 4, 5, 6, 7 };
+struct M o[] = { [0 ... 5].O = { [1 ... 2].K[0 ... 1] = 4 },
+                 [5].O[2].K[2] = 5, 6, 7 };
+struct M p[] = { [0 ... 5].O[1 ... 2].K = { [0 ... 1] = 4 },
+                 [5].O[2].K[2] = 5, 6, 7 };
+
+int main(void) {
+    if (c99_m.O[1].K[0] != 4 || c99_m.O[1].K[1] != 4 || c99_m.O[1].K[2] != 5)
+        return 1;
+    if (c99_m.O[2].K[0] != 8 || c99_m.O[2].K[1] != 9 || c99_m.O[2].K[2] != 0)
+        return 2;
+    if (sizeof(n) != sizeof(o) || memcmp(n, o, sizeof(n)) != 0)
+        return 3;
+    if (sizeof(n) != sizeof(p) || memcmp(n, p, sizeof(n)) != 0)
+        return 4;
+    return 0;
+}
+"#;
+    crate::common::compile_and_run_everywhere("c99_override_flattened_nested_agg", code);
+}

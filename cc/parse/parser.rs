@@ -770,10 +770,41 @@ impl<'a> Parser<'a> {
         }
     }
 
-    pub(crate) fn consume(&mut self) -> Token {
-        let token = self.current().clone();
+    pub(crate) fn consume(&mut self) -> &'a Token {
+        let idx = self.pos;
         self.advance();
-        token
+        &self.tokens[idx]
+    }
+
+    /// Human-readable description of the current token for syntax error
+    /// messages (never Rust `Debug` output, PARSER-14).
+    pub(crate) fn describe_current_token(&self) -> String {
+        let tok = self.current();
+        if tok.typ == TokenType::StreamEnd {
+            return gettext("end of input");
+        }
+        match &tok.value {
+            TokenValue::Ident(id) => {
+                format!("identifier '{}'", self.idents.get_opt(*id).unwrap_or("?"))
+            }
+            // A multi-character special has a discriminant above the ASCII
+            // range -- `...` is 278 -- so rendering it as a `char` printed
+            // a stray Latin letter. `show_special` spells all of them.
+            TokenValue::Special(v) => {
+                format!("'{}'", crate::token::lexer::show_special(*v))
+            }
+            TokenValue::Number(_) => gettext("numeric constant"),
+            TokenValue::String(_)
+            | TokenValue::WideString(_)
+            | TokenValue::Utf16String(_)
+            | TokenValue::Utf32String(_) => gettext("string constant"),
+            TokenValue::Char(_)
+            | TokenValue::WideChar(_)
+            | TokenValue::Utf16Char(_)
+            | TokenValue::Utf32Char(_) => gettext("character constant"),
+            TokenValue::HeaderName(_) => gettext("header name"),
+            _ => gettext("unexpected token"),
+        }
     }
 
     pub(crate) fn expect_special(&mut self, c: u8) -> ParseResult<()> {
@@ -781,18 +812,7 @@ impl<'a> Parser<'a> {
             self.advance();
             Ok(())
         } else {
-            let found = match &self.current().value {
-                TokenValue::Ident(id) => {
-                    format!("identifier '{}'", self.idents.get_opt(*id).unwrap_or("?"))
-                }
-                // A multi-character special has a discriminant above the ASCII
-                // range -- `...` is 278 -- so rendering it as a `char` printed
-                // a stray Latin letter. `show_special` spells all of them.
-                TokenValue::Special(v) => {
-                    format!("'{}'", crate::token::lexer::show_special(*v))
-                }
-                other => format!("{:?}", other),
-            };
+            let found = self.describe_current_token();
             Err(ParseError::new(
                 format!("expected '{}', found {}", c as char, found),
                 self.current_pos(),

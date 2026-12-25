@@ -10630,10 +10630,52 @@ fn test_parser_nesting_depth_limit_reports_error_cleanly() {
                 "unexpected error: {}",
                 err.message
             );
+            // Nested compound blocks, prefix chains, and nested calls are all
+            // bounded cleanly by the nesting guard too (PARSER-5).
+            let deep_blocks = format!("void f(void) {}{}", "{".repeat(depth), "}".repeat(depth));
+            let Err(err) = parse_tu(&deep_blocks) else {
+                panic!("expected nesting depth error on blocks");
+            };
+            assert!(
+                err.message.contains("nesting depth limit exceeded"),
+                "unexpected block error: {}",
+                err.message
+            );
+            let deep_not = format!("int f(int x) {{ return {}x; }}", "!".repeat(depth));
+            let Err(err) = parse_tu(&deep_not) else {
+                panic!("expected nesting depth error on prefix chain");
+            };
+            assert!(
+                err.message.contains("nesting depth limit exceeded"),
+                "unexpected prefix error: {}",
+                err.message
+            );
         })
         .unwrap()
         .join()
         .unwrap();
+}
+
+/// Syntax errors describe tokens in plain English rather than Rust `Debug`
+/// output (`Number("2")`, `StreamEnd`, `None`) (PARSER-14).
+#[test]
+fn test_syntax_errors_use_human_token_descriptions() {
+    let Err(err1) = parse_tu("int x = 1 2;") else {
+        panic!("expected syntax error");
+    };
+    assert!(
+        err1.message.contains("numeric constant") && !err1.message.contains("Number("),
+        "unexpected error: {}",
+        err1.message
+    );
+    let Err(err2) = parse_tu("int f(void) { return ") else {
+        panic!("expected syntax error");
+    };
+    assert!(
+        err2.message.contains("end of input") && !err2.message.contains("StreamEnd"),
+        "unexpected error: {}",
+        err2.message
+    );
 }
 
 #[test]

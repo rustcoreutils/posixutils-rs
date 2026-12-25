@@ -623,8 +623,8 @@ impl Parser<'_> {
                 ));
             }
             let token = self.consume();
-            if let TokenValue::Ident(label_id) = token.value {
-                labels.push(self.resolve_label(label_id));
+            if let TokenValue::Ident(label_id) = &token.value {
+                labels.push(self.resolve_label(*label_id));
             }
 
             if self.is_special(b',') {

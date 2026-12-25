@@ -25,11 +25,8 @@ impl Parser<'_> {
     /// thousands of consecutive `case` labels, and one recursion per label
     /// overflowed the compiler's stack.
     pub fn parse_statement(&mut self) -> ParseResult<Stmt> {
-        let pos = self.current_pos();
-        self.with_nesting_guard(pos, |p| {
-            let labels = p.parse_labels()?;
-            p.parse_after_labels(labels)
-        })
+        let labels = self.parse_labels()?;
+        self.parse_after_labels(labels)
     }
 
     /// Every label in front of a statement, in source order.
@@ -42,7 +39,14 @@ impl Parser<'_> {
     }
 
     /// The statement `labels` (perhaps none) are written in front of.
+    /// Guarded with `with_nesting_guard` so nested compound statements
+    /// (`{{{...}}}`) inside `parse_block_items` are bounded too (PARSER-5).
     fn parse_after_labels(&mut self, labels: Vec<Label>) -> ParseResult<Stmt> {
+        let pos = self.current_pos();
+        self.with_nesting_guard(pos, |p| p.parse_after_labels_inner(labels))
+    }
+
+    fn parse_after_labels_inner(&mut self, labels: Vec<Label>) -> ParseResult<Stmt> {
         if labels.is_empty() {
             return self.parse_unlabeled_statement();
         }

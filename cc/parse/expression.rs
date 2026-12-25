@@ -819,8 +819,16 @@ impl<'a> Parser<'a> {
         Ok(left)
     }
 
-    /// Parse unary expression: ++x, --x, &x, *x, +x, -x, ~x, !x, sizeof
+    /// Parse unary expression: ++x, --x, &x, *x, +x, -x, ~x, !x, sizeof.
+    /// Guarded with `with_nesting_guard` so all expression recursion cycles
+    /// (prefix chains, calls, subscripts, `?:`, assignments, casts, parens)
+    /// diagnose cleanly instead of overflowing the stack (PARSER-5).
     fn parse_unary_expr(&mut self) -> ParseResult<Expr> {
+        let pos = self.current_pos();
+        self.with_nesting_guard(pos, Self::parse_unary_expr_inner)
+    }
+
+    fn parse_unary_expr_inner(&mut self) -> ParseResult<Expr> {
         // GNU `__extension__ cast-expression`: the operand, unchanged. Casts
         // are parsed here too, so what follows is this expression.
         self.skip_gnu_extension();
@@ -2912,20 +2920,14 @@ impl<'a> Parser<'a> {
 
             TokenType::Special => {
                 if self.is_special(b'(') {
-                    // Parenthesized expression or cast
+                    // Parenthesized expression or cast (nesting depth already
+                    // guarded by `parse_unary_expr`).
                     let paren_pos = self.current_pos();
-                    if self.nesting_depth >= crate::parse::parser::MAX_NESTING_DEPTH {
-                        return Err(ParseError::new(
-                            gettext("nesting depth limit exceeded"),
-                            paren_pos,
-                        ));
-                    }
-                    self.nesting_depth += 1;
                     self.advance();
 
                     // Check for statement expression: ({ ... })
                     // GNU extension allowing compound statements as expressions
-                    let res = if self.is_special(b'{') {
+                    if self.is_special(b'{') {
                         self.parse_stmt_expr(paren_pos)
                     } else if let Some((typ, dims)) = self.try_parse_type_name_vm() {
                         // Cast (type) or compound literal (type){...}
@@ -2942,9 +2944,7 @@ impl<'a> Parser<'a> {
                             Ok(expr) => self.expect_special(b')').map(|()| expr),
                             Err(err) => Err(err),
                         }
-                    };
-                    self.nesting_depth -= 1;
-                    res
+                    }
                 } else {
                     Err(ParseError::new(
                         "unexpected token in expression".to_string(),
@@ -2954,7 +2954,7 @@ impl<'a> Parser<'a> {
             }
 
             _ => Err(ParseError::new(
-                format!("unexpected token {:?}", self.peek()),
+                format!("unexpected {} in expression", self.describe_current_token()),
                 self.current_pos(),
             )),
         }

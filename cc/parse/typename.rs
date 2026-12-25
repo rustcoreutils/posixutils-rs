@@ -131,6 +131,21 @@ impl Parser<'_> {
     /// [`Self::try_parse_type_name_vm`] past its first token, with the
     /// enclosing declaration's attribute slots already set aside.
     fn parse_type_name_parts(&mut self) -> (TypeId, Vec<Expr>, Option<Box<Expr>>) {
+        if self.nesting_depth >= crate::parse::parser::MAX_NESTING_DEPTH {
+            crate::diag::error(
+                self.current_pos(),
+                &gettextrs::gettext("nesting depth limit exceeded"),
+            );
+            self.resync_to_enclosing_paren();
+            return (self.types.int_id, Vec::new(), None);
+        }
+        self.nesting_depth += 1;
+        let out = self.parse_type_name_parts_inner();
+        self.nesting_depth -= 1;
+        out
+    }
+
+    fn parse_type_name_parts_inner(&mut self) -> (TypeId, Vec<Expr>, Option<Box<Expr>>) {
         let saved_sym_depth = self.symbols.depth();
         let saved_label_depth = self.local_labels.len();
         let specs = match self.parse_declaration_specifiers(SpecContext::TypeName) {

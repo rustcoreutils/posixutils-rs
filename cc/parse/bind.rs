@@ -17,7 +17,9 @@ use super::ast::{
 use super::attribute::SpecifierAttrs;
 use super::declaration::{Redeclared, SpecContext};
 use super::linkage::Declared;
-use super::parser::{DeclaratorContext, ParseError, ParseResult, ParsedDeclarator, Parser};
+use super::parser::{
+    DeclaratorContext, ParamList, ParseError, ParseResult, ParsedDeclarator, Parser,
+};
 use crate::diag;
 use crate::strings::StringId;
 use crate::symbol::{DeclaredAt, Linkage, Namespace, Symbol, SymbolId};
@@ -466,13 +468,12 @@ impl Parser<'_> {
                 }
                 // A definition's parameters are in its block's scope, not a
                 // prototype's, so `[*]` has no business there (6.7.6.2p4).
-                if let Some(star) = params.as_ref().and_then(|list| list.star) {
+                if let Some(star) = params.as_ref().and_then(ParamList::star) {
                     diag::error(
                         star,
                         &gettext("'[*]' not allowed in other than function prototype scope"),
                     );
                 }
-                let params = params.map(|list| list.params);
                 // gcc saves no SSE register for such a function, and so
                 // compiles none while SSE is enabled.
                 if attrs.saves_all_registers && self.x86_isa.has_sse() {
@@ -487,6 +488,10 @@ impl Parser<'_> {
                 return Ok(Bound::FuncDef(Box::new(def)));
             }
         }
+
+        // C17 6.7.6.3p3: an identifier list is valid only on the declarator of
+        // a function definition.
+        self.reject_identifier_list(params.as_ref());
 
         // C17 6.8.5p3: a `for` declaration declares objects; a typedef name
         // and a function are not.
@@ -535,8 +540,8 @@ impl Parser<'_> {
                     .as_ref()
                     .is_some_and(|attrs| attrs.gnu_inline_only(specs.storage_class)),
             });
-            if let Some(list) = params.as_ref().filter(|_| is_fn) {
-                self.record_param_positions(name, &list.params);
+            if let Some(ParamList::Prototype { params, .. }) = params.as_ref().filter(|_| is_fn) {
+                self.record_param_positions(name, params);
             }
             let mut visibility = self.pending_symbol_attrs.visibility.take();
             self.settle_visibility(name, linkage, is_fn, &mut visibility);

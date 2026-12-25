@@ -18,8 +18,8 @@ use super::bind::{DeclScope, DeclSpecs};
 use super::declaration::{Redeclared, SpecContext};
 use super::linkage::Declared;
 use super::parser::{
-    DeclaratorContext, EnclosingFunction, ParseError, ParseResult, ParsedDeclarator, Parser,
-    RawParam,
+    DeclaratorContext, EnclosingFunction, ParamList, ParseError, ParseResult, ParsedDeclarator,
+    Parser, RawParam,
 };
 use crate::diag;
 use crate::strings::StringId;
@@ -329,19 +329,40 @@ impl Parser<'_> {
         name: StringId,
         pos: Position,
         typ: TypeId,
-        params: Option<Vec<RawParam>>,
+        param_list: Option<ParamList>,
         mut attrs: FunctionAttrs,
     ) -> ParseResult<FunctionDef> {
         super::target_attr::resolve_target_conflict(&mut attrs, pos);
-        let mut params = params.unwrap_or_default();
+        let (param_style, mut params) = match param_list {
+            Some(ParamList::Prototype { params, .. }) => (ParamStyle::Prototype, params),
+            Some(ParamList::Identifiers(ids)) => {
+                let raw = ids
+                    .into_iter()
+                    .map(|(id, id_pos)| RawParam {
+                        name: Some(id),
+                        pos: id_pos,
+                        typ: self.types.int_id,
+                        vm_dims: Vec::new(),
+                        discarded_dims: Vec::new(),
+                        symbol: None,
+                    })
+                    .collect();
+                (ParamStyle::IdentifierList, raw)
+            }
+            Some(ParamList::Unspecified) => (ParamStyle::IdentifierList, Vec::new()),
+            // A typedef function definition has no parameter list (already
+            // diagnosed in `bind.rs`); preserve the typedef's prototype bit.
+            None => {
+                let style = if self.types.get(typ).params.is_some() {
+                    ParamStyle::Prototype
+                } else {
+                    ParamStyle::IdentifierList
+                };
+                (style, Vec::new())
+            }
+        };
         self.record_param_positions(name, &params);
         let func = self.types.get(typ);
-        // An identifier list records no parameter types (C17 6.7.6.3p14).
-        let param_style = if func.params.is_some() {
-            ParamStyle::Prototype
-        } else {
-            ParamStyle::IdentifierList
-        };
         let return_type = func.base.expect("a function type has a return type");
         // C17 6.9.1p3: a definition returns `void` or a complete object
         // type, since its `return` makes one.
@@ -407,7 +428,7 @@ impl Parser<'_> {
         // leaking into file scope.
         self.symbols.enter_scope();
         let body_res = (|| -> ParseResult<(TypeId, Vec<Parameter>, Stmt)> {
-            let typ = self.parse_old_style_parameters(typ, &mut params)?;
+            let typ = self.parse_old_style_parameters(typ, param_style, &mut params, pos)?;
             if !self.report_sve_definition(name, typ, pos) {
                 self.check_parameters_complete(&params, pos);
             }
@@ -416,26 +437,36 @@ impl Parser<'_> {
             // Bind the parameters in the function scope: each re-declares the
             // symbol its parameter list made (skipping any K&R parameter
             // already bound while parsing the K&R declaration list so it is
-            // visible to subsequent VLA parameter dimensions).
-            let last_param = params
-                .last()
-                .and_then(|raw| raw.symbol)
-                .map(|id| self.symbols.get(id).name);
-            let params = params
+            // visible to subsequent VLA parameter dimensions, and declaring
+            // any undeclared K&R parameter that defaulted to `int`).
+            let params: Vec<Parameter> = params
                 .iter()
-                .map(|raw| Parameter {
-                    symbol: raw.symbol.map(|id| {
-                        if self.symbols.current_scope_symbols().contains(&id) {
-                            id
-                        } else {
-                            self.symbols.redeclare(id, raw.typ)
+                .map(|raw| {
+                    let symbol = match (raw.symbol, raw.name) {
+                        (Some(id), _) if self.symbols.current_scope_symbols().contains(&id) => {
+                            Some(id)
                         }
-                    }),
-                    typ: raw.typ,
-                    vm_dims: raw.vm_dims.clone(),
-                    discarded_dims: raw.discarded_dims.clone(),
+                        (Some(id), _) => Some(self.symbols.redeclare(id, raw.typ)),
+                        (None, Some(param_name)) => {
+                            let sym = Symbol::parameter(param_name, raw.typ, self.symbols.depth())
+                                .with_variably_modified_array(!raw.vm_dims.is_empty())
+                                .declared_at(DeclaredAt::at(raw.pos, true));
+                            self.symbols.declare(sym).ok()
+                        }
+                        (None, None) => None,
+                    };
+                    Parameter {
+                        symbol,
+                        typ: raw.typ,
+                        vm_dims: raw.vm_dims.clone(),
+                        discarded_dims: raw.discarded_dims.clone(),
+                    }
                 })
                 .collect();
+            let last_param = params
+                .last()
+                .and_then(|p| p.symbol)
+                .map(|id| self.symbols.get(id).name);
             // Parse body without creating another scope
             let body = self.parse_function_body(name, &attrs, typ, last_param)?;
             Ok((typ, params, body))
@@ -544,17 +575,30 @@ impl Parser<'_> {
     fn parse_old_style_parameters(
         &mut self,
         typ: TypeId,
+        param_style: ParamStyle,
         params: &mut [RawParam],
+        fn_pos: Position,
     ) -> ParseResult<TypeId> {
         let mut declared = false;
-        // C17 6.9.1p6: each declaration declares an identifier in the list,
-        // once, and every identifier in the list is declared.
-        let identifier_list = self.types.get(typ).params.is_none();
+        // C17 6.9.1p1/p6: a declaration-list may follow only an identifier-list
+        // (or empty `()`), never a prototype.
+        let identifier_list = param_style == ParamStyle::IdentifierList;
+        let mut proto_rejected = false;
         let mut seen: Vec<StringId> = Vec::new();
         while self.is_declaration_start() {
+            if !identifier_list && !proto_rejected {
+                diag::error(
+                    fn_pos,
+                    &gettext("old-style parameter declarations in prototyped function definition"),
+                );
+                proto_rejected = true;
+            }
             declared = true;
             let knr_pos = self.current_pos();
             let knr_specs = self.parse_declaration_specifiers(SpecContext::Parameter)?;
+            if !knr_specs.explicit {
+                self.check_implicit_int(knr_specs.explicit, knr_pos);
+            }
             self.ignore_written_storage_order(knr_specs.written_order);
             let knr_type = knr_specs.ty;
             let knr_vm_dims = knr_specs.vm_dims;
@@ -613,17 +657,27 @@ impl Parser<'_> {
                     }
                     seen.push(decl_name);
                 }
-                for param in params.iter_mut() {
-                    if param.name == Some(decl_name) {
-                        param.typ = decl_typ;
-                        param.vm_dims = vm_dims.clone();
-                        param.discarded_dims = discarded_dims.clone();
-                        // Bind immediately in the function scope so later K&R
-                        // parameter declarations (e.g. `int a[n][n];`) can
-                        // reference earlier parameters (C17 6.2.1p4).
-                        if let Some(id) = param.symbol {
-                            if !self.symbols.current_scope_symbols().contains(&id) {
-                                self.symbols.redeclare(id, decl_typ);
+                if identifier_list {
+                    for param in params.iter_mut() {
+                        if param.name == Some(decl_name) {
+                            param.typ = decl_typ;
+                            param.vm_dims = vm_dims.clone();
+                            param.discarded_dims = discarded_dims.clone();
+                            // Bind immediately in the function scope so later K&R
+                            // parameter declarations (e.g. `int a[n][n];`) can
+                            // reference earlier parameters (C17 6.2.1p4).
+                            if let Some(id) = param.symbol {
+                                if !self.symbols.current_scope_symbols().contains(&id) {
+                                    self.symbols.redeclare(id, decl_typ);
+                                }
+                            } else {
+                                let sym =
+                                    Symbol::parameter(decl_name, decl_typ, self.symbols.depth())
+                                        .with_variably_modified_array(!param.vm_dims.is_empty())
+                                        .declared_at(DeclaredAt::at(param.pos, true));
+                                if let Ok(sym_id) = self.symbols.declare(sym) {
+                                    param.symbol = Some(sym_id);
+                                }
                             }
                         }
                     }

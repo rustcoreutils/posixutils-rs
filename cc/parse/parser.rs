@@ -72,23 +72,48 @@ pub(crate) struct RawParam {
     pub(crate) symbol: Option<SymbolId>,
 }
 
-/// A function declarator's parameter list.
+/// A function declarator's parameter list (C17 6.7.6p1).
 ///
-/// C17 6.7.6.3p14 makes `()` and `(void)` different types: an empty
-/// *identifier* list supplies no information about the number or types of the
-/// parameters, while `(void)` says there are none. A K&R identifier list --
-/// `int f(a, b) int a, b;` -- is likewise no prototype, so `prototyped`
-/// records a distinction the parameter vector alone cannot: a call to
-/// `int f(void)` is checked, a call to a K&R definition is not (6.5.2.2p1).
-pub(crate) struct ParameterList {
-    pub params: Vec<RawParam>,
-    pub variadic: bool,
-    /// False for `()` and for an identifier list.
-    pub prototyped: bool,
-    /// Where a `[*]` is written directly in this list -- not in a nested
-    /// prototype -- which a function body following it does not allow
-    /// (C17 6.7.6.2p4).
-    pub star: Option<Position>,
+/// The grammar has two distinct forms inside a function declarator's
+/// parentheses: a *parameter-type-list* (`Prototype`) and an
+/// *identifier-list* (`Identifiers` or empty `Unspecified`). C17 6.7.6.3p14
+/// makes `()` and `(void)` different types, and 6.7.6.3p3 forbids a non-empty
+/// identifier list outside a function definition. Representing each form as a
+/// distinct variant ensures prototypes never silently default missing types to
+/// `int` and identifier lists are rejected outside definitions.
+pub(crate) enum ParamList {
+    /// A prototype: `(void)`, `(int a, ...)`, `(...)`.
+    Prototype {
+        params: Vec<RawParam>,
+        variadic: bool,
+        /// Where a `[*]` is written directly in this list -- not in a nested
+        /// prototype -- which a function body following it does not allow
+        /// (C17 6.7.6.2p4).
+        star: Option<Position>,
+    },
+    /// A K&R non-empty identifier list: `(a, b)`.
+    /// Legal only on the declarator of a function definition (C17 6.7.6.3p3).
+    Identifiers(Vec<(StringId, Position)>),
+    /// Empty parentheses `()`: unprototyped, with no identifier list.
+    Unspecified,
+}
+
+impl ParamList {
+    /// First identifier position when this is a non-empty K&R identifier list.
+    pub(crate) fn identifier_list_pos(&self) -> Option<Position> {
+        match self {
+            Self::Identifiers(ids) => ids.first().map(|(_, pos)| *pos),
+            _ => None,
+        }
+    }
+
+    /// Where a `[*]` was written directly in a prototype parameter list.
+    pub(crate) fn star(&self) -> Option<Position> {
+        match self {
+            Self::Prototype { star, .. } => *star,
+            _ => None,
+        }
+    }
 }
 
 /// Where a declarator is written, which settles what it may contain.
@@ -152,7 +177,7 @@ pub(crate) struct ParsedDeclarator {
     pub(crate) vla_pos: Option<Position>,
     /// A function declarator's parameter list, with the names, for a
     /// definition to bind.
-    pub(crate) params: Option<ParameterList>,
+    pub(crate) params: Option<ParamList>,
     /// Whether the declarator is only its identifier, perhaps parenthesized
     /// -- `a` or `(a)` -- deriving nothing, and with no attribute in its
     /// parentheses. An array suffix on one is the declared object's own,

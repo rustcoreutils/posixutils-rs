@@ -12,7 +12,7 @@
 use super::ast::Expr;
 use super::declaration::SpecContext;
 use super::parser::{
-    DeclaratorContext, ParameterList, ParseError, ParseResult, ParsedDeclarator, Parser, RawParam,
+    DeclaratorContext, ParamList, ParseError, ParseResult, ParsedDeclarator, Parser, RawParam,
 };
 use crate::diag;
 use crate::strings::StringId;
@@ -24,22 +24,35 @@ use gettextrs::gettext;
 const DEFAULT_PARAM_CAPACITY: usize = 8;
 
 /// The signature a function declarator's `( ... )` suffix contributes.
-///
-/// `prototyped` is false for `()` and for a K&R identifier list, which C17
-/// 6.7.6.3p14 makes a different type from `(void)` rather than a shorter one.
-struct FuncSignature {
-    param_types: Vec<TypeId>,
-    variadic: bool,
-    prototyped: bool,
+enum FuncSignature {
+    Prototype {
+        param_types: Vec<TypeId>,
+        variadic: bool,
+    },
+    Unprototyped,
 }
 
 impl FuncSignature {
+    fn from_param_list(list: &ParamList) -> Self {
+        match list {
+            ParamList::Prototype {
+                params, variadic, ..
+            } => Self::Prototype {
+                param_types: params.iter().map(|p| p.typ).collect(),
+                variadic: *variadic,
+            },
+            ParamList::Identifiers(_) | ParamList::Unspecified => Self::Unprototyped,
+        }
+    }
+
     /// The function type this signature makes of a return type.
     fn into_type(self, return_type: TypeId) -> Type {
-        if self.prototyped {
-            Type::function(return_type, self.param_types, self.variadic, false)
-        } else {
-            Type::function_no_prototype(return_type, false)
+        match self {
+            Self::Prototype {
+                param_types,
+                variadic,
+            } => Type::function(return_type, param_types, variadic, false),
+            Self::Unprototyped => Type::function_no_prototype(return_type, false),
         }
     }
 }
@@ -269,20 +282,16 @@ impl Parser<'_> {
         // Handle function declarators: void (*fp)(int, char)
         // This parses the parameter list after a grouped declarator
         // We keep both the TypeIds (for building the type) and raw params (for function defs)
-        let (func_params, full_func_params): (Option<FuncSignature>, Option<ParameterList>) =
+        let (func_params, full_func_params): (Option<FuncSignature>, Option<ParamList>) =
             if self.is_special(b'(') {
                 self.advance();
                 let list = self.parse_parameter_list()?;
                 self.expect_special(b')')?;
-                let param_types: Vec<TypeId> = list.params.iter().map(|p| p.typ).collect();
-                (
-                    Some(FuncSignature {
-                        param_types,
-                        variadic: list.variadic,
-                        prototyped: list.prototyped,
-                    }),
-                    Some(list),
-                )
+                if ctx != DeclaratorContext::Declaration {
+                    self.reject_identifier_list(Some(&list));
+                }
+                let sig = FuncSignature::from_param_list(&list);
+                (Some(sig), Some(list))
             } else {
                 (None, None)
             };
@@ -355,7 +364,13 @@ impl Parser<'_> {
             Some(ParsedDeclarator {
                 params: Some(params),
                 ..
-            }) => Some(params),
+            }) => {
+                // The outer suffix belongs to the return type, not to the
+                // declarator being defined, so an identifier list there is
+                // never part of a function definition (C17 6.7.6.3p3).
+                self.reject_identifier_list(full_func_params.as_ref());
+                Some(params)
+            }
             _ => full_func_params,
         };
 
@@ -635,7 +650,18 @@ impl Parser<'_> {
     /// the pending function and symbol attributes: an attribute written on a
     /// parameter is the parameter's, and `void f(void (*cb)(void)
     /// __attribute__((noreturn)));` does not make `f` noreturn.
-    pub(crate) fn parse_parameter_list(&mut self) -> ParseResult<ParameterList> {
+    /// C17 6.7.6.3p3: an identifier list in a function declarator that is not
+    /// part of a definition of that function shall be empty.
+    pub(super) fn reject_identifier_list(&self, params: Option<&ParamList>) {
+        if let Some(pos) = params.and_then(ParamList::identifier_list_pos) {
+            diag::error(
+                pos,
+                &gettext("parameter names (without types) in function declaration"),
+            );
+        }
+    }
+
+    pub(crate) fn parse_parameter_list(&mut self) -> ParseResult<ParamList> {
         let saved_decl_attrs = self.take_pending_decl_attrs();
         // The parameter scope is opened and closed here rather than inside, so
         // that it is balanced however the inner parse exits. It used to be left
@@ -646,7 +672,9 @@ impl Parser<'_> {
         // keeps its `[*]` to itself.
         let enclosing_star = self.star_in_params.take();
         let result = self.parse_parameter_list_inner().map(|mut list| {
-            list.star = self.star_in_params;
+            if let ParamList::Prototype { star, .. } = &mut list {
+                *star = self.star_in_params;
+            }
             list
         });
         self.star_in_params = enclosing_star;
@@ -656,22 +684,50 @@ impl Parser<'_> {
         result
     }
 
-    fn parse_parameter_list_inner(&mut self) -> ParseResult<ParameterList> {
+    /// Parse a K&R identifier list: `a, b, ...` (C17 6.7.6p1).
+    fn parse_identifier_list(&mut self) -> ParseResult<ParamList> {
+        let mut ids: Vec<(StringId, Position)> = Vec::with_capacity(DEFAULT_PARAM_CAPACITY);
+        loop {
+            let pos = self.current_pos();
+            let Some(id) = self.current_ident() else {
+                return Err(ParseError::new(
+                    gettext("expected identifier in parameter list"),
+                    pos,
+                ));
+            };
+            if self.is_declaration_start() || crate::kw::has_tag(id, crate::kw::RESERVED_NAME) {
+                let spelled = self.str(id).to_string();
+                return Err(ParseError::new(
+                    format!("expected ')' before '{spelled}'"),
+                    pos,
+                ));
+            }
+            self.advance();
+            if ids.iter().any(|(prev, _)| *prev == id) {
+                let spelled = self.idents.get_opt(id).unwrap_or("").to_string();
+                diag::error_args(pos, "redefinition of parameter '{0}'", &[&spelled]);
+            } else {
+                ids.push((id, pos));
+            }
+            if self.is_special(b',') {
+                self.advance();
+            } else {
+                break;
+            }
+        }
+        Ok(ParamList::Identifiers(ids))
+    }
+
+    fn parse_parameter_list_inner(&mut self) -> ParseResult<ParamList> {
         let mut params: Vec<RawParam> = Vec::with_capacity(DEFAULT_PARAM_CAPACITY);
         let mut variadic = false;
-        let mut prototyped = true;
 
         // Enter a temporary scope for parameter parsing (C99 6.9.1p9)
         // This allows VLA sizes to reference earlier parameters
 
         // `()` -- an empty identifier list, which is not a prototype.
         if self.is_special(b')') {
-            return Ok(ParameterList {
-                params,
-                variadic,
-                prototyped: false,
-                star: None,
-            });
+            return Ok(ParamList::Unspecified);
         }
 
         // Check for (void)
@@ -679,15 +735,26 @@ impl Parser<'_> {
             let saved_pos = self.pos;
             self.advance();
             if self.is_special(b')') {
-                return Ok(ParameterList {
+                return Ok(ParamList::Prototype {
                     params,
                     variadic,
-                    prototyped: true,
                     star: None,
                 });
             }
             // Not just void, backtrack
             self.pos = saved_pos;
+        }
+
+        // C17 6.7.6p1: an identifier that is not a declaration specifier or
+        // typedef name, followed directly by `,` or `)`, opens an
+        // identifier-list; anything else opens a parameter-type-list.
+        let starts_identifier_list = self.current_ident().is_some_and(|id| {
+            !self.is_declaration_start()
+                && !crate::kw::has_tag(id, crate::kw::RESERVED_NAME)
+                && (self.next_token_is_special(b',') || self.next_token_is_special(b')'))
+        });
+        if starts_identifier_list {
+            return self.parse_identifier_list();
         }
 
         loop {
@@ -709,18 +776,39 @@ impl Parser<'_> {
 
             // Parse parameter type
             let param_pos = self.current_pos();
+            let before_specs = self.pos;
             let param_specs = self.parse_declaration_specifiers(SpecContext::Parameter)?;
             self.ignore_written_storage_order(param_specs.written_order);
             let param_type = param_specs.ty;
             // C11 6.7.5p2: not on a parameter.
             self.reject_alignas_in("a parameter");
-            // An identifier list -- `int f(a, b) int a, b;` -- is not a
-            // prototype (C17 6.7.6.3p14), and it is exactly the case where the
-            // specifier parser supplied an implicit `int` without consuming an
-            // identifier. The choice is all-or-nothing across the list, so the
-            // first parameter settles it.
-            if params.is_empty() && !variadic {
-                prototyped = param_specs.explicit;
+            // In a parameter-type-list, every parameter declaration must have
+            // declaration specifiers naming a type. If none were written at
+            // all, an unrecognized identifier is an unknown type name (e.g.
+            // missing `#include <stddef.h>` for `size_t`), not an implicit
+            // `int` parameter named `size_t`.
+            if !param_specs.explicit {
+                if self.pos == before_specs {
+                    if let Some(id) = self.current_ident() {
+                        if !crate::kw::has_tag(id, crate::kw::RESERVED_NAME) {
+                            let spelled = self.str(id).to_string();
+                            diag::error_args(param_pos, "unknown type name '{0}'", &[&spelled]);
+                            self.advance();
+                        } else {
+                            return Err(ParseError::new(
+                                gettext("expected declaration specifiers or '...'"),
+                                param_pos,
+                            ));
+                        }
+                    } else {
+                        return Err(ParseError::new(
+                            gettext("expected declaration specifiers or '...'"),
+                            param_pos,
+                        ));
+                    }
+                } else {
+                    self.check_implicit_int(param_specs.explicit, param_pos);
+                }
             }
             // For struct/union types with tags, use existing TypeId to preserve forward declarations
             let base_type_id = self.intern_type_with_tag(&param_type);
@@ -818,10 +906,9 @@ impl Parser<'_> {
                             &gettext("'void' as only parameter may not be qualified"),
                         );
                     }
-                    return Ok(ParameterList {
+                    return Ok(ParamList::Prototype {
                         params,
                         variadic,
-                        prototyped: true,
                         star: None,
                     });
                 }
@@ -907,10 +994,9 @@ impl Parser<'_> {
 
         // Leave temporary parameter scope
 
-        Ok(ParameterList {
+        Ok(ParamList::Prototype {
             params,
             variadic,
-            prototyped,
             star: None,
         })
     }

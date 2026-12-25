@@ -1065,3 +1065,108 @@ fn diagnostics_a_case_label_inside_the_controlling_type_is_silent() {
         "int f(int x){ switch(x){ case 0: return 1; case 1: return 2; default: return 3; } }\n",
     );
 }
+
+#[test]
+fn diagnostics_parameter_list_and_identifier_list_distinction() {
+    // Unknown type name in a prototype (missing header like <stddef.h>).
+    compile_expect_error(
+        "proto_unknown_second_type",
+        "void show(int tag, size_t);\n",
+        "unknown type name 'size_t'",
+    );
+    compile_expect_error(
+        "proto_unknown_first_with_name",
+        "void show(size_t n, int tag);\n",
+        "unknown type name 'size_t'",
+    );
+    compile_expect_error(
+        "proto_unknown_first_pointer",
+        "void show(size_t *p);\n",
+        "unknown type name 'size_t'",
+    );
+    compile_expect_error(
+        "proto_missing_second_type_in_def",
+        "int f(int a, b) { return a + b; }\n",
+        "unknown type name 'b'",
+    );
+
+    // Mixed identifier list and type specifier.
+    compile_expect_error(
+        "idlist_mixed_with_double",
+        "void show2(size_t, double);\n",
+        "double",
+    );
+    compile_expect_error(
+        "idlist_mixed_with_int_def",
+        "int f(a, int b) { return a + b; }\n",
+        "int",
+    );
+
+    // Identifier list outside a function definition (C17 6.7.6.3p3).
+    compile_expect_error(
+        "idlist_in_decl",
+        "int f(a, b);\n",
+        "parameter names (without types)",
+    );
+    compile_expect_error(
+        "idlist_single_in_decl",
+        "void f(size_t);\n",
+        "parameter names (without types)",
+    );
+    compile_expect_error(
+        "idlist_in_fn_ptr",
+        "int (*fp)(a, b);\n",
+        "parameter names (without types)",
+    );
+    compile_expect_error(
+        "idlist_in_typedef",
+        "typedef int fn(a, b);\n",
+        "parameter names (without types)",
+    );
+    compile_expect_error(
+        "idlist_in_struct_member",
+        "struct S { int (*fp)(a, b); };\n",
+        "parameter names (without types)",
+    );
+    compile_expect_error(
+        "idlist_in_param",
+        "void g(int (*fp)(a, b));\n",
+        "parameter names (without types)",
+    );
+    compile_expect_error(
+        "idlist_in_return_fn_type",
+        "int (*f(a, b))(c) int a; int b; { return 0; }\n",
+        "parameter names (without types)",
+    );
+
+    // K&R declaration list after a prototype (C17 6.9.1p1).
+    compile_expect_error(
+        "kr_decls_after_proto",
+        "int f(int x) int x; { return x; }\n",
+        "old-style parameter declarations in prototyped function definition",
+    );
+    compile_expect_error(
+        "kr_decls_after_void_proto",
+        "int f(void) int x; { return 0; }\n",
+        "old-style parameter declarations in prototyped function definition",
+    );
+
+    // Duplicate identifier in K&R identifier list.
+    compile_expect_error(
+        "idlist_duplicate_name",
+        "int f(a, a) int a; { return a; }\n",
+        "redefinition of parameter 'a'",
+    );
+
+    // Valid K&R definitions and valid prototypes must still compile cleanly.
+    compile_expect_ok(
+        "kr_valid_def",
+        "int f(a, b) int a; int b; { return a + b; }\n\
+         int (*g(a))(int) int a; { (void)a; return 0; }\n\
+         int h() { return 0; }\n\
+         typedef int T;\n\
+         typedef void V;\n\
+         int p1(T);\n\
+         int p2(V);\n",
+    );
+}

@@ -901,8 +901,10 @@ impl Parser<'_> {
                     typ,
                     vla,
                     pos: member_pos,
+                    params,
                     ..
                 } = self.parse_declarator(member_base_type_id, DeclaratorContext::Declaration)?;
+                self.reject_identifier_list(params.as_ref());
                 self.reject_address_space(typ, "structure field", name, member_pos);
 
                 // C99 6.7.5.2: VLAs cannot be members of structures or unions

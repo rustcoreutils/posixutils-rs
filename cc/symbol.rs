@@ -156,6 +156,9 @@ pub struct Symbol {
     /// The linkage this declaration gave the identifier.
     pub linkage: Linkage,
 
+    /// Whether this symbol was declared with `__attribute__((weak))`.
+    pub is_weak: bool,
+
     /// The declaration a note about this symbol points back at.
     pub declared: DeclaredAt,
 }
@@ -210,6 +213,7 @@ impl Symbol {
             has_extern_decl: false,
             has_non_inline_decl: false,
             linkage: Linkage::None,
+            is_weak: false,
             declared: DeclaredAt::default(),
         }
     }
@@ -230,6 +234,7 @@ impl Symbol {
             has_extern_decl: false,
             has_non_inline_decl: false,
             linkage: Linkage::None,
+            is_weak: false,
             declared: DeclaredAt::default(),
         }
     }
@@ -250,6 +255,7 @@ impl Symbol {
             has_extern_decl: false,
             has_non_inline_decl: false,
             linkage: Linkage::None,
+            is_weak: false,
             declared: DeclaredAt::default(),
         }
     }
@@ -271,6 +277,7 @@ impl Symbol {
             has_extern_decl: false,
             has_non_inline_decl: false,
             linkage: Linkage::None,
+            is_weak: false,
             declared: DeclaredAt::default(),
         }
     }
@@ -292,6 +299,7 @@ impl Symbol {
             has_extern_decl: false,
             has_non_inline_decl: false,
             linkage: Linkage::None,
+            is_weak: false,
             declared: DeclaredAt::default(),
         }
     }
@@ -312,6 +320,7 @@ impl Symbol {
             has_extern_decl: false,
             has_non_inline_decl: false,
             linkage: Linkage::None,
+            is_weak: false,
             declared: DeclaredAt::default(),
         }
     }

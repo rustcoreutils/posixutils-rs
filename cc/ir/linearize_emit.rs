@@ -3367,6 +3367,74 @@ impl<'a> super::linearize::Linearizer<'a> {
         }
     }
 
+    /// Lower prefix/postfix `++`/`--` on a `_Complex` lvalue (GNU extension:
+    /// adds or subtracts 1 on the real part, preserving the imaginary part).
+    pub(crate) fn emit_complex_incdec(
+        &mut self,
+        operand: &Expr,
+        is_inc: bool,
+        is_prefix: bool,
+    ) -> PseudoId {
+        let target_typ = self.expr_type(operand);
+        let base_typ = self.types.complex_base(target_typ);
+        let base_bits = self.types.value_bits(base_typ);
+        let target_addr = self.linearize_lvalue(operand);
+        let current = self.readable_storage(target_addr, target_typ);
+        let current = self.complex_in_native_order(current, target_typ);
+        let (old_re, old_im, _, _) =
+            self.load_complex_halves_with_access(current, target_typ, Access::default());
+
+        let saved_old = if !is_prefix {
+            let tmp = self.frame_temp_addr("__cpost", target_typ);
+            let imag_offset = i64::from(base_bits.bytes_exact());
+            self.emit(Instruction::store(old_re, tmp, 0, base_typ, base_bits));
+            self.emit(Instruction::store(
+                old_im,
+                tmp,
+                imag_offset,
+                base_typ,
+                base_bits,
+            ));
+            Some(tmp)
+        } else {
+            None
+        };
+
+        let one = if self.types.is_float(base_typ) {
+            self.emit_fconst(FloatVal::from_f64(1.0), base_typ)
+        } else {
+            self.emit_const(1, base_typ)
+        };
+        let op = if self.types.is_float(base_typ) {
+            if is_inc {
+                Opcode::FAdd
+            } else {
+                Opcode::FSub
+            }
+        } else if is_inc {
+            Opcode::Add
+        } else {
+            Opcode::Sub
+        };
+        let new_re = self.alloc_reg_pseudo();
+        self.emit(Instruction::binop(
+            op, new_re, old_re, one, base_typ, base_bits,
+        ));
+
+        let result = self.frame_temp_addr("__cinc", target_typ);
+        let imag_offset = i64::from(base_bits.bytes_exact());
+        self.emit(Instruction::store(new_re, result, 0, base_typ, base_bits));
+        self.emit(Instruction::store(
+            old_im,
+            result,
+            imag_offset,
+            base_typ,
+            base_bits,
+        ));
+        self.copy_complex(target_addr, 0, result, target_typ);
+        saved_old.unwrap_or(result)
+    }
+
     /// Copy the complex value at `src` to `dst + offset`, both of type
     /// `complex_typ`, as its two halves.
     pub(crate) fn copy_complex(
@@ -3520,10 +3588,27 @@ impl<'a> super::linearize::Linearizer<'a> {
             // (`take((s = a1), sbump(&s))`) cannot overwrite the assigned value
             // and a volatile target is never re-read.
             if self.aggregate_travels_by_value(target_typ) {
-                self.emit_block_copy(target_addr, value_addr, target_size_bytes, vol);
+                if !detach_result {
+                    self.emit_block_copy(target_addr, value_addr, target_size_bytes, vol);
+                    return self.emit_const(0, target_typ);
+                }
+                // Copy into a detached non-volatile temp first, then write
+                // `target_addr` and return the value from the temp so a
+                // volatile target is never re-read (LINA-7).
+                let copy = self.frame_temp_addr("__sassign", target_typ);
+                let src_vol = BlockVolatility {
+                    dst: Access::default(),
+                    src: vol.src,
+                };
+                let dst_vol = BlockVolatility {
+                    dst: vol.dst,
+                    src: Access::default(),
+                };
+                self.emit_block_copy(copy, value_addr, target_size_bytes, src_vol);
+                self.emit_block_copy(target_addr, copy, target_size_bytes, dst_vol);
                 let size = self.types.value_bits(target_typ);
                 let value = self.alloc_pseudo();
-                self.emit(Instruction::load(value, target_addr, 0, target_typ, size));
+                self.emit(Instruction::load(value, copy, 0, target_typ, size));
                 return value;
             }
             if detach_result && target_size_bytes.get() > 0 {

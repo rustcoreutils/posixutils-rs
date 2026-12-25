@@ -2543,6 +2543,11 @@ impl<'a> Linearizer<'a> {
         if let Some(ir_func) = self.current_func.take() {
             self.module.add_function(ir_func);
         }
+        // Clear per-function state so file-scope lowering after a function
+        // never reads stale values (e.g. `__func__` at file scope).
+        self.current_func_ident = StringId::EMPTY;
+        self.current_func_is_inline_definition = false;
+        self.current_pos = None;
     }
 
     // Statement linearization
@@ -5127,6 +5132,9 @@ impl<'a> Linearizer<'a> {
         if let Some(result) = self.try_emit_atomic_incdec(operand, is_inc, false) {
             return result;
         }
+        if self.types.is_complex(self.expr_type(operand)) {
+            return self.emit_complex_incdec(operand, is_inc, false);
+        }
 
         // `E++` evaluates `E` exactly once (C17 6.5.2.4p2), so the address is
         // resolved here and serves both the read and the store-back. Reading
@@ -5630,6 +5638,9 @@ impl<'a> Linearizer<'a> {
             if let Some(result) = self.try_emit_atomic_incdec(operand, op == UnaryOp::PreInc, true)
             {
                 return result;
+            }
+            if self.types.is_complex(self.expr_type(operand)) {
+                return self.emit_complex_incdec(operand, op == UnaryOp::PreInc, true);
             }
 
             // For deref operands like *s++, compute the lvalue address once

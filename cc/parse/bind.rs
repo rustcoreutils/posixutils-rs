@@ -685,6 +685,9 @@ impl Parser<'_> {
             };
             self.declarator_cleanup(var, specs.storage_class, scope, is_fn)
         });
+        if symbol_attrs.weak {
+            self.symbols.get_mut(symbol).is_weak = true;
+        }
         // An object of static storage duration is defined by its type alone:
         // the storage class travels apart, in `storage_class`. `static int x;`
         // and `extern int x = 7;` are one object of one type, and the

@@ -1348,6 +1348,19 @@ impl<'a> Parser<'a> {
         // `Known(0)`, conflating it with the GNU zero-length array. Accept
         // both, since the declaration path (`infer_array_size_from_init`)
         // also does.
+        // Normalize nested scalar braces on compound literals (e.g.
+        // `(int){{3}}`, `(float){{1.5f}}`, `(double _Complex){{1.0}}`),
+        // matching declaration initializers (`LINA-5`).
+        if !matches!(
+            self.types.kind(typ),
+            TypeKind::Array | TypeKind::Struct | TypeKind::Union
+        ) {
+            if let Some(first) = elements.first_mut() {
+                if first.designators.is_empty() {
+                    self.strip_scalar_braces(&mut first.value, 1);
+                }
+            }
+        }
         self.walk_initializer_elements(typ, &mut elements);
         let final_typ = if self.types.kind(typ) == TypeKind::Array
             && matches!(

@@ -1429,3 +1429,52 @@ fn diagnostics_complex_int_not_integer_and_aarch64_gnu_float128() {
         a64_ok.stderr
     );
 }
+
+#[test]
+fn diagnostics_volatile_small_struct_assign_classify_type_and_memccpy_chk() {
+    // LINA-7: assigning to a <= 8-byte volatile struct must not re-read target.
+    let asm = crate::test_compile::asm_for(
+        "volatile_small_struct_assign",
+        "struct S { int a, b; };\n\
+         volatile struct S vs; struct S s;\n\
+         void f1(void) { vs = s; }\n",
+        &["-O2"],
+    );
+    // Count references to `vs(`: there must be exactly 1 (the store), not 2 (store + reload).
+    let vs_refs = asm.matches("vs(").count();
+    assert_eq!(
+        vs_refs, 1,
+        "volatile struct assignment must not re-read `vs`:\n{asm}"
+    );
+
+    // BUILTIN-13: __builtin_classify_type rejects void and does not evaluate operand.
+    compile_expect_error(
+        "classify_type_void",
+        "void g(void); int f(void) { return __builtin_classify_type(g()); }\n",
+        "invalid use of void expression",
+    );
+    compile_expect_no_diagnostic(
+        "classify_type_unevaluated",
+        "int f(int x) { return __builtin_classify_type(x << 64); }\n",
+        "shift count",
+    );
+
+    // BUILTIN-10: __builtin___memccpy_chk is Darwin-only, not advertised on Linux.
+    let linux_ok = crate::test_compile::compile(
+        "has_memccpy_chk_linux",
+        "#if __has_builtin(__builtin___memccpy_chk)\n\
+         #error __builtin___memccpy_chk should not be claimed on Linux\n\
+         #endif\nint x;\n",
+        &["--target=x86_64-unknown-linux-gnu"],
+    );
+    assert!(linux_ok.success, "{}", linux_ok.stderr);
+
+    let darwin_ok = crate::test_compile::compile(
+        "has_memccpy_chk_darwin",
+        "#if !__has_builtin(__builtin___memccpy_chk)\n\
+         #error __builtin___memccpy_chk should be claimed on macOS\n\
+         #endif\nint x;\n",
+        &["--target=aarch64-apple-darwin"],
+    );
+    assert!(darwin_ok.success, "{}", darwin_ok.stderr);
+}

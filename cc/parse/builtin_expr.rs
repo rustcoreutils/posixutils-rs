@@ -980,11 +980,16 @@ impl Parser<'_> {
                 // function and a string literal all answer 5 because they
                 // decay. Only the families below are reachable from C.
                 self.expect_special(b'(')?;
-                let arg = self.parse_assignment_expr()?;
+                let arg = self.unevaluated_if(true, Self::parse_assignment_expr)?;
                 self.expect_special(b')')?;
                 let typ = arg.typ.unwrap_or(self.types.int_id);
+                if self.types.kind(typ) == TypeKind::Void {
+                    diag::error(arg.pos, &gettext("invalid use of void expression"));
+                }
                 let code = if self.types.is_complex(typ) {
                     9
+                } else if self.types.is_vector(typ) {
+                    -1
                 } else {
                     match self.types.kind(typ) {
                         TypeKind::Void => 0,
@@ -2301,7 +2306,11 @@ impl Parser<'_> {
             // designates the array itself. A pointer *variable* designates
             // whatever it was assigned, which is exactly what is not known.
             ExprKind::Ident(id) => {
-                let typ = self.symbols.get(*id).typ;
+                let sym = self.symbols.get(*id);
+                if sym.is_weak || self.types.has_unbounded_tail(sym.typ) {
+                    return None;
+                }
+                let typ = sym.typ;
                 if self.types.kind(typ) != TypeKind::Array {
                     return None;
                 }
@@ -2343,7 +2352,11 @@ impl Parser<'_> {
     fn lvalue_extent(&self, expr: &Expr) -> Option<ObjectExtent> {
         match &expr.kind {
             ExprKind::Ident(id) => {
-                ObjectExtent::whole_of(self.byte_size(self.symbols.get(*id).typ)?)
+                let sym = self.symbols.get(*id);
+                if sym.is_weak || self.types.has_unbounded_tail(sym.typ) {
+                    return None;
+                }
+                ObjectExtent::whole_of(self.byte_size(sym.typ)?)
             }
 
             ExprKind::Member { expr: base, member } => {

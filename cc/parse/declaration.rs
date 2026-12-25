@@ -469,7 +469,7 @@ impl Parser<'_> {
 
     /// Replace a braced initializer for a scalar with the expression it
     /// holds; `levels` is how many braces enclose `init` already.
-    fn strip_scalar_braces(&self, init: &mut Expr, levels: u32) {
+    pub(super) fn strip_scalar_braces(&self, init: &mut Expr, levels: u32) {
         let ExprKind::InitList { elements } = &mut init.kind else {
             return;
         };

@@ -1107,14 +1107,22 @@ impl<'a> super::linearize::Linearizer<'a> {
             }
             _ => {
                 if let Some(element) = elements.first() {
+                    // Unwrap any residual nested scalar braces defensively.
+                    let mut val_expr = &*element.value;
+                    while let ExprKind::InitList { elements: inner } = &val_expr.kind {
+                        let Some(first) = inner.first() else {
+                            return;
+                        };
+                        val_expr = &first.value;
+                    }
                     // `double _Complex z = {1.0};` lands here rather than on
                     // the complex arm of `linearize_local_decl`, because the
                     // braces make it an initializer list first.
                     if self.types.is_complex(typ) || self.types.is_vector(typ) {
-                        self.store_addressed_value_at(base_sym, base_offset, typ, &element.value);
+                        self.store_addressed_value_at(base_sym, base_offset, typ, val_expr);
                         return;
                     }
-                    let converted = self.linearize_converted(&element.value, typ);
+                    let converted = self.linearize_converted(val_expr, typ);
                     let typ_size = self.types.value_bits(typ);
                     self.emit(Instruction::store(
                         converted,
@@ -2470,6 +2478,10 @@ impl<'a> super::linearize::Linearizer<'a> {
             ExprKind::WideStringLit(units) | ExprKind::Utf32StringLit(units) => {
                 let units = units.clone();
                 Some((self.module.add_utf32_string(units), 0))
+            }
+            ExprKind::FuncName => {
+                let name = self.str(self.current_func_ident).to_string();
+                Some((self.module.add_string(name), 0))
             }
             ExprKind::CompoundLiteral { typ, elements } => {
                 let name = format!(".CL{}", self.compound_literal_counter);

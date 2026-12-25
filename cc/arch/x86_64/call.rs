@@ -14,7 +14,7 @@ use super::lir::{GpOperand, MemAddr, ShiftCount, X86Inst, XmmOperand};
 use super::regalloc::{Loc, Reg, XmmReg};
 use crate::abi::{ArgClass, RegClass};
 use crate::arch::eh::CallArgsArea;
-use crate::arch::lir::{complex_fp_info, CallTarget, FpSize, OperandSize, Symbol};
+use crate::arch::lir::{complex_fp_info, FpSize, OperandSize, Symbol};
 use crate::ir::{Instruction, PseudoId};
 use crate::types::{TypeKind, TypeTable};
 use crate::units::{Bits, ByteSize};
@@ -1198,22 +1198,22 @@ impl X86_64CodeGen {
             .eh_call_begin(insn, CallArgsArea::Fixed(args_size));
         if insn.extra().indirect_target.is_some() {
             // A callee whose type is `nocf_check` has no `endbr64` to land on.
-            if self.base.branch_targets.active() && insn.extra().nocf_check_call {
-                self.push_lir(X86Inst::NotrackCall { reg: Reg::R11 });
-            } else {
-                self.push_lir(X86Inst::Call {
-                    target: CallTarget::Indirect(Reg::R11),
-                });
-            }
+            let notrack = self.base.branch_targets.active() && insn.extra().nocf_check_call;
+            self.push_lir(X86Inst::CallIndirect {
+                reg: Reg::R11,
+                via: self.current_indirect_branch,
+                notrack,
+            });
             self.base.eh_call_end(site);
         } else {
             let sym = Symbol::global(func_name.to_string());
             if self.base.calls_through_got(func_name) {
-                self.push_lir(X86Inst::CallGot { sym });
-            } else {
-                self.push_lir(X86Inst::Call {
-                    target: CallTarget::Direct(sym),
+                self.push_lir(X86Inst::CallGot {
+                    sym,
+                    via: self.current_indirect_branch,
                 });
+            } else {
+                self.push_lir(X86Inst::Call { target: sym });
             }
             // The second return of a function that returns twice comes by
             // an indirect jump, so under branch protection it lands on

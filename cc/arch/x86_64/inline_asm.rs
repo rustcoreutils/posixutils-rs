@@ -892,18 +892,29 @@ impl X86_64CodeGen {
             }
         }
 
+        // Load `"+x"` operands into their XMM registers BEFORE `remap_setup`:
+        // `emit_fp_move` for `FImm`/`Imm` uses GP scratch `R10`, which
+        // `remap_setup` may assign as a temporary register from `free_regs`.
+        // Emit register-sourced moves first in case a GP input resides in
+        // `R10` before immediate/constant-pool loads clobber it.
+        // An SSE register operand: sixteen bytes is the whole register, never
+        // x87's extended format, which `from_bits` would pick for 128 bits.
+        for &(xmm, pseudo, size) in sse_input_moves.iter() {
+            if matches!(self.get_location(pseudo), Loc::Reg(_) | Loc::Xmm(_)) {
+                let fp_size = FpSize::for_sse_aggregate(size);
+                self.emit_fp_move(pseudo, xmm, fp_size);
+            }
+        }
+        for &(xmm, pseudo, size) in sse_input_moves.iter() {
+            if !matches!(self.get_location(pseudo), Loc::Reg(_) | Loc::Xmm(_)) {
+                let fp_size = FpSize::for_sse_aggregate(size);
+                self.emit_fp_move(pseudo, xmm, fp_size);
+            }
+        }
+
         // Emit remap setup moves (for inputs that conflicted with reserved regs)
         for (_orig, temp, actual_loc, size) in remap_setup.iter() {
             self.emit_raw_mov_from_loc(actual_loc, *temp, *size);
-        }
-
-        // Emit moves from actual locations to specific registers (for inputs)
-        // Load `"+x"` operands into their scratch before the template runs.
-        // An SSE register operand: sixteen bytes is the whole register, never
-        // x87's extended format, which `from_bits` would pick for 128 bits.
-        for (xmm, pseudo, size) in sse_input_moves.iter() {
-            let fp_size = FpSize::for_sse_aggregate(*size);
-            self.emit_fp_move(*pseudo, *xmm, fp_size);
         }
 
         // As though all at once: one operand's register may be another's

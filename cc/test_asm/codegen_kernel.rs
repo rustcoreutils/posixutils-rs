@@ -695,6 +695,32 @@ fn codegen_kernel_zero_call_used_regs_counts_asm_clobbers() {
     );
 }
 
+/// Implicit register definitions (`cqto`/`idivq` writing `%rdx`) must count as
+/// used under `-fzero-call-used-regs=used-gpr` (CALL-12).
+#[test]
+fn codegen_kernel_zero_call_used_regs_counts_implicit_defs() {
+    let src = "long dv(long a, long b) { return a / b; }\n";
+    let asm = asm_for_with(
+        "zero_regs_idiv",
+        X86_64_LINUX,
+        src,
+        &["-O1", "-fno-pie", "-fzero-call-used-regs=used-gpr"],
+    );
+    let body = body_of(&asm, "dv");
+    let lines: Vec<&str> = body.lines().map(str::trim).collect();
+    let ret = lines.iter().rposition(|l| *l == "ret").unwrap();
+    let cleared: Vec<&str> = lines[..ret]
+        .iter()
+        .rev()
+        .take_while(|l| l.starts_with("xorl"))
+        .copied()
+        .collect();
+    assert!(
+        cleared.contains(&"xorl %edx, %edx"),
+        "implicit %rdx def from cqto/idivq must be cleared:\n{body}"
+    );
+}
+
 /// `patchable_function_entry(N[, M])` is one function's
 /// `-fpatchable-function-entry=N,M`, over the option or without it, as in
 /// gcc 13: `(0)` takes the function out, an `M` above `N` is 0 after

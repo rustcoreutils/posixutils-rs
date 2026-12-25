@@ -14,7 +14,7 @@ use super::codegen::X86_64CodeGen;
 use super::lir::{popcount_sequence, GpOperand, MemAddr, ShiftCount, X86Inst};
 use super::regalloc::{Loc, Reg};
 use crate::arch::codegen::BswapSize;
-use crate::arch::lir::{CallTarget, CondCode, Directive, Label, OperandSize, Symbol};
+use crate::arch::lir::{CondCode, Directive, Label, OperandSize, Symbol};
 use crate::ir::{Instruction, PseudoId};
 use crate::types::TypeTable;
 use crate::units::{Align, Bits, ByteSize};
@@ -1203,7 +1203,10 @@ impl X86_64CodeGen {
             src: word(layout.sp),
             dst: GpOperand::Reg(Reg::Rsp),
         });
-        self.push_lir(X86Inst::JmpIndirect { reg: Reg::R10 });
+        self.push_lir(X86Inst::JmpIndirect {
+            reg: Reg::R10,
+            via: self.current_indirect_branch,
+        });
     }
 
     /// Pop the shadow stack back to the pointer `saved` holds, as described
@@ -1489,7 +1492,7 @@ impl X86_64CodeGen {
             });
         } else {
             self.push_lir(X86Inst::Call {
-                target: CallTarget::Direct(Symbol::global(insn.library_callee())),
+                target: Symbol::global(insn.library_callee()),
             });
         }
 
@@ -1544,7 +1547,7 @@ impl X86_64CodeGen {
             });
         } else {
             self.push_lir(X86Inst::Call {
-                target: CallTarget::Direct(Symbol::global(insn.library_callee())),
+                target: Symbol::global(insn.library_callee()),
             });
         }
 
@@ -1579,7 +1582,7 @@ impl X86_64CodeGen {
 
         // Call memmove
         self.push_lir(X86Inst::Call {
-            target: CallTarget::Direct(Symbol::global(insn.library_callee())),
+            target: Symbol::global(insn.library_callee()),
         });
 
         // Store result from RAX to target (returns dest)

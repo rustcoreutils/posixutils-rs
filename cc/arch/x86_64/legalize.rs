@@ -202,16 +202,15 @@ fn memory_operands(inst: &mut X86Inst) -> Vec<&mut MemAddr> {
         | X86Inst::JmpIndirect { .. }
         | X86Inst::Jcc { .. }
         | X86Inst::Call { .. }
-        | X86Inst::NotrackCall { .. }
+        | X86Inst::CallIndirect { .. }
         | X86Inst::TlsDescCall { .. }
         | X86Inst::TlvCall
-        | X86Inst::Ret
+        | X86Inst::Ret { .. }
         | X86Inst::RepStosq
         | X86Inst::RepMovsq
         | X86Inst::Ud2
         | X86Inst::Endbr64
         | X86Inst::ClearRegs { .. }
-        | X86Inst::BranchModes { .. }
         | X86Inst::ProfileCall { .. }
         | X86Inst::Rdssp { .. }
         | X86Inst::Incssp { .. }

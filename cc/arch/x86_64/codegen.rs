@@ -122,10 +122,18 @@ pub struct X86_64CodeGen {
     /// Flat linear index of the instruction currently being emitted in the
     /// current function (matches `func.blocks.iter().flat_map(|b| &b.insns)`).
     pub(super) insn_pos: usize,
+    /// Active retpoline mode for indirect branches in the current function
+    /// (resolved from function attribute or command-line `-mindirect-branch=`).
+    pub(super) current_indirect_branch: crate::machine::Thunk,
+    /// Active retpoline mode for returns in the current function
+    /// (resolved from function attribute or command-line `-mfunction-return=`).
+    pub(super) current_function_return: crate::machine::Thunk,
 }
 
 impl X86_64CodeGen {
     pub fn new(target: Target) -> Self {
+        let current_indirect_branch = target.x86.indirect_branch;
+        let current_function_return = target.x86.function_return;
         Self {
             base: CodeGenBase::new(target),
             locations: crate::arch::regalloc::LocationMap::new(),
@@ -158,6 +166,8 @@ impl X86_64CodeGen {
             far_scratch: None,
             asm_free_regs: HashMap::new(),
             insn_pos: 0,
+            current_indirect_branch,
+            current_function_return,
         }
     }
 
@@ -1086,7 +1096,10 @@ impl X86_64CodeGen {
             Opcode::IndirectBr => {
                 if let Some(&val) = insn.src.first() {
                     self.emit_move(val, Reg::R10, Bits::new(64));
-                    self.push_lir(X86Inst::JmpIndirect { reg: Reg::R10 });
+                    self.push_lir(X86Inst::JmpIndirect {
+                        reg: Reg::R10,
+                        via: self.current_indirect_branch,
+                    });
                 }
             }
 
@@ -1775,27 +1788,23 @@ impl X86_64CodeGen {
     /// linker keeps one copy of, as gcc writes them.
     fn emit_retpoline_thunks(&mut self) {
         use crate::machine::Thunk;
-        let mut target = self.base.target.clone();
         let mut regs: Vec<Reg> = Vec::new();
         let mut returns = false;
         for inst in &self.base.lir_buffer {
-            Self::retarget(inst, &mut target);
             let reg = match inst {
-                X86Inst::Call {
-                    target: crate::arch::lir::CallTarget::Indirect(reg),
+                X86Inst::CallIndirect { reg, via, .. } | X86Inst::JmpIndirect { reg, via }
+                    if *via == Thunk::Thunk =>
+                {
+                    Some(*reg)
                 }
-                | X86Inst::NotrackCall { reg }
-                | X86Inst::JmpIndirect { reg } => Some(*reg),
-                X86Inst::CallGot { .. } => Some(Reg::R11),
-                X86Inst::Ret => {
-                    returns |= target.x86.function_return == Thunk::Thunk;
+                X86Inst::CallGot { via, .. } if *via == Thunk::Thunk => Some(Reg::R11),
+                X86Inst::Ret { via } => {
+                    returns |= *via == Thunk::Thunk;
                     None
                 }
                 _ => None,
             };
-            if let Some(reg) =
-                reg.filter(|r| target.x86.indirect_branch == Thunk::Thunk && !regs.contains(r))
-            {
+            if let Some(reg) = reg.filter(|r| !regs.contains(r)) {
                 regs.push(reg);
             }
         }
@@ -1809,15 +1818,6 @@ impl X86_64CodeGen {
         }
         if !text.is_empty() {
             self.base.push_directive(Directive::Verbatim(text));
-        }
-    }
-
-    /// What a function's [`X86Inst::BranchModes`] makes of the target its
-    /// instructions are emitted for.
-    fn retarget(inst: &X86Inst, target: &mut crate::target::Target) {
-        if let X86Inst::BranchModes { indirect, ret } = inst {
-            target.x86.indirect_branch = *indirect;
-            target.x86.function_return = *ret;
         }
     }
 }
@@ -1938,9 +1938,8 @@ impl CodeGenerator for X86_64CodeGen {
             self.base.push_directive(Directive::FeatureNote(bits));
         }
 
-        // Emit all buffered LIR instructions to output string, each
-        // function's branches made as it asks.
-        self.base.emit_all_with(Self::retarget);
+        // Emit all buffered LIR instructions to output string.
+        self.base.emit_all();
 
         self.base.output.clone()
     }

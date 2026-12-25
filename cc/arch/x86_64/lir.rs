@@ -14,9 +14,7 @@
 //
 
 use super::regalloc::{Reg, XmmReg};
-use crate::arch::lir::{
-    CallTarget, CondCode, Directive, EmitAsm, FpSize, Label, OperandSize, Symbol,
-};
+use crate::arch::lir::{CondCode, Directive, EmitAsm, FpSize, Label, OperandSize, Symbol};
 use crate::ir::NanCompare;
 use crate::machine::{CodeModel, SegReg, Thunk};
 use crate::target::{Os, Target};
@@ -213,13 +211,14 @@ fn emit_speculation_trap(out: &mut String) {
 fn emit_indirect_branch(
     out: &mut String,
     target: &Target,
+    via: Thunk,
     branch: Branch,
     reg: Reg,
     notrack: bool,
 ) {
     let x86 = &target.x86;
     let op = branch.mnemonic();
-    match x86.indirect_branch {
+    match via {
         Thunk::Keep => {
             let prefix = if notrack { "notrack " } else { "" };
             let _ = writeln!(out, "    {prefix}{op} *{}", reg.name64());
@@ -269,9 +268,9 @@ fn emit_indirect_branch(
 /// A return, as `-mfunction-return=` has it made: `ret`, followed by an
 /// `int3` under `-mharden-sls=return`; a jump to the return thunk; or the
 /// thunk written out in place.
-fn emit_return(out: &mut String, target: &Target) {
+fn emit_return(out: &mut String, target: &Target, via: Thunk) {
     let x86 = &target.x86;
-    match x86.function_return {
+    match via {
         Thunk::Keep => {
             let _ = writeln!(out, "    ret");
             if x86.sls.ret {
@@ -657,8 +656,8 @@ pub enum X86Inst {
     Lea { addr: MemAddr, dst: Reg },
 
     /// `call *sym@GOTPCREL(%rip)`: a call through the function's GOT entry,
-    /// `-fno-plt`'s.
-    CallGot { sym: Symbol },
+    /// `-fno-plt`'s, lowered according to `via`.
+    CallGot { sym: Symbol, via: Thunk },
 
     /// A symbol's address as an absolute 32-bit immediate --
     /// position-dependent code's spelling, which gcc uses: `movl $sym,
@@ -835,19 +834,17 @@ pub enum X86Inst {
     Jmp { target: Label },
 
     /// JMP *reg - indirect jump through a register (GNU computed goto)
-    JmpIndirect { reg: Reg },
+    JmpIndirect { reg: Reg, via: Thunk },
 
     /// Jcc - Conditional jump
     Jcc { cc: CondCode, target: Label },
 
-    /// CALL - Function call
-    Call { target: CallTarget<Reg> },
+    /// CALL - Direct function call
+    Call { target: Symbol },
 
-    /// `notrack call *reg` -- an indirect call whose callee's type is
-    /// `nocf_check`, which under branch protection asks the processor for no
-    /// `endbr64` where it lands. Its own instruction because only a call
-    /// through a register can be one.
-    NotrackCall { reg: Reg },
+    /// Indirect function call through `reg`, with retpoline `via` mode and
+    /// optional CET `notrack` prefix (`nocf_check`).
+    CallIndirect { reg: Reg, via: Thunk, notrack: bool },
 
     /// `call *sym@TLSCALL(%rax)` - invoke a TLS descriptor resolver.
     ///
@@ -868,8 +865,8 @@ pub enum X86Inst {
     /// getter preserves every general register but %rax and %rdi.
     TlvCall,
 
-    /// RET - Return from function
-    Ret,
+    /// RET - Return from function, lowered according to `via`.
+    Ret { via: Thunk },
 
     /// REP STOSQ - Store RAX to [RDI], repeat RCX times, advancing RDI
     /// Used for zero-initializing stack frames
@@ -891,12 +888,6 @@ pub enum X86Inst {
     /// order. Pushed empty at each return and filled once the function is
     /// whole, when what it used is known.
     ClearRegs { regs: Vec<ClearedReg> },
-
-    /// How the indirect branches and returns that follow are made, up to the
-    /// next of these: the function's own `indirect_branch(...)` and
-    /// `function_return(...)`, or the command line's. Emits nothing; the
-    /// emitter reads it (`X86_64CodeGen::retarget`).
-    BranchModes { indirect: Thunk, ret: Thunk },
 
     /// `-pg`'s call to the profiler at a function's entry, in gcc's text: a
     /// `1:` label for `-mrecord-mcount` to name, then `call routine` --
@@ -1233,6 +1224,321 @@ impl crate::arch::lir::LirInst for X86Inst {
     }
 }
 
+/// How an instruction accesses a machine register.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RegAccess {
+    Read,
+    Write,
+    ReadWrite,
+}
+
+/// A physical register bank touched by an [`X86Inst`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum X86Reg {
+    Gp(Reg),
+    Xmm(XmmReg),
+    X87,
+}
+
+impl MemAddr {
+    /// Visit every general-purpose register read to compute this address.
+    pub fn visit_regs(&self, f: &mut impl FnMut(X86Reg, RegAccess)) {
+        match self {
+            MemAddr::BaseOffset { base, .. }
+            | MemAddr::FsBase(base)
+            | MemAddr::SegBase { base, .. }
+            | MemAddr::TlsTpoffBase { base, .. } => f(X86Reg::Gp(*base), RegAccess::Read),
+            MemAddr::BaseIndex { base, index } => {
+                f(X86Reg::Gp(*base), RegAccess::Read);
+                f(X86Reg::Gp(*index), RegAccess::Read);
+            }
+            MemAddr::Seg { addr, .. } => addr.visit_regs(f),
+            MemAddr::RipRelative(_)
+            | MemAddr::GotPcrel(_)
+            | MemAddr::TlsLocalExec(_)
+            | MemAddr::TlsDesc(_)
+            | MemAddr::Tlvp(_)
+            | MemAddr::TlsGottpoff(_)
+            | MemAddr::FsAbsolute(_)
+            | MemAddr::SegOffset { .. }
+            | MemAddr::SegRip { .. } => {}
+        }
+    }
+}
+
+impl GpOperand {
+    fn visit_regs(&self, reg_access: RegAccess, f: &mut impl FnMut(X86Reg, RegAccess)) {
+        match self {
+            GpOperand::Reg(r) => f(X86Reg::Gp(*r), reg_access),
+            GpOperand::Mem(addr) => addr.visit_regs(f),
+            GpOperand::Imm(_) => {}
+        }
+    }
+}
+
+impl XmmOperand {
+    fn visit_regs(&self, reg_access: RegAccess, f: &mut impl FnMut(X86Reg, RegAccess)) {
+        match self {
+            XmmOperand::Reg(r) => f(X86Reg::Xmm(*r), reg_access),
+            XmmOperand::Mem(addr) => addr.visit_regs(f),
+        }
+    }
+}
+
+impl X86Inst {
+    /// Visit every physical register read or written (explicitly or implicitly)
+    /// by this instruction. Exhaustive over all `X86Inst` variants so new
+    /// instructions must declare their register effects.
+    pub fn visit_regs(&self, mut f: impl FnMut(X86Reg, RegAccess)) {
+        match self {
+            X86Inst::Mov { src, dst, .. } => {
+                src.visit_regs(RegAccess::Read, &mut f);
+                dst.visit_regs(RegAccess::Write, &mut f);
+            }
+            X86Inst::MovAbs { dst, .. }
+            | X86Inst::MovSymAddr { dst, .. }
+            | X86Inst::Rdssp { dst } => {
+                f(X86Reg::Gp(*dst), RegAccess::Write);
+            }
+            X86Inst::Movzx { src, dst, .. }
+            | X86Inst::Movsx { src, dst, .. }
+            | X86Inst::Bsf { src, dst, .. }
+            | X86Inst::Bsr { src, dst, .. } => {
+                src.visit_regs(RegAccess::Read, &mut f);
+                f(X86Reg::Gp(*dst), RegAccess::Write);
+            }
+            X86Inst::Lea { addr, dst } => {
+                addr.visit_regs(&mut f);
+                f(X86Reg::Gp(*dst), RegAccess::Write);
+            }
+            X86Inst::CallGot { via, .. } => {
+                if *via != Thunk::Keep {
+                    f(X86Reg::Gp(Reg::R11), RegAccess::ReadWrite);
+                }
+            }
+            X86Inst::Push { src } => {
+                src.visit_regs(RegAccess::Read, &mut f);
+                f(X86Reg::Gp(Reg::Rsp), RegAccess::ReadWrite);
+            }
+            X86Inst::Pop { dst } => {
+                f(X86Reg::Gp(*dst), RegAccess::Write);
+                f(X86Reg::Gp(Reg::Rsp), RegAccess::ReadWrite);
+            }
+            X86Inst::Add { src, dst, .. }
+            | X86Inst::Sub { src, dst, .. }
+            | X86Inst::IMul2 { src, dst, .. }
+            | X86Inst::Adc { src, dst, .. }
+            | X86Inst::Sbb { src, dst, .. }
+            | X86Inst::And { src, dst, .. }
+            | X86Inst::Or { src, dst, .. }
+            | X86Inst::Xor { src, dst, .. } => {
+                src.visit_regs(RegAccess::Read, &mut f);
+                f(X86Reg::Gp(*dst), RegAccess::ReadWrite);
+            }
+            X86Inst::IDiv { divisor, .. } | X86Inst::Div { divisor, .. } => {
+                divisor.visit_regs(RegAccess::Read, &mut f);
+                f(X86Reg::Gp(Reg::Rax), RegAccess::ReadWrite);
+                f(X86Reg::Gp(Reg::Rdx), RegAccess::ReadWrite);
+            }
+            X86Inst::Mul1 { src, .. } => {
+                src.visit_regs(RegAccess::Read, &mut f);
+                f(X86Reg::Gp(Reg::Rax), RegAccess::ReadWrite);
+                f(X86Reg::Gp(Reg::Rdx), RegAccess::Write);
+            }
+            X86Inst::Neg { dst, .. }
+            | X86Inst::Not { dst, .. }
+            | X86Inst::Bswap { reg: dst, .. } => {
+                f(X86Reg::Gp(*dst), RegAccess::ReadWrite);
+            }
+            X86Inst::Shl { count, dst, .. }
+            | X86Inst::Shr { count, dst, .. }
+            | X86Inst::Sar { count, dst, .. }
+            | X86Inst::Ror { count, dst, .. } => {
+                if *count == ShiftCount::Cl {
+                    f(X86Reg::Gp(Reg::Rcx), RegAccess::Read);
+                }
+                f(X86Reg::Gp(*dst), RegAccess::ReadWrite);
+            }
+            X86Inst::Shld {
+                count, src, dst, ..
+            }
+            | X86Inst::Shrd {
+                count, src, dst, ..
+            } => {
+                if *count == ShiftCount::Cl {
+                    f(X86Reg::Gp(Reg::Rcx), RegAccess::Read);
+                }
+                f(X86Reg::Gp(*src), RegAccess::Read);
+                f(X86Reg::Gp(*dst), RegAccess::ReadWrite);
+            }
+            X86Inst::Cmp { src, dst, .. } | X86Inst::Test { src, dst, .. } => {
+                src.visit_regs(RegAccess::Read, &mut f);
+                dst.visit_regs(RegAccess::Read, &mut f);
+            }
+            X86Inst::SetCC { dst, .. } => {
+                f(X86Reg::Gp(*dst), RegAccess::Write);
+            }
+            X86Inst::CMov { src, dst, .. } => {
+                src.visit_regs(RegAccess::Read, &mut f);
+                f(X86Reg::Gp(*dst), RegAccess::ReadWrite);
+            }
+            X86Inst::JmpIndirect { reg, .. } | X86Inst::CallIndirect { reg, .. } => {
+                f(X86Reg::Gp(*reg), RegAccess::Read);
+            }
+            X86Inst::TlsDescCall { .. } => {
+                f(X86Reg::Gp(Reg::Rax), RegAccess::ReadWrite);
+            }
+            X86Inst::TlvCall => {
+                f(X86Reg::Gp(Reg::Rdi), RegAccess::ReadWrite);
+                f(X86Reg::Gp(Reg::Rax), RegAccess::Write);
+            }
+            X86Inst::RepStosq => {
+                f(X86Reg::Gp(Reg::Rax), RegAccess::Read);
+                f(X86Reg::Gp(Reg::Rcx), RegAccess::ReadWrite);
+                f(X86Reg::Gp(Reg::Rdi), RegAccess::ReadWrite);
+            }
+            X86Inst::RepMovsq => {
+                f(X86Reg::Gp(Reg::Rcx), RegAccess::ReadWrite);
+                f(X86Reg::Gp(Reg::Rsi), RegAccess::ReadWrite);
+                f(X86Reg::Gp(Reg::Rdi), RegAccess::ReadWrite);
+            }
+            X86Inst::Incssp { count } => {
+                f(X86Reg::Gp(*count), RegAccess::Read);
+            }
+            X86Inst::StackProbe { addr } => {
+                addr.visit_regs(&mut f);
+            }
+            X86Inst::MovFp { src, dst, .. } => {
+                src.visit_regs(RegAccess::Read, &mut f);
+                dst.visit_regs(RegAccess::Write, &mut f);
+            }
+            X86Inst::MovGpXmm { src, dst, .. } => {
+                f(X86Reg::Gp(*src), RegAccess::Read);
+                f(X86Reg::Xmm(*dst), RegAccess::Write);
+            }
+            X86Inst::MovXmmGp { src, dst, .. } => {
+                f(X86Reg::Xmm(*src), RegAccess::Read);
+                f(X86Reg::Gp(*dst), RegAccess::Write);
+            }
+            X86Inst::AddFp { src, dst, .. }
+            | X86Inst::SubFp { src, dst, .. }
+            | X86Inst::MulFp { src, dst, .. }
+            | X86Inst::DivFp { src, dst, .. } => {
+                src.visit_regs(RegAccess::Read, &mut f);
+                f(X86Reg::Xmm(*dst), RegAccess::ReadWrite);
+            }
+            X86Inst::SqrtFp { src, dst, .. } | X86Inst::RoundFp { src, dst, .. } => {
+                src.visit_regs(RegAccess::Read, &mut f);
+                f(X86Reg::Xmm(*dst), RegAccess::Write);
+            }
+            X86Inst::FmaAddend {
+                addend, mul, dst, ..
+            } => {
+                addend.visit_regs(RegAccess::Read, &mut f);
+                f(X86Reg::Xmm(*mul), RegAccess::Read);
+                f(X86Reg::Xmm(*dst), RegAccess::ReadWrite);
+            }
+            X86Inst::FmaAccumulate {
+                mul, acc_mul, acc, ..
+            } => {
+                mul.visit_regs(RegAccess::Read, &mut f);
+                f(X86Reg::Xmm(*acc_mul), RegAccess::Read);
+                f(X86Reg::Xmm(*acc), RegAccess::ReadWrite);
+            }
+            X86Inst::Fma4 {
+                add, mul, a, dst, ..
+            } => {
+                add.visit_regs(RegAccess::Read, &mut f);
+                mul.visit_regs(RegAccess::Read, &mut f);
+                f(X86Reg::Xmm(*a), RegAccess::Read);
+                f(X86Reg::Xmm(*dst), RegAccess::Write);
+            }
+            X86Inst::XorFp { src, dst, .. }
+            | X86Inst::AndFp { src, dst, .. }
+            | X86Inst::Packed { src, dst, .. } => {
+                f(X86Reg::Xmm(*src), RegAccess::Read);
+                f(X86Reg::Xmm(*dst), RegAccess::ReadWrite);
+            }
+            X86Inst::ComiFp { src, dst, .. } => {
+                src.visit_regs(RegAccess::Read, &mut f);
+                f(X86Reg::Xmm(*dst), RegAccess::Read);
+            }
+            X86Inst::CvtIntToFp { src, dst, .. } => {
+                src.visit_regs(RegAccess::Read, &mut f);
+                f(X86Reg::Xmm(*dst), RegAccess::Write);
+            }
+            X86Inst::CvtFpToInt { src, dst, .. } => {
+                src.visit_regs(RegAccess::Read, &mut f);
+                f(X86Reg::Gp(*dst), RegAccess::Write);
+            }
+            X86Inst::CvtFpFp { src, dst, .. } | X86Inst::PackedShuffle { src, dst, .. } => {
+                f(X86Reg::Xmm(*src), RegAccess::Read);
+                f(X86Reg::Xmm(*dst), RegAccess::Write);
+            }
+            X86Inst::XorpsSelf { reg } => {
+                f(X86Reg::Xmm(*reg), RegAccess::Write);
+            }
+            X86Inst::PackedShiftImm { dst, .. } => {
+                f(X86Reg::Xmm(*dst), RegAccess::ReadWrite);
+            }
+            X86Inst::X87Load { addr }
+            | X86Inst::X87Store { addr }
+            | X86Inst::X87LoadFloat { addr }
+            | X86Inst::X87LoadDouble { addr }
+            | X86Inst::X87StoreFloat { addr }
+            | X86Inst::X87StoreDouble { addr }
+            | X86Inst::X87LoadInt32 { addr }
+            | X86Inst::X87LoadInt64 { addr }
+            | X86Inst::X87StoreInt { addr, .. } => {
+                addr.visit_regs(&mut f);
+                f(X86Reg::X87, RegAccess::ReadWrite);
+            }
+            X86Inst::X87StoreControlWord { addr } | X86Inst::X87LoadControlWord { addr } => {
+                addr.visit_regs(&mut f);
+            }
+            X86Inst::X87BinOp { .. }
+            | X86Inst::X87Neg
+            | X86Inst::X87Abs
+            | X86Inst::X87Sqrt
+            | X86Inst::X87CmpPop { .. }
+            | X86Inst::X87Pop => {
+                f(X86Reg::X87, RegAccess::ReadWrite);
+            }
+            X86Inst::Cltd | X86Inst::Cqto => {
+                f(X86Reg::Gp(Reg::Rax), RegAccess::Read);
+                f(X86Reg::Gp(Reg::Rdx), RegAccess::Write);
+            }
+            X86Inst::Xchg { reg, mem, .. } | X86Inst::LockXadd { reg, mem, .. } => {
+                mem.visit_regs(&mut f);
+                f(X86Reg::Gp(*reg), RegAccess::ReadWrite);
+            }
+            X86Inst::LockCmpxchg { src, mem, .. } => {
+                mem.visit_regs(&mut f);
+                f(X86Reg::Gp(*src), RegAccess::Read);
+                f(X86Reg::Gp(Reg::Rax), RegAccess::ReadWrite);
+            }
+            X86Inst::ClearRegs { regs } => {
+                for reg in regs {
+                    match reg {
+                        ClearedReg::Gp(r) => f(X86Reg::Gp(*r), RegAccess::Write),
+                        ClearedReg::Xmm(x) => f(X86Reg::Xmm(*x), RegAccess::Write),
+                        ClearedReg::X87 => f(X86Reg::X87, RegAccess::Write),
+                    }
+                }
+            }
+            X86Inst::Jmp { .. }
+            | X86Inst::Jcc { .. }
+            | X86Inst::Call { .. }
+            | X86Inst::Ret { .. }
+            | X86Inst::Ud2
+            | X86Inst::Endbr64
+            | X86Inst::ProfileCall { .. }
+            | X86Inst::Mfence
+            | X86Inst::Directive(_) => {}
+        }
+    }
+}
+
 // EmitAsm Implementation
 
 impl EmitAsm for X86Inst {
@@ -1261,15 +1567,15 @@ impl EmitAsm for X86Inst {
             X86Inst::Lea { addr, dst } => {
                 let _ = writeln!(out, "    leaq {}, {}", addr.format(target), dst.name64());
             }
-            X86Inst::CallGot { sym } => {
+            X86Inst::CallGot { sym, via } => {
                 let sym = sym.format_for_target(target);
-                if target.x86.indirect_branch == Thunk::Keep {
+                if *via == Thunk::Keep {
                     let _ = writeln!(out, "    call *{sym}@GOTPCREL(%rip)");
                 } else {
                     // A thunk takes its target in a register: %r11, which
                     // no argument travels in.
                     let _ = writeln!(out, "    movq {sym}@GOTPCREL(%rip), %r11");
-                    emit_indirect_branch(out, target, Branch::Call, Reg::R11, false);
+                    emit_indirect_branch(out, target, *via, Branch::Call, Reg::R11, false);
                 }
             }
             X86Inst::MovSymAddr { sym, dst } => {
@@ -1387,8 +1693,8 @@ impl EmitAsm for X86Inst {
             X86Inst::Jmp { target: lbl } => {
                 let _ = writeln!(out, "    jmp {}", lbl.name(target));
             }
-            X86Inst::JmpIndirect { reg } => {
-                emit_indirect_branch(out, target, Branch::Jmp, *reg, false);
+            X86Inst::JmpIndirect { reg, via } => {
+                emit_indirect_branch(out, target, *via, Branch::Jmp, *reg, false);
             }
 
             X86Inst::Jcc { cc, target: lbl } => {
@@ -1406,31 +1712,24 @@ impl EmitAsm for X86Inst {
                 );
             }
 
-            X86Inst::Call {
-                target: call_target,
-            } => match call_target {
-                CallTarget::Direct(sym) => {
-                    // On Linux/FreeBSD, external symbols need @PLT for PIC
-                    let sym_name = sym.format_for_target(target);
-                    match target.os {
-                        Os::Linux | Os::FreeBSD if !sym.is_local => {
-                            let _ = writeln!(out, "    call {}@PLT", sym_name);
-                        }
-                        _ => {
-                            let _ = writeln!(out, "    call {}", sym_name);
-                        }
+            X86Inst::Call { target: sym } => {
+                // On Linux/FreeBSD, external symbols need @PLT for PIC
+                let sym_name = sym.format_for_target(target);
+                match target.os {
+                    Os::Linux | Os::FreeBSD if !sym.is_local => {
+                        let _ = writeln!(out, "    call {}@PLT", sym_name);
+                    }
+                    _ => {
+                        let _ = writeln!(out, "    call {}", sym_name);
                     }
                 }
-                CallTarget::Indirect(reg) => {
-                    emit_indirect_branch(out, target, Branch::Call, *reg, false);
-                }
-            },
-
-            X86Inst::NotrackCall { reg } => {
-                emit_indirect_branch(out, target, Branch::Call, *reg, true);
             }
 
-            X86Inst::Ret => emit_return(out, target),
+            X86Inst::CallIndirect { reg, via, notrack } => {
+                emit_indirect_branch(out, target, *via, Branch::Call, *reg, *notrack);
+            }
+
+            X86Inst::Ret { via } => emit_return(out, target, *via),
 
             X86Inst::RepStosq => {
                 let _ = writeln!(out, "    rep stosq");
@@ -1447,8 +1746,6 @@ impl EmitAsm for X86Inst {
             X86Inst::Endbr64 => {
                 let _ = writeln!(out, "    endbr64");
             }
-
-            X86Inst::BranchModes { .. } => {}
 
             X86Inst::ClearRegs { regs } => {
                 for reg in regs {
@@ -2282,7 +2579,7 @@ mod tests {
 
         let mut out = String::new();
         let inst = X86Inst::Call {
-            target: CallTarget::Direct(Symbol::global("printf")),
+            target: Symbol::global("printf"),
         };
         inst.emit(&macos, &mut out);
         assert!(out.contains("_printf"));

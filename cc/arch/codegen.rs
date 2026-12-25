@@ -692,19 +692,10 @@ impl<I: LirInst + EmitAsm> CodeGenBase<I> {
 
     /// Emit all buffered LIR instructions to the output string
     pub fn emit_all(&mut self) {
-        self.emit_all_with(|_, _| {});
-    }
-
-    /// [`Self::emit_all`], with `retarget` shown each instruction before it
-    /// is emitted and free to change the target it is emitted for: what a
-    /// function's own attributes change of the command line's choices.
-    pub fn emit_all_with(&mut self, mut retarget: impl FnMut(&I, &mut Target)) {
         let comment = asm_comment_prefix(&self.target);
-        let mut target = self.target.clone();
         for (idx, inst) in self.lir_buffer.iter().enumerate() {
             let before = self.output.len();
-            retarget(inst, &mut target);
-            inst.emit(&target, &mut self.output);
+            inst.emit(&self.target, &mut self.output);
             let Some(text) = self.lir_comments.get(&idx) else {
                 continue;
             };

@@ -13,8 +13,8 @@
 use crate::abi::{get_abi, ArgClass, RegClass};
 use crate::arch::codegen::is_variadic_function;
 use crate::arch::lir::{
-    complex_fp_info, complex_sse_regs, plan_pair_move, CallTarget, CondCode, Directive, FpSize,
-    Label, OperandSize, PairMove, Symbol,
+    complex_fp_info, complex_sse_regs, plan_pair_move, CondCode, Directive, FpSize, Label,
+    OperandSize, PairMove, Symbol,
 };
 use crate::arch::x86_64::codegen::X86_64CodeGen;
 use crate::arch::x86_64::lir::{GpOperand, MemAddr, ShiftCount, X86Inst, XmmOperand};
@@ -374,10 +374,8 @@ impl X86_64CodeGen {
         // Emit function header (directives, label, CFI start)
         let first = self.base.lir_buffer.len();
         let x86 = &self.base.target.x86;
-        self.push_lir(X86Inst::BranchModes {
-            indirect: func.branches.indirect.unwrap_or(x86.indirect_branch),
-            ret: func.branches.ret.unwrap_or(x86.function_return),
-        });
+        self.current_indirect_branch = func.branches.indirect.unwrap_or(x86.indirect_branch);
+        self.current_function_return = func.branches.ret.unwrap_or(x86.function_return);
         self.base
             .emit_function_header(func, 0, false, self.pic_mode);
 
@@ -1310,7 +1308,9 @@ impl X86_64CodeGen {
         if self.base.fn_shape.zero_regs.on {
             self.push_lir(X86Inst::ClearRegs { regs: Vec::new() });
         }
-        self.push_lir(X86Inst::Ret);
+        self.push_lir(X86Inst::Ret {
+            via: self.current_function_return,
+        });
         self.push_cfi(Directive::CfiRestoreState);
     }
 
@@ -1323,28 +1323,44 @@ impl X86_64CodeGen {
     /// the x87 stack, then `%rax`, `%rdx`, `%rcx`, `%rsi`, `%rdi`, `%xmm0`
     /// to `%xmm7`, `%r8` to `%r11` and `%xmm8` to `%xmm15`.
     fn fill_cleared_regs(&mut self, func: &Function, types: &TypeTable, first: usize) {
-        use crate::arch::lir::EmitAsm;
-        use crate::arch::x86_64::lir::ClearedReg;
+        use crate::arch::x86_64::lir::{ClearedReg, X86Reg};
         let zero = self.base.fn_shape.zero_regs;
         if !zero.on {
             return;
         }
-        // What the function's code names, read off its assembly.
+        // Collect registers touched by the function's typed LIR instructions
+        // (including implicit operands like %rdx on cqto/idivq), plus any
+        // registers named in raw inline-asm text or declared as asm clobbers.
+        let mut used_gp: HashSet<Reg> = HashSet::new();
+        let mut used_xmm: HashSet<XmmReg> = HashSet::new();
+        let mut x87_used = false;
         let mut named: HashSet<String> = HashSet::new();
-        let mut text = String::new();
         for inst in &self.base.lir_buffer[first..] {
-            if !matches!(inst, X86Inst::ClearRegs { .. }) {
-                inst.emit(&self.base.target, &mut text);
+            match inst {
+                X86Inst::ClearRegs { .. } => continue,
+                X86Inst::Directive(Directive::Raw(text) | Directive::Verbatim(text)) => {
+                    let mut rest = text.as_str();
+                    while let Some(at) = rest.find('%') {
+                        rest = &rest[at + 1..];
+                        let end = rest
+                            .find(|c: char| !c.is_ascii_alphanumeric())
+                            .unwrap_or(rest.len());
+                        named.insert(rest[..end].to_string());
+                        rest = &rest[end..];
+                    }
+                }
+                _ => {
+                    inst.visit_regs(|reg, _| match reg {
+                        X86Reg::Gp(r) => {
+                            used_gp.insert(r);
+                        }
+                        X86Reg::Xmm(x) => {
+                            used_xmm.insert(x);
+                        }
+                        X86Reg::X87 => x87_used = true,
+                    });
+                }
             }
-        }
-        let mut rest = text.as_str();
-        while let Some(at) = rest.find('%') {
-            rest = &rest[at + 1..];
-            let end = rest
-                .find(|c: char| !c.is_ascii_alphanumeric())
-                .unwrap_or(rest.len());
-            named.insert(rest[..end].to_string());
-            rest = &rest[end..];
         }
         // And what its inline assembly clobbers, which no instruction c17
         // writes need name: the assembly may leave a value there all the
@@ -1362,6 +1378,9 @@ impl X86_64CodeGen {
             );
         }
         let gp_used = |r: Reg| {
+            if used_gp.contains(&r) {
+                return true;
+            }
             // `%al`'s high twin `%ah`, for the four registers that have one.
             let low = &r.name8()[1..];
             let high = (low.len() == 2).then(|| format!("{}h", &low[..1]));
@@ -1370,8 +1389,8 @@ impl X86_64CodeGen {
                 .any(|n| named.contains(&n[1..]))
                 || high.is_some_and(|h| named.contains(&h))
         };
-        let xmm_used = |x: XmmReg| named.contains(&x.name()[1..]);
-        let x87_used = named.iter().any(|n| n.starts_with("st"));
+        let xmm_used = |x: XmmReg| used_xmm.contains(&x) || named.contains(&x.name()[1..]);
+        let x87_used = x87_used || named.iter().any(|n| n.starts_with("st"));
 
         // The registers the return value comes back in.
         let abi = get_abi(&self.base.target);
@@ -1543,7 +1562,7 @@ impl X86_64CodeGen {
             target: intact.clone(),
         });
         self.push_lir(X86Inst::Call {
-            target: CallTarget::Direct(Symbol::global(crate::arch::stack_protect::FAIL_SYMBOL)),
+            target: Symbol::global(crate::arch::stack_protect::FAIL_SYMBOL),
         });
         self.push_lir(X86Inst::Directive(Directive::BlockLabel(intact)));
     }

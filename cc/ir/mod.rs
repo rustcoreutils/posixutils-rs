@@ -2744,6 +2744,14 @@ impl Instruction {
         }
     }
 
+    /// Operation register width in bits: the instruction's result type width
+    /// (falling back to `self.size`), clamped up to at least 32 bits (ISEL-9).
+    pub fn op_width(&self, types: &crate::types::TypeTable) -> Bits {
+        self.typ
+            .map_or(self.size, |t| types.value_bits(t))
+            .max(Bits::new(32))
+    }
+
     /// Create a unary operation
     pub fn unop(op: Opcode, target: PseudoId, src: PseudoId, typ: TypeId, size: Bits) -> Self {
         Self::new(op)

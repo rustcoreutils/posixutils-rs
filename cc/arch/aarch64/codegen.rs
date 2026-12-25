@@ -462,30 +462,19 @@ impl Aarch64CodeGen {
         let Some(&val) = insn.src.first() else { return };
 
         let loc = self.get_location(val);
-        let (scratch0, scratch1, _) = Reg::scratch_regs();
-        let switch_size = insn
-            .typ
-            .map_or(insn.size, |t| types.value_bits(t))
-            .max(Bits::new(32));
+        let (scratch0, _, scratch2) = Reg::scratch_regs();
+        let switch_size = insn.op_width(types);
         let op_size = OperandSize::from_bits(switch_size);
 
-        // Move switch value to scratch0
-        match &loc {
-            Loc::Reg(r) => {
-                if *r != scratch0 {
-                    self.push_lir(Aarch64Inst::Mov {
-                        size: op_size,
-                        src: GpOperand::Reg(*r),
-                        dst: scratch0,
-                    });
-                }
-            }
+        let val_reg = match &loc {
+            Loc::Reg(r) => *r,
             loc @ (Loc::Stack(_) | Loc::IncomingArg(_)) => {
                 self.push_lir(Aarch64Inst::Ldr {
                     size: op_size,
                     addr: self.loc_mem(loc).unwrap(),
                     dst: scratch0,
                 });
+                scratch0
             }
             Loc::Imm(v) => {
                 self.push_lir(Aarch64Inst::Mov {
@@ -493,41 +482,35 @@ impl Aarch64CodeGen {
                     src: GpOperand::Imm(*v as i64),
                     dst: scratch0,
                 });
+                scratch0
             }
             Loc::Global(name) => {
                 self.emit_load_global(name, scratch0, op_size);
+                scratch0
             }
-            Loc::VReg(_) | Loc::FImm(..) => {}
-        }
+            Loc::VReg(_) | Loc::FImm(..) => panic!(
+                "internal compiler error: non-integer switch operand {loc:?} in `{}`",
+                self.base.current_fn
+            ),
+        };
 
-        // Compare `src` against a constant, materializing it when it does
-        // not fit the 12-bit unsigned immediate `cmp` accepts.
-        let cmp_const = |gen: &mut Self, src: Reg, v: i64| {
-            if (0..4096).contains(&v) {
-                gen.push_lir(Aarch64Inst::Cmp {
-                    size: op_size,
-                    src1: src,
-                    src2: GpOperand::Imm(v),
-                });
+        let clamp_imm = |v: i64| {
+            if op_size == OperandSize::B32 {
+                v as i32 as i64
             } else {
-                gen.push_lir(Aarch64Inst::Mov {
-                    size: op_size,
-                    src: GpOperand::Imm(v),
-                    dst: scratch1,
-                });
-                gen.push_lir(Aarch64Inst::Cmp {
-                    size: op_size,
-                    src1: src,
-                    src2: GpOperand::Reg(scratch1),
-                });
+                v
             }
         };
 
-        // Generate comparisons for each case
+        // Delegate immediate encoding directly to `legalize` (ISEL-9).
         for (lo, hi, target_bb) in insn.extra().switch_cases.clone() {
             let target = Label::block(&self.base.current_fn, target_bb.0);
             if lo == hi {
-                cmp_const(self, scratch0, lo);
+                self.push_lir(Aarch64Inst::Cmp {
+                    size: op_size,
+                    src1: val_reg,
+                    src2: GpOperand::Imm(clamp_imm(lo)),
+                });
                 self.push_lir(Aarch64Inst::BCond {
                     cond: CondCode::Eq,
                     target,
@@ -538,34 +521,18 @@ impl Aarch64CodeGen {
             // A GNU range `case lo ... hi:`, tested as
             // `(x - lo) <=unsigned (hi - lo)`: subtracting the low endpoint
             // wraps everything below it to a large unsigned value, so a single
-            // unsigned comparison decides both ends. Expanding a range into one
-            // compare per value is not an option -- `case 0 ... 1000000:` is
-            // legal C.
-            //
-            // scratch0 holds the switch value and later cases reuse it, so the
-            // difference goes to scratch2.
-            let (_, _, scratch2) = Reg::scratch_regs();
-            if (0..4096).contains(&lo) {
-                self.push_lir(Aarch64Inst::Sub {
-                    size: op_size,
-                    src1: scratch0,
-                    src2: GpOperand::Imm(lo),
-                    dst: scratch2,
-                });
-            } else {
-                self.push_lir(Aarch64Inst::Mov {
-                    size: op_size,
-                    src: GpOperand::Imm(lo),
-                    dst: scratch1,
-                });
-                self.push_lir(Aarch64Inst::Sub {
-                    size: op_size,
-                    src1: scratch0,
-                    src2: GpOperand::Reg(scratch1),
-                    dst: scratch2,
-                });
-            }
-            cmp_const(self, scratch2, hi.wrapping_sub(lo));
+            // unsigned comparison decides both ends.
+            self.push_lir(Aarch64Inst::Sub {
+                size: op_size,
+                src1: val_reg,
+                src2: GpOperand::Imm(clamp_imm(lo)),
+                dst: scratch2,
+            });
+            self.push_lir(Aarch64Inst::Cmp {
+                size: op_size,
+                src1: scratch2,
+                src2: GpOperand::Imm(clamp_imm(hi.wrapping_sub(lo))),
+            });
             self.push_lir(Aarch64Inst::BCond {
                 cond: CondCode::Ule,
                 target,

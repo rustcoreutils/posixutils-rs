@@ -670,13 +670,20 @@ impl Aarch64CodeGen {
             insn.size.max(Bits::new(32))
         };
 
-        self.emit_move(value, Reg::X9, reg_size);
+        let val_reg = match value_loc {
+            Loc::Reg(r) => r,
+            Loc::Imm(0) => Reg::Xzr,
+            _ => {
+                self.emit_move(value, Reg::X9, reg_size);
+                Reg::X9
+            }
+        };
 
         // Helper to emit store instruction
         let emit_store_lir = |this: &mut Self, mem_addr: MemAddr| {
             this.push_lir(Aarch64Inst::Str {
                 size: store_size,
-                src: Reg::X9,
+                src: val_reg,
                 addr: mem_addr,
             });
         };

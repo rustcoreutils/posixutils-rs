@@ -313,3 +313,51 @@ long hot_loop(const long *p, long n, const long *cold) {
         "hot loop body should not spill loop variables to frame: {spills:?}\nfull body:\n{body}"
     );
 }
+
+/// AArch64 three-address selection (ISEL-6) and legalizer immediate delegation
+/// (ISEL-9): arithmetic, multiply, compare, and zero stores operate directly on
+/// live registers and encodable shifted/negative immediates without redundant
+/// copies through X9/X10/X11.
+#[test]
+fn aarch64_three_address_selection_and_immediates() {
+    let src = "\
+long add_mul(long a, long b, long c) { return (a + b) * c; }
+int cmp_pair(int x, int y) { return x < y; }
+int sw_imms(int x) { switch (x) { case -5: return 1; case 4096: return 2; default: return 0; } }
+long add_4096(long x) { return x + 4096; }
+void zero_store(long *p) { *p = 0; }
+";
+    let asm = asm_for_with("a64_3addr", AARCH64_LINUX, src, &["-O2"]);
+    assert_body_lacks(
+        &asm,
+        "add_mul",
+        "x10",
+        "three-address add/mul reads live registers directly",
+    );
+    assert_body_lacks(
+        &asm,
+        "add_mul",
+        "x11",
+        "three-address add/mul reads live registers directly",
+    );
+    assert_body_contains(
+        &asm,
+        "cmp_pair",
+        "cmp w0, w1",
+        "compare reads live regs directly",
+    );
+    assert_body_contains(
+        &asm,
+        "sw_imms",
+        "cmp w0, #-5",
+        "negative switch cmp immediate",
+    );
+    assert_body_contains(
+        &asm,
+        "sw_imms",
+        "cmp w0, #4096",
+        "shifted 12-bit switch cmp immediate",
+    );
+    assert_body_contains(&asm, "add_4096", "#4096", "shifted 12-bit add immediate");
+    assert_body_contains(&asm, "zero_store", "str xzr, [x0]", "zero store via xzr");
+}

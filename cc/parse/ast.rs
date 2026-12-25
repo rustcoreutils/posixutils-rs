@@ -854,9 +854,6 @@ pub struct Expr {
     pub typ: Option<TypeId>,
     /// Source position for debug info
     pub pos: Position,
-    /// For an expression whose value is a bit-field wider than `int`: the
-    /// field's declared width in bits.
-    pub bitfield_bits: Option<u32>,
     /// Bottom-up integer constant cache for `ConstScope::Standard`.
     pub const_cache: ConstCache,
 }
@@ -879,7 +876,6 @@ impl Expr {
             kind,
             typ: None,
             pos,
-            bitfield_bits: None,
             const_cache: ConstCache::Unknown,
         }
     }
@@ -890,7 +886,6 @@ impl Expr {
             kind,
             typ: Some(typ),
             pos,
-            bitfield_bits: None,
             const_cache: ConstCache::Unknown,
         }
     }
@@ -902,7 +897,6 @@ impl Expr {
             kind,
             typ: None,
             pos: Position::default(),
-            bitfield_bits: None,
             const_cache: ConstCache::Unknown,
         }
     }
@@ -914,7 +908,6 @@ impl Expr {
             kind,
             typ: Some(typ),
             pos: Position::default(),
-            bitfield_bits: None,
             const_cache: ConstCache::Unknown,
         }
     }

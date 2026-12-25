@@ -1146,6 +1146,7 @@ impl Parser<'_> {
             );
         }
         let value = self.lvalue_converted_type(init.typ.unwrap_or(self.types.int_id));
+        let value = self.types.without_bitfield_precision(value);
         let quals = specs.ty.modifiers & Type::QUALIFIERS;
         Ok((self.types.qualified_with(value, quals), init))
     }

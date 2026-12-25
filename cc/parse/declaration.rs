@@ -1304,7 +1304,9 @@ impl<'a> Parser<'a> {
 
                     // An object declared from a member's type is an ordinary
                     // one, as in gcc, where the storage order belongs to the
-                    // struct and not the member type.
+                    // struct and not the member type (and declared objects do
+                    // not inherit wide bit-field precision).
+                    let typ = self.types.without_bitfield_precision(typ);
                     resolved = Some(Resolved::Id(self.types.in_native_storage(typ)));
                     vm_dims = dims;
                     typeof_expr = parsed_expr;

@@ -84,7 +84,6 @@ impl<'a> Parser<'a> {
                         kind: ExprKind::Comma(exprs),
                         typ: result_typ,
                         pos,
-                        bitfield_bits: None,
                         const_cache: super::ast::ConstCache::NonConst,
                     }
                 }
@@ -94,14 +93,12 @@ impl<'a> Parser<'a> {
                             kind: other,
                             typ,
                             pos,
-                            bitfield_bits: None,
                             const_cache,
                         },
                         right,
                     ]),
                     typ: result_typ,
                     pos,
-                    bitfield_bits: None,
                     const_cache: super::ast::ConstCache::NonConst,
                 },
             };
@@ -974,8 +971,7 @@ impl<'a> Parser<'a> {
             self.check_register_array_decay(&operand);
             let valid = self.check_unary_operand(UnaryOperator::Minus, &operand, op_pos);
             let (operand, typ) = self.promote_unary_operand(operand);
-            let width = self.unary_bitfield_width(&operand, typ);
-            let mut e = Self::typed_expr(
+            let e = Self::typed_expr(
                 ExprKind::Unary {
                     op: UnaryOp::Neg,
                     operand: Box::new(operand),
@@ -983,7 +979,6 @@ impl<'a> Parser<'a> {
                 typ,
                 op_pos,
             );
-            e.bitfield_bits = width;
             let mut e = Self::typed_if(e, valid);
             self.check_constant_overflow(&e, op_pos);
             self.populate_const_cache(&mut e);
@@ -997,8 +992,7 @@ impl<'a> Parser<'a> {
             self.check_register_array_decay(&operand);
             let valid = self.check_unary_operand(UnaryOperator::Complement, &operand, op_pos);
             let (operand, typ) = self.promote_unary_operand(operand);
-            let width = self.unary_bitfield_width(&operand, typ);
-            let mut e = Self::typed_expr(
+            let e = Self::typed_expr(
                 ExprKind::Unary {
                     op: UnaryOp::BitNot,
                     operand: Box::new(operand),
@@ -1006,7 +1000,6 @@ impl<'a> Parser<'a> {
                 typ,
                 op_pos,
             );
-            e.bitfield_bits = width;
             let mut e = Self::typed_if(e, valid);
             self.populate_const_cache(&mut e);
             return Ok(e);
@@ -2090,7 +2083,6 @@ impl<'a> Parser<'a> {
             kind,
             typ: Some(typ),
             pos,
-            bitfield_bits: None,
             const_cache: super::ast::ConstCache::Unknown,
         }
     }
@@ -2114,65 +2106,14 @@ impl<'a> Parser<'a> {
         // A bit-field operand promotes before anything else looks at it
         // (C17 6.3.1.1p2), and that promotion is not derivable from the
         // operand's type alone -- the width lives on the member, not the type.
-        let mut left = self.promote_bitfield_operand(left);
-        let mut right = self.promote_bitfield_operand(right);
+        let left = self.promote_bitfield_operand(left);
+        let right = self.promote_bitfield_operand(right);
 
         let left_type = left.typ.unwrap_or(self.types.int_id);
-        let mut result_type = self.binary_result_type(op, left_type, &right);
-
-        // BECORE-7: for mixed-sign wide bit-field arithmetic and comparisons
-        // (e.g. `unsigned long a:40; long c:50; s.a + s.c`), C17 6.3.1.8's
-        // value-preservation rule chooses the signed type whenever the signed
-        // operand's effective width is strictly greater than the unsigned
-        // operand's width.
-        if let Some(bf_common) = self.wide_bitfield_common_type(&left, &right) {
-            match op {
-                BinaryOp::Add
-                | BinaryOp::Sub
-                | BinaryOp::Mul
-                | BinaryOp::Div
-                | BinaryOp::Mod
-                | BinaryOp::BitAnd
-                | BinaryOp::BitOr
-                | BinaryOp::BitXor => {
-                    result_type = bf_common;
-                }
-                BinaryOp::Eq
-                | BinaryOp::Ne
-                | BinaryOp::Lt
-                | BinaryOp::Gt
-                | BinaryOp::Le
-                | BinaryOp::Ge => {
-                    let right_type = right.typ.unwrap_or(self.types.int_id);
-                    if bf_common != self.usual_arithmetic_conversions(left_type, right_type) {
-                        left = self.convert_operand(left, bf_common);
-                        right = self.convert_operand(right, bf_common);
-                    }
-                }
-                _ => {}
-            }
-        }
-
-        // Bit-field precision narrowing applies only to integer (non-vector,
-        // non-floating) results whose combined operand precision is strictly
-        // narrower than `result_type`.
-        let width = match op {
-            BinaryOp::Add
-            | BinaryOp::Sub
-            | BinaryOp::Mul
-            | BinaryOp::Div
-            | BinaryOp::Mod
-            | BinaryOp::BitAnd
-            | BinaryOp::BitOr
-            | BinaryOp::BitXor => self.combined_bitfield_width(&left, &right),
-            BinaryOp::Shl | BinaryOp::Shr => self.effective_bitfield_width(&left),
-            _ => None,
-        }
-        .filter(|_| self.types.is_integer(result_type) && !self.types.is_vector(result_type))
-        .filter(|bits| *bits < self.types.value_bits(result_type).get());
+        let result_type = self.binary_result_type(op, left_type, &right);
 
         let pos = left.pos;
-        let mut e = Self::typed_expr(
+        let e = Self::typed_expr(
             ExprKind::Binary {
                 op,
                 left: Box::new(left),
@@ -2181,7 +2122,6 @@ impl<'a> Parser<'a> {
             result_type,
             pos,
         );
-        e.bitfield_bits = width;
         let mut e = Self::typed_if(e, valid);
         if matches!(
             op,
@@ -2396,82 +2336,10 @@ impl<'a> Parser<'a> {
         }
     }
 
-    /// The bit-field width this expression's value is confined to, if any.
-    ///
-    /// Only widths *wider* than `int` matter here: a narrower field promotes
-    /// to `int`, which the type already expresses.
-    fn effective_bitfield_width(&mut self, e: &Expr) -> Option<u32> {
-        if let Some(bits) = e.bitfield_bits {
-            return Some(bits);
-        }
-        let (bits, typ) = self.bitfield_of(e)?;
-        (bits < self.types.value_bits(typ).get()
-            && bits > self.types.value_bits(self.types.int_id).get())
-        .then_some(bits)
-    }
-
-    /// Effective precision of an integer operand for bit-field width
-    /// combination: a wide bit-field contributes its declared width, while a
-    /// plain integer operand contributes its full type width (so `u48 + u64`
-    /// widens to 64 bits rather than truncating to 48, matching gcc/clang).
-    fn operand_bit_width(&mut self, e: &Expr) -> u32 {
-        if let Some(bits) = self.effective_bitfield_width(e) {
-            bits
-        } else {
-            e.typ.map_or(32, |t| self.types.value_bits(t).get())
-        }
-    }
-
-    /// Common arithmetic type when at least one operand is a wide bit-field
-    /// (precision > `int` and < storage type width) and both are plain integer
-    /// operands. Under C17 6.3.1.8, if one operand is signed with effective
-    /// width strictly greater than the unsigned operand's width, the signed
-    /// type represents every value of the unsigned operand and wins.
-    fn wide_bitfield_common_type(&mut self, left: &Expr, right: &Expr) -> Option<TypeId> {
-        let lt = left.typ?;
-        let rt = right.typ?;
-        if !self.types.is_integer(lt) || !self.types.is_integer(rt) {
-            return None;
-        }
-        let lw_bf = self.effective_bitfield_width(left);
-        let rw_bf = self.effective_bitfield_width(right);
-        if lw_bf.is_none() && rw_bf.is_none() {
-            return None;
-        }
-        let base = self.usual_arithmetic_conversions(lt, rt);
-        let lu = self.types.is_unsigned(lt);
-        let ru = self.types.is_unsigned(rt);
-        if lu == ru {
-            return Some(base);
-        }
-        let lw = lw_bf.unwrap_or_else(|| self.types.value_bits(lt).get());
-        let rw = rw_bf.unwrap_or_else(|| self.types.value_bits(rt).get());
-        let (w_signed, w_unsigned) = if lu { (rw, lw) } else { (lw, rw) };
-        if w_signed > w_unsigned {
-            Some(self.types.signed_counterpart(base))
-        } else {
-            Some(base)
-        }
-    }
-
-    /// The width a binary integer operation's result is confined to, if at
-    /// least one operand is a wide bit-field and neither operand widens the
-    /// computation to the full type width.
-    fn combined_bitfield_width(&mut self, left: &Expr, right: &Expr) -> Option<u32> {
-        let lw = self.effective_bitfield_width(left);
-        let rw = self.effective_bitfield_width(right);
-        if lw.is_none() && rw.is_none() {
-            return None;
-        }
-        Some(
-            self.operand_bit_width(left)
-                .max(self.operand_bit_width(right)),
-        )
-    }
-
     /// The declared width and type of the bit-field `e` produces, if any —
     /// including assignment, compound assignment, increment/decrement, and
     /// comma expressions whose result has a bit-field's type (C17 6.3.1.1p2).
+    /// Used for narrow bit-field integer promotion (width <= `int`).
     fn bitfield_of(&mut self, e: &Expr) -> Option<(u32, TypeId)> {
         match &e.kind {
             ExprKind::Member { expr, member } => {
@@ -2505,39 +2373,16 @@ impl<'a> Parser<'a> {
         }
         let operand = self.promote_bitfield_operand(operand);
         let op_typ = operand.typ.unwrap_or(self.types.int_id);
-        // A GNU complex integer is left alone. `integer_promote` switches on
-        // `kind()`, which answers a complex type's *base* kind, so
-        // `_Complex short` looked like a `short` and promoted to `int` -- and
-        // the conversion below then kept only the real half, so `+z` and `-z`
-        // came out `(3, 0)` and `(-3, 0)`. gcc and clang leave the type as it
-        // is, and `default_argument_promote` already draws the same line.
-        //
-        // The guard belongs here and not in `integer_promote`, which the usual
-        // arithmetic conversions call precisely to reduce a complex integer to
-        // its promoted base before `pick_complex` re-wraps it.
         let typ = if self.types.is_complex(op_typ) {
             op_typ
         } else {
             self.types.integer_promote(op_typ)
         };
         // The result is a value, which has the unqualified type (6.3.2.1p2):
-        // `-v` is an `int` even where `v` is a `volatile int`.
+        // `-v` is an `int` even where `v` is a `volatile int`, and for a wide
+        // bit-field `unqualified` preserves `TypeData::BitfieldInt { precision }`.
         let typ = self.types.unqualified(typ);
-        // The *value* is promoted, not just the type it is computed at. The
-        // conversion used to be left out, on the reasoning that the operand
-        // is already in a wider register -- but nothing in the IR then says
-        // how the narrow value is widened, and the move that does it has no
-        // sign. `-(signed char)200` came out -200 where C says 56, while a
-        // variable operand was right, because loading one knows its type.
-        //
-        // TYPES-1: a qualifier-only lvalue conversion on a `const`/`volatile`
-        // wide bit-field wraps the member in a `Cast`; preserve the wide
-        // bit-field width on the converted node so unary `-`/`~` keep it.
-        let bf_width = self.effective_bitfield_width(&operand);
-        let mut operand = self.convert_operand(operand, typ);
-        if self.types.unqualified(op_typ) == typ {
-            operand.bitfield_bits = operand.bitfield_bits.or(bf_width);
-        }
+        let operand = self.convert_operand(operand, typ);
         (operand, typ)
     }
 
@@ -2555,14 +2400,6 @@ impl<'a> Parser<'a> {
             typ,
             pos,
         )
-    }
-
-    /// The width `-x` or `~x` yields: the operand's own. `-` and `~` on a
-    /// 40-bit field are computed and reduced at 40 bits, exactly as a binary
-    /// operator on it would be.
-    fn unary_bitfield_width(&mut self, operand: &Expr, result_typ: TypeId) -> Option<u32> {
-        self.effective_bitfield_width(operand)
-            .filter(|bits| *bits < self.types.value_bits(result_typ).get())
     }
 
     /// Wrap a bit-field operand in the conversion C17 6.3.1.1p2 calls for.
@@ -2618,7 +2455,7 @@ impl<'a> Parser<'a> {
     /// and the constant folder ask it through a `&TypeTable`: interning a
     /// stripped type needs `&mut`.
     pub(crate) fn usual_arithmetic_conversions(&mut self, left: TypeId, right: TypeId) -> TypeId {
-        let common = self.types.common_type(left, right);
+        let common = self.types.common_type_mut(left, right);
         self.types.unqualified(common)
     }
 

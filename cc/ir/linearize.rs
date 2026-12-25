@@ -1447,6 +1447,43 @@ impl<'a> Linearizer<'a> {
     }
 
     /// Emit a type conversion if needed
+    /// When converting into a wide bit-field integer type, reduce to its
+    /// declared bit precision unless every representable value of `from_typ`
+    /// is already in canonical representation for `to_typ`.
+    fn maybe_narrow_converted_bitfield(
+        &mut self,
+        val: PseudoId,
+        from_typ: TypeId,
+        to_typ: TypeId,
+    ) -> PseudoId {
+        let Some(dst_bits) = self.types.bitfield_precision(to_typ) else {
+            return val;
+        };
+        if !self.types.is_integer(from_typ) {
+            return self.narrow_to_bitfield(val, dst_bits, to_typ);
+        }
+        let src_bits = self
+            .types
+            .bitfield_precision(from_typ)
+            .unwrap_or_else(|| self.types.value_bits(from_typ).get());
+        let src_unsigned = self.types.is_unsigned(from_typ);
+        let dst_unsigned = self.types.is_unsigned(to_typ);
+        let already_fits = if src_unsigned {
+            if dst_unsigned {
+                src_bits <= dst_bits
+            } else {
+                src_bits < dst_bits
+            }
+        } else {
+            !dst_unsigned && src_bits <= dst_bits
+        };
+        if already_fits {
+            val
+        } else {
+            self.narrow_to_bitfield(val, dst_bits, to_typ)
+        }
+    }
+
     /// Returns the (possibly converted) pseudo ID
     pub(crate) fn emit_convert(
         &mut self,
@@ -1454,10 +1491,11 @@ impl<'a> Linearizer<'a> {
         from_typ: TypeId,
         to_typ: TypeId,
     ) -> PseudoId {
-        // Same type and size - no conversion needed. Two aggregates too large
-        // to have a value width are the same size as far as this asks.
+        // Same type and size - no conversion needed (unless converting into a
+        // wide bit-field type whose precision or sign requires narrowing).
         if self.types.kind(from_typ) == self.types.kind(to_typ)
             && self.types.checked_value_bits(from_typ) == self.types.checked_value_bits(to_typ)
+            && self.types.bitfield_precision(to_typ).is_none()
         {
             return val;
         }
@@ -1541,8 +1579,9 @@ impl<'a> Linearizer<'a> {
 
         // Integer to integer conversion
         if from_size == to_size {
-            // Same size integers (e.g., signed to unsigned) - no actual conversion needed
-            return val;
+            // Same storage-width integers: still narrow if the target is a
+            // wide bit-field whose precision/sign does not cover `from_typ`.
+            return self.maybe_narrow_converted_bitfield(val, from_typ, to_typ);
         }
 
         let result = self.alloc_reg_pseudo();
@@ -1566,7 +1605,7 @@ impl<'a> Linearizer<'a> {
             self.emit(insn);
         }
 
-        result
+        self.maybe_narrow_converted_bitfield(result, from_typ, to_typ)
     }
 
     /// Check if current basic block is terminated
@@ -5241,14 +5280,9 @@ impl<'a> Linearizer<'a> {
     /// sign-extension wanted, so this is the whole of the codegen side: no new
     /// opcode, no new instruction, no backend change.
     fn narrow_bitfield_result(&mut self, expr: &Expr, value: PseudoId) -> PseudoId {
-        match expr.bitfield_bits {
-            Some(bits) => {
-                let typ = self.expr_type(expr);
-                if !self.types.is_integer(typ) {
-                    return value;
-                }
-                self.narrow_to_bitfield(value, bits, typ)
-            }
+        let typ = self.expr_type(expr);
+        match self.types.bitfield_precision(typ) {
+            Some(bits) => self.narrow_to_bitfield(value, bits, typ),
             None => value,
         }
     }

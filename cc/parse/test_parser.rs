@@ -10416,7 +10416,17 @@ int check(struct S s, int c) {
     _Static_assert(_Generic(c ? s.ul31 : 1, int: 1, default: 0), "ul31");
     _Static_assert(_Generic(c ? s.ul32 : 1, unsigned int: 1, default: 0), "ul32");
     _Static_assert(_Generic(c ? s.ull31 : 1, int: 1, default: 0), "ull31");
-    _Static_assert(_Generic(c ? s.ull33 : 1, unsigned long long: 1, default: 0), "ull33");
+    // GCC / C17 6.7.2.1p10: a wide bit-field keeps its own precision type
+    // (neither promoted to int/unsigned int nor equal to 64-bit unsigned long
+    // long), and widens to unsigned long long when combined with a 64-bit operand.
+    _Static_assert(
+        _Generic(c ? s.ull33 : 1, int: 0, unsigned int: 0, unsigned long long: 0, default: 1),
+        "ull33 keeps 33-bit precision"
+    );
+    _Static_assert(
+        _Generic(c ? s.ull33 : 1ULL, unsigned long long: 1, default: 0),
+        "ull33 + 1ULL widens to unsigned long long"
+    );
     _Static_assert(_Generic(s.u31 ?: 1, int: 1, default: 0), "elvis u31");
     return 0;
 }
@@ -10765,7 +10775,7 @@ void f(struct E e, unsigned long long off, struct B b) {
 }
 "#;
     let before = crate::diag::error_count();
-    let (tu, _, _, _) = parse_tu(src).unwrap();
+    let (tu, types, _, _) = parse_tu(src).unwrap();
     assert_eq!(crate::diag::error_count(), before);
     let ExternalDecl::FunctionDef(func) = &tu.items[2] else {
         panic!("expected f");
@@ -10773,7 +10783,7 @@ void f(struct E e, unsigned long long off, struct B b) {
     let Stmt::Block(items) = &func.body else {
         panic!("expected block");
     };
-    // Both `e.addr + off` and `e.pfn + 1.0` must have bitfield_bits == None.
+    // Both `e.addr + off` and `e.pfn + 1.0` must widen off BitfieldInt.
     for item in items.iter().take(2) {
         if let BlockItem::Statement(stmt) = item {
             if let Stmt::Expr(Expr {
@@ -10782,8 +10792,9 @@ void f(struct E e, unsigned long long off, struct B b) {
             }) = stmt.as_ref()
             {
                 assert_eq!(
-                    expr.bitfield_bits, None,
-                    "wide/float operand must not leave bitfield_bits narrowing: {expr:?}"
+                    expr.typ.and_then(|t| types.bitfield_precision(t)),
+                    None,
+                    "wide/float operand must not leave bitfield_precision narrowing: {expr:?}"
                 );
             }
         }

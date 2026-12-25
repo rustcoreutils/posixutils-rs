@@ -726,16 +726,38 @@ pub enum TypeData {
     Long,
     LongLong,
     Int128,
+    /// Wide bit-field integer type (`precision > 32` and `< storage width`),
+    /// e.g. `unsigned long long : 40` or `long : 48`.
+    ///
+    /// Its [`TypeData::kind`] is the storage integer `kind` (`Long`, `LongLong`,
+    /// or `Int128`), so `sizeof`, `_Alignof`, ABI classification, `is_integer`,
+    /// `is_unsigned`, `integer_rank`, and declarator formatting all follow the
+    /// storage integer, while `compatible_ignoring_base` distinguishes
+    /// precisions and `common_type_mut` / IR lowering narrow at `precision`.
+    BitfieldInt {
+        kind: TypeKind,
+        precision: u32,
+    },
     Float16,
     Float(FloatClass),
     Double(FloatClass),
     LongDouble(FloatClass),
     Float128,
     VaList,
-    Pointer { to: TypeId },
-    Array { of: TypeId, extent: ArrayExtent },
-    Complex { of: TypeId },
-    Vector { of: TypeId, lanes: ElemCount },
+    Pointer {
+        to: TypeId,
+    },
+    Array {
+        of: TypeId,
+        extent: ArrayExtent,
+    },
+    Complex {
+        of: TypeId,
+    },
+    Vector {
+        of: TypeId,
+        lanes: ElemCount,
+    },
     Struct(RecordId),
     Union(RecordId),
     Enum(EnumId),
@@ -754,6 +776,7 @@ impl TypeData {
             TypeData::Long => TypeKind::Long,
             TypeData::LongLong => TypeKind::LongLong,
             TypeData::Int128 => TypeKind::Int128,
+            TypeData::BitfieldInt { kind, .. } => *kind,
             TypeData::Float16 => TypeKind::Float16,
             TypeData::Float(_) => TypeKind::Float,
             TypeData::Double(_) => TypeKind::Double,
@@ -828,6 +851,14 @@ impl Type {
     /// The fieldless kind tag of this type.
     pub fn kind(&self) -> TypeKind {
         self.data.kind()
+    }
+
+    /// For a wide bit-field integer type, its precision in bits.
+    pub fn bitfield_precision(&self) -> Option<u32> {
+        match self.data {
+            TypeData::BitfieldInt { precision, .. } => Some(precision),
+            _ => None,
+        }
     }
 
     /// Pointee, element, complex base, vector lane, or function return type.
@@ -1124,6 +1155,11 @@ impl Type {
             (TypeData::Struct(a), TypeData::Struct(b))
             | (TypeData::Union(a), TypeData::Union(b)) => a == b,
             (TypeData::Enum(a), TypeData::Enum(b)) => a == b,
+            (
+                TypeData::BitfieldInt { precision: a, .. },
+                TypeData::BitfieldInt { precision: b, .. },
+            ) => a == b,
+            (TypeData::BitfieldInt { .. }, _) | (_, TypeData::BitfieldInt { .. }) => false,
             _ => true,
         }
     }
@@ -1178,6 +1214,7 @@ impl fmt::Display for Type {
                 }
                 write!(f, ")")
             }
+            TypeData::BitfieldInt { kind, precision } => write!(f, "{kind}:{precision}"),
             _ => write!(f, "{}", self.kind()),
         }
     }
@@ -1189,6 +1226,14 @@ impl fmt::Display for Type {
 /// bits. Types with `explicit_align.is_some()` are never deduplicated.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct TypeKey(TypeData, u32);
+
+/// Plan returned by [`TypeTable::common_type_plan`] so both `&self`
+/// (`common_type`) and `&mut self` (`common_type_mut`) share one C17 6.3.1.8
+/// implementation.
+enum CommonTypePlan {
+    Existing(TypeId),
+    UnsignedBitfield { kind: TypeKind, precision: u32 },
+}
 
 /// Why a pair of operands fails the simple-assignment constraints of C17
 /// 6.5.16.1p1.
@@ -3589,19 +3634,126 @@ impl TypeTable {
         !matches!(typ.data, TypeData::Enum(_)) && typ.modifiers.contains(TypeModifiers::UNSIGNED)
     }
 
-    /// The common type of two operands under the usual arithmetic conversions
-    /// (C17 6.3.1.8) -- the type C converts both to before operating.
+    /// For a wide bit-field integer type, its declared bit precision (`None`
+    /// for ordinary integer types and narrow bit-fields that promote to `int`).
+    pub fn bitfield_precision(&self, id: TypeId) -> Option<u32> {
+        self.get(id).bitfield_precision()
+    }
+
+    /// Intern a wide bit-field integer type with `precision` bits when
+    /// `precision` is strictly between `int`'s width and `id`'s storage width.
     ///
-    /// It lives on the table rather than on one of its callers because four of
-    /// them need it and only this one has no other state: the parser typing an
-    /// expression, the linearizer lowering one, and the constant folder, which
-    /// reaches a `&TypeTable` and nothing else.
+    /// Bit-fields that fit in `int`/`unsigned int` (`precision <= 32`) or fill
+    /// their entire declared storage type keep `id` unchanged.
+    pub fn with_bitfield_precision(&mut self, id: TypeId, precision: u32) -> TypeId {
+        let int_bits = self.value_bits(self.int_id).get();
+        let storage_bits = self.value_bits(id).get();
+        if precision <= int_bits || precision >= storage_bits {
+            return id;
+        }
+        let typ = self.get(id).clone();
+        let base = match typ.data {
+            TypeData::Enum(_) => self.enum_compatible_type(id).unwrap_or(id),
+            _ => id,
+        };
+        let kind = self.kind(base);
+        if !matches!(kind, TypeKind::Long | TypeKind::LongLong | TypeKind::Int128) {
+            return id;
+        }
+        let mut modifiers = typ.modifiers;
+        if self.is_unsigned(base) {
+            modifiers.insert(TypeModifiers::UNSIGNED);
+        }
+        self.intern(Type {
+            data: TypeData::BitfieldInt { kind, precision },
+            modifiers,
+            explicit_align: typ.explicit_align,
+        })
+    }
+
+    /// Strip wide bit-field precision back to the underlying storage integer
+    /// type (preserving qualifiers and signedness). Used by `typeof` and
+    /// `__auto_type` when deriving an ordinary object's type.
+    pub fn without_bitfield_precision(&mut self, id: TypeId) -> TypeId {
+        let typ = self.get(id);
+        let TypeData::BitfieldInt { kind, .. } = typ.data else {
+            return id;
+        };
+        let mut stripped = typ.clone();
+        stripped.data = TypeData::from_basic(kind, FloatClass::Standard);
+        self.intern(stripped)
+    }
+
+    /// The effective precision in bits of an integer type: its bit-field
+    /// precision for a wide bit-field, or its full `value_bits` otherwise.
+    fn effective_integer_bits(&self, id: TypeId) -> u32 {
+        self.bitfield_precision(id)
+            .unwrap_or_else(|| self.value_bits(id).get())
+    }
+
+    /// The plain (non-bit-field, unqualified) integer type corresponding to
+    /// `id`'s kind and signedness. Used when forming a complex type from an
+    /// operand that may be a `BitfieldInt`.
+    fn plain_integer_of(&self, id: TypeId) -> TypeId {
+        let unsigned = self.is_unsigned(id);
+        match self.kind(id) {
+            TypeKind::Bool => self.bool_id,
+            TypeKind::Char => {
+                if unsigned {
+                    self.uchar_id
+                } else {
+                    self.schar_id
+                }
+            }
+            TypeKind::Short => {
+                if unsigned {
+                    self.ushort_id
+                } else {
+                    self.short_id
+                }
+            }
+            TypeKind::Int => {
+                if unsigned {
+                    self.uint_id
+                } else {
+                    self.int_id
+                }
+            }
+            TypeKind::Long => {
+                if unsigned {
+                    self.ulong_id
+                } else {
+                    self.long_id
+                }
+            }
+            TypeKind::LongLong => {
+                if unsigned {
+                    self.ulonglong_id
+                } else {
+                    self.longlong_id
+                }
+            }
+            TypeKind::Int128 => {
+                if unsigned {
+                    self.uint128_id
+                } else {
+                    self.int128_id
+                }
+            }
+            _ => id,
+        }
+    }
+
+    /// Shared C17 6.3.1.8 decision for [`Self::common_type`] and
+    /// [`Self::common_type_mut`].
     ///
-    /// The ladder is by conversion **rank**, not by width: on LP64 `long` and
-    /// `long long` are both 64 bits, so comparing `value_bits` would answer
-    /// with whichever operand stood on the left, letting `l + ll` disagree
-    /// with `ll + l`.
-    pub fn common_type(&self, left: TypeId, right: TypeId) -> TypeId {
+    /// Ordering integers by `(effective_integer_bits, integer_rank)` handles
+    /// both standard integer ranks (`long` vs `long long` at equal 64-bit
+    /// width) and wide bit-field types (C17 6.3.1.1p1: strictly narrower
+    /// precision ranks below strictly wider precision, so `unsigned long long
+    /// : 40` + `long` widens to `long` and `unsigned long long : 40` +
+    /// `long long : 48` yields signed 48-bit).
+    fn common_type_plan(&self, left: TypeId, right: TypeId) -> CommonTypePlan {
         // Pointers and the like reach here from comparisons, where there is
         // nothing to convert: the operands already have a common type. The
         // rules below are about arithmetic operands only.
@@ -3615,20 +3767,14 @@ impl TypeTable {
                 (Some(l), Some(r)) => l >= r,
                 (l, _) => l.is_none(),
             };
-            return if left_wider { left } else { right };
+            return CommonTypePlan::Existing(if left_wider { left } else { right });
         }
 
         // Complex is contagious: if either operand is complex the result is,
         // at the common type of the two real parts (C17 6.3.1.8p1).
         let complex = self.is_complex(left) || self.is_complex(right);
 
-        // Ask about the real parts from here on. A complex type carries its
-        // base's kind, so the floating tests below cannot tell `_Complex int`
-        // from `int` -- and calling it floating, which is what asking
-        // `is_complex` did, matched none of the floating kinds and fell
-        // through to the `_Float16` default. `_Complex int * _Complex int`
-        // came out `_Complex _Float16`: both operands were converted to half
-        // precision and multiplied by `__muldc3`.
+        // Ask about the real parts from here on.
         let (left, right) = (self.complex_base(left), self.complex_base(right));
 
         let left_float = self.is_float(left);
@@ -3660,16 +3806,15 @@ impl TypeTable {
                 TypeKind::Float16 => self.float16_id,
                 _ => self.floating(kind, class),
             };
-            return if complex {
+            return CommonTypePlan::Existing(if complex {
                 self.complex_of.get(&real).copied().unwrap_or(real)
             } else {
                 real
-            };
+            });
         }
 
         // Integers -- including the halves of a GNU complex integer, whose
-        // common type is complex-of-whatever the halves agree on. Every
-        // `return` below goes through `pick_complex` for that reason.
+        // common type is complex-of-whatever the halves agree on.
         //
         // The promotions run first (C17 6.3.1.8p1) -- without them two
         // sub-`int` operands match none of the rules below and fall to the
@@ -3677,46 +3822,97 @@ impl TypeTable {
         let left = self.integer_promote(left);
         let right = self.integer_promote(right);
         let (left_unsigned, right_unsigned) = (self.is_unsigned(left), self.is_unsigned(right));
+        let rank_key = |id: TypeId| (self.effective_integer_bits(id), self.integer_rank(id));
+
+        let finish = |real: TypeId| {
+            if complex {
+                let plain = self.plain_integer_of(real);
+                CommonTypePlan::Existing(self.make_complex(plain).unwrap_or(plain))
+            } else {
+                CommonTypePlan::Existing(real)
+            }
+        };
 
         // Same signedness: the higher rank, and nothing else to decide.
         if left_unsigned == right_unsigned {
-            let real = if self.integer_rank(left) >= self.integer_rank(right) {
+            let real = if rank_key(left) >= rank_key(right) {
                 left
             } else {
                 right
             };
-            return self.pick_complex(complex, real, self.make_complex(real).unwrap_or(real));
+            return finish(real);
         }
 
-        // Mixed. C17 6.3.1.8 takes three more steps, and they need rank *and*
-        // width, which are different questions: `long` and `long long` rank
-        // apart at the same width, and that is what decides `unsigned long`
-        // against `long long`.
+        // Mixed. C17 6.3.1.8 takes three more steps, using effective
+        // precision + rank: `long` and `long long` rank apart at equal 64-bit
+        // width, while a 40-bit wide bit-field ranks below 64-bit `long`.
         let (signed, unsigned) = if left_unsigned {
             (right, left)
         } else {
             (left, right)
         };
-        if self.integer_rank(unsigned) >= self.integer_rank(signed) {
+        if rank_key(unsigned) >= rank_key(signed) {
             // The unsigned type ranks at least as high, so everything converts
             // to it: `unsigned long` against `long` is `unsigned long`.
-            return self.pick_complex(
-                complex,
-                unsigned,
-                self.make_complex(unsigned).unwrap_or(unsigned),
-            );
+            return finish(unsigned);
         }
-        if self.value_bits(signed) > self.value_bits(unsigned) {
+        if self.effective_integer_bits(signed) > self.effective_integer_bits(unsigned) {
             // The signed type holds every value of the unsigned one, so it
-            // survives with its sign: `-1L / 2u` is `long`, not `unsigned
-            // long`, and really is negative.
-            return self.pick_complex(complex, signed, self.make_complex(signed).unwrap_or(signed));
+            // survives with its sign: `-1L / 2u` is `long`, and
+            // `unsigned :40` + `long long :48` is signed 48-bit.
+            return finish(signed);
         }
-        // Lower rank but no room to spare -- `unsigned long` against `long
-        // long`, both 64 bits. Neither can represent the other, so the answer
-        // is the unsigned counterpart of the signed type.
+        // Lower rank but no room to spare -- e.g. `unsigned long` against
+        // `long long`, or `unsigned long : 40` against `long long : 40`.
+        // Neither can represent the other, so the answer is the unsigned
+        // counterpart of the signed type (at its bit-field precision if any).
+        if !complex {
+            if let Some(precision) = self.bitfield_precision(signed) {
+                return CommonTypePlan::UnsignedBitfield {
+                    kind: self.kind(signed),
+                    precision,
+                };
+            }
+        }
         let real = self.unsigned_version(signed);
-        self.pick_complex(complex, real, self.make_complex(real).unwrap_or(real))
+        finish(real)
+    }
+
+    /// The common type of two operands under the usual arithmetic conversions
+    /// (C17 6.3.1.8) -- the type C converts both to before operating.
+    ///
+    /// Read-only form for callers that hold `&TypeTable` (the linearizer and
+    /// constant folder). Prefer [`Self::common_type_mut`] in the parser so
+    /// mixed-rank equal-width wide bit-fields intern their unsigned
+    /// [`TypeData::BitfieldInt`] counterpart.
+    pub fn common_type(&self, left: TypeId, right: TypeId) -> TypeId {
+        match self.common_type_plan(left, right) {
+            CommonTypePlan::Existing(id) => id,
+            CommonTypePlan::UnsignedBitfield { kind, precision } => {
+                let key = TypeKey(
+                    TypeData::BitfieldInt { kind, precision },
+                    TypeModifiers::UNSIGNED.bits(),
+                );
+                self.lookup
+                    .get(&key)
+                    .copied()
+                    .unwrap_or_else(|| self.unsigned_version_of_kind(kind))
+            }
+        }
+    }
+
+    /// Like [`Self::common_type`], interning a new unsigned wide bit-field
+    /// type when a lower-rank unsigned bit-field meets a higher-rank signed
+    /// bit-field of the same precision (e.g. `unsigned long : 40` +
+    /// `long long : 40`).
+    pub fn common_type_mut(&mut self, left: TypeId, right: TypeId) -> TypeId {
+        match self.common_type_plan(left, right) {
+            CommonTypePlan::Existing(id) => id,
+            CommonTypePlan::UnsignedBitfield { kind, precision } => {
+                let unsigned_storage = self.unsigned_version_of_kind(kind);
+                self.with_bitfield_precision(unsigned_storage, precision)
+            }
+        }
     }
 
     /// The integer conversion rank (C17 6.3.1.1p1), as an ordinal.
@@ -3755,12 +3951,15 @@ impl TypeTable {
         }
     }
 
-    /// One of a real/complex pair, by whether the result is complex.
-    fn pick_complex(&self, complex: bool, real: TypeId, cplx: TypeId) -> TypeId {
-        if complex {
-            cplx
-        } else {
-            real
+    fn unsigned_version_of_kind(&self, kind: TypeKind) -> TypeId {
+        match kind {
+            TypeKind::Char => self.uchar_id,
+            TypeKind::Short => self.ushort_id,
+            TypeKind::Int => self.uint_id,
+            TypeKind::Long => self.ulong_id,
+            TypeKind::LongLong => self.ulonglong_id,
+            TypeKind::Int128 => self.uint128_id,
+            _ => unreachable!("unsigned_version_of_kind called with non-integer {kind:?}"),
         }
     }
 
@@ -3857,6 +4056,12 @@ impl TypeTable {
             TypeData::Long => self.target.long_width,
             TypeData::LongLong => 64,
             TypeData::Int128 => 128,
+            TypeData::BitfieldInt { kind, .. } => match kind {
+                TypeKind::Long => self.target.long_width,
+                TypeKind::LongLong => 64,
+                TypeKind::Int128 => 128,
+                _ => unreachable!("BitfieldInt only wraps wide integer kinds"),
+            },
             TypeData::Float(_) => 32,
             TypeData::Double(_) => 64,
             TypeData::LongDouble(_) => self.longdouble_size_bits(),
@@ -4005,6 +4210,12 @@ impl TypeTable {
             TypeData::LongLong | TypeData::Double(_) => 8,
             TypeData::Pointer { .. } => u64::from(self.target.pointer_width / 8),
             TypeData::Int128 | TypeData::Float128 => 16,
+            TypeData::BitfieldInt { kind, .. } => match kind {
+                TypeKind::Long => u64::from(self.target.long_width / 8),
+                TypeKind::LongLong => 8,
+                TypeKind::Int128 => 16,
+                _ => unreachable!("BitfieldInt only wraps wide integer kinds"),
+            },
             TypeData::LongDouble(_) => return self.longdouble_alignment(),
             TypeData::Float16 => 2,
             TypeData::Struct(rid) | TypeData::Union(rid) => {
@@ -4051,21 +4262,6 @@ impl TypeTable {
     /// Whether `_Float64x` exists here; see `arch::has_float64x`.
     pub fn has_float64x(&self) -> bool {
         crate::arch::has_float64x(&self.target)
-    }
-
-    /// The signed integer type matching `id`'s rank (for mixed-sign wide
-    /// bit-field usual arithmetic conversions where the signed operand is
-    /// strictly wider than the unsigned operand).
-    pub fn signed_counterpart(&self, id: TypeId) -> TypeId {
-        match self.kind(id) {
-            TypeKind::Char => self.schar_id,
-            TypeKind::Short => self.short_id,
-            TypeKind::Int => self.int_id,
-            TypeKind::Long => self.long_id,
-            TypeKind::LongLong => self.longlong_id,
-            TypeKind::Int128 => self.int128_id,
-            _ => id,
-        }
     }
 
     /// Whether `_Float128` (IEEE binary128) is available on this target.
@@ -4118,7 +4314,12 @@ impl TypeTable {
     /// the pointer, not what it points at.
     pub fn member_access_type(&mut self, object: TypeId, name: StringId) -> Option<TypeId> {
         let info = self.find_member(object, name)?;
-        Some(self.subobject_type(info.typ, self.qualifiers(object) | info.quals))
+        let ty = self.subobject_type(info.typ, self.qualifiers(object) | info.quals);
+        let ty = match info.bitfield {
+            Some(bf) => self.with_bitfield_precision(ty, bf.bit_width),
+            None => ty,
+        };
+        Some(ty)
     }
 
     /// The type of a subobject reached inside an object qualified with
@@ -6826,5 +7027,58 @@ mod tests {
         assert!(t.reverses_storage(const_rev));
         assert_eq!(t.unqualified(const_rev), int);
         assert_eq!(t.unqualified(rev_int), int);
+    }
+
+    #[test]
+    fn bitfield_int_precision_compatibility_and_common_type() {
+        let mut t = TypeTable::new(&Target::host());
+        let u40 = t.with_bitfield_precision(t.ulonglong_id, 40);
+        let s40 = t.with_bitfield_precision(t.longlong_id, 40);
+        let s48 = t.with_bitfield_precision(t.longlong_id, 48);
+        let ul40 = t.with_bitfield_precision(t.ulong_id, 40);
+
+        // Narrow (<=32) and full-width bit-fields do not create BitfieldInt.
+        assert_eq!(
+            t.with_bitfield_precision(t.ulonglong_id, 32),
+            t.ulonglong_id
+        );
+        assert_eq!(
+            t.with_bitfield_precision(t.ulonglong_id, 64),
+            t.ulonglong_id
+        );
+        assert_eq!(t.bitfield_precision(u40), Some(40));
+        assert_eq!(t.byte_size(u40).get(), 8);
+        assert_eq!(t.align(u40).bytes(), 8);
+
+        // Distinct precision is not compatible with plain storage integer.
+        assert!(!t.types_compatible(u40, t.ulonglong_id));
+        assert!(!t.types_compatible(u40, s40));
+        assert!(!t.types_compatible(s40, s48));
+        assert!(t.types_compatible(u40, u40));
+
+        // Qualifiers strip cleanly without losing bit-field precision.
+        let cv_u40 = t.qualified_with(u40, TypeModifiers::CONST | TypeModifiers::VOLATILE);
+        assert_eq!(t.bitfield_precision(cv_u40), Some(40));
+        assert_eq!(t.unqualified(cv_u40), u40);
+        assert_eq!(
+            t.without_bitfield_precision(cv_u40),
+            t.qualified_with(
+                t.ulonglong_id,
+                TypeModifiers::CONST | TypeModifiers::VOLATILE
+            )
+        );
+
+        // C17 6.3.1.8 usual arithmetic conversions on wide bit-fields:
+        // - u40 + int -> u40
+        assert_eq!(t.common_type_mut(u40, t.int_id), u40);
+        // - u40 + long (64-bit signed > 40-bit unsigned) -> long
+        assert_eq!(t.common_type_mut(u40, t.long_id), t.long_id);
+        // - u40 + s48 -> s48 (signed 48 holds all unsigned 40 values)
+        assert_eq!(t.common_type_mut(u40, s48), s48);
+        // - u40 + s40 -> u40 (same width, unsigned wins)
+        assert_eq!(t.common_type_mut(u40, s40), u40);
+        // - ul40 + s40 -> unsigned long long : 40 (unsigned counterpart of higher-rank signed)
+        assert_eq!(t.common_type_mut(ul40, s40), u40);
+        assert_eq!(t.common_type(ul40, s40), u40);
     }
 }

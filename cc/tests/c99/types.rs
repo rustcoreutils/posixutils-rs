@@ -2450,6 +2450,24 @@ int main(void) {
     if ((long long)(m.s50 + 1U) != -4LL) return 22;
     if (((m.s50 + 1U) < 0) != 1) return 23;
 
+    /* Wide bit-field implicit conversion, _Generic, typeof, and __auto_type. */
+    {
+        struct bf_u40_max { unsigned long long u40 : 40; long long s40 : 40; };
+        volatile struct bf_u40_max b = { 0xffffffffffULL, -1LL };
+        int m1 = -1;
+        long long neg = -1LL;
+        if ((b.u40 == m1) != 1) return 24;
+        if ((unsigned long long)(b.u40 / m1) != 1ULL) return 25;
+        if ((b.u40 == neg) != 0) return 26;
+        if ((b.u40 == b.s40) != 1) return 27;
+        if (_Generic(b.u40, unsigned long long: 1, default: 0) != 0) return 28;
+        if (_Generic(b.u40 + 1ULL, unsigned long long: 1, default: 0) != 1) return 29;
+        __typeof__(b.u40 + 0) t = 0xffffffffffffULL;
+        __auto_type a = b.u40 + 0;
+        a = 0xffffffffffffULL;
+        if (t != 0xffffffffffffULL || a != 0xffffffffffffULL) return 42;
+    }
+
     /* TYPES-4: under-aligned typedef bit-field layout matches GCC. */
     if (sizeof(L8) != 6 || _Alignof(L8) != 1) return 30;
     {

@@ -141,8 +141,12 @@ fn run_c17_bounded(args: &[String], timeout: Duration) -> (C17Run, bool) {
         std::thread::sleep(Duration::from_millis(5));
     };
 
-    let stdout = std::fs::read_to_string(&out_path).unwrap_or_default();
-    let stderr = std::fs::read_to_string(&err_path).unwrap_or_default();
+    let stdout = std::fs::read(&out_path)
+        .map(|b| String::from_utf8_lossy(&b).into_owned())
+        .unwrap_or_default();
+    let stderr = std::fs::read(&err_path)
+        .map(|b| String::from_utf8_lossy(&b).into_owned())
+        .unwrap_or_default();
     match status {
         Some(st) => (
             C17Run {
@@ -180,10 +184,13 @@ fn output_to_outcome(out: &std::process::Output) -> Outcome {
     }
 }
 
-/// Compile, link, and run `content` with `extra_opts` under a bounded deadline,
-/// returning a typed [`Outcome`] distinguishing compile errors, link failures,
-/// normal exits, signals, and timeouts.
-pub fn build_and_run(name: &str, content: &str, extra_opts: &[String]) -> Outcome {
+/// Internal helper returning `(Outcome, stdout, stderr)` so callers such as
+/// [`run_named_c_suite`] can display child diagnostics on failure.
+fn build_and_run_captured(
+    name: &str,
+    content: &str,
+    extra_opts: &[String],
+) -> (Outcome, String, String) {
     let c_file = create_c_file(name, content);
     let c_path = c_file.path().to_path_buf();
     let work = work_dir(name);
@@ -195,39 +202,49 @@ pub fn build_and_run(name: &str, content: &str, extra_opts: &[String]) -> Outcom
 
     let (build, timed_out) = run_c17_bounded(&args, DEFAULT_COMPILE_TIMEOUT);
     if timed_out {
-        return Outcome::TimedOut;
+        return (Outcome::TimedOut, build.stdout, build.stderr);
     }
     if !build.success {
-        let is_link = build.stderr.contains("undefined reference")
-            || build.stderr.contains("ld:")
-            || build.stderr.contains("collect2:")
-            || build.stderr.contains("linker command failed");
-        return if is_link {
-            Outcome::LinkFailed(build.stderr)
+        let is_link = build.stderr.contains("c17: linker failed")
+            || build.stderr.contains("assembler failed");
+        let outcome = if is_link {
+            Outcome::LinkFailed(build.stderr.clone())
         } else {
-            Outcome::Rejected(build.stderr)
+            Outcome::Rejected(build.stderr.clone())
         };
+        return (outcome, build.stdout, build.stderr);
     }
 
     let mut cmd = Command::new(&exe_path);
     match try_run_cmd_with_timeout(&mut cmd, DEFAULT_RUN_TIMEOUT) {
-        Some(out) => output_to_outcome(&out),
-        None => Outcome::TimedOut,
+        Some(out) => (
+            output_to_outcome(&out),
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        ),
+        None => (Outcome::TimedOut, String::new(), String::new()),
     }
 }
 
+/// Compile, link, and run `content` with `extra_opts` under a bounded deadline,
+/// returning a typed [`Outcome`] distinguishing compile errors, link failures,
+/// normal exits, signals, and timeouts.
+pub fn build_and_run(name: &str, content: &str, extra_opts: &[String]) -> Outcome {
+    build_and_run_captured(name, content, extra_opts).0
+}
+
 /// Run a multi-subtest C suite using [`C_TEST_HARNESS_H`] across all
-/// [`COMPILE_MATRIX`] configurations; prints the failing subtest name(s) on
-/// error.
+/// [`COMPILE_MATRIX`] configurations; prints the failing subtest name(s) and
+/// child stdout/stderr on error.
 #[track_caller]
 pub fn run_named_c_suite(name: &str, body: &str) {
     let src = format!("{C_TEST_HARNESS_H}\n{body}");
     for (config_name, matrix_flags) in COMPILE_MATRIX {
         let flags: Vec<String> = matrix_flags.iter().map(|s| s.to_string()).collect();
-        let outcome = build_and_run(name, &src, &flags);
+        let (outcome, stdout, stderr) = build_and_run_captured(name, &src, &flags);
         assert!(
             outcome.is_ok(),
-            "named C suite '{name}' failed under [{config_name}]: {outcome:?}"
+            "named C suite '{name}' failed under [{config_name}]: {outcome:?}\nstdout:\n{stdout}\nstderr:\n{stderr}"
         );
     }
     if ref_cc_enabled() {
@@ -253,13 +270,39 @@ fn verify_with_host_ref_cc(name: &str, content: &str, extra_opts: &[String]) {
         .args(["-O2", "-w", "-o"])
         .arg(&exe_path)
         .arg(&c_path);
-    // Forward link libraries (`-lm`, `-lpthread`, etc.) and `-D`/`-U`/`-I` flags.
-    for opt in extra_opts {
-        if opt.starts_with("-l")
+    // Forward link libraries, preprocessor flags (both joined and separated),
+    // and semantic `-f` flags so HOST_CC compiles with matching semantics.
+    let mut it = extra_opts.iter();
+    while let Some(opt) = it.next() {
+        if matches!(opt.as_str(), "-D" | "-U" | "-I" | "-L" | "-l" | "-include") {
+            cmd.arg(opt);
+            if let Some(val) = it.next() {
+                cmd.arg(val);
+            }
+        } else if opt.starts_with("-l")
+            || opt.starts_with("-L")
             || opt.starts_with("-D")
             || opt.starts_with("-U")
             || opt.starts_with("-I")
-            || opt == "-pthread"
+            || opt.starts_with("-fstrict-flex-arrays")
+            || matches!(
+                opt.as_str(),
+                "-pthread"
+                    | "-fpermissive"
+                    | "-fgnu89-inline"
+                    | "-funsigned-char"
+                    | "-fsigned-char"
+                    | "-fno-unsigned-char"
+                    | "-fno-signed-char"
+                    | "-fshort-wchar"
+                    | "-fwrapv"
+                    | "-fcommon"
+                    | "-fno-common"
+                    | "-fmath-errno"
+                    | "-fno-math-errno"
+                    | "-frounding-math"
+                    | "-fno-trapping-math"
+            )
         {
             cmd.arg(opt);
         }
@@ -1640,7 +1683,7 @@ mod tests {
                 "extern int missing_sym(void); int main(void) { return missing_sym(); }\n",
                 &[]
             ),
-            Outcome::LinkFailed(_) | Outcome::Rejected(_)
+            Outcome::LinkFailed(_)
         ));
     }
 

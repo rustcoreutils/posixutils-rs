@@ -48,22 +48,68 @@ pub struct EmittedDiag {
 }
 
 /// Parse all `/* error[±N]: "..." */` and `/* warning[±N]: "..." */`
-/// annotations in `src`.
+/// annotations in `src`, skipping `/*` sequences inside string/char literals.
 pub fn parse_expected_diags(src: &str) -> Vec<ExpectedDiag> {
     let mut out = Vec::new();
     for (idx, line_text) in src.lines().enumerate() {
         let line_no = idx + 1;
-        let mut rest = line_text;
-        while let Some(open) = rest.find("/*") {
-            let after_open = &rest[open + 2..];
-            let Some(close) = after_open.find("*/") else {
-                break;
-            };
-            let body = after_open[..close].trim();
-            rest = &after_open[close + 2..];
-            if let Some(exp) = parse_annotation(body, line_no) {
-                out.push(exp);
+        let bytes = line_text.as_bytes();
+        let mut i = 0;
+        let mut in_quote: Option<u8> = None;
+        while i < bytes.len() {
+            if let Some(q) = in_quote {
+                if bytes[i] == b'\\' {
+                    i += 2;
+                    continue;
+                }
+                if bytes[i] == q {
+                    in_quote = None;
+                }
+                i += 1;
+                continue;
             }
+            if bytes[i] == b'"' || bytes[i] == b'\'' {
+                in_quote = Some(bytes[i]);
+                i += 1;
+                continue;
+            }
+            if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'/' {
+                break;
+            }
+            if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+                if let Some(rel_close) = line_text[i + 2..].find("*/") {
+                    let body = line_text[i + 2..i + 2 + rel_close].trim();
+                    if let Some(exp) = parse_annotation(body, line_no) {
+                        out.push(exp);
+                    }
+                    i = i + 2 + rel_close + 2;
+                    continue;
+                } else {
+                    break;
+                }
+            }
+            i += 1;
+        }
+    }
+    out
+}
+
+fn unescape_needle(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            match chars.next() {
+                Some('"') => out.push('"'),
+                Some('\\') => out.push('\\'),
+                Some(other) => {
+                    out.push('\\');
+                    out.push(other);
+                }
+                None => out.push('\\'),
+            }
+        } else {
+            out.push(c);
         }
     }
     out
@@ -88,13 +134,16 @@ fn parse_annotation(body: &str, line_no: usize) -> Option<ExpectedDiag> {
     };
 
     let quoted = after_off.trim();
-    let needle = quoted.strip_prefix('"')?.strip_suffix('"')?.to_string();
-    let target_line = usize::try_from(line_no as isize + offset)
-        .unwrap_or_else(|_| panic!("annotation line offset out of range at line {line_no}"));
+    let raw_needle = quoted.strip_prefix('"')?.strip_suffix('"')?;
+    let target = line_no as isize + offset;
+    assert!(
+        target >= 1,
+        "annotation line offset out of range (line {line_no} + {offset} = {target})"
+    );
     Some(ExpectedDiag {
-        line: target_line,
+        line: target as usize,
         kind,
-        needle,
+        needle: unescape_needle(raw_needle),
     })
 }
 

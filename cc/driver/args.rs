@@ -814,20 +814,17 @@ fn parse_tls_model(s: &str) -> Result<target::TlsModel, String> {
 
 /// The model a `-ftls-model=` option names, as the value of
 /// `--c17-tls-model`. A name gcc does not know is an error, in its words.
-fn tls_model_name(model: &str) -> &str {
+fn tls_model_name(model: &str) -> Result<&str, String> {
     if model.is_empty() {
-        eprintln!("c17: error: missing argument to '-ftls-model='");
-        std::process::exit(1);
+        return Err("error: missing argument to '-ftls-model='".to_string());
     }
     if target::TlsModel::from_name(model).is_none() {
-        eprintln!("c17: error: unknown TLS model '{model}'");
-        eprintln!(
-            "c17: note: valid arguments to '-ftls-model=' are: {}",
+        return Err(format!(
+            "error: unknown TLS model '{model}'\nc17: note: valid arguments to '-ftls-model=' are: {}",
             target::TlsModel::NAMES
-        );
-        std::process::exit(1);
+        ));
     }
-    model
+    Ok(model)
 }
 
 /// The value of the internal `--c17-prefix-map` option: a prefix-map
@@ -1331,7 +1328,7 @@ pub fn preprocess_args_from(raw_args: Vec<String>) -> Result<Vec<String>, String
             result.push(format!("--c17-pic={arg}"));
             i += 1;
         } else if let Some(model) = arg.strip_prefix("-ftls-model=") {
-            result.push(format!("--c17-tls-model={}", tls_model_name(model)));
+            result.push(format!("--c17-tls-model={}", tls_model_name(model)?));
             i += 1;
         } else if let Some(func) = arg.strip_prefix("-fno-builtin-") {
             // -fno-builtin-FUNC → --c17-fno-builtin-func FUNC

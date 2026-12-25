@@ -175,6 +175,38 @@ int callee(v2qi a0, v2qi a1, v2qi a2, v2qi a3, v2qi a4, v2qi a5, v2qi a6, v2qi a
     }
 }
 
+/// Darwin arm64 `va_arg(ap, v4si)` must load a full 128-bit Q register
+/// (`ldr q...` + `mov v...16b, v...16b`), not truncate to 64-bit `ldr d...` /
+/// `fmov d...` just because Darwin's `long double` is 64-bit `Binary64`.
+#[test]
+fn vector_abi_darwin_va_arg_loads_full_128_bit_vector() {
+    let src = r#"
+#include <stdarg.h>
+typedef int v4si __attribute__((vector_size(16)));
+v4si take_v4si(int n, ...) {
+    va_list ap;
+    va_start(ap, n);
+    v4si v = va_arg(ap, v4si);
+    va_end(ap);
+    return v;
+}
+"#;
+    let asm = asm_for("vec_darwin_va_arg", AARCH64_DARWIN, src);
+    let body = body_of(&asm, "take_v4si");
+    assert!(
+        body.contains("ldr q16, [x9]"),
+        "expected 128-bit Q-register load for Darwin va_arg(v4si):\n{body}"
+    );
+    assert!(
+        body.contains(".16b, v16.16b"),
+        "expected 128-bit vector register move for Darwin va_arg(v4si):\n{body}"
+    );
+    assert!(
+        !body.contains("ldr d16, [x9]"),
+        "Darwin va_arg(v4si) truncated 128-bit vector load to 64-bit d16:\n{body}"
+    );
+}
+
 /// Whether `asm` names V0 at any width: `v0`, `d0`, `s0`, `h0` or `b0`.
 fn mentions_v0(asm: &str) -> bool {
     asm.split(|c: char| !c.is_ascii_alphanumeric())

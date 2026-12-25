@@ -138,16 +138,24 @@ impl FpFormat {
     /// The floating-point format of a value of `width`, for a given target.
     ///
     /// The target is required because 128 bits is ambiguous on its own: it is
-    /// x87 extended on x86-64 and IEEE binary128 on aarch64.
+    /// x87 extended on x86-64 and IEEE binary128 (Q register) on aarch64.
+    /// Do NOT substitute `target.data_model().longdouble_format` here: on
+    /// Darwin aarch64 `long double` is 64-bit `Binary64` (already handled by
+    /// the `33..=64` arm), while a 128-bit value (`__float128` / 16-byte
+    /// vector carrier) still requires a full 128-bit `Binary128` Q-register
+    /// load/store/move.
     ///
     /// Clamped like [`OperandSize::from_bits`]: every width past 64 bits is
-    /// the target's `long double` format.
+    /// the architecture's wide FP/vector format.
     pub fn from_bits(width: Bits, target: &Target) -> Self {
         match width.get() {
             0..=16 => FpFormat::Binary16,
             17..=32 => FpFormat::Binary32,
             33..=64 => FpFormat::Binary64,
-            _ => target.data_model().longdouble_format,
+            _ => match target.arch {
+                crate::target::Arch::Aarch64 => FpFormat::Binary128,
+                crate::target::Arch::X86_64 => FpFormat::X87Extended,
+            },
         }
     }
 
@@ -2191,17 +2199,19 @@ mod tests {
         use crate::target::Os;
         let x86 = Target::new(Arch::X86_64, Os::Linux);
         let arm = Target::new(Arch::Aarch64, Os::Linux);
+        let arm_macos = Target::new(Arch::Aarch64, Os::MacOS);
 
         // The narrow sizes are target-independent.
-        for t in [&x86, &arm] {
+        for t in [&x86, &arm, &arm_macos] {
             assert_eq!(FpFormat::from_bits(Bits::new(16), t), FpFormat::Binary16);
             assert_eq!(FpFormat::from_bits(Bits::new(32), t), FpFormat::Binary32);
             assert_eq!(FpFormat::from_bits(Bits::new(64), t), FpFormat::Binary64);
         }
 
         // 128 bits is the whole reason from_bits needs a target: it is x87
-        // extended on x86-64 and IEEE binary128 on aarch64, and answering
-        // Extended for both is what sent quad loads down the x87 path.
+        // extended on x86-64 and IEEE binary128 on aarch64 (including Darwin,
+        // where `long double` is 64 bits but 128-bit vectors / Q-register
+        // values are still full 128-bit Binary128).
         assert_eq!(
             FpFormat::from_bits(Bits::new(80), &x86),
             FpFormat::X87Extended
@@ -2212,6 +2222,10 @@ mod tests {
         );
         assert_eq!(
             FpFormat::from_bits(Bits::new(128), &arm),
+            FpFormat::Binary128
+        );
+        assert_eq!(
+            FpFormat::from_bits(Bits::new(128), &arm_macos),
             FpFormat::Binary128
         );
         // Wider still is the wide format too: a complex value's whole width.

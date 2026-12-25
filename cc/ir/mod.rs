@@ -3432,8 +3432,8 @@ pub struct ImplicitParamCopy {
     /// Deciding by size stored the pointer into the local and the inlined body
     /// read it as a pair of floats.
     ///
-    /// Recorded here because only the linearizer can answer it: the inliner
-    /// has no `TypeTable` to ask.
+    /// Recorded here at linearization time so the inliner knows directly
+    /// whether the ABI delivered this parameter by address or by value.
     pub arg_is_address: bool,
 }
 

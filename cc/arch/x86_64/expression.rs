@@ -312,7 +312,7 @@ impl X86_64CodeGen {
     /// leaving CPU flags set and returning its `CondCode`. Used both by
     /// [`Self::emit_compare`] and by fused compare+`Cbr` lowering (ISEL-6).
     ///
-    /// Uses `scratch_a` and `scratch_b` (only scratch registers when fused) so
+    /// Uses `work_reg` and `scratch` (only scratch registers when fused) so
     /// no allocatable register is overwritten.
     pub(super) fn emit_compare_flags(
         &mut self,

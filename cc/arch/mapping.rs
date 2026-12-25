@@ -105,6 +105,23 @@ fn collect_pseudo_types(func: &Function, types: &TypeTable) -> HashMap<PseudoId,
                     map.insert(t, (typ, insn.size));
                 }
             }
+            if insn.op == Opcode::Asm {
+                if let Some(asm) = insn.extra().asm_data.as_deref() {
+                    for out in &asm.outputs {
+                        if out.is_memory() {
+                            continue;
+                        }
+                        let typ = match out.size.get() {
+                            1..=8 => types.uchar_id,
+                            9..=16 => types.ushort_id,
+                            17..=32 => types.uint_id,
+                            33..=64 => types.ulong_id,
+                            _ => types.uint128_id,
+                        };
+                        map.entry(out.pseudo).or_insert((typ, out.size));
+                    }
+                }
+            }
         }
     }
     map

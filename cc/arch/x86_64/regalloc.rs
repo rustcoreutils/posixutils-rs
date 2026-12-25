@@ -362,11 +362,10 @@ fn insn_clobbers_r10_r11(insn: &Instruction) -> bool {
         | Opcode::Fence
         | Opcode::VaEnd
         | Opcode::Entry => false,
-        Opcode::Asm => insn
-            .extra()
-            .asm_data
-            .as_deref()
-            .is_some_and(|asm| super::inline_asm::x87_operands(asm).next().is_some()),
+        Opcode::Asm => insn.extra().asm_data.as_deref().is_some_and(|asm| {
+            super::inline_asm::x87_operands(asm).next().is_some()
+                || super::inline_asm::sse_operands(asm).next().is_some()
+        }),
         _ => true,
     }
 }

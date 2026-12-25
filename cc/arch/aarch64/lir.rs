@@ -1290,7 +1290,7 @@ impl Aarch64Inst {
                 size,
                 src: GpOperand::Imm(v),
                 ..
-            } => EncodedLen::Exact(4 * Self::mov_imm_insn_count(size.bits(), *v as u64)),
+            } => EncodedLen::Exact(4 * Self::mov_imm_insn_count(size.bits().max(32), *v as u64)),
             // Every other typed AArch64 instruction is a single 4-byte word.
             Aarch64Inst::Mov { .. }
             | Aarch64Inst::Ldr { .. }
@@ -2292,7 +2292,7 @@ impl Aarch64Inst {
     /// Shared by [`Self::mov_imm_insn_count`] and [`Self::emit_mov_imm`] so
     /// branch relaxation sizing and assembly emission cannot diverge.
     fn plan_mov_imm(sz: u32, v: u64) -> MovImmPlan {
-        let is32 = sz == 32;
+        let is32 = sz <= 32;
         let masked = if is32 { v as u32 as u64 } else { v };
         if masked == 0 {
             return MovImmPlan::Zero;
@@ -2375,7 +2375,7 @@ impl Aarch64Inst {
                 let _ = writeln!(out, "    movn {reg}, #{imm}, lsl #{shift}");
             }
             MovImmPlan::Bitmask(imm) => {
-                let zero_reg = if sz == 32 { "wzr" } else { "xzr" };
+                let zero_reg = if sz <= 32 { "wzr" } else { "xzr" };
                 let _ = writeln!(out, "    orr {reg}, {zero_reg}, #{imm:#x}");
             }
             MovImmPlan::Chain {
@@ -2926,6 +2926,26 @@ mod tests {
                 insn.encoded_len(&target),
                 crate::arch::lir::EncodedLen::Exact(4)
             );
+        }
+
+        // Narrow `B8`/`B16` immediate moves clamp to 32-bit registers in `emit_mov`,
+        // so `encoded_len` must agree with the emitted instruction count.
+        for size in [OperandSize::B8, OperandSize::B16] {
+            for imm in [0x1234_5678_9abc_def0u64 as i64, -1i64, 0x00ff_00ff] {
+                let mut s = String::new();
+                let insn = Aarch64Inst::Mov {
+                    size,
+                    src: GpOperand::Imm(imm),
+                    dst: Reg::X0,
+                };
+                insn.emit(&target, &mut s);
+                let emitted_insns = s.lines().filter(|l| !l.trim().is_empty()).count() as u32;
+                assert_eq!(
+                    insn.encoded_len(&target),
+                    crate::arch::lir::EncodedLen::Exact(4 * emitted_insns),
+                    "{size:?} imm={imm:#x} emitted:\n{s}"
+                );
+            }
         }
     }
 

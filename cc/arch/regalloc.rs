@@ -1390,16 +1390,18 @@ impl LocalRegions {
 
         for (b, block) in func.blocks.iter().enumerate() {
             // Only pairs newly introduced at block entry need updating:
-            // for a block with a parent `p0`, every pair in `live_out[p0]` is
-            // already recorded when `p0` is processed, so only bits in
-            // `live_in[b] \ live_out[p0]` can form a new pair at this join.
+            // restrict `ref_parent` to strictly earlier blocks (`p < b`) so
+            // strong induction on `0..n` guarantees every pair in
+            // `live_out[p0]` was already recorded before block `b` is visited,
+            // even on backward-goto cycles and irreducible loops.
             let ref_parent = if Some(b) == entry {
                 None
             } else {
                 block
                     .parents
                     .iter()
-                    .find_map(|pid| bb_id_to_idx.get(pid).copied())
+                    .filter_map(|pid| bb_id_to_idx.get(pid).copied())
+                    .find(|&p| p < b)
             };
             let entry_new = match ref_parent {
                 Some(p0) => {

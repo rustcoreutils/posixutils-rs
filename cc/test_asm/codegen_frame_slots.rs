@@ -107,3 +107,53 @@ void varied(void) {
         );
     }
 }
+
+/// Cyclic CFGs where a block's first predecessor is a back-edge (backward
+/// `goto` loops and irreducible two-entry cycles) must still record exact
+/// local interference so live-together locals never share a stack slot.
+#[test]
+fn cyclic_goto_and_irreducible_locals_do_not_alias() {
+    let src = "\
+void use(int *);
+void backedge_loop(int c) {
+    int a[4], b[4];
+    if (c) goto start;
+    return;
+L:
+    if (c == 2) return;
+    use(b);
+    goto L;
+start:
+    use(a);
+    goto L;
+}
+void irreducible(int c) {
+    int a[4], b[4];
+    if (c) goto B;
+A:
+    use(a);
+    if (c == 1) return;
+    goto B;
+B:
+    use(b);
+    if (c == 2) return;
+    goto A;
+}
+";
+    for triple in [X86_64_LINUX, AARCH64_LINUX] {
+        for opt in ["-O0", "-O2"] {
+            let used = stack_use("cyclic_locals", triple, src, &[opt]);
+            // Both `a` and `b` are 16 bytes and simultaneously live in the cycle.
+            assert!(
+                used["backedge_loop"] >= 32,
+                "{triple} {opt}: backedge_loop frame too small ({})",
+                used["backedge_loop"]
+            );
+            assert!(
+                used["irreducible"] >= 32,
+                "{triple} {opt}: irreducible frame too small ({})",
+                used["irreducible"]
+            );
+        }
+    }
+}

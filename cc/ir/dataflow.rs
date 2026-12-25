@@ -79,8 +79,11 @@ pub(crate) struct Sparse<V> {
     /// an updated edge fact).
     site_worklist: VecDeque<Site>,
     ssa_worklist: VecDeque<PseudoId>,
-    /// Instruction sites that read each pseudo.
-    uses: HashMap<PseudoId, Vec<Site>>,
+    /// Instruction sites that read each pseudo, indexed by `PseudoId.0`.
+    uses: Vec<Vec<Site>>,
+    /// Dedup set for `uses` so `watch` is O(1) even when one pseudo is
+    /// watched by thousands of branches.
+    use_set: HashSet<(PseudoId, Site)>,
     /// Pseudos that must never be folded whatever the lattice says.
     unfoldable: HashSet<PseudoId>,
     steps: usize,
@@ -90,21 +93,23 @@ impl<V: Lattice> Sparse<V> {
     /// Index `func`'s readers and seed every pseudo. A constant's seed is the
     /// analysis's to choose: `constant` maps its raw bits to a lattice value.
     pub(crate) fn new(func: &Function, constant: impl Fn(i128) -> V) -> Self {
+        let cap = func.next_pseudo as usize + 1;
         let mut s = Sparse {
-            vals: vec![V::TOP; func.next_pseudo as usize + 1],
+            vals: vec![V::TOP; cap],
             executable_block: HashSet::new(),
             executable_edge: HashSet::new(),
             cfg_worklist: VecDeque::new(),
             site_worklist: VecDeque::new(),
             ssa_worklist: VecDeque::new(),
-            uses: HashMap::new(),
+            uses: vec![Vec::new(); cap],
+            use_set: HashSet::new(),
             unfoldable: HashSet::new(),
             steps: 0,
         };
         for (b, bb) in func.blocks.iter().enumerate() {
             for (i, insn) in bb.insns.iter().enumerate() {
                 for u in insn.uses() {
-                    s.uses.entry(u).or_default().push((b, i));
+                    s.watch(u, (b, i));
                 }
             }
         }
@@ -154,9 +159,12 @@ impl<V: Lattice> Sparse<V> {
 
     /// Re-evaluate `site` whenever `id` moves.
     pub(crate) fn watch(&mut self, id: PseudoId, site: Site) {
-        let sites = self.uses.entry(id).or_default();
-        if !sites.contains(&site) {
-            sites.push(site);
+        if self.use_set.insert((id, site)) {
+            let idx = id.0 as usize;
+            if idx >= self.uses.len() {
+                self.uses.resize_with(idx + 1, Vec::new);
+            }
+            self.uses[idx].push(site);
         }
     }
 
@@ -169,7 +177,7 @@ impl<V: Lattice> Sparse<V> {
         func: &Function,
         mut in_scope: impl FnMut(BasicBlockId) -> bool,
     ) {
-        if let Some(sites) = self.uses.get(&id) {
+        if let Some(sites) = self.uses.get(id.0 as usize) {
             for &site in sites {
                 let b = func.blocks[site.0].id;
                 if self.executable_block.contains(&b) && in_scope(b) {
@@ -181,7 +189,7 @@ impl<V: Lattice> Sparse<V> {
 
     #[cfg(test)]
     pub(crate) fn readers(&self, id: PseudoId) -> &[Site] {
-        self.uses.get(&id).map_or(&[], Vec::as_slice)
+        self.uses.get(id.0 as usize).map_or(&[], Vec::as_slice)
     }
 }
 
@@ -284,7 +292,12 @@ pub(crate) trait SparseAnalysis {
                 continue;
             }
             if let Some(id) = self.core_mut().ssa_worklist.pop_front() {
-                let sites = self.core().uses.get(&id).cloned().unwrap_or_default();
+                let sites = self
+                    .core()
+                    .uses
+                    .get(id.0 as usize)
+                    .cloned()
+                    .unwrap_or_default();
                 for site in sites {
                     if self.core().is_executable(func.blocks[site.0].id) {
                         self.eval_site(func, site);
@@ -588,5 +601,20 @@ mod tests {
         assert_eq!(core.get(PseudoId(2)), Flat::Bottom);
         assert_eq!(core.get(PseudoId(3)), Flat::Top);
         assert_eq!(core.get(PseudoId(99)), Flat::Bottom, "out of range");
+    }
+
+    /// Watching one variable across thousands of sites must deduplicate in
+    /// O(1) per call rather than scanning the reader list linearly.
+    #[test]
+    fn sparse_watch_dedups_in_constant_time() {
+        let func = branch_on(Pseudo::reg(PseudoId(1), 1));
+        let mut core = Sparse::new(&func, Flat::Const);
+        // (0, 0) is already watched by `Cbr` in `branch_on`.
+        let n = 20_000usize;
+        for i in 0..n {
+            core.watch(PseudoId(1), (0, i));
+            core.watch(PseudoId(1), (0, i)); // duplicate
+        }
+        assert_eq!(core.readers(PseudoId(1)).len(), n);
     }
 }

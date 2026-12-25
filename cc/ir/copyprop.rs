@@ -76,20 +76,13 @@ pub fn run(func: &mut Function, types: &TypeTable) -> bool {
             if matches!(insn.op, Opcode::Asm | Opcode::Phi | Opcode::Nop) {
                 continue;
             }
-            for s in &mut insn.src {
+            insn.for_each_use_mut(|s| {
                 let r = resolve(*s);
                 if r != *s {
                     *s = r;
                     changed = true;
                 }
-            }
-            if let Some(t) = insn.extra().indirect_target {
-                let r = resolve(t);
-                if r != t {
-                    insn.extra_mut().indirect_target = Some(r);
-                    changed = true;
-                }
-            }
+            });
         }
     }
     changed

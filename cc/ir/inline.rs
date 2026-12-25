@@ -1963,7 +1963,7 @@ fn remove_dead_functions(module: &mut Module, only_inline: bool) {
         let live = live_functions(module, is_root);
         let before = (module.functions.len(), module.globals.len());
         let mut dead_labels = HashSet::new();
-        module.functions.retain(|f| {
+        module.retain_functions(|f| {
             let keep = live.contains(&f.name);
             if !keep {
                 if f.saves_label_in_static {
@@ -1990,7 +1990,7 @@ fn remove_unreferenced_orphans(module: &mut Module, orphans: &mut HashSet<String
     loop {
         let referenced = module.referenced_symbols(orphans);
         let before = module.globals.len();
-        module.globals.retain(|g| {
+        module.retain_globals(|g| {
             !orphans.contains(&g.name) || g.symbol_attrs.used || referenced.contains(&g.name)
         });
         if module.globals.len() == before {
@@ -2013,7 +2013,7 @@ fn remove_unreferenced_orphans(module: &mut Module, orphans: &mut HashSet<String
 fn remove_tables_of_dead_labels(module: &mut Module, mut dead: HashSet<String>) {
     while !dead.is_empty() {
         let mut removed = HashSet::new();
-        module.globals.retain(|g| {
+        module.retain_globals(|g| {
             let mut names_dead = false;
             g.init
                 .for_each_symbol(&mut |sym| names_dead |= dead.contains(sym));

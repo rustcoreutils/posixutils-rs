@@ -694,7 +694,7 @@ mod tests {
             Instruction::phi_source(PseudoId(1), PseudoId(0), types.int_id, Bits::new(32));
         phisrc.phi_list = vec![(BasicBlockId(1), PseudoId(2))];
 
-        let uses = phisrc.uses();
+        let uses: Vec<_> = phisrc.uses().collect();
 
         // Should contain src (%0) but NOT the back-pointer pseudo (%2)
         assert!(uses.contains(&PseudoId(0)), "src should be a use");
@@ -712,7 +712,7 @@ mod tests {
         let mut phi = Instruction::phi(PseudoId(2), types.int_id, Bits::new(32));
         phi.phi_list = vec![(BasicBlockId(0), PseudoId(1))];
 
-        let uses = phi.uses();
+        let uses: Vec<_> = phi.uses().collect();
 
         // Phi should report %1 as a use
         assert!(
@@ -736,7 +736,7 @@ mod tests {
             Bits::new(32),
         );
 
-        let uses = call_insn.uses();
+        let uses: Vec<_> = call_insn.uses().collect();
 
         // Verify indirect_target is in the uses list
         assert!(

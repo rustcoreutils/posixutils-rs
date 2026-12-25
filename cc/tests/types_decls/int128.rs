@@ -1668,3 +1668,123 @@ int main(void) {
 "#;
     compile_and_run_everywhere("cg_int128_call_narrow_args", code);
 }
+
+/// 128-bit and aggregate loads, stores, and zero-initializations through a
+/// pointer parameter that arrives on the stack (`Loc::IncomingArg`), plus
+/// storing from a stacked by-value aggregate parameter (`value` in
+/// `Loc::IncomingArg`).
+///
+/// On x86-64 (`>6` GP args) and AArch64 (`>8` GP args), a pointer parameter
+/// past the GP register window lives in `Loc::IncomingArg`. `emit_struct_store`
+/// and `emit_struct_zero` lacked `Loc::IncomingArg` arms (silently dropping
+/// stores via `_ => return` or zeroing the caller's stack slot instead of
+/// dereferencing on AArch64), and x86-64's 128-bit `emit_load` treated a
+/// stacked pointer parameter as storage instead of dereferencing it.
+#[test]
+fn codegen_int128_and_struct_access_through_stacked_pointer_param() {
+    let code = r#"
+typedef unsigned __int128 u128;
+
+struct S128Wrap {
+    unsigned long pad;
+    u128 val;
+};
+
+struct S24 {
+    long a;
+    long b;
+    long c;
+};
+
+/* 3 x u128 (6 GP regs on x86-64) + stacked u128* (7th GP arg on x86-64). */
+__attribute__((noinline))
+static u128 store_u128_x64_stacked(u128 x, u128 y, u128 z, u128 *out) {
+    u128 sum = x + y;
+    *out = sum;
+    return sum + z;
+}
+
+/* 4 x u128 (8 GP regs on AArch64) + stacked pointers (9th+ GP arg on both
+ * x86-64 and AArch64). */
+__attribute__((noinline))
+static u128 store_and_load_u128_stacked(
+    u128 a, u128 b, u128 c, u128 d,
+    u128 *out_val, u128 *out_zero, u128 *out_const, const u128 *in_ptr)
+{
+    u128 acc = (a ^ b) + (c ^ d);
+    *out_val = acc;
+    *out_zero = 0;
+    *out_const = ((u128)0x1122334455667788ull << 64) | 0x99aabbccddeeff00ull;
+    return *in_ptr + acc;
+}
+
+/* Member-offset u128 store/zero/load through stacked struct pointers. */
+__attribute__((noinline))
+static u128 wrap_u128_stacked(
+    u128 a, u128 b, u128 c, u128 d,
+    struct S128Wrap *dst, struct S128Wrap *zst, const struct S128Wrap *src)
+{
+    dst->val = a + b + c + d;
+    zst->val = 0;
+    return src->val;
+}
+
+/* >16-byte struct store, zero, and copy from stacked by-value struct param
+ * through stacked pointer parameters. */
+__attribute__((noinline))
+static void struct24_stacked(
+    long p1, long p2, long p3, long p4,
+    long p5, long p6, long p7, long p8,
+    struct S24 by_val, struct S24 *dst, struct S24 *zst)
+{
+    *dst = by_val;
+    *zst = (struct S24){0, 0, 0};
+    dst->a += p1 + p2 + p3 + p4 + p5 + p6 + p7 + p8;
+}
+
+int main(void) {
+    u128 x = ((u128)0x0102030405060708ull << 64) | 0x1112131415161718ull;
+    u128 y = ((u128)0x2122232425262728ull << 64) | 0x3132333435363738ull;
+    u128 z = ((u128)0x4142434445464748ull << 64) | 0x5152535455565758ull;
+    u128 w = ((u128)0x6162636465666768ull << 64) | 0x7172737475767778ull;
+
+    u128 out1 = ~(u128)0;
+    u128 r1 = store_u128_x64_stacked(x, y, z, &out1);
+    if (out1 != x + y) return 1;
+    if (r1 != x + y + z) return 2;
+
+    u128 out_val = 0;
+    u128 out_zero = ~(u128)0;
+    u128 out_const = 0;
+    u128 in_val = ((u128)0xdeadbeefcafebabeull << 64) | 0x0123456789abcdefull;
+    u128 r2 = store_and_load_u128_stacked(x, y, z, w, &out_val, &out_zero, &out_const, &in_val);
+    u128 expect_acc = (x ^ y) + (z ^ w);
+    u128 expect_const = ((u128)0x1122334455667788ull << 64) | 0x99aabbccddeeff00ull;
+    if (out_val != expect_acc) return 3;
+    if (out_zero != 0) return 4;
+    if (out_const != expect_const) return 5;
+    if (r2 != in_val + expect_acc) return 6;
+
+    struct S128Wrap dst_w = { 77, 0 };
+    struct S128Wrap zst_w = { 88, ~(u128)0 };
+    struct S128Wrap src_w = { 99, in_val };
+    u128 r3 = wrap_u128_stacked(x, y, z, w, &dst_w, &zst_w, &src_w);
+    if (dst_w.pad != 77 || dst_w.val != x + y + z + w) return 7;
+    if (zst_w.pad != 88 || zst_w.val != 0) return 8;
+    if (r3 != in_val) return 9;
+
+    struct S24 in_s = { 100, 200, 300 };
+    struct S24 out_s = { -1, -1, -1 };
+    struct S24 zero_s = { 11, 22, 33 };
+    struct24_stacked(1, 2, 3, 4, 5, 6, 7, 8, in_s, &out_s, &zero_s);
+    if (out_s.a != 136 || out_s.b != 200 || out_s.c != 300) return 10;
+    if (zero_s.a != 0 || zero_s.b != 0 || zero_s.c != 0) return 11;
+
+    return 0;
+}
+"#;
+    compile_and_run_everywhere("cg_int128_stacked_ptr_param", code);
+    if let Some(rc) = compile_and_run_aarch64("cg_int128_stacked_ptr_param_a64_o1", code, "-O1") {
+        assert_eq!(rc, 0, "aarch64 at -O1");
+    }
+}

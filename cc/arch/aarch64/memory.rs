@@ -517,6 +517,14 @@ impl Aarch64CodeGen {
                     }
                     ComputedAddr::Global(name) => {
                         self.emit_load_addr(&name, Reg::X16);
+                        if insn.offset != 0 {
+                            self.push_lir(Aarch64Inst::Add {
+                                size: OperandSize::B64,
+                                src1: Reg::X16,
+                                src2: GpOperand::Imm(insn.displacement()),
+                                dst: Reg::X16,
+                            });
+                        }
                         self.push_lir(Aarch64Inst::Ldp {
                             size: OperandSize::B64,
                             addr: MemAddr::Base(Reg::X16),
@@ -699,6 +707,85 @@ impl Aarch64CodeGen {
         }
     }
 
+    /// Load the effective destination address of an aggregate or 128-bit store
+    /// (`addr + insn.displacement()`) into `dst`.
+    ///
+    /// A `Sym` pseudo's stack/incoming slot IS the object itself, while any
+    /// non-`Sym` pseudo (spilled pointer, stacked pointer argument) holds a
+    /// pointer that must be loaded from its slot and optionally offset.
+    fn load_struct_addr_into(&mut self, insn: &Instruction, addr: PseudoId, dst: Reg) {
+        let addr_loc = self.get_location(addr);
+        match addr_loc {
+            ref loc @ (Loc::Stack(_) | Loc::IncomingArg(_)) => {
+                if self.pseudos.is_sym(addr) {
+                    let (base, base_off) = self.loc_addr_parts(loc).unwrap();
+                    let total_offset = base_off + insn.displacement();
+                    self.push_lir(Aarch64Inst::Add {
+                        size: OperandSize::B64,
+                        src1: base,
+                        src2: GpOperand::Imm(total_offset),
+                        dst,
+                    });
+                } else {
+                    self.push_lir(Aarch64Inst::Ldr {
+                        size: OperandSize::B64,
+                        addr: self.loc_mem(loc).unwrap(),
+                        dst,
+                    });
+                    if insn.offset != 0 {
+                        self.push_lir(Aarch64Inst::Add {
+                            size: OperandSize::B64,
+                            src1: dst,
+                            src2: GpOperand::Imm(insn.displacement()),
+                            dst,
+                        });
+                    }
+                }
+            }
+            Loc::Reg(r) => {
+                if insn.offset != 0 {
+                    self.push_lir(Aarch64Inst::Add {
+                        size: OperandSize::B64,
+                        src1: r,
+                        src2: GpOperand::Imm(insn.displacement()),
+                        dst,
+                    });
+                } else if r != dst {
+                    self.push_lir(Aarch64Inst::Mov {
+                        size: OperandSize::B64,
+                        src: GpOperand::Reg(r),
+                        dst,
+                    });
+                }
+            }
+            Loc::Global(ref name) => {
+                self.emit_load_addr(name, dst);
+                if insn.offset != 0 {
+                    self.push_lir(Aarch64Inst::Add {
+                        size: OperandSize::B64,
+                        src1: dst,
+                        src2: GpOperand::Imm(insn.displacement()),
+                        dst,
+                    });
+                }
+            }
+            Loc::Imm(_) => {
+                self.emit_move(addr, dst, Bits::new(64));
+                if insn.offset != 0 {
+                    self.push_lir(Aarch64Inst::Add {
+                        size: OperandSize::B64,
+                        src1: dst,
+                        src2: GpOperand::Imm(insn.displacement()),
+                        dst,
+                    });
+                }
+            }
+            other => {
+                panic!("ICE: load_struct_addr_into: unsupported address location {other:?}");
+            }
+        }
+    }
+
     /// Emit a struct copy (store of size > 64 bits)
     /// The value is a symbol or pointer containing the source struct data
     fn emit_struct_store(&mut self, insn: &Instruction, addr: PseudoId, value: PseudoId) {
@@ -712,9 +799,6 @@ impl Aarch64CodeGen {
             self.emit_struct_zero(insn, addr, size_bytes);
             return;
         }
-
-        // Get destination address
-        let addr_loc = self.get_location(addr);
 
         // Load source address into X16 (FP-relative for alloca safety). A
         // `Loc::Stack` / `Loc::IncomingArg` source holds the object's own
@@ -742,71 +826,13 @@ impl Aarch64CodeGen {
             Loc::Global(ref name) => {
                 self.emit_load_addr(name, Reg::X16);
             }
-            _ => return,
+            other => {
+                panic!("ICE: emit_struct_store: unsupported value location {other:?}");
+            }
         }
 
         // Load destination address into X17 (FP-relative for alloca safety)
-        match addr_loc {
-            Loc::Stack(offset) => {
-                // Distinguish symbol (local variable — use direct address) vs
-                // temp/spilled pointer (load the pointer value from the slot).
-                let is_symbol = self.pseudos.is_sym(addr);
-
-                if is_symbol {
-                    let (base, base_off) = self.loc_addr_parts(&addr_loc).unwrap();
-                    let total_offset = base_off + insn.displacement();
-                    self.push_lir(Aarch64Inst::Add {
-                        size: OperandSize::B64,
-                        src1: base,
-                        src2: GpOperand::Imm(total_offset),
-                        dst: Reg::X17,
-                    });
-                } else {
-                    // Spilled pointer — load the pointer value, then add offset
-                    self.push_lir(Aarch64Inst::Ldr {
-                        size: OperandSize::B64,
-                        addr: self.stack_mem(offset),
-                        dst: Reg::X17,
-                    });
-                    if insn.offset != 0 {
-                        self.push_lir(Aarch64Inst::Add {
-                            size: OperandSize::B64,
-                            src1: Reg::X17,
-                            src2: GpOperand::Imm(insn.displacement()),
-                            dst: Reg::X17,
-                        });
-                    }
-                }
-            }
-            Loc::Reg(r) => {
-                if insn.offset != 0 {
-                    self.push_lir(Aarch64Inst::Add {
-                        size: OperandSize::B64,
-                        src1: r,
-                        src2: GpOperand::Imm(insn.displacement()),
-                        dst: Reg::X17,
-                    });
-                } else if r != Reg::X17 {
-                    self.push_lir(Aarch64Inst::Mov {
-                        size: OperandSize::B64,
-                        src: GpOperand::Reg(r),
-                        dst: Reg::X17,
-                    });
-                }
-            }
-            Loc::Global(ref name) => {
-                self.emit_load_addr(name, Reg::X17);
-                if insn.offset != 0 {
-                    self.push_lir(Aarch64Inst::Add {
-                        size: OperandSize::B64,
-                        src1: Reg::X17,
-                        src2: GpOperand::Imm(insn.displacement()),
-                        dst: Reg::X17,
-                    });
-                }
-            }
-            _ => return,
-        }
+        self.load_struct_addr_into(insn, addr, Reg::X17);
 
         // Copy exact power-of-two chunks using X9 as temp so odd-sized
         // aggregates never read or write past their end.
@@ -833,64 +859,8 @@ impl Aarch64CodeGen {
 
     /// Emit code to zero a struct (for struct = {0} initialization)
     fn emit_struct_zero(&mut self, insn: &Instruction, addr: PseudoId, size_bytes: ByteSize) {
-        let addr_loc = self.get_location(addr);
-
         // Load destination address into X17
-        match addr_loc {
-            Loc::Stack(offset) if !self.pseudos.is_sym(addr) => {
-                self.push_lir(Aarch64Inst::Ldr {
-                    size: OperandSize::B64,
-                    addr: self.stack_mem(offset),
-                    dst: Reg::X17,
-                });
-                if insn.offset != 0 {
-                    self.push_lir(Aarch64Inst::Add {
-                        size: OperandSize::B64,
-                        src1: Reg::X17,
-                        src2: GpOperand::Imm(insn.displacement()),
-                        dst: Reg::X17,
-                    });
-                }
-            }
-            ref loc @ (Loc::Stack(_) | Loc::IncomingArg(_)) => {
-                let (base, base_off) = self.loc_addr_parts(loc).unwrap();
-                let total_offset = base_off + insn.displacement();
-                self.push_lir(Aarch64Inst::Add {
-                    size: OperandSize::B64,
-                    src1: base,
-                    src2: GpOperand::Imm(total_offset),
-                    dst: Reg::X17,
-                });
-            }
-            Loc::Reg(r) => {
-                if insn.offset != 0 {
-                    self.push_lir(Aarch64Inst::Add {
-                        size: OperandSize::B64,
-                        src1: r,
-                        src2: GpOperand::Imm(insn.displacement()),
-                        dst: Reg::X17,
-                    });
-                } else if r != Reg::X17 {
-                    self.push_lir(Aarch64Inst::Mov {
-                        size: OperandSize::B64,
-                        src: GpOperand::Reg(r),
-                        dst: Reg::X17,
-                    });
-                }
-            }
-            Loc::Global(ref name) => {
-                self.emit_load_addr(name, Reg::X17);
-                if insn.offset != 0 {
-                    self.push_lir(Aarch64Inst::Add {
-                        size: OperandSize::B64,
-                        src1: Reg::X17,
-                        src2: GpOperand::Imm(insn.displacement()),
-                        dst: Reg::X17,
-                    });
-                }
-            }
-            _ => return,
-        }
+        self.load_struct_addr_into(insn, addr, Reg::X17);
 
         // Store exact zero chunks using XZR so odd-sized aggregates never overwrite neighbors
         for (byte_offset, chunk) in crate::ir::memexpand::block_chunks(size_bytes) {
@@ -923,6 +893,14 @@ impl Aarch64CodeGen {
             }
             ComputedAddr::Global(name) => {
                 self.emit_load_addr(&name, Reg::X16);
+                if insn.offset != 0 {
+                    self.push_lir(Aarch64Inst::Add {
+                        size: OperandSize::B64,
+                        src1: Reg::X16,
+                        src2: GpOperand::Imm(insn.displacement()),
+                        dst: Reg::X16,
+                    });
+                }
                 self.push_lir(Aarch64Inst::Stp {
                     size: OperandSize::B64,
                     src1: Reg::X9,

@@ -81,6 +81,8 @@ pub const DW_ATE_SIGNED: u64 = 0x05;
 pub const DW_ATE_SIGNED_CHAR: u64 = 0x06;
 pub const DW_ATE_UNSIGNED: u64 = 0x07;
 pub const DW_ATE_UNSIGNED_CHAR: u64 = 0x08;
+/// GNU `DW_ATE_GNU_complex_int` (`DW_ATE_lo_user`) for `_Complex int` etc.
+pub const DW_ATE_LO_USER: u64 = 0x80;
 
 /// `DW_OP_addr` -- a target address, the operand that follows.
 pub const DW_OP_ADDR: i64 = 0x03;
@@ -119,6 +121,8 @@ const ABBREV_STRUCT_WITH_MEMBERS: u64 = 25;
 const ABBREV_UNION_WITH_MEMBERS: u64 = 26;
 const ABBREV_MEMBER: u64 = 27;
 const ABBREV_UNION_MEMBER: u64 = 28;
+const ABBREV_ANON_MEMBER: u64 = 29;
+const ABBREV_ANON_UNION_MEMBER: u64 = 30;
 
 /// A qualifier's modifier DIE: the qualifier, its tag, and its two shapes --
 /// over a type DIE, and over `void`, which has none to name.
@@ -505,6 +509,23 @@ pub fn generate_abbrev_table<I: LirInst + EmitAsm>(base: &mut CodeGenBase<I>) {
         DW_CHILDREN_NO,
         &[(DW_AT_NAME, DW_FORM_STRING), (DW_AT_TYPE, DW_FORM_REF4)],
     );
+    abbrev(
+        base,
+        ABBREV_ANON_MEMBER,
+        DW_TAG_MEMBER,
+        DW_CHILDREN_NO,
+        &[
+            (DW_AT_TYPE, DW_FORM_REF4),
+            (DW_AT_DATA_MEMBER_LOCATION, DW_FORM_BLOCK1),
+        ],
+    );
+    abbrev(
+        base,
+        ABBREV_ANON_UNION_MEMBER,
+        DW_TAG_MEMBER,
+        DW_CHILDREN_NO,
+        &[(DW_AT_TYPE, DW_FORM_REF4)],
+    );
 
     // A zero code ends the table.
     base.push_directive(Directive::Uleb128(0));
@@ -553,14 +574,14 @@ impl TypeDies {
             by_type: HashMap::new(),
         };
         for g in globals.iter().filter(|g| g.decl_pos.is_some()) {
-            this.add(g.typ, types, 0);
+            this.add(g.typ, types);
         }
         for f in fns {
             if let Some(t) = f.ret_typ {
-                this.add(t, types, 0);
+                this.add(t, types);
             }
             for v in &f.vars {
-                this.add(v.typ, types, 0);
+                this.add(v.typ, types);
             }
         }
         this
@@ -569,32 +590,22 @@ impl TypeDies {
     /// Record `id` and whatever it refers to; its DIE's index, or `None`
     /// for a type with no DIE.
     ///
-    /// `depth` guards against a type that reaches itself -- `struct s { struct
-    /// s *next; };` is ordinary C, and the pointer arm would otherwise recurse
-    /// forever. Aggregates emit no members here, so the walk stops at them
-    /// anyway; the cap is for the pointer and array chains.
-    fn add(&mut self, id: TypeId, types: &TypeTable, depth: u32) -> Option<usize> {
+    /// Cycles (`struct Node { struct Node *next; };`) terminate immediately
+    /// because every `Pointer`/`Array`/`Struct`/`Union` registers its key in
+    /// `self.index` before recursing into its pointee/element/members.
+    fn add(&mut self, id: TypeId, types: &TypeTable) -> Option<usize> {
         if let Some(&n) = self.by_type.get(&id) {
             return Some(n);
-        }
-        if depth > 16 {
-            return None;
         }
         // A type met only qualified is its own unqualified stand-in: its DIE
         // describes it without the qualifiers either way.
         let core = types.existing_unqualified(id).unwrap_or(id);
-        let n = self.add_key(core, types.qualifiers(id), types, depth)?;
+        let n = self.add_key(core, types.qualifiers(id), types)?;
         self.by_type.insert(id, n);
         Some(n)
     }
 
-    fn add_key(
-        &mut self,
-        core: TypeId,
-        quals: TypeModifiers,
-        types: &TypeTable,
-        depth: u32,
-    ) -> Option<usize> {
+    fn add_key(&mut self, core: TypeId, quals: TypeModifiers, types: &TypeTable) -> Option<usize> {
         let key = DieKey {
             core,
             quals: quals.bits(),
@@ -605,26 +616,22 @@ impl TypeDies {
         let kind = types.kind(core);
         match outermost_qualifier(quals) {
             None => {
-                // A type c17 has no DIE shape for is left out; the variable
-                // using it then has no `DW_AT_type` and is skipped rather
-                // than mislabelled.
                 if !describable(kind) {
                     return None;
                 }
                 let n = self.push(key);
                 if matches!(kind, TypeKind::Pointer | TypeKind::Array) {
                     if let Some(base) = types.base_type(core) {
-                        self.add(base, types, depth + 1);
+                        self.add(base, types);
                     }
                 } else if matches!(kind, TypeKind::Struct | TypeKind::Union) {
                     // `n` is already inserted in `self.index`, so recursive
-                    // pointer cycles (`struct Node { struct Node *next; };`)
-                    // terminate immediately on the back-edge.
+                    // pointer cycles terminate immediately on the back-edge.
                     if let Some(comp) = types.composite(core) {
                         let member_types: Vec<TypeId> =
                             comp.members.iter().map(|m| m.typ).collect();
                         for mty in member_types {
-                            self.add(mty, types, depth + 1);
+                            self.add(mty, types);
                         }
                     }
                 }
@@ -635,7 +642,13 @@ impl TypeDies {
                 // a qualified `void` has none.
                 let inner = quals - outer.qual;
                 if !(inner.is_empty() && kind == TypeKind::Void) {
-                    self.add_key(core, inner, types, depth)?;
+                    self.add_key(core, inner, types)?;
+                }
+                // Re-check `self.index`: recursing into a self-referential
+                // struct's members (e.g. `const struct Node { const struct Node *next; }`)
+                // may have already pushed `key` on the way back.
+                if let Some(&n) = self.index.get(&key) {
+                    return Some(n);
                 }
                 Some(self.push(key))
             }
@@ -686,6 +699,9 @@ fn describable(kind: TypeKind) -> bool {
 fn base_encoding(id: TypeId, types: &TypeTable) -> u64 {
     if types.is_complex_float(id) {
         return DW_ATE_COMPLEX_FLOAT;
+    }
+    if types.is_complex_integer(id) {
+        return DW_ATE_LO_USER;
     }
     match types.kind(id) {
         TypeKind::Bool => DW_ATE_BOOLEAN,
@@ -781,7 +797,7 @@ fn emit_type_dies<I: LirInst + EmitAsm>(
             }
             TypeKind::Struct | TypeKind::Union => {
                 let is_struct = types.kind(id) == TypeKind::Struct;
-                let members: Vec<(&str, String, u64)> = types
+                let members: Vec<(Option<&str>, String, u64)> = types
                     .composite(id)
                     .map(|comp| {
                         comp.members
@@ -789,11 +805,16 @@ fn emit_type_dies<I: LirInst + EmitAsm>(
                             .filter(|m| m.bit_width.is_none())
                             .filter_map(|m| {
                                 let name = strings.get(m.name);
-                                if name.is_empty() {
+                                let is_anon_agg = name.is_empty()
+                                    && matches!(
+                                        types.kind(m.typ),
+                                        TypeKind::Struct | TypeKind::Union
+                                    );
+                                if name.is_empty() && !is_anon_agg {
                                     return None;
                                 }
                                 let ty_lbl = dies.label(m.typ)?;
-                                Some((name, ty_lbl, m.offset.get()))
+                                Some(((!name.is_empty()).then_some(name), ty_lbl, m.offset.get()))
                             })
                             .collect()
                     })
@@ -813,17 +834,31 @@ fn emit_type_dies<I: LirInst + EmitAsm>(
                     }));
                     base.push_directive(Directive::Long(size));
                     for (mname, mtype, moff) in members {
-                        if is_struct {
-                            base.push_directive(Directive::Uleb128(ABBREV_MEMBER));
-                            base.push_directive(Directive::Asciz(mname.to_string()));
-                            type_ref(base, &mtype);
-                            base.push_directive(Directive::Byte(1 + uleb128_len(moff) as i64));
-                            base.push_directive(Directive::Byte(DW_OP_PLUS_UCONST));
-                            base.push_directive(Directive::Uleb128(moff));
-                        } else {
-                            base.push_directive(Directive::Uleb128(ABBREV_UNION_MEMBER));
-                            base.push_directive(Directive::Asciz(mname.to_string()));
-                            type_ref(base, &mtype);
+                        match (is_struct, mname) {
+                            (true, Some(name)) => {
+                                base.push_directive(Directive::Uleb128(ABBREV_MEMBER));
+                                base.push_directive(Directive::Asciz(name.to_string()));
+                                type_ref(base, &mtype);
+                                base.push_directive(Directive::Byte(1 + uleb128_len(moff) as i64));
+                                base.push_directive(Directive::Byte(DW_OP_PLUS_UCONST));
+                                base.push_directive(Directive::Uleb128(moff));
+                            }
+                            (true, None) => {
+                                base.push_directive(Directive::Uleb128(ABBREV_ANON_MEMBER));
+                                type_ref(base, &mtype);
+                                base.push_directive(Directive::Byte(1 + uleb128_len(moff) as i64));
+                                base.push_directive(Directive::Byte(DW_OP_PLUS_UCONST));
+                                base.push_directive(Directive::Uleb128(moff));
+                            }
+                            (false, Some(name)) => {
+                                base.push_directive(Directive::Uleb128(ABBREV_UNION_MEMBER));
+                                base.push_directive(Directive::Asciz(name.to_string()));
+                                type_ref(base, &mtype);
+                            }
+                            (false, None) => {
+                                base.push_directive(Directive::Uleb128(ABBREV_ANON_UNION_MEMBER));
+                                type_ref(base, &mtype);
+                            }
                         }
                     }
                     base.push_directive(Directive::Byte(0)); // end of children
@@ -1220,6 +1255,49 @@ mod tests {
         assert!(
             debug_info.contains(".uleb128 6\n    .asciz \"sum\""),
             "local `sum` must appear with DW_AT_location (abbrev 6) at -g -O0:\n{debug_info}"
+        );
+    }
+
+    /// Regression for fresh-eyes findings #4, #5, #7, #10:
+    /// - Self-referential qualified structs emit no duplicate `DW_TAG_const_type`.
+    /// - Anonymous union members emit `ABBREV_ANON_MEMBER` (29).
+    /// - GNU `_Complex int` uses `DW_ATE_lo_user` (0x80), not `DW_ATE_signed`.
+    #[test]
+    fn dwarf_qualified_self_ref_anon_member_and_complex_int() {
+        let asm = crate::test_compile::asm_for(
+            "dwarf_edge.c",
+            "struct Node { const struct Node *next; union { int u_i; float u_f; }; };\n\
+             const struct Node g_node;\n\
+             int probe(_Complex int ci) {\n\
+               return __real__(ci) + g_node.u_i;\n\
+             }\n",
+            &["--target=x86_64-linux-gnu", "-g", "-O0"],
+        );
+        let debug_info = asm
+            .split_once(".section .debug_info")
+            .expect("missing .debug_info")
+            .1;
+        // Exactly one `DW_TAG_const_type` (abbrev 17) for `const struct Node`.
+        let const_dies = debug_info.matches("\n    .uleb128 17\n").count();
+        assert_eq!(
+            const_dies, 1,
+            "must emit exactly one DW_TAG_const_type DIE for self-referential const struct:\n{debug_info}"
+        );
+        // Anonymous union member is emitted (abbrev 29) and its fields appear.
+        assert!(
+            debug_info.contains("\n    .uleb128 29\n")
+                && debug_info.contains(".asciz \"u_i\"")
+                && debug_info.contains(".asciz \"u_f\""),
+            "anonymous union member must be emitted in DWARF:\n{debug_info}"
+        );
+        // `_Complex int` uses DW_ATE_lo_user (128).
+        let ci_idx = debug_info
+            .find(".asciz \"int _Complex\"")
+            .expect("missing int _Complex DIE");
+        let ci_tail = &debug_info[ci_idx..ci_idx + 80];
+        assert!(
+            ci_tail.contains(".byte 8") && ci_tail.contains(".byte 128"),
+            "int _Complex must use DW_ATE_lo_user (128):\n{ci_tail}"
         );
     }
 }

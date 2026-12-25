@@ -395,17 +395,18 @@ impl X86_64CodeGen {
     }
 
     /// Load the `bytes` bytes at `[base + offset]` into `dst`, touching no
-    /// byte outside them.
-    ///
-    /// The System V psABI leaves the bits above a composite's value in its
-    /// register unspecified, so the only thing that has to be right is which
-    /// bytes are *read*. Reading a fixed eight ran past every object that is
-    /// not a multiple of eight -- six past a `_Complex char`, four past a
-    /// twelve-byte struct -- which is a fault when the object ends a page.
-    ///
-    /// The aarch64 back end does the same, through its own instructions; the
-    /// chunking both ask for is `ir::memexpand::block_chunks`.
-    fn load_object_bytes(&mut self, dst: Reg, base: Reg, offset: i64, bytes: ByteSize) {
+    /// byte outside them. `scratch` is used to assemble multi-chunk values and
+    /// must differ from `base` and `dst`.
+    fn load_object_bytes(
+        &mut self,
+        dst: Reg,
+        base: Reg,
+        offset: i64,
+        bytes: ByteSize,
+        scratch: Reg,
+    ) {
+        debug_assert_ne!(base, scratch);
+        debug_assert_ne!(dst, scratch);
         for (at, chunk) in crate::ir::memexpand::block_chunks(bytes) {
             let size = OperandSize::from_bits(chunk.bits());
             let mem = GpOperand::Mem(MemAddr::BaseOffset {
@@ -413,8 +414,8 @@ impl X86_64CodeGen {
                 offset: offset + at,
             });
             // The first piece lands in `dst`; the rest are shifted into it
-            // through R11, which no argument register is.
-            let into = if at == 0 { dst } else { Reg::R11 };
+            // through `scratch`, which is neither `base` nor an argument reg.
+            let into = if at == 0 { dst } else { scratch };
             match size {
                 OperandSize::B64 | OperandSize::B32 => self.push_lir(X86Inst::Mov {
                     size,
@@ -434,11 +435,11 @@ impl X86_64CodeGen {
                 self.push_lir(X86Inst::Shl {
                     size: OperandSize::B64,
                     count: ShiftCount::Imm((at * 8) as u8),
-                    dst: Reg::R11,
+                    dst: scratch,
                 });
                 self.push_lir(X86Inst::Or {
                     size: OperandSize::B64,
-                    src: GpOperand::Reg(Reg::R11),
+                    src: GpOperand::Reg(scratch),
                     dst,
                 });
             }
@@ -447,27 +448,42 @@ impl X86_64CodeGen {
 
     /// The register holding a struct argument's *address*.
     ///
-    /// The argument pseudo carries a pointer (from `symaddr`), not the struct's
-    /// bytes, so a spilled one is loaded with `mov`: `lea` would give the
-    /// address of the slot holding the pointer, which is a pointer to a
-    /// pointer and reads as garbage.
-    fn struct_arg_base(&mut self, arg: PseudoId) -> Reg {
+    /// Consults `saved_arg_regs` when the pointer arrived in a register that
+    /// an earlier argument overwrote, and loads spilled pointers into `Rax`
+    /// (never `R10`/`R11`, which hold `saved_arg_regs` and `load_object_bytes`
+    /// shift temporaries).
+    fn struct_arg_base(&mut self, arg: PseudoId, saved_arg_regs: &HashMap<Reg, Reg>) -> Reg {
         match self.get_location(arg) {
-            Loc::Reg(r) => r,
+            Loc::Reg(r) => saved_arg_regs.get(&r).copied().unwrap_or(r),
             Loc::Stack(offset) => {
                 let addr = self.stack_mem(offset);
                 self.push_lir(X86Inst::Mov {
                     size: OperandSize::B64,
                     src: GpOperand::Mem(addr),
-                    dst: GpOperand::Reg(Reg::R11),
+                    dst: GpOperand::Reg(Reg::Rax),
                 });
-                Reg::R11
+                Reg::Rax
             }
             _ => {
-                self.emit_move(arg, Reg::R11, Bits::new(64));
-                Reg::R11
+                self.emit_move(arg, Reg::Rax, Bits::new(64));
+                Reg::Rax
             }
         }
+    }
+
+    /// Pick a scratch register (`R11` or `R10`) not occupied by `saved_arg_regs`
+    /// or `base`. Returns `(scratch, needs_push_pop)` when both `R10` and `R11`
+    /// are occupied.
+    fn pick_load_scratch(base: Reg, saved_arg_regs: &HashMap<Reg, Reg>) -> (Reg, bool) {
+        for cand in [Reg::R11, Reg::R10] {
+            if cand != base && !saved_arg_regs.values().any(|&s| s == cand) {
+                return (cand, false);
+            }
+        }
+        // Both R10 and R11 hold saved argument registers; pick whichever is not `base`
+        // and preserve it across the load with push/pop (safe because `base` != `Rsp`).
+        let cand = if base == Reg::R11 { Reg::R10 } else { Reg::R11 };
+        (cand, true)
     }
 
     /// Set up register arguments directly from [`CallLayout`] and return the
@@ -511,29 +527,83 @@ impl X86_64CodeGen {
                         ArgReg::Gp(_) => unreachable!("complex float uses XMM registers"),
                     })
                     .unwrap_or(r0);
-                self.setup_complex_arg(arg, arg_type, r0, r1, types);
+                self.setup_complex_arg(arg, arg_type, r0, r1, saved_arg_regs, types);
             } else if is_complex_int || is_wide_agg {
-                let base = self.struct_arg_base(arg);
+                let mut base = self.struct_arg_base(arg, saved_arg_regs);
+                // If loading an earlier GP piece would overwrite `base` before
+                // a subsequent piece reads `[base + off]`, stash `base` in `Rax`.
+                if pieces.len() > 1
+                    && pieces
+                        .iter()
+                        .any(|p| matches!(p.reg, ArgReg::Gp(r) if int_arg_regs[r as usize] == base))
+                {
+                    self.push_lir(X86Inst::Mov {
+                        size: OperandSize::B64,
+                        src: GpOperand::Reg(base),
+                        dst: GpOperand::Reg(Reg::Rax),
+                    });
+                    base = Reg::Rax;
+                }
                 for piece in pieces {
                     let off = i64::from(piece.byte_offset);
                     let bytes = ByteSize::new(u64::from(piece.bytes));
                     match piece.reg {
                         ArgReg::Fp(r) => {
-                            let fmt = if bytes > ByteSize::new(8) {
-                                FpSize::for_sse_aggregate(
-                                    arg_type.map_or(Bits::new(128), |t| types.value_bits(t)),
-                                )
+                            if let Some(fmt) = FpSize::exact_sse_store(bytes) {
+                                self.push_lir(X86Inst::MovFp {
+                                    size: fmt,
+                                    src: XmmOperand::Mem(MemAddr::BaseOffset { base, offset: off }),
+                                    dst: XmmOperand::Reg(fp_arg_regs[r as usize]),
+                                });
                             } else {
-                                FpSize::Double
-                            };
-                            self.push_lir(X86Inst::MovFp {
-                                size: fmt,
-                                src: XmmOperand::Mem(MemAddr::BaseOffset { base, offset: off }),
-                                dst: XmmOperand::Reg(fp_arg_regs[r as usize]),
-                            });
+                                // Non-power-of-two SSE piece (e.g. 6 bytes = float + _Float16):
+                                // assemble exact bytes in a GP temp and move into XMM.
+                                let (tmp, save_tmp) = Self::pick_load_scratch(base, saved_arg_regs);
+                                let other = if tmp == Reg::R11 { Reg::R10 } else { Reg::R11 };
+                                let save_other =
+                                    other == base || saved_arg_regs.values().any(|&s| s == other);
+                                if save_tmp {
+                                    self.push_saved(tmp);
+                                }
+                                if save_other {
+                                    self.push_saved(other);
+                                }
+                                // If `base` was `other`, move it to `Rax` so `other` is free.
+                                let load_base = if base == other {
+                                    self.push_lir(X86Inst::Mov {
+                                        size: OperandSize::B64,
+                                        src: GpOperand::Reg(base),
+                                        dst: GpOperand::Reg(Reg::Rax),
+                                    });
+                                    Reg::Rax
+                                } else {
+                                    base
+                                };
+                                self.load_object_bytes(tmp, load_base, off, bytes, other);
+                                self.push_lir(X86Inst::MovGpXmm {
+                                    size: OperandSize::B64,
+                                    src: tmp,
+                                    dst: fp_arg_regs[r as usize],
+                                });
+                                if save_other {
+                                    self.pop_saved(other);
+                                }
+                                if save_tmp {
+                                    self.pop_saved(tmp);
+                                }
+                            }
                         }
                         ArgReg::Gp(r) => {
-                            self.load_object_bytes(int_arg_regs[r as usize], base, off, bytes);
+                            let dst = int_arg_regs[r as usize];
+                            let (scratch, save_scratch) =
+                                Self::pick_load_scratch(base, saved_arg_regs);
+                            if save_scratch {
+                                self.push_saved(scratch);
+                            }
+                            self.load_object_bytes(dst, base, off, bytes, scratch);
+                            if save_scratch {
+                                self.pop_saved(scratch);
+                            }
                         }
                     }
                 }
@@ -584,45 +654,36 @@ impl X86_64CodeGen {
         arg_type: Option<crate::types::TypeId>,
         real_reg: XmmReg,
         imag_reg: XmmReg,
+        saved_arg_regs: &HashMap<Reg, Reg>,
         types: &TypeTable,
     ) {
         let arg_loc = self.get_location(arg);
         let complex_ty = arg_type.unwrap();
         let (fp_size, imag_offset) = complex_fp_info(types, &self.base.target, complex_ty);
 
-        // `float _Complex` is a single eightbyte: both floats live in the low
-        // 64 bits of one XMM. Loading the halves into two registers left the
-        // imaginary part somewhere the callee never looks — `cimagf` read 0
-        // while `crealf` happened to be right, a silent wrong answer. One
-        // 64-bit move carries the whole value, mirroring what the *return*
-        // path has always done.
         let packed = types.value_bits(complex_ty) <= Bits::new(64);
         let load_size = if packed { FpSize::Double } else { fp_size };
 
         match arg_loc {
             Loc::Stack(offset) => {
-                // A symbol's slot *is* the complex value; a temp's slot holds
-                // a pointer to it. A call returning complex yields the former
-                // (`__cret_N`), so unconditionally loading the slot as a
-                // pointer read the value's bytes as an address — `f(g())`
-                // faulted in the callee.
+                // Use `Rax` (never `R10`/`R11`, which may hold `saved_arg_regs`).
                 let is_symbol = self.pseudos.is_sym(arg);
                 if is_symbol {
                     self.push_lir(X86Inst::Lea {
-                        dst: Reg::R11,
+                        dst: Reg::Rax,
                         addr: self.stack_mem(offset),
                     });
                 } else {
                     self.push_lir(X86Inst::Mov {
                         size: OperandSize::B64,
                         src: GpOperand::Mem(self.stack_mem(offset)),
-                        dst: GpOperand::Reg(Reg::R11),
+                        dst: GpOperand::Reg(Reg::Rax),
                     });
                 }
                 self.push_lir(X86Inst::MovFp {
                     size: load_size,
                     src: XmmOperand::Mem(MemAddr::BaseOffset {
-                        base: Reg::R11,
+                        base: Reg::Rax,
                         offset: 0,
                     }),
                     dst: XmmOperand::Reg(real_reg),
@@ -631,7 +692,7 @@ impl X86_64CodeGen {
                     self.push_lir(X86Inst::MovFp {
                         size: fp_size,
                         src: XmmOperand::Mem(MemAddr::BaseOffset {
-                            base: Reg::R11,
+                            base: Reg::Rax,
                             offset: imag_offset,
                         }),
                         dst: XmmOperand::Reg(imag_reg),
@@ -639,16 +700,17 @@ impl X86_64CodeGen {
                 }
             }
             Loc::Reg(r) => {
+                let base = saved_arg_regs.get(&r).copied().unwrap_or(r);
                 self.push_lir(X86Inst::MovFp {
                     size: load_size,
-                    src: XmmOperand::Mem(MemAddr::BaseOffset { base: r, offset: 0 }),
+                    src: XmmOperand::Mem(MemAddr::BaseOffset { base, offset: 0 }),
                     dst: XmmOperand::Reg(real_reg),
                 });
                 if !packed {
                     self.push_lir(X86Inst::MovFp {
                         size: fp_size,
                         src: XmmOperand::Mem(MemAddr::BaseOffset {
-                            base: r,
+                            base,
                             offset: imag_offset,
                         }),
                         dst: XmmOperand::Reg(imag_reg),

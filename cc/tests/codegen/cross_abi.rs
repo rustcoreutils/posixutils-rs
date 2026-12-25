@@ -679,3 +679,69 @@ int main(void) {
     crate::common::interop_host("narrow_ext_host", &callee, &caller);
     crate::common::interop_aarch64("narrow_ext_a64", &callee, &caller);
 }
+
+/// Regression tests for Wave 2 fresh-eyes review findings:
+/// - Spilled 15-byte struct passed in two GP registers (3-chunk 7-byte second
+///   eightbyte must not clobber its own base pointer in R11).
+/// - 12-byte struct with trailing `float` (`struct { int a, b; float c; }`)
+///   loaded with exact 4-byte SSE load.
+/// - Variadic callee whose named MEMORY-class struct size is not a multiple of
+///   8 bytes (`struct S20 { char a[20]; }`) rounds `named_stack_end` up to 8.
+#[test]
+fn codegen_spilled_15b_struct_trailing_float_and_s20_variadic() {
+    let decls = r#"
+struct S15 { long a; signed char b[7]; };
+struct S12F { int a, b; float c; };
+struct S20 { unsigned char a[20]; };
+long take_s15(long tag, struct S15 s, long tail);
+long take_s12f(int tag, struct S12F s);
+long take_s20_va(struct S20 s, ...);
+"#;
+    let callee = format!(
+        "{decls}\n{}",
+        r#"
+#include <stdarg.h>
+long take_s15(long tag, struct S15 s, long tail) {
+    long sum = tag + s.a + tail;
+    for (int i = 0; i < 7; i++) sum += s.b[i] * (i + 1);
+    return sum;
+}
+long take_s12f(int tag, struct S12F s) {
+    return (long)tag + s.a * 10 + s.b * 100 + (long)(s.c * 4.0f) * 1000;
+}
+long take_s20_va(struct S20 s, ...) {
+    va_list ap;
+    va_start(ap, s);
+    long a = va_arg(ap, long);
+    long b = va_arg(ap, long);
+    va_end(ap);
+    return (long)s.a[0] + (long)s.a[19] + a * 10 + b * 100;
+}
+"#
+    );
+    let caller = format!(
+        "{decls}\n{}",
+        r#"
+__attribute__((noinline)) static long spill_call_s15(struct S15 *p, long k) {
+    /* Force register pressure so the struct pointer spills to stack before the call. */
+    volatile long v0 = k + 1, v1 = k + 2, v2 = k + 3, v3 = k + 4;
+    long r = take_s15(v0 + v1 + v2 + v3, *p, k);
+    return r;
+}
+int main(void) {
+    struct S15 s15 = { 100, { 1, 2, 3, 4, 5, 6, 7 } };
+    /* sum = (11+12+13+14) + 100 + 10 + (1+4+9+16+25+36+49=140) = 300 */
+    if (spill_call_s15(&s15, 10) != 300) return 1;
+    struct S12F sf = { 2, 3, 1.25f };
+    /* 1 + 20 + 300 + 5000 = 5321 */
+    if (take_s12f(1, sf) != 5321) return 2;
+    struct S20 s20 = { { 1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,2 } };
+    /* 1 + 2 + 30 + 400 = 433 */
+    if (take_s20_va(s20, 3L, 4L) != 433) return 3;
+    return 0;
+}
+"#
+    );
+    crate::common::interop_host("wave2_review_host", &callee, &caller);
+    crate::common::interop_aarch64("wave2_review_a64", &callee, &caller);
+}

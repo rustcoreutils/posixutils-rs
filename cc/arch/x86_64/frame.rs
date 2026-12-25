@@ -684,13 +684,6 @@ impl X86_64CodeGen {
         }
     }
 
-    /// Charge one parameter against the argument registers, emitting nothing.
-    ///
-    /// Which register an argument arrives in is a property of the *signature*:
-    /// every parameter ahead of it spends its registers whether or not the
-    /// body ever reads it. So this has to be applied to a parameter the
-    /// prologue has no store to make for -- one spilled elsewhere, or one
-    /// optimised away entirely -- or every floating-point argument behind it
     /// Move arguments from registers (or incoming stack slots) to their
     /// allocated local stack slots, driven directly by [`crate::abi::CallLayout`].
     fn store_args_to_stack(&mut self, func: &Function, types: &TypeTable, alloc: &RegAlloc) {

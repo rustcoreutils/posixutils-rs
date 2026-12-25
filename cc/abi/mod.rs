@@ -450,6 +450,10 @@ impl Abi for TargetAbi {
         Self::vector_carrier(self, vec, types)
     }
 
+    fn vector_return_carrier(&self, vec: TypeId, types: &TypeTable) -> TypeId {
+        Self::vector_return_carrier(self, vec, types)
+    }
+
     fn vector_return_widened(&self, vec: TypeId, types: &TypeTable) -> Option<TypeId> {
         Self::vector_return_widened(self, vec, types)
     }

@@ -21,8 +21,8 @@
 
 use super::aapcs64::{darwin_va_area_start, darwin_va_slot, gr_run_start, StackSlot, StackedArgs};
 use super::{
-    checked_slot_size, get_abi_for_conv, slot_align, slot_bytes, Aapcs64Abi, Abi, ArgClass,
-    CallingConv, RegClass, SysVAmd64Abi, Win64Abi,
+    get_abi_for_conv, slot_align, slot_bytes, Aapcs64Abi, Abi, ArgClass, CallingConv, RegClass,
+    SysVAmd64Abi, Win64Abi,
 };
 use crate::diag::Position;
 use crate::target::{Arch, Os, Target};
@@ -308,7 +308,12 @@ impl CallLayout {
         let mut args = Vec::with_capacity(param_types.len());
 
         for &ty in param_types {
-            let ty_align = slot_align(types.align(ty));
+            let decays_to_ptr = matches!(types.kind(ty), TypeKind::Array | TypeKind::VaList);
+            let ty_align = if decays_to_ptr {
+                8
+            } else {
+                slot_align(types.align(ty))
+            };
             area_align = area_align.max(ty_align);
             let class = abi.classify_param(ty, types);
             let loc = match class {
@@ -316,7 +321,7 @@ impl CallLayout {
                 ArgClass::Indirect { size_bytes, .. } => {
                     let align_i64 = i64::from(ty_align.max(8));
                     let offset = align_up_i64(at, align_i64);
-                    let slot = slot_bytes(size_bytes, pos, "a stacked parameter");
+                    let slot = align_up_i64(slot_bytes(size_bytes, pos, "a stacked parameter"), 8);
                     at = offset.saturating_add(slot);
                     let is_fp =
                         types.kind(ty) == TypeKind::LongDouble && !types.is_complex_float(ty);
@@ -410,7 +415,7 @@ impl CallLayout {
                         };
                         let align_i64 = i64::from(ty_align.max(8));
                         let offset = align_up_i64(at, align_i64);
-                        let slot = slot_bytes(total, pos, "a stacked parameter");
+                        let slot = align_up_i64(slot_bytes(total, pos, "a stacked parameter"), 8);
                         at = offset.saturating_add(slot);
                         let is_fp = (types.is_float(ty) && !types.is_complex_float(ty))
                             || (classes.len() == 1
@@ -522,7 +527,11 @@ impl CallLayout {
                 }
                 ArgClass::Direct { classes, .. } => {
                     let is_sse = classes.first() == Some(&RegClass::Sse);
-                    let bytes = types.byte_size(ty).get().clamp(1, 8) as u8;
+                    let bytes = if types.kind(ty) == TypeKind::Array {
+                        8
+                    } else {
+                        types.byte_size(ty).get().clamp(1, 8) as u8
+                    };
                     let loc = if pos_idx < REG_POSITIONS {
                         let r = if is_sse {
                             fp_used = fp_used.max((pos_idx + 1) as u8);
@@ -742,11 +751,16 @@ impl CallLayout {
                     if ngrn < REGS {
                         let r = ArgReg::Gp(ngrn as u8);
                         ngrn += 1;
+                        let bytes = if types.kind(ty) == TypeKind::Array {
+                            8
+                        } else {
+                            types.byte_size(ty).get().clamp(1, 8) as u8
+                        };
                         ArgLoc::Regs {
                             pieces: vec![RegPiece {
                                 reg: r,
                                 byte_offset: 0,
-                                bytes: types.byte_size(ty).get().clamp(1, 8) as u8,
+                                bytes,
                             }],
                             extend: None,
                         }
@@ -798,7 +812,7 @@ impl CallLayout {
                     },
                     _ => ArgLoc::Stack {
                         offset,
-                        bytes: checked_slot_size(types.byte_size(ty), pos, "a variadic argument"),
+                        bytes: types.byte_size(ty).min(slot.bytes),
                         align: slot.align,
                         is_fp: types.is_float(ty) && !types.is_complex_float(ty),
                     },
@@ -1050,6 +1064,24 @@ mod tests {
                 extend: None
             }
         );
+
+        // 4. Non-8B-multiple MEMORY-class named param rounds `named_stack_end`
+        //    up to an 8-byte boundary so `va_start` overflow_arg_area agrees
+        //    with the caller's first variadic slot.
+        let char_arr_20 = types.intern(Type::array(types.char_id, 20));
+        let s20 = make_struct(&mut types, &mut strings, vec![(char_arr_20, 0)], 20, 1);
+        let s20_layout = CallLayout::compute(
+            CallingConv::C,
+            &target,
+            &[s20],
+            None,
+            types.int_id,
+            false,
+            &types,
+            pos,
+        );
+        assert_eq!(s20_layout.args[0].stack_offset(), Some(0));
+        assert_eq!(s20_layout.named_stack_end, 24);
     }
 
     /// TEST-6 golden table: Microsoft x64 / Win64 calling convention.

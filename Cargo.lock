@@ -987,6 +987,7 @@ dependencies = [
  "bitflags 2.13.2",
  "clap",
  "gettext-rs",
+ "libc",
  "object 0.41.0",
  "plib",
 ]

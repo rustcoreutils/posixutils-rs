@@ -491,8 +491,14 @@ fn driver_accepts_the_optimization_levels_it_claims() {
         );
     }
 
+    // Numeric levels >= 4 clamp to -O3, as in gcc.
+    for flag in ["-O4", "-O9"] {
+        let r = run_c17(&[flag, "-c", &s(&src), "-o", &s(&w.join("t.o"))]);
+        assert!(r.success, "{flag} should be accepted:\n{}", r.stderr);
+    }
+
     // A level that is not a level at all.
-    assert!(!run_c17(&["-O9", "-c", &s(&src), "-o", &s(&w.join("t.o"))]).success);
+    assert!(!run_c17(&["-Obogus", "-c", &s(&src), "-o", &s(&w.join("t.o"))]).success);
 }
 
 /// POSIX allows the level as a separate operand, and GCC lets the last `-O`

@@ -570,6 +570,11 @@ struct Args {
     #[arg(long = "c17-mflag", action = clap::ArgAction::Append, value_name = "flag", hide = true)]
     mflags: Vec<String>,
 
+    /// Apple `-arch <name>` flags captured by preprocess_args, validated
+    /// against the target architecture (DRIVER-12).
+    #[arg(long = "c17-arch", action = clap::ArgAction::Append, value_name = "arch", hide = true)]
+    arch_flags: Vec<String>,
+
     /// `-fvisibility=`: the visibility of every definition that names none.
     #[arg(long = "c17-visibility", value_name = "visibility", hide = true)]
     default_visibility: Option<String>,
@@ -1012,6 +1017,30 @@ impl PreprocessSink {
     }
 }
 
+/// An error from compiling or assembling one operand. `Attributed` already
+/// names the failing subject (e.g. `as`, an output path, or `temporary
+/// directory`) so the driver prints it without prefixing the input filename
+/// (DRIVER-13).
+enum StepError {
+    Attributed(String),
+    Operand(io::Error),
+}
+
+impl From<io::Error> for StepError {
+    fn from(e: io::Error) -> Self {
+        Self::Operand(e)
+    }
+}
+
+impl StepError {
+    fn report(&self, operand: &str) {
+        match self {
+            Self::Attributed(msg) => eprintln!("c17: {msg}"),
+            Self::Operand(e) => eprintln!("c17: {}: {}", operand, plib::diag::io_error_text(e)),
+        }
+    }
+}
+
 /// Scratch directory created on first use so `-E`, `-M`, and `-fsyntax-only`
 /// never leave a directory in `TMPDIR` on SIGPIPE or early exit.
 struct LazyScratch {
@@ -1023,9 +1052,19 @@ impl LazyScratch {
         Self { dir: None }
     }
 
-    fn path(&mut self) -> io::Result<&Path> {
+    fn path(&mut self) -> Result<&Path, StepError> {
         if self.dir.is_none() {
-            self.dir = Some(plib::tmp::Builder::new().prefix("c17-").tempdir()?);
+            let td = plib::tmp::Builder::new()
+                .prefix("c17-")
+                .tempdir()
+                .map_err(|e| {
+                    StepError::Attributed(format!(
+                        "{}: {}",
+                        gettext("temporary directory"),
+                        plib::diag::io_error_text(&e)
+                    ))
+                })?;
+            self.dir = Some(td);
         }
         Ok(self.dir.as_ref().unwrap().path())
     }
@@ -1390,18 +1429,6 @@ fn emit_preprocessed(
             writeln!(out, "{}", line)?;
         }
         out.flush()?;
-    } else if args.verbose {
-        for token in preprocessed {
-            writeln!(
-                out,
-                "{:>4}:{:<3} {:12} {}",
-                token.pos.line,
-                token.pos.col,
-                token_type_name(token.typ),
-                show_token(token, strings)
-            )?;
-        }
-        out.flush()?;
     } else {
         token::ppoutput::write_preprocessed(
             out,
@@ -1432,7 +1459,7 @@ fn process_file(
     out: &mut Outputs,
     scratch: &Path,
     operand_id: usize,
-) -> io::Result<Compiled> {
+) -> Result<Compiled, StepError> {
     let (buffer, display_path) = read_operand(path)?;
 
     // POSIX c17, OPERANDS: a `.i` operand is the output of `c17 -E`, and the
@@ -1510,17 +1537,17 @@ fn process_file(
             // preprocess is incomplete, and exiting 0 would have a makefile
             // record it as authoritative.
             if diag::has_error() != 0 {
-                return Err(io::Error::new(
+                return Err(StepError::Operand(io::Error::new(
                     io::ErrorKind::InvalidData,
                     "preprocessing failed",
-                ));
+                )));
             }
             return Ok(Compiled::Nothing);
         }
     }
 
     if args.preprocess_only {
-        return emit_preprocessed(
+        return Ok(emit_preprocessed(
             args,
             &preprocessed,
             &outcome,
@@ -1528,7 +1555,7 @@ fn process_file(
             display_path,
             pp_layout(args, token::lexer::LexerMode::C, dot_i),
             out.preprocessed,
-        );
+        )?);
     }
 
     // A shared object gets shared-object code whatever the `-fpic` family
@@ -1613,18 +1640,15 @@ fn process_file(
             stdout.flush()?;
         } else {
             let mut file = File::create(&asm_file).map_err(|e| {
-                io::Error::new(
-                    e.kind(),
-                    format!("{asm_file}: {}", plib::diag::io_error_text(&e)),
-                )
+                StepError::Attributed(format!("{asm_file}: {}", plib::diag::io_error_text(&e)))
             })?;
             if let Err(e) = file.write_all(asm.as_bytes()) {
                 drop(file);
                 let _ = std::fs::remove_file(&asm_file);
-                return Err(io::Error::new(
-                    e.kind(),
-                    format!("{asm_file}: {}", plib::diag::io_error_text(&e)),
-                ));
+                return Err(StepError::Attributed(format!(
+                    "{asm_file}: {}",
+                    plib::diag::io_error_text(&e)
+                )));
             }
             if args.verbose {
                 eprintln!("{}: {}", gettext("wrote assembly to"), asm_file);
@@ -1638,8 +1662,12 @@ fn process_file(
     // process — several operands are compiled in one run now.
     let temp_asm = scratch_path(scratch, operand_id, stem, "s");
     {
-        let mut file = File::create(&temp_asm)?;
-        file.write_all(asm.as_bytes())?;
+        let mut file = File::create(&temp_asm).map_err(|e| {
+            StepError::Attributed(format!("{temp_asm}: {}", plib::diag::io_error_text(&e)))
+        })?;
+        file.write_all(asm.as_bytes()).map_err(|e| {
+            StepError::Attributed(format!("{temp_asm}: {}", plib::diag::io_error_text(&e)))
+        })?;
     }
 
     // Assemble. The caller decided where the object goes; this function no
@@ -1650,14 +1678,13 @@ fn process_file(
         ObjectName::Temp(p) => (p.clone(), true),
     };
 
-    let status = AssemblerCommand::new(target.os, &args.asm_settings(), &temp_asm, &obj_file)
-        .command()
-        .status()?;
+    let status =
+        AssemblerCommand::new(target.os, &args.asm_settings(), &temp_asm, &obj_file).run()?;
 
     let _ = std::fs::remove_file(&temp_asm);
 
     if !status.success() {
-        return Err(io::Error::other("assembler failed"));
+        return Err(StepError::Operand(io::Error::other("assembler failed")));
     }
 
     if args.verbose && !temporary {
@@ -1848,18 +1875,40 @@ fn link_objects(
         link_cmd.arg("-Wl,-Bdynamic");
     }
 
+    if target.os == Os::MacOS {
+        for flag in &args.mflags {
+            if flag.starts_with("-mmacosx-version-min=") {
+                link_cmd.arg(flag);
+            }
+        }
+    }
+
     let strip = args.strip.then(|| StripBy::for_os(target.os));
     if strip == Some(StripBy::LinkerFlag) {
         link_cmd.arg("-s");
     }
 
-    if !link_cmd.status()?.success() {
+    let driver_prog = linkargs::host_driver_program();
+    let status = link_cmd.status().map_err(|e| {
+        io::Error::new(
+            e.kind(),
+            format!("{driver_prog}: {}", plib::diag::io_error_text(&e)),
+        )
+    })?;
+    if !status.success() {
         return Err(io::Error::other("linker failed"));
     }
 
-    if strip == Some(StripBy::StripTool) && !Command::new("strip").arg(exe_file).status()?.success()
-    {
-        return Err(io::Error::other("strip failed"));
+    if strip == Some(StripBy::StripTool) {
+        let strip_status = Command::new("strip").arg(exe_file).status().map_err(|e| {
+            io::Error::new(
+                e.kind(),
+                format!("strip: {}", plib::diag::io_error_text(&e)),
+            )
+        })?;
+        if !strip_status.success() {
+            return Err(io::Error::other("strip failed"));
+        }
     }
 
     if args.verbose {
@@ -2020,7 +2069,8 @@ fn cf_protection_level(arg: &str) -> &str {
 }
 
 fn is_valid_opt_level(s: &str) -> bool {
-    matches!(s, "0" | "1" | "2" | "3" | "s" | "z" | "fast" | "g")
+    matches!(s, "s" | "z" | "fast" | "g")
+        || (!s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
 }
 
 /// Preprocess this process's command-line arguments for gcc compatibility.
@@ -2086,6 +2136,7 @@ const GCC_ONE_DASH_LONG: &[&str] = &[
     "-nobuiltininc",
     "-nostdinc",
     "-shared",
+    "-trigraphs",
     "-undef",
 ];
 
@@ -2119,6 +2170,8 @@ fn joined_include_option(arg: &str) -> Option<(&'static str, &str)> {
 /// clap would read every one as a short cluster (`-shared-libgcc` as
 /// `-s -h ...`, which printed the help).
 const HOST_LINK_OPTIONS: &[&str] = &[
+    "-bundle",
+    "-dynamiclib",
     "-nodefaultlibs",
     "-nolibc",
     "-nostartfiles",
@@ -2153,6 +2206,15 @@ fn takes_next_word(arg: &str) -> bool {
                     | "-Xassembler"
                     | "--param"
                     | "-z"
+                    | "-isysroot"
+                    | "-arch"
+                    | "-framework"
+                    | "-F"
+                    | "-undefined"
+                    | "-install_name"
+                    | "-T"
+                    | "-u"
+                    | "-e"
                     | "--print-prog-name"
                     | "--print-file-name"
             ))
@@ -2449,12 +2511,32 @@ fn preprocess_args_from(raw_args: Vec<String>) -> Result<Vec<String>, String> {
             debug = level.or(debug);
             i += 1;
         } else if arg.starts_with("-g") && arg.len() > 2 {
-            // Debug-format and debug-content tuning: c17 emits one kind of
-            // DWARF, so these change nothing it could honour.
-            if !is_known_ignorable_g_flag(arg) {
-                ignored.push(format!("--c17-ignored={arg}"));
+            if is_known_ignorable_g_flag(arg) {
+                i += 1;
+            } else if let Some((flags, takes_next)) = split_g_short_cluster(&arg[2..]) {
+                // POSIX XBD 12.2 short-flag clustering (`-gc`, `-go prog`, ...).
+                debug = Some(true);
+                result.extend(flags);
+                if takes_next {
+                    let Some(val) = raw_args.get(i + 1) else {
+                        let last = result.last().map(String::as_str).unwrap_or("-o");
+                        return Err(format!(
+                            "{} '{last}'",
+                            gettext("error: missing argument to")
+                        ));
+                    };
+                    result.push(val.clone());
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            } else {
+                driver_errors.push(format!(
+                    "{} '{arg}'",
+                    gettext("error: unrecognized command-line option")
+                ));
+                i += 1;
             }
-            i += 1;
         } else if target::PositionIndependence::from_flag(arg).is_some() {
             // The `-fpic` family, whose last member wins.
             result.push(format!("--c17-pic={arg}"));
@@ -2559,6 +2641,12 @@ fn preprocess_args_from(raw_args: Vec<String>) -> Result<Vec<String>, String> {
                 }
             }
             i += 1;
+        } else if arg == "-framework" {
+            // Apple linker option `-framework <Name>`: must come ahead of the
+            // `-f` option classifier below.
+            result.push("--c17-linker-flag=-framework".to_string());
+            result.push(format!("--c17-linker-flag={}", raw_args[i + 1]));
+            i += 2;
         } else if let Some(name) = arg.strip_prefix("-f") {
             // Every other `-f` option, as `f_options` classifies it: taken
             // in silence when c17's output already is what it asks for, taken
@@ -2673,6 +2761,32 @@ fn preprocess_args_from(raw_args: Vec<String>) -> Result<Vec<String>, String> {
             i += 2;
         } else if arg.starts_with("-z") {
             // `-zkeyword`, the joined spelling gcc takes too.
+            result.push(format!("--c17-linker-flag={arg}"));
+            i += 1;
+        } else if arg == "-isysroot" {
+            // Apple clang's sysroot spelling: re-roots header search like `--sysroot`.
+            result.push("--sysroot".to_string());
+            result.push(raw_args[i + 1].clone());
+            i += 2;
+        } else if arg == "-arch" {
+            // Apple clang's architecture flag: validated against the target.
+            result.push(format!("--c17-arch={}", raw_args[i + 1]));
+            i += 2;
+        } else if matches!(
+            arg.as_str(),
+            "-framework" | "-F" | "-undefined" | "-install_name" | "-T" | "-u" | "-e"
+        ) {
+            // Apple and GNU 2-word linker flags forwarded to the host driver.
+            result.push(format!("--c17-linker-flag={arg}"));
+            result.push(format!("--c17-linker-flag={}", raw_args[i + 1]));
+            i += 2;
+        } else if (arg.starts_with("-F")
+            || arg.starts_with("-T")
+            || arg.starts_with("-u")
+            || arg.starts_with("-e"))
+            && arg.len() > 2
+        {
+            // Joined spellings: `-F<dir>`, `-T<script>`, `-u<sym>`, `-e<entry>`.
             result.push(format!("--c17-linker-flag={arg}"));
             i += 1;
         } else if arg == "-Xlinker" {
@@ -2935,7 +3049,7 @@ fn query_sysroot(raw_args: &[String]) -> Option<&str> {
         }
         if let Some(d) = arg.strip_prefix("--sysroot=") {
             dir = Some(d);
-        } else if arg == "--sysroot" {
+        } else if arg == "--sysroot" || arg == "-isysroot" {
             dir = it.next().map(String::as_str);
         } else if takes_next_word(arg) {
             let _ = it.next();
@@ -3307,6 +3421,7 @@ fn check_machine_flags(flags: &[String], target: &Target) {
                 flag,
                 "-mno-omit-leaf-frame-pointer" | "-momit-leaf-frame-pointer"
             )
+            || (target.os == target::Os::MacOS && flag.starts_with("-mmacosx-version-min="))
     };
     let refused: Vec<&String> = flags.iter().filter(|f| !accepted(f)).collect();
     if refused.is_empty() {
@@ -3441,6 +3556,35 @@ fn debug_flag_level(arg: &str) -> Option<Option<bool>> {
         "4" | "5" if arg.starts_with("-gdwarf-") => Some(Some(true)),
         _ => None,
     }
+}
+
+/// Split the suffix of a `-g...` argument as a POSIX short-flag cluster
+/// (`-gc` -> `["-c"]`, `-go` -> `["-o"]` taking the next word), returning
+/// `None` if any character is not a valid c17 short flag.
+fn split_g_short_cluster(rest: &str) -> Option<(Vec<String>, bool)> {
+    let mut flags = Vec::new();
+    let mut chars = rest.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            'c' | 'S' | 'E' | 's' | 'v' | 'w' | 'P' | 'C' | 'M' | 'g' => {
+                if c != 'g' {
+                    flags.push(format!("-{c}"));
+                }
+            }
+            'o' => {
+                let tail: String = chars.collect();
+                if tail.is_empty() {
+                    flags.push("-o".to_string());
+                    return Some((flags, true));
+                }
+                flags.push("-o".to_string());
+                flags.push(tail);
+                return Some((flags, false));
+            }
+            _ => return None,
+        }
+    }
+    Some((flags, false))
 }
 
 /// `-g` options that tune how debug information is laid out rather than
@@ -3655,7 +3799,7 @@ fn assemble_operand(
     target: &Target,
     scratch: &Path,
     operand_id: usize,
-) -> io::Result<Option<String>> {
+) -> Result<Option<String>, StepError> {
     let stem = operand_stem(path);
     let obj_file = if args.compile_only {
         args.output.clone().unwrap_or_else(|| format!("{}.o", stem))
@@ -3668,7 +3812,9 @@ fn assemble_operand(
     let asm_to_assemble = if needs_cpp {
         let temp_s = scratch_path(scratch, operand_id, stem, "s");
         let preprocessed = preprocess_asm(path, args, target)?;
-        std::fs::write(&temp_s, &preprocessed)?;
+        std::fs::write(&temp_s, &preprocessed).map_err(|e| {
+            StepError::Attributed(format!("{temp_s}: {}", plib::diag::io_error_text(&e)))
+        })?;
         temp_s
     } else {
         path.to_string()
@@ -3676,15 +3822,14 @@ fn assemble_operand(
 
     let status =
         AssemblerCommand::new(target.os, &args.asm_settings(), &asm_to_assemble, &obj_file)
-            .command()
-            .status()?;
+            .run()?;
 
     if needs_cpp {
         let _ = std::fs::remove_file(&asm_to_assemble);
     }
 
     if !status.success() {
-        return Err(io::Error::other("assembler failed"));
+        return Err(StepError::Operand(io::Error::other("assembler failed")));
     }
 
     if args.compile_only {
@@ -3813,6 +3958,81 @@ impl AssemblerCommand {
         let mut cmd = Command::new(&self.program);
         cmd.args(&self.args);
         cmd
+    }
+
+    fn run(&self) -> Result<std::process::ExitStatus, StepError> {
+        self.command().status().map_err(|e| {
+            StepError::Attributed(format!(
+                "{}: {}",
+                self.program,
+                plib::diag::io_error_text(&e)
+            ))
+        })
+    }
+}
+
+/// Whether `a` and `b` refer to the same regular file on disk (by `(dev, ino)`
+/// on Unix), used to prevent `-o` from clobbering an input file (DRIVER-1).
+fn same_regular_file(a: &Path, b: &Path) -> bool {
+    let (Ok(ma), Ok(mb)) = (std::fs::metadata(a), std::fs::metadata(b)) else {
+        return false;
+    };
+    if !ma.is_file() || !mb.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        ma.dev() == mb.dev() && ma.ino() == mb.ino()
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::canonicalize(a).ok() == std::fs::canonicalize(b).ok()
+    }
+}
+
+/// Refuse any invocation whose planned output file resolves to the same
+/// regular file as an input operand (DRIVER-1).
+fn check_output_not_input(operands: &[Operand], args: &Args, link_phase: bool) {
+    let mut outputs: Vec<String> = Vec::new();
+    if let Some(ref out) = args.output {
+        if out != "-" {
+            outputs.push(out.clone());
+        }
+    } else if link_phase {
+        outputs.push("a.out".to_string());
+    } else if args.asm_only {
+        for op in operands {
+            if op.kind == OperandKind::Source {
+                outputs.push(format!("{}.s", operand_stem(&op.path)));
+            }
+        }
+    } else if args.compile_only {
+        for op in operands {
+            if matches!(op.kind, OperandKind::Source | OperandKind::Asm) {
+                outputs.push(format!("{}.o", operand_stem(&op.path)));
+            }
+        }
+    }
+    if let Some(ref mf) = args.deps_file {
+        if mf != "-" {
+            outputs.push(mf.clone());
+        }
+    }
+    for out in &outputs {
+        let out_path = Path::new(out);
+        for op in operands {
+            if op.path == "-" || op.kind == OperandKind::PassedOver {
+                continue;
+            }
+            if same_regular_file(Path::new(&op.path), out_path) {
+                eprintln!(
+                    "c17: fatal error: input file '{}' is the same as output file",
+                    op.path
+                );
+                std::process::exit(1);
+            }
+        }
     }
 }
 
@@ -3997,7 +4217,7 @@ fn compile_main() -> Result<(), Box<dyn std::error::Error>> {
     // per-flag collection cannot preserve. Done before parsing so a parse
     // failure still exits the usual way.
     let scanned = linkargs::scan(argv.iter().cloned(), takes_separate_value);
-    let args = parse_args(argv);
+    let mut args = parse_args(argv);
 
     if let Some(stage) = &args.dump_ir {
         if let Err(msg) = validate_dump_ir_stage(stage) {
@@ -4138,6 +4358,31 @@ fn compile_main() -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
 
+    // Validate Apple `-arch` flags against the target architecture (DRIVER-12).
+    for arch_name in &args.arch_flags {
+        let matches_target = match target.arch {
+            target::Arch::X86_64 => arch_name == "x86_64",
+            target::Arch::Aarch64 => matches!(arch_name.as_str(), "arm64" | "aarch64"),
+        };
+        if !matches_target {
+            eprintln!(
+                "c17: error: unsupported or conflicting '-arch {}' for target '{}'",
+                arch_name,
+                target.gcc_triple()
+            );
+            std::process::exit(1);
+        }
+    }
+
+    // On macOS, honor SDKROOT when neither `--sysroot` nor `-isysroot` was given.
+    if target.os == Os::MacOS && args.sysroot.is_none() {
+        if let Ok(sdk) = std::env::var("SDKROOT") {
+            if !sdk.is_empty() {
+                args.sysroot = Some(sdk);
+            }
+        }
+    }
+
     check_machine_flags(&args.mflags, &target);
     check_instrumentation(&args, &target);
     if target.arch == target::Arch::X86_64 {
@@ -4243,6 +4488,39 @@ fn compile_main() -> Result<(), Box<dyn std::error::Error>> {
         std::process::exit(1);
     }
 
+    let link_phase = !args.compile_only
+        && !args.asm_only
+        && !args.preprocess_only
+        && !args.dependencies_replace_output()
+        && !args.dump_tokens
+        && !args.dump_ast
+        && !args.syntax_only
+        && args.dump_ir.is_none();
+
+    // DRIVER-1: refuse any output path that resolves to the same regular file
+    // (by `(dev, ino)`) as an input operand BEFORE opening or truncating any
+    // output (especially `-E -o`, which truncates ahead of reading inputs).
+    check_output_not_input(&operands, &args, link_phase);
+
+    // DRIVER-11: refuse assembling or linking for a non-host target unless the
+    // caller explicitly pointed at a cross toolchain (`-B` or `C17_HOST_CC`).
+    let host = Target::host();
+    if target.arch != host.arch || target.os != host.os {
+        let needs_as = (args.compile_only || link_phase) && compile_count > 0;
+        let has_host_cc_override = std::env::var(linkargs::HOST_DRIVER_ENV)
+            .ok()
+            .is_some_and(|s| !s.is_empty());
+        if (needs_as && args.prefixes.is_empty())
+            || (link_phase && args.prefixes.is_empty() && !has_host_cc_override)
+        {
+            eprintln!(
+                "c17: error: cannot assemble or link for '{}' with the host toolchain; use -S",
+                target.gcc_triple()
+            );
+            std::process::exit(1);
+        }
+    }
+
     // Lazily created scratch directory so `-E`, `-M`, and `-fsyntax-only`
     // never leave a directory behind on SIGPIPE or early exit.
     let mut scratch = LazyScratch::new();
@@ -4261,15 +4539,6 @@ fn compile_main() -> Result<(), Box<dyn std::error::Error>> {
     let mut pp_failed = false;
     let mut pp_wrote = false;
     let mut had_ice = false;
-
-    let link_phase = !args.compile_only
-        && !args.asm_only
-        && !args.preprocess_only
-        && !args.dependencies_replace_output()
-        && !args.dump_tokens
-        && !args.dump_ast
-        && !args.syntax_only
-        && args.dump_ir.is_none();
 
     for (idx, op) in operands.iter().enumerate() {
         if op.kind == OperandKind::LinkerInput && !link_phase {
@@ -4335,7 +4604,7 @@ fn compile_main() -> Result<(), Box<dyn std::error::Error>> {
                     Ok(Some(obj)) => operand_objects[idx] = Some(obj),
                     Ok(None) => {}
                     Err(e) => {
-                        eprintln!("c17: {}: {}", op.path, plib::diag::io_error_text(&e));
+                        e.report(&op.path);
                         failed = true;
                     }
                 }
@@ -4381,7 +4650,7 @@ fn compile_main() -> Result<(), Box<dyn std::error::Error>> {
                         }
                     }
                     Err(e) => {
-                        eprintln!("c17: {}: {}", op.path, plib::diag::io_error_text(&e));
+                        e.report(&op.path);
                         failed = true;
                         if args.preprocess_only || args.dependencies_replace_output() {
                             pp_failed = true;

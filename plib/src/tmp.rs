@@ -32,15 +32,21 @@
 //! directory's access list, which is the user's own.
 
 #[cfg(unix)]
+use std::cell::UnsafeCell;
+#[cfg(unix)]
 use std::ffi::{c_char, CString};
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, File};
 use std::io::{self, Write};
 #[cfg(unix)]
-use std::os::unix::ffi::OsStringExt;
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
 #[cfg(unix)]
 use std::os::unix::io::FromRawFd;
 use std::path::{Path, PathBuf};
+#[cfg(unix)]
+use std::sync::atomic::{AtomicU8, Ordering};
+#[cfg(unix)]
+use std::sync::Once;
 
 /// The default name prefix, matching the historical `tmp` convention.
 const DEFAULT_PREFIX: &str = ".tmp";
@@ -444,12 +450,12 @@ pub fn tempdir() -> io::Result<TempDir> {
     Builder::new().tempdir()
 }
 
-/// A temporary directory, removed with its contents when dropped.
-///
-/// Cleanup runs from `Drop`, so it does not survive a process that dies
-/// without unwinding. See the module docs.
+/// A temporary directory, removed with its contents when dropped (and on
+/// SIGINT, SIGTERM, or SIGHUP on Unix).
 pub struct TempDir {
     path: PathBuf,
+    #[cfg(unix)]
+    signal_slot: Option<usize>,
 }
 
 impl TempDir {
@@ -472,6 +478,10 @@ impl std::fmt::Debug for TempDir {
 
 impl Drop for TempDir {
     fn drop(&mut self) {
+        #[cfg(unix)]
+        if let Some(slot) = self.signal_slot.take() {
+            signal_cleanup::unregister(slot);
+        }
         // Nothing useful to report from a destructor, and a directory that is
         // already gone is the outcome we wanted anyway.
         let removed = fs::remove_dir_all(&self.path);
@@ -486,6 +496,194 @@ impl Drop for TempDir {
         }
         #[cfg(not(unix))]
         let _ = removed;
+    }
+}
+
+/// Async-signal-safe cleanup registry for live `TempDir` paths on Unix.
+///
+/// Uses a fixed static table of NUL-terminated path buffers coordinated only
+/// with lock-free atomics so the signal handler for SIGINT/SIGTERM/SIGHUP
+/// performs zero heap allocations and takes zero mutexes before re-raising
+/// with the default signal disposition (DRIVER-8).
+#[cfg(unix)]
+mod signal_cleanup {
+    use super::*;
+
+    const MAX_SLOTS: usize = 32;
+    const BUF_LEN: usize = 4096;
+
+    const FREE: u8 = 0;
+    const WRITING: u8 = 1;
+    const ACTIVE: u8 = 2;
+    const REMOVING: u8 = 3;
+
+    struct Slot {
+        state: AtomicU8,
+        buf: UnsafeCell<[u8; BUF_LEN]>,
+    }
+
+    // SAFETY: Access to `buf` is strictly sequenced by atomic transitions on
+    // `state` (`FREE -> WRITING -> ACTIVE -> REMOVING -> FREE`).
+    unsafe impl Sync for Slot {}
+
+    impl Slot {
+        const fn new() -> Self {
+            Self {
+                state: AtomicU8::new(FREE),
+                buf: UnsafeCell::new([0; BUF_LEN]),
+            }
+        }
+    }
+
+    static SLOTS: [Slot; MAX_SLOTS] = [const { Slot::new() }; MAX_SLOTS];
+    static INSTALL: Once = Once::new();
+
+    fn install_handlers() {
+        INSTALL.call_once(|| {
+            for &sig in &[libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
+                unsafe {
+                    let mut old: libc::sigaction = std::mem::zeroed();
+                    if libc::sigaction(sig, std::ptr::null(), &mut old) == 0
+                        && old.sa_sigaction == libc::SIG_DFL
+                    {
+                        let mut act: libc::sigaction = std::mem::zeroed();
+                        act.sa_sigaction = handle_signal as *const () as usize;
+                        libc::sigemptyset(&mut act.sa_mask);
+                        act.sa_flags = 0;
+                        libc::sigaction(sig, &act, std::ptr::null_mut());
+                    }
+                }
+            }
+        });
+    }
+
+    pub(super) fn register(path: &Path) -> Option<usize> {
+        let bytes = path.as_os_str().as_bytes();
+        if bytes.is_empty() || bytes.len() + 1 > BUF_LEN || bytes.contains(&0) {
+            return None;
+        }
+        install_handlers();
+        for (idx, slot) in SLOTS.iter().enumerate() {
+            if slot
+                .state
+                .compare_exchange(FREE, WRITING, Ordering::AcqRel, Ordering::Relaxed)
+                .is_ok()
+            {
+                // SAFETY: We hold exclusive access while state is `WRITING`.
+                unsafe {
+                    let dst = &mut *slot.buf.get();
+                    dst[..bytes.len()].copy_from_slice(bytes);
+                    dst[bytes.len()] = 0;
+                }
+                slot.state.store(ACTIVE, Ordering::Release);
+                return Some(idx);
+            }
+        }
+        None
+    }
+
+    pub(super) fn unregister(idx: usize) {
+        let slot = &SLOTS[idx];
+        // Transition ACTIVE -> REMOVING -> FREE; spin briefly only if the
+        // signal handler is currently cleaning this slot (which won't return).
+        let _ = slot
+            .state
+            .compare_exchange(ACTIVE, REMOVING, Ordering::AcqRel, Ordering::Acquire);
+        slot.state.store(FREE, Ordering::Release);
+    }
+
+    /// Remove direct files inside `dir_path` and then `rmdir(dir_path)` using
+    /// only async-signal-safe syscalls.
+    #[cfg(target_os = "linux")]
+    unsafe fn remove_tempdir_async_safe(dir_path: *const c_char) {
+        let fd = libc::open(
+            dir_path,
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        );
+        if fd >= 0 {
+            let mut buf = [0u8; 4096];
+            loop {
+                let n = libc::syscall(libc::SYS_getdents64, fd, buf.as_mut_ptr(), buf.len());
+                if n <= 0 {
+                    break;
+                }
+                let mut pos = 0usize;
+                let total = n as usize;
+                // struct linux_dirent64 { d_ino: u64, d_off: i64, d_reclen: u16, d_type: u8, d_name: [c_char] }
+                while pos + 19 <= total {
+                    let reclen = u16::from_ne_bytes([buf[pos + 16], buf[pos + 17]]) as usize;
+                    if reclen == 0 || pos + reclen > total {
+                        break;
+                    }
+                    let d_type = buf[pos + 18];
+                    let name_ptr = buf.as_ptr().add(pos + 19).cast::<c_char>();
+                    let b0 = buf[pos + 19];
+                    let b1 = if pos + 20 < total { buf[pos + 20] } else { 0 };
+                    let b2 = if pos + 21 < total { buf[pos + 21] } else { 0 };
+                    let is_dot = b0 == b'.' && (b1 == 0 || (b1 == b'.' && b2 == 0));
+                    if !is_dot {
+                        let flag = if d_type == libc::DT_DIR {
+                            libc::AT_REMOVEDIR
+                        } else {
+                            0
+                        };
+                        libc::unlinkat(fd, name_ptr, flag);
+                    }
+                    pos += reclen;
+                }
+            }
+            libc::close(fd);
+        }
+        libc::rmdir(dir_path);
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    unsafe fn remove_tempdir_async_safe(dir_path: *const c_char) {
+        let dir = libc::opendir(dir_path);
+        if !dir.is_null() {
+            let dfd = libc::dirfd(dir);
+            loop {
+                let ent = libc::readdir(dir);
+                if ent.is_null() {
+                    break;
+                }
+                let name_ptr = (*ent).d_name.as_ptr();
+                let b0 = *name_ptr as u8;
+                let b1 = *name_ptr.add(1) as u8;
+                let b2 = if b1 != 0 { *name_ptr.add(2) as u8 } else { 0 };
+                let is_dot = b0 == b'.' && (b1 == 0 || (b1 == b'.' && b2 == 0));
+                if !is_dot {
+                    let flag = if (*ent).d_type == libc::DT_DIR {
+                        libc::AT_REMOVEDIR
+                    } else {
+                        0
+                    };
+                    libc::unlinkat(dfd, name_ptr, flag);
+                }
+            }
+            libc::closedir(dir);
+        }
+        libc::rmdir(dir_path);
+    }
+
+    extern "C" fn handle_signal(sig: libc::c_int) {
+        for slot in &SLOTS {
+            if slot
+                .state
+                .compare_exchange(ACTIVE, REMOVING, Ordering::AcqRel, Ordering::Relaxed)
+                .is_ok()
+            {
+                unsafe {
+                    let path_ptr = (*slot.buf.get()).as_ptr().cast::<c_char>();
+                    remove_tempdir_async_safe(path_ptr);
+                }
+                slot.state.store(FREE, Ordering::Release);
+            }
+        }
+        unsafe {
+            libc::signal(sig, libc::SIG_DFL);
+            libc::raise(sig);
+        }
     }
 }
 
@@ -702,7 +900,13 @@ impl Builder {
     /// Create a temporary directory in `dir`.
     pub fn tempdir_in(&self, dir: impl AsRef<Path>) -> io::Result<TempDir> {
         let path = make_dir(dir.as_ref(), &self.prefix, &self.suffix)?;
-        Ok(TempDir { path })
+        #[cfg(unix)]
+        let signal_slot = signal_cleanup::register(&path);
+        Ok(TempDir {
+            path,
+            #[cfg(unix)]
+            signal_slot,
+        })
     }
 
     /// Create a named temporary file in the system temporary directory.

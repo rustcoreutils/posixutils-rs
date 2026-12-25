@@ -91,6 +91,8 @@ impl Optimization {
             // thing did not.
             "fast" => (3, false),
             "z" => (2, true),
+            // GCC clamps any numeric optimization level >= 4 (e.g. -O4, -O9) to -O3.
+            s if !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()) => (3, false),
             other => return Err(format!("invalid optimization level '{other}'")),
         };
         Ok(Self {
@@ -1155,9 +1157,19 @@ int f(void) { if (__builtin_setjmp(buf)) return 7; g(); return 0; }
         let oz = Optimization::from_flag("z").expect("-Oz must be accepted");
         assert_eq!(oz, Optimization::from_flag("s").unwrap());
 
+        // Numeric levels above 3 clamp to -O3, as in GCC.
+        assert_eq!(
+            Optimization::from_flag("4").unwrap(),
+            Optimization::from_flag("3").unwrap()
+        );
+        assert_eq!(
+            Optimization::from_flag("9").unwrap(),
+            Optimization::from_flag("3").unwrap()
+        );
+
         // A level that names nothing is still refused, by name rather than by
         // clap's "invalid digit found in string".
-        assert!(Optimization::from_flag("9").is_err());
+        assert!(Optimization::from_flag("bogus").is_err());
         assert!(Optimization::from_flag("").is_err());
 
         // No -O at all is no optimization.

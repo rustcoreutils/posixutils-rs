@@ -44,6 +44,8 @@ use std::collections::{HashMap, HashSet};
 /// added.
 struct RunFacts<'a> {
     cmps: CmpFacts,
+    /// Single-def SSA map from pseudo id to its defining instruction.
+    defs: HashMap<PseudoId, &'a Instruction>,
     /// The function, for [`RunFacts::offsets_in_one_object`].
     func: &'a Function,
     /// What each address is the address of, built the first time a
@@ -62,10 +64,15 @@ struct RunFacts<'a> {
 impl<'a> RunFacts<'a> {
     pub(crate) fn new(func: &'a Function, consts: &ConstMap, types: &'a TypeTable) -> Self {
         let mut never_lt_zero = HashSet::new();
+        let mut defs = HashMap::new();
         for bb in &func.blocks {
             for insn in &bb.insns {
-                if matches!(insn.op, Opcode::Fabs | Opcode::Sqrt) {
-                    if let Some(target) = insn.target {
+                if insn.op == Opcode::Nop {
+                    continue;
+                }
+                if let Some(target) = insn.target {
+                    defs.insert(target, insn);
+                    if matches!(insn.op, Opcode::Fabs | Opcode::Sqrt) {
                         never_lt_zero.insert(target);
                     }
                 }
@@ -73,11 +80,17 @@ impl<'a> RunFacts<'a> {
         }
         Self {
             cmps: CmpFacts::new(func, consts),
+            defs,
             func,
             addrs: std::cell::OnceCell::new(),
             never_lt_zero,
             types,
         }
+    }
+
+    /// Look up the defining instruction of `id` (following same-width copies).
+    fn def(&self, consts: &ConstMap, id: PseudoId, width: u32) -> Option<&'a Instruction> {
+        self.defs.get(&consts.root(id, width)).copied()
     }
 
     /// The byte offsets of `a` and `b` into one object, when both are
@@ -123,6 +136,17 @@ enum Simplification {
     /// converts the target itself and rewrites the instruction to the
     /// `SetVal` that gives it a width. See `propagate::fold_target_to_setval`.
     FoldToFloat(FloatVal),
+    /// Replace the instruction in place with a simpler instruction (e.g. a
+    /// reduced single comparison for `Relation::Holds`).
+    Replace(Box<Instruction>),
+    /// Replace the instruction in place with `op(lhs, rhs_const)` of the same
+    /// target, type, size, and source position (e.g. strength reduction or
+    /// constant reassociation).
+    ReplaceBinopConst {
+        op: Opcode,
+        lhs: PseudoId,
+        rhs_const: i128,
+    },
 }
 
 // Main Entry Point
@@ -159,6 +183,7 @@ pub fn run(func: &mut Function, types: &TypeTable) -> bool {
                         consts.record_copy(target, insn.size.get(), *src)
                     }
                     Simplification::FoldToFloat(v) => consts.record_float(target, *v),
+                    Simplification::Replace(_) | Simplification::ReplaceBinopConst { .. } => {}
                 }
             }
             simplifications.push((bb_idx, insn_idx, result));
@@ -185,6 +210,21 @@ pub fn run(func: &mut Function, types: &TypeTable) -> bool {
             Simplification::FoldToFloat(value) => {
                 propagate::fold_target_to_setval(func, site, ConstValue::Float(value))
             }
+            Simplification::Replace(repl) => {
+                func.blocks[bb_idx].insns[insn_idx] = *repl;
+                true
+            }
+            Simplification::ReplaceBinopConst { op, lhs, rhs_const } => {
+                let c = *minted
+                    .entry(rhs_const)
+                    .or_insert_with(|| func.create_const_pseudo(rhs_const));
+                let insn = &mut func.blocks[bb_idx].insns[insn_idx];
+                insn.op = op;
+                insn.src = vec![lhs, c];
+                insn.src_typ = None;
+                insn.src_size = Bits::ZERO;
+                true
+            }
         };
     }
 
@@ -198,8 +238,8 @@ pub fn run(func: &mut Function, types: &TypeTable) -> bool {
 fn try_simplify(insn: &Instruction, consts: &ConstMap, facts: &RunFacts) -> Option<Simplification> {
     match insn.op {
         // Integer arithmetic
-        Opcode::Add => simplify_add(insn, consts),
-        Opcode::Sub => simplify_sub(insn, consts),
+        Opcode::Add => simplify_add(insn, consts, facts),
+        Opcode::Sub => simplify_sub(insn, consts, facts),
         Opcode::Mul => simplify_mul(insn, consts),
         Opcode::DivS | Opcode::DivU => simplify_div(insn, consts),
         Opcode::ModS | Opcode::ModU => simplify_mod(insn, consts),
@@ -209,7 +249,7 @@ fn try_simplify(insn: &Instruction, consts: &ConstMap, facts: &RunFacts) -> Opti
 
         // Bitwise (all handled by unified simplify_bitwise)
         Opcode::And | Opcode::Or | Opcode::Xor => {
-            simplify_bitwise(insn, consts).or_else(|| decided(insn, consts, facts))
+            simplify_bitwise(insn, consts, facts).or_else(|| decided(insn, consts, facts))
         }
 
         // Comparisons (all handled by unified simplify_comparison)
@@ -240,8 +280,11 @@ fn try_simplify(insn: &Instruction, consts: &ConstMap, facts: &RunFacts) -> Opti
 
         // Unary
         Opcode::Sext | Opcode::Zext | Opcode::Trunc => simplify_convert(insn, consts),
-        // Every other integer operation `constfold` evaluates -- `-x`, `~x`,
-        // a population count -- has no algebraic identity here.
+        Opcode::Neg | Opcode::Not => {
+            simplify_involution(insn, consts, facts).or_else(|| simplify_of_consts(insn, consts))
+        }
+        // Every other integer operation `constfold` evaluates -- a
+        // population count, byte swap, bit scan -- has no algebraic identity here.
         op if is_int_foldable(op) => simplify_of_consts(insn, consts),
 
         _ => None,
@@ -273,9 +316,49 @@ fn make_copy_from_parts(
     }
 }
 
+/// If `v` read unsigned at `width` bits (`width <= 64`) is a power of two
+/// strictly greater than 1 (`2^k`), return `Some(k)`.
+fn power_of_two_shift(v: i128, width: u32) -> Option<u32> {
+    if width == 0 || width > 64 {
+        return None;
+    }
+    let u = at_width(v, width, false) as u128;
+    if u > 1 && u.is_power_of_two() {
+        Some(u.trailing_zeros())
+    } else {
+        None
+    }
+}
+
+/// Extract `(var, const_signed_delta)` if `p` is defined by a same-width
+/// `Add(x, c)` (`+c`), `Add(c, x)` (`+c`), or `Sub(x, c)` (`-c`).
+fn as_add_sub_const(
+    p: PseudoId,
+    size: u32,
+    consts: &ConstMap,
+    facts: &RunFacts,
+) -> Option<(PseudoId, i128)> {
+    let def = facts.def(consts, p, size)?;
+    if def.size.get() != size || def.src.len() != 2 {
+        return None;
+    }
+    let (a, b) = (def.src[0], def.src[1]);
+    match def.op {
+        Opcode::Add => consts
+            .get_at(b, size, true)
+            .map(|c| (a, c))
+            .or_else(|| consts.get_at(a, size, true).map(|c| (b, c))),
+        Opcode::Sub => {
+            let c = consts.get_at(b, size, true)?;
+            Some((a, at_width(c.wrapping_neg(), size, true)))
+        }
+        _ => None,
+    }
+}
+
 // Add Simplification
 
-fn simplify_add(insn: &Instruction, consts: &ConstMap) -> Option<Simplification> {
+fn simplify_add(insn: &Instruction, consts: &ConstMap, facts: &RunFacts) -> Option<Simplification> {
     if insn.src.len() != 2 {
         return None;
     }
@@ -295,13 +378,36 @@ fn simplify_add(insn: &Instruction, consts: &ConstMap) -> Option<Simplification>
         // Algebraic: 0 + x -> x
         (Some(0), None) => Some(Simplification::CopyFrom(src2)),
 
-        _ => None,
+        _ => {
+            // Constant reassociation: (x +/- c1) + c2 -> x + (c1 + c2)
+            let size = insn.size.get();
+            if size == 0 || size > 64 {
+                return None;
+            }
+            for (var_side, const_side) in [(src1, src2), (src2, src1)] {
+                let Some(c2) = consts.get_at(const_side, size, true) else {
+                    continue;
+                };
+                if let Some((x, c1)) = as_add_sub_const(var_side, size, consts, facts) {
+                    let combined = at_width(c1.wrapping_add(c2), size, true);
+                    if combined == 0 {
+                        return Some(Simplification::CopyFrom(x));
+                    }
+                    return Some(Simplification::ReplaceBinopConst {
+                        op: Opcode::Add,
+                        lhs: x,
+                        rhs_const: combined,
+                    });
+                }
+            }
+            None
+        }
     }
 }
 
 // Sub Simplification
 
-fn simplify_sub(insn: &Instruction, consts: &ConstMap) -> Option<Simplification> {
+fn simplify_sub(insn: &Instruction, consts: &ConstMap, facts: &RunFacts) -> Option<Simplification> {
     if insn.src.len() != 2 {
         return None;
     }
@@ -325,7 +431,35 @@ fn simplify_sub(insn: &Instruction, consts: &ConstMap) -> Option<Simplification>
         // Algebraic: x - 0 -> x
         (None, Some(0)) => Some(Simplification::CopyFrom(src1)),
 
-        _ => None,
+        _ => {
+            // Constant reassociation: (x +/- c1) - c2 -> x + (c1 - c2)
+            let size = insn.size.get();
+            if size == 0 || size > 64 {
+                return None;
+            }
+            let c2 = consts.get_at(src2, size, true)?;
+            let (x, c1) = as_add_sub_const(src1, size, consts, facts)?;
+            let combined = at_width(c1.wrapping_sub(c2), size, true);
+            if combined == 0 {
+                return Some(Simplification::CopyFrom(x));
+            }
+            if combined < 0 {
+                if let Some(pos) = combined.checked_neg() {
+                    if at_width(pos, size, true) == pos {
+                        return Some(Simplification::ReplaceBinopConst {
+                            op: Opcode::Sub,
+                            lhs: x,
+                            rhs_const: pos,
+                        });
+                    }
+                }
+            }
+            Some(Simplification::ReplaceBinopConst {
+                op: Opcode::Add,
+                lhs: x,
+                rhs_const: combined,
+            })
+        }
     }
 }
 
@@ -352,6 +486,22 @@ fn simplify_mul(insn: &Instruction, consts: &ConstMap) -> Option<Simplification>
         // Algebraic: x * 1 -> x
         (None, Some(1)) => Some(Simplification::CopyFrom(src1)),
         (Some(1), None) => Some(Simplification::CopyFrom(src2)),
+
+        // Strength reduction: x * 2^k -> x << k
+        (None, Some(c)) => {
+            power_of_two_shift(c, insn.size.get()).map(|k| Simplification::ReplaceBinopConst {
+                op: Opcode::Shl,
+                lhs: src1,
+                rhs_const: i128::from(k),
+            })
+        }
+        (Some(c), None) => {
+            power_of_two_shift(c, insn.size.get()).map(|k| Simplification::ReplaceBinopConst {
+                op: Opcode::Shl,
+                lhs: src2,
+                rhs_const: i128::from(k),
+            })
+        }
 
         _ => None,
     }
@@ -393,6 +543,15 @@ fn simplify_div(insn: &Instruction, consts: &ConstMap) -> Option<Simplification>
         // Algebraic: x / 1 -> x
         (None, Some(1)) => Some(Simplification::CopyFrom(src1)),
 
+        // Strength reduction: unsigned x / 2^k -> x >> k
+        (None, Some(c)) if !signed => {
+            power_of_two_shift(c, size.get()).map(|k| Simplification::ReplaceBinopConst {
+                op: Opcode::Lsr,
+                lhs: src1,
+                rhs_const: i128::from(k),
+            })
+        }
+
         _ => None,
     }
 }
@@ -426,6 +585,15 @@ fn simplify_mod(insn: &Instruction, consts: &ConstMap) -> Option<Simplification>
 
         // Algebraic: x % 1 -> 0
         (None, Some(1)) => Some(Simplification::FoldToConst(0)),
+
+        // Strength reduction: unsigned x % 2^k -> x & (2^k - 1)
+        (None, Some(c)) if !signed => {
+            power_of_two_shift(c, size.get()).map(|_| Simplification::ReplaceBinopConst {
+                op: Opcode::And,
+                lhs: src1,
+                rhs_const: c - 1,
+            })
+        }
 
         _ => None,
     }
@@ -511,7 +679,11 @@ fn get_bitwise_info(op: Opcode) -> Option<BitwiseInfo> {
 }
 
 /// Unified bitwise simplification for And/Or/Xor
-fn simplify_bitwise(insn: &Instruction, consts: &ConstMap) -> Option<Simplification> {
+fn simplify_bitwise(
+    insn: &Instruction,
+    consts: &ConstMap,
+    facts: &RunFacts,
+) -> Option<Simplification> {
     let info = get_bitwise_info(insn.op)?;
 
     if insn.src.len() != 2 {
@@ -520,31 +692,98 @@ fn simplify_bitwise(insn: &Instruction, consts: &ConstMap) -> Option<Simplificat
 
     let src1 = insn.src[0];
     let src2 = insn.src[1];
+    let size = insn.size.get().max(1);
 
     // x op x -> self_result, by root as above.
-    if consts.same(src1, src2, insn.size.get().max(1)) {
+    if consts.same(src1, src2, size) {
         return match info.self_result {
             SelfOpResult::CopySrc => Some(Simplification::CopyFrom(src1)),
             SelfOpResult::Const(c) => Some(Simplification::FoldToConst(c)),
         };
     }
 
-    let val1 = consts.get(src1);
-    let val2 = consts.get(src2);
+    let val1 = consts.get_at(src1, size, true);
+    let val2 = consts.get_at(src2, size, true);
 
     match (val1, val2) {
         // Constant folding: a op b
         (Some(a), Some(b)) => fold_with(insn, &[a, b]),
 
-        // Algebraic: x op identity -> x
+        // Algebraic: x op identity -> x (comparing at operand width so e.g.
+        // unsigned 0xFFFFFFFFu matches -1 at 32 bits).
         (None, Some(v)) if v == info.identity => Some(Simplification::CopyFrom(src1)),
         (Some(v), None) if v == info.identity => Some(Simplification::CopyFrom(src2)),
 
-        // Algebraic: x op absorbing -> absorbing (if exists)
-        (None, Some(v)) if info.absorbing == Some(v) => Some(Simplification::FoldToConst(v)),
-        (Some(v), None) if info.absorbing == Some(v) => Some(Simplification::FoldToConst(v)),
+        // Algebraic: x op absorbing -> absorbing (preserving original spelling
+        // if non-zero so `x | -1` stays `-1` and `x | 0xFFFFFFFFu` stays valid).
+        (None, Some(v)) if info.absorbing == Some(v) => {
+            Some(Simplification::FoldToConst(consts.get(src2).unwrap_or(v)))
+        }
+        (Some(v), None) if info.absorbing == Some(v) => {
+            Some(Simplification::FoldToConst(consts.get(src1).unwrap_or(v)))
+        }
 
-        _ => None,
+        _ => {
+            if size > 64 {
+                return None;
+            }
+            // `(x ^ y) ^ y -> x` (and symmetric forms).
+            if insn.op == Opcode::Xor {
+                for (inner_side, other) in [(src1, src2), (src2, src1)] {
+                    if let Some(def) = facts.def(consts, inner_side, size) {
+                        if def.op == Opcode::Xor && def.size.get() == size && def.src.len() == 2 {
+                            if consts.same(def.src[1], other, size) {
+                                return Some(Simplification::CopyFrom(def.src[0]));
+                            }
+                            if consts.same(def.src[0], other, size) {
+                                return Some(Simplification::CopyFrom(def.src[1]));
+                            }
+                        }
+                    }
+                }
+            }
+            // Constant reassociation: (x op c1) op c2 -> x op (c1 op c2)
+            for (var_side, const_side) in [(src1, src2), (src2, src1)] {
+                let Some(c2) = consts.get_at(const_side, size, false) else {
+                    continue;
+                };
+                let Some(def) = facts.def(consts, var_side, size) else {
+                    continue;
+                };
+                if def.op != insn.op || def.size.get() != size || def.src.len() != 2 {
+                    continue;
+                }
+                let inner = consts
+                    .get_at(def.src[1], size, false)
+                    .map(|c1| (def.src[0], c1))
+                    .or_else(|| {
+                        consts
+                            .get_at(def.src[0], size, false)
+                            .map(|c1| (def.src[1], c1))
+                    });
+                if let Some((x, c1)) = inner {
+                    let combined = match insn.op {
+                        Opcode::And => at_width(c1 & c2, size, false),
+                        Opcode::Or => at_width(c1 | c2, size, false),
+                        Opcode::Xor => at_width(c1 ^ c2, size, false),
+                        _ => unreachable!(),
+                    };
+                    let combined_signed = at_width(combined, size, true);
+                    if combined_signed == info.identity {
+                        return Some(Simplification::CopyFrom(x));
+                    }
+                    if info.absorbing == Some(combined_signed) {
+                        return Some(Simplification::FoldToConst(combined_signed));
+                    }
+                    return Some(Simplification::ReplaceBinopConst {
+                        op: insn.op,
+                        lhs: x,
+                        rhs_const: combined,
+                    });
+                }
+            }
+            None
+        }
     }
 }
 
@@ -635,7 +874,35 @@ fn decided(insn: &Instruction, consts: &ConstMap, facts: &RunFacts) -> Option<Si
         .relation(consts, target, insn.size.get().max(1))?
     {
         Relation::Known(v) => Some(Simplification::FoldToConst(i128::from(v))),
-        Relation::Holds(_) => None,
+        Relation::Holds(cmp) => {
+            let CmpDomain::Int { signed } = cmp.domain else {
+                return None;
+            };
+            let op = cmp.mask.int_op(signed)?;
+            let src_typ = cmp.src_typ?;
+            let typ = insn.typ?;
+            if cmp.width == 0 {
+                return None;
+            }
+            // Idempotency: do not rewrite an instruction that is already this
+            // exact comparison on the same canonical operands.
+            if insn.op == op
+                && insn.src.len() == 2
+                && consts.same(insn.src[0], cmp.lhs, cmp.width)
+                && consts.same(insn.src[1], cmp.rhs, cmp.width)
+            {
+                return None;
+            }
+            let mut repl = Instruction::compare(
+                op,
+                target,
+                (cmp.lhs, cmp.rhs),
+                (src_typ, Bits::new(cmp.width)),
+                (typ, insn.size),
+            );
+            repl.pos = insn.pos;
+            Some(Simplification::Replace(Box::new(repl)))
+        }
     }
 }
 
@@ -829,8 +1096,25 @@ fn simplify_fcvt(
     eval_fcvt(insn.op, insn.size.get().max(1), fmt, a).map(Simplification::FoldToConst)
 }
 
-/// Fold an operation with no algebraic identities -- `-x`, `~x`, a
-/// population count -- when every operand is a known constant.
+/// Involutions: `-(-x) -> x` and `~(~x) -> x` at matching width.
+fn simplify_involution(
+    insn: &Instruction,
+    consts: &ConstMap,
+    facts: &RunFacts,
+) -> Option<Simplification> {
+    if insn.src.len() != 1 {
+        return None;
+    }
+    let size = insn.size.get().max(1);
+    let inner = facts.def(consts, insn.src[0], size)?;
+    if inner.op == insn.op && inner.size == insn.size && inner.src.len() == 1 {
+        return Some(Simplification::CopyFrom(inner.src[0]));
+    }
+    None
+}
+
+/// Fold an operation with no algebraic identities -- a population count,
+/// byte swap, bit scan -- when every operand is a known constant.
 fn simplify_of_consts(insn: &Instruction, consts: &ConstMap) -> Option<Simplification> {
     let mut ops = [0i128; 2];
     if insn.src.len() > ops.len() {
@@ -3610,5 +3894,188 @@ mod tests {
             fold_address_compare(Opcode::SetB, ("x", -8), ("x", 0)),
             None
         );
+    }
+
+    #[test]
+    fn instcombine_strength_reduces_power_of_two_mul_div_mod() {
+        let types = TypeTable::new(&Target::host());
+        let u32t = types.uint_id;
+
+        // x * 8 -> x << 3
+        let mut f = make_test_func_with_insn(
+            Instruction::binop(
+                Opcode::Mul,
+                PseudoId(3),
+                PseudoId(1),
+                PseudoId(2),
+                u32t,
+                Bits::new(32),
+            ),
+            vec![Pseudo::arg(PseudoId(1), 0), Pseudo::val(PseudoId(2), 8)],
+        );
+        assert!(run(&mut f, &types));
+        assert_eq!(f.blocks[0].insns[1].op, Opcode::Shl);
+        assert_eq!(f.const_val(f.blocks[0].insns[1].src[1]), Some(3));
+
+        // (unsigned)x / 16 -> x >> 4
+        let mut f = make_test_func_with_insn(
+            Instruction::binop(
+                Opcode::DivU,
+                PseudoId(3),
+                PseudoId(1),
+                PseudoId(2),
+                u32t,
+                Bits::new(32),
+            ),
+            vec![Pseudo::arg(PseudoId(1), 0), Pseudo::val(PseudoId(2), 16)],
+        );
+        assert!(run(&mut f, &types));
+        assert_eq!(f.blocks[0].insns[1].op, Opcode::Lsr);
+        assert_eq!(f.const_val(f.blocks[0].insns[1].src[1]), Some(4));
+
+        // (unsigned)x % 16 -> x & 15
+        let mut f = make_test_func_with_insn(
+            Instruction::binop(
+                Opcode::ModU,
+                PseudoId(3),
+                PseudoId(1),
+                PseudoId(2),
+                u32t,
+                Bits::new(32),
+            ),
+            vec![Pseudo::arg(PseudoId(1), 0), Pseudo::val(PseudoId(2), 16)],
+        );
+        assert!(run(&mut f, &types));
+        assert_eq!(f.blocks[0].insns[1].op, Opcode::And);
+        assert_eq!(f.const_val(f.blocks[0].insns[1].src[1]), Some(15));
+    }
+
+    #[test]
+    fn instcombine_reassociates_constants_and_cancels_involutions() {
+        let types = TypeTable::new(&Target::host());
+        let i32t = types.int_id;
+
+        // (x + 5) + 7 -> x + 12, -(-x) -> x, (x ^ y) ^ y -> x, x & 0xFFFFFFFFu -> x
+        let mut f = Function::new("reassoc", i32t);
+        f.add_pseudo(Pseudo::arg(PseudoId(1), 0)); // x
+        f.add_pseudo(Pseudo::arg(PseudoId(2), 1)); // y
+        f.add_pseudo(Pseudo::val(PseudoId(3), 5));
+        f.add_pseudo(Pseudo::val(PseudoId(4), 7));
+        f.add_pseudo(Pseudo::val(PseudoId(5), 0xFFFF_FFFFi128));
+        for id in 6..=14 {
+            f.add_pseudo(Pseudo::reg(PseudoId(id), id));
+        }
+        f.next_pseudo = 15;
+        let mut bb = BasicBlock::new(BasicBlockId(0));
+        bb.add_insn(Instruction::new(Opcode::Entry));
+        bb.add_insn(Instruction::binop(
+            Opcode::Add,
+            PseudoId(6),
+            PseudoId(1),
+            PseudoId(3),
+            i32t,
+            Bits::new(32),
+        ));
+        bb.add_insn(Instruction::binop(
+            Opcode::Add,
+            PseudoId(7),
+            PseudoId(6),
+            PseudoId(4),
+            i32t,
+            Bits::new(32),
+        ));
+        bb.add_insn(Instruction::unop(
+            Opcode::Neg,
+            PseudoId(8),
+            PseudoId(1),
+            i32t,
+            Bits::new(32),
+        ));
+        bb.add_insn(Instruction::unop(
+            Opcode::Neg,
+            PseudoId(9),
+            PseudoId(8),
+            i32t,
+            Bits::new(32),
+        ));
+        bb.add_insn(Instruction::binop(
+            Opcode::Xor,
+            PseudoId(10),
+            PseudoId(1),
+            PseudoId(2),
+            i32t,
+            Bits::new(32),
+        ));
+        bb.add_insn(Instruction::binop(
+            Opcode::Xor,
+            PseudoId(11),
+            PseudoId(10),
+            PseudoId(2),
+            i32t,
+            Bits::new(32),
+        ));
+        bb.add_insn(Instruction::binop(
+            Opcode::And,
+            PseudoId(12),
+            PseudoId(1),
+            PseudoId(5),
+            i32t,
+            Bits::new(32),
+        ));
+        bb.add_insn(Instruction::ret(Some(PseudoId(7))));
+        f.add_block(bb);
+        f.entry = BasicBlockId(0);
+
+        assert!(run(&mut f, &types));
+        assert_eq!(f.blocks[0].insns[2].op, Opcode::Add);
+        assert_eq!(f.blocks[0].insns[2].src[0], PseudoId(1));
+        assert_eq!(f.const_val(f.blocks[0].insns[2].src[1]), Some(12));
+        assert_eq!(f.blocks[0].insns[4].op, Opcode::Copy);
+        assert_eq!(f.blocks[0].insns[4].src[0], PseudoId(1));
+        assert_eq!(f.blocks[0].insns[6].op, Opcode::Copy);
+        assert_eq!(f.blocks[0].insns[6].src[0], PseudoId(1));
+        assert_eq!(f.blocks[0].insns[7].op, Opcode::Copy);
+        assert_eq!(f.blocks[0].insns[7].src[0], PseudoId(1));
+    }
+
+    #[test]
+    fn instcombine_rewrites_negated_comparison_via_relation_holds() {
+        let types = TypeTable::new(&Target::host());
+        let i32t = types.int_id;
+        let mut f = Function::new("neg_cmp", i32t);
+        f.add_pseudo(Pseudo::arg(PseudoId(1), 0));
+        f.add_pseudo(Pseudo::arg(PseudoId(2), 1));
+        f.add_pseudo(Pseudo::val(PseudoId(3), 0));
+        f.add_pseudo(Pseudo::reg(PseudoId(4), 4));
+        f.add_pseudo(Pseudo::reg(PseudoId(5), 5));
+        f.next_pseudo = 6;
+        let mut bb = BasicBlock::new(BasicBlockId(0));
+        bb.add_insn(Instruction::new(Opcode::Entry));
+        let cmp = Instruction::compare(
+            Opcode::SetLt,
+            PseudoId(4),
+            (PseudoId(1), PseudoId(2)),
+            (i32t, Bits::new(32)),
+            (i32t, Bits::new(32)),
+        );
+        bb.add_insn(cmp);
+        let eq0 = Instruction::compare(
+            Opcode::SetEq,
+            PseudoId(5),
+            (PseudoId(4), PseudoId(3)),
+            (i32t, Bits::new(32)),
+            (i32t, Bits::new(32)),
+        );
+        bb.add_insn(eq0);
+        bb.add_insn(Instruction::ret(Some(PseudoId(5))));
+        f.add_block(bb);
+        f.entry = BasicBlockId(0);
+
+        assert!(run(&mut f, &types));
+        let rewritten = &f.blocks[0].insns[2];
+        assert_eq!(rewritten.op, Opcode::SetGe);
+        assert_eq!(rewritten.src, vec![PseudoId(1), PseudoId(2)]);
+        // Idempotent on second run.
+        assert!(!run(&mut f, &types));
     }
 }

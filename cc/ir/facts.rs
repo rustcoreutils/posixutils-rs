@@ -29,6 +29,7 @@
 use super::constfold::{at_width, unambiguous_at, CmpDomain, Outcomes};
 use super::{Function, Instruction, Opcode, PseudoId, PseudoKind};
 use crate::float::FloatVal;
+use crate::types::TypeId;
 use std::collections::HashMap;
 
 /// The constant visible at a pseudo, seeing through `Copy` chains.
@@ -267,6 +268,7 @@ pub(crate) struct CmpFact {
     pub(crate) rhs: PseudoId,
     pub(crate) domain: CmpDomain,
     pub(crate) width: u32,
+    pub(crate) src_typ: Option<TypeId>,
 }
 
 /// What a 0-or-1 value says about the operands of the comparisons it was
@@ -346,6 +348,7 @@ impl CmpFacts {
                 rhs: consts.root(insn.src[1], width),
                 domain,
                 width,
+                src_typ: insn.src_typ,
             },
         );
     }
@@ -376,6 +379,7 @@ impl CmpFacts {
             rhs: consts.root(rhs, width),
             domain: CmpDomain::Float,
             width,
+            src_typ: None,
         };
         aligned_mask(pair, fact).is_some_and(|m| !m.contains(Outcomes::UN))
     }

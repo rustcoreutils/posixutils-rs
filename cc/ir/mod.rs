@@ -47,6 +47,7 @@ pub mod memexpand;
 pub mod memloc;
 pub mod objsize;
 pub(crate) mod padding;
+pub mod post_opt_checks;
 pub mod propagate;
 pub mod range;
 pub mod sccp;

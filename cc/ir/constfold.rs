@@ -180,6 +180,51 @@ impl Outcomes {
         })
     }
 
+    /// The integer comparison opcode true for exactly `self` in `signed`ness,
+    /// or `None` for empty/tautological masks (which fold to constants).
+    pub(crate) fn int_op(self, signed: bool) -> Option<Opcode> {
+        let m = self & Outcomes::ORDERED;
+        Some(match m.0 {
+            // EQ
+            2 => Opcode::SetEq,
+            // LT | GT
+            5 => Opcode::SetNe,
+            // LT
+            1 => {
+                if signed {
+                    Opcode::SetLt
+                } else {
+                    Opcode::SetB
+                }
+            }
+            // LT | EQ
+            3 => {
+                if signed {
+                    Opcode::SetLe
+                } else {
+                    Opcode::SetBe
+                }
+            }
+            // GT
+            4 => {
+                if signed {
+                    Opcode::SetGt
+                } else {
+                    Opcode::SetA
+                }
+            }
+            // GT | EQ
+            6 => {
+                if signed {
+                    Opcode::SetGe
+                } else {
+                    Opcode::SetAe
+                }
+            }
+            _ => return None,
+        })
+    }
+
     /// The one outcome two known values have; `None` is unordered.
     pub(crate) fn of_ordering(ord: Option<Ordering>) -> Outcomes {
         match ord {

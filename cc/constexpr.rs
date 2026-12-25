@@ -1528,3 +1528,315 @@ pub(crate) fn eval_pointer(env: &impl ConstEnv, scope: ConstScope, expr: &Expr) 
         _ => None,
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::parse::ast::{ConstCache, ExternalDecl, Stmt};
+    use crate::parse::parser::Parser;
+    use crate::strings::StringTable;
+    use crate::symbol::SymbolTable;
+    use crate::target::{Arch, Os};
+    use crate::token::lexer::Tokenizer;
+    use std::collections::HashMap;
+
+    struct TestEnv<'a> {
+        types: &'a TypeTable,
+        enums: HashMap<SymbolId, i128>,
+        consts: HashMap<SymbolId, i128>,
+        const_floats: HashMap<SymbolId, FloatVal>,
+        settle_deferred: bool,
+    }
+
+    impl<'a> TestEnv<'a> {
+        fn new(types: &'a TypeTable) -> Self {
+            Self {
+                types,
+                enums: HashMap::new(),
+                consts: HashMap::new(),
+                const_floats: HashMap::new(),
+                settle_deferred: true,
+            }
+        }
+    }
+
+    impl ConstEnv for TestEnv<'_> {
+        fn types(&self) -> &TypeTable {
+            self.types
+        }
+
+        fn ident_value(&self, sym: SymbolId, scope: ConstScope) -> Option<i128> {
+            if let Some(&v) = self.enums.get(&sym) {
+                return Some(v);
+            }
+            if scope == ConstScope::StaticInitializer {
+                return self.consts.get(&sym).copied();
+            }
+            None
+        }
+
+        fn deferred_builtin(&self, settled: i128, _scope: ConstScope) -> Option<i128> {
+            self.settle_deferred.then_some(settled)
+        }
+
+        fn float_ident_value(&self, sym: SymbolId, scope: ConstScope) -> Option<FloatVal> {
+            if scope == ConstScope::StaticInitializer {
+                return self.const_floats.get(&sym).copied();
+            }
+            None
+        }
+
+        fn subobject_value(&self, _expr: &Expr, _scope: ConstScope) -> Option<i128> {
+            None
+        }
+
+        fn float_subobject_value(&self, _expr: &Expr, _scope: ConstScope) -> Option<FloatVal> {
+            None
+        }
+    }
+
+    fn parse_stmt_expr_on(
+        target: &Target,
+        decls: &str,
+        expr_src: &str,
+    ) -> (Expr, TypeTable, StringTable, SymbolTable) {
+        let src = format!("{decls}\nvoid _test_fn(void) {{ (void)({expr_src}); }}\n");
+        let mut strings = StringTable::new();
+        let mut tok = Tokenizer::new(src.as_bytes(), 0, &mut strings);
+        let tokens = tok.tokenize();
+        let mut symbols = SymbolTable::new();
+        let mut types = TypeTable::new(target);
+        let mut parser = Parser::new(&tokens, &strings, &mut symbols, &mut types, Vec::new());
+        let tu = parser.parse_translation_unit().expect("parse TU");
+        let func = tu
+            .items
+            .iter()
+            .rev()
+            .find_map(|d| match d {
+                ExternalDecl::FunctionDef(f) => Some(f),
+                _ => None,
+            })
+            .expect("function def");
+        let Stmt::Block(items) = &func.body else {
+            panic!("expected block");
+        };
+        let crate::parse::ast::BlockItem::Statement(stmt) = &items[0] else {
+            panic!("expected stmt");
+        };
+        let Stmt::Expr(cast_expr) = stmt.as_ref() else {
+            panic!("expected expr stmt");
+        };
+        let ExprKind::Cast { expr, .. } = &cast_expr.kind else {
+            panic!("expected outer (void) cast");
+        };
+        ((**expr).clone(), types, strings, symbols)
+    }
+
+    #[test]
+    fn reduce_to_width_handles_signed_unsigned_and_edge_widths() {
+        assert_eq!(reduce_to_width(0xff, 8, false), -1);
+        assert_eq!(reduce_to_width(-1, 8, true), 255);
+        assert_eq!(reduce_to_width(5, 3, false), -3);
+        assert_eq!(reduce_to_width(-1, 3, true), 7);
+        assert_eq!(reduce_to_width(1, 1, false), -1);
+        assert_eq!(reduce_to_width(-1, 1, true), 1);
+        assert_eq!(reduce_to_width(1_i128 << 39, 40, false), -(1_i128 << 39));
+        assert_eq!(reduce_to_width(-1, 40, true), (1_i128 << 40) - 1);
+        assert_eq!(reduce_to_width(-42, 0, true), -42);
+        assert_eq!(reduce_to_width(-42, 128, true), -42);
+    }
+
+    #[test]
+    fn bool_and_unsigned_normalization_follow_c17() {
+        let target = Target::new(Arch::X86_64, Os::Linux);
+        for (expr_src, want) in [
+            ("(_Bool)2", 1),
+            ("(_Bool)0", 0),
+            ("(_Bool)(-5)", 1),
+            ("-1u / 3u", 1431655765),
+            ("(unsigned)-1 % 7u", 3),
+            ("(unsigned char)-1", 255),
+            ("(signed char)255", -1),
+        ] {
+            let (expr, types, _, _) = parse_stmt_expr_on(&target, "", expr_src);
+            let env = TestEnv::new(&types);
+            assert_eq!(
+                eval(&env, ConstScope::Standard, &expr),
+                Some(want),
+                "{expr_src}"
+            );
+        }
+    }
+
+    #[test]
+    fn signed_overflow_is_flagged_in_standard_and_rejected_in_array_bound() {
+        let target = Target::new(Arch::X86_64, Os::Linux);
+        for expr_src in [
+            "2147483647 + 1",
+            "(-2147483647 - 1) - 1",
+            "(-2147483647 - 1) / -1",
+            "(-2147483647 - 1) % -1",
+            "1073741824 * 2",
+        ] {
+            let (expr, types, _, _) = parse_stmt_expr_on(&target, "", expr_src);
+            let env = TestEnv::new(&types);
+            let std_res = eval_noting_overflow(&env, ConstScope::Standard, &expr);
+            assert!(
+                matches!(std_res, Some((_, true))),
+                "{expr_src}: Standard should wrap and mark overflow, got {std_res:?}"
+            );
+            assert_eq!(
+                eval(&env, ConstScope::ArrayBound, &expr),
+                None,
+                "{expr_src}: ArrayBound must refuse signed overflow"
+            );
+        }
+    }
+
+    #[test]
+    fn untaken_short_circuit_and_ternary_arms_do_not_overflow_or_fail() {
+        let target = Target::new(Arch::X86_64, Os::Linux);
+        for (expr_src, want) in [
+            ("0 && (1 / 0)", 0),
+            ("1 || (1 / 0)", 1),
+            ("1 ? 42 : (2147483647 + 1)", 42),
+            ("0 ? (1 / 0) : 99", 99),
+        ] {
+            let (expr, types, _, _) = parse_stmt_expr_on(&target, "", expr_src);
+            let env = TestEnv::new(&types);
+            assert_eq!(
+                eval_noting_overflow(&env, ConstScope::ArrayBound, &expr),
+                Some((want, false)),
+                "{expr_src}"
+            );
+        }
+    }
+
+    #[test]
+    fn division_and_modulo_by_zero_return_none() {
+        let target = Target::new(Arch::X86_64, Os::Linux);
+        for expr_src in ["1 / 0", "1 % 0", "1u / 0u", "1u % 0u"] {
+            let (expr, types, _, _) = parse_stmt_expr_on(&target, "", expr_src);
+            let env = TestEnv::new(&types);
+            assert_eq!(eval(&env, ConstScope::Standard, &expr), None, "{expr_src}");
+        }
+    }
+
+    #[test]
+    fn float_to_int_overflow_rejected_in_array_bound_only() {
+        let target = Target::new(Arch::X86_64, Os::Linux);
+        let (expr, types, _, _) = parse_stmt_expr_on(&target, "", "(int)1e300");
+        let env = TestEnv::new(&types);
+        assert_eq!(eval(&env, ConstScope::ArrayBound, &expr), None);
+        assert!(eval(&env, ConstScope::Standard, &expr).is_some());
+
+        let (ok_expr, ok_types, _, _) = parse_stmt_expr_on(&target, "", "(int)42.75");
+        let ok_env = TestEnv::new(&ok_types);
+        assert_eq!(eval(&ok_env, ConstScope::ArrayBound, &ok_expr), Some(42));
+    }
+
+    #[test]
+    fn const_scope_controls_const_object_visibility() {
+        let target = Target::new(Arch::X86_64, Os::Linux);
+        let (expr, types, strings, symbols) =
+            parse_stmt_expr_on(&target, "enum { E = 10 }; const int C = 5;", "E + C");
+        let e_sym = symbols
+            .lookup_id(
+                strings.lookup("E").unwrap(),
+                crate::symbol::Namespace::Ordinary,
+            )
+            .unwrap();
+        let c_sym = symbols
+            .lookup_id(
+                strings.lookup("C").unwrap(),
+                crate::symbol::Namespace::Ordinary,
+            )
+            .unwrap();
+        let mut env = TestEnv::new(&types);
+        env.enums.insert(e_sym, 10);
+        env.consts.insert(c_sym, 5);
+
+        assert_eq!(eval(&env, ConstScope::Standard, &expr), None);
+        assert_eq!(eval(&env, ConstScope::ArrayBound, &expr), None);
+        assert_eq!(eval(&env, ConstScope::StaticInitializer, &expr), Some(15));
+    }
+
+    #[test]
+    fn sizeof_alignof_and_offsetof_swept_across_all_supported_targets() {
+        for target in Target::all_supported() {
+            let want_ld = if target.arch == Arch::Aarch64 && target.os == Os::MacOS {
+                8
+            } else {
+                16
+            };
+            let (sz, types, _, _) = parse_stmt_expr_on(&target, "", "sizeof(long double)");
+            let env = TestEnv::new(&types);
+            assert_eq!(
+                eval(&env, ConstScope::Standard, &sz),
+                Some(want_ld),
+                "{target:?}"
+            );
+
+            let (off, types2, _, _) = parse_stmt_expr_on(
+                &target,
+                "struct S { char a; long b; };",
+                "__builtin_offsetof(struct S, b)",
+            );
+            let env2 = TestEnv::new(&types2);
+            assert_eq!(eval(&env2, ConstScope::Standard, &off), Some(8));
+
+            let (al, types3, _, _) = parse_stmt_expr_on(&target, "", "_Alignof(long)");
+            let env3 = TestEnv::new(&types3);
+            assert_eq!(eval(&env3, ConstScope::Standard, &al), Some(8));
+        }
+    }
+
+    #[test]
+    fn eval_for_cache_leaves_deferred_builtin_unknown_and_caches_pure_constants() {
+        let target = Target::new(Arch::X86_64, Os::Linux);
+        let (pure, types, _, _) = parse_stmt_expr_on(&target, "", "6 * 7");
+        let env = TestEnv::new(&types);
+        assert_eq!(eval_for_cache(&env, &pure), ConstCache::Int(42));
+
+        let (deferred, types2, _, _) =
+            parse_stmt_expr_on(&target, "int x;", "__builtin_constant_p(x)");
+        let env2 = TestEnv::new(&types2);
+        assert_eq!(eval_for_cache(&env2, &deferred), ConstCache::Unknown);
+    }
+
+    #[test]
+    fn eval_float_complex_truth_and_pointer_constants() {
+        let target = Target::new(Arch::X86_64, Os::Linux);
+
+        let (f_expr, f_types, _, _) = parse_stmt_expr_on(&target, "", "1.5 + 2.25");
+        let f_env = TestEnv::new(&f_types);
+        let fv = eval_float(&f_env, ConstScope::Standard, &f_expr).expect("float const");
+        assert!((fv.to_f64() - 3.75).abs() < 1e-12);
+
+        let (c_expr, c_types, _, _) =
+            parse_stmt_expr_on(&target, "", "(1.0 + 2.0i) + (3.0 + 4.0i)");
+        let c_env = TestEnv::new(&c_types);
+        let cv = eval_complex(&c_env, ConstScope::Standard, &c_expr).expect("complex const");
+        assert!((cv.0.to_f64() - 4.0).abs() < 1e-12);
+        assert!((cv.1.to_f64() - 6.0).abs() < 1e-12);
+
+        let (t_true, tt_types, _, _) = parse_stmt_expr_on(&target, "", "0.5");
+        let (t_false, tf_types, _, _) = parse_stmt_expr_on(&target, "", "0.0");
+        assert_eq!(
+            eval_truth(&TestEnv::new(&tt_types), ConstScope::Standard, &t_true),
+            Some(true)
+        );
+        assert_eq!(
+            eval_truth(&TestEnv::new(&tf_types), ConstScope::Standard, &t_false),
+            Some(false)
+        );
+
+        let (p_expr, p_types, _, _) = parse_stmt_expr_on(
+            &target,
+            "struct P { int a; int b; };",
+            "&((struct P *)0)->b",
+        );
+        let p_env = TestEnv::new(&p_types);
+        assert_eq!(eval_pointer(&p_env, ConstScope::Standard, &p_expr), Some(4));
+    }
+}

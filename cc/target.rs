@@ -2566,6 +2566,17 @@ impl Target {
         Self::with_libc(arch, os, Libc::default_for_os(os))
     }
 
+    /// All supported codegen targets (x86-64 Linux, AArch64 Linux, AArch64 macOS,
+    /// x86-64 macOS) for multi-target unit tests.
+    pub fn all_supported() -> [Self; 4] {
+        [
+            Self::new(Arch::X86_64, Os::Linux),
+            Self::new(Arch::Aarch64, Os::Linux),
+            Self::new(Arch::Aarch64, Os::MacOS),
+            Self::new(Arch::X86_64, Os::MacOS),
+        ]
+    }
+
     /// Create target for a specific arch/os/libc combination
     pub fn with_libc(arch: Arch, os: Os, libc: Libc) -> Self {
         let pointer_width = 64;

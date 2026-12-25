@@ -2143,23 +2143,58 @@ float without_proto(a) float a; { return a; }
 float with_double_proto(double a);
 float with_double_proto(a) float a; { return a; }
 ";
-    let module = linearize_source(src, &Target::host());
-    assert!(
-        !insns_of(&module, "with_proto")
-            .iter()
-            .any(|i| i.op == Opcode::FCvtF),
-        "prototyped K&R float parameter should arrive as float, not double"
-    );
-    assert!(
-        insns_of(&module, "without_proto")
-            .iter()
-            .any(|i| i.op == Opcode::FCvtF),
-        "unprototyped K&R float parameter should narrow from double"
-    );
-    assert!(
-        insns_of(&module, "with_double_proto")
-            .iter()
-            .any(|i| i.op == Opcode::FCvtF),
-        "K&R float parameter matching a double prototype should narrow from double"
-    );
+    for target in Target::all_supported() {
+        let module = linearize_source(src, &target);
+        assert!(
+            !insns_of(&module, "with_proto")
+                .iter()
+                .any(|i| i.op == Opcode::FCvtF),
+            "{target:?}: prototyped K&R float parameter should arrive as float, not double"
+        );
+        assert!(
+            insns_of(&module, "without_proto")
+                .iter()
+                .any(|i| i.op == Opcode::FCvtF),
+            "{target:?}: unprototyped K&R float parameter should narrow from double"
+        );
+        assert!(
+            insns_of(&module, "with_double_proto")
+                .iter()
+                .any(|i| i.op == Opcode::FCvtF),
+            "{target:?}: K&R float parameter matching a double prototype should narrow from double"
+        );
+    }
+}
+
+#[test]
+fn test_linearize_core_constructs_across_all_supported_targets() {
+    let src = r#"
+struct Pair { int a; long b; };
+struct Bits { int s : 5; unsigned u : 11; };
+
+long sum_pair(struct Pair p) { return p.a + p.b; }
+int read_bits(struct Bits b) { return b.s + (int)b.u; }
+long double ld_add(long double a, long double b) { return a + b; }
+double _Complex c_add(double _Complex a, double _Complex b) { return a + b; }
+int dispatch(int x) {
+    switch (x) {
+    case 0: return 10;
+    case 1: return 20;
+    case 2: return 30;
+    default: return -1;
+    }
+}
+int atomic_inc(_Atomic int *p) { return __c11_atomic_fetch_add(p, 1, 5); }
+"#;
+    for target in Target::all_supported() {
+        let module = linearize_source(src, &target);
+        assert_eq!(module.functions.len(), 6, "{target:?}");
+        for func in &module.functions {
+            assert!(
+                !func.blocks.is_empty(),
+                "{target:?}: empty function {}",
+                func.name
+            );
+        }
+    }
 }

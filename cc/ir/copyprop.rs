@@ -294,4 +294,128 @@ mod tests {
             assert_eq!(run(&mut f, &types), forwarded, "{v}");
         }
     }
+
+    #[test]
+    fn copyprop_resolves_chained_copies_across_all_targets() {
+        for target in Target::all_supported() {
+            let types = TypeTable::new(&target);
+            let int = types.int_id;
+            let mut f = func_of(
+                vec![
+                    Instruction::binop(
+                        Opcode::Add,
+                        PseudoId(1),
+                        PseudoId(0),
+                        PseudoId(0),
+                        int,
+                        Bits::new(32),
+                    ),
+                    Instruction::unop(Opcode::Copy, PseudoId(2), PseudoId(1), int, Bits::new(32)),
+                    Instruction::unop(Opcode::Copy, PseudoId(3), PseudoId(2), int, Bits::new(32)),
+                    Instruction::ret(Some(PseudoId(3))),
+                ],
+                (0..4).map(|i| Pseudo::reg(PseudoId(i), i)).collect(),
+            );
+            assert!(run(&mut f, &types));
+            assert_eq!(f.blocks[0].insns[4].src, vec![PseudoId(1)]);
+            assert!(!run(&mut f, &types));
+        }
+    }
+
+    #[test]
+    fn copyprop_does_not_forward_sym_target_copies() {
+        let types = TypeTable::new(&Target::host());
+        let int = types.int_id;
+        let mut f = func_of(
+            vec![
+                Instruction::binop(
+                    Opcode::Add,
+                    PseudoId(1),
+                    PseudoId(0),
+                    PseudoId(0),
+                    int,
+                    Bits::new(32),
+                ),
+                Instruction::unop(Opcode::Copy, PseudoId(2), PseudoId(1), int, Bits::new(32)),
+                Instruction::ret(Some(PseudoId(2))),
+            ],
+            vec![
+                Pseudo::reg(PseudoId(0), 0),
+                Pseudo::reg(PseudoId(1), 1),
+                Pseudo::sym(PseudoId(2), "slot.0".into()),
+            ],
+        );
+        assert!(!run(&mut f, &types));
+        assert_eq!(f.blocks[0].insns[3].src, vec![PseudoId(2)]);
+    }
+
+    #[test]
+    fn copyprop_leaves_asm_and_phi_uses_untouched() {
+        let types = TypeTable::new(&Target::host());
+        let int = types.int_id;
+        let mut asm = Instruction::new(Opcode::Asm);
+        asm.src.push(PseudoId(2));
+        let mut phi = Instruction::new(Opcode::Phi);
+        phi.target = Some(PseudoId(3));
+        phi.src.push(PseudoId(2));
+        let mut f = func_of(
+            vec![
+                Instruction::binop(
+                    Opcode::Add,
+                    PseudoId(1),
+                    PseudoId(0),
+                    PseudoId(0),
+                    int,
+                    Bits::new(32),
+                ),
+                Instruction::unop(Opcode::Copy, PseudoId(2), PseudoId(1), int, Bits::new(32)),
+                asm,
+                phi,
+            ],
+            (0..4).map(|i| Pseudo::reg(PseudoId(i), i)).collect(),
+        );
+        assert!(!run(&mut f, &types));
+        assert_eq!(f.blocks[0].insns[3].src, vec![PseudoId(2)]);
+        assert_eq!(f.blocks[0].insns[4].src, vec![PseudoId(2)]);
+    }
+
+    #[test]
+    fn copyprop_forwards_arg_copy_but_not_float_constant() {
+        let types = TypeTable::new(&Target::host());
+        let (int, dbl) = (types.int_id, types.double_id);
+
+        // Exact-width copy of PseudoKind::Arg(0) forwards.
+        let mut f = Function::new("f", int);
+        f.params.push(("a".into(), int));
+        f.add_pseudo(Pseudo::arg(PseudoId(0), 0));
+        f.add_pseudo(Pseudo::reg(PseudoId(1), 1));
+        let mut bb = BasicBlock::new(BasicBlockId(0));
+        bb.add_insn(Instruction::new(Opcode::Entry));
+        bb.add_insn(Instruction::unop(
+            Opcode::Copy,
+            PseudoId(1),
+            PseudoId(0),
+            int,
+            Bits::new(32),
+        ));
+        bb.add_insn(Instruction::ret(Some(PseudoId(1))));
+        f.add_block(bb);
+        f.entry = BasicBlockId(0);
+        assert!(run(&mut f, &types));
+        assert_eq!(f.blocks[0].insns[2].src, vec![PseudoId(0)]);
+
+        // Float-typed copy of a constant value is NOT forwarded.
+        let mut f2 = func_of(
+            vec![
+                Instruction::unop(Opcode::Copy, PseudoId(2), PseudoId(1), dbl, Bits::new(64)),
+                Instruction::ret(Some(PseudoId(2))),
+            ],
+            vec![
+                Pseudo::reg(PseudoId(0), 0),
+                Pseudo::val(PseudoId(1), 0),
+                Pseudo::reg(PseudoId(2), 2),
+            ],
+        );
+        assert!(!run(&mut f2, &types));
+    }
 }

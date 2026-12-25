@@ -308,3 +308,183 @@ impl<I: LirInst + EmitAsm> CodeGenBase<I> {
         self.push_directive(Directive::QuadSym(Symbol::extern_sym(PERSONALITY)));
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::arch::x86_64::lir::X86Inst;
+    use crate::ir::{BasicBlock, BasicBlockId, Opcode};
+    use crate::target::{Arch, Cfi, Os, Target};
+    use crate::types::TypeTable;
+
+    fn fn_with_pad(with_pad: bool) -> (Function, Instruction) {
+        let types = TypeTable::new(&Target::new(Arch::X86_64, Os::Linux));
+        let mut f = Function::new("cleanup_fn", types.void_id);
+        let mut b0 = BasicBlock::new(BasicBlockId(0));
+        b0.add_insn(Instruction::new(Opcode::Entry));
+        let mut call = Instruction::new(Opcode::Call);
+        if with_pad {
+            call.extra_mut().landing_pad = Some(BasicBlockId(1));
+        }
+        b0.add_insn(call.clone());
+        b0.add_insn(Instruction::ret(None));
+        f.add_block(b0);
+        f.entry = BasicBlockId(0);
+        (f, call)
+    }
+
+    fn directives_of(base: &CodeGenBase<X86Inst>) -> Vec<&Directive> {
+        base.lir_buffer
+            .iter()
+            .filter_map(|i| match i {
+                X86Inst::Directive(d) => Some(d),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn has_landing_pads_detects_pad_presence() {
+        let (plain, _) = fn_with_pad(false);
+        let (with_pad, _) = fn_with_pad(true);
+        assert!(!has_landing_pads(&plain));
+        assert!(has_landing_pads(&with_pad));
+    }
+
+    #[test]
+    fn no_cfi_or_no_pads_emits_no_eh_tables() {
+        let (with_pad, call) = fn_with_pad(true);
+        let mut base: CodeGenBase<X86Inst> = CodeGenBase::new(Target::new(Arch::X86_64, Os::Linux));
+        base.cfi = Cfi::Omitted;
+        base.eh_begin_function(&with_pad, true);
+        assert!(base.eh_call_begin(&call, CallArgsArea::Fixed(16)).is_none());
+        base.eh_end_function();
+        base.emit_eh_tables(true);
+        assert!(directives_of(&base).is_empty());
+
+        let (plain, plain_call) = fn_with_pad(false);
+        let mut base2: CodeGenBase<X86Inst> =
+            CodeGenBase::new(Target::new(Arch::X86_64, Os::Linux));
+        base2.cfi = Cfi::EhFrame;
+        base2.eh_begin_function(&plain, true);
+        assert!(base2
+            .eh_call_begin(&plain_call, CallArgsArea::Fixed(0))
+            .is_none());
+        base2.eh_end_function();
+        base2.emit_eh_tables(true);
+        assert!(directives_of(&base2).is_empty());
+    }
+
+    #[test]
+    fn personality_and_lsda_encodings_match_target_and_pic_mode() {
+        let (func, call) = fn_with_pad(true);
+        let cases = [
+            (
+                Target::new(Arch::X86_64, Os::Linux),
+                true,
+                INDIRECT_PCREL_SDATA4,
+                PERSONALITY_REF,
+                PCREL_SDATA4,
+                true,
+            ),
+            (
+                Target::new(Arch::X86_64, Os::Linux),
+                false,
+                UDATA4,
+                PERSONALITY,
+                UDATA4,
+                false,
+            ),
+            (
+                Target::new(Arch::Aarch64, Os::MacOS),
+                true,
+                INDIRECT_PCREL_SDATA4,
+                PERSONALITY,
+                PCREL,
+                false,
+            ),
+        ];
+        for (target, pic, want_pers_enc, want_pers_sym, want_lsda_enc, want_comdat_ref) in cases {
+            let mut base: CodeGenBase<X86Inst> = CodeGenBase::new(target);
+            base.cfi = Cfi::EhFrame;
+            base.current_fn = func.name.clone();
+            base.eh_begin_function(&func, pic);
+            let site = base.eh_call_begin(&call, CallArgsArea::Fixed(0));
+            assert!(site.is_some());
+            base.eh_call_end(site);
+            base.eh_end_function();
+            base.emit_eh_tables(pic);
+
+            let dirs = directives_of(&base);
+            assert!(dirs.iter().any(|d| matches!(
+                d,
+                Directive::CfiPersonality { encoding, sym }
+                    if *encoding == want_pers_enc && sym.name == want_pers_sym
+            )));
+            assert!(dirs.iter().any(|d| matches!(
+                d,
+                Directive::CfiLsda { encoding, .. } if *encoding == want_lsda_enc
+            )));
+            assert!(dirs.iter().any(|d| matches!(d, Directive::GccExceptTable)));
+            let has_ref = dirs
+                .iter()
+                .any(|d| matches!(d, Directive::ComdatData(sym) if sym.name == PERSONALITY_REF));
+            assert_eq!(has_ref, want_comdat_ref);
+        }
+    }
+
+    #[test]
+    fn fixed_args_size_deduplicates_identical_cfi_gnu_args_size() {
+        let (func, call) = fn_with_pad(true);
+        let mut base: CodeGenBase<X86Inst> = CodeGenBase::new(Target::new(Arch::X86_64, Os::Linux));
+        base.cfi = Cfi::EhFrame;
+        base.current_fn = func.name.clone();
+        base.eh_begin_function(&func, true);
+        // Starts at 0 -> Fixed(0) emits nothing, Fixed(16) emits 16, second Fixed(16) skipped, Fixed(32) emits 32.
+        for bytes in [0, 16, 16, 32] {
+            let s = base.eh_call_begin(&call, CallArgsArea::Fixed(bytes));
+            base.eh_call_end(s);
+        }
+        base.eh_end_function();
+
+        let sizes: Vec<i64> = directives_of(&base)
+            .into_iter()
+            .filter_map(|d| match d {
+                Directive::CfiGnuArgsSize(n) => Some(*n),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(sizes, vec![16, 32]);
+    }
+
+    #[test]
+    fn realigned_call_area_records_sp_detour_and_resets_args_size() {
+        let (func, call) = fn_with_pad(true);
+        let mut base: CodeGenBase<X86Inst> =
+            CodeGenBase::new(Target::new(Arch::Aarch64, Os::MacOS));
+        base.cfi = Cfi::EhFrame;
+        base.current_fn = func.name.clone();
+        base.eh_begin_function(&func, true);
+
+        let s1 = base.eh_call_begin(&call, CallArgsArea::Fixed(16));
+        base.eh_call_end(s1);
+        let s2 = base.eh_call_begin(&call, CallArgsArea::Realigned { saved_sp: 24 });
+        assert!(s2.is_some());
+        base.eh_call_end(s2);
+
+        let detours = base.take_eh_detours();
+        assert_eq!(detours.len(), 1);
+        assert_eq!(detours[0].saved_sp, 24);
+        assert_eq!(detours[0].pad, Label::block("cleanup_fn", 1));
+        assert!(base.take_eh_detours().is_empty());
+
+        let sizes: Vec<i64> = directives_of(&base)
+            .into_iter()
+            .filter_map(|d| match d {
+                Directive::CfiGnuArgsSize(n) => Some(*n),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(sizes, vec![16, 0]);
+    }
+}

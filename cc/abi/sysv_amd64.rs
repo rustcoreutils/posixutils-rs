@@ -679,8 +679,10 @@ impl Abi for SysVAmd64Abi {
             return self.classify_aggregate(ty, types, false);
         }
 
-        // Arrays decay to pointers in parameter context
-        if kind == TypeKind::Array {
+        // Arrays decay to pointers in parameter context. On System V AMD64,
+        // `__builtin_va_list` is `struct __va_list_tag[1]`, so as a parameter
+        // it also decays to a pointer in one GP register.
+        if kind == TypeKind::Array || kind == TypeKind::VaList {
             return ArgClass::Direct {
                 classes: vec![RegClass::Integer],
                 size_bits: Bits::new(64), // Pointer size

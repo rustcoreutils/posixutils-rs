@@ -20,10 +20,12 @@
 // but nothing outside the crate has any business with them. What leaves the
 // crate is the `pub use` below.
 pub(crate) mod aapcs64;
+pub mod layout;
 mod sysv_amd64;
 mod win64;
 
 pub use aapcs64::Aapcs64Abi;
+pub use layout::{ArgLoc, ArgReg, CallLayout, RegPiece, RetLoc};
 pub use sysv_amd64::{
     param_is_ignored, param_is_memory_class, sse_struct_regs, struct_param_classes, SysVAmd64Abi,
 };

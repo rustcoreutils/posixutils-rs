@@ -870,112 +870,74 @@ pub struct ParamLayout {
 /// the ones that overflow their registers by `stacked` -- the rule the caller
 /// placed them by.
 ///
-/// The one implementation of the rule: `allocate_arguments` binds each
-/// parameter's pseudo to its place, and `va_start` reads the totals to know
-/// where the variadic arguments begin. It used to be two walks that each
-/// classified for themselves, and they disagreed twice -- a composite over
-/// sixteen bytes travels as a pointer (one register, or one eight-byte stack
-/// slot) where the tally charged its whole size, and a zero-sized parameter
-/// takes nothing where the tally charged a register -- so `va_arg` read the
-/// wrong slot.
+/// Delegates to [`crate::abi::CallLayout::aapcs64`] so caller, allocator,
+/// prologue, and `va_start` share one placement calculation.
 pub fn param_layout(
     params: &[(String, TypeId)],
     types: &TypeTable,
     stacked: StackedArgs,
 ) -> ParamLayout {
-    use crate::abi::{Aapcs64Abi, Abi, ArgClass, RegClass};
-    const REGS: usize = 8;
-    let abi = Aapcs64Abi::new();
-    let mut ngrn = 0usize;
-    let mut nsrn = 0usize;
-    let mut next = IncomingOff::FIRST;
-    let mut places = Vec::with_capacity(params.len());
-    for (_, typ) in params {
-        let typ = *typ;
-        let stack = |next: &mut IncomingOff, fp: bool| ParamPlace::Stack {
-            at: IncomingOff::take(next, stacked.slot(types, typ)),
-            fp,
-        };
-        let place = match abi.classify_param(typ, types) {
-            // Float / double / _Float16 / long double: one V register.
-            ArgClass::Direct { classes, .. }
-                if classes.len() == 1 && classes[0] == RegClass::Sse =>
-            {
-                let place = if nsrn < REGS {
-                    ParamPlace::Fp {
-                        first: nsrn,
+    use crate::abi::{ArgLoc, ArgReg, CallLayout};
+    use crate::target::{Arch, Os, Target};
+
+    let os = match stacked {
+        StackedArgs::Natural => Os::MacOS,
+        StackedArgs::Granules => Os::Linux,
+    };
+    let target = Target::new(Arch::Aarch64, os);
+    let param_types: Vec<TypeId> = params.iter().map(|(_, ty)| *ty).collect();
+    let layout = CallLayout::aapcs64(
+        &param_types,
+        None,
+        types.void_id,
+        types,
+        &target,
+        crate::diag::Position::default(),
+    );
+
+    let first_off = IncomingOff::FIRST.displacement();
+    let places = layout
+        .args
+        .iter()
+        .map(|loc| match loc {
+            ArgLoc::Ignored => ParamPlace::Absent,
+            ArgLoc::Regs { pieces, .. } => match pieces.first().map(|p| p.reg) {
+                Some(ArgReg::Fp(first)) => ParamPlace::Fp {
+                    first: first as usize,
+                    count: pieces.len(),
+                },
+                Some(ArgReg::Gp(first)) => ParamPlace::Gp {
+                    first: first as usize,
+                    count: pieces.len(),
+                },
+                None => ParamPlace::Absent,
+            },
+            ArgLoc::Stack { offset, is_fp, .. } => ParamPlace::Stack {
+                at: IncomingOff(first_off + *offset),
+                fp: *is_fp,
+            },
+            ArgLoc::ByRef { ptr, .. } => match ptr.as_ref() {
+                ArgLoc::Regs { pieces, .. } => match pieces.first().map(|p| p.reg) {
+                    Some(ArgReg::Gp(first)) => ParamPlace::Gp {
+                        first: first as usize,
                         count: 1,
-                    }
-                } else {
-                    stack(&mut next, true)
-                };
-                nsrn += 1;
-                place
-            }
-            // An HFA -- a `_Complex`, or a small homogeneous struct -- in
-            // `count` consecutive V registers. Once one is stacked, NSRN
-            // becomes 8 and every later floating-point argument follows it
-            // there (§6.4.2), unlike System V.
-            ArgClass::Hfa { count, .. } => {
-                let count = count as usize;
-                if nsrn + count <= REGS {
-                    let place = ParamPlace::Fp { first: nsrn, count };
-                    nsrn += count;
-                    place
-                } else {
-                    nsrn = REGS;
-                    stack(&mut next, true)
-                }
-            }
-            // A 128-bit integer, or a composite of at most sixteen bytes that
-            // is not an HFA: two consecutive X registers, starting at an even
-            // NGRN when the type is 16-aligned (stage C.10). Not fitting sends
-            // it, and everything after it, to the stack (C.11).
-            class
-                if matches!(&class, ArgClass::Direct { classes, .. }
-                    if classes.len() == 2
-                        && classes.iter().all(|c| *c == RegClass::Integer)) =>
-            {
-                match crate::abi::aapcs64::gr_run_start(types, typ, ngrn, 2, REGS, stacked) {
-                    Some(first) => {
-                        ngrn = first + 2;
-                        ParamPlace::Gp { first, count: 2 }
-                    }
-                    None => {
-                        ngrn = REGS;
-                        stack(&mut next, false)
-                    }
-                }
-            }
-            ArgClass::Ignore => ParamPlace::Absent,
-            // gcc's floating vector of four bytes or fewer: on the stack
-            // whatever is left, and NGRN becomes 8 behind it.
-            ArgClass::Stacked { .. } => {
-                ngrn = REGS;
-                stack(&mut next, false)
-            }
-            // Integer, pointer and everything else -- including a composite
-            // over sixteen bytes, which travels as a pointer to a copy (stage
-            // C.4) -- takes one X register or one eight-byte slot.
-            _ => {
-                if ngrn < REGS {
-                    ngrn += 1;
-                    ParamPlace::Gp {
-                        first: ngrn - 1,
-                        count: 1,
-                    }
-                } else {
-                    stack(&mut next, false)
-                }
-            }
-        };
-        places.push(place);
-    }
+                    },
+                    _ => unreachable!("ByRef pointer must live in a GP register"),
+                },
+                ArgLoc::Stack { offset, .. } => ParamPlace::Stack {
+                    at: IncomingOff(first_off + *offset),
+                    fp: false,
+                },
+                _ => unreachable!("ByRef pointer must be Regs or Stack"),
+            },
+        })
+        .collect();
+
     ParamLayout {
         places,
-        ngrn: ngrn.min(REGS),
-        nsrn: nsrn.min(REGS),
-        stack_end: next,
+        ngrn: layout.gp_used as usize,
+        nsrn: layout.fp_used as usize,
+        stack_end: IncomingOff(first_off + layout.stack_end),
     }
 }
 

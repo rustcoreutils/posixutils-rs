@@ -197,6 +197,69 @@ pub struct FnDie {
     pub vars: Vec<VarDie>,
 }
 
+/// Record a function's DWARF DIE (parameters in declaration order followed by
+/// sorted user locals). Shared by both x86-64 and AArch64 backends (CALL-9),
+/// parameterized only by the backend's `PseudoId -> Option<VarLocation>` query.
+pub fn collect_fn_die<I: LirInst + EmitAsm>(
+    base: &mut CodeGenBase<I>,
+    func: &crate::ir::Function,
+    types: &TypeTable,
+    end_label: String,
+    mut local_loc: impl FnMut(crate::ir::PseudoId) -> Option<VarLocation>,
+) {
+    let mut vars = Vec::new();
+    let mut param_names: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    for (param_name, param_typ) in &func.params {
+        if param_name.is_empty() || param_name == "__sret" || param_name.starts_with('.') {
+            continue;
+        }
+        param_names.insert(param_name.as_str());
+        let loc = func
+            .locals
+            .get(param_name)
+            .and_then(|local| local_loc(local.sym));
+        vars.push(VarDie {
+            name: param_name.clone(),
+            typ: *param_typ,
+            decl_line: 0,
+            is_param: true,
+            loc,
+        });
+    }
+
+    let mut names: Vec<&String> = func.locals.keys().collect();
+    names.sort();
+    for name in names {
+        if param_names.contains(name.as_str()) {
+            continue;
+        }
+        let local = &func.locals[name];
+        if local.synthetic || name.starts_with('.') {
+            continue;
+        }
+        vars.push(VarDie {
+            name: name.clone(),
+            typ: local.typ,
+            decl_line: 0,
+            is_param: false,
+            loc: local_loc(local.sym),
+        });
+    }
+
+    let ret_typ = (types.kind(func.return_type) != TypeKind::Void).then_some(func.return_type);
+    let (eff_stream, eff_line, _) = crate::diag::resolve_position(base.func_pos);
+
+    base.fn_dies.push(FnDie {
+        name: func.name.clone(),
+        external: !func.is_static,
+        decl_file: base.source_files.file_of(eff_stream).unwrap_or(0),
+        decl_line: eff_line,
+        end_label,
+        ret_typ,
+        vars,
+    });
+}
+
 // DWARF Generation Functions
 
 /// Generate the abbreviation table for a minimal compile unit.

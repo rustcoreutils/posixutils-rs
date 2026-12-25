@@ -14,7 +14,7 @@
 use crate::ir::{Function, Module};
 use std::collections::HashSet;
 
-/// The landing pads of a unit built for branch protection.
+/// The indirect-branch target sites of a unit built for branch protection.
 ///
 /// Each backend marks four kinds of place, each of which an indirect branch
 /// reaches: the entries this plans ([`Self::entry`]) and the labels it plans
@@ -23,7 +23,7 @@ use std::collections::HashSet;
 /// landing pad, and the resume point of `__builtin_setjmp`, which the
 /// backends find as they emit them.
 #[derive(Debug, Default)]
-pub struct LandingPads {
+pub struct BranchTargets {
     /// The functions built for branch protection.
     protected: HashSet<String>,
     /// Whether the function being emitted is one ([`Self::enter`]).
@@ -32,7 +32,7 @@ pub struct LandingPads {
     labels: HashSet<String>,
 }
 
-impl LandingPads {
+impl BranchTargets {
     /// Where an indirect branch may land in `module`, as gcc decides: the
     /// entry of every function but a static one only ever called directly --
     /// which gcc knows only when `optimizing`, so at -O0 every function is
@@ -40,7 +40,7 @@ impl LandingPads {
     /// address may be taken in code, in an initializer or by an alias; one
     /// that runs from `.init_array` or `.fini_array`, or that `used` keeps
     /// for whoever names it, is reached indirectly too. A function whose type
-    /// is `nocf_check` asked for no landing pad. Nothing at all in a function
+    /// is `nocf_check` asked for no target marker. Nothing at all in a function
     /// that `protect` does not answer for: on x86-64 the unit's
     /// `-fcf-protection` decides for all, on aarch64 each function's own
     /// branch protection.
@@ -101,7 +101,7 @@ impl LandingPads {
         self.active
     }
 
-    /// Whether function `name` starts with a landing pad.
+    /// Whether function `name` starts with an indirect-branch target marker.
     pub fn entry(&self, name: &str) -> bool {
         self.entries.contains(name)
     }

@@ -13,10 +13,10 @@ pub const DEFAULT_LIR_BUFFER_CAPACITY: usize = 5000;
 
 pub mod aarch64;
 pub mod asm_constraints;
+pub mod branch_targets;
 pub mod codegen;
 pub mod dwarf;
 pub mod eh;
-pub mod landing_pads;
 pub mod lir;
 pub mod mapping;
 pub mod regalloc;

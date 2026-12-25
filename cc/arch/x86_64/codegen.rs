@@ -42,15 +42,10 @@ pub struct X86_64CodeGen {
     pub(super) pseudos: crate::arch::codegen::PseudoTable,
     /// Callee-saved registers used in current function (for epilogue)
     pub(super) callee_saved_regs: Vec<Reg>,
-    /// Offset to add to stack locations to account for callee-saved registers
-    pub(super) callee_saved_offset: i64,
-    /// Bytes the prologue allocates for locals: what a dynamically aligned
-    /// frame addresses them from.
-    pub(super) stack_alloc_size: i64,
+    /// Unified layout of the current function's stack frame (CALL-6).
+    pub(super) frame_layout: super::frame::FrameLayout,
     /// The stack-protector canary's slot, when this function has one.
     pub(super) stack_guard: Option<i64>,
-    /// Offset from rbp to register save area (for variadic functions)
-    pub(super) reg_save_area_offset: i64,
     /// GP argument registers the named parameters consumed, for `va_start`'s
     /// `gp_offset` (variadic functions only).
     pub(super) named_gp_regs: usize,
@@ -136,10 +131,8 @@ impl X86_64CodeGen {
             locations: crate::arch::regalloc::LocationMap::new(),
             pseudos: Default::default(),
             callee_saved_regs: Vec::new(),
-            callee_saved_offset: 0,
-            stack_alloc_size: 0,
+            frame_layout: super::frame::FrameLayout::default(),
             stack_guard: None,
-            reg_save_area_offset: 0,
             named_gp_regs: 0,
             named_fp_regs: 0,
             named_incoming_end: 16,
@@ -211,25 +204,9 @@ impl X86_64CodeGen {
         self.base.sp_raised(8);
     }
 
-    /// Compute the memory address for a stack offset.
-    /// In normal mode: [rbp - (offset + callee_saved_offset)]
-    /// In dynamic alignment mode: [base + (stack_alloc_size - offset)]
-    ///
-    /// Nothing corrects for the outgoing-argument area here. Reserving one
-    /// moves `%rsp`, which is exactly why the aligned base is a register the
-    /// prologue sets once instead.
+    /// Compute the memory address for a stack offset via [`FrameLayout`].
     pub(super) fn stack_mem(&self, offset: i64) -> MemAddr {
-        if let FrameBase::Aligned { reg, .. } = self.frame_base {
-            MemAddr::BaseOffset {
-                base: reg,
-                offset: self.stack_alloc_size - offset,
-            }
-        } else {
-            MemAddr::BaseOffset {
-                base: Reg::Rbp,
-                offset: -(offset + self.callee_saved_offset),
-            }
-        }
+        self.frame_layout.slot_addr(offset)
     }
 
     /// The address of byte `byte` of the object in stack slot `slot`.
@@ -653,7 +630,7 @@ impl X86_64CodeGen {
         ))));
         if self
             .base
-            .landing_pads
+            .branch_targets
             .label(&block.id.label_symbol(&self.base.current_fn))
         {
             self.push_lir(X86Inst::Endbr64);
@@ -1866,8 +1843,10 @@ impl CodeGenerator for X86_64CodeGen {
         self.base.plan_named_sections(module, self.pic_mode);
         self.base.plan_local_binding(module);
         let branch = self.base.cf_protection.branch;
-        self.base.landing_pads =
-            crate::arch::landing_pads::LandingPads::plan(module, self.base.optimizing, |_| branch);
+        self.base.branch_targets =
+            crate::arch::branch_targets::BranchTargets::plan(module, self.base.optimizing, |_| {
+                branch
+            });
         self.emit_header();
 
         self.base.emit_file_table(module);

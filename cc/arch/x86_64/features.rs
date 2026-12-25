@@ -71,7 +71,7 @@ impl X86_64CodeGen {
 
         let gp_offset = (self.named_gp_regs * 8) as i64;
         let fp_offset = 48 + (self.named_fp_regs * 16) as i64;
-        let reg_save_base = self.reg_save_area_offset;
+        let reg_save_base = self.frame_layout.va_area_slot;
         let overflow_offset = self.named_incoming_end;
 
         // gp_offset = offset to next variadic GP arg
@@ -1137,7 +1137,7 @@ impl X86_64CodeGen {
         });
 
         self.push_lir(X86Inst::Directive(Directive::BlockLabel(resume)));
-        if self.base.landing_pads.active() {
+        if self.base.branch_targets.active() {
             self.push_lir(X86Inst::Endbr64);
         }
         self.emit_frame_base_latch_from_rbp();
@@ -1367,7 +1367,7 @@ impl X86_64CodeGen {
     /// exception object in %rax: an `endbr64` under branch protection, the
     /// jump being an indirect one, then the object to its home.
     pub(super) fn emit_landing_pad(&mut self, insn: &Instruction) {
-        if self.base.landing_pads.active() {
+        if self.base.branch_targets.active() {
             self.push_lir(X86Inst::Endbr64);
         }
         if let Some(target) = insn.target {

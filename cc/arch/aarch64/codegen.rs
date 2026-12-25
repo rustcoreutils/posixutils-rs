@@ -308,7 +308,7 @@ impl Aarch64CodeGen {
         ))));
         if self
             .base
-            .landing_pads
+            .branch_targets
             .label(&block.id.label_symbol(&self.base.current_fn))
         {
             self.emit_jump_landing_pad();
@@ -1421,8 +1421,8 @@ impl CodeGenerator for Aarch64CodeGen {
         // Emit file header
         self.base.plan_named_sections(module, self.pic_mode);
         self.base.plan_local_binding(module);
-        self.base.landing_pads =
-            crate::arch::landing_pads::LandingPads::plan(module, self.base.optimizing, |f| {
+        self.base.branch_targets =
+            crate::arch::branch_targets::BranchTargets::plan(module, self.base.optimizing, |f| {
                 f.branch_protection.bti
             });
         self.emit_header();

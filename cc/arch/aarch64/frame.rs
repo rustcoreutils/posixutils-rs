@@ -201,12 +201,12 @@ impl Aarch64CodeGen {
         self.base.current_fn = crate::arch::lir::undecorated(&func.name).to_string();
         self.base.func_pos = crate::arch::func_pos(func);
         self.base.branch_protection = func.branch_protection;
-        self.base.landing_pads.enter(&func.name);
+        self.base.branch_targets.enter(&func.name);
         self.frame_size = total_frame;
         self.stack_alloc_size = stack_size;
 
         // Emit function header (directives, label, CFI start)
-        self.emit_function_header(func);
+        self.base.emit_function_header(func, 2, true, self.pic_mode);
         // The function's code begins here, after the header's section and
         // symbol directives; branch relaxation measures from this point.
         let first_inst = self.base.lir_buffer.len();
@@ -335,143 +335,27 @@ impl Aarch64CodeGen {
         });
     }
 
-    /// Record what `-g` has to say about this function.
-    ///
-    /// Only here can it be said: a variable's home is the register allocator's
-    /// answer for *this* function, and `self.locations` is overwritten by the
-    /// next one. A local with no stack slot -- promoted to a register, or gone
-    /// entirely -- gets no location rather than a made-up one.
+    /// Record what `-g` has to say about this function via shared `dwarf::collect_fn_die`.
     fn collect_fn_die(&mut self, func: &Function, types: &TypeTable, end_label: String) {
-        let local_loc = |cg: &Self, sym: PseudoId| {
-            cg.locations
-                .get(sym)
-                .and_then(|l| cg.loc_addr_parts(&l))
-                .map(|(reg, off)| crate::arch::dwarf::VarLocation {
-                    reg: reg.dwarf_number(),
-                    offset: off,
-                })
-        };
-
-        let mut vars = Vec::new();
-        // Emit formal parameters first in exact declaration order, including
-        // parameters whose stack slot was promoted away (ARCH-7).
-        let mut param_names: std::collections::HashSet<&str> = std::collections::HashSet::new();
-        for (param_name, param_typ) in &func.params {
-            if param_name.is_empty() || param_name == "__sret" || param_name.starts_with('.') {
-                continue;
+        let locations = self.locations.clone();
+        // Query each local's frame address without borrowing `self.base`.
+        let mut resolved = std::collections::HashMap::new();
+        for local in func.locals.values() {
+            if let Some(loc) = locations.get(local.sym) {
+                if let Some((reg, off)) = self.loc_addr_parts(&loc) {
+                    resolved.insert(
+                        local.sym,
+                        crate::arch::dwarf::VarLocation {
+                            reg: reg.dwarf_number(),
+                            offset: off,
+                        },
+                    );
+                }
             }
-            param_names.insert(param_name.as_str());
-            let loc = func
-                .locals
-                .get(param_name)
-                .and_then(|local| local_loc(self, local.sym));
-            vars.push(crate::arch::dwarf::VarDie {
-                name: param_name.clone(),
-                typ: *param_typ,
-                decl_line: 0,
-                is_param: true,
-                loc,
-            });
         }
-
-        // Emit non-parameter user locals (preserving `__`-prefixed user names
-        // while excluding compiler-synthetic temporaries and inlined `.inl.*`).
-        let mut names: Vec<&String> = func.locals.keys().collect();
-        names.sort();
-        for name in names {
-            if param_names.contains(name.as_str()) {
-                continue;
-            }
-            let local = &func.locals[name];
-            if local.synthetic || name.starts_with('.') {
-                continue;
-            }
-            vars.push(crate::arch::dwarf::VarDie {
-                name: name.clone(),
-                typ: local.typ,
-                decl_line: 0,
-                is_param: false,
-                loc: local_loc(self, local.sym),
-            });
-        }
-
-        let ret_typ = (types.kind(func.return_type) != TypeKind::Void).then_some(func.return_type);
-        // Declared where its first instruction is; a function made in no
-        // file (a synthetic stream) names none.
-        let (eff_stream, eff_line, _) = crate::diag::resolve_position(self.base.func_pos);
-
-        self.base.fn_dies.push(crate::arch::dwarf::FnDie {
-            name: func.name.clone(),
-            external: !func.is_static,
-            decl_file: self.base.source_files.file_of(eff_stream).unwrap_or(0),
-            decl_line: eff_line,
-            end_label,
-            ret_typ,
-            vars,
+        crate::arch::dwarf::collect_fn_die(&mut self.base, func, types, end_label, |sym| {
+            resolved.get(&sym).copied()
         });
-    }
-
-    /// Emit function header directives (text section, visibility, alignment, label, CFI start)
-    fn emit_function_header(&mut self, func: &Function) {
-        let (is_static, name) = (func.is_static, func.name.as_str());
-        self.push_lir(Aarch64Inst::Directive(Directive::Blank));
-        self.push_lir(Aarch64Inst::Directive(Directive::Text));
-
-        // A named section replaces .text for this function.
-        if let Some(section) = self.base.function_section(func) {
-            self.push_lir(Aarch64Inst::Directive(section));
-        }
-
-        // Skip .globl for static functions (internal linkage)
-        if !is_static {
-            if func.symbol_attrs.weak {
-                self.push_lir(Aarch64Inst::Directive(Directive::Weak(
-                    Symbol::global(name),
-                    crate::arch::lir::WeakKind::Definition,
-                )));
-            } else {
-                self.push_lir(Aarch64Inst::Directive(Directive::global(name)));
-            }
-        }
-        if let Some(how) = &func.symbol_attrs.visibility {
-            self.push_lir(Aarch64Inst::Directive(Directive::Visibility(
-                Symbol::global(name),
-                how.clone(),
-            )));
-        }
-
-        // A vector-PCS function says so, as gcc's does (ELF only).
-        if func.vector_pcs {
-            self.push_lir(Aarch64Inst::Directive(Directive::VariantPcs(
-                Symbol::global(name),
-            )));
-        }
-
-        // ELF-only type (handled by Directive::emit which skips on macOS)
-        self.push_lir(Aarch64Inst::Directive(Directive::type_func(name)));
-
-        // An instruction is four bytes, so that is the least; `aligned(N)`
-        // and the `-f` alignment options raise it.
-        for directive in self.base.function_alignment(func, 2) {
-            self.push_lir(Aarch64Inst::Directive(directive));
-        }
-        for directive in self.base.patchable_entry(func, true) {
-            self.push_lir(Aarch64Inst::Directive(directive));
-        }
-
-        // Function label
-        self.push_lir(Aarch64Inst::Directive(Directive::global_label(name)));
-
-        // The line the prologue belongs to, before the procedure starts --
-        // otherwise the function's entry address has no row in the line table
-        // and a debugger cannot place a breakpoint on the function at all.
-        self.base.emit_function_entry_loc(func);
-
-        // CFI: Start procedure (enables stack unwinding for this function)
-        if self.base.cfi.emitted() {
-            self.push_lir(Aarch64Inst::Directive(Directive::CfiStartProc));
-        }
-        self.base.eh_begin_function(func, self.pic_mode);
     }
 
     /// What `-mbranch-protection` puts at a function's entry, before its
@@ -495,7 +379,7 @@ impl Aarch64CodeGen {
                 self.push_lir(Aarch64Inst::Hint(sign));
                 self.push_cfi(Directive::CfiWindowSave);
             }
-            None if self.base.landing_pads.entry(&func.name) => {
+            None if self.base.branch_targets.entry(&func.name) => {
                 self.push_lir(Aarch64Inst::Hint(Hint::BtiC));
             }
             None => {}
@@ -520,7 +404,7 @@ impl Aarch64CodeGen {
     /// return of a call that returns twice, an exception landing pad,
     /// `__builtin_setjmp`'s resume point, a label a computed goto may take.
     pub(super) fn emit_jump_landing_pad(&mut self) {
-        if self.base.landing_pads.active() {
+        if self.base.branch_targets.active() {
             self.push_lir(Aarch64Inst::Hint(Hint::BtiJ));
         }
     }

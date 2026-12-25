@@ -209,7 +209,7 @@ pub struct CodeGenBase<I: LirInst> {
     /// static function is known to be called only directly.
     pub optimizing: bool,
     /// Under branch protection, where an indirect branch may land.
-    pub landing_pads: super::landing_pads::LandingPads,
+    pub branch_targets: super::branch_targets::BranchTargets,
     /// How far the body of the function being emitted moves the stack
     /// pointer below its frame; see [`Self::sp_lowered`].
     pub excursion: super::stack_usage::Excursion,
@@ -367,7 +367,7 @@ impl<I: LirInst + EmitAsm> CodeGenBase<I> {
             patchable_entries: 0,
             eh: Default::default(),
             optimizing: false,
-            landing_pads: Default::default(),
+            branch_targets: Default::default(),
             excursion: Default::default(),
             stack_usage: Vec::new(),
         }
@@ -829,6 +829,69 @@ impl<I: LirInst + EmitAsm> CodeGenBase<I> {
         self.push_directive(Directive::loc(file, eff_line, pos.col.into()));
         self.last_debug_line = eff_line;
         self.last_debug_file = file;
+    }
+
+    /// Emit the standard function header directives (section, visibility,
+    /// optional AArch64 `.variant_pcs`, ELF `.type`, alignment, patchable
+    /// entry prefix, function label, entry `.loc`, `.cfi_startproc`, and EH
+    /// function setup). Shared by both x86-64 and AArch64 backends (CALL-9).
+    pub fn emit_function_header(
+        &mut self,
+        func: &Function,
+        min_align_pow2: u32,
+        emit_variant_pcs: bool,
+        pic_mode: bool,
+    ) {
+        let (is_static, name) = (func.is_static, func.name.as_str());
+        self.push_directive(Directive::Blank);
+        self.push_directive(Directive::Text);
+
+        // A named section replaces .text for this function.
+        if let Some(section) = self.function_section(func) {
+            self.push_directive(section);
+        }
+
+        // Skip .globl for static functions (internal linkage)
+        if !is_static {
+            if func.symbol_attrs.weak {
+                self.push_directive(Directive::Weak(
+                    Symbol::global(name),
+                    super::lir::WeakKind::Definition,
+                ));
+            } else {
+                self.push_directive(Directive::global(name));
+            }
+        }
+        if let Some(how) = &func.symbol_attrs.visibility {
+            self.push_directive(Directive::Visibility(Symbol::global(name), how.clone()));
+        }
+
+        // A vector-PCS function says so, as gcc's does (AArch64 ELF only).
+        if emit_variant_pcs && func.vector_pcs {
+            self.push_directive(Directive::VariantPcs(Symbol::global(name)));
+        }
+
+        // ELF-only type (handled by Directive::emit which skips on macOS)
+        self.push_directive(Directive::type_func(name));
+
+        for directive in self.function_alignment(func, min_align_pow2) {
+            self.push_directive(directive);
+        }
+        for directive in self.patchable_entry(func, true) {
+            self.push_directive(directive);
+        }
+
+        // Function label
+        self.push_directive(Directive::global_label(name));
+
+        // Opening `.loc` before `.cfi_startproc` so breakpoints on the
+        // function entry address have a line-table row.
+        self.emit_function_entry_loc(func);
+
+        if self.cfi.emitted() {
+            self.push_directive(Directive::CfiStartProc);
+        }
+        self.eh_begin_function(func, pic_mode);
     }
 
     /// What the unit emits once, after the globals ahead of its first

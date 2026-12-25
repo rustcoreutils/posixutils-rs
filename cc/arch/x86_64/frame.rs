@@ -24,6 +24,127 @@ use crate::types::{TypeId, TypeKind, TypeTable};
 use crate::units::{Bits, ByteSize};
 use std::collections::HashSet;
 
+/// Complete layout of an x86-64 function's stack frame, owned by one value
+/// (CALL-6, mirroring AArch64's `FrameLayout::of`).
+///
+/// Regions from `%rbp` downwards:
+/// - `[rbp - gp_saves_bytes .. rbp)`: pushed callee-saved GP registers
+/// - `[rbp - locals_top_from_rbp .. rbp - gp_saves_padded)`: Win64 saved XMMs
+/// - Locals & spill slots: slot indices `1..=locals_bytes`
+/// - SysV variadic register save area (176B): slot indices
+///   `(locals_bytes + 1)..=(locals_bytes + va_area_bytes)`
+///
+/// Every address in the frame (`stack_mem`, Win64 XMM saves/restores, SysV
+/// variadic register save area, `-fstack-usage`, and `__builtin_longjmp` base
+/// latch) is derived from this single struct so no two regions can silently
+/// overlap.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct FrameLayout {
+    pub gp_saves_padded: i64,
+    pub win64_xmm_area: i64,
+    pub locals_top_from_rbp: i64,
+    pub pushed_bytes: i64,
+    /// Slot index for the bottom of the SysV variadic save area (in `slot_addr`
+    /// coordinates), or `0` when the function has no SysV variadic save area.
+    pub va_area_slot: i64,
+    /// Immediate for `subq $alloc_size, %rsp` in the prologue (also the base
+    /// offset for over-aligned frames: `[base + alloc_size - slot]`).
+    pub alloc_size: i64,
+    pub frame_base: FrameBase,
+}
+
+impl Default for FrameLayout {
+    fn default() -> Self {
+        Self::of(0, 0, 0, 0, FrameBase::Rbp)
+    }
+}
+
+impl FrameLayout {
+    pub fn of(
+        gp_saves: usize,
+        win64_xmm_saves: usize,
+        locals: i64,
+        va_area: i64,
+        frame_base: FrameBase,
+    ) -> Self {
+        let gp_saves_bytes = gp_saves as i64 * 8;
+        let gp_saves_padded = (gp_saves_bytes + 15) & !15;
+        let win64_xmm_area = if win64_xmm_saves == 0 {
+            0
+        } else {
+            (gp_saves_padded - gp_saves_bytes) + 16 * win64_xmm_saves as i64
+        };
+        let locals_top_from_rbp = gp_saves_padded + 16 * win64_xmm_saves as i64;
+        let pushed_bytes = gp_saves_bytes + win64_xmm_area;
+        let va_area_slot = if va_area > 0 { locals + va_area } else { 0 };
+
+        let total_stack = locals + locals_top_from_rbp + va_area;
+        let aligned_stack = (total_stack + 15) & !15;
+        let raw_alloc = aligned_stack - pushed_bytes;
+        let alloc_size = match frame_base {
+            FrameBase::Aligned { align, .. } => {
+                let a = i64::from(align);
+                (raw_alloc + a - 1) & !(a - 1)
+            }
+            FrameBase::Rbp => raw_alloc,
+        };
+        // Disjointness invariant: the allocated area below `pushed_bytes`
+        // covers all locals and the variadic register save area.
+        debug_assert!(
+            pushed_bytes + alloc_size >= locals_top_from_rbp + locals + va_area,
+            "x86-64 frame regions overlap"
+        );
+        Self {
+            gp_saves_padded,
+            win64_xmm_area,
+            locals_top_from_rbp,
+            pushed_bytes,
+            va_area_slot,
+            alloc_size,
+            frame_base,
+        }
+    }
+
+    /// Address of local/spill slot index `slot` (1-based downward index).
+    pub fn slot_addr(&self, slot: i64) -> MemAddr {
+        match self.frame_base {
+            FrameBase::Aligned { reg, .. } => MemAddr::BaseOffset {
+                base: reg,
+                offset: self.alloc_size - slot,
+            },
+            FrameBase::Rbp => MemAddr::BaseOffset {
+                base: Reg::Rbp,
+                offset: -(slot + self.locals_top_from_rbp),
+            },
+        }
+    }
+
+    /// `%rbp` displacement of the `k`th Win64 saved XMM register (16B aligned).
+    pub fn win64_xmm_slot(&self, k: usize) -> i64 {
+        -(self.gp_saves_padded + 16 * (k as i64 + 1))
+    }
+
+    /// `%rbp` displacement of `%rsp` immediately after `subq $alloc_size, %rsp`
+    /// (for re-establishing an over-aligned base register after `longjmp`).
+    pub fn latch_from_rbp_offset(&self) -> i64 {
+        -(self.pushed_bytes + self.alloc_size)
+    }
+
+    /// Total frame bytes reported by `-fstack-usage` (matching gcc).
+    pub fn prologue_bytes(&self, incoming_align: i32) -> i64 {
+        let below_rbp = self.pushed_bytes + self.alloc_size;
+        let realign = match self.frame_base {
+            FrameBase::Aligned { align, .. } => {
+                let entry = i64::from(incoming_align);
+                let known = 1i64 << (below_rbp | entry).trailing_zeros();
+                i64::from(align) - known
+            }
+            FrameBase::Rbp => 0,
+        };
+        16 + below_rbp + realign.max(0)
+    }
+}
+
 impl X86_64CodeGen {
     /// Store a register-passed aggregate or complex-integer parameter into its
     /// local slot using the exact register pieces computed by [`CallLayout`].
@@ -233,37 +354,22 @@ impl X86_64CodeGen {
         self.x87_control_words = alloc.x87_control_words();
         // Reset per-function frame fields before emitting the prologue so
         // values from a previous function can never leak (X86-8).
-        self.stack_alloc_size = 0;
         self.named_gp_regs = 0;
         self.named_fp_regs = 0;
         self.named_incoming_end = 16;
-        // Pad callee_saved_offset to multiple of 16 so that 16-byte-aligned
-        // stack_offset values produce 16-byte-aligned final addresses.
-        // rbp is 16-aligned (ABI), so -(padded_offset + aligned_stack_offset) is also aligned.
-        // An `ms_abi` function's XMM save area sits below the pushes, in
-        // the same region, so the locals start below it.
-        self.callee_saved_offset = ((self.callee_saved_regs.len() as i64 * 8) + 15) & !15;
-        if !self.win64_xmm_saves.is_empty() {
-            self.callee_saved_offset += 16 * self.win64_xmm_saves.len() as i64;
-        }
 
-        // For variadic functions, we need extra space for the register save area
-        // 6 GP regs * 8 bytes = 48 bytes for GP registers
-        // 8 XMM regs * 16 bytes = 128 bytes for FP registers
-        // Total = 176 bytes
-        //
-        // Not for an `ms_abi` one, whose variadic arguments are all in
-        // memory once its prologue homes the register positions.
+        // For SysV variadic functions, reserve the 176-byte register save area
+        // (6 GP regs * 8B + 8 XMM regs * 16B). Win64 homes register args into
+        // the caller's shadow space instead.
         let sysv_variadic = is_variadic && !win64;
         let reg_save_area_size: i64 = if sysv_variadic { 176 } else { 0 };
-        self.reg_save_area_offset = if sysv_variadic {
-            // Slot index in the same coordinate system as `stack_mem`:
-            // strictly below all locals/spills (`1..=stack_size`) in both
-            // normal `%rbp`-based frames and over-aligned frames.
-            stack_size + reg_save_area_size
-        } else {
-            0
-        };
+        self.frame_layout = FrameLayout::of(
+            self.callee_saved_regs.len(),
+            self.win64_xmm_saves.len(),
+            stack_size,
+            reg_save_area_size,
+            self.frame_base,
+        );
 
         // Emit function header (directives, label, CFI start)
         let first = self.base.lir_buffer.len();
@@ -272,7 +378,8 @@ impl X86_64CodeGen {
             indirect: func.branches.indirect.unwrap_or(x86.indirect_branch),
             ret: func.branches.ret.unwrap_or(x86.function_return),
         });
-        self.emit_function_header(func);
+        self.base
+            .emit_function_header(func, 0, false, self.pic_mode);
 
         // Emit prologue (push rbp, callee-saved regs, allocate stack)
         let homes = if win64 {
@@ -280,18 +387,20 @@ impl X86_64CodeGen {
         } else {
             Vec::new()
         };
-        self.base.landing_pads.enter(&func.name);
-        if self.base.landing_pads.entry(&func.name) {
+        self.base.branch_targets.enter(&func.name);
+        if self.base.branch_targets.entry(&func.name) {
             self.push_lir(X86Inst::Endbr64);
         }
         for directive in self.base.patchable_entry(func, false) {
             self.push_lir(X86Inst::Directive(directive));
         }
         self.emit_profile_call(func, true);
-        self.emit_prologue(stack_size, reg_save_area_size, &homes);
+        self.emit_prologue(&homes);
         self.emit_profile_call(func, false);
         self.base.check_frame_size(stack_size + reg_save_area_size);
-        let frame_bytes = self.prologue_bytes();
+        let frame_bytes = self
+            .frame_layout
+            .prologue_bytes(self.base.target.x86.incoming_stack_align());
         self.emit_stack_guard_set();
 
         // Store spilled arguments before any calls can clobber them
@@ -348,137 +457,22 @@ impl X86_64CodeGen {
         self.fill_cleared_regs(func, types, first);
     }
 
-    /// Record what `-g` has to say about this function.
-    ///
-    /// Only here can it be said: a variable's home is the register allocator's
-    /// answer for *this* function, and `self.locations` is overwritten by the
-    /// next one. A local with no stack slot -- promoted to a register, or gone
-    /// entirely -- gets no location rather than a made-up one.
+    /// Record what `-g` has to say about this function via shared `dwarf::collect_fn_die`.
     fn collect_fn_die(&mut self, func: &Function, types: &TypeTable, end_label: String) {
-        let local_loc = |cg: &Self, sym: PseudoId| match cg.locations.get_ref(sym) {
-            Some(Loc::Stack(off)) => match cg.stack_mem(*off) {
-                MemAddr::BaseOffset { base, offset } => Some(crate::arch::dwarf::VarLocation {
-                    reg: base.dwarf_number(),
-                    offset,
-                }),
+        let locations = &self.locations;
+        let layout = self.frame_layout;
+        crate::arch::dwarf::collect_fn_die(&mut self.base, func, types, end_label, |sym| {
+            match locations.get_ref(sym) {
+                Some(Loc::Stack(off)) => match layout.slot_addr(*off) {
+                    MemAddr::BaseOffset { base, offset } => Some(crate::arch::dwarf::VarLocation {
+                        reg: base.dwarf_number(),
+                        offset,
+                    }),
+                    _ => None,
+                },
                 _ => None,
-            },
-            _ => None,
-        };
-
-        let mut vars = Vec::new();
-        // Emit formal parameters first in exact declaration order, including
-        // parameters whose stack slot was promoted away (ARCH-7).
-        let mut param_names: std::collections::HashSet<&str> = std::collections::HashSet::new();
-        for (param_name, param_typ) in &func.params {
-            if param_name.is_empty() || param_name == "__sret" || param_name.starts_with('.') {
-                continue;
             }
-            param_names.insert(param_name.as_str());
-            let loc = func
-                .locals
-                .get(param_name)
-                .and_then(|local| local_loc(self, local.sym));
-            vars.push(crate::arch::dwarf::VarDie {
-                name: param_name.clone(),
-                typ: *param_typ,
-                decl_line: 0,
-                is_param: true,
-                loc,
-            });
-        }
-
-        // Emit non-parameter user locals (preserving `__`-prefixed user names
-        // while excluding compiler-synthetic temporaries and inlined `.inl.*`).
-        let mut names: Vec<&String> = func.locals.keys().collect();
-        names.sort();
-        for name in names {
-            if param_names.contains(name.as_str()) {
-                continue;
-            }
-            let local = &func.locals[name];
-            if local.synthetic || name.starts_with('.') {
-                continue;
-            }
-            vars.push(crate::arch::dwarf::VarDie {
-                name: name.clone(),
-                typ: local.typ,
-                decl_line: 0,
-                is_param: false,
-                loc: local_loc(self, local.sym),
-            });
-        }
-
-        let ret_typ = (types.kind(func.return_type) != TypeKind::Void).then_some(func.return_type);
-        // Declared where its first instruction is; a function made in no
-        // file (a synthetic stream) names none.
-        let (eff_stream, eff_line, _) = crate::diag::resolve_position(self.base.func_pos);
-
-        self.base.fn_dies.push(crate::arch::dwarf::FnDie {
-            name: func.name.clone(),
-            external: !func.is_static,
-            decl_file: self.base.source_files.file_of(eff_stream).unwrap_or(0),
-            decl_line: eff_line,
-            end_label,
-            ret_typ,
-            vars,
         });
-    }
-
-    /// Emit function header directives (text section, visibility, type, label, CFI start)
-    fn emit_function_header(&mut self, func: &Function) {
-        let (is_static, name) = (func.is_static, func.name.as_str());
-        self.push_lir(X86Inst::Directive(Directive::Blank));
-        self.push_lir(X86Inst::Directive(Directive::Text));
-
-        // A named section replaces .text for this function.
-        if let Some(section) = self.base.function_section(func) {
-            self.push_lir(X86Inst::Directive(section));
-        }
-
-        // Skip .globl for static functions (internal linkage)
-        if !is_static {
-            if func.symbol_attrs.weak {
-                self.push_lir(X86Inst::Directive(Directive::Weak(
-                    Symbol::global(name),
-                    crate::arch::lir::WeakKind::Definition,
-                )));
-            } else {
-                self.push_lir(X86Inst::Directive(Directive::global(name)));
-            }
-        }
-        if let Some(how) = &func.symbol_attrs.visibility {
-            self.push_lir(X86Inst::Directive(Directive::Visibility(
-                Symbol::global(name),
-                how.clone(),
-            )));
-        }
-
-        // ELF-only type (handled by Directive::emit which skips on macOS)
-        self.push_lir(X86Inst::Directive(Directive::type_func(name)));
-
-        // x86-64 code has no alignment of its own; `aligned(N)` and the
-        // `-f` alignment options ask for one.
-        for directive in self.base.function_alignment(func, 0) {
-            self.push_lir(X86Inst::Directive(directive));
-        }
-        for directive in self.base.patchable_entry(func, true) {
-            self.push_lir(X86Inst::Directive(directive));
-        }
-
-        // Function label
-        self.push_lir(X86Inst::Directive(Directive::global_label(name)));
-
-        // The line the prologue belongs to, before the procedure starts --
-        // otherwise the function's entry address has no row in the line table
-        // and a debugger cannot place a breakpoint on the function at all.
-        self.base.emit_function_entry_loc(func);
-
-        // CFI: Start procedure (enables stack unwinding for this function)
-        if self.base.cfi.emitted() {
-            self.push_lir(X86Inst::Directive(Directive::CfiStartProc));
-        }
-        self.base.eh_begin_function(func, self.pic_mode);
     }
 
     /// The call-clobbered general registers a `no_caller_saved_registers`
@@ -547,16 +541,11 @@ impl X86_64CodeGen {
         }
     }
 
-    /// Emit function prologue: push rbp, save callee-saved registers, allocate stack
+    /// Emit function prologue: push rbp, save callee-saved registers, allocate stack.
     ///
     /// `homes` are the register positions an `ms_abi` function spills to its
-    /// shadow area, first of all.
-    fn emit_prologue(
-        &mut self,
-        stack_size: i64,
-        reg_save_area_size: i64,
-        homes: &[(usize, crate::arch::x86_64::win64::PositionReg)],
-    ) {
+    /// shadow area, first of all. All frame sizes come from `self.frame_layout`.
+    fn emit_prologue(&mut self, homes: &[(usize, crate::arch::x86_64::win64::PositionReg)]) {
         let bp = Reg::bp();
         let sp = Reg::sp();
 
@@ -589,48 +578,13 @@ impl X86_64CodeGen {
         }
         self.emit_win64_xmm_saves();
 
-        // Allocate stack space for locals + callee-saved padding + register save area
-        // callee_saved_offset is already padded to 16; use it instead of raw pushed bytes
-        let total_stack = stack_size + self.callee_saved_offset + reg_save_area_size;
-        // Ensure 16-byte alignment
-        let aligned_stack = (total_stack + 15) & !15;
-        // Subtract only what `%rsp` has already moved by: the pushes, and an
-        // `ms_abi` function's XMM save area below them.
-        let pushed = self.callee_saved_regs.len() as i64 * 8 + self.win64_xmm_area_bytes();
-        let alloc_size = aligned_stack - pushed;
-        // An over-aligned frame addresses each local as `%rsp + (alloc_size -
-        // slot)`. The `andq` below makes `%rsp` itself a multiple of the
-        // alignment and the allocator makes each slot one, so the address is
-        // aligned only if `alloc_size` is too -- and it is a 16-byte-rounded
-        // total less eight bytes per pushed register, so an odd number of
-        // callee-saved pushes left every over-aligned local off by eight.
-        let alloc_size = if let FrameBase::Aligned { align, .. } = self.frame_base {
-            let align = i64::from(align);
-            (alloc_size + align - 1) & !(align - 1)
-        } else {
-            alloc_size
-        };
-        // Under `-fstack-clash-protection` an over-aligned frame rounds
-        // `%rsp` first, probed, and then allocates, so that the allocation
-        // starts from a probed stack pointer. `alloc_size` is a multiple of
-        // the alignment, so the order leaves `%rsp` where it would be.
+        let alloc_size = self.frame_layout.alloc_size;
         let probing = self.base.stack_clash.is_some();
         if let (true, FrameBase::Aligned { align, .. }) = (probing, self.frame_base) {
             self.emit_probed_realignment(align);
         }
         self.emit_frame_allocation(alloc_size);
 
-        // Dynamic stack alignment for locals with alignment > 16.
-        // After sub, emit andq to force RSP to the required alignment, then
-        // latch that value into the frame base register.
-        //
-        // The latch is the point. `%rsp` holds the right address only until
-        // something moves it -- `alloca`, which the inliner can splice into a
-        // caller that has none -- and every local was measured from it. The
-        // base register is written once here and read for the rest of the
-        // function, so a moving `%rsp` no longer reaches the locals. The
-        // epilogue restores `%rsp` from `%rbp` and pops the base back, so
-        // nothing else has to know.
         if let FrameBase::Aligned { reg, align } = self.frame_base {
             if !probing {
                 self.push_lir(X86Inst::And {
@@ -645,46 +599,19 @@ impl X86_64CodeGen {
                 dst: GpOperand::Reg(reg),
             });
         }
-
-        // What a dynamically aligned frame addresses its locals from.
-        self.stack_alloc_size = alloc_size;
-    }
-
-    /// How far below the caller's stack pointer the prologue leaves `%rsp`,
-    /// by gcc's `-fstack-usage` measure: the return address, the saved
-    /// `%rbp`, the pushed registers and an `ms_abi` XMM save area, the
-    /// `subq`, and the most an over-aligned frame's `andq` can take -- the
-    /// alignment less what `%rsp` is already known to be aligned to, `%rbp`
-    /// being aligned as the stack is on entry.
-    fn prologue_bytes(&self) -> i64 {
-        let pushed = self.callee_saved_regs.len() as i64 * 8 + self.win64_xmm_area_bytes();
-        let below_rbp = pushed + self.stack_alloc_size;
-        let realign = match self.frame_base {
-            FrameBase::Aligned { align, .. } => {
-                let entry = i64::from(self.base.target.x86.incoming_stack_align());
-                // The largest power of two dividing both.
-                let known = 1i64 << (below_rbp | entry).trailing_zeros();
-                i64::from(align) - known
-            }
-            _ => 0,
-        };
-        16 + below_rbp + realign.max(0)
     }
 
     /// Re-establish an over-aligned frame's base register from `%rbp` alone,
     /// where a `__builtin_longjmp` resumes and nothing but `%rbp` and `%rsp`
-    /// is restored. The value is the one the prologue latched: `%rsp` just
-    /// after its `subq` is `%rbp` less what was pushed and what was
-    /// allocated, and the `andq` rounds that down.
+    /// is restored.
     pub(super) fn emit_frame_base_latch_from_rbp(&mut self) {
         let FrameBase::Aligned { reg, align } = self.frame_base else {
             return;
         };
-        let pushed = self.callee_saved_regs.len() as i64 * 8 + self.win64_xmm_area_bytes();
         self.push_lir(X86Inst::Lea {
             addr: MemAddr::BaseOffset {
                 base: Reg::Rbp,
-                offset: -(pushed + self.stack_alloc_size),
+                offset: self.frame_layout.latch_from_rbp_offset(),
             },
             dst: reg,
         });
@@ -716,10 +643,11 @@ impl X86_64CodeGen {
 
     /// Save argument registers to the register save area for variadic functions
     fn emit_variadic_save_area(&mut self) {
+        let va_slot = self.frame_layout.va_area_slot;
         // AMD64 ABI: rdi at offset 0, rsi at offset 8, rdx at offset 16, etc.
         let int_arg_regs = Reg::arg_regs();
         for (i, reg) in int_arg_regs.iter().enumerate() {
-            let addr = self.stack_field(self.reg_save_area_offset, i as i64 * 8);
+            let addr = self.stack_field(va_slot, i as i64 * 8);
             self.push_lir(X86Inst::Mov {
                 size: OperandSize::B64,
                 src: GpOperand::Reg(*reg),
@@ -738,7 +666,7 @@ impl X86_64CodeGen {
         // Each XMM slot is 16 bytes (128-bit aligned)
         let xmm_arg_regs = XmmReg::arg_regs();
         for (i, xmm) in xmm_arg_regs.iter().enumerate() {
-            let addr = self.stack_field(self.reg_save_area_offset, 48 + i as i64 * 16);
+            let addr = self.stack_field(va_slot, 48 + i as i64 * 16);
             self.push_lir(X86Inst::MovFp {
                 // The whole register, not its low double. The slot is sixteen
                 // bytes and the ABI says the register is saved into it; an
@@ -1625,5 +1553,79 @@ impl X86_64CodeGen {
             target: CallTarget::Direct(Symbol::global(crate::arch::stack_protect::FAIL_SYMBOL)),
         });
         self.push_lir(X86Inst::Directive(Directive::BlockLabel(intact)));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn frame_layout_regions_are_disjoint_across_frame_shapes() {
+        // 1. Plain frame with odd GP saves and locals.
+        let f = FrameLayout::of(3, 0, 24, 0, FrameBase::Rbp);
+        assert_eq!(f.gp_saves_padded, 32);
+        assert_eq!(f.locals_top_from_rbp, 32);
+        assert_eq!(f.pushed_bytes, 24);
+        assert_eq!(f.alloc_size, 40); // aligned_stack(64) - pushed(24)
+        assert_eq!(
+            f.slot_addr(8),
+            MemAddr::BaseOffset {
+                base: Reg::Rbp,
+                offset: -40
+            }
+        );
+
+        // 2. Win64 frame with 1 GP save + 2 XMM saves + 16B locals.
+        let w = FrameLayout::of(1, 2, 16, 0, FrameBase::Rbp);
+        assert_eq!(w.gp_saves_padded, 16);
+        assert_eq!(w.win64_xmm_area, 8 + 32);
+        assert_eq!(w.win64_xmm_slot(0), -32);
+        assert_eq!(w.win64_xmm_slot(1), -48);
+        assert_eq!(w.locals_top_from_rbp, 48);
+        // Locals sit strictly below the last Win64 XMM slot (-48).
+        assert_eq!(
+            w.slot_addr(16),
+            MemAddr::BaseOffset {
+                base: Reg::Rbp,
+                offset: -64
+            }
+        );
+
+        // 3. Over-aligned SysV variadic frame (`_Alignas(32)`): locals and the
+        //    176B variadic save area are disjoint and addressed via the base reg.
+        let va = FrameLayout::of(
+            1,
+            0,
+            64,
+            176,
+            FrameBase::Aligned {
+                reg: Reg::Rbx,
+                align: 32,
+            },
+        );
+        assert_eq!(va.alloc_size % 32, 0);
+        assert_eq!(va.va_area_slot, 64 + 176);
+        // Lowest local (slot 64) sits above top of variadic area (slot 65..=240).
+        let MemAddr::BaseOffset {
+            base: lb,
+            offset: loff,
+        } = va.slot_addr(64)
+        else {
+            panic!("expected BaseOffset");
+        };
+        let MemAddr::BaseOffset {
+            base: vb,
+            offset: voff,
+        } = va.slot_addr(va.va_area_slot - 168)
+        else {
+            panic!("expected BaseOffset");
+        };
+        assert_eq!(lb, Reg::Rbx);
+        assert_eq!(vb, Reg::Rbx);
+        assert!(
+            loff >= voff + 8,
+            "locals ({loff}) must not overlap VA area ({voff})"
+        );
     }
 }

@@ -156,28 +156,16 @@ impl X86_64CodeGen {
     }
 
     /// The `%rbp` displacement of the save slot of the `k`th saved XMM
-    /// register: sixteen-byte slots below the pushed general registers, at a
-    /// sixteen-byte aligned address since `%rbp` is one.
+    /// register, owned by `self.frame_layout`.
     fn win64_xmm_slot(&self, k: usize) -> i64 {
-        let gp_pushed = (self.callee_saved_regs.len() as i64 * 8 + 15) & !15;
-        -(gp_pushed + 16 * (k as i64 + 1))
-    }
-
-    /// The bytes the XMM save area adds below the pushed registers,
-    /// including the padding that makes it start sixteen-byte aligned.
-    pub(super) fn win64_xmm_area_bytes(&self) -> i64 {
-        if self.win64_xmm_saves.is_empty() {
-            return 0;
-        }
-        let gp_bytes = self.callee_saved_regs.len() as i64 * 8;
-        ((gp_bytes + 15) & !15) - gp_bytes + 16 * self.win64_xmm_saves.len() as i64
+        self.frame_layout.win64_xmm_slot(k)
     }
 
     /// Reserve the XMM save area and save every register in it, with the
     /// unwind rule for each: whole registers, as Win64 makes all 128 bits
     /// callee-saved.
     pub(super) fn emit_win64_xmm_saves(&mut self) {
-        let area = self.win64_xmm_area_bytes();
+        let area = self.frame_layout.win64_xmm_area;
         if area == 0 {
             return;
         }

@@ -45,17 +45,20 @@ pub(crate) fn register_address_refusal(
     symbols: &SymbolTable,
     operand: &Expr,
 ) -> Option<(SymbolId, &'static str)> {
-    let is_array = |e: &Expr| e.typ.is_some_and(|t| types.kind(t) == TypeKind::Array);
+    let is_array_or_vector = |e: &Expr| {
+        e.typ
+            .is_some_and(|t| matches!(types.kind(t), TypeKind::Array | TypeKind::Vector))
+    };
     let mut root = operand;
     loop {
         root = match &root.kind {
             ExprKind::Member { expr, .. } => expr,
-            ExprKind::Index { array, .. } if is_array(array) => array,
-            ExprKind::Index { index, .. } if is_array(index) => index,
+            ExprKind::Index { array, .. } if is_array_or_vector(array) => array,
+            ExprKind::Index { index, .. } if is_array_or_vector(index) => index,
             _ => break,
         };
     }
-    let symbol_id = register_variable(types, symbols, root)?;
+    let symbol_id = register_variable(symbols, root)?;
     let msg = if symbols.get(symbol_id).global_register().is_some() {
         "address of global register variable '{0}' requested"
     } else {
@@ -65,7 +68,7 @@ pub(crate) fn register_address_refusal(
 }
 
 /// The `register` variable `expr` names, if it names one.
-fn register_variable(_types: &TypeTable, symbols: &SymbolTable, expr: &Expr) -> Option<SymbolId> {
+fn register_variable(symbols: &SymbolTable, expr: &Expr) -> Option<SymbolId> {
     let ExprKind::Ident(symbol_id) = &expr.kind else {
         return None;
     };
@@ -989,7 +992,7 @@ impl Parser<'_> {
         // 6.7.9p14/p15: an array may be initialized by a string literal, with
         // or without braces, but only one whose element type it matches. Any
         // other array needs a list. A vector takes a vector value.
-        if self.types.kind(target) == TypeKind::Array && !self.types.is_vector(target) {
+        if self.types.kind(target) == TypeKind::Array {
             // A compound literal of the same array type initializes an array,
             // which gcc accepts and `ast_init_to_ir` already lowers -- only
             // this check stood in the way, having been written when a string
@@ -1316,11 +1319,10 @@ impl Parser<'_> {
         }
     }
 
-    /// Whether `e` is an array, which decays, rather than a GNU vector,
-    /// which c17 types as an array too but which is a value.
+    /// Whether `e` is an array, which decays (as opposed to a GNU vector,
+    /// which is a value of `TypeKind::Vector`).
     fn is_decaying_array(&self, e: &Expr) -> bool {
-        e.typ
-            .is_some_and(|t| self.types.kind(t) == TypeKind::Array && !self.types.is_vector(t))
+        e.typ.is_some_and(|t| self.types.kind(t) == TypeKind::Array)
     }
 
     /// The array operand of `base[index]` (either may be it, 6.5.2.1p2)
@@ -1348,7 +1350,7 @@ impl Parser<'_> {
         while let ExprKind::Member { expr, .. } = &root.kind {
             root = expr;
         }
-        if register_variable(self.types, self.symbols, root).is_some() {
+        if register_variable(self.symbols, root).is_some() {
             diag::pedwarn(pos, &gettext("ISO C forbids subscripting 'register' array"));
         }
     }
@@ -1369,7 +1371,7 @@ impl Parser<'_> {
             );
             return true;
         }
-        let is_array = self.types.kind(typ) == TypeKind::Array && !self.types.is_vector(typ);
+        let is_array = self.types.kind(typ) == TypeKind::Array;
         if is_array
             && self
                 .types
@@ -1467,7 +1469,7 @@ impl Parser<'_> {
         // An array is an lvalue but never a modifiable one: it has no
         // assignment operator, only its elements do. A vector has one.
         if let Some(typ) = target.typ {
-            if self.types.kind(typ) == TypeKind::Array && !self.types.is_vector(typ) {
+            if self.types.kind(typ) == TypeKind::Array {
                 diag::error(pos, &gettext("assignment to expression with array type"));
             }
         }

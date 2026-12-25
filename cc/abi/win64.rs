@@ -83,8 +83,8 @@ impl Win64Abi {
 /// `_Float16` is not one of them. gcc passes and returns it in the integer
 /// position under `ms_abi`, as two bytes, and it is the peer this convention
 /// has to meet.
-fn is_sse_scalar(kind: TypeKind, ty: TypeId, types: &TypeTable) -> bool {
-    matches!(kind, TypeKind::Float | TypeKind::Double) && !types.is_complex(ty)
+fn is_sse_scalar(kind: TypeKind) -> bool {
+    matches!(kind, TypeKind::Float | TypeKind::Double)
 }
 
 impl Abi for Win64Abi {
@@ -140,13 +140,13 @@ impl Abi for Win64Abi {
         if kind == TypeKind::Void {
             return ArgClass::Ignore;
         }
-        if is_sse_scalar(kind, ty, types) {
+        if is_sse_scalar(kind) {
             return ArgClass::Direct {
                 classes: vec![RegClass::Sse],
                 size_bits: types.value_bits(ty),
             };
         }
-        if is_integer(kind) && !types.is_complex(ty) && types.value_bits(ty) < Bits::new(32) {
+        if is_integer(kind) && types.value_bits(ty) < Bits::new(32) {
             return ArgClass::Extend {
                 signed: !types.is_unsigned(ty),
                 size_bits: types.value_bits(ty),
@@ -178,7 +178,7 @@ impl Abi for Win64Abi {
         // `long double` and `__float128` are floats too wide for any
         // register position: the size rule sends them through the hidden
         // pointer, which is what gcc does.
-        if is_float(kind) && !is_sse_scalar(kind, ty, types) && !types.is_complex(ty) {
+        if is_float(kind) && !is_sse_scalar(kind) {
             return Self::by_size(ty, types);
         }
         self.classify_param(ty, types)

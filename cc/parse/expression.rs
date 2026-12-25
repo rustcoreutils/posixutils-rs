@@ -2230,15 +2230,22 @@ impl<'a> Parser<'a> {
             };
         }
         match op {
-            // Comparison and logical operators always return int
+            // Comparison operators always return int; run usual arithmetic
+            // conversions on arithmetic operands so any derived common type
+            // (such as mixed-rank wide bit-fields) is interned up front.
             BinaryOp::Eq
             | BinaryOp::Ne
             | BinaryOp::Lt
             | BinaryOp::Gt
             | BinaryOp::Le
-            | BinaryOp::Ge
-            | BinaryOp::LogAnd
-            | BinaryOp::LogOr => self.types.int_id,
+            | BinaryOp::Ge => {
+                if self.types.is_arithmetic(left_type) && self.types.is_arithmetic(right_type) {
+                    let _ = self.types.common_type_mut(left_type, right_type);
+                }
+                self.types.int_id
+            }
+            // Logical operators always return int
+            BinaryOp::LogAnd | BinaryOp::LogOr => self.types.int_id,
 
             // The additive operators take their pointer forms on the decayed
             // operands (6.3.2.1p3-4): an array is a pointer to its element and
@@ -2313,11 +2320,17 @@ impl<'a> Parser<'a> {
             return;
         };
         // An operand with no value width is an aggregate, already refused as
-        // a shift operand; there is no count to check against it.
-        let Some(width) = self.types.checked_value_bits(promoted_left) else {
+        // a shift operand; there is no count to check against it. For a wide
+        // bit-field, C17 6.5.7p3 / GCC bound the count by the bit-field's
+        // precision rather than its storage integer width.
+        let Some(width) = self.types.bitfield_precision(promoted_left).or_else(|| {
+            self.types
+                .checked_value_bits(promoted_left)
+                .map(|b| b.get())
+        }) else {
             return;
         };
-        let width = i128::from(width.get());
+        let width = i128::from(width);
         let side = if op == BinaryOp::Shl { "left" } else { "right" };
 
         // gcc spells these as two groups, and so does `-Wno-`.

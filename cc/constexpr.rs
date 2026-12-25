@@ -156,7 +156,7 @@ fn normalize(types: &TypeTable, typ: Option<TypeId>, value: i128) -> i128 {
     if types.kind(t) == TypeKind::Bool {
         return (value != 0) as i128;
     }
-    reduce_to_width(value, types.value_bits(t).get(), types.is_unsigned(t))
+    reduce_to_width(value, types.effective_integer_bits(t), types.is_unsigned(t))
 }
 
 /// `value` converted to the integer type of `bits` bits and the signedness
@@ -1068,7 +1068,7 @@ fn integer_shape(types: &TypeTable, to: TypeId) -> Option<(u32, bool)> {
         return None;
     }
     Some((
-        types.value_bits(to).get().clamp(1, 128),
+        types.effective_integer_bits(to).clamp(1, 128),
         !types.is_unsigned(to),
     ))
 }

@@ -884,11 +884,6 @@ impl<'a> Parser<'a> {
         false
     }
 
-    /// Intern a type, answering a tagged struct, union or enum with the tag's
-    /// own `TypeId` -- or a qualified copy of it -- rather than a new one.
-    ///
-    /// Which tag a type is comes from the type itself
-    /// ([`CompositeType::tag_type`]), not from looking its tag's name up
     /// Skip StreamBegin tokens (but not StreamEnd - that marks EOF)
     pub fn skip_stream_tokens(&mut self) {
         while self.peek() == TokenType::StreamBegin {

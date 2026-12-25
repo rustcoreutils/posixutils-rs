@@ -200,8 +200,7 @@ impl Parser<'_> {
         } else {
             (from, to)
         };
-        let other_ok =
-            types.is_vector(other) || (types.is_integer(other) && !types.is_complex(other));
+        let other_ok = types.is_vector(other) || types.is_integer(other);
         if other_ok && same_size {
             return true;
         }

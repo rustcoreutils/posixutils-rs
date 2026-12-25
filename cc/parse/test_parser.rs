@@ -10818,3 +10818,68 @@ fn test_long_constant_sum_parses_linearly() {
         start.elapsed()
     );
 }
+
+#[test]
+fn test_wide_bitfield_constexpr_switch_and_vector_checks() {
+    // HIGH-3: constexpr folds BitfieldInt at its declared bit precision.
+    let src_const = r#"
+struct S { unsigned long long u40 : 40; };
+extern struct S s;
+_Static_assert((0 ? s.u40 : -1) == 0xffffffffffULL, "ternary -1 narrows to 40 bits");
+_Static_assert(-(0 ? s.u40 : 1) == 0xffffffffffULL, "unary - narrows to 40 bits");
+"#;
+    let before = crate::diag::error_count();
+    parse_tu(src_const).unwrap();
+    assert_eq!(crate::diag::error_count(), before);
+
+    // HIGH-2: switch case conversion narrows to wide bit-field precision,
+    // diagnosing duplicate cases that collide modulo 2^40.
+    let src_switch_dup = r#"
+struct S { unsigned long long u40 : 40; };
+int f(struct S s) {
+    switch (s.u40) {
+        case -1: return 1;
+        case 0xffffffffffULL: return 2;
+        default: return 0;
+    }
+}
+"#;
+    let before = crate::diag::error_count();
+    let (tu, types, strings, symbols) = parse_tu(src_switch_dup).unwrap();
+    crate::parse::stmt_check::check_translation_unit(
+        &tu,
+        &symbols,
+        &types,
+        &strings,
+        crate::float::FpRounding::ToNearest,
+    );
+    assert!(
+        crate::diag::error_count() > before,
+        "case -1 and case 0xffffffffffULL must collide in switch(s.u40)"
+    );
+
+    // MEDIUM-1: vector initializer list type-checks every positional element.
+    let src_vec_init = r#"
+typedef int v4 __attribute__((vector_size(16)));
+struct S { int a; };
+v4 f(struct S s) { v4 x = { s, 2, 3, 4 }; return x; }
+"#;
+    let before = crate::diag::error_count();
+    let _ = parse_tu(src_vec_init);
+    assert!(
+        crate::diag::error_count() > before,
+        "incompatible struct in vector initializer must error"
+    );
+
+    // MEDIUM-2: &v[0] on a register vector variable is rejected.
+    let src_reg_vec = r#"
+typedef int v4 __attribute__((vector_size(16)));
+int *f(void) { register v4 v = {1,2,3,4}; return &v[0]; }
+"#;
+    let before = crate::diag::error_count();
+    let _ = parse_tu(src_reg_vec);
+    assert!(
+        crate::diag::error_count() > before,
+        "&v[0] on register vector must error"
+    );
+}

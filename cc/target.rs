@@ -2556,8 +2556,9 @@ impl Target {
     pub fn host() -> Self {
         let arch = Self::detect_arch();
         let os = Self::detect_os();
+        let libc = Self::detect_libc(os);
 
-        Self::new(arch, os)
+        Self::with_libc(arch, os, libc)
     }
 
     /// Create target for a specific arch/os combination
@@ -2866,7 +2867,25 @@ impl Target {
     /// Whether this is the target c17 runs on, whose host toolchain is the
     /// target's own.
     pub fn is_host(&self) -> bool {
-        self.arch == Self::detect_arch() && self.os == Self::detect_os()
+        let os = Self::detect_os();
+        self.arch == Self::detect_arch() && self.os == os && self.libc == Self::detect_libc(os)
+    }
+
+    /// Detect host C library for `os`.
+    fn detect_libc(os: Os) -> Libc {
+        match os {
+            Os::Linux => {
+                #[cfg(target_env = "musl")]
+                {
+                    Libc::Musl
+                }
+                #[cfg(not(target_env = "musl"))]
+                {
+                    Libc::Glibc
+                }
+            }
+            Os::MacOS | Os::FreeBSD => Libc::default_for_os(os),
+        }
     }
 
     /// Detect host architecture at runtime
@@ -2980,6 +2999,13 @@ impl Target {
             _ => return None,
         };
 
+        fn valid_os_version_suffix(rest: &str) -> bool {
+            rest.is_empty()
+                || rest
+                    .split('.')
+                    .all(|seg| !seg.is_empty() && seg.bytes().all(|b| b.is_ascii_digit()))
+        }
+
         fn parse_os_field(field: &str) -> Option<Os> {
             if field == "linux" {
                 Some(Os::Linux)
@@ -2988,13 +3014,13 @@ impl Target {
                 .or_else(|| field.strip_prefix("macosx"))
                 .or_else(|| field.strip_prefix("macos"))
             {
-                if rest.is_empty() || rest.chars().all(|c| c.is_ascii_digit() || c == '.') {
+                if valid_os_version_suffix(rest) {
                     Some(Os::MacOS)
                 } else {
                     None
                 }
             } else if let Some(rest) = field.strip_prefix("freebsd") {
-                if rest.is_empty() || rest.chars().all(|c| c.is_ascii_digit() || c == '.') {
+                if valid_os_version_suffix(rest) {
                     Some(Os::FreeBSD)
                 } else {
                     None
@@ -3655,5 +3681,34 @@ mod tests {
         assert!(!has(&["-mcpu=cortex-a76"]));
         assert!(!has(&["-mcpu=neoverse-n2", "-march=armv8.2-a"]));
         assert!(has(&["-march=armv9-a", "-mcpu=cortex-a53"]));
+    }
+
+    #[test]
+    fn test_is_host_checks_libc_and_triple_rejects_malformed_dots() {
+        // Malformed OS version suffixes with trailing or repeated dots.
+        assert!(Target::from_triple("arm64-apple-darwin.").is_none());
+        assert!(Target::from_triple("arm64-apple-darwin..23").is_none());
+        assert!(Target::from_triple("x86_64-unknown-freebsd..").is_none());
+        assert!(Target::from_triple("x86_64-unknown-freebsd14.").is_none());
+        // Valid dotted versions remain accepted.
+        assert!(Target::from_triple("arm64-apple-darwin23.1").is_some());
+        assert!(Target::from_triple("x86_64-unknown-freebsd14.1").is_some());
+
+        // is_host() must distinguish glibc vs musl on Linux.
+        let host = Target::host();
+        assert!(host.is_host());
+        if host.os == Os::Linux {
+            let other_libc = match host.libc {
+                Libc::Glibc => Libc::Musl,
+                _ => Libc::Glibc,
+            };
+            let other = Target::with_libc(host.arch, host.os, other_libc);
+            assert!(
+                !other.is_host(),
+                "different libc ({:?} vs {:?}) must not report is_host()",
+                other.libc,
+                host.libc
+            );
+        }
     }
 }

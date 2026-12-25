@@ -24,11 +24,9 @@ impl X86_64CodeGen {
             .typ
             .map_or(insn.size, |t| types.value_bits(t))
             .max(Bits::new(32));
-        // `kind` and not `is_plain_int128`: complex arithmetic is split into
-        // per-half operations whose type is the base `__int128`, so no
-        // instruction reaching here carries a complex type. Checked:
-        // `_Complex __int128` addition compiles and runs, its halves
-        // travelling indirectly.
+        // Complex arithmetic has `TypeKind::Complex` and is lowered into
+        // per-half operations whose type is the base `__int128`, so checking
+        // `TypeKind::Int128` matches scalar 128-bit ops only.
         if insn.typ.is_some_and(|t| types.kind(t) == TypeKind::Int128) {
             self.emit_int128_binop(insn);
             return;

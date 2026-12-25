@@ -257,7 +257,7 @@ impl<'a> Linearizer<'a> {
     /// already in its order -- an initializer list reverses its own scalars
     /// as it lowers them, and a bit-field is placed by its struct.
     pub(crate) fn in_storage_order(&self, init: Initializer, typ: TypeId) -> Initializer {
-        if self.types.kind(typ) == TypeKind::Array && !self.types.is_vector(typ) {
+        if self.types.kind(typ) == TypeKind::Array {
             let Some(elem) = self.types.base_type(typ) else {
                 return init;
             };

@@ -3628,8 +3628,8 @@ impl TypeTable {
     /// unsigned and is written neither way. Using [`Self::is_unsigned`] here would make
     /// a type printer say `unsigned char` for a declaration that says `char`.
     pub fn spelled_unsigned(&self, id: TypeId) -> bool {
-        // An enum's `UNSIGNED` records the signedness of its integer type;
-        // nothing spelled it, and `unsigned enum E` is not a type.
+        // An enum never spells `unsigned` on its own type (`unsigned enum E`
+        // is not a type); its underlying signedness lives in `EnumDef::unsigned`.
         let typ = self.get(id);
         !matches!(typ.data, TypeData::Enum(_)) && typ.modifiers.contains(TypeModifiers::UNSIGNED)
     }
@@ -3661,8 +3661,18 @@ impl TypeTable {
             return id;
         }
         let mut modifiers = typ.modifiers;
-        if self.is_unsigned(base) {
+        let is_unsigned = self.is_unsigned(base) || modifiers.contains(TypeModifiers::UNSIGNED);
+        if is_unsigned {
             modifiers.insert(TypeModifiers::UNSIGNED);
+        } else {
+            // Pre-intern the unqualified unsigned counterpart so read-only
+            // `common_type(&self)` can resolve mixed-rank equal-precision
+            // wide bit-fields without mutation or TU-order dependence.
+            self.intern(Type {
+                data: TypeData::BitfieldInt { kind, precision },
+                modifiers: TypeModifiers::UNSIGNED,
+                explicit_align: None,
+            });
         }
         self.intern(Type {
             data: TypeData::BitfieldInt { kind, precision },
@@ -3686,7 +3696,7 @@ impl TypeTable {
 
     /// The effective precision in bits of an integer type: its bit-field
     /// precision for a wide bit-field, or its full `value_bits` otherwise.
-    fn effective_integer_bits(&self, id: TypeId) -> u32 {
+    pub fn effective_integer_bits(&self, id: TypeId) -> u32 {
         self.bitfield_precision(id)
             .unwrap_or_else(|| self.value_bits(id).get())
     }
@@ -3896,7 +3906,7 @@ impl TypeTable {
                 self.lookup
                     .get(&key)
                     .copied()
-                    .unwrap_or_else(|| self.unsigned_version_of_kind(kind))
+                    .expect("unsigned BitfieldInt counterpart is pre-interned with its signed type")
             }
         }
     }
@@ -4520,8 +4530,8 @@ impl TypeTable {
     /// has not been seen yet.
     ///
     /// The parser's `enum_underlying_type` makes the choice when the list
-    /// closes, and records it as the enum's size and its `UNSIGNED` modifier
-    /// -- the two things layout and arithmetic read. This reads them back. An
+    /// closes, and records it on [`EnumDef`] (`size` and `unsigned`) -- the
+    /// two things layout and arithmetic read. This reads them back. An
     /// eight-byte enum is `long`, as it is for gcc on LP64.
     pub fn enum_compatible_type(&self, id: TypeId) -> Option<TypeId> {
         let en = self.enum_def(id).filter(|e| e.is_complete)?;
@@ -7080,5 +7090,18 @@ mod tests {
         // - ul40 + s40 -> unsigned long long : 40 (unsigned counterpart of higher-rank signed)
         assert_eq!(t.common_type_mut(ul40, s40), u40);
         assert_eq!(t.common_type(ul40, s40), u40);
+    }
+
+    #[test]
+    fn common_type_readonly_preserves_mixed_rank_wide_bitfield_without_prior_mut() {
+        let mut t = TypeTable::new(&Target::host());
+        // Intern only unsigned long:40 and signed long long:40 (never intern
+        // unsigned long long:40 directly).
+        let ul40 = t.with_bitfield_precision(t.ulong_id, 40);
+        let sll40 = t.with_bitfield_precision(t.longlong_id, 40);
+        let common = t.common_type(ul40, sll40);
+        assert_eq!(t.bitfield_precision(common), Some(40));
+        assert!(t.is_unsigned(common));
+        assert_eq!(t.kind(common), TypeKind::LongLong);
     }
 }

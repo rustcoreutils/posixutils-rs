@@ -536,7 +536,7 @@ impl Parser<'_> {
             let element = &elements[idx];
             let sub = if element.designators.is_empty() {
                 let sub = match kind {
-                    TypeKind::Array => self.types.base_type(typ),
+                    TypeKind::Array | TypeKind::Vector => self.types.base_type(typ),
                     TypeKind::Struct | TypeKind::Union => {
                         next.and_then(|i| members.get(i).copied())
                     }

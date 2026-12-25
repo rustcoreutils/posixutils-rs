@@ -1875,11 +1875,9 @@ static int t_c99_unary_operators_promote_bitfields(void) {
 //
 // Distinct from the promotion rule: a field *narrower* than `int` promotes to
 // `int`, which the type can express. A wider one does not promote at all, and
-// its width is a property of the member rather than of the type — so the
-// width rides beside the type on the expression instead of in it. That is
-// deliberate: `sizeof` must stay 8, which gcc agrees with, so this is a
-// precision and not a size, and a type that answered 40 to `size_bits` would
-// be wrong everywhere the ABI, DWARF and the backends look at it.
+// carries its bit precision in `TypeData::BitfieldInt` while keeping `sizeof`
+// equal to its storage integer (8 bytes), matching gcc everywhere the ABI,
+// DWARF, and backends query size.
 //
 // Which operators carry the width, and from where, was read off gcc:
 // arithmetic and bitwise take the **wider** operand's width, so `u40 * u33`
@@ -2515,6 +2513,47 @@ int main(void) {
 "#;
     compile_and_run_everywhere(
         "wide_bitfield_unary_mixed_sign_and_underaligned_layout",
+        code,
+    );
+}
+
+#[test]
+fn c99_wide_bitfield_mixed_rank_compare_switch_and_constexpr() {
+    // Keep this TU isolated so `unsigned long long : 40` is NOT pre-interned
+    // by any arithmetic expression before `test_eq`.
+    let code = r#"
+struct Mixed { unsigned long ul40 : 40; long long sll40 : 40; };
+struct Wide { unsigned long long u40 : 40; };
+extern struct Wide ext_w;
+
+static unsigned long long g_tern = (0 ? ext_w.u40 : -1);
+static unsigned long long g_neg  = -(0 ? ext_w.u40 : 1);
+
+static __attribute__((noinline)) int test_eq(volatile struct Mixed *m) {
+    return m->ul40 == m->sll40;
+}
+
+static __attribute__((noinline)) int test_switch(struct Wide w) {
+    switch (w.u40) {
+        case -1: return 1;
+        default: return 0;
+    }
+}
+
+int main(void) {
+    volatile struct Mixed m = { 0xffffffffffUL, -1LL };
+    if (test_eq(&m) != 1) return 1;
+
+    struct Wide w = { 0xffffffffffULL };
+    if (test_switch(w) != 1) return 2;
+
+    if (g_tern != 0xffffffffffULL) return 3;
+    if (g_neg != 0xffffffffffULL) return 4;
+    return 0;
+}
+"#;
+    compile_and_run_everywhere(
+        "wide_bitfield_mixed_rank_compare_switch_and_constexpr",
         code,
     );
 }

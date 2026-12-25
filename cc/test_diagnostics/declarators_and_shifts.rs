@@ -285,6 +285,10 @@ fn diagnostics_shift_count_in_an_unevaluated_operand_is_silent() {
             "unsigned long f(unsigned long x) { return W == 64 ? x << 64 : x; }",
             "left shift count >= width of type",
         ),
+        (
+            "struct BF { unsigned long long u40 : 40; }; unsigned long long f(struct BF s) { return s.u40 << 40; }",
+            "left shift count >= width of type",
+        ),
     ];
     for src in silent {
         let c = compile("shift_unevaluated", &format!("#define W 64\n{src}\n"), &[]);
@@ -294,6 +298,16 @@ fn diagnostics_shift_count_in_an_unevaluated_operand_is_silent() {
             c.stderr
         );
     }
+    let bf_ok = compile(
+        "shift_bf_in_range",
+        "struct BF { unsigned long long u40 : 40; }; unsigned long long f(struct BF s) { return s.u40 << 39; }\n",
+        &[],
+    );
+    assert!(
+        bf_ok.success && !bf_ok.stderr.contains("shift count"),
+        "s.u40 << 39 should not warn:\n{}",
+        bf_ok.stderr
+    );
     for (src, want) in warned {
         let c = compile("shift_evaluated", &format!("#define W 64\n{src}\n"), &[]);
         assert!(c.success && c.stderr.contains(want), "{src}:\n{}", c.stderr);

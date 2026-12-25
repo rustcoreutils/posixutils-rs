@@ -1574,7 +1574,11 @@ impl<'a> Linearizer<'a> {
             insn.src_size = from_size;
             insn.src_typ = Some(from_typ);
             self.emit(insn);
-            return result;
+            return if from_float && !to_float {
+                self.maybe_narrow_converted_bitfield(result, from_typ, to_typ)
+            } else {
+                result
+            };
         }
 
         // Integer to integer conversion

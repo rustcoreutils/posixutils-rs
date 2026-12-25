@@ -162,8 +162,8 @@ impl Parser<'_> {
             ExprKind::IntLit(1)
         } else if !self.library_call_policy.optimizing
             || arg.typ.is_some_and(|t| {
-                // A GNU vector is a value, not an aggregate: gcc answers 1
-                // for a vector of constants once optimized.
+                // A GNU vector is a value (`TypeKind::Vector`), not an
+                // aggregate: gcc answers 1 for a vector of constants once optimized.
                 matches!(
                     self.types.kind(t),
                     TypeKind::Pointer
@@ -171,7 +171,7 @@ impl Parser<'_> {
                         | TypeKind::Struct
                         | TypeKind::Union
                         | TypeKind::Function
-                ) && !self.types.is_vector(t)
+                )
             })
         {
             ExprKind::IntLit(0)

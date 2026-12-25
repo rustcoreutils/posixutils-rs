@@ -323,8 +323,7 @@ impl CallLayout {
                     let offset = align_up_i64(at, align_i64);
                     let slot = align_up_i64(slot_bytes(size_bytes, pos, "a stacked parameter"), 8);
                     at = offset.saturating_add(slot);
-                    let is_fp =
-                        types.kind(ty) == TypeKind::LongDouble && !types.is_complex_float(ty);
+                    let is_fp = types.kind(ty) == TypeKind::LongDouble;
                     ArgLoc::Stack {
                         offset,
                         bytes: size_bytes,
@@ -417,7 +416,7 @@ impl CallLayout {
                         let offset = align_up_i64(at, align_i64);
                         let slot = align_up_i64(slot_bytes(total, pos, "a stacked parameter"), 8);
                         at = offset.saturating_add(slot);
-                        let is_fp = (types.is_float(ty) && !types.is_complex_float(ty))
+                        let is_fp = types.is_float(ty)
                             || (classes.len() == 1
                                 && classes[0] == RegClass::Sse
                                 && types.byte_size(ty) <= ByteSize::new(8));
@@ -814,7 +813,7 @@ impl CallLayout {
                         offset,
                         bytes: types.byte_size(ty).min(slot.bytes),
                         align: slot.align,
-                        is_fp: types.is_float(ty) && !types.is_complex_float(ty),
+                        is_fp: types.is_float(ty),
                     },
                 };
                 args.push(loc);

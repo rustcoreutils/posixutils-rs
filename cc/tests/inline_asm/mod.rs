@@ -29,3 +29,4 @@ mod basic;
 mod file_scope_asm;
 mod file_scope_asm_probe;
 mod inline_asm_probe;
+mod targets;

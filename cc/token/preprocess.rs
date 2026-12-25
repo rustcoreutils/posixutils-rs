@@ -3666,3 +3666,6 @@ pub fn preprocess_asm_file(
 #[cfg(test)]
 #[path = "test_preprocess.rs"]
 mod tests;
+#[cfg(test)]
+#[path = "test_preprocess_directives.rs"]
+mod tests_directives;

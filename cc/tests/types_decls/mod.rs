@@ -13,6 +13,7 @@ mod alignment;
 mod attribute_misuse_diag;
 mod auto_type;
 mod bitfield_layout;
+mod bitfields_and_packed;
 mod c11_core;
 mod c11_diag;
 mod c89_diag;

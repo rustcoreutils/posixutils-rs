@@ -42,7 +42,13 @@ const MEMCPY: Callee = Callee::Block(BlockOp::Copy);
 /// whether anything changed.
 pub(super) fn run(func: &mut Function, ctx: &FoldCtx) -> bool {
     // `memcpy` written with `memmove` must not become a call to itself.
-    if is_the_function(func, ctx, MEMCPY.c_name()) {
+    if is_the_function(func, ctx, MEMCPY.c_name())
+        || !func
+            .blocks
+            .iter()
+            .flat_map(|b| &b.insns)
+            .any(|i| i.op == Opcode::Memmove)
+    {
         return false;
     }
     let am = AddrMap::build(func);

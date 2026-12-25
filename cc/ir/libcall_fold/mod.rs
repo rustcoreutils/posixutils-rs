@@ -252,6 +252,14 @@ pub fn run(func: &mut Function, ctx: &FoldCtx) -> bool {
 type FoldSite = (Site, Folded);
 
 fn collect(func: &Function, ctx: &FoldCtx) -> Vec<FoldSite> {
+    if !func
+        .blocks
+        .iter()
+        .flat_map(|b| &b.insns)
+        .any(|i| i.extra().known.is_some() && is_direct_call(i))
+    {
+        return Vec::new();
+    }
     let am = AddrMap::build(func);
     let oracle = MemOracle::new(func, ctx.types, ctx.mi, &am);
     let used = OnceCell::new();

@@ -454,3 +454,22 @@ void f(struct Big b, struct Odd o, long double l) { gb = b; go = o; gl = l; }
         "a non-lock-free atomic must not emit a hardware lock instruction",
     );
 }
+
+/// `__atomic_compare_exchange_n` must evaluate a non-constant `weak` operand
+/// for its side effects rather than silently dropping it (BUILTIN-6).
+#[test]
+fn codegen_atomic_compare_exchange_evaluates_weak_side_effects() {
+    let src = r#"
+extern int tick(void);
+int f(int *p, int *e, int d) {
+    return __atomic_compare_exchange_n(p, e, d, tick(), __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+}
+"#;
+    let asm = asm_for("atomic_cas_weak_side_effect", X86_64_LINUX, src);
+    assert_body_contains(
+        &asm,
+        "f",
+        "tick",
+        "non-constant weak operand in __atomic_compare_exchange_n must be evaluated",
+    );
+}

@@ -241,7 +241,7 @@ fn codegen_aarch64_long_double_complex_compiles() {
 
     let body = super::asm_probe::body_of(&asm, "mk");
     assert!(
-        !body.contains("x8,") || body.contains("q"),
+        !body.contains("x8,") && body.contains("q0") && body.contains("q1"),
         "a long double _Complex returns in q0/q1, not through an sret pointer:\n{body}"
     );
 }

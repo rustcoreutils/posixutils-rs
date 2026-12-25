@@ -1757,8 +1757,11 @@ impl Parser<'_> {
                 }
                 // c17 implements both as strong, so the flag chooses only
                 // which node is built; a weak exchange that never fails
-                // spuriously is a conforming weak exchange.
-                let is_weak = self.eval_const_expr(&weak).is_some_and(|v| v != 0);
+                // spuriously is a conforming weak exchange. If `weak` is not
+                // a constant expression, preserve its side effects before the
+                // exchange (BUILTIN-6).
+                let weak_const = self.eval_const_expr(&weak);
+                let is_weak = weak_const.is_some_and(|v| v != 0);
                 let (ptr, expected, desired, succ_order, fail_order) = (
                     Box::new(ptr),
                     Box::new(expected),
@@ -1783,7 +1786,16 @@ impl Parser<'_> {
                         fail_order,
                     }
                 };
-                Ok(Self::typed_expr(kind, self.types.bool_id, token_pos))
+                let cas = Self::typed_expr(kind, self.types.bool_id, token_pos);
+                if weak_const.is_none() {
+                    Ok(Self::typed_expr(
+                        ExprKind::Comma(vec![weak, cas]),
+                        self.types.bool_id,
+                        token_pos,
+                    ))
+                } else {
+                    Ok(cas)
+                }
             })()),
             crate::kw::ATOMIC_TEST_AND_SET | crate::kw::ATOMIC_CLEAR => {
                 Some(self.parse_atomic_flag_op(name_id, token_pos))

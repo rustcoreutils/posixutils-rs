@@ -874,7 +874,7 @@ impl X86_64CodeGen {
                 }
                 // Integer return: foreign callees (psABI 3.2.3) leave upper
                 // bits of %eax unspecified for sub-32-bit scalar integers, so
-                // normalize to 32 bits by the C return type's signedness (X86-1).
+                // normalize to 32 bits by the C return type's signedness.
                 self.extend_narrow_return_rax(insn, types);
                 self.emit_move_to_loc(Reg::Rax, &dst_loc, ret_size);
             }
@@ -916,7 +916,7 @@ impl X86_64CodeGen {
                 );
             }
             ArgClass::Extend { .. } => {
-                // Normalize narrow integer return value in RAX (X86-1).
+                // Normalize narrow integer return value in RAX.
                 self.extend_narrow_return_rax(insn, types);
                 self.emit_move_to_loc(Reg::Rax, &dst_loc, ret_size);
             }

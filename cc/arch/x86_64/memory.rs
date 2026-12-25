@@ -58,7 +58,7 @@ impl X86_64CodeGen {
             Loc::Stack(offset) => {
                 // Spill slots (`!is_sym`) hold the full 32-bit sign/zero-extended
                 // value written by `emit_move_to_loc`; reloading them at 32 bits
-                // preserves signed narrow values (`signed char`, `short`) (X86-1).
+                // preserves signed narrow values (`signed char`, `short`).
                 // Only `Sym` locals narrow-load with `movzx`.
                 if let Some(src_size) = narrow.filter(|_| self.pseudos.is_sym(src)) {
                     // LIR: zero-extending memory-to-register move
@@ -119,59 +119,21 @@ impl X86_64CodeGen {
                 }
             }
             Loc::Global(name) => {
-                // LIR: memory-to-register move
-                // Use local symbol for labels starting with '.' (e.g., .LC0 for string constants)
-                let symbol = self.base.named_sym(name.clone());
-
-                if self.needs_got_access(&name) {
-                    // External symbols on macOS: load address from GOT, then load value
-                    // Use R11 as temp if dst is R11, otherwise use dst
-                    let temp_reg = if dst == Reg::R11 { Reg::R10 } else { Reg::R11 };
-                    self.push_lir(X86Inst::Mov {
-                        size: OperandSize::B64,
-                        src: GpOperand::Mem(MemAddr::GotPcrel(self.base.extern_sym(name.clone()))),
-                        dst: GpOperand::Reg(temp_reg),
+                // Load via `global_mem` using `dst` itself as the address
+                // temporary for GOT/Initial-Exec TLS so no other scratch
+                // register (`R10`/`R11`) is clobbered.
+                let mem = self.global_mem(&name, 0, dst);
+                if let Some(src_size) = narrow {
+                    self.push_lir(X86Inst::Movzx {
+                        src_size,
+                        dst_size: OperandSize::B32,
+                        src: GpOperand::Mem(mem),
+                        dst,
                     });
-                    self.push_lir(X86Inst::Mov {
-                        size: op_size,
-                        src: GpOperand::Mem(MemAddr::BaseOffset {
-                            base: temp_reg,
-                            offset: 0,
-                        }),
-                        dst: GpOperand::Reg(dst),
-                    });
-                } else if self.is_tls_symbol(&name) {
-                    // Thread-local storage: use FS segment
-                    // Use Initial Exec model for external TLS or when building shared libraries.
-                    // PIE executables can use Local Exec for their own TLS variables.
-                    let use_ie_model = self.use_tls_ie(&name);
-
-                    if use_ie_model {
-                        // Initial Exec: load offset from GOT, then load via FS segment
-                        let temp_reg = if dst == Reg::R11 { Reg::R10 } else { Reg::R11 };
-                        self.push_lir(X86Inst::Mov {
-                            size: OperandSize::B64,
-                            src: GpOperand::Mem(MemAddr::TlsGottpoff(symbol)),
-                            dst: GpOperand::Reg(temp_reg),
-                        });
-                        self.push_lir(X86Inst::Mov {
-                            size: op_size,
-                            src: GpOperand::Mem(MemAddr::FsBase(temp_reg)),
-                            dst: GpOperand::Reg(dst),
-                        });
-                    } else {
-                        // Local Exec: direct access via %fs:symbol@TPOFF
-                        self.push_lir(X86Inst::Mov {
-                            size: op_size,
-                            src: GpOperand::Mem(MemAddr::TlsLocalExec(symbol)),
-                            dst: GpOperand::Reg(dst),
-                        });
-                    }
                 } else {
-                    // Regular RIP-relative access
                     self.push_lir(X86Inst::Mov {
                         size: op_size,
-                        src: GpOperand::Mem(MemAddr::RipRelative(symbol)),
+                        src: GpOperand::Mem(mem),
                         dst: GpOperand::Reg(dst),
                     });
                 }
@@ -213,13 +175,10 @@ impl X86_64CodeGen {
         }
     }
 
-    /// Store a GP register to a regalloc stack slot. All regalloc slots are
-    /// 8 bytes on x86-64. For integer values >= 32 bits, we always write the
-    /// full 64-bit slot to prevent stale upper bytes from being read by
-    /// subsequent wider loads. On x86-64, any 32-bit register operation
-    /// zero-extends to 64 bits, so `movq %reg, mem` is correct.
-    /// For 8/16-bit values, store the actual size to avoid clobbering adjacent
-    /// struct fields when the "slot" is really a struct member.
+    /// Store a GP register to a regalloc spill slot. Every spill slot is at
+    /// least 8 bytes on x86-64, so we always store all 64 bits to avoid stale
+    /// upper bytes on reload (narrow producers hold values extended to at
+    /// least 32 bits, and 32-bit operations zero-extend to 64 bits).
     fn store_to_stack_slot(&mut self, src: Reg, stack_offset: i64) {
         self.push_lir(X86Inst::Mov {
             size: OperandSize::B64,
@@ -229,8 +188,6 @@ impl X86_64CodeGen {
     }
 
     pub(super) fn emit_move_to_loc(&mut self, src: Reg, dst: &Loc, size: Bits) {
-        // For stack stores, use actual size to properly handle char/short
-        // For register-to-register, use minimum 32-bit
         match dst {
             Loc::Reg(r) if *r == src => {
                 // No-op: same register
@@ -245,11 +202,9 @@ impl X86_64CodeGen {
                 });
             }
             Loc::Stack(offset) => {
-                // Every spill slot is at least 8 bytes wide and every narrow
-                // producer already holds its value extended to 32 bits by its
-                // C signedness. Store the full slot without masking so signed
-                // narrow spills (`signed char`, `short`) keep their sign bits
-                // across calls and reloads (X86-1).
+                // Every spill slot is at least 8 bytes wide; store the full
+                // 64-bit register without masking so narrow spills preserve
+                // their extended bits across reloads.
                 self.store_to_stack_slot(src, *offset);
             }
             Loc::Xmm(xmm) => {
@@ -270,19 +225,15 @@ impl X86_64CodeGen {
     }
 
     /// The memory operand of a scalar access through the address pseudo
-    /// `addr`, `disp` bytes in: the one rule by which every load, store and
-    /// atomic operation on this target finds its memory.
+    /// `addr`, `disp` bytes in: the one rule by which every integer, SSE, x87,
+    /// and atomic load/store on this target finds its memory (SPEC-8).
     ///
     /// What a location means depends on the pseudo's KIND, not on where it
     /// lives. A `Sym` names storage, so its stack slot IS the object. Any
     /// other pseudo is a pointer value, so its slot -- a spill, an incoming
     /// stack argument -- holds the address, which is loaded into `scratch`.
-    /// A global location is a symbol's own storage. Taking a spilled
-    /// pointer's slot address instead is how an atomic add through a pointer
-    /// live across calls added to the pointer itself.
-    ///
-    /// A RIP-relative or thread-pointer-relative operand has no addend, so
-    /// `disp` reaches a global only through the GOT.
+    /// A global location is resolved via [`Self::global_mem`], which handles
+    /// non-zero `disp`, GOT, and TLS uniformly.
     pub(super) fn scalar_mem_operand(
         &mut self,
         addr: PseudoId,
@@ -292,7 +243,7 @@ impl X86_64CodeGen {
         match self.get_location(addr) {
             Loc::Reg(base) => MemAddr::BaseOffset { base, offset: disp },
             Loc::Stack(offset) if self.pseudos.is_sym(addr) => self.stack_mem(offset - disp),
-            Loc::Global(name) => self.global_mem_operand(&name, disp, scratch),
+            Loc::Global(name) => self.global_mem(&name, disp, scratch),
             _ => {
                 self.emit_move(addr, scratch, Bits::new(64));
                 MemAddr::BaseOffset {
@@ -371,38 +322,6 @@ impl X86_64CodeGen {
             &[what],
         );
         true
-    }
-
-    /// The memory operand of global symbol `name`: thread-local through the
-    /// FS segment (Local Exec, or Initial Exec with the offset loaded into
-    /// `scratch`), external through the GOT (the address loaded into
-    /// `scratch`), anything else RIP-relative.
-    fn global_mem_operand(&mut self, name: &str, disp: i64, scratch: Reg) -> MemAddr {
-        let symbol = self.base.named_sym(name);
-        // TLS first: an external thread-local must not take the GOT path.
-        if self.is_tls_symbol(name) {
-            if !self.use_tls_ie(name) {
-                return MemAddr::TlsLocalExec(symbol);
-            }
-            self.push_lir(X86Inst::Mov {
-                size: OperandSize::B64,
-                src: GpOperand::Mem(MemAddr::TlsGottpoff(symbol)),
-                dst: GpOperand::Reg(scratch),
-            });
-            return MemAddr::FsBase(scratch);
-        }
-        if self.needs_got_access(name) {
-            self.push_lir(X86Inst::Mov {
-                size: OperandSize::B64,
-                src: GpOperand::Mem(MemAddr::GotPcrel(self.base.extern_sym(name))),
-                dst: GpOperand::Reg(scratch),
-            });
-            return MemAddr::BaseOffset {
-                base: scratch,
-                offset: disp,
-            };
-        }
-        MemAddr::RipRelative(symbol)
     }
 
     /// Load `mem_size` bits from `mem` into `dst`, sign- or zero-extending
@@ -1417,7 +1336,7 @@ mod tests {
 
     /// Spilled `signed char` values must keep their sign extension across
     /// calls, and narrow returns from foreign callees must be normalized in
-    /// `%eax` before use (X86-1).
+    /// `%eax` before use.
     #[test]
     fn narrow_spill_preserves_sign_and_narrow_call_return_extends_eax() {
         let spill_asm = crate::test_compile::asm_for(

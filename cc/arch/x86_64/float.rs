@@ -67,71 +67,9 @@ impl X86_64CodeGen {
             Loc::Xmm(x) => *x,
             _ => XmmReg::Xmm15,
         };
-        let addr_loc = self.get_location(addr);
-
-        // Use type-aware FP size determination
         let fp_size = FpFormat::from_type_or_bits(insn.typ, insn.size, types, &self.base.target);
-
-        match addr_loc {
-            Loc::Reg(r) => {
-                self.push_fp_access_load(
-                    insn,
-                    fp_size,
-                    MemAddr::BaseOffset {
-                        base: r,
-                        offset: insn.displacement(),
-                    },
-                    dst_xmm,
-                );
-            }
-            Loc::Stack(offset) => {
-                // Check if the address operand is a symbol (local variable) or a temp (spilled address)
-                let is_symbol = self.pseudos.is_sym(addr);
-
-                if is_symbol {
-                    // Local variable - load directly from stack slot
-                    self.push_fp_access_load(
-                        insn,
-                        fp_size,
-                        self.stack_mem(offset - insn.displacement()),
-                        dst_xmm,
-                    );
-                } else {
-                    // Spilled address - load address first, then load from that address
-                    self.push_lir(X86Inst::Mov {
-                        size: OperandSize::B64,
-                        src: GpOperand::Mem(self.stack_mem(offset)),
-                        dst: GpOperand::Reg(Reg::R11),
-                    });
-                    self.push_fp_access_load(
-                        insn,
-                        fp_size,
-                        MemAddr::BaseOffset {
-                            base: Reg::R11,
-                            offset: insn.displacement(),
-                        },
-                        dst_xmm,
-                    );
-                }
-            }
-            Loc::Global(name) => {
-                let src = self.global_mem(&name, insn.displacement(), Reg::R11);
-                self.push_fp_access_load(insn, fp_size, src, dst_xmm);
-            }
-            _ => {
-                // Load address into R11, then load from that address
-                self.emit_move(addr, Reg::R11, Bits::new(64));
-                self.push_fp_access_load(
-                    insn,
-                    fp_size,
-                    MemAddr::BaseOffset {
-                        base: Reg::R11,
-                        offset: insn.displacement(),
-                    },
-                    dst_xmm,
-                );
-            }
-        }
+        let src = self.scalar_mem_operand(addr, insn.displacement(), Reg::R11);
+        self.push_fp_access_load(insn, fp_size, src, dst_xmm);
 
         // If destination is not the XMM register we loaded to, move it
         if !matches!(&dst_loc, Loc::Xmm(x) if *x == dst_xmm) {
@@ -149,78 +87,17 @@ impl X86_64CodeGen {
             (Some(&a), Some(&v)) => (a, v),
             _ => return,
         };
-        // Use type-aware FP size determination
         let fp_size = FpFormat::from_type_or_bits(insn.typ, insn.size, types, &self.base.target);
 
         // Move value to XMM15 (scratch register); `emit_fp_move` uses only R10
-        // and XMM15, so a GP address register in `addr_loc` is preserved.
-        let addr_loc = self.get_location(addr);
+        // and XMM15, so a GP address register in `addr` is preserved.
         self.emit_fp_move(
             value,
             XmmReg::Xmm15,
             self.fp_format(insn.typ, insn.size, types),
         );
-
-        match addr_loc {
-            Loc::Reg(r) => {
-                self.push_fp_access_store(
-                    insn,
-                    fp_size,
-                    XmmReg::Xmm15,
-                    MemAddr::BaseOffset {
-                        base: r,
-                        offset: insn.displacement(),
-                    },
-                );
-            }
-            Loc::Stack(offset) => {
-                // Check if the address operand is a symbol (local variable) or a temp (spilled address)
-                let is_symbol = self.pseudos.is_sym(addr);
-
-                if is_symbol {
-                    // Local variable - store directly to stack slot
-                    self.push_fp_access_store(
-                        insn,
-                        fp_size,
-                        XmmReg::Xmm15,
-                        self.stack_mem(offset - insn.displacement()),
-                    );
-                } else {
-                    // Spilled address - load address first, then store through it
-                    self.push_lir(X86Inst::Mov {
-                        size: OperandSize::B64,
-                        src: GpOperand::Mem(self.stack_mem(offset)),
-                        dst: GpOperand::Reg(Reg::R11),
-                    });
-                    self.push_fp_access_store(
-                        insn,
-                        fp_size,
-                        XmmReg::Xmm15,
-                        MemAddr::BaseOffset {
-                            base: Reg::R11,
-                            offset: insn.displacement(),
-                        },
-                    );
-                }
-            }
-            Loc::Global(name) => {
-                let dst = self.global_mem(&name, insn.displacement(), Reg::R11);
-                self.push_fp_access_store(insn, fp_size, XmmReg::Xmm15, dst);
-            }
-            _ => {
-                // Load address into R11, then store
-                self.emit_move(addr, Reg::R11, Bits::new(64));
-                self.push_fp_access_store(
-                    insn,
-                    fp_size,
-                    XmmReg::Xmm15,
-                    MemAddr::BaseOffset {
-                        base: Reg::R11,
-                        offset: insn.displacement(),
-                    },
-                );
-            }
-        }
+        let dst = self.scalar_mem_operand(addr, insn.displacement(), Reg::R11);
+        self.push_fp_access_store(insn, fp_size, XmmReg::Xmm15, dst);
     }
 
     /// [`Self::push_fp_mem_load`] of the object `insn` reaches at `src`,
@@ -1246,7 +1123,7 @@ impl X86_64CodeGen {
         let is_unsigned_64 = insn.op == Opcode::UCvtF && src_size == Bits::new(64);
 
         // Move integer to R10 first (scratch register) and normalize narrow
-        // (<32-bit) operands by the conversion's signedness (X86-1).
+        // (<32-bit) operands by the conversion's signedness.
         self.emit_move(src, Reg::R10, raw_src_size);
         if raw_src_size < Bits::new(32) && raw_src_size.get() > 0 {
             let narrow = if raw_src_size <= Bits::new(8) {

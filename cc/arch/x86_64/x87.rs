@@ -149,50 +149,7 @@ impl X86_64CodeGen {
             None => return,
         };
 
-        // Get the address to load from
-        // For Load instruction, addr is a pseudo representing a memory location
-        // (either a stack local, or a pointer in a register/memory)
-        let addr_loc = self.get_location(addr);
-        let src_addr = match addr_loc {
-            Loc::Reg(r) => {
-                // addr is a pointer in a register
-                MemAddr::BaseOffset {
-                    base: r,
-                    offset: insn.displacement(),
-                }
-            }
-            Loc::Stack(offset) => {
-                // Same distinction as the store side: a symbol's slot is the
-                // variable's storage, a temp's slot holds a *pointer* to
-                // storage allocated elsewhere. Loading from the slot directly
-                // in the second case read the pointer bits as a float — which
-                // is where the NaNs came from — and at a non-zero offset read
-                // past the frame entirely.
-                let is_symbol = self.pseudos.is_sym(addr);
-                if is_symbol {
-                    self.stack_field(offset, insn.displacement())
-                } else {
-                    self.push_lir(X86Inst::Mov {
-                        size: OperandSize::B64,
-                        src: GpOperand::Mem(self.stack_mem(offset)),
-                        dst: GpOperand::Reg(Reg::R11),
-                    });
-                    MemAddr::BaseOffset {
-                        base: Reg::R11,
-                        offset: insn.displacement(),
-                    }
-                }
-            }
-            Loc::Global(name) => self.global_mem(&name, insn.displacement(), Reg::R11),
-            _ => {
-                // Load address into R11
-                self.emit_move(addr, Reg::R11, Bits::new(64));
-                MemAddr::BaseOffset {
-                    base: Reg::R11,
-                    offset: insn.displacement(),
-                }
-            }
-        };
+        let src_addr = self.scalar_mem_operand(addr, insn.displacement(), Reg::R11);
 
         // Load from source to ST(0)
         self.push_lir(X86Inst::X87Load { addr: src_addr });
@@ -281,52 +238,7 @@ impl X86_64CodeGen {
         let src_addr = self.get_x87_mem_addr(value);
         self.push_lir(X86Inst::X87Load { addr: src_addr });
 
-        // Get destination address
-        // For Store instruction, addr is a pseudo representing a memory location
-        // (either a stack local, or a pointer in a register/memory)
-        let addr_loc = self.get_location(addr);
-        let dst_addr = match addr_loc {
-            Loc::Reg(r) => {
-                // addr is a pointer in a register
-                MemAddr::BaseOffset {
-                    base: r,
-                    offset: insn.displacement(),
-                }
-            }
-            Loc::Stack(offset) => {
-                // A stack slot means one of two different things, exactly as
-                // in the integer store path: for a *symbol* pseudo the slot is
-                // the variable's storage, but for a temp it holds a *pointer*
-                // to storage allocated elsewhere. Treating the second case
-                // like the first wrote the value over the pointer itself —
-                // and, at a non-zero offset, past the end of the frame into
-                // the caller's. That is what made a `long double _Complex`
-                // return corrupt the stack.
-                let is_symbol = self.pseudos.is_sym(addr);
-                if is_symbol {
-                    self.stack_field(offset, insn.displacement())
-                } else {
-                    // Load the pointer, then address through it.
-                    self.push_lir(X86Inst::Mov {
-                        size: OperandSize::B64,
-                        src: GpOperand::Mem(self.stack_mem(offset)),
-                        dst: GpOperand::Reg(Reg::R11),
-                    });
-                    MemAddr::BaseOffset {
-                        base: Reg::R11,
-                        offset: insn.displacement(),
-                    }
-                }
-            }
-            Loc::Global(name) => self.global_mem(&name, insn.displacement(), Reg::R11),
-            _ => {
-                self.emit_move(addr, Reg::R11, Bits::new(64));
-                MemAddr::BaseOffset {
-                    base: Reg::R11,
-                    offset: insn.displacement(),
-                }
-            }
-        };
+        let dst_addr = self.scalar_mem_operand(addr, insn.displacement(), Reg::R11);
 
         // Store from ST(0)
         self.push_lir(X86Inst::X87Store { addr: dst_addr });

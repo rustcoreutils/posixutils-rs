@@ -55,14 +55,12 @@ impl X86_64CodeGen {
         let value = insn.src[1];
         let width = insn.atomic_width();
         let op_size = OperandSize::from(width);
-        let size = width.bits().max(Bits::new(32));
 
         // XCHG is a store with a full barrier; anything weaker is a plain
         // store, which already has release semantics on x86.
         if orders_store_then_load(insn.extra().memory_order) {
             // The value first: resolving the address writes only R11.
-            let value_loc = self.get_location(value);
-            self.emit_mov_to_reg(value_loc, Reg::R10, size);
+            self.emit_move(value, Reg::R10, width.bits());
             let mem_addr = self.atomic_mem_operand(addr, insn.displacement(), Reg::R11);
 
             // XCHG provides atomic store with full barrier
@@ -88,13 +86,11 @@ impl X86_64CodeGen {
         let op_size = OperandSize::from(width);
         let size = width.bits().max(Bits::new(32));
 
-        let value_loc = self.get_location(value);
-
         // The address first: the value goes into a register that may hold it.
         let mem_addr = self.atomic_mem_operand(addr, insn.displacement(), Reg::R11);
 
         // Move new value to RAX (will hold old value after XCHG)
-        self.emit_mov_to_reg(value_loc, Reg::Rax, size);
+        self.emit_move(value, Reg::Rax, width.bits());
 
         // XCHG atomically swaps RAX with memory
         self.push_lir(X86Inst::Xchg {
@@ -131,8 +127,7 @@ impl X86_64CodeGen {
         // the address and the desired value go there first; R9 may hold
         // either of them, so the expected object's address goes there last.
         let mem_addr = self.atomic_mem_operand(addr, insn.displacement(), Reg::R11);
-        let desired_loc = self.get_location(desired);
-        self.emit_mov_to_reg(desired_loc, Reg::R10, size);
+        self.emit_move(desired, Reg::R10, width.bits());
         let expected_mem = self.atomic_mem_operand(expected_ptr, 0, Reg::R9);
 
         // Load the expected value into RAX
@@ -231,13 +226,11 @@ impl X86_64CodeGen {
         let op_size = OperandSize::from(width);
         let size = width.bits().max(Bits::new(32));
 
-        let value_loc = self.get_location(value);
-
         // The address first: the value goes into a register that may hold it.
         let mem_addr = self.atomic_mem_operand(addr, insn.displacement(), Reg::R11);
 
         // Move value to RAX
-        self.emit_mov_to_reg(value_loc, Reg::Rax, size);
+        self.emit_move(value, Reg::Rax, width.bits());
 
         // LOCK XADD: atomically adds RAX to *addr, returns old value in RAX
         self.push_lir(X86Inst::LockXadd {
@@ -268,13 +261,11 @@ impl X86_64CodeGen {
         let op_size = OperandSize::from(width);
         let size = width.bits().max(Bits::new(32));
 
-        let value_loc = self.get_location(value);
-
         // The address first: the value goes into a register that may hold it.
         let mem_addr = self.atomic_mem_operand(addr, insn.displacement(), Reg::R11);
 
         // Negate value: sub is add of negative
-        self.emit_mov_to_reg(value_loc, Reg::Rax, size);
+        self.emit_move(value, Reg::Rax, width.bits());
         self.push_lir(X86Inst::Neg {
             size: op_size,
             dst: Reg::Rax,
@@ -322,13 +313,11 @@ impl X86_64CodeGen {
         let op_size = OperandSize::from(width);
         let size = width.bits().max(Bits::new(32));
 
-        let value_loc = self.get_location(value);
-
         // The address first: the value goes into a register that may hold it.
         let mem_addr = self.atomic_mem_operand(addr, insn.displacement(), Reg::R11);
 
         // Move operand value to R10
-        self.emit_mov_to_reg(value_loc, Reg::R10, size);
+        self.emit_move(value, Reg::R10, width.bits());
 
         // Load current value into RAX
         self.push_lir(X86Inst::Mov {
@@ -417,75 +406,6 @@ impl X86_64CodeGen {
         }
 
         self.locations.set(target, Loc::Imm(0));
-    }
-
-    /// Helper to move a value to a register
-    fn emit_mov_to_reg(&mut self, loc: Loc, reg: Reg, size: Bits) {
-        let op_size = OperandSize::from_bits_exact(size);
-        match loc {
-            Loc::Reg(src) => {
-                if src != reg {
-                    self.push_lir(X86Inst::Mov {
-                        size: op_size,
-                        src: GpOperand::Reg(src),
-                        dst: GpOperand::Reg(reg),
-                    });
-                }
-            }
-            Loc::Imm(v) => {
-                self.push_lir(X86Inst::Mov {
-                    size: op_size,
-                    src: GpOperand::Imm(v as i64),
-                    dst: GpOperand::Reg(reg),
-                });
-            }
-            Loc::Stack(offset) => {
-                self.push_lir(X86Inst::Mov {
-                    size: op_size,
-                    src: GpOperand::Mem(self.stack_mem(offset)),
-                    dst: GpOperand::Reg(reg),
-                });
-            }
-            Loc::Global(name) => {
-                let mem = self.global_mem(&name, 0, reg);
-                self.push_lir(X86Inst::Mov {
-                    size: op_size,
-                    src: GpOperand::Mem(mem),
-                    dst: GpOperand::Reg(reg),
-                });
-            }
-            // A caller-passed stack argument. Reachable whenever an atomic
-            // operand is the seventh or later parameter.
-            Loc::IncomingArg(offset) => {
-                self.push_lir(X86Inst::Mov {
-                    size: op_size,
-                    src: GpOperand::Mem(MemAddr::BaseOffset {
-                        base: Reg::Rbp,
-                        offset,
-                    }),
-                    dst: GpOperand::Reg(reg),
-                });
-            }
-            // The atomic operations move values through general-purpose
-            // registers, so a floating-point operand has to come across as its
-            // bit pattern. Silently loading 0 here is what made every
-            // `_Atomic float`/`_Atomic double` operation produce zero.
-            Loc::Xmm(x) => {
-                self.push_lir(X86Inst::MovXmmGp {
-                    size: op_size,
-                    src: x,
-                    dst: reg,
-                });
-            }
-            Loc::FImm(v, bits) => {
-                let pattern = v.to_bits_at_width(bits);
-                self.push_lir(X86Inst::Mov {
-                    size: op_size,
-                    src: GpOperand::Imm(pattern),
-                    dst: GpOperand::Reg(reg),
-                });
-            }
-        }
     }
 
     /// The memory operand of an atomic access through `addr`, found by the

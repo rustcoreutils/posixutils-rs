@@ -194,7 +194,7 @@ impl Aarch64CodeGen {
             ref l @ Loc::Stack(_) => {
                 // Spill slots (`!is_sym`) hold the full 32-bit sign/zero-extended
                 // value written by `emit_move_to_loc`; load at >= 32 bits so
-                // narrow signed spills keep their sign bits (A64-2).
+                // narrow signed spills keep their sign bits.
                 let load_bits = if self.pseudos.is_sym(src) {
                     actual_size.max(Bits::new(8))
                 } else {
@@ -220,7 +220,7 @@ impl Aarch64CodeGen {
                 self.emit_mov_imm(dst, v as i64, size);
             }
             Loc::Global(name) => {
-                let load_size = OperandSize::from_bits(size.max(Bits::new(32)));
+                let load_size = OperandSize::from_bits(actual_size.max(Bits::new(8)));
                 self.emit_load_global(&name, dst, load_size);
             }
             Loc::VReg(v) => {
@@ -315,7 +315,7 @@ impl Aarch64CodeGen {
                 // Every stack slot is at least 8 bytes wide and narrow values
                 // are held extended to 32 bits in registers; store at least 32
                 // bits so reloads (including Darwin argument setup) never read
-                // uninitialized upper bytes (A64-2).
+                // uninitialized upper bytes.
                 let op_size = OperandSize::from_bits(size.max(Bits::new(32)));
                 self.push_lir(Aarch64Inst::Str {
                     size: op_size,
@@ -1108,7 +1108,7 @@ mod tests {
     /// Narrow call returns and narrow compare/float-conversion operands must
     /// explicitly extend upper bits on AArch64 (A64-1), and narrow spill slots
     /// must store at least 32 bits so Darwin reloads never read uninitialized
-    /// upper bytes (A64-2).
+    /// upper bytes.
     #[test]
     fn aarch64_narrow_returns_compares_converts_and_spills_extend_cleanly() {
         let cmp_asm = crate::test_compile::asm_for(

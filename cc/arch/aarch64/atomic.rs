@@ -12,7 +12,7 @@
 use crate::arch::aarch64::codegen::Aarch64CodeGen;
 use crate::arch::aarch64::lir::{Aarch64Inst, DmbOption, GpOperand, MemAddr};
 use crate::arch::aarch64::regalloc::{Loc, Reg};
-use crate::arch::lir::{CondCode, Directive, FpFormat, OperandSize};
+use crate::arch::lir::{CondCode, Directive, OperandSize};
 use crate::ir::{Instruction, MemoryOrder, Opcode};
 use crate::units::Bits;
 
@@ -120,14 +120,12 @@ impl Aarch64CodeGen {
         let size = width.bits();
         let op_size = OperandSize::from(width);
 
-        let value_loc = self.get_location(value);
-
         // Load the pointer first, so a value in the same register is
         // still readable when it is loaded next.
         self.emit_addr_into(addr, insn.displacement(), Reg::X10);
 
         // Load the value
-        self.emit_mov_to_reg(value_loc, Reg::X9, size);
+        self.emit_move(value, Reg::X9, size);
 
         let addr = MemAddr::Base(Reg::X10);
         let (size, src) = (op_size, Reg::X9);
@@ -155,14 +153,12 @@ impl Aarch64CodeGen {
         let op_size = OperandSize::from(width);
         let ordering = Ordering::of(insn.extra().memory_order);
 
-        let value_loc = self.get_location(value);
-
         // Load the pointer first, so a value in the same register is
         // still readable when it is loaded next.
         self.emit_addr_into(addr, insn.displacement(), Reg::X10);
 
         // Load the operand
-        self.emit_mov_to_reg(value_loc, Reg::X9, size);
+        self.emit_move(value, Reg::X9, size);
 
         let loop_label = self.next_unique_label("atomic_rmw");
         self.push_lir(Aarch64Inst::Directive(Directive::BlockLabel(
@@ -264,8 +260,6 @@ impl Aarch64CodeGen {
         // linearizer (`cas_order`); a failed attempt runs the same load.
         let ordering = Ordering::of(insn.extra().memory_order);
 
-        let desired_loc = self.get_location(desired);
-
         // Load pointer to atomic variable into X10 FIRST
         // (before the other loads, so none of them can clobber it)
         self.emit_addr_into(addr, insn.displacement(), Reg::X10);
@@ -280,7 +274,7 @@ impl Aarch64CodeGen {
         });
 
         // Load the desired value
-        self.emit_mov_to_reg(desired_loc, Reg::X17, size);
+        self.emit_move(desired, Reg::X17, size);
 
         // LL/SC loop for CAS
         let loop_label = self.next_unique_label("cas_loop");
@@ -371,65 +365,6 @@ impl Aarch64CodeGen {
         // Fence has no result value, but set target to 0 if present
         if let Some(target) = insn.target {
             self.locations.set(target, Loc::Imm(0));
-        }
-    }
-
-    /// Helper to move a value into a register
-    fn emit_mov_to_reg(&mut self, loc: Loc, reg: Reg, size: Bits) {
-        let op_size = OperandSize::from_bits_exact(size);
-        match loc {
-            Loc::Reg(src) => {
-                if src != reg {
-                    self.push_lir(Aarch64Inst::Mov {
-                        size: op_size,
-                        src: GpOperand::Reg(src),
-                        dst: reg,
-                    });
-                }
-            }
-            Loc::Imm(v) => {
-                self.push_lir(Aarch64Inst::Mov {
-                    size: op_size,
-                    src: GpOperand::Imm(v as i64),
-                    dst: reg,
-                });
-            }
-            ref l @ (Loc::Stack(_) | Loc::IncomingArg(_)) => {
-                // Address through the frame pointer, as every other path in
-                // this backend does ("FP-relative for alloca safety"). This
-                // used its own SP-relative arithmetic, which is wrong the
-                // moment anything moves SP -- a VLA or `alloca` in the same
-                // function -- and a pointer was then read back 16 bytes off,
-                // from the saved LR slot.
-                self.push_lir(Aarch64Inst::Ldr {
-                    size: op_size,
-                    addr: self.loc_mem(l).unwrap(),
-                    dst: reg,
-                });
-            }
-            Loc::Global(name) => {
-                self.emit_load_global(&name, reg, op_size);
-            }
-            // A floating-point value has to cross to the general-purpose file
-            // as its bit pattern. Falling through to a zero immediate here is
-            // what made every _Atomic float/double operation store 0 -- the
-            // x86_64 twin of this function was fixed for exactly that and this
-            // one was missed.
-            Loc::VReg(v) => {
-                self.push_lir(Aarch64Inst::FmovToGp {
-                    size: if size <= Bits::new(32) {
-                        FpFormat::Binary32
-                    } else {
-                        FpFormat::Binary64
-                    },
-                    src: v,
-                    dst: reg,
-                });
-            }
-            Loc::FImm(f, imm_size) => {
-                let bits = f.to_bits_at_width(imm_size);
-                self.emit_mov_imm(reg, bits, Bits::new(64));
-            }
         }
     }
 }

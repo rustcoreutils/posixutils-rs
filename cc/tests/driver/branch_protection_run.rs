@@ -132,10 +132,11 @@ fn run_freestanding(name: &str, flags: &[&str]) -> (Option<i32>, Option<i32>) {
         notes.contains("AArch64 feature: BTI, PAC"),
         "{name} {flags:?}:\n{notes}"
     );
-    let status = Command::new("qemu-aarch64-static")
+    let qemu = crate::common::qemu_aarch64().expect("qemu-aarch64");
+    let status = Command::new(qemu)
         .arg(exe)
         .status()
-        .expect("run qemu-aarch64-static");
+        .expect("run qemu-aarch64");
     (status.code(), status.signal())
 }
 

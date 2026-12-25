@@ -890,26 +890,31 @@ pub fn assert_matches_host_cc(name: &str, src: &str, opt: &str) -> Vec<u8> {
     ref_out.stdout
 }
 
+/// Return the AArch64 user-mode QEMU binary available on `PATH`
+/// (`qemu-aarch64-static` on older Debian/Ubuntu or `qemu-aarch64` on newer
+/// Ubuntu 25.04+/Fedora/Arch where `qemu-user-static` was folded into `qemu-user`).
+pub fn qemu_aarch64() -> Option<&'static str> {
+    static BIN: std::sync::OnceLock<Option<&'static str>> = std::sync::OnceLock::new();
+    *BIN.get_or_init(|| {
+        ["qemu-aarch64-static", "qemu-aarch64"]
+            .into_iter()
+            .find(|tool| tool_on_path(tool))
+    })
+}
+
 /// Whether the aarch64 Linux cross-compilation toolchain
-/// (`aarch64-linux-gnu-gcc` and `qemu-aarch64-static`) is installed.
+/// (`aarch64-linux-gnu-gcc`, `/usr/aarch64-linux-gnu/include`, and
+/// `qemu-aarch64-static` or `qemu-aarch64`) is installed.
 ///
-/// Tests that invoke `aarch64-linux-gnu-gcc` or `qemu-aarch64-static` directly
+/// Tests that invoke `aarch64-linux-gnu-gcc` or `qemu_aarch64()` directly
 /// (such as BTI/PAC enforcement and shared-library TLS probes) must gate on
 /// this check rather than assuming native aarch64 hosts have qemu installed.
 pub fn aarch64_cross_available() -> bool {
     static AVAILABLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *AVAILABLE.get_or_init(|| {
         std::path::Path::new("/usr/aarch64-linux-gnu/include").is_dir()
-            && ["aarch64-linux-gnu-gcc", "qemu-aarch64-static"]
-                .iter()
-                .all(|tool| {
-                    Command::new("sh")
-                        .arg("-c")
-                        .arg(format!("command -v {tool} >/dev/null 2>&1"))
-                        .status()
-                        .map(|st| st.success())
-                        .unwrap_or(false)
-                })
+            && tool_on_path("aarch64-linux-gnu-gcc")
+            && qemu_aarch64().is_some()
     })
 }
 
@@ -1109,7 +1114,7 @@ fn cross_link_and_capture(name: &str, inputs: &[&str], libs: &[&str]) -> std::pr
         String::from_utf8_lossy(&linked.stderr)
     );
 
-    let mut cmd = Command::new("qemu-aarch64-static");
+    let mut cmd = Command::new(qemu_aarch64().expect("qemu-aarch64 on PATH"));
     cmd.env("QEMU_LD_PREFIX", "/usr/aarch64-linux-gnu")
         .arg(&exe_path);
     run_cmd_with_timeout(&mut cmd, Duration::from_secs(60), name, "aarch64-qemu")

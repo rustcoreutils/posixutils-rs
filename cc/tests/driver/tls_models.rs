@@ -363,7 +363,8 @@ fn run_aarch64_shared_library(lib_src: &str, main_src: &str) {
             "linking the executable failed at {opt}:\n{}",
             String::from_utf8_lossy(&linked.stderr)
         );
-        let run = Command::new("qemu-aarch64-static")
+        let qemu = crate::common::qemu_aarch64().expect("qemu-aarch64");
+        let run = Command::new(qemu)
             .env("QEMU_LD_PREFIX", "/usr/aarch64-linux-gnu")
             .arg("-E")
             .arg(format!("LD_LIBRARY_PATH={}", d.display()))

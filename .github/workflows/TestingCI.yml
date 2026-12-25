@@ -75,7 +75,7 @@ jobs:
       - name: Install cross-compiler and clang
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends clang gcc-aarch64-linux-gnu libc6-dev-arm64-cross qemu-user-static
+          sudo apt-get install -y --no-install-recommends clang gcc-aarch64-linux-gnu libc6-dev-arm64-cross qemu-user
       - name: System info
         run: |
           echo "=== Architecture ==="
@@ -88,7 +88,7 @@ jobs:
           cc --version || true
           clang --version || true
           aarch64-linux-gnu-gcc --version || true
-          qemu-aarch64-static --version || true
+          qemu-aarch64-static --version || qemu-aarch64 --version || true
           as --version || true
       - name: Fetch
         run: cargo fetch

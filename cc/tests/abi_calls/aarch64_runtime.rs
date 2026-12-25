@@ -599,10 +599,11 @@ int main(void) {
             "fp16 {opt}: link failed:\n{}",
             String::from_utf8_lossy(&link.stderr)
         );
-        let run = Command::new("qemu-aarch64-static")
+        let qemu = crate::common::qemu_aarch64().expect("qemu-aarch64");
+        let run = Command::new(qemu)
             .args(["-cpu", "cortex-a57", exe_path.to_str().unwrap()])
             .output()
-            .expect("qemu-aarch64-static");
+            .expect("qemu-aarch64");
         assert_eq!(
             run.status.code(),
             Some(0),

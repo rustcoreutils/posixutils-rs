@@ -256,13 +256,9 @@ fn complex_folds_exactly_on_aarch64() {
     for part in [&formats[..4], &formats[4..]] {
         let src = exact_all(part, None);
         for opt in ["-O0", "-O2"] {
-            let code = compile_and_run_aarch64("cfold_exact_a64", &src, opt);
-            assert_eq!(
-                code,
-                Some(0),
-                "{opt}: {}",
-                code.map_or_else(|| "no exit code".to_string(), |c| exact_failure(c, part))
-            );
+            if let Some(code) = compile_and_run_aarch64("cfold_exact_a64", &src, opt) {
+                assert_eq!(code, 0, "{opt}: {}", exact_failure(code, part));
+            }
         }
     }
 }

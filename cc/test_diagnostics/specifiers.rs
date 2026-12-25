@@ -1438,13 +1438,25 @@ fn diagnostics_volatile_small_struct_assign_classify_type_and_memccpy_chk() {
         "struct S { int a, b; };\n\
          volatile struct S vs; struct S s;\n\
          void f1(void) { vs = s; }\n",
-        &["-O2"],
+        &["--target=x86_64-unknown-linux-gnu", "-O2"],
     );
     // Count references to `vs(`: there must be exactly 1 (the store), not 2 (store + reload).
     let vs_refs = asm.matches("vs(").count();
     assert_eq!(
         vs_refs, 1,
         "volatile struct assignment must not re-read `vs`:\n{asm}"
+    );
+    let a64_asm = crate::test_compile::asm_for(
+        "volatile_small_struct_assign_a64",
+        "struct S { int a, b; };\n\
+         volatile struct S vs; struct S s;\n\
+         void f1(void) { vs = s; }\n",
+        &["--target=aarch64-unknown-linux-gnu", "-O2"],
+    );
+    assert_eq!(
+        a64_asm.matches("\n    ldr ").count(),
+        1,
+        "aarch64 volatile struct assignment must load `s` once and not reload `vs`:\n{a64_asm}"
     );
 
     // BUILTIN-13: __builtin_classify_type rejects void and does not evaluate operand.

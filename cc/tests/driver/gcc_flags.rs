@@ -1957,7 +1957,10 @@ fn driver_cleans_up_scratch_dir_on_sigterm() {
     let marker = dir.path().join("ready");
     std::fs::write(
         &slow_cc,
-        format!("#!/bin/sh\ntouch '{}'\nsleep 30\n", marker.display()),
+        format!(
+            "#!/bin/sh\ntouch '{}'\ni=0\nwhile [ \"$i\" -lt 300 ] && kill -0 \"$PPID\" 2>/dev/null; do sleep 0.1; i=$((i+1)); done\n",
+            marker.display()
+        ),
     )
     .unwrap();
     std::fs::set_permissions(&slow_cc, std::fs::Permissions::from_mode(0o755)).unwrap();

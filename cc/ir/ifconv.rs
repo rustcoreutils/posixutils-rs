@@ -37,6 +37,7 @@ use super::facts::{CmpFacts, ConstMap};
 use super::{BasicBlockId, Function, InsnEffect, Instruction, NanCompare, Opcode, PseudoId};
 use crate::arch::mapping::has_quiet_relational;
 use crate::types::TypeTable;
+use crate::units::Bits;
 use std::collections::{HashSet, VecDeque};
 
 /// Whether `insn` may be executed on a path that would not have run it.
@@ -44,7 +45,8 @@ use std::collections::{HashSet, VecDeque};
 /// Derived from [`Instruction::effect`] so speculation shares one side-effect
 /// classification with DCE and constant folding: only `InsnEffect::Pure`
 /// instructions (no memory access, no trap, no FP exception) may be hoisted,
-/// excluding structural SSA instructions, deferred placeholders, and `TlsAddr`
+/// excluding structural SSA instructions, deferred placeholders, flag-coupled
+/// multi-word arithmetic pairs (`AddC`/`AdcC`/`SubC`/`SbcC`), and `TlsAddr`
 /// (which may lower to a `__tls_get_addr` call under PIC).
 fn is_speculatable(insn: &Instruction, types: &TypeTable) -> bool {
     insn.effect(Some(types)) == InsnEffect::Pure
@@ -56,6 +58,10 @@ fn is_speculatable(insn: &Instruction, types: &TypeTable) -> bool {
                 | Opcode::ObjectSize(_)
                 | Opcode::VaArgPackLen
                 | Opcode::TlsAddr
+                | Opcode::AddC
+                | Opcode::AdcC
+                | Opcode::SubC
+                | Opcode::SbcC
         )
 }
 
@@ -256,6 +262,9 @@ fn recognize(func: &Function, pred: BasicBlockId, known: &Speculation) -> Option
     // Case 1: One-armed triangle (one edge jumps straight to `merge`, the
     // other goes through `arm -> merge`).
     for (arm, merge, arm_on_true) in [(t, f, true), (f, t, false)] {
+        if merge == pred {
+            continue;
+        }
         let mut budget = ArmBudget::default();
         if !check_arm(
             func,
@@ -275,7 +284,7 @@ fn recognize(func: &Function, pred: BasicBlockId, known: &Speculation) -> Option
         } else {
             (pred, arm)
         };
-        let Some(selects) = merge_selects(func, merge, true_edge, false_edge) else {
+        let Some(selects) = merge_selects(func, known.types, merge, true_edge, false_edge) else {
             continue;
         };
         if selects.len() > MAX_MERGE_SELECTS {
@@ -315,7 +324,7 @@ fn recognize(func: &Function, pred: BasicBlockId, known: &Speculation) -> Option
     if m.parents.len() != 2 || !m.parents.contains(&t) || !m.parents.contains(&f) {
         return None;
     }
-    let selects = merge_selects(func, merge, t, f)?;
+    let selects = merge_selects(func, known.types, merge, t, f)?;
     if selects.len() > MAX_MERGE_SELECTS {
         return None;
     }
@@ -340,9 +349,12 @@ fn phi_source_value(func: &Function, bb: BasicBlockId, psrc: PseudoId) -> Option
 
 /// The select each phi at `merge` becomes, taking the value along
 /// `true_edge` when `cond` is true and along `false_edge` when false, or
-/// `None` if any phi's value along either edge is missing.
+/// `None` if any phi's value along either edge is missing or its type/width
+/// is not supported by `Opcode::Select` (`<= 64`-bit non-complex, non-vector
+/// scalar, matching `Linearizer`'s `Select` admission rule).
 fn merge_selects(
     func: &Function,
+    types: &TypeTable,
     merge: BasicBlockId,
     true_edge: BasicBlockId,
     false_edge: BasicBlockId,
@@ -352,6 +364,14 @@ fn merge_selects(
     for (i, insn) in m.insns.iter().enumerate() {
         if insn.op != Opcode::Phi {
             continue;
+        }
+        let typ = insn.typ?;
+        if insn.size > Bits::new(64)
+            || !types.is_scalar(typ)
+            || types.is_complex(typ)
+            || types.is_vector(typ)
+        {
+            return None;
         }
         let from = |b: BasicBlockId| -> Option<PseudoId> {
             insn.phi_list
@@ -991,5 +1011,63 @@ mod tests {
             merge.insns[0].src,
             vec![PseudoId(0), PseudoId(4), PseudoId(5)]
         );
+    }
+
+    /// Two-armed diamond on a 128-bit `__int128` phi must NOT collapse into
+    /// `Opcode::Select`, because backend `emit_select_int` only handles
+    /// widths up to 64 bits.
+    #[test]
+    fn ifconv_refuses_int128_phi_select() {
+        let types = TypeTable::new(&Target::host());
+        let i128t = types.int128_id;
+        let mut func = Function::new("two_arm_128", i128t);
+        func.add_pseudo(Pseudo::arg(PseudoId(0), 0));
+        func.add_pseudo(Pseudo::arg(PseudoId(1), 1));
+        func.add_pseudo(Pseudo::arg(PseudoId(2), 2));
+        for id in 3..=5 {
+            func.add_pseudo(Pseudo::reg(PseudoId(id), id));
+        }
+        func.next_pseudo = 10;
+
+        let mut b0 = BasicBlock::new(BasicBlockId(0));
+        b0.add_insn(Instruction::new(Opcode::Entry));
+        b0.add_insn(Instruction::cbr(
+            PseudoId(0),
+            BasicBlockId(1),
+            BasicBlockId(2),
+        ));
+
+        let mut b1 = BasicBlock::new(BasicBlockId(1));
+        let mut ps1 = Instruction::phi_source(PseudoId(3), PseudoId(1), i128t, Bits::new(128));
+        ps1.phi_list = vec![(BasicBlockId(3), PseudoId(5))];
+        b1.add_insn(ps1);
+        b1.add_insn(Instruction::br(BasicBlockId(3)));
+
+        let mut b2 = BasicBlock::new(BasicBlockId(2));
+        let mut ps2 = Instruction::phi_source(PseudoId(4), PseudoId(2), i128t, Bits::new(128));
+        ps2.phi_list = vec![(BasicBlockId(3), PseudoId(5))];
+        b2.add_insn(ps2);
+        b2.add_insn(Instruction::br(BasicBlockId(3)));
+
+        let mut b3 = BasicBlock::new(BasicBlockId(3));
+        let mut phi = Instruction::phi(PseudoId(5), i128t, Bits::new(128));
+        phi.phi_list = vec![
+            (BasicBlockId(1), PseudoId(3)),
+            (BasicBlockId(2), PseudoId(4)),
+        ];
+        b3.add_insn(phi);
+        b3.add_insn(Instruction::ret(Some(PseudoId(5))));
+
+        for b in [b0, b1, b2, b3] {
+            func.add_block(b);
+        }
+        func.entry = BasicBlockId(0);
+        func.add_edge(BasicBlockId(0), BasicBlockId(1));
+        func.add_edge(BasicBlockId(0), BasicBlockId(2));
+        func.add_edge(BasicBlockId(1), BasicBlockId(3));
+        func.add_edge(BasicBlockId(2), BasicBlockId(3));
+
+        assert!(!run(&mut func));
+        assert_eq!(func.blocks.len(), 4);
     }
 }

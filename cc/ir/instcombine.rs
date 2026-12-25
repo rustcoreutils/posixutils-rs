@@ -586,12 +586,15 @@ fn simplify_mod(insn: &Instruction, consts: &ConstMap) -> Option<Simplification>
         // Algebraic: x % 1 -> 0
         (None, Some(1)) => Some(Simplification::FoldToConst(0)),
 
-        // Strength reduction: unsigned x % 2^k -> x & (2^k - 1)
+        // Strength reduction: unsigned x % 2^k -> x & ((1 << k) - 1).
+        // Derive the mask from `k` rather than `c - 1` so sign-extended
+        // high-bit powers of two (e.g. `i64::MIN` for `1ULL << 63`) stay
+        // positive and in range.
         (None, Some(c)) if !signed => {
-            power_of_two_shift(c, size.get()).map(|_| Simplification::ReplaceBinopConst {
+            power_of_two_shift(c, size.get()).map(|k| Simplification::ReplaceBinopConst {
                 op: Opcode::And,
                 lhs: src1,
-                rhs_const: c - 1,
+                rhs_const: (1i128 << k) - 1,
             })
         }
 
@@ -878,6 +881,12 @@ fn decided(insn: &Instruction, consts: &ConstMap, facts: &RunFacts) -> Option<Si
             let CmpDomain::Int { signed } = cmp.domain else {
                 return None;
             };
+            // `SetCC` results are 32-bit `int` (or narrower `_Bool`); x86-64
+            // `emit_compare` spills 32 bits, so never replace a 64/128-bit
+            // `Select` or combinator with a bare `SetCC`.
+            if insn.size > Bits::new(32) {
+                return None;
+            }
             let op = cmp.mask.int_op(signed)?;
             let src_typ = cmp.src_typ?;
             let typ = insn.typ?;
@@ -3948,6 +3957,30 @@ mod tests {
         assert!(run(&mut f, &types));
         assert_eq!(f.blocks[0].insns[1].op, Opcode::And);
         assert_eq!(f.const_val(f.blocks[0].insns[1].src[1]), Some(15));
+
+        // High-bit power of two stored sign-extended (`i64::MIN` for `1ULL << 63`):
+        // must produce `i64::MAX` (`(1 << 63) - 1`), never `i64::MIN - 1`.
+        let u64t = types.ulong_id;
+        let mut f = make_test_func_with_insn(
+            Instruction::binop(
+                Opcode::ModU,
+                PseudoId(3),
+                PseudoId(1),
+                PseudoId(2),
+                u64t,
+                Bits::new(64),
+            ),
+            vec![
+                Pseudo::arg(PseudoId(1), 0),
+                Pseudo::val(PseudoId(2), i128::from(i64::MIN)),
+            ],
+        );
+        assert!(run(&mut f, &types));
+        assert_eq!(f.blocks[0].insns[1].op, Opcode::And);
+        assert_eq!(
+            f.const_val(f.blocks[0].insns[1].src[1]),
+            Some(i128::from(i64::MAX))
+        );
     }
 
     #[test]
@@ -4077,5 +4110,39 @@ mod tests {
         assert_eq!(rewritten.src, vec![PseudoId(1), PseudoId(2)]);
         // Idempotent on second run.
         assert!(!run(&mut f, &types));
+
+        // Must NOT rewrite a 64-bit `Select(a < b, 1L, 0L)` to a 64-bit `SetCC`
+        // (x86-64 `emit_compare` spills 32 bits).
+        let i64t = types.long_id;
+        let mut f64 = Function::new("sel64_cmp", i64t);
+        f64.add_pseudo(Pseudo::arg(PseudoId(1), 0));
+        f64.add_pseudo(Pseudo::arg(PseudoId(2), 1));
+        f64.add_pseudo(Pseudo::val(PseudoId(3), 1));
+        f64.add_pseudo(Pseudo::val(PseudoId(4), 0));
+        f64.add_pseudo(Pseudo::reg(PseudoId(5), 5));
+        f64.add_pseudo(Pseudo::reg(PseudoId(6), 6));
+        f64.next_pseudo = 7;
+        let mut bb64 = BasicBlock::new(BasicBlockId(0));
+        bb64.add_insn(Instruction::new(Opcode::Entry));
+        bb64.add_insn(Instruction::compare(
+            Opcode::SetLt,
+            PseudoId(5),
+            (PseudoId(1), PseudoId(2)),
+            (i32t, Bits::new(32)),
+            (i32t, Bits::new(32)),
+        ));
+        bb64.add_insn(Instruction::select(
+            PseudoId(6),
+            PseudoId(5),
+            PseudoId(3),
+            PseudoId(4),
+            i64t,
+            Bits::new(64),
+        ));
+        bb64.add_insn(Instruction::ret(Some(PseudoId(6))));
+        f64.add_block(bb64);
+        f64.entry = BasicBlockId(0);
+        assert!(!run(&mut f64, &types));
+        assert_eq!(f64.blocks[0].insns[2].op, Opcode::Select);
     }
 }

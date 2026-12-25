@@ -568,6 +568,9 @@ impl X86_64CodeGen {
             ..
         } = build;
         let num_outputs = asm_data.outputs.len();
+        // Deduplicate prologue tied-input setup per output index so repeated
+        // ties (`"0"(a), "0"(b)`) never emit duplicate loads or x87 pushes.
+        let mut tied_loaded = vec![false; num_outputs];
         // The hidden inputs of `"+"` outputs, numbered after every explicit
         // input -- see `AsmConstraint::is_hidden_readwrite_input`.
         let mut hidden: Vec<usize> = Vec::new();
@@ -589,7 +592,8 @@ impl X86_64CodeGen {
             if let Some(match_idx) = input.matching_output {
                 if match_idx < num_outputs {
                     let out = &asm_data.outputs[match_idx];
-                    if !out.is_memory() {
+                    if !out.is_memory() && !tied_loaded[match_idx] {
+                        tied_loaded[match_idx] = true;
                         if let Some(reg) = slots[match_idx].reg() {
                             // Load initial value into the output's register before asm.
                             if loc != Loc::Reg(reg) {
@@ -608,11 +612,18 @@ impl X86_64CodeGen {
                                 ..x87_out
                             });
                         } else {
-                            // Spilled non-memory tied output (e.g. `"+rm"` in a stack slot):
-                            // copy the input value into the output's memory slot before asm.
                             let out_loc = self.get_location(out.pseudo);
-                            if out_loc != loc && !matches!(out_loc, Loc::Imm(_)) {
-                                mem_input_moves.push((out_loc, loc, op_size));
+                            match out_loc {
+                                Loc::Xmm(xmm) if out_loc != loc => {
+                                    sse_input_moves.push((xmm, input.pseudo, op_size));
+                                }
+                                Loc::Imm(_) => {}
+                                _ if out_loc != loc => {
+                                    // Spilled non-memory tied output (e.g. `"+rm"` in a stack slot):
+                                    // copy the input value into the output's memory slot before asm.
+                                    mem_input_moves.push((out_loc, loc, op_size));
+                                }
+                                _ => {}
                             }
                         }
                     }
@@ -840,6 +851,7 @@ impl X86_64CodeGen {
             x87_pushes,
             mem_input_moves,
             free_regs,
+            used_regs,
             far_anchor,
             ..
         } = build;
@@ -854,28 +866,35 @@ impl X86_64CodeGen {
             self.emit_x87_asm_push(op.pseudo, op.size);
         }
 
-        // Emit remap setup moves (for inputs that conflicted with reserved regs)
-        for (_orig, temp, actual_loc, size) in remap_setup.iter() {
-            self.emit_raw_mov_from_loc(actual_loc, *temp, *size);
-        }
-
-        // Copy tied inputs whose output lives in a memory slot (e.g. spilled `+rm`).
+        // Copy tied inputs whose output lives in a memory slot (e.g. spilled
+        // `+rm`) BEFORE `remap_setup`, picking a scratch not claimed by any
+        // remapped operand (`used_regs`) or falling back to a saved scratch
+        // avoiding both `src_loc` and `dst_loc`.
         for (dst_loc, src_loc, size) in mem_input_moves.iter() {
-            if let Some(&scratch) = free_regs.first() {
+            let src_reg = Self::loc_reg(src_loc);
+            let dst_reg = Self::loc_reg(dst_loc);
+            if let Some(&scratch) = free_regs
+                .iter()
+                .find(|&&r| !used_regs.contains(&r) && Some(r) != src_reg && Some(r) != dst_reg)
+            {
                 self.emit_raw_mov_from_loc(src_loc, scratch, *size);
                 self.emit_raw_mov_to_loc(scratch, dst_loc, *size);
             } else {
-                let scratch = if Self::loc_reg(src_loc) == Some(Reg::R11) {
-                    Reg::R10
-                } else {
-                    Reg::R11
-                };
+                let scratch = [Reg::R11, Reg::R10, Reg::R9]
+                    .into_iter()
+                    .find(|&r| Some(r) != src_reg && Some(r) != dst_reg)
+                    .unwrap_or(Reg::R11);
                 let s64 = self.reg_name_64(scratch);
                 self.push_lir(X86Inst::Directive(Directive::Raw(format!("pushq %{s64}"))));
                 self.emit_raw_mov_from_loc(src_loc, scratch, *size);
                 self.emit_raw_mov_to_loc(scratch, dst_loc, *size);
                 self.push_lir(X86Inst::Directive(Directive::Raw(format!("popq %{s64}"))));
             }
+        }
+
+        // Emit remap setup moves (for inputs that conflicted with reserved regs)
+        for (_orig, temp, actual_loc, size) in remap_setup.iter() {
+            self.emit_raw_mov_from_loc(actual_loc, *temp, *size);
         }
 
         // Emit moves from actual locations to specific registers (for inputs)
@@ -1177,7 +1196,7 @@ impl X86_64CodeGen {
             }
             Loc::Xmm(xmm) => {
                 let (fp_mov, dst) = if size_bits.get() <= 32 {
-                    ("movd", self.sized_reg_name(dest_reg, 'l'))
+                    ("movd", self.sized_reg_name(dest_reg, 'k'))
                 } else {
                     ("movq", self.reg_name_64(dest_reg))
                 };
@@ -1311,6 +1330,19 @@ impl X86_64CodeGen {
                         self.format_symbol_name(name)
                     ))));
                 }
+            }
+            Loc::Xmm(xmm) => {
+                let (fp_mov, src) = if size_bits.get() <= 32 {
+                    ("movd", self.sized_reg_name(src_reg, 'k'))
+                } else {
+                    ("movq", self.reg_name_64(src_reg))
+                };
+                self.push_lir(X86Inst::Directive(Directive::Raw(format!(
+                    "{} %{}, {}",
+                    fp_mov,
+                    src,
+                    xmm.name()
+                ))));
             }
             Loc::Imm(_) => {
                 // Can't store to an immediate — dead code. Skip.
@@ -1609,20 +1641,20 @@ impl X86_64CodeGen {
             (Reg::R14, 'w') => "r14w",
             (Reg::R15, 'w') => "r15w",
             // 32-bit (k or l)
-            (Reg::Rax, 'k') => "eax",
-            (Reg::Rbx, 'k') => "ebx",
-            (Reg::Rcx, 'k') => "ecx",
-            (Reg::Rdx, 'k') => "edx",
-            (Reg::Rsi, 'k') => "esi",
-            (Reg::Rdi, 'k') => "edi",
-            (Reg::R8, 'k') => "r8d",
-            (Reg::R9, 'k') => "r9d",
-            (Reg::R10, 'k') => "r10d",
-            (Reg::R11, 'k') => "r11d",
-            (Reg::R12, 'k') => "r12d",
-            (Reg::R13, 'k') => "r13d",
-            (Reg::R14, 'k') => "r14d",
-            (Reg::R15, 'k') => "r15d",
+            (Reg::Rax, 'k' | 'l') => "eax",
+            (Reg::Rbx, 'k' | 'l') => "ebx",
+            (Reg::Rcx, 'k' | 'l') => "ecx",
+            (Reg::Rdx, 'k' | 'l') => "edx",
+            (Reg::Rsi, 'k' | 'l') => "esi",
+            (Reg::Rdi, 'k' | 'l') => "edi",
+            (Reg::R8, 'k' | 'l') => "r8d",
+            (Reg::R9, 'k' | 'l') => "r9d",
+            (Reg::R10, 'k' | 'l') => "r10d",
+            (Reg::R11, 'k' | 'l') => "r11d",
+            (Reg::R12, 'k' | 'l') => "r12d",
+            (Reg::R13, 'k' | 'l') => "r13d",
+            (Reg::R14, 'k' | 'l') => "r14d",
+            (Reg::R15, 'k' | 'l') => "r15d",
             // 64-bit (q) - default
             _ => self.reg_name_64(reg),
         }

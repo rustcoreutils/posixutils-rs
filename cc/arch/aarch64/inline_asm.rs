@@ -431,13 +431,15 @@ impl Aarch64CodeGen {
         // output's slot already holds the value, the address, or the vector
         // move.
         let mut hidden: Vec<usize> = Vec::new();
+        let mut tied_loaded = vec![false; num_outputs];
 
         // Process input operands
         for (input_idx, input) in asm_data.inputs.iter().enumerate() {
             if let Some(match_idx) = input.matching_output {
                 if match_idx < num_outputs {
                     let out = &asm_data.outputs[match_idx];
-                    if !out.is_memory() {
+                    if !out.is_memory() && !tied_loaded[match_idx] {
+                        tied_loaded[match_idx] = true;
                         if let Some(v) = vec_output_vregs[match_idx] {
                             vec_input_moves.push((v, self.get_location(input.pseudo), input.size));
                         } else if let Some(reg) = slots[match_idx].reg() {

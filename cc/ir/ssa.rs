@@ -124,8 +124,10 @@ fn analyze_variables(
             // named user variables and parameters in their stack homes so a
             // debugger can inspect every one of them (CALL-10).
             let debug_pinned = keep_user_locals && !local.synthetic && !name.starts_with('.');
-            let promotable =
-                !debug_pinned && local.is_ordinary(types) && types.is_scalar(local.typ);
+            let promotable = !debug_pinned
+                && local.is_ordinary(types)
+                && types.is_scalar(local.typ)
+                && !types.is_complex(local.typ);
             let info = promotable.then(|| VarInfo {
                 typ: local.typ,
                 size: types.value_bits(local.typ),
@@ -557,7 +559,10 @@ pub fn promote_after_inlining(func: &mut Function, types: &TypeTable) -> bool {
         .locals
         .iter()
         .filter_map(|(name, local)| {
-            if !local.is_ordinary(types) || !types.is_scalar(local.typ) {
+            if !local.is_ordinary(types)
+                || !types.is_scalar(local.typ)
+                || types.is_complex(local.typ)
+            {
                 return None;
             }
             Some((

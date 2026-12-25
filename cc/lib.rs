@@ -21,6 +21,7 @@ pub mod builtin_headers;
 pub mod builtins;
 pub mod constexpr;
 pub mod diag;
+pub mod driver;
 pub mod f_options;
 pub mod float;
 pub mod ir;
@@ -42,7 +43,7 @@ pub mod target;
 pub mod target_attr;
 #[cfg(test)]
 mod test_asm;
-#[cfg(test)]
+#[doc(hidden)]
 pub mod test_compile;
 #[cfg(test)]
 mod test_diagnostics;

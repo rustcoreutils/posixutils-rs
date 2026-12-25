@@ -161,6 +161,9 @@ struct Paths {
     /// the walk asks it of every instruction between a definition and a use,
     /// for every use.
     access: Vec<Vec<Access>>,
+    /// Cached [`MemLoc`] for `Load`/`Store` instructions, computed once so
+    /// backward scans never re-run `AddrMap::location_of` (MEM-7).
+    locs: Vec<Vec<Option<MemLoc>>>,
     dom: DomTree,
     /// Block-index adjacency lists (dense `0..blocks.len()`), avoiding
     /// `HashMap`/`HashSet` lookups and successor clones per query (OPTM-3).
@@ -234,6 +237,20 @@ impl<'a> MemOracle<'a> {
                             .collect()
                     })
                     .collect();
+                let locs = self
+                    .func
+                    .blocks
+                    .iter()
+                    .map(|bb| {
+                        bb.insns
+                            .iter()
+                            .map(|insn| {
+                                matches!(insn.op, Opcode::Load | Opcode::Store)
+                                    .then(|| self.am.location_of(self.func, insn))
+                            })
+                            .collect()
+                    })
+                    .collect();
                 let n = self.func.blocks.len();
                 let pred_map = self.func.predecessor_map();
                 let succ_map = self.func.successor_map();
@@ -257,6 +274,7 @@ impl<'a> MemOracle<'a> {
                 Some(Paths {
                     esc,
                     access,
+                    locs,
                     dom: domtree_build(self.func),
                     preds,
                     succs,
@@ -353,8 +371,10 @@ impl<'a> MemOracle<'a> {
         let insn = &func.blocks[b].insns[i];
         match insn.op {
             Opcode::Store => {
-                let s = am.location_of(func, insn);
-                if is_same_access(&s, loc, types) {
+                let s = paths.locs[b][i]
+                    .as_ref()
+                    .expect("Store location cached in Paths::locs");
+                if is_same_access(s, loc, types) {
                     if let Some(v) = insn.src.get(1).copied() {
                         // A store this pass cannot forward is still a store:
                         // it has to stop the search, or the walk would run
@@ -365,11 +385,13 @@ impl<'a> MemOracle<'a> {
                         });
                     }
                 }
-                may_alias(&s, loc, self.mi).then_some(Candidate::Clobber)
+                may_alias(s, loc, self.mi).then_some(Candidate::Clobber)
             }
             Opcode::Load => {
-                let s = am.location_of(func, insn);
-                if is_same_access(&s, loc, types) {
+                let s = paths.locs[b][i]
+                    .as_ref()
+                    .expect("Load location cached in Paths::locs");
+                if is_same_access(s, loc, types) {
                     // A load's target holds exactly the bytes that were
                     // read, so this one needs no narrowing.
                     return insn.target.map(|t| {
@@ -399,9 +421,11 @@ impl<'a> MemOracle<'a> {
         let insn = &self.func.blocks[b].insns[i];
         match insn.op {
             Opcode::Store => {
-                let s = self.am.location_of(self.func, insn);
-                let Some(at) = byte_index(&s, loc) else {
-                    return may_alias(&s, loc, self.mi).then_some(Candidate::Clobber);
+                let s = paths.locs[b][i]
+                    .as_ref()
+                    .expect("Store location cached in Paths::locs");
+                let Some(at) = byte_index(s, loc) else {
+                    return may_alias(s, loc, self.mi).then_some(Candidate::Clobber);
                 };
                 // A floating-point constant is its bits only in its own
                 // format, which is not what `const_operand` holds. And the

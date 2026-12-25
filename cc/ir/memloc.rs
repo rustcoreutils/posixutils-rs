@@ -44,7 +44,7 @@ use std::collections::{HashMap, HashSet};
 const MAX_ADDR_DEPTH: usize = 16;
 
 /// What an address is the address of.
-#[derive(Clone, PartialEq, Eq, Debug)]
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
 pub(crate) enum MemBase {
     /// A block-scope local of *this* function, by its `Sym` pseudo.
     Local(PseudoId),
@@ -463,11 +463,6 @@ pub(crate) struct Access {
 }
 
 impl Access {
-    /// May this instruction read any byte of `loc`?
-    pub(crate) fn may_read(&self, loc: &MemLoc, mi: &ModuleInfo, esc: &EscapeInfo) -> bool {
-        self.reads.iter().any(|f| f.may_touch(loc, mi, esc))
-    }
-
     /// May this instruction write any byte of `loc`?
     pub(crate) fn may_write(&self, loc: &MemLoc, mi: &ModuleInfo, esc: &EscapeInfo) -> bool {
         self.writes.iter().any(|f| f.may_touch(loc, mi, esc))

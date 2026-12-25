@@ -1982,23 +1982,68 @@ fn remove_dead_functions(module: &mut Module, only_inline: bool) {
 }
 
 /// Remove each of `orphans` -- static objects that may have lost their last
-/// reference -- that nothing left in the module names and that is not
-/// `used`, to a
-/// fixpoint: one static's initializer may be all that names another.
-/// What stays named stays in `orphans`, as a removal later may free it.
+/// reference -- that nothing left in the module names and that is not `used`,
+/// in a single O(V + E) worklist BFS (MEM-5).
 fn remove_unreferenced_orphans(module: &mut Module, orphans: &mut HashSet<String>) {
-    loop {
-        let referenced = module.referenced_symbols(orphans);
-        let before = module.globals.len();
-        module.retain_globals(|g| {
-            !orphans.contains(&g.name) || g.symbol_attrs.used || referenced.contains(&g.name)
-        });
-        if module.globals.len() == before {
-            return;
-        }
-        let left: HashSet<&str> = module.globals.iter().map(|g| g.name.as_str()).collect();
-        orphans.retain(|name| left.contains(name.as_str()));
+    if orphans.is_empty() {
+        return;
     }
+    let global_idx: HashMap<&str, usize> = module
+        .globals
+        .iter()
+        .enumerate()
+        .map(|(i, g)| (g.name.as_str(), i))
+        .collect();
+    let mut kept = vec![false; module.globals.len()];
+    let mut work: Vec<usize> = Vec::new();
+    let mark = |name: &str, kept: &mut [bool], work: &mut Vec<usize>| {
+        if let Some(&idx) = global_idx.get(name) {
+            if !kept[idx] {
+                kept[idx] = true;
+                work.push(idx);
+            }
+        }
+    };
+
+    // Roots: non-orphan globals, `used` globals, aliases, and every global
+    // mentioned by a surviving function.
+    for (idx, g) in module.globals.iter().enumerate() {
+        if !orphans.contains(&g.name) || g.symbol_attrs.used {
+            kept[idx] = true;
+            work.push(idx);
+        }
+    }
+    for alias in &module.aliases {
+        mark(&alias.target, &mut kept, &mut work);
+    }
+    for func in &module.functions {
+        for insn in func.blocks.iter().flat_map(|bb| &bb.insns) {
+            if insn.op == Opcode::Call {
+                if let Some(name) = &insn.extra().func_name {
+                    mark(name, &mut kept, &mut work);
+                }
+            }
+            for p in insn.mentioned() {
+                if let Some(name) = func.global_sym_name(p) {
+                    mark(name, &mut kept, &mut work);
+                }
+            }
+        }
+    }
+    while let Some(idx) = work.pop() {
+        module.globals[idx].init.for_each_symbol(&mut |sym| {
+            mark(sym, &mut kept, &mut work);
+        });
+    }
+
+    let mut i = 0usize;
+    module.retain_globals(|_| {
+        let k = kept[i];
+        i += 1;
+        k
+    });
+    let left: HashSet<&str> = module.globals.iter().map(|g| g.name.as_str()).collect();
+    orphans.retain(|name| left.contains(name.as_str()));
 }
 
 /// Remove the static objects that name a label of a function just removed.
@@ -2028,24 +2073,64 @@ fn remove_tables_of_dead_labels(module: &mut Module, mut dead: HashSet<String>) 
 
 /// The functions the program can reach: each one `is_root` keeps for its own
 /// sake, and each one a global, an alias or a reachable function refers to.
-/// Static functions that refer only to one another -- `a` calls `b` calls
-/// `a`, and nothing else names either -- are not reached, as gcc drops them.
+/// Runs a single O(V + E) worklist BFS so each reachable function is scanned
+/// once instead of once per call-graph depth (MEM-5).
 fn live_functions(module: &Module, is_root: impl Fn(&Function) -> bool) -> HashSet<String> {
-    let func_names: HashSet<String> = module.functions.iter().map(|f| f.name.clone()).collect();
-    let mut live: HashSet<String> = module
+    let name_to_idx: HashMap<&str, usize> = module
         .functions
         .iter()
-        .filter(|f| is_root(f))
-        .map(|f| f.name.clone())
+        .enumerate()
+        .map(|(i, f)| (f.name.as_str(), i))
         .collect();
-    loop {
-        let reached = module.references_from(&func_names, |f| live.contains(&f.name), true);
-        let before = live.len();
-        live.extend(reached);
-        if live.len() == before {
-            return live;
+    let mut visited = vec![false; module.functions.len()];
+    let mut work: Vec<usize> = Vec::new();
+    let mark = |name: &str, visited: &mut [bool], work: &mut Vec<usize>| {
+        if let Some(&idx) = name_to_idx.get(name) {
+            if !visited[idx] {
+                visited[idx] = true;
+                work.push(idx);
+            }
+        }
+    };
+
+    for (idx, f) in module.functions.iter().enumerate() {
+        if is_root(f) {
+            visited[idx] = true;
+            work.push(idx);
         }
     }
+    for global in &module.globals {
+        global.init.for_each_symbol(&mut |sym| {
+            mark(sym, &mut visited, &mut work);
+        });
+    }
+    for alias in &module.aliases {
+        mark(&alias.target, &mut visited, &mut work);
+    }
+
+    while let Some(idx) = work.pop() {
+        let func = &module.functions[idx];
+        for insn in func.blocks.iter().flat_map(|bb| &bb.insns) {
+            if insn.op == Opcode::Call {
+                if let Some(name) = &insn.extra().func_name {
+                    mark(name, &mut visited, &mut work);
+                }
+            }
+            for p in insn.mentioned() {
+                if let Some(name) = func.global_sym_name(p) {
+                    mark(name, &mut visited, &mut work);
+                }
+            }
+        }
+    }
+
+    module
+        .functions
+        .iter()
+        .enumerate()
+        .filter(|&(i, _)| visited[i])
+        .map(|(_, f)| f.name.clone())
+        .collect()
 }
 
 #[cfg(test)]

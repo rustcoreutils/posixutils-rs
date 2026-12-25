@@ -41,11 +41,11 @@
 
 use super::bitset::BitSet;
 use super::escape::EscapeInfo;
-use super::memloc::{is_ordinary_object, may_alias, Access, AddrMap, MemBase, MemLoc, ModuleInfo};
+use super::memloc::{is_ordinary_object, AddrMap, Footprint, MemBase, MemLoc, ModuleInfo};
 use super::{BasicBlockId, Function, Opcode, PseudoId};
 use crate::types::TypeTable;
 use crate::units::Bits;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 /// How many sweeps the dead-at-exit fixed point may take before it gives up.
 ///
@@ -86,10 +86,85 @@ pub(crate) fn run(func: &mut Function, types: &TypeTable, mi: &ModuleInfo) -> bo
     !kills.is_empty()
 }
 
-/// One store still waiting to be read.
-struct Pending {
-    loc: MemLoc,
-    index: usize,
+/// Pending stores to a single known [`MemBase`], kept in O(log N) lookup
+/// structure (MEM-3).
+///
+/// Invariant: all entries in `disjoint` have known byte extents `[lo, hi)`
+/// and are strictly pairwise disjoint (`hi_k <= lo_{k+1}`), because any
+/// overlapping store either kills or evicts the earlier pending store.
+#[derive(Default)]
+struct BasePending {
+    /// `lo -> (hi, insn_index)` for stores with known `byte_extent()`.
+    disjoint: BTreeMap<i64, (i64, usize)>,
+    /// Instruction indices of stores to this base with unknown offset or zero size (rare).
+    dynamic: Vec<usize>,
+}
+
+impl BasePending {
+    fn is_empty(&self) -> bool {
+        self.disjoint.is_empty() && self.dynamic.is_empty()
+    }
+
+    /// Drop every pending store overlapping `[lo, hi)`.
+    fn drop_range(&mut self, lo: i64, hi: i64) {
+        if !self.disjoint.is_empty() {
+            let mut to_remove = Vec::new();
+            if let Some((&prev_lo, &(prev_hi, _))) = self.disjoint.range(..lo).next_back() {
+                if prev_hi > lo {
+                    to_remove.push(prev_lo);
+                }
+            }
+            for (&entry_lo, _) in self.disjoint.range(lo..hi) {
+                to_remove.push(entry_lo);
+            }
+            for k in to_remove {
+                self.disjoint.remove(&k);
+            }
+        }
+        self.dynamic.clear();
+    }
+
+    /// Handle a new ordinary store `loc` at instruction index `idx` in block
+    /// `b`: kill any pending store completely covered by `loc`, drop any
+    /// partially overlapping pending store, and insert `loc`.
+    fn record_store(
+        &mut self,
+        b: usize,
+        idx: usize,
+        loc: &MemLoc,
+        kills: &mut Vec<(usize, usize)>,
+    ) {
+        if let Some((lo, hi)) = loc.byte_extent() {
+            if !self.disjoint.is_empty() {
+                let mut overlapping = Vec::new();
+                if let Some((&prev_lo, &(prev_hi, _))) = self.disjoint.range(..lo).next_back() {
+                    if prev_hi > lo {
+                        overlapping.push(prev_lo);
+                    }
+                }
+                for (&entry_lo, _) in self.disjoint.range(lo..hi) {
+                    overlapping.push(entry_lo);
+                }
+                for k in overlapping {
+                    if let Some((entry_hi, p_idx)) = self.disjoint.remove(&k) {
+                        if lo <= k && entry_hi <= hi {
+                            kills.push((b, p_idx));
+                        }
+                    }
+                }
+            }
+            // Any dynamic-offset store to the same base may alias `loc`, and
+            // cannot be proved covered by a fixed-extent store.
+            self.dynamic.clear();
+            self.disjoint.insert(lo, (hi, idx));
+        } else {
+            // Dynamic-offset store may alias everything on this base, and
+            // `covers` is false when `byte_extent()` is None.
+            self.disjoint.clear();
+            self.dynamic.clear();
+            self.dynamic.push(idx);
+        }
+    }
 }
 
 /// What the pass knows about the function it is scanning.
@@ -112,7 +187,7 @@ impl DseCtx<'_> {
             mi,
             ..
         } = *self;
-        let mut pending: Vec<Pending> = Vec::new();
+        let mut by_base: HashMap<MemBase, BasePending> = HashMap::new();
 
         for (i, insn) in func.blocks[b].insns.iter().enumerate() {
             if insn.op == Opcode::Nop {
@@ -122,9 +197,11 @@ impl DseCtx<'_> {
             // Anything that may read one of the pending locations makes it live
             // again. This runs before the store rule below, because a
             // read-modify-write reads the bytes it is about to write.
-            if !pending.is_empty() {
+            if !by_base.is_empty() {
                 let access = mi.access(am, func, insn);
-                pending.retain(|p| !self.may_read(&access, &p.loc));
+                for fp in &access.reads {
+                    self.invalidate_read(&mut by_base, fp);
+                }
             }
 
             if insn.op != Opcode::Store {
@@ -138,57 +215,69 @@ impl DseCtx<'_> {
             if insn.is_volatile_access() || !is_ordinary_object(func, types, mi, &loc) {
                 // An untrackable store is still a write: drop whatever it may
                 // have touched rather than pretending it did not happen.
-                pending.retain(|p| !may_alias(&loc, &p.loc, mi));
+                self.invalidate_loc(&mut by_base, &loc);
                 continue;
             }
 
-            let mut kept: Vec<Pending> = Vec::new();
-            for p in pending.drain(..) {
-                if covers(&loc, &p.loc) {
-                    // Every byte written again before anything read any of it.
-                    kills.push((b, p.index));
-                } else if !may_alias(&loc, &p.loc, mi) {
-                    kept.push(p);
-                }
-                // Otherwise the overlap is partial: some bytes are still live,
-                // so the entry is dropped without being killed.
-            }
-            pending = kept;
-            pending.push(Pending { loc, index: i });
+            // `is_ordinary_object` guarantees `loc.base` is a known non-weak
+            // `Local` or `Global`, so it can only alias stores on `loc.base`.
+            let base = loc.base.clone();
+            by_base
+                .entry(base)
+                .or_default()
+                .record_store(b, i, &loc, kills);
         }
 
         // Whatever is still pending at the end of the block is dead if the whole
         // object is dead on every path out.
-        for p in pending {
-            if let MemBase::Local(sym) = p.loc.base {
+        for (base, bp) in by_base {
+            if let MemBase::Local(sym) = base {
                 if dead_at_end.contains(b, sym) {
-                    kills.push((b, p.index));
+                    for (_, (_, p_idx)) in bp.disjoint {
+                        kills.push((b, p_idx));
+                    }
+                    for p_idx in bp.dynamic {
+                        kills.push((b, p_idx));
+                    }
                 }
             }
         }
     }
 
-    /// Could an instruction that touches `access` read any byte of `loc`?
-    ///
-    /// What `AddrMap::access` says it reads, against `loc`. A `Ret` reads
-    /// nothing there, which is right for both kinds of object this pass
-    /// tracks: a local that did not escape cannot be what is returned -- an
-    /// address reaching a `Ret` is an escape -- and a store to anything else
-    /// is never dead at exit, so no answer about a `Ret`, the last
-    /// instruction of its block, could kill one.
-    fn may_read(&self, access: &Access, loc: &MemLoc) -> bool {
-        access.may_read(loc, self.mi, self.esc)
+    /// Drop pending stores that `fp` may read.
+    fn invalidate_read(&self, by_base: &mut HashMap<MemBase, BasePending>, fp: &Footprint) {
+        match fp {
+            Footprint::Anything => by_base.clear(),
+            Footprint::Escaped => {
+                by_base.retain(|base, _| !self.esc.is_captured(base));
+            }
+            Footprint::At(loc) | Footprint::Object(loc) => {
+                self.invalidate_loc(by_base, loc);
+            }
+        }
     }
-}
 
-/// Does `later` write every byte `earlier` wrote?
-fn covers(later: &MemLoc, earlier: &MemLoc) -> bool {
-    if later.base != earlier.base {
-        return false;
-    }
-    match (later.byte_extent(), earlier.byte_extent()) {
-        (Some((lo, lend)), Some((eo, eend))) => lo <= eo && eend <= lend,
-        _ => false,
+    /// Drop pending stores that may alias `loc`.
+    fn invalidate_loc(&self, by_base: &mut HashMap<MemBase, BasePending>, loc: &MemLoc) {
+        match &loc.base {
+            MemBase::Unknown => by_base.clear(),
+            MemBase::Global(name) if self.mi.global(name).is_weak => {
+                // A weak global can alias any other global, never a local.
+                by_base.retain(|base, _| matches!(base, MemBase::Local(_)));
+            }
+            MemBase::Local(_) | MemBase::Global(_) => {
+                if let Some((lo, hi)) = loc.byte_extent() {
+                    if let Some(bp) = by_base.get_mut(&loc.base) {
+                        bp.drop_range(lo, hi);
+                        if bp.is_empty() {
+                            by_base.remove(&loc.base);
+                        }
+                    }
+                } else {
+                    by_base.remove(&loc.base);
+                }
+            }
+        }
     }
 }
 
@@ -843,7 +932,8 @@ mod tests {
         }
     }
 
-    /// `covers` is the byte-range question, and both ends of it matter.
+    /// `BasePending::record_store` kills only strictly covered earlier stores
+    /// and scales to thousands of distinct-offset stores on one base (MEM-3).
     #[test]
     fn dse_covers_is_containment() {
         let at = |off: i64, bits: u32| MemLoc {
@@ -852,22 +942,25 @@ mod tests {
             size: Bits::new(bits),
             typ: None,
         };
-        assert!(covers(&at(0, 32), &at(0, 32)));
-        assert!(covers(&at(0, 32), &at(1, 8)));
-        assert!(!covers(&at(1, 8), &at(0, 32)));
-        assert!(!covers(&at(0, 32), &at(4, 8)));
-        assert!(
-            !covers(&at(0, 0), &at(0, 8)),
-            "an unknown extent covers nothing"
-        );
-
-        let elsewhere = MemLoc {
-            base: MemBase::Local(PseudoId(1)),
-            offset: Some(0),
-            size: Bits::new(32),
-            typ: None,
-        };
-        assert!(!covers(&at(0, 32), &elsewhere));
-        assert!(!covers(&MemLoc::unknown(), &MemLoc::unknown()));
+        let mut bp = BasePending::default();
+        let mut kills = Vec::new();
+        // 1-byte store at +1 is covered by a later 4-byte store at 0.
+        bp.record_store(0, 10, &at(1, 8), &mut kills);
+        bp.record_store(0, 11, &at(0, 32), &mut kills);
+        assert_eq!(kills, vec![(0, 10)]);
+        // A 1-byte store at +1 only partially overlaps the 4-byte store at 0:
+        // dropped, not killed.
+        kills.clear();
+        bp.record_store(0, 12, &at(1, 8), &mut kills);
+        assert!(kills.is_empty());
+        // Disjoint store at +4 leaves +1 untouched.
+        bp.record_store(0, 13, &at(4, 8), &mut kills);
+        assert!(kills.is_empty());
+        assert_eq!(bp.disjoint.len(), 2);
+        // Unknown-extent store covers nothing.
+        bp.record_store(0, 14, &at(0, 0), &mut kills);
+        assert!(kills.is_empty());
+        assert!(bp.disjoint.is_empty());
+        assert_eq!(bp.dynamic, vec![14]);
     }
 }

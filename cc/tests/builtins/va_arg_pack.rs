@@ -11,7 +11,7 @@
 
 // The compile-only case is a unit test in cc/tests/builtins/va_arg_pack_asm.rs.
 
-use crate::common::{compile_and_run, compile_and_run_optimized};
+use crate::common::{compile_and_run, compile_and_run_everywhere, compile_and_run_optimized};
 
 /// GCC's forwarding builtins: inside an `always_inline` variadic function,
 /// `__builtin_va_arg_pack()` stands for the *caller's* variadic arguments and
@@ -320,4 +320,75 @@ int main(void) {{
             "at {opt}"
         );
     }
+}
+
+/// Nested `__builtin_va_arg_pack()` forwarders must not be inlined into an
+/// intermediate forwarder before that forwarder is itself inlined at a concrete
+/// call site; otherwise the inner `__builtin_va_arg_pack_len()` and
+/// `__builtin_va_arg_pack()` freeze without the outer caller's variadic tail
+/// (GCC `gcc.dg/torture/pr80122.c` and `pr86505.c`).
+#[test]
+fn builtins_va_arg_pack_nested_forwarders() {
+    let code = r#"
+#include <stdio.h>
+#include <string.h>
+
+static inline __attribute__((always_inline)) int
+count_pack(unsigned int param, ...)
+{
+    (void)param;
+    return __builtin_va_arg_pack_len();
+}
+
+static inline __attribute__((always_inline)) int
+prepend_two_and_count(unsigned int param, ...)
+{
+    return count_pack(param, 2, 4, __builtin_va_arg_pack());
+}
+
+static inline __attribute__((always_inline)) int
+level3(int a, unsigned int b, int c, ...)
+{
+    char buf[64];
+    (void)a;
+    (void)b;
+    (void)c;
+    if (__builtin_va_arg_pack_len() != 2)
+        return 10;
+    snprintf(buf, sizeof(buf), "%d:%lu", __builtin_va_arg_pack());
+    if (strcmp(buf, "99:4") != 0)
+        return 11;
+    return 0;
+}
+
+static inline __attribute__((always_inline)) int
+level2(int a, unsigned int b, ...)
+{
+    if (__builtin_va_arg_pack_len() != 2)
+        return 20;
+    return level3(a, b, 0, __builtin_va_arg_pack());
+}
+
+static inline __attribute__((always_inline)) int
+level1(unsigned int b, ...)
+{
+    if (__builtin_va_arg_pack_len() != 2)
+        return 30;
+    return level2(100, b, __builtin_va_arg_pack());
+}
+
+int main(void)
+{
+    if (prepend_two_and_count(0, 1, 2) != 4)
+        return 1;
+    if (prepend_two_and_count(0) != 2)
+        return 2;
+    int mode = 99;
+    int rc = level1(1, mode, (unsigned long)sizeof(mode));
+    if (rc != 0)
+        return rc;
+    return 0;
+}
+"#;
+    compile_and_run_everywhere("va_pack_nested", code);
 }

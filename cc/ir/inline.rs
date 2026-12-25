@@ -1263,6 +1263,12 @@ fn inline_call_site(
     if call_insn.op != Opcode::Call {
         return false;
     }
+    // Wait until this caller is itself inlined and `splice_va_arg_pack`
+    // resolves the trailing `__builtin_va_arg_pack()` before inlining the
+    // inner call; otherwise the inner callee sees an incomplete variadic tail.
+    if call_insn.extra().ends_with_va_arg_pack {
+        return false;
+    }
     if forwards_across_conventions(call_insn, callee) {
         return false;
     }
@@ -1782,6 +1788,9 @@ pub fn run(module: &mut Module, types: &TypeTable, opt: Optimization) -> bool {
 
             for (bb_idx, bb) in module.functions[func_idx].blocks.iter().enumerate() {
                 for (insn_idx, insn) in bb.insns.iter().enumerate() {
+                    if insn.extra().ends_with_va_arg_pack {
+                        continue;
+                    }
                     let Some(callee_name) = insn.local_callee() else {
                         continue;
                     };
@@ -1789,7 +1798,11 @@ pub fn run(module: &mut Module, types: &TypeTable, opt: Optimization) -> bool {
                         continue;
                     };
                     if let Some(candidate) = candidates.get(callee_name) {
-                        if forced_only && !candidate.is_always_inline && !flatten {
+                        if forced_only
+                            && !candidate.is_always_inline
+                            && !candidate.forwards_caller_arguments
+                            && !flatten
+                        {
                             continue;
                         }
                         let wanted = if flatten {

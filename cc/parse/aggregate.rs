@@ -530,11 +530,12 @@ impl Parser<'_> {
 
         // Parse __attribute__ after tag name but before '{'
         let pre_pos = self.current_pos();
+        let had_pre_attrs = self.is_attribute_keyword();
         let pre_attrs = self.parse_attributes();
         // After a tag they end the specifier: `struct T __attribute__((x))`
         // names the type, and the attributes are the declaration's. A body
         // cannot follow, and gcc says so in these words.
-        if tag.is_some() && !pre_attrs.attrs.is_empty() && self.is_special(b'{') {
+        if tag.is_some() && had_pre_attrs && self.is_special(b'{') {
             return Err(ParseError::new(
                 gettext("expected identifier or '(' before '{' token"),
                 self.current_pos(),

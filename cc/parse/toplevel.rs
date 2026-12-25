@@ -614,6 +614,12 @@ impl Parser<'_> {
                 vla.extend(knr_vm_dims.iter().cloned());
                 self.check_parameter_specifiers(knr_type.modifiers, decl_name, knr_pos);
                 self.reject_address_space(decl_typ, "parameter", decl_name, knr_pos);
+                // Match prototype parameter attribute handling (SEM-8): K&R
+                // declarations may carry attributes like `__attribute__((unused))`.
+                self.skip_extensions();
+                self.drop_pending_symbol_attrs(decl_name, knr_pos);
+                self.reject_parameter_alignment(decl_name, knr_pos);
+                decl_typ = self.apply_pending_type_attrs(decl_typ);
                 // C99 6.7.5.3: array/function params adjusted to pointers;
                 // a vector is passed by value.
                 let adjusted = self.types.get(decl_typ);

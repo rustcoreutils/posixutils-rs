@@ -48,6 +48,8 @@ struct SpecifierTally<'a> {
     /// Storage-class specifiers, in source order. 6.7.1p2 permits at most one
     /// -- `_Thread_local` excepted, which may accompany `static` or `extern`.
     storage_classes: Vec<(&'static str, Position)>,
+    /// `_Thread_local` / `__thread` occurrences (may appear at most once).
+    thread_locals: Vec<(&'static str, Position)>,
 }
 
 impl<'a> SpecifierTally<'a> {
@@ -94,6 +96,10 @@ impl<'a> SpecifierTally<'a> {
         self.storage_classes.push((name, pos));
     }
 
+    fn note_thread_local(&mut self, name: &'static str, pos: Position) {
+        self.thread_locals.push((name, pos));
+    }
+
     fn note_sign(&mut self, name: &'static str, pos: Position) {
         self.last_sign = Some((name, pos));
         if name == "signed" {
@@ -109,6 +115,11 @@ impl<'a> SpecifierTally<'a> {
     /// diagnostic (C17 5.1.1.3), and the parser recovers with the type it had
     /// already built, so one bad declaration does not cascade.
     fn check(&self) {
+        if let Some((second, pos)) = self.thread_locals.get(1) {
+            diag::error_args(*pos, "duplicate '{0}'", &[second]);
+            return;
+        }
+
         if let Some((second, pos)) = self.storage_classes.get(1) {
             let first = self.storage_classes[0].0;
             if first == *second {
@@ -973,6 +984,12 @@ impl<'a> Parser<'a> {
                     if self.reject_outside_declaration(ctx) {
                         continue;
                     }
+                    let kw_name = if name_id == crate::kw::GNU_THREAD {
+                        "__thread"
+                    } else {
+                        "_Thread_local"
+                    };
+                    tally.note_thread_local(kw_name, pos);
                     written.gnu_thread = name_id == crate::kw::GNU_THREAD;
                     self.advance();
                     modifiers |= TypeModifiers::THREAD_LOCAL;
@@ -1207,7 +1224,7 @@ impl<'a> Parser<'a> {
                     if tally.alias_is_declarator_name() {
                         break;
                     }
-                    tally.note_data_type("__int128", pos);
+                    tally.note_data_type("__int128_t", pos);
                     self.advance();
                     base_kind = Some(TypeKind::Int128);
                 }
@@ -1215,7 +1232,7 @@ impl<'a> Parser<'a> {
                     if tally.alias_is_declarator_name() {
                         break;
                     }
-                    tally.note_data_type("__int128", pos);
+                    tally.note_data_type("__uint128_t", pos);
                     self.advance();
                     modifiers |= TypeModifiers::UNSIGNED;
                     base_kind = Some(TypeKind::Int128);

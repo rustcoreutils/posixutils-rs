@@ -229,7 +229,7 @@ impl Parser<'_> {
                 // An attribute may also come *before* a declarator in the
                 // list -- `int a, __attribute__((unused)) b;` -- where it
                 // belongs to that declarator.
-                self.skip_extensions_after_declarator();
+                self.skip_extensions_before_declarator();
             }
         }
 

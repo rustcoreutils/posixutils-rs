@@ -404,10 +404,19 @@ impl Parser<'_> {
         // C17 6.7.6.2p1: the optional type qualifiers and `static` belong to
         // the declaration of a function parameter -- `_Atomic` among them.
         let mut qualified = false;
+        let mut saw_static = false;
         let mut array_quals = TypeModifiers::empty();
         while let Some(name_id) = self.current_ident() {
             match name_id {
-                crate::kw::STATIC => {}
+                crate::kw::STATIC => {
+                    if saw_static {
+                        diag::error(
+                            self.current_pos(),
+                            &gettext("duplicate 'static' in array declarator"),
+                        );
+                    }
+                    saw_static = true;
+                }
                 crate::kw::ATOMIC => array_quals |= TypeModifiers::ATOMIC,
                 _ => {
                     if let Some(m) =
@@ -430,6 +439,12 @@ impl Parser<'_> {
         }
 
         if self.is_special(b']') {
+            if saw_static {
+                diag::error(
+                    self.current_pos(),
+                    &gettext("expected expression before ']' token after 'static'"),
+                );
+            }
             return Ok((ArrayExtent::Unknown, array_quals));
         }
         // `[*]`: a variable length array of unspecified size, which only a
@@ -543,26 +558,37 @@ impl Parser<'_> {
     /// cascades. An abstract declarator's `site` is its start, where gcc
     /// points too.
     fn check_array_element(&self, elem: TypeId, site: DeclSite) {
-        let Some(defect) = self.array_element_defect(elem) else {
-            return;
-        };
-        if self.report_sve_use(elem, super::target_types::SveUse::Element, site.name_pos) {
+        if let Some(defect) = self.array_element_defect(elem) {
+            if self.report_sve_use(elem, super::target_types::SveUse::Element, site.name_pos) {
+                return;
+            }
+            let msg = match defect {
+                ElementDefect::Incomplete => format!(
+                    "array type has incomplete element type '{}'",
+                    self.types.format_type(elem, Some(self.idents))
+                ),
+                ElementDefect::Of(what) if site.name == StringId::EMPTY => {
+                    format!("declaration of type name as array of {what}")
+                }
+                ElementDefect::Of(what) => format!(
+                    "declaration of '{}' as array of {what}",
+                    self.idents.get(site.name)
+                ),
+            };
+            diag::error(site.name_pos, &msg);
             return;
         }
-        let msg = match defect {
-            ElementDefect::Incomplete => format!(
-                "array type has incomplete element type '{}'",
-                self.types.format_type(elem, Some(self.idents))
-            ),
-            ElementDefect::Of(what) if site.name == StringId::EMPTY => {
-                format!("declaration of type name as array of {what}")
-            }
-            ElementDefect::Of(what) => format!(
-                "declaration of '{}' as array of {what}",
-                self.idents.get(site.name)
-            ),
-        };
-        diag::error(site.name_pos, &msg);
+        // An array's stride is the element's size, so an over-aligned element
+        // whose alignment exceeds its non-zero size cannot be properly aligned
+        // at consecutive indices (matches GCC).
+        let elem_size = self.types.byte_size(elem).get();
+        let elem_align = self.types.align(elem).bytes();
+        if elem_size > 0 && elem_align > elem_size {
+            diag::error(
+                site.name_pos,
+                &gettext("alignment of array elements is greater than element size"),
+            );
+        }
     }
 
     /// What, if anything, keeps `elem` from being an array's element type.
@@ -674,6 +700,25 @@ impl Parser<'_> {
                 pos,
                 &gettext("parameter names (without types) in function declaration"),
             );
+        }
+    }
+
+    /// Refuse `__attribute__((aligned(...)))` on a parameter declaration
+    /// (`_Alignas` is already rejected via `reject_alignas_in`).
+    pub(super) fn reject_parameter_alignment(&mut self, param_name: StringId, pos: Position) {
+        let had_align =
+            self.pending_alignas.take().is_some() | self.pending_declarator_align.take().is_some();
+        let _ = self.pending_alignas_kw.take();
+        if had_align {
+            if param_name == StringId::EMPTY {
+                diag::error(
+                    pos,
+                    &gettext("alignment may not be specified for parameter"),
+                );
+            } else {
+                let spelled = self.idents.get_opt(param_name).unwrap_or("").to_string();
+                diag::error_args(pos, "alignment may not be specified for '{0}'", &[&spelled]);
+            }
         }
     }
 
@@ -850,6 +895,7 @@ impl Parser<'_> {
             // Skip any __attribute__ after parameter declarator
             self.skip_extensions();
             self.drop_pending_symbol_attrs(param_name, param_pos);
+            self.reject_parameter_alignment(param_name, param_pos);
 
             // A parameter's type attributes are the parameter's, and are
             // applied before the array-to-pointer adjustment below so a mode

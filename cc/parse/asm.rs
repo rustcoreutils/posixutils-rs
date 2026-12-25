@@ -42,42 +42,55 @@ impl Parser<'_> {
     /// and `"stpncpy"` on ELF. They concatenate as in any other C string
     /// context.
     pub(super) fn parse_asm_label(&mut self) {
-        while self.is_asm_keyword() {
-            self.advance(); // consume __asm/__asm__
+        if !self.is_asm_keyword() {
+            return;
+        }
+        self.advance(); // consume __asm/__asm__
 
-            // Expect '('
-            if !self.is_special(b'(') {
-                return;
-            }
-            self.advance(); // consume '('
+        // Expect '('
+        if !self.is_special(b'(') {
+            diag::error(self.current_pos(), &gettext("expected '(' after 'asm'"));
+            return;
+        }
+        self.advance(); // consume '('
 
-            // Collect the string literals, and skip anything else so that a
-            // shape we do not model still parses.
-            let mut label = String::new();
-            let mut depth = 1;
+        // Collect adjacent string literals (glibc `__ASMNAME` expands to two).
+        let mut label = String::new();
+        let mut saw_string = false;
+        while let TokenValue::String(s) = &self.current().value {
+            let elements = literal::parse_string_literal(s);
+            label.push_str(&payload_text(&literal::literal_bytes(&elements)));
+            saw_string = true;
+            self.advance();
+        }
+        if !saw_string {
+            diag::error(
+                self.current_pos(),
+                &gettext("expected string literal in 'asm' label"),
+            );
+        }
+        if self.is_special(b')') {
+            self.advance();
+        } else {
+            diag::error(
+                self.current_pos(),
+                &gettext("expected ')' after 'asm' label"),
+            );
+            let mut depth = 1usize;
             while depth > 0 && !self.is_eof() {
                 if self.is_special(b'(') {
                     depth += 1;
                 } else if self.is_special(b')') {
                     depth -= 1;
-                    if depth == 0 {
-                        self.advance();
-                        break;
-                    }
-                } else if depth == 1 {
-                    if let TokenValue::String(s) = &self.current().value {
-                        let elements = literal::parse_string_literal(s);
-                        label.push_str(&payload_text(&literal::literal_bytes(&elements)));
-                    }
                 }
                 self.advance();
             }
+        }
 
-            // An empty label is not a rename. `__asm__("")` would ask for a
-            // nameless symbol, which is not something GCC accepts either.
-            if !label.is_empty() {
-                self.pending_asm_label = Some(label);
-            }
+        // An empty label is not a rename. `__asm__("")` would ask for a
+        // nameless symbol, which is not something GCC accepts either.
+        if !label.is_empty() {
+            self.pending_asm_label = Some(label);
         }
     }
 

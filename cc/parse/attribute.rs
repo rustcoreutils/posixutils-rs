@@ -173,6 +173,9 @@ enum AttrArgs {
 
 impl AttrArgs {
     fn of(name: &str, recognised: bool) -> Self {
+        if !recognised {
+            return AttrArgs::Unknown;
+        }
         match name.trim_matches('_') {
             "aligned" => AttrArgs::Integers(IntArgRole::Alignment),
             "vector_size" => AttrArgs::Integers(IntArgRole::VectorSize),
@@ -184,12 +187,11 @@ impl AttrArgs {
             | "nonnull"
             | "sentinel"
             | "regparm" => AttrArgs::Integers(IntArgRole::Unused),
-            "cleanup" if recognised => AttrArgs::Cleanup,
-            "malloc" | "copy" if recognised => AttrArgs::Expressions,
-            "format" | "format_arg" if recognised => AttrArgs::Format,
-            "patchable_function_entry" if recognised => AttrArgs::Values,
-            _ if recognised => AttrArgs::General,
-            _ => AttrArgs::Unknown,
+            "cleanup" => AttrArgs::Cleanup,
+            "malloc" | "copy" => AttrArgs::Expressions,
+            "format" | "format_arg" => AttrArgs::Format,
+            "patchable_function_entry" => AttrArgs::Values,
+            _ => AttrArgs::General,
         }
     }
 }
@@ -1692,17 +1694,19 @@ impl Parser<'_> {
         } else {
             Vec::new()
         };
+        if !recognised {
+            return None;
+        }
         match grammar {
             AttrArgs::Integers(role) => self.check_integer_args(&name, role, &args, pos).ok()?,
             AttrArgs::Cleanup => self.check_cleanup_function(&args, pos).ok()?,
             _ => {}
         }
-        if recognised
-            && !(Self::check_branch_attr(&name, &args, pos)
-                && Self::check_call_diagnostic_attr(&name, &args, pos)
-                && Self::check_tls_model_attr(&name, &args, pos)
-                && Self::check_shape_attr(&name, &args, pos)
-                && Self::check_no_sanitize_attr(&name, &args, pos))
+        if !(Self::check_branch_attr(&name, &args, pos)
+            && Self::check_call_diagnostic_attr(&name, &args, pos)
+            && Self::check_tls_model_attr(&name, &args, pos)
+            && Self::check_shape_attr(&name, &args, pos)
+            && Self::check_no_sanitize_attr(&name, &args, pos))
         {
             return None;
         }
@@ -1711,7 +1715,7 @@ impl Parser<'_> {
             "target_clones" => Some(true),
             _ => None,
         };
-        if let (true, Some(clones)) = (recognised, target_attr) {
+        if let Some(clones) = target_attr {
             let target = self.types.target();
             if !super::target_attr::check_target_args(clones, &args, pos, &target) {
                 return None;
@@ -1720,7 +1724,7 @@ impl Parser<'_> {
 
         // Validate `mode`'s argument shape here so malformed spellings warn
         // or error immediately and are not stored for application later.
-        if recognised && name.trim_matches('_') == "mode" {
+        if name.trim_matches('_') == "mode" {
             match args.as_slice() {
                 [AttributeArg::Ident(_)] => {}
                 [_] => {
@@ -1746,8 +1750,6 @@ impl Parser<'_> {
     /// Parse __attribute__((...)) declarations (GCC extension)
     ///
     /// Syntax: __attribute__((attr1, attr2(args), ...))
-    /// Returns the parsed attributes. Currently a no-op for code generation,
-    /// but attributes are captured for diagnostics.
     pub(super) fn parse_attributes(&mut self) -> AttributeList {
         let mut result = AttributeList::new();
 
@@ -1756,37 +1758,77 @@ impl Parser<'_> {
 
             // Expect first '('
             if !self.is_special(b'(') {
+                diag::error(
+                    self.current_pos(),
+                    &gettext("expected '(' after '__attribute__'"),
+                );
                 return result;
             }
             self.advance();
 
             // Expect second '('
             if !self.is_special(b'(') {
+                diag::error(
+                    self.current_pos(),
+                    &gettext("expected '(' in '__attribute__'"),
+                );
                 return result;
             }
             self.advance();
 
-            // Parse comma-separated list of attributes
+            // Parse comma-separated list of attributes (empty entries allowed
+            // for macro-generated lists such as `__attribute__((, unused))`).
             while !self.is_special(b')') && !self.is_eof() {
+                if self.is_special(b',') {
+                    self.advance();
+                    continue;
+                }
+                if self.peek() != TokenType::Ident {
+                    diag::error(
+                        self.current_pos(),
+                        &gettext("expected identifier or ')' in '__attribute__'"),
+                    );
+                    while !self.is_special(b',') && !self.is_special(b')') && !self.is_eof() {
+                        self.advance();
+                    }
+                    continue;
+                }
                 if let Some(attr) = self.parse_single_attribute() {
                     result.push(attr);
                 }
                 if self.is_special(b',') {
                     self.advance();
                 } else if !self.is_special(b')') {
-                    // Skip unknown tokens within attributes
-                    self.advance();
+                    diag::error(
+                        self.current_pos(),
+                        &gettext("expected ',' or ')' in '__attribute__'"),
+                    );
+                    while !self.is_special(b',') && !self.is_special(b')') && !self.is_eof() {
+                        self.advance();
+                    }
                 }
             }
 
             // Consume first ')'
             if self.is_special(b')') {
                 self.advance();
+            } else {
+                diag::error(
+                    self.current_pos(),
+                    &gettext("expected ')' at end of '__attribute__'"),
+                );
+                return result;
             }
 
             // Consume second ')'
             if self.is_special(b')') {
                 self.advance();
+            } else {
+                diag::error(
+                    self.current_pos(),
+                    &gettext("expected ')' at end of '__attribute__'"),
+                );
+                return result;
             }
         }
 
@@ -2806,18 +2848,28 @@ impl Parser<'_> {
     }
 
     /// `skip_extensions` for the position just after a declarator, where an
-    /// `aligned` attribute names that declarator alone rather than the whole
-    /// declaration.
+    /// `aligned` attribute names that declarator alone and an asm label may
+    /// appear once.
     pub(super) fn skip_extensions_after_declarator(&mut self) {
-        self.skip_extensions_inner(true)
+        self.skip_extensions_inner(true, true)
     }
 
-    /// Parse __attribute__, __asm, and nullability extensions, wiring aligned() to pending_alignas
+    /// `skip_extensions` for the position just before a subsequent declarator
+    /// after `,`, where attributes apply to that declarator but no asm label
+    /// may appear.
+    pub(super) fn skip_extensions_before_declarator(&mut self) {
+        self.skip_extensions_inner(true, false)
+    }
+
+    /// Parse __attribute__ and nullability extensions, wiring aligned() to
+    /// pending_alignas. Does not accept asm labels (valid only after a
+    /// complete declarator).
     pub(super) fn skip_extensions(&mut self) {
-        self.skip_extensions_inner(false)
+        self.skip_extensions_inner(false, false)
     }
 
-    fn skip_extensions_inner(&mut self, declarator_scoped: bool) {
+    fn skip_extensions_inner(&mut self, declarator_scoped: bool, allow_asm: bool) {
+        let mut saw_asm = false;
         loop {
             if self.is_attribute_keyword() {
                 let pos = self.current_pos();
@@ -2833,7 +2885,8 @@ impl Parser<'_> {
                     );
                 }
                 self.apply_declaration_attrs(&attrs, pos, declarator_scoped);
-            } else if self.is_asm_keyword() {
+            } else if allow_asm && !saw_asm && self.is_asm_keyword() {
+                saw_asm = true;
                 self.parse_asm_label();
             } else if self.is_nullability_qualifier() {
                 self.advance();

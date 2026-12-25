@@ -1237,3 +1237,141 @@ int f(void) {\n\
         "expected error reported once, got:\n{stderr}"
     );
 }
+
+#[test]
+fn diagnostics_attributes_asm_labels_knr_attrs_and_sem10_rules() {
+    // SEM-2: unrecognised attribute names like `_weak` and `retain_` must NOT
+    // take effect after warning "attribute directive ignored", and unrecognised
+    // target-specific attributes must skip their args without parsing them.
+    let asm_weak = crate::test_compile::asm_for(
+        "attr_underscore_weak",
+        "int x __attribute__((_weak)) = 1;\n",
+        &[],
+    );
+    assert!(
+        !asm_weak.contains(".weak\tx") && !asm_weak.contains(".weak x"),
+        "unrecognised `_weak` must not emit .weak:\n{asm_weak}"
+    );
+    let asm_retain = crate::test_compile::asm_for(
+        "attr_trailing_retain",
+        "int r __attribute__((retain_)) = 4;\n",
+        &[],
+    );
+    assert!(
+        !asm_retain.contains("\"awR\""),
+        "unrecognised `retain_` must not emit retain flag:\n{asm_retain}"
+    );
+    // On AArch64, `regparm` is unrecognised; its args must be skipped, not parsed.
+    let a64_regparm = crate::test_compile::compile(
+        "attr_unrecognised_regparm_a64",
+        "void f(void) __attribute__((regparm(nosuch)));\n",
+        &["--target=aarch64-linux-gnu"],
+    );
+    assert!(
+        a64_regparm.success,
+        "unrecognised regparm on aarch64 should warn and skip args, got:\n{}",
+        a64_regparm.stderr
+    );
+    assert!(
+        a64_regparm.stderr.contains("ignored"),
+        "expected ignored warning:\n{}",
+        a64_regparm.stderr
+    );
+
+    // SEM-6: malformed __attribute__ syntax and misplaced/repeated __asm__ labels.
+    compile_expect_error(
+        "attr_missing_close_paren",
+        "int x __attribute__((aligned(8));\n",
+        ")",
+    );
+    compile_expect_error("attr_no_parens", "int x __attribute__;\n", "(");
+    compile_expect_error(
+        "attr_missing_second_close_paren",
+        "int x __attribute__((aligned(8)) = 3;\n",
+        ")",
+    );
+    compile_expect_error(
+        "attr_garbage_tokens",
+        "int x __attribute__((aligned(8) 12 foo \"bar\")) = 1;\n",
+        "expected",
+    );
+    compile_expect_error(
+        "asm_label_before_name",
+        "int __asm__(\"foo\") x = 1;\n",
+        "expected",
+    );
+    compile_expect_error(
+        "asm_label_on_member",
+        "struct S { int a __asm__(\"foo\"); } s;\n",
+        "expected",
+    );
+    compile_expect_error(
+        "asm_label_on_param",
+        "void f(int x __asm__(\"foo\")) {}\n",
+        "expected",
+    );
+    compile_expect_error(
+        "asm_label_repeated",
+        "int f(void) __asm__(\"foo\") __asm__(\"bar\");\n",
+        "expected",
+    );
+
+    // SEM-7: signed/unsigned with __int128_t/__uint128_t and duplicate _Thread_local.
+    compile_expect_error(
+        "unsigned_int128_t",
+        "unsigned __int128_t x;\n",
+        "declaration specifiers",
+    );
+    compile_expect_error(
+        "signed_uint128_t",
+        "signed __uint128_t x;\n",
+        "declaration specifiers",
+    );
+    compile_expect_error(
+        "dup_thread_local",
+        "_Thread_local _Thread_local int x;\n",
+        "duplicate",
+    );
+    compile_expect_error(
+        "gnu_and_c11_thread_local",
+        "__thread _Thread_local int x;\n",
+        "duplicate",
+    );
+
+    // SEM-8: K&R parameter declarations accept attributes just like prototypes.
+    compile_expect_ok(
+        "kr_param_unused_attr",
+        "int f(a, b)\n\
+             int a __attribute__((unused));\n\
+             int b;\n\
+         { return b; }\n",
+    );
+
+    // SEM-10: parameter array [static], over-aligned array elements, aligned
+    // parameter, and file-scope statement expression inside sizeof.
+    compile_expect_error(
+        "param_array_static_no_size",
+        "void f(int a[static]);\n",
+        "static",
+    );
+    compile_expect_error(
+        "param_array_dup_static",
+        "void f(int a[static const static 3]);\n",
+        "static",
+    );
+    compile_expect_error(
+        "array_elem_align_gt_size",
+        "typedef int T64 __attribute__((aligned(64)));\nT64 t[2];\n",
+        "alignment of array elements is greater than element size",
+    );
+    compile_expect_error(
+        "param_aligned_attr",
+        "int f1(int x __attribute__((aligned(8))));\n",
+        "alignment may not be specified",
+    );
+    compile_expect_error(
+        "file_scope_stmt_expr_in_sizeof",
+        "int e = sizeof(({ int t = 0; t; }));\n",
+        "braced-group within expression allowed only inside a function",
+    );
+}

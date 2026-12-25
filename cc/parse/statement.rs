@@ -570,6 +570,13 @@ impl Parser<'_> {
     pub(crate) fn parse_stmt_expr(&mut self, paren_pos: Position) -> ParseResult<Expr> {
         self.expect_special(b'{')?;
 
+        if self.enclosing_function.name.is_none() {
+            diag::error(
+                paren_pos,
+                &gettext("braced-group within expression allowed only inside a function"),
+            );
+        }
+
         // Shield enclosing declaration attributes (e.g. `_Alignas(64) char
         // a[sizeof(({ ... }))];`) and guarantee balanced scope exit even on `?`.
         let saved_decl_attrs = self.take_pending_decl_attrs();

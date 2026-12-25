@@ -606,11 +606,22 @@ impl X86_64CodeGen {
                             x87_store.filter(|(i, _)| *i == match_idx)
                         {
                             // An x87 output's initial value, pushed to the
-                            // output's own depth.
-                            x87_pushes.push(X87Operand {
-                                pseudo: input.pseudo,
-                                ..x87_out
-                            });
+                            // output's own depth at the *input's* own width
+                            // (e.g. a 64-bit `double` in XMM tied via `"0"` to
+                            // a 128-bit `long double` `"=t"` output).
+                            if Self::x87_input_home(&loc, input.size) {
+                                x87_pushes.push(X87Operand {
+                                    pseudo: input.pseudo,
+                                    size: input.size,
+                                    ..x87_out
+                                });
+                            } else {
+                                crate::diag::error(
+                                    insn.pos.unwrap_or_default(),
+                                    "a long double x87 asm operand must live somewhere \
+                                     addressable; c17 cannot spill one here",
+                                );
+                            }
                         } else {
                             let out_loc = self.get_location(out.pseudo);
                             match out_loc {

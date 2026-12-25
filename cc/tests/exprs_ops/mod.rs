@@ -15,6 +15,7 @@ mod cast_to_union_diag;
 mod cast_to_union_driver_diag;
 mod compiletime_folds;
 mod conditional_operands_diag;
+mod conformance_cases;
 mod conversion_overflow_diag;
 mod deep_nesting;
 mod expressions;

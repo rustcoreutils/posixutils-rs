@@ -9,6 +9,7 @@
 
 mod arrays_and_initializers_diag;
 mod brace_elision;
+mod conformance_cases;
 mod initializers;
 mod initializers_asm;
 mod initializers_overrides;

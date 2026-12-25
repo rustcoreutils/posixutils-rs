@@ -18,6 +18,7 @@ mod c11_core;
 mod c11_diag;
 mod c89_diag;
 mod c99_diag;
+mod conformance_cases;
 mod constraint_sweep_diag;
 mod constraint_sweep_driver_diag;
 mod constraints_core_diag;

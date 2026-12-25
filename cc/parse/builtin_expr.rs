@@ -1179,7 +1179,7 @@ impl Parser<'_> {
                                     break;
                                 }
                                 match self.types.find_member(current, *name) {
-                                    Some(m) if m.bit_width.is_some() => {
+                                    Some(m) if m.bitfield.is_some() => {
                                         diag::error_args(
                                         token_pos,
                                         "attempt to take address of bit-field structure member '{0}'",

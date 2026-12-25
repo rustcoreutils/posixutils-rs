@@ -374,22 +374,22 @@ impl SysVAmd64Abi {
         if is_aggregate(kind) {
             if let Some(composite) = types.composite(ty) {
                 for member in &composite.members {
-                    match (member.bit_width, member.bit_offset) {
+                    match member.bitfield {
                         // Zero-width bit-field allocates nothing (C17 6.7.2.1p12).
-                        (Some(0), _) => continue,
+                        Some(bf) if bf.bit_width == 0 => continue,
                         // Non-zero bit-field occupies only its allocated bits and
                         // does not trigger the unaligned-field MEMORY rule.
-                        (Some(width), Some(bit_offset)) => {
+                        Some(bf) => {
                             let start =
-                                base_bit_offset + member.offset.get() as u32 * 8 + bit_offset;
+                                base_bit_offset + member.offset.get() as u32 * 8 + bf.bit_offset;
                             Self::merge_bit_range(
                                 classes,
                                 start,
-                                start + width,
+                                start + bf.bit_width,
                                 SysVClass::Integer,
                             );
                         }
-                        _ => {
+                        None => {
                             let field_off = base_bit_offset + member.offset.get() as u32 * 8;
                             if !self
                                 .collect_eightbyte_classes(member.typ, field_off, classes, types)
@@ -803,9 +803,7 @@ mod tests {
                 name: crate::strings::StringId::default(),
                 typ: member,
                 offset: crate::units::ByteSize::ZERO,
-                bit_width: None,
-                bit_offset: None,
-                access_bytes: None,
+                bitfield: None,
                 align: MemberAlign::NATURAL,
             }],
             size,
@@ -951,18 +949,14 @@ mod tests {
                     name: crate::strings::StringId::default(),
                     typ: q,
                     offset: crate::units::ByteSize::ZERO,
-                    bit_width: None,
-                    bit_offset: None,
-                    access_bytes: None,
+                    bitfield: None,
                     align: MemberAlign::NATURAL,
                 },
                 StructMember {
                     name: crate::strings::StringId::default(),
                     typ: arr2,
                     offset: crate::units::ByteSize::ZERO,
-                    bit_width: None,
-                    bit_offset: None,
-                    access_bytes: None,
+                    bitfield: None,
                     align: MemberAlign::NATURAL,
                 },
             ],
@@ -1061,9 +1055,7 @@ mod tests {
             name: crate::strings::StringId::default(),
             typ,
             offset: ByteSize::new(offset),
-            bit_width: None,
-            bit_offset: None,
-            access_bytes: None,
+            bitfield: None,
             align: MemberAlign::NATURAL,
         };
         let make_struct = |types: &mut TypeTable, members, size, align| {

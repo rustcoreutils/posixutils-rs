@@ -213,9 +213,7 @@ mod tests {
                 name: crate::strings::StringId::default(),
                 typ,
                 offset: crate::units::ByteSize::from_usize(offset),
-                bit_width: None,
-                bit_offset: None,
-                access_bytes: None,
+                bitfield: None,
                 align: MemberAlign::NATURAL,
             })
             .collect();

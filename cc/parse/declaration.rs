@@ -516,7 +516,7 @@ impl Parser<'_> {
                 .map(|c| {
                     c.members
                         .iter()
-                        .filter(|m| m.name != StringId::EMPTY || m.bit_width.is_none())
+                        .filter(|m| m.is_initializable())
                         .map(|m| m.typ)
                         .take(if kind == TypeKind::Union {
                             1
@@ -556,7 +556,7 @@ impl Parser<'_> {
                         .and_then(|c| {
                             c.members
                                 .iter()
-                                .filter(|m| m.name != StringId::EMPTY || m.bit_width.is_none())
+                                .filter(|m| m.is_initializable())
                                 .position(|m| m.name == *name)
                         })
                         .map(|i| i + 1),

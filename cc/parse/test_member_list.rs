@@ -25,7 +25,7 @@ fn members(src: &str, tag: &str) -> Vec<(bool, Option<u32>)> {
     composite
         .members
         .iter()
-        .map(|m| (m.name != crate::strings::StringId::EMPTY, m.bit_width))
+        .map(|m| (m.name != crate::strings::StringId::EMPTY, m.bit_width()))
         .collect()
 }
 

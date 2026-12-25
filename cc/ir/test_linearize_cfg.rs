@@ -1029,9 +1029,7 @@ fn test_conditional_short_circuit_arrow() {
         name: x_id,
         typ: int_type,
         offset: ByteSize::ZERO,
-        bit_offset: None,
-        bit_width: None,
-        access_bytes: None,
+        bitfield: None,
         align: MemberAlign::NATURAL,
     }];
     let struct_type = ctx.types.intern_struct(RecordDef {

@@ -1074,7 +1074,7 @@ impl<'a> super::linearize::Linearizer<'a> {
                         let field_type = visit.typ;
                         // Placed in the object being initialized, not in the
                         // aggregate the visit walked.
-                        let bitfield = visit.bitfield().map(|bf| crate::types::Bitfield {
+                        let bitfield = visit.bitfield.map(|bf| crate::types::Bitfield {
                             offset: ByteSize::new(offset as u64),
                             ..bf
                         });
@@ -1174,22 +1174,18 @@ impl<'a> super::linearize::Linearizer<'a> {
         visit: &StructFieldVisit,
         held: UnionMembers,
     ) -> Option<std::ops::Range<usize>> {
-        if visit.field_size == 0 || visit.bit_width == Some(0) {
+        if visit.field_size == 0 {
             return None;
         }
-        let bits = visit.bit_offset.filter(|_| visit.bit_width.is_some());
-        let span = match (visit.bit_offset, visit.bit_width) {
+        let bits = visit.bitfield.map(|bf| bf.bit_offset);
+        let span = match visit.bitfield {
             // Only the bytes the field's own bits reach; its access span is
             // wider and covers bytes other members own.
-            (Some(bit_offset), Some(bit_width)) => {
-                let r = crate::types::own_bit_bytes(
-                    ByteSize::from_usize(visit.offset),
-                    bit_offset,
-                    bit_width,
-                );
+            Some(bf) => {
+                let r = bf.own_bytes();
                 (r.start as usize)..(r.end as usize)
             }
-            _ => visit.offset..visit.offset + visit.field_size,
+            None => visit.offset..visit.offset + visit.field_size,
         };
         let mut reset: Option<std::ops::Range<usize>> = None;
 
@@ -2150,7 +2146,7 @@ impl<'a> super::linearize::Linearizer<'a> {
                 member,
             } => {
                 let info = self.types.find_member(inner.typ?, *member)?;
-                if info.bit_width.is_some() {
+                if info.bitfield.is_some() {
                     return None;
                 }
                 let (symbol_id, base) = self.const_subobject_place(inner)?;

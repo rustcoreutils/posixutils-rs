@@ -1260,7 +1260,7 @@ impl Parser<'_> {
         };
         self.types
             .find_member(aggregate, member)
-            .and_then(|m| m.bit_width)
+            .and_then(|m| m.bitfield)
             .map(|_| member)
     }
 

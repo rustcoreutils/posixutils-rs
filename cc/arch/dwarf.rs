@@ -804,7 +804,7 @@ fn emit_type_dies<I: LirInst + EmitAsm>(
                     .map(|comp| {
                         comp.members
                             .iter()
-                            .filter(|m| m.bit_width.is_none())
+                            .filter(|m| !m.is_bitfield())
                             .filter_map(|m| {
                                 let name = strings.get(m.name);
                                 let is_anon_agg = name.is_empty()

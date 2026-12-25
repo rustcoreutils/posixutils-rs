@@ -819,9 +819,7 @@ mod tests {
                 name: crate::strings::StringId::EMPTY,
                 typ: v4si,
                 offset: crate::units::ByteSize::ZERO,
-                bit_offset: None,
-                bit_width: None,
-                access_bytes: None,
+                bitfield: None,
                 align: crate::types::MemberAlign::NATURAL,
             };
             let s = types.intern_struct(crate::types::RecordDef {

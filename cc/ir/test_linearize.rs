@@ -1288,9 +1288,7 @@ fn test_incomplete_struct_type_resolution() {
         name,
         typ: int_type,
         offset,
-        bit_offset: None,
-        bit_width: None,
-        access_bytes: None,
+        bitfield: None,
         align: MemberAlign::NATURAL,
     };
     let complete_composite = RecordDef {

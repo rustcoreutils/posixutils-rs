@@ -3162,7 +3162,7 @@ impl<'a> super::linearize::Linearizer<'a> {
             _ => return None,
         };
         let info = self.types.find_member(struct_type, member)?;
-        info.bitfield().map(|bf| bf.bit_width)
+        info.bitfield.map(|bf| bf.bit_width)
     }
 
     /// The place a struct or union member occupies, relative to `base`.
@@ -3178,7 +3178,7 @@ impl<'a> super::linearize::Linearizer<'a> {
             .types
             .find_member(struct_type, member)
             .unwrap_or_else(|| MemberInfo::standing_in(target_typ));
-        let at = match info.bitfield() {
+        let at = match info.bitfield {
             // The target expression's type, not the member's declared one:
             // they name the same width and sign, and only the expression's
             // carries the object's qualifiers (C17 6.5.2.3p3), which is what

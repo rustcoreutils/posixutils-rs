@@ -913,9 +913,7 @@ mod tests {
             name: crate::strings::StringId::EMPTY,
             typ,
             offset: ByteSize::ZERO,
-            bit_offset: None,
-            bit_width: None,
-            access_bytes: None,
+            bitfield: None,
             align: crate::types::MemberAlign::NATURAL,
         };
         let composite = |members| crate::types::RecordDef {

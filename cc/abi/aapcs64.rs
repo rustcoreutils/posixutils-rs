@@ -445,7 +445,7 @@ impl Aapcs64Abi {
 
         for member in &composite.members {
             // Zero-width bit-fields allocate nothing (C17 6.7.2.1p12).
-            if member.bit_width == Some(0) {
+            if member.bit_width() == Some(0) {
                 continue;
             }
             let field_ty = member.typ;
@@ -832,9 +832,7 @@ mod tests {
                 name: crate::strings::StringId::default(),
                 typ,
                 offset: crate::units::ByteSize::ZERO,
-                bit_width: None,
-                bit_offset: None,
-                access_bytes: None,
+                bitfield: None,
                 align: MemberAlign {
                     written,
                     packed: false,
@@ -927,9 +925,7 @@ mod tests {
             name: crate::strings::StringId::default(),
             typ: t,
             offset: crate::units::ByteSize::ZERO,
-            bit_width: None,
-            bit_offset: None,
-            access_bytes: None,
+            bitfield: None,
             align: MemberAlign::NATURAL,
         };
         let m0 = member(d);
@@ -995,9 +991,7 @@ mod tests {
                     name: crate::strings::StringId::default(),
                     typ,
                     offset: crate::units::ByteSize::from_usize(offset),
-                    bit_width: None,
-                    bit_offset: None,
-                    access_bytes: None,
+                    bitfield: None,
                     align: MemberAlign::NATURAL,
                 })
                 .collect(),
@@ -1231,9 +1225,7 @@ mod tests {
                 name: crate::strings::StringId::default(),
                 typ: types.float_id,
                 offset: ByteSize::ZERO,
-                bit_width: None,
-                bit_offset: None,
-                access_bytes: None,
+                bitfield: None,
                 align: MemberAlign::NATURAL,
             });
         }
@@ -1273,9 +1265,7 @@ mod tests {
             name: crate::strings::StringId::default(),
             typ: complex_double,
             offset: ByteSize::ZERO,
-            bit_width: None,
-            bit_offset: None,
-            access_bytes: None,
+            bitfield: None,
             align: MemberAlign::NATURAL,
         });
         sc.size = ByteSize::new(16);
@@ -1297,9 +1287,7 @@ mod tests {
             name: crate::strings::StringId::default(),
             typ: types.float_id,
             offset: ByteSize::ZERO,
-            bit_width: None,
-            bit_offset: None,
-            access_bytes: None,
+            bitfield: None,
             align: MemberAlign::NATURAL,
         });
         padded.size = ByteSize::new(16);
@@ -1325,27 +1313,21 @@ mod tests {
             name: crate::strings::StringId::default(),
             typ: types.float_id,
             offset: ByteSize::ZERO,
-            bit_width: None,
-            bit_offset: None,
-            access_bytes: None,
+            bitfield: None,
             align: MemberAlign::NATURAL,
         });
         hfa_empty.members.push(StructMember {
             name: crate::strings::StringId::default(),
             typ: empty_ty,
             offset: ByteSize::new(4),
-            bit_width: None,
-            bit_offset: None,
-            access_bytes: None,
+            bitfield: None,
             align: MemberAlign::NATURAL,
         });
         hfa_empty.members.push(StructMember {
             name: crate::strings::StringId::default(),
             typ: types.float_id,
             offset: ByteSize::new(4),
-            bit_width: None,
-            bit_offset: None,
-            access_bytes: None,
+            bitfield: None,
             align: MemberAlign::NATURAL,
         });
         hfa_empty.size = ByteSize::new(8);

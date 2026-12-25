@@ -215,9 +215,7 @@ pub(crate) enum Storage {
 pub(crate) struct ResolvedDesignator {
     pub(crate) offset: usize,
     pub(crate) typ: TypeId,
-    pub(crate) bit_offset: Option<u32>,
-    pub(crate) bit_width: Option<u32>,
-    pub(crate) access_bytes: Option<u32>,
+    pub(crate) bitfield: Option<crate::types::Bitfield>,
     /// The member this designator chain named in each union it passed
     /// through. See [`UnionMembers`].
     pub(crate) unions: UnionMembers,
@@ -396,8 +394,7 @@ pub(crate) struct RawFieldInit {
     /// Byte spans alone cannot tell the two apart.
     pub(crate) typ: TypeId,
     pub(crate) init: Initializer,
-    pub(crate) bit_offset: Option<u32>,
-    pub(crate) bit_width: Option<u32>,
+    pub(crate) bitfield: Option<crate::types::Bitfield>,
     /// The member each union inside this subobject came to hold.
     pub(crate) held: UnionMembers,
     /// The member each union this entry's designator passed through named.
@@ -412,16 +409,12 @@ impl RawFieldInit {
     /// window of `unsigned a:1` after a `char` spans a byte the following
     /// `char` member owns, while the field itself does not.
     pub(crate) fn byte_span(&self) -> std::ops::Range<usize> {
-        match (self.bit_offset, self.bit_width) {
-            (Some(bit_offset), Some(bit_width)) => {
-                let r = crate::types::own_bit_bytes(
-                    ByteSize::from_usize(self.offset),
-                    bit_offset,
-                    bit_width,
-                );
+        match self.bitfield {
+            Some(bf) => {
+                let r = bf.own_bytes();
                 (r.start as usize)..(r.end as usize)
             }
-            _ => self.offset..self.offset + self.field_size,
+            None => self.offset..self.offset + self.field_size,
         }
     }
 }
@@ -538,9 +531,7 @@ pub(crate) struct StructFieldVisit {
     pub(crate) typ: TypeId,
     pub(crate) field_size: usize,
     pub(crate) kind: StructFieldVisitKind,
-    pub(crate) bit_offset: Option<u32>,
-    pub(crate) bit_width: Option<u32>,
-    pub(crate) access_bytes: Option<u32>,
+    pub(crate) bitfield: Option<crate::types::Bitfield>,
     /// Index, in the member list walked, of the member this visit initializes
     /// or lies inside. For a union that is the member it comes to hold, which
     /// its byte offset cannot say.
@@ -553,18 +544,6 @@ pub(crate) struct StructFieldVisit {
     /// designator chain went through. Not those of the object itself, which
     /// the consumer applies. See [`crate::types::TypeTable::subobject_type`].
     pub(crate) quals: TypeModifiers,
-}
-
-impl StructFieldVisit {
-    /// This field's placement, if it is a bit-field of non-zero width.
-    pub(crate) fn bitfield(&self) -> Option<crate::types::Bitfield> {
-        crate::types::Bitfield::from_parts(
-            ByteSize::from_usize(self.offset),
-            self.bit_offset,
-            self.bit_width,
-            self.access_bytes,
-        )
-    }
 }
 
 pub(crate) enum StructFieldVisitKind {
@@ -3827,7 +3806,7 @@ impl<'a> Linearizer<'a> {
             .find_member(struct_type, member)
             .unwrap_or_else(|| MemberInfo::standing_in(access_typ));
 
-        if let Some(bf) = member_info.bitfield() {
+        if let Some(bf) = member_info.bitfield {
             return self.emit_bitfield_load(base, bf, access_typ);
         }
         self.read_object(

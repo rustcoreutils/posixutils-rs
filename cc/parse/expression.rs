@@ -2476,12 +2476,12 @@ impl<'a> Parser<'a> {
         match &e.kind {
             ExprKind::Member { expr, member } => {
                 let info = self.types.find_member(expr.typ?, *member)?;
-                Some((info.bit_width?, info.typ))
+                Some((info.bitfield?.bit_width, info.typ))
             }
             ExprKind::Arrow { expr, member } => {
                 let base = self.types.base_type(expr.typ?)?;
                 let info = self.types.find_member(base, *member)?;
-                Some((info.bit_width?, info.typ))
+                Some((info.bitfield?.bit_width, info.typ))
             }
             ExprKind::Assign { target, .. } => self.bitfield_of(target),
             ExprKind::Unary {

@@ -341,7 +341,7 @@ impl Parser<'_> {
         };
         self.types
             .find_member(struct_typ, member)?
-            .bitfield()
+            .bitfield
             .map(|bf| bf.bit_width)
     }
 

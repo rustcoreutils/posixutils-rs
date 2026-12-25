@@ -856,9 +856,7 @@ mod tests {
                 name: strings.intern(&format!("f{i}")),
                 typ,
                 offset: ByteSize::new(offset),
-                bit_offset: None,
-                bit_width: None,
-                access_bytes: None,
+                bitfield: None,
                 align: crate::types::MemberAlign::default(),
             })
             .collect();

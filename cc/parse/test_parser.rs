@@ -3543,12 +3543,18 @@ fn test_bitfield_basic() {
                 assert_eq!(composite.members.len(), 2);
                 // First bitfield
                 check_name(&strings, composite.members[0].name, "a");
-                assert_eq!(composite.members[0].bit_width, Some(4));
-                assert_eq!(composite.members[0].bit_offset, Some(0));
+                assert_eq!(composite.members[0].bit_width(), Some(4));
+                assert_eq!(
+                    composite.members[0].bitfield().map(|bf| bf.bit_offset),
+                    Some(0)
+                );
                 // Second bitfield
                 check_name(&strings, composite.members[1].name, "b");
-                assert_eq!(composite.members[1].bit_width, Some(4));
-                assert_eq!(composite.members[1].bit_offset, Some(4));
+                assert_eq!(composite.members[1].bit_width(), Some(4));
+                assert_eq!(
+                    composite.members[1].bitfield().map(|bf| bf.bit_offset),
+                    Some(4)
+                );
             }
         }
         _ => panic!("Expected Declaration"),
@@ -3569,13 +3575,13 @@ fn test_bitfield_unnamed() {
                 assert_eq!(composite.members.len(), 3);
                 // First named bitfield
                 check_name(&strings, composite.members[0].name, "a");
-                assert_eq!(composite.members[0].bit_width, Some(4));
+                assert_eq!(composite.members[0].bit_width(), Some(4));
                 // Unnamed padding bitfield
                 check_name(&strings, composite.members[1].name, "");
-                assert_eq!(composite.members[1].bit_width, Some(4));
+                assert_eq!(composite.members[1].bit_width(), Some(4));
                 // Second named bitfield
                 check_name(&strings, composite.members[2].name, "b");
-                assert_eq!(composite.members[2].bit_width, Some(8));
+                assert_eq!(composite.members[2].bit_width(), Some(8));
             }
         }
         _ => panic!("Expected Declaration"),
@@ -3596,9 +3602,12 @@ fn test_bitfield_zero_width() {
                 assert_eq!(composite.members.len(), 3);
                 // After zero-width bitfield, b should start at new storage unit
                 check_name(&strings, composite.members[2].name, "b");
-                assert_eq!(composite.members[2].bit_width, Some(4));
+                assert_eq!(composite.members[2].bit_width(), Some(4));
                 // b should be at offset 0 within its storage unit
-                assert_eq!(composite.members[2].bit_offset, Some(0));
+                assert_eq!(
+                    composite.members[2].bitfield().map(|bf| bf.bit_offset),
+                    Some(0)
+                );
                 // b's byte offset should be different from a's
                 assert!(composite.members[2].offset > composite.members[0].offset);
             }
@@ -3620,13 +3629,13 @@ fn test_bitfield_mixed_with_regular() {
                 assert_eq!(composite.members.len(), 3);
                 // x is regular member
                 check_name(&strings, composite.members[0].name, "x");
-                assert!(composite.members[0].bit_width.is_none());
+                assert!(!composite.members[0].is_bitfield());
                 // bits is a bitfield
                 check_name(&strings, composite.members[1].name, "bits");
-                assert_eq!(composite.members[1].bit_width, Some(8));
+                assert_eq!(composite.members[1].bit_width(), Some(8));
                 // y is regular member
                 check_name(&strings, composite.members[2].name, "y");
-                assert!(composite.members[2].bit_width.is_none());
+                assert!(!composite.members[2].is_bitfield());
             }
         }
         _ => panic!("Expected Declaration"),

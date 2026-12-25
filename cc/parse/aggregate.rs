@@ -19,8 +19,8 @@ use crate::target::ByteOrder;
 use crate::token::lexer::{Position, TokenType, TokenValue};
 use crate::token::preprocess::StorageOrderPragma;
 use crate::types::{
-    EnumConstant, EnumDef, MemberAlign, RecordDef, StructMember, Type, TypeId, TypeKind,
-    TypeModifiers,
+    BitfieldPlacement, EnumConstant, EnumDef, MemberAlign, RecordDef, StructMember, Type, TypeId,
+    TypeKind, TypeModifiers,
 };
 use crate::units::{Align, ByteSize};
 use gettextrs::{gettext, gettext_args};
@@ -395,7 +395,7 @@ impl Parser<'_> {
         for m in members {
             if m.name != StringId::EMPTY {
                 names.push(m.name);
-            } else if m.bit_width.is_none() {
+            } else if !m.is_bitfield() {
                 if let Some(c) = self.types.composite(m.typ) {
                     names.extend(self.member_names(&c.members));
                 }
@@ -814,9 +814,7 @@ impl Parser<'_> {
                     name: StringId::EMPTY,
                     typ: member_base_type_id,
                     offset: ByteSize::ZERO,
-                    bit_offset: None,
-                    bit_width: None,
-                    access_bytes: None,
+                    bitfield: None,
                     // gcc takes an alignment written here and ignores
                     // `packed`, silently: the anonymous member keeps its
                     // type's alignment.
@@ -849,9 +847,7 @@ impl Parser<'_> {
                         name: StringId::EMPTY,
                         typ,
                         offset: ByteSize::ZERO,
-                        bit_offset: None,
-                        bit_width: Some(width),
-                        access_bytes: None,
+                        bitfield: Some(BitfieldPlacement::new(width)),
                         align,
                     });
 
@@ -962,9 +958,7 @@ impl Parser<'_> {
                     name,
                     typ,
                     offset: ByteSize::ZERO, // Computed later
-                    bit_offset: None,
-                    bit_width,
-                    access_bytes: None,
+                    bitfield: bit_width.map(BitfieldPlacement::new),
                     align: member_align,
                 });
 
@@ -1058,16 +1052,16 @@ impl Parser<'_> {
     /// packing is applied there.
     fn check_wide_bitfields_have_a_carrier(&self, members: &[StructMember]) {
         for m in members {
-            let Some(width) = m.bit_width else { continue };
+            let Some(bf) = m.bitfield else { continue };
             // An unnamed field is never accessed, so needs no carrier: on an
             // ABI where it is padding its span is only the bytes it touches.
-            if width <= 64 || m.access_bytes == Some(16) || m.is_unnamed_bitfield() {
+            if bf.bit_width <= 64 || bf.access_bytes == 16 || m.is_unnamed_bitfield() {
                 continue;
             }
             diag::error_args(
                 self.current_pos(),
                 "bit-field of width {0} needs an unpacked 16-byte storage unit",
-                &[&width.to_string()],
+                &[&bf.bit_width.to_string()],
             );
         }
     }

@@ -2598,18 +2598,14 @@ mod tests {
             name: crate::strings::StringId::default(),
             typ: types.int_id,
             offset: ByteSize::new(0),
-            bit_width: None,
-            bit_offset: None,
-            access_bytes: None,
+            bitfield: None,
             align: MemberAlign::NATURAL,
         });
         fam_s.members.push(StructMember {
             name: crate::strings::StringId::default(),
             typ: fam_arr,
             offset: ByteSize::new(4),
-            bit_width: None,
-            bit_offset: None,
-            access_bytes: None,
+            bitfield: None,
             align: MemberAlign::NATURAL,
         });
         fam_s.size = ByteSize::new(4);

@@ -36,6 +36,52 @@ impl TypeId {
 
 // Composite Type Components
 
+/// Bit-field placement within a struct/union member's access span.
+///
+/// The access span begins at the enclosing [`StructMember::offset`] and is
+/// `access_bytes` bytes wide. The field occupies bits
+/// `[bit_offset, bit_offset + bit_width)` of that span, and two invariants
+/// hold after layout: `bit_offset + bit_width <= access_bytes * 8`, and
+/// `offset + access_bytes <= sizeof(the enclosing aggregate)`.
+///
+/// Unpacked, the span is the naturally-aligned `sizeof(T)` window the field
+/// provably sits inside and `offset` is that window's base. Packed, it is
+/// exactly the bytes the field's own bits touch, `offset` is the first of
+/// them and `bit_offset < 8` -- a span that need not be a power of two, and
+/// need not be aligned.
+///
+/// Before layout, or for a zero-width alignment bit-field (`int : 0;`),
+/// `bit_offset` and `access_bytes` are 0.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BitfieldPlacement {
+    /// Bit offset within the access span (0 = LSB).
+    pub bit_offset: u32,
+    /// Bit width of the field (0 for a zero-width alignment bit-field).
+    pub bit_width: u32,
+    /// Length of the access span in bytes (0 before layout or for zero-width).
+    pub access_bytes: u32,
+}
+
+impl BitfieldPlacement {
+    /// Unlaid-out bit-field declaration of width `bit_width` (input to layout).
+    pub const fn new(bit_width: u32) -> Self {
+        Self {
+            bit_offset: 0,
+            bit_width,
+            access_bytes: 0,
+        }
+    }
+
+    /// Laid-out bit-field placement within its access span.
+    pub const fn placed(bit_offset: u32, bit_width: u32, access_bytes: u32) -> Self {
+        Self {
+            bit_offset,
+            bit_width,
+            access_bytes,
+        }
+    }
+}
+
 /// A struct/union member
 #[derive(Debug, Clone, PartialEq)]
 pub struct StructMember {
@@ -43,25 +89,10 @@ pub struct StructMember {
     pub name: StringId,
     /// Member type (interned TypeId)
     pub typ: TypeId,
-    /// Byte offset within struct (0 for unions, offset of storage unit for bitfields)
+    /// Byte offset within struct (0 for unions, offset of access span for bitfields)
     pub offset: ByteSize,
-    /// For a bit-field: bit offset within its access span (0 = LSB)
-    pub bit_offset: Option<u32>,
-    /// For bitfields: bit width
-    pub bit_width: Option<u32>,
-    /// For a bit-field: how many bytes of the **access span** beginning at
-    /// `offset` the field is read and written through. The field occupies bits
-    /// `[bit_offset, bit_offset + bit_width)` of that span, and two invariants
-    /// hold: `bit_offset + bit_width <= access_bytes * 8`, and
-    /// `offset + access_bytes <= sizeof(the enclosing aggregate)`.
-    ///
-    /// Unpacked, the span is the naturally-aligned `sizeof(T)` window the field
-    /// provably sits inside and `offset` is that window's base. Packed, it is
-    /// exactly the bytes the field's own bits touch, `offset` is the first of
-    /// them and `bit_offset < 8` -- a span that need not be a power of two, and
-    /// need not be aligned. The name was `storage_unit_size`, which was only
-    /// ever true of the unpacked case.
-    pub access_bytes: Option<u32>,
+    /// Bit-field width and (after layout) placement within the access span.
+    pub bitfield: Option<BitfieldPlacement>,
     /// What the member's own declaration says about its alignment. See
     /// [`TypeTable::member_alignment`] for how it combines with the type's.
     pub align: MemberAlign,
@@ -102,8 +133,8 @@ impl MemberAlign {
 }
 
 /// Where a bit-field lies: the access span its bits are read and written
-/// through, and the bits within it. See [`StructMember::access_bytes`] for
-/// the span's contract.
+/// through, and the bits within it. See [`BitfieldPlacement`] for the span's
+/// contract.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Bitfield {
     /// Byte offset of the access span from the base of the object.
@@ -117,22 +148,6 @@ pub struct Bitfield {
 }
 
 impl Bitfield {
-    /// The placement the three member fields describe, when they describe
-    /// one: a bit-field of non-zero width.
-    pub fn from_parts(
-        offset: ByteSize,
-        bit_offset: Option<u32>,
-        bit_width: Option<u32>,
-        access_bytes: Option<u32>,
-    ) -> Option<Bitfield> {
-        Some(Bitfield {
-            offset,
-            bit_offset: bit_offset?,
-            bit_width: bit_width.filter(|&w| w > 0)?,
-            access_bytes: access_bytes?,
-        })
-    }
-
     /// The bytes the field's own bits occupy, from the object's base --
     /// narrower than the access span, which covers bytes other members own:
     /// what decides whether two initializers describe overlapping storage.
@@ -171,14 +186,27 @@ pub fn own_bit_bytes(offset: ByteSize, bit_offset: u32, bit_width: u32) -> std::
 }
 
 impl StructMember {
-    /// This member's placement, if it is a bit-field of non-zero width.
+    /// This member's laid-out placement, if it is a bit-field of non-zero width.
     pub fn bitfield(&self) -> Option<Bitfield> {
-        Bitfield::from_parts(
-            self.offset,
-            self.bit_offset,
-            self.bit_width,
-            self.access_bytes,
-        )
+        let bf = self
+            .bitfield
+            .filter(|bf| bf.bit_width > 0 && bf.access_bytes > 0)?;
+        Some(Bitfield {
+            offset: self.offset,
+            bit_offset: bf.bit_offset,
+            bit_width: bf.bit_width,
+            access_bytes: bf.access_bytes,
+        })
+    }
+
+    /// The declared bit width of this member, if it is a bit-field (including 0).
+    pub fn bit_width(&self) -> Option<u32> {
+        self.bitfield.map(|bf| bf.bit_width)
+    }
+
+    /// Whether this member is a bit-field (zero-width or not).
+    pub fn is_bitfield(&self) -> bool {
+        self.bitfield.is_some()
     }
 
     /// Does an initializer reach this member?
@@ -194,7 +222,7 @@ impl StructMember {
     /// An unnamed bit-field, zero-width or not: padding that lays out the
     /// members around it (C17 6.7.2.1p12).
     pub fn is_unnamed_bitfield(&self) -> bool {
-        self.name == StringId::EMPTY && self.bit_width.is_some()
+        self.name == StringId::EMPTY && self.bitfield.is_some()
     }
 }
 
@@ -205,14 +233,9 @@ pub struct MemberInfo {
     pub offset: ByteSize,
     /// Member type (interned TypeId)
     pub typ: TypeId,
-    /// For a bit-field: bit offset within the access span
-    pub bit_offset: Option<u32>,
-    /// For a bit-field: bit width
-    pub bit_width: Option<u32>,
-    /// For a bit-field: the access span in bytes. See [`StructMember`] for the
-    /// contract -- it is not always a storage unit, and not always a power of
-    /// two.
-    pub access_bytes: Option<u32>,
+    /// Bit-field placement (with `offset` matching [`Self::offset`]) if this
+    /// member is a bit-field.
+    pub bitfield: Option<Bitfield>,
     /// The qualifiers of the anonymous structures and unions the lookup
     /// passed through to reach the member, as [`Type::MEMBER_QUALIFIERS`]
     /// selects them.
@@ -226,16 +249,6 @@ pub struct MemberInfo {
 }
 
 impl MemberInfo {
-    /// This member's placement, if it is a bit-field of non-zero width.
-    pub fn bitfield(&self) -> Option<Bitfield> {
-        Bitfield::from_parts(
-            self.offset,
-            self.bit_offset,
-            self.bit_width,
-            self.access_bytes,
-        )
-    }
-
     /// A stand-in for a member lookup that failed, occupying the whole object
     /// at offset 0 with type `typ`.
     ///
@@ -246,9 +259,7 @@ impl MemberInfo {
         MemberInfo {
             offset: ByteSize::ZERO,
             typ,
-            bit_offset: None,
-            bit_width: None,
-            access_bytes: None,
+            bitfield: None,
             quals: TypeModifiers::empty(),
         }
     }
@@ -1833,7 +1844,7 @@ impl TypeTable {
     /// Whether `member` is a flexible array member: an array with no bound,
     /// which C17 6.7.2.1p18 allows only as the last member of a structure.
     pub fn is_flexible_array_member(&self, member: &StructMember) -> bool {
-        member.bit_width.is_none() && self.is_incomplete_array(member.typ)
+        !member.is_bitfield() && self.is_incomplete_array(member.typ)
     }
 
     /// Whether `id` is an array of unknown size (C17 6.2.5p22) -- `int[]`,
@@ -1978,7 +1989,7 @@ impl TypeTable {
         }
         comp.members
             .iter()
-            .find(|m| m.bit_width != Some(0))
+            .find(|m| m.bit_width() != Some(0))
             .map(|m| m.typ)
     }
 
@@ -1997,7 +2008,7 @@ impl TypeTable {
         self.composite(id)?
             .members
             .iter()
-            .filter(|m| m.bit_width.is_none() && m.name != StringId::EMPTY)
+            .filter(|m| !m.is_bitfield() && m.name != StringId::EMPTY)
             .find(|m| self.types_compatible(m.typ, operand))
             .map(|m| m.name)
     }
@@ -2401,7 +2412,7 @@ impl TypeTable {
                     .map_or(Align::ONE, |a| Align::of_bytes(u64::from(a)));
                 let mut zero_width_align = Align::ONE;
                 for m in &comp.members {
-                    if m.bit_width == Some(0) {
+                    if m.bit_width() == Some(0) {
                         if self.unnamed_bitfields_align_aggregate() {
                             let written = m
                                 .align
@@ -2546,9 +2557,7 @@ impl TypeTable {
             name: StringId::EMPTY,
             typ: vector,
             offset: ByteSize::ZERO,
-            bit_offset: None,
-            bit_width: None,
-            access_bytes: None,
+            bitfield: None,
             align: MemberAlign::NATURAL,
         };
         let def = RecordDef {
@@ -2616,9 +2625,7 @@ impl TypeTable {
             name: StringId::EMPTY,
             typ: array,
             offset: ByteSize::ZERO,
-            bit_offset: None,
-            bit_width: None,
-            access_bytes: None,
+            bitfield: None,
             align: MemberAlign::NATURAL,
         };
         let def = RecordDef {
@@ -2971,7 +2978,7 @@ impl TypeTable {
                     if flexible || (mode == MachineMode::Blk && size != 0) {
                         return MachineMode::Blk;
                     }
-                    if m.bit_width.is_none() && size == bytes {
+                    if !m.is_bitfield() && size == bytes {
                         whole = Some(mode);
                     }
                 }
@@ -4096,7 +4103,7 @@ impl TypeTable {
     /// An unnamed member of structure or union type *with no tag*. An unnamed
     /// bit-field is padding, not an anonymous member.
     pub fn is_anonymous_aggregate(&self, member: &StructMember) -> bool {
-        if member.name != StringId::EMPTY || member.bit_width.is_some() {
+        if member.name != StringId::EMPTY || member.is_bitfield() {
             return false;
         }
         matches!(self.kind(member.typ), TypeKind::Struct | TypeKind::Union)
@@ -4127,12 +4134,12 @@ impl TypeTable {
         let composite = self.composite(id)?;
         for member in &composite.members {
             if member.name == name {
+                let offset = base_offset.offset_by(member.offset);
+                let bitfield = member.bitfield().map(|bf| Bitfield { offset, ..bf });
                 return Some(MemberInfo {
-                    offset: base_offset.offset_by(member.offset),
+                    offset,
                     typ: member.typ,
-                    bit_offset: member.bit_offset,
-                    bit_width: member.bit_width,
-                    access_bytes: member.access_bytes,
+                    bitfield,
                     quals: TypeModifiers::empty(),
                 });
             }
@@ -4502,14 +4509,12 @@ impl TypeTable {
         let mut window_end = 0u128;
 
         for member in members.iter_mut() {
-            let Some(bit_width) = member.bit_width else {
+            let Some(bit_width) = member.bit_width() else {
                 let align = self.member_alignment(member, pack_cap);
                 max_align = max_align.max(align);
 
                 bit_offset = bit_offset.next_multiple_of(align_bits(align));
                 member.offset = bytes_of(bit_offset)?;
-                member.bit_offset = None;
-                member.access_bytes = None;
 
                 bit_offset += self.byte_size(member.typ).bit_count();
                 continue;
@@ -4539,8 +4544,7 @@ impl TypeTable {
                 }
                 bit_offset = bit_offset.next_multiple_of(unit_bits.max(align_bits(align)));
                 member.offset = bytes_of(bit_offset)?;
-                member.bit_offset = None;
-                member.access_bytes = None;
+                member.bitfield = Some(BitfieldPlacement::new(0));
                 continue;
             }
 
@@ -4594,8 +4598,11 @@ impl TypeTable {
                 if shapes_aggregate && boundary_bits == unit_bits {
                     let offset_bits = bit_offset / unit_bits * unit_bits;
                     member.offset = bytes_of(offset_bits)?;
-                    member.bit_offset = Some((bit_offset - offset_bits) as u32);
-                    member.access_bytes = Some(unit_bytes.get() as u32);
+                    member.bitfield = Some(BitfieldPlacement::placed(
+                        (bit_offset - offset_bits) as u32,
+                        bit_width as u32,
+                        unit_bytes.get() as u32,
+                    ));
                     window_end = window_end.max(offset_bits + unit_bits);
                 } else {
                     Self::place_in_own_bytes(member, bit_offset, bit_width)?;
@@ -4651,8 +4658,11 @@ impl TypeTable {
     ) -> Option<()> {
         let within = bit_offset % 8;
         member.offset = ByteSize::from_bit_count(bit_offset - within)?;
-        member.bit_offset = Some(within as u32);
-        member.access_bytes = Some((within + bit_width).div_ceil(8) as u32);
+        member.bitfield = Some(BitfieldPlacement::placed(
+            within as u32,
+            bit_width as u32,
+            (within + bit_width).div_ceil(8) as u32,
+        ));
         Some(())
     }
 
@@ -4734,21 +4744,21 @@ impl TypeTable {
             let shapes_aggregate =
                 !member.is_unnamed_bitfield() || self.unnamed_bitfields_align_aggregate();
             let own_bytes = !shapes_aggregate || Self::packs_bitfield(member, pack_cap);
-            if let Some(w) = member.bit_width.filter(|w| *w > 0) {
-                member.bit_offset = Some(0);
+            let width = member.bit_width();
+            if let Some(w) = width.filter(|&w| w > 0) {
                 // Packed, the span is the bytes the field's own bits touch, as
                 // in a struct: `packed union { unsigned a:20; char c; }` is 3
                 // bytes under gcc, not 4. Unpacked the two spellings coincide
                 // on both targets, and gating on the cap keeps that output
                 // bit-identical.
-                member.access_bytes = Some(if own_bytes {
+                let access = if own_bytes {
                     w.div_ceil(8)
                 } else {
                     self.byte_size(member.typ).get() as u32
-                });
-            } else {
-                member.bit_offset = None;
-                member.access_bytes = None;
+                };
+                member.bitfield = Some(BitfieldPlacement::placed(0, w, access));
+            } else if width == Some(0) {
+                member.bitfield = Some(BitfieldPlacement::new(0));
             }
 
             // A zero-width bitfield is not an object: it occupies no storage
@@ -4756,7 +4766,7 @@ impl TypeTable {
             // gcc makes `union { char c; int :0; }` one byte. The boundary it
             // forces in a struct has no meaning in a union, where every member
             // starts at bit zero.
-            if member.bit_width == Some(0) {
+            if width == Some(0) {
                 // Except on AAPCS64, where it still demands its type's
                 // alignment -- and, as in a struct, packing does not suppress
                 // that. The union's size follows from the rounding.
@@ -4769,7 +4779,7 @@ impl TypeTable {
             // A packed bit-field contributes only the bytes it occupies, which
             // is what makes `packed union { unsigned a:20; char c; }` three
             // bytes rather than four.
-            let member_size = match member.bit_width {
+            let member_size = match width {
                 Some(w) if own_bytes => ByteSize::new(u64::from(w.div_ceil(8))),
                 _ => self.byte_size(member.typ),
             };
@@ -4816,18 +4826,29 @@ mod tests {
             0..1,
             "zero width still names a byte"
         );
-        let bf = Bitfield::from_parts(ByteSize::new(8), Some(12), Some(4), Some(4)).unwrap();
+        let bf = Bitfield {
+            offset: ByteSize::new(8),
+            bit_offset: 12,
+            bit_width: 4,
+            access_bytes: 4,
+        };
         assert_eq!(bf.own_bytes(), 9..10);
-        assert_eq!(
-            Bitfield::from_parts(ByteSize::new(8), Some(0), Some(0), Some(4)),
-            None,
-            "zero width"
-        );
-        assert_eq!(
-            Bitfield::from_parts(ByteSize::new(8), None, None, None),
-            None,
-            "not a bit-field"
-        );
+        let zero = StructMember {
+            name: StringId::EMPTY,
+            typ: TypeId(0),
+            offset: ByteSize::new(8),
+            bitfield: Some(BitfieldPlacement::new(0)),
+            align: MemberAlign::NATURAL,
+        };
+        assert_eq!(zero.bitfield(), None, "zero width");
+        let plain = StructMember {
+            name: StringId::EMPTY,
+            typ: TypeId(0),
+            offset: ByteSize::new(8),
+            bitfield: None,
+            align: MemberAlign::NATURAL,
+        };
+        assert_eq!(plain.bitfield(), None, "not a bit-field");
     }
 
     /// `_Complex __int128` has `TypeKind::Complex`, never `TypeKind::Int128`,
@@ -4860,9 +4881,7 @@ mod tests {
             name: StringId::EMPTY,
             typ,
             offset: ByteSize::ZERO,
-            bit_offset: None,
-            bit_width: None,
-            access_bytes: None,
+            bitfield: None,
             align: MemberAlign::NATURAL,
         };
         let composite = |members| RecordDef {
@@ -4989,9 +5008,7 @@ mod tests {
             name,
             typ,
             offset: ByteSize::ZERO,
-            bit_offset: None,
-            bit_width: None,
-            access_bytes: None,
+            bitfield: None,
             align: MemberAlign::NATURAL,
         };
         let tag = idents.intern("S");
@@ -5238,13 +5255,11 @@ mod tests {
         let mut types = TypeTable::new(&Target::host());
         let int_ptr = types.intern(Type::pointer(types.int_id));
         let char_ptr = types.intern(Type::pointer(types.char_id));
-        let member = |typ, bit_width| StructMember {
+        let member = |typ, bit_width: Option<u32>| StructMember {
             name: StringId::EMPTY,
             typ,
             offset: ByteSize::ZERO,
-            bit_offset: None,
-            bit_width,
-            access_bytes: None,
+            bitfield: bit_width.map(BitfieldPlacement::new),
             align: MemberAlign::NATURAL,
         };
         let composite = |members| RecordDef {
@@ -5301,13 +5316,11 @@ mod tests {
             idents.intern("d2"),
         );
         let const_int = types.qualified_with(types.int_id, TypeModifiers::CONST);
-        let member = |name, typ, bit_width| StructMember {
+        let member = |name, typ, bit_width: Option<u32>| StructMember {
             name,
             typ,
             offset: ByteSize::ZERO,
-            bit_offset: None,
-            bit_width,
-            access_bytes: None,
+            bitfield: bit_width.map(BitfieldPlacement::new),
             align: MemberAlign::NATURAL,
         };
         let composite = |members| RecordDef {
@@ -5697,27 +5710,21 @@ mod tests {
                     name: StringId::EMPTY,
                     typ: types.char_id,
                     offset: ByteSize::ZERO,
-                    bit_offset: None,
-                    bit_width: None,
-                    access_bytes: None,
+                    bitfield: None,
                     align: MemberAlign::NATURAL,
                 },
                 StructMember {
                     name: StringId::EMPTY,
                     typ: types.int_id,
                     offset: ByteSize::ZERO,
-                    bit_offset: None,
-                    bit_width: Some(0),
-                    access_bytes: None,
+                    bitfield: Some(BitfieldPlacement::new(0)),
                     align: MemberAlign::NATURAL,
                 },
                 StructMember {
                     name: StringId::EMPTY,
                     typ: types.char_id,
                     offset: ByteSize::ZERO,
-                    bit_offset: None,
-                    bit_width: None,
-                    access_bytes: None,
+                    bitfield: None,
                     align: MemberAlign::NATURAL,
                 },
             ];
@@ -5788,9 +5795,7 @@ mod tests {
                         T::Int128 => types.uint128_id,
                     },
                     offset: ByteSize::ZERO,
-                    bit_offset: None,
-                    bit_width,
-                    access_bytes: None,
+                    bitfield: bit_width.map(BitfieldPlacement::new),
                     align: MemberAlign::NATURAL,
                 })
                 .collect();
@@ -5801,8 +5806,11 @@ mod tests {
             });
             // The span invariant: no member is accessed past the aggregate.
             for m in &members {
-                if let Some(access) = m.access_bytes {
-                    assert!(m.offset.get() + u64::from(access) <= size, "{target:?}");
+                if let Some(bf) = m.bitfield() {
+                    assert!(
+                        m.offset.get() + u64::from(bf.access_bytes) <= size,
+                        "{target:?}"
+                    );
                 }
             }
             // Size, alignment, then the offset of every named member.
@@ -5899,13 +5907,11 @@ mod tests {
             } else {
                 int
             };
-            let member = |typ, bit_width, written, name| StructMember {
+            let member = |typ, bit_width: Option<u32>, written, name| StructMember {
                 name,
                 typ,
                 offset: ByteSize::ZERO,
-                bit_offset: None,
-                bit_width,
-                access_bytes: None,
+                bitfield: bit_width.map(BitfieldPlacement::new),
                 align: MemberAlign {
                     written,
                     packed: false,
@@ -5975,9 +5981,7 @@ mod tests {
                 name: StringId::EMPTY,
                 typ,
                 offset: ByteSize::ZERO,
-                bit_offset: None,
-                bit_width: None,
-                access_bytes: None,
+                bitfield: None,
                 align: MemberAlign { written, packed },
             }
         }
@@ -6019,13 +6023,11 @@ mod tests {
     /// and sizes are gcc's, on both targets.
     #[test]
     fn test_packed_member_layout() {
-        let member = |typ, bit_width, packed| StructMember {
+        let member = |typ, bit_width: Option<u32>, packed| StructMember {
             name: StringId::EMPTY,
             typ,
             offset: ByteSize::ZERO,
-            bit_offset: None,
-            bit_width,
-            access_bytes: None,
+            bitfield: bit_width.map(BitfieldPlacement::new),
             align: MemberAlign {
                 written: None,
                 packed,
@@ -6058,8 +6060,9 @@ mod tests {
                 raw_layout(types.compute_struct_layout(&mut m, None)),
                 (4, 1)
             );
-            assert_eq!((m[1].offset.get(), m[1].bit_offset), (1, Some(0)));
-            assert_eq!(m[1].access_bytes, Some(2));
+            let bf = m[1].bitfield().expect("packed bitfield");
+            assert_eq!((m[1].offset.get(), bf.bit_offset), (1, 0));
+            assert_eq!(bf.access_bytes, 2);
             assert_eq!(m[2].offset, ByteSize::new(3));
 
             // #pragma pack(2): struct { char a; int b __attribute__((packed)); int c; }
@@ -6551,13 +6554,11 @@ mod tests {
         let mut types = TypeTable::new(&Target::host());
         // Named: an unnamed bit-field is padding, laid out by its own rule.
         let name = crate::strings::StringTable::new().intern("m");
-        let member = |typ, bit_width| StructMember {
+        let member = |typ, bit_width: Option<u32>| StructMember {
             name,
             typ,
             offset: ByteSize::ZERO,
-            bit_offset: None,
-            bit_width,
-            access_bytes: None,
+            bitfield: bit_width.map(BitfieldPlacement::new),
             align: MemberAlign::NATURAL,
         };
         let shorts = types.intern(Type::array(types.short_id, (1 << 62) - 256));
@@ -6605,7 +6606,13 @@ mod tests {
             let (size, _) = raw_layout(types.compute_struct_layout(&mut m, pack));
             assert_eq!(m[1].offset, ByteSize::new(5_000_000_000));
             assert_eq!(m[2].offset, ByteSize::new(5_000_000_000));
-            assert_eq!((m[1].bit_offset, m[2].bit_offset), (Some(0), Some(3)));
+            assert_eq!(
+                (
+                    m[1].bitfield().map(|bf| bf.bit_offset),
+                    m[2].bitfield().map(|bf| bf.bit_offset),
+                ),
+                (Some(0), Some(3))
+            );
             assert_eq!(
                 size,
                 if pack.is_some() {
@@ -6625,9 +6632,7 @@ mod tests {
             name: StringId::EMPTY,
             typ,
             offset: ByteSize::ZERO,
-            bit_offset: None,
-            bit_width: None,
-            access_bytes: None,
+            bitfield: None,
             align: MemberAlign::NATURAL,
         };
         let chars = types.intern(Type::array(types.char_id, (1 << 62) - 256));

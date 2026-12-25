@@ -107,7 +107,7 @@ fn bitfield_carrier_bytes(
 /// The bytes a bit-field member's own bits occupy, measured from the first
 /// byte of the struct that declares it. `None` for anything but a bit-field.
 fn bitfield_byte_span(member: &crate::types::StructMember) -> Option<std::ops::Range<usize>> {
-    let r = crate::types::own_bit_bytes(member.offset, member.bit_offset?, member.bit_width?);
+    let r = member.bitfield()?.own_bytes();
     Some((r.start as usize)..(r.end as usize))
 }
 
@@ -1488,9 +1488,7 @@ impl<'a> super::linearize::Linearizer<'a> {
                     typ: member.typ,
                     field_size,
                     kind,
-                    bit_offset: member.bit_offset,
-                    bit_width: member.bit_width,
-                    access_bytes: member.access_bytes,
+                    bitfield: member.bitfield,
                     member_index,
                     unions: UnionMembers::default(),
                     quals: member.quals,
@@ -1503,9 +1501,7 @@ impl<'a> super::linearize::Linearizer<'a> {
             let Some(ResolvedDesignator {
                 offset,
                 typ: field_type,
-                bit_offset,
-                bit_width,
-                access_bytes,
+                bitfield,
                 unions,
                 quals,
             }) = resolved
@@ -1551,9 +1547,7 @@ impl<'a> super::linearize::Linearizer<'a> {
                 typ: field_type,
                 field_size,
                 kind,
-                bit_offset,
-                bit_width,
-                access_bytes,
+                bitfield,
                 member_index,
                 unions,
                 quals,
@@ -1842,7 +1836,7 @@ impl<'a> super::linearize::Linearizer<'a> {
                     // A bit-field is not addressable storage of its own, so a
                     // range inside its carrier is not a subobject.
                     let found = composite.members.iter().find(|member| {
-                        member.bit_width.is_none() && {
+                        !member.is_bitfield() && {
                             let member_start = base + member.offset.to_usize();
                             let member_end =
                                 member_start + self.types.byte_size(member.typ).to_usize();
@@ -1924,7 +1918,7 @@ impl<'a> super::linearize::Linearizer<'a> {
             .composite(typ)?
             .members
             .get(index)
-            .filter(|member| member.bit_width.is_none())?;
+            .filter(|member| !member.is_bitfield())?;
         let span = member.offset.to_usize()
             ..member.offset.to_usize() + self.types.byte_size(member.typ).to_usize();
         self.holds(base, &span, offset, size)
@@ -2017,7 +2011,7 @@ impl<'a> super::linearize::Linearizer<'a> {
                         .members
                         .iter()
                         .find(|member| {
-                            member.bit_width.is_none() && {
+                            !member.is_bitfield() && {
                                 let span = member.offset.to_usize()
                                     ..member.offset.to_usize()
                                         + self.types.byte_size(member.typ).to_usize();
@@ -2172,12 +2166,11 @@ impl<'a> super::linearize::Linearizer<'a> {
                 }
                 // Two *distinct* bit-fields are different objects even when
                 // they share a carrier byte, so both survive.
-                if earlier.bit_width.is_some()
-                    && later.bit_width.is_some()
-                    && (earlier.offset, earlier.bit_offset) != (later.offset, later.bit_offset)
-                {
-                    idx += 1;
-                    continue;
+                if let (Some(e_bf), Some(l_bf)) = (earlier.bitfield, later.bitfield) {
+                    if (earlier.offset, e_bf.bit_offset) != (later.offset, l_bf.bit_offset) {
+                        idx += 1;
+                        continue;
+                    }
                 }
                 // A bit-field never supersedes an initializer for an object
                 // containing it, however the two spans compare: it is narrower
@@ -2186,8 +2179,8 @@ impl<'a> super::linearize::Linearizer<'a> {
                 // it is folded into the carrier instead.
                 let inside = earlier_span.start <= later_span.start
                     && later_span.end <= earlier_span.end
-                    && earlier.bit_width.is_none();
-                if !(inside && later.bit_width.is_some())
+                    && earlier.bitfield.is_none();
+                if !(inside && later.bitfield.is_some())
                     && later_span.start <= earlier_span.start
                     && earlier_span.end <= later_span.end
                 {
@@ -2223,7 +2216,7 @@ impl<'a> super::linearize::Linearizer<'a> {
         let inner_offset = span.start - earlier.offset;
         let inner_size = span.end - span.start;
 
-        let place = if later.bit_width.is_some() {
+        let place = if later.bitfield.is_some() {
             self.classify_bitfield_carrier(earlier.typ, inner_offset, inner_size, unions)
         } else {
             self.classify_subobject(earlier.typ, inner_offset, inner_size, unions)
@@ -2288,7 +2281,7 @@ impl<'a> super::linearize::Linearizer<'a> {
         offset: usize,
     ) -> Option<Vec<(ByteSize, ByteSize, Initializer)>> {
         let union_start = earlier.offset + offset;
-        let (Some(bit_offset), Some(bit_width)) = (later.bit_offset, later.bit_width) else {
+        let Some(bf) = later.bitfield else {
             let inner = later.offset.checked_sub(union_start)?;
             return Some(vec![(
                 ByteSize::from_usize(inner),
@@ -2299,17 +2292,22 @@ impl<'a> super::linearize::Linearizer<'a> {
         let Initializer::Int(value) = later.init else {
             return None;
         };
-        bitfield_carrier_bytes(bit_offset, bit_width, value, self.bit_order(later.typ))
-            .into_iter()
-            .map(|(byte, bits, _)| {
-                let inner = (later.offset + byte).checked_sub(union_start)?;
-                Some((
-                    ByteSize::from_usize(inner),
-                    ByteSize::new(1),
-                    Initializer::Int(i128::from(bits)),
-                ))
-            })
-            .collect()
+        bitfield_carrier_bytes(
+            bf.bit_offset,
+            bf.bit_width,
+            value,
+            self.bit_order(later.typ),
+        )
+        .into_iter()
+        .map(|(byte, bits, _)| {
+            let inner = (later.offset + byte).checked_sub(union_start)?;
+            Some((
+                ByteSize::from_usize(inner),
+                ByteSize::new(1),
+                Initializer::Int(i128::from(bits)),
+            ))
+        })
+        .collect()
     }
 
     /// Replace the bits `later` names inside the carrier bytes the struct
@@ -2328,7 +2326,7 @@ impl<'a> super::linearize::Linearizer<'a> {
         size: usize,
         unions: UnionFold<'_>,
     ) -> bool {
-        let (Some(bit_offset), Some(bit_width)) = (later.bit_offset, later.bit_width) else {
+        let Some(bf) = later.bitfield else {
             return false;
         };
         let Initializer::Int(value) = later.init else {
@@ -2347,7 +2345,8 @@ impl<'a> super::linearize::Linearizer<'a> {
             return false;
         };
         let order = self.bit_order(later.typ);
-        for (byte, bits, mask) in bitfield_carrier_bytes(bit_offset, bit_width, value, order) {
+        for (byte, bits, mask) in bitfield_carrier_bytes(bf.bit_offset, bf.bit_width, value, order)
+        {
             if !replace_carrier_bits(fields, ByteSize::from_usize(base + byte), bits, mask) {
                 return false;
             }
@@ -2504,15 +2503,16 @@ impl<'a> super::linearize::Linearizer<'a> {
                             // A bit-field's value is placed bit by bit
                             // below, in the struct's order, converted to the
                             // field's own width.
-                            StructFieldVisitKind::Expr(expr) if visit.bit_width.is_some() => {
+                            StructFieldVisitKind::Expr(expr) if visit.bitfield.is_some() => {
+                                let bf = visit.bitfield.unwrap();
                                 let init = self
-                                    .fold_scalar_init(&expr, visit.typ, visit.bit_width)
+                                    .fold_scalar_init(&expr, visit.typ, Some(bf.bit_width))
                                     .unwrap_or_else(|| {
                                         self.ast_init_in_native_order(&expr, visit.typ)
                                     });
                                 if init.holds_address()
-                                    && (visit.bit_offset != Some(0)
-                                        || visit.bit_width != Some(self.target.pointer_width))
+                                    && (bf.bit_offset != 0
+                                        || bf.bit_width != self.target.pointer_width)
                                 {
                                     self.reject_initializer(&expr);
                                     Initializer::None
@@ -2531,8 +2531,7 @@ impl<'a> super::linearize::Linearizer<'a> {
                             field_size: visit.field_size,
                             typ: visit.typ,
                             init: field_init,
-                            bit_offset: visit.bit_offset,
-                            bit_width: visit.bit_width,
+                            bitfield: visit.bitfield,
                             held,
                             named: visit.unions,
                         });
@@ -2550,7 +2549,9 @@ impl<'a> super::linearize::Linearizer<'a> {
                     // initializers emit in address order however they were
                     // written -- the emitter fills the gaps between fields and
                     // so requires them sorted and non-overlapping.
-                    raw_fields.sort_by_key(|f| f.offset * 8 + f.bit_offset.unwrap_or(0) as usize);
+                    raw_fields.sort_by_key(|f| {
+                        f.offset * 8 + f.bitfield.map_or(0, |bf| bf.bit_offset) as usize
+                    });
 
                     // Merge bitfields byte by byte rather than one storage unit
                     // at a time. A unit is `sizeof(T)` wide and aligned, so it
@@ -2565,8 +2566,7 @@ impl<'a> super::linearize::Linearizer<'a> {
                     let mut init_fields: Vec<(ByteSize, ByteSize, Initializer)> = Vec::new();
 
                     for field in &raw_fields {
-                        let (Some(bit_off), Some(bit_width)) = (field.bit_offset, field.bit_width)
-                        else {
+                        let Some(bf) = field.bitfield else {
                             init_fields.push((
                                 ByteSize::from_usize(field.offset),
                                 ByteSize::from_usize(field.field_size),
@@ -2574,6 +2574,7 @@ impl<'a> super::linearize::Linearizer<'a> {
                             ));
                             continue;
                         };
+                        let (bit_off, bit_width) = (bf.bit_offset, bf.bit_width);
                         // A byte-aligned pointer-width bit-field initialized
                         // with a link-time address emits directly as a
                         // relocation field (matching GCC).
@@ -2635,9 +2636,7 @@ impl<'a> super::linearize::Linearizer<'a> {
     ) -> Option<ResolvedDesignator> {
         let mut offset = base_offset;
         let mut typ = base_type;
-        let mut bit_offset = None;
-        let mut bit_width = None;
-        let mut access_bytes = None;
+        let mut bitfield = None;
         let mut unions = UnionMembers::default();
         // Qualifiers picked up below `base_type`: `.m.x` inside a `volatile`
         // member `m` reaches a volatile `x`.
@@ -2665,15 +2664,14 @@ impl<'a> super::linearize::Linearizer<'a> {
                     quals |= member.quals;
                     offset += member.offset.to_usize();
                     typ = member.typ;
-                    if idx + 1 == designators.len() {
-                        bit_offset = member.bit_offset;
-                        bit_width = member.bit_width;
-                        access_bytes = member.access_bytes;
+                    bitfield = if idx + 1 == designators.len() {
+                        member.bitfield.map(|bf| crate::types::Bitfield {
+                            offset: ByteSize::from_usize(offset),
+                            ..bf
+                        })
                     } else {
-                        bit_offset = None;
-                        bit_width = None;
-                        access_bytes = None;
-                    }
+                        None
+                    };
                 }
                 // An anonymous member, named by its place in the member list
                 // because it has no name (see `Designator::Member`).
@@ -2692,9 +2690,7 @@ impl<'a> super::linearize::Linearizer<'a> {
                     }
                     offset += member.offset.to_usize();
                     typ = member.typ;
-                    bit_offset = None;
-                    bit_width = None;
-                    access_bytes = None;
+                    bitfield = None;
                 }
                 // A range inside a *chain* -- `.m[0 ... 3] = v` -- names many
                 // offsets, and this resolves to one. Refused rather than
@@ -2718,9 +2714,7 @@ impl<'a> super::linearize::Linearizer<'a> {
                     let elem_size = self.types.byte_size(elem_type).to_usize();
                     offset = offset.checked_add((*index as usize).checked_mul(elem_size)?)?;
                     typ = elem_type;
-                    bit_offset = None;
-                    bit_width = None;
-                    access_bytes = None;
+                    bitfield = None;
                 }
             }
         }
@@ -2728,9 +2722,7 @@ impl<'a> super::linearize::Linearizer<'a> {
         Some(ResolvedDesignator {
             offset,
             typ,
-            bit_offset,
-            bit_width,
-            access_bytes,
+            bitfield,
             unions,
             quals: quals & Type::MEMBER_QUALIFIERS,
         })
@@ -2783,9 +2775,7 @@ impl<'a> super::linearize::Linearizer<'a> {
                 MemberInfo {
                     offset: member.offset,
                     typ: member.typ,
-                    bit_offset: member.bit_offset,
-                    bit_width: member.bit_width,
-                    access_bytes: member.access_bytes,
+                    bitfield: member.bitfield(),
                     quals: TypeModifiers::empty(),
                 },
                 index,
@@ -2801,9 +2791,7 @@ impl<'a> super::linearize::Linearizer<'a> {
                     MemberInfo {
                         offset: member.offset,
                         typ: member.typ,
-                        bit_offset: member.bit_offset,
-                        bit_width: member.bit_width,
-                        access_bytes: member.access_bytes,
+                        bitfield: member.bitfield(),
                         quals: TypeModifiers::empty(),
                     },
                     index,
@@ -2879,12 +2867,14 @@ impl<'a> super::linearize::Linearizer<'a> {
                 let quals = c.levels.iter().fold(TypeModifiers::empty(), |q, l| {
                     q | (self.types.qualifiers(l.anon_type) & Type::MEMBER_QUALIFIERS)
                 });
+                let offset = ByteSize::from_usize(base_offset + inner.offset.to_usize());
+                let bitfield = inner
+                    .bitfield()
+                    .map(|bf| crate::types::Bitfield { offset, ..bf });
                 return Some(MemberInfo {
-                    offset: ByteSize::from_usize(base_offset + inner.offset.to_usize()),
+                    offset,
                     typ: inner.typ,
-                    bit_offset: inner.bit_offset,
-                    bit_width: inner.bit_width,
-                    access_bytes: inner.access_bytes,
+                    bitfield,
                     quals,
                 });
             }
@@ -3637,9 +3627,7 @@ mod tests {
             name,
             typ,
             offset: ByteSize::from_usize(offset),
-            bit_offset: None,
-            bit_width: None,
-            access_bytes: None,
+            bitfield: None,
             align: crate::types::MemberAlign::NATURAL,
         }
     }
@@ -3656,9 +3644,9 @@ mod tests {
             name,
             typ,
             offset: ByteSize::ZERO,
-            bit_offset: Some(bit_offset),
-            bit_width: Some(width),
-            access_bytes: Some(4),
+            bitfield: Some(crate::types::BitfieldPlacement::placed(
+                bit_offset, width, 4,
+            )),
             align: crate::types::MemberAlign::NATURAL,
         }
     }
@@ -3798,8 +3786,7 @@ mod tests {
             field_size: size,
             typ,
             init,
-            bit_offset: None,
-            bit_width: None,
+            bitfield: None,
             held: UnionMembers::default(),
             named: UnionMembers::default(),
         }
@@ -3815,8 +3802,12 @@ mod tests {
         value: i128,
     ) -> RawFieldInit {
         RawFieldInit {
-            bit_offset: Some(bit_offset),
-            bit_width: Some(width),
+            bitfield: Some(crate::types::Bitfield {
+                offset: ByteSize::from_usize(offset),
+                bit_offset,
+                bit_width: width,
+                access_bytes: 4,
+            }),
             ..raw(offset, typ, 4, Initializer::Int(value))
         }
     }

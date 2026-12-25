@@ -214,20 +214,16 @@ impl FpSize {
         }
     }
 
-    /// The one floating-point store that writes exactly `bytes` bytes, if
-    /// there is one.
+    /// The one x86-64 SSE floating-point move that accesses exactly `bytes`
+    /// bytes, if there is one.
     ///
-    /// The widths a store has are 2, 4, 8 and 16; a composite eightbyte of
-    /// SSE class can be any of them, and -- once a member is packed -- 3, 5, 6
-    /// or 7 as well, for which the answer is `None` and the caller has to move
-    /// the bytes some other way. One byte is `None` too: there is no SSE store
-    /// of a single byte.
-    ///
-    /// Rounding up instead is what wrote four bytes past the twelve-byte
-    /// `struct { float x, y, z; }` whose second eightbyte holds only its `z`.
+    /// On x86-64, exact-width SSE memory moves exist only for 4 (`movss`),
+    /// 8 (`movsd`), and 16 (`movups`) bytes: `FpSize::Half` lowers to 4-byte
+    /// `movss`, so 2 bytes must also go through the general-register byte
+    /// chunking path (`movzwq`/`movw`) to avoid a 2-byte over-read/over-write
+    /// on 10-byte `_Float16` aggregates.
     pub fn exact_sse_store(bytes: ByteSize) -> Option<FpSize> {
         match bytes.get() {
-            2 => Some(FpSize::Half),
             4 => Some(FpSize::Single),
             8 => Some(FpSize::Double),
             16 => Some(FpSize::Quad),
@@ -2090,14 +2086,14 @@ mod tests {
     #[test]
     fn test_exact_sse_store_refuses_a_width_it_cannot_write() {
         let store = |bytes| FpSize::exact_sse_store(ByteSize::new(bytes));
-        assert_eq!(store(2), Some(FpSize::Half));
         assert_eq!(store(4), Some(FpSize::Single));
         assert_eq!(store(8), Some(FpSize::Double));
         assert_eq!(store(16), Some(FpSize::Quad));
-        // `for_sse_aggregate` answers every one of these with a *wider* store,
-        // which is what wrote past the object; here they have no answer and
-        // the caller moves the bytes through a general register instead.
-        for ragged in [0, 1, 3, 5, 6, 7, 9, 12, 15, 17] {
+        // `for_sse_aggregate` answers every one of these (including 2 bytes,
+        // where x86-64 `FpSize::Half` emits a 4-byte `movss`) with a *wider*
+        // access; here they have no exact SSE move and the caller moves the
+        // exact bytes through a general register instead.
+        for ragged in [0, 1, 2, 3, 5, 6, 7, 9, 12, 15, 17] {
             assert_eq!(store(ragged), None, "{ragged} bytes is not one SSE store");
         }
     }

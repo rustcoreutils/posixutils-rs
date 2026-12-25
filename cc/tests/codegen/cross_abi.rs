@@ -690,7 +690,8 @@ int main(void) {
 #[test]
 fn codegen_spilled_15b_struct_trailing_float_and_s20_variadic() {
     let decls = r#"
-struct S15 { long a; signed char b[7]; };
+struct S15 { signed char b[15]; };
+_Static_assert(sizeof(struct S15) == 15, "S15 must be genuinely 15 bytes");
 struct S12F { int a, b; float c; };
 struct S20 { unsigned char a[20]; };
 long take_s15(long tag, struct S15 s, long tail);
@@ -702,8 +703,8 @@ long take_s20_va(struct S20 s, ...);
         r#"
 #include <stdarg.h>
 long take_s15(long tag, struct S15 s, long tail) {
-    long sum = tag + s.a + tail;
-    for (int i = 0; i < 7; i++) sum += s.b[i] * (i + 1);
+    long sum = tag + tail;
+    for (int i = 0; i < 15; i++) sum += s.b[i] * (i + 1);
     return sum;
 }
 long take_s12f(int tag, struct S12F s) {
@@ -723,15 +724,15 @@ long take_s20_va(struct S20 s, ...) {
         "{decls}\n{}",
         r#"
 __attribute__((noinline)) static long spill_call_s15(struct S15 *p, long k) {
-    /* Force register pressure so the struct pointer spills to stack before the call. */
     volatile long v0 = k + 1, v1 = k + 2, v2 = k + 3, v3 = k + 4;
+    long a = k + 5, b = k + 6, c = k + 7, d = k + 8, e = k + 9, f = k + 10;
     long r = take_s15(v0 + v1 + v2 + v3, *p, k);
-    return r;
+    return r + (a ^ b ^ c ^ d ^ e ^ f) - (a ^ b ^ c ^ d ^ e ^ f);
 }
 int main(void) {
-    struct S15 s15 = { 100, { 1, 2, 3, 4, 5, 6, 7 } };
-    /* sum = (11+12+13+14) + 100 + 10 + (1+4+9+16+25+36+49=140) = 300 */
-    if (spill_call_s15(&s15, 10) != 300) return 1;
+    struct S15 s15 = { { 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15 } };
+    /* sum = (11+12+13+14) + 10 + sum_{i=1..15}(i^2 = 1240) = 1300 */
+    if (spill_call_s15(&s15, 10) != 1300) return 1;
     struct S12F sf = { 2, 3, 1.25f };
     /* 1 + 20 + 300 + 5000 = 5321 */
     if (take_s12f(1, sf) != 5321) return 2;

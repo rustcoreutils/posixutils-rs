@@ -14,7 +14,7 @@ use super::lir::{GpOperand, MemAddr, ShiftCount, X86Inst, XmmOperand};
 use super::regalloc::{Loc, Reg, XmmReg};
 use crate::abi::{ArgClass, RegClass};
 use crate::arch::eh::CallArgsArea;
-use crate::arch::lir::{complex_fp_info, FpSize, OperandSize, Symbol};
+use crate::arch::lir::{complex_fp_info, FpFormat, OperandSize, Symbol};
 use crate::ir::{Instruction, PseudoId};
 use crate::types::{TypeKind, TypeTable};
 use crate::units::{Bits, ByteSize};
@@ -549,7 +549,7 @@ impl X86_64CodeGen {
                     let bytes = ByteSize::new(u64::from(piece.bytes));
                     match piece.reg {
                         ArgReg::Fp(r) => {
-                            if let Some(fmt) = FpSize::exact_sse_store(bytes) {
+                            if let Some(fmt) = FpFormat::exact_sse_store(bytes) {
                                 self.push_lir(X86Inst::MovFp {
                                     size: fmt,
                                     src: XmmOperand::Mem(MemAddr::BaseOffset { base, offset: off }),
@@ -631,7 +631,7 @@ impl X86_64CodeGen {
                         let fmt = if is_scalar_fp {
                             self.fp_format(arg_type, arg_size, types)
                         } else {
-                            FpSize::for_sse_aggregate(arg_size)
+                            FpFormat::for_sse_aggregate(arg_size)
                         };
                         self.emit_fp_move(arg, dst, fmt);
                     }
@@ -662,7 +662,7 @@ impl X86_64CodeGen {
         let (fp_size, imag_offset) = complex_fp_info(types, &self.base.target, complex_ty);
 
         let packed = types.value_bits(complex_ty) <= Bits::new(64);
-        let load_size = if packed { FpSize::Double } else { fp_size };
+        let load_size = if packed { FpFormat::Binary64 } else { fp_size };
 
         match arg_loc {
             Loc::Stack(offset) => {
@@ -850,7 +850,7 @@ impl X86_64CodeGen {
                     && insn.typ.is_some_and(|t| types.kind(t) == TypeKind::Int128)
                 {
                     self.push_lir(X86Inst::MovFp {
-                        size: FpSize::Quad,
+                        size: FpFormat::Binary128,
                         src: XmmOperand::Reg(XmmReg::Xmm0),
                         dst: XmmOperand::Mem(self.int128_lo_mem_loc(&dst_loc)),
                     });
@@ -865,7 +865,7 @@ impl X86_64CodeGen {
                     let fmt = if insn.typ.is_some_and(|t| {
                         matches!(types.kind(t), TypeKind::Struct | TypeKind::Union)
                     }) {
-                        FpSize::for_sse_aggregate(*size_bits)
+                        FpFormat::for_sse_aggregate(*size_bits)
                     } else {
                         ret_fmt
                     };
@@ -913,7 +913,7 @@ impl X86_64CodeGen {
                 self.emit_fp_move_from_xmm(
                     XmmReg::Xmm0,
                     &dst_loc,
-                    FpSize::from_bits(Bits::new(size_bits), &self.base.target),
+                    FpFormat::from_bits(Bits::new(size_bits), &self.base.target),
                 );
             }
             ArgClass::Extend { .. } => {
@@ -1008,14 +1008,14 @@ impl X86_64CodeGen {
 
         // float _Complex: packed in XMM0 (8 bytes total)
         // double _Complex: XMM0 (real) + XMM1 (imag)
-        let is_float_complex = fp_size == FpSize::Single;
+        let is_float_complex = fp_size == FpFormat::Binary32;
 
         match dst_loc {
             Loc::Stack(offset) => {
                 if is_float_complex {
                     // Store entire 64-bit value from XMM0 (packed real + imag)
                     self.push_lir(X86Inst::MovFp {
-                        size: FpSize::Double, // 64-bit movq
+                        size: FpFormat::Binary64, // 64-bit movq
                         src: XmmOperand::Reg(XmmReg::Xmm0),
                         dst: XmmOperand::Mem(self.stack_mem(*offset)),
                     });
@@ -1037,7 +1037,7 @@ impl X86_64CodeGen {
                 if is_float_complex {
                     // Store entire 64-bit value from XMM0 (packed real + imag)
                     self.push_lir(X86Inst::MovFp {
-                        size: FpSize::Double, // 64-bit movq
+                        size: FpFormat::Binary64, // 64-bit movq
                         src: XmmOperand::Reg(XmmReg::Xmm0),
                         dst: XmmOperand::Mem(MemAddr::BaseOffset {
                             base: *r,
@@ -1086,7 +1086,7 @@ impl X86_64CodeGen {
                                 XmmReg::Xmm1
                             };
                             self.push_lir(X86Inst::MovFp {
-                                size: FpSize::Double,
+                                size: FpFormat::Binary64,
                                 src: XmmOperand::Reg(xmm),
                                 dst: XmmOperand::Mem(self.stack_field(*offset, mem_offset)),
                             });
@@ -1118,7 +1118,7 @@ impl X86_64CodeGen {
                                 XmmReg::Xmm1
                             };
                             self.push_lir(X86Inst::MovFp {
-                                size: FpSize::Double,
+                                size: FpFormat::Binary64,
                                 src: XmmOperand::Reg(xmm),
                                 dst: XmmOperand::Mem(MemAddr::BaseOffset {
                                     base: *r,
@@ -1152,19 +1152,19 @@ impl X86_64CodeGen {
         match dst_loc {
             Loc::Stack(offset) => {
                 self.push_lir(X86Inst::MovFp {
-                    size: FpSize::Double,
+                    size: FpFormat::Binary64,
                     src: XmmOperand::Reg(XmmReg::Xmm0),
                     dst: XmmOperand::Mem(self.stack_mem(*offset)),
                 });
                 self.push_lir(X86Inst::MovFp {
-                    size: FpSize::Double,
+                    size: FpFormat::Binary64,
                     src: XmmOperand::Reg(XmmReg::Xmm1),
                     dst: XmmOperand::Mem(self.stack_field(*offset, 8)),
                 });
             }
             Loc::Reg(r) => {
                 self.push_lir(X86Inst::MovFp {
-                    size: FpSize::Double,
+                    size: FpFormat::Binary64,
                     src: XmmOperand::Reg(XmmReg::Xmm0),
                     dst: XmmOperand::Mem(MemAddr::BaseOffset {
                         base: *r,
@@ -1172,7 +1172,7 @@ impl X86_64CodeGen {
                     }),
                 });
                 self.push_lir(X86Inst::MovFp {
-                    size: FpSize::Double,
+                    size: FpFormat::Binary64,
                     src: XmmOperand::Reg(XmmReg::Xmm1),
                     dst: XmmOperand::Mem(MemAddr::BaseOffset {
                         base: *r,

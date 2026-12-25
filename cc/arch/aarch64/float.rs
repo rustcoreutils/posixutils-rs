@@ -12,7 +12,7 @@
 use super::codegen::Aarch64CodeGen;
 use super::lir::{Aarch64Inst, GpOperand, MemAddr};
 use super::regalloc::{Loc, Reg, VReg};
-use crate::arch::lir::{CondCode, FpSize, OperandSize, Symbol};
+use crate::arch::lir::{CondCode, FpFormat, OperandSize, Symbol};
 use crate::float::{IntegerRounding, IntegralRounding};
 use crate::ir::{FloatCmp, Instruction, Opcode, PseudoId};
 use crate::types::{TypeId, TypeKind, TypeTable};
@@ -30,22 +30,22 @@ impl Aarch64CodeGen {
         typ: Option<TypeId>,
         size: Bits,
         types: &TypeTable,
-    ) -> FpSize {
+    ) -> FpFormat {
         typ.map(|t| match types.kind(t) {
-            TypeKind::Float16 => FpSize::Half,
-            TypeKind::Float => FpSize::Single,
-            TypeKind::Double => FpSize::Double,
+            TypeKind::Float16 => FpFormat::Binary16,
+            TypeKind::Float => FpFormat::Binary32,
+            TypeKind::Double => FpFormat::Binary64,
             TypeKind::LongDouble => {
                 if types.value_bits(t) > Bits::new(64) {
-                    FpSize::Quad
+                    FpFormat::Binary128
                 } else {
-                    FpSize::Double
+                    FpFormat::Binary64
                 }
             }
-            TypeKind::Float128 => FpSize::Quad,
-            _ => FpSize::from_bits(size.max(Bits::new(32)), &self.base.target),
+            TypeKind::Float128 => FpFormat::Binary128,
+            _ => FpFormat::from_bits(size.max(Bits::new(32)), &self.base.target),
         })
-        .unwrap_or_else(|| FpSize::from_bits(size.max(Bits::new(32)), &self.base.target))
+        .unwrap_or_else(|| FpFormat::from_bits(size.max(Bits::new(32)), &self.base.target))
     }
 
     /// Get size in bits from type, with fallback to provided size.
@@ -112,10 +112,10 @@ impl Aarch64CodeGen {
             Loc::Global(name) => {
                 let (scratch0, _, _) = Reg::scratch_regs();
                 let bytes = match fp_size {
-                    FpSize::Half => 2,
-                    FpSize::Single => 4,
-                    FpSize::Double => 8,
-                    FpSize::Quad | FpSize::Extended => 16,
+                    FpFormat::Binary16 => 2,
+                    FpFormat::Binary32 => 4,
+                    FpFormat::Binary64 => 8,
+                    FpFormat::Binary128 | FpFormat::X87Extended => 16,
                 };
                 if insn.offset == 0
                     && !self.is_elf_tls(&name)
@@ -180,10 +180,10 @@ impl Aarch64CodeGen {
     /// binary128 does not fit a general register, so it is built in halves:
     /// `fmov d` writes the low 64 bits and clears the rest, and the high half,
     /// when it is not zero, is inserted into lane 1.
-    pub(super) fn emit_fp_bits(&mut self, lo: u64, hi: u64, fp_size: FpSize, dst: VReg) {
+    pub(super) fn emit_fp_bits(&mut self, lo: u64, hi: u64, fp_size: FpFormat, dst: VReg) {
         let (scratch0, scratch1, _) = Reg::scratch_regs();
         self.emit_mov_imm(scratch0, lo as i64, Bits::new(64));
-        if fp_size != FpSize::Quad {
+        if fp_size != FpFormat::Binary128 {
             self.push_lir(Aarch64Inst::FmovFromGp {
                 size: fp_size,
                 src: scratch0,
@@ -192,7 +192,7 @@ impl Aarch64CodeGen {
             return;
         }
         self.push_lir(Aarch64Inst::FmovFromGp {
-            size: FpSize::Double,
+            size: FpFormat::Binary64,
             src: scratch0,
             dst,
         });
@@ -241,10 +241,10 @@ impl Aarch64CodeGen {
                 // The constant's own width, unless the value is headed for a
                 // binary128 register, which takes it at that precision.
                 let const_size = match (fp_size, imm_size.get()) {
-                    (FpSize::Quad, _) => FpSize::Quad,
-                    (_, 16) => FpSize::Half,
-                    (_, 32) => FpSize::Single,
-                    _ => FpSize::Double,
+                    (FpFormat::Binary128, _) => FpFormat::Binary128,
+                    (_, 16) => FpFormat::Binary16,
+                    (_, 32) => FpFormat::Binary32,
+                    _ => FpFormat::Binary64,
                 };
                 let (lo, hi) = fp_const_bits(f, const_size);
                 self.emit_fp_bits(lo, hi, fp_size, dst);
@@ -269,7 +269,7 @@ impl Aarch64CodeGen {
                 // cannot be shuttled through one the way the narrower sizes
                 // are. Materialize the symbol's address and load the Q
                 // register straight from it.
-                if fp_size == FpSize::Quad {
+                if fp_size == FpFormat::Binary128 {
                     let (scratch0, _, _) = Reg::scratch_regs();
                     self.emit_load_addr(&name, scratch0);
                     self.push_lir(Aarch64Inst::LdrFp {
@@ -285,11 +285,11 @@ impl Aarch64CodeGen {
                 // Load from global - use size matching FP precision
                 let (scratch0, _, _) = Reg::scratch_regs();
                 let load_size = match fp_size {
-                    FpSize::Half => OperandSize::B16,
-                    FpSize::Single => OperandSize::B32,
-                    FpSize::Double => OperandSize::B64,
-                    FpSize::Quad => unreachable!("handled above"),
-                    FpSize::Extended => unreachable!("x87 extended not available on AArch64"),
+                    FpFormat::Binary16 => OperandSize::B16,
+                    FpFormat::Binary32 => OperandSize::B32,
+                    FpFormat::Binary64 => OperandSize::B64,
+                    FpFormat::Binary128 => unreachable!("handled above"),
+                    FpFormat::X87Extended => unreachable!("x87 extended not available on AArch64"),
                 };
                 self.emit_load_global(&name, scratch0, load_size);
                 self.push_lir(Aarch64Inst::FmovFromGp {
@@ -438,7 +438,7 @@ impl Aarch64CodeGen {
     /// bit 63 of lane 1, cleared through a general register.
     pub(super) fn emit_fp_abs(&mut self, insn: &Instruction, types: &TypeTable) {
         self.emit_fp_unop(insn, types, |cg, size, src, dst| {
-            if size != FpSize::Quad {
+            if size != FpFormat::Binary128 {
                 cg.push_lir(Aarch64Inst::Fabs { size, src, dst });
                 return;
             }
@@ -468,7 +468,7 @@ impl Aarch64CodeGen {
     /// `arch::mapping::call_library_fallbacks`).
     pub(super) fn emit_fp_sqrt(&mut self, insn: &Instruction, types: &TypeTable) {
         self.emit_fp_unop(insn, types, |cg, size, src, dst| {
-            debug_assert!(size != FpSize::Quad, "binary128 sqrt is a call");
+            debug_assert!(size != FpFormat::Binary128, "binary128 sqrt is a call");
             cg.push_lir(Aarch64Inst::Fsqrt { size, src, dst });
         });
     }
@@ -483,7 +483,7 @@ impl Aarch64CodeGen {
         };
         let size = Self::size_from_type(insn.typ, insn.size, types);
         let fp_size = self.fp_size_from_type(insn.typ, insn.size, types);
-        debug_assert!(fp_size != FpSize::Quad, "a binary128 fma is a call");
+        debug_assert!(fp_size != FpFormat::Binary128, "a binary128 fma is a call");
         let dst_loc = self.get_location(target);
         let work_reg = match &dst_loc {
             Loc::VReg(v) => *v,
@@ -514,7 +514,10 @@ impl Aarch64CodeGen {
         types: &TypeTable,
     ) {
         self.emit_fp_unop(insn, types, |cg, size, src, dst| {
-            debug_assert!(size != FpSize::Quad, "a binary128 rounding is a call");
+            debug_assert!(
+                size != FpFormat::Binary128,
+                "a binary128 rounding is a call"
+            );
             cg.push_lir(Aarch64Inst::Frint {
                 how,
                 size,
@@ -527,13 +530,13 @@ impl Aarch64CodeGen {
     /// The bits of the value in `src` that hold its sign, into `dst`: the
     /// whole of a `float` or `double`, or the high lane of a binary128. The
     /// sign is the top bit of the returned width.
-    fn emit_fp_sign_half_to_gp(&mut self, size: FpSize, src: VReg, dst: Reg) -> OperandSize {
-        if size == FpSize::Quad {
+    fn emit_fp_sign_half_to_gp(&mut self, size: FpFormat, src: VReg, dst: Reg) -> OperandSize {
+        if size == FpFormat::Binary128 {
             self.push_lir(Aarch64Inst::UmovVecDToGp { lane: 1, src, dst });
             return OperandSize::B64;
         }
         self.push_lir(Aarch64Inst::FmovToGp { size, src, dst });
-        if size == FpSize::Single {
+        if size == FpFormat::Binary32 {
             OperandSize::B32
         } else {
             OperandSize::B64
@@ -612,7 +615,7 @@ impl Aarch64CodeGen {
             src2: GpOperand::Reg(sign),
             dst: magnitude,
         });
-        if fp_size == FpSize::Quad {
+        if fp_size == FpFormat::Binary128 {
             self.push_lir(Aarch64Inst::FmovReg {
                 size: fp_size,
                 src: VReg::V17,
@@ -642,7 +645,7 @@ impl Aarch64CodeGen {
         &mut self,
         insn: &Instruction,
         types: &TypeTable,
-        emit: impl FnOnce(&mut Self, FpSize, VReg, VReg),
+        emit: impl FnOnce(&mut Self, FpFormat, VReg, VReg),
     ) {
         let size = Self::size_from_type(insn.typ, insn.size, types);
         let fp_size = self.fp_size_from_type(insn.typ, insn.size, types);
@@ -1048,11 +1051,11 @@ impl Aarch64CodeGen {
 
 /// The bit pattern of the floating constant `f` at `size`, as `(lo, hi)`;
 /// `hi` is zero for everything narrower than binary128.
-pub(super) fn fp_const_bits(f: crate::float::FloatVal, size: FpSize) -> (u64, u64) {
+pub(super) fn fp_const_bits(f: crate::float::FloatVal, size: FpFormat) -> (u64, u64) {
     match size {
-        FpSize::Half => (f.to_bits_at_width(Bits::new(16)) as u64, 0),
-        FpSize::Single => (f.to_bits_at_width(Bits::new(32)) as u64, 0),
-        FpSize::Quad => f.to_f128_bits(),
-        FpSize::Double | FpSize::Extended => (f.to_bits_at_width(Bits::new(64)) as u64, 0),
+        FpFormat::Binary16 => (f.to_bits_at_width(Bits::new(16)) as u64, 0),
+        FpFormat::Binary32 => (f.to_bits_at_width(Bits::new(32)) as u64, 0),
+        FpFormat::Binary128 => f.to_f128_bits(),
+        FpFormat::Binary64 | FpFormat::X87Extended => (f.to_bits_at_width(Bits::new(64)) as u64, 0),
     }
 }

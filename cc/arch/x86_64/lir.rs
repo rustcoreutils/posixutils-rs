@@ -14,7 +14,7 @@
 //
 
 use super::regalloc::{Reg, XmmReg};
-use crate::arch::lir::{CondCode, Directive, EmitAsm, FpSize, Label, OperandSize, Symbol};
+use crate::arch::lir::{CondCode, Directive, EmitAsm, FpFormat, Label, OperandSize, Symbol};
 use crate::ir::NanCompare;
 use crate::machine::{CodeModel, SegReg, Thunk};
 use crate::target::{Os, Target};
@@ -919,7 +919,7 @@ pub enum X86Inst {
     // ========================================================================
     /// MOVSS/MOVSD - Move scalar floating-point
     MovFp {
-        size: FpSize,
+        size: FpFormat,
         src: XmmOperand,
         dst: XmmOperand,
     },
@@ -940,35 +940,35 @@ pub enum X86Inst {
 
     /// ADDSS/ADDSD - Add scalar floating-point
     AddFp {
-        size: FpSize,
+        size: FpFormat,
         src: XmmOperand,
         dst: XmmReg,
     },
 
     /// SUBSS/SUBSD - Subtract scalar floating-point
     SubFp {
-        size: FpSize,
+        size: FpFormat,
         src: XmmOperand,
         dst: XmmReg,
     },
 
     /// MULSS/MULSD - Multiply scalar floating-point
     MulFp {
-        size: FpSize,
+        size: FpFormat,
         src: XmmOperand,
         dst: XmmReg,
     },
 
     /// DIVSS/DIVSD - Divide scalar floating-point
     DivFp {
-        size: FpSize,
+        size: FpFormat,
         src: XmmOperand,
         dst: XmmReg,
     },
 
     /// SQRTSS/SQRTSD - Square root of scalar floating-point
     SqrtFp {
-        size: FpSize,
+        size: FpFormat,
         src: XmmOperand,
         dst: XmmReg,
     },
@@ -976,7 +976,7 @@ pub enum X86Inst {
     /// SSE4.1's `rounds{s,d} $imm, src, dst`: `src` rounded to an integer
     /// as `imm` says, into `dst`.
     RoundFp {
-        size: FpSize,
+        size: FpFormat,
         imm: u8,
         src: XmmOperand,
         dst: XmmReg,
@@ -985,7 +985,7 @@ pub enum X86Inst {
     /// FMA's `vfmadd213s{s,d} addend, mul, dst`: `dst = mul * dst + addend`,
     /// rounded once.
     FmaAddend {
-        size: FpSize,
+        size: FpFormat,
         addend: XmmOperand,
         mul: XmmReg,
         dst: XmmReg,
@@ -994,7 +994,7 @@ pub enum X86Inst {
     /// FMA's `vfmadd231s{s,d} mul, acc_mul, acc`:
     /// `acc = acc_mul * mul + acc`, rounded once.
     FmaAccumulate {
-        size: FpSize,
+        size: FpFormat,
         mul: XmmOperand,
         acc_mul: XmmReg,
         acc: XmmReg,
@@ -1003,7 +1003,7 @@ pub enum X86Inst {
     /// FMA4's `vfmadds{s,d} add, mul, a, dst`: `dst = a * mul + add`,
     /// rounded once. At most one of `add` and `mul` is in memory.
     Fma4 {
-        size: FpSize,
+        size: FpFormat,
         add: XmmOperand,
         mul: XmmOperand,
         a: XmmReg,
@@ -1012,14 +1012,14 @@ pub enum X86Inst {
 
     /// XORPS/XORPD - XOR packed floating-point (used for zeroing/negation)
     XorFp {
-        size: FpSize,
+        size: FpFormat,
         src: XmmReg,
         dst: XmmReg,
     },
 
     /// ANDPS/ANDPD - AND packed floating-point (used for absolute value)
     AndFp {
-        size: FpSize,
+        size: FpFormat,
         src: XmmReg,
         dst: XmmReg,
     },
@@ -1029,7 +1029,7 @@ pub enum X86Inst {
     /// the same either way.
     ComiFp {
         nan: NanCompare,
-        size: FpSize,
+        size: FpFormat,
         src: XmmOperand,
         dst: XmmReg,
     },
@@ -1037,7 +1037,7 @@ pub enum X86Inst {
     /// CVTSI2SS/CVTSI2SD - Convert integer to scalar floating-point
     CvtIntToFp {
         int_size: OperandSize,
-        fp_size: FpSize,
+        fp_size: FpFormat,
         src: GpOperand,
         dst: XmmReg,
     },
@@ -1047,7 +1047,7 @@ pub enum X86Inst {
     /// rounding direction (MXCSR's)
     CvtFpToInt {
         truncate: bool,
-        fp_size: FpSize,
+        fp_size: FpFormat,
         int_size: OperandSize,
         src: XmmOperand,
         dst: Reg,
@@ -1055,8 +1055,8 @@ pub enum X86Inst {
 
     /// CVTSS2SD/CVTSD2SS - Convert between FP sizes
     CvtFpFp {
-        src_size: FpSize,
-        dst_size: FpSize,
+        src_size: FpFormat,
+        dst_size: FpFormat,
         src: XmmReg,
         dst: XmmReg,
     },
@@ -2199,7 +2199,7 @@ impl X86Inst {
     /// `op{suffix} src, xmm_dst` -- a two-operand SSE instruction.
     fn emit_fp_alu(
         op: &str,
-        size: &FpSize,
+        size: &FpFormat,
         src: &XmmOperand,
         dst: &XmmReg,
         target: &Target,
@@ -2276,7 +2276,7 @@ impl X86Inst {
 
     // Floating-Point
     fn emit_mov_fp(
-        size: &FpSize,
+        size: &FpFormat,
         src: &XmmOperand,
         dst: &XmmOperand,
         target: &Target,
@@ -2287,7 +2287,7 @@ impl X86Inst {
         // `movsq`. `movaps` between registers; `movups` whenever
         // memory is involved, because a 16-byte stack slot is not
         // guaranteed to be 16-byte aligned.
-        if *size == FpSize::Quad {
+        if *size == FpFormat::Binary128 {
             let both_regs = matches!((src, dst), (XmmOperand::Reg(_), XmmOperand::Reg(_)));
             let op = if both_regs { "movaps" } else { "movups" };
             let _ = writeln!(
@@ -2310,7 +2310,7 @@ impl X86Inst {
 
     fn emit_cvt_int_to_fp(
         int_size: &OperandSize,
-        fp_size: &FpSize,
+        fp_size: &FpFormat,
         src: &GpOperand,
         dst: &XmmReg,
         target: &Target,
@@ -2329,7 +2329,7 @@ impl X86Inst {
 
     fn emit_cvt_fp_to_int(
         truncate: bool,
-        fp_size: &FpSize,
+        fp_size: &FpFormat,
         int_size: &OperandSize,
         src: &XmmOperand,
         dst: &Reg,
@@ -2665,7 +2665,7 @@ mod tests {
 
         let mut out = String::new();
         let inst = X86Inst::AddFp {
-            size: FpSize::Double,
+            size: FpFormat::Binary64,
             src: XmmOperand::Reg(XmmReg::Xmm1),
             dst: XmmReg::Xmm0,
         };
@@ -2674,7 +2674,7 @@ mod tests {
 
         let mut out = String::new();
         let inst = X86Inst::AddFp {
-            size: FpSize::Single,
+            size: FpFormat::Binary32,
             src: XmmOperand::Reg(XmmReg::Xmm1),
             dst: XmmReg::Xmm0,
         };

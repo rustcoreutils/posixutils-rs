@@ -15,7 +15,7 @@ use super::frame::UNROLL_LIMIT_BYTES;
 use super::lir::{Aarch64Inst, GpOperand, Hint, MemAddr};
 use super::regalloc::{Loc, Reg, VReg};
 use crate::arch::codegen::BswapSize;
-use crate::arch::lir::{CallTarget, CondCode, Directive, FpSize, OperandSize, Symbol};
+use crate::arch::lir::{CallTarget, CondCode, Directive, FpFormat, OperandSize, Symbol};
 use crate::ir::Instruction;
 use crate::types::TypeTable;
 use crate::units::{Align, Bits, ByteSize};
@@ -868,7 +868,7 @@ impl Aarch64CodeGen {
         let (_, scratch1, _) = Reg::scratch_regs();
 
         if is_fp {
-            let fp_size = FpSize::from_bits(type_bits, &self.base.target);
+            let fp_size = FpFormat::from_bits(type_bits, &self.base.target);
             self.push_lir(Aarch64Inst::LdrFp {
                 size: fp_size,
                 addr: MemAddr::Base(addr),
@@ -1288,7 +1288,7 @@ impl Aarch64CodeGen {
 
         // Move to SIMD register (always use 64-bit for the fmov)
         self.push_lir(Aarch64Inst::FmovFromGp {
-            size: FpSize::Double,
+            size: FpFormat::Binary64,
             src: scratch,
             dst: fp_scratch,
         });
@@ -1307,7 +1307,7 @@ impl Aarch64CodeGen {
 
         // Move result back to GP register (use Single since result is in b0/s0)
         self.push_lir(Aarch64Inst::FmovToGp {
-            size: FpSize::Single,
+            size: FpFormat::Binary32,
             src: fp_scratch,
             dst: scratch,
         });

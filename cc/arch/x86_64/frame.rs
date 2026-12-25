@@ -13,7 +13,7 @@
 use crate::abi::{get_abi, ArgClass, RegClass};
 use crate::arch::codegen::is_variadic_function;
 use crate::arch::lir::{
-    complex_fp_info, complex_sse_regs, plan_pair_move, CondCode, Directive, FpSize, Label,
+    complex_fp_info, complex_sse_regs, plan_pair_move, CondCode, Directive, FpFormat, Label,
     OperandSize, PairMove, Symbol,
 };
 use crate::arch::x86_64::codegen::X86_64CodeGen;
@@ -230,7 +230,7 @@ impl X86_64CodeGen {
     /// `struct { float a, b, c; _Float16 d; }` is six bytes, and all of SSE
     /// class.
     fn store_sse_bytes_to_local(&mut self, src: XmmReg, local: i64, at: i64, bytes: ByteSize) {
-        if let Some(size) = FpSize::exact_sse_store(bytes) {
+        if let Some(size) = FpFormat::exact_sse_store(bytes) {
             let addr = self.stack_field(local, at);
             self.push_lir(X86Inst::MovFp {
                 size,
@@ -675,7 +675,7 @@ impl X86_64CodeGen {
                 // registers, so each one's low half is all there is. A lone
                 // `__float128` is SSE+SSEUP: one register carrying all sixteen
                 // bytes, and it came back with its top half missing.
-                size: FpSize::Quad,
+                size: FpFormat::Binary128,
                 src: XmmOperand::Reg(*xmm),
                 dst: XmmOperand::Mem(addr),
             });
@@ -785,7 +785,7 @@ impl X86_64CodeGen {
                                 if pieces.len() == 1 {
                                     if let ArgReg::Fp(r0) = pieces[0].reg {
                                         self.push_lir(X86Inst::MovFp {
-                                            size: FpSize::Double,
+                                            size: FpFormat::Binary64,
                                             src: XmmOperand::Reg(fp_arg_regs[r0 as usize]),
                                             dst: XmmOperand::Mem(self.stack_mem(offset)),
                                         });
@@ -834,7 +834,7 @@ impl X86_64CodeGen {
                                     let fp_size = if types.is_float(*typ) {
                                         self.fp_format(Some(*typ), types.value_bits(*typ), types)
                                     } else {
-                                        FpSize::for_sse_aggregate(types.value_bits(*typ))
+                                        FpFormat::for_sse_aggregate(types.value_bits(*typ))
                                     };
                                     self.push_lir(X86Inst::MovFp {
                                         size: fp_size,
@@ -958,7 +958,7 @@ impl X86_64CodeGen {
                 // registers is what a gcc-compiled caller does not expect.
                 let base = self.address_of_pseudo(*src);
                 self.push_lir(X86Inst::MovFp {
-                    size: FpSize::for_sse_aggregate(ret_size),
+                    size: FpFormat::for_sse_aggregate(ret_size),
                     src: XmmOperand::Mem(MemAddr::BaseOffset { base, offset: 0 }),
                     dst: XmmOperand::Reg(XmmReg::Xmm0),
                 });
@@ -995,7 +995,7 @@ impl X86_64CodeGen {
                                             } else {
                                                 XmmReg::Xmm1
                                             };
-                                            self.emit_fp_move(s, xmm, FpSize::Double);
+                                            self.emit_fp_move(s, xmm, FpFormat::Binary64);
                                             xmm_idx += 1;
                                         }
                                         _ => {
@@ -1044,19 +1044,19 @@ impl X86_64CodeGen {
                                 match src_loc {
                                     Loc::Stack(offset) => {
                                         self.push_lir(X86Inst::MovFp {
-                                            size: FpSize::Double,
+                                            size: FpFormat::Binary64,
                                             src: XmmOperand::Mem(self.stack_mem(offset)),
                                             dst: XmmOperand::Reg(XmmReg::Xmm0),
                                         });
                                         self.push_lir(X86Inst::MovFp {
-                                            size: FpSize::Double,
+                                            size: FpFormat::Binary64,
                                             src: XmmOperand::Mem(self.stack_mem(offset - 8)),
                                             dst: XmmOperand::Reg(XmmReg::Xmm1),
                                         });
                                     }
                                     Loc::Reg(r) => {
                                         self.push_lir(X86Inst::MovFp {
-                                            size: FpSize::Double,
+                                            size: FpFormat::Binary64,
                                             src: XmmOperand::Mem(MemAddr::BaseOffset {
                                                 base: r,
                                                 offset: 0,
@@ -1064,7 +1064,7 @@ impl X86_64CodeGen {
                                             dst: XmmOperand::Reg(XmmReg::Xmm0),
                                         });
                                         self.push_lir(X86Inst::MovFp {
-                                            size: FpSize::Double,
+                                            size: FpFormat::Binary64,
                                             src: XmmOperand::Mem(MemAddr::BaseOffset {
                                                 base: r,
                                                 offset: 8,
@@ -1080,7 +1080,7 @@ impl X86_64CodeGen {
                                 // own type answers `Double` whatever it holds,
                                 // which is two bytes too wide for a `_Float16`
                                 // and half as wide as a binary128 needs.
-                                let fp_size = FpSize::for_sse_aggregate(size_bits);
+                                let fp_size = FpFormat::for_sse_aggregate(size_bits);
                                 match src_loc {
                                     Loc::Stack(offset) => {
                                         self.push_lir(X86Inst::MovFp {
@@ -1148,7 +1148,7 @@ impl X86_64CodeGen {
                 // - double _Complex (16 bytes): real in XMM0, imag in XMM1
                 let (fp_size, imag_offset) =
                     complex_fp_info(types, &self.base.target, insn.typ.unwrap());
-                let is_float_complex = fp_size == FpSize::Single;
+                let is_float_complex = fp_size == FpFormat::Binary32;
 
                 match src_loc {
                     Loc::Stack(offset) => {
@@ -1160,7 +1160,7 @@ impl X86_64CodeGen {
                         if is_float_complex {
                             // Load entire 64-bit packed value into XMM0
                             self.push_lir(X86Inst::MovFp {
-                                size: FpSize::Double, // 64-bit movq
+                                size: FpFormat::Binary64, // 64-bit movq
                                 src: XmmOperand::Mem(MemAddr::BaseOffset {
                                     base: Reg::Rax,
                                     offset: 0,
@@ -1191,7 +1191,7 @@ impl X86_64CodeGen {
                         if is_float_complex {
                             // Load entire 64-bit packed value into XMM0
                             self.push_lir(X86Inst::MovFp {
-                                size: FpSize::Double, // 64-bit movq
+                                size: FpFormat::Binary64, // 64-bit movq
                                 src: XmmOperand::Mem(MemAddr::BaseOffset { base: r, offset: 0 }),
                                 dst: XmmOperand::Reg(XmmReg::Xmm0),
                             });

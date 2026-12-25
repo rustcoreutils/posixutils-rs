@@ -46,7 +46,7 @@
 use super::simd::{writes_spare_xmm, SPARE_XMM};
 use super::x87::{is_x87_float_to_int, uses_x87_scratch};
 use crate::arch::asm_constraints::{operand_pins, AsmOperandClass, AsmRegClass, PinnedGp};
-use crate::arch::lir::FpSize;
+use crate::arch::lir::FpFormat;
 use crate::arch::regalloc::{
     asm_clobbered, compute_live_intervals, find_call_positions, find_insn_positions,
     identify_fp_pseudos, ConstraintPoint, Crossing, LiveInterval, LivenessResult, SlotShape,
@@ -756,7 +756,7 @@ pub struct SpilledXmmArg {
     pub to_stack_offset: i64,
     /// The move width. A `__float128` argument is a whole XMM; storing it as
     /// a `double` dropped its top half.
-    pub size: FpSize,
+    pub size: FpFormat,
 }
 
 // Register Allocator (Chordal Graph Coloring)
@@ -1916,9 +1916,9 @@ impl RegAlloc {
                         from_xmm,
                         to_stack_offset: 0,
                         size: if is_quad {
-                            FpSize::Quad
+                            FpFormat::Binary128
                         } else {
-                            FpSize::Double
+                            FpFormat::Binary64
                         },
                     });
                     self.home_on_stack(interval.pseudo, SlotShape::new(bytes, bytes));

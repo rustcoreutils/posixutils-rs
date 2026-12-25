@@ -21,7 +21,7 @@ use crate::arch::asm_constraints::{
 };
 use crate::arch::codegen::{impossible_constant, AsmOperandValue};
 use crate::arch::lir::{
-    plan_parallel_moves, Directive, FpSize, Label, MoveStep, OperandSize, Symbol,
+    plan_parallel_moves, Directive, FpFormat, Label, MoveStep, OperandSize, Symbol,
 };
 use crate::ir::{AsmData, Instruction, PseudoId};
 use crate::units::Bits;
@@ -612,9 +612,9 @@ impl Aarch64CodeGen {
                             continue;
                         };
                         let fp_size = match imm_size.get() {
-                            16 => FpSize::Half,
-                            32 => FpSize::Single,
-                            _ => FpSize::Double,
+                            16 => FpFormat::Binary16,
+                            32 => FpFormat::Binary32,
+                            _ => FpFormat::Binary64,
                         };
                         self.push_lir(Aarch64Inst::FmovFromGp {
                             size: fp_size,
@@ -678,9 +678,9 @@ impl Aarch64CodeGen {
                         continue;
                     };
                     let fp_size = match op_size.get() {
-                        16 => FpSize::Half,
-                        32 => FpSize::Single,
-                        _ => FpSize::Double,
+                        16 => FpFormat::Binary16,
+                        32 => FpFormat::Binary32,
+                        _ => FpFormat::Binary64,
                     };
                     self.push_lir(Aarch64Inst::FmovToGp {
                         size: fp_size,
@@ -1155,12 +1155,12 @@ impl Aarch64CodeGen {
         pos: Option<crate::diag::Position>,
     ) {
         let fp_size = match size.get() {
-            16 => FpSize::Half,
-            32 => FpSize::Single,
+            16 => FpFormat::Binary16,
+            32 => FpFormat::Binary32,
             // A sixteen-byte operand -- a vector, a binary128 -- is the
             // whole Q register.
-            128 => FpSize::Quad,
-            _ => FpSize::Double,
+            128 => FpFormat::Binary128,
+            _ => FpFormat::Binary64,
         };
         match loc {
             Loc::VReg(src) => {
@@ -1201,12 +1201,12 @@ impl Aarch64CodeGen {
         pos: Option<crate::diag::Position>,
     ) {
         let fp_size = match size.get() {
-            16 => FpSize::Half,
-            32 => FpSize::Single,
+            16 => FpFormat::Binary16,
+            32 => FpFormat::Binary32,
             // A sixteen-byte operand -- a vector, a binary128 -- is the
             // whole Q register.
-            128 => FpSize::Quad,
-            _ => FpSize::Double,
+            128 => FpFormat::Binary128,
+            _ => FpFormat::Binary64,
         };
         match loc {
             Loc::VReg(dst) => {

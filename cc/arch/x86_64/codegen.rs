@@ -16,7 +16,7 @@
 use crate::arch::codegen::SelectOperands;
 use crate::arch::codegen::{AsmModifierError, AsmOperandSlot, AsmOperandValue};
 use crate::arch::codegen::{BswapSize, CodeGenBase, CodeGenerator, UnaryOp};
-use crate::arch::lir::{CondCode, Directive, FpSize, Label, OperandSize, Symbol};
+use crate::arch::lir::{CondCode, Directive, FpFormat, Label, OperandSize, Symbol};
 use crate::arch::x86_64::lir::{GpOperand, MemAddr, X86Inst, XmmOperand};
 use crate::arch::x86_64::regalloc::{FrameBase, Loc, Reg, X87ControlWords, X87Scratch, XmmReg};
 use crate::arch::x86_64::x87::{is_x87_float_to_int, is_x87_fp_cvt, is_x87_int_to_float};
@@ -734,9 +734,9 @@ impl X86_64CodeGen {
             }
             Loc::Xmm(x) => {
                 let fp_size = if size <= Bits::new(32) {
-                    FpSize::Single
+                    FpFormat::Binary32
                 } else {
-                    FpSize::Double
+                    FpFormat::Binary64
                 };
                 self.push_lir(X86Inst::XorpsSelf { reg: XmmReg::Xmm15 });
                 self.push_lir(X86Inst::ComiFp {
@@ -1162,7 +1162,7 @@ impl X86_64CodeGen {
 
             // The operand's format is its `src_typ`: `typ` is the `int`.
             Opcode::Signbit => {
-                if self.fp_format(insn.src_typ, insn.src_size, types) == FpSize::Extended {
+                if self.fp_format(insn.src_typ, insn.src_size, types) == FpFormat::X87Extended {
                     self.emit_x87_signbit(insn);
                 } else {
                     self.emit_fp_signbit(insn, types);
@@ -1499,7 +1499,7 @@ impl X86_64CodeGen {
 
         if is_fp {
             let fmt = self.fp_format(insn.typ, size, types);
-            if fmt == FpSize::Extended {
+            if fmt == FpFormat::X87Extended {
                 self.emit_x87_select(ops);
             } else {
                 self.emit_select_fp(ops, fmt);
@@ -1520,7 +1520,7 @@ impl X86_64CodeGen {
     /// whose interval doesn't cross a call) and is the classic
     /// silent-corruption case: the value-loss only manifests in
     /// downstream computations, often as infinite loops or wrong results.
-    fn emit_select_fp(&mut self, ops: SelectOperands, size: FpSize) {
+    fn emit_select_fp(&mut self, ops: SelectOperands, size: FpFormat) {
         let SelectOperands {
             cond,
             then_val,

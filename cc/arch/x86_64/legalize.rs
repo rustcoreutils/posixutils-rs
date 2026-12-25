@@ -270,7 +270,7 @@ fn immediate_operand(inst: &mut X86Inst) -> Option<&mut GpOperand> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::arch::lir::{EmitAsm, FpSize};
+    use crate::arch::lir::{EmitAsm, FpFormat};
     use crate::arch::x86_64::regalloc::XmmReg;
     use crate::target::{Arch, Os, Target};
 
@@ -383,7 +383,7 @@ mod tests {
         for inst in [
             X86Inst::StackProbe { addr: rbp(-tib) },
             X86Inst::MovFp {
-                size: FpSize::Double,
+                size: FpFormat::Binary64,
                 src: XmmOperand::Mem(rbp(-tib)),
                 dst: XmmOperand::Reg(XmmReg::Xmm0),
             },

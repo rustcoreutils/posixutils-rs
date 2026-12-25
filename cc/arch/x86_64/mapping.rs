@@ -11,8 +11,8 @@
 
 use crate::arch::mapping::{
     build_f16_convert_call, expand_float16_arith, expand_float16_cmp, expand_float16_int_convert,
-    expand_float16_neg, float_suffix, map_int128_divmod, map_int128_expand,
-    map_int128_float_convert, ArchMapper, MappedInsn, MappingCtx,
+    expand_float16_neg, map_int128_divmod, map_int128_expand, map_int128_float_convert, ArchMapper,
+    MappedInsn, MappingCtx,
 };
 use crate::float::{FpFormat, IntegerRounding, IntegralRounding};
 use crate::ir::{Instruction, Opcode};
@@ -129,20 +129,13 @@ impl X86_64Mapper {
             Opcode::FCvtF => {
                 let src_typ = insn.src_typ?;
                 let dst_typ = insn.typ?;
-                let src_kind = types.kind(src_typ);
-                let dst_kind = types.kind(dst_typ);
-                if src_kind == TypeKind::Float16 {
-                    let to_suffix = float_suffix(types, dst_typ);
+                let src_fmt = types.fp_format(src_typ)?;
+                let dst_fmt = types.fp_format(dst_typ)?;
+                if src_fmt == crate::float::FpFormat::Binary16
+                    || dst_fmt == crate::float::FpFormat::Binary16
+                {
                     let rtlib = RtlibNames::new(ctx.target);
-                    let func_name = rtlib.float16_convert("hf", to_suffix)?;
-                    let call = build_f16_convert_call(
-                        insn, func_name, src_typ, dst_typ, types, ctx.target,
-                    );
-                    Some(MappedInsn::Replace(vec![call]))
-                } else if dst_kind == TypeKind::Float16 {
-                    let from_suffix = float_suffix(types, src_typ);
-                    let rtlib = RtlibNames::new(ctx.target);
-                    let func_name = rtlib.float16_convert(from_suffix, "hf")?;
+                    let func_name = rtlib.float16_convert(src_fmt, dst_fmt)?;
                     let call = build_f16_convert_call(
                         insn, func_name, src_typ, dst_typ, types, ctx.target,
                     );

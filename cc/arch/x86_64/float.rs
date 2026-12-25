@@ -12,7 +12,7 @@
 use super::codegen::X86_64CodeGen;
 use super::lir::{GpOperand, MemAddr, ShiftCount, X86Inst, XmmOperand};
 use super::regalloc::{Loc, Reg, XmmReg};
-use crate::arch::lir::{CondCode, Directive, FpSize, Label, OperandSize};
+use crate::arch::lir::{CondCode, Directive, FpFormat, Label, OperandSize};
 use crate::float::{FloatVal, IntegralRounding};
 use crate::ir::{FloatCmp, Instruction, NanCompare, Opcode, PseudoId};
 use crate::target::{FusedMultiplyAdd, X86Simd};
@@ -44,12 +44,12 @@ impl X86_64CodeGen {
     /// A complex value is moved as one unit rather than as a scalar of its
     /// base type, so its *width* is what picks the instruction; everything
     /// else is decided by the type.
-    pub(super) fn fp_format(&self, typ: Option<TypeId>, size: Bits, types: &TypeTable) -> FpSize {
+    pub(super) fn fp_format(&self, typ: Option<TypeId>, size: Bits, types: &TypeTable) -> FpFormat {
         if let Some(t) = typ.filter(|&t| types.is_complex_float(t)) {
             let width = types.value_bits(t).max(Bits::new(32));
-            return FpSize::from_bits(width, &self.base.target);
+            return FpFormat::from_bits(width, &self.base.target);
         }
-        FpSize::from_type_or_bits(typ, size.max(Bits::new(32)), types, &self.base.target)
+        FpFormat::from_type_or_bits(typ, size.max(Bits::new(32)), types, &self.base.target)
     }
 
     /// Emit a floating-point load operation
@@ -70,7 +70,7 @@ impl X86_64CodeGen {
         let addr_loc = self.get_location(addr);
 
         // Use type-aware FP size determination
-        let fp_size = FpSize::from_type_or_bits(insn.typ, insn.size, types, &self.base.target);
+        let fp_size = FpFormat::from_type_or_bits(insn.typ, insn.size, types, &self.base.target);
 
         match addr_loc {
             Loc::Reg(r) => {
@@ -150,7 +150,7 @@ impl X86_64CodeGen {
             _ => return,
         };
         // Use type-aware FP size determination
-        let fp_size = FpSize::from_type_or_bits(insn.typ, insn.size, types, &self.base.target);
+        let fp_size = FpFormat::from_type_or_bits(insn.typ, insn.size, types, &self.base.target);
 
         // Move value to XMM15 (scratch register); `emit_fp_move` uses only R10
         // and XMM15, so a GP address register in `addr_loc` is preserved.
@@ -225,7 +225,13 @@ impl X86_64CodeGen {
 
     /// [`Self::push_fp_mem_load`] of the object `insn` reaches at `src`,
     /// through the segment of its address space.
-    fn push_fp_access_load(&mut self, insn: &Instruction, size: FpSize, src: MemAddr, dst: XmmReg) {
+    fn push_fp_access_load(
+        &mut self,
+        insn: &Instruction,
+        size: FpFormat,
+        src: MemAddr,
+        dst: XmmReg,
+    ) {
         self.push_fp_mem_load(size, Self::through_segment(insn, src), dst);
     }
 
@@ -234,7 +240,7 @@ impl X86_64CodeGen {
     fn push_fp_access_store(
         &mut self,
         insn: &Instruction,
-        size: FpSize,
+        size: FpFormat,
         src: XmmReg,
         dst: MemAddr,
     ) {
@@ -247,8 +253,8 @@ impl X86_64CodeGen {
     /// two of them past the value, which can fault at the end of a page. It is
     /// read as a word into R10 (a codegen scratch register) and moved across,
     /// as gcc does, which also leaves the register's upper bits zero.
-    fn push_fp_mem_load(&mut self, size: FpSize, src: MemAddr, dst: XmmReg) {
-        if size != FpSize::Half {
+    fn push_fp_mem_load(&mut self, size: FpFormat, src: MemAddr, dst: XmmReg) {
+        if size != FpFormat::Binary16 {
             self.push_lir(X86Inst::MovFp {
                 size,
                 src: XmmOperand::Mem(src),
@@ -276,8 +282,8 @@ impl X86_64CodeGen {
     /// struct of `_Float16`s, overwrote the next one. It goes through R10's
     /// low word instead, as gcc does (SSE4.1's `pextrw` to memory is not in
     /// the x86-64 baseline).
-    fn push_fp_mem_store(&mut self, size: FpSize, src: XmmReg, dst: MemAddr) {
-        if size != FpSize::Half {
+    fn push_fp_mem_store(&mut self, size: FpFormat, src: XmmReg, dst: MemAddr) {
+        if size != FpFormat::Binary16 {
             self.push_lir(X86Inst::MovFp {
                 size,
                 src: XmmOperand::Reg(src),
@@ -319,7 +325,7 @@ impl X86_64CodeGen {
             _ => XmmReg::Xmm15,
         };
         // Use type-aware FP size determination
-        let fp_size = FpSize::from_type_or_bits(insn.typ, insn.size, types, &self.base.target);
+        let fp_size = FpFormat::from_type_or_bits(insn.typ, insn.size, types, &self.base.target);
 
         // Helper to emit the FP binop LIR instruction
         let emit_fp_binop_lir = |cg: &mut Self, src: XmmOperand, dst: XmmReg| match insn.op {
@@ -581,7 +587,7 @@ impl X86_64CodeGen {
         src: PseudoId,
         target: PseudoId,
         how: IntegralRounding,
-        size: FpSize,
+        size: FpFormat,
     ) {
         const SUPPRESS_INEXACT: u8 = 8;
         let imm = match how {
@@ -664,7 +670,7 @@ impl X86_64CodeGen {
         let size = Self::fp_bits_size(fp_size);
         // The stored significand's width, and the biased exponent of the
         // format's first power of two with no fraction bits.
-        let (mant_bits, bias) = if fp_size == FpSize::Single {
+        let (mant_bits, bias) = if fp_size == FpFormat::Binary32 {
             (23u8, 127i64)
         } else {
             (52u8, 1023i64)
@@ -825,7 +831,7 @@ impl X86_64CodeGen {
     fn emit_fp_integral_step(
         &mut self,
         how: IntegralRounding,
-        fp_size: FpSize,
+        fp_size: FpFormat,
         x: XmmReg,
         int: XmmReg,
     ) {
@@ -893,7 +899,7 @@ impl X86_64CodeGen {
             _ => XmmReg::Xmm15,
         };
         // Use type-aware FP size determination
-        let fp_size = FpSize::from_type_or_bits(insn.typ, insn.size, types, &self.base.target);
+        let fp_size = FpFormat::from_type_or_bits(insn.typ, insn.size, types, &self.base.target);
 
         // Move source to destination
         self.emit_fp_move(src, dst_xmm, self.fp_format(insn.typ, insn.size, types));
@@ -907,7 +913,7 @@ impl X86_64CodeGen {
         // Use R10 (scratch) to avoid clobbering RAX which may hold
         // a live pseudo (the register allocator allocates RAX to pseudos
         // but doesn't know FP operations use it as scratch).
-        let single = fp_size == FpSize::Single;
+        let single = fp_size == FpFormat::Binary32;
         let sign_bit: u64 = if single { 1 << 31 } else { 1 << 63 };
         let mask = match op {
             SignBitOp::Flip => sign_bit,
@@ -959,7 +965,7 @@ impl X86_64CodeGen {
     }
 
     /// The bits of the SSE value in `src` into the general register `dst`.
-    fn emit_xmm_bits_to_gp(&mut self, src: XmmReg, fp_size: FpSize, dst: Reg) {
+    fn emit_xmm_bits_to_gp(&mut self, src: XmmReg, fp_size: FpFormat, dst: Reg) {
         self.push_lir(X86Inst::MovXmmGp {
             size: Self::fp_bits_size(fp_size),
             src,
@@ -968,8 +974,8 @@ impl X86_64CodeGen {
     }
 
     /// The integer operand size that holds an SSE `float` or `double`.
-    fn fp_bits_size(fp_size: FpSize) -> OperandSize {
-        if fp_size == FpSize::Single {
+    fn fp_bits_size(fp_size: FpFormat) -> OperandSize {
+        if fp_size == FpFormat::Binary32 {
             OperandSize::B32
         } else {
             OperandSize::B64
@@ -1079,7 +1085,7 @@ impl X86_64CodeGen {
         let nan = cmp.nan();
         // The operands' format; the result is an `int`.
         let (operand, width) = (insn.operand_type(), insn.operand_width());
-        let fp_size = FpSize::from_type_or_bits(operand, width, types, &self.base.target);
+        let fp_size = FpFormat::from_type_or_bits(operand, width, types, &self.base.target);
         let move_size = self.fp_format(operand, width, types);
 
         // Use Xmm15 as the work register for src1 (Xmm15/Xmm14 are
@@ -1110,7 +1116,7 @@ impl X86_64CodeGen {
                 });
             }
             Loc::FImm(v, _) => {
-                if move_size == FpSize::Quad {
+                if move_size == FpFormat::Binary128 {
                     self.emit_quad_const_to_xmm(v, XmmReg::Xmm14);
                 } else {
                     self.emit_fp_imm_to_xmm(v, XmmReg::Xmm14, move_size.width());
@@ -1236,7 +1242,7 @@ impl X86_64CodeGen {
             _ => XmmReg::Xmm15,
         };
 
-        let fp_size = FpSize::from_type_or_bits(insn.typ, insn.size, types, &self.base.target);
+        let fp_size = FpFormat::from_type_or_bits(insn.typ, insn.size, types, &self.base.target);
         let is_unsigned_64 = insn.op == Opcode::UCvtF && src_size == Bits::new(64);
 
         // Move integer to R10 first (scratch register) and normalize narrow
@@ -1396,7 +1402,7 @@ impl X86_64CodeGen {
 
         // Move float to XMM15 (reserved scratch — see emit_fp_binop).
         let fp_size =
-            FpSize::from_type_or_bits(insn.src_typ, insn.src_size, types, &self.base.target);
+            FpFormat::from_type_or_bits(insn.src_typ, insn.src_size, types, &self.base.target);
         self.emit_fp_move(
             src,
             XmmReg::Xmm15,
@@ -1420,7 +1426,7 @@ impl X86_64CodeGen {
 
         if is_unsigned
             && dst_size == Bits::new(64)
-            && matches!(fp_size, FpSize::Single | FpSize::Double)
+            && matches!(fp_size, FpFormat::Binary32 | FpFormat::Binary64)
         {
             // cvttss2si/cvttsd2si are *signed*: every value at or above 2^63
             // overflows and yields the "integer indefinite" 0x8000000000000000,
@@ -1480,7 +1486,7 @@ impl X86_64CodeGen {
     ///
     /// This mirrors `emit_int_to_float`'s unsigned path, which is the same
     /// problem in the other direction.
-    fn emit_float_to_u64(&mut self, fp_size: FpSize, dst: Reg) {
+    fn emit_float_to_u64(&mut self, fp_size: FpFormat, dst: Reg) {
         debug_assert_ne!(
             dst,
             Reg::R11,
@@ -1591,8 +1597,8 @@ impl X86_64CodeGen {
             (Some(TypeKind::Float), Some(TypeKind::Double | TypeKind::LongDouble)) => {
                 // float to double: cvtss2sd
                 self.push_lir(X86Inst::CvtFpFp {
-                    src_size: FpSize::Single,
-                    dst_size: FpSize::Double,
+                    src_size: FpFormat::Binary32,
+                    dst_size: FpFormat::Binary64,
                     src: src_xmm,
                     dst: dst_xmm,
                 });
@@ -1600,8 +1606,8 @@ impl X86_64CodeGen {
             (Some(TypeKind::Double | TypeKind::LongDouble), Some(TypeKind::Float)) => {
                 // double to float: cvtsd2ss
                 self.push_lir(X86Inst::CvtFpFp {
-                    src_size: FpSize::Double,
-                    dst_size: FpSize::Single,
+                    src_size: FpFormat::Binary64,
+                    dst_size: FpFormat::Binary32,
                     src: src_xmm,
                     dst: dst_xmm,
                 });
@@ -1609,7 +1615,7 @@ impl X86_64CodeGen {
             (Some(s), Some(d)) if s == d => {
                 if dst_xmm != src_xmm {
                     let dst_fp_size =
-                        FpSize::from_type_or_bits(insn.typ, insn.size, types, &self.base.target);
+                        FpFormat::from_type_or_bits(insn.typ, insn.size, types, &self.base.target);
                     self.push_lir(X86Inst::MovFp {
                         size: dst_fp_size,
                         src: XmmOperand::Reg(src_xmm),
@@ -1635,7 +1641,7 @@ impl X86_64CodeGen {
     }
 
     /// Load a floating-point constant into an XMM register
-    pub(super) fn emit_fp_const_load(&mut self, target: PseudoId, value: FloatVal, size: FpSize) {
+    pub(super) fn emit_fp_const_load(&mut self, target: PseudoId, value: FloatVal, size: FpFormat) {
         let dst_loc = self.get_location(target);
         // Reserved scratch when target lives on the stack (see emit_fp_binop).
         let dst_xmm = match &dst_loc {
@@ -1643,7 +1649,7 @@ impl X86_64CodeGen {
             _ => XmmReg::Xmm15,
         };
 
-        if size == FpSize::Quad {
+        if size == FpFormat::Binary128 {
             self.emit_quad_const_to_xmm(value, dst_xmm);
         } else {
             self.emit_fp_imm_to_xmm(value, dst_xmm, size.width());
@@ -1679,7 +1685,7 @@ impl X86_64CodeGen {
         self.quad_constants.insert(key, bytes);
         let label = crate::arch::lir::internal_label("quad_const", key);
         self.push_lir(X86Inst::MovFp {
-            size: FpSize::Quad,
+            size: FpFormat::Binary128,
             src: XmmOperand::Mem(MemAddr::RipRelative(crate::arch::lir::Symbol {
                 name: label,
                 is_local: true,
@@ -1701,7 +1707,7 @@ impl X86_64CodeGen {
         // `copysign(1.0, -0.0)` is `-1.0`.
         if value.is_positive_zero() {
             // Use xorps/xorpd to zero the register (faster)
-            let fp_size = FpSize::from_bits(size, &self.base.target);
+            let fp_size = FpFormat::from_bits(size, &self.base.target);
             self.push_lir(X86Inst::XorFp {
                 size: fp_size,
                 src: xmm,
@@ -1733,7 +1739,7 @@ impl X86_64CodeGen {
     }
 
     /// Move a value to an XMM register
-    pub(super) fn emit_fp_move(&mut self, src: PseudoId, dst: XmmReg, fp_size: FpSize) {
+    pub(super) fn emit_fp_move(&mut self, src: PseudoId, dst: XmmReg, fp_size: FpFormat) {
         let src_loc = self.get_location(src);
         // The format is decided by the caller, from the *type*. Width alone
         // cannot tell x87 extended from binary128 here: this compiler sizes
@@ -1772,7 +1778,7 @@ impl X86_64CodeGen {
                 // A binary128 constant has no immediate form; it comes from
                 // the pool. The caller's format decides, since the FImm's own
                 // width cannot tell binary128 from x87 extended.
-                if fp_size == FpSize::Quad {
+                if fp_size == FpFormat::Binary128 {
                     self.emit_quad_const_to_xmm(v, dst);
                 } else {
                     // Use the size from the FImm, not the passed-in size
@@ -1827,7 +1833,7 @@ impl X86_64CodeGen {
     }
 
     /// Move from XMM register to a location
-    pub(super) fn emit_fp_move_from_xmm(&mut self, src: XmmReg, dst: &Loc, fp_size: FpSize) {
+    pub(super) fn emit_fp_move_from_xmm(&mut self, src: XmmReg, dst: &Loc, fp_size: FpFormat) {
         match dst {
             Loc::Xmm(x) if *x == src => {
                 // Already in destination
@@ -1878,11 +1884,11 @@ impl X86_64CodeGen {
         // Moving it as a `Double` copies its low half and leaves the exponent
         // and the top of the mantissa behind.
         let lir_fp_size = if fp_size <= Bits::new(32) {
-            FpSize::Single
+            FpFormat::Binary32
         } else if fp_size <= Bits::new(64) {
-            FpSize::Double
+            FpFormat::Binary64
         } else {
-            FpSize::Quad
+            FpFormat::Binary128
         };
         // How far the overflow area advances, and how far the register save
         // area's cursor does. Both are the argument's slot, which is eight

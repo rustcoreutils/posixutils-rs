@@ -1156,7 +1156,7 @@ pub(crate) fn parse_decimal_float_parts(s: &str) -> Result<(u128, i32, bool), ()
 /// different formats across the targets c17 supports, two of which are 128
 /// bits, and folding at the wrong one gives a wrong answer rather than an
 /// imprecise one.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum FpFormat {
     /// IEEE binary16 -- `_Float16`.
     Binary16,
@@ -1168,6 +1168,18 @@ pub enum FpFormat {
     X87Extended,
     /// IEEE binary128 -- `__float128`, and `long double` on Linux aarch64.
     Binary128,
+}
+
+impl fmt::Display for FpFormat {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            FpFormat::Binary16 => write!(f, "f16"),
+            FpFormat::Binary32 => write!(f, "f32"),
+            FpFormat::Binary64 => write!(f, "f64"),
+            FpFormat::X87Extended => write!(f, "f80"),
+            FpFormat::Binary128 => write!(f, "f128"),
+        }
+    }
 }
 
 impl FpFormat {

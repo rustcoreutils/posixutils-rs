@@ -140,7 +140,7 @@ fn codegen_x86_64_long_double_select_uses_x87() {
 
 /// aarch64/Linux `long double` is IEEE binary128 in a whole Q register (#H4).
 ///
-/// `fp_size_from_type` mapped it to `FpSize::Double`, so a 128-bit object was
+/// `fp_size_from_type` mapped it to `FpFormat::Binary64`, so a 128-bit object was
 /// loaded and stored 64 bits at a time -- and `emit_store` had no
 /// floating-point dispatch at all, so the store fell through to
 /// `emit_struct_store`, whose operand match ends in `_ => return`, and vanished

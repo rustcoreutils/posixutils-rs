@@ -12,7 +12,7 @@
 use crate::arch::aarch64::codegen::Aarch64CodeGen;
 use crate::arch::aarch64::lir::{Aarch64Inst, DmbOption, GpOperand, MemAddr};
 use crate::arch::aarch64::regalloc::{Loc, Reg};
-use crate::arch::lir::{CondCode, Directive, FpSize, OperandSize};
+use crate::arch::lir::{CondCode, Directive, FpFormat, OperandSize};
 use crate::ir::{Instruction, MemoryOrder, Opcode};
 use crate::units::Bits;
 
@@ -418,9 +418,9 @@ impl Aarch64CodeGen {
             Loc::VReg(v) => {
                 self.push_lir(Aarch64Inst::FmovToGp {
                     size: if size <= Bits::new(32) {
-                        FpSize::Single
+                        FpFormat::Binary32
                     } else {
-                        FpSize::Double
+                        FpFormat::Binary64
                     },
                     src: v,
                     dst: reg,

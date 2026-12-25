@@ -208,19 +208,6 @@ pub fn complex_div_name(routine: ComplexRoutineFormat) -> &'static str {
 
 // Utility helpers
 
-/// The rtlib mode suffix for floating type `typ`: its real format on the
-/// target `types` describes, so Apple arm64's binary64 `long double` is
-/// `df`. `_Float16` has none here (empty string): callers route it apart.
-pub(crate) fn float_suffix(types: &TypeTable, typ: TypeId) -> &'static str {
-    match types.fp_format(typ) {
-        Some(FpFormat::Binary32) => "sf",
-        Some(FpFormat::Binary64) => "df",
-        Some(FpFormat::X87Extended) => "xf",
-        Some(FpFormat::Binary128) => "tf",
-        Some(FpFormat::Binary16) | None => "",
-    }
-}
-
 /// Whether `typ` is an IEEE binary128 value on the target `types` describes.
 ///
 /// Two spellings reach the same format: `__float128`, which is binary128
@@ -1858,21 +1845,18 @@ pub(crate) fn map_int128_float_convert(
                 return None;
             }
             let dst_typ = insn.typ?;
-            let fsuf = float_suffix(types, dst_typ);
-            if fsuf.is_empty() {
-                return None;
-            }
+            let fmt = types.fp_format(dst_typ)?;
             let is_unsigned = insn.op == Opcode::UCvtF;
-            let func_name: &'static str = match (is_unsigned, fsuf) {
-                (false, "sf") => "__floattisf",
-                (false, "df") => "__floattidf",
-                (false, "xf") => "__floattixf",
-                (false, "tf") => "__floattitf",
-                (true, "sf") => "__floatuntisf",
-                (true, "df") => "__floatuntidf",
-                (true, "xf") => "__floatuntixf",
-                (true, "tf") => "__floatuntitf",
-                _ => return None,
+            let func_name: &'static str = match (is_unsigned, fmt) {
+                (false, FpFormat::Binary32) => "__floattisf",
+                (false, FpFormat::Binary64) => "__floattidf",
+                (false, FpFormat::X87Extended) => "__floattixf",
+                (false, FpFormat::Binary128) => "__floattitf",
+                (true, FpFormat::Binary32) => "__floatuntisf",
+                (true, FpFormat::Binary64) => "__floatuntidf",
+                (true, FpFormat::X87Extended) => "__floatuntixf",
+                (true, FpFormat::Binary128) => "__floatuntitf",
+                (_, FpFormat::Binary16) => return None,
             };
             let call = build_convert_rtlib_call(insn, func_name, types, target);
             Some(MappedInsn::Replace(vec![call]))
@@ -1887,21 +1871,18 @@ pub(crate) fn map_int128_float_convert(
                 return None;
             }
             let src_typ = insn.src_typ?;
-            let fsuf = float_suffix(types, src_typ);
-            if fsuf.is_empty() {
-                return None;
-            }
+            let fmt = types.fp_format(src_typ)?;
             let is_unsigned = insn.op == Opcode::FCvtU;
-            let func_name: &'static str = match (is_unsigned, fsuf) {
-                (false, "sf") => "__fixsfti",
-                (false, "df") => "__fixdfti",
-                (false, "xf") => "__fixxfti",
-                (false, "tf") => "__fixtfti",
-                (true, "sf") => "__fixunssfti",
-                (true, "df") => "__fixunsdfti",
-                (true, "xf") => "__fixunsxfti",
-                (true, "tf") => "__fixunstfti",
-                _ => return None,
+            let func_name: &'static str = match (is_unsigned, fmt) {
+                (false, FpFormat::Binary32) => "__fixsfti",
+                (false, FpFormat::Binary64) => "__fixdfti",
+                (false, FpFormat::X87Extended) => "__fixxfti",
+                (false, FpFormat::Binary128) => "__fixtfti",
+                (true, FpFormat::Binary32) => "__fixunssfti",
+                (true, FpFormat::Binary64) => "__fixunsdfti",
+                (true, FpFormat::X87Extended) => "__fixunsxfti",
+                (true, FpFormat::Binary128) => "__fixunstfti",
+                (_, FpFormat::Binary16) => return None,
             };
             let call = build_convert_rtlib_call(insn, func_name, types, target);
             Some(MappedInsn::Replace(vec![call]))
@@ -2089,17 +2070,17 @@ fn map_binary128(insn: &Instruction, ctx: &mut MappingCtx<'_>) -> Option<MappedI
             // A64 has no `fcvt` between `h` and `q` registers, and libgcc's
             // half routines convert it directly, as gcc calls them.
             let other = if src_quad { dst_typ } else { src_typ };
-            let half = ctx.types.fp_format(other) == Some(FpFormat::Binary16);
-            let name: &'static str = match (src_quad, float_suffix(ctx.types, other)) {
-                (true, _) if half => "__trunctfhf2",
-                (false, _) if half => "__extendhftf2",
-                (true, "sf") => "__trunctfsf2",
-                (true, "df") => "__trunctfdf2",
-                (true, "xf") => "__trunctfxf2",
-                (false, "sf") => "__extendsftf2",
-                (false, "df") => "__extenddftf2",
-                (false, "xf") => "__extendxftf2",
-                _ => return None,
+            let other_fmt = ctx.types.fp_format(other)?;
+            let name: &'static str = match (src_quad, other_fmt) {
+                (true, FpFormat::Binary16) => "__trunctfhf2",
+                (false, FpFormat::Binary16) => "__extendhftf2",
+                (true, FpFormat::Binary32) => "__trunctfsf2",
+                (true, FpFormat::Binary64) => "__trunctfdf2",
+                (true, FpFormat::X87Extended) => "__trunctfxf2",
+                (false, FpFormat::Binary32) => "__extendsftf2",
+                (false, FpFormat::Binary64) => "__extenddftf2",
+                (false, FpFormat::X87Extended) => "__extendxftf2",
+                (_, FpFormat::Binary128) => return None,
             };
             let call = build_convert_rtlib_call(insn, name, ctx.types, ctx.target);
             Some(MappedInsn::Replace(vec![call]))

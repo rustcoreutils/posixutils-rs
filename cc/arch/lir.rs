@@ -149,68 +149,38 @@ pub fn eightbyte_bytes(total: ByteSize, at: ByteSize) -> ByteSize {
         .map_or(ByteSize::ZERO, |rest| rest.min(eight))
 }
 
-// Floating-Point Size
+// Floating-Point Format (unified with crate::float::FpFormat)
 
-/// Floating-point size specifier
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum FpSize {
-    /// 16-bit half precision (_Float16, IEEE 754 binary16)
-    Half,
-    /// 32-bit single precision (float)
-    Single,
-    /// 64-bit double precision (double)
-    Double,
-    /// 80-bit x87 extended precision (long double on x86-64)
-    /// Stored in 128-bit (16-byte) slots per ABI
-    Extended,
-    /// 128-bit IEEE 754 binary128 (long double on aarch64/Linux).
-    ///
-    /// Deliberately distinct from `Extended`: they are the same *slot* size
-    /// and nothing else. x87 extended has a 64-bit mantissa and its own
-    /// instruction set; binary128 has 113 bits and, on aarch64, lives in a
-    /// whole Q register with its arithmetic in libgcc. Conflating them is what
-    /// made `from_bits(128)` answer `Extended` on aarch64 and route quad loads
-    /// through x87 paths that do not exist there.
-    Quad,
-}
+pub use crate::float::FpFormat;
 
-impl FpSize {
+impl FpFormat {
     /// The floating-point format of a value of `width`, for a given target.
     ///
     /// The target is required because 128 bits is ambiguous on its own: it is
-    /// x87 extended on x86-64 and IEEE binary128 on aarch64. Asking without
-    /// saying which machine is how quad-precision loads ended up on the x87
-    /// path.
+    /// x87 extended on x86-64 and IEEE binary128 on aarch64.
     ///
     /// Clamped like [`OperandSize::from_bits`]: every width past 64 bits is
-    /// the target's wide format -- a complex value's whole width included,
-    /// whose callers move it a part at a time.
+    /// the target's `long double` format.
     pub fn from_bits(width: Bits, target: &Target) -> Self {
         match width.get() {
-            0..=16 => FpSize::Half,
-            17..=32 => FpSize::Single,
-            33..=64 => FpSize::Double,
-            _ => match target.arch {
-                Arch::Aarch64 => FpSize::Quad,
-                Arch::X86_64 => FpSize::Extended,
-            },
+            0..=16 => FpFormat::Binary16,
+            17..=32 => FpFormat::Binary32,
+            33..=64 => FpFormat::Binary64,
+            _ => target.data_model().longdouble_format,
         }
     }
 
     /// The move width for an aggregate carried in a single SSE register.
     ///
-    /// An aggregate's *type* cannot answer this -- `from_type_kind` sees a
-    /// struct and falls back to `Double` -- so the ABI class's size decides.
-    /// Unlike [`FpSize::from_bits`], sixteen bytes here means `Quad` on every
-    /// architecture: a single SSE register holding sixteen bytes is SSE+SSEUP,
-    /// and x87's `Extended`, which `from_bits` picks on x86-64, is MEMORY
-    /// class and never travels in a register at all.
+    /// Unlike [`FpFormat::from_bits`], sixteen bytes here means `Binary128` on
+    /// every architecture: a single SSE register holding sixteen bytes is
+    /// SSE+SSEUP, whereas x87's `X87Extended` is MEMORY class.
     pub fn for_sse_aggregate(width: Bits) -> Self {
         match width.get() {
-            0..=16 => FpSize::Half,
-            17..=32 => FpSize::Single,
-            33..=64 => FpSize::Double,
-            _ => FpSize::Quad,
+            0..=16 => FpFormat::Binary16,
+            17..=32 => FpFormat::Binary32,
+            33..=64 => FpFormat::Binary64,
+            _ => FpFormat::Binary128,
         }
     }
 
@@ -218,45 +188,26 @@ impl FpSize {
     /// bytes, if there is one.
     ///
     /// On x86-64, exact-width SSE memory moves exist only for 4 (`movss`),
-    /// 8 (`movsd`), and 16 (`movups`) bytes: `FpSize::Half` lowers to 4-byte
-    /// `movss`, so 2 bytes must also go through the general-register byte
-    /// chunking path (`movzwq`/`movw`) to avoid a 2-byte over-read/over-write
-    /// on 10-byte `_Float16` aggregates.
-    pub fn exact_sse_store(bytes: ByteSize) -> Option<FpSize> {
+    /// 8 (`movsd`), and 16 (`movups`) bytes: `Binary16` lowers to 4-byte
+    /// `movss`, so 2 bytes must go through general-register chunking.
+    pub fn exact_sse_store(bytes: ByteSize) -> Option<FpFormat> {
         match bytes.get() {
-            4 => Some(FpSize::Single),
-            8 => Some(FpSize::Double),
-            16 => Some(FpSize::Quad),
+            4 => Some(FpFormat::Binary32),
+            8 => Some(FpFormat::Binary64),
+            16 => Some(FpFormat::Binary128),
             _ => None,
         }
     }
 
-    /// Create from TypeKind. This is the preferred way to determine FP size
-    /// when type information is available, rather than inferring from bit size.
-    ///
-    /// Note: LongDouble maps to Extended for x86-64. On aarch64, call sites
-    /// should handle LongDouble specially since it maps to Double on macOS
-    /// and quad precision on Linux.
-    pub fn from_type_kind(kind: TypeKind) -> Self {
-        match kind {
-            TypeKind::Float16 => FpSize::Half,
-            TypeKind::Float => FpSize::Single,
-            TypeKind::Double => FpSize::Double,
-            TypeKind::LongDouble => FpSize::Extended,
-            TypeKind::Float128 => FpSize::Quad,
-            _ => FpSize::Double, // Non-FP types default to double
-        }
-    }
-
-    /// Create from type with fallback to size-based detection.
-    /// Preferred method when both type and size information are available.
+    /// Determine the target-aware floating-point format from an optional
+    /// [`TypeId`] (via [`TypeTable::fp_format`]), falling back to width + target.
     pub fn from_type_or_bits(
         typ: Option<TypeId>,
         size: Bits,
         types: &TypeTable,
         target: &Target,
     ) -> Self {
-        typ.map(|t| Self::from_type_kind(types.kind(t)))
+        typ.and_then(|t| types.fp_format(t))
             .unwrap_or_else(|| Self::from_bits(size.max(Bits::new(32)), target))
     }
 
@@ -267,56 +218,42 @@ impl FpSize {
 
     /// Width in bits of a value of this format, as a raw bit count.
     ///
-    /// `Extended` reports 80 — the significant width of x87's format, not the
+    /// `X87Extended` reports 80 — the significant width of x87's format, not the
     /// 16 bytes it is stored in — because callers use this to choose between
     /// register-sized moves.
     pub fn bits(&self) -> u32 {
         match self {
-            FpSize::Half => 16,
-            FpSize::Single => 32,
-            FpSize::Double => 64,
-            FpSize::Extended => 80,
-            FpSize::Quad => 128,
+            FpFormat::Binary16 => 16,
+            FpFormat::Binary32 => 32,
+            FpFormat::Binary64 => 64,
+            FpFormat::X87Extended => 80,
+            FpFormat::Binary128 => 128,
         }
     }
 
-    /// x86-64 SSE instruction suffix (ss for single, sd for double)
-    /// Note: Half uses runtime library calls, not direct SSE instructions.
-    /// Note: Extended uses x87 instructions, not SSE - use x87_suffix() instead
+    /// x86-64 SSE instruction suffix (`ss` for single, `sd` for double, `t` for x87).
     pub fn x86_suffix(&self) -> &'static str {
         match self {
-            FpSize::Half => "ss", // Half uses single-precision for storage/move
-            FpSize::Single => "ss",
-            FpSize::Double => "sd",
-            FpSize::Extended => "t", // x87 uses 't' suffix (fldt, fstpt)
-            FpSize::Quad => {
+            FpFormat::Binary16 => "ss", // Half uses single-precision for storage/move
+            FpFormat::Binary32 => "ss",
+            FpFormat::Binary64 => "sd",
+            FpFormat::X87Extended => "t", // x87 uses 't' suffix (fldt, fstpt)
+            FpFormat::Binary128 => {
                 unreachable!("binary128 has no SSE form; x86-64 long double is x87 Extended")
             }
         }
     }
 
-    /// x86-64 packed suffix (ps for single, pd for double)
+    /// x86-64 packed suffix (`ps` for single, `pd` for double).
     pub fn x86_packed_suffix(&self) -> &'static str {
         match self {
-            FpSize::Half => "ps", // Use single-precision packed
-            FpSize::Single => "ps",
-            FpSize::Double => "pd",
-            FpSize::Extended => "pd", // x87 doesn't have packed ops, fallback
-            FpSize::Quad => {
+            FpFormat::Binary16 => "ps",
+            FpFormat::Binary32 => "ps",
+            FpFormat::Binary64 => "pd",
+            FpFormat::X87Extended => "pd",
+            FpFormat::Binary128 => {
                 unreachable!("binary128 has no SSE form; x86-64 long double is x87 Extended")
             }
-        }
-    }
-}
-
-impl fmt::Display for FpSize {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            FpSize::Half => write!(f, "f16"),
-            FpSize::Single => write!(f, "f32"),
-            FpSize::Double => write!(f, "f64"),
-            FpSize::Extended => write!(f, "f80"),
-            FpSize::Quad => write!(f, "f128"),
         }
     }
 }
@@ -609,36 +546,36 @@ pub fn memory_class_bytes(types: &TypeTable, typ: TypeId) -> Option<ByteSize> {
     None
 }
 
-/// Get FpSize and element offset for a complex type's components.
-/// Returns (FpSize for each component, byte offset to imaginary part).
+/// Get FpFormat and element offset for a complex type's components.
+/// Returns (FpFormat for each component, byte offset to imaginary part).
 ///
 /// For long double _Complex, the offset depends on the target:
 /// - x86-64: 80-bit extended precision, padded to 16 bytes per element
 /// - AArch64/Linux: 128-bit IEEE quad precision, 16 bytes per element
 /// - AArch64/macOS: 64-bit (same as double), 8 bytes per element
-pub fn complex_fp_info(types: &TypeTable, target: &Target, complex_typ: TypeId) -> (FpSize, i64) {
+pub fn complex_fp_info(types: &TypeTable, target: &Target, complex_typ: TypeId) -> (FpFormat, i64) {
     let base = types.complex_base(complex_typ);
     match types.kind(base) {
-        TypeKind::Float16 => (FpSize::Half, 2),
-        TypeKind::Float => (FpSize::Single, 4),
-        TypeKind::Double => (FpSize::Double, 8),
+        TypeKind::Float16 => (FpFormat::Binary16, 2),
+        TypeKind::Float => (FpFormat::Binary32, 4),
+        TypeKind::Double => (FpFormat::Binary64, 8),
         // binary128 is a whole vector register on every target that has it.
-        TypeKind::Float128 => (FpSize::Quad, 16),
+        TypeKind::Float128 => (FpFormat::Binary128, 16),
         TypeKind::LongDouble => {
             // On macOS AArch64, long double == double
             if target.os == Os::MacOS && target.arch == Arch::Aarch64 {
-                (FpSize::Double, 8)
+                (FpFormat::Binary64, 8)
             } else if target.arch == Arch::Aarch64 {
                 // AArch64 base standard: IEEE binary128 in a whole Q register.
                 // Returning Extended here sent quad loads and stores down the
                 // x87 path, which does not exist on this target.
-                (FpSize::Quad, 16)
+                (FpFormat::Binary128, 16)
             } else {
                 // x86-64: 80-bit extended precision, padded to 16 bytes.
-                (FpSize::Extended, 16)
+                (FpFormat::X87Extended, 16)
             }
         }
-        _ => (FpSize::Double, 8), // fallback
+        _ => (FpFormat::Binary64, 8), // fallback
     }
 }
 
@@ -2268,12 +2205,12 @@ mod tests {
     /// floating-point store has is refused rather than rounded up to one.
     #[test]
     fn test_exact_sse_store_refuses_a_width_it_cannot_write() {
-        let store = |bytes| FpSize::exact_sse_store(ByteSize::new(bytes));
-        assert_eq!(store(4), Some(FpSize::Single));
-        assert_eq!(store(8), Some(FpSize::Double));
-        assert_eq!(store(16), Some(FpSize::Quad));
+        let store = |bytes| FpFormat::exact_sse_store(ByteSize::new(bytes));
+        assert_eq!(store(4), Some(FpFormat::Binary32));
+        assert_eq!(store(8), Some(FpFormat::Binary64));
+        assert_eq!(store(16), Some(FpFormat::Binary128));
         // `for_sse_aggregate` answers every one of these (including 2 bytes,
-        // where x86-64 `FpSize::Half` emits a 4-byte `movss`) with a *wider*
+        // where x86-64 `FpFormat::Binary16` emits a 4-byte `movss`) with a *wider*
         // access; here they have no exact SSE move and the caller moves the
         // exact bytes through a general register instead.
         for ragged in [0, 1, 2, 3, 5, 6, 7, 9, 12, 15, 17] {
@@ -2399,27 +2336,45 @@ mod tests {
 
         // The narrow sizes are target-independent.
         for t in [&x86, &arm] {
-            assert_eq!(FpSize::from_bits(Bits::new(16), t), FpSize::Half);
-            assert_eq!(FpSize::from_bits(Bits::new(32), t), FpSize::Single);
-            assert_eq!(FpSize::from_bits(Bits::new(64), t), FpSize::Double);
+            assert_eq!(FpFormat::from_bits(Bits::new(16), t), FpFormat::Binary16);
+            assert_eq!(FpFormat::from_bits(Bits::new(32), t), FpFormat::Binary32);
+            assert_eq!(FpFormat::from_bits(Bits::new(64), t), FpFormat::Binary64);
         }
 
         // 128 bits is the whole reason from_bits needs a target: it is x87
         // extended on x86-64 and IEEE binary128 on aarch64, and answering
         // Extended for both is what sent quad loads down the x87 path.
-        assert_eq!(FpSize::from_bits(Bits::new(80), &x86), FpSize::Extended);
-        assert_eq!(FpSize::from_bits(Bits::new(128), &x86), FpSize::Extended);
-        assert_eq!(FpSize::from_bits(Bits::new(128), &arm), FpSize::Quad);
+        assert_eq!(
+            FpFormat::from_bits(Bits::new(80), &x86),
+            FpFormat::X87Extended
+        );
+        assert_eq!(
+            FpFormat::from_bits(Bits::new(128), &x86),
+            FpFormat::X87Extended
+        );
+        assert_eq!(
+            FpFormat::from_bits(Bits::new(128), &arm),
+            FpFormat::Binary128
+        );
         // Wider still is the wide format too: a complex value's whole width.
-        assert_eq!(FpSize::from_bits(Bits::new(256), &x86), FpSize::Extended);
-        assert_eq!(FpSize::from_bits(Bits::new(256), &arm), FpSize::Quad);
-        assert_eq!(FpSize::for_sse_aggregate(Bits::new(128)), FpSize::Quad);
-        assert_eq!(FpSize::Extended.width(), Bits::new(80));
+        assert_eq!(
+            FpFormat::from_bits(Bits::new(256), &x86),
+            FpFormat::X87Extended
+        );
+        assert_eq!(
+            FpFormat::from_bits(Bits::new(256), &arm),
+            FpFormat::Binary128
+        );
+        assert_eq!(
+            FpFormat::for_sse_aggregate(Bits::new(128)),
+            FpFormat::Binary128
+        );
+        assert_eq!(FpFormat::X87Extended.width(), Bits::new(80));
 
-        assert_eq!(FpSize::Half.x86_suffix(), "ss");
-        assert_eq!(FpSize::Single.x86_suffix(), "ss");
-        assert_eq!(FpSize::Double.x86_suffix(), "sd");
-        assert_eq!(FpSize::Extended.x86_suffix(), "t");
+        assert_eq!(FpFormat::Binary16.x86_suffix(), "ss");
+        assert_eq!(FpFormat::Binary32.x86_suffix(), "ss");
+        assert_eq!(FpFormat::Binary64.x86_suffix(), "sd");
+        assert_eq!(FpFormat::X87Extended.x86_suffix(), "t");
     }
 
     #[test]

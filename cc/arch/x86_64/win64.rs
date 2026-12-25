@@ -32,7 +32,7 @@ use crate::abi::{
     Abi, ArgClass, RegClass, Win64Abi, WIN64_POSITION_BYTES, WIN64_REG_POSITIONS,
     WIN64_SHADOW_BYTES,
 };
-use crate::arch::lir::{Directive, FpSize, OperandSize};
+use crate::arch::lir::{Directive, FpFormat, OperandSize};
 use crate::ir::{Function, Instruction, PseudoId};
 use crate::types::{TypeId, TypeKind, TypeTable};
 use crate::units::{Bits, ByteSize};
@@ -147,7 +147,7 @@ impl X86_64CodeGen {
                     dst: GpOperand::Mem(slot),
                 }),
                 PositionReg::Xmm(x) => self.push_lir(X86Inst::MovFp {
-                    size: FpSize::Double,
+                    size: FpFormat::Binary64,
                     src: XmmOperand::Reg(x),
                     dst: XmmOperand::Mem(slot),
                 }),
@@ -177,7 +177,7 @@ impl X86_64CodeGen {
         for (k, xmm) in self.win64_xmm_saves.clone().into_iter().enumerate() {
             let offset = self.win64_xmm_slot(k);
             self.push_lir(X86Inst::MovFp {
-                size: FpSize::Quad,
+                size: FpFormat::Binary128,
                 src: XmmOperand::Reg(xmm),
                 dst: XmmOperand::Mem(MemAddr::BaseOffset {
                     base: Reg::Rbp,
@@ -197,7 +197,7 @@ impl X86_64CodeGen {
         for (k, xmm) in self.win64_xmm_saves.clone().into_iter().enumerate() {
             let offset = self.win64_xmm_slot(k);
             self.push_lir(X86Inst::MovFp {
-                size: FpSize::Quad,
+                size: FpFormat::Binary128,
                 src: XmmOperand::Mem(MemAddr::BaseOffset {
                     base: Reg::Rbp,
                     offset,
@@ -384,7 +384,7 @@ impl X86_64CodeGen {
             let loc = self.get_location(src);
             let addr = self.int128_lo_mem_loc(&loc);
             self.push_lir(X86Inst::MovFp {
-                size: FpSize::Quad,
+                size: FpFormat::Binary128,
                 src: XmmOperand::Mem(addr),
                 dst: XmmOperand::Reg(XmmReg::Xmm0),
             });

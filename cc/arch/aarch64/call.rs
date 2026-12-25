@@ -15,7 +15,9 @@ use super::regalloc::{Loc, Reg, VReg};
 use crate::abi::aapcs64::{StackSlot, StackedArgs};
 use crate::abi::{ArgClass, HfaBase, RegClass};
 use crate::arch::eh::CallArgsArea;
-use crate::arch::lir::{complex_fp_info, eightbyte_bytes, CallTarget, FpSize, OperandSize, Symbol};
+use crate::arch::lir::{
+    complex_fp_info, eightbyte_bytes, CallTarget, FpFormat, OperandSize, Symbol,
+};
 use crate::ir::{Instruction, PseudoId};
 use crate::types::{TypeId, TypeKind, TypeTable};
 use crate::units::{Align, Bits, ByteSize};
@@ -1050,7 +1052,7 @@ impl Aarch64CodeGen {
         let elem = match abi.classify_param(typ, types) {
             ArgClass::Hfa { base, .. } => HfaElem::of(base),
             _ => HfaElem {
-                size: FpSize::Double,
+                size: FpFormat::Binary64,
                 bytes: 8,
             },
         };
@@ -1345,19 +1347,19 @@ impl Aarch64CodeGen {
         match dst_loc {
             Loc::Stack(offset) => {
                 self.push_lir(Aarch64Inst::StrFp {
-                    size: FpSize::Double,
+                    size: FpFormat::Binary64,
                     src: VReg::V0,
                     addr: self.stack_mem(*offset),
                 });
                 self.push_lir(Aarch64Inst::StrFp {
-                    size: FpSize::Double,
+                    size: FpFormat::Binary64,
                     src: VReg::V1,
                     addr: self.stack_mem_plus(*offset, 8),
                 });
             }
             Loc::Reg(r) => {
                 self.push_lir(Aarch64Inst::StrFp {
-                    size: FpSize::Double,
+                    size: FpFormat::Binary64,
                     src: VReg::V0,
                     addr: MemAddr::BaseOffset {
                         base: *r,
@@ -1365,7 +1367,7 @@ impl Aarch64CodeGen {
                     },
                 });
                 self.push_lir(Aarch64Inst::StrFp {
-                    size: FpSize::Double,
+                    size: FpFormat::Binary64,
                     src: VReg::V1,
                     addr: MemAddr::BaseOffset {
                         base: *r,
@@ -1381,10 +1383,10 @@ impl Aarch64CodeGen {
     /// Store an HFA return value from V0-V3 into the destination.
     fn handle_hfa_return(&mut self, dst_loc: &Loc, count: u8, base: HfaBase) {
         let (fp_size, elem_size) = match base {
-            HfaBase::Float16 => (FpSize::Half, 2),
-            HfaBase::Float32 => (FpSize::Single, 4),
-            HfaBase::Float64 | HfaBase::ShortVector64 => (FpSize::Double, 8),
-            HfaBase::Float128 | HfaBase::ShortVector128 => (FpSize::Quad, 16),
+            HfaBase::Float16 => (FpFormat::Binary16, 2),
+            HfaBase::Float32 => (FpFormat::Binary32, 4),
+            HfaBase::Float64 | HfaBase::ShortVector64 => (FpFormat::Binary64, 8),
+            HfaBase::Float128 | HfaBase::ShortVector128 => (FpFormat::Binary128, 16),
         };
 
         let vregs = [VReg::V0, VReg::V1, VReg::V2, VReg::V3];
@@ -1423,7 +1425,7 @@ impl Aarch64CodeGen {
 /// `_Complex` stride.
 #[derive(Clone, Copy)]
 pub(super) struct HfaElem {
-    pub(super) size: FpSize,
+    pub(super) size: FpFormat,
     pub(super) bytes: i64,
 }
 
@@ -1435,10 +1437,10 @@ impl HfaElem {
 
     pub(super) fn of(base: HfaBase) -> HfaElem {
         let size = match base {
-            HfaBase::Float16 => FpSize::Half,
-            HfaBase::Float32 => FpSize::Single,
-            HfaBase::Float64 | HfaBase::ShortVector64 => FpSize::Double,
-            HfaBase::Float128 | HfaBase::ShortVector128 => FpSize::Quad,
+            HfaBase::Float16 => FpFormat::Binary16,
+            HfaBase::Float32 => FpFormat::Binary32,
+            HfaBase::Float64 | HfaBase::ShortVector64 => FpFormat::Binary64,
+            HfaBase::Float128 | HfaBase::ShortVector128 => FpFormat::Binary128,
         };
         HfaElem {
             size,

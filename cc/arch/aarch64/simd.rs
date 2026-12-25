@@ -162,7 +162,7 @@ impl Aarch64CodeGen {
         }
         let lo = u64::from_le_bytes(bytes[..8].try_into().expect("eight bytes"));
         let hi = u64::from_le_bytes(bytes[8..].try_into().expect("eight bytes"));
-        self.emit_fp_bits(lo, hi, crate::arch::lir::FpSize::Quad, dst);
+        self.emit_fp_bits(lo, hi, crate::arch::lir::FpFormat::Binary128, dst);
         self.push_lir(Aarch64Inst::NeonTbl {
             table,
             second,
@@ -190,7 +190,7 @@ impl Aarch64CodeGen {
             if in_reg(self, a, VReg::V18) {
                 self.emit_fp_move(a, tmp, Some(carrier), size, types);
                 self.emit_fp_move(b, VReg::V18, Some(carrier), size, types);
-                let quad = crate::arch::lir::FpSize::Quad;
+                let quad = crate::arch::lir::FpFormat::Binary128;
                 self.push_lir(Aarch64Inst::FmovReg {
                     size: quad,
                     src: tmp,

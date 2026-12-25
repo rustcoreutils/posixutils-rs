@@ -52,7 +52,7 @@
 
 use super::lir::{Aarch64Inst, GpOperand, MemAddr};
 use super::regalloc::Reg;
-use crate::arch::lir::{FpSize, OperandSize};
+use crate::arch::lir::{FpFormat, OperandSize};
 
 /// The register this module expands through.
 pub(super) const LEGALIZE_REG: Reg = Reg::X15;
@@ -385,12 +385,12 @@ fn size_bytes(size: OperandSize) -> i64 {
 }
 
 /// Bytes a floating load or store of `size` moves.
-fn fp_bytes(size: FpSize) -> i64 {
+fn fp_bytes(size: FpFormat) -> i64 {
     match size {
-        FpSize::Half => 2,
-        FpSize::Single => 4,
-        FpSize::Double => 8,
-        FpSize::Quad | FpSize::Extended => 16,
+        FpFormat::Binary16 => 2,
+        FpFormat::Binary32 => 4,
+        FpFormat::Binary64 => 8,
+        FpFormat::Binary128 | FpFormat::X87Extended => 16,
     }
 }
 
@@ -931,7 +931,7 @@ mod tests {
             add(Reg::SP, 4095, Reg::SP),
             add(Reg::X29, 0xFFF000, Reg::X16),
             Aarch64Inst::LdrFp {
-                size: FpSize::Quad,
+                size: FpFormat::Binary128,
                 addr: MemAddr::BaseOffset {
                     base: Reg::X29,
                     offset: 65520,

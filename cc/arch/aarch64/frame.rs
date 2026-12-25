@@ -19,7 +19,7 @@ use crate::arch::aarch64::lir::{Aarch64Inst, GpOperand, Hint, MemAddr};
 use crate::arch::aarch64::regalloc::{FrameBase, IncomingOff, Loc, Reg, RegAlloc, VReg};
 use crate::arch::codegen::is_variadic_function;
 use crate::arch::lir::{
-    complex_fp_info, plan_pair_move, CondCode, Directive, FpSize, OperandSize, PairMove, Symbol,
+    complex_fp_info, plan_pair_move, CondCode, Directive, FpFormat, OperandSize, PairMove, Symbol,
 };
 use crate::ir::{Function, Instruction, PseudoId};
 use crate::types::{TypeId, TypeKind, TypeTable};
@@ -140,9 +140,9 @@ impl Aarch64CodeGen {
         // A vector-PCS function keeps all 128 bits of each of v8-v23; the
         // allocator has listed every one it may change.
         self.fp_save_size = if func.vector_pcs {
-            FpSize::Quad
+            FpFormat::Binary128
         } else {
-            FpSize::Double
+            FpFormat::Binary64
         };
 
         // When using aligned base, x19 must be callee-saved
@@ -623,7 +623,7 @@ impl Aarch64CodeGen {
             let top = self.next_unique_label("block_copy");
             self.push_lir(Aarch64Inst::Directive(Directive::BlockLabel(top.clone())));
             self.push_lir(Aarch64Inst::LdrFp {
-                size: FpSize::Quad,
+                size: FpFormat::Binary128,
                 addr: MemAddr::PostIndex {
                     base: src,
                     offset: 16,
@@ -631,7 +631,7 @@ impl Aarch64CodeGen {
                 dst: VReg::V16,
             });
             self.push_lir(Aarch64Inst::StrFp {
-                size: FpSize::Quad,
+                size: FpFormat::Binary128,
                 src: VReg::V16,
                 addr: MemAddr::PostIndex {
                     base: dst,
@@ -716,7 +716,7 @@ impl Aarch64CodeGen {
     /// The bytes a pair of callee-saved V registers takes in the frame:
     /// two `d` halves, or two whole `q` registers in a vector-PCS function.
     pub(super) fn fp_save_pair_bytes(&self) -> i64 {
-        2 * if self.fp_save_size == FpSize::Quad {
+        2 * if self.fp_save_size == FpFormat::Binary128 {
             16
         } else {
             8
@@ -800,7 +800,7 @@ impl Aarch64CodeGen {
         for (i, vreg) in VReg::arg_regs().iter().enumerate() {
             let offset = self.reg_save_area_offset + VA_GR_SAVE_BYTES + (i as i64 * 16);
             self.push_lir(Aarch64Inst::StrFp {
-                size: FpSize::Quad,
+                size: FpFormat::Binary128,
                 src: *vreg,
                 addr: MemAddr::BaseOffset {
                     base: Reg::X29,
@@ -824,9 +824,9 @@ impl Aarch64CodeGen {
                 // binary128 here, and half of one was left behind.
                 self.push_lir(Aarch64Inst::StrFp {
                     size: if spilled.bytes > 8 {
-                        FpSize::Quad
+                        FpFormat::Binary128
                     } else {
-                        FpSize::Double
+                        FpFormat::Binary64
                     },
                     src: fp_reg,
                     addr: self.stack_mem(spilled.to_stack_offset),
@@ -844,7 +844,7 @@ impl Aarch64CodeGen {
     /// `struct { float x, y; }`, whose elements are 4 bytes -- so using it for
     /// both copied HFAs at twice their stride, reading and writing 8 bytes
     /// past each end.
-    fn two_element_fp_info(&self, typ: TypeId, types: &TypeTable) -> (FpSize, i64) {
+    fn two_element_fp_info(&self, typ: TypeId, types: &TypeTable) -> (FpFormat, i64) {
         if types.is_complex_float(typ) {
             return complex_fp_info(types, &self.base.target, typ);
         }
@@ -852,12 +852,12 @@ impl Aarch64CodeGen {
         let abi = get_abi_for_conv(CallingConv::C, &self.base.target);
         match abi.classify_param(typ, types) {
             ArgClass::Hfa { base, .. } => match base {
-                HfaBase::Float16 => (FpSize::Half, 2),
-                HfaBase::Float32 => (FpSize::Single, 4),
-                HfaBase::Float64 | HfaBase::ShortVector64 => (FpSize::Double, 8),
-                HfaBase::Float128 | HfaBase::ShortVector128 => (FpSize::Quad, 16),
+                HfaBase::Float16 => (FpFormat::Binary16, 2),
+                HfaBase::Float32 => (FpFormat::Binary32, 4),
+                HfaBase::Float64 | HfaBase::ShortVector64 => (FpFormat::Binary64, 8),
+                HfaBase::Float128 | HfaBase::ShortVector128 => (FpFormat::Binary128, 16),
             },
-            _ => (FpSize::Double, 8),
+            _ => (FpFormat::Binary64, 8),
         }
     }
 
@@ -1063,10 +1063,10 @@ impl Aarch64CodeGen {
                             match self.locations.get_ref(pseudo.id) {
                                 Some(&Loc::VReg(to)) if to != from => {
                                     debug_assert!(!fp_arg_regs.contains(&to));
-                                    let size = if fp_size == FpSize::Quad {
-                                        FpSize::Quad
+                                    let size = if fp_size == FpFormat::Binary128 {
+                                        FpFormat::Binary128
                                     } else {
-                                        FpSize::Double
+                                        FpFormat::Binary64
                                     };
                                     self.push_lir(Aarch64Inst::FmovReg {
                                         size,
@@ -1098,10 +1098,10 @@ impl Aarch64CodeGen {
                             }
                             Some(&Loc::VReg(to)) if to != from => {
                                 debug_assert!(!fp_arg_regs.contains(&to));
-                                let size = if fp_size == FpSize::Quad {
-                                    FpSize::Quad
+                                let size = if fp_size == FpFormat::Binary128 {
+                                    FpFormat::Binary128
                                 } else {
-                                    FpSize::Double
+                                    FpFormat::Binary64
                                 };
                                 self.push_lir(Aarch64Inst::FmovReg {
                                     size,
@@ -1201,7 +1201,7 @@ impl Aarch64CodeGen {
                 || matches!(src_loc, Loc::VReg(_) | Loc::FImm(..));
             // Check for HFA-2 struct return (e.g., {double, double}).
             // Compute the HFA FP size once; None means not an HFA-2.
-            let hfa_ret: Option<(FpSize, u8)> = if !is_complex {
+            let hfa_ret: Option<(FpFormat, u8)> = if !is_complex {
                 insn.typ.and_then(|t| {
                     let k = types.kind(t);
                     // No lower bound: a struct holding one `float`, `double`
@@ -1224,10 +1224,14 @@ impl Aarch64CodeGen {
                                 use crate::abi::HfaBase;
                                 Some((
                                     match base {
-                                        HfaBase::Float16 => FpSize::Half,
-                                        HfaBase::Float32 => FpSize::Single,
-                                        HfaBase::Float64 | HfaBase::ShortVector64 => FpSize::Double,
-                                        HfaBase::Float128 | HfaBase::ShortVector128 => FpSize::Quad,
+                                        HfaBase::Float16 => FpFormat::Binary16,
+                                        HfaBase::Float32 => FpFormat::Binary32,
+                                        HfaBase::Float64 | HfaBase::ShortVector64 => {
+                                            FpFormat::Binary64
+                                        }
+                                        HfaBase::Float128 | HfaBase::ShortVector128 => {
+                                            FpFormat::Binary128
+                                        }
                                     },
                                     count,
                                 ))
@@ -1250,7 +1254,7 @@ impl Aarch64CodeGen {
             // two-element case was handled, so a three- or four-element HFA
             // fell through to the general-register return below and came back
             // as the address of the callee's own frame slot.
-            let hfa_multi: Option<(FpSize, u8)> = hfa_ret.filter(|&(_, count)| count >= 2);
+            let hfa_multi: Option<(FpFormat, u8)> = hfa_ret.filter(|&(_, count)| count >= 2);
 
             // Derive return size from type to avoid 32-bit truncation
             let ret_typ = insn.typ;
@@ -1265,9 +1269,9 @@ impl Aarch64CodeGen {
                 // register's two lanes, exactly as gcc does.
                 if insn.src.len() == 2 {
                     self.emit_move(src, Reg::X9, Bits::new(64));
-                    if fp_size == FpSize::Quad {
+                    if fp_size == FpFormat::Binary128 {
                         self.push_lir(Aarch64Inst::FmovFromGp {
-                            size: FpSize::Double,
+                            size: FpFormat::Binary64,
                             src: Reg::X9,
                             dst: VReg::V0,
                         });
@@ -1341,9 +1345,9 @@ impl Aarch64CodeGen {
             } else if let Some((fp_size, count)) = hfa_multi {
                 let count = count as usize;
                 let elem_offset = match fp_size {
-                    FpSize::Half => 2,
-                    FpSize::Single => 4,
-                    FpSize::Quad => 16,
+                    FpFormat::Binary16 => 2,
+                    FpFormat::Binary32 => 4,
+                    FpFormat::Binary128 => 16,
                     _ => 8,
                 };
                 let ret_regs = [VReg::V0, VReg::V1, VReg::V2, VReg::V3];

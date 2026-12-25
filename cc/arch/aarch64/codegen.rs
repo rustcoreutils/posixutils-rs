@@ -23,7 +23,7 @@ use crate::arch::aarch64::regalloc::{FrameBase, IncomingOff, Loc, LocalSlot, Reg
 use crate::arch::codegen::SelectOperands;
 use crate::arch::codegen::{AsmModifierError, AsmOperandSlot, AsmOperandValue};
 use crate::arch::codegen::{BswapSize, CodeGenBase, CodeGenerator, UnaryOp};
-use crate::arch::lir::{CondCode, Directive, FpSize, Label, OperandSize, Symbol};
+use crate::arch::lir::{CondCode, Directive, FpFormat, Label, OperandSize, Symbol};
 use crate::float::FloatVal;
 use crate::ir::{Instruction, Module, Opcode, PseudoId, PseudoKind};
 use crate::target::{Os, Target};
@@ -52,7 +52,7 @@ pub struct Aarch64CodeGen {
     /// How much of each callee-saved V register the current function saves:
     /// the low half (`d8`) under the base standard, all of it (`q8`) in a
     /// function of the vector procedure call standard.
-    pub(super) fp_save_size: FpSize,
+    pub(super) fp_save_size: FpFormat,
     /// Offset from FP to register save area (for variadic functions)
     pub(super) reg_save_area_offset: i64,
     /// Number of fixed GP parameters (for variadic functions)
@@ -106,7 +106,7 @@ impl Aarch64CodeGen {
             pseudos: Default::default(),
             frame_size: 0,
             layout: Default::default(),
-            fp_save_size: FpSize::Double,
+            fp_save_size: FpFormat::Binary64,
             reg_save_area_offset: 0,
             num_fixed_gp_params: 0,
             num_fixed_fp_params: 0,
@@ -419,9 +419,9 @@ impl Aarch64CodeGen {
                     insn.size
                 };
                 let fp_size = if bit_size <= Bits::new(32) {
-                    FpSize::Single
+                    FpFormat::Binary32
                 } else {
-                    FpSize::Double
+                    FpFormat::Binary64
                 };
                 self.push_lir(Aarch64Inst::FcmpZero {
                     size: fp_size,

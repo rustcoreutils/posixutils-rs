@@ -14,7 +14,7 @@ use crate::arch::aarch64::codegen::Aarch64CodeGen;
 use crate::arch::aarch64::lir::{Aarch64Inst, GpOperand, MemAddr};
 use crate::arch::aarch64::regalloc::{Loc, LocalSlot, Reg, VReg};
 use crate::arch::codegen::SymSlot;
-use crate::arch::lir::{FpSize, OperandSize, Symbol};
+use crate::arch::lir::{FpFormat, OperandSize, Symbol};
 use crate::ir::{Instruction, PseudoId};
 use crate::target::Os;
 use crate::types::{TypeId, TypeTable};
@@ -226,9 +226,9 @@ impl Aarch64CodeGen {
             Loc::VReg(v) => {
                 // LIR: fmov from FP to GP register
                 let fp_size = if size <= Bits::new(32) {
-                    FpSize::Single
+                    FpFormat::Binary32
                 } else {
-                    FpSize::Double
+                    FpFormat::Binary64
                 };
                 self.push_lir(Aarch64Inst::FmovToGp {
                     size: fp_size,
@@ -330,9 +330,9 @@ impl Aarch64CodeGen {
             Loc::VReg(v) => {
                 self.push_lir(Aarch64Inst::FmovFromGp {
                     size: if size <= Bits::new(32) {
-                        FpSize::Single
+                        FpFormat::Binary32
                     } else {
-                        FpSize::Double
+                        FpFormat::Binary64
                     },
                     src,
                     dst: *v,

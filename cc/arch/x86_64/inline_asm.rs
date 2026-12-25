@@ -14,7 +14,7 @@ use crate::arch::asm_constraints::{
     canonical_int, AsmOperandClass, AsmRegClass, FlagCondition, X87Slot,
 };
 use crate::arch::codegen::{impossible_constant, AsmOperandValue};
-use crate::arch::lir::{plan_parallel_moves, Directive, FpSize, Label, MoveStep, OperandSize};
+use crate::arch::lir::{plan_parallel_moves, Directive, FpFormat, Label, MoveStep, OperandSize};
 use crate::arch::x86_64::codegen::X86_64CodeGen;
 use crate::arch::x86_64::lir::{GpOperand, MemAddr, X86Inst};
 use crate::arch::x86_64::regalloc::{asm_pinned_regs, Loc, Reg, XmmReg};
@@ -901,13 +901,13 @@ impl X86_64CodeGen {
         // x87's extended format, which `from_bits` would pick for 128 bits.
         for &(xmm, pseudo, size) in sse_input_moves.iter() {
             if matches!(self.get_location(pseudo), Loc::Reg(_) | Loc::Xmm(_)) {
-                let fp_size = FpSize::for_sse_aggregate(size);
+                let fp_size = FpFormat::for_sse_aggregate(size);
                 self.emit_fp_move(pseudo, xmm, fp_size);
             }
         }
         for &(xmm, pseudo, size) in sse_input_moves.iter() {
             if !matches!(self.get_location(pseudo), Loc::Reg(_) | Loc::Xmm(_)) {
-                let fp_size = FpSize::for_sse_aggregate(size);
+                let fp_size = FpFormat::for_sse_aggregate(size);
                 self.emit_fp_move(pseudo, xmm, fp_size);
             }
         }
@@ -1043,7 +1043,7 @@ impl X86_64CodeGen {
                 );
                 continue;
             }
-            let fp_size = FpSize::for_sse_aggregate(*size);
+            let fp_size = FpFormat::for_sse_aggregate(*size);
             self.emit_fp_move_from_xmm(*xmm, actual_loc, fp_size);
         }
 

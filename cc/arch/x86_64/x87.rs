@@ -25,8 +25,7 @@ use super::codegen::X86_64CodeGen;
 use super::inline_asm::x87_operands;
 use super::lir::{GpOperand, MemAddr, ShiftCount, X86Inst, X87BinOp, X87IntWidth, XmmOperand};
 use super::regalloc::{Loc, Reg, X87ControlWords, XmmReg};
-use crate::arch::lir::{CondCode, Directive, FpSize, Label, OperandSize};
-use crate::float::FpFormat;
+use crate::arch::lir::{CondCode, Directive, FpFormat, Label, OperandSize};
 use crate::ir::{FloatCmp, Instruction, NanCompare, Opcode, PseudoId};
 use crate::types::{TypeKind, TypeTable};
 use crate::units::Bits;
@@ -72,9 +71,9 @@ impl X86_64CodeGen {
             _ => size,
         };
         let fp_size = if bits <= Bits::new(32) {
-            FpSize::Single
+            FpFormat::Binary32
         } else {
-            FpSize::Double
+            FpFormat::Binary64
         };
         let scratch = self.x87_scratch_addr();
         self.emit_fp_move(pseudo, XmmReg::Xmm15, fp_size);
@@ -84,7 +83,7 @@ impl X86_64CodeGen {
             dst: XmmOperand::Mem(scratch.clone()),
         });
         self.push_lir(match fp_size {
-            FpSize::Single => X86Inst::X87LoadFloat { addr: scratch },
+            FpFormat::Binary32 => X86Inst::X87LoadFloat { addr: scratch },
             _ => X86Inst::X87LoadDouble { addr: scratch },
         });
     }
@@ -101,13 +100,13 @@ impl X86_64CodeGen {
             return;
         }
         let fp_size = if size <= Bits::new(32) {
-            FpSize::Single
+            FpFormat::Binary32
         } else {
-            FpSize::Double
+            FpFormat::Binary64
         };
         let scratch = self.x87_scratch_addr();
         self.push_lir(match fp_size {
-            FpSize::Single => X86Inst::X87StoreFloat {
+            FpFormat::Binary32 => X86Inst::X87StoreFloat {
                 addr: scratch.clone(),
             },
             _ => X86Inst::X87StoreDouble {
@@ -830,9 +829,9 @@ impl X86_64CodeGen {
             // If destination is XMM, load from scratch location
             if let Loc::Xmm(xmm_reg) = &dst_loc {
                 let fp_size = if dst_is_float {
-                    FpSize::Single
+                    FpFormat::Binary32
                 } else {
-                    FpSize::Double
+                    FpFormat::Binary64
                 };
                 self.push_lir(X86Inst::MovFp {
                     size: fp_size,
@@ -857,9 +856,9 @@ impl X86_64CodeGen {
                     // Must be after callee-saved register area to avoid collision
                     let scratch = self.x87_scratch_addr();
                     let fp_size = if src_is_float {
-                        FpSize::Single
+                        FpFormat::Binary32
                     } else {
-                        FpSize::Double
+                        FpFormat::Binary64
                     };
                     self.push_lir(X86Inst::MovFp {
                         size: fp_size,

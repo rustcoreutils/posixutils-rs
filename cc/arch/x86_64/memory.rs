@@ -11,7 +11,7 @@
 //
 
 use crate::arch::codegen::SymSlot;
-use crate::arch::lir::{FpSize, OperandSize, Symbol};
+use crate::arch::lir::{FpFormat, OperandSize, Symbol};
 use crate::arch::x86_64::codegen::X86_64CodeGen;
 use crate::arch::x86_64::lir::{GpOperand, MemAddr, ShiftCount, X86Inst, XmmOperand};
 use crate::arch::x86_64::regalloc::{Loc, Reg, XmmReg};
@@ -884,7 +884,7 @@ impl X86_64CodeGen {
         for (off, chunk) in crate::ir::memexpand::block_chunks(ByteSize::new(rem)) {
             if has_sse2 && matches!(chunk, crate::ir::memexpand::Chunk::B4) {
                 self.push_lir(X86Inst::MovFp {
-                    size: FpSize::Single,
+                    size: FpFormat::Binary32,
                     src: XmmOperand::Mem(MemAddr::BaseOffset {
                         base: src.0,
                         offset: src.1 + base_off + off,
@@ -892,7 +892,7 @@ impl X86_64CodeGen {
                     dst: XmmOperand::Reg(XmmReg::Xmm15),
                 });
                 self.push_lir(X86Inst::MovFp {
-                    size: FpSize::Single,
+                    size: FpFormat::Binary32,
                     src: XmmOperand::Reg(XmmReg::Xmm15),
                     dst: XmmOperand::Mem(MemAddr::BaseOffset {
                         base: dst.0,
@@ -959,12 +959,12 @@ impl X86_64CodeGen {
         }
         for i in 0..count {
             self.push_lir(X86Inst::MovFp {
-                size: FpSize::Double,
+                size: FpFormat::Binary64,
                 src: XmmOperand::Mem(at(src, i, 0)),
                 dst: XmmOperand::Reg(XmmReg::Xmm15),
             });
             self.push_lir(X86Inst::MovFp {
-                size: FpSize::Double,
+                size: FpFormat::Binary64,
                 src: XmmOperand::Reg(XmmReg::Xmm15),
                 dst: XmmOperand::Mem(at(dst, i, 0)),
             });
@@ -1014,7 +1014,7 @@ impl X86_64CodeGen {
             (Loc::Xmm(s), Loc::Xmm(d)) => {
                 if s != d {
                     self.push_lir(X86Inst::MovFp {
-                        size: FpSize::Quad,
+                        size: FpFormat::Binary128,
                         src: XmmOperand::Reg(*s),
                         dst: XmmOperand::Reg(*d),
                     });
@@ -1023,7 +1023,7 @@ impl X86_64CodeGen {
             }
             (Loc::Xmm(s), _) => {
                 self.push_lir(X86Inst::MovFp {
-                    size: FpSize::Quad,
+                    size: FpFormat::Binary128,
                     src: XmmOperand::Reg(*s),
                     dst: XmmOperand::Mem(self.int128_lo_mem_loc(&dst_loc)),
                 });
@@ -1031,7 +1031,7 @@ impl X86_64CodeGen {
             }
             (Loc::Stack(_) | Loc::IncomingArg(_), Loc::Xmm(d)) => {
                 self.push_lir(X86Inst::MovFp {
-                    size: FpSize::Quad,
+                    size: FpFormat::Binary128,
                     src: XmmOperand::Mem(self.int128_lo_mem_loc(&src_loc)),
                     dst: XmmOperand::Reg(*d),
                 });

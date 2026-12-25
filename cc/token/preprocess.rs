@@ -859,7 +859,8 @@ pub enum SymbolVisibility {
 }
 
 impl SymbolVisibility {
-    fn from_word(word: &str) -> Option<SymbolVisibility> {
+    /// Parse a visibility keyword (`default`, `internal`, `hidden`, `protected`).
+    pub fn from_word(word: &str) -> Option<SymbolVisibility> {
         match word {
             "default" => Some(SymbolVisibility::Default),
             "internal" => Some(SymbolVisibility::Internal),
@@ -876,6 +877,23 @@ impl SymbolVisibility {
             SymbolVisibility::Internal => "internal",
             SymbolVisibility::Hidden => "hidden",
             SymbolVisibility::Protected => "protected",
+        }
+    }
+
+    /// Whether this visibility keeps symbol binding inside the current DSO
+    /// (`hidden` or `internal`).
+    pub fn binds_locally(self) -> bool {
+        matches!(self, SymbolVisibility::Hidden | SymbolVisibility::Internal)
+    }
+
+    /// The ELF directive name for non-default visibility (`hidden`, `protected`,
+    /// `internal`), or `None` for `default`.
+    pub fn elf_directive(self) -> Option<&'static str> {
+        match self {
+            SymbolVisibility::Default => None,
+            SymbolVisibility::Internal => Some("internal"),
+            SymbolVisibility::Hidden => Some("hidden"),
+            SymbolVisibility::Protected => Some("protected"),
         }
     }
 }

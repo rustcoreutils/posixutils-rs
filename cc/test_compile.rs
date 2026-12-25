@@ -325,7 +325,10 @@ fn compile_here(name: &str, src: &str, flags: &[&str]) -> Compiled {
         debug: o.debug,
         trapping_math: o.trapping_math,
         fp_rounding: o.fp_rounding,
-        default_visibility: o.default_visibility.as_deref(),
+        default_visibility: o
+            .default_visibility
+            .as_deref()
+            .and_then(crate::token::preprocess::SymbolVisibility::from_word),
         tls: target::TlsPolicy {
             shared_code: o.shared || position.is_shared_code(),
             floor: o.tls_model,

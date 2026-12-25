@@ -1587,7 +1587,10 @@ fn process_file(
         } else {
             float::FpRounding::ToNearest
         },
-        default_visibility: args.default_visibility.as_deref(),
+        default_visibility: args
+            .default_visibility
+            .as_deref()
+            .and_then(crate::token::preprocess::SymbolVisibility::from_word),
         tls,
         pic: producing_shared(args) || position.is_pic(),
         semantic_interposition: !args.fno_semantic_interposition,

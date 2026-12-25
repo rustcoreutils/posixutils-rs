@@ -3002,7 +3002,7 @@ pub(crate) struct DeclaredAlias {
     kind: AliasKind,
     is_static: bool,
     weak: bool,
-    visibility: Option<String>,
+    visibility: Option<crate::token::preprocess::SymbolVisibility>,
     pos: Position,
 }
 
@@ -3047,7 +3047,7 @@ impl<'a> super::linearize::Linearizer<'a> {
             kind,
             is_static,
             weak: attrs.weak,
-            visibility: attrs.visibility.clone(),
+            visibility: attrs.visibility,
             pos,
         });
     }
@@ -3172,7 +3172,7 @@ impl<'a> super::linearize::Linearizer<'a> {
             form: a.form,
             is_static: a.is_static,
             weak: a.weak,
-            visibility: a.visibility.clone(),
+            visibility: a.visibility,
         })
     }
 

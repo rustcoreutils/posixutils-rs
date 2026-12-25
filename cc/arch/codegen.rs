@@ -223,35 +223,54 @@ pub struct CodeGenBase<I: LirInst> {
 /// name -- `.bss.x`, `.tdata.x`, `.rodata.x`, `.data.rel.ro.x`, `.data.x`
 /// -- and marked `R` when retained.
 fn own_data_section(global: &crate::ir::GlobalDef, zero_init: bool) -> Directive {
+    use super::lir::SectionKind;
     let name = &global.name;
     let retain = global.symbol_attrs.retain;
-    let r = if retain { "R" } else { "" };
-    let (name, flags) = if global.is_thread_local {
+    let (name, flags, kind) = if global.is_thread_local {
         if global.init.is_all_zero() {
             (
-                format!(".tbss.{name},\"awT{r}\",@nobits"),
+                format!(".tbss.{name}"),
                 SectionFlags::ThreadLocal,
+                SectionKind::Nobits,
             )
         } else {
-            (format!(".tdata.{name}"), SectionFlags::ThreadLocal)
+            (
+                format!(".tdata.{name}"),
+                SectionFlags::ThreadLocal,
+                SectionKind::Progbits,
+            )
         }
     } else if global.is_const {
         if global.init.has_reloc() {
-            (format!(".data.rel.ro.{name}"), SectionFlags::Writable)
+            (
+                format!(".data.rel.ro.{name}"),
+                SectionFlags::Writable,
+                SectionKind::Progbits,
+            )
         } else {
-            (format!(".rodata.{name}"), SectionFlags::ReadOnly)
+            (
+                format!(".rodata.{name}"),
+                SectionFlags::ReadOnly,
+                SectionKind::Progbits,
+            )
         }
     } else if zero_init {
         (
-            format!(".bss.{name},\"aw{r}\",@nobits"),
+            format!(".bss.{name}"),
             SectionFlags::Writable,
+            SectionKind::Nobits,
         )
     } else {
-        (format!(".data.{name}"), SectionFlags::Writable)
+        (
+            format!(".data.{name}"),
+            SectionFlags::Writable,
+            SectionKind::Progbits,
+        )
     };
     Directive::NamedSection {
         name,
         flags,
+        kind,
         retain,
     }
 }
@@ -394,16 +413,20 @@ impl<I: LirInst + EmitAsm> CodeGenBase<I> {
             return;
         }
         let executable = !self.tls.shared_code;
-        let local_visibility =
-            |visibility: Option<&str>| matches!(visibility, Some("hidden" | "internal"));
+        let local_visibility = |visibility: Option<crate::token::preprocess::SymbolVisibility>| {
+            visibility.is_some_and(|v| v.binds_locally())
+        };
         let functions = module
             .functions
             .iter()
             .filter(|f| {
-                let visibility = f.symbol_attrs.visibility.as_deref();
+                let visibility = f.symbol_attrs.visibility;
                 f.is_static
                     || local_visibility(visibility)
-                    || (f.emit && (executable || visibility == Some("protected")))
+                    || (f.emit
+                        && (executable
+                            || visibility
+                                == Some(crate::token::preprocess::SymbolVisibility::Protected)))
             })
             .map(|f| &f.name);
         let objects = module
@@ -411,7 +434,7 @@ impl<I: LirInst + EmitAsm> CodeGenBase<I> {
             .iter()
             .filter(|g| {
                 g.is_static
-                    || local_visibility(g.symbol_attrs.visibility.as_deref())
+                    || local_visibility(g.symbol_attrs.visibility)
                     || (executable && !self.is_common(g))
             })
             .map(|g| &g.name);
@@ -421,12 +444,12 @@ impl<I: LirInst + EmitAsm> CodeGenBase<I> {
             .aliases
             .iter()
             .filter(|a| a.form == crate::parse::ast::AliasForm::Alias)
-            .filter(|a| a.is_static || executable || local_visibility(a.visibility.as_deref()))
+            .filter(|a| a.is_static || executable || local_visibility(a.visibility))
             .map(|a| &a.name);
         let declared = module
             .declared_symbol_attrs
             .iter()
-            .filter(|(_, attrs)| local_visibility(attrs.visibility.as_deref()) && !attrs.weak)
+            .filter(|(_, attrs)| local_visibility(attrs.visibility) && !attrs.weak)
             .map(|(name, _)| name);
         let binds_locally = functions
             .chain(objects)
@@ -466,16 +489,25 @@ impl<I: LirInst + EmitAsm> CodeGenBase<I> {
     /// drop it -- or, retained, must keep it.
     pub fn function_section(&self, func: &Function) -> Option<Directive> {
         let retain = self.retains(&func.symbol_attrs);
-        let name = match &func.symbol_attrs.section {
-            Some(name) => name.clone(),
-            None if (self.layout.function_sections || retain) && self.target.os != Os::MacOS => {
-                format!(".text.{}", func.name)
+        let (name, kind) = match &func.symbol_attrs.section {
+            Some(name) => {
+                let kind = if name.contains(',') {
+                    super::lir::SectionKind::VerbatimFlags
+                } else {
+                    super::lir::SectionKind::Progbits
+                };
+                (name.clone(), kind)
             }
+            None if (self.layout.function_sections || retain) && self.target.os != Os::MacOS => (
+                format!(".text.{}", func.name),
+                super::lir::SectionKind::Progbits,
+            ),
             None => return None,
         };
         Some(Directive::NamedSection {
             name,
             flags: SectionFlags::Code,
+            kind,
             retain,
         })
     }
@@ -727,7 +759,7 @@ impl<I: LirInst + EmitAsm> CodeGenBase<I> {
         }
         self.push_directive(Directive::Text);
         if self.cfi == crate::target::Cfi::DebugFrame {
-            self.push_directive(Directive::Raw(".cfi_sections .debug_frame".into()));
+            self.push_directive(Directive::CfiSectionsDebugFrame);
         }
     }
 
@@ -848,8 +880,8 @@ impl<I: LirInst + EmitAsm> CodeGenBase<I> {
                 self.push_directive(Directive::global(name));
             }
         }
-        if let Some(how) = &func.symbol_attrs.visibility {
-            self.push_directive(Directive::Visibility(Symbol::global(name), how.clone()));
+        if let Some(how) = func.symbol_attrs.visibility {
+            self.push_directive(Directive::Visibility(Symbol::global(name), how));
         }
 
         // A vector-PCS function says so, as gcc's does (AArch64 ELF only).
@@ -951,8 +983,8 @@ impl<I: LirInst + EmitAsm> CodeGenBase<I> {
                     crate::arch::lir::WeakKind::Reference,
                 ));
             }
-            if let Some(how) = &attrs.visibility {
-                self.push_directive(Directive::Visibility(Symbol::global(name), how.clone()));
+            if let Some(how) = attrs.visibility {
+                self.push_directive(Directive::Visibility(Symbol::global(name), how));
             }
         }
     }
@@ -973,8 +1005,8 @@ impl<I: LirInst + EmitAsm> CodeGenBase<I> {
             } else if !alias.is_static {
                 self.push_directive(Directive::Global(sym.clone()));
             }
-            if let Some(how) = &alias.visibility {
-                self.push_directive(Directive::Visibility(sym.clone(), how.clone()));
+            if let Some(how) = alias.visibility {
+                self.push_directive(Directive::Visibility(sym.clone(), how));
             }
             if alias.form == crate::parse::ast::AliasForm::Ifunc {
                 self.push_directive(Directive::Type {
@@ -1034,11 +1066,8 @@ impl<I: LirInst + EmitAsm> CodeGenBase<I> {
             && !global.symbol_attrs.weak
             && global.symbol_attrs.visibility.is_none();
         if !size.is_zero() && self.is_common(global) {
-            if let Some(how) = &global.symbol_attrs.visibility {
-                self.push_directive(Directive::Visibility(
-                    Symbol::global(&global.name),
-                    how.clone(),
-                ));
+            if let Some(how) = global.symbol_attrs.visibility {
+                self.push_directive(Directive::Visibility(Symbol::global(&global.name), how));
             }
             self.push_directive(Directive::Comm {
                 sym: Symbol::global(&global.name),
@@ -1069,9 +1098,15 @@ impl<I: LirInst + EmitAsm> CodeGenBase<I> {
         // Select appropriate section for TLS vs regular data
         if let Some(name) = &named_section {
             let flags = self.named_sections[name];
+            let kind = if name.contains(',') {
+                super::lir::SectionKind::VerbatimFlags
+            } else {
+                super::lir::SectionKind::Progbits
+            };
             self.push_directive(Directive::NamedSection {
                 name: name.clone(),
                 flags,
+                kind,
                 retain,
             });
         } else if own_section {
@@ -1109,11 +1144,8 @@ impl<I: LirInst + EmitAsm> CodeGenBase<I> {
                 self.push_directive(Directive::global(&global.name));
             }
         }
-        if let Some(how) = &global.symbol_attrs.visibility {
-            self.push_directive(Directive::Visibility(
-                Symbol::global(&global.name),
-                how.clone(),
-            ));
+        if let Some(how) = global.symbol_attrs.visibility {
+            self.push_directive(Directive::Visibility(Symbol::global(&global.name), how));
         }
 
         // Alignment, before `.type` and `.size` as gcc writes it: they
@@ -1221,11 +1253,8 @@ impl<I: LirInst + EmitAsm> CodeGenBase<I> {
                 self.push_directive(Directive::global(&global.name));
             }
         }
-        if let Some(how) = &global.symbol_attrs.visibility {
-            self.push_directive(Directive::Visibility(
-                Symbol::global(&global.name),
-                how.clone(),
-            ));
+        if let Some(how) = global.symbol_attrs.visibility {
+            self.push_directive(Directive::Visibility(Symbol::global(&global.name), how));
         }
         // Three pointers; keep them pointer-aligned whatever precedes them.
         self.push_directive(Directive::Align(3));
@@ -1536,7 +1565,7 @@ impl<I: LirInst + EmitAsm> CodeGenBase<I> {
 
         self.push_directive(Directive::Text);
         if self.cfi == crate::target::Cfi::DebugFrame {
-            self.push_directive(Directive::Raw(".cfi_sections .debug_frame".into()));
+            self.push_directive(Directive::CfiSectionsDebugFrame);
         }
     }
 
@@ -1556,7 +1585,7 @@ impl<I: LirInst + EmitAsm> CodeGenBase<I> {
         }
         self.push_directive(Directive::Text);
         if self.cfi == crate::target::Cfi::DebugFrame {
-            self.push_directive(Directive::Raw(".cfi_sections .debug_frame".into()));
+            self.push_directive(Directive::CfiSectionsDebugFrame);
         }
     }
 
@@ -1576,7 +1605,7 @@ impl<I: LirInst + EmitAsm> CodeGenBase<I> {
         }
         self.push_directive(Directive::Text);
         if self.cfi == crate::target::Cfi::DebugFrame {
-            self.push_directive(Directive::Raw(".cfi_sections .debug_frame".into()));
+            self.push_directive(Directive::CfiSectionsDebugFrame);
         }
     }
 }

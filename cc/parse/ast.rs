@@ -3195,7 +3195,7 @@ pub struct SymbolAttrs {
     pub section: Option<String>,
     /// `visibility("...")`: ELF visibility, verbatim -- "default", "hidden",
     /// "protected" or "internal".
-    pub visibility: Option<String>,
+    pub visibility: Option<crate::token::preprocess::SymbolVisibility>,
     /// `alias("target")` or `ifunc("resolver")`: this declaration is not a
     /// reference to storage defined elsewhere but a name for a symbol this
     /// translation unit defines. Becomes an `ir::SymbolAlias`, never a
@@ -3306,7 +3306,7 @@ impl SymbolAttrs {
             self.section = other.section.clone();
         }
         if other.visibility.is_some() {
-            self.visibility = other.visibility.clone();
+            self.visibility = other.visibility;
         }
         if other.alias.is_some() {
             self.alias = other.alias.clone();

@@ -2365,10 +2365,11 @@ fn test_object_definition_inherits_declaration_attrs() {
             .map(|g| g.symbol_attrs.clone())
             .expect("defined")
     };
-    assert_eq!(attrs("a").visibility.as_deref(), Some("default"));
-    assert_eq!(attrs("b").visibility.as_deref(), Some("protected"));
+    use crate::token::preprocess::SymbolVisibility::{Default, Hidden, Protected};
+    assert_eq!(attrs("a").visibility, Some(Default));
+    assert_eq!(attrs("b").visibility, Some(Protected));
     assert!(attrs("c").weak);
-    assert_eq!(attrs("c").visibility.as_deref(), Some("hidden"));
+    assert_eq!(attrs("c").visibility, Some(Hidden));
     assert!(module.declared_symbol_attrs.is_empty());
 }
 

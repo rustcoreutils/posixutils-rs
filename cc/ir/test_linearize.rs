@@ -1573,7 +1573,7 @@ fn test_alias_declarations_become_symbol_aliases() {
             form: crate::parse::ast::AliasForm::Alias,
             is_static,
             weak,
-            visibility: vis.map(str::to_string),
+            visibility: vis.and_then(crate::token::preprocess::SymbolVisibility::from_word),
         }
     };
     assert_eq!(
@@ -1625,7 +1625,7 @@ fn test_alias_through_a_name_with_an_inline_body() {
         .aliases
         .iter()
         .map(|a| {
-            let vis = a.visibility.as_deref();
+            let vis = a.visibility.map(|v| v.spelling());
             (undecorated(&a.name), undecorated(&a.target), a.weak, vis)
         })
         .collect();
@@ -1671,7 +1671,7 @@ fn test_ifunc_declarations_become_indirect_functions() {
         form: AliasForm::Ifunc,
         is_static,
         weak: false,
-        visibility: vis.map(str::to_string),
+        visibility: vis.and_then(crate::token::preprocess::SymbolVisibility::from_word),
     };
     assert_eq!(
         module.aliases,

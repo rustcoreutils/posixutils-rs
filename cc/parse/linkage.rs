@@ -260,7 +260,7 @@ impl Parser<'_> {
         name: StringId,
         linkage: Linkage,
         is_fn: bool,
-        slot: &mut Option<String>,
+        slot: &mut Option<crate::token::preprocess::SymbolVisibility>,
     ) {
         if linkage != Linkage::External {
             return;
@@ -270,10 +270,10 @@ impl Parser<'_> {
             return;
         };
         if slot.is_none() && !linked.visibility_given {
-            *slot = pushed.map(|how| how.spelling().to_string());
+            *slot = pushed;
             if is_fn && slot.is_some() {
                 let declared = self.declared_fn_attrs.entry(name).or_default();
-                declared.symbol.visibility = slot.clone();
+                declared.symbol.visibility = *slot;
             }
         }
         linked.visibility_given |= slot.is_some();

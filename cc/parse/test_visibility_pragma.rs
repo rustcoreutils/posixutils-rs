@@ -44,14 +44,16 @@ fn visibilities(src: &str) -> Vec<(String, Option<String>)> {
         match item {
             ExternalDecl::FunctionDef(f) => out.push((
                 strings.get(f.name).to_string(),
-                f.attrs.symbol.visibility.clone(),
+                f.attrs.symbol.visibility.map(|v| v.spelling().to_string()),
             )),
             ExternalDecl::Declaration(d) => {
                 for decl in &d.declarators {
                     let name = symbols.get(decl.symbol).name;
                     out.push((
                         strings.get(name).to_string(),
-                        decl.symbol_attrs.visibility.clone(),
+                        decl.symbol_attrs
+                            .visibility
+                            .map(|v| v.spelling().to_string()),
                     ));
                 }
             }

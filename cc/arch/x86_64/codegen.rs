@@ -571,15 +571,7 @@ impl X86_64CodeGen {
             self.base.push_directive(Directive::Align(4));
             self.base.push_directive(Directive::local_label(&label));
 
-            // Emit the 16 bytes as .byte directives
-            let mut byte_str = String::from(".byte ");
-            for (i, b) in bytes.iter().enumerate() {
-                if i > 0 {
-                    byte_str.push_str(", ");
-                }
-                byte_str.push_str(&format!("0x{:02x}", b));
-            }
-            self.base.push_directive(Directive::Raw(byte_str));
+            self.base.push_directive(Directive::Bytes(bytes.to_vec()));
         }
     }
 
@@ -596,14 +588,7 @@ impl X86_64CodeGen {
             let label = crate::arch::lir::internal_label("quad_const", key);
             self.base.push_directive(Directive::Align(4));
             self.base.push_directive(Directive::local_label(&label));
-            let mut byte_str = String::from(".byte ");
-            for (i, b) in bytes.iter().enumerate() {
-                if i > 0 {
-                    byte_str.push_str(", ");
-                }
-                byte_str.push_str(&b.to_string());
-            }
-            self.base.push_directive(Directive::Raw(byte_str));
+            self.base.push_directive(Directive::Bytes(bytes.to_vec()));
         }
         self.base.push_directive(Directive::Text);
     }
@@ -626,8 +611,7 @@ impl X86_64CodeGen {
 
             // Emit as .quad (8 bytes)
             let bits = value.to_bits();
-            self.base
-                .push_directive(Directive::Raw(format!(".quad 0x{:016x}", bits)));
+            self.base.push_directive(Directive::Quad(bits as i64));
         }
     }
 
@@ -1817,7 +1801,7 @@ impl X86_64CodeGen {
             text.push_str(&super::lir::retpoline_thunk_definition(None));
         }
         if !text.is_empty() {
-            self.base.push_directive(Directive::Verbatim(text));
+            self.base.push_directive(Directive::RetpolineThunks(text));
         }
     }
 }

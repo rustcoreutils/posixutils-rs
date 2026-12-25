@@ -3692,8 +3692,8 @@ impl Function {
             return true;
         }
         let exported = matches!(
-            self.symbol_attrs.visibility.as_deref(),
-            None | Some("default")
+            self.symbol_attrs.visibility,
+            None | Some(crate::token::preprocess::SymbolVisibility::Default)
         );
         exports_interposable && exported && !self.is_inline
     }
@@ -4518,8 +4518,8 @@ pub struct SymbolAlias {
     pub is_static: bool,
     /// `weak`: `.weak` rather than `.globl`.
     pub weak: bool,
-    /// `visibility("...")`, verbatim, as on any other symbol.
-    pub visibility: Option<String>,
+    /// `visibility("...")`, parsed to [`crate::token::preprocess::SymbolVisibility`].
+    pub visibility: Option<crate::token::preprocess::SymbolVisibility>,
 }
 
 // Module (Translation Unit)
@@ -4539,13 +4539,14 @@ impl Module {
     /// bound, through the PLT, to whatever the executable exported under the
     /// same names: a CPython extension carrying its own copy of the parser
     /// ran the interpreter's instead.
-    pub fn apply_default_visibility(&mut self, how: &str) {
-        if how == "default" {
+    pub fn apply_default_visibility(&mut self, how: crate::token::preprocess::SymbolVisibility) {
+        if how == crate::token::preprocess::SymbolVisibility::Default {
             return;
         }
-        let set = |slot: &mut Option<String>, is_static: bool| {
+        let set = |slot: &mut Option<crate::token::preprocess::SymbolVisibility>,
+                   is_static: bool| {
             if !is_static && slot.is_none() {
-                *slot = Some(how.to_string());
+                *slot = Some(how);
             }
         };
         for func in self.functions.iter_mut().filter(|f| f.emit) {
@@ -5312,9 +5313,10 @@ mod tests {
     /// and nothing else: not an inline definition, which defines nothing.
     #[test]
     fn default_visibility_applies_to_external_definitions_only() {
+        use crate::token::preprocess::SymbolVisibility;
         let types = TypeTable::new(&Target::host());
         let mut public = Function::new("public", types.int_id);
-        public.symbol_attrs.visibility = Some("default".into());
+        public.symbol_attrs.visibility = Some(SymbolVisibility::Default);
         let plain = Function::new("plain", types.int_id);
         let mut local = Function::new("local", types.int_id);
         local.is_static = true;
@@ -5334,24 +5336,32 @@ mod tests {
             ..Default::default()
         };
 
-        module.apply_default_visibility("hidden");
-        let vis: Vec<Option<&str>> = module
+        module.apply_default_visibility(SymbolVisibility::Hidden);
+        let vis: Vec<_> = module
             .functions
             .iter()
-            .map(|f| f.symbol_attrs.visibility.as_deref())
+            .map(|f| f.symbol_attrs.visibility)
             .collect();
-        assert_eq!(vis, [Some("default"), Some("hidden"), None, None]);
         assert_eq!(
-            module.globals[0].symbol_attrs.visibility.as_deref(),
-            Some("hidden")
+            vis,
+            [
+                Some(SymbolVisibility::Default),
+                Some(SymbolVisibility::Hidden),
+                None,
+                None
+            ]
         );
-        assert_eq!(module.aliases[0].visibility.as_deref(), Some("hidden"));
+        assert_eq!(
+            module.globals[0].symbol_attrs.visibility,
+            Some(SymbolVisibility::Hidden)
+        );
+        assert_eq!(module.aliases[0].visibility, Some(SymbolVisibility::Hidden));
 
         let mut untouched = Module {
             functions: vec![Function::new("f", types.int_id)],
             ..Default::default()
         };
-        untouched.apply_default_visibility("default");
+        untouched.apply_default_visibility(SymbolVisibility::Default);
         assert_eq!(untouched.functions[0].symbol_attrs.visibility, None);
     }
 

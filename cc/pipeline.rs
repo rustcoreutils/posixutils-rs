@@ -76,7 +76,7 @@ pub struct CodegenOptions<'a> {
     /// `-frounding-math` (dynamic) rather than `-fno-rounding-math`.
     pub fp_rounding: crate::float::FpRounding,
     /// `-fvisibility=`.
-    pub default_visibility: Option<&'a str>,
+    pub default_visibility: Option<crate::token::preprocess::SymbolVisibility>,
     /// What thread-local accesses may assume: whether the code is for a
     /// shared object (`-shared`, `-fpic`, `-fPIC`), and `-ftls-model=`.
     pub tls: crate::target::TlsPolicy,

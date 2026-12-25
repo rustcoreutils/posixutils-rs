@@ -685,7 +685,10 @@ impl AttributeList {
                 "weak" => out.weak = true,
                 "used" => out.used = true,
                 "section" => out.section = text(attr),
-                "visibility" => out.visibility = text(attr),
+                "visibility" => {
+                    out.visibility = text(attr)
+                        .and_then(|v| crate::token::preprocess::SymbolVisibility::from_word(&v))
+                }
                 "alias" => out.alias = alias(attr, AliasForm::Alias),
                 "ifunc" => out.alias = alias(attr, AliasForm::Ifunc),
                 "uninitialized" => out.uninitialized = true,

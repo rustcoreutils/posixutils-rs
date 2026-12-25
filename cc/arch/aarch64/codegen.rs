@@ -281,7 +281,8 @@ impl Aarch64CodeGen {
         self.base.emit_header();
         if self.base.target.os != Os::MacOS {
             let directive = self.base.target.aarch64_isa.asm_arch_directive();
-            self.base.push_directive(Directive::Raw(directive));
+            self.base
+                .push_directive(Directive::ArchDirective(directive));
         }
     }
 

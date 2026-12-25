@@ -969,6 +969,17 @@ pub enum SectionFlags {
     Code,
 }
 
+/// Whether an ELF section carries initialized bytes (`@progbits`), zero-fill
+/// storage (`@nobits`, e.g. `.bss.*` / `.tbss.*`), or user-supplied verbatim
+/// section flags (from `__attribute__((section("name,\"flags\"...")))`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SectionKind {
+    #[default]
+    Progbits,
+    Nobits,
+    VerbatimFlags,
+}
+
 /// Assembler directives that are common across architectures.
 /// These control the assembler behavior, emit data, or provide metadata.
 #[derive(Debug, Clone, PartialEq)]
@@ -1012,6 +1023,7 @@ pub enum Directive {
     NamedSection {
         name: String,
         flags: SectionFlags,
+        kind: SectionKind,
         retain: bool,
     },
 
@@ -1022,9 +1034,10 @@ pub enum Directive {
     /// `.weak` outright, so which of the two this is has to be carried here.
     Weak(Symbol, WeakKind),
 
-    /// ELF symbol visibility from `__attribute__((visibility("...")))`.
-    /// Mach-O has only `.private_extern`, which corresponds to "hidden".
-    Visibility(Symbol, String),
+    /// Symbol visibility from `__attribute__((visibility("...")))` or
+    /// `-fvisibility=` / `#pragma GCC visibility`. Mach-O has only
+    /// `.private_extern`, which corresponds to `Hidden`/`Internal`.
+    Visibility(Symbol, crate::token::preprocess::SymbolVisibility),
 
     /// Switch to thread-local data section (.section .tdata or __DATA,__thread_data)
     Tdata,
@@ -1318,6 +1331,19 @@ pub enum Directive {
     /// (ELF only; immediately followed by restoring the function's section).
     PatchableEntryRecord { label: String },
 
+    /// `.byte b0, b1, ...` — emit a contiguous sequence of raw bytes (used for
+    /// floating-point constant pools and coalesced byte data).
+    Bytes(Vec<u8>),
+
+    /// `.cfi_sections .debug_frame` — route CFI records to `.debug_frame`.
+    CfiSectionsDebugFrame,
+
+    /// Architecture/ISA header directive (e.g. `.arch armv8-a+fp16` on AArch64 ELF).
+    ArchDirective(String),
+
+    /// Comdat retpoline thunk definitions emitted at unit end on x86-64.
+    RetpolineThunks(String),
+
     /// A file-scope asm's text, written exactly as the source gave it and
     /// ended with a newline, as gcc writes it.
     Verbatim(String),
@@ -1496,6 +1522,7 @@ impl EmitAsm for Directive {
             Directive::NamedSection {
                 name,
                 flags,
+                kind,
                 retain,
             } => match target.os {
                 // Mach-O names a segment and a section together, and the
@@ -1504,25 +1531,32 @@ impl EmitAsm for Directive {
                     let _ = writeln!(out, ".section {}", name);
                 }
                 // ELF needs the flags, or the section is neither allocated nor
-                // writable and the object never reaches memory at run time. A
-                // name that already carries its own flags is passed through.
+                // writable and the object never reaches memory at run time.
                 _ => {
-                    if name.contains(',') {
+                    if *kind == SectionKind::VerbatimFlags {
                         let _ = writeln!(out, ".section {}", name);
                     } else {
-                        // Read-only data asked for a named section is still
-                        // read-only: spelling it "aw" put it in a writable
-                        // segment and lost its page protection.
                         let r = if *retain { "R" } else { "" };
-                        let flags = match flags {
+                        let flag_str = match flags {
                             SectionFlags::Code => format!("\"ax{r}\""),
                             SectionFlags::ReadOnly => format!("\"a{r}\""),
                             SectionFlags::Writable => format!("\"aw{r}\""),
                             // Without `T` a thread-local symbol in it is
                             // an assembler error.
-                            SectionFlags::ThreadLocal => format!("\"awT{r}\",@progbits"),
+                            SectionFlags::ThreadLocal => format!("\"awT{r}\""),
                         };
-                        let _ = writeln!(out, ".section {},{}", name, flags);
+                        match (kind, flags) {
+                            (SectionKind::Nobits, _) => {
+                                let _ = writeln!(out, ".section {},{},@nobits", name, flag_str);
+                            }
+                            (SectionKind::Progbits, SectionFlags::ThreadLocal) => {
+                                let _ = writeln!(out, ".section {},{},@progbits", name, flag_str);
+                            }
+                            (SectionKind::Progbits, _) => {
+                                let _ = writeln!(out, ".section {},{}", name, flag_str);
+                            }
+                            (SectionKind::VerbatimFlags, _) => unreachable!(),
+                        }
                     }
                 }
             },
@@ -1552,18 +1586,16 @@ impl EmitAsm for Directive {
             Directive::Visibility(sym, how) => match target.os {
                 // Mach-O expresses only "not exported from this image".
                 Os::MacOS => {
-                    if how == "hidden" || how == "internal" {
+                    if how.binds_locally() {
                         let _ = writeln!(out, ".private_extern {}", sym.format_for_target(target));
                     }
                 }
                 // ELF has a directive for each visibility *except* the default
                 // one, which is the absence of them -- `.default` is not a
-                // pseudo-op, and emitting it fails the assembler. CPython puts
-                // `visibility("default")` on every public function, so this is
-                // the common case rather than a corner.
+                // pseudo-op, and emitting it fails the assembler.
                 _ => {
-                    if matches!(how.as_str(), "hidden" | "protected" | "internal") {
-                        let _ = writeln!(out, ".{} {}", how, sym.format_for_target(target));
+                    if let Some(dir) = how.elf_directive() {
+                        let _ = writeln!(out, ".{} {}", dir, sym.format_for_target(target));
                     }
                 }
             },
@@ -1958,7 +1990,8 @@ impl EmitAsm for Directive {
 
             // Misc
             Directive::Comment(text) => {
-                let _ = writeln!(out, "# {}", text);
+                let prefix = super::codegen::asm_comment_prefix(target);
+                let _ = writeln!(out, "{} {}", prefix, text);
             }
             Directive::Blank => {
                 let _ = writeln!(out);
@@ -2013,7 +2046,25 @@ impl EmitAsm for Directive {
                      \t.p2align 3\n\t{word}\t{label}"
                 );
             }
-            Directive::Verbatim(text) => {
+            Directive::Bytes(bytes) => {
+                if !bytes.is_empty() {
+                    let _ = write!(out, "    .byte ");
+                    for (i, b) in bytes.iter().enumerate() {
+                        if i > 0 {
+                            let _ = write!(out, ", ");
+                        }
+                        let _ = write!(out, "0x{:02x}", b);
+                    }
+                    let _ = writeln!(out);
+                }
+            }
+            Directive::CfiSectionsDebugFrame => {
+                let _ = writeln!(out, "    .cfi_sections .debug_frame");
+            }
+            Directive::ArchDirective(text) => {
+                let _ = writeln!(out, "    {}", text);
+            }
+            Directive::RetpolineThunks(text) | Directive::Verbatim(text) => {
                 let _ = writeln!(out, "{}", text);
             }
         }
@@ -2030,6 +2081,10 @@ impl Directive {
                 Arch::X86_64 => 1,
             }),
             Directive::Byte(_) => EncodedLen::Exact(1),
+            Directive::Bytes(bytes) => match u32::try_from(bytes.len()) {
+                Ok(n) => EncodedLen::Exact(n),
+                Err(_) => EncodedLen::Unsizable,
+            },
             Directive::Short(_) | Directive::TwoBytes(_) => EncodedLen::Exact(2),
             Directive::Long(_) | Directive::LongSym(_) => EncodedLen::Exact(4),
             Directive::Quad(_) | Directive::QuadSym(_) | Directive::QuadSymOffset(_, _) => {
@@ -2105,7 +2160,10 @@ impl Directive {
             | Directive::Blank
             | Directive::UnitEnd
             | Directive::FeatureNote(_)
-            | Directive::PatchableEntryRecord { .. } => EncodedLen::Exact(0),
+            | Directive::PatchableEntryRecord { .. }
+            | Directive::CfiSectionsDebugFrame
+            | Directive::ArchDirective(_)
+            | Directive::RetpolineThunks(_) => EncodedLen::Exact(0),
         }
     }
 }

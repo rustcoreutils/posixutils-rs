@@ -2947,9 +2947,10 @@ mod tests {
         let types = TypeTable::new(&Target::host());
         let exported = Function::new("exported", types.int_id);
         let mut hidden = Function::new("hidden", types.int_id);
-        hidden.symbol_attrs.visibility = Some("hidden".into());
+        hidden.symbol_attrs.visibility = Some(crate::token::preprocess::SymbolVisibility::Hidden);
         let mut protected = Function::new("protected", types.int_id);
-        protected.symbol_attrs.visibility = Some("protected".into());
+        protected.symbol_attrs.visibility =
+            Some(crate::token::preprocess::SymbolVisibility::Protected);
         let mut inline = Function::new("inline", types.int_id);
         inline.is_inline = true;
         let mut local = Function::new("local", types.int_id);

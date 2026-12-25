@@ -7,7 +7,7 @@
 // SPDX-License-Identifier: MIT
 //
 // `__attribute__((ms_abi))`: the diagnostic half, compiled in process. The
-// interop half, against gcc in every pairing, is `tests/codegen/ms_abi.rs`.
+// interop half, against gcc in every pairing, is `tests/abi_calls/ms_abi.rs`.
 //
 
 use posixutils_cc::test_compile::compile_expect_warning_with;
@@ -15,7 +15,7 @@ use posixutils_cc::test_compile::compile_expect_warning_with;
 /// gcc for aarch64 has no `ms_abi` or `sysv_abi`: it warns that each is
 /// ignored, and the function keeps the native convention. So does c17 --
 /// the warning is in the attributes group. The run against gcc is
-/// `codegen_ms_abi_is_ignored_on_aarch64` in `tests/codegen/ms_abi.rs`.
+/// `codegen_ms_abi_is_ignored_on_aarch64` in `tests/abi_calls/ms_abi.rs`.
 #[test]
 fn codegen_ms_abi_is_ignored_on_aarch64_with_a_warning() {
     let src = "__attribute__((ms_abi)) long f(long a);\n\
@@ -59,7 +59,7 @@ fn codegen_ms_abi_does_not_save_a_global_register() {
 /// gcc gives its initializer, so neither compiler has anything to say; c17
 /// warned that `getfp` returned the wrong type, and that `arr`, an array of
 /// such pointers, took an attribute only a function type takes. The calls
-/// are run in `tests/codegen/ms_abi.rs`.
+/// are run in `tests/abi_calls/ms_abi.rs`.
 #[test]
 fn codegen_fn_type_attribute_in_a_group_is_the_pointed_functions() {
     use crate::common::asm_probe::{asm_for_with, AARCH64_LINUX};

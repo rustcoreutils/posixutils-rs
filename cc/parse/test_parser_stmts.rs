@@ -9,8 +9,6 @@
 // Parser unit tests: statements, declarations, and declarators
 //
 
-#![allow(clippy::approx_constant)]
-
 use super::test_parser::{check_name, parse_tu};
 use crate::parse::ast::{
     BinaryOp, BlockItem, Declaration, ExprKind, ExternalDecl, ForInit, FunctionDef, Label,

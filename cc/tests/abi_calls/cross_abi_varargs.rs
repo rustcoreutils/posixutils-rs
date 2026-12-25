@@ -9,7 +9,7 @@
 // Variadic calls and stack-passed arguments that have to be run: a
 // round trip on the host, and c17 against gcc under qemu. The assembly
 // assertions for the same shapes compile in process, in
-// `cc/test_asm/codegen_cross_abi_varargs.rs`.
+// `cc/tests/abi_calls/cross_abi_varargs_asm.rs`.
 //
 
 use crate::common::{aarch64_cross_available, create_c_file, cross_link_and_run, run_c17};

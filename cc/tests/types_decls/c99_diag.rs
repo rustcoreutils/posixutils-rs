@@ -14,7 +14,7 @@ use posixutils_cc::test_compile::{
 };
 
 // ============================================================================
-// tests/c99/features.rs:
+// tests/exprs_ops/c99_features.rs:
 // C99 Features Mega-Test
 //
 // Consolidates: VLA, inline, varargs, array_param_qualifiers tests
@@ -161,7 +161,7 @@ fn c99_flexible_array_member_nested_initializer_reports_each_element_once() {
 }
 
 // ============================================================================
-// tests/c99/func_name.rs:
+// tests/exprs_ops/func_name.rs:
 // `__func__` (C17 6.4.2.2): implicitly `static const char __func__[] =
 // "function-name";`. c17 typed it `char *`, so `sizeof __func__` was the size
 // of a pointer, `_Generic` picked `char *`, and writing through it was
@@ -188,7 +188,7 @@ fn func_name_outside_a_function() {
 }
 
 // ============================================================================
-// tests/c99/machine_modes.rs:
+// tests/types_decls/mode_attribute_diag.rs:
 // The `mode` attribute's named modes: `byte` and `unwind_word` were left
 // unimplemented, warned, and kept the declared type's size -- 4 bytes where
 // gcc gives 1 and 8.
@@ -209,7 +209,7 @@ fn mode_byte_and_unwind_word() {
 }
 
 // ============================================================================
-// tests/c99/types.rs:
+// tests/types_decls/types.rs:
 // C99 Types Mega-Test
 //
 // Consolidates: longlong, bool, complex tests

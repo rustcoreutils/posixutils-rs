@@ -299,7 +299,7 @@ fn diagnostics_binary128_suffixes_need_a_floating_constant() {
     );
 }
 
-// ==== residual — a zero-parameter prototype's call arity (C17 6.5.2.2p2) ====
+// ==== Zero-parameter prototype call arity (C17 6.5.2.2p2) ====
 
 /// `int f(void)` and `int f()` are different types, not the same type spelled
 /// two ways: C17 6.7.6.3p14 makes an empty *identifier* list supply no

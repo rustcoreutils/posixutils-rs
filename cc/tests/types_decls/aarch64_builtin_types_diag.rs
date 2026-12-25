@@ -9,7 +9,7 @@
 // gcc's aarch64 builtin types -- the AdvSIMD vectors (`__Float32x4_t`) and
 // the SVE vectors (`__SVFloat32_t`) -- and `__attribute__((aarch64_vector_pcs))`,
 // compile-only. glibc's <math.h> declares its vector math functions with all
-// three on aarch64. The runtime cases are in tests/codegen/aarch64_builtin_types.rs.
+// three on aarch64. The runtime cases are in tests/types_decls/aarch64_builtin_types.rs.
 // Each expectation was measured against aarch64-linux-gnu-gcc 13.
 //
 
@@ -299,7 +299,7 @@ fn vector_pcs_is_part_of_the_function_type() {
 }
 
 /// A definition is compiled, as gcc compiles one, with nothing to say:
-/// its frame preserves all of q8-q23 (`test_asm/codegen_vector_pcs.rs`).
+/// its frame preserves all of q8-q23 (`tests/abi_calls/vector_pcs_asm.rs`).
 #[test]
 fn vector_pcs_definition_is_accepted() {
     let stderr = compile_accepted(

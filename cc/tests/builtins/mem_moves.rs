@@ -15,7 +15,7 @@
 // `memcpy`: the blocks cannot overlap.
 //
 
-// The assembly cases are unit tests in cc/test_asm/builtins_mem_moves.rs.
+// The assembly cases are unit tests in cc/tests/builtins/mem_moves_asm.rs.
 
 use crate::common::{compile_and_run, compile_and_run_aarch64};
 

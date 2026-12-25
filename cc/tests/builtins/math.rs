@@ -10,7 +10,7 @@
 //
 // Consolidates: nan, nans, flt_rounds tests, and every run-only program of
 // this file that shares a link line. Assembly and compile-only cases are
-// unit tests in cc/test_asm/builtins_math.rs.
+// unit tests in cc/tests/builtins/math_asm.rs.
 //
 
 use crate::common::{compile_and_run, compile_and_run_aarch64};
@@ -435,7 +435,7 @@ int main(void)
 /// builtins_return_address_and_cache, and the run halves of
 /// builtins_math_h_signbit_and_copysign and
 /// builtins_sign_ops_in_constant_expressions (their assembly and diagnostic halves
-/// are unit tests in cc/test_asm/builtins_math.rs).
+/// are unit tests in cc/tests/builtins/math_asm.rs).
 #[test]
 fn builtins_math_host_mega() {
     let code = r#"
@@ -891,7 +891,7 @@ int main(void)
 ///
 /// c17 narrows where it computes the answer itself, as gcc does once
 /// optimizing; `builtins_math_narrowing_computes_in_place` (a unit test in
-/// cc/test_asm/builtins_math.rs) pins that down on the assembly.
+/// cc/tests/builtins/math_asm.rs) pins that down on the assembly.
 #[test]
 fn builtins_exactly_rounding_math_narrows_to_its_float_form() {
     let code = r#"
@@ -1062,7 +1062,7 @@ fn builtins_bare_complex_accessors() {
     }
 
     // The function-pointer half runs in builtins_math_mega; the assembly
-    // half is a unit test in cc/test_asm/builtins_math.rs.
+    // half is a unit test in cc/tests/builtins/math_asm.rs.
 }
 
 // ============================================================================
@@ -1103,7 +1103,7 @@ fn builtins_fabs_needs_no_libm() {
     if let Some(rc) = compile_and_run_aarch64("fabs_no_libm_a64_o2", FABS_PROGRAM, "-O2") {
         assert_eq!(rc, 0);
     }
-    // The assembly half is a unit test in cc/test_asm/builtins_math.rs.
+    // The assembly half is a unit test in cc/tests/builtins/math_asm.rs.
 }
 
 // Linked without -lm on purpose, like the test above: `fabsl` is a sign-bit
@@ -1179,7 +1179,7 @@ fn builtins_fabsl_needs_no_libm() {
     if let Some(rc) = compile_and_run_aarch64("fabsl_no_libm_a64_o2", FABSL_PROGRAM, "-O2") {
         assert_eq!(rc, 0);
     }
-    // The assembly half is a unit test in cc/test_asm/builtins_math.rs.
+    // The assembly half is a unit test in cc/tests/builtins/math_asm.rs.
 }
 
 // ============================================================================

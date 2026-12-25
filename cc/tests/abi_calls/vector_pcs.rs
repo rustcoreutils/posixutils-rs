@@ -11,7 +11,7 @@
 // c17-defined vector-PCS function, and hands back what the registers hold
 // afterwards, which the vector procedure call standard says is what they
 // held before. The assembly half of the tests is
-// `test_asm/codegen_vector_pcs.rs`.
+// `tests/abi_calls/vector_pcs_asm.rs`.
 //
 
 use crate::common::{aarch64_cross_available, run_c17, work_dir, AARCH64_TARGET_ARGS};

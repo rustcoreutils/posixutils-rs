@@ -6,7 +6,7 @@
 // file in the root directory of this project.
 // SPDX-License-Identifier: MIT
 //
-// Compile-only cases of tests/codegen/types_exprs.rs, in process: static
+// Compile-only cases of tests/exprs_ops/types_exprs.rs, in process: static
 // initializers that are not constant expressions, and the width of a function
 // address converted to an integer.
 //

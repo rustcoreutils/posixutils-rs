@@ -9,7 +9,7 @@
 // `-fstack-protector` at run time: an array overrun that reaches the canary
 // ends the program in `__stack_chk_fail`, and a protected program that
 // overruns nothing runs as it would without the option. Which functions get
-// a canary is `test_asm/codegen_stack_protector.rs`.
+// a canary is `tests/abi_calls/stack_protector_asm.rs`.
 //
 
 use crate::common::{compile_and_capture_aarch64, create_c_file, run_c17};

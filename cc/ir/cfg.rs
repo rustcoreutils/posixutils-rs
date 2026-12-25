@@ -387,7 +387,7 @@ impl Function {
                 // every mid-block edge (`asm goto`) into a block with phis,
                 // even when `b.children.len() == 1` or `into.parents.len() == 1`:
                 // copies placed before `b`'s terminator execute AFTER a
-                // mid-block jump has already left `b` (IRCORE-1).
+                // mid-block jump has already left `b`.
                 let is_mid_block = b.names_mid_block_edge_to(s) && !into.starts_with_landing_pad();
                 if (multi_succ && into.parents.len() >= 2) || is_mid_block {
                     edges.push((b.id, s));

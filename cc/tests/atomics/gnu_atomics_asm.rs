@@ -6,7 +6,7 @@
 // file in the root directory of this project.
 // SPDX-License-Identifier: MIT
 //
-// Assembly and compile-only cases of tests/builtins/gnu_atomics.rs, in process.
+// Assembly and compile-only cases of tests/atomics/gnu_atomics.rs, in process.
 //
 
 use posixutils_cc::test_compile::{asm_for, compile_expect_no_diagnostic, compile_expect_warning};

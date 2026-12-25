@@ -1384,7 +1384,7 @@ mod tests {
         );
     }
 
-    /// BECORE-4: asm-labeled functions and globals keep clean section names
+    /// asm-labeled functions and globals keep clean section names
     /// under `-ffunction-sections -fdata-sections` (no 0x01 bytes) and emit
     /// both `DW_AT_name` (C name) and `DW_AT_linkage_name` (asm label).
     #[test]
@@ -1424,7 +1424,7 @@ mod tests {
         );
     }
 
-    /// BECORE-4: on Mach-O, `__asm__("...")` suppresses the leading `_`
+    /// on Mach-O, `__asm__("...")` suppresses the leading `_`
     /// prefix for definitions, calls, and extern references without any
     /// in-band sentinel byte.
     #[test]

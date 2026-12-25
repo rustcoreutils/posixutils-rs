@@ -78,7 +78,7 @@ int main(void) {
 }
 "#;
     assert_eq!(compile_and_run("builtins_position", src, &[]), 0);
-    // The diagnostic half is a unit test in cc/test_asm/builtins_gnu_batch.rs.
+    // The diagnostic half is a unit test in cc/tests/builtins/gnu_batch_asm.rs.
 }
 
 /// x86-64 CPU detection reads libgcc's `__cpu_model` as gcc's code does.
@@ -98,7 +98,7 @@ int main(void) {
 }
 "#;
     assert_eq!(compile_and_run("builtins_cpu", src, &[]), 0);
-    // The diagnostic half is a unit test in cc/test_asm/builtins_gnu_batch.rs.
+    // The diagnostic half is a unit test in cc/tests/builtins/gnu_batch_asm.rs.
 }
 
 /// The CPU names c17 once lacked (and one name per `__cpu_model` field and

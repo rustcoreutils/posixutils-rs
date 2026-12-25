@@ -7,7 +7,7 @@
 // SPDX-License-Identifier: MIT
 //
 // Variadic functions and frames: the assembly half, compiled in process.
-// The programs that run are `tests/codegen/varargs.rs`.
+// The programs that run are `tests/abi_calls/varargs.rs`.
 //
 
 use crate::common::asm_probe::asm_for_at;

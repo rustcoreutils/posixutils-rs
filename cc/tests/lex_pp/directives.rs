@@ -1066,7 +1066,6 @@ fn preprocessor_assembly_hash_number_line_is_text() {
     }
 }
 
-///
 /// - Include guards with `#else` / `#elif` at guard depth must NOT be skipped
 ///   on re-inclusion (both `#ifndef` and `#if !defined`).
 /// - `__VA_ARGS__` pre-expands once per macro invocation (matching named params).

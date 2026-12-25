@@ -18,7 +18,7 @@
 //   * `.bss` (via `.comm` / `.local`+`.comm` / `.zerofill`) — zero-initialized
 //   * `.data`          — everything else
 //
-// The behavioral test, in `tests/codegen/sections.rs`, compiles AND runs a C
+// The behavioral test, in `tests/driver/sections.rs`, compiles AND runs a C
 // program, so correctness of the routing is verified end-to-end on whichever
 // host runs the suite. These are the assembly-text checks. The
 // directive-shape assertions are conditioned on `cfg!(target_os)` so that

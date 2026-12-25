@@ -415,7 +415,7 @@ int main(void) {
 /// `-mpopcnt`. It was emitted unconditionally, so a popcount or parity
 /// raised SIGILL on a processor without it. gcc calls libgcc's
 /// `__popcountdi2`; c17 counts inline instead. (The assembly half is a unit
-/// test in cc/test_asm/builtins_bit_ops.rs.)
+/// test in cc/tests/builtins/bit_ops_asm.rs.)
 #[test]
 fn builtins_popcount_uses_baseline_instructions() {
     for opt in ["-O0", "-O2"] {

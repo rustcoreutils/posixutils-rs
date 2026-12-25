@@ -16,7 +16,7 @@ use crate::common::compile_and_run;
 
 /// The accepted programs of this file as one program; each section keeps its
 /// original test name and doc comment. The rejected halves are unit tests in
-/// cc/test_asm/c11_member_lists.rs.
+/// cc/tests/types_decls/member_lists_asm.rs.
 ///
 /// Consolidates: fam_after_an_anonymous_member, member_list_shapes_from_uapi_headers
 /// and logical_operators_short_circuit_in_constant_expressions.

@@ -14,7 +14,7 @@ use posixutils_cc::test_compile::{
 };
 
 // ============================================================================
-// tests/c11/generic.rs:
+// tests/exprs_ops/generic.rs:
 // C11 `_Generic` type-generic selection (C17 6.5.1.1).
 // ============================================================================
 
@@ -110,7 +110,7 @@ fn c11_generic_rejects_an_enum_beside_its_integer_type() {
 }
 
 // ============================================================================
-// tests/c11/literals.rs:
+// tests/lex_pp/literals.rs:
 // C11 encoding-prefixed literals (6.4.4.4, 6.4.5) and adjacent-literal
 // concatenation, including the mixed-prefix rules.
 // ============================================================================
@@ -130,7 +130,7 @@ fn c11_conflicting_prefix_concatenation_is_rejected() {
 }
 
 // ============================================================================
-// tests/c11/member_lists.rs:
+// tests/types_decls/member_lists.rs:
 // Valid code c17 once rejected, each found in a Linux UAPI header: member
 // lists, a flexible array member after an anonymous union, a concatenated
 // `_Static_assert` message, and an `&&` / `||` whose right operand is not

@@ -479,7 +479,7 @@ int main(void) { return f() == 42 + 15 ? 0 : 1; }
 }
 
 // The Mach-O thread-local-variable shape (descriptors, the TLV getter) is
-// pinned in process by `cc/test_asm/codegen_tls_models.rs`; this is the
+// pinned in process by `cc/tests/driver/tls_models_asm.rs`; this is the
 // run-time proof on a macOS host.
 
 /// Each thread starts from the initial image, keeps its own copy of every
@@ -626,7 +626,7 @@ __thread struct S ste = {12, 13, {14, 15, 16, 17}};
 }
 
 /// The x86-64 half of `tls_freebsd_shared_objects_use_initial_exec` (in
-/// `cc/test_asm/codegen_tls_models.rs`), linked: `ld -shared` accepts it. FreeBSD
+/// `cc/tests/driver/tls_models_asm.rs`), linked: `ld -shared` accepts it. FreeBSD
 /// and Linux share the ELF relocations, so the host linker is the check.
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 #[test]

@@ -884,7 +884,7 @@ mod tests {
         }
     }
 
-    /// golden table: System V AMD64 calling convention.
+    /// Golden table: System V AMD64 calling convention.
     /// Verified against gcc 13.3 & clang 18.1 x86-64 Linux.
     #[test]
     fn golden_sysv_amd64_layout() {
@@ -1081,7 +1081,7 @@ mod tests {
         assert_eq!(s20_layout.named_stack_end, 24);
     }
 
-    /// golden table: Microsoft x64 / Win64 calling convention.
+    /// Golden table: Microsoft x64 / Win64 calling convention.
     #[test]
     fn golden_win64_layout() {
         let target = Target::new(Arch::X86_64, Os::Linux);
@@ -1184,7 +1184,7 @@ mod tests {
         assert_eq!(layout.stack_bytes, 48);
     }
 
-    /// golden table: AAPCS64 Linux vs Apple ARM64 PCS (named & variadic).
+    /// Golden table: AAPCS64 Linux vs Apple ARM64 PCS (named & variadic).
     /// Verified against aarch64-linux-gnu-gcc 13.3 and clang --target=arm64-apple-darwin.
     #[test]
     fn golden_aapcs64_linux_and_darwin_layout() {

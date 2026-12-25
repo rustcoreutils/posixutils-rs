@@ -22,7 +22,7 @@ use std::collections::HashSet;
 /// 4 KiB a single `sub` immediate holds), an over-aligned local, a variadic
 /// function, and a mid-function return. Each calls on, so every one of them
 /// is a frame the unwinder has to step through. Shared with
-/// `tests/codegen/unwind.rs`, which runs it under `backtrace()`.
+/// `tests/control_flow/unwind.rs`, which runs it under `backtrace()`.
 const FRAMES: &str = include_str!("unwind_frames.c");
 
 /// [`FRAMES`] needs a `depth` to call; this one keeps the call a call.

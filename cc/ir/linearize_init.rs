@@ -4366,7 +4366,7 @@ mod tests {
 
     /// Positional continuation after a designator inside an anonymous union
     /// must advance into the enclosing struct, not into the union's next
-    /// member (bug A).
+    /// member.
     #[test]
     fn anon_union_designator_continuation_advances_to_enclosing_struct() {
         let src = "struct A { int a; union { int b; float f; }; int c; };\n\
@@ -4388,7 +4388,7 @@ mod tests {
 
     /// A string initializing a char-array slot followed by a designator into
     /// that slot must overlay the designated character on both static and
-    /// automatic paths (bug B).
+    /// automatic paths.
     #[test]
     fn string_slot_followed_by_designator_overlays_character() {
         let src = "static char sb[2][3] = {\"ab\", [0][1] = 'z'};\n\
@@ -4418,8 +4418,7 @@ mod tests {
     }
 
     /// Out-of-bounds nested array designators and huge FAM indices must be
-    /// diagnosed instead of corrupting adjacent fields or panicking (
-    /// bug C).
+    /// diagnosed instead of corrupting adjacent fields or panicking.
     #[test]
     fn nested_oob_designators_and_huge_fam_index_are_rejected() {
         for src in [

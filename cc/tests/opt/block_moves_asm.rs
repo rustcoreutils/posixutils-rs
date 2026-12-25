@@ -6,7 +6,7 @@
 // file in the root directory of this project.
 // SPDX-License-Identifier: MIT
 //
-// Assembly cases of tests/codegen/block_moves.rs, in process: blocks of bytes
+// Assembly cases of tests/opt/block_moves.rs, in process: blocks of bytes
 // the back ends move are moved in descending power-of-two chunks, never wider
 // than the object, and the moves are bounded.
 //

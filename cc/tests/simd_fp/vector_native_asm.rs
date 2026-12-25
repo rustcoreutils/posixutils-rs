@@ -7,7 +7,7 @@
 // SPDX-License-Identifier: MIT
 //
 // GNU vector operations, seen in the assembly: the packed instructions each
-// target uses. Moved from `tests/codegen/vector_native.rs`, whose lane
+// target uses. Moved from `tests/simd_fp/vector_native.rs`, whose lane
 // matrices check the same operations' answers by running them.
 //
 

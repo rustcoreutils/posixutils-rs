@@ -6,7 +6,7 @@
 // file in the root directory of this project.
 // SPDX-License-Identifier: MIT
 //
-// Compile-only cases of tests/c99/initializers*.rs, in process.
+// Compile-only cases of tests/init/initializers*.rs, in process.
 //
 
 use posixutils_cc::test_compile::compile;

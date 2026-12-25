@@ -6,7 +6,7 @@
 // file in the root directory of this project.
 // SPDX-License-Identifier: MIT
 //
-// Assembly cases of tests/codegen/complex_fold.rs, in process: floating
+// Assembly cases of tests/simd_fp/complex_fold.rs, in process: floating
 // complex `*` and `/` of constants, folded by the optimizer.
 //
 // Each is a call to libgcc's `__mul?c3` or `__div?c3`, which the optimizer

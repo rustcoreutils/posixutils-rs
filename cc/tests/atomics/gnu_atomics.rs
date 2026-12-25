@@ -119,7 +119,7 @@ fn builtins_gnu_atomics_aarch64() {
 /// Consolidates: builtins_gnu_atomics_at_every_width,
 /// builtins_gnu_atomics_evaluate_the_operand_once and
 /// builtins_gnu_atomics_agree_with_c11_atomics. The assembly cases are unit
-/// tests in cc/test_asm/builtins_gnu_atomics.rs.
+/// tests in cc/tests/atomics/gnu_atomics_asm.rs.
 #[test]
 fn builtins_gnu_atomics_mega() {
     let code = r#"

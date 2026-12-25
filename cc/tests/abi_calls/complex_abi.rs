@@ -50,8 +50,7 @@ use crate::common::{
 //
 // Each literal is built at its own precision. Writing `6.0L + 7.0L*I` would
 // instead exercise a *cross-precision* complex conversion, because `I` is a
-// `double _Complex` — that path is separately broken and is recorded as
-// in the cc audit (`git log`) rather than tested here.
+// `double _Complex` — cross-precision complex conversion is tested separately.
 //
 // ---- c99_complex_mixed_precision (exit codes 49..56) ----
 // mixed-precision complex arithmetic and initialization.
@@ -355,8 +354,8 @@ int main(void)
 // rule for what follows: AAPCS64 §6.4.2 sets NSRN to 8 once an argument is
 // laid out on the stack, so *every* later floating-point argument follows it
 // there, where System V leaves the unused registers available. Both sides now
-// implement that, so the `#[cfg(target_arch = "x86_64")]` this carried while
-// was open is gone -- macOS CI executes it on aarch64.
+// implement that, so the `#[cfg(target_arch = "x86_64")]` gate that used to
+// guard it is gone -- macOS CI executes it on aarch64.
 //
 // ---- c99_assigning_a_real_to_a_complex_converts (exit codes 22..27) ----
 // Assigning a *real* to a complex object is a conversion, not a copy.

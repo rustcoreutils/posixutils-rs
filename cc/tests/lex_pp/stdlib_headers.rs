@@ -421,7 +421,7 @@ int main(void) {
 /// Consolidates `c99_ssize_max_comes_from_limits_h`,
 /// `c99_ssize_max_has_ssize_t_type` and `c99_limits_h_has_the_posix_limits`
 /// (and the two `_aarch64` runs). The spurious-redefinition checks on the
-/// original programs live in `cc/test_asm/c99_stdlib_headers.rs`.
+/// original programs live in `cc/tests/lex_pp/stdlib_headers_asm.rs`.
 ///
 /// `c99_ssize_max_comes_from_limits_h`: `SSIZE_MAX` belongs to `<limits.h>`
 /// (POSIX), not to the compiler. It was predefined, so a program that defines

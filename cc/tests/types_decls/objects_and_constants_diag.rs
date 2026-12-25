@@ -145,7 +145,7 @@ fn diagnostics_complete_objects_and_valid_flexible_arrays_are_accepted() {
 /// 6.7.9p14 gives a *character* array the narrow string literal, and p15 gives
 /// a wide one an array whose element type is *compatible* with the literal's.
 ///
-/// The first version of 's check accepted any string literal for any
+/// The first version of this check accepted any string literal for any
 /// array, so `int a[] = "hi";` compiled. The distinction p15 draws is finer
 /// than "is it a character type?": `int a[] = L"ab";` is legal where `wchar_t`
 /// is `int`, while `unsigned a[] = L"ab";` is not -- and all three of `char`,
@@ -280,7 +280,7 @@ fn diagnostics_bitfields_within_the_carrier_are_accepted() {
 /// points, and still names the declaration that could not be entered.
 ///
 /// It used to report at the declaration, for want of anything better: the jump
-/// and label statements carried no position until gave them one, and the
+/// and label statements carried no position until position tracking gave them one, and the
 /// doc comment justifying the choice outlived the reason. The line and column
 /// are asserted here because the position *is* the fix.
 #[test]
@@ -304,7 +304,7 @@ fn diagnostics_variably_modified_jumps_point_at_the_jump() {
 
 // === `sizeof` of an incomplete array expression (C17 6.5.3.4p1) ===
 
-/// closed the type-name form and left this one: `extern int a[]; sizeof a`
+/// Previously only the type-name form was diagnosed and this one was missed: `extern int a[]; sizeof a`
 /// compiled and answered **0**.
 ///
 /// The array type's extent settles it: `int[]` is `ArrayExtent::Unknown` and

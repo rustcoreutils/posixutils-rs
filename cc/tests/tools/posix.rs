@@ -8,8 +8,7 @@
 //
 // POSIX.1-2024 conformance tests for cflow, ctags, and cxref.
 //
-// Each test names the audit item it covers; `git log` finds the
-// finding by number. These are
+// Each test pins a POSIX utility requirement; these are
 // deliberately negative-path and format-exactness tests: the pre-existing
 // mega-tests in this directory prove that accepted input produces plausible
 // output, which is why none of them caught the defects recorded in the audit.
@@ -77,7 +76,7 @@ fn src(dir: &TempDir, name: &str, content: &str) -> String {
 }
 
 // ============================================================================
-// EXIT STATUS —
+// EXIT STATUS
 //
 // POSIX EXIT STATUS for all three utilities: "0 Successful completion.
 // >0 An error occurred."  Every one of them previously printed a diagnostic
@@ -126,7 +125,7 @@ fn tools_exit_status_mega() {
 }
 
 // ============================================================================
-// ctags —
+// ctags
 // ============================================================================
 
 /// a tag name that appears in more than one file must not lose entries.
@@ -191,7 +190,7 @@ fn ctags_index_format_is_exact() {
     );
 }
 
-/// `typedef struct {... } Name;` spans lines, so the typedef keyword and
+/// `typedef struct { ... } Name;` spans lines, so the typedef keyword and
 /// the declared name are never on the same line.
 #[test]
 fn ctags_multiline_typedef_is_tagged() {
@@ -269,7 +268,7 @@ fn ctags_tolerates_non_utf8_input() {
 }
 
 // ============================================================================
-// cxref —
+// cxref
 // ============================================================================
 
 /// Return the reference column(s) of the row whose symbol is `name`.
@@ -470,13 +469,13 @@ fn cxref_width_bounds_every_line() {
 }
 
 // ============================================================================
-// cflow —
+// cflow
 // ============================================================================
 
 /// The worked EXAMPLE from the cflow spec, reproduced verbatim.
 ///
-/// This single fixture pins (data symbols under -i x), (the definition
-/// line is the declarator's, not the type specifier's) and the `<>` form for an
+/// This single fixture pins data symbols under -i x, the definition
+/// line (the declarator's, not the type specifier's), and the `<>` form for an
 /// undefined reference all at once.
 const SPEC_EXAMPLE: &str = "int i;\nint f();\nint g();\nint h();\nint\nmain(void)\n{\n    f();\n    g();\n    f();\n}\nint\nf()\n{\n    i = h();\n}\n";
 
@@ -667,7 +666,7 @@ fn cflow_reverse_sort_respects_lc_collate() {
 }
 
 // ============================================================================
-// -D / -U ordering —
+// -D / -U ordering
 //
 // cflow and cxref both state they conform to XBD 12.2 "except that the order of
 // the -D, -I, and -U options ... is significant". That is the opposite of c17,
@@ -719,7 +718,7 @@ fn cflow_cxref_define_undefine_order_is_significant() {
 }
 
 // ============================================================================
-// cflow object-file and lex/yacc input —
+// cflow object-file and lex/yacc input
 // ============================================================================
 
 /// DESCRIPTION requires cflow to analyze "a collection of object files".
@@ -798,7 +797,7 @@ fn cflow_analyzes_object_files() {
     }
 }
 
-/// , edge recovery: a call to a function defined elsewhere always leaves a
+/// Edge recovery: a call to a function defined elsewhere always leaves a
 /// relocation, on every object format, because the target address cannot be
 /// known at assembly time. This is the portable half of the relocation-walking
 /// logic exercised by `cflow_analyzes_object_files`.
@@ -1505,7 +1504,7 @@ fn tools_io_errors_carry_no_rust_os_error_suffix() {
 /// `cxref foo.i` reported every symbol against `foo.i`, though the markers say
 /// the definitions are in `foo.c` -- and since the line numbers already came
 /// from the markers, the two halves of one location disagreed. This is the
-/// defect `cflow` closed under; cxref's own page defines its operand only
+/// defect `cflow` previously had; cxref's own page defines its operand only
 /// as "a pathname of a C-language source file", so there is no `.i` form to
 /// conform to, but naming a file the reader cannot open is still wrong.
 #[test]

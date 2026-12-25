@@ -87,7 +87,7 @@ use crate::common::{
 
 /// The definitions of [`codegen_inline_asm_x86_64_pressure_mega`]'s local
 /// memory-operand section: `NI`, `sink`, `touch` and `many_memory_operands`,
-/// generated. `cc/test_asm/codegen_inline_asm.rs` has the same generator for
+/// generated. `cc/tests/inline_asm/inline_asm_probe.rs` has the same generator for
 /// the test that reads this function's assembly.
 #[cfg(target_arch = "x86_64")]
 fn many_local_memory_operands_x86_64() -> String {
@@ -678,7 +678,7 @@ fn codegen_inline_asm_aarch64_mega() {
 ///
 /// The aarch64 output loop had no vector arm at all, so a `"=w"` output took
 /// whatever the allocator gave the pseudo -- a general register -- and emitted
-/// `fmov d17, x0` around a template the assembler then rejected. fixed
+/// `fmov d17, x0` around a template the assembler then rejected. An earlier fix addressed
 /// the x86-64 twin and recorded this target as sound; it was not, because the
 /// output never reaches the path that renders a `Loc::VReg` correctly.
 ///

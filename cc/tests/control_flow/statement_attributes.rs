@@ -45,7 +45,7 @@ int main(void) {
 ///
 /// Consolidates the matrix-level runs of misc_fallthrough_statement_attribute and
 /// misc_attribute_led_declarations_still_compile (whose compile-only half is a
-/// unit test in cc/test_asm/misc_statement_attributes.rs).
+/// unit test in cc/tests/control_flow/statement_attributes_asm.rs).
 #[test]
 fn misc_statement_attributes_mega() {
     let code = r#"

@@ -6,7 +6,7 @@
 // file in the root directory of this project.
 // SPDX-License-Identifier: MIT
 //
-// Assembly cases of tests/codegen/optimizer.rs, in process: an exactly
+// Assembly cases of tests/opt/optimizer.rs, in process: an exactly
 // sized string initializer stores no terminator, and an aarch64 prologue does
 // not grow with its frame, and a narrow constant is extended at compile time.
 //
@@ -19,7 +19,7 @@ use crate::common::asm_probe::{asm_for_at, asm_for_with, body_of, X86_64_LINUX};
 /// stored, even at `-O2`: the copy of the constant to a `char` survived, and
 /// the back end sign-extended whatever it held at run time. Copy propagation
 /// now stores the constant directly. (The program half, the values a
-/// narrowing conversion produces, is in tests/codegen/optimizer.rs.)
+/// narrowing conversion produces, is in tests/opt/optimizer.rs.)
 #[test]
 fn codegen_a_narrow_constant_is_extended_at_compile_time() {
     let src = "void use(char *);\nvoid zeroed(void) { char buf[16] = {0}; use(buf); }\n";

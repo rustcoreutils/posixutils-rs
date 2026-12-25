@@ -92,7 +92,7 @@ done:
 /// as the operand, so the template read and wrote the saved pointer rather
 /// than the object. gcc returns 0; c17 returned 15.
 ///
-/// `tests/codegen/inline_asm.rs` runs the same function, from the same
+/// `tests/inline_asm/basic.rs` runs the same function, from the same
 /// generator, in `codegen_inline_asm_x86_64_pressure_mega`.
 fn many_local_memory_operands_x86_64() -> String {
     let plan = ["ch", "rw", "wo", "in"].repeat(4);

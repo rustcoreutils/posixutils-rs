@@ -2707,7 +2707,7 @@ mod tests {
     ///
     /// AAPCS64 gives each an eight-byte granule; Apple packs each at its
     /// natural size and alignment. The caller's side of the same sequence is
-    /// asserted in `cc/tests/codegen/cross_abi.rs`.
+    /// asserted in `cc/tests/abi_calls/cross_abi.rs`.
     #[test]
     fn stacked_params_follow_the_platform_rule() {
         use crate::target::{Arch, Os, Target};

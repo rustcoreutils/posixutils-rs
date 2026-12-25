@@ -221,7 +221,7 @@ long double widen(int x) { return x; }
 float root(float x) { __asm__(\"fsqrt\" : \"+t\"(x)); return x; }
 ";
     // The frame sizes of these functions are asserted by the test of the
-    // same name in `cc/test_asm/codegen_promotion.rs`; this runs them.
+    // same name in `cc/tests/exprs_ops/promotion_asm.rs`; this runs them.
     let run = format!(
         "{src}int main(void) {{ int a[3] = {{1, 2, 3}}; \
          return plus1(1) == 2 && folded() == 3 && sum(a, 3) == 6 \

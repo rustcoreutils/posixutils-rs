@@ -8,7 +8,7 @@
 //
 // Variadic functions: va_arg of every class, the register save area,
 // and many-argument calls. The assembly check of the largest admitted frame
-// compiles in process, in `cc/test_asm/codegen_varargs.rs`.
+// compiles in process, in `cc/tests/abi_calls/varargs_asm.rs`.
 //
 
 // Used only by the assembly assertion below, which is linux-x86-64 only.
@@ -1171,7 +1171,7 @@ int main(void)
 /// Gated to aarch64. x86-64 has the same defect by a different mechanism -- it
 /// *pushes* stacked arguments rather than placing them at computed offsets, so
 /// a sixteen-byte-aligned one lands wherever the running push count leaves it
-/// -- and that is, fixed separately. Running this there would assert a
+/// -- that over-aligned variadic case is covered separately. Running this there would assert a
 /// defect this commit does not address.
 #[test]
 #[cfg(target_arch = "aarch64")]

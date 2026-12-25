@@ -8,7 +8,7 @@
 //
 // Cross-target ABI checks that need the driver: c17 linked against gcc
 // under qemu, programs run on the host, and IR dumps. The assembly-shape
-// assertions compile in process, in `cc/test_asm/codegen_cross_abi.rs`.
+// assertions compile in process, in `cc/tests/abi_calls/cross_abi_asm.rs`.
 //
 
 use crate::common::asm_probe::{asm_for_with, assert_body_lacks, AARCH64_LINUX, X86_64_LINUX};

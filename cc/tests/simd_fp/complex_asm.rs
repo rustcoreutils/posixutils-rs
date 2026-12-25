@@ -7,7 +7,7 @@
 // SPDX-License-Identifier: MIT
 //
 // C99 complex-number cases that need only a compile, moved from
-// `tests/c99/complex.rs`.
+// `tests/simd_fp/complex.rs`.
 //
 
 use posixutils_cc::test_compile::compile;

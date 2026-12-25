@@ -9,7 +9,7 @@
 // Floating-point values in registers, at run time: the allocator colors
 // them across blocks, and on aarch64 keeps a `double` live across a call in
 // V8-V15, whose low halves a callee preserves. What the assembly shows is
-// in `test_asm/codegen_regalloc.rs`.
+// in `tests/opt/regalloc_asm.rs`.
 //
 
 use crate::common::compile_and_run_everywhere;

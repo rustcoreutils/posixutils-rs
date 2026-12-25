@@ -14,7 +14,7 @@
 // it, and `strcmp(p, "")` is the first byte of `p`.
 //
 
-// The assembly cases are unit tests in cc/test_asm/builtins_string_fold.rs.
+// The assembly cases are unit tests in cc/tests/builtins/string_fold_asm.rs.
 
 use crate::common::{compile_and_run, compile_and_run_aarch64};
 

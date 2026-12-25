@@ -3596,7 +3596,7 @@ impl<'a> super::linearize::Linearizer<'a> {
                 }
                 // Copy into a detached non-volatile temp first, then write
                 // `target_addr` and return the value from the temp so a
-                // volatile target is never re-read (LINA-7).
+                // volatile target is never re-read.
                 let copy = self.frame_temp_addr("__sassign", target_typ);
                 let src_vol = BlockVolatility {
                     dst: Access::default(),

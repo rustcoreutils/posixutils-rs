@@ -869,7 +869,7 @@ static int t_const_fold_float_unsigned(void) {
 //
 // (was #[test] c99_sizeof_a_vla_is_not_a_constant_expression)
 // The accepted half of that test; the rejected `case sizeof a:` form
-// is compile-only and lives in cc/test_asm/c99_expressions.rs.
+// is compile-only and lives in cc/tests/exprs_ops/expressions_asm.rs.
 //
 // `sizeof` a variably-length array is not an integer constant expression.
 //

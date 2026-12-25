@@ -14,7 +14,7 @@
 // here checks its whole output, which gcc gives byte for byte.
 //
 
-// The assembly cases are unit tests in cc/test_asm/builtins_stdio_fold.rs.
+// The assembly cases are unit tests in cc/tests/builtins/stdio_fold_asm.rs.
 
 use crate::common::{compile_and_capture_aarch64, run_c17};
 use std::process::{Command, Output};

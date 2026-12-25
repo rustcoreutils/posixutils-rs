@@ -14,7 +14,7 @@ use posixutils_cc::test_compile::{
 };
 
 // ============================================================================
-// tests/c89/declarations.rs:
+// tests/types_decls/declarations.rs:
 // C89/C99 Declarations Mega-Test
 //
 // Covers: declaration syntax, variable decls, function decls (incl. K&R),
@@ -52,7 +52,7 @@ fn c89_sizeof_an_incomplete_struct_expression_is_rejected() {
 }
 
 // ============================================================================
-// tests/c89/functions.rs:
+// tests/abi_calls/functions.rs:
 // C89 Functions Mega-Test
 //
 // Consolidates: function_pointers, calls, recursion tests from features/
@@ -90,7 +90,7 @@ fn c89_functions_void_pointer_conversion_keeps_qualifiers() {
 }
 
 // ============================================================================
-// tests/c89/operators.rs:
+// tests/exprs_ops/operators.rs:
 // C89 Operators Mega-Test
 //
 // Consolidates: bitfield, mixed_cmp, ops_struct, short_circuit tests
@@ -490,7 +490,7 @@ fn c89_valid_unusual_operands_compile_silently() {
 }
 
 // ============================================================================
-// tests/c89/storage.rs:
+// tests/types_decls/storage.rs:
 // C89 Storage Classes Mega-Test
 //
 // Consolidates: storage.rs + static_local.rs tests

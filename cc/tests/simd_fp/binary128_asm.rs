@@ -10,7 +10,7 @@
 // No target computes it in hardware, so every operation is a libgcc call --
 // but only after the optimizer, which folds the operations exactly first.
 // The assembly half, compiled in process; the programs that run are in
-// `tests/codegen/binary128.rs`.
+// `tests/simd_fp/binary128.rs`.
 //
 
 use crate::common::asm_probe::{asm_for_with, AARCH64_LINUX, X86_64_LINUX};

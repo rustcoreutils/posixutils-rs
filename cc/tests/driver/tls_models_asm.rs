@@ -8,7 +8,7 @@
 //
 // Thread-local access models in the assembly: the Mach-O descriptor and
 // getter shapes, and the ELF models FreeBSD shares with Linux. The linked and
-// run halves are in `tests/codegen/tls_models.rs`.
+// run halves are in `tests/driver/tls_models.rs`.
 //
 
 use crate::common::asm_probe::{asm_for_with, body_of, AARCH64_LINUX, X86_64_LINUX};
@@ -21,7 +21,7 @@ use crate::common::asm_probe::{asm_for_with, body_of, AARCH64_LINUX, X86_64_LINU
 /// the descriptor call then clobbered `p` and `y` behind the allocator's
 /// back, x86-64 fell back to Initial Exec inside a shared object, and at -O2
 /// the backend's own check rejected the function.
-/// Shared with `tests/codegen/tls_models.rs`, which links and runs it.
+/// Shared with `tests/driver/tls_models.rs`, which links and runs it.
 const SHADOW_LIB: &str = include_str!("tls_shadow_lib.c");
 
 // ---------------------------------------------------------------------------

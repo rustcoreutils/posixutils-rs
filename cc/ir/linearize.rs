@@ -2976,7 +2976,7 @@ impl<'a> Linearizer<'a> {
     /// Maximum AST nodes an arm of `?:` / `?:` may contain for AST-level
     /// speculation into `Opcode::Select`. Larger or nested conditional arms
     /// lower as branches so chained `?:` ladders stay linear at `-O0`, while
-    /// `ifconv` converts profitable small diamonds at `-O1+` (LINA-8).
+    /// `ifconv` converts profitable small diamonds at `-O1+`.
     const MAX_SPECULATIVE_NODES: usize = 8;
 
     /// Whether `arm` may be evaluated unconditionally in a `?:` or `?:`
@@ -3148,7 +3148,7 @@ impl<'a> Linearizer<'a> {
             // Ternary is pure if all parts are pure, each arm converted to
             // the conditional's type. Speculative mode is bounded by `budget`
             // so chained `c0 ? v0 : c1 ? v1 : ...` ladders stay linear instead
-            // of collapsing into one giant basic block (LINA-8).
+            // of collapsing into one giant basic block.
             ExprKind::Conditional {
                 cond,
                 then_expr,

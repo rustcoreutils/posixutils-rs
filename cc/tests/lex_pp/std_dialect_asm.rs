@@ -6,7 +6,7 @@
 // file in the root directory of this project.
 // SPDX-License-Identifier: MIT
 //
-// Compile-only case of tests/preprocessor/std_dialect.rs, in process.
+// Compile-only case of tests/lex_pp/std_dialect.rs, in process.
 //
 
 use posixutils_cc::test_compile::compile_expect_ok;
@@ -60,7 +60,7 @@ fn accepted() -> Vec<&'static str> {
 /// The negative test (`c17_rejects_an_unknown_std`) cannot pass vacuously:
 /// every accepted spelling must work. This is the compile half of
 /// `c17_accepts_every_documented_std_spelling`; its driver half, which passes
-/// each `-std=` to `c17`, stays in tests/preprocessor/std_dialect.rs.
+/// each `-std=` to `c17`, stays in tests/lex_pp/std_dialect.rs.
 #[test]
 fn c17_accepts_every_documented_std_spelling() {
     for spec in accepted() {

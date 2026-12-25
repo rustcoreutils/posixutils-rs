@@ -6,7 +6,7 @@
 // file in the root directory of this project.
 // SPDX-License-Identifier: MIT
 //
-// Assembly cases of tests/codegen/memopt_blockops.rs, in process: a block op
+// Assembly cases of tests/opt/memopt_blockops.rs, in process: a block op
 // (a `memset`, `memcpy` or `memmove` too long for `memexpand`) dereferences its
 // pointers and keeps none of them, so a local it touches has not escaped. These
 // prove those answers are used, by a call to an undefined `link_error` that only

@@ -78,7 +78,7 @@ fn builtins_overflow_p_with_a_side_effect_is_not_constant() {
     );
 }
 
-/// BUILTIN-1, BUILTIN-2, BECORE-6, BUILTIN-7:
+///
 /// - `_p` forms with 128-bit type argument must NEVER store through arg 3;
 /// - mixed-width / mixed-signedness 128-bit add/sub/mul overflow flags must
 ///   match mathematical exactness (and agree with `_Static_assert`);

@@ -6,9 +6,9 @@
 // file in the root directory of this project.
 // SPDX-License-Identifier: MIT
 //
-// Compile-only cases of tests/c11/member_lists.rs, in process: the
+// Compile-only cases of tests/types_decls/member_lists.rs, in process: the
 // rejected halves of valid code c17 once rejected, each found in a Linux
-// UAPI header. (The accepted programs run in tests/c11/member_lists.rs.)
+// UAPI header. (The accepted programs run in tests/types_decls/member_lists.rs.)
 //
 
 use posixutils_cc::test_compile::compile_expect_error;

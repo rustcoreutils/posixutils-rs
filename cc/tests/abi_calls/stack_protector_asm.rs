@@ -8,7 +8,7 @@
 //
 // `-fstack-protector` and its levels: which functions get a canary, as gcc
 // chooses them, and the guard and failure sequences each target uses. That a
-// smashed canary aborts the program is `tests/codegen/stack_protector.rs`.
+// smashed canary aborts the program is `tests/abi_calls/stack_protector.rs`.
 //
 
 use crate::common::asm_probe::{

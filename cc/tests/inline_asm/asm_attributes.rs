@@ -662,7 +662,7 @@ int main(void) {
 "#;
 
     // What c17 emits for `declared` is checked in process, on every target:
-    // `test_asm::codegen_asm_attributes::codegen_symbol_attributes_weak_declaration_directives`.
+    // `inline_asm::asm_attributes_asm::codegen_symbol_attributes_weak_declaration_directives`.
 
     // Whether an unresolved weak symbol *links* is the platform linker's
     // policy rather than the compiler's, so the running half is checked where

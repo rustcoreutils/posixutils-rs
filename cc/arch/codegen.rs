@@ -1442,7 +1442,7 @@ impl<I: LirInst + EmitAsm> CodeGenBase<I> {
                 elements,
             } => {
                 // Emit array elements with gaps filled by zeros. For 1-byte
-                // integer arrays (BECORE-14), coalesce contiguous scalar bytes
+                // integer arrays, coalesce contiguous scalar bytes
                 // into `Directive::Bytes` instead of one LIR enum per byte.
                 let mut current_offset = ByteSize::ZERO;
                 let mut byte_run: Vec<u8> = Vec::new();
@@ -2070,7 +2070,7 @@ fn undefined_operand_name(name: &str) -> String {
     format!("undefined named operand '{name}'")
 }
 
-/// Configuration passed once to [`create_codegen`] (BECORE-12).
+/// Configuration passed once to [`create_codegen`].
 #[derive(Debug, Clone, Default)]
 pub struct CodegenOptions {
     pub cfi: crate::target::Cfi,
@@ -2102,7 +2102,7 @@ impl<I: LirInst> CodeGenBase<I> {
 }
 
 /// Architecture hooks plugged into [`generate_unit`] so both backends share
-/// one translation-unit driver (BECORE-12).
+/// one translation-unit driver.
 pub(super) trait UnitBackend<I: LirInst> {
     fn base(&self) -> &CodeGenBase<I>;
     fn base_mut(&mut self) -> &mut CodeGenBase<I>;
@@ -2131,7 +2131,7 @@ pub(super) trait UnitBackend<I: LirInst> {
     fn feature_bits(&self) -> Option<u32>;
 }
 
-/// Shared translation-unit code-generation driver (BECORE-12).
+/// Shared translation-unit code-generation driver.
 pub(super) fn generate_unit<I: LirInst + EmitAsm, B: UnitBackend<I>>(
     backend: &mut B,
     module: &Module,
@@ -2528,7 +2528,7 @@ pub fn asm_comment_prefix(target: &Target) -> &'static str {
     }
 }
 
-/// Create a code generator for the given target and options (BECORE-12).
+/// Create a code generator for the given target and options.
 pub fn create_codegen(target: Target, opts: CodegenOptions) -> Box<dyn CodeGenerator> {
     use crate::target::Arch;
 

@@ -14,7 +14,7 @@
 // A longer or a variable length is still a call.
 //
 
-// The assembly cases are unit tests in cc/test_asm/builtins_mem_expand.rs.
+// The assembly cases are unit tests in cc/tests/builtins/mem_expand_asm.rs.
 
 use crate::common::{compile_and_run, compile_and_run_aarch64};
 

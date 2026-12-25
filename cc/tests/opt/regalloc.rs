@@ -684,7 +684,7 @@ int main(void) {
 /// A value is read back at the width it was stored at -- run on aarch64.
 ///
 /// The assembly half of this test is the in-process
-/// `test_asm::codegen_regalloc` case of the same name.
+/// `opt::regalloc_asm` case of the same name.
 ///
 /// A comparison's result is an `int`, and spilled to the frame it is stored
 /// as one -- `str w16, [x29, #136]` -- but `Cbr` and `Select` read their

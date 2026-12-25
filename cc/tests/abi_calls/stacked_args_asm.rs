@@ -8,7 +8,7 @@
 //
 // Named arguments that overflow their registers, on both aarch64 platforms:
 // the assembly half, compiled in process. The interop half, c17 against
-// the platform's own compiler, is `tests/codegen/stacked_args.rs`, whose
+// the platform's own compiler, is `tests/abi_calls/stacked_args.rs`, whose
 // header gives the two conventions.
 //
 

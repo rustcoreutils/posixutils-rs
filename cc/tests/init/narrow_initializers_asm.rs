@@ -105,7 +105,7 @@ fn codegen_static_initializer_is_converted_to_the_object_type() {
 
 /// Contiguous byte-array initializers coalesce into multi-byte `.byte` lines
 /// (16 bytes per line) rather than emitting one `.byte` directive per element
-/// (BECORE-14).
+/// .
 #[test]
 fn codegen_byte_array_coalesces_into_packed_byte_lines() {
     let mut elems = Vec::new();

@@ -9,7 +9,7 @@
 // How the object file lays out and links to its symbols, as the assembly
 // shows it: `-ffunction-sections`, `-fdata-sections`, `-fcommon` and
 // `-fno-plt`. The cases that must link or run are in
-// `tests/codegen/object_layout.rs`.
+// `tests/driver/object_layout.rs`.
 //
 
 use crate::common::asm_probe::{

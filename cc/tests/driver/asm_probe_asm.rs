@@ -6,7 +6,7 @@
 // file in the root directory of this project.
 // SPDX-License-Identifier: MIT
 //
-// The tests that lived in `tests/codegen/asm_probe.rs` beside its helpers.
+// The tests that lived in `tests/common/asm_probe.rs` beside its helpers.
 //
 
 mod verbose_asm {

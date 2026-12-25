@@ -966,7 +966,7 @@ static __attribute__((noinline)) int t_long_double_literals_keep_their_precision
  *
  * `fcomip` and `fucomip` set the same flags: the relational operators use
  * `fcomip`, which raises invalid for a quiet NaN as C17 F.9.3 asks, and
- * `==` and `!=` the quiet `fucomip` (tests/codegen/fp_compare_traps.rs).
+ * `==` and `!=` the quiet `fucomip` (tests/simd_fp/fp_compare_traps.rs).
  *
  * Every expectation is gcc's output on the same source.
  */
@@ -2460,7 +2460,7 @@ fn codegen_x86_64_long_double_to_integer_is_baseline() {
     }
     // The assembly half, no `fisttp` at either level, is
     // `codegen_x86_64_long_double_to_integer_emits_no_fisttp` in
-    // `cc/test_asm/codegen_floating.rs`.
+    // `cc/tests/simd_fp/floating_asm.rs`.
 }
 
 /// A cast to `void` discards the value (C17 6.3.2.2) and converts nothing.

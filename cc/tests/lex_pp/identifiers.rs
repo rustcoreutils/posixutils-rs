@@ -13,7 +13,7 @@ use crate::common::{compile_and_run, run_c17};
 
 /// Consolidates `c99_extended_identifiers_raw_and_ucn_agree` and the
 /// run-time half of `c99_extended_identifier_in_block_labels_is_quoted`
-/// (its assembly-text half is in `cc/test_asm/c99_identifiers.rs`).
+/// (its assembly-text half is in `cc/tests/lex_pp/identifiers_asm.rs`).
 ///
 /// `c99_extended_identifiers_raw_and_ucn_agree`:
 /// C17 6.4.2.1 spells an extended character in an identifier as a universal

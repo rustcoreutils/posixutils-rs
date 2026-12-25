@@ -1509,7 +1509,7 @@ mod tests {
     }
 
     /// I9: a phi takes exactly one operand per predecessor in SSA form, and
-    /// no phi or phisrc may remain in `Stage::Lowered` (IRCORE-5).
+    /// no phi or phisrc may remain in `Stage::Lowered`.
     #[test]
     fn i9_a_phi_missing_an_incoming_edge_is_flagged() {
         let mut f = diamond();

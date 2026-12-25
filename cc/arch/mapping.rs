@@ -380,7 +380,7 @@ fn comparison_result_type(insn: &Instruction, types: &TypeTable) -> (TypeId, Bit
     (insn.typ.unwrap_or(types.int_id), insn.size)
 }
 
-// Limbs helper over ir::build::Builder (BECORE-15)
+// Limbs helper over ir::build::Builder
 
 /// Compact builder for 64-bit limb sequences expanding 128-bit integer ops.
 struct Limbs<'a> {
@@ -1580,7 +1580,7 @@ pub fn run_mapping(module: &mut Module, types: &TypeTable, target: &Target) {
 
 /// Verify that every instruction in `module` is natively supported by `target`
 /// after [`run_mapping`]. Panics (ICE) if an unlowered opcode/width escaped
-/// legalization (BECORE-1, BECORE-2).
+/// legalization.
 pub fn verify_mapped(module: &Module, types: &TypeTable, target: &Target) {
     if let Err(err) = check_mapped(module, types, target) {
         panic!("post-mapping legality check failed: {err}");
@@ -1615,7 +1615,7 @@ fn check_mapped_insn(
     mapper: &dyn ArchMapper,
     features: TargetFeatures,
 ) -> Result<(), String> {
-    // 1. Hardware atomics are strictly limited to 8/16/32/64 bits (BECORE-1).
+    // 1. Hardware atomics are strictly limited to 8/16/32/64 bits.
     if matches!(
         insn.op,
         Opcode::AtomicLoad
@@ -2350,7 +2350,7 @@ mod tests {
         }
     }
 
-    /// BECORE-2: post-mapping legality verifier rejects unmapped 128-bit
+    /// post-mapping legality verifier rejects unmapped 128-bit
     /// arithmetic and illegal 128-bit hardware atomics.
     #[test]
     fn test_verify_mapped_rejects_unlowered_int128_and_atomics() {
@@ -2402,7 +2402,7 @@ mod tests {
         );
     }
 
-    /// BECORE-2: keeping `__int128` intact through optimization lets constant
+    /// keeping `__int128` intact through optimization lets constant
     /// folding, instcombine, and comparisons collapse `__int128` expressions
     /// before mapping expands what remains into limbs.
     #[test]

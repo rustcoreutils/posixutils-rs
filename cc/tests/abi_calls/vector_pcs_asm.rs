@@ -9,7 +9,7 @@
 // Definitions of `aarch64_vector_pcs` functions, in the assembly: the
 // symbol marked `.variant_pcs`, as gcc 13 marks it, and q8-q23 saved whole
 // wherever the body may change them. The run-time half, against a caller
-// that checks every bit of those registers, is `tests/codegen/vector_pcs.rs`.
+// that checks every bit of those registers, is `tests/abi_calls/vector_pcs.rs`.
 //
 
 use crate::common::asm_probe::{

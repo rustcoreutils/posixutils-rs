@@ -10,7 +10,7 @@
 // the code model, the stack's alignment, code without SSE or the x87, the
 // retpoline and return-thunk mitigations, patchable entries, zeroed
 // registers and the stack guard. The cases that must assemble, link or run
-// stay in `tests/codegen/kernel.rs`.
+// stay in `tests/driver/kernel.rs`.
 //
 
 use crate::common::asm_probe::{asm_for_with, body_of, AARCH64_LINUX, X86_64_LINUX};
@@ -722,7 +722,7 @@ fn codegen_kernel_zero_call_used_regs_counts_implicit_defs() {
 }
 
 /// `-fpatchable-function-entry=2` on AArch64 must not force in-range
-/// conditional branches into far `b.<inv> .+8; b L` pairs (BECORE-8).
+/// conditional branches into far `b.<inv>.+8; b L` pairs.
 #[test]
 fn codegen_kernel_aarch64_patchable_entry_keeps_near_branches() {
     let src = "int f(int x) { if (x > 0) return x + 1; return x - 1; }\n";

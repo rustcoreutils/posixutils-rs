@@ -7,7 +7,7 @@
 // SPDX-License-Identifier: MIT
 //
 // C99 standard headers: the compile-only halves of the `<limits.h>` cases in
-// `tests/c99/stdlib_headers.rs`, whose run-time halves run there as one
+// `tests/lex_pp/stdlib_headers.rs`, whose run-time halves run there as one
 // program. A redefinition warning is a property of each original program's
 // own include sequence, so each is compiled as it was written.
 //

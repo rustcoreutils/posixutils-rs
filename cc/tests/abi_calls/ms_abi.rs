@@ -714,7 +714,7 @@ int main(void) {
 fn codegen_ms_abi_is_ignored_on_aarch64() {
     // The warning, and `-Wno-attributes` silencing it, compile in process:
     // `codegen_ms_abi_is_ignored_on_aarch64_with_a_warning` in
-    // `cc/test_asm/codegen_ms_abi.rs`.
+    // `cc/tests/abi_calls/ms_abi_asm.rs`.
     interop_aarch64(
         "ms_abi_a64",
         r#"

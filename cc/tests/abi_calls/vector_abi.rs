@@ -19,7 +19,7 @@
 // compiler. `GCC_VECTORS` below marks them.
 //
 // The assembly and diagnostic checks compile in process, in
-// `cc/test_asm/codegen_vector_abi.rs`.
+// `cc/tests/abi_calls/vector_abi_asm.rs`.
 //
 
 use crate::common::{

@@ -8,7 +8,7 @@
 //
 // Inline assembly and attributes, as the assembly shows them: asm labels,
 // aliases, weak and hidden symbols, sections. In process; the cases that
-// assemble, link or run stay in `tests/codegen/asm_attributes.rs`.
+// assemble, link or run stay in `tests/inline_asm/asm_attributes.rs`.
 //
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -165,7 +165,7 @@ fn codegen_a_function_designator_is_tested_at_address_width() {
 /// was never written on.
 ///
 /// The assembly half of `codegen_symbol_attributes_do_not_leak_or_vanish`
-/// (`tests/codegen/asm_attributes.rs`), whose running half stays there:
+/// (`tests/inline_asm/asm_attributes.rs`), whose running half stays there:
 /// `weak` on a declaration with no definition. Every spelling and position,
 /// since only the trailing-attribute-on-a-function-declarator one was broken.
 #[test]

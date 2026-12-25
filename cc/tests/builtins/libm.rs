@@ -46,7 +46,7 @@ pub(super) fn run_everywhere(name: &str, code: &str, opts: &[&str], libm: bool) 
 /// Consolidates: libm_sqrt_values_and_errno, libm_rounding_values_in_every_direction,
 /// the run half of libm_constant_call_is_a_constant_at_every_level, and
 /// libm_min_max_fma_values. The assembly halves are unit tests in
-/// cc/test_asm/builtins_libm.rs.
+/// cc/tests/builtins/libm_asm.rs.
 #[test]
 fn libm_values_mega() {
     let code = r#"
@@ -592,7 +592,7 @@ pub(super) fn host_has(feature: &str) -> bool {
 ///
 /// Consolidates the static-initializer programs of libm_sqrt_of_constants,
 /// libm_rounding_of_constants and libm_min_max_fma_of_constants, whose assembly
-/// and diagnostic halves are unit tests in cc/test_asm/builtins_libm.rs.
+/// and diagnostic halves are unit tests in cc/tests/builtins/libm_asm.rs.
 #[test]
 fn libm_constants_mega() {
     let code = r#"

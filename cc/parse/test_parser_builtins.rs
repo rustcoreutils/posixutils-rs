@@ -9,8 +9,6 @@
 // Parser unit tests: builtins, attributes, and statement expressions
 //
 
-#![allow(clippy::approx_constant)]
-
 use super::test_parser::{
     check_name, first_statement, first_statement_of, parse_expr, parse_expr_under,
     parse_expr_with_vars, parse_tu, with_statement_expr,

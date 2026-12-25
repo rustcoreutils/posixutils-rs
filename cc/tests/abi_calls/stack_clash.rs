@@ -10,7 +10,7 @@
 // unprobed ones do, and an allocation large enough to jump the guard page
 // below a stack faults on the guard instead of writing whatever lies beyond
 // it -- with the faulting frame and its caller still on the unwinder's walk.
-// Where the probes go is `test_asm/codegen_stack_clash.rs`.
+// Where the probes go is `tests/abi_calls/stack_clash_asm.rs`.
 //
 
 use crate::common::{compile_and_run, compile_and_run_aarch64_with};

@@ -10,7 +10,7 @@
 // model, no SSE or x87, retpolines and return thunks, patchable entries,
 // zeroed registers, initialized automatic variables, the stack guard's
 // placement -- linked and run as user programs, where the option allows
-// it. The assembly-only checks are `test_asm/codegen_kernel.rs`.
+// it. The assembly-only checks are `tests/driver/kernel_asm.rs`.
 //
 
 #![cfg(all(target_os = "linux", target_arch = "x86_64"))]

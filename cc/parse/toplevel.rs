@@ -624,7 +624,7 @@ impl Parser<'_> {
                 vla.extend(knr_vm_dims.iter().cloned());
                 self.check_parameter_specifiers(knr_storage, decl_name, knr_pos);
                 self.reject_address_space(decl_typ, "parameter", decl_name, knr_pos);
-                // Match prototype parameter attribute handling (SEM-8): K&R
+                // Match prototype parameter attribute handling: K&R
                 // declarations may carry attributes like `__attribute__((unused))`.
                 self.skip_extensions();
                 self.drop_pending_symbol_attrs(decl_name, knr_pos);

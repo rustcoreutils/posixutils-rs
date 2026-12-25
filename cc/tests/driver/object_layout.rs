@@ -8,7 +8,7 @@
 //
 // `-ffunction-sections`, `-fdata-sections`, `-fcommon` and `-fno-plt`:
 // programs built with them link and run, and the linker sees what they ask
-// for. What the assembly says is in `test_asm/codegen_object_layout.rs`.
+// for. What the assembly says is in `tests/driver/object_layout_asm.rs`.
 //
 
 use crate::common::{compile_and_run, compile_and_run_aarch64_with};

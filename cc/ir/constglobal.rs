@@ -192,7 +192,7 @@ pub(crate) fn qualifies(g: &super::GlobalDef, types: &TypeTable) -> bool {
     // definition in another translation unit, whose initializer is not the
     // implicit zero. gcc declines this one too, while an explicit empty-brace
     // definition (`const int z = {};`, `is_tentative == false`) folds to 0
-    // (LINB-7).
+    // .
     if g.is_tentative {
         return false;
     }
@@ -571,7 +571,7 @@ mod tests {
         }
 
         // An explicit empty-brace zero definition (`is_tentative == false`)
-        // folds to 0 (LINB-7).
+        // folds to 0.
         let explicit_zero = const_global("z", types.int_id, Initializer::None);
         let mut m = module_loading(explicit_zero, &types, types.int_id);
         assert_eq!(

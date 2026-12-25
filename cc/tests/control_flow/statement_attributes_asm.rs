@@ -6,14 +6,14 @@
 // file in the root directory of this project.
 // SPDX-License-Identifier: MIT
 //
-// Compile-only case of tests/misc/statement_attributes.rs, in process.
+// Compile-only case of tests/control_flow/statement_attributes.rs, in process.
 //
 
 use posixutils_cc::test_compile::compile_expect_ok;
 
 /// A declaration that begins with an attribute is still a declaration, in a
 /// block and at file scope. (The run half is a section of
-/// misc_statement_attributes_mega in tests/misc/statement_attributes.rs.)
+/// misc_statement_attributes_mega in tests/control_flow/statement_attributes.rs.)
 #[test]
 fn misc_attribute_led_declarations_still_compile() {
     let code = r#"

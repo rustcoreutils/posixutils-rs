@@ -8,7 +8,7 @@
 //
 // Objects placed in named sections, linked and run: the linker's
 // `__start_`/`__stop_` symbols find exactly what the program put there. The
-// assembly-level checks are in `cc/test_asm/codegen_named_sections.rs`.
+// assembly-level checks are in `cc/tests/driver/named_sections_asm.rs`.
 //
 // ELF only: Mach-O section names are `SEGMENT,section` pairs.
 //

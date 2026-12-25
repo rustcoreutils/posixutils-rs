@@ -18,7 +18,7 @@
 // registers, overwriting what the prologue had just stored.
 //
 // `--target` lets any host emit for either architecture, so these run
-// everywhere. Moved from `tests/codegen/cross_abi.rs`.
+// everywhere. Moved from `tests/abi_calls/cross_abi.rs`.
 //
 
 use crate::common::asm_probe::{

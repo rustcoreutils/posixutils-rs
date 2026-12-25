@@ -6,7 +6,7 @@
 // file in the root directory of this project.
 // SPDX-License-Identifier: MIT
 //
-// Assembly cases of tests/codegen/memopt.rs, in process: what the memory
+// Assembly cases of tests/opt/memopt.rs, in process: what the memory
 // analyses must keep -- volatile reads and stores, volatile members and
 // bit-fields, composite arguments at their own width -- and the plain
 // controls they may still remove.

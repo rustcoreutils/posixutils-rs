@@ -63,7 +63,7 @@ int main() {
 }
 
 /// Mach-O keeps its CFI whatever the options say; see
-/// `test_asm::codegen_unwind`.
+/// `control_flow::unwind_asm`.
 #[cfg(not(target_os = "macos"))]
 #[test]
 fn codegen_cfi_disabled() {

@@ -9,7 +9,7 @@
 // Atomicity is invisible to a program's exit status.
 //
 // `_Atomic int x; x = 100;` reads back 100 whether or not the store was
-// atomic, which is why cc/tests/c11/atomics.rs passed for years against plain
+// atomic, which is why cc/tests/atomics/c11_atomics.rs passed for years against plain
 // `movl`. These tests look at the instructions instead, on both architectures
 // from whichever host is running.
 //
@@ -397,7 +397,7 @@ struct S4 ld4(void) { return g4; }
 
     // x86-64: a store is an `xchg` against memory, which is implicitly locked;
     // the suffix is the object's own width, so a 4-byte struct must not be
-    // widened to 8 the way 's narrow-scalar defect did.
+    // widened to 8 the way the earlier narrow-scalar defect did.
     let asm = asm_for("atomic_aggregate_x86", X86_64_LINUX, src);
     assert_body_contains(&asm, "st4", "xchgl", "a 4-byte _Atomic struct store");
     assert_body_lacks(
@@ -456,7 +456,7 @@ void f(struct Big b, struct Odd o, long double l) { gb = b; go = o; gl = l; }
 }
 
 /// `__atomic_compare_exchange_n` must evaluate a non-constant `weak` operand
-/// for its side effects rather than silently dropping it (BUILTIN-6).
+/// for its side effects rather than silently dropping it.
 #[test]
 fn codegen_atomic_compare_exchange_evaluates_weak_side_effects() {
     let src = r#"

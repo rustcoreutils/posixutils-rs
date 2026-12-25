@@ -9,7 +9,7 @@
 // IEEE binary128: `long double` on aarch64 Linux, `_Float128` everywhere.
 // No target computes it in hardware, so every operation is a libgcc call --
 // but only after the optimizer, which folds the operations exactly first.
-// The assembly checks compile in process, in `cc/test_asm/codegen_binary128.rs`.
+// The assembly checks compile in process, in `cc/tests/simd_fp/binary128_asm.rs`.
 //
 
 use crate::common::{compile_and_run, compile_and_run_aarch64};

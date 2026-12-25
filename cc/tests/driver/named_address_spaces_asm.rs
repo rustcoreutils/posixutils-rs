@@ -11,7 +11,7 @@
 // memory operand, whatever the addressing mode; taking its address does
 // not. glibc's `THREAD_SELF` reads `%fs:0x10` so, and the Linux kernel's
 // per-CPU variables are `%gs:` accesses when `CONFIG_USE_X86_SEG_SUPPORT`.
-// The cases that run stay in `tests/codegen/named_address_spaces.rs`.
+// The cases that run stay in `tests/driver/named_address_spaces.rs`.
 //
 
 use crate::common::asm_probe::{asm_for_with, body_of, X86_64_LINUX};

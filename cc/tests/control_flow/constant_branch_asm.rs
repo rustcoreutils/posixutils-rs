@@ -6,7 +6,7 @@
 // file in the root directory of this project.
 // SPDX-License-Identifier: MIT
 //
-// Assembly cases of tests/codegen/constant_branch.rs, in process: a branch
+// Assembly cases of tests/control_flow/constant_branch.rs, in process: a branch
 // whose condition is a constant expression, at every level.
 //
 // gcc emits neither the arm a constant condition makes unreachable nor any

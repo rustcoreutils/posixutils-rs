@@ -26,7 +26,7 @@ const X86_64_DARWIN: &str = "x86_64-apple-darwin";
 /// compound literal referenced from data, wide strings, TLS, a constant pool,
 /// `asm goto`, a frame too large for one immediate, a VLA, constructors and
 /// destructors. The private-label spellings are checked in process by
-/// `cc/test_asm/codegen_macho_labels.rs`; this file assembles it.
+/// `cc/tests/driver/macho_labels_asm.rs`; this file assembles it.
 const PROGRAM: &str = include_str!("macho_labels.c");
 
 const OPTION_SETS: [&[&str]; 4] = [&["-O0"], &["-O2"], &["-O0", "-g"], &["-O2", "-g"]];

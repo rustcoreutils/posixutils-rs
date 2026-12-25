@@ -6,7 +6,7 @@
 // file in the root directory of this project.
 // SPDX-License-Identifier: MIT
 //
-// Compile-only cases from `tests/c99/types.rs`, run in process.
+// Compile-only cases from `tests/types_decls/types.rs`, run in process.
 //
 
 use posixutils_cc::test_compile::{compile, compile_expect_no_diagnostic};
@@ -39,7 +39,7 @@ int main(void) { return 0; }
 /// warned, and any `-Werror` build using function pointers broke.
 ///
 /// The run-time half of this case is a section of `c99_types_mega` in
-/// `tests/c99/types.rs`.
+/// `tests/types_decls/types.rs`.
 #[test]
 fn c99_null_constant_assigns_to_a_function_pointer() {
     let code = r#"

@@ -1853,7 +1853,7 @@ fn test_expansion_context_recursion_control() {
     );
 
     // `__has_include` argument pre-expansion must inherit the enclosing
-    // cursor's active macros (S1 review fix ): matches GCC/Clang,
+    // cursor's active macros: matches GCC/Clang,
     // which expand `A` once so `__COUNTER__` reaches 1, not 2.
     assert_eq!(
         run("#define B A\n\
@@ -1883,8 +1883,7 @@ fn test_expansion_context_recursion_control() {
 }
 
 /// Depth-limit overflow inside a short-circuited `#if` operand must still
-/// diagnose an error instead of silently swallowing the rest of the line
-/// (S1 review fix ).
+/// diagnose an error instead of silently swallowing the rest of the line.
 #[test]
 fn test_if_expression_depth_limit_in_short_circuit_reports_error() {
     let depth = 300;

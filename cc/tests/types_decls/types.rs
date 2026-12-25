@@ -817,7 +817,7 @@ static int t_c99_wide_bitfields_read_only_their_own_bits(void) {
 // warned, and any `-Werror` build using function pointers broke.
 //
 // The no-diagnostic half of this case is the in-process unit test of the
-// same name in `cc/test_asm/c99_types.rs`.
+// same name in `cc/tests/types_decls/types_asm.rs`.
 #include <stddef.h>
 
 typedef void (*handler)(int);

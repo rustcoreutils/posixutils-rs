@@ -24,7 +24,7 @@ const X86_64_DARWIN: &str = "x86_64-apple-darwin";
 /// a function whose name needs quoting, a switch, string literals and a
 /// compound literal referenced from data, wide strings, TLS, a constant pool,
 /// `asm goto`, a frame too large for one immediate, a VLA, constructors and
-/// destructors. Shared with `tests/codegen/macho_labels.rs`, which assembles
+/// destructors. Shared with `tests/driver/macho_labels.rs`, which assembles
 /// it.
 const PROGRAM: &str = include_str!("macho_labels.c");
 

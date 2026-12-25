@@ -169,7 +169,7 @@ fn diagnostics_matching_returns_are_accepted() {
 
 /// C17 6.7.7p3 admits a typedef of a variably modified type at block scope,
 /// and c17 used to reject one outright. The rejection was a limitation, not a
-/// rule -- see `cc/tests/c99/types.rs` for the semantics it now implements.
+/// rule -- see `cc/tests/types_decls/types.rs` for the semantics it now implements.
 ///
 /// What 6.7.7p3 does forbid is such a typedef at *file* scope, where there is
 /// no order of execution to evaluate the extent in.
@@ -456,7 +456,7 @@ fn diagnostics_preexisting_constraints_still_fire() {
 // Regressions found in review: checks that fired on legal code
 // ============================================================================
 
-/// 's implicit-int check was once driven by a parser-wide flag that the
+/// The implicit-int check was once driven by a parser-wide flag that the
 /// specifier parser set. Its struct/union/enum/typeof arms returned early
 /// without setting it, so a specifier-less call — a K&R identifier list,
 /// whose undeclared parameters have type `int` by C17 6.9.1p6 — left the flag
@@ -482,7 +482,7 @@ fn diagnostics_kr_parameter_list_does_not_poison_the_next_declaration() {
     );
 }
 
-/// compares a typedef against whatever `lookup_id` finds, which is the
+/// Typedef redeclaration compares against whatever `lookup_id` finds, which is the
 /// innermost *visible* binding in any enclosing scope. Shadowing a file-scope
 /// typedef inside a block is legal C, not a redefinition.
 #[test]
@@ -514,7 +514,7 @@ fn diagnostics_typedef_may_be_shadowed_in_an_inner_scope() {
     );
 }
 
-/// rejected every `return expr;` in a void function. C17 6.8.6.4p1 forbids
+/// Previously rejected every `return expr;` in a void function. C17 6.8.6.4p1 forbids
 /// returning a *value*; an expression of type `void` has none, and
 /// `return f();` where `f` returns void is the ordinary tail-call wrapper.
 #[test]
@@ -544,7 +544,7 @@ fn diagnostics_return_of_a_void_expression_is_accepted() {
     );
 }
 
-/// 's "not an integer constant expression" fires wherever `eval_const_expr`
+/// The "not an integer constant expression" error fires wherever `eval_const_expr`
 /// returns nothing — but that evaluator is partial, so its gaps became compile
 /// errors on valid labels. What it cannot fold it must not condemn.
 #[test]

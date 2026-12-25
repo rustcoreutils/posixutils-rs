@@ -6,7 +6,7 @@
 // file in the root directory of this project.
 // SPDX-License-Identifier: MIT
 //
-// Assembly cases of tests/codegen/fp_compare_traps.rs, in process: which
+// Assembly cases of tests/simd_fp/fp_compare_traps.rs, in process: which
 // compare instruction each floating comparison becomes.
 //
 

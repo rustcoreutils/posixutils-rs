@@ -7,7 +7,7 @@
 // SPDX-License-Identifier: MIT
 //
 // Aggregates in the calling convention: the assembly half, compiled in
-// process. The programs that run are `tests/codegen/aggregate_abi.rs`.
+// process. The programs that run are `tests/abi_calls/aggregate_abi.rs`.
 //
 
 use crate::common::asm_probe::{asm_for_with, body_of, AARCH64_LINUX, X86_64_LINUX};
@@ -24,7 +24,7 @@ use crate::common::asm_probe::{asm_for_with, body_of, AARCH64_LINUX, X86_64_LINU
 ///
 /// The behavioural half, swept over the optimization levels, is
 /// `codegen_aggregate_return_into_an_over_aligned_frame` in
-/// `tests/codegen/aggregate_abi.rs`.
+/// `tests/abi_calls/aggregate_abi.rs`.
 #[test]
 fn codegen_aggregate_return_into_an_over_aligned_frame_names_no_rbp() {
     // The behavioural check only fails when the address written happens

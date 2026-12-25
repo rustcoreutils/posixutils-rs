@@ -9,7 +9,7 @@
 // gcc's aarch64 builtin vector types and `aarch64_vector_pcs` at run time:
 // glibc's <math.h> declares its AdvSIMD functions with both, and libmvec
 // defines them under the vector procedure call standard. The compile-only
-// cases are in cc/test_diagnostics/aarch64_builtin_types.rs.
+// cases are in cc/tests/types_decls/aarch64_builtin_types_diag.rs.
 //
 
 use crate::common::{

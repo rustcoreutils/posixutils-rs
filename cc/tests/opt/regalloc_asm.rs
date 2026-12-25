@@ -7,7 +7,7 @@
 // SPDX-License-Identifier: MIT
 //
 // Register allocation, seen in the assembly: properties a program's exit
-// status cannot show. Moved from `tests/codegen/regalloc.rs`.
+// status cannot show. Moved from `tests/opt/regalloc.rs`.
 //
 
 use crate::common::asm_probe::{

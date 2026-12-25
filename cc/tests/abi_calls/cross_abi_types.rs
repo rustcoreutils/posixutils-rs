@@ -9,7 +9,7 @@
 // Cross-target ABI checks for the types each target treats its own way
 // -- long double, binary128, _Float16, complex, __int128 and plain char --
 // that need the driver: c17 against gcc, and IR dumps. The assembly-shape
-// assertions compile in process, in `cc/test_asm/codegen_cross_abi_types.rs`.
+// assertions compile in process, in `cc/tests/abi_calls/cross_abi_types_asm.rs`.
 //
 
 use super::cross_abi::post_opt_ir_inlined;
@@ -124,7 +124,7 @@ int main(void)
 ///
 /// c17 and aarch64 gcc on either side of a call carrying `_Complex __int128`.
 ///
-/// The asm-shape tests (`cc/test_asm/codegen_cross_abi_types.rs`) say the register assignment is right; this says
+/// The asm-shape tests (`cc/tests/abi_calls/cross_abi_types_asm.rs`) say the register assignment is right; this says
 /// gcc agrees, which is the only way to be sure -- caller and callee were
 /// wrong in the same direction, so c17 on both sides of the call could not
 /// tell. Runs only where the cross toolchain is installed.

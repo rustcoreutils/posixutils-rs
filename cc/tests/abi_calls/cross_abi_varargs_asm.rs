@@ -8,7 +8,7 @@
 //
 // Cross-target ABI assertions for variadic calls and stack-passed
 // arguments, made against generated assembly in process; see
-// `codegen_cross_abi.rs`. Moved from `tests/codegen/cross_abi_varargs.rs`.
+// `codegen_cross_abi.rs`. Moved from `tests/abi_calls/cross_abi_varargs.rs`.
 //
 
 use crate::common::asm_probe::{

@@ -16,7 +16,7 @@
 // `#[cfg]` share one translation unit: each original program is a
 // `t_<original test name>` function, and its failure codes are offset so
 // every one stays distinct (the table is at the top of each program).
-// Cases that only inspect assembly are in `cc/test_asm/codegen_inline_asm.rs`.
+// Cases that only inspect assembly are in `cc/tests/inline_asm/inline_asm_probe.rs`.
 //
 
 use crate::common::{compile_and_run, compile_and_run_optimized};
@@ -1318,7 +1318,7 @@ int main(void) {
 // once, by the copy of the input into the output's register, for several
 // lvalue shapes of the input. A `"+r"` output cannot also be tied: gcc
 // refuses `"+r"(out) : "0"(in)` as inconsistent, and so does c17 (see
-// `test_diagnostics::asm_operand_names`); accepted, it gave the output's
+// `inline_asm::asm_operand_names_diag`); accepted, it gave the output's
 // pseudo two definitions, the read half's and the copy's.
 #[cfg(target_arch = "x86_64")]
 const TIED_INPUTS: &str = r#"

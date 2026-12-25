@@ -8,7 +8,7 @@
 //
 // Aggregates in the calling convention: structs, unions and HFAs
 // passed and returned, in registers and in memory. The assembly checks
-// compile in process, in `cc/test_asm/codegen_aggregate_abi.rs`.
+// compile in process, in `cc/tests/abi_calls/aggregate_abi_asm.rs`.
 //
 
 use crate::common::{
@@ -442,7 +442,7 @@ int main(void)
 /// Register-returned aggregates landing in an over-aligned frame, and
 /// discarded, swept over -O0, -O1, -O2 and -Os. Consolidates
 /// `codegen_aggregate_return_into_an_over_aligned_frame` (whose assembly
-/// half is in `cc/test_asm/codegen_aggregate_abi.rs`) and
+/// half is in `cc/tests/abi_calls/aggregate_abi_asm.rs`) and
 /// `codegen_discarded_two_register_struct_return`.
 #[test]
 fn codegen_register_aggregate_returns_at_every_level() {

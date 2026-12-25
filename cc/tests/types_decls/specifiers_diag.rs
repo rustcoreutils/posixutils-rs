@@ -1240,7 +1240,7 @@ int f(void) {\n\
 
 #[test]
 fn diagnostics_attributes_asm_labels_knr_attrs_and_sem10_rules() {
-    // SEM-2: unrecognised attribute names like `_weak` and `retain_` must NOT
+    // unrecognised attribute names like `_weak` and `retain_` must NOT
     // take effect after warning "attribute directive ignored", and unrecognised
     // target-specific attributes must skip their args without parsing them.
     let asm_weak = posixutils_cc::test_compile::asm_for(
@@ -1278,7 +1278,7 @@ fn diagnostics_attributes_asm_labels_knr_attrs_and_sem10_rules() {
         a64_regparm.stderr
     );
 
-    // SEM-6: malformed __attribute__ syntax and misplaced/repeated __asm__ labels.
+    // malformed __attribute__ syntax and misplaced/repeated __asm__ labels.
     compile_expect_error(
         "attr_missing_close_paren",
         "int x __attribute__((aligned(8));\n",
@@ -1316,7 +1316,7 @@ fn diagnostics_attributes_asm_labels_knr_attrs_and_sem10_rules() {
         "expected",
     );
 
-    // SEM-7: signed/unsigned with __int128_t/__uint128_t and duplicate _Thread_local.
+    // signed/unsigned with __int128_t/__uint128_t and duplicate _Thread_local.
     compile_expect_error(
         "unsigned_int128_t",
         "unsigned __int128_t x;\n",
@@ -1338,7 +1338,7 @@ fn diagnostics_attributes_asm_labels_knr_attrs_and_sem10_rules() {
         "duplicate",
     );
 
-    // SEM-8: K&R parameter declarations accept attributes just like prototypes.
+    // K&R parameter declarations accept attributes just like prototypes.
     compile_expect_ok(
         "kr_param_unused_attr",
         "int f(a, b)\n\
@@ -1347,7 +1347,7 @@ fn diagnostics_attributes_asm_labels_knr_attrs_and_sem10_rules() {
          { return b; }\n",
     );
 
-    // SEM-10: parameter array [static], over-aligned array elements, aligned
+    // parameter array [static], over-aligned array elements, aligned
     // parameter, and file-scope statement expression inside sizeof.
     compile_expect_error(
         "param_array_static_no_size",
@@ -1378,7 +1378,7 @@ fn diagnostics_attributes_asm_labels_knr_attrs_and_sem10_rules() {
 
 #[test]
 fn diagnostics_complex_int_not_integer_and_aarch64_gnu_float128() {
-    // TYPES-3: `_Complex int` is not an integer type in C constraints.
+    // `_Complex int` is not an integer type in C constraints.
     compile_expect_error(
         "complex_int_subscript",
         "_Complex int ci; int a[10]; int f(void) { return a[ci]; }\n",
@@ -1405,7 +1405,7 @@ fn diagnostics_complex_int_not_integer_and_aarch64_gnu_float128() {
         "integer constant",
     );
 
-    // TYPES-11: on aarch64-linux-gnu, `_Float128` exists but `__float128`
+    // on aarch64-linux-gnu, `_Float128` exists but `__float128`
     // and `__SIZEOF_FLOAT128__` do not (matching gcc and clang).
     let a64_err = posixutils_cc::test_compile::compile_rejected_with(
         "a64_gnu_float128",
@@ -1432,7 +1432,7 @@ fn diagnostics_complex_int_not_integer_and_aarch64_gnu_float128() {
 
 #[test]
 fn diagnostics_volatile_small_struct_assign_classify_type_and_memccpy_chk() {
-    // LINA-7: assigning to a <= 8-byte volatile struct must not re-read target.
+    // assigning to a <= 8-byte volatile struct must not re-read target.
     let asm = posixutils_cc::test_compile::asm_for(
         "volatile_small_struct_assign",
         "struct S { int a, b; };\n\
@@ -1459,7 +1459,7 @@ fn diagnostics_volatile_small_struct_assign_classify_type_and_memccpy_chk() {
         "aarch64 volatile struct assignment must load `s` once and not reload `vs`:\n{a64_asm}"
     );
 
-    // BUILTIN-13: __builtin_classify_type rejects void and does not evaluate operand.
+    // __builtin_classify_type rejects void and does not evaluate operand.
     compile_expect_error(
         "classify_type_void",
         "void g(void); int f(void) { return __builtin_classify_type(g()); }\n",
@@ -1471,7 +1471,7 @@ fn diagnostics_volatile_small_struct_assign_classify_type_and_memccpy_chk() {
         "shift count",
     );
 
-    // BUILTIN-10: __builtin___memccpy_chk is Darwin-only, not advertised on Linux.
+    // __builtin___memccpy_chk is Darwin-only, not advertised on Linux.
     let linux_ok = posixutils_cc::test_compile::compile(
         "has_memccpy_chk_linux",
         "#if __has_builtin(__builtin___memccpy_chk)\n\
@@ -1493,7 +1493,7 @@ fn diagnostics_volatile_small_struct_assign_classify_type_and_memccpy_chk() {
 
 #[test]
 fn diagnostics_tls_tbss_fcommon_empty_braces_and_scalar_vector_designators() {
-    // LINB-7: zero-initialized `_Thread_local` goes in `.tbss`, not `.tdata`.
+    // zero-initialized `_Thread_local` goes in `.tbss`, not `.tdata`.
     let tls_asm = posixutils_cc::test_compile::asm_for(
         "tls_zero_tbss",
         "_Thread_local char big[1024] = {0};\n",
@@ -1508,7 +1508,7 @@ fn diagnostics_tls_tbss_fcommon_empty_braces_and_scalar_vector_designators() {
         "zero-initialized TLS must not go to .tdata:\n{tls_asm}"
     );
 
-    // LINB-7: `int y = {};` with `-fcommon` is a definition (`.bss`), not `.comm`.
+    // `int y = {};` with `-fcommon` is a definition (`.bss`), not `.comm`.
     let fcommon_asm = posixutils_cc::test_compile::asm_for(
         "fcommon_empty_braces",
         "int y = {};\nint tent;\n",
@@ -1523,7 +1523,7 @@ fn diagnostics_tls_tbss_fcommon_empty_braces_and_scalar_vector_designators() {
         "tentative `int tent;` under -fcommon should still be .comm:\n{fcommon_asm}"
     );
 
-    // LINB-13: designators on scalar or vector initializers must be rejected.
+    // designators on scalar or vector initializers must be rejected.
     compile_expect_error(
         "scalar_field_designator",
         "int x = { .a = 1 };\n",

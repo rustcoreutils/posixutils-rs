@@ -1505,7 +1505,7 @@ static int t_labels_innermost_switch(void) {
 //
 // (was #[test] c99_flexible_array_member_initializer_in_an_array_is_rejected)
 // The accepted top-level form from that test; its two rejected forms
-// are compile-only and live in cc/test_asm/c99_features.rs.
+// are compile-only and live in cc/tests/exprs_ops/c99_features_asm.rs.
 //
 // A flexible array member may be initialized at the top level of a static
 // object, as a GNU extension gcc accepts, but not inside an element of an

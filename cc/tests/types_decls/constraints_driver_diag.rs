@@ -1429,7 +1429,7 @@ int main(void)
 /// Frames at the edge of the old 32-bit ceiling, on both targets, through
 /// the driver: compiled whole, and frames past `PTRDIFF_MAX` refused, never
 /// wrapped. The in-process half, with the history of each case, is
-/// `test_diagnostics::permissive`.
+/// `driver::permissive_diag`.
 #[test]
 fn diagnostics_frame_at_the_old_ceiling_compiles_and_past_ptrdiff_max_is_refused() {
     let cases = [

@@ -10,7 +10,7 @@
 // thread-local storage, labels and debug information.
 //
 // The cases that only inspect assembly run in process, in
-// `cc/test_asm/codegen_symbols.rs`.
+// `cc/tests/driver/symbols_asm.rs`.
 //
 
 use crate::common::{
@@ -266,7 +266,7 @@ fn codegen_debug_info_survives_a_mixed_link() {
 // while the constant `BIG` was right all along.
 //
 // --- codegen_static_address_difference ---
-// The *values* of the address differences made compilable.
+// The *values* of intra-object address differences in static initializers.
 //
 // Acceptance alone would be satisfied by folding to any number, and the two
 // unit conventions are easy to swap: `ptr - ptr` counts elements (6.5.6p9)

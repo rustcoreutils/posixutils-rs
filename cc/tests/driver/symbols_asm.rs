@@ -8,7 +8,7 @@
 //
 // Symbols and storage, as the assembly shows them: linkage, sections,
 // thread-local access models, labels and debug directives. The cases that
-// must assemble, link or run stay in `tests/codegen/symbols.rs`.
+// must assemble, link or run stay in `tests/driver/symbols.rs`.
 //
 
 use crate::common::asm_probe::{
@@ -116,7 +116,7 @@ int main() {
 
 /// Taking the address of a thread-local must not go through the GOT.
 ///
-/// The behavioural test (`tests/codegen/symbols.rs`) can only prove the
+/// The behavioural test (`tests/driver/symbols.rs`) can only prove the
 /// address works on this host;
 /// this pins the actual access sequence, which is where the defect was.
 #[test]

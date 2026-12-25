@@ -8,7 +8,7 @@
 //
 // Identifiers containing characters outside the basic source character set:
 // the assembly-text half of the block-label case, whose run-time half is in
-// `tests/c99/identifiers.rs`.
+// `tests/lex_pp/identifiers.rs`.
 //
 
 use posixutils_cc::test_compile::asm_for;

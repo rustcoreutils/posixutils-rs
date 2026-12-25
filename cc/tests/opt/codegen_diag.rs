@@ -14,7 +14,7 @@ use posixutils_cc::test_compile::{
 };
 
 // ============================================================================
-// tests/codegen/ms_abi.rs:
+// tests/abi_calls/ms_abi.rs:
 // `__attribute__((ms_abi))`: the Microsoft x64 calling convention on x86-64
 // ============================================================================
 
@@ -149,7 +149,7 @@ fn nocf_check_ignored_without_branch_protection() {
 }
 
 // ============================================================================
-// tests/codegen/vectors.rs:
+// tests/simd_fp/vectors.rs:
 // GNU `vector_size` values: arithmetic, comparisons, splats, casts,
 // assignment and initialization, lowered lane by lane. The expected values
 // are gcc's.

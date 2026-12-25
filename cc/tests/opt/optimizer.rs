@@ -1838,7 +1838,7 @@ fn codegen_member_past_two_gigabytes_through_a_pointer() {
 /// values a narrowing conversion produces, on both targets.
 ///
 /// The assembly half is `codegen_a_narrow_constant_is_extended_at_compile_time`
-/// in `cc/test_asm/codegen_optimizer.rs`.
+/// in `cc/tests/opt/optimizer_asm.rs`.
 #[test]
 fn codegen_a_narrow_constant_is_extended_at_compile_time() {
     let run = r#"

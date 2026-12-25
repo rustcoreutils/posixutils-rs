@@ -316,7 +316,7 @@ fn codegen_debug_qualifiers_are_modifier_dies() {
     assert_eq!(consts_over_int, 1, "one const int DIE:\n{dies:#?}");
 }
 
-/// BECORE-5: the DWARF function-end label must not collide with any function's
+/// the DWARF function-end label must not collide with any function's
 /// block labels (e.g. `a_1` vs `func_end_a` block 1).
 #[test]
 fn codegen_debug_func_end_label_does_not_collide_with_blocks() {

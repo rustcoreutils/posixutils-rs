@@ -11,7 +11,7 @@
 // a file-scope asm and called from C, and C definitions placed after an asm
 // that switched sections.
 // Cases that only inspect assembly are in
-// `cc/test_asm/codegen_file_scope_asm.rs`.
+// `cc/tests/inline_asm/file_scope_asm_probe.rs`.
 //
 
 #[cfg(target_os = "linux")]

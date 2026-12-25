@@ -6,7 +6,7 @@
 // file in the root directory of this project.
 // SPDX-License-Identifier: MIT
 //
-// Assembly cases of tests/codegen/floating.rs, in process.
+// Assembly cases of tests/simd_fp/floating.rs, in process.
 //
 
 use crate::common::asm_probe::{
@@ -45,7 +45,7 @@ fn codegen_int128_float16_conversions_go_through_float() {
 /// right; the instruction raised SIGILL on a processor without SSE3. (The
 /// program half, every rounding mode, is
 /// `codegen_x86_64_long_double_to_integer_is_baseline` in
-/// tests/codegen/floating.rs.)
+/// tests/simd_fp/floating.rs.)
 #[test]
 fn codegen_x86_64_long_double_to_integer_emits_no_fisttp() {
     if !cfg!(all(target_arch = "x86_64", target_os = "linux")) {

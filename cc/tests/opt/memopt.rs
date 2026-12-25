@@ -1316,7 +1316,7 @@ int pick(int c, int a, int b) {
 /// A `static` function in the translation unit with a C library name is the
 /// program's own function: it must neither be folded as a builtin, nor tagged
 /// as a read-only `LibFn` overriding its real side effects, nor be selected as
-/// the target of a `printf` -> `puts` rewrite (UILTIN-3).
+/// the target of a `printf` -> `puts` rewrite.
 #[test]
 fn memopt_static_stdlib_override_is_respected() {
     let code = r#"

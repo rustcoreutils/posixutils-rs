@@ -6,7 +6,7 @@
 // file in the root directory of this project.
 // SPDX-License-Identifier: MIT
 //
-// Assembly cases of tests/codegen/promotion.rs, in process: promotion of
+// Assembly cases of tests/exprs_ops/promotion.rs, in process: promotion of
 // locals out of memory. Frame size is invisible to a program's exit status, so
 // these go through `frame_size` rather than through a return code.
 //
@@ -24,7 +24,7 @@ use crate::common::asm_probe::{
 /// every access to one -- `folded` reads back the element it just stored.
 /// Now neither costs a function that does not use it, and a function that
 /// does still gets the scratch. (The program that runs these functions is the
-/// test of the same name in tests/codegen/promotion.rs.)
+/// test of the same name in tests/exprs_ops/promotion.rs.)
 #[test]
 fn codegen_a_frame_holds_only_what_the_function_uses() {
     let src = "\

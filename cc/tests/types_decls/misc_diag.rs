@@ -15,7 +15,7 @@ use posixutils_cc::test_compile::{
 };
 
 // ============================================================================
-// tests/misc/float_n.rs:
+// tests/simd_fp/float_n.rs:
 // C23's _FloatN and _FloatNx types (TS 18661-3), which c17 has as gcc does:
 // distinct types in the formats of the standard ones. glibc relies on that
 // once the compiler claims gcc 7 -- its <math.h> lists `float:` and
@@ -37,7 +37,7 @@ fn float_n_specifier_combinations() {
 }
 
 // ============================================================================
-// tests/misc/no_current_block.rs:
+// tests/control_flow/no_current_block.rs:
 // Valid C for which the linearizer holds no current basic block.
 //
 // `Linearizer::current_bb` is legitimately `None` in two situations the
@@ -143,7 +143,7 @@ fn misc_a_goto_out_of_a_conditional_arm_does_not_ice() {
 }
 
 // ============================================================================
-// tests/misc/statement_attributes.rs:
+// tests/control_flow/statement_attributes.rs:
 // Attributes written as statements
 // ============================================================================
 
@@ -269,7 +269,7 @@ fn misc_label_attributes_before_a_null_statement_are_quiet() {
 }
 
 // ============================================================================
-// tests/misc/cleanup_attr.rs:
+// tests/control_flow/cleanup_attr.rs:
 // `__attribute__((cleanup(fn)))`, diagnosed in gcc's words.
 // ============================================================================
 

@@ -382,12 +382,12 @@ fn diagnostics_legal_deref_and_call_operands_are_accepted() {
 
 /// Nothing checked an initializer's type, at either scope.
 ///
-/// The *assignment* form of every case below was already diagnosed by, so
+/// The *assignment* form of every case below was already diagnosed, so
 /// the same program was accepted or rejected depending on whether the value
 /// arrived through `=` in a declaration or `=` in a statement. And these are
 /// not merely undiagnosed: `int x = s;` from a struct and `int b[3] = a;` from
 /// an array both compiled and yielded **zero**, while `int *q = d;` reached
-/// the same `emit_convert` that stopped a plain assignment from taking.
+/// the same `emit_convert` that stopped a plain assignment from taking them.
 ///
 /// Severities come from `AssignFault::is_error`, so they are gcc's without a
 /// table to maintain: an incompatible type is an error and the pointer/integer

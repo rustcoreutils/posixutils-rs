@@ -269,7 +269,7 @@ fn c17_rejects_an_unknown_std() {
 fn c17_accepts_every_documented_std_spelling() {
     // The negative test above cannot pass vacuously: these must all work.
     // The compile half (compile_expect_ok of each spelling's name) is a unit
-    // test in cc/test_asm/preprocessor_std_dialect.rs.
+    // test in cc/tests/lex_pp/std_dialect_asm.rs.
     for spec in accepted() {
         let run = run_c17(&[&format!("-std={spec}"), "--print-targets"]);
         assert!(

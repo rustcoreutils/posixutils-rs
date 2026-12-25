@@ -9,7 +9,7 @@
 // Cross-target ABI assertions for the types each target treats its own
 // way -- long double, binary128, _Float16, complex, __int128 and plain
 // char -- made against generated assembly in process; see
-// `codegen_cross_abi.rs`. Moved from `tests/codegen/cross_abi_types.rs`.
+// `codegen_cross_abi.rs`. Moved from `tests/abi_calls/cross_abi_types.rs`.
 //
 
 use super::cross_abi_asm::dereferences_x0_before_defining_it;

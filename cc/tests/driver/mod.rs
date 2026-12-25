@@ -73,10 +73,10 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 /// A scratch directory that removes itself.
-pub(super) struct WorkDir(plib::tmp::TempDir);
+struct WorkDir(plib::tmp::TempDir);
 
 impl WorkDir {
-    pub(super) fn new(name: &str) -> Self {
+    fn new(name: &str) -> Self {
         WorkDir(
             plib::tmp::Builder::new()
                 .prefix(&format!("c17_driver_{}_", name))
@@ -85,28 +85,28 @@ impl WorkDir {
         )
     }
 
-    pub(super) fn path(&self) -> &Path {
+    fn path(&self) -> &Path {
         self.0.path()
     }
 
     /// Write `content` to `name` inside the work dir and return its path.
-    pub(super) fn write(&self, name: &str, content: &str) -> PathBuf {
+    fn write(&self, name: &str, content: &str) -> PathBuf {
         let p = self.path().join(name);
         std::fs::write(&p, content).expect("failed to write source");
         p
     }
 
-    pub(super) fn join(&self, name: &str) -> PathBuf {
+    fn join(&self, name: &str) -> PathBuf {
         self.path().join(name)
     }
 }
 
-pub(super) fn s(p: &Path) -> String {
+fn s(p: &Path) -> String {
     p.to_string_lossy().into_owned()
 }
 
 /// Run a built executable and return its exit code.
-pub(super) fn run_exe(p: &Path) -> i32 {
+fn run_exe(p: &Path) -> i32 {
     Command::new(p)
         .output()
         .expect("failed to run built executable")

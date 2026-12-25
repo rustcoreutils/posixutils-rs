@@ -19,7 +19,7 @@ use crate::common::{compile_and_run_aarch64_with, create_c_file, run_c17};
 /// 4 KiB a single `sub` immediate holds), an over-aligned local, a variadic
 /// function, and a mid-function return. Each calls on, so every one of them
 /// is a frame the unwinder has to step through. Its CFI is walked
-/// instruction by instruction in process by `cc/test_asm/codegen_unwind.rs`.
+/// instruction by instruction in process by `cc/tests/control_flow/unwind_asm.rs`.
 const FRAMES: &str = include_str!("unwind_frames.c");
 
 /// The runnable program: [`FRAMES`] beneath a `backtrace()` call. Each of

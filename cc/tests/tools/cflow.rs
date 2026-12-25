@@ -248,7 +248,7 @@ fn tools_cflow_prints_the_whole_type() {
 }
 
 // ============================================================================
-// (reopened) — a `.i` operand must actually work
+// Preprocessed `.i` operands must work end-to-end
 //
 // The original fix skipped the preprocessor outright for a `.i`. That does not
 // achieve "the processing already performed by c17 -E ... shall not be

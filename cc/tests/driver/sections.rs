@@ -20,7 +20,7 @@
 //
 // The behavioral test compiles AND runs a C program, so correctness of the
 // routing is verified end-to-end on whichever host runs the suite. The
-// assembly-text checks are in `cc/test_asm/codegen_sections.rs`. The
+// assembly-text checks are in `cc/tests/driver/sections_asm.rs`. The
 // directive-shape assertions are conditioned on `cfg!(target_os)` so that
 // the same test source works on Linux/x86_64 and macOS/aarch64 (our two
 // supported tier-1 hosts).

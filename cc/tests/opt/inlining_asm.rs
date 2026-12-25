@@ -6,7 +6,7 @@
 // file in the root directory of this project.
 // SPDX-License-Identifier: MIT
 //
-// Assembly cases of tests/codegen/inlining.rs, in process: which calls the
+// Assembly cases of tests/opt/inlining.rs, in process: which calls the
 // inliner keeps (`noinline`, `always_inline` past the stack guard, weak
 // definitions), which inline spellings emit a symbol, and the TLS model of an
 // `extern` thread-local.

@@ -6,7 +6,7 @@
 // file in the root directory of this project.
 // SPDX-License-Identifier: MIT
 //
-// C99 features: the compile-only halves of `tests/c99/features.rs` cases,
+// C99 features: the compile-only halves of `tests/exprs_ops/c99_features.rs` cases,
 // whose run-time halves run there as sections of a mega program.
 //
 
@@ -20,7 +20,7 @@ use posixutils_cc::test_compile::compile_expect_error;
 /// the elements out as if the member were empty.
 ///
 /// The accepted top-level form runs as the `fam_top_level_init` section of
-/// `c99_features_everywhere_mega` in `tests/c99/features.rs`.
+/// `c99_features_everywhere_mega` in `tests/exprs_ops/c99_features.rs`.
 #[test]
 fn c99_flexible_array_member_initializer_in_an_array_is_rejected() {
     compile_expect_error(

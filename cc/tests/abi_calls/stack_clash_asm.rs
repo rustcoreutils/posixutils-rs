@@ -9,7 +9,7 @@
 // `-fstack-clash-protection`: where the stack is probed as it grows, on
 // each target. gcc 13's scheme, `target::StackClash`; that the probes keep a
 // too-large frame off the memory beyond the guard, and that the programs
-// still compute the same answers, is `tests/codegen/stack_clash.rs`.
+// still compute the same answers, is `tests/abi_calls/stack_clash.rs`.
 //
 
 use crate::common::asm_probe::{

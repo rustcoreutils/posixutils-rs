@@ -6,7 +6,7 @@
 // file in the root directory of this project.
 // SPDX-License-Identifier: MIT
 //
-// C99 expressions: the compile-only halves of `tests/c99/expressions.rs`
+// C99 expressions: the compile-only halves of `tests/exprs_ops/expressions.rs`
 // cases, whose run-time halves run there as sections of a mega program.
 //
 
@@ -22,7 +22,7 @@ use posixutils_cc::test_compile::compile_expect_error;
 ///
 /// The accepted half -- `sizeof` a *fixed* array is still a constant
 /// expression -- runs as the `sizeof_fixed_array_case` section of
-/// `c99_expressions_constant_folding_mega` in `tests/c99/expressions.rs`.
+/// `c99_expressions_constant_folding_mega` in `tests/exprs_ops/expressions.rs`.
 #[test]
 fn c99_sizeof_a_vla_is_not_a_constant_expression() {
     // `case sizeof a:` must be rejected, not silently folded to 0.

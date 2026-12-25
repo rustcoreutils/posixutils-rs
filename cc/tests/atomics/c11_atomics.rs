@@ -505,7 +505,7 @@ static int t_c11_atomics_narrow_widths_do_not_touch_neighbours(void) {
  *
  *  These are behavioral, so they establish that the *values* are right. That
  *  the operations are actually atomic is asserted on the generated assembly in
- *  `cc/tests/codegen/atomics_asm.rs` -- a behavioral test cannot see the
+ *  `cc/tests/atomics/atomics_asm.rs` -- a behavioral test cannot see the
  *  difference, which is why the pre-existing `_Atomic int x; x = 100;` case
  *  passed for years against a plain `movl`.
  */
@@ -1276,7 +1276,7 @@ static int t_c11_atomics_narrow_widths_do_not_touch_neighbours(void) {
  *
  *  These are behavioral, so they establish that the *values* are right. That
  *  the operations are actually atomic is asserted on the generated assembly in
- *  `cc/tests/codegen/atomics_asm.rs` -- a behavioral test cannot see the
+ *  `cc/tests/atomics/atomics_asm.rs` -- a behavioral test cannot see the
  *  difference, which is why the pre-existing `_Atomic int x; x = 100;` case
  *  passed for years against a plain `movl`.
  */

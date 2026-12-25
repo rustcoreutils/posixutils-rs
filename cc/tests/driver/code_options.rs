@@ -69,7 +69,7 @@ int main(void) {
 }
 
 /// `-ffreestanding` gives `__STDC_HOSTED__` 0, and `-fhosted` after it
-/// gives it back. (Its `-fno-builtin` is `test_asm/codegen_kernel.rs`'s.)
+/// gives it back. (Its `-fno-builtin` is `tests/driver/kernel_asm.rs`'s.)
 #[test]
 fn code_options_hosted_macro() {
     for (flags, hosted) in [

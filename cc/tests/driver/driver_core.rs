@@ -9,7 +9,7 @@
 // POSIX conformance tests for the c17 driver's operand handling.
 //
 // Every other suite compiles exactly one source through `compile_and_run`,
-// which is why (multi-translation-unit compilation) went unnoticed. These
+// which is why multi-translation-unit compilation issues went unnoticed. These
 // drive the binary with a raw argument vector instead.
 //
 

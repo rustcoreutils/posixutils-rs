@@ -9,8 +9,6 @@
 // Parser unit tests: multi-target semantics and compatibility
 //
 
-#![allow(clippy::approx_constant)]
-
 use super::test_parser::{parse_expr, parse_tu, parse_tu_for, with_statement_expr};
 use super::test_parser_stmts::{parse_decl, parse_func};
 use crate::parse::ast::{

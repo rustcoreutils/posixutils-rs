@@ -9,8 +9,6 @@
 // Parser unit tests: semantic checks, switch, labels, and constant_p
 //
 
-#![allow(clippy::approx_constant)]
-
 use super::test_parser::{
     parse_expr, parse_expr_for, parse_expr_under, parse_expr_with_vars, parse_tu, parse_tu_for,
     with_statement_expr_for,

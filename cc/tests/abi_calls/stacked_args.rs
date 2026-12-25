@@ -17,7 +17,7 @@
 // both sides, so it agreed with itself and with no Apple-compiled code.
 //
 // The assembly tests run everywhere, in process, in
-// `cc/test_asm/codegen_stacked_args.rs`; the interop tests here pair c17
+// `cc/tests/abi_calls/stacked_args_asm.rs`; the interop tests here pair c17
 // with the platform's own compiler where one can run the result.
 //
 

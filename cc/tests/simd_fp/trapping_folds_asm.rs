@@ -6,7 +6,7 @@
 // file in the root directory of this project.
 // SPDX-License-Identifier: MIT
 //
-// Assembly cases of tests/codegen/trapping_folds.rs, in process: operations
+// Assembly cases of tests/simd_fp/trapping_folds.rs, in process: operations
 // that trap are not folded away.
 //
 // On x86-64 `idiv` raises #DE for a zero divisor *and* for the one signed

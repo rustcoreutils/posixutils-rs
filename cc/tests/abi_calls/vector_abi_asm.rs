@@ -8,7 +8,7 @@
 //
 // GNU vectors at call boundaries: the assembly and diagnostic half,
 // compiled in process. The interop half, against gcc in every pairing,
-// is `tests/codegen/vector_abi.rs`.
+// is `tests/abi_calls/vector_abi.rs`.
 //
 
 use crate::common::asm_probe::{asm_for, body_of, AARCH64_DARWIN, AARCH64_LINUX, X86_64_LINUX};

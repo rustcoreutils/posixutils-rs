@@ -141,7 +141,8 @@ fn check_diagnostic_pragma(pieces: &[(DiagPiece, Position)]) {
         None => after(*kind_pos, kind.len()),
     };
     match kind_name {
-        "push" | "pop" => {}
+        "push" => diag::record_diagnostic_pragma(*kind_pos, diag::DiagPragmaKind::Push),
+        "pop" => diag::record_diagnostic_pragma(*kind_pos, diag::DiagPragmaKind::Pop),
         "error" | "warning" | "ignored" => {
             let Some(text) = text else {
                 warn(missing_pos, "missing option after '#pragma GCC diagnostic' kind", &[]);
@@ -149,7 +150,15 @@ fn check_diagnostic_pragma(pieces: &[(DiagPiece, Position)]) {
             };
             use crate::warn_options::{pragma_option, PragmaOption};
             match pragma_option(&text) {
-                PragmaOption::Warning => {}
+                PragmaOption::Warning => {
+                    let action = match kind_name {
+                        "ignored" => diag::DiagPragmaKind::Ignored(text),
+                        "warning" => diag::DiagPragmaKind::Warning(text),
+                        "error" => diag::DiagPragmaKind::Error(text),
+                        _ => unreachable!(),
+                    };
+                    diag::record_diagnostic_pragma(*kind_pos, action);
+                }
                 PragmaOption::NotAWarning => warn(
                     option_pos,
                     "'{0}' is not an option that controls warnings",

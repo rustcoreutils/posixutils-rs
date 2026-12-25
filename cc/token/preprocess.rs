@@ -20,8 +20,8 @@ use std::time::SystemTime;
 use super::cursor::{Provenance, TokenCursor};
 use super::lexer::{
     decode_string_spelling, escape_c_string, literal_payload, payload_bytes, payload_text,
-    show_token, tokens_to_source_bytes, write_token, FileChange, IdentTable, LexerMode, Position,
-    Punctuator, SpecialToken, Spelling, Token, TokenType, TokenValue, Tokenizer,
+    show_token, write_token, FileChange, IdentTable, LexerMode, Position, Punctuator, SpecialToken,
+    Spelling, Token, TokenType, TokenValue, Tokenizer,
 };
 use super::literal;
 use crate::arch;
@@ -1209,72 +1209,56 @@ fn parse_pragma_text(body: &str, pos: Position) -> Option<LayoutPragma> {
     }
 }
 
+/// Resolve the translation timestamp for `__DATE__` and `__TIME__` (DRIVER-10):
+/// honours `SOURCE_DATE_EPOCH` in UTC (matching GCC's reproducible-builds
+/// specification) and otherwise formats the current local time via
+/// `localtime_r` (respecting `TZ`).
+pub fn resolve_compile_time() -> (String, String) {
+    if let Ok(raw) = std::env::var("SOURCE_DATE_EPOCH") {
+        if let Ok(epoch) = raw.trim().parse::<i64>() {
+            return format_tm(epoch, true);
+        }
+    }
+    let secs = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    format_tm(secs, false)
+}
+
+fn format_tm(secs: i64, utc: bool) -> (String, String) {
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    let t = secs as libc::time_t;
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    let ok = unsafe {
+        if utc {
+            !libc::gmtime_r(&t, &mut tm).is_null()
+        } else {
+            !libc::localtime_r(&t, &mut tm).is_null()
+        }
+    };
+    if ok && (0..12).contains(&tm.tm_mon) {
+        let date_str = format!(
+            "{} {:2} {}",
+            MONTHS[tm.tm_mon as usize],
+            tm.tm_mday,
+            tm.tm_year + 1900
+        );
+        let time_str = format!("{:02}:{:02}:{:02}", tm.tm_hour, tm.tm_min, tm.tm_sec);
+        return (date_str, time_str);
+    }
+    ("Jan  1 1970".to_string(), "00:00:00".to_string())
+}
+
 impl<'a> Preprocessor<'a> {
     /// Format the current time as C99 __DATE__ and __TIME__ strings
     /// Returns (date_string, time_string) where:
     /// - date_string is "Mmm dd yyyy" (e.g., "Dec  4 2025")
     /// - time_string is "hh:mm:ss" (e.g., "14:30:00")
     fn format_compile_time() -> (String, String) {
-        const MONTHS: [&str; 12] = [
-            "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
-        ];
-
-        // Get seconds since Unix epoch
-        let duration = SystemTime::now()
-            .duration_since(SystemTime::UNIX_EPOCH)
-            .unwrap_or_default();
-        let secs = duration.as_secs() as i64;
-
-        // Convert to date/time components
-        // Days since epoch
-        let days = secs / 86400;
-        let time_of_day = secs % 86400;
-
-        let hours = time_of_day / 3600;
-        let minutes = (time_of_day % 3600) / 60;
-        let seconds = time_of_day % 60;
-
-        // Calculate year, month, day from days since epoch (1970-01-01)
-        // Using a simplified algorithm
-        let mut remaining_days = days;
-        let mut year = 1970i32;
-
-        loop {
-            let days_in_year = if year % 4 == 0 && (year % 100 != 0 || year % 400 == 0) {
-                366
-            } else {
-                365
-            };
-            if remaining_days < days_in_year {
-                break;
-            }
-            remaining_days -= days_in_year;
-            year += 1;
-        }
-
-        let is_leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
-        let days_in_months: [i64; 12] = if is_leap {
-            [31, 29, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31]
-        } else {
-            [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31]
-        };
-
-        let mut month = 0usize;
-        for (i, &days_in_month) in days_in_months.iter().enumerate() {
-            if remaining_days < days_in_month {
-                month = i;
-                break;
-            }
-            remaining_days -= days_in_month;
-        }
-        let day = remaining_days + 1; // 1-based
-
-        // Format date: "Mmm dd yyyy" (day is space-padded to 2 chars)
-        let date_str = format!("{} {:2} {}", MONTHS[month], day, year);
-        // Format time: "hh:mm:ss"
-        let time_str = format!("{:02}:{:02}:{:02}", hours, minutes, seconds);
-
-        (date_str, time_str)
+        resolve_compile_time()
     }
 
     /// Create a new preprocessor
@@ -3204,6 +3188,10 @@ pub struct PreprocessConfig<'a> {
     pub cfi: crate::target::Cfi,
     /// `-fmacro-prefix-map` (and the macro half of `-ffile-prefix-map`).
     pub macro_prefix_map: PrefixMap,
+    /// Pre-resolved `(__DATE__, __TIME__)` strings from the driver so every
+    /// operand in one invocation shares one timestamp; `None` resolves from
+    /// `SOURCE_DATE_EPOCH` / local clock.
+    pub compile_time: Option<(String, String)>,
     /// What optimization was asked for.
     ///
     /// The same value the optimizer is given, so `__OPTIMIZE__`,
@@ -3357,6 +3345,10 @@ pub fn preprocess_collecting(
     config: &PreprocessConfig<'_>,
 ) -> (Vec<Token>, PreprocessOutcome) {
     let mut pp = Preprocessor::new(target, filename, &config.search);
+    if let Some((date, time)) = &config.compile_time {
+        pp.compile_date = date.clone();
+        pp.compile_time = time.clone();
+    }
 
     // -nostdinc drops the bundled headers as well as the target's own
     // directories, which is what gcc does: `gcc -nostdinc` cannot find
@@ -3518,7 +3510,22 @@ pub fn preprocess_asm_file(
     let mut strings = IdentTable::new();
     let (preprocessed, outcome, _) =
         preprocess_asm_collecting(content, target, &mut strings, filename, config);
-    let text = tokens_to_source_bytes(&preprocessed, &strings);
+    // Write preprocessed assembly through the unified `-E` writer with line
+    // markers kept so `as` attributes diagnostics (and `-g` debug lines) to
+    // the real source and header locations instead of a temporary file (LEXPP-12).
+    let mut text = Vec::new();
+    let _ = super::ppoutput::write_preprocessed(
+        &mut text,
+        &preprocessed,
+        &strings,
+        filename,
+        super::ppoutput::InitialDefinitions::default(),
+        super::ppoutput::Layout {
+            markers: true,
+            language: LexerMode::Assembly,
+            preprocessed: false,
+        },
+    );
 
     if diag::error_count() != errors_on_entry {
         return Err(AsmPreprocessFailed);

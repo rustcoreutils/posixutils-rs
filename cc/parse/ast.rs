@@ -2600,6 +2600,156 @@ pub enum BlockItem {
     Statement(Box<Stmt>),
 }
 
+/// A node visited during an exhaustive AST walk of a statement or expression.
+#[derive(Debug, Clone, Copy)]
+pub enum AstVisit<'a> {
+    Decl(&'a InitDeclarator),
+    Expr(&'a Expr),
+}
+
+impl Stmt {
+    /// Walk every expression and local declarator inside `self` exhaustively,
+    /// covering all `Stmt` and `ExprKind` variants (including `StmtExpr`, `Asm`
+    /// operands, and declaration initializers).
+    pub fn walk(&self, visit: &mut impl FnMut(AstVisit<'_>)) {
+        match self {
+            Stmt::Empty | Stmt::Break(_) | Stmt::Continue(_) | Stmt::Goto { .. } => {}
+            Stmt::Expr(expr) => expr.walk_nodes(visit),
+            Stmt::Block(items) => {
+                for item in items {
+                    match item {
+                        BlockItem::Statement(s) => s.walk(visit),
+                        BlockItem::Declaration(decl) => {
+                            for d in &decl.declarators {
+                                visit(AstVisit::Decl(d));
+                                if let Some(init) = &d.init {
+                                    init.walk_nodes(visit);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            Stmt::If {
+                cond,
+                then_stmt,
+                else_stmt,
+            } => {
+                cond.walk_nodes(visit);
+                then_stmt.walk(visit);
+                if let Some(else_s) = else_stmt {
+                    else_s.walk(visit);
+                }
+            }
+            Stmt::While { cond, body } => {
+                cond.walk_nodes(visit);
+                body.walk(visit);
+            }
+            Stmt::DoWhile { body, cond } => {
+                body.walk(visit);
+                cond.walk_nodes(visit);
+            }
+            Stmt::For {
+                init,
+                cond,
+                post,
+                body,
+            } => {
+                if let Some(i) = init {
+                    match i {
+                        ForInit::Expression(e) => e.walk_nodes(visit),
+                        ForInit::Declaration(d) => {
+                            for decl in &d.declarators {
+                                visit(AstVisit::Decl(decl));
+                                if let Some(init_expr) = &decl.init {
+                                    init_expr.walk_nodes(visit);
+                                }
+                            }
+                        }
+                    }
+                }
+                if let Some(c) = cond {
+                    c.walk_nodes(visit);
+                }
+                if let Some(p) = post {
+                    p.walk_nodes(visit);
+                }
+                body.walk(visit);
+            }
+            Stmt::Return(expr) => {
+                if let Some(e) = expr {
+                    e.walk_nodes(visit);
+                }
+            }
+            Stmt::GotoIndirect { target, .. } => {
+                target.walk_nodes(visit);
+            }
+            Stmt::Switch { expr, body } => {
+                expr.walk_nodes(visit);
+                body.walk(visit);
+            }
+            Stmt::Labeled { labels, stmt } => {
+                for label in labels {
+                    if let Label::Case(expr, high) = label {
+                        expr.walk_nodes(visit);
+                        if let Some(high) = high {
+                            high.walk_nodes(visit);
+                        }
+                    }
+                }
+                stmt.walk(visit);
+            }
+            Stmt::Asm {
+                outputs, inputs, ..
+            } => {
+                for op in outputs {
+                    op.expr.walk_nodes(visit);
+                }
+                for op in inputs {
+                    op.expr.walk_nodes(visit);
+                }
+            }
+        }
+    }
+
+    /// Walk every expression inside `self` exhaustively.
+    pub fn walk_exprs(&self, on_expr: &mut impl FnMut(&Expr)) {
+        self.walk(&mut |node| {
+            if let AstVisit::Expr(e) = node {
+                on_expr(e);
+            }
+        });
+    }
+}
+
+impl Expr {
+    /// Walk `self` and every nested expression and statement-expression item
+    /// exhaustively via [`Expr::operands`].
+    pub fn walk_nodes(&self, visit: &mut impl FnMut(AstVisit<'_>)) {
+        visit(AstVisit::Expr(self));
+        if let ExprKind::StmtExpr { stmts, result } = &self.kind {
+            for item in stmts {
+                match item {
+                    BlockItem::Statement(s) => s.walk(visit),
+                    BlockItem::Declaration(decl) => {
+                        for d in &decl.declarators {
+                            visit(AstVisit::Decl(d));
+                            if let Some(init) = &d.init {
+                                init.walk_nodes(visit);
+                            }
+                        }
+                    }
+                }
+            }
+            result.walk_nodes(visit);
+            return;
+        }
+        for child in self.operands() {
+            child.walk_nodes(visit);
+        }
+    }
+}
+
 // Label containment
 //
 // A constant condition lets `?:` drop the arm it does not take -- unless that
@@ -2759,7 +2909,7 @@ impl Expr {
 
     /// Every expression this one directly contains, apart from the statements
     /// of a statement expression, which are not expressions.
-    pub(crate) fn operands(&self) -> Vec<&Expr> {
+    pub fn operands(&self) -> Vec<&Expr> {
         use ExprKind as K;
         match &self.kind {
             K::IntLit(_)

@@ -315,6 +315,7 @@ fn compile_here(name: &str, src: &str, flags: &[&str]) -> Compiled {
             exceptions: o.unwind.exceptions(),
             cfi: o.unwind.cfi(&target, o.debug),
             macro_prefix_map: prefix_maps.macros,
+            compile_time: None,
         },
     );
 

@@ -1653,3 +1653,41 @@ fn tools_see_through_an_omitted_middle_operand() {
         );
     }
 }
+
+/// `cflow` and `cxref` must walk every expression node exhaustively, including
+/// statement expressions `({ ... })`, FP test builtins (`__builtin_isnan`),
+/// and data references inside builtins (DRIVER-7).
+#[test]
+fn tools_walk_stmt_expr_and_builtins_exhaustively() {
+    let dir = TempDir::new().unwrap();
+    let f = src(
+        &dir,
+        "walk_all.c",
+        "int helper_g(void);\n\
+         double helper_h(void);\n\
+         unsigned global_v;\n\
+         int caller_f(void) {\n\
+             return ({ int t = helper_g(); t; }) + __builtin_isnan(helper_h())\n\
+                  + (int)__builtin_bswap32(global_v);\n\
+         }\n\
+         int main(void) { return caller_f(); }\n",
+    );
+
+    let (flow, stderr, code) = run("cflow", &["-i", "x", &f]);
+    assert_eq!(code, 0, "{}", stderr);
+    for sym in ["helper_g", "helper_h", "global_v"] {
+        assert!(
+            flow.contains(sym),
+            "cflow should reach {sym} through StmtExpr/builtins: {flow:?}"
+        );
+    }
+
+    let (xref, stderr, code) = run("cxref", &["-s", &f]);
+    assert_eq!(code, 0, "{}", stderr);
+    for sym in ["helper_g", "helper_h", "global_v"] {
+        assert!(
+            !cxref_rows(&xref, sym).is_empty(),
+            "cxref should list {sym} referenced through StmtExpr/builtins: {xref:?}"
+        );
+    }
+}

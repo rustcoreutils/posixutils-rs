@@ -300,3 +300,44 @@ fn cmdline_options_joined_include_options() {
         }
     }
 }
+
+/// `__DATE__` and `__TIME__` honour `SOURCE_DATE_EPOCH` in UTC (matching GCC's
+/// reproducible-builds specification) and otherwise use local time respecting
+/// `TZ` (DRIVER-10).
+#[test]
+fn cmdline_options_source_date_epoch_and_local_time() {
+    let (_dir, src) = scratch("dt.c", "__DATE__ __TIME__\n");
+    let run_with_env = |envs: &[(&str, &str)]| {
+        let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_c17"));
+        cmd.args(["-E", "-P", &src]);
+        cmd.env_remove("SOURCE_DATE_EPOCH");
+        cmd.env_remove("TZ");
+        for &(k, v) in envs {
+            cmd.env(k, v);
+        }
+        let out = cmd.output().expect("spawn c17");
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+
+    assert_eq!(
+        run_with_env(&[("SOURCE_DATE_EPOCH", "86400")]),
+        "\"Jan  2 1970\" \"00:00:00\""
+    );
+    assert_eq!(
+        run_with_env(&[("SOURCE_DATE_EPOCH", "86400"), ("TZ", "Asia/Tokyo")]),
+        "\"Jan  2 1970\" \"00:00:00\"",
+        "SOURCE_DATE_EPOCH must format in UTC regardless of TZ"
+    );
+
+    let utc = run_with_env(&[("TZ", "UTC")]);
+    let tokyo = run_with_env(&[("TZ", "Asia/Tokyo")]);
+    assert_ne!(
+        utc, tokyo,
+        "without SOURCE_DATE_EPOCH, __DATE__/__TIME__ must use local time (TZ): utc={utc} tokyo={tokyo}"
+    );
+}

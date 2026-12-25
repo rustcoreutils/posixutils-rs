@@ -1102,6 +1102,7 @@ fn preprocess_config<'a>(args: &'a Args, target: &Target) -> PreprocessConfig<'a
         exceptions: args.unwind_tables().exceptions(),
         cfi: args.unwind_tables().cfi(target, args.debug > 0),
         macro_prefix_map: args.prefix_maps().macros,
+        compile_time: None,
     }
 }
 

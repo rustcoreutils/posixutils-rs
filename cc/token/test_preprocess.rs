@@ -2877,11 +2877,15 @@ fn test_assembly_hash_lines_pass_through() {
     let lines: Vec<&str> = text
         .lines()
         .map(str::trim)
-        .filter(|l| !l.is_empty() && !l.starts_with("# 1 "))
+        .filter(|l| !l.is_empty())
         .collect();
     assert_eq!(
         lines,
         [
+            "# 0 \"t.S\"",
+            "# 0 \"<built-in>\"",
+            "# 0 \"<command-line>\"",
+            "# 2 \"t.S\"",
             "ret",
             "# 7/12-bit rotation",
             "and $~63,%rsp",

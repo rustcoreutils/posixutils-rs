@@ -290,3 +290,29 @@ fn asm_input_dash_e_writes_line_markers() {
         r.stdout
     );
 }
+
+/// Assembling a `.S` passes line markers to `as`, so assembler errors in an
+/// included header or in the `.S` itself name the real source file and line
+/// instead of a temporary file in `/tmp` (LEXPP-12).
+#[test]
+fn asm_input_assembler_errors_preserve_included_file_and_line() {
+    let w = WorkDir::new("asm_line_err");
+    let hdr = w.write("asmh2.h", "\n\n\n\n\tbogus_in_header_insn\n");
+    let src = w.write(
+        "lineno2.S",
+        &format!("#include \"{}\"\n\t.text\n\tbogus_in_main_insn\n", s(&hdr)),
+    );
+    let obj = w.join("lineno2.o");
+    let r = crate::common::run_c17(&["-c", &s(&src), "-o", &s(&obj)]);
+    assert!(!r.success, "expected assembler failure");
+    assert!(
+        r.stderr.contains("asmh2.h:5:"),
+        "expected assembler error at asmh2.h:5, got:\n{}",
+        r.stderr
+    );
+    assert!(
+        r.stderr.contains("lineno2.S:3:"),
+        "expected assembler error at lineno2.S:3, got:\n{}",
+        r.stderr
+    );
+}

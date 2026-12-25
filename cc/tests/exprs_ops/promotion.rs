@@ -341,3 +341,51 @@ int main(void) {
         "three disjoint arrays share a slot, got {frame} bytes:\n{asm}"
     );
 }
+
+/// Narrow signed -> 32-bit unsigned -> 64-bit extension must zero-extend at 32
+/// bits rather than leaking a 64-bit sign-extension into the upper 32 bits
+/// when the `Sext` and `Zext` share the same register (gcc PR c/19606, PR c/42544).
+#[test]
+fn narrow_signed_to_u32_to_64_zero_extends_upper_half() {
+    let src = r#"
+signed char g_sc = -4;
+signed short g_ss = -1;
+
+__attribute__((noinline)) int div_u32_by_2ll(void) {
+    return ((unsigned int)(signed int)g_sc) / 2LL;
+}
+
+__attribute__((noinline)) int mod_u32_by_5ll(void) {
+    return ((unsigned int)(signed int)g_sc) % 5LL;
+}
+
+__attribute__((noinline)) int short_to_u32_lt_4g(void) {
+    signed short s = -1;
+    if ((unsigned int)s >= 0x100000000ULL)
+        return 1;
+    if ((unsigned long long)(unsigned int)g_ss != 0xffffffffULL)
+        return 2;
+    return 0;
+}
+
+int main(void) {
+    if (div_u32_by_2ll() != 2147483646)
+        return 1;
+    if (mod_u32_by_5ll() != 2)
+        return 2;
+    if (short_to_u32_lt_4g() != 0)
+        return 3;
+    return 0;
+}
+"#;
+    for opt in ["-O0", "-O2"] {
+        assert_eq!(
+            compile_and_run("sext_to_zext32_64", src, &[opt.to_string()]),
+            0,
+            "host at {opt}"
+        );
+        if let Some(rc) = compile_and_run_aarch64("sext_to_zext32_64", src, opt) {
+            assert_eq!(rc, 0, "aarch64 at {opt}");
+        }
+    }
+}

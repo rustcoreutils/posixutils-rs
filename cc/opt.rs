@@ -28,6 +28,7 @@ use crate::ir::memloc;
 use crate::ir::objsize::{self, ObjectSizes, Scope, Settle};
 use crate::ir::post_opt_checks;
 use crate::ir::sccp;
+use crate::ir::ssa;
 use crate::ir::vrp;
 use crate::ir::{Function, Module};
 use crate::target::Target;
@@ -371,6 +372,21 @@ pub fn optimize_module(
     for func in &mut module.functions {
         if func.emit {
             memexpand::run(func, types);
+        }
+    }
+
+    // Promote locals whose addresses stopped escaping once their callees were
+    // inlined (e.g. `static inline void inc(int *p) { (*p)++; }` on `&x`).
+    if opt.optimizes() {
+        let verify = verify_ir_each_pass();
+        for func in &mut module.functions {
+            if func.emit && ssa::promote_after_inlining(func, types) && verify {
+                crate::ir::validate::verify_function(
+                    func,
+                    crate::ir::validate::Stage::Ssa,
+                    "promote_after_inlining",
+                );
+            }
         }
     }
 

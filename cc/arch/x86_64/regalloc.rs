@@ -348,9 +348,9 @@ pub fn opcode_constraints(op: Opcode) -> RegConstraints {
 /// - `Br`, `Nop`, `Phi`, `PhiSource`, `Unreachable`, `Trap`, `Fence`, `VaEnd`
 /// - `Entry` (prologue runs before block 0; only ABI argument registers are
 ///   live at entry, never `R10`/`R11`)
-/// - Non-x87 `Opcode::Asm` (inline asm draws temps from `asm_free_regs`, not
-///   hardcoded `R10`/`R11`; x87 asm still routes through x87 helpers that
-///   borrow `R10`/`R11`)
+/// - Pure-GP `Opcode::Asm` (inline asm draws temps from `asm_free_regs`, not
+///   hardcoded `R10`/`R11`; x87, SSE, and tied multi-alternative FP asms route
+///   through FP/x87 helpers that borrow `R10`/`R11`)
 fn insn_clobbers_r10_r11(insn: &Instruction) -> bool {
     match insn.op {
         Opcode::Br
@@ -365,6 +365,13 @@ fn insn_clobbers_r10_r11(insn: &Instruction) -> bool {
         Opcode::Asm => insn.extra().asm_data.as_deref().is_some_and(|asm| {
             super::inline_asm::x87_operands(asm).next().is_some()
                 || super::inline_asm::sse_operands(asm).next().is_some()
+                || asm.inputs.iter().any(|inp| {
+                    inp.matching_output.is_some_and(|idx| {
+                        asm.outputs
+                            .get(idx)
+                            .is_some_and(|o| !o.is_memory() && o.class.mem.is_some())
+                    })
+                })
         }),
         _ => true,
     }
@@ -2837,18 +2844,13 @@ impl RegAlloc {
                         && (!r.is_callee_saved() || self.used_callee_saved.contains(r))
                 })
                 .collect();
-            let has_x87 = super::inline_asm::x87_operands(asm).next().is_some();
+            let avoids_r10_r11 = insn_clobbers_r10_r11(insns[pos]);
             let mut ordered = Vec::with_capacity(free.len());
-            if has_x87 {
+            if avoids_r10_r11 {
                 ordered.extend(
                     free.iter()
                         .copied()
                         .filter(|r| !matches!(r, Reg::R10 | Reg::R11)),
-                );
-                ordered.extend(
-                    free.iter()
-                        .copied()
-                        .filter(|r| matches!(r, Reg::R10 | Reg::R11)),
                 );
             } else {
                 ordered.extend(

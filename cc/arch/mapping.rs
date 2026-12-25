@@ -116,7 +116,8 @@ fn collect_pseudo_types(func: &Function, types: &TypeTable) -> HashMap<PseudoId,
                             9..=16 => types.ushort_id,
                             17..=32 => types.uint_id,
                             33..=64 => types.ulong_id,
-                            _ => types.uint128_id,
+                            65..=128 => types.uint128_id,
+                            _ => continue,
                         };
                         map.entry(out.pseudo).or_insert((typ, out.size));
                     }

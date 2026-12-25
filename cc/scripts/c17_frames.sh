@@ -67,24 +67,48 @@ compile() {
 }
 
 if [ -n "$BASE" ]; then
-    diffs=0 compared=0
+    shopt -s nullglob
+    expected_per_run=0
+    for _ in $cpy_files $torture_files; do
+        expected_per_run=$((expected_per_run + 1))
+    done
+    expected_total=$((expected_per_run * 4))
+    diffs=0 compared=0 missing=0
     for tgt in x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu; do
         for OPT in -O0 -O2; do
             rm -rf "$WORK/a" "$WORK/b"
             compile "$BASE" "$WORK/a" --target=$tgt
             compile "$C17" "$WORK/b" --target=$tgt
+            run_compared=0
             for s in "$WORK"/a/*.s; do
-                b=$WORK/b/$(basename "$s")
+                name=$(basename "$s")
+                b=$WORK/b/$name
+                if [ ! -f "$b" ]; then
+                    echo "MISSING_NEW $tgt $OPT $name (base compiled, new failed)"
+                    continue
+                fi
                 compared=$((compared + 1))
+                run_compared=$((run_compared + 1))
                 if ! cmp -s "$s" "$b"; then
-                    echo "DIFF $tgt $OPT $(basename "$s")"
+                    echo "DIFF $tgt $OPT $name"
                     diffs=$((diffs + 1))
                 fi
             done
+            for s in "$WORK"/b/*.s; do
+                name=$(basename "$s")
+                if [ ! -f "$WORK/a/$name" ]; then
+                    echo "MISSING_BASE $tgt $OPT $name (new compiled, base failed)"
+                fi
+            done
+            if [ "$run_compared" -lt "$expected_per_run" ]; then
+                uncompared=$((expected_per_run - run_compared))
+                echo "INCOMPLETE $tgt $OPT compared=$run_compared expected=$expected_per_run (uncompared=$uncompared)"
+                missing=$((missing + uncompared))
+            fi
         done
     done
-    echo "compared=$compared differ=$diffs"
-    [ "$diffs" = 0 ]
+    echo "compared=$compared expected=$expected_total differ=$diffs missing=$missing"
+    [ "$compared" -gt 0 ] && [ "$diffs" = 0 ] && [ "$missing" = 0 ]
     exit
 fi
 

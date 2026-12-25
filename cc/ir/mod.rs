@@ -4654,6 +4654,11 @@ pub struct Module {
     pub global_registers: Vec<crate::arch::asm_constraints::PinnedGp>,
     /// String literals (label, content)
     pub strings: Vec<(String, String)>,
+    /// Per-function `__func__` / `__FUNCTION__` / `__PRETTY_FUNCTION__` static
+    /// arrays (`static const char __func__[] = "name";`, C17 6.4.2.2p1), kept
+    /// separate from the pooled string literals so `__func__` never aliases a
+    /// string literal of the same spelling.
+    pub func_name_strings: Vec<(String, String)>,
     /// `u"..."` literals referenced by address, as char16_t code units.
     pub utf16_strings: Vec<(String, Vec<u16>)>,
     /// `U"..."` and `L"..."` literals referenced by address, as 4-byte code
@@ -5101,6 +5106,14 @@ impl Module {
     /// Add a string literal and return its label
     pub fn add_string(&mut self, content: String) -> String {
         self.string_pool().add(content)
+    }
+
+    /// Add a dedicated, unpooled `__func__` static string object and return
+    /// its label (C17 6.4.2.2p1).
+    pub fn add_func_name_string(&mut self, content: String) -> String {
+        let label = format!(".LFN{}", self.func_name_strings.len());
+        self.func_name_strings.push((label.clone(), content));
+        label
     }
 
     fn string_pool(&mut self) -> StringPool<'_> {

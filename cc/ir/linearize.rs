@@ -760,6 +760,11 @@ pub struct Linearizer<'a> {
     /// The function's name as written, which `__func__` holds; the emitted
     /// name above is an asm label's when it has one.
     pub(crate) current_func_ident: StringId,
+    /// Cached `.LFN*` symbol for the current function's `__func__` static
+    /// array, so every reference within the same function (runtime or static
+    /// initializer) refers to the same object while staying distinct from
+    /// pooled string literals.
+    pub(crate) current_func_name_label: Option<String>,
 
     /// Blocks whose address is taken by `&&label` in the function being
     /// linearized. Every indirect `goto` may reach any of them, so each is
@@ -976,6 +981,7 @@ impl<'a> Linearizer<'a> {
             vector_return: None,
             current_func_name: String::new(),
             current_func_ident: StringId::EMPTY,
+            current_func_name_label: None,
             addr_taken_labels: Vec::new(),
             label_refs: Vec::new(),
             defined_labels: std::collections::HashSet::new(),
@@ -2126,6 +2132,7 @@ impl<'a> Linearizer<'a> {
         self.vector_return = None;
         self.current_func_name = name.to_string();
         self.current_func_ident = func.name;
+        self.current_func_name_label = None;
         self.addr_taken_labels.clear();
         self.label_refs.clear();
         self.defined_labels.clear();
@@ -2699,6 +2706,7 @@ impl<'a> Linearizer<'a> {
         // never reads stale values (e.g. `__func__` at file scope).
         self.current_func_name.clear();
         self.current_func_ident = StringId::EMPTY;
+        self.current_func_name_label = None;
         self.current_func_is_inline_definition = false;
         self.current_pos = None;
         self.full_expr_temps.clear();
@@ -5906,17 +5914,30 @@ impl<'a> Linearizer<'a> {
         self.emit_unary(op, src, typ)
     }
 
+    /// Return the per-function static symbol for `__func__` / `__FUNCTION__` /
+    /// `__PRETTY_FUNCTION__`, creating it once per function in `.rodata`
+    /// outside the string-literal pool (C17 6.4.2.2p1).
+    pub(crate) fn func_name_label(&mut self) -> String {
+        if let Some(ref label) = self.current_func_name_label {
+            return label.clone();
+        }
+        // The name as written, not an asm label: `int f(void) __asm__("g")`
+        // has `__func__` "f", as in gcc.
+        let label = self
+            .module
+            .add_func_name_string(self.str(self.current_func_ident).to_string());
+        if !self.current_func_name.is_empty() {
+            self.current_func_name_label = Some(label.clone());
+        }
+        label
+    }
+
     /// Handle __func__, __FUNCTION__, __PRETTY_FUNCTION__ builtins
     pub(crate) fn linearize_func_name(&mut self) -> PseudoId {
         // C99 6.4.2.2: __func__ behaves as if declared:
         // static const char __func__[] = "function-name";
         // GCC extensions: __FUNCTION__ and __PRETTY_FUNCTION__ behave the same way
-
-        // The name as written, not an asm label: `int f(void) __asm__("g")`
-        // has `__func__` "f", as in gcc.
-        let label = self
-            .module
-            .add_string(self.str(self.current_func_ident).to_string());
+        let label = self.func_name_label();
 
         // Create symbol pseudo for the string label
         let sym_id = self.sym_pseudo(label);

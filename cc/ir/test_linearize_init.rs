@@ -356,14 +356,19 @@ fn test_gcc_function_identifier() {
 
     let module = ctx.linearize(&tu);
 
-    // Check that a string containing the function name was added
+    // Check that a dedicated __func__ object containing the function name was added
     let has_func_name = module
-        .strings
+        .func_name_strings
         .iter()
         .any(|(_, content)| content == "my_func");
     assert!(
         has_func_name,
-        "__FUNCTION__ should add function name as string literal. strings: {:?}",
+        "__FUNCTION__ should add function name as dedicated static string. func_name_strings: {:?}",
+        module.func_name_strings
+    );
+    assert!(
+        module.strings.is_empty(),
+        "__FUNCTION__ must not share the string literal pool: {:?}",
         module.strings
     );
 }
@@ -398,14 +403,19 @@ fn test_gcc_pretty_function_identifier() {
 
     let module = ctx.linearize(&tu);
 
-    // Check that a string containing the function name was added
+    // Check that a dedicated __func__ object containing the function name was added
     let has_func_name = module
-        .strings
+        .func_name_strings
         .iter()
         .any(|(_, content)| content == "another_func");
     assert!(
         has_func_name,
-        "__PRETTY_FUNCTION__ should add function name as string literal. strings: {:?}",
+        "__PRETTY_FUNCTION__ should add function name as dedicated static string. func_name_strings: {:?}",
+        module.func_name_strings
+    );
+    assert!(
+        module.strings.is_empty(),
+        "__PRETTY_FUNCTION__ must not share the string literal pool: {:?}",
         module.strings
     );
 }

@@ -41,6 +41,7 @@ use crate::types::{TypeId, TypeKind, TypeModifiers};
 enum PureStaticBase {
     Global(String),
     StringLit(String),
+    FuncName(crate::strings::StringId),
     Utf16StringLit(Vec<u16>),
     Utf32StringLit(Vec<u32>),
 }
@@ -2296,10 +2297,7 @@ impl<'a> super::linearize::Linearizer<'a> {
             ExprKind::WideStringLit(units) | ExprKind::Utf32StringLit(units) => {
                 Some((PureStaticBase::Utf32StringLit(units.clone()), 0))
             }
-            ExprKind::FuncName => Some((
-                PureStaticBase::StringLit(self.str(self.current_func_ident).to_string()),
-                0,
-            )),
+            ExprKind::FuncName => Some((PureStaticBase::FuncName(self.current_func_ident), 0)),
             ExprKind::Cast {
                 cast_type,
                 expr: inner,
@@ -2360,10 +2358,7 @@ impl<'a> super::linearize::Linearizer<'a> {
             ExprKind::WideStringLit(units) | ExprKind::Utf32StringLit(units) => {
                 Some((PureStaticBase::Utf32StringLit(units.clone()), 0))
             }
-            ExprKind::FuncName => Some((
-                PureStaticBase::StringLit(self.str(self.current_func_ident).to_string()),
-                0,
-            )),
+            ExprKind::FuncName => Some((PureStaticBase::FuncName(self.current_func_ident), 0)),
             ExprKind::Ident(symbol_id) => {
                 Some((PureStaticBase::Global(self.global_name_of(*symbol_id)?), 0))
             }
@@ -2458,10 +2453,7 @@ impl<'a> super::linearize::Linearizer<'a> {
                 let units = units.clone();
                 Some((self.module.add_utf32_string(units), 0))
             }
-            ExprKind::FuncName => {
-                let name = self.str(self.current_func_ident).to_string();
-                Some((self.module.add_string(name), 0))
-            }
+            ExprKind::FuncName => Some((self.func_name_label(), 0)),
             ExprKind::CompoundLiteral { typ, elements } if self.types.decays(*typ) => {
                 let name = format!(".CL{}", self.compound_literal_counter);
                 self.compound_literal_counter += 1;
@@ -2536,10 +2528,7 @@ impl<'a> super::linearize::Linearizer<'a> {
                 let units = units.clone();
                 Some((self.module.add_utf32_string(units), 0))
             }
-            ExprKind::FuncName => {
-                let name = self.str(self.current_func_ident).to_string();
-                Some((self.module.add_string(name), 0))
-            }
+            ExprKind::FuncName => Some((self.func_name_label(), 0)),
             ExprKind::CompoundLiteral { typ, elements } => {
                 let name = format!(".CL{}", self.compound_literal_counter);
                 self.compound_literal_counter += 1;

@@ -239,3 +239,49 @@ int main(void) {
 "#;
     assert_eq!(compile_and_run("c99_features_gaps_mega", code, &[]), 0);
 }
+
+/// C17 6.4.2.2p1: `__func__` is implicitly declared as
+/// `static const char __func__[] = "function-name";`, a distinct static
+/// object per function that must never alias a string literal of the same
+/// spelling (GCC `gcc.dg/c99-func-3.c`), while repeated references within the
+/// same function (including static pointer initializers) refer to the same
+/// object.
+#[test]
+fn c99_func_is_distinct_from_string_literals() {
+    let code = r#"
+#include <string.h>
+
+static const char *helper(void) {
+    static const char *cached = __func__;
+    if (cached != __func__) return 0;
+    if (__func__ == "helper") return 0;
+    return __func__;
+}
+
+static inline const char *inlined_helper(void) {
+    return __func__;
+}
+
+int main(void) {
+    static const char *sp = __func__;
+    if ("main" == __func__) return 1;
+    if (__func__ != __func__) return 2;
+    if (sp != __func__) return 3;
+    if (sp == "main") return 4;
+    if (strcmp(__func__, "main") != 0) return 5;
+    if (strlen(__func__) != 4) return 6;
+    if (&__func__[4] - __func__ != 4) return 7;
+
+    const char *h = helper();
+    if (!h || h == "helper" || strcmp(h, "helper") != 0) return 8;
+
+    const char *ih1 = inlined_helper();
+    const char *ih2 = inlined_helper();
+    if (ih1 != ih2 || ih1 == "inlined_helper" || strcmp(ih1, "inlined_helper") != 0)
+        return 9;
+
+    return 0;
+}
+"#;
+    crate::common::compile_and_run_everywhere("c99_func_distinct", code);
+}

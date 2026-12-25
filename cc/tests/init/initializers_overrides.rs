@@ -957,6 +957,14 @@ struct T t7 = { .a = 1, .b = { 'a', 'b', 'c', '\0' }, .b[1] = 'Z' };
 struct T t8 = { .a = 1, .b = "a", .b = "" };
 struct T t9 = { .a = 1, .b[5] = 'z', .b = "ab" };
 
+/* Zero-length arrays and arrays of empty structs have field_size == 0 too,
+ * but are NOT flexible array members and must not delete later fields. */
+struct Empty {};
+struct ZlaAfter { int x; char zero[0]; int y; };
+struct EmptyArrAfter { int x; struct Empty ea[4]; int y; };
+struct ZlaAfter zla_after = { .x = 7, .y = 42, .zero = {} };
+struct EmptyArrAfter ea_after = { .x = 8, .y = 99, .ea = {} };
+
 int main(void) {
     if (memcmp(t1.b, t2.b, sizeof("abcd")) != 0) return 1;
     if (memcmp(t3.b, t4.b, 3) != 0) return 2;
@@ -964,6 +972,8 @@ int main(void) {
     if (strcmp(t7.b, "aZc") != 0) return 4;
     if (t8.b[0] != '\0') return 5;
     if (strcmp(t9.b, "ab") != 0) return 6;
+    if (zla_after.x != 7 || zla_after.y != 42) return 7;
+    if (ea_after.x != 8 || ea_after.y != 99) return 8;
     return 0;
 }
 "#;

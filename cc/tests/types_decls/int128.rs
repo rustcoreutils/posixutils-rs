@@ -1696,6 +1696,11 @@ struct S24 {
     long c;
 };
 
+struct WrapS24 {
+    int tag;
+    struct S24 s;
+};
+
 /* 3 x u128 (6 GP regs on x86-64) + stacked u128* (7th GP arg on x86-64). */
 __attribute__((noinline))
 static u128 store_u128_x64_stacked(u128 x, u128 y, u128 z, u128 *out) {
@@ -1742,6 +1747,20 @@ static void struct24_stacked(
     dst->a += p1 + p2 + p3 + p4 + p5 + p6 + p7 + p8;
 }
 
+/* Aggregate member initializer copying from a dereferenced stacked pointer
+ * parameter (`value` in `emit_struct_store` is a pointer in `Loc::IncomingArg`,
+ * NOT direct storage). */
+__attribute__((noinline))
+static void struct24_member_init_from_stacked_ptr(
+    long p1, long p2, long p3, long p4,
+    long p5, long p6, long p7, long p8,
+    const struct S24 *src, struct WrapS24 *dst)
+{
+    struct WrapS24 w = { 1, *src };
+    *dst = w;
+    dst->tag += (int)(p1 + p2 + p3 + p4 + p5 + p6 + p7 + p8);
+}
+
 int main(void) {
     u128 x = ((u128)0x0102030405060708ull << 64) | 0x1112131415161718ull;
     u128 y = ((u128)0x2122232425262728ull << 64) | 0x3132333435363738ull;
@@ -1779,6 +1798,11 @@ int main(void) {
     struct24_stacked(1, 2, 3, 4, 5, 6, 7, 8, in_s, &out_s, &zero_s);
     if (out_s.a != 136 || out_s.b != 200 || out_s.c != 300) return 10;
     if (zero_s.a != 0 || zero_s.b != 0 || zero_s.c != 0) return 11;
+
+    struct WrapS24 wrap_out = { 0, { 0, 0, 0 } };
+    struct24_member_init_from_stacked_ptr(1, 2, 3, 4, 5, 6, 7, 8, &in_s, &wrap_out);
+    if (wrap_out.tag != 37 || wrap_out.s.a != 100 || wrap_out.s.b != 200 || wrap_out.s.c != 300)
+        return 12;
 
     return 0;
 }

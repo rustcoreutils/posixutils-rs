@@ -202,6 +202,16 @@ int main(void)
     if (sizeof(*((*({ int N = 2; int (*x)[9][N] = 0; x; }) + 0))) != 2 * sizeof(int))
         return 14;
 
+    /* Decayed VLA assigned to __auto_type pointer: taking &row and stepping by
+     * +1 must step by sizeof(row) (a pointer), NOT by the decayed outer VLA. */
+    int m = 5, k = 7;
+    int mat[m][k];
+    __auto_type row = mat;
+    if ((char *)(&row + 1) - (char *)&row != (long)sizeof(row))
+        return 15;
+    if (sizeof(*row) != (unsigned long)k * sizeof(int))
+        return 16;
+
     return 0;
 }
 "#,

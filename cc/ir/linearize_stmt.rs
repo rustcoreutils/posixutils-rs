@@ -591,7 +591,7 @@ impl<'a> super::linearize::Linearizer<'a> {
                 // `__auto_type xx = *({ ... });`) has no declarator `vla_sizes`;
                 // inherit the runtime extents recorded while evaluating `init`.
                 if declarator.vla_sizes.is_empty() && self.types.total_vm_variable_levels(typ) > 0 {
-                    self.inherit_vm_groups(declarator.symbol, init);
+                    self.inherit_vm_groups(declarator.symbol, typ, init);
                 }
             }
             self.register_cleanup(declarator);
@@ -599,8 +599,16 @@ impl<'a> super::linearize::Linearizer<'a> {
     }
 
     /// Copy variably-modified array extents from `init` onto `symbol`,
-    /// adjusting each group's `start_depth` by `init`'s index/dereference depth.
-    fn inherit_vm_groups(&mut self, symbol: SymbolId, init: &Expr) {
+    /// adjusting each group's `start_depth` by `init`'s index/dereference
+    /// depth and trimming any decayed outer array levels below `min_depth`.
+    fn inherit_vm_groups(&mut self, symbol: SymbolId, typ: TypeId, init: &Expr) {
+        if !self
+            .locals
+            .get(&symbol)
+            .is_some_and(|info| info.vm_groups.is_empty())
+        {
+            return;
+        }
         let Some((src_sym, depth)) =
             init.vm_index_base(self.types, &|sym| self.vm_groups_of(sym).is_some())
         else {
@@ -609,12 +617,28 @@ impl<'a> super::linearize::Linearizer<'a> {
         let Some(src_groups) = self.vm_groups_of(src_sym) else {
             return;
         };
+        // A non-array local (e.g. a pointer inferred from a decayed VLA via
+        // `__auto_type p = vla;`) has no array level at depth 0; keeping a
+        // decayed level at depth <= 0 would miscompute `(&p) + 1` stride.
+        let min_depth = isize::from(self.types.kind(typ) != TypeKind::Array);
         let shifted: Vec<super::linearize::VmArrayGroup> = src_groups
             .iter()
-            .map(|g| super::linearize::VmArrayGroup {
-                start_depth: g.start_depth - depth,
-                dims: g.dims.clone(),
-                elem_type: g.elem_type,
+            .filter_map(|g| {
+                let new_start = g.start_depth - depth;
+                if new_start >= min_depth {
+                    Some(super::linearize::VmArrayGroup {
+                        start_depth: new_start,
+                        dims: g.dims.clone(),
+                        elem_type: g.elem_type,
+                    })
+                } else {
+                    let trim = (min_depth - new_start) as usize;
+                    (trim < g.dims.len()).then(|| super::linearize::VmArrayGroup {
+                        start_depth: min_depth,
+                        dims: g.dims[trim..].to_vec(),
+                        elem_type: g.elem_type,
+                    })
+                }
             })
             .collect();
         if let Some(info) = self.locals.get_mut(&symbol) {
@@ -3511,28 +3535,47 @@ impl<'a> super::linearize::Linearizer<'a> {
     /// The restore goes *before* the branch, so the insertions into one block
     /// are applied back to front and the earlier indices stay valid.
     pub(crate) fn resolve_forward_goto_vla_restores(&mut self) {
-        if self.pending_goto_vla.is_empty() {
-            return;
-        }
-        let mut pending = std::mem::take(&mut self.pending_goto_vla);
-        pending.sort_by_key(|p| (p.bb.0, std::cmp::Reverse(p.at)));
-        let void_ptr = self.types.void_ptr_id;
-        let ptr_bits = self.ptr_bits();
-        for p in pending {
-            let Some(depth) = self.goto_target_vla_depth(&p.target) else {
-                continue;
-            };
-            let Some(Some(mark)) = p.marks.get(depth).copied() else {
-                continue;
-            };
-            let insn = Instruction::new(Opcode::StackRestore)
-                .with_src(mark)
-                .with_type_and_size(void_ptr, ptr_bits);
-            if let Some(func) = self.current_func.as_mut() {
-                if let Some(bb) = func.get_block_mut(p.bb) {
-                    if p.at <= bb.insns.len() {
-                        bb.insns.insert(p.at, insn);
+        if !self.pending_goto_vla.is_empty() {
+            let mut pending = std::mem::take(&mut self.pending_goto_vla);
+            pending.sort_by_key(|p| (p.bb.0, std::cmp::Reverse(p.at)));
+            let void_ptr = self.types.void_ptr_id;
+            let ptr_bits = self.ptr_bits();
+            for p in pending {
+                let Some(depth) = self.goto_target_vla_depth(&p.target) else {
+                    continue;
+                };
+                let Some(Some(mark)) = p.marks.get(depth).copied() else {
+                    continue;
+                };
+                if self.pinned_vla_marks.contains(&mark) {
+                    continue;
+                }
+                let insn = Instruction::new(Opcode::StackRestore)
+                    .with_src(mark)
+                    .with_type_and_size(void_ptr, ptr_bits);
+                if let Some(func) = self.current_func.as_mut() {
+                    if let Some(bb) = func.get_block_mut(p.bb) {
+                        if p.at <= bb.insns.len() {
+                            bb.insns.insert(p.at, insn);
+                        }
                     }
+                }
+            }
+        }
+
+        // Remove any `StackRestore` emitted lexically before a
+        // `__builtin_alloca` inside the same VLA scope (e.g. a loop exit or
+        // backward `goto` linearized before the `alloca`).
+        if !self.pinned_vla_marks.is_empty() {
+            if let Some(func) = self.current_func.as_mut() {
+                for bb in &mut func.blocks {
+                    bb.insns.retain(|insn| {
+                        !(insn.op == Opcode::StackRestore
+                            && insn
+                                .src
+                                .first()
+                                .is_some_and(|m| self.pinned_vla_marks.contains(m)))
+                    });
                 }
             }
         }

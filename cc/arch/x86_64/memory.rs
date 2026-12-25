@@ -528,26 +528,6 @@ impl X86_64CodeGen {
                         });
                     }
                 }
-                Loc::IncomingArg(offset) if insn.offset != 0 => {
-                    let disp = insn.displacement();
-                    let dst_lo = self.int128_lo_mem_loc(&dst_loc);
-                    let dst_hi = self.int128_hi_mem_loc(&dst_loc);
-                    for (src_off, dst) in [(offset + disp, dst_lo), (offset + disp + 8, dst_hi)] {
-                        self.push_lir(X86Inst::Mov {
-                            size: OperandSize::B64,
-                            src: GpOperand::Mem(MemAddr::BaseOffset {
-                                base: Reg::Rbp,
-                                offset: src_off,
-                            }),
-                            dst: GpOperand::Reg(Reg::R11),
-                        });
-                        self.push_lir(X86Inst::Mov {
-                            size: OperandSize::B64,
-                            src: GpOperand::Reg(Reg::R11),
-                            dst: GpOperand::Mem(dst),
-                        });
-                    }
-                }
                 Loc::Stack(_) | Loc::IncomingArg(_) | Loc::Imm(_) => {
                     // addr is a local/sym — do stack-to-stack copy
                     self.emit_int128_copy(addr, target);
@@ -697,7 +677,7 @@ impl X86_64CodeGen {
         // The value is a symbol containing the struct data
         if mem_size > Bits::new(64) {
             if !Self::refuse_segment_access(insn, "a store wider than 64 bits") {
-                self.emit_struct_store(insn, addr, value);
+                self.emit_struct_store(insn, addr, value, types);
             }
             return;
         }
@@ -821,8 +801,15 @@ impl X86_64CodeGen {
     }
 
     /// Emit a struct copy (store of size > 64 bits)
-    /// The value is a symbol or pointer containing the source struct data
-    fn emit_struct_store(&mut self, insn: &Instruction, addr: PseudoId, value: PseudoId) {
+    /// The value is a symbol, 128-bit/vector value slot, or pointer containing
+    /// the source data.
+    fn emit_struct_store(
+        &mut self,
+        insn: &Instruction,
+        addr: PseudoId,
+        value: PseudoId,
+        types: &TypeTable,
+    ) {
         let size_bytes = ByteSize::new(u64::from(insn.size.get() / 8));
 
         // Get source address (where the struct data is)
@@ -868,24 +855,47 @@ impl X86_64CodeGen {
         }
 
         // Load source address into R10. A `Loc::Stack` / `Loc::IncomingArg`
-        // source holds the object's own bytes directly (a local `Sym`
-        // aggregate, a stacked by-value aggregate param, or a 16-byte
-        // `__int128` / vector value slot), never a spilled pointer.
+        // source holds the object's own bytes directly when it is a `Sym`
+        // aggregate or a 16-byte `__int128` / vector value slot; otherwise it
+        // is a spilled or stacked pointer to the source aggregate and must be
+        // loaded from its slot.
+        let value_is_storage = self.pseudos.is_sym(value)
+            || self.int128_pseudos.contains(&value)
+            || insn
+                .typ
+                .is_some_and(|t| matches!(types.kind(t), TypeKind::Int128 | TypeKind::Vector));
         match value_loc {
             Loc::Stack(offset) => {
-                self.push_lir(X86Inst::Lea {
-                    addr: self.stack_mem(offset),
-                    dst: Reg::R10,
-                });
+                if value_is_storage {
+                    self.push_lir(X86Inst::Lea {
+                        addr: self.stack_mem(offset),
+                        dst: Reg::R10,
+                    });
+                } else {
+                    self.push_lir(X86Inst::Mov {
+                        size: OperandSize::B64,
+                        src: GpOperand::Mem(self.stack_mem(offset)),
+                        dst: GpOperand::Reg(Reg::R10),
+                    });
+                }
             }
             Loc::IncomingArg(offset) => {
-                self.push_lir(X86Inst::Lea {
-                    addr: MemAddr::BaseOffset {
-                        base: Reg::Rbp,
-                        offset,
-                    },
-                    dst: Reg::R10,
-                });
+                let mem = MemAddr::BaseOffset {
+                    base: Reg::Rbp,
+                    offset,
+                };
+                if value_is_storage {
+                    self.push_lir(X86Inst::Lea {
+                        addr: mem,
+                        dst: Reg::R10,
+                    });
+                } else {
+                    self.push_lir(X86Inst::Mov {
+                        size: OperandSize::B64,
+                        src: GpOperand::Mem(mem),
+                        dst: GpOperand::Reg(Reg::R10),
+                    });
+                }
             }
             Loc::Reg(r) => {
                 if r != Reg::R10 {

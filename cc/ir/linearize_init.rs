@@ -2218,7 +2218,8 @@ impl<'a> super::linearize::Linearizer<'a> {
             let later_span = later.byte_span();
             let later_is_whole_fam = later.bitfield.is_none()
                 && later.field_size == 0
-                && self.types.kind(later.typ) == TypeKind::Array;
+                && self.types.kind(later.typ) == TypeKind::Array
+                && self.types.array_extent(later.typ) == crate::types::ArrayExtent::Unknown;
             let mut folded = false;
             let mut idx = 0;
 

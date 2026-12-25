@@ -703,11 +703,41 @@ done:
     return 0;
 }
 
+/* Loop exit (`goto done`) lexically BEFORE `__builtin_alloca` inside the same
+ * VLA block: iteration 0 runs `alloca`, iteration 1 takes `goto done`, which
+ * must NOT restore the pre-VLA mark and free `p`. */
+__attribute__((noinline))
+static int vla_loop_exit_before_alloca(int n) {
+    char *p = 0;
+    {
+        char vla[n];
+        vla[0] = 11;
+        for (int i = 0; i < 2; i++) {
+            if (i == 1) goto done;
+            if (i == 0) {
+                p = __builtin_alloca(16);
+                memset(p, 0x6b, 16);
+            }
+        }
+        if (vla[0] != 11) return 1;
+    }
+done:
+    {
+        char *q = __builtin_alloca(64);
+        memset(q, 0, 64);
+    }
+    for (int i = 0; i < 16; i++) {
+        if ((unsigned char)p[i] != 0x6b) return 2;
+    }
+    return 0;
+}
+
 int main(void) {
     if (vla_then_alloca_fallthrough(48) != 0) return 1;
     if (vla_then_alloca_nested_break_and_goto(48, 0) != 0) return 2;
     if (vla_then_alloca_nested_break_and_goto(48, 1) != 0) return 3;
     if (vla_then_alloca_nested_break_and_goto(48, 2) != 0) return 4;
+    if (vla_loop_exit_before_alloca(48) != 0) return 5;
     return 0;
 }
 "#;

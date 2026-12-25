@@ -638,9 +638,8 @@ impl Aarch64CodeGen {
         };
 
         // Floating-point stores need the FP path, as they do on x86_64.
-        // emit_struct_store below ends its operand match in `_ => return`, so
-        // a 128-bit `long double` reaching it in a V register would be
-        // silently dropped.
+        // `emit_struct_store` below rejects V registers with an ICE, so a
+        // 128-bit `long double` must be routed through `emit_fp_store`.
         let value_loc = self.get_location(value);
         let is_fp = insn.typ.is_some_and(|t| types.is_float(t))
             || matches!(value_loc, Loc::VReg(_) | Loc::FImm(..));
@@ -660,7 +659,7 @@ impl Aarch64CodeGen {
                     return;
                 }
             }
-            self.emit_struct_store(insn, addr, value);
+            self.emit_struct_store(insn, addr, value, types);
             return;
         }
 
@@ -787,8 +786,15 @@ impl Aarch64CodeGen {
     }
 
     /// Emit a struct copy (store of size > 64 bits)
-    /// The value is a symbol or pointer containing the source struct data
-    fn emit_struct_store(&mut self, insn: &Instruction, addr: PseudoId, value: PseudoId) {
+    /// The value is a symbol, 128-bit/vector value slot, or pointer containing
+    /// the source data.
+    fn emit_struct_store(
+        &mut self,
+        insn: &Instruction,
+        addr: PseudoId,
+        value: PseudoId,
+        types: &TypeTable,
+    ) {
         let size_bytes = ByteSize::new(u64::from(insn.size.get() / 8));
 
         // Get source address (where the struct data is)
@@ -802,17 +808,33 @@ impl Aarch64CodeGen {
 
         // Load source address into X16 (FP-relative for alloca safety). A
         // `Loc::Stack` / `Loc::IncomingArg` source holds the object's own
-        // bytes directly (a local `Sym` aggregate or a 16-byte `__int128` /
-        // vector value slot), never a spilled pointer.
+        // bytes directly when it is a `Sym` aggregate or a 16-byte `__int128`
+        // / vector value slot; otherwise it is a spilled or stacked pointer to
+        // the source aggregate and must be loaded from its slot.
+        let value_is_storage = self.pseudos.is_sym(value)
+            || insn.typ.is_some_and(|t| {
+                matches!(
+                    types.kind(t),
+                    crate::types::TypeKind::Int128 | crate::types::TypeKind::Vector
+                )
+            });
         match value_loc {
             ref loc @ (Loc::Stack(_) | Loc::IncomingArg(_)) => {
-                let (base, total_offset) = self.loc_addr_parts(loc).unwrap();
-                self.push_lir(Aarch64Inst::Add {
-                    size: OperandSize::B64,
-                    src1: base,
-                    src2: GpOperand::Imm(total_offset),
-                    dst: Reg::X16,
-                });
+                if value_is_storage {
+                    let (base, total_offset) = self.loc_addr_parts(loc).unwrap();
+                    self.push_lir(Aarch64Inst::Add {
+                        size: OperandSize::B64,
+                        src1: base,
+                        src2: GpOperand::Imm(total_offset),
+                        dst: Reg::X16,
+                    });
+                } else {
+                    self.push_lir(Aarch64Inst::Ldr {
+                        size: OperandSize::B64,
+                        addr: self.loc_mem(loc).unwrap(),
+                        dst: Reg::X16,
+                    });
+                }
             }
             Loc::Reg(r) => {
                 if r != Reg::X16 {

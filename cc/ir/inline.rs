@@ -290,6 +290,25 @@ pub(crate) fn always_inline_cycles(module: &Module) -> Vec<Vec<usize>> {
     call_cycles(module, |f| f.is_always_inline && !f.is_noinline)
 }
 
+/// Whether `func` forwards its caller's variadic arguments via
+/// `__builtin_va_arg_pack()` or `__builtin_va_arg_pack_len()`.
+fn forwards_caller_arguments(func: &Function) -> bool {
+    func.blocks
+        .iter()
+        .flat_map(|b| &b.insns)
+        .any(|insn| insn.va_arg_pack_builtin().is_some())
+}
+
+/// Call cycles among all forced-inline functions (`always_inline` and
+/// `__builtin_va_arg_pack*` forwarders). Both stay eligible during
+/// `forced_only` iterations, so any cycle among them must be marked recursive
+/// to guarantee termination.
+fn forced_inline_cycles(module: &Module) -> Vec<Vec<usize>> {
+    call_cycles(module, |f| {
+        (f.is_always_inline || forwards_caller_arguments(f)) && !f.is_noinline
+    })
+}
+
 /// Build deduplicated directed call-graph adjacency lists over the selected
 /// `members` (indices into `module.functions`).
 fn build_call_edges(module: &Module, members: &[usize]) -> Vec<Vec<usize>> {
@@ -443,7 +462,7 @@ fn build_call_count_map(module: &Module) -> HashMap<String, usize> {
 /// Analyze all functions in a module for inlineability
 pub fn analyze_all_functions(module: &Module) -> HashMap<String, InlineCandidate> {
     let call_counts = build_call_count_map(module);
-    let cyclic: HashSet<usize> = always_inline_cycles(module).into_iter().flatten().collect();
+    let cyclic: HashSet<usize> = forced_inline_cycles(module).into_iter().flatten().collect();
     let mut candidates = HashMap::with_capacity(module.functions.len());
 
     for (i, func) in module.functions.iter().enumerate() {
@@ -1747,7 +1766,7 @@ pub fn run(module: &mut Module, types: &TypeTable, opt: Optimization) -> bool {
         .map(|(i, f)| (f.name.clone(), i))
         .collect();
     let forced_cyclic: HashSet<usize> =
-        always_inline_cycles(module).into_iter().flatten().collect();
+        forced_inline_cycles(module).into_iter().flatten().collect();
     let cyclic: HashSet<String> = if flattening {
         call_cycles(module, |_| true)
             .into_iter()
@@ -2176,6 +2195,38 @@ mod tests {
             &call_under(Win64, false),
             &callee
         ));
+    }
+
+    /// Mutually recursive `__builtin_va_arg_pack()` forwarders — even when not
+    /// marked `always_inline` — must be detected as a forced-inline cycle so
+    /// the inliner terminates cleanly instead of looping forever.
+    #[test]
+    fn test_mutually_recursive_va_arg_pack_forwarders_terminate() {
+        let types = TypeTable::new(&crate::target::Target::host());
+        let make_forwarder = |name: &str, callee: &str| {
+            let mut f = make_simple_func(name, false);
+            let mut call =
+                Instruction::call(None, callee, vec![], vec![], types.int_id, Bits::new(32));
+            call.extra_mut().ends_with_va_arg_pack = true;
+            f.blocks[0].insns.insert(1, call);
+            f
+        };
+        let mut main_fn = make_simple_func("main", false);
+        main_fn.is_static = false;
+        main_fn.blocks[0].insns.insert(
+            1,
+            Instruction::call(None, "fwd_a", vec![], vec![], types.int_id, Bits::new(32)),
+        );
+
+        let mut module = Module::default();
+        module.add_function(make_forwarder("fwd_a", "fwd_b"));
+        module.add_function(make_forwarder("fwd_b", "fwd_a"));
+        module.add_function(main_fn);
+
+        assert!(
+            !run(&mut module, &types, opt_at(2)),
+            "cyclic forwarders must not be inlined infinitely"
+        );
     }
 
     #[test]

@@ -991,6 +991,11 @@ pub struct Linearizer<'a> {
     /// whose value escapes to an enclosing `sizeof`, subscript, or
     /// `__auto_type`).
     pub(crate) escaped_vm_groups: HashMap<SymbolId, Vec<VmArrayGroup>>,
+    /// `StackSave` marks invalidated by a subsequent `__builtin_alloca` inside
+    /// their VLA scope; any `StackRestore` referencing one of these marks
+    /// (including exits linearized lexically before the `alloca` inside a loop)
+    /// is removed before SSA.
+    pub(crate) pinned_vla_marks: HashSet<PseudoId>,
 }
 
 /// One compilation of a function definition other than its own: a
@@ -1070,6 +1075,7 @@ impl<'a> Linearizer<'a> {
             clone_statics: None,
             range_values: HashMap::new(),
             escaped_vm_groups: HashMap::new(),
+            pinned_vla_marks: HashSet::new(),
         }
     }
 
@@ -2198,6 +2204,7 @@ impl<'a> Linearizer<'a> {
         self.label_vla_depth.clear();
         self.pending_goto_vla.clear();
         self.vla_marks.clear();
+        self.pinned_vla_marks.clear();
         self.cleanups.clear();
         self.unwind = Default::default();
         self.func_has_vla = Self::declares_vla(&func.body);
@@ -6871,7 +6878,9 @@ impl<'a> Linearizer<'a> {
                 // Invalidate any currently open VLA stack marks captured before
                 // this allocation so leaving those scopes does not reclaim it.
                 for m in &mut self.vla_marks {
-                    m.mark = None;
+                    if let Some(mark) = m.mark.take() {
+                        self.pinned_vla_marks.insert(mark);
+                    }
                 }
                 result
             }

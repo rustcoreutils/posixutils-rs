@@ -12,8 +12,8 @@
 // preprocessing and code generation.
 //
 
-use crate::float::{ComplexDivision, ComplexRoutineFormat, Contraction};
-use crate::units::{Bits, ByteSize};
+use crate::float::{ComplexDivision, ComplexRoutineFormat, Contraction, FpFormat};
+use crate::units::{Align, Bits, ByteSize};
 use std::fmt;
 
 /// The value of `__STDC_VERSION__`. c17 compiles one language: C17, the
@@ -2162,6 +2162,58 @@ impl fmt::Display for Os {
     }
 }
 
+/// Object file and assembler directive format for a target.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ObjectFormat {
+    Elf,
+    MachO,
+}
+
+/// C library / runtime environment for a target.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Libc {
+    Glibc,
+    Musl,
+    Darwin,
+    FreeBsd,
+}
+
+impl Libc {
+    /// Default C library for an operating system.
+    pub const fn default_for_os(os: Os) -> Self {
+        match os {
+            Os::Linux => Libc::Glibc,
+            Os::MacOS => Libc::Darwin,
+            Os::FreeBSD => Libc::FreeBsd,
+        }
+    }
+}
+
+/// Calling convention and platform ABI family for a target.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AbiVariant {
+    SysV,
+    Aapcs64,
+    AppleArm64,
+}
+
+/// Target data-model facts in one place, read by `types.rs`, `arch/mod.rs`,
+/// and the ABI/layout code rather than matched independently per site.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DataModel {
+    pub longdouble_format: FpFormat,
+    pub longdouble_bits: u32,
+    pub longdouble_align: Align,
+    pub va_list_bits: u32,
+    pub va_list_is_pointer: bool,
+    pub va_list_align: Align,
+    pub has_float128: bool,
+    pub has_gnu_float128: bool,
+    pub has_float64x: bool,
+    pub unnamed_bitfields_align_aggregate: bool,
+    pub vector_align_cap: u64,
+}
+
 /// Whether plain `char` is a signed or an unsigned type on a target.
 ///
 /// C17 6.2.5p15 leaves the choice to the implementation, and the platform ABIs
@@ -2471,6 +2523,8 @@ pub struct Target {
     pub arch: Arch,
     /// Operating system
     pub os: Os,
+    /// C library / runtime environment
+    pub libc: Libc,
     /// Pointer size in bits
     pub pointer_width: u32,
     /// Size of long in bits
@@ -2508,6 +2562,11 @@ impl Target {
 
     /// Create target for a specific arch/os combination
     pub fn new(arch: Arch, os: Os) -> Self {
+        Self::with_libc(arch, os, Libc::default_for_os(os))
+    }
+
+    /// Create target for a specific arch/os/libc combination
+    pub fn with_libc(arch: Arch, os: Os, libc: Libc) -> Self {
         let pointer_width = 64;
 
         // LP64 model for Unix-like systems (long and pointer are 64-bit)
@@ -2524,6 +2583,7 @@ impl Target {
         Self {
             arch,
             os,
+            libc,
             pointer_width,
             long_width,
             plain_char: CharSignedness::of(arch, os),
@@ -2533,6 +2593,83 @@ impl Target {
             aarch64_isa: Aarch64Isa::default_for_os(os),
             x86: Default::default(),
             short_wchar: false,
+        }
+    }
+
+    /// Object format (ELF or Mach-O) for this target.
+    pub const fn object_format(&self) -> ObjectFormat {
+        match self.os {
+            Os::MacOS => ObjectFormat::MachO,
+            Os::Linux | Os::FreeBSD => ObjectFormat::Elf,
+        }
+    }
+
+    /// ABI family for this target.
+    pub const fn abi_variant(&self) -> AbiVariant {
+        match (self.arch, self.os) {
+            (Arch::X86_64, _) => AbiVariant::SysV,
+            (Arch::Aarch64, Os::MacOS) => AbiVariant::AppleArm64,
+            (Arch::Aarch64, Os::Linux | Os::FreeBSD) => AbiVariant::Aapcs64,
+        }
+    }
+
+    /// Single source of truth for target data-model properties (floating
+    /// formats, `va_list` shape, bit-field aggregate rules, vector alignment
+    /// cap).
+    pub const fn data_model(&self) -> DataModel {
+        match (self.arch, self.os) {
+            (Arch::X86_64, Os::Linux | Os::FreeBSD) => DataModel {
+                longdouble_format: FpFormat::X87Extended,
+                longdouble_bits: 128,
+                longdouble_align: Align::SIXTEEN,
+                va_list_bits: 192,
+                va_list_is_pointer: false,
+                va_list_align: Align::EIGHT,
+                has_float128: true,
+                has_gnu_float128: true,
+                has_float64x: true,
+                unnamed_bitfields_align_aggregate: false,
+                vector_align_cap: 1 << 28,
+            },
+            (Arch::X86_64, Os::MacOS) => DataModel {
+                longdouble_format: FpFormat::X87Extended,
+                longdouble_bits: 128,
+                longdouble_align: Align::SIXTEEN,
+                va_list_bits: 192,
+                va_list_is_pointer: false,
+                va_list_align: Align::EIGHT,
+                has_float128: false,
+                has_gnu_float128: false,
+                has_float64x: true,
+                unnamed_bitfields_align_aggregate: false,
+                vector_align_cap: 1 << 28,
+            },
+            (Arch::Aarch64, Os::Linux | Os::FreeBSD) => DataModel {
+                longdouble_format: FpFormat::Binary128,
+                longdouble_bits: 128,
+                longdouble_align: Align::SIXTEEN,
+                va_list_bits: 256,
+                va_list_is_pointer: false,
+                va_list_align: Align::EIGHT,
+                has_float128: true,
+                has_gnu_float128: false,
+                has_float64x: true,
+                unnamed_bitfields_align_aggregate: true,
+                vector_align_cap: 16,
+            },
+            (Arch::Aarch64, Os::MacOS) => DataModel {
+                longdouble_format: FpFormat::Binary64,
+                longdouble_bits: 64,
+                longdouble_align: Align::EIGHT,
+                va_list_bits: 64,
+                va_list_is_pointer: true,
+                va_list_align: Align::EIGHT,
+                has_float128: false,
+                has_gnu_float128: false,
+                has_float64x: false,
+                unnamed_bitfields_align_aggregate: false,
+                vector_align_cap: 16,
+            },
         }
     }
 
@@ -2579,9 +2716,9 @@ impl Target {
     /// label stops being a constant, and Apple's assembler rejects it
     /// ("invalid CFI advance_loc expression").
     pub fn private_label_prefix(&self) -> &'static str {
-        match self.os {
-            Os::MacOS => "L",
-            Os::Linux | Os::FreeBSD => ".L",
+        match self.object_format() {
+            ObjectFormat::MachO => "L",
+            ObjectFormat::Elf => ".L",
         }
     }
 
@@ -2633,9 +2770,10 @@ impl Target {
     /// different size for the same type in any structure or prototype the
     /// two share.
     pub fn fast_int_type(&self, bits: u32) -> IntType {
-        match (self.os, bits) {
-            (Os::Linux, 16 | 32) => IntType::Long,
-            (Os::FreeBSD, 8 | 16) => IntType::Int,
+        match (self.libc, bits) {
+            (Libc::Glibc, 16 | 32) => IntType::Long,
+            (Libc::Musl, 16) => IntType::Int,
+            (Libc::FreeBsd, 8 | 16) => IntType::Int,
             _ => self.exact_int_type(bits),
         }
     }
@@ -2704,9 +2842,9 @@ impl Target {
     /// own headers typedef `wint_t` from their own definition, and
     /// `__mbstate_t` holds one.
     pub fn wint_type(&self) -> IntType {
-        match self.os {
-            Os::MacOS | Os::FreeBSD => IntType::Int,
-            Os::Linux => IntType::UInt,
+        match self.libc {
+            Libc::Darwin | Libc::FreeBsd => IntType::Int,
+            Libc::Glibc | Libc::Musl => IntType::UInt,
         }
     }
 
@@ -2827,10 +2965,12 @@ impl Target {
 }
 
 impl Target {
-    /// Parse a target triple (e.g., "aarch64-apple-darwin", "x86_64-unknown-linux-gnu")
+    /// Parse a target triple (e.g., "aarch64-apple-darwin", "x86_64-unknown-linux-gnu",
+    /// "x86_64-linux-musl") by fields, rejecting unsupported OSes and ABIs
+    /// (such as x32, ILP32, iOS, or Windows).
     pub fn from_triple(triple: &str) -> Option<Self> {
         let parts: Vec<&str> = triple.split('-').collect();
-        if parts.is_empty() {
+        if parts.is_empty() || parts.len() > 4 || parts.iter().any(|p| p.is_empty()) {
             return None;
         }
 
@@ -2840,25 +2980,67 @@ impl Target {
             _ => return None,
         };
 
-        // Detect OS from triple (second or third part typically)
-        let os = if triple.contains("linux") {
-            Os::Linux
-        } else if triple.contains("darwin") || triple.contains("macos") || triple.contains("apple")
-        {
-            Os::MacOS
-        } else if triple.contains("freebsd") {
-            Os::FreeBSD
-        } else if parts.len() == 1 {
-            // A bare architecture means the usual system for it.
-            Os::Linux
-        } else {
-            // An operating system c17 has no support for -- Windows, another
-            // BSD, bare metal. Taking it for Linux defined `__linux__` and
-            // `__ELF__` for a target that is neither.
-            return None;
+        fn parse_os_field(field: &str) -> Option<Os> {
+            if field == "linux" {
+                Some(Os::Linux)
+            } else if let Some(rest) = field
+                .strip_prefix("darwin")
+                .or_else(|| field.strip_prefix("macosx"))
+                .or_else(|| field.strip_prefix("macos"))
+            {
+                if rest.is_empty() || rest.chars().all(|c| c.is_ascii_digit() || c == '.') {
+                    Some(Os::MacOS)
+                } else {
+                    None
+                }
+            } else if let Some(rest) = field.strip_prefix("freebsd") {
+                if rest.is_empty() || rest.chars().all(|c| c.is_ascii_digit() || c == '.') {
+                    Some(Os::FreeBSD)
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        }
+
+        fn parse_env_field(os: Os, env: &str) -> Option<Libc> {
+            match (os, env) {
+                (Os::Linux, "gnu") => Some(Libc::Glibc),
+                (Os::Linux, "musl") => Some(Libc::Musl),
+                (Os::FreeBSD, "elf") => Some(Libc::FreeBsd),
+                _ => None,
+            }
+        }
+
+        let (os, libc) = match parts.as_slice() {
+            // Bare architecture means the default LP64 Linux/glibc target.
+            [_] => (Os::Linux, Libc::Glibc),
+            // arch-os
+            [_, os_field] => {
+                let os = parse_os_field(os_field)?;
+                (os, Libc::default_for_os(os))
+            }
+            // arch-os-env OR arch-vendor-os
+            [_, second, third] => {
+                if let Some(os) = parse_os_field(second) {
+                    let libc = parse_env_field(os, third)?;
+                    (os, libc)
+                } else {
+                    let os = parse_os_field(third)?;
+                    (os, Libc::default_for_os(os))
+                }
+            }
+            // arch-vendor-os-env
+            [_, _vendor, os_field, env_field] => {
+                let os = parse_os_field(os_field)?;
+                let libc = parse_env_field(os, env_field)?;
+                (os, libc)
+            }
+            _ => return None,
         };
 
-        Some(Self::new(arch, os))
+        Some(Self::with_libc(arch, os, libc))
     }
 
     /// The triple gcc's `-dumpmachine` prints for this target.
@@ -2868,13 +3050,15 @@ impl Target {
     /// OS release is appended: c17 does not target one release over another.
     /// Each round-trips through [`Target::from_triple`].
     pub fn gcc_triple(&self) -> &'static str {
-        match (self.arch, self.os) {
-            (Arch::X86_64, Os::Linux) => "x86_64-linux-gnu",
-            (Arch::Aarch64, Os::Linux) => "aarch64-linux-gnu",
-            (Arch::X86_64, Os::MacOS) => "x86_64-apple-darwin",
-            (Arch::Aarch64, Os::MacOS) => "arm64-apple-darwin",
-            (Arch::X86_64, Os::FreeBSD) => "x86_64-unknown-freebsd",
-            (Arch::Aarch64, Os::FreeBSD) => "aarch64-unknown-freebsd",
+        match (self.arch, self.os, self.libc) {
+            (Arch::X86_64, Os::Linux, Libc::Musl) => "x86_64-linux-musl",
+            (Arch::Aarch64, Os::Linux, Libc::Musl) => "aarch64-linux-musl",
+            (Arch::X86_64, Os::Linux, _) => "x86_64-linux-gnu",
+            (Arch::Aarch64, Os::Linux, _) => "aarch64-linux-gnu",
+            (Arch::X86_64, Os::MacOS, _) => "x86_64-apple-darwin",
+            (Arch::Aarch64, Os::MacOS, _) => "arm64-apple-darwin",
+            (Arch::X86_64, Os::FreeBSD, _) => "x86_64-unknown-freebsd",
+            (Arch::Aarch64, Os::FreeBSD, _) => "aarch64-unknown-freebsd",
         }
     }
 
@@ -3120,9 +3304,44 @@ mod tests {
             "x86_64-pc-windows-msvc",
             "x86_64-w64-mingw32",
             "aarch64-unknown-none",
+            "x86_64-pc-linux-gnux32",
+            "aarch64-linux-gnu_ilp32",
+            "aarch64-apple-ios",
+            "x86_64-notlinux-applesauce",
+            "x86_64-linux-gnueabihf",
+            "x86_64-unknown-linux-android",
         ] {
             assert!(Target::from_triple(triple).is_none(), "{triple}");
         }
+
+        // Musl triples parse as Linux + Musl with musl's int_fast16_t = int.
+        let musl = Target::from_triple("x86_64-linux-musl").expect("x86_64-linux-musl");
+        assert_eq!(musl.arch, Arch::X86_64);
+        assert_eq!(musl.os, Os::Linux);
+        assert_eq!(musl.libc, Libc::Musl);
+        assert_eq!(musl.object_format(), ObjectFormat::Elf);
+        assert_eq!(musl.abi_variant(), AbiVariant::SysV);
+        assert_eq!(musl.fast_int_type(16), IntType::Int);
+        assert_eq!(musl.gcc_triple(), "x86_64-linux-musl");
+
+        let musl4 =
+            Target::from_triple("aarch64-alpine-linux-musl").expect("aarch64-alpine-linux-musl");
+        assert_eq!(musl4.arch, Arch::Aarch64);
+        assert_eq!(musl4.libc, Libc::Musl);
+        assert_eq!(musl4.abi_variant(), AbiVariant::Aapcs64);
+        assert_eq!(musl4.fast_int_type(16), IntType::Int);
+        assert_eq!(musl4.wint_type(), IntType::UInt);
+
+        // Versioned Darwin and FreeBSD triples remain accepted.
+        let dar = Target::from_triple("arm64-apple-darwin23.1").expect("arm64-apple-darwin23.1");
+        assert_eq!(dar.os, Os::MacOS);
+        assert_eq!(dar.object_format(), ObjectFormat::MachO);
+        assert_eq!(dar.abi_variant(), AbiVariant::AppleArm64);
+        let bsd =
+            Target::from_triple("x86_64-unknown-freebsd14.0").expect("x86_64-unknown-freebsd14.0");
+        assert_eq!(bsd.os, Os::FreeBSD);
+        assert_eq!(bsd.libc, Libc::FreeBsd);
+        assert_eq!(bsd.object_format(), ObjectFormat::Elf);
     }
 
     /// `wint_t` is the C library's: `unsigned int` for glibc, `int` for

@@ -413,11 +413,14 @@ impl RawFieldInit {
     /// `char` member owns, while the field itself does not.
     pub(crate) fn byte_span(&self) -> std::ops::Range<usize> {
         match (self.bit_offset, self.bit_width) {
-            (Some(bit_offset), Some(bit_width)) => crate::types::own_bit_bytes(
-                ByteSize::from_usize(self.offset),
-                bit_offset,
-                bit_width,
-            ),
+            (Some(bit_offset), Some(bit_width)) => {
+                let r = crate::types::own_bit_bytes(
+                    ByteSize::from_usize(self.offset),
+                    bit_offset,
+                    bit_width,
+                );
+                (r.start as usize)..(r.end as usize)
+            }
             _ => self.offset..self.offset + self.field_size,
         }
     }
@@ -3894,7 +3897,7 @@ impl<'a> Linearizer<'a> {
 
                 let size_expr = match self.types.array_extent(level) {
                     ArrayExtent::Known(n) => {
-                        dims.push(VmDim::Const(n));
+                        dims.push(VmDim::Const(n.to_usize()));
                         continue;
                     }
                     // The `[]` of `int (*p)[][m]`: nothing to evaluate and

@@ -2706,7 +2706,11 @@ impl Instruction {
         size: Bits,
     ) -> Self {
         if op.is_comparison() {
-            let int = crate::types::TypeTable::new(&crate::target::Target::host()).int_id;
+            let int = crate::types::TypeTable::new(&crate::target::Target::new(
+                crate::target::Arch::X86_64,
+                crate::target::Os::Linux,
+            ))
+            .int_id;
             Self::compare(op, target, (a, b), (typ, size), (int, Bits::new(32)))
         } else {
             Self::binop(op, target, a, b, typ, size)

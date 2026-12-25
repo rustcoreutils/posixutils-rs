@@ -2134,7 +2134,7 @@ impl<'a> ObjectWalk<'a> {
         match self.types.kind(typ) {
             TypeKind::Array => {
                 let size = self.types.array_extent(typ).known();
-                if size.is_some_and(|n| cursor >= n) {
+                if size.is_some_and(|n| (cursor as u64) >= n.get()) {
                     return None;
                 }
                 Some(Subobject {

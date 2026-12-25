@@ -1717,7 +1717,7 @@ impl Parser<'_> {
         };
         if let Some(clones) = target_attr {
             let target = self.types.target();
-            if !super::target_attr::check_target_args(clones, &args, pos, &target) {
+            if !super::target_attr::check_target_args(clones, &args, pos, target) {
                 return None;
             }
         }
@@ -2192,7 +2192,7 @@ impl Parser<'_> {
     /// the other -- in the same list or another.
     fn merge_fn_attrs(&mut self, attrs: &AttributeList, pos: Position) {
         let target = self.types.target();
-        let mut fn_attrs = attrs.function_attrs(&target);
+        let mut fn_attrs = attrs.function_attrs(target);
         // An attribute this target does not have was warned about as
         // unknown already.
         fn_attrs.function_only = attrs

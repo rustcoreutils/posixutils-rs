@@ -2429,7 +2429,11 @@ impl Parser<'_> {
         // subobject of no bytes.
         let size = match self.byte_size(info.typ) {
             Some(size) => size,
-            None if is_array && extent == crate::types::ArrayExtent::Known(0) => 0,
+            None if is_array
+                && extent == crate::types::ArrayExtent::Known(crate::units::ElemCount::ZERO) =>
+            {
+                0
+            }
             None => return None,
         };
         outer.narrow(info.offset.get(), size, at_end, array)
@@ -2443,8 +2447,8 @@ impl Parser<'_> {
         use crate::types::ArrayExtent;
         match (self.strict_flex_arrays, extent) {
             (_, ArrayExtent::Unknown) | (0, _) => true,
-            (1, ArrayExtent::Known(n)) => n <= 1,
-            (2, ArrayExtent::Known(n)) => n == 0,
+            (1, ArrayExtent::Known(n)) => n.get() <= 1,
+            (2, ArrayExtent::Known(n)) => n.get() == 0,
             _ => false,
         }
     }

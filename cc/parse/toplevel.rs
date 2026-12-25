@@ -83,7 +83,10 @@ impl Parser<'_> {
             // A block-scope `extern` may have given the object its extent.
             let completed = match self.linked_type(name) {
                 Some((linked, late)) if !self.types.is_incomplete_array(linked) => {
-                    if late && self.types.array_extent(linked) != ArrayExtent::Known(1) {
+                    if late
+                        && self.types.array_extent(linked)
+                            != ArrayExtent::Known(crate::units::ElemCount::new(1))
+                    {
                         diag::error_args(
                             last[&id],
                             "type of array '{0}' completed incompatibly with implicit initialization",

@@ -1165,7 +1165,7 @@ pub(crate) fn eval_complex(env: &impl ConstEnv, scope: ConstScope, expr: &Expr) 
             let y = eval_complex_as(env, scope, right, base)?;
             match types.fp_format(base) {
                 Some(_) if rounding_in(env, scope) == FpRounding::Dynamic => None,
-                Some(fmt) => fold_complex_float(*op, x, y, fmt, &types.target()),
+                Some(fmt) => fold_complex_float(*op, x, y, fmt, types.target()),
                 None => fold_complex_int(types, *op, x, y, base),
             }
         }

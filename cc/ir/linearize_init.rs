@@ -107,11 +107,8 @@ fn bitfield_carrier_bytes(
 /// The bytes a bit-field member's own bits occupy, measured from the first
 /// byte of the struct that declares it. `None` for anything but a bit-field.
 fn bitfield_byte_span(member: &crate::types::StructMember) -> Option<std::ops::Range<usize>> {
-    Some(crate::types::own_bit_bytes(
-        member.offset,
-        member.bit_offset?,
-        member.bit_width?,
-    ))
+    let r = crate::types::own_bit_bytes(member.offset, member.bit_offset?, member.bit_width?);
+    Some((r.start as usize)..(r.end as usize))
 }
 
 /// Give the carrier byte at `offset` of a struct initializer the bits `bits`
@@ -1203,7 +1200,7 @@ impl<'a> super::linearize::Linearizer<'a> {
             .types
             .array_extent(arr_typ)
             .known()
-            .unwrap_or(units.len() + 1);
+            .map_or(units.len() + 1, |n| n.to_usize());
         let mut out = Vec::with_capacity(cap.min(units.len() + 1));
         for (i, &unit) in units.iter().take(cap).enumerate() {
             out.push(InitElement {
@@ -1238,7 +1235,7 @@ impl<'a> super::linearize::Linearizer<'a> {
             .types
             .array_extent(array_typ)
             .known()
-            .map(|n| n as i64 - 1);
+            .map(|n| n.to_i64() - 1);
         let in_bounds = |idx: i64| last_index.is_none_or(|last| (0..=last).contains(&idx));
 
         let mut element_lists: HashMap<i64, Vec<InitElement>> = HashMap::new();
@@ -2717,7 +2714,7 @@ impl<'a> super::linearize::Linearizer<'a> {
                         return None;
                     }
                     if let Some(len) = self.types.array_extent(typ).known() {
-                        if (*index as usize) >= len {
+                        if (*index as u64) >= len.get() {
                             return None;
                         }
                     }
@@ -3381,7 +3378,9 @@ mod tests {
         let target = Target::host();
         let mut types = TypeTable::new(&target);
         let elements = build(&types);
-        let extent = size.map_or(ArrayExtent::Unknown, ArrayExtent::Known);
+        let extent = size.map_or(ArrayExtent::Unknown, |n| {
+            ArrayExtent::Known(crate::units::ElemCount::from_usize(n))
+        });
         let array = types.intern(Type::array_of(types.int_id, extent));
         let symbols = SymbolTable::new();
         let strings = crate::strings::StringTable::new();

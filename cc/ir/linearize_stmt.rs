@@ -1171,11 +1171,14 @@ impl<'a> super::linearize::Linearizer<'a> {
         let span = match (visit.bit_offset, visit.bit_width) {
             // Only the bytes the field's own bits reach; its access span is
             // wider and covers bytes other members own.
-            (Some(bit_offset), Some(bit_width)) => crate::types::own_bit_bytes(
-                ByteSize::from_usize(visit.offset),
-                bit_offset,
-                bit_width,
-            ),
+            (Some(bit_offset), Some(bit_width)) => {
+                let r = crate::types::own_bit_bytes(
+                    ByteSize::from_usize(visit.offset),
+                    bit_offset,
+                    bit_width,
+                );
+                (r.start as usize)..(r.end as usize)
+            }
             _ => visit.offset..visit.offset + visit.field_size,
         };
         let mut reset: Option<std::ops::Range<usize>> = None;
@@ -1997,7 +2000,7 @@ impl<'a> super::linearize::Linearizer<'a> {
             .types
             .array_extent(arr_typ)
             .known()
-            .unwrap_or(units.len() + 1);
+            .map_or(units.len() + 1, |n| n.to_usize());
 
         for (i, unit) in units.iter().enumerate().take(capacity) {
             let val = self.emit_const(*unit, elem_type);
@@ -3768,15 +3771,7 @@ impl crate::constexpr::ConstEnv for Linearizer<'_> {
                     (*v as u128) & ((1u128 << width) - 1)
                 };
                 let native = kept.swap_bytes() >> (128 - width);
-                return match fmt {
-                    crate::float::FpFormat::Binary32 => {
-                        Some(FloatVal::from_f64(f64::from(f32::from_bits(native as u32))))
-                    }
-                    crate::float::FpFormat::Binary64 => {
-                        Some(FloatVal::from_f64(f64::from_bits(native as u64)))
-                    }
-                    _ => None,
-                };
+                return Some(FloatVal::from_bits(fmt, native));
             }
         }
         match init {

@@ -362,7 +362,7 @@ impl SysVAmd64Abi {
                 // Zero-sized element contributes no bytes regardless of array extent.
                 return true;
             }
-            for idx in 0..len {
+            for idx in 0..len.get() {
                 let elem_off = base_bit_offset + (idx as u32) * elem_bits;
                 if !self.collect_eightbyte_classes(elem_ty, elem_off, classes, types) {
                     return false;

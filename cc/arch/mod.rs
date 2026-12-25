@@ -502,20 +502,20 @@ pub fn get_float_limit_macros(target: &Target) -> Vec<(String, String)> {
 /// Whether `_Float64x` exists on this target: it needs a format wider than
 /// `double`, which `long double` is everywhere but Apple's aarch64.
 pub fn has_float64x(target: &Target) -> bool {
-    !(target.arch == Arch::Aarch64 && target.os == Os::MacOS)
+    target.data_model().has_float64x
 }
 
 /// Whether `_Float128` (IEEE binary128) exists on this target; see
 /// `TypeTable::has_float128`, which must agree with this.
 pub fn has_float128(target: &Target) -> bool {
-    target.os != Os::MacOS
+    target.data_model().has_float128
 }
 
 /// Whether GCC's `__float128` keyword and `__SIZEOF_FLOAT128__` macro exist
 /// on this target: x86-64 non-macOS only (AArch64 GCC/Clang expose `_Float128`
 /// without `__float128` or `__SIZEOF_FLOAT128__`).
 pub fn has_gnu_float128(target: &Target) -> bool {
-    target.arch == Arch::X86_64 && target.os != Os::MacOS
+    target.data_model().has_gnu_float128
 }
 
 /// The <float.h> description of one binary floating format, from which

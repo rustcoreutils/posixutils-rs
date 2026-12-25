@@ -120,6 +120,7 @@ fn mark_array(types: &TypeTable, typ: TypeId, at: usize, bits: &mut [u8]) -> Res
     let (Some(count), Some(elem)) = (types.array_extent(typ).known(), types.base_type(typ)) else {
         return Ok(());
     };
+    let count = count.to_usize();
     let size = types.byte_size(elem).to_usize();
     if count == 0 || size == 0 {
         return Ok(());

@@ -421,9 +421,9 @@ impl Aapcs64Abi {
                 Some(base) => (base, 1u8),
                 None => self.try_classify_hfa(elem_ty, types)?,
             };
-            let total = len.checked_mul(per_element as usize)?;
-            if (1..=MAX_HFA_ELEMENTS as usize).contains(&total)
-                && base.bytes().get().checked_mul(total as u64) == Some(types.byte_size(ty).get())
+            let total = len.get().checked_mul(u64::from(per_element))?;
+            if (1..=u64::from(MAX_HFA_ELEMENTS)).contains(&total)
+                && base.bytes().get().checked_mul(total) == Some(types.byte_size(ty).get())
             {
                 return Some((base, total as u8));
             }

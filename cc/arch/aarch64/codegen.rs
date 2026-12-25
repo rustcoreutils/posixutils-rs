@@ -1364,21 +1364,21 @@ fn float_immediate(v: FloatVal) -> Option<String> {
     if v.is_positive_zero() {
         return Some("0".to_string());
     }
-    let x = v.to_f64();
-    let encodable = x.is_finite()
-        && (-3..=4).any(|r| {
-            let n = x.abs() * 16.0 / 2f64.powi(r);
-            n.fract() == 0.0 && (16.0..=31.0).contains(&n)
-        });
-    if !encodable {
-        return None;
-    }
-    // gcc's spelling: a mantissa with a point, an exponent with a sign.
-    let text = format!("{x:e}");
-    let (mantissa, exp) = text.split_once('e')?;
-    let point = if mantissa.contains('.') { "" } else { ".0" };
-    let sign = if exp.starts_with('-') { "" } else { "+" };
-    Some(format!("{mantissa}{point}e{sign}{exp}"))
+    let (neg, n, r) = v.aarch64_fmov_parts()?;
+    // Exact decimal value is (-1)^neg * n * 2^(r - 4) = (-1)^neg * (n * 5^d) / 10^d
+    // where d = 4 - r is in 0..=7 (max n * 5^7 = 31 * 78125 = 2_421_875).
+    let d = (4 - r) as u32;
+    let scaled = u32::from(n) * 5u32.pow(d);
+    let full = scaled.to_string();
+    let exp10 = (full.len() as i32 - 1) - d as i32;
+    let trimmed = full.trim_end_matches('0');
+    let mut chars = trimmed.chars();
+    let first = chars.next()?;
+    let rest = chars.as_str();
+    let frac = if rest.is_empty() { "0" } else { rest };
+    let sign = if neg { "-" } else { "" };
+    let exp_sign = if exp10 >= 0 { "+" } else { "" };
+    Some(format!("{sign}{first}.{frac}e{exp_sign}{exp10}"))
 }
 
 // CodeGenerator trait implementation

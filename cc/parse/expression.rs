@@ -1374,7 +1374,11 @@ impl<'a> Parser<'a> {
             }
             .unwrap_or_else(|| self.array_size_from_elements(&elements, elem_type));
             // A designator can size the array past what an object may be.
-            self.check_array_bound(elem_type, array_size, paren_pos)?;
+            self.check_array_bound(
+                elem_type,
+                crate::units::ElemCount::from_usize(array_size),
+                paren_pos,
+            )?;
             self.types.intern(Type::array(elem_type, array_size))
         } else {
             typ

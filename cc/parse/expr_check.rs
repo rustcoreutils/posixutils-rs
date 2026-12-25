@@ -1078,7 +1078,7 @@ impl Parser<'_> {
             ExprKind::Utf16StringLit(units) => units.len(),
             _ => return,
         };
-        if units > capacity {
+        if (units as u64) > capacity.get() {
             let elem = self.types.base_type(target).unwrap_or(self.types.char_id);
             let named = self.types.format_type(elem, Some(self.idents));
             diag::pedwarn_default_args(
@@ -1326,7 +1326,7 @@ impl Parser<'_> {
         };
         let bound = array.typ.and_then(|t| self.types.array_extent(t).known());
         let in_bounds = match (self.eval_const_expr(index), bound) {
-            (Some(i), Some(n)) => (0..n as i128).contains(&i),
+            (Some(i), Some(n)) => (0..i128::from(n.get())).contains(&i),
             _ => false,
         };
         if !in_bounds {

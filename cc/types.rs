@@ -12,8 +12,8 @@
 use crate::abi::CallingConv;
 use crate::float::{ComplexRoutineFormat, FpFormat};
 use crate::strings::{StringId, StringTable as IdentTable};
-use crate::target::{Arch, CharSignedness, IntType, Os, Target};
-use crate::units::{Align, Bits, ByteSize};
+use crate::target::{Arch, CharSignedness, IntType, Target};
+use crate::units::{Align, Bits, ByteSize, ElemCount};
 use std::collections::HashMap;
 use std::fmt;
 
@@ -136,7 +136,7 @@ impl Bitfield {
     /// The bytes the field's own bits occupy, from the object's base --
     /// narrower than the access span, which covers bytes other members own:
     /// what decides whether two initializers describe overlapping storage.
-    pub fn own_bytes(&self) -> std::ops::Range<usize> {
+    pub fn own_bytes(&self) -> std::ops::Range<u64> {
         own_bit_bytes(self.offset, self.bit_offset, self.bit_width)
     }
 }
@@ -150,9 +150,8 @@ fn align_bits(align: Align) -> u128 {
 ///
 /// Every array type is refused past [`TypeTable::max_object_bytes`] before it
 /// is made, so a size that overflows a `u64` is an internal compiler error.
-fn array_bytes(elem: ByteSize, count: usize) -> ByteSize {
-    let count = count as u64;
-    match elem.checked_mul(count) {
+fn array_bytes(elem: ByteSize, count: ElemCount) -> ByteSize {
+    match elem.checked_mul(count.get()) {
         Some(size) => size,
         None => panic!(
             "internal compiler error: an array of {count} elements of {elem} bytes each \
@@ -164,10 +163,10 @@ fn array_bytes(elem: ByteSize, count: usize) -> ByteSize {
 /// The bytes bits `[bit_offset, bit_offset + bit_width)` of the span at
 /// `offset` occupy: at least one, so that a zero-width field still names a
 /// place.
-pub fn own_bit_bytes(offset: ByteSize, bit_offset: u32, bit_width: u32) -> std::ops::Range<usize> {
-    let offset = offset.to_usize();
-    let start = offset + (bit_offset / 8) as usize;
-    let end = offset + (bit_offset + bit_width).div_ceil(8) as usize;
+pub fn own_bit_bytes(offset: ByteSize, bit_offset: u32, bit_width: u32) -> std::ops::Range<u64> {
+    let offset = offset.get();
+    let start = offset + u64::from(bit_offset / 8);
+    let end = offset + u64::from((bit_offset + bit_width).div_ceil(8));
     start..end.max(start + 1)
 }
 
@@ -635,7 +634,7 @@ enum MachineMode {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ArrayExtent {
     /// `int[3]`: an array of known constant size, complete.
-    Known(usize),
+    Known(ElemCount),
     /// `int[n]` or a prototype's `int[*]`: a variable length array. Complete,
     /// but its size is an expression the declaration evaluates, so the type
     /// does not hold it; the declaration's extents are recorded elsewhere.
@@ -647,7 +646,7 @@ pub enum ArrayExtent {
 
 impl ArrayExtent {
     /// The element count, when the type itself knows it.
-    pub fn known(self) -> Option<usize> {
+    pub fn known(self) -> Option<ElemCount> {
         match self {
             ArrayExtent::Known(n) => Some(n),
             ArrayExtent::Variable | ArrayExtent::Unknown => None,
@@ -778,7 +777,12 @@ impl Type {
     /// Create an array of a known number of elements (element type is a
     /// TypeId)
     pub fn array(base: TypeId, size: usize) -> Self {
-        Self::array_of(base, ArrayExtent::Known(size))
+        Self::array_of(base, ArrayExtent::Known(ElemCount::from_usize(size)))
+    }
+
+    /// Create an array of a known [`ElemCount`] (element type is a TypeId)
+    pub fn array_count(base: TypeId, count: ElemCount) -> Self {
+        Self::array_of(base, ArrayExtent::Known(count))
     }
 
     /// Create an array type of any extent
@@ -1275,17 +1279,6 @@ pub struct TypeTable {
     /// The real `Target` this table was constructed for (preserving options
     /// such as ISA, `plain_char`, `short_wchar`, and `branch_protection`).
     target: Target,
-    /// Pointer size in bits (target-dependent, defaults to 64 for LP64)
-    pointer_width: u32,
-    /// Target architecture for runtime type size calculations
-    target_arch: Arch,
-    /// Target OS for runtime type size calculations
-    target_os: Os,
-    /// The target's `__BIGGEST_ALIGNMENT__`, which a bare
-    /// `__attribute__((aligned))` asks for. Copied from `Target`.
-    biggest_alignment: u32,
-    /// Plain `char`'s signedness on the target (C17 6.2.5p15).
-    plain_char: CharSignedness,
 
     // Pre-computed common type IDs for fast access
     pub void_id: TypeId,
@@ -1417,11 +1410,6 @@ impl TypeTable {
             tag_copies: HashMap::new(),
             qualified_tag_cache: HashMap::new(),
             target: target.clone(),
-            pointer_width: target.pointer_width,
-            target_arch: target.arch,
-            target_os: target.os,
-            biggest_alignment: target.biggest_alignment(),
-            plain_char: target.plain_char,
             void_id: TypeId::INVALID,
             bool_id: TypeId::INVALID,
             char_id: TypeId::INVALID,
@@ -2263,7 +2251,7 @@ impl TypeTable {
                         .map(|b| self.format_declarator(b, String::new(), idents, style));
                     name.push_str(&format!(
                         "__vector({}) {}",
-                        typ.extent.known().unwrap_or(0),
+                        typ.extent.known().unwrap_or(ElemCount::ZERO),
                         elem.unwrap_or_default()
                     ));
                 }
@@ -2479,7 +2467,7 @@ impl TypeTable {
     pub fn alignof_value(&self, id: TypeId) -> Align {
         let align = self.align(id);
         if self.is_vector(id)
-            && self.target_arch == Arch::X86_64
+            && self.target.arch == Arch::X86_64
             && self.get(id).explicit_align == Some(self.natural_vector_align(id))
         {
             align.min(Align::of_bytes(16))
@@ -2509,10 +2497,7 @@ impl TypeTable {
     /// [`Self::vector_of`]. On x86-64 that is the object-file maximum, 2^28
     /// bytes, where gcc stops too.
     fn vector_align_cap(&self) -> u64 {
-        match self.target_arch {
-            Arch::X86_64 => 1 << 28,
-            Arch::Aarch64 => 16,
-        }
+        self.target.data_model().vector_align_cap
     }
 
     /// Is this a GNU `vector_size` type?
@@ -2531,11 +2516,13 @@ impl TypeTable {
     /// layout. An `aligned(n)` written alongside, `align`, takes precedence,
     /// which is what `<link.h>` does: `__vector_size__(32), __aligned__(16)`.
     pub fn vector_of(&mut self, elem: TypeId, count: usize, align: Option<u32>) -> TypeId {
-        let natural = self.natural_vector_align_of_size(array_bytes(self.byte_size(elem), count));
+        let elem_count = ElemCount::from_usize(count);
+        let natural =
+            self.natural_vector_align_of_size(array_bytes(self.byte_size(elem), elem_count));
         let vector = |align| Type {
             kind: TypeKind::Array,
             base: Some(elem),
-            extent: ArrayExtent::Known(count),
+            extent: ArrayExtent::Known(elem_count),
             modifiers: TypeModifiers::VECTOR,
             explicit_align: Some(align),
             ..Default::default()
@@ -2737,7 +2724,7 @@ impl TypeTable {
             return None;
         }
         let typ = self.get(id);
-        Some((typ.base?, typ.extent.known()?))
+        Some((typ.base?, typ.extent.known()?.to_usize()))
     }
 
     /// The type of a comparison of two vectors of type `id`: as many lanes,
@@ -2965,11 +2952,7 @@ impl TypeTable {
             TypeKind::Float => FpFormat::Binary32,
             TypeKind::Double => FpFormat::Binary64,
             TypeKind::Float128 => FpFormat::Binary128,
-            TypeKind::LongDouble => match (self.target_arch, self.target_os) {
-                (Arch::Aarch64, Os::MacOS) => FpFormat::Binary64,
-                (Arch::Aarch64, _) => FpFormat::Binary128,
-                _ => FpFormat::X87Extended,
-            },
+            TypeKind::LongDouble => self.target.data_model().longdouble_format,
             _ => return None,
         })
     }
@@ -3006,7 +2989,7 @@ impl TypeTable {
         }
         let bytes = self.byte_size(id).get();
         if self.is_vector(id) {
-            let vector_mode = match self.target_arch {
+            let vector_mode = match self.target.arch {
                 Arch::X86_64 => (2..=16).contains(&bytes),
                 Arch::Aarch64 => bytes == 8 || bytes == 16,
             };
@@ -3660,7 +3643,7 @@ impl TypeTable {
                     .modifiers
                     .intersects(TypeModifiers::SIGNED | TypeModifiers::UNSIGNED) =>
             {
-                self.plain_char == CharSignedness::Unsigned
+                self.target.plain_char == CharSignedness::Unsigned
             }
             _ => typ.modifiers.contains(TypeModifiers::UNSIGNED),
         }
@@ -3668,7 +3651,7 @@ impl TypeTable {
 
     /// Plain `char`'s signedness on the target this table describes.
     pub fn plain_char(&self) -> CharSignedness {
-        self.plain_char
+        self.target.plain_char
     }
 
     /// Whether the declaration of `id` spelled the keyword `unsigned`.
@@ -3956,7 +3939,7 @@ impl TypeTable {
             TypeKind::Char => 8 * multiplier,
             TypeKind::Short => 16 * multiplier,
             TypeKind::Int => 32 * multiplier,
-            TypeKind::Long => 64 * multiplier,
+            TypeKind::Long => self.target.long_width * multiplier,
             TypeKind::LongLong => 64 * multiplier,
             TypeKind::Int128 => 128 * multiplier,
             TypeKind::Float => 32 * multiplier,
@@ -3964,7 +3947,7 @@ impl TypeTable {
             TypeKind::LongDouble => self.longdouble_size_bits() * multiplier,
             TypeKind::Float16 => 16 * multiplier,
             TypeKind::Float128 => 128 * multiplier,
-            TypeKind::Pointer => self.pointer_width,
+            TypeKind::Pointer => self.target.pointer_width,
             TypeKind::VaList => self.va_list_size_bits(),
             TypeKind::Array
             | TypeKind::Struct
@@ -4047,7 +4030,7 @@ impl TypeTable {
             TypeKind::Array => {
                 let elem = typ.base.map_or(ByteSize::ZERO, |b| self.byte_size(b));
                 // A variable or unknown extent has no size the type knows.
-                array_bytes(elem, typ.extent.known().unwrap_or(0))
+                array_bytes(elem, typ.extent.known().unwrap_or(ElemCount::ZERO))
             }
             _ => ByteSize::new(u64::from(Bits::new(self.scalar_bits(typ)).bytes_exact())),
         }
@@ -4082,9 +4065,8 @@ impl TypeTable {
         self.natural_align(id)
     }
 
-    /// The alignment the type would have without `_Atomic`.
     /// The alignment a type inherently requires, ignoring any `explicit_align`
-    /// already recorded on it.
+    /// already recorded on it and ignoring `_Atomic`.
     ///
     /// This is what an explicit alignment may not go below. Asking
     /// `align()` instead compares against whatever a *previous* attribute
@@ -4099,7 +4081,9 @@ impl TypeTable {
             TypeKind::Bool | TypeKind::Char => 1,
             TypeKind::Short => 2,
             TypeKind::Int | TypeKind::Float => 4,
-            TypeKind::Long | TypeKind::LongLong | TypeKind::Double | TypeKind::Pointer => 8,
+            TypeKind::Long => u64::from(self.target.long_width / 8),
+            TypeKind::LongLong | TypeKind::Double => 8,
+            TypeKind::Pointer => u64::from(self.target.pointer_width / 8),
             TypeKind::Int128 => 16,
             TypeKind::LongDouble => return self.longdouble_alignment(),
             TypeKind::Float16 => 2,
@@ -4122,23 +4106,15 @@ impl TypeTable {
 
     // Target-dependent type size helpers
 
-    /// Whether `__float128` is available on this target.
-    ///
-    /// The type is soft-float everywhere, since neither supported architecture
-    /// has binary128 arithmetic in hardware, so it exists only where the
-    /// `__*tf*` runtime helpers do. Linux has them in libgcc, versioned
-    /// `GCC_4.3.0`. Apple's arm64 runtime has none of them, and clang does not
-    /// offer the type there either, so a program using it would compile and
-    /// then fail to link on every operation it performed.
     /// The target these types were built for.
-    pub fn target(&self) -> Target {
-        self.target.clone()
+    pub fn target(&self) -> &Target {
+        &self.target
     }
 
     /// The target's `__BIGGEST_ALIGNMENT__`; see
     /// [`Target::biggest_alignment`].
     pub fn biggest_alignment(&self) -> u32 {
-        self.biggest_alignment
+        self.target.biggest_alignment()
     }
 
     /// The unqualified real floating type of `kind` and `class`: `float`,
@@ -4185,55 +4161,29 @@ impl TypeTable {
         crate::arch::has_gnu_float128(&self.target)
     }
 
-    /// Get long double size in bits based on target architecture
-    /// - macOS aarch64: 64 bits (same as double)
-    /// - x86-64: 128 bits (80-bit x87 padded to 16 bytes)
-    /// - aarch64 Linux: 128 bits (IEEE quad precision)
+    /// Get long double size in bits from the target data model.
     fn longdouble_size_bits(&self) -> u32 {
-        match (self.target_arch, self.target_os) {
-            (Arch::Aarch64, Os::MacOS) => 64, // Same as double
-            _ => 128, // 80-bit padded (x86-64) or 128-bit quad (aarch64/Linux)
-        }
+        self.target.data_model().longdouble_bits
     }
 
-    /// Get long double alignment in bytes based on target architecture
+    /// Get long double alignment in bytes from the target data model.
     fn longdouble_alignment(&self) -> Align {
-        match (self.target_arch, self.target_os) {
-            (Arch::Aarch64, Os::MacOS) => Align::of_bytes(8), // Same as double
-            _ => Align::of_bytes(16), // 16-byte alignment for 80-bit or 128-bit
-        }
+        self.target.data_model().longdouble_align
     }
 
-    /// Get va_list size in bits based on target architecture
-    /// - x86-64: 192 bits (24-byte struct)
-    /// - aarch64 macOS: 64 bits (simple pointer)
-    /// - aarch64 Linux/FreeBSD: 256 bits (32-byte struct)
+    /// Get va_list size in bits from the target data model.
     fn va_list_size_bits(&self) -> u32 {
-        match (self.target_arch, self.target_os) {
-            (Arch::X86_64, _) => 192,
-            (Arch::Aarch64, Os::MacOS) => 64,
-            (Arch::Aarch64, _) => 256, // Linux/FreeBSD
-        }
+        self.target.data_model().va_list_bits
     }
 
     /// Is `va_list` a plain pointer on this target, rather than an aggregate?
-    ///
-    /// Everywhere else it is something whose *address* travels: SysV x86_64
-    /// spells it `__va_list_tag[1]`, an array, and AAPCS64 uses a 32-byte
-    /// record that is passed by reference. Darwin on aarch64 puts every
-    /// variadic argument on the stack and spells `va_list` as `char *`, so
-    /// there is nothing to decay -- the pointer itself is the value, and
-    /// handing a callee its address gives it a pointer to a pointer.
     pub fn va_list_is_pointer(&self) -> bool {
-        matches!(
-            (self.target_arch, self.target_os),
-            (Arch::Aarch64, Os::MacOS)
-        )
+        self.target.data_model().va_list_is_pointer
     }
 
-    /// Get va_list alignment in bytes based on target architecture
+    /// Get va_list alignment in bytes from the target data model.
     fn va_list_alignment(&self) -> Align {
-        Align::of_bytes(8) // All supported platforms use 8-byte alignment for va_list
+        self.target.data_model().va_list_align
     }
 
     /// The type an access to `name` yields, in an object of type `object`.
@@ -4865,7 +4815,7 @@ impl TypeTable {
     /// `ItaniumRecordLayoutBuilder::LayoutBitField` drops an anonymous
     /// bit-field's alignment from the record -- the x86-64 answer.
     pub fn unnamed_bitfields_align_aggregate(&self) -> bool {
-        self.target_arch == Arch::Aarch64 && self.target_os != Os::MacOS
+        self.target.data_model().unnamed_bitfields_align_aggregate
     }
 
     /// Whether a bit-field is laid out packed -- at the next free bit, through
@@ -4970,7 +4920,8 @@ impl TypeTable {
 
 #[cfg(test)]
 mod tests {
-    use super::{Align, ByteSize};
+    use super::{Align, ByteSize, ElemCount};
+    use crate::target::Os;
 
     /// A layout's size and alignment as raw byte counts, for a member list
     /// small enough to have one.
@@ -5559,7 +5510,10 @@ mod tests {
         let mut types = TypeTable::new(&Target::host());
         let int_arr_id = types.intern(Type::array(types.int_id, 10));
         assert_eq!(types.kind(int_arr_id), TypeKind::Array);
-        assert_eq!(types.array_extent(int_arr_id), ArrayExtent::Known(10));
+        assert_eq!(
+            types.array_extent(int_arr_id),
+            ArrayExtent::Known(ElemCount::new(10))
+        );
 
         let base_id = types.base_type(int_arr_id).unwrap();
         assert_eq!(types.kind(base_id), TypeKind::Int);
@@ -5820,9 +5774,15 @@ mod tests {
         assert_ne!(unknown, variable);
         assert_eq!(types.array_extent(unknown), ArrayExtent::Unknown);
         assert_eq!(types.array_extent(variable), ArrayExtent::Variable);
-        assert_eq!(types.array_extent(three), ArrayExtent::Known(3));
+        assert_eq!(
+            types.array_extent(three),
+            ArrayExtent::Known(ElemCount::new(3))
+        );
         assert_eq!(types.array_extent(int_id), ArrayExtent::Unknown);
-        assert_eq!(ArrayExtent::Known(3).known(), Some(3));
+        assert_eq!(
+            ArrayExtent::Known(ElemCount::new(3)).known(),
+            Some(ElemCount::new(3))
+        );
         assert_eq!(ArrayExtent::Variable.known(), None);
         assert_eq!(ArrayExtent::Unknown.known(), None);
 
@@ -6367,7 +6327,10 @@ mod tests {
         assert_eq!(types.kind(ptr_to_arr_id), TypeKind::Pointer);
         let base_id = types.base_type(ptr_to_arr_id).unwrap();
         assert_eq!(types.kind(base_id), TypeKind::Array);
-        assert_eq!(types.array_extent(base_id), ArrayExtent::Known(10));
+        assert_eq!(
+            types.array_extent(base_id),
+            ArrayExtent::Known(ElemCount::new(10))
+        );
     }
 
     #[test]

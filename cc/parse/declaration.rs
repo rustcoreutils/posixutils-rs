@@ -648,7 +648,7 @@ impl Parser<'_> {
                     }
                     let elem = self.types.base_type(current)?;
                     if let Some(capacity) = self.types.array_extent(current).known() {
-                        if *idx >= capacity as i64 {
+                        if *idx >= capacity.to_i64() {
                             diag::error_args(
                                 pos,
                                 "array index in initializer exceeds array bounds ({0} >= {1})",
@@ -704,7 +704,13 @@ impl Parser<'_> {
         let message = match self.types.kind(typ) {
             // An absent or zero size is an array whose bound came from this
             // very initializer, so it cannot overflow.
-            TypeKind::Array if self.types.array_extent(typ).known().is_some_and(|n| n > 0) => {
+            TypeKind::Array
+                if self
+                    .types
+                    .array_extent(typ)
+                    .known()
+                    .is_some_and(|n| n.get() > 0) =>
+            {
                 "excess elements in array initializer"
             }
             TypeKind::Struct
@@ -750,9 +756,9 @@ impl Parser<'_> {
         };
 
         let new_size = match &init.kind {
-            ExprKind::InitList { elements } => {
-                Some(self.array_size_from_elements(elements, elem_type))
-            }
+            ExprKind::InitList { elements } => Some(crate::units::ElemCount::from_usize(
+                self.array_size_from_elements(elements, elem_type),
+            )),
             // A compound literal of array type already has its size, worked
             // out from its own braces. Without this the declared array stayed
             // incomplete and `sizeof` on it failed, although the initializer
@@ -760,7 +766,9 @@ impl Parser<'_> {
             ExprKind::CompoundLiteral { typ: lit_typ, .. } => {
                 self.types.array_extent(*lit_typ).known()
             }
-            _ => self.string_initializer_len(init),
+            _ => self
+                .string_initializer_len(init)
+                .map(crate::units::ElemCount::from_usize),
         };
 
         if let Some(size) = new_size {
@@ -772,7 +780,7 @@ impl Parser<'_> {
             // Update type with actual size from initializer
             // Preserve modifiers (like const, static)
             let modifiers = self.types.modifiers(typ);
-            let mut arr_type = Type::array(elem_type, size);
+            let mut arr_type = Type::array_count(elem_type, size);
             arr_type.modifiers = modifiers;
             self.types.intern(arr_type)
         } else {
@@ -815,10 +823,10 @@ impl Parser<'_> {
     pub(super) fn check_array_bound(
         &self,
         elem: TypeId,
-        count: usize,
+        count: crate::units::ElemCount,
         pos: Position,
     ) -> Result<(), ParseError> {
-        let total = self.types.byte_size(elem).checked_mul(count as u64);
+        let total = self.types.byte_size(elem).checked_mul(count.get());
         let max = self.types.max_object_bytes();
         if total.is_none_or(|total| total > max) {
             return Err(ParseError::new(

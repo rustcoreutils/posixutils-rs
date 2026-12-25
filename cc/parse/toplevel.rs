@@ -519,7 +519,11 @@ impl Parser<'_> {
     /// A prototype that is not a definition may name an incomplete type.
     fn check_parameters_complete(&self, params: &[RawParam], pos: Position) {
         for (i, raw) in params.iter().enumerate() {
-            if self.types.kind(raw.typ) == TypeKind::Void || !self.type_name_is_incomplete(raw.typ)
+            // An unnamed `void` among other parameters was already diagnosed in
+            // `parse_parameter_list`; a named `void` parameter (`void f(void x) {}`)
+            // only warned at prototype parse time and must error here (C17 6.9.1p7).
+            if (self.types.kind(raw.typ) == TypeKind::Void && raw.name.is_none())
+                || !self.type_name_is_incomplete(raw.typ)
             {
                 continue;
             }

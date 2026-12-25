@@ -271,3 +271,37 @@ fn variable_and_unknown_extents_accept_side() {
         compile_expect_ok(name, src);
     }
 }
+
+/// C17 6.2.5p19, 6.7p7, 6.9.1p7: `void` is an incomplete type that cannot be
+/// completed. Defining a `void` object at file or block scope, or defining a
+/// function with a named `void` parameter, must be rejected; `extern void`
+/// declarations and `void f(void)` remain valid.
+#[test]
+fn void_object_definitions_and_named_void_parameters_are_rejected() {
+    for (name, src) in [
+        ("void_file", "void x;\n"),
+        ("void_file_static", "static void x;\n"),
+        ("void_file_const", "const void x;\n"),
+        ("void_block", "void f(void) { void x; }\n"),
+        ("void_block_static", "void f(void) { static void x; }\n"),
+        ("void_extern_init", "extern void x = 0;\n"),
+    ] {
+        compile_expect_error(name, src, "variable or field 'x' declared void");
+    }
+
+    compile_expect_error(
+        "void_named_param_def",
+        "void f(void x) {}\n",
+        "parameter 1 ('x') has incomplete type",
+    );
+
+    for (name, src) in [
+        (
+            "void_extern_ok",
+            "extern void x;\nvoid *p(void) { return &x; }\n",
+        ),
+        ("void_param_list_ok", "void f(void) {}\n"),
+    ] {
+        compile_expect_ok(name, src);
+    }
+}

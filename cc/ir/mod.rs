@@ -254,6 +254,49 @@ impl From<FloatCmp> for Opcode {
 /// A *signaling* NaN operand raises invalid in nearly everything; Annex F
 /// leaves signaling NaNs unspecified (C17 F.2.1), so `Never` means "for any
 /// other operand".
+/// Side-effect classification of an IR instruction.
+///
+/// One predicate shared by `dce::is_root`, `propagate::rewritable`, and
+/// `ifconv::is_speculatable` so deletion, constant-folding, and speculation
+/// cannot drift apart on what an instruction may do.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InsnEffect {
+    /// Computes a value from its operands alone: no memory access, no trap,
+    /// no floating-point exception, no control-flow or ordering effect.
+    Pure,
+    /// No observable side effect on valid inputs, but may trap or exhibit UB
+    /// on invalid inputs (non-observable `Load`, integer division/remainder,
+    /// shifts, bit-scan on zero, frame/return address). May be deleted when
+    /// dead, must not be speculated into a path that would not have run it.
+    MayTrap,
+    /// Floating-point operation that may raise an IEEE exception flag (or
+    /// depend on rounding mode). May be deleted when dead, must not be
+    /// speculated without proving no exception is raised.
+    MayRaiseFp,
+    /// Observable side effect or structural anchor (volatile/segment `Load`,
+    /// `Store`, `Call`, `Asm`, `Fence`, atomics, terminators, `Entry`,
+    /// `LifetimeEnd`, `LandingPad`, `Memset`/`Memcpy`/`Memmove`, `Va*`,
+    /// `Alloca`, `StackSave`/`StackRestore`, `Setjmp`). Never deleted by DCE,
+    /// speculated, or overwritten by a constant fold.
+    Observable,
+}
+
+/// Which structural phase a [`Function`]'s IR is in.
+///
+/// Asserted by SSA-only analyses (`ConstMap`, `AddrMap`) so running them on
+/// pre-SSA (`Memory`) or post-lowering (`Lowered`) IR panics with an ICE
+/// instead of silently miscompiling on multi-def pseudos.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum IrForm {
+    /// Linearized locals in stack memory, before `ssa_convert`.
+    Memory,
+    /// Single-definition SSA form, after `ssa_convert` and before lowering.
+    #[default]
+    Ssa,
+    /// Post-`lower_function` form: phis eliminated into multi-def `Copy`s.
+    Lowered,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FpRaise {
     /// Raises nothing: every integer and memory operation, and the
@@ -2438,6 +2481,47 @@ impl Instruction {
         }
     }
 
+    /// Classify this instruction's side-effect category (`InsnEffect`).
+    ///
+    /// Pass `Some(types)` when a `TypeTable` is available so exact
+    /// floating-point conversions (e.g. `float -> double`) classify as `Pure`;
+    /// passing `None` classifies conversion opcodes conservatively as
+    /// `MayRaiseFp`, which is still sufficient for `dce::is_root` and
+    /// `propagate::rewritable`.
+    pub fn effect(&self, types: Option<&TypeTable>) -> InsnEffect {
+        if self.op.has_side_effects()
+            || (self.op == Opcode::Load && self.access().observable())
+            || self.is_volatile_access()
+        {
+            return InsnEffect::Observable;
+        }
+        match self.op {
+            Opcode::Load
+            | Opcode::DivS
+            | Opcode::DivU
+            | Opcode::ModS
+            | Opcode::ModU
+            | Opcode::Shl
+            | Opcode::Lsr
+            | Opcode::Asr
+            | Opcode::Ctz32
+            | Opcode::Ctz64
+            | Opcode::Clz32
+            | Opcode::Clz64
+            | Opcode::FrameAddress
+            | Opcode::ReturnAddress => return InsnEffect::MayTrap,
+            _ => {}
+        }
+        match self.op.fp_raise() {
+            FpRaise::Never => InsnEffect::Pure,
+            FpRaise::May => InsnEffect::MayRaiseFp,
+            FpRaise::Conversion => match types {
+                Some(t) if !self.may_raise_fp_exception(t) => InsnEffect::Pure,
+                _ => InsnEffect::MayRaiseFp,
+            },
+        }
+    }
+
     /// Does this instruction mention `id` in any operand position at all?
     ///
     /// **The canonical enumeration of every place a `PseudoId` can be written
@@ -3525,6 +3609,8 @@ pub struct Function {
     /// every declared parameter one `Arg` along. Read it through
     /// [`Function::sret_arg`].
     pub sret: Option<PseudoId>,
+    /// Which structural phase this function's IR is currently in.
+    pub form: IrForm,
     /// Block ID -> index in `blocks` vec (O(1) lookup)
     block_idx: HashMap<BasicBlockId, usize>,
     /// Pseudo ID -> index in `pseudos` vec (O(1) lookup)
@@ -3575,6 +3661,7 @@ impl Default for Function {
             implicit_param_copies: Vec::new(),
             ret_is_address: false,
             sret: None,
+            form: IrForm::Ssa,
             block_idx: HashMap::new(),
             pseudo_idx: HashMap::new(),
         }
@@ -5494,6 +5581,41 @@ mod tests {
         assert!(barriers > 0);
         // Bare asm without a "memory" clobber is not a memory barrier.
         assert!(!Instruction::new(Opcode::Asm).is_memory_barrier());
+    }
+
+    #[test]
+    fn insn_effect_agrees_with_side_effects_and_fp_raise() {
+        let types = TypeTable::new(&Target::host());
+        for &op in Opcode::ALL {
+            let insn = Instruction::new(op);
+            let eff = insn.effect(Some(&types));
+            if op.has_side_effects() {
+                assert_eq!(eff, InsnEffect::Observable, "{op:?}");
+            } else {
+                assert_ne!(eff, InsnEffect::Observable, "{op:?}");
+            }
+            if op == Opcode::Load {
+                assert_eq!(eff, InsnEffect::MayTrap);
+                let mut vol = Instruction::new(Opcode::Load);
+                vol.is_volatile = true;
+                assert_eq!(vol.effect(Some(&types)), InsnEffect::Observable);
+                let mut seg = Instruction::new(Opcode::Load);
+                seg.addr_space = AddressSpace::SegFs;
+                assert_eq!(seg.effect(Some(&types)), InsnEffect::Observable);
+            }
+        }
+        assert_eq!(
+            Instruction::new(Opcode::Add).effect(Some(&types)),
+            InsnEffect::Pure
+        );
+        assert_eq!(
+            Instruction::new(Opcode::DivS).effect(Some(&types)),
+            InsnEffect::MayTrap
+        );
+        assert_eq!(
+            Instruction::new(Opcode::FAdd).effect(Some(&types)),
+            InsnEffect::MayRaiseFp
+        );
     }
 
     /// A vector operation computes in registers: it touches no memory, so

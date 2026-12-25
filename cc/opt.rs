@@ -244,13 +244,26 @@ const PASSES: [Pass; 14] = [
 /// function before inlining: the inliner sizes a callee by the code it
 /// emits, so it should see the code that will be emitted -- not branches
 /// SCCP is about to delete or copies `copyprop` is about to forward.
-const BEFORE_INLINING: [fn(&mut Function, &TypeTable) -> bool; 5] = [
-    |f, _| sccp::run_before_inlining(f),
-    instcombine::run,
-    copyprop::run,
-    |f, _| dce::run_before_inlining(f),
-    |f, _| f.simplify_cfg(),
+type PreInlinePass = (&'static str, fn(&mut Function, &TypeTable) -> bool);
+
+const BEFORE_INLINING: [PreInlinePass; 5] = [
+    ("pre-inline sccp", |f, _| sccp::run_before_inlining(f)),
+    ("pre-inline instcombine", instcombine::run),
+    ("pre-inline copyprop", copyprop::run),
+    ("pre-inline dce", |f, _| dce::run_before_inlining(f)),
+    ("pre-inline simplify_cfg", |f, _| f.simplify_cfg()),
 ];
+
+/// Whether to validate IR invariants after every optimization pass that
+/// mutates a function: enabled in debug builds and whenever
+/// `C17_VERIFY_IR_EACH` is set to a non-zero value.
+fn verify_ir_each_pass() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        cfg!(debug_assertions)
+            || std::env::var_os("C17_VERIFY_IR_EACH").is_some_and(|v| !v.is_empty() && v != "0")
+    })
+}
 
 ///
 /// Then a call through a known function's address becomes a direct call,
@@ -258,10 +271,19 @@ const BEFORE_INLINING: [fn(&mut Function, &TypeTable) -> bool; 5] = [
 /// function in `elsewhere`, whose body here is an inline definition and
 /// whose address is the external definition's, which may differ.
 fn simplify_before_inlining(func: &mut Function, types: &TypeTable, elsewhere: &HashSet<String>) {
-    for run in BEFORE_INLINING {
-        run(func, types);
+    let verify = verify_ir_each_pass();
+    for (name, run) in BEFORE_INLINING {
+        if run(func, types) && verify {
+            crate::ir::validate::verify_function(func, crate::ir::validate::Stage::Ssa, name);
+        }
     }
-    devirt::run(func, types, None, elsewhere);
+    if devirt::run(func, types, None, elsewhere) && verify {
+        crate::ir::validate::verify_function(
+            func,
+            crate::ir::validate::Stage::Ssa,
+            "pre-inline devirt",
+        );
+    }
     func.remove_nops();
 }
 
@@ -883,6 +905,7 @@ fn optimize_function(func: &mut Function, ctx: &PassCtx, max_iterations: usize) 
 /// Run `PASSES` over `func` until none changes it, or for `max_iterations`
 /// rounds, recording how it went in `c`.
 fn run_passes(func: &mut Function, ctx: &PassCtx, max_iterations: usize, c: &mut Convergence) {
+    let verify = verify_ir_each_pass();
     for _ in 0..max_iterations {
         c.iterations += 1;
         c.still_changing.clear();
@@ -890,6 +913,14 @@ fn run_passes(func: &mut Function, ctx: &PassCtx, max_iterations: usize, c: &mut
             if run(func, ctx) {
                 c.changes[i] += 1;
                 c.still_changing.push(name);
+                if verify {
+                    let stage = format!("{name} (iteration {})", c.iterations);
+                    crate::ir::validate::verify_function(
+                        func,
+                        crate::ir::validate::Stage::Ssa,
+                        &stage,
+                    );
+                }
             }
         }
         // Every pass skips the `Nop`s the others leave, and they only

@@ -125,7 +125,8 @@
 // the torture harness and a released `c17` all run without debug assertions,
 // which is where it used to live, so it ran in none of them.
 
-use super::{BasicBlock, BasicBlockId, Function, Instruction, Module, Opcode, PseudoId};
+use super::dominate::domtree_build;
+use super::{BasicBlock, BasicBlockId, Function, Instruction, IrForm, Module, Opcode, PseudoId};
 use crate::units::Bits;
 use std::collections::{HashMap, HashSet};
 use std::fmt;
@@ -194,6 +195,14 @@ pub enum Invariant {
     },
     /// I9: a `PhiSource` feeds no phi in a successor of its own block.
     PhiSourceNotToSuccessor { feeds: Option<BasicBlockId> },
+    /// I9: a `Phi` appears after a non-`Phi`/`Entry`/`Nop` instruction in its block.
+    PhiNotAtHead,
+    /// I9: a `PhiSource` names a `(target_block, phi_target)` that does not
+    /// match any `Phi` in `target_block` reading this `PhiSource`'s target.
+    OrphanPhiSource {
+        target_block: BasicBlockId,
+        phi_target: PseudoId,
+    },
     /// I10: an opcode that reads another type with no operand type or
     /// width.
     MissingOperandType,
@@ -208,6 +217,14 @@ pub enum Invariant {
     /// I14: a landing pad, or a call's edge to one, is not as unwinding
     /// needs it.
     LandingPad { what: &'static str },
+    /// I15: a `Call` instruction has mismatched argument metadata or invalid
+    /// direct/indirect callee shape.
+    CallShape { what: String },
+    /// I16: an SSA use in a reachable block is not dominated by its
+    /// defining instruction.
+    UseNotDominatedByDef { pseudo: PseudoId, def: Location },
+    /// Function's `IrForm` disagrees with the validation stage.
+    WrongIrForm { expected: IrForm, actual: IrForm },
 }
 
 impl Invariant {
@@ -223,12 +240,17 @@ impl Invariant {
             Invariant::PhiEdges { .. }
             | Invariant::PhiOperandNotFromPred { .. }
             | Invariant::PhiSourceNotToSuccessor { .. }
+            | Invariant::PhiNotAtHead
+            | Invariant::OrphanPhiSource { .. }
             | Invariant::UnloweredPhi => "I9",
             Invariant::MissingOperandType => "I10",
             Invariant::StrayLifetimeEnd => "I11",
             Invariant::WidthChangeBackwards { .. } => "I12",
             Invariant::PseudoPastAllocator { .. } => "I13",
             Invariant::LandingPad { .. } => "I14",
+            Invariant::CallShape { .. } => "I15",
+            Invariant::UseNotDominatedByDef { .. } => "I16",
+            Invariant::WrongIrForm { .. } => "FORM",
         }
     }
 }
@@ -289,6 +311,16 @@ impl fmt::Display for Invariant {
             Invariant::PhiSourceNotToSuccessor { feeds } => {
                 write!(f, "phisrc feeds {feeds:?}, not a successor")
             }
+            Invariant::PhiNotAtHead => {
+                write!(f, "phi appears after a non-phi instruction in its block")
+            }
+            Invariant::OrphanPhiSource {
+                target_block,
+                phi_target,
+            } => write!(
+                f,
+                "phisrc feeds ({target_block}, {phi_target}), which has no matching phi operand"
+            ),
             Invariant::UnloweredPhi => {
                 write!(f, "phi/phisrc instruction remains after lowering")
             }
@@ -308,6 +340,16 @@ impl fmt::Display for Invariant {
                  the allocator will hand it out again"
             ),
             Invariant::LandingPad { what } => write!(f, "{what}"),
+            Invariant::CallShape { what } => write!(f, "{what}"),
+            Invariant::UseNotDominatedByDef { pseudo, def } => {
+                write!(
+                    f,
+                    "use of {pseudo} is not dominated by its definition at {def}"
+                )
+            }
+            Invariant::WrongIrForm { expected, actual } => {
+                write!(f, "expected IR form {expected:?}, found {actual:?}")
+            }
         }
     }
 }
@@ -358,6 +400,21 @@ pub fn verify(module: &Module, stage: Stage, after: &str) {
     }
 }
 
+/// Check a single `func` at `stage` and stop the compiler on a violation.
+pub fn verify_function(func: &Function, stage: Stage, after: &str) {
+    if let Err(errors) = validate_function_at(func, stage) {
+        let list = errors
+            .iter()
+            .map(|e| e.to_string())
+            .collect::<Vec<_>>()
+            .join("\n  ");
+        panic!(
+            "internal compiler error: invalid IR in `{}` after {after}:\n  {list}",
+            func.name
+        );
+    }
+}
+
 /// Validate every function in a module at `stage`. Returns the full list of
 /// violations (across all functions) when something is wrong.
 pub fn validate_module_at(module: &Module, stage: Stage) -> Result<(), Vec<ValidationError>> {
@@ -405,6 +462,14 @@ pub fn check_pseudo_index(func: &Function, out: &mut Vec<ValidationError>) {
 
 // The walk
 
+/// A `PhiSource` instruction recorded during the walk for reverse-I9 checks.
+struct PhiSourceRecord {
+    at: Location,
+    block: BasicBlockId,
+    target: Option<PseudoId>,
+    dest: Option<(BasicBlockId, PseudoId)>,
+}
+
 /// What the walk carries from one instruction to the next, and from the
 /// instructions to [`Walk::finish`].
 struct Walk<'a> {
@@ -419,6 +484,8 @@ struct Walk<'a> {
     defs: HashMap<PseudoId, Vec<Location>>,
     /// I9: every phi, whose operands are checked against `defs` at the end.
     phis: Vec<(Location, &'a Instruction)>,
+    /// I9 reverse: every `PhiSource` with its location, block, target, and dest.
+    phi_sources: Vec<PhiSourceRecord>,
     /// I8: the parents each block should have, by its predecessors' children.
     expected_parents: HashMap<BasicBlockId, HashSet<BasicBlockId>>,
     /// I13: the highest pseudo id the instructions name.
@@ -439,10 +506,23 @@ struct BlockState {
     named: HashSet<BasicBlockId>,
     /// Where the first terminator is, for I8.
     first_terminator: Option<usize>,
+    /// Whether any non-`Phi`/`Entry`/`Nop` instruction has been seen in this block (I9).
+    seen_non_phi: bool,
 }
 
 impl<'a> Walk<'a> {
     fn new(func: &'a Function, stage: Stage) -> Self {
+        let mut out = Vec::new();
+        if stage == Stage::Ssa && func.form != IrForm::Ssa {
+            out.push(ValidationError {
+                function: func.name.clone(),
+                at: Location::Function,
+                kind: Invariant::WrongIrForm {
+                    expected: IrForm::Ssa,
+                    actual: func.form,
+                },
+            });
+        }
         Walk {
             func,
             stage,
@@ -450,6 +530,7 @@ impl<'a> Walk<'a> {
             seen: HashSet::new(),
             defs: HashMap::new(),
             phis: Vec::new(),
+            phi_sources: Vec::new(),
             expected_parents: HashMap::new(),
             max_pseudo: None,
             pads: func
@@ -458,7 +539,7 @@ impl<'a> Walk<'a> {
                 .filter(|b| b.insns.first().is_some_and(|i| i.op == Opcode::LandingPad))
                 .map(|b| b.id)
                 .collect(),
-            out: Vec::new(),
+            out,
         }
     }
 
@@ -504,6 +585,7 @@ impl<'a> Walk<'a> {
             children: bb.children.iter().copied().collect(),
             named: HashSet::new(),
             first_terminator: None,
+            seen_non_phi: false,
         };
         for (index, insn) in bb.insns.iter().enumerate() {
             self.check_insn(&mut state, index, insn);
@@ -615,6 +697,54 @@ impl<'a> Walk<'a> {
         {
             self.report(at, Invariant::StrayLifetimeEnd);
         }
+
+        // I15: call shape (arg_types, abi_info.params, direct vs indirect callee).
+        if insn.op == Opcode::Call {
+            let extra = insn.extra();
+            if extra.arg_types.len() != insn.src.len() {
+                self.report(
+                    at,
+                    Invariant::CallShape {
+                        what: format!(
+                            "call has {} args but {} arg_types",
+                            insn.src.len(),
+                            extra.arg_types.len()
+                        ),
+                    },
+                );
+            }
+            if let Some(ref abi) = extra.abi_info {
+                if abi.params.len() != insn.src.len() {
+                    self.report(
+                        at,
+                        Invariant::CallShape {
+                            what: format!(
+                                "call has {} args but abi_info has {} params",
+                                insn.src.len(),
+                                abi.params.len()
+                            ),
+                        },
+                    );
+                }
+            }
+            let has_indirect = extra.indirect_target.is_some();
+            let has_direct_name = extra
+                .func_name
+                .as_deref()
+                .is_some_and(|n| !n.is_empty() && n != "<indirect>");
+            if has_indirect == has_direct_name {
+                self.report(
+                    at,
+                    Invariant::CallShape {
+                        what: if has_indirect {
+                            "call has both indirect_target and direct func_name".into()
+                        } else {
+                            "call has neither direct func_name nor indirect_target".into()
+                        },
+                    },
+                );
+            }
+        }
     }
 
     /// I14 -- `LandingPad` only first in its block, a landing pad named only
@@ -665,9 +795,12 @@ impl<'a> Walk<'a> {
     /// a phi operand naming a block that is not a predecessor is a copy into
     /// nowhere, and a predecessor with no operand leaves the phi undefined
     /// along that edge.
-    fn check_phi_edges(&mut self, state: &BlockState, at: Location, insn: &'a Instruction) {
+    fn check_phi_edges(&mut self, state: &mut BlockState, at: Location, insn: &'a Instruction) {
         match insn.op {
             Opcode::Phi => {
+                if state.seen_non_phi {
+                    self.report(at, Invariant::PhiNotAtHead);
+                }
                 let along: Vec<BasicBlockId> = insn.phi_list.iter().map(|(p, _)| *p).collect();
                 let set: HashSet<BasicBlockId> = along.iter().copied().collect();
                 if set.len() != along.len() || set != state.parents {
@@ -682,12 +815,23 @@ impl<'a> Walk<'a> {
                 self.phis.push((at, insn));
             }
             Opcode::PhiSource => {
-                let feeds = insn.phi_source_dest().map(|(bb, _)| bb);
+                state.seen_non_phi = true;
+                let dest = insn.phi_source_dest();
+                let feeds = dest.map(|(bb, _)| bb);
                 if !feeds.is_some_and(|f| state.children.contains(&f)) {
                     self.report(at, Invariant::PhiSourceNotToSuccessor { feeds });
                 }
+                self.phi_sources.push(PhiSourceRecord {
+                    at,
+                    block: state.id,
+                    target: insn.target,
+                    dest,
+                });
             }
-            _ => {}
+            Opcode::Entry | Opcode::Nop => {}
+            _ => {
+                state.seen_non_phi = true;
+            }
         }
     }
 
@@ -803,9 +947,21 @@ impl<'a> Walk<'a> {
 
         // I9: the operand along the edge from B is a `PhiSource` in B, the
         // pairing phi elimination and if-conversion both read the edge's
-        // value through.
+        // value through. Also record each `(phi_block, phi_target, pred, operand)`
+        // so reverse-I9 can verify no orphan `PhiSource` points at a missing phi.
+        let mut phi_operands: HashSet<(BasicBlockId, PseudoId, BasicBlockId, PseudoId)> =
+            HashSet::new();
         for (at, phi) in std::mem::take(&mut self.phis) {
+            let Location::Insn {
+                block: phi_block, ..
+            } = at
+            else {
+                continue;
+            };
             for &(pred, operand) in &phi.phi_list {
+                if let Some(phi_target) = phi.target {
+                    phi_operands.insert((phi_block, phi_target, pred, operand));
+                }
                 let from_pred = self.defs.get(&operand).is_some_and(|sites| {
                     sites.iter().any(|s| {
                         matches!(s, Location::Insn { block, opcode: Opcode::PhiSource, .. }
@@ -814,6 +970,76 @@ impl<'a> Walk<'a> {
                 });
                 if !from_pred {
                     self.report(at, Invariant::PhiOperandNotFromPred { pred, operand });
+                }
+            }
+        }
+        // Reverse-I9: every `PhiSource` must match an existing `Phi` operand
+        // in its target block.
+        for rec in std::mem::take(&mut self.phi_sources) {
+            if let (Some(ps_target), Some((target_block, phi_target))) = (rec.target, rec.dest) {
+                if !phi_operands.contains(&(target_block, phi_target, rec.block, ps_target)) {
+                    self.report(
+                        rec.at,
+                        Invariant::OrphanPhiSource {
+                            target_block,
+                            phi_target,
+                        },
+                    );
+                }
+            }
+        }
+
+        // I16: in SSA form, every use in a reachable block of an instruction-
+        // defined pseudo must be dominated by its definition (when the CFG has
+        // no `addr_taken` bypass edges).
+        if self.stage == Stage::Ssa
+            && !self.func.blocks.is_empty()
+            && !self.func.blocks.iter().any(|b| b.addr_taken)
+        {
+            let dom = domtree_build(self.func);
+            for bb in &self.func.blocks {
+                if bb.id != self.func.entry && dom.idom(bb.id).is_none() {
+                    continue;
+                }
+                for (index, insn) in bb.insns.iter().enumerate() {
+                    if matches!(insn.op, Opcode::Phi | Opcode::Nop) {
+                        continue;
+                    }
+                    for u in insn.uses() {
+                        let Some(def_sites) = self.defs.get(&u) else {
+                            continue;
+                        };
+                        if def_sites.len() != 1 {
+                            continue;
+                        }
+                        let def_loc = def_sites[0];
+                        let Location::Insn {
+                            block: def_bb,
+                            index: def_idx,
+                            ..
+                        } = def_loc
+                        else {
+                            continue;
+                        };
+                        let dominated = if def_bb == bb.id {
+                            def_idx < index
+                        } else {
+                            dom.dominates(def_bb, bb.id)
+                        };
+                        if !dominated {
+                            self.report(
+                                Location::Insn {
+                                    block: bb.id,
+                                    index,
+                                    opcode: insn.op,
+                                },
+                                Invariant::UseNotDominatedByDef {
+                                    pseudo: u,
+                                    def: def_loc,
+                                },
+                            );
+                        }
+                    }
                 }
             }
         }
@@ -1590,5 +1816,79 @@ mod tests {
             landing_pad_case(false, true, false),
             what("a call with a landing pad is not last before the terminator")
         );
+    }
+
+    #[test]
+    fn i9_flags_phi_not_at_head_and_orphan_phisource() {
+        let types = TypeTable::new(&Target::host());
+        let mut f = fresh_func("phi_order");
+        f.add_pseudo(Pseudo::val(PseudoId(1), 1));
+        f.add_pseudo(Pseudo::reg(PseudoId(2), 2));
+        f.add_pseudo(Pseudo::reg(PseudoId(3), 3));
+        f.add_pseudo(Pseudo::reg(PseudoId(4), 4));
+
+        // b0 -> b1; b0 has an orphan PhiSource pointing to a non-existent phi %9 in b1
+        let mut ps = Instruction::phi_source(PseudoId(2), PseudoId(1), types.int_id, Bits::new(32));
+        ps.phi_list = vec![(BasicBlockId(1), PseudoId(9))];
+        push(&mut f, ps);
+        terminate(&mut f, Instruction::br(BasicBlockId(1)));
+        f.blocks[0].children = vec![BasicBlockId(1)];
+
+        let mut b1 = BasicBlock::new(BasicBlockId(1));
+        b1.parents = vec![BasicBlockId(0)];
+        // Put a Copy BEFORE the Phi in b1!
+        b1.add_insn(copy_insn(4, 1));
+        let mut phi = Instruction::phi(PseudoId(3), types.int_id, Bits::new(32));
+        phi.phi_list = vec![(BasicBlockId(0), PseudoId(2))];
+        b1.add_insn(phi);
+        b1.add_insn(Instruction::ret(Some(PseudoId(3))));
+        f.add_block(b1);
+
+        let errs = validate_function(&f).unwrap_err();
+        assert!(errs.iter().any(|e| e.kind == Invariant::PhiNotAtHead));
+        assert!(errs.iter().any(|e| matches!(
+            e.kind,
+            Invariant::OrphanPhiSource {
+                target_block: BasicBlockId(1),
+                phi_target: PseudoId(9)
+            }
+        )));
+    }
+
+    #[test]
+    fn i15_flags_malformed_call_shape() {
+        let mut f = fresh_func("bad_call");
+        f.add_pseudo(Pseudo::val(PseudoId(1), 1));
+        // Call with 1 arg in src but 0 arg_types and no callee name.
+        let mut call = Instruction::new(Opcode::Call);
+        call.src = vec![PseudoId(1)];
+        push(&mut f, call);
+
+        let errs = validate_function(&f).unwrap_err();
+        let shapes: Vec<_> = errs
+            .iter()
+            .filter(|e| matches!(e.kind, Invariant::CallShape { .. }))
+            .collect();
+        assert_eq!(shapes.len(), 2);
+    }
+
+    #[test]
+    fn i16_flags_use_not_dominated_by_def() {
+        let mut f = fresh_func("bad_dom");
+        f.add_pseudo(Pseudo::val(PseudoId(1), 1));
+        f.add_pseudo(Pseudo::reg(PseudoId(2), 2));
+        f.add_pseudo(Pseudo::reg(PseudoId(3), 3));
+        // Use %2 BEFORE defining %2 in the same block.
+        push(&mut f, copy_insn(3, 2));
+        push(&mut f, copy_insn(2, 1));
+
+        let errs = validate_function(&f).unwrap_err();
+        assert!(errs.iter().any(|e| matches!(
+            e.kind,
+            Invariant::UseNotDominatedByDef {
+                pseudo: PseudoId(2),
+                ..
+            }
+        )));
     }
 }

@@ -22,7 +22,7 @@
 // into a constant, float or integer.
 //
 
-use super::{BasicBlockId, ConstValue, Function, Instruction, Opcode, PseudoId, Site};
+use super::{BasicBlockId, ConstValue, Function, InsnEffect, Instruction, Opcode, PseudoId, Site};
 use crate::units::Bits;
 use std::collections::HashMap;
 
@@ -69,30 +69,72 @@ pub(crate) fn fold_target_to_const(
     };
     // The copy has the instruction's own result type and width, and reads
     // no operand of another type.
-    let insn = &mut func.blocks[b].insns[i];
-    insn.op = Opcode::Copy;
-    insn.src = vec![c];
-    insn.src_typ = None;
-    insn.src_size = Bits::new(0);
-    // A folded phi keeps no incoming values; clearing the list is what
-    // makes the now-unread `PhiSource` instructions dead, for the `dce`
-    // run that follows to collect.
-    insn.phi_list.clear();
+    let was_phi = func.blocks[b].insns[i].op == Opcode::Phi;
+    let folded_phis = {
+        let insn = &mut func.blocks[b].insns[i];
+        let phis = if was_phi {
+            std::mem::take(&mut insn.phi_list)
+        } else {
+            insn.phi_list.clear();
+            Vec::new()
+        };
+        insn.op = Opcode::Copy;
+        insn.src = vec![c];
+        insn.src_typ = None;
+        insn.src_size = Bits::new(0);
+        phis
+    };
+    if was_phi {
+        sink_past_phis(&mut func.blocks[b].insns, i);
+    }
+    kill_phi_sources(func, &folded_phis);
     true
 }
 
+/// Move a folded `Phi` (now a `Copy`/`SetVal`) past any remaining leading
+/// `Phi` instructions in the block so all `Phi`s stay strictly at block head.
+fn sink_past_phis(insns: &mut [Instruction], idx: usize) {
+    let mut last_phi = idx;
+    for (j, insn) in insns.iter().enumerate().skip(idx + 1) {
+        match insn.op {
+            Opcode::Phi => last_phi = j,
+            Opcode::Nop | Opcode::Entry => {}
+            _ => break,
+        }
+    }
+    if last_phi > idx {
+        insns[idx..=last_phi].rotate_left(1);
+    }
+}
+
+/// Kill the predecessor `PhiSource` instructions that fed a folded `Phi`, so
+/// no orphan `PhiSource` remains pointing at a non-`Phi` instruction between
+/// passes.
+fn kill_phi_sources(func: &mut Function, folded_phis: &[(BasicBlockId, PseudoId)]) {
+    for &(pred_bb, phisrc_target) in folded_phis {
+        if let Some(pred) = func.get_block_mut(pred_bb) {
+            for insn in &mut pred.insns {
+                if insn.op == Opcode::PhiSource && insn.target == Some(phisrc_target) {
+                    insn.kill();
+                    break;
+                }
+            }
+        }
+    }
+}
+
 /// Whether the instruction is one a fold may rewrite at all: it defines a
-/// value, and is not one whose opcode something else looks for.
+/// value, has no observable side effect (so calls, atomics, and volatile/
+/// segment loads are never silently discarded), and is not a structural
+/// instruction (`PhiSource`, `SetVal`, `Nop`).
 fn rewritable(insn: &Instruction) -> bool {
     // A `PhiSource` is how `lower::eliminate_phi_nodes` finds a phi's
     // incoming value: it scans for the opcode, not for `Phi.phi_list`.
     // Rewriting one silently deletes that incoming value. Propagate
     // *through* it, never over it. A `SetVal` is already a constant.
     insn.target.is_some()
-        && !matches!(
-            insn.op,
-            Opcode::PhiSource | Opcode::SetVal | Opcode::Nop | Opcode::Entry
-        )
+        && insn.effect(None) != InsnEffect::Observable
+        && !matches!(insn.op, Opcode::PhiSource | Opcode::SetVal | Opcode::Nop)
 }
 
 /// Make the target of the instruction at `site` the constant `value` itself,
@@ -120,9 +162,19 @@ pub(crate) fn fold_target_to_setval(func: &mut Function, (b, i): Site, value: Co
     if !func.make_const(target, value) {
         return false;
     }
+    let was_phi = func.blocks[b].insns[i].op == Opcode::Phi;
+    let folded_phis = if was_phi {
+        std::mem::take(&mut func.blocks[b].insns[i].phi_list)
+    } else {
+        Vec::new()
+    };
     let mut set = Instruction::set_val(target, typ, size);
     set.pos = pos;
     func.blocks[b].insns[i] = set;
+    if was_phi {
+        sink_past_phis(&mut func.blocks[b].insns, i);
+    }
+    kill_phi_sources(func, &folded_phis);
     true
 }
 
@@ -362,6 +414,37 @@ mod tests {
             "an argument is not a plain temporary"
         );
         assert_eq!(g.blocks[0].insns[1].op, Opcode::Add);
+    }
+
+    /// Observable instructions (`Call`, volatile `Load`, atomics) are never
+    /// overwritten by constant folding, even if a caller claims a known value.
+    #[test]
+    fn fold_refuses_observable_instructions() {
+        let types = TypeTable::new(&Target::host());
+        let mut f = diamond();
+        let mut minted = HashMap::new();
+
+        // Replace blocks[0].insns[1] with a Call defining %2.
+        f.blocks[0].insns[1] = Instruction::call(
+            Some(PseudoId(2)),
+            "side_effect",
+            vec![],
+            vec![],
+            types.int_id,
+            Bits::new(32),
+        );
+        assert!(!fold_target_to_const(&mut f, (0, 1), 0, &mut minted));
+        assert!(!fold_target_to_setval(&mut f, (0, 1), ConstValue::Int(0)));
+        assert_eq!(f.blocks[0].insns[1].op, Opcode::Call);
+
+        // Replace with a volatile Load defining %2.
+        let mut vol_load =
+            Instruction::load(PseudoId(2), PseudoId(0), 0, types.int_id, Bits::new(32));
+        vol_load.is_volatile = true;
+        f.blocks[0].insns[1] = vol_load;
+        assert!(!fold_target_to_const(&mut f, (0, 1), 0, &mut minted));
+        assert!(!fold_target_to_setval(&mut f, (0, 1), ConstValue::Int(0)));
+        assert_eq!(f.blocks[0].insns[1].op, Opcode::Load);
     }
 
     /// Folding a branch drops the edge it can no longer take. The arm it

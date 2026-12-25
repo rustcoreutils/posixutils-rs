@@ -21,7 +21,7 @@
 // reordering must consult `is_memory_barrier()` before crossing.
 //
 
-use super::{BasicBlockId, Function, Instruction, Opcode, PseudoId};
+use super::{BasicBlockId, Function, InsnEffect, Instruction, Opcode, PseudoId};
 use std::collections::{HashMap, HashSet, VecDeque};
 
 const DEFAULT_LIVE_CAPACITY: usize = 64;
@@ -59,20 +59,12 @@ pub fn run_before_inlining(func: &mut Function) -> bool {
 
 // Dead Code Elimination
 
-/// Check if an instruction is a "root" (has side effects, cannot be deleted).
+/// Check if an instruction is a "root" (observable side effect, cannot be deleted).
 ///
-/// Most of the answer is the opcode's, but not all of it: a `Load` is
-/// deletable because reading an ordinary object has no effect, while reading a
-/// `volatile` one is observable behaviour (C17 5.1.2.3p6) and must still
-/// happen. That distinction is per *access*, not per opcode -- `*p` for a
-/// `volatile int *p` is volatile and `*q` for an `int *q` is not -- so it is
-/// asked of the instruction. Before this, `volatile int g; void f(void) { g; }`
-/// emitted the load at `-O0` and nothing at all from `-O1` up.
-///
-/// `Store` is a root by its opcode alone and stays that way: its correctness
-/// must not come to depend on the marker.
+/// Derived directly from [`Instruction::effect`] so DCE, constant-folding, and
+/// speculation share one side-effect classification.
 fn is_root(insn: &Instruction) -> bool {
-    insn.op.has_side_effects() || insn.is_volatile_access()
+    insn.effect(None) == InsnEffect::Observable
 }
 
 /// Build a map from each pseudo to the instructions that define it.

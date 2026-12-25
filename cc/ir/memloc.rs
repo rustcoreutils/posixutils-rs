@@ -131,6 +131,13 @@ impl AddrMap {
         for out in func.asm_defined_pseudos() {
             defs.remove(&out);
         }
+        assert_eq!(
+            func.form,
+            super::IrForm::Ssa,
+            "internal compiler error: AddrMap requires SSA form (got {:?} in `{}`)",
+            func.form,
+            func.name
+        );
         AddrMap {
             defs,
             consts: ConstMap::new(func),

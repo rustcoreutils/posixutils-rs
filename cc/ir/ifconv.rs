@@ -34,51 +34,29 @@
 //
 
 use super::facts::{CmpFacts, ConstMap};
-use super::{BasicBlockId, Function, Instruction, NanCompare, Opcode, PseudoId};
+use super::{BasicBlockId, Function, InsnEffect, Instruction, NanCompare, Opcode, PseudoId};
 use crate::arch::mapping::has_quiet_relational;
 use crate::types::TypeTable;
 use std::collections::{HashSet, VecDeque};
 
 /// Whether `insn` may be executed on a path that would not have run it.
 ///
-/// An allowlist, not a denylist: an opcode is speculatable when someone has
-/// established that it cannot trap, cannot touch memory and cannot be
-/// observed. Anything unlisted is assumed unsafe, so a new opcode is
-/// conservative by default rather than silently hoisted.
-///
-/// Division and remainder are deliberately absent -- they trap on a zero
-/// divisor -- and so are the shifts, whose behaviour past the operand width is
-/// undefined. Neither is needed for the shape this pass exists for.
-///
-/// A float comparison is listed where it raises nothing
-/// ([`Instruction::may_raise_fp_exception`], the one rule every pass that
-/// speculates asks): a *quiet* one raises nothing for a quiet NaN, so
-/// evaluating one on a path that would not have cannot set a flag the
-/// program could observe. A signaling one -- C's `<` -- raises invalid for a
-/// NaN and is not; see [`Speculation::relaxes`] for when it may go anyway.
-/// Float arithmetic and conversions are not listed at all: most can raise
-/// (an overflow, an inexact result, invalid), and the exact ones are not
-/// needed for the shape this pass exists for.
+/// Derived from [`Instruction::effect`] so speculation shares one side-effect
+/// classification with DCE and constant folding: only `InsnEffect::Pure`
+/// instructions (no memory access, no trap, no FP exception) may be hoisted,
+/// excluding structural SSA instructions, deferred placeholders, and `TlsAddr`
+/// (which may lower to a `__tls_get_addr` call under PIC).
 fn is_speculatable(insn: &Instruction, types: &TypeTable) -> bool {
-    matches!(
-        insn.op,
-        Opcode::Nop
-            | Opcode::Copy
-            | Opcode::SetVal
-            | Opcode::Add
-            | Opcode::Sub
-            | Opcode::Mul
-            | Opcode::And
-            | Opcode::Or
-            | Opcode::Xor
-            | Opcode::Neg
-            | Opcode::Not
-            | Opcode::Trunc
-            | Opcode::Zext
-            | Opcode::Sext
-            | Opcode::Select
-    ) || insn.op.is_int_comparison()
-        || (insn.op.is_float_comparison() && !insn.may_raise_fp_exception(types))
+    insn.effect(Some(types)) == InsnEffect::Pure
+        && !matches!(
+            insn.op,
+            Opcode::Phi
+                | Opcode::PhiSource
+                | Opcode::ConstantP
+                | Opcode::ObjectSize(_)
+                | Opcode::VaArgPackLen
+                | Opcode::TlsAddr
+        )
 }
 
 /// What is known while diamonds are collapsed: enough to tell when a

@@ -360,11 +360,13 @@ pub(crate) const fn signed_min_at(size: u32) -> i128 {
 ///   representable. The remainder form traps with it, because on x86-64 it is
 ///   the same instruction, computing the same quotient.
 ///
-/// c17 does not assume this undefined behaviour away. Folding either one turns
-/// a program that faults at `-O0` into one that prints an answer at `-O2`, and
-/// the two disagreeing about the same source is worse than either answer.
-/// gcc and clang both fold these, treating the undefined behaviour as licence;
-/// this is a deliberate divergence from both rather than a bug-for-bug match.
+/// Live trapping divisions are not folded to invented results (though an
+/// *unused* division is still `InsnEffect::MayTrap`, not `Observable`, and
+/// may be removed by DCE). Folding a live trap turns a program that faults at
+/// `-O0` into one that prints an answer at `-O2`, and the two disagreeing
+/// about the same source is worse than either answer. gcc and clang both fold
+/// these, treating the undefined behaviour as licence; this is a deliberate
+/// divergence from both rather than a bug-for-bug match.
 ///
 /// The operands are raw: the narrowing this needs is applied here, and
 /// narrowing is idempotent, so a caller that has already read them at their own

@@ -339,6 +339,7 @@ pub fn lower_function(func: &mut Function) {
     resolve_placeholders(func);
     func.split_critical_edges();
     eliminate_phi_nodes(func);
+    func.form = super::IrForm::Lowered;
 }
 
 /// Answer every `ConstantP` and `ObjectSize` this far down the pipeline as

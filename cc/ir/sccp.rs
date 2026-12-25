@@ -434,11 +434,14 @@ mod tests {
     }
 
     /// `lower::eliminate_phi_nodes` finds a phi's incoming value by scanning
-    /// for the opcode, so rewriting one deletes that value silently.
+    /// for the opcode, so rewriting a live `PhiSource` (whose own value is
+    /// constant `5` while the phi itself does not fold) would delete that
+    /// incoming value silently.
     #[test]
     fn sccp_never_rewrites_a_phisource() {
-        let mut func = diamond(Pseudo::val(PseudoId(1), 1), 5, 5);
+        let mut func = diamond(Pseudo::arg(PseudoId(1), 0), 5, 9);
         run(&mut func);
+        assert_eq!(func.blocks[3].insns[0].op, Opcode::Phi);
         assert_eq!(func.blocks[1].insns[0].op, Opcode::PhiSource);
     }
 

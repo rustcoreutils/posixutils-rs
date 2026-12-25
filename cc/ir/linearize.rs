@@ -2127,6 +2127,7 @@ impl<'a> Linearizer<'a> {
         self.current_calling_conv = func.calling_conv;
 
         let mut ir_func = Function::new(name, func.return_type);
+        ir_func.form = super::IrForm::Memory;
         ir_func.declared = Some(self.function_decl(func));
         ir_func.conv = func.calling_conv;
         ir_func.isa = version

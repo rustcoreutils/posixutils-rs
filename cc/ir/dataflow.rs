@@ -393,7 +393,9 @@ pub(crate) trait SparseAnalysis {
             if !self.core().is_executable(block_id) {
                 continue;
             }
-            for i in 0..func.blocks[b].insns.len() {
+            // Walk backwards so sinking a folded `Phi` past remaining leading
+            // `Phi`s never shifts an unvisited instruction past `i`.
+            for i in (0..func.blocks[b].insns.len()).rev() {
                 let Some(target) = func.blocks[b].insns[i].target else {
                     continue;
                 };
@@ -406,6 +408,7 @@ pub(crate) trait SparseAnalysis {
             }
         }
 
+        let has_addr_taken = func.blocks.iter().any(|bb| bb.addr_taken);
         for b in 0..func.blocks.len() {
             let block_id = func.blocks[b].id;
             if !self.core().is_executable(block_id) {
@@ -417,8 +420,14 @@ pub(crate) trait SparseAnalysis {
             if !matches!(insn.op, Opcode::Cbr | Opcode::Switch) {
                 continue;
             }
-            if let Taken::One(t) = taken(self, insn, block_id) {
-                changed |= propagate::retarget_terminator(func, b, t);
+            match taken(self, insn, block_id) {
+                Taken::Pending if !has_addr_taken => panic!(
+                    "internal compiler error: executable block {} in `{}` ended sparse solve with Pending branch selector",
+                    block_id, func.name
+                ),
+                Taken::Pending => {}
+                Taken::One(t) => changed |= propagate::retarget_terminator(func, b, t),
+                Taken::Any => {}
             }
         }
         changed

@@ -552,11 +552,11 @@ impl Range {
     }
 
     /// Unsigned division. A divisor range containing zero answers `Full`:
-    /// c17 does not assume undefined behaviour away, and
+    /// live trapping divisions are not folded to invented results (see
     /// `constfold::divmod_may_trap` -- the one statement of which operand
-    /// pairs trap -- refuses a zero divisor rather than inventing a result.
-    /// Disagreeing here would make `-O2` and `-O0` differ on a program that
-    /// really does divide by zero.
+    /// pairs trap -- though unused divisions remain eligible for DCE).
+    /// Folding a live zero divisor would make `-O2` invent a value where `-O0`
+    /// traps.
     ///
     /// `contains(0)` is that predicate asked of a set rather than a value:
     /// "may any divisor in this range trap?". For the unsigned forms that is

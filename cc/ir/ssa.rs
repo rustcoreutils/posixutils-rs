@@ -669,6 +669,7 @@ fn convert(func: &mut Function, types: &TypeTable, keep_user_locals: bool) -> Ph
     // its value at the setjmp instead. In memory, every call is a barrier
     // that the store precedes and the receiver's load follows.
     if func.blocks.is_empty() || func.receives_nonlocal_goto() {
+        func.form = super::IrForm::Ssa;
         return Phis::new();
     }
 
@@ -733,6 +734,7 @@ fn convert(func: &mut Function, types: &TypeTable, keep_user_locals: bool) -> Ph
     let dead_stores = std::mem::take(&mut converter.dead_stores);
     remove_dead_stores(converter.func, &dead_stores);
 
+    converter.func.form = super::IrForm::Ssa;
     converter.phis
 }
 

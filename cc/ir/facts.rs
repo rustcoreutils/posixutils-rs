@@ -69,6 +69,13 @@ pub(crate) struct ConstMap {
 
 impl ConstMap {
     pub(crate) fn new(func: &Function) -> Self {
+        assert_eq!(
+            func.form,
+            super::IrForm::Ssa,
+            "internal compiler error: ConstMap requires SSA form (got {:?} in `{}`)",
+            func.form,
+            func.name
+        );
         let mut vals = HashMap::new();
         let mut fvals = HashMap::new();
         for p in &func.pseudos {

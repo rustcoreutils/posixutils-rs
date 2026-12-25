@@ -38,76 +38,16 @@ fn clear_newline(mut token: Token) -> Token {
     token
 }
 
-/// Hide, on every token an expansion produced, each name the invocation was
-/// already hiding plus the macro's own (C17 6.10.3.4p2).
-///
-/// Two things about this are load-bearing.
-///
-/// It is applied to the *final* list, after pasting. `paste_tokens` re-lexes
-/// its operands and returns fresh tokens with no hide set at all, which is
-/// right -- a pasted token is a new token and is eligible for expansion -- but
-/// it means a macro name that `##` synthesises would otherwise escape with
-/// nothing hiding it. `#define X A##B` with `#define AB X` then never
-/// terminates.
-///
-/// Argument-derived tokens are included, never exempt. `#define f(x) x(x)`
-/// with `f(f)` substitutes `f` into a body that immediately calls it; if the
-/// substituted `f` kept only its own hide set, each round would produce
-/// another unhidden `f` and the expansion would not terminate either.
-///
-/// The whole set rides on each identifier token, not just names matching that
-/// token's own spelling. Recording only self-names looks equivalent -- a hide
-/// set is read in exactly one place, when that token is the identifier about
-/// to be expanded -- but it breaks the moment a chain runs through a *different*
-/// name. `#define __inline inline` with `#define inline __inline`, which is
-/// expat's portability shim, expands `__inline` to an `inline` that hides
-/// nothing, which expands back to an unhidden `__inline`, forever. The set has
-/// to reach the token that will carry it into the next expansion.
-///
-/// Only the tokens whose set can ever be read carry one: identifiers, which
-/// may be the next thing expanded, and closing parentheses, which decide half
-/// of a function-like invocation's hide set.
-fn hide_in_expansion(
-    tokens: &mut [Token],
-    macro_name: &str,
-    invoker_hide: Option<&std::collections::HashSet<String>>,
-) {
-    for tok in tokens.iter_mut() {
-        // Identifiers, because a hide set is read when the token is the one
-        // about to be expanded -- and closing parentheses, because a
-        // function-like invocation's result hides what *both* ends of the call
-        // were hiding, so `)` is the one punctuator whose set is ever read.
-        // Everything else would be bytes nothing can look at.
-        let readable = matches!(tok.value, TokenValue::Ident(_))
-            || matches!(&tok.value, TokenValue::Special(c) if *c == b')' as u32);
-        if !readable {
-            continue;
-        }
-        if let Some(hide) = invoker_hide {
-            for name in hide {
-                tok.mark_no_expand(name);
-            }
-        }
-        tok.mark_no_expand(macro_name);
-    }
-}
-
-/// A function-like macro's arguments, the commas that separated them, and
-/// what its closing `)` was hiding.
+/// A function-like macro's arguments and the commas that separated them.
 ///
 /// The commas are kept because `__VA_ARGS__` is the variadic arguments *with*
 /// their separators (C17 6.10.3.1p2), spelled as written: `#__VA_ARGS__` of
 /// `a , b` is `"a , b"`, and a comma rebuilt without its spacing gave
 /// `"a, b"`.
-///
-/// The hide set decides half of the invocation's own (C17 6.10.3.4), so it
-/// has to travel with the arguments rather than be recovered afterwards -- by
-/// then the `)` has been consumed.
 pub(super) struct MacroCall {
     pub(super) args: Vec<Vec<Token>>,
     /// `commas[j]` separated `args[j]` from `args[j + 1]`.
     pub(super) commas: Vec<Token>,
-    pub(super) close_hide: Option<HashSet<String>>,
 }
 
 /// One operand of the replacement list, as [`Preprocessor::paste_operand`]
@@ -802,7 +742,6 @@ impl<'a> Preprocessor<'a> {
         idents: &mut IdentTable,
     ) -> Option<Vec<Token>> {
         let pos = &invoker.pos;
-        let invoker_hide = invoker.no_expand.as_ref();
 
         let mac = self.macros.get(name)?.clone();
 
@@ -821,20 +760,17 @@ impl<'a> Preprocessor<'a> {
                                                        // Returns None having pushed the '(' and everything
                                                        // after it back, so the macro name is emitted plain.
                         let call = self.collect_macro_args(iter, idents, pos, name, &open_paren)?;
-                        // C17 6.10.3.4 by way of Prosser: a function-like
-                        // invocation hides what *both* ends of the call were
-                        // hiding, not what the name alone was. Propagating the
-                        // name's set whole over-hid, because the `)` usually
-                        // comes from the file with nothing hidden at all:
-                        // `#define f(a) a*g` with `#define g(a) f(a)` made
-                        // `f(2)(9)` stop at `2*f(9)` instead of `2*9*g`.
-                        let hide = Self::intersect_hide(invoker_hide, call.close_hide.as_ref());
+                        // By the time `collect_macro_args` returns, any
+                        // enclosing macro whose expansion ended before `)`
+                        // has already had its `EndMacro` sentinel popped from
+                        // `iter`, so `iter.active_macros()` holds the exact
+                        // set of macros still active at the call's close.
                         return self.expand_function_macro(
                             &mac,
                             &call.args,
                             &call.commas,
                             pos,
-                            hide.as_ref(),
+                            iter.active_macros(),
                             idents,
                         );
                     }
@@ -845,7 +781,7 @@ impl<'a> Preprocessor<'a> {
         }
 
         // Object-like macro
-        self.expand_object_macro(&mac, pos, invoker_hide, idents)
+        self.expand_object_macro(&mac, pos, idents)
     }
 
     /// Collect arguments for a function-like macro call
@@ -864,9 +800,6 @@ impl<'a> Preprocessor<'a> {
         // by the caller. This is important for handling multiline macro calls.
         let mut paren_depth = 1;
         let mut found_closing_paren = false;
-        // The `)` carries a hide set of its own, and the invocation's result
-        // hides only what both ends were hiding.
-        let mut close_hide = None;
         // `-C` keeps the comments among the arguments, as gcc's does: each is
         // a token of its argument, substituted, stringified and counted with
         // it. They go on past the line they were written on, so a `//` one
@@ -903,7 +836,6 @@ impl<'a> Preprocessor<'a> {
                                 args.push(std::mem::take(&mut current_arg));
                             }
                             found_closing_paren = true;
-                            close_hide = token.no_expand.clone();
                             break;
                         }
                         // Nested ')' - add to current argument
@@ -948,11 +880,7 @@ impl<'a> Preprocessor<'a> {
             return None;
         }
 
-        Some(MacroCall {
-            args,
-            commas,
-            close_hide,
-        })
+        Some(MacroCall { args, commas })
     }
 
     /// Whether `token`, just read from `iter`, begins a directive: a `#`
@@ -992,20 +920,6 @@ impl<'a> Preprocessor<'a> {
                 self.handle_directive(iter, &token, current_arg, idents);
             }
         }
-    }
-
-    /// The names hidden at *both* ends of a function-like macro invocation.
-    ///
-    /// `None` where either end hides nothing, which is the common case and the
-    /// reason this is an intersection rather than a union: the closing `)` is
-    /// usually a token of the file, hiding nothing at all.
-    fn intersect_hide(
-        name: Option<&HashSet<String>>,
-        close: Option<&HashSet<String>>,
-    ) -> Option<HashSet<String>> {
-        let (name, close) = (name?, close?);
-        let both: HashSet<String> = name.intersection(close).cloned().collect();
-        (!both.is_empty()).then_some(both)
     }
 
     /// Whether a variadic macro's trailing arguments amount to no tokens.
@@ -1134,9 +1048,10 @@ impl<'a> Preprocessor<'a> {
         &mut self,
         arg: Vec<Token>,
         pos: &Position,
+        active: &[StringId],
         idents: &mut IdentTable,
     ) -> Vec<Token> {
-        let expanded = self.preprocess(arg, idents);
+        let expanded = self.preprocess_with_active(arg, active, idents);
         let mut out = Vec::with_capacity(expanded.len());
         for mut tok in expanded {
             if matches!(tok.typ, TokenType::StreamBegin | TokenType::StreamEnd) {
@@ -1157,7 +1072,7 @@ impl<'a> Preprocessor<'a> {
         args: &[Vec<Token>],
         commas: &[Token],
         pos: &Position,
-        invoker_hide: Option<&std::collections::HashSet<String>>,
+        active: &[StringId],
         idents: &mut IdentTable,
     ) -> Option<Vec<Token>> {
         self.check_macro_arity(mac, args, pos);
@@ -1290,7 +1205,7 @@ impl<'a> Preprocessor<'a> {
                         // that dominates any macro naming a parameter twice.
                         if expanded_args[*idx].is_none() {
                             expanded_args[*idx] =
-                                Some(self.expand_macro_arg_tokens(arg, pos, idents));
+                                Some(self.expand_macro_arg_tokens(arg, pos, active, idents));
                         }
                         result.extend(expanded_args[*idx].as_ref().unwrap().iter().cloned());
                     }
@@ -1334,8 +1249,12 @@ impl<'a> Preprocessor<'a> {
                             result.push(comma);
                         }
                         if expanded_args[j].is_none() {
-                            expanded_args[j] =
-                                Some(self.expand_macro_arg_tokens(arg.clone(), pos, idents));
+                            expanded_args[j] = Some(self.expand_macro_arg_tokens(
+                                arg.clone(),
+                                pos,
+                                active,
+                                idents,
+                            ));
                         }
                         result.extend(expanded_args[j].as_ref().unwrap().iter().cloned());
                     }
@@ -1361,22 +1280,10 @@ impl<'a> Preprocessor<'a> {
             i += 1;
         }
 
-        // Hide before handing the expansion back.
-        //
-        // The result is rescanned by the caller's loop, which is where a
-        // self-referential macro would recurse -- so hiding has to happen
-        // before it is handed back, not after. glibc's enum-and-macro idiom,
-        // `#define MSG_DONTROUTE MSG_DONTROUTE`, is the shape that catches
-        // this. Hiding here also propagates: a nested expansion sees an
-        // invoking token that already carries this set.
-        //
-        // Substitution and pasting are both finished by now, which is the
-        // other half of the requirement -- a name that `##` built has to be
-        // hidden too.
-        hide_in_expansion(&mut result, &mac.name, invoker_hide);
-
-        // No rescan here: the caller pushes this back in front of the cursor,
-        // so it is rescanned by the same loop that produced it.
+        // No rescan here: the caller pushes this back in front of the cursor
+        // with an `EndMacro` sentinel for `mac`, so rescanning and recursion
+        // control (C17 6.10.3.4p2) happen in the main loop without allocating
+        // per-token hide sets.
         let mut filtered = result;
 
         // The FIRST token of a macro expansion stands where the invocation
@@ -1588,7 +1495,6 @@ impl<'a> Preprocessor<'a> {
         &mut self,
         mac: &Macro,
         pos: &Position,
-        invoker_hide: Option<&std::collections::HashSet<String>>,
         idents: &mut IdentTable,
     ) -> Option<Vec<Token>> {
         if mac.body.is_empty() {
@@ -1627,11 +1533,8 @@ impl<'a> Preprocessor<'a> {
             i += 1;
         }
 
-        // Hide before handing the expansion back; see `expand_function_macro` for the full rule.
-        hide_in_expansion(&mut result, &mac.name, invoker_hide);
-
-        // No rescan here: the caller pushes this back in front of the cursor,
-        // so it is rescanned by the same loop that produced it.
+        // No rescan here: the caller pushes this back in front of the cursor
+        // with an `EndMacro` sentinel for `mac`; see `expand_function_macro`.
         let mut filtered = result;
 
         // The first token inherits the invocation's spacing and line flag; see `expand_function_macro`.

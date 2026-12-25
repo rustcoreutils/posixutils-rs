@@ -5026,9 +5026,9 @@ impl Module {
     /// has one.
     ///
     /// A C tentative definition is completed rather than duplicated: if a
-    /// global of the same name exists with `Initializer::None`, this
-    /// definition replaces it, and a tentative definition after an
-    /// initialized one is merged into it.
+    /// global of the same name exists with `is_tentative`, this definition
+    /// replaces it, and a tentative definition after a non-tentative one is
+    /// merged into it.
     ///
     /// `typ` is the object's type alone: its storage class is in `storage`,
     /// and the parser gives every declarator of static storage duration its

@@ -29,6 +29,7 @@ use crate::builtin_headers;
 use crate::diag;
 use crate::os;
 use crate::prefix_map::PrefixMap;
+use crate::strings::StringId;
 use crate::target::ByteOrder;
 use crate::target::{IntType, Target, STDC_VERSION};
 use gettextrs::gettext;
@@ -1871,8 +1872,20 @@ impl<'a> Preprocessor<'a> {
     /// argument pre-expansion, `#if` controlling expressions, etc.) so they
     /// never interfere with the enclosing file's include-guard tracking.
     pub fn preprocess(&mut self, tokens: Vec<Token>, idents: &mut IdentTable) -> Vec<Token> {
+        self.preprocess_with_active(tokens, &[], idents)
+    }
+
+    /// Like [`preprocess`](Self::preprocess), but inherits `active` disabled
+    /// macro names from an enclosing expansion (used during function-like
+    /// macro argument pre-expansion).
+    pub(super) fn preprocess_with_active(
+        &mut self,
+        tokens: Vec<Token>,
+        active: &[StringId],
+        idents: &mut IdentTable,
+    ) -> Vec<Token> {
         let saved = std::mem::replace(&mut self.guard_state, IncludeGuardState::Invalid);
-        let out = self.preprocess_inner(tokens, idents);
+        let out = self.preprocess_inner(tokens, active, idents);
         self.guard_state = saved;
         out
     }
@@ -1885,7 +1898,7 @@ impl<'a> Preprocessor<'a> {
         idents: &mut IdentTable,
     ) -> (Vec<Token>, Option<String>) {
         let saved = std::mem::replace(&mut self.guard_state, IncludeGuardState::Outside);
-        let out = self.preprocess_inner(tokens, idents);
+        let out = self.preprocess_inner(tokens, &[], idents);
         let final_state = std::mem::replace(&mut self.guard_state, saved);
         let guard = match final_state {
             IncludeGuardState::Closed(g) if self.cond_stack.is_empty() => Some(g),
@@ -1894,12 +1907,17 @@ impl<'a> Preprocessor<'a> {
         (out, guard)
     }
 
-    fn preprocess_inner(&mut self, tokens: Vec<Token>, idents: &mut IdentTable) -> Vec<Token> {
+    fn preprocess_inner(
+        &mut self,
+        tokens: Vec<Token>,
+        active: &[StringId],
+        idents: &mut IdentTable,
+    ) -> Vec<Token> {
         let mut output = Vec::new();
         // Tracks `defined X` / `defined ( X )` so the operand escapes macro
         // expansion; inert outside a controlling expression.
         let mut defined_scan = DefinedScan::Idle;
-        let mut cursor = TokenCursor::new(tokens);
+        let mut cursor = TokenCursor::new_with_active(tokens, active);
         // A directive just handled, whose line's comments `-C` drops with it.
         let mut on_directive_line = false;
 
@@ -1982,7 +2000,7 @@ impl<'a> Preprocessor<'a> {
                             }
                             let is_pragma = name == "_Pragma";
                             let is_macro = self.macros.contains_key(name);
-                            let hidden = token.is_no_expand(name);
+                            let hidden = token.no_expand;
 
                             // Handle the _Pragma operator (C99):
                             // `_Pragma("string")` is `#pragma string`.
@@ -2002,6 +2020,7 @@ impl<'a> Preprocessor<'a> {
                                 output.push(token);
                                 continue;
                             }
+                            let macro_id = *id;
                             let name = name.to_string();
 
                             if let Some(expanded) =
@@ -2012,16 +2031,18 @@ impl<'a> Preprocessor<'a> {
                                 // advance: C17 6.10.3.4 EXAMPLE 3 needs an
                                 // expansion that ends mid-call to finish it
                                 // from the rest of the file. See
-                                // `TokenCursor::push_expansion` for the
-                                // spacing that rides along with it.
+                                // `TokenCursor::push_expansion_for` for the
+                                // spacing and active-macro scoping that ride
+                                // along with it.
                                 if !self.charge_expansion(token.pos) {
                                     output.push(token);
                                     continue;
                                 }
-                                cursor.push_expansion(
+                                cursor.push_expansion_for(
                                     expanded,
                                     token.pos.whitespace(),
                                     token.pos.newline(),
+                                    Some(macro_id),
                                 );
                                 continue;
                             }
@@ -2057,18 +2078,33 @@ impl<'a> Preprocessor<'a> {
             let TokenValue::Ident(id) = &token.value else {
                 return;
             };
-            let Some(name) = idents.get_opt(*id) else {
+            let macro_id = *id;
+            let Some(name) = idents.get_opt(macro_id) else {
                 return;
             };
-            if !self.macros.contains_key(name) || token.is_no_expand(name) {
+            if !self.macros.contains_key(name) || token.no_expand {
                 return;
             }
             let name = name.to_string();
             let token = cursor.next().expect("peeked");
             let from_file = cursor.provenance() == Provenance::Main;
+            if token.no_expand {
+                let (whitespace, newline) = (token.pos.whitespace(), token.pos.newline());
+                if from_file {
+                    cursor.unread(vec![token]);
+                } else {
+                    cursor.push_expansion(vec![token], whitespace, newline);
+                }
+                return;
+            }
             match self.try_expand_macro(&name, &token, cursor, idents) {
                 Some(expanded) if self.charge_expansion(token.pos) => {
-                    cursor.push_expansion(expanded, token.pos.whitespace(), token.pos.newline());
+                    cursor.push_expansion_for(
+                        expanded,
+                        token.pos.whitespace(),
+                        token.pos.newline(),
+                        Some(macro_id),
+                    );
                 }
                 _ => {
                     let (whitespace, newline) = (token.pos.whitespace(), token.pos.newline());
@@ -3086,7 +3122,7 @@ fn pp_number(text: &str, pos: Position) -> Token {
         value: TokenValue::Number(text.to_string()),
         pos,
         spelling: Spelling::Canonical,
-        no_expand: None,
+        no_expand: false,
     }
 }
 

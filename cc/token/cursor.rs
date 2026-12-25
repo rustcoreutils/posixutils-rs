@@ -9,7 +9,8 @@
 // The token stream a preprocessing pass reads.
 //
 
-use super::lexer::{Token, TokenType};
+use super::lexer::{Token, TokenType, TokenValue};
+use crate::strings::StringId;
 
 /// Where the token just read came from.
 ///
@@ -25,26 +26,40 @@ pub(super) enum Provenance {
     Expansion,
 }
 
+/// One entry on the pushback stack: either a token waiting to be read or a
+/// marker closing an active macro expansion's scope.
+enum PushItem {
+    Token(Token, Provenance),
+    /// Popped once every token of `StringId`'s expansion has been consumed,
+    /// re-enabling that macro for subsequent tokens (C17 6.10.3.4p2).
+    EndMacro(StringId),
+}
+
 /// A token stream that can be pushed back onto.
 ///
-/// [`push_expansion`](Self::push_expansion) puts the substituted body of a
-/// macro back in front of the cursor instead of into the output, so rescanning
-/// is just the same loop reading on, and an expansion that ends mid-call can
-/// finish it from the rest of the file.
+/// [`push_expansion_for`](Self::push_expansion_for) puts the substituted body
+/// of a macro back in front of the cursor instead of into the output, so
+/// rescanning is just the same loop reading on, and an expansion that ends
+/// mid-call can finish it from the rest of the file.
 ///
-/// The pushback is one flat stack, not a stack of streams with an end marker
-/// between them: `CALL(ADD)(10,32)` leaves `ADD_func` in the pushback with its
-/// `(10, 32)` still in the file, so a `peek()` has to fall through to the file
-/// to find the argument list.
+/// Each pushed macro expansion is bracketed at its bottom by a
+/// [`PushItem::EndMacro`] sentinel while its `StringId` sits in
+/// `active_macros`. [`peek`](Self::peek) looks past sentinels so
+/// `CALL(ADD)(10, 32)` can still see `(` in the file; [`take`](Self::take)
+/// pops sentinels as tokens are consumed and blue-paints (`token.no_expand =
+/// true`) any identifier matching a currently active macro.
 pub(super) struct TokenCursor {
     /// The file, in order.
     main: std::vec::IntoIter<Token>,
-    /// Pending tokens, held reversed so `pop` is the next one, each with the
-    /// provenance it should be read back with. An expansion's output is not
-    /// the only thing that gets pushed here: recovery from a malformed
-    /// construct puts untouched *file* tokens back, and those have to stay
-    /// file tokens or the rest of the file stops being preprocessed.
-    pushback: Vec<(Token, Provenance)>,
+    /// Pending tokens and end-of-expansion sentinels, held reversed so `pop`
+    /// yields the next item. An expansion's output is not the only thing that
+    /// gets pushed here: recovery from a malformed construct puts untouched
+    /// *file* tokens back, and those have to stay file tokens or the rest of
+    /// the file stops being preprocessed.
+    pushback: Vec<PushItem>,
+    /// Macros whose expansions are currently being rescanned (plus any active
+    /// macros inherited by an argument pre-expansion sub-stream).
+    active_macros: Vec<StringId>,
     /// Where the token most recently returned by `next` came from.
     last: Provenance,
     /// Spacing an expansion left for whichever token comes next.
@@ -53,32 +68,53 @@ pub(super) struct TokenCursor {
 
 impl TokenCursor {
     pub(super) fn new(tokens: Vec<Token>) -> Self {
+        Self::new_with_active(tokens, &[])
+    }
+
+    /// Create a cursor that starts with `active` macros already disabled
+    /// (used when pre-expanding a macro argument inside an enclosing macro
+    /// expansion).
+    pub(super) fn new_with_active(tokens: Vec<Token>, active: &[StringId]) -> Self {
         Self {
             main: tokens.into_iter(),
             pushback: Vec::new(),
+            active_macros: active.to_vec(),
             last: Provenance::Main,
             pending_spacing: None,
         }
     }
 
+    /// Macros currently active on this cursor's expansion stack.
+    pub(super) fn active_macros(&self) -> &[StringId] {
+        &self.active_macros
+    }
+
     /// The next token without consuming it, from the pushback if there is one
-    /// and from the file otherwise. A comment kept for `-C` is passed over,
-    /// as [`next`](Iterator::next) passes it.
+    /// and from the file otherwise. A comment kept for `-C` and any
+    /// end-of-expansion sentinels are passed over, as [`next`](Iterator::next)
+    /// passes them.
     pub(super) fn peek(&self) -> Option<&Token> {
         self.pushback
             .iter()
             .rev()
-            .map(|(token, _)| token)
+            .filter_map(|item| match item {
+                PushItem::Token(token, _) => Some(token),
+                PushItem::EndMacro(_) => None,
+            })
             .chain(self.main.as_slice())
             .find(|t| t.typ != TokenType::Comment)
     }
 
     /// [`peek`](Self::peek), a comment kept for `-C` included.
     pub(super) fn peek_or_comment(&self) -> Option<&Token> {
-        match self.pushback.last() {
-            Some((token, _)) => Some(token),
-            None => self.main.as_slice().first(),
-        }
+        self.pushback
+            .iter()
+            .rev()
+            .find_map(|item| match item {
+                PushItem::Token(token, _) => Some(token),
+                PushItem::EndMacro(_) => None,
+            })
+            .or_else(|| self.main.as_slice().first())
     }
 
     /// The next token, a comment kept for `-C` included: what the main
@@ -92,16 +128,31 @@ impl TokenCursor {
 
     /// The next token, its spacing as it is.
     fn take(&mut self) -> Option<Token> {
-        match self.pushback.pop() {
-            Some((token, provenance)) => {
-                self.last = provenance;
-                Some(token)
+        let mut token = loop {
+            match self.pushback.pop() {
+                Some(PushItem::EndMacro(id)) => {
+                    if let Some(pos) = self.active_macros.iter().rposition(|&m| m == id) {
+                        self.active_macros.remove(pos);
+                    }
+                }
+                Some(PushItem::Token(token, provenance)) => {
+                    self.last = provenance;
+                    break token;
+                }
+                None => {
+                    self.last = Provenance::Main;
+                    break self.main.next()?;
+                }
             }
-            None => {
-                self.last = Provenance::Main;
-                self.main.next()
+        };
+        if !self.active_macros.is_empty() {
+            if let TokenValue::Ident(id) = token.value {
+                if self.active_macros.contains(&id) {
+                    token.no_expand = true;
+                }
             }
         }
+        Some(token)
     }
 
     /// `token`, given the spacing an expansion left for whatever comes next.
@@ -128,7 +179,8 @@ impl TokenCursor {
         self.last
     }
 
-    /// Put a macro expansion in front of the file.
+    /// Put a macro expansion in front of the file, marking `macro_id` active
+    /// while those tokens are rescanned.
     ///
     /// The tokens are read next, in the order given, and go through the same
     /// scanning as anything else. That is what makes rescanning free rather
@@ -141,11 +193,37 @@ impl TokenCursor {
     /// file if the expansion turns out to be empty. Stamping them onto
     /// `tokens[0]` instead loses them exactly when the expansion is empty or
     /// begins with a macro that expands to nothing.
-    pub(super) fn push_expansion(&mut self, tokens: Vec<Token>, whitespace: bool, newline: bool) {
+    pub(super) fn push_expansion_for(
+        &mut self,
+        tokens: Vec<Token>,
+        whitespace: bool,
+        newline: bool,
+        macro_id: Option<StringId>,
+    ) {
         self.pending_spacing = Some((whitespace, newline));
-        self.pushback.reserve(tokens.len());
-        self.pushback
-            .extend(tokens.into_iter().rev().map(|t| (t, Provenance::Expansion)));
+        if tokens.is_empty() {
+            return;
+        }
+        if let Some(id) = macro_id {
+            self.pushback.reserve(tokens.len() + 1);
+            self.pushback.push(PushItem::EndMacro(id));
+            self.active_macros.push(id);
+        } else {
+            self.pushback.reserve(tokens.len());
+        }
+        self.pushback.extend(
+            tokens
+                .into_iter()
+                .rev()
+                .map(|t| PushItem::Token(t, Provenance::Expansion)),
+        );
+    }
+
+    /// Put expansion tokens back in front of the file without opening a new
+    /// active-macro scope (e.g., putting back an unexpanded token in
+    /// `expand_ahead`).
+    pub(super) fn push_expansion(&mut self, tokens: Vec<Token>, whitespace: bool, newline: bool) {
+        self.push_expansion_for(tokens, whitespace, newline, None);
     }
 
     /// Put file tokens back, to be read again exactly as they were.
@@ -157,8 +235,12 @@ impl TokenCursor {
     /// came from.
     pub(super) fn unread(&mut self, tokens: Vec<Token>) {
         self.pushback.reserve(tokens.len());
-        self.pushback
-            .extend(tokens.into_iter().rev().map(|t| (t, Provenance::Main)));
+        self.pushback.extend(
+            tokens
+                .into_iter()
+                .rev()
+                .map(|t| PushItem::Token(t, Provenance::Main)),
+        );
     }
 }
 

@@ -1115,36 +1115,33 @@ fn test_standard_escapes_preserved() {
 }
 
 #[test]
-fn test_token_no_expand_initially_none() {
+fn test_token_no_expand_initially_false() {
     let token = Token::new(TokenType::Ident, Position::default());
-    assert!(token.no_expand.is_none());
-    assert!(!token.is_no_expand("FOO"));
+    assert!(!token.no_expand);
 }
 
 #[test]
-fn test_token_mark_no_expand() {
+fn test_token_no_expand_blue_paint_flag() {
     let mut token = Token::new(TokenType::Ident, Position::default());
-
-    // Mark a macro as no-expand
-    token.mark_no_expand("FOO");
-    assert!(token.is_no_expand("FOO"));
-    assert!(!token.is_no_expand("BAR"));
-
-    // Can mark multiple macros
-    token.mark_no_expand("BAR");
-    assert!(token.is_no_expand("FOO"));
-    assert!(token.is_no_expand("BAR"));
-    assert!(!token.is_no_expand("BAZ"));
+    token.no_expand = true;
+    assert!(token.no_expand);
+    // Replacing `Option<HashSet<String>>` with a single `bool` keeps `Token`
+    // compact (LEXPP-2).
+    assert!(
+        std::mem::size_of::<Token>() <= 56,
+        "Token size regressed to {} bytes",
+        std::mem::size_of::<Token>()
+    );
 }
 
 #[test]
-fn test_token_with_value_no_expand_none() {
+fn test_token_with_value_no_expand_false() {
     let token = Token::with_value(
         TokenType::Number,
         Position::default(),
         TokenValue::Number("42".to_string()),
     );
-    assert!(token.no_expand.is_none());
+    assert!(!token.no_expand);
 }
 
 #[test]

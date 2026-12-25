@@ -665,10 +665,11 @@ pub struct Token {
     pub value: TokenValue,
     /// How this token was written, where its type and value do not say.
     pub spelling: Spelling,
-    /// Macros that should not expand this token (C preprocessor "blue painting").
-    /// When a macro's expansion contains its own name, those tokens are marked.
-    /// This prevents re-expansion in nested contexts per C99 6.10.3.4.
-    pub no_expand: Option<std::collections::HashSet<String>>,
+    /// Whether this token is "blue-painted" (ineligible for macro expansion,
+    /// C17 6.10.3.4p2). Set by [`TokenCursor`] when a token is read while the
+    /// macro it names is actively being expanded, and permanent on that token
+    /// even if it is later re-examined outside the expansion.
+    pub no_expand: bool,
 }
 
 impl Token {
@@ -678,7 +679,7 @@ impl Token {
             pos,
             value: TokenValue::None,
             spelling: Spelling::Canonical,
-            no_expand: None,
+            no_expand: false,
         }
     }
 
@@ -688,7 +689,7 @@ impl Token {
             pos,
             value,
             spelling: Spelling::Canonical,
-            no_expand: None,
+            no_expand: false,
         }
     }
 
@@ -726,24 +727,6 @@ impl Token {
                 .unwrap_or_else(|| show_special(code)),
             _ => show_special(code),
         })
-    }
-
-    /// Mark this token as not expandable for the given macro name
-    pub fn mark_no_expand(&mut self, macro_name: &str) {
-        if self.no_expand.is_none() {
-            self.no_expand = Some(std::collections::HashSet::new());
-        }
-        self.no_expand
-            .as_mut()
-            .unwrap()
-            .insert(macro_name.to_string());
-    }
-
-    /// Check if this token should not be expanded for the given macro
-    pub fn is_no_expand(&self, macro_name: &str) -> bool {
-        self.no_expand
-            .as_ref()
-            .is_some_and(|set| set.contains(macro_name))
     }
 }
 

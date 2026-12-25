@@ -3723,3 +3723,94 @@ fn test_pragma_once_deduplicates_hard_links() {
         );
     }
 }
+
+/// Expansion-context recursion control (LEXPP-2) must handle deferred
+/// recursion (`DEFER`/`EXPAND`), active-macro inheritance during argument
+/// pre-expansion, permanent blue-painting, split calls, and token-pasted
+/// self-references identically to GCC and Clang.
+#[test]
+fn test_expansion_context_recursion_control() {
+    let run = |src: &str| -> Vec<String> {
+        let mut idents = IdentTable::new();
+        let tokens = Tokenizer::new(src.as_bytes(), 0, &mut idents).tokenize();
+        let (out, _) = preprocess_collecting(
+            tokens,
+            &Target::host(),
+            &mut idents,
+            "<test>",
+            &PreprocessConfig::default(),
+        );
+        get_token_strings(&out, &idents)
+    };
+
+    // Deferred recursion (`DEFER` / `EXPAND` idiom used by map-macro / Boost.PP).
+    assert_eq!(
+        run("#define EMPTY()\n\
+             #define DEFER(id) id EMPTY()\n\
+             #define EXPAND(...) __VA_ARGS__\n\
+             #define REC() x DEFER(REC_I)()()\n\
+             #define REC_I() REC\n\
+             EXPAND(REC())\n"),
+        vec!["x", "x", "REC_I", "(", ")", "(", ")"]
+    );
+
+    // Multi-pass deferred evaluation (`EVAL` / `OBSTRUCT` idiom — matches GCC/Clang).
+    assert_eq!(
+        run("#define EMPTY()\n\
+             #define DEFER(id) id EMPTY()\n\
+             #define OBSTRUCT(...) __VA_ARGS__ DEFER(EMPTY)()\n\
+             #define EVAL(...) EVAL1(EVAL1(__VA_ARGS__))\n\
+             #define EVAL1(...) __VA_ARGS__\n\
+             #define STEP() a OBSTRUCT(STEP_I)()()\n\
+             #define STEP_I() STEP\n\
+             EVAL(STEP())\n"),
+        vec!["a", "a", "STEP_I", "(", ")", "(", ")"]
+    );
+
+    // Mutual recursion across argument pre-expansion: `A` stays active while
+    // `F`'s argument `B` is pre-expanded.
+    assert_eq!(
+        run("#define F(x) x\n\
+             #define A F(B)\n\
+             #define B A\n\
+             A\n"),
+        vec!["A"]
+    );
+
+    // Permanent blue-painting of a macro name encountered during its own
+    // expansion, even when later followed by `(` in another context.
+    assert_eq!(
+        run("#define EXPAND(x) x\n\
+             #define F(x) F\n\
+             EXPAND(F(1))(2)\n"),
+        vec!["F", "(", "2", ")"]
+    );
+
+    // Split call closing outside the expansion re-enables the outer macro.
+    assert_eq!(
+        run("#define F(x) x\n\
+             #define A F(B\n\
+             #define B A)\n\
+             A)\n"),
+        vec!["B"]
+    );
+
+    // Token pasting synthesizing an active macro name must still blue-paint it
+    // on rescan rather than looping infinitely.
+    assert_eq!(
+        run("#define CAT(a, b) a ## b\n\
+             #define EXPAND(x) x\n\
+             #define AB CAT(A, B)\n\
+             EXPAND(AB)\n"),
+        vec!["AB"]
+    );
+
+    // Deferred self-call formed from a macro argument is blue-painted on rescan.
+    assert_eq!(
+        run("#define EMPTY()\n\
+             #define F(x) x\n\
+             #define A(x) F(x(1))\n\
+             A(A EMPTY())\n"),
+        vec!["A", "(", "1", ")"]
+    );
+}

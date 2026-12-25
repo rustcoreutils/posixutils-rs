@@ -1066,10 +1066,7 @@ impl<'a> Preprocessor<'a> {
     /// True when any conditional group enclosing the innermost one is
     /// skipping, so diagnostics on an inner `#else`/`#endif` are suppressed.
     fn enclosing_is_skipping(&self) -> bool {
-        self.cond_stack.len() >= 2
-            && self.cond_stack[..self.cond_stack.len() - 1]
-                .iter()
-                .any(|c| c.state != CondState::Active)
+        self.cond_stack.last().is_some_and(|c| c.enclosing_skipping)
     }
 
     fn handle_else(&mut self, iter: &mut TokenCursor, pos: Position) {
@@ -1167,6 +1164,7 @@ impl<'a> Preprocessor<'a> {
             // Push temporary conditional to enable preprocessing
             self.cond_stack.push(Conditional {
                 state: CondState::Active,
+                enclosing_skipping: false,
                 had_true: true,
                 seen_else: false,
                 pos: Position::default(),
@@ -1427,21 +1425,19 @@ impl<'a> Preprocessor<'a> {
         site: IncludeSite,
         search_pos: Option<SearchPos>,
     ) {
-        // Canonicalize path for cycle detection
-        let canonical = match path.canonicalize() {
-            Ok(p) => p,
-            Err(_) => path.to_path_buf(),
-        };
+        // Identify file by (dev, ino) on Unix (falling back to canonical path)
+        // so `#pragma once` and include guards work across hard links (LEXPP-4).
+        let file_id = super::FileIdentity::of(path);
 
         // Check for #pragma once
-        if self.once_files.contains(&canonical) {
+        if self.once_files.contains(&file_id) {
             return;
         }
 
         // A file already read to the end, found to be one guarded group, and
         // whose guard is still defined, would contribute nothing. Checked
         // before the file is even opened.
-        if let Some(guard) = self.guarded_files.get(&canonical) {
+        if let Some(guard) = self.guarded_files.get(&file_id) {
             if self.is_defined(guard) {
                 return;
             }
@@ -1490,6 +1486,7 @@ impl<'a> Preprocessor<'a> {
         // Save current state
         let saved_file =
             std::mem::replace(&mut self.current_file, path.to_string_lossy().to_string());
+        let saved_file_id = self.current_file_id.replace(file_id.clone());
         let saved_dir = std::mem::replace(
             &mut self.current_dir,
             path.parent()
@@ -1535,12 +1532,13 @@ impl<'a> Preprocessor<'a> {
         // conditional machinery, so a surviving guard guarantees no `#else`,
         // `#elif`, or outer token exists outside it.
         if let Some(guard) = guard {
-            self.guarded_files.insert(canonical, guard);
+            self.guarded_files.insert(file_id, guard);
         }
 
         // Restore state
         self.include_depth -= 1;
         self.current_file = saved_file;
+        self.current_file_id = saved_file_id;
         self.current_dir = saved_dir;
         // Whatever the file left open, it left open. The stack is swapped out
         // around an inclusion so a header cannot close one of the includer's
@@ -1807,9 +1805,10 @@ impl<'a> Preprocessor<'a> {
                         self.skip_to_eol(iter);
                         return;
                     } else if name == "once" {
-                        if let Ok(canonical) = Path::new(&self.current_file).canonicalize() {
-                            self.once_files.insert(canonical);
-                        }
+                        let id = self.current_file_id.clone().unwrap_or_else(|| {
+                            super::FileIdentity::of(Path::new(&self.current_file))
+                        });
+                        self.once_files.insert(id);
                         // Acted on, and still reproduced: a `.i` that had lost
                         // its `#pragma once` would be included twice.
                         emit_verbatim(output);
@@ -2117,6 +2116,7 @@ impl<'a> Preprocessor<'a> {
         let path_tokens = if needs_expansion {
             self.cond_stack.push(Conditional {
                 state: CondState::Active,
+                enclosing_skipping: false,
                 had_true: true,
                 seen_else: false,
                 pos: Position::default(),

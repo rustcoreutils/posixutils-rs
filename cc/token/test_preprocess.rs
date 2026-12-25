@@ -3650,3 +3650,76 @@ fn test_non_utf8_include_and_latin1_comment_preserved() {
         }
     }
 }
+
+/// Deeply nested `#if` expressions report a clean diagnostic instead of
+/// overflowing the stack, and long chains of unary operators evaluate
+/// iteratively (LEXPP-13).
+#[test]
+fn test_if_expression_depth_limit_and_iterative_unary() {
+    let deep_parens = format!(
+        "#if {}1{}\nint ok;\n#endif\n",
+        "(".repeat(300),
+        ")".repeat(300)
+    );
+    let lines = preprocess_diagnostics(&deep_parens);
+    assert!(
+        lines
+            .iter()
+            .any(|l| l.contains("preprocessor expression nested too deeply")),
+        "expected depth-limit diagnostic, got: {lines:?}"
+    );
+
+    let many_nots = format!("#if {}1\nint ok = 77;\n#endif\n", "!".repeat(4000));
+    let mut idents = IdentTable::new();
+    let tokens = Tokenizer::new(many_nots.as_bytes(), 0, &mut idents).tokenize();
+    let (out, _) = preprocess_collecting(
+        tokens,
+        &Target::host(),
+        &mut idents,
+        "<test>",
+        &PreprocessConfig::default(),
+    );
+    assert!(
+        get_token_strings(&out, &idents).contains(&"77".to_string()),
+        "4000 nested `!` operators should evaluate iteratively to true"
+    );
+}
+
+/// `#pragma once` must deduplicate two paths that are hard links to the same
+/// file on Unix (LEXPP-4).
+#[cfg(unix)]
+#[test]
+fn test_pragma_once_deduplicates_hard_links() {
+    let base = std::env::temp_dir().join(format!("c17_hardlink_once_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).unwrap();
+    struct Guard(std::path::PathBuf);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let _guard = Guard(base.clone());
+    let a = base.join("a.h");
+    let b = base.join("hard.h");
+    std::fs::write(&a, "#pragma once\nint x;\n").unwrap();
+    if std::fs::hard_link(&a, &b).is_ok() {
+        let src = "#include \"a.h\"\n#include \"hard.h\"\n";
+        let mut idents = IdentTable::new();
+        let tokens = Tokenizer::new(src.as_bytes(), 0, &mut idents).tokenize();
+        let inc_dirs = vec![base.to_string_lossy().into_owned()];
+        let cfg = PreprocessConfig {
+            include_paths: &inc_dirs,
+            ..Default::default()
+        };
+        let (out, _) = preprocess_collecting(tokens, &Target::host(), &mut idents, "<test>", &cfg);
+        let xs = get_token_strings(&out, &idents)
+            .into_iter()
+            .filter(|s| s == "x")
+            .count();
+        assert_eq!(
+            xs, 1,
+            "hard-linked #pragma once header must include only once"
+        );
+    }
+}

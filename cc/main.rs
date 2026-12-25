@@ -1503,14 +1503,15 @@ fn process_file(
                     show_token(token, &strings)
                 );
             } else {
-                let text = show_token(token, &strings);
-                // Skip stream markers (e.g., <STREAM_BEGIN>, <STREAM_END>)
-                // but NOT the '<' operator or '<=', etc.
-                if !(text.starts_with("<STREAM")
-                    || text.starts_with("<ident")
-                    || text.starts_with("<special"))
-                {
-                    print!("{} ", text);
+                // Skip internal stream markers by token type rather than
+                // matching rendered text (which would eat `<identity.h>`, LEXPP-5).
+                if !matches!(
+                    token.typ,
+                    posixutils_cc::token::TokenType::StreamBegin
+                        | posixutils_cc::token::TokenType::StreamEnd
+                        | posixutils_cc::token::TokenType::FileChange
+                ) {
+                    print!("{} ", show_token(token, &strings));
                 }
             }
         }

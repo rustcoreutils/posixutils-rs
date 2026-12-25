@@ -189,6 +189,7 @@ impl<'a> Preprocessor<'a> {
         // be skipped: push a dummy active group.
         self.cond_stack.push(Conditional {
             state: CondState::Active,
+            enclosing_skipping: false,
             had_true: true,
             seen_else: false,
             pos: Position::default(),

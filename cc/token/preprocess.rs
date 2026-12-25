@@ -489,10 +489,37 @@ enum CondState {
     Done,
 }
 
+/// Stable identity of an included file for `#pragma once` and include-guard
+/// skipping: `(dev, ino)` on Unix so hard links and symlinks resolve to the
+/// same file without losing non-UTF-8 paths, falling back to canonicalized
+/// `PathBuf` on non-Unix targets or if `metadata` fails (LEXPP-4).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(super) enum FileIdentity {
+    #[cfg(unix)]
+    DevIno(u64, u64),
+    Path(PathBuf),
+}
+
+impl FileIdentity {
+    pub(super) fn of(path: &Path) -> Self {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if let Ok(meta) = std::fs::metadata(path) {
+                return Self::DevIno(meta.dev(), meta.ino());
+            }
+        }
+        Self::Path(path.canonicalize().unwrap_or_else(|_| path.to_path_buf()))
+    }
+}
+
 /// A conditional compilation block
 #[derive(Debug, Clone)]
 struct Conditional {
     state: CondState,
+    /// True if any enclosing conditional group on the stack is skipping
+    /// (O(1) lookup for `#else`/`#endif`, LEXPP-13).
+    enclosing_skipping: bool,
     /// Has this conditional had a true branch?
     ///
     /// Not quite what it says: `push_conditional` also sets it when the whole
@@ -615,8 +642,9 @@ pub struct Preprocessor<'a> {
     /// their warnings; see [`PreprocessConfig::preprocess_only`].
     preprocess_only: bool,
 
-    /// Files named by a `#pragma once`.
-    once_files: HashSet<PathBuf>,
+    /// Files named by a `#pragma once`, keyed by file identity (dev/ino on
+    /// Unix) so hard links resolve to one file (LEXPP-4).
+    once_files: HashSet<FileIdentity>,
 
     /// Files whose whole contents are one `#ifndef`/`#endif` group, and the
     /// macro that guards them.
@@ -627,7 +655,9 @@ pub struct Preprocessor<'a> {
     /// the only thing that justifies skipping it.
     ///
     /// Pure lookup, never iterated, so a `HashMap` cannot leak its order.
-    guarded_files: HashMap<PathBuf, String>,
+    guarded_files: HashMap<FileIdentity, String>,
+    /// File identity of the currently included file (for `#pragma once`).
+    pub(super) current_file_id: Option<FileIdentity>,
     /// Include-guard state for the file currently being preprocessed.
     pub(super) guard_state: IncludeGuardState,
 
@@ -1314,6 +1344,7 @@ impl<'a> Preprocessor<'a> {
             preprocess_only: false,
             once_files: HashSet::with_capacity(DEFAULT_INCLUDE_TRACK_CAPACITY),
             guarded_files: HashMap::with_capacity(DEFAULT_INCLUDE_TRACK_CAPACITY),
+            current_file_id: None,
             guard_state: IncludeGuardState::Invalid,
             compile_date,
             compile_time,
@@ -2187,6 +2218,7 @@ impl<'a> Preprocessor<'a> {
 
         self.cond_stack.push(Conditional {
             state,
+            enclosing_skipping: parent_skipping,
             // When parent is skipping, mark had_true so #else/#elif won't activate
             had_true: parent_skipping || condition,
             seen_else: false,
@@ -2368,7 +2400,17 @@ struct ExprEvaluator<'a, 'b> {
     /// expression then counts as false rather than as whatever the recovery
     /// path happened to compute.
     had_error: bool,
+    /// Current nesting depth inside `expr_ternary`, bounded by
+    /// `MAX_IF_EXPR_DEPTH` so pathological parenthesized `#if` lines diagnose
+    /// cleanly instead of overflowing the stack (LEXPP-13).
+    depth: u32,
 }
+
+/// Maximum nesting depth of `#if` / `#elif` expressions (LEXPP-13).
+/// Each level of `(...)` spans the 13 precedence levels, so 256 levels stay
+/// well within even a default 2 MiB debug stack while exceeding C17's 63-level
+/// minimum translation limit (5.2.4.1) by 4x.
+const MAX_IF_EXPR_DEPTH: u32 = 256;
 
 impl<'a, 'b> ExprEvaluator<'a, 'b> {
     fn new(pp: &'a Preprocessor<'b>, idents: &'a IdentTable) -> Self {
@@ -2379,12 +2421,14 @@ impl<'a, 'b> ExprEvaluator<'a, 'b> {
             pos: 0,
             suppressed: false,
             had_error: false,
+            depth: 0,
         }
     }
 
     fn evaluate(&mut self, tokens: &[Token]) -> PpValue {
         self.tokens = tokens.to_vec();
         self.pos = 0;
+        self.depth = 0;
         self.expr_ternary()
     }
 
@@ -2482,8 +2526,16 @@ impl<'a, 'b> ExprEvaluator<'a, 'b> {
     /// 2 : 1/0` is valid. The result still has the type the usual arithmetic
     /// conversions give both arms (p5): `1 ? -1 : 0u` is a large unsigned.
     fn expr_ternary(&mut self) -> PpValue {
+        if self.depth >= MAX_IF_EXPR_DEPTH {
+            let pos = self.here();
+            self.err(pos, &gettext("preprocessor expression nested too deeply"));
+            self.pos = self.tokens.len();
+            return PpValue::signed(0);
+        }
+        self.depth += 1;
         let cond = self.expr_or();
         if !self.is_special(b'?' as u32) {
+            self.depth -= 1;
             return cond;
         }
         self.advance();
@@ -2495,6 +2547,7 @@ impl<'a, 'b> ExprEvaluator<'a, 'b> {
             self.err(pos, &gettext("expected ':' in conditional expression"));
         }
         let false_val = self.expr_ternary_arm(!cond.is_true());
+        self.depth -= 1;
         let (t, f, unsigned) = PpValue::promote(true_val, false_val);
         PpValue::from_parts(if cond.is_true() { t } else { f }, unsigned)
     }
@@ -2725,29 +2778,39 @@ impl<'a, 'b> ExprEvaluator<'a, 'b> {
     }
 
     fn expr_unary(&mut self) -> PpValue {
-        if self.is_special(b'!' as u32) {
-            self.advance();
-            let val = self.expr_unary();
-            return PpValue::signed(i128::from(!val.is_true()));
-        }
-        if self.is_special(b'~' as u32) {
-            self.advance();
-            let val = self.expr_unary();
-            return PpValue::from_parts(!val.raw(), val.unsigned);
-        }
-        if self.is_special(b'-' as u32) {
+        // Parse unary prefix operators iteratively so long chains of `!`, `~`,
+        // `-`, `+` consume no recursion frames (LEXPP-13).
+        let mut ops: Vec<(u8, Position)> = Vec::new();
+        loop {
+            let op = if self.is_special(b'!' as u32) {
+                b'!'
+            } else if self.is_special(b'~' as u32) {
+                b'~'
+            } else if self.is_special(b'-' as u32) {
+                b'-'
+            } else if self.is_special(b'+' as u32) {
+                b'+'
+            } else {
+                break;
+            };
             let op_pos = self.here();
             self.advance();
-            let val = self.expr_unary();
-            let (v, overflowed) = PpValue::checked(-val.raw(), val.unsigned);
-            self.overflow(overflowed, op_pos);
-            return v;
+            ops.push((op, op_pos));
         }
-        if self.is_special(b'+' as u32) {
-            self.advance();
-            return self.expr_unary();
+        let mut val = self.expr_primary();
+        for (op, op_pos) in ops.into_iter().rev() {
+            val = match op {
+                b'!' => PpValue::signed(i128::from(!val.is_true())),
+                b'~' => PpValue::from_parts(!val.raw(), val.unsigned),
+                b'-' => {
+                    let (v, overflowed) = PpValue::checked(-val.raw(), val.unsigned);
+                    self.overflow(overflowed, op_pos);
+                    v
+                }
+                _ => val,
+            };
         }
-        self.expr_primary()
+        val
     }
 
     fn expr_primary(&mut self) -> PpValue {

@@ -320,6 +320,19 @@ impl UnionMembers {
         self.values
             .retain(|r| r.end <= range.start || range.end <= r.start);
     }
+
+    /// Whether `self` and `other` name different members of the same union
+    /// (same `(offset, typ)` with different member indices). Two initializers
+    /// for different members of one union supersede each other even when their
+    /// byte spans are disjoint (`LINB-1`).
+    pub(crate) fn conflicts_with(&self, other: &UnionMembers) -> bool {
+        self.members.iter().any(|&(off, typ, m1)| {
+            other
+                .members
+                .iter()
+                .any(|&(off2, typ2, m2)| off == off2 && typ == typ2 && m1 != m2)
+        })
+    }
 }
 
 /// What the two initializers being merged say about the unions between them,

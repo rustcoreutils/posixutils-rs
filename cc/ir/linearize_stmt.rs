@@ -113,6 +113,10 @@ struct WrittenInit {
     /// decides whether a later entry naming something inside one of them
     /// names the *same* member -- and so leaves the rest of it standing.
     held: UnionMembers,
+    /// The member each enclosing union was named through to reach this entry
+    /// (so a later entry naming a different member of the same union with a
+    /// disjoint byte span still resets these bytes, `LINB-1`).
+    named: UnionMembers,
     /// Set when the entry is a bit-field, to its bit offset. Two bit-fields
     /// sharing a carrier byte are different objects and neither supersedes
     /// the other, however their bytes overlap.
@@ -843,6 +847,7 @@ impl<'a> super::linearize::Linearizer<'a> {
             is_thread_local: declarator
                 .storage_class
                 .contains(TypeModifiers::THREAD_LOCAL),
+            is_tentative: false,
         };
         self.module.define_global(
             self.types,
@@ -1176,6 +1181,13 @@ impl<'a> super::linearize::Linearizer<'a> {
 
         for entry in written.iter() {
             if entry.live.start >= span.end || span.start >= entry.live.end {
+                // Disjoint byte spans for different members of the same union
+                // still supersede each other (`LINB-1`).
+                if entry.held.conflicts_with(&visit.unions)
+                    || entry.named.conflicts_with(&visit.unions)
+                {
+                    widen_reset(&mut reset, entry.live.clone());
+                }
                 continue;
             }
             // Two bit-fields are different objects even when they share a
@@ -1232,8 +1244,8 @@ impl<'a> super::linearize::Linearizer<'a> {
             *written = written
                 .drain(..)
                 .flat_map(|entry| {
-                    let (origin, typ, held, bits) =
-                        (entry.origin, entry.typ, entry.held, entry.bits);
+                    let (origin, typ, held, named, bits) =
+                        (entry.origin, entry.typ, entry.held, entry.named, entry.bits);
                     [
                         entry.live.start..entry.live.end.min(from),
                         entry.live.start.max(to)..entry.live.end,
@@ -1245,6 +1257,7 @@ impl<'a> super::linearize::Linearizer<'a> {
                         origin,
                         typ,
                         held: held.clone(),
+                        named: named.clone(),
                         bits,
                     })
                 })
@@ -1256,6 +1269,7 @@ impl<'a> super::linearize::Linearizer<'a> {
             origin: visit.offset,
             typ: visit.typ,
             held,
+            named: visit.unions.clone(),
             bits,
         });
         reset
@@ -1982,7 +1996,6 @@ impl<'a> super::linearize::Linearizer<'a> {
             .types
             .array_extent(arr_typ)
             .known()
-            .filter(|&n| n > 0)
             .unwrap_or(units.len() + 1);
 
         for (i, unit) in units.iter().enumerate().take(capacity) {
@@ -2201,6 +2214,10 @@ impl<'a> super::linearize::Linearizer<'a> {
             | ExprKind::Utf32StringLit(_)
             | ExprKind::FuncName
             | ExprKind::LabelAddr(_) => true,
+            ExprKind::Unary {
+                op: UnaryOp::Deref,
+                operand,
+            } if expr.typ.is_some_and(|t| self.types.decays(t)) => self.is_address_valued(operand),
             ExprKind::Ident(_)
             | ExprKind::Member { .. }
             | ExprKind::Arrow { .. }
@@ -2269,6 +2286,12 @@ impl<'a> super::linearize::Linearizer<'a> {
                     return None;
                 }
                 self.eval_pure_rvalue_address(inner)
+            }
+            ExprKind::Unary {
+                op: UnaryOp::Deref,
+                operand,
+            } if expr.typ.is_some_and(|t| self.types.decays(t)) => {
+                self.eval_pure_rvalue_address(operand)
             }
             ExprKind::Unary {
                 op: UnaryOp::AddrOf,
@@ -2419,6 +2442,12 @@ impl<'a> super::linearize::Linearizer<'a> {
                 let init = self.new_static_object_init(&elements, typ);
                 self.module.add_global(&name, typ, init);
                 Some((name, 0))
+            }
+            ExprKind::Unary {
+                op: UnaryOp::Deref,
+                operand,
+            } if expr.typ.is_some_and(|t| self.types.decays(t)) => {
+                self.eval_static_rvalue_address(operand)
             }
             ExprKind::Unary {
                 op: UnaryOp::AddrOf,

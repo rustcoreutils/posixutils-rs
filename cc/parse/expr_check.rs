@@ -1069,7 +1069,7 @@ impl Parser<'_> {
     /// terminating null then has no room, and is dropped -- but may not
     /// overrun it. gcc warns and truncates, and so does c17.
     fn check_string_fits_array(&self, target: TypeId, init: &Expr) {
-        let Some(capacity) = self.types.array_extent(target).known().filter(|&n| n > 0) else {
+        let Some(capacity) = self.types.array_extent(target).known() else {
             return;
         };
         let units = match &init.kind {

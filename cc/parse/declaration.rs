@@ -451,6 +451,14 @@ impl Parser<'_> {
     pub(crate) fn walk_initializer(&mut self, typ: TypeId, init: &mut Expr) {
         if self.types.is_scalar(typ) {
             self.strip_scalar_braces(init, 0);
+            // If braces were kept (e.g. a designator on a scalar initializer
+            // like `int x = { .a = 1 };` or `int y = { [0] = 1 };`), walk the
+            // list so `designated_subobject` reports the invalid designator.
+            if let ExprKind::InitList { elements } = &mut init.kind {
+                if !elements.is_empty() {
+                    self.walk_initializer_elements(typ, elements);
+                }
+            }
         } else if let ExprKind::InitList { elements } = &mut init.kind {
             // `char s[4] = {"abc"}` is the string in optional braces
             // (6.7.9p14), checked as the string -- not as a pointer stored
@@ -633,14 +641,13 @@ impl Parser<'_> {
                     }
                 }
                 Designator::Index(idx) | Designator::IndexRange(_, idx) => {
-                    if self.types.kind(current) != TypeKind::Array {
+                    if self.types.kind(current) != TypeKind::Array || self.types.is_vector(current)
+                    {
                         diag::error(pos, &gettext("array index in non-array initializer"));
                         return None;
                     }
                     let elem = self.types.base_type(current)?;
-                    if let Some(capacity) =
-                        self.types.array_extent(current).known().filter(|&n| n > 0)
-                    {
+                    if let Some(capacity) = self.types.array_extent(current).known() {
                         if *idx >= capacity as i64 {
                             diag::error_args(
                                 pos,
@@ -725,11 +732,10 @@ impl Parser<'_> {
             return typ;
         }
 
-        // Only an array of unknown size takes its size from the initializer
-        // -- and a zero-length one, which some declarator paths once used to
-        // spell "unknown". A variable length array cannot be initialized.
+        // Only an array of unknown size takes its size from the initializer;
+        // a GNU zero-length array (`Known(0)`) has known length 0 (`LINB-10`).
         match self.types.array_extent(typ) {
-            ArrayExtent::Unknown | ArrayExtent::Known(0) => {}
+            ArrayExtent::Unknown => {}
             ArrayExtent::Known(_) | ArrayExtent::Variable => return typ,
         }
 

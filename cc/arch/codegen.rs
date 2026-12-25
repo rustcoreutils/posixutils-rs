@@ -227,7 +227,7 @@ fn own_data_section(global: &crate::ir::GlobalDef, zero_init: bool) -> Directive
     let retain = global.symbol_attrs.retain;
     let r = if retain { "R" } else { "" };
     let (name, flags) = if global.is_thread_local {
-        if matches!(global.init, Initializer::None) {
+        if global.init.is_all_zero() {
             (
                 format!(".tbss.{name},\"awT{r}\",@nobits"),
                 SectionFlags::ThreadLocal,
@@ -456,7 +456,7 @@ impl<I: LirInst + EmitAsm> CodeGenBase<I> {
             && !global.symbol_attrs.retain
             && global.symbol_attrs.section.is_none()
             && !is_private_name(&global.name)
-            && matches!(global.init, Initializer::None)
+            && global.is_tentative
     }
 
     /// Whether the definition with `attrs` is retained: `retain`, which
@@ -1016,6 +1016,7 @@ impl<I: LirInst + EmitAsm> CodeGenBase<I> {
             return;
         }
 
+        let tls_zero = global.is_thread_local && global.init.is_all_zero();
         // Select appropriate section for TLS vs regular data
         if let Some(name) = &named_section {
             let flags = self.named_sections[name];
@@ -1027,11 +1028,11 @@ impl<I: LirInst + EmitAsm> CodeGenBase<I> {
         } else if own_section {
             self.push_directive(own_data_section(global, zero_init));
         } else if global.is_thread_local {
-            if matches!(global.init, Initializer::None) {
-                // Uninitialized TLS: .tbss section
+            if tls_zero {
+                // Zero-initialized TLS: .tbss section (@nobits)
                 self.push_directive(Directive::Tbss);
             } else {
-                // Initialized TLS: .tdata section
+                // Non-zero initialized TLS: .tdata section
                 self.push_directive(Directive::Tdata);
             }
         } else if global.is_const {
@@ -1096,6 +1097,10 @@ impl<I: LirInst + EmitAsm> CodeGenBase<I> {
         // addresses, matching gcc (ARCH-12).
         if size.is_zero() {
             self.push_directive(Directive::Zero(ByteSize::new(1)));
+        } else if tls_zero && named_section.is_none() {
+            // `.tbss` is `@nobits`: emit `.zero <size>` directly rather than
+            // per-element zero data directives.
+            self.push_directive(Directive::Zero(size));
         } else {
             self.emit_initializer_data(&global.init, size);
         }

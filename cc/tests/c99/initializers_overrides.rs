@@ -864,3 +864,74 @@ int main(void)
 "#;
     crate::common::compile_and_run_everywhere("c99_range_override", code);
 }
+
+#[test]
+fn c99_disjoint_union_override_deref_addr_and_zla_init() {
+    let code = r#"
+struct P { int x, y; };
+union U { int i; struct P p; };
+struct W { union U u; };
+struct Outer { int keep; union U u; };
+
+/* LINB-1: disjoint union member overrides (static). */
+union U g1 = { .i = 1, .p.y = 5 };
+struct W g2 = { .u.p.x = 1, .u.p.y = 2, .u.i = 9 };
+union U g3 = { .p.y = 5, .i = 1 };
+struct Outer g4 = { { 7 }, .u.p.y = 5, .u.i = 1 };
+struct Outer g5 = { .keep = 7, .u = { .p = { 1, 2 } }, .u.i = 9 };
+
+/* LINB-3: unary `*` in static address constants (6.6p9). */
+static void target_fn(void) {}
+static int mat[4][5];
+struct ArrHolder { int a[3]; };
+static struct ArrHolder holder;
+void (*t1)(void) = *target_fn;
+int *p2 = *mat;
+int *p3 = *(mat + 2);
+int *p4 = *&holder.a;
+int *p5 = *mat + 1;
+
+/* LINB-10: GNU zero-length array [0] is NOT sized by its initializer. */
+int zla_e[0] = { 1 };
+struct ZlaS { int n; int z[0]; };
+struct ZlaS zla_s = { 1, { 1, 2 } };
+
+int main(void) {
+    /* LINB-1 static checks */
+    if (g1.p.x != 0 || g1.p.y != 5) return 1;
+    if (g2.u.p.x != 9 || g2.u.p.y != 0) return 2;
+    if (g3.p.x != 1 || g3.p.y != 0) return 3;
+    if (g4.keep != 7 || g4.u.p.x != 1 || g4.u.p.y != 0) return 4;
+    if (g5.keep != 7 || g5.u.p.x != 9 || g5.u.p.y != 0) return 5;
+
+    /* LINB-1 automatic checks */
+    union U l1 = { .i = 1, .p.y = 5 };
+    struct W l2 = { .u.p.x = 1, .u.p.y = 2, .u.i = 9 };
+    union U l3 = { .p.y = 5, .i = 1 };
+    struct Outer l4 = { .keep = 7, .u.p.y = 5, .u.i = 1 };
+    struct Outer l5 = { .keep = 7, .u = { .p = { 1, 2 } }, .u.i = 9 };
+    if (l1.p.x != 0 || l1.p.y != 5) return 6;
+    if (l2.u.p.x != 9 || l2.u.p.y != 0) return 7;
+    if (l3.p.x != 1 || l3.p.y != 0) return 8;
+    if (l4.keep != 7 || l4.u.p.x != 1 || l4.u.p.y != 0) return 9;
+    if (l5.keep != 7 || l5.u.p.x != 9 || l5.u.p.y != 0) return 10;
+
+    /* LINB-3 static address checks */
+    if (t1 != target_fn) return 11;
+    if (p2 != &mat[0][0]) return 12;
+    if (p3 != &mat[2][0]) return 13;
+    if (p4 != &holder.a[0]) return 14;
+    if (p5 != &mat[0][1]) return 15;
+
+    /* LINB-10 zero-length array sizes */
+    if (sizeof(zla_e) != 0) return 16;
+    if (sizeof(zla_s) != sizeof(int) || zla_s.n != 1) return 17;
+
+    return 0;
+}
+"#;
+    crate::common::compile_and_run_everywhere(
+        "c99_disjoint_union_override_deref_addr_and_zla_init",
+        code,
+    );
+}

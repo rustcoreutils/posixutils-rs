@@ -4255,6 +4255,9 @@ pub(crate) struct GlobalStorage {
     pub(crate) is_const: bool,
     /// C11 `_Thread_local` / GCC `__thread`.
     pub(crate) is_thread_local: bool,
+    /// True when the declaration had no initializer (C17 6.9.2p2 tentative
+    /// definition); false when an initializer was written (even `{}` or `0`).
+    pub(crate) is_tentative: bool,
 }
 
 /// A global variable definition with full metadata
@@ -4274,6 +4277,10 @@ pub struct GlobalDef {
     /// `.rodata` (no relocations) or `.data.rel.ro` (relocations) instead of
     /// the writable `.data` section.
     pub is_const: bool,
+    /// True when no declaration of this global in the translation unit carried
+    /// an initializer (a C17 6.9.2p2 tentative definition). Distinguishes
+    /// `int y;` (`.comm` under `-fcommon`) from `int y = {};` (a definition).
+    pub is_tentative: bool,
     /// Explicit alignment from _Alignas specifier (None = use natural alignment)
     pub explicit_align: Option<u32>,
     /// `weak`, `used`, `section(...)`, `visibility(...)`.
@@ -4297,6 +4304,7 @@ impl GlobalDef {
             is_thread_local: false,
             is_static: false,
             is_const: false,
+            is_tentative: false,
             explicit_align: None,
             symbol_attrs: Default::default(),
             asm_before: 0,
@@ -4873,6 +4881,7 @@ impl Module {
             is_static,
             is_const,
             is_thread_local,
+            is_tentative,
         } = storage;
         let name = name.into();
         debug_assert!(
@@ -4884,7 +4893,7 @@ impl Module {
         // Check for existing tentative definition
         if let Some(existing) = self.global_mut(&name) {
             // Replace tentative definition with actual definition
-            if matches!(existing.init, Initializer::None) {
+            if existing.is_tentative {
                 debug_assert!(
                     types.types_compatible_qualified(existing.typ, typ),
                     "tentative definition type mismatch for '{name}'"
@@ -4892,6 +4901,7 @@ impl Module {
                 existing.typ = typ;
                 existing.init = init;
                 existing.is_static = is_static;
+                existing.is_tentative = is_tentative;
                 // Const-ness is a property of the declaration that ultimately
                 // provides storage: if either the tentative or the defining
                 // declaration declared the object `const`, the resulting
@@ -4907,7 +4917,7 @@ impl Module {
             }
             // A tentative definition after the definition refers to it
             // (6.9.2p2): `int y = 5; int y;` is one `y`.
-            if matches!(init, Initializer::None) {
+            if is_tentative {
                 existing.explicit_align = existing.explicit_align.max(align);
                 return;
             }
@@ -4916,6 +4926,7 @@ impl Module {
             .with_align(align)
             .with_static(is_static)
             .with_const(is_const);
+        def.is_tentative = is_tentative;
         if is_thread_local {
             def.is_thread_local = true;
         }
@@ -5994,6 +6005,7 @@ mod tests {
             is_static,
             is_const,
             is_thread_local,
+            is_tentative: false,
         }
     }
 
@@ -6004,7 +6016,18 @@ mod tests {
         let plain = storage(false, false, false);
 
         // Add a tentative definition (no initializer)
-        module.define_global(&types, "x", types.int_id, Initializer::None, None, plain);
+        let plain_tent = GlobalStorage {
+            is_tentative: true,
+            ..plain
+        };
+        module.define_global(
+            &types,
+            "x",
+            types.int_id,
+            Initializer::None,
+            None,
+            plain_tent,
+        );
         assert_eq!(module.globals.len(), 1);
         assert!(matches!(module.globals[0].init, Initializer::None));
 
@@ -6044,13 +6067,17 @@ mod tests {
         let tls = storage(false, false, true);
 
         // Add a TLS tentative definition
+        let tls_tent = GlobalStorage {
+            is_tentative: true,
+            ..tls
+        };
         module.define_global(
             &types,
             "tls_var",
             types.int_id,
             Initializer::None,
             None,
-            tls,
+            tls_tent,
         );
         assert_eq!(module.globals.len(), 1);
         assert!(matches!(module.globals[0].init, Initializer::None));
@@ -6098,7 +6125,10 @@ mod tests {
             int,
             Initializer::None,
             Some(16),
-            storage(true, true, true),
+            GlobalStorage {
+                is_tentative: true,
+                ..storage(true, true, true)
+            },
         );
         module.define_global(
             &types,
@@ -6121,7 +6151,10 @@ mod tests {
             int,
             Initializer::None,
             None,
-            storage(false, false, false),
+            GlobalStorage {
+                is_tentative: true,
+                ..storage(false, false, false)
+            },
         );
         module.define_global(
             &types,

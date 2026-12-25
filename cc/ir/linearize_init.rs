@@ -320,6 +320,7 @@ impl<'a> super::linearize::Linearizer<'a> {
                 is_static,
                 is_const,
                 is_thread_local: storage_class.contains(TypeModifiers::THREAD_LOCAL),
+                is_tentative: declarator.init.is_none(),
             };
             self.module.define_global(
                 self.types,
@@ -595,6 +596,23 @@ impl<'a> super::linearize::Linearizer<'a> {
                     // Returning `Initializer::None` here would put the object
                     // in .bss and make the pointer null, which is what made
                     // `&(struct P){1, 2}` segfault rather than fail to build.
+                    self.reject_initializer(expr);
+                    Initializer::None
+                }
+            }
+
+            ExprKind::Unary {
+                op: UnaryOp::Deref,
+                operand,
+            } if expr.typ.is_some_and(|t| self.types.decays(t)) => {
+                // C17 6.6p9: `*array` and `*func` decay to address constants.
+                if let Some((name, offset)) = self.eval_static_rvalue_address(operand) {
+                    if offset == 0 {
+                        Initializer::SymAddr(name)
+                    } else {
+                        Initializer::SymAddrOffset(name, offset)
+                    }
+                } else {
                     self.reject_initializer(expr);
                     Initializer::None
                 }
@@ -1181,7 +1199,6 @@ impl<'a> super::linearize::Linearizer<'a> {
             .types
             .array_extent(arr_typ)
             .known()
-            .filter(|&n| n > 0)
             .unwrap_or(units.len() + 1);
         let mut out = Vec::with_capacity(cap.min(units.len() + 1));
         for (i, &unit) in units.iter().take(cap).enumerate() {
@@ -1210,14 +1227,13 @@ impl<'a> super::linearize::Linearizer<'a> {
     ) -> ArrayInitGroups {
         let elem_type = self.types.base_type(array_typ).unwrap_or(self.types.int_id);
 
-        // An absent or zero bound is an array sized *by* this initializer -- an
-        // incomplete type `int a[] = {1, 2, 3}`, a flexible array member, or a
-        // GNU zero-length array -- so nothing in the list can be excess.
+        // Only an `Unknown` bound is sized by this initializer (`int a[]` or a
+        // flexible array member). A GNU zero-length array (`Known(0)`) has
+        // known capacity 0 (`LINB-10`).
         let last_index = self
             .types
             .array_extent(array_typ)
             .known()
-            .filter(|&n| n > 0)
             .map(|n| n as i64 - 1);
         let in_bounds = |idx: i64| last_index.is_none_or(|last| (0..=last).contains(&idx));
 
@@ -2147,7 +2163,16 @@ impl<'a> super::linearize::Linearizer<'a> {
                 let earlier = &merged[idx];
                 let earlier_span = earlier.byte_span();
                 if earlier_span.start >= later_span.end || later_span.start >= earlier_span.end {
-                    idx += 1;
+                    // Even when two union members' byte spans are disjoint
+                    // (e.g. `{ .i = 1, .p.y = 5 }`), naming a different member
+                    // of the same union supersedes the earlier member (`LINB-1`).
+                    if earlier.held.conflicts_with(&later.named)
+                        || earlier.named.conflicts_with(&later.named)
+                    {
+                        merged.remove(idx);
+                    } else {
+                        idx += 1;
+                    }
                     continue;
                 }
                 // Two *distinct* bit-fields are different objects even when
@@ -2687,7 +2712,7 @@ impl<'a> super::linearize::Linearizer<'a> {
                     if self.types.kind(typ) != TypeKind::Array || *index < 0 {
                         return None;
                     }
-                    if let Some(len) = self.types.array_extent(typ).known().filter(|&n| n > 0) {
+                    if let Some(len) = self.types.array_extent(typ).known() {
                         if (*index as usize) >= len {
                             return None;
                         }
@@ -3450,16 +3475,18 @@ mod tests {
 
     #[test]
     fn an_initializer_derived_bound_has_no_excess() {
-        // `int a[] = {1, 2, 3};` and a flexible array member are sized by the
-        // initializer, so every element belongs to the object.
+        // `int a[] = {1, 2, 3};` and a flexible array member (`Unknown`) are
+        // sized by the initializer, so every element belongs to the object.
         let indices = kept_indices(None, |types| {
             (1..=3).map(|v| positional(v, types)).collect()
         });
         assert_eq!(indices, vec![0, 1, 2]);
+        // A GNU zero-length array (`Known(0)`) has known capacity 0, so
+        // elements are excess and discarded (`LINB-10`).
         let indices = kept_indices(Some(0), |types| {
             (1..=3).map(|v| positional(v, types)).collect()
         });
-        assert_eq!(indices, vec![0, 1, 2]);
+        assert_eq!(indices, Vec::<i64>::new());
     }
 
     /// The static image of `int a[2] = {1, 2, 3};` is two elements wide, not

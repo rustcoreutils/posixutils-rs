@@ -1363,10 +1363,8 @@ impl<'a> Parser<'a> {
         }
         self.walk_initializer_elements(typ, &mut elements);
         let final_typ = if self.types.kind(typ) == TypeKind::Array
-            && matches!(
-                self.types.array_extent(typ),
-                ArrayExtent::Unknown | ArrayExtent::Known(0)
-            ) {
+            && self.types.array_extent(typ) == ArrayExtent::Unknown
+        {
             let elem_type = self.types.base_type(typ).unwrap_or(self.types.int_id);
             // `(char[]){"hi"}` is the string in braces (C17 6.7.9p14), three
             // characters, not an array of one element.

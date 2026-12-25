@@ -1478,3 +1478,53 @@ fn diagnostics_volatile_small_struct_assign_classify_type_and_memccpy_chk() {
     );
     assert!(darwin_ok.success, "{}", darwin_ok.stderr);
 }
+
+#[test]
+fn diagnostics_tls_tbss_fcommon_empty_braces_and_scalar_vector_designators() {
+    // LINB-7: zero-initialized `_Thread_local` goes in `.tbss`, not `.tdata`.
+    let tls_asm = crate::test_compile::asm_for(
+        "tls_zero_tbss",
+        "_Thread_local char big[1024] = {0};\n",
+        &["--target=x86_64-unknown-linux-gnu"],
+    );
+    assert!(
+        tls_asm.contains(".tbss"),
+        "zero-initialized TLS must go to .tbss:\n{tls_asm}"
+    );
+    assert!(
+        !tls_asm.contains(".tdata"),
+        "zero-initialized TLS must not go to .tdata:\n{tls_asm}"
+    );
+
+    // LINB-7: `int y = {};` with `-fcommon` is a definition (`.bss`), not `.comm`.
+    let fcommon_asm = crate::test_compile::asm_for(
+        "fcommon_empty_braces",
+        "int y = {};\nint tent;\n",
+        &["--target=x86_64-unknown-linux-gnu", "-fcommon"],
+    );
+    assert!(
+        !fcommon_asm.contains(".comm y,"),
+        "`int y = {{}};` is a definition, not a common symbol:\n{fcommon_asm}"
+    );
+    assert!(
+        fcommon_asm.contains(".comm tent,"),
+        "tentative `int tent;` under -fcommon should still be .comm:\n{fcommon_asm}"
+    );
+
+    // LINB-13: designators on scalar or vector initializers must be rejected.
+    compile_expect_error(
+        "scalar_field_designator",
+        "int x = { .a = 1 };\n",
+        "field name not in record or union initializer",
+    );
+    compile_expect_error(
+        "scalar_index_designator",
+        "int y = { [0] = 1 };\n",
+        "array index in non-array initializer",
+    );
+    compile_expect_error(
+        "vector_index_designator",
+        "typedef int v4i __attribute__((vector_size(16)));\nv4i v = { [0] = 1 };\n",
+        "array index in non-array initializer",
+    );
+}

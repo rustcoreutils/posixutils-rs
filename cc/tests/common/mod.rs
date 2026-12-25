@@ -747,9 +747,26 @@ pub fn compile_with_host_cc(name: &str, c17_unit: &str, host_unit: &str) -> Opti
 
 /// Run a child command with a wall-clock timeout so an infinite-loop miscompile
 /// fails with a named error instead of hanging CI.
+///
+/// Captures stdout/stderr via scratch files instead of pipes so a binary that
+/// writes more than the OS pipe buffer (~64 KiB) cannot deadlock while we poll
+/// `try_wait`.
 fn try_run_cmd_with_timeout(cmd: &mut Command, timeout: Duration) -> Option<std::process::Output> {
     use std::process::Stdio;
-    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let out_file = plib::tmp::Builder::new()
+        .prefix("c17_run_out_")
+        .tempfile()
+        .expect("stdout tempfile");
+    let err_file = plib::tmp::Builder::new()
+        .prefix("c17_run_err_")
+        .tempfile()
+        .expect("stderr tempfile");
+    cmd.stdout(Stdio::from(
+        out_file.as_file().try_clone().expect("clone stdout"),
+    ))
+    .stderr(Stdio::from(
+        err_file.as_file().try_clone().expect("clone stderr"),
+    ));
     // Retry briefly on ETXTBSY (parallel tests racing with linker fd close).
     let mut child = {
         let mut attempt = 0;
@@ -767,7 +784,15 @@ fn try_run_cmd_with_timeout(cmd: &mut Command, timeout: Duration) -> Option<std:
     let start = Instant::now();
     loop {
         match child.try_wait().expect("try_wait failed") {
-            Some(_) => return Some(child.wait_with_output().expect("wait_with_output failed")),
+            Some(status) => {
+                let stdout = std::fs::read(out_file.path()).unwrap_or_default();
+                let stderr = std::fs::read(err_file.path()).unwrap_or_default();
+                return Some(std::process::Output {
+                    status,
+                    stdout,
+                    stderr,
+                });
+            }
             None if start.elapsed() >= timeout => {
                 let _ = child.kill();
                 let _ = child.wait();
@@ -874,16 +899,17 @@ pub fn assert_matches_host_cc(name: &str, src: &str, opt: &str) -> Vec<u8> {
 pub fn aarch64_cross_available() -> bool {
     static AVAILABLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *AVAILABLE.get_or_init(|| {
-        ["aarch64-linux-gnu-gcc", "qemu-aarch64-static"]
-            .iter()
-            .all(|tool| {
-                Command::new("sh")
-                    .arg("-c")
-                    .arg(format!("command -v {tool} >/dev/null 2>&1"))
-                    .status()
-                    .map(|st| st.success())
-                    .unwrap_or(false)
-            })
+        std::path::Path::new("/usr/aarch64-linux-gnu/include").is_dir()
+            && ["aarch64-linux-gnu-gcc", "qemu-aarch64-static"]
+                .iter()
+                .all(|tool| {
+                    Command::new("sh")
+                        .arg("-c")
+                        .arg(format!("command -v {tool} >/dev/null 2>&1"))
+                        .status()
+                        .map(|st| st.success())
+                        .unwrap_or(false)
+                })
     })
 }
 

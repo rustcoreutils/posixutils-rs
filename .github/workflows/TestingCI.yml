@@ -75,7 +75,7 @@ jobs:
       - name: Install cross-compiler and clang
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends clang gcc-aarch64-linux-gnu qemu-user-static
+          sudo apt-get install -y --no-install-recommends clang gcc-aarch64-linux-gnu libc6-dev-arm64-cross qemu-user-static
       - name: System info
         run: |
           echo "=== Architecture ==="

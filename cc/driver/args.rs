@@ -1868,7 +1868,6 @@ fn query_target(raw_args: &[String]) -> Target {
     })
 }
 
-/// gcc's `-v` report of where `#include` looks, in the order c17 looks there.
 /// Put `query` to the host driver and pass on its answer and exit status.
 fn forward_to_host_driver(query: &str) -> i32 {
     match linkargs::host_driver().arg(query).output() {

@@ -1186,12 +1186,14 @@ fn include_search_list(args: &Args, target: &Target) -> String {
     out
 }
 
-/// named only the letter it stopped at: configure's `-qversion` probe logged
-/// `error: unexpected argument '-q' found`. Build logs are read by people
-/// looking for which program said what, so every refusal carries `c17:`, and
-/// an unknown option is refused in gcc's words. (A missing value never
-/// reaches clap: `preprocess_args_from` refuses it, in the user's spelling.)
-/// The status is gcc's 1, not clap's 2.
+/// Parse the command line or exit with gcc-style diagnostics.
+///
+/// Clap's own short-option diagnostics named only the letter it stopped at:
+/// configure's `-qversion` probe logged `error: unexpected argument '-q' found`.
+/// Build logs are read by people looking for which program said what, so every
+/// refusal carries `c17:`, and an unknown option is refused in gcc's words. (A
+/// missing value never reaches clap: `preprocess_args_from` refuses it, in the
+/// user's spelling.) The status is gcc's 1, not clap's 2.
 fn parse_args(argv: Vec<String>) -> Args {
     use clap::error::ErrorKind;
     match try_parse(&argv) {
@@ -1253,6 +1255,7 @@ struct Operand {
     kind: OperandKind,
 }
 
+/// Whether `kind` bypasses the linker when `link_phase` is false, meaning
 /// that the driver itself must check it exists.
 ///
 /// gcc errors "linker input file not found" for a missing linker input when

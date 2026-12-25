@@ -126,3 +126,84 @@ int main(void)
 "#,
     );
 }
+
+/// Variably-modified pointers inferred by `__auto_type` or returned out of a
+/// GNU statement expression must preserve their runtime VLA extents for
+/// subsequent `sizeof` and subscript stride calculations (GCC `auto-type-1.c`
+/// and `vla-stexp-{4,6,7,9}.c`).
+#[test]
+fn auto_type_and_stmt_expr_variably_modified_extents() {
+    compile_and_run_everywhere(
+        "auto_type_stmt_expr_vm",
+        r#"
+#include <stdlib.h>
+
+#define ARRAY_SIZE(x) (sizeof(x) / sizeof((x)[0]))
+
+static const int grid[9][2] = {
+    { 0, 0 },
+    { 1, 0 }, { 0, 1 }, { -1, 0 }, { 0, -1 },
+    { 1, 1 }, { -1, 1 }, { -1, -1 }, { 1, -1 },
+};
+
+int main(void)
+{
+    /* __auto_type from a variably-modified cast (auto-type-1.c) */
+    int i = 1;
+    __auto_type p = (int (*)[++i])0;
+    if (i != 2) return 1;
+    if (sizeof(*p) != 2 * sizeof(int)) return 2;
+
+    /* __auto_type from a VM pointer expression */
+    unsigned int u = 10;
+    int vla[u][u];
+    int (*vp)[u] = &vla[0];
+    __auto_type vpp = ++vp;
+    if (vp != &vla[1] || vpp != &vla[1]) return 3;
+    if (sizeof(*vpp) != 10 * sizeof(int)) return 4;
+
+    /* sizeof of dereferenced VLA returned out of a statement expression */
+    int n = 0;
+    if (sizeof *({ n = 10; int x[n]; &x; }) != 10 * sizeof(int))
+        return 5;
+
+    /* Subscript stride and sizeof on VM pointer escaping a statement expr */
+    char *buf = malloc(20 * 20);
+    if (!buf) return 6;
+    int cell = (*({
+        int m = 20;
+        char (*x)[m][m] = (char (*)[m][m])buf;
+        (*x)[12][1] = 7;
+        (*x)[0][1] = 0;
+        x;
+    }))[12][1];
+    if (cell != 7) return 7;
+    if (sizeof(*({
+        int m = 20;
+        char (*x)[m][m] = (char (*)[m][m])buf;
+        x;
+    })) != 400)
+        return 8;
+    free(buf);
+
+    /* __auto_type initialized from dereferenced VM statement expression */
+    const int *flat = &grid[0][0];
+    __auto_type xx = (*({ int N = 2; (const int (*)[9][N])flat; }));
+    if (xx[1][0] != 1 || xx[2][1] != 1) return 9;
+    if (ARRAY_SIZE(xx[1]) != 2) return 10;
+    if (ARRAY_SIZE(*({ int N = 2; (const int (*)[9][N])flat; })[1]) != 2)
+        return 11;
+
+    /* Multi-level dereference and pointer-add on VM statement expression */
+    if (sizeof((*({ int N = 2; int (*x)[9][N] = 0; x; })[1])) != 2 * sizeof(int))
+        return 12;
+    if (sizeof((*({ int N = 2; int (*x)[9][N] = 0; x; }))) != 18 * sizeof(int))
+        return 13;
+    if (sizeof(*((*({ int N = 2; int (*x)[9][N] = 0; x; }) + 0))) != 2 * sizeof(int))
+        return 14;
+
+    return 0;
+}
+"#,
+    );
+}

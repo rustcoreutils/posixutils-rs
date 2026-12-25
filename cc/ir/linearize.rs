@@ -986,6 +986,11 @@ pub struct Linearizer<'a> {
     /// The value each GNU range value ([`ExprKind::RangeValue`]) of the
     /// function being linearized was evaluated to, by its id.
     pub(crate) range_values: HashMap<u32, PseudoId>,
+    /// Recorded variably-modified array extents preserved across scope exits
+    /// (e.g. a VLA or VM pointer declared inside a GNU statement expression
+    /// whose value escapes to an enclosing `sizeof`, subscript, or
+    /// `__auto_type`).
+    pub(crate) escaped_vm_groups: HashMap<SymbolId, Vec<VmArrayGroup>>,
 }
 
 /// One compilation of a function definition other than its own: a
@@ -1064,6 +1069,7 @@ impl<'a> Linearizer<'a> {
             isa: target.x86_isa,
             clone_statics: None,
             range_values: HashMap::new(),
+            escaped_vm_groups: HashMap::new(),
         }
     }
 
@@ -1116,6 +1122,11 @@ impl<'a> Linearizer<'a> {
         self.end_lifetimes();
         if let Some(local_scope) = self.local_scope_stack.pop() {
             for (sym, prev) in local_scope.entries.into_iter().rev() {
+                if let Some(old) = self.locals.get(&sym) {
+                    if !old.vm_groups.is_empty() {
+                        self.escaped_vm_groups.insert(sym, old.vm_groups.clone());
+                    }
+                }
                 match prev {
                     Some(info) => {
                         self.locals.insert(sym, info);
@@ -2166,6 +2177,7 @@ impl<'a> Linearizer<'a> {
         self.locals.clear();
         self.sve_locals.clear();
         self.vm_typedef_dims.clear();
+        self.escaped_vm_groups.clear();
         self.local_scope_stack.clear();
         self.full_expr_temps.clear();
         self.current_bb = None;
@@ -4550,19 +4562,31 @@ impl<'a> Linearizer<'a> {
         acc
     }
 
+    /// Recorded variably-modified array groups for `sym`, checking active
+    /// locals first and falling back to extents preserved across a popped
+    /// scope (such as a GNU statement expression whose value escaped).
+    pub(crate) fn vm_groups_of(&self, sym: SymbolId) -> Option<&[VmArrayGroup]> {
+        if let Some(info) = self.locals.get(&sym) {
+            if !info.vm_groups.is_empty() {
+                return Some(&info.vm_groups);
+            }
+        }
+        self.escaped_vm_groups
+            .get(&sym)
+            .filter(|groups| !groups.is_empty())
+            .map(Vec::as_slice)
+    }
+
     /// Stride for one index step into `ptr_expr`, when what it denotes is a
     /// variably-modified array reached by indexing a local.
     ///
     /// One step spans the object one step further in, whether `ptr_expr` is
     /// a pointer or an array that decays to one.
     fn vm_index_stride(&mut self, ptr_expr: &Expr) -> Option<PseudoId> {
-        let (symbol_id, depth) = ptr_expr.vm_index_base(self.types, &|sym| {
-            self.locals
-                .get(&sym)
-                .is_some_and(|info| !info.vm_groups.is_empty())
-        })?;
-        let info = self.locals.get(&symbol_id)?;
-        let (dims, elem) = Self::vm_dims_at(info, depth + 1)?;
+        let (symbol_id, depth) =
+            ptr_expr.vm_index_base(self.types, &|sym| self.vm_groups_of(sym).is_some())?;
+        let groups = self.vm_groups_of(symbol_id)?;
+        let (dims, elem) = Self::vm_dims_at(groups, depth + 1)?;
         let dims = dims.to_vec();
         self.vm_extent_size(&dims, elem)
     }
@@ -4589,26 +4613,23 @@ impl<'a> Linearizer<'a> {
     /// whose declaration recorded extents. A pointer's are those of what it
     /// points at, one step further in than the pointer itself.
     pub(crate) fn vm_type_extents(&self, expr: &Expr) -> Option<(Vec<VmDim>, TypeId)> {
-        let (symbol_id, depth) = expr.vm_index_base(self.types, &|sym| {
-            self.locals
-                .get(&sym)
-                .is_some_and(|info| !info.vm_groups.is_empty())
-        })?;
-        let info = self.locals.get(&symbol_id)?;
+        let (symbol_id, depth) =
+            expr.vm_index_base(self.types, &|sym| self.vm_groups_of(sym).is_some())?;
+        let groups = self.vm_groups_of(symbol_id)?;
         let mut ptr_layers = 0isize;
         let mut cur = self.expr_type(expr);
         while self.types.kind(cur) == TypeKind::Pointer {
             cur = self.types.base_type(cur)?;
             ptr_layers += 1;
         }
-        let (dims, elem) = Self::vm_dims_at(info, depth + ptr_layers)?;
+        let (dims, elem) = Self::vm_dims_at(groups, depth + ptr_layers)?;
         Some((dims.to_vec(), elem))
     }
 
     /// The extents and innermost element type of the array group starting at
-    /// or spanning `level` index/dereference steps into the local `info`.
-    fn vm_dims_at(info: &LocalVarInfo, level: isize) -> Option<(&[VmDim], TypeId)> {
-        for group in &info.vm_groups {
+    /// or spanning `level` index/dereference steps into `groups`.
+    fn vm_dims_at(groups: &[VmArrayGroup], level: isize) -> Option<(&[VmDim], TypeId)> {
+        for group in groups {
             if let Ok(off) = usize::try_from(level - group.start_depth) {
                 if off < group.dims.len() {
                     return Some((&group.dims[off..], group.elem_type));
@@ -7586,12 +7607,9 @@ impl<'a> Linearizer<'a> {
     }
 
     fn vm_object_variable_dim(&self, object: &Expr, target_var_idx: usize) -> Option<VmDim> {
-        let (symbol_id, base_depth) = object.vm_index_base(self.types, &|sym| {
-            self.locals
-                .get(&sym)
-                .is_some_and(|info| !info.vm_groups.is_empty())
-        })?;
-        let info = self.locals.get(&symbol_id)?;
+        let (symbol_id, base_depth) =
+            object.vm_index_base(self.types, &|sym| self.vm_groups_of(sym).is_some())?;
+        let groups = self.vm_groups_of(symbol_id)?;
         let mut cur = self.expr_type(object);
         let mut depth = base_depth;
         let mut seen = 0usize;
@@ -7604,7 +7622,7 @@ impl<'a> Linearizer<'a> {
                 TypeKind::Array => {
                     if self.types.array_extent(cur) == ArrayExtent::Variable {
                         if seen == target_var_idx {
-                            return Self::vm_dims_at(info, depth)
+                            return Self::vm_dims_at(groups, depth)
                                 .and_then(|(dims, _)| dims.first().copied());
                         }
                         seen += 1;

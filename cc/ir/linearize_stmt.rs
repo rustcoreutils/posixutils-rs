@@ -586,8 +586,39 @@ impl<'a> super::linearize::Linearizer<'a> {
                         }
                     }
                 });
+                // A declaration whose variably-modified type was inferred from
+                // its initializer (`__auto_type p = (int (*)[++i])0;` or
+                // `__auto_type xx = *({ ... });`) has no declarator `vla_sizes`;
+                // inherit the runtime extents recorded while evaluating `init`.
+                if declarator.vla_sizes.is_empty() && self.types.total_vm_variable_levels(typ) > 0 {
+                    self.inherit_vm_groups(declarator.symbol, init);
+                }
             }
             self.register_cleanup(declarator);
+        }
+    }
+
+    /// Copy variably-modified array extents from `init` onto `symbol`,
+    /// adjusting each group's `start_depth` by `init`'s index/dereference depth.
+    fn inherit_vm_groups(&mut self, symbol: SymbolId, init: &Expr) {
+        let Some((src_sym, depth)) =
+            init.vm_index_base(self.types, &|sym| self.vm_groups_of(sym).is_some())
+        else {
+            return;
+        };
+        let Some(src_groups) = self.vm_groups_of(src_sym) else {
+            return;
+        };
+        let shifted: Vec<super::linearize::VmArrayGroup> = src_groups
+            .iter()
+            .map(|g| super::linearize::VmArrayGroup {
+                start_depth: g.start_depth - depth,
+                dims: g.dims.clone(),
+                elem_type: g.elem_type,
+            })
+            .collect();
+        if let Some(info) = self.locals.get_mut(&symbol) {
+            info.vm_groups = shifted;
         }
     }
 

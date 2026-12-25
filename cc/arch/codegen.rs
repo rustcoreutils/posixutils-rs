@@ -2070,6 +2070,164 @@ fn undefined_operand_name(name: &str) -> String {
     format!("undefined named operand '{name}'")
 }
 
+/// Configuration passed once to [`create_codegen`] (BECORE-12).
+#[derive(Debug, Clone, Default)]
+pub struct CodegenOptions {
+    pub cfi: crate::target::Cfi,
+    pub pic: bool,
+    pub tls: crate::target::TlsPolicy,
+    pub verbose_asm: bool,
+    pub cf_protection: crate::target::CfProtection,
+    pub stack_clash: Option<crate::target::StackClash>,
+    pub stack_protector: crate::target::StackProtection,
+    pub profiling: Option<crate::target::Profiling>,
+    pub optimizing: bool,
+    pub layout: crate::target::ObjectLayout,
+    pub shape: crate::target::FunctionShape,
+}
+
+impl<I: LirInst> CodeGenBase<I> {
+    /// Apply common unit-level options to the shared codegen state.
+    pub fn apply_options(&mut self, opts: &CodegenOptions) {
+        self.cfi = opts.cfi;
+        self.tls = opts.tls;
+        self.verbose_asm = opts.verbose_asm;
+        self.cf_protection = opts.cf_protection;
+        self.stack_clash = opts.stack_clash;
+        self.stack_protector = opts.stack_protector;
+        self.optimizing = opts.optimizing;
+        self.layout = opts.layout;
+        self.shape = opts.shape;
+    }
+}
+
+/// Architecture hooks plugged into [`generate_unit`] so both backends share
+/// one translation-unit driver (BECORE-12).
+pub(super) trait UnitBackend<I: LirInst> {
+    fn base(&self) -> &CodeGenBase<I>;
+    fn base_mut(&mut self) -> &mut CodeGenBase<I>;
+    fn pic_mode(&self) -> bool;
+
+    /// Populate architecture-specific unit tables (extern/TLS/global-reg/align
+    /// sets) after `CodeGenBase` has planned thread-locals.
+    fn prepare_unit(&mut self, module: &Module, types: &TypeTable);
+
+    /// Whether `func` wants an indirect-branch landing pad under the current
+    /// target options.
+    fn wants_branch_target(&self, func: &Function) -> bool;
+
+    fn emit_header(&mut self);
+    fn emit_global(&mut self, global: &crate::ir::GlobalDef, types: &TypeTable);
+    fn emit_function(&mut self, func: &Function, types: &TypeTable);
+
+    /// Emit any constant pools accumulated during function emission (e.g.
+    /// x86-64 x87/binary128/double constants).
+    fn emit_constant_pools(&mut self) {}
+
+    /// Emit any post-EH-table unit trailer (e.g. x86-64 retpoline thunks).
+    fn emit_unit_trailer(&mut self) {}
+
+    /// Optional ELF `.note.gnu.property` feature bits (CET / BTI / PAC).
+    fn feature_bits(&self) -> Option<u32>;
+}
+
+/// Shared translation-unit code-generation driver (BECORE-12).
+pub(super) fn generate_unit<I: LirInst + EmitAsm, B: UnitBackend<I>>(
+    backend: &mut B,
+    module: &Module,
+    types: &TypeTable,
+    strings: &crate::strings::StringTable,
+) -> String {
+    let pic_mode = backend.pic_mode();
+    {
+        let base = backend.base_mut();
+        base.output.clear();
+        base.clear_lir();
+        base.reset_debug_state();
+        base.emit_debug = module.debug;
+        base.verbatim_symbols = module.verbatim_symbols.iter().cloned().collect();
+        base.plan_thread_locals(module);
+    }
+
+    backend.prepare_unit(module, types);
+
+    let optimizing = backend.base().optimizing;
+    let branch_targets =
+        crate::arch::branch_targets::BranchTargets::plan(module, optimizing, |f| {
+            backend.wants_branch_target(f)
+        });
+    {
+        let base = backend.base_mut();
+        base.plan_named_sections(module, pic_mode);
+        base.plan_local_binding(module);
+        base.branch_targets = branch_targets;
+    }
+
+    backend.emit_header();
+    backend.base_mut().emit_file_table(module);
+
+    // Definitions in runs between file-scope asm statements: each run's
+    // globals, then its functions, then the asm after it.
+    for run in 0..=module.toplevel_asm.len() {
+        for global in module.globals.iter().filter(|g| g.asm_before == run) {
+            backend.emit_global(global, types);
+        }
+        if run == 0 {
+            backend.base_mut().emit_unit_data(module);
+        }
+        for func in module
+            .functions
+            .iter()
+            .filter(|f| f.emit && f.asm_before == run)
+        {
+            backend.emit_function(func, types);
+        }
+        backend.base_mut().emit_toplevel_asm(module, run);
+    }
+
+    backend.base_mut().emit_text_end(module);
+    backend.base_mut().emit_init_arrays(&module.functions);
+    backend.emit_constant_pools();
+
+    if module.debug {
+        let producer = format!("c17 {}", env!("CARGO_PKG_VERSION"));
+        let source_name = module.source_name.as_deref().unwrap_or("unknown");
+        let comp_dir = module.comp_dir.as_deref().unwrap_or(".");
+
+        let base = backend.base_mut();
+        let (low_pc, high_pc) = if module.functions.is_empty() || base.layout.function_sections {
+            (None, None)
+        } else {
+            (Some(".Ltext0"), Some(".Ltext_end"))
+        };
+
+        super::dwarf::generate_abbrev_table(base);
+        let fns = std::mem::take(&mut base.fn_dies);
+        let unit = super::dwarf::UnitInfo {
+            producer: &producer,
+            source_name,
+            comp_dir,
+            low_pc_label: low_pc,
+            high_pc_label: high_pc,
+            globals: &module.globals,
+            strings,
+        };
+        super::dwarf::generate_debug_info(base, &unit, &fns, types);
+    }
+
+    backend.base_mut().emit_eh_tables(pic_mode);
+    backend.emit_unit_trailer();
+    let feature_bits = backend.feature_bits();
+    let base = backend.base_mut();
+    base.push_directive(Directive::UnitEnd);
+    if let Some(bits) = feature_bits {
+        base.push_directive(Directive::FeatureNote(bits));
+    }
+
+    base.emit_all();
+    base.output.clone()
+}
+
 // CodeGenerator Trait
 
 /// Trait for architecture-specific code generators
@@ -2084,44 +2242,6 @@ pub trait CodeGenerator {
 
     /// The stack use of each function [`Self::generate`] emitted, in order.
     fn stack_usage(&self) -> &[super::stack_usage::StackUsage];
-
-    /// Set where the CFI procedures and their frame rules go, if anywhere.
-    fn set_cfi(&mut self, cfi: crate::target::Cfi);
-
-    /// Set position-independent code mode (for shared libraries and PIE)
-    fn set_pic_mode(&mut self, pic: bool);
-
-    /// Set what thread-local accesses may assume, which selects their model.
-    fn set_tls_policy(&mut self, tls: crate::target::TlsPolicy);
-
-    /// Set `-fverbose-asm`: annotate the generated instructions.
-    fn set_verbose_asm(&mut self, verbose: bool);
-
-    /// Set `-fcf-protection`.
-    fn set_cf_protection(&mut self, cf_protection: crate::target::CfProtection);
-
-    /// Set `-fstack-clash-protection`.
-    fn set_stack_clash(&mut self, stack_clash: Option<crate::target::StackClash>);
-
-    /// Set the `-fstack-protector` level.
-    fn set_stack_protector(&mut self, protection: crate::target::StackProtection);
-
-    /// Set `-pg` and the shape of its call. A target whose call is an
-    /// ordinary one has it put into the IR instead
-    /// (`arch::mapping::call_profiler`), and ignores this.
-    fn set_profiling(&mut self, _profiling: Option<crate::target::Profiling>) {}
-
-    /// Say whether the unit is optimized. Branch protection reads it: as in
-    /// gcc, only optimization finds a static function needs no landing pad.
-    fn set_optimizing(&mut self, on: bool);
-
-    /// Set `-ffunction-sections`, `-fdata-sections`, `-fcommon` and
-    /// `-fno-plt`.
-    fn set_object_layout(&mut self, layout: crate::target::ObjectLayout);
-
-    /// Set how each function begins and ends: `-falign-functions`,
-    /// `-fpatchable-function-entry=` and their kin.
-    fn set_function_shape(&mut self, shape: crate::target::FunctionShape);
 }
 
 /// The alignment, in bytes, a global definition is emitted at: an explicit
@@ -2408,29 +2528,14 @@ pub fn asm_comment_prefix(target: &Target) -> &'static str {
     }
 }
 
-/// Create a code generator for the given target
-pub fn create_codegen(
-    target: Target,
-    cfi: crate::target::Cfi,
-    pic_mode: bool,
-    tls: crate::target::TlsPolicy,
-    verbose_asm: bool,
-    cf_protection: crate::target::CfProtection,
-    stack_clash: Option<crate::target::StackClash>,
-) -> Box<dyn CodeGenerator> {
+/// Create a code generator for the given target and options (BECORE-12).
+pub fn create_codegen(target: Target, opts: CodegenOptions) -> Box<dyn CodeGenerator> {
     use crate::target::Arch;
 
-    let mut codegen: Box<dyn CodeGenerator> = match target.arch {
-        Arch::X86_64 => Box::new(super::x86_64::codegen::X86_64CodeGen::new(target)),
-        Arch::Aarch64 => Box::new(super::aarch64::codegen::Aarch64CodeGen::new(target)),
-    };
-    codegen.set_cfi(cfi);
-    codegen.set_pic_mode(pic_mode);
-    codegen.set_tls_policy(tls);
-    codegen.set_verbose_asm(verbose_asm);
-    codegen.set_cf_protection(cf_protection);
-    codegen.set_stack_clash(stack_clash);
-    codegen
+    match target.arch {
+        Arch::X86_64 => Box::new(super::x86_64::codegen::X86_64CodeGen::new(target, opts)),
+        Arch::Aarch64 => Box::new(super::aarch64::codegen::Aarch64CodeGen::new(target, opts)),
+    }
 }
 
 /// Compute the actual byte extent emitted by `emit_initializer_data(init, size)`.

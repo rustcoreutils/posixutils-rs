@@ -14,7 +14,7 @@
 //
 
 use crate::target::{Arch, Os, Target};
-use crate::types::{TypeId, TypeKind, TypeTable};
+use crate::types::{TypeId, TypeTable};
 use crate::units::{Align, Bits, ByteSize};
 use std::fmt::{self, Write};
 
@@ -128,25 +128,6 @@ impl fmt::Display for OperandSize {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{}", self.bits())
     }
-}
-
-/// How many of a composite's `total` bytes the eightbyte starting at `at`
-/// carries.
-///
-/// An eightbyte of a composite parameter travels in a whole register, but the
-/// last eightbyte of a composite whose size is not a multiple of eight holds
-/// fewer bytes than the register does -- four of `struct { int a, b, c; }`,
-/// five of a thirteen-byte one. Storing the register's eight regardless is
-/// what wrote past the object's local, whose slot is rounded up only to the
-/// type's own alignment.
-///
-/// Zero for an eightbyte past the end, which a class vector longer than the
-/// object cannot produce but a caller need not prove.
-pub fn eightbyte_bytes(total: ByteSize, at: ByteSize) -> ByteSize {
-    let eight = ByteSize::new(8);
-    total
-        .checked_sub(at)
-        .map_or(ByteSize::ZERO, |rest| rest.min(eight))
 }
 
 // Floating-Point Format (unified with crate::float::FpFormat)
@@ -496,88 +477,6 @@ pub fn plan_parallel_moves<R: Copy + Eq>(moves: &[(Option<R>, Option<R>)]) -> Ve
 }
 
 // Complex Type Helpers
-
-/// How many SSE registers a complex argument occupies under System V AMD64.
-///
-/// §3.2.3 classifies the three complex types differently, and only
-/// `double _Complex` is the familiar register pair:
-///
-/// - `float _Complex` is 8 bytes: **one** eightbyte, so one XMM holds both
-///   halves packed into its low 64 bits.
-/// - `double _Complex` is 16 bytes: two eightbytes, two XMMs.
-/// - `long double _Complex` is COMPLEX_X87 and passed in memory, so it takes
-///   **no** SSE register. An x87 value has no XMM form at all — trying to move
-///   one through an XMM is what produced the invalid `movt %xmm0` mnemonic.
-pub fn complex_sse_regs(types: &TypeTable, complex_typ: TypeId) -> usize {
-    let base = types.complex_base(complex_typ);
-    // GNU `_Complex int` and friends occupy general registers, not SSE ones.
-    if types.is_integer(base) {
-        return 0;
-    }
-    match types.kind(base) {
-        TypeKind::LongDouble => 0,
-        // Two binary128 halves are 32 bytes, over the two-eightbyte limit that
-        // makes a value register-passable at all.
-        TypeKind::Float128 => 0,
-        _ if types.value_bits(complex_typ) <= Bits::new(64) => 1,
-        _ => 2,
-    }
-}
-
-/// Bytes this type occupies when it is passed in memory (MEMORY class), or
-/// `None` when it is passed in registers.
-///
-/// Two kinds qualify: an aggregate the ABI classifies MEMORY, and
-/// `long double _Complex`, which System V classifies COMPLEX_X87. Both are
-/// copied onto the stack by value, so they share one code path.
-///
-/// The aggregate half asks the classifier rather than testing the size: an
-/// aggregate of two eightbytes or fewer is MEMORY too when one of them holds a
-/// `long double`, and a size test cannot see that.
-///
-/// Only the x86-64 backend calls this, which is why it may ask System V
-/// directly.
-pub fn memory_class_bytes(types: &TypeTable, typ: TypeId) -> Option<ByteSize> {
-    if crate::abi::param_is_memory_class(typ, types)
-        || (types.is_complex_float(typ) && complex_sse_regs(types, typ) == 0)
-    {
-        return Some(types.byte_size(typ));
-    }
-    None
-}
-
-/// Get FpFormat and element offset for a complex type's components.
-/// Returns (FpFormat for each component, byte offset to imaginary part).
-///
-/// For long double _Complex, the offset depends on the target:
-/// - x86-64: 80-bit extended precision, padded to 16 bytes per element
-/// - AArch64/Linux: 128-bit IEEE quad precision, 16 bytes per element
-/// - AArch64/macOS: 64-bit (same as double), 8 bytes per element
-pub fn complex_fp_info(types: &TypeTable, target: &Target, complex_typ: TypeId) -> (FpFormat, i64) {
-    let base = types.complex_base(complex_typ);
-    match types.kind(base) {
-        TypeKind::Float16 => (FpFormat::Binary16, 2),
-        TypeKind::Float => (FpFormat::Binary32, 4),
-        TypeKind::Double => (FpFormat::Binary64, 8),
-        // binary128 is a whole vector register on every target that has it.
-        TypeKind::Float128 => (FpFormat::Binary128, 16),
-        TypeKind::LongDouble => {
-            // On macOS AArch64, long double == double
-            if target.os == Os::MacOS && target.arch == Arch::Aarch64 {
-                (FpFormat::Binary64, 8)
-            } else if target.arch == Arch::Aarch64 {
-                // AArch64 base standard: IEEE binary128 in a whole Q register.
-                // Returning Extended here sent quad loads and stores down the
-                // x87 path, which does not exist on this target.
-                (FpFormat::Binary128, 16)
-            } else {
-                // x86-64: 80-bit extended precision, padded to 16 bytes.
-                (FpFormat::X87Extended, 16)
-            }
-        }
-        _ => (FpFormat::Binary64, 8), // fallback
-    }
-}
 
 // Labels and Symbols
 
@@ -2160,37 +2059,6 @@ mod tests {
                 .map(|(i, &(_, src))| src.map_or(100 + i as u32, u32::from))
                 .collect();
             assert_eq!(run_parallel_moves(moves), want, "{moves:?}");
-        }
-    }
-
-    /// The last register of a composite parameter carries what is left of the
-    /// object, not a whole eightbyte.
-    ///
-    /// The prologue stores each eightbyte from the register it arrived in, and
-    /// a slot is rounded up only to the type's own alignment -- four for
-    /// `struct { int a, b, c; }` -- so a store as wide as the register writes
-    /// four bytes past a twelve-byte local.
-    #[test]
-    fn test_eightbyte_bytes_stops_at_the_end_of_the_object() {
-        let at =
-            |total: u64, at: u64| eightbyte_bytes(ByteSize::new(total), ByteSize::new(at)).get();
-        // A multiple of eight fills every register it takes.
-        assert_eq!(at(16, 0), 8);
-        assert_eq!(at(16, 8), 8);
-        // Twelve and thirteen do not: the second register holds four and five.
-        assert_eq!(at(12, 0), 8);
-        assert_eq!(at(12, 8), 4);
-        assert_eq!(at(13, 8), 5);
-        // Under a register's worth the one register holds the whole object.
-        assert_eq!(at(3, 0), 3);
-        // Past the end is nothing at all, never a negative width.
-        assert_eq!(at(12, 16), 0);
-        assert_eq!(at(0, 0), 0);
-
-        // The eightbytes of any size account for it exactly.
-        for total in 1..=64u64 {
-            let sum: u64 = (0..8).map(|i| at(total, i * 8)).sum();
-            assert_eq!(sum, total, "the eightbytes of {total} must cover it");
         }
     }
 

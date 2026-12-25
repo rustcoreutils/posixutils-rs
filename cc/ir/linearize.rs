@@ -1943,7 +1943,7 @@ impl<'a> Linearizer<'a> {
         );
         let arrived_by_value = stacked
             || !abi.indirect_param_is_reference()
-                && crate::arch::lir::memory_class_bytes(self.types, typ).is_some();
+                && crate::abi::memory_class_bytes(self.types, typ).is_some();
         if arrived_by_value {
             // Passed by value on the stack. `arg_pseudo` is an IncomingArg
             // naming the struct data; take its address, then copy each

@@ -1332,7 +1332,10 @@ mod tests {
     /// A code generator in which `SYM` is a local object and `PTR` a pointer
     /// value, placed at `sym_loc` and `ptr_loc`.
     fn codegen(sym_loc: Loc, ptr_loc: Loc) -> X86_64CodeGen {
-        let mut cg = X86_64CodeGen::new(Target::new(Arch::X86_64, Os::Linux));
+        let mut cg = X86_64CodeGen::new(
+            Target::new(Arch::X86_64, Os::Linux),
+            crate::arch::codegen::CodegenOptions::default(),
+        );
         cg.pseudos = PseudoTable::new(&[Pseudo::sym(SYM, "x".into()), Pseudo::reg(PTR, 2)]);
         cg.locations.set(SYM, sym_loc);
         cg.locations.set(PTR, ptr_loc);

@@ -12,9 +12,10 @@
 use super::codegen::X86_64CodeGen;
 use super::lir::{GpOperand, MemAddr, ShiftCount, X86Inst, XmmOperand};
 use super::regalloc::{Loc, Reg, XmmReg};
+use crate::abi::{complex_fp_info, complex_sse_regs, memory_class_bytes};
 use crate::abi::{ArgClass, RegClass};
 use crate::arch::eh::CallArgsArea;
-use crate::arch::lir::{complex_fp_info, FpFormat, OperandSize};
+use crate::arch::lir::{FpFormat, OperandSize};
 use crate::ir::{Instruction, PseudoId};
 use crate::types::{TypeKind, TypeTable};
 use crate::units::{Bits, ByteSize};
@@ -234,7 +235,7 @@ impl X86_64CodeGen {
             // kind, so `long double _Complex` would otherwise be mistaken for a
             // 16-byte scalar long double and only half of it copied.
             if let Some(bytes) = arg_type.and_then(|t| {
-                crate::arch::lir::memory_class_bytes(types, t)
+                memory_class_bytes(types, t)
                     .or_else(|| types.is_complex(t).then(|| types.byte_size(t)))
                     // A register-pair struct that ran out of registers goes on
                     // the stack *whole*. Without this it fell through to the
@@ -833,8 +834,7 @@ impl X86_64CodeGen {
                 // Check for complex return (two SSE registers)
                 if classes.len() == 2 && classes.iter().all(|c| *c == RegClass::Sse) {
                     let is_complex_result = insn.typ.is_some_and(|t| {
-                        types.is_complex_float(t)
-                            && crate::arch::lir::complex_sse_regs(types, t) > 0
+                        types.is_complex_float(t) && complex_sse_regs(types, t) > 0
                     });
                     if is_complex_result {
                         self.handle_complex_return(insn, &dst_loc, types);
@@ -889,8 +889,7 @@ impl X86_64CodeGen {
                 // Complex types are similar - return in XMM0, XMM1
                 if *count == 2 {
                     let is_complex_result = insn.typ.is_some_and(|t| {
-                        types.is_complex_float(t)
-                            && crate::arch::lir::complex_sse_regs(types, t) > 0
+                        types.is_complex_float(t) && complex_sse_regs(types, t) > 0
                     });
                     if is_complex_result {
                         self.handle_complex_return(insn, &dst_loc, types);
@@ -922,9 +921,9 @@ impl X86_64CodeGen {
                 self.emit_move_to_loc(Reg::Rax, &dst_loc, ret_size);
             }
             ArgClass::X87 { .. } => {
-                let is_complex_x87 = insn.typ.is_some_and(|t| {
-                    types.is_complex_float(t) && crate::arch::lir::complex_sse_regs(types, t) == 0
-                });
+                let is_complex_x87 = insn
+                    .typ
+                    .is_some_and(|t| types.is_complex_float(t) && complex_sse_regs(types, t) == 0);
                 if is_complex_x87 {
                     // COMPLEX_X87: st(0) holds the real part and st(1) the
                     // imaginary one. `fstpt` pops, so storing st(0) brings the

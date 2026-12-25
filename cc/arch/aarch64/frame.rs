@@ -12,6 +12,7 @@
 //
 
 use crate::abi::aapcs64::StackedArgs;
+use crate::abi::complex_fp_info;
 use crate::abi::{get_abi_for_conv, ArgClass, CallingConv};
 use crate::arch::aarch64::codegen::Aarch64CodeGen;
 use crate::arch::aarch64::features::{VA_GR_SAVE_BYTES, VA_VR_SAVE_BYTES};
@@ -19,7 +20,7 @@ use crate::arch::aarch64::lir::{Aarch64Inst, GpOperand, Hint, MemAddr};
 use crate::arch::aarch64::regalloc::{FrameBase, IncomingOff, Loc, Reg, RegAlloc, VReg};
 use crate::arch::codegen::is_variadic_function;
 use crate::arch::lir::{
-    complex_fp_info, plan_pair_move, CondCode, Directive, FpFormat, OperandSize, PairMove, Symbol,
+    plan_pair_move, CondCode, Directive, FpFormat, OperandSize, PairMove, Symbol,
 };
 use crate::ir::{Function, Instruction, PseudoId};
 use crate::types::{TypeId, TypeKind, TypeTable};

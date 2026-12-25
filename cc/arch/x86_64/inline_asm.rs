@@ -1684,7 +1684,10 @@ mod tests {
     /// A Linux code generator for which `t` is a thread-local and `g` an
     /// ordinary global, with diagnostics captured.
     fn codegen() -> X86_64CodeGen {
-        let mut cg = X86_64CodeGen::new(Target::new(Arch::X86_64, Os::Linux));
+        let mut cg = X86_64CodeGen::new(
+            Target::new(Arch::X86_64, Os::Linux),
+            crate::arch::codegen::CodegenOptions::default(),
+        );
         cg.tls_symbols.insert("t".to_string());
         diag::clear_streams();
         cg.base.func_pos = diag::Position::new(diag::init_stream("tls.c"), 3, 1);

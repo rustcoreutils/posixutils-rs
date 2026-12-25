@@ -131,11 +131,13 @@ pub struct X86_64CodeGen {
 }
 
 impl X86_64CodeGen {
-    pub fn new(target: Target) -> Self {
+    pub fn new(target: Target, opts: crate::arch::codegen::CodegenOptions) -> Self {
         let current_indirect_branch = target.x86.indirect_branch;
         let current_function_return = target.x86.function_return;
+        let mut base = CodeGenBase::new(target);
+        base.apply_options(&opts);
         Self {
-            base: CodeGenBase::new(target),
+            base,
             locations: crate::arch::regalloc::LocationMap::new(),
             pseudos: Default::default(),
             callee_saved_regs: Vec::new(),
@@ -148,8 +150,8 @@ impl X86_64CodeGen {
             extern_symbols: HashSet::new(),
             global_registers: Vec::new(),
             tls_symbols: HashSet::new(),
-            pic_mode: false,
-            profiling: None,
+            pic_mode: opts.pic,
+            profiling: opts.profiling,
             ld_constants: std::collections::BTreeMap::new(),
             double_constants: std::collections::BTreeMap::new(),
             quad_constants: std::collections::BTreeMap::new(),
@@ -1790,6 +1792,66 @@ impl X86_64CodeGen {
     }
 }
 
+impl crate::arch::codegen::UnitBackend<X86Inst> for X86_64CodeGen {
+    fn base(&self) -> &CodeGenBase<X86Inst> {
+        &self.base
+    }
+
+    fn base_mut(&mut self) -> &mut CodeGenBase<X86Inst> {
+        &mut self.base
+    }
+
+    fn pic_mode(&self) -> bool {
+        self.pic_mode
+    }
+
+    fn prepare_unit(&mut self, module: &Module, _types: &TypeTable) {
+        self.extern_symbols = module.extern_symbols.clone();
+        self.global_registers = module
+            .global_registers
+            .iter()
+            .filter_map(|r| r.x86_64())
+            .collect();
+        self.tls_symbols = self.base.tls_models.keys().cloned().collect();
+    }
+
+    fn wants_branch_target(&self, _func: &crate::ir::Function) -> bool {
+        self.base.cf_protection.branch
+    }
+
+    fn emit_header(&mut self) {
+        X86_64CodeGen::emit_header(self);
+    }
+
+    fn emit_global(&mut self, global: &crate::ir::GlobalDef, types: &TypeTable) {
+        X86_64CodeGen::emit_global(self, global, types);
+    }
+
+    fn emit_function(&mut self, func: &crate::ir::Function, types: &TypeTable) {
+        X86_64CodeGen::emit_function(self, func, types);
+    }
+
+    fn emit_constant_pools(&mut self) {
+        if !self.ld_constants.is_empty() {
+            self.emit_ld_constants();
+        }
+        if !self.quad_constants.is_empty() {
+            self.emit_quad_constants();
+        }
+        if !self.double_constants.is_empty() {
+            self.emit_double_constants();
+        }
+    }
+
+    fn emit_unit_trailer(&mut self) {
+        self.emit_retpoline_thunks();
+    }
+
+    fn feature_bits(&self) -> Option<u32> {
+        self.base.cf_protection.feature_bits()
+    }
+}
+
 impl CodeGenerator for X86_64CodeGen {
     fn generate(
         &mut self,
@@ -1797,167 +1859,10 @@ impl CodeGenerator for X86_64CodeGen {
         types: &TypeTable,
         strings: &crate::strings::StringTable,
     ) -> String {
-        self.base.output.clear();
-        self.base.reset_debug_state();
-        self.base.emit_debug = module.debug;
-        self.base.verbatim_symbols = module.verbatim_symbols.iter().cloned().collect();
-        self.extern_symbols = module.extern_symbols.clone();
-        self.global_registers = module
-            .global_registers
-            .iter()
-            .filter_map(|r| r.x86_64())
-            .collect();
-
-        // Collect thread-local storage symbols (both defined and extern),
-        // each with its access model.
-        self.base.plan_thread_locals(module);
-        self.tls_symbols = self.base.tls_models.keys().cloned().collect();
-
-        // Emit file header
-        self.base.plan_named_sections(module, self.pic_mode);
-        self.base.plan_local_binding(module);
-        let branch = self.base.cf_protection.branch;
-        self.base.branch_targets =
-            crate::arch::branch_targets::BranchTargets::plan(module, self.base.optimizing, |_| {
-                branch
-            });
-        self.emit_header();
-
-        self.base.emit_file_table(module);
-
-        // The definitions, in runs between the file-scope asm statements:
-        // each run's globals, then its functions, then the asm after it.
-        for run in 0..=module.toplevel_asm.len() {
-            for global in module.globals.iter().filter(|g| g.asm_before == run) {
-                self.emit_global(global, types);
-            }
-            if run == 0 {
-                self.base.emit_unit_data(module);
-            }
-            // An inline definition is kept in the module so the inliner can
-            // use it, but provides no external definition -- see `Function::emit`.
-            for func in module
-                .functions
-                .iter()
-                .filter(|f| f.emit && f.asm_before == run)
-            {
-                self.emit_function(func, types);
-            }
-            self.base.emit_toplevel_asm(module, run);
-        }
-
-        self.base.emit_text_end(module);
-
-        // Emit the constructor / destructor pointer arrays
-        self.base.emit_init_arrays(&module.functions);
-
-        // Emit long double constants collected during codegen
-        if !self.ld_constants.is_empty() {
-            self.emit_ld_constants();
-        }
-
-        // Emit binary128 constants collected during codegen. Its own
-        // condition: a translation unit can use `__float128` without ever
-        // mentioning `long double`.
-        if !self.quad_constants.is_empty() {
-            self.emit_quad_constants();
-        }
-
-        // Emit double constants collected during x87 conversions
-        if !self.double_constants.is_empty() {
-            self.emit_double_constants();
-        }
-
-        // Generate DWARF debug sections if debug mode is enabled
-        if module.debug {
-            let producer = format!("c17 {}", env!("CARGO_PKG_VERSION"));
-            let source_name = module.source_name.as_deref().unwrap_or("unknown");
-            let comp_dir = module.comp_dir.as_deref().unwrap_or(".");
-
-            // Only reference text labels if we have code (functions)
-            // Data-only files use 0 for low_pc/high_pc, as does a unit
-            // whose functions each have a section of their own: no one
-            // range covers them, and a debugger takes the unit's extent
-            // from its functions' DIEs instead.
-            let (low_pc, high_pc) =
-                if module.functions.is_empty() || self.base.layout.function_sections {
-                    (None, None)
-                } else {
-                    (Some(".Ltext0"), Some(".Ltext_end"))
-                };
-
-            super::super::dwarf::generate_abbrev_table(&mut self.base);
-            let fns = std::mem::take(&mut self.base.fn_dies);
-            let unit = super::super::dwarf::UnitInfo {
-                producer: &producer,
-                source_name,
-                comp_dir,
-                low_pc_label: low_pc,
-                high_pc_label: high_pc,
-                globals: &module.globals,
-                strings,
-            };
-            super::super::dwarf::generate_debug_info(&mut self.base, &unit, &fns, types);
-        }
-
-        self.base.emit_eh_tables(self.pic_mode);
-        self.emit_retpoline_thunks();
-        self.base.push_directive(Directive::UnitEnd);
-        if let Some(bits) = self.base.cf_protection.feature_bits() {
-            self.base.push_directive(Directive::FeatureNote(bits));
-        }
-
-        // Emit all buffered LIR instructions to output string.
-        self.base.emit_all();
-
-        self.base.output.clone()
-    }
-
-    fn set_cfi(&mut self, cfi: crate::target::Cfi) {
-        self.base.cfi = cfi;
-    }
-
-    fn set_pic_mode(&mut self, pic: bool) {
-        self.pic_mode = pic;
-    }
-
-    fn set_object_layout(&mut self, layout: crate::target::ObjectLayout) {
-        self.base.layout = layout;
-    }
-
-    fn set_function_shape(&mut self, shape: crate::target::FunctionShape) {
-        self.base.shape = shape;
-    }
-
-    fn set_tls_policy(&mut self, tls: crate::target::TlsPolicy) {
-        self.base.tls = tls;
-    }
-
-    fn set_verbose_asm(&mut self, verbose: bool) {
-        self.base.verbose_asm = verbose;
-    }
-
-    fn set_cf_protection(&mut self, cf_protection: crate::target::CfProtection) {
-        self.base.cf_protection = cf_protection;
-    }
-
-    fn set_stack_clash(&mut self, stack_clash: Option<crate::target::StackClash>) {
-        self.base.stack_clash = stack_clash;
-    }
-
-    fn set_stack_protector(&mut self, protection: crate::target::StackProtection) {
-        self.base.stack_protector = protection;
-    }
-
-    fn set_profiling(&mut self, profiling: Option<crate::target::Profiling>) {
-        self.profiling = profiling;
+        crate::arch::codegen::generate_unit(self, module, types, strings)
     }
 
     fn stack_usage(&self) -> &[crate::arch::stack_usage::StackUsage] {
         &self.base.stack_usage
-    }
-
-    fn set_optimizing(&mut self, on: bool) {
-        self.base.optimizing = on;
     }
 }

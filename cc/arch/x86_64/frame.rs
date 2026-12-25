@@ -10,11 +10,11 @@
 // incoming-argument marshalling and return-value lowering
 //
 
+use crate::abi::{complex_fp_info, complex_sse_regs};
 use crate::abi::{get_abi, ArgClass, RegClass};
 use crate::arch::codegen::is_variadic_function;
 use crate::arch::lir::{
-    complex_fp_info, complex_sse_regs, plan_pair_move, CondCode, Directive, FpFormat, Label,
-    OperandSize, PairMove, Symbol,
+    plan_pair_move, CondCode, Directive, FpFormat, Label, OperandSize, PairMove, Symbol,
 };
 use crate::arch::x86_64::codegen::X86_64CodeGen;
 use crate::arch::x86_64::lir::{GpOperand, MemAddr, ShiftCount, X86Inst, XmmOperand};
@@ -908,9 +908,9 @@ impl X86_64CodeGen {
             // arm: `long double _Complex` is COMPLEX_X87 (st(0)/st(1), below)
             // and `_Float128 _Complex` is MEMORY. Giving either an XMM form is
             // what emitted `movt %xmm0`.
-            let is_complex = insn.typ.is_some_and(|t| {
-                types.is_complex_float(t) && crate::arch::lir::complex_sse_regs(types, t) > 0
-            });
+            let is_complex = insn
+                .typ
+                .is_some_and(|t| types.is_complex_float(t) && complex_sse_regs(types, t) > 0);
             // `long double _Complex` is COMPLEX_X87: st(0) and st(1), never
             // XMM. It needs its own arm — `is_float` deliberately excludes
             // complex types, so it never reaches the FP path below. Asked of

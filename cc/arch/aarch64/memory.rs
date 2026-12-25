@@ -1047,7 +1047,10 @@ mod tests {
     fn an_atomic_address_follows_the_pseudo_kind() {
         let (sym, ptr) = (PseudoId(1), PseudoId(2));
         let slot = LocalSlot::from_displacement(-16);
-        let mut cg = Aarch64CodeGen::new(Target::new(Arch::Aarch64, Os::Linux));
+        let mut cg = Aarch64CodeGen::new(
+            Target::new(Arch::Aarch64, Os::Linux),
+            crate::arch::codegen::CodegenOptions::default(),
+        );
         cg.pseudos = PseudoTable::new(&[Pseudo::sym(sym, "x".into()), Pseudo::reg(ptr, 2)]);
         cg.locations.set(sym, Loc::Stack(slot));
         cg.locations.set(ptr, Loc::Stack(slot));
@@ -1083,7 +1086,10 @@ mod tests {
     #[test]
     fn an_atomic_address_adds_its_displacement() {
         let ptr = PseudoId(1);
-        let mut cg = Aarch64CodeGen::new(Target::new(Arch::Aarch64, Os::Linux));
+        let mut cg = Aarch64CodeGen::new(
+            Target::new(Arch::Aarch64, Os::Linux),
+            crate::arch::codegen::CodegenOptions::default(),
+        );
         cg.pseudos = PseudoTable::new(&[Pseudo::reg(ptr, 1)]);
         cg.locations.set(ptr, Loc::Reg(Reg::X19));
 

@@ -527,9 +527,92 @@ fn is_pointer(kind: TypeKind) -> bool {
     kind == TypeKind::Pointer
 }
 
+/// Bytes of an object of size `total` that lie in the eightbyte starting at
+/// `at` (at most eight, and zero past the end).
+pub fn eightbyte_bytes(total: ByteSize, at: ByteSize) -> ByteSize {
+    let eight = ByteSize::new(8);
+    total
+        .checked_sub(at)
+        .map_or(ByteSize::ZERO, |rest| rest.min(eight))
+}
+
+/// How many SSE registers a complex argument occupies under System V AMD64.
+///
+/// - `float _Complex` is 8 bytes: one XMM holding both halves packed.
+/// - `double _Complex` is 16 bytes: two XMMs.
+/// - `long double _Complex` (`COMPLEX_X87`) and `_Float128 _Complex` (32 bytes)
+///   travel in memory: zero SSE registers.
+pub fn complex_sse_regs(types: &TypeTable, complex_typ: TypeId) -> usize {
+    let base = types.complex_base(complex_typ);
+    if types.is_integer(base) {
+        return 0;
+    }
+    match types.kind(base) {
+        TypeKind::LongDouble | TypeKind::Float128 => 0,
+        _ if types.value_bits(complex_typ) <= Bits::new(64) => 1,
+        _ => 2,
+    }
+}
+
+/// Bytes this type occupies when passed in memory (System V MEMORY class or
+/// `COMPLEX_X87`), or `None` when passed in registers.
+pub fn memory_class_bytes(types: &TypeTable, typ: TypeId) -> Option<ByteSize> {
+    if param_is_memory_class(typ, types)
+        || (types.is_complex_float(typ) && complex_sse_regs(types, typ) == 0)
+    {
+        return Some(types.byte_size(typ));
+    }
+    None
+}
+
+/// Component [`crate::float::FpFormat`] and byte offset to the imaginary part
+/// for a complex floating-point type on `target`.
+pub fn complex_fp_info(
+    types: &TypeTable,
+    target: &Target,
+    complex_typ: TypeId,
+) -> (crate::float::FpFormat, i64) {
+    use crate::float::FpFormat;
+    let base = types.complex_base(complex_typ);
+    match types.kind(base) {
+        TypeKind::Float16 => (FpFormat::Binary16, 2),
+        TypeKind::Float => (FpFormat::Binary32, 4),
+        TypeKind::Double => (FpFormat::Binary64, 8),
+        TypeKind::Float128 => (FpFormat::Binary128, 16),
+        TypeKind::LongDouble => {
+            if target.os == crate::target::Os::MacOS && target.arch == Arch::Aarch64 {
+                (FpFormat::Binary64, 8)
+            } else if target.arch == Arch::Aarch64 {
+                (FpFormat::Binary128, 16)
+            } else {
+                (FpFormat::X87Extended, 16)
+            }
+        }
+        _ => (FpFormat::Binary64, 8),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_eightbyte_bytes_stops_at_the_end_of_the_object() {
+        let at =
+            |total: u64, at: u64| eightbyte_bytes(ByteSize::new(total), ByteSize::new(at)).get();
+        assert_eq!(at(16, 0), 8);
+        assert_eq!(at(16, 8), 8);
+        assert_eq!(at(12, 0), 8);
+        assert_eq!(at(12, 8), 4);
+        assert_eq!(at(13, 8), 5);
+        assert_eq!(at(3, 0), 3);
+        assert_eq!(at(12, 16), 0);
+        assert_eq!(at(0, 0), 0);
+        for total in 1..=64u64 {
+            let sum: u64 = (0..8).map(|i| at(total, i * 8)).sum();
+            assert_eq!(sum, total, "the eightbytes of {total} must cover it");
+        }
+    }
 
     #[test]
     fn test_regclass_merge() {

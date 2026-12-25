@@ -522,7 +522,10 @@ mod tests {
     use crate::target::{Arch, Os, Target};
 
     fn codegen(ptr: PseudoId, loc: Loc) -> X86_64CodeGen {
-        let mut cg = X86_64CodeGen::new(Target::new(Arch::X86_64, Os::Linux));
+        let mut cg = X86_64CodeGen::new(
+            Target::new(Arch::X86_64, Os::Linux),
+            crate::arch::codegen::CodegenOptions::default(),
+        );
         cg.pseudos = PseudoTable::new(&[Pseudo::reg(ptr, 1)]);
         cg.locations.set(ptr, loc);
         cg

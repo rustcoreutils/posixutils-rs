@@ -341,18 +341,20 @@ pub fn compile_tokens(
     // thread-locals at link time. gcc draws the line in the same place.
     let mut codegen = arch::codegen::create_codegen(
         target.clone(),
-        opts.cfi,
-        opts.pic,
-        opts.tls,
-        opts.verbose_asm,
-        opts.cf_protection,
-        opts.stack_clash,
+        arch::codegen::CodegenOptions {
+            cfi: opts.cfi,
+            pic: opts.pic,
+            tls: opts.tls,
+            verbose_asm: opts.verbose_asm,
+            cf_protection: opts.cf_protection,
+            stack_clash: opts.stack_clash,
+            stack_protector: opts.stack_protector,
+            profiling: opts.profiling,
+            optimizing: opts.optimization.optimizes(),
+            layout: opts.layout,
+            shape: opts.code.shape,
+        },
     );
-    codegen.set_stack_protector(opts.stack_protector);
-    codegen.set_profiling(opts.profiling);
-    codegen.set_optimizing(opts.optimization.optimizes());
-    codegen.set_object_layout(opts.layout);
-    codegen.set_function_shape(opts.code.shape);
     let asm = codegen.generate(&module, &types, strings);
 
     // Codegen can diagnose too. Inline asm is the case that reaches here: a

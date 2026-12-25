@@ -239,7 +239,9 @@ fn test_valist_expression_decay() {
     let valist_type = ctx
         .types
         .intern(Type::basic(crate::types::TypeKind::VaList));
-    let uchar_ptr_type = ctx.types.pointer_to(ctx.types.uchar_id);
+    let uchar_ptr_type = ctx
+        .types
+        .intern(crate::types::Type::pointer(ctx.types.uchar_id));
 
     // Create symbols
     let va_sym = ctx.var("va", valist_type);

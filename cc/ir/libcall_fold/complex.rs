@@ -125,7 +125,7 @@ mod tests {
     /// `known`'s call as the linearizer makes it, on halves of `typ`: its
     /// result in a `__cret` temporary it names.
     fn call(fx: &mut Fixture, known: LibFn, halves: [PseudoId; 4], typ: TypeId) -> PseudoId {
-        let complex = fx.types.make_complex(typ);
+        let complex = fx.types.make_complex(typ).unwrap();
         let f = fx.func();
         let ret = f.alloc_pseudo();
         f.add_pseudo(Pseudo::sym(ret, "__cret".to_string()));

@@ -1289,6 +1289,30 @@ enum EnumMatch {
     Distinct,
 }
 
+/// Pre-interned ABI carrier types synthesized for GNU vector lowering.
+///
+/// Kept separate from the core type interner fields because these carriers
+/// are ABI-lowering artifacts (System V memory/wrapper carriers, AAPCS64
+/// small-float stack carriers, Darwin widened integer vector carriers).
+#[derive(Default)]
+struct VectorCarriers {
+    /// For each (size, alignment) of a vector over sixteen bytes, a struct
+    /// of that size and alignment holding nothing but bytes: what the
+    /// calling conventions pass and return such a vector as.
+    memory: HashMap<(ByteSize, u32), TypeId>,
+    /// For each one-lane floating vector, a struct holding nothing but it:
+    /// what System V passes such a vector as.
+    wrapper: HashMap<(TypeId, u32), TypeId>,
+    /// For each (size, alignment) of a floating vector of four bytes or
+    /// fewer, a struct of that size and alignment holding nothing but
+    /// bytes: what gcc's AAPCS64 passes such a vector as.
+    stack: HashMap<(ByteSize, u32), TypeId>,
+    /// For each integer vector of several lanes and four bytes or fewer, the
+    /// vector of as many lanes widened to fill eight bytes: what clang
+    /// returns it as on Darwin, by lane count.
+    widened: HashMap<usize, TypeId>,
+}
+
 const DEFAULT_TYPE_TABLE_CAPACITY: usize = 65536;
 
 /// Type table - stores all types and provides ID-based lookup
@@ -1343,25 +1367,9 @@ pub struct TypeTable {
     /// and the named `complex_*_id` fields cover only the five floating bases.
     /// GNU complex integers need thirteen more, and naming each of them would
     /// spread the same lookup over eighteen fields.
-    complex_of: std::collections::HashMap<TypeId, TypeId>,
-    /// For each (size, alignment) of a vector over sixteen bytes, a struct
-    /// of that size and alignment holding nothing but bytes: what the
-    /// calling conventions pass and return such a vector as. See
-    /// [`Self::vector_memory_carrier`].
-    vector_memory_carriers: std::collections::HashMap<(ByteSize, u32), TypeId>,
-    /// For each one-lane floating vector, a struct holding nothing but it:
-    /// what System V passes such a vector as. See
-    /// [`Self::vector_wrapper_carrier`].
-    vector_wrapper_carriers: std::collections::HashMap<(TypeId, u32), TypeId>,
-    /// For each (size, alignment) of a floating vector of four bytes or
-    /// fewer, a struct of that size and alignment holding nothing but
-    /// bytes: what gcc's AAPCS64 passes such a vector as. See
-    /// [`Self::vector_stack_carrier`].
-    vector_stack_carriers: std::collections::HashMap<(ByteSize, u32), TypeId>,
-    /// For each integer vector of several lanes and four bytes or fewer, the
-    /// vector of as many lanes widened to fill eight bytes: what clang
-    /// returns it as on Darwin, by lane count. See [`Self::vector_widened`].
-    vector_widened: std::collections::HashMap<usize, TypeId>,
+    complex_of: HashMap<TypeId, TypeId>,
+    /// Pre-interned ABI carrier structs/vectors for GNU vector lowering.
+    vector_carriers: VectorCarriers,
     pub complex_float_id: TypeId,
     pub complex_double_id: TypeId,
     pub complex_longdouble_id: TypeId,
@@ -1393,9 +1401,6 @@ pub struct TypeTable {
     sve_types: Vec<(&'static str, TypeId, RecordId)>,
 }
 
-/// Parenthesize a declarator that has reached a `*` before an array or
-/// function suffix is appended, because a pointer binds looser than either.
-/// `int (*)[8]` is a pointer to an array; `int *[8]` is an array of pointers.
 /// Whose conventions [`TypeTable::format_declarator`] spells a type by.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Spelling {
@@ -1421,6 +1426,9 @@ fn qualifier_words(modifiers: TypeModifiers) -> impl Iterator<Item = &'static st
     .map(|(_, word)| word)
 }
 
+/// Parenthesize a declarator that has reached a `*` before an array or
+/// function suffix is appended, because a pointer binds looser than either.
+/// `int (*)[8]` is a pointer to an array; `int *[8]` is an array of pointers.
 fn parenthesize_if_pointer(decl: String) -> String {
     if decl.contains('*') {
         format!("({})", decl)
@@ -1429,132 +1437,131 @@ fn parenthesize_if_pointer(decl: String) -> String {
     }
 }
 
+/// Insert `typ` into raw interning storage (used during [`TypeTable::new`]
+/// before `Self` is constructed, avoiding `TypeId::INVALID` placeholders).
+fn intern_into(
+    types: &mut Vec<Type>,
+    unqualified_ids: &mut Vec<TypeId>,
+    lookup: &mut HashMap<TypeKey, TypeId>,
+    mut typ: Type,
+) -> TypeId {
+    if !matches!(typ.data, TypeData::Char) {
+        typ.modifiers.remove(TypeModifiers::SIGNED);
+    }
+    let key = TypeTable::make_key(&typ);
+    if let Some(ref k) = key {
+        if let Some(&existing_id) = lookup.get(k) {
+            return existing_id;
+        }
+    }
+    let dropped = Type::QUALIFIERS.union(TypeModifiers::REVERSE_ORDER);
+    let unqual_id = if typ.modifiers.intersects(dropped) {
+        let mut plain = typ.clone();
+        plain.modifiers.remove(dropped);
+        Some(intern_into(types, unqualified_ids, lookup, plain))
+    } else {
+        None
+    };
+    let id = TypeId(types.len() as u32);
+    types.push(typ);
+    unqualified_ids.push(unqual_id.unwrap_or(id));
+    if let Some(k) = key {
+        lookup.insert(k, id);
+    }
+    id
+}
+
 impl TypeTable {
-    /// Create a new type table with common types pre-interned
+    /// Create a new type table with common types pre-interned.
+    /// Every pre-interned `TypeId` is computed before constructing `Self`,
+    /// so no `TypeId::INVALID` placeholder ever exists in a `TypeTable`.
     pub fn new(target: &Target) -> Self {
-        let mut table = Self {
-            types: Vec::with_capacity(DEFAULT_TYPE_TABLE_CAPACITY),
-            unqualified_ids: Vec::with_capacity(DEFAULT_TYPE_TABLE_CAPACITY),
-            lookup: HashMap::with_capacity(DEFAULT_TYPE_TABLE_CAPACITY),
-            records: Vec::new(),
-            enums: Vec::new(),
-            target: target.clone(),
-            void_id: TypeId::INVALID,
-            bool_id: TypeId::INVALID,
-            char_id: TypeId::INVALID,
-            schar_id: TypeId::INVALID,
-            uchar_id: TypeId::INVALID,
-            short_id: TypeId::INVALID,
-            ushort_id: TypeId::INVALID,
-            int_id: TypeId::INVALID,
-            uint_id: TypeId::INVALID,
-            long_id: TypeId::INVALID,
-            ulong_id: TypeId::INVALID,
-            longlong_id: TypeId::INVALID,
-            ulonglong_id: TypeId::INVALID,
-            int128_id: TypeId::INVALID,
-            uint128_id: TypeId::INVALID,
-            float_id: TypeId::INVALID,
-            double_id: TypeId::INVALID,
-            longdouble_id: TypeId::INVALID,
-            float16_id: TypeId::INVALID,
-            float128_id: TypeId::INVALID,
-            wchar_id: TypeId::INVALID,
-            char16_id: TypeId::INVALID,
-            char32_id: TypeId::INVALID,
-            complex_of: std::collections::HashMap::new(),
-            vector_memory_carriers: std::collections::HashMap::new(),
-            vector_wrapper_carriers: std::collections::HashMap::new(),
-            vector_stack_carriers: std::collections::HashMap::new(),
-            vector_widened: std::collections::HashMap::new(),
-            complex_float_id: TypeId::INVALID,
-            complex_double_id: TypeId::INVALID,
-            complex_longdouble_id: TypeId::INVALID,
-            complex_float16_id: TypeId::INVALID,
-            complex_float128_id: TypeId::INVALID,
-            void_ptr_id: TypeId::INVALID,
-            const_void_ptr_id: TypeId::INVALID,
-            char_ptr_id: TypeId::INVALID,
-            const_char_ptr_id: TypeId::INVALID,
-            volatile_void_ptr_id: TypeId::INVALID,
-            const_volatile_void_ptr_id: TypeId::INVALID,
-            int_ptr_id: TypeId::INVALID,
-            float_ptr_id: TypeId::INVALID,
-            double_ptr_id: TypeId::INVALID,
-            longdouble_ptr_id: TypeId::INVALID,
-            va_list_id: TypeId::INVALID,
-            ms_va_list_id: TypeId::INVALID,
-            sve_types: Vec::new(),
-        };
+        let mut types = Vec::with_capacity(DEFAULT_TYPE_TABLE_CAPACITY);
+        let mut unqualified_ids = Vec::with_capacity(DEFAULT_TYPE_TABLE_CAPACITY);
+        let mut lookup = HashMap::with_capacity(DEFAULT_TYPE_TABLE_CAPACITY);
+        let mut intern = |typ| intern_into(&mut types, &mut unqualified_ids, &mut lookup, typ);
 
         // Pre-intern common basic types
-        table.void_id = table.intern(Type::basic(TypeKind::Void));
-        table.bool_id = table.intern(Type::basic(TypeKind::Bool));
-        table.char_id = table.intern(Type::basic(TypeKind::Char));
-        table.schar_id = table.intern(Type::with_modifiers(TypeKind::Char, TypeModifiers::SIGNED));
-        table.uchar_id = table.intern(Type::with_modifiers(
+        let void_id = intern(Type::basic(TypeKind::Void));
+        let bool_id = intern(Type::basic(TypeKind::Bool));
+        let char_id = intern(Type::basic(TypeKind::Char));
+        let schar_id = intern(Type::with_modifiers(TypeKind::Char, TypeModifiers::SIGNED));
+        let uchar_id = intern(Type::with_modifiers(
             TypeKind::Char,
             TypeModifiers::UNSIGNED,
         ));
-        table.short_id = table.intern(Type::basic(TypeKind::Short));
-        table.ushort_id = table.intern(Type::with_modifiers(
+        let short_id = intern(Type::basic(TypeKind::Short));
+        let ushort_id = intern(Type::with_modifiers(
             TypeKind::Short,
             TypeModifiers::UNSIGNED,
         ));
-        table.int_id = table.intern(Type::basic(TypeKind::Int));
-        table.uint_id = table.intern(Type::with_modifiers(TypeKind::Int, TypeModifiers::UNSIGNED));
-        table.long_id = table.intern(Type::basic(TypeKind::Long));
-        table.ulong_id = table.intern(Type::with_modifiers(
+        let int_id = intern(Type::basic(TypeKind::Int));
+        let uint_id = intern(Type::with_modifiers(TypeKind::Int, TypeModifiers::UNSIGNED));
+        let long_id = intern(Type::basic(TypeKind::Long));
+        let ulong_id = intern(Type::with_modifiers(
             TypeKind::Long,
             TypeModifiers::UNSIGNED,
         ));
-        table.longlong_id = table.intern(Type::basic(TypeKind::LongLong));
-        table.ulonglong_id = table.intern(Type::with_modifiers(
+        let longlong_id = intern(Type::basic(TypeKind::LongLong));
+        let ulonglong_id = intern(Type::with_modifiers(
             TypeKind::LongLong,
             TypeModifiers::UNSIGNED,
         ));
-        table.int128_id = table.intern(Type::basic(TypeKind::Int128));
-        table.uint128_id = table.intern(Type::with_modifiers(
+        let int128_id = intern(Type::basic(TypeKind::Int128));
+        let uint128_id = intern(Type::with_modifiers(
             TypeKind::Int128,
             TypeModifiers::UNSIGNED,
         ));
-        table.float_id = table.intern(Type::basic(TypeKind::Float));
-        table.double_id = table.intern(Type::basic(TypeKind::Double));
-        table.longdouble_id = table.intern(Type::basic(TypeKind::LongDouble));
-        table.float16_id = table.intern(Type::basic(TypeKind::Float16));
-        table.float128_id = table.intern(Type::basic(TypeKind::Float128));
-        table.wchar_id = table.int_type_id(target.wchar_type());
-        table.char16_id = table.int_type_id(target.char16_type());
-        table.char32_id = table.int_type_id(target.char32_type());
+        let float_id = intern(Type::basic(TypeKind::Float));
+        let double_id = intern(Type::basic(TypeKind::Double));
+        let longdouble_id = intern(Type::basic(TypeKind::LongDouble));
+        let float16_id = intern(Type::basic(TypeKind::Float16));
+        let float128_id = intern(Type::basic(TypeKind::Float128));
+
+        let pick_int = |t: IntType| match t {
+            IntType::SChar => schar_id,
+            IntType::UChar => uchar_id,
+            IntType::Short => short_id,
+            IntType::UShort => ushort_id,
+            IntType::Int => int_id,
+            IntType::UInt => uint_id,
+            IntType::Long => long_id,
+            IntType::ULong => ulong_id,
+            IntType::LongLong => longlong_id,
+            IntType::ULongLong => ulonglong_id,
+        };
+        let wchar_id = pick_int(target.wchar_type());
+        let char16_id = pick_int(target.char16_type());
+        let char32_id = pick_int(target.char32_type());
 
         // Pre-intern complex types
-        table.complex_float_id = table.intern(Type::complex(table.float_id));
-        table.complex_double_id = table.intern(Type::complex(table.double_id));
-        table.complex_longdouble_id = table.intern(Type::complex(table.longdouble_id));
-        table.complex_float16_id = table.intern(Type::complex(table.float16_id));
-        table.complex_float128_id = table.intern(Type::complex(table.float128_id));
+        let complex_float_id = intern(Type::complex(float_id));
+        let complex_double_id = intern(Type::complex(double_id));
+        let complex_longdouble_id = intern(Type::complex(longdouble_id));
+        let complex_float16_id = intern(Type::complex(float16_id));
+        let complex_float128_id = intern(Type::complex(float128_id));
 
         // Pre-intern the GNU complex integer types and record every
         // base/complex pair, so `make_complex` and `complex_base` are exact
         // inverses for both families.
-        let bases = [
-            table.char_id,
-            table.schar_id,
-            table.uchar_id,
-            table.short_id,
-            table.ushort_id,
-            table.int_id,
-            table.uint_id,
-            table.long_id,
-            table.ulong_id,
-            table.longlong_id,
-            table.ulonglong_id,
-            table.int128_id,
-            table.uint128_id,
-        ];
-        for base in bases {
-            let cplx = table.intern(Type::complex(base));
-            table.complex_of.insert(base, cplx);
+        let mut complex_of = HashMap::new();
+        for base in [
+            char_id,
+            schar_id,
+            uchar_id,
+            short_id,
+            ushort_id,
+            int_id,
+            uint_id,
+            long_id,
+            ulong_id,
+            longlong_id,
+            ulonglong_id,
+            int128_id,
+            uint128_id,
+        ] {
+            let cplx = intern(Type::complex(base));
+            complex_of.insert(base, cplx);
         }
         // `_Float32`, `_Float64`, `_Float32x` and `_Float64x`, real and
         // complex, so `floating` can answer through `&self`.
@@ -1564,60 +1571,101 @@ impl TypeTable {
             (TypeKind::Double, FloatClass::Extended),
             (TypeKind::LongDouble, FloatClass::Extended),
         ] {
-            let real = table.intern(Type::floating(kind, class, TypeModifiers::empty()));
-            let cplx = table.intern(Type::complex(real));
-            table.complex_of.insert(real, cplx);
+            let real = intern(Type::floating(kind, class, TypeModifiers::empty()));
+            let cplx = intern(Type::complex(real));
+            complex_of.insert(real, cplx);
+            // `modf`'s pointers for `_FloatN` / `_FloatNx`, found by `pointer_to`.
+            intern(Type::pointer(real));
         }
         for (real, cplx) in [
-            (table.float_id, table.complex_float_id),
-            (table.double_id, table.complex_double_id),
-            (table.longdouble_id, table.complex_longdouble_id),
-            (table.float16_id, table.complex_float16_id),
-            (table.float128_id, table.complex_float128_id),
+            (float_id, complex_float_id),
+            (double_id, complex_double_id),
+            (longdouble_id, complex_longdouble_id),
+            (float16_id, complex_float16_id),
+            (float128_id, complex_float128_id),
         ] {
-            table.complex_of.insert(real, cplx);
+            complex_of.insert(real, cplx);
         }
 
         // Pre-intern common pointer types
-        table.void_ptr_id = table.intern(Type::pointer(table.void_id));
-        let const_void = table.intern(Type::with_modifiers(TypeKind::Void, TypeModifiers::CONST));
-        table.const_void_ptr_id = table.intern(Type::pointer(const_void));
-        table.char_ptr_id = table.intern(Type::pointer(table.char_id));
-        let const_char = table.intern(Type::with_modifiers(TypeKind::Char, TypeModifiers::CONST));
-        table.const_char_ptr_id = table.intern(Type::pointer(const_char));
-        let volatile_void = table.intern(Type::with_modifiers(
+        let void_ptr_id = intern(Type::pointer(void_id));
+        let const_void = intern(Type::with_modifiers(TypeKind::Void, TypeModifiers::CONST));
+        let const_void_ptr_id = intern(Type::pointer(const_void));
+        let char_ptr_id = intern(Type::pointer(char_id));
+        let const_char = intern(Type::with_modifiers(TypeKind::Char, TypeModifiers::CONST));
+        let const_char_ptr_id = intern(Type::pointer(const_char));
+        let volatile_void = intern(Type::with_modifiers(
             TypeKind::Void,
             TypeModifiers::VOLATILE,
         ));
-        table.volatile_void_ptr_id = table.intern(Type::pointer(volatile_void));
-        let const_volatile_void = table.intern(Type::with_modifiers(
+        let volatile_void_ptr_id = intern(Type::pointer(volatile_void));
+        let const_volatile_void = intern(Type::with_modifiers(
             TypeKind::Void,
             TypeModifiers::CONST | TypeModifiers::VOLATILE,
         ));
-        table.const_volatile_void_ptr_id = table.intern(Type::pointer(const_volatile_void));
-        table.int_ptr_id = table.intern(Type::pointer(table.int_id));
-        table.float_ptr_id = table.intern(Type::pointer(table.float_id));
-        table.double_ptr_id = table.intern(Type::pointer(table.double_id));
-        table.longdouble_ptr_id = table.intern(Type::pointer(table.longdouble_id));
-        // `modf`'s pointers for the `_FloatN` and `_FloatNx` types, which
-        // `pointer_to` finds here.
-        for (kind, class) in [
-            (TypeKind::Float, FloatClass::Interchange),
-            (TypeKind::Double, FloatClass::Interchange),
-            (TypeKind::Double, FloatClass::Extended),
-            (TypeKind::LongDouble, FloatClass::Extended),
-        ] {
-            let real = table.floating(kind, class);
-            table.intern(Type::pointer(real));
-        }
-        table.intern(Type::pointer(table.float128_id));
-        table.va_list_id = table.intern(Type::basic(TypeKind::VaList));
-        table.ms_va_list_id = table.intern(Type {
-            modifiers: TypeModifiers::MS_VA_LIST,
-            ..Type::pointer(table.char_id)
-        });
+        let const_volatile_void_ptr_id = intern(Type::pointer(const_volatile_void));
+        let int_ptr_id = intern(Type::pointer(int_id));
+        let float_ptr_id = intern(Type::pointer(float_id));
+        let double_ptr_id = intern(Type::pointer(double_id));
+        let longdouble_ptr_id = intern(Type::pointer(longdouble_id));
+        intern(Type::pointer(float128_id));
+        let va_list_id = intern(Type::basic(TypeKind::VaList));
+        let ms_va_list_id = intern(Type::pointer_with_modifiers(
+            char_id,
+            TypeModifiers::MS_VA_LIST,
+        ));
 
-        table
+        Self {
+            types,
+            unqualified_ids,
+            lookup,
+            records: Vec::new(),
+            enums: Vec::new(),
+            target: target.clone(),
+            void_id,
+            bool_id,
+            char_id,
+            schar_id,
+            uchar_id,
+            short_id,
+            ushort_id,
+            int_id,
+            uint_id,
+            long_id,
+            ulong_id,
+            longlong_id,
+            ulonglong_id,
+            int128_id,
+            uint128_id,
+            float_id,
+            double_id,
+            longdouble_id,
+            float16_id,
+            float128_id,
+            wchar_id,
+            char16_id,
+            char32_id,
+            complex_of,
+            vector_carriers: VectorCarriers::default(),
+            complex_float_id,
+            complex_double_id,
+            complex_longdouble_id,
+            complex_float16_id,
+            complex_float128_id,
+            void_ptr_id,
+            const_void_ptr_id,
+            char_ptr_id,
+            const_char_ptr_id,
+            volatile_void_ptr_id,
+            const_volatile_void_ptr_id,
+            int_ptr_id,
+            float_ptr_id,
+            double_ptr_id,
+            longdouble_ptr_id,
+            va_list_id,
+            ms_va_list_id,
+            sve_types: Vec::new(),
+        }
     }
 
     /// The type a [`Target`]'s ABI choice names.
@@ -1708,33 +1756,13 @@ impl TypeTable {
     /// non-`Char` kinds. Every qualified or reverse-storage type automatically
     /// interns its unqualified counterpart so [`Self::unqualified`] is an O(1)
     /// `&self` read.
-    pub fn intern(&mut self, mut typ: Type) -> TypeId {
-        // `signed` is distinct only on `char` (C17 6.2.5p15); everywhere else
-        // `signed T` is identical to `T`.
-        if !matches!(typ.data, TypeData::Char) {
-            typ.modifiers.remove(TypeModifiers::SIGNED);
-        }
-        let key = Self::make_key(&typ);
-        if let Some(ref k) = key {
-            if let Some(&existing_id) = self.lookup.get(k) {
-                return existing_id;
-            }
-        }
-        let dropped = Type::QUALIFIERS.union(TypeModifiers::REVERSE_ORDER);
-        let unqual_id = if typ.modifiers.intersects(dropped) {
-            let mut plain = typ.clone();
-            plain.modifiers.remove(dropped);
-            Some(self.intern(plain))
-        } else {
-            None
-        };
-        let id = TypeId(self.types.len() as u32);
-        self.types.push(typ);
-        self.unqualified_ids.push(unqual_id.unwrap_or(id));
-        if let Some(k) = key {
-            self.lookup.insert(k, id);
-        }
-        id
+    pub fn intern(&mut self, typ: Type) -> TypeId {
+        intern_into(
+            &mut self.types,
+            &mut self.unqualified_ids,
+            &mut self.lookup,
+            typ,
+        )
     }
 
     /// Create lookup key for deduplication (`None` for types with explicit alignment).
@@ -1837,16 +1865,21 @@ impl TypeTable {
         self.intern(bare)
     }
 
-    /// Look up an existing pointer type to the given base type
-    /// Returns void_ptr_id if not found (since all pointers are same size)
-    pub fn pointer_to(&self, base: TypeId) -> TypeId {
-        // Look for an existing pointer to this base type
-        let key = TypeKey(TypeData::Pointer { to: base }, 0); // No modifiers
-        if let Some(&id) = self.lookup.get(&key) {
-            return id;
-        }
-        // All pointers are same size, so void* works as fallback
-        self.void_ptr_id
+    /// Look up an already-interned unqualified pointer to `base`, returning
+    /// `None` if no such pointer has been interned.
+    ///
+    /// Callers with `&mut TypeTable` should call `intern(Type::pointer(base))`.
+    /// Callers in IR lowering that only need a pointer-width type (and do not
+    /// inspect the pointee) should call [`Self::pointer_to_or_void`].
+    pub fn pointer_to(&self, base: TypeId) -> Option<TypeId> {
+        let key = TypeKey(TypeData::Pointer { to: base }, 0);
+        self.lookup.get(&key).copied()
+    }
+
+    /// Look up an already-interned pointer to `base`, explicitly falling back
+    /// to `void *` when only pointer width/ABI matters (not the pointee type).
+    pub fn pointer_to_or_void(&self, base: TypeId) -> TypeId {
+        self.pointer_to(base).unwrap_or(self.void_ptr_id)
     }
 
     // Type-shape accessors
@@ -2528,11 +2561,11 @@ impl TypeTable {
         if count > 1
             && bytes.get() <= 4
             && self.is_integer(elem)
-            && !self.vector_widened.contains_key(&count)
+            && !self.vector_carriers.widened.contains_key(&count)
         {
             let lane = self.unsigned_of_size(8 / count).unwrap_or(self.ulong_id);
             let widened = self.vector_of(lane, count, None);
-            self.vector_widened.insert(count, widened);
+            self.vector_carriers.widened.insert(count, widened);
         }
     }
 
@@ -2546,14 +2579,14 @@ impl TypeTable {
         if count < 2 || self.byte_size(vec).get() > 4 || !self.is_integer(elem) {
             return None;
         }
-        self.vector_widened.get(&count).copied()
+        self.vector_carriers.widened.get(&count).copied()
     }
 
     /// Make the wrapper carrier for one-lane floating vectors of `elem`,
     /// once; `vector` is one of them.
     fn intern_vector_wrapper_carrier(&mut self, vector: TypeId, elem: TypeId, align: u32) {
         let key = (self.float_lane_key(elem), align);
-        if self.vector_wrapper_carriers.contains_key(&key) {
+        if self.vector_carriers.wrapper.contains_key(&key) {
             return;
         }
         let bytes = self.byte_size(vector);
@@ -2576,7 +2609,7 @@ impl TypeTable {
             reverse_order: false,
         };
         let id = self.intern_struct(def);
-        self.vector_wrapper_carriers.insert(key, id);
+        self.vector_carriers.wrapper.insert(key, id);
     }
 
     /// The struct holding nothing but a vector of type `vec`, when `vec` has
@@ -2588,14 +2621,14 @@ impl TypeTable {
             return None;
         }
         let key = (self.float_lane_key(elem), self.natural_vector_align(vec));
-        Some(self.vector_wrapper_carriers[&key])
+        Some(self.vector_carriers.wrapper[&key])
     }
 
     /// Whether `id` is a carrier of [`Self::vector_wrapper_carrier`]. A
     /// struct the program declares holding such a vector is an ordinary
     /// composite.
     pub fn is_vector_wrapper_carrier(&self, id: TypeId) -> bool {
-        self.vector_wrapper_carriers.values().any(|&c| c == id)
+        self.vector_carriers.wrapper.values().any(|&c| c == id)
     }
 
     /// The floating kind and class of `elem`, as a stable key: one-lane
@@ -2607,18 +2640,18 @@ impl TypeTable {
 
     /// Make the memory carrier for vectors of `bytes` and `align`, once.
     fn intern_vector_memory_carrier(&mut self, bytes: ByteSize, align: u32) {
-        if !self.vector_memory_carriers.contains_key(&(bytes, align)) {
+        if !self.vector_carriers.memory.contains_key(&(bytes, align)) {
             let id = self.intern_byte_struct(bytes, align);
-            self.vector_memory_carriers.insert((bytes, align), id);
+            self.vector_carriers.memory.insert((bytes, align), id);
         }
     }
 
     /// Make the stack carrier for floating vectors of `bytes` and `align`,
     /// once.
     fn intern_vector_stack_carrier(&mut self, bytes: ByteSize, align: u32) {
-        if !self.vector_stack_carriers.contains_key(&(bytes, align)) {
+        if !self.vector_carriers.stack.contains_key(&(bytes, align)) {
             let id = self.intern_byte_struct(bytes, align);
-            self.vector_stack_carriers.insert((bytes, align), id);
+            self.vector_carriers.stack.insert((bytes, align), id);
         }
     }
 
@@ -2654,12 +2687,12 @@ impl TypeTable {
     /// ([`Self::is_vector_stack_carrier`]). A struct the program declares
     /// holding such a vector is an ordinary composite.
     pub fn vector_stack_carrier(&self, vec: TypeId) -> TypeId {
-        self.vector_stack_carriers[&(self.byte_size(vec), self.natural_vector_align(vec))]
+        self.vector_carriers.stack[&(self.byte_size(vec), self.natural_vector_align(vec))]
     }
 
     /// Whether `id` is a carrier of [`Self::vector_stack_carrier`].
     pub fn is_vector_stack_carrier(&self, id: TypeId) -> bool {
-        self.vector_stack_carriers.values().any(|&c| c == id)
+        self.vector_carriers.stack.values().any(|&c| c == id)
     }
 
     /// Whether `vec` is a floating vector of four bytes or fewer: the one
@@ -2675,7 +2708,7 @@ impl TypeTable {
     /// aggregate of its size and alignment -- MEMORY class on System V, by
     /// reference on AAPCS64 and Win64, returned through a hidden pointer.
     pub fn vector_memory_carrier(&self, vec: TypeId) -> TypeId {
-        self.vector_memory_carriers[&(self.byte_size(vec), self.natural_vector_align(vec))]
+        self.vector_carriers.memory[&(self.byte_size(vec), self.natural_vector_align(vec))]
     }
 
     /// The element type and the number of elements of a vector type, or
@@ -3025,18 +3058,17 @@ impl TypeTable {
         Some((typ, routine))
     }
 
-    /// Get the complex type for a float base type (e.g., double → double _Complex)
-    pub fn make_complex(&self, id: TypeId) -> TypeId {
+    /// Look up the `_Complex` counterpart of an arithmetic type `id`
+    /// (e.g. `double` → `double _Complex`, `int` → `int _Complex`), or
+    /// `None` if `id` has no complex counterpart.
+    pub fn make_complex(&self, id: TypeId) -> Option<TypeId> {
         if self.is_complex(id) {
-            return id;
+            return Some(id);
         }
         // Through the canonical base, so a qualified or typedef'd type finds
-        // its counterpart: the table is keyed by the pre-interned ids. The
-        // fallback is for the non-arithmetic types that have no complex
-        // counterpart at all and should never be asked.
+        // its counterpart: the table is keyed by the pre-interned ids.
         self.canonical_arithmetic_base(id)
             .and_then(|canon| self.complex_of.get(&canon).copied())
-            .unwrap_or(self.complex_double_id)
     }
 
     /// Check if type is an arithmetic type (integer, float, or complex)
@@ -3245,7 +3277,7 @@ impl TypeTable {
     /// wrong width -- `(long)f` kept 32 bits of the address.
     pub fn decayed_value(&self, typ: TypeId) -> TypeId {
         match self.decay_pointee(typ) {
-            Some(pointee) => self.pointer_to(pointee),
+            Some(pointee) => self.pointer_to_or_void(pointee),
             None => typ,
         }
     }
@@ -3653,7 +3685,7 @@ impl TypeTable {
             } else {
                 right
             };
-            return self.pick_complex(complex, real, self.make_complex(real));
+            return self.pick_complex(complex, real, self.make_complex(real).unwrap_or(real));
         }
 
         // Mixed. C17 6.3.1.8 takes three more steps, and they need rank *and*
@@ -3668,19 +3700,23 @@ impl TypeTable {
         if self.integer_rank(unsigned) >= self.integer_rank(signed) {
             // The unsigned type ranks at least as high, so everything converts
             // to it: `unsigned long` against `long` is `unsigned long`.
-            return self.pick_complex(complex, unsigned, self.make_complex(unsigned));
+            return self.pick_complex(
+                complex,
+                unsigned,
+                self.make_complex(unsigned).unwrap_or(unsigned),
+            );
         }
         if self.value_bits(signed) > self.value_bits(unsigned) {
             // The signed type holds every value of the unsigned one, so it
             // survives with its sign: `-1L / 2u` is `long`, not `unsigned
             // long`, and really is negative.
-            return self.pick_complex(complex, signed, self.make_complex(signed));
+            return self.pick_complex(complex, signed, self.make_complex(signed).unwrap_or(signed));
         }
         // Lower rank but no room to spare -- `unsigned long` against `long
         // long`, both 64 bits. Neither can represent the other, so the answer
         // is the unsigned counterpart of the signed type.
         let real = self.unsigned_version(signed);
-        self.pick_complex(complex, real, self.make_complex(real))
+        self.pick_complex(complex, real, self.make_complex(real).unwrap_or(real))
     }
 
     /// The integer conversion rank (C17 6.3.1.1p1), as an ordinal.
@@ -5095,7 +5131,7 @@ mod tests {
     #[test]
     fn test_is_aggregate_or_complex() {
         let mut types = TypeTable::new(&Target::new(Arch::X86_64, Os::Linux));
-        let complex_int = types.make_complex(types.int_id);
+        let complex_int = types.make_complex(types.int_id).unwrap();
         let array = types.intern(Type::array(types.int_id, 4));
         for id in [
             types.complex_float_id,
@@ -5105,7 +5141,10 @@ mod tests {
         ] {
             assert!(types.is_aggregate_or_complex(id), "{id:?}");
         }
-        let ptr = types.pointer_to(types.int_id);
+        let ptr = types.pointer_to(types.int_id).unwrap();
+        assert_eq!(types.pointer_to(array), None);
+        assert_eq!(types.make_complex(types.void_id), None);
+        assert_eq!(types.make_complex(ptr), None);
         for id in [
             types.double_id,
             types.int_id,
@@ -5140,7 +5179,7 @@ mod tests {
             types.float128_id,
         ];
         for base in bases {
-            let cplx = types.make_complex(base);
+            let cplx = types.make_complex(base).unwrap();
             assert!(types.is_complex(cplx), "make_complex gave a real type");
             assert_eq!(
                 types.complex_base(cplx),
@@ -5161,7 +5200,7 @@ mod tests {
             assert_eq!(types.is_complex_integer(cplx), types.is_integer(base));
             assert_eq!(types.is_complex_float(cplx), !types.is_integer(base));
             // Already complex: idempotent.
-            assert_eq!(types.make_complex(cplx), cplx);
+            assert_eq!(types.make_complex(cplx), Some(cplx));
         }
 
         // Keyed on the kind, so a qualifier cannot make it miss. This is the
@@ -5191,7 +5230,7 @@ mod tests {
     #[test]
     fn test_common_type_of_complex_operands() {
         let types = TypeTable::new(&Target::host());
-        let c = |t| types.make_complex(t);
+        let c = |t| types.make_complex(t).unwrap();
         let cases = [
             // Both complex integers: complex of the common integer type.
             (c(types.int_id), c(types.int_id), c(types.int_id)),
@@ -6778,7 +6817,7 @@ mod tests {
         let dbl = t.double_id;
         let rev_dbl = t.in_reverse_storage(dbl);
         assert!(t.reverses_storage(rev_dbl));
-        let cplx = t.make_complex(dbl);
+        let cplx = t.make_complex(dbl).unwrap();
         let rev_cplx = t.in_reverse_storage(cplx);
         assert!(t.reverses_storage(rev_cplx));
 

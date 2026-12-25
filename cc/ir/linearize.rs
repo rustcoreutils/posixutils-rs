@@ -1739,7 +1739,7 @@ impl<'a> Linearizer<'a> {
         for (name, symbol_id_opt, typ, arg_pseudo) in valist_params {
             // va_list params are passed as pointers due to array decay at call site.
             // Store the pointer value (8 bytes) to a local.
-            let ptr_type = self.types.pointer_to(typ);
+            let ptr_type = self.types.pointer_to_or_void(typ);
             let local_sym = self.alloc_pseudo();
             self.named_local(local_sym, name, ptr_type, None, None);
             let ptr_size = self.types.value_bits(ptr_type);
@@ -1839,7 +1839,7 @@ impl<'a> Linearizer<'a> {
             // Passed by value on the stack. `arg_pseudo` is an IncomingArg
             // naming the struct data; take its address, then copy each
             // 8-byte chunk.
-            let ptr_type = self.types.pointer_to(typ);
+            let ptr_type = self.types.pointer_to_or_void(typ);
             let addr_pseudo = self.alloc_reg_pseudo();
             self.emit(Instruction::sym_addr(addr_pseudo, arg_pseudo, ptr_type));
 
@@ -2304,7 +2304,7 @@ impl<'a> Linearizer<'a> {
                     self.types.kind(passed_as),
                     TypeKind::Struct | TypeKind::Union
                 ) {
-                self.types.pointer_to(passed_as)
+                self.types.pointer_to_or_void(passed_as)
             } else {
                 passed_as
             };
@@ -3257,7 +3257,7 @@ impl<'a> Linearizer<'a> {
             return self.rvalue_addr(tmp, typ);
         }
         let addr = self.alloc_reg_pseudo();
-        let ptr_type = self.types.pointer_to(typ);
+        let ptr_type = self.types.pointer_to_or_void(typ);
         self.emit(Instruction::sym_addr(addr, val, ptr_type));
         addr
     }
@@ -3407,7 +3407,7 @@ impl<'a> Linearizer<'a> {
                         _ => typ,
                     };
                     let result = self.alloc_reg_pseudo();
-                    let ptr_type = self.types.pointer_to(pointee);
+                    let ptr_type = self.types.pointer_to_or_void(pointee);
                     self.emit(Instruction::sym_addr(result, sym, ptr_type));
                     result
                 }
@@ -3483,7 +3483,7 @@ impl<'a> Linearizer<'a> {
                 self.emit(Instruction::sym_addr(
                     result,
                     sym,
-                    self.types.pointer_to(typ),
+                    self.types.pointer_to_or_void(typ),
                 ));
                 result
             }
@@ -3583,7 +3583,7 @@ impl<'a> Linearizer<'a> {
                 // This is used for &(struct S){...} and large struct assignment like *p = (struct S){...}
                 let sym_id = self.materialize_compound_literal(*typ, elements);
                 let result = self.alloc_reg_pseudo();
-                let ptr_type = self.types.pointer_to(*typ);
+                let ptr_type = self.types.pointer_to_or_void(*typ);
                 self.emit(Instruction::sym_addr(result, sym_id, ptr_type));
                 result
             }
@@ -3603,7 +3603,9 @@ impl<'a> Linearizer<'a> {
                     i128::from(self.types.byte_size(self.types.complex_base(op_typ)).get());
                 let off = self.emit_const(base_bytes, self.types.long_id);
                 let out = self.alloc_reg_pseudo();
-                let ptr_type = self.types.pointer_to(self.types.complex_base(op_typ));
+                let ptr_type = self
+                    .types
+                    .pointer_to_or_void(self.types.complex_base(op_typ));
                 self.emit(Instruction::binop(
                     Opcode::Add,
                     out,
@@ -4473,7 +4475,7 @@ impl<'a> Linearizer<'a> {
     /// [`HiddenReturnSlot::storage`].
     pub(crate) fn hidden_return_slot(&mut self, typ: TypeId) -> HiddenReturnSlot {
         let storage = self.frame_temp("__sret", typ);
-        let arg_typ = self.types.pointer_to(typ);
+        let arg_typ = self.types.pointer_to_or_void(typ);
         let arg = self.alloc_reg_pseudo();
         self.emit(Instruction::sym_addr(arg, storage, arg_typ));
         HiddenReturnSlot {
@@ -4502,7 +4504,7 @@ impl<'a> Linearizer<'a> {
         self.emit(Instruction::sym_addr(
             copy_addr,
             copy,
-            self.types.pointer_to(typ),
+            self.types.pointer_to_or_void(typ),
         ));
         if by_address {
             let bytes = self.types.byte_size(typ);
@@ -4674,7 +4676,7 @@ impl<'a> Linearizer<'a> {
             // For large struct returns, the call's value is the address of
             // the local the callee wrote, and the pointer is 64 bits wide.
             let result = self.alloc_reg_pseudo();
-            let ptr_typ = self.types.pointer_to(typ);
+            let ptr_typ = self.types.pointer_to_or_void(typ);
             let call_args = CallArgs {
                 vals: arg_vals,
                 types: arg_types_vec,
@@ -4938,7 +4940,7 @@ impl<'a> Linearizer<'a> {
             // a pointer when passed to a function taking va_list parameter.
             // Where va_list is already a pointer there is nothing to decay, and
             // the ordinary scalar path below passes it by value.
-            let passed = self.types.pointer_to(arg_type);
+            let passed = self.types.pointer_to_or_void(arg_type);
             (self.linearize_lvalue(a), passed)
         } else if arg_kind == TypeKind::Function {
             // Function decay to pointer (C99 6.3.2.1)
@@ -5014,7 +5016,7 @@ impl<'a> Linearizer<'a> {
             arg_type
         } else {
             // Integer or mixed struct: pass as pointer (existing behavior)
-            self.types.pointer_to(arg_type)
+            self.types.pointer_to_or_void(arg_type)
         };
         // A struct argument travels by address. `linearize_lvalue`
         // materializes an rvalue -- a call returning a struct -- and
@@ -5760,7 +5762,7 @@ impl<'a> Linearizer<'a> {
 
         // Type: const char* (pointer to char)
         let char_type = self.types.char_id;
-        let ptr_type = self.types.pointer_to(char_type);
+        let ptr_type = self.types.pointer_to_or_void(char_type);
         self.emit(Instruction::sym_addr(result, sym_id, ptr_type));
         result
     }
@@ -5968,7 +5970,7 @@ impl<'a> Linearizer<'a> {
         result_typ: TypeId,
     ) -> PseudoId {
         let cond_bool = self.linearize_condition(cond);
-        let ptr_typ = self.types.pointer_to(result_typ);
+        let ptr_typ = self.types.pointer_to_or_void(result_typ);
         let ptr_bits = Bits::new(self.target.pointer_width);
         self.emit_diamond(
             cond_bool,
@@ -6031,7 +6033,7 @@ impl<'a> Linearizer<'a> {
             || self.types.is_vector(result_typ);
         let (merge_typ, size) = if aggregate {
             (
-                self.types.pointer_to(result_typ),
+                self.types.pointer_to_or_void(result_typ),
                 Bits::new(self.target.pointer_width),
             )
         } else if self.types.kind(result_typ) == TypeKind::Function {
@@ -6121,7 +6123,7 @@ impl<'a> Linearizer<'a> {
             self.emit_compare_zero(evaluated, cond_typ)
         };
 
-        let ptr_typ = self.types.pointer_to(result_typ);
+        let ptr_typ = self.types.pointer_to_or_void(result_typ);
         let ptr_bits = Bits::new(self.target.pointer_width);
         self.emit_diamond(
             cond_bool,

@@ -169,7 +169,7 @@ fn test_auto_type_takes_the_lvalue_converted_initializer_type() {
             .unwrap_or_else(|| panic!("no declarator {name}"))
             .1
     };
-    let int_ptr = types.pointer_to(types.int_id);
+    let int_ptr = types.pointer_to(types.int_id).unwrap();
     assert_eq!(typ("p"), int_ptr, "an array decays to a pointer");
 
     assert_eq!(types.kind(typ("fp")), TypeKind::Pointer);
@@ -209,7 +209,7 @@ fn test_auto_type_initializer_is_parsed_once() {
 #[test]
 fn test_auto_type_name_is_not_in_scope_in_its_initializer() {
     let (decls, types) = body_declarators("int x;\nvoid f(void) { __auto_type x = &x; }");
-    let int_ptr = types.pointer_to(types.int_id);
+    let int_ptr = types.pointer_to(types.int_id).unwrap();
     assert_eq!(decls[0].1, int_ptr);
 }
 

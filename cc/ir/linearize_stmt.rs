@@ -726,7 +726,7 @@ impl<'a> super::linearize::Linearizer<'a> {
         let unique_name = format!("{}.{}", sym_name, sym_id.0);
 
         // Create a pointer type for the VLA (pointer to element type)
-        let ptr_type = self.types.pointer_to(elem_type);
+        let ptr_type = self.types.pointer_to_or_void(elem_type);
 
         // Register as a pointer variable, not as the array type. The VLA's
         // explicit alignment applies to the allocated elements above, not to
@@ -3148,9 +3148,9 @@ impl<'a> super::linearize::Linearizer<'a> {
                 _ if typ != declared => typ,
                 TypeKind::Array if !is_memory => {
                     let elem = self.types.base_type(typ).unwrap_or(typ);
-                    self.types.pointer_to(elem)
+                    self.types.pointer_to_or_void(elem)
                 }
-                TypeKind::Function if !is_memory => self.types.pointer_to(typ),
+                TypeKind::Function if !is_memory => self.types.pointer_to_or_void(typ),
                 _ => typ,
             };
             let size = self.asm_operand_width(typ);

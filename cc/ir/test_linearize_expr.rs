@@ -1283,7 +1283,7 @@ fn test_bitfield_value_mask_covers_the_full_carrier() {
 fn test_vm_index_base_counts_a_deref_as_an_index_step() {
     let mut ctx = TestContext::new();
     let int_t = ctx.int_type();
-    let ptr_t = ctx.types.pointer_to(int_t);
+    let ptr_t = ctx.types.pointer_to(int_t).unwrap();
     let sym = ctx.var("a", ptr_t);
     let is_vm = |s| s == sym;
     let base_of = |e: &Expr| e.vm_index_base(&ctx.types, &is_vm);

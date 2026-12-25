@@ -5453,17 +5453,17 @@ mod tests {
                 (t.int_id, t.long_id, false),
                 (t.double_id, t.void_id, false),
                 (
-                    t.make_complex(t.float_id),
-                    t.make_complex(t.double_id),
+                    t.make_complex(t.float_id).unwrap(),
+                    t.make_complex(t.double_id).unwrap(),
                     false,
                 ),
                 (
-                    t.make_complex(t.double_id),
-                    t.make_complex(t.float_id),
+                    t.make_complex(t.double_id).unwrap(),
+                    t.make_complex(t.float_id).unwrap(),
                     true,
                 ),
-                (t.double_id, t.make_complex(t.float_id), true),
-                (t.make_complex(t.double_id), t.double_id, false),
+                (t.double_id, t.make_complex(t.float_id).unwrap(), true),
+                (t.make_complex(t.double_id).unwrap(), t.double_id, false),
             ];
             for (from, to, raises) in cases {
                 assert_eq!(
@@ -6529,7 +6529,7 @@ mod tests {
             let params = [
                 types.char_id,
                 types.complex_double_id,
-                types.pointer_to(types.int_id),
+                types.pointer_to(types.int_id).unwrap(),
             ];
             for (i, t) in params.iter().enumerate() {
                 f.add_param(format!("p{i}"), *t);

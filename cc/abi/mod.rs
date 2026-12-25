@@ -570,7 +570,7 @@ mod tests {
         );
 
         // Pointer -> INTEGER class
-        let ptr_id = types.pointer_to(types.int_id);
+        let ptr_id = types.pointer_to(types.int_id).unwrap();
         let ptr_class = abi.classify_param(ptr_id, &types);
         assert!(
             matches!(ptr_class, ArgClass::Direct { classes, .. } if classes == vec![RegClass::Integer])
@@ -614,7 +614,7 @@ mod tests {
             (types.longdouble_id, None),
             (types.float128_id, None),
         ] {
-            let got = abi.classify_param(types.make_complex(base), &types);
+            let got = abi.classify_param(types.make_complex(base).unwrap(), &types);
             match want {
                 Some(classes) => assert!(
                     matches!(&got, ArgClass::Direct { classes: c, .. } if *c == classes),

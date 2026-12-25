@@ -9157,7 +9157,7 @@ fn test_calling_convention_is_part_of_the_function_type() {
     assert_ne!(ms_fn, sysv_fn);
     assert!(!types.types_compatible(ms_fn, sysv_fn));
     assert_eq!(
-        types.format_type(types.pointer_to(ms_fn), None),
+        types.format_type(types.pointer_to(ms_fn).unwrap(), None),
         "long (__attribute__((ms_abi)) *)(long)"
     );
 }
@@ -9926,7 +9926,7 @@ fn operand_types() -> OperandTypes {
     let mut types = TypeTable::new(&Target::host());
     let structure = types.intern_struct(RecordDef::incomplete(None));
     let union = types.intern_union(RecordDef::incomplete(None));
-    let complex_int = types.make_complex(types.int_id);
+    let complex_int = types.make_complex(types.int_id).unwrap();
     let long_ptr = types.intern(Type::pointer(types.long_id));
     let function = types.intern(Type::function(types.int_id, vec![], false, false));
     let fn_ptr = types.intern(Type::pointer(function));

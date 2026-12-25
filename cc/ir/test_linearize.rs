@@ -63,7 +63,7 @@ impl TestContext {
 
     /// Create a pointer type
     pub(super) fn ptr(&self, pointee: TypeId) -> TypeId {
-        self.types.pointer_to(pointee)
+        self.types.pointer_to_or_void(pointee)
     }
 
     /// Linearize with this context

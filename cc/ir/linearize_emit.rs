@@ -1809,15 +1809,13 @@ impl<'a> super::linearize::Linearizer<'a> {
         let mut widen = |v| self.emit_convert(v, base_typ, work_typ);
         let left = (widen(left.0), widen(left.1));
         let right = (widen(right.0), widen(right.1));
-        let call_result = self.emit_complex_rtlib_call(
-            routine_fn,
-            left,
-            right,
-            work_typ,
-            self.types.make_complex(work_typ),
-        );
-        let (real, imag, _, _) =
-            self.load_complex_halves(call_result, self.types.make_complex(work_typ));
+        let work_complex = self
+            .types
+            .make_complex(work_typ)
+            .expect("complex rtlib work_typ is floating");
+        let call_result =
+            self.emit_complex_rtlib_call(routine_fn, left, right, work_typ, work_complex);
+        let (real, imag, _, _) = self.load_complex_halves(call_result, work_complex);
         (
             self.emit_convert(real, work_typ, base_typ),
             self.emit_convert(imag, work_typ, base_typ),
@@ -2380,7 +2378,7 @@ impl<'a> super::linearize::Linearizer<'a> {
     pub(crate) fn frame_temp_addr(&mut self, prefix: &str, typ: TypeId) -> PseudoId {
         let sym = self.frame_temp(prefix, typ);
         let addr = self.alloc_reg_pseudo();
-        let ptr_type = self.types.pointer_to(typ);
+        let ptr_type = self.types.pointer_to_or_void(typ);
         self.emit(Instruction::sym_addr(addr, sym, ptr_type));
         addr
     }

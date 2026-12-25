@@ -744,7 +744,7 @@ impl Parser<'_> {
         let callee = Self::typed_expr(ExprKind::Ident(c.func), func_typ, c.pos);
         let operand = Self::typed_expr(ExprKind::Ident(c.var), c.typ, c.pos);
         self.check_addressable(&operand, c.pos);
-        let ptr = self.types.pointer_to(c.typ);
+        let ptr = self.types.intern(Type::pointer(c.typ));
         let arg = Self::typed_expr(
             ExprKind::Unary {
                 op: UnaryOp::AddrOf,

@@ -553,7 +553,7 @@ mod tests {
         func.add_pseudo(Pseudo::reg(PseudoId(1), 1));
         func.add_pseudo(Pseudo::reg(PseudoId(2), 2));
 
-        let ptr = types.pointer_to(types.int_id);
+        let ptr = types.pointer_to(types.int_id).unwrap();
         let mut bb = BasicBlock::new(BasicBlockId(0));
         bb.add_insn(Instruction::new(Opcode::Entry));
         // %1 = load p        (plain: reading the pointer variable)
@@ -757,7 +757,7 @@ mod tests {
         let mut load = Instruction::new(Opcode::Load);
         load.target = Some(PseudoId(1));
         load.src = vec![PseudoId(2)]; // load from some address
-        load.typ = Some(types.pointer_to(types.int_id));
+        load.typ = Some(types.pointer_to(types.int_id).unwrap());
         load.size = Bits::new(64);
         bb.add_insn(load);
 

@@ -258,7 +258,10 @@ impl Parser<'_> {
         };
         let real_typ = real.typ.unwrap_or(self.types.double_id);
         let real_typ = self.types.unqualified(real_typ);
-        let complex_typ = self.types.make_complex(real_typ);
+        let complex_typ = self
+            .types
+            .make_complex(real_typ)
+            .expect("real_typ validated as floating");
         let complex = ExprKind::BuiltinComplex {
             real: Box::new(real),
             imag: Box::new(imag),

@@ -1259,7 +1259,7 @@ mod tests {
         let target = Target::new(Arch::Aarch64, Os::Linux);
         let mut types = TypeTable::new(&target);
 
-        let complex_double = types.make_complex(types.double_id);
+        let complex_double = types.make_complex(types.double_id).unwrap();
         let mut sc = RecordDef::incomplete(None);
         sc.members.push(StructMember {
             name: crate::strings::StringId::default(),

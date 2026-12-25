@@ -1591,7 +1591,7 @@ fn test_compound_literal_zero_init_lvalue() {
         reverse_order: false,
     });
 
-    let struct_ptr_type = ctx.types.pointer_to(struct_type);
+    let struct_ptr_type = ctx.types.intern(Type::pointer(struct_type));
 
     // Create parameter: struct S *p
     let p_sym = ctx.var("p", struct_ptr_type);

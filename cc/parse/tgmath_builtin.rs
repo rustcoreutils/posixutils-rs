@@ -150,7 +150,10 @@ impl Parser<'_> {
                 .iter()
                 .position(|&g| p.types.types_compatible(g, typ))
         };
-        let complex_of = self.types.make_complex(real);
+        let complex_of = self
+            .types
+            .make_complex(real)
+            .expect("tgmath real type is floating");
         let pick = if complex {
             wanted(self, complex_of)
         } else if self.tgmath_narrowing(&args[..count]) {

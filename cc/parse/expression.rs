@@ -3196,7 +3196,9 @@ impl<'a> Parser<'a> {
                 real: Box::new(zero),
                 imag: Box::new(lit),
             },
-            self.types.make_complex(base_typ),
+            self.types
+                .make_complex(base_typ)
+                .expect("imaginary literal has arithmetic base type"),
             pos,
         )
     }

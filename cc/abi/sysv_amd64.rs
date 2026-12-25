@@ -1014,7 +1014,7 @@ mod tests {
         let abi = SysVAmd64Abi::new();
         let types = x86_types();
         for base in [types.float_id, types.double_id, types.float128_id] {
-            let c = types.make_complex(base);
+            let c = types.make_complex(base).unwrap();
             assert_eq!(
                 abi.classify_return(c, &types),
                 abi.classify_param(c, &types),
@@ -1022,7 +1022,7 @@ mod tests {
                 types.kind(base)
             );
         }
-        let q = types.make_complex(types.float128_id);
+        let q = types.make_complex(types.float128_id).unwrap();
         assert_eq!(
             abi.classify_return(q, &types),
             ArgClass::Indirect {
@@ -1030,7 +1030,7 @@ mod tests {
                 size_bytes: ByteSize::new(32)
             }
         );
-        let ld = types.make_complex(types.longdouble_id);
+        let ld = types.make_complex(types.longdouble_id).unwrap();
         assert!(matches!(
             abi.classify_param(ld, &types),
             ArgClass::Indirect { .. }

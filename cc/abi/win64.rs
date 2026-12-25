@@ -256,7 +256,10 @@ mod tests {
         let abi = Win64Abi::new();
         assert_eq!(abi.classify_param(t.int_id, &t), integer(32));
         assert_eq!(abi.classify_param(t.long_id, &t), integer(64));
-        assert_eq!(abi.classify_param(t.pointer_to(t.int_id), &t), integer(64));
+        assert_eq!(
+            abi.classify_param(t.pointer_to(t.int_id).unwrap(), &t),
+            integer(64)
+        );
         assert_eq!(abi.classify_param(t.float_id, &t), sse(32));
         assert_eq!(abi.classify_param(t.double_id, &t), sse(64));
         assert_eq!(
@@ -321,8 +324,8 @@ mod tests {
             t.longdouble_id,
             t.float128_id,
             t.int128_id,
-            t.make_complex(t.double_id),
-            t.make_complex(t.longdouble_id),
+            t.make_complex(t.double_id).unwrap(),
+            t.make_complex(t.longdouble_id).unwrap(),
         ] {
             assert!(
                 matches!(abi.classify_param(ty, &t), ArgClass::Indirect { .. }),
@@ -330,13 +333,17 @@ mod tests {
             );
         }
         // `float _Complex` is eight bytes: one integer register.
-        let fc = t.make_complex(t.float_id);
+        let fc = t.make_complex(t.float_id).unwrap();
         assert_eq!(abi.classify_param(fc, &t), integer(64));
         assert_eq!(abi.classify_return(fc, &t), integer(64));
 
         // Returns: the hidden pointer, except `__int128`, which gcc hands
         // back whole in XMM0.
-        for ty in [t.longdouble_id, t.float128_id, t.make_complex(t.double_id)] {
+        for ty in [
+            t.longdouble_id,
+            t.float128_id,
+            t.make_complex(t.double_id).unwrap(),
+        ] {
             assert!(
                 matches!(abi.classify_return(ty, &t), ArgClass::Indirect { .. }),
                 "{ty:?}"
@@ -351,11 +358,11 @@ mod tests {
     fn a_complex_integer_is_sized_like_an_aggregate() {
         let t = types();
         let abi = Win64Abi::new();
-        let ci = t.make_complex(t.int_id);
+        let ci = t.make_complex(t.int_id).unwrap();
         assert_eq!(abi.classify_param(ci, &t), integer(64));
-        let cc = t.make_complex(t.char_id);
+        let cc = t.make_complex(t.char_id).unwrap();
         assert_eq!(abi.classify_param(cc, &t), integer(16));
-        let cl = t.make_complex(t.long_id);
+        let cl = t.make_complex(t.long_id).unwrap();
         assert!(matches!(
             abi.classify_param(cl, &t),
             ArgClass::Indirect { size_bytes, .. } if size_bytes == ByteSize::new(16)

@@ -6,7 +6,7 @@
 // file in the root directory of this project.
 // SPDX-License-Identifier: MIT
 //
-// C11 `_Generic` type-generic selection (C17 6.5.1.1), audit #X3.
+// C11 `_Generic` type-generic selection (C17 6.5.1.1).
 //
 
 use crate::common::{compile_and_run, compile_and_run_everywhere, compile_and_run_optimized};

@@ -35,7 +35,7 @@ fn diagnostics_non_lock_free_atomic_lowers_to_libatomic_silently() {
 }
 
 /// The other side of the same rule: an aggregate *at* a lock-free width must
-/// draw no diagnostic at all, because it is now genuinely atomic (#C116).
+/// draw no diagnostic at all, because it is now genuinely atomic.
 ///
 /// Without this, the test above passes just as well against a compiler that
 /// warns on every `_Atomic` aggregate -- which is what c17 used to do.

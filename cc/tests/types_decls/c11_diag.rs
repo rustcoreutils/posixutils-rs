@@ -15,7 +15,7 @@ use posixutils_cc::test_compile::{
 
 // ============================================================================
 // tests/c11/generic.rs:
-// C11 `_Generic` type-generic selection (C17 6.5.1.1), audit #X3.
+// C11 `_Generic` type-generic selection (C17 6.5.1.1).
 // ============================================================================
 
 /// A pointer to an enum and a pointer to its integer type point at compatible
@@ -116,7 +116,7 @@ fn c11_generic_rejects_an_enum_beside_its_integer_type() {
 // ============================================================================
 
 // ============================================================================
-// #L4 — adjacent literals of different encodings concatenate
+// adjacent literals of different encodings concatenate
 // ============================================================================
 
 /// Two *different* prefixes in one run is a constraint violation (6.4.5p2).

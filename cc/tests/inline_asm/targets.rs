@@ -678,7 +678,7 @@ fn codegen_inline_asm_aarch64_mega() {
 ///
 /// The aarch64 output loop had no vector arm at all, so a `"=w"` output took
 /// whatever the allocator gave the pseudo -- a general register -- and emitted
-/// `fmov d17, x0` around a template the assembler then rejected. #C139 fixed
+/// `fmov d17, x0` around a template the assembler then rejected. fixed
 /// the x86-64 twin and recorded this target as sound; it was not, because the
 /// output never reaches the path that renders a `Loc::VReg` correctly.
 ///

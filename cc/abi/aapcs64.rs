@@ -1210,7 +1210,7 @@ mod tests {
 
     /// A union with more than four overlapping `float` members is still a
     /// 1-element HFA under AAPCS64 5.9.5, and an empty struct returns
-    /// `Ignore` just as it is passed (ARCH-1).
+    /// `Ignore` just as it is passed.
     #[test]
     fn five_member_float_union_is_hfa_and_empty_struct_returns_ignore() {
         use crate::types::{MemberAlign, RecordDef, StructMember};

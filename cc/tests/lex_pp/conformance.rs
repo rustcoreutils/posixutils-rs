@@ -372,7 +372,7 @@ fn preprocessor_error_message_keeps_non_ascii_bytes() {
 }
 
 // ============================================================================
-// #P2 — the null directive
+// the null directive
 // ============================================================================
 
 /// C17 6.10p7: a `#` alone on a line has no effect. It used to consume the
@@ -401,7 +401,7 @@ fn preprocessor_null_directive_between_real_directives() {
 }
 
 // ============================================================================
-// #P10 — a comment is whitespace
+// a comment is whitespace
 // ============================================================================
 
 /// Translation phase 3 replaces a comment with one space, so `S(a/**/b)`
@@ -420,7 +420,7 @@ fn preprocessor_comment_is_whitespace_for_stringification() {
 }
 
 // ============================================================================
-// #P6 — `#if` arithmetic is intmax_t/uintmax_t, not i64
+// `#if` arithmetic is intmax_t/uintmax_t, not i64
 // ============================================================================
 
 /// `#if 0xFFFFFFFFFFFFFFFF` used to take the *false* branch, because the
@@ -478,7 +478,7 @@ fn preprocessor_if_unsigned_operand_promotes_the_comparison() {
 }
 
 // ============================================================================
-// #P14 — `&&` and `||` short-circuit
+// `&&` and `||` short-circuit
 // ============================================================================
 
 /// The right operand of a false `&&` is not evaluated, so a division by zero
@@ -517,7 +517,7 @@ fn preprocessor_division_by_zero_is_diagnosed_when_reached() {
 }
 
 // ============================================================================
-// #P13 — `#line` argument errors
+// `#line` argument errors
 // ============================================================================
 
 #[test]
@@ -588,7 +588,7 @@ fn preprocessor_line_directive_accepts_valid_forms() {
 }
 
 // ============================================================================
-// #P9 — bundled headers must not shadow the user's own
+// bundled headers must not shadow the user's own
 // ============================================================================
 
 /// A header next to the source, included with the `"..."` form, wins over the
@@ -669,7 +669,7 @@ fn preprocessor_builtin_headers_still_resolve() {
 }
 
 // ============================================================================
-// #P3 — incompatible macro redefinition
+// incompatible macro redefinition
 // ============================================================================
 
 /// C17 6.10.3p2 requires a diagnostic when a macro is redefined by anything
@@ -766,7 +766,7 @@ fn preprocessor_including_a_system_header_is_warning_free() {
 }
 
 // ============================================================================
-// #P4 — macro argument count
+// macro argument count
 // ============================================================================
 
 #[test]
@@ -825,7 +825,7 @@ fn preprocessor_legal_macro_arities_are_accepted() {
 }
 
 // ============================================================================
-// #P5 — `#` and `##` placement
+// `#` and `##` placement
 // ============================================================================
 
 #[test]
@@ -872,7 +872,7 @@ fn preprocessor_legal_hash_forms_are_accepted() {
 }
 
 // ============================================================================
-// #P15 — `-D` may define a function-like macro
+// `-D` may define a function-like macro
 // ============================================================================
 
 /// `-D'FOO(x)=x+1'` used to make `"FOO(x)"` the macro *name*, which no source
@@ -905,7 +905,7 @@ fn preprocessor_dash_d_object_forms_still_work() {
 }
 
 // ============================================================================
-// #P16 — GNU named variadic macros
+// GNU named variadic macros
 // ============================================================================
 
 /// The conformance programs that are compiled and run rather than checked with
@@ -1137,7 +1137,7 @@ fn preprocessor_missing_include_is_still_an_error() {
 }
 
 // ============================================================================
-// #U5 — `-E` line markers
+// `-E` line markers
 // ============================================================================
 
 /// POSIX c17, STDOUT: the `-E` output shall contain at least one
@@ -1404,7 +1404,7 @@ fn c17_nested_stringification_preserves_spelling() {
 /// `include_pos` were `#[cfg(test)]`, and production registered every file
 /// with `init_stream`, which leaves it `None`. So the chain was live in test
 /// builds only, and a full CPython build produced zero "through" lines across
-/// 552 diagnostics. Recorded at #C54.
+/// 552 diagnostics.
 #[test]
 fn preprocessor_diagnostic_in_a_header_names_the_include_chain() {
     let dir = plib::tmp::Builder::new()

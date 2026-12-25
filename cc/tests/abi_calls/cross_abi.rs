@@ -360,7 +360,7 @@ float probe4(float x) { struct F4 v = mk4(x); return v.a + v.d; }
 /// Cross-object ABI interop against the host C compiler (c17<->gcc/clang in
 /// both directions at -O0 and -O2) for nested structs, mixed-class struct
 /// arrays, packed structs, narrow integer returns/params, and AAPCS64
-/// 5-member float unions (ARCH-1, X86-1, A64-1, TEST-2).
+/// 5-member float unions.
 #[test]
 fn codegen_cross_object_nested_packed_and_narrow_abi() {
     let callee = r#"
@@ -416,7 +416,7 @@ int main(void) {
 }
 
 /// Differential oracle check against HOST_CC for spilled narrow values,
-/// unsigned->long double, TLS __int128, and spilled va_list* va_start (TEST-1).
+/// unsigned->long double, TLS __int128, and spilled va_list* va_start.
 #[test]
 fn codegen_oracle_matches_host_cc_on_edge_cases() {
     let src = r#"

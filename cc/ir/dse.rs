@@ -87,7 +87,7 @@ pub(crate) fn run(func: &mut Function, types: &TypeTable, mi: &ModuleInfo) -> bo
 }
 
 /// Pending stores to a single known [`MemBase`], kept in O(log N) lookup
-/// structure (MEM-3).
+/// structure.
 ///
 /// Invariant: all entries in `disjoint` have known byte extents `[lo, hi)`
 /// and are strictly pairwise disjoint (`hi_k <= lo_{k+1}`), because any
@@ -991,7 +991,7 @@ mod tests {
     }
 
     /// `BasePending::record_store` kills only strictly covered earlier stores
-    /// and scales to thousands of distinct-offset stores on one base (MEM-3).
+    /// and scales to thousands of distinct-offset stores on one base.
     #[test]
     fn dse_covers_is_containment() {
         let at = |off: i64, bits: u32| MemLoc {

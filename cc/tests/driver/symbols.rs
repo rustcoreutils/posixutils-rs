@@ -266,7 +266,7 @@ fn codegen_debug_info_survives_a_mixed_link() {
 // while the constant `BIG` was right all along.
 //
 // --- codegen_static_address_difference ---
-// The *values* of the address differences #C101 made compilable.
+// The *values* of the address differences made compilable.
 //
 // Acceptance alone would be satisfied by folding to any number, and the two
 // unit conventions are easy to swap: `ptr - ptr` counts elements (6.5.6p9)
@@ -274,8 +274,7 @@ fn codegen_debug_info_survives_a_mixed_link() {
 // bytes. Each row is checked against the answer gcc gives.
 //
 // --- codegen_const_objects_fold_in_static_initializers ---
-// The values a folded `const` object contributes to a static initializer
-// (#C102).
+// The values a folded `const` object contributes to a static initializer.
 //
 // Acceptance alone is not the check: before the fix `int w = c;` was accepted
 // and happened to be right while `int w = c + 1;` was rejected, so the

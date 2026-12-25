@@ -6,7 +6,7 @@
 // file in the root directory of this project.
 // SPDX-License-Identifier: MIT
 //
-// Deterministic generative differential test layer (TEST-1):
+// Deterministic generative differential test layer:
 //
 //   1. UB-free integer expressions (c17 -O0/-O2 vs host compiler, plus aarch64)
 //   2. Floating-point conversions and comparisons (bit-exact vs host compiler)

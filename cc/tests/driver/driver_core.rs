@@ -9,7 +9,7 @@
 // POSIX conformance tests for the c17 driver's operand handling.
 //
 // Every other suite compiles exactly one source through `compile_and_run`,
-// which is why #U1 (multi-translation-unit compilation) went unnoticed. These
+// which is why (multi-translation-unit compilation) went unnoticed. These
 // drive the binary with a raw argument vector instead.
 //
 
@@ -22,7 +22,7 @@ const CALLER: &str = "int helper(void);\nint main(void){return helper();}\n";
 const HELPER_7: &str = "int helper(void){return 7;}\n";
 
 // ============================================================================
-// #U1 — operands are combined into a single link
+// operands are combined into a single link
 // ============================================================================
 
 /// Two `.c` operands must produce one executable, not two isolated links.
@@ -103,7 +103,7 @@ fn driver_links_objects_without_dash_o() {
 }
 
 // ============================================================================
-// #U2 — a failing operand must not abort the remaining ones
+// a failing operand must not abort the remaining ones
 // ============================================================================
 
 /// POSIX c17, CONSEQUENCES OF ERRORS: diagnose, keep compiling the other
@@ -162,7 +162,7 @@ fn driver_error_state_does_not_leak_between_operands() {
 }
 
 // ============================================================================
-// #U10 — `-c -o` with several sources
+// `-c -o` with several sources
 // ============================================================================
 
 /// The spec leaves this unspecified (POSIX c17, RATIONALE), so the behavior is
@@ -512,7 +512,7 @@ fn driver_dash_o_is_untouched_without_dash_e() {
 }
 
 // ============================================================================
-// #U3 — -L/-l order relative to the operands is significant
+// -L/-l order relative to the operands is significant
 // ============================================================================
 
 /// Build two archives that define the same symbol with different values, so
@@ -592,7 +592,7 @@ fn driver_library_named_before_its_user_does_not_resolve() {
 }
 
 // ============================================================================
-// #C50 — the seven standard libraries shall be found
+// the seven standard libraries shall be found
 // ============================================================================
 
 /// POSIX c17, Standard Libraries: `c`, `l`, `m`, `pthread`, `rt`, `xnet` and
@@ -669,7 +669,7 @@ fn driver_prefers_a_supplied_standard_library() {
 }
 
 // ============================================================================
-// #U4 — the four previously missing mandated options
+// the four previously missing mandated options
 // ============================================================================
 
 #[test]
@@ -741,7 +741,7 @@ fn driver_dash_s_strips_symbols() {
 }
 
 // ============================================================================
-// #U6 — TMPDIR and scratch-file hygiene
+// TMPDIR and scratch-file hygiene
 // ============================================================================
 
 /// Intermediates go under `TMPDIR` (POSIX c17, ENVIRONMENT VARIABLES, XSI) and
@@ -847,7 +847,7 @@ fn driver_source_does_not_clobber_a_like_named_object_operand() {
 }
 
 // ============================================================================
-// #C140 — a `.i` operand is not preprocessed a second time
+// a `.i` operand is not preprocessed a second time
 //
 // POSIX c17, OPERANDS: a `.i` is "a text file containing the output of c17 -E",
 // and "the processing already performed by c17 -E when the file was produced
@@ -1035,7 +1035,7 @@ fn driver_dot_c_is_still_preprocessed() {
 }
 
 // ============================================================================
-// #C141 — `-E` output must be C, not the internal pragma marker
+// `-E` output must be C, not the internal pragma marker
 // ============================================================================
 
 /// A `#pragma pack` must survive `-E` as a directive.

@@ -49,7 +49,7 @@ pub fn run(func: &mut Function) -> bool {
 
 /// Run the pre-inlining DCE pass on a function, preserving conditional
 /// branches to `unreachable` so VRP can learn the surviving condition before
-/// later DCE folds them away (OPT-2).
+/// later DCE folds them away.
 pub fn run_before_inlining(func: &mut Function) -> bool {
     let mut changed = false;
     changed |= eliminate_dead_code(func);

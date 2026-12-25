@@ -173,7 +173,7 @@ fn test_compound_assignment_index() {
     );
 }
 
-// `_Atomic` through ordinary operators (audit #X1)
+// `_Atomic` through ordinary operators
 
 /// Build `void test(T x) { x <op>= 1; }` with T either `_Atomic int` or
 /// plain `int`, and linearize it.

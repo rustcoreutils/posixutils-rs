@@ -1044,7 +1044,7 @@ fn codegen_inline_asm_x86_64_mega() {
 // An SSE-class constraint takes the reserved scratch register, loaded with
 // the constant. The clobber is declared because the operand *is* the scratch.
 //
-// SSE register constraints on an inline-asm *output* (#C139)
+// SSE register constraints on an inline-asm *output*
 //
 // `constraint_requires_register` and `constraint_requires_memory` know no FP
 // class letter, so `"=x"` matched neither and the output fell through to the

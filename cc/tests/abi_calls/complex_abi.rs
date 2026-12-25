@@ -6,7 +6,7 @@
 // file in the root directory of this project.
 // SPDX-License-Identifier: MIT
 //
-// Complex-type calling convention (audit #C1, #C2).
+// Complex-type calling convention.
 //
 // System V AMD64 §3.2.3 classifies the three complex types differently, and
 // the classifier returned two SSE eightbytes for all of them:
@@ -34,7 +34,7 @@ use crate::common::{
 // (no doc comment)
 //
 // ---- c99_complex_float_argument_passing (exit codes 32..37) ----
-// #C1: `float _Complex` is one packed eightbyte, so it occupies a single
+// `float _Complex` is one packed eightbyte, so it occupies a single
 // XMM register. Passing it in two registers left the imaginary part in a
 // register the callee never reads — `cimagf` returned 0 while `crealf`
 // happened to be right, which is exactly the shape of a silent miscompile.
@@ -50,11 +50,11 @@ use crate::common::{
 //
 // Each literal is built at its own precision. Writing `6.0L + 7.0L*I` would
 // instead exercise a *cross-precision* complex conversion, because `I` is a
-// `double _Complex` — that path is separately broken and is recorded as #C4
-// in the cc audit (`git log --grep '#C4'`) rather than tested here.
+// `double _Complex` — that path is separately broken and is recorded as
+// in the cc audit (`git log`) rather than tested here.
 //
 // ---- c99_complex_mixed_precision (exit codes 49..56) ----
-// #C4: mixed-precision complex arithmetic and initialization.
+// mixed-precision complex arithmetic and initialization.
 //
 // This is not an exotic case — `<complex.h>` defines `I` as
 // `__builtin_complex(0.0, 1.0)`, a **double** complex, so the textbook
@@ -307,18 +307,18 @@ int main(void)
 }
 
 // ============================================================================
-// Value-versus-address regressions found in review of the #C1/#C2 fix
+// Value-versus-address regressions found in review of the fix
 // ============================================================================
 
 /// Complex argument passing, returns, stack spills and assignment, needing no
-/// library. The real-to-complex assignment section is not part of the #C1/#C2
+/// library. The real-to-complex assignment section is not part of the
 /// review series; it was found while testing atomic aggregates.
 ///
 /// Consolidates: `c99_complex_long_double_argument_passing`, `c99_complex_argument_register_accounting`, `c99_complex_assignment_between_lvalues`, `c99_complex_return_of_an_rvalue`, `c99_complex_argument_spilled_to_the_stack`, `c99_assigning_a_real_to_a_complex_converts`.
 /// The original tests' documentation follows, one block per section.
 //
 // ---- c99_complex_long_double_argument_passing (exit codes 1..5) ----
-// #C2: `long double _Complex` is COMPLEX_X87 — passed in memory, never in
+// `long double _Complex` is COMPLEX_X87 — passed in memory, never in
 // XMM registers. Routing it through the SSE path made the emitter build the
 // mnemonic `mov` + the x87 size suffix `t`, producing `movt %xmm0, ...`,
 // which the assembler rejects outright (`no such instruction`). Any
@@ -332,7 +332,7 @@ int main(void)
 //
 // ---- c99_complex_assignment_between_lvalues (exit codes 9..14) ----
 // A complex object's stack slot *is* its storage, but a temporary's slot
-// holds a pointer to it. The #C1/#C2 fix switched the complex paths from
+// holds a pointer to it. The fix switched the complex paths from
 // `linearize_lvalue` to `linearize_expr` to make rvalues work, and applied
 // the `is_lvalue` guard on the argument path but not on assignment — so
 // `g = w` between two complex variables loaded the float bits and used them
@@ -356,7 +356,7 @@ int main(void)
 // laid out on the stack, so *every* later floating-point argument follows it
 // there, where System V leaves the unused registers available. Both sides now
 // implement that, so the `#[cfg(target_arch = "x86_64")]` this carried while
-// #H13 was open is gone -- macOS CI executes it on aarch64.
+// was open is gone -- macOS CI executes it on aarch64.
 //
 // ---- c99_assigning_a_real_to_a_complex_converts (exit codes 22..27) ----
 // Assigning a *real* to a complex object is a conversion, not a copy.

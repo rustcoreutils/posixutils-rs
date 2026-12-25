@@ -243,7 +243,7 @@ int main(void)
 }
 
 // ============================================================================
-// #P11 — trigraphs, behind an off-by-default flag
+// trigraphs, behind an off-by-default flag
 // ============================================================================
 
 /// C17 5.2.1.1 still mandates trigraphs (they went away in C23), but the

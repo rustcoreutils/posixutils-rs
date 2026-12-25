@@ -376,7 +376,7 @@ double get(void) { return ad; }
 }
 
 /// An `_Atomic` aggregate of lock-free size is accessed with the same
-/// instructions its scalar equivalent gets (#C116), at the aggregate's own
+/// instructions its scalar equivalent gets, at the aggregate's own
 /// width.
 ///
 /// This is the test that had to exist: c17 warned and fell through to a
@@ -397,7 +397,7 @@ struct S4 ld4(void) { return g4; }
 
     // x86-64: a store is an `xchg` against memory, which is implicitly locked;
     // the suffix is the object's own width, so a 4-byte struct must not be
-    // widened to 8 the way #X1's narrow-scalar defect did.
+    // widened to 8 the way 's narrow-scalar defect did.
     let asm = asm_for("atomic_aggregate_x86", X86_64_LINUX, src);
     assert_body_contains(&asm, "st4", "xchgl", "a 4-byte _Atomic struct store");
     assert_body_lacks(

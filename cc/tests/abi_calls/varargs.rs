@@ -1171,7 +1171,7 @@ int main(void)
 /// Gated to aarch64. x86-64 has the same defect by a different mechanism -- it
 /// *pushes* stacked arguments rather than placing them at computed offsets, so
 /// a sixteen-byte-aligned one lands wherever the running push count leaves it
-/// -- and that is #C43, fixed separately. Running this there would assert a
+/// -- and that is, fixed separately. Running this there would assert a
 /// defect this commit does not address.
 #[test]
 #[cfg(target_arch = "aarch64")]

@@ -696,7 +696,7 @@ fn codegen_kernel_zero_call_used_regs_counts_asm_clobbers() {
 }
 
 /// Implicit register definitions (`cqto`/`idivq` writing `%rdx`) must count as
-/// used under `-fzero-call-used-regs=used-gpr` (CALL-12).
+/// used under `-fzero-call-used-regs=used-gpr`.
 #[test]
 fn codegen_kernel_zero_call_used_regs_counts_implicit_defs() {
     let src = "long dv(long a, long b) { return a / b; }\n";

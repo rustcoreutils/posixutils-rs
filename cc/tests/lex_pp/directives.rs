@@ -1066,7 +1066,7 @@ fn preprocessor_assembly_hash_number_line_is_text() {
     }
 }
 
-/// LEXPP-1, LEXPP-3, LEXPP-6:
+///
 /// - Include guards with `#else` / `#elif` at guard depth must NOT be skipped
 ///   on re-inclusion (both `#ifndef` and `#if !defined`).
 /// - `__VA_ARGS__` pre-expands once per macro invocation (matching named params).
@@ -1074,7 +1074,7 @@ fn preprocessor_assembly_hash_number_line_is_text() {
 ///   double-encode its bytes.
 #[test]
 fn preprocessor_guard_else_va_args_cache_and_comment_stringify() {
-    // 1. LEXPP-1: #ifndef / #else and #if !defined / #elif at guard depth.
+    // 1. Include guards: #ifndef / #else and #if !defined / #elif at guard depth.
     let dir = plib::tmp::Builder::new()
         .prefix("c17_guard_else_")
         .tempdir()
@@ -1105,7 +1105,7 @@ fn preprocessor_guard_else_va_args_cache_and_comment_stringify() {
         r.stdout
     );
 
-    // 2. LEXPP-3: __VA_ARGS__ must pre-expand once, not per occurrence.
+    // 2. __VA_ARGS__ must pre-expand once, not per occurrence.
     let va_src =
         "#define V(...) __VA_ARGS__ __VA_ARGS__\nint a[] = { V(__COUNTER__), __COUNTER__ };\n";
     let r = preprocess_text("va_args_counter", va_src, &["-P"]);
@@ -1116,7 +1116,7 @@ fn preprocessor_guard_else_va_args_cache_and_comment_stringify() {
         r.stdout
     );
 
-    // 3. LEXPP-6: stringifying a kept UTF-8 comment under -E -C must not mojibake.
+    // 3. Stringifying a kept UTF-8 comment under -E -C must not mojibake.
     let cmt_src = "#define S(x) #x\nconst char *s = S(a /* café */ b);\n";
     let r = preprocess_text("comment_stringify_utf8", cmt_src, &["-P", "-C"]);
     assert!(r.success, "comment stringify -E -C failed: {}", r.stderr);

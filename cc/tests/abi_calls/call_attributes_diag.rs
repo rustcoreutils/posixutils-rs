@@ -311,7 +311,7 @@ void use(void) { e1(); fp(); }
 
 /// VRP edge facts must propagate to every block dominated by the refined edge,
 /// and `if (cond) __builtin_unreachable()` must survive long enough for VRP to
-/// learn the surviving condition (OPT-2).
+/// learn the surviving condition.
 #[test]
 fn vrp_edge_facts_survive_nested_branches_and_unreachable() {
     let src = r#"
@@ -349,7 +349,7 @@ int f_unreachable(int x) {
 
 /// Deep forwarding chains (more than the old 10-round cap) converge cleanly,
 /// and any function that still fails to converge before `report_attribute_calls`
-/// fails closed with an explicit convergence diagnostic (OPT-3).
+/// fails closed with an explicit convergence diagnostic.
 #[test]
 fn deep_loadfwd_chain_converges_for_error_attribute() {
     let mut src = String::from(

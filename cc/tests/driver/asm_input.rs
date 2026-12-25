@@ -293,7 +293,7 @@ fn asm_input_dash_e_writes_line_markers() {
 
 /// Assembling a `.S` passes line markers to `as`, so assembler errors in an
 /// included header or in the `.S` itself name the real source file and line
-/// instead of a temporary file in `/tmp` (LEXPP-12).
+/// instead of a temporary file in `/tmp`.
 #[test]
 fn asm_input_assembler_errors_preserve_included_file_and_line() {
     let w = WorkDir::new("asm_line_err");

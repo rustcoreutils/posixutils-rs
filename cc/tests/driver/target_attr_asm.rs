@@ -80,7 +80,7 @@ fn target_attr_spellings_are_recognised() {
 }
 
 /// `target` attributes above SSE4.2 (`avx2`, `fma`, `avx512f`) are accepted
-/// without warnings, capped at the SSE4.2 + POPCNT ceiling (SPEC-10) so they
+/// without warnings, capped at the SSE4.2 + POPCNT ceiling so they
 /// lower `fma` through the library rather than emitting VEX/FMA instructions.
 #[test]
 fn target_attr_above_sse42_is_the_functions() {

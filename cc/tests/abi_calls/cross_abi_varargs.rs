@@ -18,7 +18,7 @@ use crate::common::{aarch64_cross_available, create_c_file, cross_link_and_run, 
 /// **caller's** frame.
 ///
 /// aarch64 used to describe such an argument with the same `Loc::Stack` variant
-/// as a local, telling the two frames apart by the *sign* of an `i32` (#C34).
+/// as a local, telling the two frames apart by the *sign* of an `i32`.
 /// Splitting them into `Loc::Stack(LocalSlot)` and `Loc::IncomingArg(IncomingOff)`
 /// made the compiler find the sites that mattered -- but only where a `match`
 /// was exhaustive. Where one had a `_` arm, an incoming argument silently fell

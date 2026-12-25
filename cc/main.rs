@@ -762,7 +762,7 @@ fn process_file(
                 );
             } else {
                 // Skip internal stream markers by token type rather than
-                // matching rendered text (which would eat `<identity.h>`, LEXPP-5).
+                // matching rendered text (which would eat `<identity.h>`).
                 if !matches!(
                     token.typ,
                     posixutils_cc::token::TokenType::StreamBegin

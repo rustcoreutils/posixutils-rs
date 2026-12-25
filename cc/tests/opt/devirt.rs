@@ -51,7 +51,7 @@ int main(void) {
 
 /// An inline asm output rewrites its pseudo in place (bypassing SSA's
 /// single-definition rule). `devirt` must not treat an asm-defined pseudo as
-/// still holding the function address it was initialized with (IRCORE-1/OPT-1).
+/// still holding the function address it was initialized with (IRCORE-1/).
 #[test]
 fn devirt_respects_inline_asm_reassignment() {
     let src = r#"

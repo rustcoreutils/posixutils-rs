@@ -6,7 +6,7 @@ use posixutils_cc::test_compile::{
 // Array compatibility when one side has no extent (C17 6.7.6.2p6)
 // ============================================================================
 
-// === #C111 — incomplete types and flexible array members (6.7p7, 6.7.2.1p18) ===
+// === incomplete types and flexible array members (6.7p7, 6.7.2.1p18) ===
 
 /// An object needs a size, and a flexible array member has a place.
 ///
@@ -145,7 +145,7 @@ fn diagnostics_complete_objects_and_valid_flexible_arrays_are_accepted() {
 /// 6.7.9p14 gives a *character* array the narrow string literal, and p15 gives
 /// a wide one an array whose element type is *compatible* with the literal's.
 ///
-/// The first version of #C108's check accepted any string literal for any
+/// The first version of 's check accepted any string literal for any
 /// array, so `int a[] = "hi";` compiled. The distinction p15 draws is finer
 /// than "is it a character type?": `int a[] = L"ab";` is legal where `wchar_t`
 /// is `int`, while `unsigned a[] = L"ab";` is not -- and all three of `char`,
@@ -280,7 +280,7 @@ fn diagnostics_bitfields_within_the_carrier_are_accepted() {
 /// points, and still names the declaration that could not be entered.
 ///
 /// It used to report at the declaration, for want of anything better: the jump
-/// and label statements carried no position until #C106 gave them one, and the
+/// and label statements carried no position until gave them one, and the
 /// doc comment justifying the choice outlived the reason. The line and column
 /// are asserted here because the position *is* the fix.
 #[test]
@@ -302,9 +302,9 @@ fn diagnostics_variably_modified_jumps_point_at_the_jump() {
     );
 }
 
-// === #C112 — `sizeof` of an incomplete array expression (C17 6.5.3.4p1) ===
+// === `sizeof` of an incomplete array expression (C17 6.5.3.4p1) ===
 
-/// #C90 closed the type-name form and left this one: `extern int a[]; sizeof a`
+/// closed the type-name form and left this one: `extern int a[]; sizeof a`
 /// compiled and answered **0**.
 ///
 /// The array type's extent settles it: `int[]` is `ArrayExtent::Unknown` and
@@ -475,7 +475,7 @@ fn diagnostics_ordinary_member_access_stays_silent() {
     }
 }
 
-// === #C102 — reading an object in a static initializer (C17 6.7.9p4) ===
+// === reading an object in a static initializer (C17 6.7.9p4) ===
 
 /// One missing mechanism behind three symptoms, and the middle one is why the
 /// first attempt at this was reverted.
@@ -587,7 +587,7 @@ fn diagnostics_const_objects_do_not_fold_outside_initializers() {
     );
 }
 
-// === #C118 — an out-of-range enumerator must not panic the compiler ===
+// === an out-of-range enumerator must not panic the compiler ===
 
 /// An enumeration with no possible underlying type is diagnosed, not a panic.
 ///
@@ -743,8 +743,7 @@ fn diagnostics_object_larger_than_the_compiler_can_describe() {
 /// folder had a `FloatLit` arm that truncated it instead, so four constraint
 /// violations compiled: an array bound, an enumerator, a bit-field width and
 /// a `_Static_assert`. At block scope the array case was worse than accepted
-/// -- it became a variable length array sized from a `double`. Recorded at
-/// #C124.
+/// -- it became a variable length array sized from a `double`.
 #[test]
 fn diagnostics_floating_literal_is_not_an_integer_constant() {
     for (name, src, message) in [

@@ -24,7 +24,7 @@ use crate::common::{
 };
 
 // ============================================================================
-// #C56 — `void *` against a function pointer
+// `void *` against a function pointer
 // ============================================================================
 
 /// The warning must not reach an ordinary object pointer, and must not reach
@@ -336,8 +336,8 @@ int main(void) {
 /// makes a count outside `[0, width)` undefined and gcc has no single answer
 /// for it either -- it folds `1 << 64` to 0 but leaves `-1 >> 64` at -1 -- so
 /// what this pins is c17's *self*-consistency: an enumerator, an array bound
-/// and a run-time expression must not disagree. Recorded at #C125, which is
-/// the warning gcc has and c17 does not.
+/// and a run-time expression must not disagree (gcc warns on oversized shifts;
+/// c17 does not).
 #[test]
 fn diagnostics_folded_shift_agrees_with_the_runtime_one() {
     assert_eq!(
@@ -478,7 +478,7 @@ fn diagnostics_shared_constant_folder_answers_alike() {
 /// than 1431655765 -- the negative was still negative when the division saw
 /// it -- `(unsigned)-1 % 7u` was 4294967295 rather than 3, and a cast did not
 /// convert at all: `(unsigned char)-1` was -1, `(short)70000` was 70000. Each
-/// value below is gcc's. Recorded at #C126.
+/// value below is gcc's.
 /// The folder has to read a constant at the operand's width, in the
 /// signedness the *opcode* implies. An `i128` in the IR holds whatever bit
 /// pattern the front end built -- `(int)0xFFFFFFFFu` emits no instruction at
@@ -609,7 +609,7 @@ fn diagnostics_constants_fold_at_their_own_width() {
 /// `0xaaaaaaaaaaaaaaabu` had a four-byte type. That was survivable while
 /// constants were carried at full width and only `sizeof` was wrong; once they
 /// folded at their own width it truncated the value, and CPython's
-/// `math.comb(5, 2)` returned 85899345930. Recorded at #C127.
+/// `math.comb(5, 2)` returned 85899345930.
 #[test]
 fn diagnostics_unsigned_suffix_widens_by_magnitude() {
     assert_eq!(
@@ -657,11 +657,11 @@ fn diagnostics_unsigned_suffix_widens_by_magnitude() {
 }
 
 // ============================================================================
-// #C116 — the lock-free atomic ceiling
+// the lock-free atomic ceiling
 // ============================================================================
 
 /// The other side of the same rule: an aggregate *at* a lock-free width must
-/// draw no diagnostic at all, because it is now genuinely atomic (#C116).
+/// draw no diagnostic at all, because it is now genuinely atomic.
 ///
 /// Without this, the test above passes just as well against a compiler that
 /// warns on every `_Atomic` aggregate -- which is what c17 used to do.
@@ -792,7 +792,7 @@ int main(void) {
     );
 }
 
-/// #C132: a diagnostic must name the type the source could have written.
+/// a diagnostic must name the type the source could have written.
 ///
 /// `int m[4][8]; int *p = m;` reported the pointee as `int[8] *`, which reads
 /// as "array of pointers" -- the other type entirely. `format_type` built the

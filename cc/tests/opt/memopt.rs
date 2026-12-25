@@ -1316,7 +1316,7 @@ int pick(int c, int a, int b) {
 /// A `static` function in the translation unit with a C library name is the
 /// program's own function: it must neither be folded as a builtin, nor tagged
 /// as a read-only `LibFn` overriding its real side effects, nor be selected as
-/// the target of a `printf` -> `puts` rewrite (MEM-1 / BUILTIN-3).
+/// the target of a `printf` -> `puts` rewrite (UILTIN-3).
 #[test]
 fn memopt_static_stdlib_override_is_respected() {
     let code = r#"
@@ -1366,7 +1366,7 @@ int main(void) {
 
 /// A `static` helper whose only callers are eliminated during per-function
 /// optimization (not just pre-inlining) must be swept before codegen so its
-/// references to unlinked symbols do not break the link (MEM-2).
+/// references to unlinked symbols do not break the link.
 #[test]
 fn memopt_dead_static_after_opt_is_swept() {
     let code = r#"

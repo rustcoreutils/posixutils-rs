@@ -113,7 +113,7 @@ fn test_long_gap_and_system_header_markers() {
 }
 
 /// Real header names like `<identity.h>` or `<special.h>` must not be dropped
-/// by `-E` (LEXPP-5).
+/// by `-E`.
 #[test]
 fn test_header_name_starting_with_ident_or_special_is_preserved() {
     let mut strings = StringTable::new();

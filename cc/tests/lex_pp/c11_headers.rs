@@ -326,7 +326,7 @@ int main(void)
     );
 }
 
-/// #P7 / #X8: the conditional feature macros of C17 6.10.8.3.
+/// the conditional feature macros of C17 6.10.8.3.
 #[test]
 fn c17_conditional_feature_macros() {
     let r = preprocess_text(
@@ -407,7 +407,7 @@ fn c17_ffreestanding_is_accepted() {
     assert_eq!(status.code(), Some(0));
 }
 
-/// #X8: `__STDC_NO_THREADS__` is a claim about the host, so the only thing
+/// `__STDC_NO_THREADS__` is a claim about the host, so the only thing
 /// worth asserting is that the claim is true. Whether it holds varies —
 /// glibc ships `<threads.h>`, macOS SDKs do not — so a test that demands one
 /// answer is testing the build machine, not the compiler.

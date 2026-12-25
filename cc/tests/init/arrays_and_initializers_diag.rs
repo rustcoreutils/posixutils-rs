@@ -49,7 +49,7 @@ fn diagnostics_incompatible_array_pointers_are_still_diagnosed() {
     );
 }
 
-// === #C101 — an address difference within one object is a constant (C17 6.6) ===
+// === an address difference within one object is a constant (C17 6.6) ===
 
 /// gcc folds the difference of two addresses into the *same* object, and both
 /// `&a[2] - &a[0]` and `(char *)&s.b - (char *)&s.a` are ordinary idioms. c17
@@ -115,7 +115,7 @@ fn diagnostics_address_differences_across_objects_are_rejected() {
     );
 }
 
-// === #C105 — bit-field types (C17 6.7.2.1p5) ===
+// === bit-field types (C17 6.7.2.1p5) ===
 
 /// An enumeration is a bit-field type gcc accepts and real headers rely on.
 #[test]
@@ -159,7 +159,7 @@ fn diagnostics_non_integer_bitfields_are_rejected() {
     );
 }
 
-// === #C106 — jump and label statement constraints (C17 6.8.1, 6.8.4.2, 6.8.6) ===
+// === jump and label statement constraints (C17 6.8.1, 6.8.4.2, 6.8.6) ===
 
 /// Four constraints that were accepted in silence, each producing a broken
 /// program rather than merely a missing message.
@@ -289,7 +289,7 @@ fn diagnostics_legal_jumps_and_labels_are_accepted() {
     }
 }
 
-// === #C107 — operand constraints on `*` and on a call (C17 6.5.3.2p2, 6.5.2.2p1) ===
+// === operand constraints on `*` and on a call (C17 6.5.3.2p2, 6.5.2.2p1) ===
 
 /// Both were accepted in silence and both produced a broken program.
 ///
@@ -378,16 +378,16 @@ fn diagnostics_legal_deref_and_call_operands_are_accepted() {
     }
 }
 
-// === #C108 — initializer constraints (C17 6.7.9p11, p13, p14) ===
+// === initializer constraints (C17 6.7.9p11, p13, p14) ===
 
 /// Nothing checked an initializer's type, at either scope.
 ///
-/// The *assignment* form of every case below was already diagnosed by #C47, so
+/// The *assignment* form of every case below was already diagnosed by, so
 /// the same program was accepted or rejected depending on whether the value
 /// arrived through `=` in a declaration or `=` in a statement. And these are
 /// not merely undiagnosed: `int x = s;` from a struct and `int b[3] = a;` from
 /// an array both compiled and yielded **zero**, while `int *q = d;` reached
-/// the same `emit_convert` that #C47 stopped a plain assignment from taking.
+/// the same `emit_convert` that stopped a plain assignment from taking.
 ///
 /// Severities come from `AssignFault::is_error`, so they are gcc's without a
 /// table to maintain: an incompatible type is an error and the pointer/integer
@@ -547,7 +547,7 @@ fn diagnostics_ordinary_initializers_are_accepted() {
     }
 }
 
-// === #C109 — declaration constraints (C17 6.7p3, 6.7.1p2, 6.7.9p5, 6.9.1p5) ===
+// === declaration constraints (C17 6.7p3, 6.7.1p2, 6.7.9p5, 6.9.1p5) ===
 
 /// Four more constraints accepted in silence, each losing information rather
 /// than merely a message.

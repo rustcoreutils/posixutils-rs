@@ -4,7 +4,7 @@ use posixutils_cc::test_compile::{
 };
 
 // ============================================================================
-// #C56 — `void *` against a function pointer
+// `void *` against a function pointer
 // ============================================================================
 
 /// 6.5.16.1p1 offers the `void *` carve-out for a pointer to an **object**
@@ -680,7 +680,7 @@ fn diagnostics_unimplemented_attributes_are_reported() {
         "attribute directive ignored",
     );
     // A *vector* mode still needs vector types, so it keeps the warning; the
-    // scalar modes are implemented (#C85) and must not warn.
+    // scalar modes are implemented and must not warn.
     compile_expect_warning(
         "vector_mode_warns",
         "typedef float V __attribute__((__mode__(V4SF)));\nint main(void){ return 0; }\n",
@@ -689,7 +689,7 @@ fn diagnostics_unimplemented_attributes_are_reported() {
 }
 
 /// `__attribute__((mode(M)))` replaces the declared type with the one of that
-/// width in the same family, keeping the declared signedness (#C85).
+/// width in the same family, keeping the declared signedness.
 ///
 /// Leaving it unimplemented was not the cosmetic problem the warning implied:
 /// glibc declares `register_t` with `__mode__(__word__)`, so c17 sized it 4

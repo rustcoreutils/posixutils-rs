@@ -3,10 +3,10 @@ use posixutils_cc::test_compile::{
 };
 
 // ============================================================================
-// #C116 — the lock-free atomic ceiling
+// the lock-free atomic ceiling
 // ============================================================================
 
-/// #C123: a constraint violation inside an abstract declarator must be
+/// a constraint violation inside an abstract declarator must be
 /// reported as itself, not discarded.
 ///
 /// `try_parse_type_name_vm` backtracks by restoring the token cursor, and its
@@ -98,7 +98,7 @@ fn diagnostics_type_name_backtracking_still_works() {
     );
 }
 
-/// #C125: a shift whose constant count cannot name a bit of the value being
+/// a shift whose constant count cannot name a bit of the value being
 /// shifted draws a diagnostic, as gcc's does.
 ///
 /// C17 6.5.7p3 makes such a shift undefined, and c17's answer -- the count
@@ -341,7 +341,7 @@ fn diagnostics_shift_count_warnings_can_be_turned_off() {
     }
 }
 
-/// #C132: a diagnostic must name the type the source could have written.
+/// a diagnostic must name the type the source could have written.
 ///
 /// `int m[4][8]; int *p = m;` reported the pointee as `int[8] *`, which reads
 /// as "array of pointers" -- the other type entirely. `format_type` built the

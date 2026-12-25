@@ -450,7 +450,7 @@ int main(void) {
     run_everywhere("eh_restores_d8", src);
 }
 
-/// CALL-7: `-fexceptions` with a `cleanup` variable live across a call with
+/// `-fexceptions` with a `cleanup` variable live across a call with
 /// stacked arguments must assemble with GNU `as` on both x86-64 and AArch64
 /// (`.cfi_escape 0x2e, <uleb128>` rather than `.cfi_GNU_args_size`) and run
 /// the cleanup handler when unwound.

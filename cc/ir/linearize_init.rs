@@ -4366,7 +4366,7 @@ mod tests {
 
     /// Positional continuation after a designator inside an anonymous union
     /// must advance into the enclosing struct, not into the union's next
-    /// member (LINS-1 bug A).
+    /// member (bug A).
     #[test]
     fn anon_union_designator_continuation_advances_to_enclosing_struct() {
         let src = "struct A { int a; union { int b; float f; }; int c; };\n\
@@ -4388,7 +4388,7 @@ mod tests {
 
     /// A string initializing a char-array slot followed by a designator into
     /// that slot must overlay the designated character on both static and
-    /// automatic paths (LINS-1 bug B).
+    /// automatic paths (bug B).
     #[test]
     fn string_slot_followed_by_designator_overlays_character() {
         let src = "static char sb[2][3] = {\"ab\", [0][1] = 'z'};\n\
@@ -4418,8 +4418,8 @@ mod tests {
     }
 
     /// Out-of-bounds nested array designators and huge FAM indices must be
-    /// diagnosed instead of corrupting adjacent fields or panicking (LINS-1
-    /// bug C, LINS-10).
+    /// diagnosed instead of corrupting adjacent fields or panicking (
+    /// bug C).
     #[test]
     fn nested_oob_designators_and_huge_fam_index_are_rejected() {
         for src in [
@@ -4439,7 +4439,7 @@ mod tests {
 
     /// Typed address-difference folding, casts, float conversions, pure
     /// compound-literal probing, 64-bit address bit-fields, and reversed
-    /// scalar_storage_order const read-back (LINS-2, LINS-3).
+    /// scalar_storage_order const read-back.
     #[test]
     fn static_const_addr_diff_bitfield_and_sso_readback() {
         let src = "static int a[400];\n\
@@ -4508,7 +4508,7 @@ mod tests {
     }
 
     /// Non-constant lvalue reads, narrowing address casts, and float address
-    /// initializers must be rejected (LINS-2, LINS-3).
+    /// initializers must be rejected.
     #[test]
     fn non_const_lvalues_and_invalid_address_casts_are_rejected() {
         for src in [

@@ -323,7 +323,7 @@ fn diagnostics_fp_compare_mixed_real_arguments_are_accepted() {
 }
 
 // ============================================================================
-// #C53 — a trailing comma in a parameter list (C17 6.7.6.3)
+// a trailing comma in a parameter list (C17 6.7.6.3)
 // ============================================================================
 
 /// A parameter-type-list is a comma-separated list of parameter declarations,
@@ -468,7 +468,7 @@ fn diagnostics_permitted_universal_character_names_are_accepted() {
 }
 
 // ============================================================================
-// #C90 — sizeof of an incomplete type (C17 6.5.3.4p1)
+// sizeof of an incomplete type (C17 6.5.3.4p1)
 // ============================================================================
 
 /// `sizeof` shall not be applied to an incomplete type. For an array the
@@ -553,7 +553,7 @@ fn diagnostics_sizeof_of_complete_types_is_accepted() {
 /// appears in real system headers.
 #[test]
 fn diagnostics_sizeof_of_a_typeof_is_not_rejected() {
-    // Was `* 0`, written to accommodate the wrong answer #C89 recorded: this
+    // Was `* 0`, written to accommodate the wrong answer recorded: this
     // gave 0 where gcc gives 16. It is the real size now, so the arithmetic
     // can be the check.
     compile_expect_ok(

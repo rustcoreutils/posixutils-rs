@@ -3,7 +3,7 @@ use posixutils_cc::test_compile::{
 };
 
 // ============================================================================
-// #C116 — the lock-free atomic ceiling
+// the lock-free atomic ceiling
 // ============================================================================
 
 /// Case ranges are checked for overlap, not just equality.

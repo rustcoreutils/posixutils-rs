@@ -880,7 +880,7 @@ impl<I: LirInst + EmitAsm> CodeGenBase<I> {
     /// Emit the standard function header directives (section, visibility,
     /// optional AArch64 `.variant_pcs`, ELF `.type`, alignment, patchable
     /// entry prefix, function label, entry `.loc`, `.cfi_startproc`, and EH
-    /// function setup). Shared by both x86-64 and AArch64 backends (CALL-9).
+    /// function setup). Shared by both x86-64 and AArch64 backends.
     pub fn emit_function_header(
         &mut self,
         func: &Function,
@@ -1057,7 +1057,7 @@ impl<I: LirInst + EmitAsm> CodeGenBase<I> {
 
     pub fn emit_global(&mut self, global: &crate::ir::GlobalDef, types: &TypeTable) {
         // Compute symbol size from the declared type and any flexible array
-        // member initializer (ARCH-12). Zero-sized objects keep `.size sym, 0`
+        // member initializer. Zero-sized objects keep `.size sym, 0`
         // (and reserve 1 byte of storage in `.bss`/`.data` as gcc does).
         let type_size = types.byte_size(global.typ);
         let size = type_size.max(emitted_initializer_bytes(&global.init, type_size));
@@ -1225,7 +1225,7 @@ impl<I: LirInst + EmitAsm> CodeGenBase<I> {
 
         // Emit initializer. Zero-sized objects emit `.size sym, 0` above and
         // reserve 1 byte of zero storage so distinct objects keep distinct
-        // addresses, matching gcc (ARCH-12).
+        // addresses, matching gcc.
         if size.is_zero() {
             self.push_directive(Directive::Zero(ByteSize::new(1)));
         } else if tls_zero && named_section.is_none() {
@@ -2679,7 +2679,7 @@ pub(crate) fn plan_switch(
 /// Compute the actual byte extent emitted by `emit_initializer_data(init, size)`.
 ///
 /// Flexible array members carry `size == 0` on the unbounded tail leaf, so the
-/// initializer itself determines the total emitted object size (ARCH-12).
+/// initializer itself determines the total emitted object size.
 fn emitted_initializer_bytes(init: &Initializer, size: ByteSize) -> ByteSize {
     match init {
         Initializer::None
@@ -2905,7 +2905,7 @@ mod tests {
 
     /// Flexible array members size their ELF `.size` to the emitted initializer
     /// bytes, and zero-sized globals emit `.size sym, 0` with `.zero 1`
-    /// storage rather than `.size sym, 8` (ARCH-12).
+    /// storage rather than `.size sym, 8`.
     #[test]
     fn global_size_counts_fam_and_preserves_zero_size() {
         use super::{CodeGenBase, Initializer};

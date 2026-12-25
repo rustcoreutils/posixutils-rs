@@ -760,7 +760,7 @@ impl Aarch64CodeGen {
 
         // Load source to integer register and explicitly extend narrow
         // (<32-bit) operands so unspecified upper bits from foreign callees
-        // or parameters never reach `scvtf`/`ucvtf` (A64-1).
+        // or parameters never reach `scvtf`/`ucvtf`.
         let (scratch0, _, _) = Reg::scratch_regs();
         self.emit_move(src, scratch0, raw_src_size);
         if raw_src_size < Bits::new(32) && raw_src_size.get() > 0 {

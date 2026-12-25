@@ -279,7 +279,7 @@ fn isa_flags_baseline_macros() {
     }
 }
 
-/// SPEC-10: explicit `-mavx*` / `-mfma*` flags are rejected cleanly (never
+/// explicit `-mavx*` / `-mfma*` flags are rejected cleanly (never
 /// claiming `__AVX__`/`__AVX2__`/`__FMA__` without AVX intrinsics/codegen),
 /// while `-mno-avx*` stays accepted as a no-op and `-march=<cpu>` stays
 /// accepted capped at SSE4.2 + POPCNT.

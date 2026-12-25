@@ -1586,7 +1586,7 @@ int main(void) {
     );
 }
 
-/// `__attribute__((transparent_union))` (#C51): a caller may pass any member
+/// `__attribute__((transparent_union))`: a caller may pass any member
 /// type to the parameter, and the union is passed as its **first member**
 /// would be.
 ///

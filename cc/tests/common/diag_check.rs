@@ -6,7 +6,7 @@
 // file in the root directory of this project.
 // SPDX-License-Identifier: MIT
 //
-// DejaGnu-style inline diagnostic verifier (TEST-11).
+// DejaGnu-style inline diagnostic verifier.
 //
 // Annotate C source lines with:
 //   /* error: "substring" */          - expect an error on this line

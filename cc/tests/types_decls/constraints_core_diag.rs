@@ -1,7 +1,7 @@
 use posixutils_cc::test_compile::{compile_expect_error, compile_expect_ok};
 
 // ============================================================================
-// #L1 — implicit int (C99 6.7.2p2)
+// implicit int (C99 6.7.2p2)
 // ============================================================================
 
 #[test]
@@ -92,7 +92,7 @@ fn diagnostics_explicit_types_are_accepted() {
 }
 
 // ============================================================================
-// #L2 — duplicate case and default labels (C99 6.8.4.2p3)
+// duplicate case and default labels (C99 6.8.4.2p3)
 // ============================================================================
 
 #[test]
@@ -135,7 +135,7 @@ fn diagnostics_distinct_switch_labels_are_accepted() {
 }
 
 // ============================================================================
-// #L3 — `return` versus the function's return type (C99 6.8.6.4p1)
+// `return` versus the function's return type (C99 6.8.6.4p1)
 // ============================================================================
 
 #[test]
@@ -164,7 +164,7 @@ fn diagnostics_matching_returns_are_accepted() {
 }
 
 // ============================================================================
-// #L5 — typedef of a variably modified type
+// typedef of a variably modified type
 // ============================================================================
 
 /// C17 6.7.7p3 admits a typedef of a variably modified type at block scope,
@@ -182,7 +182,7 @@ fn diagnostics_vm_typedef_is_block_scope_only() {
     // The file-scope spelling is refused by the declarator, before the
     // typedef branch is reached -- the same message gcc's "variably modified
     // 'T' at file scope" carries, and the same one a plain `int a[n];` at file
-    // scope gets (#C88).
+    // scope gets.
     compile_expect_error(
         "typedef_vla_file_scope",
         "int n = 4;\ntypedef int arr_t[n];\nint main(void){ return 0; }\n",
@@ -200,7 +200,7 @@ fn diagnostics_plain_vla_is_accepted() {
 }
 
 // ============================================================================
-// #C88 — a variably modified declaration at file scope (C17 6.7.6.2p2)
+// a variably modified declaration at file scope (C17 6.7.6.2p2)
 // ============================================================================
 
 /// 6.7.6.2p2 confines an ordinary identifier with a variably modified type to
@@ -227,7 +227,7 @@ fn diagnostics_variably_modified_declaration_at_file_scope_is_rejected() {
         // first-declarator fix does not become the only path that checks.
         ("fs_vla_second", "int n;\nint ok[2], bad[n];\n"),
         // Through a `sizeof` of a variably modified type-name, which is not a
-        // constant expression either (#C52).
+        // constant expression either.
         ("fs_vla_sizeof", "int n;\nint bad[sizeof(int[n])];\n"),
     ] {
         compile_expect_error(name, src, "file scope");
@@ -265,7 +265,7 @@ fn diagnostics_ordinary_file_scope_arrays_are_accepted() {
 }
 
 // ============================================================================
-// #L6 — call argument count (C99 6.5.2.2p2)
+// call argument count (C99 6.5.2.2p2)
 // ============================================================================
 
 #[test]
@@ -328,7 +328,7 @@ fn diagnostics_correct_calls_are_accepted() {
 }
 
 // ============================================================================
-// #X4 — incompatible typedef redefinition (C11/C17 6.7p3)
+// incompatible typedef redefinition (C11/C17 6.7p3)
 // ============================================================================
 
 #[test]
@@ -351,7 +351,7 @@ fn diagnostics_compatible_typedef_redefinition_is_accepted() {
 }
 
 // ============================================================================
-// #X9 — `_Atomic` on an array or function type (C17 6.7.2.4p3)
+// `_Atomic` on an array or function type (C17 6.7.2.4p3)
 // ============================================================================
 
 #[test]
@@ -420,7 +420,7 @@ fn diagnostics_variably_modified_aggregates_cannot_be_formed() {
         "variable length arrays cannot be structure or union members",
     );
     // And through a typedef, which is the only way to smuggle the
-    // variably-modified part past the member declarator (#L5).
+    // variably-modified part past the member declarator.
     compile_expect_error(
         "vm_member_via_typedef",
         "void f(int n){ typedef int A[n]; struct S { A x; } s; (void)s; }\n",
@@ -456,7 +456,7 @@ fn diagnostics_preexisting_constraints_still_fire() {
 // Regressions found in review: checks that fired on legal code
 // ============================================================================
 
-/// #L1's implicit-int check was once driven by a parser-wide flag that the
+/// 's implicit-int check was once driven by a parser-wide flag that the
 /// specifier parser set. Its struct/union/enum/typeof arms returned early
 /// without setting it, so a specifier-less call — a K&R identifier list,
 /// whose undeclared parameters have type `int` by C17 6.9.1p6 — left the flag
@@ -482,7 +482,7 @@ fn diagnostics_kr_parameter_list_does_not_poison_the_next_declaration() {
     );
 }
 
-/// #X4 compares a typedef against whatever `lookup_id` finds, which is the
+/// compares a typedef against whatever `lookup_id` finds, which is the
 /// innermost *visible* binding in any enclosing scope. Shadowing a file-scope
 /// typedef inside a block is legal C, not a redefinition.
 #[test]
@@ -514,7 +514,7 @@ fn diagnostics_typedef_may_be_shadowed_in_an_inner_scope() {
     );
 }
 
-/// #L3 rejected every `return expr;` in a void function. C17 6.8.6.4p1 forbids
+/// rejected every `return expr;` in a void function. C17 6.8.6.4p1 forbids
 /// returning a *value*; an expression of type `void` has none, and
 /// `return f();` where `f` returns void is the ordinary tail-call wrapper.
 #[test]
@@ -544,7 +544,7 @@ fn diagnostics_return_of_a_void_expression_is_accepted() {
     );
 }
 
-/// #L2's "not an integer constant expression" fires wherever `eval_const_expr`
+/// 's "not an integer constant expression" fires wherever `eval_const_expr`
 /// returns nothing — but that evaluator is partial, so its gaps became compile
 /// errors on valid labels. What it cannot fold it must not condemn.
 #[test]
@@ -573,7 +573,7 @@ fn diagnostics_foldable_case_labels_are_accepted() {
 }
 
 // ============================================================================
-// #X3 — `_Generic` constraint violations (C17 6.5.1.1p2)
+// `_Generic` constraint violations (C17 6.5.1.1p2)
 // ============================================================================
 
 #[test]

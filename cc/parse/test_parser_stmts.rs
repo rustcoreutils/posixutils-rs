@@ -368,7 +368,7 @@ pub(super) fn parse_decl(
     // The production entry point, not a copy of it: `parse_declaration` and
     // `parse_function_def` were `#[cfg(test)]` duplicates of this and had
     // drifted from it, so these tests were checking a parser that no
-    // translation unit ever ran through (#C133).
+    // translation unit ever ran through.
     match parser.parse_external_decl()? {
         ExternalDecl::Declaration(decl) => Ok((decl, types, strings, symbols)),
         other => panic!("expected a declaration, parsed {other:?}: {input}"),

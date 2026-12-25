@@ -738,7 +738,7 @@ pub struct Linearizer<'a> {
     /// Whether to run SSA conversion after linearization
     pub(crate) run_ssa: bool,
     /// At `-g -O0`, keep user-named locals and parameters in stack slots so
-    /// DWARF can report their locations (CALL-10).
+    /// DWARF can report their locations.
     pub(crate) keep_debug_locals: bool,
     /// Symbol table for looking up enum constants, etc.
     pub(crate) symbols: &'a SymbolTable,

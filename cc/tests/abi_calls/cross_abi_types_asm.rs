@@ -138,7 +138,7 @@ fn codegen_x86_64_long_double_select_uses_x87() {
     }
 }
 
-/// aarch64/Linux `long double` is IEEE binary128 in a whole Q register (#H4).
+/// aarch64/Linux `long double` is IEEE binary128 in a whole Q register.
 ///
 /// `fp_size_from_type` mapped it to `FpFormat::Binary64`, so a 128-bit object was
 /// loaded and stored 64 bits at a time -- and `emit_store` had no

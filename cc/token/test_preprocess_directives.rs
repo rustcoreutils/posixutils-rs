@@ -1691,7 +1691,7 @@ fn test_non_utf8_include_and_latin1_comment_preserved() {
 
 /// Deeply nested `#if` expressions report a clean diagnostic instead of
 /// overflowing the stack, and long chains of unary operators evaluate
-/// iteratively (LEXPP-13).
+/// iteratively.
 #[test]
 fn test_if_expression_depth_limit_and_iterative_unary() {
     let deep_parens = format!(
@@ -1724,7 +1724,7 @@ fn test_if_expression_depth_limit_and_iterative_unary() {
 }
 
 /// `#pragma once` must deduplicate two paths that are hard links to the same
-/// file on Unix (LEXPP-4).
+/// file on Unix.
 #[cfg(unix)]
 #[test]
 fn test_pragma_once_deduplicates_hard_links() {
@@ -1762,7 +1762,7 @@ fn test_pragma_once_deduplicates_hard_links() {
     }
 }
 
-/// Expansion-context recursion control (LEXPP-2) must handle deferred
+/// Expansion-context recursion control must handle deferred
 /// recursion (`DEFER`/`EXPAND`), active-macro inheritance during argument
 /// pre-expansion, permanent blue-painting, split calls, and token-pasted
 /// self-references identically to GCC and Clang.
@@ -1853,7 +1853,7 @@ fn test_expansion_context_recursion_control() {
     );
 
     // `__has_include` argument pre-expansion must inherit the enclosing
-    // cursor's active macros (S1 review fix for LEXPP-2): matches GCC/Clang,
+    // cursor's active macros (S1 review fix ): matches GCC/Clang,
     // which expand `A` once so `__COUNTER__` reaches 1, not 2.
     assert_eq!(
         run("#define B A\n\
@@ -1884,7 +1884,7 @@ fn test_expansion_context_recursion_control() {
 
 /// Depth-limit overflow inside a short-circuited `#if` operand must still
 /// diagnose an error instead of silently swallowing the rest of the line
-/// (S1 review fix for LEXPP-13).
+/// (S1 review fix ).
 #[test]
 fn test_if_expression_depth_limit_in_short_circuit_reports_error() {
     let depth = 300;
@@ -1910,7 +1910,7 @@ fn test_if_expression_depth_limit_in_short_circuit_reports_error() {
 }
 
 /// Self-referential `_Pragma` operand must terminate cleanly via `expand_ahead`
-/// blue-painting without looping (LEXPP-2).
+/// blue-painting without looping.
 #[test]
 fn test_self_referential_pragma_operand_terminates() {
     let src = "#define A _Pragma(A)\nA\n";

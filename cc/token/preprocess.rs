@@ -493,7 +493,7 @@ enum CondState {
 /// Stable identity of an included file for `#pragma once` and include-guard
 /// skipping: `(dev, ino)` on Unix so hard links and symlinks resolve to the
 /// same file without losing non-UTF-8 paths, falling back to canonicalized
-/// `PathBuf` on non-Unix targets or if `metadata` fails (LEXPP-4).
+/// `PathBuf` on non-Unix targets or if `metadata` fails.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(super) enum FileIdentity {
     #[cfg(unix)]
@@ -519,7 +519,7 @@ impl FileIdentity {
 struct Conditional {
     state: CondState,
     /// True if any enclosing conditional group on the stack is skipping
-    /// (O(1) lookup for `#else`/`#endif`, LEXPP-13).
+    /// (O(1) lookup for `#else`/`#endif`).
     enclosing_skipping: bool,
     /// Has this conditional had a true branch?
     ///
@@ -644,7 +644,7 @@ pub struct Preprocessor<'a> {
     preprocess_only: bool,
 
     /// Files named by a `#pragma once`, keyed by file identity (dev/ino on
-    /// Unix) so hard links resolve to one file (LEXPP-4).
+    /// Unix) so hard links resolve to one file.
     once_files: HashSet<FileIdentity>,
 
     /// Files whose whole contents are one `#ifndef`/`#endif` group, and the
@@ -2438,11 +2438,11 @@ struct ExprEvaluator<'a, 'b> {
     had_error: bool,
     /// Current nesting depth inside `expr_ternary`, bounded by
     /// `MAX_IF_EXPR_DEPTH` so pathological parenthesized `#if` lines diagnose
-    /// cleanly instead of overflowing the stack (LEXPP-13).
+    /// cleanly instead of overflowing the stack.
     depth: u32,
 }
 
-/// Maximum nesting depth of `#if` / `#elif` expressions (LEXPP-13).
+/// Maximum nesting depth of `#if` / `#elif` expressions.
 /// Each level of `(...)` spans the 13 precedence levels, so 256 levels stay
 /// well within even a default 2 MiB debug stack while exceeding C17's 63-level
 /// minimum translation limit (5.2.4.1) by 4x.
@@ -2821,7 +2821,7 @@ impl<'a, 'b> ExprEvaluator<'a, 'b> {
 
     fn expr_unary(&mut self) -> PpValue {
         // Parse unary prefix operators iteratively so long chains of `!`, `~`,
-        // `-`, `+` consume no recursion frames (LEXPP-13).
+        // `-`, `+` consume no recursion frames.
         let mut ops: Vec<(u8, Position)> = Vec::new();
         loop {
             let op = if self.is_special(b'!' as u32) {
@@ -3639,7 +3639,7 @@ pub fn preprocess_asm_file(
         preprocess_asm_collecting(content, target, &mut strings, filename, config);
     // Write preprocessed assembly through the unified `-E` writer with line
     // markers kept so `as` attributes diagnostics (and `-g` debug lines) to
-    // the real source and header locations instead of a temporary file (LEXPP-12).
+    // the real source and header locations instead of a temporary file.
     let mut text = Vec::new();
     let _ = super::ppoutput::write_preprocessed(
         &mut text,

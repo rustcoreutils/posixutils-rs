@@ -631,7 +631,7 @@ void probe(void) { pbfqobj.f; }
 
 /// A plain `extern` global is not volatile: `dse` kills an overwritten store
 /// and `loadfwd` forwards the surviving value, while `extern volatile` keeps
-/// every access (MEM-4).
+/// every access.
 #[test]
 fn memopt_extern_plain_global_is_optimized_unlike_volatile() {
     let src = "\

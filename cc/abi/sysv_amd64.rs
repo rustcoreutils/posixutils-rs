@@ -1045,7 +1045,7 @@ mod tests {
 
     /// Bit-offset flattening classifies arrays of mixed-class structs, nested
     /// structs straddling eightbyte boundaries, and packed structs with
-    /// unaligned fields per System V psABI 3.2.3 (ARCH-1).
+    /// unaligned fields per System V psABI 3.2.3.
     #[test]
     fn nested_array_and_packed_aggregates_match_sysv_psabi() {
         let abi = SysVAmd64Abi::new();
@@ -1123,7 +1123,7 @@ mod tests {
             }
         );
 
-        // CALL-13: struct S { int x; struct E {} a[3_000_000_000UL]; };
+        // struct S { int x; struct E {} a[3_000_000_000UL]; };
         // Classifying an array of zero-sized elements must not iterate `len`
         // times (would take minutes on 3e9 elements).
         let empty_ty = make_struct(&mut types, vec![], 0, 1);

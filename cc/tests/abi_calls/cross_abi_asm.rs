@@ -299,7 +299,7 @@ float big(void) { struct BIG b; b.p[0].x = 1; return take_big(b) + 1.0f; }
 }
 
 /// A zero-width bit-field allocates nothing, so it must not change how the
-/// aggregate around it is passed (#C103).
+/// aggregate around it is passed.
 ///
 /// Both ABIs were reading a bit-field member's *declared type* width. On
 /// System V that let `int :0` at offset 4 claim bits 32..64 of the first

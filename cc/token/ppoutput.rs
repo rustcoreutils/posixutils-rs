@@ -311,7 +311,7 @@ pub fn write_preprocessed(
         }
         // Skip malformed tokens whose type and value disagree rather than
         // matching rendered strings (which would eat real header names like
-        // `<identity.h>`, LEXPP-5).
+        // `<identity.h>`).
         if matches!(
             (&token.typ, &token.value),
             (TokenType::Ident, v) if !matches!(v, TokenValue::Ident(_))

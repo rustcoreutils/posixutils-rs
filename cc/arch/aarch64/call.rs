@@ -1233,7 +1233,7 @@ impl Aarch64CodeGen {
                     self.emit_fp_move_to_loc(VReg::V0, &dst_loc, insn.typ, ret_size, types);
                     return;
                 }
-                // Integer return: normalize narrow sub-32-bit return in w0 (A64-1).
+                // Integer return: normalize narrow sub-32-bit return in w0.
                 self.extend_narrow_return_x0(insn, types);
                 self.emit_move_to_loc(Reg::X0, &dst_loc, ret_size);
             }

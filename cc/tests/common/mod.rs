@@ -746,7 +746,7 @@ pub fn compile_with_host_cc(name: &str, c17_unit: &str, host_unit: &str) -> Opti
 }
 
 /// Run a child command with a wall-clock timeout so an infinite-loop miscompile
-/// fails with a named error instead of hanging CI (TEST-6).
+/// fails with a named error instead of hanging CI.
 fn try_run_cmd_with_timeout(cmd: &mut Command, timeout: Duration) -> Option<std::process::Output> {
     use std::process::Stdio;
     cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
@@ -796,7 +796,7 @@ fn run_cmd_with_timeout(
 
 /// Compile `src` with both the host reference compiler (`HOST_CC -O2`) and
 /// `c17` at `opt`, run both binaries, and assert identical exit status and
-/// stdout (TEST-1 differential oracle).
+/// stdout.
 pub fn assert_matches_host_cc(name: &str, src: &str, opt: &str) {
     let work = work_dir(name);
     let c_path = work.path().join(format!("{name}.c"));
@@ -1524,7 +1524,7 @@ pub fn compile_rejected_with(name: &str, content: &str, extra: &[&str]) -> Strin
         content,
         stderr
     );
-    // A compiler panic/ICE must never satisfy a negative rejection test (TEST-7).
+    // A compiler panic/ICE must never satisfy a negative rejection test.
     assert!(
         !stderr.contains("panicked at") && !stderr.contains("internal compiler error"),
         "'{}' crashed the compiler instead of diagnosing an error:\n{}",

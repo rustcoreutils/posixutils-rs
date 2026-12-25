@@ -6,7 +6,7 @@
 // file in the root directory of this project.
 // SPDX-License-Identifier: MIT
 //
-// `-std=` as a compatibility shim, and host glibc detection (#C3).
+// `-std=` as a compatibility shim, and host glibc detection.
 //
 // c17 implements one language: C17 (ISO/IEC 9899:2018) plus the GNU extensions
 // it has always provided. `-std=` cannot select a different one. It survives
@@ -414,7 +414,7 @@ fn c17_suppression_does_not_hide_an_unknown_std() {
 }
 
 // ---------------------------------------------------------------------------
-// Capability macros must not outrun the capability (#C163).
+// Capability macros must not outrun the capability.
 //
 // A predefined feature macro is a promise to the preprocessor, and guarded
 // code takes it at its word: `#ifdef __GCC_HAVE_SYNC_COMPARE_AND_SWAP_4` opens

@@ -16,7 +16,7 @@ use crate::common::asm_probe::{
 };
 
 /// A `_Complex` that runs out of V registers is laid on the stack, and both
-/// sides have to agree about it (#H13).
+/// sides have to agree about it.
 ///
 /// The caller used to push the argument pseudo twice and move it with
 /// `emit_fp_move`, which for a complex pseudo -- holding the value's *address*

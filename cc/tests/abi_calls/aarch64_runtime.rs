@@ -442,7 +442,7 @@ int main(void)
     );
 }
 
-/// SPEC-3 & SPEC-5: AArch64 ISA model governs `.arch`, `__ARM_FEATURE_*`, and
+/// AArch64 ISA model governs `.arch`, `__ARM_FEATURE_*`, and
 /// `_Float16` lowering (converting through `float` via ARMv8.0 `fcvt` when
 /// `+fp16` is absent so ARMv8.0 CPUs like `cortex-a57` never SIGILL).
 #[test]

@@ -61,7 +61,7 @@ fn compile_here(name: &str, src: &str, flags: &[&str]) -> Compiled {
     let source_name = format!("{name}.c");
 
     // Parse flags through the real driver pre-pass + clap parser so in-process
-    // tests never drift from `c17`'s CLI handling (TEST-7).
+    // tests never drift from `c17`'s CLI handling.
     let mut raw = Vec::with_capacity(flags.len() + 2);
     raw.push("c17".to_string());
     raw.extend(flags.iter().map(|f| (*f).to_string()));
@@ -303,7 +303,7 @@ mod tests {
     #[test]
     fn shares_real_driver_flag_semantics() {
         // Verify `-pthread` (`_REENTRANT`) and `-fstack-protector` (`__SSP__`)
-        // reach in-process compilation through the shared driver parser (TEST-7).
+        // reach in-process compilation through the shared driver parser.
         let src =
             "#if !defined(_REENTRANT) || !defined(__SSP__)\n#error missing\n#endif\nint ok;\n";
         let c = compile("driver_parity", src, &["-pthread", "-fstack-protector"]);

@@ -33,7 +33,7 @@ use std::io::Write;
 /// above 256 fell through the stringifier's catch-all, so every multi-character
 /// operator vanished: `#x` turned `a >> b` into `"a  b"`, and an assertion or
 /// logging macro printed something that was not the expression it was given.
-/// Each expected string below is gcc's. Recorded at #C128.
+/// Each expected string below is gcc's.
 ///
 /// Consolidates: preprocessor_macros_mega, preprocessor_if_directives_mega,
 /// preprocessor_blue_painting_mega, preprocessor_has_builtin_mega,

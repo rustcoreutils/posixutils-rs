@@ -198,7 +198,7 @@ fn tools_cflow_prints_the_declared_char_spelling() {
 /// that dropped everything below the top level: an array printed `int[]`
 /// whatever its extent, a function printed `int()` whatever its parameters,
 /// and a tagged struct printed bare `struct`. It calls the shared formatter
-/// now. Recorded at #C131.
+/// now.
 #[test]
 fn tools_cflow_prints_the_whole_type() {
     let dir = plib::tmp::Builder::new()
@@ -248,7 +248,7 @@ fn tools_cflow_prints_the_whole_type() {
 }
 
 // ============================================================================
-// #F10 (reopened) — a `.i` operand must actually work
+// (reopened) — a `.i` operand must actually work
 //
 // The original fix skipped the preprocessor outright for a `.i`. That does not
 // achieve "the processing already performed by c17 -E ... shall not be

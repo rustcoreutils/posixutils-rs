@@ -8,7 +8,7 @@
 //
 // POSIX.1-2024 conformance tests for cflow, ctags, and cxref.
 //
-// Each test names the audit item it covers; `git log --grep '#R6'` finds the
+// Each test names the audit item it covers; `git log` finds the
 // finding by number. These are
 // deliberately negative-path and format-exactness tests: the pre-existing
 // mega-tests in this directory prove that accepted input produces plausible
@@ -77,7 +77,7 @@ fn src(dir: &TempDir, name: &str, content: &str) -> String {
 }
 
 // ============================================================================
-// EXIT STATUS — audit #F1, #T1, #R3
+// EXIT STATUS —
 //
 // POSIX EXIT STATUS for all three utilities: "0 Successful completion.
 // >0 An error occurred."  Every one of them previously printed a diagnostic
@@ -126,10 +126,10 @@ fn tools_exit_status_mega() {
 }
 
 // ============================================================================
-// ctags — audit #T2, #T3, #T6, #T7, #T9
+// ctags —
 // ============================================================================
 
-/// #T2: a tag name that appears in more than one file must not lose entries.
+/// a tag name that appears in more than one file must not lose entries.
 /// The old map was keyed by name alone, so the second `init` silently replaced
 /// the first.
 #[test]
@@ -154,7 +154,7 @@ fn ctags_duplicate_names_all_survive() {
     assert!(init_lines.iter().any(|l| l.contains("f2.c")));
 }
 
-/// #T3: POSIX STDOUT mandates `"%s %d %s %s"` for -x — single spaces, and
+/// POSIX STDOUT mandates `"%s %d %s %s"` for -x — single spaces, and
 /// <text> is the text of the line, so leading indentation is part of it.
 #[test]
 fn ctags_index_format_is_exact() {
@@ -191,7 +191,7 @@ fn ctags_index_format_is_exact() {
     );
 }
 
-/// #T6: `typedef struct { ... } Name;` spans lines, so the typedef keyword and
+/// `typedef struct {... } Name;` spans lines, so the typedef keyword and
 /// the declared name are never on the same line.
 #[test]
 fn ctags_multiline_typedef_is_tagged() {
@@ -225,7 +225,7 @@ fn ctags_multiline_typedef_is_tagged() {
     );
 }
 
-/// #T7: the two SYNOPSIS forms are mutually exclusive.
+/// the two SYNOPSIS forms are mutually exclusive.
 #[test]
 fn ctags_index_conflicts_with_tagsfile_options() {
     let dir = TempDir::new().unwrap();
@@ -245,7 +245,7 @@ fn ctags_index_conflicts_with_tagsfile_options() {
     }
 }
 
-/// #T9: a stray non-UTF-8 byte must not cost the file all of its tags.
+/// a stray non-UTF-8 byte must not cost the file all of its tags.
 #[test]
 fn ctags_tolerates_non_utf8_input() {
     let dir = TempDir::new().unwrap();
@@ -269,7 +269,7 @@ fn ctags_tolerates_non_utf8_input() {
 }
 
 // ============================================================================
-// cxref — audit #R1, #R2, #R4, #R5, #R7, #R8, #R11
+// cxref —
 // ============================================================================
 
 /// Return the reference column(s) of the row whose symbol is `name`.
@@ -279,7 +279,7 @@ fn cxref_rows<'a>(out: &'a str, name: &str) -> Vec<&'a str> {
         .collect()
 }
 
-/// #R1: macros are consumed by the preprocessor, so a `#define` used to be
+/// macros are consumed by the preprocessor, so a `#define` used to be
 /// absent from the listing entirely.
 #[test]
 fn cxref_macros_are_cross_referenced() {
@@ -308,7 +308,7 @@ fn cxref_macros_are_cross_referenced() {
     );
 }
 
-/// #R2: declarations without an initializer previously reported line 0, and
+/// declarations without an initializer previously reported line 0, and
 /// uninitialized locals were dropped from the listing altogether.
 #[test]
 fn cxref_declaration_line_numbers_are_real() {
@@ -341,7 +341,7 @@ fn cxref_declaration_line_numbers_are_real() {
     );
 }
 
-/// #R4: POSIX STDOUT requires a per-file name line when -c is absent, which
+/// POSIX STDOUT requires a per-file name line when -c is absent, which
 /// also makes -c meaningfully different from the default.
 #[test]
 fn cxref_per_file_header_distinguishes_combined() {
@@ -375,7 +375,7 @@ fn cxref_per_file_header_distinguishes_combined() {
     assert!(!silent.contains(&p), "-s should suppress filenames");
 }
 
-/// #R5: a function name is not "a symbol appearing inside a function", so its
+/// a function name is not "a symbol appearing inside a function", so its
 /// own definition belongs to file scope.
 #[test]
 fn cxref_function_definition_is_file_scope() {
@@ -397,7 +397,7 @@ fn cxref_function_definition_is_file_scope() {
     );
 }
 
-/// #R7: LC_COLLATE determines the order of the symbol listing.
+/// LC_COLLATE determines the order of the symbol listing.
 #[test]
 fn cxref_sort_respects_lc_collate() {
     let dir = TempDir::new().unwrap();
@@ -420,7 +420,7 @@ fn cxref_sort_respects_lc_collate() {
     );
 }
 
-/// #R8: cxref's OPERANDS section names no filename suffix rule.
+/// cxref's OPERANDS section names no filename suffix rule.
 #[test]
 fn cxref_accepts_any_pathname() {
     let dir = TempDir::new().unwrap();
@@ -439,7 +439,7 @@ fn cxref_accepts_any_pathname() {
     );
 }
 
-/// #R11: -w bounds the whole line, not just the line-number run.
+/// -w bounds the whole line, not just the line-number run.
 #[test]
 fn cxref_width_bounds_every_line() {
     let dir = TempDir::new().unwrap();
@@ -470,12 +470,12 @@ fn cxref_width_bounds_every_line() {
 }
 
 // ============================================================================
-// cflow — audit #F2, #F3, #F7, #F8, #F9, #F10, #F12
+// cflow —
 // ============================================================================
 
 /// The worked EXAMPLE from the cflow spec, reproduced verbatim.
 ///
-/// This single fixture pins #F2 (data symbols under -i x), #F12 (the definition
+/// This single fixture pins (data symbols under -i x), (the definition
 /// line is the declarator's, not the type specifier's) and the `<>` form for an
 /// undefined reference all at once.
 const SPEC_EXAMPLE: &str = "int i;\nint f();\nint g();\nint h();\nint\nmain(void)\n{\n    f();\n    g();\n    f();\n}\nint\nf()\n{\n    i = h();\n}\n";
@@ -556,7 +556,7 @@ fn cflow_elvis_operands_are_visited() {
     );
 }
 
-/// #F2: without -i x, data symbols stay out of the graph.
+/// without -i x, data symbols stay out of the graph.
 #[test]
 fn cflow_data_symbols_require_i_x() {
     let dir = TempDir::new().unwrap();
@@ -570,7 +570,7 @@ fn cflow_data_symbols_require_i_x() {
     );
 }
 
-/// #F3: a repeated callee prints only the reference number of its definition,
+/// a repeated callee prints only the reference number of its definition,
 /// in the same "%d %s:%s" shape as every other line.
 #[test]
 fn cflow_back_reference_format() {
@@ -600,7 +600,7 @@ fn cflow_back_reference_format() {
     );
 }
 
-/// #F7: "Attempts to set the cut-off depth to a non-positive integer shall be
+/// "Attempts to set the cut-off depth to a non-positive integer shall be
 /// ignored."
 #[test]
 fn cflow_non_positive_depth_is_ignored() {
@@ -625,7 +625,7 @@ fn cflow_non_positive_depth_is_ignored() {
     assert!(shallow.lines().count() < baseline.lines().count());
 }
 
-/// #F9: -i takes exactly `x` or `_`.
+/// -i takes exactly `x` or `_`.
 #[test]
 fn cflow_rejects_invalid_include_argument() {
     let dir = TempDir::new().unwrap();
@@ -641,7 +641,7 @@ fn cflow_rejects_invalid_include_argument() {
     }
 }
 
-/// #F8: LC_COLLATE orders the -r listing.
+/// LC_COLLATE orders the -r listing.
 #[test]
 fn cflow_reverse_sort_respects_lc_collate() {
     let dir = TempDir::new().unwrap();
@@ -667,7 +667,7 @@ fn cflow_reverse_sort_respects_lc_collate() {
 }
 
 // ============================================================================
-// -D / -U ordering — audit #F4, #R6
+// -D / -U ordering —
 //
 // cflow and cxref both state they conform to XBD 12.2 "except that the order of
 // the -D, -I, and -U options ... is significant". That is the opposite of c17,
@@ -719,10 +719,10 @@ fn cflow_cxref_define_undefine_order_is_significant() {
 }
 
 // ============================================================================
-// cflow object-file and lex/yacc input — audit #F5, #F6
+// cflow object-file and lex/yacc input —
 // ============================================================================
 
-/// #F5: DESCRIPTION requires cflow to analyze "a collection of object files".
+/// DESCRIPTION requires cflow to analyze "a collection of object files".
 /// Definitions from an object file report the filename and location counter
 /// rather than a source line.
 #[test]
@@ -798,7 +798,7 @@ fn cflow_analyzes_object_files() {
     }
 }
 
-/// #F5, edge recovery: a call to a function defined elsewhere always leaves a
+/// , edge recovery: a call to a function defined elsewhere always leaves a
 /// relocation, on every object format, because the target address cannot be
 /// known at assembly time. This is the portable half of the relocation-walking
 /// logic exercised by `cflow_analyzes_object_files`.
@@ -842,7 +842,7 @@ fn cflow_recovers_external_call_edges() {
     );
 }
 
-/// #F6: `.l`/`.y` operands are lex/yacc input and must be "processed as
+/// `.l`/`.y` operands are lex/yacc input and must be "processed as
 /// appropriate", not parsed as if they were C.
 ///
 /// The error path is asserted unconditionally (a .l operand with no reachable
@@ -1448,7 +1448,7 @@ fn ctags_append_keeps_the_whole_file_sorted() {
 /// The text now comes from `strerror`, so it is the *locale's* — which is the
 /// `LC_MESSAGES` obligation that formatting Rust's `io::Error` can never meet,
 /// its table being English whatever the locale says. All four binaries in this
-/// crate leaked the parenthetical (audit #U7).
+/// crate leaked the parenthetical.
 #[test]
 fn tools_io_errors_carry_no_rust_os_error_suffix() {
     let dir = TempDir::new().unwrap();
@@ -1500,12 +1500,12 @@ fn tools_io_errors_carry_no_rust_os_error_suffix() {
     );
 }
 
-/// #R12: a `.i` operand must be attributed to the file its line markers name.
+/// a `.i` operand must be attributed to the file its line markers name.
 ///
 /// `cxref foo.i` reported every symbol against `foo.i`, though the markers say
 /// the definitions are in `foo.c` -- and since the line numbers already came
 /// from the markers, the two halves of one location disagreed. This is the
-/// defect `cflow` closed under #F10; cxref's own page defines its operand only
+/// defect `cflow` closed under; cxref's own page defines its operand only
 /// as "a pathname of a C-language source file", so there is no `.i` form to
 /// conform to, but naming a file the reader cannot open is still wrong.
 #[test]

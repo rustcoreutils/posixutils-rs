@@ -154,10 +154,10 @@ impl Parser<'_> {
     /// returns an SVE type, report it in gcc's words and answer true: its
     /// parameters and result would live in SVE registers.
     pub(super) fn report_sve_definition(&self, name: StringId, typ: TypeId, pos: Position) -> bool {
-        let func = self.types.get(typ);
-        let sve = func
-            .base
-            .iter()
+        let Some(func) = self.types.fn_type(typ) else {
+            return false;
+        };
+        let sve = std::iter::once(&func.ret)
             .chain(func.params.iter().flatten())
             .any(|&t| self.types.sve_name(t).is_some());
         if sve {

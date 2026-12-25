@@ -2215,7 +2215,7 @@ impl<'a> Linearizer<'a> {
         let fn_type = self
             .symbols
             .lookup(func.name, crate::symbol::Namespace::Ordinary)
-            .map(|s| self.types.get(s.typ));
+            .and_then(|s| self.types.fn_type(s.typ));
         ir_func.nocf_check = fn_type.is_some_and(|t| t.nocf_check);
         ir_func.vector_pcs = fn_type.is_some_and(|t| t.vector_pcs);
 
@@ -4735,7 +4735,7 @@ impl<'a> Linearizer<'a> {
             return false;
         };
         let sym = self.symbols.get(symbol_id);
-        if self.types.get(sym.typ).returns_twice {
+        if self.types.fn_type(sym.typ).is_some_and(|f| f.returns_twice) {
             return true;
         }
         let name = self.str(sym.name);
@@ -4752,8 +4752,11 @@ impl<'a> Linearizer<'a> {
     /// Whether the function a call names is declared `nothrow`: it never
     /// unwinds through its caller.
     fn callee_nothrow(&self, func_expr: &Expr) -> bool {
-        self.designated_function(func_expr)
-            .is_some_and(|id| self.types.get(self.symbols.get(id).typ).nothrow)
+        self.designated_function(func_expr).is_some_and(|id| {
+            self.types
+                .fn_type(self.symbols.get(id).typ)
+                .is_some_and(|f| f.nothrow)
+        })
     }
 
     /// Which definition a direct call reaches, refining what the parser
@@ -4849,7 +4852,7 @@ impl<'a> Linearizer<'a> {
         let callee = func_expr
             .typ
             .and_then(|t| self.types.callee_function_type(t))
-            .map(|f| self.types.get(f));
+            .and_then(|f| self.types.fn_type(f));
         // The parameter types, for the conversions to them: transparent for
         // a call the ABI carries out, but an inlined callee reads the
         // argument pseudo as it is.

@@ -2057,8 +2057,7 @@ pub fn global_alignment(global: &crate::ir::GlobalDef, types: &TypeTable) -> Ali
     }
     let size = types.byte_size(global.typ);
     let align = types.align(global.typ);
-    if matches!(types.get(global.typ).kind, crate::types::TypeKind::Array)
-        && size >= ByteSize::new(16)
+    if matches!(types.kind(global.typ), crate::types::TypeKind::Array) && size >= ByteSize::new(16)
     {
         return align.max(Align::of_bytes(16));
     }

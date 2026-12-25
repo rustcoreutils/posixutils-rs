@@ -148,7 +148,9 @@ impl Parser<'_> {
         // identifier list -- neither of which C17 6.5.2.2p1 permits a check
         // against -- or an undeclared callee, which already produced its own
         // diagnostic and carries a dummy `int` type.
-        let ft = self.types.get(func_type);
+        let Some(ft) = self.types.fn_type(func_type) else {
+            return true;
+        };
         let Some(params) = ft.params.as_ref() else {
             return true;
         };
@@ -224,7 +226,7 @@ impl Parser<'_> {
         let Some(func_type) = func_type else {
             return sound;
         };
-        let Some(params) = self.types.get(func_type).params.clone() else {
+        let Some(params) = self.types.fn_type(func_type).and_then(|f| f.params.clone()) else {
             return sound;
         };
         for (i, (arg, &param)) in args.iter().zip(params.iter()).enumerate() {

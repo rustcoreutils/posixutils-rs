@@ -289,7 +289,8 @@ impl CallingConv {
     pub fn of_callee(callee: TypeId, types: &TypeTable) -> CallingConv {
         types
             .callee_function_type(callee)
-            .map_or(CallingConv::C, |func| types.get(func).conv)
+            .and_then(|func| types.fn_type(func))
+            .map_or(CallingConv::C, |ft| ft.conv)
     }
 }
 

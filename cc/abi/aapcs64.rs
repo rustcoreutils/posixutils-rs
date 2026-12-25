@@ -414,8 +414,8 @@ impl Aapcs64Abi {
 
         // For arrays, the element contributes however many members it has.
         if kind == TypeKind::Array {
-            let elem_ty = typ.base?;
-            let len = typ.extent.known()?;
+            let elem_ty = typ.base()?;
+            let len = typ.extent().known()?;
             let elem_kind = types.kind(elem_ty);
             let (base, per_element) = match self.is_hfa_base_type(elem_kind, elem_ty, types) {
                 Some(base) => (base, 1u8),

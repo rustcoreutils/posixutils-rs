@@ -423,11 +423,7 @@ fn test_static_local_address_in_initializer() {
     let static_int_type = ctx.types.int_id;
     let x_sym = ctx.var("x", static_int_type);
 
-    let static_int_ptr_type = ctx.types.intern(Type {
-        kind: crate::types::TypeKind::Pointer,
-        base: Some(ctx.types.int_id),
-        ..Default::default()
-    });
+    let static_int_ptr_type = ctx.types.intern(Type::pointer(ctx.types.int_id));
     let p_sym = ctx.var("p", static_int_ptr_type);
 
     // static int x = 0;

@@ -242,7 +242,7 @@ impl Parser<'_> {
     /// tag it declares -- `for (struct S { int a; } s;;)` -- is refused. The
     /// `for` has a scope of its own, so a tag in it was declared right here.
     fn check_for_init_declares_no_tag(&self, specs: &DeclSpecs) {
-        let keyword = match specs.ty.kind {
+        let keyword = match specs.ty.kind() {
             TypeKind::Struct => "struct",
             TypeKind::Union => "union",
             TypeKind::Enum => "enum",
@@ -838,20 +838,19 @@ impl Parser<'_> {
         let spelled = self.idents.get_opt(name).unwrap_or("type name");
         let t = self.types.get(typ);
         if t.modifiers.contains(TypeModifiers::RESTRICT) {
-            let restrictable = t.kind == TypeKind::Pointer
-                && t.base
-                    .is_some_and(|b| self.types.kind(b) != TypeKind::Function);
+            let restrictable = matches!(
+                t.data,
+                crate::types::TypeData::Pointer { to } if self.types.kind(to) != TypeKind::Function
+            );
             if !restrictable {
                 diag::error(pos, &gettext("invalid use of 'restrict'"));
             }
         }
-        match t.kind {
-            TypeKind::Function => {
-                let ret = t.base.expect("a function type has a return type");
-                let params = t.params.clone().unwrap_or_default();
+        match &t.data {
+            crate::types::TypeData::Function(ft) => {
+                let ret = ft.ret;
+                let params = ft.params.clone().unwrap_or_default();
                 match self.types.kind(ret) {
-                    // A GNU vector is a value, and may be returned.
-                    TypeKind::Array if self.types.is_vector(ret) => {}
                     TypeKind::Array => diag::error_args(
                         pos,
                         "'{0}' declared as function returning an array",
@@ -868,10 +867,9 @@ impl Parser<'_> {
                     self.check_derived_types(param, StringId::EMPTY, pos);
                 }
             }
-            TypeKind::Pointer | TypeKind::Array => {
-                if let Some(base) = t.base {
-                    self.check_derived_types(base, name, pos);
-                }
+            crate::types::TypeData::Pointer { to: base }
+            | crate::types::TypeData::Array { of: base, .. } => {
+                self.check_derived_types(*base, name, pos);
             }
             _ => {}
         }
@@ -953,15 +951,18 @@ impl Parser<'_> {
         // of the name. `__typeof__` of the function takes them off again
         // (`TypeTable::without_function_decl_attrs`).
         let noreturn = specs.storage_class.contains(StorageClass::NORETURN) || attrs.noreturn;
-        let current = self.types.get(*typ);
-        if (noreturn && !current.noreturn)
-            || (attrs.returns_twice && !current.returns_twice)
-            || (attrs.nothrow && !current.nothrow)
-        {
-            let mut func = current.clone();
-            func.noreturn |= noreturn;
-            func.returns_twice |= attrs.returns_twice;
-            func.nothrow |= attrs.nothrow;
+        let current = self.types.fn_type(*typ);
+        if current.is_some_and(|f| {
+            (noreturn && !f.noreturn)
+                || (attrs.returns_twice && !f.returns_twice)
+                || (attrs.nothrow && !f.nothrow)
+        }) {
+            let mut func = self.types.get(*typ).clone();
+            if let Some(f) = func.fn_type_mut() {
+                f.noreturn |= noreturn;
+                f.returns_twice |= attrs.returns_twice;
+                f.nothrow |= attrs.nothrow;
+            }
             *typ = self.types.intern(func);
         }
         Some(attrs)

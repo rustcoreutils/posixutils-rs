@@ -194,14 +194,11 @@ fn function_params(types: &TypeTable, ptr: crate::types::TypeId) -> Option<Param
         return None;
     }
     let pointee = types.base_type(ptr)?;
-    if types.kind(pointee) != TypeKind::Function {
-        return None;
-    }
-    let t = types.get(pointee);
-    Some(match &t.params {
+    let ft = types.fn_type(pointee)?;
+    Some(match &ft.params {
         Some(params) => Params {
             count: params.len(),
-            open: t.variadic,
+            open: ft.variadic,
         },
         None => Params {
             count: 0,

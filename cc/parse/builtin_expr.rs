@@ -2421,7 +2421,7 @@ impl Parser<'_> {
             .iter()
             .all(|m| m.offset <= info.offset);
         let is_array = self.types.kind(info.typ) == TypeKind::Array;
-        let extent = self.types.get(info.typ).extent;
+        let extent = self.types.array_extent(info.typ);
         let array = is_array && self.may_be_flexible(extent);
         // A zero-length array that is not taken for a flexible one is a
         // subobject of no bytes.
@@ -2481,7 +2481,7 @@ impl Parser<'_> {
             }
             ExprKind::Index { array, .. } => {
                 let base = self.lvalue_type(array)?;
-                self.types.get(base).base
+                self.types.base_type(base)
             }
             ExprKind::Cast { cast_type, .. } => Some(*cast_type),
             _ => expr.typ,
@@ -2500,7 +2500,7 @@ impl Parser<'_> {
     /// Size of what `expr` points at, for scaling pointer arithmetic.
     fn pointee_size(&self, expr: &Expr) -> Option<u64> {
         let typ = self.lvalue_type(expr)?;
-        let elem = self.types.get(typ).base?;
+        let elem = self.types.base_type(typ)?;
         self.byte_size(elem)
     }
 

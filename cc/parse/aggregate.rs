@@ -763,7 +763,7 @@ impl Parser<'_> {
             });
             let member_base_type = &member_specs.ty;
             let is_struct_or_union =
-                matches!(member_base_type.kind, TypeKind::Struct | TypeKind::Union);
+                matches!(member_base_type.kind(), TypeKind::Struct | TypeKind::Union);
             let member_base_type_id = match member_specs.id {
                 Some(id) => id,
                 None => self.types.intern(member_base_type.clone()),
@@ -1177,7 +1177,12 @@ impl Parser<'_> {
         if changed {
             // Allocate a distinct RecordDef so this storage-order variant has
             // its own identity and does not collide with the original tag.
-            variant.record = Some(self.types.alloc_record(record));
+            let new_rid = self.types.alloc_record(record);
+            variant.data = match variant.data {
+                crate::types::TypeData::Struct(_) => crate::types::TypeData::Struct(new_rid),
+                crate::types::TypeData::Union(_) => crate::types::TypeData::Union(new_rid),
+                other => other,
+            };
         }
         variant
     }

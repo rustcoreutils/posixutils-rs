@@ -257,7 +257,10 @@ mod tests {
             let ret = e.typ.unwrap();
             assert!(types.is_complex(ret), "{call}");
             assert_eq!(types.kind(types.complex_base(ret)), complex, "{call}");
-            let params = types.get(sym.typ).params.clone().unwrap();
+            let params = types
+                .fn_type(sym.typ)
+                .and_then(|f| f.params.clone())
+                .unwrap();
             assert_eq!(params, vec![ret, ret], "{call}");
         }
     }

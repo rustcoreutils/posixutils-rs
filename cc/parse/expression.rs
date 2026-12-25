@@ -2931,12 +2931,9 @@ impl<'a> Parser<'a> {
                         let ret_id = self
                             .library_return_type(&name_str)
                             .unwrap_or(self.types.int_id);
-                        let func_type = self.types.intern(Type {
-                            kind: TypeKind::Function,
-                            base: Some(ret_id),
-                            params: None,
-                            ..Default::default()
-                        });
+                        let func_type = self
+                            .types
+                            .intern(Type::function_no_prototype(ret_id, false));
                         // An implicit declaration is `extern int f();` (C89
                         // 6.3.2.2), so register it through `declare_linkage`
                         // to catch later conflicting declarations across the

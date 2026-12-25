@@ -1202,9 +1202,8 @@ impl Parser<'_> {
         let typ = self.symbols.get(sym).typ;
         let first = self
             .types
-            .get(typ)
-            .params
-            .as_ref()
+            .fn_type(typ)
+            .and_then(|f| f.params.as_ref())
             .and_then(|p| p.first().copied());
         if let Some(param) = first.filter(|&p| self.types.kind(p) != TypeKind::Pointer) {
             let have = self.types.format_type(param, Some(self.idents));
@@ -1252,7 +1251,11 @@ impl Parser<'_> {
                 &[&spelled],
             );
         };
-        let params = self.types.get(dealloc).params.clone().unwrap_or_default();
+        let params = self
+            .types
+            .fn_type(dealloc)
+            .and_then(|f| f.params.clone())
+            .unwrap_or_default();
         let value = n.to_string();
         if n == 0 {
             return warn(
@@ -2118,10 +2121,12 @@ impl Parser<'_> {
         let typ = match pointee {
             Some(func) if std::mem::take(&mut self.pending_fn_attrs.noreturn) => {
                 let mut func = self.types.get(func).clone();
-                func.noreturn = true;
+                if let Some(ft) = func.fn_type_mut() {
+                    ft.noreturn = true;
+                }
                 let func = self.types.intern(func);
                 let mut ptr = self.types.get(typ).clone();
-                ptr.base = Some(func);
+                ptr.set_base(func);
                 self.types.intern(ptr)
             }
             _ => typ,
@@ -2244,8 +2249,10 @@ impl Parser<'_> {
             _ => None,
         };
         let Some(func) = func else { return };
-        let t = self.types.get(func).clone();
-        let Some(params) = t.params else { return };
+        let Some(ft) = self.types.fn_type(func).cloned() else {
+            return;
+        };
+        let Some(params) = ft.params else { return };
         for u in uses {
             let want = if u.name == "format" { 3 } else { 1 };
             if u.args.len() != want {
@@ -2262,9 +2269,9 @@ impl Parser<'_> {
                 continue;
             }
             if u.name == "format_arg" {
-                self.check_format_arg(&u, &params, t.base);
+                self.check_format_arg(&u, &params, Some(ft.ret));
             } else {
-                self.check_format(&u, &params, t.variadic);
+                self.check_format(&u, &params, ft.variadic);
             }
         }
     }
@@ -2609,17 +2616,19 @@ impl Parser<'_> {
             return typ;
         };
         let mut changed = self.types.get(func).clone();
-        if let Some((conv, _)) = pending.conv {
-            changed.conv = conv;
+        if let Some(ft) = changed.fn_type_mut() {
+            if let Some((conv, _)) = pending.conv {
+                ft.conv = conv;
+            }
+            ft.nocf_check |= pending.nocf_check.is_some();
+            ft.vector_pcs |= pending.vector_pcs.is_some();
         }
-        changed.nocf_check |= pending.nocf_check.is_some();
-        changed.vector_pcs |= pending.vector_pcs.is_some();
         let changed = self.types.intern(changed);
         if func == typ {
             return changed;
         }
         let mut ptr = self.types.get(typ).clone();
-        ptr.base = Some(changed);
+        ptr.set_base(changed);
         self.types.intern(ptr)
     }
 

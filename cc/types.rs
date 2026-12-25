@@ -670,127 +670,266 @@ impl ArrayExtent {
     }
 }
 
-/// A C type (compositional structure)
-///
-/// Types are built compositionally using TypeId references:
-/// - `int *p` -> Pointer { base: TypeId(int) }
-/// - `int arr[10]` -> Array { base: TypeId(int), size: 10 }
-/// - `int (*fp)(int)` -> Pointer { base: Function { return: TypeId(int), params: [TypeId(int)] } }
-///
-/// All nested types are referenced by TypeId, which are looked up in a TypeTable.
-#[derive(Debug, Clone, PartialEq)]
-pub struct Type {
-    /// The kind of type
-    pub kind: TypeKind,
-
-    /// Type modifiers (const, volatile, signed, unsigned, etc.)
-    pub modifiers: TypeModifiers,
-
-    /// Base type for pointers, arrays, and function return types (interned TypeId)
-    pub base: Option<TypeId>,
-
-    /// The number of elements, for an array; [`ArrayExtent::Unknown`] for
-    /// every other kind, which has none.
-    pub extent: ArrayExtent,
-
-    /// Function parameter types (interned TypeIds)
+/// Signature and type-level attributes of a C function type.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct FnType {
+    /// Return type.
+    pub ret: TypeId,
+    /// Parameter types (`None` for an unprototyped declarator `int f()`).
     pub params: Option<Vec<TypeId>>,
-
-    /// Is this function variadic? (for functions)
+    /// Is this function variadic?
     pub variadic: bool,
-
-    /// Is this function noreturn? (for functions)
-    /// Set via __attribute__((noreturn)) or _Noreturn keyword
+    /// Set via `__attribute__((noreturn))` or `_Noreturn` keyword.
     pub noreturn: bool,
-
-    /// Does a call of this function return twice, as `setjmp` does? Set by
-    /// `__attribute__((returns_twice))` on a function's declaration, never
-    /// on a typedef or a pointer: gcc ignores it there, so only a direct
-    /// call of the declared function sees it.
+    /// Set via `__attribute__((returns_twice))` on a function declaration.
     pub returns_twice: bool,
-    /// Does a call to this function never throw? (for functions) Set by
-    /// `__attribute__((nothrow))`, which glibc's `__THROW` puts on most of
-    /// libc. Under `-fexceptions` such a call needs no landing pad.
+    /// Set via `__attribute__((nothrow))`.
     pub nothrow: bool,
-
-    /// The calling convention of a function type: `__attribute__((ms_abi))`
-    /// makes it [`CallingConv::Win64`]. Part of the type, so two function
-    /// types differing only here are distinct and incompatible.
+    /// Calling convention (`CallingConv::C` or `CallingConv::Win64`).
     pub conv: CallingConv,
-
-    /// `__attribute__((nocf_check))` under `-fcf-protection=branch`: the
-    /// function has no `endbr64` at its entry, and an indirect call through
-    /// a pointer to it is `notrack`. Part of the type, as `conv` is: gcc
-    /// calls two function types differing only here incompatible.
+    /// `__attribute__((nocf_check))` under `-fcf-protection=branch`.
     pub nocf_check: bool,
-
-    /// `__attribute__((aarch64_vector_pcs))`: the function follows the
-    /// AAPCS64 vector procedure call standard, which preserves q8-q23 in
-    /// full across a call. Part of the type, as `conv` is: gcc calls two
-    /// function types differing only here incompatible. A call through it
-    /// uses the base convention (see `Parser::merge_fn_type_attrs`).
+    /// `__attribute__((aarch64_vector_pcs))`.
     pub vector_pcs: bool,
-
-    /// Arena ID for struct/union definitions (`TypeTable::records`).
-    pub record: Option<RecordId>,
-
-    /// Arena ID for enum definitions (`TypeTable::enums`).
-    pub enum_id: Option<EnumId>,
-
-    /// Explicit alignment from __attribute__((aligned(N))) on typedef.
-    /// When set, overrides the natural alignment returned by alignment().
-    pub explicit_align: Option<u32>,
-
-    /// For a floating kind, which `_FloatN`/`_FloatNx` name, if any, this
-    /// type is; see [`FloatClass`].
-    pub float_class: FloatClass,
 }
 
-impl Default for Type {
-    fn default() -> Self {
+impl FnType {
+    /// Build a function signature with default attributes.
+    pub fn new(ret: TypeId, params: Option<Vec<TypeId>>, variadic: bool) -> Self {
         Self {
-            kind: TypeKind::Int,
-            modifiers: TypeModifiers::empty(),
-            base: None,
-            extent: ArrayExtent::Unknown,
-            params: None,
-            variadic: false,
+            ret,
+            params,
+            variadic,
             noreturn: false,
             returns_twice: false,
             nothrow: false,
             conv: CallingConv::C,
             nocf_check: false,
             vector_pcs: false,
-            record: None,
-            enum_id: None,
+        }
+    }
+}
+
+/// Kind-specific payload of a C [`Type`].
+///
+/// Makes illegal field combinations unrepresentable: only `Function` carries
+/// a [`FnType`], only `Pointer`/`Array`/`Complex`/`Vector` carry pointee or
+/// element types, only `Struct`/`Union` carry a [`RecordId`], only `Enum`
+/// carries an [`EnumId`], and only floating kinds carry a [`FloatClass`].
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum TypeData {
+    Void,
+    Bool,
+    Char,
+    Short,
+    Int,
+    Long,
+    LongLong,
+    Int128,
+    Float16,
+    Float(FloatClass),
+    Double(FloatClass),
+    LongDouble(FloatClass),
+    Float128,
+    VaList,
+    Pointer { to: TypeId },
+    Array { of: TypeId, extent: ArrayExtent },
+    Complex { of: TypeId },
+    Vector { of: TypeId, lanes: ElemCount },
+    Struct(RecordId),
+    Union(RecordId),
+    Enum(EnumId),
+    Function(Box<FnType>),
+}
+
+impl TypeData {
+    /// The fieldless [`TypeKind`] tag corresponding to this payload.
+    pub fn kind(&self) -> TypeKind {
+        match self {
+            TypeData::Void => TypeKind::Void,
+            TypeData::Bool => TypeKind::Bool,
+            TypeData::Char => TypeKind::Char,
+            TypeData::Short => TypeKind::Short,
+            TypeData::Int => TypeKind::Int,
+            TypeData::Long => TypeKind::Long,
+            TypeData::LongLong => TypeKind::LongLong,
+            TypeData::Int128 => TypeKind::Int128,
+            TypeData::Float16 => TypeKind::Float16,
+            TypeData::Float(_) => TypeKind::Float,
+            TypeData::Double(_) => TypeKind::Double,
+            TypeData::LongDouble(_) => TypeKind::LongDouble,
+            TypeData::Float128 => TypeKind::Float128,
+            TypeData::VaList => TypeKind::VaList,
+            TypeData::Pointer { .. } => TypeKind::Pointer,
+            TypeData::Array { .. } => TypeKind::Array,
+            TypeData::Complex { .. } => TypeKind::Complex,
+            TypeData::Vector { .. } => TypeKind::Vector,
+            TypeData::Struct(_) => TypeKind::Struct,
+            TypeData::Union(_) => TypeKind::Union,
+            TypeData::Enum(_) => TypeKind::Enum,
+            TypeData::Function(_) => TypeKind::Function,
+        }
+    }
+
+    /// Build the payload for a non-compound basic kind and floating class.
+    pub fn from_basic(kind: TypeKind, float_class: FloatClass) -> Self {
+        match kind {
+            TypeKind::Void => TypeData::Void,
+            TypeKind::Bool => TypeData::Bool,
+            TypeKind::Char => TypeData::Char,
+            TypeKind::Short => TypeData::Short,
+            TypeKind::Int => TypeData::Int,
+            TypeKind::Long => TypeData::Long,
+            TypeKind::LongLong => TypeData::LongLong,
+            TypeKind::Int128 => TypeData::Int128,
+            TypeKind::Float16 => TypeData::Float16,
+            TypeKind::Float => TypeData::Float(float_class),
+            TypeKind::Double => TypeData::Double(float_class),
+            TypeKind::LongDouble => TypeData::LongDouble(float_class),
+            TypeKind::Float128 => TypeData::Float128,
+            TypeKind::VaList => TypeData::VaList,
+            other => panic!("TypeData::from_basic called with compound kind {other:?}"),
+        }
+    }
+}
+
+/// A C type (compositional structure)
+///
+/// Types are built compositionally using TypeId references:
+/// - `int *p` -> Pointer { to: TypeId(int) }
+/// - `int arr[10]` -> Array { of: TypeId(int), extent: Known(10) }
+/// - `int (*fp)(int)` -> Pointer { to: Function(FnType { ret: TypeId(int), params: Some([TypeId(int)]) }) }
+///
+/// All nested types are referenced by TypeId, which are looked up in a TypeTable.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Type {
+    /// Kind and kind-specific payload.
+    pub data: TypeData,
+
+    /// Type modifiers (const, volatile, signed, unsigned, etc.)
+    pub modifiers: TypeModifiers,
+
+    /// Explicit alignment from `__attribute__((aligned(N)))` on typedef.
+    /// When set, overrides the natural alignment returned by `align()`.
+    pub explicit_align: Option<u32>,
+}
+
+impl Default for Type {
+    fn default() -> Self {
+        Self {
+            data: TypeData::Int,
+            modifiers: TypeModifiers::empty(),
             explicit_align: None,
-            float_class: FloatClass::Standard,
         }
     }
 }
 
 impl Type {
-    pub fn basic(kind: TypeKind) -> Self {
-        Self {
-            kind,
-            ..Default::default()
+    /// The fieldless kind tag of this type.
+    pub fn kind(&self) -> TypeKind {
+        self.data.kind()
+    }
+
+    /// Pointee, element, complex base, vector lane, or function return type.
+    pub fn base(&self) -> Option<TypeId> {
+        match &self.data {
+            TypeData::Pointer { to } => Some(*to),
+            TypeData::Array { of, .. } | TypeData::Complex { of } | TypeData::Vector { of, .. } => {
+                Some(*of)
+            }
+            TypeData::Function(f) => Some(f.ret),
+            _ => None,
         }
     }
 
+    /// Replace the inner pointee / element / return type in place.
+    pub fn set_base(&mut self, new_base: TypeId) {
+        match &mut self.data {
+            TypeData::Pointer { to } => *to = new_base,
+            TypeData::Array { of, .. } | TypeData::Complex { of } | TypeData::Vector { of, .. } => {
+                *of = new_base
+            }
+            TypeData::Function(f) => f.ret = new_base,
+            _ => panic!("set_base called on non-derived type {:?}", self.kind()),
+        }
+    }
+
+    /// Array extent (`Known(lanes)` for a vector, `Unknown` for other kinds).
+    pub fn extent(&self) -> ArrayExtent {
+        match &self.data {
+            TypeData::Array { extent, .. } => *extent,
+            TypeData::Vector { lanes, .. } => ArrayExtent::Known(*lanes),
+            _ => ArrayExtent::Unknown,
+        }
+    }
+
+    /// Function signature payload, if this is a function type.
+    pub fn fn_type(&self) -> Option<&FnType> {
+        match &self.data {
+            TypeData::Function(f) => Some(f),
+            _ => None,
+        }
+    }
+
+    /// Mutable function signature payload, if this is a function type.
+    pub fn fn_type_mut(&mut self) -> Option<&mut FnType> {
+        match &mut self.data {
+            TypeData::Function(f) => Some(f),
+            _ => None,
+        }
+    }
+
+    /// Struct/union arena ID, if this is a record type.
+    pub fn record(&self) -> Option<RecordId> {
+        match self.data {
+            TypeData::Struct(rid) | TypeData::Union(rid) => Some(rid),
+            _ => None,
+        }
+    }
+
+    /// Enum arena ID, if this is an enum type.
+    pub fn enum_id(&self) -> Option<EnumId> {
+        match self.data {
+            TypeData::Enum(eid) => Some(eid),
+            _ => None,
+        }
+    }
+
+    /// Floating class (`Standard` for non-floating kinds).
+    pub fn float_class(&self) -> FloatClass {
+        match self.data {
+            TypeData::Float(c) | TypeData::Double(c) | TypeData::LongDouble(c) => c,
+            _ => FloatClass::Standard,
+        }
+    }
+
+    pub fn basic(kind: TypeKind) -> Self {
+        Self::with_modifiers(kind, TypeModifiers::empty())
+    }
+
     pub fn with_modifiers(kind: TypeKind, modifiers: TypeModifiers) -> Self {
+        Self::floating(kind, FloatClass::Standard, modifiers)
+    }
+
+    pub fn floating(kind: TypeKind, float_class: FloatClass, modifiers: TypeModifiers) -> Self {
         Self {
-            kind,
+            data: TypeData::from_basic(kind, float_class),
             modifiers,
-            ..Default::default()
+            explicit_align: None,
         }
     }
 
     /// Create a pointer type (base type is a TypeId)
     pub fn pointer(base: TypeId) -> Self {
+        Self::pointer_with_modifiers(base, TypeModifiers::empty())
+    }
+
+    /// Create a pointer type with modifiers
+    pub fn pointer_with_modifiers(base: TypeId, modifiers: TypeModifiers) -> Self {
         Self {
-            kind: TypeKind::Pointer,
-            base: Some(base),
-            ..Default::default()
+            data: TypeData::Pointer { to: base },
+            modifiers,
+            explicit_align: None,
         }
     }
 
@@ -807,30 +946,54 @@ impl Type {
 
     /// Create a `_Complex` type whose real/imaginary halves have type `base`.
     pub fn complex(base: TypeId) -> Self {
+        Self::complex_with_modifiers(base, TypeModifiers::empty())
+    }
+
+    /// Create a `_Complex` type with modifiers.
+    pub fn complex_with_modifiers(base: TypeId, modifiers: TypeModifiers) -> Self {
         Self {
-            kind: TypeKind::Complex,
-            base: Some(base),
-            ..Default::default()
+            data: TypeData::Complex { of: base },
+            modifiers,
+            explicit_align: None,
         }
     }
 
     /// Create a GNU vector type of `count` lanes of type `base`.
     pub fn vector(base: TypeId, count: ElemCount) -> Self {
         Self {
-            kind: TypeKind::Vector,
-            base: Some(base),
-            extent: ArrayExtent::Known(count),
-            ..Default::default()
+            data: TypeData::Vector {
+                of: base,
+                lanes: count,
+            },
+            modifiers: TypeModifiers::empty(),
+            explicit_align: None,
         }
     }
 
     /// Create an array type of any extent
     pub fn array_of(base: TypeId, extent: ArrayExtent) -> Self {
+        Self::array_with_modifiers(base, extent, TypeModifiers::empty())
+    }
+
+    /// Create an array type of any extent with modifiers
+    pub fn array_with_modifiers(
+        base: TypeId,
+        extent: ArrayExtent,
+        modifiers: TypeModifiers,
+    ) -> Self {
         Self {
-            kind: TypeKind::Array,
-            base: Some(base),
-            extent,
-            ..Default::default()
+            data: TypeData::Array { of: base, extent },
+            modifiers,
+            explicit_align: None,
+        }
+    }
+
+    /// Create a function type from a [`FnType`].
+    pub fn from_fn(fn_type: FnType) -> Self {
+        Self {
+            data: TypeData::Function(Box::new(fn_type)),
+            modifiers: TypeModifiers::empty(),
+            explicit_align: None,
         }
     }
 
@@ -841,14 +1004,9 @@ impl Type {
         variadic: bool,
         noreturn: bool,
     ) -> Self {
-        Self {
-            kind: TypeKind::Function,
-            base: Some(return_type),
-            params: Some(params),
-            variadic,
-            noreturn,
-            ..Default::default()
-        }
+        let mut fn_type = FnType::new(return_type, Some(params), variadic);
+        fn_type.noreturn = noreturn;
+        Self::from_fn(fn_type)
     }
 
     /// Create a function type whose declarator supplied no prototype: `int
@@ -860,29 +1018,29 @@ impl Type {
     /// read it as "unknown" rather than "empty" -- no arity check is permitted
     /// against it (6.5.2.2p1), and one against `(void)` is required.
     pub fn function_no_prototype(return_type: TypeId, noreturn: bool) -> Self {
-        Self {
-            kind: TypeKind::Function,
-            base: Some(return_type),
-            params: None,
-            variadic: false,
-            noreturn,
-            ..Default::default()
-        }
+        let mut fn_type = FnType::new(return_type, None, false);
+        fn_type.noreturn = noreturn;
+        Self::from_fn(fn_type)
     }
 
     pub fn record_ref(kind: TypeKind, record: RecordId) -> Self {
+        let data = match kind {
+            TypeKind::Struct => TypeData::Struct(record),
+            TypeKind::Union => TypeData::Union(record),
+            other => panic!("Type::record_ref called with non-record kind {other:?}"),
+        };
         Self {
-            kind,
-            record: Some(record),
-            ..Default::default()
+            data,
+            modifiers: TypeModifiers::empty(),
+            explicit_align: None,
         }
     }
 
     pub fn enum_ref(enum_id: EnumId) -> Self {
         Self {
-            kind: TypeKind::Enum,
-            enum_id: Some(enum_id),
-            ..Default::default()
+            data: TypeData::Enum(enum_id),
+            modifiers: TypeModifiers::empty(),
+            explicit_align: None,
         }
     }
 
@@ -917,7 +1075,7 @@ impl Type {
     /// ignoring top-level qualifiers.
     fn compatible_ignoring_base(&self, other: &Type) -> bool {
         // Compare kinds first, and `float` is not `_Float32`.
-        if self.kind != other.kind || self.float_class != other.float_class {
+        if self.kind() != other.kind() || self.float_class() != other.float_class() {
             return false;
         }
 
@@ -936,69 +1094,38 @@ impl Type {
             return false;
         }
 
-        // Compare array sizes.
-        //
-        // C17 6.7.6.2p6: two array types are compatible if their element types
-        // are, and *both* have a constant size, in which case the sizes must
-        // agree. A side with no extent -- an incomplete `int[]`, or a variably
-        // modified `int[n]`, which are the same thing to the type table --
-        // imposes no size requirement, so it is compatible with either.
-        //
-        // Requiring equality made a legal call diagnosed: `int a[n][m]` as a
-        // parameter decays to `int (*)[m]`, whose pointee has no extent, and
-        // passing an ordinary `int m[2][2]` gave "passing argument 3 as
-        // 'int[]*' from 'int[2]*' incompatible pointer type" where gcc is
-        // silent even under -Wall.
-        if let (ArrayExtent::Known(a), ArrayExtent::Known(b)) = (self.extent, other.extent) {
-            if a != b {
-                return false;
+        match (&self.data, &other.data) {
+            (
+                TypeData::Array {
+                    extent: ArrayExtent::Known(a),
+                    ..
+                },
+                TypeData::Array {
+                    extent: ArrayExtent::Known(b),
+                    ..
+                },
+            ) => a == b,
+            (TypeData::Vector { lanes: a, .. }, TypeData::Vector { lanes: b, .. }) => a == b,
+            (TypeData::Function(a), TypeData::Function(b)) => {
+                if a.params.is_some() && b.params.is_some() && a.variadic != b.variadic {
+                    return false;
+                }
+                if a.conv != b.conv || a.nocf_check != b.nocf_check || a.vector_pcs != b.vector_pcs
+                {
+                    return false;
+                }
+                if let (Some(pa), Some(pb)) = (&a.params, &b.params) {
+                    if pa.len() != pb.len() {
+                        return false;
+                    }
+                }
+                true
             }
+            (TypeData::Struct(a), TypeData::Struct(b))
+            | (TypeData::Union(a), TypeData::Union(b)) => a == b,
+            (TypeData::Enum(a), TypeData::Enum(b)) => a == b,
+            _ => true,
         }
-
-        // Compare variadic flag. A function type without a prototype says
-        // nothing about its parameters, so the caller settles one against a
-        // prototype.
-        if self.params.is_some() && other.params.is_some() && self.variadic != other.variadic {
-            return false;
-        }
-
-        // A function type's calling convention is part of it: gcc calls
-        // `long (*)(long)` and `long (__attribute__((ms_abi)) *)(long)`
-        // incompatible, and a redeclaration that changes it conflicting.
-        if self.conv != other.conv {
-            return false;
-        }
-        // So are `nocf_check` and `aarch64_vector_pcs`, for the same reason.
-        if self.nocf_check != other.nocf_check || self.vector_pcs != other.vector_pcs {
-            return false;
-        }
-
-        // The base is compared by the caller, which can recurse. Comparing it
-        // here by TypeId called two structurally identical types different
-        // whenever a declaration specifier had settled on an inner type:
-        // `static char *x[]` records STATIC on the element, so assigning it to
-        // a plain `char **` field reported "'char**' from 'char**'" -- a
-        // complaint about two spellings of one type. Storage class is a
-        // property of a declaration, never of a type.
-
-        // Only the *shape* of two prototypes is settled here: how many
-        // parameters each has. The parameter types themselves are compared by
-        // the caller, which can recurse -- comparing them by TypeId called two
-        // identical `void *(Parser *)` different whenever a declaration
-        // specifier had settled on an inner type, which is 19 lines of
-        // CPython's generated parser. So is a prototype against a function
-        // type without one.
-        if let (Some(a), Some(b)) = (&self.params, &other.params) {
-            if a.len() != b.len() {
-                return false;
-            }
-        }
-
-        // Struct, union, and enum identity is their arena ID: two declarations
-        // of the same tag in different scopes or two tagless definitions hold
-        // distinct IDs, while a forward declaration, its completion, and all
-        // qualified views share one ID by construction.
-        self.record == other.record && self.enum_id == other.enum_id
     }
 }
 
@@ -1016,114 +1143,52 @@ impl fmt::Display for Type {
         }
         if self.modifiers.contains(TypeModifiers::UNSIGNED) {
             write!(f, "unsigned ")?;
-        } else if self.modifiers.contains(TypeModifiers::SIGNED) && self.kind == TypeKind::Char {
+        } else if self.modifiers.contains(TypeModifiers::SIGNED)
+            && matches!(self.data, TypeData::Char)
+        {
             write!(f, "signed ")?;
         }
 
         // Note: With TypeId, we can't recursively print base types without TypeTable access
         // For debugging, we just show the TypeId value
-        match self.kind {
-            TypeKind::Pointer => {
-                if let Some(base) = self.base {
-                    write!(f, "T{}*", base.0)
-                } else {
-                    write!(f, "*")
-                }
-            }
-            TypeKind::Array => {
-                if let Some(base) = self.base {
-                    match self.extent {
-                        ArrayExtent::Known(size) => write!(f, "T{}[{}]", base.0, size),
-                        ArrayExtent::Variable => write!(f, "T{}[*]", base.0),
-                        ArrayExtent::Unknown => write!(f, "T{}[]", base.0),
-                    }
-                } else {
-                    write!(f, "[]")
-                }
-            }
-            TypeKind::Complex => {
-                if let Some(base) = self.base {
-                    write!(f, "T{} _Complex", base.0)
-                } else {
-                    write!(f, "_Complex")
-                }
-            }
-            TypeKind::Vector => {
-                if let Some(base) = self.base {
-                    write!(
-                        f,
-                        "__vector({}) T{}",
-                        self.extent.known().unwrap_or(ElemCount::ZERO),
-                        base.0
-                    )
-                } else {
-                    write!(f, "vector")
-                }
-            }
-            TypeKind::Function => {
-                if let Some(ret) = self.base {
-                    write!(f, "T{}(", ret.0)?;
-                    if let Some(params) = &self.params {
-                        for (i, param) in params.iter().enumerate() {
-                            if i > 0 {
-                                write!(f, ", ")?;
-                            }
-                            write!(f, "T{}", param.0)?;
+        match &self.data {
+            TypeData::Pointer { to } => write!(f, "T{}*", to.0),
+            TypeData::Array { of, extent } => match extent {
+                ArrayExtent::Known(size) => write!(f, "T{}[{}]", of.0, size),
+                ArrayExtent::Variable => write!(f, "T{}[*]", of.0),
+                ArrayExtent::Unknown => write!(f, "T{}[]", of.0),
+            },
+            TypeData::Complex { of } => write!(f, "T{} _Complex", of.0),
+            TypeData::Vector { of, lanes } => write!(f, "__vector({}) T{}", lanes, of.0),
+            TypeData::Function(ft) => {
+                write!(f, "T{}(", ft.ret.0)?;
+                if let Some(params) = &ft.params {
+                    for (i, param) in params.iter().enumerate() {
+                        if i > 0 {
+                            write!(f, ", ")?;
                         }
-                        if self.variadic {
-                            if !params.is_empty() {
-                                write!(f, ", ")?;
-                            }
-                            write!(f, "...")?;
-                        }
+                        write!(f, "T{}", param.0)?;
                     }
-                    write!(f, ")")
-                } else {
-                    write!(f, "()")
+                    if ft.variadic {
+                        if !params.is_empty() {
+                            write!(f, ", ")?;
+                        }
+                        write!(f, "...")?;
+                    }
                 }
+                write!(f, ")")
             }
-            _ => write!(f, "{}", self.kind),
+            _ => write!(f, "{}", self.kind()),
         }
     }
 }
 
 // Type Table - Interned type storage and query methods
 
-/// Key for type lookup/deduplication (hashable representation)
+/// Key for type lookup/deduplication: the [`TypeData`] payload plus modifier
+/// bits. Types with `explicit_align.is_some()` are never deduplicated.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-enum TypeKey {
-    /// Basic type: kind + modifiers + floating class
-    Basic(TypeKind, u32, FloatClass),
-    /// Pointer to interned type
-    Pointer(TypeId, u32), // base_id, modifiers
-    /// Array of interned type
-    Array(TypeId, ArrayExtent, u32), // base_id, extent, modifiers
-    /// Complex type: base_id + modifiers
-    Complex(TypeId, u32),
-    /// Vector type: elem_id + lane count + modifiers
-    Vector(TypeId, ArrayExtent, u32),
-    /// Struct or union view: kind + RecordId + modifiers
-    Record(TypeKind, RecordId, u32),
-    /// Enum view: EnumId + modifiers
-    Enum(EnumId, u32),
-    /// Function type
-    Function {
-        ret: TypeId,
-        /// `None` for a declarator with no prototype, which is a *different*
-        /// type from one taking no parameters (C17 6.7.6.3p14). Flattening the
-        /// two with `unwrap_or_default` interned `int f()` and `int f(void)`
-        /// as the same `TypeId`, so no later pass could tell them apart.
-        params: Option<Vec<TypeId>>,
-        variadic: bool,
-        noreturn: bool,
-        returns_twice: bool,
-        nothrow: bool,
-        conv: CallingConv,
-        nocf_check: bool,
-        vector_pcs: bool,
-        modifiers: u32,
-    },
-}
+struct TypeKey(TypeData, u32);
 
 /// Why a pair of operands fails the simple-assignment constraints of C17
 /// 6.5.16.1p1.
@@ -1499,10 +1564,7 @@ impl TypeTable {
             (TypeKind::Double, FloatClass::Extended),
             (TypeKind::LongDouble, FloatClass::Extended),
         ] {
-            let real = table.intern(Type {
-                float_class: class,
-                ..Type::basic(kind)
-            });
+            let real = table.intern(Type::floating(kind, class, TypeModifiers::empty()));
             let cplx = table.intern(Type::complex(real));
             table.complex_of.insert(real, cplx);
         }
@@ -1649,10 +1711,10 @@ impl TypeTable {
     pub fn intern(&mut self, mut typ: Type) -> TypeId {
         // `signed` is distinct only on `char` (C17 6.2.5p15); everywhere else
         // `signed T` is identical to `T`.
-        if typ.kind != TypeKind::Char {
+        if !matches!(typ.data, TypeData::Char) {
             typ.modifiers.remove(TypeModifiers::SIGNED);
         }
-        let key = self.make_key(&typ);
+        let key = Self::make_key(&typ);
         if let Some(ref k) = key {
             if let Some(&existing_id) = self.lookup.get(k) {
                 return existing_id;
@@ -1675,59 +1737,13 @@ impl TypeTable {
         id
     }
 
-    /// Create lookup key for deduplication (None for non-deduplicatable types)
-    fn make_key(&self, typ: &Type) -> Option<TypeKey> {
+    /// Create lookup key for deduplication (`None` for types with explicit alignment).
+    fn make_key(typ: &Type) -> Option<TypeKey> {
         // Don't deduplicate types with explicit alignment (typedef aligned types are unique)
         if typ.explicit_align.is_some() {
             return None;
         }
-
-        match typ.kind {
-            TypeKind::Pointer => {
-                let base = typ.base?;
-                Some(TypeKey::Pointer(base, typ.modifiers.bits()))
-            }
-            TypeKind::Array => {
-                let base = typ.base?;
-                Some(TypeKey::Array(base, typ.extent, typ.modifiers.bits()))
-            }
-            TypeKind::Complex => {
-                let base = typ.base?;
-                Some(TypeKey::Complex(base, typ.modifiers.bits()))
-            }
-            TypeKind::Vector => {
-                let base = typ.base?;
-                Some(TypeKey::Vector(base, typ.extent, typ.modifiers.bits()))
-            }
-            TypeKind::Struct | TypeKind::Union => {
-                let rid = typ.record?;
-                Some(TypeKey::Record(typ.kind, rid, typ.modifiers.bits()))
-            }
-            TypeKind::Enum => {
-                let eid = typ.enum_id?;
-                Some(TypeKey::Enum(eid, typ.modifiers.bits()))
-            }
-            TypeKind::Function => {
-                let ret = typ.base?;
-                Some(TypeKey::Function {
-                    ret,
-                    params: typ.params.clone(),
-                    variadic: typ.variadic,
-                    noreturn: typ.noreturn,
-                    returns_twice: typ.returns_twice,
-                    nothrow: typ.nothrow,
-                    conv: typ.conv,
-                    nocf_check: typ.nocf_check,
-                    vector_pcs: typ.vector_pcs,
-                    modifiers: typ.modifiers.bits(),
-                })
-            }
-            _ => Some(TypeKey::Basic(
-                typ.kind,
-                typ.modifiers.bits(),
-                typ.float_class,
-            )),
-        }
+        Some(TypeKey(typ.data.clone(), typ.modifiers.bits()))
     }
 
     /// Get a type by ID (returns reference)
@@ -1743,7 +1759,7 @@ impl TypeTable {
             matches!(self.kind(id), TypeKind::Struct | TypeKind::Union),
             "complete_struct called on non-struct/union type"
         );
-        if let Some(rid) = self.get(id).record {
+        if let Some(rid) = self.get(id).record() {
             self.records[rid.0 as usize] = def;
         }
     }
@@ -1756,7 +1772,7 @@ impl TypeTable {
             self.kind(id) == TypeKind::Enum,
             "complete_enum called on a non-enum type"
         );
-        if let Some(eid) = self.get(id).enum_id {
+        if let Some(eid) = self.get(id).enum_id() {
             self.enums[eid.0 as usize] = def;
         }
     }
@@ -1764,16 +1780,21 @@ impl TypeTable {
     // Type query methods (moved from Type to TypeTable)
 
     pub fn kind(&self, id: TypeId) -> TypeKind {
-        self.get(id).kind
+        self.get(id).kind()
     }
 
     pub fn modifiers(&self, id: TypeId) -> TypeModifiers {
         self.get(id).modifiers
     }
 
-    /// Get the base type ID (for pointers, arrays, functions)
+    /// Get the base type ID (for pointers, arrays, complex, vectors, functions)
     pub fn base_type(&self, id: TypeId) -> Option<TypeId> {
-        self.get(id).base
+        self.get(id).base()
+    }
+
+    /// Get the function signature payload of `id`, if it is a function type.
+    pub fn fn_type(&self, id: TypeId) -> Option<&FnType> {
+        self.get(id).fn_type()
     }
 
     /// `id` as `__typeof__` gives it: without what a function's
@@ -1786,7 +1807,8 @@ impl TypeTable {
     /// `__typeof__(f)`; `__typeof__(*f)` and `__typeof__(&f)` keep it.
     pub fn without_function_decl_attrs(&mut self, id: TypeId, of_name: bool) -> TypeId {
         let t = self.get(id);
-        let (base, params) = (t.base, t.params.clone());
+        let base = t.base();
+        let params = t.fn_type().and_then(|f| f.params.clone());
         let new_base = base.map(|b| self.without_function_decl_attrs(b, false));
         let new_params = params.as_ref().map(|ps| {
             ps.iter()
@@ -1794,20 +1816,24 @@ impl TypeTable {
                 .collect::<Vec<_>>()
         });
         let t = self.get(id);
-        let is_fn = t.kind == TypeKind::Function;
-        let drops_noreturn = is_fn && of_name && t.noreturn;
-        if !(is_fn && (t.returns_twice || t.nothrow) || drops_noreturn)
-            && new_base == base
-            && new_params == params
-        {
+        let fn_attr_change = t
+            .fn_type()
+            .is_some_and(|f| f.returns_twice || f.nothrow || (of_name && f.noreturn));
+        if !fn_attr_change && new_base == base && new_params == params {
             return id;
         }
         let mut bare = t.clone();
-        bare.base = new_base;
-        bare.params = new_params;
-        bare.returns_twice = false;
-        bare.nothrow = false;
-        bare.noreturn &= !drops_noreturn;
+        if let Some(nb) = new_base {
+            bare.set_base(nb);
+        }
+        if let Some(f) = bare.fn_type_mut() {
+            f.params = new_params;
+            f.returns_twice = false;
+            f.nothrow = false;
+            if of_name {
+                f.noreturn = false;
+            }
+        }
         self.intern(bare)
     }
 
@@ -1815,7 +1841,7 @@ impl TypeTable {
     /// Returns void_ptr_id if not found (since all pointers are same size)
     pub fn pointer_to(&self, base: TypeId) -> TypeId {
         // Look for an existing pointer to this base type
-        let key = TypeKey::Pointer(base, 0); // No modifiers
+        let key = TypeKey(TypeData::Pointer { to: base }, 0); // No modifiers
         if let Some(&id) = self.lookup.get(&key) {
             return id;
         }
@@ -1827,7 +1853,7 @@ impl TypeTable {
 
     /// The extent of an array type; [`ArrayExtent::Unknown`] for any other.
     pub fn array_extent(&self, id: TypeId) -> ArrayExtent {
-        self.get(id).extent
+        self.get(id).extent()
     }
 
     /// Has this struct, union, or enum been defined, as opposed to merely declared?
@@ -1850,17 +1876,22 @@ impl TypeTable {
     /// Whether `id` is an array of unknown size (C17 6.2.5p22) -- `int[]`,
     /// not `int[n]`, which is complete.
     pub fn is_incomplete_array(&self, id: TypeId) -> bool {
-        let typ = self.get(id);
-        typ.kind == TypeKind::Array && typ.extent == ArrayExtent::Unknown
+        matches!(
+            self.get(id).data,
+            TypeData::Array {
+                extent: ArrayExtent::Unknown,
+                ..
+            }
+        )
     }
 
     /// Whether an object of type `id` ends in storage with no bound: it is an
     /// array of unknown size, or a structure whose flexible array member is
     /// last.
     pub fn has_unbounded_tail(&self, id: TypeId) -> bool {
-        match self.kind(id) {
-            TypeKind::Array => self.get(id).extent == ArrayExtent::Unknown,
-            TypeKind::Struct => self
+        match self.get(id).data {
+            TypeData::Array { extent, .. } => extent == ArrayExtent::Unknown,
+            TypeData::Struct(_) => self
                 .composite(id)
                 .and_then(|c| c.members.last())
                 .is_some_and(|m| self.is_flexible_array_member(m)),
@@ -1880,15 +1911,11 @@ impl TypeTable {
     pub fn variable_array_levels(&self, id: TypeId) -> usize {
         let mut levels = 0;
         let mut cur = id;
-        while self.kind(cur) == TypeKind::Array {
-            let typ = self.get(cur);
-            if typ.extent == ArrayExtent::Variable {
+        while let TypeData::Array { of, extent } = self.get(cur).data {
+            if extent == ArrayExtent::Variable {
                 levels += 1;
             }
-            match typ.base {
-                Some(base) => cur = base,
-                None => break,
-            }
+            cur = of;
         }
         levels
     }
@@ -1900,23 +1927,14 @@ impl TypeTable {
         let mut total = 0;
         let mut cur = id;
         loop {
-            match self.kind(cur) {
-                TypeKind::Array => {
-                    let typ = self.get(cur);
-                    if typ.extent == ArrayExtent::Variable {
+            match self.get(cur).data {
+                TypeData::Array { of, extent } => {
+                    if extent == ArrayExtent::Variable {
                         total += 1;
                     }
-                    let Some(base) = typ.base else {
-                        break;
-                    };
-                    cur = base;
+                    cur = of;
                 }
-                TypeKind::Pointer => {
-                    let Some(base) = self.get(cur).base else {
-                        break;
-                    };
-                    cur = base;
-                }
+                TypeData::Pointer { to } => cur = to,
                 _ => break,
             }
         }
@@ -1924,28 +1942,32 @@ impl TypeTable {
     }
 
     // The two below are read by `parse::test_parser` and by nothing in the
-    // compiler, which reaches a signature through `Type::func_params` and
-    // `Type::variadic` directly. They stay gated so that stays visible.
+    // compiler, which reaches a signature through `TypeTable::fn_type`
+    // directly. They stay gated so that stays visible.
 
     /// Get function parameters
     #[cfg(test)]
     pub fn params(&self, id: TypeId) -> Option<&Vec<TypeId>> {
-        self.get(id).params.as_ref()
+        self.fn_type(id).and_then(|f| f.params.as_ref())
     }
 
     #[cfg(test)]
     pub fn is_variadic(&self, id: TypeId) -> bool {
-        self.get(id).variadic
+        self.fn_type(id).is_some_and(|f| f.variadic)
     }
 
     /// Get struct/union record definition from the record arena.
     pub fn composite(&self, id: TypeId) -> Option<&RecordDef> {
-        self.get(id).record.map(|rid| &self.records[rid.0 as usize])
+        self.get(id)
+            .record()
+            .map(|rid| &self.records[rid.0 as usize])
     }
 
     /// Get enum definition from the enum arena.
     pub fn enum_def(&self, id: TypeId) -> Option<&EnumDef> {
-        self.get(id).enum_id.map(|eid| &self.enums[eid.0 as usize])
+        self.get(id)
+            .enum_id()
+            .map(|eid| &self.enums[eid.0 as usize])
     }
 
     /// Tag name of a struct, union, or enum, if any.
@@ -1957,15 +1979,15 @@ impl TypeTable {
 
     /// Tag name of a `Type` value (for parser code holding a `Type` directly).
     pub fn type_tag_name(&self, typ: &Type) -> Option<StringId> {
-        typ.record
+        typ.record()
             .and_then(|rid| self.records[rid.0 as usize].tag)
-            .or_else(|| typ.enum_id.and_then(|eid| self.enums[eid.0 as usize].tag))
+            .or_else(|| typ.enum_id().and_then(|eid| self.enums[eid.0 as usize].tag))
     }
 
     /// Mark a union `__attribute__((transparent_union))`.
     /// Single write in the record arena: every qualified view shares the same `RecordId`.
     pub fn set_transparent_union(&mut self, id: TypeId) {
-        if let Some(rid) = self.get(id).record {
+        if let Some(rid) = self.get(id).record() {
             self.records[rid.0 as usize].transparent = true;
         }
     }
@@ -2051,7 +2073,7 @@ impl TypeTable {
         let typ = self.get(id);
         let unsigned = self.spelled_unsigned(id);
         let pick = |s: IntType| if unsigned { s.to_unsigned() } else { s };
-        let int = match typ.kind {
+        let int = match typ.kind() {
             TypeKind::Char if unsigned => Some(IntType::UChar),
             TypeKind::Char if typ.modifiers.contains(TypeModifiers::SIGNED) => Some(IntType::SChar),
             TypeKind::Char => return Some("char"),
@@ -2109,8 +2131,8 @@ impl TypeTable {
     ) -> String {
         let typ = self.get(id);
 
-        match typ.kind {
-            TypeKind::Pointer if typ.modifiers.contains(TypeModifiers::MS_VA_LIST) => {
+        match &typ.data {
+            TypeData::Pointer { .. } if typ.modifiers.contains(TypeModifiers::MS_VA_LIST) => {
                 let mut name = String::from("__builtin_ms_va_list");
                 if !decl.is_empty() {
                     name.push(' ');
@@ -2119,7 +2141,7 @@ impl TypeTable {
                 name
             }
 
-            TypeKind::Pointer => {
+            TypeData::Pointer { to } => {
                 // Qualifiers on the pointer belong after the star -- the
                 // `const` in `char *const` qualifies the pointer, not the char.
                 let mut inner = String::from("*");
@@ -2138,15 +2160,12 @@ impl TypeTable {
                     }
                     inner.push_str(&decl);
                 }
-                match typ.base {
-                    Some(base) => self.format_declarator(base, inner, idents, style),
-                    None => inner,
-                }
+                self.format_declarator(*to, inner, idents, style)
             }
 
             // gcc's spelling, which names what the type is rather than how
             // it is laid out.
-            TypeKind::Vector => {
+            TypeData::Vector { of, lanes } => {
                 let mut name = String::new();
                 for word in qualifier_words(typ.modifiers) {
                     name.push_str(word);
@@ -2159,14 +2178,8 @@ impl TypeTable {
                 if let Some(advsimd) = self.advsimd_name(id) {
                     name.push_str(&advsimd);
                 } else {
-                    let elem = typ
-                        .base
-                        .map(|b| self.format_declarator(b, String::new(), idents, style));
-                    name.push_str(&format!(
-                        "__vector({}) {}",
-                        typ.extent.known().unwrap_or(ElemCount::ZERO),
-                        elem.unwrap_or_default()
-                    ));
+                    let elem = self.format_declarator(*of, String::new(), idents, style);
+                    name.push_str(&format!("__vector({lanes}) {elem}"));
                 }
                 if !decl.is_empty() {
                     let named = decl.starts_with(|c: char| c.is_alphabetic() || c == '_');
@@ -2178,7 +2191,7 @@ impl TypeTable {
                 name
             }
 
-            TypeKind::Complex => {
+            TypeData::Complex { of } => {
                 let mut result = String::new();
                 for word in qualifier_words(typ.modifiers) {
                     result.push_str(word);
@@ -2188,12 +2201,8 @@ impl TypeTable {
                     result.push_str(space);
                     result.push(' ');
                 }
-                if let Some(base) = typ.base {
-                    result.push_str(&self.format_declarator(base, String::new(), idents, style));
-                    result.push_str(" _Complex");
-                } else {
-                    result.push_str("_Complex");
-                }
+                result.push_str(&self.format_declarator(*of, String::new(), idents, style));
+                result.push_str(" _Complex");
                 if !decl.is_empty() {
                     let named = decl.starts_with(|c: char| c.is_alphabetic() || c == '_');
                     if named || decl.contains('*') {
@@ -2204,37 +2213,36 @@ impl TypeTable {
                 result
             }
 
-            TypeKind::Array => {
+            TypeData::Array { .. } => {
                 let mut extents = parenthesize_if_pointer(decl);
                 let mut cur = id;
                 let element = loop {
-                    let t = self.get(cur);
-                    if t.kind != TypeKind::Array {
-                        break Some(cur);
-                    }
-                    // Outermost extent first, as the declaration writes it.
-                    // gcc names a variable extent by its expression, which
-                    // the type does not hold; `[]` is what it would print
-                    // for none.
-                    match t.extent {
-                        ArrayExtent::Known(size) => extents.push_str(&format!("[{}]", size)),
-                        ArrayExtent::Variable | ArrayExtent::Unknown => extents.push_str("[]"),
-                    }
-                    match t.base {
-                        Some(base) => cur = base,
-                        None => break None,
+                    match self.get(cur).data {
+                        TypeData::Array { of, extent } => {
+                            // Outermost extent first, as the declaration writes it.
+                            // gcc names a variable extent by its expression, which
+                            // the type does not hold; `[]` is what it would print
+                            // for none.
+                            match extent {
+                                ArrayExtent::Known(size) => {
+                                    extents.push_str(&format!("[{}]", size))
+                                }
+                                ArrayExtent::Variable | ArrayExtent::Unknown => {
+                                    extents.push_str("[]")
+                                }
+                            }
+                            cur = of;
+                        }
+                        _ => break cur,
                     }
                 };
-                match element {
-                    Some(element) => self.format_declarator(element, extents, idents, style),
-                    None => extents,
-                }
+                self.format_declarator(element, extents, idents, style)
             }
 
-            TypeKind::Function => {
+            TypeData::Function(ft) => {
                 // gcc's spelling of a convention other than the default,
                 // inside the declarator: `long (__attribute__((ms_abi)) *)(long)`.
-                let decl = match typ.conv {
+                let decl = match ft.conv {
                     CallingConv::C => decl,
                     CallingConv::Win64 if decl.is_empty() => " __attribute__((ms_abi))".to_string(),
                     CallingConv::Win64 => format!("__attribute__((ms_abi)) {decl}"),
@@ -2242,13 +2250,13 @@ impl TypeTable {
                 // And `nocf_check`, which gcc spells only inside a declarator:
                 // `void (__attribute__((nocf_check)) *)(void)`, but the
                 // function type itself as `void(void)`.
-                let decl = if typ.nocf_check && !decl.is_empty() {
+                let decl = if ft.nocf_check && !decl.is_empty() {
                     format!("__attribute__((nocf_check)) {}", decl.trim_start())
                 } else {
                     decl
                 };
                 // `aarch64_vector_pcs` likewise.
-                let decl = if typ.vector_pcs && !decl.is_empty() {
+                let decl = if ft.vector_pcs && !decl.is_empty() {
                     format!("__attribute__((aarch64_vector_pcs)) {}", decl.trim_start())
                 } else {
                     decl
@@ -2258,12 +2266,12 @@ impl TypeTable {
                     sig.push(' ');
                 }
                 sig.push('(');
-                match &typ.params {
+                match &ft.params {
                     // 6.7.6.3p14 puts the line at "prototype or not", not at
                     // "zero parameters": `(void)` says there are none, an empty
                     // identifier list says nothing at all. They are distinct
                     // types, so a diagnostic must spell them apart.
-                    Some(params) if params.is_empty() && !typ.variadic => {
+                    Some(params) if params.is_empty() && !ft.variadic => {
                         sig.push_str("void");
                     }
                     Some(params) => {
@@ -2278,7 +2286,7 @@ impl TypeTable {
                                 style,
                             ));
                         }
-                        if typ.variadic {
+                        if ft.variadic {
                             if !params.is_empty() {
                                 sig.push_str(", ");
                             }
@@ -2290,13 +2298,11 @@ impl TypeTable {
                     None => {}
                 }
                 sig.push(')');
-                match typ.base {
-                    Some(ret) => self.format_declarator(ret, sig, idents, style),
-                    None => sig,
-                }
+                self.format_declarator(ft.ret, sig, idents, style)
             }
 
             _ => {
+                let kind = typ.kind();
                 let mut result = String::new();
                 for word in qualifier_words(typ.modifiers) {
                     result.push_str(word);
@@ -2317,19 +2323,17 @@ impl TypeTable {
                     // the source wrote. Plain `char` is an unsigned type on
                     // aarch64 Linux and is still `char` here.
                     result.push_str("unsigned ");
-                } else if typ.modifiers.contains(TypeModifiers::SIGNED)
-                    && typ.kind == TypeKind::Char
-                {
+                } else if typ.modifiers.contains(TypeModifiers::SIGNED) && kind == TypeKind::Char {
                     result.push_str("signed ");
                 }
 
-                match typ.kind {
+                match kind {
                     _ if gcc_int.is_some() => {}
                     TypeKind::Struct if self.sve_name(id).is_some() => {
                         result.push_str(self.sve_name(id).unwrap_or_default());
                     }
                     TypeKind::Struct | TypeKind::Union | TypeKind::Enum => {
-                        result.push_str(&typ.kind.to_string());
+                        result.push_str(&kind.to_string());
                         // The tag is what tells one struct from another, and an
                         // assignment diagnostic naming neither is unreadable.
                         if let (Some(tag), Some(idents)) = (self.tag_name(id), idents) {
@@ -2337,9 +2341,9 @@ impl TypeTable {
                             result.push_str(idents.get(tag));
                         }
                     }
-                    _ => match typ.float_class.keyword(typ.kind) {
+                    _ => match typ.float_class().keyword(kind) {
                         Some(keyword) => result.push_str(keyword),
-                        None => result.push_str(&typ.kind.to_string()),
+                        None => result.push_str(&kind.to_string()),
                     },
                 }
 
@@ -2365,7 +2369,7 @@ impl TypeTable {
     /// Check if type is an integer type (not complex)
     pub fn is_integer(&self, id: TypeId) -> bool {
         matches!(
-            self.get(id).kind,
+            self.kind(id),
             TypeKind::Bool
                 | TypeKind::Char
                 | TypeKind::Short
@@ -2380,7 +2384,7 @@ impl TypeTable {
     /// Check if type is a floating point type (not complex)
     pub fn is_float(&self, id: TypeId) -> bool {
         matches!(
-            self.get(id).kind,
+            self.kind(id),
             TypeKind::Float
                 | TypeKind::Double
                 | TypeKind::LongDouble
@@ -2400,10 +2404,10 @@ impl TypeTable {
             return Align::of_bytes(u64::from(explicit));
         }
         let cap = Align::of_bytes(u64::from(self.biggest_alignment()));
-        match typ.kind {
-            TypeKind::Vector => self.align(id).min(cap),
-            TypeKind::Array => typ.base.map_or(Align::ONE, |b| self.alignof_value(b)),
-            TypeKind::Struct | TypeKind::Union => {
+        match typ.data {
+            TypeData::Vector { .. } => self.align(id).min(cap),
+            TypeData::Array { of, .. } => self.alignof_value(of),
+            TypeData::Struct(_) | TypeData::Union(_) => {
                 let Some(comp) = self.composite(id) else {
                     return self.align(id);
                 };
@@ -2598,7 +2602,7 @@ impl TypeTable {
     /// vectors of `float` and of `_Float32` carry differently typed lanes.
     fn float_lane_key(&self, elem: TypeId) -> TypeId {
         let typ = self.get(elem);
-        self.floating(typ.kind, typ.float_class)
+        self.floating(typ.kind(), typ.float_class())
     }
 
     /// Make the memory carrier for vectors of `bytes` and `align`, once.
@@ -2677,11 +2681,10 @@ impl TypeTable {
     /// The element type and the number of elements of a vector type, or
     /// `None` for any other type.
     pub fn vector_lanes(&self, id: TypeId) -> Option<(TypeId, usize)> {
-        if !self.is_vector(id) {
-            return None;
+        match self.get(id).data {
+            TypeData::Vector { of, lanes } => Some((of, lanes.to_usize())),
+            _ => None,
         }
-        let typ = self.get(id);
-        Some((typ.base?, typ.extent.known()?.to_usize()))
     }
 
     /// The type of a comparison of two vectors of type `id`: as many lanes,
@@ -2764,7 +2767,7 @@ impl TypeTable {
     /// The name of the SVE builtin type `id` is, qualifiers aside; `None`
     /// for any other type. See [`Self::sve_type`].
     pub fn sve_name(&self, id: TypeId) -> Option<&'static str> {
-        let rid = self.get(id).record?;
+        let rid = self.get(id).record()?;
         self.sve_types
             .iter()
             .find(|&&(.., r)| r == rid)
@@ -2799,7 +2802,8 @@ impl TypeTable {
     /// walks by the Microsoft x64 convention?
     pub fn is_ms_va_list(&self, id: TypeId) -> bool {
         let typ = self.get(id);
-        typ.kind == TypeKind::Pointer && typ.modifiers.contains(TypeModifiers::MS_VA_LIST)
+        matches!(typ.data, TypeData::Pointer { .. })
+            && typ.modifiers.contains(TypeModifiers::MS_VA_LIST)
     }
 
     /// Check if type is a complex type (`_Complex` float or GNU `_Complex` int).
@@ -2830,9 +2834,9 @@ impl TypeTable {
     fn canonical_arithmetic_base(&self, id: TypeId) -> Option<TypeId> {
         let unsigned = self.is_unsigned(id);
         let typ = self.get(id);
-        Some(match typ.kind {
+        Some(match typ.kind() {
             TypeKind::Float | TypeKind::Double | TypeKind::LongDouble => {
-                self.floating(typ.kind, typ.float_class)
+                self.floating(typ.kind(), typ.float_class())
             }
             TypeKind::Float16 => self.float16_id,
             TypeKind::Float128 => self.float128_id,
@@ -2900,13 +2904,13 @@ impl TypeTable {
     /// A complex type answers for its base, which is the format each of its
     /// two halves has.
     pub fn fp_format(&self, id: TypeId) -> Option<FpFormat> {
-        Some(match self.get(id).kind {
-            TypeKind::Float16 => FpFormat::Binary16,
-            TypeKind::Float => FpFormat::Binary32,
-            TypeKind::Double => FpFormat::Binary64,
-            TypeKind::Float128 => FpFormat::Binary128,
-            TypeKind::LongDouble => self.target.data_model().longdouble_format,
-            TypeKind::Complex => return self.base_type(id).and_then(|b| self.fp_format(b)),
+        Some(match self.get(id).data {
+            TypeData::Float16 => FpFormat::Binary16,
+            TypeData::Float(_) => FpFormat::Binary32,
+            TypeData::Double(_) => FpFormat::Binary64,
+            TypeData::Float128 => FpFormat::Binary128,
+            TypeData::LongDouble(_) => self.target.data_model().longdouble_format,
+            TypeData::Complex { of } => return self.fp_format(of),
             _ => return None,
         })
     }
@@ -3305,7 +3309,7 @@ impl TypeTable {
 
     /// Check if type is a scalar type (arithmetic or pointer)
     pub fn is_scalar(&self, id: TypeId) -> bool {
-        self.is_arithmetic(id) || self.get(id).kind == TypeKind::Pointer
+        self.is_arithmetic(id) || self.kind(id) == TypeKind::Pointer
     }
 
     /// Does this type, or anything inside it, carry `volatile`?
@@ -3417,7 +3421,7 @@ impl TypeTable {
                 return id;
             }
             let mut array = self.get(id).clone();
-            array.base = Some(qualified_elem);
+            array.set_base(qualified_elem);
             return self.intern(array);
         }
         if self.modifiers(id).contains(add) {
@@ -3461,7 +3465,7 @@ impl TypeTable {
                 return id;
             }
             let mut array = self.get(id).clone();
-            array.base = Some(reversed);
+            array.set_base(reversed);
             return self.intern(array);
         }
         if !self.is_arithmetic(id) || self.reverses_storage(id) {
@@ -3485,7 +3489,7 @@ impl TypeTable {
                 return id;
             }
             let mut array = self.get(id).clone();
-            array.base = Some(native);
+            array.set_base(native);
             return self.intern(array);
         }
         if !self.reverses_storage(id) {
@@ -3520,7 +3524,7 @@ impl TypeTable {
     ///   collapse two of them into one.
     pub fn is_unsigned(&self, id: TypeId) -> bool {
         let typ = self.get(id);
-        match typ.kind {
+        match typ.kind() {
             TypeKind::Bool => true,
             TypeKind::Enum => self.enum_def(id).is_some_and(|e| e.unsigned),
             TypeKind::Char
@@ -3550,7 +3554,7 @@ impl TypeTable {
         // An enum's `UNSIGNED` records the signedness of its integer type;
         // nothing spelled it, and `unsigned enum E` is not a type.
         let typ = self.get(id);
-        typ.kind != TypeKind::Enum && typ.modifiers.contains(TypeModifiers::UNSIGNED)
+        !matches!(typ.data, TypeData::Enum(_)) && typ.modifiers.contains(TypeModifiers::UNSIGNED)
     }
 
     /// The common type of two operands under the usual arithmetic conversions
@@ -3616,7 +3620,7 @@ impl TypeTable {
             let class = [left, right]
                 .into_iter()
                 .filter(|&t| self.kind(t) == kind)
-                .map(|t| self.get(t).float_class)
+                .map(|t| self.get(t).float_class())
                 .max_by_key(|c| c.preference())
                 .unwrap_or_default();
             let real = match kind {
@@ -3757,9 +3761,8 @@ impl TypeTable {
     pub fn default_argument_promote(&self, id: TypeId) -> TypeId {
         // `_Float32` is not `float` and goes as itself (C23 6.5.2.2p6).
         // `TypeKind::Complex` falls through to `integer_promote`, which returns it unchanged.
-        match self.kind(id) {
-            TypeKind::Float if self.get(id).float_class == FloatClass::Standard => self.double_id,
-            TypeKind::Float16 => self.double_id,
+        match self.get(id).data {
+            TypeData::Float(FloatClass::Standard) | TypeData::Float16 => self.double_id,
             _ => self.integer_promote(id),
         }
     }
@@ -3774,7 +3777,7 @@ impl TypeTable {
     /// steps by one byte.
     pub fn checked_value_bits(&self, id: TypeId) -> Option<Bits> {
         let typ = self.get(id);
-        match typ.kind {
+        match typ.kind() {
             // An aggregate's width is its object size, when that is small
             // enough to be one. An enumeration is as wide as the integer type
             // it was found to be compatible with (C17 6.7.2.2p4), which its
@@ -3808,38 +3811,34 @@ impl TypeTable {
     /// The width in bits of a type that is neither an aggregate nor a
     /// function.
     fn scalar_bits(&self, typ: &Type) -> u32 {
-        match typ.kind {
+        match typ.data {
             // GCC extension: sizeof(void) = 1 for pointer arithmetic on void*.
             // Standard C leaves sizeof(void) undefined, but GCC and most code
             // assumes void* arithmetic works like char* (1 byte per unit).
-            TypeKind::Void => 8,
-            TypeKind::Bool => 8,
-            TypeKind::Char => 8,
-            TypeKind::Short => 16,
-            TypeKind::Int => 32,
-            TypeKind::Long => self.target.long_width,
-            TypeKind::LongLong => 64,
-            TypeKind::Int128 => 128,
-            TypeKind::Float => 32,
-            TypeKind::Double => 64,
-            TypeKind::LongDouble => self.longdouble_size_bits(),
-            TypeKind::Float16 => 16,
-            TypeKind::Float128 => 128,
-            TypeKind::Complex => {
-                let base = typ
-                    .base
-                    .expect("internal compiler error: Complex type missing base");
-                self.scalar_bits(self.get(base)) * 2
-            }
-            TypeKind::Pointer => self.target.pointer_width,
-            TypeKind::VaList => self.va_list_size_bits(),
-            TypeKind::Array
-            | TypeKind::Vector
-            | TypeKind::Struct
-            | TypeKind::Union
-            | TypeKind::Enum
-            | TypeKind::Function => {
-                panic!("internal compiler error: a {:?} is not a scalar", typ.kind)
+            TypeData::Void | TypeData::Bool | TypeData::Char => 8,
+            TypeData::Short => 16,
+            TypeData::Int => 32,
+            TypeData::Long => self.target.long_width,
+            TypeData::LongLong => 64,
+            TypeData::Int128 => 128,
+            TypeData::Float(_) => 32,
+            TypeData::Double(_) => 64,
+            TypeData::LongDouble(_) => self.longdouble_size_bits(),
+            TypeData::Float16 => 16,
+            TypeData::Float128 => 128,
+            TypeData::Complex { of } => self.scalar_bits(self.get(of)) * 2,
+            TypeData::Pointer { .. } => self.target.pointer_width,
+            TypeData::VaList => self.va_list_size_bits(),
+            TypeData::Array { .. }
+            | TypeData::Vector { .. }
+            | TypeData::Struct(_)
+            | TypeData::Union(_)
+            | TypeData::Enum(_)
+            | TypeData::Function(_) => {
+                panic!(
+                    "internal compiler error: a {:?} is not a scalar",
+                    typ.kind()
+                )
             }
         }
     }
@@ -3901,22 +3900,23 @@ impl TypeTable {
     /// [`Self::max_object_bytes`] before it is made.
     pub fn byte_size(&self, id: TypeId) -> ByteSize {
         let typ = self.get(id);
-        match typ.kind {
-            TypeKind::Struct | TypeKind::Union => {
-                self.composite(id).map_or(ByteSize::ZERO, |c| c.size)
-            }
-            TypeKind::Enum => self.enum_def(id).map_or(ByteSize::new(4), |e| e.size),
+        match typ.data {
+            TypeData::Struct(rid) | TypeData::Union(rid) => self.records[rid.0 as usize].size,
+            TypeData::Enum(eid) => self.enums[eid.0 as usize].size,
             // GCC extension: a function type is 1 byte, as `void` is, so
             // `sizeof(f)` is 1 and a pointer to a function steps by one byte
             // -- `fp + 1`, `fp++`, and `fp - fq` dividing by this size. It is
             // an object size only: a function has no value width, and
             // `value_bits` still answers 0 for it.
-            TypeKind::Function => ByteSize::new(1),
-            TypeKind::Array | TypeKind::Vector => {
-                let elem = typ.base.map_or(ByteSize::ZERO, |b| self.byte_size(b));
+            TypeData::Function(_) => ByteSize::new(1),
+            TypeData::Array { of, extent } => {
                 // A variable or unknown extent has no size the type knows.
-                array_bytes(elem, typ.extent.known().unwrap_or(ElemCount::ZERO))
+                array_bytes(
+                    self.byte_size(of),
+                    extent.known().unwrap_or(ElemCount::ZERO),
+                )
             }
+            TypeData::Vector { of, lanes } => array_bytes(self.byte_size(of), lanes),
             _ => ByteSize::new(u64::from(Bits::new(self.scalar_bits(typ)).bytes_exact())),
         }
     }
@@ -3961,27 +3961,27 @@ impl TypeTable {
     /// larger one.
     pub fn natural_align(&self, id: TypeId) -> Align {
         let typ = self.get(id);
-        let bytes = match typ.kind {
-            TypeKind::Void => 1,
-            TypeKind::Bool | TypeKind::Char => 1,
-            TypeKind::Short => 2,
-            TypeKind::Int | TypeKind::Float => 4,
-            TypeKind::Long => u64::from(self.target.long_width / 8),
-            TypeKind::LongLong | TypeKind::Double => 8,
-            TypeKind::Pointer => u64::from(self.target.pointer_width / 8),
-            TypeKind::Int128 => 16,
-            TypeKind::LongDouble => return self.longdouble_alignment(),
-            TypeKind::Float16 => 2,
-            TypeKind::Float128 => 16,
-            TypeKind::Struct | TypeKind::Union => {
-                return self.composite(id).map_or(Align::ONE, |c| c.align)
+        let bytes = match typ.data {
+            TypeData::Void | TypeData::Bool | TypeData::Char => 1,
+            TypeData::Short => 2,
+            TypeData::Int | TypeData::Float(_) => 4,
+            TypeData::Long => u64::from(self.target.long_width / 8),
+            TypeData::LongLong | TypeData::Double(_) => 8,
+            TypeData::Pointer { .. } => u64::from(self.target.pointer_width / 8),
+            TypeData::Int128 | TypeData::Float128 => 16,
+            TypeData::LongDouble(_) => return self.longdouble_alignment(),
+            TypeData::Float16 => 2,
+            TypeData::Struct(rid) | TypeData::Union(rid) => {
+                return self.records[rid.0 as usize].align
             }
-            TypeKind::Enum => return self.enum_def(id).map_or(Align::of_bytes(4), |e| e.align),
-            TypeKind::Array => return typ.base.map_or(Align::ONE, |b| self.align(b)),
-            TypeKind::Complex => return typ.base.map_or(Align::ONE, |b| self.natural_align(b)),
-            TypeKind::Vector => return Align::of_bytes(u64::from(self.natural_vector_align(id))),
-            TypeKind::Function => 1,
-            TypeKind::VaList => return self.va_list_alignment(),
+            TypeData::Enum(eid) => return self.enums[eid.0 as usize].align,
+            TypeData::Array { of, .. } => return self.align(of),
+            TypeData::Complex { of } => return self.natural_align(of),
+            TypeData::Vector { .. } => {
+                return Align::of_bytes(u64::from(self.natural_vector_align(id)))
+            }
+            TypeData::Function(_) => 1,
+            TypeData::VaList => return self.va_list_alignment(),
         };
         Align::of_bytes(bytes)
     }
@@ -4003,8 +4003,8 @@ impl TypeTable {
     /// `_Float32x`, ... A class `kind` has no member of falls back to the
     /// standard type of that kind.
     pub fn floating(&self, kind: TypeKind, class: FloatClass) -> TypeId {
-        let key = TypeKey::Basic(kind, 0, class);
-        let standard = TypeKey::Basic(kind, 0, FloatClass::Standard);
+        let key = TypeKey(TypeData::from_basic(kind, class), 0);
+        let standard = TypeKey(TypeData::from_basic(kind, FloatClass::Standard), 0);
         self.lookup
             .get(&key)
             .or_else(|| self.lookup.get(&standard))
@@ -4221,7 +4221,7 @@ impl TypeTable {
         // 6.7.6.3p15 takes each parameter as having the unqualified version of
         // its declared type, so `void f(const int)` and `void f(int)` are one
         // type.
-        let base_ok = match (self.get(id1).base, self.get(id2).base) {
+        let base_ok = match (self.base_type(id1), self.base_type(id2)) {
             (Some(a), Some(b)) => self.compatible(a, b, TopLevelQualifiers::Significant, enums),
             (None, None) => true,
             _ => false,
@@ -4229,7 +4229,10 @@ impl TypeTable {
         if !base_ok {
             return false;
         }
-        match (&self.get(id1).params, &self.get(id2).params) {
+        match (
+            self.fn_type(id1).and_then(|f| f.params.as_ref()),
+            self.fn_type(id2).and_then(|f| f.params.as_ref()),
+        ) {
             (Some(a), Some(b)) => a
                 .iter()
                 .zip(b.iter())
@@ -4249,9 +4252,11 @@ impl TypeTable {
     /// while `int (char)` and `int (float)` -- whose arguments a call without
     /// a prototype passes as `int` and `double` -- do not.
     fn prototype_matches_unprototyped(&self, proto: TypeId, enums: EnumMatch) -> bool {
-        let typ = self.get(proto);
-        !typ.variadic
-            && typ.params.iter().flatten().all(|&p| {
+        let Some(ft) = self.fn_type(proto) else {
+            return false;
+        };
+        !ft.variadic
+            && ft.params.iter().flatten().all(|&p| {
                 let promoted = self.default_argument_promote(p);
                 self.compatible(p, promoted, TopLevelQualifiers::Ignored, enums)
             })
@@ -4353,17 +4358,14 @@ impl TypeTable {
         }
         let mut composite = self.get(a).clone();
         let other = self.get(b).clone();
-        match composite.kind {
-            TypeKind::Pointer | TypeKind::Array | TypeKind::Function => {}
-            _ => return a,
-        }
-        if let (Some(x), Some(y)) = (composite.base, other.base) {
-            composite.base = Some(self.composite_type(x, y));
-        }
-        match composite.kind {
+        match (&mut composite.data, &other.data) {
+            (TypeData::Pointer { to: x }, TypeData::Pointer { to: y }) => {
+                *x = self.composite_type(*x, *y);
+            }
             // A known size wins, then a variable one (6.2.7p3).
-            TypeKind::Array => {
-                composite.extent = match (composite.extent, other.extent) {
+            (TypeData::Array { of: x, extent: ex }, TypeData::Array { of: y, extent: ey }) => {
+                *x = self.composite_type(*x, *y);
+                *ex = match (*ex, *ey) {
                     (known @ ArrayExtent::Known(_), _) => known,
                     (_, known @ ArrayExtent::Known(_)) => known,
                     (ArrayExtent::Variable, _) | (_, ArrayExtent::Variable) => {
@@ -4372,23 +4374,26 @@ impl TypeTable {
                     (ArrayExtent::Unknown, ArrayExtent::Unknown) => ArrayExtent::Unknown,
                 };
             }
-            TypeKind::Function => match (&composite.params, &other.params) {
-                (None, Some(_)) => {
-                    composite.params = other.params.clone();
-                    composite.variadic = other.variadic;
+            (TypeData::Function(fx), TypeData::Function(fy)) => {
+                fx.ret = self.composite_type(fx.ret, fy.ret);
+                match (&fx.params, &fy.params) {
+                    (None, Some(_)) => {
+                        fx.params = fy.params.clone();
+                        fx.variadic = fy.variadic;
+                    }
+                    (Some(x), Some(y)) if x.len() == y.len() => {
+                        let (x, y) = (x.clone(), y.clone());
+                        fx.params = Some(
+                            x.iter()
+                                .zip(&y)
+                                .map(|(&p, &q)| self.composite_type(p, q))
+                                .collect(),
+                        );
+                    }
+                    _ => {}
                 }
-                (Some(x), Some(y)) if x.len() == y.len() => {
-                    let (x, y) = (x.clone(), y.clone());
-                    composite.params = Some(
-                        x.iter()
-                            .zip(&y)
-                            .map(|(&p, &q)| self.composite_type(p, q))
-                            .collect(),
-                    );
-                }
-                _ => {}
-            },
-            _ => {}
+            }
+            _ => return a,
         }
         self.intern(composite)
     }
@@ -4465,7 +4470,7 @@ impl TypeTable {
             return id;
         }
         let mut array = self.get(id).clone();
-        array.base = Some(bare);
+        array.set_base(bare);
         self.intern(array)
     }
 

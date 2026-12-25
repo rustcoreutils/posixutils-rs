@@ -307,12 +307,7 @@ impl Parser<'_> {
         // Apply pointer modifiers to base type first
         // Note: Forward iteration is correct - qualifiers after each * apply to that pointer level
         for modifiers in pointer_modifiers.into_iter() {
-            let ptr_type = Type {
-                kind: TypeKind::Pointer,
-                modifiers,
-                base: Some(result_type_id),
-                ..Default::default()
-            };
+            let ptr_type = Type::pointer_with_modifiers(result_type_id, modifiers);
             result_type_id = self.types.intern(ptr_type);
         }
 
@@ -610,53 +605,34 @@ impl Parser<'_> {
     /// Result should be Pointer(Array(3, int))
     fn substitute_base_type(&mut self, decl_type_id: TypeId, actual_base_id: TypeId) -> TypeId {
         let decl_type = self.types.get(decl_type_id);
-        match decl_type.kind {
-            TypeKind::Void => actual_base_id,
-            TypeKind::Pointer => {
-                let inner_base_id = decl_type.base.unwrap();
+        match &decl_type.data {
+            crate::types::TypeData::Void => actual_base_id,
+            crate::types::TypeData::Pointer { to } => {
+                let inner_base_id = *to;
                 let decl_modifiers = decl_type.modifiers;
                 let new_base_id = self.substitute_base_type(inner_base_id, actual_base_id);
-                let ptr_type = Type {
-                    kind: TypeKind::Pointer,
-                    modifiers: decl_modifiers,
-                    base: Some(new_base_id),
-                    ..Default::default()
-                };
-                self.types.intern(ptr_type)
+                self.types
+                    .intern(Type::pointer_with_modifiers(new_base_id, decl_modifiers))
             }
-            TypeKind::Array => {
-                let inner_base_id = decl_type.base.unwrap();
+            crate::types::TypeData::Array { of, extent } => {
+                let inner_base_id = *of;
                 let decl_modifiers = decl_type.modifiers;
-                let decl_extent = decl_type.extent;
+                let decl_extent = *extent;
                 let new_base_id = self.substitute_base_type(inner_base_id, actual_base_id);
-                let arr_type = Type {
-                    kind: TypeKind::Array,
-                    modifiers: decl_modifiers,
-                    base: Some(new_base_id),
-                    extent: decl_extent,
-                    ..Default::default()
-                };
-                self.types.intern(arr_type)
+                self.types.intern(Type::array_with_modifiers(
+                    new_base_id,
+                    decl_extent,
+                    decl_modifiers,
+                ))
             }
-            TypeKind::Function => {
+            crate::types::TypeData::Function(ft) => {
                 // For function declarators like int (*get_op(int))(int, int)
                 // The inner declarator is Function(Pointer(Void), [int])
                 // We need to substitute Void with the actual return type
-                let inner_base_id = decl_type.base.unwrap(); // return type (placeholder)
-                let mut func_type = Type {
-                    kind: TypeKind::Function,
-                    params: decl_type.params.clone(),
-                    variadic: decl_type.variadic,
-                    noreturn: decl_type.noreturn,
-                    returns_twice: decl_type.returns_twice,
-                    nothrow: decl_type.nothrow,
-                    conv: decl_type.conv,
-                    nocf_check: decl_type.nocf_check,
-                    vector_pcs: decl_type.vector_pcs,
-                    ..Default::default()
-                };
-                func_type.base = Some(self.substitute_base_type(inner_base_id, actual_base_id));
-                self.types.intern(func_type)
+                let inner_base_id = ft.ret; // return type (placeholder)
+                let mut fn_type = (**ft).clone();
+                fn_type.ret = self.substitute_base_type(inner_base_id, actual_base_id);
+                self.types.intern(Type::from_fn(fn_type))
             }
             _ => decl_type_id, // Other types don't need substitution
         }
@@ -895,27 +871,20 @@ impl Parser<'_> {
             // -- but a vector parameter is passed by value, and is no array.
             // - Array T[] becomes pointer to T
             // - Function type becomes pointer to function type
-            let typ = self.types.get(typ_id);
-            if typ.kind == TypeKind::Array && !self.types.is_vector(typ_id) {
-                // Convert array to pointer to element type, keeping any
-                // qualifiers written inside the outermost `[]` (C17 6.7.6.3p7).
-                let element_type = typ.base.unwrap_or(self.types.void_id);
-                let ptr_type = Type {
-                    kind: TypeKind::Pointer,
-                    modifiers: param_array_quals,
-                    base: Some(element_type),
-                    ..Default::default()
-                };
-                typ_id = self.types.intern(ptr_type);
-            } else if typ.kind == TypeKind::Function {
-                // Convert function type to pointer to function type
-                // e.g., `int fn(int)` becomes `int (*)(int)`
-                let ptr_type = Type {
-                    kind: TypeKind::Pointer,
-                    base: Some(typ_id),
-                    ..Default::default()
-                };
-                typ_id = self.types.intern(ptr_type);
+            match self.types.get(typ_id).data {
+                crate::types::TypeData::Array { of, .. } => {
+                    // Convert array to pointer to element type, keeping any
+                    // qualifiers written inside the outermost `[]` (C17 6.7.6.3p7).
+                    typ_id = self
+                        .types
+                        .intern(Type::pointer_with_modifiers(of, param_array_quals));
+                }
+                crate::types::TypeData::Function(_) => {
+                    // Convert function type to pointer to function type
+                    // e.g., `int fn(int)` becomes `int (*)(int)`
+                    typ_id = self.types.intern(Type::pointer(typ_id));
+                }
+                _ => {}
             }
 
             // A by-value parameter that runs out of registers gets a
@@ -1063,7 +1032,7 @@ impl Parser<'_> {
     ) -> (Vec<Expr>, Vec<Expr>) {
         let mut target = adjusted_typ;
         while self.types.kind(target) == TypeKind::Pointer {
-            let Some(next) = self.types.get(target).base else {
+            let Some(next) = self.types.base_type(target) else {
                 break;
             };
             target = next;

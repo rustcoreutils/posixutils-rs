@@ -5470,8 +5470,8 @@ mod tests {
                     conversion_raises_fp(t, from, to),
                     raises,
                     "{:?} -> {:?}",
-                    t.get(from).kind,
-                    t.get(to).kind
+                    t.kind(from),
+                    t.kind(to)
                 );
             }
         }

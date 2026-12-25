@@ -1394,7 +1394,7 @@ impl<'a> Parser<'a> {
                     Resolved::Id(rid) => {
                         let named = self.types.get(rid);
                         let quals = added & Type::QUALIFIERS;
-                        if named.kind == TypeKind::Array && !quals.is_empty() {
+                        if named.kind() == TypeKind::Array && !quals.is_empty() {
                             // C17 6.7.3p10: a qualifier on an array typedef
                             // qualifies its elements, as `const int a[3]`
                             // does -- on the array itself it was ignored, so
@@ -1445,25 +1445,15 @@ impl<'a> Parser<'a> {
                     } else {
                         modifiers & TypeModifiers::UNSIGNED
                     };
-                    let elem = self.types.intern(Type {
-                        float_class,
-                        ..Type::with_modifiers(kind, base_mods)
-                    });
+                    let elem = self
+                        .types
+                        .intern(Type::floating(kind, float_class, base_mods));
                     (
-                        Type {
-                            modifiers: modifiers.difference(SIZE_SIGN),
-                            ..Type::complex(elem)
-                        },
+                        Type::complex_with_modifiers(elem, modifiers.difference(SIZE_SIGN)),
                         None,
                     )
                 } else {
-                    (
-                        Type {
-                            float_class,
-                            ..Type::with_modifiers(kind, modifiers)
-                        },
-                        None,
-                    )
+                    (Type::floating(kind, float_class, modifiers), None)
                 }
             }
         };
@@ -1486,7 +1476,7 @@ impl<'a> Parser<'a> {
         // the specifier arm and a wrapper around the loop each asked before,
         // and `_Atomic(int[3]) v;` drew the error twice.
         if let Some(at) = atomic_pos {
-            let what = match ty.kind {
+            let what = match ty.kind() {
                 TypeKind::Array => Some("an array"),
                 TypeKind::Function => Some("a function"),
                 _ => None,
@@ -1938,25 +1928,33 @@ impl Parser<'_> {
         // is how `extern int a[]; int a[3];` completes a declaration.
         // A genuine GNU zero-length array (`Known(0)`) is a known size and is
         // NOT compatible with `int a[5]`.
-        if o.kind == TypeKind::Array && n.kind == TypeKind::Array {
+        if let (
+            crate::types::TypeData::Array {
+                of: a,
+                extent: o_ext,
+            },
+            crate::types::TypeData::Array {
+                of: b,
+                extent: n_ext,
+            },
+        ) = (&o.data, &n.data)
+        {
             let size_unknown =
                 |extent| matches!(extent, ArrayExtent::Unknown | ArrayExtent::Variable);
-            if size_unknown(o.extent) || size_unknown(n.extent) {
-                return match (o.base, n.base) {
-                    (Some(a), Some(b)) => self.types.types_compatible(a, b),
-                    _ => false,
-                };
+            if size_unknown(*o_ext) || size_unknown(*n_ext) {
+                return self.types.types_compatible(*a, *b);
             }
         }
 
-        if form != Redeclared::IdentifierListDefinition
-            || o.kind != TypeKind::Function
-            || o.params.is_none()
-        {
+        if form != Redeclared::IdentifierListDefinition {
             return false;
         }
-        match (o.base, n.base) {
-            (Some(a), Some(b)) => self.types.types_compatible(a, b),
+        match (&o.data, &n.data) {
+            (crate::types::TypeData::Function(of), crate::types::TypeData::Function(nf))
+                if of.params.is_some() =>
+            {
+                self.types.types_compatible(of.ret, nf.ret)
+            }
             _ => false,
         }
     }
@@ -2144,12 +2142,12 @@ impl Parser<'_> {
             warned = true;
         }
         let untagged = matches!(
-            base_type.kind,
+            base_type.kind(),
             TypeKind::Struct | TypeKind::Union | TypeKind::Enum
         ) && self.types.type_tag_name(base_type).is_none();
         if untagged {
             // An enumeration still declares its constants.
-            if !warned && base_type.kind != TypeKind::Enum {
+            if !warned && base_type.kind() != TypeKind::Enum {
                 diag::pedwarn_default(
                     pos,
                     &gettext("unnamed struct/union that defines no instances"),

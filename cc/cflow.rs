@@ -756,9 +756,8 @@ fn process_file(
                 if sym.is_typedef() {
                     continue;
                 }
-                let typ = types.get(d.typ);
                 // Functions declared (not defined) are not data.
-                if typ.kind == TypeKind::Function {
+                if types.kind(d.typ) == TypeKind::Function {
                     continue;
                 }
                 let name = strings.get(sym.name).to_string();

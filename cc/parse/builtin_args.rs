@@ -94,7 +94,11 @@ impl Parser<'_> {
         if !self.check_call(Some(func_type), Some(name), &args, call_pos) {
             return None;
         }
-        let params = self.types.get(func_type).params.clone().unwrap_or_default();
+        let params = self
+            .types
+            .fn_type(func_type)
+            .and_then(|f| f.params.clone())
+            .unwrap_or_default();
         let mut args = args.into_iter();
         let mut converted: Vec<Expr> = params
             .iter()

@@ -229,16 +229,16 @@ impl Parser<'_> {
         typ: TypeId,
         last_param: Option<StringId>,
     ) -> ParseResult<Stmt> {
-        let func = self.types.get(typ);
-        let is_variadic = func.variadic;
+        let func = self.types.fn_type(typ);
+        let is_variadic = func.is_some_and(|f| f.variadic);
         let outer = std::mem::replace(
             &mut self.enclosing_function,
             EnclosingFunction {
                 variadic: is_variadic,
                 forwarding: is_variadic && attrs.always_inline,
                 last_param,
-                conv: func.conv,
-                return_type: func.base,
+                conv: func.map_or(crate::abi::CallingConv::C, |f| f.conv),
+                return_type: func.map(|f| f.ret),
                 name: Some(name),
             },
         );
@@ -352,7 +352,7 @@ impl Parser<'_> {
             // A typedef function definition has no parameter list (already
             // diagnosed in `bind.rs`); preserve the typedef's prototype bit.
             None => {
-                let style = if self.types.get(typ).params.is_some() {
+                let style = if self.types.fn_type(typ).is_some_and(|f| f.params.is_some()) {
                     ParamStyle::Prototype
                 } else {
                     ParamStyle::IdentifierList
@@ -361,8 +361,10 @@ impl Parser<'_> {
             }
         };
         self.record_param_positions(name, &params);
-        let func = self.types.get(typ);
-        let return_type = func.base.expect("a function type has a return type");
+        let return_type = self
+            .types
+            .base_type(typ)
+            .expect("a function type has a return type");
         // C17 6.9.1p3: a definition returns `void` or a complete object
         // type, since its `return` makes one.
         if self.types.kind(return_type) != TypeKind::Void
@@ -375,7 +377,7 @@ impl Parser<'_> {
         let prior_proto = if param_style == ParamStyle::IdentifierList {
             self.symbols
                 .lookup(name, crate::symbol::Namespace::Ordinary)
-                .and_then(|prior| self.types.get(prior.typ).params.clone())
+                .and_then(|prior| self.types.fn_type(prior.typ).and_then(|f| f.params.clone()))
         } else {
             None
         };
@@ -504,7 +506,10 @@ impl Parser<'_> {
             // a later `int f(void) {..}` static too (C17 6.2.2p5, p4).
             is_static: linkage == Linkage::Internal,
             storage_class: specs.storage_class,
-            calling_conv: self.types.get(typ).conv,
+            calling_conv: self
+                .types
+                .fn_type(typ)
+                .map_or(crate::abi::CallingConv::C, |f| f.conv),
             attrs,
         })
     }
@@ -627,21 +632,16 @@ impl Parser<'_> {
                 decl_typ = self.apply_pending_type_attrs(decl_typ);
                 // C99 6.7.5.3: array/function params adjusted to pointers;
                 // a vector is passed by value.
-                let adjusted = self.types.get(decl_typ);
-                if adjusted.kind == TypeKind::Array && !self.types.is_vector(decl_typ) {
-                    let elem = adjusted.base.unwrap_or(self.types.void_id);
-                    decl_typ = self.types.intern(Type {
-                        kind: TypeKind::Pointer,
-                        modifiers: param_array_quals,
-                        base: Some(elem),
-                        ..Default::default()
-                    });
-                } else if adjusted.kind == TypeKind::Function {
-                    decl_typ = self.types.intern(Type {
-                        kind: TypeKind::Pointer,
-                        base: Some(decl_typ),
-                        ..Default::default()
-                    });
+                match self.types.get(decl_typ).data {
+                    crate::types::TypeData::Array { of, .. } => {
+                        decl_typ = self
+                            .types
+                            .intern(Type::pointer_with_modifiers(of, param_array_quals));
+                    }
+                    crate::types::TypeData::Function(_) => {
+                        decl_typ = self.types.intern(Type::pointer(decl_typ));
+                    }
+                    _ => {}
                 }
                 let (vm_dims, discarded_dims) = self.split_param_vm_dims(decl_typ, &vla);
                 // The identifier list gave this name an implicit `int`; its
@@ -723,10 +723,13 @@ impl Parser<'_> {
         }
 
         let mut func = self.types.get(typ).clone();
-        if !declared || func.params.is_none() {
+        let Some(ft) = func.fn_type_mut() else {
+            return Ok(typ);
+        };
+        if !declared || ft.params.is_none() {
             return Ok(typ);
         }
-        func.params = Some(params.iter().map(|p| p.typ).collect());
+        ft.params = Some(params.iter().map(|p| p.typ).collect());
         Ok(self.types.intern(func))
     }
 }

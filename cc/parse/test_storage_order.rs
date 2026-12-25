@@ -231,9 +231,8 @@ fn test_an_object_of_an_existing_tag_ignores_the_order() {
         .expect("typedef declared");
     assert_eq!(types.base_type(p), Some(tag));
     let param = types
-        .get(ordinary("f"))
-        .params
-        .as_ref()
+        .fn_type(ordinary("f"))
+        .and_then(|f| f.params.as_ref())
         .expect("prototyped")[0];
     assert_eq!(param, tag);
 }

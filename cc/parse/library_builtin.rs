@@ -878,10 +878,10 @@ impl Parser<'_> {
     /// level, so a `restrict` is no obstacle), and a `...` exactly where the
     /// library has one.
     pub(super) fn library_prototype_matches(&self, lb: &LibraryBuiltin, typ: TypeId) -> bool {
-        let decl = self.types.get(typ);
-        let ret_ok = decl
-            .base
-            .is_some_and(|base| lb.ret.accepts(base, self.types));
+        let Some(decl) = self.types.fn_type(typ) else {
+            return false;
+        };
+        let ret_ok = lb.ret.accepts(decl.ret, self.types);
         let params_ok = match &decl.params {
             None => true,
             Some(params) => {

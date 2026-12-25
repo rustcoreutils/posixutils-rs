@@ -349,11 +349,10 @@ impl SysVAmd64Abi {
         let kind = types.kind(ty);
 
         if kind == TypeKind::Array {
-            let typ = types.get(ty);
-            let Some(elem_ty) = typ.base else {
+            let Some(elem_ty) = types.base_type(ty) else {
                 return true;
             };
-            let Some(len) = typ.extent.known() else {
+            let Some(len) = types.array_extent(ty).known() else {
                 // Flexible array member contributes no bytes when passed by value.
                 return true;
             };

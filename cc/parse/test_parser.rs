@@ -1958,8 +1958,7 @@ fn test_array_decl() {
     assert_eq!(types.kind(decl.declarators[0].typ), TypeKind::Array);
     assert_eq!(
         types
-            .get(decl.declarators[0].typ)
-            .extent
+            .array_extent(decl.declarators[0].typ)
             .known()
             .map(|n| n.get()),
         Some(10)
@@ -4578,7 +4577,7 @@ fn test_incomplete_array_string_literal_size() {
         let typ = decl.declarators[0].typ;
         assert_eq!(types.kind(typ), TypeKind::Array);
         assert_eq!(
-            types.get(typ).extent.known().map(|n| n.get()),
+            types.array_extent(typ).known().map(|n| n.get()),
             Some(4),
             "Array size should be 4 (3 chars + null terminator)"
         );
@@ -4596,7 +4595,7 @@ fn test_incomplete_array_empty_string() {
         let typ = decl.declarators[0].typ;
         assert_eq!(types.kind(typ), TypeKind::Array);
         assert_eq!(
-            types.get(typ).extent.known().map(|n| n.get()),
+            types.array_extent(typ).known().map(|n| n.get()),
             Some(1),
             "Array size should be 1 (just null terminator)"
         );
@@ -4613,7 +4612,7 @@ fn test_incomplete_array_designator_size() {
         let typ = decl.declarators[0].typ;
         assert_eq!(types.kind(typ), TypeKind::Array);
         assert_eq!(
-            types.get(typ).extent.known().map(|n| n.get()),
+            types.array_extent(typ).known().map(|n| n.get()),
             Some(11),
             "Array size should be 11 for {{[10] = 1}}"
         );
@@ -4630,7 +4629,7 @@ fn test_incomplete_array_designator_sequence_size() {
         let typ = decl.declarators[0].typ;
         assert_eq!(types.kind(typ), TypeKind::Array);
         assert_eq!(
-            types.get(typ).extent.known().map(|n| n.get()),
+            types.array_extent(typ).known().map(|n| n.get()),
             Some(7),
             "Array size should be 7 for {{1,2,[5]=5,6}}"
         );
@@ -4675,7 +4674,7 @@ fn test_typeof_pointer() {
     if let ExternalDecl::Declaration(decl) = &tu.items[0] {
         let typ = decl.declarators[0].typ;
         assert_eq!(types.kind(typ), TypeKind::Pointer);
-        let pointee = types.get(typ).base.unwrap();
+        let pointee = types.base_type(typ).unwrap();
         assert_eq!(types.kind(pointee), TypeKind::Int);
     } else {
         panic!("Expected Declaration");
@@ -4755,7 +4754,7 @@ fn test_wide_string_literal_basic() {
     // C11 6.4.5: "wide string literal has type wchar_t[N]"
     let typ = expr.typ.unwrap();
     assert_eq!(types.kind(typ), TypeKind::Array);
-    let elem_type = types.get(typ).base.unwrap();
+    let elem_type = types.base_type(typ).unwrap();
     assert_eq!(elem_type, types.wchar_id);
     // Array size should be 6 (5 chars + null terminator)
     assert_eq!(types.array_extent(typ).known().map(|n| n.get()), Some(6));
@@ -4783,7 +4782,7 @@ fn test_wide_string_array_size_inference() {
         let typ = decl.declarators[0].typ;
         assert_eq!(types.kind(typ), TypeKind::Array);
         assert_eq!(
-            types.get(typ).extent.known().map(|n| n.get()),
+            types.array_extent(typ).known().map(|n| n.get()),
             Some(4),
             "Wide string array size should be 4 (3 chars + null terminator)"
         );
@@ -4805,7 +4804,7 @@ fn test_function_param_adjusted_to_pointer() {
         assert_eq!(types.kind(func_typ), TypeKind::Function);
 
         // Get function parameters
-        if let Some(params) = &types.get(func_typ).params {
+        if let Some(params) = types.fn_type(func_typ).and_then(|f| f.params.as_ref()) {
             assert_eq!(params.len(), 1);
             let param_typ = params[0];
             // The parameter should be a pointer to function, not function itself
@@ -4815,7 +4814,7 @@ fn test_function_param_adjusted_to_pointer() {
                 "Function parameter should be adjusted to pointer"
             );
             // The pointee should be a function type
-            let pointee = types.get(param_typ).base.unwrap();
+            let pointee = types.base_type(param_typ).unwrap();
             assert_eq!(types.kind(pointee), TypeKind::Function);
         } else {
             panic!("Expected function type with params");
@@ -4834,7 +4833,7 @@ fn test_function_param_array_adjusted_to_pointer() {
         let func_typ = decl.declarators[0].typ;
         assert_eq!(types.kind(func_typ), TypeKind::Function);
 
-        if let Some(params) = &types.get(func_typ).params {
+        if let Some(params) = types.fn_type(func_typ).and_then(|f| f.params.as_ref()) {
             let param_typ = params[0];
             assert_eq!(
                 types.kind(param_typ),
@@ -4937,7 +4936,7 @@ fn test_atomic_pointer_to_atomic() {
     let typ = decl.declarators[0].typ;
     assert_eq!(types.kind(typ), TypeKind::Pointer);
     // The base type should be atomic int
-    let base = types.get(typ).base.unwrap();
+    let base = types.base_type(typ).unwrap();
     assert_eq!(types.kind(base), TypeKind::Int);
     assert!(types.get(base).modifiers.contains(TypeModifiers::ATOMIC));
 }
@@ -7578,7 +7577,7 @@ fn test_library_builtin_pointer_returns() {
             types.kind(typ)
         );
         assert_eq!(
-            types.kind(types.get(typ).base.unwrap()),
+            types.kind(types.base_type(typ).unwrap()),
             base,
             "{call} points at the wrong type"
         );
@@ -7625,7 +7624,7 @@ fn test_library_builtin_printf_family_fixed_arity() {
             panic!("{call} did not lower to a call");
         };
         let ftyp = func.typ.unwrap();
-        let info = types.get(ftyp);
+        let info = types.fn_type(ftyp).expect("function type");
         assert!(info.variadic, "{call} must be variadic");
         assert_eq!(
             info.params.as_ref().map(|p| p.len()),
@@ -8727,8 +8726,8 @@ fn test_undeclared_known_builtin_gets_the_library_prototype() {
     let ExprKind::Ident(puts) = func.kind else {
         panic!("expected a call by name");
     };
-    let ft = types.get(symbols.get(puts).typ);
-    assert_eq!(ft.base, Some(types.int_id));
+    let ft = types.fn_type(symbols.get(puts).typ).expect("function type");
+    assert_eq!(ft.ret, types.int_id);
     assert_eq!(ft.params.as_deref(), Some(&[types.const_char_ptr_id][..]));
     assert!(!ft.variadic);
 }
@@ -8988,7 +8987,10 @@ fn test_every_declarator_position_binds_the_same_way() {
                 continue;
             }
             assert_eq!(sym.kind, crate::symbol::SymbolKind::Function, "{name}");
-            assert!(types.get(d.typ).noreturn, "{name} must be noreturn");
+            assert!(
+                types.fn_type(d.typ).is_some_and(|f| f.noreturn),
+                "{name} must be noreturn"
+            );
             seen.push(name);
         }
     };
@@ -9032,12 +9034,12 @@ fn test_returns_twice_is_carried_on_the_function_type() {
         };
         for d in &decl.declarators {
             let name = strings.get(symbols.get(d.symbol).name).to_string();
-            let typ = types.get(d.typ);
-            let twice = if typ.kind == crate::types::TypeKind::Pointer {
-                types.get(typ.base.unwrap()).returns_twice
+            let fn_id = if types.kind(d.typ) == crate::types::TypeKind::Pointer {
+                types.base_type(d.typ).unwrap()
             } else {
-                typ.returns_twice
+                d.typ
             };
+            let twice = types.fn_type(fn_id).is_some_and(|f| f.returns_twice);
             seen.push((name, twice));
         }
     }
@@ -9075,11 +9077,11 @@ fn test_later_declarators_align_and_complete() {
     assert_eq!(types.get(find("B")).explicit_align, Some(16));
     assert_eq!(types.get(find("A")).explicit_align, None);
     assert_eq!(
-        types.get(find("p")).extent.known().map(|n| n.get()),
+        types.array_extent(find("p")).known().map(|n| n.get()),
         Some(4)
     );
     assert_eq!(
-        types.get(find("q")).extent.known().map(|n| n.get()),
+        types.array_extent(find("q")).known().map(|n| n.get()),
         Some(5)
     );
 }
@@ -9130,7 +9132,10 @@ fn test_calling_convention_is_part_of_the_function_type() {
     }
     let returned = types.base_type(find("ret_ms")).unwrap();
     assert_eq!(conv(returned), C, "ret_ms returns a System V pointer");
-    let take = types.get(find("take")).params.clone().unwrap();
+    let take = types
+        .fn_type(find("take"))
+        .and_then(|f| f.params.clone())
+        .unwrap();
     assert_eq!(conv(take[0]), Win64, "parameter");
     assert_eq!(conv(find("take")), C);
     // A definition is compiled under its type's convention.
@@ -9147,7 +9152,7 @@ fn test_calling_convention_is_part_of_the_function_type() {
     let ms_fn = types.base_type(find("fp")).unwrap();
     let mut types = types;
     let mut sysv = types.get(ms_fn).clone();
-    sysv.conv = C;
+    sysv.fn_type_mut().unwrap().conv = C;
     let sysv_fn = types.intern(sysv);
     assert_ne!(ms_fn, sysv_fn);
     assert!(!types.types_compatible(ms_fn, sysv_fn));
@@ -9182,7 +9187,10 @@ fn test_calling_convention_conflicts() {
         .unwrap()
         .typ;
     let func = types.base_type(types.base_type(pp).unwrap()).unwrap();
-    assert_eq!(types.get(func).conv, crate::abi::CallingConv::C);
+    assert_eq!(
+        types.fn_type(func).unwrap().conv,
+        crate::abi::CallingConv::C
+    );
 }
 
 /// `nocf_check` under branch protection is placed as `ms_abi` is: on the
@@ -9217,7 +9225,7 @@ fn test_nocf_check_is_a_function_type_attribute() {
             while types.kind(t) != TypeKind::Function {
                 t = types.base_type(t).unwrap();
             }
-            types.get(t).nocf_check
+            types.fn_type(t).unwrap().nocf_check
         };
         ["f", "p", "q", "r", "pp", "g"].map(func_of)
     };
@@ -9241,7 +9249,11 @@ fn test_calling_convention_attributes_do_not_exist_on_aarch64() {
             .lookup(id, crate::symbol::Namespace::Ordinary)
             .unwrap()
             .typ;
-        assert_eq!(types.get(typ).conv, crate::abi::CallingConv::C, "{name}");
+        assert_eq!(
+            types.fn_type(typ).unwrap().conv,
+            crate::abi::CallingConv::C,
+            "{name}"
+        );
     }
 }
 
@@ -10181,9 +10193,9 @@ fn test_array_suffix_derivation_order() {
 
     let (decl, types, _, _) = parse_decl("int (a[2])[3];").unwrap();
     let typ = decl.declarators[0].typ;
-    assert_eq!(types.get(typ).extent.known().map(|n| n.get()), Some(2));
+    assert_eq!(types.array_extent(typ).known().map(|n| n.get()), Some(2));
     let elem = types.base_type(typ).unwrap();
-    assert_eq!(types.get(elem).extent.known().map(|n| n.get()), Some(3));
+    assert_eq!(types.array_extent(elem).known().map(|n| n.get()), Some(3));
     assert_eq!(types.kind(types.base_type(elem).unwrap()), TypeKind::Int);
 }
 

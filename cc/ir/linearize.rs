@@ -11,7 +11,7 @@
 
 use super::mem2reg::mem2reg;
 use super::memexpand::BlockOp;
-use super::ssa::ssa_convert;
+use super::ssa::ssa_convert_with_options;
 use super::{
     conversion_raises_fp, Access, BasicBlock, BasicBlockId, CallAbiInfo, FenceScope, FpRaise,
     Function, Initializer, Instruction, MemoryOrder, Module, Opcode, Pseudo, PseudoId, PseudoKind,
@@ -742,6 +742,9 @@ pub struct Linearizer<'a> {
     pub(crate) switch_stack: Vec<SwitchCtx>,
     /// Whether to run SSA conversion after linearization
     pub(crate) run_ssa: bool,
+    /// At `-g -O0`, keep user-named locals and parameters in stack slots so
+    /// DWARF can report their locations (CALL-10).
+    pub(crate) keep_debug_locals: bool,
     /// Symbol table for looking up enum constants, etc.
     pub(crate) symbols: &'a SymbolTable,
     /// Type table for type information
@@ -962,6 +965,7 @@ impl<'a> Linearizer<'a> {
             continue_targets: Vec::with_capacity(DEFAULT_LOOP_DEPTH_CAPACITY),
             switch_stack: Vec::new(),
             run_ssa: true, // Enable SSA conversion by default
+            keep_debug_locals: false,
             symbols,
             types,
             strings,
@@ -1017,6 +1021,7 @@ impl<'a> Linearizer<'a> {
     ) -> Self {
         Self {
             run_ssa: false,
+            keep_debug_locals: false,
             ..Self::new(symbols, types, strings, target)
         }
     }
@@ -2542,7 +2547,7 @@ impl<'a> Linearizer<'a> {
             // here on the function allocates its own.
             ir_func.next_pseudo = self.next_pseudo;
             if self.run_ssa {
-                ssa_convert(ir_func, self.types);
+                ssa_convert_with_options(ir_func, self.types, self.keep_debug_locals);
                 // Drop func.locals entries whose Sym is now unused, so the
                 // backend regalloc allocates no stack slot for them.
                 mem2reg(ir_func);
@@ -7840,6 +7845,8 @@ impl<'a> Linearizer<'a> {
 pub struct LinearizeOptions {
     /// `-g`.
     pub debug: bool,
+    /// Keep user locals/parameters homed on the stack (`-g -O0`).
+    pub keep_debug_locals: bool,
     /// `-ftrapping-math`, the default; see [`Linearizer::trapping_math`].
     pub trapping_math: bool,
     /// `-frounding-math`; see [`Linearizer::fp_rounding`].
@@ -7854,6 +7861,7 @@ impl Default for LinearizeOptions {
     fn default() -> Self {
         Self {
             debug: false,
+            keep_debug_locals: false,
             trapping_math: true,
             fp_rounding: Default::default(),
             exceptions: false,
@@ -7871,6 +7879,7 @@ pub fn linearize(
     opts: LinearizeOptions,
 ) -> Module {
     let mut linearizer = Linearizer::new(symbols, types, strings, target);
+    linearizer.keep_debug_locals = opts.keep_debug_locals;
     linearizer.trapping_math = opts.trapping_math;
     linearizer.fp_rounding = opts.fp_rounding;
     linearizer.exceptions = opts.exceptions;

@@ -105,7 +105,11 @@ struct VarInfo {
 /// One pass over the instructions for all of them. Asking per variable made
 /// the pass variables x instructions: a function of 100,000 parameters, each
 /// stored to its local, took minutes here and nowhere else.
-fn analyze_variables(func: &Function, types: &TypeTable) -> HashMap<String, VarInfo> {
+fn analyze_variables(
+    func: &Function,
+    types: &TypeTable,
+    keep_user_locals: bool,
+) -> HashMap<String, VarInfo> {
     // Candidates by their symbol pseudo, which is what an instruction names.
     // `None` once something has ruled the variable out.
     let mut by_sym: HashMap<PseudoId, (&str, Option<VarInfo>)> = func
@@ -113,8 +117,12 @@ fn analyze_variables(func: &Function, types: &TypeTable) -> HashMap<String, VarI
         .iter()
         .map(|(name, local)| {
             // Only scalars can be promoted, and a volatile or atomic variable
-            // must go through memory.
-            let promotable = local.is_ordinary(types) && types.is_scalar(local.typ);
+            // must go through memory. At `-g -O0` (`keep_user_locals`), keep
+            // named user variables and parameters in their stack homes so a
+            // debugger can inspect every one of them (CALL-10).
+            let debug_pinned = keep_user_locals && !local.synthetic && !name.starts_with('.');
+            let promotable =
+                !debug_pinned && local.is_ordinary(types) && types.is_scalar(local.typ);
             let info = promotable.then(|| VarInfo {
                 typ: local.typ,
                 size: types.value_bits(local.typ),
@@ -642,11 +650,17 @@ fn remove_dead_stores(func: &mut Function, dead_stores: &[Site]) {
 /// New pseudos come from `func.alloc_pseudo`, so `func.next_pseudo` must
 /// already be above every id the function names (validator I13).
 pub fn ssa_convert(func: &mut Function, types: &TypeTable) {
-    convert(func, types);
+    convert(func, types, false);
+}
+
+/// Convert a function to SSA form, optionally keeping non-synthetic user
+/// locals and parameters in their stack slots (`keep_user_locals` for `-g -O0`).
+pub fn ssa_convert_with_options(func: &mut Function, types: &TypeTable, keep_user_locals: bool) {
+    convert(func, types, keep_user_locals);
 }
 
 /// [`ssa_convert`], handing back the phi each variable got in each block.
-fn convert(func: &mut Function, types: &TypeTable) -> Phis {
+fn convert(func: &mut Function, types: &TypeTable, keep_user_locals: bool) -> Phis {
     // A `__builtin_longjmp` comes back to a `__builtin_setjmp` from any call
     // after it, an edge the CFG does not have, and gcc's contract is that
     // the receiver sees what the function stored before that call -- not
@@ -673,7 +687,7 @@ fn convert(func: &mut Function, types: &TypeTable) -> Phis {
     // names in sorted order so phi pseudo IDs are stable across runs
     // (HashMap iteration order is randomized by RandomState and would
     // otherwise produce non-deterministic IR).
-    let mut analyzed = analyze_variables(converter.func, types);
+    let mut analyzed = analyze_variables(converter.func, types, keep_user_locals);
     let mut local_names: Vec<String> = analyzed.keys().cloned().collect();
     local_names.sort();
 
@@ -816,7 +830,7 @@ mod tests {
         let types = TypeTable::new(&Target::host());
         let func = make_simple_if_cfg(&types);
 
-        let info = analyze_variables(&func, &types).remove("x").unwrap();
+        let info = analyze_variables(&func, &types, false).remove("x").unwrap();
         assert_eq!(info.store_count, 2); // One in entry, one in then
         assert_eq!(info.def_blocks.len(), 2);
         assert!(!info.addr_taken);
@@ -1024,7 +1038,7 @@ mod tests {
         let types = TypeTable::new(&Target::host());
         let mut func = make_goto_dispatch_cfg(&types);
 
-        let phis = convert(&mut func, &types);
+        let phis = convert(&mut func, &types, false);
 
         // dispatch(1) must have a phi for 'x' because it's a merge point
         // where the value of x from entry (x=0) meets the value from handler0 (x=10)
@@ -1097,7 +1111,7 @@ mod tests {
         let types = TypeTable::new(&Target::host());
         let mut func = make_simple_if_cfg(&types);
 
-        let phis = convert(&mut func, &types);
+        let phis = convert(&mut func, &types, false);
 
         // merge(3) has phi for 'x' with predecessors then(1) and else(2)
         let phi_insn = phi_of(&func, &phis, BasicBlockId(3), "x").expect("a phi for x");
@@ -1126,7 +1140,7 @@ mod tests {
         let types = TypeTable::new(&Target::host());
         let mut func = make_simple_if_cfg(&types);
 
-        let phis = convert(&mut func, &types);
+        let phis = convert(&mut func, &types, false);
 
         let phi_target = phi_of(&func, &phis, BasicBlockId(3), "x")
             .unwrap()
@@ -1154,7 +1168,7 @@ mod tests {
         let types = TypeTable::new(&Target::host());
         let mut func = make_goto_dispatch_cfg(&types);
 
-        let phis = convert(&mut func, &types);
+        let phis = convert(&mut func, &types, false);
 
         let phi_insn =
             phi_of(&func, &phis, BasicBlockId(1), "x").expect("dispatch has a phi for x");
@@ -1337,7 +1351,7 @@ mod tests {
         func.rebuild_block_idx();
 
         assert!(
-            !analyze_variables(&func, &types).contains_key("z"),
+            !analyze_variables(&func, &types, false).contains_key("z"),
             "a variable accessed at a width other than its own must not promote"
         );
 
@@ -1387,7 +1401,7 @@ mod tests {
         func.rebuild_block_idx();
 
         assert!(
-            !analyze_variables(&func, &types).contains_key("x"),
+            !analyze_variables(&func, &types, false).contains_key("x"),
             "a symbol reaching an unmodelled opcode must count as address-taken"
         );
     }
@@ -1430,7 +1444,7 @@ mod tests {
         func.blocks = vec![entry];
         func.rebuild_block_idx();
 
-        let analyzed = analyze_variables(&func, &types);
+        let analyzed = analyze_variables(&func, &types, false);
         assert!(!analyzed.contains_key("a"), "a escapes into the call");
         assert!(!analyzed.contains_key("c"), "c's address is stored into b");
         let b_info = analyzed.get("b").expect("b is promotable");

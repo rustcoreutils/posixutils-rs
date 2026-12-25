@@ -1823,7 +1823,12 @@ impl X86_64CodeGen {
 }
 
 impl CodeGenerator for X86_64CodeGen {
-    fn generate(&mut self, module: &Module, types: &TypeTable) -> String {
+    fn generate(
+        &mut self,
+        module: &Module,
+        types: &TypeTable,
+        strings: &crate::strings::StringTable,
+    ) -> String {
         self.base.output.clear();
         self.base.reset_debug_state();
         self.base.emit_debug = module.debug;
@@ -1921,6 +1926,7 @@ impl CodeGenerator for X86_64CodeGen {
                 low_pc_label: low_pc,
                 high_pc_label: high_pc,
                 globals: &module.globals,
+                strings,
             };
             super::super::dwarf::generate_debug_info(&mut self.base, &unit, &fns, types);
         }

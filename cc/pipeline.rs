@@ -237,6 +237,7 @@ pub fn compile_tokens(
         target,
         ir::linearize::LinearizeOptions {
             debug: opts.debug,
+            keep_debug_locals: opts.debug && !opts.optimization.optimizes(),
             trapping_math: opts.trapping_math,
             fp_rounding: opts.fp_rounding,
             exceptions: opts.exceptions,
@@ -354,7 +355,7 @@ pub fn compile_tokens(
     codegen.set_optimizing(opts.optimization.optimizes());
     codegen.set_object_layout(opts.layout);
     codegen.set_function_shape(opts.code.shape);
-    let asm = codegen.generate(&module, &types);
+    let asm = codegen.generate(&module, &types, strings);
 
     // Codegen can diagnose too. Inline asm is the case that reaches here: a
     // constraint's register class is only confronted with the operand's actual

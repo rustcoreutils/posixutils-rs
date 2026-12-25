@@ -1384,7 +1384,12 @@ fn float_immediate(v: FloatVal) -> Option<String> {
 // CodeGenerator trait implementation
 
 impl CodeGenerator for Aarch64CodeGen {
-    fn generate(&mut self, module: &Module, types: &TypeTable) -> String {
+    fn generate(
+        &mut self,
+        module: &Module,
+        types: &TypeTable,
+        strings: &crate::strings::StringTable,
+    ) -> String {
         self.base.output.clear();
         self.base.clear_lir();
         self.base.reset_debug_state();
@@ -1482,6 +1487,7 @@ impl CodeGenerator for Aarch64CodeGen {
                 low_pc_label: low_pc,
                 high_pc_label: high_pc,
                 globals: &module.globals,
+                strings,
             };
             super::super::dwarf::generate_debug_info(&mut self.base, &unit, &fns, types);
         }

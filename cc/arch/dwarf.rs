@@ -44,6 +44,7 @@ pub const DW_CHILDREN_YES: u64 = 0x01;
 // Tags for the DIEs that describe functions and the things inside them.
 pub const DW_TAG_ARRAY_TYPE: u64 = 0x01;
 pub const DW_TAG_FORMAL_PARAMETER: u64 = 0x05;
+pub const DW_TAG_MEMBER: u64 = 0x0d;
 pub const DW_TAG_POINTER_TYPE: u64 = 0x0f;
 pub const DW_TAG_STRUCTURE_TYPE: u64 = 0x13;
 pub const DW_TAG_UNION_TYPE: u64 = 0x17;
@@ -57,6 +58,7 @@ pub const DW_TAG_RESTRICT_TYPE: u64 = 0x37;
 pub const DW_TAG_ATOMIC_TYPE: u64 = 0x47;
 
 pub const DW_AT_BYTE_SIZE: u64 = 0x0b;
+pub const DW_AT_DATA_MEMBER_LOCATION: u64 = 0x38;
 pub const DW_AT_ENCODING: u64 = 0x3e;
 pub const DW_AT_EXTERNAL: u64 = 0x3f;
 pub const DW_AT_LOCATION: u64 = 0x02;
@@ -73,6 +75,7 @@ pub const DW_FORM_REF4: u64 = 0x13;
 
 // Base-type encodings (DW_ATE_*)
 pub const DW_ATE_BOOLEAN: u64 = 0x02;
+pub const DW_ATE_COMPLEX_FLOAT: u64 = 0x03;
 pub const DW_ATE_FLOAT: u64 = 0x04;
 pub const DW_ATE_SIGNED: u64 = 0x05;
 pub const DW_ATE_SIGNED_CHAR: u64 = 0x06;
@@ -81,6 +84,8 @@ pub const DW_ATE_UNSIGNED_CHAR: u64 = 0x08;
 
 /// `DW_OP_addr` -- a target address, the operand that follows.
 pub const DW_OP_ADDR: i64 = 0x03;
+/// `DW_OP_plus_uconst` -- add an unsigned LEB128 constant (struct member offset).
+pub const DW_OP_PLUS_UCONST: i64 = 0x23;
 /// `DW_OP_breg0` -- register N's value plus a signed offset.
 pub const DW_OP_BREG0: i64 = 0x70;
 
@@ -110,6 +115,10 @@ const ABBREV_RESTRICT: u64 = 21;
 const ABBREV_RESTRICT_VOID: u64 = 22;
 const ABBREV_ATOMIC: u64 = 23;
 const ABBREV_ATOMIC_VOID: u64 = 24;
+const ABBREV_STRUCT_WITH_MEMBERS: u64 = 25;
+const ABBREV_UNION_WITH_MEMBERS: u64 = 26;
+const ABBREV_MEMBER: u64 = 27;
+const ABBREV_UNION_MEMBER: u64 = 28;
 
 /// A qualifier's modifier DIE: the qualifier, its tag, and its two shapes --
 /// over a type DIE, and over `void`, which has none to name.
@@ -464,6 +473,39 @@ pub fn generate_abbrev_table<I: LirInst + EmitAsm>(base: &mut CodeGenBase<I>) {
         abbrev(base, q.abbrev_void, q.tag, DW_CHILDREN_NO, &[]);
     }
 
+    // Aggregates with member DIEs (CALL-10), in strict ascending code order
+    // after `ABBREV_ATOMIC_VOID` (24).
+    for (code, tag) in [
+        (ABBREV_STRUCT_WITH_MEMBERS, DW_TAG_STRUCTURE_TYPE),
+        (ABBREV_UNION_WITH_MEMBERS, DW_TAG_UNION_TYPE),
+    ] {
+        abbrev(
+            base,
+            code,
+            tag,
+            DW_CHILDREN_YES,
+            &[(DW_AT_BYTE_SIZE, DW_FORM_DATA4)],
+        );
+    }
+    abbrev(
+        base,
+        ABBREV_MEMBER,
+        DW_TAG_MEMBER,
+        DW_CHILDREN_NO,
+        &[
+            (DW_AT_NAME, DW_FORM_STRING),
+            (DW_AT_TYPE, DW_FORM_REF4),
+            (DW_AT_DATA_MEMBER_LOCATION, DW_FORM_BLOCK1),
+        ],
+    );
+    abbrev(
+        base,
+        ABBREV_UNION_MEMBER,
+        DW_TAG_MEMBER,
+        DW_CHILDREN_NO,
+        &[(DW_AT_NAME, DW_FORM_STRING), (DW_AT_TYPE, DW_FORM_REF4)],
+    );
+
     // A zero code ends the table.
     base.push_directive(Directive::Uleb128(0));
 }
@@ -574,6 +616,17 @@ impl TypeDies {
                     if let Some(base) = types.base_type(core) {
                         self.add(base, types, depth + 1);
                     }
+                } else if matches!(kind, TypeKind::Struct | TypeKind::Union) {
+                    // `n` is already inserted in `self.index`, so recursive
+                    // pointer cycles (`struct Node { struct Node *next; };`)
+                    // terminate immediately on the back-edge.
+                    if let Some(comp) = types.composite(core) {
+                        let member_types: Vec<TypeId> =
+                            comp.members.iter().map(|m| m.typ).collect();
+                        for mty in member_types {
+                            self.add(mty, types, depth + 1);
+                        }
+                    }
                 }
                 Some(n)
             }
@@ -615,9 +668,12 @@ fn describable(kind: TypeKind) -> bool {
             | TypeKind::Int
             | TypeKind::Long
             | TypeKind::LongLong
+            | TypeKind::Int128
+            | TypeKind::Float16
             | TypeKind::Float
             | TypeKind::Double
             | TypeKind::LongDouble
+            | TypeKind::Float128
             | TypeKind::Enum
             | TypeKind::Pointer
             | TypeKind::Array
@@ -628,9 +684,16 @@ fn describable(kind: TypeKind) -> bool {
 
 /// The DWARF encoding for a scalar: how a debugger should interpret its bytes.
 fn base_encoding(id: TypeId, types: &TypeTable) -> u64 {
+    if types.is_complex_float(id) {
+        return DW_ATE_COMPLEX_FLOAT;
+    }
     match types.kind(id) {
         TypeKind::Bool => DW_ATE_BOOLEAN,
-        TypeKind::Float | TypeKind::Double | TypeKind::LongDouble => DW_ATE_FLOAT,
+        TypeKind::Float16
+        | TypeKind::Float
+        | TypeKind::Double
+        | TypeKind::LongDouble
+        | TypeKind::Float128 => DW_ATE_FLOAT,
         TypeKind::Char => {
             if types.is_unsigned(id) {
                 DW_ATE_UNSIGNED_CHAR
@@ -663,6 +726,7 @@ fn emit_type_dies<I: LirInst + EmitAsm>(
     base: &mut CodeGenBase<I>,
     dies: &TypeDies,
     types: &TypeTable,
+    strings: &crate::strings::StringTable,
 ) {
     for (n, &key) in dies.order.iter().enumerate() {
         base.push_directive(Directive::local_label(die_label(n)));
@@ -715,13 +779,55 @@ fn emit_type_dies<I: LirInst + EmitAsm>(
                 base.push_directive(Directive::Long((size / elem_size - 1).max(0)));
                 base.push_directive(Directive::Byte(0)); // end of children
             }
-            TypeKind::Struct => {
-                base.push_directive(Directive::Uleb128(ABBREV_STRUCT));
-                base.push_directive(Directive::Long(size));
-            }
-            TypeKind::Union => {
-                base.push_directive(Directive::Uleb128(ABBREV_UNION));
-                base.push_directive(Directive::Long(size));
+            TypeKind::Struct | TypeKind::Union => {
+                let is_struct = types.kind(id) == TypeKind::Struct;
+                let members: Vec<(&str, String, u64)> = types
+                    .composite(id)
+                    .map(|comp| {
+                        comp.members
+                            .iter()
+                            .filter(|m| m.bit_width.is_none())
+                            .filter_map(|m| {
+                                let name = strings.get(m.name);
+                                if name.is_empty() {
+                                    return None;
+                                }
+                                let ty_lbl = dies.label(m.typ)?;
+                                Some((name, ty_lbl, m.offset.get()))
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                if members.is_empty() {
+                    base.push_directive(Directive::Uleb128(if is_struct {
+                        ABBREV_STRUCT
+                    } else {
+                        ABBREV_UNION
+                    }));
+                    base.push_directive(Directive::Long(size));
+                } else {
+                    base.push_directive(Directive::Uleb128(if is_struct {
+                        ABBREV_STRUCT_WITH_MEMBERS
+                    } else {
+                        ABBREV_UNION_WITH_MEMBERS
+                    }));
+                    base.push_directive(Directive::Long(size));
+                    for (mname, mtype, moff) in members {
+                        if is_struct {
+                            base.push_directive(Directive::Uleb128(ABBREV_MEMBER));
+                            base.push_directive(Directive::Asciz(mname.to_string()));
+                            type_ref(base, &mtype);
+                            base.push_directive(Directive::Byte(1 + uleb128_len(moff) as i64));
+                            base.push_directive(Directive::Byte(DW_OP_PLUS_UCONST));
+                            base.push_directive(Directive::Uleb128(moff));
+                        } else {
+                            base.push_directive(Directive::Uleb128(ABBREV_UNION_MEMBER));
+                            base.push_directive(Directive::Asciz(mname.to_string()));
+                            type_ref(base, &mtype);
+                        }
+                    }
+                    base.push_directive(Directive::Byte(0)); // end of children
+                }
             }
             _ => {
                 base.push_directive(Directive::Uleb128(ABBREV_BASE_TYPE));
@@ -891,6 +997,16 @@ fn sleb128_len(mut v: i64) -> usize {
     }
 }
 
+/// How many bytes `.uleb128 v` occupies.
+fn uleb128_len(mut v: u64) -> usize {
+    let mut n = 1;
+    while v >= 0x80 {
+        v >>= 7;
+        n += 1;
+    }
+    n
+}
+
 /// What the compile-unit DIE says about the translation unit as a whole.
 pub struct UnitInfo<'a> {
     pub producer: &'a str,
@@ -901,6 +1017,8 @@ pub struct UnitInfo<'a> {
     pub high_pc_label: Option<&'a str>,
     /// The unit's objects; those declared at file scope get a DIE.
     pub globals: &'a [GlobalDef],
+    /// String table for resolving struct/union member names.
+    pub strings: &'a crate::strings::StringTable,
 }
 
 pub fn generate_debug_info<I: LirInst + EmitAsm>(
@@ -916,6 +1034,7 @@ pub fn generate_debug_info<I: LirInst + EmitAsm>(
         low_pc_label,
         high_pc_label,
         globals,
+        strings,
     } = *unit;
     let dies = TypeDies::collect(fns, globals, types);
     // Switch to .debug_info section
@@ -990,7 +1109,7 @@ pub fn generate_debug_info<I: LirInst + EmitAsm>(
     // The compile unit's children: every type the objects and functions
     // mention, then the objects, then the functions. A zero byte closes the
     // list.
-    emit_type_dies(base, &dies, types);
+    emit_type_dies(base, &dies, types, strings);
     emit_global_dies(base, globals, &dies);
     for f in fns {
         emit_fn_die(base, f, &dies);
@@ -1041,6 +1160,66 @@ mod tests {
         assert!(
             p_zeta < p_alpha && p_alpha < p_mid,
             "parameters must appear in declaration order (zeta < alpha < mid)"
+        );
+    }
+
+    /// CALL-10: `-g -O0` emits `DW_ATE_complex_float` for complex types,
+    /// `DW_TAG_member` children for structs/unions (including self-referential
+    /// pointer cycles), base-type DIEs for `__int128`/`_Float16`/`_Float128`,
+    /// and real `DW_AT_location`s for scalar parameters and locals.
+    #[test]
+    fn dwarf_call10_members_complex_and_o0_locations() {
+        let asm = crate::test_compile::asm_for(
+            "dwarf_call10.c",
+            "struct Node { int val; struct Node *next; };\n\
+             struct Pt { int x; int y; };\n\
+             int helper(int a, struct Pt *p, double d) {\n\
+               struct Pt local = { 7, 8 };\n\
+               struct Node n = { a, 0 };\n\
+               _Complex double z = 1.0 + 2.0i;\n\
+               __int128 big = a;\n\
+               int sum = a + local.x + p->y + n.val + (int)d + (int)__real__(z) + (int)big;\n\
+               return sum;\n\
+             }\n",
+            &["--target=x86_64-linux-gnu", "-g", "-O0"],
+        );
+        // Complex base type uses DW_ATE_complex_float (3), not DW_ATE_float (4).
+        let cx_idx = asm
+            .find(".asciz \"double _Complex\"")
+            .expect("missing double _Complex DIE");
+        let cx_tail = &asm[cx_idx..cx_idx + 80];
+        assert!(
+            cx_tail.contains(".byte 16") && cx_tail.contains(".byte 3"),
+            "double _Complex must use DW_ATE_complex_float (3):\n{cx_tail}"
+        );
+        // __int128 gets a base-type DIE.
+        assert!(
+            asm.contains(".asciz \"__int128\""),
+            "missing __int128 base-type DIE:\n{asm}"
+        );
+        // Struct member names appear in `.debug_info`.
+        for field in ["val", "next", "x", "y"] {
+            assert!(
+                asm.contains(&format!(".asciz \"{field}\"")),
+                "missing DW_TAG_member for `{field}`:\n{asm}"
+            );
+        }
+        // At -g -O0, scalar parameters and `sum` get real locations (ABBREV_PARAM_LOC=4,
+        // ABBREV_VAR_LOC=6), not NOLOC (5 / 7).
+        let debug_info = asm
+            .split_once(".section .debug_info")
+            .expect("missing .debug_info")
+            .1;
+        for param in ["a", "p", "d"] {
+            let needle = format!(".uleb128 4\n    .asciz \"{param}\"");
+            assert!(
+                debug_info.contains(&needle),
+                "parameter `{param}` must have DW_AT_location (abbrev 4) at -g -O0:\n{debug_info}"
+            );
+        }
+        assert!(
+            debug_info.contains(".uleb128 6\n    .asciz \"sum\""),
+            "local `sum` must appear with DW_AT_location (abbrev 6) at -g -O0:\n{debug_info}"
         );
     }
 }

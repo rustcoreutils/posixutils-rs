@@ -1989,7 +1989,12 @@ fn undefined_operand_name(name: &str) -> String {
 /// Trait for architecture-specific code generators
 pub trait CodeGenerator {
     /// Generate assembly code for the given IR module
-    fn generate(&mut self, module: &Module, types: &TypeTable) -> String;
+    fn generate(
+        &mut self,
+        module: &Module,
+        types: &TypeTable,
+        strings: &crate::strings::StringTable,
+    ) -> String;
 
     /// The stack use of each function [`Self::generate`] emitted, in order.
     fn stack_usage(&self) -> &[super::stack_usage::StackUsage];

@@ -3380,8 +3380,12 @@ mod tests {
 mod arg_location_tests {
     use super::*;
     use crate::ir::{BasicBlock, BasicBlockId, Function, Pseudo};
-    use crate::target::Target;
+    use crate::target::{Arch, Os, Target};
     use crate::types::{TypeId, TypeTable};
+
+    fn sysv_types() -> TypeTable {
+        TypeTable::new(&Target::new(Arch::X86_64, Os::Linux))
+    }
 
     /// A function whose parameters have the given types, each with its
     /// `Arg(i)` pseudo.
@@ -3411,7 +3415,7 @@ mod arg_location_tests {
     /// for the same signatures.
     #[test]
     fn named_incoming_end_covers_memory_class_params() {
-        let types = TypeTable::new(&Target::host());
+        let types = sysv_types();
         let first = IncomingOff::FIRST.0;
         let int = types.int_id;
         let dbl = types.double_id;
@@ -3449,7 +3453,7 @@ mod arg_location_tests {
     /// Where an `Arg` pseudo lives must be where the ABI actually puts it.
     #[test]
     fn arg_pseudos_land_where_the_abi_puts_them() {
-        let types = TypeTable::new(&Target::host());
+        let types = sysv_types();
         // Six GP argument registers, then the incoming stack area.
         let func = func_with_int_params(&types, 9);
 
@@ -3501,7 +3505,7 @@ mod arg_location_tests {
     /// cursors only.)
     #[test]
     fn arg_pseudos_land_correctly_when_mixed() {
-        let types = TypeTable::new(&Target::host());
+        let types = sysv_types();
 
         let mut func = Function::new("g", types.int_id);
         let mut block = BasicBlock::new(BasicBlockId(0));

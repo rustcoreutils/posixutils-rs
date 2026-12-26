@@ -779,6 +779,7 @@ impl Walker {
                 cond,
                 then_expr,
                 else_expr,
+                ..
             } => {
                 self.extract_from_c_expr(cond, strings, symbols, streams, path);
                 self.extract_from_c_expr(then_expr, strings, symbols, streams, path);

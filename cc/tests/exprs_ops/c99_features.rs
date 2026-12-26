@@ -1967,3 +1967,70 @@ int main(void) {
 "#;
     compile_and_run_everywhere("c99_func_name_utf8_ucn_identifiers", code);
 }
+
+/// Conditional expressions whose result has a variably modified type
+/// (`gcc.dg/vla-tert-1.c`) must evaluate only the selected arm's dimension
+/// expressions and yield the selected arm's runtime size for `sizeof` and
+/// pointer arithmetic.
+#[test]
+fn vla_conditional_selects_branch_extent() {
+    let code = r#"
+#include <stddef.h>
+
+static int fc[2];
+
+static int f(int s, int idx) {
+    fc[idx]++;
+    return s;
+}
+
+int main(void) {
+    /* Two VLA type-names, runtime condition */
+    volatile int c = 0;
+    fc[0] = fc[1] = 0;
+    if (sizeof(*(c ? (char (*)[f(5, 0)])0 : (char (*)[f(3, 1)])0)) != 3) return 1;
+    if (fc[0] != 0 || fc[1] != 1) return 2;
+
+    c = 1;
+    fc[0] = fc[1] = 0;
+    if (sizeof(*(c ? (char (*)[f(5, 0)])0 : (char (*)[f(3, 1)])0)) != 5) return 3;
+    if (fc[0] != 1 || fc[1] != 0) return 4;
+
+    /* Two pre-declared VLA pointers, constant and runtime conditions */
+    int n = 5, m = 3;
+    char (*p1)[n] = 0;
+    char (*p2)[m] = 0;
+    if (sizeof(*(0 ? p1 : p2)) != 3) return 5;
+    if (sizeof(*(1 ? p1 : p2)) != 5) return 6;
+    c = 0;
+    if (sizeof(*(c ? p1 : p2)) != 3) return 7;
+    if ((char *)((c ? p1 : p2) + 1) - (char *)(c ? p1 : p2) != 3) return 8;
+    c = 1;
+    if (sizeof(*(c ? p1 : p2)) != 5) return 9;
+    if ((char *)((c ? p1 : p2) + 1) - (char *)(c ? p1 : p2) != 5) return 10;
+
+    /* VLA + incomplete array: selected arm evaluated, unselected arm untouched */
+    c = 0;
+    fc[0] = fc[1] = 0;
+    if (sizeof(*(c ? (char (*)[])0 : (char (*)[f(3, 1)])0)) != 3) return 11;
+    if (fc[0] != 0 || fc[1] != 1) return 12;
+
+    c = 1;
+    fc[0] = fc[1] = 0;
+    (void)sizeof(*(c ? (char (*)[])0 : (char (*)[f(3, 1)])0));
+    if (fc[0] != 0 || fc[1] != 0) return 13;
+
+    /* Nested conditional */
+    int k = 7;
+    char (*p3)[k] = 0;
+    volatile int c2 = 0;
+    c = 1;
+    if (sizeof(*(c ? (c2 ? p1 : p2) : p3)) != 3) return 14;
+    c = 0;
+    if (sizeof(*(c ? (c2 ? p1 : p2) : p3)) != 7) return 15;
+
+    return 0;
+}
+"#;
+    compile_and_run_everywhere("vla_conditional_selects_branch_extent", code);
+}

@@ -991,6 +991,12 @@ pub struct Linearizer<'a> {
     /// whose value escapes to an enclosing `sizeof`, subscript, or
     /// `__auto_type`).
     pub(crate) escaped_vm_groups: HashMap<SymbolId, Vec<VmArrayGroup>>,
+    /// Merged runtime VM dimension locals for `Conditional` / `CondElvis`
+    /// expressions whose result has a variably modified type, keyed by the
+    /// AST node address (`expr as *const Expr as usize`). Each branch stores
+    /// its own selected extent into these shared locals so downstream `sizeof`
+    /// and pointer arithmetic read the dynamically chosen arm's size.
+    pub(crate) ternary_vm_groups: HashMap<usize, Vec<VmArrayGroup>>,
     /// `StackSave` marks invalidated by a subsequent `__builtin_alloca` inside
     /// their VLA scope; any `StackRestore` referencing one of these marks
     /// (including exits linearized lexically before the `alloca` inside a loop)
@@ -1075,6 +1081,7 @@ impl<'a> Linearizer<'a> {
             clone_statics: None,
             range_values: HashMap::new(),
             escaped_vm_groups: HashMap::new(),
+            ternary_vm_groups: HashMap::new(),
             pinned_vla_marks: HashSet::new(),
         }
     }
@@ -2184,6 +2191,7 @@ impl<'a> Linearizer<'a> {
         self.sve_locals.clear();
         self.vm_typedef_dims.clear();
         self.escaped_vm_groups.clear();
+        self.ternary_vm_groups.clear();
         self.local_scope_stack.clear();
         self.full_expr_temps.clear();
         self.current_bb = None;
@@ -4600,17 +4608,117 @@ impl<'a> Linearizer<'a> {
         self.vm_index_stride_at(ptr_expr, 1)
     }
 
-    fn vm_has_runtime_dims_at(&self, sym: SymbolId, level: isize) -> bool {
-        self.vm_groups_of(sym)
+    /// Allocate shared hidden dimension locals for a conditional expression's
+    /// variably modified result type, one per `ArrayExtent::Variable` level.
+    fn alloc_merged_vm_groups(&mut self, typ: TypeId) -> Vec<VmArrayGroup> {
+        let ulong_type = self.types.ulong_id;
+        let mut groups: Vec<VmArrayGroup> = Vec::new();
+        let mut cur = typ;
+        let mut depth: isize = 0;
+        let mut dim_idx: usize = 0;
+
+        loop {
+            while matches!(self.types.kind(cur), TypeKind::Pointer | TypeKind::Function) {
+                let Some(next) = self.types.base_type(cur) else {
+                    return groups;
+                };
+                cur = next;
+                depth += 1;
+            }
+            if self.types.kind(cur) != TypeKind::Array {
+                break;
+            }
+            let start_depth = depth;
+            let mut dims: Vec<VmDim> = Vec::new();
+            while self.types.kind(cur) == TypeKind::Array {
+                let level = cur;
+                cur = self.types.base_type(level).unwrap_or(self.types.int_id);
+                depth += 1;
+                match self.types.array_extent(level) {
+                    ArrayExtent::Known(n) => dims.push(VmDim::Const(n.to_usize())),
+                    ArrayExtent::Unknown => dims.push(VmDim::Const(0)),
+                    ArrayExtent::Variable => {
+                        let dim_sym_id = self.alloc_pseudo();
+                        let dim_var_name = format!("__vla_tern{}.{}", dim_idx, dim_sym_id.0);
+                        dim_idx += 1;
+                        self.synthetic_local(
+                            dim_sym_id,
+                            dim_var_name,
+                            ulong_type,
+                            self.current_bb,
+                            None,
+                        );
+                        dims.push(VmDim::Sym(dim_sym_id));
+                    }
+                }
+            }
+            groups.push(VmArrayGroup {
+                start_depth,
+                dims,
+                elem_type: cur,
+            });
+        }
+        groups
+    }
+
+    /// Store one branch's runtime VM extents into `merged` (storing 0 for any
+    /// level the branch leaves incomplete, e.g. `char (*)[]`, so every slot is
+    /// defined on every path through the diamond).
+    fn store_vm_arm_dims(&mut self, arm: &Expr, merged: &[VmArrayGroup]) {
+        let ulong_type = self.types.ulong_id;
+        for g in merged {
+            for (j, dim) in g.dims.iter().enumerate() {
+                let VmDim::Sym(dst_sym) = *dim else {
+                    continue;
+                };
+                let level = g.start_depth + j as isize;
+                let src_dim = arm
+                    .vm_index_base_any(self.types, &|base, d| {
+                        self.vm_groups_of_base(base)
+                            .and_then(|groups| Self::vm_dims_at(groups, d + level))
+                            .and_then(|(dims, _)| dims.first())
+                            .is_some_and(|dim| matches!(dim, VmDim::Sym(_)))
+                    })
+                    .and_then(|(base, d)| {
+                        let groups = self.vm_groups_of_base(base)?;
+                        Self::vm_dims_at(groups, d + level)
+                            .and_then(|(dims, _)| dims.first().copied())
+                    });
+                let val = self.load_vm_extent(src_dim);
+                self.emit(Instruction::store(
+                    val,
+                    dst_sym,
+                    0,
+                    ulong_type,
+                    Bits::new(64),
+                ));
+            }
+        }
+    }
+
+    pub(crate) fn vm_groups_of_base(
+        &self,
+        base: crate::parse::ast::VmBase,
+    ) -> Option<&[VmArrayGroup]> {
+        match base {
+            crate::parse::ast::VmBase::Symbol(sym) => self.vm_groups_of(sym),
+            crate::parse::ast::VmBase::Expr(key) => {
+                self.ternary_vm_groups.get(&key).map(Vec::as_slice)
+            }
+        }
+    }
+
+    fn vm_has_runtime_dims_at(&self, base: crate::parse::ast::VmBase, level: isize) -> bool {
+        self.vm_groups_of_base(base)
             .and_then(|groups| Self::vm_dims_at(groups, level))
             .is_some_and(|(dims, _)| dims.iter().any(|d| matches!(d, VmDim::Sym(_))))
     }
 
     fn vm_index_stride_at(&mut self, ptr_expr: &Expr, extra_derefs: isize) -> Option<PseudoId> {
-        let (symbol_id, depth) = ptr_expr.vm_index_base(self.types, &|sym, d| {
-            self.vm_has_runtime_dims_at(sym, d + extra_derefs)
+        let (base, depth) = ptr_expr.vm_index_base_any(self.types, &|b, d| {
+            self.vm_has_runtime_dims_at(b, d + extra_derefs)
         })?;
-        let groups = self.vm_groups_of(symbol_id)?;
+        let groups = self.vm_groups_of_base(base)?;
         let (dims, elem) = Self::vm_dims_at(groups, depth + extra_derefs)?;
         let dims = dims.to_vec();
         self.vm_extent_size(&dims, elem)
@@ -4644,10 +4752,10 @@ impl<'a> Linearizer<'a> {
             cur = self.types.base_type(cur)?;
             ptr_layers += 1;
         }
-        let (symbol_id, depth) = expr.vm_index_base(self.types, &|sym, d| {
-            self.vm_has_runtime_dims_at(sym, d + ptr_layers)
+        let (base, depth) = expr.vm_index_base_any(self.types, &|b, d| {
+            self.vm_has_runtime_dims_at(b, d + ptr_layers)
         })?;
-        let groups = self.vm_groups_of(symbol_id)?;
+        let groups = self.vm_groups_of_base(base)?;
         let (dims, elem) = Self::vm_dims_at(groups, depth + ptr_layers)?;
         Some((dims.to_vec(), elem))
     }
@@ -6290,11 +6398,20 @@ impl<'a> Linearizer<'a> {
                 (else_expr, then_expr)
             };
             if !untaken.defines_label() {
-                return self.linearize_constant_arm(expr, taken);
+                let result_typ = self.expr_type(expr);
+                let val = self.linearize_constant_arm(expr, taken);
+                if self.types.total_vm_variable_levels(result_typ) > 0 {
+                    let merged = self.alloc_merged_vm_groups(result_typ);
+                    self.store_vm_arm_dims(taken, &merged);
+                    self.ternary_vm_groups
+                        .insert(expr as *const Expr as usize, merged);
+                }
+                return val;
             }
         }
 
         let result_typ = self.expr_type(expr);
+        let has_vm = self.types.total_vm_variable_levels(result_typ) > 0;
 
         // A complex result travels by address, which neither path below can
         // produce -- so it gets its own.
@@ -6324,7 +6441,8 @@ impl<'a> Linearizer<'a> {
             (result_typ, self.types.value_bits(result_typ))
         };
 
-        if self.is_speculatable_arm(then_expr, result_typ)
+        if !has_vm
+            && self.is_speculatable_arm(then_expr, result_typ)
             && self.is_speculatable_arm(else_expr, result_typ)
             && size <= Bits::new(64)
         {
@@ -6341,23 +6459,36 @@ impl<'a> Linearizer<'a> {
             ));
             result
         } else {
-            // Impure: use control flow + phi for proper short-circuit evaluation.
-            // Each arm is converted inside its own block, where it is the only
-            // thing evaluated.
+            // Impure (or VM-typed, where each arm records its own runtime
+            // dimension into shared merged slots): use control flow + phi.
+            let merged_vm = has_vm.then(|| self.alloc_merged_vm_groups(result_typ));
             let cond_bool = self.linearize_condition(cond);
-            self.emit_diamond(
+            let result = self.emit_diamond(
                 cond_bool,
                 merge_typ,
                 size,
                 |lin| {
                     let val = lin.linearize_expr(then_expr);
-                    lin.conditional_arm(val, then_expr, result_typ, aggregate)
+                    let res = lin.conditional_arm(val, then_expr, result_typ, aggregate);
+                    if let Some(ref merged) = merged_vm {
+                        lin.store_vm_arm_dims(then_expr, merged);
+                    }
+                    res
                 },
                 |lin| {
                     let val = lin.linearize_expr(else_expr);
-                    lin.conditional_arm(val, else_expr, result_typ, aggregate)
+                    let res = lin.conditional_arm(val, else_expr, result_typ, aggregate);
+                    if let Some(ref merged) = merged_vm {
+                        lin.store_vm_arm_dims(else_expr, merged);
+                    }
+                    res
                 },
-            )
+            );
+            if let Some(merged) = merged_vm {
+                self.ternary_vm_groups
+                    .insert(expr as *const Expr as usize, merged);
+            }
+            result
         }
     }
 
@@ -6443,11 +6574,22 @@ impl<'a> Linearizer<'a> {
         // The condition is evaluated either way, so only `else_expr` can be
         // the untaken arm whose label keeps it alive.
         if let Some(cond_const) = self.eval_const_expr(cond) {
-            if cond_const == 0 {
-                return self.linearize_constant_arm(expr, else_expr);
-            }
-            if !else_expr.defines_label() {
-                return self.linearize_constant_arm(expr, cond);
+            let taken = if cond_const == 0 {
+                Some(else_expr)
+            } else if !else_expr.defines_label() {
+                Some(cond)
+            } else {
+                None
+            };
+            if let Some(taken) = taken {
+                let val = self.linearize_constant_arm(expr, taken);
+                if self.types.total_vm_variable_levels(result_typ) > 0 {
+                    let merged = self.alloc_merged_vm_groups(result_typ);
+                    self.store_vm_arm_dims(taken, &merged);
+                    self.ternary_vm_groups
+                        .insert(expr as *const Expr as usize, merged);
+                }
+                return val;
             }
         }
 
@@ -6456,6 +6598,9 @@ impl<'a> Linearizer<'a> {
         if self.types.is_complex(result_typ) {
             return self.linearize_complex_elvis(cond, else_expr, cond_typ, result_typ);
         }
+
+        let has_vm = self.types.total_vm_variable_levels(result_typ) > 0;
+        let merged_vm = has_vm.then(|| self.alloc_merged_vm_groups(result_typ));
 
         let size = if self.types.kind(result_typ) == TypeKind::Function {
             Bits::new(64)
@@ -6470,7 +6615,7 @@ impl<'a> Linearizer<'a> {
 
         // The left operand converted is the value taken where it is nonzero,
         // and converting a zero is exact, so only the right one is asked.
-        if self.is_speculatable_arm(else_expr, result_typ) && size <= Bits::new(64) {
+        if !has_vm && self.is_speculatable_arm(else_expr, result_typ) && size <= Bits::new(64) {
             // No branch here, so both arms are converted in place.
             let then_val = self.convert_conditional_arm(cond_val, cond_typ, result_typ);
             let mut else_val = self.linearize_expr(else_expr);
@@ -6494,17 +6639,32 @@ impl<'a> Linearizer<'a> {
         // and the aarch64 backend then emits a branch on the wrong register.
         // That is a backend defect and is reported as one; this is not the
         // place to depend on it.
-        self.emit_diamond(
+        let result = self.emit_diamond(
             cond_bool,
             result_typ,
             size,
-            |lin| lin.convert_conditional_arm(cond_val, cond_typ, result_typ),
+            |lin| {
+                let res = lin.convert_conditional_arm(cond_val, cond_typ, result_typ);
+                if let Some(ref merged) = merged_vm {
+                    lin.store_vm_arm_dims(cond, merged);
+                }
+                res
+            },
             |lin| {
                 let val = lin.linearize_expr(else_expr);
                 let else_typ = lin.expr_type(else_expr);
-                lin.convert_conditional_arm(val, else_typ, result_typ)
+                let res = lin.convert_conditional_arm(val, else_typ, result_typ);
+                if let Some(ref merged) = merged_vm {
+                    lin.store_vm_arm_dims(else_expr, merged);
+                }
+                res
             },
-        )
+        );
+        if let Some(merged) = merged_vm {
+            self.ternary_vm_groups
+                .insert(expr as *const Expr as usize, merged);
+        }
+        result
     }
 
     /// Lower `__builtin_clrsb` and its wider siblings.
@@ -7660,13 +7820,13 @@ impl<'a> Linearizer<'a> {
                 _ => return None,
             }
         };
-        let (symbol_id, base_depth) = object.vm_index_base(self.types, &|sym, d| {
-            self.vm_groups_of(sym)
+        let (base, base_depth) = object.vm_index_base_any(self.types, &|b, d| {
+            self.vm_groups_of_base(b)
                 .and_then(|groups| Self::vm_dims_at(groups, d + target_offset))
                 .and_then(|(dims, _)| dims.first())
                 .is_some_and(|dim| matches!(dim, VmDim::Sym(_)))
         })?;
-        let groups = self.vm_groups_of(symbol_id)?;
+        let groups = self.vm_groups_of_base(base)?;
         Self::vm_dims_at(groups, base_depth + target_offset)
             .and_then(|(dims, _)| dims.first().copied())
     }

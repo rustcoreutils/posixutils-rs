@@ -4069,7 +4069,19 @@ impl<'a> Linearizer<'a> {
     /// `p - q`, `++p`, `p++`, `p += i` -- rather than each working it out
     /// separately.
     pub(crate) fn pointer_step_bytes(&mut self, ptr_expr: &Expr, ptr_typ: TypeId) -> PseudoId {
-        if let Some(stride) = self.vm_index_stride(ptr_expr) {
+        self.pointer_step_bytes_at(ptr_expr, ptr_typ, 1)
+    }
+
+    /// Bytes that one step of a pointer spans, where the pointer itself is
+    /// reached by `extra_derefs - 1` dereferences of `ptr_expr` (so `1` for
+    /// `p`, and `2` for `&p` or `q` in `atomic_fetch_add(q, n)`).
+    pub(crate) fn pointer_step_bytes_at(
+        &mut self,
+        ptr_expr: &Expr,
+        ptr_typ: TypeId,
+        extra_derefs: isize,
+    ) -> PseudoId {
+        if let Some(stride) = self.vm_index_stride_at(ptr_expr, extra_derefs) {
             return stride;
         }
         let elem_type = self
@@ -4590,10 +4602,14 @@ impl<'a> Linearizer<'a> {
     /// One step spans the object one step further in, whether `ptr_expr` is
     /// a pointer or an array that decays to one.
     fn vm_index_stride(&mut self, ptr_expr: &Expr) -> Option<PseudoId> {
+        self.vm_index_stride_at(ptr_expr, 1)
+    }
+
+    fn vm_index_stride_at(&mut self, ptr_expr: &Expr, extra_derefs: isize) -> Option<PseudoId> {
         let (symbol_id, depth) =
             ptr_expr.vm_index_base(self.types, &|sym| self.vm_groups_of(sym).is_some())?;
         let groups = self.vm_groups_of(symbol_id)?;
-        let (dims, elem) = Self::vm_dims_at(groups, depth + 1)?;
+        let (dims, elem) = Self::vm_dims_at(groups, depth + extra_derefs)?;
         let dims = dims.to_vec();
         self.vm_extent_size(&dims, elem)
     }
@@ -7033,8 +7049,9 @@ impl<'a> Linearizer<'a> {
             && self.types.is_integer(value_typ)
             && matches!(op, GnuAtomicOp::Add | GnuAtomicOp::Sub);
         let (operand, operand_typ) = if is_ptr_arith {
+            let scale = self.pointer_step_bytes_at(ptr, elem_typ, 2);
             (
-                self.scale_pointer_addend(elem_typ, value_typ, raw),
+                self.scale_pointer_addend(scale, value_typ, raw),
                 self.types.long_id,
             )
         } else {

@@ -944,8 +944,9 @@ impl Linearizer<'_> {
             && self.types.is_integer(value_typ)
             && matches!(op, AssignOp::AddAssign | AssignOp::SubAssign);
         let (operand, value_typ) = if is_ptr_arith {
+            let scale = self.pointer_step_bytes(target, target_typ);
             (
-                self.scale_pointer_addend(target_typ, value_typ, rhs),
+                self.scale_pointer_addend(scale, value_typ, rhs),
                 self.types.long_id,
             )
         } else {
@@ -960,16 +961,14 @@ impl Linearizer<'_> {
         Some(self.compound_assign_value(&ca, old, operand))
     }
 
-    /// Scale an integer addend by the pointee size, for `p += n`.
+    /// Scale an integer addend by the pointee stride, for `p += n` and atomic
+    /// fetch-add/sub on pointer objects.
     pub(crate) fn scale_pointer_addend(
         &mut self,
-        ptr_typ: TypeId,
+        scale: PseudoId,
         value_typ: TypeId,
         rhs: PseudoId,
     ) -> PseudoId {
-        let elem_type = self.types.base_type(ptr_typ).unwrap_or(self.types.char_id);
-        let elem_size = self.types.byte_size(elem_type);
-        let scale = self.emit_const(i128::from(elem_size.get()), self.types.long_id);
         let extended = self.emit_convert(rhs, value_typ, self.types.long_id);
         let scaled = self.alloc_reg_pseudo();
         self.emit(Instruction::binop(
@@ -1011,7 +1010,7 @@ impl Linearizer<'_> {
         // including its conversion of the result, which is what makes `++b` on
         // an `_Atomic _Bool` still yield 0 or 1.
         let is_ptr_arith = self.types.kind(typ) == TypeKind::Pointer;
-        let delta = self.incdec_delta(typ);
+        let delta = self.incdec_delta(operand, typ);
         let delta_typ = if is_ptr_arith {
             self.types.long_id
         } else {
@@ -1034,12 +1033,11 @@ impl Linearizer<'_> {
         Some(self.compound_assign_value(&ca, old, delta))
     }
 
-    /// The amount `++`/`--` steps by: the pointee size for a pointer, else 1.
-    pub(crate) fn incdec_delta(&mut self, typ: TypeId) -> PseudoId {
+    /// The amount `++`/`--` steps by: the pointee size (runtime stride for
+    /// variably modified pointees) for a pointer, else 1.
+    pub(crate) fn incdec_delta(&mut self, operand: &Expr, typ: TypeId) -> PseudoId {
         if self.types.kind(typ) == TypeKind::Pointer {
-            let elem = self.types.base_type(typ).unwrap_or(self.types.char_id);
-            let bytes = self.types.byte_size(elem).to_usize().max(1);
-            return self.emit_const(bytes as i128, self.types.long_id);
+            return self.pointer_step_bytes(operand, typ);
         }
         if self.types.is_float(typ) {
             return self.emit_fconst(FloatVal::from_f64(1.0), typ);

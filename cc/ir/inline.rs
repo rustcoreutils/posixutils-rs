@@ -876,7 +876,9 @@ impl<'a> InlineContext<'a> {
                     self.pseudo_map.insert(callee_id, mapped);
                     return mapped;
                 } else {
-                    // Missing argument - shouldn't happen in valid code
+                    // Missing argument (e.g. an unprototyped / K&R call with
+                    // fewer arguments than callee parameters): materialized as
+                    // `PseudoKind::Undef` by `clone_callee_pseudos`.
                     self.alloc_pseudo_id()
                 }
             }
@@ -910,8 +912,12 @@ impl<'a> InlineContext<'a> {
         let new_id = self.remap_pseudo(callee_pseudo.id, callee_func);
 
         let new_kind = match &callee_pseudo.kind {
-            PseudoKind::Arg(_) => {
-                unreachable!("clone_callee_pseudos skips Arg pseudos before calling clone_pseudo")
+            PseudoKind::Arg(n) => {
+                debug_assert!(
+                    (*n as usize) >= self.call_args.len(),
+                    "clone_callee_pseudos skips supplied Arg pseudos before calling clone_pseudo"
+                );
+                PseudoKind::Undef
             }
             PseudoKind::Sym(name) => {
                 // Only mangle local variable names - keep global symbols unchanged
@@ -1212,8 +1218,10 @@ fn clone_callee_blocks(
 fn clone_callee_pseudos(ctx: &mut InlineContext, callee: &Function) -> Vec<Pseudo> {
     let mut pseudos = Vec::with_capacity(callee.pseudos.len());
     for callee_pseudo in &callee.pseudos {
-        if matches!(callee_pseudo.kind, PseudoKind::Arg(_)) {
-            continue;
+        if let PseudoKind::Arg(n) = callee_pseudo.kind {
+            if (n as usize) < ctx.call_args.len() {
+                continue;
+            }
         }
         if ctx.pseudo_map.contains_key(&callee_pseudo.id) {
             let new_pseudo = ctx.clone_pseudo(callee_pseudo, callee);

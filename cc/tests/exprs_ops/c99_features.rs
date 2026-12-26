@@ -1765,3 +1765,323 @@ int main(void) {
 "#;
     compile_and_run_everywhere("short_circuit_constant_rhs_dead_branch", code);
 }
+
+/// Parameter VLA extents must be recorded in parameter declaration order so
+/// that a later parameter's discarded outer dimension (e.g. `c[sizeof(*b)]` in
+/// `gcc.dg/vla-5.c`) can take `sizeof` of an earlier VLA parameter.
+#[test]
+fn vla_param_discarded_dim_uses_earlier_param() {
+    let code = r#"
+#include <stddef.h>
+
+static size_t seen_size;
+
+static size_t record(size_t sz) {
+    seen_size = sz;
+    return sz;
+}
+
+int foo6(int a, int b[*][*], int c[static sizeof(*b)]);
+int foo6(int a, int b[a][a], int c[record(sizeof(*b))]) {
+    (void)c;
+    return (int)sizeof(*b);
+}
+
+/* Also verify a later parameter's both discarded and retained dimensions can
+   reference an earlier VLA parameter's sizeof. */
+int later_param_check(int r, int c, int a[r][c], int b[record(sizeof(*a))][sizeof(*a)]) {
+    return (int)(sizeof(*a) + sizeof(*b));
+}
+
+int main(void) {
+    int grid[4][4];
+    int flat[16];
+    if (foo6(4, grid, flat) != (int)(4 * sizeof(int))) return 1;
+    if (seen_size != 4 * sizeof(int)) return 2;
+
+    int a2[2][3];
+    int b4[12][12];
+    seen_size = 0;
+    if (later_param_check(2, 3, a2, b4) != (int)(3 * sizeof(int) + 3 * sizeof(int) * sizeof(int)))
+        return 3;
+    if (seen_size != 3 * sizeof(int)) return 4;
+    return 0;
+}
+"#;
+    compile_and_run_everywhere("vla_param_discarded_dim_uses_earlier_param", code);
+}
+
+/// Conditional expressions whose composite type combines a pointer to an
+/// incomplete array (`Ti (*qi)[]`) with a pointer to a VLA (`Ti (*qv)[i]`)
+/// where the element type `Ti` is itself a variably modified typedef must
+/// resolve the outer VLA extent from the complete arm regardless of operand
+/// order (`gcc.dg/c99-vla-2.c`).
+#[test]
+fn vla_composite_conditional_with_incomplete_array() {
+    let code = r#"
+#include <stddef.h>
+
+static int check(int i, int j) {
+    typedef int (*Ti)[i];
+    typedef int (*Tj)[j];
+    Ti (*qv)[i];
+    Ti (*qi)[];
+    Tj (*rv)[j];
+    Tj (*ri)[];
+
+    if (sizeof(*(i ? qv : qi)) != (size_t)i * sizeof(Ti)) return 1;
+    if (sizeof(*(i ? qi : qv)) != (size_t)i * sizeof(Ti)) return 2;
+    if (sizeof(*(i ? rv : qi)) != (size_t)j * sizeof(Tj)) return 3;
+    if (sizeof(*(i ? qi : rv)) != (size_t)j * sizeof(Tj)) return 4;
+    if (sizeof(*(i ? ri : qv)) != (size_t)i * sizeof(Ti)) return 5;
+    if (sizeof(*(i ? qv : ri)) != (size_t)i * sizeof(Ti)) return 6;
+
+    /* Pointer arithmetic on the composite conditional pointer too */
+    Ti buf[i];
+    qv = &buf;
+    qi = (Ti (*)[])&buf;
+    Ti (*p)[i] = (i ? qi : qv);
+    if ((char *)(p + 1) - (char *)p != (ptrdiff_t)((size_t)i * sizeof(Ti))) return 7;
+    if ((char *)((i ? qi : qv) + 1) - (char *)(i ? qi : qv)
+        != (ptrdiff_t)((size_t)i * sizeof(Ti))) return 8;
+
+    /* typeof of dereferenced composite conditional */
+    __typeof__(*(i ? qi : qv)) copy;
+    if (sizeof(copy) != (size_t)i * sizeof(Ti)) return 9;
+
+    return 0;
+}
+
+int main(void) {
+    if (check(3, 5) != 0) return 1;
+    if (check(7, 2) != 0) return 2;
+    return 0;
+}
+"#;
+    compile_and_run_everywhere("vla_composite_conditional_with_incomplete_array", code);
+}
+
+/// Function and function-pointer parameters/locals returning pointers to VLAs
+/// (`int (*a(void))[n]` and `int (*(*b)(void))[n]`, `gcc.dg/pr108423-3.c` and
+/// `gcc.dg/pr108423-4.c`) must retain their return-type VM extents across
+/// calls for `sizeof`, indexing, and pointer arithmetic.
+#[test]
+fn vla_function_pointer_returning_ptr_to_vla() {
+    let code = r#"
+#include <stddef.h>
+
+static int calls;
+static int backing[3][4];
+
+static int (*get_rows(void))[4] {
+    calls++;
+    return backing;
+}
+
+static int check_ptr_param(int n, int (*(*b)(void))[n]) {
+    if (sizeof(*(*b)()) != (size_t)n * sizeof(int)) return 1;
+    if (sizeof(*b()) != (size_t)n * sizeof(int)) return 2;
+    if (sizeof(*(**b)()) != (size_t)n * sizeof(int)) return 3;
+
+    int (*(*local_fp)(void))[n] = b;
+    if (sizeof(*local_fp()) != (size_t)n * sizeof(int)) return 4;
+
+    if (b()[2][1] != 21) return 5;
+    if ((char *)(b() + 1) - (char *)b() != (ptrdiff_t)((size_t)n * sizeof(int))) return 6;
+    return 0;
+}
+
+static int check_fn_param(int n, int (*a(void))[n]) {
+    if (sizeof(*a()) != (size_t)n * sizeof(int)) return 10;
+    if (a()[1][3] != 13) return 11;
+    return 0;
+}
+
+int main(void) {
+    for (int r = 0; r < 3; r++)
+        for (int c = 0; c < 4; c++)
+            backing[r][c] = r * 10 + c;
+
+    calls = 0;
+    if (check_ptr_param(4, (int (*(*)(void))[4])get_rows) != 0) return 1;
+    /* 4 sizeof calls + 1 index call + 2 ptr-diff calls = 7 calls */
+    if (calls != 7) return 2;
+
+    calls = 0;
+    if (check_fn_param(4, get_rows) != 0) return 3;
+    if (calls != 2) return 4;
+    return 0;
+}
+"#;
+    compile_and_run_everywhere("vla_function_pointer_returning_ptr_to_vla", code);
+}
+
+/// `__func__` in functions whose names contain UCNs or UTF-8 characters
+/// (`gcc.dg/ucnid-9.c`, `gcc.dg/ucnid-9-utf8.c`) must emit the UTF-8 byte
+/// sequence matching `sizeof(__func__)` and string literals, rather than
+/// truncating each Unicode scalar value with `c as u8`.
+#[test]
+fn c99_func_name_utf8_ucn_identifiers() {
+    let code = r#"
+#include <string.h>
+
+static int check_eacute(void);
+
+static int \u00e9(void) {
+    static const char *p = __func__;
+    if (sizeof(__func__) != 3) return 1;
+    if (strcmp(__func__, "\u00e9") != 0) return 2;
+    if (strcmp(p, "\u00e9") != 0) return 3;
+    if ((unsigned char)__func__[0] != 0xc3) return 4;
+    if ((unsigned char)__func__[1] != 0xa9) return 5;
+    if (__func__[2] != 0) return 6;
+    return 0;
+}
+
+static int caf\u00e9(void) {
+    if (sizeof(__func__) != 6) return 10;
+    if (strcmp(__func__, "caf\u00e9") != 0) return 11;
+    return 0;
+}
+
+static int \u4e2d\u6587(void) {
+    if (sizeof(__func__) != 7) return 20;
+    if (strcmp(__func__, "\u4e2d\u6587") != 0) return 21;
+    if ((unsigned char)__func__[0] != 0xe4) return 22;
+    if ((unsigned char)__func__[1] != 0xb8) return 23;
+    if ((unsigned char)__func__[2] != 0xad) return 24;
+    return 0;
+}
+
+static int check_eacute(void) {
+    int r;
+    if ((r = \u00e9()) != 0) return r;
+    if ((r = caf\u00e9()) != 0) return r;
+    if ((r = \u4e2d\u6587()) != 0) return r;
+    return 0;
+}
+
+int main(void) {
+    return check_eacute();
+}
+"#;
+    compile_and_run_everywhere("c99_func_name_utf8_ucn_identifiers", code);
+}
+
+/// Conditional expressions whose result has a variably modified type
+/// (`gcc.dg/vla-tert-1.c`) must evaluate only the selected arm's dimension
+/// expressions and yield the selected arm's runtime size for `sizeof` and
+/// pointer arithmetic.
+#[test]
+fn vla_conditional_selects_branch_extent() {
+    let code = r#"
+#include <stddef.h>
+
+static int fc[2];
+
+static int f(int s, int idx) {
+    fc[idx]++;
+    return s;
+}
+
+int main(void) {
+    /* Two VLA type-names, runtime condition */
+    volatile int c = 0;
+    fc[0] = fc[1] = 0;
+    if (sizeof(*(c ? (char (*)[f(5, 0)])0 : (char (*)[f(3, 1)])0)) != 3) return 1;
+    if (fc[0] != 0 || fc[1] != 1) return 2;
+
+    c = 1;
+    fc[0] = fc[1] = 0;
+    if (sizeof(*(c ? (char (*)[f(5, 0)])0 : (char (*)[f(3, 1)])0)) != 5) return 3;
+    if (fc[0] != 1 || fc[1] != 0) return 4;
+
+    /* Two pre-declared VLA pointers, constant and runtime conditions */
+    int n = 5, m = 3;
+    char (*p1)[n] = 0;
+    char (*p2)[m] = 0;
+    if (sizeof(*(0 ? p1 : p2)) != 3) return 5;
+    if (sizeof(*(1 ? p1 : p2)) != 5) return 6;
+    c = 0;
+    if (sizeof(*(c ? p1 : p2)) != 3) return 7;
+    if ((char *)((c ? p1 : p2) + 1) - (char *)(c ? p1 : p2) != 3) return 8;
+    c = 1;
+    if (sizeof(*(c ? p1 : p2)) != 5) return 9;
+    if ((char *)((c ? p1 : p2) + 1) - (char *)(c ? p1 : p2) != 5) return 10;
+
+    /* VLA + incomplete array: selected arm evaluated, unselected arm untouched */
+    c = 0;
+    fc[0] = fc[1] = 0;
+    if (sizeof(*(c ? (char (*)[])0 : (char (*)[f(3, 1)])0)) != 3) return 11;
+    if (fc[0] != 0 || fc[1] != 1) return 12;
+
+    c = 1;
+    fc[0] = fc[1] = 0;
+    (void)sizeof(*(c ? (char (*)[])0 : (char (*)[f(3, 1)])0));
+    if (fc[0] != 0 || fc[1] != 0) return 13;
+
+    /* Nested conditional */
+    int k = 7;
+    char (*p3)[k] = 0;
+    volatile int c2 = 0;
+    c = 1;
+    if (sizeof(*(c ? (c2 ? p1 : p2) : p3)) != 3) return 14;
+    c = 0;
+    if (sizeof(*(c ? (c2 ? p1 : p2) : p3)) != 7) return 15;
+
+    /* Reversed incomplete arm: c ? (char(*)[f(5,0)])0 : (char(*)[])0 */
+    c = 0;
+    fc[0] = fc[1] = 0;
+    (void)sizeof(*(c ? (char (*)[f(5, 0)])0 : (char (*)[])0));
+    if (fc[0] != 0 || fc[1] != 0) return 16;
+
+    c = 1;
+    fc[0] = fc[1] = 0;
+    if (sizeof(*(c ? (char (*)[f(5, 0)])0 : (char (*)[])0)) != 5) return 17;
+    if (fc[0] != 1 || fc[1] != 0) return 18;
+
+    /* Null pointer arm with pre-declared VLA pointer + __auto_type */
+    c = 1;
+    __auto_type np = (c ? (void *)0 : p2);
+    if (sizeof(*np) != 3) return 19;
+    if (sizeof(*(1 ? (void *)0 : p2)) != 3) return 20;
+
+    /* __typeof__ on VM conditional (cloned AST nodes via VmObjectExtent) */
+    c = 0;
+    {
+        __typeof__(*(c ? p1 : p2)) copy0;
+        if (sizeof(copy0) != 3) return 21;
+    }
+    c = 1;
+    {
+        __typeof__(*(c ? p1 : p2)) copy1;
+        if (sizeof(copy1) != 5) return 22;
+    }
+    c = 0;
+    fc[0] = fc[1] = 0;
+    {
+        __typeof__(*(c ? (char (*)[f(5, 0)])0 : (char (*)[f(3, 1)])0)) copy2;
+        if (sizeof(copy2) != 3) return 23;
+        if (fc[0] != 0 || fc[1] != 1) return 24;
+    }
+
+    /* GNU Elvis `a ?: b` with VM pointers */
+    char buf1[n], buf2[m];
+    char (*q1)[n] = &buf1;
+    char (*q2)[m] = &buf2;
+    char (*qnull)[n] = 0;
+    if (sizeof(*(qnull ?: q2)) != 3) return 25;
+    if (sizeof(*(q1 ?: q2)) != 5) return 26;
+
+    /* Incomplete outer + variable inner (`int (*)[][m]`) paired with `int (*)[n][m]` */
+    int (*inc2d)[][m] = 0;
+    int (*vla2d)[n][m] = 0;
+    c = 1;
+    if (sizeof(*(c ? inc2d : vla2d)) != (size_t)n * (size_t)m * sizeof(int)) return 27;
+    if (sizeof(*(1 ? inc2d : vla2d)) != (size_t)n * (size_t)m * sizeof(int)) return 28;
+
+    return 0;
+}
+"#;
+    compile_and_run_everywhere("vla_conditional_selects_branch_extent", code);
+}

@@ -253,7 +253,12 @@ pub enum MacroTokenValue {
     Paste,
     /// `__VA_ARGS__`, or the GNU name standing in for it. The variadic
     /// arguments begin at `params.len()`; nothing is carried here.
-    VaArgs,
+    /// `__VA_ARGS__` (or GNU named variadic); `keep_leading_ws` is true when
+    /// lowered from GNU `, ## __VA_ARGS__`, where spacing after `,` follows the
+    /// call site rather than the macro body's space after `##`.
+    VaArgs {
+        keep_leading_ws: bool,
+    },
     /// The start of a `__VA_OPT__(...)` group.
     ///
     /// Flat markers rather than a nested list, because the substitution loop's
@@ -1884,8 +1889,18 @@ impl<'a> Preprocessor<'a> {
         active: &[StringId],
         idents: &mut IdentTable,
     ) -> Vec<Token> {
+        self.preprocess_with_active_trailing(tokens, active, idents)
+            .0
+    }
+
+    pub(super) fn preprocess_with_active_trailing(
+        &mut self,
+        tokens: Vec<Token>,
+        active: &[StringId],
+        idents: &mut IdentTable,
+    ) -> (Vec<Token>, bool) {
         let saved = std::mem::replace(&mut self.guard_state, IncludeGuardState::Invalid);
-        let out = self.preprocess_inner(tokens, active, idents);
+        let out = self.preprocess_inner_with_trailing(tokens, active, idents);
         self.guard_state = saved;
         out
     }
@@ -1913,6 +1928,16 @@ impl<'a> Preprocessor<'a> {
         active: &[StringId],
         idents: &mut IdentTable,
     ) -> Vec<Token> {
+        self.preprocess_inner_with_trailing(tokens, active, idents)
+            .0
+    }
+
+    fn preprocess_inner_with_trailing(
+        &mut self,
+        tokens: Vec<Token>,
+        active: &[StringId],
+        idents: &mut IdentTable,
+    ) -> (Vec<Token>, bool) {
         let mut output = Vec::new();
         // Tracks `defined X` / `defined ( X )` so the operand escapes macro
         // expansion; inert outside a controlling expression.
@@ -2039,9 +2064,10 @@ impl<'a> Preprocessor<'a> {
                                     continue;
                                 }
                                 cursor.push_expansion_for(
-                                    expanded,
+                                    expanded.tokens,
                                     token.pos.whitespace(),
                                     token.pos.newline(),
+                                    expanded.trailing_ws,
                                     Some(macro_id),
                                 );
                                 continue;
@@ -2062,7 +2088,7 @@ impl<'a> Preprocessor<'a> {
             }
         }
 
-        output
+        (output, cursor.has_pending_whitespace())
     }
 
     /// Macro-replace what `cursor` holds next until it no longer starts with
@@ -2100,9 +2126,10 @@ impl<'a> Preprocessor<'a> {
             match self.try_expand_macro(&name, &token, cursor, idents) {
                 Some(expanded) if self.charge_expansion(token.pos) => {
                     cursor.push_expansion_for(
-                        expanded,
+                        expanded.tokens,
                         token.pos.whitespace(),
                         token.pos.newline(),
+                        expanded.trailing_ws,
                         Some(macro_id),
                     );
                 }

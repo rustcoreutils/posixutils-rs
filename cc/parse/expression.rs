@@ -342,8 +342,11 @@ impl<'a> Parser<'a> {
                 cond,
                 then_expr,
                 else_expr,
+                ..
             } => alike(cond) && alike(then_expr) && alike(else_expr),
-            ExprKind::CondElvis { cond, else_expr } => alike(cond) && alike(else_expr),
+            ExprKind::CondElvis {
+                cond, else_expr, ..
+            } => alike(cond) && alike(else_expr),
             ExprKind::Member { expr, .. }
             | ExprKind::Arrow { expr, .. }
             | ExprKind::Cast { expr, .. }
@@ -692,9 +695,11 @@ impl<'a> Parser<'a> {
                     };
 
                     let pos = cond.pos;
+                    let vm_sym = p.alloc_vm_expr_symbol(typ);
                     let e = ExprKind::CondElvis {
                         cond: Box::new(cond),
                         else_expr: Box::new(else_expr),
+                        vm_sym,
                     };
                     return Ok(Expr {
                         typ,
@@ -730,10 +735,12 @@ impl<'a> Parser<'a> {
                 let typ = p.conditional_result_type(&then_expr, &else_expr, colon_pos);
 
                 let pos = cond.pos;
+                let vm_sym = p.alloc_vm_expr_symbol(typ);
                 let e = ExprKind::Conditional {
                     cond: Box::new(cond),
                     then_expr: Box::new(then_expr),
                     else_expr: Box::new(else_expr),
+                    vm_sym,
                 };
                 Ok(Expr {
                     typ,
@@ -1099,6 +1106,17 @@ impl<'a> Parser<'a> {
 
         // No unary operator, parse postfix
         self.parse_postfix_expr()
+    }
+
+    /// Allocate a clone-stable unnamed symbol for a conditional expression
+    /// whose composite result type is variably modified, so merged branch
+    /// extents survive AST cloning (e.g. `__typeof__` / `VmObjectExtent`).
+    fn alloc_vm_expr_symbol(&mut self, typ: Option<TypeId>) -> Option<crate::symbol::SymbolId> {
+        let typ = typ.filter(|&t| self.types.total_vm_variable_levels(t) > 0)?;
+        let mut sym = Symbol::typedef(StringId::EMPTY, typ, self.symbols.depth())
+            .with_variably_modified_array(true);
+        sym.defined = false;
+        self.symbols.declare(sym).ok()
     }
 
     /// `value`, whose type was written as a type-name with the size

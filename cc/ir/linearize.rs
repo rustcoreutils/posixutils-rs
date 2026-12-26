@@ -70,13 +70,16 @@ enum Evaluation {
 ///
 /// A variably-modified type can mix constant and run-time extents
 /// (`int a[n][3][m]`), so each level records which it is.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum VmDim {
     /// An extent known at compile time.
     Const(usize),
     /// An extent computed at run time and kept in a hidden local, so it
     /// survives SSA and can be reloaded at each use.
     Sym(PseudoId),
+    /// An incomplete (`[]`) or unsupplied array dimension whose extent is not
+    /// known at this declaration.
+    Unknown,
 }
 
 /// A vector parameter that arrives as its aggregate carrier, or by
@@ -2685,26 +2688,21 @@ impl<'a> Linearizer<'a> {
         // adjustment there is no size left to record. C17 6.9.1p10 evaluates
         // it, so `int sub(int i, int array[i++])` must leave `i` at 11.
         //
-        // Ahead of the extent recording below so the expressions run in the
-        // order they were written, and cloned because the loop needs `self`.
-        let discarded: Vec<Expr> = func
-            .params
-            .iter()
-            .flat_map(|p| p.discarded_dims.iter().cloned())
-            .collect();
-        for dim in &discarded {
-            self.linearize_expr(dim);
-        }
-
+        // Evaluate each parameter's discarded outer dimension and record its
+        // retained VM extents in parameter declaration order (C17 6.9.1p10).
+        // Evaluating per parameter ensures both that `int sub(int i, int a[i++])`
+        // runs side effects in source order and that a later parameter's
+        // discarded dimension (e.g. `int f(int a, int b[a][a], int c[sizeof(*b)])`)
+        // already sees earlier parameters' recorded VM extents.
         for param in &func.params {
-            if param.vm_dims.is_empty() {
-                continue;
+            for dim in &param.discarded_dims {
+                self.linearize_expr(dim);
             }
-            let Some(symbol_id) = param.symbol else {
-                continue;
-            };
-            let vm_dims = param.vm_dims.clone();
-            self.record_pointee_extents(symbol_id, param.typ, &vm_dims);
+            if !param.vm_dims.is_empty() {
+                if let Some(symbol_id) = param.symbol {
+                    self.record_pointee_extents(symbol_id, param.typ, &param.vm_dims);
+                }
+            }
         }
 
         // Linearize body
@@ -3227,6 +3225,7 @@ impl<'a> Linearizer<'a> {
                 cond,
                 then_expr,
                 else_expr,
+                ..
             } => {
                 let typ = self.expr_type(expr);
                 self.is_pure_expr(cond, how, budget)
@@ -3236,7 +3235,9 @@ impl<'a> Linearizer<'a> {
 
             // `a ?: b` evaluates `a` once and `b` only when `a` is false, so
             // it is pure exactly when both are.
-            ExprKind::CondElvis { cond, else_expr } => {
+            ExprKind::CondElvis {
+                cond, else_expr, ..
+            } => {
                 self.is_pure_expr(cond, how, budget)
                     && self.is_pure_arm(else_expr, self.expr_type(expr), how, budget)
             }
@@ -4069,7 +4070,19 @@ impl<'a> Linearizer<'a> {
     /// `p - q`, `++p`, `p++`, `p += i` -- rather than each working it out
     /// separately.
     pub(crate) fn pointer_step_bytes(&mut self, ptr_expr: &Expr, ptr_typ: TypeId) -> PseudoId {
-        if let Some(stride) = self.vm_index_stride(ptr_expr) {
+        self.pointer_step_bytes_at(ptr_expr, ptr_typ, 1)
+    }
+
+    /// Bytes that one step of a pointer spans, where the pointer itself is
+    /// reached by `extra_derefs - 1` dereferences of `ptr_expr` (so `1` for
+    /// `p`, and `2` for `&p` or `q` in `atomic_fetch_add(q, n)`).
+    pub(crate) fn pointer_step_bytes_at(
+        &mut self,
+        ptr_expr: &Expr,
+        ptr_typ: TypeId,
+        extra_derefs: isize,
+    ) -> PseudoId {
+        if let Some(stride) = self.vm_index_stride_at(ptr_expr, extra_derefs) {
             return stride;
         }
         let elem_type = self
@@ -4108,7 +4121,7 @@ impl<'a> Linearizer<'a> {
             .saturating_sub(vm_exprs.len());
 
         loop {
-            while self.types.kind(cur) == TypeKind::Pointer {
+            while matches!(self.types.kind(cur), TypeKind::Pointer | TypeKind::Function) {
                 let Some(next) = self.types.base_type(cur) else {
                     return groups;
                 };
@@ -4142,7 +4155,7 @@ impl<'a> Linearizer<'a> {
                     ArrayExtent::Variable => exprs.next(),
                 };
                 let Some(size_expr) = size_expr else {
-                    dims.push(VmDim::Const(0));
+                    dims.push(VmDim::Unknown);
                     continue;
                 };
 
@@ -4192,6 +4205,7 @@ impl<'a> Linearizer<'a> {
                     self.emit(Instruction::load(loaded, sym, 0, ulong, Bits::new(64)));
                     loaded
                 }
+                VmDim::Unknown => self.emit_const(0, ulong),
             };
             acc = Some(match acc {
                 None => val,
@@ -4219,7 +4233,7 @@ impl<'a> Linearizer<'a> {
     /// fully-indexed element -- or that every remaining extent is constant, in
     /// which case the type carries its own size and no arithmetic is needed.
     fn vm_extent_size(&mut self, dims: &[VmDim], elem: TypeId) -> Option<PseudoId> {
-        if !dims.iter().any(|d| matches!(d, VmDim::Sym(_))) {
+        if dims.contains(&VmDim::Unknown) || !dims.iter().any(|d| matches!(d, VmDim::Sym(_))) {
             return None;
         }
 
@@ -4590,10 +4604,165 @@ impl<'a> Linearizer<'a> {
     /// One step spans the object one step further in, whether `ptr_expr` is
     /// a pointer or an array that decays to one.
     fn vm_index_stride(&mut self, ptr_expr: &Expr) -> Option<PseudoId> {
-        let (symbol_id, depth) =
-            ptr_expr.vm_index_base(self.types, &|sym| self.vm_groups_of(sym).is_some())?;
+        self.vm_index_stride_at(ptr_expr, 1)
+    }
+
+    /// Allocate shared hidden dimension locals for a conditional expression's
+    /// variably modified result type, one per `ArrayExtent::Variable` level.
+    fn alloc_merged_vm_groups(&mut self, typ: TypeId) -> Vec<VmArrayGroup> {
+        let ulong_type = self.types.ulong_id;
+        let mut groups: Vec<VmArrayGroup> = Vec::new();
+        let mut cur = typ;
+        let mut depth: isize = 0;
+        let mut dim_idx: usize = 0;
+
+        loop {
+            while matches!(self.types.kind(cur), TypeKind::Pointer | TypeKind::Function) {
+                let Some(next) = self.types.base_type(cur) else {
+                    return groups;
+                };
+                cur = next;
+                depth += 1;
+            }
+            if self.types.kind(cur) != TypeKind::Array {
+                break;
+            }
+            let start_depth = depth;
+            let mut dims: Vec<VmDim> = Vec::new();
+            while self.types.kind(cur) == TypeKind::Array {
+                let level = cur;
+                cur = self.types.base_type(level).unwrap_or(self.types.int_id);
+                depth += 1;
+                match self.types.array_extent(level) {
+                    ArrayExtent::Known(n) => dims.push(VmDim::Const(n.to_usize())),
+                    ArrayExtent::Unknown => dims.push(VmDim::Unknown),
+                    ArrayExtent::Variable => {
+                        let dim_sym_id = self.alloc_pseudo();
+                        let dim_var_name = format!("__vla_tern{}.{}", dim_idx, dim_sym_id.0);
+                        dim_idx += 1;
+                        self.synthetic_local(
+                            dim_sym_id,
+                            dim_var_name,
+                            ulong_type,
+                            self.current_bb,
+                            None,
+                        );
+                        dims.push(VmDim::Sym(dim_sym_id));
+                    }
+                }
+            }
+            groups.push(VmArrayGroup {
+                start_depth,
+                dims,
+                elem_type: cur,
+            });
+        }
+        groups
+    }
+
+    /// Look up one `VmDim::Sym` per variable slot of `merged` from `arm` using
+    /// only already-recorded extents in `self`.
+    fn lookup_vm_arm_dims(&self, arm: &Expr, merged: &[VmArrayGroup]) -> Vec<Option<VmDim>> {
+        let mut out = Vec::new();
+        for g in merged {
+            for (j, dim) in g.dims.iter().enumerate() {
+                if !matches!(dim, VmDim::Sym(_)) {
+                    continue;
+                }
+                let level = g.start_depth + j as isize;
+                let src_dim = arm
+                    .vm_index_base(self.types, &|sym, d| {
+                        self.vm_groups_of(sym)
+                            .and_then(|groups| Self::vm_dims_at(groups, d + level))
+                            .and_then(|(dims, _)| dims.first())
+                            .is_some_and(|dim| matches!(dim, VmDim::Sym(_)))
+                    })
+                    .and_then(|(sym, d)| {
+                        let groups = self.vm_groups_of(sym)?;
+                        Self::vm_dims_at(groups, d + level)
+                            .and_then(|(dims, _)| dims.first().copied())
+                    });
+                out.push(src_dim);
+            }
+        }
+        out
+    }
+
+    /// Snapshot dominating pre-declared VM extents from either arm before
+    /// linearizing the conditional's branches, so an incomplete (`[]`) or
+    /// null-pointer arm (`i ? qi : qv`, `c ? (void *)0 : p2`) inherits the
+    /// complete arm's already-recorded extent without ever referencing an
+    /// unevaluated `VmTypeName` inside the untaken branch.
+    fn snapshot_vm_fallback(
+        &self,
+        arm_a: &Expr,
+        arm_b: &Expr,
+        merged: &[VmArrayGroup],
+    ) -> Vec<Option<VmDim>> {
+        let a = self.lookup_vm_arm_dims(arm_a, merged);
+        let b = self.lookup_vm_arm_dims(arm_b, merged);
+        a.into_iter().zip(b).map(|(x, y)| x.or(y)).collect()
+    }
+
+    /// Store one branch's runtime VM extents into `merged`, falling back to
+    /// `fallback` (dominating pre-declared extents) and then `0` for any level
+    /// the branch leaves incomplete (e.g. `c ? (char (*)[])0 : (char (*)[f()])0`).
+    fn store_vm_arm_dims(
+        &mut self,
+        arm: &Expr,
+        merged: &[VmArrayGroup],
+        fallback: &[Option<VmDim>],
+    ) {
+        let ulong_type = self.types.ulong_id;
+        let arm_dims = self.lookup_vm_arm_dims(arm, merged);
+        let mut slot = 0usize;
+        for g in merged {
+            for dim in &g.dims {
+                let VmDim::Sym(dst_sym) = *dim else {
+                    continue;
+                };
+                let src_dim = arm_dims[slot].or(fallback[slot]);
+                slot += 1;
+                let val = self.load_vm_extent(src_dim);
+                self.emit(Instruction::store(
+                    val,
+                    dst_sym,
+                    0,
+                    ulong_type,
+                    Bits::new(64),
+                ));
+            }
+        }
+    }
+
+    /// Register a conditional expression's merged VM groups on its synthetic
+    /// symbol so lookups (including cloned `__typeof__` / `VmObjectExtent`
+    /// nodes and statement-expression escapes) find them uniformly in `locals`.
+    fn register_merged_vm_groups(
+        &mut self,
+        vm_sym: SymbolId,
+        typ: TypeId,
+        groups: Vec<VmArrayGroup>,
+    ) {
+        let mut info = LocalVarInfo::new(LocalBinding::ExtentsOnly, typ);
+        info.vm_groups = groups;
+        self.insert_local(vm_sym, info);
+    }
+
+    fn vm_has_runtime_dims_at(&self, sym: SymbolId, level: isize) -> bool {
+        self.vm_groups_of(sym)
+            .and_then(|groups| Self::vm_dims_at(groups, level))
+            .is_some_and(|(dims, _)| {
+                !dims.contains(&VmDim::Unknown) && dims.iter().any(|d| matches!(d, VmDim::Sym(_)))
+            })
+    }
+
+    fn vm_index_stride_at(&mut self, ptr_expr: &Expr, extra_derefs: isize) -> Option<PseudoId> {
+        let (symbol_id, depth) = ptr_expr.vm_index_base(self.types, &|sym, d| {
+            self.vm_has_runtime_dims_at(sym, d + extra_derefs)
+        })?;
         let groups = self.vm_groups_of(symbol_id)?;
-        let (dims, elem) = Self::vm_dims_at(groups, depth + 1)?;
+        let (dims, elem) = Self::vm_dims_at(groups, depth + extra_derefs)?;
         let dims = dims.to_vec();
         self.vm_extent_size(&dims, elem)
     }
@@ -4620,22 +4789,23 @@ impl<'a> Linearizer<'a> {
     /// whose declaration recorded extents. A pointer's are those of what it
     /// points at, one step further in than the pointer itself.
     pub(crate) fn vm_type_extents(&self, expr: &Expr) -> Option<(Vec<VmDim>, TypeId)> {
-        let (symbol_id, depth) =
-            expr.vm_index_base(self.types, &|sym| self.vm_groups_of(sym).is_some())?;
-        let groups = self.vm_groups_of(symbol_id)?;
         let mut ptr_layers = 0isize;
         let mut cur = self.expr_type(expr);
         while self.types.kind(cur) == TypeKind::Pointer {
             cur = self.types.base_type(cur)?;
             ptr_layers += 1;
         }
+        let (symbol_id, depth) = expr.vm_index_base(self.types, &|sym, d| {
+            self.vm_has_runtime_dims_at(sym, d + ptr_layers)
+        })?;
+        let groups = self.vm_groups_of(symbol_id)?;
         let (dims, elem) = Self::vm_dims_at(groups, depth + ptr_layers)?;
         Some((dims.to_vec(), elem))
     }
 
     /// The extents and innermost element type of the array group starting at
     /// or spanning `level` index/dereference steps into `groups`.
-    fn vm_dims_at(groups: &[VmArrayGroup], level: isize) -> Option<(&[VmDim], TypeId)> {
+    pub(crate) fn vm_dims_at(groups: &[VmArrayGroup], level: isize) -> Option<(&[VmDim], TypeId)> {
         for group in groups {
             if let Ok(off) = usize::try_from(level - group.start_depth) {
                 if off < group.dims.len() {
@@ -5997,10 +6167,12 @@ impl<'a> Linearizer<'a> {
             return label.clone();
         }
         // The name as written, not an asm label: `int f(void) __asm__("g")`
-        // has `__func__` "f", as in gcc.
-        let label = self
-            .module
-            .add_func_name_string(self.str(self.current_func_ident).to_string());
+        // has `__func__` "f", as in gcc. Encode its UTF-8 bytes into the
+        // byte-per-char payload representation that `.rodata` emission and
+        // `strdata` constant folding both expect.
+        let payload =
+            crate::token::lexer::bytes_payload(self.str(self.current_func_ident).as_bytes());
+        let label = self.module.add_func_name_string(payload);
         if !self.current_func_name.is_empty() {
             self.current_func_name_label = Some(label.clone());
         }
@@ -6248,6 +6420,7 @@ impl<'a> Linearizer<'a> {
         cond: &Expr,
         then_expr: &Expr,
         else_expr: &Expr,
+        vm_sym: Option<SymbolId>,
     ) -> PseudoId {
         // A constant condition selects one arm outright, and the other is
         // never evaluated (C17 6.5.15p4). Emitting it anyway is not merely
@@ -6262,6 +6435,8 @@ impl<'a> Linearizer<'a> {
         // Not when the untaken arm defines a label, though: a computed `goto`
         // can still reach it, so it has to be emitted. See
         // [`Expr::defines_label`].
+        let result_typ = self.expr_type(expr);
+        let vm_sym = vm_sym.filter(|_| self.types.total_vm_variable_levels(result_typ) > 0);
         if let Some(holds) = self.constant_condition(cond) {
             let (taken, untaken) = if holds {
                 (then_expr, else_expr)
@@ -6269,11 +6444,21 @@ impl<'a> Linearizer<'a> {
                 (else_expr, then_expr)
             };
             if !untaken.defines_label() {
-                return self.linearize_constant_arm(expr, taken);
+                let merged_and_fallback = vm_sym.map(|sym| {
+                    let merged = self.alloc_merged_vm_groups(result_typ);
+                    let fallback = self.snapshot_vm_fallback(then_expr, else_expr, &merged);
+                    (sym, merged, fallback)
+                });
+                let val = self.linearize_constant_arm(expr, taken);
+                if let Some((sym, merged, fallback)) = merged_and_fallback {
+                    self.store_vm_arm_dims(taken, &merged, &fallback);
+                    self.register_merged_vm_groups(sym, result_typ, merged);
+                }
+                return val;
             }
         }
 
-        let result_typ = self.expr_type(expr);
+        let has_vm = vm_sym.is_some();
 
         // A complex result travels by address, which neither path below can
         // produce -- so it gets its own.
@@ -6303,7 +6488,8 @@ impl<'a> Linearizer<'a> {
             (result_typ, self.types.value_bits(result_typ))
         };
 
-        if self.is_speculatable_arm(then_expr, result_typ)
+        if !has_vm
+            && self.is_speculatable_arm(then_expr, result_typ)
             && self.is_speculatable_arm(else_expr, result_typ)
             && size <= Bits::new(64)
         {
@@ -6320,23 +6506,39 @@ impl<'a> Linearizer<'a> {
             ));
             result
         } else {
-            // Impure: use control flow + phi for proper short-circuit evaluation.
-            // Each arm is converted inside its own block, where it is the only
-            // thing evaluated.
+            // Impure (or VM-typed, where each arm records its own runtime
+            // dimension into shared merged slots): use control flow + phi.
+            let merged_and_fallback = vm_sym.map(|sym| {
+                let merged = self.alloc_merged_vm_groups(result_typ);
+                let fallback = self.snapshot_vm_fallback(then_expr, else_expr, &merged);
+                (sym, merged, fallback)
+            });
             let cond_bool = self.linearize_condition(cond);
-            self.emit_diamond(
+            let result = self.emit_diamond(
                 cond_bool,
                 merge_typ,
                 size,
                 |lin| {
                     let val = lin.linearize_expr(then_expr);
-                    lin.conditional_arm(val, then_expr, result_typ, aggregate)
+                    let res = lin.conditional_arm(val, then_expr, result_typ, aggregate);
+                    if let Some((_, ref merged, ref fallback)) = merged_and_fallback {
+                        lin.store_vm_arm_dims(then_expr, merged, fallback);
+                    }
+                    res
                 },
                 |lin| {
                     let val = lin.linearize_expr(else_expr);
-                    lin.conditional_arm(val, else_expr, result_typ, aggregate)
+                    let res = lin.conditional_arm(val, else_expr, result_typ, aggregate);
+                    if let Some((_, ref merged, ref fallback)) = merged_and_fallback {
+                        lin.store_vm_arm_dims(else_expr, merged, fallback);
+                    }
+                    res
                 },
-            )
+            );
+            if let Some((sym, merged, _)) = merged_and_fallback {
+                self.register_merged_vm_groups(sym, result_typ, merged);
+            }
+            result
         }
     }
 
@@ -6413,20 +6615,36 @@ impl<'a> Linearizer<'a> {
         expr: &Expr,
         cond: &Expr,
         else_expr: &Expr,
+        vm_sym: Option<SymbolId>,
     ) -> PseudoId {
         let result_typ = self.expr_type(expr);
         let cond_typ = self.expr_type(cond);
+        let vm_sym = vm_sym.filter(|_| self.types.total_vm_variable_levels(result_typ) > 0);
 
         // A constant condition picks one side outright and never evaluates the
         // other, for the reason `linearize_ternary` records.
         // The condition is evaluated either way, so only `else_expr` can be
         // the untaken arm whose label keeps it alive.
         if let Some(cond_const) = self.eval_const_expr(cond) {
-            if cond_const == 0 {
-                return self.linearize_constant_arm(expr, else_expr);
-            }
-            if !else_expr.defines_label() {
-                return self.linearize_constant_arm(expr, cond);
+            let taken = if cond_const == 0 {
+                Some(else_expr)
+            } else if !else_expr.defines_label() {
+                Some(cond)
+            } else {
+                None
+            };
+            if let Some(taken) = taken {
+                let merged_and_fallback = vm_sym.map(|sym| {
+                    let merged = self.alloc_merged_vm_groups(result_typ);
+                    let fallback = self.snapshot_vm_fallback(cond, else_expr, &merged);
+                    (sym, merged, fallback)
+                });
+                let val = self.linearize_constant_arm(expr, taken);
+                if let Some((sym, merged, fallback)) = merged_and_fallback {
+                    self.store_vm_arm_dims(taken, &merged, &fallback);
+                    self.register_merged_vm_groups(sym, result_typ, merged);
+                }
+                return val;
             }
         }
 
@@ -6435,6 +6653,9 @@ impl<'a> Linearizer<'a> {
         if self.types.is_complex(result_typ) {
             return self.linearize_complex_elvis(cond, else_expr, cond_typ, result_typ);
         }
+
+        let has_vm = vm_sym.is_some();
+        let merged_vm = vm_sym.map(|sym| (sym, self.alloc_merged_vm_groups(result_typ)));
 
         let size = if self.types.kind(result_typ) == TypeKind::Function {
             Bits::new(64)
@@ -6445,11 +6666,16 @@ impl<'a> Linearizer<'a> {
         // Evaluated here, before either form below, so there is exactly one
         // evaluation on every path.
         let cond_val = self.linearize_expr(cond);
+        // Snapshot after `cond` has been linearized (so any `VmTypeName` in
+        // `cond` dominates both arms) and before `else_expr` is linearized.
+        let fallback_vm = merged_vm
+            .as_ref()
+            .map(|(_, merged)| self.snapshot_vm_fallback(cond, else_expr, merged));
         let cond_bool = self.emit_compare_zero(cond_val, cond_typ);
 
         // The left operand converted is the value taken where it is nonzero,
         // and converting a zero is exact, so only the right one is asked.
-        if self.is_speculatable_arm(else_expr, result_typ) && size <= Bits::new(64) {
+        if !has_vm && self.is_speculatable_arm(else_expr, result_typ) && size <= Bits::new(64) {
             // No branch here, so both arms are converted in place.
             let then_val = self.convert_conditional_arm(cond_val, cond_typ, result_typ);
             let mut else_val = self.linearize_expr(else_expr);
@@ -6473,17 +6699,31 @@ impl<'a> Linearizer<'a> {
         // and the aarch64 backend then emits a branch on the wrong register.
         // That is a backend defect and is reported as one; this is not the
         // place to depend on it.
-        self.emit_diamond(
+        let result = self.emit_diamond(
             cond_bool,
             result_typ,
             size,
-            |lin| lin.convert_conditional_arm(cond_val, cond_typ, result_typ),
+            |lin| {
+                let res = lin.convert_conditional_arm(cond_val, cond_typ, result_typ);
+                if let (Some((_, ref merged)), Some(ref fallback)) = (&merged_vm, &fallback_vm) {
+                    lin.store_vm_arm_dims(cond, merged, fallback);
+                }
+                res
+            },
             |lin| {
                 let val = lin.linearize_expr(else_expr);
                 let else_typ = lin.expr_type(else_expr);
-                lin.convert_conditional_arm(val, else_typ, result_typ)
+                let res = lin.convert_conditional_arm(val, else_typ, result_typ);
+                if let (Some((_, ref merged)), Some(ref fallback)) = (&merged_vm, &fallback_vm) {
+                    lin.store_vm_arm_dims(else_expr, merged, fallback);
+                }
+                res
             },
-        )
+        );
+        if let Some((sym, merged)) = merged_vm {
+            self.register_merged_vm_groups(sym, result_typ, merged);
+        }
+        result
     }
 
     /// Lower `__builtin_clrsb` and its wider siblings.
@@ -7033,8 +7273,9 @@ impl<'a> Linearizer<'a> {
             && self.types.is_integer(value_typ)
             && matches!(op, GnuAtomicOp::Add | GnuAtomicOp::Sub);
         let (operand, operand_typ) = if is_ptr_arith {
+            let scale = self.pointer_step_bytes_at(ptr, elem_typ, 2);
             (
-                self.scale_pointer_addend(elem_typ, value_typ, raw),
+                self.scale_pointer_addend(scale, value_typ, raw),
                 self.types.long_id,
             )
         } else {
@@ -7616,33 +7857,37 @@ impl<'a> Linearizer<'a> {
     }
 
     fn vm_object_variable_dim(&self, object: &Expr, target_var_idx: usize) -> Option<VmDim> {
-        let (symbol_id, base_depth) =
-            object.vm_index_base(self.types, &|sym| self.vm_groups_of(sym).is_some())?;
-        let groups = self.vm_groups_of(symbol_id)?;
         let mut cur = self.expr_type(object);
-        let mut depth = base_depth;
+        let mut offset = 0isize;
         let mut seen = 0usize;
-        loop {
+        let target_offset = loop {
             match self.types.kind(cur) {
-                TypeKind::Pointer => {
+                TypeKind::Pointer | TypeKind::Function => {
                     cur = self.types.base_type(cur)?;
-                    depth += 1;
+                    offset += 1;
                 }
                 TypeKind::Array => {
                     if self.types.array_extent(cur) == ArrayExtent::Variable {
                         if seen == target_var_idx {
-                            return Self::vm_dims_at(groups, depth)
-                                .and_then(|(dims, _)| dims.first().copied());
+                            break offset;
                         }
                         seen += 1;
                     }
                     cur = self.types.base_type(cur)?;
-                    depth += 1;
+                    offset += 1;
                 }
-                _ => break,
+                _ => return None,
             }
-        }
-        None
+        };
+        let (symbol_id, base_depth) = object.vm_index_base(self.types, &|sym, d| {
+            self.vm_groups_of(sym)
+                .and_then(|groups| Self::vm_dims_at(groups, d + target_offset))
+                .and_then(|(dims, _)| dims.first())
+                .is_some_and(|dim| matches!(dim, VmDim::Sym(_)))
+        })?;
+        let groups = self.vm_groups_of(symbol_id)?;
+        Self::vm_dims_at(groups, base_depth + target_offset)
+            .and_then(|(dims, _)| dims.first().copied())
     }
 
     /// Read back an extent recorded by `record_vm_extents`.
@@ -7660,7 +7905,7 @@ impl<'a> Linearizer<'a> {
             // can be: a use is in its scope, and scope begins at the
             // declarator. Nothing measurable is left to do if that ever
             // fails to hold.
-            None => self.emit_const(0, ulong),
+            Some(VmDim::Unknown) | None => self.emit_const(0, ulong),
         }
     }
 
@@ -7878,9 +8123,14 @@ impl<'a> Linearizer<'a> {
                 cond,
                 then_expr,
                 else_expr,
-            } => self.linearize_ternary(expr, cond, then_expr, else_expr),
+                vm_sym,
+            } => self.linearize_ternary(expr, cond, then_expr, else_expr, *vm_sym),
 
-            ExprKind::CondElvis { cond, else_expr } => self.linearize_elvis(expr, cond, else_expr),
+            ExprKind::CondElvis {
+                cond,
+                else_expr,
+                vm_sym,
+            } => self.linearize_elvis(expr, cond, else_expr, *vm_sym),
 
             ExprKind::Call {
                 func,

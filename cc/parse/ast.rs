@@ -998,6 +998,9 @@ pub enum ExprKind {
         cond: Box<Expr>,
         then_expr: Box<Expr>,
         else_expr: Box<Expr>,
+        /// Synthetic clone-stable symbol holding merged runtime VM extents when
+        /// the conditional's result type is variably modified.
+        vm_sym: Option<SymbolId>,
     },
 
     /// GNU `a ?: b` -- a conditional whose middle operand is omitted, so the
@@ -1007,6 +1010,9 @@ pub enum ExprKind {
     CondElvis {
         cond: Box<Expr>,
         else_expr: Box<Expr>,
+        /// Synthetic clone-stable symbol holding merged runtime VM extents when
+        /// the conditional's result type is variably modified.
+        vm_sym: Option<SymbolId>,
     },
 
     /// Function call
@@ -1812,7 +1818,9 @@ pub(crate) fn vm_extent_count(types: &TypeTable, symbols: &SymbolTable, expr: &E
     };
     let levels = types.total_vm_variable_levels(cur);
     let declared_vm = expr
-        .vm_index_base(types, &|root| symbols.get(root).array_is_variably_modified)
+        .vm_index_base(types, &|root, _| {
+            symbols.get(root).array_is_variably_modified
+        })
         .is_some();
     if declared_vm {
         levels
@@ -2795,15 +2803,26 @@ impl Expr {
     /// compile-time size.
     /// Propagates through indexing (including commutative `i[a]`), `*`, `&`,
     /// `++`/`--`, pointer `+`/`-`, `?:`, Elvis, comma, assignment, statement
-    /// expressions, and VM-preserving casts. `is_vm_sym` identifies symbols
-    /// that actually own recorded variably modified extents so non-VM arms
-    /// (such as a null pointer in `c ? p : a`) fall through to the VM arm.
+    /// expressions, calls, and VM-preserving casts. `is_vm_sym` receives
+    /// `(symbol, depth)` and identifies symbols that actually own usable
+    /// variably modified extents at that `depth`, so non-VM arms or arms with
+    /// an incomplete `[]` array at the queried level (such as `i ? qi : qv`)
+    /// fall through to the complete VM arm. At `Conditional` / `CondElvis`
+    /// nodes with a recorded `vm_sym`, that merged symbol is consulted first.
     pub(crate) fn vm_index_base(
         &self,
         types: &TypeTable,
-        is_vm_sym: &impl Fn(SymbolId) -> bool,
+        is_vm_sym: &impl Fn(SymbolId, isize) -> bool,
     ) -> Option<(SymbolId, isize)> {
-        let mut depth = 0isize;
+        self.vm_index_base_from(types, 0, is_vm_sym)
+    }
+
+    fn vm_index_base_from(
+        &self,
+        types: &TypeTable,
+        mut depth: isize,
+        is_vm_sym: &impl Fn(SymbolId, isize) -> bool,
+    ) -> Option<(SymbolId, isize)> {
         let mut cur = self;
         loop {
             match &cur.kind {
@@ -2811,7 +2830,7 @@ impl Expr {
                 | ExprKind::VmTypeName {
                     symbol: symbol_id, ..
                 } => {
-                    return is_vm_sym(*symbol_id).then_some((*symbol_id, depth));
+                    return is_vm_sym(*symbol_id, depth).then_some((*symbol_id, depth));
                 }
                 ExprKind::Index { array, index } => {
                     depth += 1;
@@ -2824,15 +2843,32 @@ impl Expr {
                     op: UnaryOp::Deref,
                     operand,
                 } => {
-                    depth += 1;
+                    // Dereferencing a function designator (`*f`, `**fp`) is a
+                    // no-op in C17 6.3.2.1p4; only pointer dereferences step
+                    // down a level.
+                    if operand
+                        .typ
+                        .is_none_or(|t| types.kind(t) != TypeKind::Function)
+                    {
+                        depth += 1;
+                    }
                     cur = operand;
+                }
+                ExprKind::Call { func, .. } => {
+                    // Calling a function steps across its `Function` return
+                    // type; calling a function pointer also implicitly
+                    // dereferences the pointer first.
+                    let callee_is_ptr =
+                        func.typ.is_some_and(|t| types.kind(t) == TypeKind::Pointer);
+                    depth += if callee_is_ptr { 2 } else { 1 };
+                    cur = func;
                 }
                 ExprKind::Unary {
                     op: UnaryOp::AddrOf,
                     operand,
                 } => {
-                    let (sym, inner) = operand.vm_index_base(types, is_vm_sym)?;
-                    return Some((sym, depth + inner - 1));
+                    depth -= 1;
+                    cur = operand;
                 }
                 ExprKind::Unary {
                     op: UnaryOp::PreInc | UnaryOp::PreDec,
@@ -2863,22 +2899,37 @@ impl Expr {
                 ExprKind::Conditional {
                     then_expr,
                     else_expr,
+                    vm_sym,
                     ..
                 } => {
-                    if let Some((sym, extra)) = then_expr.vm_index_base(types, is_vm_sym) {
-                        return Some((sym, depth + extra));
+                    if let Some(sym) = *vm_sym {
+                        if is_vm_sym(sym, depth) {
+                            return Some((sym, depth));
+                        }
                     }
-                    if let Some((sym, extra)) = else_expr.vm_index_base(types, is_vm_sym) {
-                        return Some((sym, depth + extra));
+                    if let Some(found) = then_expr.vm_index_base_from(types, depth, is_vm_sym) {
+                        return Some(found);
+                    }
+                    if let Some(found) = else_expr.vm_index_base_from(types, depth, is_vm_sym) {
+                        return Some(found);
                     }
                     return None;
                 }
-                ExprKind::CondElvis { cond, else_expr } => {
-                    if let Some((sym, extra)) = cond.vm_index_base(types, is_vm_sym) {
-                        return Some((sym, depth + extra));
+                ExprKind::CondElvis {
+                    cond,
+                    else_expr,
+                    vm_sym,
+                } => {
+                    if let Some(sym) = *vm_sym {
+                        if is_vm_sym(sym, depth) {
+                            return Some((sym, depth));
+                        }
                     }
-                    if let Some((sym, extra)) = else_expr.vm_index_base(types, is_vm_sym) {
-                        return Some((sym, depth + extra));
+                    if let Some(found) = cond.vm_index_base_from(types, depth, is_vm_sym) {
+                        return Some(found);
+                    }
+                    if let Some(found) = else_expr.vm_index_base_from(types, depth, is_vm_sym) {
+                        return Some(found);
                     }
                     return None;
                 }
@@ -2886,11 +2937,11 @@ impl Expr {
                     cur = exprs.last()?;
                 }
                 ExprKind::Assign { target, value, .. } => {
-                    if let Some((sym, extra)) = target.vm_index_base(types, is_vm_sym) {
-                        return Some((sym, depth + extra));
+                    if let Some(found) = target.vm_index_base_from(types, depth, is_vm_sym) {
+                        return Some(found);
                     }
-                    if let Some((sym, extra)) = value.vm_index_base(types, is_vm_sym) {
-                        return Some((sym, depth + extra));
+                    if let Some(found) = value.vm_index_base_from(types, depth, is_vm_sym) {
+                        return Some(found);
                     }
                     return None;
                 }
@@ -3002,6 +3053,7 @@ impl Expr {
             | K::CondElvis {
                 cond: a,
                 else_expr: b,
+                ..
             }
             | K::Index { array: a, index: b }
             | K::VaCopy { dest: a, src: b }
@@ -3014,6 +3066,7 @@ impl Expr {
                 cond: a,
                 then_expr: b,
                 else_expr: c,
+                ..
             } => vec![a, b, c],
             K::CheckedArith { a, b, dest, .. } => vec![a, b, dest.expr()],
             K::GnuAtomicRmw {

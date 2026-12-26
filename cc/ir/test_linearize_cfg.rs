@@ -1072,6 +1072,7 @@ fn test_conditional_short_circuit_arrow() {
             cond: Box::new(cond_eq),
             then_expr: Box::new(zero_expr),
             else_expr: Box::new(arrow_expr),
+            vm_sym: None,
         },
         int_type,
     );

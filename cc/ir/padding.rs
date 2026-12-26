@@ -220,7 +220,11 @@ impl Linearizer<'_> {
             return;
         };
         let ops = padding_ops(&bits);
-        if ops.is_empty() || dims.iter().any(|d| matches!(d, VmDim::Const(0))) {
+        if ops.is_empty()
+            || dims
+                .iter()
+                .any(|d| matches!(d, VmDim::Const(0) | VmDim::Unknown))
+        {
             return;
         }
         let Some(count) = self.vm_extent_product(&dims) else {

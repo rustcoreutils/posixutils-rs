@@ -1069,6 +1069,7 @@ fn test_ternary() {
             cond,
             then_expr,
             else_expr,
+            ..
         } => {
             match cond.kind {
                 ExprKind::Ident(symbol_id) => {

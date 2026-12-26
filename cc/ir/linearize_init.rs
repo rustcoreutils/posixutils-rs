@@ -790,7 +790,9 @@ impl<'a> super::linearize::Linearizer<'a> {
 
             // `a ?: b` in a static initializer. The condition is also the
             // value of the true arm, so folding it needs no temporary.
-            ExprKind::CondElvis { cond, else_expr } => {
+            ExprKind::CondElvis {
+                cond, else_expr, ..
+            } => {
                 match self.const_condition(cond) {
                     Some(true) => return self.ast_init_in_native_order(cond, typ),
                     Some(false) => return self.ast_init_in_native_order(else_expr, typ),
@@ -804,6 +806,7 @@ impl<'a> super::linearize::Linearizer<'a> {
                 cond,
                 then_expr,
                 else_expr,
+                ..
             } => {
                 match self.const_condition(cond) {
                     Some(true) => return self.ast_init_in_native_order(then_expr, typ),

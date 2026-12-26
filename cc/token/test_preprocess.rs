@@ -1974,3 +1974,75 @@ fn test_pragma_operator_destringify() {
         strs
     );
 }
+
+#[test]
+fn test_stringify_empty_macro_whitespace() {
+    // GCC PR 31869 (gcc.dg/cpp/strify5.c): whitespace separated by empty
+    // macro expansions inside arguments, macro bodies, pastes, and __VA_OPT__
+    // must survive into stringification, while leading/trailing spaces on a
+    // raw macro argument are stripped.
+    let preamble = r#"
+#define s0(...) #__VA_ARGS__
+#define s(...) s0(__VA_ARGS__)
+#define EOA
+#define EFA()
+#define EFB() EFA()EFA()
+#define ARG(x) x
+#define PAIR(x, y) x y
+#define SOA EOA EOA
+#define SFB() ARG(EFB() EOA)
+#define SFC() ARG(SOA)
+#define SBe(x) SFB()x
+#define SBf(x) SFC()x
+#define M1(a, b) | a ## b
+#define M2(a, b) a ## b |
+#define M3(a, ...) | __VA_OPT__(y)|
+#define G(...) a __VA_OPT__(x) ## b
+#define F7(...) | __VA_OPT__(x) ## |
+#define CM(...) , ## __VA_ARGS__
+#define ELIDE(fmt, ...) printf(fmt, ## __VA_ARGS__)
+#define F1(...) __VA_OPT__( x )
+#define F3(...) |__VA_OPT__( x )|
+#define Z(...) a __VA_OPT__() ## b
+"#;
+    let cases = [
+        ("|SBe(|)", "| |"),
+        ("|SBf(|)", "| |"),
+        ("|EFA()SBe(|)", "| |"),
+        ("ARG(| EOA)|", "| |"),
+        ("ARG(ARG(| EOA))|", "| |"),
+        ("PAIR(|, EOA)|", "| |"),
+        ("|ARG(EOA |)", "| |"),
+        ("|PAIR(EOA, |)", "| |"),
+        ("|PAIR(, |)", "| |"),
+        ("PAIR(|, )|", "| |"),
+        ("|ARG( |)", "||"),
+        ("ARG(| )|", "||"),
+        ("|ARG( EOA)|", "||"),
+        ("|ARG(EOA )|", "||"),
+        ("M1(,)|", "| |"),
+        ("|M2(,)", "| |"),
+        ("M3(1)", "| |"),
+        ("G()", "a b"),
+        ("F7()", "| |"),
+        ("|CM(x)", "|,x"),
+        ("|CM( x)", "|, x"),
+        ("ELIDE(\"x\", 1, 2)", "printf(\\\"x\\\", 1, 2)"),
+        ("ELIDE(\"x\",1,2)", "printf(\\\"x\\\",1,2)"),
+        ("|F1(1)", "|x"),
+        ("F3(1)", "|x|"),
+        ("Z(1)", "a b"),
+    ];
+    for (expr, want) in cases {
+        let code = format!("{preamble}s({expr})\n");
+        let (tokens, _) = preprocess_str(&code);
+        let got: Vec<&str> = tokens
+            .iter()
+            .filter_map(|t| match &t.value {
+                TokenValue::String(s) => Some(s.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(got, vec![want], "s({expr})");
+    }
+}

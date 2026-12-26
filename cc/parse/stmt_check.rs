@@ -501,14 +501,15 @@ impl StmtChecker<'_> {
                 cond,
                 then_expr,
                 else_expr,
+                ..
             } => {
                 self.expr_is_runtime(cond)
                     || self.expr_is_runtime(then_expr)
                     || self.expr_is_runtime(else_expr)
             }
-            ExprKind::CondElvis { cond, else_expr } => {
-                self.expr_is_runtime(cond) || self.expr_is_runtime(else_expr)
-            }
+            ExprKind::CondElvis {
+                cond, else_expr, ..
+            } => self.expr_is_runtime(cond) || self.expr_is_runtime(else_expr),
             ExprKind::Cast { expr: inner, .. } => self.expr_is_runtime(inner),
             ExprKind::SizeofType(typ, dims) => {
                 super::ast::sizeof_type_is_runtime(self.types, *typ, dims)

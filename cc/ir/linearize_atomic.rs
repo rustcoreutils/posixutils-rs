@@ -851,8 +851,39 @@ impl Linearizer<'_> {
         result
     }
 
-    /// Atomic compound assignment on an `_Atomic _Complex` object via a CAS
-    /// retry loop, returning the address of a detached copy of the new value.
+    /// Compute one step of `(*exp_addr) binop rhs` in complex type `common`
+    /// and convert back to `target_typ` (returning a detached complex temp
+    /// address when `target_typ` is `_Complex`, or a scalar value when
+    /// `target_typ` is a real arithmetic type).
+    fn atomic_complex_step(
+        &mut self,
+        exp_addr: PseudoId,
+        target_typ: TypeId,
+        common: TypeId,
+        binop: BinaryOp,
+        rhs: PseudoId,
+    ) -> PseudoId {
+        let target_is_complex = self.types.is_complex(target_typ);
+        let lhs = if target_is_complex {
+            self.complex_addr_at_precision(exp_addr, target_typ, common)
+        } else {
+            let bits = self.types.value_bits(target_typ);
+            let old = self.alloc_reg_pseudo();
+            self.emit(Instruction::load(old, exp_addr, 0, target_typ, bits));
+            self.promote_real_value_to_complex(old, target_typ, common)
+        };
+        let computed = self.emit_complex_binary(binop, lhs, rhs, common);
+        if target_is_complex {
+            self.complex_addr_at_precision(computed, common, target_typ)
+        } else {
+            self.complex_to_real_at(computed, common, target_typ)
+        }
+    }
+
+    /// Atomic compound assignment involving a `_Complex` operand (either
+    /// `_Atomic _Complex op= rhs` or `_Atomic real op= _Complex`) via a CAS
+    /// retry loop, returning the new value (detached copy address for complex
+    /// targets, scalar value for real targets).
     fn emit_atomic_complex_compound_assign(
         &mut self,
         lv: &AtomicLvalue,
@@ -874,14 +905,12 @@ impl Linearizer<'_> {
         self.link_bb(entry_bb, loop_bb);
         self.switch_bb(loop_bb);
 
-        let lhs = self.complex_addr_at_precision(exp_addr, target_typ, common);
-        let computed = self.emit_complex_binary(binop, lhs, rhs, common);
-        let new_addr = self.complex_addr_at_precision(computed, common, target_typ);
+        let new_val = self.atomic_complex_step(exp_addr, target_typ, common, binop, rhs);
 
         let ok = self.emit_atomic_cas_at(
             lv.addr,
             exp_addr,
-            new_addr,
+            new_val,
             target_typ,
             OPERATOR_ORDER,
             OPERATOR_ORDER,
@@ -893,9 +922,9 @@ impl Linearizer<'_> {
         self.link_bb(cas_bb, loop_bb);
         self.switch_bb(done_bb);
 
-        let old_lhs = self.complex_addr_at_precision(exp_addr, target_typ, common);
-        let final_common = self.emit_complex_binary(binop, old_lhs, rhs, common);
-        self.complex_addr_at_precision(final_common, common, target_typ)
+        // `loop_bb` strictly dominates `done_bb` and `emit_atomic_cas_at`
+        // never mutates `new_val`, so the winning iteration's value is ready.
+        new_val
     }
 }
 
@@ -924,7 +953,8 @@ impl Linearizer<'_> {
             return Some(self.emit_atomic_store(&lv, converted));
         }
 
-        if self.types.is_complex(target_typ) {
+        let value_typ = self.expr_type(value);
+        if self.types.is_complex(target_typ) || self.types.is_complex(value_typ) {
             if let Some(binop) = op.binary_op().filter(|b| {
                 matches!(
                     b,
@@ -935,7 +965,6 @@ impl Linearizer<'_> {
             }
         }
 
-        let value_typ = self.expr_type(value);
         let rhs = self.linearize_expr(value);
 
         // Pointer arithmetic scales by the element size. The ordinary path does
@@ -944,8 +973,9 @@ impl Linearizer<'_> {
             && self.types.is_integer(value_typ)
             && matches!(op, AssignOp::AddAssign | AssignOp::SubAssign);
         let (operand, value_typ) = if is_ptr_arith {
+            let scale = self.pointer_step_bytes(target, target_typ);
             (
-                self.scale_pointer_addend(target_typ, value_typ, rhs),
+                self.scale_pointer_addend(scale, value_typ, rhs),
                 self.types.long_id,
             )
         } else {
@@ -960,16 +990,14 @@ impl Linearizer<'_> {
         Some(self.compound_assign_value(&ca, old, operand))
     }
 
-    /// Scale an integer addend by the pointee size, for `p += n`.
+    /// Scale an integer addend by the pointee stride, for `p += n` and atomic
+    /// fetch-add/sub on pointer objects.
     pub(crate) fn scale_pointer_addend(
         &mut self,
-        ptr_typ: TypeId,
+        scale: PseudoId,
         value_typ: TypeId,
         rhs: PseudoId,
     ) -> PseudoId {
-        let elem_type = self.types.base_type(ptr_typ).unwrap_or(self.types.char_id);
-        let elem_size = self.types.byte_size(elem_type);
-        let scale = self.emit_const(i128::from(elem_size.get()), self.types.long_id);
         let extended = self.emit_convert(rhs, value_typ, self.types.long_id);
         let scaled = self.alloc_reg_pseudo();
         self.emit(Instruction::binop(
@@ -1011,7 +1039,7 @@ impl Linearizer<'_> {
         // including its conversion of the result, which is what makes `++b` on
         // an `_Atomic _Bool` still yield 0 or 1.
         let is_ptr_arith = self.types.kind(typ) == TypeKind::Pointer;
-        let delta = self.incdec_delta(typ);
+        let delta = self.incdec_delta(operand, typ);
         let delta_typ = if is_ptr_arith {
             self.types.long_id
         } else {
@@ -1034,12 +1062,11 @@ impl Linearizer<'_> {
         Some(self.compound_assign_value(&ca, old, delta))
     }
 
-    /// The amount `++`/`--` steps by: the pointee size for a pointer, else 1.
-    pub(crate) fn incdec_delta(&mut self, typ: TypeId) -> PseudoId {
+    /// The amount `++`/`--` steps by: the pointee size (runtime stride for
+    /// variably modified pointees) for a pointer, else 1.
+    pub(crate) fn incdec_delta(&mut self, operand: &Expr, typ: TypeId) -> PseudoId {
         if self.types.kind(typ) == TypeKind::Pointer {
-            let elem = self.types.base_type(typ).unwrap_or(self.types.char_id);
-            let bytes = self.types.byte_size(elem).to_usize().max(1);
-            return self.emit_const(bytes as i128, self.types.long_id);
+            return self.pointer_step_bytes(operand, typ);
         }
         if self.types.is_float(typ) {
             return self.emit_fconst(FloatVal::from_f64(1.0), typ);

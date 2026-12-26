@@ -2013,6 +2013,7 @@ impl TypeTable {
                     cur = of;
                 }
                 TypeData::Pointer { to } => cur = to,
+                TypeData::Function(ref f) => cur = f.ret,
                 _ => break,
             }
         }

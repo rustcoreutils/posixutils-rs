@@ -2029,6 +2029,57 @@ int main(void) {
     c = 0;
     if (sizeof(*(c ? (c2 ? p1 : p2) : p3)) != 7) return 15;
 
+    /* Reversed incomplete arm: c ? (char(*)[f(5,0)])0 : (char(*)[])0 */
+    c = 0;
+    fc[0] = fc[1] = 0;
+    (void)sizeof(*(c ? (char (*)[f(5, 0)])0 : (char (*)[])0));
+    if (fc[0] != 0 || fc[1] != 0) return 16;
+
+    c = 1;
+    fc[0] = fc[1] = 0;
+    if (sizeof(*(c ? (char (*)[f(5, 0)])0 : (char (*)[])0)) != 5) return 17;
+    if (fc[0] != 1 || fc[1] != 0) return 18;
+
+    /* Null pointer arm with pre-declared VLA pointer + __auto_type */
+    c = 1;
+    __auto_type np = (c ? (void *)0 : p2);
+    if (sizeof(*np) != 3) return 19;
+    if (sizeof(*(1 ? (void *)0 : p2)) != 3) return 20;
+
+    /* __typeof__ on VM conditional (cloned AST nodes via VmObjectExtent) */
+    c = 0;
+    {
+        __typeof__(*(c ? p1 : p2)) copy0;
+        if (sizeof(copy0) != 3) return 21;
+    }
+    c = 1;
+    {
+        __typeof__(*(c ? p1 : p2)) copy1;
+        if (sizeof(copy1) != 5) return 22;
+    }
+    c = 0;
+    fc[0] = fc[1] = 0;
+    {
+        __typeof__(*(c ? (char (*)[f(5, 0)])0 : (char (*)[f(3, 1)])0)) copy2;
+        if (sizeof(copy2) != 3) return 23;
+        if (fc[0] != 0 || fc[1] != 1) return 24;
+    }
+
+    /* GNU Elvis `a ?: b` with VM pointers */
+    char buf1[n], buf2[m];
+    char (*q1)[n] = &buf1;
+    char (*q2)[m] = &buf2;
+    char (*qnull)[n] = 0;
+    if (sizeof(*(qnull ?: q2)) != 3) return 25;
+    if (sizeof(*(q1 ?: q2)) != 5) return 26;
+
+    /* Incomplete outer + variable inner (`int (*)[][m]`) paired with `int (*)[n][m]` */
+    int (*inc2d)[][m] = 0;
+    int (*vla2d)[n][m] = 0;
+    c = 1;
+    if (sizeof(*(c ? inc2d : vla2d)) != (size_t)n * (size_t)m * sizeof(int)) return 27;
+    if (sizeof(*(1 ? inc2d : vla2d)) != (size_t)n * (size_t)m * sizeof(int)) return 28;
+
     return 0;
 }
 "#;

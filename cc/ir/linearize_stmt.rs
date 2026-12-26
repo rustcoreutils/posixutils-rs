@@ -609,8 +609,8 @@ impl<'a> super::linearize::Linearizer<'a> {
         {
             return;
         }
-        let Some((src_base, depth)) = init.vm_index_base_any(self.types, &|base, d| {
-            let Some(groups) = self.vm_groups_of_base(base) else {
+        let Some((src_sym, depth)) = init.vm_index_base(self.types, &|sym, d| {
+            let Some(groups) = self.vm_groups_of(sym) else {
                 return false;
             };
             // Prefer an arm whose recorded groups supply runtime dims for
@@ -648,7 +648,7 @@ impl<'a> super::linearize::Linearizer<'a> {
         }) else {
             return;
         };
-        let Some(src_groups) = self.vm_groups_of_base(src_base) else {
+        let Some(src_groups) = self.vm_groups_of(src_sym) else {
             return;
         };
         // A non-array local (e.g. a pointer inferred from a decayed VLA via

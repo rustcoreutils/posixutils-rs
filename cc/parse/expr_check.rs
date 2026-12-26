@@ -1185,14 +1185,15 @@ impl Parser<'_> {
                 cond,
                 then_expr,
                 else_expr,
+                ..
             } => {
                 self.is_integer_constant_expr(cond)
                     && self.is_integer_constant_expr(then_expr)
                     && self.is_integer_constant_expr(else_expr)
             }
-            ExprKind::CondElvis { cond, else_expr } => {
-                self.is_integer_constant_expr(cond) && self.is_integer_constant_expr(else_expr)
-            }
+            ExprKind::CondElvis {
+                cond, else_expr, ..
+            } => self.is_integer_constant_expr(cond) && self.is_integer_constant_expr(else_expr),
             ExprKind::Cast { expr: inner, .. } => {
                 matches!(inner.kind, ExprKind::FloatLit(_)) || self.is_integer_constant_expr(inner)
             }

@@ -457,7 +457,9 @@ fn eval_unnormalized(env: &impl ConstEnv, scope: ConstScope, expr: &Expr) -> Opt
 
         // `a ?: b` folds like `a ? a : b`; at constant-evaluation time `a`
         // has no side effects to duplicate.
-        ExprKind::CondElvis { cond, else_expr } => {
+        ExprKind::CondElvis {
+            cond, else_expr, ..
+        } => {
             let cond_val = eval(env, scope, cond)?;
             if cond_val != 0 {
                 Some(cond_val)
@@ -470,6 +472,7 @@ fn eval_unnormalized(env: &impl ConstEnv, scope: ConstScope, expr: &Expr) -> Opt
             cond,
             then_expr,
             else_expr,
+            ..
         } => {
             if eval_truth(env, scope, cond)? {
                 eval(env, scope, then_expr)
@@ -1313,12 +1316,15 @@ fn chosen_arm<'e>(env: &impl ConstEnv, scope: ConstScope, expr: &'e Expr) -> Opt
             cond,
             then_expr,
             else_expr,
+            ..
         } => Some(if eval_truth(env, scope, cond)? {
             then_expr
         } else {
             else_expr
         }),
-        ExprKind::CondElvis { cond, else_expr } => Some(if eval_truth(env, scope, cond)? {
+        ExprKind::CondElvis {
+            cond, else_expr, ..
+        } => Some(if eval_truth(env, scope, cond)? {
             cond
         } else {
             else_expr

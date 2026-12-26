@@ -922,7 +922,9 @@ impl Linearizer<'_> {
         self.link_bb(cas_bb, loop_bb);
         self.switch_bb(done_bb);
 
-        self.atomic_complex_step(exp_addr, target_typ, common, binop, rhs)
+        // `loop_bb` strictly dominates `done_bb` and `emit_atomic_cas_at`
+        // never mutates `new_val`, so the winning iteration's value is ready.
+        new_val
     }
 }
 

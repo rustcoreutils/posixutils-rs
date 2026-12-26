@@ -858,16 +858,6 @@ pub struct Expr {
     pub const_cache: ConstCache,
 }
 
-/// The origin of a variably modified expression's recorded runtime extents:
-/// either a declared symbol (`Ident` / `VmTypeName`) or a runtime-merged
-/// conditional expression (`Conditional` / `CondElvis`) identified by its AST
-/// node address.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum VmBase {
-    Symbol(SymbolId),
-    Expr(usize),
-}
-
 impl Expr {
     /// Whether this is a string literal of any kind: narrow, wide, `u` or `U`.
     pub fn is_string_literal(&self) -> bool {
@@ -1008,6 +998,9 @@ pub enum ExprKind {
         cond: Box<Expr>,
         then_expr: Box<Expr>,
         else_expr: Box<Expr>,
+        /// Synthetic clone-stable symbol holding merged runtime VM extents when
+        /// the conditional's result type is variably modified.
+        vm_sym: Option<SymbolId>,
     },
 
     /// GNU `a ?: b` -- a conditional whose middle operand is omitted, so the
@@ -1017,6 +1010,9 @@ pub enum ExprKind {
     CondElvis {
         cond: Box<Expr>,
         else_expr: Box<Expr>,
+        /// Synthetic clone-stable symbol holding merged runtime VM extents when
+        /// the conditional's result type is variably modified.
+        vm_sym: Option<SymbolId>,
     },
 
     /// Function call
@@ -2811,40 +2807,22 @@ impl Expr {
     /// `(symbol, depth)` and identifies symbols that actually own usable
     /// variably modified extents at that `depth`, so non-VM arms or arms with
     /// an incomplete `[]` array at the queried level (such as `i ? qi : qv`)
-    /// fall through to the complete VM arm.
+    /// fall through to the complete VM arm. At `Conditional` / `CondElvis`
+    /// nodes with a recorded `vm_sym`, that merged symbol is consulted first.
     pub(crate) fn vm_index_base(
         &self,
         types: &TypeTable,
         is_vm_sym: &impl Fn(SymbolId, isize) -> bool,
     ) -> Option<(SymbolId, isize)> {
-        match self.vm_index_base_any(types, &|base, d| match base {
-            VmBase::Symbol(sym) => is_vm_sym(sym, d),
-            VmBase::Expr(_) => false,
-        })? {
-            (VmBase::Symbol(sym), depth) => Some((sym, depth)),
-            (VmBase::Expr(_), _) => unreachable!(),
-        }
-    }
-
-    /// Like [`Self::vm_index_base`], but also consults `is_vm_base` at
-    /// `Conditional` / `CondElvis` nodes (`VmBase::Expr`) so a conditional
-    /// whose arms were merged into shared runtime dimension slots resolves to
-    /// the dynamically selected branch's extent rather than statically picking
-    /// one arm.
-    pub(crate) fn vm_index_base_any(
-        &self,
-        types: &TypeTable,
-        is_vm_base: &impl Fn(VmBase, isize) -> bool,
-    ) -> Option<(VmBase, isize)> {
-        self.vm_index_base_from(types, 0, is_vm_base)
+        self.vm_index_base_from(types, 0, is_vm_sym)
     }
 
     fn vm_index_base_from(
         &self,
         types: &TypeTable,
         mut depth: isize,
-        is_vm_base: &impl Fn(VmBase, isize) -> bool,
-    ) -> Option<(VmBase, isize)> {
+        is_vm_sym: &impl Fn(SymbolId, isize) -> bool,
+    ) -> Option<(SymbolId, isize)> {
         let mut cur = self;
         loop {
             match &cur.kind {
@@ -2852,8 +2830,7 @@ impl Expr {
                 | ExprKind::VmTypeName {
                     symbol: symbol_id, ..
                 } => {
-                    let base = VmBase::Symbol(*symbol_id);
-                    return is_vm_base(base, depth).then_some((base, depth));
+                    return is_vm_sym(*symbol_id, depth).then_some((*symbol_id, depth));
                 }
                 ExprKind::Index { array, index } => {
                     depth += 1;
@@ -2922,29 +2899,36 @@ impl Expr {
                 ExprKind::Conditional {
                     then_expr,
                     else_expr,
+                    vm_sym,
                     ..
                 } => {
-                    let expr_base = VmBase::Expr(cur as *const Expr as usize);
-                    if is_vm_base(expr_base, depth) {
-                        return Some((expr_base, depth));
+                    if let Some(sym) = *vm_sym {
+                        if is_vm_sym(sym, depth) {
+                            return Some((sym, depth));
+                        }
                     }
-                    if let Some(found) = then_expr.vm_index_base_from(types, depth, is_vm_base) {
+                    if let Some(found) = then_expr.vm_index_base_from(types, depth, is_vm_sym) {
                         return Some(found);
                     }
-                    if let Some(found) = else_expr.vm_index_base_from(types, depth, is_vm_base) {
+                    if let Some(found) = else_expr.vm_index_base_from(types, depth, is_vm_sym) {
                         return Some(found);
                     }
                     return None;
                 }
-                ExprKind::CondElvis { cond, else_expr } => {
-                    let expr_base = VmBase::Expr(cur as *const Expr as usize);
-                    if is_vm_base(expr_base, depth) {
-                        return Some((expr_base, depth));
+                ExprKind::CondElvis {
+                    cond,
+                    else_expr,
+                    vm_sym,
+                } => {
+                    if let Some(sym) = *vm_sym {
+                        if is_vm_sym(sym, depth) {
+                            return Some((sym, depth));
+                        }
                     }
-                    if let Some(found) = cond.vm_index_base_from(types, depth, is_vm_base) {
+                    if let Some(found) = cond.vm_index_base_from(types, depth, is_vm_sym) {
                         return Some(found);
                     }
-                    if let Some(found) = else_expr.vm_index_base_from(types, depth, is_vm_base) {
+                    if let Some(found) = else_expr.vm_index_base_from(types, depth, is_vm_sym) {
                         return Some(found);
                     }
                     return None;
@@ -2953,10 +2937,10 @@ impl Expr {
                     cur = exprs.last()?;
                 }
                 ExprKind::Assign { target, value, .. } => {
-                    if let Some(found) = target.vm_index_base_from(types, depth, is_vm_base) {
+                    if let Some(found) = target.vm_index_base_from(types, depth, is_vm_sym) {
                         return Some(found);
                     }
-                    if let Some(found) = value.vm_index_base_from(types, depth, is_vm_base) {
+                    if let Some(found) = value.vm_index_base_from(types, depth, is_vm_sym) {
                         return Some(found);
                     }
                     return None;
@@ -3069,6 +3053,7 @@ impl Expr {
             | K::CondElvis {
                 cond: a,
                 else_expr: b,
+                ..
             }
             | K::Index { array: a, index: b }
             | K::VaCopy { dest: a, src: b }
@@ -3081,6 +3066,7 @@ impl Expr {
                 cond: a,
                 then_expr: b,
                 else_expr: c,
+                ..
             } => vec![a, b, c],
             K::CheckedArith { a, b, dest, .. } => vec![a, b, dest.expr()],
             K::GnuAtomicRmw {

@@ -286,6 +286,7 @@ fn test_wide_string_literal_is_pure() {
                 ExprKind::WideStringLit("no".chars().map(u32::from).collect()),
                 wchar_ptr_type,
             )),
+            vm_sym: None,
         },
         wchar_ptr_type,
     );

@@ -1982,8 +1982,8 @@ fn test_stringify_empty_macro_whitespace() {
     // must survive into stringification, while leading/trailing spaces on a
     // raw macro argument are stripped.
     let preamble = r#"
-#define s0(x) #x
-#define s(x) s0(x)
+#define s0(...) #__VA_ARGS__
+#define s(...) s0(__VA_ARGS__)
 #define EOA
 #define EFA()
 #define EFB() EFA()EFA()
@@ -1997,6 +1997,12 @@ fn test_stringify_empty_macro_whitespace() {
 #define M1(a, b) | a ## b
 #define M2(a, b) a ## b |
 #define M3(a, ...) | __VA_OPT__(y)|
+#define G(...) a __VA_OPT__(x) ## b
+#define F7(...) | __VA_OPT__(x) ## |
+#define CM(...) , ## __VA_ARGS__
+#define ELIDE(fmt, ...) printf(fmt, ## __VA_ARGS__)
+#define F1(...) __VA_OPT__( x )
+#define F3(...) |__VA_OPT__( x )|
 "#;
     let cases = [
         ("|SBe(|)", "| |"),
@@ -2016,6 +2022,14 @@ fn test_stringify_empty_macro_whitespace() {
         ("M1(,)|", "| |"),
         ("|M2(,)", "| |"),
         ("M3(1)", "| |"),
+        ("G()", "a b"),
+        ("F7()", "| |"),
+        ("|CM(x)", "|,x"),
+        ("|CM( x)", "|, x"),
+        ("ELIDE(\"x\", 1, 2)", "printf(\\\"x\\\", 1, 2)"),
+        ("ELIDE(\"x\",1,2)", "printf(\\\"x\\\",1,2)"),
+        ("|F1(1)", "|x"),
+        ("F3(1)", "|x|"),
     ];
     for (expr, want) in cases {
         let code = format!("{preamble}s({expr})\n");

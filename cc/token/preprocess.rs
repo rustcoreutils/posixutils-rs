@@ -253,7 +253,12 @@ pub enum MacroTokenValue {
     Paste,
     /// `__VA_ARGS__`, or the GNU name standing in for it. The variadic
     /// arguments begin at `params.len()`; nothing is carried here.
-    VaArgs,
+    /// `__VA_ARGS__` (or GNU named variadic); `keep_leading_ws` is true when
+    /// lowered from GNU `, ## __VA_ARGS__`, where spacing after `,` follows the
+    /// call site rather than the macro body's space after `##`.
+    VaArgs {
+        keep_leading_ws: bool,
+    },
     /// The start of a `__VA_OPT__(...)` group.
     ///
     /// Flat markers rather than a nested list, because the substitution loop's

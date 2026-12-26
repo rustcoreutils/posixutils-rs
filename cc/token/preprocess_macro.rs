@@ -248,7 +248,7 @@ impl<'a> Preprocessor<'a> {
         let after_close = Self::va_opt_extent(tokens, at)?;
         // The content goes through the same analysis, so `#param`, `##` and
         // `__VA_ARGS__` inside the group mean what they mean anywhere else.
-        let inner = self.tokens_to_macro_body_inner(
+        let mut inner = self.tokens_to_macro_body_inner(
             &tokens[at + 2..after_close - 1],
             params,
             variadic_name,
@@ -257,6 +257,11 @@ impl<'a> Preprocessor<'a> {
             true,
             idents,
         );
+        // Leading whitespace immediately after `(` in `__VA_OPT__( x )` is
+        // stripped, matching raw macro argument collection (gcc / clang).
+        if let Some(first) = inner.first_mut() {
+            first.whitespace = false;
+        }
         let mut group = Vec::with_capacity(inner.len() + 2);
         group.push(MacroToken {
             typ: TokenType::Ident,
@@ -519,7 +524,8 @@ impl<'a> Preprocessor<'a> {
                         // substitution loop.
                         if is_variadic {
                             if let Some(comma) = Self::gnu_comma_elision(&body) {
-                                let comma_ws = body[comma].whitespace;
+                                // Ignore the `#define` header separator when `,` was `body[0]`.
+                                let comma_ws = comma > 0 && body[comma].whitespace;
                                 body.truncate(comma);
                                 body.push(MacroToken {
                                     typ: TokenType::Ident,
@@ -538,8 +544,10 @@ impl<'a> Preprocessor<'a> {
                                 });
                                 body.push(MacroToken {
                                     typ: TokenType::Ident,
-                                    value: MacroTokenValue::VaArgs,
-                                    whitespace: token.pos.whitespace(),
+                                    value: MacroTokenValue::VaArgs {
+                                        keep_leading_ws: true,
+                                    },
+                                    whitespace: false,
                                     spelling: Spelling::Canonical,
                                 });
                                 body.push(MacroToken {
@@ -554,7 +562,9 @@ impl<'a> Preprocessor<'a> {
                         }
                         body.push(MacroToken {
                             typ: TokenType::Ident,
-                            value: MacroTokenValue::VaArgs,
+                            value: MacroTokenValue::VaArgs {
+                                keep_leading_ws: false,
+                            },
                             whitespace: token.pos.whitespace(),
                             spelling: Spelling::Canonical,
                         });
@@ -1004,7 +1014,7 @@ impl<'a> Preprocessor<'a> {
                 MacroTokenValue::Param(idx) => {
                     out.extend(args.get(*idx).cloned().unwrap_or_default())
                 }
-                MacroTokenValue::VaArgs => {
+                MacroTokenValue::VaArgs { .. } => {
                     out.extend(Self::join_variadic_args(args, commas, mac.params.len()))
                 }
                 // A nested group's markers contribute nothing of their own, and
@@ -1209,7 +1219,10 @@ impl<'a> Preprocessor<'a> {
                     if empty {
                         let ws = mt_ws || pending_ws;
                         pending_ws = false;
-                        if next_is_paste {
+                        // Look past the entire `__VA_OPT__(...)` group to see
+                        // whether a `##` follows it (not at `i + 1` inside it).
+                        let after_group_is_paste = Self::paste_adjacent(&mac.body, *end - 1, 1);
+                        if after_group_is_paste {
                             if !prev_was_paste {
                                 placemarker = Some(ws);
                             }
@@ -1298,7 +1311,7 @@ impl<'a> Preprocessor<'a> {
                         }
                     }
                 }
-                MacroTokenValue::VaArgs => {
+                MacroTokenValue::VaArgs { keep_leading_ws } => {
                     // Variadic arguments
                     let start = mac.params.len();
 
@@ -1323,7 +1336,12 @@ impl<'a> Preprocessor<'a> {
                         i += 1;
                         continue;
                     }
-                    let mut va_ws = mt_ws || pending_ws;
+                    let call_leading_ws = *keep_leading_ws
+                        && args
+                            .get(start)
+                            .and_then(|a| a.first())
+                            .is_some_and(|t| t.pos.whitespace());
+                    let mut va_ws = mt_ws || pending_ws || call_leading_ws;
                     pending_ws = false;
                     let mut emitted_any = false;
                     for (j, arg) in args.iter().enumerate().skip(start) {
@@ -1764,7 +1782,7 @@ impl<'a> Preprocessor<'a> {
                     .unwrap_or_else(variadic)
             ),
             MacroTokenValue::Paste => "##".to_string(),
-            MacroTokenValue::VaArgs => variadic(),
+            MacroTokenValue::VaArgs { .. } => variadic(),
             // The group markers are flat, so the opening one carries the `(`
             // and the closing one the `)`. Without these arms both fell to the
             // catch-all below, where `macro_token_to_token` has nothing to

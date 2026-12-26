@@ -935,3 +935,89 @@ int main(void) {
         code,
     );
 }
+
+/// Static initializers for GNU flexible array members with designated element
+/// overrides (GCC PR56078 / `gcc.dg/pr56078.c`): overriding an element inside
+/// a string- or brace-initialized FAM must overlay that element in place
+/// rather than appending past the end of the flexible array, and a later
+/// whole-FAM initializer must supersede earlier element initializers.
+#[test]
+fn gnu_flexible_array_member_designated_overrides() {
+    let code = r#"
+#include <string.h>
+
+struct T { int a; char b[]; };
+struct T t1 = { .a = 1, .b = "abcd", .b[0] = '2' };
+struct T t2 = { .a = 1, .b = "2bcd" };
+struct T t3 = { .a = 1, .b[2] = 'a' };
+struct T t4 = { .a = 1, .b = { '\0', '\0', 'a' } };
+struct T t5 = { .a = 1, .b = { [0] = 'a', [1] = 'b', [2] = 'c' } };
+struct T t6 = { .a = 1, .b[2] = 'c', .b[1] = 'x', .b[0] = 'a', .b[1] = 'b' };
+struct T t7 = { .a = 1, .b = { 'a', 'b', 'c', '\0' }, .b[1] = 'Z' };
+struct T t8 = { .a = 1, .b = "a", .b = "" };
+struct T t9 = { .a = 1, .b[5] = 'z', .b = "ab" };
+
+/* Zero-length arrays and arrays of empty structs have field_size == 0 too,
+ * but are NOT flexible array members and must not delete later fields. */
+struct Empty {};
+struct ZlaAfter { int x; char zero[0]; int y; };
+struct EmptyArrAfter { int x; struct Empty ea[4]; int y; };
+struct ZlaAfter zla_after = { .x = 7, .y = 42, .zero = {} };
+struct EmptyArrAfter ea_after = { .x = 8, .y = 99, .ea = {} };
+
+int main(void) {
+    if (memcmp(t1.b, t2.b, sizeof("abcd")) != 0) return 1;
+    if (memcmp(t3.b, t4.b, 3) != 0) return 2;
+    if (memcmp(t5.b, t6.b, 3) != 0) return 3;
+    if (strcmp(t7.b, "aZc") != 0) return 4;
+    if (t8.b[0] != '\0') return 5;
+    if (strcmp(t9.b, "ab") != 0) return 6;
+    if (zla_after.x != 7 || zla_after.y != 42) return 7;
+    if (ea_after.x != 8 || ea_after.y != 99) return 8;
+    return 0;
+}
+"#;
+    crate::common::compile_and_run_everywhere("gnu_fam_designated_overrides", code);
+}
+
+/// Static aggregate overrides into a member whose earlier initializer stored
+/// flattened sub-designator entries (e.g. `.O = { [1].K[0] = 4, [1].K[1] = 4 }`
+/// followed by `.O[1].K[2] = 5`, and GCC `gcc.dg/gnu99-init-1.c`) must preserve
+/// the untouched sibling elements rather than discarding the earlier member.
+#[test]
+fn c99_designated_override_into_flattened_nested_aggregate() {
+    let code = r#"
+#include <string.h>
+
+struct I { int J; int K[3]; int L; };
+struct M { int N; struct I O[3]; int P; };
+
+/* Pure C99/C17: nested array-of-struct initialized via sub-designator chain,
+ * then extended/overridden by a later outer designator. */
+struct M c99_m = {
+    .O = { [1].K[0] = 4, [1].K[1] = 4, [2].K[0] = 8 },
+    .O[1].K[2] = 5,
+    .O[2].K[1] = 9,
+};
+
+/* GNU range form from gcc.dg/gnu99-init-1.c. */
+struct M n[] = { [0 ... 5].O[1 ... 2].K[0 ... 1] = 4, 5, 6, 7 };
+struct M o[] = { [0 ... 5].O = { [1 ... 2].K[0 ... 1] = 4 },
+                 [5].O[2].K[2] = 5, 6, 7 };
+struct M p[] = { [0 ... 5].O[1 ... 2].K = { [0 ... 1] = 4 },
+                 [5].O[2].K[2] = 5, 6, 7 };
+
+int main(void) {
+    if (c99_m.O[1].K[0] != 4 || c99_m.O[1].K[1] != 4 || c99_m.O[1].K[2] != 5)
+        return 1;
+    if (c99_m.O[2].K[0] != 8 || c99_m.O[2].K[1] != 9 || c99_m.O[2].K[2] != 0)
+        return 2;
+    if (sizeof(n) != sizeof(o) || memcmp(n, o, sizeof(n)) != 0)
+        return 3;
+    if (sizeof(n) != sizeof(p) || memcmp(n, p, sizeof(n)) != 0)
+        return 4;
+    return 0;
+}
+"#;
+    crate::common::compile_and_run_everywhere("c99_override_flattened_nested_agg", code);
+}

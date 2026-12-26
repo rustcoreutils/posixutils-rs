@@ -473,6 +473,7 @@ impl X86_64CodeGen {
                 // The source may have been sign-extended by a prior load
                 // (e.g., load.8 of a 'char' produces movsbl), so we must
                 // mask to the actual source width to get the unsigned value.
+                let same_reg = matches!(self.get_location(src), Loc::Reg(r) if r == dst_reg);
                 self.emit_move(src, dst_reg, insn.src_size.max(Bits::new(32)));
                 if insn.src_size < Bits::new(32) {
                     // Mask to source width: AND with (1 << src_size) - 1
@@ -482,26 +483,40 @@ impl X86_64CodeGen {
                         src: GpOperand::Imm(mask),
                         dst: dst_reg,
                     });
+                } else if insn.src_size == Bits::new(32) && insn.size > Bits::new(32) && same_reg {
+                    // `emit_move` elides a same-register move, but a 32-bit
+                    // source may hold non-zero upper bits in the 64-bit GP
+                    // register. A 32-bit self-move zeroes bits 32..63.
+                    self.push_lir(X86Inst::Mov {
+                        size: OperandSize::B32,
+                        src: GpOperand::Reg(dst_reg),
+                        dst: GpOperand::Reg(dst_reg),
+                    });
                 }
             }
             Opcode::Sext => {
-                // Move source at its original size, then sign-extend
+                // Move source at its original size, then sign-extend to the
+                // target width (`B32` for 32-bit results so bits 32..63 are
+                // zeroed rather than sign-extended; `B64` for 64-bit results).
                 self.emit_move(src, dst_reg, insn.src_size.max(Bits::new(32)));
+                let dst_op_size = if insn.size <= Bits::new(32) {
+                    OperandSize::B32
+                } else {
+                    OperandSize::B64
+                };
                 match insn.src_size.get() {
                     8 => {
-                        // LIR: sign-extend byte to qword
                         self.push_lir(X86Inst::Movsx {
                             src_size: OperandSize::B8,
-                            dst_size: OperandSize::B64,
+                            dst_size: dst_op_size,
                             src: GpOperand::Reg(dst_reg),
                             dst: dst_reg,
                         });
                     }
                     16 => {
-                        // LIR: sign-extend word to qword
                         self.push_lir(X86Inst::Movsx {
                             src_size: OperandSize::B16,
-                            dst_size: OperandSize::B64,
+                            dst_size: dst_op_size,
                             src: GpOperand::Reg(dst_reg),
                             dst: dst_reg,
                         });

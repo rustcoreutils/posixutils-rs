@@ -962,8 +962,7 @@ impl Aarch64CodeGen {
     ///
     /// This is `emit_store`'s floating-point dispatch, mirroring
     /// `emit_fp_load`. Without it a `long double` store reaches
-    /// `emit_struct_store`, whose operand match ends in `_ => return`,
-    /// and vanishes.
+    /// `emit_struct_store`, which rejects V registers with an ICE.
     pub(super) fn emit_fp_store(&mut self, insn: &Instruction, types: &TypeTable) {
         let (addr, value) = match (insn.src.first(), insn.src.get(1)) {
             (Some(&a), Some(&v)) => (a, v),

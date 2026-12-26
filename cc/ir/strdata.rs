@@ -63,7 +63,7 @@ impl ConstBytes {
     pub(crate) fn build(module: &Module, types: &TypeTable) -> ConstBytes {
         let mut objects = HashMap::new();
         let mut read_only = HashSet::new();
-        for (label, payload) in &module.strings {
+        for (label, payload) in module.strings.iter().chain(&module.func_name_strings) {
             let mut bytes: Vec<u8> = payload_bytes(payload).collect();
             bytes.push(0);
             objects.insert(label.clone(), bytes);

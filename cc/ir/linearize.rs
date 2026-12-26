@@ -408,13 +408,55 @@ impl RawFieldInit {
     /// decides whether two initializers describe overlapping storage: the
     /// window of `unsigned a:1` after a `char` spans a byte the following
     /// `char` member owns, while the field itself does not.
+    /// Effective initialized byte size: `field_size`, or for an unbounded
+    /// flexible array member (`field_size == 0`) the byte extent of `init`.
+    pub(crate) fn effective_size(&self) -> usize {
+        if self.field_size > 0 {
+            return self.field_size;
+        }
+        Self::init_byte_extent(&self.init)
+    }
+
+    fn init_byte_extent(init: &Initializer) -> usize {
+        match init {
+            Initializer::String(s) => crate::token::lexer::payload_bytes(s).count() + 1,
+            Initializer::Utf16String(u) => (u.len() + 1) * 2,
+            Initializer::Utf32String(u) => (u.len() + 1) * 4,
+            Initializer::Array {
+                elem_size,
+                total_size,
+                elements,
+            } => {
+                let mut end = total_size.to_usize();
+                for (off, elem) in elements {
+                    let es = elem_size.to_usize().max(Self::init_byte_extent(elem));
+                    end = end.max(off.to_usize() + es);
+                }
+                end
+            }
+            Initializer::Struct { total_size, fields } => {
+                let mut end = total_size.to_usize();
+                for (off, fs, f) in fields {
+                    let sz = if fs.is_zero() {
+                        Self::init_byte_extent(f)
+                    } else {
+                        fs.to_usize()
+                    };
+                    end = end.max(off.to_usize() + sz);
+                }
+                end
+            }
+            _ => 0,
+        }
+    }
+
     pub(crate) fn byte_span(&self) -> std::ops::Range<usize> {
         match self.bitfield {
             Some(bf) => {
                 let r = bf.own_bytes();
                 (r.start as usize)..(r.end as usize)
             }
-            None => self.offset..self.offset + self.field_size,
+            None => self.offset..self.offset + self.effective_size(),
         }
     }
 }
@@ -582,9 +624,13 @@ pub(crate) struct Scope {
 
 /// A captured stack pointer and the loop/switch nesting it was captured at.
 ///
+/// `mark` is `None` once a subsequent `__builtin_alloca` executes inside the
+/// same scope: `alloca` storage lives until the enclosing function returns, so
+/// restoring an earlier mark on block exit would prematurely free it.
+///
 /// See [`Linearizer::vla_marks`].
 pub(crate) struct VlaMark {
-    pub(crate) mark: PseudoId,
+    pub(crate) mark: Option<PseudoId>,
     pub(crate) break_depth: usize,
     pub(crate) continue_depth: usize,
 }
@@ -674,8 +720,9 @@ pub(crate) struct PendingGotoVla {
     pub(crate) bb: BasicBlockId,
     /// Where in that block the branch sits; the restore goes just before it.
     pub(crate) at: usize,
-    /// The marks in force at the jump, outermost first.
-    pub(crate) marks: Vec<PseudoId>,
+    /// The marks in force at the jump, outermost first (`None` if pinned by an
+    /// intervening `__builtin_alloca`).
+    pub(crate) marks: Vec<Option<PseudoId>>,
 }
 
 /// One lexical local-variable scope on [`Linearizer::local_scope_stack`].
@@ -760,6 +807,11 @@ pub struct Linearizer<'a> {
     /// The function's name as written, which `__func__` holds; the emitted
     /// name above is an asm label's when it has one.
     pub(crate) current_func_ident: StringId,
+    /// Cached `.LFN*` symbol for the current function's `__func__` static
+    /// array, so every reference within the same function (runtime or static
+    /// initializer) refers to the same object while staying distinct from
+    /// pooled string literals.
+    pub(crate) current_func_name_label: Option<String>,
 
     /// Blocks whose address is taken by `&&label` in the function being
     /// linearized. Every indirect `goto` may reach any of them, so each is
@@ -934,6 +986,16 @@ pub struct Linearizer<'a> {
     /// The value each GNU range value ([`ExprKind::RangeValue`]) of the
     /// function being linearized was evaluated to, by its id.
     pub(crate) range_values: HashMap<u32, PseudoId>,
+    /// Recorded variably-modified array extents preserved across scope exits
+    /// (e.g. a VLA or VM pointer declared inside a GNU statement expression
+    /// whose value escapes to an enclosing `sizeof`, subscript, or
+    /// `__auto_type`).
+    pub(crate) escaped_vm_groups: HashMap<SymbolId, Vec<VmArrayGroup>>,
+    /// `StackSave` marks invalidated by a subsequent `__builtin_alloca` inside
+    /// their VLA scope; any `StackRestore` referencing one of these marks
+    /// (including exits linearized lexically before the `alloca` inside a loop)
+    /// is removed before SSA.
+    pub(crate) pinned_vla_marks: HashSet<PseudoId>,
 }
 
 /// One compilation of a function definition other than its own: a
@@ -976,6 +1038,7 @@ impl<'a> Linearizer<'a> {
             vector_return: None,
             current_func_name: String::new(),
             current_func_ident: StringId::EMPTY,
+            current_func_name_label: None,
             addr_taken_labels: Vec::new(),
             label_refs: Vec::new(),
             defined_labels: std::collections::HashSet::new(),
@@ -1011,6 +1074,8 @@ impl<'a> Linearizer<'a> {
             isa: target.x86_isa,
             clone_statics: None,
             range_values: HashMap::new(),
+            escaped_vm_groups: HashMap::new(),
+            pinned_vla_marks: HashSet::new(),
         }
     }
 
@@ -1063,6 +1128,11 @@ impl<'a> Linearizer<'a> {
         self.end_lifetimes();
         if let Some(local_scope) = self.local_scope_stack.pop() {
             for (sym, prev) in local_scope.entries.into_iter().rev() {
+                if let Some(old) = self.locals.get(&sym) {
+                    if !old.vm_groups.is_empty() {
+                        self.escaped_vm_groups.insert(sym, old.vm_groups.clone());
+                    }
+                }
                 match prev {
                     Some(info) => {
                         self.locals.insert(sym, info);
@@ -2113,6 +2183,7 @@ impl<'a> Linearizer<'a> {
         self.locals.clear();
         self.sve_locals.clear();
         self.vm_typedef_dims.clear();
+        self.escaped_vm_groups.clear();
         self.local_scope_stack.clear();
         self.full_expr_temps.clear();
         self.current_bb = None;
@@ -2126,12 +2197,14 @@ impl<'a> Linearizer<'a> {
         self.vector_return = None;
         self.current_func_name = name.to_string();
         self.current_func_ident = func.name;
+        self.current_func_name_label = None;
         self.addr_taken_labels.clear();
         self.label_refs.clear();
         self.defined_labels.clear();
         self.label_vla_depth.clear();
         self.pending_goto_vla.clear();
         self.vla_marks.clear();
+        self.pinned_vla_marks.clear();
         self.cleanups.clear();
         self.unwind = Default::default();
         self.func_has_vla = Self::declares_vla(&func.body);
@@ -2699,6 +2772,7 @@ impl<'a> Linearizer<'a> {
         // never reads stale values (e.g. `__func__` at file scope).
         self.current_func_name.clear();
         self.current_func_ident = StringId::EMPTY;
+        self.current_func_name_label = None;
         self.current_func_is_inline_definition = false;
         self.current_pos = None;
         self.full_expr_temps.clear();
@@ -4495,19 +4569,31 @@ impl<'a> Linearizer<'a> {
         acc
     }
 
+    /// Recorded variably-modified array groups for `sym`, checking active
+    /// locals first and falling back to extents preserved across a popped
+    /// scope (such as a GNU statement expression whose value escaped).
+    pub(crate) fn vm_groups_of(&self, sym: SymbolId) -> Option<&[VmArrayGroup]> {
+        if let Some(info) = self.locals.get(&sym) {
+            if !info.vm_groups.is_empty() {
+                return Some(&info.vm_groups);
+            }
+        }
+        self.escaped_vm_groups
+            .get(&sym)
+            .filter(|groups| !groups.is_empty())
+            .map(Vec::as_slice)
+    }
+
     /// Stride for one index step into `ptr_expr`, when what it denotes is a
     /// variably-modified array reached by indexing a local.
     ///
     /// One step spans the object one step further in, whether `ptr_expr` is
     /// a pointer or an array that decays to one.
     fn vm_index_stride(&mut self, ptr_expr: &Expr) -> Option<PseudoId> {
-        let (symbol_id, depth) = ptr_expr.vm_index_base(self.types, &|sym| {
-            self.locals
-                .get(&sym)
-                .is_some_and(|info| !info.vm_groups.is_empty())
-        })?;
-        let info = self.locals.get(&symbol_id)?;
-        let (dims, elem) = Self::vm_dims_at(info, depth + 1)?;
+        let (symbol_id, depth) =
+            ptr_expr.vm_index_base(self.types, &|sym| self.vm_groups_of(sym).is_some())?;
+        let groups = self.vm_groups_of(symbol_id)?;
+        let (dims, elem) = Self::vm_dims_at(groups, depth + 1)?;
         let dims = dims.to_vec();
         self.vm_extent_size(&dims, elem)
     }
@@ -4534,26 +4620,23 @@ impl<'a> Linearizer<'a> {
     /// whose declaration recorded extents. A pointer's are those of what it
     /// points at, one step further in than the pointer itself.
     pub(crate) fn vm_type_extents(&self, expr: &Expr) -> Option<(Vec<VmDim>, TypeId)> {
-        let (symbol_id, depth) = expr.vm_index_base(self.types, &|sym| {
-            self.locals
-                .get(&sym)
-                .is_some_and(|info| !info.vm_groups.is_empty())
-        })?;
-        let info = self.locals.get(&symbol_id)?;
+        let (symbol_id, depth) =
+            expr.vm_index_base(self.types, &|sym| self.vm_groups_of(sym).is_some())?;
+        let groups = self.vm_groups_of(symbol_id)?;
         let mut ptr_layers = 0isize;
         let mut cur = self.expr_type(expr);
         while self.types.kind(cur) == TypeKind::Pointer {
             cur = self.types.base_type(cur)?;
             ptr_layers += 1;
         }
-        let (dims, elem) = Self::vm_dims_at(info, depth + ptr_layers)?;
+        let (dims, elem) = Self::vm_dims_at(groups, depth + ptr_layers)?;
         Some((dims.to_vec(), elem))
     }
 
     /// The extents and innermost element type of the array group starting at
-    /// or spanning `level` index/dereference steps into the local `info`.
-    fn vm_dims_at(info: &LocalVarInfo, level: isize) -> Option<(&[VmDim], TypeId)> {
-        for group in &info.vm_groups {
+    /// or spanning `level` index/dereference steps into `groups`.
+    fn vm_dims_at(groups: &[VmArrayGroup], level: isize) -> Option<(&[VmDim], TypeId)> {
+        for group in groups {
             if let Ok(off) = usize::try_from(level - group.start_depth) {
                 if off < group.dims.len() {
                     return Some((&group.dims[off..], group.elem_type));
@@ -5906,17 +5989,30 @@ impl<'a> Linearizer<'a> {
         self.emit_unary(op, src, typ)
     }
 
+    /// Return the per-function static symbol for `__func__` / `__FUNCTION__` /
+    /// `__PRETTY_FUNCTION__`, creating it once per function in `.rodata`
+    /// outside the string-literal pool (C17 6.4.2.2p1).
+    pub(crate) fn func_name_label(&mut self) -> String {
+        if let Some(ref label) = self.current_func_name_label {
+            return label.clone();
+        }
+        // The name as written, not an asm label: `int f(void) __asm__("g")`
+        // has `__func__` "f", as in gcc.
+        let label = self
+            .module
+            .add_func_name_string(self.str(self.current_func_ident).to_string());
+        if !self.current_func_name.is_empty() {
+            self.current_func_name_label = Some(label.clone());
+        }
+        label
+    }
+
     /// Handle __func__, __FUNCTION__, __PRETTY_FUNCTION__ builtins
     pub(crate) fn linearize_func_name(&mut self) -> PseudoId {
         // C99 6.4.2.2: __func__ behaves as if declared:
         // static const char __func__[] = "function-name";
         // GCC extensions: __FUNCTION__ and __PRETTY_FUNCTION__ behave the same way
-
-        // The name as written, not an asm label: `int f(void) __asm__("g")`
-        // has `__func__` "f", as in gcc.
-        let label = self
-            .module
-            .add_string(self.str(self.current_func_ident).to_string());
+        let label = self.func_name_label();
 
         // Create symbol pseudo for the string label
         let sym_id = self.sym_pseudo(label);
@@ -6777,6 +6873,15 @@ impl<'a> Linearizer<'a> {
                     .with_src(size_val)
                     .with_type_and_size(self.types.void_ptr_id, self.ptr_bits());
                 self.emit(insn);
+                // `__builtin_alloca` lives until the enclosing function
+                // returns, not until the current block exits (GCC PR65958).
+                // Invalidate any currently open VLA stack marks captured before
+                // this allocation so leaving those scopes does not reclaim it.
+                for m in &mut self.vla_marks {
+                    if let Some(mark) = m.mark.take() {
+                        self.pinned_vla_marks.insert(mark);
+                    }
+                }
                 result
             }
 
@@ -7511,12 +7616,9 @@ impl<'a> Linearizer<'a> {
     }
 
     fn vm_object_variable_dim(&self, object: &Expr, target_var_idx: usize) -> Option<VmDim> {
-        let (symbol_id, base_depth) = object.vm_index_base(self.types, &|sym| {
-            self.locals
-                .get(&sym)
-                .is_some_and(|info| !info.vm_groups.is_empty())
-        })?;
-        let info = self.locals.get(&symbol_id)?;
+        let (symbol_id, base_depth) =
+            object.vm_index_base(self.types, &|sym| self.vm_groups_of(sym).is_some())?;
+        let groups = self.vm_groups_of(symbol_id)?;
         let mut cur = self.expr_type(object);
         let mut depth = base_depth;
         let mut seen = 0usize;
@@ -7529,7 +7631,7 @@ impl<'a> Linearizer<'a> {
                 TypeKind::Array => {
                     if self.types.array_extent(cur) == ArrayExtent::Variable {
                         if seen == target_var_idx {
-                            return Self::vm_dims_at(info, depth)
+                            return Self::vm_dims_at(groups, depth)
                                 .and_then(|(dims, _)| dims.first().copied());
                         }
                         seen += 1;

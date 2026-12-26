@@ -41,6 +41,7 @@ use crate::types::{TypeId, TypeKind, TypeModifiers};
 enum PureStaticBase {
     Global(String),
     StringLit(String),
+    FuncName(crate::strings::StringId),
     Utf16StringLit(Vec<u16>),
     Utf32StringLit(Vec<u32>),
 }
@@ -585,8 +586,63 @@ impl<'a> super::linearize::Linearizer<'a> {
                         }
                     }
                 });
+                // A declaration whose variably-modified type was inferred from
+                // its initializer (`__auto_type p = (int (*)[++i])0;` or
+                // `__auto_type xx = *({ ... });`) has no declarator `vla_sizes`;
+                // inherit the runtime extents recorded while evaluating `init`.
+                if declarator.vla_sizes.is_empty() && self.types.total_vm_variable_levels(typ) > 0 {
+                    self.inherit_vm_groups(declarator.symbol, typ, init);
+                }
             }
             self.register_cleanup(declarator);
+        }
+    }
+
+    /// Copy variably-modified array extents from `init` onto `symbol`,
+    /// adjusting each group's `start_depth` by `init`'s index/dereference
+    /// depth and trimming any decayed outer array levels below `min_depth`.
+    fn inherit_vm_groups(&mut self, symbol: SymbolId, typ: TypeId, init: &Expr) {
+        if !self
+            .locals
+            .get(&symbol)
+            .is_some_and(|info| info.vm_groups.is_empty())
+        {
+            return;
+        }
+        let Some((src_sym, depth)) =
+            init.vm_index_base(self.types, &|sym| self.vm_groups_of(sym).is_some())
+        else {
+            return;
+        };
+        let Some(src_groups) = self.vm_groups_of(src_sym) else {
+            return;
+        };
+        // A non-array local (e.g. a pointer inferred from a decayed VLA via
+        // `__auto_type p = vla;`) has no array level at depth 0; keeping a
+        // decayed level at depth <= 0 would miscompute `(&p) + 1` stride.
+        let min_depth = isize::from(self.types.kind(typ) != TypeKind::Array);
+        let shifted: Vec<super::linearize::VmArrayGroup> = src_groups
+            .iter()
+            .filter_map(|g| {
+                let new_start = g.start_depth - depth;
+                if new_start >= min_depth {
+                    Some(super::linearize::VmArrayGroup {
+                        start_depth: new_start,
+                        dims: g.dims.clone(),
+                        elem_type: g.elem_type,
+                    })
+                } else {
+                    let trim = (min_depth - new_start) as usize;
+                    (trim < g.dims.len()).then(|| super::linearize::VmArrayGroup {
+                        start_depth: min_depth,
+                        dims: g.dims[trim..].to_vec(),
+                        elem_type: g.elem_type,
+                    })
+                }
+            })
+            .collect();
+        if let Some(info) = self.locals.get_mut(&symbol) {
+            info.vm_groups = shifted;
         }
     }
 
@@ -2296,10 +2352,7 @@ impl<'a> super::linearize::Linearizer<'a> {
             ExprKind::WideStringLit(units) | ExprKind::Utf32StringLit(units) => {
                 Some((PureStaticBase::Utf32StringLit(units.clone()), 0))
             }
-            ExprKind::FuncName => Some((
-                PureStaticBase::StringLit(self.str(self.current_func_ident).to_string()),
-                0,
-            )),
+            ExprKind::FuncName => Some((PureStaticBase::FuncName(self.current_func_ident), 0)),
             ExprKind::Cast {
                 cast_type,
                 expr: inner,
@@ -2360,10 +2413,7 @@ impl<'a> super::linearize::Linearizer<'a> {
             ExprKind::WideStringLit(units) | ExprKind::Utf32StringLit(units) => {
                 Some((PureStaticBase::Utf32StringLit(units.clone()), 0))
             }
-            ExprKind::FuncName => Some((
-                PureStaticBase::StringLit(self.str(self.current_func_ident).to_string()),
-                0,
-            )),
+            ExprKind::FuncName => Some((PureStaticBase::FuncName(self.current_func_ident), 0)),
             ExprKind::Ident(symbol_id) => {
                 Some((PureStaticBase::Global(self.global_name_of(*symbol_id)?), 0))
             }
@@ -2458,10 +2508,7 @@ impl<'a> super::linearize::Linearizer<'a> {
                 let units = units.clone();
                 Some((self.module.add_utf32_string(units), 0))
             }
-            ExprKind::FuncName => {
-                let name = self.str(self.current_func_ident).to_string();
-                Some((self.module.add_string(name), 0))
-            }
+            ExprKind::FuncName => Some((self.func_name_label(), 0)),
             ExprKind::CompoundLiteral { typ, elements } if self.types.decays(*typ) => {
                 let name = format!(".CL{}", self.compound_literal_counter);
                 self.compound_literal_counter += 1;
@@ -2536,10 +2583,7 @@ impl<'a> super::linearize::Linearizer<'a> {
                 let units = units.clone();
                 Some((self.module.add_utf32_string(units), 0))
             }
-            ExprKind::FuncName => {
-                let name = self.str(self.current_func_ident).to_string();
-                Some((self.module.add_string(name), 0))
-            }
+            ExprKind::FuncName => Some((self.func_name_label(), 0)),
             ExprKind::CompoundLiteral { typ, elements } => {
                 let name = format!(".CL{}", self.compound_literal_counter);
                 self.compound_literal_counter += 1;
@@ -3233,7 +3277,7 @@ impl<'a> super::linearize::Linearizer<'a> {
         // scope's own end, but a label edge branches straight past it -- so
         // the release goes in the edge block, which therefore has to exist
         // even when there is nothing to write back.
-        let releases_vlas = !self.vla_marks.is_empty();
+        let releases_vlas = self.vla_marks.iter().any(|m| m.mark.is_some());
         let needs_edge_block = writes_back || releases_vlas;
         let label_edges: Vec<(BasicBlockId, BasicBlockId, String)> = ir_goto_labels
             .iter()
@@ -3472,7 +3516,7 @@ impl<'a> super::linearize::Linearizer<'a> {
                 .with_type_and_size(self.types.void_ptr_id, self.ptr_bits()),
         );
         self.vla_marks.push(super::linearize::VlaMark {
-            mark,
+            mark: Some(mark),
             break_depth: self.break_targets.len(),
             continue_depth: self.continue_targets.len(),
         });
@@ -3491,28 +3535,47 @@ impl<'a> super::linearize::Linearizer<'a> {
     /// The restore goes *before* the branch, so the insertions into one block
     /// are applied back to front and the earlier indices stay valid.
     pub(crate) fn resolve_forward_goto_vla_restores(&mut self) {
-        if self.pending_goto_vla.is_empty() {
-            return;
-        }
-        let mut pending = std::mem::take(&mut self.pending_goto_vla);
-        pending.sort_by_key(|p| (p.bb.0, std::cmp::Reverse(p.at)));
-        let void_ptr = self.types.void_ptr_id;
-        let ptr_bits = self.ptr_bits();
-        for p in pending {
-            let Some(depth) = self.goto_target_vla_depth(&p.target) else {
-                continue;
-            };
-            let Some(&mark) = p.marks.get(depth) else {
-                continue;
-            };
-            let insn = Instruction::new(Opcode::StackRestore)
-                .with_src(mark)
-                .with_type_and_size(void_ptr, ptr_bits);
-            if let Some(func) = self.current_func.as_mut() {
-                if let Some(bb) = func.get_block_mut(p.bb) {
-                    if p.at <= bb.insns.len() {
-                        bb.insns.insert(p.at, insn);
+        if !self.pending_goto_vla.is_empty() {
+            let mut pending = std::mem::take(&mut self.pending_goto_vla);
+            pending.sort_by_key(|p| (p.bb.0, std::cmp::Reverse(p.at)));
+            let void_ptr = self.types.void_ptr_id;
+            let ptr_bits = self.ptr_bits();
+            for p in pending {
+                let Some(depth) = self.goto_target_vla_depth(&p.target) else {
+                    continue;
+                };
+                let Some(Some(mark)) = p.marks.get(depth).copied() else {
+                    continue;
+                };
+                if self.pinned_vla_marks.contains(&mark) {
+                    continue;
+                }
+                let insn = Instruction::new(Opcode::StackRestore)
+                    .with_src(mark)
+                    .with_type_and_size(void_ptr, ptr_bits);
+                if let Some(func) = self.current_func.as_mut() {
+                    if let Some(bb) = func.get_block_mut(p.bb) {
+                        if p.at <= bb.insns.len() {
+                            bb.insns.insert(p.at, insn);
+                        }
                     }
+                }
+            }
+        }
+
+        // Remove any `StackRestore` emitted lexically before a
+        // `__builtin_alloca` inside the same VLA scope (e.g. a loop exit or
+        // backward `goto` linearized before the `alloca`).
+        if !self.pinned_vla_marks.is_empty() {
+            if let Some(func) = self.current_func.as_mut() {
+                for bb in &mut func.blocks {
+                    bb.insns.retain(|insn| {
+                        !(insn.op == Opcode::StackRestore
+                            && insn
+                                .src
+                                .first()
+                                .is_some_and(|m| self.pinned_vla_marks.contains(m)))
+                    });
                 }
             }
         }
@@ -3546,10 +3609,12 @@ impl<'a> super::linearize::Linearizer<'a> {
             return;
         }
         // The first mark the scope took is the stack as it stood on entry,
-        // so one restore undoes all of them.
-        let mark = self.vla_marks[entry].mark;
-        if !self.is_terminated() && self.current_bb.is_some() {
-            self.emit_stack_restore(mark);
+        // so one restore undoes all of them -- unless a `__builtin_alloca`
+        // executed while this scope was live and pinned it (`mark == None`).
+        if let Some(mark) = self.vla_marks[entry].mark {
+            if !self.is_terminated() && self.current_bb.is_some() {
+                self.emit_stack_restore(mark);
+            }
         }
         self.vla_marks.truncate(entry);
     }
@@ -3577,8 +3642,7 @@ impl<'a> super::linearize::Linearizer<'a> {
     /// label edge of an `asm goto`.
     fn release_vla_scopes_for_goto(&mut self, target: BasicBlockId) {
         if let Some(&depth) = self.label_vla_depth.get(&target) {
-            if let Some(m) = self.vla_marks.get(depth) {
-                let mark = m.mark;
+            if let Some(mark) = self.vla_marks.get(depth).and_then(|m| m.mark) {
                 self.emit_stack_restore(mark);
             }
         } else {
@@ -3640,7 +3704,7 @@ impl<'a> super::linearize::Linearizer<'a> {
                 self.vla_marks
                     .iter()
                     .find(|m| m.break_depth >= depth)
-                    .map(|m| m.mark)
+                    .and_then(|m| m.mark)
             }
             // A `continue` leaves the innermost *loop*, which may be several
             // switches out -- so it undoes everything allocated since the
@@ -3650,7 +3714,7 @@ impl<'a> super::linearize::Linearizer<'a> {
                 self.vla_marks
                     .iter()
                     .find(|m| m.continue_depth >= depth)
-                    .map(|m| m.mark)
+                    .and_then(|m| m.mark)
             }
         };
         if let Some(mark) = found {

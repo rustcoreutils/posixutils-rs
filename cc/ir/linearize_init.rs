@@ -538,8 +538,7 @@ impl<'a> super::linearize::Linearizer<'a> {
             // `__func__` is a static array (C17 6.4.2.2p1), so its address is
             // an address constant: `static const char *p = __func__;`.
             ExprKind::FuncName if self.types.kind(typ) != TypeKind::Array => {
-                let name = self.str(self.current_func_ident).to_string();
-                Initializer::SymAddr(self.module.add_string(name))
+                Initializer::SymAddr(self.func_name_label())
             }
 
             // Prefixed string literals: embedded for an array, interned and
@@ -1811,11 +1810,16 @@ impl<'a> super::linearize::Linearizer<'a> {
         let mut unions = unions;
 
         loop {
+            let is_flexible_array = self.types.kind(typ) == TypeKind::Array
+                && self.types.array_extent(typ) == crate::types::ArrayExtent::Unknown;
             let type_size = self.types.byte_size(typ).to_usize();
-            if !bitfield && offset == base && size == type_size {
+            if !bitfield && !is_flexible_array && offset == base && size == type_size {
                 return SubobjectPlace::Member;
             }
-            if size == 0 || offset < base || offset + size > base + type_size {
+            if size == 0
+                || offset < base
+                || (!is_flexible_array && offset + size > base + type_size)
+            {
                 return SubobjectPlace::NotASubobject;
             }
 
@@ -2037,8 +2041,7 @@ impl<'a> super::linearize::Linearizer<'a> {
                     ByteSize::from_usize(slot_offset),
                     ByteSize::from_usize(slot_size),
                 );
-                let slot =
-                    Self::entry_init_mut(fields, at, len, || self.empty_aggregate_init(slot_type))?;
+                let slot = self.member_entry_init_mut(fields, at, len, slot_type, unions)?;
                 self.subobject_init_mut(
                     slot_type,
                     slot,
@@ -2083,40 +2086,99 @@ impl<'a> super::linearize::Linearizer<'a> {
         }
     }
 
-    /// The entry in a struct initializer's field list for the member at
-    /// `slot_offset` of `slot_size` bytes, added as an empty initializer if
-    /// the list has none.
+    /// Obtain a mutable reference to the initializer entry in `fields` for the
+    /// member at `slot_offset..slot_offset + slot_size` of type `slot_type`,
+    /// adding an empty initializer if the list has none.
     ///
-    /// `None` when an entry overlaps the member without being exactly it -- a
-    /// bit-field carrier byte, or an entry spanning several members -- which
-    /// is not something a subobject can be placed into.
-    fn entry_init_mut(
-        fields: &mut Vec<(ByteSize, ByteSize, Initializer)>,
+    /// If `fields` holds flattened sub-object entries strictly inside
+    /// `slot_offset..slot_offset + slot_size` (e.g. `{ .K[0] = 4, .K[1] = 4 }`
+    /// emitted as element entries inside an enclosing struct's field list),
+    /// repack those entries into a structured initializer for `slot_type` so
+    /// subsequent overrides preserve sibling elements instead of discarding
+    /// the enclosing initializer.
+    ///
+    /// Returns `None` when an entry overlaps the member without lying strictly
+    /// inside it (a bit-field carrier or an entry spanning several members).
+    fn member_entry_init_mut<'i>(
+        &self,
+        fields: &'i mut Vec<(ByteSize, ByteSize, Initializer)>,
         slot_offset: ByteSize,
         slot_size: ByteSize,
-        empty: impl FnOnce() -> Option<Initializer>,
-    ) -> Option<&mut Initializer> {
+        slot_type: TypeId,
+        unions: UnionFold<'_>,
+    ) -> Option<&'i mut Initializer> {
         let slot_end = slot_offset.offset_by(slot_size);
-        let index = match fields
+        let first_overlap = fields
             .iter()
-            .position(|(off, sz, _)| *off < slot_end && slot_offset < off.offset_by(*sz))
-        {
-            Some(index) => {
-                if (fields[index].0, fields[index].1) != (slot_offset, slot_size) {
-                    return None;
-                }
-                index
-            }
-            None => {
-                // A scalar member has no aggregate to make empty; whatever is
-                // put here is about to be replaced outright, since nothing
-                // lies inside a scalar to descend to.
-                fields.push((slot_offset, slot_size, empty().unwrap_or_default()));
-                fields.sort_by_key(|(off, _, _)| *off);
-                fields.iter().position(|(off, _, _)| *off == slot_offset)?
-            }
+            .position(|(off, sz, _)| *off < slot_end && slot_offset < off.offset_by(*sz));
+        let Some(index) = first_overlap else {
+            // A scalar member has no aggregate to make empty; whatever is
+            // put here is about to be replaced outright, since nothing
+            // lies inside a scalar to descend to.
+            fields.push((
+                slot_offset,
+                slot_size,
+                self.empty_aggregate_init(slot_type).unwrap_or_default(),
+            ));
+            fields.sort_by_key(|(off, _, _)| *off);
+            let idx = fields.iter().position(|(off, _, _)| *off == slot_offset)?;
+            return Some(&mut fields[idx].2);
         };
-        Some(&mut fields[index].2)
+        if (fields[index].0, fields[index].1) == (slot_offset, slot_size) {
+            return Some(&mut fields[index].2);
+        }
+
+        let overlapping: Vec<usize> = fields
+            .iter()
+            .enumerate()
+            .filter_map(|(i, (off, sz, _))| {
+                (*off < slot_end && slot_offset < off.offset_by(*sz)).then_some(i)
+            })
+            .collect();
+        if overlapping.iter().any(|&i| {
+            let (off, sz, _) = &fields[i];
+            sz.is_zero() || *off < slot_offset || off.offset_by(*sz) > slot_end
+        }) {
+            return None;
+        }
+
+        let mut agg = self.empty_aggregate_init(slot_type)?;
+        let inner_unions = unions.inside(slot_offset.to_usize());
+        match &mut agg {
+            Initializer::Struct {
+                fields: sub_fields, ..
+            } => {
+                for &i in &overlapping {
+                    let (off, sz, ref init) = fields[i];
+                    let rel = off.checked_sub(slot_offset)?;
+                    sub_fields.push((rel, sz, init.clone()));
+                }
+                sub_fields.sort_by_key(|(off, _, _)| *off);
+            }
+            Initializer::Array { .. } => {
+                for &i in &overlapping {
+                    let (off, sz, ref init) = fields[i];
+                    let rel = off.checked_sub(slot_offset)?.to_usize();
+                    let slot = self.subobject_init_mut(
+                        slot_type,
+                        &mut agg,
+                        rel,
+                        sz.to_usize(),
+                        inner_unions,
+                    )?;
+                    *slot = init.clone();
+                }
+            }
+            _ => return None,
+        }
+
+        for &i in overlapping.iter().rev() {
+            fields.remove(i);
+        }
+        fields.push((slot_offset, slot_size, agg));
+        fields.sort_by_key(|(off, _, _)| *off);
+        let idx = fields.iter().position(|(off, _, _)| *off == slot_offset)?;
+        Some(&mut fields[idx].2)
     }
 
     /// The same for an array initializer's element list, whose entries are
@@ -2154,11 +2216,23 @@ impl<'a> super::linearize::Linearizer<'a> {
 
         for later in raw {
             let later_span = later.byte_span();
+            let later_is_whole_fam = later.bitfield.is_none()
+                && later.field_size == 0
+                && self.types.kind(later.typ) == TypeKind::Array
+                && self.types.array_extent(later.typ) == crate::types::ArrayExtent::Unknown;
             let mut folded = false;
             let mut idx = 0;
 
             while idx < merged.len() {
                 let earlier = &merged[idx];
+                // A whole-FAM initializer (`.b = "ab"`) supersedes every
+                // earlier initializer at or past the FAM's start offset,
+                // regardless of whether the earlier initializer was longer
+                // (`.b = "abcd"`) or at a higher element index (`.b[5] = 'z'`).
+                if later_is_whole_fam && earlier.offset >= later.offset {
+                    merged.remove(idx);
+                    continue;
+                }
                 let earlier_span = earlier.byte_span();
                 if earlier_span.start >= later_span.end || later_span.start >= earlier_span.end {
                     // Even when two union members' byte spans are disjoint

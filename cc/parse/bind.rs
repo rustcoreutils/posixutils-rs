@@ -1166,6 +1166,14 @@ impl Parser<'_> {
         typ: TypeId,
         pos: Position,
     ) {
+        if self.types.kind(typ) == TypeKind::Void {
+            diag::error_args(
+                pos,
+                "variable or field '{0}' declared void",
+                &[self.idents.get(name)],
+            );
+            return;
+        }
         let is_array = self.types.kind(typ) == TypeKind::Array;
         match scope {
             DeclScope::File => {

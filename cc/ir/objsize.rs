@@ -112,7 +112,7 @@ impl ObjectSizes {
                 named.insert(g.name.clone(), size);
             }
         }
-        for (label, payload) in &module.strings {
+        for (label, payload) in module.strings.iter().chain(&module.func_name_strings) {
             named.insert(label.clone(), payload_bytes(payload).count() as u64 + 1);
         }
         let defined = module.functions.iter().map(|f| (&f.name, &f.symbol_attrs));

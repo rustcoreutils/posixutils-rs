@@ -1452,3 +1452,53 @@ int main(void)
         );
     }
 }
+
+/// An x87 `"=t"` output of one floating width tied via `"0"` to an input of a
+/// different floating width (e.g., `double`/`float` in XMM tied to a `long
+/// double` output, or `long double` tied to a `double` output) must push the
+/// input at the input's own width rather than the output's width (gcc PR 30311).
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn codegen_inline_asm_x87_tied_input_mixed_width() {
+    let code = r#"
+static inline double widen_double_via_x87(double x) {
+    long double d;
+    __asm__("" : "=t"(d) : "0"(x));
+    return (double)d;
+}
+
+static inline double widen_float_via_x87(float x) {
+    long double d;
+    __asm__("" : "=t"(d) : "0"(x));
+    return (double)d;
+}
+
+static inline double narrow_ld_via_x87(long double x) {
+    double d;
+    __asm__("" : "=t"(d) : "0"(x));
+    return d;
+}
+
+__attribute__((noinline)) double dispatch(double x) {
+    if (x > 0.0)
+        return widen_double_via_x87(x);
+    else
+        return widen_double_via_x87(x);
+}
+
+int main(void) {
+    if (dispatch(3.25) != 3.25) return 1;
+    if (dispatch(-2.5) != -2.5) return 2;
+    if (widen_float_via_x87(1.5f) != 1.5) return 3;
+    if (narrow_ld_via_x87(4.75L) != 4.75) return 4;
+    return 0;
+}
+"#;
+    for opt in ["-O0", "-O1", "-O2"] {
+        assert_eq!(
+            compile_and_run("asm_x87_tied_mixed_width", code, &[opt.to_string()]),
+            0,
+            "at {opt}"
+        );
+    }
+}

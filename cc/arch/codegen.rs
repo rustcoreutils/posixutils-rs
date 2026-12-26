@@ -952,6 +952,7 @@ impl<I: LirInst + EmitAsm> CodeGenBase<I> {
         self.emit_declared_symbol_attrs(module);
         self.emit_symbol_aliases(module);
         self.emit_strings(&module.strings);
+        self.emit_strings(&module.func_name_strings);
         self.emit_utf16_strings(&module.utf16_strings);
         self.emit_utf32_strings(&module.utf32_strings);
         // Globals may leave the assembler in a data section.

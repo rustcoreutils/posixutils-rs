@@ -6016,10 +6016,12 @@ impl<'a> Linearizer<'a> {
             return label.clone();
         }
         // The name as written, not an asm label: `int f(void) __asm__("g")`
-        // has `__func__` "f", as in gcc.
-        let label = self
-            .module
-            .add_func_name_string(self.str(self.current_func_ident).to_string());
+        // has `__func__` "f", as in gcc. Encode its UTF-8 bytes into the
+        // byte-per-char payload representation that `.rodata` emission and
+        // `strdata` constant folding both expect.
+        let payload =
+            crate::token::lexer::bytes_payload(self.str(self.current_func_ident).as_bytes());
+        let label = self.module.add_func_name_string(payload);
         if !self.current_func_name.is_empty() {
             self.current_func_name_label = Some(label.clone());
         }

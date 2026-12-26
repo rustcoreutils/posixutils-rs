@@ -1915,3 +1915,55 @@ int main(void) {
 "#;
     compile_and_run_everywhere("vla_function_pointer_returning_ptr_to_vla", code);
 }
+
+/// `__func__` in functions whose names contain UCNs or UTF-8 characters
+/// (`gcc.dg/ucnid-9.c`, `gcc.dg/ucnid-9-utf8.c`) must emit the UTF-8 byte
+/// sequence matching `sizeof(__func__)` and string literals, rather than
+/// truncating each Unicode scalar value with `c as u8`.
+#[test]
+fn c99_func_name_utf8_ucn_identifiers() {
+    let code = r#"
+#include <string.h>
+
+static int check_eacute(void);
+
+static int \u00e9(void) {
+    static const char *p = __func__;
+    if (sizeof(__func__) != 3) return 1;
+    if (strcmp(__func__, "\u00e9") != 0) return 2;
+    if (strcmp(p, "\u00e9") != 0) return 3;
+    if ((unsigned char)__func__[0] != 0xc3) return 4;
+    if ((unsigned char)__func__[1] != 0xa9) return 5;
+    if (__func__[2] != 0) return 6;
+    return 0;
+}
+
+static int caf\u00e9(void) {
+    if (sizeof(__func__) != 6) return 10;
+    if (strcmp(__func__, "caf\u00e9") != 0) return 11;
+    return 0;
+}
+
+static int \u4e2d\u6587(void) {
+    if (sizeof(__func__) != 7) return 20;
+    if (strcmp(__func__, "\u4e2d\u6587") != 0) return 21;
+    if ((unsigned char)__func__[0] != 0xe4) return 22;
+    if ((unsigned char)__func__[1] != 0xb8) return 23;
+    if ((unsigned char)__func__[2] != 0xad) return 24;
+    return 0;
+}
+
+static int check_eacute(void) {
+    int r;
+    if ((r = \u00e9()) != 0) return r;
+    if ((r = caf\u00e9()) != 0) return r;
+    if ((r = \u4e2d\u6587()) != 0) return r;
+    return 0;
+}
+
+int main(void) {
+    return check_eacute();
+}
+"#;
+    compile_and_run_everywhere("c99_func_name_utf8_ucn_identifiers", code);
+}

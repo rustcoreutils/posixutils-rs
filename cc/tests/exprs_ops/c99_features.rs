@@ -1860,3 +1860,58 @@ int main(void) {
 "#;
     compile_and_run_everywhere("vla_composite_conditional_with_incomplete_array", code);
 }
+
+/// Function and function-pointer parameters/locals returning pointers to VLAs
+/// (`int (*a(void))[n]` and `int (*(*b)(void))[n]`, `gcc.dg/pr108423-3.c` and
+/// `gcc.dg/pr108423-4.c`) must retain their return-type VM extents across
+/// calls for `sizeof`, indexing, and pointer arithmetic.
+#[test]
+fn vla_function_pointer_returning_ptr_to_vla() {
+    let code = r#"
+#include <stddef.h>
+
+static int calls;
+static int backing[3][4];
+
+static int (*get_rows(void))[4] {
+    calls++;
+    return backing;
+}
+
+static int check_ptr_param(int n, int (*(*b)(void))[n]) {
+    if (sizeof(*(*b)()) != (size_t)n * sizeof(int)) return 1;
+    if (sizeof(*b()) != (size_t)n * sizeof(int)) return 2;
+    if (sizeof(*(**b)()) != (size_t)n * sizeof(int)) return 3;
+
+    int (*(*local_fp)(void))[n] = b;
+    if (sizeof(*local_fp()) != (size_t)n * sizeof(int)) return 4;
+
+    if (b()[2][1] != 21) return 5;
+    if ((char *)(b() + 1) - (char *)b() != (ptrdiff_t)((size_t)n * sizeof(int))) return 6;
+    return 0;
+}
+
+static int check_fn_param(int n, int (*a(void))[n]) {
+    if (sizeof(*a()) != (size_t)n * sizeof(int)) return 10;
+    if (a()[1][3] != 13) return 11;
+    return 0;
+}
+
+int main(void) {
+    for (int r = 0; r < 3; r++)
+        for (int c = 0; c < 4; c++)
+            backing[r][c] = r * 10 + c;
+
+    calls = 0;
+    if (check_ptr_param(4, (int (*(*)(void))[4])get_rows) != 0) return 1;
+    /* 4 sizeof calls + 1 index call + 2 ptr-diff calls = 7 calls */
+    if (calls != 7) return 2;
+
+    calls = 0;
+    if (check_fn_param(4, get_rows) != 0) return 3;
+    if (calls != 2) return 4;
+    return 0;
+}
+"#;
+    compile_and_run_everywhere("vla_function_pointer_returning_ptr_to_vla", code);
+}

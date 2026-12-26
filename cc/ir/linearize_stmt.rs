@@ -619,7 +619,7 @@ impl<'a> super::linearize::Linearizer<'a> {
             let mut off = 0isize;
             loop {
                 match self.types.kind(cur) {
-                    TypeKind::Pointer => {
+                    TypeKind::Pointer | TypeKind::Function => {
                         let Some(next) = self.types.base_type(cur) else {
                             break;
                         };

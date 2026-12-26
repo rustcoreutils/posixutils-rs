@@ -4115,7 +4115,7 @@ impl<'a> Linearizer<'a> {
             .saturating_sub(vm_exprs.len());
 
         loop {
-            while self.types.kind(cur) == TypeKind::Pointer {
+            while matches!(self.types.kind(cur), TypeKind::Pointer | TypeKind::Function) {
                 let Some(next) = self.types.base_type(cur) else {
                     return groups;
                 };
@@ -7641,7 +7641,7 @@ impl<'a> Linearizer<'a> {
         let mut seen = 0usize;
         let target_offset = loop {
             match self.types.kind(cur) {
-                TypeKind::Pointer => {
+                TypeKind::Pointer | TypeKind::Function => {
                     cur = self.types.base_type(cur)?;
                     offset += 1;
                 }

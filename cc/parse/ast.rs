@@ -2836,8 +2836,25 @@ impl Expr {
                     op: UnaryOp::Deref,
                     operand,
                 } => {
-                    depth += 1;
+                    // Dereferencing a function designator (`*f`, `**fp`) is a
+                    // no-op in C17 6.3.2.1p4; only pointer dereferences step
+                    // down a level.
+                    if operand
+                        .typ
+                        .is_none_or(|t| types.kind(t) != TypeKind::Function)
+                    {
+                        depth += 1;
+                    }
                     cur = operand;
+                }
+                ExprKind::Call { func, .. } => {
+                    // Calling a function steps across its `Function` return
+                    // type; calling a function pointer also implicitly
+                    // dereferences the pointer first.
+                    let callee_is_ptr =
+                        func.typ.is_some_and(|t| types.kind(t) == TypeKind::Pointer);
+                    depth += if callee_is_ptr { 2 } else { 1 };
+                    cur = func;
                 }
                 ExprKind::Unary {
                     op: UnaryOp::AddrOf,

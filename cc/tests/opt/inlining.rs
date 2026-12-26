@@ -2201,3 +2201,53 @@ int main(void) {
 "#,
     );
 }
+
+/// Inlining an unprototyped / K&R call that passes fewer arguments than the
+/// callee declares must materialize the missing parameter as `PseudoKind::Undef`
+/// rather than leaving an unmaterialized dangling `PseudoId` that causes sparse
+/// analyses (SCCP/VRP) to ICE with a Pending branch selector.
+#[test]
+fn inline_missing_kr_arg_does_not_ice() {
+    let code = r#"
+int value_compare();
+
+int list_compare(int *list1) {
+    if (list1)
+        return value_compare();
+    return 0;
+}
+
+int value_compare(int *a) {
+    if (a)
+        return list_compare(a);
+    return 1;
+}
+
+int kr_switch();
+
+int kr_switch(x)
+    int x;
+{
+    switch (x) {
+    case 'A': return 'T';
+    case 'U': return 'A';
+    default:  return 0;
+    }
+}
+
+int call_kr(int run_bad) {
+    if (run_bad)
+        return kr_switch();
+    return kr_switch('A');
+}
+
+int main(void) {
+    if (list_compare(0) != 0)
+        return 1;
+    if (call_kr(0) != 'T')
+        return 2;
+    return 0;
+}
+"#;
+    compile_and_run_everywhere("inline_missing_kr_arg_does_not_ice", code);
+}

@@ -2003,6 +2003,7 @@ fn test_stringify_empty_macro_whitespace() {
 #define ELIDE(fmt, ...) printf(fmt, ## __VA_ARGS__)
 #define F1(...) __VA_OPT__( x )
 #define F3(...) |__VA_OPT__( x )|
+#define Z(...) a __VA_OPT__() ## b
 "#;
     let cases = [
         ("|SBe(|)", "| |"),
@@ -2030,6 +2031,7 @@ fn test_stringify_empty_macro_whitespace() {
         ("ELIDE(\"x\",1,2)", "printf(\\\"x\\\",1,2)"),
         ("|F1(1)", "|x"),
         ("F3(1)", "|x|"),
+        ("Z(1)", "a b"),
     ];
     for (expr, want) in cases {
         let code = format!("{preamble}s({expr})\n");

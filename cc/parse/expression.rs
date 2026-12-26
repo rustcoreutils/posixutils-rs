@@ -1108,13 +1108,6 @@ impl<'a> Parser<'a> {
         self.parse_postfix_expr()
     }
 
-    /// `value`, whose type was written as a type-name with the size
-    /// expressions `dims`, carrying them ([`ExprKind::VmTypeName`]) so that
-    /// what is rooted in it finds its extents -- and they are evaluated.
-    ///
-    /// Only a pointer's pointee has extents to record: a cast to an array
-    /// type is refused elsewhere, a compound literal may not be a VLA (C17
-    /// 6.5.2.5p1), and `sizeof(int (*)[n])`-style uses never get here.
     /// Allocate a clone-stable unnamed symbol for a conditional expression
     /// whose composite result type is variably modified, so merged branch
     /// extents survive AST cloning (e.g. `__typeof__` / `VmObjectExtent`).
@@ -1126,6 +1119,13 @@ impl<'a> Parser<'a> {
         self.symbols.declare(sym).ok()
     }
 
+    /// `value`, whose type was written as a type-name with the size
+    /// expressions `dims`, carrying them ([`ExprKind::VmTypeName`]) so that
+    /// what is rooted in it finds its extents -- and they are evaluated.
+    ///
+    /// Only a pointer's pointee has extents to record: a cast to an array
+    /// type is refused elsewhere, a compound literal may not be a VLA (C17
+    /// 6.5.2.5p1), and `sizeof(int (*)[n])`-style uses never get here.
     pub(crate) fn with_type_name_extents(&mut self, dims: Vec<Expr>, value: Expr) -> Expr {
         let Some(typ) = value.typ.filter(|_| !dims.is_empty()) else {
             return value;

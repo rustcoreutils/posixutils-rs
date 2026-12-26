@@ -1214,9 +1214,11 @@ impl<'a> Preprocessor<'a> {
                         continue;
                     }
                     // The group's content stands only when there are variadic
-                    // arguments; otherwise skip past its end entirely. An
-                    // empty group is a placemarker to a `##` after it.
-                    if empty {
+                    // arguments and the group is non-empty; otherwise skip past
+                    // its end entirely. An empty group (including `__VA_OPT__()`
+                    // with non-empty `__VA_ARGS__`, C23 6.10.4.2p4) is a
+                    // placemarker to a `##` after it.
+                    if empty || *end == i + 2 {
                         let ws = mt_ws || pending_ws;
                         pending_ws = false;
                         // Look past the entire `__VA_OPT__(...)` group to see

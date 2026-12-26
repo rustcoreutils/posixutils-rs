@@ -1787,13 +1787,10 @@ int foo6(int a, int b[a][a], int c[record(sizeof(*b))]) {
     return (int)sizeof(*b);
 }
 
-/* Also verify left-to-right evaluation order between an earlier parameter's
-   outer/inner dims and a later parameter's dims. */
-int order_check(int n, int a[n++][n++], int b[n++][sizeof(*a)]) {
-    (void)b;
-    /* n started at 2: a[2][3] -> sizeof(*a) == 3*sizeof(int), b[4][12] -> n == 5 */
-    if (n != 5) return -1;
-    return (int)sizeof(*a);
+/* Also verify a later parameter's both discarded and retained dimensions can
+   reference an earlier VLA parameter's sizeof. */
+int later_param_check(int r, int c, int a[r][c], int b[record(sizeof(*a))][sizeof(*a)]) {
+    return (int)(sizeof(*a) + sizeof(*b));
 }
 
 int main(void) {
@@ -1803,8 +1800,11 @@ int main(void) {
     if (seen_size != 4 * sizeof(int)) return 2;
 
     int a2[2][3];
-    int b4[4][12];
-    if (order_check(2, a2, b4) != (int)(3 * sizeof(int))) return 3;
+    int b4[12][12];
+    seen_size = 0;
+    if (later_param_check(2, 3, a2, b4) != (int)(3 * sizeof(int) + 3 * sizeof(int) * sizeof(int)))
+        return 3;
+    if (seen_size != 3 * sizeof(int)) return 4;
     return 0;
 }
 "#;

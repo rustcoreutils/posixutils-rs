@@ -1883,3 +1883,58 @@ int main(void) {
 "#;
     compile_and_run_everywhere("c11_atomic_vla_pointer_arithmetic", code);
 }
+
+#[test]
+fn c11_atomic_real_compound_complex_rhs() {
+    let code = r#"
+#define CMPLX(X, Y) __builtin_complex((X), (Y))
+
+int main(void) {
+    /* _Atomic real scalar op= _Complex (C17 6.5.16.2p3) */
+    _Atomic _Bool b = 0;
+    if ((b += CMPLX(0.0, 2.5)) != 1 || b != 1) return 1;
+    if ((b *= CMPLX(0.0, 0.0)) != 0 || b != 0) return 2;
+
+    _Atomic char c = (char)CMPLX(1.5, 2.5);
+    if ((c *= CMPLX(3.5, 4.5)) != 3 || c != 3) return 3;
+
+    _Atomic int i = 2;
+    /* 2 / (1 + i) = 1 - i -> real part is 1 (differs from 2 / 1 = 2) */
+    if ((i /= CMPLX(1.0, 1.0)) != 1 || i != 1) return 4;
+    if ((i += CMPLX(4.0, 9.0)) != 5 || i != 5) return 5;
+    if ((i -= CMPLX(2.0, 3.0)) != 3 || i != 3) return 6;
+
+    _Atomic float f = 4.0f;
+    if ((f /= CMPLX(1.0f, 1.0f)) != 2.0f || f != 2.0f) return 7;
+
+    _Atomic double d = 2.0;
+    if ((d *= CMPLX(3.5, 4.5)) != 7.0 || d != 7.0) return 8;
+
+    /* 16-byte libatomic path on both x86-64 (80-bit) and AArch64 (128-bit) */
+    _Atomic long double ld = 4.0L;
+    if ((ld /= CMPLX(1.0L, 1.0L)) != 2.0L || ld != 2.0L) return 9;
+    if ((ld *= CMPLX(3.5, 4.5)) != 7.0L || ld != 7.0L) return 10;
+
+    return 0;
+}
+"#;
+    let host_libs: Vec<String> = if cfg!(target_os = "macos") {
+        Vec::new()
+    } else {
+        vec!["-latomic".to_string()]
+    };
+    assert_eq!(
+        compile_and_run("c11_atomic_real_compound_complex_rhs", code, &host_libs),
+        0
+    );
+    for opt in ["-O0", "-O2"] {
+        if let Some(rc) = crate::common::compile_and_run_aarch64_with(
+            "c11_atomic_real_compound_complex_rhs_a64",
+            code,
+            &[opt],
+            &["-latomic"],
+        ) {
+            assert_eq!(rc, 0, "aarch64 {opt}");
+        }
+    }
+}

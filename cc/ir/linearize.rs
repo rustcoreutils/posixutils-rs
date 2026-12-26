@@ -4600,9 +4600,16 @@ impl<'a> Linearizer<'a> {
         self.vm_index_stride_at(ptr_expr, 1)
     }
 
+    fn vm_has_runtime_dims_at(&self, sym: SymbolId, level: isize) -> bool {
+        self.vm_groups_of(sym)
+            .and_then(|groups| Self::vm_dims_at(groups, level))
+            .is_some_and(|(dims, _)| dims.iter().any(|d| matches!(d, VmDim::Sym(_))))
+    }
+
     fn vm_index_stride_at(&mut self, ptr_expr: &Expr, extra_derefs: isize) -> Option<PseudoId> {
-        let (symbol_id, depth) =
-            ptr_expr.vm_index_base(self.types, &|sym| self.vm_groups_of(sym).is_some())?;
+        let (symbol_id, depth) = ptr_expr.vm_index_base(self.types, &|sym, d| {
+            self.vm_has_runtime_dims_at(sym, d + extra_derefs)
+        })?;
         let groups = self.vm_groups_of(symbol_id)?;
         let (dims, elem) = Self::vm_dims_at(groups, depth + extra_derefs)?;
         let dims = dims.to_vec();
@@ -4631,22 +4638,23 @@ impl<'a> Linearizer<'a> {
     /// whose declaration recorded extents. A pointer's are those of what it
     /// points at, one step further in than the pointer itself.
     pub(crate) fn vm_type_extents(&self, expr: &Expr) -> Option<(Vec<VmDim>, TypeId)> {
-        let (symbol_id, depth) =
-            expr.vm_index_base(self.types, &|sym| self.vm_groups_of(sym).is_some())?;
-        let groups = self.vm_groups_of(symbol_id)?;
         let mut ptr_layers = 0isize;
         let mut cur = self.expr_type(expr);
         while self.types.kind(cur) == TypeKind::Pointer {
             cur = self.types.base_type(cur)?;
             ptr_layers += 1;
         }
+        let (symbol_id, depth) = expr.vm_index_base(self.types, &|sym, d| {
+            self.vm_has_runtime_dims_at(sym, d + ptr_layers)
+        })?;
+        let groups = self.vm_groups_of(symbol_id)?;
         let (dims, elem) = Self::vm_dims_at(groups, depth + ptr_layers)?;
         Some((dims.to_vec(), elem))
     }
 
     /// The extents and innermost element type of the array group starting at
     /// or spanning `level` index/dereference steps into `groups`.
-    fn vm_dims_at(groups: &[VmArrayGroup], level: isize) -> Option<(&[VmDim], TypeId)> {
+    pub(crate) fn vm_dims_at(groups: &[VmArrayGroup], level: isize) -> Option<(&[VmDim], TypeId)> {
         for group in groups {
             if let Ok(off) = usize::try_from(level - group.start_depth) {
                 if off < group.dims.len() {
@@ -7628,33 +7636,37 @@ impl<'a> Linearizer<'a> {
     }
 
     fn vm_object_variable_dim(&self, object: &Expr, target_var_idx: usize) -> Option<VmDim> {
-        let (symbol_id, base_depth) =
-            object.vm_index_base(self.types, &|sym| self.vm_groups_of(sym).is_some())?;
-        let groups = self.vm_groups_of(symbol_id)?;
         let mut cur = self.expr_type(object);
-        let mut depth = base_depth;
+        let mut offset = 0isize;
         let mut seen = 0usize;
-        loop {
+        let target_offset = loop {
             match self.types.kind(cur) {
                 TypeKind::Pointer => {
                     cur = self.types.base_type(cur)?;
-                    depth += 1;
+                    offset += 1;
                 }
                 TypeKind::Array => {
                     if self.types.array_extent(cur) == ArrayExtent::Variable {
                         if seen == target_var_idx {
-                            return Self::vm_dims_at(groups, depth)
-                                .and_then(|(dims, _)| dims.first().copied());
+                            break offset;
                         }
                         seen += 1;
                     }
                     cur = self.types.base_type(cur)?;
-                    depth += 1;
+                    offset += 1;
                 }
-                _ => break,
+                _ => return None,
             }
-        }
-        None
+        };
+        let (symbol_id, base_depth) = object.vm_index_base(self.types, &|sym, d| {
+            self.vm_groups_of(sym)
+                .and_then(|groups| Self::vm_dims_at(groups, d + target_offset))
+                .and_then(|(dims, _)| dims.first())
+                .is_some_and(|dim| matches!(dim, VmDim::Sym(_)))
+        })?;
+        let groups = self.vm_groups_of(symbol_id)?;
+        Self::vm_dims_at(groups, base_depth + target_offset)
+            .and_then(|(dims, _)| dims.first().copied())
     }
 
     /// Read back an extent recorded by `record_vm_extents`.

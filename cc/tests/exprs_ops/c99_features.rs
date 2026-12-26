@@ -1810,3 +1810,53 @@ int main(void) {
 "#;
     compile_and_run_everywhere("vla_param_discarded_dim_uses_earlier_param", code);
 }
+
+/// Conditional expressions whose composite type combines a pointer to an
+/// incomplete array (`Ti (*qi)[]`) with a pointer to a VLA (`Ti (*qv)[i]`)
+/// where the element type `Ti` is itself a variably modified typedef must
+/// resolve the outer VLA extent from the complete arm regardless of operand
+/// order (`gcc.dg/c99-vla-2.c`).
+#[test]
+fn vla_composite_conditional_with_incomplete_array() {
+    let code = r#"
+#include <stddef.h>
+
+static int check(int i, int j) {
+    typedef int (*Ti)[i];
+    typedef int (*Tj)[j];
+    Ti (*qv)[i];
+    Ti (*qi)[];
+    Tj (*rv)[j];
+    Tj (*ri)[];
+
+    if (sizeof(*(i ? qv : qi)) != (size_t)i * sizeof(Ti)) return 1;
+    if (sizeof(*(i ? qi : qv)) != (size_t)i * sizeof(Ti)) return 2;
+    if (sizeof(*(i ? rv : qi)) != (size_t)j * sizeof(Tj)) return 3;
+    if (sizeof(*(i ? qi : rv)) != (size_t)j * sizeof(Tj)) return 4;
+    if (sizeof(*(i ? ri : qv)) != (size_t)i * sizeof(Ti)) return 5;
+    if (sizeof(*(i ? qv : ri)) != (size_t)i * sizeof(Ti)) return 6;
+
+    /* Pointer arithmetic on the composite conditional pointer too */
+    Ti buf[i];
+    qv = &buf;
+    qi = (Ti (*)[])&buf;
+    Ti (*p)[i] = (i ? qi : qv);
+    if ((char *)(p + 1) - (char *)p != (ptrdiff_t)((size_t)i * sizeof(Ti))) return 7;
+    if ((char *)((i ? qi : qv) + 1) - (char *)(i ? qi : qv)
+        != (ptrdiff_t)((size_t)i * sizeof(Ti))) return 8;
+
+    /* typeof of dereferenced composite conditional */
+    __typeof__(*(i ? qi : qv)) copy;
+    if (sizeof(copy) != (size_t)i * sizeof(Ti)) return 9;
+
+    return 0;
+}
+
+int main(void) {
+    if (check(3, 5) != 0) return 1;
+    if (check(7, 2) != 0) return 2;
+    return 0;
+}
+"#;
+    compile_and_run_everywhere("vla_composite_conditional_with_incomplete_array", code);
+}

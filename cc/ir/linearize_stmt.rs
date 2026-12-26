@@ -609,9 +609,43 @@ impl<'a> super::linearize::Linearizer<'a> {
         {
             return;
         }
-        let Some((src_sym, depth)) =
-            init.vm_index_base(self.types, &|sym| self.vm_groups_of(sym).is_some())
-        else {
+        let Some((src_sym, depth)) = init.vm_index_base(self.types, &|sym, d| {
+            let Some(groups) = self.vm_groups_of(sym) else {
+                return false;
+            };
+            // Prefer an arm whose recorded groups supply runtime dims for
+            // every variable array level of `typ` (e.g. `c ? qi : qv`).
+            let mut cur = typ;
+            let mut off = 0isize;
+            loop {
+                match self.types.kind(cur) {
+                    TypeKind::Pointer => {
+                        let Some(next) = self.types.base_type(cur) else {
+                            break;
+                        };
+                        cur = next;
+                        off += 1;
+                    }
+                    TypeKind::Array => {
+                        if self.types.array_extent(cur) == crate::types::ArrayExtent::Variable {
+                            let has_sym = Self::vm_dims_at(groups, d + off)
+                                .and_then(|(dims, _)| dims.first())
+                                .is_some_and(|dim| matches!(dim, super::linearize::VmDim::Sym(_)));
+                            if !has_sym {
+                                return false;
+                            }
+                        }
+                        let Some(next) = self.types.base_type(cur) else {
+                            break;
+                        };
+                        cur = next;
+                        off += 1;
+                    }
+                    _ => break,
+                }
+            }
+            true
+        }) else {
             return;
         };
         let Some(src_groups) = self.vm_groups_of(src_sym) else {

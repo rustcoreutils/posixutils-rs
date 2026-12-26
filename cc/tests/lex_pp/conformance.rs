@@ -1898,14 +1898,15 @@ fn preprocessor_recovery_keeps_processing_the_rest_of_the_file() {
 fn preprocessor_va_opt() {
     for (name, def, empty_call, full_call, want_empty, want_full) in [
         // The idiom it exists for: a separator that appears only when there is
-        // something to separate.
+        // something to separate. Both gcc and clang preserve the space written
+        // between `f` and `__VA_OPT__`.
         (
             "separator",
             "#define P(f,...) g(f __VA_OPT__(,) __VA_ARGS__)",
             "P(a)",
             "P(a,b)",
-            "g(a)",
-            "g(a, b)",
+            "g(a )",
+            "g(a , b)",
         ),
         // `##` reaches into the group: the markers are not tokens, so paste
         // adjacency has to look past them.

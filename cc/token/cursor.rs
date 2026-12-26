@@ -33,6 +33,10 @@ enum PushItem {
     /// Popped once every token of `StringId`'s expansion has been consumed,
     /// re-enabling that macro for subsequent tokens (C17 6.10.3.4p2).
     EndMacro(StringId),
+    /// Trailing whitespace left at the end of a macro expansion (e.g. from an
+    /// empty macro or empty parameter after whitespace inside the expansion),
+    /// to be handed to whichever token follows the expansion.
+    TrailingSpace,
 }
 
 /// A token stream that can be pushed back onto.
@@ -99,7 +103,7 @@ impl TokenCursor {
             .rev()
             .filter_map(|item| match item {
                 PushItem::Token(token, _) => Some(token),
-                PushItem::EndMacro(_) => None,
+                PushItem::EndMacro(_) | PushItem::TrailingSpace => None,
             })
             .chain(self.main.as_slice())
             .find(|t| t.typ != TokenType::Comment)
@@ -112,7 +116,7 @@ impl TokenCursor {
             .rev()
             .find_map(|item| match item {
                 PushItem::Token(token, _) => Some(token),
-                PushItem::EndMacro(_) => None,
+                PushItem::EndMacro(_) | PushItem::TrailingSpace => None,
             })
             .or_else(|| self.main.as_slice().first())
     }
@@ -134,6 +138,9 @@ impl TokenCursor {
                     if let Some(pos) = self.active_macros.iter().rposition(|&m| m == id) {
                         self.active_macros.remove(pos);
                     }
+                }
+                Some(PushItem::TrailingSpace) => {
+                    self.merge_pending_spacing(true, false);
                 }
                 Some(PushItem::Token(token, provenance)) => {
                     self.last = provenance;
@@ -179,6 +186,19 @@ impl TokenCursor {
         self.last
     }
 
+    fn merge_pending_spacing(&mut self, whitespace: bool, newline: bool) {
+        self.pending_spacing = match self.pending_spacing {
+            Some((prev_ws, prev_nl)) => Some((prev_ws || whitespace, prev_nl || newline)),
+            None => Some((whitespace, newline)),
+        };
+    }
+
+    /// Whether pending whitespace remains unconsumed at the end of this stream
+    /// (e.g. from a trailing empty macro expansion inside a macro argument).
+    pub(super) fn has_pending_whitespace(&self) -> bool {
+        self.pending_spacing.is_some_and(|(ws, _)| ws)
+    }
+
     /// Put a macro expansion in front of the file, marking `macro_id` active
     /// while those tokens are rescanned.
     ///
@@ -193,23 +213,35 @@ impl TokenCursor {
     /// file if the expansion turns out to be empty. Stamping them onto
     /// `tokens[0]` instead loses them exactly when the expansion is empty or
     /// begins with a macro that expands to nothing.
+    ///
+    /// `trailing_ws` records whitespace left at the *end* of the expansion
+    /// (for instance when a macro argument or trailing parameter expanded to
+    /// empty after a space). When `tokens` is non-empty, a
+    /// [`PushItem::TrailingSpace`] marker delivers it to the token after the
+    /// expansion rather than the first token inside it.
     pub(super) fn push_expansion_for(
         &mut self,
         tokens: Vec<Token>,
         whitespace: bool,
         newline: bool,
+        trailing_ws: bool,
         macro_id: Option<StringId>,
     ) {
-        self.pending_spacing = Some((whitespace, newline));
+        self.merge_pending_spacing(whitespace, newline);
         if tokens.is_empty() {
+            if trailing_ws {
+                self.merge_pending_spacing(true, false);
+            }
             return;
         }
+        let extra = usize::from(macro_id.is_some()) + usize::from(trailing_ws);
+        self.pushback.reserve(tokens.len() + extra);
         if let Some(id) = macro_id {
-            self.pushback.reserve(tokens.len() + 1);
             self.pushback.push(PushItem::EndMacro(id));
             self.active_macros.push(id);
-        } else {
-            self.pushback.reserve(tokens.len());
+        }
+        if trailing_ws {
+            self.pushback.push(PushItem::TrailingSpace);
         }
         self.pushback.extend(
             tokens
@@ -223,7 +255,7 @@ impl TokenCursor {
     /// active-macro scope (e.g., putting back an unexpanded token in
     /// `expand_ahead`).
     pub(super) fn push_expansion(&mut self, tokens: Vec<Token>, whitespace: bool, newline: bool) {
-        self.push_expansion_for(tokens, whitespace, newline, None);
+        self.push_expansion_for(tokens, whitespace, newline, false, None);
     }
 
     /// Put file tokens back, to be read again exactly as they were.

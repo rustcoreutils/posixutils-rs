@@ -1765,3 +1765,48 @@ int main(void) {
 "#;
     compile_and_run_everywhere("short_circuit_constant_rhs_dead_branch", code);
 }
+
+/// Parameter VLA extents must be recorded in parameter declaration order so
+/// that a later parameter's discarded outer dimension (e.g. `c[sizeof(*b)]` in
+/// `gcc.dg/vla-5.c`) can take `sizeof` of an earlier VLA parameter.
+#[test]
+fn vla_param_discarded_dim_uses_earlier_param() {
+    let code = r#"
+#include <stddef.h>
+
+static size_t seen_size;
+
+static size_t record(size_t sz) {
+    seen_size = sz;
+    return sz;
+}
+
+int foo6(int a, int b[*][*], int c[static sizeof(*b)]);
+int foo6(int a, int b[a][a], int c[record(sizeof(*b))]) {
+    (void)c;
+    return (int)sizeof(*b);
+}
+
+/* Also verify left-to-right evaluation order between an earlier parameter's
+   outer/inner dims and a later parameter's dims. */
+int order_check(int n, int a[n++][n++], int b[n++][sizeof(*a)]) {
+    (void)b;
+    /* n started at 2: a[2][3] -> sizeof(*a) == 3*sizeof(int), b[4][12] -> n == 5 */
+    if (n != 5) return -1;
+    return (int)sizeof(*a);
+}
+
+int main(void) {
+    int grid[4][4];
+    int flat[16];
+    if (foo6(4, grid, flat) != (int)(4 * sizeof(int))) return 1;
+    if (seen_size != 4 * sizeof(int)) return 2;
+
+    int a2[2][3];
+    int b4[4][12];
+    if (order_check(2, a2, b4) != (int)(3 * sizeof(int))) return 3;
+    return 0;
+}
+"#;
+    compile_and_run_everywhere("vla_param_discarded_dim_uses_earlier_param", code);
+}

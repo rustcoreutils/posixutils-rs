@@ -2685,26 +2685,21 @@ impl<'a> Linearizer<'a> {
         // adjustment there is no size left to record. C17 6.9.1p10 evaluates
         // it, so `int sub(int i, int array[i++])` must leave `i` at 11.
         //
-        // Ahead of the extent recording below so the expressions run in the
-        // order they were written, and cloned because the loop needs `self`.
-        let discarded: Vec<Expr> = func
-            .params
-            .iter()
-            .flat_map(|p| p.discarded_dims.iter().cloned())
-            .collect();
-        for dim in &discarded {
-            self.linearize_expr(dim);
-        }
-
+        // Evaluate each parameter's discarded outer dimension and record its
+        // retained VM extents in parameter declaration order (C17 6.9.1p10).
+        // Evaluating per parameter ensures both that `int sub(int i, int a[i++])`
+        // runs side effects in source order and that a later parameter's
+        // discarded dimension (e.g. `int f(int a, int b[a][a], int c[sizeof(*b)])`)
+        // already sees earlier parameters' recorded VM extents.
         for param in &func.params {
-            if param.vm_dims.is_empty() {
-                continue;
+            for dim in &param.discarded_dims {
+                self.linearize_expr(dim);
             }
-            let Some(symbol_id) = param.symbol else {
-                continue;
-            };
-            let vm_dims = param.vm_dims.clone();
-            self.record_pointee_extents(symbol_id, param.typ, &vm_dims);
+            if !param.vm_dims.is_empty() {
+                if let Some(symbol_id) = param.symbol {
+                    self.record_pointee_extents(symbol_id, param.typ, &param.vm_dims);
+                }
+            }
         }
 
         // Linearize body

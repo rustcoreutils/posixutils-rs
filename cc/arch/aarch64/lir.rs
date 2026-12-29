@@ -286,6 +286,13 @@ impl Hint {
 /// AArch64 Low-level IR instruction
 #[derive(Debug, Clone)]
 pub enum Aarch64Inst {
+    Ubfx {
+        size: OperandSize,
+        dst: Reg,
+        src: Reg,
+        lsb: u32,
+        width: u32,
+    },
     /// x + (x << shift), with no intermediate register.
     ScaleAdd {
         size: OperandSize,
@@ -1196,6 +1203,7 @@ impl Aarch64Inst {
             | Aarch64Inst::LdrTlvpPageOff { .. }
             | Aarch64Inst::Add { .. }
             | Aarch64Inst::Sub { .. }
+            | Aarch64Inst::Ubfx { .. }
             | Aarch64Inst::ScaleAdd { .. }
             | Aarch64Inst::Mul { .. }
             | Aarch64Inst::Sdiv { .. }
@@ -1320,6 +1328,7 @@ impl Aarch64Inst {
             | Aarch64Inst::LdrTlvpPageOff { .. }
             | Aarch64Inst::Add { .. }
             | Aarch64Inst::Sub { .. }
+            | Aarch64Inst::Ubfx { .. }
             | Aarch64Inst::ScaleAdd { .. }
             | Aarch64Inst::Mul { .. }
             | Aarch64Inst::Sdiv { .. }
@@ -1588,6 +1597,21 @@ impl EmitAsm for Aarch64Inst {
                 src2,
                 dst,
             } => Self::emit_alu3("sub", size, src1, src2, dst, out),
+            Aarch64Inst::Ubfx {
+                size,
+                dst,
+                src,
+                lsb,
+                width,
+            } => {
+                let bits = size.bits();
+                let _ = writeln!(
+                    out,
+                    "    ubfx {}, {}, #{lsb}, #{width}",
+                    dst.name_for_size(bits),
+                    src.name_for_size(bits)
+                );
+            }
             Aarch64Inst::ScaleAdd {
                 size,
                 src,

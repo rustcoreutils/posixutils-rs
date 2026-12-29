@@ -295,6 +295,57 @@ impl Aarch64CodeGen {
         self.base.emit_global(global, types);
     }
 
+    // Adjacent operations only. All inputs stay in allocated registers
+    // until read, and the sole consumer replaces the intermediate.
+    fn fuse_pair(
+        &self,
+        a: &Instruction,
+        b: &Instruction,
+        types: &TypeTable,
+    ) -> Option<Aarch64Inst> {
+        if !matches!((a.op, b.op), (Opcode::Lsr, Opcode::And))
+            || a.size != b.size
+            || !matches!(a.size.get(), 32 | 64)
+            || a.op_width(types) != b.op_width(types)
+        {
+            return None;
+        }
+        let t = a.target?;
+        let other = if b.src[0] == t {
+            b.src[1]
+        } else if b.src[1] == t {
+            b.src[0]
+        } else {
+            return None;
+        };
+        let Loc::Reg(dst) = self.get_location(b.target?) else {
+            return None;
+        };
+        let Loc::Reg(src) = self.get_location(a.src[0]) else {
+            return None;
+        };
+        let size = OperandSize::from_bits(a.op_width(types));
+        let rhs = self.get_location(a.src[1]);
+        match (a.op, rhs, self.get_location(other)) {
+            (Opcode::Lsr, Loc::Imm(k), Loc::Imm(mask)) => {
+                let lsb = u32::try_from(k).ok()?;
+                let width = mask.trailing_ones();
+                (mask > 0
+                    && mask.count_ones() == width
+                    && lsb < size.bits()
+                    && width <= size.bits() - lsb)
+                    .then_some(Aarch64Inst::Ubfx {
+                        size,
+                        src,
+                        dst,
+                        lsb,
+                        width,
+                    })
+            }
+            _ => None,
+        }
+    }
+
     pub(super) fn emit_block(
         &mut self,
         block: &crate::ir::BasicBlock,
@@ -317,6 +368,24 @@ impl Aarch64CodeGen {
         let mut i = 0;
         while i < insns.len() {
             let insn = &insns[i];
+            if self.base.optimizing
+                && i + 1 < insns.len()
+                && insn.target.is_some_and(|t| single_use.contains(&t))
+            {
+                let next = &insns[i + 1];
+                let skip = next.op == Opcode::SetVal
+                    && next
+                        .target
+                        .is_some_and(|t| matches!(self.locations.get(t), Some(Loc::Imm(_))));
+                let j = i + 1 + usize::from(skip);
+                if let Some(pair) = insns.get(j).and_then(|b| self.fuse_pair(insn, b, types)) {
+                    self.emit_loc(insn);
+                    self.push_lir(pair);
+                    self.insn_pos += j + 1 - i;
+                    i = j + 1;
+                    continue;
+                }
+            }
             if i + 1 < insns.len()
                 && crate::arch::codegen::is_int_compare_op(insn.op)
                 && insn.target.is_some_and(|t| {

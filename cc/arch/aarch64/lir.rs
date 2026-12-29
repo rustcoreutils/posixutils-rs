@@ -28,6 +28,8 @@ use std::fmt::Write;
 /// AArch64 memory addressing mode
 #[derive(Debug, Clone, PartialEq)]
 pub enum MemAddr {
+    /// Base, index and log2 scale.
+    Scaled(Reg, Reg, u32),
     /// [base] - Register indirect
     Base(Reg),
 
@@ -44,6 +46,9 @@ pub enum MemAddr {
 impl MemAddr {
     pub fn format(&self) -> String {
         match self {
+            MemAddr::Scaled(base, index, shift) => {
+                format!("[{}, {}, lsl #{shift}]", base.name64(), index.name64())
+            }
             MemAddr::Base(base) => format!("[{}]", base.name64()),
             MemAddr::BaseOffset { base, offset } => {
                 if *offset == 0 {
@@ -286,6 +291,27 @@ impl Hint {
 /// AArch64 Low-level IR instruction
 #[derive(Debug, Clone)]
 pub enum Aarch64Inst {
+    Madd {
+        size: OperandSize,
+        dst: Reg,
+        src: Reg,
+        factor: Reg,
+        addend: Reg,
+    },
+    Ubfx {
+        size: OperandSize,
+        dst: Reg,
+        src: Reg,
+        lsb: u32,
+        width: u32,
+    },
+    /// x + (x << shift), with no intermediate register.
+    ScaleAdd {
+        size: OperandSize,
+        src: Reg,
+        shift: u8,
+        dst: Reg,
+    },
     // ========================================================================
     // Data Movement
     // ========================================================================
@@ -568,6 +594,12 @@ pub enum Aarch64Inst {
         amount: GpOperand,
         dst: Reg,
     },
+    Ror {
+        size: OperandSize,
+        src: Reg,
+        amount: GpOperand,
+        dst: Reg,
+    },
 
     /// ASR - Arithmetic shift right
     Asr {
@@ -668,6 +700,8 @@ pub enum Aarch64Inst {
     // ========================================================================
     // Control Flow
     // ========================================================================
+    /// Range-checked dispatch to one local block per index.
+    JumpTable(Label, Vec<Label>, Reg),
     /// B - Unconditional branch
     B {
         target: Label,
@@ -1123,11 +1157,7 @@ pub enum DmbOption {
 
 // LirInst Implementation
 
-impl crate::arch::lir::LirInst for Aarch64Inst {
-    fn from_directive(dir: Directive) -> Self {
-        Aarch64Inst::Directive(dir)
-    }
-}
+crate::arch::lir::impl_lir!(Aarch64Inst, B, BCond, cond);
 
 /// How an AArch64 immediate materialization (`Mov { src: Imm(..) }`) is
 /// encoded. Shared between instruction counting (branch relaxation) and
@@ -1193,6 +1223,9 @@ impl Aarch64Inst {
             | Aarch64Inst::LdrTlvpPageOff { .. }
             | Aarch64Inst::Add { .. }
             | Aarch64Inst::Sub { .. }
+            | Aarch64Inst::Ubfx { .. }
+            | Aarch64Inst::Madd { .. }
+            | Aarch64Inst::ScaleAdd { .. }
             | Aarch64Inst::Mul { .. }
             | Aarch64Inst::Sdiv { .. }
             | Aarch64Inst::Udiv { .. }
@@ -1204,6 +1237,7 @@ impl Aarch64Inst {
             | Aarch64Inst::Mvn { .. }
             | Aarch64Inst::Lsl { .. }
             | Aarch64Inst::Lsr { .. }
+            | Aarch64Inst::Ror { .. }
             | Aarch64Inst::Asr { .. }
             | Aarch64Inst::Rev { .. }
             | Aarch64Inst::Rev16 { .. }
@@ -1217,6 +1251,7 @@ impl Aarch64Inst {
             | Aarch64Inst::Sxtw { .. }
             | Aarch64Inst::Uxtb { .. }
             | Aarch64Inst::Uxth { .. }
+            | Aarch64Inst::JumpTable(..)
             | Aarch64Inst::B { .. }
             | Aarch64Inst::BrReg { .. }
             | Aarch64Inst::BCondFar { .. }
@@ -1291,6 +1326,10 @@ impl Aarch64Inst {
                 src: GpOperand::Imm(v),
                 ..
             } => EncodedLen::Exact(4 * Self::mov_imm_insn_count(size.bits().max(32), *v as u64)),
+            // ADR, ADD, BR and one branch instruction per table entry.
+            Aarch64Inst::JumpTable(_, entries, _) => {
+                EncodedLen::Exact(4 * (3 + entries.len() as u32))
+            }
             // Every other typed AArch64 instruction is a single 4-byte word.
             Aarch64Inst::Mov { .. }
             | Aarch64Inst::Ldr { .. }
@@ -1316,6 +1355,9 @@ impl Aarch64Inst {
             | Aarch64Inst::LdrTlvpPageOff { .. }
             | Aarch64Inst::Add { .. }
             | Aarch64Inst::Sub { .. }
+            | Aarch64Inst::Ubfx { .. }
+            | Aarch64Inst::Madd { .. }
+            | Aarch64Inst::ScaleAdd { .. }
             | Aarch64Inst::Mul { .. }
             | Aarch64Inst::Sdiv { .. }
             | Aarch64Inst::Udiv { .. }
@@ -1327,6 +1369,7 @@ impl Aarch64Inst {
             | Aarch64Inst::Mvn { .. }
             | Aarch64Inst::Lsl { .. }
             | Aarch64Inst::Lsr { .. }
+            | Aarch64Inst::Ror { .. }
             | Aarch64Inst::Asr { .. }
             | Aarch64Inst::Rev { .. }
             | Aarch64Inst::Rev16 { .. }
@@ -1583,6 +1626,52 @@ impl EmitAsm for Aarch64Inst {
                 src2,
                 dst,
             } => Self::emit_alu3("sub", size, src1, src2, dst, out),
+            Aarch64Inst::Ubfx {
+                size,
+                dst,
+                src,
+                lsb,
+                width,
+            } => {
+                let bits = size.bits();
+                let _ = writeln!(
+                    out,
+                    "    ubfx {}, {}, #{lsb}, #{width}",
+                    dst.name_for_size(bits),
+                    src.name_for_size(bits)
+                );
+            }
+            Aarch64Inst::Madd {
+                size,
+                dst,
+                src,
+                factor,
+                addend,
+            } => {
+                let bits = size.bits();
+                let _ = writeln!(
+                    out,
+                    "    madd {}, {}, {}, {}",
+                    dst.name_for_size(bits),
+                    src.name_for_size(bits),
+                    factor.name_for_size(bits),
+                    addend.name_for_size(bits)
+                );
+            }
+            Aarch64Inst::ScaleAdd {
+                size,
+                src,
+                shift,
+                dst,
+            } => {
+                let bits = size.bits().max(32);
+                let _ = writeln!(
+                    out,
+                    "    add {0}, {1}, {1}, lsl #{shift}",
+                    dst.name_for_size(bits),
+                    src.name_for_size(bits)
+                );
+            }
             Aarch64Inst::Mul {
                 size,
                 src1,
@@ -1641,6 +1730,12 @@ impl EmitAsm for Aarch64Inst {
                 amount,
                 dst,
             } => Self::emit_shift("lsr", size, src, amount, dst, out),
+            Aarch64Inst::Ror {
+                size,
+                src,
+                amount,
+                dst,
+            } => Self::emit_shift("ror", size, src, amount, dst, out),
             Aarch64Inst::Asr {
                 size,
                 src,
@@ -1687,6 +1782,17 @@ impl EmitAsm for Aarch64Inst {
             Aarch64Inst::Uxtb { src, dst } => Self::emit_uxt("uxtb", src, dst, out),
             Aarch64Inst::Uxth { src, dst } => Self::emit_uxt("uxth", src, dst, out),
             // Control Flow
+            Aarch64Inst::JumpTable(base, table, index) => {
+                let base = base.name(target);
+                let _ = writeln!(
+                    out,
+                    "    adr x11, {base}\n    add x11, x11, {}, uxtw #2\n    br x11\n{base}:",
+                    index.name_for_size(32)
+                );
+                for dst in table {
+                    let _ = writeln!(out, "    b {}", dst.name(target));
+                }
+            }
             Aarch64Inst::B { target: lbl } => {
                 let _ = writeln!(out, "    b {}", lbl.name(target));
             }
@@ -3042,6 +3148,24 @@ mod tests {
         };
         inst.emit(&target, &mut out);
         assert_eq!(out.trim(), "cset x0, eq");
+    }
+
+    #[test]
+    fn jump_table_size_includes_all_inline_branches() {
+        let target = linux_target();
+        let jt = Aarch64Inst::JumpTable(
+            Label::internal("jt", 0),
+            vec![Label::block("f", 1); 256],
+            Reg::X1,
+        );
+        let mut code = String::new();
+        jt.emit(&target, &mut code);
+        let instructions = code.lines().filter(|line| !line.ends_with(':')).count();
+        assert_eq!(instructions, 259);
+        assert_eq!(
+            jt.encoded_len(&target),
+            crate::arch::lir::EncodedLen::Exact(4 * instructions as u32)
+        );
     }
 
     #[test]

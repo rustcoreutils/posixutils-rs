@@ -84,6 +84,7 @@ impl<'a> Parser<'a> {
                         kind: ExprKind::Comma(exprs),
                         typ: result_typ,
                         pos,
+                        unlikely: false,
                         const_cache: super::ast::ConstCache::NonConst,
                     }
                 }
@@ -93,12 +94,14 @@ impl<'a> Parser<'a> {
                             kind: other,
                             typ,
                             pos,
+                            unlikely: false,
                             const_cache,
                         },
                         right,
                     ]),
                     typ: result_typ,
                     pos,
+                    unlikely: false,
                     const_cache: super::ast::ConstCache::NonConst,
                 },
             };
@@ -2114,6 +2117,7 @@ impl<'a> Parser<'a> {
             kind,
             typ: Some(typ),
             pos,
+            unlikely: false,
             const_cache: super::ast::ConstCache::Unknown,
         }
     }

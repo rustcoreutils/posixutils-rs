@@ -284,10 +284,97 @@ impl<'a> MemOracle<'a> {
             .as_ref()
     }
 
+    // The load uses an argument directly. A store through that same
+    // argument plus a constant can only touch the corresponding byte range.
+    fn disjoint_field(&self, load: &Instruction, store: &Instruction) -> Option<bool> {
+        let base = load.src[0];
+        let addr = store.src[0];
+        let mut offset = store.offset;
+        if addr != base {
+            // Two distinct pointer arguments cannot both access a modified
+            // object through independent bases if either is restricted.
+            if let (Some(a), Some(b)) = (
+                self.func.arg_value_type(base, self.types),
+                self.func.arg_value_type(addr, self.types),
+            ) {
+                use crate::types::{TypeKind, TypeModifiers};
+                if self.types.kind(a) == TypeKind::Pointer
+                    && self.types.kind(b) == TypeKind::Pointer
+                    && (self.types.modifiers(a) | self.types.modifiers(b))
+                        .contains(TypeModifiers::RESTRICT)
+                {
+                    return Some(true);
+                }
+            }
+            let add = self.am.def(self.func, addr)?;
+            if add.op != Opcode::Add || add.size.get() != 64 || add.src[0] != base {
+                return None;
+            }
+            offset = offset.checked_add(i64::try_from(self.func.const_val(add.src[1])?).ok()?)?;
+        }
+        let width = store.size.whole_bytes()?;
+        if width == 0 {
+            return None;
+        }
+        let within = |off: i64| i32::try_from(off).is_ok();
+        Some(
+            within(offset)
+                && within(load.offset)
+                && (offset + i64::from(width) <= load.offset
+                    || load.offset + i64::from(load.size.bytes_exact()) <= offset),
+        )
+    }
+
     /// The pseudo already holding what a load of `loc` just before `site`
     /// would read.
     fn value_at(&self, site: (usize, usize), loc: &MemLoc) -> Option<Available> {
         let paths = self.paths()?;
+        // An SSA pointer parameter can identify the same bytes twice
+        // without identifying the underlying object. Keep the proof local
+        // and assume any intervening write can alias those bytes.
+        let (b, i) = site;
+        let block = &self.func.blocks[b].insns;
+        let load = &block[i];
+        if matches!(
+            load.src
+                .first()
+                .and_then(|p| self.func.get_pseudo(*p))
+                .map(|p| &p.kind),
+            Some(super::PseudoKind::Arg(_))
+        ) && load.typ.is_some_and(|t| self.types.is_integer(t))
+            && matches!(load.size.get(), 8 | 16 | 32 | 64)
+        {
+            for j in (i.saturating_sub(64)..i).rev() {
+                let d = &block[j];
+                if d.is_volatile_access()
+                    || d.is_memory_barrier()
+                    || matches!(d.op, Opcode::Asm | Opcode::LifetimeEnd)
+                {
+                    break;
+                }
+                if matches!(d.op, Opcode::Load | Opcode::Store)
+                    && d.src.first() == load.src.first()
+                    && d.offset == load.offset
+                    && d.size == load.size
+                    && d.typ == load.typ
+                {
+                    if d.op == Opcode::Load {
+                        return Some(Available {
+                            value: d.target?,
+                            narrow: None,
+                        });
+                    }
+                    return narrowing(self.func, self.types, self.am, *d.src.get(1)?, load.size);
+                }
+                if d.op == Opcode::Store && self.disjoint_field(load, d) == Some(true) {
+                    continue;
+                }
+                if self.writes(paths, (b, j), loc) {
+                    break;
+                }
+            }
+            return None;
+        }
         self.nearest(paths, site, loc, |at| self.candidate(paths, at, loc))
     }
 

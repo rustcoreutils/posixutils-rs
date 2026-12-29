@@ -27,7 +27,8 @@
 // diamond whatever the operands are, and `sccp` already folds one whose
 // condition is constant.
 //
-// Memory-ordering contract: the only instructions this moves are ones
+// Apart from selecting between identical loads (see select_address),
+// the only instructions this moves are ones
 // `is_speculatable` accepts, which excludes every memory op, call, barrier and
 // anything that can trap. So no memory operation is reordered with respect to
 // any other, which is what `Instruction::is_memory_barrier()` requires.
@@ -154,6 +155,7 @@ pub fn run(func: &mut Function, types: &TypeTable) -> bool {
         if dead.contains(&b) {
             continue;
         }
+        select_address(func, b, types);
         let Some(d) = recognize(func, b, &known) else {
             continue;
         };
@@ -183,6 +185,80 @@ pub fn run(func: &mut Function, types: &TypeTable) -> bool {
 /// Short-circuit diamonds (`a && b`, `(a || b) && (c || d)`) and small
 /// `if (c) x = a; else x = b;` diamonds have only a few cheap operations;
 /// larger or multiply-heavy arms stay behind their branch.
+// Sink matching loads into the join. Each arm consists entirely of
+// one read and its phi source, so no memory operation is crossed.
+// Only the selected argument is dereferenced, even if the other is null.
+fn select_address(f: &mut Function, p: BasicBlockId, t: &TypeTable) -> Option<()> {
+    let pred = f.get_block(p)?;
+    if pred.has_mid_block_edge() {
+        return None;
+    }
+    let term = pred.insns.last()?;
+    if term.op != Opcode::Cbr {
+        return None;
+    }
+    let (a, b) = (term.bb_true?, term.bb_false?);
+    let arm = |id| {
+        let block = f.get_block(id)?;
+        let [load, source, br] = block.insns.as_slice() else {
+            return None;
+        };
+        if block.parents != [p]
+            || block.addr_taken
+            || (load.op, source.op, br.op) != (Opcode::Load, Opcode::PhiSource, Opcode::Br)
+            || load.is_volatile_access()
+            || source.src[0] != load.target?
+            || !matches!(f.get_pseudo(load.src[0])?.kind, super::PseudoKind::Arg(_))
+        {
+            return None;
+        }
+        Some((br.bb_true?, load, source.target?))
+    };
+    let (join, x, sx) = arm(a)?;
+    let (other, y, sy) = arm(b)?;
+    if join != other
+        || join == p
+        || a == b
+        || x.typ != y.typ
+        || x.size != y.size
+        || x.offset != y.offset
+        || !t.is_integer(x.typ?)
+    {
+        return None;
+    }
+    let block = f.get_block(join)?;
+    let phi = block.insns.first()?;
+    if block.parents.len() != 2
+        || block.addr_taken
+        || phi.op != Opcode::Phi
+        || !phi.phi_list.contains(&(a, sx))
+        || !phi.phi_list.contains(&(b, sy))
+        || block.insns[1..].iter().any(|i| i.op == Opcode::Phi)
+    {
+        return None;
+    }
+    let mut read = x.clone();
+    read.target = phi.target;
+    let addr = f.create_reg_pseudo();
+    read.src[0] = addr;
+    for id in [a, b] {
+        let [load, source, ..] = f.get_block_mut(id)?.insns.as_mut_slice() else {
+            unreachable!()
+        };
+        source.phi_list = vec![(join, addr)];
+        source.src[0] = load.src[0];
+        source.typ = Some(t.void_ptr_id);
+        source.size = Bits::new(64);
+        load.kill();
+    }
+    let join = &mut f.get_block_mut(join)?.insns;
+    join[0].typ = Some(t.void_ptr_id);
+    join[0].size = Bits::new(64);
+    join[0].target = Some(addr);
+    join.insert(1, read);
+    Some(())
+}
+
 const MAX_ARM_INSNS: usize = 6;
 const MAX_ARM_COST: usize = 8;
 const MAX_MERGE_SELECTS: usize = 4;

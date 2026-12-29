@@ -836,7 +836,7 @@ impl Parser<'_> {
                 self.check_register_array_decay(&expr);
                 let long_id = self.types.long_id;
                 let pos = expr.pos;
-                let cast_expr = Self::typed_expr(
+                let mut cast_expr = Self::typed_expr(
                     ExprKind::Cast {
                         expr: Box::new(expr),
                         cast_type: long_id,
@@ -845,6 +845,7 @@ impl Parser<'_> {
                     pos,
                 );
                 if Self::is_literal_constant(&expected) {
+                    cast_expr.unlikely = matches!(expected.kind, ExprKind::IntLit(0));
                     return Ok(cast_expr);
                 }
                 Ok(Self::typed_expr(

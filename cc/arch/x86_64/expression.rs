@@ -45,7 +45,10 @@ impl X86_64CodeGen {
             _ => Reg::R10,
         };
 
-        if matches!(insn.op, Opcode::Shl | Opcode::Lsr | Opcode::Asr) {
+        if matches!(
+            insn.op,
+            Opcode::Shl | Opcode::Ror | Opcode::Lsr | Opcode::Asr
+        ) {
             let src2_loc = self.get_location(src2);
             match src2_loc {
                 Loc::Imm(v) => {
@@ -60,6 +63,11 @@ impl X86_64CodeGen {
                             dst: work_reg,
                         }),
                         Opcode::Lsr => self.push_lir(X86Inst::Shr {
+                            size: op_size,
+                            count: shift_count,
+                            dst: work_reg,
+                        }),
+                        Opcode::Ror => self.push_lir(X86Inst::Ror {
                             size: op_size,
                             count: shift_count,
                             dst: work_reg,
@@ -92,6 +100,11 @@ impl X86_64CodeGen {
                             dst: shift_reg,
                         }),
                         Opcode::Lsr => self.push_lir(X86Inst::Shr {
+                            size: op_size,
+                            count: shift_count,
+                            dst: shift_reg,
+                        }),
+                        Opcode::Ror => self.push_lir(X86Inst::Ror {
                             size: op_size,
                             count: shift_count,
                             dst: shift_reg,
@@ -216,6 +229,21 @@ impl X86_64CodeGen {
             Loc::Reg(r) => *r,
             _ => Reg::R10, // Use scratch register R10
         };
+        if self.base.optimizing {
+            if let (Loc::Reg(src), Loc::Imm(k @ (3 | 5 | 9)))
+            | (Loc::Imm(k @ (3 | 5 | 9)), Loc::Reg(src)) =
+                (self.get_location(src1), self.get_location(src2))
+            {
+                self.push_lir(X86Inst::ScaleAdd {
+                    size: op_size,
+                    src,
+                    shift: (k - 1).trailing_zeros() as u8,
+                    dst: dst_reg,
+                });
+                self.emit_move_to_loc(dst_reg, &dst_loc, size);
+                return;
+            }
+        }
         self.emit_move(src1, dst_reg, size);
         let src2_loc = self.get_location(src2);
 
@@ -246,6 +274,35 @@ impl X86_64CodeGen {
             Some(t) => t,
             None => return,
         };
+        if self.base.optimizing
+            && insn.op == Opcode::DivU
+            && insn.size.get() == 32
+            && size.get() == 32
+        {
+            if let Loc::Imm(d) = self.get_location(src2) {
+                if let Some((m, shift)) = crate::arch::codegen::reciprocal32(d) {
+                    let wide = OperandSize::B64;
+                    self.emit_move(src1, Reg::R10, size);
+                    self.push_lir(X86Inst::Mov {
+                        size: op_size,
+                        src: GpOperand::Imm(m),
+                        dst: GpOperand::Reg(Reg::R11),
+                    });
+                    self.push_lir(X86Inst::IMul2 {
+                        size: wide,
+                        src: GpOperand::Reg(Reg::R11),
+                        dst: Reg::R10,
+                    });
+                    self.push_lir(X86Inst::Shr {
+                        size: wide,
+                        count: ShiftCount::Imm(shift),
+                        dst: Reg::R10,
+                    });
+                    self.emit_move_to_loc(Reg::R10, &self.get_location(target), size);
+                    return;
+                }
+            }
+        }
 
         // IMPORTANT: Check divisor location BEFORE cltd/cqto clobbers RDX!
         // If divisor is in Rax or Rdx, we must save it to R10 first.
@@ -346,6 +403,27 @@ impl X86_64CodeGen {
             _ => return None,
         };
 
+        // Only equality consumes just the zero flag. Do not look past
+        // another instruction, label, or directive.
+        if self.base.optimizing
+            && matches!(insn.op, Opcode::SetEq | Opcode::SetNe)
+            && insn.operand_width().get() >= 32
+        {
+            if let (Loc::Reg(r), Loc::Imm(0)) = (self.get_location(src1), self.get_location(src2)) {
+                if let Some(
+                    X86Inst::Sub { size, dst, .. }
+                    | X86Inst::Add { size, dst, .. }
+                    | X86Inst::And { size, dst, .. }
+                    | X86Inst::Or { size, dst, .. }
+                    | X86Inst::Xor { size, dst, .. },
+                ) = self.base.lir_buffer.last()
+                {
+                    if *size == op_size && *dst == r {
+                        return Some(cc);
+                    }
+                }
+            }
+        }
         // The IR does not say how a narrow operand is extended in its
         // register or slot -- that is the consumer's decision -- so an
         // operand narrower than 32 bits is extended here, the way the

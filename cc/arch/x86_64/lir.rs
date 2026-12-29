@@ -25,12 +25,13 @@ use std::fmt::Write;
 /// x86-64 memory addressing mode
 #[derive(Debug, Clone, PartialEq)]
 pub enum MemAddr {
+    /// Base, index and log2 scale.
+    Scaled(Reg, Reg, u32),
     /// [base + offset] - Register indirect with displacement
     BaseOffset { base: Reg, offset: i64 },
 
-    /// `(%base,%index)`: base plus index, unscaled. Only the legalizer builds
-    /// one, for a displacement no 32-bit field holds: `movabsq` puts the
-    /// displacement in `index` first (see `super::legalize`).
+    /// `(%base,%index)`: base plus index, unscaled. Used by LEA and by the
+    /// legalizer for a displacement no 32-bit field holds.
     BaseIndex { base: Reg, index: Reg },
 
     /// [rip + symbol] - PC-relative addressing for position-independent code
@@ -107,6 +108,9 @@ impl MemAddr {
                 } else {
                     format!("{}({})", offset, base.name64())
                 }
+            }
+            MemAddr::Scaled(base, index, shift) => {
+                format!("({},{},{})", base.name64(), index.name64(), 1 << shift)
             }
             MemAddr::BaseIndex { base, index } => {
                 format!("({},{})", base.name64(), index.name64())
@@ -623,6 +627,13 @@ impl PackedOp {
 /// x86-64 Low-level IR instruction
 #[derive(Debug, Clone, PartialEq)]
 pub enum X86Inst {
+    /// x + (x << shift), with no intermediate register.
+    ScaleAdd {
+        size: OperandSize,
+        src: Reg,
+        shift: u8,
+        dst: Reg,
+    },
     // ========================================================================
     // Data Movement
     // ========================================================================
@@ -830,6 +841,8 @@ pub enum X86Inst {
     // ========================================================================
     // Control Flow
     // ========================================================================
+    /// Range-checked dispatch to one local block per index.
+    JumpTable(Label, Vec<Label>),
     /// JMP - Unconditional jump
     Jmp { target: Label },
 
@@ -1133,6 +1146,8 @@ pub enum X86Inst {
 
     /// BSWAP - Byte swap
     Bswap { size: OperandSize, reg: Reg },
+    /// Test an indexed bit of a 32-bit mask.
+    Bt32(Reg, Reg),
 
     /// BSF - Bit scan forward (find lowest set bit)
     /// Returns index of least significant set bit
@@ -1218,11 +1233,7 @@ pub enum X86Inst {
 
 // LirInst Implementation
 
-impl crate::arch::lir::LirInst for X86Inst {
-    fn from_directive(dir: Directive) -> Self {
-        X86Inst::Directive(dir)
-    }
-}
+crate::arch::lir::impl_lir!(X86Inst, Jmp, Jcc, cc);
 
 /// How an instruction accesses a machine register.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1248,7 +1259,7 @@ impl MemAddr {
             | MemAddr::FsBase(base)
             | MemAddr::SegBase { base, .. }
             | MemAddr::TlsTpoffBase { base, .. } => f(X86Reg::Gp(*base), RegAccess::Read),
-            MemAddr::BaseIndex { base, index } => {
+            MemAddr::Scaled(base, index, _) | MemAddr::BaseIndex { base, index } => {
                 f(X86Reg::Gp(*base), RegAccess::Read);
                 f(X86Reg::Gp(*index), RegAccess::Read);
             }
@@ -1307,6 +1318,10 @@ impl X86Inst {
                 src.visit_regs(RegAccess::Read, &mut f);
                 f(X86Reg::Gp(*dst), RegAccess::Write);
             }
+            X86Inst::ScaleAdd { src, dst, .. } => {
+                f(X86Reg::Gp(*src), RegAccess::Read);
+                f(X86Reg::Gp(*dst), RegAccess::Write);
+            }
             X86Inst::Lea { addr, dst } => {
                 addr.visit_regs(&mut f);
                 f(X86Reg::Gp(*dst), RegAccess::Write);
@@ -1349,6 +1364,10 @@ impl X86Inst {
             | X86Inst::Not { dst, .. }
             | X86Inst::Bswap { reg: dst, .. } => {
                 f(X86Reg::Gp(*dst), RegAccess::ReadWrite);
+            }
+            X86Inst::Bt32(index, mask) => {
+                f(X86Reg::Gp(*index), RegAccess::Read);
+                f(X86Reg::Gp(*mask), RegAccess::Read);
             }
             X86Inst::Shl { count, dst, .. }
             | X86Inst::Shr { count, dst, .. }
@@ -1526,6 +1545,10 @@ impl X86Inst {
                     }
                 }
             }
+            X86Inst::JumpTable(..) => {
+                f(X86Reg::Gp(Reg::R10), RegAccess::ReadWrite);
+                f(X86Reg::Gp(Reg::R11), RegAccess::Write);
+            }
             X86Inst::Jmp { .. }
             | X86Inst::Jcc { .. }
             | X86Inst::Call { .. }
@@ -1564,6 +1587,21 @@ impl EmitAsm for X86Inst {
                 src,
                 dst,
             } => Self::emit_movsx(src_size, dst_size, src, dst, target, out),
+            X86Inst::ScaleAdd {
+                size,
+                src,
+                shift,
+                dst,
+            } => {
+                let _ = writeln!(
+                    out,
+                    "    lea{} ({1},{1},{2}), {3}",
+                    size.x86_suffix(),
+                    src.name64(),
+                    1u8 << shift,
+                    dst.name_for_size(size.bits())
+                );
+            }
             X86Inst::Lea { addr, dst } => {
                 let _ = writeln!(out, "    leaq {}, {}", addr.format(target), dst.name64());
             }
@@ -1690,6 +1728,13 @@ impl EmitAsm for X86Inst {
             }
 
             // Control Flow
+            X86Inst::JumpTable(base, table) => {
+                let base = base.name(target);
+                let _=writeln!(out,"    leaq {base}(%rip), %r11\n    movslq (%r11,%r10,4), %r10\n    addq %r11, %r10\n    jmp *%r10\n    .p2align 2\n{base}:");
+                for dst in table {
+                    let _ = writeln!(out, "    .long {}-{base}", dst.name(target));
+                }
+            }
             X86Inst::Jmp { target: lbl } => {
                 let _ = writeln!(out, "    jmp {}", lbl.name(target));
             }
@@ -2022,6 +2067,9 @@ impl EmitAsm for X86Inst {
                 let _ = writeln!(out, "    cqto");
             }
 
+            X86Inst::Bt32(index, mask) => {
+                let _ = writeln!(out, "    btl {}, {}", index.name32(), mask.name32());
+            }
             X86Inst::Bswap { size, reg } => Self::emit_bswap(size, reg, out),
             X86Inst::Bsf { size, src, dst } => {
                 Self::emit_alu2_to_reg("bsf", size, src, dst, target, out)

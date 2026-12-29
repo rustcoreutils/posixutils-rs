@@ -390,7 +390,19 @@ impl X86_64CodeGen {
             self.push_lir(X86Inst::Directive(directive));
         }
         self.emit_profile_call(func, true);
-        self.emit_prologue(&homes);
+        self.base.frameless = !win64
+            && !is_variadic
+            && !guarded
+            && self.profiling.is_none()
+            && !self.base.fn_shape.zero_regs.on
+            && self.current_function_return == crate::machine::Thunk::Keep
+            && stack_size == 0
+            && self.callee_saved_regs.is_empty()
+            && matches!(self.frame_base, FrameBase::Rbp)
+            && self.base.register_leaf(func, types);
+        if !self.base.frameless {
+            self.emit_prologue(&homes);
+        }
         self.emit_profile_call(func, false);
         self.base.check_frame_size(stack_size + reg_save_area_size);
         let frame_bytes = self
@@ -428,7 +440,8 @@ impl X86_64CodeGen {
         for block in &func.blocks {
             self.emit_block(block, types, &single_use);
         }
-        self.base.record_stack_usage(func, frame_bytes);
+        self.base
+            .record_stack_usage(func, if self.base.frameless { 8 } else { frame_bytes });
 
         // CFI: End procedure
         if self.base.cfi.emitted() {
@@ -895,7 +908,84 @@ impl X86_64CodeGen {
         } else {
             self.emit_sysv_ret_value(insn, types);
         }
+        if self.base.frameless {
+            self.coalesce_result();
+        }
         self.emit_epilogue();
+    }
+
+    // A final add and destructive operation can both target the return
+    // register. LEA reads the original inputs without clobbering either.
+    // The second operation sets flags and writes the exact result width.
+    fn coalesce_result(&mut self) {
+        use GpOperand::Reg as R;
+        use X86Inst::*;
+        let code = &mut self.base.lir_buffer;
+        let [.., first, last, Mov {
+            size,
+            src: R(value),
+            dst: R(Reg::Rax),
+        }] = code.as_mut_slice()
+        else {
+            return;
+        };
+        let Add {
+            size: width,
+            src: R(index),
+            dst: base,
+        } = first
+        else {
+            return;
+        };
+        let (op, src, dst) = match last {
+            Add {
+                size,
+                src: R(s),
+                dst,
+            }
+            | Sub {
+                size,
+                src: R(s),
+                dst,
+            }
+            | Xor {
+                size,
+                src: R(s),
+                dst,
+            }
+            | And {
+                size,
+                src: R(s),
+                dst,
+            }
+            | Or {
+                size,
+                src: R(s),
+                dst,
+            } => (size, s, dst),
+            _ => return,
+        };
+        if *size != *width
+            || *op != *width
+            || !matches!(width, OperandSize::B32 | OperandSize::B64)
+            || *value != *dst
+            || *dst != *base
+            || *src == Reg::Rax
+            || *src == *base
+            || *index == Reg::Rsp
+            || *base == Reg::Rsp
+        {
+            return;
+        }
+        *first = Lea {
+            addr: MemAddr::BaseIndex {
+                base: *base,
+                index: *index,
+            },
+            dst: Reg::Rax,
+        };
+        *dst = Reg::Rax;
+        code.pop();
     }
 
     /// Put the return value where a System V caller looks for it.
@@ -1270,6 +1360,12 @@ impl X86_64CodeGen {
     /// An epilogue can sit mid-function, with more of the body after it, so
     /// its rules are bracketed: the body's come back after the `ret`.
     fn emit_epilogue(&mut self) {
+        if self.base.frameless {
+            self.push_lir(X86Inst::Ret {
+                via: self.current_function_return,
+            });
+            return;
+        }
         self.emit_stack_guard_check();
         self.push_cfi(Directive::CfiRememberState);
         self.emit_win64_xmm_restores();

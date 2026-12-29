@@ -35,6 +35,74 @@ use super::{Function, Instruction, Opcode, PseudoId};
 use crate::types::{TypeId, TypeTable};
 use crate::units::{Bits, ByteSize};
 
+/// Merge contiguous, ordinary byte writes using the same unaligned
+/// integer accesses as expanded memcpy. Cross only address arithmetic.
+pub(crate) fn pack(f: &mut Function, t: &TypeTable) {
+    if !t.target().little_endian() {
+        return;
+    }
+    let mut changed = false;
+    for b in 0..f.blocks.len() {
+        let mut i = 0;
+        while i < f.blocks[b].insns.len() {
+            let seq = &f.blocks[b].insns[i..];
+            i += 1;
+            let byte = |s: &Instruction| -> Option<u8> {
+                if s.op != Opcode::Store
+                    || s.offset != 0
+                    || s.size.get() != 8
+                    || s.is_volatile_access()
+                {
+                    return None;
+                }
+                Some(f.const_val(s.src[1])? as u8)
+            };
+            let Some(first) = byte(&seq[0]) else { continue };
+            let base = seq[0].src[0];
+            let mut bytes = [0; 8];
+            bytes[0] = first;
+            let mut n = 1;
+            for [a, s] in seq[1..].as_chunks::<2>().0.iter().take(7) {
+                let Some(v) = byte(s) else { break };
+                if a.op != Opcode::Add
+                    || a.size.get() != 64
+                    || a.target != Some(s.src[0])
+                    || a.src[0] != base
+                    || f.const_val(a.src[1]) != Some(n as i128)
+                {
+                    break;
+                }
+                bytes[n] = v;
+                n += 1;
+            }
+            if n < 2 {
+                continue;
+            }
+            let (typ, count) = if n >= 8 {
+                (t.ulong_id, 8)
+            } else if n >= 4 {
+                (t.uint_id, 4)
+            } else {
+                (t.ushort_id, 2)
+            };
+            bytes[count..].fill(0);
+            let value = f.create_const_pseudo(u64::from_le_bytes(bytes).into());
+            let code = &mut f.blocks[b].insns;
+            let pos = code[i - 1].pos;
+            code[i - 1] = Instruction::store(value, base, 0, typ, t.value_bits(typ));
+            code[i - 1].pos = pos;
+            for _ in 1..count {
+                code[i + 1].kill();
+                i += 2
+            }
+            changed = true;
+        }
+    }
+    if changed {
+        super::dce::run(f);
+    }
+}
+
 /// The most bytes a `memcpy` or `memset` of a constant length is expanded
 /// into, and the most an aggregate copy the linearizer emits is.
 ///

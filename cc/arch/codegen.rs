@@ -10,7 +10,7 @@
 //
 
 use crate::arch::lir::{
-    is_private_name, Directive, EmitAsm, LirInst, OperandSize, SectionFlags, Symbol,
+    is_private_name, Directive, EmitAsm, Label, LirInst, OperandSize, SectionFlags, Symbol,
 };
 use crate::arch::DEFAULT_LIR_BUFFER_CAPACITY;
 use crate::float::{FloatVal, FpFormat};
@@ -208,6 +208,7 @@ pub struct CodeGenBase<I: LirInst> {
     /// Whether the unit is optimized, which decides with what certainty a
     /// static function is known to be called only directly.
     pub optimizing: bool,
+    pub frameless: bool,
     /// Under branch protection, where an indirect branch may land.
     pub branch_targets: super::branch_targets::BranchTargets,
     /// How far the body of the function being emitted moves the stack
@@ -309,6 +310,42 @@ impl<I: LirInst + EmitAsm> CodeGenBase<I> {
         directives
     }
 
+    /// Leaf bodies guaranteed to need neither incoming stack arguments
+    /// nor implicit calls or stack temporaries. Each backend also checks
+    /// its final allocation, instrumentation and ABI.
+    pub fn register_leaf(&self, f: &Function, types: &TypeTable) -> bool {
+        let scalar = |t| types.is_integer(t) && types.value_bits(t).get() <= 64;
+        self.optimizing
+            && !self.shape.keep_frame_pointer
+            && !self.emit_debug
+            && f.params.len() <= 6
+            && f.params.iter().all(|&(_, t)| scalar(t))
+            && scalar(f.return_type)
+            && f.blocks.iter().flat_map(|b| &b.insns).all(|i| {
+                i.size.get() <= 64
+                    && matches!(
+                        i.op,
+                        Opcode::Entry
+                            | Opcode::Nop
+                            | Opcode::Ret
+                            | Opcode::SetVal
+                            | Opcode::Copy
+                            | Opcode::Add
+                            | Opcode::Sub
+                            | Opcode::And
+                            | Opcode::Or
+                            | Opcode::Xor
+                            | Opcode::Mul
+                            | Opcode::Neg
+                            | Opcode::Not
+                            | Opcode::Shl
+                            | Opcode::Lsr
+                            | Opcode::Asr
+                            | Opcode::Ror
+                    )
+            })
+    }
+
     /// How `func` begins and ends: the options' shape, with what its own
     /// `patchable_function_entry` and `zero_call_used_regs` say in place of
     /// theirs. Mach-O has no `__patchable_function_entries`, and the option
@@ -384,6 +421,7 @@ impl<I: LirInst + EmitAsm> CodeGenBase<I> {
             patchable_entries: 0,
             eh: Default::default(),
             optimizing: false,
+            frameless: false,
             branch_targets: Default::default(),
             excursion: Default::default(),
             stack_usage: Vec::new(),
@@ -735,6 +773,15 @@ impl<I: LirInst + EmitAsm> CodeGenBase<I> {
     /// `ld -shared` refuses.
     pub fn use_tls_ie(&self, name: &str) -> bool {
         self.tls_model(name) != crate::target::TlsModel::LocalExec
+    }
+
+    pub fn start_block(&mut self, id: u32) {
+        let next = super::lir::Label::block(&self.current_fn, id);
+        if self.optimizing && I::fold_fallthrough(&mut self.lir_buffer, &next) {
+            self.lir_buffer.pop();
+            self.lir_comments.remove(&self.lir_buffer.len());
+        }
+        self.push_directive(Directive::BlockLabel(next));
     }
 
     pub fn push_lir(&mut self, inst: I) {
@@ -2600,6 +2647,107 @@ pub(crate) enum SwitchNode {
         left: Box<SwitchNode>,
         right: Box<SwitchNode>,
     },
+}
+
+/// A quotient immediately followed by the matching remainder.
+pub(crate) fn div_rem(insns: &[Instruction], t: &TypeTable) -> Option<[PseudoId; 4]> {
+    let [q, r, ..] = insns else { return None };
+    if !matches!(
+        (q.op, r.op),
+        (Opcode::DivU, Opcode::ModU) | (Opcode::DivS, Opcode::ModS)
+    ) || !matches!(q.size.get(), 32 | 64)
+        || q.size != r.size
+        || q.op_width(t) != q.size
+        || r.op_width(t) != q.size
+        || q.src != r.src
+        || q.src.contains(&q.target?)
+    {
+        return None;
+    }
+    Some([q.src[0], q.src[1], q.target?, r.target?])
+}
+
+/// Match a single-use scaled pointer addition immediately consumed
+/// by a scalar load. No values are read across another instruction.
+pub(crate) fn indexed_load(
+    insns: &[Instruction],
+    single: &std::collections::HashSet<PseudoId>,
+    types: &TypeTable,
+) -> Option<[PseudoId; 4]> {
+    let [s, a, l, ..] = insns else { return None };
+    if (s.op, a.op, l.op) != (Opcode::Shl, Opcode::Add, Opcode::Load)
+        || s.size.get() != 64
+        || a.size != s.size
+        || !matches!(l.size.get(), 32 | 64)
+        || l.is_volatile_access()
+        || l.offset != 0
+        || !types.is_integer(l.typ?)
+        || !single.contains(&s.target?)
+        || !single.contains(&a.target?)
+        || l.src[0] != a.target?
+    {
+        return None;
+    }
+    let base = if a.src[1] == s.target? {
+        a.src[0]
+    } else if a.src[0] == s.target? {
+        a.src[1]
+    } else {
+        return None;
+    };
+    Some([base, s.src[0], s.src[1], l.target?])
+}
+
+/// Exact unsigned 32-bit division by a reciprocal. For scale S and
+/// m = ceil(S/d), the excess x*(m*d-S) must stay below S for all x,
+/// so even a remainder of d-1 cannot round the quotient up.
+pub(crate) fn reciprocal32(d: i128) -> Option<(i64, u8)> {
+    let d = u64::from(d as u32);
+    if d < 2 || d.is_power_of_two() {
+        return None;
+    }
+    let shift = 32 + d.ilog2();
+    let scale = 1u64 << shift;
+    let m = scale.div_ceil(d);
+    (m * d - scale <= scale >> 32).then_some((m as i64, shift as u8))
+}
+
+/// A switch testing membership in a small set of nonnegative integers.
+pub(crate) fn switch_mask(
+    i: &Instruction,
+) -> Option<(i64, crate::ir::BasicBlockId, crate::ir::BasicBlockId)> {
+    let cases = &i.extra().switch_cases;
+    if cases.len() < 4 || i.size.get() != 32 {
+        return None;
+    }
+    let hit = cases[0].2;
+    let mut mask = 0;
+    for &(lo, hi, dest) in cases {
+        if lo != hi || !(0..32).contains(&lo) || hit != dest {
+            return None;
+        }
+        mask |= 1i64 << lo;
+    }
+    Some((mask, hit, i.extra().switch_default?))
+}
+
+/// Dense, zero-based switches only. Cap table size and branch distance.
+pub(crate) fn jump_table(i: &Instruction, name: &str) -> Option<(Vec<Label>, Label)> {
+    let cases = &i.extra().switch_cases;
+    if !(8..=256).contains(&cases.len()) || i.size.get() != 32 {
+        return None;
+    }
+    let mut table = vec![None; cases.len()];
+    for &(lo, hi, dest) in cases {
+        if lo != hi {
+            return None;
+        }
+        *table.get_mut(usize::try_from(lo).ok()?)? = Some(Label::block(name, dest.0));
+    }
+    Some((
+        table.into_iter().collect::<Option<_>>()?,
+        Label::block(name, i.extra().switch_default?.0),
+    ))
 }
 
 /// Plan a `switch` dispatch: small switches (`< 8` cases) or untyped/no-default

@@ -613,18 +613,56 @@ impl X86_64CodeGen {
         }
     }
 
+    fn load_operand(
+        &self,
+        insns: &[Instruction],
+        single: &HashSet<PseudoId>,
+        types: &TypeTable,
+    ) -> Option<X86Inst> {
+        let [a, b, ..] = insns else { return None };
+        if a.op != Opcode::Load
+            || !matches!(a.size.get(), 32 | 64)
+            || a.is_volatile_access()
+            || a.offset != 0
+            || !types.is_integer(a.typ?)
+        {
+            return None;
+        }
+        let size = OperandSize::from_bits(a.size);
+        let Loc::Reg(base) = self.get_location(a.src[0]) else {
+            return None;
+        };
+        // Read memory in the consuming instruction when no copy is needed.
+        let tmp = a.target?;
+        if b.op != Opcode::Add || b.size != a.size || !single.contains(&tmp) {
+            return None;
+        }
+        let other = if b.src[0] == tmp {
+            b.src[1]
+        } else if b.src[1] == tmp {
+            b.src[0]
+        } else {
+            return None;
+        };
+        let Loc::Reg(dst) = self.get_location(other) else {
+            return None;
+        };
+        if !matches!(self.get_location(b.target?),Loc::Reg(r) if r==dst) {
+            return None;
+        }
+        Some(X86Inst::Add {
+            size,
+            src: GpOperand::Mem(MemAddr::BaseOffset { base, offset: 0 }),
+            dst,
+        })
+    }
     pub(super) fn emit_block(
         &mut self,
         block: &crate::ir::BasicBlock,
         types: &TypeTable,
         single_use: &HashSet<PseudoId>,
     ) {
-        // Always emit block ID label for consistency with jumps
-        // (jumps reference blocks by ID, not by C label name)
-        self.push_lir(X86Inst::Directive(Directive::BlockLabel(Label::block(
-            &self.base.current_fn,
-            block.id.0,
-        ))));
+        self.base.start_block(block.id.0);
         if self
             .base
             .branch_targets
@@ -639,6 +677,56 @@ impl X86_64CodeGen {
         let mut i = 0;
         while i < insns.len() {
             let insn = &insns[i];
+            if self.base.optimizing && matches!(insn.op, Opcode::DivU | Opcode::DivS) {
+                if let Some(ids) = crate::arch::codegen::div_rem(&insns[i..], types) {
+                    if let [Loc::Reg(a), Loc::Reg(b), Loc::Reg(q), Loc::Reg(dst)] =
+                        ids.map(|p| self.get_location(p))
+                    {
+                        if q != a && q != b && q != Reg::Rdx {
+                            self.emit_loc(insn);
+                            self.emit_div(insn, types);
+                            self.emit_move_to_loc(Reg::Rdx, &Loc::Reg(dst), insn.size);
+                            self.insn_pos += 2;
+                            i += 2;
+                            continue;
+                        }
+                    }
+                }
+            }
+            if self.base.optimizing && insn.op == Opcode::Load {
+                if let Some(inst) = self.load_operand(&insns[i..], single_use, types) {
+                    self.emit_loc(insn);
+                    self.push_lir(inst);
+                    self.insn_pos += 2;
+                    i += 2;
+                    continue;
+                }
+            }
+            if self.base.optimizing && insn.op == Opcode::Shl {
+                if let Some(ids) =
+                    crate::arch::codegen::indexed_load(&insns[i..], single_use, types)
+                {
+                    if let [Loc::Reg(base), Loc::Reg(index), Loc::Imm(k), Loc::Reg(dst)] =
+                        ids.map(|p| self.get_location(p))
+                    {
+                        let load = &insns[i + 2];
+                        let size = OperandSize::from_bits(load.size);
+                        let shift = (size.bits() / 8).ilog2();
+                        if k == i128::from(shift) {
+                            self.emit_loc(load);
+                            let addr = MemAddr::Scaled(base, index, shift);
+                            self.push_lir(X86Inst::Mov {
+                                size,
+                                src: GpOperand::Mem(addr),
+                                dst: GpOperand::Reg(dst),
+                            });
+                            self.insn_pos += 3;
+                            i += 3;
+                            continue;
+                        }
+                    }
+                }
+            }
             if i + 1 < insns.len()
                 && crate::arch::codegen::is_int_compare_op(insn.op)
                 && insn.target.is_some_and(|t| {
@@ -832,6 +920,47 @@ impl X86_64CodeGen {
             OperandSize::B32
         };
 
+        if self.base.optimizing {
+            if let Some((mask, hit, miss)) = crate::arch::codegen::switch_mask(insn) {
+                let hit = Label::block(&self.base.current_fn, hit.0);
+                let miss = Label::block(&self.base.current_fn, miss.0);
+                self.emit_switch_cmp(op_size, 32);
+                self.push_lir(X86Inst::Jcc {
+                    cc: CondCode::Uge,
+                    target: miss.clone(),
+                });
+                self.push_lir(X86Inst::Mov {
+                    size: op_size,
+                    src: GpOperand::Imm(mask),
+                    dst: GpOperand::Reg(Reg::R11),
+                });
+                self.push_lir(X86Inst::Bt32(Reg::R10, Reg::R11));
+                self.push_lir(X86Inst::Jcc {
+                    cc: CondCode::Ult,
+                    target: hit,
+                });
+                self.push_lir(X86Inst::Jmp { target: miss });
+                return;
+            }
+        }
+        if self.base.optimizing
+            && !self.base.cf_protection.branch
+            && self.current_indirect_branch == crate::machine::Thunk::Keep
+        {
+            if let Some((table, miss)) =
+                crate::arch::codegen::jump_table(insn, &self.base.current_fn)
+            {
+                self.emit_switch_cmp(op_size, table.len() as i64);
+                self.push_lir(X86Inst::Jcc {
+                    cc: CondCode::Uge,
+                    target: miss,
+                });
+                let base = Label::internal("jt", self.unique_label_counter);
+                self.unique_label_counter += 1;
+                self.push_lir(X86Inst::JumpTable(base, table));
+                return;
+            }
+        }
         let cases = insn.extra().switch_cases.clone();
         let default_bb = insn.extra().switch_default;
         let unsigned = insn.typ.map(|t| types.is_unsigned(t));
@@ -1189,6 +1318,7 @@ impl X86_64CodeGen {
             | Opcode::Or
             | Opcode::Xor
             | Opcode::Shl
+            | Opcode::Ror
             | Opcode::Lsr
             | Opcode::Asr => {
                 self.emit_binop(insn, types);

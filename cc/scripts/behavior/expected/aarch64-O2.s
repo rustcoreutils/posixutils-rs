@@ -14,8 +14,7 @@ score:
     ldr w2, [x2]
     add x3, x29, #24
     ldr w3, [x3, #4]
-    mul w3, w3, w1
-    add w1, w2, w3
+    madd w1, w3, w1, w2
     cmp w0, #0
     mov w10, w1
     mov w11, w2

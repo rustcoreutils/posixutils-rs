@@ -189,10 +189,35 @@ impl DseCtx<'_> {
         } = *self;
         let mut by_base: HashMap<MemBase, BasePending> = HashMap::new();
         let mut has_weak_global = false;
+        // Even with no known base, two stores through one SSA pointer
+        // reach the same bytes. Cross only pure arithmetic.
+        let mut last: Option<usize> = None;
 
         for (i, insn) in func.blocks[b].insns.iter().enumerate() {
             if insn.op == Opcode::Nop {
                 continue;
+            }
+
+            if insn.op == Opcode::Store
+                && !insn.is_volatile_access()
+                && matches!(insn.size.get(), 8 | 16 | 32 | 64)
+                && insn
+                    .src
+                    .first()
+                    .and_then(|p| func.get_pseudo(*p))
+                    .is_some_and(|p| matches!(p.kind, super::PseudoKind::Arg(_)))
+            {
+                if let Some(j) = last.replace(i) {
+                    let prev = &func.blocks[b].insns[j];
+                    if prev.src.first() == insn.src.first()
+                        && prev.offset == insn.offset
+                        && prev.size == insn.size
+                    {
+                        kills.push((b, j));
+                    }
+                }
+            } else if last.is_some() && insn.effect(Some(types)) != super::InsnEffect::Pure {
+                last = None;
             }
 
             // Anything that may read one of the pending locations makes it live

@@ -383,6 +383,7 @@ pub enum AutoVarInit {
 /// `-fzero-call-used-regs=`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct FunctionShape {
+    pub keep_frame_pointer: bool,
     /// `-falign-functions`: for a function that asks no alignment of its
     /// own.
     pub align: Option<AlignSpec>,

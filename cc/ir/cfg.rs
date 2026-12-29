@@ -788,6 +788,140 @@ impl Function {
     }
 }
 
+/// Sink a single-use integer division into the sole successor that
+/// needs it. Cross only pure operations and the conditional branch.
+pub(crate) fn sink_divisions(f: &mut Function, t: &crate::types::TypeTable) {
+    let mut users = HashMap::new();
+    for b in &f.blocks {
+        for i in &b.insns {
+            for src in i.uses() {
+                users
+                    .entry(src)
+                    .and_modify(|u| *u = None)
+                    .or_insert(Some(b.id));
+            }
+        }
+    }
+    for h in 0..f.blocks.len() {
+        let head = &f.blocks[h];
+        if head.insns.last().is_none_or(|i| i.op != Opcode::Cbr) {
+            continue;
+        }
+        for (j, i) in head.insns.iter().enumerate().rev().skip(1) {
+            if matches!(
+                i.op,
+                Opcode::DivU | Opcode::DivS | Opcode::ModU | Opcode::ModS
+            ) {
+                let Some(Some(dest)) = i.target.and_then(|p| users.get(&p)) else {
+                    break;
+                };
+                if *dest == head.id || !head.children.contains(dest) {
+                    break;
+                }
+                let Some(k) = f.block_index(*dest) else { break };
+                let b = &f.blocks[k];
+                if b.parents != [head.id]
+                    || b.addr_taken
+                    || b.insns.iter().any(|i| i.op == Opcode::Phi)
+                {
+                    break;
+                }
+                let div =
+                    std::mem::replace(&mut f.blocks[h].insns[j], Instruction::new(Opcode::Nop));
+                f.blocks[k].insns.insert(0, div);
+                break;
+            }
+            if i.effect(Some(t)) != super::InsnEffect::Pure {
+                break;
+            }
+        }
+    }
+}
+
+/// Convert dense switches returning byte-sized constants into a
+/// guarded lookup. Reuse a case block only if no other edge enters it.
+pub(crate) fn switch_tables(
+    f: &mut Function,
+    t: &crate::types::TypeTable,
+    pool: &super::libcall_fold::NewLiterals,
+) {
+    use super::build::Builder;
+    let mut changed = false;
+    for h in 0..f.blocks.len() {
+        let head = &f.blocks[h];
+        let Some(sw) = head.insns.last() else {
+            continue;
+        };
+        let cases = &sw.extra().switch_cases;
+        if sw.op != Opcode::Switch
+            || sw.size.get() != 32
+            || !(4..=256).contains(&cases.len())
+            || head.has_mid_block_edge()
+        {
+            continue;
+        }
+        let Some(miss) = sw.extra().switch_default else {
+            continue;
+        };
+        let hit = cases[0].2;
+        let mut table = vec![None; cases.len()];
+        for &(lo, hi, id) in cases {
+            let Some(b) = f.get_block(id) else { break };
+            let [set, ret] = b.insns.as_slice() else {
+                break;
+            };
+            if lo != hi
+                || !(0..cases.len() as i64).contains(&lo)
+                || id == miss
+                || b.addr_taken
+                || b.parents != [head.id]
+                || set.op != Opcode::SetVal
+                || ret.op != Opcode::Ret
+                || ret.size.get() != 32
+                || ret.src.first() != set.target.as_ref()
+                || !t.is_integer(f.return_type)
+            {
+                break;
+            }
+            table[lo as usize] = f.const_val(ret.src[0]).and_then(|v| u8::try_from(v).ok());
+        }
+        let Some(bytes) = table.into_iter().collect::<Option<Vec<_>>>() else {
+            continue;
+        };
+        let (index, pos, from, targets) = (sw.src[0], sw.pos, head.id, head.children.clone());
+        let mut guard = Vec::new();
+        let mut b = Builder::new(f, t, pos, &mut guard);
+        let len = b.constant(bytes.len() as i128, t.uint_id);
+        let test = b.compare(Opcode::SetB, index, len, t.uint_id);
+        b.push(Instruction::cbr(test, hit, miss));
+        let mut lookup = Vec::new();
+        let result = f.return_type;
+        let mut b = Builder::new(f, t, pos, &mut lookup);
+        let base = b.sym_addr(pool.label(&bytes), t.void_ptr_id);
+        let offset = b.convert(Opcode::Zext, index, t.uint_id, t.ulong_id);
+        let addr = b.binop(Opcode::Add, base, offset, t.void_ptr_id);
+        let value = b.load(addr, 0, t.uchar_id);
+        let value = b.convert(Opcode::Zext, value, t.uchar_id, result);
+        b.push(Instruction::ret_typed(
+            Some(value),
+            result,
+            t.value_bits(result),
+        ));
+        f.get_block_mut(hit).unwrap().insns = lookup;
+        f.blocks[h].insns.pop();
+        f.blocks[h].insns.extend(guard);
+        for id in targets {
+            if id != hit && id != miss {
+                f.remove_edge(from, id)
+            }
+        }
+        changed = true;
+    }
+    if changed {
+        f.remove_unreachable_blocks();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use crate::ir::validate::validate_function;

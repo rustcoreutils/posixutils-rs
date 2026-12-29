@@ -1496,6 +1496,11 @@ impl<'a> super::linearize::Linearizer<'a> {
         } else {
             merge_bb
         };
+        // Block creation order is emission order. Keep evaluation and
+        // edge identities intact, but place the likely successor first.
+        if cond.unlikely {
+            self.get_or_create_bb(false_bb);
+        }
         self.branch_on(cond_val, then_bb, false_bb);
 
         // Then block

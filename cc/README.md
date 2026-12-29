@@ -113,6 +113,19 @@ at its owner. For external comparisons see [torture](scripts/c17_torture.sh),
 Record the external revision, target, options and skips with results.
 Follow [CONTRIBUTING](../CONTRIBUTING.md) for formatting and linting.
 
+### Optimization comparisons
+
+The [approved optimization scorecard](optimization.md) pairs each
+technique with a C example and a generated-code criterion. Run
+`nice cc/scripts/optimization/references.sh` on the pinned Linux setup to
+check both reference compilers on both targets. The [measurements](optimization-results.md)
+include the c17 command and the stopping scores of 172/214 on x86-64 and
+176/217 on AArch64.
+
+Optimized register-only integer leaf functions can omit their frames.
+Use `-fno-omit-frame-pointer` or `-mno-omit-leaf-frame-pointer` to retain
+them. Debug builds and functions needing stack protection keep frames.
+
 ### Linking generated scanners and parsers
 
 The Unix build uses the workspace's existing `cc` build tool to embed

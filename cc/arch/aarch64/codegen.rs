@@ -295,6 +295,154 @@ impl Aarch64CodeGen {
         self.base.emit_global(global, types);
     }
 
+    // Adjacent operations only. All inputs stay in allocated registers
+    // until read, and the sole consumer replaces the intermediate.
+    fn fuse_pair(
+        &self,
+        a: &Instruction,
+        b: &Instruction,
+        types: &TypeTable,
+    ) -> Option<Aarch64Inst> {
+        if !matches!(
+            (a.op, b.op),
+            (Opcode::Lsr, Opcode::And) | (Opcode::Mul, Opcode::Add)
+        ) || a.size != b.size
+            || !matches!(a.size.get(), 32 | 64)
+            || a.op_width(types) != b.op_width(types)
+        {
+            return None;
+        }
+        let t = a.target?;
+        let other = if b.src[0] == t {
+            b.src[1]
+        } else if b.src[1] == t {
+            b.src[0]
+        } else {
+            return None;
+        };
+        let Loc::Reg(dst) = self.get_location(b.target?) else {
+            return None;
+        };
+        let Loc::Reg(src) = self.get_location(a.src[0]) else {
+            return None;
+        };
+        let size = OperandSize::from_bits(a.op_width(types));
+        let rhs = self.get_location(a.src[1]);
+        match (a.op, rhs, self.get_location(other)) {
+            (Opcode::Mul, Loc::Reg(factor), Loc::Reg(addend)) => Some(Aarch64Inst::Madd {
+                size,
+                dst,
+                src,
+                factor,
+                addend,
+            }),
+            (Opcode::Lsr, Loc::Imm(k), Loc::Imm(mask)) => {
+                let lsb = u32::try_from(k).ok()?;
+                let width = mask.trailing_ones();
+                (mask > 0
+                    && mask.count_ones() == width
+                    && lsb < size.bits()
+                    && width <= size.bits() - lsb)
+                    .then_some(Aarch64Inst::Ubfx {
+                        size,
+                        src,
+                        dst,
+                        lsb,
+                        width,
+                    })
+            }
+            _ => None,
+        }
+    }
+
+    // Keep the original pointer live by writing back through the
+    // register allocated to the incremented address.
+    fn post_load(&mut self, add: &Instruction, load: &Instruction, t: &TypeTable) -> Option<()> {
+        if add.size.get() != 64
+            || load.op != Opcode::Load
+            || load.src[0] != add.src[0]
+            || load.offset != 0
+            || load.is_volatile_access()
+            || !matches!(load.size.get(), 32 | 64)
+            || !t.is_integer(load.typ?)
+        {
+            return None;
+        }
+        let Loc::Imm(k @ -256..=255) = self.get_location(add.src[1]) else {
+            return None;
+        };
+        let Loc::Reg(base) = self.get_location(add.target?) else {
+            return None;
+        };
+        let Loc::Reg(dst) = self.get_location(load.target?) else {
+            return None;
+        };
+        if dst == base || !matches!(self.get_location(add.src[0]),Loc::Reg(r) if r!=base) {
+            return None;
+        }
+        self.emit_loc(load);
+        self.emit_move(add.src[0], base, add.size);
+        self.push_lir(Aarch64Inst::Ldr {
+            size: OperandSize::from_bits(load.size),
+            addr: MemAddr::PostIndex {
+                base,
+                offset: k as i64,
+            },
+            dst,
+        });
+        Some(())
+    }
+
+    fn load_operand(
+        &self,
+        insns: &[Instruction],
+        single: &HashSet<PseudoId>,
+        types: &TypeTable,
+    ) -> Option<Aarch64Inst> {
+        let [a, b, ..] = insns else { return None };
+        if a.op != Opcode::Load
+            || !matches!(a.size.get(), 32 | 64)
+            || a.is_volatile_access()
+            || a.offset != 0
+            || !types.is_integer(a.typ?)
+        {
+            return None;
+        }
+        let size = OperandSize::from_bits(a.size);
+        let Loc::Reg(base) = self.get_location(a.src[0]) else {
+            return None;
+        };
+        // Pair adjacent scalar reads separated only by address formation.
+        let c = insns.get(2)?;
+        if b.op != Opcode::Add
+            || b.size.get() != 64
+            || b.src[0] != a.src[0]
+            || !single.contains(&b.target?)
+            || c.op != Opcode::Load
+            || c.src[0] != b.target?
+            || c.size != a.size
+            || c.offset != 0
+            || c.is_volatile_access()
+            || !types.is_integer(c.typ?)
+        {
+            return None;
+        }
+        if !matches!(self.get_location(b.src[1]),Loc::Imm(v) if v==i128::from(a.size.bytes_exact()))
+        {
+            return None;
+        }
+        let (Loc::Reg(dst1), Loc::Reg(dst2)) =
+            (self.get_location(a.target?), self.get_location(c.target?))
+        else {
+            return None;
+        };
+        (dst1 != dst2).then_some(Aarch64Inst::Ldp {
+            size,
+            addr: MemAddr::Base(base),
+            dst1,
+            dst2,
+        })
+    }
     pub(super) fn emit_block(
         &mut self,
         block: &crate::ir::BasicBlock,
@@ -302,12 +450,7 @@ impl Aarch64CodeGen {
         types: &TypeTable,
         single_use: &HashSet<PseudoId>,
     ) {
-        // Always emit block ID label for consistency with jumps
-        // (jumps reference blocks by ID, not by C label name)
-        self.push_lir(Aarch64Inst::Directive(Directive::BlockLabel(Label::block(
-            &self.base.current_fn,
-            block.id.0,
-        ))));
+        self.base.start_block(block.id.0);
         if self
             .base
             .branch_targets
@@ -322,6 +465,85 @@ impl Aarch64CodeGen {
         let mut i = 0;
         while i < insns.len() {
             let insn = &insns[i];
+            if self.base.optimizing
+                && insn.op == Opcode::Add
+                && i + 1 < insns.len()
+                && self.post_load(insn, &insns[i + 1], types).is_some()
+            {
+                self.insn_pos += 2;
+                i += 2;
+                continue;
+            }
+            if self.base.optimizing && matches!(insn.op, Opcode::DivU | Opcode::DivS) {
+                if let Some(ids) = crate::arch::codegen::div_rem(&insns[i..], types) {
+                    if let [Loc::Reg(a), Loc::Reg(b), Loc::Reg(q), Loc::Reg(dst)] =
+                        ids.map(|p| self.get_location(p))
+                    {
+                        if q != a && q != b {
+                            self.emit_loc(insn);
+                            self.emit_div(insn, types);
+                            self.push_lir(Aarch64Inst::Msub {
+                                size: OperandSize::from_bits(insn.size),
+                                mul1: q,
+                                mul2: b,
+                                sub: a,
+                                dst,
+                            });
+                            self.insn_pos += 2;
+                            i += 2;
+                            continue;
+                        }
+                    }
+                }
+            }
+            if self.base.optimizing && insn.op == Opcode::Load {
+                if let Some(inst) = self.load_operand(&insns[i..], single_use, types) {
+                    self.emit_loc(insn);
+                    self.push_lir(inst);
+                    self.insn_pos += 3;
+                    i += 3;
+                    continue;
+                }
+            }
+            if self.base.optimizing && insn.op == Opcode::Shl {
+                if let Some(ids) =
+                    crate::arch::codegen::indexed_load(&insns[i..], single_use, types)
+                {
+                    if let [Loc::Reg(base), Loc::Reg(index), Loc::Imm(k), Loc::Reg(dst)] =
+                        ids.map(|p| self.get_location(p))
+                    {
+                        let load = &insns[i + 2];
+                        let size = OperandSize::from_bits(load.size);
+                        let shift = (size.bits() / 8).ilog2();
+                        if k == i128::from(shift) {
+                            self.emit_loc(load);
+                            let addr = MemAddr::Scaled(base, index, shift);
+                            self.push_lir(Aarch64Inst::Ldr { size, addr, dst });
+                            self.insn_pos += 3;
+                            i += 3;
+                            continue;
+                        }
+                    }
+                }
+            }
+            if self.base.optimizing
+                && i + 1 < insns.len()
+                && insn.target.is_some_and(|t| single_use.contains(&t))
+            {
+                let next = &insns[i + 1];
+                let skip = next.op == Opcode::SetVal
+                    && next
+                        .target
+                        .is_some_and(|t| matches!(self.locations.get(t), Some(Loc::Imm(_))));
+                let j = i + 1 + usize::from(skip);
+                if let Some(pair) = insns.get(j).and_then(|b| self.fuse_pair(insn, b, types)) {
+                    self.emit_loc(insn);
+                    self.push_lir(pair);
+                    self.insn_pos += j + 1 - i;
+                    i = j + 1;
+                    continue;
+                }
+            }
             if i + 1 < insns.len()
                 && crate::arch::codegen::is_int_compare_op(insn.op)
                 && insn.target.is_some_and(|t| {
@@ -535,6 +757,64 @@ impl Aarch64CodeGen {
             ),
         };
 
+        if self.base.optimizing {
+            if let Some((mask, hit, miss)) = crate::arch::codegen::switch_mask(insn) {
+                let hit = Label::block(&self.base.current_fn, hit.0);
+                let miss = Label::block(&self.base.current_fn, miss.0);
+                let size = op_size;
+                self.push_lir(Aarch64Inst::Cmp {
+                    size,
+                    src1: val_reg,
+                    src2: GpOperand::Imm(32),
+                });
+                self.push_lir(Aarch64Inst::BCond {
+                    cond: CondCode::Uge,
+                    target: miss.clone(),
+                });
+                self.emit_mov_imm(scratch2, mask, switch_size);
+                self.push_lir(Aarch64Inst::Lsr {
+                    size,
+                    src: scratch2,
+                    amount: GpOperand::Reg(val_reg),
+                    dst: scratch2,
+                });
+                self.push_lir(Aarch64Inst::And {
+                    size,
+                    src1: scratch2,
+                    src2: GpOperand::Imm(1),
+                    dst: scratch2,
+                });
+                self.push_lir(Aarch64Inst::Cmp {
+                    size,
+                    src1: scratch2,
+                    src2: GpOperand::Imm(0),
+                });
+                self.push_lir(Aarch64Inst::BCond {
+                    cond: CondCode::Ne,
+                    target: hit,
+                });
+                self.push_lir(Aarch64Inst::B { target: miss });
+                return;
+            }
+        }
+        if self.base.optimizing && !self.base.branch_protection.bti {
+            if let Some((table, miss)) =
+                crate::arch::codegen::jump_table(insn, &self.base.current_fn)
+            {
+                self.push_lir(Aarch64Inst::Cmp {
+                    size: op_size,
+                    src1: val_reg,
+                    src2: GpOperand::Imm(table.len() as i64),
+                });
+                self.push_lir(Aarch64Inst::BCond {
+                    cond: CondCode::Uge,
+                    target: miss,
+                });
+                let base = self.next_unique_label("jt");
+                self.push_lir(Aarch64Inst::JumpTable(base, table, val_reg));
+                return;
+            }
+        }
         let cases = insn.extra().switch_cases.clone();
         let default_bb = insn.extra().switch_default;
         let unsigned = insn.typ.map(|t| types.is_unsigned(t));
@@ -722,6 +1002,7 @@ impl Aarch64CodeGen {
             | Opcode::Or
             | Opcode::Xor
             | Opcode::Shl
+            | Opcode::Ror
             | Opcode::Lsr
             | Opcode::Asr => {
                 self.emit_binop(insn, types);

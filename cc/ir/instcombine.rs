@@ -149,6 +149,97 @@ enum Simplification {
     },
 }
 
+// Complementary logical shifts of one value cover disjoint bit ranges.
+fn rotate(i: &Instruction, c: &ConstMap, f: &RunFacts) -> Option<Simplification> {
+    let bits = i128::from(i.size.get());
+    if !matches!(bits, 32 | 64) || !matches!(i.op, Opcode::Or | Opcode::Xor) {
+        return None;
+    }
+    let mut l = *f.defs.get(&i.src[0])?;
+    let mut r = *f.defs.get(&i.src[1])?;
+    if l.op == Opcode::Lsr {
+        std::mem::swap(&mut l, &mut r);
+    }
+    if l.op != Opcode::Shl
+        || r.op != Opcode::Lsr
+        || l.size != i.size
+        || r.size != i.size
+        || l.src[0] != r.src[0]
+    {
+        return None;
+    }
+    let n = c.get(r.src[1])?;
+    ((1..bits).contains(&n) && c.get(l.src[1])? == bits - n).then_some(
+        Simplification::ReplaceBinopConst {
+            op: Opcode::Ror,
+            lhs: l.src[0],
+            rhs_const: n,
+        },
+    )
+}
+
+// Model each byte with a one-hot tag. OR merges tags, so a reversed
+// sequence proves that every output bit came from exactly the right byte.
+fn byte_swap(i: &Instruction, c: &ConstMap, f: &RunFacts) -> Option<Simplification> {
+    let bits = i.size.get();
+    if i.op != Opcode::Or || !matches!(bits, 32 | 64) {
+        return None;
+    }
+    let full = u64::MAX >> (64 - bits);
+    let tags = 0x8040201008040201u64 & full;
+    let mut pending = vec![(i.target?, false)];
+    let mut values = Vec::new();
+    let mut input = None;
+    // Bound both tree expansion and storage for shared subexpressions.
+    for _ in 0..64 {
+        let Some((id, stage)) = pending.pop() else {
+            let result = values.pop()?;
+            if result != tags.swap_bytes() >> (64 - bits) {
+                return None;
+            }
+            let mut op = i.clone();
+            op.op = if bits == 32 {
+                Opcode::Bswap32
+            } else {
+                Opcode::Bswap64
+            };
+            op.src = vec![input?];
+            return Some(Simplification::Replace(Box::new(op)));
+        };
+        let Some(d) = f.defs.get(&id).filter(|d| {
+            d.size == i.size && matches!(d.op, Opcode::Shl | Opcode::Lsr | Opcode::And | Opcode::Or)
+        }) else {
+            if input.replace(id).is_some_and(|v| v != id) {
+                return None;
+            }
+            values.push(tags);
+            continue;
+        };
+        if !stage {
+            pending.push((id, true));
+            if d.op == Opcode::Or {
+                pending.push((d.src[1], false));
+            }
+            pending.push((d.src[0], false));
+            continue;
+        }
+        let x = values.pop()?;
+        let value = if d.op == Opcode::Or {
+            x | values.pop()?
+        } else {
+            let k = c.get(d.src[1])? as u64;
+            match d.op {
+                Opcode::And if k == (k & 0x0101010101010101) * 255 => x & k,
+                Opcode::Lsr if k < bits as u64 && k.is_multiple_of(8) => x >> k,
+                Opcode::Shl if k < bits as u64 && k.is_multiple_of(8) => (x << k) & full,
+                _ => return None,
+            }
+        };
+        values.push(value);
+    }
+    None
+}
+
 // Main Entry Point
 
 /// Run the InstCombine pass on a function.
@@ -160,13 +251,43 @@ pub fn run(func: &mut Function, types: &TypeTable) -> bool {
     let mut simplifications: Vec<(usize, usize, Simplification)> = Vec::new();
     let mut consts = ConstMap::new(func);
     let facts = RunFacts::new(func, &consts, types);
+    let mut available = HashMap::new();
+    let dom = std::cell::OnceCell::new();
 
     for (bb_idx, bb) in func.blocks.iter().enumerate() {
         for (insn_idx, insn) in bb.insns.iter().enumerate() {
             if insn.extra().preserve_fp {
                 continue;
             }
-            let Some(result) = try_simplify(insn, &consts, &facts) else {
+            // Pure integer expressions survive calls. Keep one SSA leader
+            // per expression and check dominance only on a cross-block hit.
+            let Some(result) = try_simplify(insn, &consts, &facts).or_else(|| {
+                if !insn.op.is_int_arith()
+                    || insn.src.len() != 2
+                    || !matches!(insn.size.get(), 32 | 64)
+                {
+                    return None;
+                }
+                let dst = insn.target?;
+                if !func.is_plain_temp(dst) {
+                    return None;
+                }
+                let mut args = [insn.src[0], insn.src[1]];
+                if matches!(
+                    insn.op,
+                    Opcode::Add | Opcode::Mul | Opcode::And | Opcode::Or | Opcode::Xor
+                ) {
+                    args.sort_unstable();
+                }
+                let key = (std::mem::discriminant(&insn.op), insn.typ, insn.size, args);
+                let (block, id) = *available.entry(key).or_insert((bb.id, dst));
+                (id != dst
+                    && (block == bb.id
+                        || dom
+                            .get_or_init(|| super::dominate::domtree_build(func))
+                            .dominates(block, bb.id)))
+                .then_some(Simplification::CopyFrom(id))
+            }) else {
                 continue;
             };
             // A float fold converts the target pseudo itself, and only a
@@ -251,9 +372,10 @@ fn try_simplify(insn: &Instruction, consts: &ConstMap, facts: &RunFacts) -> Opti
         Opcode::Shl | Opcode::Lsr | Opcode::Asr => simplify_shift(insn, consts),
 
         // Bitwise (all handled by unified simplify_bitwise)
-        Opcode::And | Opcode::Or | Opcode::Xor => {
-            simplify_bitwise(insn, consts, facts).or_else(|| decided(insn, consts, facts))
-        }
+        Opcode::And | Opcode::Or | Opcode::Xor => simplify_bitwise(insn, consts, facts)
+            .or_else(|| rotate(insn, consts, facts))
+            .or_else(|| byte_swap(insn, consts, facts))
+            .or_else(|| decided(insn, consts, facts)),
 
         // Comparisons (all handled by unified simplify_comparison)
         op if op.is_int_comparison() => {
@@ -275,6 +397,19 @@ fn try_simplify(insn: &Instruction, consts: &ConstMap, facts: &RunFacts) -> Opti
         Opcode::FNeg | Opcode::Fabs | Opcode::Sqrt | Opcode::RoundToIntegral(_) => {
             simplify_funop(insn, consts, facts)
         }
+        // Only propagate an integer as floating point if the target
+        // represents it exactly under every rounding mode.
+        Opcode::SCvtF | Opcode::UCvtF if matches!(insn.src_size.get(), 8 | 16 | 32 | 64) => {
+            let v = consts.get_at(
+                *insn.src.first()?,
+                insn.src_size.get(),
+                insn.op == Opcode::SCvtF,
+            )?;
+            facts
+                .fp_format(insn.typ)?
+                .holds_integer_magnitude(v.unsigned_abs())
+                .then(|| Simplification::FoldToFloat(FloatVal::from_i128(v)))
+        }
         Opcode::FCvtF => simplify_fcvtf(insn, consts, facts),
         op if op.is_float_comparison() => simplify_fcmp(insn, consts, facts),
         Opcode::FCvtS | Opcode::FCvtU | Opcode::RoundToInteger(_) | Opcode::Signbit => {
@@ -282,7 +417,9 @@ fn try_simplify(insn: &Instruction, consts: &ConstMap, facts: &RunFacts) -> Opti
         }
 
         // Unary
-        Opcode::Sext | Opcode::Zext | Opcode::Trunc => simplify_convert(insn, consts),
+        Opcode::Sext | Opcode::Zext | Opcode::Trunc => {
+            simplify_convert(insn, consts).or_else(|| redundant_extension(insn, consts, facts))
+        }
         Opcode::Neg | Opcode::Not => {
             simplify_involution(insn, consts, facts).or_else(|| simplify_of_consts(insn, consts))
         }
@@ -439,6 +576,15 @@ fn simplify_sub(insn: &Instruction, consts: &ConstMap, facts: &RunFacts) -> Opti
             let size = insn.size.get();
             if size == 0 || (size > 64 && size != 128) {
                 return None;
+            }
+            // Equal offsets cancel modulo the operation width.
+            if let Some((y, b)) = as_add_sub_const(src2, size, consts, facts) {
+                let (x, a) = as_add_sub_const(src1, size, consts, facts)?;
+                if a == b {
+                    let mut diff = insn.clone();
+                    diff.src = vec![x, y];
+                    return Some(Simplification::Replace(Box::new(diff)));
+                }
             }
             let c2 = consts.get_at(src2, size, true)?;
             let (x, c1) = as_add_sub_const(src1, size, consts, facts)?;
@@ -685,6 +831,36 @@ fn get_bitwise_info(op: Opcode) -> Option<BitwiseInfo> {
 }
 
 /// Unified bitwise simplification for And/Or/Xor
+// Follow just the bits a mask observes. Each step either removes
+// known bits or stops, with a fixed limit for long expression chains.
+fn masked_bits(
+    i: &Instruction,
+    mask: i128,
+    size: u32,
+    c: &ConstMap,
+    f: &RunFacts,
+    depth: u8,
+) -> Option<i128> {
+    if depth == 0 || i.size.get() != size || i.src.len() != 2 {
+        return None;
+    }
+    let k = c.get(i.src[1])?;
+    let follow = |m| {
+        if m == 0 {
+            Some(0)
+        } else {
+            masked_bits(f.def(c, i.src[0], size)?, m, size, c, f, depth - 1)
+        }
+    };
+    match i.op {
+        Opcode::Or => Some((k & mask) | follow(mask & !k)?),
+        Opcode::Xor => Some((k & mask) ^ follow(mask)?),
+        Opcode::And => follow(mask & k),
+        Opcode::Shl if (0..i128::from(size)).contains(&k) => Some(follow(mask >> k)? << k),
+        _ => None,
+    }
+}
+
 fn simplify_bitwise(
     insn: &Instruction,
     consts: &ConstMap,
@@ -699,6 +875,27 @@ fn simplify_bitwise(
     let src1 = insn.src[0];
     let src2 = insn.src[1];
     let size = insn.size.get().max(1);
+
+    if insn.op == Opcode::And {
+        for (x, k) in [(src1, src2), (src2, src1)] {
+            if let (Some(d), Some(mask)) = (facts.def(consts, x, size), consts.get(k)) {
+                if matches!(size, 32 | 64) {
+                    if let Some(v) =
+                        masked_bits(d, mask & ((1i128 << size) - 1), size, consts, facts, 8)
+                    {
+                        return Some(Simplification::FoldToConst(v));
+                    }
+                }
+                if d.op == Opcode::Zext
+                    && d.size == insn.size
+                    && d.src_size.get() > 0
+                    && mask.trailing_ones() >= d.src_size.get()
+                {
+                    return Some(Simplification::CopyFrom(x));
+                }
+            }
+        }
+    }
 
     // x op x -> self_result, by root as above.
     if consts.same(src1, src2, size) {
@@ -936,6 +1133,12 @@ fn simplify_select(
     }
     // Both arms the same value, whatever the condition.
     let width = insn.size.max(Bits::new(1));
+    // FloatVal equality compares encodings, including the sign of zero.
+    if let (Some(a), Some(b)) = (consts.fget(t, width.get()), consts.fget(f, width.get())) {
+        if a == b {
+            return Some(Simplification::CopyFrom(t));
+        }
+    }
     if consts.same(t, f, width.get()) {
         return Some(Simplification::CopyFrom(t));
     }
@@ -954,6 +1157,19 @@ fn simplify_select(
 ///
 /// A truncation's operand is read at `size` instead: its source is wider
 /// (validator I12), and the low `size` bits are all the result keeps.
+// Extending a value already extended the same way restores it when
+// the intervening truncation keeps all original bits.
+fn redundant_extension(i: &Instruction, c: &ConstMap, f: &RunFacts) -> Option<Simplification> {
+    if !matches!(i.op, Opcode::Zext | Opcode::Sext) {
+        return None;
+    }
+    // root follows copies and truncations retaining at least src_size bits.
+    let id = c.root(*i.src.first()?, i.src_size.get());
+    let old = f.defs.get(&id)?;
+    (old.op == i.op && old.size == i.size && old.src_size <= i.src_size)
+        .then_some(Simplification::CopyFrom(id))
+}
+
 fn simplify_convert(insn: &Instruction, consts: &ConstMap) -> Option<Simplification> {
     if insn.src.len() != 1 {
         return None;

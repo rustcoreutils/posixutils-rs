@@ -116,6 +116,12 @@ impl Aarch64CodeGen {
                 amount: src2_operand,
                 dst: work_reg,
             }),
+            Opcode::Ror => self.push_lir(Aarch64Inst::Ror {
+                size: op_size,
+                src: src1_reg,
+                amount: src2_operand,
+                dst: work_reg,
+            }),
             Opcode::Asr => self.push_lir(Aarch64Inst::Asr {
                 size: op_size,
                 src: src1_reg,
@@ -191,6 +197,21 @@ impl Aarch64CodeGen {
             _ => Reg::X16,
         };
 
+        if self.base.optimizing {
+            if let (Loc::Reg(src), Loc::Imm(k @ (3 | 5 | 9)))
+            | (Loc::Imm(k @ (3 | 5 | 9)), Loc::Reg(src)) =
+                (self.get_location(src1), self.get_location(src2))
+            {
+                self.push_lir(Aarch64Inst::ScaleAdd {
+                    size: op_size,
+                    src,
+                    shift: (k - 1).trailing_zeros() as u8,
+                    dst: dst_reg,
+                });
+                self.emit_move_to_loc(dst_reg, &dst_loc, size);
+                return;
+            }
+        }
         let src1_reg = match self.get_location(src1) {
             Loc::Reg(r) => r,
             _ => {
@@ -230,6 +251,33 @@ impl Aarch64CodeGen {
             Some(t) => t,
             None => return,
         };
+        if self.base.optimizing
+            && insn.op == Opcode::DivU
+            && insn.size.get() == 32
+            && size.get() == 32
+        {
+            if let Loc::Imm(d) = self.get_location(src2) {
+                if let Some((m, shift)) = crate::arch::codegen::reciprocal32(d) {
+                    let wide = OperandSize::B64;
+                    self.emit_move(src1, Reg::X10, size);
+                    self.emit_mov_imm(Reg::X11, m, size);
+                    self.push_lir(Aarch64Inst::Mul {
+                        size: wide,
+                        src1: Reg::X10,
+                        src2: Reg::X11,
+                        dst: Reg::X10,
+                    });
+                    self.push_lir(Aarch64Inst::Lsr {
+                        size: wide,
+                        src: Reg::X10,
+                        amount: GpOperand::Imm(shift.into()),
+                        dst: Reg::X10,
+                    });
+                    self.emit_move_to_loc(Reg::X10, &self.get_location(target), size);
+                    return;
+                }
+            }
+        }
 
         let src1_reg = match self.get_location(src1) {
             Loc::Reg(r) => r,
@@ -319,6 +367,34 @@ impl Aarch64CodeGen {
             _ => return None,
         };
 
+        // Only equality consumes just the zero flag. Do not look past
+        // another instruction, label, or directive.
+        if self.base.optimizing
+            && matches!(insn.op, Opcode::SetEq | Opcode::SetNe)
+            && insn.operand_width().get() >= 32
+        {
+            if let (Loc::Reg(r), Loc::Imm(0)) = (self.get_location(src1), self.get_location(src2)) {
+                if let Some(last) = self.base.lir_buffer.last_mut() {
+                    if let Aarch64Inst::Sub {
+                        size,
+                        src1,
+                        src2,
+                        dst,
+                    } = last
+                    {
+                        if *size == op_size && *dst == r {
+                            *last = Aarch64Inst::Subs {
+                                size: *size,
+                                src1: *src1,
+                                src2: src2.clone(),
+                                dst: *dst,
+                            };
+                            return Some(cond);
+                        }
+                    }
+                }
+            }
+        }
         let is_narrow = raw_size < Bits::new(32) && raw_size.get() != 0;
         let narrow_signed = matches!(
             insn.op,
@@ -802,7 +878,7 @@ fn immediate_fits(op: Opcode, value: i128, size: Bits) -> bool {
         Opcode::Add | Opcode::Sub | Opcode::And | Opcode::Or | Opcode::Xor => {
             i64::try_from(value).is_ok() || u64::try_from(value).is_ok()
         }
-        Opcode::Shl | Opcode::Lsr | Opcode::Asr => {
+        Opcode::Shl | Opcode::Ror | Opcode::Lsr | Opcode::Asr => {
             let width = if size > Bits::new(32) { 64 } else { 32 } as i128;
             (0..width).contains(&value)
         }

@@ -735,8 +735,7 @@ int main(void) { return other(); }
 
 /// `-m[no-]omit-leaf-frame-pointer` is accepted on both architectures
 /// (Ubuntu 24.04's default CFLAGS pass `-mno-omit-leaf-frame-pointer`), and
-/// what the first asks for is already so: a leaf function at -O2 still sets
-/// up its frame pointer.
+/// the negative forms retain the leaf frame at -O2.
 #[test]
 fn gcc_flags_leaf_frame_pointer_flags_are_accepted() {
     let src = "int leaf(int x) { return x + 1; }\n";
@@ -744,9 +743,18 @@ fn gcc_flags_leaf_frame_pointer_flags_are_accepted() {
         ("--target=x86_64-unknown-linux-gnu", "movq %rsp, %rbp"),
         ("--target=aarch64-unknown-linux-gnu", "mov x29, sp"),
     ] {
-        for flag in ["-mno-omit-leaf-frame-pointer", "-momit-leaf-frame-pointer"] {
+        for flag in [
+            "-mno-omit-leaf-frame-pointer",
+            "-momit-leaf-frame-pointer",
+            "-fno-omit-frame-pointer",
+            "-fomit-frame-pointer",
+        ] {
             let asm = crate::common::asm_for_at("c17_leaf_fp_", src, &[target, "-O2", flag]);
-            assert!(asm.contains(frame_setup), "{target} {flag}:\n{asm}");
+            assert_eq!(
+                asm.contains(frame_setup),
+                flag.contains("no-omit"),
+                "{target} {flag}:\n{asm}"
+            );
         }
     }
     // And on the host, all the way to an object.

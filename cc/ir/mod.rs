@@ -40,6 +40,7 @@ mod linearize_stmt;
 mod linearize_storage_order;
 mod linearize_vector;
 pub mod loadfwd;
+pub(crate) mod loops;
 pub mod lower;
 pub mod mach_o_dtors;
 pub mod memexpand;
@@ -375,6 +376,7 @@ pub enum Opcode {
     ModU, // Unsigned modulo
     ModS, // Signed modulo
     Shl,  // Shift left
+    Ror,  // Rotate right
     Lsr,  // Logical shift right (unsigned)
     Asr,  // Arithmetic shift right (signed)
 
@@ -990,9 +992,9 @@ impl Opcode {
             Simd(op) => op.fp_raise(),
             FNeg | Fabs | CopySign | Signbit => FpRaise::Never,
             Entry | Ret | Br | Cbr | Switch | IndirectBr | Add | Sub | Mul | DivU | DivS | ModU
-            | ModS | Shl | Lsr | Asr | And | Or | Xor | SetEq | SetNe | SetLt | SetLe | SetGt
-            | SetGe | SetB | SetBe | SetA | SetAe | Not | Neg | Trunc | Zext | Sext | Load
-            | Store | Phi | PhiSource | Copy | SymAddr | TlsAddr | Select | SetVal | Nop
+            | ModS | Shl | Lsr | Asr | Ror | And | Or | Xor | SetEq | SetNe | SetLt | SetLe
+            | SetGt | SetGe | SetB | SetBe | SetA | SetAe | Not | Neg | Trunc | Zext | Sext
+            | Load | Store | Phi | PhiSource | Copy | SymAddr | TlsAddr | Select | SetVal | Nop
             | VaStart | VaArg | VaEnd | VaCopy | VaArgPackLen | ConstantP | ObjectSize(_)
             | Bswap16 | Bswap32 | Bswap64 | Ctz32 | Ctz64 | Clz32 | Clz64 | Popcount32
             | Popcount64 | Alloca | StackSave | StackRestore | Memset | Memcpy | Memmove
@@ -1191,6 +1193,7 @@ impl Opcode {
             Opcode::ModS => "mods",
             Opcode::Shl => "shl",
             Opcode::Lsr => "lsr",
+            Opcode::Ror => "ror",
             Opcode::Asr => "asr",
             Opcode::FAdd => "fadd",
             Opcode::FSub => "fsub",
@@ -1462,7 +1465,7 @@ macro_rules! every_opcode {
 
 #[cfg(test)]
 every_opcode! {
-    Entry, Ret, Br, Cbr, Switch, IndirectBr, Add, Sub, Mul, DivU, DivS, ModU, ModS, Shl, Lsr, Asr,
+    Entry, Ret, Br, Cbr, Switch, IndirectBr, Add, Sub, Mul, DivU, DivS, ModU, ModS, Shl, Lsr, Asr, Ror,
     FAdd, FSub, FMul, FDiv, And, Or, Xor, SetEq, SetNe, SetLt, SetLe, SetGt, SetGe, SetB, SetBe,
     SetA, SetAe, FCmpOEq, FCmpONe, FCmpOLt, FCmpOLe, FCmpOGt, FCmpOGe, FCmpsOLt, FCmpsOLe, FCmpsOGt,
     FCmpsOGe, Not, Neg, FNeg, Fabs,

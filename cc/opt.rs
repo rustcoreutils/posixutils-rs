@@ -392,9 +392,11 @@ pub fn optimize_module(
 
     let report = if opt.optimizes() {
         let report = optimize_functions(module, types, target, MAX_ITERATIONS);
+        crate::ir::effects::reuse_calls(module, types);
         // Sweep static functions (and their static data) whose callers were
         // eliminated during per-function optimization so unreferenced helpers
         // do not reach the linker or trigger stale diagnostics.
+        inline::drop_write_only_stores(module, types);
         inline::sweep_dead_statics(module, false);
         report
     } else {
@@ -485,6 +487,10 @@ fn optimize_functions(
         if !c.converged() {
             report.unconverged.push(c);
         }
+        memexpand::pack(func, types);
+        crate::ir::loops::run(func, types);
+        crate::ir::cfg::switch_tables(func, types, &literals);
+        crate::ir::cfg::sink_divisions(func, types);
         // A local whose every access was forwarded or deleted needs no slot.
         prune_locals(func);
     }

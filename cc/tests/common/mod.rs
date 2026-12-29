@@ -1765,8 +1765,8 @@ mod tests {
                    int g(int);\n\
                    int calls(int x) { return g(x) + g(x + 1); }\n";
         let x86 = asm_probe::stack_use("stack_use_probe", asm_probe::X86_64_LINUX, src, &["-O2"]);
-        // A leaf at -O2: the return address and the saved %rbp.
-        assert_eq!(x86["leaf"], 16, "{x86:?}");
+        // A leaf at -O2: only the return address.
+        assert_eq!(x86["leaf"], 8, "{x86:?}");
         assert!(x86["calls"] >= 16, "{x86:?}");
         let a64 = asm_probe::stack_use(
             "stack_use_probe_a64",
@@ -1774,9 +1774,6 @@ mod tests {
             src,
             &["-O2"],
         );
-        assert!(
-            a64.contains_key("leaf") && a64.contains_key("calls"),
-            "{a64:?}"
-        );
+        assert!(a64["leaf"] == 0 && a64.contains_key("calls"), "{a64:?}");
     }
 }

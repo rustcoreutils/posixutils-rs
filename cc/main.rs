@@ -242,9 +242,20 @@ impl pipeline::Observer for DriverObserver<'_> {
     ) {
         let args = self.args;
         dump_ir(args, module, types, stage);
+        if args.stats && matches!(stage, "post-linearize" | "optimized-ssa" | "post-lower") {
+            let count: usize = module
+                .functions
+                .iter()
+                .filter(|f| f.emit)
+                .flat_map(|f| &f.blocks)
+                .map(|b| b.insns.len())
+                .sum();
+            eprintln!("IR {stage}: {count}");
+        }
         if let Some(report) = report {
             // An all-stage dump reports nonconvergence just once, at post-opt.
             if (stage == "post-opt" && should_dump_ir(args, stage))
+                || (stage == "optimized-ssa" && args.stats && args.dump_ir.is_none())
                 || args.dump_ir.as_deref() == Some(stage)
             {
                 note_unconverged(report);

@@ -322,7 +322,7 @@ impl Convergence {
 /// What the optimizer did, for the functions worth reporting.
 #[derive(Debug, Default)]
 pub struct OptReport {
-    /// Functions whose loop ran out of iterations before its fixed point.
+    /// One entry per capped run, including runs before builtin settlement.
     /// What is left is correct, only less optimized than it could be.
     pub unconverged: Vec<Convergence>,
 }
@@ -483,10 +483,7 @@ fn optimize_functions(
         if !func.emit {
             continue;
         }
-        let c = optimize_function(func, &ctx, max_iterations);
-        if !c.converged() {
-            report.unconverged.push(c);
-        }
+        optimize_function(func, &ctx, max_iterations, &mut report);
         memexpand::pack(func, types);
         crate::ir::loops::run(func, types);
         crate::ir::cfg::switch_tables(func, types, &literals);
@@ -506,27 +503,30 @@ fn optimize_functions(
 /// (followed by a rerun so `_chk` calls and `__builtin_constant_p` on their
 /// result can fold), and then remaining `__builtin_constant_p` calls settle to
 /// `0` (followed by a rerun to prune dead branches).
-fn optimize_function(func: &mut Function, ctx: &PassCtx, max_iterations: usize) -> Convergence {
+fn optimize_function(
+    func: &mut Function,
+    ctx: &PassCtx,
+    max_iterations: usize,
+    report: &mut OptReport,
+) {
+    run_passes(func, ctx, max_iterations, report);
+    let scope = Scope::Optimizing(ctx.fold);
+    if objsize::run(func, ctx.types, ctx.sizes, scope, Settle::Everything) {
+        run_passes(func, ctx, max_iterations, report);
+    }
+    if sccp::run_with_settle(func, Settle::Everything) {
+        run_passes(func, ctx, max_iterations, report);
+    }
+}
+
+/// Record a cutoff before settlement can start a fresh fixed-point search.
+fn run_passes(func: &mut Function, ctx: &PassCtx, max_iterations: usize, report: &mut OptReport) {
     let mut c = Convergence {
-        function: func.name.clone(),
+        function: String::new(),
         iterations: 0,
         changes: [0; PASSES.len()],
         still_changing: Vec::new(),
     };
-    run_passes(func, ctx, max_iterations, &mut c);
-    let scope = Scope::Optimizing(ctx.fold);
-    if objsize::run(func, ctx.types, ctx.sizes, scope, Settle::Everything) {
-        run_passes(func, ctx, max_iterations, &mut c);
-    }
-    if sccp::run_with_settle(func, Settle::Everything) {
-        run_passes(func, ctx, max_iterations, &mut c);
-    }
-    c
-}
-
-/// Run `PASSES` over `func` until none changes it, or for `max_iterations`
-/// rounds, recording how it went in `c`.
-fn run_passes(func: &mut Function, ctx: &PassCtx, max_iterations: usize, c: &mut Convergence) {
     let verify = verify_ir_each_pass();
     for _ in 0..max_iterations {
         c.iterations += 1;
@@ -549,10 +549,12 @@ fn run_passes(func: &mut Function, ctx: &PassCtx, max_iterations: usize, c: &mut
         // accumulate; nothing refers to an instruction by position across
         // passes, so they can go.
         func.remove_nops();
-        if c.still_changing.is_empty() {
-            break;
+        if c.converged() {
+            return;
         }
     }
+    c.function.clone_from(&func.name);
+    report.unconverged.push(c);
 }
 
 #[cfg(test)]
@@ -647,6 +649,17 @@ int f(void) { if (__builtin_setjmp(buf)) return 7; g(); return 0; }
         assert!(report.unconverged.is_empty(), "{:?}", report.unconverged);
         // The dead arm is gone, and the live one merged into the entry.
         assert_eq!(finished.functions[0].blocks.len(), 1);
+    }
+
+    #[test]
+    fn settlement_preserves_earlier_cutoffs() {
+        let target = Target::host();
+        let src = "int f(int x){if(1)return __builtin_constant_p(x);return 7;}";
+        let (mut module, types) =
+            crate::ir::linearize::test_linearize::linearize_source_with_types(src, &target);
+        let report = optimize_functions(&mut module, &types, &target, 1);
+        assert_eq!(report.unconverged.len(), 2, "{report:?}");
+        assert!(report.unconverged.iter().all(|c| c.iterations == 1));
     }
 
     /// The spellings GCC and Clang accept, and what each means here.

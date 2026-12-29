@@ -2666,3 +2666,23 @@ int main(void) ??<
     let bare = w.write("bare.c", "int f(void){return abs(-1); }\n");
     assert!(!run_c17(&["--strict", "-fsyntax-only", &s(&bare)]).success);
 }
+
+#[test]
+fn stats_counts_ir_across_optimization() {
+    let w = WorkDir::new("ir_stats");
+    let src = w.write("stats.c", "int f(int x){return x+1;}");
+    let r = run_c17(&[
+        "--stats",
+        "-O2",
+        "-S",
+        &s(&src),
+        "-o",
+        &s(&w.join("stats.s")),
+    ]);
+    assert!(r.success, "{}", r.stderr);
+    for stage in ["post-linearize", "optimized-ssa", "post-lower"] {
+        let prefix = format!("IR {stage}: ");
+        let n = r.stderr.lines().find_map(|l| l.strip_prefix(&prefix));
+        assert!(n.unwrap().parse::<usize>().unwrap() > 0);
+    }
+}

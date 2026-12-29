@@ -14,7 +14,7 @@ use crate::ir::bitset::BitSet;
 use crate::ir::{BasicBlockId, Function, Instruction, Opcode, PseudoId, PseudoKind};
 use crate::types::{TypeId, TypeTable};
 use crate::units::Bits;
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::hash::Hash;
 
 mod verify;
@@ -1089,7 +1089,7 @@ impl LocalSet {
 /// argument or a scalar the function may still read before it returns --
 /// and the rest ([`LocalSet::Rest`]) where the others go.
 ///
-/// Sharing uses exact per-point [`LocalRegions`] conflicts (not linear hulls)
+/// For ordinary functions sharing uses exact [`LocalRegions`] conflicts
 /// and allows non-conflicting locals of different sizes or alignments to share
 /// a single slot sized to the maximum of its owners (RA-5).
 pub fn place_locals(
@@ -1106,11 +1106,11 @@ pub fn place_locals(
         align: i32,
         owners: Vec<(PseudoId, usize, i64)>,
     }
-    let live_pseudos: HashSet<PseudoId> = intervals.iter().map(|i| i.pseudo).collect();
+    let live_pseudos = intervals_by_pseudo(intervals);
     let mut locals: Vec<&crate::ir::LocalVar> = func
         .locals
         .values()
-        .filter(|l| live_pseudos.contains(&l.sym))
+        .filter(|l| live_pseudos.contains_key(&l.sym))
         .collect();
     let phase = |l: &&crate::ir::LocalVar| crate::arch::stack_protect::placement(l.typ, types);
     match set {
@@ -1125,6 +1125,34 @@ pub fn place_locals(
         locals.sort_by_key(|l| l.sym.0);
     } else {
         locals.sort_by_key(|l| (phase(l), l.sym.0));
+    }
+
+    // Bound both the square matrix and the search over previous owners.
+    // Above 2048 locals (512 KiB of bits), reuse equal slots only when
+    // their inclusive lifetime hulls are disjoint. Keep declaration and
+    // canary order even when the program visits the locals out of order.
+    if func.locals.len() > 2048 {
+        use std::cmp::Reverse;
+        use std::collections::BinaryHeap;
+        let mut pools = HashMap::new();
+        let mut placed = Vec::with_capacity(locals.len());
+        for local in locals {
+            let (bytes, align) = local_slot(local, types, pos);
+            let interval = live_pseudos[&local.sym];
+            let pool = pools
+                .entry((phase(&local), bytes, align))
+                .or_insert_with(BinaryHeap::new);
+            let offset = match pool.peek() {
+                Some(&Reverse((end, off))) if end < interval.start => {
+                    pool.pop();
+                    off
+                }
+                _ => new_slot(bytes, align),
+            };
+            pool.push(Reverse((interval.end, offset)));
+            placed.push((local.sym, offset, bytes));
+        }
+        return placed;
     }
 
     // Build exact per-point local interference matrix (None when `setjmp`
@@ -1250,10 +1278,10 @@ fn local_lifetimes(
         *e = (*e).max(pos);
     };
     for b in 0..func.blocks.len() {
-        for i in regions.live_in[b].iter() {
+        for &i in &regions.live_in[b] {
             widen(i, block_start_pos[b]);
         }
-        for i in regions.live_out[b].iter() {
+        for &i in &regions.live_out[b] {
             widen(i, block_end_pos[b]);
         }
         for &(pos, i, _) in &regions.events[b] {
@@ -1276,12 +1304,11 @@ pub(crate) struct LocalRegions {
     /// mention starts (or continues) a lifetime, a `LifetimeEnd` ends one.
     pub(crate) events: Vec<Vec<(usize, usize, bool)>>,
     /// The locals that may be inside their lifetime entering each block.
-    pub(crate) live_in: Vec<BitSet>,
+    pub(crate) live_in: Vec<BTreeSet<usize>>,
     /// ... and leaving it.
-    pub(crate) live_out: Vec<BitSet>,
-    /// Control can come back to a point the analysis cannot see -- a
-    /// `setjmp` -- so every local is live everywhere, and the sets above
-    /// are left empty.
+    pub(crate) live_out: Vec<BTreeSet<usize>>,
+    /// Nonlocal control or excessive dataflow storage forces every local
+    /// live everywhere. The sets above are then empty.
     pub(crate) everywhere: bool,
 }
 
@@ -1293,14 +1320,15 @@ impl LocalRegions {
     ) -> Self {
         let locals: Vec<PseudoId> = func.locals.values().map(|l| l.sym).collect();
         let n = func.blocks.len();
+        let conservative = |locals| Self {
+            live_in: Vec::new(),
+            live_out: Vec::new(),
+            locals,
+            events: Vec::new(),
+            everywhere: true,
+        };
         if func.has_nonlocal_control() {
-            return Self {
-                live_in: vec![BitSet::new(locals.len()); n],
-                live_out: vec![BitSet::new(locals.len()); n],
-                locals,
-                events: vec![Vec::new(); n],
-                everywhere: true,
-            };
+            return conservative(locals);
         }
         let index: HashMap<PseudoId, usize> =
             locals.iter().enumerate().map(|(i, &l)| (l, i)).collect();
@@ -1323,8 +1351,8 @@ impl LocalRegions {
         }
 
         // Forward "may be inside its lifetime", to a fixed point.
-        let mut live_in = vec![BitSet::new(locals.len()); n];
-        let mut live_out = vec![BitSet::new(locals.len()); n];
+        let mut live_in = vec![BTreeSet::new(); n];
+        let mut live_out = vec![BTreeSet::new(); n];
         let params: HashSet<&str> = func.params.iter().map(|(n, _)| n.as_str()).collect();
         if let Some(&entry) = bb_id_to_idx.get(&func.entry) {
             for (name, local) in &func.locals {
@@ -1335,6 +1363,9 @@ impl LocalRegions {
         }
         let mut work: VecDeque<usize> = (0..n).collect();
         let mut queued = vec![true; n];
+        // Count actual propagation work. A blocks × locals cutoff would
+        // deny reuse even to thousands of short, disjoint scopes.
+        let mut budget = 4_000_000usize;
         while let Some(b) = work.pop_front() {
             queued[b] = false;
             let mut out = live_in[b].clone();
@@ -1342,7 +1373,7 @@ impl LocalRegions {
                 if starts {
                     out.insert(i);
                 } else {
-                    out.remove(i);
+                    out.remove(&i);
                 }
             }
             if out == live_out[b] {
@@ -1352,7 +1383,13 @@ impl LocalRegions {
                 let Some(&c) = bb_id_to_idx.get(child) else {
                     continue;
                 };
-                if live_in[c].union_with(&out) && !queued[c] {
+                let Some(left) = budget.checked_sub(out.len()) else {
+                    return conservative(locals);
+                };
+                budget = left;
+                let old = live_in[c].len();
+                live_in[c].extend(&out);
+                if live_in[c].len() != old && !queued[c] {
                     queued[c] = true;
                     work.push_back(c);
                 }
@@ -1403,23 +1440,21 @@ impl LocalRegions {
                     .filter_map(|pid| bb_id_to_idx.get(pid).copied())
                     .find(|&p| p < b)
             };
-            let entry_new = match ref_parent {
-                Some(p0) => {
-                    let mut diff = self.live_in[b].clone();
-                    diff.subtract(&self.live_out[p0]);
-                    diff
+            let mut state = BitSet::new(n_locals);
+            for &i in &self.live_in[b] {
+                state.insert(i);
+            }
+            for &d in &self.live_in[b] {
+                if ref_parent.is_some_and(|p| self.live_out[p].contains(&d)) {
+                    continue;
                 }
-                None => self.live_in[b].clone(),
-            };
-            for d in entry_new.iter() {
-                matrix[d].union_with(&self.live_in[b]);
-                for other in self.live_in[b].iter() {
+                matrix[d].union_with(&state);
+                for &other in &self.live_in[b] {
                     matrix[other].insert(d);
                 }
             }
 
             // Walk events grouped by instruction position.
-            let mut state = self.live_in[b].clone();
             let evs = &self.events[b];
             let mut idx = 0;
             while idx < evs.len() {
@@ -3159,6 +3194,36 @@ mod tests {
         assert_eq!(end, 7);
         let (start5, end5) = lifetime_of(&f, 5);
         assert!(start <= start5 && end5 <= end, "%5 {start5}..{end5}");
+    }
+
+    #[test]
+    fn large_local_sets_share_only_disjoint_lifetimes() {
+        let types = TypeTable::new(&crate::target::Target::host());
+        for nonlocal in [false, true] {
+            let mut f = two_scopes(nonlocal);
+            for i in 8..2060 {
+                let name = format!("unused{i}");
+                f.add_pseudo(crate::ir::Pseudo::sym(PseudoId(i), name.clone()));
+                f.add_local(&name, PseudoId(i), types.int_id, None, None);
+            }
+            f.next_pseudo = 2060;
+            let r = compute_live_intervals(&f, |_| None::<(Vec<()>, Vec<PseudoId>)>);
+            let mut next = 0;
+            let slots = place_locals(
+                &f,
+                &types,
+                Default::default(),
+                &r.intervals,
+                LocalSet::All,
+                |n, _| {
+                    next += n;
+                    next
+                },
+            );
+            assert_eq!(slots[0].1 == slots[1].1, !nonlocal);
+            assert_ne!(slots[0].1, slots[2].1);
+            assert_ne!(slots[1].1, slots[2].1);
+        }
     }
 
     /// Where `setjmp` can bring control back unseen, every local spans the

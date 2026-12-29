@@ -26,7 +26,7 @@ cc = "1"
 workspace = true
 
 [features]
-# Enable full compile matrix (4 configs) instead of default single config (-O -g)
+# Add -g, -O1 and -g -O2 to the default -O0 and -O2 test runs.
 test_matrix = []
 
 [lib]

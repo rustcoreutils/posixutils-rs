@@ -2,10 +2,13 @@ name: Rust
 
 on:
   push:
+    branches: [main]
+    tags: ['v*']
   pull_request:
+  workflow_dispatch:
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.head_ref || github.ref }}
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 
 permissions:
@@ -24,7 +27,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy, rustfmt
@@ -33,14 +36,13 @@ jobs:
       - name: Check formatting
         run: cargo fmt --all -- --check
       - name: Clippy
-        run: |
-          # First pass: show all warnings (don't fail)
-          cargo clippy --all-targets 2>&1 || true
-          # Second pass: fail if any warnings exist
-          cargo clippy --all-targets -- -D warnings
+        run: cargo clippy --locked --all-targets -- -D warnings
       # The Windows code paths, linted here without a Windows runner.
       - name: Clippy (Windows target)
-        run: cargo clippy --target x86_64-pc-windows-msvc $WINDOWS_CRATES --all-targets -- -D warnings
+        shell: bash
+        run: |
+          read -ra crates <<< "$WINDOWS_CRATES"
+          cargo clippy --locked --target x86_64-pc-windows-msvc "${crates[@]}" --all-targets -- -D warnings
 
   # The declared minimum Rust (Cargo.toml's rust-version) has to build the
   # workspace. The other jobs use the latest stable, so a dependency or a
@@ -50,7 +52,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Read rust-version
         id: msrv
         run: echo "version=$(sed -n 's/^rust-version = "\(.*\)"$/\1/p' Cargo.toml)" >> "$GITHUB_OUTPUT"
@@ -60,16 +62,19 @@ jobs:
           targets: x86_64-pc-windows-msvc
       - uses: Swatinem/rust-cache@v2
       - name: Check the workspace
-        run: cargo check --workspace --all-targets
+        run: cargo check --locked --workspace --all-targets
       - name: Check the Windows crates
-        run: cargo check --target x86_64-pc-windows-msvc $WINDOWS_CRATES --all-targets
+        shell: bash
+        run: |
+          read -ra crates <<< "$WINDOWS_CRATES"
+          cargo check --locked --target x86_64-pc-windows-msvc "${crates[@]}" --all-targets
 
   linux-ubuntu:
     needs: lint
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Install cross-compiler and clang
@@ -90,14 +95,10 @@ jobs:
           aarch64-linux-gnu-gcc --version || true
           qemu-aarch64-static --version || qemu-aarch64 --version || true
           as --version || true
-      - name: Fetch
-        run: cargo fetch
-      - name: Build
-        run: cargo build --release --verbose
       - name: Run tests
         env:
           C17_TEST_REQUIRE: aarch64,clang
-        run: cargo test --release --verbose
+        run: cargo test --locked --release
 
   # aarch64 Linux. The only place `long double` is IEEE binary128 -- macOS
   # makes it a 64-bit double and x86_64 uses x87 80-bit -- so it is the only
@@ -108,7 +109,7 @@ jobs:
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Install clang
@@ -123,21 +124,17 @@ jobs:
           rustc --version
           cc --version || true
           clang --version || true
-      - name: Fetch
-        run: cargo fetch
-      - name: Build
-        run: cargo build --release --verbose
       - name: Run tests
         env:
           C17_TEST_REQUIRE: aarch64,clang
-        run: cargo test --release --verbose
+        run: cargo test --locked --release
 
   macos-homebrew:
     needs: lint
     runs-on: macos-latest
     timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: System info
@@ -152,17 +149,8 @@ jobs:
           as -version || true
           echo "=== Xcode ==="
           xcodebuild -version || true
-      - name: Fetch
-        run: cargo fetch
-      - name: Build
-        run: cargo build --release --verbose
       - name: Run tests
-        run: cargo test --release --verbose
-      - name: Run cc tests (detailed)
-        if: failure()
-        run: |
-          echo "=== Re-running cc tests with more detail ==="
-          cargo test --release -p posixutils-cc --verbose -- --nocapture --test-threads=1 2>&1 | head -500
+        run: cargo test --locked --release
 
   # Windows: the crates in WINDOWS_CRATES, built and tested with MSVC.
   windows:
@@ -173,7 +161,7 @@ jobs:
       run:
         shell: bash
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: System info
@@ -183,7 +171,8 @@ jobs:
           cargo --version
           # dev's tests compile the C that lex and yacc generate with it.
           gcc --version
-      - name: Build
-        run: cargo build --release --verbose $WINDOWS_CRATES
       - name: Run tests
-        run: cargo test --release --verbose $WINDOWS_CRATES
+        shell: bash
+        run: |
+          read -ra crates <<< "$WINDOWS_CRATES"
+          cargo test --locked --release "${crates[@]}"

@@ -335,3 +335,16 @@ fn stack_usage_warning_option_values() {
         c17_ok(w.path(), &["-c", "x.c", opt]);
     }
 }
+
+/// Crossing the exact conflict matrix limit must still let short
+/// non-overlapping lifetimes reuse the same large slot.
+#[test]
+fn stack_usage_many_short_scopes() {
+    let body = "{ volatile int a[256]; a[0] = x; if(a[0]) ++x; }\n".repeat(2100);
+    let src = format!("unsigned f(unsigned x){{{body}return x;}}");
+    for target in [X86_64, AARCH64] {
+        let record = su_text("short_scopes", &src, &[target, "-O0"]);
+        let bytes = record.split('\t').nth(1).unwrap().parse::<usize>().unwrap();
+        assert!(bytes < 4096, "{record}");
+    }
+}

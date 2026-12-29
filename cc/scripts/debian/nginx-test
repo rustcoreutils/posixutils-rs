@@ -1,0 +1,47 @@
+#!/bin/bash
+# SPDX-License-Identifier: MIT
+# Run Debian's HTTP checks against the staged binary without installing
+# packages or using a system service manager. One nginx test per container.
+set -eu
+export AUTOPKGTEST_TMP=$PWD/debian/build-bin
+server=$PWD/debian/nginx/usr/sbin/nginx
+mkdir -p "$AUTOPKGTEST_TMP/logs"
+cat >"$AUTOPKGTEST_TMP/test.conf" <<'CONF'
+pid logs/nginx.pid;
+error_log logs/error.log;
+events {}
+http {
+    access_log off;
+    client_body_temp_path body;
+    proxy_temp_path proxy;
+    fastcgi_temp_path fastcgi;
+    uwsgi_temp_path uwsgi;
+    scgi_temp_path scgi;
+    server { listen 127.0.0.1:80; return 200 "ok"; }
+}
+CONF
+start() {
+    "$server" -e stderr -p "$AUTOPKGTEST_TMP/" -c test.conf -g 'daemon off;' &
+    pid=$!
+    for _ in {1..100}; do
+        if [[ -s logs/nginx.pid ]] && kill -0 "$pid"; then return 0; fi
+        sleep .1
+    done
+    return 1
+}
+stop() { kill "$pid" && wait "$pid"; }
+invoke-rc.d() {
+    case $2 in
+        reload) kill -HUP "$pid" ;;
+        restart) stop && start ;;
+        *) return 1 ;;
+    esac
+}
+testfile=$PWD/debian/tests/core-simple
+cd "$AUTOPKGTEST_TMP"
+trap stop EXIT
+start
+# The package test handles its own errors.
+set +e
+# shellcheck disable=SC1090
+source "$testfile"

@@ -198,6 +198,9 @@ Recheck any new outliers during Debian qualification in F.
 
 ## F. Debian compatibility and toolchain independence
 
+See [Debian qualification](debian.md) for the pinned sources, package
+commands, reviewed variants and assembler options.
+
 - [ ] **Debian working set.** Pin one Debian stable snapshot and source
   versions for zlib, xz-utils, libevent, SQLite, curl, OpenSSH, nginx,
   PostgreSQL and CPython. Qualify all nine on both amd64 and arm64.

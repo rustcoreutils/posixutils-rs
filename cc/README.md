@@ -113,6 +113,11 @@ at its owner. For external comparisons see [torture](scripts/c17_torture.sh),
 Record the external revision, target, options and skips with results.
 Follow [CONTRIBUTING](../CONTRIBUTING.md) for formatting and linting.
 
+### Debian compatibility
+
+The [package guide](debian.md) covers Debian source builds, compiler
+selection, configuration differences and assembler measurements.
+
 ### Scaling checks
 
 Use [the scaling guide](scaling.md) to reproduce compiler growth, frame

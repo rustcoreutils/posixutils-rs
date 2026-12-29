@@ -1,0 +1,16 @@
+#!/bin/bash
+# SPDX-License-Identifier: MIT
+# Tabulate compiler, assembler and host driver traffic per build.
+set -euo pipefail
+printf 'package units raw_units inline file_runs as source_asm host insn_lines cfi loc\n'
+for dir in "$@"; do
+    awk -F '[ \t]+' -v name="${dir##*/}" '
+        FILENAME ~ /\/ir$/ {units++; raw+=($1 || $2); inline+=$1; file+=$2; next}
+        FILENAME ~ /\.asm$/ {insn+=$1; cfi+=$2; loc+=$3; next}
+        $2=="host" {host++; next}
+        $2=="as" {assembler++; next}
+        /\.[sS] / {source++}
+        END {print name, units+0, raw+0, inline+0, file+0, assembler+0,
+             source+0, host+0, insn+0, cfi+0, loc+0}
+    ' "$dir/ir" "$dir/tools.asm" "$dir/tools"
+done

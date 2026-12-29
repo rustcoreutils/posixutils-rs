@@ -371,14 +371,15 @@ fn compare_and_branch_fuses_without_setcc_or_cset() {
 int lt_branch(int a, int b) { if (a < b) return 11; return 22; }
 unsigned ult_branch(unsigned a, unsigned b) { if (a < b) return 33; return 44; }
 ";
+    // The true arm falls through. Check the inverse branch to the false arm.
     let x86 = asm_for_with("cmp_cbr_x86", X86_64_LINUX, src, &["-O2"]);
     assert_body_lacks(&x86, "lt_branch", "setl", "fused cmp+jcc skips setcc");
-    assert_body_contains(&x86, "lt_branch", "jl ", "signed branch directly from cmp");
+    assert_body_contains(&x86, "lt_branch", "jge ", "signed branch directly from cmp");
     assert_body_lacks(&x86, "ult_branch", "setb", "fused cmp+jcc skips setcc");
     assert_body_contains(
         &x86,
         "ult_branch",
-        "jb ",
+        "jae ",
         "unsigned branch directly from cmp",
     );
 
@@ -387,14 +388,14 @@ unsigned ult_branch(unsigned a, unsigned b) { if (a < b) return 33; return 44; }
     assert_body_contains(
         &a64,
         "lt_branch",
-        "b.lt ",
+        "b.ge ",
         "signed branch directly from cmp",
     );
     assert_body_lacks(&a64, "ult_branch", "cset", "fused cmp+b.cond skips cset");
     assert_body_contains(
         &a64,
         "ult_branch",
-        "b.lo ",
+        "b.hs ",
         "unsigned branch directly from cmp",
     );
 }

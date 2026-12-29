@@ -117,11 +117,11 @@ impl Linearizer<'_> {
         let Some(call) = &declarator.cleanup else {
             return;
         };
-        self.cleanups.push(PendingCleanup {
+        self.state.cleanups.push(PendingCleanup {
             var: declarator.symbol,
             call: call.clone(),
-            break_depth: self.break_targets.len(),
-            continue_depth: self.continue_targets.len(),
+            break_depth: self.state.break_targets.len(),
+            continue_depth: self.state.continue_targets.len(),
             chain: None,
         });
     }
@@ -132,7 +132,7 @@ impl Linearizer<'_> {
     /// computes after the call appears to the optimizer to be available on
     /// the way into the pad.
     pub(crate) fn emit_call(&mut self, mut insn: Instruction, noreturn: bool) {
-        let from = self.current_bb.filter(|_| !self.is_terminated());
+        let from = self.state.current_bb.filter(|_| !self.is_terminated());
         let pad = match from {
             Some(from) if insn.extra().may_throw => self.landing_pad(from),
             _ => None,
@@ -158,7 +158,7 @@ impl Linearizer<'_> {
     /// cleanups in force, or `None` when there are none to run: a block that
     /// takes the exception object and enters the chain of the innermost.
     fn landing_pad(&mut self, from: BasicBlockId) -> Option<BasicBlockId> {
-        let depth = self.unwind.depth.unwrap_or(self.cleanups.len());
+        let depth = self.state.unwind.depth.unwrap_or(self.state.cleanups.len());
         let innermost = depth.checked_sub(1)?;
         let chain = self.cleanup_chain(innermost);
         let slot = self.exception_slot();
@@ -176,32 +176,32 @@ impl Linearizer<'_> {
         self.emit(Instruction::store(exc, slot, 0, void_ptr, bits));
         self.emit(Instruction::br(chain));
         self.link_bb(pad, chain);
-        self.current_bb = Some(from);
+        self.state.current_bb = Some(from);
         Some(pad)
     }
 
     /// The block that runs cleanup `i` during an unwind and goes on to the
     /// ones below it, made the first time a pad needs it.
     fn cleanup_chain(&mut self, i: usize) -> BasicBlockId {
-        if let Some(chain) = self.cleanups[i].chain {
+        if let Some(chain) = self.state.cleanups[i].chain {
             return chain;
         }
         let chain = self.alloc_bb();
-        self.cleanups[i].chain = Some(chain);
-        let saved = (self.current_bb, self.unwind.depth);
+        self.state.cleanups[i].chain = Some(chain);
+        let saved = (self.state.current_bb, self.state.unwind.depth);
         self.switch_bb(chain);
-        self.unwind.depth = Some(i);
-        let call = self.cleanups[i].call.clone();
+        self.state.unwind.depth = Some(i);
+        let call = self.state.cleanups[i].call.clone();
         self.linearize_expr(&call);
         let next = match i.checked_sub(1) {
             Some(below) => self.cleanup_chain(below),
             None => self.resume_block(),
         };
-        if let Some(end) = self.current_bb.filter(|_| !self.is_terminated()) {
+        if let Some(end) = self.state.current_bb.filter(|_| !self.is_terminated()) {
             self.emit(Instruction::br(next));
             self.link_bb(end, next);
         }
-        (self.current_bb, self.unwind.depth) = saved;
+        (self.state.current_bb, self.state.unwind.depth) = saved;
         chain
     }
 
@@ -211,14 +211,14 @@ impl Linearizer<'_> {
     /// The call may itself unwind through the cleanups of a caller this
     /// function is inlined into, so it is a call that may throw.
     fn resume_block(&mut self) -> BasicBlockId {
-        if let Some(resume) = self.unwind.resume {
+        if let Some(resume) = self.state.unwind.resume {
             return resume;
         }
         let slot = self.exception_slot();
         let void_ptr = self.types.void_ptr_id;
         let bits = self.ptr_bits();
         let resume = self.alloc_bb();
-        let saved = self.current_bb;
+        let saved = self.state.current_bb;
         self.switch_bb(resume);
         let exc = self.alloc_reg_pseudo();
         self.emit(Instruction::load(exc, slot, 0, void_ptr, bits));
@@ -238,21 +238,21 @@ impl Linearizer<'_> {
         extra.callee_binding = crate::parse::ast::CalleeBinding::Library;
         self.emit(call);
         self.emit(Instruction::new(Opcode::Unreachable).with_type(self.types.void_id));
-        self.current_bb = saved;
-        self.unwind.resume = Some(resume);
+        self.state.current_bb = saved;
+        self.state.unwind.resume = Some(resume);
         resume
     }
 
     /// The hidden local the exception object travels in, from the pad that
     /// received it to `_Unwind_Resume`; SSA promotes it.
     fn exception_slot(&mut self) -> PseudoId {
-        if let Some(slot) = self.unwind.exception {
+        if let Some(slot) = self.state.unwind.exception {
             return slot;
         }
         let slot = self.alloc_pseudo();
         let name = format!("__eh_exception.{}", slot.0);
         self.synthetic_local(slot, name, self.types.void_ptr_id, None, None);
-        self.unwind.exception = Some(slot);
+        self.state.unwind.exception = Some(slot);
         slot
     }
 
@@ -274,7 +274,7 @@ impl Linearizer<'_> {
         typ: TypeId,
         kept: usize,
     ) -> PseudoId {
-        if self.cleanups.len() <= kept {
+        if self.state.cleanups.len() <= kept {
             return value;
         }
         self.detach_value(value, typ)
@@ -291,20 +291,24 @@ impl Linearizer<'_> {
     /// exit runs.
     fn cleanups_kept_by(&self, exit: ScopeExit) -> usize {
         let first_left = |depth_of: fn(&PendingCleanup) -> usize, depth: usize| {
-            self.cleanups
+            self.state
+                .cleanups
                 .iter()
                 .position(|c| depth_of(c) >= depth)
-                .unwrap_or(self.cleanups.len())
+                .unwrap_or(self.state.cleanups.len())
         };
         match exit {
             ScopeExit::Return => 0,
-            ScopeExit::Break => first_left(|c| c.break_depth, self.break_targets.len()),
-            ScopeExit::Continue => first_left(|c| c.continue_depth, self.continue_targets.len()),
+            ScopeExit::Break => first_left(|c| c.break_depth, self.state.break_targets.len()),
+            ScopeExit::Continue => {
+                first_left(|c| c.continue_depth, self.state.continue_targets.len())
+            }
             // Scopes nest, so the label's variables are a prefix of the
             // jump's: everything past the shared prefix is left.
             ScopeExit::Goto(label) => {
-                let at_label = self.label_cleanups.get(&label).map_or(&[][..], |v| v);
-                self.cleanups
+                let at_label = self.state.label_cleanups.get(&label).map_or(&[][..], |v| v);
+                self.state
+                    .cleanups
                     .iter()
                     .zip(at_label)
                     .take_while(|(c, var)| c.var == **var)
@@ -319,16 +323,16 @@ impl Linearizer<'_> {
     ///
     /// A call in cleanup `i` unwinds through the cleanups below it alone.
     fn run_cleanups_above(&mut self, kept: usize) {
-        let depth = self.unwind.depth;
-        for i in (kept..self.cleanups.len()).rev() {
-            if self.current_bb.is_none() || self.is_terminated() {
+        let depth = self.state.unwind.depth;
+        for i in (kept..self.state.cleanups.len()).rev() {
+            if self.state.current_bb.is_none() || self.is_terminated() {
                 break;
             }
-            let call = self.cleanups[i].call.clone();
-            self.unwind.depth = Some(i);
+            let call = self.state.cleanups[i].call.clone();
+            self.state.unwind.depth = Some(i);
             self.linearize_expr(&call);
         }
-        self.unwind.depth = depth;
+        self.state.unwind.depth = depth;
     }
 
     /// Run, on the path falling out of `scope`, the cleanups of the variables
@@ -338,10 +342,10 @@ impl Linearizer<'_> {
     /// and running its cleanups are the same act.
     pub(crate) fn close_cleanup_scope(&mut self, scope: &Scope) {
         let entry = scope.cleanup_entry;
-        if self.cleanups.len() <= entry {
+        if self.state.cleanups.len() <= entry {
             return;
         }
         self.run_cleanups_above(entry);
-        self.cleanups.truncate(entry);
+        self.state.cleanups.truncate(entry);
     }
 }

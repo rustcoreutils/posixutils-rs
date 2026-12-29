@@ -173,25 +173,22 @@ commands and failure recovery. `driver/args.rs` rewrites compatibility
 arguments for clap. `driver/config.rs` resolves target, preprocessor and
 code generation choices. `linkargs.rs` retains order that grouped flags
 cannot recover. Preserve ordered link operands, including repeated names.
-Separate planning from execution where the driver currently rediscovers
-phase and output choices. Avoid building a second driver for tests.
+The driver decides once whether sources need object files and whether to
+link. The pure link planner substitutes object paths by position in the
+original `LinkArg` stream so repeated inputs stay distinct. File identity
+checks and host I/O stay in the driver. Invocation setup replaces diagnostic
+policy and target resolution replaces builtin policy. Each operand starts
+with fresh counts, note visibility and stream state, even after a panic.
 
-The byte-to-token entry clears streams. Error counts are reset separately
-by the operand loop. `apply_thread_switches` sets several one-way
-thread-local flags. `test_compile::compile` isolates each call on a new
-thread. This works for the CLI but makes reuse order-sensitive. Keep a
-single invocation boundary and a smaller per-input reset. Do not thread a
-new context argument through every routine just to eliminate globals.
+`cflow`, `ctags` and `cxref` use `pipeline::parse_source` and keep their
+own raw-text passes and error recovery. The compiler shares tokenization,
+layout pragmas and parser construction, then applies its own language
+options and statement checks.
 
-`cflow`, `ctags` and `cxref` repeat token preparation, pragma extraction
-and parser setup. They have different recovery and output needs. Share the
-mechanics of constructing a parsed unit, keeping statement diagnostics
-and assembly generation optional for these clients. In `compile_tokens`
-the observer returns a boolean at every stage but only some returns are
-acted on. Give reporting and stopping distinct contracts. Today
-`-fsyntax-only` runs the linearizer, `--dump-ast` stops sooner, and
-`post-opt` actually follows mapping. These differences matter to bug
-reduction and to the tests that claim to cover semantic errors.
+The driver chooses one `StopAfter` point up front. Notifications report
+results. AST dumps stop after checking, syntax-only runs linearization,
+and `optimized-ssa` exposes verified IR immediately before mapping.
+The legacy `post-opt` dump includes mapping and profiling.
 
 ### Representation and front end
 
@@ -203,38 +200,31 @@ The recursive-descent parser has good reasons to bind while parsing C,
 including typedef disambiguation. A second full semantic tree would add
 considerable code.
 
-The specific weakness is state lifetime. `Parser` owns many `pending_*`
-fields. `SpecifierAttrs`, `begin_declarator`, `take_pending_decl_attrs`
-and `restore_pending_decl_attrs` manually agree on which facts survive a
-comma or a nested type name. Store facts together by lifetime so taking
-one group cannot omit a newly added field. Keep written attributes for
-queries distinct from their effective meaning.
+`Parser::pending` holds declaration attributes. A comma declarator
+inherits only the specifier snapshot, leaving alignment specific to
+a declarator and its asm label behind. Nested type names take and
+restore the whole group. Written attributes remain queryable separately.
 
-`kw.rs` and `builtins.rs` both enumerate hundreds of names and test for
-agreement. `parse/builtin_expr.rs` dispatches families independently.
-Derive lookup by string and ID from one existing spelling table. Keep
-family-specific grammar, shadowing, target availability and lowering
-explicit. A positive feature query needs a working use on that target.
-Avoid a general purpose code generator for this.
+`kw.rs` supplies the builtin tag for both string and ID queries.
+`builtins.rs` owns availability policy. Family grammar, shadowing and
+lowering stay explicit. Test each new query alongside a real use.
 
 ### From checked C to control flow
 
-`parse/stmt_check.rs` calls `JumpScopeWalk::of` to diagnose invalid
-entries. `ir/linearize_stmt.rs` calls it again for written labels and
-cleanup scopes. Both already use the same algorithm. Pass compact results
-forward if that removes the second traversal without retaining the whole
-walk. Keep checks on source constructs even when no code is emitted.
+`parse/stmt_check.rs` diagnoses invalid jumps even for AST-only clients.
+Lowering also accepts independently parsed trees. It reuses the same
+`JumpScopeWalk` algorithm to collect written labels and cleanup scopes
+on demand. Retaining those maps across the whole unit would require a
+function key, clone handling and a second path for unchecked clients.
+Keep the local traversal unless profiling makes that trade worthwhile.
 
-`Linearizer` combines unit state, current function, block cursor and
-scope stacks. `reset_for_function` clears many collections individually.
-`linearize_function_as` handles setup, argument transport, body, exits
-and SSA in one long routine. Make function state fresh by construction.
-Keep symbol definitions and literal pools with the unit. Keep labels,
-temporary lifetimes, return convention, cached VLA dimensions and unwind
-state with the function. Keep expression and block exits explicit.
-A forward goto can need a deferred stack restore. A return can require a
-value saved before cleanup. Share the decision about scopes left while
-preserving distinct actions for return, fallthrough, loop jumps and unwind.
+`Linearizer` owns module definitions, clone-shared statics and literal
+pools. Each definition or clone gets a fresh `FunctionState` for block
+and pseudo allocation, labels, scopes, VLA bounds, unwinding and return
+transport. Header construction precedes parameter binding and ordered
+bound evaluation. After body emission, resolve indirect and forward
+transfers, complete fallthrough and close the function scope before SSA.
+Only the IR function travels onward. Restore unit FP and ISA settings.
 
 ### SSA and transformations
 
@@ -251,8 +241,7 @@ types, edges and phis. Its dominance check skips functions containing
 address-taken blocks and uses without a unique recorded definition.
 That is a boundary on what verification proves. Require targeted tests
 there before widening code motion. `ssa.rs` promotes variables.
-`mem2reg.rs` only removes unreferenced local slots. Rename the latter
-when touching this boundary.
+`prune_locals.rs` removes unreferenced slots and their lifetime markers.
 
 The existing optimizer already covers most high-value scalar work.
 `dataflow.rs` shares worklists and executable edges between SCCP and
@@ -270,10 +259,23 @@ another IR or a full global code motion framework would pay for itself.
 
 ### Machine boundary
 
-`abi/` classifies transport. The linearizer, call emitter, parameter setup,
-varargs and allocator must agree on it. Test the boundary with an
-independently compiled caller and callee in both directions. Two halves
-compiled with the same mistaken convention can pass a round trip.
+`abi/` classifies the actual carrier after vector and transparent-union
+conversion. The return class decides whether to add a hidden pointer.
+Size alone misses small memory returns and large register returns.
+`CallAbiInfo` records the classes in source operand order including that
+pointer. SysV uses `CallLayout::sysv_amd64` for caller and callee placement,
+including rollback when a split argument exhausts either register bank.
+AArch64 consumes the recorded classes, reserves X8 for the hidden result
+and carries element widths through stack placement. The Darwin variadic
+tail starts after named stack arguments and uses its own slot rules.
+
+Both `va_arg` emitters classify the requested type once to skip empty
+arguments and select the register save area or overflow path. Keep
+register moves, frame offsets and scratch choices with each emitter.
+`interop_stacked_variadic_hidden_return` crosses the compiler boundary
+in both directions with a stacked pair, a hidden return, a 32-byte
+aligned frame, TLS and an atomic update. The host pairs use `-fPIC`.
+The Linux AArch64 pairs use the standard cross harness.
 
 `arch/mapping.rs` legalizes operations after optimization. `lower.rs`
 schedules parallel copies before allocation. The shared allocator and

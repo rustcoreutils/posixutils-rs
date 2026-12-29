@@ -1694,10 +1694,14 @@ pub fn exists_on(id: StringId, arch: crate::target::Arch) -> bool {
 /// [`exists_on`] for a spelling rather than an interned id: `__has_builtin`
 /// is asked about a name.
 pub fn spelling_exists_on(name: &str, arch: crate::target::Arch) -> bool {
+    tag_exists_on(spelling_tags(name), arch)
+}
+
+pub(crate) fn spelling_tags(name: &str) -> u32 {
     KEYWORD_STRINGS
         .iter()
-        .zip(KEYWORD_TAGS.iter())
-        .all(|(s, &t)| *s != name || tag_exists_on(t, arch))
+        .position(|&s| s == name)
+        .map_or(0, |i| KEYWORD_TAGS[i])
 }
 
 /// Whether a keyword tagged `tags` exists on `arch`.
@@ -1739,20 +1743,6 @@ pub fn has_attribute(id: StringId, arch: crate::target::Arch) -> i64 {
 /// `__has_attribute` evaluators give.
 pub fn attribute_supported(id: StringId, arch: crate::target::Arch) -> bool {
     has_tag(id, SUPPORTED_ATTR) && exists_on(id, arch)
-}
-
-/// Every spelling in the table carrying any of `mask`.
-///
-/// The inverse of `has_tag`, for the checks that have to walk the table rather
-/// than ask about one name -- proving a roster elsewhere in the crate lists
-/// exactly what the table tags, in both directions. Only the registry checks
-/// need it, so it is not compiled into the compiler.
-#[cfg(test)]
-pub fn tagged_spellings(mask: u32) -> Vec<&'static str> {
-    (0..KEYWORD_COUNT)
-        .filter(|&i| KEYWORD_TAGS[i] & mask != 0)
-        .map(|i| KEYWORD_STRINGS[i])
-        .collect()
 }
 
 #[cfg(test)]

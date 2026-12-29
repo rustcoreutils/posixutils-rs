@@ -19,9 +19,8 @@ use crate::parse::ast::{
     AssignOp, BinaryOp, BlockItem, ExprKind, ExternalDecl, FunctionDef, Label, LabelId, ParamStyle,
     Parameter, Stmt,
 };
-use crate::strings::StringTable;
 use crate::target::Target;
-use crate::types::{MemberAlign, RecordDef, StructMember, Type, TypeTable};
+use crate::types::{MemberAlign, RecordDef, StructMember, Type};
 use crate::units::ByteSize;
 
 // Nested if-else CFG edge linking
@@ -1224,30 +1223,6 @@ fn test_cfg_edges_are_recorded_once_in_both_lists() {
     );
 }
 
-/// Linearize `src`, returning the module and the labels the last function
-/// defined, as the linearizer recorded them.
-fn linearize_source_labels(src: &str) -> (Module, std::collections::HashSet<String>) {
-    let target = Target::host();
-    let mut strings = StringTable::new();
-    let mut tokenizer = crate::token::lexer::Tokenizer::new(src.as_bytes(), 0, &mut strings);
-    let tokens = tokenizer.tokenize();
-    let mut symbols = crate::symbol::SymbolTable::new();
-    let mut types = TypeTable::new(&target);
-    let tu = {
-        let mut parser =
-            crate::parse::Parser::new(&tokens, &strings, &mut symbols, &mut types, Vec::new());
-        parser.parse_translation_unit().expect("parse")
-    };
-    let mut linearizer = Linearizer::new(&symbols, &types, &strings, &target);
-    let module = linearizer.linearize(&tu);
-    let defined = linearizer
-        .defined_labels
-        .iter()
-        .map(|label| strings.get(label.name).to_string())
-        .collect();
-    (module, defined)
-}
-
 /// A label is defined wherever it sits in a `switch` body -- before a case
 /// label, after `default:`, in an arm of an `if` after a case label. The
 /// switch-body walk placed labels through a copy of its own that never
@@ -1255,20 +1230,30 @@ fn linearize_source_labels(src: &str) -> (Module, std::collections::HashSet<Stri
 #[test]
 fn test_labels_inside_switch_body_are_defined() {
     let src = "void *p;\n\
-               void f(int a) {\n\
+               void f(int a) { p = &&other;\n\
                  switch (a) {\n\
                  a0: case 0: p = &&a1; break;\n\
                  case 1: a1: p = &&dflt; break;\n\
                  default: dflt: if (a) { arm: p = &&a0; } else other: p = &&arm;\n\
                  }\n\
-               }\n";
-    let (_, defined) = linearize_source_labels(src);
+               }\nvoid g(void) { goto a0; a0: return; }\n";
+    let module = linearize_source(src, &Target::host());
+    let f = module.functions.iter().find(|f| f.name == "f").unwrap();
     for name in ["a0", "a1", "dflt", "arm", "other"] {
+        let block = f
+            .blocks
+            .iter()
+            .find(|bb| bb.label.as_deref() == Some(name))
+            .unwrap_or_else(|| panic!("missing label {name}"));
         assert!(
-            defined.contains(name),
-            "label '{name}' not recorded as defined"
+            block.addr_taken
+                && !block.insns.is_empty()
+                && block.insns.iter().all(|i| i.op != Opcode::Unreachable),
+            "{name}"
         );
     }
+    let g = module.functions.iter().find(|f| f.name == "g").unwrap();
+    assert!(g.blocks.iter().all(|bb| !bb.addr_taken));
 }
 
 /// A backward `goto` to a label inside a `switch` body leaves the scope of a
@@ -1344,7 +1329,7 @@ fn test_constant_conditional_keeps_an_arm_that_defines_a_label() {
 /// `current_bb` is `None` after a `goto` and before a `switch`'s first
 /// `case`, and `emit` quietly drops what it is handed there. A diamond
 /// cannot be dropped that way -- it has to hang three blocks off something --
-/// and it took `self.current_bb.unwrap()`, so `sqrt`, whose errno check is a
+/// and it took `self.state.current_bb.unwrap()`, so `sqrt`, whose errno check is a
 /// diamond, panicked the compiler outright on the dead statement after a
 /// `goto`.
 #[test]
@@ -1643,7 +1628,7 @@ fn a_constant_short_circuit_operand_emits_no_branch() {
 /// reaches them, where it cannot -- before a `switch`'s first `case`, and
 /// after a `goto` -- and where an arm jumps out from under it.
 ///
-/// These are the shapes that went through `self.current_bb.unwrap()` and so
+/// These are the shapes that went through `self.state.current_bb.unwrap()` and so
 /// crashed the compiler outright on the last two. They now share
 /// `emit_diamond`, or read the block back through
 /// `current_or_unreachable_bb`, which starts a block nothing branches to; the

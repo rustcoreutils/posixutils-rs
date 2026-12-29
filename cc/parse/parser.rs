@@ -222,6 +222,7 @@ pub(crate) struct EnclosingFunction {
 /// that by the time parsing is complete, all declared symbols are in the
 /// table with their types.
 pub struct Parser<'a> {
+    pub(super) pending: super::attribute::PendingDeclAttrs,
     /// Token stream
     pub(super) tokens: &'a [Token],
     /// Identifier table for looking up names
@@ -232,49 +233,7 @@ pub struct Parser<'a> {
     pub(crate) types: &'a mut TypeTable,
     /// Current position in token stream
     pub(crate) pos: usize,
-    /// Explicit alignment from _Alignas in current declaration
-    /// Cleared after each declaration is parsed.
-    pub(super) pending_alignas: Option<u32>,
-    /// Where the `_Alignas` *keyword* was written, when that is what set
-    /// `pending_alignas`.
-    ///
-    /// Kept apart from the value because C11 6.7.5p2 constrains the keyword and
-    /// not the GNU `aligned` attribute, which shares the same slot: `aligned`
-    /// is legal on a typedef and is the only way to align one, so a check that
-    /// could not tell them apart would either miss the constraint or break
-    /// every aligned typedef.
-    pub(super) pending_alignas_kw: Option<Position>,
-    /// The machine mode named by `__attribute__((mode(M)))` on the declaration
-    /// being parsed, and where it was written. Held like `pending_alignas`
-    /// because the attribute is seen while the declarator is being consumed and
-    /// can only be applied once the type is final.
-    pub(super) pending_mode: Option<(String, Position)>,
 
-    /// The width in bytes named by `__attribute__((vector_size(N)))` on the
-    /// declaration being parsed, and where it was written. Held like
-    /// `pending_mode`, and applied at the same point, because it replaces the
-    /// declared type.
-    pub(super) pending_vector_size: Option<(u64, Position)>,
-
-    /// The alignment written by `__attribute__((aligned(N)))` in the list
-    /// being parsed, recorded as it is seen.
-    ///
-    /// `apply_attribute_alignment` folds the same value into `pending_alignas`
-    /// later, which is too late for `vector_size`: a vector aligns to its own
-    /// width unless the source says otherwise, and the two are written in one
-    /// list -- `__attribute__((vector_size(32), aligned(16)))`.
-    pub(super) pending_attr_align: Option<u32>,
-    /// `__attribute__((transparent_union))` written *after* the declarator,
-    /// which is how glibc spells it -- `typedef union { ... } __SOCKADDR_ARG
-    /// __attribute__((__transparent_union__));`. Held for the same reason as
-    /// `pending_mode`: the attribute is consumed while the declarator is, and
-    /// only the finished type can carry it.
-    pub(super) pending_transparent_union: Option<Position>,
-    /// `__attribute__((packed))` written on the declaration being parsed.
-    /// Only a struct or union member claims it, as half of its
-    /// [`crate::types::MemberAlign`]; anywhere else gcc ignores it too, and
-    /// the declaration's end clears it.
-    pub(super) pending_packed: bool,
     /// File-scope object definitions whose type was incomplete when parsed.
     /// Judged at end of translation unit -- see
     /// [`Self::check_deferred_incomplete_definitions`].
@@ -283,41 +242,13 @@ pub struct Parser<'a> {
     /// where it was declared. A later declaration may still give the extent
     /// (C17 6.9.2p2); see [`Self::complete_tentative_arrays`].
     pub(super) tentative_arrays: Vec<(SymbolId, Position)>,
-    /// Alignment from an attribute written *after* a declarator.
-    ///
-    /// Kept apart from `pending_alignas` because the two have different
-    /// scope: `_Alignas`, and an attribute in the specifier position, belong
-    /// to the whole declaration and reach every declarator, while
-    /// `int a, b __attribute__((aligned(64)));` aligns only `b`. Sharing one
-    /// slot over-aligned every declarator that followed an attributed one.
-    pub(super) pending_declarator_align: Option<u32>,
-    /// `weak`, `used`, `section(...)`, `visibility(...)` seen on the
-    /// declaration being parsed. Accumulated like `pending_alignas`, because
-    /// an attribute may appear before the declarator, after it, or on the
-    /// specifier, and the declarator is built once at the end.
-    pub(super) pending_symbol_attrs: crate::parse::ast::SymbolAttrs,
-    /// Every attribute written on the declaration being parsed, as written:
-    /// what `__builtin_has_attribute` asks of the declaration once it is
-    /// bound (`written_attrs`). Carried as `pending_symbol_attrs` is.
-    pub(super) pending_written_attrs: Vec<super::attribute::Attribute>,
     /// Every attribute written on each declaration of an entity, by what
     /// it declared: what `__builtin_has_attribute` answers from.
     pub(super) written_attrs:
         HashMap<super::has_attribute::WrittenOn, Vec<super::attribute::Attribute>>,
-    /// Emission-affecting function attributes seen so far in the declaration
-    /// being parsed. Accumulated like `pending_alignas` because a
-    /// `constructor` / `noinline` attribute may appear before the declaration
-    /// specifiers, between the type and the declarator, or after the
-    /// parameter list. Cleared at the start of each external declaration.
-    pub(super) pending_fn_attrs: crate::parse::ast::FunctionAttrs,
     /// The type of the deallocation function a `malloc(dealloc, n)`
     /// attribute names, while its arguments are read.
     pub(super) malloc_deallocator: Option<crate::types::TypeId>,
-    /// The function-type attributes -- `ms_abi`, `sysv_abi`, `nocf_check`
-    /// -- awaiting the declarator whose function type they belong to. A
-    /// property of the type, so they are applied with the other type
-    /// attributes (`apply_pending_type_attrs`) and taken there.
-    pub(super) pending_fn_type: super::attribute::FnTypeAttrs,
     /// Whether `nocf_check` means anything: only under
     /// `-fcf-protection=branch`, as in gcc, which otherwise warns that it
     /// is ignored.
@@ -351,11 +282,6 @@ pub struct Parser<'a> {
     /// tag the struct or union specifier just parsed, for the declaration
     /// specifiers to collect.
     pub(super) written_storage_order: Option<crate::parse::aggregate::WrittenOrder>,
-    /// The GCC asm label seen in the declaration being parsed, awaiting the
-    /// declarator it renames. Accumulated like `pending_fn_attrs` because
-    /// `__asm__("...")` can appear before or after an `__attribute__` --
-    /// glibc's `__REDIRECT_NTH` writes it before `__THROW`.
-    pub(super) pending_asm_label: Option<String>,
     /// Every asm label seen for a given name, so that a label written on a
     /// prototype reaches the definition parsed later. GCC requires the label
     /// to appear on the first declaration, but it does not require the
@@ -473,27 +399,16 @@ impl<'a> Parser<'a> {
         layout_pragmas: Vec<(usize, LayoutPragma)>,
     ) -> Self {
         let mut parser = Self {
+            pending: Default::default(),
             tokens,
             idents,
             symbols,
             types,
             pos: 0,
-            pending_alignas: None,
-            pending_packed: false,
-            pending_alignas_kw: None,
-            pending_mode: None,
-            pending_vector_size: None,
-            pending_attr_align: None,
-            pending_transparent_union: None,
             tentative_definitions: Vec::new(),
             tentative_arrays: Vec::new(),
-            pending_declarator_align: None,
-            pending_symbol_attrs: Default::default(),
-            pending_written_attrs: Vec::new(),
             written_attrs: HashMap::new(),
-            pending_fn_attrs: Default::default(),
             malloc_deallocator: None,
-            pending_fn_type: Default::default(),
             cf_branch: false,
             x86_isa: Default::default(),
             strict_flex_arrays: 0,
@@ -501,7 +416,6 @@ impl<'a> Parser<'a> {
             declared_fn_attrs: BTreeMap::new(),
             reverse_atomic_members: Vec::new(),
             written_storage_order: None,
-            pending_asm_label: None,
             declared_asm_labels: BTreeMap::new(),
             declared_extern_fns: std::collections::BTreeSet::new(),
             declared_non_inline_fns: std::collections::BTreeSet::new(),
@@ -1038,13 +952,13 @@ impl Parser<'_> {
     /// `register` storage.
     ///
     /// Only the `_Alignas` keyword is constrained. The GNU `aligned` attribute
-    /// shares `pending_alignas` but is legal in several of these places -- on a
+    /// shares `pending.spec.alignas` but is legal in several of these places -- on a
     /// typedef it is the only way to align one at all -- which is why the
     /// provenance is tracked separately and tested here.
     pub(super) fn reject_alignas_in(&mut self, context: &str) {
-        if let Some(pos) = self.pending_alignas_kw.take() {
+        if let Some(pos) = self.pending.spec.alignas_kw.take() {
             crate::diag::error_args(pos, "_Alignas cannot be applied to {0}", &[context]);
-            self.pending_alignas = None;
+            self.pending.spec.alignas = None;
         }
     }
 
@@ -1056,10 +970,10 @@ impl Parser<'_> {
     ///
     /// `declared_align` must be what [`Self::validated_explicit_align`]
     /// returned: that is the only value that has seen *both* channels an
-    /// alignment can arrive on -- `pending_alignas` for a specifier-position
-    /// spelling, and `pending_declarator_align` for one written after the
+    /// alignment can arrive on -- `pending.spec.alignas` for a specifier-position
+    /// spelling, and `pending.declarator_align` for one written after the
     /// declarator. All three typedef binding sites used to read
-    /// `pending_alignas` directly, which silently dropped every trailing
+    /// `pending.spec.alignas` directly, which silently dropped every trailing
     /// `__attribute__((aligned(N)))`.
     pub(super) fn align_typedef_type(
         &mut self,
@@ -1080,11 +994,14 @@ impl Parser<'_> {
     /// Returns None if no explicit alignment was specified.
     /// Also propagates alignment from typedef's explicit_align.
     pub(super) fn validated_explicit_align(&mut self, typ: TypeId) -> ParseResult<Option<u32>> {
-        // Combine pending_alignas (from _Alignas / __attribute__) with type's explicit_align
+        // Combine pending.spec.alignas (from _Alignas / __attribute__) with type's explicit_align
         let type_align = self.types.get(typ).explicit_align;
         // An attribute written after this declarator belongs to it alone, so
         // take it here and leave nothing behind for the next one.
-        let declaration_align = match (self.pending_alignas, self.pending_declarator_align.take()) {
+        let declaration_align = match (
+            self.pending.spec.alignas,
+            self.pending.declarator_align.take(),
+        ) {
             (Some(a), Some(b)) => Some(a.max(b)),
             (a, b) => a.or(b),
         };
@@ -1103,11 +1020,11 @@ impl Parser<'_> {
                 // constrained -- gcc accepts `__attribute__((aligned(2))) int`
                 // on a typedef, a variable and a struct alike, and rejects
                 // `_Alignas(2) int` -- so the check has to ask which one was
-                // written. `pending_alignas_kw` records that and was simply
+                // written. `pending.spec.alignas_kw` records that and was simply
                 // never consulted, which made every reduced `aligned` an
                 // error under a message naming a keyword the source did not
                 // contain.
-                if self.pending_alignas_kw.is_some() {
+                if self.pending.spec.alignas_kw.is_some() {
                     let natural = self.types.natural_align(typ).bytes() as u32;
                     if explicit < natural {
                         return Err(ParseError::new(

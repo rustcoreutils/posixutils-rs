@@ -95,36 +95,45 @@ change in implementation lines. Count tests, headers and documentation
 separately. A smaller diff that hides rules in generated code, removes
 coverage or creates another parallel representation fails this review.
 
-- [ ] **C1 — Invocation.** Separate ordered operand/output decisions from
+- [x] **C1 — Invocation.** Separate ordered operand/output decisions from
   host I/O. Give diagnostic and builtin state explicit invocation and file
   lifetimes. Test two invocations on the same thread with opposite switches,
   failed then valid files and repeated link operands.
-- [ ] **C2 — Front end.** Factor common token, pragma and parser setup
+- [x] **C2 — Front end.** Factor common token, pragma and parser setup
   across the compiler and sibling utilities. Keep consumer-specific
   recovery. Derive string and ID builtin recognition from one table.
   Group pending attributes by declaration and declarator lifetime. Test
   nested type names, comma declarations, shadowing and target queries.
-- [ ] **C3 — Function construction.** Replace reset lists with fresh
+- [x] **C3 — Function construction.** Replace reset lists with fresh
   per-function state. Split parameter setup, body and exits along their
   existing ownership boundaries. Reuse checked label facts if simpler.
   Verify adjacent functions and target clones, VLA bounds evaluated once,
   forward jumps, cleanup ordering, aggregate returns and exceptional exits.
-- [ ] **C4 — IR contracts.** Separate stop decisions from notifications.
+- [x] **C4 — IR contracts.** Separate stop decisions from notifications.
   Expose optimized SSA before mapping and verify it there. Preserve existing
   dump spellings or document migration. Clarify local-slot pruning versus
   SSA promotion. Test use/definition walkers, cached edges, asm, phis,
   address-taken blocks and unwind paths. Keep target matches exhaustive.
-- [ ] **C5 — Machine boundary.** Trace aggregate and variadic transport
+- [x] **C5 — Machine boundary.** Trace aggregate and variadic transport
   from classification through both emitters. Remove repeated decisions
   where the ABI already supplies the answer. Compare both directions of
   mixed-toolchain calls, including register exhaustion, hidden returns,
   frame alignment, TLS, PIC, atomics and live values across scratch uses.
 
-For C1–C5, close a proposed refactor
-without a rewrite if a review shows that the existing design is smaller
-and has equally clear ownership. Record that evidence. Require a net
-reduction for the simplification work as a whole, measured separately
-from conformance fixes.
+The five commits after `e353c82c` preserve all eight A3 assembly captures.
+The table counts physical lines including comments and blanks, using
+`git show --numstat` with rename detection. Tests include `test_compile.rs`,
+test files and inline test changes, including the old tag enumeration
+helper. Documentation includes this table. No headers changed.
+
+| Step | Decision and owner | Implementation | Tests | Headers | Docs |
+|---|---|---:|---:|---:|---:|
+| C1 | The driver decides object emission once and substitutes paths in the existing ordered link arguments. Invocation setup replaces switches. | −67 | +40 | 0 | −3 |
+| C2 | The keyword table answers both builtin queries. The parser snapshots attributes by lifetime. Four clients share token and parser setup. | −832 | −40 | 0 | −7 |
+| C3 | Fresh function state replaces manual reset lists. Keep the local label walk for independent lowering clients, as explained in the audit. | −52 | −14 | 0 | −2 |
+| C4 | The driver selects one stop point. The pipeline verifies optimized SSA before mapping and separates slot pruning from promotion. | +29 | +29 | 0 | −2 |
+| C5 | ABI return and argument classes drive hidden pointers, AArch64 placement and both variadic readers. | −219 | +45 | 0 | +25 |
+| Total | | −1,141 | +60 | 0 | +11 |
 
 ## D. Reach 80% weighted optimization coverage per architecture
 

@@ -752,7 +752,7 @@ impl Parser<'_> {
 
             // An `_Alignas` keyword is the declaration's that wrote it, and
             // the bit-field check below must not see the previous member's.
-            self.pending_alignas_kw = None;
+            self.pending.spec.alignas_kw = None;
 
             // Parse member declaration
             let specs_start = self.pos;
@@ -925,7 +925,9 @@ impl Parser<'_> {
                 let member_align = specifier_align.merge(self.take_member_align());
                 // C11 6.7.5p5: the `_Alignas` keyword may not weaken a
                 // member's alignment either; the `aligned` attribute may.
-                if let (Some(written), Some(_)) = (member_align.written, self.pending_alignas_kw) {
+                if let (Some(written), Some(_)) =
+                    (member_align.written, self.pending.spec.alignas_kw)
+                {
                     let natural = self.types.natural_align(typ);
                     if Align::of_bytes(u64::from(written)) < natural {
                         let spelled = self.idents.get_opt(name).unwrap_or("").to_string();
@@ -1023,8 +1025,8 @@ impl Parser<'_> {
     /// member's half of [`crate::types::TypeTable::member_alignment`].
     fn take_member_align(&mut self) -> MemberAlign {
         MemberAlign {
-            written: self.pending_alignas.take(),
-            packed: std::mem::take(&mut self.pending_packed),
+            written: self.pending.spec.alignas.take(),
+            packed: std::mem::take(&mut self.pending.spec.packed),
         }
     }
 

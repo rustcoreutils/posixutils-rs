@@ -204,7 +204,7 @@ impl Parser<'_> {
                 // calling-convention macro expands to -- belongs to this
                 // declaration.
                 let group_start = self.pos;
-                let outer_fn_type = std::mem::take(&mut self.pending_fn_type);
+                let outer_fn_type = std::mem::take(&mut self.pending.spec.fn_type);
                 self.skip_extensions();
                 group_attributed = self.pos != group_start;
                 // For int (*p)[3]: we're now at *p), base_type is int
@@ -212,7 +212,7 @@ impl Parser<'_> {
                 let inner = self.with_nesting_guard(group_pos, |p| {
                     p.parse_declarator_level(p.types.void_id, ctx, true)
                 });
-                group_fn_type = std::mem::replace(&mut self.pending_fn_type, outer_fn_type);
+                group_fn_type = std::mem::replace(&mut self.pending.spec.fn_type, outer_fn_type);
                 let inner = inner?;
                 self.expect_special(b')')?;
                 name_pos = inner.name_pos;
@@ -339,7 +339,7 @@ impl Parser<'_> {
             // itself. Over a placeholder -- a group inside a group -- that
             // type is the enclosing level's to supply, so they go up to it.
             if placeholder && result_type_id == base_type_id {
-                self.pending_fn_type.absorb(group_fn_type);
+                self.pending.spec.fn_type.absorb(group_fn_type);
             } else {
                 result_type_id = self.apply_fn_type_attrs(group_fn_type, result_type_id);
             }
@@ -670,9 +670,9 @@ impl Parser<'_> {
     /// Refuse `__attribute__((aligned(...)))` on a parameter declaration
     /// (`_Alignas` is already rejected via `reject_alignas_in`).
     pub(super) fn reject_parameter_alignment(&mut self, param_name: StringId, pos: Position) {
-        let had_align =
-            self.pending_alignas.take().is_some() | self.pending_declarator_align.take().is_some();
-        let _ = self.pending_alignas_kw.take();
+        let had_align = self.pending.spec.alignas.take().is_some()
+            | self.pending.declarator_align.take().is_some();
+        let _ = self.pending.spec.alignas_kw.take();
         if had_align {
             if param_name == StringId::EMPTY {
                 diag::error(

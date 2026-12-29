@@ -27,8 +27,8 @@ the keyword tag is not consulted while parsing.
 ### `__has_builtin`
 
 `eval_has_builtin` in `token/preprocess_macro.rs` handles both `#if` and
-ordinary expansion. It checks an interned ID against `kw::BUILTIN` or a
-string against `SUPPORTED_BUILTINS`, then asks `builtins::available_on` for
+ordinary expansion. Both string and ID lookup read the `BUILTIN` bit in
+`kw.rs`, then ask `builtins::available_on` for
 the target. `available_on` withholds the `f128` constants on macOS, which has
 no `_Float128`, the `f64x` ones on Apple's aarch64, which has no `_Float64x`, and the `__builtin_ms_va_*` names off x86-64, where gcc has
 none of them.
@@ -709,10 +709,8 @@ Every kind starts the same way.
    `define_keywords!` in `kw.rs` (position does not matter; ids are looked
    up by spelling). A bare spelling the parser must match by id gets its own
    entry tagged `0`, so `__has_builtin` does not answer for it.
-2. **`__has_builtin`.** Add the spelling to `SUPPORTED_BUILTINS` in
-   `builtins.rs`. `test_supported_builtins_match_kw_tags` and
-   `test_kw_builtin_tags_are_all_registered` fail until the two lists agree.
-   A target-dependent builtin also needs a case in `available_on`.
+2. **`__has_builtin`.** Add any target restriction to `available_on` and
+   test both the query and a real use. String and ID lookup share the tag.
 3. **Parse.** Add an arm to the family function that fits
    (`parse_float_builtin`, `parse_misc_builtin`, `parse_atomic_builtin`, ...
    in `parse/builtin_expr.rs`; `parse_generic_builtin` in

@@ -22,11 +22,11 @@ use crate::ir::inline;
 use crate::ir::instcombine;
 use crate::ir::libcall_fold;
 use crate::ir::loadfwd;
-use crate::ir::mem2reg::mem2reg;
 use crate::ir::memexpand;
 use crate::ir::memloc;
 use crate::ir::objsize::{self, ObjectSizes, Scope, Settle};
 use crate::ir::post_opt_checks;
+use crate::ir::prune_locals::prune_locals;
 use crate::ir::sccp;
 use crate::ir::ssa;
 use crate::ir::vrp;
@@ -486,7 +486,7 @@ fn optimize_functions(
             report.unconverged.push(c);
         }
         // A local whose every access was forwarded or deleted needs no slot.
-        mem2reg(func);
+        prune_locals(func);
     }
     report
 }

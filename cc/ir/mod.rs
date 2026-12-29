@@ -42,13 +42,13 @@ mod linearize_vector;
 pub mod loadfwd;
 pub mod lower;
 pub mod mach_o_dtors;
-pub mod mem2reg;
 pub mod memexpand;
 pub mod memloc;
 pub mod objsize;
 pub(crate) mod padding;
 pub mod post_opt_checks;
 pub mod propagate;
+pub mod prune_locals;
 pub mod range;
 pub mod sccp;
 pub mod ssa;
@@ -2970,7 +2970,7 @@ impl Instruction {
 
     /// Check if this call/return uses a hidden sret pointer for the return value.
     pub fn returns_via_sret(&self) -> bool {
-        matches!(self.ret_class(), Some(ArgClass::Indirect { .. }))
+        self.ret_class().is_some_and(ArgClass::is_indirect)
     }
 
     /// True when this `Ret` hands its value back in st(0).
@@ -3566,7 +3566,7 @@ pub struct Function {
     pub stack_protector: Option<crate::target::StackProtector>,
     /// The type of every automatic object the source declares, unused ones
     /// included: what an unoptimized frame holds, which gcc's stack
-    /// protector examines (`arch::stack_protect`), though `mem2reg` drops
+    /// protector examines (`arch::stack_protect`), though `prune_locals` drops
     /// the locals nothing names.
     pub declared_locals: Vec<TypeId>,
     /// `indirect_branch(...)` and `function_return(...)`: this function's

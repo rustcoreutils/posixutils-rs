@@ -33,36 +33,23 @@ pub struct ResolvedTarget {
     pub warnings: Vec<String>,
 }
 
-/// Apply the thread-local diagnostic and builtin switches implied by `args`.
+/// Apply the thread-local diagnostic switches implied by `args`.
 ///
 /// Shared between `main.rs` and `test_compile.rs` so both toggle the exact
 /// same switches in the exact same order.
 pub fn apply_thread_switches(args: &Args) {
-    if args.no_warnings {
-        diag::suppress_warnings();
-    }
-    if args.fpermissive {
-        diag::set_permissive();
-    }
-    if args.fno_diagnostics_show_option {
-        diag::set_show_option(false);
-    }
-    if args.fno_builtin {
-        builtins::set_no_builtin();
-    }
-    if args.fgnu89_inline {
-        builtins::set_gnu89_inline(true);
-    }
-    if !args.fno_builtin_funcs.is_empty() {
-        builtins::set_no_builtin_funcs(args.fno_builtin_funcs.iter().cloned().collect());
-    }
     let warning_options: Vec<&str> = args
         .strict
         .then_some("pedantic")
         .into_iter()
         .chain(args.warnings.iter().map(String::as_str))
         .collect();
-    diag::set_warning_options(&warning_options);
+    diag::begin_invocation(
+        args.no_warnings,
+        args.fpermissive,
+        !args.fno_diagnostics_show_option,
+        &warning_options,
+    );
 }
 
 /// Whether the output is a shared object (`-G` or `-shared`/`--shared`).
@@ -404,10 +391,12 @@ pub fn resolve_target(args: &Args) -> Result<ResolvedTarget, Vec<String>> {
 
     let code = f_options::CodeOptions::from_names(&args.fopts, &target)?;
     target.short_wchar = code.short_wchar;
-    if code.freestanding {
-        builtins::set_no_builtin();
-        builtins::set_freestanding();
-    }
+    builtins::configure(
+        code.freestanding,
+        args.fno_builtin,
+        &args.fno_builtin_funcs,
+        args.fgnu89_inline,
+    );
     if let Some(signedness) = args.plain_char {
         target.plain_char = signedness;
     }

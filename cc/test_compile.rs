@@ -54,8 +54,6 @@ impl Observer for Recorder {
 
 /// The body of [`compile`], on the compile thread.
 fn compile_here(name: &str, src: &str, flags: &[&str]) -> Compiled {
-    diag::reset_counts();
-    diag::clear_streams();
     diag::capture_diagnostics();
 
     let source_name = format!("{name}.c");
@@ -319,4 +317,32 @@ mod tests {
         let c = compile("driver_parity", src, &["-pthread", "-fstack-protector"]);
         assert!(c.success, "{}", c.stderr);
     }
+}
+
+#[test]
+fn invocation_isolation() {
+    use crate::builtins;
+    assert!(
+        !compile_here(
+            "bad",
+            "int x = ;",
+            &[
+                "-w",
+                "-ffreestanding",
+                "-fgnu89-inline",
+                "-fpermissive",
+                "-fno-builtin-abs"
+            ]
+        )
+        .success
+    );
+    assert!(diag::permissive() && builtins::freestanding() && builtins::gnu89_inline());
+    let good = compile_here("good", "#warning visible\nint x;", &[]);
+    assert!(
+        good.success && good.stderr.contains("visible"),
+        "{}",
+        good.stderr
+    );
+    assert!(!diag::permissive() && !builtins::freestanding() && !builtins::gnu89_inline());
+    assert!(!builtins::bare_builtin_disabled("abs"));
 }

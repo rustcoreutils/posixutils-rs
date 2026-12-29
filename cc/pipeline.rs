@@ -64,6 +64,56 @@ pub fn source_tokens(
     (tokenizer.tokenize(), stream_id)
 }
 
+// Pull layout pragmas out only after includes have been spliced, when
+// their token indices are final.
+fn parser_for<'a>(
+    tokens: &'a mut Vec<Token>,
+    strings: &'a StringTable,
+    symbols: &'a mut SymbolTable,
+    types: &'a mut TypeTable,
+) -> Parser<'a> {
+    let pragmas = token::preprocess::extract_pragma_directives(tokens);
+    Parser::new(tokens, strings, symbols, types, pragmas)
+}
+
+/// A bound unit for cflow, ctags and cxref. Each tool handles parse
+/// errors alongside the information it collected from raw input.
+pub struct ParsedSource {
+    pub ast: TranslationUnit,
+    pub strings: StringTable,
+    pub symbols: SymbolTable,
+    pub types: TypeTable,
+}
+
+pub fn parse_source(
+    buffer: &[u8],
+    path: &str,
+    display: &str,
+    cfg: &token::PreprocessConfig,
+) -> parse::parser::ParseResult<ParsedSource> {
+    let mut strings = StringTable::new();
+    let (tokens, _) = source_tokens(
+        buffer,
+        display,
+        cfg.trigraphs,
+        cfg.preprocessed,
+        cfg.comments,
+        &mut strings,
+    );
+    let target = Target::host();
+    let (mut tokens, _) = token::preprocess_collecting(tokens, &target, &mut strings, path, cfg);
+    let mut symbols = SymbolTable::new();
+    let mut types = TypeTable::new(&target);
+    let ast =
+        parser_for(&mut tokens, &strings, &mut symbols, &mut types).parse_translation_unit()?;
+    Ok(ParsedSource {
+        ast,
+        strings,
+        symbols,
+        types,
+    })
+}
+
 /// How the parsed translation unit becomes assembly.
 pub struct CodegenOptions<'a> {
     pub optimization: opt::Optimization,
@@ -113,43 +163,48 @@ pub struct CodegenOptions<'a> {
     pub code: crate::f_options::CodeOptions,
 }
 
-/// The pipeline's points of interest to the driver: its dumps, `--stats`, and
-/// the places a dump option stops compilation early.
+/// The last work requested by a client, independent of its notifications.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum StopAfter {
+    Parse,
+    Linearize,
+    OptimizedSsa,
+    Mapping,
+    Lower,
+    Assembly,
+}
+
 pub trait Observer {
-    /// The translation unit parsed without error. `Ok(false)` stops here
-    /// without failing; `Err` fails.
+    fn stop_after(&self) -> StopAfter {
+        StopAfter::Assembly
+    }
+
     fn parsed(
         &mut self,
         _ast: &TranslationUnit,
         _strings: &StringTable,
         _types: &TypeTable,
         _symbols: &SymbolTable,
-    ) -> io::Result<bool> {
-        Ok(true)
+    ) -> io::Result<()> {
+        Ok(())
     }
 
-    /// The module was just linearized without error. `false` stops here
-    /// without failing (e.g. `-fsyntax-only`).
     fn linearized(
         &mut self,
         _module: &ir::Module,
         _strings: &StringTable,
         _types: &TypeTable,
         _symbols: &SymbolTable,
-    ) -> bool {
-        true
+    ) {
     }
 
-    /// The module reached the named stage. `report` is the optimizer's, at
-    /// `post-opt` only. Returns whether to go on.
     fn stage(
         &mut self,
         _stage: &str,
         _module: &ir::Module,
         _types: &TypeTable,
         _report: Option<&opt::OptReport>,
-    ) -> bool {
-        true
+    ) {
     }
 
     /// The assembly was generated without error; `stack_usage` is the
@@ -185,23 +240,9 @@ pub fn compile_tokens(
     let mut symbols = SymbolTable::new();
     let mut types = TypeTable::new(target);
 
-    // Pull the pragma markers out of the stream and note where they stood.
-    // Done here, on the finished token vector, because that is the first
-    // point at which the order is the translation unit's own -- an include is
-    // preprocessed separately and spliced in, so nothing recorded earlier
-    // survives with a usable index.
     let weak_names = token::preprocess::pragma_weak_names(&preprocessed);
-    let layout_pragmas = token::preprocess::extract_pragma_directives(&mut preprocessed);
     token::lexer::report_unterminated_literals(&preprocessed);
-
-    // Parse (this also binds symbols to the symbol table)
-    let mut parser = Parser::new(
-        &preprocessed,
-        strings,
-        &mut symbols,
-        &mut types,
-        layout_pragmas,
-    );
+    let mut parser = parser_for(&mut preprocessed, strings, &mut symbols, &mut types);
     parser.set_library_call_policy(parse::LibraryCallPolicy {
         optimizing: opts.optimization.optimizes(),
         math_errno: opts.math_errno,
@@ -226,7 +267,9 @@ pub fn compile_tokens(
         return Err(failed("compilation failed"));
     }
 
-    if !observer.parsed(&ast, strings, &types, &symbols)? {
+    let stop = observer.stop_after();
+    observer.parsed(&ast, strings, &types, &symbols)?;
+    if stop == StopAfter::Parse {
         return Ok(None);
     }
 
@@ -257,7 +300,8 @@ pub fn compile_tokens(
         return Err(failed("compilation failed"));
     }
 
-    if !observer.linearized(&module, strings, &types, &symbols) {
+    observer.linearized(&module, strings, &types, &symbols);
+    if stop == StopAfter::Linearize {
         return Ok(None);
     }
 
@@ -305,6 +349,12 @@ pub fn compile_tokens(
     // folding, instcombine, SCCP, and VRP can simplify them.
     let report = opt::optimize_module(&mut module, &types, opts.optimization, target);
 
+    ir::validate::verify(&module, ir::validate::Stage::Ssa, "optimization");
+    observer.stage("optimized-ssa", &module, &types, Some(&report));
+    if stop == StopAfter::OptimizedSsa {
+        return Ok(None);
+    }
+
     // Unified target legalization pass: lowers `__int128`, libm fallbacks,
     // IEEE binary128, and software `_Float16` to a fixpoint, then verifies
     // that no illegal opcode/width survives into instruction selection.
@@ -327,14 +377,16 @@ pub fn compile_tokens(
         }
     }
 
-    if !observer.stage("post-opt", &module, &types, Some(&report)) {
+    observer.stage("post-opt", &module, &types, Some(&report));
+    if stop == StopAfter::Mapping {
         return Ok(None);
     }
 
     // Lower IR (phi elimination, etc.)
     ir::lower::lower_module(&mut module);
 
-    if !observer.stage("post-lower", &module, &types, None) {
+    observer.stage("post-lower", &module, &types, None);
+    if stop == StopAfter::Lower {
         return Ok(None);
     }
 

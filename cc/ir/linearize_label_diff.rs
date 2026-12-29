@@ -151,7 +151,7 @@ impl Linearizer<'_> {
         };
         // The table names the function's blocks, so the function can no
         // longer be copied: see `Function::saves_label_in_static`.
-        if let Some(func) = &mut self.current_func {
+        if let Some(func) = &mut self.state.current_func {
             func.saves_label_in_static = true;
         }
         Some(Initializer::LabelDiff {

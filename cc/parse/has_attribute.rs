@@ -44,7 +44,7 @@ impl Parser<'_> {
     /// Record the attributes written on the declaration just bound to
     /// `on`, taking them from the pending slot.
     pub(super) fn record_written_attrs(&mut self, on: WrittenOn) {
-        let written = std::mem::take(&mut self.pending_written_attrs);
+        let written = std::mem::take(&mut self.pending.spec.written_attrs);
         if !written.is_empty() {
             self.written_attrs.entry(on).or_default().extend(written);
         }

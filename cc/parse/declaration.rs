@@ -1499,7 +1499,7 @@ impl<'a> Parser<'a> {
         // declarator, as gcc reads it. Held for the declarator, it reached
         // the first one only, and a function's own type rather than its
         // return type.
-        let (ty, id) = if self.pending_vector_size.is_some() {
+        let (ty, id) = if self.pending.spec.vector_size.is_some() {
             let outer = ty.modifiers & Type::QUALIFIERS;
             let mut elem = ty;
             elem.modifiers.remove(outer);
@@ -1793,13 +1793,13 @@ impl Parser<'_> {
             return Ok(());
         }
         // Several may appear; the strictest wins (C11 6.7.5).
-        self.pending_alignas = Some(match self.pending_alignas {
+        self.pending.spec.alignas = Some(match self.pending.spec.alignas {
             Some(existing) => existing.max(align),
             None => align,
         });
         // Record the spelling: 6.7.5p5 constrains the keyword, not the
         // `aligned` attribute that shares the slot.
-        self.pending_alignas_kw.get_or_insert(alignas_pos);
+        self.pending.spec.alignas_kw.get_or_insert(alignas_pos);
         Ok(())
     }
 
@@ -2069,7 +2069,7 @@ impl Parser<'_> {
         file_scope: bool,
     ) {
         let m = base_type.modifiers;
-        let alignas = self.pending_alignas_kw.is_some();
+        let alignas = self.pending.spec.alignas_kw.is_some();
         // gcc's `warned`: given a diagnostic the useless-specifier warnings
         // below defer to.
         let mut warned = match written.tag {

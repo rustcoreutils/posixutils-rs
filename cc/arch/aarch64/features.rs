@@ -77,7 +77,7 @@ impl VaAggKind {
         pos: crate::diag::Position,
         typ: crate::types::TypeId,
         types: &TypeTable,
-        target: &crate::target::Target,
+        class: crate::abi::ArgClass,
     ) -> Self {
         // A complex value is the two-member composite the classification
         // says it is -- an HFA of its base, or for `_Complex int` a composite
@@ -92,8 +92,7 @@ impl VaAggKind {
             pos,
             "a variadic argument",
         );
-        let abi = crate::abi::get_abi_for_conv(crate::abi::CallingConv::C, target);
-        match abi.classify_param(typ, types) {
+        match class {
             crate::abi::ArgClass::Hfa { base, count } => VaAggKind::Hfa(HfaElem::of(base), count),
             crate::abi::ArgClass::Indirect { .. } => VaAggKind::Indirect { bytes },
             crate::abi::ArgClass::Stacked { .. } => VaAggKind::Stacked { bytes },
@@ -238,13 +237,9 @@ impl Aarch64CodeGen {
         let arg_type = insn.typ.unwrap_or(types.int_id);
         let pos = insn.pos.unwrap_or_default();
 
-        // A zero-sized argument was never passed, so there is nothing to read
-        // and no slot to step over. Asking the same predicate the call site
-        // asks is what keeps the two in step: without this, `VaAggKind::of`'s
-        // `bytes.max(1)` below turned it into `Gp { qwords: 1 }` and it
-        // consumed a whole general slot, putting every later `va_arg` in the
-        // list eight bytes out.
-        if self.arg_is_ignored(Some(arg_type), types) {
+        // Ignore empty arguments before computing the minimum slot width.
+        let class = crate::abi::get_abi(&self.base.target).classify_param(arg_type, types);
+        if matches!(class, crate::abi::ArgClass::Ignore) {
             return;
         }
 
@@ -252,7 +247,7 @@ impl Aarch64CodeGen {
         // An HFA arrives in the SIMD registers, so it is read out of *their*
         // save area, one element per 16-byte slot, matching the caller's
         // AAPCS64 §5.4.2 layout.
-        let agg = VaAggKind::of(pos, arg_type, types, &self.base.target);
+        let agg = VaAggKind::of(pos, arg_type, types, class);
         // An argument passed by reference is read through the pointer its
         // slot holds and never as a value -- it can be larger than any value
         // is wide -- so the width is the pointer's.

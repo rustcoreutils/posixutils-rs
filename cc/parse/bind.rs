@@ -551,9 +551,9 @@ impl Parser<'_> {
             if let Some(ParamList::Prototype { params, .. }) = params.as_ref().filter(|_| is_fn) {
                 self.record_param_positions(name, params);
             }
-            let mut visibility = self.pending_symbol_attrs.visibility.take();
+            let mut visibility = self.pending.spec.symbol_attrs.visibility.take();
             self.settle_visibility(name, linkage, is_fn, &mut visibility);
-            self.pending_symbol_attrs.visibility = visibility;
+            self.pending.spec.symbol_attrs.visibility = visibility;
             let sym = self
                 .declared_symbol(name, typ, align)
                 .with_variably_modified_array(!vla.is_empty())
@@ -617,7 +617,7 @@ impl Parser<'_> {
             // not hand its label to the next declarator of the list. gcc
             // warns of it on an automatic variable.
             DeclScope::Block { .. } => {
-                let label = self.pending_asm_label.take();
+                let label = self.pending.asm_label.take();
                 if label.is_some() && !specs.storage_class.contains(StorageClass::STATIC) {
                     diag::warning_args(
                         pos,
@@ -629,7 +629,7 @@ impl Parser<'_> {
         }
 
         let Some(symbol) = symbol else {
-            self.pending_written_attrs.clear();
+            self.pending.spec.written_attrs.clear();
             return Ok(Bound::Nothing);
         };
         let written_on = self.written_on(symbol);
@@ -649,7 +649,7 @@ impl Parser<'_> {
         // declarator does not inherit it; a function takes the effect every
         // declaration of its name has promised.
         let pending_effect = self.take_pending_fn_effect();
-        let mut symbol_attrs = std::mem::take(&mut self.pending_symbol_attrs);
+        let mut symbol_attrs = std::mem::take(&mut self.pending.spec.symbol_attrs);
         if is_fn {
             let ident = self.idents.get_opt(name).unwrap_or("");
             symbol_attrs.call_diagnostics.name_function(ident);
@@ -819,7 +819,7 @@ impl Parser<'_> {
                     &[spelled],
                 );
             }
-            if storage.contains(StorageClass::REGISTER) && self.pending_asm_label.is_none() {
+            if storage.contains(StorageClass::REGISTER) && self.pending.asm_label.is_none() {
                 diag::error_args(pos, "register name not specified for '{0}'", &[spelled]);
             }
         } else if storage.contains(StorageClass::THREAD_LOCAL)

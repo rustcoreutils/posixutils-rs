@@ -797,6 +797,35 @@ fn memopt_a_deep_call_chain_still_reaches_its_callee() {
     assert_eq!(at_o2_no_inline("memopt_deep_chain_ni", &code), 0);
 }
 
+#[test]
+fn optimized_ssa_precedes_target_mapping() {
+    let dir = plib::tmp::Builder::new()
+        .prefix("ssa_dump")
+        .tempdir()
+        .unwrap();
+    let path = dir.path().join("div.c");
+    std::fs::write(
+        &path,
+        "__int128 f(__int128 x, __int128 y) { return x / y; }",
+    )
+    .unwrap();
+    for target in [X86_64_LINUX, AARCH64_LINUX] {
+        let dump = |stage| {
+            let r = run_c17(&["--target", target, "-O2", stage, &path.to_string_lossy()]);
+            assert!(r.success, "{}", r.stderr);
+            r.stdout
+        };
+        let ssa = dump("--dump-ir=optimized-ssa");
+        assert!(
+            ssa.contains("divs.128") && !ssa.contains("__divti3"),
+            "{ssa}"
+        );
+        let mapped = dump("--dump-ir=post-opt");
+        assert!(mapped.contains("__divti3"), "{mapped}");
+        assert_eq!(mapped, dump("--dump-ir"));
+    }
+}
+
 /// The optimized IR of `src` for `target`, as `--dump-ir post-opt` prints it.
 fn post_opt_ir(prefix: &str, src: &str, target: &str) -> String {
     let dir = plib::tmp::Builder::new()

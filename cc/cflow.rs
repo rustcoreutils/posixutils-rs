@@ -15,15 +15,13 @@
 use clap::Parser;
 use gettextrs::gettext;
 use posixutils_cc::parse::ast::{ExprKind, ExternalDecl, Stmt};
-use posixutils_cc::parse::Parser as CParser;
+use posixutils_cc::pipeline::{parse_source, ParsedSource};
 use posixutils_cc::ppargs;
 use posixutils_cc::strings::StringTable;
 use posixutils_cc::symbol::SymbolTable;
 use posixutils_cc::target::Target;
-use posixutils_cc::token::{
-    preprocess_asm_file, preprocess_collecting, PreprocessConfig, StreamTable, Tokenizer,
-};
-use posixutils_cc::types::{TypeKind, TypeTable};
+use posixutils_cc::token::{preprocess_asm_file, PreprocessConfig};
+use posixutils_cc::types::TypeKind;
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::{self, BufReader, Read};
@@ -623,7 +621,6 @@ fn analyze_object(path: &str, display: &str, graph: &mut CallGraph) {
 fn process_file(
     path: &str,
     display: &str,
-    streams: &mut StreamTable,
     graph: &mut CallGraph,
     defines: &[String],
     undefines: &[String],
@@ -634,16 +631,6 @@ fn process_file(
     let mut reader = BufReader::new(file);
     let mut buffer = Vec::new();
     reader.read_to_end(&mut buffer)?;
-
-    // Register the stream under the operand the user named, not `path`. For a
-    // `.l`/`.y` operand those differ: `path` is a generated temporary that is
-    // deleted when the run ends, so naming it in a diagnostic tells the reader
-    // nothing. Every diagnostic routed through `diag` — not just the parse
-    // error handled below — resolves its filename through this registration.
-    let stream_id = streams.add(display.to_string());
-
-    // Create string table for identifier interning
-    let mut strings = StringTable::new();
 
     // A .i operand is already the output of `c17 -E`; POSIX (via c17's OPERANDS
     // section) says "the processing already performed by c17 -E when the file
@@ -662,59 +649,23 @@ fn process_file(
         .map(|e| e == "i")
         .unwrap_or(false);
 
-    // Tokenize. Translation phase 2 has already run on a .i, like phase 1.
-    let buffer = posixutils_cc::token::strip_bom(&buffer);
-    let tokens = {
-        let mut tokenizer = Tokenizer::new(buffer, stream_id, &mut strings);
-        if already_preprocessed {
-            tokenizer = tokenizer.without_splicing();
-        }
-        tokenizer.tokenize()
-    };
-
-    let target = Target::host();
-    let (preprocessed, _) = preprocess_collecting(
-        tokens,
-        &target,
-        &mut strings,
+    let ParsedSource {
+        ast,
+        strings,
+        symbols,
+        types,
+    } = match parse_source(
+        &buffer,
         path,
+        display,
         &PreprocessConfig {
-            search: Default::default(),
             defines,
             undefines,
             include_paths,
-            no_std_inc: false,
-            no_builtin_inc: false,
-            trigraphs: false,
             preprocessed: already_preprocessed,
-            // Not a compiler: nothing here optimizes, so nothing claims to.
-            optimization: Default::default(),
-            position: Default::default(),
-            isa: Default::default(),
-            // Whatever else the driver grows, this tool wants none of it.
             ..Default::default()
         },
-    );
-
-    // Create symbol table and type table
-    let mut symbols = SymbolTable::new();
-    let mut types = TypeTable::new(&target);
-
-    // Parse
-    // Strip the pragma markers the preprocessor leaves in the stream. This
-    // tool computes no layout, but the markers are not C tokens and the
-    // parser must not meet them.
-    let mut preprocessed = preprocessed;
-    let pack_directives =
-        posixutils_cc::token::preprocess::extract_pragma_directives(&mut preprocessed);
-    let mut parser = CParser::new(
-        &preprocessed,
-        &strings,
-        &mut symbols,
-        &mut types,
-        pack_directives,
-    );
-    let ast = match parser.parse_translation_unit() {
+    ) {
         Ok(ast) => ast,
         Err(e) => {
             // Report against the operand the user named. For a .l/.y operand
@@ -726,7 +677,7 @@ fn process_file(
     };
 
     // Source text, used to resolve declarator lines (see `declarator_line`).
-    let text = String::from_utf8_lossy(buffer);
+    let text = String::from_utf8_lossy(posixutils_cc::token::strip_bom(&buffer));
     let lines: Vec<&str> = text.lines().collect();
 
     // Where an object is defined, as the linemarkers say rather than as the
@@ -946,7 +897,6 @@ fn main() -> ExitCode {
 
     // Build call graph
     let mut graph = CallGraph::new(include_data, include_underscore);
-    let mut streams = StreamTable::new();
 
     for file in &args.files {
         let ext = Path::new(file)
@@ -959,7 +909,6 @@ fn main() -> ExitCode {
                 if let Err(e) = process_file(
                     file,
                     file,
-                    &mut streams,
                     &mut graph,
                     &defines,
                     &undefines,
@@ -978,7 +927,6 @@ fn main() -> ExitCode {
                     if let Err(e) = process_file(
                         generated.path(),
                         file,
-                        &mut streams,
                         &mut graph,
                         &defines,
                         &undefines,

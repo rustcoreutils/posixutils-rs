@@ -26,9 +26,7 @@ mod win64;
 
 pub use aapcs64::Aapcs64Abi;
 pub use layout::{ArgLoc, ArgReg, CallLayout, RegPiece, RetLoc};
-pub use sysv_amd64::{
-    param_is_ignored, param_is_memory_class, sse_struct_regs, struct_param_classes, SysVAmd64Abi,
-};
+pub use sysv_amd64::{param_is_memory_class, sse_struct_regs, struct_param_classes, SysVAmd64Abi};
 pub use win64::{Win64Abi, WIN64_POSITION_BYTES, WIN64_REG_POSITIONS, WIN64_SHADOW_BYTES};
 
 use crate::target::{Arch, Target};
@@ -241,6 +239,12 @@ pub enum ArgClass {
 }
 
 impl ArgClass {
+    /// For returns this means a hidden pointer. Size alone misses both
+    /// large register returns (HFA, complex x87) and small memory returns.
+    pub fn is_indirect(&self) -> bool {
+        matches!(self, Self::Indirect { .. })
+    }
+
     /// Whether an aggregate of this class travels in registers that the
     /// backend fills from, or spills to, the aggregate's memory: any all-SSE
     /// classification (two eightbytes, or one of sixteen), an HFA, or two

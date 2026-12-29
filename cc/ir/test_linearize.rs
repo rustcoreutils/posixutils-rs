@@ -1482,7 +1482,7 @@ pub(super) fn insns_of<'m>(module: &'m Module, name: &str) -> Vec<&'m Instructio
 /// it with a constant. The inliner did that with `pseudos.retain` and never
 /// rebuilt `pseudo_idx`, so every caller pseudo after the removed placeholder
 /// was looked up at its neighbour's position -- `get_pseudo` answered a
-/// different pseudo's kind until `mem2reg` happened to rebuild the index.
+/// different pseudo's kind until `prune_locals` happened to rebuild the index.
 #[test]
 fn test_inlining_va_arg_pack_len_keeps_the_pseudo_index() {
     let src = "extern inline __attribute__((always_inline, gnu_inline))\n\

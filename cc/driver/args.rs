@@ -158,10 +158,10 @@ pub struct Args {
     pub syntax_only: bool,
 
     /// Dump IR at a named stage (for debugging)
-    /// Stages: post-linearize, post-mapping, post-opt, post-lower, all
+    /// Stages: post-linearize, post-tls, optimized-ssa, post-mapping, post-opt, post-lower, all
     /// Bare --dump-ir = post-opt (backward compat)
     #[arg(long = "dump-ir", value_name = "stage", default_missing_value = "post-opt",
-          num_args = 0..=1, help = gettext("Dump IR at stage (post-linearize, post-mapping, post-opt, post-lower, all)"))]
+          num_args = 0..=1, help = gettext("Dump IR at stage (post-linearize, post-tls, optimized-ssa, post-mapping, post-opt, post-lower, all)"))]
     pub dump_ir: Option<String>,
 
     /// Filter IR dumps to a specific function name
@@ -419,7 +419,7 @@ pub struct Args {
     /// Accept implicit `int` and implicit function declarations as warnings.
     ///
     /// Both were removed by C99 and are errors here by default. This does not
-    /// select a dialect -- see `diag::set_permissive`.
+    /// select a dialect -- see `diag::permissive`.
     #[arg(long = "fpermissive", help = gettext("Accept pre-C99 implicit int and implicit function declarations"))]
     pub fpermissive: bool,
 
@@ -652,6 +652,7 @@ impl Args {
 /// Valid stage names for --dump-ir.
 pub const DUMP_IR_STAGES: &[&str] = &[
     "post-linearize",
+    "optimized-ssa",
     "post-mapping",
     "post-tls",
     "post-opt",

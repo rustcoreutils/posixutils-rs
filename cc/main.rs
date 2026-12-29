@@ -737,13 +737,16 @@ fn process_file(
     // here; phase 4 is narrowed to GCC's allowlist inside the preprocessor.
     let dot_i = args.lang_of(path) == Lang::Preprocessed;
 
-    // Create shared string table for identifier interning
-    let mut strings = StringTable::new();
+    let mut strings = StringTable::for_c(args.strict);
+    let config = PreprocessConfig {
+        preprocessed: dot_i,
+        ..preprocess_config(args, target)
+    };
 
     let (tokens, _) = pipeline::source_tokens(
         &buffer,
         display_path,
-        args.trigraphs,
+        config.trigraphs,
         dot_i,
         args.comments(),
         &mut strings,
@@ -782,16 +785,8 @@ fn process_file(
     let prefix_maps = args.prefix_maps();
 
     // Preprocess (may add new identifiers from included files)
-    let (preprocessed, outcome) = preprocess_collecting(
-        tokens,
-        target,
-        &mut strings,
-        path,
-        &PreprocessConfig {
-            preprocessed: dot_i,
-            ..preprocess_config(args, target)
-        },
-    );
+    let (preprocessed, outcome) =
+        preprocess_collecting(tokens, target, &mut strings, path, &config);
 
     // The dependency rule is a property of preprocessing, so it is written
     // here whichever form asked for it -- before `-E` decides what to print,

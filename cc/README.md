@@ -9,9 +9,12 @@ code. Peak speed is secondary.
 **Status** — Native code generation works on x86-64 and AArch64. There
 are known conformance gaps. See the [architecture audit](audit.md) for
 reproducers and the [finish plan](TODO.md) for acceptance criteria.
-This guide describes the current implementation. The planned `--strict`
-invocation still needs implementation. The default will retain its
-compatibility behavior.
+Use `c17 --strict` for C17 translation and namespace rules and pedantic
+diagnostics. This mode is under development. It enables all nine trigraphs
+before splicing, defines `__STRICT_ANSI__`, protects ordinary names such
+as `linux`, `unix`, `typeof` and `asm`, and requires declarations for bare
+library calls. Pass it to both steps when compiling via `-E` and `.i`.
+Plain `c17` retains its compatibility defaults.
 
 ## Build and inspect
 
@@ -51,7 +54,7 @@ sizes. [IR stages and dump semantics](ir/README.md#pipeline).
 - One C17 language with GNU extensions. `-std=` accepts C99, C11 and C17
   spellings without changing the language. C90 requests warn by default.
   Later revisions are rejected. `-pedantic` is incomplete. Trigraph
-  replacement requires `--trigraphs`. Some predefined names can collide
+  replacement requires `--trigraphs` or `--strict`. Some predefined names can collide
   with user identifiers.
 - Linux and macOS are the primary environments. `target.rs` also models
   FreeBSD. Parsing a triple, emitting assembly, and passing native runtime

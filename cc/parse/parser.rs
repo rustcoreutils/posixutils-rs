@@ -750,12 +750,11 @@ impl<'a> Parser<'a> {
         }
         let keyword = self.tokens.get(i.checked_sub(1)?)?;
         match &keyword.value {
-            TokenValue::Ident(id) => self.idents.get_opt(*id).filter(|k| {
-                matches!(
-                    *k,
-                    "__attribute__" | "__attribute" | "asm" | "__asm" | "__asm__"
-                )
-            }),
+            TokenValue::Ident(id)
+                if crate::kw::has_tag(*id, crate::kw::ATTR_KW | crate::kw::ASM_KW) =>
+            {
+                self.idents.get_opt(*id)
+            }
             _ => None,
         }
     }

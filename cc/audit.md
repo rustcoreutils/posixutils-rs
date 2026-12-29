@@ -13,8 +13,8 @@ pragma can vanish before folding. A library name can vanish before linking.
 Fix those contracts before buying more optimization machinery.
 
 The [finish plan](TODO.md) records subsequent decisions. F2 and F3
-describe gaps to close in the planned `--strict` invocation. The default
-will retain these compatibility choices. See F1 and F6 for follow-up results.
+describe gaps in the original invocation. The default retains these
+compatibility choices. See F1 and F6 for follow-up results.
 
 ## Findings at a glance
 
@@ -96,6 +96,11 @@ For each snippet use `c17 -fsyntax-only -` on stdin, with a final newline.
 |---|---|---|
 | `??=define N 1` followed by `int n=N;` on the next line | Rejected. `--trigraphs` succeeds. | 5.1.1.2 and 5.2.1.1. `pipeline::source_tokens` and the include path gate phase 1. Preserve the `.i` bypass. |
 | `int linux, unix;` | Rejected on Linux. `-dM -E -` shows both defined as 1. | 6.10.8 and 7.1.3. `os/linux.rs` and `os/mod.rs` introduce ordinary names. `tests/lex_pp/std_dialect.rs` currently protects this behavior. |
+
+**Follow-up.** `--strict` now passes both F2 reproducers. One configuration
+selects phase 1 for source and includes. The driver tests direct and split
+translation, the macro dump on all three release targets and ordinary names
+created by token pasting.
 
 ### F3. Extensions mask required diagnostics
 

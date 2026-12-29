@@ -4,7 +4,7 @@ Use this index to choose tests, locate the code responsible for a rule
 and see what still needs evidence. It covers the six areas in the
 [finish plan](TODO.md#a-establish-trustworthy-checks). The release gate
 remains open. In particular, plain `c17` has known deviations and
-`--strict` is pending. A passing compatibility test can preserve a
+`--strict` is under development. A passing compatibility test can preserve a
 deviation intentionally.
 
 Use [POSIX.1-2024 c17](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/c17.html)
@@ -86,7 +86,9 @@ target contract fixes the answer.
 
 | C17 | Owner | Target | Test ID | Expected observation | Open checks |
 |---|---|---|---|---|---|
-| 4, 5.1.1.2, 5.2.1 | `pipeline.rs`, `token/` | H | `lex_pp::literals::c17_trigraphs_work_when_enabled` | Explicit trigraph mode translates all nine forms. | F2. All nine, includes and phase ordering under strict mode |
+| 5.1.1.2, 6.4 | `driver/`, `strings.rs` | H | `driver::driver_core::strict_translation_and_names` | Strict translation handles all nine trigraphs, includes, splicing and .i input. | Wider spelling and source character coverage |
+| 6.10.8, 7.1.3 | `token/` | T | `lex_pp::std_dialect::strict_predefined_namespace` | Check every predefined name and explicit -D overrides. | Header macros after inclusion |
+| 4, 5.1.1.2, 5.2.1 | `pipeline.rs`, `token/` | H | `lex_pp::literals::c17_trigraphs_work_when_enabled` | Explicit trigraph mode translates all nine forms. | Splicing in directives and comments |
 | 5.1.1.2, 6.4.2 | `token/lexer.rs` | H | `lex_pp::identifiers::c99_extended_identifier_across_a_line_splice` | Spliced identifier retains its identity. | Other source encodings and file boundaries |
 | 5.1.2.2, 7.22, 7.24 | `main.rs`, target startup and libc | Q | `driver::conformance::hosted_execution` | Check argument sentinel, indirect sort and callback, overlapping move and implicit success on falling off main. | Explicit argument contents, exit handlers and streams |
 | 5.2.4.1 | `token/`, `parse/`, `ir/` | H | `lex_pp::translation_limits::c99_translation_limits_mega` | One C17 program combines 15 includes, 4,095 macros and external names, 127 arguments, 1,023 members, enumerators and cases, and the other minimum sizes and depths. | Repeat on each native stack and SDK |
@@ -217,11 +219,11 @@ diagnostic obligation.
 
 | C17 | Owner | Target | Test ID | Default observation | Open checks |
 |---|---|---|---|---|---|
-| 4, 5.1.1.2 | `pipeline.rs` | H | `lex_pp::literals::c17_trigraphs_are_off_by_default` | Leave trigraphs off. | F2. Enable in the conforming invocation |
-| 6.10.8, 7.1.3 | `os/`, preprocessor | H | `lex_pp::std_dialect::c17_always_predefines_the_unreserved_os_macros` | Linux defines linux and unix. Darwin defines neither. | F2. Check the entire namespace per target |
+| 4, 5.1.1.2 | `pipeline.rs` | H | `lex_pp::literals::c17_trigraphs_are_off_by_default` | Leave trigraphs off. | Keep --strict separate |
+| 6.10.8, 7.1.3 | `os/`, preprocessor | H | `lex_pp::std_dialect::c17_always_predefines_the_unreserved_os_macros` | Linux defines linux and unix. Darwin defines neither. | Recheck new OS targets |
 | 6.5.1 | `parse/expression.rs` | H | `exprs_ops::stmt_expr::misc_stmt_expr_mega` | GNU statement expressions execute. | F3. Require a diagnostic for the extension in strict mode |
 | 6.7.4, 6.9 | `parse/`, `ir/` | H | `driver::driver_core::driver_fgnu89_inline_flips_which_inline_emits_a_body` | Explicit GNU inline mode changes definition emission. | Verify interaction with strict mode |
-| 4, 6.10.8 | `driver/` | H | `lex_pp::std_dialect::c17_version_macro_is_c17_whatever_std_says` | Accepted standard spellings retain the C17 version. | Separate invocation tests when strict mode exists |
+| 4, 6.10.8 | `driver/` | H | `lex_pp::std_dialect::c17_version_macro_is_c17_whatever_std_says` | Accepted standard spellings retain the C17 version. | Recheck new standard spellings |
 
 Use [the finish plan](TODO.md#b-close-the-observed-semantic-gaps) for
 remediation. Before closing a row, replace its open checks with named

@@ -60,6 +60,8 @@ const DEFAULT_STRING_TABLE_CAPACITY: usize = 65536;
 /// - Label names
 /// - etc.
 pub struct StringTable {
+    /// Whether ordinary C17 identifiers are protected from extension keywords.
+    pub(crate) strict: bool,
     /// Lookup map for deduplication: string content -> StringId
     map: HashMap<String, StringId>,
     /// All interned strings indexed by StringId
@@ -74,7 +76,16 @@ impl StringTable {
 
     /// Create a new string table with specified capacity and empty string pre-interned
     pub fn with_capacity(capacity: usize) -> Self {
+        Self::create(capacity, false)
+    }
+
+    pub fn for_c(strict: bool) -> Self {
+        Self::create(DEFAULT_STRING_TABLE_CAPACITY, strict)
+    }
+
+    fn create(capacity: usize, strict: bool) -> Self {
         let mut table = Self {
+            strict,
             map: HashMap::with_capacity(capacity),
             strings: Vec::with_capacity(capacity),
         };
@@ -84,6 +95,17 @@ impl StringTable {
 
         // Pre-intern all keywords at deterministic slots 1..=KEYWORD_COUNT
         for (i, &s) in crate::kw::KEYWORD_STRINGS.iter().enumerate() {
+            // Leave extension slots unused so every parser lookup sees
+            // an ordinary identifier, including names produced by ##.
+            if strict
+                && matches!(
+                    s,
+                    "asm" | "typeof" | "static_assert" | "alignof" | "offsetof" | "alloca"
+                )
+            {
+                table.strings.push(String::new());
+                continue;
+            }
             let id = table.intern_internal(s);
             assert_eq!(id.0, (i + 1) as u32, "keyword '{}' got wrong ID", s);
         }
@@ -161,6 +183,26 @@ impl fmt::Debug for StringTable {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn strict_names_leave_reserved_keyword_ids_stable() {
+        let mut t = StringTable::for_c(true);
+        for word in [
+            "asm",
+            "typeof",
+            "alignof",
+            "static_assert",
+            "alloca",
+            "offsetof",
+        ] {
+            let id = t.intern(word);
+            assert_eq!(t.get(id), word);
+            assert_eq!(t.lookup(word), Some(id));
+            assert!(id.0 as usize > crate::kw::KEYWORD_STRINGS.len());
+        }
+        assert_eq!(t.intern("__asm__"), crate::kw::GNU_ASM);
+        assert_eq!(t.intern("return"), crate::kw::RETURN);
+    }
 
     #[test]
     fn test_empty_string_is_zero() {

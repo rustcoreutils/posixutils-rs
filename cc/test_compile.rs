@@ -89,16 +89,16 @@ fn compile_here(name: &str, src: &str, flags: &[&str]) -> Compiled {
     let target = resolved.target;
     let prefix_maps = args.prefix_maps();
 
-    let mut strings = StringTable::new();
+    let pp_cfg = driver::preprocess_config(&args, &target);
+    let mut strings = StringTable::for_c(args.strict);
     let (tokens, _) = pipeline::source_tokens(
         src.as_bytes(),
         &source_name,
-        args.trigraphs,
+        pp_cfg.trigraphs,
         false,
         args.comments(),
         &mut strings,
     );
-    let pp_cfg = driver::preprocess_config(&args, &target);
     let (preprocessed, _) =
         preprocess_collecting(tokens, &target, &mut strings, &source_name, &pp_cfg);
 

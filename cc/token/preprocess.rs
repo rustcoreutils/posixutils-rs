@@ -1416,10 +1416,6 @@ impl<'a> Preprocessor<'a> {
         };
         self.define_macro(Macro::predefined("__STDC_HOSTED__", Some(hosted)));
 
-        // __STRICT_ANSI__ is never defined: there is no strict mode to
-        // advertise, and claiming one would tell system headers to hide the
-        // extensions this compiler does provide.
-
         // C17 6.10.8.3 conditional feature macros.
         //
         // __STDC_IEC_559__ claims all of Annex F, including the host
@@ -3543,6 +3539,10 @@ pub fn preprocess_collecting(
         define_cet_macro(&mut pp, target, config.cf_protection);
         define_exceptions_macro(&mut pp, config.exceptions);
         define_cfi_macro(&mut pp, config.cfi);
+        if idents.strict && !assembly {
+            pp.macros.retain(|name, _| name.starts_with('_'));
+            pp.define_macro(Macro::predefined("__STRICT_ANSI__", Some("1")));
+        }
     }
     // gcc's mark of assembler-with-cpp, which `-undef` keeps.
     if assembly {

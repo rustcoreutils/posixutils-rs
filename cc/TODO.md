@@ -14,7 +14,7 @@ not specify execution order.
 
 - Preserve current defaults, including which extensions compile
   silently. Keep `-std=`
-  behavior unchanged. Add `--strict` for [POSIX.1-2024](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/c17.html)
+  behavior unchanged. Use `--strict` for [POSIX.1-2024](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/c17.html)
   and hosted ISO/IEC 9899:2018. Verify and document how the conforming
   environment invokes the utility. Limit conformance claims to the
   tested invocation. Share implementation and select policy explicitly.
@@ -56,8 +56,8 @@ These fixes can proceed independently of broad source reorganization.
 - [x] **B1 — Annex F claim.** Withhold the optional macro on every
   target. Exercise builtin replacement, speculation and exceptional
   operands. See [F1](audit.md) before reconsidering the claim.
-- [ ] Repeat the F1 tests under `--strict` when available.
-- [ ] **B2 — Translation and namespace (F2).** Use the same phase policy
+- [x] Repeat the F1 tests under `--strict`, including split preprocessing.
+- [x] **B2 — Translation and namespace (F2).** Use the same phase policy
   for primary files and includes. Test all nine trigraphs, splicing,
   literals and `-E` followed by `.i`. Audit the entire macro dump per
   target, bare builtins and contextual GNU keywords with legal identifier

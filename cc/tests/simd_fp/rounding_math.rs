@@ -170,18 +170,23 @@ int main(void) {
 }
 
 fn check_fenv(name: &str, src: &str, flags: &[&str]) {
-    for opt in ["-O0", "-O1", "-O2"] {
-        let mut opts = flags.to_vec();
-        opts.push(opt);
-        let mut native: Vec<String> = opts.iter().map(|s| s.to_string()).collect();
-        native.push("-lm".into());
-        assert_eq!(
-            crate::common::compile_and_run_c17_only(name, src, &native),
-            0,
-            "{name} at {opt}"
-        );
-        if let Some(code) = compile_and_run_aarch64_with(name, src, &opts, &["-lm"]) {
-            assert_eq!(code, 0, "{name} on aarch64 at {opt}");
+    for strict in [false, true] {
+        for opt in ["-O0", "-O1", "-O2"] {
+            let mut opts = flags.to_vec();
+            if strict {
+                opts.push("--strict");
+            }
+            opts.push(opt);
+            let mut native: Vec<String> = opts.iter().map(|s| s.to_string()).collect();
+            native.push("-lm".into());
+            assert_eq!(
+                crate::common::compile_and_run_c17_only(name, src, &native),
+                0,
+                "{name} at {opt}"
+            );
+            if let Some(code) = compile_and_run_aarch64_with(name, src, &opts, &["-lm"]) {
+                assert_eq!(code, 0, "{name} on aarch64 at {opt}");
+            }
         }
     }
 }

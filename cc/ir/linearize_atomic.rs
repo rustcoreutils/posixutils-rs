@@ -490,7 +490,7 @@ impl Linearizer<'_> {
     pub(crate) fn refuse_atomic_in_segment(&self, typ: TypeId) {
         if self.types.address_space(typ) != crate::types::AddressSpace::Generic {
             diag::error(
-                self.current_pos.unwrap_or_default(),
+                self.state.current_pos.unwrap_or_default(),
                 "sorry, unimplemented: an atomic operation in a named address space",
             );
         }

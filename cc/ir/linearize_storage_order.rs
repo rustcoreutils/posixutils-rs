@@ -201,7 +201,7 @@ impl<'a> Linearizer<'a> {
         if self.types.fp_format(typ) != Some(FpFormat::X87Extended) {
             return false;
         }
-        let pos = self.current_pos.unwrap_or_default();
+        let pos = self.state.current_pos.unwrap_or_default();
         diag::error(
             pos,
             "sorry, unimplemented: reverse storage order for XFmode",

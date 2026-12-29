@@ -211,22 +211,20 @@ lowering stay explicit. Test each new query alongside a real use.
 
 ### From checked C to control flow
 
-`parse/stmt_check.rs` calls `JumpScopeWalk::of` to diagnose invalid
-entries. `ir/linearize_stmt.rs` calls it again for written labels and
-cleanup scopes. Both already use the same algorithm. Pass compact results
-forward if that removes the second traversal without retaining the whole
-walk. Keep checks on source constructs even when no code is emitted.
+`parse/stmt_check.rs` diagnoses invalid jumps even for AST-only clients.
+Lowering also accepts independently parsed trees. It reuses the same
+`JumpScopeWalk` algorithm to collect written labels and cleanup scopes
+on demand. Retaining those maps across the whole unit would require a
+function key, clone handling and a second path for unchecked clients.
+Keep the local traversal unless profiling makes that trade worthwhile.
 
-`Linearizer` combines unit state, current function, block cursor and
-scope stacks. `reset_for_function` clears many collections individually.
-`linearize_function_as` handles setup, argument transport, body, exits
-and SSA in one long routine. Make function state fresh by construction.
-Keep symbol definitions and literal pools with the unit. Keep labels,
-temporary lifetimes, return convention, cached VLA dimensions and unwind
-state with the function. Keep expression and block exits explicit.
-A forward goto can need a deferred stack restore. A return can require a
-value saved before cleanup. Share the decision about scopes left while
-preserving distinct actions for return, fallthrough, loop jumps and unwind.
+`Linearizer` owns module definitions, clone-shared statics and literal
+pools. Each definition or clone gets a fresh `FunctionState` for block
+and pseudo allocation, labels, scopes, VLA bounds, unwinding and return
+transport. Header construction precedes parameter binding and ordered
+bound evaluation. After body emission, resolve indirect and forward
+transfers, complete fallthrough and close the function scope before SSA.
+Only the IR function travels onward. Restore unit FP and ISA settings.
 
 ### SSA and transformations
 

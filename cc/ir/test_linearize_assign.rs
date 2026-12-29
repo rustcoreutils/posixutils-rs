@@ -757,13 +757,14 @@ fn test_inline_static_reference_is_decided_by_the_binding() {
     let target = Target::host();
     let mut lin = Linearizer::new(&ctx.symbols, &ctx.types, &ctx.strings, &target);
     lin.file_scope_statics.insert("counter".to_string());
-    lin.locals
+    lin.state
+        .locals
         .insert(param, LocalVarInfo::frame(PseudoId(1), int_type));
 
     // Outside an inline definition nothing is refused.
     assert_eq!(lin.inline_static_reference(global), None);
 
-    lin.current_func_is_inline_definition = true;
+    lin.state.current_func_is_inline_definition = true;
     assert_eq!(
         lin.inline_static_reference(global).as_deref(),
         Some("counter"),

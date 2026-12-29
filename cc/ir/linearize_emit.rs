@@ -426,7 +426,7 @@ impl<'a> super::linearize::Linearizer<'a> {
     pub(crate) fn emit_const_at(&mut self, val: i128, typ: TypeId, width: Bits) -> PseudoId {
         let id = self.alloc_pseudo();
         let pseudo = Pseudo::val(id, val);
-        if let Some(func) = &mut self.current_func {
+        if let Some(func) = &mut self.state.current_func {
             func.add_pseudo(pseudo);
         }
 
@@ -438,7 +438,7 @@ impl<'a> super::linearize::Linearizer<'a> {
     pub(crate) fn emit_fconst(&mut self, val: FloatVal, typ: TypeId) -> PseudoId {
         let id = self.alloc_pseudo();
         let pseudo = Pseudo::fval(id, val);
-        if let Some(func) = &mut self.current_func {
+        if let Some(func) = &mut self.state.current_func {
             func.add_pseudo(pseudo);
         }
 
@@ -2180,7 +2180,7 @@ impl<'a> super::linearize::Linearizer<'a> {
 
         self.switch_bb(merge_bb);
         let result = self.alloc_pseudo();
-        if let Some(func) = &mut self.current_func {
+        if let Some(func) = &mut self.state.current_func {
             func.add_pseudo(Pseudo::phi(result, result.0));
         }
         let mut phi = Instruction::phi(result, typ, size);
@@ -2327,10 +2327,10 @@ impl<'a> super::linearize::Linearizer<'a> {
             sym,
             format!("{prefix}_{}", sym.0),
             typ,
-            self.current_bb,
+            self.state.current_bb,
             None,
         );
-        if let Some(temps) = self.full_expr_temps.last_mut() {
+        if let Some(temps) = self.state.full_expr_temps.last_mut() {
             temps.push(sym);
         }
         sym
@@ -2346,7 +2346,7 @@ impl<'a> super::linearize::Linearizer<'a> {
         decl_block: Option<BasicBlockId>,
         explicit_align: Option<u32>,
     ) {
-        if let Some(func) = &mut self.current_func {
+        if let Some(func) = &mut self.state.current_func {
             func.add_pseudo(Pseudo::sym(sym, name.clone()));
             func.add_synthetic_local(name, sym, typ, decl_block, explicit_align);
         }
@@ -2366,7 +2366,7 @@ impl<'a> super::linearize::Linearizer<'a> {
         decl_block: Option<BasicBlockId>,
         explicit_align: Option<u32>,
     ) {
-        if let Some(func) = &mut self.current_func {
+        if let Some(func) = &mut self.state.current_func {
             func.add_pseudo(Pseudo::sym(sym, name.clone()));
             func.add_local(name, sym, typ, decl_block, explicit_align);
         }
@@ -2970,7 +2970,7 @@ impl<'a> super::linearize::Linearizer<'a> {
         let result = self.alloc_pseudo();
         // Create a phi pseudo for the target - important for register allocation
         let phi_pseudo = Pseudo::phi(result, result.0);
-        if let Some(func) = &mut self.current_func {
+        if let Some(func) = &mut self.state.current_func {
             func.add_pseudo(phi_pseudo);
         }
         let mut phi_insn = Instruction::phi(result, result_typ, Bits::new(32));
@@ -3052,7 +3052,7 @@ impl<'a> super::linearize::Linearizer<'a> {
         let result = self.alloc_pseudo();
         // Create a phi pseudo for the target - important for register allocation
         let phi_pseudo = Pseudo::phi(result, result.0);
-        if let Some(func) = &mut self.current_func {
+        if let Some(func) = &mut self.state.current_func {
             func.add_pseudo(phi_pseudo);
         }
         let mut phi_insn = Instruction::phi(result, result_typ, Bits::new(32));
@@ -3099,7 +3099,7 @@ impl<'a> super::linearize::Linearizer<'a> {
                         at: PlaceAt::Register(reg),
                     };
                 }
-                let binding = self.locals.get(symbol_id).map(|l| l.binding.clone());
+                let binding = self.state.locals.get(symbol_id).map(|l| l.binding.clone());
                 let base = match binding {
                     Some(LocalBinding::Frame {
                         sym,

@@ -515,7 +515,7 @@ impl<'a> super::linearize::Linearizer<'a> {
             // `Function::saves_label_in_static`.
             ExprKind::LabelAddr(label) => match self.take_label_address(*label, expr.pos) {
                 Some(sym) => {
-                    if let Some(func) = &mut self.current_func {
+                    if let Some(func) = &mut self.state.current_func {
                         func.saves_label_in_static = true;
                     }
                     Initializer::SymAddr(sym)
@@ -1144,7 +1144,7 @@ impl<'a> super::linearize::Linearizer<'a> {
         if expr.pos != Position::default() {
             expr.pos
         } else {
-            self.current_pos.unwrap_or_default()
+            self.state.current_pos.unwrap_or_default()
         }
     }
 
@@ -1630,7 +1630,7 @@ impl<'a> super::linearize::Linearizer<'a> {
             StructFieldVisitKind::Expr(expr) => self.expr_pos(expr),
             StructFieldVisitKind::BraceElision(elements) => elements
                 .first()
-                .map_or(self.current_pos.unwrap_or_default(), |e| {
+                .map_or(self.state.current_pos.unwrap_or_default(), |e| {
                     self.expr_pos(&e.value)
                 }),
         }

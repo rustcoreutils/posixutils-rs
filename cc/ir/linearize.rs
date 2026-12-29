@@ -38,9 +38,6 @@ use crate::types::{
 use crate::units::{Bits, ByteSize};
 use std::collections::{HashMap, HashSet};
 
-const DEFAULT_LOCALS_CAPACITY: usize = 64;
-const DEFAULT_LABEL_MAP_CAPACITY: usize = 16;
-const DEFAULT_LOOP_DEPTH_CAPACITY: usize = 4;
 const DEFAULT_FILE_SCOPE_CAPACITY: usize = 16;
 
 /// Which half of a complex value an rvalue read takes.
@@ -743,8 +740,84 @@ pub(crate) struct LocalScope {
 
 /// Linearizer context for converting AST to IR
 pub struct Linearizer<'a> {
+    pub(crate) state: FunctionState,
     /// The module being built
     pub(crate) module: Module,
+    /// Whether to run SSA conversion after linearization
+    pub(crate) run_ssa: bool,
+    /// At `-g -O0`, keep user-named locals and parameters in stack slots so
+    /// DWARF can report their locations.
+    pub(crate) keep_debug_locals: bool,
+    /// Symbol table for looking up enum constants, etc.
+    pub(crate) symbols: &'a SymbolTable,
+    /// Type table for type information
+    pub(crate) types: &'a TypeTable,
+    /// String table for converting StringId to String at IR boundary
+    pub(crate) strings: &'a StringTable,
+
+    /// Where the static initializer being lowered is inside its object. Each
+    /// level of [`Self::ast_init_list_to_ir`] sets it for the levels below and
+    /// restores it, so it reads as the top level between objects.
+    pub(crate) static_init_nesting: StaticInitNesting,
+
+    /// Counter for generating unique static local names
+    pub(crate) static_local_counter: u32,
+    /// Counter for generating unique compound literal names (for file-scope compound literals)
+    pub(crate) compound_literal_counter: u32,
+    /// Target configuration (architecture, ABI details)
+    pub(crate) target: &'a Target,
+    /// Set of file-scope static variable names (for inline semantic checks)
+    pub(crate) file_scope_statics: std::collections::HashSet<String>,
+    /// `__attribute__((alias))` declarations seen so far. Resolved once the
+    /// whole unit has been read, because the target may be defined after the
+    /// alias that names it.
+    pub(crate) declared_aliases: Vec<super::linearize_init::DeclaredAlias>,
+    /// Where each definition placed in a named section was written, and its
+    /// name as the program spells it, for `check_section_conflicts`.
+    pub(crate) section_definitions: HashMap<String, (Position, String)>,
+    /// Every function the translation unit defines, by name, weak ones aside:
+    /// a call to a library builtin that yields to a definition reaches the
+    /// program's own wherever it is (`InlineLibraryFn::yields_to_a_definition`).
+    pub(crate) defined_functions: std::collections::HashSet<StringId>,
+    /// `-ftrapping-math`, the default: the program may observe the
+    /// floating-point exception flags, so a comparison that would raise one
+    /// is emitted even where its answer is known. `-fno-trapping-math` turns
+    /// it off.
+    pub(crate) trapping_math: bool,
+    /// The rounding direction a constant the linearizer folds may assume:
+    /// to nearest, or under `-frounding-math` whatever `fesetround` set, when
+    /// only an exact result is a constant. Recorded on every function for
+    /// the optimizer's folds too ([`Function::fp_rounding`]).
+    pub(crate) fp_rounding: crate::float::FpRounding,
+    /// `-fexceptions`: a call that may throw inside the scope of a `cleanup`
+    /// variable gets a landing pad that runs the cleanup when the frame is
+    /// unwound. See [`super::linearize_cleanup`].
+    pub(crate) exceptions: bool,
+    /// `-ftrivial-auto-var-init=`: what an automatic variable declared
+    /// without an initializer starts as.
+    pub(crate) auto_var_init: crate::target::AutoVarInit,
+    /// The x86-64 ISA of the function being linearized: what decides which
+    /// vector operations are one packed instruction. See
+    /// [`Linearizer::function_isa`].
+    pub(crate) isa: crate::target::X86Isa,
+    /// While the versions of a `target_clones` function are linearized: the
+    /// global each of its static locals became in the first version, which
+    /// every later one shares, as gcc's clones share them.
+    pub(crate) clone_statics: Option<HashMap<SymbolId, String>>,
+}
+
+/// One compilation of a function definition other than its own: a
+/// `target_clones` version, under its own name and ISA, with the share of the
+/// function's attributes `target_clones::Division` gives it.
+pub(crate) struct FnVersion {
+    pub(crate) name: String,
+    pub(crate) isa: crate::target::X86Isa,
+    pub(crate) attrs: super::target_clones::VersionAttrs,
+}
+
+/// Fresh for each definition and each target clone.
+#[derive(Default)]
+pub(crate) struct FunctionState {
     /// Current function being linearized
     pub(crate) current_func: Option<Function>,
     /// Every CFG edge `link_bb`/`link_bb_many` have added to the current
@@ -785,17 +858,6 @@ pub struct Linearizer<'a> {
     /// The `switch` statements whose bodies are being lowered, innermost
     /// last. A `case` or `default` label belongs to the innermost one.
     pub(crate) switch_stack: Vec<SwitchCtx>,
-    /// Whether to run SSA conversion after linearization
-    pub(crate) run_ssa: bool,
-    /// At `-g -O0`, keep user-named locals and parameters in stack slots so
-    /// DWARF can report their locations.
-    pub(crate) keep_debug_locals: bool,
-    /// Symbol table for looking up enum constants, etc.
-    pub(crate) symbols: &'a SymbolTable,
-    /// Type table for type information
-    pub(crate) types: &'a TypeTable,
-    /// String table for converting StringId to String at IR boundary
-    pub(crate) strings: &'a StringTable,
     /// Hidden return pointer (for functions returning via sret: large
     /// aggregates, and complex types the ABI classifies MEMORY)
     pub(crate) struct_return_ptr: Option<PseudoId>,
@@ -815,19 +877,16 @@ pub struct Linearizer<'a> {
     /// initializer) refers to the same object while staying distinct from
     /// pooled string literals.
     pub(crate) current_func_name_label: Option<String>,
-
     /// Blocks whose address is taken by `&&label` in the function being
     /// linearized. Every indirect `goto` may reach any of them, so each is
     /// linked as a successor -- the CFG is explicit `children`/`parents`, and
     /// without the edges DCE would delete blocks nothing appears to reach.
     pub(crate) addr_taken_labels: Vec<BasicBlockId>,
-
     /// Every label this function names -- by `goto`, `&&label` or
     /// `asm goto` -- with where each was written. Checked against
     /// `defined_labels` once the body is walked, because a forward reference
     /// is legal and only the end of the function settles it.
     pub(crate) label_refs: Vec<(LabelId, crate::diag::Position)>,
-
     /// Labels this function actually defines.
     pub(crate) defined_labels: std::collections::HashSet<LabelId>,
     /// Every label written in this function's body, including one inside an
@@ -888,7 +947,6 @@ pub struct Linearizer<'a> {
     /// Whether this function declares anything variably modified, and so
     /// needs the bookkeeping above.
     pub(crate) func_has_vla: bool,
-
     /// The object an initializer is storing into, while the subobject being
     /// stored inherits `volatile` from something the member types cannot
     /// show.
@@ -904,12 +962,6 @@ pub struct Linearizer<'a> {
     /// object: what an initializer expression reads is some other object and
     /// keeps its own answer.
     pub(crate) volatile_init_object: Option<PseudoId>,
-
-    /// Where the static initializer being lowered is inside its object. Each
-    /// level of [`Self::ast_init_list_to_ir`] sets it for the levels below and
-    /// restores it, so it reads as the top level between objects.
-    pub(crate) static_init_nesting: StaticInitNesting,
-
     /// The one block every computed `goto` in this function branches through,
     /// and the hidden local carrying the target address to it.
     ///
@@ -921,20 +973,12 @@ pub struct Linearizer<'a> {
     /// branch through a single block makes it 2N: each `goto` has one
     /// successor, and only the dispatch block fans out.
     pub(crate) indirect_dispatch: Option<(BasicBlockId, PseudoId)>,
-    /// Counter for generating unique static local names
-    pub(crate) static_local_counter: u32,
-    /// Counter for generating unique compound literal names (for file-scope compound literals)
-    pub(crate) compound_literal_counter: u32,
     /// Current source position for debug info
     pub(crate) current_pos: Option<Position>,
-    /// Target configuration (architecture, ABI details)
-    pub(crate) target: &'a Target,
     /// Whether the current function is an *inline definition* -- one that
     /// provides no external definition, and is therefore the thing C99 6.7.4p3
     /// constrains.
     pub(crate) current_func_is_inline_definition: bool,
-    /// Set of file-scope static variable names (for inline semantic checks)
-    pub(crate) file_scope_statics: std::collections::HashSet<String>,
     /// Calling convention of the current function being linearized
     pub(crate) current_calling_conv: CallingConv,
     /// Scope stack for locals: each entry records shadowed bindings, frame
@@ -947,46 +991,10 @@ pub struct Linearizer<'a> {
     /// full expression to emit `LifetimeEnd` markers so sequential calls and
     /// aggregate temporaries share stack slots (C17 6.2.4p8, LINA-9).
     pub(crate) full_expr_temps: Vec<Vec<PseudoId>>,
-    /// `__attribute__((alias))` declarations seen so far. Resolved once the
-    /// whole unit has been read, because the target may be defined after the
-    /// alias that names it.
-    pub(crate) declared_aliases: Vec<super::linearize_init::DeclaredAlias>,
-    /// Where each definition placed in a named section was written, and its
-    /// name as the program spells it, for `check_section_conflicts`.
-    pub(crate) section_definitions: HashMap<String, (Position, String)>,
-    /// Every function the translation unit defines, by name, weak ones aside:
-    /// a call to a library builtin that yields to a definition reaches the
-    /// program's own wherever it is (`InlineLibraryFn::yields_to_a_definition`).
-    pub(crate) defined_functions: std::collections::HashSet<StringId>,
-    /// `-ftrapping-math`, the default: the program may observe the
-    /// floating-point exception flags, so a comparison that would raise one
-    /// is emitted even where its answer is known. `-fno-trapping-math` turns
-    /// it off.
-    pub(crate) trapping_math: bool,
     fenv_access: bool,
-    /// The rounding direction a constant the linearizer folds may assume:
-    /// to nearest, or under `-frounding-math` whatever `fesetround` set, when
-    /// only an exact result is a constant. Recorded on every function for
-    /// the optimizer's folds too ([`Function::fp_rounding`]).
-    pub(crate) fp_rounding: crate::float::FpRounding,
-    /// `-fexceptions`: a call that may throw inside the scope of a `cleanup`
-    /// variable gets a landing pad that runs the cleanup when the frame is
-    /// unwound. See [`super::linearize_cleanup`].
-    pub(crate) exceptions: bool,
-    /// `-ftrivial-auto-var-init=`: what an automatic variable declared
-    /// without an initializer starts as.
-    pub(crate) auto_var_init: crate::target::AutoVarInit,
     /// The landing pads of the function being linearized; see
     /// [`super::linearize_cleanup::UnwindState`].
     pub(crate) unwind: super::linearize_cleanup::UnwindState,
-    /// The x86-64 ISA of the function being linearized: what decides which
-    /// vector operations are one packed instruction. See
-    /// [`Linearizer::function_isa`].
-    pub(crate) isa: crate::target::X86Isa,
-    /// While the versions of a `target_clones` function are linearized: the
-    /// global each of its static locals became in the first version, which
-    /// every later one shares, as gcc's clones share them.
-    pub(crate) clone_statics: Option<HashMap<SymbolId, String>>,
     /// The value each GNU range value ([`ExprKind::RangeValue`]) of the
     /// function being linearized was evaluated to, by its id.
     pub(crate) range_values: HashMap<u32, PseudoId>,
@@ -1002,15 +1010,6 @@ pub struct Linearizer<'a> {
     pub(crate) pinned_vla_marks: HashSet<PseudoId>,
 }
 
-/// One compilation of a function definition other than its own: a
-/// `target_clones` version, under its own name and ISA, with the share of the
-/// function's attributes `target_clones::Division` gives it.
-pub(crate) struct FnVersion {
-    pub(crate) name: String,
-    pub(crate) isa: crate::target::X86Isa,
-    pub(crate) attrs: super::target_clones::VersionAttrs,
-}
-
 impl<'a> Linearizer<'a> {
     pub fn new(
         symbols: &'a SymbolTable,
@@ -1019,68 +1018,29 @@ impl<'a> Linearizer<'a> {
         target: &'a Target,
     ) -> Self {
         Self {
+            state: FunctionState::default(),
             module: Module::default(),
-            current_func: None,
-            cfg_edges: HashSet::new(),
-            current_bb: None,
-            next_pseudo: 0,
-            next_bb: 0,
-            locals: HashMap::with_capacity(DEFAULT_LOCALS_CAPACITY),
-            sve_locals: Default::default(),
-            vm_typedef_dims: HashMap::new(),
-            label_map: HashMap::with_capacity(DEFAULT_LABEL_MAP_CAPACITY),
-            break_targets: Vec::with_capacity(DEFAULT_LOOP_DEPTH_CAPACITY),
-            continue_targets: Vec::with_capacity(DEFAULT_LOOP_DEPTH_CAPACITY),
-            switch_stack: Vec::new(),
             run_ssa: true, // Enable SSA conversion by default
             keep_debug_locals: false,
             symbols,
             types,
             strings,
-            struct_return_ptr: None,
-            reg_aggregate_return_type: None,
-            vector_return: None,
-            current_func_name: String::new(),
-            current_func_ident: StringId::EMPTY,
-            current_func_name_label: None,
-            addr_taken_labels: Vec::new(),
-            label_refs: Vec::new(),
-            defined_labels: std::collections::HashSet::new(),
-            written_labels: std::collections::HashSet::new(),
-            label_vla_depth: std::collections::HashMap::new(),
-            pending_goto_vla: Vec::new(),
-            vla_marks: Vec::new(),
-            cleanups: Vec::new(),
-            label_cleanups: std::collections::HashMap::new(),
-            volatile_init_object: None,
             static_init_nesting: StaticInitNesting::default(),
-            func_has_vla: false,
-            indirect_dispatch: None,
             static_local_counter: 0,
             compound_literal_counter: 0,
-            current_pos: None,
             target,
-            current_func_is_inline_definition: false,
             file_scope_statics: std::collections::HashSet::with_capacity(
                 DEFAULT_FILE_SCOPE_CAPACITY,
             ),
-            current_calling_conv: CallingConv::default(),
-            local_scope_stack: Vec::new(),
-            full_expr_temps: Vec::new(),
             declared_aliases: Vec::new(),
             section_definitions: HashMap::new(),
             defined_functions: std::collections::HashSet::new(),
             trapping_math: true,
-            fenv_access: false,
             fp_rounding: Default::default(),
             exceptions: false,
             auto_var_init: Default::default(),
-            unwind: Default::default(),
             isa: target.x86_isa,
             clone_statics: None,
-            range_values: HashMap::new(),
-            escaped_vm_groups: HashMap::new(),
-            pinned_vla_marks: HashSet::new(),
         }
     }
 
@@ -1106,15 +1066,15 @@ impl<'a> Linearizer<'a> {
     /// [`Scope`] remembers the mark depth so `pop_scope` releases whatever
     /// the scope allocated. See [`Scope`] for why the two are one operation.
     pub(crate) fn push_scope(&mut self) -> Scope {
-        self.local_scope_stack.push(LocalScope {
+        self.state.local_scope_stack.push(LocalScope {
             entries: Vec::new(),
             frame_locals: Vec::new(),
-            break_depth: self.break_targets.len(),
-            continue_depth: self.continue_targets.len(),
+            break_depth: self.state.break_targets.len(),
+            continue_depth: self.state.continue_targets.len(),
         });
         Scope {
-            vla_entry: self.vla_marks.len(),
-            cleanup_entry: self.cleanups.len(),
+            vla_entry: self.state.vla_marks.len(),
+            cleanup_entry: self.state.cleanups.len(),
         }
     }
 
@@ -1131,19 +1091,21 @@ impl<'a> Linearizer<'a> {
         self.close_cleanup_scope(&scope);
         self.close_vla_scope(&scope);
         self.end_lifetimes();
-        if let Some(local_scope) = self.local_scope_stack.pop() {
+        if let Some(local_scope) = self.state.local_scope_stack.pop() {
             for (sym, prev) in local_scope.entries.into_iter().rev() {
-                if let Some(old) = self.locals.get(&sym) {
+                if let Some(old) = self.state.locals.get(&sym) {
                     if !old.vm_groups.is_empty() {
-                        self.escaped_vm_groups.insert(sym, old.vm_groups.clone());
+                        self.state
+                            .escaped_vm_groups
+                            .insert(sym, old.vm_groups.clone());
                     }
                 }
                 match prev {
                     Some(info) => {
-                        self.locals.insert(sym, info);
+                        self.state.locals.insert(sym, info);
                     }
                     None => {
-                        self.locals.remove(&sym);
+                        self.state.locals.remove(&sym);
                     }
                 }
             }
@@ -1159,9 +1121,9 @@ impl<'a> Linearizer<'a> {
     /// `result` does not, so any temporary holding the statement expression's
     /// result stays live for the enclosing full expression.
     pub(crate) fn with_full_expr_temps<T>(&mut self, f: impl FnOnce(&mut Self) -> T) -> T {
-        self.full_expr_temps.push(Vec::new());
+        self.state.full_expr_temps.push(Vec::new());
         let result = f(self);
-        if let Some(temps) = self.full_expr_temps.pop() {
+        if let Some(temps) = self.state.full_expr_temps.pop() {
             if !temps.is_empty() {
                 self.emit_lifetime_ends(temps);
             }
@@ -1172,10 +1134,10 @@ impl<'a> Linearizer<'a> {
     /// Emit `LifetimeEnd` markers for any frame locals in `pseudos` that have
     /// stack storage in the current function.
     fn emit_lifetime_ends(&mut self, pseudos: Vec<PseudoId>) {
-        if self.is_terminated() || self.current_bb.is_none() {
+        if self.is_terminated() || self.state.current_bb.is_none() {
             return;
         }
-        let Some(func) = self.current_func.as_ref() else {
+        let Some(func) = self.state.current_func.as_ref() else {
             return;
         };
         let ending: Vec<PseudoId> = pseudos
@@ -1193,10 +1155,13 @@ impl<'a> Linearizer<'a> {
     /// Not for the function's own scope, the outermost: what it declares
     /// lives until a return, and it is closed only after SSA has run.
     fn end_lifetimes(&mut self) {
-        if self.local_scope_stack.len() < 2 || self.is_terminated() || self.current_bb.is_none() {
+        if self.state.local_scope_stack.len() < 2
+            || self.is_terminated()
+            || self.state.current_bb.is_none()
+        {
             return;
         }
-        let Some(scope) = self.local_scope_stack.last() else {
+        let Some(scope) = self.state.local_scope_stack.last() else {
             return;
         };
         let pseudos = scope.frame_locals.clone();
@@ -1207,12 +1172,15 @@ impl<'a> Linearizer<'a> {
     /// (every non-function scope entered at or inside the innermost `break`
     /// construct, e.g. `switch` cases and loop bodies).
     pub(crate) fn end_lifetimes_for_break(&mut self) {
-        if self.local_scope_stack.len() < 2 || self.is_terminated() || self.current_bb.is_none() {
+        if self.state.local_scope_stack.len() < 2
+            || self.is_terminated()
+            || self.state.current_bb.is_none()
+        {
             return;
         }
-        let target_depth = self.break_targets.len();
+        let target_depth = self.state.break_targets.len();
         let mut pseudos = Vec::new();
-        for scope in self.local_scope_stack[1..].iter().rev() {
+        for scope in self.state.local_scope_stack[1..].iter().rev() {
             if scope.break_depth < target_depth {
                 break;
             }
@@ -1226,12 +1194,15 @@ impl<'a> Linearizer<'a> {
     /// including any nested `switch` scopes, while keeping `for`-init locals
     /// live for the step expression).
     pub(crate) fn end_lifetimes_for_continue(&mut self) {
-        if self.local_scope_stack.len() < 2 || self.is_terminated() || self.current_bb.is_none() {
+        if self.state.local_scope_stack.len() < 2
+            || self.is_terminated()
+            || self.state.current_bb.is_none()
+        {
             return;
         }
-        let target_depth = self.continue_targets.len();
+        let target_depth = self.state.continue_targets.len();
         let mut pseudos = Vec::new();
-        for scope in self.local_scope_stack[1..].iter().rev() {
+        for scope in self.state.local_scope_stack[1..].iter().rev() {
             if scope.continue_depth < target_depth {
                 break;
             }
@@ -1243,8 +1214,8 @@ impl<'a> Linearizer<'a> {
     /// Insert a local variable, recording the previous value for scope restoration.
     pub(crate) fn insert_local(&mut self, sym: SymbolId, info: LocalVarInfo) {
         let frame_sym = info.frame_sym();
-        let prev = self.locals.insert(sym, info);
-        if let Some(scope) = self.local_scope_stack.last_mut() {
+        let prev = self.state.locals.insert(sym, info);
+        if let Some(scope) = self.state.local_scope_stack.last_mut() {
             scope.entries.push((sym, prev));
             if let Some(p) = frame_sym {
                 scope.frame_locals.push(p);
@@ -1257,7 +1228,12 @@ impl<'a> Linearizer<'a> {
     /// `None` for a frame local, which a static initializer can neither read
     /// nor take the address of, and for a type name's extents.
     pub(crate) fn global_name_of(&self, symbol_id: SymbolId) -> Option<String> {
-        match self.locals.get(&symbol_id).map(|local| &local.binding) {
+        match self
+            .state
+            .locals
+            .get(&symbol_id)
+            .map(|local| &local.binding)
+        {
             None => Some(self.symbol_name(symbol_id)),
             Some(LocalBinding::Static { global }) => Some(global.clone()),
             Some(LocalBinding::Frame { .. } | LocalBinding::ExtentsOnly) => None,
@@ -1270,7 +1246,7 @@ impl<'a> Linearizer<'a> {
     pub(crate) fn sym_pseudo(&mut self, name: String) -> PseudoId {
         let sym_id = self.alloc_pseudo();
         let pseudo = Pseudo::sym(sym_id, name);
-        if let Some(func) = &mut self.current_func {
+        if let Some(func) = &mut self.state.current_func {
             func.add_pseudo(pseudo);
         }
         sym_id
@@ -1435,8 +1411,8 @@ impl<'a> Linearizer<'a> {
 
     /// Allocate a new pseudo ID
     pub(crate) fn alloc_pseudo(&mut self) -> PseudoId {
-        let id = PseudoId(self.next_pseudo);
-        self.next_pseudo += 1;
+        let id = PseudoId(self.state.next_pseudo);
+        self.state.next_pseudo += 1;
         id
     }
 
@@ -1444,7 +1420,7 @@ impl<'a> Linearizer<'a> {
     pub(crate) fn alloc_reg_pseudo(&mut self) -> PseudoId {
         let id = self.alloc_pseudo();
         let pseudo = Pseudo::reg(id, id.0);
-        if let Some(func) = &mut self.current_func {
+        if let Some(func) = &mut self.state.current_func {
             func.add_pseudo(pseudo);
         }
         id
@@ -1472,14 +1448,14 @@ impl<'a> Linearizer<'a> {
 
     /// Allocate a new basic block ID
     pub(crate) fn alloc_bb(&mut self) -> BasicBlockId {
-        let id = BasicBlockId(self.next_bb);
-        self.next_bb += 1;
+        let id = BasicBlockId(self.state.next_bb);
+        self.state.next_bb += 1;
         id
     }
 
     /// Get or create a basic block
     pub(crate) fn get_or_create_bb(&mut self, id: BasicBlockId) -> &mut BasicBlock {
-        let func = self.current_func.as_mut().unwrap();
+        let func = self.state.current_func.as_mut().unwrap();
         if func.get_block(id).is_none() {
             func.add_block(BasicBlock::new(id));
         }
@@ -1499,17 +1475,17 @@ impl<'a> Linearizer<'a> {
     ) -> PseudoId {
         let phisrc_pseudo = self.alloc_pseudo();
         let pseudo = Pseudo::phi(phisrc_pseudo, phisrc_pseudo.0);
-        if let Some(func) = &mut self.current_func {
+        if let Some(func) = &mut self.state.current_func {
             func.add_pseudo(pseudo);
         }
 
         let mut phisrc = Instruction::phi_source(phisrc_pseudo, value, typ, size);
         phisrc.phi_list = vec![(phi_bb, phi_target)];
-        if let Some(pos) = self.current_pos {
+        if let Some(pos) = self.state.current_pos {
             phisrc.pos = Some(pos);
         }
 
-        if let Some(func) = &mut self.current_func {
+        if let Some(func) = &mut self.state.current_func {
             if let Some(bb) = func.get_block_mut(pred_bb) {
                 bb.insert_before_terminator(phisrc);
             }
@@ -1520,7 +1496,8 @@ impl<'a> Linearizer<'a> {
 
     /// Add an instruction to the current basic block
     pub(crate) fn emit(&mut self, mut insn: Instruction) {
-        if self.fenv_access && insn.effect(Some(self.types)) == super::InsnEffect::MayRaiseFp {
+        if self.state.fenv_access && insn.effect(Some(self.types)) == super::InsnEffect::MayRaiseFp
+        {
             insn.extra_mut().preserve_fp = true;
         }
         let insn = self.mark_volatile_access(insn);
@@ -1531,9 +1508,9 @@ impl<'a> Linearizer<'a> {
             return;
         };
         let insn = self.displacement_in_range(insn);
-        if let Some(bb_id) = self.current_bb {
+        if let Some(bb_id) = self.state.current_bb {
             // Attach current source position for debug info
-            let insn = if let Some(pos) = self.current_pos {
+            let insn = if let Some(pos) = self.state.current_pos {
                 insn.with_pos(pos)
             } else {
                 insn
@@ -1579,8 +1556,8 @@ impl<'a> Linearizer<'a> {
         if insn.is_volatile {
             return insn;
         }
-        if self.volatile_init_object.is_some()
-            && insn.src.first().copied() == self.volatile_init_object
+        if self.state.volatile_init_object.is_some()
+            && insn.src.first().copied() == self.state.volatile_init_object
         {
             insn.is_volatile = true;
             return insn;
@@ -1783,8 +1760,8 @@ impl<'a> Linearizer<'a> {
 
     /// Check if current basic block is terminated
     pub(crate) fn is_terminated(&self) -> bool {
-        if let Some(bb_id) = self.current_bb {
-            if let Some(func) = &self.current_func {
+        if let Some(bb_id) = self.state.current_bb {
+            if let Some(func) = &self.state.current_func {
                 if let Some(bb) = func.get_block(bb_id) {
                     return bb.is_terminated();
                 }
@@ -1799,7 +1776,7 @@ impl<'a> Linearizer<'a> {
         if self.is_terminated() {
             return;
         }
-        if let Some(current) = self.current_bb {
+        if let Some(current) = self.state.current_bb {
             // If the block isn't terminated, it needs a branch to the merge block.
             // Any unreachable blocks will be cleaned up by dead code elimination.
             self.emit(Instruction::br(merge_bb));
@@ -1822,10 +1799,10 @@ impl<'a> Linearizer<'a> {
     /// Link two basic blocks (parent -> child), once: a second link of the
     /// same edge adds nothing.
     pub(crate) fn link_bb(&mut self, from: BasicBlockId, to: BasicBlockId) {
-        if !self.cfg_edges.insert((from, to)) {
+        if !self.state.cfg_edges.insert((from, to)) {
             return;
         }
-        let func = self.current_func.as_mut().unwrap();
+        let func = self.state.current_func.as_mut().unwrap();
         if let Some(from_bb) = func.get_block_mut(from) {
             from_bb.children.push(to);
         }
@@ -1839,7 +1816,7 @@ impl<'a> Linearizer<'a> {
 
     /// Switch to a new basic block
     pub(crate) fn switch_bb(&mut self, id: BasicBlockId) {
-        self.current_bb = Some(id);
+        self.state.current_bb = Some(id);
         self.get_or_create_bb(id);
     }
 
@@ -1881,10 +1858,11 @@ impl<'a> Linearizer<'a> {
     /// `Function::remove_unreachable_blocks` takes it away again with everything
     /// lowered into it.
     pub(crate) fn current_or_unreachable_bb(&mut self) -> BasicBlockId {
-        if self.current_bb.is_none() {
+        if self.state.current_bb.is_none() {
             self.start_unreachable_block();
         }
-        self.current_bb
+        self.state
+            .current_bb
             .expect("start_unreachable_block leaves a current block")
     }
 
@@ -2016,7 +1994,7 @@ impl<'a> Linearizer<'a> {
         // is the class test below: over one eightbyte.
         let wide = self.types.byte_size(typ) > ByteSize::new(8);
         let typ_bytes = self.types.byte_size(typ);
-        let conv = self.current_calling_conv;
+        let conv = self.state.current_calling_conv;
         let abi = get_abi_for_conv(conv, self.target);
         // MEMORY class: the caller left the bytes in the incoming argument
         // area, so `arg_pseudo` names storage rather than pointing at it.
@@ -2112,7 +2090,7 @@ impl<'a> Linearizer<'a> {
             let local_sym = self.alloc_pseudo();
             self.named_local(local_sym, name, typ, None, None);
             let typ_size_bytes = self.types.byte_size(typ);
-            if let Some(func) = &mut self.current_func {
+            if let Some(func) = &mut self.state.current_func {
                 // Record for inliner: the backend prologue fills this local from
                 // registers; the inliner must generate an explicit copy instead.
                 func.implicit_param_copies.push(super::ImplicitParamCopy {
@@ -2174,55 +2152,6 @@ impl<'a> Linearizer<'a> {
                 self.insert_local(symbol_id, LocalVarInfo::frame(local_sym, typ));
             }
         }
-    }
-
-    /// Clear the per-function state carried on the linearizer.
-    ///
-    /// Returns the function-level [`Scope`], which `linearize_function` gives
-    /// back once the body is lowered. Nothing is released there -- the
-    /// epilogue restores `%rsp` from the frame pointer, and the body's own
-    /// block scope has already dropped every mark -- but it is entered the
-    /// same way as any other scope so that no site can enter one without the
-    /// other.
-    fn reset_for_function(&mut self, func: &FunctionDef, name: &str) -> Scope {
-        // Reset per-function state
-        self.next_pseudo = 0;
-        self.next_bb = 0;
-        self.locals.clear();
-        self.sve_locals.clear();
-        self.vm_typedef_dims.clear();
-        self.escaped_vm_groups.clear();
-        self.local_scope_stack.clear();
-        self.full_expr_temps.clear();
-        self.current_bb = None;
-        self.label_map.clear();
-        self.range_values.clear();
-        self.break_targets.clear();
-        self.continue_targets.clear();
-        self.switch_stack.clear();
-        self.struct_return_ptr = None;
-        self.reg_aggregate_return_type = None;
-        self.vector_return = None;
-        self.current_func_name = name.to_string();
-        self.current_func_ident = func.name;
-        self.current_func_name_label = None;
-        self.addr_taken_labels.clear();
-        self.label_refs.clear();
-        self.defined_labels.clear();
-        self.label_vla_depth.clear();
-        self.pending_goto_vla.clear();
-        self.vla_marks.clear();
-        self.pinned_vla_marks.clear();
-        self.cleanups.clear();
-        self.unwind = Default::default();
-        self.func_has_vla = Self::declares_vla(&func.body);
-        self.indirect_dispatch = None;
-        // Remove from extern_symbols since we're defining this function
-        self.module.extern_symbols.remove(&self.current_func_name);
-
-        // After `vla_marks.clear()`: the scope records the depth it starts
-        // at, which for the function scope has to be zero.
-        self.push_scope()
     }
 
     /// Whether a function body declares anything variably modified.
@@ -2299,23 +2228,47 @@ impl<'a> Linearizer<'a> {
     /// Linearize `func` as itself, or as `version`: a local function of the
     /// version's name, compiled for its ISA.
     pub(crate) fn linearize_function_as(&mut self, func: &FunctionDef, version: Option<FnVersion>) {
-        // Set current position for debug info (function definition location)
-        self.current_pos = Some(func.pos);
-
-        // C17 6.8.6.1p1, before anything is lowered: entering the scope of a
-        // variably modified identifier without executing its declaration
-        // leaves the object's size never computed. gcc holds a statement
-        // expression to the same rule.
-        let labels = self.check_jumps_into_protected_scopes(&func.body);
-
-        let c_name = self.str(func.name).to_string();
         let name = version
             .as_ref()
             .map_or_else(|| self.emitted_name(func.name), |v| v.name.clone());
-        let func_scope = self.reset_for_function(func, &name);
-        self.written_labels = labels.written;
-        self.label_cleanups = labels.cleanups;
+        let labels = self.check_jumps_into_protected_scopes(&func.body);
+        self.state = FunctionState {
+            current_pos: Some(func.pos),
+            current_func_name: name.clone(),
+            current_func_ident: func.name,
+            func_has_vla: Self::declares_vla(&func.body),
+            written_labels: labels.written,
+            label_cleanups: labels.cleanups,
+            current_calling_conv: func.calling_conv,
+            ..Default::default()
+        };
+        self.module.extern_symbols.remove(&name);
+        let func_scope = self.push_scope();
+        let saved_fp = (self.fp_rounding, self.trapping_math);
+        let ir_func = self.function_header(func, version, name);
+        self.bind_parameters(func, ir_func);
+        self.linearize_stmt(&func.body);
+        self.finish_body(func);
+        self.pop_scope(func_scope);
+        (self.fp_rounding, self.trapping_math) = saved_fp;
+        self.isa = self.target.x86_isa;
+        let mut ir_func = self.state.current_func.take().expect("function entry");
+        ir_func.next_pseudo = self.state.next_pseudo;
+        self.state = FunctionState::default();
+        ir_func.remove_unreachable_blocks();
+        if self.run_ssa {
+            ssa_convert_with_options(&mut ir_func, self.types, self.keep_debug_locals);
+            mem2reg(&mut ir_func);
+        }
+        self.module.add_function(ir_func);
+    }
 
+    fn function_header(
+        &mut self,
+        func: &FunctionDef,
+        version: Option<FnVersion>,
+        name: String,
+    ) -> Function {
         // The definition's own specifiers; the linkage, which an earlier
         // declaration may have made internal, is `is_static`.
         let is_static = func.is_static || version.is_some();
@@ -2326,9 +2279,6 @@ impl<'a> Linearizer<'a> {
             .storage_class
             .contains(crate::types::StorageClass::EXTERN);
 
-        // The definition is compiled under its own type's convention.
-        self.current_calling_conv = func.calling_conv;
-
         let mut ir_func = Function::new(name, func.return_type);
         if version.is_none()
             && self
@@ -2336,7 +2286,7 @@ impl<'a> Linearizer<'a> {
                 .lookup(func.name, crate::symbol::Namespace::Ordinary)
                 .is_some_and(|s| s.asm_label.is_some())
         {
-            ir_func.c_name = Some(c_name);
+            ir_func.c_name = Some(self.str(func.name).to_string());
         }
         ir_func.form = super::IrForm::Memory;
         ir_func.declared = Some(self.function_decl(func));
@@ -2351,9 +2301,8 @@ impl<'a> Linearizer<'a> {
             .as_ref()
             .and_then(|r| r.branch_protection())
             .unwrap_or(self.target.branch_protection);
-        let saved_fp = (self.fp_rounding, self.trapping_math);
-        self.fenv_access = func.attrs.fenv_access;
-        if self.fenv_access {
+        self.state.fenv_access = func.attrs.fenv_access;
+        if self.state.fenv_access {
             self.fp_rounding = crate::float::FpRounding::Dynamic;
             self.trapping_math = true;
         }
@@ -2398,7 +2347,7 @@ impl<'a> Linearizer<'a> {
         // and from the external one. A definition that *is* the external
         // definition, because some declaration of it says `extern`, is an
         // ordinary function and may name whatever any function may name.
-        self.current_func_is_inline_definition = is_inline_definition;
+        self.state.current_func_is_inline_definition = is_inline_definition;
 
         ir_func.is_static = is_static;
         ir_func.emit = !is_inline_definition;
@@ -2450,21 +2399,24 @@ impl<'a> Linearizer<'a> {
         ir_func.nocf_check = fn_type.is_some_and(|t| t.nocf_check);
         ir_func.vector_pcs = fn_type.is_some_and(|t| t.vector_pcs);
 
-        let ret_kind = self.types.kind(func.return_type);
+        ir_func
+    }
+
+    fn bind_parameters(&mut self, func: &FunctionDef, mut ir_func: Function) {
         // A vector is returned as its carrier, which is what the function
         // returns as far as anything below here is concerned; `return`
         // converts to it.
-        self.vector_return = self
+        self.state.vector_return = self
             .types
             .is_vector(func.return_type)
             .then_some(func.return_type);
-        let abi_return = self.abi_return_type(func.return_type, self.current_calling_conv);
+        let abi_return = self.abi_return_type(func.return_type, self.state.current_calling_conv);
         ir_func.return_type = abi_return;
         // Check if function returns a large struct
         // Large structs are returned via a hidden first parameter (sret)
         // that points to caller-allocated space
         let returns_large_struct =
-            self.returns_via_hidden_pointer(abi_return, self.current_calling_conv);
+            self.returns_via_hidden_pointer(abi_return, self.state.current_calling_conv);
 
         // Argument index offset: if returning large struct, first arg is hidden return pointer
         let arg_offset: u32 = if returns_large_struct { 1 } else { 0 };
@@ -2475,11 +2427,11 @@ impl<'a> Linearizer<'a> {
             let sret_pseudo = Pseudo::arg(sret_id, 0).with_name("__sret");
             ir_func.add_pseudo(sret_pseudo);
             ir_func.sret = Some(sret_id);
-            self.struct_return_ptr = Some(sret_id);
+            self.state.struct_return_ptr = Some(sret_id);
         }
 
-        if self.returns_reg_aggregate(abi_return, self.current_calling_conv) {
-            self.reg_aggregate_return_type = Some(abi_return);
+        if self.returns_reg_aggregate(abi_return, self.state.current_calling_conv) {
+            self.state.reg_aggregate_return_type = Some(abi_return);
         }
 
         // A complex value returned in registers (not via hidden sret pointer)
@@ -2487,7 +2439,7 @@ impl<'a> Linearizer<'a> {
         // bytes into the caller's `__cret` slot just as for register-returned
         // aggregates.
         ir_func.ret_is_address =
-            self.types.is_complex(func.return_type) && self.struct_return_ptr.is_none();
+            self.types.is_complex(func.return_type) && self.state.struct_return_ptr.is_none();
 
         // Add parameters
         // For struct/union parameters, we need to copy them to local storage
@@ -2519,7 +2471,7 @@ impl<'a> Linearizer<'a> {
             // A vector arrives as its carrier.
             let passed_as = match func.param_style {
                 _ if self.types.is_vector(param.typ) => {
-                    self.abi_type(param.typ, self.current_calling_conv)
+                    self.abi_type(param.typ, self.state.current_calling_conv)
                 }
                 ParamStyle::Prototype => param.typ,
                 ParamStyle::IdentifierList => self.types.default_argument_promote(param.typ),
@@ -2528,7 +2480,7 @@ impl<'a> Linearizer<'a> {
             // pointer, and the `Arg` is recorded as one: the back end types
             // each `Arg` by its parameter, and a `long double` pointer taken
             // for an x87 value is read as one.
-            let conv = self.current_calling_conv;
+            let conv = self.state.current_calling_conv;
             let by_reference = self.passed_by_reference(passed_as, conv);
             let carried = if by_reference
                 && !matches!(
@@ -2601,7 +2553,7 @@ impl<'a> Linearizer<'a> {
                 // size, and the prologue writes them into the local -- so it
                 // must not also get the small-struct store below, which would
                 // overwrite what the prologue just put there.
-                let class = get_abi_for_conv(self.current_calling_conv, self.target)
+                let class = get_abi_for_conv(self.state.current_calling_conv, self.target)
                     .classify_param(param.typ, self.types);
                 let is_hfa_param = matches!(
                     class,
@@ -2667,8 +2619,7 @@ impl<'a> Linearizer<'a> {
             }
         }
 
-        self.current_func = Some(ir_func);
-        self.cfg_edges.clear();
+        self.state.current_func = Some(ir_func);
 
         // Create entry block
         let entry_bb = self.alloc_bb();
@@ -2715,9 +2666,9 @@ impl<'a> Linearizer<'a> {
                 }
             }
         }
+    }
 
-        // Linearize body
-        self.linearize_stmt(&func.body);
+    fn finish_body(&mut self, func: &FunctionDef) {
         self.check_label_references();
 
         // The address-taken set is complete only now, so the dispatch block's
@@ -2731,7 +2682,7 @@ impl<'a> Linearizer<'a> {
 
         // Ensure function ends with a return
         if !self.is_terminated() {
-            if ret_kind == TypeKind::Void {
+            if self.types.kind(func.return_type) == TypeKind::Void {
                 self.emit(Instruction::ret(None));
             } else {
                 // Return 0 as default, widened to actual return type. An
@@ -2747,46 +2698,6 @@ impl<'a> Linearizer<'a> {
                 self.emit(Instruction::ret_typed(Some(zero), ret_type, ret_size));
             }
         }
-
-        // Nothing is emitted for code no path reaches, at any level: see
-        // `Function::remove_unreachable_blocks`. Before SSA, which then never
-        // sees a definition or a phi source in a block that cannot run.
-        if let Some(ref mut ir_func) = self.current_func {
-            ir_func.remove_unreachable_blocks();
-        }
-
-        if let Some(ref mut ir_func) = self.current_func {
-            // Every id the linearizer handed out is below its counter; from
-            // here on the function allocates its own.
-            ir_func.next_pseudo = self.next_pseudo;
-            if self.run_ssa {
-                ssa_convert_with_options(ir_func, self.types, self.keep_debug_locals);
-                // Drop func.locals entries whose Sym is now unused, so the
-                // backend regalloc allocates no stack slot for them.
-                mem2reg(ir_func);
-            }
-        }
-
-        // Pop function-level scope. Its VLA release is a no-op: the body's
-        // own block scope dropped every mark, and the block is terminated by
-        // the return above -- which is what must happen, since SSA has
-        // already run over the function by this point.
-        self.pop_scope(func_scope);
-        self.fenv_access = false;
-        (self.fp_rounding, self.trapping_math) = saved_fp;
-
-        // Add function to module
-        if let Some(ir_func) = self.current_func.take() {
-            self.module.add_function(ir_func);
-        }
-        // Clear per-function state so file-scope lowering after a function
-        // never reads stale values (e.g. `__func__` at file scope).
-        self.current_func_name.clear();
-        self.current_func_ident = StringId::EMPTY;
-        self.current_func_name_label = None;
-        self.current_func_is_inline_definition = false;
-        self.current_pos = None;
-        self.full_expr_temps.clear();
     }
 
     // Statement linearization
@@ -2890,7 +2801,7 @@ impl<'a> Linearizer<'a> {
         let src_addr = self.linearize_lvalue(e);
         let src_addr = self.readable_storage(src_addr, self.expr_type(e));
         let struct_size = self.types.value_bits(ret_type);
-        let abi = get_abi_for_conv(self.current_calling_conv, self.target);
+        let abi = get_abi_for_conv(self.state.current_calling_conv, self.target);
         let ret_class = abi.classify_return(ret_type, self.types);
 
         // The three classes no pair of general registers can carry: an x87
@@ -3104,9 +3015,9 @@ impl<'a> Linearizer<'a> {
     // A deferred builtin queries its operand without executing it. Leave
     // its temporary computations removable once the query is resolved.
     fn unevaluated(&mut self, f: impl FnOnce(&mut Self) -> PseudoId) -> PseudoId {
-        let saved = std::mem::take(&mut self.fenv_access);
+        let saved = std::mem::take(&mut self.state.fenv_access);
         let result = f(self);
-        self.fenv_access = saved;
+        self.state.fenv_access = saved;
         result
     }
 
@@ -3200,7 +3111,7 @@ impl<'a> Linearizer<'a> {
                 !self.reads_volatile(expr)
                     && (!speculative
                         || self.symbols.get(*sym_id).is_enum_constant()
-                        || self.locals.contains_key(sym_id)
+                        || self.state.locals.contains_key(sym_id)
                         || self.is_mapped_global(*sym_id))
             }
 
@@ -3510,6 +3421,7 @@ impl<'a> Linearizer<'a> {
     /// which is how `t = c ? u : v` on an eight-byte struct segfaulted.
     pub(crate) fn rvalue_addr(&mut self, val: PseudoId, typ: TypeId) -> PseudoId {
         let slot_is_the_value = self
+            .state
             .current_func
             .as_ref()
             .and_then(|f| f.get_pseudo(val))
@@ -3636,7 +3548,7 @@ impl<'a> Linearizer<'a> {
             TypeKind::Enum | TypeKind::Struct | TypeKind::Union
         ) && !self.types.is_composite_complete(typ);
         if incomplete {
-            let pos = self.current_pos.unwrap_or_default();
+            let pos = self.state.current_pos.unwrap_or_default();
             // gcc's words for a value of an SVE builtin type, which only
             // SVE code could load or store.
             if self.types.sve_name(typ).is_some() {
@@ -3706,7 +3618,7 @@ impl<'a> Linearizer<'a> {
             }
             ExprKind::Ident(symbol_id) => {
                 self.check_inline_static_reference(*symbol_id);
-                let local = self.locals.get(symbol_id).cloned();
+                let local = self.state.locals.get(symbol_id).cloned();
                 let (sym, typ) = match local {
                     Some(LocalVarInfo {
                         binding: LocalBinding::Frame { sym, storage },
@@ -4186,7 +4098,13 @@ impl<'a> Linearizer<'a> {
                 let dim_sym_id = self.alloc_pseudo();
                 let dim_var_name = format!("__vla_dim{}_{}.{}", dim_idx, name, dim_sym_id.0);
                 dim_idx += 1;
-                self.synthetic_local(dim_sym_id, dim_var_name, ulong_type, self.current_bb, None);
+                self.synthetic_local(
+                    dim_sym_id,
+                    dim_var_name,
+                    ulong_type,
+                    self.state.current_bb,
+                    None,
+                );
 
                 // Widen to 64-bit before storing.
                 let dim_expr_typ = size_expr.typ.unwrap_or(self.types.int_id);
@@ -4609,12 +4527,13 @@ impl<'a> Linearizer<'a> {
     /// locals first and falling back to extents preserved across a popped
     /// scope (such as a GNU statement expression whose value escaped).
     pub(crate) fn vm_groups_of(&self, sym: SymbolId) -> Option<&[VmArrayGroup]> {
-        if let Some(info) = self.locals.get(&sym) {
+        if let Some(info) = self.state.locals.get(&sym) {
             if !info.vm_groups.is_empty() {
                 return Some(&info.vm_groups);
             }
         }
-        self.escaped_vm_groups
+        self.state
+            .escaped_vm_groups
             .get(&sym)
             .filter(|groups| !groups.is_empty())
             .map(Vec::as_slice)
@@ -4666,7 +4585,7 @@ impl<'a> Linearizer<'a> {
                             dim_sym_id,
                             dim_var_name,
                             ulong_type,
-                            self.current_bb,
+                            self.state.current_bb,
                             None,
                         );
                         dims.push(VmDim::Sym(dim_sym_id));
@@ -5097,7 +5016,7 @@ impl<'a> Linearizer<'a> {
 
         // The call is where the call expression is, not where its last
         // argument was: what the `error` and `warning` attributes report.
-        self.current_pos = Some(expr.pos);
+        self.state.current_pos = Some(expr.pos);
         let abi = get_abi_for_conv(conv, self.target);
         let param_classes: Vec<_> = arg_types_vec
             .iter()
@@ -5612,7 +5531,7 @@ impl<'a> Linearizer<'a> {
         // For locals, we need to save the old value before updating
         // because the pseudo will be reloaded from stack which gets overwritten
         let is_local = if let ExprKind::Ident(symbol_id) = &operand.kind {
-            self.locals.contains_key(symbol_id)
+            self.state.locals.contains_key(symbol_id)
         } else {
             false
         };
@@ -5910,7 +5829,7 @@ impl<'a> Linearizer<'a> {
     }
 
     pub(crate) fn runtime_scope(&self) -> ConstScope {
-        if self.fenv_access {
+        if self.state.fenv_access {
             ConstScope::Observed
         } else if self.fp_rounding == crate::float::FpRounding::Dynamic {
             ConstScope::Dynamic
@@ -6202,7 +6121,7 @@ impl<'a> Linearizer<'a> {
     /// `__PRETTY_FUNCTION__`, creating it once per function in `.rodata`
     /// outside the string-literal pool (C17 6.4.2.2p1).
     pub(crate) fn func_name_label(&mut self) -> String {
-        if let Some(ref label) = self.current_func_name_label {
+        if let Some(ref label) = self.state.current_func_name_label {
             return label.clone();
         }
         // The name as written, not an asm label: `int f(void) __asm__("g")`
@@ -6210,10 +6129,10 @@ impl<'a> Linearizer<'a> {
         // byte-per-char payload representation that `.rodata` emission and
         // `strdata` constant folding both expect.
         let payload =
-            crate::token::lexer::bytes_payload(self.str(self.current_func_ident).as_bytes());
+            crate::token::lexer::bytes_payload(self.str(self.state.current_func_ident).as_bytes());
         let label = self.module.add_func_name_string(payload);
-        if !self.current_func_name.is_empty() {
-            self.current_func_name_label = Some(label.clone());
+        if !self.state.current_func_name.is_empty() {
+            self.state.current_func_name_label = Some(label.clone());
         }
         label
     }
@@ -6260,10 +6179,10 @@ impl<'a> Linearizer<'a> {
             }
         }
         if let ExprKind::Assign { op, target, value } = &expr.kind {
-            let prev_pos = self.current_pos;
-            self.current_pos = Some(expr.pos);
+            let prev_pos = self.state.current_pos;
+            self.state.current_pos = Some(expr.pos);
             let res = self.emit_assign_discarded(*op, target, value);
-            self.current_pos = prev_pos;
+            self.state.current_pos = prev_pos;
             return res;
         }
         self.linearize_expr(expr)
@@ -6273,7 +6192,7 @@ impl<'a> Linearizer<'a> {
     /// then reported at `pos`: it has no storage to read, write or locate,
     /// which only SVE code could give it.
     pub(crate) fn sve_object_used(&self, symbol_id: SymbolId, pos: Position) -> bool {
-        let used = self.sve_locals.contains(&symbol_id);
+        let used = self.state.sve_locals.contains(&symbol_id);
         if used {
             crate::diag::error(pos, "this operation requires the SVE ISA extension");
         }
@@ -6298,7 +6217,7 @@ impl<'a> Linearizer<'a> {
         }
 
         // Check if it's a local variable
-        if let Some(local) = self.locals.get(&symbol_id).cloned() {
+        if let Some(local) = self.state.locals.get(&symbol_id).cloned() {
             let place = match local.binding {
                 // A `va_list` parameter where `va_list` is an array: the
                 // caller's argument decayed, so the slot holds a pointer to
@@ -6345,7 +6264,9 @@ impl<'a> Linearizer<'a> {
     /// object spelled like the static has a local binding and is the
     /// function's own object, not the static.
     pub(crate) fn inline_static_reference(&self, symbol_id: SymbolId) -> Option<String> {
-        if !self.current_func_is_inline_definition || self.locals.contains_key(&symbol_id) {
+        if !self.state.current_func_is_inline_definition
+            || self.state.locals.contains_key(&symbol_id)
+        {
             return None;
         }
         let name = self.symbol_name(symbol_id);
@@ -6361,11 +6282,11 @@ impl<'a> Linearizer<'a> {
         let Some(name) = self.inline_static_reference(symbol_id) else {
             return;
         };
-        if let Some(pos) = self.current_pos {
+        if let Some(pos) = self.state.current_pos {
             crate::diag::pedwarn_default_args(
                 pos,
                 "'{0}' is static but used in inline function '{1}' which is not static",
-                &[name.as_str(), self.current_func_name.as_str()],
+                &[name.as_str(), self.state.current_func_name.as_str()],
             );
         }
     }
@@ -6894,7 +6815,7 @@ impl<'a> Linearizer<'a> {
     fn materialize_compound_literal(&mut self, typ: TypeId, elements: &[InitElement]) -> PseudoId {
         let sym_id = self.alloc_pseudo();
         let name = format!(".compound_literal.{}", sym_id.0);
-        self.named_local(sym_id, name, typ, self.current_bb, None);
+        self.named_local(sym_id, name, typ, self.state.current_bb, None);
         if matches!(
             self.types.kind(typ),
             TypeKind::Struct | TypeKind::Union | TypeKind::Array | TypeKind::Vector
@@ -6931,7 +6852,7 @@ impl<'a> Linearizer<'a> {
                 let conv = if self.types.is_ms_va_list(self.expr_type(ap)) {
                     CallingConv::Win64
                 } else {
-                    self.current_calling_conv
+                    self.state.current_calling_conv
                 };
                 let carrier = self.vector_carrier(*arg_type, conv);
                 let fetched = Expr {
@@ -7156,9 +7077,9 @@ impl<'a> Linearizer<'a> {
                 // returns, not until the current block exits (GCC PR65958).
                 // Invalidate any currently open VLA stack marks captured before
                 // this allocation so leaving those scopes does not reclaim it.
-                for m in &mut self.vla_marks {
+                for m in &mut self.state.vla_marks {
                     if let Some(mark) = m.mark.take() {
-                        self.pinned_vla_marks.insert(mark);
+                        self.state.pinned_vla_marks.insert(mark);
                     }
                 }
                 result
@@ -7808,7 +7729,7 @@ impl<'a> Linearizer<'a> {
         }
         // Check if this is a VLA variable - need runtime sizeof
         if let ExprKind::Ident(symbol_id) = &inner_expr.kind {
-            if let Some(info) = self.locals.get(symbol_id).cloned() {
+            if let Some(info) = self.state.locals.get(symbol_id).cloned() {
                 if let (Some(size_sym), Some(elem_type)) = (info.vla_size_sym, info.vla_elem_type) {
                     // VLA: compute sizeof at runtime as num_elements * sizeof(element)
                     let result_typ = self.types.ulong_id;
@@ -7879,6 +7800,7 @@ impl<'a> Linearizer<'a> {
     /// The recorded extent of a variably-modified typedef, one level in.
     fn linearize_vm_typedef_extent(&mut self, symbol_id: &SymbolId, level: &u32) -> PseudoId {
         let dim = self
+            .state
             .vm_typedef_dims
             .get(symbol_id)
             .and_then(|dims| dims.get(*level as usize))
@@ -7970,7 +7892,7 @@ impl<'a> Linearizer<'a> {
 
     pub(crate) fn linearize_expr(&mut self, expr: &Expr) -> PseudoId {
         // Set current position for debug info
-        self.current_pos = Some(expr.pos);
+        self.state.current_pos = Some(expr.pos);
 
         // Every rvalue read of an `_Atomic` object is itself an atomic
         // operation (C17 6.7.3). This is the single funnel for reads, so
@@ -8259,11 +8181,11 @@ impl<'a> Linearizer<'a> {
 
             // A range's value, evaluated where the first copy kept is and
             // read again at every other.
-            ExprKind::RangeValue { id, value } => match self.range_values.get(id) {
+            ExprKind::RangeValue { id, value } => match self.state.range_values.get(id) {
                 Some(&evaluated) => evaluated,
                 None => {
                     let evaluated = self.linearize_expr(value);
-                    self.range_values.insert(*id, evaluated);
+                    self.state.range_values.insert(*id, evaluated);
                     evaluated
                 }
             },
@@ -8355,7 +8277,7 @@ impl<'a> Linearizer<'a> {
                 // collected for that switch. Hiding the enclosing switches
                 // keeps the lowering from placing it there anyway; a switch
                 // wholly inside the statement expression still pushes its own.
-                let enclosing_switches = std::mem::take(&mut self.switch_stack);
+                let enclosing_switches = std::mem::take(&mut self.state.switch_stack);
                 // Linearize all the statements first
                 for item in stmts {
                     match item {
@@ -8372,7 +8294,7 @@ impl<'a> Linearizer<'a> {
                 // -- or one a cleanup run below changes.
                 let value = self.linearize_expr(result);
                 let value = self.detach_value(value, self.expr_type(result));
-                self.switch_stack = enclosing_switches;
+                self.state.switch_stack = enclosing_switches;
                 self.pop_scope(scope);
                 value
             }

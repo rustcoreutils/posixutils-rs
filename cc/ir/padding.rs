@@ -327,7 +327,7 @@ impl Linearizer<'_> {
 
     /// End the current block with a branch to `target`.
     fn branch_to(&mut self, target: BasicBlockId) {
-        if let Some(current) = self.current_bb {
+        if let Some(current) = self.state.current_bb {
             self.emit(Instruction::br(target));
             self.link_bb(current, target);
         }

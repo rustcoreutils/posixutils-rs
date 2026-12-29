@@ -104,7 +104,7 @@ coverage or creates another parallel representation fails this review.
   recovery. Derive string and ID builtin recognition from one table.
   Group pending attributes by declaration and declarator lifetime. Test
   nested type names, comma declarations, shadowing and target queries.
-- [ ] **C3 — Function construction.** Replace reset lists with fresh
+- [x] **C3 — Function construction.** Replace reset lists with fresh
   per-function state. Split parameter setup, body and exits along their
   existing ownership boundaries. Reuse checked label facts if simpler.
   Verify adjacent functions and target clones, VLA bounds evaluated once,

@@ -191,22 +191,25 @@ impl<'a> super::linearize::Linearizer<'a> {
                     let expr_typ = self.expr_type(e);
                     // Get the function's actual return type for proper conversion
                     let func_ret_type = self
+                        .state
                         .current_func
                         .as_ref()
                         .map(|f| f.return_type)
                         .unwrap_or(expr_typ);
 
-                    if let (Some(vec), None) = (self.vector_return, self.struct_return_ptr) {
+                    if let (Some(vec), None) =
+                        (self.state.vector_return, self.state.struct_return_ptr)
+                    {
                         // A vector returned in a register, as its carrier's
                         // bits; one returned in memory takes the sret path.
                         let addr = self.vector_addr(e);
-                        let conv = self.current_calling_conv;
+                        let conv = self.state.current_calling_conv;
                         let val = self.vector_return_value(addr, vec, func_ret_type, conv);
                         let size = self.types.value_bits(func_ret_type);
                         self.emit_return(Instruction::ret_typed(Some(val), func_ret_type, size));
-                    } else if let Some(sret_ptr) = self.struct_return_ptr {
+                    } else if let Some(sret_ptr) = self.state.struct_return_ptr {
                         self.emit_sret_return(e, sret_ptr, func_ret_type);
-                    } else if let Some(ret_type) = self.reg_aggregate_return_type {
+                    } else if let Some(ret_type) = self.state.reg_aggregate_return_type {
                         self.emit_reg_aggregate_return(e, ret_type);
                     } else if self.types.kind(func_ret_type) == TypeKind::Void {
                         // GNU C `return f();` in a void function, `f` void
@@ -243,8 +246,8 @@ impl<'a> super::linearize::Linearizer<'a> {
             }
 
             Stmt::Break(_) => {
-                if let Some(&target) = self.break_targets.last() {
-                    if self.current_bb.is_some() {
+                if let Some(&target) = self.state.break_targets.last() {
+                    if self.state.current_bb.is_some() {
                         self.leave_scopes(ScopeExit::Break);
                         self.unwind_vla_marks(JumpKind::Break);
                         self.end_lifetimes_for_break();
@@ -255,8 +258,8 @@ impl<'a> super::linearize::Linearizer<'a> {
             }
 
             Stmt::Continue(_) => {
-                if let Some(&target) = self.continue_targets.last() {
-                    if self.current_bb.is_some() {
+                if let Some(&target) = self.state.continue_targets.last() {
+                    if self.state.current_bb.is_some() {
                         self.leave_scopes(ScopeExit::Continue);
                         self.unwind_vla_marks(JumpKind::Continue);
                         self.end_lifetimes_for_continue();
@@ -286,15 +289,15 @@ impl<'a> super::linearize::Linearizer<'a> {
                 let void_ptr = self.types.void_ptr_id;
                 self.emit(Instruction::store(addr, slot, 0, void_ptr, self.ptr_bits()));
                 self.emit(Instruction::br(dispatch_bb));
-                if let Some(current) = self.current_bb {
+                if let Some(current) = self.state.current_bb {
                     self.link_bb(current, dispatch_bb);
                 }
-                self.current_bb = None;
+                self.state.current_bb = None;
             }
 
             Stmt::Goto { label, pos } => {
                 let target = self.refer_to_label(*label, *pos);
-                if self.current_bb.is_some() {
+                if self.state.current_bb.is_some() {
                     self.leave_scopes(ScopeExit::Goto(*label));
                     self.release_vla_scopes_for_goto(target);
                     self.link_to_merge_if_needed(target);
@@ -302,7 +305,7 @@ impl<'a> super::linearize::Linearizer<'a> {
 
                 // Set current_bb to None - any subsequent code until a label is dead
                 // emit() will safely skip when current_bb is None
-                self.current_bb = None;
+                self.state.current_bb = None;
             }
 
             Stmt::Labeled { labels, stmt } => {
@@ -331,7 +334,7 @@ impl<'a> super::linearize::Linearizer<'a> {
                 goto_labels,
             } => {
                 // The statement's own position until an operand gives one.
-                self.current_pos = Some(*pos);
+                self.state.current_pos = Some(*pos);
                 self.linearize_asm(template, outputs, inputs, clobbers, goto_labels);
             }
         }
@@ -384,7 +387,9 @@ impl<'a> super::linearize::Linearizer<'a> {
                         .flat_map(|g| g.dims)
                         .filter(|d| matches!(d, VmDim::Sym(_)))
                         .collect();
-                    self.vm_typedef_dims.insert(declarator.symbol, variable);
+                    self.state
+                        .vm_typedef_dims
+                        .insert(declarator.symbol, variable);
                 }
                 continue;
             }
@@ -395,7 +400,7 @@ impl<'a> super::linearize::Linearizer<'a> {
             // reported (`sve_object_used`). A static or `extern` one, or an
             // initialized one, the parser has already refused.
             if self.types.sve_name(typ).is_some() {
-                self.sve_locals.insert(declarator.symbol);
+                self.state.sve_locals.insert(declarator.symbol);
                 continue;
             }
 
@@ -415,10 +420,10 @@ impl<'a> super::linearize::Linearizer<'a> {
             // linkage too (6.2.2p5), spelled `extern` or not.
             //
             // Falling through to the automatic-storage path below gave both a
-            // stack slot and, worse, an entry in `self.locals`, which is what
+            // stack slot and, worse, an entry in `self.state.locals`, which is what
             // every later reference consults -- so `extern int g;` read the
             // frame instead of `g`, and writes through it never reached the
-            // object. Leaving the name out of `self.locals` is the whole fix:
+            // object. Leaving the name out of `self.state.locals` is the whole fix:
             // `linearize_ident` and the store paths already treat an unknown
             // name as a global.
             //
@@ -493,13 +498,13 @@ impl<'a> super::linearize::Linearizer<'a> {
                 sym_id,
                 unique_name,
                 typ,
-                self.current_bb,
+                self.state.current_bb,
                 declarator.explicit_align,
             );
 
             // Track in linearizer's locals map using SymbolId as key
             self.insert_local(declarator.symbol, LocalVarInfo::frame(sym_id, typ));
-            if let Some(func) = &mut self.current_func {
+            if let Some(func) = &mut self.state.current_func {
                 func.declared_locals.push(typ);
             }
 
@@ -603,6 +608,7 @@ impl<'a> super::linearize::Linearizer<'a> {
     /// depth and trimming any decayed outer array levels below `min_depth`.
     fn inherit_vm_groups(&mut self, symbol: SymbolId, typ: TypeId, init: &Expr) {
         if !self
+            .state
             .locals
             .get(&symbol)
             .is_some_and(|info| info.vm_groups.is_empty())
@@ -675,7 +681,7 @@ impl<'a> super::linearize::Linearizer<'a> {
                 }
             })
             .collect();
-        if let Some(info) = self.locals.get_mut(&symbol) {
+        if let Some(info) = self.state.locals.get_mut(&symbol) {
             info.vm_groups = shifted;
         }
     }
@@ -696,7 +702,7 @@ impl<'a> super::linearize::Linearizer<'a> {
         let name = self.symbol_name(symbol);
         let groups = self.record_vm_groups(typ, vla_sizes, &name);
         if !groups.is_empty() {
-            if let Some(info) = self.locals.get_mut(&symbol) {
+            if let Some(info) = self.state.locals.get_mut(&symbol) {
                 info.vm_groups = groups;
             }
         }
@@ -766,7 +772,7 @@ impl<'a> super::linearize::Linearizer<'a> {
             size_sym_id,
             size_var_name,
             ulong_type,
-            self.current_bb,
+            self.state.current_bb,
             None,
         );
 
@@ -825,7 +831,7 @@ impl<'a> super::linearize::Linearizer<'a> {
         // Register as a pointer variable, not as the array type. The VLA's
         // explicit alignment applies to the allocated elements above, not to
         // the hidden pointer slot holding their address.
-        self.named_local(sym_id, unique_name, ptr_type, self.current_bb, None);
+        self.named_local(sym_id, unique_name, ptr_type, self.state.current_bb, None);
 
         // Store the Alloca result (pointer) into the VLA symbol
         let store_insn = Instruction::store(alloca_result, sym_id, 0, ptr_type, self.ptr_bits());
@@ -880,17 +886,17 @@ impl<'a> super::linearize::Linearizer<'a> {
         // C99 6.7.4p3: an inline definition shall not define a modifiable
         // object with static storage duration. gcc only warns, in its own
         // words -- an error under `-pedantic-errors`.
-        if self.current_func_is_inline_definition {
+        if self.state.current_func_is_inline_definition {
             let is_const = self
                 .types
                 .modifiers(declarator.typ)
                 .contains(TypeModifiers::CONST);
             if !is_const {
-                if let Some(pos) = self.current_pos {
+                if let Some(pos) = self.state.current_pos {
                     crate::diag::pedwarn_default_args(
                         pos,
                         "'{0}' is static but declared in inline function '{1}' which is not static",
-                        &[name_str.as_str(), self.current_func_name.as_str()],
+                        &[name_str.as_str(), self.state.current_func_name.as_str()],
                     );
                 }
             }
@@ -899,10 +905,10 @@ impl<'a> super::linearize::Linearizer<'a> {
         // Generate unique global name: funcname.varname.counter
         let global_name = format!(
             "{}.{}.{}",
-            self.current_func_name, name_str, self.static_local_counter
+            self.state.current_func_name, name_str, self.static_local_counter
         );
         self.static_local_counter += 1;
-        if let Some(func) = &mut self.current_func {
+        if let Some(func) = &mut self.state.current_func {
             func.static_locals.push(global_name.clone());
         }
         if let Some(statics) = &mut self.clone_statics {
@@ -1170,9 +1176,9 @@ impl<'a> super::linearize::Linearizer<'a> {
                         // where the member was not declared so.
                         let inherits_volatile =
                             (object_quals | visit.quals).contains(TypeModifiers::VOLATILE);
-                        let outer_volatile_object = self.volatile_init_object;
+                        let outer_volatile_object = self.state.volatile_init_object;
                         if inherits_volatile {
-                            self.volatile_init_object = Some(base_sym);
+                            self.state.volatile_init_object = Some(base_sym);
                         }
 
                         match visit.kind {
@@ -1204,7 +1210,7 @@ impl<'a> super::linearize::Linearizer<'a> {
                                 }
                             }
                         }
-                        self.volatile_init_object = outer_volatile_object;
+                        self.state.volatile_init_object = outer_volatile_object;
                     }
                 }
             }
@@ -1514,7 +1520,7 @@ impl<'a> super::linearize::Linearizer<'a> {
         let exit_bb = self.alloc_bb();
 
         // Jump to condition
-        if let Some(current) = self.current_bb {
+        if let Some(current) = self.state.current_bb {
             if !self.is_terminated() {
                 self.emit(Instruction::br(cond_bb));
                 self.link_bb(current, cond_bb);
@@ -1528,22 +1534,22 @@ impl<'a> super::linearize::Linearizer<'a> {
         self.branch_on_condition(cond, body_bb, exit_bb);
 
         // Body block
-        self.break_targets.push(exit_bb);
-        self.continue_targets.push(cond_bb);
+        self.state.break_targets.push(exit_bb);
+        self.state.continue_targets.push(cond_bb);
 
         self.switch_bb(body_bb);
         self.linearize_stmt(body);
         if !self.is_terminated() {
             // After linearizing body, current_bb may be different from body_bb
             // (e.g., if body contains nested loops). Link the CURRENT block to cond_bb.
-            if let Some(current) = self.current_bb {
+            if let Some(current) = self.state.current_bb {
                 self.emit(Instruction::br(cond_bb));
                 self.link_bb(current, cond_bb);
             }
         }
 
-        self.break_targets.pop();
-        self.continue_targets.pop();
+        self.state.break_targets.pop();
+        self.state.continue_targets.pop();
 
         // Exit block
         self.switch_bb(exit_bb);
@@ -1555,7 +1561,7 @@ impl<'a> super::linearize::Linearizer<'a> {
         let exit_bb = self.alloc_bb();
 
         // Jump to body
-        if let Some(current) = self.current_bb {
+        if let Some(current) = self.state.current_bb {
             if !self.is_terminated() {
                 self.emit(Instruction::br(body_bb));
                 self.link_bb(current, body_bb);
@@ -1563,21 +1569,21 @@ impl<'a> super::linearize::Linearizer<'a> {
         }
 
         // Body block
-        self.break_targets.push(exit_bb);
-        self.continue_targets.push(cond_bb);
+        self.state.break_targets.push(exit_bb);
+        self.state.continue_targets.push(cond_bb);
 
         self.switch_bb(body_bb);
         self.linearize_stmt(body);
         if !self.is_terminated() {
             // After linearizing body, current_bb may be different from body_bb
-            if let Some(current) = self.current_bb {
+            if let Some(current) = self.state.current_bb {
                 self.emit(Instruction::br(cond_bb));
                 self.link_bb(current, cond_bb);
             }
         }
 
-        self.break_targets.pop();
-        self.continue_targets.pop();
+        self.state.break_targets.pop();
+        self.state.continue_targets.pop();
 
         // Condition block
         self.switch_bb(cond_bb);
@@ -1619,7 +1625,7 @@ impl<'a> super::linearize::Linearizer<'a> {
         let exit_bb = self.alloc_bb();
 
         // Jump to condition
-        if let Some(current) = self.current_bb {
+        if let Some(current) = self.state.current_bb {
             if !self.is_terminated() {
                 self.emit(Instruction::br(cond_bb));
                 self.link_bb(current, cond_bb);
@@ -1640,8 +1646,8 @@ impl<'a> super::linearize::Linearizer<'a> {
         }
 
         // Body block
-        self.break_targets.push(exit_bb);
-        self.continue_targets.push(post_bb);
+        self.state.break_targets.push(exit_bb);
+        self.state.continue_targets.push(post_bb);
         self.switch_bb(body_bb);
 
         OpenFor {
@@ -1665,14 +1671,14 @@ impl<'a> super::linearize::Linearizer<'a> {
 
         if !self.is_terminated() {
             // After linearizing body, current_bb may be different from body_bb
-            if let Some(current) = self.current_bb {
+            if let Some(current) = self.state.current_bb {
                 self.emit(Instruction::br(post_bb));
                 self.link_bb(current, post_bb);
             }
         }
 
-        self.break_targets.pop();
-        self.continue_targets.pop();
+        self.state.break_targets.pop();
+        self.state.continue_targets.pop();
 
         // Post block
         self.switch_bb(post_bb);
@@ -1686,7 +1692,7 @@ impl<'a> super::linearize::Linearizer<'a> {
         // from post_bb itself recorded an edge out of a block that no longer
         // holds the branch, and left the merge block that does hold it with an
         // unrecorded successor -- the loop then never terminated.
-        if let Some(current) = self.current_bb {
+        if let Some(current) = self.state.current_bb {
             self.emit(Instruction::br(cond_bb));
             self.link_bb(current, cond_bb);
         }
@@ -1730,7 +1736,7 @@ impl<'a> super::linearize::Linearizer<'a> {
         let exit_bb = self.alloc_bb();
 
         // Push exit block for break handling
-        self.break_targets.push(exit_bb);
+        self.state.break_targets.push(exit_bb);
 
         // Collect case labels and create basic blocks for each. C17 6.8.4.2p5
         // converts every label to `cmp_type`, and `conv` is that conversion:
@@ -1766,7 +1772,7 @@ impl<'a> super::linearize::Linearizer<'a> {
                 .iter()
                 .position(|&(lo, hi)| conv.contains(lo, hi, selector))
                 .map_or(default_target, |idx| case_bbs[idx]);
-            if let Some(current) = self.current_bb {
+            if let Some(current) = self.state.current_bb {
                 self.emit(Instruction::br(target));
                 self.link_bb(current, target);
             }
@@ -1809,7 +1815,7 @@ impl<'a> super::linearize::Linearizer<'a> {
             );
 
             // Link CFG edges from current block to all case/default/exit blocks
-            if let Some(current) = self.current_bb {
+            if let Some(current) = self.state.current_bb {
                 self.link_bb_many(current, switch_cases.iter().map(|&(_, _, bb)| bb));
                 self.link_bb(current, default_target);
                 if default_bb.is_none() {
@@ -1825,29 +1831,29 @@ impl<'a> super::linearize::Linearizer<'a> {
         // set `n` whatever `x` was. `None` is the same "nothing to emit into"
         // state `goto` leaves behind, and the first `case` restores a live
         // block via `switch_bb`.
-        self.current_bb = None;
+        self.state.current_bb = None;
 
         // The body is ordinary code; its `case` and `default` labels find
         // their blocks through the context pushed here, wherever they sit in
         // it. The index carries the collector's own conversion, so a label is
         // found under exactly the key the collector filed it under.
-        self.switch_stack.push(SwitchCtx {
+        self.state.switch_stack.push(SwitchCtx {
             index: CaseIndex::of(&case_values),
             case_bbs,
             default_bb,
         });
         self.linearize_stmt(body);
-        self.switch_stack.pop();
+        self.state.switch_stack.pop();
 
         // If not terminated after body, jump to exit
         if !self.is_terminated() {
-            if let Some(current) = self.current_bb {
+            if let Some(current) = self.state.current_bb {
                 self.emit(Instruction::br(exit_bb));
                 self.link_bb(current, exit_bb);
             }
         }
 
-        self.break_targets.pop();
+        self.state.break_targets.pop();
 
         // Exit block
         self.switch_bb(exit_bb);
@@ -1876,7 +1882,7 @@ impl<'a> super::linearize::Linearizer<'a> {
     /// the whole function has been walked -- the set is not complete until
     /// then, since `&&label` may appear after the `goto *` that reaches it.
     fn indirect_dispatch_block(&mut self) -> (BasicBlockId, PseudoId) {
-        if let Some(existing) = self.indirect_dispatch {
+        if let Some(existing) = self.state.indirect_dispatch {
             return existing;
         }
         let void_ptr = self.types.void_ptr_id;
@@ -1890,7 +1896,7 @@ impl<'a> super::linearize::Linearizer<'a> {
         );
 
         let dispatch_bb = self.alloc_bb();
-        let saved = self.current_bb;
+        let saved = self.state.current_bb;
         self.switch_bb(dispatch_bb);
         let loaded = self.alloc_pseudo();
         self.emit(Instruction::load(
@@ -1901,9 +1907,9 @@ impl<'a> super::linearize::Linearizer<'a> {
             self.ptr_bits(),
         ));
         self.emit(Instruction::indirect_br(loaded));
-        self.current_bb = saved;
+        self.state.current_bb = saved;
 
-        self.indirect_dispatch = Some((dispatch_bb, slot));
+        self.state.indirect_dispatch = Some((dispatch_bb, slot));
         (dispatch_bb, slot)
     }
 
@@ -1916,11 +1922,11 @@ impl<'a> super::linearize::Linearizer<'a> {
     /// operands (e.g. `sizeof(({ L: x; }))`). Undefined labels have already
     /// been diagnosed by `parse::stmt_check`.
     pub(crate) fn check_label_references(&mut self) {
-        for (label, _pos) in std::mem::take(&mut self.label_refs) {
-            if self.defined_labels.contains(&label) {
+        for (label, _pos) in std::mem::take(&mut self.state.label_refs) {
+            if self.state.defined_labels.contains(&label) {
                 continue;
             }
-            if self.written_labels.contains(&label) {
+            if self.state.written_labels.contains(&label) {
                 self.place_unevaluated_label(label);
             }
         }
@@ -1935,12 +1941,12 @@ impl<'a> super::linearize::Linearizer<'a> {
     /// expression, which is gcc's one error, and gcc accepts `&&L`, whose
     /// address has to name some block.
     fn place_unevaluated_label(&mut self, label: LabelId) {
-        let resume = self.current_bb;
+        let resume = self.state.current_bb;
         let label_bb = self.get_or_create_label(label);
         self.switch_bb(label_bb);
         self.emit(Instruction::new(Opcode::Unreachable).with_type(self.types.void_id));
-        self.defined_labels.insert(label);
-        self.current_bb = resume;
+        self.state.defined_labels.insert(label);
+        self.state.current_bb = resume;
     }
 
     /// Link the dispatch block to every label whose address was taken.
@@ -1956,9 +1962,9 @@ impl<'a> super::linearize::Linearizer<'a> {
     /// dispatch while the address lives on; and the mark is what tells the
     /// inliner which symbols name blocks it has to rename.
     pub(crate) fn finish_indirect_dispatch(&mut self) {
-        for bb in self.addr_taken_labels.clone() {
+        for bb in self.state.addr_taken_labels.clone() {
             self.get_or_create_bb(bb).addr_taken = true;
-            if let Some((dispatch_bb, _)) = self.indirect_dispatch {
+            if let Some((dispatch_bb, _)) = self.state.indirect_dispatch {
                 self.link_bb(dispatch_bb, bb);
             }
         }
@@ -2393,7 +2399,9 @@ impl<'a> super::linearize::Linearizer<'a> {
             ExprKind::WideStringLit(units) | ExprKind::Utf32StringLit(units) => {
                 Some((PureStaticBase::Utf32StringLit(units.clone()), 0))
             }
-            ExprKind::FuncName => Some((PureStaticBase::FuncName(self.current_func_ident), 0)),
+            ExprKind::FuncName => {
+                Some((PureStaticBase::FuncName(self.state.current_func_ident), 0))
+            }
             ExprKind::Cast {
                 cast_type,
                 expr: inner,
@@ -2454,7 +2462,9 @@ impl<'a> super::linearize::Linearizer<'a> {
             ExprKind::WideStringLit(units) | ExprKind::Utf32StringLit(units) => {
                 Some((PureStaticBase::Utf32StringLit(units.clone()), 0))
             }
-            ExprKind::FuncName => Some((PureStaticBase::FuncName(self.current_func_ident), 0)),
+            ExprKind::FuncName => {
+                Some((PureStaticBase::FuncName(self.state.current_func_ident), 0))
+            }
             ExprKind::Ident(symbol_id) => {
                 Some((PureStaticBase::Global(self.global_name_of(*symbol_id)?), 0))
             }
@@ -2757,7 +2767,7 @@ impl<'a> super::linearize::Linearizer<'a> {
         let Some((lo, hi)) = self.case_bounds(expr, high) else {
             return;
         };
-        let Some(ctx) = self.switch_stack.last() else {
+        let Some(ctx) = self.state.switch_stack.last() else {
             return;
         };
         let Some(idx) = ctx.index.lookup(lo, hi) else {
@@ -2769,7 +2779,12 @@ impl<'a> super::linearize::Linearizer<'a> {
     /// Start the block of a `default` label, in the innermost `switch` being
     /// lowered. As for `case`, a stray one has been reported already.
     fn enter_default_label(&mut self) {
-        if let Some(bb) = self.switch_stack.last().and_then(|ctx| ctx.default_bb) {
+        if let Some(bb) = self
+            .state
+            .switch_stack
+            .last()
+            .and_then(|ctx| ctx.default_bb)
+        {
             self.fall_into_case_block(bb);
         }
     }
@@ -2779,7 +2794,7 @@ impl<'a> super::linearize::Linearizer<'a> {
     /// already end in a jump.
     fn fall_into_case_block(&mut self, bb: BasicBlockId) {
         if !self.is_terminated() {
-            if let Some(current) = self.current_bb {
+            if let Some(current) = self.state.current_bb {
                 self.emit(Instruction::br(bb));
                 self.link_bb(current, bb);
             }
@@ -2895,7 +2910,7 @@ impl<'a> super::linearize::Linearizer<'a> {
             return false;
         };
         let in_frame = matches!(
-            self.locals.get(x).map(|local| &local.binding),
+            self.state.locals.get(x).map(|local| &local.binding),
             Some(LocalBinding::Frame { .. })
         );
         let volatile = self
@@ -3019,7 +3034,7 @@ impl<'a> super::linearize::Linearizer<'a> {
         }
         // As `linearize_expr` would: the statement takes its position from
         // its operands, and a diagnostic about this one is reported there.
-        self.current_pos = Some(expr.pos);
+        self.state.current_pos = Some(expr.pos);
         if self.types.is_integer(typ) {
             let v = crate::constexpr::eval(self, ConstScope::Standard, expr)?;
             return Some(self.emit_const(v, typ));
@@ -3292,7 +3307,7 @@ impl<'a> super::linearize::Linearizer<'a> {
         // Process goto labels - map label names to BasicBlockIds. The AST
         // keeps no position per label, so a missing one is reported at the
         // statement.
-        let pos = self.current_pos.unwrap_or_default();
+        let pos = self.state.current_pos.unwrap_or_default();
         let ir_goto_labels: Vec<(BasicBlockId, String)> = goto_labels
             .iter()
             .map(|&label| {
@@ -3314,7 +3329,7 @@ impl<'a> super::linearize::Linearizer<'a> {
         // scope's own end, but a label edge branches straight past it -- so
         // the release goes in the edge block, which therefore has to exist
         // even when there is nothing to write back.
-        let releases_vlas = self.vla_marks.iter().any(|m| m.mark.is_some());
+        let releases_vlas = self.state.vla_marks.iter().any(|m| m.mark.is_some());
         let needs_edge_block = writes_back || releases_vlas;
         let label_edges: Vec<(BasicBlockId, BasicBlockId, String)> = ir_goto_labels
             .iter()
@@ -3346,7 +3361,7 @@ impl<'a> super::linearize::Linearizer<'a> {
         // For asm goto: add edges to all possible label targets
         // The asm may jump to any of these labels, so control flow can go there
         if !label_edges.is_empty() {
-            if let Some(current) = self.current_bb {
+            if let Some(current) = self.state.current_bb {
                 // After the asm instruction, we need a basic block for fall-through
                 // and edges to all goto targets
                 let fall_through = self.alloc_bb();
@@ -3385,7 +3400,7 @@ impl<'a> super::linearize::Linearizer<'a> {
                 }
 
                 // Switch to fall-through block for subsequent instructions
-                self.current_bb = Some(fall_through);
+                self.state.current_bb = Some(fall_through);
             }
         }
 
@@ -3503,10 +3518,10 @@ impl<'a> super::linearize::Linearizer<'a> {
     /// dropping it wrote an undefined register into `q`. Once the operand no
     /// longer names it, DCE removes whatever nothing else reads.
     fn asm_memory_operand(&self, addr: PseudoId) -> (PseudoId, i64) {
-        let Some(bb_id) = self.current_bb else {
+        let Some(bb_id) = self.state.current_bb else {
             return (addr, 0);
         };
-        let func = self.current_func.as_ref().expect("inside a function");
+        let func = self.state.current_func.as_ref().expect("inside a function");
         let Some(bb) = func.get_block(bb_id) else {
             return (addr, 0);
         };
@@ -3543,7 +3558,7 @@ impl<'a> super::linearize::Linearizer<'a> {
     /// storage is still live on the next iteration. The construct's own
     /// scope, which ends after its exit block, is what releases it.
     fn push_vla_mark(&mut self) {
-        if self.current_bb.is_none() {
+        if self.state.current_bb.is_none() {
             return;
         }
         let mark = self.alloc_reg_pseudo();
@@ -3552,10 +3567,10 @@ impl<'a> super::linearize::Linearizer<'a> {
                 .with_target(mark)
                 .with_type_and_size(self.types.void_ptr_id, self.ptr_bits()),
         );
-        self.vla_marks.push(super::linearize::VlaMark {
+        self.state.vla_marks.push(super::linearize::VlaMark {
             mark: Some(mark),
-            break_depth: self.break_targets.len(),
-            continue_depth: self.continue_targets.len(),
+            break_depth: self.state.break_targets.len(),
+            continue_depth: self.state.continue_targets.len(),
         });
     }
 
@@ -3572,8 +3587,8 @@ impl<'a> super::linearize::Linearizer<'a> {
     /// The restore goes *before* the branch, so the insertions into one block
     /// are applied back to front and the earlier indices stay valid.
     pub(crate) fn resolve_forward_goto_vla_restores(&mut self) {
-        if !self.pending_goto_vla.is_empty() {
-            let mut pending = std::mem::take(&mut self.pending_goto_vla);
+        if !self.state.pending_goto_vla.is_empty() {
+            let mut pending = std::mem::take(&mut self.state.pending_goto_vla);
             pending.sort_by_key(|p| (p.bb.0, std::cmp::Reverse(p.at)));
             let void_ptr = self.types.void_ptr_id;
             let ptr_bits = self.ptr_bits();
@@ -3584,13 +3599,13 @@ impl<'a> super::linearize::Linearizer<'a> {
                 let Some(Some(mark)) = p.marks.get(depth).copied() else {
                     continue;
                 };
-                if self.pinned_vla_marks.contains(&mark) {
+                if self.state.pinned_vla_marks.contains(&mark) {
                     continue;
                 }
                 let insn = Instruction::new(Opcode::StackRestore)
                     .with_src(mark)
                     .with_type_and_size(void_ptr, ptr_bits);
-                if let Some(func) = self.current_func.as_mut() {
+                if let Some(func) = self.state.current_func.as_mut() {
                     if let Some(bb) = func.get_block_mut(p.bb) {
                         if p.at <= bb.insns.len() {
                             bb.insns.insert(p.at, insn);
@@ -3603,15 +3618,15 @@ impl<'a> super::linearize::Linearizer<'a> {
         // Remove any `StackRestore` emitted lexically before a
         // `__builtin_alloca` inside the same VLA scope (e.g. a loop exit or
         // backward `goto` linearized before the `alloca`).
-        if !self.pinned_vla_marks.is_empty() {
-            if let Some(func) = self.current_func.as_mut() {
+        if !self.state.pinned_vla_marks.is_empty() {
+            if let Some(func) = self.state.current_func.as_mut() {
                 for bb in &mut func.blocks {
                     bb.insns.retain(|insn| {
                         !(insn.op == Opcode::StackRestore
                             && insn
                                 .src
                                 .first()
-                                .is_some_and(|m| self.pinned_vla_marks.contains(m)))
+                                .is_some_and(|m| self.state.pinned_vla_marks.contains(m)))
                     });
                 }
             }
@@ -3624,14 +3639,15 @@ impl<'a> super::linearize::Linearizer<'a> {
     /// address.
     fn goto_target_vla_depth(&self, target: &GotoTarget) -> Option<usize> {
         match target {
-            GotoTarget::Label(bb) => self.label_vla_depth.get(bb).copied(),
+            GotoTarget::Label(bb) => self.state.label_vla_depth.get(bb).copied(),
             // See [`GotoTarget::AnyAddressTaken`]: the deepest candidate is
             // the only depth that releases nothing another candidate still
             // needs.
             GotoTarget::AnyAddressTaken => self
+                .state
                 .addr_taken_labels
                 .iter()
-                .filter_map(|bb| self.label_vla_depth.get(bb).copied())
+                .filter_map(|bb| self.state.label_vla_depth.get(bb).copied())
                 .max(),
         }
     }
@@ -3642,18 +3658,18 @@ impl<'a> super::linearize::Linearizer<'a> {
     /// declaration scope and leaving a VLA scope are the same act.
     pub(crate) fn close_vla_scope(&mut self, scope: &Scope) {
         let entry = scope.vla_entry;
-        if self.vla_marks.len() <= entry {
+        if self.state.vla_marks.len() <= entry {
             return;
         }
         // The first mark the scope took is the stack as it stood on entry,
         // so one restore undoes all of them -- unless a `__builtin_alloca`
         // executed while this scope was live and pinned it (`mark == None`).
-        if let Some(mark) = self.vla_marks[entry].mark {
-            if !self.is_terminated() && self.current_bb.is_some() {
+        if let Some(mark) = self.state.vla_marks[entry].mark {
+            if !self.is_terminated() && self.state.current_bb.is_some() {
                 self.emit_stack_restore(mark);
             }
         }
-        self.vla_marks.truncate(entry);
+        self.state.vla_marks.truncate(entry);
     }
 
     /// Release every VLA scope a jump to the block `target` leaves.
@@ -3678,8 +3694,8 @@ impl<'a> super::linearize::Linearizer<'a> {
     /// Every jump that names a label goes through here: a `goto`, and each
     /// label edge of an `asm goto`.
     fn release_vla_scopes_for_goto(&mut self, target: BasicBlockId) {
-        if let Some(&depth) = self.label_vla_depth.get(&target) {
-            if let Some(mark) = self.vla_marks.get(depth).and_then(|m| m.mark) {
+        if let Some(&depth) = self.state.label_vla_depth.get(&target) {
+            if let Some(mark) = self.state.vla_marks.get(depth).and_then(|m| m.mark) {
                 self.emit_stack_restore(mark);
             }
         } else {
@@ -3692,19 +3708,21 @@ impl<'a> super::linearize::Linearizer<'a> {
     /// function. The restore goes where the current block ends now, which is
     /// ahead of the branch the caller is about to emit.
     fn defer_vla_restore(&mut self, target: GotoTarget) {
-        if self.vla_marks.is_empty() {
+        if self.state.vla_marks.is_empty() {
             return;
         }
-        let Some(current) = self.current_bb else {
+        let Some(current) = self.state.current_bb else {
             return;
         };
         let at = self
+            .state
             .current_func
             .as_ref()
             .and_then(|f| f.get_block(current))
             .map_or(0, |b| b.insns.len());
-        let marks = self.vla_marks.iter().map(|m| m.mark).collect();
-        self.pending_goto_vla
+        let marks = self.state.vla_marks.iter().map(|m| m.mark).collect();
+        self.state
+            .pending_goto_vla
             .push(crate::ir::linearize::PendingGotoVla {
                 target,
                 bb: current,
@@ -3737,8 +3755,9 @@ impl<'a> super::linearize::Linearizer<'a> {
             // A `break` leaves the innermost loop *or switch*, so it undoes
             // what was allocated inside that one.
             JumpKind::Break => {
-                let depth = self.break_targets.len();
-                self.vla_marks
+                let depth = self.state.break_targets.len();
+                self.state
+                    .vla_marks
                     .iter()
                     .find(|m| m.break_depth >= depth)
                     .and_then(|m| m.mark)
@@ -3747,8 +3766,9 @@ impl<'a> super::linearize::Linearizer<'a> {
             // switches out -- so it undoes everything allocated since the
             // loop began, not just since the switch did.
             JumpKind::Continue => {
-                let depth = self.continue_targets.len();
-                self.vla_marks
+                let depth = self.state.continue_targets.len();
+                self.state
+                    .vla_marks
                     .iter()
                     .find(|m| m.continue_depth >= depth)
                     .and_then(|m| m.mark)
@@ -3765,12 +3785,12 @@ impl<'a> super::linearize::Linearizer<'a> {
     /// defined -- `&&lbl` naming a label between the case labels of a
     /// `switch` included.
     fn place_label(&mut self, label: LabelId) {
-        self.defined_labels.insert(label);
+        self.state.defined_labels.insert(label);
         let label_bb = self.get_or_create_label(label);
 
         // If current block is not terminated, branch to label
         if !self.is_terminated() {
-            if let Some(current) = self.current_bb {
+            if let Some(current) = self.state.current_bb {
                 self.emit(Instruction::br(label_bb));
                 self.link_bb(current, label_bb);
             }
@@ -3790,8 +3810,10 @@ impl<'a> super::linearize::Linearizer<'a> {
         // this index names is always written first, since the
         // declaration that creates it lies between the label and the
         // jump.
-        if self.func_has_vla {
-            self.label_vla_depth.insert(label_bb, self.vla_marks.len());
+        if self.state.func_has_vla {
+            self.state
+                .label_vla_depth
+                .insert(label_bb, self.state.vla_marks.len());
         }
     }
 
@@ -3799,7 +3821,7 @@ impl<'a> super::linearize::Linearizer<'a> {
     /// `pos`. Recorded so `check_label_references` can insist the label
     /// exists.
     fn refer_to_label(&mut self, label: LabelId, pos: Position) -> BasicBlockId {
-        self.label_refs.push((label, pos));
+        self.state.label_refs.push((label, pos));
         self.get_or_create_label(label)
     }
 
@@ -3809,21 +3831,21 @@ impl<'a> super::linearize::Linearizer<'a> {
     /// The label becomes a branch target for every computed `goto` in the
     /// function, and the CFG has to say so or DCE deletes the block.
     pub(crate) fn take_label_address(&mut self, label: LabelId, pos: Position) -> Option<String> {
-        self.current_func.as_ref()?;
+        self.state.current_func.as_ref()?;
         let bb = self.refer_to_label(label, pos);
-        self.addr_taken_labels.push(bb);
-        if let Some(func) = &mut self.current_func {
+        self.state.addr_taken_labels.push(bb);
+        if let Some(func) = &mut self.state.current_func {
             func.takes_label_addr = true;
         }
-        Some(bb.label_symbol(&self.current_func_name))
+        Some(bb.label_symbol(&self.state.current_func_name))
     }
 
     pub(crate) fn get_or_create_label(&mut self, label: LabelId) -> BasicBlockId {
-        if let Some(&bb) = self.label_map.get(&label) {
+        if let Some(&bb) = self.state.label_map.get(&label) {
             bb
         } else {
             let bb = self.alloc_bb();
-            self.label_map.insert(label, bb);
+            self.state.label_map.insert(label, bb);
             // The block shows the label as written. Two local labels of one
             // spelling show alike, but they are two blocks.
             let name = self.str(label.name).to_string();

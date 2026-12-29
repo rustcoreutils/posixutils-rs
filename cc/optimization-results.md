@@ -156,3 +156,4 @@ Recheck changed assembly and all runtime assertions on each iteration.
 | select an address before matching conditional loads | 76 | 158 | 162 | pointed uses cmov or csel followed by a single load. The null unchosen arm stays safe. |
 | sink single-use division into its consuming branch | 51 | 160 | 164 | sink branches around divl or udiv for zero x. |
 | promote restricted loop accumulators with a zero-trip guard | 130 | 163 | 167 | accumulate loads p in the setup block and writes once in the exit block. The zero path skips both. |
+| forward loads across writes through independent restricted parameters | 15 | 166 | 170 | disjoint reads p once across the store to q. Potentially aliasing pointers retain the second read. |

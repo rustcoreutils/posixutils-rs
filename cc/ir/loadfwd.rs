@@ -291,6 +291,21 @@ impl<'a> MemOracle<'a> {
         let addr = store.src[0];
         let mut offset = store.offset;
         if addr != base {
+            // Two distinct pointer arguments cannot both access a modified
+            // object through independent bases if either is restricted.
+            if let (Some(a), Some(b)) = (
+                self.func.arg_value_type(base, self.types),
+                self.func.arg_value_type(addr, self.types),
+            ) {
+                use crate::types::{TypeKind, TypeModifiers};
+                if self.types.kind(a) == TypeKind::Pointer
+                    && self.types.kind(b) == TypeKind::Pointer
+                    && (self.types.modifiers(a) | self.types.modifiers(b))
+                        .contains(TypeModifiers::RESTRICT)
+                {
+                    return Some(true);
+                }
+            }
             let add = self.am.def(self.func, addr)?;
             if add.op != Opcode::Add || add.size.get() != 64 || add.src[0] != base {
                 return None;

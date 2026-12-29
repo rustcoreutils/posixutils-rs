@@ -617,8 +617,11 @@ where
         if aliases.regions.everywhere {
             return vec![aliases.aliasing(); n];
         }
-        let mut state: BTreeSet<usize> =
-            aliases.regions.live_in[b].iter().filter(aliasing).collect();
+        let mut state: BTreeSet<usize> = aliases.regions.live_in[b]
+            .iter()
+            .copied()
+            .filter(aliasing)
+            .collect();
         let events = &aliases.regions.events[b];
         let mut next = 0;
         let mut out = Vec::with_capacity(n);
@@ -647,6 +650,7 @@ where
         }
         aliases.regions.live_in[b]
             .iter()
+            .copied()
             .filter(|i| aliases.slot.contains_key(i))
             .collect()
     }

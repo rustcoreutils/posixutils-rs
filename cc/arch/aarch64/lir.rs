@@ -695,6 +695,8 @@ pub enum Aarch64Inst {
     // ========================================================================
     // Control Flow
     // ========================================================================
+    /// Range-checked dispatch to one local block per index.
+    JumpTable(Label, Vec<Label>, Reg),
     /// B - Unconditional branch
     B {
         target: Label,
@@ -1244,6 +1246,7 @@ impl Aarch64Inst {
             | Aarch64Inst::Sxtw { .. }
             | Aarch64Inst::Uxtb { .. }
             | Aarch64Inst::Uxth { .. }
+            | Aarch64Inst::JumpTable(..)
             | Aarch64Inst::B { .. }
             | Aarch64Inst::BrReg { .. }
             | Aarch64Inst::BCondFar { .. }
@@ -1371,6 +1374,7 @@ impl Aarch64Inst {
             | Aarch64Inst::Sxtw { .. }
             | Aarch64Inst::Uxtb { .. }
             | Aarch64Inst::Uxth { .. }
+            | Aarch64Inst::JumpTable(..)
             | Aarch64Inst::B { .. }
             | Aarch64Inst::BrReg { .. }
             | Aarch64Inst::BCond { .. }
@@ -1770,6 +1774,17 @@ impl EmitAsm for Aarch64Inst {
             Aarch64Inst::Uxtb { src, dst } => Self::emit_uxt("uxtb", src, dst, out),
             Aarch64Inst::Uxth { src, dst } => Self::emit_uxt("uxth", src, dst, out),
             // Control Flow
+            Aarch64Inst::JumpTable(base, table, index) => {
+                let base = base.name(target);
+                let _ = writeln!(
+                    out,
+                    "    adr x11, {base}\n    add x11, x11, {}, uxtw #2\n    br x11\n{base}:",
+                    index.name_for_size(32)
+                );
+                for dst in table {
+                    let _ = writeln!(out, "    b {}", dst.name(target));
+                }
+            }
             Aarch64Inst::B { target: lbl } => {
                 let _ = writeln!(out, "    b {}", lbl.name(target));
             }

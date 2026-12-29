@@ -648,6 +648,24 @@ impl Aarch64CodeGen {
                 return;
             }
         }
+        if self.base.optimizing && !self.base.branch_protection.bti {
+            if let Some((table, miss)) =
+                crate::arch::codegen::jump_table(insn, &self.base.current_fn)
+            {
+                self.push_lir(Aarch64Inst::Cmp {
+                    size: op_size,
+                    src1: val_reg,
+                    src2: GpOperand::Imm(table.len() as i64),
+                });
+                self.push_lir(Aarch64Inst::BCond {
+                    cond: CondCode::Uge,
+                    target: miss,
+                });
+                let base = self.next_unique_label("jt");
+                self.push_lir(Aarch64Inst::JumpTable(base, table, val_reg));
+                return;
+            }
+        }
         let cases = insn.extra().switch_cases.clone();
         let default_bb = insn.extra().switch_default;
         let unsigned = insn.typ.map(|t| types.is_unsigned(t));

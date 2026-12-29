@@ -850,6 +850,24 @@ impl X86_64CodeGen {
                 return;
             }
         }
+        if self.base.optimizing
+            && !self.base.cf_protection.branch
+            && self.current_indirect_branch == crate::machine::Thunk::Keep
+        {
+            if let Some((table, miss)) =
+                crate::arch::codegen::jump_table(insn, &self.base.current_fn)
+            {
+                self.emit_switch_cmp(op_size, table.len() as i64);
+                self.push_lir(X86Inst::Jcc {
+                    cc: CondCode::Uge,
+                    target: miss,
+                });
+                let base = Label::internal("jt", self.unique_label_counter);
+                self.unique_label_counter += 1;
+                self.push_lir(X86Inst::JumpTable(base, table));
+                return;
+            }
+        }
         let cases = insn.extra().switch_cases.clone();
         let default_bb = insn.extra().switch_default;
         let unsigned = insn.typ.map(|t| types.is_unsigned(t));

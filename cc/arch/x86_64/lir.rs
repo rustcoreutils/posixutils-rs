@@ -837,6 +837,8 @@ pub enum X86Inst {
     // ========================================================================
     // Control Flow
     // ========================================================================
+    /// Range-checked dispatch to one local block per index.
+    JumpTable(Label, Vec<Label>),
     /// JMP - Unconditional jump
     Jmp { target: Label },
 
@@ -1539,6 +1541,10 @@ impl X86Inst {
                     }
                 }
             }
+            X86Inst::JumpTable(..) => {
+                f(X86Reg::Gp(Reg::R10), RegAccess::ReadWrite);
+                f(X86Reg::Gp(Reg::R11), RegAccess::Write);
+            }
             X86Inst::Jmp { .. }
             | X86Inst::Jcc { .. }
             | X86Inst::Call { .. }
@@ -1718,6 +1724,13 @@ impl EmitAsm for X86Inst {
             }
 
             // Control Flow
+            X86Inst::JumpTable(base, table) => {
+                let base = base.name(target);
+                let _=writeln!(out,"    leaq {base}(%rip), %r11\n    movslq (%r11,%r10,4), %r10\n    addq %r11, %r10\n    jmp *%r10\n    .p2align 2\n{base}:");
+                for dst in table {
+                    let _ = writeln!(out, "    .long {}-{base}", dst.name(target));
+                }
+            }
             X86Inst::Jmp { target: lbl } => {
                 let _ = writeln!(out, "    jmp {}", lbl.name(target));
             }

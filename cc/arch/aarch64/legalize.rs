@@ -333,6 +333,7 @@ pub(super) fn legalize(inst: Aarch64Inst, out: &mut Vec<Aarch64Inst>) -> Result<
         | Aarch64Inst::Sxtw { .. }
         | Aarch64Inst::Uxtb { .. }
         | Aarch64Inst::Uxth { .. }
+        | Aarch64Inst::JumpTable(..)
         | Aarch64Inst::B { .. }
         | Aarch64Inst::BrReg { .. }
         | Aarch64Inst::BCond { .. }

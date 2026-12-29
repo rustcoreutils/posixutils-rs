@@ -10,7 +10,7 @@
 //
 
 use crate::arch::lir::{
-    is_private_name, Directive, EmitAsm, LirInst, OperandSize, SectionFlags, Symbol,
+    is_private_name, Directive, EmitAsm, Label, LirInst, OperandSize, SectionFlags, Symbol,
 };
 use crate::arch::DEFAULT_LIR_BUFFER_CAPACITY;
 use crate::float::{FloatVal, FpFormat};
@@ -2628,6 +2628,25 @@ pub(crate) fn switch_mask(
         mask |= 1i64 << lo;
     }
     Some((mask, hit, i.extra().switch_default?))
+}
+
+/// Dense, zero-based switches only. Cap table size and branch distance.
+pub(crate) fn jump_table(i: &Instruction, name: &str) -> Option<(Vec<Label>, Label)> {
+    let cases = &i.extra().switch_cases;
+    if !(8..=256).contains(&cases.len()) || i.size.get() != 32 {
+        return None;
+    }
+    let mut table = vec![None; cases.len()];
+    for &(lo, hi, dest) in cases {
+        if lo != hi {
+            return None;
+        }
+        *table.get_mut(usize::try_from(lo).ok()?)? = Some(Label::block(name, dest.0));
+    }
+    Some((
+        table.into_iter().collect::<Option<_>>()?,
+        Label::block(name, i.extra().switch_default?.0),
+    ))
 }
 
 /// Plan a `switch` dispatch: small switches (`< 8` cases) or untyped/no-default

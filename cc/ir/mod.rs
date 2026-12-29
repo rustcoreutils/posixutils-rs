@@ -2015,8 +2015,6 @@ pub struct Instruction {
     /// Set for every access the linearizer emits, from the type it is
     /// accessing, in `Linearizer::mark_volatile_access`.
     pub is_volatile: bool,
-    /// FENV_ACCESS makes the exception flags observable even for dead results.
-    pub preserve_fp: bool,
     /// For `Load` and `Store`: the address space of the object accessed --
     /// x86-64's `__seg_fs`/`__seg_gs`, which the backend reaches through
     /// the segment register. Set with [`Instruction::with_access`], which
@@ -2036,6 +2034,8 @@ pub struct Instruction {
 /// several times the size of the ones that need them.
 #[derive(Debug, Clone, Default)]
 pub struct InsnExtra {
+    /// FENV_ACCESS makes the exception flags observable even for dead results.
+    pub preserve_fp: bool,
     /// For calls: function name or pseudo
     pub func_name: Option<String>,
     /// For switch: case range to target block mapping, as `(lo, hi, block)`.
@@ -2115,6 +2115,7 @@ pub struct InsnExtra {
 
 /// What an instruction with no extra fields answers: every one empty.
 static NO_EXTRA: InsnExtra = InsnExtra {
+    preserve_fp: false,
     func_name: None,
     switch_cases: Vec::new(),
     switch_default: None,
@@ -2156,7 +2157,6 @@ impl Default for Instruction {
             src_typ: None,
             pos: None,
             is_volatile: false,
-            preserve_fp: false,
             addr_space: AddressSpace::Generic,
             extra: None,
         }
@@ -2487,7 +2487,7 @@ impl Instruction {
     pub fn effect(&self, types: Option<&TypeTable>) -> InsnEffect {
         if self.op.has_side_effects()
             || (self.op == Opcode::Load && self.access().observable())
-            || self.preserve_fp
+            || self.extra().preserve_fp
             || self.is_volatile_access()
         {
             return InsnEffect::Observable;

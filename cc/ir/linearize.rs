@@ -1521,7 +1521,7 @@ impl<'a> Linearizer<'a> {
     /// Add an instruction to the current basic block
     pub(crate) fn emit(&mut self, mut insn: Instruction) {
         if self.fenv_access && insn.effect(Some(self.types)) == super::InsnEffect::MayRaiseFp {
-            insn.preserve_fp = true;
+            insn.extra_mut().preserve_fp = true;
         }
         let insn = self.mark_volatile_access(insn);
         // An access to a scalar stored in reverse byte order becomes an

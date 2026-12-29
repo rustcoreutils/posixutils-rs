@@ -304,7 +304,7 @@ regardless of edge count. The request matches that formula exactly for
 **Follow-up.** Both targets now allocate only nonempty words in the
 upper triangle and visit only live candidates. Repeating the probe with
 the same limit, using a generated file and `/usr/bin/time -f '%e %M'`,
-gave these single-run compiler measurements on Linux x86-64.
+gave these single-run measurements at `2db42670` on Linux x86-64.
 
 | Branches | x86-64 seconds | Peak KiB | AArch64 seconds | Peak KiB |
 |---:|---:|---:|---:|---:|

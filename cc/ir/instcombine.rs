@@ -163,7 +163,7 @@ pub fn run(func: &mut Function, types: &TypeTable) -> bool {
 
     for (bb_idx, bb) in func.blocks.iter().enumerate() {
         for (insn_idx, insn) in bb.insns.iter().enumerate() {
-            if insn.preserve_fp {
+            if insn.extra().preserve_fp {
                 continue;
             }
             let Some(result) = try_simplify(insn, &consts, &facts) else {

@@ -137,7 +137,11 @@ helper. Documentation includes this table. No headers changed.
 
 ## D. Reach 80% weighted optimization coverage per architecture
 
-- [ ] **Propose the scorecard for maintainer review before scoring.**
+The [proposed scorecard](optimization.md) ranks 80 capabilities. The
+four reference builds pass the independent observer. Maintainer approval
+is pending. No c17 score has been assigned.
+
+- [x] **Propose the scorecard for maintainer review before scoring.**
   Inventory the optimization techniques used by pinned GCC and Clang/LLVM
   at `-O2`. Take the union and count equivalent techniques once. Include
   front-end simplifications, scalar and memory optimizations, interprocedural
@@ -146,7 +150,7 @@ helper. Documentation includes this table. No headers changed.
   generated-code examples and explicit success criteria. Record exclusions
   and reasons. Include costly techniques in the inventory even when they
   are poor implementation candidates.
-- [ ] **Rank the full inventory.** Favor broad usefulness and expected
+- [x] **Rank the full inventory.** Favor broad usefulness and expected
   benefit per added implementation line. Discount complexity and correctness
   risk. Keep ranking separate from coverage weights so an expensive missing
   technique cannot disappear from the denominator.
@@ -164,16 +168,6 @@ helper. Documentation includes this table. No headers changed.
   and rescore both. Repeat one at a time. Redirect remaining effort to
   correctness, simplification and pathological cases. Runtime outliers
   remain a separate concern under E.
-
-The following examples illustrate possible experiments. Ranking and
-inclusion await the scorecard review.
-
-| Candidate | Smallest useful experiment and stopping rule |
-|---|---|
-| Redundant computations | Try dominator-scoped value numbering on pure, nontrapping expressions with identical type and flags. Require a dominating definition. Stop before moving instructions unless important repeated loop work remains. |
-| Loop motion | First inspect optimized loop bodies. Consider restricted invariant hoisting only with an existing safe placement and explicit legality proof. Defer general GVN plus global code motion and a new loop framework without compelling examples. |
-| Floating SCCP | After B1, try joins of identical typed floating bit patterns using existing folding rules. Preserve signed zero, NaNs, rounding and exceptions. Defer if local folding already handles the useful cases. |
-| Redundant branches and moves | Check typed LIR for branches to the next label and missed coalescing. Respect sections, labels, unwind information, partial registers and clobbers. Prefer an existing emission or allocation rule to a new pass. |
 
 ## E. Bound pathological behavior
 

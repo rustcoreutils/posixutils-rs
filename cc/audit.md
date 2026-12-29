@@ -257,6 +257,12 @@ limits ordinary growth. Track cap hits and growth before changing the
 scheduler. There is no evidence here that a general analysis manager,
 another IR or a full global code motion framework would pay for itself.
 
+The [optimization proposal](optimization.md) separates useful output
+from pass names. Inspect `opt.rs` for the scalar rounds and module order,
+`ir/ssa.rs` for promotion, `arch/mapping.rs` for legalization and each
+target’s LIR and allocator for the final instruction sequence. A pass
+can exist without producing the desired code on a given target.
+
 ### Machine boundary
 
 `abi/` classifies the actual carrier after vector and transparent-union

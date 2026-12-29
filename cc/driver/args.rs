@@ -542,6 +542,8 @@ pub struct Args {
     /// `-pg` forbids.
     #[arg(long = "c17-omit-frame-pointer", hide = true)]
     pub omit_frame_pointer: bool,
+    #[arg(long = "c17-keep-frame-pointer", hide = true)]
+    pub keep_frame_pointer: bool,
 
     /// Machine (`-m`) flags captured by preprocess_args, judged against the
     /// target once it is known: see [`check_machine_flags`].
@@ -1070,8 +1072,8 @@ pub fn preprocess_args_from(raw_args: Vec<String>) -> Result<Vec<String>, String
     // its compiler.
     let mut driver_errors = Vec::new();
     let mut werror_errors = Vec::new();
-    // `-f[no-]omit-frame-pointer`, last one wins; only `-pg` asks.
-    let mut omit_frame_pointer = false;
+    // `-f[no-]omit-frame-pointer`, last one wins.
+    let mut omit_frame_pointer = None;
     // `-undef` / `--undef` seen in option position (not as an option's value
     // or after `--`).
     let mut undef = false;
@@ -1102,8 +1104,8 @@ pub fn preprocess_args_from(raw_args: Vec<String>) -> Result<Vec<String>, String
         let arg = f_spelling.as_ref().unwrap_or(arg);
         let spelled = clap_spelling(arg);
         match arg.as_str() {
-            "-fomit-frame-pointer" => omit_frame_pointer = true,
-            "-fno-omit-frame-pointer" => omit_frame_pointer = false,
+            "-fomit-frame-pointer" => omit_frame_pointer = Some(true),
+            "-fno-omit-frame-pointer" => omit_frame_pointer = Some(false),
             "-undef" | "--undef" => undef = true,
             _ => {}
         }
@@ -1682,7 +1684,9 @@ pub fn preprocess_args_from(raw_args: Vec<String>) -> Result<Vec<String>, String
     if stack_clash || stack_check {
         trailer.push("--c17-stack-clash".to_string());
     }
-    if omit_frame_pointer {
+    if omit_frame_pointer == Some(false) {
+        trailer.push("--c17-keep-frame-pointer".to_string());
+    } else if omit_frame_pointer == Some(true) {
         trailer.push("--c17-omit-frame-pointer".to_string());
     }
     if let Some(bytes) = ssp_buffer_size {

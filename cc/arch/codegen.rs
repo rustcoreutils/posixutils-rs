@@ -316,6 +316,7 @@ impl<I: LirInst + EmitAsm> CodeGenBase<I> {
     pub fn register_leaf(&self, f: &Function, types: &TypeTable) -> bool {
         let scalar = |t| types.is_integer(t) && types.value_bits(t).get() <= 64;
         self.optimizing
+            && !self.shape.keep_frame_pointer
             && !self.emit_debug
             && f.params.len() <= 6
             && f.params.iter().all(|&(_, t)| scalar(t))

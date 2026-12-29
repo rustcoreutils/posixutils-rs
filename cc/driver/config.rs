@@ -116,8 +116,19 @@ pub fn codegen_options<'a>(
     target: &Target,
     source_name: &'a str,
     debug_prefix_map: &'a PrefixMap,
-    code: f_options::CodeOptions,
+    mut code: f_options::CodeOptions,
 ) -> pipeline::CodegenOptions<'a> {
+    code.shape.keep_frame_pointer = args.keep_frame_pointer
+        || args
+            .mflags
+            .iter()
+            .rev()
+            .find_map(|flag| match flag.as_str() {
+                "-mno-omit-leaf-frame-pointer" => Some(true),
+                "-momit-leaf-frame-pointer" => Some(false),
+                _ => None,
+            })
+            .unwrap_or(false);
     let position = position_independence(args, target);
     let tls = target::TlsPolicy {
         shared_code: producing_shared(args) || position.is_shared_code(),

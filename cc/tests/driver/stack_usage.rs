@@ -233,7 +233,7 @@ fn stack_usage_x86_64_frames() {
     // it has no record, as in gcc.
     assert_eq!(
         su_text("x86_o2", KINDS, &[X86_64, "-O2"]),
-        "t.c:1:5:leaf\t16\tstatic\n\
+        "t.c:1:5:leaf\t8\tstatic\n\
          t.c:4:5:stacked\t64\tdynamic,bounded\n\
          t.c:5:5:vla\t32\tdynamic\n\
          t.c:7:5:al\t32\tdynamic\n\

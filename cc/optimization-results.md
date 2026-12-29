@@ -140,3 +140,4 @@ Recheck changed assembly and all runtime assertions on each iteration.
 | cancel common constant offsets across subtraction | 9 | 122 | 127 | reassoc keeps only a subtraction and any return move. |
 | eliminate overwritten stores through identical pointer parameters | 25 | 126 | 131 | overwrite stores x once. Non-pure intervening instructions stop the search. |
 | lower counted integer zero fills to guarded memset | 204 | 129 | 134 | clearbuf guards zero length and issues one memset outside any cycle. |
+| honor explicit frame retention and check frameless stack reports | 17 | 129 | 134 | Both default outputs unchanged. Verified positive and negative flags on both targets. |

@@ -374,6 +374,27 @@ impl X86_64CodeGen {
             _ => return None,
         };
 
+        // Only equality consumes just the zero flag. Do not look past
+        // another instruction, label, or directive.
+        if self.base.optimizing
+            && matches!(insn.op, Opcode::SetEq | Opcode::SetNe)
+            && insn.operand_width().get() >= 32
+        {
+            if let (Loc::Reg(r), Loc::Imm(0)) = (self.get_location(src1), self.get_location(src2)) {
+                if let Some(
+                    X86Inst::Sub { size, dst, .. }
+                    | X86Inst::Add { size, dst, .. }
+                    | X86Inst::And { size, dst, .. }
+                    | X86Inst::Or { size, dst, .. }
+                    | X86Inst::Xor { size, dst, .. },
+                ) = self.base.lir_buffer.last()
+                {
+                    if *size == op_size && *dst == r {
+                        return Some(cc);
+                    }
+                }
+            }
+        }
         // The IR does not say how a narrow operand is extended in its
         // register or slot -- that is the consumer's decision -- so an
         // operand narrower than 32 bits is extended here, the way the

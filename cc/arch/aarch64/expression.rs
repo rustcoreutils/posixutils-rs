@@ -340,6 +340,34 @@ impl Aarch64CodeGen {
             _ => return None,
         };
 
+        // Only equality consumes just the zero flag. Do not look past
+        // another instruction, label, or directive.
+        if self.base.optimizing
+            && matches!(insn.op, Opcode::SetEq | Opcode::SetNe)
+            && insn.operand_width().get() >= 32
+        {
+            if let (Loc::Reg(r), Loc::Imm(0)) = (self.get_location(src1), self.get_location(src2)) {
+                if let Some(last) = self.base.lir_buffer.last_mut() {
+                    if let Aarch64Inst::Sub {
+                        size,
+                        src1,
+                        src2,
+                        dst,
+                    } = last
+                    {
+                        if *size == op_size && *dst == r {
+                            *last = Aarch64Inst::Subs {
+                                size: *size,
+                                src1: *src1,
+                                src2: src2.clone(),
+                                dst: *dst,
+                            };
+                            return Some(cond);
+                        }
+                    }
+                }
+            }
+        }
         let is_narrow = raw_size < Bits::new(32) && raw_size.get() != 0;
         let narrow_signed = matches!(
             insn.op,

@@ -131,3 +131,4 @@ Recheck changed assembly and all runtime assertions on each iteration.
 | reuse repeated integer reads through unchanged pointer parameters | 6 | 96 | 101 | reload now reads p once. |
 | lower small switch membership sets to a guarded bit test | 92 | 98 | 103 | membership uses one unsigned guard then btl or variable shift and mask. |
 | fold masked bits through constant shifts and bitwise operations | 37 | 101 | 106 | bits returns constant 3 on both CPUs. |
+| reuse arithmetic zero flags for equality comparisons | 49 | 104 | 109 | compare branches from subl or subs without another test. |

@@ -783,3 +783,23 @@ int main(void) {
 "#;
     crate::common::compile_and_run_everywhere("mul_live_across", src);
 }
+
+/// A long chain has many pseudos but only a few live at each branch.
+#[test]
+fn sparse_interference_branch_chain() {
+    use std::fmt::Write;
+    let mut src = String::from("unsigned f(unsigned x) {\n");
+    let mut x = 17u32;
+    for i in 1..=1024 {
+        writeln!(src, "if (x & {i}) x += {i};").unwrap();
+        if x & i != 0 {
+            x += i;
+        }
+    }
+    writeln!(
+        src,
+        "return x; }} int main(void) {{ return f(17) != {x}; }}"
+    )
+    .unwrap();
+    crate::common::compile_and_run_everywhere("sparse_chain", &src);
+}

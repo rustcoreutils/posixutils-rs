@@ -295,13 +295,32 @@ print("return x;}")
 PY
 ```
 
-[InterferenceGraph::from_vertices](arch/regalloc.rs) allocates
-`8 × n × ceil(n/64)` bytes plus neighbor lists per bank regardless of
-edge count. The request matches that formula exactly for 128,001 vertices.
-`add_edges_from_bitset` also scans a full row per insertion. Both targets
-use this graph. Examine the independent local-slot conflict matrix and
-DSE bitsets separately before assuming they need the same fix. None of
-these measurements establish generated program runtime.
+At the audited revision, [InterferenceGraph::from_vertices](arch/regalloc.rs)
+allocated `8 × n × ceil(n/64)` bytes plus neighbor lists per bank
+regardless of edge count. The request matches that formula exactly for
+128,001 vertices.
+`add_edges_from_bitset` also scanned a full row per insertion.
+
+**Follow-up.** Both targets now allocate only nonempty words in the
+upper triangle and visit only live candidates. Repeating the probe with
+the same limit, using a generated file and `/usr/bin/time -f '%e %M'`,
+gave these single-run compiler measurements on Linux x86-64.
+
+| Branches | x86-64 seconds | Peak KiB | AArch64 seconds | Peak KiB |
+|---:|---:|---:|---:|---:|
+| 4,000 | 0.42 | 62,524 | 0.32 | 61,296 |
+| 8,000 | 0.80 | 111,036 | 0.81 | 112,012 |
+| 16,000 | 1.95 | 203,200 | 1.79 | 207,392 |
+| 32,000 | 4.41 | 420,184 | 4.18 | 443,404 |
+
+On both targets the 4,000-branch assembly matched the old compiler.
+Repeated 32,000-branch compilations gave byte-identical assembly.
+A second probe read 512 volatile unsigned elements into separate locals
+before summing them. Both compilers took 0.07 seconds per target and
+produced identical assembly. The sum of 0 through 511 was 130,816 on
+x86-64 and under AArch64 QEMU. Keep one graph representation for now.
+Truly dense graphs still need storage for every neighbor. The separate
+local-slot conflict matrix and DSE bitsets were unchanged.
 
 ## Verification record
 

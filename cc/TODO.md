@@ -177,14 +177,11 @@ inclusion await the scorecard review.
 
 ## E. Bound pathological behavior
 
-- [ ] **Allocator (audit F6).** Remove the unconditional quadratic graph
-  allocation and full-row scans for sparse interference. Compare a sparse
-  neighbor representation with a bounded dense fast path. Prefer one
-  implementation if adequate. Validate edges and coloring against small
-  reference graphs, check deterministic output and keep the assignment
-  verifier enabled. The 32,000-branch probe must complete under its stated
-  limit. Show growth at 4k, 8k, 16k and 32k on both backends. Also test
-  genuine high pressure and stack-slot conflicts.
+- [x] **Allocator (F6).** See the [audit](audit.md) for measurements.
+  Use sparse interference storage and walk live candidates. Check edges
+  and coloring against reference graphs, keep the assignment verifier,
+  and test deterministic output, high pressure and stack-slot conflicts.
+  Both targets completed the 32,000-branch probe under its original limit.
 - [ ] **Compiler growth.** Exercise macro expansion, nested expressions,
   wide initializers, switches, CFG joins, inline chains and many locals.
   Track time, peak RSS, stack, IR growth and every iteration cap hit,

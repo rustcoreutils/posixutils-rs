@@ -6,120 +6,109 @@
 // file in the root directory of this project.
 // SPDX-License-Identifier: MIT
 //
-// C99 Translation Limits Test
-//
-// Proves compiler meets C99 minimum translation limits (Section 5.2.4.1).
-// Our compiler uses dynamic data structures with no artificial limits,
-// so these are easily exceeded.
-//
-
+// Exercise the C17 5.2.4.1 minima together in one hosted program.
 use crate::common::compile_and_run;
+use std::fmt::Write;
 
 #[test]
 fn c99_translation_limits_mega() {
-    // Generate C code that exercises key translation limits
-    let mut code = String::from(
-        r#"
-#include <string.h>
-
-// 63+ significant characters in internal identifier (C99 minimum: 63)
-int abcdefghijklmnopqrstuvwxyz_ABCDEFGHIJKLMNOPQRSTUVWXYZ_0123456789abc = 42;
-
-// Struct with > 1023 members would be too verbose; test ~130 members
-struct BigStruct {
-"#,
-    );
-
-    // Generate struct with 130 members
-    for i in 0..130 {
-        code.push_str(&format!("    int m{};\n", i));
-    }
-    code.push_str("};\n\n");
-
-    // Enum with 130 constants
-    code.push_str("enum BigEnum {\n");
-    for i in 0..130 {
-        if i > 0 {
-            code.push_str(",\n");
-        }
-        code.push_str(&format!("    E_{}", i));
-    }
-    code.push_str("\n};\n\n");
-
-    // Function with many parameters (test 20, C99 min is 127)
-    code.push_str("int many_params(");
-    for i in 0..20 {
-        if i > 0 {
-            code.push(',');
-        }
-        code.push_str(&format!("int p{}", i));
-    }
-    code.push_str(") {\n    return ");
-    for i in 0..20 {
-        if i > 0 {
-            code.push('+');
-        }
-        code.push_str(&format!("p{}", i));
-    }
-    code.push_str(";\n}\n\n");
-
-    code.push_str(
-        r#"
-int main(void) {
-    // Long identifier (63+ chars)
-    if (abcdefghijklmnopqrstuvwxyz_ABCDEFGHIJKLMNOPQRSTUVWXYZ_0123456789abc != 42) return 1;
-
-    // Struct with many members
-    struct BigStruct bs;
-    memset(&bs, 0, sizeof(bs));
-    bs.m0 = 10;
-    bs.m129 = 20;
-    if (bs.m0 != 10 || bs.m129 != 20) return 2;
-
-    // Enum with many constants
-    if (E_0 != 0) return 3;
-    if (E_129 != 129) return 4;
-
-    // Many function parameters
-    if (many_params(1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20) != 210) return 5;
-
-    // Deep block nesting (15+ levels, C99 min is 127)
-    {{{{{{{{{{{{{{{
-        int deep = 99;
-        if (deep != 99) return 6;
-    }}}}}}}}}}}}}}}
-
-    // Switch with many case labels (20+, C99 min is 1023)
-    int x = 15;
-    int result = -1;
-    switch (x) {
-"#,
-    );
-
-    // Generate 30 case labels
-    for i in 0..30 {
-        code.push_str(&format!(
-            "        case {}: result = {}; break;\n",
-            i,
-            i * 10
-        ));
+    let dir = plib::tmp::Builder::new()
+        .prefix("c17_limits")
+        .tempdir()
+        .unwrap();
+    for i in 1..=15 {
+        let body = if i == 15 {
+            "#define DEEP 42\n".to_string()
+        } else {
+            format!("#include \"h{}\"\n", i + 1)
+        };
+        std::fs::write(dir.path().join(format!("h{i}")), body).unwrap();
     }
 
-    code.push_str(
-        r#"    }
-    if (result != 150) return 7;
-
-    // Deep parenthesized expression (15+ levels)
-    int paren = (((((((((((((((1 + 2)))))))))))))));;
-    if (paren != 3) return 8;
-
-    return 0;
-}
-"#,
-    );
-
+    let mut code = "#include \"h1\"\n".to_string();
+    for i in 0..4095 {
+        writeln!(code, "#define M{i} {i}\nextern int e{i};").unwrap();
+    }
+    let list = |prefix: &str| {
+        (0..127)
+            .map(|i| format!("{prefix}{i}"))
+            .collect::<Vec<_>>()
+            .join(",")
+    };
+    let params = list("int p");
+    let names = list("p");
+    let args = list("");
+    let external = "e".repeat(30);
+    let internal = "i".repeat(62);
+    writeln!(
+        code,
+        "
+#define ENDS({names}) (p0 + p126)
+int many({params}) {{ return ENDS({names}); }}
+int {external}a = 1, {external}b = 2;
+unsigned char object[65535];
+int ************ptr;
+"
+    )
+    .unwrap();
+    code.push_str(&"#if 1\n".repeat(63));
+    // Separate the long logical line from the concatenated string.
+    writeln!(code, "int line{}= 42;", " ".repeat(4082)).unwrap();
+    writeln!(
+        code,
+        "char text[] = \"{}\"\n\"{}\";",
+        "x".repeat(2048),
+        "y".repeat(2047)
+    )
+    .unwrap();
+    code.push_str(&"#endif\n".repeat(63));
+    code.push_str("struct big {\n");
+    for i in 0..1023 {
+        writeln!(code, "int m{i};").unwrap();
+    }
+    code.push_str("};\nenum values {\n");
+    for i in 0..1023 {
+        writeln!(code, "E{i},").unwrap();
+    }
+    code.push_str("};\n");
+    for i in 0..64 {
+        writeln!(code, "struct level{i} {{").unwrap();
+    }
+    code.push_str("int value;\n");
+    code.push_str(&"} inner;\n".repeat(63));
+    code.push_str("};\nint main(void) {\n");
+    for i in 0..511 {
+        writeln!(code, "int local{i} = {i};").unwrap();
+    }
+    writeln!(
+        code,
+        "
+    int {internal}a = 3, {internal}b = 4;
+    if ({external}a + {external}b + {internal}a + {internal}b != 10) return 1;
+    if (DEEP != line || M4094 != 4094 || local510 != 510) return 2;
+    if (sizeof text != 4096 || text[4094] != 'y') return 3;
+    object[65534] = 7;
+    if (object[65534] != 7 || ptr) return 4;
+    if (many({args}) != 126) return 5;
+    struct big b = {{ .m1022 = E1022 }};
+    int {open}selected{close} = {open}b.m1022{close};
+    {blocks}
+    if (selected != 1022) return 6;
+    {ends}
+    switch (selected) {{",
+        open = "(".repeat(63),
+        close = ")".repeat(63),
+        blocks = "{".repeat(126),
+        ends = "}".repeat(126)
+    )
+    .unwrap();
+    for i in 0..1023 {
+        writeln!(code, "case {i}: return {i} != 1022;").unwrap();
+    }
+    code.push_str("}\nreturn 7;\n}\n");
+    let include = format!("-I{}", dir.path().display());
     assert_eq!(
-        compile_and_run("c99_translation_limits_mega", &code, &[]),
+        compile_and_run("c99_translation_limits_mega", &code, &[include]),
         0
     );
 }

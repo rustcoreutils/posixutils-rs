@@ -355,6 +355,44 @@ impl Aarch64CodeGen {
         }
     }
 
+    // Keep the original pointer live by writing back through the
+    // register allocated to the incremented address.
+    fn post_load(&mut self, add: &Instruction, load: &Instruction, t: &TypeTable) -> Option<()> {
+        if add.size.get() != 64
+            || load.op != Opcode::Load
+            || load.src[0] != add.src[0]
+            || load.offset != 0
+            || load.is_volatile_access()
+            || !matches!(load.size.get(), 32 | 64)
+            || !t.is_integer(load.typ?)
+        {
+            return None;
+        }
+        let Loc::Imm(k @ -256..=255) = self.get_location(add.src[1]) else {
+            return None;
+        };
+        let Loc::Reg(base) = self.get_location(add.target?) else {
+            return None;
+        };
+        let Loc::Reg(dst) = self.get_location(load.target?) else {
+            return None;
+        };
+        if dst == base || !matches!(self.get_location(add.src[0]),Loc::Reg(r) if r!=base) {
+            return None;
+        }
+        self.emit_loc(load);
+        self.emit_move(add.src[0], base, add.size);
+        self.push_lir(Aarch64Inst::Ldr {
+            size: OperandSize::from_bits(load.size),
+            addr: MemAddr::PostIndex {
+                base,
+                offset: k as i64,
+            },
+            dst,
+        });
+        Some(())
+    }
+
     fn load_operand(
         &self,
         insns: &[Instruction],
@@ -427,6 +465,15 @@ impl Aarch64CodeGen {
         let mut i = 0;
         while i < insns.len() {
             let insn = &insns[i];
+            if self.base.optimizing
+                && insn.op == Opcode::Add
+                && i + 1 < insns.len()
+                && self.post_load(insn, &insns[i + 1], types).is_some()
+            {
+                self.insn_pos += 2;
+                i += 2;
+                continue;
+            }
             if self.base.optimizing && insn.op == Opcode::Load {
                 if let Some(inst) = self.load_operand(&insns[i..], single_use, types) {
                     self.emit_loc(insn);

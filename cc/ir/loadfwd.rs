@@ -284,6 +284,32 @@ impl<'a> MemOracle<'a> {
             .as_ref()
     }
 
+    // The load uses an argument directly. A store through that same
+    // argument plus a constant can only touch the corresponding byte range.
+    fn disjoint_field(&self, load: &Instruction, store: &Instruction) -> Option<bool> {
+        let base = load.src[0];
+        let addr = store.src[0];
+        let mut offset = store.offset;
+        if addr != base {
+            let add = self.am.def(self.func, addr)?;
+            if add.op != Opcode::Add || add.size.get() != 64 || add.src[0] != base {
+                return None;
+            }
+            offset = offset.checked_add(i64::try_from(self.func.const_val(add.src[1])?).ok()?)?;
+        }
+        let width = store.size.whole_bytes()?;
+        if width == 0 {
+            return None;
+        }
+        let within = |off: i64| i32::try_from(off).is_ok();
+        Some(
+            within(offset)
+                && within(load.offset)
+                && (offset + i64::from(width) <= load.offset
+                    || load.offset + i64::from(load.size.bytes_exact()) <= offset),
+        )
+    }
+
     /// The pseudo already holding what a load of `loc` just before `site`
     /// would read.
     fn value_at(&self, site: (usize, usize), loc: &MemLoc) -> Option<Available> {
@@ -324,6 +350,9 @@ impl<'a> MemOracle<'a> {
                         });
                     }
                     return narrowing(self.func, self.types, self.am, *d.src.get(1)?, load.size);
+                }
+                if d.op == Opcode::Store && self.disjoint_field(load, d) == Some(true) {
+                    continue;
                 }
                 if self.writes(paths, (b, j), loc) {
                     break;

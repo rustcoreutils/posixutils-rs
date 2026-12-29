@@ -146,3 +146,4 @@ Recheck changed assembly and all runtime assertions on each iteration.
 | place the likely arm of direct builtin expect conditions first | 16 | 137 | 142 | layout falls through to right. The frame in cold remains. |
 | combine integer loads with memory adds or paired loads | 111 | 139 | 144 | pairload uses a memory add on x86 and ldp on Arm. Folded memory operands in typed and disjoint still read twice. |
 | select post-indexed AArch64 loads for pointer increments | 47 | 139 | 146 | postinc advances the pointer with ldr w0, [x2], #4. |
+| share adjacent quotient and remainder calculations | 56 | 141 | 148 | quotient reuses edx after one divl or consumes one udiv with msub. |

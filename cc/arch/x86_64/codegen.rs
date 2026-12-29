@@ -677,6 +677,22 @@ impl X86_64CodeGen {
         let mut i = 0;
         while i < insns.len() {
             let insn = &insns[i];
+            if self.base.optimizing && matches!(insn.op, Opcode::DivU | Opcode::DivS) {
+                if let Some(ids) = crate::arch::codegen::div_rem(&insns[i..], types) {
+                    if let [Loc::Reg(a), Loc::Reg(b), Loc::Reg(q), Loc::Reg(dst)] =
+                        ids.map(|p| self.get_location(p))
+                    {
+                        if q != a && q != b && q != Reg::Rdx {
+                            self.emit_loc(insn);
+                            self.emit_div(insn, types);
+                            self.emit_move_to_loc(Reg::Rdx, &Loc::Reg(dst), insn.size);
+                            self.insn_pos += 2;
+                            i += 2;
+                            continue;
+                        }
+                    }
+                }
+            }
             if self.base.optimizing && insn.op == Opcode::Load {
                 if let Some(inst) = self.load_operand(&insns[i..], single_use, types) {
                     self.emit_loc(insn);

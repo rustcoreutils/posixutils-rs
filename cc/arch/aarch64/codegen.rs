@@ -474,6 +474,28 @@ impl Aarch64CodeGen {
                 i += 2;
                 continue;
             }
+            if self.base.optimizing && matches!(insn.op, Opcode::DivU | Opcode::DivS) {
+                if let Some(ids) = crate::arch::codegen::div_rem(&insns[i..], types) {
+                    if let [Loc::Reg(a), Loc::Reg(b), Loc::Reg(q), Loc::Reg(dst)] =
+                        ids.map(|p| self.get_location(p))
+                    {
+                        if q != a && q != b {
+                            self.emit_loc(insn);
+                            self.emit_div(insn, types);
+                            self.push_lir(Aarch64Inst::Msub {
+                                size: OperandSize::from_bits(insn.size),
+                                mul1: q,
+                                mul2: b,
+                                sub: a,
+                                dst,
+                            });
+                            self.insn_pos += 2;
+                            i += 2;
+                            continue;
+                        }
+                    }
+                }
+            }
             if self.base.optimizing && insn.op == Opcode::Load {
                 if let Some(inst) = self.load_operand(&insns[i..], single_use, types) {
                     self.emit_loc(insn);

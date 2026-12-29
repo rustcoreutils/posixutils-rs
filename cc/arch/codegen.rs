@@ -2649,6 +2649,24 @@ pub(crate) enum SwitchNode {
     },
 }
 
+/// A quotient immediately followed by the matching remainder.
+pub(crate) fn div_rem(insns: &[Instruction], t: &TypeTable) -> Option<[PseudoId; 4]> {
+    let [q, r, ..] = insns else { return None };
+    if !matches!(
+        (q.op, r.op),
+        (Opcode::DivU, Opcode::ModU) | (Opcode::DivS, Opcode::ModS)
+    ) || !matches!(q.size.get(), 32 | 64)
+        || q.size != r.size
+        || q.op_width(t) != q.size
+        || r.op_width(t) != q.size
+        || q.src != r.src
+        || q.src.contains(&q.target?)
+    {
+        return None;
+    }
+    Some([q.src[0], q.src[1], q.target?, r.target?])
+}
+
 /// Match a single-use scaled pointer addition immediately consumed
 /// by a scalar load. No values are read across another instruction.
 pub(crate) fn indexed_load(

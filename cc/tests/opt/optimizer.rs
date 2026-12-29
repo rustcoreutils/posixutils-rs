@@ -1908,3 +1908,63 @@ int main(void) {
         }
     }
 }
+
+/// Boundary inputs and near misses for the optimization scorecard.
+/// Keep inputs opaque across calls so the optimizer sees general code.
+#[test]
+fn optimization_boundaries() {
+    let src = r#"
+#define FN __attribute__((noinline))
+typedef unsigned U;
+FN U div10(U x) { return x / 10; }
+FN U div7(U x) { return x / 7; }
+FN U divbig(U x) { return x / 0xfffffffeu; }
+FN U qr(U x, U y) { return (x / y) ^ (x % y); }
+FN U index_sum(U n) {
+    U result = 0;
+    for (U i = 0; i < n; ++i) result ^= i * 0x80000003u;
+    return result;
+}
+FN U mix(U x, U y) { return (x << 7) | (y >> 25); }
+FN U almost_reverse(U x) {
+    return (x << 24) | ((x & 0x7f00) << 8) | ((x >> 8) & 0xff00) | (x >> 24);
+}
+FN U contains(U x) {
+    switch (x) { case 0: case 7: case 11: case 31: return 1; default: return 0; }
+}
+FN double signed_zero(U c) { return c ? 0.0 : -0.0; }
+FN U changes(U *p, U *q) { U a = *p; *q = 9; return a + *p; }
+FN void propagate(U *d, U *s, U n) {
+    for (U i = 0; i < n; ++i) d[i] = s[i];
+}
+FN void clear(U *d, U n) { for (U i = 0; i < n; ++i) d[i] = 0; }
+FN void add(U *restrict d, const U *restrict s, U n) {
+    for (U i = 0; i < n; ++i) *d += s[i];
+}
+FN void bytes(unsigned char *p) { p[0]=255; p[1]=128; p[2]=0; p[3]=127; }
+int main(void) {
+    if (div10(~0u) != 429496729 || div7(~0u) != 613566756 ||
+        divbig(~0u) != 1 || divbig(~2u) != 0 || qr(89,7) != (12^5)) return 1;
+    if (index_sum(4) != (0x80000003u ^ 6u ^ 0x80000009u)) return 2;
+    if (mix(1,0xfe000000u) != 255 || almost_reverse(~0u) != 0xff7fffffu) return 3;
+    if (!contains(31) || contains(32) || contains(~0u)) return 4;
+    if (!__builtin_signbit(signed_zero(0)) || __builtin_signbit(signed_zero(1))) return 5;
+    U a[] = {1,2,3,4};
+    if (changes(a,a) != 10) return 6;
+    propagate(a+1,a,3);
+    if (a[3]!=9) return 7;
+    clear(0,0); add(0,0,0);
+    U sum=5;
+    add(&sum,a,4);
+    if (sum!=41) return 8;
+    unsigned char buf[6]={1,2,3,4,5,6};
+    bytes(buf+1);
+    if (buf[0]!=1 || buf[1]!=255 || buf[2]!=128 || buf[3] || buf[4]!=127 || buf[5]!=6) return 9;
+    return 0;
+}
+"#;
+    assert_eq!(compile_and_run("opt_edges", src, &["-O2".into()]), 0);
+    if let Some(rc) = compile_and_run_aarch64("opt_edges_arm", src, "-O2") {
+        assert_eq!(rc, 0);
+    }
+}

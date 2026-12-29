@@ -1326,6 +1326,10 @@ impl Aarch64Inst {
                 src: GpOperand::Imm(v),
                 ..
             } => EncodedLen::Exact(4 * Self::mov_imm_insn_count(size.bits().max(32), *v as u64)),
+            // ADR, ADD, BR and one branch instruction per table entry.
+            Aarch64Inst::JumpTable(_, entries, _) => {
+                EncodedLen::Exact(4 * (3 + entries.len() as u32))
+            }
             // Every other typed AArch64 instruction is a single 4-byte word.
             Aarch64Inst::Mov { .. }
             | Aarch64Inst::Ldr { .. }
@@ -1379,7 +1383,6 @@ impl Aarch64Inst {
             | Aarch64Inst::Sxtw { .. }
             | Aarch64Inst::Uxtb { .. }
             | Aarch64Inst::Uxth { .. }
-            | Aarch64Inst::JumpTable(..)
             | Aarch64Inst::B { .. }
             | Aarch64Inst::BrReg { .. }
             | Aarch64Inst::BCond { .. }
@@ -3145,6 +3148,24 @@ mod tests {
         };
         inst.emit(&target, &mut out);
         assert_eq!(out.trim(), "cset x0, eq");
+    }
+
+    #[test]
+    fn jump_table_size_includes_all_inline_branches() {
+        let target = linux_target();
+        let jt = Aarch64Inst::JumpTable(
+            Label::internal("jt", 0),
+            vec![Label::block("f", 1); 256],
+            Reg::X1,
+        );
+        let mut code = String::new();
+        jt.emit(&target, &mut code);
+        let instructions = code.lines().filter(|line| !line.ends_with(':')).count();
+        assert_eq!(instructions, 259);
+        assert_eq!(
+            jt.encoded_len(&target),
+            crate::arch::lir::EncodedLen::Exact(4 * instructions as u32)
+        );
     }
 
     #[test]

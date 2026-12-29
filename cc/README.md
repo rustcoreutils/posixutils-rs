@@ -45,7 +45,9 @@ sizes. [IR stages and dump semantics](ir/README.md#pipeline).
   and DEFAULT restore the command-line policy for later definitions.
   Static initializers, case bounds and immediate asm operands use
   translation-time rounding. Runtime conditions and casts preserve
-  observable floating exceptions.
+  observable floating exceptions. The compiler leaves `__STDC_IEC_559__`
+  and `__STDC_IEC_559_COMPLEX__` undefined. Neither Annex F nor Annex G
+  is qualified across the compiler and host math library.
 - One C17 language with GNU extensions. `-std=` accepts C99, C11 and C17
   spellings without changing the language. C90 requests warn by default.
   Later revisions are rejected. `-pedantic` is incomplete. Trigraph

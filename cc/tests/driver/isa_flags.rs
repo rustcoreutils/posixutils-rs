@@ -229,19 +229,16 @@ fn isa_flags_baseline_macros() {
         "__STDC_IEC_559__",
     ];
     let rows: &[(&[&str], &str)] = &[
-        (
-            &[],
-            "__SSE__ __SSE2__ __SSE_MATH__ __SSE2_MATH__ __MMX__ __STDC_IEC_559__",
-        ),
+        (&[], "__SSE__ __SSE2__ __SSE_MATH__ __SSE2_MATH__ __MMX__"),
         (&["-msse4.2", "-mno-sse"], "__MMX__"),
         (&["-mno-sse2"], "__SSE__ __SSE_MATH__ __MMX__"),
         (
             &["-mno-80387"],
-            "__SSE__ __SSE2__ __SSE_MATH__ __SSE2_MATH__ __MMX__ _SOFT_FLOAT __STDC_IEC_559__",
+            "__SSE__ __SSE2__ __SSE_MATH__ __SSE2_MATH__ __MMX__ _SOFT_FLOAT",
         ),
         (
             &["-msoft-float"],
-            "__SSE__ __SSE2__ __SSE_MATH__ __SSE2_MATH__ __MMX__ _SOFT_FLOAT __STDC_IEC_559__",
+            "__SSE__ __SSE2__ __SSE_MATH__ __SSE2_MATH__ __MMX__ _SOFT_FLOAT",
         ),
         (&["-mgeneral-regs-only"], "_SOFT_FLOAT"),
         (
@@ -258,7 +255,7 @@ fn isa_flags_baseline_macros() {
         ),
         (
             &["-mno-sse", "-msse2"],
-            "__SSE__ __SSE2__ __SSE_MATH__ __SSE2_MATH__ __MMX__ __STDC_IEC_559__",
+            "__SSE__ __SSE2__ __SSE_MATH__ __SSE2_MATH__ __MMX__",
         ),
     ];
     for (flags, want) in rows {

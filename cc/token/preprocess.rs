@@ -1422,13 +1422,9 @@ impl<'a> Preprocessor<'a> {
 
         // C17 6.10.8.3 conditional feature macros.
         //
-        // Floating point is native IEEE-754 on both targets, so
-        // __STDC_IEC_559__ is warranted; without it, conforming numeric code
-        // takes a needlessly conservative path. wchar_t holds Unicode code
-        // points on the supported platforms, which is what
-        // __STDC_ISO_10646__ asserts (the value is the Unicode revision, as
-        // GCC reports it).
-        self.define_macro(Macro::predefined("__STDC_IEC_559__", Some("1")));
+        // __STDC_IEC_559__ claims all of Annex F, including the host
+        // math library and floating environment. Native formats alone
+        // do not establish that contract on any of our targets.
         self.define_macro(Macro::predefined("__STDC_ISO_10646__", Some("201706L")));
 
         // __STDC_UTF_16__ / __STDC_UTF_32__ describe char16_t / char32_t.
@@ -1816,7 +1812,6 @@ impl<'a> Preprocessor<'a> {
         const STANDARD: &[&str] = &[
             "__STDC__",
             "__STDC_HOSTED__",
-            "__STDC_IEC_559__",
             "__STDC_ISO_10646__",
             "__STDC_NO_THREADS__",
             "__STDC_UTF_16__",
@@ -3423,7 +3418,7 @@ fn define_pic_macros(
 /// gcc does. Code tests them to choose its path. The baseline's are here
 /// too: `__SSE__` and `__SSE2__` with their `_MATH__` forms, which
 /// `-mno-sse` and `-mno-sse2` take away, and gcc's `_SOFT_FLOAT` once
-/// `-mno-80387` has taken the x87. (`__STDC_IEC_559__` goes with SSE2.)
+/// `-mno-80387` has taken the x87.
 fn define_isa_macros(pp: &mut Preprocessor, target: &Target, isa: crate::target::X86Isa) {
     if target.arch != crate::target::Arch::X86_64 {
         return;
@@ -3441,11 +3436,6 @@ fn define_isa_macros(pp: &mut Preprocessor, target: &Target, isa: crate::target:
         .chain(isa.macros());
     for name in names {
         pp.define_macro(Macro::predefined(name, Some("1")));
-    }
-    // c17 computes `float` and `double` in SSE2's registers only; without
-    // them it computes neither, so it claims no IEC 60559 arithmetic.
-    if !isa.has_sse2() {
-        pp.undef_macro("__STDC_IEC_559__");
     }
 }
 

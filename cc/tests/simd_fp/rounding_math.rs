@@ -299,3 +299,36 @@ int main(void) {
         &["-frounding-math"],
     );
 }
+
+#[test]
+fn fenv_exceptional_library_operands() {
+    let src = r#"
+#include <fenv.h>
+#include <math.h>
+#pragma STDC FENV_ACCESS ON
+int main(void) {
+    volatile double n = -1.0, x = 1.5, v;
+    int r = 0;
+    feclearexcept(FE_ALL_EXCEPT);
+    v = nearbyint(x);
+    if (v != 2 || fetestexcept(FE_INEXACT)) r |= 1;
+    feclearexcept(FE_ALL_EXCEPT);
+    v = rint(x);
+    if (v != 2 || !fetestexcept(FE_INEXACT)) r |= 2;
+    feclearexcept(FE_ALL_EXCEPT);
+    v = sqrt(n);
+    if (!isnan(v) || !fetestexcept(FE_INVALID)) r |= 4;
+    feclearexcept(FE_ALL_EXCEPT);
+    v = n < 0 ? 1.0 : sqrt(n);
+    if (v != 1 || fetestexcept(FE_INVALID)) r |= 8;
+    feclearexcept(FE_ALL_EXCEPT);
+    v = (double)(int)x;
+    if (v != 1 || !fetestexcept(FE_INEXACT)) r |= 16;
+    feclearexcept(FE_ALL_EXCEPT);
+    v = x / (-0.0);
+    if (!isinf(v) || !signbit(v) || !fetestexcept(FE_DIVBYZERO)) r |= 32;
+    return r;
+}
+"#;
+    check_fenv("exceptional_libm", src, &[]);
+}

@@ -8,7 +8,7 @@
 //
 // Floating comparisons raise exactly the exceptions IEEE 754 assigns them.
 //
-// c17 defines `__STDC_IEC_559__`, so Annex F binds it: the relational
+// Test the Annex F rule that the relational
 // operators `<`, `<=`, `>` and `>=` are IEEE 754's signalling predicates and
 // raise "invalid" when an operand is a NaN (C17 F.9.3), while `==`, `!=` and
 // the <math.h> comparison macros (`isgreater` .. `isunordered`, 7.12.14) are

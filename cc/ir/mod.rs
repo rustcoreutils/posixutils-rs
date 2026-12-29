@@ -244,7 +244,7 @@ impl From<FloatCmp> for Opcode {
 /// `fetestexcept` reads (C17 7.6.2) -- invalid, divide-by-zero, overflow,
 /// underflow or inexact.
 ///
-/// c17 defines `__STDC_IEC_559__`, so those flags are part of what a program
+/// With FENV_ACCESS those flags are part of what a program
 /// observes, and an operation that may raise one must run only where the
 /// program runs it: `c ? a * b : 0` evaluated as a select reports an
 /// overflow nothing caused. Asked through

@@ -79,7 +79,14 @@ includes block memory lengths folded before the function is complete.
 At `-O0` the parser also replaced `sqrt(2.0)` and
 `fma(1.0, 1.0, 0x1p-80)` with nearest-rounded literals. Lowering now
 decides whether to fold after the whole function has been parsed.
-The wider Annex F review remains in B1.
+The compiler now withholds `__STDC_IEC_559__` on every target.
+The F1 follow-up covers directed rounding, observable flags, signaling
+comparisons, guarded evaluation, negative roots, signed zero and
+`nearbyint` versus `rint`. See `tests/simd_fp/{rounding_math,
+fp_compare_traps,fp_untaken_arms}.rs`. Reinstatement requires evidence
+for the entire compiler and target library together, including decimal
+conversions, contraction, subnormals, exception handling at each
+precision and special cases across the math library.
 
 ### F2. Valid source changes meaning before parsing
 

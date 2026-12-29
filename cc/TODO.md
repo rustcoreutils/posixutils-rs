@@ -53,9 +53,10 @@ These fixes can proceed independently of broad source reorganization.
 - [x] **B1 — Dynamic rounding (F1).** Protect whole functions containing
   FENV_ACCESS ON, including through preprocessing and inlining. Test
   mode changes, scope restoration, unused results and exception flags.
-- [ ] **B1 — Annex F.** Check each advertised guarantee on both targets,
-  including builtin replacement, speculation and exceptional operands.
-  Repeat the F1 tests under `--strict` when available.
+- [x] **B1 — Annex F claim.** Withhold the optional macro on every
+  target. Exercise builtin replacement, speculation and exceptional
+  operands. See [F1](audit.md) before reconsidering the claim.
+- [ ] Repeat the F1 tests under `--strict` when available.
 - [ ] **B2 — Translation and namespace (F2).** Use the same phase policy
   for primary files and includes. Test all nine trigraphs, splicing,
   literals and `-E` followed by `.i`. Audit the entire macro dump per

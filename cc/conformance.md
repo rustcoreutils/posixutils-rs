@@ -146,6 +146,7 @@ when the target's feature declarations permit its absence.
 | 7.6 | `constexpr.rs`, `ir/` | Q | `simd_fp::rounding_math::fenv_condition_flags` | Conditions and casts preserve observable flags on evaluated paths. | Wider exception coverage |
 | 7.6, Annex F | `float.rs`, `ir/`, libm | Q | `simd_fp::rounding_math::fenv_access_rounding_and_exceptions` | Directed rounding survives inlining and discarded expressions set observable flags. | B1. Exceptional operands, contraction and all advertised IEC guarantees |
 | 7.6, 7.12 | `parse/library_builtin.rs`, `ir/` | Q | `simd_fp::rounding_math::fenv_library_calls` | sqrt and fma honor runtime rounding and inexact flags. | Remaining libm operations |
+| 7.6, 7.12 | `ir/`, libm | Q | `simd_fp::rounding_math::fenv_exceptional_library_operands` | Check rounding functions, invalid roots, guarded evaluation and signed zero. | Host differences in exception behavior |
 | 7.7–10, 7.15, 7.18–21 | Headers, `types.rs`, libc | H | `lex_pp::c11_headers::c17_headers_mega` | Check integer types, format interoperability and long double round trips. | Alternative tokens, alignment macros, Boolean values, stream errors and full limits |
 | 7.13 | `ir/`, `arch/`, libc | H | `control_flow::setjmp::misc_setjmp_mega` | Nonlocal returns deliver the expected control flow. | Signal interactions and register preservation |
 | 7.16 | `ir/`, `arch/` | H | `abi_calls::varargs::va_copy_from_a_parameter_in_a_loop` | Each copy traverses its arguments independently. | Cross-library calling conventions, variadic aggregates and stack alignment |
@@ -166,7 +167,7 @@ Recheck after changing headers, ABI or floating-point options.
 |---|---|---|---|
 | 6.10.8.1 | T | `driver::conformance::target_choices` | Hosted C17, version 201710L. Also verify file, line, date and time macros. |
 | 6.10.8.2 | H | `lex_pp::c11_headers::c17_conditional_feature_macros` | ISO 10646 advertises 201706L and UTF-16/32 macros are 1. The test checks presence and UTF flags. Verify code units, conversion routines and repertoire. |
-| 6.10.8.3, F | H | `lex_pp::c11_headers::c17_conditional_feature_macros` | IEC 559 is advertised in the baseline configuration. Macro presence alone cannot close B1. |
+| 6.10.8.3, F | H | `lex_pp::c11_headers::c17_conditional_feature_macros` | Annex F and G macros are absent. Recheck host libm, conversions and exception behavior before advertising either. |
 | 6.10.8.3, G | H | `lex_pp::c11_headers::c17_does_not_claim_annex_g_complex` | IEC 559 complex is unclaimed. Keep ordinary complex arithmetic in scope. |
 | 6.10.8.3, K | H | `driver::driver_core::driver_dash_dm_dumps_macro_definitions` | The test checks the dump mechanism. Manual Linux inspection finds no Annex K promise. Verify with each SDK and feature request. |
 

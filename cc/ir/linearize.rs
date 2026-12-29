@@ -3151,7 +3151,7 @@ impl<'a> Linearizer<'a> {
     /// and, speculatively, NO:
     /// - Operation that may trap: a division, a dereference, a subscript
     /// - Operation that can raise a floating-point exception ([`FpRaise`]):
-    ///   c17 defines `__STDC_IEC_559__`, so the flags are something the
+    ///   with FENV_ACCESS the flags are something the
     ///   program observes, and `c ? a * b : 0` evaluated as a select reports
     ///   an overflow where `c` is false.
     fn is_pure_expr(&self, expr: &Expr, how: Evaluation, budget: &mut usize) -> bool {

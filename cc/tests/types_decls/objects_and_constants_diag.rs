@@ -817,3 +817,21 @@ fn diagnostics_saturating_implicit_conversion_warns() {
         "overflow",
     );
 }
+
+#[test]
+fn diagnostics_static_comma_requires_constant_operands() {
+    compile_expect_ok(
+        "si_comma",
+        "int n = 4 + ((void)sizeof(struct { int x; _Static_assert(1, \"ok\"); }), 0);",
+    );
+    compile_expect_error(
+        "si_comma_call",
+        "int f(void); int n = ((void)f(), 0);",
+        "initializer element is not constant",
+    );
+    compile_expect_error(
+        "si_comma_ice",
+        "enum E { X = ((void)sizeof(int), 0) };",
+        "constant",
+    );
+}

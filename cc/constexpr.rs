@@ -344,6 +344,18 @@ fn eval_unnormalized(env: &impl ConstEnv, scope: ConstScope, expr: &Expr) -> Opt
         ExprKind::Int128Lit(val) => Some(*val),
         ExprKind::CharLit(c) => Some(*c as i128),
 
+        // GNU static initializers can discard a constant, as in
+        // CPython's ((void)sizeof(...), 0). Check every operand so a
+        // discarded call or a VLA bound never disappears.
+        ExprKind::Comma(items) if scope == ConstScope::StaticInitializer => {
+            let mut value = None;
+            for item in items {
+                value = Some(eval(env, scope, item)?);
+            }
+            crate::diag::pedwarn(expr.pos, "comma operator in a constant initializer");
+            value
+        }
+
         ExprKind::Ident(symbol_id) => env.ident_value(*symbol_id, scope),
         ExprKind::Index { .. } | ExprKind::Member { .. } => env.subobject_value(expr, scope),
 

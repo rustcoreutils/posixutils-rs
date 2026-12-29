@@ -146,6 +146,36 @@ fn bulk(f: &mut Function, t: &TypeTable, l: &Counted) -> Option<()> {
             _ => return None,
         }
     }
+    // No value defined by the replaced loop may escape it.
+    let internal: std::collections::HashSet<_> = b
+        .insns
+        .iter()
+        .chain(&f.blocks[l.header].insns)
+        .filter_map(|i| i.target)
+        .collect();
+    if f.blocks.iter().enumerate().any(|(k, b)| {
+        k != l.header
+            && k != l.body
+            && b.insns
+                .iter()
+                .any(|i| i.uses().any(|p| internal.contains(&p)))
+    }) {
+        return None;
+    }
+
+    // A zero-based unit step reaches every unsigned bound without
+    // wrapping. With no observable access or live-out, bypass it.
+    if store.is_none() && load.is_none() {
+        let head = f.blocks[l.header].id;
+        let body = b.id;
+        f.blocks[l.pre].insns[l.start].kill();
+        f.blocks[l.header].insns = vec![Instruction::br(l.exit)];
+        f.remove_edge(head, body);
+        f.remove_unreachable_blocks();
+        f.simplify_cfg();
+        super::dce::run(f);
+        return Some(());
+    }
     let s = store?;
     if !matches!(s.size.get(), 8 | 16 | 32 | 64) || !t.is_integer(s.typ?) {
         return None;
@@ -176,23 +206,6 @@ fn bulk(f: &mut Function, t: &TypeTable, l: &Counted) -> Option<()> {
     if crate::builtins::bare_builtin_disabled(op.name()) {
         return None;
     }
-    // No value defined by the replaced loop may escape it.
-    let internal: std::collections::HashSet<_> = b
-        .insns
-        .iter()
-        .chain(&f.blocks[l.header].insns)
-        .filter_map(|i| i.target)
-        .collect();
-    if f.blocks.iter().enumerate().any(|(k, b)| {
-        k != l.header
-            && k != l.body
-            && b.insns
-                .iter()
-                .any(|i| i.uses().any(|p| internal.contains(&p)))
-    }) {
-        return None;
-    }
-
     f.blocks[l.pre].insns[l.start].kill();
     let head = &mut f.blocks[l.header].insns;
     head[0].kill();

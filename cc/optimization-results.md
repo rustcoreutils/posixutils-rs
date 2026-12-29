@@ -150,3 +150,4 @@ Recheck changed assembly and all runtime assertions on each iteration.
 | convert dense constant returns into guarded byte lookups | 85 | 143 | 150 | table uses one unsigned bounds check and one byte lookup indexed by x. |
 | coalesce x86 integer leaf results into the return register | 76 | 146 | 150 | coalesce uses leaq and xorl directly in rax. Arm was already at two instructions. |
 | hoist invariant integer expressions with proven safe divisors | 83 | 150 | 154 | invariant performs one division in the preheader. Its OR guarantees a nonzero divisor even for zero iterations. |
+| delete finite counted loops with no observable work or live results | 13 | 152 | 156 | emptyloop returns n directly without a load or back edge. |

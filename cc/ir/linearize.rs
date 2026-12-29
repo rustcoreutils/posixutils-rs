@@ -5931,6 +5931,7 @@ impl<'a> Linearizer<'a> {
         args: &[Expr],
         name: StringId,
         narrowed: Option<NarrowedLibraryCall>,
+        fold_at_lowering: bool,
     ) -> PseudoId {
         let typ = self.expr_type(expr);
         if func.is_displaced(name, &self.defined_functions) {
@@ -5951,6 +5952,12 @@ impl<'a> Linearizer<'a> {
                 .collect();
             let callee = self.library_function_name(self.strings.get(name));
             return self.emit_library_call(&callee, &arg_vals, typ);
+        }
+        if fold_at_lowering && self.runtime_scope() == ConstScope::Standard {
+            if let Some(v) = crate::constexpr::eval_float(self, ConstScope::StaticInitializer, expr)
+            {
+                return self.emit_fconst(v, typ);
+            }
         }
         match narrowed {
             Some(n) => {
@@ -8305,7 +8312,15 @@ impl<'a> Linearizer<'a> {
                 args,
                 name,
                 narrowed,
-            } => self.linearize_inline_library_call(expr, *func, args, *name, *narrowed),
+                fold_at_lowering,
+            } => self.linearize_inline_library_call(
+                expr,
+                *func,
+                args,
+                *name,
+                *narrowed,
+                *fold_at_lowering,
+            ),
 
             ExprKind::OffsetOf { type_id, path } => self.linearize_offsetof(type_id, path),
 

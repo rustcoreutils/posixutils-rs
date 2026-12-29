@@ -145,6 +145,7 @@ when the target's feature declarations permit its absence.
 | 7.3, 7.25 | `include/`, `ir/`, libm | H | `lex_pp::c11_headers::c17_tgmath_mega` | Type-generic dispatch handles real and complex inputs. | Every precision, imaginary values where supported |
 | 7.6 | `constexpr.rs`, `ir/` | Q | `simd_fp::rounding_math::fenv_condition_flags` | Conditions and casts preserve observable flags on evaluated paths. | Wider exception coverage |
 | 7.6, Annex F | `float.rs`, `ir/`, libm | Q | `simd_fp::rounding_math::fenv_access_rounding_and_exceptions` | Directed rounding survives inlining and discarded expressions set observable flags. | B1. Exceptional operands, contraction and all advertised IEC guarantees |
+| 7.6, 7.12 | `parse/library_builtin.rs`, `ir/` | Q | `simd_fp::rounding_math::fenv_library_calls` | sqrt and fma honor runtime rounding and inexact flags. | Remaining libm operations |
 | 7.7–10, 7.15, 7.18–21 | Headers, `types.rs`, libc | H | `lex_pp::c11_headers::c17_headers_mega` | Check integer types, format interoperability and long double round trips. | Alternative tokens, alignment macros, Boolean values, stream errors and full limits |
 | 7.13 | `ir/`, `arch/`, libc | H | `control_flow::setjmp::misc_setjmp_mega` | Nonlocal returns deliver the expected control flow. | Signal interactions and register preservation |
 | 7.16 | `ir/`, `arch/` | H | `abi_calls::varargs::va_copy_from_a_parameter_in_a_loop` | Each copy traverses its arguments independently. | Cross-library calling conventions, variadic aggregates and stack alignment |

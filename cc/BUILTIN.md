@@ -238,8 +238,11 @@ converted to the parameter types; the result is a value, so `creal(z) = 1.0`,
 `LibraryCallPolicy::in_place` decides whether a call is computed or called.
 Optimizing, every one is computed. At `-O0`, as in gcc, a libm function named
 by its bare spelling (`sqrt`) is called, and so is one that must still set
-`errno` whatever its spelling -- unless its answer is a constant, which is
-folded at every level (`static double d = floor(2.5);` compiles at `-O0`).
+`errno` whatever its spelling. Static initializers fold constant calls
+at every level (`static double d = floor(2.5);` compiles at `-O0`).
+For runtime expressions the parser keeps a constant call until lowering
+knows the function's rounding and exception policy. This lets a nested
+`FENV_ACCESS ON` protect even earlier calls in the same function.
 The magnitudes, `copysign`, the complex accessors and the block memory
 functions are computed at every level.
 

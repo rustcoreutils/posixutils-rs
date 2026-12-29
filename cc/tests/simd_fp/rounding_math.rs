@@ -251,3 +251,51 @@ int main(void) {
 "#;
     check_fenv("fenv_condition_flags", src, &[]);
 }
+
+#[test]
+fn fenv_library_calls() {
+    let src = r#"
+#include <fenv.h>
+#include <math.h>
+#pragma STDC FENV_ACCESS ON
+static double initial = sqrt(2.0);
+int main(void) {
+    int r = 0;
+    if (fesetround(FE_DOWNWARD)) return 64;
+    if (initial != 0x1.6a09e667f3bcdp0) return 32;
+    feclearexcept(FE_ALL_EXCEPT);
+    volatile double a = sqrt(2.0);
+    if (a != 0x1.6a09e667f3bccp0) r |= 1;
+    if (!fetestexcept(FE_INEXACT)) r |= 2;
+    feclearexcept(FE_ALL_EXCEPT);
+    (void)sqrt(2.0);
+    if (!fetestexcept(FE_INEXACT)) r |= 4;
+    if (fesetround(FE_UPWARD)) return 64;
+    feclearexcept(FE_ALL_EXCEPT);
+    volatile double b = fma(1.0, 1.0, 0x1p-80);
+    if (b != 0x1.0000000000001p0) r |= 8;
+    if (!fetestexcept(FE_INEXACT)) r |= 16;
+    return r;
+}
+"#;
+    check_fenv("fenv_library_calls", src, &[]);
+    // The call precedes the nested pragma that sets policy for the function.
+    let later = r#"
+#include <math.h>
+#include <fenv.h>
+int main(void) {
+    if (fesetround(FE_DOWNWARD)) return 1;
+    volatile double x = sqrt(2.0);
+    {
+#pragma STDC FENV_ACCESS ON
+        return x != 0x1.6a09e667f3bccp0;
+    }
+}
+"#;
+    check_fenv("fenv_later", later, &[]);
+    check_fenv(
+        "rounding_libm",
+        &later.replace("#pragma STDC FENV_ACCESS ON", ""),
+        &["-frounding-math"],
+    );
+}

@@ -1408,6 +1408,8 @@ pub enum ExprKind {
     /// not an assignment to `z`.
     InlineLibraryCall {
         func: InlineLibraryFn,
+        /// At -O0 a constant call needs folding before the optimizer.
+        fold_at_lowering: bool,
         /// One argument for each of `func`'s parameters
         /// ([`InlineLibraryFn::arity`]), each converted to its type -- or,
         /// when `narrowed`, at the type it is computed in.
@@ -4168,6 +4170,7 @@ mod tests {
         let call = Expr::typed_unpositioned(
             ExprKind::InlineLibraryCall {
                 func: InlineLibraryFn::Fabs,
+                fold_at_lowering: false,
                 args: vec![arg],
                 name: crate::kw::FABS,
                 narrowed: None,

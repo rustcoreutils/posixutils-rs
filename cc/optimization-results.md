@@ -128,3 +128,4 @@ Recheck changed assembly and all runtime assertions on each iteration.
 | remove redundant masks and repeated integer extensions | 29 | 84 | 89 | narrow keeps a single andl or uxtb. |
 | reuse dominating integer expressions across calls and branches | 30 | 88 | 93 | common and redundant both retain just one multiply per function. |
 | forward integer stores through identical pointer parameters | 37 | 92 | 97 | forward retains the store with no load. Named object forwarding still eliminates Pair in scalarize. |
+| reuse repeated integer reads through unchanged pointer parameters | 6 | 96 | 101 | reload now reads p once. |

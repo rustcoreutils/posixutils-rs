@@ -311,12 +311,18 @@ impl<'a> MemOracle<'a> {
                 {
                     break;
                 }
-                if d.op == Opcode::Store
+                if matches!(d.op, Opcode::Load | Opcode::Store)
                     && d.src.first() == load.src.first()
                     && d.offset == load.offset
                     && d.size == load.size
                     && d.typ == load.typ
                 {
+                    if d.op == Opcode::Load {
+                        return Some(Available {
+                            value: d.target?,
+                            narrow: None,
+                        });
+                    }
                     return narrowing(self.func, self.types, self.am, *d.src.get(1)?, load.size);
                 }
                 if self.writes(paths, (b, j), loc) {

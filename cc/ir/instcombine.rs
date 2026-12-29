@@ -251,13 +251,43 @@ pub fn run(func: &mut Function, types: &TypeTable) -> bool {
     let mut simplifications: Vec<(usize, usize, Simplification)> = Vec::new();
     let mut consts = ConstMap::new(func);
     let facts = RunFacts::new(func, &consts, types);
+    let mut available = HashMap::new();
+    let dom = std::cell::OnceCell::new();
 
     for (bb_idx, bb) in func.blocks.iter().enumerate() {
         for (insn_idx, insn) in bb.insns.iter().enumerate() {
             if insn.extra().preserve_fp {
                 continue;
             }
-            let Some(result) = try_simplify(insn, &consts, &facts) else {
+            // Pure integer expressions survive calls. Keep one SSA leader
+            // per expression and check dominance only on a cross-block hit.
+            let Some(result) = try_simplify(insn, &consts, &facts).or_else(|| {
+                if !insn.op.is_int_arith()
+                    || insn.src.len() != 2
+                    || !matches!(insn.size.get(), 32 | 64)
+                {
+                    return None;
+                }
+                let dst = insn.target?;
+                if !func.is_plain_temp(dst) {
+                    return None;
+                }
+                let mut args = [insn.src[0], insn.src[1]];
+                if matches!(
+                    insn.op,
+                    Opcode::Add | Opcode::Mul | Opcode::And | Opcode::Or | Opcode::Xor
+                ) {
+                    args.sort_unstable();
+                }
+                let key = (std::mem::discriminant(&insn.op), insn.typ, insn.size, args);
+                let (block, id) = *available.entry(key).or_insert((bb.id, dst));
+                (id != dst
+                    && (block == bb.id
+                        || dom
+                            .get_or_init(|| super::dominate::domtree_build(func))
+                            .dominates(block, bb.id)))
+                .then_some(Simplification::CopyFrom(id))
+            }) else {
                 continue;
             };
             // A float fold converts the target pseudo itself, and only a

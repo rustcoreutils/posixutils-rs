@@ -251,6 +251,33 @@ impl Aarch64CodeGen {
             Some(t) => t,
             None => return,
         };
+        if self.base.optimizing
+            && insn.op == Opcode::DivU
+            && insn.size.get() == 32
+            && size.get() == 32
+        {
+            if let Loc::Imm(d) = self.get_location(src2) {
+                if let Some((m, shift)) = crate::arch::codegen::reciprocal32(d) {
+                    let wide = OperandSize::B64;
+                    self.emit_move(src1, Reg::X10, size);
+                    self.emit_mov_imm(Reg::X11, m, size);
+                    self.push_lir(Aarch64Inst::Mul {
+                        size: wide,
+                        src1: Reg::X10,
+                        src2: Reg::X11,
+                        dst: Reg::X10,
+                    });
+                    self.push_lir(Aarch64Inst::Lsr {
+                        size: wide,
+                        src: Reg::X10,
+                        amount: GpOperand::Imm(shift.into()),
+                        dst: Reg::X10,
+                    });
+                    self.emit_move_to_loc(Reg::X10, &self.get_location(target), size);
+                    return;
+                }
+            }
+        }
 
         let src1_reg = match self.get_location(src1) {
             Loc::Reg(r) => r,

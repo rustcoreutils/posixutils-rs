@@ -133,3 +133,4 @@ Recheck changed assembly and all runtime assertions on each iteration.
 | fold masked bits through constant shifts and bitwise operations | 37 | 101 | 106 | bits returns constant 3 on both CPUs. |
 | reuse arithmetic zero flags for equality comparisons | 49 | 104 | 109 | compare branches from subl or subs without another test. |
 | dispatch dense zero-based switches through bounded jump tables | 85 | 107 | 112 | dispatch checks 12 entries and jumps by index. Protected indirect branches retain the tree. |
+| strength-reduce exact unsigned constant division with a wide product | 70 | 110 | 115 | divide uses 3435973837 and shift 35. The first quotient in schedule still precedes the second load. |

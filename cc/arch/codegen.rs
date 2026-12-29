@@ -2611,6 +2611,20 @@ pub(crate) enum SwitchNode {
     },
 }
 
+/// Exact unsigned 32-bit division by a reciprocal. For scale S and
+/// m = ceil(S/d), the excess x*(m*d-S) must stay below S for all x,
+/// so even a remainder of d-1 cannot round the quotient up.
+pub(crate) fn reciprocal32(d: i128) -> Option<(i64, u8)> {
+    let d = u64::from(d as u32);
+    if d < 2 || d.is_power_of_two() {
+        return None;
+    }
+    let shift = 32 + d.ilog2();
+    let scale = 1u64 << shift;
+    let m = scale.div_ceil(d);
+    (m * d - scale <= scale >> 32).then_some((m as i64, shift as u8))
+}
+
 /// A switch testing membership in a small set of nonnegative integers.
 pub(crate) fn switch_mask(
     i: &Instruction,

@@ -274,6 +274,35 @@ impl X86_64CodeGen {
             Some(t) => t,
             None => return,
         };
+        if self.base.optimizing
+            && insn.op == Opcode::DivU
+            && insn.size.get() == 32
+            && size.get() == 32
+        {
+            if let Loc::Imm(d) = self.get_location(src2) {
+                if let Some((m, shift)) = crate::arch::codegen::reciprocal32(d) {
+                    let wide = OperandSize::B64;
+                    self.emit_move(src1, Reg::R10, size);
+                    self.push_lir(X86Inst::Mov {
+                        size: op_size,
+                        src: GpOperand::Imm(m),
+                        dst: GpOperand::Reg(Reg::R11),
+                    });
+                    self.push_lir(X86Inst::IMul2 {
+                        size: wide,
+                        src: GpOperand::Reg(Reg::R11),
+                        dst: Reg::R10,
+                    });
+                    self.push_lir(X86Inst::Shr {
+                        size: wide,
+                        count: ShiftCount::Imm(shift),
+                        dst: Reg::R10,
+                    });
+                    self.emit_move_to_loc(Reg::R10, &self.get_location(target), size);
+                    return;
+                }
+            }
+        }
 
         // IMPORTANT: Check divisor location BEFORE cltd/cqto clobbers RDX!
         // If divisor is in Rax or Rdx, we must save it to R10 first.

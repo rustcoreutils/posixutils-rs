@@ -143,3 +143,4 @@ Recheck changed assembly and all runtime assertions on each iteration.
 | honor explicit frame retention and check frameless stack reports | 17 | 129 | 134 | Both default outputs unchanged. Verified positive and negative flags on both targets. |
 | recognize guarded copies through restricted destinations | 30 | 132 | 137 | copyloop uses a zero-trip guard and memcpy. Both bulk idioms respect disabled builtins. |
 | retain available loads across stores to disjoint fields | 29 | 135 | 140 | fields reads the first member once across a write to the second. |
+| place the likely arm of direct builtin expect conditions first | 16 | 137 | 142 | layout falls through to right. The frame in cold remains. |

@@ -856,6 +856,8 @@ pub struct Expr {
     pub pos: Position,
     /// Bottom-up integer constant cache for `ConstScope::Standard`.
     pub const_cache: ConstCache,
+    /// A direct condition marked __builtin_expect(expr, 0).
+    pub unlikely: bool,
 }
 
 impl Expr {
@@ -876,6 +878,7 @@ impl Expr {
             kind,
             typ: None,
             pos,
+            unlikely: false,
             const_cache: ConstCache::Unknown,
         }
     }
@@ -886,6 +889,7 @@ impl Expr {
             kind,
             typ: Some(typ),
             pos,
+            unlikely: false,
             const_cache: ConstCache::Unknown,
         }
     }
@@ -897,6 +901,7 @@ impl Expr {
             kind,
             typ: None,
             pos: Position::default(),
+            unlikely: false,
             const_cache: ConstCache::Unknown,
         }
     }
@@ -908,6 +913,7 @@ impl Expr {
             kind,
             typ: Some(typ),
             pos: Position::default(),
+            unlikely: false,
             const_cache: ConstCache::Unknown,
         }
     }

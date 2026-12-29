@@ -119,6 +119,147 @@ fn array(f: &Function, l: &Counted, addr: PseudoId, shift: u32) -> Option<Pseudo
         .then_some(add.src[0])
 }
 
+fn no_live_out(f: &Function, l: &Counted) -> bool {
+    let b = &f.blocks[l.body];
+    // No value defined by the replaced loop may escape it.
+    let internal: std::collections::HashSet<_> = b
+        .insns
+        .iter()
+        .chain(&f.blocks[l.header].insns)
+        .filter_map(|i| i.target)
+        .collect();
+    !f.blocks.iter().enumerate().any(|(k, b)| {
+        k != l.header
+            && k != l.body
+            && b.insns
+                .iter()
+                .any(|i| i.uses().any(|p| internal.contains(&p)))
+    })
+}
+
+// Carry a scalar through a natural loop. PhiSource links go both ways.
+fn carry(
+    f: &mut Function,
+    h: usize,
+    initial: (usize, PseudoId),
+    next: (usize, PseudoId),
+    mut phi: Instruction,
+) {
+    for (block, v) in [initial, next] {
+        let id = f.alloc_pseudo();
+        f.add_pseudo(super::Pseudo::phi(id, id.0));
+        let mut source = Instruction::phi_source(id, v, phi.typ.unwrap(), phi.size);
+        source.phi_list.push((f.blocks[h].id, phi.target.unwrap()));
+        f.blocks[block].insert_before_terminator(source);
+        phi.phi_list.push((f.blocks[block].id, id));
+    }
+    f.blocks[h].insns.insert(0, phi);
+}
+
+// Promote a restricted scalar updated once per iteration. The entry
+// guard bypasses both the initial read and final write for zero trips.
+fn promote(f: &mut Function, t: &TypeTable, l: &Counted) -> Option<()> {
+    let b = &f.blocks[l.body];
+    let pre = &f.blocks[l.pre];
+    if pre.children != [f.blocks[l.header].id]
+        || pre.insns.last()?.op != Opcode::Br
+        || pre.has_mid_block_edge()
+    {
+        return None;
+    }
+    let j = b.insns.iter().position(|i| i.op == Opcode::Store)?;
+    let store = &b.insns[j];
+    let p = store.src[0];
+    if !matches!(store.size.get(), 32 | 64)
+        || !t.is_integer(store.typ?)
+        || store.offset != 0
+        || store.is_volatile_access()
+        || !t
+            .modifiers(f.arg_value_type(p, t)?)
+            .contains(crate::types::TypeModifiers::RESTRICT)
+    {
+        return None;
+    }
+    let mut read = None;
+    for (k, i) in b.insns.iter().enumerate() {
+        match i.op {
+            Opcode::Load if !i.is_volatile_access() && i.offset == 0 => {
+                if i.src[0] == p {
+                    if k >= j || read.is_some() || i.typ != store.typ || i.size != store.size {
+                        return None;
+                    }
+                    read = Some(k);
+                } else if array(f, l, i.src[0], i.size.whole_bytes()?.checked_ilog2()?)? == p {
+                    return None;
+                }
+            }
+            Opcode::Store if k == j => (),
+            Opcode::Add
+            | Opcode::Sub
+            | Opcode::Mul
+            | Opcode::Xor
+            | Opcode::And
+            | Opcode::Or
+            | Opcode::Shl
+            | Opcode::Zext
+            | Opcode::SetVal
+            | Opcode::Nop
+            | Opcode::PhiSource
+            | Opcode::Br => (),
+            _ => return None,
+        }
+    }
+    let r = read?;
+    let mut load = b.insns[r].clone();
+    let mut write = store.clone();
+    let (sum, updated) = (load.target?, write.src[1]);
+    let phi = Instruction::phi(sum, store.typ?, store.size);
+    let (from, head) = (pre.id, f.blocks[l.header].id);
+    let start = pre.insns[l.start].clone();
+    let zero = start.src[0];
+    let test = f.create_reg_pseudo();
+    let first = f.create_reg_pseudo();
+    load.target = Some(first);
+    write.src[1] = sum;
+    let init = f.fresh_block_id();
+    let mut setup = super::BasicBlock::new(init);
+    setup.insns = vec![load, start, Instruction::br(head)];
+    let init_idx = f.blocks.len();
+    f.add_block(setup);
+    let end = f.fresh_block_id();
+    let mut flush = super::BasicBlock::new(end);
+    flush.insns = vec![write, Instruction::br(l.exit)];
+    f.add_block(flush);
+    let pre = &mut f.blocks[l.pre];
+    pre.insns[l.start].kill();
+    pre.insns.pop();
+    pre.insns.push(Instruction::compare(
+        Opcode::SetB,
+        test,
+        (zero, l.limit),
+        (t.uint_id, Bits::new(32)),
+        (t.int_id, Bits::new(32)),
+    ));
+    pre.insns.push(Instruction::cbr(test, init, l.exit));
+    f.blocks[l.header].rename_predecessor(from, init);
+    f.blocks[l.header].insns[2].bb_false = Some(end);
+    f.remove_edge(from, head);
+    f.remove_edge(head, l.exit);
+    for (a, b) in [
+        (from, init),
+        (from, l.exit),
+        (init, head),
+        (head, end),
+        (end, l.exit),
+    ] {
+        f.add_edge(a, b);
+    }
+    f.blocks[l.body].insns[r].kill();
+    f.blocks[l.body].insns[j].kill();
+    carry(f, l.header, (init_idx, first), (l.body, updated), phi);
+    Some(())
+}
+
 fn bulk(f: &mut Function, t: &TypeTable, l: &Counted) -> Option<()> {
     let b = &f.blocks[l.body];
     let mut store = None;
@@ -146,23 +287,6 @@ fn bulk(f: &mut Function, t: &TypeTable, l: &Counted) -> Option<()> {
             _ => return None,
         }
     }
-    // No value defined by the replaced loop may escape it.
-    let internal: std::collections::HashSet<_> = b
-        .insns
-        .iter()
-        .chain(&f.blocks[l.header].insns)
-        .filter_map(|i| i.target)
-        .collect();
-    if f.blocks.iter().enumerate().any(|(k, b)| {
-        k != l.header
-            && k != l.body
-            && b.insns
-                .iter()
-                .any(|i| i.uses().any(|p| internal.contains(&p)))
-    }) {
-        return None;
-    }
-
     // A zero-based unit step reaches every unsigned bound without
     // wrapping. With no observable access or live-out, bypass it.
     if store.is_none() && load.is_none() {
@@ -317,9 +441,15 @@ pub(crate) fn run(f: &mut Function, t: &TypeTable) {
     if matches!(f.name.as_str(), "memset" | "memcpy" | "memmove") {
         return;
     }
+    // Bound full-function live-out scans in functions with many loops.
+    let mut scans = 8;
     for h in 0..f.blocks.len() {
         if let Some(l) = counted(f, h) {
-            if bulk(f, t, &l).is_some() {
+            if scans == 0 {
+                break;
+            }
+            scans -= 1;
+            if no_live_out(f, &l) && (bulk(f, t, &l).is_some() || promote(f, t, &l).is_some()) {
                 break;
             }
         }

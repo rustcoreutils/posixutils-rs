@@ -105,6 +105,7 @@ target contract fixes the answer.
 | 6.7.6–8 | `parse/declarator.rs`, `ir/` | H | `exprs_ops::c99_features::c99_features_vla_mega` | Runtime array extents survive evaluation. | Variably modified typedefs, prototype scope and parameter adjustment |
 | 6.7.9–10 | `parse/`, `ir/` | H | `init::brace_elision::c99_designator_chain_mega` | Designators reach the intended subobject. | Override side effects and static assertion constraints |
 | 6.8.1–6 | `parse/stmt_check.rs`, `ir/linearize.rs` | H | `control_flow::statements::c89_control_flow_mega` | Branches, loops, jumps and returns reach the expected paths. | Converted case values and lifetime on every scope exit |
+| 6.8.4.2 | `constexpr.rs`, `ir/linearize_stmt.rs` | Q | `simd_fp::rounding_math::fenv_translation_constants` | Dynamic rounding leaves case bounds and asm immediates intact. | Strict ICE constraints |
 | 6.5.2.2, 6.8.6.4, 6.9.1 | `ir/`, `arch/` | H | `abi_calls::functions::c89_functions_mega` | Calls return the expected results. | Aggregate, prototype and cross-compiler ABI boundaries |
 | 6.7.4, 6.9 | `symbol.rs`, `ir/`, linker | H | `driver::conformance::inline_and_object_identity` | Three units share one object. Inline and external definitions have matching behavior. | More declaration orders and tentative definitions |
 
@@ -125,7 +126,6 @@ and a legal neighbor. Do not run invalid programs as result oracles.
 | 6.7.2.4, 6.7.3 | `parse/` | H | `types_decls::constraints_core_diag::diagnostics_atomic_qualifier_on_array_or_function_typedef_is_rejected` | Diagnose invalid atomic qualification. | Valid adjacent pointer forms |
 | 6.7.6.2 | `parse/declarator.rs` | H | `types_decls::constraints_core_diag::diagnostics_plain_vla_is_accepted` | Accept the valid neighboring VLA. | F3. Diagnose constant zero bounds separately |
 | 6.8.4.2 | `parse/stmt_check.rs` | H | `types_decls::constraints_core_diag::diagnostics_duplicate_switch_labels_are_rejected` | Diagnose duplicate cases or defaults. | Distinct spellings equal after conversion |
-| 6.8.4.2 | `constexpr.rs`, `ir/linearize_stmt.rs` | Q | `simd_fp::rounding_math::fenv_translation_constants` | Dynamic rounding leaves case bounds and asm immediates intact. | Strict ICE constraints |
 | 6.8.6.1 | `parse/stmt_check.rs` | H | `control_flow::jumps_and_characters_diag::diagnostics_jump_into_variably_modified_scope_is_rejected` | Reject an inward jump across a variably modified declaration. | Repeat with nested labels and typedefs |
 | 6.7.4 | `parse/`, `diag.rs` | H | `types_decls::inline_static_reference_diag::inline_definition_may_not_update_a_file_scope_static` | Diagnose a forbidden reference with internal linkage. | Confirm consistent severity in each mode |
 

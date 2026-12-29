@@ -39,11 +39,11 @@ not specify execution order.
   maps the POSIX utility, C17 translation, language, control flow, library
   and implementation choices to owners, test IDs, targets and expected
   observations. Keep gaps open under B5 until qualified on each target.
-- [ ] **A3 — Capture behavior before reorganizing.** Save reproducible
-  compiler commands, diagnostics, executable results and representative
-  assembly for both architectures. Include `-O0`, `-O2` and debug builds.
-  Keep regression fixtures small. Compare observable behavior on each
-  refactor and explain assembly changes. Keep intended fixes separate.
+- [x] **A3 — Capture behavior before reorganizing.** The
+  [comparison procedure](README.md#refactor-comparisons) records commands,
+  diagnostics, program output, status and function assembly on both Linux
+  targets at `-O0` and `-O2` with and without `-g`. Run it for each
+  refactor, explain assembly changes and keep intended fixes separate.
 
 ## B. Close the observed semantic gaps
 

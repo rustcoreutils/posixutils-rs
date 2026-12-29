@@ -2556,6 +2556,28 @@ int main(void) {
     assert_eq!(run_exe(&exe), 0);
 }
 
+/// Compare both Linux backends before reorganizing compiler internals.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn compiler_behavior_baseline() {
+    if !crate::common::aarch64_cross_available() {
+        assert!(
+            !crate::common::require_tool("aarch64"),
+            "missing AArch64 tools"
+        );
+        return;
+    }
+    let result = Command::new("bash")
+        .arg(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/scripts/c17_behavior.sh"
+        ))
+        .env("C17", env!("CARGO_BIN_EXE_c17"))
+        .output()
+        .unwrap();
+    assert!(result.status.success(), "{result:?}");
+}
+
 /// Exercise the external suite's comparison without needing a GCC checkout.
 #[cfg(target_os = "linux")]
 #[test]

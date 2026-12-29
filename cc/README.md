@@ -101,6 +101,39 @@ at its owner. For external comparisons see [torture](scripts/c17_torture.sh),
 Record the external revision, target, options and skips with results.
 Follow [CONTRIBUTING](../CONTRIBUTING.md) for formatting and linting.
 
+### Refactor comparisons
+
+Before and after a refactor, run the [behavior check](scripts/c17_behavior.sh)
+from Linux x86-64 with GCC, AArch64 cross GCC and QEMU user mode.
+
+```sh
+nice cargo build --locked --release -p posixutils-cc --bin c17
+nice cc/scripts/c17_behavior.sh
+C17_TEST_REQUIRE=aarch64 nice cargo test --locked -p posixutils-cc \
+  --test integration compiler_behavior_baseline
+```
+
+The last command tests the debug Rust compiler. On Linux x86-64 the
+integration test uses the current Cargo profile and skips when cross
+tools are absent unless required. The standalone script requires both
+targets and accepts `C17=/path/to/c17`. Use `bash -x` to trace commands.
+
+The [fixtures](scripts/behavior) record `e4894bad` on Linux x86-64
+with GCC 13.3 on both targets and QEMU 8.2.2 for AArch64. Each target
+uses `-O0` and `-O2`, each with and without `-g`. The duplicate case
+must exit 1 with the recorded diagnostic and no assembly. The valid
+input must compile silently, print `total=37` and exit 0. The script
+checks for debug information with `-g` and compares the complete
+`score` function including frame and line directives. This excludes
+the build directory in the file header. Debug builds at `-O0` spill
+the second argument on both targets.
+
+Review every difference. Explain assembly changes in the commit and
+keep intentional behavior fixes separate from refactors. To inspect
+a candidate capture, pass `--capture NEW_DIRECTORY` and compare with
+`diff -ru cc/scripts/behavior/expected NEW_DIRECTORY`. Replace only
+reviewed files. Keep the conformance and torture checks in place.
+
 ### GCC torture baselines
 
 Use the clean GCC checkout pinned in [the harness](scripts/c17_torture.sh).

@@ -138,3 +138,4 @@ Recheck changed assembly and all runtime assertions on each iteration.
 | fold scaled integer array loads into addressing modes | 87 | 116 | 121 | indexload uses one scaled memory operand. Loop examples still require their own transformations. |
 | omit empty frames on register-only integer leaves | 68 | 119 | 124 | leaf uses only xor, add, register moves and return. Frame traffic also disappeared in 23 other examples. |
 | cancel common constant offsets across subtraction | 9 | 122 | 127 | reassoc keeps only a subtraction and any return move. |
+| eliminate overwritten stores through identical pointer parameters | 25 | 126 | 131 | overwrite stores x once. Non-pure intervening instructions stop the search. |

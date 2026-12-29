@@ -228,6 +228,7 @@ fn memory_operands(inst: &mut X86Inst) -> Vec<&mut MemAddr> {
         | X86Inst::X87Pop
         | X86Inst::Cltd
         | X86Inst::Cqto
+        | X86Inst::Bt32(..)
         | X86Inst::Bswap { .. }
         | X86Inst::XorpsSelf { .. }
         | X86Inst::Packed { .. }

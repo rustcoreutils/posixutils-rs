@@ -608,6 +608,46 @@ impl Aarch64CodeGen {
             ),
         };
 
+        if self.base.optimizing {
+            if let Some((mask, hit, miss)) = crate::arch::codegen::switch_mask(insn) {
+                let hit = Label::block(&self.base.current_fn, hit.0);
+                let miss = Label::block(&self.base.current_fn, miss.0);
+                let size = op_size;
+                self.push_lir(Aarch64Inst::Cmp {
+                    size,
+                    src1: val_reg,
+                    src2: GpOperand::Imm(32),
+                });
+                self.push_lir(Aarch64Inst::BCond {
+                    cond: CondCode::Uge,
+                    target: miss.clone(),
+                });
+                self.emit_mov_imm(scratch2, mask, switch_size);
+                self.push_lir(Aarch64Inst::Lsr {
+                    size,
+                    src: scratch2,
+                    amount: GpOperand::Reg(val_reg),
+                    dst: scratch2,
+                });
+                self.push_lir(Aarch64Inst::And {
+                    size,
+                    src1: scratch2,
+                    src2: GpOperand::Imm(1),
+                    dst: scratch2,
+                });
+                self.push_lir(Aarch64Inst::Cmp {
+                    size,
+                    src1: scratch2,
+                    src2: GpOperand::Imm(0),
+                });
+                self.push_lir(Aarch64Inst::BCond {
+                    cond: CondCode::Ne,
+                    target: hit,
+                });
+                self.push_lir(Aarch64Inst::B { target: miss });
+                return;
+            }
+        }
         let cases = insn.extra().switch_cases.clone();
         let default_bb = insn.extra().switch_default;
         let unsigned = insn.typ.map(|t| types.is_unsigned(t));

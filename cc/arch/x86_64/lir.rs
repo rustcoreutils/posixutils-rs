@@ -1140,6 +1140,8 @@ pub enum X86Inst {
 
     /// BSWAP - Byte swap
     Bswap { size: OperandSize, reg: Reg },
+    /// Test an indexed bit of a 32-bit mask.
+    Bt32(Reg, Reg),
 
     /// BSF - Bit scan forward (find lowest set bit)
     /// Returns index of least significant set bit
@@ -1356,6 +1358,10 @@ impl X86Inst {
             | X86Inst::Not { dst, .. }
             | X86Inst::Bswap { reg: dst, .. } => {
                 f(X86Reg::Gp(*dst), RegAccess::ReadWrite);
+            }
+            X86Inst::Bt32(index, mask) => {
+                f(X86Reg::Gp(*index), RegAccess::Read);
+                f(X86Reg::Gp(*mask), RegAccess::Read);
             }
             X86Inst::Shl { count, dst, .. }
             | X86Inst::Shr { count, dst, .. }
@@ -2044,6 +2050,9 @@ impl EmitAsm for X86Inst {
                 let _ = writeln!(out, "    cqto");
             }
 
+            X86Inst::Bt32(index, mask) => {
+                let _ = writeln!(out, "    btl {}, {}", index.name32(), mask.name32());
+            }
             X86Inst::Bswap { size, reg } => Self::emit_bswap(size, reg, out),
             X86Inst::Bsf { size, src, dst } => {
                 Self::emit_alu2_to_reg("bsf", size, src, dst, target, out)

@@ -827,6 +827,29 @@ impl X86_64CodeGen {
             OperandSize::B32
         };
 
+        if self.base.optimizing {
+            if let Some((mask, hit, miss)) = crate::arch::codegen::switch_mask(insn) {
+                let hit = Label::block(&self.base.current_fn, hit.0);
+                let miss = Label::block(&self.base.current_fn, miss.0);
+                self.emit_switch_cmp(op_size, 32);
+                self.push_lir(X86Inst::Jcc {
+                    cc: CondCode::Uge,
+                    target: miss.clone(),
+                });
+                self.push_lir(X86Inst::Mov {
+                    size: op_size,
+                    src: GpOperand::Imm(mask),
+                    dst: GpOperand::Reg(Reg::R11),
+                });
+                self.push_lir(X86Inst::Bt32(Reg::R10, Reg::R11));
+                self.push_lir(X86Inst::Jcc {
+                    cc: CondCode::Ult,
+                    target: hit,
+                });
+                self.push_lir(X86Inst::Jmp { target: miss });
+                return;
+            }
+        }
         let cases = insn.extra().switch_cases.clone();
         let default_bb = insn.extra().switch_default;
         let unsigned = insn.typ.map(|t| types.is_unsigned(t));

@@ -129,3 +129,4 @@ Recheck changed assembly and all runtime assertions on each iteration.
 | reuse dominating integer expressions across calls and branches | 30 | 88 | 93 | common and redundant both retain just one multiply per function. |
 | forward integer stores through identical pointer parameters | 37 | 92 | 97 | forward retains the store with no load. Named object forwarding still eliminates Pair in scalarize. |
 | reuse repeated integer reads through unchanged pointer parameters | 6 | 96 | 101 | reload now reads p once. |
+| lower small switch membership sets to a guarded bit test | 92 | 98 | 103 | membership uses one unsigned guard then btl or variable shift and mask. |

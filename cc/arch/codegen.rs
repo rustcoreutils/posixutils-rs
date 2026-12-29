@@ -2611,6 +2611,25 @@ pub(crate) enum SwitchNode {
     },
 }
 
+/// A switch testing membership in a small set of nonnegative integers.
+pub(crate) fn switch_mask(
+    i: &Instruction,
+) -> Option<(i64, crate::ir::BasicBlockId, crate::ir::BasicBlockId)> {
+    let cases = &i.extra().switch_cases;
+    if cases.len() < 4 || i.size.get() != 32 {
+        return None;
+    }
+    let hit = cases[0].2;
+    let mut mask = 0;
+    for &(lo, hi, dest) in cases {
+        if lo != hi || !(0..32).contains(&lo) || hit != dest {
+            return None;
+        }
+        mask |= 1i64 << lo;
+    }
+    Some((mask, hit, i.extra().switch_default?))
+}
+
 /// Plan a `switch` dispatch: small switches (`< 8` cases) or untyped/no-default
 /// switches stay linear; larger switches become a balanced O(log N) binary
 /// search tree sorted in the exact signed or unsigned order of `switch_size`.

@@ -35,7 +35,7 @@
 
 use super::propagate::{self, cbr_taken, switch_taken};
 use super::{BasicBlockId, Function, Instruction, Opcode, PseudoId, PseudoKind, Site};
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 
 /// A lattice a solve descends: `TOP` is "not reached yet", `BOTTOM`
 /// "could be anything", and `meet` only ever moves toward `BOTTOM`.
@@ -83,6 +83,7 @@ pub(crate) struct Sparse<V> {
     use_set: HashSet<(PseudoId, Site)>,
     /// Pseudos that must never be folded whatever the lattice says.
     unfoldable: HashSet<PseudoId>,
+    pending_phis: BTreeSet<Site>,
     steps: usize,
 }
 
@@ -101,6 +102,7 @@ impl<V: Lattice> Sparse<V> {
             uses: vec![Vec::new(); cap],
             use_set: HashSet::new(),
             unfoldable: HashSet::new(),
+            pending_phis: BTreeSet::new(),
             steps: 0,
         };
         for (b, bb) in func.blocks.iter().enumerate() {
@@ -269,7 +271,7 @@ pub(crate) trait SparseAnalysis {
                 if let Some(idx) = func.block_index(to) {
                     for i in 0..func.blocks[idx].insns.len() {
                         if func.blocks[idx].insns[i].op == Opcode::Phi {
-                            self.eval_site(func, (idx, i));
+                            self.schedule(func, (idx, i));
                         }
                     }
                 }
@@ -277,7 +279,7 @@ pub(crate) trait SparseAnalysis {
             }
             if let Some(site) = self.core_mut().site_worklist.pop_front() {
                 if self.core().is_executable(func.blocks[site.0].id) {
-                    self.eval_site(func, site);
+                    self.schedule(func, site);
                 }
                 continue;
             }
@@ -290,12 +292,28 @@ pub(crate) trait SparseAnalysis {
                     .unwrap_or_default();
                 for site in sites {
                     if self.core().is_executable(func.blocks[site.0].id) {
-                        self.eval_site(func, site);
+                        self.schedule(func, site);
                     }
                 }
                 continue;
             }
+            if let Some(site) = self.core_mut().pending_phis.pop_first() {
+                self.eval_site(func, site);
+                continue;
+            }
             return true;
+        }
+    }
+
+    // A switch with N arms can queue the same N-input phi once per
+    // edge and again per operand. Meet wide phis once after the wave
+    // of updates. Keep the usual order for small joins and loop headers.
+    fn schedule(&mut self, func: &Function, site: Site) {
+        let insn = &func.blocks[site.0].insns[site.1];
+        if insn.op == Opcode::Phi && insn.phi_list.len() > 16 {
+            self.core_mut().pending_phis.insert(site);
+        } else {
+            self.eval_site(func, site);
         }
     }
 
@@ -307,7 +325,7 @@ pub(crate) trait SparseAnalysis {
             return;
         };
         for i in 0..func.blocks[idx].insns.len() {
-            self.eval_site(func, (idx, i));
+            self.schedule(func, (idx, i));
         }
         // Edges the terminator alone does not show: what is not understood
         // is assumed to happen.
@@ -552,6 +570,22 @@ mod tests {
         }
         func.entry = entry;
         func
+    }
+
+    #[test]
+    fn wide_phi_updates_share_one_scan() {
+        let mut f = branch_on(Pseudo::val(PseudoId(1), 1));
+        let mut phi = Instruction::new(Opcode::Phi);
+        phi.target = Some(PseudoId(2));
+        phi.phi_list = (0..128).map(|i| (BasicBlockId(i), PseudoId(1))).collect();
+        f.blocks[1].insns.insert(0, phi);
+        let mut solver = Probe::<false>::new(&f);
+        for _ in 0..128 {
+            solver.schedule(&f, (1, 0));
+        }
+        assert!(solver.solve(&f));
+        // Entry, branch, one return and one phi despite repeated updates.
+        assert_eq!(solver.core.steps, 4);
     }
 
     #[test]

@@ -486,6 +486,7 @@ fn optimize_functions(
         if !c.converged() {
             report.unconverged.push(c);
         }
+        memexpand::pack(func, types);
         crate::ir::loops::run(func, types);
         crate::ir::cfg::switch_tables(func, types, &literals);
         // A local whose every access was forwarded or deleted needs no slot.

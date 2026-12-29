@@ -777,7 +777,34 @@ pub trait LirInst: Clone + std::fmt::Debug {
     /// Wrap an assembler directive as an LIR instruction.
     /// All architectures support directives the same way.
     fn from_directive(dir: Directive) -> Self;
+    fn fold_fallthrough(code: &mut [Self], next: &Label) -> bool;
 }
+
+// Match only adjacent instructions. A directive, label or inline asm
+// between the jumps and the next block prevents the rewrite.
+macro_rules! impl_lir {
+    ($inst:ident, $jmp:ident, $jcc:ident, $cc:ident) => {
+        impl $crate::arch::lir::LirInst for $inst {
+            fn from_directive(dir: Directive) -> Self {
+                Self::Directive(dir)
+            }
+            fn fold_fallthrough(code: &mut [Self], next: &Label) -> bool {
+                match code {
+                    [.., Self::$jmp { target }] if target == next => true,
+                    [.., Self::$jcc { $cc, target }, Self::$jmp { target: other }]
+                        if target == next =>
+                    {
+                        *$cc = $cc.inverse();
+                        std::mem::swap(target, other);
+                        true
+                    }
+                    _ => false,
+                }
+            }
+        }
+    };
+}
+pub(crate) use impl_lir;
 
 // Assembler Directives (Architecture-Independent)
 

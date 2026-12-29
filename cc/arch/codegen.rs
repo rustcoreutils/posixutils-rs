@@ -737,6 +737,15 @@ impl<I: LirInst + EmitAsm> CodeGenBase<I> {
         self.tls_model(name) != crate::target::TlsModel::LocalExec
     }
 
+    pub fn start_block(&mut self, id: u32) {
+        let next = super::lir::Label::block(&self.current_fn, id);
+        if self.optimizing && I::fold_fallthrough(&mut self.lir_buffer, &next) {
+            self.lir_buffer.pop();
+            self.lir_comments.remove(&self.lir_buffer.len());
+        }
+        self.push_directive(Directive::BlockLabel(next));
+    }
+
     pub fn push_lir(&mut self, inst: I) {
         self.lir_buffer.push(inst);
     }

@@ -1123,11 +1123,7 @@ pub enum DmbOption {
 
 // LirInst Implementation
 
-impl crate::arch::lir::LirInst for Aarch64Inst {
-    fn from_directive(dir: Directive) -> Self {
-        Aarch64Inst::Directive(dir)
-    }
-}
+crate::arch::lir::impl_lir!(Aarch64Inst, B, BCond, cond);
 
 /// How an AArch64 immediate materialization (`Mov { src: Imm(..) }`) is
 /// encoded. Shared between instruction counting (branch relaxation) and

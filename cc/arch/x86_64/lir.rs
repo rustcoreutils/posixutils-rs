@@ -1218,11 +1218,7 @@ pub enum X86Inst {
 
 // LirInst Implementation
 
-impl crate::arch::lir::LirInst for X86Inst {
-    fn from_directive(dir: Directive) -> Self {
-        X86Inst::Directive(dir)
-    }
-}
+crate::arch::lir::impl_lir!(X86Inst, Jmp, Jcc, cc);
 
 /// How an instruction accesses a machine register.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

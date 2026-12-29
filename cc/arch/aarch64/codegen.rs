@@ -302,12 +302,7 @@ impl Aarch64CodeGen {
         types: &TypeTable,
         single_use: &HashSet<PseudoId>,
     ) {
-        // Always emit block ID label for consistency with jumps
-        // (jumps reference blocks by ID, not by C label name)
-        self.push_lir(Aarch64Inst::Directive(Directive::BlockLabel(Label::block(
-            &self.base.current_fn,
-            block.id.0,
-        ))));
+        self.base.start_block(block.id.0);
         if self
             .base
             .branch_targets

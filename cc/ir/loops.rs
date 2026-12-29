@@ -23,9 +23,15 @@ struct Counted {
 
 fn counted(f: &Function, h: usize) -> Option<Counted> {
     let head = &f.blocks[h];
-    let [phi, test, branch] = head.insns.as_slice() else {
+    let [phis @ .., test, branch] = head.insns.as_slice() else {
         return None;
     };
+    if !phis.iter().all(|p| p.op == Opcode::Phi) {
+        return None;
+    }
+    let phi = phis
+        .iter()
+        .find(|p| p.target.as_ref() == test.src.first())?;
     if (phi.op, test.op, branch.op) != (Opcode::Phi, Opcode::SetB, Opcode::Cbr)
         || phi.size.get() != 32
         || test.operand_width() != phi.size
@@ -357,6 +363,40 @@ fn bulk(f: &mut Function, t: &TypeTable, l: &Counted) -> Option<()> {
     Some(())
 }
 
+// Maintain i*k as a second induction variable. Add in the original
+// unsigned width so wraparound still happens before pointer widening.
+fn reduce_stride(f: &mut Function, t: &TypeTable, l: &Counted) -> Option<()> {
+    let b = &f.blocks[l.body];
+    let j = b.insns.iter().position(|i| {
+        i.op == Opcode::Mul
+            && i.size.get() == 32
+            && i.src[0] == l.iv
+            && f.const_val(i.src[1]).is_some()
+            && i.typ.is_some_and(|ty| t.is_unsigned(ty))
+    })?;
+    let mul = &b.insns[j];
+    let (product, k, ty, width) = (mul.target?, mul.src[1], mul.typ?, mul.size);
+    let initial = f.blocks[l.pre].insns[l.start].src[0];
+    let next = f.create_reg_pseudo();
+    f.blocks[l.body].insns[j].kill();
+    f.blocks[l.body].insert_before_terminator(Instruction::binop(
+        Opcode::Add,
+        next,
+        product,
+        k,
+        ty,
+        width,
+    ));
+    carry(
+        f,
+        l.header,
+        (l.pre, initial),
+        (l.body, next),
+        Instruction::phi(product, ty, width),
+    );
+    Some(())
+}
+
 // Two-block natural loop with a dedicated preheader. The value may
 // be computed on a zero-trip path, so exclude even potentially trapping
 // division unless a nonzero bit of its divisor is proved.
@@ -449,9 +489,13 @@ pub(crate) fn run(f: &mut Function, t: &TypeTable) {
                 break;
             }
             scans -= 1;
-            if no_live_out(f, &l) && (bulk(f, t, &l).is_some() || promote(f, t, &l).is_some()) {
+            if f.blocks[h].insns.len() == 3
+                && no_live_out(f, &l)
+                && (bulk(f, t, &l).is_some() || promote(f, t, &l).is_some())
+            {
                 break;
             }
+            reduce_stride(f, t, &l);
         }
         hoist(f, h);
     }

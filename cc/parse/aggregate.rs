@@ -180,7 +180,7 @@ impl Parser<'_> {
                     self.advance();
                     let value_pos = self.current_pos();
                     let expr = self.parse_conditional_expr()?;
-                    // Evaluate constant expression
+                    self.check_integer_constant(&expr);
                     let v = self.eval_const_expr(&expr).ok_or_else(|| {
                         ParseError::new(
                             gettext_args(
@@ -1033,6 +1033,7 @@ impl Parser<'_> {
         // C11 6.7.5p2: not on a bit-field.
         self.reject_alignas_in("a bit-field");
         let expr = self.parse_conditional_expr()?;
+        self.check_integer_constant(&expr);
         match self.eval_const_expr(&expr) {
             Some(val) if val >= 0 => Ok(u32::try_from(val).unwrap_or(u32::MAX)),
             Some(_) => Err(ParseError::new(

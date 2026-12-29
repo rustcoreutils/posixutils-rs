@@ -383,6 +383,7 @@ impl Parser<'_> {
     fn parse_case_label(&mut self) -> ParseResult<Label> {
         self.advance(); // consume 'case'
         let expr = self.parse_conditional_expr()?;
+        self.check_integer_constant(&expr);
         let high = if self.is_special_token(SpecialToken::Ellipsis) {
             self.strict_extension(self.current_pos(), "ISO C forbids case ranges");
             self.advance();

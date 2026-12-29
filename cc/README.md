@@ -60,8 +60,8 @@ sizes. [IR stages and dump semantics](ir/README.md#pipeline).
 - One C17 language with GNU extensions. `-std=` accepts C99, C11 and C17
   spellings without changing the language. C90 requests warn by default.
   Later revisions are rejected. `-pedantic` is incomplete. Trigraph
-  replacement requires `--trigraphs` or `--strict`. Some predefined names can collide
-  with user identifiers.
+  replacement requires `--trigraphs` or `--strict`. In compatibility
+  mode some predefined names can collide with user identifiers.
 - Linux and macOS are the primary environments. `target.rs` also models
   FreeBSD. Parsing a triple, emitting assembly, and passing native runtime
   tests are separate levels of evidence.

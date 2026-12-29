@@ -120,8 +120,17 @@ fn hosted_headers_twice() {
             "header.c",
             &format!("#include <{h}.h>\n#include <{h}.h>\nint probe;\n"),
         );
-        let r = run_c17(&["-fsyntax-only", &s(&src)]);
-        assert!(r.success, "{h}.h: {}", r.stderr);
+        for flags in [&[][..], &["--strict", "-pedantic-errors"]] {
+            let path = s(&src);
+            let mut args = flags.to_vec();
+            args.extend(["-fsyntax-only", &path]);
+            let r = run_c17(&args);
+            assert!(
+                r.success && r.stderr.is_empty(),
+                "{h}.h {flags:?}: {}",
+                r.stderr
+            );
+        }
     }
 }
 
@@ -263,10 +272,10 @@ fn inline_and_object_identity() {
 #[test]
 fn target_choices() {
     let w = WorkDir::new("choices");
-    for (target, unsigned, mant, bytes) in [
-        ("x86_64-linux-gnu", 0, 64, 16),
-        ("aarch64-linux-gnu", 1, 113, 16),
-        ("aarch64-apple-darwin", 0, 53, 8),
+    for (target, unsigned, mant, bytes, decimal) in [
+        ("x86_64-linux-gnu", 0, 64, 16, 21),
+        ("aarch64-linux-gnu", 1, 113, 16, 36),
+        ("aarch64-apple-darwin", 0, 53, 8, 17),
     ] {
         let src = w.write(
             "choices.c",
@@ -278,6 +287,15 @@ _Static_assert(__CHAR_BIT__ == 8 && ((char)-1 > 0) == {unsigned}, "char");
 _Static_assert((-3 >> 1) == -2 && (signed char)255 == -1, "signed operations");
 _Static_assert(sizeof(long double) == {bytes} && __LDBL_MANT_DIG__ == {mant}, "FP");
 _Static_assert(_Alignof(long double) == {bytes}, "alignment");
+_Static_assert(__FLT_RADIX__ == 2 && __FLT_EVAL_METHOD__ == 0, "evaluation");
+_Static_assert(__DECIMAL_DIG__ == {decimal}, "decimal precision");
+_Static_assert(__FLT_MANT_DIG__ == 24 && __DBL_MANT_DIG__ == 53, "precision");
+_Static_assert(__SIZEOF_WCHAR_T__ == 4 && sizeof(U'X') == 4, "wide");
+_Static_assert(sizeof(u"\U0001f600") == 6 && sizeof(U"\U0001f600") == 8, "UTF");
+_Static_assert(sizeof(__DATE__) == 12 && sizeof(__TIME__) == 9, "timestamp");
+#if defined(__STDC_LIB_EXT1__) || defined(__STDC_ANALYZABLE__) || defined(__STDC_IEC_559_COMPLEX__)
+#error unqualified optional facility
+#endif
 _Static_assert('A' == 65 && sizeof(u8"\u00e9") == 3, "encoding");
 int probe;
 "#
@@ -348,6 +366,22 @@ fn strict_extension_diagnostics() {
     let asm = w.join("bad.s");
     for (src, text) in [
         ("int a[0];", "zero-size"),
+        (
+            "enum E { A = (int)(0.1*30) };",
+            "integer constant expression",
+        ),
+        (
+            "struct A {unsigned n:(int)(0.1*30);};",
+            "integer constant expression",
+        ),
+        (
+            "_Static_assert(1.0 > 0, \"ok\");",
+            "integer constant expression",
+        ),
+        (
+            "int f(int i){switch(i){case (int)(0.1*30): return 3;}return 0;}",
+            "integer constant expression",
+        ),
         ("int a = 0b101;", "binary constants"),
         ("int f(void){return 1i;}", "imaginary literal"),
         ("int a;;", "extra semicolons"),
@@ -477,4 +511,225 @@ int main(void) { yyerror("message %s"); return yywrap() != 42; }
         .success());
     let r = link(own, &["-L.", "-ly"]);
     assert!(r.status.success() && r.stderr.is_empty(), "{r:?}");
+}
+
+#[test]
+fn strict_startup_and_termination() {
+    let w = WorkDir::new("startup");
+    let src = w.write(
+        "startup.c",
+        r#"
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+static void first(void) { fputs("first", stdout); }
+static void last(void) { fputs("last ", stdout); }
+int main(int argc, char **argv) {
+    if (argc != 3 || argv[3] || strcmp(argv[1], "a b") || *argv[2]) return 1;
+    argv[1][0] = 'A';
+    if (atexit(first) || atexit(last)) return 2;
+    fprintf(stderr, "%s", argv[1]);
+    fputs("return ", stdout);
+}
+"#,
+    );
+    let exe = w.join("startup");
+    for opt in ["-O0", "-O2"] {
+        let r = run_c17(&[
+            "--strict",
+            "-pedantic-errors",
+            opt,
+            &s(&src),
+            "-o",
+            &s(&exe),
+        ]);
+        assert!(r.success, "{}", r.stderr);
+        let out = Command::new(&exe).args(["a b", ""]).output().unwrap();
+        assert!(out.status.success(), "{out:?}");
+        assert_eq!(out.stdout, b"return last first");
+        assert_eq!(out.stderr, b"A b");
+    }
+}
+
+#[test]
+fn strict_preprocessing_and_scope() {
+    let w = WorkDir::new("pp_scope");
+    w.write(
+        "inner.h",
+        r#"
+#if 0
+# include "missing.h"
+# error inactive
+#elif SELECT
+# define VALUE 42
+#endif
+#define LEFT RIGHT
+#define RIGHT LEFT
+#line 73 "virtual.c"
+enum { logical_line = __LINE__ };
+static const char file[] = __FILE__;
+"#,
+    );
+    w.write("outer.h", "#include \"inner.h\"\n");
+    let src = w.write(
+        "probe.c",
+        r#"
+#include "outer.h"
+#include <string.h>
+int main(void) {
+    int LEFT = VALUE;
+    if (LEFT != 42 || logical_line != 73 || strcmp(file, "virtual.c")) return 1;
+    int \u03b1 = 3;
+    typedef int row[\u03b1];
+    \u03b1++;
+    row array;
+    if (sizeof array != 3 * sizeof(int)) return 2;
+    if (_Generic(array, int *: 1, default: 0) != 1) return 3;
+    const int qualified = 1;
+    if (_Generic(qualified, int: 1, default: 0) != 1) return 4;
+    _Static_assert((int)3.0 == 3, "immediate cast");
+    int *p = 0, *previous = 0, i = 0;
+again:
+    p = (int[]){++i};
+    if (i == 1) {
+        previous = p;
+        *p = 9;
+        goto again;
+    }
+    return previous != p || *p != 2;
+}
+"#,
+    );
+    let pre = w.join("probe.i");
+    let exe = w.join("probe");
+    let r = run_c17(&["--strict", "-DSELECT=1", "-E", &s(&src), "-o", &s(&pre)]);
+    assert!(r.success, "{}", r.stderr);
+    for input in [&src, &pre] {
+        let r = run_c17(&[
+            "--strict",
+            "-DSELECT=1",
+            "-pedantic-errors",
+            "-O2",
+            &s(input),
+            "-o",
+            &s(&exe),
+        ]);
+        assert!(r.success, "{}", r.stderr);
+        assert_eq!(run_exe(&exe), 0);
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn strict_runtime_interfaces() {
+    let src = r#"
+#include <errno.h>
+#include <limits.h>
+#include <signal.h>
+#include <stdlib.h>
+#include <time.h>
+#include <uchar.h>
+#include <wchar.h>
+static volatile sig_atomic_t caught;
+static void handler(int n) { caught = n; }
+int main(void) {
+    errno = 0;
+    long n = strtol("999999999999999999999999999999", 0, 10);
+    if (n != LONG_MAX || errno != ERANGE) return 1;
+    if (signal(SIGINT, handler) == SIG_ERR || raise(SIGINT) || caught != SIGINT) return 2;
+    struct timespec ts;
+    if (timespec_get(&ts, TIME_UTC) != TIME_UTC || ts.tv_nsec < 0 ||
+        ts.tv_nsec >= 1000000000L) return 3;
+    mbstate_t state = {0};
+    char16_t a; char32_t b; char buf[MB_LEN_MAX];
+    if (mbrtoc16(&a, "A", 1, &state) != 1 || a != u'A') return 4;
+    if (c16rtomb(buf, a, &state) != 1 || buf[0] != 'A') return 5;
+    if (mbrtoc32(&b, "B", 1, &state) != 1 || b != U'B') return 6;
+    if (c32rtomb(buf, b, &state) != 1 || buf[0] != 'B') return 7;
+    return !mbsinit(&state);
+}
+"#;
+    assert_eq!(
+        crate::common::compile_and_run_c17_only(
+            "strict_runtime",
+            src,
+            &["--strict".into(), "-pedantic-errors".into()]
+        ),
+        0
+    );
+}
+
+#[test]
+fn strict_constraint_boundaries() {
+    let w = WorkDir::new("constraints");
+    let good = w.write(
+        "good.c",
+        r#"
+struct Bits { unsigned a:1, :0, b:1; };
+typedef int A[2];
+_Atomic(int *) p;
+int f(int n, int a[static 2]) {
+    typedef int Row[n];
+    Row row;
+    if (sizeof row != sizeof(int)*n) return 1;
+    switch(n) { case (int)1.0: return a[0]; default: break; }
+    return 0;
+}
+"#,
+    );
+    let r = run_c17(&["--strict", "-pedantic-errors", "-fsyntax-only", &s(&good)]);
+    assert!(r.success && r.stderr.is_empty(), "{}", r.stderr);
+    for (bad, text) in [
+        (
+            "int f(unsigned i){switch(i){case -1: case 4294967295U: return 3;}return 0;}",
+            "duplicate case",
+        ),
+        (
+            "int f(int n){goto lab;{typedef int A[n];lab: return 0;}}",
+            "variably modified",
+        ),
+        ("struct Bits { unsigned named:0; };", "zero width"),
+        (
+            "int f(int, ...); int g(void){ return f(); }",
+            "too few arguments",
+        ),
+    ] {
+        let file = w.write("bad.c", &format!("{bad}\n"));
+        for mode in ["-std=c17", "--strict"] {
+            let r = run_c17(&[mode, "-fsyntax-only", &s(&file)]);
+            assert!(!r.success && r.stderr.contains(text), "{bad}: {}", r.stderr);
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn strict_mixed_operands() {
+    let w = WorkDir::new("mixed");
+    let code = "int answer(void) {return 42;}\n";
+    w.write("answer.c", code);
+    w.write(
+        "main.i",
+        "int answer(void); int main(void){return answer()!=42;}\n",
+    );
+    let invoke = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_c17"))
+            .current_dir(w.path())
+            .arg("--strict")
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let r = invoke(&["-c", "answer.c", "main.i"]);
+    assert!(r.status.success(), "{r:?}");
+    let r = invoke(&["main.o", "answer.o", "-o", "mixed"]);
+    assert!(r.status.success(), "{r:?}");
+    assert_eq!(run_exe(&w.join("mixed")), 0);
+    std::fs::hard_link(w.join("answer.c"), w.join("alias")).unwrap();
+    let r = invoke(&["main.i", "answer.c", "-o", "alias"]);
+    assert!(!r.status.success() && !r.stderr.is_empty(), "{r:?}");
+    assert_eq!(std::fs::read_to_string(w.join("answer.c")).unwrap(), code);
+    w.write("error.i", "int bad = ;\n");
+    let r = invoke(&["answer.c", "main.i", "error.i", "-o", "late"]);
+    assert!(!r.status.success() && !w.join("late").exists(), "{r:?}");
 }

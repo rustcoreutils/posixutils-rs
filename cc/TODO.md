@@ -63,8 +63,8 @@ These fixes can proceed independently of broad source reorganization.
   target, bare builtins and contextual GNU keywords with legal identifier
   uses. In `--strict` enable trigraphs and protect ordinary identifiers.
   Keep compatibility defaults intact. Test each mode independently.
-- [x] **B3 — Diagnostics (F3).** Check the 18 [tested extensions](tests/driver/conformance.rs) against syntax
-  and constraints. Diagnose at the rule that knows the violation. Under
+- [x] **B3 — Diagnostics (F3).** Check the [tested extensions](tests/driver/conformance.rs)
+  against syntax and constraints. Diagnose at the rule that knows the violation. Under
   `--strict` warn and continue where safe, with `-pedantic-errors` to
   reject. Keep existing default diagnostics. Test stderr, location, exit
   status and valid neighboring constructs, including system headers.
@@ -75,6 +75,10 @@ These fixes can proceed independently of broad source reorganization.
   duplicate definitions. Exercise actual interfaces for all seven standard
   library names and test a missing ordinary library. Verify installed use
   outside the build tree.
+- [x] **B5 — Strict regression coverage.** Exercise mixed operands,
+  hosted startup, termination, header inclusion, runtime services,
+  translation limits, constant expressions and constraint boundaries.
+  See the [index](conformance.md) for target scope and remaining checks.
 - [ ] **B5 — Close the inventory gaps.** Resolve mandatory gaps with focused
   tests. For optional facilities implement the advertised semantics or
   narrow the claim and test the fallback. Document target choices and

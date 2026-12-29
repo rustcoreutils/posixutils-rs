@@ -163,7 +163,7 @@ impl Parser<'_> {
         // Parse constant expression
         let expr = self.parse_conditional_expr()?;
 
-        // Evaluate the constant expression
+        self.check_integer_constant(&expr);
         let value = self.eval_const_expr(&expr);
 
         // Check for optional message (C23 allows omitting it)

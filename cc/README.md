@@ -74,6 +74,11 @@ sizes. [IR stages and dump semantics](ir/README.md#pipeline).
 
 ## Verification
 
+Use the [conformance inventory](conformance.md) to find a clause, its
+implementation owner, the expected result and the exact integration test.
+It separates portable behavior from diagnostics, implementation choices,
+optional facilities and compatibility extensions.
+
 ```sh
 cargo test --locked --release -p posixutils-cc
 C17_VERIFY_IR_EACH=1 C17_TEST_REQUIRE=aarch64,clang \

@@ -35,26 +35,15 @@ not specify execution order.
 - [x] **A1 — Baselines (F5).** Pin GCC, compare full pass lists in the
   C locale and fail on missing passes or comparison errors. See the
   [verification guide](README.md#gcc-torture-baselines) for subset runs.
-- [ ] **A2 — Conformance inventory.** For each row below record applicable
-  clauses, owner, test IDs, target, expected result and gaps. Start by
-  indexing existing tests. Add minimal independent probes where a test only
-  checks acceptance. Separate valid execution, required diagnostics,
-  implementation-defined choices, optional features and extensions. Do
-  not use unspecified results or undefined behavior as a reference oracle.
+- [x] **A2 — Conformance inventory.** The [clause index](conformance.md)
+  maps the POSIX utility, C17 translation, language, control flow, library
+  and implementation choices to owners, test IDs, targets and expected
+  observations. Keep gaps open under B5 until qualified on each target.
 - [ ] **A3 — Capture behavior before reorganizing.** Save reproducible
   compiler commands, diagnostics, executable results and representative
   assembly for both architectures. Include `-O0`, `-O2` and debug builds.
   Keep regression fixtures small. Compare observable behavior on each
   refactor and explain assembly changes. Keep intended fixes separate.
-
-| Coverage to close | Owners and essential checks |
-|---|---|
-| POSIX utility | `driver/`, `main.rs`, `linkargs.rs`. All required options and combinations, ordered operands, `-U` precedence, include and library search, `.i` round trips, `-G` with and without `-c`, symbolic information, strip, permissions under umask, streams, continuation on input error, suppression of linking, output protection, minima and exit status |
-| C17 sections 4–5 and 6.10 | `token/`, `os/`, `diag.rs`. Translation phases, character sets, splicing, token boundaries, rescanning, directives, pragmas, predefined namespace, translation limits and required diagnostics |
-| C17 sections 6.1–6.7 | `parse/`, `types.rs`, `symbol.rs`, `constexpr.rs`. Scope, linkage, compatible types, promotions, sequencing, integer and floating constants, bit-fields, aggregate layout, qualifiers, atomics, variably modified types and initialization |
-| C17 sections 6.8–6.9 | `stmt_check` and `linearize*`. Control transfers, object lifetimes, switch conversion, calls, returns, inline and external definitions across units |
-| C17 section 7 and conditional annexes | `include/`, `builtin_headers.rs`, `float.rs`, `rtlib.rs` and host runtime. Standalone and repeated headers, real calls and function addresses, hosted startup, varargs, complex math, floating environment, threads, atomics, and every advertised feature macro |
-| Implementation choices | Publish the implementation-defined behavior required by the ISO and POSIX specifications. Cover data model, alignment, plain char, signed operations, encodings, floating formats, limits, search paths and host dependencies. Use Annex J.3 as an index. |
 
 ## B. Close the observed semantic gaps
 
@@ -85,7 +74,7 @@ These fixes can proceed independently of broad source reorganization.
   duplicate definitions. Exercise actual interfaces for all seven standard
   library names and test a missing ordinary library. Verify installed use
   outside the build tree.
-- [ ] **B5 — Complete A2.** Resolve remaining mandatory gaps with focused
+- [ ] **B5 — Close the inventory gaps.** Resolve mandatory gaps with focused
   tests. For optional facilities implement the advertised semantics or
   narrow the claim and test the fallback. Document target choices and
   dependencies. A green application build cannot waive a required clause.

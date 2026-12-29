@@ -114,6 +114,11 @@ library's interfaces already exist in the implicit runtime.
 That checks name acceptance only. A separate `yywrap` probe with `-l l`
 linked on this host. The gap depends on the installed environment.
 
+**Conformance follow-up.** The [inventory](conformance.md) maps F2–F4
+to acceptance tests and outstanding requirements. Linux now has separate
+runtime probes for five library names. Generated lex and yacc programs
+still need the B4 work.
+
 ### F5. The regression comparison can silently lose cases
 
 `scripts/c17_torture.sh` sorts current results in the caller's locale and

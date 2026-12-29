@@ -251,6 +251,85 @@ fn read_effect(r: &Footprint) -> MemEffect {
     }
 }
 
+/// A memory effect alone cannot prove repeatability (consider a clock
+/// builtin). Require a closed integer expression in a private definition.
+pub(crate) fn reuse_calls(m: &mut Module, t: &TypeTable) {
+    let pure: std::collections::HashSet<_> = m
+        .functions
+        .iter()
+        .filter(|f| {
+            is_inferable(f)
+                && f.emit
+                && f.blocks.len() == 1
+                && t.is_integer(f.return_type)
+                && f.params.iter().all(|&(_, ty)| t.is_integer(ty))
+                && f.blocks[0].insns.iter().all(|i| {
+                    matches!(
+                        i.op,
+                        Opcode::Entry
+                            | Opcode::Ret
+                            | Opcode::Copy
+                            | Opcode::Nop
+                            | Opcode::SetVal
+                            | Opcode::Trunc
+                            | Opcode::Zext
+                            | Opcode::Sext
+                    ) || i.op.is_int_arith()
+                })
+        })
+        .map(|f| f.name.clone())
+        .collect();
+    if pure.is_empty() {
+        return;
+    }
+    for f in &mut m.functions {
+        let mut changed = false;
+        for block in &mut f.blocks {
+            let mut calls = HashMap::new();
+            for i in &mut block.insns {
+                let Some(name) = i.local_callee().filter(|n| pure.contains(*n)) else {
+                    continue;
+                };
+                let Some(id) = i.target else { continue };
+                if !matches!(i.size.get(), 32 | 64)
+                    || i.extra().indirect_target.is_some()
+                    || i.extra().returns_twice_call
+                    || i.extra().is_noreturn_call
+                    || i.extra().variadic_arg_start.is_some()
+                    || i.extra().unprototyped_call
+                    || !i.extra().arg_types.iter().all(|&ty| t.is_integer(ty))
+                {
+                    continue;
+                }
+                let key = (
+                    name.to_owned(),
+                    i.src.clone(),
+                    i.extra().arg_types.clone(),
+                    i.typ,
+                    i.size,
+                );
+                let first = *calls.entry(key).or_insert(id);
+                if first != id {
+                    *i = Instruction {
+                        op: Opcode::Copy,
+                        src: vec![first],
+                        target: Some(id),
+                        typ: i.typ,
+                        size: i.size,
+                        pos: i.pos,
+                        ..Instruction::new(Opcode::Copy)
+                    };
+                    changed = true;
+                }
+            }
+        }
+        if changed {
+            super::copyprop::run(f, t);
+            super::dce::run(f);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

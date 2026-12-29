@@ -392,6 +392,7 @@ pub fn optimize_module(
 
     let report = if opt.optimizes() {
         let report = optimize_functions(module, types, target, MAX_ITERATIONS);
+        crate::ir::effects::reuse_calls(module, types);
         // Sweep static functions (and their static data) whose callers were
         // eliminated during per-function optimization so unreferenced helpers
         // do not reach the linker or trigger stale diagnostics.

@@ -564,6 +564,9 @@ impl Parser<'_> {
     pub(super) fn parse_block_stmt_no_scope(&mut self) -> ParseResult<Stmt> {
         self.expect_special(b'{')?;
         let items = self.parse_block_items()?;
+        // Consume the last body pragmas before stepping past the closing
+        // brace, where the next directive belongs to file scope.
+        self.apply_layout_pragmas();
         self.expect_special(b'}')?;
         Ok(Stmt::Block(items))
     }

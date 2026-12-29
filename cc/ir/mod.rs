@@ -2034,6 +2034,8 @@ pub struct Instruction {
 /// several times the size of the ones that need them.
 #[derive(Debug, Clone, Default)]
 pub struct InsnExtra {
+    /// FENV_ACCESS makes the exception flags observable even for dead results.
+    pub preserve_fp: bool,
     /// For calls: function name or pseudo
     pub func_name: Option<String>,
     /// For switch: case range to target block mapping, as `(lo, hi, block)`.
@@ -2113,6 +2115,7 @@ pub struct InsnExtra {
 
 /// What an instruction with no extra fields answers: every one empty.
 static NO_EXTRA: InsnExtra = InsnExtra {
+    preserve_fp: false,
     func_name: None,
     switch_cases: Vec::new(),
     switch_default: None,
@@ -2484,6 +2487,7 @@ impl Instruction {
     pub fn effect(&self, types: Option<&TypeTable>) -> InsnEffect {
         if self.op.has_side_effects()
             || (self.op == Opcode::Load && self.access().observable())
+            || self.extra().preserve_fp
             || self.is_volatile_access()
         {
             return InsnEffect::Observable;

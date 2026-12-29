@@ -90,8 +90,8 @@ impl IntegerRounding {
 /// time may assume.
 ///
 /// C's default is to nearest, and a program may change it only with
-/// `#pragma STDC FENV_ACCESS ON` (7.6.1p2), which c17 does not take; gcc
-/// assumes it unless told `-frounding-math`. A static initializer is
+/// `#pragma STDC FENV_ACCESS ON` (7.6.1p2). The command-line option
+/// `-frounding-math` covers every function. A static initializer is
 /// evaluated as if at translation time (F.8.5), where the direction is
 /// always to nearest, so it does not ask this.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]

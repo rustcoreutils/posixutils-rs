@@ -38,6 +38,11 @@ pub(crate) enum ConstScope {
     /// value here. `case` labels, `_Static_assert`, enumerators, bit-field
     /// widths and `_Alignas` all ask this one, and gcc is equally strict.
     Standard,
+    /// Runtime folds bypass the nearest-rounded cache under dynamic rounding.
+    Dynamic,
+    /// FENV_ACCESS also exposes exception flags. Even an exact result
+    /// can raise a flag, so leave floating operations to the IR.
+    Observed,
     /// An array's size: [`Self::Standard`], except that a floating value out
     /// of the integer type it converts to makes the expression no constant,
     /// and the array a VLA. gcc marks the saturated value it folds as an
@@ -112,24 +117,14 @@ pub(crate) trait ConstEnv {
     ) -> Option<i128> {
         None
     }
-
-    /// The rounding direction a floating-point operation evaluated at run
-    /// time may assume ([`FpRounding`]). What the parser evaluates is all
-    /// translation time -- a `case` label, an array bound, an enumerator --
-    /// where it is to nearest; only the linearizer folds an expression the
-    /// program evaluates at run time.
-    fn fp_rounding(&self) -> FpRounding {
-        FpRounding::ToNearest
-    }
 }
 
-/// The rounding direction a floating constant in `scope` is evaluated in: a
-/// static initializer's at translation time, to nearest (C17 F.8.5), and
-/// anything else as the program runs it.
-fn rounding_in(env: &impl ConstEnv, scope: ConstScope) -> FpRounding {
-    match scope {
-        ConstScope::StaticInitializer => FpRounding::ToNearest,
-        ConstScope::Standard | ConstScope::ArrayBound => env.fp_rounding(),
+impl ConstScope {
+    fn rounding(self) -> FpRounding {
+        match self {
+            Self::Dynamic | Self::Observed => FpRounding::Dynamic,
+            _ => FpRounding::ToNearest,
+        }
     }
 }
 
@@ -298,10 +293,6 @@ pub(crate) fn eval_for_cache(env: &impl ConstEnv, expr: &Expr) -> crate::parse::
         ) -> Option<i128> {
             self.inner.static_address_difference(left, right, scope)
         }
-
-        fn fp_rounding(&self) -> FpRounding {
-            self.inner.fp_rounding()
-        }
     }
 
     let cache_env = CacheEnv {
@@ -321,7 +312,7 @@ pub(crate) fn eval_for_cache(env: &impl ConstEnv, expr: &Expr) -> crate::parse::
 /// what makes arithmetic wrap where C wraps and a cast convert where C
 /// converts. See [`normalize`].
 pub(crate) fn eval(env: &impl ConstEnv, scope: ConstScope, expr: &Expr) -> Option<i128> {
-    if scope == ConstScope::Standard && env.fp_rounding() == FpRounding::ToNearest {
+    if scope == ConstScope::Standard {
         if expr.const_cache == crate::parse::ast::ConstCache::NonConst {
             return None;
         }
@@ -922,6 +913,9 @@ fn eval_binary(
 /// [`eval`] and converted exactly: `(1 / 2) + 0.5` is 0.5, and a cast to an
 /// integer type truncates.
 pub(crate) fn eval_float(env: &impl ConstEnv, scope: ConstScope, expr: &Expr) -> Option<FloatVal> {
+    if scope == ConstScope::Observed {
+        return None;
+    }
     let types = env.types();
     // A complex value is two reals, which this has no way to answer with.
     if expr.typ.is_some_and(|t| types.is_complex(t)) {
@@ -966,7 +960,7 @@ pub(crate) fn eval_float(env: &impl ConstEnv, scope: ConstScope, expr: &Expr) ->
                 BinaryOp::Div => l.div_rounded(r, fmt),
                 _ => return None,
             }
-            .under(rounding_in(env, scope))
+            .under(scope.rounding())
         }
 
         // A cast converts to the target format. Discarding the cast type
@@ -1107,6 +1101,9 @@ fn float_to_integer_saturating(types: &TypeTable, val: FloatVal, to: TypeId) -> 
 /// time -- componentwise for `+` and `-`, libgcc's for `*` and `/` (see
 /// [`FloatVal::complex_mul`]). A GNU complex integer's halves are integers.
 pub(crate) fn eval_complex(env: &impl ConstEnv, scope: ConstScope, expr: &Expr) -> Option<Complex> {
+    if scope == ConstScope::Observed {
+        return None;
+    }
     let types = env.types();
     let typ = expr.typ?;
     if !types.is_complex(typ) {
@@ -1118,7 +1115,7 @@ pub(crate) fn eval_complex(env: &impl ConstEnv, scope: ConstScope, expr: &Expr) 
         ExprKind::BuiltinComplex { real, imag } => {
             let half = |e: &Expr| {
                 let v = eval_float(env, scope, e)?;
-                convert_complex_half(types, v, e.typ?, base, rounding_in(env, scope))
+                convert_complex_half(types, v, e.typ?, base, scope.rounding())
             };
             Some((half(real)?, half(imag)?))
         }
@@ -1167,7 +1164,7 @@ pub(crate) fn eval_complex(env: &impl ConstEnv, scope: ConstScope, expr: &Expr) 
             let x = eval_complex_as(env, scope, left, base)?;
             let y = eval_complex_as(env, scope, right, base)?;
             match types.fp_format(base) {
-                Some(_) if rounding_in(env, scope) == FpRounding::Dynamic => None,
+                Some(_) if scope.rounding() == FpRounding::Dynamic => None,
                 Some(fmt) => fold_complex_float(*op, x, y, fmt, types.target()),
                 None => fold_complex_int(types, *op, x, y, base),
             }
@@ -1188,7 +1185,7 @@ pub(crate) fn eval_complex_as(
     let types = env.types();
     let (re, im) = eval_complex(env, scope, expr)?;
     let from = types.complex_base(expr.typ?);
-    let rounding = rounding_in(env, scope);
+    let rounding = scope.rounding();
     Some((
         convert_complex_half(types, re, from, base, rounding)?,
         convert_complex_half(types, im, from, base, rounding)?,
@@ -1360,7 +1357,7 @@ pub(crate) fn eval_as_float(
     to: TypeId,
 ) -> Option<FloatVal> {
     let (v, from) = real_part(env, scope, expr)?;
-    convert_float(env.types(), v, from, to, rounding_in(env, scope))
+    convert_float(env.types(), v, from, to, scope.rounding())
 }
 
 /// A constant converted to an integer type: in range, or out of range with
@@ -1726,6 +1723,20 @@ mod tests {
             let env = TestEnv::new(&types);
             assert_eq!(eval(&env, ConstScope::Standard, &expr), None, "{expr_src}");
         }
+    }
+
+    #[test]
+    fn fenv_runtime_bypasses_translation_cache() {
+        let target = Target::new(Arch::X86_64, Os::Linux);
+        let (expr, types, _, _) = parse_stmt_expr_on(&target, "", "(int)(0.1 * 30)");
+        let env = TestEnv::new(&types);
+        assert_eq!(eval(&env, ConstScope::Standard, &expr), Some(3));
+        assert_eq!(eval(&env, ConstScope::Dynamic, &expr), None);
+        assert_eq!(eval(&env, ConstScope::Observed, &expr), None);
+        let (expr, types, _, _) = parse_stmt_expr_on(&target, "", "1.0 / 0.0 > 0");
+        let env = TestEnv::new(&types);
+        assert_eq!(eval(&env, ConstScope::Dynamic, &expr), Some(1));
+        assert_eq!(eval(&env, ConstScope::Observed, &expr), None);
     }
 
     #[test]

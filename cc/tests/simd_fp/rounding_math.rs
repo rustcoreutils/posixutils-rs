@@ -133,3 +133,169 @@ int main(void)
         );
     }
 }
+
+#[test]
+fn fenv_access_rounding_and_exceptions() {
+    // Pass a constant through an inline boundary and change modes between
+    // calls. The caller's file-scope setting is back to DEFAULT.
+    let src = r#"
+#include <fenv.h>
+#pragma STDC FENV_ACCESS ON
+static inline __attribute__((always_inline)) double add(double x) {
+    return x + 0x1p-54;
+}
+#pragma STDC FENV_ACCESS DEFAULT
+double caller(void) { return add(1.0); }
+int main(void) {
+    _Pragma("STDC FENV_ACCESS ON")
+    if (fesetround(FE_UPWARD)) return 1;
+    double one = 1.0;
+    feclearexcept(FE_ALL_EXCEPT);
+    volatile double x = one + 0x1p-54;
+    if (x != 0x1.0000000000001p0) return 2;
+    if (!fetestexcept(FE_INEXACT)) return 3;
+    if (caller() != x) return 4;
+    if (fesetround(FE_DOWNWARD)) return 5;
+    if (caller() != 1.0) return 6;
+    feclearexcept(FE_ALL_EXCEPT);
+    (void)__builtin_constant_p(one + 0x1p-54);
+    (void)(one + 1.0);
+    if (fetestexcept(FE_INEXACT)) return 7;
+    (void)(one + 0x1p-54);
+    if (!fetestexcept(FE_INEXACT)) return 8;
+    return 0;
+}
+"#;
+    check_fenv("fenv_access", src, &[]);
+}
+
+fn check_fenv(name: &str, src: &str, flags: &[&str]) {
+    for opt in ["-O0", "-O1", "-O2"] {
+        let mut opts = flags.to_vec();
+        opts.push(opt);
+        let mut native: Vec<String> = opts.iter().map(|s| s.to_string()).collect();
+        native.push("-lm".into());
+        assert_eq!(
+            crate::common::compile_and_run_c17_only(name, src, &native),
+            0,
+            "{name} at {opt}"
+        );
+        if let Some(code) = compile_and_run_aarch64_with(name, src, &opts, &["-lm"]) {
+            assert_eq!(code, 0, "{name} on aarch64 at {opt}");
+        }
+    }
+}
+
+#[test]
+fn fenv_translation_constants() {
+    let src = r#"
+#pragma STDC FENV_ACCESS ON
+int g(int x) {
+    switch (x) {
+    case (int)(0.1 * 30): return 1;
+    case (int)(0.1 * 40) ... (int)(0.1 * 60): return 2;
+    }
+    return 0;
+}
+int main(void) {
+    return g(3) != 1 || g(4) != 2 || g(6) != 2 || g(7) != 0;
+}
+"#;
+    check_fenv("fenv_translation_constants", src, &[]);
+    check_fenv(
+        "rounding_case",
+        &src.replace("#pragma STDC FENV_ACCESS ON", ""),
+        &["-frounding-math"],
+    );
+    let asm = r##"
+#pragma STDC FENV_ACCESS ON
+void test(void) { __asm__("# %0"::"i"((int)(0.1*30))); }
+"##;
+    for (target, immediate) in [("x86_64-linux-gnu", "# $3"), ("aarch64-linux-gnu", "# 3")] {
+        let text = crate::common::asm_for_at("fenv_immediate", asm, &["--target", target]);
+        assert!(text.lines().any(|l| l.trim() == immediate), "{text}");
+    }
+}
+
+#[test]
+fn fenv_condition_flags() {
+    let src = r#"
+#include <fenv.h>
+#pragma STDC FENV_ACCESS ON
+int main(void) {
+    int r = 0;
+    volatile int s = 0;
+    feclearexcept(FE_ALL_EXCEPT);
+    if (1.0 / 0.0 > 0) s = 1;
+    if (s != 1 || !fetestexcept(FE_DIVBYZERO)) r |= 1;
+    feclearexcept(FE_ALL_EXCEPT);
+    s = (1.0 / 0.0) ? 0 : 1;
+    if (s != 0 || !fetestexcept(FE_DIVBYZERO)) r |= 2;
+    feclearexcept(FE_ALL_EXCEPT);
+    s = (1.0 / 0.0) && 1;
+    if (s != 1 || !fetestexcept(FE_DIVBYZERO)) r |= 4;
+    feclearexcept(FE_ALL_EXCEPT);
+    volatile int i = (int)1e30;
+    if (!fetestexcept(FE_INVALID)) r |= 8;
+    feclearexcept(FE_ALL_EXCEPT);
+    if (__builtin_nan("") < 1.0) return 64;
+    if (!fetestexcept(FE_INVALID)) r |= 16;
+    feclearexcept(FE_ALL_EXCEPT);
+    s = 1 || (1.0 / 0.0);
+    if (fetestexcept(FE_DIVBYZERO)) r |= 32;
+    char buf[2] = {0};
+    __builtin_memset(buf, 1, (int)(1.0 / 0.0 > 0));
+    if (buf[0] != 1 || !fetestexcept(FE_DIVBYZERO)) r |= 128;
+    return r;
+}
+"#;
+    check_fenv("fenv_condition_flags", src, &[]);
+}
+
+#[test]
+fn fenv_library_calls() {
+    let src = r#"
+#include <fenv.h>
+#include <math.h>
+#pragma STDC FENV_ACCESS ON
+static double initial = sqrt(2.0);
+int main(void) {
+    int r = 0;
+    if (fesetround(FE_DOWNWARD)) return 64;
+    if (initial != 0x1.6a09e667f3bcdp0) return 32;
+    feclearexcept(FE_ALL_EXCEPT);
+    volatile double a = sqrt(2.0);
+    if (a != 0x1.6a09e667f3bccp0) r |= 1;
+    if (!fetestexcept(FE_INEXACT)) r |= 2;
+    feclearexcept(FE_ALL_EXCEPT);
+    (void)sqrt(2.0);
+    if (!fetestexcept(FE_INEXACT)) r |= 4;
+    if (fesetround(FE_UPWARD)) return 64;
+    feclearexcept(FE_ALL_EXCEPT);
+    volatile double b = fma(1.0, 1.0, 0x1p-80);
+    if (b != 0x1.0000000000001p0) r |= 8;
+    if (!fetestexcept(FE_INEXACT)) r |= 16;
+    return r;
+}
+"#;
+    check_fenv("fenv_library_calls", src, &[]);
+    // The call precedes the nested pragma that sets policy for the function.
+    let later = r#"
+#include <math.h>
+#include <fenv.h>
+int main(void) {
+    if (fesetround(FE_DOWNWARD)) return 1;
+    volatile double x = sqrt(2.0);
+    {
+#pragma STDC FENV_ACCESS ON
+        return x != 0x1.6a09e667f3bccp0;
+    }
+}
+"#;
+    check_fenv("fenv_later", later, &[]);
+    check_fenv(
+        "rounding_libm",
+        &later.replace("#pragma STDC FENV_ACCESS ON", ""),
+        &["-frounding-math"],
+    );
+}

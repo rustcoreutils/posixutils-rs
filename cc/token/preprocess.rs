@@ -830,6 +830,8 @@ pub enum LayoutPragma {
     /// `#pragma GCC visibility`: the visibility of every declaration with
     /// external linkage that names none of its own.
     Visibility(VisibilityPragma),
+    /// Enable dynamic rounding or return to the command-line policy.
+    FenvAccess(bool),
 }
 
 impl LayoutPragma {
@@ -837,6 +839,7 @@ impl LayoutPragma {
     /// strings rather than arbitrary data.
     fn encode(self) -> String {
         match self {
+            LayoutPragma::FenvAccess(_) => format!("{PRAGMA_TEXT_PREFIX}{}", self.to_pragma_text()),
             LayoutPragma::Pack(action) => action.encode(),
             LayoutPragma::StorageOrder(order) => format!("sso:{}", order.spelling()),
             LayoutPragma::Visibility(VisibilityPragma::Push(how)) => {
@@ -849,6 +852,9 @@ impl LayoutPragma {
     /// Spell the pragma back as the directive that produced it, for `-E`.
     pub fn to_pragma_text(self) -> String {
         match self {
+            LayoutPragma::FenvAccess(on) => {
+                format!("#pragma STDC FENV_ACCESS {}", if on { "ON" } else { "OFF" })
+            }
             LayoutPragma::Pack(action) => action.to_pragma_text(),
             LayoutPragma::StorageOrder(order) => {
                 format!("#pragma scalar_storage_order {}", order.spelling())
@@ -871,6 +877,16 @@ impl LayoutPragma {
     }
 
     fn decode(s: &str) -> Option<LayoutPragma> {
+        // Both #pragma and _Pragma carry STDC directives verbatim.
+        if let Some(text) = s.strip_prefix(PRAGMA_TEXT_PREFIX) {
+            let mut words = text.split_whitespace();
+            return match (words.next()?, words.next()?, words.next()?, words.next()?) {
+                ("#pragma", "STDC", "FENV_ACCESS", mode @ ("ON" | "OFF" | "DEFAULT")) => {
+                    Some(LayoutPragma::FenvAccess(mode == "ON"))
+                }
+                _ => None,
+            };
+        }
         if let Some(word) = s.strip_prefix("sso:") {
             return StorageOrderPragma::from_word(word).map(LayoutPragma::StorageOrder);
         }

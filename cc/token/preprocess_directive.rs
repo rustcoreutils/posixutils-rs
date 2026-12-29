@@ -1988,7 +1988,8 @@ impl<'a> Preprocessor<'a> {
                 ),
                 _ => self.visibility_depth -= 1,
             },
-            LayoutPragma::Pack(_) | LayoutPragma::StorageOrder(_) => {}
+            LayoutPragma::Pack(_) | LayoutPragma::StorageOrder(_) | LayoutPragma::FenvAccess(_) => {
+            }
         }
         let mut marker = Token::new(TokenType::Pragma, pos);
         marker.value = TokenValue::String(pragma.encode());

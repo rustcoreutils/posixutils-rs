@@ -251,15 +251,8 @@ fn directive_text(token: &Token) -> Option<String> {
     if token.typ != TokenType::Pragma {
         return None;
     }
-    // `pack` and `scalar_storage_order` travel decoded, because the parser
-    // acts on them; every other pragma travels as its own text. Dropping
-    // the second kind is what made `c17 -E` keep one pragma line out of
-    // five, so an `-E`/compile split silently meant something different
-    // from compiling in one step.
-    match LayoutPragma::from_token(token) {
-        Some(action) => Some(action.to_pragma_text()),
-        None => pragma_text(token),
-    }
+    // Prefer the original spelling, including FENV_ACCESS DEFAULT.
+    pragma_text(token).or_else(|| LayoutPragma::from_token(token).map(|p| p.to_pragma_text()))
 }
 
 /// Write `tokens`, the preprocessed form of the source named `main`, as

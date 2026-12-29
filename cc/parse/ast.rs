@@ -1408,6 +1408,8 @@ pub enum ExprKind {
     /// not an assignment to `z`.
     InlineLibraryCall {
         func: InlineLibraryFn,
+        /// At -O0 a constant call needs folding before the optimizer.
+        fold_at_lowering: bool,
         /// One argument for each of `func`'s parameters
         /// ([`InlineLibraryFn::arity`]), each converted to its type -- or,
         /// when `narrowed`, at the type it is computed in.
@@ -3559,6 +3561,8 @@ impl StackProtectAttr {
 /// computes, and so have to survive from the parser into code generation.
 #[derive(Debug, Clone, Default)]
 pub struct FunctionAttrs {
+    /// The definition contains code under STDC FENV_ACCESS ON.
+    pub fenv_access: bool,
     /// `weak`, `used`, `section(...)`, `visibility(...)` -- how the symbol is
     /// emitted, as opposed to how the body is compiled.
     pub symbol: SymbolAttrs,
@@ -4166,6 +4170,7 @@ mod tests {
         let call = Expr::typed_unpositioned(
             ExprKind::InlineLibraryCall {
                 func: InlineLibraryFn::Fabs,
+                fold_at_lowering: false,
                 args: vec![arg],
                 name: crate::kw::FABS,
                 narrowed: None,

@@ -1,0 +1,3 @@
+reject.c:5:10: error: duplicate case value
+reject.c:4:10: note: previously used here
+c17: reject.c: compilation failed

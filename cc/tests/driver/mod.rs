@@ -20,6 +20,7 @@ mod branch_protection_run;
 mod cf_protection;
 mod cf_protection_asm;
 mod code_options;
+mod conformance;
 mod cpython_flags;
 mod debug_info;
 mod debug_info_asm;

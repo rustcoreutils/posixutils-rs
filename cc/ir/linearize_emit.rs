@@ -16,7 +16,7 @@ use super::{
 };
 use crate::abi::get_abi_for_conv;
 use crate::arch::asm_constraints::{AsmOperandClass, PinnedGp};
-use crate::constexpr::{ConstScope, IntConversion};
+use crate::constexpr::IntConversion;
 use crate::diag::{error, Position};
 use crate::float::FloatVal;
 use crate::ir::Access;
@@ -2661,7 +2661,7 @@ impl<'a> super::linearize::Linearizer<'a> {
         {
             return None;
         }
-        crate::constexpr::eval_as_integer(self, ConstScope::Standard, expr, to)
+        crate::constexpr::eval_as_integer(self, self.runtime_scope(), expr, to)
     }
 
     /// [`Self::fold_float_to_integer`] for an implicit conversion -- by
@@ -2707,7 +2707,7 @@ impl<'a> super::linearize::Linearizer<'a> {
     /// A `const` object is not a constant expression, so `const int k = 0;
     /// if (k)` keeps its arm, as it does in gcc.
     pub(crate) fn constant_condition(&self, cond: &Expr) -> Option<bool> {
-        crate::constexpr::eval_truth(self, ConstScope::Standard, cond)
+        crate::constexpr::eval_truth(self, self.runtime_scope(), cond)
     }
 
     /// O(1) check for whether `cond` is a pure constant truth value with no
@@ -2839,7 +2839,7 @@ impl<'a> super::linearize::Linearizer<'a> {
             return None;
         }
         let known = |e: &Expr| {
-            crate::constexpr::eval_as_float(self, ConstScope::Standard, e, common)
+            crate::constexpr::eval_as_float(self, self.runtime_scope(), e, common)
                 .map(|v| v.round_to_format(fmt))
         };
         let (c, const_first, unknown) = match (known(left), known(right)) {

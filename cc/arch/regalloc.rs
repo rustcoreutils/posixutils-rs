@@ -1680,18 +1680,14 @@ pub fn gp_args_overwritten<R: Copy>(
 // hash-ordered container would make register assignment differ between
 // runs of the same compiler on the same input.
 
-/// Dense interference graph for one register bank.
-///
-/// Vertices are indexed densely `0..n` with a flat bitset adjacency matrix
-/// (`adj_bits`) for O(1) edge tests and word-parallel insertion from live
-/// bitsets, paired with compact `Vec<u32>` neighbor lists for fast iteration.
-/// Output order is completely deterministic (sorted `PseudoId` vertices).
+/// Store each undirected edge once in the upper triangle, allocating
+/// only nonempty 64-bit words. The hash table is for membership only.
+/// Coloring walks the neighbor lists in deterministic insertion order.
 #[derive(Debug, Default)]
 pub struct InterferenceGraph {
     vertices: Vec<PseudoId>,
     index: HashMap<PseudoId, u32>,
-    adj_bits: Vec<u64>,
-    words_per_row: usize,
+    words: HashMap<(u32, u32), u64>,
     adj_list: Vec<Vec<u32>>,
 }
 
@@ -1700,8 +1696,6 @@ impl InterferenceGraph {
         Self::default()
     }
 
-    /// Pre-size the graph for a known sorted vertex set with a single bitset
-    /// allocation.
     pub fn from_vertices(candidates: &std::collections::BTreeSet<PseudoId>) -> Self {
         let vertices: Vec<PseudoId> = candidates.iter().copied().collect();
         let n = vertices.len();
@@ -1709,12 +1703,10 @@ impl InterferenceGraph {
         for (i, &p) in vertices.iter().enumerate() {
             index.insert(p, i as u32);
         }
-        let words_per_row = n.div_ceil(64);
         Self {
             vertices,
             index,
-            adj_bits: vec![0u64; n * words_per_row],
-            words_per_row,
+            words: HashMap::new(),
             adj_list: vec![Vec::new(); n],
         }
     }
@@ -1747,20 +1739,11 @@ impl InterferenceGraph {
         self.vertices.push(p);
         self.index.insert(p, new_idx as u32);
         self.adj_list.push(Vec::new());
-        let new_words = self.vertices.len().div_ceil(64);
-        if new_words > self.words_per_row {
-            let old_words = self.words_per_row;
-            let mut new_bits = vec![0u64; self.vertices.len() * new_words];
-            for r in 0..new_idx {
-                new_bits[r * new_words..r * new_words + old_words]
-                    .copy_from_slice(&self.adj_bits[r * old_words..(r + 1) * old_words]);
-            }
-            self.adj_bits = new_bits;
-            self.words_per_row = new_words;
-        } else {
-            self.adj_bits
-                .resize(self.vertices.len() * self.words_per_row, 0);
-        }
+    }
+
+    fn edge_word(a: u32, b: u32) -> ((u32, u32), u64) {
+        let hi = a.max(b);
+        ((a.min(b), hi / 64), 1 << (hi % 64))
     }
 
     #[inline]
@@ -1768,45 +1751,14 @@ impl InterferenceGraph {
         if a == b {
             return;
         }
-        let w = self.words_per_row;
-        let bit_b = 1u64 << (b & 63);
-        let slot_ab = a * w + (b >> 6);
-        if (self.adj_bits[slot_ab] & bit_b) != 0 {
+        let (key, bit) = Self::edge_word(a as u32, b as u32);
+        let word = self.words.entry(key).or_default();
+        if *word & bit != 0 {
             return;
         }
-        self.adj_bits[slot_ab] |= bit_b;
-        self.adj_bits[b * w + (a >> 6)] |= 1u64 << (a & 63);
+        *word |= bit;
         self.adj_list[a].push(b as u32);
         self.adj_list[b].push(a as u32);
-    }
-
-    /// Add edges between vertex `d` and every set bit in `live_bits` (skipping
-    /// self-edges and already-present edges 64 vertices at a time).
-    #[inline]
-    pub fn add_edges_from_bitset(&mut self, d: usize, live_bits: &[u64]) {
-        let w = self.words_per_row;
-        let d_row = d * w;
-        let d_word = d >> 6;
-        let d_bit = 1u64 << (d & 63);
-        for word_idx in 0..w {
-            let mut missing = live_bits[word_idx] & !self.adj_bits[d_row + word_idx];
-            if word_idx == d_word {
-                missing &= !d_bit;
-            }
-            if missing == 0 {
-                continue;
-            }
-            self.adj_bits[d_row + word_idx] |= missing;
-            let base = word_idx << 6;
-            while missing != 0 {
-                let tz = missing.trailing_zeros() as usize;
-                missing &= missing - 1;
-                let l = base | tz;
-                self.adj_bits[l * w + d_word] |= d_bit;
-                self.adj_list[d].push(l as u32);
-                self.adj_list[l].push(d as u32);
-            }
-        }
     }
 
     pub fn add_edge(&mut self, a: PseudoId, b: PseudoId) {
@@ -1825,8 +1777,8 @@ impl InterferenceGraph {
         let (Some(&ai), Some(&bi)) = (self.index.get(&a), self.index.get(&b)) else {
             return false;
         };
-        let (ai, bi) = (ai as usize, bi as usize);
-        (self.adj_bits[ai * self.words_per_row + (bi >> 6)] & (1u64 << (bi & 63))) != 0
+        let (key, bit) = Self::edge_word(ai, bi);
+        self.words.get(&key).is_some_and(|word| word & bit != 0)
     }
 
     pub fn neighbors(&self, p: PseudoId) -> impl Iterator<Item = PseudoId> + '_ {
@@ -1970,7 +1922,7 @@ impl DefsUses {
 
 /// Build the interference graph for pseudos in `candidates`.
 ///
-/// Walks each basic block backward maintaining a dense bitset of live
+/// Walks each basic block backward maintaining an ordered set of live
 /// candidate indices. For each instruction, each def interferes with every
 /// value live after the instruction, every other def of the same instruction,
 /// asm operands that must differ, and any source prohibited from sharing by
@@ -1985,16 +1937,15 @@ pub fn build_interference_graph(
     if graph.is_empty() {
         return graph;
     }
-    let words = graph.words_per_row;
-    let mut live_bits = vec![0u64; words];
+    let mut live = std::collections::BTreeSet::new();
     let mut defs_buf: Vec<usize> = Vec::with_capacity(4);
     let mut uses_buf: Vec<usize> = Vec::with_capacity(8);
 
     for (idx, block) in func.blocks.iter().enumerate() {
-        live_bits.fill(0);
+        live.clear();
         for &p in &live_out[idx] {
             if let Some(i) = graph.index_of(p) {
-                live_bits[i >> 6] |= 1u64 << (i & 63);
+                live.insert(i);
             }
         }
         for insn in block.insns.iter().rev() {
@@ -2021,7 +1972,9 @@ pub fn build_interference_graph(
             }
 
             for &di in &defs_buf {
-                graph.add_edges_from_bitset(di, &live_bits);
+                for &li in &live {
+                    graph.add_edge_idx(di, li);
+                }
                 for &d2i in &defs_buf {
                     if di != d2i {
                         graph.add_edge_idx(di, d2i);
@@ -2049,10 +2002,10 @@ pub fn build_interference_graph(
             }
 
             for &di in &defs_buf {
-                live_bits[di >> 6] &= !(1u64 << (di & 63));
+                live.remove(&di);
             }
             for &ui in &uses_buf {
-                live_bits[ui >> 6] |= 1u64 << (ui & 63);
+                live.insert(ui);
             }
         }
     }
@@ -3305,6 +3258,61 @@ mod tests {
                     "{arch:?} {os:?}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn sparse_interference_and_coloring_match_reference() {
+        // Cross two word boundaries. Check a path, mixed edges and a clique.
+        let vertices = (0..130).map(PseudoId).collect();
+        for stride in [0, 11, 1] {
+            let mut graph = InterferenceGraph::from_vertices(&vertices);
+            let adjacent = |a: usize, b: usize| {
+                a.abs_diff(b) == 1 || (a != b && (a + b).is_multiple_of(stride))
+            };
+            for a in 0..graph.len() {
+                graph.add_edge_idx(a, a);
+                for b in 0..graph.len() {
+                    if adjacent(a, b) {
+                        graph.add_edge_idx(a, b);
+                    }
+                }
+            }
+            if stride == 0 {
+                assert_eq!(graph.words.len(), graph.len() - 1);
+            }
+            let order = mcs_ordering(&graph);
+            let palette = [0, 1, 2, 3];
+            let actual = greedy_color(
+                &graph,
+                &order,
+                &palette,
+                &BTreeMap::new(),
+                &BTreeMap::new(),
+                ColorHints::none(),
+                |_| None,
+            );
+            let mut expected = BTreeMap::new();
+            for p in order {
+                let i = p.0 as usize;
+                let mut neighbors = Vec::new();
+                for j in 0..graph.len() {
+                    let q = graph.vertex(j);
+                    assert_eq!(graph.has_edge(p, q), adjacent(i, j));
+                    if adjacent(i, j) {
+                        neighbors.push(q);
+                    }
+                }
+                assert_eq!(graph.neighbor_indices(i).len(), neighbors.len());
+                if let Some(&c) = palette
+                    .iter()
+                    .find(|c| neighbors.iter().all(|q| expected.get(q) != Some(*c)))
+                {
+                    expected.insert(p, c);
+                }
+            }
+            assert_eq!(actual.colors, expected);
+            assert_eq!(actual.spilled.len(), graph.len() - expected.len());
         }
     }
 

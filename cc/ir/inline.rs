@@ -1299,6 +1299,10 @@ fn inline_call_site(
     if forwards_across_conventions(call_insn, callee) {
         return false;
     }
+    // A copied operation must keep its rounding guarantee in its new body.
+    if callee.fp_rounding == crate::float::FpRounding::Dynamic {
+        caller.fp_rounding = callee.fp_rounding;
+    }
     let call_args = call_insn.src.clone();
     let return_target = call_insn.target;
     let landing_pad = call_insn.extra().landing_pad;

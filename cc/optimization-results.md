@@ -9,6 +9,51 @@ nice cargo build --locked --release -p posixutils-cc --bin c17
 nice cc/scripts/optimization/references.sh --candidate target/release/c17 /tmp/c17-output
 ```
 
+## Stop decision
+
+At `02c0678a` both targets reached the approved weights. The last
+change replaced multiplication by seven inside `stride` with an
+unsigned word index increment. The preceding build scored 169 and
+173. Stop here. These percentages measure coverage of the approved
+examples. They say nothing about relative runtime.
+
+| Area | x86-64 | AArch64 |
+|---|---:|---:|
+| Front end and scalar values | 50/52 | 50/52 |
+| Control flow | 23/27 | 23/27 |
+| Memory | 32/34 | 32/34 |
+| Calls and translation unit | 13/22 | 13/22 |
+| Loops and SIMD | 18/38 | 18/38 |
+| Instruction selection | 22/23 | 26/26 |
+| Allocation and machine code | 14/18 | 14/18 |
+| **Total** | **172/214 (80.37%)** | **176/217 (81.11%)** |
+
+Count 58 of 78 rows on X and 60 of 79 on A. To check the arithmetic
+independently, sum all applicable rows ranked 1 through 58 and the
+two later baseline successes `inlinecall` and `slots`. All other rows
+still miss. The two examples for value numbering share a single score.
+The ledger includes a frame-policy correction with zero point change.
+
+The 39 optimization commits and the frame-policy correction added
+2,302 net implementation lines through `02c0678a`. Each iteration used
+a debug compiler at `-O2`, compared every changed function with its
+predecessor and ran both complete observers with IR verification.
+Release assembly matched the debug compiler byte for byte at baseline
+and at the stopping point. The five safety checks below still hold,
+including both reads through potentially aliasing pointers. The added
+[boundary test](tests/opt/optimizer.rs) covers wraparound, unaligned
+stores, overlapping copies, negative zero and null pointers on zero
+trips. A subsequent correction at `4db32c82` counts all instructions
+in AArch64 jump tables for branch relaxation.
+
+The largest remaining gap is loop and SIMD coverage. Scoped results
+include a zero-based unsigned induction variable, guarded bulk transfers
+and a restricted accumulator. The compiler still misses the vector
+and general loop transformations marked zero below. The one-time loop
+walk caps full-function live-out scans at eight and ends after one
+structural rewrite. Jump tables cover dense zero-based 32-bit switches
+with 8 to 256 entries. Indirect-branch protection keeps tree dispatch.
+
 ## Baseline
 
 Both emitted files passed the observer. Both preserve the second

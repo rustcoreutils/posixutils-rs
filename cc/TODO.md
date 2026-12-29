@@ -139,7 +139,9 @@ helper. Documentation includes this table. No headers changed.
 
 The [approved scorecard](optimization.md) ranks 80 capabilities. The
 four reference builds pass the independent observer. See [measurements](optimization-results.md)
-for the baseline and the one-at-a-time experiments.
+for the baseline and the one-at-a-time experiments. At `02c0678a`
+x86-64 reached **172/214** and AArch64 **176/217**. Stop adding
+optimizations. Section E is next.
 
 - [x] **Propose the scorecard for maintainer review before scoring.**
   Inventory the optimization techniques used by pinned GCC and Clang/LLVM
@@ -162,7 +164,7 @@ for the baseline and the one-at-a-time experiments.
 
   `coverage = 100 × sum(earned weights) / sum(applicable weights)`
 
-- [ ] **Stop immediately when both x86-64 and AArch64 reach 80%, including
+- [x] **Stop immediately when both x86-64 and AArch64 reach 80%, including
   at baseline.** Otherwise implement one highest-ranked useful missing
   technique for a deficient architecture, verify correctness, record LOC
   and rescore both. Repeat one at a time. Redirect remaining effort to

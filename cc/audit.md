@@ -257,7 +257,14 @@ limits ordinary growth. Track cap hits and growth before changing the
 scheduler. There is no evidence here that a general analysis manager,
 another IR or a full global code motion framework would pay for itself.
 
-The [optimization proposal](optimization.md) separates useful output
+After the scalar rounds, `ir/memexpand.rs` combines constant byte
+stores, `ir/loops.rs` handles counted loops and invariant expressions,
+and `ir/cfg.rs` converts switch tables and sinks divisions. Module
+cleanup reuses deterministic private calls and removes write-only
+private data before the static sweep. The [results](optimization-results.md)
+record where the work stopped and the cost of each change.
+
+The [approved rubric](optimization.md) separates useful output
 from pass names. Inspect `opt.rs` for the scalar rounds and module order,
 `ir/ssa.rs` for promotion, `arch/mapping.rs` for legalization and each
 target’s LIR and allocator for the final instruction sequence. A pass

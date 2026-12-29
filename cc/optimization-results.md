@@ -130,3 +130,4 @@ Recheck changed assembly and all runtime assertions on each iteration.
 | forward integer stores through identical pointer parameters | 37 | 92 | 97 | forward retains the store with no load. Named object forwarding still eliminates Pair in scalarize. |
 | reuse repeated integer reads through unchanged pointer parameters | 6 | 96 | 101 | reload now reads p once. |
 | lower small switch membership sets to a guarded bit test | 92 | 98 | 103 | membership uses one unsigned guard then btl or variable shift and mask. |
+| fold masked bits through constant shifts and bitwise operations | 37 | 101 | 106 | bits returns constant 3 on both CPUs. |

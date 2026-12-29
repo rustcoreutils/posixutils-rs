@@ -809,6 +809,36 @@ fn get_bitwise_info(op: Opcode) -> Option<BitwiseInfo> {
 }
 
 /// Unified bitwise simplification for And/Or/Xor
+// Follow just the bits a mask observes. Each step either removes
+// known bits or stops, with a fixed limit for long expression chains.
+fn masked_bits(
+    i: &Instruction,
+    mask: i128,
+    size: u32,
+    c: &ConstMap,
+    f: &RunFacts,
+    depth: u8,
+) -> Option<i128> {
+    if depth == 0 || i.size.get() != size || i.src.len() != 2 {
+        return None;
+    }
+    let k = c.get(i.src[1])?;
+    let follow = |m| {
+        if m == 0 {
+            Some(0)
+        } else {
+            masked_bits(f.def(c, i.src[0], size)?, m, size, c, f, depth - 1)
+        }
+    };
+    match i.op {
+        Opcode::Or => Some((k & mask) | follow(mask & !k)?),
+        Opcode::Xor => Some((k & mask) ^ follow(mask)?),
+        Opcode::And => follow(mask & k),
+        Opcode::Shl if (0..i128::from(size)).contains(&k) => Some(follow(mask >> k)? << k),
+        _ => None,
+    }
+}
+
 fn simplify_bitwise(
     insn: &Instruction,
     consts: &ConstMap,
@@ -827,6 +857,13 @@ fn simplify_bitwise(
     if insn.op == Opcode::And {
         for (x, k) in [(src1, src2), (src2, src1)] {
             if let (Some(d), Some(mask)) = (facts.def(consts, x, size), consts.get(k)) {
+                if matches!(size, 32 | 64) {
+                    if let Some(v) =
+                        masked_bits(d, mask & ((1i128 << size) - 1), size, consts, facts, 8)
+                    {
+                        return Some(Simplification::FoldToConst(v));
+                    }
+                }
                 if d.op == Opcode::Zext
                     && d.size == insn.size
                     && d.src_size.get() > 0

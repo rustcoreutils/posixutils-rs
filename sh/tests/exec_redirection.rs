@@ -284,15 +284,19 @@ fn exec_here_document_on_a_descriptor() {
 // have inherited without them.
 #[test]
 fn saved_descriptors_do_not_leak_into_utilities() {
+    // The last probe closes fd 5. Start from the same state even when
+    // the test runner passed an open fd 5 to this shell.
     sh_c(
-        "p='for fd in 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do \
+        "exec 5>&-
+         p='for fd in 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do \
              (: <&$fd) 2>/dev/null && printf \"%s \" $fd; done; echo'
          a=$(/bin/sh -c \"$p\")
          b=$({ /bin/sh -c \"$p\"; } 2>/dev/null </dev/null)
          c=$(f() { /bin/sh -c \"$p\"; }; f 2>/dev/null)
          exec 5>/dev/null; exec 5>&-
          d=$(/bin/sh -c \"$p\")
-         [ \"$a\" = \"$b\" ] && [ \"$a\" = \"$c\" ] && [ \"$a\" = \"$d\" ] && echo same",
+         [ \"$a\" = \"$b\" ] && [ \"$a\" = \"$c\" ] && [ \"$a\" = \"$d\" ] && echo same ||
+             echo \"baseline=[$a] group=[$b] function=[$c] exec=[$d]\"",
         "same\n",
     );
 }

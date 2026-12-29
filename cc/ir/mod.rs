@@ -4686,6 +4686,8 @@ pub struct Module {
     pub utf32_strings: Vec<(String, Vec<u32>)>,
     /// Generate debug info
     pub debug: bool,
+    /// File-scope aliases available to a debugger.
+    pub typedefs: Vec<(crate::strings::StringId, TypeId)>,
     /// The line table's files, and which one each preprocessor stream is.
     pub source_files: SourceFiles,
     /// External symbols (declared extern but not defined in this module)

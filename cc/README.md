@@ -47,6 +47,13 @@ from that stage too. Use `--stats` for counts and `-fstack-usage` for frame
 sizes. Use `--dump-ir=optimized-ssa` to inspect optimization before target
 mapping. Bare `--dump-ir` still shows mapped IR. [IR stages and dump semantics](ir/README.md#pipeline).
 
+Use `-g -Og` for optimized debugging. As at `-g -O0`, named parameters
+and locals keep stack slots so GDB can inspect them. DWARF includes
+file-scope typedefs, record tags and named bit-fields in native storage
+order. When several typedefs name one record, pointer types use the
+first file-scope alias. Other optimization levels can lose variable
+locations.
+
 ## What the executable accepts today
 
 - `#pragma STDC FENV_ACCESS ON` or its `_Pragma` equivalent enables

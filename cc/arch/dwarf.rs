@@ -128,6 +128,16 @@ const ABBREV_SUBPROGRAM_TYPED_LINKAGE: u64 = 31;
 const ABBREV_SUBPROGRAM_VOID_LINKAGE: u64 = 32;
 const ABBREV_GLOBAL_VAR_LINKAGE: u64 = 33;
 const ABBREV_GLOBAL_VAR_NOLOC_LINKAGE: u64 = 34;
+const ABBREV_TYPEDEF: u64 = 35;
+const DW_TAG_TYPEDEF: u64 = 0x16;
+const ABBREV_BITFIELD: u64 = 36;
+const ABBREV_NAMED_STRUCT: u64 = 37;
+const ABBREV_NAMED_UNION: u64 = 38;
+const ABBREV_STRUCT_DECL: u64 = 39;
+const ABBREV_UNION_DECL: u64 = 40;
+const DW_AT_DECLARATION: u64 = 0x3c;
+const DW_AT_BIT_OFFSET: u64 = 0x0c;
+const DW_AT_BIT_SIZE: u64 = 0x0d;
 
 /// A qualifier's modifier DIE: the qualifier, its tag, and its two shapes --
 /// over a type DIE, and over `void`, which has none to name.
@@ -587,6 +597,59 @@ pub fn generate_abbrev_table<I: LirInst + EmitAsm>(base: &mut CodeGenBase<I>) {
         global_linkage_attrs,
     );
 
+    abbrev(
+        base,
+        ABBREV_TYPEDEF,
+        DW_TAG_TYPEDEF,
+        DW_CHILDREN_NO,
+        &[(DW_AT_NAME, DW_FORM_STRING), (DW_AT_TYPE, DW_FORM_REF4)],
+    );
+
+    abbrev(
+        base,
+        ABBREV_BITFIELD,
+        DW_TAG_MEMBER,
+        DW_CHILDREN_NO,
+        &[
+            (DW_AT_NAME, DW_FORM_STRING),
+            (DW_AT_TYPE, DW_FORM_REF4),
+            (DW_AT_BYTE_SIZE, DW_FORM_UDATA),
+            (DW_AT_BIT_SIZE, DW_FORM_UDATA),
+            (DW_AT_BIT_OFFSET, DW_FORM_UDATA),
+            (DW_AT_DATA_MEMBER_LOCATION, DW_FORM_BLOCK1),
+        ],
+    );
+
+    for (code, tag) in [
+        (ABBREV_NAMED_STRUCT, DW_TAG_STRUCTURE_TYPE),
+        (ABBREV_NAMED_UNION, DW_TAG_UNION_TYPE),
+    ] {
+        abbrev(
+            base,
+            code,
+            tag,
+            DW_CHILDREN_YES,
+            &[
+                (DW_AT_NAME, DW_FORM_STRING),
+                (DW_AT_BYTE_SIZE, DW_FORM_DATA4),
+            ],
+        );
+    }
+    for (code, tag) in [
+        (ABBREV_STRUCT_DECL, DW_TAG_STRUCTURE_TYPE),
+        (ABBREV_UNION_DECL, DW_TAG_UNION_TYPE),
+    ] {
+        abbrev(
+            base,
+            code,
+            tag,
+            DW_CHILDREN_NO,
+            &[
+                (DW_AT_NAME, DW_FORM_STRING),
+                (DW_AT_DECLARATION, DW_FORM_FLAG),
+            ],
+        );
+    }
     // A zero code ends the table.
     base.push_directive(Directive::Uleb128(0));
 }
@@ -624,6 +687,7 @@ struct TypeDies {
     order: Vec<DieKey>,
     /// Each type a DIE was asked for -> the index of its DIE.
     by_type: HashMap<TypeId, usize>,
+    record_names: HashMap<TypeId, String>,
 }
 
 impl TypeDies {
@@ -632,6 +696,7 @@ impl TypeDies {
             index: HashMap::new(),
             order: Vec::new(),
             by_type: HashMap::new(),
+            record_names: HashMap::new(),
         };
         for g in globals.iter().filter(|g| g.decl_pos.is_some()) {
             this.add(g.typ, types);
@@ -825,7 +890,10 @@ fn emit_type_dies<I: LirInst + EmitAsm>(
         let id = key.core;
         let size = types.byte_size(id).to_i64();
         match types.kind(id) {
-            TypeKind::Pointer => match types.base_type(id).and_then(|b| dies.label(b)) {
+            TypeKind::Pointer => match types
+                .base_type(id)
+                .and_then(|b| dies.record_names.get(&b).cloned().or_else(|| dies.label(b)))
+            {
                 Some(pointee) => {
                     base.push_directive(Directive::Uleb128(ABBREV_POINTER));
                     base.push_directive(Directive::Byte(size));
@@ -859,72 +927,73 @@ fn emit_type_dies<I: LirInst + EmitAsm>(
             }
             TypeKind::Struct | TypeKind::Union => {
                 let is_struct = types.kind(id) == TypeKind::Struct;
-                let members: Vec<(Option<&str>, String, u64)> = types
-                    .composite(id)
-                    .map(|comp| {
-                        comp.members
-                            .iter()
-                            .filter(|m| !m.is_bitfield())
-                            .filter_map(|m| {
-                                let name = strings.get(m.name);
-                                let is_anon_agg = name.is_empty()
-                                    && matches!(
-                                        types.kind(m.typ),
-                                        TypeKind::Struct | TypeKind::Union
-                                    );
-                                if name.is_empty() && !is_anon_agg {
-                                    return None;
-                                }
-                                let ty_lbl = dies.label(m.typ)?;
-                                Some(((!name.is_empty()).then_some(name), ty_lbl, m.offset.get()))
-                            })
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                if members.is_empty() {
+                let record = types.composite(id).unwrap();
+                let tag = record.tag.map(|name| strings.get(name));
+                // A declaration must be distinguishable from an empty
+                // definition so a debugger can find it in another unit.
+                if let Some(name) = tag.filter(|_| !record.is_complete) {
                     base.push_directive(Directive::Uleb128(if is_struct {
-                        ABBREV_STRUCT
+                        ABBREV_STRUCT_DECL
                     } else {
-                        ABBREV_UNION
+                        ABBREV_UNION_DECL
                     }));
-                    base.push_directive(Directive::Long(size));
-                } else {
-                    base.push_directive(Directive::Uleb128(if is_struct {
-                        ABBREV_STRUCT_WITH_MEMBERS
-                    } else {
-                        ABBREV_UNION_WITH_MEMBERS
-                    }));
-                    base.push_directive(Directive::Long(size));
-                    for (mname, mtype, moff) in members {
-                        match (is_struct, mname) {
-                            (true, Some(name)) => {
-                                base.push_directive(Directive::Uleb128(ABBREV_MEMBER));
-                                base.push_directive(Directive::Asciz(name.to_string()));
-                                type_ref(base, &mtype);
-                                base.push_directive(Directive::Byte(1 + uleb128_len(moff) as i64));
-                                base.push_directive(Directive::Byte(DW_OP_PLUS_UCONST));
-                                base.push_directive(Directive::Uleb128(moff));
-                            }
-                            (true, None) => {
-                                base.push_directive(Directive::Uleb128(ABBREV_ANON_MEMBER));
-                                type_ref(base, &mtype);
-                                base.push_directive(Directive::Byte(1 + uleb128_len(moff) as i64));
-                                base.push_directive(Directive::Byte(DW_OP_PLUS_UCONST));
-                                base.push_directive(Directive::Uleb128(moff));
-                            }
-                            (false, Some(name)) => {
-                                base.push_directive(Directive::Uleb128(ABBREV_UNION_MEMBER));
-                                base.push_directive(Directive::Asciz(name.to_string()));
-                                type_ref(base, &mtype);
-                            }
-                            (false, None) => {
-                                base.push_directive(Directive::Uleb128(ABBREV_ANON_UNION_MEMBER));
-                                type_ref(base, &mtype);
-                            }
+                    base.push_directive(Directive::Asciz(name.to_string()));
+                    base.push_directive(Directive::Byte(1));
+                    continue;
+                }
+                let code = match (is_struct, tag) {
+                    (true, Some(_)) => ABBREV_NAMED_STRUCT,
+                    (false, Some(_)) => ABBREV_NAMED_UNION,
+                    (true, None) => ABBREV_STRUCT_WITH_MEMBERS,
+                    (false, None) => ABBREV_UNION_WITH_MEMBERS,
+                };
+                base.push_directive(Directive::Uleb128(code));
+                if let Some(name) = tag {
+                    base.push_directive(Directive::Asciz(name.to_string()));
+                }
+                base.push_directive(Directive::Long(size));
+                for m in &record.members {
+                    let name = strings.get(m.name);
+                    if m.is_bitfield() && record.reverse_order {
+                        continue; // DWARF 2 cannot express reversed storage order.
+                    }
+                    if name.is_empty()
+                        && !matches!(types.kind(m.typ), TypeKind::Struct | TypeKind::Union)
+                    {
+                        continue;
+                    }
+                    let name = (!name.is_empty()).then_some(name);
+                    let Some(ty) = dies.label(m.typ) else {
+                        continue;
+                    };
+                    let offset = m.offset.get();
+                    let field = m.bitfield;
+                    let code = match (is_struct, name, field) {
+                        (_, _, Some(_)) => ABBREV_BITFIELD,
+                        (true, Some(_), _) => ABBREV_MEMBER,
+                        (true, None, _) => ABBREV_ANON_MEMBER,
+                        (false, Some(_), _) => ABBREV_UNION_MEMBER,
+                        (false, None, _) => ABBREV_ANON_UNION_MEMBER,
+                    };
+                    base.push_directive(Directive::Uleb128(code));
+                    if let Some(name) = name {
+                        base.push_directive(Directive::Asciz(name.to_string()));
+                    }
+                    type_ref(base, &ty);
+                    if let Some(bits) = field {
+                        // DWARF 2 counts from the MSB of the access span.
+                        let high = bits.access_bytes * 8 - bits.bit_offset - bits.bit_width;
+                        for n in [bits.access_bytes, bits.bit_width, high] {
+                            base.push_directive(Directive::Uleb128(n.into()));
                         }
                     }
-                    base.push_directive(Directive::Byte(0)); // end of children
+                    if is_struct || field.is_some() {
+                        base.push_directive(Directive::Byte(1 + uleb128_len(offset) as i64));
+                        base.push_directive(Directive::Byte(DW_OP_PLUS_UCONST));
+                        base.push_directive(Directive::Uleb128(offset));
+                    }
                 }
+                base.push_directive(Directive::Byte(0)); // end of children
             }
             _ => {
                 base.push_directive(Directive::Uleb128(ABBREV_BASE_TYPE));
@@ -1135,6 +1204,7 @@ pub struct UnitInfo<'a> {
     pub high_pc_label: Option<&'a str>,
     /// The unit's objects; those declared at file scope get a DIE.
     pub globals: &'a [GlobalDef],
+    pub typedefs: &'a [(crate::strings::StringId, TypeId)],
     /// String table for resolving struct/union member names.
     pub strings: &'a crate::strings::StringTable,
 }
@@ -1152,9 +1222,13 @@ pub fn generate_debug_info<I: LirInst + EmitAsm>(
         low_pc_label,
         high_pc_label,
         globals,
+        typedefs,
         strings,
     } = *unit;
-    let dies = TypeDies::collect(fns, globals, types);
+    let mut dies = TypeDies::collect(fns, globals, types);
+    for &(_, typ) in typedefs {
+        dies.add(typ, types);
+    }
     // Switch to .debug_info section
     base.push_directive(Directive::DebugInfo);
 
@@ -1227,6 +1301,22 @@ pub fn generate_debug_info<I: LirInst + EmitAsm>(
     // The compile unit's children: every type the objects and functions
     // mention, then the objects, then the functions. A zero byte closes the
     // list.
+    for (i, &(name, typ)) in typedefs.iter().enumerate() {
+        if let Some(label) = dies.label(typ) {
+            // The type table canonicalizes aliases. Name a record
+            // pointee by its first file-scope record typedef.
+            if matches!(types.kind(typ), TypeKind::Struct | TypeKind::Union) {
+                let alias = format!(".Ldie_alias{i}");
+                dies.record_names
+                    .entry(typ)
+                    .or_insert_with(|| alias.clone());
+                base.push_directive(Directive::local_label(&alias));
+            }
+            base.push_directive(Directive::Uleb128(ABBREV_TYPEDEF));
+            base.push_directive(Directive::Asciz(strings.get(name).to_string()));
+            type_ref(base, &label);
+        }
+    }
     emit_type_dies(base, &dies, types, strings);
     emit_global_dies(base, globals, &dies);
     for f in fns {

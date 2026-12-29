@@ -2258,6 +2258,7 @@ pub(super) fn generate_unit<I: LirInst + EmitAsm, B: UnitBackend<I>>(
             low_pc_label: low_pc,
             high_pc_label: high_pc,
             globals: &module.globals,
+            typedefs: &module.typedefs,
             strings,
         };
         super::dwarf::generate_debug_info(base, &unit, &fns, types);

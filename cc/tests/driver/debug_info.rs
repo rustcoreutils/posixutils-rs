@@ -241,6 +241,8 @@ fn codegen_debug_qualifiers_are_modifier_dies() {
     std::fs::write(
         p("q.c"),
         "struct S { int a; };\n\
+         typedef struct S Item;\n\
+         Item *item;\n\
          volatile long v;\n\
          const int c = 1;\n\
          int plain;\n\
@@ -293,7 +295,8 @@ fn codegen_debug_qualifiers_are_modifier_dies() {
         ("ai", "atomic_type base_type:int"),
         ("cvi", "volatile_type const_type base_type:int"),
         ("cai", "atomic_type const_type base_type:int"),
-        ("cs", "const_type structure_type"),
+        ("cs", "const_type structure_type:S"),
+        ("item", "pointer_type typedef:Item structure_type:S"),
         ("cvp", "pointer_type const_type"),
         ("lv", "volatile_type base_type:int"),
         // However the scalar is spelled, the qualifier wraps the plain one.

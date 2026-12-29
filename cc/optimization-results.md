@@ -122,3 +122,4 @@ Recheck changed assembly and all runtime assertions on each iteration.
 | fold jumps to the next block in typed LIR | 18 | 74 | 75 | fallthrough now has one conditional and one internal jump on each target. No directive crossed. |
 | select scaled adds for small constant products | 81 | 77 | 78 | scale uses lea on x86 and a shifted add on Arm. |
 | select AArch64 unsigned bit field extracts | 94 | 77 | 80 | extract becomes ubfx w0, w0, #7, #5. |
+| fuse single-use AArch64 multiply and add | 36 | 77 | 82 | product becomes one madd. |

@@ -303,8 +303,10 @@ impl Aarch64CodeGen {
         b: &Instruction,
         types: &TypeTable,
     ) -> Option<Aarch64Inst> {
-        if !matches!((a.op, b.op), (Opcode::Lsr, Opcode::And))
-            || a.size != b.size
+        if !matches!(
+            (a.op, b.op),
+            (Opcode::Lsr, Opcode::And) | (Opcode::Mul, Opcode::Add)
+        ) || a.size != b.size
             || !matches!(a.size.get(), 32 | 64)
             || a.op_width(types) != b.op_width(types)
         {
@@ -327,6 +329,13 @@ impl Aarch64CodeGen {
         let size = OperandSize::from_bits(a.op_width(types));
         let rhs = self.get_location(a.src[1]);
         match (a.op, rhs, self.get_location(other)) {
+            (Opcode::Mul, Loc::Reg(factor), Loc::Reg(addend)) => Some(Aarch64Inst::Madd {
+                size,
+                dst,
+                src,
+                factor,
+                addend,
+            }),
             (Opcode::Lsr, Loc::Imm(k), Loc::Imm(mask)) => {
                 let lsb = u32::try_from(k).ok()?;
                 let width = mask.trailing_ones();

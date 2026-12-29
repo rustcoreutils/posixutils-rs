@@ -286,6 +286,13 @@ impl Hint {
 /// AArch64 Low-level IR instruction
 #[derive(Debug, Clone)]
 pub enum Aarch64Inst {
+    Madd {
+        size: OperandSize,
+        dst: Reg,
+        src: Reg,
+        factor: Reg,
+        addend: Reg,
+    },
     Ubfx {
         size: OperandSize,
         dst: Reg,
@@ -1204,6 +1211,7 @@ impl Aarch64Inst {
             | Aarch64Inst::Add { .. }
             | Aarch64Inst::Sub { .. }
             | Aarch64Inst::Ubfx { .. }
+            | Aarch64Inst::Madd { .. }
             | Aarch64Inst::ScaleAdd { .. }
             | Aarch64Inst::Mul { .. }
             | Aarch64Inst::Sdiv { .. }
@@ -1329,6 +1337,7 @@ impl Aarch64Inst {
             | Aarch64Inst::Add { .. }
             | Aarch64Inst::Sub { .. }
             | Aarch64Inst::Ubfx { .. }
+            | Aarch64Inst::Madd { .. }
             | Aarch64Inst::ScaleAdd { .. }
             | Aarch64Inst::Mul { .. }
             | Aarch64Inst::Sdiv { .. }
@@ -1610,6 +1619,23 @@ impl EmitAsm for Aarch64Inst {
                     "    ubfx {}, {}, #{lsb}, #{width}",
                     dst.name_for_size(bits),
                     src.name_for_size(bits)
+                );
+            }
+            Aarch64Inst::Madd {
+                size,
+                dst,
+                src,
+                factor,
+                addend,
+            } => {
+                let bits = size.bits();
+                let _ = writeln!(
+                    out,
+                    "    madd {}, {}, {}, {}",
+                    dst.name_for_size(bits),
+                    src.name_for_size(bits),
+                    factor.name_for_size(bits),
+                    addend.name_for_size(bits)
                 );
             }
             Aarch64Inst::ScaleAdd {

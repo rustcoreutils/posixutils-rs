@@ -310,6 +310,7 @@ pub(super) fn legalize(inst: Aarch64Inst, out: &mut Vec<Aarch64Inst>) -> Result<
         | Aarch64Inst::Orr { .. }
         | Aarch64Inst::Eor { .. }
         | Aarch64Inst::Ubfx { .. }
+        | Aarch64Inst::Madd { .. }
         | Aarch64Inst::ScaleAdd { .. }
         | Aarch64Inst::Mul { .. }
         | Aarch64Inst::Sdiv { .. }

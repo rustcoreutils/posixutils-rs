@@ -214,7 +214,14 @@ impl Aarch64CodeGen {
         for directive in self.base.patchable_entry(func, false) {
             self.push_lir(Aarch64Inst::Directive(directive));
         }
-        self.emit_prologue(total_frame, record_first, &callee_saved, &callee_saved_fp);
+        self.base.frameless = !is_variadic
+            && total_frame == 16
+            && self.frame_base.reg().is_none()
+            && self.base.branch_protection.pac_ret.is_none()
+            && self.base.register_leaf(func, types);
+        if !self.base.frameless {
+            self.emit_prologue(total_frame, record_first, &callee_saved, &callee_saved_fp);
+        }
         self.base.check_frame_size(stack_size + reg_save_area_size);
 
         self.emit_frame_base_latch();
@@ -256,7 +263,8 @@ impl Aarch64CodeGen {
         // The frame the prologue allocates, frame record and saved
         // registers included: gcc's measure here, the return address being
         // in a register.
-        self.base.record_stack_usage(func, total_frame);
+        self.base
+            .record_stack_usage(func, if self.base.frameless { 0 } else { total_frame });
 
         // The landings of calls whose argument area was realigned: `sp`
         // back from where the call saved it, then the pad (`arch::eh`).
@@ -1554,6 +1562,10 @@ impl Aarch64CodeGen {
             }
         }
 
+        if self.base.frameless {
+            self.push_lir(Aarch64Inst::Ret);
+            return;
+        }
         self.emit_stack_guard_check();
 
         // An epilogue can sit mid-function, with more of the body after it,

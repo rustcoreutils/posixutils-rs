@@ -390,7 +390,19 @@ impl X86_64CodeGen {
             self.push_lir(X86Inst::Directive(directive));
         }
         self.emit_profile_call(func, true);
-        self.emit_prologue(&homes);
+        self.base.frameless = !win64
+            && !is_variadic
+            && !guarded
+            && self.profiling.is_none()
+            && !self.base.fn_shape.zero_regs.on
+            && self.current_function_return == crate::machine::Thunk::Keep
+            && stack_size == 0
+            && self.callee_saved_regs.is_empty()
+            && matches!(self.frame_base, FrameBase::Rbp)
+            && self.base.register_leaf(func, types);
+        if !self.base.frameless {
+            self.emit_prologue(&homes);
+        }
         self.emit_profile_call(func, false);
         self.base.check_frame_size(stack_size + reg_save_area_size);
         let frame_bytes = self
@@ -428,7 +440,8 @@ impl X86_64CodeGen {
         for block in &func.blocks {
             self.emit_block(block, types, &single_use);
         }
-        self.base.record_stack_usage(func, frame_bytes);
+        self.base
+            .record_stack_usage(func, if self.base.frameless { 8 } else { frame_bytes });
 
         // CFI: End procedure
         if self.base.cfi.emitted() {
@@ -1270,6 +1283,12 @@ impl X86_64CodeGen {
     /// An epilogue can sit mid-function, with more of the body after it, so
     /// its rules are bracketed: the body's come back after the `ret`.
     fn emit_epilogue(&mut self) {
+        if self.base.frameless {
+            self.push_lir(X86Inst::Ret {
+                via: self.current_function_return,
+            });
+            return;
+        }
         self.emit_stack_guard_check();
         self.push_cfi(Directive::CfiRememberState);
         self.emit_win64_xmm_restores();

@@ -208,6 +208,7 @@ pub struct CodeGenBase<I: LirInst> {
     /// Whether the unit is optimized, which decides with what certainty a
     /// static function is known to be called only directly.
     pub optimizing: bool,
+    pub frameless: bool,
     /// Under branch protection, where an indirect branch may land.
     pub branch_targets: super::branch_targets::BranchTargets,
     /// How far the body of the function being emitted moves the stack
@@ -309,6 +310,41 @@ impl<I: LirInst + EmitAsm> CodeGenBase<I> {
         directives
     }
 
+    /// Leaf bodies guaranteed to need neither incoming stack arguments
+    /// nor implicit calls or stack temporaries. Each backend also checks
+    /// its final allocation, instrumentation and ABI.
+    pub fn register_leaf(&self, f: &Function, types: &TypeTable) -> bool {
+        let scalar = |t| types.is_integer(t) && types.value_bits(t).get() <= 64;
+        self.optimizing
+            && !self.emit_debug
+            && f.params.len() <= 6
+            && f.params.iter().all(|&(_, t)| scalar(t))
+            && scalar(f.return_type)
+            && f.blocks.iter().flat_map(|b| &b.insns).all(|i| {
+                i.size.get() <= 64
+                    && matches!(
+                        i.op,
+                        Opcode::Entry
+                            | Opcode::Nop
+                            | Opcode::Ret
+                            | Opcode::SetVal
+                            | Opcode::Copy
+                            | Opcode::Add
+                            | Opcode::Sub
+                            | Opcode::And
+                            | Opcode::Or
+                            | Opcode::Xor
+                            | Opcode::Mul
+                            | Opcode::Neg
+                            | Opcode::Not
+                            | Opcode::Shl
+                            | Opcode::Lsr
+                            | Opcode::Asr
+                            | Opcode::Ror
+                    )
+            })
+    }
+
     /// How `func` begins and ends: the options' shape, with what its own
     /// `patchable_function_entry` and `zero_call_used_regs` say in place of
     /// theirs. Mach-O has no `__patchable_function_entries`, and the option
@@ -384,6 +420,7 @@ impl<I: LirInst + EmitAsm> CodeGenBase<I> {
             patchable_entries: 0,
             eh: Default::default(),
             optimizing: false,
+            frameless: false,
             branch_targets: Default::default(),
             excursion: Default::default(),
             stack_usage: Vec::new(),

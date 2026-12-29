@@ -22,7 +22,7 @@ jobs:
       CARGO_TERM_COLOR: always
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - uses: dtolnay/rust-toolchain@stable
 
@@ -31,17 +31,21 @@ jobs:
       - name: Install cargo-llvm-cov
         uses: taiki-e/install-action@cargo-llvm-cov
 
-      - name: Install system deps (awk)
+      - name: Install test dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends gawk
+          sudo apt-get install -y --no-install-recommends gawk clang gcc-aarch64-linux-gnu libc6-dev-arm64-cross qemu-user
           command -v awk
           awk --version | head -n 1
 
       # Run the suite once; both reports below read this run's profiles.
       # --no-fail-fast so one failing crate does not hide the others.
+      # --all-features includes c17's extended compilation matrix.
       - name: Run tests with coverage (workspace)
-        run: cargo llvm-cov --workspace --all-features --no-fail-fast --no-report
+        env:
+          C17_TEST_REQUIRE: aarch64,clang
+          C17_VERIFY_IR_EACH: 1
+        run: cargo llvm-cov --locked --workspace --all-features --no-fail-fast --no-report
 
       # A utility run under a umask that denies owner read writes its profile
       # under that umask too, and llvm-profdata crashes on an unreadable input.
@@ -57,13 +61,13 @@ jobs:
         run: cargo llvm-cov report --failure-mode all --html
 
       - name: Upload HTML artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: coverage-html
           path: target/llvm-cov/html
 
       - name: Upload to Codecov
-        uses: codecov/codecov-action@v5
+        uses: codecov/codecov-action@v7
         with:
           files: lcov.info
           fail_ci_if_error: true

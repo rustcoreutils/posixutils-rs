@@ -180,7 +180,7 @@ impl Parser<'_> {
                     self.advance();
                     let value_pos = self.current_pos();
                     let expr = self.parse_conditional_expr()?;
-                    // Evaluate constant expression
+                    self.check_integer_constant(&expr);
                     let v = self.eval_const_expr(&expr).ok_or_else(|| {
                         ParseError::new(
                             gettext_args(
@@ -725,12 +725,19 @@ impl Parser<'_> {
     /// after its `{` to just before its `}`.
     fn parse_member_list(&mut self) -> ParseResult<Vec<StructMember>> {
         let mut members = Vec::with_capacity(DEFAULT_MEMBER_CAPACITY);
+        if self.is_special(b'}') {
+            self.strict_extension(self.current_pos(), "ISO C forbids empty structs and unions");
+        }
 
         while !self.is_special(b'}') && !self.is_eof() {
             // A stray `;` -- `int a;;` or a member list that opens with one.
             // The grammar has no empty member declaration, but gcc accepts it
             // (warning only under -pedantic), and <linux/nfc.h> has one.
             if self.is_special(b';') {
+                self.strict_extension(
+                    self.current_pos(),
+                    "ISO C forbids empty member declarations",
+                );
                 self.advance();
                 continue;
             }
@@ -1026,6 +1033,7 @@ impl Parser<'_> {
         // C11 6.7.5p2: not on a bit-field.
         self.reject_alignas_in("a bit-field");
         let expr = self.parse_conditional_expr()?;
+        self.check_integer_constant(&expr);
         match self.eval_const_expr(&expr) {
             Some(val) if val >= 0 => Ok(u32::try_from(val).unwrap_or(u32::MAX)),
             Some(_) => Err(ParseError::new(

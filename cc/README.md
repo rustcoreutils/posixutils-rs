@@ -9,9 +9,18 @@ code. Peak speed is secondary.
 **Status** — Native code generation works on x86-64 and AArch64. There
 are known conformance gaps. See the [architecture audit](audit.md) for
 reproducers and the [finish plan](TODO.md) for acceptance criteria.
-This guide describes the current implementation. The planned `--strict`
-invocation still needs implementation. The default will retain its
-compatibility behavior.
+Use `c17 --strict` for C17 translation and namespace rules and pedantic
+diagnostics. This mode is under development. It enables all nine trigraphs
+before splicing, defines `__STRICT_ANSI__`, protects ordinary names such
+as `linux`, `unix`, `typeof` and `asm`, and requires declarations for bare
+library calls. Pass it to both steps when compiling via `-E` and `.i`.
+Plain `c17` retains its compatibility defaults.
+
+Under `--strict`, supported extensions such as zero-length arrays,
+`sizeof(void)`, statement expressions, range designators and binary
+constants produce warnings. Add `-pedantic-errors` to reject them.
+System header warnings follow the existing suppression rules. See
+[the diagnostic tests](tests/driver/conformance.rs) for the checked cases.
 
 ## Build and inspect
 
@@ -45,12 +54,14 @@ sizes. [IR stages and dump semantics](ir/README.md#pipeline).
   and DEFAULT restore the command-line policy for later definitions.
   Static initializers, case bounds and immediate asm operands use
   translation-time rounding. Runtime conditions and casts preserve
-  observable floating exceptions.
+  observable floating exceptions. The compiler leaves `__STDC_IEC_559__`
+  and `__STDC_IEC_559_COMPLEX__` undefined. Neither Annex F nor Annex G
+  is qualified across the compiler and host math library.
 - One C17 language with GNU extensions. `-std=` accepts C99, C11 and C17
   spellings without changing the language. C90 requests warn by default.
   Later revisions are rejected. `-pedantic` is incomplete. Trigraph
-  replacement requires `--trigraphs`. Some predefined names can collide
-  with user identifiers.
+  replacement requires `--trigraphs` or `--strict`. In compatibility
+  mode some predefined names can collide with user identifiers.
 - Linux and macOS are the primary environments. `target.rs` also models
   FreeBSD. Parsing a triple, emitting assembly, and passing native runtime
   tests are separate levels of evidence.
@@ -100,6 +111,30 @@ at its owner. For external comparisons see [torture](scripts/c17_torture.sh),
 [fuzzing](scripts/c17_fuzz.sh) and [frames](scripts/c17_frames.sh).
 Record the external revision, target, options and skips with results.
 Follow [CONTRIBUTING](../CONTRIBUTING.md) for formatting and linting.
+
+### Linking generated scanners and parsers
+
+The Unix build uses the workspace's existing `cc` build tool to embed
+two small archives in `c17`. A preceding `-L` directory or a host library
+takes priority. If the host lacks `libl` or `liby`, the driver supplies the
+matching archive at that point in the link. Each hook is a separate member
+so an application can replace `main`, `yywrap` or `yyerror` independently.
+No auxiliary files need installation.
+
+Use the [project scanner](../dev/lex/README.md) and
+[parser generator](../dev/yacc/README.md) together as follows. The two
+defines disable the scanner's standalone defaults. Put `-ly` first to
+select the parser's `main`.
+
+```sh
+lex scan.l
+yacc parse.y
+c17 -DYY_NO_DEFAULT_MAIN -DYY_NO_DEFAULT_YYWRAP y.tab.c lex.yy.c -ly -ll
+```
+
+To verify an installation containing all three tools, run
+`nice cc/scripts/c17_generators.sh /path/to/bin`. It generates and builds
+programs in an empty temporary directory with default and custom hooks.
 
 ### Refactor comparisons
 

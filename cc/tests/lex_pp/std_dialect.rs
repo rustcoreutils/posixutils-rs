@@ -125,10 +125,8 @@ fn c17_version_macro_is_c17_whatever_std_says() {
 }
 
 #[test]
-fn c17_never_defines_strict_ansi() {
-    // There is no strict mode to advertise. Claiming one would tell system
-    // headers to hide the extensions this compiler does provide, which is
-    // exactly backwards.
+fn std_flags_do_not_select_strict_ansi() {
+    // Only --strict asks system headers to hide extensions.
     assert!(is_undefined(
         &expand_under("strict_default", None, "__STRICT_ANSI__"),
         "__STRICT_ANSI__"
@@ -166,7 +164,7 @@ fn host_os_macros() -> (&'static [&'static str], &'static [&'static str]) {
 #[test]
 fn c17_always_predefines_the_unreserved_os_macros() {
     // Predefining names outside the implementation's reserved namespace is a
-    // GNU extension, and this compiler is always in that mode -- so `unix` and
+    // GNU extension, enabled by default -- so `unix` and
     // `linux` are there no matter how `-std=` is spelled, alongside the
     // reserved `__unix__` / `__linux__`.
     let (unreserved, reserved) = host_os_macros();
@@ -715,4 +713,33 @@ fn target_identity_macros_name_only_the_target() {
         expected.sort_unstable();
         assert_eq!(got, expected, "identity macros for {triple}");
     }
+}
+
+#[test]
+fn strict_predefined_namespace() {
+    for triple in [
+        "x86_64-linux-gnu",
+        "aarch64-linux-gnu",
+        "aarch64-apple-darwin",
+    ] {
+        let r = preprocess_text(
+            "strict_macros",
+            "",
+            &["--strict", "-dM", "--target", triple],
+        );
+        assert!(r.success, "{}", r.stderr);
+        assert!(r.stdout.contains("#define __STRICT_ANSI__ 1"));
+        assert!(!r.stdout.contains("#define __STDC_IEC_559__ "));
+        for line in r.stdout.lines().filter_map(|l| l.strip_prefix("#define ")) {
+            assert!(
+                line.starts_with("__")
+                    || (line.starts_with('_') && line.as_bytes()[1].is_ascii_uppercase()),
+                "{triple}: {line}"
+            );
+        }
+    }
+    assert_eq!(
+        expand_with("strict_define", &["--strict", "-Dlinux=42"], "linux"),
+        "42"
+    );
 }

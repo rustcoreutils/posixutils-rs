@@ -336,8 +336,8 @@ fn c17_conditional_feature_macros() {
     );
     assert!(r.success, "{}", r.stderr);
     assert!(
-        r.stdout.contains("IEC559=1"),
-        "floats are native IEEE-754, so __STDC_IEC_559__ must be defined:\n{}",
+        r.stdout.contains("IEC559=__STDC_IEC_559__"),
+        "Annex F remains unqualified:\n{}",
         r.stdout
     );
     assert!(

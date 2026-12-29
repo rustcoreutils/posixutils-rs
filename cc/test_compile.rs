@@ -89,16 +89,16 @@ fn compile_here(name: &str, src: &str, flags: &[&str]) -> Compiled {
     let target = resolved.target;
     let prefix_maps = args.prefix_maps();
 
-    let mut strings = StringTable::new();
+    let pp_cfg = driver::preprocess_config(&args, &target);
+    let mut strings = StringTable::for_c(args.strict);
     let (tokens, _) = pipeline::source_tokens(
         src.as_bytes(),
         &source_name,
-        args.trigraphs,
+        pp_cfg.trigraphs,
         false,
         args.comments(),
         &mut strings,
     );
-    let pp_cfg = driver::preprocess_config(&args, &target);
     let (preprocessed, _) =
         preprocess_collecting(tokens, &target, &mut strings, &source_name, &pp_cfg);
 
@@ -292,6 +292,16 @@ mod tests {
         let src = "int main(void) { return f(); }\n";
         assert!(compile("p", src, &["-fpermissive"]).success);
         assert!(!compile("p", src, &[]).success);
+    }
+
+    #[test]
+    fn strict_diagnostics_stay_with_the_invocation() {
+        let src = "int a[0];\n";
+        assert!(!compile("strict", src, &["--strict", "-pedantic-errors"]).success);
+        assert!(compile("strict", src, &["--strict"])
+            .stderr
+            .contains("zero-size"));
+        assert!(compile("strict", src, &[]).stderr.is_empty());
     }
 
     #[test]

@@ -290,7 +290,8 @@ impl Parser<'_> {
         }
 
         let Some(symbol_id) = self.symbols.lookup_id(name_id, Namespace::Ordinary) else {
-            return false;
+            // Strict C requires a declaration even for a library function.
+            return self.idents.strict;
         };
         let sym = self.symbols.get(symbol_id);
         let typ = sym.typ;

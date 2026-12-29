@@ -1147,6 +1147,20 @@ impl Parser<'_> {
             && self.eval_const_expr(inner) == Some(0)
     }
 
+    /// A foldable value can still use operands outside C17 6.6p6.
+    /// Leave failures to the context's existing diagnostic.
+    pub(super) fn check_integer_constant(&self, expr: &Expr) {
+        if self.idents.strict
+            && !self.is_integer_constant_expr(expr)
+            && self.eval_const_expr(expr).is_some()
+        {
+            diag::pedwarn(
+                expr.pos,
+                &gettext("not an integer constant expression in ISO C"),
+            );
+        }
+    }
+
     /// Whether `expr` is an integer constant expression per C17 6.6p6:
     /// operands are restricted to integer constants, enumeration constants,
     /// character constants, non-VLA `sizeof`/`_Alignof`, `offsetof`, and

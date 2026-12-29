@@ -56,7 +56,12 @@ pub fn apply_thread_switches(args: &Args) {
     if !args.fno_builtin_funcs.is_empty() {
         builtins::set_no_builtin_funcs(args.fno_builtin_funcs.iter().cloned().collect());
     }
-    let warning_options: Vec<&str> = args.warnings.iter().map(String::as_str).collect();
+    let warning_options: Vec<&str> = args
+        .strict
+        .then_some("pedantic")
+        .into_iter()
+        .chain(args.warnings.iter().map(String::as_str))
+        .collect();
     diag::set_warning_options(&warning_options);
 }
 
@@ -95,7 +100,7 @@ pub fn preprocess_config<'a>(args: &'a Args, target: &Target) -> PreprocessConfi
         search: system_search(args),
         no_std_inc: args.no_std_inc,
         no_builtin_inc: args.no_builtin_inc,
-        trigraphs: args.trigraphs,
+        trigraphs: args.strict || args.trigraphs,
         preprocessed: false,
         comments: args.comments(),
         pre_includes: &args.pre_includes,

@@ -8,7 +8,7 @@
 //
 // Floating arithmetic runs only where the program runs it.
 //
-// Under Annex F (c17 defines `__STDC_IEC_559__`) floating operations raise
+// Under Annex F floating operations raise
 // exceptions the program can read with `fetestexcept`: overflow, inexact,
 // invalid. Evaluating `a * b` on a path the program never takes -- to turn a
 // `?:` into a select -- raises them anyway, so `c ? a * b : 0` with `c` zero

@@ -1,5 +1,9 @@
 # yacc - POSIX LALR(1) Parser Generator
 
+Link the generated parser with `-ly` for default `main` and `yyerror`.
+Put `-ly` before `-ll` when using both libraries.
+See [the c17 example](../../cc/README.md#linking-generated-scanners-and-parsers).
+
 ## Pipeline
 
 ```

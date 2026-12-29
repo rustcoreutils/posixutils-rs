@@ -2549,11 +2549,13 @@ int main(void) {
     );
     let pre = w.join("round.i");
     let exe = w.join("round");
-    let r = run_c17(&["-E", &s(&src), "-o", &s(&pre)]);
-    assert!(r.success, "{}", r.stderr);
-    let r = run_c17(&["-O2", &s(&pre), "-lm", "-o", &s(&exe)]);
-    assert!(r.success, "{}", r.stderr);
-    assert_eq!(run_exe(&exe), 0);
+    for mode in ["-std=c17", "--strict"] {
+        let r = run_c17(&[mode, "-E", &s(&src), "-o", &s(&pre)]);
+        assert!(r.success, "{}", r.stderr);
+        let r = run_c17(&[mode, "-O2", &s(&pre), "-lm", "-o", &s(&exe)]);
+        assert!(r.success, "{}", r.stderr);
+        assert_eq!(run_exe(&exe), 0);
+    }
 }
 
 /// Compare both Linux backends before reorganizing compiler internals.
@@ -2625,4 +2627,42 @@ fn torture_baseline_requires_every_selected_pass() {
     run(&["-s", "compile"], 1);
     std::os::unix::fs::symlink("/bin/false", w.join("comm")).unwrap();
     run(&[], 2);
+}
+
+#[test]
+fn strict_translation_and_names() {
+    let w = WorkDir::new("strict");
+    w.write("local.h", "??=define NUMBER 1??/\n2\n");
+    let src = w.write(
+        "strict.c",
+        r#"
+??=include "local.h"
+#define JOIN(x,y) x ## y
+int JOIN(as,m)(int i) { return i; }
+int typeof(int i) { return i; }
+int static_assert(int i) { return i; }
+int main(void) ??<
+    int linux = NUMBER, unix = 2, alloca = 1, alignof = 0, offsetof = 0;
+    int v??(2??) = {linux, unix};
+    return asm(typeof(static_assert(v[0]))) != 12 || v[1] != 2 ||
+        (alloca ??! alignof ??' offsetof) != 1 || ??-0 != -1 ||
+        sizeof("??!") != 2;
+??>
+"#,
+    );
+    let pre = w.join("strict.i");
+    let exe = w.join("strict");
+    let r = run_c17(&["--strict", "-E", &s(&src), "-o", &s(&pre)]);
+    assert!(r.success, "{}", r.stderr);
+    for file in [&src, &pre] {
+        let r = run_c17(&["--strict", &s(file), "-o", &s(&exe)]);
+        assert!(r.success && r.stderr.is_empty(), "{}", r.stderr);
+        assert_eq!(run_exe(&exe), 0);
+    }
+    let raw = w.write("raw.i", "int main(void) {return sizeof(\"??!\") != 4;}\n");
+    let r = run_c17(&["--strict", &s(&raw), "-o", &s(&exe)]);
+    assert!(r.success, "{}", r.stderr);
+    assert_eq!(run_exe(&exe), 0);
+    let bare = w.write("bare.c", "int f(void){return abs(-1); }\n");
+    assert!(!run_c17(&["--strict", "-fsyntax-only", &s(&bare)]).success);
 }

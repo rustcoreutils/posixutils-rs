@@ -108,7 +108,19 @@ int ************ptr;
     code.push_str("}\nreturn 7;\n}\n");
     let include = format!("-I{}", dir.path().display());
     assert_eq!(
-        compile_and_run("c99_translation_limits_mega", &code, &[include]),
+        compile_and_run(
+            "c99_translation_limits_mega",
+            &code,
+            std::slice::from_ref(&include)
+        ),
+        0
+    );
+    assert_eq!(
+        crate::common::compile_and_run_c17_only(
+            "strict_limits",
+            &code,
+            &[include, "--strict".into(), "-pedantic-errors".into()]
+        ),
         0
     );
 }

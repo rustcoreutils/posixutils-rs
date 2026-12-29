@@ -406,6 +406,9 @@ pub struct Args {
     #[arg(short = 's', help = gettext("Strip symbol table and relocation information"))]
     pub strip: bool,
 
+    #[arg(long, help = gettext("Enable C17 translation rules, namespace and diagnostics"))]
+    pub strict: bool,
+
     /// Enable translation phase 1 trigraph replacement.
     ///
     /// Off by default: the replacement applies everywhere, including inside

@@ -679,6 +679,13 @@ impl<'a> Parser<'a> {
         self.current().typ
     }
 
+    /// Diagnose a compatibility extension only in the C17 invocation.
+    pub(super) fn strict_extension(&self, pos: Position, message: &str) {
+        if self.idents.strict {
+            crate::diag::pedwarn(pos, &gettext(message));
+        }
+    }
+
     /// The interned name of the current token when it is an identifier.
     ///
     /// Keywords, typedef names and ordinary names are all identifiers to the
@@ -750,12 +757,11 @@ impl<'a> Parser<'a> {
         }
         let keyword = self.tokens.get(i.checked_sub(1)?)?;
         match &keyword.value {
-            TokenValue::Ident(id) => self.idents.get_opt(*id).filter(|k| {
-                matches!(
-                    *k,
-                    "__attribute__" | "__attribute" | "asm" | "__asm" | "__asm__"
-                )
-            }),
+            TokenValue::Ident(id)
+                if crate::kw::has_tag(*id, crate::kw::ATTR_KW | crate::kw::ASM_KW) =>
+            {
+                self.idents.get_opt(*id)
+            }
             _ => None,
         }
     }

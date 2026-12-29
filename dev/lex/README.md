@@ -1,5 +1,9 @@
 # lex - POSIX Lexical Analyzer Generator
 
+When linking with yacc, compile `lex.yy.c` with `-DYY_NO_DEFAULT_MAIN`
+and `-DYY_NO_DEFAULT_YYWRAP` to use library or application hooks.
+See [the c17 example](../../cc/README.md#linking-generated-scanners-and-parsers).
+
 ## Pipeline
 
 ```

@@ -14,7 +14,7 @@ not specify execution order.
 
 - Preserve current defaults, including which extensions compile
   silently. Keep `-std=`
-  behavior unchanged. Add `--strict` for [POSIX.1-2024](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/c17.html)
+  behavior unchanged. Use `--strict` for [POSIX.1-2024](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/c17.html)
   and hosted ISO/IEC 9899:2018. Verify and document how the conforming
   environment invokes the utility. Limit conformance claims to the
   tested invocation. Share implementation and select policy explicitly.
@@ -53,27 +53,32 @@ These fixes can proceed independently of broad source reorganization.
 - [x] **B1 — Dynamic rounding (F1).** Protect whole functions containing
   FENV_ACCESS ON, including through preprocessing and inlining. Test
   mode changes, scope restoration, unused results and exception flags.
-- [ ] **B1 — Annex F.** Check each advertised guarantee on both targets,
-  including builtin replacement, speculation and exceptional operands.
-  Repeat the F1 tests under `--strict` when available.
-- [ ] **B2 — Translation and namespace (F2).** Use the same phase policy
+- [x] **B1 — Annex F claim.** Withhold the optional macro on every
+  target. Exercise builtin replacement, speculation and exceptional
+  operands. See [F1](audit.md) before reconsidering the claim.
+- [x] Repeat the F1 tests under `--strict`, including split preprocessing.
+- [x] **B2 — Translation and namespace (F2).** Use the same phase policy
   for primary files and includes. Test all nine trigraphs, splicing,
   literals and `-E` followed by `.i`. Audit the entire macro dump per
   target, bare builtins and contextual GNU keywords with legal identifier
   uses. In `--strict` enable trigraphs and protect ordinary identifiers.
   Keep compatibility defaults intact. Test each mode independently.
-- [ ] **B3 — Diagnostics (F3).** Audit accepted extensions against syntax
-  and constraints. Diagnose at the rule that knows the violation. Under
+- [x] **B3 — Diagnostics (F3).** Check the [tested extensions](tests/driver/conformance.rs)
+  against syntax and constraints. Diagnose at the rule that knows the violation. Under
   `--strict` warn and continue where safe, with `-pedantic-errors` to
   reject. Keep existing default diagnostics. Test stderr, location, exit
   status and valid neighboring constructs, including system headers.
-- [ ] **B4 — Host library contract (F4).** Run generated lex and yacc
+- [x] **B4 — Host library contract (F4).** Run generated lex and yacc
   programs with and without application-supplied hooks, including default
   `main`. Supply missing runtime services through the smallest appropriate
   packaging or driver solution. Preserve user `-L` precedence and avoid
   duplicate definitions. Exercise actual interfaces for all seven standard
   library names and test a missing ordinary library. Verify installed use
   outside the build tree.
+- [x] **B5 — Strict regression coverage.** Exercise mixed operands,
+  hosted startup, termination, header inclusion, runtime services,
+  translation limits, constant expressions and constraint boundaries.
+  See the [index](conformance.md) for target scope and remaining checks.
 - [ ] **B5 — Close the inventory gaps.** Resolve mandatory gaps with focused
   tests. For optional facilities implement the advertised semantics or
   narrow the claim and test the fallback. Document target choices and

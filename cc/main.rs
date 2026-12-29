@@ -737,13 +737,16 @@ fn process_file(
     // here; phase 4 is narrowed to GCC's allowlist inside the preprocessor.
     let dot_i = args.lang_of(path) == Lang::Preprocessed;
 
-    // Create shared string table for identifier interning
-    let mut strings = StringTable::new();
+    let mut strings = StringTable::for_c(args.strict);
+    let config = PreprocessConfig {
+        preprocessed: dot_i,
+        ..preprocess_config(args, target)
+    };
 
     let (tokens, _) = pipeline::source_tokens(
         &buffer,
         display_path,
-        args.trigraphs,
+        config.trigraphs,
         dot_i,
         args.comments(),
         &mut strings,
@@ -782,16 +785,8 @@ fn process_file(
     let prefix_maps = args.prefix_maps();
 
     // Preprocess (may add new identifiers from included files)
-    let (preprocessed, outcome) = preprocess_collecting(
-        tokens,
-        target,
-        &mut strings,
-        path,
-        &PreprocessConfig {
-            preprocessed: dot_i,
-            ..preprocess_config(args, target)
-        },
-    );
+    let (preprocessed, outcome) =
+        preprocess_collecting(tokens, target, &mut strings, path, &config);
 
     // The dependency rule is a property of preprocessing, so it is written
     // here whichever form asked for it -- before `-E` decides what to print,
@@ -1058,6 +1053,7 @@ fn link_objects(
     // resolved against the paths that precede its `-l` and no others
     // (POSIX c17, OPTIONS, -l).
     let mut lib_paths_so_far: Vec<String> = Vec::new();
+    let mut archives = Vec::new();
     for item in link_line {
         match item {
             LinkItem::Object(p) => {
@@ -1068,12 +1064,16 @@ fn link_objects(
                 link_cmd.arg(format!("-L{}", d));
             }
             LinkItem::Library(l) => {
-                // One of the seven POSIX standard libraries that this host
-                // does not ship is satisfied by libc, which the host driver
-                // links anyway -- so the name is dropped rather than passed on
-                // to fail. Every other name goes through untouched.
                 if linkargs::drop_standard_library(l, &lib_paths_so_far) {
-                    if args.verbose {
+                    if let Some(bytes) = linkargs::generator_archive(l) {
+                        let mut archive = plib::tmp::Builder::new()
+                            .prefix("c17-")
+                            .suffix(".a")
+                            .tempfile()?;
+                        archive.write_all(bytes)?;
+                        link_cmd.arg(archive.path());
+                        archives.push(archive);
+                    } else if args.verbose {
                         eprintln!(
                             "c17: {}: -l {}",
                             gettext("standard library provided by the C library"),

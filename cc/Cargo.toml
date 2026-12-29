@@ -17,6 +17,9 @@ object = { version = "0", default-features = false, features = ["read", "std"] }
 plib = { path = "../plib" }
 # cflow shells out to lex/yacc for .l/.y operands and needs a scratch directory.
 
+[build-dependencies]
+cc = "1"
+
 [dev-dependencies]
 
 [lints]

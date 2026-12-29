@@ -13,8 +13,8 @@ pragma can vanish before folding. A library name can vanish before linking.
 Fix those contracts before buying more optimization machinery.
 
 The [finish plan](TODO.md) records subsequent decisions. F2 and F3
-describe gaps to close in the planned `--strict` invocation. The default
-will retain these compatibility choices. See F1 and F6 for follow-up results.
+describe gaps in the original invocation. The default retains these
+compatibility choices. See F1 and F6 for follow-up results.
 
 ## Findings at a glance
 
@@ -79,7 +79,14 @@ includes block memory lengths folded before the function is complete.
 At `-O0` the parser also replaced `sqrt(2.0)` and
 `fma(1.0, 1.0, 0x1p-80)` with nearest-rounded literals. Lowering now
 decides whether to fold after the whole function has been parsed.
-The wider Annex F review remains in B1.
+The compiler now withholds `__STDC_IEC_559__` on every target.
+The F1 follow-up covers directed rounding, observable flags, signaling
+comparisons, guarded evaluation, negative roots, signed zero and
+`nearbyint` versus `rint`. See `tests/simd_fp/{rounding_math,
+fp_compare_traps,fp_untaken_arms}.rs`. Reinstatement requires evidence
+for the entire compiler and target library together, including decimal
+conversions, contraction, subnormals, exception handling at each
+precision and special cases across the math library.
 
 ### F2. Valid source changes meaning before parsing
 
@@ -89,6 +96,11 @@ For each snippet use `c17 -fsyntax-only -` on stdin, with a final newline.
 |---|---|---|
 | `??=define N 1` followed by `int n=N;` on the next line | Rejected. `--trigraphs` succeeds. | 5.1.1.2 and 5.2.1.1. `pipeline::source_tokens` and the include path gate phase 1. Preserve the `.i` bypass. |
 | `int linux, unix;` | Rejected on Linux. `-dM -E -` shows both defined as 1. | 6.10.8 and 7.1.3. `os/linux.rs` and `os/mod.rs` introduce ordinary names. `tests/lex_pp/std_dialect.rs` currently protects this behavior. |
+
+**Follow-up.** `--strict` now passes both F2 reproducers. One configuration
+selects phase 1 for source and includes. The driver tests direct and split
+translation, the macro dump on all three release targets and ordinary names
+created by token pasting.
 
 ### F3. Extensions mask required diagnostics
 
@@ -100,6 +112,10 @@ Each of `int a[0];`, `int f(void){return sizeof(void);}` and
 a syntax or constraint violation requires a diagnostic. A warning can
 satisfy that obligation. A test demanding failure for every extension
 would encode a stronger policy. Test one violation per translation unit.
+
+**Follow-up.** The strict driver test checks the three F3 cases and
+nineteen related extensions separately, including compilation through
+assembly, diagnostic locations, promoted errors and system headers.
 
 ### F4. Successful library lookup can leave required symbols unresolved
 
@@ -124,8 +140,11 @@ linked on this host. The gap depends on the installed environment.
 
 **Conformance follow-up.** The [inventory](conformance.md) maps F2–F4
 to acceptance tests and outstanding requirements. Linux now has separate
-runtime probes for five library names. Generated lex and yacc programs
-still need the B4 work.
+runtime probes for five library names. The [generator check](scripts/c17_generators.sh)
+passes the original F4 case and combines the workspace generators with
+an installed compiler. The driver supplies missing generator libraries
+from embedded archives. The integration test forces both fallbacks,
+reverses library order and checks a user-supplied `liby.a`.
 
 ### F5. The regression comparison can silently lose cases
 

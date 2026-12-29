@@ -170,18 +170,23 @@ int main(void) {
 }
 
 fn check_fenv(name: &str, src: &str, flags: &[&str]) {
-    for opt in ["-O0", "-O1", "-O2"] {
-        let mut opts = flags.to_vec();
-        opts.push(opt);
-        let mut native: Vec<String> = opts.iter().map(|s| s.to_string()).collect();
-        native.push("-lm".into());
-        assert_eq!(
-            crate::common::compile_and_run_c17_only(name, src, &native),
-            0,
-            "{name} at {opt}"
-        );
-        if let Some(code) = compile_and_run_aarch64_with(name, src, &opts, &["-lm"]) {
-            assert_eq!(code, 0, "{name} on aarch64 at {opt}");
+    for strict in [false, true] {
+        for opt in ["-O0", "-O1", "-O2"] {
+            let mut opts = flags.to_vec();
+            if strict {
+                opts.push("--strict");
+            }
+            opts.push(opt);
+            let mut native: Vec<String> = opts.iter().map(|s| s.to_string()).collect();
+            native.push("-lm".into());
+            assert_eq!(
+                crate::common::compile_and_run_c17_only(name, src, &native),
+                0,
+                "{name} at {opt}"
+            );
+            if let Some(code) = compile_and_run_aarch64_with(name, src, &opts, &["-lm"]) {
+                assert_eq!(code, 0, "{name} on aarch64 at {opt}");
+            }
         }
     }
 }
@@ -298,4 +303,37 @@ int main(void) {
         &later.replace("#pragma STDC FENV_ACCESS ON", ""),
         &["-frounding-math"],
     );
+}
+
+#[test]
+fn fenv_exceptional_library_operands() {
+    let src = r#"
+#include <fenv.h>
+#include <math.h>
+#pragma STDC FENV_ACCESS ON
+int main(void) {
+    volatile double n = -1.0, x = 1.5, v;
+    int r = 0;
+    feclearexcept(FE_ALL_EXCEPT);
+    v = nearbyint(x);
+    if (v != 2 || fetestexcept(FE_INEXACT)) r |= 1;
+    feclearexcept(FE_ALL_EXCEPT);
+    v = rint(x);
+    if (v != 2 || !fetestexcept(FE_INEXACT)) r |= 2;
+    feclearexcept(FE_ALL_EXCEPT);
+    v = sqrt(n);
+    if (!isnan(v) || !fetestexcept(FE_INVALID)) r |= 4;
+    feclearexcept(FE_ALL_EXCEPT);
+    v = n < 0 ? 1.0 : sqrt(n);
+    if (v != 1 || fetestexcept(FE_INVALID)) r |= 8;
+    feclearexcept(FE_ALL_EXCEPT);
+    v = (double)(int)x;
+    if (v != 1 || !fetestexcept(FE_INEXACT)) r |= 16;
+    feclearexcept(FE_ALL_EXCEPT);
+    v = x / (-0.0);
+    if (!isinf(v) || !signbit(v) || !fetestexcept(FE_DIVBYZERO)) r |= 32;
+    return r;
+}
+"#;
+    check_fenv("exceptional_libm", src, &[]);
 }

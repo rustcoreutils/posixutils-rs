@@ -134,6 +134,7 @@ impl Parser<'_> {
                     self.advance();
                     // GNU computed goto: `goto *expr;`
                     if self.is_special(b'*') {
+                        self.strict_extension(pos, "ISO C forbids computed goto");
                         self.advance();
                         let target = self.parse_expression()?;
                         self.expect_special(b';')?;
@@ -382,7 +383,9 @@ impl Parser<'_> {
     fn parse_case_label(&mut self) -> ParseResult<Label> {
         self.advance(); // consume 'case'
         let expr = self.parse_conditional_expr()?;
+        self.check_integer_constant(&expr);
         let high = if self.is_special_token(SpecialToken::Ellipsis) {
+            self.strict_extension(self.current_pos(), "ISO C forbids case ranges");
             self.advance();
             Some(self.parse_conditional_expr()?)
         } else {
@@ -575,6 +578,7 @@ impl Parser<'_> {
     /// This is a GNU extension that allows a compound statement to be used as an expression.
     /// The value is the result of the last expression in the block.
     pub(crate) fn parse_stmt_expr(&mut self, paren_pos: Position) -> ParseResult<Expr> {
+        self.strict_extension(paren_pos, "ISO C forbids statement expressions");
         self.expect_special(b'{')?;
 
         if self.enclosing_function.name.is_none() {

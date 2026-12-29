@@ -320,6 +320,7 @@ pub(super) fn legalize(inst: Aarch64Inst, out: &mut Vec<Aarch64Inst>) -> Result<
         | Aarch64Inst::Mvn { .. }
         | Aarch64Inst::Lsl { .. }
         | Aarch64Inst::Lsr { .. }
+        | Aarch64Inst::Ror { .. }
         | Aarch64Inst::Asr { .. }
         | Aarch64Inst::Rev { .. }
         | Aarch64Inst::Rev16 { .. }

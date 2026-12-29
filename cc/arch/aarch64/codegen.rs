@@ -795,6 +795,7 @@ impl Aarch64CodeGen {
             | Opcode::Or
             | Opcode::Xor
             | Opcode::Shl
+            | Opcode::Ror
             | Opcode::Lsr
             | Opcode::Asr => {
                 self.emit_binop(insn, types);

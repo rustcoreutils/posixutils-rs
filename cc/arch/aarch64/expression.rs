@@ -116,6 +116,12 @@ impl Aarch64CodeGen {
                 amount: src2_operand,
                 dst: work_reg,
             }),
+            Opcode::Ror => self.push_lir(Aarch64Inst::Ror {
+                size: op_size,
+                src: src1_reg,
+                amount: src2_operand,
+                dst: work_reg,
+            }),
             Opcode::Asr => self.push_lir(Aarch64Inst::Asr {
                 size: op_size,
                 src: src1_reg,
@@ -817,7 +823,7 @@ fn immediate_fits(op: Opcode, value: i128, size: Bits) -> bool {
         Opcode::Add | Opcode::Sub | Opcode::And | Opcode::Or | Opcode::Xor => {
             i64::try_from(value).is_ok() || u64::try_from(value).is_ok()
         }
-        Opcode::Shl | Opcode::Lsr | Opcode::Asr => {
+        Opcode::Shl | Opcode::Ror | Opcode::Lsr | Opcode::Asr => {
             let width = if size > Bits::new(32) { 64 } else { 32 } as i128;
             (0..width).contains(&value)
         }

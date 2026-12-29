@@ -589,6 +589,12 @@ pub enum Aarch64Inst {
         amount: GpOperand,
         dst: Reg,
     },
+    Ror {
+        size: OperandSize,
+        src: Reg,
+        amount: GpOperand,
+        dst: Reg,
+    },
 
     /// ASR - Arithmetic shift right
     Asr {
@@ -1224,6 +1230,7 @@ impl Aarch64Inst {
             | Aarch64Inst::Mvn { .. }
             | Aarch64Inst::Lsl { .. }
             | Aarch64Inst::Lsr { .. }
+            | Aarch64Inst::Ror { .. }
             | Aarch64Inst::Asr { .. }
             | Aarch64Inst::Rev { .. }
             | Aarch64Inst::Rev16 { .. }
@@ -1350,6 +1357,7 @@ impl Aarch64Inst {
             | Aarch64Inst::Mvn { .. }
             | Aarch64Inst::Lsl { .. }
             | Aarch64Inst::Lsr { .. }
+            | Aarch64Inst::Ror { .. }
             | Aarch64Inst::Asr { .. }
             | Aarch64Inst::Rev { .. }
             | Aarch64Inst::Rev16 { .. }
@@ -1710,6 +1718,12 @@ impl EmitAsm for Aarch64Inst {
                 amount,
                 dst,
             } => Self::emit_shift("lsr", size, src, amount, dst, out),
+            Aarch64Inst::Ror {
+                size,
+                src,
+                amount,
+                dst,
+            } => Self::emit_shift("ror", size, src, amount, dst, out),
             Aarch64Inst::Asr {
                 size,
                 src,

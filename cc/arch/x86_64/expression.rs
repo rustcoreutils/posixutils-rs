@@ -45,7 +45,10 @@ impl X86_64CodeGen {
             _ => Reg::R10,
         };
 
-        if matches!(insn.op, Opcode::Shl | Opcode::Lsr | Opcode::Asr) {
+        if matches!(
+            insn.op,
+            Opcode::Shl | Opcode::Ror | Opcode::Lsr | Opcode::Asr
+        ) {
             let src2_loc = self.get_location(src2);
             match src2_loc {
                 Loc::Imm(v) => {
@@ -60,6 +63,11 @@ impl X86_64CodeGen {
                             dst: work_reg,
                         }),
                         Opcode::Lsr => self.push_lir(X86Inst::Shr {
+                            size: op_size,
+                            count: shift_count,
+                            dst: work_reg,
+                        }),
+                        Opcode::Ror => self.push_lir(X86Inst::Ror {
                             size: op_size,
                             count: shift_count,
                             dst: work_reg,
@@ -92,6 +100,11 @@ impl X86_64CodeGen {
                             dst: shift_reg,
                         }),
                         Opcode::Lsr => self.push_lir(X86Inst::Shr {
+                            size: op_size,
+                            count: shift_count,
+                            dst: shift_reg,
+                        }),
+                        Opcode::Ror => self.push_lir(X86Inst::Ror {
                             size: op_size,
                             count: shift_count,
                             dst: shift_reg,

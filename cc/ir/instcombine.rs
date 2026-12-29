@@ -149,6 +149,35 @@ enum Simplification {
     },
 }
 
+// Complementary logical shifts of one value cover disjoint bit ranges.
+fn rotate(i: &Instruction, c: &ConstMap, f: &RunFacts) -> Option<Simplification> {
+    let bits = i128::from(i.size.get());
+    if !matches!(bits, 32 | 64) || !matches!(i.op, Opcode::Or | Opcode::Xor) {
+        return None;
+    }
+    let mut l = *f.defs.get(&i.src[0])?;
+    let mut r = *f.defs.get(&i.src[1])?;
+    if l.op == Opcode::Lsr {
+        std::mem::swap(&mut l, &mut r);
+    }
+    if l.op != Opcode::Shl
+        || r.op != Opcode::Lsr
+        || l.size != i.size
+        || r.size != i.size
+        || l.src[0] != r.src[0]
+    {
+        return None;
+    }
+    let n = c.get(r.src[1])?;
+    ((1..bits).contains(&n) && c.get(l.src[1])? == bits - n).then_some(
+        Simplification::ReplaceBinopConst {
+            op: Opcode::Ror,
+            lhs: l.src[0],
+            rhs_const: n,
+        },
+    )
+}
+
 // Main Entry Point
 
 /// Run the InstCombine pass on a function.
@@ -251,9 +280,9 @@ fn try_simplify(insn: &Instruction, consts: &ConstMap, facts: &RunFacts) -> Opti
         Opcode::Shl | Opcode::Lsr | Opcode::Asr => simplify_shift(insn, consts),
 
         // Bitwise (all handled by unified simplify_bitwise)
-        Opcode::And | Opcode::Or | Opcode::Xor => {
-            simplify_bitwise(insn, consts, facts).or_else(|| decided(insn, consts, facts))
-        }
+        Opcode::And | Opcode::Or | Opcode::Xor => simplify_bitwise(insn, consts, facts)
+            .or_else(|| rotate(insn, consts, facts))
+            .or_else(|| decided(insn, consts, facts)),
 
         // Comparisons (all handled by unified simplify_comparison)
         op if op.is_int_comparison() => {

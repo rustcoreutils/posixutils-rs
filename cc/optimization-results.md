@@ -144,3 +144,4 @@ Recheck changed assembly and all runtime assertions on each iteration.
 | recognize guarded copies through restricted destinations | 30 | 132 | 137 | copyloop uses a zero-trip guard and memcpy. Both bulk idioms respect disabled builtins. |
 | retain available loads across stores to disjoint fields | 29 | 135 | 140 | fields reads the first member once across a write to the second. |
 | place the likely arm of direct builtin expect conditions first | 16 | 137 | 142 | layout falls through to right. The frame in cold remains. |
+| combine integer loads with memory adds or paired loads | 111 | 139 | 144 | pairload uses a memory add on x86 and ldp on Arm. Folded memory operands in typed and disjoint still read twice. |

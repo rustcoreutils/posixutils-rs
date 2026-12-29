@@ -355,6 +355,56 @@ impl Aarch64CodeGen {
         }
     }
 
+    fn load_operand(
+        &self,
+        insns: &[Instruction],
+        single: &HashSet<PseudoId>,
+        types: &TypeTable,
+    ) -> Option<Aarch64Inst> {
+        let [a, b, ..] = insns else { return None };
+        if a.op != Opcode::Load
+            || !matches!(a.size.get(), 32 | 64)
+            || a.is_volatile_access()
+            || a.offset != 0
+            || !types.is_integer(a.typ?)
+        {
+            return None;
+        }
+        let size = OperandSize::from_bits(a.size);
+        let Loc::Reg(base) = self.get_location(a.src[0]) else {
+            return None;
+        };
+        // Pair adjacent scalar reads separated only by address formation.
+        let c = insns.get(2)?;
+        if b.op != Opcode::Add
+            || b.size.get() != 64
+            || b.src[0] != a.src[0]
+            || !single.contains(&b.target?)
+            || c.op != Opcode::Load
+            || c.src[0] != b.target?
+            || c.size != a.size
+            || c.offset != 0
+            || c.is_volatile_access()
+            || !types.is_integer(c.typ?)
+        {
+            return None;
+        }
+        if !matches!(self.get_location(b.src[1]),Loc::Imm(v) if v==i128::from(a.size.bytes_exact()))
+        {
+            return None;
+        }
+        let (Loc::Reg(dst1), Loc::Reg(dst2)) =
+            (self.get_location(a.target?), self.get_location(c.target?))
+        else {
+            return None;
+        };
+        (dst1 != dst2).then_some(Aarch64Inst::Ldp {
+            size,
+            addr: MemAddr::Base(base),
+            dst1,
+            dst2,
+        })
+    }
     pub(super) fn emit_block(
         &mut self,
         block: &crate::ir::BasicBlock,
@@ -377,6 +427,15 @@ impl Aarch64CodeGen {
         let mut i = 0;
         while i < insns.len() {
             let insn = &insns[i];
+            if self.base.optimizing && insn.op == Opcode::Load {
+                if let Some(inst) = self.load_operand(&insns[i..], single_use, types) {
+                    self.emit_loc(insn);
+                    self.push_lir(inst);
+                    self.insn_pos += 3;
+                    i += 3;
+                    continue;
+                }
+            }
             if self.base.optimizing && insn.op == Opcode::Shl {
                 if let Some(ids) =
                     crate::arch::codegen::indexed_load(&insns[i..], single_use, types)

@@ -613,6 +613,49 @@ impl X86_64CodeGen {
         }
     }
 
+    fn load_operand(
+        &self,
+        insns: &[Instruction],
+        single: &HashSet<PseudoId>,
+        types: &TypeTable,
+    ) -> Option<X86Inst> {
+        let [a, b, ..] = insns else { return None };
+        if a.op != Opcode::Load
+            || !matches!(a.size.get(), 32 | 64)
+            || a.is_volatile_access()
+            || a.offset != 0
+            || !types.is_integer(a.typ?)
+        {
+            return None;
+        }
+        let size = OperandSize::from_bits(a.size);
+        let Loc::Reg(base) = self.get_location(a.src[0]) else {
+            return None;
+        };
+        // Read memory in the consuming instruction when no copy is needed.
+        let tmp = a.target?;
+        if b.op != Opcode::Add || b.size != a.size || !single.contains(&tmp) {
+            return None;
+        }
+        let other = if b.src[0] == tmp {
+            b.src[1]
+        } else if b.src[1] == tmp {
+            b.src[0]
+        } else {
+            return None;
+        };
+        let Loc::Reg(dst) = self.get_location(other) else {
+            return None;
+        };
+        if !matches!(self.get_location(b.target?),Loc::Reg(r) if r==dst) {
+            return None;
+        }
+        Some(X86Inst::Add {
+            size,
+            src: GpOperand::Mem(MemAddr::BaseOffset { base, offset: 0 }),
+            dst,
+        })
+    }
     pub(super) fn emit_block(
         &mut self,
         block: &crate::ir::BasicBlock,
@@ -634,6 +677,15 @@ impl X86_64CodeGen {
         let mut i = 0;
         while i < insns.len() {
             let insn = &insns[i];
+            if self.base.optimizing && insn.op == Opcode::Load {
+                if let Some(inst) = self.load_operand(&insns[i..], single_use, types) {
+                    self.emit_loc(insn);
+                    self.push_lir(inst);
+                    self.insn_pos += 2;
+                    i += 2;
+                    continue;
+                }
+            }
             if self.base.optimizing && insn.op == Opcode::Shl {
                 if let Some(ids) =
                     crate::arch::codegen::indexed_load(&insns[i..], single_use, types)

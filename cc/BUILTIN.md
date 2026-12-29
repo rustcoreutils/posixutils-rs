@@ -547,6 +547,7 @@ implicit declaration of one of these names takes the row's return type.
 
 | Builtin | Notes |
 |---------|-------|
+| `__builtin_ia32_pause()` | x86-64 spin-loop hint with a compiler memory barrier |
 | `__builtin_ia32_rdtsc()`, `__builtin_ia32_rdtscp(unsigned *)` | x86-64 only: `rdtsc`/`rdtscp` as an asm statement's outputs (`ExprKind::MachineBuiltin`); `<x86intrin.h>`'s `__rdtsc` and `__rdtscp` are these |
 | `__builtin_ia32_cvtpd2ps(v2df)` | x86-64 only: both lanes rounded to `float` in the current direction, the upper two 0; `_mm_cvtpd_ps` is this |
 | `__builtin_thread_pointer()` | `%fs:0` on x86-64 (`%gs:0` on Darwin), `tpidr_el0` on aarch64 |

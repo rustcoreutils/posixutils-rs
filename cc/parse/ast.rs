@@ -622,6 +622,8 @@ impl BinaryOp {
 /// The instruction a [`ExprKind::MachineBuiltin`] is, as gcc 13 emits it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MachineOp {
+    /// x86 spin-loop hint with a compiler memory barrier.
+    Pause,
     /// `__builtin_ia32_rdtsc()`: `rdtsc`, the time-stamp counter as an
     /// `unsigned long long`.
     Rdtsc,

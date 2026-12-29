@@ -3735,6 +3735,16 @@ impl<'a> super::linearize::Linearizer<'a> {
         typ: TypeId,
     ) -> PseudoId {
         match op {
+            MachineOp::Pause => {
+                self.emit(Instruction::asm(AsmData {
+                    template: "pause".into(),
+                    outputs: vec![],
+                    inputs: vec![],
+                    clobbers: vec!["memory".into()],
+                    goto_labels: vec![],
+                }));
+                self.emit_const(0, self.types.int_id)
+            }
             MachineOp::Rdtsc | MachineOp::Rdtscp => {
                 let (uint, ulonglong) = (self.types.uint_id, self.types.ulonglong_id);
                 let aux = args.first().map(|p| self.linearize_expr(p));

@@ -20,7 +20,7 @@ use crate::token::lexer::Position;
 use crate::types::{Type, TypeId};
 
 impl Parser<'_> {
-    /// `__builtin_ia32_rdtsc`, `__builtin_ia32_rdtscp`,
+    /// `__builtin_ia32_pause`, `__builtin_ia32_rdtsc`, `__builtin_ia32_rdtscp`,
     /// `__builtin_ia32_cvtpd2ps`, `__builtin_thread_pointer` and aarch64's
     /// `__builtin_aarch64_{get,set}_{fpcr,fpsr}{,64}`.
     pub(super) fn parse_machine_builtin(
@@ -29,6 +29,7 @@ impl Parser<'_> {
         pos: Position,
     ) -> Option<ParseResult<Expr>> {
         let op = match name_id {
+            kw::BUILTIN_IA32_PAUSE => MachineOp::Pause,
             kw::BUILTIN_IA32_RDTSC => MachineOp::Rdtsc,
             kw::BUILTIN_IA32_RDTSCP => MachineOp::Rdtscp,
             kw::BUILTIN_IA32_CVTPD2PS => MachineOp::Cvtpd2ps,
@@ -60,6 +61,7 @@ impl Parser<'_> {
     fn machine_prototype(&mut self, op: MachineOp) -> (TypeId, Vec<TypeId>) {
         let t = &mut *self.types;
         match op {
+            MachineOp::Pause => (t.void_id, vec![]),
             MachineOp::Rdtsc => (t.ulonglong_id, vec![]),
             MachineOp::Rdtscp => {
                 let uint_ptr = t.intern(Type::pointer(t.uint_id));

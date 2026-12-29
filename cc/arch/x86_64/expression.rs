@@ -216,6 +216,21 @@ impl X86_64CodeGen {
             Loc::Reg(r) => *r,
             _ => Reg::R10, // Use scratch register R10
         };
+        if self.base.optimizing {
+            if let (Loc::Reg(src), Loc::Imm(k @ (3 | 5 | 9)))
+            | (Loc::Imm(k @ (3 | 5 | 9)), Loc::Reg(src)) =
+                (self.get_location(src1), self.get_location(src2))
+            {
+                self.push_lir(X86Inst::ScaleAdd {
+                    size: op_size,
+                    src,
+                    shift: (k - 1).trailing_zeros() as u8,
+                    dst: dst_reg,
+                });
+                self.emit_move_to_loc(dst_reg, &dst_loc, size);
+                return;
+            }
+        }
         self.emit_move(src1, dst_reg, size);
         let src2_loc = self.get_location(src2);
 

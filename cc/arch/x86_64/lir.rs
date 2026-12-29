@@ -623,6 +623,13 @@ impl PackedOp {
 /// x86-64 Low-level IR instruction
 #[derive(Debug, Clone, PartialEq)]
 pub enum X86Inst {
+    /// x + (x << shift), with no intermediate register.
+    ScaleAdd {
+        size: OperandSize,
+        src: Reg,
+        shift: u8,
+        dst: Reg,
+    },
     // ========================================================================
     // Data Movement
     // ========================================================================
@@ -1303,6 +1310,10 @@ impl X86Inst {
                 src.visit_regs(RegAccess::Read, &mut f);
                 f(X86Reg::Gp(*dst), RegAccess::Write);
             }
+            X86Inst::ScaleAdd { src, dst, .. } => {
+                f(X86Reg::Gp(*src), RegAccess::Read);
+                f(X86Reg::Gp(*dst), RegAccess::Write);
+            }
             X86Inst::Lea { addr, dst } => {
                 addr.visit_regs(&mut f);
                 f(X86Reg::Gp(*dst), RegAccess::Write);
@@ -1560,6 +1571,21 @@ impl EmitAsm for X86Inst {
                 src,
                 dst,
             } => Self::emit_movsx(src_size, dst_size, src, dst, target, out),
+            X86Inst::ScaleAdd {
+                size,
+                src,
+                shift,
+                dst,
+            } => {
+                let _ = writeln!(
+                    out,
+                    "    lea{} ({1},{1},{2}), {3}",
+                    size.x86_suffix(),
+                    src.name64(),
+                    1u8 << shift,
+                    dst.name_for_size(size.bits())
+                );
+            }
             X86Inst::Lea { addr, dst } => {
                 let _ = writeln!(out, "    leaq {}, {}", addr.format(target), dst.name64());
             }

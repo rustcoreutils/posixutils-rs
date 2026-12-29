@@ -191,6 +191,21 @@ impl Aarch64CodeGen {
             _ => Reg::X16,
         };
 
+        if self.base.optimizing {
+            if let (Loc::Reg(src), Loc::Imm(k @ (3 | 5 | 9)))
+            | (Loc::Imm(k @ (3 | 5 | 9)), Loc::Reg(src)) =
+                (self.get_location(src1), self.get_location(src2))
+            {
+                self.push_lir(Aarch64Inst::ScaleAdd {
+                    size: op_size,
+                    src,
+                    shift: (k - 1).trailing_zeros() as u8,
+                    dst: dst_reg,
+                });
+                self.emit_move_to_loc(dst_reg, &dst_loc, size);
+                return;
+            }
+        }
         let src1_reg = match self.get_location(src1) {
             Loc::Reg(r) => r,
             _ => {

@@ -286,6 +286,13 @@ impl Hint {
 /// AArch64 Low-level IR instruction
 #[derive(Debug, Clone)]
 pub enum Aarch64Inst {
+    /// x + (x << shift), with no intermediate register.
+    ScaleAdd {
+        size: OperandSize,
+        src: Reg,
+        shift: u8,
+        dst: Reg,
+    },
     // ========================================================================
     // Data Movement
     // ========================================================================
@@ -1189,6 +1196,7 @@ impl Aarch64Inst {
             | Aarch64Inst::LdrTlvpPageOff { .. }
             | Aarch64Inst::Add { .. }
             | Aarch64Inst::Sub { .. }
+            | Aarch64Inst::ScaleAdd { .. }
             | Aarch64Inst::Mul { .. }
             | Aarch64Inst::Sdiv { .. }
             | Aarch64Inst::Udiv { .. }
@@ -1312,6 +1320,7 @@ impl Aarch64Inst {
             | Aarch64Inst::LdrTlvpPageOff { .. }
             | Aarch64Inst::Add { .. }
             | Aarch64Inst::Sub { .. }
+            | Aarch64Inst::ScaleAdd { .. }
             | Aarch64Inst::Mul { .. }
             | Aarch64Inst::Sdiv { .. }
             | Aarch64Inst::Udiv { .. }
@@ -1579,6 +1588,20 @@ impl EmitAsm for Aarch64Inst {
                 src2,
                 dst,
             } => Self::emit_alu3("sub", size, src1, src2, dst, out),
+            Aarch64Inst::ScaleAdd {
+                size,
+                src,
+                shift,
+                dst,
+            } => {
+                let bits = size.bits().max(32);
+                let _ = writeln!(
+                    out,
+                    "    add {0}, {1}, {1}, lsl #{shift}",
+                    dst.name_for_size(bits),
+                    src.name_for_size(bits)
+                );
+            }
             Aarch64Inst::Mul {
                 size,
                 src1,

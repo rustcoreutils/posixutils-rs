@@ -198,6 +198,7 @@ fn memory_operands(inst: &mut X86Inst) -> Vec<&mut MemAddr> {
         | X86Inst::Shrd { .. }
         | X86Inst::Ror { .. }
         | X86Inst::SetCC { .. }
+        | X86Inst::ScaleAdd { .. }
         | X86Inst::Jmp { .. }
         | X86Inst::JmpIndirect { .. }
         | X86Inst::Jcc { .. }

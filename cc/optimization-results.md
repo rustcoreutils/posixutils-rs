@@ -120,3 +120,4 @@ Recheck changed assembly and all runtime assertions on each iteration.
 | Change | LOC | X / 214 | A / 217 | Evidence |
 |---|---:|---:|---:|---|
 | fold jumps to the next block in typed LIR | 18 | 74 | 75 | fallthrough now has one conditional and one internal jump on each target. No directive crossed. |
+| select scaled adds for small constant products | 81 | 77 | 78 | scale uses lea on x86 and a shifted add on Arm. |

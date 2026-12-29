@@ -93,3 +93,23 @@ at its owner. For external comparisons see [torture](scripts/c17_torture.sh),
 [fuzzing](scripts/c17_fuzz.sh) and [frames](scripts/c17_frames.sh).
 Record the external revision, target, options and skips with results.
 Follow [CONTRIBUTING](../CONTRIBUTING.md) for formatting and linting.
+
+### GCC torture baselines
+
+Use the clean GCC checkout pinned in [the harness](scripts/c17_torture.sh).
+Run both targets from Linux x86-64 with the release binary built above.
+
+```sh
+bash cc/scripts/c17_torture.sh -j 16
+bash cc/scripts/c17_torture.sh -j 16 -t aarch64
+```
+
+The harness uses the C locale. Every previously passing configuration
+must still pass, including cases that disappear or become skips. Exit 1
+reports a regression. Exit 2 reports a harness or input error. Use
+`KEEP=1` to retain the results and sorted pass list.
+
+Use `-s compile`, `-O -O2` or `-f 931004` to narrow a run. A name filter
+can select cases outside the baseline. For another revision or a private
+fixture, set `TORTURE_SUITE` and a separate `BASELINE` path. Use `-b`
+only to deliberately replace a baseline. Review changes to the pass list.

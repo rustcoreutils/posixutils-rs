@@ -2555,3 +2555,52 @@ int main(void) {
     assert!(r.success, "{}", r.stderr);
     assert_eq!(run_exe(&exe), 0);
 }
+
+/// Exercise the external suite's comparison without needing a GCC checkout.
+#[cfg(target_os = "linux")]
+#[test]
+fn torture_baseline_requires_every_selected_pass() {
+    let w = WorkDir::new("torture");
+    for dir in ["compile", "execute/ieee", "execute/builtins"] {
+        std::fs::create_dir_all(w.join(dir)).unwrap();
+    }
+    w.write("compile/a.c", "int a;\n");
+    w.write("compile/b.c", "int b;\n");
+    let run = |args: &[&str], status| {
+        let result = Command::new("bash")
+            .arg(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/scripts/c17_torture.sh"
+            ))
+            .args(["-t", "host", "-j", "2"])
+            .args(args)
+            .env("C17", env!("CARGO_BIN_EXE_c17"))
+            .env("TORTURE_SUITE", w.path())
+            .env("BASELINE", w.join("baseline"))
+            .env("WORK", w.join("work"))
+            .env(
+                "PATH",
+                format!("{}:{}", w.path().display(), std::env::var("PATH").unwrap()),
+            )
+            .output()
+            .unwrap();
+        assert_eq!(result.status.code(), Some(status), "{args:?}: {result:?}");
+        String::from_utf8(result.stdout).unwrap()
+    };
+    run(&[], 2);
+    w.write("baseline", "");
+    run(&[], 2);
+    w.write("baseline", "compile/b@-O2\ncompile/a@-O0\n");
+    run(&[], 0);
+    w.write("compile/b.c", "invalid C!\n");
+    assert!(run(&[], 1).contains("  - compile/b@-O2"));
+    run(&["-f", "a[.]c$"], 0);
+    run(&["-O", "-O0"], 0);
+    w.write("compile/b.c", "/* { dg-skip-if \"skip\" { *-*-* } } */\n");
+    run(&[], 1);
+    std::fs::remove_file(w.join("compile/b.c")).unwrap();
+    run(&[], 1);
+    run(&["-s", "compile"], 1);
+    std::os::unix::fs::symlink("/bin/false", w.join("comm")).unwrap();
+    run(&[], 2);
+}

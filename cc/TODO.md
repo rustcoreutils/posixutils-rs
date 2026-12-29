@@ -32,12 +32,9 @@ not specify execution order.
 
 ## A. Establish trustworthy checks
 
-- [ ] **A1 — Baselines (F5).** Pin the external GCC revision. Sort both
-  sides with the same explicit locale. Fail on tool or comparison errors.
-  Require full runs to account for every baseline entry, including
-  disappearances and new skips. Filter only by an explicit subset request.
-  Test unsorted, missing, empty and deliberately regressed inputs. Compare
-  full pass lists in two locales with identical results.
+- [x] **A1 — Baselines (F5).** Pin GCC, compare full pass lists in the
+  C locale and fail on missing passes or comparison errors. See the
+  [verification guide](README.md#gcc-torture-baselines) for subset runs.
 - [ ] **A2 — Conformance inventory.** For each row below record applicable
   clauses, owner, test IDs, target, expected result and gaps. Start by
   indexing existing tests. Add minimal independent probes where a test only

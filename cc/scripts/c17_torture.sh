@@ -4,10 +4,11 @@
 # The suite is NOT vendored here: it is GPLv3 and this repo is MIT. Point
 # TORTURE_SUITE at an external checkout. To make one:
 #
-#   git clone --depth 1 --filter=blob:none --sparse \
+#   git clone --filter=blob:none --sparse --no-checkout \
 #       https://github.com/gcc-mirror/gcc.git ~/tmp/repo/gcc-testsuite
 #   cd ~/tmp/repo/gcc-testsuite
 #   git sparse-checkout set --no-cone gcc/testsuite/gcc.c-torture gcc/testsuite/lib
+#   git checkout --detach b6ae4436d518de6b1a4ed0d9ddb65ac40a325658
 #
 # Usage:
 #   c17_torture.sh                 run every sub-suite at the default levels, diff vs baseline
@@ -34,7 +35,10 @@
 # Exit status: 0 only if nothing regressed against the baseline. A missing
 # compiler, suite or cross toolchain is 2. Never exits 0 on a broken run.
 
-set -u
+set -euo pipefail
+trap 'exit 2' ERR
+export LC_ALL=C
+GCC_REV=b6ae4436d518de6b1a4ed0d9ddb65ac40a325658
 
 REPO_ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
 C17="${C17:-$REPO_ROOT/target/release/c17}"
@@ -69,7 +73,7 @@ case "$TORTURE_TARGET" in
         TARGET_FLAGS=""
         TAG_PREFIX=""
         DEFAULT_BASELINE="$REPO_ROOT/cc/scripts/torture-baseline.txt"
-        TORTURE_TRIPLE="${TORTURE_TRIPLE:-$(uname -m)-pc-$(uname -s | tr 'A-Z' 'a-z')-gnu}"
+        TORTURE_TRIPLE="${TORTURE_TRIPLE:-$(uname -m)-pc-$(uname -s | tr '[:upper:]' '[:lower:]')-gnu}"
         ;;
     aarch64)
         # Debian's cross packages put the target's headers at
@@ -120,6 +124,23 @@ case "$LEVELS" in
           );;
     *)    OPT_LEVELS=("$LEVELS");;
 esac
+
+# Only an explicit alternate baseline can describe a different checkout.
+if [[ $BASELINE == "$DEFAULT_BASELINE" || $BASELINE -ef $DEFAULT_BASELINE ]]; then
+    revision=$(git -C "$TORTURE_SUITE" rev-parse HEAD)
+    changes=$(git -C "$TORTURE_SUITE" status --porcelain -- .)
+    if [ "$revision" != "$GCC_REV" ] || [ -n "$changes" ]; then
+        echo "FATAL: expected a clean torture suite at $GCC_REV" >&2
+        exit 2
+    fi
+    if [ "$RECORD" = 1 ] && [ "$SUBSUITE:$LEVELS:$FILTER" != all:fast: ]; then
+        echo "FATAL: use a separate BASELINE for partial runs" >&2
+        exit 2
+    fi
+fi
+for tool in awk comm find sort timeout xargs; do
+    command -v "$tool" >/dev/null || { echo "FATAL: missing $tool" >&2; exit 2; }
+done
 
 mkdir -p "$WORK/bin"
 # KEEP=1 leaves $WORK/results.txt behind for triage: it is the per-test record
@@ -518,6 +539,8 @@ x_file_verdict() {
 # members, post-C17 features, another compiler's internals -- and the odd
 # test gcc itself rejects. A failure that is a c17 gap or bug is fixed, not
 # listed.
+# Literal data for awk, never evaluated as shell arguments.
+# shellcheck disable=SC2089
 SKIP_BY_NAME='
 builtins/uabs-1        all      post-C17 feature
 builtins/uabs-2        all      post-C17 feature
@@ -637,16 +660,17 @@ run_one() {
     # bare-name key made one sub-suite's baseline contradict another's.
     local suite="${entry%%:*}" src="${entry#*:}"
     local mode; mode=$(default_mode "$suite")
-    local base; base=$(basename "$src" .c)
+    local base=${src##*/}
+    base=${base%.c}
 
     # `execute/builtins/` is three files, not one: the test, a `-lib.c` giving
     # the library functions it checks, and a shared `lib/main.c`. Its own
     # builtins.exp also turns off five gcc passes so the optimizer cannot do
     # the work the library call is supposed to do. Driving it as a single file
     # links nothing and proves nothing.
-    local companions="" extra=""
+    local companions=() extra=""
     if [ -f "${src%.c}-lib.c" ]; then
-        companions="${src%.c}-lib.c $(dirname "$src")/lib/main.c"
+        companions=("${src%.c}-lib.c" "${src%/*}/lib/main.c")
         extra="-fno-tree-dse -fno-tree-loop-distribute-patterns -fno-tracer -fno-ipa-ra -fno-inline-functions"
     fi
     local tag="$TAG_PREFIX$suite/$base@${opt// /_}"
@@ -656,7 +680,7 @@ run_one() {
     local log="$exe.log"
 
     local xv xflags=""
-    xv=$(x_file_verdict "$src" "$opt")
+    xv=$(x_file_verdict "$src" "$opt") || return 2
     case "$xv" in
         skip:*)  echo "SKIP	$tag	${xv#skip:}"; return;;
         flags:*) xflags=${xv#flags:};;
@@ -664,12 +688,12 @@ run_one() {
     local key="$suite/$base"
     local why
     why=$(printf '%s\n' "$SKIP_BY_NAME" | awk -v k="$key" -v t="$TORTURE_TARGET" \
-        '$1 == k && ($2 == "all" || $2 == t) { $1 = ""; $2 = ""; sub(/^ +/, ""); print; exit }')
+        '$1 == k && ($2 == "all" || $2 == t) { $1 = ""; $2 = ""; sub(/^ +/, ""); print }') || return 2
     if [ -n "$why" ]; then
         echo "SKIP	$tag	$why"; return
     fi
     local scan skip flags mult stack dgdo errlines
-    scan=$(dg_scan "$src" "$opt")
+    scan=$(dg_scan "$src" "$opt") || return 2
     skip=${scan%%|*}; scan=${scan#*|}
     flags=${scan%%|*}; scan=${scan#*|}
     mult=${scan%%|*}; scan=${scan#*|}
@@ -693,7 +717,9 @@ run_one() {
     # A `.x` file's flags join the test's own, with the same -std= handling:
     # c17 has one language mode, and a dialect the test asks for is either
     # honoured by name above or out of scope.
-    [ -n "$xflags" ] && flags="$flags $(printf '%s' "$xflags" | sed -E 's/-std=[a-z0-9:]+//g')"
+    if [ -n "$xflags" ]; then
+        flags="$flags $(printf '%s' "$xflags" | sed -E 's/-std=[a-z0-9:]+//g')" || return 2
+    fi
     # `dg-require-stack-size` is an expression over integers.
     if [ -n "$stack" ]; then
         case "$stack" in
@@ -707,7 +733,8 @@ run_one() {
     # An applicable `dg-error` makes this an expect-reject test: it is never
     # built further or run, whatever its sub-suite or dg-do.
     if [ -n "$errlines" ]; then
-        expect_reject "$ctimeout" "$cc" "$opt $extra $flags" "$src" "$exe" "$log" "$errlines" "$tag"
+        expect_reject "$ctimeout" "$cc" "$opt $extra $flags" "$src" \
+            "$exe" "$log" "$errlines" "$tag" || return 2
         rm -f "$log"
         return
     fi
@@ -729,7 +756,7 @@ run_one() {
         return
     fi
 
-    target_build "$ctimeout" "$cc" "$opt $extra $flags" "$exe" "$log" "$src" $companions
+    target_build "$ctimeout" "$cc" "$opt $extra $flags" "$exe" "$log" "$src" "${companions[@]}"
     local crc=$?
     if [ $crc -ne 0 ]; then
         if [ $crc -eq 124 ]; then
@@ -773,14 +800,14 @@ expect_reject() {
         echo "CFAIL	$tag	accepted invalid code (dg-error on line $want)"; return
     fi
     local got
-    got=$(awk -v F="$(basename "$src")" '
+    got=$(awk -v F="${src##*/}" '
         { i = index($0, ": error:"); if (i == 0) next
           head = substr($0, 1, i - 1)
           n = split(head, p, ":")
           if (n < 3) next
           f = p[1]; for (k = 2; k <= n - 2; k++) f = f ":" p[k]
           sub(/.*\//, "", f)
-          if (f == F && p[n-1] ~ /^[0-9]+$/) print p[n-1] }' "$log" | sort -nu | tr '\n' ' ')
+          if (f == F && p[n-1] ~ /^[0-9]+$/) print p[n-1] }' "$log" | sort -nu | tr '\n' ' ') || return 2
     local n missing="" excess=""
     for n in $want; do
         case " $got" in *" $n "*) ;; *) missing="$missing $n";; esac
@@ -861,7 +888,8 @@ target_build() {
 target_run() {
     local t="$1" exe="$2" stack="$3" kb=""
     if [ -n "$stack" ]; then
-        kb=$(( (stack + 1023) / 1024 * 2 ))
+        # Round to whole KiB before doubling the stack allowance.
+        kb=$(( 2 * ((stack + 1023) / 1024) ))
         [ "$kb" -lt 8192 ] && kb=8192
     fi
     if [ "$TORTURE_TARGET" = aarch64 ]; then
@@ -891,6 +919,7 @@ default_mode() {
 
 export -f run_one dg_scan x_file_verdict default_mode expect_reject
 export -f target_compile_only target_build target_run
+# shellcheck disable=SC2090
 export TORTURE_TARGET TARGET_FLAGS TAG_PREFIX TEMPLATE_NOT_ASSEMBLED SKIP_BY_NAME
 export TORTURE_TRIPLE
 
@@ -910,8 +939,8 @@ collect_one() {
 
 collect() {
     local sub
-    for sub in $SUBSUITES; do collect_one "$sub"; done \
-      | { [ -n "$FILTER" ] && grep -- "$FILTER" || cat; } | sort
+    for sub in $SUBSUITES; do collect_one "$sub" || return 2; done \
+      | grep -- "$FILTER" | sort
 }
 
 case "$SUBSUITE" in
@@ -919,9 +948,19 @@ case "$SUBSUITE" in
     *)   SUBSUITES="$SUBSUITE";;
 esac
 
-TESTS=$(collect)
+TESTS=$(collect) || { echo "FATAL: collection failed or no tests matched" >&2; exit 2; }
 NTESTS=$(printf '%s\n' "$TESTS" | grep -c . )
 [ "$NTESTS" -gt 0 ] || { echo "FATAL: no tests matched" >&2; exit 2; }
+
+# Normalize even older lists recorded under another collation order.
+BASE="$WORK/baseline.sorted"
+if [ "$RECORD" = 0 ]; then
+    if [ ! -f "$BASELINE" ] || [ ! -s "$BASELINE" ]; then
+        echo "FATAL: missing or empty baseline at $BASELINE" >&2
+        exit 2
+    fi
+    sort -u "$BASELINE" > "$BASE"
+fi
 
 echo "compiler:  $C17"
 echo "target:    $TORTURE_TARGET ($TORTURE_TRIPLE)"
@@ -935,14 +974,17 @@ RES="$WORK/results.txt"
 : > "$RES"
 for opt in "${OPT_LEVELS[@]}"; do
     printf '%s\n' "$TESTS" \
-      | xargs -P "$JOBS" -I{} bash -c 'run_one "$@"' _ {} "$opt" "$WORK" "$C17" \
-      2>/dev/null >> "$RES"
+      | xargs -P "$JOBS" -I{} bash -o pipefail -c 'run_one "$@"' _ {} "$opt" "$WORK" "$C17" \
+      >> "$RES"
 done
 
 TOTAL=$(wc -l < "$RES")
-[ "$TOTAL" -gt 0 ] || { echo "FATAL: harness produced no results" >&2; exit 2; }
+if [ "$TOTAL" -ne "$((NTESTS * ${#OPT_LEVELS[@]}))" ]; then
+    echo "FATAL: incomplete worker results" >&2
+    exit 2
+fi
 
-for k in PASS CFAIL RFAIL TIMEOUT SKIP; do
+for k in PASS CFAIL CTIMEOUT RFAIL TIMEOUT SKIP; do
     n=$(awk -F'\t' -v k="$k" '$1==k' "$RES" | wc -l)
     printf "%-8s %5d  (%5.1f%%)\n" "$k" "$n" \
         "$(awk -v n="$n" -v t="$TOTAL" 'BEGIN{printf "%.1f", 100*n/t}')"
@@ -951,56 +993,42 @@ printf "%-8s %5d\n" TOTAL "$TOTAL"
 
 # ------------------------------------------------------------ baseline diff
 CUR="$WORK/passing.txt"
-awk -F'\t' '$1=="PASS"{print $2}' "$RES" | sort > "$CUR"
+awk -F'\t' '$1=="PASS"{print $2}' "$RES" | sort -u > "$CUR"
 
 if [ "$RECORD" = 1 ]; then
+    [ -s "$CUR" ] || { echo "FATAL: no passing tests to record" >&2; exit 2; }
     cp "$CUR" "$BASELINE"
     echo
     echo "baseline recorded: $BASELINE ($(wc -l < "$BASELINE") passing)"
     exit 0
 fi
 
-if [ ! -f "$BASELINE" ]; then
-    echo
-    echo "NOTE: no baseline at $BASELINE -- record one with -b"
-    echo
-    echo "=== top compile errors ==="
-    awk -F'\t' '$1=="CFAIL"{print $3}' "$RES" \
-      | sed -E 's#[^ ]*/([^/ ]+\.c)#\1#g; s/[0-9]+/N/g' \
-      | cut -c1-90 | sort | uniq -c | sort -rn | head -20
-    exit 0
+# Only a name filter needs the collected paths. Select suites and levels
+# by tag so a vanished file still counts against its requested suite.
+RELEVANT="$BASE"
+if [ "$SUBSUITE" != all ] || { [ "$LEVELS" != fast ] && [ "$LEVELS" != all ]; }; then
+    RELEVANT="$WORK/selected.txt"
+    awk -F@ -v prefix="$TAG_PREFIX$SUBSUITE/" -v subname="$SUBSUITE" \
+        -v level="${LEVELS// /_}" '
+        (subname == "all" || index($1, prefix) == 1) &&
+        (level == "fast" || level == "all" || $2 == level)
+    ' "$BASE" > "$RELEVANT"
 fi
-
-# Restrict the comparison to what this run attempted. Without this, `-f 931004`
-# reported every other baseline entry as a regression -- a filtered run could
-# never be green, so the filter was unusable for checking a fix.
-ATTEMPTED="$WORK/attempted.txt"
-awk -F'\t' '{print $2}' "$RES" | sort > "$ATTEMPTED"
-RELEVANT="$WORK/relevant.txt"
-comm -12 "$BASELINE" "$ATTEMPTED" > "$RELEVANT"
-
-# A baseline that shares no entry with the run is not a clean run: it is a
-# baseline for something else. Renaming the result tag -- which adding the
-# sub-suite to it did -- makes every comparison vacuous, and the gate would
-# have reported "no regressions (0 of 3076 attempted)" and exited 0 for a
-# compiler that failed everything.
-#
-# A filtered run (-f) may legitimately select only tests the baseline does not
-# hold yet -- checking a fix for tests that never passed -- so it reports that
-# and goes on; an unfiltered run still catches a changed tag format here.
-if [ ! -s "$RELEVANT" ] && [ -n "$FILTER" ]; then
-    echo
-    echo "NOTE: no baseline test matches -f '$FILTER'; nothing can regress."
-elif [ ! -s "$RELEVANT" ]; then
-    echo
-    echo "FATAL: the baseline and this run have no test in common." >&2
-    echo "       $(wc -l < "$BASELINE") baseline entries, $(wc -l < "$ATTEMPTED") attempted." >&2
-    echo "       Record a new baseline with -b if the tag format changed." >&2
-    exit 2
+if [ -n "$FILTER" ]; then
+    awk -F'\t' '{print $2}' "$RES" | sort -u > "$WORK/attempted.txt"
+    comm -12 "$RELEVANT" "$WORK/attempted.txt" > "$WORK/filtered.txt"
+    RELEVANT="$WORK/filtered.txt"
+fi
+if [ ! -s "$RELEVANT" ]; then
+    if [ -z "$FILTER" ]; then
+        echo "FATAL: no baseline for this suite or optimization level" >&2
+        exit 2
+    fi
+    echo "NOTE: no baseline entries for this name filter."
 fi
 
 REGRESSED=$(comm -23 "$RELEVANT" "$CUR")
-FIXED=$(comm -13 "$BASELINE" "$CUR")
+FIXED=$(comm -13 "$BASE" "$CUR")
 
 echo
 if [ -n "$FIXED" ]; then
@@ -1014,4 +1042,7 @@ if [ -n "$REGRESSED" ]; then
     echo "FAIL: tests that passed in the baseline no longer pass."
     exit 1
 fi
-echo "OK: no regressions ($(wc -l < "$RELEVANT") of $(wc -l < "$BASELINE") baseline tests attempted; $(wc -l < "$CUR") passing now)."
+required=$(wc -l < "$RELEVANT")
+total=$(wc -l < "$BASE")
+passing=$(wc -l < "$CUR")
+echo "OK: no regressions ($required of $total baseline tests required; $passing passing now)."

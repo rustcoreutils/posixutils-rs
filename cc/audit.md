@@ -124,6 +124,14 @@ The harness intersects with attempted cases to support filters. That can
 also hide a vanished case in a full run. Compare complete sets separately
 for full runs. Never regenerate a baseline to explain a discrepancy.
 
+**Follow-up.** Both pass lists now sort in the C locale. Full runs require
+every baseline pass. Only an explicit name filter intersects the baseline
+with attempted cases. Suite and optimization filters select expected tags
+directly. The Linux integration test
+`torture_baseline_requires_every_selected_pass` exercises an unsorted
+list, missing and empty files, a failed comparison tool, a compile failure,
+a new skip and a vanished source. The checked-in pass lists are unchanged.
+
 ## Architecture by responsibility
 
 ### Invocation and source lifetime

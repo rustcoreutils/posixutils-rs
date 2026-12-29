@@ -788,6 +788,90 @@ impl Function {
     }
 }
 
+/// Convert dense switches returning byte-sized constants into a
+/// guarded lookup. Reuse a case block only if no other edge enters it.
+pub(crate) fn switch_tables(
+    f: &mut Function,
+    t: &crate::types::TypeTable,
+    pool: &super::libcall_fold::NewLiterals,
+) {
+    use super::build::Builder;
+    let mut changed = false;
+    for h in 0..f.blocks.len() {
+        let head = &f.blocks[h];
+        let Some(sw) = head.insns.last() else {
+            continue;
+        };
+        let cases = &sw.extra().switch_cases;
+        if sw.op != Opcode::Switch
+            || sw.size.get() != 32
+            || !(4..=256).contains(&cases.len())
+            || head.has_mid_block_edge()
+        {
+            continue;
+        }
+        let Some(miss) = sw.extra().switch_default else {
+            continue;
+        };
+        let hit = cases[0].2;
+        let mut table = vec![None; cases.len()];
+        for &(lo, hi, id) in cases {
+            let Some(b) = f.get_block(id) else { break };
+            let [set, ret] = b.insns.as_slice() else {
+                break;
+            };
+            if lo != hi
+                || !(0..cases.len() as i64).contains(&lo)
+                || id == miss
+                || b.addr_taken
+                || b.parents != [head.id]
+                || set.op != Opcode::SetVal
+                || ret.op != Opcode::Ret
+                || ret.size.get() != 32
+                || ret.src.first() != set.target.as_ref()
+                || !t.is_integer(f.return_type)
+            {
+                break;
+            }
+            table[lo as usize] = f.const_val(ret.src[0]).and_then(|v| u8::try_from(v).ok());
+        }
+        let Some(bytes) = table.into_iter().collect::<Option<Vec<_>>>() else {
+            continue;
+        };
+        let (index, pos, from, targets) = (sw.src[0], sw.pos, head.id, head.children.clone());
+        let mut guard = Vec::new();
+        let mut b = Builder::new(f, t, pos, &mut guard);
+        let len = b.constant(bytes.len() as i128, t.uint_id);
+        let test = b.compare(Opcode::SetB, index, len, t.uint_id);
+        b.push(Instruction::cbr(test, hit, miss));
+        let mut lookup = Vec::new();
+        let result = f.return_type;
+        let mut b = Builder::new(f, t, pos, &mut lookup);
+        let base = b.sym_addr(pool.label(&bytes), t.void_ptr_id);
+        let offset = b.convert(Opcode::Zext, index, t.uint_id, t.ulong_id);
+        let addr = b.binop(Opcode::Add, base, offset, t.void_ptr_id);
+        let value = b.load(addr, 0, t.uchar_id);
+        let value = b.convert(Opcode::Zext, value, t.uchar_id, result);
+        b.push(Instruction::ret_typed(
+            Some(value),
+            result,
+            t.value_bits(result),
+        ));
+        f.get_block_mut(hit).unwrap().insns = lookup;
+        f.blocks[h].insns.pop();
+        f.blocks[h].insns.extend(guard);
+        for id in targets {
+            if id != hit && id != miss {
+                f.remove_edge(from, id)
+            }
+        }
+        changed = true;
+    }
+    if changed {
+        f.remove_unreachable_blocks();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use crate::ir::validate::validate_function;

@@ -83,7 +83,7 @@ impl<'a> NewLiterals<'a> {
     }
 
     /// The label of the literal holding `bytes` and a terminator.
-    fn label(&self, bytes: &[u8]) -> String {
+    pub(crate) fn label(&self, bytes: &[u8]) -> String {
         self.pool.borrow_mut().add(bytes_payload(bytes))
     }
 }

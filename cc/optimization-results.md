@@ -153,3 +153,4 @@ Recheck changed assembly and all runtime assertions on each iteration.
 | delete finite counted loops with no observable work or live results | 13 | 152 | 156 | emptyloop returns n directly without a load or back edge. |
 | propagate equal floating encodings and exact integer conversions | 19 | 154 | 158 | fpjoin materializes 6.0 without a branch or multiply. Signed zeros remain distinct. |
 | merge adjacent constant byte stores into unaligned integer stores | 69 | 156 | 160 | packed writes 0x04030201 in one four-byte store. |
+| select an address before matching conditional loads | 76 | 158 | 162 | pointed uses cmov or csel followed by a single load. The null unchosen arm stays safe. |

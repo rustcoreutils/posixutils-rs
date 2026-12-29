@@ -963,6 +963,7 @@ pub struct Linearizer<'a> {
     /// is emitted even where its answer is known. `-fno-trapping-math` turns
     /// it off.
     pub(crate) trapping_math: bool,
+    fenv_access: bool,
     /// The rounding direction a constant the linearizer folds may assume:
     /// to nearest, or under `-frounding-math` whatever `fesetround` set, when
     /// only an exact result is a constant. Recorded on every function for
@@ -1070,6 +1071,7 @@ impl<'a> Linearizer<'a> {
             section_definitions: HashMap::new(),
             defined_functions: std::collections::HashSet::new(),
             trapping_math: true,
+            fenv_access: false,
             fp_rounding: Default::default(),
             exceptions: false,
             auto_var_init: Default::default(),
@@ -1517,7 +1519,10 @@ impl<'a> Linearizer<'a> {
     }
 
     /// Add an instruction to the current basic block
-    pub(crate) fn emit(&mut self, insn: Instruction) {
+    pub(crate) fn emit(&mut self, mut insn: Instruction) {
+        if self.fenv_access && insn.effect(Some(self.types)) == super::InsnEffect::MayRaiseFp {
+            insn.preserve_fp = true;
+        }
         let insn = self.mark_volatile_access(insn);
         // An access to a scalar stored in reverse byte order becomes an
         // access in the target's order and a swap: the one place it can be
@@ -2346,6 +2351,12 @@ impl<'a> Linearizer<'a> {
             .as_ref()
             .and_then(|r| r.branch_protection())
             .unwrap_or(self.target.branch_protection);
+        let saved_fp = (self.fp_rounding, self.trapping_math);
+        self.fenv_access = func.attrs.fenv_access;
+        if self.fenv_access {
+            self.fp_rounding = crate::float::FpRounding::Dynamic;
+            self.trapping_math = true;
+        }
         ir_func.fp_rounding = self.fp_rounding;
 
         // Whether this is an *inline definition*, which provides no external
@@ -2761,6 +2772,8 @@ impl<'a> Linearizer<'a> {
         // the return above -- which is what must happen, since SSA has
         // already run over the function by this point.
         self.pop_scope(func_scope);
+        self.fenv_access = false;
+        (self.fp_rounding, self.trapping_math) = saved_fp;
 
         // Add function to module
         if let Some(ir_func) = self.current_func.take() {
@@ -3086,6 +3099,15 @@ impl<'a> Linearizer<'a> {
     fn reads_volatile(&self, expr: &Expr) -> bool {
         expr.typ
             .is_some_and(|typ| Access::of(self.types, typ).observable())
+    }
+
+    // A deferred builtin queries its operand without executing it. Leave
+    // its temporary computations removable once the query is resolved.
+    fn unevaluated(&mut self, f: impl FnOnce(&mut Self) -> PseudoId) -> PseudoId {
+        let saved = std::mem::take(&mut self.fenv_access);
+        let result = f(self);
+        self.fenv_access = saved;
+        result
     }
 
     /// Whether `expr` may be computed for the operand of a deferred
@@ -7973,9 +7995,9 @@ impl<'a> Linearizer<'a> {
                     return self.emit_const(0, self.types.int_id);
                 }
                 if self.types.is_vector(self.expr_type(inner)) {
-                    return self.vector_constant_p(inner);
+                    return self.unevaluated(|s| s.vector_constant_p(inner));
                 }
-                let operand = self.linearize_expr(inner);
+                let operand = self.unevaluated(|s| s.linearize_expr(inner));
                 let result = self.alloc_reg_pseudo();
                 self.emit(
                     Instruction::new(Opcode::ConstantP)
@@ -7998,7 +8020,7 @@ impl<'a> Linearizer<'a> {
                 if !self.is_discardable(ptr) {
                     return self.emit_const(super::objsize::size_constant(otype.unknown()), size_t);
                 }
-                let operand = self.linearize_expr(ptr);
+                let operand = self.unevaluated(|s| s.linearize_expr(ptr));
                 let result = self.alloc_reg_pseudo();
                 self.emit(
                     Instruction::new(Opcode::ObjectSize(super::ObjectSizeQuery::new(

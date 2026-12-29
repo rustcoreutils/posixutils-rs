@@ -225,10 +225,12 @@ impl Parser<'_> {
     fn parse_function_body(
         &mut self,
         name: StringId,
-        attrs: &FunctionAttrs,
+        attrs: &mut FunctionAttrs,
         typ: TypeId,
         last_param: Option<StringId>,
     ) -> ParseResult<Stmt> {
+        self.apply_layout_pragmas();
+        let file_fenv = self.fenv_access;
         let func = self.types.fn_type(typ);
         let is_variadic = func.is_some_and(|f| f.variadic);
         let outer = std::mem::replace(
@@ -244,6 +246,8 @@ impl Parser<'_> {
         );
         let outer_undeclared = std::mem::take(&mut self.undeclared_reported);
         let body = self.parse_block_stmt_no_scope();
+        attrs.fenv_access = self.fenv_access;
+        self.fenv_access = file_fenv;
         self.enclosing_function = outer;
         self.undeclared_reported = outer_undeclared;
         body
@@ -471,7 +475,7 @@ impl Parser<'_> {
                 .and_then(|p| p.symbol)
                 .map(|id| self.symbols.get(id).name);
             // Parse body without creating another scope
-            let body = self.parse_function_body(name, &attrs, typ, last_param)?;
+            let body = self.parse_function_body(name, &mut attrs, typ, last_param)?;
             Ok((typ, params, body))
         })();
         self.symbols.leave_scope();

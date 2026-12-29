@@ -411,6 +411,7 @@ pub struct Parser<'a> {
     /// exactly the right answer without a second traversal.
     layout_pragmas: Vec<(usize, LayoutPragma)>,
     layout_cursor: usize,
+    pub(super) fenv_access: bool,
     /// The alignment cap currently in force, and the `push`ed stack of caps.
     pack_current: Option<u32>,
     pack_stack: Vec<Option<u32>>,
@@ -515,6 +516,7 @@ impl<'a> Parser<'a> {
             star_in_params: None,
             layout_pragmas,
             layout_cursor: 0,
+            fenv_access: false,
             vm_typedefs: HashMap::new(),
             library_call_policy: Default::default(),
             range_values: 0,
@@ -614,7 +616,7 @@ impl<'a> Parser<'a> {
     }
 
     /// Apply every layout pragma the parse position has now passed.
-    fn apply_layout_pragmas(&mut self) {
+    pub(super) fn apply_layout_pragmas(&mut self) {
         while self
             .layout_pragmas
             .get(self.layout_cursor)
@@ -623,6 +625,12 @@ impl<'a> Parser<'a> {
             let (_, pragma) = self.layout_pragmas[self.layout_cursor];
             self.layout_cursor += 1;
             match pragma {
+                LayoutPragma::FenvAccess(on) => {
+                    // The IR has one rounding policy per function. Any ON in
+                    // a nested block protects the entire body, even after OFF.
+                    self.fenv_access =
+                        on || (self.enclosing_function.name.is_some() && self.fenv_access);
+                }
                 LayoutPragma::Pack(action) => self.apply_pack(action),
                 LayoutPragma::StorageOrder(order) => self.storage_order_current = order,
                 LayoutPragma::Visibility(VisibilityPragma::Push(how)) => {

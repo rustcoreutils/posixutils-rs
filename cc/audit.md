@@ -14,7 +14,7 @@ Fix those contracts before buying more optimization machinery.
 
 The [finish plan](TODO.md) records subsequent decisions. F2 and F3
 describe gaps to close in the planned `--strict` invocation. The default
-will retain these compatibility choices. F1 and F6 come first.
+will retain these compatibility choices. See F1 and F6 for follow-up results.
 
 ## Findings at a glance
 
@@ -65,6 +65,13 @@ its spelling. `pipeline.rs` supplies a compilation-wide rounding policy.
 Review 7.6.1 and Annex F, especially F.7 and F.8. The defect is observable
 even with a volatile destination. Fixing a single arithmetic rewrite leaves
 other folds, speculation, call replacement and inlining exposed.
+
+**Follow-up.** The parser now carries the setting into each definition.
+The optimizer retains potentially observable FP operations, even when
+their results go unused. See `tests/simd_fp/rounding_math.rs` for mode
+changes across an inline boundary and exception flags, and
+`tests/driver/driver_core.rs` for the two-step compilation probe.
+The wider Annex F review remains in B1.
 
 ### F2. Valid source changes meaning before parsing
 

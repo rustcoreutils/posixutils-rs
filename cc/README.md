@@ -39,6 +39,11 @@ sizes. [IR stages and dump semantics](ir/README.md#pipeline).
 
 ## What the executable accepts today
 
+- `#pragma STDC FENV_ACCESS ON` or its `_Pragma` equivalent enables
+  dynamic rounding for the whole function, even in a nested block.
+  Inlining carries that policy into the caller. At file scope, OFF
+  and DEFAULT restore the command-line policy for later definitions.
+  Static initializers still use translation-time rounding.
 - One C17 language with GNU extensions. `-std=` accepts C99, C11 and C17
   spellings without changing the language. C90 requests warn by default.
   Later revisions are rejected. `-pedantic` is incomplete. Trigraph

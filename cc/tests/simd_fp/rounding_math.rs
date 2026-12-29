@@ -133,3 +133,46 @@ int main(void)
         );
     }
 }
+
+#[test]
+fn fenv_access_rounding_and_exceptions() {
+    // Pass a constant through an inline boundary and change modes between
+    // calls. The caller's file-scope setting is back to DEFAULT.
+    let src = r#"
+#include <fenv.h>
+#pragma STDC FENV_ACCESS ON
+static inline __attribute__((always_inline)) double add(double x) {
+    return x + 0x1p-54;
+}
+#pragma STDC FENV_ACCESS DEFAULT
+double caller(void) { return add(1.0); }
+int main(void) {
+    _Pragma("STDC FENV_ACCESS ON")
+    if (fesetround(FE_UPWARD)) return 1;
+    double one = 1.0;
+    feclearexcept(FE_ALL_EXCEPT);
+    volatile double x = one + 0x1p-54;
+    if (x != 0x1.0000000000001p0) return 2;
+    if (!fetestexcept(FE_INEXACT)) return 3;
+    if (caller() != x) return 4;
+    if (fesetround(FE_DOWNWARD)) return 5;
+    if (caller() != 1.0) return 6;
+    feclearexcept(FE_ALL_EXCEPT);
+    (void)__builtin_constant_p(one + 0x1p-54);
+    (void)(one + 1.0);
+    if (fetestexcept(FE_INEXACT)) return 7;
+    (void)(one + 0x1p-54);
+    if (!fetestexcept(FE_INEXACT)) return 8;
+    return 0;
+}
+"#;
+    assert_eq!(
+        crate::common::compile_and_run_c17_only("fenv_access", src, &["-lm".into()]),
+        0
+    );
+    for opt in ["-O0", "-O2"] {
+        if let Some(code) = compile_and_run_aarch64_with("fenv_access", src, &[opt], &["-lm"]) {
+            assert_eq!(code, 0, "on aarch64 at {opt}");
+        }
+    }
+}

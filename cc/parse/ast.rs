@@ -3559,6 +3559,8 @@ impl StackProtectAttr {
 /// computes, and so have to survive from the parser into code generation.
 #[derive(Debug, Clone, Default)]
 pub struct FunctionAttrs {
+    /// The definition contains code under STDC FENV_ACCESS ON.
+    pub fenv_access: bool,
     /// `weak`, `used`, `section(...)`, `visibility(...)` -- how the symbol is
     /// emitted, as opposed to how the body is compiled.
     pub symbol: SymbolAttrs,

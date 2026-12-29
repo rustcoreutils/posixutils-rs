@@ -6,10 +6,9 @@ use the same C17 compiler. Keep implementation LOC low and the ownership
 of each rule clear. Require 80% weighted optimization coverage on each
 architecture and investigate pathological behavior independently.
 
-**First work** — Fix the [audit](audit.md) findings F1 (wrong code under
-dynamic rounding, B1 below) and F6 (quadratic allocator storage, E below).
-Start each with its reproducer. The remaining sections group related work
-and give dependencies. The letters do not specify execution order.
+The [audit](audit.md) records the initial failures and reproducers.
+The sections group related work and give dependencies. The letters do
+not specify execution order.
 
 ## Agreed scope
 
@@ -65,14 +64,12 @@ and give dependencies. The letters do not specify execution order.
 Each item starts with the [audit reproducer](audit.md) as a regression.
 These fixes can proceed independently of broad source reorganization.
 
-- [ ] **B1 — Floating environment (F1).** Carry the effective STDC setting
-  from preprocessing through lexical scopes and `.i` round trips. Fix
-  the audit reproducer in the default and strict invocations. Start
-  conservatively. Preserve dynamic rounding and exceptions across folding,
-  speculation, dead code removal, builtin replacement and inlining.
-  Test ON, OFF, DEFAULT, scope restoration, exact and inexact operations
-  and changes of rounding mode within a function. Verify both targets and
-  every advertised Annex F claim. Removing a macro alone cannot fix F1.
+- [x] **B1 — Dynamic rounding (F1).** Protect whole functions containing
+  FENV_ACCESS ON, including through preprocessing and inlining. Test
+  mode changes, scope restoration, unused results and exception flags.
+- [ ] **B1 — Annex F.** Check each advertised guarantee on both targets,
+  including builtin replacement, speculation and exceptional operands.
+  Repeat the F1 tests under `--strict` when available.
 - [ ] **B2 — Translation and namespace (F2).** Use the same phase policy
   for primary files and includes. Test all nine trigraphs, splicing,
   literals and `-E` followed by `.i`. Audit the entire macro dump per

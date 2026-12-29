@@ -2530,3 +2530,28 @@ fn driver_tmpdir_error_omits_os_error_parenthetical() {
         "raw Rust errno parenthetical leaked: {stderr:?}"
     );
 }
+
+#[test]
+fn driver_fenv_access_survives_preprocessing() {
+    let w = WorkDir::new("fenv_i");
+    let src = w.write(
+        "round.c",
+        r#"
+#include <fenv.h>
+#pragma STDC FENV_ACCESS ON
+int main(void) {
+    if (fesetround(FE_UPWARD)) return 2;
+    double one = 1.0;
+    volatile double x = one + 0x1p-54;
+    return x != 0x1.0000000000001p0;
+}
+"#,
+    );
+    let pre = w.join("round.i");
+    let exe = w.join("round");
+    let r = run_c17(&["-E", &s(&src), "-o", &s(&pre)]);
+    assert!(r.success, "{}", r.stderr);
+    let r = run_c17(&["-O2", &s(&pre), "-lm", "-o", &s(&exe)]);
+    assert!(r.success, "{}", r.stderr);
+    assert_eq!(run_exe(&exe), 0);
+}

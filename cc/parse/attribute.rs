@@ -539,6 +539,7 @@ impl AttributeList {
         target: &crate::target::Target,
     ) -> crate::parse::ast::FunctionAttrs {
         crate::parse::ast::FunctionAttrs {
+            fenv_access: false,
             target: self.target_request(target),
             clones: self.target_clones(target),
             symbol: self.symbol_attrs(),

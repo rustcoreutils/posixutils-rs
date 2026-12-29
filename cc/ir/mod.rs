@@ -2015,6 +2015,8 @@ pub struct Instruction {
     /// Set for every access the linearizer emits, from the type it is
     /// accessing, in `Linearizer::mark_volatile_access`.
     pub is_volatile: bool,
+    /// FENV_ACCESS makes the exception flags observable even for dead results.
+    pub preserve_fp: bool,
     /// For `Load` and `Store`: the address space of the object accessed --
     /// x86-64's `__seg_fs`/`__seg_gs`, which the backend reaches through
     /// the segment register. Set with [`Instruction::with_access`], which
@@ -2154,6 +2156,7 @@ impl Default for Instruction {
             src_typ: None,
             pos: None,
             is_volatile: false,
+            preserve_fp: false,
             addr_space: AddressSpace::Generic,
             extra: None,
         }
@@ -2484,6 +2487,7 @@ impl Instruction {
     pub fn effect(&self, types: Option<&TypeTable>) -> InsnEffect {
         if self.op.has_side_effects()
             || (self.op == Opcode::Load && self.access().observable())
+            || self.preserve_fp
             || self.is_volatile_access()
         {
             return InsnEffect::Observable;

@@ -2236,3 +2236,67 @@ int atomic_inc(_Atomic int *p) { return __c11_atomic_fetch_add(p, 1, 5); }
         );
     }
 }
+
+#[test]
+fn fenv_access_is_local_to_definitions_and_survives_inlining() {
+    use crate::float::FpRounding::{Dynamic, ToNearest};
+    use crate::token::preprocess::{extract_pragma_directives, preprocess_collecting};
+    let src = br#"
+#pragma STDC FENV_ACCESS ON
+static inline __attribute__((always_inline)) double add(double x) { return x + 0x1p-54; }
+#pragma STDC FENV_ACCESS OFF
+double caller(void) { return add(1.0); }
+void nested(void) {
+    {
+        _Pragma("STDC FENV_ACCESS ON")
+        double x = 0.1;
+    }
+}
+void next(void) {}
+#pragma STDC FENV_ACCESS ON
+#pragma STDC FENV_ACCESS DEFAULT
+void reset(void) {}
+"#;
+    let target = Target::host();
+    let mut strings = StringTable::new();
+    let tokens = crate::token::lexer::Tokenizer::new(src, 0, &mut strings).tokenize();
+    let (mut tokens, _) =
+        preprocess_collecting(tokens, &target, &mut strings, "fenv.c", &Default::default());
+    let pragmas = extract_pragma_directives(&mut tokens);
+    let mut symbols = SymbolTable::new();
+    let mut types = TypeTable::new(&target);
+    let ast = crate::parse::Parser::new(&tokens, &strings, &mut symbols, &mut types, pragmas)
+        .parse_translation_unit()
+        .unwrap();
+    let mut module = linearize(
+        &ast,
+        &symbols,
+        &types,
+        &strings,
+        &target,
+        Default::default(),
+    );
+    let modes: Vec<_> = module
+        .functions
+        .iter()
+        .map(|f| (f.name.as_str(), f.fp_rounding))
+        .collect();
+    assert_eq!(
+        modes,
+        [
+            ("add", Dynamic),
+            ("caller", ToNearest),
+            ("nested", Dynamic),
+            ("next", ToNearest),
+            ("reset", ToNearest)
+        ]
+    );
+    let opt = crate::opt::Optimization::from_flag("2").unwrap();
+    crate::opt::optimize_module(&mut module, &types, opt, &target);
+    let caller = module
+        .functions
+        .iter()
+        .find(|f| f.name == "caller")
+        .unwrap();
+    assert_eq!(caller.fp_rounding, Dynamic);
+}

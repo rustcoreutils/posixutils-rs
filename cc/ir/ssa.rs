@@ -1390,7 +1390,7 @@ mod tests {
         let types = TypeTable::new(&Target::host());
         let mut func = make_straight_line_cfg(&types);
         ssa_convert(&mut func, &types);
-        crate::ir::mem2reg::mem2reg(&mut func);
+        crate::ir::prune_locals::prune_locals(&mut func);
 
         assert!(
             func.get_local("x").is_none(),

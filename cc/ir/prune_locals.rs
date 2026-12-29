@@ -6,7 +6,7 @@
 // file in the root directory of this project.
 // SPDX-License-Identifier: MIT
 //
-// mem2reg — drop stack slots for promoted locals.
+// prune_locals — drop stack slots for promoted locals.
 //
 // Backend regalloc allocates a stack slot per Sym in `func.locals`, so a
 // local whose Sym pseudo has no remaining references in the IR is removed
@@ -21,7 +21,7 @@ use std::collections::HashSet;
 /// users in the IR. Run after `ssa_convert`, and again once the optimizer
 /// has forwarded and deleted the accesses that kept a local alive -- each
 /// local dropped is a frame slot the backend never reserves.
-pub fn mem2reg(func: &mut Function) {
+pub fn prune_locals(func: &mut Function) {
     let mut referenced: HashSet<PseudoId> = HashSet::new();
     for block in &func.blocks {
         for insn in &block.insns {
@@ -122,7 +122,7 @@ mod tests {
         func.blocks.push(bb);
         func.entry = BasicBlockId(0);
 
-        mem2reg(&mut func);
+        prune_locals(&mut func);
         assert!(func.locals.contains_key("x.0"));
         assert!(func.get_pseudo(PseudoId(0)).is_some());
     }
@@ -160,7 +160,7 @@ mod tests {
         func.blocks.push(bb);
         func.entry = BasicBlockId(0);
 
-        mem2reg(&mut func);
+        prune_locals(&mut func);
         assert!(!func.locals.contains_key("z.0"));
         assert!(func.locals.contains_key("w.1"));
         let kept: Vec<PseudoId> = func
@@ -196,7 +196,7 @@ mod tests {
         func.blocks.push(bb);
         func.entry = BasicBlockId(0);
 
-        mem2reg(&mut func);
+        prune_locals(&mut func);
         let ops: Vec<Opcode> = func.blocks[0].insns.iter().map(|i| i.op).collect();
         assert_eq!(ops[2], Opcode::Nop, "the dropped local's marker goes");
         assert_eq!(ops[3], Opcode::LifetimeEnd, "the kept one stays");
@@ -226,7 +226,7 @@ mod tests {
             func.blocks.push(bb);
             func.entry = BasicBlockId(0);
 
-            mem2reg(&mut func);
+            prune_locals(&mut func);
             assert!(!func.locals.contains_key("dead.0"));
             assert!(func.get_pseudo(PseudoId(0)).is_none());
             assert!(func.locals.contains_key("live.1"));
@@ -254,7 +254,7 @@ mod tests {
         func.blocks.push(bb);
         func.entry = BasicBlockId(0);
 
-        mem2reg(&mut func);
+        prune_locals(&mut func);
         assert!(func.locals.contains_key("escaped.0"));
         assert!(func.get_pseudo(PseudoId(0)).is_some());
     }
@@ -276,7 +276,7 @@ mod tests {
         func.blocks.push(bb);
         func.entry = BasicBlockId(0);
 
-        mem2reg(&mut func);
+        prune_locals(&mut func);
         assert!(func.locals.contains_key("__2reg_0"));
         assert!(func.get_pseudo(PseudoId(0)).is_some());
     }
@@ -303,7 +303,7 @@ mod tests {
         func.blocks.push(b1);
         func.entry = BasicBlockId(0);
 
-        mem2reg(&mut func);
+        prune_locals(&mut func);
         assert!(func.locals.contains_key("used_later.0"));
         assert!(!func.locals.contains_key("never_used.1"));
     }

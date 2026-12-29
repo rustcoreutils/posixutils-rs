@@ -182,13 +182,29 @@ fn stack_usage_file(args: &Args, source: &str) -> std::path::PathBuf {
 }
 
 impl pipeline::Observer for DriverObserver<'_> {
+    fn stop_after(&self) -> pipeline::StopAfter {
+        use pipeline::StopAfter::*;
+        if self.args.dump_ast {
+            return Parse;
+        }
+        if self.args.syntax_only {
+            return Linearize;
+        }
+        match self.args.dump_ir.as_deref() {
+            None => Assembly,
+            Some("all" | "post-lower") => Lower,
+            Some("optimized-ssa") => OptimizedSsa,
+            Some(_) => Mapping,
+        }
+    }
+
     fn parsed(
         &mut self,
         ast: &parse::ast::TranslationUnit,
         strings: &StringTable,
         types: &types::TypeTable,
         symbols: &SymbolTable,
-    ) -> io::Result<bool> {
+    ) -> io::Result<()> {
         if let Some(stage) = &self.args.dump_ir {
             if let Err(msg) = validate_dump_ir_stage(stage) {
                 return Err(io::Error::new(io::ErrorKind::InvalidInput, msg));
@@ -201,9 +217,8 @@ impl pipeline::Observer for DriverObserver<'_> {
         }
         if self.args.dump_ast {
             println!("{:#?}", ast);
-            return Ok(false);
         }
-        Ok(true)
+        Ok(())
     }
 
     fn linearized(
@@ -212,11 +227,10 @@ impl pipeline::Observer for DriverObserver<'_> {
         strings: &StringTable,
         types: &types::TypeTable,
         symbols: &SymbolTable,
-    ) -> bool {
+    ) {
         if self.args.stats {
             print_stats(self.path, strings, types, symbols, module);
         }
-        !self.args.syntax_only
     }
 
     fn stage(
@@ -225,18 +239,16 @@ impl pipeline::Observer for DriverObserver<'_> {
         module: &ir::Module,
         types: &types::TypeTable,
         report: Option<&opt::OptReport>,
-    ) -> bool {
+    ) {
         let args = self.args;
         dump_ir(args, module, types, stage);
         if let Some(report) = report {
-            if should_dump_ir(args, stage) {
+            // An all-stage dump reports nonconvergence just once, at post-opt.
+            if (stage == "post-opt" && should_dump_ir(args, stage))
+                || args.dump_ir.as_deref() == Some(stage)
+            {
                 note_unconverged(report);
             }
-        }
-        match stage {
-            "post-opt" => !(args.dump_ir.is_some() && !should_dump_ir(args, "post-lower")),
-            "post-lower" => args.dump_ir.is_none(),
-            _ => true,
         }
     }
 

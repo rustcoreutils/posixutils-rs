@@ -133,7 +133,7 @@ changing something leaves work undone. The rules every pass follows:
 3. Write it as `run(func, ...) -> bool` and add it to `PASSES` with a comment
    saying why it sits there.
 4. Look at the result with `--dump-ir post-opt` (or `post-linearize`,
-   `post-tls`, `post-mapping`, `post-lower`, `all`). Narrow the output
+   `post-tls`, `optimized-ssa`, `post-mapping`, `post-lower`, `all`). Narrow the output
    with `--dump-ir-func <name>`.
 5. Follow the [compiler guide](../README.md#verification) at both levels.
    - unit tests in the pass's own file, which build HIR by hand
@@ -434,7 +434,7 @@ Emitted by target mapping (`arch/mapping.rs`), which expands `__int128` operatio
 | `entry` | Marks the start of the entry block; the linearizer stores the parameters to their locals after it. Emits nothing -- the back ends write the prologue themselves |
 | `nop` | No operation. A deleted instruction becomes one (`Instruction::kill`), and `remove_nops` compacts them |
 | `asm` | Inline assembly (see `AsmData`) |
-| `lifetime.end` | The lifetime of the local `lifetime_of` names ends: control falls out of the block that declared it. Named out of band, never in `src`, so it is no use and no escape; kept by DCE, dropped with its local by `mem2reg`, and read by the allocators, which let locals whose lifetimes never meet share a slot |
+| `lifetime.end` | The lifetime of the local `lifetime_of` names ends: control falls out of the block that declared it. Named out of band, never in `src`, so it is no use and no escape; kept by DCE, dropped with its local by `prune_locals`, and read by the allocators, which let locals whose lifetimes never meet share a slot |
 | `landingpad` | The exception object the unwinder hands a landing pad, in the first return register. Only ever the first instruction of a block that some call names as its `landing_pad` and no branch reaches (validator I14); a DCE root |
 
 ## Data Structures
@@ -563,11 +563,12 @@ The names are a user interface. Their order can be surprising.
 |---|---|
 | `post-linearize` | The linearizer has already constructed SSA and pruned unused local slots. The syntax-only exit is earlier, before this dump. |
 | `post-tls` | Mach-O destructor registration and dynamic TLS expansion expose calls to later passes. |
+| `optimized-ssa` | Checked SSA after optimization, before target mapping. A single-stage request stops here. |
 | `post-mapping` | Optimization **has run**. `arch::mapping::run_mapping` has legalized wide integers, library operations and software floats. `verify_mapped` checks the result. |
-| `post-opt` | Same mapped IR plus optional profiling instrumentation. The driver can report nonconvergence here. There is no dump between optimization and mapping. |
+| `post-opt` | Same mapped IR plus optional profiling instrumentation. The driver can report nonconvergence here. Bare `--dump-ir` selects this stage. |
 | `post-lower` | Deferred placeholders are resolved, edges split where needed and parallel phi copies scheduled. Lowered IR permits multiple definitions. |
 
-[validate.rs](validate.rs) checks SSA after linearization, TLS expansion
+[validate.rs](validate.rs) checks SSA after linearization, TLS expansion, optimization
 and target mapping including profiling. [lower.rs](lower.rs) checks the
 lowered form. Checks include block and pseudo indexes, cached edges, phi
 sources, width changes, landing pads and call shape. The dominance check
@@ -593,7 +594,7 @@ in that table. A pass returning `true` requests another round.
 Each `run_passes` invocation stops at convergence or 64 rounds. Settling
 unknown object sizes and then constant queries can each trigger another
 invocation. `Convergence` accumulates counts but `still_changing` describes
-the final round. `mem2reg` drops unused local slots, then the module sweep
+the final round. `prune_locals` drops unused local slots, then the module sweep
 removes dead statics. `C17_VERIFY_IR_EACH=1` checks changed passes where
 instrumented. It does not create a dump or a verifier boundary at every
 module rewrite.
@@ -604,7 +605,7 @@ module rewrite.
 |------|---------|
 | `linearize.rs` (+ `_init.rs`, `_label_diff.rs`, `_stmt.rs`, `_emit.rs`, `_atomic.rs`) | AST to IR, with every local in memory. `linearize.rs` holds functions and expressions, `_init.rs` initializers and globals, `_label_diff.rs` GNU `&&a - &&b` static initializers, `_stmt.rs` statements, `_emit.rs` shared emitters (constants, block copies, bit-fields, assignments), and `_atomic.rs` ordinary operators on `_Atomic` objects as atomic RMW loops. Marks each block-scope local's `lifetime.end` |
 | `ssa.rs` | Promotes each eligible local out of memory into SSA values. A local is eligible when it is scalar, not volatile or atomic, never has its address taken, and is only accessed whole. φs go at iterated dominance frontiers, followed by renaming over the dominator tree. Runs during linearization and can promote again after inlining |
-| `mem2reg.rs` | Despite the name, it promotes nothing: it deletes the locals no instruction names any more, with their lifetime markers, so they get no stack slot. Runs after `ssa` and again after the optimizer |
+| `prune_locals.rs` | Deletes the locals no instruction names any more, with their lifetime markers, so they get no stack slot. Runs after `ssa` and again after the optimizer |
 | `mach_o_dtors.rs` | Mach-O does not run a `destructor` listed in `__mod_term_func` for an executable, so each one is registered with `atexit` from a synthesized constructor |
 | `tls.rs` | Expands `tlsaddr` into its call for the call-based TLS models (ELF TLS descriptors, every Darwin access), so the register allocator sees the clobbers |
 | `lower.rs` | Out of SSA. It answers each remaining `constant_p` with 0 and `object_size` as unknown, splits critical edges, then eliminates φs into copies, which it sequentializes as a parallel copy |

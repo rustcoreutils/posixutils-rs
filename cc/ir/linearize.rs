@@ -9,8 +9,8 @@
 // Converts the AST to SSA-form IR: basic blocks and typed pseudo-registers.
 //
 
-use super::mem2reg::mem2reg;
 use super::memexpand::BlockOp;
+use super::prune_locals::prune_locals;
 use super::ssa::ssa_convert_with_options;
 use super::{
     conversion_raises_fp, Access, BasicBlock, BasicBlockId, CallAbiInfo, FenceScope, FpRaise,
@@ -2258,7 +2258,7 @@ impl<'a> Linearizer<'a> {
         ir_func.remove_unreachable_blocks();
         if self.run_ssa {
             ssa_convert_with_options(&mut ir_func, self.types, self.keep_debug_locals);
-            mem2reg(&mut ir_func);
+            prune_locals(&mut ir_func);
         }
         self.module.add_function(ir_func);
     }

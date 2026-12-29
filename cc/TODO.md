@@ -109,7 +109,7 @@ coverage or creates another parallel representation fails this review.
   existing ownership boundaries. Reuse checked label facts if simpler.
   Verify adjacent functions and target clones, VLA bounds evaluated once,
   forward jumps, cleanup ordering, aggregate returns and exceptional exits.
-- [ ] **C4 — IR contracts.** Separate stop decisions from notifications.
+- [x] **C4 — IR contracts.** Separate stop decisions from notifications.
   Expose optimized SSA before mapping and verify it there. Preserve existing
   dump spellings or document migration. Clarify local-slot pruning versus
   SSA promotion. Test use/definition walkers, cached edges, asm, phis,

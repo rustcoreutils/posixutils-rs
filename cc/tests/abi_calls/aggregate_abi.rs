@@ -367,7 +367,7 @@ static int t_codegen_aggregate_return_into_an_over_aligned_frame(void)
 /* codegen_discarded_two_register_struct_return: exit codes 21..30 */
 // A struct returned in registers and then **discarded**.
 //
-// `mem2reg` decides a local is dead by scanning `insn.src`. But a call
+// `prune_locals` decides a local is dead by scanning `insn.src`. But a call
 // returning a two-register struct writes its result into a `__2reg_N` local
 // and names that local's `Sym` as the instruction's *target*, not as a
 // source. When the result is used, a following `symaddr` puts the Sym in a

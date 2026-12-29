@@ -163,43 +163,48 @@ pub struct CodegenOptions<'a> {
     pub code: crate::f_options::CodeOptions,
 }
 
-/// The pipeline's points of interest to the driver: its dumps, `--stats`, and
-/// the places a dump option stops compilation early.
+/// The last work requested by a client, independent of its notifications.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum StopAfter {
+    Parse,
+    Linearize,
+    OptimizedSsa,
+    Mapping,
+    Lower,
+    Assembly,
+}
+
 pub trait Observer {
-    /// The translation unit parsed without error. `Ok(false)` stops here
-    /// without failing; `Err` fails.
+    fn stop_after(&self) -> StopAfter {
+        StopAfter::Assembly
+    }
+
     fn parsed(
         &mut self,
         _ast: &TranslationUnit,
         _strings: &StringTable,
         _types: &TypeTable,
         _symbols: &SymbolTable,
-    ) -> io::Result<bool> {
-        Ok(true)
+    ) -> io::Result<()> {
+        Ok(())
     }
 
-    /// The module was just linearized without error. `false` stops here
-    /// without failing (e.g. `-fsyntax-only`).
     fn linearized(
         &mut self,
         _module: &ir::Module,
         _strings: &StringTable,
         _types: &TypeTable,
         _symbols: &SymbolTable,
-    ) -> bool {
-        true
+    ) {
     }
 
-    /// The module reached the named stage. `report` is the optimizer's, at
-    /// `post-opt` only. Returns whether to go on.
     fn stage(
         &mut self,
         _stage: &str,
         _module: &ir::Module,
         _types: &TypeTable,
         _report: Option<&opt::OptReport>,
-    ) -> bool {
-        true
+    ) {
     }
 
     /// The assembly was generated without error; `stack_usage` is the
@@ -262,7 +267,9 @@ pub fn compile_tokens(
         return Err(failed("compilation failed"));
     }
 
-    if !observer.parsed(&ast, strings, &types, &symbols)? {
+    let stop = observer.stop_after();
+    observer.parsed(&ast, strings, &types, &symbols)?;
+    if stop == StopAfter::Parse {
         return Ok(None);
     }
 
@@ -293,7 +300,8 @@ pub fn compile_tokens(
         return Err(failed("compilation failed"));
     }
 
-    if !observer.linearized(&module, strings, &types, &symbols) {
+    observer.linearized(&module, strings, &types, &symbols);
+    if stop == StopAfter::Linearize {
         return Ok(None);
     }
 
@@ -341,6 +349,12 @@ pub fn compile_tokens(
     // folding, instcombine, SCCP, and VRP can simplify them.
     let report = opt::optimize_module(&mut module, &types, opts.optimization, target);
 
+    ir::validate::verify(&module, ir::validate::Stage::Ssa, "optimization");
+    observer.stage("optimized-ssa", &module, &types, Some(&report));
+    if stop == StopAfter::OptimizedSsa {
+        return Ok(None);
+    }
+
     // Unified target legalization pass: lowers `__int128`, libm fallbacks,
     // IEEE binary128, and software `_Float16` to a fixpoint, then verifies
     // that no illegal opcode/width survives into instruction selection.
@@ -363,14 +377,16 @@ pub fn compile_tokens(
         }
     }
 
-    if !observer.stage("post-opt", &module, &types, Some(&report)) {
+    observer.stage("post-opt", &module, &types, Some(&report));
+    if stop == StopAfter::Mapping {
         return Ok(None);
     }
 
     // Lower IR (phi elimination, etc.)
     ir::lower::lower_module(&mut module);
 
-    if !observer.stage("post-lower", &module, &types, None) {
+    observer.stage("post-lower", &module, &types, None);
+    if stop == StopAfter::Lower {
         return Ok(None);
     }
 

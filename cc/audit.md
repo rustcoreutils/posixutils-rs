@@ -183,12 +183,10 @@ with fresh counts, note visibility and stream state, even after a panic.
 `cflow`, `ctags` and `cxref` use `pipeline::parse_source` and keep their
 own raw-text passes and error recovery. The compiler shares tokenization,
 layout pragmas and parser construction, then applies its own language
-options and statement checks. In `compile_tokens`
-the observer returns a boolean at every stage but only some returns are
-acted on. Give reporting and stopping distinct contracts. Today
-`-fsyntax-only` runs the linearizer, `--dump-ast` stops sooner, and
-`post-opt` actually follows mapping. These differences matter to bug
-reduction and to the tests that claim to cover semantic errors.
+options and statement checks. The driver chooses one StopAfter point up front. Notifications report
+results. AST dumps stop after checking, syntax-only runs linearization,
+and optimized-ssa exposes verified IR immediately before mapping.
+The legacy post-opt dump includes mapping and profiling.
 
 ### Representation and front end
 
@@ -241,8 +239,7 @@ types, edges and phis. Its dominance check skips functions containing
 address-taken blocks and uses without a unique recorded definition.
 That is a boundary on what verification proves. Require targeted tests
 there before widening code motion. `ssa.rs` promotes variables.
-`mem2reg.rs` only removes unreferenced local slots. Rename the latter
-when touching this boundary.
+`prune_locals.rs` removes unreferenced slots and their lifetime markers.
 
 The existing optimizer already covers most high-value scalar work.
 `dataflow.rs` shares worklists and executable edges between SCCP and

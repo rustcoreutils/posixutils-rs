@@ -210,7 +210,7 @@ fn test_valist_local_not_indirect() {
         items: vec![ExternalDecl::FunctionDef(func)],
     };
 
-    // Use linearize_no_ssa so mem2reg doesn't drop the unused local before
+    // Use linearize_no_ssa so prune_locals doesn't drop the unused local before
     // we get to inspect it (this test checks the linearizer's storage shape,
     // not what later passes do with an unused declaration).
     let module = linearize_no_ssa(&tu, &ctx.types, &ctx.strings, &ctx.symbols);

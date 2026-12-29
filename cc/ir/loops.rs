@@ -120,8 +120,17 @@ fn array(f: &Function, l: &Counted, addr: PseudoId, shift: u32) -> Option<Pseudo
 fn bulk(f: &mut Function, t: &TypeTable, l: &Counted) -> Option<()> {
     let b = &f.blocks[l.body];
     let mut store = None;
+    let mut load = None;
     for i in &b.insns {
         match i.op {
+            Opcode::Load
+                if load.is_none()
+                    && store.is_none()
+                    && !i.is_volatile_access()
+                    && i.offset == 0 =>
+            {
+                load = Some(i)
+            }
             Opcode::Store if store.is_none() && !i.is_volatile_access() && i.offset == 0 => {
                 store = Some(i)
             }
@@ -136,14 +145,35 @@ fn bulk(f: &mut Function, t: &TypeTable, l: &Counted) -> Option<()> {
         }
     }
     let s = store?;
-    if !matches!(s.size.get(), 8 | 16 | 32 | 64)
-        || !t.is_integer(s.typ?)
-        || f.const_val(s.src[1])? != 0
-    {
+    if !matches!(s.size.get(), 8 | 16 | 32 | 64) || !t.is_integer(s.typ?) {
         return None;
     }
     let shift = (s.size.get() / 8).ilog2();
     let dest = array(f, l, s.src[0], shift)?;
+    let zero = f.blocks[l.pre].insns[l.start].src[0];
+    let (op, second) = if let Some(read) = load {
+        if read.target != Some(s.src[1]) || read.size != s.size || !t.is_integer(read.typ?) {
+            return None;
+        }
+        let source = array(f, l, read.src[0], shift)?;
+        // Restrict on the destination forbids a competing read through
+        // another parameter during a defined execution of this loop.
+        if source == dest
+            || !t
+                .modifiers(f.arg_value_type(dest, t)?)
+                .contains(crate::types::TypeModifiers::RESTRICT)
+        {
+            return None;
+        }
+        (Opcode::Memcpy, source)
+    } else if f.const_val(s.src[1])? == 0 {
+        (Opcode::Memset, zero)
+    } else {
+        return None;
+    };
+    if crate::builtins::bare_builtin_disabled(op.name()) {
+        return None;
+    }
     // No value defined by the replaced loop may escape it.
     let internal: std::collections::HashSet<_> = b
         .insns
@@ -160,7 +190,7 @@ fn bulk(f: &mut Function, t: &TypeTable, l: &Counted) -> Option<()> {
     }) {
         return None;
     }
-    let zero = f.blocks[l.pre].insns[l.start].src[0];
+
     f.blocks[l.pre].insns[l.start].kill();
     let head = &mut f.blocks[l.header].insns;
     head[0].kill();
@@ -176,9 +206,9 @@ fn bulk(f: &mut Function, t: &TypeTable, l: &Counted) -> Option<()> {
     let bytes = f.create_reg_pseudo();
     let scale = f.create_const_pseudo(1 << shift);
     let length = Instruction::binop(Opcode::Mul, bytes, n, scale, t.ulong_id, wide);
-    let call = Instruction::new(Opcode::Memset)
-        .with_func("memset")
-        .with_src3(dest, zero, bytes)
+    let call = Instruction::new(op)
+        .with_func(op.name())
+        .with_src3(dest, second, bytes)
         .with_type_and_size(t.void_ptr_id, wide);
     let body = &mut f.blocks[l.body];
     body.insns = vec![extend, length, call, Instruction::br(l.exit)];

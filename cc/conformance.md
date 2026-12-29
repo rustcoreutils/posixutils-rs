@@ -65,7 +65,8 @@ owns link ordering and library resolution. `token/` owns preprocessing.
 | Operand order, `-l` | H | `driver::driver_core::driver_library_order_is_significant` | Reversing libraries changes which definition wins. | Mixed explicit archive and shared library operands |
 | Archive search | H | `driver::driver_core::driver_library_named_before_its_user_does_not_resolve` | A library searched too early leaves the later reference unresolved. | Repeated search and cyclic dependencies |
 | Standard libraries | L | `driver::conformance::library_interfaces` | Link and call interfaces separately with `-l c`, `m`, `rt`, `pthread` and `xnet`. | Remaining interfaces and installed environment |
-| Lex and yacc | H | `driver::driver_core::driver_finds_every_standard_library` | All seven names link an empty program. | F4. Run generated programs with default and supplied hooks. The audited yacc link lacks `yyerror`. |
+| Lex and yacc | H | `driver::driver_core::driver_finds_every_standard_library` | All seven names link an empty program. | Check availability on each SDK. |
+| Generator libraries | H | `driver::conformance::generator_library_fallback` | Exercise both main functions, yywrap, yyerror, overrides and search order. | Run [installed tools](scripts/c17_generators.sh) per release host |
 | Library overrides | H | `driver::driver_core::driver_prefers_a_supplied_standard_library` | Honor an explicit search path. | Multiple directories with competing versions |
 | Errors and stderr | H | `driver::driver_core::driver_still_fails_on_a_missing_ordinary_library` | Missing ordinary library gives nonzero status. | Check diagnostics and output cleanup for each tool failure |
 | Consequences of errors | H | `driver::driver_core::driver_continues_past_a_failing_operand` | Fail overall but compile the valid later operand. | Error combinations involving preprocessed files |

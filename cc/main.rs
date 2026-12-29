@@ -1053,6 +1053,7 @@ fn link_objects(
     // resolved against the paths that precede its `-l` and no others
     // (POSIX c17, OPTIONS, -l).
     let mut lib_paths_so_far: Vec<String> = Vec::new();
+    let mut archives = Vec::new();
     for item in link_line {
         match item {
             LinkItem::Object(p) => {
@@ -1063,12 +1064,16 @@ fn link_objects(
                 link_cmd.arg(format!("-L{}", d));
             }
             LinkItem::Library(l) => {
-                // One of the seven POSIX standard libraries that this host
-                // does not ship is satisfied by libc, which the host driver
-                // links anyway -- so the name is dropped rather than passed on
-                // to fail. Every other name goes through untouched.
                 if linkargs::drop_standard_library(l, &lib_paths_so_far) {
-                    if args.verbose {
+                    if let Some(bytes) = linkargs::generator_archive(l) {
+                        let mut archive = plib::tmp::Builder::new()
+                            .prefix("c17-")
+                            .suffix(".a")
+                            .tempfile()?;
+                        archive.write_all(bytes)?;
+                        link_cmd.arg(archive.path());
+                        archives.push(archive);
+                    } else if args.verbose {
                         eprintln!(
                             "c17: {}: -l {}",
                             gettext("standard library provided by the C library"),

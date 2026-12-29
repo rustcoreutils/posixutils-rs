@@ -140,8 +140,11 @@ linked on this host. The gap depends on the installed environment.
 
 **Conformance follow-up.** The [inventory](conformance.md) maps F2–F4
 to acceptance tests and outstanding requirements. Linux now has separate
-runtime probes for five library names. Generated lex and yacc programs
-still need the B4 work.
+runtime probes for five library names. The [generator check](scripts/c17_generators.sh)
+passes the original F4 case and combines the workspace generators with
+an installed compiler. The driver supplies missing generator libraries
+from embedded archives. The integration test forces both fallbacks,
+reverses library order and checks a user-supplied `liby.a`.
 
 ### F5. The regression comparison can silently lose cases
 

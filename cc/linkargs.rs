@@ -74,14 +74,25 @@ pub const POSIX_STANDARD_LIBRARIES: &[&str] = &["c", "l", "m", "pthread", "rt", 
 /// whatever target c17 was asked for.
 const LIBRARY_SUFFIXES: &[&str] = &["so", "a", "dylib", "tbd"];
 
-/// Whether `-l <name>` must be dropped rather than handed to the linker.
+/// Archives for the POSIX generator hooks when the native toolchain
+/// supplies none. The caller keeps the archive at the original -l position.
+pub fn generator_archive(name: &str) -> Option<&'static [u8]> {
+    match name {
+        #[cfg(unix)]
+        "l" => Some(include_bytes!(concat!(env!("OUT_DIR"), "/libc17_l.a"))),
+        #[cfg(unix)]
+        "y" => Some(include_bytes!(concat!(env!("OUT_DIR"), "/libc17_y.a"))),
+        _ => None,
+    }
+}
+
+/// Whether the driver must satisfy `-l <name>` itself.
 ///
 /// Only the seven standard names are ever dropped, and only when the host has
 /// no such library in either form. Anything else — a name the user chose, or a
 /// standard name the host really does provide — is forwarded untouched, so
-/// this cannot mask a genuine "cannot find -lfoo". Dropping is the whole
-/// mechanism: on the platforms where these come up missing, the interfaces are
-/// in the C library, which the host driver links unconditionally.
+/// this cannot mask a genuine "cannot find -lfoo". The generator hooks
+/// require archives. Other missing standard names resolve through libc.
 ///
 /// `lib_paths` is the `-L` directories seen *before* this `-l`, per c17,
 /// OPTIONS, -l — a later `-L` cannot satisfy an earlier `-l`.

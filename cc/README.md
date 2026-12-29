@@ -112,6 +112,30 @@ at its owner. For external comparisons see [torture](scripts/c17_torture.sh),
 Record the external revision, target, options and skips with results.
 Follow [CONTRIBUTING](../CONTRIBUTING.md) for formatting and linting.
 
+### Linking generated scanners and parsers
+
+The Unix build uses the workspace's existing `cc` build tool to embed
+two small archives in `c17`. A preceding `-L` directory or a host library
+takes priority. If the host lacks `libl` or `liby`, the driver supplies the
+matching archive at that point in the link. Each hook is a separate member
+so an application can replace `main`, `yywrap` or `yyerror` independently.
+No auxiliary files need installation.
+
+Use the [project scanner](../dev/lex/README.md) and
+[parser generator](../dev/yacc/README.md) together as follows. The two
+defines disable the scanner's standalone defaults. Put `-ly` first to
+select the parser's `main`.
+
+```sh
+lex scan.l
+yacc parse.y
+c17 -DYY_NO_DEFAULT_MAIN -DYY_NO_DEFAULT_YYWRAP y.tab.c lex.yy.c -ly -ll
+```
+
+To verify an installation containing all three tools, run
+`nice cc/scripts/c17_generators.sh /path/to/bin`. It generates and builds
+programs in an empty temporary directory with default and custom hooks.
+
 ### Refactor comparisons
 
 Before and after a refactor, run the [behavior check](scripts/c17_behavior.sh)

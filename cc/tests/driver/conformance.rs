@@ -415,3 +415,66 @@ fn strict_extension_diagnostics() {
     ]);
     assert!(r.success && r.stderr.is_empty(), "{}", r.stderr);
 }
+
+#[cfg(unix)]
+#[test]
+fn generator_library_fallback() {
+    use std::os::unix::fs::PermissionsExt;
+    let w = WorkDir::new("generator_libs");
+    // Exercise both archives even on hosts that ship libfl or liby.
+    let cc = w.write(
+        "cc-probe",
+        r#"#!/bin/sh
+case "$1" in
+    -print-file-name=lib[ly].*) echo "${1#*=}" ;;
+    *) exec cc "$@" ;;
+esac
+"#,
+    );
+    std::fs::set_permissions(&cc, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let exe = w.join("program");
+    let link = |source: &str, flags: &[&str]| {
+        let result = Command::new(env!("CARGO_BIN_EXE_c17"))
+            .env("C17_HOST_CC", &cc)
+            .current_dir(w.path())
+            .arg(w.write("test.c", source))
+            .args(flags)
+            .arg("-o")
+            .arg(&exe)
+            .output()
+            .unwrap();
+        assert!(result.status.success(), "{result:?}");
+        Command::new(&exe).output().unwrap()
+    };
+    let both = r#"
+#include <stdio.h>
+int yywrap(void);
+int yylex(void) { puts("lex"); return yywrap() != 1; }
+int yyparse(void) { puts("yacc"); return yywrap() != 1; }
+"#;
+    for (order, want) in [(["-ly", "-ll"], "yacc\n"), (["-ll", "-ly"], "lex\n")] {
+        let r = link(both, &order);
+        assert!(r.status.success());
+        assert_eq!(r.stdout, want.as_bytes());
+    }
+    let own = r#"
+void yyerror(const char *);
+int yywrap(void) { return 42; }
+int main(void) { yyerror("message %s"); return yywrap() != 42; }
+"#;
+    let r = link(own, &["-ly", "-ll"]);
+    assert!(r.status.success());
+    assert_eq!(r.stderr, b"message %s\n");
+    let lib = w.write("hook.c", "void yyerror(const char *s) { (void)s; }\n");
+    let obj = w.join("hook.o");
+    assert!(run_c17(&["-c", &s(&lib), "-o", &s(&obj)]).success);
+    assert!(Command::new("ar")
+        .arg("rcs")
+        .arg(w.join("liby.a"))
+        .arg(obj)
+        .status()
+        .unwrap()
+        .success());
+    let r = link(own, &["-L.", "-ly"]);
+    assert!(r.status.success() && r.stderr.is_empty(), "{r:?}");
+}

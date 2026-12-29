@@ -68,7 +68,7 @@ These fixes can proceed independently of broad source reorganization.
   `--strict` warn and continue where safe, with `-pedantic-errors` to
   reject. Keep existing default diagnostics. Test stderr, location, exit
   status and valid neighboring constructs, including system headers.
-- [ ] **B4 — Host library contract (F4).** Run generated lex and yacc
+- [x] **B4 — Host library contract (F4).** Run generated lex and yacc
   programs with and without application-supplied hooks, including default
   `main`. Supply missing runtime services through the smallest appropriate
   packaging or driver solution. Preserve user `-L` precedence and avoid

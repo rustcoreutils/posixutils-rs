@@ -141,7 +141,7 @@ The [approved scorecard](optimization.md) ranks 80 capabilities. The
 four reference builds pass the independent observer. See [measurements](optimization-results.md)
 for the baseline and the one-at-a-time experiments. At `02c0678a`
 x86-64 reached **172/214** and AArch64 **176/217**. Stop adding
-optimizations. Section E is next.
+optimizations.
 
 - [x] **Propose the scorecard for maintainer review before scoring.**
   Inventory the optimization techniques used by pinned GCC and Clang/LLVM
@@ -173,19 +173,23 @@ optimizations. Section E is next.
 
 ## E. Bound pathological behavior
 
+[Measurements and reproducers](scaling.md) cover seven compiler probes,
+three generated loops and the CPython and GCC frame comparison.
+Recheck any new outliers during Debian qualification in F.
+
 - [x] **Allocator (F6).** See the [audit](audit.md) for measurements.
   Use sparse interference storage and walk live candidates. Check edges
   and coloring against reference graphs, keep the assignment verifier,
   and test deterministic output, high pressure and stack-slot conflicts.
   Both targets completed the 32,000-branch probe under its original limit.
-- [ ] **Compiler growth.** Exercise macro expansion, nested expressions,
+- [x] **Compiler growth.** Exercise macro expansion, nested expressions,
   wide initializers, switches, CFG joins, inline chains and many locals.
   Track time, peak RSS, stack, IR growth and every iteration cap hit,
   including earlier rounds hidden by builtin settlement. Double input
   size repeatedly. Investigate sustained near-quadratic growth where
   output and live work grow linearly. Bound optional analyses and fall
   back conservatively. Required translation limits still apply.
-- [ ] **Generated code.** Compare frame sizes, emitted text, hot-loop
+- [x] **Generated code.** Compare frame sizes, emitted text, hot-loop
   operations and runtime on representative programs against the previous
   release and a host compiler. Investigate stack exhaustion, runaway
   spills, code duplication, repeated helper calls and asymptotic slowdowns.

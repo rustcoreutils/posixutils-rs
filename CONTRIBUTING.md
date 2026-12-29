@@ -60,6 +60,15 @@ cargo clippy --all-targets         # must be warning-free, as in CI
 cargo fmt --all -- --check         # must pass, as in CI
 ```
 
+### Continuous integration
+
+The Rust workflow runs on pull requests, pushes to `main` and `v*` tags.
+Use **Run workflow** to test a branch before opening a PR. The native
+jobs use the committed lockfile. Weekly coverage also runs the extended
+c17 matrix with IR verification, Clang and AArch64 emulation required.
+Container PR jobs build and smoke-test both architectures. Publishing
+runs after successful Rust push checks on `main` or directly on `v*` tags.
+
 ### Source layout
 
 Workspace crates by category: `text/`, `fs/`, `process/`, `awk/`, `sh/`,

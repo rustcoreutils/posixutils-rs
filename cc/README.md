@@ -113,6 +113,12 @@ at its owner. For external comparisons see [torture](scripts/c17_torture.sh),
 Record the external revision, target, options and skips with results.
 Follow [CONTRIBUTING](../CONTRIBUTING.md) for formatting and linting.
 
+### Scaling checks
+
+Use [the scaling guide](scaling.md) to reproduce compiler growth, frame
+and loop comparisons. With `-S --stats`, stderr includes three instruction
+counts and one note per optimizer cutoff.
+
 ### Optimization comparisons
 
 The [approved optimization scorecard](optimization.md) pairs each

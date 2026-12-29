@@ -251,10 +251,10 @@ source constant-expression legality, arithmetic evaluation and runtime
 speculation into one predicate. They answer different questions.
 
 `opt.rs` schedules 14 passes per round with up to three separately bounded
-runs after builtin settlement. `still_changing` is cleared each round.
-An earlier cap can disappear from the final report. `inline.rs` already
-limits ordinary growth. Track cap hits and growth before changing the
-scheduler. There is no evidence here that a general analysis manager,
+runs spanning builtin settlement. Each capped run now has a separate
+report. [Scaling checks](scaling.md) use `--stats` to count those reports
+and compare IR growth. `inline.rs` limits ordinary growth.
+There is no evidence here that a general analysis manager,
 another IR or a full global code motion framework would pay for itself.
 
 After the scalar rounds, `ir/memexpand.rs` combines constant byte
@@ -374,8 +374,8 @@ A second probe read 512 volatile unsigned elements into separate locals
 before summing them. Both compilers took 0.07 seconds per target and
 produced identical assembly. The sum of 0 through 511 was 130,816 on
 x86-64 and under AArch64 QEMU. Keep one graph representation for now.
-Truly dense graphs still need storage for every neighbor. The separate
-local-slot conflict matrix and DSE bitsets were unchanged.
+Truly dense graphs still need storage for every neighbor. Section E later bounded
+the separate local-slot matrix. DSE uses its own bitsets.
 
 ## Verification record
 
@@ -401,6 +401,6 @@ described a removed fallback pass and silent opcode defaults. The
 attribute guide named a removed conditional evaluator. The revised guides
 point to the executing code. Extension tables remain references, with
 individual rows subject to verification. When implementing the plan also
-correct stale comments in `Cargo.toml` (test matrix), `pipeline.rs`
+correct stale comments in `pipeline.rs`
 (`-O0`), `ir/validate.rs` (invariant list and backend catch-alls) and
 the target `regalloc.rs` files (verification described as debug-only).

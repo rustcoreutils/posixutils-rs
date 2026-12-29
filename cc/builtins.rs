@@ -703,9 +703,12 @@ thread_local! {
     static GNU89_INLINE: Cell<bool> = const { Cell::new(false) };
 }
 
-/// Select GNU89 inline semantics for every `inline` function.
-pub fn set_gnu89_inline(on: bool) {
-    GNU89_INLINE.set(on);
+/// Replace all builtin policy for this invocation.
+pub fn configure(freestanding: bool, disabled: bool, names: &[String], gnu89: bool) {
+    FREESTANDING.set(freestanding);
+    NO_BUILTIN.set(disabled || freestanding);
+    NO_BUILTIN_FUNCS.replace(names.iter().cloned().collect());
+    GNU89_INLINE.set(gnu89);
 }
 
 /// Does an `inline` function without the attribute take the GNU89 rule?
@@ -713,25 +716,9 @@ pub fn gnu89_inline() -> bool {
     GNU89_INLINE.get()
 }
 
-/// Say the unit is compiled for a freestanding environment
-/// (`-ffreestanding`): `__STDC_HOSTED__` is 0.
-pub fn set_freestanding() {
-    FREESTANDING.set(true);
-}
-
 /// Whether the unit is compiled for a freestanding environment.
 pub fn freestanding() -> bool {
     FREESTANDING.get()
-}
-
-/// Turn off all non-reserved builtins (`-fno-builtin`).
-pub fn set_no_builtin() {
-    NO_BUILTIN.set(true);
-}
-
-/// Record the `-fno-builtin-NAME` set.
-pub fn set_no_builtin_funcs(names: std::collections::HashSet<String>) {
-    NO_BUILTIN_FUNCS.replace(names);
 }
 
 /// Is the bare spelling `name` disabled?

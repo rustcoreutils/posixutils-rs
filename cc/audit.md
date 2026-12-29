@@ -173,15 +173,12 @@ commands and failure recovery. `driver/args.rs` rewrites compatibility
 arguments for clap. `driver/config.rs` resolves target, preprocessor and
 code generation choices. `linkargs.rs` retains order that grouped flags
 cannot recover. Preserve ordered link operands, including repeated names.
-Separate planning from execution where the driver currently rediscovers
-phase and output choices. Avoid building a second driver for tests.
-
-The byte-to-token entry clears streams. Error counts are reset separately
-by the operand loop. `apply_thread_switches` sets several one-way
-thread-local flags. `test_compile::compile` isolates each call on a new
-thread. This works for the CLI but makes reuse order-sensitive. Keep a
-single invocation boundary and a smaller per-input reset. Do not thread a
-new context argument through every routine just to eliminate globals.
+The driver decides once whether sources need object files and whether to
+link. The pure link planner substitutes object paths by position in the
+original LinkArg stream so repeated inputs stay distinct. File identity
+checks and host I/O stay in the driver. Invocation setup replaces diagnostic
+policy and target resolution replaces builtin policy. Each operand starts
+with fresh counts, note visibility and stream state, even after a panic.
 
 `cflow`, `ctags` and `cxref` repeat token preparation, pragma extraction
 and parser setup. They have different recovery and output needs. Share the

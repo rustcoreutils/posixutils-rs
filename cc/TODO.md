@@ -95,7 +95,7 @@ change in implementation lines. Count tests, headers and documentation
 separately. A smaller diff that hides rules in generated code, removes
 coverage or creates another parallel representation fails this review.
 
-- [ ] **C1 — Invocation.** Separate ordered operand/output decisions from
+- [x] **C1 — Invocation.** Separate ordered operand/output decisions from
   host I/O. Give diagnostic and builtin state explicit invocation and file
   lifetimes. Test two invocations on the same thread with opposite switches,
   failed then valid files and repeated link operands.

@@ -477,7 +477,7 @@ thread_local! {
     static OPTED_IN_GROUPS: RefCell<std::collections::HashSet<&'static str>> =
         RefCell::new(std::collections::HashSet::new());
 
-    /// `-fpermissive`; see [`set_permissive`].
+    /// `-fpermissive`; see [`permissive`].
     static PERMISSIVE: Cell<bool> = const { Cell::new(false) };
 
     /// `-pedantic` and its relatives; see [`Pedantic`].
@@ -692,9 +692,22 @@ pub fn without_warnings<R>(f: impl FnOnce() -> R) -> R {
     result
 }
 
-/// Suppress warning output for the rest of this thread's compilation (`-w`).
-pub fn suppress_warnings() {
-    SUPPRESS_WARNINGS.set(true);
+/// Replace the previous invocation's diagnostic policy.
+pub fn begin_invocation(quiet: bool, permissive: bool, show: bool, options: &[&str]) {
+    begin_file();
+    SUPPRESS_WARNINGS.set(quiet);
+    PERMISSIVE.set(permissive);
+    SHOW_OPTION.set(show);
+    set_warning_options(options);
+}
+
+/// Start clean even after an aborted operand that skipped finish_unit.
+pub fn begin_file() {
+    reset_counts();
+    clear_streams();
+    PROMOTED.set(0);
+    SHOWN.set(0);
+    LAST_SHOWN.set(false);
 }
 
 /// The warning groups the `-W<name>` options in `names` leave off, folded
@@ -917,13 +930,6 @@ fn emit_line(line: String) {
 /// line -- it rejects both by default too, and its own testsuite marks the
 /// cases that need them with `-fpermissive` or `-std=gnu89` rather than
 /// expecting them to compile.
-///
-/// Turns it on for the rest of this thread's compilation.
-pub fn set_permissive() {
-    PERMISSIVE.set(true);
-}
-
-/// Is `-fpermissive` in effect?
 pub fn permissive() -> bool {
     PERMISSIVE.get()
 }
@@ -1289,12 +1295,6 @@ fn give_warning_with_promotion(
         None => option_tag("-Werror"),
     };
     do_diag(DiagLevel::Error, pos, &format!("{msg}{tag}"));
-}
-
-/// `-fdiagnostics-show-option` (the default) or its `-fno-` form, for the
-/// rest of this thread's compilation.
-pub fn set_show_option(show: bool) {
-    SHOW_OPTION.set(show);
 }
 
 /// The ` [<option>]` gcc appends to a diagnostic an option controls, or
@@ -1830,10 +1830,10 @@ mod tests {
         assert_eq!(warning_tag(Some("format")), " [-Wformat=]");
         assert_eq!(warning_tag(None), "");
         assert_eq!(warning_tag(Some(crate::f_options::UNSUPPORTED_WARNING)), "");
-        set_show_option(false);
+        SHOW_OPTION.set(false);
         assert_eq!(warning_tag(Some("overflow")), "");
         assert_eq!(option_tag("-Werror"), "");
-        set_show_option(true);
+        SHOW_OPTION.set(true);
     }
 
     /// `-Werror=pedantic` turns `-Wpedantic` on, as gcc's does, without

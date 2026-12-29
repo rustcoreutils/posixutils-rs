@@ -888,9 +888,9 @@ fn test_inline_predefine_follows_gnu89_inline() {
     let input =
         "#ifdef __GNUC_GNU_INLINE__\ngnu\n#endif\n#ifdef __GNUC_STDC_INLINE__\nstdc\n#endif\n";
     let run = |gnu89| {
-        crate::builtins::set_gnu89_inline(gnu89);
+        crate::builtins::configure(false, false, &[], gnu89);
         let (tokens, idents) = preprocess_str(input);
-        crate::builtins::set_gnu89_inline(false);
+        crate::builtins::configure(false, false, &[], false);
         get_token_strings(&tokens, &idents)
     };
     assert_eq!(run(false), ["stdc"]);

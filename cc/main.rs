@@ -20,7 +20,7 @@ use posixutils_cc::driver::{
 };
 use posixutils_cc::f_options::{self, Effect};
 use posixutils_cc::ir;
-use posixutils_cc::linkargs;
+use posixutils_cc::linkargs::{self, LinkArg};
 use posixutils_cc::opt;
 use posixutils_cc::os;
 use posixutils_cc::parse;
@@ -919,22 +919,6 @@ fn process_file(
     })
 }
 
-/// One entry on the resolved link line.
-///
-/// This is `linkargs::LinkArg` after each source operand has been replaced by
-/// the object it compiled to, and each non-link operand dropped.
-enum LinkItem {
-    Object(String),
-    LibPath(String),
-    Library(String),
-    RunPath(String),
-    /// An argument for the host driver's link step -- `-Wl,...`, `-pthread`,
-    /// `-rdynamic` -- in its place among the others: `-Wl,--whole-archive`
-    /// governs the archives after it.
-    Flag(String),
-}
-
-/// How `-s` removes the symbol table from the linked executable.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum StripBy {
     /// The linker does it: `-s` is passed through to GNU ld.
@@ -1006,7 +990,7 @@ fn link_pie(args: &Args, target: &Target) -> bool {
 
 /// Link `link_line` into `exe_file`, preserving the order given.
 fn link_objects(
-    link_line: &[LinkItem],
+    link_line: &[LinkArg],
     exe_file: &str,
     args: &Args,
     target: &Target,
@@ -1056,14 +1040,14 @@ fn link_objects(
     let mut archives = Vec::new();
     for item in link_line {
         match item {
-            LinkItem::Object(p) => {
+            LinkArg::Operand(p) => {
                 link_cmd.arg(p);
             }
-            LinkItem::LibPath(d) => {
+            LinkArg::LibPath(d) => {
                 lib_paths_so_far.push(d.clone());
                 link_cmd.arg(format!("-L{}", d));
             }
-            LinkItem::Library(l) => {
+            LinkArg::Library(l) => {
                 if linkargs::drop_standard_library(l, &lib_paths_so_far) {
                     if let Some(bytes) = linkargs::generator_archive(l) {
                         let mut archive = plib::tmp::Builder::new()
@@ -1084,12 +1068,12 @@ fn link_objects(
                 }
                 link_cmd.arg(format!("-l{}", l));
             }
-            LinkItem::RunPath(d) => {
+            LinkArg::RunPath(d) => {
                 // Pass via `-Xlinker` rather than `-Wl,-rpath,<d>` so commas in
                 // the directory path are not split into extra linker options.
                 link_cmd.args(["-Xlinker", "-rpath", "-Xlinker", d]);
             }
-            LinkItem::Flag(f) => {
+            LinkArg::Flag(f) => {
                 link_cmd.arg(f);
             }
         }
@@ -1584,55 +1568,40 @@ fn check_output_not_input(operands: &[Operand], args: &Args, link_phase: bool) {
 /// every `-L`, then every `-l`, then every `-R`) rather than emitting a
 /// scrambled link line.
 fn build_link_line(
-    scanned: &[linkargs::LinkArg],
+    scanned: &[LinkArg],
     args: &Args,
     operand_objects: &[Option<String>],
-) -> Vec<LinkItem> {
-    let scanned_operands: Vec<&String> = scanned
+) -> Vec<LinkArg> {
+    let ordering_recovered = scanned
         .iter()
         .filter_map(|a| match a {
-            linkargs::LinkArg::Operand(p) => Some(p),
+            LinkArg::Operand(p) => Some(p),
             _ => None,
         })
-        .collect();
-
-    let ordering_recovered = scanned_operands.len() == args.files.len()
-        && scanned_operands
-            .iter()
-            .zip(&args.files)
-            .all(|(a, b)| *a == b);
+        .eq(&args.files);
 
     if !ordering_recovered {
-        let mut out: Vec<LinkItem> = operand_objects
+        let mut out: Vec<LinkArg> = operand_objects
             .iter()
             .flatten()
             .cloned()
-            .map(LinkItem::Object)
+            .map(LinkArg::Operand)
             .collect();
-        out.extend(args.lib_paths.iter().cloned().map(LinkItem::LibPath));
-        out.extend(args.libraries.iter().cloned().map(LinkItem::Library));
-        out.extend(args.run_paths.iter().cloned().map(LinkItem::RunPath));
-        out.extend(args.linker_flags.iter().cloned().map(LinkItem::Flag));
+        out.extend(args.lib_paths.iter().cloned().map(LinkArg::LibPath));
+        out.extend(args.libraries.iter().cloned().map(LinkArg::Library));
+        out.extend(args.run_paths.iter().cloned().map(LinkArg::RunPath));
+        out.extend(args.linker_flags.iter().cloned().map(LinkArg::Flag));
         return out;
     }
 
-    let mut out = Vec::new();
-    let mut operand_idx = 0;
-    for item in scanned {
-        match item {
-            linkargs::LinkArg::Operand(_) => {
-                if let Some(Some(obj)) = operand_objects.get(operand_idx) {
-                    out.push(LinkItem::Object(obj.clone()));
-                }
-                operand_idx += 1;
-            }
-            linkargs::LinkArg::LibPath(d) => out.push(LinkItem::LibPath(d.clone())),
-            linkargs::LinkArg::Library(l) => out.push(LinkItem::Library(l.clone())),
-            linkargs::LinkArg::RunPath(d) => out.push(LinkItem::RunPath(d.clone())),
-            linkargs::LinkArg::Flag(f) => out.push(LinkItem::Flag(f.clone())),
-        }
-    }
-    out
+    let mut objects = operand_objects.iter();
+    scanned
+        .iter()
+        .filter_map(|item| match item {
+            LinkArg::Operand(_) => objects.next()?.clone().map(LinkArg::Operand),
+            flag => Some(flag.clone()),
+        })
+        .collect()
 }
 
 /// The stack the compiler runs on.
@@ -1944,14 +1913,15 @@ fn compile_main() -> Result<(), Box<dyn std::error::Error>> {
         std::process::exit(1);
     }
 
-    let link_phase = !args.compile_only
-        && !args.asm_only
+    let emit_object = !args.asm_only
         && !args.preprocess_only
         && !args.dependencies_replace_output()
         && !args.dump_tokens
         && !args.dump_ast
         && !args.syntax_only
         && args.dump_ir.is_none();
+
+    let link_phase = emit_object && !args.compile_only;
 
     // DRIVER-1: refuse any output path that resolves to the same regular file
     // (by `(dev, ino)`) as an input operand BEFORE opening or truncating any
@@ -2013,6 +1983,7 @@ fn compile_main() -> Result<(), Box<dyn std::error::Error>> {
                 continue;
             }
         }
+        diag::begin_file();
         CURRENT_OPERAND.with(|c| *c.borrow_mut() = Some(op.path.clone()));
         let step = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match op.kind {
             OperandKind::Foreign(why) => {
@@ -2036,7 +2007,6 @@ fn compile_main() -> Result<(), Box<dyn std::error::Error>> {
                         pp_failed = true;
                     }
                 }
-                diag::reset_counts();
             }
             OperandKind::Asm if args.asm_only => {
                 // `-S` stops before assembly: plain `.s` needs nothing, while
@@ -2048,7 +2018,6 @@ fn compile_main() -> Result<(), Box<dyn std::error::Error>> {
                         eprintln!("c17: {}: {}", op.path, plib::diag::io_error_text(&e));
                         failed = true;
                     }
-                    diag::reset_counts();
                 }
             }
             OperandKind::Asm => {
@@ -2067,35 +2036,25 @@ fn compile_main() -> Result<(), Box<dyn std::error::Error>> {
                         failed = true;
                     }
                 }
-                diag::reset_counts();
             }
             OperandKind::Source => {
-                let needs_scratch = !args.preprocess_only
-                    && !args.dependencies_replace_output()
-                    && !args.dump_tokens
-                    && !args.dump_ast
-                    && !args.syntax_only
-                    && !args.asm_only
-                    && args.dump_ir.is_none();
-                let result = if needs_scratch {
-                    scratch.path().and_then(|dir| {
-                        let obj_name = source_object_name(&op.path, &args, dir, idx);
-                        let mut outputs = Outputs {
-                            object: &obj_name,
-                            preprocessed: &mut *pp_out.writer,
-                        };
-                        process_file(&op.path, &args, &target, &mut outputs, dir, idx)
-                    })
+                let dir = if emit_object {
+                    scratch.path()
                 } else {
-                    let obj_name = ObjectName::Temp(String::new());
+                    Ok(Path::new(""))
+                };
+                let result = dir.and_then(|dir| {
+                    let obj_name = if emit_object {
+                        source_object_name(&op.path, &args, dir, idx)
+                    } else {
+                        ObjectName::Temp(String::new())
+                    };
                     let mut outputs = Outputs {
                         object: &obj_name,
                         preprocessed: &mut *pp_out.writer,
                     };
-                    process_file(&op.path, &args, &target, &mut outputs, Path::new(""), idx)
-                };
-                // gcc's "warnings being treated as errors" closes the unit's
-                // own diagnostics, ahead of the driver's verdict on it.
+                    process_file(&op.path, &args, &target, &mut outputs, dir, idx)
+                });
                 diag::finish_unit();
                 match result {
                     Ok(Compiled::Nothing) => {
@@ -2119,7 +2078,6 @@ fn compile_main() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 // Error state is global and sticky, so clear it before the
                 // next operand — otherwise one bad file fails all the rest.
-                diag::reset_counts();
             }
         }));
         CURRENT_OPERAND.with(|c| *c.borrow_mut() = None);
@@ -2127,7 +2085,6 @@ fn compile_main() -> Result<(), Box<dyn std::error::Error>> {
             had_ice = true;
             failed = true;
             pp_failed = true;
-            diag::reset_counts();
         }
     }
 
@@ -2136,7 +2093,7 @@ fn compile_main() -> Result<(), Box<dyn std::error::Error>> {
     // Something for the linker: an object, or one of the options gcc counts
     // as an input file.
     let has_input =
-        args.has_link_input() || link_line.iter().any(|i| matches!(i, LinkItem::Object(_)));
+        args.has_link_input() || link_line.iter().any(|i| matches!(i, LinkArg::Operand(_)));
 
     if !failed && link_phase && has_input {
         let exe_file = args.output.clone().unwrap_or_else(|| "a.out".to_string());
@@ -3277,11 +3234,25 @@ mod tests {
         assert_eq!(args.warnings, ["extra"]);
     }
 
+    #[test]
+    fn repeated_operands_keep_their_own_objects() {
+        let argv = run_preprocess(&["a.c", "-lm", "a.c"]);
+        let args = try_parse(&argv).unwrap();
+        let scan = linkargs::scan(argv, takes_separate_value);
+        assert_eq!(
+            build_link_line(&scan, &args, &[Some("1.o".into()), Some("2.o".into())]),
+            [
+                LinkArg::Operand("1.o".into()),
+                LinkArg::Library("m".into()),
+                LinkArg::Operand("2.o".into())
+            ]
+        );
+    }
+
     /// The link-order rescan knows the same options as the parser: a value is
     /// never an operand, and one that looks like an option is still a value.
     #[test]
     fn link_rescan_reads_values_as_the_parser_does() {
-        use linkargs::LinkArg;
         let scan = |argv: &[&str]| linkargs::scan(run_preprocess(argv), takes_separate_value);
         assert_eq!(
             scan(&["-std=c17", "-iquote", "inc", "a.c", "-l", "m"]),

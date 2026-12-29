@@ -419,7 +419,7 @@ pub struct Args {
     /// Accept implicit `int` and implicit function declarations as warnings.
     ///
     /// Both were removed by C99 and are errors here by default. This does not
-    /// select a dialect -- see `diag::set_permissive`.
+    /// select a dialect -- see `diag::permissive`.
     #[arg(long = "fpermissive", help = gettext("Accept pre-C99 implicit int and implicit function declarations"))]
     pub fpermissive: bool,
 

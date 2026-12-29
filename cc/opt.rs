@@ -395,6 +395,7 @@ pub fn optimize_module(
         // Sweep static functions (and their static data) whose callers were
         // eliminated during per-function optimization so unreferenced helpers
         // do not reach the linker or trigger stale diagnostics.
+        inline::drop_write_only_stores(module, types);
         inline::sweep_dead_statics(module, false);
         report
     } else {

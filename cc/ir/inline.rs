@@ -1926,6 +1926,73 @@ pub fn sweep_dead_statics(module: &mut Module, only_inline: bool) {
     remove_dead_functions(module, only_inline);
 }
 
+/// Leave unreferenced storage to the normal static sweep. Any reference
+/// except a direct store (including address formation) keeps the object.
+pub(crate) fn drop_write_only_stores(module: &mut Module, types: &TypeTable) {
+    if !module.toplevel_asm.is_empty() {
+        return;
+    }
+    let mut dead: HashSet<_> = module
+        .globals
+        .iter()
+        .filter(|g| {
+            g.is_static
+                && !g.is_thread_local
+                && !g.symbol_attrs.used
+                && !g.symbol_attrs.weak
+                && g.symbol_attrs.section.is_none()
+                && g.c_name.is_none()
+                && types.is_integer(g.typ)
+                && !types.contains_volatile(g.typ)
+                && !types.is_atomic(g.typ)
+        })
+        .map(|g| g.name.as_str())
+        .collect();
+    if dead.is_empty() {
+        return;
+    }
+    for g in &module.globals {
+        g.init.for_each_symbol(&mut |name| {
+            dead.remove(name);
+        });
+    }
+    for a in &module.aliases {
+        dead.remove(a.target.as_str());
+    }
+    let mut stores = Vec::new();
+    for (fi, f) in module.functions.iter().enumerate() {
+        for (bi, b) in f.blocks.iter().enumerate() {
+            for (ii, i) in b.insns.iter().enumerate() {
+                if i.op == Opcode::Asm {
+                    return;
+                }
+                for p in i.mentioned() {
+                    let Some(name) = f.global_sym_name(p) else {
+                        continue;
+                    };
+                    if !dead.contains(name) {
+                        continue;
+                    }
+                    if i.op == Opcode::Store
+                        && i.src.first() == Some(&p)
+                        && !i.src[1..].contains(&p)
+                        && !i.is_volatile_access()
+                    {
+                        stores.push((fi, bi, ii, name.to_owned()))
+                    } else {
+                        dead.remove(name);
+                    }
+                }
+            }
+        }
+    }
+    for (fi, bi, ii, name) in stores {
+        if dead.contains(name.as_str()) {
+            module.functions[fi].blocks[bi].insns[ii] = Instruction::new(Opcode::Nop);
+        }
+    }
+}
+
 /// Remove functions that are static and have no callers -- with
 /// `only_inline`, only those declared `inline`.
 fn remove_dead_functions(module: &mut Module, only_inline: bool) {

@@ -25,6 +25,8 @@ use std::fmt::Write;
 /// x86-64 memory addressing mode
 #[derive(Debug, Clone, PartialEq)]
 pub enum MemAddr {
+    /// Base, index and log2 scale.
+    Scaled(Reg, Reg, u32),
     /// [base + offset] - Register indirect with displacement
     BaseOffset { base: Reg, offset: i64 },
 
@@ -107,6 +109,9 @@ impl MemAddr {
                 } else {
                     format!("{}({})", offset, base.name64())
                 }
+            }
+            MemAddr::Scaled(base, index, shift) => {
+                format!("({},{},{})", base.name64(), index.name64(), 1 << shift)
             }
             MemAddr::BaseIndex { base, index } => {
                 format!("({},{})", base.name64(), index.name64())
@@ -1255,7 +1260,7 @@ impl MemAddr {
             | MemAddr::FsBase(base)
             | MemAddr::SegBase { base, .. }
             | MemAddr::TlsTpoffBase { base, .. } => f(X86Reg::Gp(*base), RegAccess::Read),
-            MemAddr::BaseIndex { base, index } => {
+            MemAddr::Scaled(base, index, _) | MemAddr::BaseIndex { base, index } => {
                 f(X86Reg::Gp(*base), RegAccess::Read);
                 f(X86Reg::Gp(*index), RegAccess::Read);
             }

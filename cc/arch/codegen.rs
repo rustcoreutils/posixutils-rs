@@ -2611,6 +2611,37 @@ pub(crate) enum SwitchNode {
     },
 }
 
+/// Match a single-use scaled pointer addition immediately consumed
+/// by a scalar load. No values are read across another instruction.
+pub(crate) fn indexed_load(
+    insns: &[Instruction],
+    single: &std::collections::HashSet<PseudoId>,
+    types: &TypeTable,
+) -> Option<[PseudoId; 4]> {
+    let [s, a, l, ..] = insns else { return None };
+    if (s.op, a.op, l.op) != (Opcode::Shl, Opcode::Add, Opcode::Load)
+        || s.size.get() != 64
+        || a.size != s.size
+        || !matches!(l.size.get(), 32 | 64)
+        || l.is_volatile_access()
+        || l.offset != 0
+        || !types.is_integer(l.typ?)
+        || !single.contains(&s.target?)
+        || !single.contains(&a.target?)
+        || l.src[0] != a.target?
+    {
+        return None;
+    }
+    let base = if a.src[1] == s.target? {
+        a.src[0]
+    } else if a.src[0] == s.target? {
+        a.src[1]
+    } else {
+        return None;
+    };
+    Some([base, s.src[0], s.src[1], l.target?])
+}
+
 /// Exact unsigned 32-bit division by a reciprocal. For scale S and
 /// m = ceil(S/d), the excess x*(m*d-S) must stay below S for all x,
 /// so even a remainder of d-1 cannot round the quotient up.

@@ -377,6 +377,27 @@ impl Aarch64CodeGen {
         let mut i = 0;
         while i < insns.len() {
             let insn = &insns[i];
+            if self.base.optimizing && insn.op == Opcode::Shl {
+                if let Some(ids) =
+                    crate::arch::codegen::indexed_load(&insns[i..], single_use, types)
+                {
+                    if let [Loc::Reg(base), Loc::Reg(index), Loc::Imm(k), Loc::Reg(dst)] =
+                        ids.map(|p| self.get_location(p))
+                    {
+                        let load = &insns[i + 2];
+                        let size = OperandSize::from_bits(load.size);
+                        let shift = (size.bits() / 8).ilog2();
+                        if k == i128::from(shift) {
+                            self.emit_loc(load);
+                            let addr = MemAddr::Scaled(base, index, shift);
+                            self.push_lir(Aarch64Inst::Ldr { size, addr, dst });
+                            self.insn_pos += 3;
+                            i += 3;
+                            continue;
+                        }
+                    }
+                }
+            }
             if self.base.optimizing
                 && i + 1 < insns.len()
                 && insn.target.is_some_and(|t| single_use.contains(&t))

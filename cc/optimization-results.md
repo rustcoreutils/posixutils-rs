@@ -135,3 +135,4 @@ Recheck changed assembly and all runtime assertions on each iteration.
 | dispatch dense zero-based switches through bounded jump tables | 85 | 107 | 112 | dispatch checks 12 entries and jumps by index. Protected indirect branches retain the tree. |
 | strength-reduce exact unsigned constant division with a wide product | 70 | 110 | 115 | divide uses 3435973837 and shift 35. The first quotient in schedule still precedes the second load. |
 | discard unobservable writes to private integer objects | 68 | 113 | 118 | global has neither a reference nor storage for hidden. |
+| fold scaled integer array loads into addressing modes | 87 | 116 | 121 | indexload uses one scaled memory operand. Loop examples still require their own transformations. |

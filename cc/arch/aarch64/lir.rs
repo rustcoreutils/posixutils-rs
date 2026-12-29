@@ -28,6 +28,8 @@ use std::fmt::Write;
 /// AArch64 memory addressing mode
 #[derive(Debug, Clone, PartialEq)]
 pub enum MemAddr {
+    /// Base, index and log2 scale.
+    Scaled(Reg, Reg, u32),
     /// [base] - Register indirect
     Base(Reg),
 
@@ -44,6 +46,9 @@ pub enum MemAddr {
 impl MemAddr {
     pub fn format(&self) -> String {
         match self {
+            MemAddr::Scaled(base, index, shift) => {
+                format!("[{}, {}, lsl #{shift}]", base.name64(), index.name64())
+            }
             MemAddr::Base(base) => format!("[{}]", base.name64()),
             MemAddr::BaseOffset { base, offset } => {
                 if *offset == 0 {

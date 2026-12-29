@@ -283,3 +283,23 @@ int main(void) {
     assert_eq!(at_o2("blockops_global_move", code), 0);
     assert_eq!(at_o2_no_inline("blockops_global_move_ni", code), 0);
 }
+
+#[test]
+fn large_argument_keeps_snapshot_across_writes() {
+    let src = r#"
+        struct A { int x[4096]; } a;
+        int get(struct A b, int i) { return b.x[i]; }
+        static inline int change(struct A b, int *p) {
+            *p = 3;
+            return b.x[200];
+        }
+        int main(void) {
+            a.x[200] = 7;
+            if (get(a, 200) != 7) return 1;
+            if (change(a, &a.x[200]) != 7) return 2;
+            return a.x[200] != 3;
+        }
+    "#;
+    assert_eq!(at_o2("large_snapshot", src), 0);
+    assert_eq!(at_o2_no_inline("large_snapshot_call", src), 0);
+}

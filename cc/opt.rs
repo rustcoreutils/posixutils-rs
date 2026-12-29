@@ -169,7 +169,9 @@ const PASSES: [Pass; 14] = [
     // `memexpand` ahead of all of them, so the loads and stores it makes of a
     // length SCCP has only now proved constant are forwarded and killed in
     // the same iteration.
-    ("memexpand", |f, c| memexpand::run(f, c.types)),
+    ("memexpand", |f, c| {
+        memexpand::run(f, c.types) | memexpand::bypass_copies(f, c.types)
+    }),
     // `loadfwd`: turning a load into a copy of a stored value is what gives
     // every pass below it something to fold, and a value that came out of
     // memory is otherwise opaque to all of them. It does *gain* from a second

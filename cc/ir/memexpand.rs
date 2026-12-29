@@ -35,6 +35,96 @@ use super::{Function, Instruction, Opcode, PseudoId};
 use crate::types::{TypeId, TypeTable};
 use crate::units::{Bits, ByteSize};
 
+/// A large by-value argument can cost a second whole stack object just
+/// to read one element. Bypass a complete copy into an ordinary local
+/// when all its mentions form one private path to a single scalar load.
+/// Only cross address arithmetic, so the source is still the snapshot.
+pub(crate) fn bypass_copies(f: &mut Function, t: &TypeTable) -> bool {
+    use std::collections::HashMap;
+    let insns = || f.blocks.iter().flat_map(|b| &b.insns);
+    if !insns().any(|i| i.op == Opcode::Memcpy) {
+        return false;
+    }
+    let mut refs = HashMap::new();
+    for id in insns().flat_map(Instruction::mentioned) {
+        *refs.entry(id).or_insert(0usize) += 1;
+    }
+    let sizes: HashMap<_, _> = f
+        .locals
+        .values()
+        .filter(|l| l.is_ordinary(t))
+        .map(|l| (l.sym, t.byte_size(l.typ).get()))
+        .collect();
+    let constants = ConstMap::new(f);
+    let mut changed = false;
+    for block in &mut f.blocks {
+        let code = &mut block.insns;
+        for i in 1..code.len() {
+            let copy = &code[i];
+            if copy.op != Opcode::Memcpy || copy.target.is_some_and(|v| refs[&v] != 1) {
+                continue;
+            }
+            let &[dst, src, n] = copy.src.as_slice() else {
+                continue;
+            };
+            let def = &code[i - 1];
+            let def = if i >= 2 && def.op == Opcode::SetVal {
+                &code[i - 2]
+            } else {
+                def
+            };
+            if def.op != Opcode::SymAddr || def.target != Some(dst) {
+                continue;
+            }
+            let sym = def.src[0];
+            let Some(&bytes) = sizes.get(&sym) else {
+                continue;
+            };
+            if bytes == 0 || constants.get_at(n, 64, false) != Some(bytes.into()) {
+                continue;
+            }
+            // Count the definition as well as every use. The read can
+            // materialize a fresh address or reuse the destination.
+            let mut address = dst;
+            let mut first = None;
+            for j in i + 1..code.len().min(i + 9) {
+                let insn = &code[j];
+                match insn.op {
+                    Opcode::SymAddr if j == i + 1 && insn.src[0] == sym => {
+                        address = insn.target.unwrap();
+                    }
+                    Opcode::Sext | Opcode::Zext | Opcode::Shl | Opcode::SetVal => {}
+                    Opcode::Add if first.is_none() && insn.src[0] == address => {
+                        first = Some(j);
+                        address = insn.target.unwrap();
+                    }
+                    Opcode::Load
+                        if insn.src[0] == address
+                            && insn.size.get() <= 64
+                            && !insn.is_volatile_access() =>
+                    {
+                        let at = first.unwrap_or(j);
+                        let base = code[at].src[0];
+                        let private = if base == dst {
+                            refs[&sym] == 1 && refs[&dst] == 3
+                        } else {
+                            refs[&sym] == 2 && refs[&dst] == 2 && refs[&base] == 2
+                        };
+                        if private && (first.is_none() || refs[&address] == 2) {
+                            code[at].src[0] = src;
+                            code[i].kill();
+                            changed = true;
+                        }
+                        break;
+                    }
+                    _ => break,
+                }
+            }
+        }
+    }
+    changed
+}
+
 /// Merge contiguous, ordinary byte writes using the same unaligned
 /// integer accesses as expanded memcpy. Cross only address arithmetic.
 pub(crate) fn pack(f: &mut Function, t: &TypeTable) {
@@ -442,6 +532,31 @@ mod tests {
     use crate::ir::constfold::at_width;
     use crate::ir::{BasicBlock, BasicBlockId, Pseudo, PseudoKind};
     use crate::target::Target;
+
+    #[test]
+    fn bypass_only_private_snapshots() {
+        let target = Target::host();
+        for (body, expected) in [
+            ("return a.x[i];", true),
+            ("g(); return a.x[i];", false),
+            ("return a.x[i]+a.x[i+1];", false),
+            ("p[0]=3;return a.x[i];", false),
+        ] {
+            let src = format!(
+                "struct A {{ int x[4096]; }}; extern void g(void);
+                int f(struct A a, int i, int *p){{ {body} }}"
+            );
+            let (mut m, t) =
+                crate::ir::linearize::test_linearize::linearize_source_with_types(&src, &target);
+            let opt = crate::opt::Optimization::from_flag("2").unwrap();
+            crate::opt::optimize_module(&mut m, &t, opt, &target);
+            assert_eq!(
+                count(&m.functions[0], Opcode::Memcpy) == 0,
+                expected,
+                "{body}"
+            );
+        }
+    }
 
     /// A chunked copy is a load and a store per piece, each through a
     /// temporary of its own allocated in order, the store displaced by the

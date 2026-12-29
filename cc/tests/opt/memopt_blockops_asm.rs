@@ -86,3 +86,16 @@ int main(void) {
         "opaque was given out, never buf",
     );
 }
+
+#[test]
+fn one_element_does_not_copy_the_whole_parameter() {
+    let src = "struct A { int x[16384]; }; struct A a;
+        int get(struct A b, int i){return b.x[i];}
+        int first(void){return get(a,0);}";
+    for triple in [X86_64_LINUX, AARCH64_LINUX] {
+        let asm = asm_for_with("large_argument", triple, src, &["-O2"]);
+        for f in ["get", "first"] {
+            assert_body_lacks(&asm, f, "memcpy", "only one element is read");
+        }
+    }
+}

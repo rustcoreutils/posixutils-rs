@@ -908,7 +908,84 @@ impl X86_64CodeGen {
         } else {
             self.emit_sysv_ret_value(insn, types);
         }
+        if self.base.frameless {
+            self.coalesce_result();
+        }
         self.emit_epilogue();
+    }
+
+    // A final add and destructive operation can both target the return
+    // register. LEA reads the original inputs without clobbering either.
+    // The second operation sets flags and writes the exact result width.
+    fn coalesce_result(&mut self) {
+        use GpOperand::Reg as R;
+        use X86Inst::*;
+        let code = &mut self.base.lir_buffer;
+        let [.., first, last, Mov {
+            size,
+            src: R(value),
+            dst: R(Reg::Rax),
+        }] = code.as_mut_slice()
+        else {
+            return;
+        };
+        let Add {
+            size: width,
+            src: R(index),
+            dst: base,
+        } = first
+        else {
+            return;
+        };
+        let (op, src, dst) = match last {
+            Add {
+                size,
+                src: R(s),
+                dst,
+            }
+            | Sub {
+                size,
+                src: R(s),
+                dst,
+            }
+            | Xor {
+                size,
+                src: R(s),
+                dst,
+            }
+            | And {
+                size,
+                src: R(s),
+                dst,
+            }
+            | Or {
+                size,
+                src: R(s),
+                dst,
+            } => (size, s, dst),
+            _ => return,
+        };
+        if *size != *width
+            || *op != *width
+            || !matches!(width, OperandSize::B32 | OperandSize::B64)
+            || *value != *dst
+            || *dst != *base
+            || *src == Reg::Rax
+            || *src == *base
+            || *index == Reg::Rsp
+            || *base == Reg::Rsp
+        {
+            return;
+        }
+        *first = Lea {
+            addr: MemAddr::BaseIndex {
+                base: *base,
+                index: *index,
+            },
+            dst: Reg::Rax,
+        };
+        *dst = Reg::Rax;
+        code.pop();
     }
 
     /// Put the return value where a System V caller looks for it.

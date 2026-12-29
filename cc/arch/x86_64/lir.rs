@@ -30,9 +30,8 @@ pub enum MemAddr {
     /// [base + offset] - Register indirect with displacement
     BaseOffset { base: Reg, offset: i64 },
 
-    /// `(%base,%index)`: base plus index, unscaled. Only the legalizer builds
-    /// one, for a displacement no 32-bit field holds: `movabsq` puts the
-    /// displacement in `index` first (see `super::legalize`).
+    /// `(%base,%index)`: base plus index, unscaled. Used by LEA and by the
+    /// legalizer for a displacement no 32-bit field holds.
     BaseIndex { base: Reg, index: Reg },
 
     /// [rip + symbol] - PC-relative addressing for position-independent code

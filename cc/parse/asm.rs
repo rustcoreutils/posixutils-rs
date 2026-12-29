@@ -34,7 +34,7 @@ impl Parser<'_> {
     ///
     /// `extern int myfn(int) __asm__("realfn");` still declares `myfn` for the
     /// source to use, but every emitted reference names `realfn`. The label is
-    /// left in [`Parser::pending_asm_label`] for the declarator to claim.
+    /// left in [`Parser::pending.asm_label`] for the declarator to claim.
     ///
     /// The label is a string *sequence*, not a single literal: glibc spells it
     /// `__ASMNAME(cname)`, which expands to
@@ -90,7 +90,7 @@ impl Parser<'_> {
         // An empty label is not a rename. `__asm__("")` would ask for a
         // nameless symbol, which is not something GCC accepts either.
         if !label.is_empty() {
-            self.pending_asm_label = Some(label);
+            self.pending.asm_label = Some(label);
         }
     }
 
@@ -141,7 +141,7 @@ impl Parser<'_> {
     /// block-scope redeclaration of a labelled function still calls the
     /// label.
     pub(super) fn settle_asm_label(&mut self, name: StringId) {
-        let label = match self.pending_asm_label.take() {
+        let label = match self.pending.asm_label.take() {
             Some(label) => {
                 self.declared_asm_labels.insert(name, label.clone());
                 Some(label)
@@ -178,7 +178,7 @@ impl Parser<'_> {
         initialized: bool,
         pos: Position,
     ) {
-        let Some(label) = self.pending_asm_label.take() else {
+        let Some(label) = self.pending.asm_label.take() else {
             return;
         };
         let spelled = self.idents.get_opt(name).unwrap_or("").to_string();

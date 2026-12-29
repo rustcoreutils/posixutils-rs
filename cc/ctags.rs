@@ -15,12 +15,8 @@
 use clap::Parser;
 use gettextrs::gettext;
 use posixutils_cc::parse::ast::ExternalDecl;
-use posixutils_cc::parse::Parser as CParser;
-use posixutils_cc::strings::StringTable;
-use posixutils_cc::symbol::SymbolTable;
-use posixutils_cc::target::Target;
-use posixutils_cc::token::{preprocess_collecting, PreprocessConfig, StreamTable, Tokenizer};
-use posixutils_cc::types::TypeTable;
+use posixutils_cc::pipeline::{parse_source, ParsedSource};
+use posixutils_cc::token::PreprocessConfig;
 use std::collections::BTreeMap;
 use std::fs;
 use std::io;
@@ -110,7 +106,7 @@ fn get_line_content(lines: &[String], line_num: u32) -> String {
 }
 
 /// Parse a C source file and extract tag entries
-fn process_file(path: &str, streams: &mut StreamTable) -> io::Result<Vec<TagEntry>> {
+fn process_file(path: &str) -> io::Result<Vec<TagEntry>> {
     let mut tags = Vec::new();
 
     // Read file content once, one `char` per source byte: `from_utf8_lossy`
@@ -127,47 +123,12 @@ fn process_file(path: &str, streams: &mut StreamTable) -> io::Result<Vec<TagEntr
     // Extract macro tags first (before preprocessing removes them)
     extract_macro_tags(&lines, path, &mut tags);
 
-    // Create stream
-    let stream_id = streams.add(path.to_string());
-
-    // Create string table for identifier interning
-    let mut strings = StringTable::new();
-
-    // Tokenize
-    let tokens = {
-        let mut tokenizer = Tokenizer::new(content.as_bytes(), stream_id, &mut strings);
-        tokenizer.tokenize()
-    };
-
-    // Preprocess to handle #define, #include, etc.
-    let target = Target::host();
-    let (preprocessed, _) = preprocess_collecting(
-        tokens,
-        &target,
-        &mut strings,
-        path,
-        &PreprocessConfig::default(),
-    );
-
-    // Create symbol table and type table
-    let mut symbols = SymbolTable::new();
-    let mut types = TypeTable::new(&target);
-
-    // Parse
-    // Strip the pragma markers the preprocessor leaves in the stream. This
-    // tool computes no layout, but the markers are not C tokens and the
-    // parser must not meet them.
-    let mut preprocessed = preprocessed;
-    let pack_directives =
-        posixutils_cc::token::preprocess::extract_pragma_directives(&mut preprocessed);
-    let mut parser = CParser::new(
-        &preprocessed,
-        &strings,
-        &mut symbols,
-        &mut types,
-        pack_directives,
-    );
-    let ast = match parser.parse_translation_unit() {
+    let ParsedSource {
+        ast,
+        strings,
+        symbols,
+        ..
+    } = match parse_source(content.as_bytes(), path, path, &PreprocessConfig::default()) {
         Ok(ast) => ast,
         Err(e) => {
             plib::diag::error(&format!("{}: {}: {}", path, gettext("parse error"), e));
@@ -347,7 +308,6 @@ fn main() -> ExitCode {
     // two files that each define `init` are two distinct tags, and dropping one
     // of them silently loses a definition the user asked for.
     let mut all_tags: BTreeMap<(String, String, u32), TagEntry> = BTreeMap::new();
-    let mut streams = StreamTable::new();
 
     for file in &args.files {
         // Check file extension
@@ -357,7 +317,7 @@ fn main() -> ExitCode {
             .unwrap_or("");
 
         match ext {
-            "c" | "h" => match process_file(file, &mut streams) {
+            "c" | "h" => match process_file(file) {
                 Ok(tags) => {
                     for tag in tags {
                         let (n, f, l) = tag.key();

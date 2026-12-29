@@ -16,13 +16,11 @@ use clap::Parser;
 use gettextrs::gettext;
 use posixutils_cc::diag::{self, Position};
 use posixutils_cc::parse::ast::{AstVisit, ExprKind, ExternalDecl, Stmt};
-use posixutils_cc::parse::Parser as CParser;
+use posixutils_cc::pipeline::{parse_source, ParsedSource};
 use posixutils_cc::ppargs;
 use posixutils_cc::strings::StringTable;
 use posixutils_cc::symbol::SymbolTable;
-use posixutils_cc::target::Target;
-use posixutils_cc::token::{preprocess_collecting, PreprocessConfig, StreamTable, Tokenizer};
-use posixutils_cc::types::TypeTable;
+use posixutils_cc::token::PreprocessConfig;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::io::{self, BufReader, Read, Write};
@@ -348,7 +346,6 @@ fn parse_line_marker(line: &str) -> Option<(String, u32)> {
 
 fn process_file(
     path: &str,
-    streams: &mut StreamTable,
     xref: &mut CrossRef,
     defines: &[String],
     undefines: &[String],
@@ -359,71 +356,30 @@ fn process_file(
     let mut reader = BufReader::new(file);
     let mut buffer = Vec::new();
     reader.read_to_end(&mut buffer)?;
-    let buffer = posixutils_cc::token::strip_bom(&buffer);
 
     xref.set_file(path);
 
     // Recover macro definitions/uses from the raw text before the preprocessor
     // expands them away.
-    let text = String::from_utf8_lossy(buffer);
+    let text = String::from_utf8_lossy(posixutils_cc::token::strip_bom(&buffer));
     extract_macro_refs(&text, xref);
 
-    // Create stream
-    let stream_id = streams.add(path.to_string());
-
-    // Create string table for identifier interning
-    let mut strings = StringTable::new();
-
-    // Tokenize
-    let tokens = {
-        let mut tokenizer = Tokenizer::new(buffer, stream_id, &mut strings);
-        tokenizer.tokenize()
-    };
-
-    // Preprocess
-    let target = Target::host();
-    let (preprocessed, _) = preprocess_collecting(
-        tokens,
-        &target,
-        &mut strings,
+    let ParsedSource {
+        ast,
+        strings,
+        symbols,
+        ..
+    } = match parse_source(
+        &buffer,
+        path,
         path,
         &PreprocessConfig {
-            search: Default::default(),
             defines,
             undefines,
             include_paths,
-            no_std_inc: false,
-            no_builtin_inc: false,
-            trigraphs: false,
-            preprocessed: false,
-            // Not a compiler: nothing here optimizes, so nothing claims to.
-            optimization: Default::default(),
-            position: Default::default(),
-            isa: Default::default(),
-            // Whatever else the driver grows, this tool wants none of it.
             ..Default::default()
         },
-    );
-
-    // Create symbol table and type table
-    let mut symbols = SymbolTable::new();
-    let mut types = TypeTable::new(&target);
-
-    // Parse
-    // Strip the pragma markers the preprocessor leaves in the stream. This
-    // tool computes no layout, but the markers are not C tokens and the
-    // parser must not meet them.
-    let mut preprocessed = preprocessed;
-    let pack_directives =
-        posixutils_cc::token::preprocess::extract_pragma_directives(&mut preprocessed);
-    let mut parser = CParser::new(
-        &preprocessed,
-        &strings,
-        &mut symbols,
-        &mut types,
-        pack_directives,
-    );
-    let ast = match parser.parse_translation_unit() {
+    ) {
         Ok(ast) => ast,
         Err(e) => {
             plib::diag::error(&format!("{}: {}: {}", path, gettext("parse error"), e));
@@ -619,26 +575,19 @@ fn main() -> ExitCode {
 
     // Build cross-reference
     let mut xref = CrossRef::default();
-    let mut streams = StreamTable::new();
 
     // POSIX OPERANDS for cxref names only "file" — "a pathname of a C-language
     // source file" — with no suffix rule, so every operand is offered to the
     // parser and only a genuine read/parse failure is diagnosed.
     for file in &args.files {
-        let readable = match process_file(
-            file,
-            &mut streams,
-            &mut xref,
-            &defines,
-            &undefines,
-            &args.include_paths,
-        ) {
-            Ok(()) => true,
-            Err(e) => {
-                plib::diag::error(&format!("{}: {}", file, plib::diag::io_error_text(&e)));
-                false
-            }
-        };
+        let readable =
+            match process_file(file, &mut xref, &defines, &undefines, &args.include_paths) {
+                Ok(()) => true,
+                Err(e) => {
+                    plib::diag::error(&format!("{}: {}", file, plib::diag::io_error_text(&e)));
+                    false
+                }
+            };
 
         // In non-combined mode, print and reset after each file. A file that
         // could not be read contributes no portion to the listing, so it gets

@@ -180,10 +180,10 @@ checks and host I/O stay in the driver. Invocation setup replaces diagnostic
 policy and target resolution replaces builtin policy. Each operand starts
 with fresh counts, note visibility and stream state, even after a panic.
 
-`cflow`, `ctags` and `cxref` repeat token preparation, pragma extraction
-and parser setup. They have different recovery and output needs. Share the
-mechanics of constructing a parsed unit, keeping statement diagnostics
-and assembly generation optional for these clients. In `compile_tokens`
+`cflow`, `ctags` and `cxref` use `pipeline::parse_source` and keep their
+own raw-text passes and error recovery. The compiler shares tokenization,
+layout pragmas and parser construction, then applies its own language
+options and statement checks. In `compile_tokens`
 the observer returns a boolean at every stage but only some returns are
 acted on. Give reporting and stopping distinct contracts. Today
 `-fsyntax-only` runs the linearizer, `--dump-ast` stops sooner, and
@@ -200,19 +200,14 @@ The recursive-descent parser has good reasons to bind while parsing C,
 including typedef disambiguation. A second full semantic tree would add
 considerable code.
 
-The specific weakness is state lifetime. `Parser` owns many `pending_*`
-fields. `SpecifierAttrs`, `begin_declarator`, `take_pending_decl_attrs`
-and `restore_pending_decl_attrs` manually agree on which facts survive a
-comma or a nested type name. Store facts together by lifetime so taking
-one group cannot omit a newly added field. Keep written attributes for
-queries distinct from their effective meaning.
+`Parser::pending` holds declaration attributes. A comma declarator
+inherits only the specifier snapshot, leaving alignment specific to
+a declarator and its asm label behind. Nested type names take and
+restore the whole group. Written attributes remain queryable separately.
 
-`kw.rs` and `builtins.rs` both enumerate hundreds of names and test for
-agreement. `parse/builtin_expr.rs` dispatches families independently.
-Derive lookup by string and ID from one existing spelling table. Keep
-family-specific grammar, shadowing, target availability and lowering
-explicit. A positive feature query needs a working use on that target.
-Avoid a general purpose code generator for this.
+`kw.rs` supplies the builtin tag for both string and ID queries.
+`builtins.rs` owns availability policy. Family grammar, shadowing and
+lowering stay explicit. Test each new query alongside a real use.
 
 ### From checked C to control flow
 

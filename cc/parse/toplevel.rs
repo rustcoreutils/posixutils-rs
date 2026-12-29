@@ -266,12 +266,14 @@ impl Parser<'_> {
         // same channel has already been refused by `reject_alignas_in`. Fold
         // both in here, where it is known to be one.
         let declared_align = self
-            .pending_alignas
-            .max(self.pending_declarator_align.take());
-        self.pending_fn_attrs.align = self.pending_fn_attrs.align.max(declared_align);
+            .pending
+            .spec
+            .alignas
+            .max(self.pending.declarator_align.take());
+        self.pending.spec.fn_attrs.align = self.pending.spec.fn_attrs.align.max(declared_align);
         // A function may carry every one of them.
-        self.pending_fn_attrs.function_only.clear();
-        let pending = self.pending_fn_attrs.clone();
+        self.pending.spec.fn_attrs.function_only.clear();
+        let pending = self.pending.spec.fn_attrs.clone();
         let pos = self.current_pos();
         let seen = self.declared_fn_attrs.entry(name).or_default();
         if let Err(kept) = seen.stack_protect.combine(pending.stack_protect) {

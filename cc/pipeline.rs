@@ -64,6 +64,56 @@ pub fn source_tokens(
     (tokenizer.tokenize(), stream_id)
 }
 
+// Pull layout pragmas out only after includes have been spliced, when
+// their token indices are final.
+fn parser_for<'a>(
+    tokens: &'a mut Vec<Token>,
+    strings: &'a StringTable,
+    symbols: &'a mut SymbolTable,
+    types: &'a mut TypeTable,
+) -> Parser<'a> {
+    let pragmas = token::preprocess::extract_pragma_directives(tokens);
+    Parser::new(tokens, strings, symbols, types, pragmas)
+}
+
+/// A bound unit for cflow, ctags and cxref. Each tool handles parse
+/// errors alongside the information it collected from raw input.
+pub struct ParsedSource {
+    pub ast: TranslationUnit,
+    pub strings: StringTable,
+    pub symbols: SymbolTable,
+    pub types: TypeTable,
+}
+
+pub fn parse_source(
+    buffer: &[u8],
+    path: &str,
+    display: &str,
+    cfg: &token::PreprocessConfig,
+) -> parse::parser::ParseResult<ParsedSource> {
+    let mut strings = StringTable::new();
+    let (tokens, _) = source_tokens(
+        buffer,
+        display,
+        cfg.trigraphs,
+        cfg.preprocessed,
+        cfg.comments,
+        &mut strings,
+    );
+    let target = Target::host();
+    let (mut tokens, _) = token::preprocess_collecting(tokens, &target, &mut strings, path, cfg);
+    let mut symbols = SymbolTable::new();
+    let mut types = TypeTable::new(&target);
+    let ast =
+        parser_for(&mut tokens, &strings, &mut symbols, &mut types).parse_translation_unit()?;
+    Ok(ParsedSource {
+        ast,
+        strings,
+        symbols,
+        types,
+    })
+}
+
 /// How the parsed translation unit becomes assembly.
 pub struct CodegenOptions<'a> {
     pub optimization: opt::Optimization,
@@ -185,23 +235,9 @@ pub fn compile_tokens(
     let mut symbols = SymbolTable::new();
     let mut types = TypeTable::new(target);
 
-    // Pull the pragma markers out of the stream and note where they stood.
-    // Done here, on the finished token vector, because that is the first
-    // point at which the order is the translation unit's own -- an include is
-    // preprocessed separately and spliced in, so nothing recorded earlier
-    // survives with a usable index.
     let weak_names = token::preprocess::pragma_weak_names(&preprocessed);
-    let layout_pragmas = token::preprocess::extract_pragma_directives(&mut preprocessed);
     token::lexer::report_unterminated_literals(&preprocessed);
-
-    // Parse (this also binds symbols to the symbol table)
-    let mut parser = Parser::new(
-        &preprocessed,
-        strings,
-        &mut symbols,
-        &mut types,
-        layout_pragmas,
-    );
+    let mut parser = parser_for(&mut preprocessed, strings, &mut symbols, &mut types);
     parser.set_library_call_policy(parse::LibraryCallPolicy {
         optimizing: opts.optimization.optimizes(),
         math_errno: opts.math_errno,

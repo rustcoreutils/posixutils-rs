@@ -99,7 +99,7 @@ coverage or creates another parallel representation fails this review.
   host I/O. Give diagnostic and builtin state explicit invocation and file
   lifetimes. Test two invocations on the same thread with opposite switches,
   failed then valid files and repeated link operands.
-- [ ] **C2 — Front end.** Factor common token, pragma and parser setup
+- [x] **C2 — Front end.** Factor common token, pragma and parser setup
   across the compiler and sibling utilities. Keep consumer-specific
   recovery. Derive string and ID builtin recognition from one table.
   Group pending attributes by declaration and declarator lifetime. Test

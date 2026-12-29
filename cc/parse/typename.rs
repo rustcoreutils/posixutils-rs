@@ -222,7 +222,7 @@ impl Parser<'_> {
     /// pointer `p` in either spelling of the declaration.
     fn apply_type_name_attrs(&mut self, typ: TypeId) -> TypeId {
         let typ = self.apply_pending_type_attrs(typ);
-        let align = self.pending_alignas.take();
+        let align = self.pending.spec.alignas.take();
         self.align_typedef_type(typ, align)
     }
 

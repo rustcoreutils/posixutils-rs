@@ -1849,7 +1849,7 @@ impl Parser<'_> {
     }
     /// The memory effect pending for the declarator being built, consumed.
     ///
-    /// Consumed, exactly as `pending_symbol_attrs` is taken, and for the same
+    /// Consumed, exactly as `pending.spec.symbol_attrs` is taken, and for the same
     /// reason: `extern int p(void) __attribute__((pure)), q(void);` writes
     /// the attribute on `p`, and leaving it pending gave it to `q` as well.
     /// A callee wrongly believed to write nothing is a miscompile at the
@@ -1859,42 +1859,21 @@ impl Parser<'_> {
     /// The attributes a declaration's specifiers carry, to hand to each of its
     /// declarators in turn. See [`SpecifierAttrs`].
     pub(super) fn specifier_attrs(&self) -> SpecifierAttrs {
-        SpecifierAttrs {
-            fn_attrs: self.pending_fn_attrs.clone(),
-            symbol_attrs: self.pending_symbol_attrs.clone(),
-            written: self.pending_written_attrs.clone(),
-            fn_type: self.pending_fn_type,
-            alignas: self.pending_alignas,
-            alignas_kw: self.pending_alignas_kw,
-            attr_align: self.pending_attr_align,
-            mode: self.pending_mode.clone(),
-            vector_size: self.pending_vector_size,
-            transparent_union: self.pending_transparent_union,
-            packed: self.pending_packed,
-        }
+        self.pending.spec.clone()
     }
 
     /// Start the next declarator of a list: it has the specifiers' attributes
     /// and none of the previous declarator's.
     pub(super) fn begin_declarator(&mut self, spec: &SpecifierAttrs) {
-        self.pending_fn_attrs = spec.fn_attrs.clone();
-        self.pending_symbol_attrs = spec.symbol_attrs.clone();
-        self.pending_written_attrs = spec.written.clone();
-        self.pending_fn_type = spec.fn_type;
-        self.pending_alignas = spec.alignas;
-        self.pending_alignas_kw = spec.alignas_kw;
-        self.pending_attr_align = spec.attr_align;
-        self.pending_mode = spec.mode.clone();
-        self.pending_vector_size = spec.vector_size;
-        self.pending_transparent_union = spec.transparent_union;
-        self.pending_packed = spec.packed;
-        self.pending_declarator_align = None;
-        self.pending_asm_label = None;
+        self.pending = PendingDeclAttrs {
+            spec: spec.clone(),
+            ..Default::default()
+        };
     }
 
     pub(super) fn take_pending_fn_effect(&mut self) -> crate::parse::ast::MemEffect {
         std::mem::replace(
-            &mut self.pending_fn_attrs.effect,
+            &mut self.pending.spec.fn_attrs.effect,
             crate::parse::ast::MemEffect::Unknown,
         )
     }
@@ -1911,15 +1890,15 @@ impl Parser<'_> {
             Some(AttributeArg::Ident(name)) => self.cleanup_function(name),
             _ => None,
         });
-        self.pending_symbol_attrs.merge(&symbol_attrs);
+        self.pending.spec.symbol_attrs.merge(&symbol_attrs);
     }
 
     /// The symbol attributes pending on a member or a parameter `name`,
     /// which names no symbol, dropped with gcc's diagnostic for each -- as
     /// `cleanup(fn)` is, there being no scope to leave.
     pub(super) fn drop_pending_symbol_attrs(&mut self, name: StringId, pos: Position) {
-        self.pending_written_attrs.clear();
-        let mut attrs = std::mem::take(&mut self.pending_symbol_attrs);
+        self.pending.spec.written_attrs.clear();
+        let mut attrs = std::mem::take(&mut self.pending.spec.symbol_attrs);
         if attrs.cleanup.take().is_some() {
             Self::warn_cleanup_ignored(pos);
         }
@@ -2097,7 +2076,7 @@ impl Parser<'_> {
         let typ = self.apply_pending_fn_type_attrs(typ);
         let typ = self.apply_pending_mode(typ);
         let typ = self.apply_pending_vector_size(typ);
-        if let Some(pos) = self.pending_transparent_union.take() {
+        if let Some(pos) = self.pending.spec.transparent_union.take() {
             if self.types.kind(typ) == TypeKind::Union {
                 self.types.set_transparent_union(typ);
             } else {
@@ -2123,7 +2102,7 @@ impl Parser<'_> {
             .filter(|_| self.types.kind(typ) == TypeKind::Pointer)
             .filter(|&f| self.types.kind(f) == TypeKind::Function);
         let typ = match pointee {
-            Some(func) if std::mem::take(&mut self.pending_fn_attrs.noreturn) => {
+            Some(func) if std::mem::take(&mut self.pending.spec.fn_attrs.noreturn) => {
                 let mut func = self.types.get(func).clone();
                 if let Some(ft) = func.fn_type_mut() {
                     ft.noreturn = true;
@@ -2147,7 +2126,7 @@ impl Parser<'_> {
     pub(super) fn drop_fn_decl_attrs(&mut self, typ: TypeId) {
         self.check_format_uses(typ);
         let pos = self.current_pos();
-        let attrs = &mut self.pending_fn_attrs;
+        let attrs = &mut self.pending.spec.fn_attrs;
         let dropped = [
             (std::mem::take(&mut attrs.noreturn), "noreturn"),
             (std::mem::take(&mut attrs.returns_twice), "returns_twice"),
@@ -2216,21 +2195,23 @@ impl Parser<'_> {
             .collect();
         let in_list = attrs.stack_protect().err();
         let across = self
-            .pending_fn_attrs
+            .pending
+            .spec
+            .fn_attrs
             .stack_protect
             .combine(fn_attrs.stack_protect)
             .err();
         if let Some(kept) = in_list.or(across) {
             Self::warn_stack_protect_conflict(kept, pos);
         }
-        self.pending_fn_attrs.merge(&fn_attrs);
+        self.pending.spec.fn_attrs.merge(&fn_attrs);
         for attr in &attrs.attrs {
             let name = match attr.name.trim_matches('_') {
                 "format" => "format",
                 "format_arg" => "format_arg",
                 _ => continue,
             };
-            self.pending_fn_attrs.format_uses.push(FormatUse {
+            self.pending.spec.fn_attrs.format_uses.push(FormatUse {
                 name,
                 args: attr.args.clone(),
                 pos,
@@ -2243,7 +2224,7 @@ impl Parser<'_> {
     /// drop them: c17 reads them for nothing else. A function without a
     /// prototype is not checked, as gcc does not.
     pub(super) fn check_format_uses(&mut self, typ: TypeId) {
-        let uses = std::mem::take(&mut self.pending_fn_attrs.format_uses);
+        let uses = std::mem::take(&mut self.pending.spec.fn_attrs.format_uses);
         let func = match self.types.kind(typ) {
             TypeKind::Function => Some(typ),
             TypeKind::Pointer => self
@@ -2515,7 +2496,7 @@ impl Parser<'_> {
         }
         if attrs.has_attr("nocf_check") {
             if self.cf_branch {
-                self.pending_fn_type.nocf_check = Some(pos);
+                self.pending.spec.fn_type.nocf_check = Some(pos);
             } else {
                 diag::group_warning(
                     ATTRIBUTE_WARNING,
@@ -2528,7 +2509,7 @@ impl Parser<'_> {
             return;
         }
         let both = attrs.find("ms_abi").is_some() && attrs.find("sysv_abi").is_some();
-        let conflict = match (self.pending_fn_type.conv, attrs.calling_conv()) {
+        let conflict = match (self.pending.spec.fn_type.conv, attrs.calling_conv()) {
             (Some((held, _)), Some(new)) => held != new,
             _ => false,
         };
@@ -2537,7 +2518,7 @@ impl Parser<'_> {
             return;
         }
         if let Some(conv) = attrs.calling_conv() {
-            self.pending_fn_type.conv = Some((conv, pos));
+            self.pending.spec.fn_type.conv = Some((conv, pos));
         }
     }
 
@@ -2567,7 +2548,7 @@ impl Parser<'_> {
             );
             return;
         }
-        self.pending_fn_type.vector_pcs = Some(pos);
+        self.pending.spec.fn_type.vector_pcs = Some(pos);
     }
 
     /// Give the declared type the function-type attributes its declaration
@@ -2580,7 +2561,7 @@ impl Parser<'_> {
     /// such a pointer, warns and ignores it. `sysv_abi` names the default,
     /// so it changes nothing but is placed by the same rule.
     fn apply_pending_fn_type_attrs(&mut self, typ: TypeId) -> TypeId {
-        let pending = std::mem::take(&mut self.pending_fn_type);
+        let pending = std::mem::take(&mut self.pending.spec.fn_type);
         self.apply_fn_type_attrs(pending, typ)
     }
 
@@ -2641,7 +2622,7 @@ impl Parser<'_> {
     /// The type becomes a vector of `N / sizeof(element)` elements, laid out
     /// as the array of them gcc lays it out as (see `TypeTable::vector_of`).
     pub(super) fn apply_pending_vector_size(&mut self, typ: TypeId) -> TypeId {
-        let Some((bytes, pos)) = self.pending_vector_size.take() else {
+        let Some((bytes, pos)) = self.pending.spec.vector_size.take() else {
             return typ;
         };
         let elem_size = self.types.byte_size(typ).get();
@@ -2692,7 +2673,7 @@ impl Parser<'_> {
         // An `aligned(n)` written alongside has to be applied here rather
         // than left to the later attribute pass, since an explicit alignment
         // may not reduce one already recorded.
-        let written = self.pending_attr_align.take();
+        let written = self.pending.spec.attr_align.take();
         self.types.vector_of(typ, count as usize, written)
     }
 
@@ -2716,7 +2697,7 @@ impl Parser<'_> {
     /// vector modes, which need vector types -- keeps the warning, because
     /// ignoring it would silently change what the program computes.
     pub(super) fn apply_pending_mode(&mut self, typ: TypeId) -> TypeId {
-        let Some((written, pos)) = self.pending_mode.take() else {
+        let Some((written, pos)) = self.pending.spec.mode.take() else {
             return typ;
         };
         // gcc strips a `__` on both sides, and only both: `_SI_` and `__SI`
@@ -2847,7 +2828,7 @@ impl Parser<'_> {
         false
     }
 
-    /// Apply alignment from __attribute__((aligned(N))) to pending_alignas.
+    /// Apply alignment from __attribute__((aligned(N))) to pending.spec.alignas.
     /// Merges max: multiple aligned attrs → strictest wins.
     fn apply_attribute_alignment(&mut self, attrs: &AttributeList) {
         if let Some(align) = attrs.get_alignment(self.types.biggest_alignment()) {
@@ -2859,7 +2840,8 @@ impl Parser<'_> {
     /// that is not a power of two.
     pub(super) fn raise_pending_alignas(&mut self, align: u32) {
         if align > 0 && align.is_power_of_two() {
-            self.pending_alignas = Some(self.pending_alignas.map_or(align, |e| e.max(align)));
+            self.pending.spec.alignas =
+                Some(self.pending.spec.alignas.map_or(align, |e| e.max(align)));
         }
     }
 
@@ -2878,7 +2860,7 @@ impl Parser<'_> {
     }
 
     /// Parse __attribute__ and nullability extensions, wiring aligned() to
-    /// pending_alignas. Does not accept asm labels (valid only after a
+    /// pending.spec.alignas. Does not accept asm labels (valid only after a
     /// complete declarator).
     pub(super) fn skip_extensions(&mut self) {
         self.skip_extensions_inner(false, false)
@@ -2925,23 +2907,25 @@ impl Parser<'_> {
         for attr in &attrs.attrs {
             if attr.is_named("mode") {
                 if let Some(AttributeArg::Ident(m)) = attr.args.first() {
-                    self.pending_mode = Some((m.clone(), pos));
+                    self.pending.spec.mode = Some((m.clone(), pos));
                 }
             } else if attr.is_named("vector_size") {
                 if let Some(AttributeArg::Int(n)) = attr.args.first() {
-                    self.pending_vector_size = Some((u64::try_from(*n).unwrap_or(u64::MAX), pos));
+                    self.pending.spec.vector_size =
+                        Some((u64::try_from(*n).unwrap_or(u64::MAX), pos));
                 }
             } else if attr.is_named("aligned") {
                 if let Some(AttributeArg::Int(n)) = attr.args.first() {
-                    self.pending_attr_align = Some(*n as u32);
+                    self.pending.spec.attr_align = Some(*n as u32);
                 }
             }
         }
         if declarator_scoped {
             if let Some(align) = attrs.get_alignment(self.types.biggest_alignment()) {
                 if align > 0 && align.is_power_of_two() {
-                    self.pending_declarator_align = Some(
-                        self.pending_declarator_align
+                    self.pending.declarator_align = Some(
+                        self.pending
+                            .declarator_align
                             .map_or(align, |a| a.max(align)),
                     );
                 }
@@ -2950,10 +2934,12 @@ impl Parser<'_> {
             self.apply_attribute_alignment(attrs);
         }
         if attrs.has_transparent_union() {
-            self.pending_transparent_union = Some(self.current_pos());
+            self.pending.spec.transparent_union = Some(self.current_pos());
         }
-        self.pending_packed |= attrs.has_packed();
-        self.pending_written_attrs
+        self.pending.spec.packed |= attrs.has_packed();
+        self.pending
+            .spec
+            .written_attrs
             .extend(attrs.attrs.iter().cloned());
         self.merge_symbol_attrs(attrs);
         self.merge_fn_type_attrs(attrs, pos);
@@ -2974,17 +2960,67 @@ impl Parser<'_> {
 /// previous declarator's.
 #[derive(Clone, Default)]
 pub(super) struct SpecifierAttrs {
-    fn_attrs: crate::parse::ast::FunctionAttrs,
-    symbol_attrs: crate::parse::ast::SymbolAttrs,
-    written: Vec<Attribute>,
-    fn_type: FnTypeAttrs,
-    alignas: Option<u32>,
-    alignas_kw: Option<Position>,
-    attr_align: Option<u32>,
-    mode: Option<(String, Position)>,
-    vector_size: Option<(u64, Position)>,
-    transparent_union: Option<Position>,
-    packed: bool,
+    /// Explicit alignment from _Alignas in current declaration
+    /// Cleared after each declaration is parsed.
+    pub(super) alignas: Option<u32>,
+    /// Where the `_Alignas` *keyword* was written, when that is what set
+    /// `pending.spec.alignas`.
+    ///
+    /// Kept apart from the value because C11 6.7.5p2 constrains the keyword and
+    /// not the GNU `aligned` attribute, which shares the same slot: `aligned`
+    /// is legal on a typedef and is the only way to align one, so a check that
+    /// could not tell them apart would either miss the constraint or break
+    /// every aligned typedef.
+    pub(super) alignas_kw: Option<Position>,
+    /// The machine mode named by `__attribute__((mode(M)))` on the declaration
+    /// being parsed, and where it was written. Held like `pending.spec.alignas`
+    /// because the attribute is seen while the declarator is being consumed and
+    /// can only be applied once the type is final.
+    pub(super) mode: Option<(String, Position)>,
+    /// The width in bytes named by `__attribute__((vector_size(N)))` on the
+    /// declaration being parsed, and where it was written. Held like
+    /// `pending.spec.mode`, and applied at the same point, because it replaces the
+    /// declared type.
+    pub(super) vector_size: Option<(u64, Position)>,
+    /// The alignment written by `__attribute__((aligned(N)))` in the list
+    /// being parsed, recorded as it is seen.
+    ///
+    /// `apply_attribute_alignment` folds the same value into `pending.spec.alignas`
+    /// later, which is too late for `vector_size`: a vector aligns to its own
+    /// width unless the source says otherwise, and the two are written in one
+    /// list -- `__attribute__((vector_size(32), aligned(16)))`.
+    pub(super) attr_align: Option<u32>,
+    /// `__attribute__((transparent_union))` written *after* the declarator,
+    /// which is how glibc spells it -- `typedef union { ... } __SOCKADDR_ARG
+    /// __attribute__((__transparent_union__));`. Held for the same reason as
+    /// `pending.spec.mode`: the attribute is consumed while the declarator is, and
+    /// only the finished type can carry it.
+    pub(super) transparent_union: Option<Position>,
+    /// `__attribute__((packed))` written on the declaration being parsed.
+    /// Only a struct or union member claims it, as half of its
+    /// [`crate::types::MemberAlign`]; anywhere else gcc ignores it too, and
+    /// the declaration's end clears it.
+    pub(super) packed: bool,
+    /// `weak`, `used`, `section(...)`, `visibility(...)` seen on the
+    /// declaration being parsed. Accumulated like `pending.spec.alignas`, because
+    /// an attribute may appear before the declarator, after it, or on the
+    /// specifier, and the declarator is built once at the end.
+    pub(super) symbol_attrs: crate::parse::ast::SymbolAttrs,
+    /// Every attribute written on the declaration being parsed, as written:
+    /// what `__builtin_has_attribute` asks of the declaration once it is
+    /// bound (`written_attrs`). Carried as `pending.spec.symbol_attrs` is.
+    pub(super) written_attrs: Vec<super::attribute::Attribute>,
+    /// Emission-affecting function attributes seen so far in the declaration
+    /// being parsed. Accumulated like `pending.spec.alignas` because a
+    /// `constructor` / `noinline` attribute may appear before the declaration
+    /// specifiers, between the type and the declarator, or after the
+    /// parameter list. Cleared at the start of each external declaration.
+    pub(super) fn_attrs: crate::parse::ast::FunctionAttrs,
+    /// The function-type attributes -- `ms_abi`, `sysv_abi`, `nocf_check`
+    /// -- awaiting the declarator whose function type they belong to. A
+    /// property of the type, so they are applied with the other type
+    /// attributes (`apply_pending_type_attrs`) and taken there.
+    pub(super) fn_type: super::attribute::FnTypeAttrs,
 }
 
 /// The attributes of a function *type* awaiting the declarator they belong
@@ -3022,58 +3058,28 @@ impl FnTypeAttrs {
 /// back afterwards. Otherwise the `aligned(16)` above would align `x`.
 #[derive(Default)]
 pub(super) struct PendingDeclAttrs {
-    alignas: Option<u32>,
-    alignas_kw: Option<Position>,
-    declarator_align: Option<u32>,
-    attr_align: Option<u32>,
-    mode: Option<(String, Position)>,
-    vector_size: Option<(u64, Position)>,
-    transparent_union: Option<Position>,
-    packed: bool,
-    symbol_attrs: crate::parse::ast::SymbolAttrs,
-    written: Vec<Attribute>,
-    fn_attrs: crate::parse::ast::FunctionAttrs,
-    fn_type: FnTypeAttrs,
-    asm_label: Option<String>,
+    pub(super) spec: SpecifierAttrs,
+    /// Alignment from an attribute written *after* a declarator.
+    ///
+    /// Kept apart from `pending.spec.alignas` because the two have different
+    /// scope: `_Alignas`, and an attribute in the specifier position, belong
+    /// to the whole declaration and reach every declarator, while
+    /// `int a, b __attribute__((aligned(64)));` aligns only `b`. Sharing one
+    /// slot over-aligned every declarator that followed an attributed one.
+    pub(super) declarator_align: Option<u32>,
+    /// The GCC asm label seen in the declaration being parsed, awaiting the
+    /// declarator it renames. Accumulated like `pending.spec.fn_attrs` because
+    /// `__asm__("...")` can appear before or after an `__attribute__` --
+    /// glibc's `__REDIRECT_NTH` writes it before `__THROW`.
+    pub(super) asm_label: Option<String>,
 }
 
 impl Parser<'_> {
-    /// Take every pending declaration attribute, leaving the slots empty.
-    /// See [`PendingDeclAttrs`].
     pub(super) fn take_pending_decl_attrs(&mut self) -> PendingDeclAttrs {
-        use std::mem::take;
-        PendingDeclAttrs {
-            alignas: take(&mut self.pending_alignas),
-            alignas_kw: take(&mut self.pending_alignas_kw),
-            declarator_align: take(&mut self.pending_declarator_align),
-            attr_align: take(&mut self.pending_attr_align),
-            mode: take(&mut self.pending_mode),
-            vector_size: take(&mut self.pending_vector_size),
-            transparent_union: take(&mut self.pending_transparent_union),
-            packed: take(&mut self.pending_packed),
-            symbol_attrs: take(&mut self.pending_symbol_attrs),
-            written: take(&mut self.pending_written_attrs),
-            fn_attrs: take(&mut self.pending_fn_attrs),
-            fn_type: take(&mut self.pending_fn_type),
-            asm_label: take(&mut self.pending_asm_label),
-        }
+        std::mem::take(&mut self.pending)
     }
 
-    /// Put back what [`Self::take_pending_decl_attrs`] took, discarding
-    /// whatever was collected in between.
     pub(super) fn restore_pending_decl_attrs(&mut self, saved: PendingDeclAttrs) {
-        self.pending_alignas = saved.alignas;
-        self.pending_alignas_kw = saved.alignas_kw;
-        self.pending_declarator_align = saved.declarator_align;
-        self.pending_attr_align = saved.attr_align;
-        self.pending_mode = saved.mode;
-        self.pending_vector_size = saved.vector_size;
-        self.pending_transparent_union = saved.transparent_union;
-        self.pending_packed = saved.packed;
-        self.pending_symbol_attrs = saved.symbol_attrs;
-        self.pending_written_attrs = saved.written;
-        self.pending_fn_attrs = saved.fn_attrs;
-        self.pending_fn_type = saved.fn_type;
-        self.pending_asm_label = saved.asm_label;
+        self.pending = saved;
     }
 }

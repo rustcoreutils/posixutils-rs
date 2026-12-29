@@ -564,6 +564,15 @@ fn simplify_sub(insn: &Instruction, consts: &ConstMap, facts: &RunFacts) -> Opti
             if size == 0 || (size > 64 && size != 128) {
                 return None;
             }
+            // Equal offsets cancel modulo the operation width.
+            if let Some((y, b)) = as_add_sub_const(src2, size, consts, facts) {
+                let (x, a) = as_add_sub_const(src1, size, consts, facts)?;
+                if a == b {
+                    let mut diff = insn.clone();
+                    diff.src = vec![x, y];
+                    return Some(Simplification::Replace(Box::new(diff)));
+                }
+            }
             let c2 = consts.get_at(src2, size, true)?;
             let (x, c1) = as_add_sub_const(src1, size, consts, facts)?;
             let combined = at_width(c1.wrapping_sub(c2), size, true);

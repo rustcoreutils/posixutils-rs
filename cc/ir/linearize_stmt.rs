@@ -1987,18 +1987,30 @@ impl<'a> super::linearize::Linearizer<'a> {
         JumpScopeWalk::of(body).label_scopes()
     }
 
+    // Both switch passes must agree with statement checking, even when
+    // the selector itself runs under dynamic rounding.
+    fn case_bounds(&self, expr: &Expr, high: Option<&Expr>) -> Option<(i128, i128)> {
+        let bound = |e: &Expr| {
+            crate::constexpr::eval(self, ConstScope::Standard, e).or_else(|| {
+                crate::diag::error_args(e.pos, "cannot evaluate case label", &[]);
+                None
+            })
+        };
+        let lo = bound(expr)?;
+        Some((
+            lo,
+            match high {
+                Some(e) => bound(e)?,
+                None => lo,
+            },
+        ))
+    }
+
     /// Record one `case` label's converted range for its switch (constraint
     /// diagnostics were already emitted by `parse::stmt_check`).
     fn collect_case_label(&self, expr: &Expr, high: Option<&Expr>, case_values: &mut CaseSet) {
-        let Some(raw_lo) = self.eval_const_expr(expr) else {
+        let Some((raw_lo, raw_hi)) = self.case_bounds(expr, high) else {
             return;
-        };
-        let raw_hi = match high {
-            None => raw_lo,
-            Some(hi_expr) => match self.eval_const_expr(hi_expr) {
-                Some(h) => h,
-                None => return,
-            },
         };
         let conv = case_values.conv();
         let lo = conv.convert(raw_lo);
@@ -2264,10 +2276,9 @@ impl<'a> super::linearize::Linearizer<'a> {
         }
     }
 
-    /// Evaluate an integer constant expression under C's own rule: an
-    /// enumeration constant is the only identifier that has a value here.
+    /// Fold a runtime integer expression under this function's FP policy.
     pub(crate) fn eval_const_expr(&self, expr: &Expr) -> Option<i128> {
-        self.eval_const_expr_scoped(ConstScope::Standard, expr)
+        crate::constexpr::eval(self, self.runtime_scope(), expr)
     }
 
     /// `eval_const_expr`, plus the `const`-object folding gcc performs in a
@@ -2278,11 +2289,7 @@ impl<'a> super::linearize::Linearizer<'a> {
     /// makes a `const` object no kind of constant expression, so `int a[c];`
     /// is a VLA and `case c:` an error, in gcc as here.
     pub(crate) fn eval_const_init_expr(&self, expr: &Expr) -> Option<i128> {
-        self.eval_const_expr_scoped(ConstScope::StaticInitializer, expr)
-    }
-
-    fn eval_const_expr_scoped(&self, scope: ConstScope, expr: &Expr) -> Option<i128> {
-        crate::constexpr::eval(self, scope, expr)
+        crate::constexpr::eval(self, ConstScope::StaticInitializer, expr)
     }
 
     /// The byte offset `array[index]` adds to the address of `array`.
@@ -2747,17 +2754,13 @@ impl<'a> super::linearize::Linearizer<'a> {
     /// `check_jumps_into_protected_scopes` reports; the statement it labels
     /// is still lowered, so the rest of the function is not lost behind it.
     fn enter_case_label(&mut self, expr: &Expr, high: Option<&Expr>) {
-        let Some(lo) = self.eval_const_expr(expr) else {
+        let Some((lo, hi)) = self.case_bounds(expr, high) else {
             return;
-        };
-        let hi = match high {
-            None => Some(lo),
-            Some(hi_expr) => self.eval_const_expr(hi_expr),
         };
         let Some(ctx) = self.switch_stack.last() else {
             return;
         };
-        let Some(idx) = hi.and_then(|hi| ctx.index.lookup(lo, hi)) else {
+        let Some(idx) = ctx.index.lookup(lo, hi) else {
             return;
         };
         self.fall_into_case_block(ctx.case_bbs[idx]);
@@ -3018,7 +3021,7 @@ impl<'a> super::linearize::Linearizer<'a> {
         // its operands, and a diagnostic about this one is reported there.
         self.current_pos = Some(expr.pos);
         if self.types.is_integer(typ) {
-            let v = self.eval_const_expr(expr)?;
+            let v = crate::constexpr::eval(self, ConstScope::Standard, expr)?;
             return Some(self.emit_const(v, typ));
         }
         let fmt = self
@@ -3836,10 +3839,6 @@ impl<'a> super::linearize::Linearizer<'a> {
 /// [`crate::constexpr`] owns the walk; what differs from the parser's half is
 /// the `const`-object folding gcc performs in a static initializer.
 impl crate::constexpr::ConstEnv for Linearizer<'_> {
-    fn fp_rounding(&self) -> crate::float::FpRounding {
-        self.fp_rounding
-    }
-
     /// A static initializer needs an answer; the linearizer's other folds --
     /// a constant `?:` condition, chiefly -- are optimizations, and one of
     /// those is exactly the shape `__builtin_constant_p` is written in.
@@ -3857,8 +3856,8 @@ impl crate::constexpr::ConstEnv for Linearizer<'_> {
             return symbol.enum_value;
         }
         match scope {
-            ConstScope::Standard | ConstScope::ArrayBound => None,
             ConstScope::StaticInitializer => self.const_object_value(sym),
+            _ => None,
         }
     }
 
@@ -3930,8 +3929,8 @@ impl crate::constexpr::ConstEnv for Linearizer<'_> {
         scope: ConstScope,
     ) -> Option<FloatVal> {
         match scope {
-            ConstScope::Standard | ConstScope::ArrayBound => None,
             ConstScope::StaticInitializer => self.const_object_float_value(sym),
+            _ => None,
         }
     }
 }

@@ -125,6 +125,7 @@ and a legal neighbor. Do not run invalid programs as result oracles.
 | 6.7.2.4, 6.7.3 | `parse/` | H | `types_decls::constraints_core_diag::diagnostics_atomic_qualifier_on_array_or_function_typedef_is_rejected` | Diagnose invalid atomic qualification. | Valid adjacent pointer forms |
 | 6.7.6.2 | `parse/declarator.rs` | H | `types_decls::constraints_core_diag::diagnostics_plain_vla_is_accepted` | Accept the valid neighboring VLA. | F3. Diagnose constant zero bounds separately |
 | 6.8.4.2 | `parse/stmt_check.rs` | H | `types_decls::constraints_core_diag::diagnostics_duplicate_switch_labels_are_rejected` | Diagnose duplicate cases or defaults. | Distinct spellings equal after conversion |
+| 6.8.4.2 | `constexpr.rs`, `ir/linearize_stmt.rs` | Q | `simd_fp::rounding_math::fenv_translation_constants` | Dynamic rounding leaves case bounds and asm immediates intact. | Strict ICE constraints |
 | 6.8.6.1 | `parse/stmt_check.rs` | H | `control_flow::jumps_and_characters_diag::diagnostics_jump_into_variably_modified_scope_is_rejected` | Reject an inward jump across a variably modified declaration. | Repeat with nested labels and typedefs |
 | 6.7.4 | `parse/`, `diag.rs` | H | `types_decls::inline_static_reference_diag::inline_definition_may_not_update_a_file_scope_static` | Diagnose a forbidden reference with internal linkage. | Confirm consistent severity in each mode |
 
@@ -142,6 +143,7 @@ when the target's feature declarations permit its absence.
 | 7.1.3, 7.31 | Headers, `os/` | H | `lex_pp::stdlib_headers::c99_headers_declare_only_their_own_names` | Check the sampled namespace boundaries. | Reserved and future names for every header, F2 |
 | 7.1.4, 7.12, 7.22 | `builtins.rs`, `rtlib.rs`, libc and libm | L | `driver::conformance::library_interfaces` | Call strtol and sqrt through volatile function pointers. | Library fallback and macro suppression for all replaceable calls |
 | 7.3, 7.25 | `include/`, `ir/`, libm | H | `lex_pp::c11_headers::c17_tgmath_mega` | Type-generic dispatch handles real and complex inputs. | Every precision, imaginary values where supported |
+| 7.6 | `constexpr.rs`, `ir/` | Q | `simd_fp::rounding_math::fenv_condition_flags` | Conditions and casts preserve observable flags on evaluated paths. | Wider exception coverage |
 | 7.6, Annex F | `float.rs`, `ir/`, libm | Q | `simd_fp::rounding_math::fenv_access_rounding_and_exceptions` | Directed rounding survives inlining and discarded expressions set observable flags. | B1. Exceptional operands, contraction and all advertised IEC guarantees |
 | 7.7–10, 7.15, 7.18–21 | Headers, `types.rs`, libc | H | `lex_pp::c11_headers::c17_headers_mega` | Check integer types, format interoperability and long double round trips. | Alternative tokens, alignment macros, Boolean values, stream errors and full limits |
 | 7.13 | `ir/`, `arch/`, libc | H | `control_flow::setjmp::misc_setjmp_mega` | Nonlocal returns deliver the expected control flow. | Signal interactions and register preservation |

@@ -71,6 +71,11 @@ The optimizer retains potentially observable FP operations, even when
 their results go unused. See `tests/simd_fp/rounding_math.rs` for mode
 changes across an inline boundary and exception flags, and
 `tests/driver/driver_core.rs` for the two-step compilation probe.
+A follow-up review reproduced dropped case labels, rejected asm
+immediates and lost flags in conditions and casts at all three levels.
+The fix gives translation-time operands a common rounding policy and
+keeps observable runtime operations out of constant evaluation. This
+includes block memory lengths folded before the function is complete.
 The wider Annex F review remains in B1.
 
 ### F2. Valid source changes meaning before parsing

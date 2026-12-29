@@ -1566,13 +1566,7 @@ int f(struct S s) {
 "#;
     let before = crate::diag::error_count();
     let (tu, types, strings, symbols) = parse_tu(src_switch_dup).unwrap();
-    crate::parse::stmt_check::check_translation_unit(
-        &tu,
-        &symbols,
-        &types,
-        &strings,
-        crate::float::FpRounding::ToNearest,
-    );
+    crate::parse::stmt_check::check_translation_unit(&tu, &symbols, &types, &strings);
     assert!(
         crate::diag::error_count() > before,
         "case -1 and case 0xffffffffffULL must collide in switch(s.u40)"

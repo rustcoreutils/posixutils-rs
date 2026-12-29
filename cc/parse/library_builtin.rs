@@ -1104,7 +1104,9 @@ impl Parser<'_> {
     /// constant itself: at `-O0` nothing folds a conversion later, and
     /// `ir::memexpand` expands only a length it can see is one.
     fn fold_constant_length(&self, n: &mut Expr) {
-        if let (Some(v), Some(typ)) = (self.eval_const_expr(n), n.typ) {
+        // The length runs under a policy the parser may not know yet.
+        if let (Some(v), Some(typ)) = (crate::constexpr::eval(self, ConstScope::Observed, n), n.typ)
+        {
             // The bits of a `size_t`, as an unsigned literal carries them.
             *n = Self::typed_expr(ExprKind::IntLit(v as i64), typ, n.pos);
         }

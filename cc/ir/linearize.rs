@@ -4295,7 +4295,7 @@ impl<'a> Linearizer<'a> {
         let typ = self.expr_type(arg);
         if test == FpTest::IsSignaling {
             // A constant answers at every level, as gcc's front end does.
-            if let Some(v) = crate::constexpr::eval_float(self, ConstScope::Standard, arg) {
+            if let Some(v) = crate::constexpr::eval_float(self, self.runtime_scope(), arg) {
                 let int = self.types.int_id;
                 return self.emit_const(i128::from(v.is_signalling_nan()), int);
             }
@@ -5907,6 +5907,16 @@ impl<'a> Linearizer<'a> {
     ) -> PseudoId {
         let arg_vals: Vec<PseudoId> = args.iter().map(|a| self.linearize_expr(a)).collect();
         self.emit_libm(op, &arg_vals, typ, name)
+    }
+
+    pub(crate) fn runtime_scope(&self) -> ConstScope {
+        if self.fenv_access {
+            ConstScope::Observed
+        } else if self.fp_rounding == crate::float::FpRounding::Dynamic {
+            ConstScope::Dynamic
+        } else {
+            ConstScope::Standard
+        }
     }
 
     /// A library function's call evaluated in place: its arguments, already

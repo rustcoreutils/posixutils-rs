@@ -219,7 +219,7 @@ pub fn compile_tokens(
 
     // Check statement-level constraints on the parsed AST so `-fsyntax-only`
     // and AST dump modes reject invalid programs before lowering.
-    parse::stmt_check::check_translation_unit(&ast, &symbols, &types, strings, opts.fp_rounding);
+    parse::stmt_check::check_translation_unit(&ast, &symbols, &types, strings);
 
     // Check for semantic errors (e.g., undeclared identifiers) reported during parsing
     if diag::has_error() != 0 {

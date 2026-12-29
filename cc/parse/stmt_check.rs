@@ -29,7 +29,7 @@ use super::ast::{
 };
 use crate::constexpr::{ConstEnv, ConstScope};
 use crate::diag::{self, error};
-use crate::float::{FloatVal, FpRounding};
+use crate::float::FloatVal;
 use crate::strings::{StringId, StringTable};
 use crate::symbol::{SymbolId, SymbolTable};
 use crate::token::lexer::Position;
@@ -48,13 +48,11 @@ pub(crate) fn check_translation_unit(
     symbols: &SymbolTable,
     types: &TypeTable,
     strings: &StringTable,
-    fp_rounding: FpRounding,
 ) {
     let checker = StmtChecker {
         symbols,
         types,
         strings,
-        fp_rounding,
     };
     for item in &tu.items {
         match item {
@@ -70,14 +68,9 @@ struct StmtChecker<'a> {
     symbols: &'a SymbolTable,
     types: &'a TypeTable,
     strings: &'a StringTable,
-    fp_rounding: FpRounding,
 }
 
 impl ConstEnv for StmtChecker<'_> {
-    fn fp_rounding(&self) -> FpRounding {
-        self.fp_rounding
-    }
-
     fn deferred_builtin(&self, _settled: i128, _scope: ConstScope) -> Option<i128> {
         None
     }
@@ -1109,7 +1102,6 @@ impl CaseSet {
 #[cfg(test)]
 mod tests {
     use super::{check_translation_unit, CaseConv, CaseIndex, CaseSet, JumpScope, JumpScopeWalk};
-    use crate::float::FpRounding;
     use crate::parse::ast::ExternalDecl;
     use crate::parse::parser::Parser;
     use crate::strings::StringTable;
@@ -1270,7 +1262,7 @@ mod tests {
         let mut parser = Parser::new(&tokens, &strings, &mut symbols, &mut types, Vec::new());
         let tu = parser.parse_translation_unit().expect("parses");
         let before = crate::diag::error_count();
-        check_translation_unit(&tu, &symbols, &types, &strings, FpRounding::ToNearest);
+        check_translation_unit(&tu, &symbols, &types, &strings);
         let added = crate::diag::error_count() - before;
         assert!(
             added >= 8,

@@ -166,13 +166,88 @@ int main(void) {
     return 0;
 }
 "#;
-    assert_eq!(
-        crate::common::compile_and_run_c17_only("fenv_access", src, &["-lm".into()]),
-        0
-    );
-    for opt in ["-O0", "-O2"] {
-        if let Some(code) = compile_and_run_aarch64_with("fenv_access", src, &[opt], &["-lm"]) {
-            assert_eq!(code, 0, "on aarch64 at {opt}");
+    check_fenv("fenv_access", src, &[]);
+}
+
+fn check_fenv(name: &str, src: &str, flags: &[&str]) {
+    for opt in ["-O0", "-O1", "-O2"] {
+        let mut opts = flags.to_vec();
+        opts.push(opt);
+        let mut native: Vec<String> = opts.iter().map(|s| s.to_string()).collect();
+        native.push("-lm".into());
+        assert_eq!(
+            crate::common::compile_and_run_c17_only(name, src, &native),
+            0,
+            "{name} at {opt}"
+        );
+        if let Some(code) = compile_and_run_aarch64_with(name, src, &opts, &["-lm"]) {
+            assert_eq!(code, 0, "{name} on aarch64 at {opt}");
         }
     }
+}
+
+#[test]
+fn fenv_translation_constants() {
+    let src = r#"
+#pragma STDC FENV_ACCESS ON
+int g(int x) {
+    switch (x) {
+    case (int)(0.1 * 30): return 1;
+    case (int)(0.1 * 40) ... (int)(0.1 * 60): return 2;
+    }
+    return 0;
+}
+int main(void) {
+    return g(3) != 1 || g(4) != 2 || g(6) != 2 || g(7) != 0;
+}
+"#;
+    check_fenv("fenv_translation_constants", src, &[]);
+    check_fenv(
+        "rounding_case",
+        &src.replace("#pragma STDC FENV_ACCESS ON", ""),
+        &["-frounding-math"],
+    );
+    let asm = r##"
+#pragma STDC FENV_ACCESS ON
+void test(void) { __asm__("# %0"::"i"((int)(0.1*30))); }
+"##;
+    for (target, immediate) in [("x86_64-linux-gnu", "# $3"), ("aarch64-linux-gnu", "# 3")] {
+        let text = crate::common::asm_for_at("fenv_immediate", asm, &["--target", target]);
+        assert!(text.lines().any(|l| l.trim() == immediate), "{text}");
+    }
+}
+
+#[test]
+fn fenv_condition_flags() {
+    let src = r#"
+#include <fenv.h>
+#pragma STDC FENV_ACCESS ON
+int main(void) {
+    int r = 0;
+    volatile int s = 0;
+    feclearexcept(FE_ALL_EXCEPT);
+    if (1.0 / 0.0 > 0) s = 1;
+    if (s != 1 || !fetestexcept(FE_DIVBYZERO)) r |= 1;
+    feclearexcept(FE_ALL_EXCEPT);
+    s = (1.0 / 0.0) ? 0 : 1;
+    if (s != 0 || !fetestexcept(FE_DIVBYZERO)) r |= 2;
+    feclearexcept(FE_ALL_EXCEPT);
+    s = (1.0 / 0.0) && 1;
+    if (s != 1 || !fetestexcept(FE_DIVBYZERO)) r |= 4;
+    feclearexcept(FE_ALL_EXCEPT);
+    volatile int i = (int)1e30;
+    if (!fetestexcept(FE_INVALID)) r |= 8;
+    feclearexcept(FE_ALL_EXCEPT);
+    if (__builtin_nan("") < 1.0) return 64;
+    if (!fetestexcept(FE_INVALID)) r |= 16;
+    feclearexcept(FE_ALL_EXCEPT);
+    s = 1 || (1.0 / 0.0);
+    if (fetestexcept(FE_DIVBYZERO)) r |= 32;
+    char buf[2] = {0};
+    __builtin_memset(buf, 1, (int)(1.0 / 0.0 > 0));
+    if (buf[0] != 1 || !fetestexcept(FE_DIVBYZERO)) r |= 128;
+    return r;
+}
+"#;
+    check_fenv("fenv_condition_flags", src, &[]);
 }

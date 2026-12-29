@@ -397,6 +397,19 @@ fn try_simplify(insn: &Instruction, consts: &ConstMap, facts: &RunFacts) -> Opti
         Opcode::FNeg | Opcode::Fabs | Opcode::Sqrt | Opcode::RoundToIntegral(_) => {
             simplify_funop(insn, consts, facts)
         }
+        // Only propagate an integer as floating point if the target
+        // represents it exactly under every rounding mode.
+        Opcode::SCvtF | Opcode::UCvtF if matches!(insn.src_size.get(), 8 | 16 | 32 | 64) => {
+            let v = consts.get_at(
+                *insn.src.first()?,
+                insn.src_size.get(),
+                insn.op == Opcode::SCvtF,
+            )?;
+            facts
+                .fp_format(insn.typ)?
+                .holds_integer_magnitude(v.unsigned_abs())
+                .then(|| Simplification::FoldToFloat(FloatVal::from_i128(v)))
+        }
         Opcode::FCvtF => simplify_fcvtf(insn, consts, facts),
         op if op.is_float_comparison() => simplify_fcmp(insn, consts, facts),
         Opcode::FCvtS | Opcode::FCvtU | Opcode::RoundToInteger(_) | Opcode::Signbit => {
@@ -1120,6 +1133,12 @@ fn simplify_select(
     }
     // Both arms the same value, whatever the condition.
     let width = insn.size.max(Bits::new(1));
+    // FloatVal equality compares encodings, including the sign of zero.
+    if let (Some(a), Some(b)) = (consts.fget(t, width.get()), consts.fget(f, width.get())) {
+        if a == b {
+            return Some(Simplification::CopyFrom(t));
+        }
+    }
     if consts.same(t, f, width.get()) {
         return Some(Simplification::CopyFrom(t));
     }

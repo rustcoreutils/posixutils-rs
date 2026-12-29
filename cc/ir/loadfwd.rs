@@ -288,6 +288,43 @@ impl<'a> MemOracle<'a> {
     /// would read.
     fn value_at(&self, site: (usize, usize), loc: &MemLoc) -> Option<Available> {
         let paths = self.paths()?;
+        // An SSA pointer parameter can identify the same bytes twice
+        // without identifying the underlying object. Keep the proof local
+        // and assume any intervening write can alias those bytes.
+        let (b, i) = site;
+        let block = &self.func.blocks[b].insns;
+        let load = &block[i];
+        if matches!(
+            load.src
+                .first()
+                .and_then(|p| self.func.get_pseudo(*p))
+                .map(|p| &p.kind),
+            Some(super::PseudoKind::Arg(_))
+        ) && load.typ.is_some_and(|t| self.types.is_integer(t))
+            && matches!(load.size.get(), 8 | 16 | 32 | 64)
+        {
+            for j in (i.saturating_sub(64)..i).rev() {
+                let d = &block[j];
+                if d.is_volatile_access()
+                    || d.is_memory_barrier()
+                    || matches!(d.op, Opcode::Asm | Opcode::LifetimeEnd)
+                {
+                    break;
+                }
+                if d.op == Opcode::Store
+                    && d.src.first() == load.src.first()
+                    && d.offset == load.offset
+                    && d.size == load.size
+                    && d.typ == load.typ
+                {
+                    return narrowing(self.func, self.types, self.am, *d.src.get(1)?, load.size);
+                }
+                if self.writes(paths, (b, j), loc) {
+                    break;
+                }
+            }
+            return None;
+        }
         self.nearest(paths, site, loc, |at| self.candidate(paths, at, loc))
     }
 

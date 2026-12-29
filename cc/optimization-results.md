@@ -127,3 +127,4 @@ Recheck changed assembly and all runtime assertions on each iteration.
 | recognize byte reversals through whole-byte masks and shifts | 63 | 81 | 86 | swap emits one bswap or rev plus moves. |
 | remove redundant masks and repeated integer extensions | 29 | 84 | 89 | narrow keeps a single andl or uxtb. |
 | reuse dominating integer expressions across calls and branches | 30 | 88 | 93 | common and redundant both retain just one multiply per function. |
+| forward integer stores through identical pointer parameters | 37 | 92 | 97 | forward retains the store with no load. Named object forwarding still eliminates Pair in scalarize. |

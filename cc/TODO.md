@@ -137,9 +137,9 @@ helper. Documentation includes this table. No headers changed.
 
 ## D. Reach 80% weighted optimization coverage per architecture
 
-The [proposed scorecard](optimization.md) ranks 80 capabilities. The
-four reference builds pass the independent observer. Maintainer approval
-is pending. No c17 score has been assigned.
+The [approved scorecard](optimization.md) ranks 80 capabilities. The
+four reference builds pass the independent observer. See [measurements](optimization-results.md)
+for the baseline and the one-at-a-time experiments.
 
 - [x] **Propose the scorecard for maintainer review before scoring.**
   Inventory the optimization techniques used by pinned GCC and Clang/LLVM
@@ -154,7 +154,7 @@ is pending. No c17 score has been assigned.
   benefit per added implementation line. Discount complexity and correctness
   risk. Keep ranking separate from coverage weights so an expensive missing
   technique cannot disappear from the denominator.
-- [ ] **After review, freeze the rubric and measure the existing compiler.**
+- [x] **After review, freeze the rubric and measure the existing compiler.**
   Use comparable targets and flags, inspect generated code, and test
   observable results. Include counterexamples involving volatility,
   atomics, aliasing, exceptions and calls with effects. Equivalent results

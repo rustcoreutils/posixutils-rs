@@ -4,7 +4,8 @@ SSA-form intermediate representation for the c17 C17 compiler. Inspired by Linus
 
 ## Core Concepts
 
-- **SSA form**: Each pseudo assigned exactly once; phi nodes at join points
+- **SSA form** gives each instruction-defined value a single definition
+  before lowering. Phi nodes merge values at joins.
 - **Basic blocks**: Linear instruction sequences ending with a terminator
 - **Pseudos**: Virtual registers (`%r0`), arguments (`%arg0`), phis (`%phi0`), constants (`$42`), symbols
 - **Typed operations**: Instructions carry TypeId and bit size
@@ -19,7 +20,7 @@ c17 has two intermediate representations, with a hard line between them.
   a typed SSA form over virtual registers (pseudos), modelled on sparse's
   linearized IR. It is nearly target-independent: the only target knowledge
   it carries is type layout, ABI classification on calls (`abi_info`), and
-  whatever target mapping has rewritten. Every optimization runs here.
+  whatever target mapping has rewritten. The scalar optimization passes run here.
 - **LIR**, in `cc/arch/`: one enum per CPU, `X86Inst` (`arch/x86_64/lir.rs`)
   and `Aarch64Inst` (`arch/aarch64/lir.rs`). Each variant is one machine
   instruction or assembler directive, with typed operands: registers, sized
@@ -38,14 +39,11 @@ branch relaxation possible, and where an assembly peephole would go.
 
 The HIR half is set out stage by stage under [Pipeline](#pipeline).
 
-```
-linearize ─► ssa ─► target mapping ─► optimize ─► libcall fallbacks ─► lower
-   (HIR, memory form)   (HIR, SSA, target-shaped)                (HIR, out of SSA)
-                                                                        │
-             ┌──────────────────────────────────────────────────────────┘
-             ▼
-  register allocation ─► instruction selection ─► [aarch64: legalize, relax] ─► print
-   (over HIR pseudos)     (HIR insn → LIR insns)        (LIR → LIR)              (EmitAsm)
+```text
+typed AST → linearize + SSA → Mach-O destructors + TLS → optimize
+          → target mapping → optional profiling → lower out of SSA
+          → allocate locations → select and legalize target instructions
+          → relax AArch64 branches → print assembly
 ```
 
 - **Target mapping** (`arch/mapping.rs` with an `ArchMapper` per target) is
@@ -68,10 +66,9 @@ linearize ─► ssa ─► target mapping ─► optimize ─► libcall fallba
   `memory.rs`, `call.rs`, `float.rs`, `atomic.rs`, `inline_asm.rs`, `frame.rs`
   and, on x86-64, `x87.rs`. Each HIR instruction becomes LIR through
   `push_lir`, reading operand locations from the allocator.
-- **AArch64 only:** `push_lir` passes every instruction through
-  `legalize.rs`, which expands an immediate no encoding can hold through X15.
-  After the function is complete, `relax.rs` rewrites any conditional branch
-  whose target is out of range.
+- **Encoding constraints** live in each target's `legalize.rs`. x86-64
+  handles far displacements and large immediates. AArch64 materializes
+  immediates and uses `relax.rs` for out-of-range conditional branches.
 - **Printing:** `CodeGenBase::emit_all` (`arch/codegen.rs`) prints the LIR
   buffer through `EmitAsm`, writing ELF or Mach-O syntax as the `Target` says.
   `arch/dwarf.rs` produces the debug sections.
@@ -88,7 +85,7 @@ linearize ─► ssa ─► target mapping ─► optimize ─► libcall fallba
 - `Instruction`: an opcode, a target, operands, result type and width, and the
   rarer fields in `InsnExtra`. See [Instruction Fields](#instruction-fields).
 - `BasicBlock`: instructions ending in exactly one terminator, plus the CFG
-  edge cache (`parents`/`children`). `cfg.rs` owns every edge edit.
+  edge cache (`parents`/`children`). Use `cfg.rs` for edge edits.
 - `TypeTable`, in `cc/types.rs`: every `TypeId` resolves here, along with
   layout and qualifiers. Passes ask it instead of guessing from `size`.
 - `Module`: the functions, globals and string literals of one translation
@@ -136,8 +133,9 @@ changing something leaves work undone. The rules every pass follows:
 3. Write it as `run(func, ...) -> bool` and add it to `PASSES` with a comment
    saying why it sits there.
 4. Look at the result with `--dump-ir post-opt` (or `post-linearize`,
-   `post-mapping`, `post-lower`, `all`), narrowed with `--dump-ir-func <name>`.
-5. Test at two levels, as `cc/CLAUDE.md` requires:
+   `post-tls`, `post-mapping`, `post-lower`, `all`). Narrow the output
+   with `--dump-ir-func <name>`.
+5. Follow the [compiler guide](../README.md#verification) at both levels.
    - unit tests in the pass's own file, which build HIR by hand
      (`Function::new`, `add_pseudo`, `add_insn`) and assert on opcodes rather
      than printed text;
@@ -184,7 +182,7 @@ says otherwise, `typ`/`size` describe the result.
 
 All at the width of `typ`. The rows marked *libm* carry the library
 function's name in `func_name`; after optimization, a target without the
-instruction turns them into that call (`arch::mapping::call_library_fallbacks`).
+instruction turns them into that call (`arch::mapping::run_mapping`).
 
 | Opcode | Description |
 |--------|-------------|
@@ -557,58 +555,55 @@ extern_symbols          - symbols needing GOT
 
 ### Pipeline
 
-`main.rs` drives a translation unit through:
+[compile_tokens](../pipeline.rs) orders these steps. The driver prints
+stage headings on stderr and the IR on stdout with `--dump-ir=all`.
+The names are a user interface. Their order can be surprising.
 
-1. **Linearize** each function, then `ssa_convert` and `mem2reg` it.
-2. `validate` (SSA stage).
-3. `mach_o_dtors` (Mach-O only), target mapping (`arch/mapping.rs`, which
-   also expands `__int128` into limbs), then `tls`.
-4. `validate`.
-5. **Optimize** (`cc/opt.rs`), described below.
-6. `arch::mapping::call_library_fallbacks`: an opcode the target has no
-   instruction for (`sqrt`, binary128 arithmetic, ...) becomes its library
-   call, after the optimizer has had its chance to fold it.
-7. `validate`.
-8. **Lower** (`lower.rs`), then `validate` at the lowered stage, which drops
-   the single-definition and phi invariants that phi elimination breaks on
-   purpose.
+| Dump | What has happened |
+|---|---|
+| `post-linearize` | The linearizer has already constructed SSA and pruned unused local slots. The syntax-only exit is earlier, before this dump. |
+| `post-tls` | Mach-O destructor registration and dynamic TLS expansion expose calls to later passes. |
+| `post-mapping` | Optimization **has run**. `arch::mapping::run_mapping` has legalized wide integers, library operations and software floats. `verify_mapped` checks the result. |
+| `post-opt` | Same mapped IR plus optional profiling instrumentation. The driver can report nonconvergence here. There is no dump between optimization and mapping. |
+| `post-lower` | Deferred placeholders are resolved, edges split where needed and parallel phi copies scheduled. Lowered IR permits multiple definitions. |
 
-A validator failure is an internal compiler error, on every compile.
+[validate.rs](validate.rs) checks SSA after linearization, TLS expansion
+and target mapping including profiling. [lower.rs](lower.rs) checks the
+lowered form. Checks include block and pseudo indexes, cached edges, phi
+sources, width changes, landing pads and call shape. The dominance check
+skips functions with address-taken blocks and checks reachable uses with
+a single recorded instruction definition. Keep tests for computed jumps,
+unwind edges and undefined values even when verification succeeds.
 
-The optimizer, from `-O1` up, runs:
-- one round of `sccp`, `instcombine`, `copyprop`, `devirt`, `dce` and
-  `simplify_cfg` on every function, so the inliner sizes a callee by the code
-  it will emit;
-- `inline`, `memexpand`, and `ssa::promote_after_inlining`;
-- the passes in `opt::PASSES` to a fixed point: `constglobal`, `memexpand`,
-  `loadfwd`, `vrp`, `ifconv`, `objsize`, `sccp`, `instcombine`,
-  `libcall_fold`, `copyprop`, `devirt`, `dse`, `dce`, `simplify_cfg`. This
-  runs for at most `MAX_ITERATIONS` rounds. Deferred builtins (`objsize` and
-  `sccp`'s `__builtin_constant_p`) settle only positively (`Settle::Known`)
-  inside the loop; once the loop converges, remaining unknown `objsize` calls
-  and then remaining non-constant `__builtin_constant_p` calls settle via
-  `Settle::Everything`, each followed by a fixpoint rerun;
-- `mem2reg` (for emitted functions) and `inline::sweep_dead_statics`.
+#### Optimizer
 
-The order inside the loop matters, and `PASSES` gives the reason for each
-pass's place beside it. If a function is still changing when the rounds run
-out, it is left as it is, which is correct but less optimized. It is reported,
-with the passes still changing it, under `--dump-ir post-opt`.
+Read [opt.rs](../opt.rs) for the executable order and the reasons behind
+it. All levels prepare forwarding information, invoke the inliner, check
+the result, expand memory operations in emitted functions, resolve asm
+operands and run late checks. At `-O0` mandatory inlining still matters
+and object sizes settle in unoptimized scope.
 
-At `-O0` only `inline` (for `always_inline` functions only), `memexpand`, and
-`objsize` (unoptimized scope) run.
+With optimization enabled, a short simplification round and devirtualization
+precede inlining. Another SSA promotion follows memory expansion. Module
+facts are built once for the subsequent per-function work. Each round of
+`PASSES` propagates global, memory and scalar facts, simplifies control
+flow and instructions, folds calls and removes dead work. Keep pass order
+in that table. A pass returning `true` requests another round.
 
-CFG simplification runs only inside that loop. Critical edges are split once,
-at the top of lowering, immediately before φ elimination. Nothing merges blocks
-after that, because merging would undo the splitting the copies depend on. See
-`cfg.rs`.
+Each `run_passes` invocation stops at convergence or 64 rounds. Settling
+unknown object sizes and then constant queries can each trigger another
+invocation. `Convergence` accumulates counts but `still_changing` describes
+the final round. `mem2reg` drops unused local slots, then the module sweep
+removes dead statics. `C17_VERIFY_IR_EACH=1` checks changed passes where
+instrumented. It does not create a dump or a verifier boundary at every
+module rewrite.
 
 ### Construction and lowering
 
 | File | Purpose |
 |------|---------|
 | `linearize.rs` (+ `_init.rs`, `_label_diff.rs`, `_stmt.rs`, `_emit.rs`, `_atomic.rs`) | AST to IR, with every local in memory. `linearize.rs` holds functions and expressions, `_init.rs` initializers and globals, `_label_diff.rs` GNU `&&a - &&b` static initializers, `_stmt.rs` statements, `_emit.rs` shared emitters (constants, block copies, bit-fields, assignments), and `_atomic.rs` ordinary operators on `_Atomic` objects as atomic RMW loops. Marks each block-scope local's `lifetime.end` |
-| `ssa.rs` | Promotes each eligible local out of memory into SSA values. A local is eligible when it is scalar, not volatile or atomic, never has its address taken, and is only accessed whole. φs go at iterated dominance frontiers, followed by renaming over the dominator tree. Runs once, during linearization |
+| `ssa.rs` | Promotes each eligible local out of memory into SSA values. A local is eligible when it is scalar, not volatile or atomic, never has its address taken, and is only accessed whole. φs go at iterated dominance frontiers, followed by renaming over the dominator tree. Runs during linearization and can promote again after inlining |
 | `mem2reg.rs` | Despite the name, it promotes nothing: it deletes the locals no instruction names any more, with their lifetime markers, so they get no stack slot. Runs after `ssa` and again after the optimizer |
 | `mach_o_dtors.rs` | Mach-O does not run a `destructor` listed in `__mod_term_func` for an executable, so each one is registered with `atexit` from a synthesized constructor |
 | `tls.rs` | Expands `tlsaddr` into its call for the call-based TLS models (ELF TLS descriptors, every Darwin access), so the register allocator sees the clobbers |

@@ -117,9 +117,10 @@ utility below:
 
 ### c17
 
-The compiler accepts a large GCC/Clang-compatible surface so that real-world
-source trees build unmodified.  None of it changes the meaning of
-strictly-conforming C.
+The compiler accepts GCC and Clang extensions for existing source trees.
+Some defaults interfere with conforming C, including ordinary predefined
+identifiers and disabled trigraph translation. See the [compiler audit](cc/audit.md)
+for examples and the [finish plan](cc/TODO.md) for proposed changes.
 
 Options beyond the POSIX set (`-B -c -D -E -G -g -I -L -l -O -o -R -s -U`):
 
@@ -245,11 +246,11 @@ Language and preprocessor additions:
    hash table of `HLIST_HEAD_INIT` so, binutils' i386-dis.c an array of
    `-1`.
  * Empty `enum { }` (diagnosed under `--pedantic`).
- * Digraphs, and the C23 one-argument `_Static_assert`.
+ * The C23 one-argument `_Static_assert`.
  * `__GNUC__`, `__GNUC_MINOR__`, `__GNUC_PATCHLEVEL__`, `__VERSION__` and
    `__GNUC_STDC_INLINE__` are predefined.
 
-Deviation: `-std=` selects nothing — the language is C17 and
+Compatibility option `-std=` selects nothing — the language is C17 and
 `__STDC_VERSION__` is `201710L` whatever it names.  A C99, C11 or C17
 spelling is taken in silence; C90 (`-ansi` included) draws a warning that
 `-Wno-c17-dialect` silences; a revision after C17 is an error.

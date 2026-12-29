@@ -5,7 +5,11 @@
 set -eu
 name=${0##*/}
 printf -v args '%q ' "$@"
-printf '%s\t%s\t%s\t%s\n' "$C17_MODE" "$name" "$PWD" "$args" >>"$C17_TRACE"
+# CPython link lines exceed a single stdio buffer. Serialize each record.
+{
+    flock 9
+    printf '%s\t%s\t%s\t%s\n' "$C17_MODE" "$name" "$PWD" "$args" >&9
+} 9>>"$C17_TRACE"
 case $name in
     as)
         if [[ $C17_MODE == c17 && -f ${!#} ]]; then

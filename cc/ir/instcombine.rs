@@ -374,7 +374,9 @@ fn try_simplify(insn: &Instruction, consts: &ConstMap, facts: &RunFacts) -> Opti
         }
 
         // Unary
-        Opcode::Sext | Opcode::Zext | Opcode::Trunc => simplify_convert(insn, consts),
+        Opcode::Sext | Opcode::Zext | Opcode::Trunc => {
+            simplify_convert(insn, consts).or_else(|| redundant_extension(insn, consts, facts))
+        }
         Opcode::Neg | Opcode::Not => {
             simplify_involution(insn, consts, facts).or_else(|| simplify_of_consts(insn, consts))
         }
@@ -792,6 +794,20 @@ fn simplify_bitwise(
     let src2 = insn.src[1];
     let size = insn.size.get().max(1);
 
+    if insn.op == Opcode::And {
+        for (x, k) in [(src1, src2), (src2, src1)] {
+            if let (Some(d), Some(mask)) = (facts.def(consts, x, size), consts.get(k)) {
+                if d.op == Opcode::Zext
+                    && d.size == insn.size
+                    && d.src_size.get() > 0
+                    && mask.trailing_ones() >= d.src_size.get()
+                {
+                    return Some(Simplification::CopyFrom(x));
+                }
+            }
+        }
+    }
+
     // x op x -> self_result, by root as above.
     if consts.same(src1, src2, size) {
         return match info.self_result {
@@ -1046,6 +1062,19 @@ fn simplify_select(
 ///
 /// A truncation's operand is read at `size` instead: its source is wider
 /// (validator I12), and the low `size` bits are all the result keeps.
+// Extending a value already extended the same way restores it when
+// the intervening truncation keeps all original bits.
+fn redundant_extension(i: &Instruction, c: &ConstMap, f: &RunFacts) -> Option<Simplification> {
+    if !matches!(i.op, Opcode::Zext | Opcode::Sext) {
+        return None;
+    }
+    // root follows copies and truncations retaining at least src_size bits.
+    let id = c.root(*i.src.first()?, i.src_size.get());
+    let old = f.defs.get(&id)?;
+    (old.op == i.op && old.size == i.size && old.src_size <= i.src_size)
+        .then_some(Simplification::CopyFrom(id))
+}
+
 fn simplify_convert(insn: &Instruction, consts: &ConstMap) -> Option<Simplification> {
     if insn.src.len() != 1 {
         return None;

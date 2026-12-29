@@ -175,7 +175,7 @@ code generation choices. `linkargs.rs` retains order that grouped flags
 cannot recover. Preserve ordered link operands, including repeated names.
 The driver decides once whether sources need object files and whether to
 link. The pure link planner substitutes object paths by position in the
-original LinkArg stream so repeated inputs stay distinct. File identity
+original `LinkArg` stream so repeated inputs stay distinct. File identity
 checks and host I/O stay in the driver. Invocation setup replaces diagnostic
 policy and target resolution replaces builtin policy. Each operand starts
 with fresh counts, note visibility and stream state, even after a panic.
@@ -183,10 +183,12 @@ with fresh counts, note visibility and stream state, even after a panic.
 `cflow`, `ctags` and `cxref` use `pipeline::parse_source` and keep their
 own raw-text passes and error recovery. The compiler shares tokenization,
 layout pragmas and parser construction, then applies its own language
-options and statement checks. The driver chooses one StopAfter point up front. Notifications report
+options and statement checks.
+
+The driver chooses one `StopAfter` point up front. Notifications report
 results. AST dumps stop after checking, syntax-only runs linearization,
-and optimized-ssa exposes verified IR immediately before mapping.
-The legacy post-opt dump includes mapping and profiling.
+and `optimized-ssa` exposes verified IR immediately before mapping.
+The legacy `post-opt` dump includes mapping and profiling.
 
 ### Representation and front end
 
@@ -257,10 +259,23 @@ another IR or a full global code motion framework would pay for itself.
 
 ### Machine boundary
 
-`abi/` classifies transport. The linearizer, call emitter, parameter setup,
-varargs and allocator must agree on it. Test the boundary with an
-independently compiled caller and callee in both directions. Two halves
-compiled with the same mistaken convention can pass a round trip.
+`abi/` classifies the actual carrier after vector and transparent-union
+conversion. The return class decides whether to add a hidden pointer.
+Size alone misses small memory returns and large register returns.
+`CallAbiInfo` records the classes in source operand order including that
+pointer. SysV uses `CallLayout::sysv_amd64` for caller and callee placement,
+including rollback when a split argument exhausts either register bank.
+AArch64 consumes the recorded classes, reserves X8 for the hidden result
+and carries element widths through stack placement. The Darwin variadic
+tail starts after named stack arguments and uses its own slot rules.
+
+Both `va_arg` emitters classify the requested type once to skip empty
+arguments and select the register save area or overflow path. Keep
+register moves, frame offsets and scratch choices with each emitter.
+`interop_stacked_variadic_hidden_return` crosses the compiler boundary
+in both directions with a stacked pair, a hidden return, a 32-byte
+aligned frame, TLS and an atomic update. The host pairs use `-fPIC`.
+The Linux AArch64 pairs use the standard cross harness.
 
 `arch/mapping.rs` legalizes operations after optimization. `lower.rs`
 schedules parallel copies before allocation. The shared allocator and

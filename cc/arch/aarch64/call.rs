@@ -19,7 +19,7 @@ use crate::arch::eh::CallArgsArea;
 use crate::arch::lir::{CallTarget, FpFormat, OperandSize};
 use crate::ir::{Instruction, PseudoId};
 use crate::types::{TypeId, TypeKind, TypeTable};
-use crate::units::{Align, Bits, ByteSize};
+use crate::units::{Bits, ByteSize};
 
 /// What a stacked argument is made of, which decides both how many
 /// bytes it reserves and how its bytes are produced.
@@ -33,40 +33,30 @@ use crate::units::{Align, Bits, ByteSize};
 enum StackKind {
     /// An ordinary value; the pseudo holds it.
     Scalar,
+    Float(FpFormat),
     /// A `_Complex`: the pseudo holds the value's *address*, and both
     /// elements must be dereferenced out of it into one two-element
     /// slot. Pushing the pseudo twice as if it were two scalars wrote
     /// the pointer's bit pattern into both halves.
     Complex,
     /// An HFA: `count` elements of `base`, at that base's stride.
-    Hfa { base: HfaBase, count: u8 },
+    Hfa {
+        base: HfaBase,
+        count: u8,
+    },
     /// A composite laid on the stack by value. The pseudo carries its
     /// address; `bytes` of it are copied into the outgoing slot.
     /// Pushing it as a scalar wrote the *pointer* there instead.
-    Composite { bytes: ByteSize },
+    Composite {
+        bytes: ByteSize,
+    },
 }
 
 struct StackArg {
     pseudo: PseudoId,
-    is_fp: bool,
     size: Bits,
-    typ: Option<TypeId>,
+    typ: TypeId,
     kind: StackKind,
-}
-
-impl StackArg {
-    /// The slot this argument occupies, by the rule the callee reads it back
-    /// with ([`StackedArgs::slot`]). An argument with no recorded type is
-    /// one general register's worth, or two for a 128-bit value.
-    fn slot(&self, types: &TypeTable, stacked: StackedArgs) -> StackSlot {
-        match self.typ {
-            Some(t) => stacked.slot(types, t),
-            None => StackSlot {
-                bytes: ByteSize::new(if self.size == Bits::new(128) { 16 } else { 8 }),
-                align: Align::EIGHT,
-            },
-        }
-    }
 }
 
 /// A stacked argument at its offset from SP, in a slot of its own size.
@@ -160,14 +150,12 @@ impl Aarch64CodeGen {
         let mut at = crate::abi::aapcs64::darwin_va_area_start(end);
         let mut max_align = 16;
         for arg in variadic {
-            let slot = arg.typ.map_or(StackSlot::POINTER, |t| {
-                crate::abi::aapcs64::darwin_va_slot(
-                    insn.pos.unwrap_or_default(),
-                    types,
-                    t,
-                    &self.base.target,
-                )
-            });
+            let slot = crate::abi::aapcs64::darwin_va_slot(
+                insn.pos.unwrap_or_default(),
+                types,
+                arg.typ,
+                &self.base.target,
+            );
             let (start, end) = slot.place(at);
             max_align = max_align.max(crate::abi::slot_align(slot.align));
             placed.push(PlacedArg {
@@ -287,32 +275,6 @@ impl Aarch64CodeGen {
         (aligned_bytes + 15) / 16
     }
 
-    /// Whether an argument is not passed at all.
-    ///
-    /// AAPCS64 gives a zero-sized type no class, which is what
-    /// `ArgClass::Ignore` records. Every site that walks arguments must ask:
-    /// both loops in this file, `emit_va_arg` in `features.rs`, and the
-    /// callee's own allocator. One of them missing it charges the argument a
-    /// register the other side does not pass, and every later argument shifts
-    /// by one -- invisible within c17, because both sides shifted together,
-    /// and wrong against a gcc-compiled translation unit.
-    pub(super) fn arg_is_ignored(&self, arg_type: Option<TypeId>, types: &TypeTable) -> bool {
-        arg_type.is_some_and(|t| {
-            let abi = crate::abi::get_abi_for_conv(crate::abi::CallingConv::C, &self.base.target);
-            matches!(abi.classify_param(t, types), ArgClass::Ignore)
-        })
-    }
-
-    /// The size of an argument of type `typ` that is classed
-    /// [`ArgClass::Stacked`], or `None` for any other.
-    pub(super) fn stacked_arg_bytes(&self, typ: TypeId, types: &TypeTable) -> Option<ByteSize> {
-        let abi = crate::abi::get_abi_for_conv(crate::abi::CallingConv::C, &self.base.target);
-        match abi.classify_param(typ, types) {
-            ArgClass::Stacked { size_bytes } => Some(size_bytes),
-            _ => None,
-        }
-    }
-
     /// Assign each argument in `args` to its AAPCS64 register, returning the
     /// ones that did not fit and must travel on the stack, in parameter order.
     fn assign_arg_registers(
@@ -331,109 +293,66 @@ impl Aarch64CodeGen {
         };
 
         for (i, &arg) in insn.src.iter().enumerate().take(args.end).skip(args.start) {
-            let arg_type = insn.extra().arg_types.get(i).copied();
-            if self.arg_is_ignored(arg_type, types) {
+            // CallShape keeps the type and class parallel to src, including sret.
+            let typ = insn.extra().arg_types[i];
+            let computed;
+            let class = if let Some(abi) = &insn.extra().abi_info {
+                &abi.params[i]
+            } else {
+                computed = crate::abi::get_abi(&self.base.target).classify_param(typ, types);
+                &computed
+            };
+            if matches!(class, ArgClass::Ignore) {
                 continue;
             }
             // gcc's floating vector of four bytes or fewer goes on the stack
             // whatever registers are left, its bytes copied from the address
             // the pseudo carries, and takes the general registers with it:
             // NGRN becomes 8, while the V registers stay available.
-            if let Some(bytes) = arg_type.and_then(|t| self.stacked_arg_bytes(t, types)) {
+            if let ArgClass::Stacked { size_bytes: bytes } = *class {
                 stack_args_info.push(StackArg {
                     pseudo: arg,
-                    is_fp: false,
                     size: Bits::new(64),
-                    typ: arg_type,
+                    typ,
                     kind: StackKind::Composite { bytes },
                 });
                 int_arg_idx = int_arg_regs.len();
                 continue;
             }
-            let is_complex = arg_type.is_some_and(|t| types.is_complex_float(t));
-            // Every HFA, one element through four, goes out in V registers.
-            // The exception is a single element small enough to sit in one
-            // register: that arrives as an ordinary floating-point value and
-            // goes out through `emit_fp_move` like any other scalar.
-            let hfa_regs: Option<(HfaBase, usize)> = if is_complex {
-                None
-            } else {
-                arg_type.and_then(|t| {
-                    let abi =
-                        crate::abi::get_abi_for_conv(crate::abi::CallingConv::C, &self.base.target);
-                    match abi.classify_param(t, types) {
-                        ArgClass::Hfa { base, count } => {
-                            let count = count as usize;
-                            if count == 1 && types.byte_size(t) <= ByteSize::new(8) {
-                                None
-                            } else {
-                                Some((base, count))
-                            }
-                        }
-                        _ => None,
-                    }
-                })
-            };
-            // A composite of at most sixteen bytes that is not an HFA goes in
-            // two consecutive X registers (AAPCS64 §5.4.2 C.10). The pseudo
-            // carries its address, so the pair is loaded out of it. This used
-            // to hand the address over instead, which the callee then read as
-            // if it were the value.
-            let gp_pair =
-                !is_complex && hfa_regs.is_none() && arg_type.is_some_and(|t| {
-                    matches!(
-                        types.kind(t),
-                        TypeKind::Struct | TypeKind::Union | TypeKind::Array | TypeKind::Vector
-                    ) && {
-                        let abi = crate::abi::get_abi_for_conv(
-                            crate::abi::CallingConv::C,
-                            &self.base.target,
-                        );
-                        matches!(
-                            abi.classify_param(t, types),
-                            ArgClass::Direct { ref classes, .. }
-                                if classes.len() == 2
-                                    && classes.iter().all(|c| *c == crate::abi::RegClass::Integer)
-                        )
-                    }
-                });
-            // A one-element HFA -- `struct { float v; }`, and every shape that
-            // became one when arrays and half precision were admitted -- goes
-            // in a single V register, exactly as the bare scalar does.
-            let is_hfa_one = arg_type.is_some_and(|t| {
-                let abi =
-                    crate::abi::get_abi_for_conv(crate::abi::CallingConv::C, &self.base.target);
-                types.byte_size(t) <= ByteSize::new(8)
-                    && matches!(abi.classify_param(t, types), ArgClass::Hfa { count: 1, .. })
-            });
-            let is_fp = if is_hfa_one {
-                true
-            } else if let Some(typ) = arg_type {
-                types.is_float(typ)
-            } else {
-                let arg_loc = self.get_location(arg);
-                matches!(arg_loc, Loc::VReg(_) | Loc::FImm(..))
-            };
+            let is_complex = types.is_complex_float(typ);
+            let single = matches!(class, ArgClass::Hfa { count: 1, .. })
+                && types.byte_size(typ) <= ByteSize::new(8);
+            let is_fp = single || types.is_float(typ);
+            let arg_size = types
+                .checked_value_bits(typ)
+                .map_or(Bits::new(64), |w| w.max(Bits::new(32)));
 
-            // An object too large for a value width is passed by reference
-            // (stage B.4), so what the register carries is its address.
-            let arg_size = arg_type.map_or(Bits::new(64), |t| {
-                types
-                    .checked_value_bits(t)
-                    .map_or(Bits::new(64), |w| w.max(Bits::new(32)))
-            });
-
-            if let Some((hfa_base, count)) = hfa_regs {
+            // A small one-element HFA travels as a scalar. Complex values
+            // have their own load path even when classified as an HFA.
+            if let (
+                ArgClass::Hfa {
+                    base: hfa_base,
+                    count,
+                },
+                false,
+            ) = (class, is_complex || single)
+            {
+                let hfa_base = *hfa_base;
+                let count = usize::from(*count);
                 if fp_arg_idx + count <= fp_arg_regs.len() {
-                    let regs: Vec<VReg> = fp_arg_regs[fp_arg_idx..fp_arg_idx + count].to_vec();
-                    self.setup_hfa_arg(arg, arg_type, &regs, types);
+                    let elem = HfaElem::of(hfa_base);
+                    for (i, &dst) in fp_arg_regs[fp_arg_idx..fp_arg_idx + count]
+                        .iter()
+                        .enumerate()
+                    {
+                        self.load_hfa_elem(arg, typ, elem, i, dst, types);
+                    }
                     fp_arg_idx += count;
                 } else {
                     stack_args_info.push(StackArg {
                         pseudo: arg,
-                        is_fp: true,
                         size: arg_size,
-                        typ: arg_type,
+                        typ,
                         kind: StackKind::Hfa {
                             base: hfa_base,
                             count: count as u8,
@@ -451,21 +370,13 @@ impl Aarch64CodeGen {
             // members, so AAPCS64 §5.4.2 C.10 gives it one X register per
             // eightbyte rather than V registers. It joins at one register as
             // well as two, and its pseudo holds an *address* whatever its
-            // size, which is why it does not share `gp_pair` below.
-            if let Some(gp_n) = arg_type
-                .filter(|t| types.is_complex_integer(*t))
-                .and_then(|t| {
-                    let abi =
-                        crate::abi::get_abi_for_conv(crate::abi::CallingConv::C, &self.base.target);
-                    match abi.classify_param(t, types) {
-                        ArgClass::Direct { classes, .. } => Some(classes.len()),
-                        _ => None,
-                    }
-                })
+            // size, which is why it does not share the GP pair path below.
+            if let (ArgClass::Direct { classes, .. }, true) = (class, types.is_complex_integer(typ))
             {
+                let gp_n = classes.len();
                 if int_arg_idx + gp_n <= int_arg_regs.len() {
                     let base = self.aggregate_arg_address(arg);
-                    let bytes = arg_type.map_or(ByteSize::ZERO, |t| types.byte_size(t));
+                    let bytes = types.byte_size(typ);
                     for k in 0..gp_n {
                         // Only what this register's eightbyte actually holds:
                         // `_Complex char` is two bytes, not eight.
@@ -483,12 +394,11 @@ impl Aarch64CodeGen {
                     // marks the remaining general registers unavailable.
                     stack_args_info.push(StackArg {
                         pseudo: arg,
-                        is_fp: false,
                         size: arg_size,
-                        typ: arg_type,
+                        typ,
                         kind: StackKind::Composite {
                             bytes: crate::abi::checked_slot_size(
-                                types.byte_size(arg_type.unwrap()),
+                                types.byte_size(typ),
                                 insn.pos.unwrap_or_default(),
                                 "a by-value argument",
                             ),
@@ -498,7 +408,13 @@ impl Aarch64CodeGen {
                 }
                 continue;
             }
-            if gp_pair {
+            if !is_complex
+                && matches!(
+                    types.kind(typ),
+                    TypeKind::Struct | TypeKind::Union | TypeKind::Array | TypeKind::Vector
+                )
+                && matches!(class,ArgClass::Direct{classes,..} if classes.as_slice()==[crate::abi::RegClass::Integer;2])
+            {
                 // Stage C.10 through the same helper the `__int128` arm and
                 // both callee sides use: a 16-aligned composite starts at an
                 // even NGRN, so an odd one skips a register. Asking only
@@ -506,7 +422,7 @@ impl Aarch64CodeGen {
                 // `struct { __int128 x; }` in the pair gcc had skipped.
                 if let Some(start) = crate::abi::aapcs64::gr_run_start(
                     types,
-                    arg_type.unwrap(),
+                    typ,
                     int_arg_idx,
                     2,
                     int_arg_regs.len(),
@@ -518,7 +434,7 @@ impl Aarch64CodeGen {
                     // twelve-byte composite fills the first and four bytes of
                     // the second. `Ldp` has no narrow form, so the pair is two
                     // sized loads rather than one that reads past the object.
-                    let bytes = arg_type.map_or(ByteSize::new(16), |t| types.byte_size(t));
+                    let bytes = types.byte_size(typ);
                     let first = eightbyte_bytes(bytes, ByteSize::ZERO);
                     self.load_object_bytes(int_arg_regs[int_arg_idx], base, 0, first);
                     let second = eightbyte_bytes(bytes, ByteSize::new(8));
@@ -527,17 +443,14 @@ impl Aarch64CodeGen {
                 } else {
                     stack_args_info.push(StackArg {
                         pseudo: arg,
-                        is_fp: false,
                         size: arg_size,
-                        typ: arg_type,
+                        typ,
                         kind: StackKind::Composite {
-                            bytes: arg_type.map_or(ByteSize::new(16), |t| {
-                                crate::abi::checked_slot_size(
-                                    types.byte_size(t),
-                                    insn.pos.unwrap_or_default(),
-                                    "a by-value argument",
-                                )
-                            }),
+                            bytes: crate::abi::checked_slot_size(
+                                types.byte_size(typ),
+                                insn.pos.unwrap_or_default(),
+                                "a by-value argument",
+                            ),
                         },
                     });
                     // Stage C.11, as in the `__int128` and complex-integer
@@ -552,7 +465,7 @@ impl Aarch64CodeGen {
                 if fp_arg_idx + 1 < fp_arg_regs.len() {
                     self.setup_complex_arg(
                         arg,
-                        arg_type,
+                        typ,
                         fp_arg_regs[fp_arg_idx],
                         fp_arg_regs[fp_arg_idx + 1],
                         types,
@@ -561,35 +474,39 @@ impl Aarch64CodeGen {
                 } else {
                     stack_args_info.push(StackArg {
                         pseudo: arg,
-                        is_fp: true,
                         size: arg_size,
-                        typ: arg_type,
+                        typ,
                         kind: StackKind::Complex,
                     });
                     fp_arg_idx = fp_arg_regs.len();
                 }
             } else if is_fp {
                 if fp_arg_idx < fp_arg_regs.len() {
-                    let fp_size = arg_type.map_or(Bits::new(64), |t| types.value_bits(t));
-                    self.emit_fp_move(arg, fp_arg_regs[fp_arg_idx], arg_type, fp_size, types);
+                    let fp_size = types.value_bits(typ);
+                    self.emit_fp_move(arg, fp_arg_regs[fp_arg_idx], Some(typ), fp_size, types);
                     fp_arg_idx += 1;
                 } else {
+                    // Store a single-element HFA at its element width. On Apple
+                    // a half-width slot can have a neighbour just two bytes away.
+                    let width = match class {
+                        ArgClass::Hfa { base, .. } => HfaElem::of(*base).size,
+                        _ => self.fp_size_from_type(Some(typ), arg_size, types),
+                    };
                     stack_args_info.push(StackArg {
                         pseudo: arg,
-                        is_fp: true,
                         size: arg_size,
-                        typ: arg_type,
-                        kind: StackKind::Scalar,
+                        typ,
+                        kind: StackKind::Float(width),
                     });
                 }
-            } else if arg_type.is_some_and(|t| types.kind(t) == TypeKind::Int128) {
+            } else if types.kind(typ) == TypeKind::Int128 {
                 // __int128 uses two consecutive *even-aligned* GP registers.
                 // A *complex* one is not this: thirty-two bytes travel by
                 // reference (stage C.12), and fall to the single-register arm
                 // below as any other composite that size does.
                 if let Some(start) = crate::abi::aapcs64::gr_run_start(
                     types,
-                    arg_type.unwrap(),
+                    typ,
                     int_arg_idx,
                     2,
                     int_arg_regs.len(),
@@ -631,9 +548,8 @@ impl Aarch64CodeGen {
                     // Int128 on stack needs 16 bytes
                     stack_args_info.push(StackArg {
                         pseudo: arg,
-                        is_fp: false,
                         size: Bits::new(128),
-                        typ: arg_type,
+                        typ,
                         kind: StackKind::Scalar,
                     });
                     // Stage C.11: an argument that does not fit sets NGRN to 8,
@@ -645,14 +561,13 @@ impl Aarch64CodeGen {
             } else if int_arg_idx < int_arg_regs.len() {
                 let dst = int_arg_regs[int_arg_idx];
                 self.emit_move(arg, dst, arg_size);
-                self.extend_narrow_int_reg(dst, arg_type, types);
+                self.extend_narrow_int_reg(dst, Some(typ), types);
                 int_arg_idx += 1;
             } else {
                 stack_args_info.push(StackArg {
                     pseudo: arg,
-                    is_fp: false,
                     size: arg_size,
-                    typ: arg_type,
+                    typ,
                     kind: StackKind::Scalar,
                 });
             }
@@ -673,7 +588,7 @@ impl Aarch64CodeGen {
         let args = args
             .into_iter()
             .map(|arg| {
-                let slot = arg.slot(types, stacked);
+                let slot = stacked.slot(types, arg.typ);
                 let (start, end) = slot.place(at);
                 at = end;
                 PlacedArg {
@@ -696,10 +611,7 @@ impl Aarch64CodeGen {
             offset,
         } in placed
         {
-            if stack_arg
-                .typ
-                .is_some_and(|t| types.kind(t) == TypeKind::Int128)
-            {
+            if types.kind(stack_arg.typ) == TypeKind::Int128 {
                 // Int128: store both 64-bit halves. A complex one is a
                 // pointer in a single eight-byte slot, which is what
                 // `StackedArgs::slot` reserved for it -- writing sixteen here
@@ -745,7 +657,7 @@ impl Aarch64CodeGen {
                 // The pseudo holds the *address* of the complex value, so both
                 // elements are loaded out of it -- the same dereference
                 // setup_complex_arg performs for the register-passed case.
-                let typ = stack_arg.typ.expect("complex arg without a type");
+                let typ = stack_arg.typ;
                 let (fp_size, imag_offset) = complex_fp_info(types, &self.base.target, typ);
                 let addr = self.aggregate_arg_address(stack_arg.pseudo);
 
@@ -804,7 +716,7 @@ impl Aarch64CodeGen {
                 // stride. The `_Complex` path above writes exactly two
                 // elements at the complex stride, which is right for a
                 // `_Complex` and for nothing else.
-                let typ = stack_arg.typ.expect("HFA arg without a type");
+                let typ = stack_arg.typ;
                 let elem = HfaElem::of(base);
                 for i in 0..count as usize {
                     self.load_hfa_elem(stack_arg.pseudo, typ, elem, i, VReg::V16, types);
@@ -819,31 +731,15 @@ impl Aarch64CodeGen {
                 }
                 continue;
             }
-            if stack_arg.is_fp {
+            if let StackKind::Float(fp_sz) = stack_arg.kind {
                 // Use type info for proper FP size determination
                 self.emit_fp_move(
                     stack_arg.pseudo,
                     VReg::V16,
-                    stack_arg.typ,
+                    Some(stack_arg.typ),
                     stack_arg.size,
                     types,
                 );
-                // Width comes from the type, so a binary128 stack argument
-                // keeps its top half rather than taking the 8-byte stride. A
-                // one-element HFA is as wide as its element: a
-                // `struct { _Float16 h; }` written as a single overran its
-                // two-byte Apple slot into the next argument.
-                let one_elem = stack_arg.typ.and_then(|t| {
-                    let abi =
-                        crate::abi::get_abi_for_conv(crate::abi::CallingConv::C, &self.base.target);
-                    match abi.classify_param(t, types) {
-                        ArgClass::Hfa { base, count: 1 } => Some(HfaElem::of(base).size),
-                        _ => None,
-                    }
-                });
-                let fp_sz = one_elem.unwrap_or_else(|| {
-                    self.fp_size_from_type(stack_arg.typ, stack_arg.size, types)
-                });
                 self.push_lir(Aarch64Inst::StrFp {
                     size: fp_sz,
                     src: VReg::V16,
@@ -962,12 +858,12 @@ impl Aarch64CodeGen {
     fn setup_complex_arg(
         &mut self,
         arg: PseudoId,
-        arg_type: Option<crate::types::TypeId>,
+        arg_type: TypeId,
         real_reg: VReg,
         imag_reg: VReg,
         types: &TypeTable,
     ) {
-        let (fp_size, imag_offset) = complex_fp_info(types, &self.base.target, arg_type.unwrap());
+        let (fp_size, imag_offset) = complex_fp_info(types, &self.base.target, arg_type);
         let base = self.aggregate_arg_address(arg);
         for (dst, offset) in [(real_reg, 0), (imag_reg, imag_offset)] {
             self.push_lir(Aarch64Inst::LdrFp {
@@ -1036,27 +932,6 @@ impl Aarch64CodeGen {
                 });
             }
             _ => {}
-        }
-    }
-
-    fn setup_hfa_arg(
-        &mut self,
-        arg: PseudoId,
-        arg_type: Option<crate::types::TypeId>,
-        regs: &[VReg],
-        types: &TypeTable,
-    ) {
-        let typ = arg_type.unwrap();
-        let abi = crate::abi::get_abi_for_conv(crate::abi::CallingConv::C, &self.base.target);
-        let elem = match abi.classify_param(typ, types) {
-            ArgClass::Hfa { base, .. } => HfaElem::of(base),
-            _ => HfaElem {
-                size: FpFormat::Binary64,
-                bytes: 8,
-            },
-        };
-        for (i, &dst) in regs.iter().enumerate() {
-            self.load_hfa_elem(arg, typ, elem, i, dst, types);
         }
     }
 

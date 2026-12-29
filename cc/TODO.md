@@ -114,17 +114,26 @@ coverage or creates another parallel representation fails this review.
   dump spellings or document migration. Clarify local-slot pruning versus
   SSA promotion. Test use/definition walkers, cached edges, asm, phis,
   address-taken blocks and unwind paths. Keep target matches exhaustive.
-- [ ] **C5 — Machine boundary.** Trace aggregate and variadic transport
+- [x] **C5 — Machine boundary.** Trace aggregate and variadic transport
   from classification through both emitters. Remove repeated decisions
   where the ABI already supplies the answer. Compare both directions of
   mixed-toolchain calls, including register exhaustion, hidden returns,
   frame alignment, TLS, PIC, atomics and live values across scratch uses.
 
-For C1–C5, close a proposed refactor
-without a rewrite if a review shows that the existing design is smaller
-and has equally clear ownership. Record that evidence. Require a net
-reduction for the simplification work as a whole, measured separately
-from conformance fixes.
+The five commits after `e353c82c` preserve all eight A3 assembly captures.
+The table counts physical lines including comments and blanks, using
+`git show --numstat` with rename detection. Tests include `test_compile.rs`,
+test files and inline test changes, including the old tag enumeration
+helper. Documentation includes this table. No headers changed.
+
+| Step | Decision and owner | Implementation | Tests | Headers | Docs |
+|---|---|---:|---:|---:|---:|
+| C1 | The driver decides object emission once and substitutes paths in the existing ordered link arguments. Invocation setup replaces switches. | −67 | +40 | 0 | −3 |
+| C2 | The keyword table answers both builtin queries. The parser snapshots attributes by lifetime. Four clients share token and parser setup. | −832 | −40 | 0 | −7 |
+| C3 | Fresh function state replaces manual reset lists. Keep the local label walk for independent lowering clients, as explained in the audit. | −52 | −14 | 0 | −2 |
+| C4 | The driver selects one stop point. The pipeline verifies optimized SSA before mapping and separates slot pruning from promotion. | +29 | +29 | 0 | −2 |
+| C5 | ABI return and argument classes drive hidden pointers, AArch64 placement and both variadic readers. | −219 | +45 | 0 | +25 |
+| Total | | −1,141 | +60 | 0 | +11 |
 
 ## D. Reach 80% weighted optimization coverage per architecture
 

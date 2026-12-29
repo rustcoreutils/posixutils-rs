@@ -2970,7 +2970,7 @@ impl Instruction {
 
     /// Check if this call/return uses a hidden sret pointer for the return value.
     pub fn returns_via_sret(&self) -> bool {
-        matches!(self.ret_class(), Some(ArgClass::Indirect { .. }))
+        self.ret_class().is_some_and(ArgClass::is_indirect)
     }
 
     /// True when this `Ret` hands its value back in st(0).

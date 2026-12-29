@@ -1868,57 +1868,6 @@ impl<'a> Linearizer<'a> {
 
     // Function linearization
 
-    /// Whether a return value of this type comes back through a hidden
-    /// pointer (sret) rather than in registers.
-    ///
-    /// A complex value does exactly when the ABI classifies its return
-    /// MEMORY, whatever its size. So `_Complex __int128` and, on x86-64,
-    /// `_Float128 _Complex` -- both thirty-two bytes -- come back through the
-    /// hidden pointer, while `long double _Complex`, as large, does not:
-    /// System V classifies it COMPLEX_X87 and returns it in st(0)/st(1).
-    /// libgcc's `__mul?c3`/`__div?c3` follow the same classification, which
-    /// is why the complex arithmetic asks this too
-    /// (`emit_complex_rtlib_call`).
-    ///
-    /// A scalar does exactly the same: none ever does under System V or
-    /// AAPCS64, while the Microsoft x64 convention returns `long double` and
-    /// `__float128` through the pointer, since no register position is wide
-    /// enough for either.
-    ///
-    /// `conv` is the convention of the function whose return this is: the
-    /// callee's at a call, the function's own in its definition.
-    pub(crate) fn returns_via_hidden_pointer(&self, typ: TypeId, conv: CallingConv) -> bool {
-        let kind = self.types.kind(typ);
-        let abi = get_abi_for_conv(conv, self.target);
-        if self.types.is_complex(typ) || self.types.is_scalar(typ) {
-            return matches!(
-                abi.classify_return(typ, self.types),
-                crate::abi::ArgClass::Indirect { .. }
-            );
-        }
-        if kind != TypeKind::Struct && kind != TypeKind::Union {
-            return false;
-        }
-        let class = abi.classify_return(typ, self.types);
-        if matches!(class, crate::abi::ArgClass::Hfa { .. }) {
-            // An HFA comes back in one V register per element, up to four, so
-            // size does not enter into it: `struct { double a, b, c, d; }` is
-            // thirty-two bytes and still returns in V0-V3, never through the
-            // size rule below.
-            return false;
-        }
-        let max = Bits::new(self.target.max_aggregate_register_bits);
-        if self.types.checked_value_bits(typ).is_none_or(|w| w > max) {
-            // Every other aggregate over two eightbytes.
-            return true;
-        }
-        // Two eightbytes or fewer: only the classifier knows. An aggregate
-        // this small can still be MEMORY class -- `union { long double v;
-        // double d; }` merges X87 with SSE, which is MEMORY, and gcc returns
-        // it through a hidden pointer.
-        matches!(class, crate::abi::ArgClass::Indirect { .. })
-    }
-
     /// va_list parameters arrive as pointers -- array decay happened at the
     /// call site -- so what goes to the local is the pointer value.
     fn store_valist_params(
@@ -2412,14 +2361,10 @@ impl<'a> Linearizer<'a> {
             .then_some(func.return_type);
         let abi_return = self.abi_return_type(func.return_type, self.state.current_calling_conv);
         ir_func.return_type = abi_return;
-        // Check if function returns a large struct
-        // Large structs are returned via a hidden first parameter (sret)
-        // that points to caller-allocated space
-        let returns_large_struct =
-            self.returns_via_hidden_pointer(abi_return, self.state.current_calling_conv);
-
-        // Argument index offset: if returning large struct, first arg is hidden return pointer
-        let arg_offset: u32 = if returns_large_struct { 1 } else { 0 };
+        let ret = get_abi_for_conv(func.calling_conv, self.target)
+            .classify_return(abi_return, self.types);
+        let returns_large_struct = ret.is_indirect();
+        let arg_offset = u32::from(returns_large_struct);
 
         // Add hidden return pointer parameter if needed
         if returns_large_struct {
@@ -2430,7 +2375,7 @@ impl<'a> Linearizer<'a> {
             self.state.struct_return_ptr = Some(sret_id);
         }
 
-        if self.returns_reg_aggregate(abi_return, self.state.current_calling_conv) {
+        if self.returns_reg_aggregate(abi_return, &ret) {
             self.state.reg_aggregate_return_type = Some(abi_return);
         }
 
@@ -2705,7 +2650,7 @@ impl<'a> Linearizer<'a> {
     /// Emit a return through the hidden pointer (sret).
     ///
     /// The value is an aggregate or a MEMORY-class complex
-    /// (`returns_via_hidden_pointer`). A complex one is converted to the
+    /// (`ArgClass::Indirect`). A complex one is converted to the
     /// return type first, as the register return path does: the caller reads
     /// it with the declared base type's stride.
     pub(crate) fn emit_sret_return(&mut self, e: &Expr, sret_ptr: PseudoId, ret_type: TypeId) {
@@ -2760,10 +2705,10 @@ impl<'a> Linearizer<'a> {
     /// ordinary scalar return to its callee, whose `Ret` then carried an
     /// address under no ABI classification -- which is why the inliner had to
     /// refuse every HFA and x87 return.
-    pub(crate) fn returns_reg_aggregate(&self, typ: TypeId, conv: CallingConv) -> bool {
+    fn returns_reg_aggregate(&self, typ: TypeId, ret: &crate::abi::ArgClass) -> bool {
         matches!(self.types.kind(typ), TypeKind::Struct | TypeKind::Union)
             && self.types.byte_size(typ) > ByteSize::new(8)
-            && !self.returns_via_hidden_pointer(typ, conv)
+            && !ret.is_indirect()
     }
 
     /// Whether an argument of type `typ` travels, under `conv`, as a pointer
@@ -4938,12 +4883,14 @@ impl<'a> Linearizer<'a> {
         // Complex types: allocate local storage for result (needs stack for 16-byte value)
         // Two-register structs (9-16 bytes): allocate local storage, codegen stores two regs
         let typ_kind = self.types.kind(typ);
-        let returns_large_struct = self.returns_via_hidden_pointer(typ, conv);
+        let abi = get_abi_for_conv(conv, self.target);
+        let ret_class = abi.classify_return(typ, self.types);
+        let returns_large_struct = ret_class.is_indirect();
         // An aggregate that comes back in registers still needs somewhere to
         // land, and the backend writes the registers into this local. There is
         // no upper size bound: an HFA of four `double`s is thirty-two bytes
         // and still returns in registers, not through the hidden pointer.
-        let returns_reg_aggregate = self.returns_reg_aggregate(typ, conv);
+        let returns_reg_aggregate = self.returns_reg_aggregate(typ, &ret_class);
         // A complex value the ABI returns in registers (x87 or SSE) is handed
         // back as the address of its halves; one it returns in memory --
         // `_Float128 _Complex` on x86-64 -- came back through the hidden
@@ -5017,12 +4964,10 @@ impl<'a> Linearizer<'a> {
         // The call is where the call expression is, not where its last
         // argument was: what the `error` and `warning` attributes report.
         self.state.current_pos = Some(expr.pos);
-        let abi = get_abi_for_conv(conv, self.target);
         let param_classes: Vec<_> = arg_types_vec
             .iter()
             .map(|&t| abi.classify_param(t, self.types))
             .collect();
-        let ret_class = abi.classify_return(typ, self.types);
         let facts = CallFacts {
             variadic_arg_start: sig.variadic_arg_start,
             unprototyped_call: sig.unprototyped,

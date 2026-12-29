@@ -582,8 +582,8 @@ impl X86_64CodeGen {
     /// itself and is copied straight across.
     fn emit_va_arg_aggregate(
         &mut self,
-        ap_base: Reg,
-        ap_off: i64,
+        (ap_base, ap_off): (Reg, i64),
+        class: crate::abi::ArgClass,
         dst_loc: &Loc,
         arg_type: crate::types::TypeId,
         types: &TypeTable,
@@ -601,8 +601,7 @@ impl X86_64CodeGen {
             return;
         };
 
-        let abi = crate::abi::get_abi_for_conv(crate::abi::CallingConv::C, &self.base.target);
-        let classes: Vec<RegClass> = match abi.classify_param(arg_type, types) {
+        let classes: Vec<RegClass> = match class {
             ArgClass::Direct { classes, .. } => classes,
             // MEMORY class: it was passed on the stack, so it is only ever in
             // the overflow area and no register guard applies.
@@ -808,19 +807,9 @@ impl X86_64CodeGen {
         };
 
         let arg_type = insn.typ.unwrap_or(types.int_id);
-        // A zero-sized argument was never passed, so there is nothing to read
-        // and nothing to step over.
-        //
-        // System V AMD64 psABI 3.2.3 gives such a type no class and no
-        // eightbytes, and the call site already agrees -- `param_is_ignored`
-        // is what puts it in `ignored_arg_indices` there. Asking the same
-        // predicate here is what keeps the two sides in step: the aggregate
-        // path below rounds `size_bytes` up to one and folds `ArgClass::Ignore`
-        // into the same empty class vector as MEMORY, so it took the overflow
-        // path, copied a byte the object does not own, and advanced
-        // `overflow_arg_area` by eight -- putting every later `va_arg` in the
-        // list eight bytes out.
-        if crate::abi::param_is_ignored(arg_type, types) {
+        // Empty aggregates consume neither a save-area slot nor overflow bytes.
+        let class = crate::abi::get_abi(&self.base.target).classify_param(arg_type, types);
+        if matches!(class, crate::abi::ArgClass::Ignore) {
             return;
         }
 
@@ -845,8 +834,8 @@ impl X86_64CodeGen {
         // reading one half and stepping over the wrong amount.
         if types.is_aggregate_or_complex(arg_type) {
             self.emit_va_arg_aggregate(
-                base_reg,
-                base_offset,
+                (base_reg, base_offset),
+                class,
                 &dst_loc,
                 arg_type,
                 types,

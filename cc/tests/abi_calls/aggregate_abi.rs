@@ -1195,3 +1195,48 @@ fn codegen_narrow_stores_into_eight_byte_slots() {
     assert_eq!(compile_and_run("narrow_stores_matrix", src, &[]), 0);
     assert_eq!(compile_and_run_optimized("narrow_stores_opt", src), 0);
 }
+
+/// The hidden result, a stacked variadic aggregate and a PIC TLS access
+/// all compete for registers. Keep a value live across the atomic update.
+#[test]
+fn interop_stacked_variadic_hidden_return() {
+    let header = r#"
+#include <stdarg.h>
+typedef struct { long n; double d; } Pair;
+typedef struct { long before, total, after; } Result;
+extern _Thread_local unsigned counter;
+Result probe(long, long, long, long, long, long, long, long, long, ...);
+"#;
+    let callee = format!(
+        "{header}{}",
+        r#"
+_Thread_local unsigned counter = 13;
+Result probe(long a,long b,long c,long d,long e,long f,long g,long h,long i,...) {
+    va_list ap;
+    va_start(ap,i);
+    Pair p = va_arg(ap,Pair);
+    long tail = va_arg(ap,long);
+    va_end(ap);
+    _Alignas(32) volatile long frame[2];
+    frame[0] = a + b + c + d + e + f + g + h + i;
+    long live = p.n + (long)p.d + tail;
+    unsigned old = __atomic_fetch_add(&counter, 7u, __ATOMIC_SEQ_CST);
+    if ((unsigned long)frame & 31) live = -1;
+    return (Result){old, frame[0] + live, counter};
+}
+"#
+    );
+    let caller = format!(
+        "{header}{}",
+        r#"
+int main(void) {
+    Pair p = {101, 202.0};
+    Result r = probe(1,2,3,4,5,6,7,8,9,p,303L);
+    return r.before != 13 || r.total != 651 || r.after != 20 || counter != 20;
+}
+"#
+    );
+    crate::common::interop_host_with("va_sret_pic", &callee, &caller, &["-fPIC"]);
+    #[cfg(target_os = "linux")]
+    crate::common::interop_aarch64("va_sret", &callee, &caller);
+}

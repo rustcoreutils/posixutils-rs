@@ -44,7 +44,8 @@ printf 'int f(int x){return x+0;}\n' | target/release/c17 -O2 --dump-ir=all --du
 `-S` writes assembly, `-c` an object file. `--dump-tokens` and `--dump-ast`
 stop early. `-fsyntax-only` reaches linearization, so it sees diagnostics
 from that stage too. Use `--stats` for counts and `-fstack-usage` for frame
-sizes. [IR stages and dump semantics](ir/README.md#pipeline).
+sizes. Use `--dump-ir=optimized-ssa` to inspect optimization before target
+mapping. Bare `--dump-ir` still shows mapped IR. [IR stages and dump semantics](ir/README.md#pipeline).
 
 ## What the executable accepts today
 

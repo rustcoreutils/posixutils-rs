@@ -2531,10 +2531,6 @@ pub struct Target {
     pub long_width: u32,
     /// Plain `char`'s signedness, the platform ABI's choice
     pub plain_char: CharSignedness,
-    /// Maximum size (in bits) for aggregate types (struct/union) that can be
-    /// passed or returned by value in registers. Aggregates larger than this
-    /// require indirect passing (pointer) or sret (struct return pointer).
-    pub max_aggregate_register_bits: u32,
     /// The x86-64 extensions code may use beyond SSE2, from the `-m` flags:
     /// which packed instructions `arch::simd` lists. The baseline for any
     /// other target, where it means nothing.
@@ -2586,12 +2582,6 @@ impl Target {
             Os::Linux | Os::MacOS | Os::FreeBSD => 64,
         };
 
-        // Maximum aggregate size that can be returned in registers.
-        // Both x86-64 SysV ABI and AAPCS64 support returning 16-byte structs
-        // in two registers (rax+rdx or x0+x1). Structs larger than 16 bytes
-        // use sret (hidden pointer parameter).
-        let max_aggregate_register_bits = 128;
-
         Self {
             arch,
             os,
@@ -2599,7 +2589,6 @@ impl Target {
             pointer_width,
             long_width,
             plain_char: CharSignedness::of(arch, os),
-            max_aggregate_register_bits,
             x86_isa: X86Isa::default(),
             branch_protection: BranchProtection::default(),
             aarch64_isa: Aarch64Isa::default_for_os(os),

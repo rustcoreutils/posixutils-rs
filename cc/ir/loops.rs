@@ -41,7 +41,9 @@ fn counted(f: &Function, h: usize) -> Option<Counted> {
     let body = f.block_index(branch.bb_true?)?;
     let b = &f.blocks[body];
     let exit = branch.bb_false?;
-    if b.parents != [head.id]
+    if b.addr_taken
+        || head.addr_taken
+        || b.parents != [head.id]
         || b.children != [head.id]
         || b.insns.last()?.op != Opcode::Br
         || head.parents.len() != 2
@@ -218,6 +220,86 @@ fn bulk(f: &mut Function, t: &TypeTable, l: &Counted) -> Option<()> {
     Some(())
 }
 
+// Two-block natural loop with a dedicated preheader. The value may
+// be computed on a zero-trip path, so exclude even potentially trapping
+// division unless a nonzero bit of its divisor is proved.
+fn hoist(f: &mut Function, h: usize) -> Option<()> {
+    let head = &f.blocks[h];
+    let [p, q] = head.parents[..] else {
+        return None;
+    };
+    if head.addr_taken || head.id == f.entry || head.insns.last()?.op != Opcode::Cbr {
+        return None;
+    }
+    let (body, pre) = if head.children.contains(&p) {
+        (p, q)
+    } else if head.children.contains(&q) {
+        (q, p)
+    } else {
+        return None;
+    };
+    let b = f.block_index(body)?;
+    let k = f.block_index(pre)?;
+    if f.blocks[b].parents != [head.id]
+        || f.blocks[b].addr_taken
+        || f.blocks[b].insns.last()?.op != Opcode::Br
+        || f.blocks[k].children != [head.id]
+        || f.blocks[k].insns.last()?.op != Opcode::Br
+        || b == k
+        || k == h
+    {
+        return None;
+    }
+    let mut ready = std::collections::HashSet::new();
+    let mut nonzero = std::collections::HashSet::new();
+    let mut sites = Vec::new();
+    for (j, i) in f.blocks[b].insns.iter().enumerate() {
+        let Some(id) = i.target else { continue };
+        if !matches!(i.size.get(), 32 | 64)
+            || !i.src.iter().all(|p| {
+                ready.contains(p)
+                    || matches!(f.get_pseudo(*p).map(|p| &p.kind), Some(PseudoKind::Arg(_)))
+                    || f.const_val(*p).is_some()
+            })
+        {
+            continue;
+        }
+        match i.op {
+            Opcode::SetVal if f.const_val(id).is_some() => (),
+            Opcode::Or => {
+                if i.src
+                    .iter()
+                    .any(|p| f.const_val(*p).is_some_and(|v| v as u32 != 0))
+                {
+                    nonzero.insert((id, i.size));
+                }
+            }
+            Opcode::DivU | Opcode::ModU if nonzero.contains(&(i.src[1], i.size)) => (),
+            Opcode::Add | Opcode::Sub | Opcode::Mul | Opcode::And | Opcode::Xor => (),
+            _ => continue,
+        }
+        ready.insert(id);
+        sites.push(j);
+    }
+    if sites
+        .iter()
+        .all(|&j| f.blocks[b].insns[j].op == Opcode::SetVal)
+    {
+        return None;
+    }
+    let moved: Vec<_> = sites
+        .into_iter()
+        .map(|j| std::mem::replace(&mut f.blocks[b].insns[j], Instruction::new(Opcode::Nop)))
+        .collect();
+    let pre = &mut f.blocks[k].insns;
+    let at = pre
+        .iter()
+        .position(|i| i.op == Opcode::PhiSource)
+        .unwrap_or(pre.len() - 1);
+    pre.splice(at..at, moved);
+    Some(())
+}
+
 pub(crate) fn run(f: &mut Function, t: &TypeTable) {
     if matches!(f.name.as_str(), "memset" | "memcpy" | "memmove") {
         return;
@@ -228,5 +310,6 @@ pub(crate) fn run(f: &mut Function, t: &TypeTable) {
                 break;
             }
         }
+        hoist(f, h);
     }
 }
